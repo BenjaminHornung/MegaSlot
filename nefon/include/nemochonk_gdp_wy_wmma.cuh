@@ -678,6 +678,18 @@ bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmm
 // passing the same numeric values via args.qkv_raw (which is ignored here).
 bool launch_gdp_wy_fused_conv_gates_c16_bf16(
     const GdpWyWmmaFusedArgs& args, const void* qkv_bf16, GdpWyWmmaStream_t stream) noexcept;
+// Wave-64 Track 1: opt-in Full-WMMA BT=32 (N=96) Block-WY GDP-H3 prefill (M>=32, M%16==0).
+bool launch_gdp_wy_wmma_bt32(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept;
+bool launch_gdp_wy_wmma_bt32(
+    const float* qkv_convolved,
+    const float* g_f32,
+    const float* beta_f32,
+    float* T_scratch,
+    size_t scratch_bytes,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    GdpWyWmmaStream_t stream) noexcept;
 
 #else
 
@@ -704,6 +716,39 @@ inline bool launch_gdp_wy_fused_conv_gates_c16_bf16(
     const GdpWyWmmaFusedArgs& args, const void* qkv_bf16, GdpWyWmmaStream_t stream) noexcept {
     (void)args;
     (void)qkv_bf16;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_gdp_wy_wmma_bt32(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    (void)args;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_gdp_wy_wmma_bt32(
+    const float* qkv_convolved,
+    const float* g_f32,
+    const float* beta_f32,
+    float* T_scratch,
+    size_t scratch_bytes,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    GdpWyWmmaStream_t stream) noexcept {
+    (void)qkv_convolved;
+    (void)g_f32;
+    (void)beta_f32;
+    (void)T_scratch;
+    (void)scratch_bytes;
+    (void)state_f32;
+    (void)out_f32;
+    (void)M;
+    (void)H_QK;
+    (void)H_V;
+    (void)DK;
+    (void)DV;
+    (void)num_householder;
     (void)stream;
     return false;
 }

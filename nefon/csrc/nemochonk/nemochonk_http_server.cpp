@@ -5,6 +5,7 @@
 #include "nemochonk_2pass_prefill.hpp"
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_adaptive_mtp_k.hpp"
+#include "nemochonk_agspec_sam.hpp"
 #include "nemochonk_ch_dsg_sam.hpp"
 #include "nemochonk_1m_safety.hpp"
 #include "server_helpers.hpp"
@@ -1039,17 +1040,44 @@ NemoChonkEngine::BatchMtpVerifyResult engine_forward_batch_verify(
     }
 }
 
+// Wave-64 P0 #2: map normalized reasoning_effort (+ persistent_mode) to locked Modell
+// PreBlock2Gate effort scalar [0..1] and calibrated auto tau (when NEFON_V4_PRE_BLOCK2_TAU is unset).
+static void resolve_v4_effort_scalar_and_tau(
+    const std::string& effort, bool persistent_mode,
+    float& out_effort_scalar, float& out_auto_tau) noexcept
+{
+    if (persistent_mode || effort == "persistent" || effort == "max") {
+        out_effort_scalar = 1.0f;
+        out_auto_tau      = 0.095f;
+    } else if (effort == "high") {
+        out_effort_scalar = 0.75f;
+        out_auto_tau      = 0.375f;
+    } else if (effort == "low") {
+        out_effort_scalar = 0.25f;
+        out_auto_tau      = 0.65f;
+    } else if (effort == "none") {
+        out_effort_scalar = 0.0f;
+        out_auto_tau      = 1.0f;
+    } else {
+        out_effort_scalar = 0.50f;
+        out_auto_tau      = 0.635f;
+    }
+}
+
 struct GreedyBanGuard {
     NemoChonkEngine& eng;
-    GreedyBanGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2) : eng(e) {
+    GreedyBanGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2,
+                   float effort_scalar = 0.50f, float auto_tau = 0.635f) : eng(e) {
         eng.set_greedy_banned_token(tok);
         eng.set_greedy_banned_token2(tok2);
         eng.set_v4_skip_request(tok2 >= 0);
+        eng.set_v4_request_effort(effort_scalar, auto_tau);
     }
     ~GreedyBanGuard() {
         eng.set_greedy_banned_token(-1);
         eng.set_greedy_banned_token2(-1);
         eng.set_v4_skip_request(false);
+        eng.set_v4_request_effort(0.50f, 0.635f);
     }
     GreedyBanGuard(const GreedyBanGuard&) = delete;
     GreedyBanGuard& operator=(const GreedyBanGuard&) = delete;
@@ -3984,21 +4012,25 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         : -1;
     // Hard 0-think-token guard: [THINK] can never be sampled when "none" was requested.
     const int32_t banned_tok2 = resolve_think_open_ban(params.reasoning_effort, tok_.think_open_id(), V);
+    float v4_eff_scalar = 0.50f, v4_auto_tau = 0.675f;
+    resolve_v4_effort_scalar_and_tau(params.reasoning_effort, params.persistent_mode, v4_eff_scalar, v4_auto_tau);
     struct BannedTokGuard {
         NemoChonkEngine& eng;
-        BannedTokGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2) : eng(e) {
+        BannedTokGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2, float eff_s, float tau) : eng(e) {
             eng.set_greedy_banned_token(tok);
             eng.set_greedy_banned_token2(tok2);
             eng.set_v4_skip_request(tok2 >= 0);
+            eng.set_v4_request_effort(eff_s, tau);
         }
         ~BannedTokGuard() {
             eng.set_greedy_banned_token(-1);
             eng.set_greedy_banned_token2(-1);
             eng.set_v4_skip_request(false);
+            eng.set_v4_request_effort(0.50f, 0.675f);
         }
         BannedTokGuard(const BannedTokGuard&) = delete;
         BannedTokGuard& operator=(const BannedTokGuard&) = delete;
-    } banned_guard(engine_, banned_tok, banned_tok2);
+    } banned_guard(engine_, banned_tok, banned_tok2, v4_eff_scalar, v4_auto_tau);
 
     // Reasoning-Aware Constrained Decoding (0.00 ms overhead when response_format is inactive).
     ReasoningAwareGrammar rag;
@@ -5150,16 +5182,19 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     }
                 }
                 bool clm_buf_from_agspec = false;
-                if (clm_dk == 0 && agspec_live && max_dk >= 2) {
+                float agspec_top_conf = 0.5f;
+                if (clm_dk == 0 && agspec_live && max_dk >= 1) {
                     // Same slot as the InfGram live draft: a retrieval proposal competes as a CLM candidate.
                     int64_t ag_buf[kMaxSpecDraft] = {};
+                    float ag_conf[kMaxSpecDraft] = {};
                     const int ag_k = engine_.agspec_propose_draft(
-                        history.data(), n_hist, std::min(max_dk, eff_verify_k), ag_buf);
+                        history.data(), n_hist, std::min(max_dk, eff_verify_k), ag_buf, ag_conf);
                     if (ag_k > 0) {
                         for (int i = 0; i < ag_k; ++i) clm_buf[i] = static_cast<int32_t>(ag_buf[i]);
                         clm_dk = trim_draft_barrier(clm_buf, ag_k);
                         if (clm_dk > 0) {
                             clm_buf_from_agspec = true;
+                            agspec_top_conf = ag_conf[0];
                             // A SAM retrieval has no suffix match length: bucket by draft length (>= Clm4).
                             clm_matched_len = std::min<size_t>(
                                 std::max<int>(clm_dk, static_cast<int>(kClmSpecMinSuffixLen)), kClmSpecMaxSuffixLen);
@@ -5210,6 +5245,32 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     if (clm_buf_from_agspec) {
                         agspec_draft_used = true;
                         agspec_drafted = dk;
+                        // Wave-64 Track 5: auto-splice short 1..2 token SAM drafts up to K=3 (M=4)
+                        // with MTP-4b so we never waste the dominated M=3 (K=2) verify slot.
+                        const int splice_cap = std::min(max_dk, eff_verify_k);
+                        const auto sp_plan = hf::nemochonk::agspec::plan_mtp_splice_fill(
+                            static_cast<size_t>(dk), static_cast<size_t>(splice_cap));
+                        if (sp_plan.needs_mtp_fill && can_mtp &&
+                            (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
+                            int32_t mtp_pad_buf[kMaxSpecDraft] = {};
+                            const int mtp_req = std::min({static_cast<int>(sp_plan.target_k), max_dk, step_mtp_k_cap});
+                            const int mtp_n = (mtp_req > dk)
+                                ? engine_draft_mtp(engine_, next_tok, pos, mtp_req, mtp_pad_buf)
+                                : 0;
+                            if (mtp_n > dk) {
+                                const auto spliced = hf::nemochonk::agspec::splice_sam_pad_mtp_chain(
+                                    draft_buf, static_cast<size_t>(dk), agspec_top_conf,
+                                    mtp_pad_buf + dk, static_cast<size_t>(mtp_n - dk), nullptr,
+                                    static_cast<size_t>(splice_cap), sp_plan.target_k);
+                                if (spliced.total_k > static_cast<size_t>(dk)) {
+                                    for (size_t si = 0; si < spliced.total_k; ++si) {
+                                        draft_buf[si] = spliced.tokens[si];
+                                    }
+                                    dk = trim_draft_barrier(draft_buf, static_cast<int>(spliced.total_k));
+                                    agspec_drafted = std::min(dk, static_cast<int>(spliced.sam_k));
+                                }
+                            }
+                        }
                     } else if (!clm_buf_from_infgram) {
                         clm_draft_used = true;
                         clm_last_suffix_len = clm_matched_len;
@@ -5340,10 +5401,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         }
                     }
                 }
-                if (dk < 2 && clm_dk == 0 && agspec_live && max_dk >= 2) {
+                if (dk < 2 && clm_dk == 0 && agspec_live && max_dk >= 1) {
                     int64_t ag_buf[kMaxSpecDraft] = {};
+                    float ag_conf[kMaxSpecDraft] = {};
+                    const int splice_cap = std::min(max_dk, eff_verify_k);
                     const int ag_k = engine_.agspec_propose_draft(
-                        history.data(), n_hist, std::min(max_dk, eff_verify_k), ag_buf);
+                        history.data(), n_hist, splice_cap, ag_buf, ag_conf);
                     if (ag_k > 0) {
                         for (int i = 0; i < ag_k; ++i) clm_buf[i] = static_cast<int32_t>(ag_buf[i]);
                         const int ag_dk = trim_draft_barrier(clm_buf, ag_k);
@@ -5352,6 +5415,29 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             dk = ag_dk;
                             agspec_draft_used = true;
                             agspec_drafted = ag_dk;
+                            const auto sp_plan = hf::nemochonk::agspec::plan_mtp_splice_fill(
+                                static_cast<size_t>(dk), static_cast<size_t>(splice_cap));
+                            if (sp_plan.needs_mtp_fill && can_mtp &&
+                                (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
+                                int32_t mtp_pad_buf[kMaxSpecDraft] = {};
+                                const int mtp_req = std::min({static_cast<int>(sp_plan.target_k), max_dk, step_mtp_k_cap});
+                                const int mtp_n = (mtp_req > dk)
+                                    ? engine_draft_mtp(engine_, next_tok, pos, mtp_req, mtp_pad_buf)
+                                    : 0;
+                                if (mtp_n > dk) {
+                                    const auto spliced = hf::nemochonk::agspec::splice_sam_pad_mtp_chain(
+                                        draft_buf, static_cast<size_t>(dk), ag_conf[0],
+                                        mtp_pad_buf + dk, static_cast<size_t>(mtp_n - dk), nullptr,
+                                        static_cast<size_t>(splice_cap), sp_plan.target_k);
+                                    if (spliced.total_k > static_cast<size_t>(dk)) {
+                                        for (size_t si = 0; si < spliced.total_k; ++si) {
+                                            draft_buf[si] = spliced.tokens[si];
+                                        }
+                                        dk = trim_draft_barrier(draft_buf, static_cast<int>(spliced.total_k));
+                                        agspec_drafted = std::min(dk, static_cast<int>(spliced.sam_k));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -6689,7 +6775,9 @@ void NemoChonkHttpServer::run_cohort_batch(
                     ? static_cast<int32_t>(tok_.tool_calls_id())
                     : -1;
             const int32_t banned_tok2 = resolve_think_open_ban(lp.reasoning_effort, tok_.think_open_id(), V);
-            GreedyBanGuard ban_guard(engine_, banned_tok, banned_tok2);
+            float lp_eff_s = 0.50f, lp_auto_tau = 0.675f;
+            resolve_v4_effort_scalar_and_tau(lp.reasoning_effort, lp.persistent_mode, lp_eff_s, lp_auto_tau);
+            GreedyBanGuard ban_guard(engine_, banned_tok, banned_tok2, lp_eff_s, lp_auto_tau);
 
             const int ctx_cap = effective_max_ctx();
             const int suffix_cap = engine_batch_suffix_cap(engine_);

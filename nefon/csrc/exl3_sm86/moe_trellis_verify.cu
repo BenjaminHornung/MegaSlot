@@ -708,18 +708,47 @@ __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
     }
 
     auto acc_tile = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
-        uint32_t b0[M_CAP], b1[M_CAP];
-        #pragma unroll
-        for (int r = 0; r < M_CAP; ++r) {
-            const uint32_t* xr = x_cur + row_off[r];
-            b0[r] = LDS_X ? xr[0] : __ldg(xr);
-            b1[r] = LDS_X ? xr[4] : __ldg(xr + 4);
-        }
-        x_cur += 8;
-        #pragma unroll
-        for (int r = 0; r < M_CAP; ++r) {
-            d0[r] = dot2_f16_acc(a0, b0[r], dot2_f16_acc(a2, b1[r], d0[r]));
-            d2[r] = dot2_f16_acc(a1, b0[r], dot2_f16_acc(a3, b1[r], d2[r]));
+        if constexpr (M_CAP <= 4) {
+            uint32_t b0[M_CAP], b1[M_CAP];
+            #pragma unroll
+            for (int r = 0; r < M_CAP; ++r) {
+                const uint32_t* xr = x_cur + row_off[r];
+                b0[r] = LDS_X ? xr[0] : __ldg(xr);
+                b1[r] = LDS_X ? xr[4] : __ldg(xr + 4);
+            }
+            x_cur += 8;
+            #pragma unroll
+            for (int r = 0; r < M_CAP; ++r) {
+                d0[r] = dot2_f16_acc(a0, b0[r], dot2_f16_acc(a2, b1[r], d0[r]));
+                d2[r] = dot2_f16_acc(a1, b0[r], dot2_f16_acc(a3, b1[r], d2[r]));
+            }
+        } else {
+            // W64-CliffB: 4-row chunked activation burst for M_CAP >= 5 bounds live b0/b1 VGPRs
+            // to 8 (matching M_CAP=4) so 2-tile weight prefetch stays <= 96 VGPRs (16 w/S, 0 spills)
+            // with bit-identical per-row dot2_f16_acc accumulation order.
+            #pragma unroll
+            for (int r0 = 0; r0 < M_CAP; r0 += 4) {
+                uint32_t b0[4], b1[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (r0 + i < M_CAP) {
+                        const uint32_t* xr = x_cur + row_off[r0 + i];
+                        b0[i] = LDS_X ? xr[0] : __ldg(xr);
+                        b1[i] = LDS_X ? xr[4] : __ldg(xr + 4);
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (r0 + i < M_CAP) {
+                        d0[r0 + i] = dot2_f16_acc(a0, b0[i], dot2_f16_acc(a2, b1[i], d0[r0 + i]));
+                        d2[r0 + i] = dot2_f16_acc(a1, b0[i], dot2_f16_acc(a3, b1[i], d2[r0 + i]));
+                    }
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+            }
+            x_cur += 8;
         }
     };
 
@@ -759,12 +788,12 @@ __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
             acc_tile(a0, a1, a2, a3);
         }
     } else if constexpr (K_BITS == 5 || K_BITS == 8) {
-        // W31-1: 1x raw_buffer_load_b64 per tile (4x fewer LSU ops on K_BITS=5!) with
-        // zero-copy alternating ping-pong (BATCH2 for M<=4, 1-tile for M>=5 -> 0 vmcnt(0), 16 w/S!).
-        exl3_hip_run_u2_pp<K_BITS, NT, (M_CAP <= 4)>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, m5, p0, acc_tile);
+        // W31-1 + W64-CliffB: 1x raw_buffer_load_b64 per tile with zero-copy alternating
+        // 2-tile-batch ping-pong (BATCH2=true for all M_CAP=2..8; chunk-4 acc_tile keeps M=5..8 <= 96 VGPRs, 16 w/S!).
+        exl3_hip_run_u2_pp<K_BITS, NT, true>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, m5, p0, acc_tile);
     } else if constexpr (K_BITS == 4) {
-        // W31-1: zero-copy alternating ping-pong (4-tile M<=3, 2-tile M<=6, 1-tile M>=7 -> 16 w/S!).
-        exl3_hip_run_k4_pp<NT, (M_CAP <= 3) ? 4 : ((M_CAP <= 6) ? 2 : 1)>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, p0, acc_tile);
+        // W31-1 + W64-CliffB: zero-copy alternating ping-pong (4-tile M<=3, 2-tile M=4..8 -> <= 96 VGPRs, 16 w/S!).
+        exl3_hip_run_k4_pp<NT, (M_CAP <= 3) ? 4 : 2>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, p0, acc_tile);
     } else {
         for (int kt = k_start; kt < k_end; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -2060,6 +2089,45 @@ void wht128_in_single_f32_kernel(
     *reinterpret_cast<uint2*>(x_rot + static_cast<size_t>(m) * K + col) = out_v;
 }
 
+// W64-CliffB: Split-K dynamic LDS cap for s_x [M * slice_K] fp16.
+// - M==1: 32 KiB (unchanged), M==2..4: 16 KiB (bit-identical to baseline).
+// - M>=5 on HIP register-tiled dot2 (0 s_w static LDS, only 4 B s_is_last): raise to 32 KiB
+//   (overridable via NEFON_EXL3_M58_SMEM_CAP in [16, 48] KiB) so slice_K=2048 fits 3-6 CTAs/WGP
+//   on gfx1100's 128 KiB WGP LDS without falling back to the 3-kernel legacy path.
+static inline size_t exl3_splitk_lds_smem_cap(int M, bool use_hip_dot2) {
+    if (M == 1) return 32768ULL;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (M >= 5 && use_hip_dot2) {
+        static const size_t cap = []() -> size_t {
+            const char* s = hf::env::get("NEFON_EXL3_M58_SMEM_CAP");
+            if (s && s[0] != '\0') {
+                const int kb = std::clamp(std::atoi(s), 16, 48);
+                return static_cast<size_t>(kb) * 1024ULL;
+            }
+            return 32768ULL;
+        }();
+        return cap;
+    }
+#endif
+    (void)use_hip_dot2;
+    return 16384ULL;
+}
+
+// W64-CliffB: For M >= 5, if k_grid leaves slice_K > smem_cap (e.g. K=8192, k_grid=2 -> 40..64 KiB),
+// bump k_grid to the smallest exact divisor of k_blocks within max_kg that fits smem_cap.
+static inline int exl3_bump_kgrid_for_smem(
+    int k_grid, int k_blocks, int M, int max_kg, size_t smem_cap
+) {
+    if (M < 5 || k_grid <= 1 || k_blocks <= 1) return k_grid;
+    const int cap = std::min(k_blocks, max_kg);
+    for (int d = k_grid; d <= cap; ++d) {
+        if (k_blocks % d != 0) continue;
+        const size_t sx = static_cast<size_t>(M) * static_cast<size_t>((k_blocks / d) << 7) * sizeof(half);
+        if (sx <= smem_cap) return d;
+    }
+    return k_grid;
+}
+
 void launch_exl3_linear_f32(
     const float* x_f32,
     void* scratch,
@@ -2109,11 +2177,14 @@ void launch_exl3_linear_f32(
     const int base_ctas     = (w.out_features >> 4) / nw_cta;
     const int max_kg_mem    = std::max(1, static_cast<int>(
         (16ULL << 20) / (static_cast<size_t>(M) * static_cast<size_t>(w.out_features) * sizeof(float))));
-    const int k_grid        = exl3_pick_fused_sk_kgrid(
+    const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+    const size_t smem_cap   = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
+    int k_grid              = exl3_pick_fused_sk_kgrid(
         base_ctas, k_blocks, M, fused_reduce, max_kg_mem, env_target_ctas, nw_cta);
+    k_grid                  = exl3_bump_kgrid_for_smem(
+        k_grid, k_blocks, M, std::min(32, max_kg_mem), smem_cap);
     const int slice_K       = (k_blocks / k_grid) << 7;
     const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
-    const size_t smem_cap   = (M == 1) ? 32768ULL : 16384ULL;
 
     if (smem_x > smem_cap || k_grid == 1) {
         // Fallback when slice_K doesn't fit LDS or k_grid == 1
@@ -2133,7 +2204,6 @@ void launch_exl3_linear_f32(
     auto* partials = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * w.out_features);
     dim3 grid(base_ctas, k_grid);
 
-    const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
     const int done_bank = exl3_splitk_bank_for_stream(stream);
     auto launch_body = [&]<bool NT>() {
         exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
@@ -2525,7 +2595,7 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
     const int n_blocks128 = N >> 7;
     const int k_blocks    = K >> 7;
     const bool nt         = nefon_nontemporal_weight_loads(M, nt_override);
-    const size_t smem_cap = (M == 1) ? 32768ULL : 16384ULL;
+    const size_t smem_cap = exl3_splitk_lds_smem_cap(M, true);
     const int done_bank   = exl3_splitk_bank_for_stream(stream);
 
     auto dispatch_bits4568 = [&]<bool NT, bool USE_SK>(dim3 grid, size_t smem, float* partials, int k_grid) {
@@ -4337,16 +4407,18 @@ void launch_exl3_multi_linear_f32(
         const int wave_kg_cap   = (k_blocks >= 4 && base_ctas * (k_blocks / 2) >= 288)
             ? (k_blocks / 2) : 32;
         const bool no_overshoot = (env_multi_target <= 0 && fused_reduce && base_ctas >= 24 && k_blocks >= 12);
-        const int k_grid        = pick_exl3_kblk_divisor(
+        const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+        const size_t smem_cap   = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
+        int k_grid              = pick_exl3_kblk_divisor(
             base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}), no_overshoot);
+        k_grid                  = exl3_bump_kgrid_for_smem(
+            k_grid, k_blocks, M, std::min(32, max_kg_mem), smem_cap);
         const int slice_K       = (k_blocks / k_grid) << 7;
         const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
-        const size_t smem_cap   = (M == 1) ? 32768ULL : 16384ULL;
         if (k_grid > 1 && smem_x <= smem_cap) {
             ScratchBumpAllocator sb(scratch, 32ULL << 20);
             auto* partials = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * args.total_N);
             dim3 grid_m(base_ctas, k_grid);
-            const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
             const int done_bank = exl3_splitk_bank_for_stream(stream);
             auto launch_m = [&]<bool NT>() {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {

@@ -381,7 +381,10 @@ static void test_emission_forms() {
 
     AgspecConfig raw_cfg;
     raw_cfg.shadow_keep = raw_cfg.shadow_delete = raw_cfg.shadow_json = false;
-    AgspecCorpus raw_only(raw_cfg), agspec;  // default config: all shadow views on
+    raw_cfg.require_corroboration = false;
+    AgspecConfig ag_cfg;
+    ag_cfg.require_corroboration = false;  // isolate emission-form shadow recovery from 2-occ corroboration
+    AgspecCorpus raw_only(raw_cfg), agspec(ag_cfg);
     CHECK(raw_only.add_workspace_file(kSnippet, toy_tokenize));
     CHECK(agspec.add_workspace_file(kSnippet, toy_tokenize));
     CHECK(agspec.workspace().size() > 3 * raw_only.workspace().size());
@@ -457,28 +460,33 @@ static void test_emission_forms() {
 static void test_tiers() {
     std::printf("[6] session window + tiered retrieval\n");
     AgspecCorpus corp;
+    CHECK(corp.config().session_window == AgspecConfig::kDefaultSessionWindow);
     std::mt19937 rng(21);
     std::vector<int32_t> hist;
-    for (int i = 0; i < 10000; ++i) {
+    const int n_total = static_cast<int>(corp.config().session_window + corp.config().session_slack + 2000);
+    for (int i = 0; i < n_total; ++i) {
         const int32_t t = static_cast<int32_t>(rng() % 500) + 1000;
         hist.push_back(t);
         corp.session_append(t);
         CHECK(corp.session().size() < corp.config().session_window + corp.config().session_slack);
     }
     CHECK(corp.session().size() >= corp.config().session_window);
-    // The trailing 2048 tokens are always indexed.
+    // The trailing session_window (8192) tokens are always indexed.
     {
         bool ok = true;
-        for (size_t off = 0; off < 2048 - 32; off += 97) {
-            const size_t st = hist.size() - 2048 + off;
+        const size_t win = corp.config().session_window;
+        for (size_t off = 0; off < win - 32; off += 257) {
+            const size_t st = hist.size() - win + off;
             if (corp.session().find(hist.data() + st, 32) < 0) ok = false;
         }
         CHECK(ok);
         CHECK(corp.session().find(hist.data(), 32) < 0);  // far past the window: evicted
     }
-    CHECK(corp.session().memory_bytes() < 4096u * 100u);
+    CHECK(corp.session().memory_bytes() < (corp.config().session_window + corp.config().session_slack) * 100u);
 
-    AgspecCorpus c2;
+    AgspecConfig c2_cfg;
+    c2_cfg.require_corroboration = false;  // tier precedence & cross-tier dedup on short synthetic spans
+    AgspecCorpus c2(c2_cfg);
     for (int32_t t = 1; t <= 20; ++t) c2.session_append(t);
     std::vector<int32_t> g;
     for (int32_t t = 100; t <= 130; ++t) g.push_back(t);

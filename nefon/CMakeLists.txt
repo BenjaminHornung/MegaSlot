@@ -137,9 +137,16 @@ set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
 
 if(NEFON_USE_HIP)
     set_source_files_properties(${NEFON_GPU_SOURCES} PROPERTIES LANGUAGE HIP)
-    # Parallelize device LTO only for the large MoE translation unit.
-    set_property(SOURCE csrc/nemochonk/nemochonk_moe_pool.cu APPEND PROPERTY
-        COMPILE_OPTIONS "-Xoffload-linker;--lto-partitions=8")
+    # Wave-64: parallelize device LTO across the 5 heaviest HIP translation units.
+    foreach(_nefon_heavy_tu
+        csrc/nemochonk/nemochonk_moe_pool.cu
+        csrc/exl3_sm86/moe_trellis_verify.cu
+        csrc/nemochonk/nemochonk_kernels.cu
+        csrc/exl3_sm86/gemm_trellis_prefill.cu
+        csrc/nemochonk/nemochonk_engine.cu)
+        set_property(SOURCE ${_nefon_heavy_tu} APPEND PROPERTY
+            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-Xoffload-linker;--lto-partitions=16>")
+    endforeach()
 else()
     set_source_files_properties(
         csrc/exl3_sm86/moe_trellis_verify.cu
@@ -170,9 +177,9 @@ if(NEFON_USE_HIP)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         # W12-1 / W14-1 / W14-4: Enable host-only AVX-512 + VNNI + F16C for the
         # Ryzen 9 7950X3D co-processor DSA indexer & Sparse MQA inside nemochonk_engine.cu.
-        set_source_files_properties(
-            csrc/nemochonk/nemochonk_engine.cu
-            PROPERTIES
+        set_property(
+            SOURCE csrc/nemochonk/nemochonk_engine.cu
+            APPEND PROPERTY
                 COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-Xarch_host;-mavx512f;-Xarch_host;-mavx512dq;-Xarch_host;-mavx512vl;-Xarch_host;-mavx512bw;-Xarch_host;-mavx512vnni;-Xarch_host;-mf16c>"
         )
     endif()
@@ -1376,6 +1383,18 @@ if(BUILD_TESTING)
     target_include_directories(test_gsk_slab_plan_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_gsk_slab_plan_cpu COMMAND test_gsk_slab_plan_cpu)
+
+    # CPU-only: Wave-64 Track 1 Full-WMMA BT=32 GDP-H3 Block-WY CPU parity vs FP64 recurrence.
+    add_executable(test_w64_gdp_wy_wmma_bt32_cpu tests/test_w64_gdp_wy_wmma_bt32_cpu.cpp)
+    target_include_directories(test_w64_gdp_wy_wmma_bt32_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w64_gdp_wy_wmma_bt32_cpu COMMAND test_w64_gdp_wy_wmma_bt32_cpu)
+
+    # CPU-only: Wave-64 Track 5 Dinkelbach Wave-63 planner + AGSPEC-SAM 8K + 2-occ + backoff + MTP splice.
+    add_executable(test_w64_planner_sam8k_cpu tests/test_w64_planner_sam8k_cpu.cpp)
+    target_include_directories(test_w64_planner_sam8k_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w64_planner_sam8k_cpu COMMAND test_w64_planner_sam8k_cpu)
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

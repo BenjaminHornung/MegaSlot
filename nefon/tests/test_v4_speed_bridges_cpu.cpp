@@ -224,6 +224,11 @@ void test_step_zero() {
     ghost.fill(1.f);
     v::cd_cpu(cd.data(), base.data(), ghost.data(), draft.data());
     CHECK(std::memcmp(base.data(), draft.data(), sizeof(base)) == 0);
+    // Wave-64 P0 #1: inline-2x1 base == nullptr step-0 exact identity (preserves -0.0f).
+    std::array<float, dim> inline_v4 = base;
+    draft.fill(1.f);
+    v::cd_cpu(cd.data(), nullptr, inline_v4.data(), draft.data());
+    CHECK(std::memcmp(inline_v4.data(), draft.data(), sizeof(inline_v4)) == 0);
     v::dh_cpu(cd.data(), ghost.data(), logits.data());
     CHECK(std::all_of(logits.begin(), logits.end(), [](float x) {
         return std::bit_cast<uint32_t>(x) == 0u;
@@ -290,6 +295,14 @@ void test_nonzero_bridges() {
     const double si = activation / (1. + std::exp(-activation));
     CHECK(std::abs(draft.back() - (0.25 + 0.5 * 0.25 * si - 0.125 * 0.25)) < 1e-6);
     CHECK(std::equal(base.begin(), base.end() - 1, draft.begin()));
+    // Wave-64 P0 #1: inline-2x1 base == nullptr nonzero CD-DAB math check:
+    //   x = RMSNorm(v4) -> mid = SiLU(A_cd(x)) -> y = B_cd(mid) -> d = gamma*y + beta*v4 -> out = v4 + d.
+    std::array<float, dim> draft_inline{};
+    v::cd_cpu(cd, nullptr, ghost.data(), draft_inline.data());
+    const double act_in = 0.5 * rms(0.5);
+    const double si_in = act_in / (1. + std::exp(-act_in));
+    CHECK(std::abs(draft_inline.back() - (0.5 + 0.5 * 0.25 * si_in - 0.125 * 0.5)) < 1e-6);
+    CHECK(std::equal(ghost.begin(), ghost.end() - 1, draft_inline.begin()));
     std::vector<float> logits(vocab);
     v::dh_cpu(cd, ghost.data(), logits.data());
     CHECK(logits.back() == 0.0625f);

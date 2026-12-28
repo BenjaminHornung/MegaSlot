@@ -114,7 +114,7 @@ inline constexpr uint32_t kLmHeadTotalWgs = kLmHeadVocabSize / kLmHeadRowsPerWg;
 inline constexpr uint32_t kLmHeadWavesPerWg = 4u;
 inline constexpr uint32_t kLmHeadRowsPerWave = kLmHeadRowsPerWg / kLmHeadWavesPerWg; // 32
 inline constexpr uint32_t kLmHeadMaxBatchM = 17u;
-inline constexpr uint32_t kLmHeadArgmaxMaxM = 4u;
+inline constexpr uint32_t kLmHeadArgmaxMaxM = 8u;
 inline constexpr uint32_t kDolaApcMaxCandidates = 64u;
 
 inline constexpr uint32_t kTier6Bpw = 6u;
@@ -483,14 +483,14 @@ hipError_t launch_lm_head_tiered_654_top6_only(
 // Fused Tiered 6/5/4 lm_head + FP32->FP16 + mask_reserved_992_995 + banned_tok/2 + 2-stage Argmax
 // (W31-2: replaces launch_f32_to_f16 + lm_head_654 + mask_reserved_logits_992_995 + 2-stage argmax).
 //   - Accepts FP32 x_f32 [M, h_stride_elems] directly (params.h_in_f16 is ignored).
-//   - Supports M in [1, kLmHeadArgmaxMaxM] (1..4).
+//   - Supports M in [1, kLmHeadArgmaxMaxM] (1..8).
 //   - When d_logits_out == nullptr (pure greedy fast-path): NEVER writes logits to HBM
 //     (saves 1.15-4.6 MiB VRAM R/W per step); params.logits is ignored.
 //   - When d_logits_out != nullptr: also writes logits (reserved [992..995] set to -INFINITY
 //     when mask_reserved_992_995 is true, matching mask_reserved_logits_992_995) at stride
 //     logits_stride_elems.
 //   - Optional d_stage_vals / d_stage_idx ([M * 1152]): pass both non-null to use caller
-//     scratch, or both nullptr to use bounded static __device__ BSS (36 KiB, zero hipMalloc,
+//     scratch, or both nullptr to use bounded static __device__ BSS (72 KiB, zero hipMalloc,
 //     graph-safe). Passing only one non-null returns InvalidValue.
 //   - Strictly 2 launches on stream:
 //       1) 1,152 WGs x 128 thr (1 entry / WG / token -> 8 B per (m, wg))

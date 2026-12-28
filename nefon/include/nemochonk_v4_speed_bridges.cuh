@@ -189,14 +189,16 @@ inline void lc_cpu(const uint16_t* w, int pair, const float* z1, const float* z2
 inline void cd_cpu(const uint16_t* w, const float* base, const float* v4, float* out) {
     float x[3072], mid[64];
     for (int i = 0; i < 3072; i++)
-        x[i] = v4[i] - base[i];
+        x[i] = base ? (v4[i] - base[i]) : v4[i];
     normalize(x, 3072);
     for (int i = 0; i < 64; i++)
         mid[i] = v4_nested::detail::silu_f32(dot(w + i * 3072, x, 3072));
     for (int i = 0; i < 3072; i++) {
+        const float src = base ? base[i] : v4[i];
+        const float diff = base ? (v4[i] - base[i]) : v4[i];
         float d = fp32(w[gamma_cd + i]) * dot(w + cd_b + i * 64, mid, 64) +
-                  fp32(w[beta_cd + i]) * (v4[i] - base[i]);
-        out[i] = d == 0 ? base[i] : base[i] + d;
+                  fp32(w[beta_cd + i]) * diff;
+        out[i] = d == 0.f ? src : src + d;
     }
 }
 inline void dh_cpu(const uint16_t* w, const float* mtp, float* logits) {
@@ -309,6 +311,7 @@ void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, flo
                                  uint8_t* mask, int* d_any_active, float* d_prob_out, cudaStream_t stream);
 void launch_lc(const uint16_t* blob, int m, int pair, const uint8_t* mask, const float* z1, const float* z2,
                const float* r1, const float* r2, const uint16_t* keep, float* out, cudaStream_t stream);
+// base=nullptr selects inline 2x1 mode (aligns v4 directly; inactive rows copy v4).
 void launch_cd(const uint16_t* blob, int m, const uint8_t* mask, const float* base, const float* v4,
                float* out, cudaStream_t stream);
 void launch_dh(const uint16_t* blob, int m, const uint8_t* mask, const float* mtp, float* delta,

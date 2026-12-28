@@ -174,30 +174,39 @@ __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const ui
 template <bool DH>
 __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const uint8_t* mask,
                                                         const float* base, const float* v4, float* out) {
-    int row = blockIdx.x, t = threadIdx.x;
+    const int row = blockIdx.x, t = threadIdx.x;
     constexpr int rank = DH ? 16 : 64, width = DH ? 16384 : 3072;
-    base += row * 3072;
-    out += row * width;
+    const bool has_base = (base != nullptr);
+    if (has_base) base += size_t(row) * 3072u;
+    if constexpr (!DH) {
+        if (v4 != nullptr) v4 += size_t(row) * 3072u;
+    }
+    out += size_t(row) * size_t(width);
     if (row_inactive(mask, row)) {
+        const float* copy_src = DH ? nullptr : (has_base ? base : v4);
         const bool aligned16 =
-            ((reinterpret_cast<uintptr_t>(out) | (DH ? uintptr_t(0) : reinterpret_cast<uintptr_t>(base))) & 15u) == 0u;
+            ((reinterpret_cast<uintptr_t>(out) | (DH ? uintptr_t(0) : reinterpret_cast<uintptr_t>(copy_src))) & 15u) == 0u;
         if (aligned16) {
             constexpr int width4 = width / 4;
             float4* out4 = reinterpret_cast<float4*>(out);
-            const float4* base4 = DH ? nullptr : reinterpret_cast<const float4*>(base);
+            const float4* src4 = DH ? nullptr : reinterpret_cast<const float4*>(copy_src);
             const float4 zero4 = make_float4(0.f, 0.f, 0.f, 0.f);
             for (int i = t; i < width4; i += threads)
-                out4[i] = DH ? zero4 : base4[i];
+                out4[i] = DH ? zero4 : src4[i];
         } else {
             for (int i = t; i < width; i += threads)
-                out[i] = DH ? 0.f : base[i];
+                out[i] = DH ? 0.f : copy_src[i];
         }
         return;
     }
     __shared__ float x[3072], sums[waves], mid[rank];
-    if constexpr (!DH) v4 += row * 3072;
-    for (int i = t; i < 3072; i += threads)
-        x[i] = DH ? base[i] : v4[i] - base[i];
+    for (int i = t; i < 3072; i += threads) {
+        if constexpr (DH) {
+            x[i] = base[i];
+        } else {
+            x[i] = has_base ? (v4[i] - base[i]) : v4[i];
+        }
+    }
     if constexpr (!DH)
         rms(x, 3072, sums);
     else
@@ -213,8 +222,10 @@ __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const
             if constexpr (DH)
                 out[i] = y;
             else {
-                float d = fp32(w[gamma_cd + i]) * y + fp32(w[beta_cd + i]) * (v4[i] - base[i]);
-                out[i] = d == 0 ? base[i] : base[i] + d;
+                const float src = has_base ? base[i] : v4[i];
+                const float diff = has_base ? (v4[i] - base[i]) : v4[i];
+                float d = fp32(w[gamma_cd + i]) * y + fp32(w[beta_cd + i]) * diff;
+                out[i] = d == 0.f ? src : src + d;
             }
         }
     }
@@ -264,7 +275,8 @@ void launch_lc(const uint16_t* blob, int m, int pair, const uint8_t* mask, const
 }
 void launch_cd(const uint16_t* blob, int m, const uint8_t* mask, const float* base, const float* v4,
                float* out, cudaStream_t stream) {
-    if (m > 0) align_kernel<false><<<m, threads, 0, stream>>>(blob + cd_offset, mask, base, v4, out);
+    if (m > 0 && blob && v4 && out)
+        align_kernel<false><<<m, threads, 0, stream>>>(blob + cd_offset, mask, base, v4, out);
 }
 void launch_dh(const uint16_t* blob, int m, const uint8_t* mask, const float* mtp, float* delta,
                cudaStream_t stream) {

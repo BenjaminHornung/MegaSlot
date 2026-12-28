@@ -192,8 +192,9 @@ int main() {
         using hf::DraftSource;
         CostBasedDraftPlanner cp;
 
-        // Baseline k=0 utility = 1 / 7.03
-        check_near(cp.baseline_utility(), 1.0f / 7.03f, "CostBased baseline utility");
+        // Baseline k=0 utility = 1 / 8.68 (Wave-63 measured Core v7++ M=1 latency)
+        check_near(cp.baseline_utility(), 1.0f / CostBasedDraftPlanner::kWave63VerifyMs[0],
+                   "CostBased baseline utility");
 
         // Suffix3 starts below k=0 utility (conservative prior) so it is NOT selected cold.
         check(cp.best_k_for_source(DraftSource::Suffix3, 4) == 0,
@@ -283,8 +284,9 @@ int main() {
         // P2-5: should_extend_hybrid compares base and extended on same non-abstain basis.
         check(cp2.should_extend_hybrid(1, 2), "P2-5: should_extend_hybrid accepts profitable tail");
 
-        // FastMTP-v6-256 v3 calibration regression: never starve k=4..6 cold or after reset_session(),
-        // yet adapt downward cleanly on repeated 0/6 low-accept observations.
+        // FastMTP-v6-256 v3 + Wave-63 calibration regression: cold choose_best(max_k=6) never
+        // starves below M=4 (k=3) under Wave-63's real M=4->5 cliff (and never picks dominated k=2),
+        // yet adapts downward cleanly on repeated 0/6 low-accept observations.
         {
             CostBasedDraftPlanner cm;
             const CostBasedDraftPlanner::Candidate mcand[1] = {{DraftSource::Mtp, 6}};
@@ -292,8 +294,8 @@ int main() {
                        CostBasedDraftPlanner::DEFAULT_MTP_ABSTAIN,
                        "FastMTP v3: cold abstain_ema == 0.08");
             const auto d_cold = cm.choose_best(mcand, 1, /*allow_probe=*/false);
-            check(d_cold.source == DraftSource::Mtp && d_cold.k >= 5,
-                  "FastMTP v3: cold choose_best(max_k=6) picks k >= 5 at T_m1=7.03ms");
+            check(d_cold.source == DraftSource::Mtp && d_cold.k >= 3 && d_cold.k != 2,
+                  "FastMTP v3: cold choose_best(max_k=6) picks k >= 3 (never dominated k=2) at Wave-63 T_m1=8.68ms");
 
             // Check T_m1=9.5ms and 15.5ms (additive verify cost curves).
             for (float tm1 : {9.5f, 15.5f}) {
@@ -301,36 +303,37 @@ int main() {
                 ct.t_m1_ms = tm1;
                 ct.verify_cost_ms[0] = tm1;
                 for (int k = 1; k <= CostBasedDraftPlanner::MAX_K; ++k) {
-                    ct.verify_cost_ms[k] = tm1 + (CostBasedDraftPlanner::default_verify_cost(k) - 7.03f);
+                    ct.verify_cost_ms[k] = tm1 + (CostBasedDraftPlanner::default_verify_cost(k) -
+                                                  CostBasedDraftPlanner::kWave63VerifyMs[0]);
                 }
                 const auto dt = ct.choose_best(mcand, 1, /*allow_probe=*/false);
-                check(dt.source == DraftSource::Mtp && dt.k >= 5,
-                      "FastMTP v3: cold choose_best(max_k=6) picks k >= 5 at elevated T_m1");
+                check(dt.source == DraftSource::Mtp && dt.k >= 3 && dt.k != 2,
+                      "FastMTP v3: cold choose_best(max_k=6) picks k >= 3 at elevated T_m1");
             }
 
             // Downward adaptation on repeated 0/6 observations.
             cm.probe_budget_frac = 0.0f;
             for (int i = 0; i < 10; ++i) {
-                cm.record_outcome(DraftSource::Mtp, 6, 0, 2.9f, 13.71f, false);
+                cm.record_outcome(DraftSource::Mtp, 6, 0, 2.9f, 18.10f, false);
             }
             const auto d_mid = cm.choose_best(mcand, 1, /*allow_probe=*/true);
-            check(d_mid.k < d_cold.k,
-                  "FastMTP v3: 10x (0/6) adapts k downward");
+            check(d_mid.utility < d_cold.utility && d_mid.k <= d_cold.k,
+                  "FastMTP v3: 10x (0/6) lowers utility and never increases k");
             for (int i = 0; i < 20; ++i) {
-                cm.record_outcome(DraftSource::Mtp, 6, 0, 2.9f, 13.71f, false);
+                cm.record_outcome(DraftSource::Mtp, 6, 0, 2.9f, 18.10f, false);
             }
             const auto d_low = cm.choose_best(mcand, 1, /*allow_probe=*/true);
             check(d_low.source == DraftSource::None && d_low.k == 0,
                   "FastMTP v3: 30x (0/6) drops cleanly to k=0");
 
-            // reset_session() restores optimistic k >= 5 prior and abstain_ema=0.08.
+            // reset_session() restores optimistic k >= 3 prior and abstain_ema=0.08.
             cm.reset_session();
             check_near(cm.sources[static_cast<int>(DraftSource::Mtp)].abstain_ema,
                        CostBasedDraftPlanner::DEFAULT_MTP_ABSTAIN,
                        "FastMTP v3: reset_session restores abstain_ema == 0.08");
             const auto d_rst = cm.choose_best(mcand, 1, /*allow_probe=*/false);
-            check(d_rst.source == DraftSource::Mtp && d_rst.k >= 5,
-                  "FastMTP v3: reset_session restores k >= 5");
+            check(d_rst.source == DraftSource::Mtp && d_rst.k >= 3 && d_rst.k != 2,
+                  "FastMTP v3: reset_session restores k >= 3");
         }
     }
 

@@ -1373,7 +1373,7 @@ lm_head_tiered_654_batched_kernel(
 //     = 2,960 B LDS, 16 waves/SIMD!) with float2 -> __float22half2_rn stage_ring (4x fewer
 //     h reloads and __syncthreads() barriers than batched<4>!).
 //   - Strictly 2 launches: stage1 (1,152 WGs x 128 thr) -> stage2 (M WGs x 128 thr).
-//   - Static BSS fallback scratch: 4 * 1152 * 8 B = 36 KiB (zero hipMalloc, graph-safe).
+//   - Static BSS fallback scratch: 8 * 1152 * 8 B = 72 KiB (zero hipMalloc, graph-safe).
 // ============================================================================
 __device__ float g_lm654_argmax_vals[kLmHeadArgmaxMaxM * kLmHeadTotalWgs];
 __device__ int32_t g_lm654_argmax_idx[kLmHeadArgmaxMaxM * kLmHeadTotalWgs];
@@ -1717,8 +1717,8 @@ lm_head_tiered_654_1dispatch_argmax_batched_kernel(
     float* __restrict__ d_stage_vals,      // [M, 1152]
     int32_t* __restrict__ d_stage_idx)     // [M, 1152]
 {
-    static_assert(BM >= 2 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [2, 4]");
-    constexpr uint32_t kTileJ = 4u; // 4 rows share 1 ring load & 1 __syncthreads() (4x fewer barriers!)
+    static_assert(BM >= 2 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [2, 8]");
+    constexpr uint32_t kTileJ = (BM <= 4) ? 4u : 2u; // 4 rows (BM<=4) or 2 rows (BM=5..8) share 1 ring load & 1 __syncthreads()
     static_assert((kLmHeadRowsPerWave % kTileJ) == 0u, "kTileJ must divide rows per wave");
 
     const uint32_t tid = threadIdx.x;
@@ -1952,7 +1952,7 @@ lm_head_tiered_654_fast_argmax_kernel(
     float* __restrict__ d_stage_vals,      // [BM, 1152]
     int32_t* __restrict__ d_stage_idx)     // [BM, 1152]
 {
-    static_assert(BM >= 1 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [1, 4]");
+    static_assert(BM >= 1 && BM <= 4, "BM must be in [1, 4]");
     static_assert((kLmHeadRowsPerWave & 1u) == 0u, "kLmHeadRowsPerWave must be even");
     static_assert((kLmHeadRingsPerRow & 1u) == 0u, "kLmHeadRingsPerRow must be even");
 
@@ -2181,6 +2181,256 @@ lm_head_tiered_654_fast_argmax_kernel(
     }
 }
 
+// W64-T2: Zero-Spill High-Bandwidth Tiered 6/5/4 Fused Argmax Kernel for BM in {5, 6, 7, 8}
+//   - Preserves M=1..4 kernel (lm_head_tiered_654_fast_argmax_kernel<1..4>) 100% bit-identical.
+//   - Keeps the exact single-pass 271.12 MiB weight stream, 1-barrier h_lds[BM][3072] staging,
+//     zero ring_lds, 2-row ping-pong software pipeline, and 0-ULP identical FMA order.
+//   - Holds running per-wave (best_v, best_i) in s_wmax/s_widx (saves 2*BM = 10..16 live VGPRs)
+//     and schedules per-m LDS loads sequentially via sched_barrier to stay <= 120 VGPR, 0/0 spills.
+template <int BM, bool WRITE_LOGITS>
+__global__ void __launch_bounds__(128)
+lm_head_tiered_654_fast_argmax_wide_kernel(
+    const float* __restrict__ x_f32,       // [BM, h_stride_elems] FP32 hidden states
+    const uint32_t* __restrict__ w6_buf,   // Tier-6 slab (8-B aligned)
+    const uint32_t* __restrict__ w5_buf,   // Tier-5 slab (8-B aligned)
+    const uint32_t* __restrict__ w4_buf,   // Tier-4 slab (8-B aligned)
+    const float* __restrict__ row_sc,      // [147456] per-row scale (sorted order)
+    const uint32_t* __restrict__ inv_perm, // [147456] sorted_row -> original_vocab_id
+    uint32_t g6_end_wg,
+    uint32_t g5_end_wg,
+    uint32_t h_stride_elems,
+    uint32_t mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    float* __restrict__ d_logits_out,      // unused when !WRITE_LOGITS
+    uint32_t logits_stride_elems,
+    float* __restrict__ d_stage_vals,      // [BM, 1152]
+    int32_t* __restrict__ d_stage_idx)     // [BM, 1152]
+{
+    static_assert(BM >= 5 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [5, 8]");
+    static_assert((kLmHeadRowsPerWave & 1u) == 0u, "kLmHeadRowsPerWave must be even");
+    static_assert((kLmHeadRingsPerRow & 1u) == 0u, "kLmHeadRingsPerRow must be even");
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = lm654_readfirstlane_u32(blockIdx.x);
+    const uint32_t wave = lm654_readfirstlane_u32(tid >> 5);
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = lane << 3;
+    const size_t h_stride = static_cast<size_t>(h_stride_elems);
+    const size_t l_stride = static_cast<size_t>(logits_stride_elems);
+
+    // Total LDS: BM=5: 30,880 B (4 CTA/WGP), BM=6: 37,056 B (3 CTA/WGP),
+    //            BM=7: 43,232 B (3 CTA/WGP), BM=8: 49,408 B (2 CTA/WGP).
+    __shared__ alignas(16) uint16_t h_lds[BM][kLmHeadHiddenDim];
+    __shared__ float s_wmax[BM][kLmHeadWavesPerWg];
+    __shared__ int32_t s_widx[BM][kLmHeadWavesPerWg];
+
+    const bool x_aligned16 =
+        ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u) && ((h_stride_elems & 3u) == 0u);
+    if (x_aligned16) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            const float4* x4 = reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * h_stride);
+            uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+            #pragma unroll
+            for (uint32_t i = tid; i < kLmHeadHiddenDim / 4u; i += kLmHeadRowsPerWg) {
+                const float4 v = x4[i];
+                h4[i] = make_uint2(
+                    lm654_f32x2_to_f16x2_bits(v.x, v.y),
+                    lm654_f32x2_to_f16x2_bits(v.z, v.w));
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+            for (uint32_t i = tid; i < kLmHeadHiddenDim; i += kLmHeadRowsPerWg) {
+                h_lds[m][i] = __builtin_bit_cast(uint16_t, __float2half_rn(xm[i]));
+            }
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            s_wmax[m][wave] = -FLT_MAX;
+            s_widx[m][wave] = 0x7FFFFFFF;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t row_base = lm654_readfirstlane_u32(wg_id * kLmHeadRowsPerWg + wave * kLmHeadRowsPerWave);
+
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+    const lm654_buf_rsrc_t inv_rsrc = lm654_make_buf_rsrc(inv_perm);
+    const lm654_buf_rsrc_t sc_rsrc = lm654_make_buf_rsrc(row_sc);
+#endif
+
+    auto finish_pair = [&](uint32_t srow0, uint32_t srow1,
+                           const float acc0[BM], const float acc1[BM]) {
+        uint32_t orig0 = 0u, orig1 = 0u;
+        float sc0 = 0.0f, sc1 = 0.0f;
+        if (lane == 0u) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+            const uint32_t off0 = srow0 << 2;
+            const uint32_t off1 = srow1 << 2;
+            orig0 = lm654_buf_load_u32_cached(inv_rsrc, 0u, off0);
+            sc0 = __builtin_bit_cast(float, lm654_buf_load_u32_cached(sc_rsrc, 0u, off0));
+            orig1 = lm654_buf_load_u32_cached(inv_rsrc, 0u, off1);
+            sc1 = __builtin_bit_cast(float, lm654_buf_load_u32_cached(sc_rsrc, 0u, off1));
+#else
+            orig0 = inv_perm[srow0];
+            sc0 = row_sc[srow0];
+            orig1 = inv_perm[srow1];
+            sc1 = row_sc[srow1];
+#endif
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            const float s0 = wave32_sum_reduce(acc0[m]);
+            const float s1 = wave32_sum_reduce(acc1[m]);
+            if (lane == 0u) {
+                const float v0 = s0 * sc0;
+                const float v1 = s1 * sc1;
+                if constexpr (WRITE_LOGITS) {
+                    const bool r0 = (mask_reserved_992_995 != 0u && orig0 >= 992u && orig0 <= 995u);
+                    const bool r1 = (mask_reserved_992_995 != 0u && orig1 >= 992u && orig1 <= 995u);
+                    d_logits_out[static_cast<size_t>(m) * l_stride + orig0] = r0 ? -INFINITY : v0;
+                    d_logits_out[static_cast<size_t>(m) * l_stride + orig1] = r1 ? -INFINITY : v1;
+                }
+                float bv = s_wmax[m][wave];
+                int32_t bi = s_widx[m][wave];
+                lm654_argmax_update(v0, orig0, mask_reserved_992_995, banned_tok, banned_tok2, bv, bi);
+                lm654_argmax_update(v1, orig1, mask_reserved_992_995, banned_tok, banned_tok2, bv, bi);
+                s_wmax[m][wave] = bv;
+                s_widx[m][wave] = bi;
+            }
+        }
+    };
+
+    auto run_tier = [&]<uint32_t BPW>(const uint32_t* w_buf, uint32_t tier_base) {
+        constexpr uint32_t kWords = (kLmHeadWeightsPerRing * BPW) / 32u;
+        constexpr uint32_t kRingBytes = kWords << 2;
+        constexpr uint32_t kRowBytes = kLmHeadRingsPerRow * kRingBytes;
+        const Dh16RingPerm<BPW> perm = dh16_make_ring_perm<BPW>(lane);
+        const uint32_t voff = (BPW == 4u) ? (perm.load_lane << 2) : (perm.load_lane << 3);
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        const lm654_buf_rsrc_t w_src = lm654_make_buf_rsrc(w_buf);
+#else
+        const uint32_t* w_src = w_buf;
+#endif
+
+        auto consume_pair = [&](uint2 p0, uint2 p1, uint32_t r,
+                                float acc0[BM], float acc1[BM]) {
+            uint32_t s0[8], s1[8];
+            dh16_extract_ring_states<BPW>(p0, perm, s0);
+            dh16_extract_ring_states<BPW>(p1, perm, s1);
+            const float2 w0_01 = dh16_decode_mul1_pair_f32(s0[0], s0[1]);
+            const float2 w0_23 = dh16_decode_mul1_pair_f32(s0[2], s0[3]);
+            const float2 w0_45 = dh16_decode_mul1_pair_f32(s0[4], s0[5]);
+            const float2 w0_67 = dh16_decode_mul1_pair_f32(s0[6], s0[7]);
+            const float2 w1_01 = dh16_decode_mul1_pair_f32(s1[0], s1[1]);
+            const float2 w1_23 = dh16_decode_mul1_pair_f32(s1[2], s1[3]);
+            const float2 w1_45 = dh16_decode_mul1_pair_f32(s1[4], s1[5]);
+            const float2 w1_67 = dh16_decode_mul1_pair_f32(s1[6], s1[7]);
+            const uint32_t h_off = r * kLmHeadWeightsPerRing + col8;
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                const uint4 hv = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
+                const float2 f01 = __half22float2(__builtin_bit_cast(__half2, hv.x));
+                const float2 f23 = __half22float2(__builtin_bit_cast(__half2, hv.y));
+                const float2 f45 = __half22float2(__builtin_bit_cast(__half2, hv.z));
+                const float2 f67 = __half22float2(__builtin_bit_cast(__half2, hv.w));
+                acc0[m] = __fmaf_rn(w0_01.x, f01.x, acc0[m]);
+                acc0[m] = __fmaf_rn(w0_01.y, f01.y, acc0[m]);
+                acc0[m] = __fmaf_rn(w0_23.x, f23.x, acc0[m]);
+                acc0[m] = __fmaf_rn(w0_23.y, f23.y, acc0[m]);
+                acc0[m] = __fmaf_rn(w0_45.x, f45.x, acc0[m]);
+                acc0[m] = __fmaf_rn(w0_45.y, f45.y, acc0[m]);
+                acc0[m] = __fmaf_rn(w0_67.x, f67.x, acc0[m]);
+                acc0[m] = __fmaf_rn(w0_67.y, f67.y, acc0[m]);
+                acc1[m] = __fmaf_rn(w1_01.x, f01.x, acc1[m]);
+                acc1[m] = __fmaf_rn(w1_01.y, f01.y, acc1[m]);
+                acc1[m] = __fmaf_rn(w1_23.x, f23.x, acc1[m]);
+                acc1[m] = __fmaf_rn(w1_23.y, f23.y, acc1[m]);
+                acc1[m] = __fmaf_rn(w1_45.x, f45.x, acc1[m]);
+                acc1[m] = __fmaf_rn(w1_45.y, f45.y, acc1[m]);
+                acc1[m] = __fmaf_rn(w1_67.x, f67.x, acc1[m]);
+                acc1[m] = __fmaf_rn(w1_67.y, f67.y, acc1[m]);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+            }
+        };
+
+        for (uint32_t j = 0u; j < kLmHeadRowsPerWave; j += 2u) {
+            const uint32_t srow0 = lm654_readfirstlane_u32(row_base + j);
+            const uint32_t srow1 = lm654_readfirstlane_u32(srow0 + 1u);
+            const uint32_t lrow0 = lm654_readfirstlane_u32(srow0 - tier_base);
+            uint32_t soff0 = lm654_readfirstlane_u32(lrow0 * kRowBytes);
+            uint32_t soff1 = lm654_readfirstlane_u32(soff0 + kRowBytes);
+
+            float acc0[BM], acc1[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                acc0[m] = 0.0f;
+                acc1[m] = 0.0f;
+            }
+
+            uint2 a0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+            uint2 a1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+            soff0 += kRingBytes;
+            soff1 += kRingBytes;
+            uint32_t r = 0u;
+            #pragma clang loop unroll(disable)
+            for (; r + 2u < kLmHeadRingsPerRow; r += 2u) {
+                const uint2 b0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+                const uint2 b1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+                soff0 += kRingBytes;
+                soff1 += kRingBytes;
+                consume_pair(a0, a1, r, acc0, acc1);
+                a0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+                a1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+                soff0 += kRingBytes;
+                soff1 += kRingBytes;
+                consume_pair(b0, b1, r + 1u, acc0, acc1);
+            }
+            const uint2 b0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+            const uint2 b1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+            consume_pair(a0, a1, r, acc0, acc1);
+            consume_pair(b0, b1, r + 1u, acc0, acc1);
+
+            finish_pair(srow0, srow1, acc0, acc1);
+        }
+    };
+
+    if (wg_id < g6_end_wg) {
+        run_tier.template operator()<6u>(w6_buf, 0u);
+    } else if (wg_id < g5_end_wg) {
+        run_tier.template operator()<5u>(w5_buf, g6_end_wg * kLmHeadRowsPerWg);
+    } else {
+        run_tier.template operator()<4u>(w4_buf, g5_end_wg * kLmHeadRowsPerWg);
+    }
+
+    __syncthreads();
+    if (tid < static_cast<uint32_t>(BM)) {
+        const uint32_t m = tid;
+        float fv = s_wmax[m][0];
+        int32_t fi = s_widx[m][0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < kLmHeadWavesPerWg; ++w) {
+            const float ov = s_wmax[m][w];
+            const int32_t oi = s_widx[m][w];
+            if (ov > fv || (ov == fv && oi < fi)) {
+                fv = ov;
+                fi = oi;
+            }
+        }
+        const size_t o = static_cast<size_t>(m) * kLmHeadTotalWgs + wg_id;
+        d_stage_vals[o] = fv;
+        d_stage_idx[o] = fi;
+    }
+}
+
 static inline bool lm_head_654_fast_batch_enabled() noexcept {
     static const bool en = []() {
         const char* s = std::getenv("NEFON_LM_HEAD_654_FAST_BATCH");
@@ -2190,7 +2440,7 @@ static inline bool lm_head_654_fast_batch_enabled() noexcept {
     return en;
 }
 
-// Stage 2: 1 WG per token (M=1..4) reduces the 1,152 per-WG (max_val, max_idx) pairs.
+// Stage 2: 1 WG per token (M=1..8) reduces the 1,152 per-WG (max_val, max_idx) pairs.
 // 128 threads x 9 iterations = 1,152 exact (0 tail branches), 32 B LDS.
 __global__ void __launch_bounds__(128)
 lm_head_tiered_654_argmax_stage2_kernel(
@@ -4119,11 +4369,32 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
                     nullptr, ls, stage_vals, stage_idx);
             }
         };
+        auto launch_fast_wide = [&]<int BM>() {
+            if (d_logits_out != nullptr) {
+                hipLaunchKernelGGL(
+                    (lm_head_tiered_654_fast_argmax_wide_kernel<BM, true>),
+                    grid1, block1, 0, stream,
+                    x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                    p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                    d_logits_out, ls, stage_vals, stage_idx);
+            } else {
+                hipLaunchKernelGGL(
+                    (lm_head_tiered_654_fast_argmax_wide_kernel<BM, false>),
+                    grid1, block1, 0, stream,
+                    x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                    p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                    nullptr, ls, stage_vals, stage_idx);
+            }
+        };
         switch (M) {
             case 1: launch_fast.template operator()<1>(); break;
             case 2: launch_fast.template operator()<2>(); break;
             case 3: launch_fast.template operator()<3>(); break;
-            default: launch_fast.template operator()<4>(); break;
+            case 4: launch_fast.template operator()<4>(); break;
+            case 5: launch_fast_wide.template operator()<5>(); break;
+            case 6: launch_fast_wide.template operator()<6>(); break;
+            case 7: launch_fast_wide.template operator()<7>(); break;
+            default: launch_fast_wide.template operator()<8>(); break;
         }
     } else if (M == 1) {
         if (d_logits_out != nullptr) {
@@ -4140,6 +4411,23 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
                 x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
                 p.g6_end_wg, p.g5_end_wg, uMaskRes, banned_tok, banned_tok2,
                 nullptr, stage_vals, stage_idx);
+        }
+    } else if (M <= 4) {
+        const uint32_t uM = static_cast<uint32_t>(M);
+        if (d_logits_out != nullptr) {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<4, true>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                d_logits_out, ls, stage_vals, stage_idx);
+        } else {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<4, false>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                nullptr, ls, stage_vals, stage_idx);
         }
     } else {
         const uint32_t uM = static_cast<uint32_t>(M);

@@ -440,6 +440,15 @@ public:
     // Second, independent greedy ban ([THINK] at reasoning_effort=none); -1 = off.
     void set_greedy_banned_token2(int32_t tok) noexcept { greedy_banned_tok2_ = tok; }
     void set_v4_skip_request(bool skip) noexcept { v4_skip_request_ = skip; }
+    // Wave-64 P0 #2: pass request reasoning_effort scalar [0..1] and calibrated auto tau
+    // (honored whenever NEFON_V4_PRE_BLOCK2_TAU is unset/auto).
+    void set_v4_request_effort(float effort_scalar, float auto_tau) noexcept {
+        v4_request_effort_scalar_ = std::isfinite(effort_scalar) ? std::clamp(effort_scalar, 0.0f, 1.0f) : 0.50f;
+        v4_request_auto_tau_ = std::isfinite(auto_tau) ? std::clamp(auto_tau, 0.0f, 1.0f) : 0.675f;
+    }
+    float active_v4_pre_block2_tau() const noexcept {
+        return v4_pre_block2_tau_explicit_ ? v4_pre_block2_tau_ : v4_request_auto_tau_;
+    }
     int32_t greedy_banned_token2() const noexcept { return greedy_banned_tok2_; }
     int gdp_ring_slots() const noexcept { return gdp_ring_slots_; }
     int gdp_ring_slot() const noexcept { return gdp_ring_slot_; }
@@ -833,6 +842,7 @@ private:
         bool stride_is_refresh = false;
         int stride_r_base = -2; // -2=non-stride, -1=pure_stride refresh, >=0=pure_stride reuse r_base
         bool v4_active = true;
+        float v4_gate_tau = -1.0f;
         uint64_t last_use = 0;
     };
     static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 16;
@@ -907,6 +917,7 @@ private:
         bool stride_is_refresh = false;
         int stride_r_base = -2; // -2=non-stride, -1=pure_stride refresh, >=0=pure_stride reuse r_base
         bool v4_active = true;
+        float v4_gate_tau = -1.0f;
         uint64_t last_use = 0;
     };
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 16;
@@ -2410,6 +2421,7 @@ private:
     bool gdp_wy_prefill_ = false;
     bool gdp_wy_wmma_c16_ = false;
     bool gdp_wy_fp16_bt16_ = false;
+    bool gdp_wy_wmma_bt32_ = false;
     bool dsa_idx_bf16_fused_ = true;
     bool dsa_kv_cross_prefetch_ = true;
     bool kv_prefetch_active_ = false;
@@ -2777,13 +2789,17 @@ private:
     size_t v4_batch_gdp_delta_g_off_ = 0;
     size_t v4_batch_gdp_delta_qkv_off_ = 0;
     int v4_batch_gdp_delta_max_drafts_ = 0;
-    // Wave-58 V4 Same-Step Commit/Ghost Speed Bridges (NEFON_V4_SPEED_BRIDGES=1 opt-in)
+    // Wave-58/64 V4 Same-Step Commit/Ghost Speed Bridges (NEFON_V4_SPEED_BRIDGES=1 opt-in)
     bool v4_speed_enabled_ = false;
     bool v4_speed_has_gate_ = false;
     bool v4_speed_has_lc_ = false;
     bool v4_speed_has_cd_ = false;
     bool v4_speed_has_dh_ = false;
     float v4_pre_block2_tau_ = 0.50f;
+    bool v4_pre_block2_tau_explicit_ = false;
+    float v4_request_effort_scalar_ = 0.50f;  // none=0.0, low=0.25, med=0.50, high=0.75, max/persist=1.0
+    float v4_request_auto_tau_ = 0.675f;      // auto tau when NEFON_V4_PRE_BLOCK2_TAU is unset
+    bool v4_speed_mask_computed_for_step_ = false;
     int v4_speed_row_cap_ = 0;
     uint16_t* d_v4_speed_blob_ = nullptr;    // arena-allocated before freeze()
     uint16_t* d_v4_h_keep_fp16_ = nullptr;   // [8, v4_speed_row_cap_, 768] FP16 bits
@@ -2792,6 +2808,15 @@ private:
     uint8_t* d_v4_speed_mask_ = nullptr;     // [v4_speed_row_cap_] active byte mask
     float* d_v4_cd_out_ = nullptr;           // [v4_speed_row_cap_, 3072] FP32
     float* d_v4_dh_delta_ = nullptr;         // [v4_speed_row_cap_, 16384] FP32
+    float* d_v4_gate_scalars_ = nullptr;     // [8, 4] FP32 (128 B outside arena_)
+    float* h_v4_gate_scalars_pinned_ = nullptr; // [8, 4] FP32 pinned host staging
+    float v4_prev_draft_probs_[8] = {};      // causal per-draft-step top-1 probs from previous draft
+    int v4_prev_draft_prob_count_ = 0;
+    float v4_prev_step_entropy_ = 0.0f;      // causal previous target step nat entropy [0, 12]
+    void upload_v4_gate_scalars(int M) noexcept;
+    void update_v4_prev_step_entropy_from_logits(const float* logits, int V) noexcept;
+    void update_v4_prev_step_entropy_from_topk(const TopKLogprobRowOut& row) noexcept;
+    void sync_v4_speed_mask_row0(int src_row) noexcept;
     void release_v4_speed_bridges() noexcept;
     int longctx_8m_l3_mode_ = 0; // 0=off, 1=vcache, 2=hashneedle, 3=hybrid
     std::unique_ptr<longctx_8m_hub::LongCtx8MHub> longctx_8m_hub_;

@@ -249,6 +249,23 @@ struct CostBasedDraftPlanner {
     static constexpr float MAX_SURV            = 0.99f;
     static constexpr float DEFAULT_MTP_ABSTAIN = 0.08f;
 
+    // Wave-63 measured Core v7++ verify latencies T_verify(M = K + 1) in ms:
+    //   M=1 (K=0): 8.68, M=2 (K=1): 10.49, M=3 (K=2): 12.70 (strictly dominated by M=4),
+    //   M=4 (K=3): 12.68, M=5 (K=4): 15.64 (M=4->5 cliff), M=6 (K=5): 17.75,
+    //   M=7 (K=6): 18.10, M=8 (K=7): 19.00.
+    static constexpr float kWave63VerifyMs[MAX_K + 1] = {
+        8.68f, 10.49f, 12.70f, 12.68f, 15.64f, 17.75f, 18.10f, 19.00f
+    };
+
+    struct DynamicKResult {
+        int   k                = 0;     // Optimal draft length K in [0..k_max] (M = K + 1)
+        int   verify_rows      = 1;     // M = K + 1
+        float expected_tokens  = 1.0f;  // E[L(K)] = 1 + sum_{j=0}^{K-1} S_j
+        float cost_ms          = 0.0f;  // T_verify(K + 1) + T_draft(K)
+        float utility          = 0.0f;  // E[L(K)] / T(K) in tok/ms
+        int   dinkelbach_iters = 0;     // Exact Dinkelbach iterations until F(lambda) == 0
+    };
+
     struct SourceState {
         float    prior_surv[MAX_K]    = {};
         float    surv_ema[MAX_K]      = {};
@@ -276,8 +293,8 @@ struct CostBasedDraftPlanner {
 
     SourceState sources[NUM_SOURCES] = {};
 
-    // Online wall-clock cost tables (milliseconds).
-    float    t_m1_ms                        = 7.03f;
+    // Online wall-clock cost tables (milliseconds), seeded with Wave-63 measured Core v7++ curve.
+    float    t_m1_ms                        = kWave63VerifyMs[0];
     uint32_t m1_obs                         = 0;
     uint8_t  m1_outlier_streak              = 0;
     float    verify_cost_ms[MAX_K + 1]      = {};
@@ -307,10 +324,13 @@ struct CostBasedDraftPlanner {
         reset_all();
     }
 
+    static constexpr float wave63_verify_cost(int k) noexcept {
+        const int ck = (k < 0) ? 0 : ((k > MAX_K) ? MAX_K : k);
+        return kWave63VerifyMs[ck];
+    }
+
     static float default_verify_cost(int k) noexcept {
-        k = std::max(0, std::min(k, MAX_K));
-        if (k == 0) return 7.03f;
-        return 8.61f + 1.02f * static_cast<float>(k - 1);
+        return wave63_verify_cost(k);
     }
 
     static float default_mtp_draft_cost(int k) noexcept {
@@ -428,7 +448,7 @@ struct CostBasedDraftPlanner {
         for (int i = 0; i < NUM_SOURCES; ++i) {
             init_source_priors(static_cast<DraftSource>(i));
         }
-        t_m1_ms = 7.03f;
+        t_m1_ms = kWave63VerifyMs[0];
         m1_obs = 0;
         m1_outlier_streak = 0;
         tree_row_ms = 1.02f;
@@ -472,8 +492,192 @@ struct CostBasedDraftPlanner {
     }
 
     float baseline_utility() const noexcept {
-        const float t = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : 7.03f;
+        const float t = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : kWave63VerifyMs[0];
         return 1.0f / t;
+    }
+
+    // Online EMA latency calibration hook for verify width M = k + 1.
+    // Converges smoothly from Wave-63 defaults to live post-Wave-64 latencies as M=5..8 drop.
+    void observe_verify_latency(int k, float verify_ms) noexcept {
+        if (k < 0 || k > MAX_K) return;
+        if (!(std::isfinite(verify_ms) && verify_ms > 0.1f && verify_ms < 500.0f)) return;
+        if (k == 0) {
+            record_m1(verify_ms);
+            return;
+        }
+        elapsed_decode_ms += verify_ms;
+        update_cost_ema(verify_cost_ms[k], verify_obs[k], verify_outlier_streak[k], verify_ms);
+    }
+
+    // Seed/replace the verify latency curve (e.g. startup micro-profiler or post-Wave-64 curve).
+    void set_verify_cost_table(const float* ms_table, int count) noexcept {
+        if (!ms_table || count <= 0) return;
+        const int n = std::min(count, MAX_K + 1);
+        for (int k = 0; k < n; ++k) {
+            if (std::isfinite(ms_table[k]) && ms_table[k] > 0.05f && ms_table[k] < 500.0f) {
+                verify_cost_ms[k] = ms_table[k];
+                verify_obs[k] = 0;
+                verify_outlier_streak[k] = 0;
+            }
+        }
+        t_m1_ms = verify_cost_ms[0];
+        m1_obs = 0;
+        m1_outlier_streak = 0;
+    }
+
+    void load_wave63_defaults() noexcept {
+        set_verify_cost_table(kWave63VerifyMs, MAX_K + 1);
+    }
+
+    // Exact Dinkelbach fractional programming over K in [0..k_max]:
+    //   K* = argmax_{K in 0..k_max} E[L(K)] / (T_verify(K + 1) + T_draft(K))
+    // where surv[j] = P(accepted >= j + 1) (enforced monotonically non-increasing in [0, 1]).
+    // Under the Wave-63 curve (T(3)=12.68 < T(2)=12.70), strictly dominated K=2 (M=3) is
+    // NEVER selected over K=3 (M=4) whenever k_max >= 3 and T_draft(3) - T_draft(2) < 0.02 ms.
+    DynamicKResult select_dynamic_k_from_survival(
+        const float* surv,
+        int k_max,
+        const float* draft_ms = nullptr) const noexcept
+    {
+        const int cap = std::max(0, std::min(k_max, MAX_K));
+        double e_tok[MAX_K + 1];
+        double t_ms[MAX_K + 1];
+        e_tok[0] = 1.0;
+        t_ms[0]  = static_cast<double>(verify_cost(0));
+        double prev_s = 1.0;
+        for (int k = 1; k <= cap; ++k) {
+            double s = 0.0;
+            if (surv) {
+                const float raw = surv[k - 1];
+                if (std::isfinite(raw)) {
+                    s = std::clamp(static_cast<double>(raw), 0.0, 1.0);
+                }
+            }
+            if (s > prev_s) s = prev_s;
+            prev_s = s;
+            e_tok[k] = e_tok[k - 1] + s;
+            double d = 0.0;
+            if (draft_ms && std::isfinite(draft_ms[k]) && draft_ms[k] > 0.0f) {
+                d = static_cast<double>(draft_ms[k]);
+            }
+            t_ms[k] = static_cast<double>(verify_cost(k)) + d;
+        }
+
+        int best_k = 0;
+        double lambda = e_tok[0] / t_ms[0];
+        int iters = 0;
+        for (int iter = 0; iter <= MAX_K + 1; ++iter) {
+            ++iters;
+            int cand_k = best_k;
+            double best_f = e_tok[best_k] - lambda * t_ms[best_k];
+            for (int k = 0; k <= cap; ++k) {
+                const double f = e_tok[k] - lambda * t_ms[k];
+                if (f > best_f + 1e-12 ||
+                    (std::abs(f - best_f) <= 1e-12 && t_ms[k] < t_ms[cand_k] - 1e-12)) {
+                    best_f = f;
+                    cand_k = k;
+                }
+            }
+            best_k = cand_k;
+            if (best_f <= 1e-12 * t_ms[best_k]) {
+                break;
+            }
+            lambda = e_tok[best_k] / t_ms[best_k];
+        }
+
+        DynamicKResult res;
+        res.k                = best_k;
+        res.verify_rows      = best_k + 1;
+        res.expected_tokens  = static_cast<float>(e_tok[best_k]);
+        res.cost_ms          = static_cast<float>(t_ms[best_k]);
+        res.utility          = static_cast<float>(e_tok[best_k] / t_ms[best_k]);
+        res.dinkelbach_iters = iters;
+        return res;
+    }
+
+    // Exact Dinkelbach dynamic-K from per-step conditional acceptance probabilities p_1..p_{k_max}
+    // (where cumulative survival S_j = prod_{i=0..j} clamp(p_i, 0, 1)).
+    DynamicKResult select_dynamic_k_dinkelbach(
+        const float* cond_probs,
+        int k_max,
+        const float* draft_ms = nullptr) const noexcept
+    {
+        const int cap = std::max(0, std::min(k_max, MAX_K));
+        float surv[MAX_K] = {};
+        double acc = 1.0;
+        for (int j = 0; j < cap; ++j) {
+            double p = 0.0;
+            if (cond_probs && std::isfinite(cond_probs[j])) {
+                p = std::clamp(static_cast<double>(cond_probs[j]), 0.0, 1.0);
+            }
+            acc *= p;
+            surv[j] = static_cast<float>(acc);
+        }
+        return select_dynamic_k_from_survival(surv, cap, draft_ms);
+    }
+
+    // Exact Dinkelbach dynamic-K using a DraftSource's learned draft_ms[k] overhead table.
+    DynamicKResult select_dynamic_k_for_source(
+        DraftSource s,
+        const float* cond_probs,
+        int k_max) const noexcept
+    {
+        const int cap = std::max(0, std::min(k_max, MAX_K));
+        float d_ms[MAX_K + 1] = {};
+        for (int k = 1; k <= cap; ++k) {
+            d_ms[k] = draft_cost(s, k);
+        }
+        return select_dynamic_k_dinkelbach(cond_probs, cap, d_ms);
+    }
+
+    // Exact Dinkelbach tree pruning against the real non-linear verify_cost(k) table.
+    // Descending reach order guarantees every prefix of size k is prefix-closed and maximizes
+    // E[L] among all size-k subsets, so Dinkelbach over k=0..cap finds the global tree optimum
+    // even across non-monotone costs (M=3 > M=4) and cliffs (M=4 -> M=5).
+    TreePruneResult select_optimal_tree_measured(
+        const TreeNodeSpec* nodes,
+        int count,
+        int max_rows = MAX_K + 1,
+        const float* draft_ms = nullptr) const noexcept
+    {
+        const float base_ms = verify_cost(0);
+        TreePruneResult result{0, 1, 1.0f / base_ms};
+        if (!nodes || count < 1 || count > MAX_K || max_rows <= 1) return result;
+        float reach[MAX_K];
+        uint8_t depth[MAX_K], order[MAX_K];
+        float sibling_mass[MAX_K + 1] = {};
+        for (int i = 0; i < count; ++i) {
+            const auto [parent, p] = nodes[i];
+            if (parent < -1 || parent >= i || !(p >= 0.0f && p <= 1.0f)) return result;
+            depth[i] = parent < 0 ? 0 : depth[parent] + 1;
+            reach[i] = tree_accept_calibrated && p > 0.0f
+                ? std::clamp(p + tree_accept_bias[depth[i]], 0.0f, 1.0f) : p;
+            sibling_mass[parent + 1] += reach[i];
+        }
+        for (int i = 0; i < count; ++i) {
+            const int parent = nodes[i].parent;
+            if (sibling_mass[parent + 1] > 1.0f) reach[i] /= sibling_mass[parent + 1];
+            if (parent >= 0) reach[i] *= reach[parent];
+            int pos = i;
+            while (pos > 0 && reach[i] > reach[order[pos - 1]]) {
+                order[pos] = order[pos - 1];
+                --pos;
+            }
+            order[pos] = static_cast<uint8_t>(i);
+        }
+        const int cap = std::min(count, max_rows - 1);
+        float sorted_reach[MAX_K] = {};
+        for (int pos = 0; pos < cap; ++pos) {
+            sorted_reach[pos] = reach[order[pos]];
+        }
+        const DynamicKResult dk = select_dynamic_k_from_survival(sorted_reach, cap, draft_ms);
+        result.mask = 0;
+        for (int pos = 0; pos < dk.k; ++pos) {
+            result.mask |= uint8_t(1u << order[pos]);
+        }
+        result.verify_rows = dk.verify_rows;
+        result.utility = dk.utility;
+        return result;
     }
 
     // Maximises (1 + sum A_i) / (T_m1 + n*c) under the uniform row-cost
@@ -481,7 +685,7 @@ struct CostBasedDraftPlanner {
     // At A_i < lambda*c, no later row can restore the ratio (Dinkelbach).
     TreePruneResult select_optimal_tree(const TreeNodeSpec* nodes, int count,
                                        int max_rows = MAX_K + 1) const noexcept {
-        const float base_ms = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : 7.03f;
+        const float base_ms = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : kWave63VerifyMs[0];
         TreePruneResult result{0, 1, 1.0f / base_ms};
         if (!nodes || count < 1 || count > MAX_K || max_rows <= 1) return result;
         float reach[MAX_K];
@@ -626,7 +830,7 @@ struct CostBasedDraftPlanner {
             //   U = (p_abs * 1 + (1 - p_abs) * E_tok(k)) / (p_abs * D(1) + (1 - p_abs) * D(k) + p_abs * T_m1 + (1 - p_abs) * C_verify(k))
             const auto& st = sources[static_cast<int>(s)];
             const float p_abs = std::min(0.95f, std::max(0.0f, st.abstain_ema));
-            const float t_m1 = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : 7.03f;
+            const float t_m1 = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : kWave63VerifyMs[0];
             const float d1 = draft_cost(s, 1);
             const float e_draft = p_abs * d1 + (1.0f - p_abs) * d_ms;
             const float e_tok = p_abs * 1.0f + (1.0f - p_abs) * expected_tokens(s, k);

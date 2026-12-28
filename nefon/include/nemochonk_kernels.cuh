@@ -2241,6 +2241,16 @@ bool launch_gdp_wy_wmma_bt16_fp16(
     float* out_f32,
     int M, int H_QK, int H_V, int DK, int DV, int num_householder,
     cudaStream_t stream) noexcept;
+bool launch_gdp_wy_wmma_bt32(
+    const float* qkv_convolved,
+    const float* g_f32,
+    const float* beta_f32,
+    float* T_scratch,
+    size_t scratch_bytes,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    cudaStream_t stream) noexcept;
 } // namespace gdp_wy_wmma
 
 } // namespace nemochonk

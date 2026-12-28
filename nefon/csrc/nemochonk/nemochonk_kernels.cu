@@ -6973,9 +6973,9 @@ DsaFastScratch* get_dsa_fast_scratch(cudaStream_t stream) noexcept {
     return &sc;
 }
 
-// Fast specialized indexer scoring for idx_h == 4, idx_d == 128, M <= 4:
+// Fast specialized indexer scoring for idx_h == 4, idx_d == 128, M <= 8 (M=1..4 default; M=5..8 fallback):
 // Uses 256-entry LDS FP8 LUT (zero bit-twiddling), register-resident Q for M=1,
-// and single-read K-reuse across all M tokens for M=2..4!
+// and single-read K-reuse across all M tokens for M=2..8!
 template <int FIXED_M>
 __global__ __launch_bounds__(256)
 void dsa_idx_score_h4_d128_mt_kernel(
@@ -7090,7 +7090,147 @@ void dsa_idx_score_h4_d128_mt_kernel(
     }
 }
 
-// Tiled 16x16 FP32 indexer scorer for idx_h == 4, idx_d == 128, M > 4 (128K prefill speedup!):
+// W64-T2: Tight TILE_M=8 x TILE_K=32 FP8 E4M3 indexer scorer for idx_h == 4, idx_d == 128, M in [5, 8]:
+//   - 256 threads = 8 Wave32s: wave m_loc (0..7) owns query row m_loc, lane k_loc (0..31) owns key kb+k_loc.
+//   - Zero warp shuffles (eliminates 100..160 ds_swizzle/key vs mt_kernel<5..8>), 100% wave-uniform s_q
+//     broadcasts, 0-bank-conflict s_k[32][132], and 100% coalesced 32-key score stores (FP32 or BF16).
+//   - Keeps M=1..4 (mt_kernel<1..4>) and M > 8 (tiled16_kernel) 100% bit-identical.
+template <typename ScoreT>
+__global__ __launch_bounds__(256)
+void dsa_idx_score_h4_d128_tiled8_kernel(
+    const float* __restrict__ iq,
+    const float* __restrict__ iw_scaled,
+    const uint8_t* __restrict__ idx_k_cache_bytes,
+    ScoreT* __restrict__ scores,
+    int past_len, int M, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 128;
+    constexpr int H = 4;
+    constexpr int TM = 8;
+    constexpr int TK = 32;
+
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int max_seq_tile = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
+    if (max_seq_tile <= topk) return;
+
+    const int tid   = threadIdx.x; // 0..255
+    const int m_loc = tid >> 5;    // 0..7 (1 full Wave32 per query row)
+    const int k_loc = tid & 31;    // 0..31 (32 consecutive keys per wave)
+
+    __shared__ float s_fp8_lut[256];
+    __shared__ alignas(16) float s_q[TM][H][D];
+    __shared__ float s_w[TM][H];
+    __shared__ alignas(16) float s_k[TK][D + 4]; // +4 pad eliminates 32-bank conflicts across k_loc
+    __shared__ float s_ks[TK];
+
+    s_fp8_lut[tid] = nemochonk_fp8_e4m3fn_to_f32(static_cast<uint8_t>(tid));
+    const int tot_q = M * H * D;
+    for (int i = tid; i < tot_q; i += 256) {
+        const int ml  = i / (H * D);
+        const int rem = i - ml * (H * D);
+        const int h   = rem / D;
+        const int d   = rem - h * D;
+        s_q[ml][h][d] = iq[i];
+    }
+    if (tid < M * H) {
+        const int ml = tid / H;
+        const int h  = tid - ml * H;
+        s_w[ml][h] = iw_scaled[tid];
+    }
+    __syncthreads();
+
+    const size_t row_bytes = dsa_idx_k_row_bytes(D);
+    const int step = static_cast<int>(gridDim.x) * TK;
+    const int my_seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m_loc + 1);
+    const bool m_active = (m_loc < M) && (my_seq_len > topk);
+
+    const float w0 = m_active ? s_w[m_loc][0] : 0.0f;
+    const float w1 = m_active ? s_w[m_loc][1] : 0.0f;
+    const float w2 = m_active ? s_w[m_loc][2] : 0.0f;
+    const float w3 = m_active ? s_w[m_loc][3] : 0.0f;
+
+    // 256 threads cooperatively load TK=32 keys x 128 B = 4096 B (16 B = uint4 per thread, 8 threads/key)
+    const int load_k   = tid >> 3;        // 0..31 key row
+    const int load_sub = tid & 7;         // 0..7 chunk of 16 bytes
+    const int load_d16 = load_sub << 4;   // 0, 16, ..., 112
+
+    for (int kb = static_cast<int>(blockIdx.x) * TK; kb < max_seq_tile; kb += step) {
+        const int j_load = kb + load_k;
+        if (j_load < max_seq_tile) {
+            const uint8_t* k_row = idx_k_cache_bytes + static_cast<size_t>(j_load) * row_bytes;
+            uint4 packed;
+            dev_memcpy(&packed, k_row + load_d16, sizeof(uint4));
+            float4* sk4 = reinterpret_cast<float4*>(&s_k[load_k][load_d16]);
+            sk4[0] = make_float4(
+                s_fp8_lut[ packed.x        & 0xFFu],
+                s_fp8_lut[(packed.x >>  8) & 0xFFu],
+                s_fp8_lut[(packed.x >> 16) & 0xFFu],
+                s_fp8_lut[(packed.x >> 24) & 0xFFu]);
+            sk4[1] = make_float4(
+                s_fp8_lut[ packed.y        & 0xFFu],
+                s_fp8_lut[(packed.y >>  8) & 0xFFu],
+                s_fp8_lut[(packed.y >> 16) & 0xFFu],
+                s_fp8_lut[(packed.y >> 24) & 0xFFu]);
+            sk4[2] = make_float4(
+                s_fp8_lut[ packed.z        & 0xFFu],
+                s_fp8_lut[(packed.z >>  8) & 0xFFu],
+                s_fp8_lut[(packed.z >> 16) & 0xFFu],
+                s_fp8_lut[(packed.z >> 24) & 0xFFu]);
+            sk4[3] = make_float4(
+                s_fp8_lut[ packed.w        & 0xFFu],
+                s_fp8_lut[(packed.w >>  8) & 0xFFu],
+                s_fp8_lut[(packed.w >> 16) & 0xFFu],
+                s_fp8_lut[(packed.w >> 24) & 0xFFu]);
+            if (load_sub == 0) {
+                float ks;
+                dev_memcpy(&ks, k_row + D, sizeof(float));
+                s_ks[load_k] = ks;
+            }
+        }
+        __syncthreads();
+
+        const int j_out = kb + k_loc;
+        if (m_active && j_out < my_seq_len) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            const float* k_ptr  = &s_k[k_loc][0];
+            const float* q0_ptr = &s_q[m_loc][0][0];
+            const float* q1_ptr = &s_q[m_loc][1][0];
+            const float* q2_ptr = &s_q[m_loc][2][0];
+            const float* q3_ptr = &s_q[m_loc][3][0];
+#pragma unroll 4
+            for (int d = 0; d < D; d += 4) {
+                const float4 kv = *reinterpret_cast<const float4*>(k_ptr + d);
+                const float4 q0 = *reinterpret_cast<const float4*>(q0_ptr + d);
+                const float4 q1 = *reinterpret_cast<const float4*>(q1_ptr + d);
+                const float4 q2 = *reinterpret_cast<const float4*>(q2_ptr + d);
+                const float4 q3 = *reinterpret_cast<const float4*>(q3_ptr + d);
+                d0 = fmaf(q0.x, kv.x, fmaf(q0.y, kv.y, fmaf(q0.z, kv.z, fmaf(q0.w, kv.w, d0))));
+                d1 = fmaf(q1.x, kv.x, fmaf(q1.y, kv.y, fmaf(q1.z, kv.z, fmaf(q1.w, kv.w, d1))));
+                d2 = fmaf(q2.x, kv.x, fmaf(q2.y, kv.y, fmaf(q2.z, kv.z, fmaf(q2.w, kv.w, d2))));
+                d3 = fmaf(q3.x, kv.x, fmaf(q3.y, kv.y, fmaf(q3.z, kv.z, fmaf(q3.w, kv.w, d3))));
+            }
+            const float ks = s_ks[k_loc];
+            const float total =
+                fmaf(w0, fmaxf(0.0f, d0 * ks),
+                fmaf(w1, fmaxf(0.0f, d1 * ks),
+                fmaf(w2, fmaxf(0.0f, d2 * ks),
+                     w3 * fmaxf(0.0f, d3 * ks))));
+            const size_t out_idx = static_cast<size_t>(m_loc) * score_stride + static_cast<size_t>(j_out);
+            if constexpr (sizeof(ScoreT) == 2) {
+                scores[out_idx] = nemochonk_f32_to_bf16_bits(total);
+            } else {
+                scores[out_idx] = total;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Tiled 16x16 FP32 indexer scorer for idx_h == 4, idx_d == 128, M > 8 (128K prefill speedup!):
 // Each CTA processes TILE_M=16 query rows x all keys in tiles of TILE_K=16 keys.
 // Reads each FP8 idx_k row ONCE per 16 query tokens (16x less global memory traffic: 70.8 -> 4.4 GiB @ 128K!)
 // with ZERO warp shuffles and exact FP32 dot products (<1e-5 vs reference).
@@ -8281,6 +8421,141 @@ void dsa_idx_exact_radix_topk_bf16_kernel(
         if (tid == 0) topk_counts[m] = cnt;
     } else {
         if (tid == 0) topk_counts[m] = cnt;
+    }
+}
+
+// W64-T2: Tight TILE_M=8 x TILE_K=32 WHT-128 INT4 indexer scorer for idx_h == 4, idx_d == 128, M in [5, 8]:
+//   - 256 threads = 8 Wave32s: wave m_loc (0..7) owns query row m_loc, lane k_loc (0..31) owns key kb+k_loc.
+//   - 8 threads/key cooperatively load 64 B nibbles (uint2 = 8 B/thread) + 1 FP16 group-32 scale,
+//     eliminate 100..160 ds_swizzle/key vs mt_i4_kernel<5..8>, and emit coalesced 32-key score stores.
+//   - Supports both FP32 and BF16 output (also closes M=5..8 BF16 fallback to general_bf16_kernel).
+template <typename ScoreT>
+__global__ __launch_bounds__(256)
+void dsa_idx_score_h4_d128_tiled8_i4_kernel(
+    const float* __restrict__ iq,
+    const float* __restrict__ iw_scaled,
+    const uint8_t* __restrict__ idx_k_cache_bytes,
+    ScoreT* __restrict__ scores,
+    int past_len, int M, int topk, size_t score_stride,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    bool uniform_prefix_len = false)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 128;
+    constexpr int H = 4;
+    constexpr int TM = 8;
+    constexpr int TK = 32;
+
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int max_seq_tile = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
+    if (max_seq_tile <= topk) return;
+
+    const int tid   = threadIdx.x; // 0..255
+    const int m_loc = tid >> 5;    // 0..7 (1 full Wave32 per query row)
+    const int k_loc = tid & 31;    // 0..31 (32 consecutive keys per wave)
+
+    __shared__ alignas(16) float s_q[TM][H][D];
+    __shared__ float s_w[TM][H];
+    __shared__ alignas(16) float s_k[TK][D + 4]; // +4 pad eliminates 32-bank conflicts across k_loc
+
+    const int tot_q = M * H * D;
+    for (int i = tid; i < tot_q; i += 256) {
+        const int ml  = i / (H * D);
+        const int rem = i - ml * (H * D);
+        const int h   = rem / D;
+        const int d   = rem - h * D;
+        s_q[ml][h][d] = iq[i];
+    }
+    if (tid < M * H) {
+        const int ml = tid / H;
+        const int h  = tid - ml * H;
+        s_w[ml][h] = iw_scaled[tid];
+    }
+    __syncthreads();
+
+    const size_t row_bytes = dsa_idx_k_row_bytes_i4(D);
+    const int step = static_cast<int>(gridDim.x) * TK;
+    const int my_seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m_loc + 1);
+    const bool m_active = (m_loc < M) && (my_seq_len > topk);
+
+    const float w0 = m_active ? s_w[m_loc][0] : 0.0f;
+    const float w1 = m_active ? s_w[m_loc][1] : 0.0f;
+    const float w2 = m_active ? s_w[m_loc][2] : 0.0f;
+    const float w3 = m_active ? s_w[m_loc][3] : 0.0f;
+
+    // 256 threads cooperatively load TK=32 keys x 64 B = 2048 B (8 B = uint2 per thread, 8 threads/key)
+    const int load_k   = tid >> 3;                  // 0..31 key row
+    const int load_sub = tid & 7;                   // 0..7 chunk of 16 nibbles (all in group load_sub >> 1)
+    const int load_d16 = load_sub << 4;             // 0, 16, ..., 112
+    const int load_go  = 64 + (load_sub >> 1) * 2;  // FP16 group-32 scale byte offset
+
+    for (int kb = static_cast<int>(blockIdx.x) * TK; kb < max_seq_tile; kb += step) {
+        const int j_load = kb + load_k;
+        if (j_load < max_seq_tile) {
+            const uint8_t* k_row = idx_k_cache_bytes + static_cast<size_t>(j_load) * row_bytes;
+            uint2 packed;
+            uint16_t h_sc;
+            dev_memcpy(&packed, k_row + load_sub * 8, sizeof(uint2));
+            dev_memcpy(&h_sc, k_row + load_go, sizeof(uint16_t));
+            const float g_sc = nc_fp16_bits_to_f32(h_sc);
+            float4* sk4 = reinterpret_cast<float4*>(&s_k[load_k][load_d16]);
+            sk4[0] = make_float4(
+                (static_cast<float>( packed.x        & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.x >>  4) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.x >>  8) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.x >> 12) & 0xFu) - 7.5f) * g_sc);
+            sk4[1] = make_float4(
+                (static_cast<float>((packed.x >> 16) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.x >> 20) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.x >> 24) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.x >> 28) & 0xFu) - 7.5f) * g_sc);
+            sk4[2] = make_float4(
+                (static_cast<float>( packed.y        & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.y >>  4) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.y >>  8) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.y >> 12) & 0xFu) - 7.5f) * g_sc);
+            sk4[3] = make_float4(
+                (static_cast<float>((packed.y >> 16) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.y >> 20) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.y >> 24) & 0xFu) - 7.5f) * g_sc,
+                (static_cast<float>((packed.y >> 28) & 0xFu) - 7.5f) * g_sc);
+        }
+        __syncthreads();
+
+        const int j_out = kb + k_loc;
+        if (m_active && j_out < my_seq_len) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            const float* k_ptr  = &s_k[k_loc][0];
+            const float* q0_ptr = &s_q[m_loc][0][0];
+            const float* q1_ptr = &s_q[m_loc][1][0];
+            const float* q2_ptr = &s_q[m_loc][2][0];
+            const float* q3_ptr = &s_q[m_loc][3][0];
+#pragma unroll 4
+            for (int d = 0; d < D; d += 4) {
+                const float4 kv = *reinterpret_cast<const float4*>(k_ptr + d);
+                const float4 q0 = *reinterpret_cast<const float4*>(q0_ptr + d);
+                const float4 q1 = *reinterpret_cast<const float4*>(q1_ptr + d);
+                const float4 q2 = *reinterpret_cast<const float4*>(q2_ptr + d);
+                const float4 q3 = *reinterpret_cast<const float4*>(q3_ptr + d);
+                d0 = fmaf(q0.x, kv.x, fmaf(q0.y, kv.y, fmaf(q0.z, kv.z, fmaf(q0.w, kv.w, d0))));
+                d1 = fmaf(q1.x, kv.x, fmaf(q1.y, kv.y, fmaf(q1.z, kv.z, fmaf(q1.w, kv.w, d1))));
+                d2 = fmaf(q2.x, kv.x, fmaf(q2.y, kv.y, fmaf(q2.z, kv.z, fmaf(q2.w, kv.w, d2))));
+                d3 = fmaf(q3.x, kv.x, fmaf(q3.y, kv.y, fmaf(q3.z, kv.z, fmaf(q3.w, kv.w, d3))));
+            }
+            const float total =
+                fmaf(w0, fmaxf(0.0f, d0),
+                fmaf(w1, fmaxf(0.0f, d1),
+                fmaf(w2, fmaxf(0.0f, d2),
+                     w3 * fmaxf(0.0f, d3))));
+            const size_t out_idx = static_cast<size_t>(m_loc) * score_stride + static_cast<size_t>(j_out);
+            if constexpr (sizeof(ScoreT) == 2) {
+                scores[out_idx] = nemochonk_f32_to_bf16_bits(total);
+            } else {
+                scores[out_idx] = total;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -20026,8 +20301,16 @@ static void launch_dsa_idx_score_topk_impl(
     }();
     bool hist_already_fused = false;
 
+    static const bool use_tiled8_m5_8 = []() {
+        const char* s = hf::env::get("NEFON_DSA_IDX_TILED");
+        return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+    }();
     if (idx_int4 && idx_d == 128) {
-        if (idx_h == 4 && M <= 8) {
+        if (idx_h == 4 && M >= 5 && M <= 8 && use_tiled8_m5_8) {
+            const int k_tiles = std::max(1, std::min((max_seq + 31) / 32, 256));
+            dsa_idx_score_h4_d128_tiled8_i4_kernel<float><<<dim3(k_tiles, 1), 256, 0, stream>>>(
+                iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, past_len, M, topk, score_stride);
+        } else if (idx_h == 4 && M <= 8) {
             const int mt_tiles = std::max(1, std::min((max_seq + 7) / 8, 256));
             const dim3 mt_grid(mt_tiles, 1);
             switch (M) {
@@ -20144,6 +20427,10 @@ static void launch_dsa_idx_score_topk_impl(
                 iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
                 past_len, M, idx_h, topk, score_stride);
         }
+    } else if (idx_d == 128 && idx_h == 4 && M >= 5 && M <= 8 && use_tiled8_m5_8) {
+        const int k_tiles = std::max(1, std::min((max_seq + 31) / 32, 256));
+        dsa_idx_score_h4_d128_tiled8_kernel<float><<<dim3(k_tiles, 1), 256, 0, stream>>>(
+            iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, past_len, M, topk, score_stride);
     } else if (idx_d == 128 && idx_h == 4 && M <= 8) {
         const int mt_tiles = std::max(1, std::min((max_seq + 7) / 8, 256));
         const dim3 mt_grid(mt_tiles, 1);
@@ -20338,6 +20625,16 @@ void launch_dsa_idx_score_topk_bf16(
         hist_already_fused = fuse_h;
     } else
 #endif
+    if (idx_d == 128 && idx_h == 4 && M >= 5 && M <= 8) {
+        const int k_tiles = std::max(1, std::min((max_seq + 31) / 32, 256));
+        if (idx_int4) {
+            dsa_idx_score_h4_d128_tiled8_i4_kernel<uint16_t><<<dim3(k_tiles, 1), 256, 0, stream>>>(
+                iq, iw_scaled, idx_k_cache_bytes, d_scores_bf16_scratch, past_len, M, topk, score_stride);
+        } else {
+            dsa_idx_score_h4_d128_tiled8_kernel<uint16_t><<<dim3(k_tiles, 1), 256, 0, stream>>>(
+                iq, iw_scaled, idx_k_cache_bytes, d_scores_bf16_scratch, past_len, M, topk, score_stride);
+        }
+    } else
     {
         const int tile_cap = (M > 1) ? 32 : 256;
         const int num_k_tiles = std::max(1, std::min((max_seq + 7) / 8, tile_cap));
@@ -22282,8 +22579,17 @@ void launch_dsa_idx_score_topk_dpos(
     const int mt_tiles = std::max(1, std::min((max_seq_cap + 7) / 8, 256));
     const dim3 mt_grid(mt_tiles, 1);
 
+    static const bool use_tiled8_dpos = []() {
+        const char* s = hf::env::get("NEFON_DSA_IDX_TILED");
+        return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
+    }();
     if (idx_int4 && idx_d == 128) {
-        if (idx_h == 4 && (M <= 8 || M == 12)) {
+        if (idx_h == 4 && M >= 5 && M <= 8 && use_tiled8_dpos) {
+            const int k_tiles = std::max(1, std::min((max_seq_cap + 31) / 32, 256));
+            dsa_idx_score_h4_d128_tiled8_i4_kernel<float><<<dim3(k_tiles, 1), 256, 0, stream>>>(
+                iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride,
+                d_past_len, d_early_stop, uniform_prefix_len);
+        } else if (idx_h == 4 && (M <= 8 || M == 12)) {
             switch (M) {
                 case 1:
                     dsa_idx_score_h4_d128_mt_i4_kernel<1><<<mt_grid, 256, 0, stream>>>(
@@ -22328,6 +22634,11 @@ void launch_dsa_idx_score_topk_dpos(
                 iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch,
                 0, M, idx_h, topk, score_stride, d_past_len, d_early_stop, 0, -1, uniform_prefix_len);
         }
+    } else if (idx_d == 128 && idx_h == 4 && M >= 5 && M <= 8 && use_tiled8_dpos) {
+        const int k_tiles = std::max(1, std::min((max_seq_cap + 31) / 32, 256));
+        dsa_idx_score_h4_d128_tiled8_kernel<float><<<dim3(k_tiles, 1), 256, 0, stream>>>(
+            iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride,
+            d_past_len, d_early_stop, uniform_prefix_len);
     } else if (idx_d == 128 && idx_h == 4 && M <= 8) {
         switch (M) {
             case 1:

@@ -552,6 +552,84 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// MissBackoffController: ArcFlash 0067 exponential miss backoff (2..256 steps)
+// ---------------------------------------------------------------------------
+
+struct BackoffConfig {
+    uint32_t min_steps = 2;    // first verified miss skips 2 decode steps
+    uint32_t max_steps = 256;  // ceiling: 2 -> 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 256
+};
+
+class MissBackoffController {
+public:
+    using Config = BackoffConfig;
+
+    explicit MissBackoffController(Config c = Config{}) noexcept : cfg_(c) {
+        cfg_.min_steps = std::max<uint32_t>(cfg_.min_steps, 1u);
+        cfg_.max_steps = std::max<uint32_t>(cfg_.max_steps, cfg_.min_steps);
+        reset();
+    }
+
+    void reset() noexcept {
+        current_backoff_    = 0;
+        cooldown_remaining_ = 0;
+        consecutive_misses_ = 0;
+    }
+
+    // Call once per decoding step BEFORE attempting SAM retrieval.
+    // Returns true iff SAM is allowed to draft on this step.
+    bool should_attempt() noexcept {
+        if (cooldown_remaining_ > 0) {
+            --cooldown_remaining_;
+            ++suppressed_steps_;
+            return false;
+        }
+        return true;
+    }
+
+    // Verified SAM miss (0 accepted draft tokens): arms/doubles backoff in [min_steps, max_steps].
+    void on_miss() noexcept {
+        ++consecutive_misses_;
+        if (current_backoff_ == 0) {
+            current_backoff_ = cfg_.min_steps;
+        } else if (current_backoff_ < cfg_.max_steps) {
+            const uint32_t doubled = (current_backoff_ <= cfg_.max_steps / 2u)
+                                         ? (current_backoff_ * 2u)
+                                         : cfg_.max_steps;
+            current_backoff_ = std::min(cfg_.max_steps, doubled);
+        }
+        cooldown_remaining_ = current_backoff_;
+    }
+
+    // Verified SAM hit (>= 1 accepted draft token): resets immediately.
+    void on_hit() noexcept { reset(); }
+
+    // New tool output or file block ingested: resets backoff immediately.
+    void on_block_ingested() noexcept { reset(); }
+
+    // Convenience hook matching verify outcome (accepted, drafted).
+    void observe(uint32_t accepted, uint32_t drafted) noexcept {
+        if (drafted == 0) return;
+        if (accepted > 0) on_hit();
+        else on_miss();
+    }
+
+    bool     is_backing_off() const noexcept { return cooldown_remaining_ > 0; }
+    uint32_t remaining() const noexcept { return cooldown_remaining_; }
+    uint32_t current_interval() const noexcept { return current_backoff_; }
+    uint32_t consecutive_misses() const noexcept { return consecutive_misses_; }
+    uint64_t suppressed_steps() const noexcept { return suppressed_steps_; }
+    const Config& config() const noexcept { return cfg_; }
+
+private:
+    Config   cfg_;
+    uint32_t current_backoff_    = 0;
+    uint32_t cooldown_remaining_ = 0;
+    uint32_t consecutive_misses_ = 0;
+    uint64_t suppressed_steps_   = 0;
+};
+
+// ---------------------------------------------------------------------------
 // Emission-form shadow views (text level, tokenizer agnostic)
 // ---------------------------------------------------------------------------
 
@@ -621,11 +699,16 @@ struct Candidate {
     uint32_t len       = 0;
     double   conf      = 0.0;
     std::array<int32_t, kMaxDraft> tok{};
+    uint32_t occ       = 0;  // corroborating occurrence count in the matching SAM tier
 };
 
 struct AgspecConfig {
-    size_t session_window = 2048;     // trailing tokens kept for S_s
-    size_t session_slack  = 512;      // amortized rebuild slack (coverage in [window, window+slack))
+    static constexpr size_t kDefaultSessionWindow = 8192;
+    static constexpr size_t kMinSessionWindow     = 256;
+    static constexpr size_t kMaxSessionWindow     = 65536;
+
+    size_t session_window = kDefaultSessionWindow;  // trailing tokens kept for S_s (Wave-64: 2048 -> 8192, 0 B VRAM)
+    size_t session_slack  = 1024;     // amortized rebuild slack (coverage in [window, window+slack))
     size_t workspace_cap  = size_t{1} << 20;
     size_t global_cap     = size_t{1} << 20;
     int32_t min_match     = 2;
@@ -633,13 +716,29 @@ struct AgspecConfig {
     bool shadow_keep      = true;     // ' ' prefixed unified-diff view
     bool shadow_delete    = true;     // '-' prefixed unified-diff view
     bool shadow_json      = true;     // JSON-escaped string view
+    // Wave-64 ArcFlash 0067 corroboration & exponential backoff (trailing defaulted fields preserve
+    // 9-argument positional aggregate initialization in nemochonk_engine.cu).
+    bool     require_corroboration = true;  // require occ >= corroboration_min_occ OR match_len >= single_occ_min_match
+    uint32_t corroboration_min_occ = 2;     // distinct occurrences needed for short (< single_occ_min_match) hits
+    int32_t  single_occ_min_match  = 4;     // minimum match length to allow a 1-occurrence hit
+    uint32_t backoff_min_steps     = 2;     // exponential miss backoff floor
+    uint32_t backoff_max_steps     = 256;   // exponential miss backoff ceiling
+
+    static AgspecConfig with_session_window(size_t window) noexcept {
+        AgspecConfig c;
+        c.session_window = std::clamp(window, kMinSessionWindow, kMaxSessionWindow);
+        c.session_slack  = std::max<size_t>(256, c.session_window / 8);
+        return c;
+    }
 };
 
 class AgspecCorpus {
 public:
     using Config = AgspecConfig;
 
-    explicit AgspecCorpus(Config c = Config{}) : cfg_(c) {}
+    explicit AgspecCorpus(Config c = Config{})
+        : cfg_(c),
+          backoff_(BackoffConfig{c.backoff_min_steps, c.backoff_max_steps}) {}
 
     const Config& config() const noexcept { return cfg_; }
     const CompactTokenSAM& session() const noexcept { return session_; }
@@ -647,6 +746,8 @@ public:
     const CompactTokenSAM& global() const noexcept { return global_; }
     DraftLengthScale& scale() noexcept { return scale_; }
     const DraftLengthScale& scale() const noexcept { return scale_; }
+    MissBackoffController& backoff() noexcept { return backoff_; }
+    const MissBackoffController& backoff() const noexcept { return backoff_; }
 
     // --- Session tier -----------------------------------------------------
     void session_append(int32_t tok) {
@@ -659,11 +760,27 @@ public:
         if (!toks) return;
         for (size_t i = 0; i < n; ++i) session_append(toks[i]);
     }
-    void session_reset() { session_.reset(); }
+    // Ingest a new tool/file block into the session ring and immediately clear miss backoff.
+    void ingest_tool_block(const int32_t* toks, size_t n) {
+        if (!toks || n == 0) return;
+        session_append(toks, n);
+        backoff_.on_block_ingested();
+    }
+    void notify_block_ingested() noexcept { backoff_.on_block_ingested(); }
+    void observe_draft_outcome(uint32_t accepted, uint32_t drafted) noexcept {
+        scale_.observe(accepted, drafted);
+        backoff_.observe(accepted, drafted);
+    }
+    void session_reset() {
+        session_.reset();
+        backoff_.reset();
+    }
 
     // --- Workspace tier ---------------------------------------------------
     bool add_workspace_tokens(const int32_t* toks, size_t n) {
-        return add_doc(workspace_, cfg_.workspace_cap, toks, n);
+        const bool ok = add_doc(workspace_, cfg_.workspace_cap, toks, n);
+        if (ok && n > 0) backoff_.on_block_ingested();
+        return ok;
     }
 
     // `tokenize(std::string_view, std::vector<int32_t>&)` appends token ids for a text.
@@ -681,12 +798,21 @@ public:
         if (cfg_.shadow_keep) index_view(make_keep_view(text));
         if (cfg_.shadow_delete) index_view(make_delete_view(text));
         if (cfg_.shadow_json) index_view(make_json_escaped_view(text));
+        if (ok && !text.empty()) backoff_.on_block_ingested();
         return ok;
     }
 
     // --- Global tier ------------------------------------------------------
     bool add_global_tokens(const int32_t* toks, size_t n) {
-        return add_doc(global_, cfg_.global_cap, toks, n);
+        const bool ok = add_doc(global_, cfg_.global_cap, toks, n);
+        if (ok && n > 0) backoff_.on_block_ingested();
+        return ok;
+    }
+
+    // Backoff-gated retrieval: consumes one backoff step and returns 0 while backing off.
+    size_t retrieve_gated(const int32_t* ctx, size_t n, size_t k, size_t max_len, Candidate* out) {
+        if (!backoff_.should_attempt()) return 0;
+        return retrieve(ctx, n, k, max_len, out);
     }
 
     // --- Retrieval --------------------------------------------------------
@@ -759,25 +885,33 @@ private:
         int32_t ml = m.len;
         size_t got = 0;
         while (s > 0 && got < k && ml >= cfg_.min_match && np < pool.size()) {
-            Candidate c;
-            c.tier      = tier;
-            c.match_len = ml;
-            c.len       = static_cast<uint32_t>(sam.continuation(s, c.tok.data(), max_len));
-            c.conf      = tier_weight(tier) * static_cast<double>(ml) / (static_cast<double>(ml) + 4.0);
-            if (c.len > 0 && !dominated(pool, np, c)) {
-                pool[np++] = c;
-                ++got;
+            const uint32_t occ = sam.occ_count(s);
+            const bool corroborated = !cfg_.require_corroboration ||
+                                      occ >= cfg_.corroboration_min_occ ||
+                                      ml >= cfg_.single_occ_min_match;
+            if (corroborated) {
+                Candidate c;
+                c.tier      = tier;
+                c.match_len = ml;
+                c.len       = static_cast<uint32_t>(sam.continuation(s, c.tok.data(), max_len));
+                c.conf      = tier_weight(tier) * static_cast<double>(ml) / (static_cast<double>(ml) + 4.0);
+                c.occ       = occ;
+                if (c.len > 0 && !dominated(pool, np, c)) {
+                    pool[np++] = c;
+                    ++got;
+                }
             }
             s  = sam.link(s);
             ml = s > 0 ? sam.len(s) : 0;
         }
     }
 
-    Config           cfg_;
-    CompactTokenSAM  session_;
-    CompactTokenSAM  workspace_;
-    CompactTokenSAM  global_;
-    DraftLengthScale scale_;
+    Config                cfg_;
+    CompactTokenSAM       session_;
+    CompactTokenSAM       workspace_;
+    CompactTokenSAM       global_;
+    DraftLengthScale      scale_;
+    MissBackoffController backoff_;
 };
 
 // ---------------------------------------------------------------------------
@@ -947,10 +1081,62 @@ public:
     // Best-first selection of up to `budget` nodes. Parents are always popped before their
     // children, so the output is ancestor-closed by construction.
     void build(HybridTree& out) const noexcept {
+        build_with_budget(out, cfg_.budget);
+    }
+
+    // Wave-64 MTP Auto-Splice helper: when SAM produces 1..2 high-confidence tokens (< target_k),
+    // merge them with MTP-4b neural nodes in O(M) dedup and pad up to target_k=3 (M=4 verify rows)
+    // so we never waste the dominated M=3 (K=2) slot. Lossless (TVD=0): all output tokens are
+    // verified against the exact target model, strictly ancestor-closed and duplicate-free.
+    size_t build_sam_mtp_m4_tree(
+        const int32_t* sam_toks,
+        size_t sam_k,
+        float sam_conf,
+        const NeuralNode* mtp_nodes,
+        size_t mtp_n,
+        HybridTree& out,
+        size_t target_k = 3) noexcept
+    {
+        begin();
+        if (mtp_nodes && mtp_n > 0) {
+            const size_t use_mtp = std::min(mtp_n, kMaxNeural);
+            if (set_neural(mtp_nodes, use_mtp) != Status::Ok) {
+                begin();
+            }
+        }
+        const float clamped_conf = std::isfinite(sam_conf) ? std::clamp(sam_conf, 0.0f, 1.0f) : 0.0f;
+        const size_t cap = std::min(target_k, HybridTree::kMaxNodes);
+        if (sam_toks && sam_k > 0 && clamped_conf > 0.0f) {
+            const size_t use_sam = std::min(sam_k, cap);
+            (void)add_cpu_continuation(-1, sam_toks, use_sam, clamped_conf);
+            // Elevate the high-confidence SAM prefix so best-first selection retains it ahead of
+            // fallback MTP slots while preserving strict parent-child survival monotonicity.
+            int32_t cur = -1;
+            float floor_s = std::max(clamped_conf, 0.90f);
+            for (size_t j = 0; j < use_sam; ++j) {
+                if (sam_toks[j] < 0) break;
+                bool inserted = false;
+                const int32_t id = find_or_add(cur, sam_toks[j], inserted);
+                if (id < 0) break;
+                const float sp = (cur < 0) ? 1.0f : s_[static_cast<size_t>(cur)];
+                const float promoted = std::min(sp, floor_s);
+                if (s_[static_cast<size_t>(id)] < promoted) {
+                    s_[static_cast<size_t>(id)] = promoted;
+                }
+                floor_s *= cfg_.chain_decay;
+                cur = id;
+            }
+        }
+        build_with_budget(out, cap);
+        return static_cast<size_t>(out.n);
+    }
+
+private:
+    void build_with_budget(HybridTree& out, size_t max_budget) const noexcept {
         out = HybridTree{};
         out.dup_edges_merged = dup_merged_;
         out.overflow         = overflow_;
-        const size_t budget  = std::min(cfg_.budget, HybridTree::kMaxNodes);
+        const size_t budget  = std::min(max_budget, HybridTree::kMaxNodes);
 
         std::array<int32_t, kMaxUnion> heap{};
         std::array<int32_t, kMaxUnion> out_id{};
@@ -981,8 +1167,6 @@ public:
             push_children(u);
         }
     }
-
-private:
     struct Slot {
         uint64_t key = 0;
         int32_t  id  = 0;
@@ -1036,6 +1220,113 @@ private:
     std::array<int32_t, kMaxUnion>     next_sib_{};
     std::array<int32_t, kMaxNeural>    neural_map_{};
 };
+
+// ---------------------------------------------------------------------------
+// Wave-64 MTP Auto-Splice Helpers (fill 1..2 SAM tokens up to K=3 / M=4)
+// ---------------------------------------------------------------------------
+
+inline constexpr size_t kM4TargetDraftK = 3;  // K=3 -> M=4 verify rows (strictly dominates M=3)
+
+struct MtpSplicePlan {
+    size_t sam_tokens     = 0;      // SAM draft prefix length kept
+    size_t mtp_pad_needed = 0;      // remaining MTP-4b continuation slots needed to reach target_k
+    size_t target_k       = 0;      // total planned draft length K (verify rows M = K + 1)
+    bool   needs_mtp_fill = false;  // true iff 0 < sam_k < min(target_k, max_k)
+};
+
+// Signals how many MTP-4b continuation tokens are needed to pad a short (1..2 token) SAM draft
+// up to K=3 (M=4) so we never waste the dominated M=3 (K=2) verify slot.
+inline MtpSplicePlan plan_mtp_splice_fill(
+    size_t sam_k,
+    size_t max_k,
+    size_t target_k = kM4TargetDraftK) noexcept
+{
+    MtpSplicePlan plan;
+    if (sam_k == 0 || max_k == 0) return plan;
+    const size_t floor_k = std::min(target_k, max_k);
+    if (sam_k < floor_k) {
+        plan.sam_tokens     = sam_k;
+        plan.mtp_pad_needed = floor_k - sam_k;
+        plan.target_k       = floor_k;
+        plan.needs_mtp_fill = true;
+    } else {
+        plan.sam_tokens     = std::min(sam_k, max_k);
+        plan.mtp_pad_needed = 0;
+        plan.target_k       = plan.sam_tokens;
+        plan.needs_mtp_fill = false;
+    }
+    return plan;
+}
+
+struct SplicedDraftChain {
+    static constexpr size_t kMaxLen = 16;
+    size_t total_k          = 0;
+    size_t sam_k            = 0;
+    size_t mtp_k            = 0;
+    bool   padded_to_target = false;
+    std::array<int32_t, kMaxLen> tokens{};
+    std::array<float,   kMaxLen> s_hat{};
+    std::array<uint8_t, kMaxLen> source{};  // kSrcCpu for SAM prefix, kSrcNeural for MTP-4b tail
+};
+
+// Builds a single lossless (TVD=0) linear draft chain by taking the high-confidence SAM prefix
+// (`sam_toks[0..sam_k-1]`) and padding remaining slots up to `min(target_k, max_k)` (default K=3 / M=4)
+// from `mtp_toks` (MTP-4b continuation starting after SAM's last token).
+inline SplicedDraftChain splice_sam_pad_mtp_chain(
+    const int32_t* sam_toks,
+    size_t sam_k,
+    float sam_conf,
+    const int32_t* mtp_toks,
+    size_t mtp_k,
+    const float* mtp_probs,
+    size_t max_k,
+    size_t target_k = kM4TargetDraftK,
+    float sam_chain_decay = 0.85f) noexcept
+{
+    SplicedDraftChain out;
+    const size_t cap = std::min(max_k, SplicedDraftChain::kMaxLen);
+    if (cap == 0 || !sam_toks || sam_k == 0) return out;
+    const float base_conf = std::isfinite(sam_conf) ? std::clamp(sam_conf, 0.0f, 1.0f) : 0.0f;
+    const float decay = (std::isfinite(sam_chain_decay) && sam_chain_decay > 0.0f && sam_chain_decay <= 1.0f)
+                            ? sam_chain_decay
+                            : 0.85f;
+
+    float prev_s = 1.0f;
+    float cur_sam_s = base_conf;
+    const size_t use_sam = std::min(sam_k, cap);
+    for (size_t i = 0; i < use_sam; ++i) {
+        if (sam_toks[i] < 0) break;
+        const float s = std::min(prev_s, cur_sam_s);
+        out.tokens[out.total_k] = sam_toks[i];
+        out.s_hat[out.total_k]  = s;
+        out.source[out.total_k] = kSrcCpu;
+        ++out.total_k;
+        ++out.sam_k;
+        prev_s = s;
+        cur_sam_s *= decay;
+    }
+
+    const MtpSplicePlan plan = plan_mtp_splice_fill(out.sam_k, cap, target_k);
+    if (plan.needs_mtp_fill && mtp_toks && mtp_k > 0) {
+        const size_t want = std::min(plan.mtp_pad_needed, mtp_k);
+        for (size_t j = 0; j < want && out.total_k < cap; ++j) {
+            if (mtp_toks[j] < 0) break;
+            float p = 0.5f;
+            if (mtp_probs && std::isfinite(mtp_probs[j])) {
+                p = std::clamp(mtp_probs[j], 0.0f, 1.0f);
+            }
+            const float s = std::min(prev_s, prev_s * p);
+            out.tokens[out.total_k] = mtp_toks[j];
+            out.s_hat[out.total_k]  = s;
+            out.source[out.total_k] = kSrcNeural;
+            ++out.total_k;
+            ++out.mtp_k;
+            prev_s = s;
+        }
+        out.padded_to_target = (out.mtp_k > 0 && out.total_k == plan.target_k);
+    }
+    return out;
+}
 
 }  // namespace agspec
 }  // namespace nemochonk
