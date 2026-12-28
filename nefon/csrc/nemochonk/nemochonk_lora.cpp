@@ -607,12 +607,19 @@ void dequantize_payload_for_fold(
             return p.b_scales_f32.empty() ? lora_int8::f16_bits_to_f32(p.b_scales_f16[idx]) : p.b_scales_f32[idx];
         };
 
+        // W60A: group-scaled payloads carry the real scales in the FP32 sidecars (per-rank scales are identity).
+        const bool grp = (p.scale_group > 0) && !p.a_group_scales_f32.empty() && !p.b_group_scales_f32.empty();
+        const int grp_w = grp ? p.scale_group : 0;
+        const int a_ng = grp ? ((d_in + grp_w - 1) / grp_w) : 0;
+        const int b_ng = grp ? ((d_out + grp_w - 1) / grp_w) : 0;
         for (int c = 0; c < cold; ++c) {
             const float asc = read_a_sc(static_cast<size_t>(c));
             const int8_t* src = p.a_q8.data() + static_cast<size_t>(c) * static_cast<size_t>(d_in);
             float* dst = a_out.data() + static_cast<size_t>(k_hot + c) * static_cast<size_t>(d_in);
+            const float* a_g = grp ? p.a_group_scales_f32.data() + static_cast<size_t>(c) * static_cast<size_t>(a_ng) : nullptr;
             for (int i = 0; i < d_in; ++i) {
-                dst[static_cast<size_t>(i)] = static_cast<float>(src[static_cast<size_t>(i)]) * asc;
+                dst[static_cast<size_t>(i)] = static_cast<float>(src[static_cast<size_t>(i)]) *
+                                              (grp ? a_g[i / grp_w] : asc);
             }
         }
 
@@ -621,7 +628,13 @@ void dequantize_payload_for_fold(
         for (int o = 0; o < d_out; ++o) {
             const int8_t* src = p.b_q8.data() + static_cast<size_t>(o) * static_cast<size_t>(cold);
             float* dst = b_out.data() + static_cast<size_t>(o) * static_cast<size_t>(r) + static_cast<size_t>(k_hot);
-            if (p.b_scale_mode == Mode::PerRank) {
+            if (grp) {
+                for (int c = 0; c < cold; ++c) {
+                    const float* b_g = p.b_group_scales_f32.data() + static_cast<size_t>(c) * static_cast<size_t>(b_ng);
+                    dst[static_cast<size_t>(c)] = static_cast<float>(src[static_cast<size_t>(c)]) *
+                                                  b_g[static_cast<size_t>(o) / static_cast<size_t>(grp_w)];
+                }
+            } else if (p.b_scale_mode == Mode::PerRank) {
                 for (int c = 0; c < cold; ++c) {
                     dst[static_cast<size_t>(c)] = static_cast<float>(src[static_cast<size_t>(c)]) * read_b_sc(static_cast<size_t>(c));
                 }
@@ -1702,7 +1715,7 @@ void SwiftLoRAAdapter::load(
     applied_flags_.assign(targets_.size(), 0);
 }
 
-void SwiftLoRAAdapter::quantize_loaded_targets_to_int8() {
+void SwiftLoRAAdapter::quantize_loaded_targets_to_int8(bool group128) {
     std::vector<TargetPair::Int8Payload> staged(targets_.size());
     for (size_t i = 0; i < targets_.size(); ++i) {
         auto& tp = targets_[i];
@@ -1735,18 +1748,51 @@ void SwiftLoRAAdapter::quantize_loaded_targets_to_int8() {
         payload.b_scales_f32.resize(tp.rank);
         payload.a_scales_f16.resize(tp.rank);
         payload.b_scales_f16.resize(tp.rank);
+        // W60A: optional FP32 scale per 128-wide slice. One amax per 128 elements instead of per whole row
+        // (3072..12288) is ~+2.2 dB on the real Slot-1 tensors; the per-rank scales become identity so the
+        // engine's b_sc_eff carries only the module scale.
+        const int grp = group128 ? 128 : 0;
+        const int a_ng = (grp > 0) ? ((tp.in_dim + grp - 1) / grp) : 0;
+        const int b_ng = (grp > 0) ? ((tp.out_dim + grp - 1) / grp) : 0;
+        if (grp > 0) {
+            payload.scale_group = grp;
+            payload.b_scale_mode = TargetPair::Int8BScaleMode::PerRankGroup128;
+            payload.a_group_scales_f32.assign(static_cast<size_t>(tp.rank) * static_cast<size_t>(a_ng), 0.0f);
+            payload.b_group_scales_f32.assign(static_cast<size_t>(tp.rank) * static_cast<size_t>(b_ng), 0.0f);
+        }
         std::vector<float> b_column(tp.out_dim);
         std::vector<int8_t> b_quantized(tp.out_dim);
         for (int k = 0; k < tp.rank; ++k) {
             const size_t a_offset = static_cast<size_t>(k) * tp.in_dim;
             const size_t bt_offset = static_cast<size_t>(k) * tp.out_dim;
-            const float a_scale = lora_int8::quantize_slice_sym_i8(
-                tp.a.data() + a_offset, payload.a_q8.data() + a_offset, tp.in_dim);
+            float a_scale = 1.0f;
+            float b_scale = 1.0f;
+            if (grp == 0) {
+                a_scale = lora_int8::quantize_slice_sym_i8(
+                    tp.a.data() + a_offset, payload.a_q8.data() + a_offset, tp.in_dim);
+            } else {
+                for (int g = 0; g < a_ng; ++g) {
+                    const int i0 = g * grp;
+                    const int n = std::min(grp, tp.in_dim - i0);
+                    payload.a_group_scales_f32[static_cast<size_t>(k) * static_cast<size_t>(a_ng) + static_cast<size_t>(g)] =
+                        lora_int8::quantize_slice_sym_i8(tp.a.data() + a_offset + static_cast<size_t>(i0),
+                                                         payload.a_q8.data() + a_offset + static_cast<size_t>(i0), n);
+                }
+            }
             for (int o = 0; o < tp.out_dim; ++o) {
                 b_column[o] = tp.b[tp.b_transposed ? bt_offset + o : static_cast<size_t>(o) * tp.rank + k];
             }
-            const float b_scale = lora_int8::quantize_slice_sym_i8(
-                b_column.data(), b_quantized.data(), tp.out_dim);
+            if (grp == 0) {
+                b_scale = lora_int8::quantize_slice_sym_i8(
+                    b_column.data(), b_quantized.data(), tp.out_dim);
+            } else {
+                for (int g = 0; g < b_ng; ++g) {
+                    const int o0 = g * grp;
+                    const int n = std::min(grp, tp.out_dim - o0);
+                    payload.b_group_scales_f32[static_cast<size_t>(k) * static_cast<size_t>(b_ng) + static_cast<size_t>(g)] =
+                        lora_int8::quantize_slice_sym_i8(b_column.data() + o0, b_quantized.data() + o0, n);
+                }
+            }
             for (int o = 0; o < tp.out_dim; ++o) {
                 payload.b_q8[static_cast<size_t>(o) * tp.rank + k] = b_quantized[o];
             }

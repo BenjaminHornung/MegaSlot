@@ -132,6 +132,10 @@ struct SwiftLoRAAdapter {
             PerRank  = 0, // [int8_ranks]
             PerRow   = 1, // [out_dim]
             PerGroup = 2, // [out_dim, int8_ranks / rank_group_size]
+            // W60A: per-rank scales are identity (1.0) and the real scales are the FP32 per-`scale_group`
+            // sidecars below (A along in_dim, B along out_dim). Only group-aware consumers may read it; an
+            // older caller rejects it because the mode is not PerRank and falls back to BF16.
+            PerRankGroup128 = 3,
         };
 
         struct Int8Payload {
@@ -156,6 +160,13 @@ struct SwiftLoRAAdapter {
             // (~0.07% overhead) for lossless CPU fallback fold_into_* dequantization.
             std::vector<float>    a_scales_f32;
             std::vector<float>    b_scales_f32;
+
+            // W60A (NEFON_LORA_AUTO_INT8 group scales): one FP32 scale per `scale_group`-wide slice of every
+            // A row (along in_dim) and every B rank column (along out_dim). Empty while scale_group == 0; when
+            // set, a/b_scales above are identity (1.0) and b_scale_mode == PerRankGroup128.
+            std::vector<float>    a_group_scales_f32;   // [int8_ranks * ceil(in_dim / scale_group)]
+            std::vector<float>    b_group_scales_f32;   // [int8_ranks * ceil(out_dim / scale_group)]
+            int scale_group = 0;                        // 0 = per-rank scales only; else the group width (128)
 
             // Optional Dual-INT8 top-32 residual (group 0):
             // b_hi_q8 [out_dim, 32], b_hi_scales_f16 [out_dim]
@@ -189,6 +200,15 @@ struct SwiftLoRAAdapter {
                     } else if (b_scale_mode == Int8BScaleMode::PerGroup) {
                         if (rank_group_size <= 0 || (int8_ranks % rank_group_size) != 0) return false;
                         b_sc_need = static_cast<size_t>(out_dim) * static_cast<size_t>(int8_ranks / rank_group_size);
+                    } else if (b_scale_mode == Int8BScaleMode::PerRankGroup128) {
+                        b_sc_need = static_cast<size_t>(int8_ranks);
+                        if (scale_group <= 0) return false;
+                        const size_t a_groups = (static_cast<size_t>(in_dim) + static_cast<size_t>(scale_group) - 1u) /
+                                                static_cast<size_t>(scale_group);
+                        const size_t b_groups = (static_cast<size_t>(out_dim) + static_cast<size_t>(scale_group) - 1u) /
+                                                static_cast<size_t>(scale_group);
+                        if (a_group_scales_f32.size() != static_cast<size_t>(int8_ranks) * a_groups) return false;
+                        if (b_group_scales_f32.size() != static_cast<size_t>(int8_ranks) * b_groups) return false;
                     } else {
                         return false;
                     }
@@ -213,7 +233,9 @@ struct SwiftLoRAAdapter {
                      + b_hi_scales_f16.size() * sizeof(uint16_t)
                      + rank_order.size() * sizeof(int32_t)
                      + a_hot_bf16.size() * sizeof(uint16_t)
-                     + b_hot_bf16.size() * sizeof(uint16_t);
+                     + b_hot_bf16.size() * sizeof(uint16_t)
+                     + a_group_scales_f32.size() * sizeof(float)
+                     + b_group_scales_f32.size() * sizeof(float);
             }
 
             void clear() noexcept {
@@ -255,7 +277,9 @@ struct SwiftLoRAAdapter {
 
     // Call before publishing the runtime cassette, after checking auto_int8_requested().
     // Validates all targets before replacing dense weights. Existing compact targets are kept.
-    void quantize_loaded_targets_to_int8();
+    // W60A: group128=true additionally stores FP32 per-128-group scales (A along in_dim, B along out_dim) and
+    // tags the payload PerRankGroup128, which the per-rank runtime path refuses until it uploads the groups.
+    void quantize_loaded_targets_to_int8(bool group128 = false);
 
     void clear();
 

@@ -39,34 +39,107 @@ __device__ float linear(const uint16_t* w, const float* x, int n) {
         sum += fp32(w[j]) * x[j];
     return reduce32(sum);
 }
-__device__ float silu(float v) { return v / (1.f + expf(-v)); }
+__device__ __forceinline__ float linear_f32(const float* w, const float* x, int n) {
+    float sum = 0.f;
+#pragma unroll 2
+    for (int j = threadIdx.x & 31; j < n; j += 32)
+        sum += w[j] * x[j];
+    return reduce32(sum);
+}
+__device__ __forceinline__ float silu(float v) { return v / (1.f + expf(-v)); }
+__device__ __forceinline__ float sigmoid_stable(float y) {
+    const float z = expf(-fabsf(y));
+    return y >= 0.f ? (1.f / (1.f + z)) : (z / (1.f + z));
+}
+__device__ __forceinline__ bool row_inactive(const uint8_t* mask, int row) {
+    return (mask != nullptr) && (mask[row] == 0u);
+}
 
 // Same-step gate writes only the scheduling mask. It has no state pointers.
+template <bool USE_IN_MASK, bool SINGLE_ROW>
 __global__ __launch_bounds__(threads) void gate_kernel(const uint16_t* w, const float* h,
-                                                       const float* scalars, float tau, uint8_t* mask) {
+                                                       const float* scalars, float tau,
+                                                       const uint8_t* in_mask, uint8_t* mask,
+                                                       int* d_any_active) {
+    const int row = blockIdx.x, t = threadIdx.x;
+    if constexpr (USE_IN_MASK) {
+        if (row_inactive(in_mask, row)) {
+            if (t == 0) {
+                mask[row] = 0u;
+                if constexpr (SINGLE_ROW) {
+                    if (d_any_active != nullptr) *d_any_active = 0;
+                }
+            }
+            return;
+        }
+    }
     __shared__ float x[3076], sums[waves], mid[64];
-    int row = blockIdx.x, t = threadIdx.x;
+    const size_t h_off = size_t(row) * 3072u;
     for (int i = t; i < 3072; i += threads)
-        x[i] = h[row * 3072 + i];
-    if (t < 4) x[3072 + t] = scalars ? scalars[row * 4 + t] : 0.f;
+        x[i] = h[h_off + i];
+    if (t < 4) x[3072 + t] = scalars ? scalars[size_t(row) * 4u + t] : 0.f;
     rms(x, 3072, sums);
     for (int i = t / 32; i < 64; i += waves) {
-        float a = linear(w + i * 3076, x, 3076) + fp32(w[gate_bias + i]);
+        float a = linear(w + size_t(i) * 3076u, x, 3076) + fp32(w[gate_bias + i]);
         if (!(t & 31)) mid[i] = silu(a);
     }
     __syncthreads();
     if (t < 32) {
         float y = linear(w + gate_out, mid, 64) + fp32(w[gate_out + 64]) + fp32(w[gate_out + 65]);
-        float z = expf(-fabsf(y));
-        if (t == 0) mask[row] = (y >= 0 ? 1.f / (1.f + z) : z / (1.f + z)) >= tau;
+        if (t == 0) {
+            const uint8_t active = (sigmoid_stable(y) >= tau) ? 1u : 0u;
+            mask[row] = active;
+            if (d_any_active != nullptr) {
+                if constexpr (SINGLE_ROW) {
+                    *d_any_active = int(active);
+                } else if (active != 0u) {
+                    atomicOr(d_any_active, 1);
+                }
+            }
+        }
+    }
+}
+
+// Wave-60B calibrated Stage-1.5 PostHocHaltHead: Linear(3072->128) -> SiLU -> Linear(128->1) -> Sigmoid.
+// No RMSNorm, no scalar features. mask[row]=0 when prob >= tau (skip m=2), 1 otherwise (fail-open on NaN).
+template <bool SINGLE_ROW>
+__global__ __launch_bounds__(threads) void v4_step200_halt_gate_kernel(
+    const float* halt_w, const float* h, float tau,
+    uint8_t* mask, int* d_any_active, float* d_prob_out) {
+    __shared__ float x[halt_dim], mid[halt_hidden];
+    const int row = blockIdx.x, t = threadIdx.x;
+    const size_t h_off = size_t(row) * size_t(halt_dim);
+    for (int i = t; i < halt_dim; i += threads)
+        x[i] = h[h_off + i];
+    __syncthreads();
+    for (int i = t / 32; i < halt_hidden; i += waves) {
+        float a = linear_f32(halt_w + size_t(i) * size_t(halt_dim), x, halt_dim) + halt_w[halt_b0 + i];
+        if (!(t & 31)) mid[i] = silu(a);
+    }
+    __syncthreads();
+    if (t < 32) {
+        float y = linear_f32(halt_w + halt_w2, mid, halt_hidden) + halt_w[halt_b2];
+        if (t == 0) {
+            const float prob = sigmoid_stable(y);
+            const uint8_t active = !(prob >= tau) ? 1u : 0u;
+            mask[row] = active;
+            if (d_prob_out != nullptr) d_prob_out[row] = prob;
+            if (d_any_active != nullptr) {
+                if constexpr (SINGLE_ROW) {
+                    *d_any_active = int(active);
+                } else if (active != 0u) {
+                    atomicOr(d_any_active, 1);
+                }
+            }
+        }
     }
 }
 
 __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const uint8_t* mask, const float* z1,
                                                      const float* z2, const float* r1, const float* r2,
                                                      const uint16_t* keep, float* out) {
-    int row = blockIdx.x, t = threadIdx.x;
-    if (!mask[row]) return; // inactive scratch is never consumed
+    const int row = blockIdx.x, t = threadIdx.x;
+    if (row_inactive(mask, row)) return; // warp-0 scalar early exit; inactive scratch is never consumed
     __shared__ float x[2048], sums[waves], mid[80];
     for (int i = t; i < 768; i += threads) {
         int j = row * 768 + i;
@@ -105,9 +178,20 @@ __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const
     constexpr int rank = DH ? 16 : 64, width = DH ? 16384 : 3072;
     base += row * 3072;
     out += row * width;
-    if (!mask[row]) {
-        for (int i = t; i < width; i += threads)
-            out[i] = DH ? 0.f : base[i];
+    if (row_inactive(mask, row)) {
+        const bool aligned16 =
+            ((reinterpret_cast<uintptr_t>(out) | (DH ? uintptr_t(0) : reinterpret_cast<uintptr_t>(base))) & 15u) == 0u;
+        if (aligned16) {
+            constexpr int width4 = width / 4;
+            float4* out4 = reinterpret_cast<float4*>(out);
+            const float4* base4 = DH ? nullptr : reinterpret_cast<const float4*>(base);
+            const float4 zero4 = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int i = t; i < width4; i += threads)
+                out4[i] = DH ? zero4 : base4[i];
+        } else {
+            for (int i = t; i < width; i += threads)
+                out[i] = DH ? 0.f : base[i];
+        }
         return;
     }
     __shared__ float x[3072], sums[waves], mid[rank];
@@ -139,7 +223,38 @@ __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const
 
 void launch_gate(const uint16_t* blob, int m, const float* h, const float* scalars, float tau, uint8_t* mask,
                  cudaStream_t stream) {
-    if (m > 0) gate_kernel<<<m, threads, 0, stream>>>(blob, h, scalars, tau, mask);
+    if (m > 0)
+        gate_kernel<false, false><<<m, threads, 0, stream>>>(blob, h, scalars, tau, nullptr, mask, nullptr);
+}
+void launch_gate_masked(const uint16_t* blob, int m, const float* h, const float* scalars, float tau,
+                        const uint8_t* in_mask, uint8_t* out_mask, int* d_any_active, cudaStream_t stream) {
+    if (m <= 0) {
+        if (d_any_active != nullptr) (void)cudaMemsetAsync(d_any_active, 0, sizeof(int), stream);
+        return;
+    }
+    if (!blob || !h || !out_mask) return;
+    if (m == 1) {
+        gate_kernel<true, true><<<1, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
+    } else {
+        if (d_any_active != nullptr) (void)cudaMemsetAsync(d_any_active, 0, sizeof(int), stream);
+        gate_kernel<true, false><<<m, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
+    }
+}
+void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, float tau,
+                                 uint8_t* mask, int* d_any_active, float* d_prob_out, cudaStream_t stream) {
+    if (m <= 0) {
+        if (d_any_active != nullptr) (void)cudaMemsetAsync(d_any_active, 0, sizeof(int), stream);
+        return;
+    }
+    if (!halt_w || !h || !mask) return;
+    if (m == 1) {
+        v4_step200_halt_gate_kernel<true><<<1, threads, 0, stream>>>(
+            halt_w, h, tau, mask, d_any_active, d_prob_out);
+    } else {
+        if (d_any_active != nullptr) (void)cudaMemsetAsync(d_any_active, 0, sizeof(int), stream);
+        v4_step200_halt_gate_kernel<false><<<m, threads, 0, stream>>>(
+            halt_w, h, tau, mask, d_any_active, d_prob_out);
+    }
 }
 void launch_lc(const uint16_t* blob, int m, int pair, const uint8_t* mask, const float* z1, const float* z2,
                const float* r1, const float* r2, const uint16_t* keep, float* out, cudaStream_t stream) {

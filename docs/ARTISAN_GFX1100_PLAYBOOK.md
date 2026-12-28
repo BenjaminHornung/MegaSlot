@@ -133,3 +133,37 @@ Treat every passing test, parity check, and A/B benchmark as **unproven** until 
 | **Compute & Wavefront** | **60 CUs** (3,840 SPs), **Wave64** native, 64 KiB LDS/CU, 102 SGPRs, VGPR granule 4 | **NOT Wave32!** Gate `ballot_w32` / 16-lane Wave32 shuffles behind `#if defined(__gfx1100__)`. No WMMA/VOPD/`v_permlane16`/DPP8; FP32 atomicAdd becomes CAS loop. |
 | **Matrix / Dot Units** | **NO WMMA, NO MFMA** (pre-CDNA Vega20) | Use packed FP16 (`v_pk_fma_f16`, ~26.2 TFLOPS), `v_dot4_i32_i8` (`__builtin_amdgcn_sdot4`, ~52.4 TOPS, offset-nibble signed keys), `v_dot8_i32_i4`, + 1:2 FP64 (~6.5 TFLOPS). |
 | **Memory & Dual-GPU Ubuntu Stack** | **16 GiB HBM2** (~1 TB/s, no MALL, `VMM: no`) | Single-process `gfx1100 + gfx906` via `ROCm/TheRock 7.12-10.x + rocBLAS PR #4781` (`-DAMDGPU_TARGETS="gfx1100;gfx906"`, `ROCBLAS_USE_HIPBLASLT=0`, `HIP_FORCE_DEV_KERNARG=1`, `amdgpu.noretry=0`, `-mllvm -amdgpu-sched-strategy=max-ilp`, NEVER `HSA_OVERRIDE_GFX_VERSION`). **Day-1 BIOS/HW checks:** disable `7950X3D` iGPU (`gfx1036`, avoids `>2` agent SIGSEGV `ROCm#2936`), keep HBM2 ECC ON (`sramecc+`), avoid X670E chipset Gen1 x4 drop (prefer CPU PCIe slot, BIOS >= AGESA `1.1.7.0`), `150-180 W` PPT cap, poll coherent host memory (`HostShmAllreduce` `5.0-5.4 us`) instead of stale L2 over PCIe. Primary role: **continuous MTP / draft-head trainer** + sidecar encoder (`0` coupling to XTX decode). |
+
+---
+
+## 5. Wave-58/59/60 Verified Silicon — Live `[M]` Wins & Traps
+
+### Zero-Spill Census (`900+` compiled kernels, `scripts/artisan_gfx1100_census.sh --fail-on-spill`)
+- **`0` VGPR / `0` SGPR spills across all `900+` kernels** after the Wave-58/59/60 landings (`0` errors / `0` warnings with the exact `nefon_core` `flags.make` flags + `-Werror`).
+- **Reference footprints to preserve** (census deltas vs `HEAD` baseline before touching these TUs):
+  - `NEFON_V4_READONLY_GHOST` m=2 ghost pass, `M=1..8`: **`110 VGPR`**, `0` spills, whole-pass graphs intact.
+  - **V4 Adapter Fusion** (`nemochonk_v4_nested_adapter.cuh`, `NEFON_V4_ADAPTER_FUSE=1`): fused snapshot+K1 Stage 1 **`92 VGPR` / `36,908 B` LDS**, K1 Stage 2 + `wr_read` **`72 VGPR` / `140 B` LDS / `8 CTA/WGP`**, K2 Stage 2 + `wr_dual_read` **`110 VGPR` / `37,092 B` LDS**. The fusion is **compile-time** (`kFusedRead`/`kFusedDual` template flags): the legacy specializations keep the pre-fusion footprint (`68/75/92/80 VGPR`) because runtime flags cost the legacy path `+22/+23 VGPR`.
+  - `v4_step200_halt_gate`: **`17 VGPR`**.
+  - `AUTO_INT8` 32-token tiled prefill (`NEFON_LORA_AUTO_INT8=1`, Slot 0/1 outside the arena): **`31 / 10 VGPR`**.
+
+### Live `[M]` V4 Decode Scoreboard (Core v7++, RX 7900 XTX, ROCm 10.3, WSL2)
+- **Graph-node diet:** `1,305 -> 1,113` nodes per whole-pass graph (`-192`), driven by the adapter launch fusion (`48 -> 24` launches per 8-pair step) and Step 2-4 HIP graphs.
+- **Whole-pass graph replay:** `23.67 -> 18.79 ms/call`.
+- **`V4 + Slot 1 AUTO_INT8 + W49A 131K`:** `18.83 ms/call` = **`+0.04 ms`** LoRA overhead over the bare V4 path, **`112.97 tok/s`** decode, **`1,986 tok/s`** prefill.
+
+### Trap 9 — `dwm.exe` WDDM VRAM Eviction (`4.88 GiB`) on Windows/WSL2
+- **The Trap:** Under WDDM overcommit `hipMemGetInfo` **lies**: it reports the arena as free while `dwm.exe` (Desktop Window Manager) holds **`4.88 GiB`** of the adapter's VRAM as shared/evictable residency. The first eviction of a hot weight page mid-step costs tens of ms and silently invalidates every `[M]` A/B number taken after it.
+- **Detection (Wave-60A telemetry):** At boot the engine runs a **2 ms, `32 MiB` `vram_tail_gbps` residency probe** (read bandwidth of the arena tail). **Warn below `250 GB/s`** — a tail that slow means the pages are not resident and WDDM is paging. Watch `nefon_vram_tail_gbps` and the sticky `nefon_wddm_eviction_detected` in `/metrics` (also in `/api/live-session`) and treat an eviction flag as "benchmark run void".
+- **Rule:** Size the arena from the WDDM-aware free number (not `hipMemGetInfo`), leave headroom for `dwm.exe`, and re-probe after any window drag/resize storm on the Windows host before trusting a timing.
+
+### Trap 10 — `pack_and_upload_fixed_slot{_i8}`: Sync Before the Local Buffer Dies
+- **The Trap:** `pack_and_upload_fixed_slot` / `pack_and_upload_fixed_slot_i8` (`nemochonk_engine.cu`, runtime-LoRA slot loader) pack the weights into the lambda-local `h_pack` (`std::vector<uint16_t>`) and the desc table, then upload them with `cudaMemcpyAsync` on `stream_`. Returning before the DMA completes frees the vectors -> **heap-use-after-free during DMA** (silent corruption on device, or a device memory fault much later).
+- **Rule (`HF_CUDA_CHECK(cudaStreamSynchronize(stream_))` right after the two `cudaMemcpyAsync` calls):** sync before the local host vectors go out of scope, or move the staging into a member that outlives the stream. Keep the sync on the loader path only — never on the decode stream.
+
+### Trap 11 — Multi-IU8 Scratch Cap: `48 -> 64 MiB` (`moe_trellis_verify.cu:4107`)
+- **The Trap:** The fused multi-output prequant-INT8 prefill path (`launch_exl3_prefill_multi_4out_prequant_i8`, W37-3) writes `x_q` / `s_x` / `row_sum` for up to four outputs into the scratch suffix and is gated by `i8_total_pre <= 64 MiB` (`moe_trellis_verify.cu:4107`, raised from `48 MiB` so 2x4096-row superblocks with several IU8 outputs still take it). Size the cap from the wrong number and the path either silently falls back to the FP16 `x_rot` HBM round-trip (slower, no error) or collides with the next consumer of the suffix.
+- **Rule:** Budget **`64 MiB`** of the suffix whenever more than one IU8 output is live (`48 MiB` otherwise), keep the FP16 fallback guarded and the per-output `all_i8_b <= 48 MiB` constraint valid even when `all_x_bytes > 48 MiB`, and keep `set_exl3_linear_scratch_limit` / the W49A `stage_kv_prefix` floor consistent with it.
+
+### Trap 12 — W49A Hot-VRAM KV Is Pinned Host RAM: Prefill MQA Must Never Read It Over PCIe
+- **The Trap (Wave-59 root cause):** The W49A tier keeps the DSA **KV** in `cudaHostAllocMapped` memory (only the indexer K is in the arena). `stage_kv_prefix` (`nemochonk_engine.cu`) copied only the `past` prefix and only for the first micro-batch of a block, so the remaining micro-batches ran the FAST_K4/I8QK MQA kernel with the **host** pointer: `2,048 rows x 2,048 keys x 256 B = 1.07 GB` per call over PCIe = **`~135 ms/call`**, `7.59 s` per `13.5K`-token prefill at `7.9 GB/s`, while `kv_stage=` showed `2.6 ms`.
+- **Rule:** Every host-KV prefill MQA call must read a VRAM copy (full-prefix stage for every micro-batch, ~`3.4 MB` H2D, or keep `kv_prefetch_ptr_` alive for the whole block). Check the `[prefill-prof] dsa breakdown` `mqa=` bucket against `kv_stage=`: a ratio above ~`10x` means PCIe, not compute.

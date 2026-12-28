@@ -6196,6 +6196,8 @@ struct NemoChonkMetricsSnapshot {
     size_t device_memory_total_bytes = 0;
     NemoChonkKvMode kv_mode = NemoChonkKvMode::Auto;
     bool statetier_int8 = false;
+    double vram_tail_gbps = 0.0;              // Wave-60A: WDDM VRAM tail residency bandwidth (GB/s)
+    bool wddm_eviction_detected = false;      // Wave-60A: sticky WDDM eviction flag
     NemoChonkMoeStats moe{};
     NemoChonkPrefixCacheStats prefix_cache{};
 };
@@ -8269,6 +8271,9 @@ private:
     void live_exact_clear();
 
     int effective_max_ctx() const;
+    // Wave-60A: sequence length for live progress views. cur_pos waits for the whole prefill, so while a
+    // prefill is in flight the engine's per-~2K-chunk prefill_done_toks() lifts it (0 overhead: atomics).
+    size_t live_progress_seq_len() const;
     void save_clm_tier1_on_shutdown();
     struct ClmIngestJob {
         uint8_t scope_id = 0;

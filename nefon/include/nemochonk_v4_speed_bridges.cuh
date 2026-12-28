@@ -6,6 +6,7 @@
 #if defined(NEFON_V4_SPEED_KERNEL_TU)
 #include <cuda_runtime.h>
 #else
+#include <cstdlib>
 #include "nemochonk_v4_nested_adapter.cuh"
 #endif
 
@@ -21,6 +22,16 @@ inline constexpr int cd_v = beta_cd + 3072, cd_u = cd_v + 16 * 3072, cd_size = c
 inline constexpr int lc_offset = gate_size, cd_offset = lc_offset + 8 * pair_size;
 inline constexpr size_t blob_bytes = (cd_offset + cd_size) * sizeof(uint16_t);
 static_assert(gate_size == 196994 && pair_size == 228096 && cd_size == 710656);
+
+// Wave-60B: calibrated Stage-1.5 PostHocHaltHead layout (exact FP32, no RMSNorm).
+// Matches trueloop_v4_nested.py PostHocHaltHead: Linear(3072, 128) -> SiLU -> Linear(128, 1) -> Sigmoid.
+inline constexpr int halt_dim = 3072, halt_hidden = 128;
+inline constexpr int halt_b0 = halt_hidden * halt_dim;
+inline constexpr int halt_w2 = halt_b0 + halt_hidden;
+inline constexpr int halt_b2 = halt_w2 + halt_hidden;
+inline constexpr int halt_size = halt_b2 + 1;
+inline constexpr size_t halt_bytes = size_t(halt_size) * sizeof(float);
+static_assert(halt_size == 393473 && halt_bytes == 1573892);
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define V4S_HD __host__ __device__
@@ -196,12 +207,106 @@ inline void dh_cpu(const uint16_t* w, const float* mtp, float* logits) {
         logits[i] = dot(w + cd_u + i * 16, mid, 16);
 }
 
+// Loads and validates the Stage-1.5 calibrated adapter.halt_head.net.* tensors as packed FP32.
+inline bool load_step200_halt_head(std::FILE* file, std::vector<float>& weights,
+                                   float* out_calibrated_tau = nullptr, std::string* err = nullptr) {
+    namespace io = hf::nemochonk::v4_nested::detail;
+    weights.clear();
+    if (out_calibrated_tau) *out_calibrated_tau = 1.0f;
+    auto fail = [&](const std::string& msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    io::AdapterIndex idx;
+    if (!io::read_index(file, idx, nullptr, err)) return false;
+    const auto sit = idx.meta_kv.find("schema_version");
+    if (sit == idx.meta_kv.end() ||
+        (sit->second != "trueloop_v4_nested_v1" && sit->second != "trueloop_v4_stage15_halt_v1")) {
+        return fail("halt head schema mismatch");
+    }
+    hf::nemochonk::v4_nested::HaltHeadHost head;
+    if (!io::read_halt_head(file, idx, head, err)) return false;
+    if (head.w0.size() != size_t(halt_hidden) * size_t(halt_dim) ||
+        head.b0.size() != size_t(halt_hidden) ||
+        head.w2.size() != size_t(halt_hidden) ||
+        head.b2.size() != 1u) {
+        return fail("missing or malformed adapter.halt_head tensors");
+    }
+    std::vector<float> packed;
+    packed.reserve(halt_size);
+    packed.insert(packed.end(), head.w0.begin(), head.w0.end());
+    packed.insert(packed.end(), head.b0.begin(), head.b0.end());
+    packed.insert(packed.end(), head.w2.begin(), head.w2.end());
+    packed.insert(packed.end(), head.b2.begin(), head.b2.end());
+    for (float v : packed) {
+        if (!std::isfinite(v)) return fail("non-finite weight in adapter.halt_head");
+    }
+    if (out_calibrated_tau) {
+        const auto tit = idx.meta_kv.find("halt_threshold");
+        if (tit != idx.meta_kv.end() && !tit->second.empty()) {
+            char* end = nullptr;
+            const float tv = std::strtof(tit->second.c_str(), &end);
+            if (end != tit->second.c_str() && *end == '\0' && std::isfinite(tv) &&
+                tv >= 0.0f && tv <= 1.0f) {
+                *out_calibrated_tau = tv;
+            }
+        }
+    }
+    weights.swap(packed);
+    return true;
+}
+
+inline float halt_head_prob_cpu(const float* halt_w, const float* h) {
+    float mid[halt_hidden];
+    for (int i = 0; i < halt_hidden; ++i) {
+        const float* row = halt_w + size_t(i) * size_t(halt_dim);
+        float sum = halt_w[halt_b0 + i];
+        for (int j = 0; j < halt_dim; ++j) sum += row[j] * h[j];
+        mid[i] = v4_nested::detail::silu_f32(sum);
+    }
+    float y = halt_w[halt_b2];
+    for (int i = 0; i < halt_hidden; ++i) y += halt_w[halt_w2 + i] * mid[i];
+    return v4_nested::detail::sigmoid_f32(y);
+}
+
+// Polarity matches v4_speed_bridges.py DV4PrefixGate:
+//   easy token (prob >= tau) -> 0 (skip m=2)
+//   hard token (prob <  tau) -> 1 (run  m=2), fail-open on NaN.
+inline uint8_t halt_gate_cpu(const float* halt_w, const float* h, float tau,
+                             float* out_prob = nullptr) {
+    const float p = halt_head_prob_cpu(halt_w, h);
+    if (out_prob) *out_prob = p;
+    return !(p >= tau) ? 1u : 0u;
+}
+
+inline int halt_gate_batch_cpu(const float* halt_w, int m, const float* h, float tau,
+                               uint8_t* mask, float* out_prob = nullptr) {
+    if (!halt_w || !h || !mask || m <= 0) return 0;
+    int any_active = 0;
+    for (int row = 0; row < m; ++row) {
+        const uint8_t a = halt_gate_cpu(
+            halt_w, h + size_t(row) * size_t(halt_dim), tau,
+            out_prob ? (out_prob + row) : nullptr);
+        mask[row] = a;
+        any_active |= int(a);
+    }
+    return any_active;
+}
+
 #endif // host loader and references
 #if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
 // Device API always takes the full blob. All inputs row-major FP32 except H_keep (FP16 bits).
 // scalars=nullptr selects h1-only. Active mask is one byte per token. Ghost outputs must be disjoint.
 void launch_gate(const uint16_t* blob, int m, const float* h, const float* scalars, float tau, uint8_t* mask,
                  cudaStream_t stream);
+// Additive masked gate with warp-0 instant early exit when in_mask[row]==0 and optional d_any_active flag.
+void launch_gate_masked(const uint16_t* blob, int m, const float* h, const float* scalars, float tau,
+                        const uint8_t* in_mask, uint8_t* out_mask, int* d_any_active, cudaStream_t stream);
+// Wave-60B calibrated Stage-1.5 PostHocHaltHead gate (graph-capturable).
+// Emits mask[row]=0 (easy: skip m=2) when sigmoid(logit) >= tau, mask[row]=1 (hard: run m=2) otherwise,
+// plus optional d_any_active (0 iff all rows skip) and optional d_prob_out[m].
+void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, float tau,
+                                 uint8_t* mask, int* d_any_active, float* d_prob_out, cudaStream_t stream);
 void launch_lc(const uint16_t* blob, int m, int pair, const uint8_t* mask, const float* z1, const float* z2,
                const float* r1, const float* r2, const uint16_t* keep, float* out, cudaStream_t stream);
 void launch_cd(const uint16_t* blob, int m, const uint8_t* mask, const float* base, const float* v4,

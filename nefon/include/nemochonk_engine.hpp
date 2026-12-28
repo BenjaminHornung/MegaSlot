@@ -2,6 +2,7 @@
 
 #include "arena_allocator.cuh"
 #include "cache_scout.hpp"
+#include "evict_planner.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_decensor.hpp"
 #include "nemochonk_kernels.cuh"
@@ -261,6 +262,20 @@ public:
     void maybe_inject_tool_pins_row0(int32_t* sel_ids, int32_t* sel_cnt, int32_t causal_end, int32_t cap) noexcept;
     bool has_mtp() const;
     int mtp_draft_k() const { return mtp_draft_k_; }
+    float vram_tail_gbps() const noexcept { return static_cast<float>(vram_tail_gbps_); }
+    bool wddm_eviction_detected() const noexcept { return wddm_eviction_detected_; }
+    int prefill_done_toks() const noexcept { return prefill_done_toks_.load(std::memory_order_relaxed); }
+    int prefill_total_toks() const noexcept { return prefill_total_toks_.load(std::memory_order_relaxed); }
+    void set_prefill_progress_cb(std::function<void(int done, int total)> cb) {
+        prefill_progress_cb_ = std::move(cb);
+    }
+    bool agspec_sam_enabled() const noexcept { return agspec_sam_enabled_; }
+    void agspec_reset_session();
+    void agspec_ingest_tokens(const int64_t* tokens, int count);
+    int agspec_propose_draft(const int64_t* ctx, int ctx_len, int max_k, int64_t* out_ids, float* out_conf = nullptr);
+    void agspec_observe_outcome(int accepted, int drafted) noexcept;
+    bool chdsg_spec_verify_enabled() const noexcept { return chdsg_spec_verify_; }
+    void record_chdsg_tree_outcome(int verified_k, int accepted_k, float verify_ms) noexcept;
     int verify_k_max() const noexcept { return verify_k_max_; }
     int verify_capacity() const noexcept {
         if (!opt_.enable_spec_verify) return 0;
@@ -2675,12 +2690,27 @@ private:
     bool v4_readonly_ghost_ = false;
     double vram_tail_gbps_ = 0.0;
     bool wddm_eviction_detected_ = false;
+    std::atomic<int> prefill_done_toks_{0};
+    std::atomic<int> prefill_total_toks_{0};
+    std::function<void(int done, int total)> prefill_progress_cb_;
+    bool agspec_sam_enabled_ = false;
+    struct AgspecState;
+    std::unique_ptr<AgspecState> agspec_;
+    bool chdsg_spec_verify_ = false;
+    CostBasedDraftPlanner chdsg_tree_planner_{};
+    TreeNodeSpec chdsg_last_tree_nodes_[CostBasedDraftPlanner::MAX_K]{};
+    int chdsg_last_tree_count_ = 0;
+    uint8_t chdsg_last_tree_mask_ = 0;
     bool in_v4_micro_m1_pair_ = false;
     bool v4_m2_raw_topk_valid_ = false;
     bool v4_m2_eu_stash_valid_ = false;
     int v4_m2_stash_qo_ = -1;
     int v4_m2_stash_m_ = 0;
     void* d_v4_m2_topk_slab_ = nullptr;
+    uint8_t* d_v4_m2_eu_staging_ = nullptr;
+    size_t v4_m2_eu_staging_bytes_ = 0;
+    const uint8_t* v4_m2_eu_kv_ptr_ = nullptr;
+    const int32_t* v4_m2_eu_topk_ptr_ = nullptr;
     uint8_t* d_v4_m2_eu_kv_ = nullptr;
     int32_t* d_v4_m2_eu_topk_ = nullptr;
     int32_t* d_v4_m2_raw_topk_ = nullptr;
@@ -2697,6 +2727,7 @@ private:
     void* d_v4_halt_base_ = nullptr;
     size_t v4_halt_bytes_ = 0;
     v4_nested::HaltHeadView v4_halt_dev_{};
+    int* d_v4_any_active_ = nullptr;
     uint8_t* d_v4_micro_skip_flags_ = nullptr;
     std::string v4_cache_class_id_;
     uint64_t v4_cache_class_id_u64_ = 0;

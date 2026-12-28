@@ -36,11 +36,11 @@ struct Tensor {
     size_t size() const { return size_t(rows) * size_t(cols == 0 ? 1 : cols); }
 };
 
-constexpr int dim = 3072;
-constexpr int latent = 768;
-constexpr int experts = 512;
-constexpr int vocab = 16384;
-constexpr size_t gate_aligned = 64 * (dim + 4);
+    constexpr int dim = 3072;
+    constexpr int latent = 768;
+    constexpr int experts = 512;
+    constexpr int vocab = 16384;
+    constexpr size_t gate_aligned = 64 * (dim + 4);
 
 std::vector<Tensor> gate_tensors() {
     return {
@@ -329,6 +329,193 @@ void test_gate_and_ghost() {
     CHECK(run(false) == committed);
     CHECK(run(true) == committed);
 }
+
+std::vector<Tensor> halt_tensors() {
+    return {
+        {"adapter.halt_head.net.0.bias", v::halt_hidden, 0, 0.f},
+        {"adapter.halt_head.net.0.weight", v::halt_hidden, v::halt_dim, 0.f},
+        {"adapter.halt_head.net.2.bias", 1, 0, 0.f},
+        {"adapter.halt_head.net.2.weight", 1, v::halt_hidden, 0.f},
+    };
+}
+
+void test_step200_halt_gate_synthetic_and_negative() {
+    // 1. Valid synthetic Stage-1.5 checkpoint: exact FP32 math, threshold sweep, all-zero early exit.
+    auto make_synth = [](auto sample, std::string_view schema = "trueloop_v4_stage15_halt_v1",
+                         std::string_view extra_meta = "") {
+        File file(std::tmpfile(), &std::fclose);
+        CHECK(file);
+        auto ts = halt_tensors();
+        std::string header = "{\"__metadata__\":{\"schema_version\":\"" + std::string(schema) + "\"";
+        if (!extra_meta.empty()) header += "," + std::string(extra_meta);
+        header += "}";
+        size_t offset = 0;
+        size_t total = 0;
+        for (const auto& t : ts) total += t.size();
+        std::vector<uint8_t> payload(total * 4);
+        for (size_t ti = 0; ti < ts.size(); ++ti) {
+            const auto& t = ts[ti];
+            const size_t end = offset + t.size() * 4;
+            header += ",\"" + t.name + "\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(t.rows);
+            if (t.cols) header += "," + std::to_string(t.cols);
+            header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(end) + "]}";
+            for (size_t i = 0; i < t.size(); ++i) {
+                const uint32_t bits = std::bit_cast<uint32_t>(sample(ti, i));
+                for (size_t b = 0; b < 4; ++b) payload[offset++] = uint8_t(bits >> (8 * b));
+            }
+        }
+        header += '}';
+        while (header.size() % 8) header += ' ';
+        std::array<uint8_t, 8> length{};
+        for (size_t b = 0; b < length.size(); ++b) length[b] = uint8_t(uint64_t(header.size()) >> (8 * b));
+        CHECK(std::fwrite(length.data(), 1, length.size(), file.get()) == length.size());
+        CHECK(std::fwrite(header.data(), 1, header.size(), file.get()) == header.size());
+        CHECK(std::fwrite(payload.data(), 1, payload.size(), file.get()) == payload.size());
+        std::rewind(file.get());
+        return file;
+    };
+
+    // Only channel 0 of hidden unit 0 is active (+1.0), b2 = 0.0, w2[0] = 2.0:
+    // logit(h0) = 2 * silu(h0).
+    auto valid_file = make_synth(
+        [](size_t ti, size_t i) -> float {
+            if (ti == 1 && i == 0) return 1.0f;  // w0[0, 0]
+            if (ti == 3 && i == 0) return 2.0f;  // w2[0]
+            return 0.0f;
+        },
+        "trueloop_v4_stage15_halt_v1",
+        R"("halt_threshold":"0.75")");
+    std::vector<float> hw;
+    float cal_tau = -1.f;
+    std::string err;
+    CHECK(v::load_step200_halt_head(valid_file.get(), hw, &cal_tau, &err));
+    CHECK(hw.size() == size_t(v::halt_size));
+    CHECK(std::abs(cal_tau - 0.75f) < 1e-7f);
+
+    std::vector<float> hbatch(size_t(4) * size_t(v::halt_dim), 0.f);
+    hbatch[0 * v::halt_dim] = 0.0f;   // silu=0 -> logit=0 -> prob=0.500000
+    hbatch[1 * v::halt_dim] = 1.0f;   // silu=0.731059 -> logit=1.462117 -> prob=0.811856
+    hbatch[2 * v::halt_dim] = -2.0f;  // silu=-0.238406 -> logit=-0.476812 -> prob=0.383005
+    hbatch[3 * v::halt_dim] = 2.0f;   // silu=1.761594 -> logit=3.523188 -> prob=0.971340
+    const std::array<double, 4> expected_p{
+        0.5,
+        1.0 / (1.0 + std::exp(-2.0 * (1.0 / (1.0 + std::exp(-1.0))))),
+        1.0 / (1.0 + std::exp(-2.0 * (-2.0 / (1.0 + std::exp(2.0))))),
+        1.0 / (1.0 + std::exp(-2.0 * (2.0 / (1.0 + std::exp(-2.0))))),
+    };
+    std::array<uint8_t, 4> mask{};
+    std::array<float, 4> probs{};
+    // All-zero early exit when tau <= min(prob)
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 0.30f, mask.data(), probs.data()) == 0);
+    for (int r = 0; r < 4; ++r) {
+        CHECK(mask[r] == 0u);
+        CHECK(std::abs(double(probs[r]) - expected_p[r]) < 1e-6);
+    }
+    // Threshold sweep
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 0.45f, mask.data()) == 1);
+    CHECK((mask == std::array<uint8_t, 4>{0u, 0u, 1u, 0u}));
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 0.60f, mask.data()) == 1);
+    CHECK((mask == std::array<uint8_t, 4>{1u, 0u, 1u, 0u}));
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 0.90f, mask.data()) == 1);
+    CHECK((mask == std::array<uint8_t, 4>{1u, 1u, 1u, 0u}));
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 1.0f, mask.data()) == 1);
+    CHECK((mask == std::array<uint8_t, 4>{1u, 1u, 1u, 1u}));
+    // Exact boundary: prob == tau -> easy (0); nextafter(prob, 1) -> hard (1).
+    CHECK(v::halt_gate_cpu(hw.data(), hbatch.data(), 0.5f) == 0u);
+    CHECK(v::halt_gate_cpu(hw.data(), hbatch.data(), std::nextafter(0.5f, 1.f)) == 1u);
+    // NaN hidden fails open (mask=1, run m=2).
+    std::vector<float> hnan(size_t(v::halt_dim), 0.f);
+    hnan[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(v::halt_gate_cpu(hw.data(), hnan.data(), 0.0f) == 1u);
+
+    // 2. Negative mutation tests: reject wrong schema, NaN/Inf weights, and detect perturbed weights.
+    auto bad_schema = make_synth([](size_t, size_t) { return 0.f; }, "bad_schema_v0");
+    CHECK(!v::load_step200_halt_head(bad_schema.get(), hw, nullptr, &err) && !err.empty());
+    auto bad_nan = make_synth([](size_t ti, size_t i) {
+        return (ti == 0 && i == 0) ? std::numeric_limits<float>::quiet_NaN() : 0.f;
+    });
+    CHECK(!v::load_step200_halt_head(bad_nan.get(), hw, nullptr, &err) && !err.empty());
+    auto bad_inf = make_synth([](size_t ti, size_t i) {
+        return (ti == 2 && i == 0) ? std::numeric_limits<float>::infinity() : 0.f;
+    });
+    CHECK(!v::load_step200_halt_head(bad_inf.get(), hw, nullptr, &err) && !err.empty());
+    // Missing halt_head tensors inside valid schema must be rejected.
+    {
+        auto empty_valid = fixture("trueloop_v4_nested_v1", "F32", "{}", gate_tensors(), exact_bf16);
+        CHECK(!v::load_step200_halt_head(empty_valid.get(), hw, nullptr, &err) && !err.empty());
+    }
+    // Mutating each of w0, b0, w2, b2 changes output probability.
+    auto re_valid = make_synth([](size_t ti, size_t i) -> float {
+        if (ti == 1 && i == 0) return 1.0f;
+        if (ti == 3 && i == 0) return 2.0f;
+        return 0.0f;
+    });
+    CHECK(v::load_step200_halt_head(re_valid.get(), hw, nullptr, &err));
+    const float p_base = v::halt_head_prob_cpu(hw.data(), hbatch.data() + v::halt_dim);
+    for (int off : {0, v::halt_b0, v::halt_w2, v::halt_b2}) {
+        std::vector<float> mut = hw;
+        mut[size_t(off)] += 0.25f;
+        const float p_mut = v::halt_head_prob_cpu(mut.data(), hbatch.data() + v::halt_dim);
+        CHECK(std::abs(p_mut - p_base) > 1e-3f);
+    }
+}
+
+void test_step200_halt_gate_real_weights() {
+    // Test against the real calibrated Stage-1.5 checkpoint when present on disk.
+    const char* paths[] = {
+        "/mnt/c/AI/nemochonk-lab/outputs/a100_v7pp_20261227/d6_v4_looper_200s/stage15_halt/stage15_halt_adapter.safetensors",
+        "C:/AI/nemochonk-lab/outputs/a100_v7pp_20261227/d6_v4_looper_200s/stage15_halt/stage15_halt_adapter.safetensors",
+    };
+    std::FILE* raw = nullptr;
+    for (const char* p : paths) {
+        raw = std::fopen(p, "rb");
+        if (raw) break;
+    }
+    if (!raw) {
+        std::puts("Real stage15_halt_adapter.safetensors not present; skipping real-weight parity check");
+        return;
+    }
+    File fp(raw, &std::fclose);
+    std::vector<float> hw;
+    float cal_tau = -1.f;
+    std::string err;
+    if (!v::load_step200_halt_head(fp.get(), hw, &cal_tau, &err)) {
+        std::fprintf(stderr, "Real stage15_halt load failed: %s\n", err.c_str());
+        std::exit(1);
+    }
+    ++checks;
+    CHECK(hw.size() == size_t(v::halt_size));
+    CHECK(std::abs(cal_tau - 1.0f) < 1e-6f);
+
+    // Exact Python float64 reference probabilities computed from stage15_halt_adapter.safetensors:
+    constexpr std::array<float, 4> scales{0.05f, 0.50f, 1.50f, -0.80f};
+    constexpr std::array<double, 4> ref_prob{
+        0.508688016, 0.573718894, 0.416232639, 0.387672160
+    };
+    std::vector<float> hbatch(size_t(4) * size_t(v::halt_dim));
+    for (int row = 0; row < 4; ++row) {
+        for (int j = 0; j < v::halt_dim; ++j) {
+            hbatch[size_t(row) * size_t(v::halt_dim) + size_t(j)] =
+                float(std::sin(double(row + 1) * double(j + 1) * 0.013) * double(scales[row]));
+        }
+    }
+    std::array<uint8_t, 4> mask{};
+    std::array<float, 4> probs{};
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 0.35f, mask.data(), probs.data()) == 0);
+    CHECK((mask == std::array<uint8_t, 4>{0u, 0u, 0u, 0u}));
+    double max_err = 0.0;
+    for (int r = 0; r < 4; ++r) {
+        max_err = std::max(max_err, std::abs(double(probs[r]) - ref_prob[r]));
+    }
+    std::printf("Real stage15_halt parity max_abs_err=%.3e\n", max_err);
+    CHECK(max_err < 1e-5);
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 0.45f, mask.data()) == 1);
+    CHECK((mask == std::array<uint8_t, 4>{0u, 0u, 1u, 1u}));
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 0.55f, mask.data()) == 1);
+    CHECK((mask == std::array<uint8_t, 4>{1u, 0u, 1u, 1u}));
+    CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 1.0f, mask.data()) == 1);
+    CHECK((mask == std::array<uint8_t, 4>{1u, 1u, 1u, 1u}));
+}
 } // namespace
 
 int main() {
@@ -337,5 +524,7 @@ int main() {
     test_step_zero();
     test_nonzero_bridges();
     test_gate_and_ghost();
+    test_step200_halt_gate_synthetic_and_negative();
+    test_step200_halt_gate_real_weights();
     std::printf("%d V4 speed bridge checks passed\n", checks);
 }

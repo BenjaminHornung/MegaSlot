@@ -1748,6 +1748,8 @@ std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& 
     metric("gauge", "effective_max_context_tokens", "Context limit in effect.", double(snap.effective_max_context_tokens));
     metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(snap.device_memory_used_bytes));
     metric("gauge", "device_memory_total_bytes", "Device memory total.", double(snap.device_memory_total_bytes));
+    metric("gauge", "vram_tail_gbps", "Engine-measured VRAM tail residency bandwidth in GB/s (WDDM).", snap.vram_tail_gbps);
+    metric("gauge", "wddm_eviction_detected", "1 once the engine detected a WDDM VRAM eviction.", snap.wddm_eviction_detected ? 1.0 : 0.0);
 
     // MoE 3-tier pool telemetry (VRAM / Host RAM / NVMe mmap + S2-MoE & tail-skip)
     metric("gauge", "moe_vram_hit_rate", "Tier-0 VRAM MoE expert cache hit rate.", hit_rate);
@@ -2178,6 +2180,14 @@ int NemoChonkHttpServer::effective_max_ctx() const {
         ? std::min(engine_.max_seq_len(), engine_.slot_slab_cap()) : engine_.max_seq_len();
     if (cfg_.max_context_override > 0) return std::min(kv_cap, cfg_.max_context_override);
     return kv_cap;
+}
+
+size_t NemoChonkHttpServer::live_progress_seq_len() const {
+    const int cur = std::max(0, engine_.current_seq_len());
+    const int done = engine_.prefill_done_toks();
+    const int total = engine_.prefill_total_toks();
+    // Only lift while a prefill is in flight; afterwards cur_pos is authoritative (rollbacks, truncation).
+    return static_cast<size_t>((total > done) ? std::max(cur, done) : cur);
 }
 
 int32_t NemoChonkHttpServer::sample_logits(
@@ -4784,6 +4794,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     }();
     const bool infgram_live_draft =
         infgram_drafter_enabled_ && infgram_adapter_.enabled() && resolve_infgram_live_draft_from_env();
+    // Wave-60A: opt-in AGSPEC session-SAM drafter and CH-DSG tree outcome recording (both default off = 0 overhead).
+    const bool agspec_live = engine_.agspec_sam_enabled();
+    const bool chdsg_record = engine_.chdsg_spec_verify_enabled();
     const int eff_mtp_k = (eng_vcap_cfg > 0)
         ? std::min(std::max(mtp_draft_k_, adaedl_max_k), eng_vcap_cfg)
         : std::max(mtp_draft_k_, adaedl_max_k);
@@ -5043,6 +5056,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             int32_t draft_buf[kMaxSpecDraft] = {};
             int dk = 0;
             bool used_gaad = false;
+            bool agspec_draft_used = false;   // Wave-60A: the verified draft started with the AGSPEC proposal
+            int agspec_drafted = 0;           // ... for this many tokens (TLAR observe window)
             bool clm_draft_used = false;
             bool used_hybrid_ext = false;
             int mtp_pre_ext_dk = 0;
@@ -5130,6 +5145,23 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         }
                     }
                 }
+                bool clm_buf_from_agspec = false;
+                if (clm_dk == 0 && agspec_live && max_dk >= 2) {
+                    // Same slot as the InfGram live draft: a retrieval proposal competes as a CLM candidate.
+                    int64_t ag_buf[kMaxSpecDraft] = {};
+                    const int ag_k = engine_.agspec_propose_draft(
+                        history.data(), n_hist, std::min(max_dk, eff_verify_k), ag_buf);
+                    if (ag_k > 0) {
+                        for (int i = 0; i < ag_k; ++i) clm_buf[i] = static_cast<int32_t>(ag_buf[i]);
+                        clm_dk = trim_draft_barrier(clm_buf, ag_k);
+                        if (clm_dk > 0) {
+                            clm_buf_from_agspec = true;
+                            // A SAM retrieval has no suffix match length: bucket by draft length (>= Clm4).
+                            clm_matched_len = std::min<size_t>(
+                                std::max<int>(clm_dk, static_cast<int>(kClmSpecMinSuffixLen)), kClmSpecMaxSuffixLen);
+                        }
+                    }
+                }
 
                 std::vector<int64_t> gaad_vec;
                 int gaad_dk = 0;
@@ -5171,7 +5203,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 } else if (dec.source == clm_src && clm_dk >= 1 && dec.k >= 1) {
                     dk = std::min(dec.k, clm_dk);
                     for (int i = 0; i < dk; ++i) draft_buf[i] = clm_buf[i];
-                    if (!clm_buf_from_infgram) {
+                    if (clm_buf_from_agspec) {
+                        agspec_draft_used = true;
+                        agspec_drafted = dk;
+                    } else if (!clm_buf_from_infgram) {
                         clm_draft_used = true;
                         clm_last_suffix_len = clm_matched_len;
                         clm_last_scope = clm_matched_scope;
@@ -5301,6 +5336,21 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         }
                     }
                 }
+                if (dk < 2 && clm_dk == 0 && agspec_live && max_dk >= 2) {
+                    int64_t ag_buf[kMaxSpecDraft] = {};
+                    const int ag_k = engine_.agspec_propose_draft(
+                        history.data(), n_hist, std::min(max_dk, eff_verify_k), ag_buf);
+                    if (ag_k > 0) {
+                        for (int i = 0; i < ag_k; ++i) clm_buf[i] = static_cast<int32_t>(ag_buf[i]);
+                        const int ag_dk = trim_draft_barrier(clm_buf, ag_k);
+                        if (ag_dk > dk) {
+                            for (int i = 0; i < ag_dk; ++i) draft_buf[i] = clm_buf[i];
+                            dk = ag_dk;
+                            agspec_draft_used = true;
+                            agspec_drafted = ag_dk;
+                        }
+                    }
+                }
                 if (dk == 0 && can_mtp && (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
                     ran_mtp_this_step = true;
                     dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, step_mtp_k_cap), draft_buf);
@@ -5397,6 +5447,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 }
                 const auto vt1 = std::chrono::steady_clock::now();
                 const double verify_ms = std::chrono::duration<double, std::milli>(vt1 - vt0).count();
+                if (chdsg_record) {
+                    // Wave-60A: CH-DSG tree outcome (no-op unless the engine's verify built a tree this step).
+                    engine_.record_chdsg_tree_outcome(dk, vr.n_accepted, static_cast<float>(verify_ms));
+                }
+                if (agspec_draft_used && agspec_drafted > 0) {
+                    // TLAR / scale learning on exactly the tokens AGSPEC proposed (prefix of the draft).
+                    engine_.agspec_observe_outcome(std::min(vr.n_accepted, agspec_drafted), agspec_drafted);
+                }
 
                 // C3: Record EVERY (drafted, accepted) outcome including 0-accepted rounds!
                 if (use_evict_planner && chosen_src != DraftSource::None) {
@@ -5527,6 +5585,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 total_spec_accepted_.fetch_add(static_cast<uint64_t>(consumed), std::memory_order_relaxed);
                 if (live_turn_seq > 0) {
                     live_batch.push_spec(static_cast<size_t>(dk), static_cast<size_t>(consumed));
+                }
+                if (agspec_live && consumed > 0) {
+                    // The engine ingests single-token steps into the AGSPEC corpus itself, but never the
+                    // tokens a verify step commits; feed exactly those (post-rollback, so only real ones).
+                    int64_t ag_toks[kMaxSpecDraft] = {};
+                    const int n_ag = std::min(consumed, kMaxSpecDraft);
+                    for (int i = 0; i < n_ag; ++i) ag_toks[i] = static_cast<int64_t>(vr.accepted[i]);
+                    engine_.agspec_ingest_tokens(ag_toks, n_ag);
                 }
                 if (done) {
                     const int target_len = pos + 1 + consumed;
@@ -7473,9 +7539,12 @@ void NemoChonkHttpServer::run() {
                 since_trace = std::stoull(req.get_param_value("since_trace"));
             } catch (...) {}
         }
-        const size_t seq_len = static_cast<size_t>(std::max(0, engine_.current_seq_len()));
+        const size_t seq_len = live_progress_seq_len();
         const size_t max_ctx = static_cast<size_t>(std::max(0, effective_max_ctx()));
-        res.set_content(safe_json_dump(live_monitor_.to_json(since_seq, seq_len, since_trace, max_ctx)), "application/json");
+        nlohmann::json ls = live_monitor_.to_json(since_seq, seq_len, since_trace, max_ctx);
+        ls["vram_tail_gbps"] = std::round(engine_.vram_tail_gbps() * 10.0) / 10.0;
+        ls["wddm_eviction_detected"] = engine_.wddm_eviction_detected();
+        res.set_content(safe_json_dump(ls), "application/json");
     });
 
     auto make_living_core_snap = [&]() -> LivingCoreEngineSnapshot {
@@ -7945,8 +8014,11 @@ void NemoChonkHttpServer::run() {
     };
 
     auto build_ui_snapshot_json = [&](uint64_t since_seq, std::optional<uint64_t> since_trace) -> nlohmann::json {
-        const size_t seq_len = static_cast<size_t>(std::max(0, engine_.current_seq_len()));
+        const size_t seq_len = live_progress_seq_len();
         const size_t max_ctx = static_cast<size_t>(std::max(0, effective_max_ctx()));
+        nlohmann::json live_session_json = live_monitor_.to_json(since_seq, seq_len, since_trace, max_ctx);
+        live_session_json["vram_tail_gbps"] = std::round(engine_.vram_tail_gbps() * 10.0) / 10.0;
+        live_session_json["wddm_eviction_detected"] = engine_.wddm_eviction_detected();
         const auto lc_full = living_core_.build_status_json(make_living_core_snap());
         nlohmann::json lc_summary = {
             {"ok", true},
@@ -7964,7 +8036,7 @@ void NemoChonkHttpServer::run() {
         return {
             {"health", build_health_json()},
             {"stats", build_stats_json()},
-            {"live_session", live_monitor_.to_json(since_seq, seq_len, since_trace, max_ctx)},
+            {"live_session", live_session_json},
             {"clm_stats", build_clm_stats_json()},
             {"decensor", decensor_status_json()},
             {"opdiag", build_opdiag_json()},
@@ -8475,6 +8547,8 @@ void NemoChonkHttpServer::run() {
         snap.device_memory_total_bytes = vram.total_bytes;
         snap.kv_mode = engine_.kv_mode();
         snap.statetier_int8 = engine_.statetier_int8();
+        snap.vram_tail_gbps = engine_.vram_tail_gbps();
+        snap.wddm_eviction_detected = engine_.wddm_eviction_detected();
         snap.moe = engine_.cached_moe_stats();
         snap.prefix_cache = engine_.prefix_cache_stats();
 

@@ -609,6 +609,14 @@ struct RuntimeLoRAInt8SlotDesc {
     int in_dim = 0;
     int out_dim = 0;
     uint32_t phase_gate = 0u;
+    // W60A group scales (trailing, nullable: both null/0 == the per-rank behaviour above, byte-identical).
+    // a_gsc: [rank * ceil(in_dim / a_group)], b_gsc: [rank * ceil(out_dim / b_group)]. While a_gsc is set the
+    // kernels ignore a_sc; while b_gsc is set they use b_gsc as the B quantization scale and b_sc_eff carries
+    // only the effective module scale.
+    const float*  a_gsc = nullptr;
+    const float*  b_gsc = nullptr;
+    int a_group = 0;
+    int b_group = 0;
 };
 
 // Pure CPU helper: quantize BF16/FP32 LoRA target A[rank, in_dim] and B_T[rank, out_dim]
@@ -675,6 +683,28 @@ bool launch_nemochonk_runtime_lora_i8_add(
     int tmp_stride,
     cudaStream_t stream,
     int y_stride = 0,
+    const uint8_t* d_row_phase_flags = nullptr);
+
+// W60A fused INT8 twin of launch_nemochonk_runtime_lora_3slot_clamped_relu2_wht128_f16 for ONE INT8 slot:
+//   stage 1: d_tmp[m, r] = (sum_i A_q[r, i] * x[m, i]) (per-rank or per-group scales)
+//   stage 2: act = clamped_relu2(y_io[m, o] + sum_r B_q[r, o] * d_tmp[m, r] * b_sc_eff[r])   -> y_io (in place)
+//            a1_rot[m, o] = FP16(WHT128(act * w2_suh))                                      -> shexp_w2 input
+// y_io rows are out_dim-wide (the shexp_w1 GEMM layout). Needs out_dim % 128 == 0, rank <= 64, 16 B aligned y_io
+// and a1_rot, 8 B aligned w2_suh. Returns false (nothing launched for stage 2) when those do not hold.
+bool launch_nemochonk_runtime_lora_i8_relu2_wht128(
+    const RuntimeLoRAInt8SlotDesc* d_slots,
+    int slot_idx,
+    const float* x,
+    float* y_io,
+    const half* w2_suh,
+    half* a1_rot,
+    float* d_tmp,
+    int M,
+    int in_dim,
+    int out_dim,
+    float clamp_scale,
+    int tmp_stride,
+    cudaStream_t stream,
     const uint8_t* d_row_phase_flags = nullptr);
 #endif // NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 

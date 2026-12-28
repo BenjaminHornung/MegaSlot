@@ -97,17 +97,27 @@ double reconstruction_sqnr(const SwiftLoRAAdapter::TargetPair& dense,
         signal += static_cast<double>(expected) * expected;
         noise += diff * diff;
     };
+    // W60A: group-scaled payloads keep their real scales in the FP32 sidecars (per-rank scales are identity).
+    const int g = payload.scale_group;
+    const int a_ng = (g > 0) ? (dense.in_dim + g - 1) / g : 0;
+    const int b_ng = (g > 0) ? (dense.out_dim + g - 1) / g : 0;
+    if (g > 0 && (payload.a_group_scales_f32.size() != static_cast<size_t>(dense.rank) * static_cast<size_t>(a_ng) ||
+                  payload.b_group_scales_f32.size() != static_cast<size_t>(dense.rank) * static_cast<size_t>(b_ng))) {
+        return -INFINITY;
+    }
     for (int k = 0; k < dense.rank; ++k) {
         const float as = payload.a_scales_f32[k], bs = payload.b_scales_f32[k];
         if (!(as > 0) || !(bs > 0) || !std::isfinite(as) || !std::isfinite(bs)) return -INFINITY;
         for (int j = 0; j < dense.in_dim; ++j) {
             const size_t idx = static_cast<size_t>(k) * dense.in_dim + j;
-            accumulate(dense.a[idx], payload.a_q8[idx], as);
+            accumulate(dense.a[idx], payload.a_q8[idx],
+                       (g > 0) ? payload.a_group_scales_f32[static_cast<size_t>(k) * static_cast<size_t>(a_ng) + static_cast<size_t>(j / g)] : as);
         }
         for (int o = 0; o < dense.out_dim; ++o) {
             const size_t idx = static_cast<size_t>(o) * dense.rank + k;
             const size_t src = dense.b_transposed ? static_cast<size_t>(k) * dense.out_dim + o : idx;
-            accumulate(dense.b[src], payload.b_q8[idx], bs);
+            accumulate(dense.b[src], payload.b_q8[idx],
+                       (g > 0) ? payload.b_group_scales_f32[static_cast<size_t>(k) * static_cast<size_t>(b_ng) + static_cast<size_t>(o / g)] : bs);
         }
     }
     if (total_signal) *total_signal += signal;
@@ -648,6 +658,9 @@ struct W59I8Desc {                     // exactly what the engine stages into Ru
     std::vector<int8_t> b;             // [rank][out_dim]: engine transposes the [out_dim, rank] payload
     std::vector<float> a_sc;           // [rank]
     std::vector<float> b_eff;          // [rank] = b_scale * per-module effective scale
+    std::vector<float> a_gsc;          // W60A [rank][ceil(in_dim/group)]; empty = per-rank
+    std::vector<float> b_gsc;          // W60A [rank][ceil(out_dim/group)]
+    int group = 0;                     // 0 = per-rank scales
     int rank = 0, in_dim = 0, out_dim = 0;
 };
 
@@ -670,6 +683,12 @@ W59I8Desc w59_stage_like_engine(const SwiftLoRAAdapter::TargetPair& tp) {
     for (int k = 0; k < d.rank; ++k) {
         d.b_eff[static_cast<size_t>(k)] = p.b_scales_f32[static_cast<size_t>(k)] * tp.scale;
     }
+    // W60A: the Phase-B engine wiring uploads these sidecars and sets a_group / b_group on the descriptor.
+    d.group = p.scale_group;
+    if (d.group > 0) {
+        d.a_gsc = p.a_group_scales_f32;
+        d.b_gsc = p.b_group_scales_f32;
+    }
     return d;
 }
 
@@ -677,15 +696,22 @@ W59I8Desc w59_stage_like_engine(const SwiftLoRAAdapter::TargetPair& tp) {
 // y[m, o] += sum_r B_q[r, o] * (d_tmp[m, r] * b_eff[r]).
 void w59_i8_scalar(const W59I8Desc& d, const float* x, float* h, float* y, int M, int tmp_stride, int y_stride) {
     const int ys = (y_stride > 0) ? y_stride : d.out_dim;
+    const int a_ng = (d.group > 0) ? (d.in_dim + d.group - 1) / d.group : 0;
+    const int b_ng = (d.group > 0) ? (d.out_dim + d.group - 1) / d.group : 0;
     std::vector<float> sh(static_cast<size_t>(d.rank), 0.0f);
     for (int m = 0; m < M; ++m) {
         for (int r = 0; r < d.rank; ++r) {
             float acc = 0.0f;
             const int8_t* ar = d.a.data() + static_cast<size_t>(r) * static_cast<size_t>(d.in_dim);
             const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(d.in_dim);
-            for (int i = 0; i < d.in_dim; ++i) acc = std::fma(static_cast<float>(ar[i]), xr[i], acc);
+            for (int i = 0; i < d.in_dim; ++i) {
+                const float xv = (d.group > 0)
+                    ? xr[i] * d.a_gsc[static_cast<size_t>(r) * static_cast<size_t>(a_ng) + static_cast<size_t>(i / d.group)]
+                    : xr[i];
+                acc = std::fma(static_cast<float>(ar[i]), xv, acc);
+            }
             h[static_cast<size_t>(m) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] =
-                acc * d.a_sc[static_cast<size_t>(r)];
+                (d.group > 0) ? acc : acc * d.a_sc[static_cast<size_t>(r)];
         }
         for (int r = 0; r < d.rank; ++r) {
             sh[static_cast<size_t>(r)] =
@@ -693,10 +719,13 @@ void w59_i8_scalar(const W59I8Desc& d, const float* x, float* h, float* y, int M
                 d.b_eff[static_cast<size_t>(r)];
         }
         for (int o = 0; o < d.out_dim; ++o) {
+            const float* bg = (d.group > 0)
+                ? d.b_gsc.data() + static_cast<size_t>(o / d.group) : nullptr;
             float acc = 0.0f;
             for (int r = 0; r < d.rank; ++r) {
+                const float g = (d.group > 0) ? bg[static_cast<size_t>(r) * static_cast<size_t>(b_ng)] : 1.0f;
                 acc = std::fma(
-                    static_cast<float>(d.b[static_cast<size_t>(r) * static_cast<size_t>(d.out_dim) + static_cast<size_t>(o)]),
+                    static_cast<float>(d.b[static_cast<size_t>(r) * static_cast<size_t>(d.out_dim) + static_cast<size_t>(o)]) * g,
                     sh[static_cast<size_t>(r)], acc);
             }
             y[static_cast<size_t>(m) * static_cast<size_t>(ys) + static_cast<size_t>(o)] += acc;
@@ -710,6 +739,8 @@ void w59_i8_scalar(const W59I8Desc& d, const float* x, float* h, float* y, int M
 void w59_i8_tiled(const W59I8Desc& d, const float* x, float* h, float* y, int M, int tmp_stride, int y_stride) {
     constexpr int kTM = 32, kTK = 256, kTR = 64;
     const int ys = (y_stride > 0) ? y_stride : d.out_dim;
+    const int a_ng = (d.group > 0) ? (d.in_dim + d.group - 1) / d.group : 0;    // W60A group scales
+    const int b_ng = (d.group > 0) ? (d.out_dim + d.group - 1) / d.group : 0;
     for (int m0 = 0; m0 < M; m0 += kTM) {
         const int rows = std::min(kTM, M - m0);
         std::vector<float> acc(static_cast<size_t>(rows) * kTR, 0.0f);
@@ -733,10 +764,14 @@ void w59_i8_tiled(const W59I8Desc& d, const float* x, float* h, float* y, int M,
                     for (int j = 0; j < n_own; ++j) {
                         const int r = warp + 8 * j;
                         float a_j = acc[static_cast<size_t>(rr) * kTR + static_cast<size_t>(r)];
+                        const float* g_row = (d.group > 0)
+                            ? d.a_gsc.data() + static_cast<size_t>(r) * static_cast<size_t>(a_ng) : nullptr;
                         for (int kk = 0; kk < klim; ++kk) {
+                            const float xv = shx[static_cast<size_t>(kk) * kTM + static_cast<size_t>(rr)];
+                            const float xg = (d.group > 0)
+                                ? xv * g_row[static_cast<size_t>((k0 + kk) / d.group)] : xv;
                             a_j = std::fma(static_cast<float>(d.a[static_cast<size_t>(r) * static_cast<size_t>(d.in_dim) +
-                                                               static_cast<size_t>(k0 + kk)]),
-                                           shx[static_cast<size_t>(kk) * kTM + static_cast<size_t>(rr)], a_j);
+                                                               static_cast<size_t>(k0 + kk)]), xg, a_j);
                         }
                         acc[static_cast<size_t>(rr) * kTR + static_cast<size_t>(r)] = a_j;
                     }
@@ -746,7 +781,9 @@ void w59_i8_tiled(const W59I8Desc& d, const float* x, float* h, float* y, int M,
         for (int rr = 0; rr < rows; ++rr) {
             for (int r = 0; r < d.rank; ++r) {
                 h[static_cast<size_t>(m0 + rr) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] =
-                    acc[static_cast<size_t>(rr) * kTR + static_cast<size_t>(r)] * d.a_sc[static_cast<size_t>(r)];
+                    (d.group > 0)
+                        ? acc[static_cast<size_t>(rr) * kTR + static_cast<size_t>(r)]
+                        : acc[static_cast<size_t>(rr) * kTR + static_cast<size_t>(r)] * d.a_sc[static_cast<size_t>(r)];
             }
         }
     }
@@ -769,9 +806,9 @@ void w59_i8_tiled(const W59I8Desc& d, const float* x, float* h, float* y, int M,
             for (int r = 0; r < rows; ++r) {
                 float acc = 0.0f;
                 for (int k = 0; k < d.rank; ++k) {
-                    acc = std::fma(
-                        static_cast<float>(d.b[static_cast<size_t>(k) * static_cast<size_t>(d.out_dim) + static_cast<size_t>(o)]),
-                        shh[static_cast<size_t>(r) * kTR + static_cast<size_t>(k)], acc);
+                    const float bk = static_cast<float>(d.b[static_cast<size_t>(k) * static_cast<size_t>(d.out_dim) + static_cast<size_t>(o)]) *
+                        ((d.group > 0) ? d.b_gsc[static_cast<size_t>(k) * static_cast<size_t>(b_ng) + static_cast<size_t>(o / d.group)] : 1.0f);
+                    acc = std::fma(bk, shh[static_cast<size_t>(r) * kTR + static_cast<size_t>(k)], acc);
                 }
                 y[static_cast<size_t>(m0 + r) * static_cast<size_t>(ys) + static_cast<size_t>(o)] += acc;
             }
@@ -1027,6 +1064,359 @@ void test_w59b_tiled_edges() {
     }
 }
 
+// ============================================================================
+// W60A: group-128 INT8 scales + the fused INT8 relu2/WHT-128 twin. Host mirrors of the EXACT GPU math.
+// ============================================================================
+
+// lora_clamped_relu2_inv() of the fused kernels: the forward clamped ReLU^2 applied to (y_base + LoRA delta).
+float w60_relu2(float v, float clamp_scale) noexcept {
+    if (v <= 0.0f) return 0.0f;
+    if (clamp_scale > 0.0f) {
+        const float t = clamp_scale * std::tanh(v / clamp_scale);
+        return t * t;
+    }
+    return v * v;
+}
+
+// Unscaled Walsh-Hadamard transform of one 128-wide block (what the warp butterfly computes).
+void w60_wht128(float* v) noexcept {
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += 2 * len) {
+            for (int j = 0; j < len; ++j) {
+                const float a = v[i + j];
+                const float b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+}
+
+struct W60TwinOut {
+    std::vector<float> act;        // y_io after the kernel
+    std::vector<float> rot;        // a1_rot, f16 values widened to f32
+};
+
+// Mirror of runtime_lora_i8_stage2_relu2_wht128_kernel with its exact traversal: 32-row x 128-column tiles,
+// scaled h staged per tile, warp w -> rows 4w..4w+3, lane l -> columns bn+4l..bn+4l+3 read as one int32 of B_q
+// per rank, k-ascending accumulation, then clamped_relu2(y + delta) and the WHT-128 epilogue with suh/sqrt(128).
+W60TwinOut w60_twin_mirror(const W59I8Desc& d, const float* x, const float* y_io, const float* suh,
+                           int M, int tmp_stride, float clamp_scale) {
+    const int out = d.out_dim;
+    constexpr float kRs = 0.08838834764831845f;
+    std::vector<float> h(static_cast<size_t>(M) * static_cast<size_t>(tmp_stride), 0.0f);
+    {
+        std::vector<float> unused(static_cast<size_t>(M) * static_cast<size_t>(out), 0.0f);
+        w59_i8_tiled(d, x, h.data(), unused.data(), M, tmp_stride, 0);     // stage 1 only (verified above)
+    }
+    const int b_ng = (d.group > 0) ? (out + d.group - 1) / d.group : 0;
+    W60TwinOut t;
+    t.act.assign(static_cast<size_t>(M) * static_cast<size_t>(out), 0.0f);
+    t.rot.assign(static_cast<size_t>(M) * static_cast<size_t>(out), 0.0f);
+    std::vector<float> rot(static_cast<size_t>(M) * static_cast<size_t>(out), 0.0f);
+    for (int m0 = 0; m0 < M; m0 += 32) {
+        const int rows = std::min(32, M - m0);
+        for (int bn = 0; bn < out; bn += 128) {
+            std::vector<float> shh(32u * 64u, 0.0f);
+            for (int i = 0; i < 32 * d.rank; ++i) {
+                const int r = i / d.rank;
+                const int k = i - r * d.rank;
+                shh[static_cast<size_t>(r) * 64u + static_cast<size_t>(k)] =
+                    (r < rows) ? h[static_cast<size_t>(m0 + r) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(k)] *
+                                     d.b_eff[static_cast<size_t>(k)]
+                               : 0.0f;
+            }
+            for (int warp = 0; warp < 8; ++warp) {
+                for (int rr = 0; rr < 4; ++rr) {
+                    const int row = 4 * warp + rr;
+                    if (row >= rows) break;
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int o0 = bn + 4 * lane;
+                        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        for (int k = 0; k < d.rank; ++k) {
+                            const int8_t* pk = d.b.data() + static_cast<size_t>(k) * static_cast<size_t>(out) + static_cast<size_t>(o0);
+                            const float g = (d.group > 0) ? d.b_gsc[static_cast<size_t>(k) * static_cast<size_t>(b_ng) + static_cast<size_t>(o0 / d.group)] : 1.0f;
+                            for (int j = 0; j < 4; ++j) {
+                                a[j] = std::fma(static_cast<float>(pk[j]) * g, shh[static_cast<size_t>(row) * 64u + static_cast<size_t>(k)], a[j]);
+                            }
+                        }
+                        for (int j = 0; j < 4; ++j) {
+                            const size_t off = static_cast<size_t>(m0 + row) * static_cast<size_t>(out) + static_cast<size_t>(o0 + j);
+                            const float act = w60_relu2(y_io[off] + a[j], clamp_scale);
+                            t.act[off] = act;
+                            rot[off] = act * suh[o0 + j] * kRs;
+                        }
+                    }
+                }
+            }
+            for (int row = 0; row < rows; ++row) {
+                float blk[128];
+                for (int c = 0; c < 128; ++c) blk[c] = rot[static_cast<size_t>(m0 + row) * static_cast<size_t>(out) + static_cast<size_t>(bn + c)];
+                w60_wht128(blk);
+                for (int c = 0; c < 128; ++c) {
+                    t.rot[static_cast<size_t>(m0 + row) * static_cast<size_t>(out) + static_cast<size_t>(bn + c)] =
+                        lora_int8::f16_bits_to_f32(lora_int8::f32_to_f16_bits_clamped(blk[c]));
+                }
+            }
+        }
+    }
+    return t;
+}
+
+void test_w60a_fused_relu2_wht128_mirror() {
+    std::mt19937 rng(6060u);
+    std::uniform_int_distribution<int> iq(-127, 127);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (const int grp : {0, 128}) {
+        W59I8Desc d;
+        d.rank = 40;
+        d.in_dim = 300;
+        d.out_dim = 384;                                   // 3 WHT-128 blocks
+        d.a.assign(40u * 300u, int8_t{0});
+        d.b.assign(40u * 384u, int8_t{0});
+        for (int8_t& v : d.a) v = static_cast<int8_t>(iq(rng));
+        for (int8_t& v : d.b) v = static_cast<int8_t>(iq(rng));
+        d.a_sc.assign(40u, 0.011f);
+        d.b_eff.assign(40u, 0.017f * 2.0f);
+        if (grp > 0) {
+            d.group = grp;
+            d.a_gsc.assign(40u * 3u, 0.0f);               // ceil(300 / 128) = 3
+            d.b_gsc.assign(40u * 3u, 0.0f);               // 384 / 128     = 3
+            for (float& v : d.a_gsc) v = 0.004f + 0.012f * std::fabs(nd(rng));
+            for (float& v : d.b_gsc) v = 0.006f + 0.018f * std::fabs(nd(rng));
+        }
+        const int M = 37, tmp_stride = 48;
+        std::vector<float> x(static_cast<size_t>(M) * 300u), y0(static_cast<size_t>(M) * 384u), suh(384u);
+        for (float& v : x) v = nd(rng);
+        for (float& v : y0) v = 2.0f * nd(rng);           // pre-activation y_base, both signs
+        std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+        for (float& v : suh) {
+            v = lora_int8::f16_bits_to_f32(lora_int8::f32_to_f16_bits_clamped(
+                (ud(rng) < 0.5f ? -1.0f : 1.0f) * (0.5f + std::fabs(nd(rng)))));
+        }
+        for (const float cs : {1.5f, 0.0f}) {
+            const W60TwinOut t = w60_twin_mirror(d, x.data(), y0.data(), suh.data(), M, tmp_stride, cs);
+            // Independent reference: LoRA delta from the scalar kernel mirror, then the documented chain.
+            std::vector<float> h(static_cast<size_t>(M) * static_cast<size_t>(tmp_stride), 0.0f);
+            std::vector<float> delta(static_cast<size_t>(M) * 384u, 0.0f);
+            w59_i8_scalar(d, x.data(), h.data(), delta.data(), M, tmp_stride, 0);
+            double act_peak = 1e-30, act_diff = 0.0, rot_peak = 1e-30, rot_diff = 0.0;
+            for (int m = 0; m < M; ++m) {
+                for (int bn = 0; bn < 384; bn += 128) {
+                    float blk[128];
+                    for (int c = 0; c < 128; ++c) {
+                        const size_t off = static_cast<size_t>(m) * 384u + static_cast<size_t>(bn + c);
+                        const float act = w60_relu2(y0[off] + delta[off], cs);
+                        act_peak = std::max(act_peak, static_cast<double>(std::fabs(act)));
+                        act_diff = std::max(act_diff, static_cast<double>(std::fabs(t.act[off] - act)));
+                        blk[c] = act * suh[bn + c] * 0.08838834764831845f;
+                    }
+                    w60_wht128(blk);
+                    for (int c = 0; c < 128; ++c) {
+                        const float ref = lora_int8::f16_bits_to_f32(lora_int8::f32_to_f16_bits_clamped(blk[c]));
+                        const size_t off = static_cast<size_t>(m) * 384u + static_cast<size_t>(bn + c);
+                        rot_peak = std::max(rot_peak, static_cast<double>(std::fabs(ref)));
+                        rot_diff = std::max(rot_diff, static_cast<double>(std::fabs(t.rot[off] - ref)));
+                    }
+                }
+            }
+            std::printf("[INFO] w60a fused twin mirror group=%-3d clamp=%.1f: act max diff %.3e (peak %.3e), a1_rot(f16) max diff %.3e (peak %.3e)\n",
+                        grp, cs, act_diff, act_peak, rot_diff, rot_peak);
+            check(act_diff <= 1e-5 * act_peak, "w60a: fused twin act == clamped_relu2(y_base + LoRA delta) (independent scalar delta)");
+            check(rot_diff <= 2e-3 * rot_peak + 1e-5, "w60a: fused twin a1_rot == FP16(WHT128(act * suh / sqrt(128)))");
+        }
+        // Zero LoRA (b_eff = 0): y_io must pass through clamped_relu2 unchanged and still be rotated.
+        W59I8Desc z = d;
+        std::fill(z.b_eff.begin(), z.b_eff.end(), 0.0f);
+        const W60TwinOut t0 = w60_twin_mirror(z, x.data(), y0.data(), suh.data(), M, tmp_stride, 1.5f);
+        double diff = 0.0;
+        for (size_t i = 0; i < y0.size(); ++i) diff = std::max(diff, static_cast<double>(std::fabs(t0.act[i] - w60_relu2(y0[i], 1.5f))));
+        check(diff == 0.0, "w60a: with zero LoRA the fused twin is an exact clamped_relu2 passthrough");
+    }
+    // WHT-128 sanity: applying it twice scales by 128 exactly (orthogonal up to the 1/sqrt(128) folded into suh).
+    float blk[128];
+    for (int c = 0; c < 128; ++c) blk[c] = 0.25f * ((c * 7) % 13) - 1.5f;
+    float ref[128];
+    for (int c = 0; c < 128; ++c) ref[c] = blk[c];
+    w60_wht128(blk);
+    w60_wht128(blk);
+    double err = 0.0;
+    for (int c = 0; c < 128; ++c) err = std::max(err, static_cast<double>(std::fabs(blk[c] - 128.0f * ref[c])));
+    check(err <= 1e-3 * 128.0, "w60a: WHT-128 mirror is an involution up to the 128 factor");
+}
+
+void test_w60a_tiled_group_edges() {
+    // Tiled == scalar with group-128 scales on partial tiles, partial k chunks and partial output groups.
+    std::mt19937 rng(6161u);
+    std::uniform_int_distribution<int> iq(-127, 127);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (const int rank : {8, 40, 64}) {
+        for (const int in_dim : {100, 300, 512}) {
+            W59I8Desc d;
+            d.rank = rank;
+            d.in_dim = in_dim;
+            d.out_dim = 77;                                 // one full 128 would not fit: 1 partial output group
+            d.group = 128;
+            d.a.assign(static_cast<size_t>(rank) * static_cast<size_t>(in_dim), int8_t{0});
+            d.b.assign(static_cast<size_t>(rank) * 77u, int8_t{0});
+            for (int8_t& v : d.a) v = static_cast<int8_t>(iq(rng));
+            for (int8_t& v : d.b) v = static_cast<int8_t>(iq(rng));
+            d.a_sc.assign(static_cast<size_t>(rank), 1.0f);           // identity, as the group quantizer emits
+            d.b_eff.assign(static_cast<size_t>(rank), 2.0f);          // module scale only
+            const int a_ng = (in_dim + 127) / 128;
+            d.a_gsc.assign(static_cast<size_t>(rank) * static_cast<size_t>(a_ng), 0.0f);
+            d.b_gsc.assign(static_cast<size_t>(rank) * 1u, 0.0f);
+            for (float& v : d.a_gsc) v = 0.002f + 0.02f * std::fabs(nd(rng));
+            for (float& v : d.b_gsc) v = 0.003f + 0.03f * std::fabs(nd(rng));
+            const int M = 37, tmp_stride = std::max(48, rank + 8), y_stride = 90;
+            std::vector<float> x(static_cast<size_t>(M) * static_cast<size_t>(in_dim));
+            for (float& v : x) v = nd(rng);
+            std::vector<float> h_s(static_cast<size_t>(M) * static_cast<size_t>(tmp_stride), 0.0f);
+            std::vector<float> y_s(static_cast<size_t>(M) * static_cast<size_t>(y_stride), 0.0f);
+            for (float& v : y_s) v = nd(rng);
+            std::vector<float> h_t(h_s.size(), 0.0f), y_t(y_s);
+            w59_i8_scalar(d, x.data(), h_s.data(), y_s.data(), M, tmp_stride, y_stride);
+            w59_i8_tiled(d, x.data(), h_t.data(), y_t.data(), M, tmp_stride, y_stride);
+            double peak = 1e-30, diff = 0.0;
+            for (size_t i = 0; i < y_s.size(); ++i) {
+                peak = std::max(peak, static_cast<double>(std::fabs(y_s[i])));
+                diff = std::max(diff, static_cast<double>(std::fabs(y_s[i] - y_t[i])));
+            }
+            check(diff <= 1e-4 * peak, "w60a: group-128 tiled == scalar (r=" + std::to_string(rank) +
+                  ", in=" + std::to_string(in_dim) + ", M=37)");
+        }
+    }
+}
+
+void test_w60a_group128_real_slot1(const NemoChonkConfig& cfg) {
+    const fs::path root = find_real_v7pp_root();
+    if (root.empty()) {
+        std::fprintf(stderr, "[INFO] Real v7pp adapter directory not present; skipping W60A real-file checks\n");
+        return;
+    }
+    const fs::path fp32_dir = root / "slot1_final_swift";
+    set_env_var("NEFON_LORA_INT8_DEVICE", "0");
+    SwiftLoRAAdapter dense, per_rank, grouped;
+    dense.load(fp32_dir.string(), cfg, 1.0f, /*allow_gdp=*/true);
+    per_rank.load(fp32_dir.string(), cfg, 1.0f, true);
+    per_rank.quantize_loaded_targets_to_int8();
+    grouped.load(fp32_dir.string(), cfg, 1.0f, true);
+    grouped.quantize_loaded_targets_to_int8(/*group128=*/true);
+    check(grouped.num_targets() == 152 && grouped.is_int8_quantized && grouped.device_int8_staged,
+          "w60a: real slot1_final_swift staged with group-128 scales");
+
+    // 1) Payload contract + weight-domain SQNR per rank.
+    bool contract_ok = true;
+    double w_sig_pr[2] = {0.0, 0.0}, w_noi_pr[2] = {0.0, 0.0}, w_sig_g[2] = {0.0, 0.0}, w_noi_g[2] = {0.0, 0.0};
+    for (const auto& tp : dense.targets()) {
+        const int b = (tp.rank == 8) ? 0 : 1;
+        const auto* pr = per_rank.find_target(tp.mistral_weight_name);
+        const auto* gr = grouped.find_target(tp.mistral_weight_name);
+        if (!pr || !gr) { contract_ok = false; continue; }
+        const auto& pg = gr->int8_payload;
+        contract_ok = contract_ok && pg.valid() && pg.scale_group == 128 &&
+            pg.b_scale_mode == SwiftLoRAAdapter::TargetPair::Int8BScaleMode::PerRankGroup128 &&
+            pr->int8_payload.b_scale_mode == SwiftLoRAAdapter::TargetPair::Int8BScaleMode::PerRank;
+        for (int k = 0; k < tp.rank && contract_ok; ++k) {
+            contract_ok = pg.a_scales_f32[static_cast<size_t>(k)] == 1.0f && pg.b_scales_f32[static_cast<size_t>(k)] == 1.0f;
+        }
+        (void)reconstruction_sqnr(tp, pr->int8_payload, &w_sig_pr[b], &w_noi_pr[b]);
+        (void)reconstruction_sqnr(tp, pg, &w_sig_g[b], &w_noi_g[b]);
+    }
+    check(contract_ok, "w60a: group payload is PerRankGroup128 with identity per-rank scales (legacy per-rank rule refuses it)");
+    for (const int b : {0, 1}) {
+        const double s_pr = 10.0 * std::log10(w_sig_pr[b] / w_noi_pr[b]), s_g = 10.0 * std::log10(w_sig_g[b] / w_noi_g[b]);
+        std::printf("[INFO] w60a real slot1 r=%-2d weight SQNR: per-rank %.2f dB -> group-128 %.2f dB (%+.2f dB)\n",
+                    b == 0 ? 8 : 40, s_pr, s_g, s_g - s_pr);
+        check(s_g >= s_pr + 1.5, "w60a: group-128 weight SQNR beats per-rank by >= 1.5 dB");
+    }
+
+    // 2) LoRA-output SQNR against the BF16 path on the real tensors (all r=8, every 8th r=40), M = 16.
+    std::mt19937 rng(6001u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    constexpr int M = 16, kTmp = 40;
+    double o_sig[2] = {0.0, 0.0}, o_noi_pr[2] = {0.0, 0.0}, o_noi_g[2] = {0.0, 0.0};
+    double min_pr[2] = {1e9, 1e9}, min_g[2] = {1e9, 1e9}, worst_rel[2] = {0.0, 0.0}, worst_rel_pr[2] = {0.0, 0.0}, worst_mut = -1e9;
+    int n_eval[2] = {0, 0};
+    std::vector<double> med_pr[2], med_g[2];
+    int idx = 0, n_r40 = 0;
+    for (const auto& tp : dense.targets()) {
+        const int b = (tp.rank == 8) ? 0 : 1;
+        const bool sample = (tp.rank == 8) || ((n_r40++ % 8) == 0);     // all 24 r=8, 16 of the 128 r=40
+        ++idx;
+        if (!sample) continue;
+        const W59I8Desc d_pr = w59_stage_like_engine(*per_rank.find_target(tp.mistral_weight_name));
+        const W59I8Desc d_g = w59_stage_like_engine(*grouped.find_target(tp.mistral_weight_name));
+        std::vector<float> x(static_cast<size_t>(M) * static_cast<size_t>(tp.in_dim));
+        for (float& v : x) v = nd(rng);
+        const std::vector<float> y_bf = w59_lora_delta_bf16(w59_make_bf16_ref(tp), x.data(), M);
+        std::vector<float> h(static_cast<size_t>(M) * kTmp, 0.0f);
+        std::vector<float> y_pr(y_bf.size(), 0.0f), y_g(y_bf.size(), 0.0f);
+        w59_i8_scalar(d_pr, x.data(), h.data(), y_pr.data(), M, kTmp, 0);
+        std::fill(h.begin(), h.end(), 0.0f);
+        w59_i8_scalar(d_g, x.data(), h.data(), y_g.data(), M, kTmp, 0);
+        const double s_pr = w59_sqnr_db(y_pr, y_bf), s_g = w59_sqnr_db(y_g, y_bf);
+        for (size_t i = 0; i < y_bf.size(); ++i) {
+            o_sig[b] += static_cast<double>(y_bf[i]) * y_bf[i];
+            o_noi_pr[b] += std::pow(static_cast<double>(y_pr[i]) - y_bf[i], 2.0);
+            o_noi_g[b] += std::pow(static_cast<double>(y_g[i]) - y_bf[i], 2.0);
+        }
+        min_pr[b] = std::min(min_pr[b], s_pr);
+        min_g[b] = std::min(min_g[b], s_g);
+        med_pr[b].push_back(s_pr);
+        med_g[b].push_back(s_g);
+        worst_rel[b] = std::max(worst_rel[b], w59_max_rel(y_g, y_bf));
+        worst_rel_pr[b] = std::max(worst_rel_pr[b], w59_max_rel(y_pr, y_bf));
+        ++n_eval[b];
+        // Mutation: a kernel that ignored the group sidecars would dequantize the int8 codes with scale 1.0.
+        if (tp.rank == 8 || idx % 64 == 0) {
+            W59I8Desc m = d_g;
+            m.group = 0;
+            std::fill(h.begin(), h.end(), 0.0f);
+            std::vector<float> y_m(y_bf.size(), 0.0f);
+            w59_i8_scalar(m, x.data(), h.data(), y_m.data(), M, kTmp, 0);
+            worst_mut = std::max(worst_mut, w59_sqnr_db(y_m, y_bf));
+        }
+    }
+    for (const int b : {0, 1}) {
+        std::sort(med_pr[b].begin(), med_pr[b].end());
+        std::sort(med_g[b].begin(), med_g[b].end());
+        const double a_pr = 10.0 * std::log10(o_sig[b] / o_noi_pr[b]), a_g = 10.0 * std::log10(o_sig[b] / o_noi_g[b]);
+        const double m_pr = med_pr[b][med_pr[b].size() / 2], m_g = med_g[b][med_g[b].size() / 2];
+        std::printf("[INFO] w60a real slot1 r=%-2d (%d modules, M=16, vs BF16 path): LoRA-output SQNR aggregate %.2f -> %.2f dB | min %.2f -> %.2f | median %.2f -> %.2f | worst max_rel_err %.3e -> %.3e   (target > 44 dB / < 6e-3: %s)\n",
+                    b == 0 ? 8 : 40, n_eval[b], a_pr, a_g, min_pr[b], min_g[b], m_pr, m_g,
+                    worst_rel_pr[b], worst_rel[b], (min_g[b] > 44.0 && worst_rel[b] < 6e-3) ? "MET" : "NOT MET with 8-bit x 8-bit");
+        check(n_eval[b] >= 16, "w60a: real tensor sample size");
+        // Measured on the real tensors: group-128 buys ~+2.2 dB (r=8) and ~+1.1..1.2 dB (r=40) of LoRA-output SQNR
+        // over per-rank (one amax per 128 elements instead of per 3072..12288-long row). These floors pin that gain
+        // so a broken group path (see the mutation below) or a regression to per-rank is caught. They are NOT the
+        // > 44 dB / < 6e-3 target: with 8-bit A and 8-bit B the two independent rounding errors of B*(A*x) sum to
+        // ~41-43 dB, and that target needs more bits on one of the factors.
+        check(a_g >= a_pr + 1.0 && min_g[b] >= min_pr[b] + 1.0 && m_g >= m_pr + 1.0,
+              "w60a: group-128 LoRA-output SQNR beats per-rank by >= 1 dB (aggregate, worst and median module)");
+        check(min_g[b] >= 39.0 && worst_rel[b] < 1.25e-2, "w60a: group-128 output floor (39.0 dB, 1.25e-2)");
+    }
+    std::printf("[INFO] w60a mutation (group sidecars ignored): worst-module SQNR %.2f dB\n", worst_mut);
+    check(worst_mut < 5.0, "w60a: ignoring the group sidecars must collapse the output");
+
+    // 3) fold_into_* dequantizes a group payload through the same sidecars.
+    const std::string fold_name = "layers.5.attention.wq.weight";
+    const auto* fd = dense.find_target(fold_name);
+    if (fd) {
+        std::vector<float> w_d(static_cast<size_t>(fd->out_dim) * static_cast<size_t>(fd->in_dim), 0.0f);
+        std::vector<float> w_g(w_d.size(), 0.0f);
+        (void)dense.fold_into_f32(fold_name, w_d.data(), fd->out_dim, fd->in_dim, /*num_threads=*/1);
+        (void)grouped.fold_into_f32(fold_name, w_g.data(), fd->out_dim, fd->in_dim, /*num_threads=*/1);
+        double sig = 0.0, noi = 0.0;
+        for (size_t i = 0; i < w_d.size(); ++i) {
+            sig += static_cast<double>(w_d[i]) * w_d[i];
+            noi += std::pow(static_cast<double>(w_g[i]) - w_d[i], 2.0);
+        }
+        std::printf("[INFO] w60a fold_into_f32 (r=%d) group-128 vs dense: %.2f dB\n", fd->rank, 10.0 * std::log10(sig / noi));
+        check(10.0 * std::log10(sig / noi) >= 40.0, "w60a: fold of a group payload matches the dense fold (>= 40 dB)");
+    }
+}
+
 int main() {
     set_env_var("NEFON_LORA_AUTO_INT8", nullptr);
     NemoChonkConfig cfg{};
@@ -1040,7 +1430,10 @@ int main() {
     test_real_core_v7pp_slot1_adapters(cfg);
     test_w59b_auto_int8_kernel_parity(cfg);
     test_w59b_tiled_edges();
+    test_w60a_fused_relu2_wht128_mirror();
+    test_w60a_tiled_group_edges();
+    test_w60a_group128_real_slot1(cfg);
 
-    std::printf("[RESULT] test_cassette_mixed_rank_and_int8_cpu: %d passed, %d failed (incl. W59B AUTO_INT8 kernel parity + mutations)\n", g_pass, g_fail);
+    std::printf("[RESULT] test_cassette_mixed_rank_and_int8_cpu: %d passed, %d failed (incl. W59B parity + W60A group-128 / fused INT8 twin)\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

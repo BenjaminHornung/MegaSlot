@@ -3104,6 +3104,21 @@ void runtime_lora_3slot_stage2_decode_relu2_wht128_kernel(
 }
 
 // Additive NEFON_LORA_AUTO_INT8 single-slot Stage 1 (char4 loads) + Stage 2 (b_sc_eff folded into sh_h).
+// W60A: both stages honour the nullable group scales of RuntimeLoRAInt8SlotDesc (a_gsc along in_dim, b_gsc along
+// out_dim). With both null/0 every statement below is the per-rank path (the 1.0f factors are exact).
+
+// Group-scale indexing helpers. Power-of-two widths (128) use a shift, anything else a division.
+__device__ __forceinline__ int i8_group_shift(int group) noexcept {
+    return ((group > 0) && ((group & (group - 1)) == 0))
+        ? (31 - __clz(static_cast<unsigned int>(group))) : -1;
+}
+__device__ __forceinline__ int i8_group_index(int i, int group, int shift) noexcept {
+    return (shift >= 0) ? (i >> shift) : (i / group);
+}
+__device__ __forceinline__ int i8_group_count(int dim, int group) noexcept {
+    return (dim + group - 1) / group;
+}
+
 __global__ __launch_bounds__(256)
 void runtime_lora_i8_stage1_kernel(
     const RuntimeLoRAInt8SlotDesc* __restrict__ d_slots,
@@ -3133,6 +3148,10 @@ void runtime_lora_i8_stage1_kernel(
     const bool v4 = ((in_dim & 3) == 0) &&
                     ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u) &&
                     ((reinterpret_cast<uintptr_t>(ar) & 3u) == 0u);
+    const bool a_grp = (d.a_gsc != nullptr) && (d.a_group > 0);
+    const float* a_gsc = a_grp
+        ? (d.a_gsc + static_cast<size_t>(r) * static_cast<size_t>(i8_group_count(in_dim, d.a_group))) : nullptr;
+    const int a_shift = i8_group_shift(d.a_group);
     float acc = 0.0f;
     if (v4) {
         const int n4 = in_dim >> 2;
@@ -3141,14 +3160,23 @@ void runtime_lora_i8_stage1_kernel(
         for (int i = tid; i < n4; i += 256) {
             const char4 av = a4[i];
             const float4 xv = x4[i];
-            acc = fmaf(static_cast<float>(av.x), xv.x, acc);
-            acc = fmaf(static_cast<float>(av.y), xv.y, acc);
-            acc = fmaf(static_cast<float>(av.z), xv.z, acc);
-            acc = fmaf(static_cast<float>(av.w), xv.w, acc);
+            if (a_grp) {
+                const float gs = a_gsc[i8_group_index(i << 2, d.a_group, a_shift)];
+                acc = fmaf(static_cast<float>(av.x), xv.x * gs, acc);
+                acc = fmaf(static_cast<float>(av.y), xv.y * gs, acc);
+                acc = fmaf(static_cast<float>(av.z), xv.z * gs, acc);
+                acc = fmaf(static_cast<float>(av.w), xv.w * gs, acc);
+            } else {
+                acc = fmaf(static_cast<float>(av.x), xv.x, acc);
+                acc = fmaf(static_cast<float>(av.y), xv.y, acc);
+                acc = fmaf(static_cast<float>(av.z), xv.z, acc);
+                acc = fmaf(static_cast<float>(av.w), xv.w, acc);
+            }
         }
     } else {
         for (int i = tid; i < in_dim; i += 256) {
-            acc = fmaf(static_cast<float>(ar[i]), xr[i], acc);
+            const float xv = a_grp ? xr[i] * a_gsc[i8_group_index(i, d.a_group, a_shift)] : xr[i];
+            acc = fmaf(static_cast<float>(ar[i]), xv, acc);
         }
     }
     #pragma unroll
@@ -3161,7 +3189,7 @@ void runtime_lora_i8_stage1_kernel(
         #pragma unroll
         for (int w = 0; w < 8; ++w) tot += s_red[w];
         d_tmp[static_cast<size_t>(m) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] =
-            tot * d.a_sc[r];
+            a_grp ? tot : tot * d.a_sc[r];   // group mode: the scales are already inside the sum
     }
 }
 
@@ -3200,12 +3228,19 @@ void runtime_lora_i8_stage2_kernel(
 
     const size_t out_dim_sz = static_cast<size_t>(out_dim);
     const int8_t* b_col = d.b_i8 + static_cast<size_t>(o);
+    // W60A: b_gsc[r * n_groups + o / b_group] is the B quantization scale of this (rank, output group).
+    const bool b_grp = (d.b_gsc != nullptr) && (d.b_group > 0);
+    const int b_ng = b_grp ? i8_group_count(out_dim, d.b_group) : 0;
+    const float* b_g = b_grp
+        ? (d.b_gsc + static_cast<size_t>(i8_group_index(o, d.b_group, i8_group_shift(d.b_group)))) : nullptr;
     float acc = 0.0f;
     for (int r = 0; r < r_lim; ++r) {
-        acc = fmaf(static_cast<float>(b_col[static_cast<size_t>(r) * out_dim_sz]), sh_h[r], acc);
+        const float g = b_grp ? b_g[static_cast<size_t>(r) * static_cast<size_t>(b_ng)] : 1.0f;
+        acc = fmaf(static_cast<float>(b_col[static_cast<size_t>(r) * out_dim_sz]) * g, sh_h[r], acc);
     }
     for (int r = r_lim; r < d.rank; ++r) {
-        acc = fmaf(static_cast<float>(b_col[static_cast<size_t>(r) * out_dim_sz]),
+        const float g = b_grp ? b_g[static_cast<size_t>(r) * static_cast<size_t>(b_ng)] : 1.0f;
+        acc = fmaf(static_cast<float>(b_col[static_cast<size_t>(r) * out_dim_sz]) * g,
                    h_row[r] * d.b_sc_eff[r], acc);
     }
     const int eff_stride = (y_stride > 0) ? y_stride : out_dim;
@@ -3358,6 +3393,10 @@ void runtime_lora_i8_stage1_tiled_kernel(
     const int row = tid & (kI8TileM - 1);               // lane -> token row of the tile
     const int warp = tid >> 5;                          // warp -> rank group
     const int n_own = min(kI8RanksPerWarp, (d.rank - warp + 7) >> 3);   // ranks warp, warp+8, ... below d.rank
+    // W60A: per-rank group scales along in_dim (nullable).
+    const bool a_grp = (d.a_gsc != nullptr) && (d.a_group > 0);
+    const int a_ng = a_grp ? i8_group_count(in_dim, d.a_group) : 0;
+    const int a_shift = i8_group_shift(d.a_group);
     float acc[kI8RanksPerWarp];
     #pragma unroll
     for (int j = 0; j < kI8RanksPerWarp; ++j) acc[j] = 0.0f;
@@ -3375,10 +3414,14 @@ void runtime_lora_i8_stage1_tiled_kernel(
         __syncthreads();
         const int klim = min(kI8TileK, in_dim - k0);
         for (int j = 0; j < n_own; ++j) {
-            const int8_t* a_row = d.a_i8 + static_cast<size_t>(warp + 8 * j) * static_cast<size_t>(in_dim);
+            const int r = warp + 8 * j;
+            const int8_t* a_row = d.a_i8 + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+            const float* g_row = a_grp ? (d.a_gsc + static_cast<size_t>(r) * static_cast<size_t>(a_ng)) : nullptr;
             float acc_j = acc[j];
             for (int kk = 0; kk < klim; ++kk) {
-                acc_j = fmaf(static_cast<float>(a_row[k0 + kk]), sh_x[kk * kI8TileM + row], acc_j);
+                const float xv = sh_x[kk * kI8TileM + row];
+                const float xg = a_grp ? xv * g_row[i8_group_index(k0 + kk, d.a_group, a_shift)] : xv;
+                acc_j = fmaf(static_cast<float>(a_row[k0 + kk]), xg, acc_j);
             }
             acc[j] = acc_j;
         }
@@ -3390,7 +3433,7 @@ void runtime_lora_i8_stage1_tiled_kernel(
     float* h_row = d_tmp + static_cast<size_t>(m) * static_cast<size_t>(tmp_stride);
     for (int j = 0; j < n_own; ++j) {
         const int r = warp + 8 * j;
-        h_row[r] = acc[j] * d.a_sc[r];
+        h_row[r] = a_grp ? acc[j] : acc[j] * d.a_sc[r];   // group mode: scales are already inside the sum
     }
 }
 
@@ -3435,14 +3478,26 @@ void runtime_lora_i8_stage2_tiled_kernel(
     const int8_t* b_col = d.b_i8 + static_cast<size_t>(o);
     const size_t out_dim_sz = static_cast<size_t>(out_dim);
     const int eff_stride = (y_stride > 0) ? y_stride : out_dim;
+    // W60A: one B group scale per (rank, output group); 1.0f, i.e. exact, while per-rank.
+    const bool b_grp = (d.b_gsc != nullptr) && (d.b_group > 0);
+    const int b_ng = b_grp ? i8_group_count(out_dim, d.b_group) : 0;
+    const float* b_g = b_grp
+        ? (d.b_gsc + static_cast<size_t>(i8_group_index(o, d.b_group, i8_group_shift(d.b_group)))) : nullptr;
+    // rank-outer / row-inner: (b_q * group scale) is formed once per rank, not once per (row, rank); the
+    // per-output accumulation order over k is unchanged.
+    float acc[kI8TileM];
+    #pragma unroll
+    for (int r = 0; r < kI8TileM; ++r) acc[r] = 0.0f;
+    for (int k = 0; k < d.rank; ++k) {
+        const float bk = static_cast<float>(b_col[static_cast<size_t>(k) * out_dim_sz]) *
+                         (b_grp ? b_g[static_cast<size_t>(k) * static_cast<size_t>(b_ng)] : 1.0f);
+        for (int r = 0; r < rows; ++r) {
+            acc[r] = fmaf(bk, sh_h[r][k], acc[r]);
+        }
+    }
     for (int r = 0; r < rows; ++r) {
         if (!sh_active[r]) continue;                    // inactive rows stay bit-exact untouched
-        const float* h = &sh_h[r][0];
-        float acc = 0.0f;
-        for (int k = 0; k < d.rank; ++k) {
-            acc = fmaf(static_cast<float>(b_col[static_cast<size_t>(k) * out_dim_sz]), h[k], acc);
-        }
-        y[static_cast<size_t>(m0 + r) * static_cast<size_t>(eff_stride) + static_cast<size_t>(o)] += acc;
+        y[static_cast<size_t>(m0 + r) * static_cast<size_t>(eff_stride) + static_cast<size_t>(o)] += acc[r];
     }
 }
 
@@ -3484,6 +3539,135 @@ bool launch_nemochonk_runtime_lora_i8_add(
         runtime_lora_i8_stage2_kernel<kMaxSharedRank><<<g2, 256, 0, stream>>>(
             d_slots, slot_idx, d_tmp, y, M, out_dim, tmp_stride, y_stride, d_row_phase_flags);
     }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// W60A: fused INT8 twin of runtime_lora_wmma_stage2_relu2_wht128_kernel for ONE INT8 slot.
+//   act[m, o] = clamped_relu2(y_io[m, o] + sum_r B_q[r, o] * (h[m, r] * b_sc_eff[r]) [* b_gsc[r, o / b_group]])
+//   y_io[m, o] <- act[m, o];      a1_rot[m, o] = FP16(WHT128 over 128-column blocks of act * w2_suh)
+// One block owns a 32-row x 128-column tile: the scaled h tile is staged once in LDS, each warp owns 4 rows and
+// each lane 4 consecutive columns (one int32 B_q load per rank), then the same warp-wide WHT-128 epilogue as the
+// BF16 kernel. Rows the phase gate disables contribute exactly zero, so y_io only passes through clamped_relu2.
+__global__ __launch_bounds__(256)
+void runtime_lora_i8_stage2_relu2_wht128_kernel(
+    const RuntimeLoRAInt8SlotDesc* __restrict__ d_slots,
+    int slot_idx,
+    const float* __restrict__ d_tmp,
+    float* __restrict__ y_io,
+    const half* __restrict__ w2_suh,
+    half* __restrict__ a1_rot,
+    int M,
+    int out_dim,
+    int tmp_stride,
+    float clamp_scale,
+    const uint8_t* __restrict__ d_row_phase_flags)
+{
+    __shared__ float sh_h[kI8TileM][kI8TileRank];
+    if (d_slots == nullptr) return;
+    const RuntimeLoRAInt8SlotDesc d = d_slots[slot_idx];
+    if (d.rank <= 0 || d.rank > kI8TileRank || d.b_i8 == nullptr || d.b_sc_eff == nullptr ||
+        (d.out_dim > 0 && d.out_dim != out_dim) || (out_dim & (kLoraWhtBN - 1)) != 0) {
+        return;
+    }
+    const int m0 = static_cast<int>(blockIdx.y) * kI8TileM;
+    if (m0 >= M) return;
+    const int bn = static_cast<int>(blockIdx.x) * kLoraWhtBN;
+    const int rows = min(kI8TileM, M - m0);
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < kI8TileM * d.rank; i += 256) {
+        const int r = i / d.rank;
+        const int k = i - r * d.rank;
+        const bool on = (r < rows) && lora_phase_row_active(d.phase_gate, d_row_phase_flags, m0 + r);
+        sh_h[r][k] = on
+            ? d_tmp[static_cast<size_t>(m0 + r) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(k)] *
+                  d.b_sc_eff[k]
+            : 0.0f;
+    }
+    __syncthreads();
+    const bool b_grp = (d.b_gsc != nullptr) && (d.b_group > 0);
+    const int b_ng = b_grp ? i8_group_count(out_dim, d.b_group) : 0;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int o0 = bn + (lane << 2);                 // 4 consecutive columns per lane
+    const int r0 = warp << 2;                        // 4 rows per warp
+    const float* b_g = b_grp ? (d.b_gsc + static_cast<size_t>(o0 / d.b_group)) : nullptr;   // 4 columns, 1 group
+    const size_t out_dim_sz = static_cast<size_t>(out_dim);
+    const float inv_clamp = (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f;
+    constexpr float kWht128RScale = 0.08838834764831845f; // 1 / sqrt(128)
+    const uint2 uv = __ldg(reinterpret_cast<const uint2*>(w2_suh + o0));
+    const float2 u01 = __half22float2(*reinterpret_cast<const half2*>(&uv.x));
+    const float2 u23 = __half22float2(*reinterpret_cast<const half2*>(&uv.y));
+    const float suh_sc[4] = {u01.x * kWht128RScale, u01.y * kWht128RScale,
+                             u23.x * kWht128RScale, u23.y * kWht128RScale};
+    for (int rr = 0; rr < 4; ++rr) {
+        const int row = r0 + rr;
+        if (row >= rows) break;                      // warp-uniform
+        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float* h = &sh_h[row][0];
+        for (int k = 0; k < d.rank; ++k) {
+            const uint32_t pk = static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(
+                d.b_i8 + static_cast<size_t>(k) * out_dim_sz + static_cast<size_t>(o0)));
+            const float g = b_grp ? b_g[static_cast<size_t>(k) * static_cast<size_t>(b_ng)] : 1.0f;
+            const float hv = h[k];
+            a[0] = fmaf(static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * g, hv, a[0]);
+            a[1] = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * g, hv, a[1]);
+            a[2] = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * g, hv, a[2]);
+            a[3] = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)) * g, hv, a[3]);
+        }
+        const size_t off = static_cast<size_t>(m0 + row) * out_dim_sz + static_cast<size_t>(o0);
+        const float4 yf = *reinterpret_cast<const float4*>(y_io + off);
+        const float a0 = lora_clamped_relu2_inv(yf.x + a[0], clamp_scale, inv_clamp);
+        const float a1 = lora_clamped_relu2_inv(yf.y + a[1], clamp_scale, inv_clamp);
+        const float a2 = lora_clamped_relu2_inv(yf.z + a[2], clamp_scale, inv_clamp);
+        const float a3 = lora_clamped_relu2_inv(yf.w + a[3], clamp_scale, inv_clamp);
+        *reinterpret_cast<float4*>(y_io + off) = make_float4(a0, a1, a2, a3);
+        float v0 = a0 * suh_sc[0];
+        float v1 = a1 * suh_sc[1];
+        float v2 = a2 * suh_sc[2];
+        float v3 = a3 * suh_sc[3];
+        lora_wht128_warp_f32_unscaled(v0, v1, v2, v3, lane);
+        *reinterpret_cast<uint2*>(a1_rot + off) = make_uint2(
+            lora_f32x2_to_f16x2_bits(v0, v1),
+            lora_f32x2_to_f16x2_bits(v2, v3));
+    }
+}
+
+bool launch_nemochonk_runtime_lora_i8_relu2_wht128(
+    const RuntimeLoRAInt8SlotDesc* d_slots,
+    int slot_idx,
+    const float* x,
+    float* y_io,
+    const half* w2_suh,
+    half* a1_rot,
+    float* d_tmp,
+    int M,
+    int in_dim,
+    int out_dim,
+    float clamp_scale,
+    int tmp_stride,
+    cudaStream_t stream,
+    const uint8_t* d_row_phase_flags)
+{
+    if (!d_slots || slot_idx < 0 || !x || !y_io || !w2_suh || !a1_rot || !d_tmp ||
+        M <= 0 || in_dim <= 0 || out_dim <= 0 || tmp_stride <= 0 || tmp_stride > kI8TileRank ||
+        (out_dim & (kLoraWhtBN - 1)) != 0 ||
+        ((reinterpret_cast<uintptr_t>(y_io) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(a1_rot) | reinterpret_cast<uintptr_t>(w2_suh)) & 7u) != 0u) {
+        return false;
+    }
+    const unsigned int m_tiles = static_cast<unsigned int>((M + kI8TileM - 1) / kI8TileM);
+    if (M >= kI8TiledMinM) {
+        runtime_lora_i8_stage1_tiled_kernel<<<dim3(m_tiles), 256, kI8TileK * kI8TileM * sizeof(float), stream>>>(
+            d_slots, slot_idx, x, d_tmp, M, in_dim, tmp_stride, d_row_phase_flags);
+    } else {
+        runtime_lora_i8_stage1_kernel<<<
+            dim3(static_cast<unsigned int>(M), static_cast<unsigned int>(tmp_stride)), 256, 0, stream>>>(
+            d_slots, slot_idx, x, d_tmp, M, in_dim, tmp_stride, d_row_phase_flags);
+    }
+    runtime_lora_i8_stage2_relu2_wht128_kernel<<<
+        dim3(static_cast<unsigned int>(out_dim / kLoraWhtBN), m_tiles), 256, 0, stream>>>(
+        d_slots, slot_idx, d_tmp, y_io, w2_suh, a1_rot, M, out_dim, tmp_stride, clamp_scale,
+        d_row_phase_flags);
     return cudaGetLastError() == cudaSuccess;
 }
 

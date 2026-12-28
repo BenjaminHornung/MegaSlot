@@ -1202,6 +1202,8 @@ inline const std::vector<Spec>& registry() {
                         "W45-1: opt-in Phase-3 interleaving inside iu8 BK=64 prefill GEMM K-loop (default 0 = legacy)"),
         detail::mk_bool("NEFON_DSA_MQA_FAST_K4_VLOOKAHEAD", "1",
                         "W45-2: 1-subtile V2 gather lookahead inside FAST_K4 WMMA FA2 prefill kernel (default 1; 0=non-lookahead)"),
+        detail::mk_bool("NEFON_DSA_MQA_WMMA_FAST_K4_VLOOKAHEAD", "1",
+                        "Launcher-side spelling of NEFON_DSA_MQA_FAST_K4_VLOOKAHEAD (nemochonk_kernels.cu reads the shorter name; same default 1). Registered so launchers that set this name boot with 0 unknown-flag warnings"),
         detail::mk_int("NEFON_MTP_DENSE_FP8", "0", 0, 2,
                        "W45-3: opt-in MXFP8 conversion for BF16 MTP dense weights (0=BF16 legacy, 1=routed_down+up, 2=+gate+idx_wk)"),
         // ---- Wave-46C: Opus-K2 0-ULP sample-4K / wave-packed rescore + iu8 BM256 2-pass epilogue ----
