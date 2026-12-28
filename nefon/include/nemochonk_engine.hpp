@@ -2559,11 +2559,51 @@ private:
             rt.lo ^ active_decensor_hash_.lo
         };
     }
+    int active_v4_eff_k_micro() const noexcept {
+        if (!v4_loop_enabled_) return 1;
+        if (v4_skip_on_effort_none_ && v4_skip_request_) return 1;
+        const int raw = v4_request_policy_set_
+            ? std::min(v4_k_micro_, v4_request_policy_.k_micro)
+            : v4_k_micro_;
+        return std::clamp(
+            (raw >= 3 && v4_bank_micro_.erase0_b_m3 == nullptr) ? 2 : raw,
+            1, 3);
+    }
+    uint64_t active_v4_prefix_class_id_u64() const noexcept {
+        if (!v4_loop_enabled_ || !v4_prefix_cache_enabled_) return v4_cache_class_id_u64_;
+        const int eff_k = active_v4_eff_k_micro();
+        const bool skip_req = (v4_skip_on_effort_none_ && v4_skip_request_);
+        if (!v4_request_policy_set_ && eff_k == v4_k_micro_ && !skip_req) {
+            return v4_cache_class_id_u64_;
+        }
+        // Opus #19: isolate prefix-cache keys across per-request effort tiers and effective k_micro.
+        const uint64_t req_mix = v4_prefix::splitmix64(
+            0x5736374546465254ULL ^
+            static_cast<uint64_t>(v4_request_effort_tier_) ^
+            (static_cast<uint64_t>(eff_k) << 8) ^
+            (static_cast<uint64_t>(skip_req ? 1u : 0u) << 16));
+        const uint64_t id = v4_prefix::splitmix64(v4_cache_class_id_u64_ ^ req_mix);
+        return (id != 0ULL) ? id : v4_prefix::kV4NonZeroFallbackId;
+    }
+    Hash128 active_v4_prefix_class_hash() const noexcept {
+        if (!v4_loop_enabled_ || !v4_prefix_cache_enabled_) return v4_cache_class_hash_;
+        const int eff_k = active_v4_eff_k_micro();
+        const bool skip_req = (v4_skip_on_effort_none_ && v4_skip_request_);
+        if (!v4_request_policy_set_ && eff_k == v4_k_micro_ && !skip_req) {
+            return v4_cache_class_hash_;
+        }
+        const uint64_t cid = active_v4_prefix_class_id_u64();
+        return Hash128{
+            v4_cache_class_hash_.hi ^ cid,
+            v4_cache_class_hash_.lo ^ v4_prefix::splitmix64(cid ^ 0x9E3779B97F4A7C15ULL)
+        };
+    }
     Hash128 active_prefix_state_hash() const noexcept {
         const Hash128 ah = active_adapter_state_hash();
+        const Hash128 v4h = active_v4_prefix_class_hash();
         return Hash128{
-            ah.hi ^ atomic_tool_pin_hash_.hi ^ v4_cache_class_hash_.hi,
-            ah.lo ^ atomic_tool_pin_hash_.lo ^ v4_cache_class_hash_.lo
+            ah.hi ^ atomic_tool_pin_hash_.hi ^ v4h.hi,
+            ah.lo ^ atomic_tool_pin_hash_.lo ^ v4h.lo
         };
     }
     Hash128 active_prefix_seed_hash() const noexcept {

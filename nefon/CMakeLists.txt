@@ -4,6 +4,7 @@ option(NEFON_USE_HIP "Deprecated alias for MEGASLOT_USE_HIP" OFF)
 option(NEFON_WMMA_BANK_COLOR
     "Enable PR #105 pinned inline-asm WMMA bank-coloring on gfx11 (measured -24.8% prefill on RX 7900 XTX)"
     OFF)
+option(NEFON_ENABLE_WAVE_PRIORITY "Enable GFX11 s_setprio wave priority" OFF)
 if(MEGASLOT_USE_HIP)
     set(NEFON_USE_HIP ON)
 elseif(NEFON_USE_HIP)
@@ -144,6 +145,7 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
+    csrc/nemochonk/nemochonk_aql_replay.cpp
     csrc/nemochonk/nemochonk_chat.cpp
     csrc/nemochonk/nemochonk_clm_sidecar.cpp
     csrc/nemochonk/nemochonk_lora.cpp
@@ -241,6 +243,21 @@ if(NEFON_USE_HIP)
     if(NOT NEFON_WMMA_BANK_COLOR)
         target_compile_definitions(nefon_core PUBLIC NEFON_DISABLE_WMMA_BANK_COLOR=1)
     endif()
+    if(NEFON_ENABLE_WAVE_PRIORITY AND CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
+        target_compile_options(nefon_core PRIVATE
+            "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-set-wave-priority=1>")
+    endif()
+    if(UNIX AND NOT APPLE)
+        find_library(NEFON_HSA_RUNTIME_LIB hsa-runtime64
+            HINTS "${ROCM_PATH}/lib" "$ENV{ROCM_PATH}/lib" "/opt/rocm/lib")
+        find_path(NEFON_HSA_INCLUDE_DIR hsa/hsa.h
+            HINTS "${ROCM_PATH}/include" "$ENV{ROCM_PATH}/include" "/opt/rocm/include")
+        if(NEFON_HSA_RUNTIME_LIB AND NEFON_HSA_INCLUDE_DIR)
+            target_include_directories(nefon_core PUBLIC "${NEFON_HSA_INCLUDE_DIR}")
+            target_compile_definitions(nefon_core PUBLIC NEFON_HAS_HSA_RUNTIME=1)
+            target_link_libraries(nefon_core PUBLIC "${NEFON_HSA_RUNTIME_LIB}")
+        endif()
+    endif()
     target_compile_options(nefon_core PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
         "$<$<COMPILE_LANGUAGE:HIP>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
@@ -286,6 +303,13 @@ add_custom_command(TARGET megaslot-lsa-dump POST_BUILD
 add_executable(megaslot-clm-pack tools/megaslot_clm_pack.cpp)
 target_include_directories(megaslot-clm-pack PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+if(NEFON_USE_HIP AND UNIX AND NOT APPLE AND NEFON_HSA_RUNTIME_LIB AND NEFON_HSA_INCLUDE_DIR)
+    add_executable(pm4_aql_replay_bench tools/pm4_aql_replay_bench.cpp)
+    set_source_files_properties(tools/pm4_aql_replay_bench.cpp PROPERTIES LANGUAGE HIP)
+    target_include_directories(pm4_aql_replay_bench PRIVATE "${NEFON_HSA_INCLUDE_DIR}")
+    target_link_libraries(pm4_aql_replay_bench PRIVATE hip::host "${NEFON_HSA_RUNTIME_LIB}" ${CMAKE_DL_LIBS})
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
@@ -1444,6 +1468,14 @@ if(BUILD_TESTING)
     target_include_directories(test_w66_prefill_slab_and_hoists_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w66_prefill_slab_and_hoists_cpu COMMAND test_w66_prefill_slab_and_hoists_cpu)
+
+    # CPU-only: Wave-67A Track 3 AQL replay compiler/validator/ring emitter.
+    add_executable(test_w67_aql_replay_cpu
+        tests/test_w67_aql_replay_cpu.cpp
+        csrc/nemochonk/nemochonk_aql_replay.cpp)
+    target_include_directories(test_w67_aql_replay_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w67_aql_replay_cpu COMMAND test_w67_aql_replay_cpu)
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

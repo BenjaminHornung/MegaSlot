@@ -33,10 +33,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <limits>
+#include <queue>
 #include <vector>
+
+#include "nemochonk_avx512_indexer.hpp"
 
 namespace hf {
 namespace nemochonk {
@@ -305,6 +311,106 @@ public:
         return r;
     }
 
+    // Filtered sweep (Wave-67A): emits ops ONLY for slabs with active_slabs[s] != 0.
+    // Skipped slabs neither modify residency tags nor consume ring slots; if active_slabs
+    // is smaller than S, fails closed to full plan_chunk().
+    ChunkResult plan_chunk_filtered(const ChunkRequest& req,
+                                    const std::vector<uint8_t>& active_slabs,
+                                    std::vector<GskOp>& ops) {
+        if (!layout_.ok() || req.layer >= layout_.num_layers || req.end < req.start || req.end > kMaxRows) {
+            ops.clear();
+            return ChunkResult{};
+        }
+        const uint32_t S = layout_.slab_count(req.end);
+        if (active_slabs.size() < S) {
+            return plan_chunk(req, ops);
+        }
+        ops.clear();
+        ChunkResult r;
+        const uint32_t D = layout_.slots, R = layout_.slab_rows;
+
+        // ---- validity: identical monotonic/rewind/dirty/gap/reset logic ----
+        const uint32_t prev_end = last_end_[req.layer];
+        uint32_t limit = std::numeric_limits<uint32_t>::max();
+        InvalidateReason why = InvalidateReason::None;
+        if (req.reset) {
+            limit = 0;
+            why = InvalidateReason::Reset;
+        } else if (req.start == 0) {
+            limit = 0;
+            why = (prev_end != 0) ? InvalidateReason::NewSequence : InvalidateReason::None;
+        } else if (req.start > prev_end) {
+            limit = 0;
+            why = InvalidateReason::Gap;
+        } else if (req.start < prev_end) {
+            limit = req.start;
+            why = InvalidateReason::Rewind;
+        }
+        if (!req.dirty.empty() && req.dirty.lo < limit) {
+            limit = req.dirty.lo;
+            why = InvalidateReason::Dirty;
+        }
+        if (skip_trim_ && (why == InvalidateReason::Rewind || why == InvalidateReason::Dirty)) {
+            limit = std::numeric_limits<uint32_t>::max();
+        }
+        for (uint32_t s = 0; s < D; ++s) {
+            Tag& t = tags_[idx(req.layer, s)];
+            if (t.slab < 0) continue;
+            const uint64_t slab_start = static_cast<uint64_t>(t.slab) * R;
+            if (slab_start >= limit) {
+                t.slab = -1;
+                t.rows_valid = 0;
+                ++r.slots_invalidated;
+            } else if (slab_start + t.rows_valid > limit) {
+                t.rows_valid = static_cast<uint32_t>(limit - slab_start);
+                ++r.slots_invalidated;
+            }
+        }
+        r.reason = why;
+        for (uint32_t s = 0; s < D; ++s) {
+            r.rows_kept += tags_[idx(req.layer, s)].slab >= 0 ? tags_[idx(req.layer, s)].rows_valid : 0u;
+        }
+
+        // ---- filtered sweep: stage/reuse only active slabs ----
+        std::array<uint8_t, kMaxRingSlots> used{};
+        ops.reserve(S);
+        for (uint32_t s = 0; s < S; ++s) {
+            if (active_slabs[s] == 0u) continue;
+            const uint32_t slot = s % D;
+            Tag& t = tags_[idx(req.layer, slot)];
+            const uint64_t slab_start = static_cast<uint64_t>(s) * R;
+            const uint32_t need = static_cast<uint32_t>(std::min<uint64_t>(R, req.end - slab_start));
+            const uint32_t have = (t.slab == static_cast<int32_t>(s)) ? std::min(t.rows_valid, need) : 0u;
+            GskOp op;
+            op.slab_idx = s;
+            op.ping_pong_slot = static_cast<int32_t>(slot);
+            op.score_rows = need;
+            if (have >= need) {
+                op.src_row = static_cast<uint32_t>(slab_start) + need;
+                op.dst_row = need;
+                ++r.slabs_reused;
+            } else {
+                op.src_row = static_cast<uint32_t>(slab_start) + have;
+                op.row_count = need - have;
+                op.dst_row = have;
+                op.wait_event_slot = (used[slot] || t.armed) ? static_cast<int32_t>(slot) : -1;
+                t.slab = static_cast<int32_t>(s);
+                t.rows_valid = need;
+                ++r.slabs_staged;
+                r.rows_staged += op.row_count;
+            }
+            used[slot] = 1;
+            ops.push_back(op);
+        }
+        for (uint32_t s = 0; s < D; ++s) {
+            if (used[s]) tags_[idx(req.layer, s)].armed = 1;
+        }
+        last_end_[req.layer] = req.end;
+        r.slabs_total = S;
+        r.ok = true;
+        return r;
+    }
+
     // Fault injection for the mutation tests: skips the rewind / dirty trim (stale validity bug).
     void set_skip_nonmonotonic_invalidation_for_test(bool v) noexcept { skip_trim_ = v; }
 
@@ -361,6 +467,51 @@ inline bool verify_schedule(const GskSlabLayout& L, const std::vector<GskOp>& op
         last_user[static_cast<size_t>(op.ping_pong_slot)] = j;
     }
     return scored == total_rows;
+}
+
+// Structural verifier for a filtered slab schedule produced by plan_chunk_filtered().
+inline bool verify_filtered_schedule(const GskSlabLayout& L,
+                                     const std::vector<GskOp>& ops,
+                                     uint32_t total_rows,
+                                     const std::vector<uint8_t>& active_slabs) noexcept {
+    if (!L.ok()) return false;
+    const uint32_t S = L.slab_count(total_rows);
+    if (active_slabs.size() < S) return false;
+    size_t expected_ops = 0;
+    for (uint32_t s = 0; s < S; ++s) {
+        if (active_slabs[s] != 0u) ++expected_ops;
+    }
+    if (ops.size() != expected_ops) return false;
+    std::array<int64_t, kMaxRingSlots> last_pos;
+    last_pos.fill(-1);
+    int64_t prev_slab = -1;
+    for (size_t j = 0; j < ops.size(); ++j) {
+        const GskOp& op = ops[j];
+        if (op.slab_idx >= S || static_cast<int64_t>(op.slab_idx) <= prev_slab) return false;
+        if (active_slabs[op.slab_idx] == 0u) return false;
+        prev_slab = static_cast<int64_t>(op.slab_idx);
+        const uint64_t slab_start = static_cast<uint64_t>(op.slab_idx) * L.slab_rows;
+        const uint32_t need = static_cast<uint32_t>(std::min<uint64_t>(L.slab_rows, total_rows - slab_start));
+        if (op.score_rows != need) return false;
+        if (op.ping_pong_slot < 0 || static_cast<uint32_t>(op.ping_pong_slot) >= L.slots) return false;
+        if (static_cast<uint32_t>(op.ping_pong_slot) != op.slab_idx % L.slots) return false;
+        if (op.src_row < slab_start) return false;
+        if (op.dst_row != op.src_row - slab_start) return false;
+        if (op.row_count > 0) {
+            if (op.src_row + static_cast<uint64_t>(op.row_count) != slab_start + need) return false;
+            if (static_cast<uint64_t>(op.dst_row) + op.row_count > L.slab_rows) return false;
+            const uint64_t end_byte = L.slot_offset_bytes(static_cast<uint32_t>(op.ping_pong_slot)) +
+                                      (static_cast<uint64_t>(op.dst_row) + op.row_count) * L.row_bytes;
+            if (end_byte > L.per_layer_bytes) return false;
+            const int64_t prev = last_pos[static_cast<size_t>(op.ping_pong_slot)];
+            if (prev >= 0 && op.wait_event_slot != op.ping_pong_slot) return false;
+            if (op.wait_event_slot != -1 && op.wait_event_slot != op.ping_pong_slot) return false;
+        } else if (op.src_row != slab_start + need) {
+            return false;
+        }
+        last_pos[static_cast<size_t>(op.ping_pong_slot)] = static_cast<int64_t>(j);
+    }
+    return true;
 }
 
 struct PipelineSim {
@@ -454,6 +605,1129 @@ inline HotTierSizing size_hot_tier(uint32_t tier_tokens, const HotTierParams& p 
     if (p.pinned_cap_bytes != 0) s.pinned_fits_cap = (p.pinned_already_bytes + s.kv_pinned_bytes) <= p.pinned_cap_bytes;
     s.ok = s.pinned_fits_cap;
     return s;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Wave-67A Exact 0-FN Slab-Level SID Pruner for Prefill (> 512K PCIe fix)
+// ---------------------------------------------------------------------------
+//
+// A 4096-row slab equals exactly 16 consecutive 256-token Avx512BlockSummary
+// entries (1 SuperArray superblock); 8192-row slabs aggregate 32 consecutive
+// entries using the exact same FP64 enclosing-ball math as
+// avx512_idx::super_detail::build_superblock.
+//
+// Exact 0-False-Negative invariant (per subchunk [q0, q1)):
+//   - For every query m in [q0, q1) with causal length row_pos_m = past_len + m + 1:
+//     * If !pq_m.all_finite or row_pos_m <= top_k: query m keeps all causal slabs active.
+//     * Any causal-tail slab (r0 < row_pos_m < r1) or incomplete/vaulted/mutable/non-finite
+//       slab stays unconditionally active and never contributes to tau_m.
+//     * A certified lower bound tau_m <= K-th true score on [0, row_pos_m) is computed
+//       from (a) full causal slab LB summaries, (b) full causal child-block LB summaries,
+//       and (c) optional exact INT4 scoring of unique deduplicated full causal seed blocks
+//       (only when every scored seed value for query m is finite).
+//     * For each full causal slab s, UB(m, s) = min(UB_slab(m, s), max_{b in s} UB_blk(m, b))
+//       (failing closed to +inf if any child bound is non-finite).
+//     * Slab s is pruned for the subchunk IFF for EVERY active query m with s < full_causal_slabs[m],
+//       UB(m, s) < margin_down(tau_m) (strict inequality preserves exact ties!).
+//   - Therefore no top-K token (nor tie with the K-th token) of any query m can ever be skipped.
+
+enum class QueryEvalFormat : uint8_t {
+    ExactF32    = 0, // Exact FP32 q & k (CPU Avx512SidIndexer / GPU FP32 non-WMMA kernels)
+    WmmaFp16    = 1, // GPU dsa_idx_score_h4_d128_wmma_i4_tm_kernel (FP16 prenorm Q & FP16 K, FP32 out)
+    Bf16Fused   = 2, // GPU WmmaFp16 + BF16 score output rounding (dsa_idx_bf16_fused_)
+    Unsupported = 3, // Fail-closed: unmodeled GPU kernel / operand rounding format
+};
+
+struct GskSidPruneConfig {
+    uint32_t        slab_rows             = kSlabRowsSmall; // must be a positive multiple of avx512_idx::kBlockSize (256)
+    uint32_t        subchunk_queries      = 64;             // B_q (e.g. 64, 128, 512); 0 = single chunk [0, M)
+    uint32_t        seed_blocks_per_query = 24;             // top-UB full causal 256-tok seed blocks per query (0 = summary-only)
+    uint32_t        max_seed_blocks_total = 0;              // optional cap on unique DDR5 seed blocks per subchunk (0 = uncapped)
+    bool            include_eps_i4        = false;          // match Avx512SidIndexer default (false)
+    bool            refine_child_blocks   = true;           // refine surviving slabs via 16/32 child block summaries
+    bool            pin_newest_causal     = false;          // optionally add newest full causal block per query to seed set
+    avx512_idx::BoundMode bound_mode      = avx512_idx::BoundMode::SubsetNorm15;
+    QueryEvalFormat eval_format           = QueryEvalFormat::ExactF32;
+    // Optional extra downward relative margin on finite tau: tau_adj = tau - |tau| * tau_rel_margin.
+    // Note: operand rounding (WmmaFp16), accumulation error (gamma_128), and BF16 output rounding
+    // (Bf16Fused) are already bounded rigorously and additively even when tau_rel_margin == 0.0.
+    double          tau_rel_margin        = 0.0;
+};
+
+struct GskSidSubchunkPlan {
+    uint32_t q_begin          = 0;
+    uint32_t q_end            = 0;  // exclusive
+    uint32_t slabs_total      = 0;  // ceil(min(total_pos, past_len + q_end) / slab_rows)
+    uint32_t slabs_active     = 0;
+    uint32_t slabs_skipped    = 0;
+    uint32_t seed_blocks_read = 0;
+    uint64_t bytes_full       = 0;
+    uint64_t bytes_active     = 0;
+    std::vector<uint8_t>  active_mask;     // [slabs_total]: 1 = active, 0 = 0-FN safe skip
+    std::vector<uint32_t> active_slab_ids; // sorted ascending indices of active slabs
+    bool     fail_closed      = false;
+
+    double slab_skip_ratio() const noexcept {
+        return slabs_total ? static_cast<double>(slabs_skipped) / static_cast<double>(slabs_total) : 0.0;
+    }
+    double byte_skip_ratio() const noexcept {
+        return bytes_full ? 1.0 - static_cast<double>(bytes_active) / static_cast<double>(bytes_full) : 0.0;
+    }
+};
+
+struct GskSidPruneResult {
+    bool        ok                     = false;
+    bool        fail_closed            = false;
+    const char* fallback_reason        = nullptr;
+    uint32_t    slabs_total            = 0;
+    uint32_t    slabs_active           = 0;
+    uint32_t    slabs_skipped          = 0;
+    uint32_t    seed_blocks_read_total = 0;
+    uint64_t    chunk_bytes_full       = 0;
+    uint64_t    chunk_bytes_active     = 0;
+    uint64_t    subchunk_bytes_full    = 0;
+    uint64_t    subchunk_bytes_active  = 0;
+    std::vector<uint8_t>            active_mask;     // [slabs_total]: union across subchunks
+    std::vector<uint32_t>           active_slab_ids; // sorted ascending indices of union active slabs
+    std::vector<GskSidSubchunkPlan> subchunks;
+
+    double slab_skip_ratio() const noexcept {
+        return slabs_total ? static_cast<double>(slabs_skipped) / static_cast<double>(slabs_total) : 0.0;
+    }
+    double chunk_byte_skip_ratio() const noexcept {
+        return chunk_bytes_full ? 1.0 - static_cast<double>(chunk_bytes_active) / static_cast<double>(chunk_bytes_full) : 0.0;
+    }
+    double subchunk_byte_skip_ratio() const noexcept {
+        return subchunk_bytes_full ? 1.0 - static_cast<double>(subchunk_bytes_active) / static_cast<double>(subchunk_bytes_full) : 0.0;
+    }
+};
+
+namespace sid_prune_detail {
+
+inline bool summary_fields_usable(const avx512_idx::Avx512BlockSummary& s, uint32_t expected_count) noexcept {
+    if ((s.flags & (avx512_idx::kFlagVaultedInf | avx512_idx::kFlagMutableTail)) != 0u) return false;
+    if (s.valid_count != expected_count || expected_count == 0u) return false;
+    if (!std::isfinite(s.radius_l2) || s.radius_l2 < 0.0f) return false;
+    if (!std::isfinite(s.max_norm_l2) || s.max_norm_l2 < 0.0f) return false;
+    if (!std::isfinite(s.eps_i4_max) || s.eps_i4_max < 0.0f) return false;
+    for (int d = 0; d < avx512_idx::kHeadDim; ++d) {
+        if (!std::isfinite(s.centroid[d])) return false;
+    }
+    return true;
+}
+
+inline double apply_tau_down_margin(double tau, double rel_margin) noexcept {
+    if (!std::isfinite(tau) || rel_margin <= 0.0) return tau;
+    return tau - std::fabs(tau) * rel_margin;
+}
+
+// Certified error profile for the target scorer (Wave-67A Astra P0/P1 fix).
+struct EvalErrorSpec {
+    bool   supported   = false;
+    bool   fp16_q      = false;
+    double k_rel_err   = 0.0; // |k_eval[d] - k_f32[d]| <= k_rel_err * |k_f32[d]| + k_abs_err
+    double k_abs_err   = 0.0;
+    double max_k_norm  = std::numeric_limits<double>::infinity(); // fail-closed above FP16 overflow margin
+    double out_rel_err = 0.0; // output rounding (e.g., BF16 2^-8)
+    double out_abs_err = 0.0;
+};
+
+inline EvalErrorSpec make_eval_error_spec(QueryEvalFormat fmt) noexcept {
+    EvalErrorSpec s;
+    switch (fmt) {
+        case QueryEvalFormat::ExactF32:
+            s.supported = true;
+            return s;
+        case QueryEvalFormat::WmmaFp16:
+            // Matches dsa_idx_q_prepare_wht128_kernel<true> (:6357-6366) and
+            // dsa_idx_score_h4_d128_wmma_i4_tm_kernel (:7696-7760, :8117-8126):
+            //   q16 = fp16_rn(q * (1 / q_sc)), w_eff = w * q_sc
+            //   k16 = hfma2(nibble - 8, sc_h, 0.5h * sc_h)  (u_fp16 = 2^-11, subnorm floor <= 2^-23)
+            // Fail closed if max_norm_l2 > 55000.0 so even |-8 * sc_h| <= (8/7.5)*||k||_2 stays < 65504.
+            s.supported  = true;
+            s.fp16_q     = true;
+            s.k_rel_err  = 1.0 / 2048.0;               // 2^-11
+            s.k_abs_err  = 1.0 / 8388608.0;            // 2^-23
+            s.max_k_norm = 55000.0;
+            return s;
+        case QueryEvalFormat::Bf16Fused:
+            // GPU WmmaFp16 operands + BF16 score output rounding (u_bf16 = 2^-8, subnorm <= 2^-132).
+            s.supported   = true;
+            s.fp16_q      = true;
+            s.k_rel_err   = 1.0 / 2048.0;
+            s.k_abs_err   = 1.0 / 8388608.0;
+            s.max_k_norm  = 55000.0;
+            s.out_rel_err = 1.0 / 256.0;               // 2^-8
+            s.out_abs_err = 1.0e-38;                   // > 2^-132 BF16 min subnormal
+            return s;
+        case QueryEvalFormat::Unsupported:
+        default:
+            return s;
+    }
+}
+
+struct PreparedEvalMeta {
+    double q_l1_group[avx512_idx::kNumHeads][avx512_idx::kNumGroups]{};
+    double q_l1_total[avx512_idx::kNumHeads]{};
+};
+
+// Prepares PreparedQuery matching the exact operand quantization of `spec`:
+// - ExactF32: identical to prepare_query(q_in, w_in, pq_out).
+// - WmmaFp16 / Bf16Fused: quantizes q per head using the exact GPU pre-norm FP16 formula
+//   (am = max |q|, q_sc = (am > 1e-6f) ? am * (1/16) : 1.0f, inv_q = 1.0f / q_sc,
+//    q16 = fp16_rn(q * inv_q), w_eff = w * q_sc).
+inline void prepare_eval_query(const float* q_in,
+                               const float* w_in,
+                               const EvalErrorSpec& spec,
+                               avx512_idx::PreparedQuery& pq_out,
+                               PreparedEvalMeta& meta_out) noexcept {
+    constexpr int H = avx512_idx::kNumHeads;
+    constexpr int D = avx512_idx::kHeadDim;
+    constexpr int G = avx512_idx::kNumGroups;
+    constexpr int GS = avx512_idx::kGroupSize;
+
+    alignas(64) float q_eval[H * D];
+    float w_eval[H];
+    bool ok = spec.supported;
+
+    for (int h = 0; h < H; ++h) {
+        const float* qh = q_in + static_cast<size_t>(h) * D;
+        const float wh = w_in[h];
+        if (!std::isfinite(wh)) ok = false;
+        if (spec.fp16_q) {
+            float am = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                const float v = qh[d];
+                if (!std::isfinite(v)) {
+                    ok = false;
+                    am = std::numeric_limits<float>::infinity();
+                    break;
+                }
+                const float av = std::fabs(v);
+                if (av > am) am = av;
+            }
+            const float q_sc = (std::isfinite(am) && am > 1e-6f) ? (am * (1.0f / 16.0f)) : 1.0f;
+            const float inv_q = (q_sc > 0.0f && std::isfinite(q_sc)) ? (1.0f / q_sc) : 1.0f;
+            w_eval[h] = wh * q_sc;
+            if (!std::isfinite(inv_q) || !std::isfinite(w_eval[h])) ok = false;
+            for (int d = 0; d < D; ++d) {
+                const uint16_t h16 = avx512_idx::f32_to_fp16_bits(qh[d] * inv_q);
+                const float v16 = avx512_idx::fp16_bits_to_f32(h16);
+                q_eval[h * D + d] = v16;
+                if (!std::isfinite(v16)) ok = false;
+            }
+        } else {
+            w_eval[h] = wh;
+            for (int d = 0; d < D; ++d) {
+                const float v = qh[d];
+                q_eval[h * D + d] = v;
+                if (!std::isfinite(v)) ok = false;
+            }
+        }
+    }
+
+    avx512_idx::prepare_query(q_eval, w_eval, pq_out);
+    if (!ok) pq_out.all_finite = false;
+
+    for (int h = 0; h < H; ++h) {
+        double tot = 0.0;
+        for (int g = 0; g < G; ++g) {
+            double gl1 = 0.0;
+            const int base = h * D + g * GS;
+            for (int i = 0; i < GS; ++i) {
+                const double av = std::fabs(static_cast<double>(q_eval[base + i]));
+                if (std::isfinite(av)) gl1 += av;
+            }
+            meta_out.q_l1_group[h][g] = gl1;
+            tot += gl1;
+        }
+        meta_out.q_l1_total[h] = tot;
+    }
+}
+
+// Certified 0-FN block/slab bounds accounting for:
+//   - exact quantized operands (q_eval, w_eval)
+//   - k operand rounding error (e.g. FP16 hfma2 k_h16 in WmmaFp16)
+//   - worst-case D=128 FP32 dot-product accumulation & head-sum rounding (gamma_128)
+//   - output rounding error (e.g. BF16 2^-8 in Bf16Fused)
+inline void compute_eval_bounds_0fn(const avx512_idx::PreparedQuery& pq_eval,
+                                    const PreparedEvalMeta& meta,
+                                    const EvalErrorSpec& spec,
+                                    const avx512_idx::Avx512BlockSummary& blk,
+                                    bool include_eps_i4,
+                                    avx512_idx::BoundMode bound_mode,
+                                    double& out_lb,
+                                    double& out_ub) noexcept {
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    if (!spec.supported || !pq_eval.all_finite ||
+        (blk.flags & (avx512_idx::kFlagVaultedInf | avx512_idx::kFlagMutableTail)) != 0u ||
+        !std::isfinite(blk.max_norm_l2) || blk.max_norm_l2 < 0.0f ||
+        static_cast<double>(blk.max_norm_l2) > spec.max_k_norm) {
+        out_lb = -kInf;
+        out_ub =  kInf;
+        return;
+    }
+
+    double lb = -kInf;
+    double ub =  kInf;
+    avx512_idx::compute_block_bounds_zero_fn_mode(pq_eval, blk, include_eps_i4, bound_mode, lb, ub);
+    if (!std::isfinite(lb) || !std::isfinite(ub)) {
+        out_lb = -kInf;
+        out_ub =  kInf;
+        return;
+    }
+
+    const double k_norm_eff =
+        (static_cast<double>(blk.max_norm_l2) +
+         (include_eps_i4 ? static_cast<double>(blk.eps_i4_max) : 0.0)) * (1.0 + 1e-5);
+    double extra_err = 0.0;
+    for (int h = 0; h < avx512_idx::kNumHeads; ++h) {
+        const double aw = std::fabs(static_cast<double>(pq_eval.w[h]));
+        const double qn = pq_eval.q_norm[h];
+        const double q1 = meta.q_l1_total[h];
+        const double s1 = qn * k_norm_eff;
+        const double k_err =
+            (spec.k_rel_err * (1.0 + avx512_idx::kGamma128)) * s1 +
+            (spec.k_abs_err * (1.0 + avx512_idx::kGamma128)) * q1;
+        const double acc_err = 2.0 * avx512_idx::kGamma128 * s1;
+        const double sum_err = 16.0 * avx512_idx::kUnitRoundoffF32 * (s1 + spec.k_abs_err * q1);
+        extra_err += aw * (k_err + acc_err + sum_err);
+    }
+    if (extra_err > 0.0) extra_err += 1e-30;
+    lb -= extra_err;
+    ub += extra_err;
+    if (!pq_eval.has_neg_weight && lb < 0.0) lb = 0.0;
+    if (spec.out_rel_err > 0.0 || spec.out_abs_err > 0.0) {
+        lb -= std::fabs(lb) * spec.out_rel_err + spec.out_abs_err;
+        ub += std::fabs(ub) * spec.out_rel_err + spec.out_abs_err;
+        if (!pq_eval.has_neg_weight && lb < 0.0) lb = 0.0;
+    }
+    if (!std::isfinite(lb) || !std::isfinite(ub)) {
+        out_lb = -kInf;
+        out_ub =  kInf;
+        return;
+    }
+    out_lb = std::nextafter(lb, -kInf);
+    out_ub = std::nextafter(ub,  kInf);
+}
+
+// Certified worst-case absolute error between score_block_multi_exact_avx512(pq_eval, row)
+// and ANY target reduction order / operand rounding described by `spec` (Astra P1 fix).
+// Uses block-wide max_g_sc[0..3] so the error bound is O(1) per (block, query).
+inline bool compute_block_max_group_scales(const uint8_t* blk_rows,
+                                           int32_t count,
+                                           double max_k_norm,
+                                           double out_max_sc[avx512_idx::kNumGroups]) noexcept {
+    for (int g = 0; g < avx512_idx::kNumGroups; ++g) out_max_sc[g] = 0.0;
+    for (int32_t t = 0; t < count; ++t) {
+        const uint8_t* row = blk_rows + static_cast<size_t>(t) * avx512_idx::kRowBytesI4;
+        double norm_sq_upper = 0.0;
+        for (int g = 0; g < avx512_idx::kNumGroups; ++g) {
+            uint16_t h_sc = 0;
+            std::memcpy(&h_sc, row + avx512_idx::kPackedBytes + g * 2, sizeof(uint16_t));
+            const float sc_f = avx512_idx::fp16_bits_to_f32(h_sc);
+            if (!std::isfinite(sc_f) || sc_f < 0.0f) return false;
+            const double sc_d = static_cast<double>(sc_f);
+            if (sc_d > out_max_sc[g]) out_max_sc[g] = sc_d;
+            // Conservative per-row FP16 k_h16 overflow guard: max |nibble - 8| = 8.0.
+            norm_sq_upper += 32.0 * (8.0 * sc_d) * (8.0 * sc_d);
+            if (8.0 * sc_d > 65000.0) return false;
+        }
+        if (std::sqrt(norm_sq_upper) > max_k_norm * 1.1 && std::isfinite(max_k_norm)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline double compute_row_score_err_bound(const avx512_idx::PreparedQuery& pq_eval,
+                                          const PreparedEvalMeta& meta,
+                                          const EvalErrorSpec& spec,
+                                          const double max_g_sc[avx512_idx::kNumGroups]) noexcept {
+    constexpr double kG128 = avx512_idx::kGamma128;
+    double err = 0.0;
+    for (int h = 0; h < avx512_idx::kNumHeads; ++h) {
+        const double aw = std::fabs(static_cast<double>(pq_eval.w[h]));
+        double s1 = 0.0;
+        for (int g = 0; g < avx512_idx::kNumGroups; ++g) {
+            s1 += (7.5 * max_g_sc[g]) * meta.q_l1_group[h][g];
+        }
+        const double q1 = meta.q_l1_total[h];
+        // |fl_cpu(dot) - fl_target(dot)| <= (2*gamma_128 + k_rel*(1+gamma_128))*S1 + k_abs*(1+gamma_128)*Q1
+        const double dot_err =
+            (2.0 * kG128 + spec.k_rel_err * (1.0 + kG128)) * s1 +
+            (spec.k_abs_err * (1.0 + kG128)) * q1;
+        // Account for w_eval[h] * relu(dot_h) multiply and 4-head summation rounding.
+        const double sum_err = 16.0 * avx512_idx::kUnitRoundoffF32 * (s1 + spec.k_abs_err * q1);
+        err += aw * (dot_err + sum_err);
+    }
+    return err + 1e-30;
+}
+
+// Generalized enclosing superblock builder matching avx512_idx::super_detail::build_superblock
+// for any contiguous child block range [b0, b1) (e.g. 16 for 4096 rows, 32 for 8192 rows).
+// Returns true iff the resulting slab summary is complete, finite, and safe for pruning/LB.
+inline bool build_slab_summary(const avx512_idx::Avx512BlockSummary* block_sums,
+                               int32_t b0,
+                               int32_t b1,
+                               int32_t num_block_summaries,
+                               uint32_t expected_rows,
+                               avx512_idx::Avx512BlockSummary& out) noexcept {
+    std::memset(&out, 0, sizeof(avx512_idx::Avx512BlockSummary));
+    out.pad[0] = avx512_idx::kSuperMagic;
+    if (block_sums == nullptr || b0 < 0 || b1 <= b0 || b1 > num_block_summaries || expected_rows == 0u) {
+        out.flags = avx512_idx::kFlagMutableTail;
+        return false;
+    }
+    const uint32_t expected_children = expected_rows / static_cast<uint32_t>(avx512_idx::kBlockSize);
+    if ((expected_rows % static_cast<uint32_t>(avx512_idx::kBlockSize)) != 0u ||
+        static_cast<uint32_t>(b1 - b0) != expected_children) {
+        out.flags = avx512_idx::kFlagMutableTail;
+        return false;
+    }
+
+    double csum[avx512_idx::kHeadDim];
+    for (int d = 0; d < avx512_idx::kHeadDim; ++d) csum[d] = 0.0;
+    double e_max = 0.0;
+    uint32_t flags = 0u;
+    uint32_t vcnt = 0u;
+    bool fail_closed = false;
+    int32_t n = 0;
+
+    for (int32_t b = b0; b < b1; ++b) {
+        const avx512_idx::Avx512BlockSummary& c = block_sums[b];
+        flags |= c.flags;
+        vcnt += c.valid_count;
+        if (!summary_fields_usable(c, static_cast<uint32_t>(avx512_idx::kBlockSize))) {
+            fail_closed = true;
+            continue;
+        }
+        for (int d = 0; d < avx512_idx::kHeadDim; ++d) {
+            csum[d] += static_cast<double>(c.centroid[d]);
+        }
+        e_max = std::max(e_max, static_cast<double>(c.eps_i4_max));
+        ++n;
+    }
+
+    if (fail_closed || vcnt != expected_rows || n != static_cast<int32_t>(expected_children)) {
+        out.valid_count = vcnt;
+        out.flags = flags | avx512_idx::kFlagMutableTail;
+        return false;
+    }
+
+    const double inv = 1.0 / static_cast<double>(n);
+    double cs_sq = 0.0;
+    for (int d = 0; d < avx512_idx::kHeadDim; ++d) {
+        out.centroid[d] = static_cast<float>(csum[d] * inv);
+        if (!std::isfinite(out.centroid[d])) {
+            out.valid_count = vcnt;
+            out.flags = flags | avx512_idx::kFlagMutableTail;
+            return false;
+        }
+        cs_sq += static_cast<double>(out.centroid[d]) * static_cast<double>(out.centroid[d]);
+    }
+    const double cs_norm = std::sqrt(cs_sq);
+    double r_req = 0.0;
+    double m_req = 0.0;
+    for (int32_t b = b0; b < b1; ++b) {
+        const avx512_idx::Avx512BlockSummary& c = block_sums[b];
+        double d_sq = 0.0;
+        double cb_sq = 0.0;
+        for (int d = 0; d < avx512_idx::kHeadDim; ++d) {
+            const double cv = static_cast<double>(c.centroid[d]);
+            const double diff = cv - static_cast<double>(out.centroid[d]);
+            d_sq += diff * diff;
+            cb_sq += cv * cv;
+        }
+        const double db = std::sqrt(d_sq);
+        const double cbn = std::sqrt(cb_sq);
+        r_req = std::max(r_req, static_cast<double>(c.radius_l2) + db);
+        m_req = std::max(m_req, std::max(static_cast<double>(c.max_norm_l2), cbn * (1.0 + 1e-6))
+                                    + 0.14 * db + 1e-6 * cbn);
+    }
+
+    out.radius_l2   = avx512_idx::super_detail::ceil_f32_up(r_req * (1.0 + 1e-5) + 1e-5 * (cs_norm + 1.0));
+    out.max_norm_l2 = avx512_idx::super_detail::ceil_f32_up(m_req * (1.0 + 1e-5) + 1e-5 * (cs_norm + 1.0));
+    out.eps_i4_max  = avx512_idx::super_detail::ceil_f32_up(e_max);
+    out.valid_count = vcnt;
+    out.flags       = flags;
+    return summary_fields_usable(out, expected_rows);
+}
+
+struct LbEntry {
+    double   lb    = 0.0;
+    uint32_t count = 0;
+};
+
+inline double static_tau_from_lbs(std::vector<LbEntry>& entries, int32_t top_k) noexcept {
+    if (entries.empty() || top_k <= 0) return -std::numeric_limits<double>::infinity();
+    auto desc = [](const LbEntry& a, const LbEntry& b) noexcept { return a.lb > b.lb; };
+    std::sort(entries.begin(), entries.end(), desc);
+    int64_t covered = 0;
+    for (const LbEntry& e : entries) {
+        covered += static_cast<int64_t>(e.count);
+        if (covered >= top_k) return e.lb;
+    }
+    return -std::numeric_limits<double>::infinity();
+}
+
+struct SeedBlkCand {
+    double  ub  = -std::numeric_limits<double>::infinity();
+    double  lb  = -std::numeric_limits<double>::infinity();
+    int32_t blk = -1;
+};
+
+struct UniqueSeedReq {
+    int32_t blk    = -1;
+    uint32_t votes = 0;
+    double  max_ub = -std::numeric_limits<double>::infinity();
+};
+
+}  // namespace sid_prune_detail
+
+class GskSidSlabPruner {
+public:
+    GskSidSlabPruner() = default;
+
+    // Computes an exact 0-FN slab-level active mask for prefill queries q_batch[0..M-1]
+    // covering historical + causal positions [0, past_len + M).
+    //
+    // `block_summaries` holds Avx512BlockSummary entries starting at token 0 (256 tok/blk);
+    // `num_block_summaries` is the number of entries present/built in that array.
+    // `idx_k_bytes` is optional [past_len + M, 72] DDR5 INT4 keys for exact seed-wave tau raising.
+    // `prebuilt_slab_summaries` is optional (e.g. avx512_idx::superblock_view when slab_rows == 4096).
+    GskSidPruneResult select_active_slabs_0fn(
+        const float* q_batch,
+        const float* iw_batch,
+        int32_t M,
+        int32_t past_len,
+        int32_t top_k,
+        const avx512_idx::Avx512BlockSummary* block_summaries,
+        int32_t num_block_summaries,
+        const uint8_t* idx_k_bytes = nullptr,
+        const GskSidPruneConfig& cfg = GskSidPruneConfig{},
+        const avx512_idx::Avx512BlockSummary* prebuilt_slab_summaries = nullptr,
+        int32_t num_prebuilt_slabs = 0) {
+        GskSidPruneResult res;
+        if (M <= 0 || past_len < 0 || top_k <= 0) {
+            return res;
+        }
+        const int64_t total_pos64 = static_cast<int64_t>(past_len) + static_cast<int64_t>(M);
+        if (total_pos64 <= 0 || total_pos64 > static_cast<int64_t>(kMaxRows)) {
+            return res;
+        }
+        const int32_t total_pos = static_cast<int32_t>(total_pos64);
+        if (cfg.slab_rows == 0) {
+            return res;
+        }
+        const uint32_t R = cfg.slab_rows;
+        const uint32_t S_total = static_cast<uint32_t>((static_cast<uint64_t>(total_pos) + R - 1u) / R);
+        const uint32_t bq = (cfg.subchunk_queries == 0u) ? static_cast<uint32_t>(M) : cfg.subchunk_queries;
+
+        auto fill_all_active = [&](const char* reason) -> GskSidPruneResult {
+            res.ok = true;
+            res.fail_closed = true;
+            res.fallback_reason = reason;
+            res.slabs_total = S_total;
+            res.slabs_active = S_total;
+            res.slabs_skipped = 0;
+            res.chunk_bytes_full = static_cast<uint64_t>(total_pos) * kIdxRowBytesI4;
+            res.chunk_bytes_active = res.chunk_bytes_full;
+            res.active_mask.assign(S_total, 1u);
+            res.active_slab_ids.resize(S_total);
+            for (uint32_t s = 0; s < S_total; ++s) res.active_slab_ids[s] = s;
+            res.subchunks.clear();
+            for (uint32_t q0 = 0; q0 < static_cast<uint32_t>(M); q0 += bq) {
+                const uint32_t q1 = std::min<uint32_t>(static_cast<uint32_t>(M), q0 + bq);
+                const uint32_t max_pos = static_cast<uint32_t>(past_len) + q1;
+                const uint32_t sub_s = static_cast<uint32_t>((static_cast<uint64_t>(max_pos) + R - 1u) / R);
+                GskSidSubchunkPlan sp;
+                sp.q_begin = q0;
+                sp.q_end = q1;
+                sp.slabs_total = sub_s;
+                sp.slabs_active = sub_s;
+                sp.slabs_skipped = 0;
+                sp.bytes_full = static_cast<uint64_t>(max_pos) * kIdxRowBytesI4;
+                sp.bytes_active = sp.bytes_full;
+                sp.active_mask.assign(sub_s, 1u);
+                sp.active_slab_ids.resize(sub_s);
+                for (uint32_t s = 0; s < sub_s; ++s) sp.active_slab_ids[s] = s;
+                sp.fail_closed = true;
+                res.subchunk_bytes_full += sp.bytes_full;
+                res.subchunk_bytes_active += sp.bytes_active;
+                res.subchunks.push_back(std::move(sp));
+            }
+            return res;
+        };
+
+        if (q_batch == nullptr || iw_batch == nullptr || block_summaries == nullptr || num_block_summaries <= 0) {
+            return fill_all_active("missing_summaries_or_queries");
+        }
+        constexpr uint32_t kBlkSz = static_cast<uint32_t>(avx512_idx::kBlockSize);
+        if ((R % kBlkSz) != 0u) {
+            return fill_all_active("slab_rows_not_block_aligned");
+        }
+        if (!std::isfinite(cfg.tau_rel_margin) || cfg.tau_rel_margin < 0.0 || cfg.tau_rel_margin >= 1.0) {
+            return fill_all_active("invalid_tau_rel_margin");
+        }
+        const sid_prune_detail::EvalErrorSpec eval_spec = sid_prune_detail::make_eval_error_spec(cfg.eval_format);
+        if (!eval_spec.supported) {
+            return fill_all_active("unsupported_eval_format");
+        }
+        if (total_pos <= top_k) {
+            return fill_all_active("dense_prefix_le_topk");
+        }
+        const int32_t blocks_per_slab = static_cast<int32_t>(R / kBlkSz);
+        if (num_block_summaries < blocks_per_slab) {
+            return fill_all_active("insufficient_built_blocks");
+        }
+
+        // ---- Step 1: Build or reuse slab-level Avx512BlockSummary array ----
+        slab_sums_.resize(S_total);
+        slab_ptrs_.resize(S_total);
+        slab_usable_.assign(S_total, 0u);
+        for (uint32_t s = 0; s < S_total; ++s) {
+            const uint64_t r0 = static_cast<uint64_t>(s) * R;
+            const uint64_t r1 = std::min<uint64_t>(r0 + R, static_cast<uint64_t>(total_pos));
+            const uint32_t rows_s = static_cast<uint32_t>(r1 - r0);
+            const int32_t b0 = static_cast<int32_t>(s) * blocks_per_slab;
+            const int32_t b1 = static_cast<int32_t>((r1 + kBlkSz - 1u) / kBlkSz);
+            const bool is_full = (rows_s == R) && (b1 <= num_block_summaries);
+            if (!is_full) {
+                slab_ptrs_[s] = &slab_sums_[s];
+                slab_usable_[s] = 0u;
+                continue;
+            }
+            bool reused = false;
+            if (prebuilt_slab_summaries != nullptr &&
+                static_cast<int32_t>(s) < num_prebuilt_slabs &&
+                R == kSlabRowsSmall) {
+                const avx512_idx::Avx512BlockSummary& ps = prebuilt_slab_summaries[s];
+                if (ps.valid_count == R) {
+                    slab_ptrs_[s] = &ps;
+                    slab_usable_[s] = sid_prune_detail::summary_fields_usable(ps, R) ? 1u : 0u;
+                    reused = true;
+                }
+            }
+            if (!reused) {
+                const bool ok = sid_prune_detail::build_slab_summary(
+                    block_summaries, b0, b1, num_block_summaries, R, slab_sums_[s]);
+                slab_ptrs_[s] = &slab_sums_[s];
+                slab_usable_[s] = ok ? 1u : 0u;
+            }
+        }
+
+        // Precompute usable flag per block once (avoids repeating centroid finite scans per query).
+        const int32_t max_usable_blks = std::min<int32_t>(
+            num_block_summaries, total_pos / static_cast<int32_t>(kBlkSz));
+        blk_usable_.assign(static_cast<size_t>(std::max(0, num_block_summaries)), 0u);
+        for (int32_t b = 0; b < max_usable_blks; ++b) {
+            blk_usable_[static_cast<size_t>(b)] =
+                sid_prune_detail::summary_fields_usable(block_summaries[b], kBlkSz) ? 1u : 0u;
+        }
+
+        // ---- Step 2: Per-subchunk exact 0-FN slab pruning ----
+        constexpr double kInf = std::numeric_limits<double>::infinity();
+        res.ok = true;
+        res.fail_closed = false;
+        res.fallback_reason = nullptr;
+        res.slabs_total = S_total;
+        res.chunk_bytes_full = static_cast<uint64_t>(total_pos) * kIdxRowBytesI4;
+        res.active_mask.assign(S_total, 0u);
+        res.subchunks.clear();
+        res.subchunks.reserve((static_cast<size_t>(M) + bq - 1u) / bq);
+
+        const size_t q_dim = static_cast<size_t>(avx512_idx::kNumHeads * avx512_idx::kHeadDim);
+        const size_t w_dim = static_cast<size_t>(avx512_idx::kNumHeads);
+
+        for (uint32_t q0 = 0; q0 < static_cast<uint32_t>(M); q0 += bq) {
+            const uint32_t q1 = std::min<uint32_t>(static_cast<uint32_t>(M), q0 + bq);
+            const int32_t mg = static_cast<int32_t>(q1 - q0);
+            const uint32_t max_pos = static_cast<uint32_t>(past_len) + q1;
+            const uint32_t sub_s = static_cast<uint32_t>((static_cast<uint64_t>(max_pos) + R - 1u) / R);
+
+            GskSidSubchunkPlan sp;
+            sp.q_begin = q0;
+            sp.q_end = q1;
+            sp.slabs_total = sub_s;
+            sp.active_mask.assign(sub_s, 0u);
+
+            pqs_.resize(static_cast<size_t>(mg));
+            pq_metas_.resize(static_cast<size_t>(mg));
+            row_pos_.resize(static_cast<size_t>(mg));
+            full_slabs_.resize(static_cast<size_t>(mg));
+            full_blks_.resize(static_cast<size_t>(mg));
+            q_eligible_.assign(static_cast<size_t>(mg), 0u);
+            q_needs_seed_.assign(static_cast<size_t>(mg), 0u);
+            tau_.assign(static_cast<size_t>(mg), -kInf);
+            slab_ub_.assign(static_cast<size_t>(mg) * sub_s, kInf);
+            slab_dead_.assign(static_cast<size_t>(mg) * sub_s, 0u);
+
+            int32_t n_eligible = 0;
+            for (int32_t qi = 0; qi < mg; ++qi) {
+                const uint32_t m_abs = q0 + static_cast<uint32_t>(qi);
+                sid_prune_detail::prepare_eval_query(
+                    q_batch + static_cast<size_t>(m_abs) * q_dim,
+                    iw_batch + static_cast<size_t>(m_abs) * w_dim,
+                    eval_spec,
+                    pqs_[static_cast<size_t>(qi)],
+                    pq_metas_[static_cast<size_t>(qi)]);
+                const int32_t rp = past_len + static_cast<int32_t>(m_abs) + 1;
+                row_pos_[static_cast<size_t>(qi)] = rp;
+                const uint32_t fs = static_cast<uint32_t>(rp) / R;
+                full_slabs_[static_cast<size_t>(qi)] = fs;
+                full_blks_[static_cast<size_t>(qi)] = std::min<int32_t>(
+                    num_block_summaries, rp / static_cast<int32_t>(kBlkSz));
+
+                if (!pqs_[static_cast<size_t>(qi)].all_finite || rp <= top_k) {
+                    const uint32_t c_slabs = std::min<uint32_t>(
+                        sub_s, static_cast<uint32_t>((static_cast<uint64_t>(rp) + R - 1u) / R));
+                    for (uint32_t s = 0; s < c_slabs; ++s) sp.active_mask[s] = 1u;
+                    q_eligible_[static_cast<size_t>(qi)] = 0u;
+                    continue;
+                }
+                q_eligible_[static_cast<size_t>(qi)] = 1u;
+                ++n_eligible;
+                // Partial causal-tail slab for query qi MUST remain active.
+                if (static_cast<uint64_t>(fs) * R < static_cast<uint64_t>(rp) && fs < sub_s) {
+                    sp.active_mask[fs] = 1u;
+                }
+                // Any unusable full causal slab stays active unconditionally.
+                for (uint32_t s = 0; s < fs; ++s) {
+                    if (slab_usable_[s] == 0u) sp.active_mask[s] = 1u;
+                }
+            }
+
+            if (n_eligible > 0) {
+                // Stage-0: Slab-level certified 0-FN bounds + static tau_slab[qi].
+                for (int32_t qi = 0; qi < mg; ++qi) {
+                    if (q_eligible_[static_cast<size_t>(qi)] == 0u) continue;
+                    const uint32_t fs = full_slabs_[static_cast<size_t>(qi)];
+                    const auto& pq = pqs_[static_cast<size_t>(qi)];
+                    lb_entries_.clear();
+                    lb_entries_.reserve(fs);
+                    double* ub_row = slab_ub_.data() + static_cast<size_t>(qi) * sub_s;
+                    uint8_t* dead_row = slab_dead_.data() + static_cast<size_t>(qi) * sub_s;
+                    for (uint32_t s = 0; s < fs; ++s) {
+                        if (slab_usable_[s] == 0u) {
+                            ub_row[s] = kInf;
+                            continue;
+                        }
+                        double lb_s = -kInf;
+                        double ub_s = kInf;
+                        sid_prune_detail::compute_eval_bounds_0fn(
+                            pq, pq_metas_[static_cast<size_t>(qi)], eval_spec,
+                            *slab_ptrs_[s], cfg.include_eps_i4, cfg.bound_mode, lb_s, ub_s);
+                        ub_row[s] = ub_s;
+                        if (std::isfinite(lb_s)) {
+                            lb_entries_.push_back(sid_prune_detail::LbEntry{lb_s, R});
+                        }
+                    }
+                    const double tau_s = sid_prune_detail::static_tau_from_lbs(lb_entries_, top_k);
+                    tau_[static_cast<size_t>(qi)] = tau_s;
+                    const double t_adj = sid_prune_detail::apply_tau_down_margin(tau_s, cfg.tau_rel_margin);
+                    if (std::isfinite(t_adj)) {
+                        for (uint32_t s = 0; s < fs; ++s) {
+                            if (slab_usable_[s] != 0u && std::isfinite(ub_row[s]) && ub_row[s] < t_adj) {
+                                dead_row[s] = 1u;
+                            }
+                        }
+                    }
+                }
+
+                // Stage-1: Child-block bound refinement + tighter static tau_blk + seed candidates.
+                const bool want_seed = (idx_k_bytes != nullptr) && (cfg.seed_blocks_per_query > 0u);
+                seed_cands_per_q_.resize(static_cast<size_t>(mg));
+                for (int32_t qi = 0; qi < mg; ++qi) seed_cands_per_q_[static_cast<size_t>(qi)].clear();
+
+                if (cfg.refine_child_blocks) {
+                    for (int32_t qi = 0; qi < mg; ++qi) {
+                        if (q_eligible_[static_cast<size_t>(qi)] == 0u) continue;
+                        const uint32_t fs = full_slabs_[static_cast<size_t>(qi)];
+                        const auto& pq = pqs_[static_cast<size_t>(qi)];
+                        double* ub_row = slab_ub_.data() + static_cast<size_t>(qi) * sub_s;
+                        const uint8_t* dead_row = slab_dead_.data() + static_cast<size_t>(qi) * sub_s;
+                        lb_entries_.clear();
+                        lb_entries_.reserve(static_cast<size_t>(fs) * static_cast<size_t>(blocks_per_slab));
+                        auto& cands = seed_cands_per_q_[static_cast<size_t>(qi)];
+                        if (want_seed) {
+                            cands.reserve(static_cast<size_t>(fs) * static_cast<size_t>(blocks_per_slab));
+                        }
+                        for (uint32_t s = 0; s < fs; ++s) {
+                            if (dead_row[s] != 0u) continue; // Stage-0 already certified UB_slab < tau_slab
+                            if (slab_usable_[s] == 0u) {
+                                ub_row[s] = kInf;
+                                continue;
+                            }
+                            const int32_t b0 = static_cast<int32_t>(s) * blocks_per_slab;
+                            const int32_t b1 = b0 + blocks_per_slab;
+                            double max_ub_blk = -kInf;
+                            bool any_nonfinite_child = false;
+                            for (int32_t b = b0; b < b1; ++b) {
+                                if (blk_usable_[static_cast<size_t>(b)] == 0u) {
+                                    any_nonfinite_child = true;
+                                    break;
+                                }
+                                double lb_b = -kInf;
+                                double ub_b = kInf;
+                                sid_prune_detail::compute_eval_bounds_0fn(
+                                    pq, pq_metas_[static_cast<size_t>(qi)], eval_spec,
+                                    block_summaries[b], cfg.include_eps_i4, cfg.bound_mode, lb_b, ub_b);
+                                if (!std::isfinite(ub_b)) {
+                                    any_nonfinite_child = true;
+                                    break;
+                                }
+                                if (ub_b > max_ub_blk) max_ub_blk = ub_b;
+                                if (std::isfinite(lb_b)) {
+                                    lb_entries_.push_back(sid_prune_detail::LbEntry{lb_b, kBlkSz});
+                                }
+                                if (want_seed) {
+                                    cands.push_back(sid_prune_detail::SeedBlkCand{ub_b, lb_b, b});
+                                }
+                            }
+                            if (any_nonfinite_child || !std::isfinite(max_ub_blk)) {
+                                ub_row[s] = kInf;
+                            } else {
+                                ub_row[s] = std::min(ub_row[s], max_ub_blk);
+                            }
+                        }
+                        const double tau_b = sid_prune_detail::static_tau_from_lbs(lb_entries_, top_k);
+                        if (std::isfinite(tau_b) && tau_b > tau_[static_cast<size_t>(qi)]) {
+                            tau_[static_cast<size_t>(qi)] = tau_b;
+                        }
+                    }
+                } else if (want_seed) {
+                    // Summary-only Stage-1: seed from blocks inside the highest-UB alive slabs.
+                    for (int32_t qi = 0; qi < mg; ++qi) {
+                        if (q_eligible_[static_cast<size_t>(qi)] == 0u) continue;
+                        const uint32_t fs = full_slabs_[static_cast<size_t>(qi)];
+                        const double* ub_row = slab_ub_.data() + static_cast<size_t>(qi) * sub_s;
+                        const uint8_t* dead_row = slab_dead_.data() + static_cast<size_t>(qi) * sub_s;
+                        auto& cands = seed_cands_per_q_[static_cast<size_t>(qi)];
+                        for (uint32_t s = 0; s < fs; ++s) {
+                            if (dead_row[s] != 0u || slab_usable_[s] == 0u || !std::isfinite(ub_row[s])) continue;
+                            const int32_t b0 = static_cast<int32_t>(s) * blocks_per_slab;
+                            for (int32_t b = b0; b < b0 + blocks_per_slab; ++b) {
+                                if (blk_usable_[static_cast<size_t>(b)] != 0u) {
+                                    cands.push_back(sid_prune_detail::SeedBlkCand{ub_row[s], -kInf, b});
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Update dead flags with the tightened static tau before picking seed blocks.
+                for (int32_t qi = 0; qi < mg; ++qi) {
+                    if (q_eligible_[static_cast<size_t>(qi)] == 0u) continue;
+                    const uint32_t fs = full_slabs_[static_cast<size_t>(qi)];
+                    const double* ub_row = slab_ub_.data() + static_cast<size_t>(qi) * sub_s;
+                    uint8_t* dead_row = slab_dead_.data() + static_cast<size_t>(qi) * sub_s;
+                    const double t_adj = sid_prune_detail::apply_tau_down_margin(
+                        tau_[static_cast<size_t>(qi)], cfg.tau_rel_margin);
+                    uint64_t alive_tokens = 0;
+                    for (uint32_t s = 0; s < fs; ++s) {
+                        if (dead_row[s] == 0u && slab_usable_[s] != 0u &&
+                            std::isfinite(t_adj) && std::isfinite(ub_row[s]) && ub_row[s] < t_adj) {
+                            dead_row[s] = 1u;
+                        }
+                        if (dead_row[s] == 0u) alive_tokens += R;
+                    }
+                    if (want_seed && alive_tokens > static_cast<uint64_t>(top_k)) {
+                        q_needs_seed_[static_cast<size_t>(qi)] = 1u;
+                    }
+                }
+
+                // Stage-1b: Exact DDR5 INT4 seed wave (deduplicated blocks scored via multi_exact<4>).
+                if (want_seed) {
+                    seed_votes_.assign(static_cast<size_t>(num_block_summaries), 0u);
+                    seed_max_ub_.assign(static_cast<size_t>(num_block_summaries), -kInf);
+                    unique_seeds_.clear();
+                    for (int32_t qi = 0; qi < mg; ++qi) {
+                        if (q_needs_seed_[static_cast<size_t>(qi)] == 0u) continue;
+                        auto& cands = seed_cands_per_q_[static_cast<size_t>(qi)];
+                        const uint32_t fs = full_slabs_[static_cast<size_t>(qi)];
+                        const uint8_t* dead_row = slab_dead_.data() + static_cast<size_t>(qi) * sub_s;
+                        const double t_adj = sid_prune_detail::apply_tau_down_margin(
+                            tau_[static_cast<size_t>(qi)], cfg.tau_rel_margin);
+                        // Filter to alive, usable blocks whose parent slab isn't dead.
+                        size_t w = 0;
+                        for (size_t i = 0; i < cands.size(); ++i) {
+                            const int32_t b = cands[i].blk;
+                            const uint32_t s = static_cast<uint32_t>(b / blocks_per_slab);
+                            if (s >= fs || dead_row[s] != 0u) continue;
+                            if (std::isfinite(t_adj) && cands[i].ub < t_adj) continue;
+                            cands[w++] = cands[i];
+                        }
+                        cands.resize(w);
+                        const size_t k_pick = std::min<size_t>(cands.size(), cfg.seed_blocks_per_query);
+                        if (k_pick < cands.size()) {
+                            std::partial_sort(
+                                cands.begin(), cands.begin() + static_cast<ptrdiff_t>(k_pick), cands.end(),
+                                [](const sid_prune_detail::SeedBlkCand& a,
+                                   const sid_prune_detail::SeedBlkCand& b) noexcept {
+                                    if (a.ub != b.ub) return a.ub > b.ub;
+                                    if (a.lb != b.lb) return a.lb > b.lb;
+                                    return a.blk > b.blk;
+                                });
+                            cands.resize(k_pick);
+                        }
+                        auto add_vote = [&](int32_t b, double ub) {
+                            if (b < 0 || b >= full_blks_[static_cast<size_t>(qi)]) return;
+                            if (blk_usable_[static_cast<size_t>(b)] == 0u) return;
+                            if (seed_votes_[static_cast<size_t>(b)] == 0u) {
+                                unique_seeds_.push_back(sid_prune_detail::UniqueSeedReq{b, 1u, ub});
+                            }
+                            ++seed_votes_[static_cast<size_t>(b)];
+                            if (ub > seed_max_ub_[static_cast<size_t>(b)]) {
+                                seed_max_ub_[static_cast<size_t>(b)] = ub;
+                            }
+                        };
+                        for (const auto& c : cands) add_vote(c.blk, c.ub);
+                        if (cfg.pin_newest_causal && full_blks_[static_cast<size_t>(qi)] > 0) {
+                            const int32_t nb = full_blks_[static_cast<size_t>(qi)] - 1;
+                            const uint32_t ns = static_cast<uint32_t>(nb / blocks_per_slab);
+                            if (ns < fs && dead_row[ns] == 0u && blk_usable_[static_cast<size_t>(nb)] != 0u) {
+                                add_vote(nb, 0.0);
+                            }
+                        }
+                    }
+
+                    if (!unique_seeds_.empty()) {
+                        for (auto& u : unique_seeds_) {
+                            u.votes = seed_votes_[static_cast<size_t>(u.blk)];
+                            u.max_ub = seed_max_ub_[static_cast<size_t>(u.blk)];
+                        }
+                        if (cfg.max_seed_blocks_total > 0u &&
+                            unique_seeds_.size() > static_cast<size_t>(cfg.max_seed_blocks_total)) {
+                            const size_t cap = static_cast<size_t>(cfg.max_seed_blocks_total);
+                            std::partial_sort(
+                                unique_seeds_.begin(), unique_seeds_.begin() + static_cast<ptrdiff_t>(cap),
+                                unique_seeds_.end(),
+                                [](const sid_prune_detail::UniqueSeedReq& a,
+                                   const sid_prune_detail::UniqueSeedReq& b) noexcept {
+                                    if (a.votes != b.votes) return a.votes > b.votes;
+                                    if (a.max_ub != b.max_ub) return a.max_ub > b.max_ub;
+                                    return a.blk < b.blk;
+                                });
+                            unique_seeds_.resize(cap);
+                        }
+                        std::sort(unique_seeds_.begin(), unique_seeds_.end(),
+                                  [](const sid_prune_detail::UniqueSeedReq& a,
+                                     const sid_prune_detail::UniqueSeedReq& b) noexcept {
+                                      return a.blk < b.blk;
+                                  });
+                        sp.seed_blocks_read = static_cast<uint32_t>(unique_seeds_.size());
+
+                        // Per-query min-heaps holding the current top_k highest CERTIFIED LOWER BOUNDS
+                        // (double precision, accounting for FP32 gamma_128 + k_h16 + BF16 output rounding!)
+                        // over distinct causal seed blocks (guaranteed <= true target K-th score!).
+                        seed_heaps_.resize(static_cast<size_t>(mg));
+                        seed_nonfinite_.assign(static_cast<size_t>(mg), 0u);
+                        for (int32_t qi = 0; qi < mg; ++qi) {
+                            seed_heaps_[static_cast<size_t>(qi)].clear();
+                            if (q_needs_seed_[static_cast<size_t>(qi)] != 0u &&
+                                seed_heaps_[static_cast<size_t>(qi)].capacity() < static_cast<size_t>(top_k)) {
+                                seed_heaps_[static_cast<size_t>(qi)].reserve(static_cast<size_t>(top_k));
+                            }
+                        }
+
+                        alignas(64) float multi_scores[4 * avx512_idx::kBlockSize];
+                        std::vector<int32_t> qlist;
+                        qlist.reserve(static_cast<size_t>(mg));
+                        for (const auto& u : unique_seeds_) {
+                            const int32_t b = u.blk;
+                            const uint32_t s = static_cast<uint32_t>(b / blocks_per_slab);
+                            const uint8_t* blk_rows =
+                                idx_k_bytes + static_cast<size_t>(b) * kBlkSz * kIdxRowBytesI4;
+                            double max_g_sc[avx512_idx::kNumGroups]{};
+                            if (!sid_prune_detail::compute_block_max_group_scales(
+                                    blk_rows, avx512_idx::kBlockSize, eval_spec.max_k_norm, max_g_sc)) {
+                                continue; // fail-closed: skip non-finite / FP16-overflowing seed block
+                            }
+                            qlist.clear();
+                            for (int32_t qi = 0; qi < mg; ++qi) {
+                                if (q_needs_seed_[static_cast<size_t>(qi)] == 0u ||
+                                    seed_nonfinite_[static_cast<size_t>(qi)] != 0u) {
+                                    continue;
+                                }
+                                if (b >= full_blks_[static_cast<size_t>(qi)]) continue;
+                                // Only score queries for whom this slab is not already certified dead.
+                                if (s < full_slabs_[static_cast<size_t>(qi)] &&
+                                    slab_dead_[static_cast<size_t>(qi) * sub_s + s] != 0u) {
+                                    continue;
+                                }
+                                qlist.push_back(qi);
+                            }
+                            size_t qi_off = 0;
+                            while (qi_off < qlist.size()) {
+                                const size_t rem = qlist.size() - qi_off;
+                                const int nq = static_cast<int>(std::min<size_t>(4u, rem));
+                                const avx512_idx::PreparedQuery* pq_ptrs[4]{};
+                                for (int i = 0; i < nq; ++i) {
+                                    pq_ptrs[i] = &pqs_[static_cast<size_t>(qlist[qi_off + static_cast<size_t>(i)])];
+                                }
+                                if (nq == 4) {
+                                    avx512_idx::score_block_multi_exact_avx512<4>(
+                                        pq_ptrs, blk_rows, avx512_idx::kBlockSize, multi_scores);
+                                } else if (nq == 3) {
+                                    avx512_idx::score_block_multi_exact_avx512<3>(
+                                        pq_ptrs, blk_rows, avx512_idx::kBlockSize, multi_scores);
+                                } else if (nq == 2) {
+                                    avx512_idx::score_block_multi_exact_avx512<2>(
+                                        pq_ptrs, blk_rows, avx512_idx::kBlockSize, multi_scores);
+                                } else {
+                                    avx512_idx::score_block_multi_exact_avx512<1>(
+                                        pq_ptrs, blk_rows, avx512_idx::kBlockSize, multi_scores);
+                                }
+                                for (int i = 0; i < nq; ++i) {
+                                    const int32_t qi = qlist[qi_off + static_cast<size_t>(i)];
+                                    const auto& pq_q = pqs_[static_cast<size_t>(qi)];
+                                    const double row_err = sid_prune_detail::compute_row_score_err_bound(
+                                        pq_q, pq_metas_[static_cast<size_t>(qi)], eval_spec, max_g_sc);
+                                    auto& heap = seed_heaps_[static_cast<size_t>(qi)];
+                                    const float* sc_ptr = multi_scores + static_cast<size_t>(i) * avx512_idx::kBlockSize;
+                                    bool bad = !std::isfinite(row_err);
+                                    for (int32_t t = 0; t < avx512_idx::kBlockSize && !bad; ++t) {
+                                        const float sc = sc_ptr[t];
+                                        if (!std::isfinite(sc)) {
+                                            bad = true;
+                                            break;
+                                        }
+                                        // Certified lower endpoint guaranteed <= target GPU/scalar score!
+                                        double sc_lb = static_cast<double>(sc) - row_err;
+                                        if (!pq_q.has_neg_weight && sc_lb < 0.0) sc_lb = 0.0;
+                                        if (eval_spec.out_rel_err > 0.0 || eval_spec.out_abs_err > 0.0) {
+                                            sc_lb -= std::fabs(sc_lb) * eval_spec.out_rel_err + eval_spec.out_abs_err;
+                                            if (!pq_q.has_neg_weight && sc_lb < 0.0) sc_lb = 0.0;
+                                        }
+                                        sc_lb = std::nextafter(sc_lb, -kInf);
+                                        if (!std::isfinite(sc_lb)) {
+                                            bad = true;
+                                            break;
+                                        }
+                                        if (static_cast<int32_t>(heap.size()) < top_k) {
+                                            heap.push_back(sc_lb);
+                                            std::push_heap(heap.begin(), heap.end(), std::greater<double>());
+                                        } else if (sc_lb > heap.front()) {
+                                            std::pop_heap(heap.begin(), heap.end(), std::greater<double>());
+                                            heap.back() = sc_lb;
+                                            std::push_heap(heap.begin(), heap.end(), std::greater<double>());
+                                        }
+                                    }
+                                    if (bad) {
+                                        seed_nonfinite_[static_cast<size_t>(qi)] = 1u;
+                                        heap.clear();
+                                    }
+                                }
+                                qi_off += static_cast<size_t>(nq);
+                            }
+                        }
+
+                        for (int32_t qi = 0; qi < mg; ++qi) {
+                            if (seed_nonfinite_[static_cast<size_t>(qi)] != 0u) continue;
+                            const auto& heap = seed_heaps_[static_cast<size_t>(qi)];
+                            if (static_cast<int32_t>(heap.size()) == top_k) {
+                                const double seed_tau = heap.front();
+                                if (std::isfinite(seed_tau) && seed_tau > tau_[static_cast<size_t>(qi)]) {
+                                    tau_[static_cast<size_t>(qi)] = seed_tau;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Stage-2: Mark slab s active iff ANY eligible query qi cannot strictly prune it.
+                for (uint32_t s = 0; s < sub_s; ++s) {
+                    if (sp.active_mask[s] != 0u) continue;
+                    for (int32_t qi = 0; qi < mg; ++qi) {
+                        if (q_eligible_[static_cast<size_t>(qi)] == 0u) continue;
+                        if (s >= full_slabs_[static_cast<size_t>(qi)]) continue; // strictly future for qi
+                        const double t_adj = sid_prune_detail::apply_tau_down_margin(
+                            tau_[static_cast<size_t>(qi)], cfg.tau_rel_margin);
+                        const double ub = slab_ub_[static_cast<size_t>(qi) * sub_s + s];
+                        if (!(std::isfinite(t_adj) && std::isfinite(ub) && ub < t_adj)) {
+                            sp.active_mask[s] = 1u;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for (uint32_t s = 0; s < sub_s; ++s) {
+                const uint64_t r0 = static_cast<uint64_t>(s) * R;
+                const uint64_t r1 = std::min<uint64_t>(r0 + R, static_cast<uint64_t>(max_pos));
+                const uint64_t bytes_s = (r1 - r0) * kIdxRowBytesI4;
+                sp.bytes_full += bytes_s;
+                if (sp.active_mask[s] != 0u) {
+                    sp.active_slab_ids.push_back(s);
+                    sp.bytes_active += bytes_s;
+                    res.active_mask[s] = 1u;
+                }
+            }
+            sp.slabs_active = static_cast<uint32_t>(sp.active_slab_ids.size());
+            sp.slabs_skipped = sp.slabs_total - sp.slabs_active;
+            res.seed_blocks_read_total += sp.seed_blocks_read;
+            res.subchunk_bytes_full += sp.bytes_full;
+            res.subchunk_bytes_active += sp.bytes_active;
+            res.subchunks.push_back(std::move(sp));
+        }
+
+        for (uint32_t s = 0; s < S_total; ++s) {
+            const uint64_t r0 = static_cast<uint64_t>(s) * R;
+            const uint64_t r1 = std::min<uint64_t>(r0 + R, static_cast<uint64_t>(total_pos));
+            const uint64_t bytes_s = (r1 - r0) * kIdxRowBytesI4;
+            if (res.active_mask[s] != 0u) {
+                res.active_slab_ids.push_back(s);
+                res.chunk_bytes_active += bytes_s;
+            }
+        }
+        res.slabs_active = static_cast<uint32_t>(res.active_slab_ids.size());
+        res.slabs_skipped = res.slabs_total - res.slabs_active;
+        return res;
+    }
+
+private:
+    std::vector<avx512_idx::Avx512BlockSummary>        slab_sums_;
+    std::vector<const avx512_idx::Avx512BlockSummary*> slab_ptrs_;
+    std::vector<uint8_t>                               slab_usable_;
+    std::vector<uint8_t>                               blk_usable_;
+    std::vector<avx512_idx::PreparedQuery>             pqs_;
+    std::vector<sid_prune_detail::PreparedEvalMeta>    pq_metas_;
+    std::vector<int32_t>                               row_pos_;
+    std::vector<uint32_t>                              full_slabs_;
+    std::vector<int32_t>                               full_blks_;
+    std::vector<uint8_t>                               q_eligible_;
+    std::vector<uint8_t>                               q_needs_seed_;
+    std::vector<double>                                tau_;
+    std::vector<double>                                slab_ub_;
+    std::vector<uint8_t>                               slab_dead_;
+    std::vector<sid_prune_detail::LbEntry>             lb_entries_;
+    std::vector<std::vector<sid_prune_detail::SeedBlkCand>> seed_cands_per_q_;
+    std::vector<uint32_t>                              seed_votes_;
+    std::vector<double>                                seed_max_ub_;
+    std::vector<sid_prune_detail::UniqueSeedReq>       unique_seeds_;
+    std::vector<std::vector<double>>                   seed_heaps_;
+    std::vector<uint8_t>                               seed_nonfinite_;
+};
+
+// Stateless convenience wrapper around GskSidSlabPruner.
+inline GskSidPruneResult select_active_slabs_0fn(
+    const float* q_batch,
+    const float* iw_batch,
+    int32_t M,
+    int32_t past_len,
+    int32_t top_k,
+    const avx512_idx::Avx512BlockSummary* block_summaries,
+    int32_t num_block_summaries,
+    const uint8_t* idx_k_bytes = nullptr,
+    const GskSidPruneConfig& cfg = GskSidPruneConfig{},
+    const avx512_idx::Avx512BlockSummary* prebuilt_slab_summaries = nullptr,
+    int32_t num_prebuilt_slabs = 0) {
+    GskSidSlabPruner pruner;
+    return pruner.select_active_slabs_0fn(
+        q_batch, iw_batch, M, past_len, top_k,
+        block_summaries, num_block_summaries, idx_k_bytes,
+        cfg, prebuilt_slab_summaries, num_prebuilt_slabs);
 }
 
 }  // namespace gsk

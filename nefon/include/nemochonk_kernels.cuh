@@ -1105,13 +1105,19 @@ struct DsaSidPruneView {
 // chunk boundary for the running-list merge. slab_done() runs once after the last kernel of the call
 // was enqueued on `stream` (event bookkeeping for slice reuse across calls).
 struct DsaIdxSlabSource {
-    void*          ctx        = nullptr;
+    void*          ctx          = nullptr;
     const uint8_t* (*slab_base)(void* ctx, int slab_idx) noexcept = nullptr;
     void           (*slab_done)(void* ctx, cudaStream_t stream) noexcept = nullptr;
-    int            slab_rows  = 0;     // rows per slab
-    int            total_rows = 0;     // prefix extent to cover (past_len + M)
-    int            row_bytes  = 72;    // dsa_idx_k_row_bytes_i4(128)
+    int            slab_rows    = 0;     // rows per slab
+    int            total_rows   = 0;     // prefix extent to cover (past_len + M)
+    int            row_bytes    = 72;    // dsa_idx_k_row_bytes_i4(128)
+    // Wave-67A optional 0-FN slab skip mask (nullptr = all slabs active).
+    const uint8_t* active_mask  = nullptr; // [ceil(total_rows / slab_rows)], 1 = active, 0 = skip
+    int            active_slabs = 0;       // length of active_mask
 };
+
+// Wave-67A: true when the compiled INT4 WMMA indexer scorer is available on the active device.
+bool dsa_idx_wmma_i4_supported() noexcept;
 void launch_dsa_idx_score_topk_stream(
     const float* iq,
     const float* iw_scaled,

@@ -41,6 +41,9 @@
 #include <immintrin.h>
 #define NEMOCHONK_HAS_AVX512_IDX 1
 #else
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#endif
 #define NEMOCHONK_HAS_AVX512_IDX 0
 #endif
 
@@ -3957,7 +3960,9 @@ private:
 
         while (workers_done_.load(std::memory_order_acquire) < active_workers) {
             if (spin_wait_) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64)
                 __builtin_ia32_pause();
 #endif
             } else {
@@ -4014,7 +4019,9 @@ private:
             if (spin_wait_) {
                 uint32_t spins = 0;
                 while (job_epoch_.load(std::memory_order_acquire) == seen_epoch) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                    _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64)
                     __builtin_ia32_pause();
 #endif
                     if (++spins > 500000u) {
@@ -4026,7 +4033,9 @@ private:
                 // W46A hybrid (opt-in NEFON_AVX512_SPIN_POLLS): bounded PAUSE spin, then park.
                 uint32_t polls = 0;
                 while (job_epoch_.load(std::memory_order_acquire) == seen_epoch) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                    _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64)
                     __builtin_ia32_pause();
 #endif
                     if (++polls >= spin_polls_) {

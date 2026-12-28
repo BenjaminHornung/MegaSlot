@@ -588,6 +588,31 @@ inline void compute_sparse_mqa_eden_scalar(
     }
 }
 
+// Prepares rotated Q tile for up to 16 heads (zero heap alloc, portable scalar + AVX-512).
+inline void prepare_q_rot_tile(
+    const float* q_in,
+    std::size_t h0,
+    std::size_t ht,
+    uint32_t layer_idx,
+    float scale,
+    const float* head_alpha,
+    float q_rot[kMaxTileHeads][kDim]) noexcept
+{
+    for (std::size_t h = 0; h < ht; ++h) {
+        const float alpha_h = (head_alpha != nullptr) ? head_alpha[h0 + h] : 1.0f;
+        const float sh = scale * alpha_h;
+        const float* q_src = q_in + (h0 + h) * kDim;
+        for (std::size_t d = 0; d < kDim; ++d) {
+            q_rot[h][d] = q_src[d] * sh;
+        }
+        eden_apply_signs_256(q_rot[h], layer_idx, kEdenRoleKey);
+        fwht256_inplace(q_rot[h]);
+    }
+    for (std::size_t h = ht; h < kMaxTileHeads; ++h) {
+        std::memset(q_rot[h], 0, kDim * sizeof(float));
+    }
+}
+
 // ============================================================================
 // AVX-512F + F16C Fast Helpers (zero heap alloc, max rel err < 5e-7)
 // ============================================================================
@@ -673,31 +698,6 @@ inline void prefetch_row_k(const uint8_t* row) noexcept {
 
 inline void prefetch_row_v(const uint8_t* row) noexcept {
     _mm_prefetch(reinterpret_cast<const char*>(row + 128), _MM_HINT_T0);
-}
-
-// Prepares rotated Q tile for up to 16 heads (zero heap alloc).
-inline void prepare_q_rot_tile(
-    const float* q_in,
-    std::size_t h0,
-    std::size_t ht,
-    uint32_t layer_idx,
-    float scale,
-    const float* head_alpha,
-    float q_rot[kMaxTileHeads][kDim]) noexcept
-{
-    for (std::size_t h = 0; h < ht; ++h) {
-        const float alpha_h = (head_alpha != nullptr) ? head_alpha[h0 + h] : 1.0f;
-        const float sh = scale * alpha_h;
-        const float* q_src = q_in + (h0 + h) * kDim;
-        for (std::size_t d = 0; d < kDim; ++d) {
-            q_rot[h][d] = q_src[d] * sh;
-        }
-        eden_apply_signs_256(q_rot[h], layer_idx, kEdenRoleKey);
-        fwht256_inplace(q_rot[h]);
-    }
-    for (std::size_t h = ht; h < kMaxTileHeads; ++h) {
-        std::memset(q_rot[h], 0, kDim * sizeof(float));
-    }
 }
 
 // Core AVX-512F + F16C K-dot for 16 heads reusing a single K4 row load (128 B).

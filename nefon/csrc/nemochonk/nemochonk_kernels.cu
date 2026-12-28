@@ -11478,6 +11478,14 @@ inline bool nefon_gpu_supports_tensor_f16() noexcept {
 #endif
 }
 
+bool dsa_idx_wmma_i4_supported() noexcept {
+#if defined(NEFON_HAS_IDX_WMMA_I4) && NEFON_HAS_IDX_WMMA_I4
+    return nefon_gpu_supports_tensor_f16();
+#else
+    return false;
+#endif
+}
+
 template <bool SPLIT_KV>
 __global__ __launch_bounds__(256)
 void dsa_sparse_mqa_k4v2_d256_kvreuse_kernel(
@@ -23041,6 +23049,18 @@ void launch_dsa_idx_score_topk_stream_impl(
     static_assert(kKeyOuterBK % kKeyOuterSsb == 0, "kKeyOuterBK must be a multiple of kKeyOuterSsb");
     static_assert(kKeyOuterFloorBK % kKeyOuterSsb == 0, "kKeyOuterFloorBK must be a multiple of kKeyOuterSsb");
 
+    const int total_pos_ko = past_len + M;
+    const bool ko_slab = (slab_src != nullptr && slab_src->slab_base != nullptr &&
+                         slab_src->slab_rows > 0 && slab_src->row_bytes > 0 &&
+                         slab_src->total_rows >= total_pos_ko);
+    const int64_t ko_need_slabs64 = ko_slab
+        ? ((static_cast<int64_t>(total_pos_ko) + static_cast<int64_t>(slab_src->slab_rows) - 1) /
+           static_cast<int64_t>(slab_src->slab_rows))
+        : 0;
+    const bool ko_slab_masked =
+        ko_slab && (slab_src->active_mask != nullptr) &&
+        (static_cast<int64_t>(slab_src->active_slabs) >= ko_need_slabs64);
+
     auto score_and_select_chunk = [&](const float* iq_q, const float* iw_q,
                                       int32_t* out_idx_q, int32_t* out_cnt_q,
                                       int past_q, int sm, int k_start, int k_end,
@@ -23052,7 +23072,7 @@ void launch_dsa_idx_score_topk_stream_impl(
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
         bool k2_done = false;
         if constexpr (!kBf16Out) {
-            if (idx_int4 && idx_d == 128 && idx_h == 4 && sm > 8 &&
+            if (!ko_slab_masked && idx_int4 && idx_d == 128 && idx_h == 4 && sm > 8 &&
                 try_launch_opus_k2_dense_scores(
                     iq_q, iw_q, idx_k_cache_bytes,
                     reinterpret_cast<float*>(d_scores_scratch), score_stride,
@@ -23151,10 +23171,6 @@ void launch_dsa_idx_score_topk_stream_impl(
     // Uses idle DsaFastScratch slices (stream_run_*[1] = 1 MiB, split_o = 2 MiB, split_m = 8 KiB)
     // plus the tail of d_scores_scratch and sizes B_K dynamically so M <= 512 completes in a
     // single idx_k sweep (eliminates the old M_group=320 -> 320+192 double sweep!).
-    const int total_pos_ko = past_len + M;
-    const bool ko_slab = (slab_src != nullptr && slab_src->slab_base != nullptr &&
-                         slab_src->slab_rows > 0 && slab_src->row_bytes > 0 &&
-                         slab_src->total_rows >= total_pos_ko);
     const bool idx_k_in_host_mem = !ko_slab && is_ptr_host_memory(idx_k_cache_bytes);
     bool skip_ko_for_k2 = false;
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
@@ -23274,6 +23290,42 @@ void launch_dsa_idx_score_topk_stream_impl(
                 for (int g_off = 0; g_off < M; g_off += M_group) {
                     const int g_end = std::min(g_off + M_group, M);
                     const int max_seq_g = past_len + g_end;
+                    const int g_tiles_live = (g_end - g_off + M_Q - 1) / M_Q;
+                    std::vector<uint8_t> tile_started(static_cast<size_t>(g_tiles_live), 0u);
+                    std::vector<int> tile_last_k_end(static_cast<size_t>(g_tiles_live), 0);
+                    bool grp_mask_ok = ko_slab_masked;
+                    for (int t = 0; t < g_tiles_live; ++t) {
+                        const int off_t = g_off + t * M_Q;
+                        const int sm_t = std::min(M_Q, g_end - off_t);
+                        const int max_seq_t = past_len + off_t + sm_t;
+                        if (!grp_mask_ok) {
+                            tile_last_k_end[static_cast<size_t>(t)] = max_seq_t;
+                            continue;
+                        }
+                        const int max_s = (max_seq_t - 1) / slab_src->slab_rows;
+                        int last_end = 0;
+                        for (int s_i = std::min(max_s, slab_src->active_slabs - 1); s_i >= 0; --s_i) {
+                            if (slab_src->active_mask[s_i] != 0u) {
+                                const int64_t hi = std::min<int64_t>(
+                                    (static_cast<int64_t>(s_i) + 1) * static_cast<int64_t>(slab_src->slab_rows),
+                                    static_cast<int64_t>(max_seq_t));
+                                last_end = static_cast<int>(hi);
+                                break;
+                            }
+                        }
+                        if (max_seq_t > topk && last_end <= 0) {
+                            grp_mask_ok = false; // Fail closed: never drop an entire tile.
+                            break;
+                        }
+                        tile_last_k_end[static_cast<size_t>(t)] = last_end;
+                    }
+                    if (!grp_mask_ok) {
+                        for (int t = 0; t < g_tiles_live; ++t) {
+                            const int off_t = g_off + t * M_Q;
+                            const int sm_t = std::min(M_Q, g_end - off_t);
+                            tile_last_k_end[static_cast<size_t>(t)] = past_len + off_t + sm_t;
+                        }
+                    }
                     int chunk_idx = 0;
                     int cur_slab = -1;   // W50 GSK: slab currently bound to idx_k_cache_bytes (-1 = none)
                     for (int k_start = 0, k_end_g = 0; k_start < max_seq_g; k_start = k_end_g, ++chunk_idx) {
@@ -23288,6 +23340,17 @@ void launch_dsa_idx_score_topk_stream_impl(
                             // call returns), then bias the base so absolute rows keep their ids. Rows < s*slab_rows
                             // are never dereferenced because every chunk starts at k_start >= s*slab_rows.
                             const int s = k_start / slab_src->slab_rows;
+                            const int64_t slab_hi64 = std::min<int64_t>(
+                                (static_cast<int64_t>(s) + 1) * static_cast<int64_t>(slab_src->slab_rows),
+                                static_cast<int64_t>(slab_src->total_rows));
+                            if (grp_mask_ok && s >= 0 && s < slab_src->active_slabs &&
+                                slab_src->active_mask[s] == 0u) {
+                                k_end_g = static_cast<int>(slab_hi64);
+                                if (k_end_g <= k_start) {
+                                    throw std::runtime_error("launch_dsa_idx_score_topk_stream_impl: GSK skipped slab made zero progress");
+                                }
+                                continue; // 0-FN pruned: never calls slab_base(), never copies PCIe, never launches kernels.
+                            }
                             if (s != cur_slab) {
                                 cur_slab = s;
                                 const uint8_t* slab_dev = slab_src->slab_base(slab_src->ctx, s);
@@ -23299,9 +23362,6 @@ void launch_dsa_idx_score_topk_stream_impl(
                                 }
                                 idx_k_cache_bytes = reinterpret_cast<const uint8_t*>(dev_addr - off_bytes);
                             }
-                            const int64_t slab_hi64 = std::min<int64_t>(
-                                (static_cast<int64_t>(s) + 1) * static_cast<int64_t>(slab_src->slab_rows),
-                                static_cast<int64_t>(slab_src->total_rows));
                             k_end_g = static_cast<int>(std::min<int64_t>(k_end_g, slab_hi64));   // never cross a slab boundary
                             if (k_end_g <= k_start) {
                                 throw std::runtime_error("launch_dsa_idx_score_topk_stream_impl: GSK chunk made zero progress");
@@ -23315,9 +23375,12 @@ void launch_dsa_idx_score_topk_stream_impl(
                             const float* iw_q = iw_scaled + static_cast<size_t>(off) * static_cast<size_t>(idx_h);
                             int32_t* out_idx_q = d_topk_idx + static_cast<size_t>(off) * static_cast<size_t>(topk);
                             int32_t* out_cnt_q = d_topk_counts + off;
+                            const int local_row = off - g_off;
+                            const int tile_idx  = local_row / M_Q;
 
                             if (max_seq_q <= topk) {
-                                if (k_start == 0) {
+                                if (tile_started[static_cast<size_t>(tile_idx)] == 0u) {
+                                    tile_started[static_cast<size_t>(tile_idx)] = 1u;
                                     const int blocks = (sm + 255) / 256;
                                     dsa_idx_dense_counts_kernel<<<blocks, 256, 0, stream>>>(out_cnt_q, past_q, sm);
                                 }
@@ -23327,15 +23390,14 @@ void launch_dsa_idx_score_topk_stream_impl(
 
                             const int k_end = std::min(k_end_g, max_seq_q);
                             const int k_len = k_end - k_start;
-                            const bool is_first = (k_start == 0);
-                            const bool is_last  = (k_end >= max_seq_q);
+                            const bool is_first = (tile_started[static_cast<size_t>(tile_idx)] == 0u);
+                            tile_started[static_cast<size_t>(tile_idx)] = 1u;
+                            const bool is_last  = (k_end >= tile_last_k_end[static_cast<size_t>(tile_idx)]);
                             const size_t score_stride = static_cast<size_t>(k_len);
 
                             score_and_select_chunk(iq_q, iw_q, out_idx_q, out_cnt_q,
                                                    past_q, sm, k_start, k_end, fast_sc_ko, nullptr);
 
-                            const int local_row = off - g_off;
-                            const int tile_idx  = local_row / M_Q;
                             uint32_t* gr_k = tile_k_ptr(tile_idx);
                             int32_t*  gr_i = tile_i_ptr(tile_idx);
                             int32_t*  gr_c = grp_rc + local_row;
