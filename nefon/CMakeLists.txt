@@ -1498,6 +1498,13 @@ if(BUILD_TESTING)
     target_include_directories(test_dsa_union_bitmap_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_dsa_union_bitmap_cpu COMMAND test_dsa_union_bitmap_cpu)
 
+    # CPU-only: native-linux pack / E level schedule and fence rules of the AQL replay on a model of an AQL queue.
+    add_executable(test_aql_replay_waves_cpu
+        tests/test_aql_replay_waves_cpu.cpp
+        csrc/nemochonk/nemochonk_aql_replay.cpp)
+    target_include_directories(test_aql_replay_waves_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_aql_replay_waves_cpu COMMAND test_aql_replay_waves_cpu)
+
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)
     add_test(NAME nemochonk_gpu_parity COMMAND test_nemochonk_gpu_parity)
