@@ -135,11 +135,33 @@ __global__ __launch_bounds__(threads) void v4_step200_halt_gate_kernel(
     }
 }
 
+template <bool USE_SILU>
 __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const uint8_t* mask, const float* z1,
                                                      const float* z2, const float* r1, const float* r2,
                                                      const uint16_t* keep, float* out) {
     const int row = blockIdx.x, t = threadIdx.x;
-    if (row_inactive(mask, row)) return; // warp-0 scalar early exit; inactive scratch is never consumed
+    if (row_inactive(mask, row)) {
+        const size_t row_off = size_t(row) * 768u;
+        const uint16_t* __restrict__ src = keep + row_off;
+        float* __restrict__ dst = out + row_off;
+        if (((reinterpret_cast<uintptr_t>(src) & 7u) |
+             (reinterpret_cast<uintptr_t>(dst) & 15u)) == 0u) {
+            if (t < 192) {
+                const uint2 v = reinterpret_cast<const uint2*>(src)[t];
+                const float2 lo = __half22float2(__halves2half2(
+                    __ushort_as_half(static_cast<unsigned short>(v.x & 0xFFFFu)),
+                    __ushort_as_half(static_cast<unsigned short>(v.x >> 16))));
+                const float2 hi = __half22float2(__halves2half2(
+                    __ushort_as_half(static_cast<unsigned short>(v.y & 0xFFFFu)),
+                    __ushort_as_half(static_cast<unsigned short>(v.y >> 16))));
+                reinterpret_cast<float4*>(dst)[t] = make_float4(lo.x, lo.y, hi.x, hi.y);
+            }
+        } else {
+            for (int i = t; i < 768; i += threads)
+                dst[i] = __half2float(__ushort_as_half(src[i]));
+        }
+        return;
+    }
     __shared__ float x[2048], sums[waves], mid[80];
     for (int i = t; i < 768; i += threads) {
         int j = row * 768 + i;
@@ -156,7 +178,7 @@ __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const ui
     for (int i = t / 32; i < 80; i += waves) {
         float a = linear(w + dz + i * 768, x, 768) + linear(w + z2w + i * 768, x + 768, 768) +
                   linear(w + rw + i * 512, x + 1536, 512);
-        if (!(t & 31)) mid[i] = clamped_relu2_limit(a);
+        if (!(t & 31)) mid[i] = USE_SILU ? silu(a) : clamped_relu2_limit(a);
     }
     __syncthreads();
     for (int i = t / 32; i < 768; i += waves) {
@@ -170,20 +192,80 @@ __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const ui
     }
 }
 
+// Lightweight depth-contrastive extrapolation (<= 24 VGPR, 0/0 spills, 0 LDS).
+// Active rows: z_out = z_deep + gamma * (z_deep - z_base).
+// Inactive rows or gamma == 0: z_out = z_deep (no-op when aliased z_out == z_deep).
+__global__ __launch_bounds__(threads) void depth_contrastive_f32_kernel(
+    const float* __restrict__ z_base,
+    const float* __restrict__ z_deep,
+    float* __restrict__ z_out,
+    int width,
+    float gamma,
+    const uint8_t* __restrict__ mask) {
+    const int row = blockIdx.x, t = threadIdx.x;
+    const size_t off = size_t(row) * size_t(width);
+    const float* __restrict__ b = z_base + off;
+    const float* __restrict__ d = z_deep + off;
+    float* __restrict__ o = z_out + off;
+    const bool active = (gamma != 0.f) && !row_inactive(mask, row);
+    if (!active) {
+        if (o == d) return;
+        const bool aligned16 =
+            ((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(o)) & 15u) == 0u;
+        if (aligned16 && (width & 3) == 0) {
+            const float4* __restrict__ d4 = reinterpret_cast<const float4*>(d);
+            float4* __restrict__ o4 = reinterpret_cast<float4*>(o);
+            const int w4 = width >> 2;
+            for (int i = t; i < w4; i += threads) o4[i] = d4[i];
+        } else {
+            for (int i = t; i < width; i += threads) o[i] = d[i];
+        }
+        return;
+    }
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(b) | reinterpret_cast<uintptr_t>(d) |
+          reinterpret_cast<uintptr_t>(o)) & 15u) == 0u;
+    if (aligned16 && (width & 3) == 0) {
+        const float4* __restrict__ b4 = reinterpret_cast<const float4*>(b);
+        const float4* __restrict__ d4 = reinterpret_cast<const float4*>(d);
+        float4* __restrict__ o4 = reinterpret_cast<float4*>(o);
+        const int w4 = width >> 2;
+        for (int i = t; i < w4; i += threads) {
+            const float4 dv = d4[i];
+            const float4 bv = b4[i];
+            o4[i] = make_float4(
+                fmaf(gamma, dv.x - bv.x, dv.x),
+                fmaf(gamma, dv.y - bv.y, dv.y),
+                fmaf(gamma, dv.z - bv.z, dv.z),
+                fmaf(gamma, dv.w - bv.w, dv.w));
+        }
+    } else {
+        for (int i = t; i < width; i += threads) {
+            const float dv = d[i];
+            o[i] = fmaf(gamma, dv - b[i], dv);
+        }
+    }
+}
+
 // CD input alignment and optional DH16 logit delta have different inputs and launch points.
-template <bool DH>
+// HAS_BASE=false guarantees compile-time elimination of all base pointer arithmetic/loads (Opus #18 #6).
+template <bool DH, bool HAS_BASE = true>
 __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const uint8_t* mask,
                                                         const float* base, const float* v4, float* out) {
     const int row = blockIdx.x, t = threadIdx.x;
     constexpr int rank = DH ? 16 : 64, width = DH ? 16384 : 3072;
-    const bool has_base = (base != nullptr);
-    if (has_base) base += size_t(row) * 3072u;
+    if constexpr (DH || HAS_BASE) {
+        base += size_t(row) * 3072u;
+    }
     if constexpr (!DH) {
-        if (v4 != nullptr) v4 += size_t(row) * 3072u;
+        v4 += size_t(row) * 3072u;
     }
     out += size_t(row) * size_t(width);
     if (row_inactive(mask, row)) {
-        const float* copy_src = DH ? nullptr : (has_base ? base : v4);
+        const float* copy_src = nullptr;
+        if constexpr (!DH) {
+            copy_src = HAS_BASE ? base : v4;
+        }
         const bool aligned16 =
             ((reinterpret_cast<uintptr_t>(out) | (DH ? uintptr_t(0) : reinterpret_cast<uintptr_t>(copy_src))) & 15u) == 0u;
         if (aligned16) {
@@ -203,8 +285,10 @@ __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const
     for (int i = t; i < 3072; i += threads) {
         if constexpr (DH) {
             x[i] = base[i];
+        } else if constexpr (HAS_BASE) {
+            x[i] = v4[i] - base[i];
         } else {
-            x[i] = has_base ? (v4[i] - base[i]) : v4[i];
+            x[i] = v4[i];
         }
     }
     if constexpr (!DH)
@@ -222,8 +306,8 @@ __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const
             if constexpr (DH)
                 out[i] = y;
             else {
-                const float src = has_base ? base[i] : v4[i];
-                const float diff = has_base ? (v4[i] - base[i]) : v4[i];
+                const float src = HAS_BASE ? base[i] : v4[i];
+                const float diff = HAS_BASE ? (v4[i] - base[i]) : v4[i];
                 float d = fp32(w[gamma_cd + i]) * y + fp32(w[beta_cd + i]) * diff;
                 out[i] = d == 0.f ? src : src + d;
             }
@@ -268,18 +352,36 @@ void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, flo
     }
 }
 void launch_lc(const uint16_t* blob, int m, int pair, const uint8_t* mask, const float* z1, const float* z2,
-               const float* r1, const float* r2, const uint16_t* keep, float* out, cudaStream_t stream) {
-    if (m > 0 && unsigned(pair) < 8)
-        lc_kernel<<<m, threads, 0, stream>>>(blob + lc_offset + pair * pair_size, mask, z1, z2, r1, r2, keep,
-                                             out);
+               const float* r1, const float* r2, const uint16_t* keep, float* out, cudaStream_t stream,
+               bool use_silu) {
+    if (m <= 0 || unsigned(pair) >= 8) return;
+    if (use_silu) {
+        lc_kernel<true><<<m, threads, 0, stream>>>(blob + lc_offset + pair * pair_size, mask, z1, z2, r1, r2,
+                                                   keep, out);
+    } else {
+        lc_kernel<false><<<m, threads, 0, stream>>>(blob + lc_offset + pair * pair_size, mask, z1, z2, r1, r2,
+                                                    keep, out);
+    }
+}
+void launch_depth_contrastive_f32(const float* z_base, const float* z_deep, float* z_out,
+                                  int m, int width, float gamma, const uint8_t* mask,
+                                  cudaStream_t stream) {
+    if (m <= 0 || width <= 0 || !z_base || !z_deep || !z_out) return;
+    if (gamma == 0.f && z_out == z_deep) return;
+    depth_contrastive_f32_kernel<<<m, threads, 0, stream>>>(z_base, z_deep, z_out, width, gamma, mask);
 }
 void launch_cd(const uint16_t* blob, int m, const uint8_t* mask, const float* base, const float* v4,
                float* out, cudaStream_t stream) {
-    if (m > 0 && blob && v4 && out)
-        align_kernel<false><<<m, threads, 0, stream>>>(blob + cd_offset, mask, base, v4, out);
+    if (m <= 0 || !blob || !v4 || !out) return;
+    if (base != nullptr) {
+        align_kernel<false, true><<<m, threads, 0, stream>>>(blob + cd_offset, mask, base, v4, out);
+    } else {
+        align_kernel<false, false><<<m, threads, 0, stream>>>(blob + cd_offset, mask, nullptr, v4, out);
+    }
 }
 void launch_dh(const uint16_t* blob, int m, const uint8_t* mask, const float* mtp, float* delta,
                cudaStream_t stream) {
-    if (m > 0) align_kernel<true><<<m, threads, 0, stream>>>(blob + cd_offset, mask, mtp, nullptr, delta);
+    if (m > 0 && blob && mtp && delta)
+        align_kernel<true, true><<<m, threads, 0, stream>>>(blob + cd_offset, mask, mtp, nullptr, delta);
 }
 } // namespace hf::nemochonk::v4_speed

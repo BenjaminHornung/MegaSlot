@@ -720,12 +720,17 @@ void launch_gdp_decode_fused_h3(
     float* beta_tmp_f32 = nullptr,
     float gdp_cder_ratio = 1.0f,
     const int32_t* d_gdp_slot_ids = nullptr,
-    const BatchGdpDeltaOut* batch_delta = nullptr);
+    const BatchGdpDeltaOut* batch_delta = nullptr,
+    float* d_pre_conv_out = nullptr,
+    float* d_pre_ssm_out = nullptr);
 
-// Wave-58 / Opus #16/#17 / W59D: strictly read-only R=3..8 Householder ghost readout (M = 1..8).
-// Applies causal Householder recurrence locally in registers for m = 0..M-2, runs backward adjoint
-// on s_qcur[128] for m = M-1 (and M == 1), with ZERO mutation of conv_state or ssm_state.
-// Supports dynamic d_ring_slot indexing when ring_slots > 1. Returns false if unsupported.
+// Wave-58 / Opus #16/#17/#18 / W59D / W65B: strictly read-only R=3..8 Householder ghost readout (M = 1..8).
+// W65B P0 fix (true base_state_ghost):
+//   - Row m == 0 loads Pass-1's exact pre-batch snapshot (C_before(0), S_before(0)) from (d_pre_conv_in, d_pre_ssm_in).
+//   - Row m > 0  loads Pass-1's exact post-row-(m-1) snapshot (C_before(m), S_before(m)) from ring slot (cur_slot + m - 1) % ring_slots.
+//   - Runs backward adjoint on s_qcur[128] with ZERO cross-row VGPR state mutation and ZERO HBM mutation of conv/ssm/pre state.
+// Requires non-null 16B-aligned (d_pre_conv_in, d_pre_ssm_in), and ring_slots >= M (with non-null d_ring_slot and non-zero strides) when M > 1.
+// Returns false if unsupported, missing pre-state pointers, or if ring_slots < M for M > 1.
 bool launch_gdp_decode_fused_h3_ghost_readonly(
     const float* qkv_raw_f32,
     const float* conv_w_f32,
@@ -749,7 +754,9 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     int ring_slots = 1,
     size_t conv_hist_stride = 0,
     size_t ssm_hist_stride = 0,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const float* d_pre_conv_in = nullptr,
+    const float* d_pre_ssm_in = nullptr);
 
 // Wave-58 / Opus Package #12 §3: 0-ring-slot GDP-H3 tree-verify kernels (<= 16 nodes).
 struct GdpTreeTopology {

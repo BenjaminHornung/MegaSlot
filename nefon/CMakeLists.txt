@@ -61,6 +61,23 @@ set(NEFON_INCLUDE_DIRS
     ${PCRE2_INCLUDE_DIRS}
 )
 
+set(_verify_tus
+    csrc/exl3_sm86/moe_trellis_verify.cu
+    csrc/exl3_sm86/moe_trellis_verify_multi.cu
+    csrc/exl3_sm86/moe_trellis_verify_sk_234.cu
+    csrc/exl3_sm86/moe_trellis_verify_sk_5_15_25.cu
+    csrc/exl3_sm86/moe_trellis_verify_sk_6_8_35.cu
+)
+
+set(_pool_tus
+    csrc/nemochonk/nemochonk_moe_pool.cu
+    csrc/nemochonk/nemochonk_moe_pool_decode.cu
+    csrc/nemochonk/nemochonk_moe_pool_w2_group.cu
+    csrc/nemochonk/nemochonk_moe_pool_w2_group_2n.cu
+    csrc/nemochonk/nemochonk_moe_pool_db_w1.cu
+    csrc/nemochonk/nemochonk_moe_pool_pf_w2.cu
+)
+
 set(NEFON_GPU_SOURCES
     csrc/runtime/arena_allocator.cu
     csrc/runtime/host_hugepage_dma.cu
@@ -68,7 +85,7 @@ set(NEFON_GPU_SOURCES
     csrc/runtime/prefix_ring_cache.cu
     csrc/runtime/engine.cu
     csrc/runtime/qwen4_dflash2.cu
-    csrc/exl3_sm86/moe_trellis_verify.cu
+    ${_verify_tus}
     csrc/exl3_sm86/gemm_trellis_prefill.cu
     csrc/exl3_sm86/fused_hc_rmsnorm_wht128.cu
     csrc/attention/ple_engram.cu
@@ -105,10 +122,11 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_gdp_wy_shadow.cu
     csrc/nemochonk/nemochonk_4m_native.cu
     csrc/nemochonk/nemochonk_longctx_4m_controller.cu
-    csrc/nemochonk/nemochonk_moe_pool.cu
+    ${_pool_tus}
     csrc/nemochonk/nemochonk_engine.cu
     csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
     csrc/nemochonk/nemochonk_v4_speed_bridges.cu
+    csrc/nemochonk/nemochonk_exemplar_draft.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -137,10 +155,10 @@ set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
 
 if(NEFON_USE_HIP)
     set_source_files_properties(${NEFON_GPU_SOURCES} PROPERTIES LANGUAGE HIP)
-    # Wave-64: parallelize device LTO across the 5 heaviest HIP translation units.
+    # Wave-64/65: parallelize device LTO across the split pool/verify and heaviest HIP translation units.
     foreach(_nefon_heavy_tu
-        csrc/nemochonk/nemochonk_moe_pool.cu
-        csrc/exl3_sm86/moe_trellis_verify.cu
+        ${_pool_tus}
+        ${_verify_tus}
         csrc/nemochonk/nemochonk_kernels.cu
         csrc/exl3_sm86/gemm_trellis_prefill.cu
         csrc/nemochonk/nemochonk_engine.cu)
@@ -149,7 +167,7 @@ if(NEFON_USE_HIP)
     endforeach()
 else()
     set_source_files_properties(
-        csrc/exl3_sm86/moe_trellis_verify.cu
+        ${_verify_tus}
         PROPERTIES COMPILE_OPTIONS "--maxrregcount=128"
     )
 endif()
@@ -172,7 +190,6 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         PROPERTIES
             LANGUAGE HIP
-            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>"
     )
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         # W12-1 / W14-1 / W14-4: Enable host-only AVX-512 + VNNI + F16C for the
@@ -343,6 +360,11 @@ if(BUILD_TESTING)
     target_include_directories(test_tool_schema_index_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME tool_schema_index_cpu COMMAND test_tool_schema_index_cpu)
 
+    # Packet #18 (7A): Exemplar Draft Memory bookkeeping and kernel reference (CPU).
+    add_executable(test_exemplar_draft_cpu tests/test_exemplar_draft_cpu.cpp)
+    target_include_directories(test_exemplar_draft_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME exemplar_draft_cpu COMMAND test_exemplar_draft_cpu)
+
     # Wave-47A V4-Nested-Exact 2x1 adapter loader & PyTorch-vs-C++ parity (CPU).
     add_executable(test_v4_nested_adapter_cpu tests/test_v4_nested_adapter_cpu.cpp)
     target_include_directories(test_v4_nested_adapter_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -385,6 +407,11 @@ if(BUILD_TESTING)
     add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)
     target_link_libraries(test_poly_constrained_grammar PRIVATE nefon_core)
     add_test(NAME poly_constrained_grammar COMMAND test_poly_constrained_grammar)
+
+    # Packet #18 (3D): speculation inside grammar-constrained output (CPU).
+    add_executable(test_spec_grammar_cpu tests/test_spec_grammar_cpu.cpp)
+    target_link_libraries(test_spec_grammar_cpu PRIVATE nefon_core)
+    add_test(NAME spec_grammar_cpu COMMAND test_spec_grammar_cpu)
 
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
@@ -926,9 +953,6 @@ if(BUILD_TESTING)
             tests/test_v7_rdna3_gpu_parity.cu
             csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
             PROPERTIES LANGUAGE HIP)
-        set_source_files_properties(
-            csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
-            PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>")
         add_executable(test_v7_rdna3_gpu_parity
             tests/test_v7_rdna3_gpu_parity.cu)
         target_include_directories(test_v7_rdna3_gpu_parity PRIVATE
@@ -1395,6 +1419,31 @@ if(BUILD_TESTING)
     target_include_directories(test_w64_planner_sam8k_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w64_planner_sam8k_cpu COMMAND test_w64_planner_sam8k_cpu)
+
+    # CPU-only: Wave-65 Track 3 real V4 3x1 loop, effort policy, LC SiLU, DC, DH16 recycling & async FP16 TTT ring.
+    add_executable(test_w65_v4_real_loop_and_recycling_cpu tests/test_w65_v4_real_loop_and_recycling_cpu.cpp)
+    target_include_directories(test_w65_v4_real_loop_and_recycling_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w65_v4_real_loop_and_recycling_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w65_v4_real_loop_and_recycling_cpu COMMAND test_w65_v4_real_loop_and_recycling_cpu)
+
+    # CPU-only: Wave-65 Track 4 Opus #18 READONLY_GHOST M>1 ring-slot & EXPERT_TOPP weight-order parity.
+    add_executable(test_w65_opus18_ghost_topp_cpu tests/test_w65_opus18_ghost_topp_cpu.cpp)
+    target_include_directories(test_w65_opus18_ghost_topp_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w65_opus18_ghost_topp_cpu COMMAND test_w65_opus18_ghost_topp_cpu)
+
+    # CPU-only: Wave-66 Spec-Dec M1 leak & adaptive MTP-K / evict planner checks.
+    add_executable(test_w66_specdec_m1_leak_cpu tests/test_w66_specdec_m1_leak_cpu.cpp)
+    target_include_directories(test_w66_specdec_m1_leak_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w66_specdec_m1_leak_cpu COMMAND test_w66_specdec_m1_leak_cpu)
+
+    # CPU-only: Wave-66 prefill slab planner & hoists checks.
+    add_executable(test_w66_prefill_slab_and_hoists_cpu tests/test_w66_prefill_slab_and_hoists_cpu.cpp)
+    target_include_directories(test_w66_prefill_slab_and_hoists_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w66_prefill_slab_and_hoists_cpu COMMAND test_w66_prefill_slab_and_hoists_cpu)
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

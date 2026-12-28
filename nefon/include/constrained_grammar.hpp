@@ -51,6 +51,7 @@ class Qwen4Tokenizer;
 bool constrained_grammar_env_enabled(const char* value);
 bool constrained_grammar_enabled();  // NEFON_CONSTRAINED_GRAMMAR, default on
 bool tool_grammar_enabled();         // NEFON_TOOL_GRAMMAR, default off
+bool spec_grammar_enabled();         // NEFON_SPEC_GRAMMAR, default off: speculate inside response_format output
 
 // ---------------------------------------------------------------------------
 // response_format
@@ -207,6 +208,17 @@ public:
     std::string_view forced_literal() const;
 
     Stats stats() const;
+
+    // Speculative decoding (packet #18, 3D): O(1) snapshot of the automaton position.
+    // Masks for the rows of a drafted path are computed by walking the drafts and
+    // restoring afterwards; the memoized masks stay valid because they are keyed by state.
+    struct Checkpoint {
+        alignas(16) std::array<unsigned char, 1536> pod{};
+        bool finished = false;
+        bool failed = false;
+    };
+    void save(Checkpoint& out) const;
+    void restore(const Checkpoint& in);
 
 private:
     struct Impl;

@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 
 namespace hf {
@@ -1605,7 +1606,6 @@ bool state_allows_ws_bulk(const Spec& spec, const State& s) {
         case Phase::Colon:
         case Phase::AfterValue:
         case Phase::ArrayStart:
-        case Phase::Number:
         case Phase::Done:
         case Phase::XmlStart:
         case Phase::CallBody:
@@ -1614,6 +1614,9 @@ bool state_allows_ws_bulk(const Spec& spec, const State& s) {
         case Phase::ParamEnd:
         case Phase::CallClose:
             return true;
+        case Phase::Number:
+            // "-", "1." and "1e" are not complete numbers: accept_token() would reject the whitespace.
+            return s.num_state == 0 ? s.num_digits != 0 : s.num_state == 1 ? s.frac_digits != 0 : s.exp_digits != 0;
         default:
             return false;
     }
@@ -1912,6 +1915,14 @@ bool tool_grammar_enabled() {
     return enabled;
 }
 
+bool spec_grammar_enabled() {
+    static const bool enabled = []() {
+        const char* v = hf::env::get("NEFON_SPEC_GRAMMAR");
+        return v && v[0] && std::string_view(v) != "0";
+    }();
+    return enabled;
+}
+
 // ---------------------------------------------------------------------------
 // Vocab index factories
 // ---------------------------------------------------------------------------
@@ -2180,7 +2191,8 @@ struct ConstrainedGrammar::Impl {
         }
         if (state.phase == Phase::Number) {
             if (state.num_state == 0) {
-                if ((state.num_flags & 1u) == 0u) or_bits(vocab->tmpl_num_start);
+                // After the first digit a digit token may start with '0' (120|000); only the first one may not.
+                if ((state.num_flags & 1u) == 0u) or_bits(state.num_digits != 0 ? vocab->tmpl_digits : vocab->tmpl_num_start);
             } else {
                 or_bits(vocab->tmpl_digits);
             }
@@ -2596,5 +2608,21 @@ int32_t ConstrainedGrammar::forced_token_of(const uint32_t* mask_words, int64_t&
 }
 
 std::string_view ConstrainedGrammar::forced_literal() const { return literal_suffix(impl_->state); }
+
+void ConstrainedGrammar::save(Checkpoint& out) const {
+    static_assert(std::is_trivially_copyable_v<State> && std::is_trivially_copyable_v<RegexBits>);
+    static_assert(sizeof(State) + sizeof(RegexBits) <= sizeof(out.pod), "enlarge Checkpoint::pod");
+    std::memcpy(out.pod.data(), &impl_->state, sizeof(State));
+    std::memcpy(out.pod.data() + sizeof(State), &impl_->regex_state, sizeof(RegexBits));
+    out.finished = impl_->finished;
+    out.failed = impl_->failed;
+}
+
+void ConstrainedGrammar::restore(const Checkpoint& in) {
+    std::memcpy(&impl_->state, in.pod.data(), sizeof(State));
+    std::memcpy(&impl_->regex_state, in.pod.data() + sizeof(State), sizeof(RegexBits));
+    impl_->finished = in.finished;
+    impl_->failed = in.failed;
+}
 
 }  // namespace hf

@@ -311,9 +311,9 @@ struct CostBasedDraftPlanner {
 
     float    surv_alpha         = 0.08f;
     float    cost_alpha         = 0.12f;
-    float    probe_budget_frac  = 0.01f;   // ~1% elapsed decode time
+    float    probe_budget_frac  = 0.02f;   // 2% elapsed decode time (caps hard-phase loss, avoids k=0 stalls)
     float    min_elapsed_probe  = 25.0f;   // ms before probing is allowed
-    int      probe_cooldown     = 12;      // minimum steps between probes
+    int      probe_cooldown     = 8;       // minimum steps between probes
     float    elapsed_decode_ms  = 0.0f;
     float    probe_spent_ms     = 0.0f;
     int      steps_since_probe  = 0;
@@ -990,6 +990,14 @@ struct CostBasedDraftPlanner {
         }
     }
 
+    // Credit elapsed draft time when position 0 was trimmed by a phase barrier
+    // ([/THINK], [EOS], [ARGS]) without inflating abstain_ema or charging probe spend.
+    void record_barrier_draft_ms(float draft_ms) noexcept {
+        if (std::isfinite(draft_ms) && draft_ms >= 0.0f && draft_ms < 500.0f) {
+            elapsed_decode_ms += draft_ms;
+        }
+    }
+
     void record_outcome(
         DraftSource s,
         int drafted_k,
@@ -1004,13 +1012,32 @@ struct CostBasedDraftPlanner {
         const int ak = std::max(0, std::min(accepted_k, dk));
         auto& st = sources[si];
 
-        const float a_s = (std::isfinite(surv_alpha) && surv_alpha > 0.0f && surv_alpha < 1.0f) ? surv_alpha : 0.08f;
+        const float base_alpha = (std::isfinite(surv_alpha) && surv_alpha > 0.0f && surv_alpha < 1.0f) ? surv_alpha : 0.08f;
+        const bool probe_succeeded = (is_probe && dk >= 1 && ak >= dk);
+        const float a_s = probe_succeeded ? std::max(0.30f, base_alpha) : base_alpha;
         for (int j = 0; j < dk; ++j) {
             const float obs = (j < ak) ? 1.0f : 0.0f;
             float next = a_s * obs + (1.0f - a_s) * st.surv_ema[j];
             if (!std::isfinite(next)) next = st.prior_surv[j];
             st.surv_ema[j] = std::min(MAX_SURV, std::max(MIN_SURV, next));
             ++st.obs_cnt[j];
+        }
+        if (probe_succeeded && s == DraftSource::Mtp) {
+            // A k=1 probe only observes position 0, leaving tail surv_ema[1..] stuck at
+            // depressed hard-phase values. Relax depressed tail entries toward a conservative
+            // geometric continuation so recovery can reach amortizing widths (M=4 / k=3+)
+            // instead of stalling at k=1 or collapsing back into k=0.
+            float tail_ref = st.surv_ema[dk - 1];
+            for (int j = dk; j < MAX_K; ++j) {
+                tail_ref *= 0.85f;
+                const float target = std::min(st.prior_surv[j], tail_ref);
+                if (st.surv_ema[j] < target) {
+                    const float next = 0.30f * target + 0.70f * st.surv_ema[j];
+                    st.surv_ema[j] = std::min(MAX_SURV, std::max(MIN_SURV, next));
+                }
+            }
+            // Permit a prompt confirmation probe on the next step if utility is still below u0.
+            steps_since_probe = std::max(steps_since_probe, std::max(1, probe_cooldown) - 1);
         }
         if (dk >= 1 && s == DraftSource::Mtp) {
             const float a_abs = 0.08f;

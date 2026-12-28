@@ -5130,9 +5130,13 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     float gdp_cder_ratio,
     const int32_t* __restrict__ d_gdp_slot_ids = nullptr,
     BatchGdpDeltaOut batch_delta = {},
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    float* __restrict__ d_pre_conv = nullptr,
+    float* __restrict__ d_pre_ssm = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    static_assert(!READ_ONLY_GHOST || (!MULTI_SLOT && !HAS_BATCH_DELTA && Stage == H3Stage::Full),
+                  "READ_ONLY_GHOST requires single-slot Full stage without batch delta");
     constexpr int DK = 128;
     constexpr int DV = 64;
     constexpr int MAX_R = 8;
@@ -5170,6 +5174,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
 
     float* conv_cur = conv_ring_mode ? (conv_state + static_cast<size_t>(cur_slot) * conv_hist_stride) : conv_state;
     float* ssm_cur  = ssm_ring_mode  ? (ssm_state  + static_cast<size_t>(cur_slot) * ssm_hist_stride)  : ssm_state;
+    // W65B P0: in READ_ONLY_GHOST mode, row m == 0 loads Pass-1's pre-batch state (d_pre_conv, d_pre_ssm)
+    // instead of conv_cur/ssm_cur (which Pass 1 already overwrote with post-row-0 state).
+    const float* init_conv = READ_ONLY_GHOST ? d_pre_conv : conv_cur;
+    const float* init_ssm  = READ_ONLY_GHOST ? d_pre_ssm  : ssm_cur;
 
     // 1. Load SSM state (2 DV rows per half-warp) into registers
     const size_t ssm_off0 = (static_cast<size_t>(h) * DV + r0) * DK + c0;
@@ -5179,10 +5187,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     float4 s1a = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 s1b = make_float4(0.f, 0.f, 0.f, 0.f);
     if constexpr (!MULTI_SLOT && !prep) {
-        s0a = *reinterpret_cast<const float4*>(ssm_cur + ssm_off0);
-        s0b = *reinterpret_cast<const float4*>(ssm_cur + ssm_off0 + 4);
-        s1a = *reinterpret_cast<const float4*>(ssm_cur + ssm_off1);
-        s1b = *reinterpret_cast<const float4*>(ssm_cur + ssm_off1 + 4);
+        s0a = *reinterpret_cast<const float4*>(init_ssm + ssm_off0);
+        s0b = *reinterpret_cast<const float4*>(init_ssm + ssm_off0 + 4);
+        s1a = *reinterpret_cast<const float4*>(init_ssm + ssm_off1);
+        s1b = *reinterpret_cast<const float4*>(init_ssm + ssm_off1 + 4);
     }
 
     // 2. Load Q/K conv weights & state into warps 0..R registers (100% resident across all M steps!)
@@ -5206,7 +5214,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         qk_w2 = make_float4(wa.z, wb.z, wc.z, wd.z);
         qk_w3 = make_float4(wa.w, wb.w, wc.w, wd.w);
         if constexpr (!MULTI_SLOT) {
-            const float4* sp = reinterpret_cast<const float4*>(conv_cur + static_cast<size_t>(qk_c_base) * 3ULL);
+            const float4* sp = reinterpret_cast<const float4*>(init_conv + static_cast<size_t>(qk_c_base) * 3ULL);
             const float4 sa = sp[0], sb = sp[1], sc = sp[2];
             qk_h0 = make_float4(sa.x, sa.w, sb.z, sc.y);
             qk_h1 = make_float4(sa.y, sb.x, sb.w, sc.z);
@@ -5227,7 +5235,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         const float4 vw = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(v_c) * 4ULL);
         vw0 = vw.x; vw1 = vw.y; vw2 = vw.z; vw3 = vw.w;
         if constexpr (!MULTI_SLOT) {
-            const float* vs = conv_cur + static_cast<size_t>(v_c) * 3ULL;
+            const float* vs = init_conv + static_cast<size_t>(v_c) * 3ULL;
             vh0 = vs[0]; vh1 = vs[1]; vh2 = vs[2];
         }
     }
@@ -5284,6 +5292,14 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
 
     int prev_slot = -1;
 
+    // W65B P0: snapshot pre-batch (C_before(0), S_before(0)) before the loop overwrites cur_slot.
+    // Works identically for Stage::Full, Stage::PrepareQK (Q/K conv), and Stage::HalfDV (V conv + SSM).
+    if constexpr (!READ_ONLY_GHOST && !MULTI_SLOT && !HAS_BATCH_DELTA) {
+        if (d_pre_conv != nullptr && d_pre_ssm != nullptr) {
+            flush_state_to(d_pre_conv, d_pre_ssm);
+        }
+    }
+
     // Ensure cur_slot loads finish before step m=0 potentially overwrites cur_slot in ring_save mode!
     __syncthreads();
 
@@ -5320,6 +5336,23 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         const int conv_dst_slot = (cur_slot + m) % ring_slots;
         const int ssm_dst_slot  = (cur_slot + m) % ring_slots;
 
+        if constexpr (READ_ONLY_GHOST) {
+            if (m > 0) {
+                // W65B P0 fix (true base_state_ghost):
+                // Row m == 0 already loaded (C_before(0), S_before(0)) from (d_pre_conv, d_pre_ssm).
+                // Row m > 0 must load (C_before(m), S_before(m)) == (C_after_p1(m-1), S_after_p1(m-1)),
+                // which Pass 1 wrote to ring slot (cur_slot + m - 1) % ring_slots.
+                const int prev_slot_m = (cur_slot + m - 1) % ring_slots;
+                const float* c_slot_m = conv_ring_mode
+                    ? (conv_state + static_cast<size_t>(prev_slot_m) * conv_hist_stride)
+                    : conv_state;
+                const float* s_slot_m = ssm_ring_mode
+                    ? (ssm_state + static_cast<size_t>(prev_slot_m) * ssm_hist_stride)
+                    : ssm_state;
+                load_state_from(c_slot_m, s_slot_m);
+            }
+        }
+
         // A. Q/K conv1d + SiLU + L2-norm + conv_state snapshot
         if (is_qk_warp) {
             const float4 x = *reinterpret_cast<const float4*>(qkv_m + qk_c_base);
@@ -5334,7 +5367,9 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                 silu_safe(fmaf(qk_w0.y, qk_h0.y, fmaf(qk_w1.y, qk_h1.y, fmaf(qk_w2.y, qk_h2.y, qk_w3.y * x.y)))),
                 silu_safe(fmaf(qk_w0.z, qk_h0.z, fmaf(qk_w1.z, qk_h1.z, fmaf(qk_w2.z, qk_h2.z, qk_w3.z * x.z)))),
                 silu_safe(fmaf(qk_w0.w, qk_h0.w, fmaf(qk_w1.w, qk_h1.w, fmaf(qk_w2.w, qk_h2.w, qk_w3.w * x.w)))));
-            qk_h0 = qk_h1; qk_h1 = qk_h2; qk_h2 = x;
+            if constexpr (!READ_ONLY_GHOST) {
+                qk_h0 = qk_h1; qk_h1 = qk_h2; qk_h2 = x;
+            }
 
             float* sh_dst = nullptr;
             if constexpr (!READ_ONLY_GHOST) {
@@ -5395,7 +5430,9 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                 }
             }
             s_v[v_u][v_d] = silu_safe(fmaf(vw0, vh0, fmaf(vw1, vh1, fmaf(vw2, vh2, vw3 * x))));
-            vh0 = vh1; vh1 = vh2; vh2 = x;
+            if constexpr (!READ_ONLY_GHOST) {
+                vh0 = vh1; vh1 = vh2; vh2 = x;
+            }
             float* sh_dst = nullptr;
             if constexpr (!READ_ONLY_GHOST) {
                 if (conv_ring_save) {
@@ -5433,10 +5470,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         const float ge = s_g;
         float op0 = 0.0f;
         float op1 = 0.0f;
-        if (READ_ONLY_GHOST && m == M - 1) {
-            // Backward-adjoint lazy readout (Opus #16/#17) on the final row (and M == 1):
-            // skips the dead S_{M-1} register update and writes ZERO HBM state.
-            // Earlier rows (m < M-1 when M > 1) run the causal recurrence in registers below.
+        if constexpr (READ_ONLY_GHOST) {
+            // Backward-adjoint lazy readout (Opus #16/#17/#18) on EVERY row m=0..M-1:
+            // reads Pass-1's post-row-m snapshot loaded above without mutating s0a..s1b
+            // across rows and writes ZERO HBM state.
             // Reuses s_q for s_qcur[128] and s_b for c_u[MAX_R] (0 B extra LDS).
             if (warp == 0) {
                 const int c4 = lane << 2;
@@ -17118,6 +17155,33 @@ void nemochonk_router_topk_w32_e512_kernel(
             const float eff_tau = is_draft_row ? topk_tau_draft : topk_tau;
             const int eff_min_k = is_draft_row ? topk_min_k_draft : topk_min_k;
             if (eff_tau < 0.9999f) {
+                // Opus #18 §6.3 / finding #10: sort selected top-K strictly by descending
+                // unbiased routing weight (deterministic tie-break: smaller expert ID)
+                // before recomputing sum_w and applying the cumulative-mass cut.
+                // In-place insertion sort avoids dynamic local-array indexing (0 VGPR spills).
+                for (int i = 1; i < eff_k; ++i) {
+                    const float wi = w_dst[i];
+                    const int32_t ei = ids_dst[i];
+                    int j = i - 1;
+                    while (j >= 0) {
+                        const float wj = w_dst[j];
+                        const int32_t ej = ids_dst[j];
+                        if (wj < wi || (wj == wi && ej > ei)) {
+                            w_dst[j + 1] = wj;
+                            ids_dst[j + 1] = ej;
+                            --j;
+                        } else {
+                            break;
+                        }
+                    }
+                    w_dst[j + 1] = wi;
+                    ids_dst[j + 1] = ei;
+                }
+                sum_w = 0.0f;
+                for (int k = 0; k < eff_k; ++k) {
+                    sum_w += w_dst[k];
+                }
+
                 const int min_k = min(max(eff_min_k, 1), eff_k);
                 int k_keep = eff_k;
                 float kept_sum = sum_w;
@@ -18802,7 +18866,9 @@ void launch_gdp_decode_fused_h3(
     float* beta_tmp_f32,
     float gdp_cder_ratio,
     const int32_t* d_gdp_slot_ids,
-    const BatchGdpDeltaOut* batch_delta)
+    const BatchGdpDeltaOut* batch_delta,
+    float* d_pre_conv_out,
+    float* d_pre_ssm_out)
 {
     if (M <= 0 || H_QK <= 0 || H_V <= 0 || DK <= 0 || DV <= 0 || num_householder <= 0 || conv_k <= 0) {
         return;
@@ -18830,6 +18896,12 @@ void launch_gdp_decode_fused_h3(
     if (conv_k == 4 && H_QK == H_V && DK == 128 && DV == 64 &&
         num_householder <= 8 && aligned16 && (multi_ok || (d_gdp_slot_ids == nullptr && M <= 8))) {
         const bool split = qkv_tmp_f32 && (reinterpret_cast<uintptr_t>(qkv_tmp_f32) & 15u) == 0;
+        const bool pre_save_ok =
+            (d_pre_conv_out != nullptr && d_pre_ssm_out != nullptr) &&
+            ((reinterpret_cast<uintptr_t>(d_pre_conv_out) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(d_pre_ssm_out) & 15u) == 0u) &&
+            (d_pre_conv_out != conv_state_f32) &&
+            (d_pre_ssm_out != ssm_state_f32);
         auto launch = [&]<bool Multi, bool Delta>() {
             auto run = [&]<H3Stage Stage>(int blocks, int threads) {
                 gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage><<<blocks, threads, 0, stream>>>(
@@ -18839,7 +18911,10 @@ void launch_gdp_decode_fused_h3(
                     ssm_state_f32, out_f32, M, H_V, num_householder,
                     conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
                     d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
-                    d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{});
+                    d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{},
+                    nullptr,
+                    (!Multi && pre_save_ok) ? d_pre_conv_out : nullptr,
+                    (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr);
             };
             if (split) {
                 run.template operator()<H3Stage::PrepareQK>(H_V, 32 * (num_householder + 1));
@@ -18906,14 +18981,17 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     int ring_slots,
     size_t conv_hist_stride,
     size_t ssm_hist_stride,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const float* d_pre_conv_in,
+    const float* d_pre_ssm_in)
 {
     if (M < 1 || M > 8 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
         DK != 128 || DV != 64 || conv_k != 4 ||
         num_householder <= 0 || num_householder > 8 ||
         qkv_raw_f32 == nullptr || conv_w_f32 == nullptr || conv_state_f32 == nullptr ||
         decay_raw == nullptr || beta_raw == nullptr || a_log == nullptr ||
-        ssm_state_f32 == nullptr || out_f32 == nullptr) {
+        ssm_state_f32 == nullptr || out_f32 == nullptr ||
+        d_pre_conv_in == nullptr || d_pre_ssm_in == nullptr) {
         return false;
     }
     if (ring_slots > 1 && d_ring_slot != nullptr &&
@@ -18921,11 +18999,19 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
          ((conv_hist_stride | ssm_hist_stride) & 3u) != 0u)) {
         return false;
     }
+    // W65B P0: row 0 loads (d_pre_conv_in, d_pre_ssm_in), and rows m=1..M-1 load Pass-1 ring snapshots
+    // at (cur_slot + m - 1) % ring_slots (strictly < M distinct slots, wraparound-safe for ring_slots >= M).
+    if (M > 1 && (ring_slots < M || d_ring_slot == nullptr ||
+                  conv_hist_stride == 0 || ssm_hist_stride == 0)) {
+        return false;
+    }
     const uintptr_t algn =
         reinterpret_cast<uintptr_t>(qkv_raw_f32) |
         reinterpret_cast<uintptr_t>(conv_w_f32) |
         reinterpret_cast<uintptr_t>(conv_state_f32) |
-        reinterpret_cast<uintptr_t>(ssm_state_f32);
+        reinterpret_cast<uintptr_t>(ssm_state_f32) |
+        reinterpret_cast<uintptr_t>(d_pre_conv_in) |
+        reinterpret_cast<uintptr_t>(d_pre_ssm_in);
     if ((algn & 15u) != 0u) return false;
 
     const int eff_ring_slots = (ring_slots > 1 && d_ring_slot != nullptr) ? ring_slots : 1;
@@ -18933,14 +19019,15 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const size_t eff_ssm_stride  = (eff_ring_slots > 1) ? ssm_hist_stride : 0;
     const int32_t* eff_d_ring    = (eff_ring_slots > 1) ? d_ring_slot : nullptr;
 
-    // Safe const_cast: READ_ONLY_GHOST=true statically compiles out every store to conv/ssm state.
+    // Safe const_cast: READ_ONLY_GHOST=true statically compiles out every store to conv/ssm/pre state.
     gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true><<<H_V, 512, 0, stream>>>(
         qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
         decay_raw, beta_raw, a_log, dt_bias,
         has_lower_bound, lower_bound, decay_shift,
         const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
         nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
-        z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop);
+        z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop,
+        const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in));
     return cudaGetLastError() == cudaSuccess;
 }
 

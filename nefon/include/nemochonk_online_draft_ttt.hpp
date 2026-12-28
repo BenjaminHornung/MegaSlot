@@ -2213,6 +2213,40 @@ public:
         if (guard_unbiased_count_ < guard_cap_) ++guard_unbiased_count_;
     }
 
+    // Wave-65 Track 3: Accepted-token stabilization overload so the unbiased guard
+    // is populated on EVERY verification outcome (fixing guard_unbiased_count_==0).
+    // When h_f32 is provided for an accepted token, checks whether the live adapter
+    // preserves the target top-1 advantage over the draft/runner-up margin.
+    void observe_verification_outcome(bool accepted,
+                                      int32_t target_local_id,
+                                      int32_t draft_local_id,
+                                      const float* h_f32 = nullptr,
+                                      float target_base_logit = 0.0f,
+                                      float draft_base_logit = 0.0f) noexcept {
+        const bool base_hit = accepted ||
+                              (target_local_id >= 0 && target_local_id == draft_local_id);
+        bool adapted_hit = base_hit;
+        if (h_f32 != nullptr &&
+            target_local_id >= 0 && static_cast<std::size_t>(target_local_id) < draft_vocab_ &&
+            draft_local_id >= 0 && static_cast<std::size_t>(draft_local_id) < draft_vocab_ &&
+            target_local_id != draft_local_id) {
+            alignas(kCacheLineBytes) float z[Rank];
+            project_hidden(h_f32, z);
+            const float t_tot = target_base_logit + delta_logit_from_z(z, target_local_id);
+            const float d_tot = draft_base_logit + delta_logit_from_z(z, draft_local_id);
+            adapted_hit = (t_tot >= d_tot);
+        }
+        observe_verification_outcome(base_hit, adapted_hit);
+        if (accepted) {
+            ++accepted_guard_obs_;
+        } else {
+            ++rejected_guard_obs_;
+        }
+    }
+
+    uint64_t accepted_guard_observations() const noexcept { return accepted_guard_obs_; }
+    uint64_t rejected_guard_observations() const noexcept { return rejected_guard_obs_; }
+
     GuardStats guard_stats() const noexcept {
         GuardStats st{};
         st.samples_in_window = guard_count_;
@@ -2578,6 +2612,8 @@ private:
     uint64_t decay_events_ = 0ull;
     uint64_t rollback_resets_ = 0ull;
     uint64_t divergence_resets_ = 0ull;
+    uint64_t accepted_guard_obs_ = 0ull;
+    uint64_t rejected_guard_obs_ = 0ull;
 
     // W30B-CLS2 state (zero heap allocations on hot path; 32 KiB 4-way shingle table)
     std::array<double, Rank * Rank> g_b_{};
@@ -2715,6 +2751,401 @@ private:
     std::atomic<bool> ready_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<uint64_t> processed_{0ull};
+};
+
+// ============================================================================
+// Wave-65 Track 3: Non-Blocking 64-Slot Pinned-FP16 Async Sample Ring (384 KiB)
+// + 16-Step Batched FP16 (A_pub [8, 3072], B_pub [16384, 8]) Snapshot (304 KiB)
+// ============================================================================
+// Eliminates the P0 write-only / blocking cudaStreamSynchronize / zero-logit bugs:
+//   * Contiguous 64 x 3072 x 2 B = 393,216 B (384 KiB) FP16 hidden slab suitable
+//     for host-pinned DMA (cudaHostRegister / hipHostMalloc) with 0.000 ms decode stall.
+//   * Captures real DH16 top-16 (local_ids, target_logits) + was_accepted flag so
+//     accepted tokens stabilize the unbiased Top-1 guard (no pure-reject collapse!).
+//   * Publishes double-buffered seqlock FP16 (A_pub [8, 3072], B_pub [16384, 8])
+//     (48 KiB + 256 KiB = 304 KiB) every 16 steps for async H2D into v4_speed::launch_dh.
+// ============================================================================
+
+inline constexpr std::size_t kAsyncRingSlots = 64u;
+inline constexpr std::size_t kAsyncTopK = 16u;
+inline constexpr std::size_t kAsyncHiddenSlabBytes =
+    kAsyncRingSlots * kHiddenDim * sizeof(uint16_t);
+static_assert(kAsyncHiddenSlabBytes == 393216u,
+              "64-slot FP16 async hidden slab must be exactly 384 KiB");
+
+struct alignas(kCacheLineBytes) AsyncSampleMeta {
+    uint64_t step_seq = 0ull;
+    int32_t target_local_id = kOovLocalId;
+    int32_t draft_local_id = kOovLocalId;
+    float target_base_logit = 0.0f;
+    float draft_base_logit = 0.0f;
+    uint8_t was_accepted = 0u;
+    uint8_t top16_count = 0u;
+    uint16_t flags = 0u;
+    std::array<int32_t, kAsyncTopK> top16_local_ids{};
+    std::array<float, kAsyncTopK> top16_target_logits{};
+};
+
+class AsyncFp16SampleRing64 {
+public:
+    static constexpr std::size_t kCapacity = kAsyncRingSlots;
+    static constexpr std::size_t kMask = kCapacity - 1u;
+
+    // Optional external pinned slab (must hold >= kAsyncHiddenSlabBytes, 64B aligned).
+    // When nullptr, allocates an internal 64B-aligned host slab (zero GPU SDK dep).
+    explicit AsyncFp16SampleRing64(uint16_t* external_pinned_slab = nullptr)
+        : owns_slab_(external_pinned_slab == nullptr) {
+        if (external_pinned_slab != nullptr) {
+            h_slab_ = external_pinned_slab;
+        } else {
+            h_slab_ = static_cast<uint16_t*>(
+                ::operator new(kAsyncHiddenSlabBytes, std::align_val_t{kCacheLineBytes}));
+            std::memset(h_slab_, 0, kAsyncHiddenSlabBytes);
+        }
+        meta_ = static_cast<AsyncSampleMeta*>(
+            ::operator new(sizeof(AsyncSampleMeta) * kCapacity, std::align_val_t{kCacheLineBytes}));
+        for (std::size_t i = 0u; i < kCapacity; ++i) {
+            meta_[i] = AsyncSampleMeta{};
+        }
+    }
+
+    AsyncFp16SampleRing64(const AsyncFp16SampleRing64&) = delete;
+    AsyncFp16SampleRing64& operator=(const AsyncFp16SampleRing64&) = delete;
+
+    ~AsyncFp16SampleRing64() noexcept {
+        if (owns_slab_ && h_slab_ != nullptr) {
+            ::operator delete(h_slab_, std::align_val_t{kCacheLineBytes});
+            h_slab_ = nullptr;
+        }
+        if (meta_ != nullptr) {
+            ::operator delete(meta_, std::align_val_t{kCacheLineBytes});
+            meta_ = nullptr;
+        }
+    }
+
+    static constexpr std::size_t hidden_slab_bytes() noexcept { return kAsyncHiddenSlabBytes; }
+    uint16_t* hidden_slab_base() noexcept { return h_slab_; }
+    const uint16_t* hidden_slab_base() const noexcept { return h_slab_; }
+
+    // Non-blocking producer Phase 1: reserve slot for async D2H DMA into pinned FP16 slab.
+    // Returns nullptr if ring is full (increments dropped_ without blocking decode).
+    uint16_t* reserve_dma_slot(std::size_t& out_slot_idx) noexcept {
+        const std::size_t h = head_.load(std::memory_order_relaxed);
+        if (h - tail_cache_ >= kCapacity) {
+            tail_cache_ = tail_.load(std::memory_order_acquire);
+            if (h - tail_cache_ >= kCapacity) {
+                dropped_.fetch_add(1ull, std::memory_order_relaxed);
+                return nullptr;
+            }
+        }
+        out_slot_idx = h & kMask;
+        return h_slab_ + out_slot_idx * kHiddenDim;
+    }
+
+    // Non-blocking producer Phase 2: fill metadata and publish slot after queueing async copy.
+    void commit_dma_slot(std::size_t slot_idx,
+                         int32_t target_local_id,
+                         int32_t draft_local_id,
+                         const int32_t* top16_ids,
+                         const float* top16_logits,
+                         std::size_t top16_count,
+                         bool was_accepted,
+                         float target_base_logit = 0.0f,
+                         float draft_base_logit = 0.0f,
+                         uint64_t step_seq = 0ull,
+                         uint16_t extra_flags = 0u) noexcept {
+        AsyncSampleMeta& m = meta_[slot_idx & kMask];
+        m.step_seq = step_seq;
+        m.target_local_id = target_local_id;
+        m.draft_local_id = draft_local_id;
+        m.target_base_logit = target_base_logit;
+        m.draft_base_logit = draft_base_logit;
+        m.was_accepted = was_accepted ? 1u : 0u;
+        uint16_t f = static_cast<uint16_t>(extra_flags | kSampleFlagFp16Hidden);
+        if (!was_accepted) f = static_cast<uint16_t>(f | kSampleFlagRejected);
+        m.flags = f;
+        const std::size_t k = (top16_ids != nullptr && top16_logits != nullptr)
+                                  ? std::min(top16_count, kAsyncTopK)
+                                  : 0u;
+        m.top16_count = static_cast<uint8_t>(k);
+        if (k > 0u) {
+            std::memcpy(m.top16_local_ids.data(), top16_ids, k * sizeof(int32_t));
+            std::memcpy(m.top16_target_logits.data(), top16_logits, k * sizeof(float));
+        }
+        const std::size_t h = head_.load(std::memory_order_relaxed);
+        head_.store(h + 1u, std::memory_order_release);
+        pushed_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+
+    // Convenience CPU/test producer from FP16 hidden vector.
+    bool try_push_fp16(const uint16_t* h_fp16,
+                       int32_t target_local_id,
+                       int32_t draft_local_id,
+                       const int32_t* top16_ids,
+                       const float* top16_logits,
+                       std::size_t top16_count,
+                       bool was_accepted,
+                       float target_base_logit = 0.0f,
+                       float draft_base_logit = 0.0f,
+                       uint64_t step_seq = 0ull,
+                       uint16_t extra_flags = 0u) noexcept {
+        if (h_fp16 == nullptr) return false;
+        std::size_t idx = 0u;
+        uint16_t* dst = reserve_dma_slot(idx);
+        if (dst == nullptr) return false;
+        std::memcpy(dst, h_fp16, kHiddenDim * sizeof(uint16_t));
+        commit_dma_slot(idx, target_local_id, draft_local_id, top16_ids, top16_logits,
+                        top16_count, was_accepted, target_base_logit, draft_base_logit,
+                        step_seq, extra_flags);
+        return true;
+    }
+
+    // Convenience CPU/test producer from FP32 hidden vector (auto-packs RNE FP16).
+    bool try_push_f32(const float* h_f32,
+                      int32_t target_local_id,
+                      int32_t draft_local_id,
+                      const int32_t* top16_ids,
+                      const float* top16_logits,
+                      std::size_t top16_count,
+                      bool was_accepted,
+                      float target_base_logit = 0.0f,
+                      float draft_base_logit = 0.0f,
+                      uint64_t step_seq = 0ull,
+                      uint16_t extra_flags = 0u,
+                      SimdBackend conv_backend = SimdBackend::Auto) noexcept {
+        if (h_f32 == nullptr) return false;
+        std::size_t idx = 0u;
+        uint16_t* dst = reserve_dma_slot(idx);
+        if (dst == nullptr) return false;
+        f32_to_f16_batch(h_f32, dst, kHiddenDim, conv_backend);
+        commit_dma_slot(idx, target_local_id, draft_local_id, top16_ids, top16_logits,
+                        top16_count, was_accepted, target_base_logit, draft_base_logit,
+                        step_seq, extra_flags);
+        return true;
+    }
+
+    // Consumer-only zero-copy peek. Must be paired with consume().
+    bool peek(const uint16_t*& out_h_fp16, const AsyncSampleMeta*& out_meta) noexcept {
+        const std::size_t t = tail_.load(std::memory_order_relaxed);
+        if (head_cache_ == t) {
+            head_cache_ = head_.load(std::memory_order_acquire);
+            if (head_cache_ == t) return false;
+        }
+        const std::size_t idx = t & kMask;
+        out_h_fp16 = h_slab_ + idx * kHiddenDim;
+        out_meta = &meta_[idx];
+        return true;
+    }
+
+    void consume() noexcept {
+        const std::size_t t = tail_.load(std::memory_order_relaxed);
+        tail_.store(t + 1u, std::memory_order_release);
+        consumed_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+
+    uint64_t pushed() const noexcept { return pushed_.load(std::memory_order_relaxed); }
+    uint64_t consumed() const noexcept { return consumed_.load(std::memory_order_relaxed); }
+    uint64_t dropped() const noexcept { return dropped_.load(std::memory_order_relaxed); }
+
+    std::size_t size_approx() const noexcept {
+        const std::size_t h = head_.load(std::memory_order_acquire);
+        const std::size_t t = tail_.load(std::memory_order_acquire);
+        return (h >= t) ? (h - t) : 0u;
+    }
+
+    // Helper: process one async sample on trainer (stabilizes guard on accepted tokens,
+    // runs sparse top-16 contrastive AdamW step on rejected tokens).
+    template <std::size_t Rank>
+    static StepResult process_sample(OnlineDraftLoRA<Rank>& trainer,
+                                     const uint16_t* h_fp16,
+                                     const AsyncSampleMeta& meta,
+                                     float* h_f32_scratch) noexcept {
+        StepResult res{};
+        if (h_fp16 == nullptr || h_f32_scratch == nullptr) {
+            res.skipped_invalid = true;
+            return res;
+        }
+        f16_to_f32_batch(h_fp16, h_f32_scratch, kHiddenDim, trainer.backend());
+        if (meta.was_accepted != 0u) {
+            trainer.observe_verification_outcome(
+                /*accepted=*/true,
+                meta.target_local_id,
+                meta.draft_local_id,
+                h_f32_scratch,
+                meta.target_base_logit,
+                meta.draft_base_logit);
+            return res;
+        }
+        trainer.observe_verification_outcome(
+            /*accepted=*/false,
+            meta.target_local_id,
+            meta.draft_local_id,
+            h_f32_scratch,
+            meta.target_base_logit,
+            meta.draft_base_logit);
+        return trainer.step_f32(
+            h_f32_scratch,
+            meta.target_local_id,
+            meta.draft_local_id,
+            meta.top16_count > 0u ? meta.top16_local_ids.data() : nullptr,
+            meta.top16_count > 0u ? meta.top16_target_logits.data() : nullptr,
+            static_cast<std::size_t>(meta.top16_count),
+            meta.target_base_logit,
+            meta.draft_base_logit,
+            meta.flags);
+    }
+
+private:
+    uint16_t* h_slab_ = nullptr;
+    AsyncSampleMeta* meta_ = nullptr;
+    bool owns_slab_ = false;
+
+    alignas(kCacheLineBytes) std::atomic<std::size_t> head_{0u};
+    std::size_t tail_cache_ = 0u;
+    std::atomic<uint64_t> pushed_{0ull};
+    std::atomic<uint64_t> dropped_{0ull};
+
+    alignas(kCacheLineBytes) std::atomic<std::size_t> tail_{0u};
+    std::size_t head_cache_ = 0u;
+    std::atomic<uint64_t> consumed_{0ull};
+};
+
+// 16-step batched FP16 snapshot payload for async H2D upload into v4_speed::launch_dh:
+//   A_pub : [8, 3072]   FP16 =  49,152 B ( 48 KiB)
+//   B_pub : [16384, 8]  FP16 = 262,144 B (256 KiB)
+//   Total :                    311,296 B (304 KiB)
+inline constexpr std::size_t kDhPubRank = 8u;
+inline constexpr std::size_t kDhPubAElems = kDhPubRank * kHiddenDim;
+inline constexpr std::size_t kDhPubBElems = kDraftVocab * kDhPubRank;
+inline constexpr std::size_t kDhPubABytes = kDhPubAElems * sizeof(uint16_t);
+inline constexpr std::size_t kDhPubBBytes = kDhPubBElems * sizeof(uint16_t);
+inline constexpr std::size_t kDhPubTotalBytes = kDhPubABytes + kDhPubBBytes;
+inline constexpr uint64_t kDefaultFp16PublishCadence = 16ull;
+
+static_assert(kDhPubABytes == 49152u, "A_pub [8, 3072] FP16 must be 48 KiB");
+static_assert(kDhPubBBytes == 262144u, "B_pub [16384, 8] FP16 must be 256 KiB");
+static_assert(kDhPubTotalBytes == 311296u, "A_pub + B_pub FP16 must be exactly 304 KiB");
+
+struct alignas(kCacheLineBytes) Fp16DhSnapshot304K {
+    static constexpr std::size_t kABytes = kDhPubABytes;
+    static constexpr std::size_t kBBytes = kDhPubBBytes;
+    static constexpr std::size_t kTotalBytes = kDhPubTotalBytes;
+
+    alignas(kCacheLineBytes) std::array<uint16_t, kDhPubAElems> a_fp16{};
+    alignas(kCacheLineBytes) std::array<uint16_t, kDhPubBElems> b_fp16{};
+    float scale = 1.0f;
+    uint64_t generation = 0ull;
+    uint64_t step = 0ull;
+};
+
+class Fp16SnapshotPublisher {
+public:
+    Fp16SnapshotPublisher()
+        : bufs_{static_cast<Fp16DhSnapshot304K*>(
+                    ::operator new(sizeof(Fp16DhSnapshot304K), std::align_val_t{kCacheLineBytes})),
+                static_cast<Fp16DhSnapshot304K*>(
+                    ::operator new(sizeof(Fp16DhSnapshot304K), std::align_val_t{kCacheLineBytes}))} {
+        bufs_[0]->a_fp16.fill(0u);
+        bufs_[0]->b_fp16.fill(0u);
+        bufs_[0]->scale = 1.0f;
+        bufs_[0]->generation = 0ull;
+        bufs_[0]->step = 0ull;
+        bufs_[1]->a_fp16.fill(0u);
+        bufs_[1]->b_fp16.fill(0u);
+        bufs_[1]->scale = 1.0f;
+        bufs_[1]->generation = 0ull;
+        bufs_[1]->step = 0ull;
+    }
+
+    Fp16SnapshotPublisher(const Fp16SnapshotPublisher&) = delete;
+    Fp16SnapshotPublisher& operator=(const Fp16SnapshotPublisher&) = delete;
+
+    ~Fp16SnapshotPublisher() noexcept {
+        for (auto*& p : bufs_) {
+            if (p != nullptr) {
+                ::operator delete(p, std::align_val_t{kCacheLineBytes});
+                p = nullptr;
+            }
+        }
+    }
+
+    static constexpr std::size_t payload_bytes() noexcept { return kDhPubTotalBytes; }
+
+    uint64_t publish_now(const OnlineDraftLoRA<kDhPubRank>& trainer) noexcept {
+        if (trainer.hidden_dim() != kHiddenDim || trainer.draft_vocab() != kDraftVocab) {
+            return pub_gen_.load(std::memory_order_acquire);
+        }
+        const uint32_t next = 1u - active_slot_.load(std::memory_order_relaxed);
+        const uint64_t odd_seq = slot_seq_[next].load(std::memory_order_relaxed) + 1ull;
+        slot_seq_[next].store(odd_seq, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_acq_rel);
+
+        Fp16DhSnapshot304K& dst = *bufs_[next];
+        f32_to_f16_batch(trainer.a_data(), dst.a_fp16.data(), kDhPubAElems, trainer.backend());
+        f32_to_f16_batch(trainer.b_data(), dst.b_fp16.data(), kDhPubBElems, trainer.backend());
+        dst.scale = trainer.lora_scale();
+        const uint64_t gen = pub_gen_.load(std::memory_order_relaxed) + 1ull;
+        dst.generation = gen;
+        dst.step = trainer.step_count();
+
+        slot_seq_[next].store(odd_seq + 1ull, std::memory_order_release);
+        active_slot_.store(next, std::memory_order_release);
+        pub_gen_.store(gen, std::memory_order_release);
+        last_published_step_ = dst.step;
+        return gen;
+    }
+
+    // Publishes iff at least `cadence` (default 16) trainer steps elapsed since last publish.
+    bool maybe_publish(const OnlineDraftLoRA<kDhPubRank>& trainer,
+                       uint64_t cadence = kDefaultFp16PublishCadence) noexcept {
+        if (cadence == 0ull) return false;
+        const uint64_t st = trainer.step_count();
+        if (st < last_published_step_ + cadence) return false;
+        (void)publish_now(trainer);
+        return true;
+    }
+
+    uint64_t published_generation() const noexcept {
+        return pub_gen_.load(std::memory_order_acquire);
+    }
+
+    // Wait-free tear-free copy into host/pinned staging buffers for async H2D upload.
+    bool copy_latest_for_h2d(uint16_t* dst_a_fp16,
+                             uint16_t* dst_b_fp16,
+                             float* out_scale = nullptr,
+                             uint64_t* out_gen = nullptr,
+                             uint64_t* out_step = nullptr) const noexcept {
+        if (dst_a_fp16 == nullptr || dst_b_fp16 == nullptr) return false;
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const uint32_t slot = active_slot_.load(std::memory_order_acquire);
+            const uint64_t seq = slot_seq_[slot].load(std::memory_order_acquire);
+            if ((seq & 1ull) != 0ull) {
+                detail::cpu_pause();
+                continue;
+            }
+            const Fp16DhSnapshot304K& src = *bufs_[slot];
+            std::memcpy(dst_a_fp16, src.a_fp16.data(), kDhPubABytes);
+            std::memcpy(dst_b_fp16, src.b_fp16.data(), kDhPubBBytes);
+            const float sc = src.scale;
+            const uint64_t gen = src.generation;
+            const uint64_t st = src.step;
+            std::atomic_thread_fence(std::memory_order_acq_rel);
+            if (slot_seq_[slot].load(std::memory_order_acquire) == seq) {
+                if (out_scale != nullptr) *out_scale = sc;
+                if (out_gen != nullptr) *out_gen = gen;
+                if (out_step != nullptr) *out_step = st;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    Fp16DhSnapshot304K* bufs_[2]{nullptr, nullptr};
+    alignas(kCacheLineBytes) std::atomic<uint32_t> active_slot_{0u};
+    std::atomic<uint64_t> pub_gen_{0ull};
+    std::array<std::atomic<uint64_t>, 2> slot_seq_{{0ull, 0ull}};
+    uint64_t last_published_step_ = 0ull;
 };
 
 }  // namespace hf::nemochonk::online_ttt

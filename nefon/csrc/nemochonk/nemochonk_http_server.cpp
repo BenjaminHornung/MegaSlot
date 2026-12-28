@@ -1040,36 +1040,58 @@ NemoChonkEngine::BatchMtpVerifyResult engine_forward_batch_verify(
     }
 }
 
-// Wave-64 P0 #2: map normalized reasoning_effort (+ persistent_mode) to locked Modell
-// PreBlock2Gate effort scalar [0..1] and calibrated auto tau (when NEFON_V4_PRE_BLOCK2_TAU is unset).
-static void resolve_v4_effort_scalar_and_tau(
+// Wave-64/65: map normalized reasoning_effort (+ persistent_mode) via v4_nested::parse_v4_effort_tier
+// to V4EffortTier, locked PreBlock2Gate effort scalar [0..1], and calibrated auto tau
+// (when NEFON_V4_PRE_BLOCK2_TAU is unset).
+static hf::nemochonk::v4_nested::V4EffortTier resolve_v4_effort_scalar_and_tau(
     const std::string& effort, bool persistent_mode,
     float& out_effort_scalar, float& out_auto_tau) noexcept
 {
-    if (persistent_mode || effort == "persistent" || effort == "max") {
-        out_effort_scalar = 1.0f;
-        out_auto_tau      = 0.095f;
-    } else if (effort == "high") {
-        out_effort_scalar = 0.75f;
-        out_auto_tau      = 0.375f;
-    } else if (effort == "low") {
-        out_effort_scalar = 0.25f;
-        out_auto_tau      = 0.65f;
-    } else if (effort == "none") {
-        out_effort_scalar = 0.0f;
-        out_auto_tau      = 1.0f;
-    } else {
-        out_effort_scalar = 0.50f;
-        out_auto_tau      = 0.635f;
+    using hf::nemochonk::v4_nested::V4EffortTier;
+    V4EffortTier tier = V4EffortTier::Medium;
+    if (persistent_mode) {
+        tier = V4EffortTier::Persistent;
+    } else if (!hf::nemochonk::v4_nested::parse_v4_effort_tier(effort, tier)) {
+        tier = V4EffortTier::Medium;
+    } else if (effort.empty()) {
+        tier = V4EffortTier::Medium;
     }
+    switch (tier) {
+        case V4EffortTier::Persistent:
+        case V4EffortTier::Max:
+            out_effort_scalar = 1.0f;
+            out_auto_tau      = 0.095f;
+            break;
+        case V4EffortTier::High:
+            out_effort_scalar = 0.75f;
+            out_auto_tau      = 0.375f;
+            break;
+        case V4EffortTier::Low:
+            out_effort_scalar = 0.25f;
+            out_auto_tau      = 0.65f;
+            break;
+        case V4EffortTier::None:
+            out_effort_scalar = 0.0f;
+            out_auto_tau      = 1.0f;
+            break;
+        case V4EffortTier::Medium:
+        default:
+            out_effort_scalar = 0.50f;
+            out_auto_tau      = 0.635f;
+            break;
+    }
+    return tier;
 }
 
 struct GreedyBanGuard {
     NemoChonkEngine& eng;
     GreedyBanGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2,
-                   float effort_scalar = 0.50f, float auto_tau = 0.635f) : eng(e) {
+                   float effort_scalar = 0.50f, float auto_tau = 0.635f,
+                   hf::nemochonk::v4_nested::V4EffortTier tier = hf::nemochonk::v4_nested::V4EffortTier::Medium)
+        : eng(e) {
         eng.set_greedy_banned_token(tok);
         eng.set_greedy_banned_token2(tok2);
+        eng.set_v4_request_effort_tier(tier);
         eng.set_v4_skip_request(tok2 >= 0);
         eng.set_v4_request_effort(effort_scalar, auto_tau);
     }
@@ -1077,6 +1099,7 @@ struct GreedyBanGuard {
         eng.set_greedy_banned_token(-1);
         eng.set_greedy_banned_token2(-1);
         eng.set_v4_skip_request(false);
+        eng.set_v4_request_effort_tier(hf::nemochonk::v4_nested::V4EffortTier::Medium);
         eng.set_v4_request_effort(0.50f, 0.635f);
     }
     GreedyBanGuard(const GreedyBanGuard&) = delete;
@@ -4013,12 +4036,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     // Hard 0-think-token guard: [THINK] can never be sampled when "none" was requested.
     const int32_t banned_tok2 = resolve_think_open_ban(params.reasoning_effort, tok_.think_open_id(), V);
     float v4_eff_scalar = 0.50f, v4_auto_tau = 0.675f;
-    resolve_v4_effort_scalar_and_tau(params.reasoning_effort, params.persistent_mode, v4_eff_scalar, v4_auto_tau);
+    const auto v4_eff_tier = resolve_v4_effort_scalar_and_tau(
+        params.reasoning_effort, params.persistent_mode, v4_eff_scalar, v4_auto_tau);
     struct BannedTokGuard {
         NemoChonkEngine& eng;
-        BannedTokGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2, float eff_s, float tau) : eng(e) {
+        BannedTokGuard(NemoChonkEngine& e, int32_t tok, int32_t tok2, float eff_s, float tau,
+                       hf::nemochonk::v4_nested::V4EffortTier tier) : eng(e) {
             eng.set_greedy_banned_token(tok);
             eng.set_greedy_banned_token2(tok2);
+            eng.set_v4_request_effort_tier(tier);
             eng.set_v4_skip_request(tok2 >= 0);
             eng.set_v4_request_effort(eff_s, tau);
         }
@@ -4026,11 +4052,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             eng.set_greedy_banned_token(-1);
             eng.set_greedy_banned_token2(-1);
             eng.set_v4_skip_request(false);
+            eng.set_v4_request_effort_tier(hf::nemochonk::v4_nested::V4EffortTier::Medium);
             eng.set_v4_request_effort(0.50f, 0.675f);
         }
         BannedTokGuard(const BannedTokGuard&) = delete;
         BannedTokGuard& operator=(const BannedTokGuard&) = delete;
-    } banned_guard(engine_, banned_tok, banned_tok2, v4_eff_scalar, v4_auto_tau);
+    } banned_guard(engine_, banned_tok, banned_tok2, v4_eff_scalar, v4_auto_tau, v4_eff_tier);
 
     // Reasoning-Aware Constrained Decoding (0.00 ms overhead when response_format is inactive).
     ReasoningAwareGrammar rag;
@@ -4836,18 +4863,22 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     const int eff_mtp_k = (eng_vcap_cfg > 0)
         ? std::min(std::max(mtp_draft_k_, adaedl_max_k), eng_vcap_cfg)
         : std::max(mtp_draft_k_, adaedl_max_k);
-    const bool adaptive_mtp_k_enabled = adaptive_mtp::parse_adaptive_mtp_k_env();
-    adaptive_mtp::AdaptiveMtpKController adaptive_mtp_ctrl;
-    if (adaptive_mtp_k_enabled) {
-        const int adaptive_k_cap = std::min({eff_mtp_k, eff_verify_k, max_new});
-        adaptive_mtp_ctrl.reset(std::max(0, adaptive_k_cap));
-    }
-    const bool can_gaad = (rt_turbo >= 1) && gaad.enabled();
     const bool use_evict_planner = rc ? rc->evict : []() {
         const char* s = hf::env::get("NEFON_NEMOCHONK_EVICT_PLANNER");
         if (!s || !s[0]) return true;
         return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
     }();
+    const bool adaptive_mtp_k_enabled = adaptive_mtp::parse_adaptive_mtp_k_env();
+    // Avoid stacking AdaptiveMtpKController's hardcoded Core-v6 k=0/k=1 cap on top of
+    // CostBasedDraftPlanner: capping Mtp at k=1 makes u(Mtp,1) < u0 < u(Mtp,3), tricking
+    // the planner into k=0 and freezing AdaptiveMtpKController (ran_mtp_this_step == false).
+    const bool adaptive_mtp_k_active = adaptive_mtp_k_enabled && !use_evict_planner;
+    adaptive_mtp::AdaptiveMtpKController adaptive_mtp_ctrl;
+    if (adaptive_mtp_k_active) {
+        const int adaptive_k_cap = std::min({eff_mtp_k, eff_verify_k, max_new});
+        adaptive_mtp_ctrl.reset(std::max(0, adaptive_k_cap));
+    }
+    const bool can_gaad = (rt_turbo >= 1) && gaad.enabled();
     // P2-4: Reuse server-level planner so learned hardware costs persist across requests.
     evict_planner_.reset_session();
     auto& evict_planner = evict_planner_;
@@ -5033,6 +5064,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         const bool step_ch_dsg = ch_dsg_enabled && !think_budget.in_think &&
             ch_dsg_eng.tracker().active_grounding_kind() != hf::nemochonk::ch_dsg::FieldGroundingKind::None;
         const bool step_grammar = rag.should_mask() || step_ch_dsg;
+        // Packet #18 (3D): inside the constrained body a drafted path is verified with one legal-token mask per row.
+        const bool step_spec_grammar = step_grammar && !step_ch_dsg && spec_grammar_enabled() && rag.can_speculate() &&
+            !params.return_logprobs && !deepconf_active;
         const bool step_nowait = nowait.active_now(think_budget.in_think, think_budget.used, think_budget.limit);
         const bool step_greedy_fast = base_greedy_fast_path && !step_nowait && !step_grammar;
 
@@ -5062,7 +5096,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
 
         bool ran_mtp_this_step = false;
-        const int step_mtp_k_cap = adaptive_mtp_k_enabled
+        const int step_mtp_k_cap = adaptive_mtp_k_active
             ? std::min({eff_mtp_k, eff_verify_k, adaptive_mtp_ctrl.current_k()})
             : eff_mtp_k;
         using EngT = std::decay_t<decltype(engine_)>;
@@ -5086,7 +5120,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
              (step_greedy_fast ||
               (!step_grammar && !step_nowait && !has_penalties && params.logit_bias.empty() &&
                engine_verify_draft_sampled_supports_logits<EngT>())));
-        if (!force_tool.active() && !step_grammar && !clm_residual_here &&
+        if (!force_tool.active() && (!step_grammar || step_spec_grammar) && !clm_residual_here &&
             spec_logprobs_ok &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
             int32_t draft_buf[kMaxSpecDraft] = {};
@@ -5225,7 +5259,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     // P2-7: Bucket CLM by matched suffix length (Clm4/6/8/12).
                     cands[n_cands++] = {clm_src, clm_dk};
                 }
-                if (can_mtp && (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
+                if (can_mtp && (!adaptive_mtp_k_active || step_mtp_k_cap >= 1)) {
                     cands[n_cands++] = {DraftSource::Mtp, std::min(max_dk, step_mtp_k_cap)};
                 }
                 if (gaad_dk >= 1) {
@@ -5251,7 +5285,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         const auto sp_plan = hf::nemochonk::agspec::plan_mtp_splice_fill(
                             static_cast<size_t>(dk), static_cast<size_t>(splice_cap));
                         if (sp_plan.needs_mtp_fill && can_mtp &&
-                            (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
+                            (!adaptive_mtp_k_active || step_mtp_k_cap >= 1)) {
                             int32_t mtp_pad_buf[kMaxSpecDraft] = {};
                             const int mtp_req = std::min({static_cast<int>(sp_plan.target_k), max_dk, step_mtp_k_cap});
                             const int mtp_n = (mtp_req > dk)
@@ -5327,17 +5361,22 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     const bool mtp_hit_barrier = (dk < pre_ext_dk);
                     mtp_pre_ext_dk = dk;
                     if (dk == 0) {
-                        // Record abstain cost + failed pos-0 survival so planner adapts quickly on cold prose.
-                        evict_planner.record_draft_only(DraftSource::Mtp, 0, static_cast<float>(chosen_draft_ms), chosen_is_probe);
+                        if (!mtp_hit_barrier) {
+                            // Record abstain cost + failed pos-0 survival so planner adapts quickly on cold prose.
+                            evict_planner.record_draft_only(DraftSource::Mtp, 0, static_cast<float>(chosen_draft_ms), chosen_is_probe);
+                        } else {
+                            // Phase-barrier trim at pos 0 ([/THINK], [EOS], [ARGS]) is a valid stop, not an abstain.
+                            evict_planner.record_barrier_draft_ms(static_cast<float>(chosen_draft_ms));
+                        }
                     } else if (!dec.is_probe && !mtp_hit_barrier && suffix_hybrid &&
-                               dk < (adaptive_mtp_k_enabled ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k)) &&
+                               dk < (adaptive_mtp_k_active ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k)) &&
                                n_hist >= 4) {
                         int64_t vtail[12];
                         int vn = 0;
                         const int keep_h = std::min(6, n_hist);
                         for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
                         for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
-                        const int hybrid_cap = adaptive_mtp_k_enabled ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k);
+                        const int hybrid_cap = adaptive_mtp_k_active ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k);
                         const int extra_cap = hybrid_cap - dk;
                         int ext_mlen = 0;
                         const int extra_k = suffix_idx.query_tail(
@@ -5418,7 +5457,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             const auto sp_plan = hf::nemochonk::agspec::plan_mtp_splice_fill(
                                 static_cast<size_t>(dk), static_cast<size_t>(splice_cap));
                             if (sp_plan.needs_mtp_fill && can_mtp &&
-                                (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
+                                (!adaptive_mtp_k_active || step_mtp_k_cap >= 1)) {
                                 int32_t mtp_pad_buf[kMaxSpecDraft] = {};
                                 const int mtp_req = std::min({static_cast<int>(sp_plan.target_k), max_dk, step_mtp_k_cap});
                                 const int mtp_n = (mtp_req > dk)
@@ -5441,7 +5480,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         }
                     }
                 }
-                if (dk == 0 && can_mtp && (!adaptive_mtp_k_enabled || step_mtp_k_cap >= 1)) {
+                if (dk == 0 && can_mtp && (!adaptive_mtp_k_active || step_mtp_k_cap >= 1)) {
                     ran_mtp_this_step = true;
                     dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, step_mtp_k_cap), draft_buf);
                     if (early_exit.check_mtp_draft(
@@ -5477,14 +5516,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     dk = trim_draft_barrier(draft_buf, dk);
                     const bool mtp_hit_barrier = (dk < pre_ext_dk);
                     if (!mtp_hit_barrier && suffix_hybrid && dk >= 1 &&
-                        dk < (adaptive_mtp_k_enabled ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k)) &&
+                        dk < (adaptive_mtp_k_active ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k)) &&
                         n_hist >= 4) {
                         int64_t vtail[12];
                         int vn = 0;
                         const int keep_h = std::min(6, n_hist);
                         for (int i = n_hist - keep_h; i < n_hist; ++i) vtail[vn++] = history[static_cast<size_t>(i)];
                         for (int i = 0; i < dk && vn < 12; ++i) vtail[vn++] = static_cast<int64_t>(draft_buf[i]);
-                        const int hybrid_cap = adaptive_mtp_k_enabled ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k);
+                        const int hybrid_cap = adaptive_mtp_k_active ? std::min({max_dk, eff_verify_k, step_mtp_k_cap}) : std::min(max_dk, eff_verify_k);
                         const int extra_cap = hybrid_cap - dk;
                         const int extra_k = suffix_idx.query_tail(
                             history, vtail, vn, n_hist - 1, extra_cap, draft_buf + dk, /*min_ng=*/4);
@@ -5505,6 +5544,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
             // Final phase-barrier guard covering every draft source (MTP, suffix, hybrid, n-gram, GAAD).
             dk = trim_draft_barrier(draft_buf, dk);
+            if (step_spec_grammar) {
+                // Rows behind an illegal draft can never be accepted. dk == 0 falls through to the M=1 grammar step.
+                dk = engine_.can_verify_masked(dk) ? rag.legal_draft_prefix(draft_buf, dk) : 0;
+            }
 
             if (dk >= 1) {
                 VerifyOut vr{};
@@ -5526,6 +5569,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 } else {
                     int64_t draft64[kMaxSpecDraft] = {};
                     for (int i = 0; i < dk; ++i) draft64[i] = static_cast<int64_t>(draft_buf[i]);
+                    if (step_spec_grammar) {
+                        const int mask_bits = std::max(V, rag.grammar()->vocab().vocab_size);
+                        engine_.set_next_verify_row_masks(
+                            (mask_bits + 31) / 32,
+                            [&rag, &draft_buf](uint32_t* masks, int stride_words, int K) {
+                                rag.fill_row_masks(draft_buf, K, masks, stride_words);
+                            });
+                    }
                     const NemoChonkVerifyResult svr = engine_verify_draft_sampled(
                         engine_, next_tok, draft64, dk,
                         make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit),
@@ -5585,7 +5636,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (ran_mtp_this_step) {
                     const int obs_dk = (used_hybrid_ext && mtp_pre_ext_dk > 0) ? mtp_pre_ext_dk : dk;
                     const int obs_acc = std::min(vr.n_accepted, obs_dk);
-                    if (adaptive_mtp_k_enabled) {
+                    if (adaptive_mtp_k_active) {
                         (void)adaptive_mtp_ctrl.observe_verify_step(obs_dk, obs_acc);
                     }
                     for (int i = 0; i < obs_acc; ++i) {
@@ -5814,7 +5865,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
 
         // Standard M=1 step (zero-D2H greedy argmax fast-path, GPU sampler, OR grammar-masked host sample)
-        if (adaptive_mtp_k_enabled && can_mtp && adaptive_mtp_ctrl.current_k() == 0) {
+        if (adaptive_mtp_k_active && can_mtp && adaptive_mtp_ctrl.current_k() == 0) {
             (void)adaptive_mtp_ctrl.observe_verify_step(0, 0);
         }
         ++req_m1_steps;
@@ -6776,8 +6827,9 @@ void NemoChonkHttpServer::run_cohort_batch(
                     : -1;
             const int32_t banned_tok2 = resolve_think_open_ban(lp.reasoning_effort, tok_.think_open_id(), V);
             float lp_eff_s = 0.50f, lp_auto_tau = 0.675f;
-            resolve_v4_effort_scalar_and_tau(lp.reasoning_effort, lp.persistent_mode, lp_eff_s, lp_auto_tau);
-            GreedyBanGuard ban_guard(engine_, banned_tok, banned_tok2, lp_eff_s, lp_auto_tau);
+            const auto lp_eff_tier = resolve_v4_effort_scalar_and_tau(
+                lp.reasoning_effort, lp.persistent_mode, lp_eff_s, lp_auto_tau);
+            GreedyBanGuard ban_guard(engine_, banned_tok, banned_tok2, lp_eff_s, lp_auto_tau, lp_eff_tier);
 
             const int ctx_cap = effective_max_ctx();
             const int suffix_cap = engine_batch_suffix_cap(engine_);

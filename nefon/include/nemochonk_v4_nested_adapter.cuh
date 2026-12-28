@@ -49,9 +49,14 @@ inline constexpr int kCondRawDim   = 5;
 inline constexpr int kCondMidDim   = 32;
 inline constexpr int kMicroRank    = 8;
 inline constexpr int kMicroHid     = 16;
+inline constexpr int kMacroRank    = 16;
+inline constexpr int kMacroHid     = 32;
 inline constexpr int kNumL3Pairs   = 8;
+inline constexpr int kMaxSupportedKMicro = 3;
+inline constexpr int kMaxSupportedKMacro = 4;
 inline constexpr int kBankMicroParamCount = 1156619;
 inline constexpr int kBankMicroTensorCount = 23;
+inline constexpr int kBankMacroTensorCount = 22;
 inline constexpr float kRmsEps     = 1e-6f;
 inline constexpr float kBetaAnchor = 0.25f;
 inline constexpr float kAlphaStep  = 0.50f;
@@ -125,6 +130,260 @@ inline std::string compute_cache_class_id(
     return out;
 }
 
+// ============================================================================
+// Wave-65 Track 3: V4 Effort-Loop Policy & 2-Stage Causal Cascade
+// (Opus Packet #18 aligned: 3x1 default for high/max/persistent, opt-in macro)
+// ============================================================================
+
+enum class V4EffortTier : uint8_t {
+    None       = 0,
+    Low        = 1,
+    Medium     = 2,
+    High       = 3,
+    Max        = 4,
+    Persistent = 5,
+};
+
+inline bool parse_v4_effort_tier(std::string_view s, V4EffortTier& out) noexcept {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    std::string low;
+    low.reserve(s.size());
+    for (char c : s) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (low.empty() || low == "none" || low == "off" || low == "0") {
+        out = V4EffortTier::None;
+        return true;
+    }
+    if (low == "low" || low == "1") { out = V4EffortTier::Low; return true; }
+    if (low == "medium" || low == "med" || low == "2") { out = V4EffortTier::Medium; return true; }
+    if (low == "high" || low == "3") { out = V4EffortTier::High; return true; }
+    if (low == "max" || low == "4") { out = V4EffortTier::Max; return true; }
+    if (low == "persistent" || low == "5") { out = V4EffortTier::Persistent; return true; }
+    return false;
+}
+
+inline const char* v4_effort_tier_name(V4EffortTier t) noexcept {
+    switch (t) {
+        case V4EffortTier::None:       return "none";
+        case V4EffortTier::Low:        return "low";
+        case V4EffortTier::Medium:     return "medium";
+        case V4EffortTier::High:       return "high";
+        case V4EffortTier::Max:        return "max";
+        case V4EffortTier::Persistent: return "persistent";
+    }
+    return "unknown";
+}
+
+struct V4EffortPolicyOptions {
+    bool none_adaptive = false;             // opt-in NEFON_V4_NONE_ADAPTIVE=1
+    bool allow_macro = false;               // opt-in once Modal proves 3x1 vs 3x4
+    int macro_override = 0;                 // 0=tier default; 2..4 when allow_macro=true
+    float depth_contrastive_gamma = 0.0f;   // default 0.0 (disabled); e.g. 0.3f opt-in
+    float depth_contrastive_alpha = 0.10f;  // companion scaling knob
+};
+
+struct V4EffortLoopPolicy {
+    V4EffortTier tier = V4EffortTier::None;
+    int k_micro = 1;                        // 1..3
+    int k_macro = 1;                        // 1..4
+    int max_macro_cap = 1;                  // 1 unless allow_macro=true
+    float pre_block2_tau = 0.0f;            // Stage-1 gate threshold (0 = always run)
+    float adaptive_micro_tau = 0.0f;        // micro_skip_tau (0 = no micro skip)
+    float adaptive_macro_tau = 0.0f;        // Stage-1.5 halt_head threshold (0 = off)
+    float effort_scalar = 0.0f;             // M-invariant scalars[3] feature in [0, 1]
+    bool selective_gate = false;            // Stage-1 gate selectively runs V4 per row
+    bool use_lc_dmoe = false;               // accelerate micro passes via LC-DMoE
+    bool allow_sparse_idx_reuse = false;    // reuse DSA top-k indices on macro r=2..4
+    float depth_contrastive_gamma = 0.0f;
+    float depth_contrastive_alpha = 0.10f;
+};
+
+struct V4CascadeDecision {
+    int target_k_micro = 1;                 // 1..3
+    int target_k_macro = 1;                 // 1..4
+    bool run_m2 = false;
+    bool run_m3 = false;
+    bool run_macro_r2 = false;
+    bool run_macro_r34 = false;
+    bool reuse_sparse_idx = false;
+    bool early_exit_halt = false;
+    bool fail_open_nonfinite = false;
+    float depth_contrastive_gamma = 0.0f;
+};
+
+// Opus #18 cut_gate_depends_on_cut invariant: scalars[0..2] MUST stay 0.0f so the
+// gate decision never depends on batch cut / sibling rows; only scalars[3] carries effort.
+NEFON_V4_HD inline void fill_m_invariant_gate_scalars(float effort_scalar, float out[4]) noexcept {
+    if (!out) return;
+    out[0] = 0.0f;
+    out[1] = 0.0f;
+    out[2] = 0.0f;
+    const bool finite_s =
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        isfinite(effort_scalar);
+#else
+        std::isfinite(effort_scalar);
+#endif
+    const float s = finite_s ? effort_scalar : 0.50f;
+    out[3] = (s < 0.0f) ? 0.0f : ((s > 1.0f) ? 1.0f : s);
+}
+
+constexpr V4EffortLoopPolicy resolve_v4_effort_policy(
+    V4EffortTier tier,
+    const V4EffortPolicyOptions& opts = {}) noexcept
+{
+    V4EffortLoopPolicy p{};
+    p.tier = tier;
+    p.depth_contrastive_alpha = opts.depth_contrastive_alpha;
+    const int req_macro = (opts.macro_override >= 2 && opts.macro_override <= kMaxSupportedKMacro)
+                              ? opts.macro_override
+                              : 0;
+    const float gamma = (opts.depth_contrastive_gamma > 0.0f) ? opts.depth_contrastive_gamma : 0.0f;
+
+    switch (tier) {
+        case V4EffortTier::None:
+            if (opts.none_adaptive) {
+                p.k_micro = 2;
+                p.k_macro = 1;
+                p.max_macro_cap = 1;
+                p.pre_block2_tau = 0.72f;
+                p.effort_scalar = 0.15f;
+                p.selective_gate = true;
+                p.use_lc_dmoe = true;
+            } else {
+                p.k_micro = 1;
+                p.k_macro = 1;
+                p.max_macro_cap = 1;
+                p.effort_scalar = 0.00f;
+            }
+            break;
+        case V4EffortTier::Low:
+            p.k_micro = 2;
+            p.k_macro = 1;
+            p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 2) : 1;
+            p.pre_block2_tau = 0.62f;
+            p.adaptive_macro_tau = opts.allow_macro ? 0.35f : 0.0f;
+            p.effort_scalar = 0.25f;
+            p.selective_gate = true;
+            p.use_lc_dmoe = true;
+            p.allow_sparse_idx_reuse = opts.allow_macro;
+            break;
+        case V4EffortTier::Medium:
+            p.k_micro = 2;
+            p.k_macro = 1;
+            p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 4) : 1;
+            p.pre_block2_tau = 0.35f;
+            p.adaptive_macro_tau = opts.allow_macro ? 0.42f : 0.0f;
+            p.effort_scalar = 0.50f;
+            p.selective_gate = true;
+            p.use_lc_dmoe = true;
+            p.allow_sparse_idx_reuse = opts.allow_macro;
+            break;
+        case V4EffortTier::High:
+            // Opus #18: 3x1 default (k_micro=3, k_macro=1); opt-in allow_macro enables 3x2.
+            p.k_micro = 3;
+            p.k_macro = opts.allow_macro ? (req_macro ? req_macro : 2) : 1;
+            p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 2) : 1;
+            p.adaptive_macro_tau = opts.allow_macro ? 0.50f : 0.0f;
+            p.effort_scalar = 0.75f;
+            p.use_lc_dmoe = true;
+            p.allow_sparse_idx_reuse = opts.allow_macro;
+            p.depth_contrastive_gamma = opts.allow_macro ? gamma : 0.0f;
+            break;
+        case V4EffortTier::Max:
+        case V4EffortTier::Persistent:
+            // Opus #18: 3x1 default; opt-in allow_macro enables 3x4 + Sparse-Index-Reuse + DC gamma.
+            p.k_micro = 3;
+            p.k_macro = opts.allow_macro ? (req_macro ? req_macro : 4) : 1;
+            p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 4) : 1;
+            p.adaptive_macro_tau = opts.allow_macro ? 0.55f : 0.0f;
+            p.effort_scalar = 1.00f;
+            p.use_lc_dmoe = true;
+            p.allow_sparse_idx_reuse = opts.allow_macro;
+            p.depth_contrastive_gamma = opts.allow_macro ? gamma : 0.0f;
+            break;
+    }
+    return p;
+}
+
+// Strictly prefix-causal per-row cascade decision (zero allocations, independent of batch size M).
+// stage1_gate_prob: PreBlock2Gate probability (larger => harder token => loop).
+// stage15_halt_prob: PostHocHaltHead probability (larger => easier/done => halt early).
+NEFON_V4_HD constexpr bool halt_at(float probability, float tau) noexcept;
+NEFON_V4_HD inline V4CascadeDecision evaluate_v4_cascade(
+    const V4EffortLoopPolicy& policy,
+    float stage1_gate_prob,
+    float stage15_halt_prob,
+    bool allow_macro = false) noexcept
+{
+    V4CascadeDecision d{};
+    const int cap_micro = (policy.k_micro < 1) ? 1
+                        : (policy.k_micro > kMaxSupportedKMicro ? kMaxSupportedKMicro : policy.k_micro);
+    if (cap_micro <= 1 && (!allow_macro || policy.max_macro_cap <= 1)) {
+        return d;
+    }
+    const bool s1_finite =
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        isfinite(stage1_gate_prob);
+#else
+        std::isfinite(stage1_gate_prob);
+#endif
+    const bool s15_finite =
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        isfinite(stage15_halt_prob);
+#else
+        std::isfinite(stage15_halt_prob);
+#endif
+    if (!s1_finite || !s15_finite) {
+        d.fail_open_nonfinite = true;
+    }
+    // Stage-1 selective gate: skip V4 entirely (1x1) on easy rows. Fail-open on NaN.
+    if (policy.selective_gate && policy.pre_block2_tau > 0.0f && s1_finite &&
+        stage1_gate_prob < policy.pre_block2_tau) {
+        return d;
+    }
+
+    d.target_k_micro = cap_micro;
+    d.run_m2 = (cap_micro >= 2);
+    d.run_m3 = (cap_micro >= 3);
+
+    // Stage-1.5 halt early exit before m=3 / macro passes (only when halt head is enabled and finite).
+    const bool halt_now = (policy.adaptive_macro_tau > 0.0f) && s15_finite &&
+                          halt_at(stage15_halt_prob, policy.adaptive_macro_tau);
+
+    const int eff_macro_cap = allow_macro
+                                  ? ((policy.max_macro_cap > kMaxSupportedKMacro)
+                                         ? kMaxSupportedKMacro
+                                         : (policy.max_macro_cap < 1 ? 1 : policy.max_macro_cap))
+                                  : 1;
+    if (halt_now) {
+        d.early_exit_halt = true;
+        // Halt keeps micro at max 2 (skip expensive m=3 / macro passes).
+        if (d.run_m3) {
+            d.run_m3 = false;
+            d.target_k_micro = 2;
+        }
+        d.target_k_macro = 1;
+        return d;
+    }
+
+    if (allow_macro && eff_macro_cap >= 2) {
+        const int target_mac = (policy.k_macro >= 2)
+                                   ? (policy.k_macro > eff_macro_cap ? eff_macro_cap : policy.k_macro)
+                                   : eff_macro_cap;
+        d.target_k_macro = target_mac;
+        d.run_macro_r2 = (target_mac >= 2);
+        d.run_macro_r34 = (target_mac >= 3);
+        d.reuse_sparse_idx = policy.allow_sparse_idx_reuse && d.run_macro_r2;
+    } else {
+        d.target_k_macro = 1;
+    }
+    if (policy.depth_contrastive_gamma > 0.0f && (d.run_macro_r2 || d.run_m3)) {
+        d.depth_contrastive_gamma = policy.depth_contrastive_gamma;
+    }
+    return d;
+}
+
 struct V4NestedMeta {
     std::string schema_version;
     std::string mode = "nested_exact";
@@ -141,6 +400,12 @@ struct V4NestedMeta {
     bool run_all_pairs_in_p1 = true;
     uint64_t param_count = 0;
 };
+
+constexpr bool v4_supports_depth(const V4NestedMeta& meta, int k_micro, int k_macro) noexcept {
+    return k_micro >= 1 && k_macro >= 1 &&
+           k_micro <= kMaxSupportedKMicro && k_macro <= kMaxSupportedKMacro &&
+           k_micro <= meta.max_k_micro && k_macro <= meta.max_k_macro;
+}
 
 // Wide residual wire format: upper 16 bits and the next 8, RNE with finite saturation.
 // Delegates directly to canonical hf::nemochonk::wide_res_fp32_to_fp24_rne / wide_res_fp24_to_fp32 on GPU builds.
@@ -233,6 +498,68 @@ struct HaltHeadHost {
     float eval_halt_prob(const float* h_d) const noexcept { return view().eval_halt_prob(h_d); }
 };
 
+// Pre-folded per-micro-pass conditioning constants (supports pass_idx = 2, 3, ...).
+struct V4MicroPassConsts {
+    int pass_idx = 0;
+    std::array<float, kNumL3Pairs * kCondDim> cond{};
+    std::array<float, kNumL3Pairs> eta{};
+    std::vector<float> film_gamma;             // [8, 3072]
+    std::vector<float> film_beta;              // [8, 3072]
+    std::vector<float> erase0_b_folded;        // [8, 16]
+    std::vector<float> reentry_down_b_folded;  // [8, 8]
+    std::vector<float> tok0_b_folded;          // [8, 16]
+};
+
+// Optional macro-loop reentry bank host container (`adapter.bank_p2.*` / `adapter.bank_ref.*`).
+// Verified Step 200 shapes: 22 tensors, rank=16, hid=32, no pair_emb, two_stage_eta=true.
+struct V4MacroPassConsts {
+    int pass_r = 0;
+    std::array<float, kCondDim> cond{};
+    float eta = 0.0f;
+    std::vector<float> film_gamma;             // [3072]
+    std::vector<float> film_beta;              // [3072]
+    std::vector<float> erase0_b_folded;        // [32]
+    std::vector<float> reentry_down_b_folded;  // [16]
+    std::vector<float> tok0_b_folded;          // [16]
+};
+
+struct V4MacroBankHost {
+    std::string prefix;                        // "adapter.bank_p2." or "adapter.bank_ref."
+    float beta_anchor = 0.0f;                  // 0.0f for bank_p2, 0.25f for bank_ref
+    float alpha_step = 1.0f;
+    float loop_gate = 0.0f;
+    float g_tanh = 0.0f;
+    float abs_g_tanh = 0.0f;
+    std::array<float, kNumStreams * kNumStreams> cross_stream{};
+
+    std::vector<float> c_mlp0_w;               // [32, 5]
+    std::vector<float> c_mlp0_b;               // [32]
+    std::vector<float> c_mlp2_w;               // [16, 32]
+    std::vector<float> c_mlp2_b;               // [16]
+    std::vector<float> film_w;                 // [6144, 16]
+    std::vector<float> film_b;                 // [6144]
+    std::vector<float> eta_w;                  // [1, 16]
+    std::vector<float> eta_b;                  // [1]
+
+    std::vector<float> erase0_w;               // [32, 9216]
+    std::vector<float> erase0_w_full;          // [32, 9232]
+    std::vector<float> erase0_b_raw;           // [32]
+    std::vector<float> erase2_w;               // [9216, 32]
+    std::vector<float> erase2_b;               // [9216]
+    std::vector<float> reentry_down_w;         // [16, 9216]
+    std::vector<float> reentry_down_w_full;    // [16, 9232]
+    std::vector<float> reentry_up_w;           // [9216, 16]
+    std::vector<float> delta_down_w;           // [16, 9216]
+    std::vector<float> delta_up_w;             // [9216, 16]
+    std::vector<float> tok0_w;                 // [16, 18432]
+    std::vector<float> tok0_w_full;            // [16, 18448]
+    std::vector<float> tok0_b_raw;             // [16]
+    std::vector<float> tok2_w;                 // [9216, 16]
+    std::vector<float> tok2_b;                 // [9216]
+
+    bool loaded = false;
+};
+
 struct V4MicroBankHost {
     float loop_gate = 0.0f;
     float g_tanh = 0.0f;
@@ -279,6 +606,12 @@ struct V4MicroBankHost {
     V4NestedMeta meta;
     bool loaded = false;
     HaltHeadHost halt_head;
+
+    // Wave-65: pre-folded pass_idx=3 constants for real k_micro=3 (3x1 / 3x2 / 3x4).
+    V4MicroPassConsts pass_m3;
+    // Optional macro banks loaded when present in adapter safetensors (Step 200 has both).
+    V4MacroBankHost bank_p2;
+    V4MacroBankHost bank_ref;
 };
 
 namespace detail {
@@ -747,9 +1080,10 @@ inline bool read_tensor_f32(
     return true;
 }
 
-inline void prefold_pass_m2(V4MicroBankHost& w) {
-    // _build_pass_conditioning_k_free(pass_idx=2, is_micro=True)
-    const float rf = 2.0f;
+inline void prefold_micro_pass_into(const V4MicroBankHost& w, int pass_idx, V4MicroPassConsts& out) {
+    out = V4MicroPassConsts{};
+    out.pass_idx = pass_idx;
+    const float rf = static_cast<float>(std::max(0, pass_idx));
     const float f_raw[kCondRawDim] = {
         1.0f / (rf + 1.0f),
         std::log(rf + 1.0f) / std::log(17.0f),
@@ -772,12 +1106,63 @@ inline void prefold_pass_m2(V4MicroBankHost& w) {
         c_base[i] = silu_f32(acc);
     }
 
-    w.film_gamma_m2.resize(static_cast<size_t>(kNumL3Pairs) * kDim);
-    w.film_beta_m2.resize(static_cast<size_t>(kNumL3Pairs) * kDim);
-    w.erase0_b_folded_m2.resize(static_cast<size_t>(kNumL3Pairs) * kMicroHid);
-    w.reentry_down_b_folded_m2.resize(static_cast<size_t>(kNumL3Pairs) * kMicroRank);
-    w.tok0_b_folded_m2.resize(static_cast<size_t>(kNumL3Pairs) * kMicroHid);
+    out.film_gamma.resize(static_cast<size_t>(kNumL3Pairs) * kDim);
+    out.film_beta.resize(static_cast<size_t>(kNumL3Pairs) * kDim);
+    out.erase0_b_folded.resize(static_cast<size_t>(kNumL3Pairs) * kMicroHid);
+    out.reentry_down_b_folded.resize(static_cast<size_t>(kNumL3Pairs) * kMicroRank);
+    out.tok0_b_folded.resize(static_cast<size_t>(kNumL3Pairs) * kMicroHid);
 
+    // two_stage_eta=false: pass_r=2 -> 2/3, pass_r=3 -> 2/4 = 0.50, pass_r=4 -> 2/5 = 0.40
+    const float base_eta = std::min(1.0f, 2.0f / (rf + 1.0f));
+    for (int slot = 0; slot < kNumL3Pairs; ++slot) {
+        float* c = out.cond.data() + static_cast<size_t>(slot) * kCondDim;
+        const float* pe = w.pair_emb.data() + static_cast<size_t>(slot) * kCondDim;
+        for (int k = 0; k < kCondDim; ++k) c[k] = c_base[k] + pe[k];
+
+        float* gm = out.film_gamma.data() + static_cast<size_t>(slot) * kDim;
+        float* bt = out.film_beta.data() + static_cast<size_t>(slot) * kDim;
+        for (int d = 0; d < kDim; ++d) {
+            float ag = w.film_b[static_cast<size_t>(d)];
+            const float* rg = w.film_w.data() + static_cast<size_t>(d) * kCondDim;
+            float ab = w.film_b[static_cast<size_t>(kDim + d)];
+            const float* rb = w.film_w.data() + static_cast<size_t>(kDim + d) * kCondDim;
+            for (int k = 0; k < kCondDim; ++k) {
+                ag += rg[k] * c[k];
+                ab += rb[k] * c[k];
+            }
+            gm[d] = ag;
+            bt[d] = ab;
+        }
+
+        float ea = w.eta_b[0];
+        for (int k = 0; k < kCondDim; ++k) ea += w.eta_w[static_cast<size_t>(k)] * c[k];
+        out.eta[static_cast<size_t>(slot)] = std::clamp(base_eta * 2.0f * sigmoid_f32(ea), 0.0f, 1.0f);
+
+        float* eb = out.erase0_b_folded.data() + static_cast<size_t>(slot) * kMicroHid;
+        for (int i = 0; i < kMicroHid; ++i) {
+            float acc = w.erase0_b_raw[static_cast<size_t>(i)];
+            const float* wc = w.erase0_w_full.data() + static_cast<size_t>(i) * (kFlatDim + kCondDim) + kFlatDim;
+            for (int k = 0; k < kCondDim; ++k) acc += wc[k] * c[k];
+            eb[i] = acc;
+        }
+        float* rb = out.reentry_down_b_folded.data() + static_cast<size_t>(slot) * kMicroRank;
+        for (int i = 0; i < kMicroRank; ++i) {
+            float acc = 0.0f;
+            const float* wc = w.reentry_down_w_full.data() + static_cast<size_t>(i) * (kFlatDim + kCondDim) + kFlatDim;
+            for (int k = 0; k < kCondDim; ++k) acc += wc[k] * c[k];
+            rb[i] = acc;
+        }
+        float* tb = out.tok0_b_folded.data() + static_cast<size_t>(slot) * kMicroHid;
+        for (int i = 0; i < kMicroHid; ++i) {
+            float acc = w.tok0_b_raw[static_cast<size_t>(i)];
+            const float* wc = w.tok0_w_full.data() + static_cast<size_t>(i) * (2 * kFlatDim + kCondDim) + (2 * kFlatDim);
+            for (int k = 0; k < kCondDim; ++k) acc += wc[k] * c[k];
+            tb[i] = acc;
+        }
+    }
+}
+
+inline void prefold_pass_m2(V4MicroBankHost& w) {
     // Strip conditioning columns once (row-major [out, in_x + cond]).
     w.erase0_w.resize(static_cast<size_t>(kMicroHid) * kFlatDim);
     for (int i = 0; i < kMicroHid; ++i) {
@@ -800,57 +1185,20 @@ inline void prefold_pass_m2(V4MicroBankHost& w) {
 
     w.g_tanh = std::tanh(w.loop_gate);
     w.abs_g_tanh = std::fabs(w.g_tanh);
-    const float base_eta = std::min(1.0f, 2.0f / (rf + 1.0f)); // two_stage_eta=false, pass_r=2 -> 2/3
 
-    for (int slot = 0; slot < kNumL3Pairs; ++slot) {
-        float* c = w.cond_m2.data() + static_cast<size_t>(slot) * kCondDim;
-        const float* pe = w.pair_emb.data() + static_cast<size_t>(slot) * kCondDim;
-        for (int k = 0; k < kCondDim; ++k) c[k] = c_base[k] + pe[k];
+    // Pre-fold pass_idx=2 directly into legacy *_m2 fields (100% bit-identical to prior code).
+    V4MicroPassConsts m2;
+    prefold_micro_pass_into(w, 2, m2);
+    w.cond_m2 = m2.cond;
+    w.eta_m2 = m2.eta;
+    w.film_gamma_m2 = std::move(m2.film_gamma);
+    w.film_beta_m2 = std::move(m2.film_beta);
+    w.erase0_b_folded_m2 = std::move(m2.erase0_b_folded);
+    w.reentry_down_b_folded_m2 = std::move(m2.reentry_down_b_folded);
+    w.tok0_b_folded_m2 = std::move(m2.tok0_b_folded);
 
-        // film_proj(c).chunk(2, dim=-1) -> gamma[3072], beta[3072]
-        float* gm = w.film_gamma_m2.data() + static_cast<size_t>(slot) * kDim;
-        float* bt = w.film_beta_m2.data() + static_cast<size_t>(slot) * kDim;
-        for (int d = 0; d < kDim; ++d) {
-            float ag = w.film_b[static_cast<size_t>(d)];
-            const float* rg = w.film_w.data() + static_cast<size_t>(d) * kCondDim;
-            float ab = w.film_b[static_cast<size_t>(kDim + d)];
-            const float* rb = w.film_w.data() + static_cast<size_t>(kDim + d) * kCondDim;
-            for (int k = 0; k < kCondDim; ++k) {
-                ag += rg[k] * c[k];
-                ab += rb[k] * c[k];
-            }
-            gm[d] = ag;
-            bt[d] = ab;
-        }
-
-        // eta_j = clamp((2/3) * 2 * sigmoid(eta_head(c)), 0, 1)
-        float ea = w.eta_b[0];
-        for (int k = 0; k < kCondDim; ++k) ea += w.eta_w[static_cast<size_t>(k)] * c[k];
-        w.eta_m2[static_cast<size_t>(slot)] = std::clamp(base_eta * 2.0f * sigmoid_f32(ea), 0.0f, 1.0f);
-
-        // Fold cond slice into per-slot biases
-        float* eb = w.erase0_b_folded_m2.data() + static_cast<size_t>(slot) * kMicroHid;
-        for (int i = 0; i < kMicroHid; ++i) {
-            float acc = w.erase0_b_raw[static_cast<size_t>(i)];
-            const float* wc = w.erase0_w_full.data() + static_cast<size_t>(i) * (kFlatDim + kCondDim) + kFlatDim;
-            for (int k = 0; k < kCondDim; ++k) acc += wc[k] * c[k];
-            eb[i] = acc;
-        }
-        float* rb = w.reentry_down_b_folded_m2.data() + static_cast<size_t>(slot) * kMicroRank;
-        for (int i = 0; i < kMicroRank; ++i) {
-            float acc = 0.0f;
-            const float* wc = w.reentry_down_w_full.data() + static_cast<size_t>(i) * (kFlatDim + kCondDim) + kFlatDim;
-            for (int k = 0; k < kCondDim; ++k) acc += wc[k] * c[k];
-            rb[i] = acc;
-        }
-        float* tb = w.tok0_b_folded_m2.data() + static_cast<size_t>(slot) * kMicroHid;
-        for (int i = 0; i < kMicroHid; ++i) {
-            float acc = w.tok0_b_raw[static_cast<size_t>(i)];
-            const float* wc = w.tok0_w_full.data() + static_cast<size_t>(i) * (2 * kFlatDim + kCondDim) + (2 * kFlatDim);
-            for (int k = 0; k < kCondDim; ++k) acc += wc[k] * c[k];
-            tb[i] = acc;
-        }
-    }
+    // Wave-65: pre-fold pass_idx=3 for real k_micro=3 (3x1 / 3x2 / 3x4).
+    prefold_micro_pass_into(w, 3, w.pass_m3);
 }
 
 inline void rms_norm_streams_cpu(const float* x, float* out) noexcept {
@@ -967,12 +1315,202 @@ inline bool read_halt_head(std::FILE* fp, const AdapterIndex& index, HaltHeadHos
     return true;
 }
 
+inline bool read_macro_bank(std::FILE* fp, const AdapterIndex& index,
+                            const std::string& prefix, float beta_anchor,
+                            V4MacroBankHost& out, std::string* err) {
+    out = V4MacroBankHost{};
+    const bool present = std::any_of(index.tensors.begin(), index.tensors.end(), [&](const auto& entry) {
+        return entry.first.rfind(prefix, 0) == 0;
+    });
+    if (!present) return true; // optional when loading micro-only adapters
+
+    V4MacroBankHost b;
+    b.prefix = prefix;
+    b.beta_anchor = beta_anchor;
+    b.alpha_step = 1.0f;
+    std::vector<float> tmp;
+    auto req = [&](const char* name, std::vector<uint64_t> shape, std::vector<float>& dst) -> bool {
+        return read_tensor_f32(fp, index.data_base, index.payload_bytes, index.tensors, prefix + name, shape, dst, err);
+    };
+    if (!req("loop_gate", {1}, tmp)) return false;
+    b.loop_gate = tmp[0];
+    b.g_tanh = std::tanh(b.loop_gate);
+    b.abs_g_tanh = std::fabs(b.g_tanh);
+    if (!req("cross_stream_matrix", {3, 3}, tmp)) return false;
+    std::copy_n(tmp.data(), 9, b.cross_stream.data());
+
+    if (!req("c_mlp.0.weight", {32, 5}, b.c_mlp0_w)) return false;
+    if (!req("c_mlp.0.bias",   {32},    b.c_mlp0_b)) return false;
+    if (!req("c_mlp.2.weight", {16, 32}, b.c_mlp2_w)) return false;
+    if (!req("c_mlp.2.bias",   {16},    b.c_mlp2_b)) return false;
+    if (!req("film_proj.weight", {6144, 16}, b.film_w)) return false;
+    if (!req("film_proj.bias",   {6144},     b.film_b)) return false;
+    if (!req("eta_head.weight",  {1, 16},    b.eta_w)) return false;
+    if (!req("eta_head.bias",    {1},        b.eta_b)) return false;
+    if (!req("erase_net.0.weight", {kMacroHid, kFlatDim + kCondDim}, b.erase0_w_full)) return false;
+    if (!req("erase_net.0.bias",   {kMacroHid},                      b.erase0_b_raw)) return false;
+    if (!req("erase_net.2.weight", {kFlatDim, kMacroHid},            b.erase2_w)) return false;
+    if (!req("erase_net.2.bias",   {kFlatDim},                       b.erase2_b)) return false;
+    if (!req("reentry_down.weight",{kMacroRank, kFlatDim + kCondDim}, b.reentry_down_w_full)) return false;
+    if (!req("reentry_up.weight",  {kFlatDim, kMacroRank},            b.reentry_up_w)) return false;
+    if (!req("delta_cond_down.weight", {kMacroRank, kFlatDim}, b.delta_down_w)) return false;
+    if (!req("delta_cond_up.weight",   {kFlatDim, kMacroRank}, b.delta_up_w)) return false;
+    if (!req("tok_gate_net.0.weight",  {kMicroHid, 2 * kFlatDim + kCondDim}, b.tok0_w_full)) return false;
+    if (!req("tok_gate_net.0.bias",    {kMicroHid},                          b.tok0_b_raw)) return false;
+    if (!req("tok_gate_net.2.weight",  {kFlatDim, kMicroHid},                b.tok2_w)) return false;
+    if (!req("tok_gate_net.2.bias",    {kFlatDim},                           b.tok2_b)) return false;
+
+    // Strip conditioning columns once
+    b.erase0_w.resize(static_cast<size_t>(kMacroHid) * kFlatDim);
+    for (int i = 0; i < kMacroHid; ++i) {
+        std::memcpy(b.erase0_w.data() + static_cast<size_t>(i) * kFlatDim,
+                    b.erase0_w_full.data() + static_cast<size_t>(i) * (kFlatDim + kCondDim),
+                    static_cast<size_t>(kFlatDim) * sizeof(float));
+    }
+    b.reentry_down_w.resize(static_cast<size_t>(kMacroRank) * kFlatDim);
+    for (int i = 0; i < kMacroRank; ++i) {
+        std::memcpy(b.reentry_down_w.data() + static_cast<size_t>(i) * kFlatDim,
+                    b.reentry_down_w_full.data() + static_cast<size_t>(i) * (kFlatDim + kCondDim),
+                    static_cast<size_t>(kFlatDim) * sizeof(float));
+    }
+    b.tok0_w.resize(static_cast<size_t>(kMicroHid) * (2 * kFlatDim));
+    for (int i = 0; i < kMicroHid; ++i) {
+        std::memcpy(b.tok0_w.data() + static_cast<size_t>(i) * (2 * kFlatDim),
+                    b.tok0_w_full.data() + static_cast<size_t>(i) * (2 * kFlatDim + kCondDim),
+                    static_cast<size_t>(2 * kFlatDim) * sizeof(float));
+    }
+    b.loaded = true;
+    out = std::move(b);
+    return true;
+}
+
 } // namespace detail
 
 inline bool load_halt_head(std::FILE* fp, HaltHeadHost& out, std::string* err = nullptr) {
     out = {};
     detail::AdapterIndex index;
     return detail::read_index(fp, index, nullptr, err) && detail::read_halt_head(fp, index, out, err);
+}
+
+inline bool load_v4_macro_banks_safetensors(
+    const std::string& path,
+    V4MacroBankHost& bank_p2,
+    V4MacroBankHost& bank_ref,
+    std::string* err = nullptr)
+{
+    bank_p2 = V4MacroBankHost{};
+    bank_ref = V4MacroBankHost{};
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
+        if (err) *err = "failed to open V4 adapter for macro banks: " + path;
+        return false;
+    }
+    struct FileGuard {
+        std::FILE* f = nullptr;
+        ~FileGuard() noexcept { if (f) std::fclose(f); }
+    } guard{fp};
+
+    detail::AdapterIndex index;
+    if (!detail::read_index(fp, index, nullptr, err)) return false;
+    const auto sit = index.meta_kv.find("schema_version");
+    if (sit == index.meta_kv.end() || sit->second != "trueloop_v4_nested_v1") {
+        if (err) *err = "unexpected schema_version for macro banks";
+        return false;
+    }
+    float beta_p2 = 0.0f;
+    float beta_ref = kBetaAnchor;
+    const auto cit = index.meta_kv.find("config_json");
+    if (cit != index.meta_kv.end() && !cit->second.empty()) {
+        std::unordered_map<std::string, std::string> ckv;
+        if (!detail::parse_flat_json_object(cit->second, ckv, err)) return false;
+        if (auto it = ckv.find("beta_p2"); it != ckv.end() && !it->second.empty() && it->second != "null") {
+            beta_p2 = std::strtof(it->second.c_str(), nullptr);
+        } else if (auto it2 = ckv.find("beta_macro_p2"); it2 != ckv.end() && !it2->second.empty()) {
+            beta_p2 = std::strtof(it2->second.c_str(), nullptr);
+        }
+        if (auto it = ckv.find("beta_macro_ref"); it != ckv.end() && !it->second.empty()) {
+            beta_ref = std::strtof(it->second.c_str(), nullptr);
+        }
+    }
+    return detail::read_macro_bank(fp, index, "adapter.bank_p2.", beta_p2, bank_p2, err) &&
+           detail::read_macro_bank(fp, index, "adapter.bank_ref.", beta_ref, bank_ref, err);
+}
+
+inline bool prefold_micro_pass(const V4MicroBankHost& w, int pass_idx, V4MicroPassConsts& out) {
+    if (!w.loaded || pass_idx < 2 || pass_idx > kMaxSupportedKMicro) return false;
+    detail::prefold_micro_pass_into(w, pass_idx, out);
+    return true;
+}
+
+// Pre-fold macro bank (`bank_p2` for pass_r=2, `bank_ref` for pass_r=3..4).
+// Mirrors trueloop_v4_nested.py ReentryBankAdapter with is_micro=false, two_stage_eta=true.
+inline bool prefold_macro_pass(const V4MacroBankHost& b, int pass_r, V4MacroPassConsts& out) {
+    if (!b.loaded || pass_r < 2 || pass_r > kMaxSupportedKMacro) return false;
+    out = V4MacroPassConsts{};
+    out.pass_r = pass_r;
+    const float rf = static_cast<float>(pass_r);
+    const float f_raw[kCondRawDim] = {
+        1.0f / (rf + 1.0f),
+        std::log(rf + 1.0f) / std::log(17.0f),
+        std::sin(rf * 0.7853981633974483f),
+        std::cos(rf * 0.7853981633974483f),
+        0.0f // is_micro = False
+    };
+    float mid[kCondMidDim];
+    for (int i = 0; i < kCondMidDim; ++i) {
+        float acc = b.c_mlp0_b[static_cast<size_t>(i)];
+        const float* row = b.c_mlp0_w.data() + static_cast<size_t>(i) * kCondRawDim;
+        for (int k = 0; k < kCondRawDim; ++k) acc += row[k] * f_raw[k];
+        mid[i] = detail::silu_f32(acc);
+    }
+    for (int i = 0; i < kCondDim; ++i) {
+        float acc = b.c_mlp2_b[static_cast<size_t>(i)];
+        const float* row = b.c_mlp2_w.data() + static_cast<size_t>(i) * kCondMidDim;
+        for (int k = 0; k < kCondMidDim; ++k) acc += row[k] * mid[k];
+        out.cond[static_cast<size_t>(i)] = detail::silu_f32(acc);
+    }
+    out.film_gamma.resize(kDim);
+    out.film_beta.resize(kDim);
+    for (int d = 0; d < kDim; ++d) {
+        float ag = b.film_b[static_cast<size_t>(d)];
+        const float* rg = b.film_w.data() + static_cast<size_t>(d) * kCondDim;
+        float ab = b.film_b[static_cast<size_t>(kDim + d)];
+        const float* rb = b.film_w.data() + static_cast<size_t>(kDim + d) * kCondDim;
+        for (int k = 0; k < kCondDim; ++k) {
+            ag += rg[k] * out.cond[static_cast<size_t>(k)];
+            ab += rb[k] * out.cond[static_cast<size_t>(k)];
+        }
+        out.film_gamma[static_cast<size_t>(d)] = ag;
+        out.film_beta[static_cast<size_t>(d)] = ab;
+    }
+    // two_stage_eta = True: r <= 2 -> base_eta=1.0; r=3 -> 0.50; r=4 -> 0.40
+    const float base_eta = (pass_r <= 2) ? 1.0f : std::min(1.0f, 2.0f / (rf + 1.0f));
+    float ea = b.eta_b[0];
+    for (int k = 0; k < kCondDim; ++k) ea += b.eta_w[static_cast<size_t>(k)] * out.cond[static_cast<size_t>(k)];
+    out.eta = std::clamp(base_eta * 2.0f * detail::sigmoid_f32(ea), 0.0f, 1.0f);
+
+    out.erase0_b_folded.resize(kMacroHid);
+    for (int i = 0; i < kMacroHid; ++i) {
+        float acc = b.erase0_b_raw[static_cast<size_t>(i)];
+        const float* wc = b.erase0_w_full.data() + static_cast<size_t>(i) * (kFlatDim + kCondDim) + kFlatDim;
+        for (int k = 0; k < kCondDim; ++k) acc += wc[k] * out.cond[static_cast<size_t>(k)];
+        out.erase0_b_folded[static_cast<size_t>(i)] = acc;
+    }
+    out.reentry_down_b_folded.resize(kMacroRank);
+    for (int i = 0; i < kMacroRank; ++i) {
+        float acc = 0.0f;
+        const float* wc = b.reentry_down_w_full.data() + static_cast<size_t>(i) * (kFlatDim + kCondDim) + kFlatDim;
+        for (int k = 0; k < kCondDim; ++k) acc += wc[k] * out.cond[static_cast<size_t>(k)];
+        out.reentry_down_b_folded[static_cast<size_t>(i)] = acc;
+    }
+    out.tok0_b_folded.resize(kMicroHid);
+    for (int i = 0; i < kMicroHid; ++i) {
+        float acc = b.tok0_b_raw[static_cast<size_t>(i)];
+        const float* wc = b.tok0_w_full.data() + static_cast<size_t>(i) * (2 * kFlatDim + kCondDim) + (2 * kFlatDim);
+        for (int k = 0; k < kCondDim; ++k) acc += wc[k] * out.cond[static_cast<size_t>(k)];
+        out.tok0_b_folded[static_cast<size_t>(i)] = acc;
+    }
+    return true;
 }
 
 inline bool load_v4_bank_micro_safetensors(
@@ -1083,6 +1621,24 @@ inline bool load_v4_bank_micro_safetensors(
     if (!req("tok_gate_net.2.bias",    {9216},      out.tok2_b)) return false;
 
     if (!detail::read_halt_head(fp, index, out.halt_head, err)) return false;
+    // Wave-65: optionally load bank_p2 and bank_ref when present (zero impact on micro-only fixtures).
+    float beta_p2 = 0.0f;
+    float beta_ref = kBetaAnchor;
+    if (!cfg_json.empty()) {
+        std::unordered_map<std::string, std::string> ckv;
+        if (detail::parse_flat_json_object(cfg_json, ckv, nullptr)) {
+            if (auto it = ckv.find("beta_p2"); it != ckv.end() && !it->second.empty() && it->second != "null") {
+                beta_p2 = std::strtof(it->second.c_str(), nullptr);
+            } else if (auto it2 = ckv.find("beta_macro_p2"); it2 != ckv.end() && !it2->second.empty()) {
+                beta_p2 = std::strtof(it2->second.c_str(), nullptr);
+            }
+            if (auto it = ckv.find("beta_macro_ref"); it != ckv.end() && !it->second.empty()) {
+                beta_ref = std::strtof(it->second.c_str(), nullptr);
+            }
+        }
+    }
+    if (!detail::read_macro_bank(fp, index, "adapter.bank_p2.", beta_p2, out.bank_p2, err)) return false;
+    if (!detail::read_macro_bank(fp, index, "adapter.bank_ref.", beta_ref, out.bank_ref, err)) return false;
     detail::prefold_pass_m2(out);
     out.loaded = true;
     return true;
@@ -1234,6 +1790,138 @@ inline void ref_combine_micro_m2_f32(
         }
         detail::clip_rld_streams_cpu(z.data(), sp);
 
+        for (int i = 0; i < kFlatDim; ++i) {
+            const float g_tok = detail::sigmoid_f32(detail::gate_logit(w, i, t_h));
+            out[i] = sp[i] + step_scale * g_tok * z[static_cast<size_t>(i)];
+        }
+    }
+}
+
+// Wave-65: General micro-pass CPU references supporting pass_idx = 2 and pass_idx = 3 (k_micro = 2..3).
+// pass_idx == 2 delegates directly to ref_*_micro_m2_f32 for guaranteed 0-ULP bit parity.
+inline void ref_prepare_micro_pass_f32(
+    const V4MicroBankHost& w,
+    int pass_idx,
+    int pair_slot,
+    int M,
+    const float* s_cur,
+    const float* x_anchor,
+    float* s_in_out)
+{
+    if (!w.loaded || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0) return;
+    if (pass_idx == 2) {
+        ref_prepare_micro_m2_f32(w, pair_slot, M, s_cur, x_anchor, s_in_out);
+        return;
+    }
+    if (pass_idx != 3 || w.pass_m3.erase0_b_folded.empty()) return;
+    const float* er0_b = w.pass_m3.erase0_b_folded.data() + static_cast<size_t>(pair_slot) * kMicroHid;
+    const float* rd_b  = w.pass_m3.reentry_down_b_folded.data() + static_cast<size_t>(pair_slot) * kMicroRank;
+
+    std::vector<float> s_base(kFlatDim), cur_n(kFlatDim), wr(kFlatDim);
+    float er_h[kMicroHid], rd_h[kMicroRank];
+
+    for (int m = 0; m < M; ++m) {
+        const float* sc = s_cur + static_cast<size_t>(m) * kFlatDim;
+        const float* xa = x_anchor + static_cast<size_t>(m) * kFlatDim;
+        float* out = s_in_out + static_cast<size_t>(m) * kFlatDim;
+        for (int i = 0; i < kFlatDim; ++i) {
+            s_base[static_cast<size_t>(i)] = (1.0f - kBetaAnchor) * sc[i] + kBetaAnchor * xa[i];
+        }
+        detail::rms_norm_streams_cpu(sc, cur_n.data());
+        for (int r = 0; r < kMicroHid; ++r) {
+            double acc = double(er0_b[r]);
+            const float* wr_row = w.erase0_w.data() + static_cast<size_t>(r) * kFlatDim;
+            for (int c = 0; c < kFlatDim; ++c) acc += double(wr_row[c]) * double(cur_n[static_cast<size_t>(c)]);
+            er_h[r] = detail::silu_f32(static_cast<float>(acc));
+        }
+        for (int r = 0; r < kMicroRank; ++r) {
+            double acc = double(rd_b[r]);
+            const float* wr_row = w.reentry_down_w.data() + static_cast<size_t>(r) * kFlatDim;
+            for (int c = 0; c < kFlatDim; ++c) acc += double(wr_row[c]) * double(cur_n[static_cast<size_t>(c)]);
+            rd_h[r] = detail::silu_f32(static_cast<float>(acc));
+        }
+        for (int i = 0; i < kFlatDim; ++i) {
+            float acc = 0.0f;
+            const float* up_row = w.reentry_up_w.data() + static_cast<size_t>(i) * kMicroRank;
+            for (int r = 0; r < kMicroRank; ++r) acc += up_row[r] * rd_h[r];
+            wr[static_cast<size_t>(i)] = acc;
+        }
+        detail::clip_rld_streams_cpu(wr.data(), s_base.data());
+        for (int i = 0; i < kFlatDim; ++i) {
+            float acc = w.erase2_b[static_cast<size_t>(i)];
+            const float* e_row = w.erase2_w.data() + static_cast<size_t>(i) * kMicroHid;
+            for (int r = 0; r < kMicroHid; ++r) acc += e_row[r] * er_h[r];
+            const float beta_e = detail::sigmoid_f32(acc) * w.abs_g_tanh;
+            out[i] = (1.0f - beta_e) * s_base[static_cast<size_t>(i)] + w.g_tanh * wr[static_cast<size_t>(i)];
+        }
+    }
+}
+
+inline void ref_combine_micro_pass_f32(
+    const V4MicroBankHost& w,
+    int pass_idx,
+    int pair_slot,
+    int M,
+    const float* s_prev,
+    const float* s_cand,
+    const float* x_anchor,
+    float* s_next_out)
+{
+    if (!w.loaded || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0) return;
+    if (pass_idx == 2) {
+        ref_combine_micro_m2_f32(w, pair_slot, M, s_prev, s_cand, x_anchor, s_next_out);
+        return;
+    }
+    if (pass_idx != 3 || w.pass_m3.tok0_b_folded.empty()) return;
+    const float* gm = w.pass_m3.film_gamma.data() + static_cast<size_t>(pair_slot) * kDim;
+    const float* bt = w.pass_m3.film_beta.data() + static_cast<size_t>(pair_slot) * kDim;
+    const float* tk0b = w.pass_m3.tok0_b_folded.data() + static_cast<size_t>(pair_slot) * kMicroHid;
+    const float step_scale = kAlphaStep * w.pass_m3.eta[static_cast<size_t>(pair_slot)] * w.g_tanh;
+
+    std::vector<float> d_raw(kFlatDim), d_norm(kFlatDim), sp_norm(kFlatDim), xa_norm(kFlatDim), z(kFlatDim);
+    float d_h[kMicroRank], t_h[kMicroHid];
+
+    for (int m = 0; m < M; ++m) {
+        const float* sp = s_prev + static_cast<size_t>(m) * kFlatDim;
+        const float* sc = s_cand + static_cast<size_t>(m) * kFlatDim;
+        const float* xa = x_anchor + static_cast<size_t>(m) * kFlatDim;
+        float* out = s_next_out + static_cast<size_t>(m) * kFlatDim;
+
+        for (int i = 0; i < kFlatDim; ++i) d_raw[static_cast<size_t>(i)] = sc[i] - sp[i];
+        detail::rms_norm_streams_cpu(d_raw.data(), d_norm.data());
+        detail::rms_norm_streams_cpu(sp, sp_norm.data());
+        detail::rms_norm_streams_cpu(xa, xa_norm.data());
+
+        for (int r = 0; r < kMicroRank; ++r) {
+            double acc = 0.0;
+            const float* dr_row = w.delta_down_w.data() + static_cast<size_t>(r) * kFlatDim;
+            for (int c = 0; c < kFlatDim; ++c) acc += double(dr_row[c]) * double(d_norm[static_cast<size_t>(c)]);
+            d_h[r] = detail::silu_f32(static_cast<float>(acc));
+        }
+        for (int r = 0; r < kMicroHid; ++r) {
+            double acc = double(tk0b[r]);
+            const float* tr_row = w.tok0_w.data() + static_cast<size_t>(r) * (2 * kFlatDim);
+            for (int c = 0; c < kFlatDim; ++c) {
+                acc += double(tr_row[c]) * double(sp_norm[static_cast<size_t>(c)]);
+                acc += double(tr_row[kFlatDim + c]) * double(xa_norm[static_cast<size_t>(c)]);
+            }
+            t_h[r] = detail::silu_f32(static_cast<float>(acc));
+        }
+        for (int s = 0; s < kNumStreams; ++s) {
+            for (int d = 0; d < kDim; ++d) {
+                const size_t idx = static_cast<size_t>(s) * kDim + static_cast<size_t>(d);
+                float h = d_raw[idx];
+                for (int k = 0; k < kNumStreams; ++k) {
+                    h += w.cross_stream[static_cast<size_t>(s * kNumStreams + k)] *
+                         d_raw[static_cast<size_t>(k) * kDim + static_cast<size_t>(d)];
+                }
+                float du = 0.0f;
+                const float* du_row = w.delta_up_w.data() + idx * kMicroRank;
+                for (int r = 0; r < kMicroRank; ++r) du += du_row[r] * d_h[r];
+                z[idx] = h * (1.0f + gm[d]) + bt[d] * sp_norm[idx] + du + kBetaAnchor * (xa[idx] - sp[idx]);
+            }
+        }
+        detail::clip_rld_streams_cpu(z.data(), sp);
         for (int i = 0; i < kFlatDim; ++i) {
             const float g_tok = detail::sigmoid_f32(detail::gate_logit(w, i, t_h));
             out[i] = sp[i] + step_scale * g_tok * z[static_cast<size_t>(i)];
@@ -1580,7 +2268,28 @@ struct V4MicroBankDevice {
     float g_tanh = 0.0f;
     float abs_g_tanh = 0.0f;
 
+    // Wave-65: optional pass_idx=3 pre-folded pointers for zero-launch-overhead k_micro=3.
+    const float* erase0_b_m3 = nullptr;       // [8, 16]
+    const float* reentry_down_b_m3 = nullptr; // [8, 8]
+    const float* tok0_b_m3 = nullptr;         // [8, 16]
+    const float* film_gamma_m3 = nullptr;     // [8, 3072]
+    const float* film_beta_m3 = nullptr;      // [8, 3072]
+    const float* eta_m3 = nullptr;            // [8]
+
     bool loaded() const noexcept { return base != nullptr; }
+
+    V4MicroBankDevice view_for_pass(int pass_idx) const noexcept {
+        V4MicroBankDevice v = *this;
+        if (pass_idx == 3 && erase0_b_m3 != nullptr) {
+            v.erase0_b = erase0_b_m3;
+            v.reentry_down_b = reentry_down_b_m3;
+            v.tok0_b = tok0_b_m3;
+            v.film_gamma = film_gamma_m3;
+            v.film_beta = film_beta_m3;
+            v.eta = eta_m3;
+        }
+        return v;
+    }
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
     void release() noexcept {
@@ -1594,6 +2303,8 @@ struct V4MicroBankDevice {
         delta_down_w = delta_up_w = nullptr;
         tok0_w = tok0_b = tok2_w = tok2_b = nullptr;
         film_gamma = film_beta = cross_stream = eta = nullptr;
+        erase0_b_m3 = reentry_down_b_m3 = tok0_b_m3 = nullptr;
+        film_gamma_m3 = film_beta_m3 = eta_m3 = nullptr;
         g_tanh = abs_g_tanh = 0.0f;
     }
 #endif
@@ -1637,6 +2348,13 @@ inline bool upload_v4_bank_micro(
     const size_t o_fb    = take(h.film_beta_m2.size());
     const size_t o_cs    = take(h.cross_stream.size());
     const size_t o_eta   = take(h.eta_m2.size());
+    const bool has_m3 = !h.pass_m3.film_gamma.empty();
+    const size_t o_er0_b3 = has_m3 ? take(h.pass_m3.erase0_b_folded.size()) : 0u;
+    const size_t o_rd_b3  = has_m3 ? take(h.pass_m3.reentry_down_b_folded.size()) : 0u;
+    const size_t o_t0_b3  = has_m3 ? take(h.pass_m3.tok0_b_folded.size()) : 0u;
+    const size_t o_fg3    = has_m3 ? take(h.pass_m3.film_gamma.size()) : 0u;
+    const size_t o_fb3    = has_m3 ? take(h.pass_m3.film_beta.size()) : 0u;
+    const size_t o_eta3   = has_m3 ? take(h.pass_m3.eta.size()) : 0u;
 
     std::vector<uint8_t> staging(off, 0u);
     auto put = [&](size_t dst_off, const float* src, size_t elems) {
@@ -1659,6 +2377,14 @@ inline bool upload_v4_bank_micro(
     put(o_fb,    h.film_beta_m2.data(), h.film_beta_m2.size());
     put(o_cs,    h.cross_stream.data(), h.cross_stream.size());
     put(o_eta,   h.eta_m2.data(), h.eta_m2.size());
+    if (has_m3) {
+        put(o_er0_b3, h.pass_m3.erase0_b_folded.data(), h.pass_m3.erase0_b_folded.size());
+        put(o_rd_b3,  h.pass_m3.reentry_down_b_folded.data(), h.pass_m3.reentry_down_b_folded.size());
+        put(o_t0_b3,  h.pass_m3.tok0_b_folded.data(), h.pass_m3.tok0_b_folded.size());
+        put(o_fg3,    h.pass_m3.film_gamma.data(), h.pass_m3.film_gamma.size());
+        put(o_fb3,    h.pass_m3.film_beta.data(), h.pass_m3.film_beta.size());
+        put(o_eta3,   h.pass_m3.eta.data(), h.pass_m3.eta.size());
+    }
 
     void* dev = nullptr;
     if (cudaMalloc(&dev, off) != cudaSuccess || dev == nullptr) {
@@ -1692,6 +2418,14 @@ inline bool upload_v4_bank_micro(
     d.film_beta      = ptr(o_fb);
     d.cross_stream   = ptr(o_cs);
     d.eta            = ptr(o_eta);
+    if (has_m3) {
+        d.erase0_b_m3       = ptr(o_er0_b3);
+        d.reentry_down_b_m3 = ptr(o_rd_b3);
+        d.tok0_b_m3         = ptr(o_t0_b3);
+        d.film_gamma_m3     = ptr(o_fg3);
+        d.film_beta_m3      = ptr(o_fb3);
+        d.eta_m3            = ptr(o_eta3);
+    }
     d.g_tanh         = h.g_tanh;
     d.abs_g_tanh     = h.abs_g_tanh;
     return true;

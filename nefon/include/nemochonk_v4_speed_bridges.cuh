@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -44,6 +46,25 @@ V4S_HD inline float fp32(uint16_t x) { return std::bit_cast<float>(uint32_t(x) <
 V4S_HD inline float clamped_relu2_limit(float x, float limit = 7.f) {
     float a = fmaxf(0.f, limit * tanhf(x / limit));
     return a * a;
+}
+V4S_HD inline float lc_silu(float x) {
+    return x / (1.f + expf(-x));
+}
+// Opus #18 M-invariant gate scalar packer: zeros batch-cut-dependent entropy scalars [0..2]
+// and writes only the request-level effort scalar into [3].
+V4S_HD inline void pack_m_invariant_gate_scalars(float effort_scalar, float out[4]) noexcept {
+    if (!out) return;
+    out[0] = 0.f;
+    out[1] = 0.f;
+    out[2] = 0.f;
+    const bool finite_s =
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        isfinite(effort_scalar);
+#else
+        std::isfinite(effort_scalar);
+#endif
+    const float s = finite_s ? effort_scalar : 0.50f;
+    out[3] = s < 0.f ? 0.f : (s > 1.f ? 1.f : s);
 }
 #undef V4S_HD
 
@@ -166,7 +187,7 @@ inline bool gate_cpu(const uint16_t* w, const float* h, const float* scalars, fl
     return v4_nested::detail::sigmoid_f32(y + fp32(w[gate_out + 65])) >= tau;
 }
 inline void lc_cpu(const uint16_t* w, int pair, const float* z1, const float* z2, const float* r1,
-                   const float* r2, const float* keep, float* out) {
+                   const float* r2, const float* keep, float* out, bool use_silu = false) {
     w += pair * pair_size;
     float x[2048], mid[80];
     for (int i = 0; i < 768; i++) {
@@ -178,14 +199,45 @@ inline void lc_cpu(const uint16_t* w, int pair, const float* z1, const float* z2
     normalize(x, 768, w);
     normalize(x + 768, 768, w + 768);
     normalize(x + 1536, 512, w + 1536);
-    for (int i = 0; i < 80; i++)
-        mid[i] = clamped_relu2_limit(dot(w + dz + i * 768, x, 768) + dot(w + z2w + i * 768, x + 768, 768) +
-                                     dot(w + rw + i * 512, x + 1536, 512));
+    for (int i = 0; i < 80; i++) {
+        const float pre = dot(w + dz + i * 768, x, 768) + dot(w + z2w + i * 768, x + 768, 768) +
+                          dot(w + rw + i * 512, x + 1536, 512);
+        mid[i] = use_silu ? lc_silu(pre) : clamped_relu2_limit(pre);
+    }
     for (int i = 0; i < 768; i++) {
         float a = fp32(w[alpha + i]);
         out[i] = a == 0 ? keep[i] : keep[i] + a * dot(w + up + i * 80, mid, 80);
     }
 }
+inline void lc_batch_cpu(const uint16_t* w, int m, int pair, const uint8_t* mask,
+                         const float* z1, const float* z2, const float* r1, const float* r2,
+                         const float* keep, float* out, bool use_silu = false) {
+    if (!w || !keep || !out || m <= 0 || unsigned(pair) >= 8u) return;
+    for (int row = 0; row < m; ++row) {
+        const size_t z_off = size_t(row) * 768u;
+        const size_t r_off = size_t(row) * 512u;
+        if (mask && mask[row] == 0u) {
+            std::copy_n(keep + z_off, 768u, out + z_off);
+        } else {
+            lc_cpu(w, pair, z1 + z_off, z2 + z_off, r1 + r_off, r2 + r_off,
+                   keep + z_off, out + z_off, use_silu);
+        }
+    }
+}
+inline void depth_contrastive_cpu(const float* z_base, const float* z_deep, float* z_out,
+                                  int m, int width, float gamma, const uint8_t* mask = nullptr) noexcept {
+    if (!z_base || !z_deep || !z_out || m <= 0 || width <= 0) return;
+    for (int row = 0; row < m; ++row) {
+        const bool active = (gamma != 0.f) && (!mask || mask[row] != 0u);
+        const size_t off = size_t(row) * size_t(width);
+        for (int i = 0; i < width; ++i) {
+            const float d = z_deep[off + i];
+            z_out[off + i] = active ? std::fma(gamma, d - z_base[off + i], d) : d;
+        }
+    }
+}
+// CD-DAB CPU reference. Supports base=nullptr (inline 2x1 mode: aligns v4 directly).
+// Inactive rows (mask[row]==0) copy base (or v4 when base==nullptr) without dereferencing nullptr.
 inline void cd_cpu(const uint16_t* w, const float* base, const float* v4, float* out) {
     float x[3072], mid[64];
     for (int i = 0; i < 3072; i++)
@@ -199,6 +251,22 @@ inline void cd_cpu(const uint16_t* w, const float* base, const float* v4, float*
         float d = fp32(w[gamma_cd + i]) * dot(w + cd_b + i * 64, mid, 64) +
                   fp32(w[beta_cd + i]) * diff;
         out[i] = d == 0.f ? src : src + d;
+    }
+}
+inline void cd_batch_cpu(const uint16_t* w, int m, const uint8_t* mask,
+                         const float* base, const float* v4, float* out) {
+    if (!w || !v4 || !out || m <= 0) return;
+    for (int row = 0; row < m; ++row) {
+        const size_t off = size_t(row) * 3072u;
+        const float* b_row = base ? (base + off) : nullptr;
+        const float* v_row = v4 + off;
+        float* o_row = out + off;
+        if (mask && mask[row] == 0u) {
+            const float* src = b_row ? b_row : v_row;
+            std::copy_n(src, 3072u, o_row);
+        } else {
+            cd_cpu(w, b_row, v_row, o_row);
+        }
     }
 }
 inline void dh_cpu(const uint16_t* w, const float* mtp, float* logits) {
@@ -309,8 +377,17 @@ void launch_gate_masked(const uint16_t* blob, int m, const float* h, const float
 // plus optional d_any_active (0 iff all rows skip) and optional d_prob_out[m].
 void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, float tau,
                                  uint8_t* mask, int* d_any_active, float* d_prob_out, cudaStream_t stream);
+// Self-contained for active and inactive rows: inactive rows (mask[row]==0) unpack
+// keep[row*768..+768) (FP16 -> FP32) directly into out without touching z1/z2/r1/r2.
 void launch_lc(const uint16_t* blob, int m, int pair, const uint8_t* mask, const float* z1, const float* z2,
-               const float* r1, const float* r2, const uint16_t* keep, float* out, cudaStream_t stream);
+               const float* r1, const float* r2, const uint16_t* keep, float* out, cudaStream_t stream,
+               bool use_silu = false);
+// Lightweight depth-contrastive extrapolation:
+//   z_out = z_deep + gamma * (z_deep - z_base) for active rows (mask==nullptr or mask[row]!=0).
+//   gamma == 0.0f or inactive rows copy z_deep verbatim (safe when z_out == z_deep).
+void launch_depth_contrastive_f32(const float* z_base, const float* z_deep, float* z_out,
+                                  int m, int width, float gamma, const uint8_t* mask,
+                                  cudaStream_t stream);
 // base=nullptr selects inline 2x1 mode (aligns v4 directly; inactive rows copy v4).
 void launch_cd(const uint16_t* blob, int m, const uint8_t* mask, const float* base, const float* v4,
                float* out, cudaStream_t stream);

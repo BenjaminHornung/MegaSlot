@@ -286,6 +286,55 @@ void test_nonzero_bridges() {
     v::lc_cpu(lc, 6, z1.data(), z2.data(), r1.data(), r2.data(), keep.data(), out.data());
     CHECK(out == keep);
 
+    // Wave-66 Track C: self-contained lc_batch_cpu contract over mixed active/inactive rows
+    // with garbage (NaN / -999) initial out; inactive rows must copy keep verbatim (incl. -0.0f)
+    // and never touch z1/z2/r1/r2.
+    {
+        constexpr int M = 4;
+        std::vector<float> z1b(M * latent, 0.f), z2b(M * latent, 0.f), keepb(M * latent, 0.f);
+        std::vector<float> r1b(M * experts, 0.f), r2b(M * experts, 0.f);
+        std::vector<float> outb(M * latent, std::numeric_limits<float>::quiet_NaN());
+        for (int row = 0; row < M; ++row) {
+            std::copy_n(z1.data(), latent, z1b.data() + size_t(row) * latent);
+            std::copy_n(z2.data(), latent, z2b.data() + size_t(row) * latent);
+            std::copy_n(r1.data(), experts, r1b.data() + size_t(row) * experts);
+            std::copy_n(r2.data(), experts, r2b.data() + size_t(row) * experts);
+            for (int i = 0; i < latent; ++i) {
+                keepb[size_t(row) * latent + i] = 0.125f + float(row) * 0.25f;
+            }
+            keepb[size_t(row) * latent] = -0.0f;
+        }
+        const std::array<uint8_t, M> mix_mask{0u, 1u, 0u, 1u};
+        v::lc_batch_cpu(lc, M, 7, mix_mask.data(), z1b.data(), z2b.data(), r1b.data(), r2b.data(),
+                        keepb.data(), outb.data());
+        for (int row = 0; row < M; ++row) {
+            const size_t off = size_t(row) * latent;
+            if (mix_mask[row] == 0u) {
+                CHECK(std::memcmp(outb.data() + off, keepb.data() + off, latent * sizeof(float)) == 0);
+            } else {
+                const double exp_row = (0.125 + double(row) * 0.25) + 0.125 * 0.5 * clamped * clamped;
+                CHECK(std::abs(outb[off + latent - 1] - exp_row) < 1e-6);
+                CHECK(std::memcmp(outb.data() + off, keepb.data() + off,
+                                  (latent - 1) * sizeof(float)) == 0);
+            }
+        }
+        // All-inactive batch with null z1/z2/r1/r2 and garbage out.
+        std::fill(outb.begin(), outb.end(), -999.f);
+        const std::array<uint8_t, M> zero_mask{0u, 0u, 0u, 0u};
+        v::lc_batch_cpu(lc, M, 7, zero_mask.data(), nullptr, nullptr, nullptr, nullptr,
+                        keepb.data(), outb.data());
+        CHECK(std::memcmp(outb.data(), keepb.data(), keepb.size() * sizeof(float)) == 0);
+        // mask==nullptr executes every row.
+        std::fill(outb.begin(), outb.end(), -999.f);
+        v::lc_batch_cpu(lc, M, 7, nullptr, z1b.data(), z2b.data(), r1b.data(), r2b.data(),
+                        keepb.data(), outb.data());
+        for (int row = 0; row < M; ++row) {
+            const size_t off = size_t(row) * latent;
+            const double exp_row = (0.125 + double(row) * 0.25) + 0.125 * 0.5 * clamped * clamped;
+            CHECK(std::abs(outb[off + latent - 1] - exp_row) < 1e-6);
+        }
+    }
+
     std::array<float, dim> base{}, ghost{}, draft{};
     base.fill(0.25f);
     ghost.fill(0.5f);

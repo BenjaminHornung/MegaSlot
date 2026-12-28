@@ -4,6 +4,7 @@
 #include "nemochonk_infgram_drafter.hpp"
 #ifndef NEFON_INFGRAM_ADAPTER_ONLY
 #include "constrained_grammar.hpp"
+#include "nemochonk_spec_grammar.hpp"
 #include "effort_log.hpp"
 #include "evict_planner.hpp"
 #include "gpu_telemetry.hpp"
@@ -1907,6 +1908,15 @@ public:
     }
 
     const ConstrainedGrammar* grammar() const noexcept { return grammar_.get(); }
+
+    // Packet #18 / 3D: speculation inside the constrained body. Both calls leave the grammar state untouched.
+    bool can_speculate() const noexcept { return grammar_ && phase_ == Phase::Constrained && !grammar_->finished(); }
+    int legal_draft_prefix(const int32_t* drafts, int K) {
+        return can_speculate() ? spec_grammar::legal_prefix(*grammar_, drafts, K) : 0;
+    }
+    void fill_row_masks(const int32_t* drafts, int K, uint32_t* masks, int stride_words) {
+        (void)spec_grammar::plan_rows(*grammar_, drafts, K, masks, stride_words);
+    }
 
 private:
     ConstrainedGrammar::Ptr grammar_;

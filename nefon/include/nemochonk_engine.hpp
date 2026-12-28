@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nemochonk_exemplar_draft.hpp"
 #include "arena_allocator.cuh"
 #include "cache_scout.hpp"
 #include "evict_planner.hpp"
@@ -27,6 +28,8 @@
 #include "nemochonk_v4_nested_adapter.cuh"
 #include "nemochonk_v4_speed_bridges.cuh"
 #include "nemochonk_v4_prefix_cache.hpp"
+#include "nemochonk_dh16_token_recycling.hpp"
+#include "nemochonk_online_draft_ttt.hpp"
 #include "safetensors_loader.hpp"
 #include "session_parking.hpp"
 
@@ -446,6 +449,12 @@ public:
         v4_request_effort_scalar_ = std::isfinite(effort_scalar) ? std::clamp(effort_scalar, 0.0f, 1.0f) : 0.50f;
         v4_request_auto_tau_ = std::isfinite(auto_tau) ? std::clamp(auto_tau, 0.0f, 1.0f) : 0.675f;
     }
+    // Wave-65: resolve per-request V4EffortLoopPolicy via v4_nested::resolve_v4_effort_policy.
+    void set_v4_request_effort_tier(v4_nested::V4EffortTier tier) noexcept;
+    v4_nested::V4EffortTier v4_request_effort_tier() const noexcept { return v4_request_effort_tier_; }
+    const v4_nested::V4EffortLoopPolicy& active_v4_effort_policy() const noexcept { return v4_request_policy_; }
+    // Wave-65: optional lossless DH16 token recycling (NEFON_DH16_RECYCLING=1; 0 B when off).
+    size_t propose_dh16_recycled_candidates(int64_t prev_global_id, int64_t* out_global_ids, size_t max_out) noexcept;
     float active_v4_pre_block2_tau() const noexcept {
         return v4_pre_block2_tau_explicit_ ? v4_pre_block2_tau_ : v4_request_auto_tau_;
     }
@@ -596,6 +605,17 @@ public:
         const NemoChonkSampleParams& sp,
         bool return_logits = false,
         int top_logprobs = 0);
+
+    // Packet #18 / 3D: legal-token masks for the rows of the NEXT verify_draft_tokens_sampled() call, so that
+    // grammar-constrained output (response_format) can be speculated. One-shot: the next call consumes it.
+    // `fill(masks, stride_words, K)` runs on the host while the verify graph is in flight. It writes rows 0..K
+    // (row i = legal set after drafts[0..i)) and must not touch the GPU.
+    using VerifyRowMaskFill = std::function<void(uint32_t* masks, int stride_words, int K)>;
+    void set_next_verify_row_masks(int stride_words, VerifyRowMaskFill fill);
+    bool can_verify_masked(int draft_k) const noexcept {
+        return initialized_ && opt_.enable_spec_verify && gdp_ring_slots_ > 1 && draft_k > 0 &&
+               draft_k <= verify_capacity() && cur_pos_ + draft_k + 1 <= max_seq_len_;
+    }
 
     // GPU top-k logprobs (NEFON_GPU_TOPK_LOGPROBS). When a verify call gets top_logprobs > 0 with
     // return_logits == false, rows [0..accepted] of host_verify_topk_logprobs() hold the emitted token's
@@ -842,6 +862,7 @@ private:
         bool stride_is_refresh = false;
         int stride_r_base = -2; // -2=non-stride, -1=pure_stride refresh, >=0=pure_stride reuse r_base
         bool v4_active = true;
+        int v4_k_micro = 1;
         float v4_gate_tau = -1.0f;
         uint64_t last_use = 0;
     };
@@ -917,6 +938,7 @@ private:
         bool stride_is_refresh = false;
         int stride_r_base = -2; // -2=non-stride, -1=pure_stride refresh, >=0=pure_stride reuse r_base
         bool v4_active = true;
+        int v4_k_micro = 1;
         float v4_gate_tau = -1.0f;
         uint64_t last_use = 0;
     };
@@ -1615,7 +1637,8 @@ private:
         // Wave-47A: V4-Nested-Exact 2x1 micro-pass flags (default false = zero overhead).
         bool gdp_use_v4_m2_lane = false,
         bool dsa_read_only = false,
-        half* defer_wo_f16_dst = nullptr);
+        half* defer_wo_f16_dst = nullptr,
+        const void* defer_wo_scratch_lim = nullptr);
     void run_block_multi(
         int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
         const float* next_r1, const float* next_nw1, float* next_out1,
@@ -2297,6 +2320,10 @@ private:
     int32_t* h_sample_draft_ids_ = nullptr;   // [MAX_SPEC_K] pinned host staging for async H2D (A5)
     GpuSampleRowOut* d_sample_out_ = nullptr; // [MAX_SPEC_K + 1] device output for GPU sampler
     GpuSampleRowOut* h_sample_out_ = nullptr; // [MAX_SPEC_K + 1] pinned host output for GPU sampler
+    VerifyRowMaskFill next_row_mask_fill_;    // packet #18 / 3D, see set_next_verify_row_masks()
+    uint32_t* h_row_masks_ = nullptr;         // pinned [MAX_SPEC_K + 1][row_mask_stride_]
+    uint32_t* d_row_masks_ = nullptr;
+    int row_mask_stride_ = 0;
     // Allocated outside arena_ so the .mslot arena layout does not change.
     bool gpu_topk_logprobs_enabled_ = false;  // NEFON_GPU_TOPK_LOGPROBS
     TopKLogprobRowOut* d_verify_topk_lp_ = nullptr; // [verify_buf_rows_]
@@ -2667,6 +2694,24 @@ private:
     // ---- Wave-29 Opt-In Hooks: Online Draft-TTT (W28-4), EG-Looper (W29-6), LongCtx8MHub (W29B-4) ----
     void release_online_ttt() noexcept;
     void maybe_push_online_ttt_reject(int n_acc, int K, int32_t target_global_id, int64_t draft_global_id);
+    // Packet #18: Exemplar Draft Memory (NEFON_EDM_DRAFT: 0 = off, 1 = correct drafts, 2 = observe only and report R).
+    void init_exemplar_draft_if_enabled();
+    void release_exemplar_draft() noexcept;
+    void observe_exemplar_draft(const int64_t* draft_ids, int K, int n_acc, int64_t correction);
+    // Wave-65: non-blocking 64-slot pinned-FP16 async ring (NEFON_ONLINE_TTT_ASYNC_RING=1).
+    void init_online_ttt_async_if_enabled();
+    void release_online_ttt_async() noexcept;
+    void flush_online_ttt_async_pending() noexcept;
+    void maybe_push_online_ttt_async_sample(
+        int row_idx, bool accepted, int32_t target_global_id, int64_t draft_global_id,
+        const TopKLogprobRowOut* topk_row, const float* row_logits_f32) noexcept;
+    void maybe_upload_online_ttt_snapshot_async() noexcept;
+    // Wave-65: DH16 token recycling (NEFON_DH16_RECYCLING=1).
+    void init_dh16_recycling_if_enabled();
+    void release_dh16_recycling() noexcept;
+    void record_dh16_recycling_feedback(
+        int64_t prev_global_id, int64_t rejected_draft_global_id, bool rejected,
+        float delta_t_moe_ms, float tps) noexcept;
     void maybe_step_eg_looper(int block_idx, const float* d_topk_weights_row, int k);
     void init_longctx_8m_hub_if_enabled();
     void log_and_reset_longctx_8m_stats() noexcept;
@@ -2685,9 +2730,44 @@ private:
     bool online_draft_ttt_enabled_ = false;
     std::unique_ptr<online_ttt::OnlineDraftTTTService<8, 256, 3072, 32, uint16_t>> online_ttt_;
     std::unordered_map<uint32_t, int32_t> dh16_global_to_local_;
+    std::vector<uint32_t> dh16_local_to_global_host_;
     std::vector<float> online_ttt_h_host_;
+    std::unique_ptr<edm::Memory> edm_;
+    bool edm_apply_ = false;
+    float edm_tau_ = 0.85f;
+    int edm_draft_kvp_ = -1;             // MTP KV position of draft step 0 of the last draft_mtp() call
+    int32_t* d_edm_keys_ = nullptr;      // [768][256] dwords, INT8 keys, transposed
+    int32_t* d_edm_ring_ = nullptr;      // [16][768] dwords, the last DH16 inputs
+    edm::Meta* d_edm_meta_ = nullptr;
+    edm::Meta* h_edm_meta_ = nullptr;    // pinned
+    edm::Hit* h_edm_hits_ = nullptr;     // mapped [16], written by the kernel, read after the sync of draft_mtp()
+    edm::Hit* d_edm_hits_ = nullptr;
     uint64_t online_ttt_pushed_ = 0;
     uint64_t online_ttt_seq_ = 0;
+    // Wave-65: non-blocking 64-slot pinned-FP16 async ring + 304 KiB snapshot publisher.
+    bool online_ttt_async_ring_enabled_ = false;
+    uint16_t* h_online_ttt_fp16_slab_pinned_ = nullptr;
+    std::unique_ptr<online_ttt::AsyncFp16SampleRing64> online_ttt_async_ring_;
+    std::unique_ptr<online_ttt::Fp16SnapshotPublisher> online_ttt_fp16_pub_;
+    std::unique_ptr<online_ttt::OnlineDraftLoRA<online_ttt::kDhPubRank>> online_ttt_async_trainer_;
+    std::thread online_ttt_async_worker_;
+    std::atomic<bool> online_ttt_async_stop_{false};
+    cudaEvent_t online_ttt_slot_ev_[online_ttt::kAsyncRingSlots]{};
+    online_ttt::AsyncSampleMeta online_ttt_pending_meta_[online_ttt::kAsyncRingSlots]{};
+    uint64_t online_ttt_async_write_idx_ = 0;
+    uint64_t online_ttt_async_commit_idx_ = 0;
+    uint16_t* h_online_ttt_pub_a_pinned_ = nullptr;
+    uint16_t* h_online_ttt_pub_b_pinned_ = nullptr;
+    uint16_t* d_online_ttt_pub_a_ = nullptr;
+    uint16_t* d_online_ttt_pub_b_ = nullptr;
+    uint64_t online_ttt_uploaded_gen_ = 0;
+    float online_ttt_pub_scale_ = 1.0f;
+    // Wave-65: DH16 token recycling (128 KiB host when enabled, 0 B VRAM).
+    bool dh16_recycling_enabled_ = false;
+    std::unique_ptr<dh16_recycling::Dh16TokenRecycler> dh16_recycler_;
+    uint64_t dh16_recycle_proposed_ = 0;
+    // Wave-65: Dense-MTP EXL3 non-temporal load override (-1 default, 0 disable NT, 1 force NT).
+    int mtp_dense_nt_override_ = -1;
     bool eg_looper_enabled_ = false;
     std::unique_ptr<eg_looper::EgLooperController> eg_looper_;
     std::vector<float> eg_looper_w_host_;
@@ -2708,6 +2788,16 @@ private:
         const float* retl = nullptr;
     };
     bool v4_loop_enabled_ = false;
+    bool v4_none_adaptive_ = false;
+    bool v4_allow_macro_ = false;
+    bool v4_lc_use_silu_ = false;
+    float v4_dc_gamma_ = 0.0f;
+    float v4_dc_alpha_ = 0.10f;
+    bool v4_gate_h1_only_ = true;
+    bool v4_request_policy_set_ = false;
+    v4_nested::V4EffortTier v4_request_effort_tier_ = v4_nested::V4EffortTier::Medium;
+    v4_nested::V4EffortLoopPolicy v4_request_policy_{};
+    float* d_v4_dc_base_ = nullptr;
     bool v4_skip_on_effort_none_ = false;
     bool v4_skip_request_ = false;
     float v4_proxy_early_exit_tau_ = 0.0f;
@@ -3013,6 +3103,9 @@ private:
         const void* streams_ptr = nullptr;
         const void* streams_hi_ptr = nullptr;
         const void* streams_lo_ptr = nullptr;
+        int eff_k_micro = 2;
+        bool restore_rows = false;
+        bool v4_lc_use_silu = false;
         bool operator==(const Seg8mV4PairGraphKey&) const = default;
     };
     struct Seg8mV4PairGraphEntry {
