@@ -1316,6 +1316,8 @@ inline const std::vector<Spec>& registry() {
                        "Native-Linux pack / B: VRAM added to the mirror, allocated outside the arena (448 = all KV rows of a 262,144-token context in VRAM during decode; default 0)"),
         detail::mk_bool("NEFON_DSA_UNION_BITMAP", "0",
                         "Native-Linux pack / C: exact union of the DSA top-k rows in one bitmap kernel instead of 13 radix-sort kernels (host KV only; same rows; default 0)"),
+        detail::mk_bool("NEFON_PREFIX_SNAP_INLINE", "0",
+                        "Native-Linux pack / D: take the prefix snapshot out of the running prefill pass instead of splitting the pass at the last 256-token boundary (one trunk pass less per turn; default 0)"),
         detail::mk_bool("NEFON_DSA_LITETOPK_UNION", "0",
                         "Wave-59: opt-in DSA LiteTopK union selection for spec-decode verify packets (default 0)"),
         detail::mk_bool("NEFON_8M_GSK_DOUBLE_BUF", "0",

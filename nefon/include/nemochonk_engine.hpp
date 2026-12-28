@@ -2128,6 +2128,22 @@ private:
     int32_t* d_gdp_wy_accept_count_ = nullptr;
     float* d_gdp_state_ = nullptr;       // [gdp_ring_slots_, gdp_state_elems_]
     float* d_gdp_conv_state_ = nullptr;  // [gdp_ring_slots_, gdp_conv_elems_]
+
+    // Native-Linux pack / D (NEFON_PREFIX_SNAP_INLINE): a prefix snapshot needs the recurrent state at a 256-token boundary.
+    // Instead of ending the prefill pass there and running the tail as a second pass, only the GDP recurrence stops at
+    // the boundary: its state is copied to a ring slot that is idle during prefill, everything else runs in one pass.
+    bool snap_inline_ = false;
+    bool snap_saving_ = false;           // save_prefix_boundaries reads snap_slot() and d_snap_trunk_hidden_
+    int snap_split_pos_ = -1;            // boundary inside the running pass (absolute position), -1 = none
+    float* d_snap_trunk_hidden_ = nullptr;
+    bool snap_inline_usable() const noexcept;
+    int snap_slot() const noexcept { return (gdp_ring_slot_ + 1) % std::max(1, gdp_ring_slots_); }
+    // Rows of a pass [past_len, past_len + M) that lie before the boundary, 0 if the boundary is not inside.
+    int snap_split_rows(int past_len, int M) const noexcept {
+        return (snap_split_pos_ > past_len && snap_split_pos_ < past_len + M) ? snap_split_pos_ - past_len : 0;
+    }
+    void copy_gdp_layer_to_snap_slot(float* ssm, size_t ssm_stride, float* conv, size_t conv_stride);
+    void copy_snap_trunk_hidden(const float* d_hidden_rows, int first_pos, int rows);
     int8_t* d_gdp_state_q_ = nullptr;
     float* d_gdp_state_s_ = nullptr;
 

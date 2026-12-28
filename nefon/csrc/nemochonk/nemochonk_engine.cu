@@ -4121,7 +4121,7 @@ bool NemoChonkEngine::prefill_chunk_graph_segment_ok(
         return false;
     }
     if (batch_m <= 8 || audit_dumper_.enabled() ||
-        kv_prefetch_active_) {
+        kv_prefetch_active_ || snap_split_rows(past_len, batch_m) > 0) {
         return false;
     }
     if (gdp_cder_mode_ == 1 && (past_len + batch_m) > 262144) {
@@ -8131,6 +8131,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             std::fflush(stderr);
         }
         d_last_trunk_hidden_ = arena_.alloc_typed<float>(size_t(H), "last_trunk_hidden");
+        snap_inline_ = resolve_bool_env("NEFON_PREFIX_SNAP_INLINE", false);
+        if (snap_inline_) d_snap_trunk_hidden_ = arena_.alloc_typed<float>(size_t(H), "snap_trunk_hidden");
         d_mtp_hidden_        = arena_.alloc_typed<float>(size_t(H), "mtp_hidden");
         d_mtp_x_             = arena_.alloc_typed<float>(size_t(H), "mtp_x");
         d_mtp_res_           = arena_.alloc_typed<float>(size_t(H), "mtp_res");
@@ -21029,6 +21031,31 @@ struct Exl3ReverseMScope {
 };
 }  // namespace
 
+bool NemoChonkEngine::snap_inline_usable() const noexcept {
+    // Batch mode keeps other sequences in the ring slots, V4 has its own state lanes and a K=1 prefix mode.
+    return snap_inline_ && gdp_ring_slots_ > 1 && d_gdp_state_ && d_gdp_conv_state_ && d_snap_trunk_hidden_ &&
+           !batch_slab_mode_ && !in_guest_mode_ && !v4_loop_enabled_ && !audit_dumper_.enabled();
+}
+
+void NemoChonkEngine::copy_gdp_layer_to_snap_slot(float* ssm, size_t ssm_stride, float* conv, size_t conv_stride) {
+    const size_t from = d_gdp_ring_slot_ ? size_t(gdp_ring_slot_ % std::max(1, gdp_ring_slots_)) : 0, to = size_t(snap_slot());
+    const size_t ssm_elems = size_t(cfg_.gdp_n_v_heads) * size_t(cfg_.gdp_v_head_dim) * size_t(cfg_.gdp_qk_head_dim);
+    const size_t row = size_t(cfg_.gdp_n_qk_heads) * size_t(cfg_.gdp_qk_head_dim) * size_t(1 + cfg_.gdp_num_householder) +
+                       size_t(cfg_.gdp_n_v_heads) * size_t(cfg_.gdp_num_householder) * size_t(cfg_.gdp_v_head_dim);
+    HF_CUDA_CHECK(cudaMemcpyAsync(ssm + to * ssm_stride, ssm + from * ssm_stride, ssm_elems * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(conv + to * conv_stride, conv + from * conv_stride,
+                                  row * size_t(cfg_.gdp_conv_state_len()) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+}
+
+// Final hidden state of the last row before the boundary (MTP continues from it after a restore).
+void NemoChonkEngine::copy_snap_trunk_hidden(const float* d_hidden_rows, int first_pos, int rows) {
+    const int r = snap_split_pos_ - 1 - first_pos;
+    if (snap_split_pos_ < 0 || !d_snap_trunk_hidden_ || r < 0 || r >= rows) return;
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_snap_trunk_hidden_, d_hidden_rows + size_t(r) * size_t(cfg_.dim),
+                                  size_t(cfg_.dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+}
+
 void NemoChonkEngine::run_mixer(
     const BlockWeights& bw, int M, int past_len, bool save_spec_hist,
     bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
@@ -21054,6 +21081,7 @@ void NemoChonkEngine::run_mixer(
         const int R_HH = cfg_.gdp_num_householder;
         const int CK   = cfg_.gdp_conv_kernel_size;
         const int C    = QK_H * DK + QK_H * R_HH * DK + V_H * R_HH * DV;
+        const int snap_rows = save_spec_hist ? 0 : snap_split_rows(past_len, M); // native-linux pack / D
 
         size_t eff_conv_stride = gdp_conv_elems_;
         size_t eff_ssm_stride  = gdp_state_elems_;
@@ -21110,7 +21138,7 @@ void NemoChonkEngine::run_mixer(
                         return s ? std::atoi(s) : 0;
                     }();
                     if (gdp_4out_bf16_ && !pageable_8m_runtime_active() && env_exl3_cublas == 0 && M >= 256 &&
-                        !save_spec_hist && conv_hist == nullptr && ssm_hist == nullptr && CK == 4 &&
+                        snap_rows == 0 && !save_spec_hist && conv_hist == nullptr && ssm_hist == nullptr && CK == 4 &&
                         !audit_dumper_.enabled() &&
                         !(M >= 16 && runtime_lora_effective_active() && runtime_lora_max_rank_ > 0) &&
                         gdp_wy_wmma_c16_ && (M % gdp_wy_wmma::kChunkC) == 0 &&
@@ -21335,7 +21363,7 @@ void NemoChonkEngine::run_mixer(
         const int wo_row_cols = V_H * DV;
         const size_t wo_avail_sc_bytes = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
         const bool wo_fused_i8_on =
-            defer_wo_f16_dst == nullptr &&
+            defer_wo_f16_dst == nullptr && snap_rows == 0 &&
             wo_fused_i8_env && wo_mr_wht_i8_env && !gdp_use_v4_m2_lane && d_batch_pkt == nullptr &&
             !kv_prefetch_active_ && d_scratch_bf16_ != nullptr &&
             d_buf_gdp_out_ != nullptr && d_buf_zgate_ != nullptr && d_sublayer_y_ != nullptr &&
@@ -21351,6 +21379,31 @@ void NemoChonkEngine::run_mixer(
             hf::exl3_mr_wht_i8_prefill_eligible(bw.gdp_wo.exl3, M, wo_avail_sc_bytes);
         bool wo_prequant_gem = false;
 
+        // Native-Linux pack / D: with a snapshot boundary inside the pass the recurrence below runs twice, on the rows before
+        // and after it. The per-row buffers move along; projections, gates and the output GEMM still see all M rows.
+        const int M_pass = M;
+        const auto shift_rows = [&](int n) {
+            const ptrdiff_t r = n;
+            d_buf_qkv_ += r * C;
+            d_buf_decay_ += r * V_H;
+            d_buf_g_ += r * V_H;
+            d_buf_beta_ += r * V_H * R_HH;
+            d_buf_beta_sig_ += r * V_H * R_HH;
+            d_buf_gdp_out_ += r * V_H * DV;
+            if (d_buf_zgate_) d_buf_zgate_ += r * V_H * DV;
+        };
+        struct RowGuard { // the launches below throw on error
+            const decltype(shift_rows)& shift; int moved = 0;
+            ~RowGuard() { if (moved) shift(-moved); }
+        } row_guard{shift_rows};
+        for (int seg = snap_rows > 0 ? 0 : 1; seg < 2; ++seg) {
+        if (snap_rows > 0) {
+            M = seg == 0 ? snap_rows : M_pass - snap_rows;
+            if (seg == 1) {
+                shift_rows(snap_rows);
+                row_guard.moved = snap_rows;
+            }
+        }
         if (d_batch_pkt != nullptr) {
             BatchGdpDeltaOut layer_delta{};
             const BatchGdpDeltaOut* delta_ptr = nullptr;
@@ -21751,6 +21804,13 @@ void NemoChonkEngine::run_mixer(
             }
             if (prof_chunk_active_) prof_mark(kProfGdpGateNorm);
         }
+        // The boundary can also be the seam between two 2,048-row chunks of a super-batch.
+        if (!save_spec_hist && snap_split_pos_ == past_len + row_guard.moved + M) {
+            copy_gdp_layer_to_snap_slot(ssm_st, eff_ssm_stride, conv_st, eff_conv_stride);
+        }
+        } // seg
+        if (row_guard.moved) { shift_rows(-row_guard.moved); row_guard.moved = 0; }
+        M = M_pass;
         if (defer_wo_f16_dst != nullptr) {
             const size_t n = size_t(M) * size_t(V_H * DV);
             v4_speed_f32_to_f16_kernel<<<static_cast<unsigned>((n + 255ULL) / 256ULL), 256, 0, stream_>>>(
@@ -28634,6 +28694,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
                     }
                 }
             }
+            copy_snap_trunk_hidden(d_mixed_, past_len + off, cm);
             if (mtp_.loaded && d_last_trunk_hidden_) {
                 HF_CUDA_CHECK(cudaMemcpyAsync(
                     d_last_trunk_hidden_, d_mixed_ + size_t(cm - 1) * size_t(H),
@@ -30320,6 +30381,7 @@ void NemoChonkEngine::forward_chunk(
     }
 
     // Save trunk hidden state(s) for MTP-3 before LM head
+    if (!save_spec_hist) copy_snap_trunk_hidden(d_mixed_, past_len, M);
     if (mtp_.loaded) {
         if (save_spec_hist && d_verify_hiddens_ && M <= verify_buf_rows_) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -30821,8 +30883,11 @@ void NemoChonkEngine::eval_prefill(
             ++next_snap_idx;
         }
         // Align chunk when crossing an explicit cache_control boundary or the final 256-token boundary.
-        if (next_snap_idx < snap_targets.size() && cur_pos_ + m > snap_targets[next_snap_idx]) {
-            m = snap_targets[next_snap_idx] - cur_pos_;
+        // Native-Linux pack / D: one boundary per pass may stay inside it, a second one ends the pass as before.
+        const bool snap_inside = snap_inline_usable() && m > 8;
+        const size_t snap_end_idx = next_snap_idx + (snap_inside ? 1u : 0u);
+        if (snap_end_idx < snap_targets.size() && cur_pos_ + m > snap_targets[snap_end_idx]) {
+            m = snap_targets[snap_end_idx] - cur_pos_;
         }
         // Fill the hot tier, including a sub-chunk tail, before switching tiers.
         // All final-step, snapshot and peek metadata must use the clipped size.
@@ -30855,8 +30920,13 @@ void NemoChonkEngine::eval_prefill(
             m = v4_scratch_rows_;
         }
         const bool is_last = (off + m == rem);
+        // m is final here (tier, decensor and V4 limits applied): keep the boundary only if it is still inside the pass.
+        snap_split_pos_ = (snap_inside && next_snap_idx < snap_targets.size() &&
+                           snap_targets[next_snap_idx] < cur_pos_ + m) ? snap_targets[next_snap_idx] : -1;
+        const int split_pos = snap_split_pos_;
         const bool is_snap_boundary =
-            (next_snap_idx < snap_targets.size() && cur_pos_ + m == snap_targets[next_snap_idx]);
+            (next_snap_idx + (split_pos >= 0 ? 1u : 0u) < snap_targets.size() &&
+             cur_pos_ + m == snap_targets[next_snap_idx + (split_pos >= 0 ? 1u : 0u)]);
         const int64_t peek_next = (off + m < rem) ? tokens[eval_offset + off + m] : -1;
         const int chunk_start_pos = cur_pos_;
         const std::function<bool()> mid_chunk_cancel =
@@ -30888,18 +30958,33 @@ void NemoChonkEngine::eval_prefill(
             }
         } catch (const NemoChonkCancelled&) {
             // Clear touched resident blocks on mid-chunk cancel and reset cleanly to COLD.
+            snap_split_pos_ = -1;
             dirty_kv_write(chunk_start_pos, m, (has_mtp() && chunk_start_pos > 0) ? (chunk_start_pos - 1) : 0, m + 1);
             reset_sequence();
             throw;
         } catch (...) {
+            snap_split_pos_ = -1;
             clear_session_on_error();
             throw;
         }
+        snap_split_pos_ = -1;
         if (prof_chunk_active_) {
             prof_flush();
             prof_chunk_active_ = false;
             prof_tokens_ += m;
             ++prof_chunks_;
+        }
+        if (split_pos >= 0) {
+            // KV and index rows are append-only, so they can be saved now. The recurrent state and the trunk hidden of
+            // the boundary were set aside during the pass.
+            w51_flush_deferred_ladder();
+            const auto t0 = std::chrono::steady_clock::now();
+            struct Saving { bool& on; ~Saving() { on = false; } } saving{snap_saving_};
+            snap_saving_ = true;
+            save_prefix_boundaries(last_snap_pos, split_pos, -1, CkptKind::Prompt);
+            w51_ladder_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            last_snap_pos = split_pos;
+            ++next_snap_idx;
         }
         // Design B: 8K prefill checkpoint ladder at natural super-batch ends (no extra chunk splits).
         const bool ladder = want_prefix_snap &&
@@ -34408,7 +34493,7 @@ void NemoChonkEngine::save_prefix_state_at_slot(
     st_off += c_bytes;
     if (has_mtp() && d_last_trunk_hidden_) {
         const size_t h_bytes = size_t(cfg_.dim) * sizeof(float);
-        HF_CUDA_CHECK(cudaMemcpyAsync(dst_raw + st_off, d_last_trunk_hidden_, h_bytes,
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst_raw + st_off, snap_saving_ ? d_snap_trunk_hidden_ : d_last_trunk_hidden_, h_bytes,
                                       cudaMemcpyDeviceToHost, stream_));
         st_off += h_bytes;
     }
@@ -34800,7 +34885,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         if (!capture_state) break;
         const int boundary_pos = (be.b + 1) * PREFIX_BLOCK_TOKENS;
         if (boundary_pos == new_pos) {
-            save_prefix_state_at_slot(be.h, boundary_pos, gdp_ring_slot_, kind);
+            save_prefix_state_at_slot(be.h, boundary_pos, snap_saving_ ? snap_slot() : gdp_ring_slot_, kind);
         } else if (!(gdp_wy_shadow_active_ && !gdp_wy_shadow_batch_only_) && ring_base_slot >= 0 && boundary_pos > old_pos && boundary_pos < new_pos) {
             const int step_idx = boundary_pos - old_pos - 1;
             if (step_idx >= 0 && step_idx < gdp_ring_slots_) {
