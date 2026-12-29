@@ -5799,12 +5799,34 @@ __device__ __forceinline__ uint16_t exl3_mul1_direct_u8_pair(uint32_t w0, uint32
     return static_cast<uint16_t>(exl3_mul1_direct_u8_val<H0>(w0) | (exl3_mul1_direct_u8_val<H1>(w1) << 8));
 }
 
+static inline bool exl3_parse_bool_env_ci(const char* name, bool def_val = false) {
+    const char* s = hf::env::get(name);
+    if (!s || s[0] == '\0') return def_val;
+    auto eq_ci = [](const char* a, const char* b) -> bool {
+        while (*a && *b) {
+            unsigned char ca = static_cast<unsigned char>(*a++);
+            unsigned char cb = static_cast<unsigned char>(*b++);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(s, "0") || eq_ci(s, "false") || eq_ci(s, "off") || eq_ci(s, "no")) return false;
+    if (eq_ci(s, "1") || eq_ci(s, "true") || eq_ci(s, "on") || eq_ci(s, "yes")) return true;
+    return s[0] != '0';
+}
+
+// Wave-73: Opt-in expanded routed-MoE W2 BK=64 IU8 coverage (hot BM=256 + non-hot BM=128).
+// Default 0 = legacy behavior (off unless NEFON_EXL3_MOE_PF_W2_IU8=1 selects hot BM=256 only).
+static inline bool exl3_moe_pf_w2_iu8_all_enabled() {
+    static const bool en = exl3_parse_bool_env_ci("NEFON_EXL3_MOE_PF_W2_IU8_ALL", false);
+    return en;
+}
+
 // Sprint-2B: Opt-in routed-MoE W2 BK=64 IU8 prefill (K_BITS=15, default 0 = legacy FP16 W2).
 static inline bool exl3_moe_pf_w2_iu8_enabled() {
-    static const bool en = []() {
-        const char* s = hf::env::get("NEFON_EXL3_MOE_PF_W2_IU8");
-        return (s && s[0] != '\0' && s[0] != '0');
-    }();
+    static const bool en = exl3_parse_bool_env_ci("NEFON_EXL3_MOE_PF_W2_IU8", false) ||
+                           exl3_moe_pf_w2_iu8_all_enabled();
     return en;
 }
 
@@ -7200,6 +7222,9 @@ static inline int exl3_prefill_hip_wgp_count() noexcept {
 //   - Reads 2x uint4 (16 halfs) per thread once into registers -> __syncthreads() ->
 //   - Writes 1x uint4 (16 signed int8_t) into bytes [0..127] of that same 256 B slot.
 //   - Writes float s_x at byte +128 and int32_t row_sum at byte +132 of (kb=0, r).
+// PAIRS = 2 for hot BM=256 pairs (entry u plus its u+1 partner), 1 for non-hot BM=128 single tiles
+// so bucket(0)/bucket(1) never read uniq_cnt[u+1] / uniq_base[u+1].
+template <int PAIRS = 2>
 __global__ __launch_bounds__(256)
 void exl3_moe_w2_iu8_bm256_quant_kernel(
     half* __restrict__ a1_blk_inplace,
@@ -7210,15 +7235,16 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
     const int32_t* __restrict__ uniq_base,
     int E
 ) {
+    static_assert(PAIRS == 1 || PAIRS == 2, "only single non-hot (1) and hot pair (2) layouts exist");
     const int n_uniq = *num_uniq;
     for (int u_raw = int(blockIdx.y); u_raw < n_uniq; u_raw += int(gridDim.y)) {
         const int u = uniq_idx ? uniq_idx[u_raw] : u_raw;
         const int e = uniq_e[u];
         const int cnt0 = uniq_cnt[u];
         if (e < 0 || e >= E || cnt0 <= 0) continue;
-        const int cnt1 = uniq_cnt[u + 1];
+        const int cnt1 = (PAIRS == 2) ? uniq_cnt[u + 1] : 0;
         const int base0 = uniq_base[u];
-        const int base1 = uniq_base[u + 1];
+        const int base1 = (PAIRS == 2) ? uniq_base[u + 1] : base0;
 
         const int tid = static_cast<int>(threadIdx.x);
         const int lane = tid & 31;
@@ -7249,9 +7275,9 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
         __shared__ int32_t s_ired[8];
         __shared__ float s_inv_scale;
 
-        const int total_r = cnt0 + ((cnt1 > 0) ? cnt1 : 0);
+        const int total_r = cnt0 + ((PAIRS == 2 && cnt1 > 0) ? cnt1 : 0);
         for (int rr = static_cast<int>(blockIdx.x); rr < total_r; rr += static_cast<int>(gridDim.x)) {
-            const bool is_t1 = (rr >= cnt0);
+            const bool is_t1 = (PAIRS == 2) && (rr >= cnt0);
             const int cnt = is_t1 ? cnt1 : cnt0;
             const int r = is_t1 ? (rr - cnt0) : rr;
             const int base = is_t1 ? base1 : base0;
@@ -7344,8 +7370,11 @@ void exl3_moe_w2_iu8_bm256_quant_kernel(
 // W58: plain fold for unchanged W1 producers (no odd-chunk sign inversion).
 // One wave owns 16 rows x 128 columns. Transposed WMMA makes each lane's
 // activation row, scale and zero-point correction common to all eight tiles.
-template <bool INTERLEAVE, bool PER_KB = false, bool FOLD = false>
-__global__ __launch_bounds__((PER_KB && !FOLD) ? 1024 : 512, PER_KB ? 1 : 2)
+// Wave-73: BM = 256 -> hot bucket(2) pair geometry (2 plan entries, 2 strips per wave @ 512t or
+// 1 strip @ 1024t PER_KB); BM = 128 -> bounds-safe non-hot single-tile geometry (1 plan entry,
+// 1 strip, 1 A load pass @ 512t, never reads uniq_cnt[u+1] / uniq_base[u+1]).
+template <bool INTERLEAVE, bool PER_KB = false, bool FOLD = false, int BM = 256>
+__global__ __launch_bounds__((BM == 256 && PER_KB && !FOLD) ? 1024 : 512, (BM == 256 && PER_KB) ? 1 : 2)
 void exl3_moe_w2_iu8_bm256_k15_kernel(
     const uint8_t* __restrict__ a1_q_blk,
     const int32_t* __restrict__ num_uniq,
@@ -7373,19 +7402,21 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
     using i8x16_t = exl3_i8x16_t;
     using i32x8_t = exl3_i32x8_t;
 
-    // W54A thread -> work geometry (both instantiations share one body; see the comment above).
-    static_assert(!FOLD || PER_KB);
-    constexpr int T      = (PER_KB && !FOLD) ? 1024 : 512;
-    constexpr int WAVES  = T / 32;                 // 32 | 16
-    constexpr int WPN    = WAVES / 8;              // B-loader waves per 16-wide N tile: 4 | 2
-    constexpr int SUB    = 32 / WAVES;             // B tiles per wave per BK=64 step: 1 | 2
-    constexpr int STRIPS = (WAVES >= 32) ? 1 : 2;  // 16-row strips per compute wave
-    constexpr int A_ROWS = T / 4;                  // A rows per load pass: 256 | 128
-    constexpr int A_PASS = 256 / A_ROWS;           // A load passes per thread: 1 | 2
-    constexpr int EP_RW  = 128 / WAVES;            // epilogue rows per wave: 4 | 8
-    static_assert(16 * (WAVES / 2) * STRIPS == 256, "BM=256 row coverage");
+    // W54A / Wave-73 thread -> work geometry (BM=256 and BM=128 share one body).
+    static_assert(BM == 256 || BM == 128, "only hot pair (256) and non-hot (128) shapes exist");
+    static_assert(!FOLD || (PER_KB && BM == 256), "FOLD requires BM=256 and PER_KB=true");
+    constexpr int T      = (BM == 256 && PER_KB && !FOLD) ? 1024 : 512;
+    constexpr int WAVES  = T / 32;                       // 32 (BM=256 PER_KB !FOLD) | 16
+    constexpr int WPN    = WAVES / 8;                    // B-loader waves per 16-wide N tile: 4 | 2
+    constexpr int SUB    = 32 / WAVES;                   // B tiles per wave per BK=64 step: 1 | 2
+    constexpr int PAIRS  = BM / 128;                     // plan entries spanned: 2 | 1
+    constexpr int STRIPS = BM / (16 * (WAVES / 2));      // 128-row slots per compute wave: 2 | 1
+    constexpr int A_ROWS = T / 4;                        // A rows per load pass: 256 | 128
+    constexpr int A_PASS = BM / A_ROWS;                  // A load passes per thread: 1 | 2
+    constexpr int EP_RW  = 128 / WAVES;                  // epilogue rows per wave: 4 | 8
+    static_assert(16 * (WAVES / 2) * STRIPS == BM, "row coverage");
     static_assert(8 * WPN * SUB == 32, "32 B tiles per BK=64 step");
-    static_assert(A_ROWS * A_PASS == 256 && EP_RW * WAVES == 128, "A loader / epilogue coverage");
+    static_assert(A_ROWS * A_PASS == BM && EP_RW * WAVES == 128, "A loader / epilogue coverage");
 
     const int n_uniq = *num_uniq;
     if (n_uniq <= 0) return;
@@ -7442,9 +7473,10 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
         const int u = uniq_idx ? uniq_idx[u_raw] : u_raw;
         const int e = uniq_e[u];
         const int cnt0 = uniq_cnt[u];
-        const int cnt1 = uniq_cnt[u + 1];
         const int base0 = uniq_base[u];
-        const int base1 = uniq_base[u + 1];
+        // Only the hot pair geometry (PAIRS == 2) owns entry u+1; at PAIRS == 1 it is a different tile.
+        const int cnt1  = (PAIRS == 2) ? uniq_cnt[u + 1]  : 0;
+        const int base1 = (PAIRS == 2) ? uniq_base[u + 1] : base0;
         bool valid_tile = (e >= 0 && e < E && cnt0 > 0);
         const uint16_t* trellis = nullptr;
         const half* svh = nullptr;
@@ -7485,28 +7517,28 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
             const uint32_t kt_step_wpn_b = kt_step_b * static_cast<uint32_t>(WPN); // 2 tiles at 512t, 4 at 1024t
             const uint32_t kt_step4_b = kt_step_b << 2;
 #endif
-            const uint8_t* q_base[2] = {
-                a1_q_blk + static_cast<size_t>(base0) * (FF * 2ULL),
-                a1_q_blk + static_cast<size_t>(base1) * (FF * 2ULL),
-            };
-            const int cnt_arr[2] = {cnt0, (cnt1 > 0) ? cnt1 : 0};
-            const size_t a_kb_stride[2] = {
-                static_cast<size_t>(cnt_arr[0]) * 256ULL,
-                static_cast<size_t>(cnt_arr[1]) * 256ULL,
-            };
+            const uint8_t* q_base[PAIRS];
+            int cnt_arr[PAIRS];
+            size_t a_kb_stride[PAIRS];
+            bool v_a[PAIRS];
+            const uint8_t* a_row0[PAIRS];
             const int rrow = r_a & 127;                  // row inside the slot
-            const bool v_a[2] = {(rrow < cnt_arr[0]), (rrow < cnt_arr[1])};
-            const uint8_t* a_row0[2] = {
-                v_a[0] ? (q_base[0] + static_cast<size_t>(rrow) * 256ULL + c_a) : q_base[0],
-                v_a[1] ? (q_base[1] + static_cast<size_t>(rrow) * 256ULL + c_a) : q_base[1],
-            };
+            #pragma unroll
+            for (int s = 0; s < PAIRS; ++s) {
+                const int b_s = (s == 0) ? base0 : base1;
+                cnt_arr[s]     = (s == 0) ? cnt0 : ((cnt1 > 0) ? cnt1 : 0);
+                q_base[s]      = a1_q_blk + static_cast<size_t>(b_s) * (FF * 2ULL);
+                a_kb_stride[s] = static_cast<size_t>(cnt_arr[s]) * 256ULL;
+                v_a[s]         = (rrow < cnt_arr[s]);
+                a_row0[s]      = v_a[s] ? (q_base[s] + static_cast<size_t>(rrow) * 256ULL + c_a) : q_base[s];
+            }
 
             auto issue_a_loads = [&](int kb_idx, uint4 a_pf[A_PASS]) {
                 const size_t kb = static_cast<size_t>(kb_idx >> 1);
                 const size_t k_half = static_cast<size_t>(kb_idx & 1) << 6;
                 #pragma unroll
                 for (int p = 0; p < A_PASS; ++p) {
-                    const int s = (r_a + p * A_ROWS) >> 7;   // slot of this pass (compile-time)
+                    const int s = (PAIRS == 1) ? 0 : ((r_a + p * A_ROWS) >> 7);   // slot of this pass (compile-time)
                     a_pf[p] = v_a[s]
                         ? __ldg(reinterpret_cast<const uint4*>(a_row0[s] + kb * a_kb_stride[s] + k_half))
                         : make_uint4(0u, 0u, 0u, 0u);
@@ -7566,10 +7598,11 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                 const int r0 = (warp_m & 7) * 16 + hi;
                 #pragma unroll
                 for (int mi = 0; mi < STRIPS; ++mi) {
+                    const int slot_idx = (PAIRS == 1) ? 0 : (mi_c + mi);
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int ri = r0 + 2 * i;
-                        m_off[mi][i] = ((ri < cnt_arr[mi_c + mi]) ? ri : 0) * 256 + 128;
+                        m_off[mi][i] = ((ri < cnt_arr[slot_idx]) ? ri : 0) * 256 + 128;
                     }
                 }
             }
@@ -7581,7 +7614,8 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                     const size_t halfb = static_cast<size_t>((kb_idx & 1) << 3);
                     #pragma unroll
                     for (int mi = 0; mi < STRIPS; ++mi) {
-                        const uint8_t* mb = q_base[mi_c + mi] + kb_b * a_kb_stride[mi_c + mi] + halfb;
+                        const int slot_idx = (PAIRS == 1) ? 0 : (mi_c + mi);
+                        const uint8_t* mb = q_base[slot_idx] + kb_b * a_kb_stride[slot_idx] + halfb;
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const uint8_t* mp = mb + static_cast<size_t>(m_off[mi][i]);
@@ -7757,10 +7791,10 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
             // wave writes both of its strips (pass p == strip); at 1024t only the waves whose slot
             // mi_c == p write (STRIPS == 1). Readers and writers of both passes share every barrier.
             #pragma unroll
-            for (int p = 0; p < 2; ++p) {
+            for (int p = 0; p < PAIRS; ++p) {
                 const int m_cnt = cnt_arr[p];
                 if (m_cnt <= 0) break;
-                constexpr int kAcc = (STRIPS == 2) ? 1 : 0;       // accumulator strip index is p (512t) or 0 (1024t)
+                constexpr int kAcc = (STRIPS == 2) ? 1 : 0;       // accumulator strip index is p (512t) or 0 (1024t / BM=128)
                 const bool writer = (STRIPS == 2) || (mi_c == p);
                 if constexpr (FOLD) {
                     if ((warp_id >> 3) == p) {
@@ -7849,7 +7883,9 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
                         }
                     }
                 }
-                if (p == 0 && cnt_arr[1] > 0) cta_lds_barrier();
+                if constexpr (PAIRS == 2) {
+                    if (p == 0 && cnt_arr[1] > 0) cta_lds_barrier();
+                }
             }
         }
         if (u_raw + static_cast<int>(gridDim.y) < n_uniq) cta_lds_barrier();
@@ -8444,7 +8480,7 @@ bool launch_exl3_moe_w2_iu8_bm256(
 
     if (!a1_prequantized_per_kb) {
         const dim3 q_grid(32, static_cast<unsigned>(grid_u));
-        exl3_moe_w2_iu8_bm256_quant_kernel<<<q_grid, 256, 0, stream>>>(
+        exl3_moe_w2_iu8_bm256_quant_kernel<2><<<q_grid, 256, 0, stream>>>(
             a1_blk_inplace, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, E);
         HF_CUDA_CHECK(cudaPeekAtLastError());
     }
@@ -8452,7 +8488,7 @@ bool launch_exl3_moe_w2_iu8_bm256(
     const dim3 g_grid(L >> 7, static_cast<unsigned>(grid_u));
     const auto launch_gemm = [&]<bool INTERLEAVE, bool PER_KB, bool FOLD = false>() {
         constexpr int threads = PER_KB && !FOLD ? 1024 : 512;
-        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, FOLD><<<g_grid, threads, 0, stream>>>(
+        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, FOLD, 256><<<g_grid, threads, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(a1_blk_inplace),
             num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
             experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
@@ -8468,6 +8504,89 @@ bool launch_exl3_moe_w2_iu8_bm256(
             "[W58] W2 IU8 PER_KB plain fold dispatched (512 threads, unchanged W1)\n");
         (void)trace;
     } else if (exl3_mr_wht_i8_interleave_enabled()) {
+        if (a1_prequantized_per_kb) launch_gemm.template operator()<true, true>();
+        else                        launch_gemm.template operator()<true, false>();
+    } else {
+        if (a1_prequantized_per_kb) launch_gemm.template operator()<false, true>();
+        else                        launch_gemm.template operator()<false, false>();
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+#else
+    (void)a1_blk_inplace; (void)num_uniq; (void)uniq_idx; (void)uniq_e;
+    (void)uniq_cnt; (void)uniq_base; (void)uniq_pairs; (void)tile_m;
+    (void)experts_dev; (void)expert_stride; (void)off_w2_trellis; (void)off_w2_svh;
+    (void)partials; (void)FF; (void)L; (void)E; (void)grid_u;
+    (void)out_mode; (void)topk_w; (void)K; (void)a1_prequantized_per_kb; (void)stream;
+    return false;
+#endif
+}
+
+// Wave-73: Bounds-safe non-hot bucket(0)/bucket(1) W2 BM=128 BK=64 IU8 twin (K_BITS=15).
+// Gated behind opt-in NEFON_EXL3_MOE_PF_W2_IU8_ALL=1 (default 0).
+// PAIRS=1 ensures single-tile non-hot entries never read uniq_cnt[u+1] / uniq_base[u+1].
+bool exl3_moe_w2_iu8_bm128_eligible(
+    int FF, int L, int E, int grid_u, int out_mode, bool has_topk_w, int K
+) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    return exl3_moe_pf_w2_iu8_all_enabled() &&
+           exl3_moe_w2_iu8_bm256_eligible(FF, L, E, grid_u, out_mode, has_topk_w, K);
+#else
+    (void)FF; (void)L; (void)E; (void)grid_u; (void)out_mode; (void)has_topk_w; (void)K;
+    return false;
+#endif
+}
+
+bool launch_exl3_moe_w2_iu8_bm128(
+    half* a1_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w2_trellis,
+    size_t off_w2_svh,
+    float* partials,
+    int FF, int L, int E,
+    int grid_u,
+    int out_mode,
+    const float* topk_w,
+    int K,
+    bool a1_prequantized_per_kb,
+    cudaStream_t stream
+) {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && !defined(NEFON_HIP_WMMA_GFX12)
+    if (!exl3_moe_w2_iu8_bm128_eligible(FF, L, E, grid_u, out_mode, topk_w != nullptr, K)) {
+        return false;
+    }
+    if (!a1_blk_inplace || !num_uniq || !uniq_e || !uniq_cnt || !uniq_base || !uniq_pairs ||
+        !experts_dev || !partials || tile_m <= 0) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(a1_blk_inplace) & 15u) != 0u) {
+        return false;
+    }
+
+    if (!a1_prequantized_per_kb) {
+        const dim3 q_grid(32, static_cast<unsigned>(grid_u));
+        exl3_moe_w2_iu8_bm256_quant_kernel<1><<<q_grid, 256, 0, stream>>>(
+            a1_blk_inplace, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, E);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
+
+    const dim3 g_grid(L >> 7, static_cast<unsigned>(grid_u));
+    const auto launch_gemm = [&]<bool INTERLEAVE, bool PER_KB>() {
+        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, false, 128><<<g_grid, 512, 0, stream>>>(
+            reinterpret_cast<const uint8_t*>(a1_blk_inplace),
+            num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+            experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+            partials, E, out_mode, topk_w, K);
+    };
+    if (exl3_mr_wht_i8_interleave_enabled()) {
         if (a1_prequantized_per_kb) launch_gemm.template operator()<true, true>();
         else                        launch_gemm.template operator()<true, false>();
     } else {

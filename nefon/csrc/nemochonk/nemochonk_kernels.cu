@@ -17271,6 +17271,249 @@ void nemochonk_router_topk_w32_e512_kernel(
     }
 }
 
+// W73-2: Order-preserving float -> uint32 key matching original (v > bv || (v == bv && e < be))
+// with initial bv = -FLT_MAX, be = num_experts: NaN and values < -FLT_MAX map to 0u, -0.0f == +0.0f.
+__device__ __forceinline__ uint32_t router_float_order_key(float v) {
+    if (isnan(v) || v < -FLT_MAX) return 0u;
+    uint32_t u = __float_as_uint(v);
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// W73-2: Fast bit-exact Warp32 router for num_experts <= 512, top_k <= 16 (NEFON_ROUTER_TOPK_FAST=1).
+// Fixes the 25-29 us/call bottleneck in nemochonk_router_topk_w32_e512_kernel<true>:
+//   1. Coalesced float4 loads (8 global_load_b128 vs 32 scalar loads) when VEC4 (E==512, 16B aligned).
+//   2. Single-pass per-lane local top-1 cache: only the 1 winning lane refills per k (10x less scan).
+//   3. Packed uint64 (key, ~e) butterfly max reduction (2 shfl_xor u32s vs 3 per stage).
+//   4. Zero intermediate global reads/writes: selected (e, s) stay in 1 VGPR/lane; KDOWN sorts
+//      in-register via parallel rank sort + shfl routing, keeps exact sequential FP32 sum/cum order,
+//      and finishes with a single coalesced warp store.
+template <bool KDOWN, bool VEC4>
+__global__ __launch_bounds__(256)
+void nemochonk_router_topk_w32_e512_fast_kernel(
+    const float* __restrict__ router_logits,
+    const float* __restrict__ router_biases,
+    bool bias_on_logits,
+    float routed_scale,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int M, int num_experts, int top_k,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    float topk_tau = 1.0f,
+    int topk_min_k = 6,
+    float topk_tau_draft = 1.0f,
+    int topk_min_k_draft = 6,
+    bool topk_renorm_full = false)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps_per_cta = blockDim.x >> 5;
+    const int m = static_cast<int>(blockIdx.x) * warps_per_cta + warp;
+    if (m >= M) {
+        return;
+    }
+    const float* row = router_logits + static_cast<size_t>(m) * static_cast<size_t>(num_experts);
+
+    auto e_at = [lane](int j) -> int {
+        return VEC4 ? ((j >> 2) * 128 + (lane << 2) + (j & 3)) : (lane + j * 32);
+    };
+
+    float sc[16];
+    uint32_t sel_key[16];
+    if constexpr (VEC4) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int base_e = g * 128 + (lane << 2);
+            const float4 lv = *reinterpret_cast<const float4*>(row + base_e);
+            const float4 bv = router_biases
+                ? *reinterpret_cast<const float4*>(router_biases + base_e)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float larr[4] = {lv.x, lv.y, lv.z, lv.w};
+            const float barr[4] = {bv.x, bv.y, bv.z, bv.w};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int j = g * 4 + c;
+                if (bias_on_logits) {
+                    const float s = sigmoid_safe(larr[c] + barr[c]);
+                    sc[j] = s;
+                    sel_key[j] = router_float_order_key(s);
+                } else {
+                    const float s = sigmoid_safe(larr[c]);
+                    sc[j] = s;
+                    sel_key[j] = router_float_order_key(s + barr[c]);
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int e = lane + j * 32;
+            if (e < num_experts) {
+                const float b = router_biases ? router_biases[e] : 0.0f;
+                if (bias_on_logits) {
+                    const float s = sigmoid_safe(row[e] + b);
+                    sc[j] = s;
+                    sel_key[j] = router_float_order_key(s);
+                } else {
+                    const float s = sigmoid_safe(row[e]);
+                    sc[j] = s;
+                    sel_key[j] = router_float_order_key(s + b);
+                }
+            } else {
+                sc[j] = 0.0f;
+                sel_key[j] = 0u;
+            }
+        }
+    }
+
+    // Initial single-pass lane-local top-1.
+    uint64_t lpack = 0ULL;
+    float lbs = 0.0f;
+    int lbj = -1;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const uint32_t kj = sel_key[j];
+        if (kj != 0u) {
+            const uint32_t inv_e = 0xFFFFFFFFu - static_cast<uint32_t>(e_at(j));
+            const uint64_t pj = (static_cast<uint64_t>(kj) << 32) | inv_e;
+            if (pj > lpack) {
+                lpack = pj;
+                lbs = sc[j];
+                lbj = j;
+            }
+        }
+    }
+
+    const int eff_k = min(top_k, num_experts);
+    int32_t my_e = 0;
+    float my_s = 0.0f;
+    float sum_sel_w = 0.0f;
+
+    for (int k = 0; k < eff_k; ++k) {
+        uint32_t b_hi = static_cast<uint32_t>(lpack >> 32);
+        uint32_t b_lo = static_cast<uint32_t>(lpack);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint32_t o_hi = __shfl_xor_sync(0xFFFFFFFFu, b_hi, off);
+            const uint32_t o_lo = __shfl_xor_sync(0xFFFFFFFFu, b_lo, off);
+            if (o_hi > b_hi || (o_hi == b_hi && o_lo > b_lo)) {
+                b_hi = o_hi;
+                b_lo = o_lo;
+            }
+        }
+        const uint64_t best_pack = (static_cast<uint64_t>(b_hi) << 32) | b_lo;
+        const int win_lane = (best_pack != 0ULL)
+            ? (__ffs(__ballot_sync(0xFFFFFFFFu, lpack == best_pack)) - 1)
+            : -1;
+        const float bs = (win_lane >= 0) ? __shfl_sync(0xFFFFFFFFu, lbs, win_lane) : 0.0f;
+        const int32_t be = (win_lane >= 0)
+            ? static_cast<int32_t>(0xFFFFFFFFu - b_lo)
+            : num_experts;
+        if (lane == k) {
+            my_e = be;
+            my_s = bs;
+        }
+        sum_sel_w += bs;
+        if (k + 1 < eff_k && lane == win_lane) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j == lbj) sel_key[j] = 0u;
+            }
+            uint64_t np = 0ULL;
+            float ns = 0.0f;
+            int nj = -1;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint32_t kj = sel_key[j];
+                if (kj != 0u) {
+                    const uint32_t inv_e = 0xFFFFFFFFu - static_cast<uint32_t>(e_at(j));
+                    const uint64_t pj = (static_cast<uint64_t>(kj) << 32) | inv_e;
+                    if (pj > np) {
+                        np = pj;
+                        ns = sc[j];
+                        nj = j;
+                    }
+                }
+            }
+            lpack = np;
+            lbs = ns;
+            lbj = nj;
+        }
+    }
+
+    int32_t* ids_dst = topk_ids + static_cast<size_t>(m) * static_cast<size_t>(top_k);
+    float* w_dst = topk_weights + static_cast<size_t>(m) * static_cast<size_t>(top_k);
+
+    if constexpr (KDOWN) {
+        const bool is_draft_row = (m > 0) && (topk_tau_draft < 0.9999f);
+        const float eff_tau = is_draft_row ? topk_tau_draft : topk_tau;
+        const int eff_min_k = is_draft_row ? topk_min_k_draft : topk_min_k;
+        if (eff_tau < 0.9999f) {
+            // Parallel in-register rank sort across lanes 0..eff_k-1 (descending unbiased weight,
+            // tie-break smaller expert ID; i < lane keeps degenerate all-NaN inputs bijective).
+            int rank = (lane < eff_k) ? 0 : -1;
+            for (int i = 0; i < eff_k; ++i) {
+                const float oi = __shfl_sync(0xFFFFFFFFu, my_s, i);
+                const int32_t oe = __shfl_sync(0xFFFFFFFFu, my_e, i);
+                if (lane < eff_k &&
+                    (oi > my_s || (oi == my_s && (oe < my_e || (oe == my_e && i < lane))))) {
+                    ++rank;
+                }
+            }
+            float ord_s = 0.0f;
+            int32_t ord_e = -1;
+            for (int i = 0; i < eff_k; ++i) {
+                const float ws = __shfl_sync(0xFFFFFFFFu, my_s, i);
+                const int32_t we = __shfl_sync(0xFFFFFFFFu, my_e, i);
+                const int rk = __shfl_sync(0xFFFFFFFFu, rank, i);
+                if (lane == rk) {
+                    ord_s = ws;
+                    ord_e = we;
+                }
+            }
+            // Exact sequential FP32 sum_w & cum matching original insertion-sort loop.
+            float sum_w_seq = 0.0f;
+            for (int r = 0; r < eff_k; ++r) {
+                sum_w_seq += __shfl_sync(0xFFFFFFFFu, ord_s, r);
+            }
+            const int min_k = min(max(eff_min_k, 1), eff_k);
+            int k_keep = eff_k;
+            float kept_sum = sum_w_seq;
+            if (sum_w_seq > 0.0f) {
+                float cum = 0.0f;
+                for (int r = 0; r < eff_k; ++r) {
+                    cum += __shfl_sync(0xFFFFFFFFu, ord_s, r);
+                    if (r + 1 >= min_k && (cum / sum_w_seq) >= eff_tau) {
+                        k_keep = r + 1;
+                        kept_sum = cum;
+                        break;
+                    }
+                }
+            }
+            const float renorm_den = topk_renorm_full ? sum_w_seq : kept_sum;
+            const float norm = routed_scale / fmaxf(renorm_den, 1e-20f);
+            if (lane < k_keep) {
+                ids_dst[lane] = ord_e;
+                w_dst[lane] = ord_s * norm;
+            } else if (lane < top_k) {
+                ids_dst[lane] = -1;
+                w_dst[lane] = 0.0f;
+            }
+            return;
+        }
+    }
+
+    const float norm = routed_scale / fmaxf(sum_sel_w, 1e-20f);
+    if (lane < eff_k) {
+        ids_dst[lane] = my_e;
+        w_dst[lane] = my_s * norm;
+    } else if (lane < top_k) {
+        ids_dst[lane] = 0;
+        w_dst[lane] = 0.0f;
+    }
+}
+
 // Fast register-only Warp32 router for num_experts <= 128, top_k <= 16.
 __global__ __launch_bounds__(32)
 void nemochonk_router_topk_w32_kernel(
@@ -18941,7 +19184,18 @@ void launch_gdp_decode_fused_h3(
         (batch_delta->qkv_raw == nullptr || ((reinterpret_cast<uintptr_t>(batch_delta->qkv_raw) & 15u) == 0u));
     if (conv_k == 4 && H_QK == H_V && DK == 128 && DV == 64 &&
         num_householder <= 8 && aligned16 && (multi_ok || (d_gdp_slot_ids == nullptr && M <= 8))) {
-        const bool split = qkv_tmp_f32 && (reinterpret_cast<uintptr_t>(qkv_tmp_f32) & 15u) == 0;
+        // W73-2: Opt-in single-launch H3Stage::Full (fuses PrepareQK + HalfDV + gate_and_norm,
+        // eliminating 64 launches + 64 barriers per verify step across 32 GDP layers).
+        //   0 = legacy split (default), 1 = M in [2, 4], >=2 = M in [1, 8].
+        static const int h3_full_verify = []() {
+            const char* s = hf::env::get("NEFON_GDP_H3_FULL_VERIFY");
+            if (!s || !s[0]) return 0;
+            return std::atoi(s);
+        }();
+        const bool force_full =
+            (h3_full_verify == 1 && M >= 2 && M <= 4) ||
+            (h3_full_verify >= 2 && M >= 1 && M <= 8);
+        const bool split = !force_full && qkv_tmp_f32 && (reinterpret_cast<uintptr_t>(qkv_tmp_f32) & 15u) == 0;
         const bool pre_save_ok =
             (d_pre_conv_out != nullptr && d_pre_ssm_out != nullptr) &&
             ((reinterpret_cast<uintptr_t>(d_pre_conv_out) & 15u) == 0u) &&
@@ -27440,6 +27694,10 @@ void launch_nemochonk_router_topk(
         const char* s = hf::env::get("NEFON_ROUTER_TOPK_W32"); // default ON, opt out with 0
         return !(s && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
     }();
+    static const bool use_router_fast = []() {
+        const char* s = hf::env::get("NEFON_ROUTER_TOPK_FAST"); // W73-2: default 0, opt in with 1
+        return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
     if (num_experts <= 128 && top_k <= 16) {
         nemochonk_router_topk_w32_kernel<<<M, 32, 0, stream>>>(
             router_logits, router_biases, bias_on_logits, routed_scale,
@@ -27451,7 +27709,32 @@ void launch_nemochonk_router_topk(
                                  (M <= 17) && (eff_k >= 8);
         const int blocks = (M <= 8) ? M : ((M + 7) / 8);
         const int threads = (M <= 8) ? 32 : 256;
-        if (apply_kdown) {
+        if (use_router_fast) {
+            const bool vec4_ok = (num_experts == 512) &&
+                (((reinterpret_cast<uintptr_t>(router_logits) |
+                   reinterpret_cast<uintptr_t>(router_biases)) & 15u) == 0u);
+            if (apply_kdown) {
+                if (vec4_ok) {
+                    nemochonk_router_topk_w32_e512_fast_kernel<true, true><<<blocks, threads, 0, stream>>>(
+                        router_logits, router_biases, bias_on_logits, routed_scale,
+                        topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
+                        moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full);
+                } else {
+                    nemochonk_router_topk_w32_e512_fast_kernel<true, false><<<blocks, threads, 0, stream>>>(
+                        router_logits, router_biases, bias_on_logits, routed_scale,
+                        topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
+                        moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full);
+                }
+            } else if (vec4_ok) {
+                nemochonk_router_topk_w32_e512_fast_kernel<false, true><<<blocks, threads, 0, stream>>>(
+                    router_logits, router_biases, bias_on_logits, routed_scale,
+                    topk_ids, topk_weights, M, num_experts, top_k, d_early_stop);
+            } else {
+                nemochonk_router_topk_w32_e512_fast_kernel<false, false><<<blocks, threads, 0, stream>>>(
+                    router_logits, router_biases, bias_on_logits, routed_scale,
+                    topk_ids, topk_weights, M, num_experts, top_k, d_early_stop);
+            }
+        } else if (apply_kdown) {
             nemochonk_router_topk_w32_e512_kernel<true><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,
                 topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,

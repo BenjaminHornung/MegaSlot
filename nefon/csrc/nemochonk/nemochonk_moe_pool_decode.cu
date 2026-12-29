@@ -1550,7 +1550,8 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact_2n(
 
 // W42-1: 128-thread (4 warps x 2 tiles = 128 cols/CTA) 2n grouped W1 kernel for M=2..4 verify/batch.
 // Keeps full grid (FF >> 7, num_uniq_m), 128 B full cache lines per warp, and <= 96 VGPRs (16 w/S).
-template <int BITS_MODE, int MAX_M, bool NT = false, bool VARA2 = true, bool USE_PREROT = false, bool BIAS_FREE = false, bool NB_OUTER = false>
+template <int BITS_MODE, int MAX_M, bool NT = false, bool VARA2 = true, bool USE_PREROT = false,
+          bool BIAS_FREE = false, bool NB_OUTER = false, bool TUNED = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
     const float* __restrict__ x_f32,                 // [M, L]
@@ -1597,6 +1598,19 @@ void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
         const uint32_t* trellis_u32 = nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w1_trellis));
 
         uint32_t pre_reg0 = 0u, pre_reg1 = 0u, pre_reg2 = 0u, pre_reg3 = 0u;
+        if constexpr (TUNED && !NB_OUTER && (BITS_MODE == 2 || BITS_MODE == 15 || BITS_MODE == 215)) {
+            if (BITS_MODE == 2 || ex.w1_bits == 2) {
+                constexpr size_t T2 = static_cast<size_t>(hf::exl3_tile_u32(2));
+                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * T2;
+                nc_exl3_prefetch4_pair_2n<2, NT>(wp0, static_cast<size_t>(n_tiles) * T2, total_kt, lane,
+                                                 pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+            } else if (BITS_MODE == 15 || ex.w1_bits == 15) {
+                constexpr size_t T15 = static_cast<size_t>(hf::exl3_tile_u32(15));
+                const uint32_t* wp0 = trellis_u32 + static_cast<size_t>(nt0) * T15;
+                nc_exl3_prefetch4_pair_2n<15, NT>(wp0, static_cast<size_t>(n_tiles) * T15, total_kt, lane,
+                                                  pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+            }
+        } else {
         if constexpr (BITS_MODE == 2 || BITS_MODE == 23 || BITS_MODE == 215 || BITS_MODE == 0) {
             if (BITS_MODE == 2 || ex.w1_bits == 2) {
                 // Hoisted tile zero must use the same layout as the pipelined reads.
@@ -1628,6 +1642,7 @@ void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
                 pre_reg2 = nc_exl3_ld_weight_global<NT>(wp1 + off0);
                 pre_reg3 = nc_exl3_ld_weight_global<NT>(wp1 + off1);
             }
+        }
         }
 
         const int32_t* u_pairs = plan.uniq_pairs + u * EXL3_GRP_MAX_M;
@@ -1685,6 +1700,34 @@ void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
         auto run_bits = [&]<int B>() {
             constexpr bool USE_PRE = (B == 2 || B == 15);
             constexpr bool BF = BIAS_FREE && (B == 2 || B == 15);
+            if constexpr (TUNED && !NB_OUTER && (B == 2 || B == 15)) {
+                if (cnt == 1) {
+                    nc_exl3_splitk_tile_loop_2n_tuned<B, 1, NT, true, BF, true>(
+                        trellis_u32, s_x_u32, nullptr, 1, L, n_tiles, nt0, 0, total_kt, lane,
+                        acc0_0, acc1_0, acc0_1, acc1_1, x_stride_u32, pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+                } else if (cnt == 2) {
+                    nc_exl3_splitk_tile_loop_2n_tuned<B, 2, NT, true, BF, true>(
+                        trellis_u32, s_x_u32, nullptr, 2, L, n_tiles, nt0, 0, total_kt, lane,
+                        acc0_0, acc1_0, acc0_1, acc1_1, x_stride_u32, pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+                } else if constexpr (MAX_M >= 3) {
+                    if (cnt == 3) {
+                        nc_exl3_splitk_tile_loop_2n_tuned<B, 3, NT, true, BF, true>(
+                            trellis_u32, s_x_u32, nullptr, 3, L, n_tiles, nt0, 0, total_kt, lane,
+                            acc0_0, acc1_0, acc0_1, acc1_1, x_stride_u32, pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+                    } else if constexpr (MAX_M >= 4) {
+                        if (cnt == 4) {
+                            nc_exl3_splitk_tile_loop_2n_tuned<B, 4, NT, true, BF, true>(
+                                trellis_u32, s_x_u32, nullptr, 4, L, n_tiles, nt0, 0, total_kt, lane,
+                                acc0_0, acc1_0, acc0_1, acc1_1, x_stride_u32, pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+                        } else if constexpr (MAX_M > 4) {
+                            nc_exl3_splitk_tile_loop_2n_tuned<B, MAX_M, NT, true, BF, true>(
+                                trellis_u32, s_x_u32, nullptr, cnt, L, n_tiles, nt0, 0, total_kt, lane,
+                                acc0_0, acc1_0, acc0_1, acc1_1, x_stride_u32, pre_reg0, pre_reg1, pre_reg2, pre_reg3);
+                        }
+                    }
+                }
+                return;
+            }
             if (cnt == 1) {
                 if constexpr (NB_OUTER) {
                     nc_exl3_lds_tile_loop_exact_2n<B, 1, NT, USE_PRE, VARA2, BF, true>(
@@ -2446,15 +2489,24 @@ template void launch_m1<true, true, true>(const DecodeM1&);
 template<bool NT, bool FUSED, bool VARA2>
 void launch_grp(const DecodeGroup& args)
 {
+    const int env_2n_grid = nc_exl3_env_moe_2n_grid();
+    const bool env_2n_tuned = nc_exl3_env_moe_2n_tuned();
+    const int n_nb_w1 = args.FF >> 7;
+    const dim3 g_w1_eff = (args.use_persist_w1 && env_2n_grid > 0 && n_nb_w1 > 0)
+        ? dim3(nc_exl3_resolve_2n_w1_grid(args.grp_u_cap, n_nb_w1, args.persist_target_ctas, env_2n_grid), 1, 1)
+        : args.g_w1;
+    const dim3 g_w1_1_eff = (args.use_persist_w1 && env_2n_grid > 0 && n_nb_w1 > 0)
+        ? dim3(nc_exl3_resolve_2n_w1_grid(args.total_pairs, n_nb_w1, args.persist_target_ctas, env_2n_grid), 1, 1)
+        : args.g_w1_1;
     auto launch_w1_u1 = [&]<bool PREROT>() {
         if (args.use_2n_w1) {
             if (args.use_nblock_outer) {
                 if (NT && VARA2 && args.w1_mode == 2 && args.use_bf_w1_uniq1) {
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, true><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, true><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                     args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                     args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                 } else {
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<215, NT, VARA2, PREROT, false, true><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<215, NT, VARA2, PREROT, false, true><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                     args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                     args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                 }
@@ -2465,43 +2517,43 @@ void launch_grp(const DecodeGroup& args)
                     // T-A13 (W1 counterpart of the Part 1 W2 uniq1 fix) + Sprint-2A Part 2.
                     if constexpr (NT && VARA2) {
                         if (args.use_bf_w1_uniq1) {
-                            nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, false><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                            nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, false><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                             break;
                         }
                     }
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
                 case 3:
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<3, NT, true, PREROT><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<3, NT, true, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
                 case 15:
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<15, NT, true, PREROT><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<15, NT, true, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
                 case 23:
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<23, NT, VARA2, PREROT><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<23, NT, VARA2, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
                 case 215:
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<215, NT, VARA2, PREROT><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<215, NT, VARA2, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
                 case 253:
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<253, NT, true, PREROT><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<253, NT, true, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
                 default:
-                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<0, NT, true, PREROT><<<args.g_w1_1, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                    nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<0, NT, true, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
@@ -2559,34 +2611,46 @@ void launch_grp(const DecodeGroup& args)
                 if (args.use_2n_w1) {
                     auto launch_w1_g2n = [&]<int BM, bool NB = false>() {
                         if constexpr (NT && VARA2 && PREROT && (BM == 2 || BM == 15 || BM == 215)) {
+                            if constexpr (!NB) {
+                                if (env_2n_tuned && args.use_bf_decode) {
+                                    nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, true, false, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                        args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                    return;
+                                }
+                                if (env_2n_tuned) {
+                                    nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, false, false, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                        args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                    return;
+                                }
+                            }
                             if (args.use_bf_decode) {
-                                nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, true, NB><<<args.g_w1, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, true, NB><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
                                     args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                                 return;
                             }
                         }
-                        nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, false, NB><<<args.g_w1, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                        nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, false, NB><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
                             args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     };
                     if (args.use_nblock_outer) launch_w1_g2n.template operator()<215, true>();
                     else switch (args.w1_mode) {
                         case 2:   launch_w1_g2n.template operator()<2>(); break;
                         case 3:
-                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<3, MM, NT, true, PREROT><<<args.g_w1, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<3, MM, NT, true, PREROT><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
                                 args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                             break;
                         case 15:  launch_w1_g2n.template operator()<15>(); break;
                         case 23:
-                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<23, MM, NT, VARA2, PREROT><<<args.g_w1, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<23, MM, NT, VARA2, PREROT><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
                                 args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                             break;
                         case 215: launch_w1_g2n.template operator()<215>(); break;
                         case 253:
-                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<253, MM, NT, true, PREROT><<<args.g_w1, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<253, MM, NT, true, PREROT><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
                                 args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                             break;
                         default:
-                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<0, MM, NT, true, PREROT><<<args.g_w1, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<0, MM, NT, true, PREROT><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
                                 args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                             break;
                     }
@@ -2634,7 +2698,8 @@ void launch_grp(const DecodeGroup& args)
 
     if (args.eff_twobucket) {
         if (args.use_2n_w2_u1) {
-            const int p_uk_u1 = std::min(args.k_grid2 * args.total_pairs, std::max(1, args.persist_target_ctas / args.n_nb_w2));
+            const int p_uk_u1 = nc_exl3_resolve_2n_w2_uk_grid(
+                args.k_grid2, args.total_pairs, args.n_nb_w2, args.persist_target_ctas, env_2n_grid);
             const dim3 g_w2_1_2n(args.n_nb_w2,
                                  args.use_persist_w2 ? p_uk_u1 : args.k_grid2,
                                  args.use_persist_w2 ? 1 : args.total_pairs);

@@ -15854,6 +15854,9 @@ void NemoChonkEngine::flush_pageable_append_slot_locked(int slot, int qo) {
             meta.h_kv_layer + static_cast<size_t>(meta.dst_past) * dsa_kv_row_bytes_,
             h_kv_append_ring_ + linear * slot_bytes,
             static_cast<size_t>(meta.M) * dsa_kv_row_bytes_);
+        if (d_dsa_kv_pageable_ && resolve_bool_env("NEFON_KV_NATIVE_PIN_NONCOHERENT", false)) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
     }
     if (meta.has_idx && meta.h_idx_layer && h_idx_append_ring_ && meta.M > 0) {
         const size_t slot_bytes = static_cast<size_t>(kPageableAppendMaxM) * dsa_idx_k_row_bytes_;
@@ -15917,22 +15920,60 @@ void NemoChonkEngine::activate_hot_vram_tier_pointers() noexcept {
 
 // Native-Linux pack / F: see kv_native_rows() in nemochonk_engine.hpp. Memory from the driver instead of a registered mmap,
 // because the kernel may move registered pages (huge-page compaction, NUMA balancing) and has to evict the queues for it.
+// Wave-73: NEFON_KV_NATIVE_PIN_NONCOHERENT=1 opts into hipHostMallocNonCoherent (HIP only; 2.38x faster host-KV on RX 7900 XTX ROCm 10.4).
+static inline bool kv_native_pin_noncoherent_enabled() noexcept {
+    return resolve_bool_env("NEFON_KV_NATIVE_PIN_NONCOHERENT", false);
+}
+
+static inline void kv_native_sync_for_cpu(bool noncoherent, cudaStream_t stream) {
+    if (noncoherent) {
+        HF_CUDA_CHECK(cudaDeviceSynchronize());
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    } else {
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+}
+
+static inline void kv_native_cpu_write_fence(bool noncoherent) noexcept {
+    if (noncoherent) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+}
+
 uint8_t* NemoChonkEngine::alloc_native_kv_pool(size_t bytes) {
     d_dsa_kv_pageable_ = nullptr;
     if (!resolve_bool_env("NEFON_KV_NATIVE_PIN", false)) return nullptr;
     void *h = nullptr, *d = nullptr;
     const char* why = nullptr;
+    const bool noncoherent_req = kv_native_pin_noncoherent_enabled();
+    bool noncoherent_used = false;
     if (!hf::platform::is_native_linux()) why = "not native Linux";
     else if (batch_slab_mode_ || max_batch_slots_ > 1) why = "one sequence only";
-    else if (cudaHostAlloc(&h, bytes, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        if (h) (void)cudaFreeHost(h);
-        h = nullptr;
-        why = "the driver refused the allocation, see ttm.pages_limit";
+    else {
+        unsigned int alloc_flags = cudaHostAllocMapped;
+#if defined(__HIP_PLATFORM_AMD__) && defined(hipHostMallocNonCoherent)
+        if (noncoherent_req) {
+            alloc_flags |= hipHostMallocNonCoherent;
+            noncoherent_used = true;
+        }
+#else
+        (void)noncoherent_req;
+#endif
+        if (cudaHostAlloc(&h, bytes, alloc_flags) != cudaSuccess || cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (h) (void)cudaFreeHost(h);
+            h = nullptr;
+            noncoherent_used = false;
+            why = "the driver refused the allocation, see ttm.pages_limit";
+        }
     }
     d_dsa_kv_pageable_ = h ? static_cast<uint8_t*>(d) : nullptr;
-    std::fprintf(stderr, "[nemochonk] NEFON_KV_NATIVE_PIN=1 %s: %.2f GiB KV pool%s%s\n", h ? "ON" : "OFF",
-                 double(bytes) / double(1ULL << 30), h ? " readable by the GPU" : ", ", h ? "" : why);
+    std::fprintf(stderr, "[nemochonk] NEFON_KV_NATIVE_PIN=1 %s: %.2f GiB KV pool%s%s%s\n",
+                 h ? "ON" : "OFF",
+                 double(bytes) / double(1ULL << 30),
+                 h ? " readable by the GPU" : ", ",
+                 h ? (noncoherent_used ? " (noncoherent)" : " (coherent)") : "",
+                 h ? "" : why);
     std::fflush(stderr);
     return static_cast<uint8_t*>(h);
 }
@@ -15940,7 +15981,7 @@ uint8_t* NemoChonkEngine::alloc_native_kv_pool(size_t bytes) {
 // The GPU stores rows straight into the pool. Wait before the CPU reads or rewrites any of them.
 void NemoChonkEngine::kv_native_wait() {
     if (!kv_native_writes_pending_) return;
-    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    kv_native_sync_for_cpu(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled(), stream_);
     kv_native_writes_pending_ = false;
 }
 
@@ -16115,6 +16156,7 @@ void NemoChonkEngine::spill_hot_tier_to_pageable(int valid_rows) {
                     static_cast<size_t>(rc) * c.rbytes);
             }
         }, &ctx);
+        kv_native_cpu_write_fence(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled());
     }
     const auto t_kv1 = std::chrono::steady_clock::now();
 
@@ -16849,6 +16891,11 @@ void NemoChonkEngine::mflashkv_maybe_issue_lookahead(
     }
 
     const int copy_rows = batched_slots ? std::min(M, mflashkv_num_slots_) : 1;
+    // Non-coherent pinned KV requires GPU writes to be flushed before background CPU reads.
+    if (d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled() &&
+        kv_native_writes_pending_ && mflashkv_cache_ && !mflashkv_cache_->ddr5_index_only()) {
+        kv_native_wait();
+    }
     if (mflashkv_async_lookahead_ && qo < kMFlashMaxDsaLayers && mflashkv_la_thread_.joinable()) {
         mflashkv_wait_layer_lookahead(qo);
         if (mflashkv_la_error_[qo]) std::rethrow_exception(mflashkv_la_error_[qo]);
@@ -22194,6 +22241,7 @@ void NemoChonkEngine::run_mixer(
                                     dsa_kv_row_bytes_);
                     }
                 }
+                kv_native_cpu_write_fence(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled());
             }
 
             // 3) Per-slot exact Top-K (AVX-512 host indexer + optional MFlashKV L-4, NO suffix-append!).
@@ -22360,6 +22408,7 @@ void NemoChonkEngine::run_mixer(
                     h_kv_layer + static_cast<size_t>(past_len + off) * dsa_kv_row_bytes_,
                     h_pageable_kv_bounce_,
                     static_cast<size_t>(bm) * dsa_kv_row_bytes_);
+                kv_native_cpu_write_fence(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled());
             }
         };
 
@@ -22834,6 +22883,7 @@ void NemoChonkEngine::run_mixer(
                     h_kv_layer + static_cast<size_t>(past_len) * dsa_kv_row_bytes_,
                     h_pageable_kv_bounce_,
                     static_cast<size_t>(M) * dsa_kv_row_bytes_);
+                kv_native_cpu_write_fence(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled());
                 kv_bounce_flushed = true;
             }
             if (idx_fits_one_shot) {
@@ -23772,6 +23822,7 @@ void NemoChonkEngine::run_mixer(
                 h_kv_layer + static_cast<size_t>(past_len) * dsa_kv_row_bytes_,
                 h_pageable_kv_bounce_,
                 static_cast<size_t>(M) * dsa_kv_row_bytes_);
+            kv_native_cpu_write_fence(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled());
             kv_bounce_flushed = true;
         }
         if (kv_use_append_ring && !spec.has_indexer) {
@@ -26815,7 +26866,8 @@ bool NemoChonkEngine::run_sb_ffn_graphed(
         shexp_hoist_, shexp_hoist_half_, shexp_full_8192_enabled(),
         engine_opus_k3_prefill_enabled(), engine_opus_k3_direct_i8_enabled(),
         resolve_bool_env("NEFON_EXL3_MOE_PF_W1_IU8", false),
-        resolve_bool_env("NEFON_EXL3_MOE_PF_W2_IU8", false),
+        resolve_bool_env("NEFON_EXL3_MOE_PF_W2_IU8", false) ||
+            resolve_bool_env("NEFON_EXL3_MOE_PF_W2_IU8_ALL", false),
         resolve_bool_env("NEFON_EXL3_MOE_PF_ATOMIC_Y", false),
         sb_shexp_parallel_, hot_vram_tier_active_,
         resolve_bool_env("NEFON_EXL3_MOE_ATOMIC_Y", false),
@@ -34379,7 +34431,10 @@ int NemoChonkEngine::park_current_session(int exclude_slot) {
                                   size_t(num_indexer_layers_) * idx_sz +
                                   mtp_kv_sz + mtp_idx_sz;
         ps.tail_rows.resize(total_tail);
-        if (dsa_kv_is_host_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (dsa_kv_is_host_) {
+            kv_native_sync_for_cpu(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled(), stream_);
+            kv_native_writes_pending_ = false;
+        }
         size_t off = 0;
         for (int qo = 0; qo < cfg_.num_dsa_layers; ++qo) {
             const size_t byte_off = size_t(qo) * dsa_kv_layer_bytes_ + size_t(tail_start) * dsa_kv_row_bytes_;
@@ -34530,8 +34585,12 @@ bool NemoChonkEngine::resume_parked_session(int slot, const int64_t* tokens, siz
         }
     }
 
-    if (dsa_kv_is_host_ && cudaStreamQuery(stream_) != cudaSuccess) {
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (dsa_kv_is_host_) {
+        const bool nc_pin = d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled();
+        if (nc_pin || cudaStreamQuery(stream_) != cudaSuccess) {
+            kv_native_sync_for_cpu(nc_pin, stream_);
+            kv_native_writes_pending_ = false;
+        }
     }
     if (pageable_8m_runtime_active()) {
         mflashkv_drain_all_lookahead();
@@ -34603,6 +34662,9 @@ bool NemoChonkEngine::resume_parked_session(int slot, const int64_t* tokens, siz
                                               kv_sz, cudaMemcpyHostToDevice, stream_));
             }
             off += kv_sz;
+        }
+        if (dsa_kv_is_host_) {
+            kv_native_cpu_write_fence(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled());
         }
         for (int io = 0; io < num_indexer_layers_; ++io) {
             if (h_dsa_idx_k_pageable_ != nullptr) {
@@ -35204,7 +35266,10 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         }
 
         if (!need_save.empty()) {
-            if (dsa_kv_is_host_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (dsa_kv_is_host_) {
+                kv_native_sync_for_cpu(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled(), stream_);
+                kv_native_writes_pending_ = false;
+            }
             const size_t batch_blocks = std::max<size_t>(1, capture_guard.capture_batch_blocks);
             for (size_t batch_start = 0; batch_start < need_save.size(); batch_start += batch_blocks) {
                 const size_t batch_len = std::min<size_t>(batch_blocks, need_save.size() - batch_start);
@@ -35706,7 +35771,10 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
         reset_mflashkv_state(); // also wait for outstanding page IO
         flush_all_pageable_append_rings();
     }
-    if (dsa_kv_is_host_) HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (dsa_kv_is_host_) {
+        kv_native_sync_for_cpu(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled(), stream_);
+        kv_native_writes_pending_ = false;
+    }
     // Use the validated checkpoint length, not the requested length. Disk fallback
     // can land below the hot limit. Migrate even resident-only blocks on a long hit.
     if (hot_vram_tier_active_ && restored_tokens > hot_vram_tier_tokens_) {
@@ -35763,6 +35831,9 @@ int NemoChonkEngine::restore_longest_prefix(const int64_t* tokens, int max_resto
         if (!copy_blocks.empty()) {
             scatter_indexer_blocks_from_restore(
                 copy_blocks, restore_bufs, idx_base_off, mtp_idx_base_off, mtp_idx_rb);
+        }
+        if (dsa_kv_is_host_) {
+            kv_native_cpu_write_fence(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled());
         }
 
         gdp_ring_slot_ = 0;
@@ -35943,7 +36014,8 @@ void NemoChonkEngine::save_session(const std::string& path) {
         mflashkv_drain_all_lookahead();
         flush_all_pageable_append_rings();
     }
-    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    kv_native_sync_for_cpu(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled(), stream_);
+    kv_native_writes_pending_ = false;
 
     std::filesystem::path p(path);
     if (p.has_parent_path()) {
@@ -36286,7 +36358,8 @@ bool NemoChonkEngine::load_session(const std::string& path) {
     }
 
     if (dsa_kv_is_host_) {
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        kv_native_sync_for_cpu(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled(), stream_);
+        kv_native_writes_pending_ = false;
     }
 
     if (pageable_8m_runtime_active()) {
@@ -36371,6 +36444,9 @@ bool NemoChonkEngine::load_session(const std::string& path) {
                 } else {
                     if (!read_to_dev(d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_ + from * dsa_kv_row_bytes_, kv_used)) return false;
                 }
+            }
+            if (dsa_kv_is_host_) {
+                kv_native_cpu_write_fence(d_dsa_kv_pageable_ != nullptr && kv_native_pin_noncoherent_enabled());
             }
             const size_t idx_used = (size_t(hdr.cur_pos) - from) * dsa_idx_k_row_bytes_;
             for (int io = 0; io < num_indexer_layers_; ++io) {

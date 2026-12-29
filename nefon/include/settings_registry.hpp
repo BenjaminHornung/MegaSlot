@@ -1289,6 +1289,8 @@ inline const std::vector<Spec>& registry() {
         // ---- Sprint-2A / Sprint-2B (kernel work in flight; flags registered so .mslot folds them) ----
         detail::mk_bool("NEFON_EXL3_MOE_PF_W2_IU8", "0",
                         "Sprint-2B: opt-in IU8 BK=64 prefill kernel for the routed MoE W2 projection (default 0 = FP16 path)"),
+        detail::mk_bool("NEFON_EXL3_MOE_PF_W2_IU8_ALL", "0",
+                        "Wave-73: extend routed MoE W2 IU8 BK=64 coverage to both hot BM=256 and non-hot BM=128 buckets (default 0)"),
         detail::mk_bool("NEFON_EXL3_MOE_NBLOCK_OUTER", "0",
                         "Sprint-2A: opt-in N-Block-Outer/K-contiguous MoE weight repack with warp-private LDS staging (loader-time permutation, 0 B extra VRAM; default 0)"),
         // ---- Wave-59: opt-in blueprint features (header-only planners landed; all default 0) ----
@@ -1332,6 +1334,8 @@ inline const std::vector<Spec>& registry() {
                        "Native-Linux pack / G: keys per chunk of the prefill indexer (262144 = no chunk merges up to 262,144 tokens, 32 MiB score buffer inside d_shared_big_)"),
         detail::mk_bool("NEFON_KV_NATIVE_PIN", "0",
                         "Native-Linux pack / F: allocate the 4M/8M KV pool from the driver so that decode after the hot-tier spill gathers its rows on the GPU instead of running the CPU attention (native Linux only, pins the whole pool, default 0)"),
+        detail::mk_bool("NEFON_KV_NATIVE_PIN_NONCOHERENT", "0",
+                        "Wave-73: allocate NEFON_KV_NATIVE_PIN pool with hipHostMallocNonCoherent (HIP only; 2.38x faster host-KV in nlprobe; adds device sync + seq_cst fences at CPU/GPU handoffs; default 0)"),
         detail::mk_bool("NEFON_DSA_LITETOPK_UNION", "0",
                         "Wave-59: opt-in DSA LiteTopK union selection for spec-decode verify packets (default 0)"),
         detail::mk_bool("NEFON_8M_GSK_DOUBLE_BUF", "0",
@@ -1394,6 +1398,17 @@ inline const std::vector<Spec>& registry() {
                         "Wave-71A Astra #2C: opt-in pre-normalized + pre-rotated routed_up EXL3 dispatch eliminating redundant per-CTA RMSNorm/WHT (default 0)"),
         detail::mk_bool("NEFON_MOE_VERIFY_OVERLAP", "1",
                         "Wave-71A Astra #1: concurrent routed-MoE verify fork/join overlapping Mixer+SharedExpert (default 1)"),
+        // ---- Wave-73 registered runtime flags ----
+        detail::mk_int("NEFON_EXL3_MOE_2N_GRID", "0", 0, 2048,
+                       "Wave-73 Track 1: target CTA count for 2n routed MoE decode kernels (0=legacy 192, 1=auto 768, >=48=explicit)"),
+        detail::mk_bool("NEFON_EXL3_MOE_2N_TUNED", "0",
+                        "Wave-73 Track 1: coalesced 1-load + deep vmcnt(3)/vmcnt(1) + 16 CTA/WGP tuned 2n routed MoE kernels (default 0)"),
+        detail::mk_int("NEFON_EXL3_KGRID_FULLWAVE", "0", 0, 2,
+                       "Wave-73 Track 2: full-wave k_grid for N=3072 EXL3 decode (0=legacy 144 CTAs, 1=288 CTAs, 2=96 CTAs)"),
+        detail::mk_int("NEFON_GDP_H3_FULL_VERIFY", "0", 0, 2,
+                       "Wave-73 Track 2: fuse PrepareQK+HalfDV+gate_and_norm into single H3Stage::Full launch (-64 launches/barriers; 0=off, 1=M2..4, 2=M1..8)"),
+        detail::mk_bool("NEFON_ROUTER_TOPK_FAST", "0",
+                        "Wave-73 Track 2: coalesced float4 + in-register rank-sort 512E router top-K kernel (default 0)"),
     };
     return reg;
 }

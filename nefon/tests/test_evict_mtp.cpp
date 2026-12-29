@@ -336,9 +336,9 @@ int main() {
                   "FastMTP v3: reset_session restores k >= 3");
 
             // Opus #22 mutant-audit gaps (#13 and #108):
-            check(suffix_source_for_match_len(3) == DraftSource::Suffix3,
+            check(hf::suffix_source_for_match_len(3) == DraftSource::Suffix3,
                   "Opus #22 #13: match_len == 3 maps to Suffix3");
-            check(suffix_source_for_match_len(2) == DraftSource::None,
+            check(hf::suffix_source_for_match_len(2) == DraftSource::None,
                   "Opus #22 #13: match_len == 2 maps to None");
             CostBasedDraftPlanner cm_cost;
             cm_cost.reset_session();

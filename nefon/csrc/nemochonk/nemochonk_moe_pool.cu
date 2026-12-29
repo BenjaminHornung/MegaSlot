@@ -94,6 +94,31 @@ bool launch_exl3_moe_w2_iu8_bm256(
     bool a1_prequantized_per_kb,
     cudaStream_t stream);
 
+bool exl3_moe_w2_iu8_bm128_eligible(
+    int FF, int L, int E, int grid_u, int out_mode, bool has_topk_w, int K) noexcept;
+
+bool launch_exl3_moe_w2_iu8_bm128(
+    half* a1_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w2_trellis,
+    size_t off_w2_svh,
+    float* partials,
+    int FF, int L, int E,
+    int grid_u,
+    int out_mode,
+    const float* topk_w,
+    int K,
+    bool a1_prequantized_per_kb,
+    cudaStream_t stream);
+
 namespace nemochonk {
 
 namespace {
@@ -4135,8 +4160,13 @@ static bool nc_exl3_env_moe_compact_worklist() noexcept {
     return v;
 }
 
+static bool nc_exl3_env_moe_pf_w2_iu8_all() noexcept {
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W2_IU8_ALL", false);
+    return v;
+}
+
 static bool nc_exl3_env_moe_pf_w2_iu8() noexcept {
-    static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W2_IU8", false);
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W2_IU8", false) || nc_exl3_env_moe_pf_w2_iu8_all();
     return v;
 }
 
@@ -11736,11 +11766,27 @@ static inline void nc_exl3_wmma_prefill_body(
                                     /*a1_prequantized_per_kb=*/true, compute_stream)) {
                                 // Reached only if every host-side mirror above agreed; a false
                                 // return here would mean W1 wrote INT8 that nothing reads as INT8.
+                                auto run_nonhot_w2 = [&](const auto& bk, int g_u, auto bm_tag) {
+                                    if (nc_exl3_env_moe_pf_w2_iu8_all() &&
+                                        hf::launch_exl3_moe_w2_iu8_bm128(
+                                            d_a1_rot_grp, bk.num_uniq, bk.uniq_idx, bk.uniq_e,
+                                            bk.uniq_cnt, bk.uniq_base, bk.uniq_pairs, EXL3_PF_TILE_M_128,
+                                            reinterpret_cast<const uint8_t*>(d_experts),
+                                            sizeof(Exl3MoeExpertDev),
+                                            offsetof(Exl3MoeExpertDev, w2_trellis),
+                                            offsetof(Exl3MoeExpertDev, w2_svh),
+                                            d_w2_dst, FF, L, E, g_u, w2_out, w_slice, K,
+                                            /*a1_prequantized_per_kb=*/false, compute_stream)) {
+                                        if (subprof_on) sp_w2_i8 = 3;
+                                        return;
+                                    }
+                                    w2_db(bk, g_u, bm_tag);
+                                };
                                 if (bm256_3bkt) {
-                                    w2_db(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
-                                    w2_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
+                                    run_nonhot_w2(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
+                                    run_nonhot_w2(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
                                 } else {
-                                    w2_db(bucket(0), w2_tiles_grid, std::integral_constant<int, 0>{});
+                                    run_nonhot_w2(bucket(0), w2_tiles_grid, std::integral_constant<int, 0>{});
                                 }
                                 return;
                             }

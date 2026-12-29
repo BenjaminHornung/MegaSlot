@@ -2596,6 +2596,365 @@ static __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n(
     }
 }
 
+// ============================================================================
+// Wave-73 Track 1: Opt-in 2n Grid & Coalesced 4-Deep Tuned Loops
+//   NEFON_EXL3_MOE_2N_GRID : 0 = legacy (persist_target_ctas=192)
+//                            1 = auto (4 * persist_target_ctas, e.g. 768 @ 48 WGPs)
+//                            N>=48 = explicit target CTA count clamped [48, 2048]
+//   NEFON_EXL3_MOE_2N_TUNED: 0 = legacy kernels (default)
+//                            1 = 1-load coalesced 128B(2b)/96B(1.5b) + 4-deep ring +
+//                                dot_1t 4-reg reuse + uint32 p_off + no DEEP15 cliff
+// ============================================================================
+inline int nc_exl3_env_moe_2n_grid() {
+    static const int v = []() {
+        const char* s = hf::env::get("NEFON_EXL3_MOE_2N_GRID");
+        if (!s || !s[0]) return 0;
+        const int x = std::atoi(s);
+        if (x <= 0) return 0;
+        if (x == 1) return 1;
+        return std::clamp(x, 48, 2048);
+    }();
+    return v;
+}
+
+inline bool nc_exl3_env_moe_2n_tuned() {
+    static const bool v = []() {
+        const char* s = hf::env::get("NEFON_EXL3_MOE_2N_TUNED");
+        return (s && s[0]) ? (std::atoi(s) != 0) : false;
+    }();
+    return v;
+}
+
+inline int nc_exl3_resolve_2n_target_ctas(int persist_target_ctas, int env_grid) noexcept {
+    if (env_grid <= 0) return persist_target_ctas;
+    if (env_grid == 1) return std::clamp(persist_target_ctas * 4, 192, 1536);
+    return std::clamp(env_grid, 48, 2048);
+}
+
+inline int nc_exl3_resolve_2n_w1_grid(
+    int grp_u_cap, int n_nb_w1, int persist_target_ctas, int env_grid) noexcept
+{
+    const int target = nc_exl3_resolve_2n_target_ctas(persist_target_ctas, env_grid);
+    return std::max(1, std::min(grp_u_cap * n_nb_w1, target));
+}
+
+inline int nc_exl3_resolve_2n_w2_uk_grid(
+    int k_grid2, int grp_u_cap, int n_nb_w2, int persist_target_ctas, int env_grid) noexcept
+{
+    const int target = nc_exl3_resolve_2n_target_ctas(persist_target_ctas, env_grid);
+    return std::max(1, std::min(k_grid2 * grp_u_cap, std::max(1, target / std::max(1, n_nb_w2))));
+}
+
+// Single coalesced global load per K-tile covering BOTH adjacent N-tiles (nt0, nt0+1):
+//   K_BITS==2 : 32 lanes x 4 B = 128 B exact (1 full gfx1100 cache line, 1/4 LSU ops vs VarA)
+//   K_BITS==15: 24 unique words =  96 B exact (3 contiguous 32 B sectors; min(lane, 23) is
+//               100% branchless, zero s_cbranch_execz, zero exec-mask SGPR spill, zero OOB,
+//               and lanes 24..31 coalesce into the same sector as lane 23!)
+template <int K_BITS, bool NT>
+static __device__ __forceinline__ uint32_t nc_exl3_ld_pair_2n(
+    const uint32_t* __restrict__ wp0,
+    int lane)
+{
+    static_assert(K_BITS == 2 || K_BITS == 15, "nc_exl3_ld_pair_2n supports 2b and 1.5b");
+    if constexpr (K_BITS == 2) {
+        return nc_exl3_ld_weight_global<NT>(wp0 + lane);
+    } else {
+        return nc_exl3_ld_weight_global<NT>(wp0 + (lane < 24 ? lane : 23));
+    }
+}
+
+template <int K_BITS, int WHICH, bool BIAS_FREE>
+static __device__ __forceinline__ void nc_exl3_dq8_2n_from_pair(
+    uint32_t reg_pair,
+    uint32_t meta_lo,
+    uint32_t meta_hi,
+    uint32_t sh,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3)
+{
+    if constexpr (K_BITS == 2) {
+        nc_dq8_2bit_from_pair<WHICH, BIAS_FREE>(reg_pair, meta_lo, meta_hi, sh, a0, a1, a2, a3);
+    } else {
+        constexpr uint32_t BASE = (WHICH == 0) ? 0u : 12u;
+        const uint32_t r0 = __shfl_sync(0xFFFFFFFFu, reg_pair, BASE + meta_lo);
+        const uint32_t r1 = __shfl_sync(0xFFFFFFFFu, reg_pair, BASE + meta_hi);
+        nc_dq8_15bit_from_2u32<BIAS_FREE>(r0, r1, sh, a0, a1, a2, a3);
+    }
+}
+
+// Helper macro: prevent LLVM scheduler from hoisting/interleaving decode+dot bodies across pipeline slots.
+#if defined(__HIP_DEVICE_COMPILE__)
+#define NC_EXL3_SCHED_BARRIER() __builtin_amdgcn_sched_barrier(0)
+#else
+#define NC_EXL3_SCHED_BARRIER() do {} while (0)
+#endif
+
+// Prefetch up to 2 K-tiles of contiguous (nt0, nt0+1) weights ahead of LDS barriers (W2 DEPTH=2).
+template <int K_BITS, bool NT>
+static __device__ __forceinline__ void nc_exl3_prefetch2_pair_2n(
+    const uint32_t* __restrict__ wp0,
+    size_t kt_stride,
+    int n_kt,
+    int lane,
+    uint32_t& pre0, uint32_t& pre1)
+{
+    pre0 = (n_kt > 0) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp0, lane) : 0u;
+    pre1 = (n_kt > 1) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp0 + kt_stride, lane) : 0u;
+}
+
+// Prefetch up to 4 K-tiles of contiguous (nt0, nt0+1) weights ahead of Step-A/LDS barriers.
+template <int K_BITS, bool NT>
+static __device__ __forceinline__ void nc_exl3_prefetch4_pair_2n(
+    const uint32_t* __restrict__ wp0,
+    size_t kt_stride,
+    int n_kt,
+    int lane,
+    uint32_t& pre0, uint32_t& pre1, uint32_t& pre2, uint32_t& pre3)
+{
+    pre0 = (n_kt > 0) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp0, lane) : 0u;
+    pre1 = (n_kt > 1) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp0 + kt_stride, lane) : 0u;
+    pre2 = (n_kt > 2) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp0 + 2 * kt_stride, lane) : 0u;
+    pre3 = (n_kt > 3) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp0 + 3 * kt_stride, lane) : 0u;
+}
+
+// 2-wide batched uint4 LDS staging for W2 (keeps VGPR pressure <= 8 regs while overlapping loads).
+static __device__ __forceinline__ void nc_exl3_stage_a1_lds_tuned(
+    uint32_t* __restrict__ s_a1_u32,
+    const uint32_t* __restrict__ a1_u32,
+    const int32_t* pair_ids,
+    int cnt,
+    int row_u32,
+    int k_start_u32,
+    int slice_u32)
+{
+    const int slice_u4 = slice_u32 >> 2;
+    const int tid = threadIdx.x;
+    if (slice_u4 == 128 && cnt >= 2 && cnt <= 4) {
+        uint4* dst = reinterpret_cast<uint4*>(s_a1_u32);
+        const uint4* g0 = reinterpret_cast<const uint4*>(
+            a1_u32 + static_cast<size_t>(pair_ids[0]) * static_cast<size_t>(row_u32) + k_start_u32);
+        const uint4* g1 = reinterpret_cast<const uint4*>(
+            a1_u32 + static_cast<size_t>(pair_ids[1]) * static_cast<size_t>(row_u32) + k_start_u32);
+        const uint4 v0 = __ldg(g0 + tid);
+        const uint4 v1 = __ldg(g1 + tid);
+        dst[tid] = v0;
+        dst[128 + tid] = v1;
+        if (cnt >= 3) {
+            const uint4* g2 = reinterpret_cast<const uint4*>(
+                a1_u32 + static_cast<size_t>(pair_ids[2]) * static_cast<size_t>(row_u32) + k_start_u32);
+            const uint4 v2 = __ldg(g2 + tid);
+            if (cnt >= 4) {
+                const uint4* g3 = reinterpret_cast<const uint4*>(
+                    a1_u32 + static_cast<size_t>(pair_ids[3]) * static_cast<size_t>(row_u32) + k_start_u32);
+                const uint4 v3 = __ldg(g3 + tid);
+                dst[256 + tid] = v2;
+                dst[384 + tid] = v3;
+            } else {
+                dst[256 + tid] = v2;
+            }
+        }
+        return;
+    }
+    nc_exl3_stage_a1_lds(s_a1_u32, a1_u32, pair_ids, cnt, row_u32, k_start_u32, slice_u32);
+}
+
+// Unified 4-deep software-pipelined coalesced 1-load 2n tile loop for BOTH W1 and W2 (K_BITS in {2, 15}).
+// - 4-slot ring with NO v_mov shifts + NC_EXL3_SCHED_BARRIER() between slots -> true s_waitcnt vmcnt(3)
+//   (384-512 B [2b] / 288-384 B [1.5b] genuinely in flight in hardware, zero VGPR interleaving blowup!)
+// - 1 global_load_b32 slc dlc per k-tile (eliminates 2x duplicate VarA/1.5b sector requests)
+// - Refills the slot immediately after 4x ds_bpermute reads it so all 4 future loads overlap decode+MAC
+// - dot_1t reuses 4 decoded weight VGPRs sequentially across nt0 then nt0+1 (-4 VGPRs)
+// - Single #pragma unroll 1 tail loop (eliminates straight-line unroll VGPR explosion in W2!)
+// - uint32_t p_off when FROM_LDS or CNT<=4 (overflow-free for EXL3_GRP_MAX_PAIRS=272, FF<=16384)
+// - Exact ascending k-tile accumulation order 0..n_kt-1 (100% bit-exact with legacy 2n loops)
+template <int K_BITS, int CNT, bool NT, bool FROM_LDS, bool BIAS_FREE, bool HAS_PRE = false, int DEPTH = 4>
+static __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_tuned(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ in_rot_u32,
+    const int32_t* pair_ids,
+    int cnt,
+    int K_DIM,
+    int n_tiles,
+    int nt0,
+    int k_start,
+    int k_end,
+    int lane,
+    float* acc0_0, float* acc1_0,
+    float* acc0_1, float* acc1_1,
+    int x_row_u32 = 0,
+    uint32_t pre0 = 0u, uint32_t pre1 = 0u, uint32_t pre2 = 0u, uint32_t pre3 = 0u)
+{
+    static_assert(K_BITS == 2 || K_BITS == 15, "tuned 2n loop supports 2b and 1.5b");
+    static_assert(DEPTH == 2 || DEPTH == 4, "tuned 2n loop supports DEPTH 2 or 4");
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
+    const int n_kt = k_end - k_start;
+    if (n_kt <= 0) return;
+
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
+    const uint32_t* wp = trellis_u32 +
+        (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) *
+        static_cast<size_t>(TILE_U32);
+    const size_t row_u32 = FROM_LDS ? static_cast<size_t>(x_row_u32) : static_cast<size_t>(K_DIM >> 1);
+    const uint32_t* x_base = in_rot_u32 + (FROM_LDS ? 0 : (k_start << 3)) + (lane & 3);
+    int x_off = 0;
+
+    constexpr bool STREAM_X = (CNT > 4) || (!FROM_LDS && DEPTH == 2);
+    uint32_t p_off32[STREAM_X ? 1 : CNT];
+    if constexpr (!STREAM_X) {
+#pragma unroll
+        for (int m = 0; m < CNT; ++m) {
+            if constexpr (FROM_LDS) {
+                const int rm = (m < cnt) ? m : 0;
+                p_off32[m] = static_cast<uint32_t>(rm) * static_cast<uint32_t>(row_u32);
+            } else {
+                const int pm = (m < cnt) ? pair_ids[m] : pair_ids[0];
+                p_off32[m] = static_cast<uint32_t>(pm) * static_cast<uint32_t>(row_u32);
+            }
+        }
+    }
+
+    float r0_0[CNT], r1_0[CNT], r0_1[CNT], r1_1[CNT];
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        r0_0[m] = acc0_0[m]; r1_0[m] = acc1_0[m];
+        r0_1[m] = acc0_1[m]; r1_1[m] = acc1_1[m];
+    }
+
+    uint32_t meta_lo, meta_hi, sh;
+    if constexpr (K_BITS == 2) {
+        meta_lo = static_cast<uint32_t>(lane >> 1);
+        meta_hi = (meta_lo + 15u) & 15u;
+        sh      = (lane & 1) ? 0u : 16u;
+    } else {
+        const uint32_t p15 = nc_pack_bf15_meta(lane);
+        meta_lo = p15 & 31u;
+        meta_hi = (p15 >> 5) & 31u;
+        sh      = (p15 >> 10) & 31u;
+    }
+
+    auto dot_1t = [&](float (&a0_arr)[CNT], float (&a1_arr)[CNT],
+                      uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int off) {
+#pragma unroll
+        for (int m = 0; m < CNT; ++m) {
+            const uint32_t* xp;
+            if constexpr (STREAM_X) {
+                if constexpr (FROM_LDS) {
+                    const int rm = (m < cnt) ? m : 0;
+                    xp = x_base + static_cast<size_t>(rm) * row_u32 + off;
+                } else {
+                    const int pm = (m < cnt) ? pair_ids[m] : pair_ids[0];
+                    xp = x_base + static_cast<size_t>(pm) * row_u32 + off;
+                }
+            } else {
+                xp = x_base + p_off32[m] + off;
+            }
+            const uint32_t b0 = FROM_LDS ? xp[0] : __ldg(xp);
+            const uint32_t b1 = FROM_LDS ? xp[4] : __ldg(xp + 4);
+            a0_arr[m] = nc_exl3_dot2_f16_acc(a0, b0, nc_exl3_dot2_f16_acc(a2, b1, a0_arr[m]));
+            a1_arr[m] = nc_exl3_dot2_f16_acc(a1, b0, nc_exl3_dot2_f16_acc(a3, b1, a1_arr[m]));
+        }
+    };
+
+    auto consume_and_refill = [&](uint32_t& slot_reg, bool do_refill) {
+        // Burst all 4 ds_bpermute reads first so slot_reg dies immediately and refill
+        // overlaps ALL of decode + dot_1t (keeping 4 loads in flight during MACs!).
+        constexpr uint32_t BASE1 = (K_BITS == 2) ? 16u : 12u;
+        const uint32_t u0_lo = __shfl_sync(0xFFFFFFFFu, slot_reg, meta_lo);
+        const uint32_t u0_hi = __shfl_sync(0xFFFFFFFFu, slot_reg, meta_hi);
+        const uint32_t u1_lo = __shfl_sync(0xFFFFFFFFu, slot_reg, BASE1 + meta_lo);
+        const uint32_t u1_hi = __shfl_sync(0xFFFFFFFFu, slot_reg, BASE1 + meta_hi);
+        if (do_refill) {
+            slot_reg = nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane);
+            wp += kt_stride;
+        }
+        uint32_t a0, a1, a2, a3;
+        if constexpr (K_BITS == 2) {
+            nc_dq8_2bit_from_words<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+            dot_1t(r0_0, r1_0, a0, a1, a2, a3, x_off);
+            nc_dq8_2bit_from_words<BIAS_FREE>(u1_lo, u1_hi, sh, a0, a1, a2, a3);
+            dot_1t(r0_1, r1_1, a0, a1, a2, a3, x_off);
+        } else {
+            nc_dq8_15bit_from_2u32<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+            dot_1t(r0_0, r1_0, a0, a1, a2, a3, x_off);
+            nc_dq8_15bit_from_2u32<BIAS_FREE>(u1_lo, u1_hi, sh, a0, a1, a2, a3);
+            dot_1t(r0_1, r1_1, a0, a1, a2, a3, x_off);
+        }
+        x_off += 8;
+        NC_EXL3_SCHED_BARRIER();
+    };
+
+    if constexpr (DEPTH == 2) {
+        (void)pre2; (void)pre3;
+        uint32_t reg0, reg1;
+        if constexpr (HAS_PRE) {
+            reg0 = pre0; reg1 = pre1;
+            wp += 2 * kt_stride;
+        } else {
+            reg0 = nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane); wp += kt_stride;
+            reg1 = (n_kt > 1) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane) : 0u; wp += kt_stride;
+        }
+        NC_EXL3_SCHED_BARRIER();
+
+        int kt = 0;
+        if (n_kt >= 2) {
+#pragma unroll 1
+            for (; kt + 4 <= n_kt; kt += 2) {
+                consume_and_refill(reg0, true);
+                consume_and_refill(reg1, true);
+            }
+        }
+        const int rem = n_kt - kt;
+#pragma unroll 1
+        for (int t = 0; t < rem; ++t) {
+            const uint32_t nxt = (t + 2 < rem) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane) : 0u;
+            if (t + 2 < rem) wp += kt_stride;
+            consume_and_refill(reg0, false);
+            reg0 = reg1;
+            reg1 = nxt;
+        }
+    } else {
+        uint32_t reg0, reg1, reg2, reg3;
+        if constexpr (HAS_PRE) {
+            reg0 = pre0; reg1 = pre1; reg2 = pre2; reg3 = pre3;
+            wp += 4 * kt_stride;
+        } else {
+            reg0 = nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane); wp += kt_stride;
+            reg1 = (n_kt > 1) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane) : 0u; wp += kt_stride;
+            reg2 = (n_kt > 2) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane) : 0u; wp += kt_stride;
+            reg3 = (n_kt > 3) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane) : 0u; wp += kt_stride;
+        }
+        NC_EXL3_SCHED_BARRIER();
+
+        int kt = 0;
+        if (n_kt >= 4) {
+#pragma unroll 1
+            for (; kt + 8 <= n_kt; kt += 4) {
+                consume_and_refill(reg0, true);
+                consume_and_refill(reg1, true);
+                consume_and_refill(reg2, true);
+                consume_and_refill(reg3, true);
+            }
+        }
+        // Single non-unrolled drain loop handles ALL remaining 1..7 tiles (zero tail VGPR blowup!).
+        const int rem = n_kt - kt;
+#pragma unroll 1
+        for (int t = 0; t < rem; ++t) {
+            const uint32_t nxt = (t + 4 < rem) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane) : 0u;
+            if (t + 4 < rem) wp += kt_stride;
+            consume_and_refill(reg0, false);
+            reg0 = reg1;
+            reg1 = reg2;
+            reg2 = reg3;
+            reg3 = nxt;
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        acc0_0[m] = r0_0[m]; acc1_0[m] = r1_0[m];
+        acc0_1[m] = r0_1[m]; acc1_1[m] = r1_1[m];
+    }
+}
+
 
 #ifdef NC_POOL_PREFILL
 // ============================================================================
