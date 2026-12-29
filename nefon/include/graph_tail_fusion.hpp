@@ -110,9 +110,42 @@ inline bool overlap(const PlanItem& a, const PlanItem& b) noexcept {
             if ((x.write || y.write) && x.r.lo < y.r.hi && y.r.lo < x.r.hi) return true;
     return false;
 }
-inline std::vector<Fusion> find_tails(const std::vector<PlanItem>& items, const std::vector<TailInfo>& info) {
+// Unconstrained baseline dependency depth (matches plan_levels() without soft edges) so find_tails() can choose
+// f.last = argmax(base_level) instead of mechanically pulling a shallower producer down into the deeper producer's level.
+inline std::vector<int> compute_base_levels(const std::vector<PlanItem>& items) {
+    struct Slot { Region r; int write = 0, read = 0; };
+    std::vector<Slot> slots;
+    std::vector<int> level(items.size(), 0);
+    int floor = 0, top = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const PlanItem& it = items[i];
+        int lv = floor + 1;
+        if (!it.known) {
+            lv = top + 1;
+            floor = lv;
+        } else {
+            for (const Access& a : it.acc)
+                for (const Slot& s : slots)
+                    if (a.r.lo < s.r.hi && s.r.lo < a.r.hi)
+                        lv = std::max(lv, a.write ? 1 + std::max(s.write, s.read) : 1 + s.write);
+            for (const Access& a : it.acc) {
+                Slot* own = nullptr;
+                for (Slot& s : slots) if (s.r.lo == a.r.lo && s.r.hi == a.r.hi) { own = &s; break; }
+                if (!own) { slots.push_back(Slot{a.r, 0, 0}); own = &slots.back(); }
+                int& at = a.write ? own->write : own->read;
+                at = std::max(at, lv);
+            }
+        }
+        level[i] = lv;
+        top = std::max(top, lv);
+    }
+    return level;
+}
+inline std::vector<Fusion> find_tails(const std::vector<PlanItem>& items, const std::vector<TailInfo>& info,
+                                      bool argmax_level = true) {
     std::vector<Fusion> out;
     std::vector<uint8_t> used(items.size(), 0);
+    const std::vector<int> base_levels = argmax_level ? compute_base_levels(items) : std::vector<int>{};
     for (size_t t = 0; t < items.size(); ++t) {
         if (info[t].role != TailRole::Update || !items[t].known) continue;
         int p[2] = {-1, -1};
@@ -129,31 +162,89 @@ inline std::vector<Fusion> find_tails(const std::vector<PlanItem>& items, const 
         if (p[0] >= 0 && p[0] == p[1]) continue;
         Fusion f;
         f.update = static_cast<int>(t);
-        f.last = std::max(p[0], p[1]);
-        f.first = std::min(p[0], p[1]);
+        const int hi_idx = std::max(p[0], p[1]);
+        const int lo_idx = std::min(p[0], p[1]);
+        f.last = hi_idx;
+        f.first = lo_idx;
         if (f.last < 0) continue;
-        bool free_way = true; // between the later producer and the update
-        for (size_t q = static_cast<size_t>(f.last) + 1; q < t && free_way; ++q) free_way = items[q].known && !overlap(items[q], items[t]);
+        // W74: if the earlier producer (e.g. Shexp W2) is strictly deeper than the later producer (e.g. routed_up),
+        // promote the deeper one to f.last whenever it does not conflict with intermediate kernels (incl. hi_idx) so
+        // routed_up is NOT pulled down out of Shexp W1's level into Shexp W2's level. Ties break to std::max.
+        if (argmax_level && lo_idx >= 0 &&
+            base_levels[static_cast<size_t>(lo_idx)] > base_levels[static_cast<size_t>(hi_idx)] &&
+            !overlap(items[static_cast<size_t>(lo_idx)], items[static_cast<size_t>(hi_idx)])) {
+            bool inv_free = true;
+            for (size_t q = static_cast<size_t>(lo_idx) + 1; q < t && inv_free; ++q) {
+                if (!items[q].known || overlap(items[q], items[static_cast<size_t>(lo_idx)])) inv_free = false;
+                else if (static_cast<int>(q) != hi_idx && overlap(items[q], items[t])) inv_free = false;
+            }
+            if (inv_free) {
+                f.last = lo_idx;
+                f.first = hi_idx;
+            }
+        }
+        bool free_way = true; // between f.last and the update (skipping f.first when inverted; checked above)
+        for (size_t q = static_cast<size_t>(f.last) + 1; q < t && free_way; ++q) {
+            if (!items[q].known) { free_way = false; break; }
+            if (static_cast<int>(q) != f.first && overlap(items[q], items[t])) free_way = false;
+        }
         if (!free_way) continue;
         f.total = info[static_cast<size_t>(f.last)].blocks + (f.first >= 0 ? info[static_cast<size_t>(f.first)].blocks : 0);
         used[static_cast<size_t>(f.last)] = 1;
         if (f.first >= 0) used[static_cast<size_t>(f.first)] = 1;
         out.push_back(f);
     }
+    // Cross-fusion safety: an inverted fusion relocates f.last forward to f.update. If another fusion g sits in
+    // (f.last, f.update) and carries an attached g.update that clashes with f.last (or f.update when g.update != f.first),
+    // revert f to legacy (hi_idx, lo_idx), whose free_way on (hi_idx, t) is a strict subset of inv_free.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 0; i < out.size(); ++i) {
+            Fusion& f = out[i];
+            if (!(f.first >= 0 && f.last < f.first)) continue;
+            bool bad = false;
+            for (size_t j = 0; j < out.size() && !bad; ++j) {
+                if (i == j) continue;
+                const Fusion& g = out[j];
+                const int g_slot = (g.first >= 0 && g.last < g.first) ? g.update : g.last;
+                if (f.last < g_slot && g_slot < f.update) {
+                    if (overlap(items[static_cast<size_t>(g.update)], items[static_cast<size_t>(f.last)])) bad = true;
+                    else if (g.update != f.first &&
+                             overlap(items[static_cast<size_t>(g.update)], items[static_cast<size_t>(f.update)])) bad = true;
+                }
+            }
+            if (bad) {
+                std::swap(f.last, f.first);
+                changed = true;
+            }
+        }
+    }
     return out;
 }
 // The list without the fused updates. origin[i] = index of new item i in `items`.
 inline std::vector<PlanItem> apply_tails(const std::vector<PlanItem>& items, const std::vector<TailInfo>& info,
                                          const std::vector<Fusion>& fusions, std::vector<int>& origin) {
-    std::vector<int> drop(items.size(), 0), place(items.size(), -1);
-    for (const Fusion& f : fusions) drop[static_cast<size_t>(f.update)] = 1;
+    std::vector<int> drop(items.size(), 0), place(items.size(), -1), move_to(items.size(), -1);
+    for (const Fusion& f : fusions) {
+        if (f.first >= 0 && f.last < f.first) {
+            // Relocate inverted f.last to f.update's slot (strictly after f.first) so plan_levels() visits f.first
+            // before f.last and records f.first as s.writer for soft edges.
+            drop[static_cast<size_t>(f.last)] = 1;
+            move_to[static_cast<size_t>(f.update)] = f.last;
+        } else {
+            drop[static_cast<size_t>(f.update)] = 1;
+        }
+    }
     std::vector<PlanItem> out;
+    out.reserve(items.size() - fusions.size());
     origin.clear();
+    origin.reserve(items.size() - fusions.size());
     for (size_t i = 0; i < items.size(); ++i) {
         if (drop[i]) continue;
-        place[i] = static_cast<int>(out.size());
-        out.push_back(items[i]);
-        origin.push_back(static_cast<int>(i));
+        const int src = move_to[i] >= 0 ? move_to[i] : static_cast<int>(i);
+        place[static_cast<size_t>(src)] = static_cast<int>(out.size());
+        out.push_back(items[static_cast<size_t>(src)]);
+        origin.push_back(src);
     }
     for (const Fusion& f : fusions) {
         PlanItem& l = out[static_cast<size_t>(place[static_cast<size_t>(f.last)])];

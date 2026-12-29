@@ -810,12 +810,60 @@ static inline int exl3_apply_kgrid_fullwave(
     return k_grid;
 }
 
+// W74 Track B: Opt-in full-wave + min_n_kt=32 split-K selector for 5-bit EXL3 (Dense/Shexp W1/W2 & DSA Q/O).
+//   0 = legacy (default, unchanged)
+//   1 = cap 576 CTAs (1.50w) -> 384 CTAs (1.00 exact wave) on Dense W1/W2 (N=12288/3072),
+//       and lift n_kt=16 (384 CTAs) -> n_kt=32 (192 CTAs = 2.00w) on Shexp W1/W2 & DSA Q/O
+//       while keeping Patch J (NW_CTA=8, OUT_FP32=true, FUSED_REDUCE=true, N=3072) 100% intact.
+static inline bool exl3_5b_fullwave_enabled() {
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_EXL3_5B_FULLWAVE");
+        if (s && s[0] != '\0') return std::atoi(s) != 0;
+        return false;
+    }();
+    return en;
+}
+
+static inline int exl3_apply_5b_fullwave(
+    int k_grid, int base_ctas, int k_blocks, int M, bool fused_reduce,
+    int max_kg_mem, int env_target_override, int nw_cta, size_t smem_cap,
+    int bits, bool enabled
+) {
+    if (!enabled || env_target_override > 0 || !fused_reduce || nw_cta != 8 || bits != 5 || M <= 0 || M > 8) {
+        return k_grid;
+    }
+    const auto fits_smem = [&](int kg) {
+        if (smem_cap == 0) return true;
+        const size_t sx = static_cast<size_t>(M) * static_cast<size_t>((k_blocks / kg) << 7) * sizeof(half);
+        return sx <= smem_cap;
+    };
+    const int cap = std::min({k_blocks, max_kg_mem, 32});
+    // Rule 1: Eliminate 1.50-wave cliff (576 CTAs -> <= 384 CTAs = 1.00 exact wave).
+    if (base_ctas * k_grid > 384) {
+        int best = k_grid;
+        for (int d = cap; d >= 2; --d) {
+            if ((k_blocks % d) != 0) continue;
+            if (base_ctas * d <= 384 && fits_smem(d)) { best = d; break; }
+        }
+        k_grid = best;
+    }
+    // Rule 2: Eliminate n_kt=16 over-splitting on 384-CTA Shexp/DSA 5b (384 -> 192 CTAs, kb_per >= 4).
+    if (M <= 4 && k_blocks >= 16 && base_ctas * k_grid >= 288 && (k_blocks / k_grid) < 4) {
+        for (int d = cap; d >= 2; --d) {
+            if ((k_blocks % d) != 0) continue;
+            if ((k_blocks / d) < 4) continue;
+            if (base_ctas * d <= 384 && base_ctas * d != 144 && fits_smem(d)) return d;
+        }
+    }
+    return k_grid;
+}
+
 // Shared wave-aware split-K grid selector for single-output linear and FFN fused kernels.
 // Avoids k_grid == k_blocks (slice_K = 128 -> only 8 k-tiles/CTA, heavy atomic contention &
 // starved prefetch pipeline) while keeping enough CTAs to saturate all CUs on large N / M > 1.
 static inline int exl3_pick_fused_sk_kgrid(
     int base_ctas, int k_blocks, int M, bool fused_reduce, int max_kg_mem, int env_target_override,
-    int nw_cta = 8, size_t smem_cap = 0
+    int nw_cta = 8, size_t smem_cap = 0, int bits = 0
 ) {
     if (fused_reduce && nw_cta < 8) {
         const int base8 = base_ctas / (8 / nw_cta);
@@ -844,11 +892,14 @@ static inline int exl3_pick_fused_sk_kgrid(
                       ? k_blocks
                       : (k_blocks / 2)))
         : 32;
-    const int kg = pick_exl3_kblk_divisor(
+    int kg = pick_exl3_kblk_divisor(
         base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}));
-    return exl3_apply_kgrid_fullwave(
+    kg = exl3_apply_kgrid_fullwave(
         kg, base_ctas, k_blocks, M, fused_reduce, max_kg_mem,
         env_target_override, nw_cta, smem_cap, exl3_kgrid_fullwave_mode());
+    return exl3_apply_5b_fullwave(
+        kg, base_ctas, k_blocks, M, fused_reduce, max_kg_mem,
+        env_target_override, nw_cta, smem_cap, bits, exl3_5b_fullwave_enabled());
 }
 
 __global__ __launch_bounds__(256)
@@ -964,7 +1015,7 @@ void launch_exl3_linear_f32(
     const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
     const size_t smem_cap   = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
     int k_grid              = exl3_pick_fused_sk_kgrid(
-        base_ctas, k_blocks, M, fused_reduce, max_kg_mem, env_target_ctas, nw_cta, smem_cap);
+        base_ctas, k_blocks, M, fused_reduce, max_kg_mem, env_target_ctas, nw_cta, smem_cap, w.bits);
     k_grid                  = exl3_bump_kgrid_for_smem(
         k_grid, k_blocks, M, std::min(32, max_kg_mem), smem_cap);
     const int slice_K       = (k_blocks / k_grid) << 7;
@@ -1444,7 +1495,7 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
             return 0;
         }();
         int k_grid = exl3_pick_fused_sk_kgrid(
-            n_blocks128, k_blocks, M, /*fused_reduce=*/true, max_kg_mem, env_target_ctas, 8, smem_cap);
+            n_blocks128, k_blocks, M, /*fused_reduce=*/true, max_kg_mem, env_target_ctas, 8, smem_cap, w.bits);
         if (env_routed_up_kg > 0 && env_routed_up_kg <= k_blocks &&
             env_routed_up_kg <= max_kg_mem && (k_blocks % env_routed_up_kg) == 0) {
             k_grid = env_routed_up_kg;
@@ -1650,7 +1701,7 @@ void launch_exl3_ffn_clamped_relu2_f32(
     const int max_kg1 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * FF)));
     const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
     const size_t ffn_smem_cap = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
-    const int kg1 = exl3_pick_fused_sk_kgrid(base1, kb1, M, fused_reduce, max_kg1, env_ffn_target, nw1, ffn_smem_cap);
+    const int kg1 = exl3_pick_fused_sk_kgrid(base1, kb1, M, fused_reduce, max_kg1, env_ffn_target, nw1, ffn_smem_cap, w1.bits);
     const size_t smem1 = static_cast<size_t>(M) * static_cast<size_t>((kb1 / kg1) << 7) * sizeof(half);
     dim3 g1(base1, kg1);
     const int done_bank = exl3_splitk_bank_for_stream(stream);
@@ -1671,7 +1722,7 @@ void launch_exl3_ffn_clamped_relu2_f32(
     const int nw2 = fused_reduce ? ((M >= 2 && M <= 8 && exl3_m4_nw4_enabled() && blk2 <= 36) ? 4 : 8) : 4;
     const int base2 = (N2 >> 4) / nw2;
     const int max_kg2 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * N2)));
-    const int kg2 = exl3_pick_fused_sk_kgrid(base2, kb2, M, fused_reduce, max_kg2, env_ffn_target, nw2, ffn_smem_cap);
+    const int kg2 = exl3_pick_fused_sk_kgrid(base2, kb2, M, fused_reduce, max_kg2, env_ffn_target, nw2, ffn_smem_cap, w2.bits);
     const size_t smem2 = static_cast<size_t>(M) * static_cast<size_t>((kb2 / kg2) << 7) * sizeof(half);
     dim3 g2(base2, kg2);
     const Exl3VerifyFfnW2Args args_ffn_w2{w2, a1_rot, partials, y_f32, FF, N2, g2, smem2, kg2, nw2, M, nt, fused_reduce, use_hip_dot2, d_early_stop, done_bank, stream};

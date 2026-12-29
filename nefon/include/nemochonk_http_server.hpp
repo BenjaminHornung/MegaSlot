@@ -4671,28 +4671,32 @@ private:
             return;
         }
 
-        // Condition (b): the SAME prompt region copied a second time at a DISJOINT output
-        // position. An earlier span counts only if ALL THREE hold:
+        // Condition (b): the SAME prompt region copied a THIRD time at a DISJOINT output
+        // position, outside a code fence (mirrors condition (c)). An earlier span counts
+        // only if ALL THREE hold:
         //   (i)   it ended before this cursor's output began (earlier.out_end <= cur.out_start),
         //   (ii)  it contains the prompt position we are at right now,
         //   (iii) it overlaps this cursor's prompt range by >= 256 tokens.
-        // Stop only when that count reaches the number of live >=256-token cursors: several
-        // cursors may track one and the same output through different (identical) prompt
-        // occurrences; a faithful single copy then never has enough output-disjoint earlier
-        // copies, while a true re-copy (whole file / same span emitted twice) does.
-        const size_t cur_pos = (c.next_prompt_idx > 0) ? (c.next_prompt_idx - 1) : 0;
-        int recopy = 0;
-        for (const auto& sp : echo_spans_) {
-            if (sp.cursor_id == c.cursor_id) continue;
-            if (sp.out_end > c.start_content_tok) continue;                                 // (i)
-            if (!(sp.prompt_start <= cur_pos && cur_pos < sp.prompt_end)) continue;          // (ii)
-            const size_t ov_lo = std::max(sp.prompt_start, c.start_prompt_idx);
-            const size_t ov_hi = std::min(sp.prompt_end, c.next_prompt_idx);
-            if (ov_hi > ov_lo && (ov_hi - ov_lo) >= kPromptEchoWarnTokens) ++recopy;         // (iii)
-        }
-        if (recopy >= live_ge256) {
-            prompt_echo_hard_stop_ = true;
-            return;
+        // Requiring `recopy >= max(live_ge256, 2)` lets legitimate 2-copy Search/Replace
+        // (`old_string -> new_string`) and before/after diffs pass, keeps faithful single
+        // rewrites of prompts containing `k` identical spans safe, and still cuts runaway
+        // echo loops on the 3rd copy (or `(k+1)`-th copy when `k >= 3`).
+        if (!c.ever_in_fence && !in_code_fence_) {
+            const size_t cur_pos = (c.next_prompt_idx > 0) ? (c.next_prompt_idx - 1) : 0;
+            int recopy = 0;
+            for (const auto& sp : echo_spans_) {
+                if (sp.cursor_id == c.cursor_id) continue;
+                if (sp.out_end > c.start_content_tok) continue;                                 // (i)
+                if (!(sp.prompt_start <= cur_pos && cur_pos < sp.prompt_end)) continue;          // (ii)
+                const size_t ov_lo = std::max(sp.prompt_start, c.start_prompt_idx);
+                const size_t ov_hi = std::min(sp.prompt_end, c.next_prompt_idx);
+                if (ov_hi > ov_lo && (ov_hi - ov_lo) >= kPromptEchoWarnTokens) ++recopy;         // (iii)
+            }
+            const int need_recopy = std::max(live_ge256, 2);
+            if (live_ge256 > 0 && recopy >= need_recopy) {
+                prompt_echo_hard_stop_ = true;
+                return;
+            }
         }
 
         // Condition (c): full verbatim echo of last user message starting within first 32

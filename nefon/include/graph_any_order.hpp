@@ -37,7 +37,7 @@ struct Access {
 };
 
 // ---------------------------------------------------------------- kernel signatures
-enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Tail, Opaque };
+enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Tail, Fp24Planes, Opaque };
 
 struct Signature {
     std::vector<Arg> args;
@@ -85,6 +85,7 @@ inline Arg classify_param(std::string_view t) noexcept {
     if (t.size() >= 16 && t.substr(t.size() - 16) == "BatchGdpDeltaOut") return Arg::GdpDelta;
     if (t.size() >= 17 && t.substr(t.size() - 17) == "Exl3GroupPlanView") return Arg::GroupPlan;
     if (t.size() >= 11 && t.substr(t.size() - 11) == "WideResTail") return Arg::Tail; // empty until the graph pass fills it in
+    if (t.size() >= 10 && t.substr(t.size() - 10) == "FP24Planes") return Arg::Fp24Planes; // { uint16_t* hi; uint8_t* lo; }
     return Arg::Opaque;
 }
 
@@ -223,6 +224,10 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                 ok = used == nullptr; // a kernel that already carries a tail is not analysed again
                 break;
             }
+            case Arg::Fp24Planes:
+                // Conservative: both split planes ({hi, lo}) treated as write accesses so no reader/writer reorders across them.
+                ok = add_n(args[i], 0, 2, true);
+                break;
             case Arg::Opaque: ok = false; break;
         }
         if (!ok) return false;

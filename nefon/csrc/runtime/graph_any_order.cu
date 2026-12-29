@@ -98,6 +98,14 @@ bool tail_fusion() {
     static const bool on = level_order() && env_on("NEFON_GRAPH_TAIL_FUSION");
     return on;
 }
+bool tail_fusion_argmax_level() {
+    static const bool on = []() {
+        const char* e = hf::env::get("NEFON_TAIL_FUSION_ARGMAX_LEVEL");
+        if (!e || !e[0]) return true;
+        return !(e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F');
+    }();
+    return on;
+}
 int max_group() {
     static const int v = []() {
         const char* e = hf::env::get("NEFON_GRAPH_ANY_ORDER_MAX");
@@ -205,7 +213,7 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
         std::vector<TailInfo> info(list.size());
         for (size_t i = 0; i < list.size(); ++i)
             if (list[i].r->role != TailRole::None) info[i] = tail_info(list[i].r->role, list[i].p.kernelParams);
-        const std::vector<Fusion> fusions = find_tails(c.items, info);
+        const std::vector<Fusion> fusions = find_tails(c.items, info, tail_fusion_argmax_level());
         tails.reserve(fusions.size());
         for (const Fusion& f : fusions) {
             tails.push_back(make_tail(list[static_cast<size_t>(f.update)].p.kernelParams, counters + tails.size() % 64, f.total));

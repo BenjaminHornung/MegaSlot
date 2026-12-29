@@ -251,6 +251,78 @@ void exl3_register_aux_stream(cudaStream_t aux_stream) noexcept;
 namespace hf {
 namespace nemochonk {
 
+// W74 Track 4A/4B launchers defined in nemochonk_kernels.cu (not editing nemochonk_kernels.cuh).
+bool launch_wide_res_write_decensor_and_dual_read_h3072_r3_fp24(
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* decensor_dirs,
+    const float* decensor_taus,
+    const float* decensor_layer_w,
+    const float* decensor_mode_s,
+    int decensor_rank,
+    float threshold_scale,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop);
+
+bool launch_wide_res_init_and_read_rmsnorm_h3072_r3_fp24(
+    const float* emb,
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop);
+
+static bool v4_tau0_fast_enabled() noexcept {
+    static const bool on = []() {
+        const char* e = hf::env::get("NEFON_V4_TAU0_FAST");
+        if (!e || !e[0]) return true;
+        return !(e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F');
+    }();
+    return on;
+}
+
+static bool v4_zero_copy_z1r1_enabled() noexcept {
+    static const bool on = []() {
+        const char* e = hf::env::get("NEFON_V4_ZERO_COPY_Z1R1");
+        if (!e || !e[0]) return true;
+        return !(e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F');
+    }();
+    return on;
+}
+
+static bool decensor_fused_wr_enabled() noexcept {
+    static const bool on = []() {
+        const char* e = hf::env::get("NEFON_DECENSOR_FUSED_WR");
+        if (!e || !e[0]) return true;
+        return !(e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F');
+    }();
+    return on;
+}
+
+static __global__ void v4_fill_mask_ones_kernel(uint8_t* __restrict__ d_mask, int M) {
+    for (int i = static_cast<int>(threadIdx.x); i < M; i += static_cast<int>(blockDim.x)) {
+        d_mask[i] = 1u;
+    }
+}
+
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 namespace {
 // W37-2B: opt-in graph-node kernel-name histogram (only reachable with NEFON_MTP_PROFILE=1).
@@ -15124,6 +15196,11 @@ const int32_t* NemoChonkEngine::maybe_eval_v4_early_stop_after_b1(int M, bool st
         (d_v4_speed_mask_ != nullptr) && (M <= v4_speed_row_cap_);
     if (!v4_dyn_es_ok) return nullptr;
     if (v4_speed_has_gate_ && d_v4_speed_blob_ != nullptr) {
+        if (v4_tau0_fast_enabled() && !(active_v4_pre_block2_tau() > 0.0f)) {
+            v4_fill_mask_ones_kernel<<<1, 32, 0, stream_>>>(d_v4_speed_mask_, M);
+            v4_speed_mask_computed_for_step_ = true;
+            return nullptr;
+        }
         v4_speed::launch_gate(
             d_v4_speed_blob_, M, d_mixed_, d_v4_gate_scalars_,
             active_v4_pre_block2_tau(), d_v4_speed_mask_, stream_);
@@ -17764,6 +17841,21 @@ void NemoChonkEngine::wr_write_decensor_dual_read_fp24(
 {
     if (M <= 0) return;
     const size_t off = row_off * size_t(cfg_.residual_dim());
+
+    // W74 Track 4A: fuse write + decensor_fp24 + 1..2 trailing RMSNorm reads into 1 launch (0 ULPs, exact FP24 round-trip).
+    if (decensor_fused_wr_enabled() && (read_lim < 0 || read_lim >= M)) {
+        const DecensorBlockDeviceView dec = decensor_gpu_.block_device_view(block_idx, decensor_cfg_);
+        if (dec.valid() && launch_wide_res_write_decensor_and_dual_read_h3072_r3_fp24(
+                d_streams_hi_ + off, d_streams_lo_ + off,
+                upd1, upd2, wl, retl, cfg_.wide_max_forget,
+                dec.directions, dec.thresholds, dec.layer_weight, dec.mode_strength,
+                dec.rank, dec.threshold_scale,
+                rl1, nw1, out1, rl2, nw2, out2,
+                M, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps, stream_,
+                active_v4_early_stop_)) {
+            return;
+        }
+    }
 
     // 1. Write every row -- identical to the fused FP32 kernel's write stage.
     wr_write(upd1, upd2, wl, retl, M, row_off);
@@ -25899,6 +25991,9 @@ void NemoChonkEngine::run_block_multi(
 
     // Shortcut-MoE Pre-Dispatch BEFORE Mixer (skipped when V4 m=2 mode is shared_only/skip)
     bool small_proj_done = false;
+    const bool v4_zero_copy_z1r1 = v4_speed_capture_m1 && v4_zero_copy_z1r1_enabled();
+    float* const moe_in_dst = v4_zero_copy_z1r1 ? (d_v4_z1_ + v4_speed_hk_off) : d_moe_in_;
+    float* const router_logits_dst = v4_zero_copy_z1r1 ? (d_v4_r1_ + v4_speed_r1_off) : d_router_logits_;
     if (spec.ffn_type == FfnType::Moe && (!v4_no_moe || v4_speed_lc_m2)) {
         if (v4_reuse_routes || v4_speed_lc_m2) {
             launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, M, false, d_scratch_bf16_, cublas_, stream_);
@@ -25924,7 +26019,7 @@ void NemoChonkEngine::run_block_multi(
             if (decode_fp8_multi_ && M == 1 && d_batch_pkt == nullptr && !dec.valid()) {
                 const MatrixWeight* ws[3] = {&bw.gate, nullptr, nullptr};
                 const float* xs[3] = {d_sc_in_, d_mixed_, d_mixed_};
-                float* ys[3] = {d_router_logits_, nullptr, nullptr};
+                float* ys[3] = {router_logits_dst, nullptr, nullptr};
                 int n = 1;
                 if (spec.is_gdp) {
                     ws[1] = &bw.gdp_w_decay; ys[1] = d_buf_decay_;
@@ -25945,31 +26040,31 @@ void NemoChonkEngine::run_block_multi(
             if (decode_f23_fusion_ && spec.is_gdp && M >= 2 && M <= 8 && !dec.valid()) {
                 const MatrixWeight* ws[3] = {&bw.gate, &bw.gdp_w_decay, &bw.gdp_w_beta};
                 const float* xs[3] = {d_sc_in_, d_mixed_, d_mixed_};
-                float* ys[3] = {d_router_logits_, d_buf_decay_, d_buf_beta_};
+                float* ys[3] = {router_logits_dst, d_buf_decay_, d_buf_beta_};
                 if (launch_fp8_linear_multi_decode(ws, xs, ys, M, 3, stream_)) {
                     small_proj_done = true;
                     return;
                 }
             }
-            launch_linear(bw.gate, d_sc_in_, d_router_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(bw.gate, d_sc_in_, router_logits_dst, M, false, d_scratch_bf16_, cublas_, stream_);
         };
         if (rd_gate_fused_exl3) {
             const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
-            float* ys[2] = {d_moe_in_, d_router_logits_};
+            float* ys[2] = {moe_in_dst, router_logits_dst};
             launch_exl3_matrix_linear_multi(ws, ys, 2, d_sc_in_, M, d_scratch_bf16_, stream_);
         } else if (rd_k3_done) {
             launch_exl3_from_prerotated_w(
                 reinterpret_cast<const half*>(d_scratch_bf16_),
                 reinterpret_cast<uint8_t*>(d_scratch_bf16_) + x_rot_bytes_m,
                 step1_sc_avail - x_rot_bytes_m,
-                bw.routed_down.exl3, d_moe_in_, M, stream_);
+                bw.routed_down.exl3, moe_in_dst, M, stream_);
             launch_gate();
         } else {
-            launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, M, false, routed_scratch(M), cublas_, stream_);
+            launch_linear(bw.routed_down, d_sc_in_, moe_in_dst, M, false, routed_scratch(M), cublas_, stream_);
             launch_gate();
         }
-        apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, d_moe_in_, M, H, cfg_.moe_latent_dim);
-        if (v4_speed_capture_m1) {
+        apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, moe_in_dst, M, H, cfg_.moe_latent_dim);
+        if (v4_speed_capture_m1 && !v4_zero_copy_z1r1) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_v4_z1_ + v4_speed_hk_off, d_moe_in_,
                 size_t(M) * 768ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
@@ -25979,7 +26074,7 @@ void NemoChonkEngine::run_block_multi(
         }
         if (prof_chunk_active_) prof_mark(kProfDense);
         launch_nemochonk_router_topk(
-            d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
+            router_logits_dst, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, M, bw.num_experts, cfg_.moe_top_k, stream_);
         if (cg_ass_enable_ && active_cg_ass_verify_ && d_batch_pkt != nullptr && d_cg_ass_slot_active_ != nullptr) {
             NemoChonkMoePool::apply_cg_ass_dead_lane_mask(
@@ -25995,7 +26090,7 @@ void NemoChonkEngine::run_block_multi(
         if ((psr_cap_ > 0 || psr_strict_zero_) &&
             (moe_pool_.is_exl3_resident_only() || M == 1 || (save_spec_hist && M <= 8))) {
             launch_nemochonk_psr_rerank(
-                d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits,
+                router_logits_dst, bw.router_biases, cfg_.moe_bias_on_logits,
                 moe_pool_.device_expert_to_slot(spec.moe_ordinal),
                 cfg_.moe_routed_scale, d_topk_ids_, d_topk_weights_,
                 M, bw.num_experts, cfg_.moe_top_k,
@@ -26032,7 +26127,7 @@ void NemoChonkEngine::run_block_multi(
             size_t(mo_ov) < ev_moe_done_.size() &&
             (save_spec_hist || M == 1) && M >= 1 && M <= 8;
         moe_pool_.begin_route_async(
-            spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M, stream_, d_moe_in_, save_spec_hist,
+            spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M, stream_, moe_in_dst, save_spec_hist,
             /*launch_now=*/try_moe_overlap,
             try_moe_overlap ? moe_verify_stream_ : nullptr,
             try_moe_overlap ? d_moe_out_ : nullptr,
@@ -26221,7 +26316,7 @@ void NemoChonkEngine::run_block_multi(
         }
         HF_CUDA_CHECK(cudaEventRecord(ev_join, shexp_stream_));
 
-        moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M, /*add_to_y=*/false,
+        moe_pool_.finish_layer(spec.moe_ordinal, moe_in_dst, d_moe_out_, M, /*add_to_y=*/false,
                                d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
         bool routed_w2_fused = false;
         if (moe_w2_epilogue_ && M <= 8 && bw.routed_up.is_exl3 &&
@@ -26290,7 +26385,7 @@ void NemoChonkEngine::run_block_multi(
         if (kv_prefetch_active_ && moe_prefill_scratch_high_water(bw, M) > kv_prefetch_safe_bottom_) {
             wait_clear_kv_prefetch();
         }
-        moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M, /*add_to_y=*/false,
+        moe_pool_.finish_layer(spec.moe_ordinal, moe_in_dst, d_moe_out_, M, /*add_to_y=*/false,
                                d_scratch_bf16_, nullptr, cublas_, stream_, save_spec_hist);
         if (v4_speed_capture_m1) {
             const size_t n_hk = size_t(M) * 768ULL;
@@ -26485,9 +26580,13 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
         if (!v4_speed_mask_computed_for_step_ && v4_speed_has_gate_ &&
             d_v4_speed_blob_ != nullptr && d_v4_speed_mask_ != nullptr &&
             M >= 1 && M <= v4_speed_row_cap_) {
-            v4_speed::launch_gate(
-                d_v4_speed_blob_, M, d_mixed_, d_v4_gate_scalars_,
-                active_v4_pre_block2_tau(), d_v4_speed_mask_, stream_);
+            if (v4_tau0_fast_enabled() && !(active_v4_pre_block2_tau() > 0.0f)) {
+                v4_fill_mask_ones_kernel<<<1, 32, 0, stream_>>>(d_v4_speed_mask_, M);
+            } else {
+                v4_speed::launch_gate(
+                    d_v4_speed_blob_, M, d_mixed_, d_v4_gate_scalars_,
+                    active_v4_pre_block2_tau(), d_v4_speed_mask_, stream_);
+            }
             v4_speed_mask_computed_for_step_ = true;
         }
     }
@@ -26618,7 +26717,9 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
     // and preserves fused SharedFFN in m>=2 when Slot 1 is loaded).
     // Opus #18 Fix 1 (Batch-OR-Gate-Leak): whenever PreBlock2Gate produced a per-row mask at ps==0,
     // every mask==0 row MUST restore its exact m=1 snapshot P instead of leaking m>=2 updates.
+    const bool tau_pos = !v4_tau0_fast_enabled() || (active_v4_pre_block2_tau() > 0.0f);
     const bool row_gate =
+        tau_pos &&
         v4_speed_has_gate_ && v4_speed_mask_computed_for_step_ &&
         (d_v4_speed_mask_ != nullptr) && (d_batch_pkt == nullptr) &&
         (M >= 1 && M <= v4_speed_row_cap_);
@@ -26714,9 +26815,13 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
                     // Wave-64/65 Opus #18 Fix 1: NEVER re-run launch_gate on GDP_b hidden states when
                     // row_gate (PreBlock2Gate at ps==0) already evaluated true h_1 into d_v4_speed_mask_.
                     if (!row_gate && !v4_speed_mask_computed_for_step_) {
-                        v4_speed::launch_gate(
-                            d_v4_speed_blob_, M, d_mixed_, d_v4_gate_scalars_,
-                            active_v4_pre_block2_tau(), d_v4_speed_mask_, stream_);
+                        if (!tau_pos) {
+                            v4_fill_mask_ones_kernel<<<1, 32, 0, stream_>>>(d_v4_speed_mask_, M);
+                        } else {
+                            v4_speed::launch_gate(
+                                d_v4_speed_blob_, M, d_mixed_, d_v4_gate_scalars_,
+                                active_v4_pre_block2_tau(), d_v4_speed_mask_, stream_);
+                        }
                         v4_speed_mask_computed_for_step_ = true;
                     }
                 } else if (!v4_speed_mask_computed_for_step_) {
@@ -26725,9 +26830,12 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
                 }
             }
             const bool restore_rows = halt_gate_ran || row_gate;
-            // Wave-62 Target 1.1: fold m=2 DSA_{b+1} shared-only FFN wide_res_write_fp24 into single-CTA combine.
+            // Wave-62 Target 1.1 + W74: fold m=2 DSA_{b+1} shared-only FFN wide_res_write_fp24 into single-CTA combine.
+            // When NEFON_V4_TAU0_FAST=1, also enable single-CTA combine on !is_last_pass (pass_next_* == nullptr).
+            const bool fuse_combine_pass_ok = v4_tau0_fast_enabled() ? (!is_last_pass || (out1_ok && out2_ok))
+                                                                     : (is_last_pass && out1_ok && out2_ok);
             const bool v4_fuse_combine_pre =
-                is_last_pass && !restore_rows && v4_adapter_fuse_ && wide_res_fp24_ && p_disjoint_planes && out1_ok && out2_ok;
+                !restore_rows && v4_adapter_fuse_ && wide_res_fp24_ && p_disjoint_planes && fuse_combine_pass_ok;
             const bool fold_m2_wr =
                 v4_fuse_combine_pre && !use_seg8m_pair_graphs &&
                 (eff_m2_mode == v4_nested::M2FfnMode::SharedOnly) && !v4_speed_pair_ok &&
@@ -26757,8 +26865,10 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
         const bool restore_rows = halt_gate_ran || row_gate;
         // ---- Stage 2 (pure GPU): K2 combine, restore halted/masked rows, trailing next-block pre-read on last pass.
         run_pair_stage(is_last_pass ? 2 : (20 + micro_pass), [&]() {
+            const bool fuse_combine_pass_ok = v4_tau0_fast_enabled() ? (!is_last_pass || (out1_ok && out2_ok))
+                                                                     : (is_last_pass && out1_ok && out2_ok);
             const bool v4_fuse_combine =
-                is_last_pass && !restore_rows && v4_adapter_fuse_ && wide_res_fp24_ && p_disjoint_planes && out1_ok && out2_ok;
+                !restore_rows && v4_adapter_fuse_ && wide_res_fp24_ && p_disjoint_planes && fuse_combine_pass_ok;
             if (v4_fuse_combine) {
                 const bool seq_reduce = (M < 64) || !want_dual;
                 v4_nested::launch_v4_micro_combine_fp24_fused_dual_read(
@@ -29328,20 +29438,44 @@ void NemoChonkEngine::forward_chunk(
             cudaGraph_t g = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
             const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
-            if (use_dev_emb_in_graph) {
+            if (use_dev_emb_in_graph && n_blocks > 0 && wide_res_fp24_ && decensor_fused_wr_enabled()) {
                 launch_embed_lookup_rows(
                     d_tok_emb_mapped_, d_dsa_toks_, d_mixed_, 1, H, H,
                     cfg_.vocab_size, tok_emb_dtype_code_, stream_);
-                wr_init(d_mixed_, 1);
-            }
-            if (n_blocks > 0) {
                 const auto& b0 = blocks_[0];
-                if (b0.spec.ffn_type == FfnType::Moe) {
-                    wr_dual_read(
+                const bool b0_moe = (b0.spec.ffn_type == FfnType::Moe);
+                if (!launch_wide_res_init_and_read_rmsnorm_h3072_r3_fp24(
+                        d_mixed_, d_streams_hi_, d_streams_lo_,
                         b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_,
-                        b0.shortcut_read_logit, b0.shortcut_norm_w, d_sc_in_, 1);
-                } else {
-                    wr_read(b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_, 1);
+                        b0_moe ? b0.shortcut_read_logit : nullptr,
+                        b0_moe ? b0.shortcut_norm_w : nullptr,
+                        b0_moe ? d_sc_in_ : nullptr,
+                        1, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps, stream_, nullptr)) {
+                    wr_init(d_mixed_, 1);
+                    if (b0_moe) {
+                        wr_dual_read(
+                            b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_,
+                            b0.shortcut_read_logit, b0.shortcut_norm_w, d_sc_in_, 1);
+                    } else {
+                        wr_read(b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_, 1);
+                    }
+                }
+            } else {
+                if (use_dev_emb_in_graph) {
+                    launch_embed_lookup_rows(
+                        d_tok_emb_mapped_, d_dsa_toks_, d_mixed_, 1, H, H,
+                        cfg_.vocab_size, tok_emb_dtype_code_, stream_);
+                    wr_init(d_mixed_, 1);
+                }
+                if (n_blocks > 0) {
+                    const auto& b0 = blocks_[0];
+                    if (b0.spec.ffn_type == FfnType::Moe) {
+                        wr_dual_read(
+                            b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_,
+                            b0.shortcut_read_logit, b0.shortcut_norm_w, d_sc_in_, 1);
+                    } else {
+                        wr_read(b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_, 1);
+                    }
                 }
             }
             for (int b = 0; b < n_blocks; ) {
@@ -29725,20 +29859,44 @@ void NemoChonkEngine::forward_chunk(
             cudaGraph_t g = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
             const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
-            if (use_dev_emb_in_graph) {
+            if (use_dev_emb_in_graph && n_blocks > 0 && wide_res_fp24_ && decensor_fused_wr_enabled()) {
                 launch_embed_lookup_rows(
                     d_tok_emb_mapped_, d_dsa_toks_, d_mixed_, M, H, H,
                     cfg_.vocab_size, tok_emb_dtype_code_, stream_);
-                wr_init(d_mixed_, M);
-            }
-            if (n_blocks > 0) {
                 const auto& b0 = blocks_[0];
-                if (b0.spec.ffn_type == FfnType::Moe) {
-                    wr_dual_read(
+                const bool b0_moe = (b0.spec.ffn_type == FfnType::Moe);
+                if (!launch_wide_res_init_and_read_rmsnorm_h3072_r3_fp24(
+                        d_mixed_, d_streams_hi_, d_streams_lo_,
                         b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_,
-                        b0.shortcut_read_logit, b0.shortcut_norm_w, d_sc_in_, M);
-                } else {
-                    wr_read(b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_, M);
+                        b0_moe ? b0.shortcut_read_logit : nullptr,
+                        b0_moe ? b0.shortcut_norm_w : nullptr,
+                        b0_moe ? d_sc_in_ : nullptr,
+                        M, cfg_.dim, cfg_.num_residuals, cfg_.norm_eps, stream_, nullptr)) {
+                    wr_init(d_mixed_, M);
+                    if (b0_moe) {
+                        wr_dual_read(
+                            b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_,
+                            b0.shortcut_read_logit, b0.shortcut_norm_w, d_sc_in_, M);
+                    } else {
+                        wr_read(b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_, M);
+                    }
+                }
+            } else {
+                if (use_dev_emb_in_graph) {
+                    launch_embed_lookup_rows(
+                        d_tok_emb_mapped_, d_dsa_toks_, d_mixed_, M, H, H,
+                        cfg_.vocab_size, tok_emb_dtype_code_, stream_);
+                    wr_init(d_mixed_, M);
+                }
+                if (n_blocks > 0) {
+                    const auto& b0 = blocks_[0];
+                    if (b0.spec.ffn_type == FfnType::Moe) {
+                        wr_dual_read(
+                            b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_,
+                            b0.shortcut_read_logit, b0.shortcut_norm_w, d_sc_in_, M);
+                    } else {
+                        wr_read(b0.attn_conn.read_logit, b0.attn_conn.norm_w, d_mixed_, M);
+                    }
                 }
             }
             {

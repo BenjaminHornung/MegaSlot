@@ -1501,6 +1501,17 @@ if(BUILD_TESTING)
     target_compile_options(test_wide_res_rows_cpu PRIVATE -Wno-unknown-pragmas)
     add_test(NAME test_wide_res_rows_cpu COMMAND test_wide_res_rows_cpu)
 
+    # CPU-only: Wave-74 Track A (Arg::Fp24Planes, Patch J argmax(base_level), V4 tau==0, fused decensor+wide_res).
+    add_executable(test_w74_v4_tail_cpu tests/test_w74_v4_tail_cpu.cpp)
+    target_include_directories(test_w74_v4_tail_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_options(test_w74_v4_tail_cpu PRIVATE -Wno-unknown-pragmas)
+    add_test(NAME test_w74_v4_tail_cpu COMMAND test_w74_v4_tail_cpu)
+
+    # CPU-only: Wave-74 Track B (EXL3 mul1 u16 hash, lm_head_654 dot2, GDP bias-free 4b, 5b full-wave, settings_registry).
+    add_executable(test_w74_exl3_lmhead_cpu tests/test_w74_exl3_lmhead_cpu.cpp)
+    target_include_directories(test_w74_exl3_lmhead_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w74_exl3_lmhead_cpu COMMAND test_w74_exl3_lmhead_cpu)
+
     # CPU-only: native-linux pack / I token cache for unchanged chat messages.
     find_package(Threads REQUIRED)
     add_executable(test_segment_token_cache_cpu tests/test_segment_token_cache_cpu.cpp)

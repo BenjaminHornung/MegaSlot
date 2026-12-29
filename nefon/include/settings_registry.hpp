@@ -1409,6 +1409,21 @@ inline const std::vector<Spec>& registry() {
                        "Wave-73 Track 2: fuse PrepareQK+HalfDV+gate_and_norm into single H3Stage::Full launch (-64 launches/barriers; 0=off, 1=M2..4, 2=M1..8)"),
         detail::mk_bool("NEFON_ROUTER_TOPK_FAST", "0",
                         "Wave-73 Track 2: coalesced float4 + in-register rank-sort 512E router top-K kernel (default 0)"),
+        // ---- Wave-74 registered runtime flags ----
+        detail::mk_int("NEFON_EXL3_MULTI_KG2", "0", 0, 2,
+                       "Wave-74 Track B: GDP 4-out full-wave split-K + bias-free 4b decode + swizzled s_x ds_load_b128 (0=legacy k_grid=4, 1=k_grid=2/288 CTAs, 2=k_grid=1/144 CTAs)"),
+        detail::mk_bool("NEFON_LM_HEAD_654_DOT2", "0",
+                        "Wave-74 Track B: opt-in lm_head_tiered_654_fast_argmax dot2 + 16-bit hash + 256-thread (10 w/S at BM=4; default 0)"),
+        detail::mk_bool("NEFON_EXL3_5B_FULLWAVE", "0",
+                        "Wave-74 Track B: opt-in 5-bit EXL3 full-wave split-K (576->384 Dense W1/W2, 384->192 Shexp/DSA 5b; Patch J intact; default 0)"),
+        detail::mk_bool("NEFON_V4_TAU0_FAST", "1",
+                        "Wave-74 Track A: tau==0 V4 3x1 fast cascade skipping dead row_gate/pair_es checks (default 1)"),
+        detail::mk_bool("NEFON_V4_ZERO_COPY_Z1R1", "1",
+                        "Wave-74 Track A: zero-copy V4 m1 z1/r1 capture redirecting MoE inputs directly to speed buffers (default 1)"),
+        detail::mk_bool("NEFON_TAIL_FUSION_ARGMAX_LEVEL", "1",
+                        "Wave-74 Track A: Patch J f.last=argmax(base_level) overlap fix for Shexp W1 + routed_up (default 1)"),
+        detail::mk_bool("NEFON_DECENSOR_FUSED_WR", "1",
+                        "Wave-74 Track A: fused FP24 wide_res write+decensor+dual_read & block-0 init+read hotspot kernels (default 1)"),
     };
     return reg;
 }

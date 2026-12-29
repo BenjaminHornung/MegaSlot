@@ -787,20 +787,166 @@ void exl3_multi_fused_k1_m1_kernel(
     }
 }
 
+// W74 Track B: Zero-FP-op bias-free 4-bit EXL3 decode (exact match to dq8_mul1_4bit_reg_mma_a
+// bit extraction, omitting K_INV/K_BIAS; compensated once per row per 128-col WHT block).
+__device__ __forceinline__ void dq8_mul1_4bit_bf_reg_mma_a(
+    uint32_t b, int lane_id,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t a = __shfl_sync(0xFFFFFFFFu, b, (lane_id + 31) & 31);
+    uint32_t s;
+    HF_FSHF_IMM(s, b, a, 20);
+    a0 = decode_mul1_biasfree_pair_u32<false, false>(s >> 8, s >> 4);
+    a2 = decode_mul1_biasfree_pair_u32<false, true>(s, b);
+    a1 = decode_mul1_biasfree_pair_u32<false, false>(b >> 12, b >> 8);
+    a3 = decode_mul1_biasfree_pair_u32<false, false>(b >> 4, b);
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+template <bool NT, int BATCH_TILES, typename ConsumeFn>
+static __device__ __forceinline__ void exl3_multi_k4_bf_pp(
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride_u32,
+    int k_start,
+    int k_end,
+    int lane_id,
+    const Exl3HipPrefetch0<4>& p0,
+    ConsumeFn&& consume_step
+) {
+#if EXL3_DEC_HAS_RAW_BUF
+    const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
+    const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 2;
+    const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
+    uint32_t soff = 0u;
+    auto load_next4 = [&]() -> uint32_t {
+        soff += step_b;
+        return exl3_dec_buf_load_u32<NT>(rsrc, voff_b, soff);
+    };
+#else
+    exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr);
+    const uint32_t lane_off = static_cast<uint32_t>(lane_id);
+    auto load_next4 = [&]() -> uint32_t {
+        tpg += kt_stride_u32;
+        return ld_weight<NT>(tpg + lane_off);
+    };
+#endif
+    auto dec_and_step = [&](uint32_t w) {
+        uint32_t a0, a1, a2, a3;
+        dq8_mul1_4bit_bf_reg_mma_a(w, lane_id, a0, a1, a2, a3);
+        consume_step(a0, a1, a2, a3);
+    };
+    const int n_kt = k_end - k_start;
+    if constexpr (BATCH_TILES == 2) {
+        if (n_kt >= 4) {
+            uint32_t w0 = p0.w0;
+            uint32_t w1 = load_next4();
+            int kt = k_start;
+            for (; kt + 5 < k_end; kt += 4) {
+                const uint32_t v0 = load_next4();
+                const uint32_t v1 = load_next4();
+                dec_and_step(w0); dec_and_step(w1);
+                w0 = load_next4();
+                w1 = load_next4();
+                dec_and_step(v0); dec_and_step(v1);
+            }
+            const int rem = k_end - kt; // {2, 3, 4, 5}
+            if (rem >= 4) {
+                const uint32_t v0 = load_next4();
+                const uint32_t v1 = load_next4();
+                dec_and_step(w0); dec_and_step(w1);
+                if (rem == 5) {
+                    const uint32_t t = load_next4();
+                    dec_and_step(v0); dec_and_step(v1); dec_and_step(t);
+                } else {
+                    dec_and_step(v0); dec_and_step(v1);
+                }
+            } else if (rem == 3) {
+                const uint32_t v0 = load_next4();
+                dec_and_step(w0); dec_and_step(w1); dec_and_step(v0);
+            } else {
+                dec_and_step(w0); dec_and_step(w1);
+            }
+        } else if (n_kt == 3) {
+            const uint32_t w0 = p0.w0, w1 = load_next4(), w2 = load_next4();
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2);
+        } else if (n_kt == 2) {
+            const uint32_t w0 = p0.w0, w1 = load_next4();
+            dec_and_step(w0); dec_and_step(w1);
+        } else {
+            dec_and_step(p0.w0);
+        }
+        return;
+    }
+    if (n_kt >= 8) {
+        uint32_t w0 = p0.w0;
+        uint32_t w1 = load_next4();
+        uint32_t w2 = load_next4();
+        uint32_t w3 = load_next4();
+        int kt = k_start;
+        for (; kt + 11 < k_end; kt += 8) {
+            const uint32_t v0 = load_next4();
+            const uint32_t v1 = load_next4();
+            const uint32_t v2 = load_next4();
+            const uint32_t v3 = load_next4();
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2); dec_and_step(w3);
+            w0 = load_next4();
+            w1 = load_next4();
+            w2 = load_next4();
+            w3 = load_next4();
+            dec_and_step(v0); dec_and_step(v1); dec_and_step(v2); dec_and_step(v3);
+        }
+        if (kt + 7 < k_end) {
+            const uint32_t v0 = load_next4();
+            const uint32_t v1 = load_next4();
+            const uint32_t v2 = load_next4();
+            const uint32_t v3 = load_next4();
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2); dec_and_step(w3);
+            dec_and_step(v0); dec_and_step(v1); dec_and_step(v2); dec_and_step(v3);
+            kt += 8;
+            for (; kt < k_end; ++kt) dec_and_step(load_next4());
+        } else {
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2); dec_and_step(w3);
+            for (int r = kt + 4; r < k_end; ++r) dec_and_step(load_next4());
+        }
+    } else {
+        uint32_t w0 = p0.w0;
+        if (n_kt >= 4) {
+            const uint32_t w1 = load_next4(), w2 = load_next4(), w3 = load_next4();
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2); dec_and_step(w3);
+            for (int r = k_start + 4; r < k_end; ++r) dec_and_step(load_next4());
+        } else if (n_kt == 3) {
+            const uint32_t w1 = load_next4(), w2 = load_next4();
+            dec_and_step(w0); dec_and_step(w1); dec_and_step(w2);
+        } else if (n_kt == 2) {
+            const uint32_t w1 = load_next4();
+            dec_and_step(w0); dec_and_step(w1);
+        } else {
+            dec_and_step(w0);
+        }
+    }
+}
+#endif
+
 // Multi-Output Split-K with Per-Split LDS-WHT-in (or PREROT_IN shared-x pre-rotated input)
-// (+ optional Deterministic Last-CTA Epilogue & y_row_stride!)
-template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false>
+// (+ optional Deterministic Last-CTA Epilogue, y_row_stride, and W74 bias-free 4b swizzled s_x!)
+template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false, bool BIASFREE_4B = false>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_multi_splitk_f32_lds_kernel(
     const float* __restrict__ x_f32, // [M, K] (when !PREROT_IN) or half [count, M, K] (when PREROT_IN)
     Exl3MultiKernelArgs args,
-    float* __restrict__ partials,    // [k_grid, M, total_N]
+    float* __restrict__ partials,    // [k_grid, M, total_N] (+ [gridDim.x, k_grid, M] xsum tail when BIASFREE_4B)
     int M, int k_grid,
     const int32_t* __restrict__ d_early_stop = nullptr,
     int done_bank = 0
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
-    extern __shared__ half s_x[]; // [M * slice_K]
+    static_assert(!BIASFREE_4B || (NW_CTA == 8 && !M_EQ_1 && !PREROT_IN && BITS == 4 && FUSED_REDUCE &&
+                                   HIP_M_CAP >= 2 && HIP_M_CAP <= 4),
+                  "BIASFREE_4B requires NW_CTA=8, M in 2..4, !PREROT_IN, BITS=4, FUSED_REDUCE");
+    constexpr int BF_M = BIASFREE_4B ? HIP_M_CAP : 1;
+    constexpr int SWIZ_M = (HIP_M_CAP == 3) ? 4 : HIP_M_CAP;
+    extern __shared__ half s_x[]; // [M * slice_K] (or swizzled [n_kt_slice][4][SWIZ_M][2] u32 when BIASFREE_4B)
+    __shared__ float s_xsum_w[BF_M][NW_CTA];
     constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const int g_cta = blockIdx.x;
     const int ks    = blockIdx.y;
@@ -826,7 +972,54 @@ void exl3_multi_splitk_f32_lds_kernel(
     const int n_kt_slice     = kb_per << 3;
 
     const int total_in_blks = (M_EQ_1 ? 1 : M) * kb_per;
-    if constexpr (!PREROT_IN) {
+    if constexpr (BIASFREE_4B) {
+        float xsum_acc[BF_M];
+        #pragma unroll
+        for (int mm = 0; mm < BF_M; ++mm) xsum_acc[mm] = 0.0f;
+        uint32_t* s_swiz = reinterpret_cast<uint32_t*>(s_x);
+        for (int idx = warp_id; idx < total_in_blks; idx += NW_CTA) {
+            const int m     = idx / kb_per;
+            const int lkb   = idx - m * kb_per;
+            const int g_col = ((kb_start + lkb) << 7) + (lane_id << 2);
+            const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + g_col);
+            const uint2 sv  = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.suh[p]) + g_col));
+            const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
+            const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
+            float v0 = xf.x * __low2float(s0);
+            float v1 = xf.y * __high2float(s0);
+            float v2 = xf.z * __low2float(s1);
+            float v3 = xf.w * __high2float(s1);
+            wht128_warp_f32(v0, v1, v2, v3, lane_id);
+            const half2 o0 = __floats2half2_rn(v0, v1);
+            const half2 o1 = __floats2half2_rn(v2, v3);
+            const uint32_t ox = *reinterpret_cast<const uint32_t*>(&o0);
+            const uint32_t oy = *reinterpret_cast<const uint32_t*>(&o1);
+            // Store swizzled [kt][tid_in_g][m][2] so dot2 loop reads 1-2x bank-conflict-free ds_load_b128.
+            const int kt_loc = (lkb << 3) + (lane_id >> 2);
+            const int j      = lane_id & 3;
+            const int t0     = (j & 1) << 1;
+            const int h      = j >> 1;
+            const size_t base0 =
+                ((static_cast<size_t>(kt_loc) * 4u + static_cast<size_t>(t0)) * SWIZ_M + static_cast<size_t>(m)) * 2u +
+                static_cast<size_t>(h);
+            s_swiz[base0] = ox;
+            s_swiz[base0 + static_cast<size_t>(SWIZ_M) * 2u] = oy;
+            // Sum the exact FP16 values stored in s_x for exact K_BIAS cancellation.
+            float wsum = (__low2float(o0) + __high2float(o0)) + (__low2float(o1) + __high2float(o1));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+            if (lane_id == 0) {
+                #pragma unroll
+                for (int mm = 0; mm < BF_M; ++mm) {
+                    if (m == mm) xsum_acc[mm] += wsum;
+                }
+            }
+        }
+        if (lane_id == 0) {
+            #pragma unroll
+            for (int mm = 0; mm < BF_M; ++mm) s_xsum_w[mm][warp_id] = xsum_acc[mm];
+        }
+    } else if constexpr (!PREROT_IN) {
         for (int idx = warp_id; idx < total_in_blks; idx += NW_CTA) {
             const int m     = M_EQ_1 ? 0 : (idx / kb_per);
             const int lkb   = M_EQ_1 ? idx : (idx - m * kb_per);
@@ -911,9 +1104,55 @@ void exl3_multi_splitk_f32_lds_kernel(
             float rd0[HIP_M_CAP], rd2[HIP_M_CAP];
             #pragma unroll
             for (int r = 0; r < HIP_M_CAP; ++r) { rd0[r] = 0.0f; rd2[r] = 0.0f; }
-            if constexpr (PREROT_IN && BITS == 4 && HIP_M_CAP == 3) {
-                // W71-2B: 2-tile K4 ping-pong keeps PREROT_IN M=3 <= 96 VGPRs (8 CTAs/WGP, 0 spills)
-                // instead of hitting LLVM's 4-tile 102-VGPR cliff (6 CTAs/WGP).
+            if constexpr (BIASFREE_4B) {
+                if (n_kt_slice > 0) {
+                    const uint32_t* x_swiz_cur =
+                        reinterpret_cast<const uint32_t*>(s_x) + static_cast<size_t>(tid_in_g) * (SWIZ_M * 2);
+                    constexpr size_t kSwizStep = static_cast<size_t>(4 * SWIZ_M * 2);
+                    auto acc_tile_bf = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+                        const uint4 v01 = *reinterpret_cast<const uint4*>(x_swiz_cur);
+                        if constexpr (HIP_M_CAP == 2) {
+                            x_swiz_cur += kSwizStep;
+                            rd0[0] = dot2_f16_acc(a0, v01.x, dot2_f16_acc(a2, v01.y, rd0[0]));
+                            rd2[0] = dot2_f16_acc(a1, v01.x, dot2_f16_acc(a3, v01.y, rd2[0]));
+                            rd0[1] = dot2_f16_acc(a0, v01.z, dot2_f16_acc(a2, v01.w, rd0[1]));
+                            rd2[1] = dot2_f16_acc(a1, v01.z, dot2_f16_acc(a3, v01.w, rd2[1]));
+                        } else if constexpr (HIP_M_CAP == 3) {
+                            const uint2 v2 = *reinterpret_cast<const uint2*>(x_swiz_cur + 4);
+                            x_swiz_cur += kSwizStep;
+                            rd0[0] = dot2_f16_acc(a0, v01.x, dot2_f16_acc(a2, v01.y, rd0[0]));
+                            rd2[0] = dot2_f16_acc(a1, v01.x, dot2_f16_acc(a3, v01.y, rd2[0]));
+                            rd0[1] = dot2_f16_acc(a0, v01.z, dot2_f16_acc(a2, v01.w, rd0[1]));
+                            rd2[1] = dot2_f16_acc(a1, v01.z, dot2_f16_acc(a3, v01.w, rd2[1]));
+                            rd0[2] = dot2_f16_acc(a0, v2.x, dot2_f16_acc(a2, v2.y, rd0[2]));
+                            rd2[2] = dot2_f16_acc(a1, v2.x, dot2_f16_acc(a3, v2.y, rd2[2]));
+                        } else {
+                            const uint4 v23 = *reinterpret_cast<const uint4*>(x_swiz_cur + 4);
+                            x_swiz_cur += kSwizStep;
+                            rd0[0] = dot2_f16_acc(a0, v01.x, dot2_f16_acc(a2, v01.y, rd0[0]));
+                            rd2[0] = dot2_f16_acc(a1, v01.x, dot2_f16_acc(a3, v01.y, rd2[0]));
+                            rd0[1] = dot2_f16_acc(a0, v01.z, dot2_f16_acc(a2, v01.w, rd0[1]));
+                            rd2[1] = dot2_f16_acc(a1, v01.z, dot2_f16_acc(a3, v01.w, rd2[1]));
+                            rd0[2] = dot2_f16_acc(a0, v23.x, dot2_f16_acc(a2, v23.y, rd0[2]));
+                            rd2[2] = dot2_f16_acc(a1, v23.x, dot2_f16_acc(a3, v23.y, rd2[2]));
+                            rd0[3] = dot2_f16_acc(a0, v23.z, dot2_f16_acc(a2, v23.w, rd0[3]));
+                            rd2[3] = dot2_f16_acc(a1, v23.z, dot2_f16_acc(a3, v23.w, rd2[3]));
+                        }
+                    };
+                    // BATCH_TILES=2 across M=2..4 eliminates M=3 s_waitcnt=113 cliff and holds vgpr <= 96.
+                    exl3_multi_k4_bf_pp<NT, 2>(
+                        tile_ptr, kt_stride_u32, 0, n_kt_slice, lane_id, pre0, acc_tile_bf);
+                    #pragma unroll
+                    for (int r = 0; r < HIP_M_CAP; ++r) {
+                        if (r < M) {
+                            rd0[r] += __shfl_xor(rd0[r], 1, 32); rd0[r] += __shfl_xor(rd0[r], 2, 32);
+                            rd2[r] += __shfl_xor(rd2[r], 1, 32); rd2[r] += __shfl_xor(rd2[r], 2, 32);
+                        }
+                    }
+                }
+            } else if constexpr (BITS == 4 && HIP_M_CAP == 3) {
+                // W71-2B + W74: 2-tile K4 ping-pong keeps M=3 <= 96 VGPRs and fixes the 4-tile
+                // s_waitcnt=113 cliff (49.1 -> ~42 us) on both PREROT_IN and standard paths.
                 if (n_kt_slice > 0) {
                     const uint32_t* x_cur = x_base_u32;
                     const uint32_t row_stride_u32 = static_cast<uint32_t>(slice_K >> 1);
@@ -1020,6 +1259,19 @@ void exl3_multi_splitk_f32_lds_kernel(
         if (k_grid == 1) {
             if (threadIdx.x == 0) s_is_last = 1;
         } else if (threadIdx.x == 0) {
+            if constexpr (BIASFREE_4B) {
+                float* xsum_dst = partials + static_cast<size_t>(k_grid) * M * args.total_N +
+                                  (static_cast<size_t>(g_cta) * k_grid + ks) * M;
+                #pragma unroll
+                for (int mm = 0; mm < BF_M; ++mm) {
+                    if (mm < M) {
+                        float xs = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < NW_CTA; ++w) xs += s_xsum_w[mm][w];
+                        xsum_dst[mm] = xs;
+                    }
+                }
+            }
             s_is_last = exl3_splitk_arrive_last(g_cta, k_grid, done_bank);
         }
         exl3_lds_sync();
@@ -1055,6 +1307,26 @@ void exl3_multi_splitk_f32_lds_kernel(
                 v0 += pv.x; v1 += pv.y; v2 += pv.z; v3 += pv.w;
             }
             wht128_warp_f32(v0, v1, v2, v3, lane_id);
+            if constexpr (BIASFREE_4B) {
+                v0 *= EXL3_MUL1_KINV_F32;
+                v1 *= EXL3_MUL1_KINV_F32;
+                v2 *= EXL3_MUL1_KINV_F32;
+                v3 *= EXL3_MUL1_KINV_F32;
+                if (lane_id == 0) {
+                    float xsum_tot = 0.0f;
+                    if (k_grid == 1) {
+                        #pragma unroll
+                        for (int w = 0; w < NW_CTA; ++w) xsum_tot += s_xsum_w[m][w];
+                    } else {
+                        const float* xsum_base = partials + static_cast<size_t>(k_grid) * M * args.total_N +
+                                                 static_cast<size_t>(g_cta) * k_grid * M + m;
+                        for (int k = 0; k < k_grid; ++k) {
+                            xsum_tot += exl3_ld_coh_f32(xsum_base + static_cast<size_t>(k) * M);
+                        }
+                    }
+                    v0 = col0_wht_bias_compensation_scaled(v0, xsum_tot * WHT128_RSCALE);
+                }
+            }
             v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
             const size_t out_base = static_cast<size_t>(m) * row_stride + local_col;
             if (args.y_f32[p] != nullptr) {
@@ -1710,13 +1982,44 @@ void launch_exl3_multi_linear_f32(
         const bool no_overshoot = (env_multi_target <= 0 && fused_reduce && base_ctas >= 24 && k_blocks >= 12);
         const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
         const size_t smem_cap   = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
+        // W74 Track B: Opt-in NEFON_EXL3_MULTI_KG2 for GDP 4-out (cum_blk128==144, 4-bit):
+        //   0 = legacy (k_grid=4, 576 CTAs = 1.50 waves)
+        //   1 = k_grid=2 (288 CTAs = 1.00 exact wave) + bias-free 4b decode + swizzled s_x ds_load_b128
+        //   2 = k_grid=1 (144 CTAs, zero cross-CTA atomics/partials) + bias-free 4b decode + swizzled s_x
+        static const int env_multi_kg2 = []() {
+            if (const char* s = hf::env::get("NEFON_EXL3_MULTI_KG2"); s && s[0] != '\0') return std::atoi(s);
+            return 0;
+        }();
+        bool all_n_128 = true;
+        for (int i = 0; i < spec.count; ++i) {
+            if ((args.out_n[i] & 127) != 0) { all_n_128 = false; break; }
+        }
+        const bool gdp_kg_eligible =
+            fused_reduce && env_multi_target <= 0 && env_multi_kg2 > 0 &&
+            cum_blk128 == 144 && all_n_128 && (k_blocks % 2) == 0;
         int k_grid              = pick_exl3_kblk_divisor(
             base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}), no_overshoot);
         k_grid                  = exl3_bump_kgrid_for_smem(
             k_grid, k_blocks, M, std::min(32, max_kg_mem), smem_cap);
+        bool force_gdp_kg1 = false;
+        size_t eff_smem_cap = smem_cap;
+        if (gdp_kg_eligible) {
+            if (env_multi_kg2 >= 2 && M <= 4) {
+                const size_t sx1 = static_cast<size_t>((M == 3) ? 4 : M) * static_cast<size_t>(k_blocks << 7) * sizeof(half);
+                if (sx1 <= 24576ULL) {
+                    k_grid = 1;
+                    force_gdp_kg1 = true;
+                    eff_smem_cap = 24576ULL;
+                } else if (2 <= max_kg_mem) {
+                    k_grid = 2;
+                }
+            } else if (2 <= max_kg_mem) {
+                k_grid = 2;
+            }
+        }
         const int slice_K       = (k_blocks / k_grid) << 7;
         const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
-        if (k_grid > 1 && smem_x <= smem_cap) {
+        if ((k_grid > 1 || force_gdp_kg1) && smem_x <= eff_smem_cap) {
             // W71-2B (Astra #2B): Pre-rotate shared-x WHT-128 once across multi-output bundles
             // (eliminates 36x redundant per-CTA WHT-128s on GDP 4-out: 13,824 -> 384 at M=4).
             // NEFON_EXL3_GDP_PREROT: 0 = off (per-CTA WHT), 1 = default auto threshold, 2 = force ON.
@@ -1749,6 +2052,17 @@ void launch_exl3_multi_linear_f32(
                  (env_gdp_prerot == 1 &&
                   (cum_blk128 >= spec.count * 16 || (M >= 2 && cum_blk128 >= spec.count * 8))));
 
+            const size_t smem_x_bf =
+                static_cast<size_t>((M == 3) ? 4 : M) * static_cast<size_t>(slice_K) * sizeof(half);
+            const bool use_biasfree_4b =
+                gdp_kg_eligible && !launch_prerot && base_bits == 4 &&
+                use_hip_dot2 && (M >= 2 && M <= 4) &&
+                smem_x_bf <= eff_smem_cap;
+            const size_t smem_x_launch = use_biasfree_4b ? smem_x_bf : smem_x;
+            const size_t xsum_tail_floats = use_biasfree_4b
+                ? (static_cast<size_t>(base_ctas) * static_cast<size_t>(k_grid) * static_cast<size_t>(M))
+                : 0ULL;
+
             ScratchBumpAllocator sb(scratch, 32ULL << 20);
             half* x_rot_all = nullptr;
             if (launch_prerot) {
@@ -1764,36 +2078,52 @@ void launch_exl3_multi_linear_f32(
                 }
                 HF_CUDA_CHECK(cudaPeekAtLastError());
             }
-            auto* partials = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * args.total_N);
+            auto* partials = sb.alloc_typed<float>(
+                static_cast<size_t>(k_grid) * M * args.total_N + xsum_tail_floats);
             dim3 grid_m(base_ctas, k_grid);
             const int done_bank = exl3_splitk_bank_for_stream(stream);
+            if (use_biasfree_4b) {
+                auto launch_bf = [&]<bool NT>() {
+                    if (M == 2) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 2, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 2, k_grid, d_early_stop, done_bank);
+                    } else if (M == 3) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 3, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 3, k_grid, d_early_stop, done_bank);
+                    } else {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 4, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 4, k_grid, d_early_stop, done_bank);
+                    }
+                };
+                if (nt) launch_bf.template operator()<true>();
+                else    launch_bf.template operator()<false>();
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                return;
+            }
             auto launch_m = [&]<bool NT>() {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
                     if (fused_reduce) {
                         if (launch_prerot) {
                             const float* x_rot_arg = reinterpret_cast<const float*>(x_rot_all);
                             if (M == 1) {
-                                exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true, 0, true><<<grid_m, 256, smem_x, stream>>>(
+                                exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true, 0, true><<<grid_m, 256, smem_x_launch, stream>>>(
                                     x_rot_arg, args, partials, 1, k_grid, d_early_stop, done_bank);
                             } else {
                                 exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                                    exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true><<<grid_m, 256, smem_x, stream>>>(
+                                    exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true><<<grid_m, 256, smem_x_launch, stream>>>(
                                         x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
                                 });
                             }
                         } else if (M == 1) {
-                            exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop, done_bank);
+                            exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop, done_bank);
                         } else {
                             exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
+                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
                             });
                         }
                     } else {
                         if (M == 1) {
-                            exl3_multi_splitk_f32_lds_kernel<4, true, B, NT, false><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop);
+                            exl3_multi_splitk_f32_lds_kernel<4, true, B, NT, false><<<grid_m, 128, smem_x_launch, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop);
                         } else {
                             exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
-                                exl3_multi_splitk_f32_lds_kernel<4, false, B, NT, false, MCAP><<<grid_m, 128, smem_x, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop);
+                                exl3_multi_splitk_f32_lds_kernel<4, false, B, NT, false, MCAP><<<grid_m, 128, smem_x_launch, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop);
                             });
                         }
                     }

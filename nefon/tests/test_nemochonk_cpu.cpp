@@ -4845,7 +4845,8 @@ void test_w5_loop_and_cache_guards_cpu() {
                       "PR3 Prong 3(a): 256-tok copy crossing role/message boundary hard-stops");
             }
 
-            // (e5) Condition (b): same >=256-token span copied a SECOND time -> MUST hard stop!
+            // (e5) Condition (b) (W74 Opus #21 fix): 2nd copy (Search/Replace old->new) MUST PASS,
+            // 3rd disjoint copy of the same >=256-token span -> MUST hard stop!
             {
                 PersistentContentLoopGuard g;
                 g.allow_tool_call_latch = false;
@@ -4855,10 +4856,67 @@ void test_w5_loop_and_cache_guards_cpu() {
                 check(g.prompt_echo_warn() && !g.prompt_echo_hard_stop(),
                       "PR3 Prong 3(b): 1st copy of 280-tok span only warns");
                 for (int i = 0; i < 12; ++i) g.observe(250000 + i, "gap ");
+                for (int i = 0; i < 280; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(!g.prompt_echo_hard_stop(),
+                      "PR3 Prong 3(b) W74: 2nd copy (Search/Replace old->new) does NOT hard-stop");
+                for (int i = 0; i < 12; ++i) g.observe(260000 + i, "gap2 ");
                 for (int i = 0; i < 270; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
                 check(g.prompt_echo_hard_stop() && g.check("") &&
                           g.last_trigger == ContentLoopTrigger::PromptEcho,
-                      "PR3 Prong 3(b): 2nd copy of same >=256-tok span hard-stops");
+                      "PR3 Prong 3(b) W74: 3rd copy of same >=256-tok span hard-stops");
+            }
+
+            // (e5b) Condition (b) code-fence exemption: two before/after fenced >=256-tok copies pass!
+            {
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(prompt.data(), prompt.size(), bounds, 301, 1799,
+                                   "Show before and after.");
+                for (int rep = 0; rep < 3; ++rep) {
+                    g.observe(270000 + rep * 20, "```cpp\n");
+                    for (int i = 0; i < 270; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "code ");
+                    g.observe(270001 + rep * 20, "\n```\n");
+                    for (int i = 0; i < 10; ++i) g.observe(270002 + rep * 20 + i, "txt ");
+                }
+                check(!g.prompt_echo_hard_stop(),
+                      "PR3 Prong 3(b) W74: fenced code blocks exempt from condition (b)");
+            }
+
+            // (e5c) Forced tool-call prefix latch: note_tool_call_started() disarms prompt_echo
+            // only when allow_tool_call_latch is true (has_tools).
+            {
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = true;
+                g.note_tool_call_started();
+                g.seed_prompt_echo(prompt.data(), prompt.size(), bounds, 301, 1799,
+                                   "Edit the file.");
+                for (int rep = 0; rep < 3; ++rep) {
+                    for (int i = 0; i < 270; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "arg ");
+                    for (int i = 0; i < 12; ++i) g.observe(280000 + rep * 20 + i, "sep ");
+                }
+                check(g.tool_call_active && !g.prompt_echo_warn(),
+                      "PR3 Prong 3(b) W74: forced tool-call latch sets tool_call_active & suppresses warn");
+            }
+
+            // (e5d) Multi-occurrence prompt span (k=2 identical blocks in prompt): 2 copies pass,
+            // 3rd disjoint copy still hard-stops cleanly (max(live_ge256, 2) == 2).
+            {
+                std::vector<int64_t> dup_prompt = prompt;
+                for (size_t i = 0; i < 300; ++i) dup_prompt[1100 + i] = dup_prompt[500 + i];
+                PersistentContentLoopGuard g;
+                g.allow_tool_call_latch = false;
+                g.seed_prompt_echo(dup_prompt.data(), dup_prompt.size(), bounds, 301, 1799,
+                                   "Answer the question.");
+                for (int i = 0; i < 280; ++i) g.observe(dup_prompt[500 + static_cast<size_t>(i)], "tok ");
+                for (int i = 0; i < 12; ++i) g.observe(290000 + i, "g1 ");
+                for (int i = 0; i < 280; ++i) g.observe(dup_prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(!g.prompt_echo_hard_stop(),
+                      "PR3 Prong 3(b) W74: k=2 prompt dup allows 2 disjoint copies");
+                for (int i = 0; i < 12; ++i) g.observe(291000 + i, "g2 ");
+                for (int i = 0; i < 270; ++i) g.observe(dup_prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(g.prompt_echo_hard_stop() && g.check("") &&
+                          g.last_trigger == ContentLoopTrigger::PromptEcho,
+                      "PR3 Prong 3(b) W74: k=2 prompt dup still hard-stops on 3rd copy");
             }
 
             // (e6) Condition (c) (seq=22): full verbatim echo of 1200-tok last user message from start -> hard stop!
@@ -4989,7 +5047,8 @@ void test_w5_loop_and_cache_guards_cpu() {
                       "P1 NEG(c): 16 identical 20-tok rows single rewrite MUST PASS");
             }
 
-            // (d) TRUE double-copy of the same >=256-token span -> MUST still hard-stop!
+            // (d) TRUE triple-copy of the same >=256-token span -> MUST still hard-stop!
+            // (W74 Opus #21 fix: 2nd copy allowed for Search/Replace old->new, 3rd copy cuts.)
             {
                 std::vector<int64_t> prompt(1800);
                 for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 100000 + static_cast<int64_t>(i);
@@ -5002,12 +5061,17 @@ void test_w5_loop_and_cache_guards_cpu() {
                 for (int i = 0; i < 280; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
                 check(g.prompt_echo_warn() && !g.prompt_echo_hard_stop(),
                       "P1 POS: 1st copy of 280-tok span only warns");
-                // Gap, then second copy of the SAME span -> hard stop.
+                // Gap, then second copy of the SAME span -> still allowed (Search/Replace).
                 for (int i = 0; i < 12; ++i) g.observe(250000 + i, "gap ");
+                for (int i = 0; i < 280; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
+                check(!g.prompt_echo_hard_stop(),
+                      "P1 POS W74: 2nd copy of same >=256-tok span allowed for Search/Replace");
+                // Gap, then third copy of the SAME span -> hard stop.
+                for (int i = 0; i < 12; ++i) g.observe(260000 + i, "gap2 ");
                 for (int i = 0; i < 270; ++i) g.observe(prompt[500 + static_cast<size_t>(i)], "tok ");
                 check(g.prompt_echo_hard_stop() && g.check("") &&
                           g.last_trigger == ContentLoopTrigger::PromptEcho,
-                      "P1 POS: true double-copy of same >=256-tok span STILL hard-stops");
+                      "P1 POS W74: true triple-copy of same >=256-tok span STILL hard-stops");
             }
         }
 

@@ -3452,6 +3452,9 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     think_loop_guard.fast_short_loop_enabled = true;
     if (content_loop_guard_enabled) {
         content_loop_guard.allow_tool_call_latch = has_tools;
+        if (!params.prefill_forced_prefix.empty() || !params.forced_after_think.empty()) {
+            content_loop_guard.note_tool_call_started();
+        }
         if (!prompt_ids.empty()) {
             content_loop_guard.seed_prompt_echo_from_mistral_prompt(
                 prompt_ids, tok_, params.last_user_text);
@@ -4657,6 +4660,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     PersistentContentLoopGuard content_loop_guard;
     if (content_loop_guard_enabled) {
         content_loop_guard.allow_tool_call_latch = has_tools;
+        if (!params.prefill_forced_prefix.empty() || !params.forced_after_think.empty()) {
+            content_loop_guard.note_tool_call_started();
+        }
         if (!prompt_ids.empty()) {
             content_loop_guard.seed_prompt_echo_from_mistral_prompt(
                 prompt_ids, tok_, params.last_user_text);

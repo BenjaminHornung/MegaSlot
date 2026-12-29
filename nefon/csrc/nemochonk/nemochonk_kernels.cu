@@ -2518,6 +2518,68 @@ void wide_res_write_and_dual_read_h3072_r3_fp24_kernel(
     t.eps = eps; t.H = H;
     wide_res_rows::run(t, m, m + 1);
 }
+
+// W74 Track 4A: fused wide_res_write + decensor_fp24 + (optional) single/dual RMSNorm read for H=3072, R=3, K<=4.
+// Replaces 3-4 sequential kernel launches (wr_write + decensor + 1-2 wr_read) with 1 launch & 0 extra barriers.
+template <bool HAS_OUT1, bool HAS_OUT2>
+__global__ __launch_bounds__(256)
+void wide_res_write_decensor_and_dual_read_h3072_r3_fp24_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ decensor_dirs,
+    const float* __restrict__ decensor_taus,
+    const float* __restrict__ decensor_layer_w,
+    const float* __restrict__ decensor_mode_s,
+    int K,
+    float threshold_scale,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    w74_fused::write_decensor_and_dual_read_h3072_r3_fp24_row<HAS_OUT1, HAS_OUT2, 4>(
+        streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+        decensor_dirs, decensor_taus, decensor_layer_w, decensor_mode_s, K, threshold_scale,
+        read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, m, eps);
+}
+
+// W74 Track 4B: fused Block-0 wide_res_init_fp24_f4 + wide_res_read_rmsnorm_f4_fp24<3, false>.
+// Safe when out1 aliases emb (no __restrict__ on emb/out1).
+template <bool HAS_OUT2>
+__global__ __launch_bounds__(256)
+void wide_res_init_and_read_rmsnorm_h3072_r3_fp24_kernel(
+    const float* emb,
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    w74_fused::init_and_read_rmsnorm_h3072_r3_fp24_row<HAS_OUT2>(
+        emb, streams_hi, streams_lo,
+        read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, m, eps);
+}
+
 static bool wide_res_fast_row_enabled() {
     static const bool on = []() {
         const char* e = hf::env::get("NEFON_WIDE_RES_FAST_ROW");
@@ -18722,6 +18784,154 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
             streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
             read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
     }
+}
+
+bool launch_wide_res_write_decensor_and_dual_read_h3072_r3_fp24(
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* decensor_dirs,
+    const float* decensor_taus,
+    const float* decensor_layer_w,
+    const float* decensor_mode_s,
+    int decensor_rank,
+    float threshold_scale,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (M <= 0 || H != kWideResTailH || num_res != kWideResTailStreams) return false;
+    if (decensor_rank < 1 || decensor_rank > 4) return false;
+    if (!streams_hi || !streams_lo || !write_logit || !retention_logit ||
+        !decensor_dirs || !decensor_taus || !decensor_layer_w || !decensor_mode_s) {
+        return false;
+    }
+    const bool has_out1 = (read_logit1 != nullptr && out1 != nullptr);
+    const bool has_out2 = (read_logit2 != nullptr && out2 != nullptr);
+    if (!has_out1 && has_out2) return false;
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(streams_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_lo) & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(decensor_dirs) & 15u) == 0u) &&
+        (update == nullptr || (reinterpret_cast<uintptr_t>(update) & 15u) == 0u) &&
+        (extra_update == nullptr || (reinterpret_cast<uintptr_t>(extra_update) & 15u) == 0u) &&
+        (!has_out1 || ((reinterpret_cast<uintptr_t>(out1) & 15u) == 0u &&
+                       (norm_w1 == nullptr || (reinterpret_cast<uintptr_t>(norm_w1) & 15u) == 0u))) &&
+        (!has_out2 || ((reinterpret_cast<uintptr_t>(out2) & 15u) == 0u &&
+                       (norm_w2 == nullptr || (reinterpret_cast<uintptr_t>(norm_w2) & 15u) == 0u)));
+    if (!aligned) return false;
+    auto overlaps = [](const void* a, size_t na, const void* b, size_t nb) noexcept -> bool {
+        if (!a || !b || na == 0 || nb == 0) return false;
+        const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+        const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+        return (pa < pb + nb) && (pb < pa + na);
+    };
+    const size_t row_bytes = static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float);
+    const size_t hi_bytes = static_cast<size_t>(M) * static_cast<size_t>(num_res) * static_cast<size_t>(H) * sizeof(uint16_t);
+    const size_t lo_bytes = static_cast<size_t>(M) * static_cast<size_t>(num_res) * static_cast<size_t>(H) * sizeof(uint8_t);
+    const size_t dir_bytes = static_cast<size_t>(decensor_rank) * static_cast<size_t>(H) * sizeof(float);
+    if (has_out1) {
+        if (overlaps(out1, row_bytes, update, row_bytes) ||
+            overlaps(out1, row_bytes, extra_update, row_bytes) ||
+            overlaps(out1, row_bytes, decensor_dirs, dir_bytes) ||
+            overlaps(out1, row_bytes, streams_hi, hi_bytes) ||
+            overlaps(out1, row_bytes, streams_lo, lo_bytes)) {
+            return false;
+        }
+    }
+    if (has_out2) {
+        if (overlaps(out2, row_bytes, out1, row_bytes) ||
+            overlaps(out2, row_bytes, update, row_bytes) ||
+            overlaps(out2, row_bytes, extra_update, row_bytes) ||
+            overlaps(out2, row_bytes, decensor_dirs, dir_bytes) ||
+            overlaps(out2, row_bytes, streams_hi, hi_bytes) ||
+            overlaps(out2, row_bytes, streams_lo, lo_bytes)) {
+            return false;
+        }
+    }
+    if (has_out1 && has_out2) {
+        wide_res_write_decensor_and_dual_read_h3072_r3_fp24_kernel<true, true><<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+            decensor_dirs, decensor_taus, decensor_layer_w, decensor_mode_s, decensor_rank, threshold_scale,
+            read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, eps, d_early_stop);
+    } else if (has_out1) {
+        wide_res_write_decensor_and_dual_read_h3072_r3_fp24_kernel<true, false><<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+            decensor_dirs, decensor_taus, decensor_layer_w, decensor_mode_s, decensor_rank, threshold_scale,
+            read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, M, eps, d_early_stop);
+    } else {
+        wide_res_write_decensor_and_dual_read_h3072_r3_fp24_kernel<false, false><<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+            decensor_dirs, decensor_taus, decensor_layer_w, decensor_mode_s, decensor_rank, threshold_scale,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, M, eps, d_early_stop);
+    }
+    return true;
+}
+
+bool launch_wide_res_init_and_read_rmsnorm_h3072_r3_fp24(
+    const float* emb,
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (M <= 0 || H != kWideResTailH || num_res != kWideResTailStreams) return false;
+    if (!emb || !streams_hi || !streams_lo || !read_logit1 || !out1) return false;
+    const bool has_out2 = (read_logit2 != nullptr && out2 != nullptr);
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(emb) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_lo) & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out1) & 15u) == 0u) &&
+        (norm_w1 == nullptr || (reinterpret_cast<uintptr_t>(norm_w1) & 15u) == 0u) &&
+        (!has_out2 || ((reinterpret_cast<uintptr_t>(out2) & 15u) == 0u &&
+                       (norm_w2 == nullptr || (reinterpret_cast<uintptr_t>(norm_w2) & 15u) == 0u)));
+    if (!aligned) return false;
+    auto overlaps = [](const void* a, size_t na, const void* b, size_t nb) noexcept -> bool {
+        if (!a || !b || na == 0 || nb == 0) return false;
+        const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+        const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+        return (pa < pb + nb) && (pb < pa + na);
+    };
+    const size_t row_bytes = static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float);
+    const size_t hi_bytes = static_cast<size_t>(M) * static_cast<size_t>(num_res) * static_cast<size_t>(H) * sizeof(uint16_t);
+    const size_t lo_bytes = static_cast<size_t>(M) * static_cast<size_t>(num_res) * static_cast<size_t>(H) * sizeof(uint8_t);
+    if (out1 != emb && overlaps(out1, row_bytes, emb, row_bytes)) return false;
+    if (overlaps(out1, row_bytes, streams_hi, hi_bytes) ||
+        overlaps(out1, row_bytes, streams_lo, lo_bytes)) {
+        return false;
+    }
+    if (has_out2) {
+        if (overlaps(out2, row_bytes, emb, row_bytes) ||
+            overlaps(out2, row_bytes, out1, row_bytes) ||
+            overlaps(out2, row_bytes, streams_hi, hi_bytes) ||
+            overlaps(out2, row_bytes, streams_lo, lo_bytes)) {
+            return false;
+        }
+        wide_res_init_and_read_rmsnorm_h3072_r3_fp24_kernel<true><<<M, 256, 0, stream>>>(
+            emb, streams_hi, streams_lo, read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, eps, d_early_stop);
+    } else {
+        wide_res_init_and_read_rmsnorm_h3072_r3_fp24_kernel<false><<<M, 256, 0, stream>>>(
+            emb, streams_hi, streams_lo, read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, M, eps, d_early_stop);
+    }
+    return true;
 }
 
 void launch_dsa_mqa_online_lse_wht256_merge(
