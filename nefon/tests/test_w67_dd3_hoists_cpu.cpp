@@ -477,6 +477,96 @@ void test_routed_up_1x8192_hoist() {
     { auto in = make_routed_up_base(); in.shared_big_bytes = 176ULL * kMiB - 1ULL; CHECK(!plan_routed_up_1x8192(in).eligible); }
 }
 
+void test_w80_p1e1_direct_i8_dense_and_wo_4096() {
+    // 1. Direct-I8 Dense FFN hoist resurrected at M_wide=4096 with d_shared_big_=132..144 MiB:
+    //    shared_x_i8 (~12.035 MiB) + shared_out (48 MiB) = ~60.035 MiB <= 144 MiB,
+    //    shared_w2_scratch (>= 48.035 MiB) disjoint in d_shared_big_, scratch_a1_rot (96 MiB) in d_scratch_bf16_.
+    {
+        auto in = make_dense_base();
+        in.m_wide = 4096;
+        in.shared_big_bytes = 144ULL * kMiB;
+        in.scratch_bytes = 120ULL * kMiB;
+        in.scratch_base = 0x180000000ULL;
+        in.opus_k3_direct_i8_ok = false;
+        // Without Direct-I8, 144 MiB < 168 MiB FP16 layout -> rejected.
+        CHECK(!plan_dense_ffn_hoist(in).eligible);
+
+        in.opus_k3_direct_i8_ok = true;
+        const DenseHoistPlan p = plan_dense_ffn_hoist(in);
+        CHECK(p.eligible);
+        CHECK(p.use_direct_i8);
+        CHECK(p.shared_used_bytes <= 61ULL * kMiB);
+        CHECK(p.shared_used_bytes + p.w2_scratch_need <= 112ULL * kMiB);
+        CHECK(p.scratch_a1_rot.lo == 0 && p.scratch_a1_rot.hi == 96ULL * kMiB);
+        CHECK(all_disjoint_within<3>({p.shared_x_i8, p.shared_out, p.shared_w2_scratch}, in.shared_big_bytes));
+        CHECK((p.shared_w2_scratch.hi - p.shared_w2_scratch.lo) >= p.w2_scratch_need);
+
+        // Also fits at 132 MiB d_shared_big_ and exact 96 MiB d_scratch_bf16_.
+        in.shared_big_bytes = 132ULL * kMiB;
+        in.scratch_bytes = 96ULL * kMiB;
+        const DenseHoistPlan p132 = plan_dense_ffn_hoist(in);
+        CHECK(p132.eligible && p132.use_direct_i8);
+
+        // Reject if scratch_bytes < 96 MiB (a1_rot doesn't fit).
+        in.scratch_bytes = 96ULL * kMiB - 1ULL;
+        CHECK(!plan_dense_ffn_hoist(in).eligible);
+
+        // With NEFON_SHEXP_FUSED_I8_EPI=1 (0 B W2 quant scratch), even 64 MiB shared_big fits!
+        in.scratch_bytes = 96ULL * kMiB;
+        in.shared_big_bytes = 64ULL * kMiB;
+        CHECK(!plan_dense_ffn_hoist(in).eligible);
+        in.shexp_fused_i8_epi_ok = true;
+        const DenseHoistPlan p_epi = plan_dense_ffn_hoist(in);
+        CHECK(p_epi.eligible && p_epi.use_direct_i8 && p_epi.w2_scratch_need == 0ULL);
+
+        // Reject if next_out1 aliases scratch_a1_rot.
+        in.next_out1 = in.scratch_base + 16ULL * kMiB;
+        CHECK(!plan_dense_ffn_hoist(in).eligible);
+    }
+
+    // 2. DSA wo hoist extended to M_wide=4096, rd_group=2, S=2048 (Core v7++ wo_in_dim=4096 -> 32 MiB stash).
+    {
+        auto in = make_wo_base(/*is_gdp=*/false);
+        in.m_wide = 4096;
+        in.rd_group = 2;
+        in.wo_in_dim = 4096;
+        in.wo_in_features = 4096;
+        in.shared_big_bytes = 144ULL * kMiB;
+        in.scratch_bytes = 120ULL * kMiB;
+        // Core v7++ d_shared_big_ DSA layout: dsa_q [0,32), topk [32,48), attn_out [48,80), idx_scores [80,...).
+        in.dsa_attn_out_addr = in.shared_base + 48ULL * kMiB;
+        in.idx_scores_addr = in.shared_base + 80ULL * kMiB;
+        const WoHoistPlan pd = plan_wo_hoist(in);
+        CHECK(pd.eligible);
+        CHECK(pd.stash_bytes == 32ULL * kMiB);
+        CHECK(pd.stash_off == 112ULL * kMiB);
+        CHECK(pd.sc_all_bytes == 48ULL * kMiB);
+        CHECK(pd.logits_all_bytes == 8ULL * kMiB);
+        CHECK(pd.y_wo_bytes == 48ULL * kMiB);
+        CHECK(all_disjoint_within<3>({pd.sc_all, pd.logits_all, pd.stash}, in.shared_big_bytes));
+        CHECK(all_disjoint_within<2>({pd.y_wo, pd.stash}, in.shared_big_bytes));
+
+        // Also fits at 132 MiB shared_big_bytes: stash = [100, 132 MiB), idx_scores [80, 100 MiB).
+        in.shared_big_bytes = 132ULL * kMiB;
+        const WoHoistPlan pd132 = plan_wo_hoist(in);
+        CHECK(pd132.eligible);
+        CHECK(pd132.stash_off == 100ULL * kMiB);
+
+        // Reject if idx_scores would crowd stash (< 2 MiB scores room).
+        in.idx_scores_addr = in.shared_base + 99ULL * kMiB;
+        CHECK(!plan_wo_hoist(in).eligible);
+    }
+
+    // 3. GDP wo at M_wide=4096 MUST stay rejected so NEFON_GDP_WO_FUSED_I8=1 remains active.
+    {
+        auto in = make_wo_base(/*is_gdp=*/true);
+        in.m_wide = 4096;
+        in.rd_group = 2;
+        in.shared_big_bytes = 144ULL * kMiB;
+        CHECK(!plan_wo_hoist(in).eligible);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -485,6 +575,7 @@ int main() {
     test_wo_hoist_and_rd_group4_coexistence();
     test_gate_only_hoist();
     test_routed_up_1x8192_hoist();
+    test_w80_p1e1_direct_i8_dense_and_wo_4096();
     std::printf("PASS: test_w67_dd3_hoists_cpu (%d checks)\n", g_pass);
     return 0;
 }

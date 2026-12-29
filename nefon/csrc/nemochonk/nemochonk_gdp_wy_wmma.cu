@@ -4215,10 +4215,11 @@ constexpr size_t kBt32KpElems   = 8ULL * 96ULL * 16ULL;   // 12,288 halves = 24,
 constexpr size_t kBt32KtElems   = 6ULL * 128ULL * 16ULL;  // 12,288 halves = 24,576 B
 constexpr size_t kBt32TFloats   = 21ULL * 256ULL;         //  5,376 floats = 21,504 B
 constexpr size_t kBt32GpFloats  = 9ULL * 256ULL;          //  2,304 floats =  9,216 B
-constexpr size_t kBt32SlotBytes =
+static_assert(
     (kBt32QpElems + kBt32KpElems + kBt32KtElems) * sizeof(_Float16) +
-    (kBt32TFloats + kBt32GpFloats + size_t(kBt32GMetaF32)) * sizeof(float);
-static_assert(kBt32SlotBytes == 89600ULL, "BT=32 scratch slot must be exactly 89,600 B");
+        (kBt32TFloats + kBt32GpFloats + size_t(kBt32GMetaF32)) * sizeof(float) ==
+    hf::nemochonk::gdp_wy_wmma::kBt32SlotBytes,
+    "BT=32 scratch slot must be exactly 89,600 B");
 
 struct Bt32ScratchLayout {
     _Float16* q_p;      // [h_slice][nc_s][8_k16][32_t][16_d]

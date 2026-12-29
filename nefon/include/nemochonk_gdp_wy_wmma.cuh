@@ -662,6 +662,38 @@ struct GdpWyWmmaFusedArgs {
     int DV   = kDv;
 };
 
+// Wave-80 Pillar 1-D: Fused conv1d_silu_k4 + compute_gates + BF16/FP32 QKV BT=32 (N=96)
+// Block-WY GDP-H3 prefill. Keeps per-(head, chunk) scratch slot unchanged at 89,600 B while
+// cutting QKV HBM 4.00x (35.43 -> 8.86 GB/SB) and eliminating 128 kernel launches/SB.
+inline constexpr size_t kBt32SlotBytes = 89600ULL;
+
+struct GdpWyWmmaBt32FusedArgs {
+    const uint16_t* qkv_bf16          = nullptr; // [M][C] raw BF16 QKV (when qkv_is_bf16)
+    const float*    qkv_f32           = nullptr; // [M][C] FP32 QKV (raw if fuse_conv_gates else convolved)
+    const float*    conv_w_f32        = nullptr; // [C][4] depthwise conv1d weights
+    float*          conv_state_f32    = nullptr; // [C][3] rolling conv state (updated in-place if update_conv_state)
+    const float*    decay_or_g_f32    = nullptr; // [M][H_V] decay_raw if fuse_conv_gates else g_f32
+    const float*    beta_in_f32       = nullptr; // [M][H_V][R] beta_raw if fuse_conv_gates else beta_sig
+    const float*    a_log_f32         = nullptr; // [H_V] (required if fuse_conv_gates)
+    const float*    dt_bias_f32       = nullptr; // [H_V] optional (nullptr = 0 bias)
+    float           decay_lower_bound = 0.0f;
+    float           decay_shift       = 0.0f;
+    float           gdp_cder_ratio    = 1.0f;
+    bool            has_lower_bound   = false;
+    bool            qkv_is_bf16       = true;
+    bool            fuse_conv_gates   = true;
+    bool            update_conv_state = true;
+    float*          T_scratch         = nullptr; // >= kBt32SlotBytes (89,600 B), 16 B aligned
+    size_t          scratch_bytes     = 0;
+    float*          state_f32         = nullptr; // [H_V][DV][DK] in/out (FP32)
+    float*          out_f32           = nullptr; // [M][H_V][DV]
+    int             M                 = 0;       // >= 32, M % 16 == 0
+    int             H_QK              = kHeads;
+    int             H_V               = kHeads;
+    int             DK                = kDk;
+    int             DV                = kDv;
+};
+
 #if HF_GDP_WY_WMMA_HAS_HIP
 
 // Stage 1: grid (ceil(M/16), H_V) x 256 threads; writes FP16 T|GP (4.5 KiB/slot) into T_scratch.
@@ -690,6 +722,10 @@ bool launch_gdp_wy_wmma_bt32(
     float* out_f32,
     int M, int H_QK, int H_V, int DK, int DV, int num_householder,
     GdpWyWmmaStream_t stream) noexcept;
+// Wave-80 Pillar 1-D (implemented in nemochonk_gdp_wy_bt32_bf16.cu): fused conv1d+SiLU+gates
+// + BF16/FP32 QKV BT=32 (N=96) Block-WY GDP-H3 prefill (M>=32, M%16==0).
+bool launch_gdp_wy_wmma_bt32_fused(
+    const GdpWyWmmaBt32FusedArgs& args, GdpWyWmmaStream_t stream) noexcept;
 
 #else
 
@@ -749,6 +785,13 @@ inline bool launch_gdp_wy_wmma_bt32(
     (void)DK;
     (void)DV;
     (void)num_householder;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_gdp_wy_wmma_bt32_fused(
+    const GdpWyWmmaBt32FusedArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    (void)args;
     (void)stream;
     return false;
 }

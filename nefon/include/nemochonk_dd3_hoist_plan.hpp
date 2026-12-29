@@ -223,7 +223,7 @@ constexpr TightFitsPlan plan_slot_tight_fits(const TightFitsInput& in) noexcept 
 }
 
 // ---------------------------------------------------------------------------
-// 2. DD3 Hoist #3: Dense FFN (blocks [0, 1, 38, 39]) 2x4096 FP16 layout
+// 2. DD3 Hoist #3: Dense FFN (blocks [0, 1, 38, 39]) 2x4096 FP16 or Direct-I8 layout
 // ---------------------------------------------------------------------------
 struct DenseHoistInput {
     bool enabled = false;
@@ -243,6 +243,8 @@ struct DenseHoistInput {
     bool opus_k3_enabled = false;
     bool opus_k3_w1_ok = false;
     bool opus_k3_pair_ok = false;
+    bool opus_k3_direct_i8_ok = false;   // Wave-80 P1-E1: Direct-I8 layout (x_q_i8 + out in d_shared_big_, a1_rot in d_scratch_bf16_)
+    bool shexp_fused_i8_epi_ok = false;  // Wave-80 P1-E1: fused PER_KB INT8 a1 epilogue (0 B W2 quant scratch)
     int w1_in_features = 0;
     int w1_out_features = 0;
     int w2_in_features = 0;
@@ -250,6 +252,7 @@ struct DenseHoistInput {
     size_t shared_big_bytes = 0;
     size_t scratch_bytes = 0;
     uintptr_t shared_base = 0;
+    uintptr_t scratch_base = 0;
     uintptr_t next_out1 = 0;
     uintptr_t next_out2 = 0;
     size_t wr_row_bytes = 0;
@@ -257,17 +260,23 @@ struct DenseHoistInput {
 
 struct DenseHoistPlan {
     bool eligible = false;
+    bool use_direct_i8 = false;
     int hoist_m = 4096;
     size_t xb = 0;
     size_t a1b = 0;
     size_t fp16_core_bytes = 0;
     size_t outb = 0;
+    size_t i8_total = 0;
+    size_t w2_scratch_need = 0;
     size_t shared_used_bytes = 0;
     size_t fp32_inter_bytes = 0;
     bool fp32_inter_exceeds_shared = false;
     ByteRange shared_x_rot{};
     ByteRange shared_a1_rot{};
     ByteRange shared_out{};
+    ByteRange shared_x_i8{};
+    ByteRange shared_w2_scratch{};
+    ByteRange scratch_a1_rot{};
 };
 
 constexpr int dense_ffn_fallback_slice_len(int mh, int sub, int s) noexcept {
@@ -285,13 +294,28 @@ constexpr DenseHoistPlan plan_dense_ffn_hoist(const DenseHoistInput& in) noexcep
     DenseHoistPlan p{};
     constexpr int kHoistM = 4096;
     if (in.h <= 0 || in.hidden_dim <= 0) return p;
+    size_t xq_b = 0, sx_b = 0, rsx_b = 0, tmp_i8 = 0;
+    size_t w2_xq_b = 0, w2_tmp = 0;
     if (!checked_elem_bytes_256(kHoistM, in.h, 2ULL, p.xb) ||
         !checked_elem_bytes_256(kHoistM, in.hidden_dim, 2ULL, p.a1b) ||
         !checked_elem_bytes_256(kHoistM, in.h, 4ULL, p.outb) ||
         !checked_elem_bytes_256(kHoistM, in.hidden_dim, 4ULL, p.fp32_inter_bytes) ||
         !checked_add(p.xb, p.a1b, p.fp16_core_bytes) ||
-        !checked_add(p.fp16_core_bytes, p.outb, p.shared_used_bytes)) {
+        !checked_add(p.fp16_core_bytes, p.outb, p.shared_used_bytes) ||
+        !checked_elem_bytes_256(kHoistM, in.h, 1ULL, xq_b) ||
+        !checked_elem_bytes_256(kHoistM, 1, sizeof(float), sx_b) ||
+        !checked_elem_bytes_256(kHoistM, 1, sizeof(int32_t), rsx_b) ||
+        !checked_add(xq_b, sx_b, tmp_i8) ||
+        !checked_add(tmp_i8, rsx_b, tmp_i8) ||
+        !checked_add(tmp_i8, 4096ULL, p.i8_total) ||
+        !checked_elem_bytes_256(kHoistM, in.hidden_dim, 1ULL, w2_xq_b) ||
+        !checked_add(w2_xq_b, sx_b, w2_tmp) ||
+        !checked_add(w2_tmp, rsx_b, w2_tmp) ||
+        !checked_add(w2_tmp, 4096ULL, p.w2_scratch_need)) {
         return p;
+    }
+    if (in.shexp_fused_i8_epi_ok) {
+        p.w2_scratch_need = 0ULL;
     }
     p.hoist_m = kHoistM;
     p.fp32_inter_exceeds_shared = (p.fp32_inter_bytes > in.shared_big_bytes);
@@ -306,6 +330,51 @@ constexpr DenseHoistPlan plan_dense_ffn_hoist(const DenseHoistInput& in) noexcep
     if (in.w1_in_features != in.h || in.w1_out_features != in.hidden_dim ||
         in.w2_in_features != in.hidden_dim || in.w2_out_features != in.h) {
         return p;
+    }
+    // Wave-80 P1-E1: Prefer Direct-I8 layout when eligible:
+    //   d_shared_big_:   [0, i8_total) x_q_i8 (~12 MiB) | [i8_total, i8_total+outb) out (48 MiB)
+    //                    | [i8_total+outb, shared_big_bytes) w2_scratch (>=48 MiB, or 0 B w/ I8 EPI)
+    //   d_scratch_bf16_: [0, a1b) a1_rot (96 MiB)
+    // Fits cleanly at M_wide=4096 (d_shared_big_ = 132..144 MiB, d_scratch_bf16_ >= 96 MiB).
+    if (in.opus_k3_direct_i8_ok) {
+        size_t i8_plus_out = 0;
+        size_t i8_total_shared = 0;
+        if (checked_add(p.i8_total, p.outb, i8_plus_out) &&
+            checked_add(i8_plus_out, p.w2_scratch_need, i8_total_shared) &&
+            i8_total_shared <= in.shared_big_bytes &&
+            p.a1b <= in.scratch_bytes) {
+            bool alias_ok = true;
+            if (in.shared_base != 0 && in.wr_row_bytes > 0) {
+                if (addr_ranges_overlap(in.next_out1, in.wr_row_bytes, in.shared_base, i8_total_shared) ||
+                    addr_ranges_overlap(in.next_out2, in.wr_row_bytes, in.shared_base, i8_total_shared)) {
+                    alias_ok = false;
+                }
+            }
+            if (alias_ok && in.scratch_base != 0 && in.wr_row_bytes > 0) {
+                if (addr_ranges_overlap(in.next_out1, in.wr_row_bytes, in.scratch_base, p.a1b) ||
+                    addr_ranges_overlap(in.next_out2, in.wr_row_bytes, in.scratch_base, p.a1b)) {
+                    alias_ok = false;
+                }
+            }
+            if (alias_ok) {
+                const ByteRange r_x{0, p.i8_total};
+                const ByteRange r_out{p.i8_total, i8_plus_out};
+                const ByteRange r_w2sc{i8_plus_out, in.shared_big_bytes};
+                const ByteRange r_a1{0, p.a1b};
+                const std::array<ByteRange, 3> sb_layout = {r_x, r_out, r_w2sc};
+                if (all_disjoint_within(sb_layout, in.shared_big_bytes) &&
+                    r_a1.hi <= in.scratch_bytes) {
+                    p.use_direct_i8 = true;
+                    p.shared_used_bytes = i8_plus_out;
+                    p.shared_x_i8 = r_x;
+                    p.shared_out = r_out;
+                    p.shared_w2_scratch = r_w2sc;
+                    p.scratch_a1_rot = r_a1;
+                    p.eligible = true;
+                    return p;
+                }
+            }
+        }
     }
     if (p.shared_used_bytes > in.shared_big_bytes || in.scratch_bytes < kMinDenseScratchBytes) {
         return p;
@@ -396,9 +465,16 @@ constexpr WoHoistPlan plan_wo_hoist(const WoHoistInput& in) noexcept {
     if (in.shared_big_bytes < p.stash_bytes) return p;
     p.stash_off = in.shared_big_bytes - p.stash_bytes;
 
-    if (!in.enabled || in.rd_group != 4 || in.m_wide != 8192 || in.s != 2048 ||
-        !in.has_shared_big || in.shared_big_bytes < kCoreSharedBigBytes ||
-        p.stash_bytes > kMaxWoStashBytes || p.stash_off < kMinWoStashOffset ||
+    const bool shape_8192 = (in.rd_group == 4 && in.m_wide == 8192 && in.s == 2048);
+    // Wave-80 P1-E1: extend HOIST_WO to M_wide=4096 (rd_group=2) for DSA wo (32 MiB stash at
+    // top of d_shared_big_, e.g. [112, 144 MiB) or [100, 132 MiB)), keeping GDP on GDP_WO_FUSED_I8.
+    const bool shape_4096_dsa = (!in.is_gdp && in.rd_group == 2 && in.m_wide == 4096 && in.s == 2048);
+    const size_t min_sb_bytes = shape_8192 ? kCoreSharedBigBytes : (96ULL * kMiB);
+    const size_t min_stash_off = shape_8192 ? kMinWoStashOffset : (64ULL * kMiB);
+
+    if (!in.enabled || !(shape_8192 || shape_4096_dsa) ||
+        !in.has_shared_big || in.shared_big_bytes < min_sb_bytes ||
+        p.stash_bytes > kMaxWoStashBytes || p.stash_off < min_stash_off ||
         p.y_wo_bytes > p.stash_off || sc_plus_log > p.stash_off ||
         in.has_wo_lora_wide || in.audit_enabled || in.kv_prefetch_active ||
         in.pageable_8m_active || in.cpu_mqa_active || in.dsa_idx_cpu_avx512 ||

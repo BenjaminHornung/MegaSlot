@@ -129,6 +129,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
     csrc/nemochonk/nemochonk_v4_speed_bridges.cu
     csrc/nemochonk/nemochonk_exemplar_draft.cu
+    csrc/nemochonk/nemochonk_opticpak_runtime.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -185,8 +186,13 @@ if(NEFON_USE_HIP)
         PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
     )
     set_source_files_properties(
+        csrc/nemochonk/nemochonk_opticpak_runtime.cu
+        PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
+    )
+    set_source_files_properties(
         csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
         csrc/nemochonk/nemochonk_gdp_wy_wmma.cu
+        csrc/nemochonk/nemochonk_gdp_wy_bt32_bf16.cu
         csrc/nemochonk/nemochonk_opus_k1_moe_wmma.cu
         csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
@@ -221,6 +227,7 @@ if(NEFON_USE_HIP)
     target_sources(nefon_core PRIVATE
         csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
         csrc/nemochonk/nemochonk_gdp_wy_wmma.cu
+        csrc/nemochonk/nemochonk_gdp_wy_bt32_bf16.cu
         csrc/nemochonk/nemochonk_opus_k1_moe_wmma.cu
         csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu

@@ -126,12 +126,28 @@ inline int select_fallback_state_block(
     return best;
 }
 
+// Wave-80 GAP-03: Exact committed media span identity stored in ParkedSession so
+// multimodal sessions (Playwright / Studio screenshots) park & resume across Guest
+// / Tool-Wait turns and never collide between distinct images with identical token IDs.
+struct ParkedMediaSpan {
+    int32_t seq_start = 0;
+    int32_t seq_len = 0;
+    Hash128 content_hash{};
+    Hash128 projector_hash{};
+    bool operator==(const ParkedMediaSpan& o) const noexcept {
+        return seq_start == o.seq_start && seq_len == o.seq_len &&
+               content_hash == o.content_hash && projector_hash == o.projector_hash;
+    }
+};
+
 // Pinned-DDR5 snapshot of a parked session (~31 MiB DDR5 each, 0 B VRAM).
 struct ParkedSession {
     Hash128 adapter{};
     Hash128 decensor{};
     Hash128 rolling{};
     std::vector<Hash128> chain;      // full-block hashes 0..n-1
+    std::vector<Hash128> omni_digests;          // 256-tok block media digests (empty for pure text)
+    std::vector<ParkedMediaSpan> media_spans;   // committed media spans in [0, cur_pos)
     std::vector<int64_t> history;
     int cur_pos = 0;
     int mtp_kv_pos = 0;
@@ -203,6 +219,64 @@ struct SessionParkingPolicy {
         return static_cast<int>(i);
     }
 
+    static bool media_prefix_matches(
+        const std::vector<Hash128>* parked_omni,
+        const std::vector<ParkedMediaSpan>* parked_spans,
+        int prefix_len,
+        const std::vector<Hash128>* req_omni,
+        const std::vector<ParkedMediaSpan>* req_spans) noexcept
+    {
+        auto count_spans_before = [](const std::vector<ParkedMediaSpan>* spans, int limit) noexcept -> size_t {
+            if (!spans) return 0u;
+            size_t c = 0u;
+            for (const auto& s : *spans) {
+                if (s.seq_start < limit) ++c;
+            }
+            return c;
+        };
+        const int n_full = (prefix_len > 0) ? (prefix_len / ResidentMap::kBlockTokens) : 0;
+        bool p_has = count_spans_before(parked_spans, prefix_len) > 0u;
+        bool r_has = count_spans_before(req_spans, prefix_len) > 0u;
+        if (!p_has && parked_omni) {
+            for (int b = 0; b < n_full && static_cast<size_t>(b) < parked_omni->size(); ++b) {
+                if (!(*parked_omni)[static_cast<size_t>(b)].is_zero()) { p_has = true; break; }
+            }
+        }
+        if (!r_has && req_omni) {
+            for (int b = 0; b < n_full && static_cast<size_t>(b) < req_omni->size(); ++b) {
+                if (!(*req_omni)[static_cast<size_t>(b)].is_zero()) { r_has = true; break; }
+            }
+        }
+        if (!p_has && !r_has) return true;
+        if (p_has != r_has) return false;
+        for (int b = 0; b < n_full; ++b) {
+            const Hash128 pm = (parked_omni && static_cast<size_t>(b) < parked_omni->size())
+                ? (*parked_omni)[static_cast<size_t>(b)] : Hash128{};
+            const Hash128 rm = (req_omni && static_cast<size_t>(b) < req_omni->size())
+                ? (*req_omni)[static_cast<size_t>(b)] : Hash128{};
+            if (!(pm == rm)) return false;
+        }
+        const size_t p_cnt = count_spans_before(parked_spans, prefix_len);
+        const size_t r_cnt = count_spans_before(req_spans, prefix_len);
+        if (p_cnt != r_cnt) return false;
+        if (p_cnt == 0u) return true;
+        size_t ri = 0u;
+        for (const auto& ps : *parked_spans) {
+            if (ps.seq_start >= prefix_len) continue;
+            while (ri < req_spans->size() && (*req_spans)[ri].seq_start >= prefix_len) ++ri;
+            if (ri >= req_spans->size()) return false;
+            const auto& rs = (*req_spans)[ri++];
+            const int p_end = std::min(ps.seq_start + ps.seq_len, prefix_len);
+            const int r_end = std::min(rs.seq_start + rs.seq_len, prefix_len);
+            if (ps.seq_start != rs.seq_start || p_end != r_end ||
+                !(ps.content_hash == rs.content_hash) ||
+                !(ps.projector_hash == rs.projector_hash)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static bool is_exact_live_extension(
         const std::vector<int64_t>& live_history,
         const Hash128& live_adapter,
@@ -210,11 +284,19 @@ struct SessionParkingPolicy {
         const int64_t* prompt_tokens,
         size_t prompt_len,
         const Hash128& req_adapter,
-        const Hash128& req_decensor) noexcept
+        const Hash128& req_decensor,
+        const std::vector<Hash128>* live_omni = nullptr,
+        const std::vector<ParkedMediaSpan>* live_spans = nullptr,
+        const std::vector<Hash128>* req_omni = nullptr,
+        const std::vector<ParkedMediaSpan>* req_spans = nullptr) noexcept
     {
         if (live_history.empty() || live_history.size() >= prompt_len) return false;
         if (!(live_adapter == req_adapter) || !(live_decensor == req_decensor)) return false;
-        return std::memcmp(live_history.data(), prompt_tokens, live_history.size() * sizeof(int64_t)) == 0;
+        if (std::memcmp(live_history.data(), prompt_tokens, live_history.size() * sizeof(int64_t)) != 0) {
+            return false;
+        }
+        return media_prefix_matches(
+            live_omni, live_spans, static_cast<int>(live_history.size()), req_omni, req_spans);
     }
 
     // Choose best parked slot matching (adapter, decensor, first_block_hash) by longest common prefix.
@@ -223,28 +305,28 @@ struct SessionParkingPolicy {
         const SessionKey& key,
         const int64_t* prompt_tokens,
         size_t prompt_len,
-        int* out_match_tokens = nullptr) noexcept
+        int* out_match_tokens = nullptr,
+        const std::vector<Hash128>* req_omni = nullptr,
+        const std::vector<ParkedMediaSpan>* req_spans = nullptr) noexcept
     {
         int best_slot = -1;
         int best_match = -1;
         uint64_t best_use = 0;
+        const bool req_has_media = (req_omni && !req_omni->empty()) || (req_spans && !req_spans->empty());
         for (int i = 0; i < kMaxParkedSlots; ++i) {
             const auto& ps = slots[static_cast<size_t>(i)];
             if (!ps.valid || ps.cur_pos <= 0) continue;
             if (!(ps.adapter == key.adapter) || !(ps.decensor == key.decensor)) continue;
-            if (key.first_block.is_zero()) {
-                // Short prompt (< 256 tokens): match only if exact prefix of stored history.
-                const int lcp = common_prefix_len(ps.history, prompt_tokens, prompt_len);
-                if (lcp == 0) continue;
-                if (lcp > best_match || (lcp == best_match && ps.last_use > best_use)) {
-                    best_slot = i;
-                    best_match = lcp;
-                    best_use = ps.last_use;
-                }
-                continue;
-            }
-            if (!(ps.first_block_hash() == key.first_block)) continue;
+            if (!key.first_block.is_zero() && !(ps.first_block_hash() == key.first_block)) continue;
             const int lcp = common_prefix_len(ps.history, prompt_tokens, prompt_len);
+            if (key.first_block.is_zero() && lcp == 0) continue;
+            const bool ps_has_media = !ps.omni_digests.empty() || !ps.media_spans.empty();
+            if (ps_has_media || req_has_media) {
+                const int cmp_len = std::min(lcp, ps.cur_pos);
+                if (!media_prefix_matches(&ps.omni_digests, &ps.media_spans, cmp_len, req_omni, req_spans)) {
+                    continue;
+                }
+            }
             if (lcp > best_match || (lcp == best_match && ps.last_use > best_use)) {
                 best_slot = i;
                 best_match = lcp;
@@ -285,12 +367,17 @@ struct SessionParkingPolicy {
         const Hash128& live_adapter,
         const Hash128& live_decensor,
         const std::array<ParkedSession, kMaxParkedSlots>& slots,
-        bool has_pending_hot_resume = false) noexcept
+        bool has_pending_hot_resume = false,
+        const std::vector<Hash128>* live_omni = nullptr,
+        const std::vector<ParkedMediaSpan>* live_spans = nullptr,
+        const std::vector<Hash128>* req_omni = nullptr,
+        const std::vector<ParkedMediaSpan>* req_spans = nullptr) noexcept
     {
         SessionDecision dec;
         if (live_active && is_exact_live_extension(
                 live_history, live_adapter, live_decensor,
-                prompt_tokens, prompt_len, key.adapter, key.decensor)) {
+                prompt_tokens, prompt_len, key.adapter, key.decensor,
+                live_omni, live_spans, req_omni, req_spans)) {
             consecutive_guests = 0;
             dec.action = SessionAction::HotExtend;
             dec.matched_tokens = static_cast<int>(live_history.size());
@@ -298,7 +385,8 @@ struct SessionParkingPolicy {
         }
 
         int match_toks = 0;
-        const int slot = find_best_parked(slots, key, prompt_tokens, prompt_len, &match_toks);
+        const int slot = find_best_parked(
+            slots, key, prompt_tokens, prompt_len, &match_toks, req_omni, req_spans);
         if (slot >= 0 && match_toks >= ResidentMap::kBlockTokens) {
             consecutive_guests = 0;
             dec.action = SessionAction::ResumeParked;

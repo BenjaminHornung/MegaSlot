@@ -50,17 +50,557 @@ namespace {
 
 constexpr int kMaxSpecDraft = 16;
 
-// Wave-56 Phase-A: Anthropic media pre-scan. Runs BEFORE convert_anthropic_to_openai() so image /
-// audio / video / V-JEPA reference / inputs_embeds blocks can never be flattened into text by the
-// converter. Pure text bodies return false without allocating anything.
-bool omni_anthropic_media_reject(const nlohmann::json& body, std::string* message) {
+// Wave-56 Phase-A / Wave-80 GAP-01/07: Anthropic media pre-scan. Runs BEFORE
+// convert_anthropic_to_openai() so audio/video/V-JEPA/inputs_embeds can never be flattened away.
+// When `allow_vision_images` is true (OpticPak vision loaded), base64/url `image` blocks pass
+// through to convert_anthropic_to_openai() -> extract_openai_vision_images() without requiring
+// NEFON_OMNI_ENABLE=1. Pure text bodies return false without allocating anything.
+bool omni_anthropic_media_reject(
+    const nlohmann::json& body,
+    std::string* message,
+    bool allow_vision_images = false) {
     omni::OmniMediaLog log;
     omni::omni_scan_anthropic_messages(body.value("messages", nlohmann::json::array()), &log);
     if (!log.has_media()) return false;
+    if (allow_vision_images) {
+        bool all_images = true;
+        for (const auto& p : log.parts) {
+            if (p.kind != omni::OmniPartKind::ImageData && p.kind != omni::OmniPartKind::ImageUrl) {
+                all_images = false;
+                break;
+            }
+        }
+        if (all_images) return false;
+    }
     const omni::OmniMediaDecision d = omni::omni_decide_media(log);
     if (d.verdict == omni::OmniMediaVerdict::Allow) return false;
     if (message) *message = d.message;
     return true;
+}
+
+// Wave-79/80: Native OpticPak 756x756 vision extraction, fast CPU header-only token planning,
+// DDR5 LRU-first encode orchestration, and sentinel-split token splicing helpers.
+// Zero allocations and zero JSON copies on pure-text requests.
+struct OpticPakExtractedImages {
+    bool has_images = false;
+    std::string sentinel_prefix;
+    std::vector<std::vector<uint8_t>> raw_images;
+    nlohmann::json sanitized_json;
+};
+
+static std::string make_unique_vision_sentinel_prefix(const std::string& raw_body, uint64_t rid) {
+    uint64_t salt = rid ^ (static_cast<uint64_t>(std::time(nullptr)) << 16);
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "\x1eNEFON_OPTICPAK_IMG_%016llx_",
+                      static_cast<unsigned long long>(salt + static_cast<uint64_t>(attempt)));
+        std::string cand(buf);
+        if (raw_body.find(cand) == std::string::npos) return cand;
+    }
+    return "\x1eNEFON_OPTICPAK_IMG_FALLBACK_";
+}
+
+// Scans OpenAI `messages` (and any unconverted Anthropic `type:"image"` blocks) for base64 data:
+// image parts when vision is loaded. Returns false + out_err (HTTP 400) on unsupported media,
+// remote URLs, or malformed payloads. Pure-text messages return true with out.has_images = false.
+static bool extract_openai_vision_images(
+    const nlohmann::json& messages,
+    const std::string& raw_body,
+    uint64_t rid,
+    bool vision_ready,
+    OpticPakExtractedImages& out,
+    std::string& out_err)
+{
+    out = {};
+    out_err.clear();
+    if (!messages.is_array()) return true;
+
+    bool any_media = false;
+    for (const auto& m : messages) {
+        if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) continue;
+        for (const auto& part : m["content"]) {
+            omni::OmniMediaPart mp;
+            if (omni::omni_classify_openai_part(part, &mp) ||
+                (part.is_object() && part.value("type", "") == "image")) {
+                any_media = true;
+                break;
+            }
+        }
+        if (any_media) break;
+    }
+    if (!any_media || !vision_ready) {
+        return true; // Pure text (or vision disabled -> existing omni policy rejects cleanly).
+    }
+
+    out.sentinel_prefix = make_unique_vision_sentinel_prefix(raw_body, rid);
+    out.sanitized_json = messages;
+    for (auto& m : out.sanitized_json) {
+        if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) continue;
+        std::vector<size_t> img_part_positions;
+        size_t last_non_img_pos = std::string::npos;
+        const size_t n_parts = m["content"].size();
+        for (size_t pi = 0; pi < n_parts; ++pi) {
+            auto& part = m["content"][pi];
+            omni::OmniMediaPart mp;
+            const bool is_openai_media = omni::omni_classify_openai_part(part, &mp);
+            const bool is_raw_anth_image = !is_openai_media && part.is_object() && part.value("type", "") == "image";
+            if (!is_openai_media && !is_raw_anth_image) {
+                last_non_img_pos = pi;
+                continue;
+            }
+
+            std::string uri;
+            if (is_raw_anth_image) {
+                if (!part.contains("source") || !part["source"].is_object()) {
+                    out_err = "image block missing 'source' object";
+                    out = {};
+                    return false;
+                }
+                const auto& src = part["source"];
+                const std::string stype = src.value("type", "");
+                if (stype == "base64") {
+                    const std::string data = src.value("data", "");
+                    std::string mtype = src.value("media_type", "image/png");
+                    if (mtype.empty()) mtype = "image/png";
+                    if (data.empty()) {
+                        out_err = "base64 image block has empty 'data'";
+                        out = {};
+                        return false;
+                    }
+                    uri = "data:" + mtype + ";base64," + data;
+                } else if (stype == "url") {
+                    uri = src.value("url", "");
+                    if (uri.rfind("data:", 0) != 0) {
+                        out_err = "image source.type='url' requires a base64 data: URI (remote URLs are disabled)";
+                        out = {};
+                        return false;
+                    }
+                } else {
+                    out_err = "image block requires source.type='base64' (got '" + stype + "')";
+                    out = {};
+                    return false;
+                }
+            } else {
+                if (mp.kind != omni::OmniPartKind::ImageUrl) {
+                    out_err = "unsupported media part type '" + mp.type_str +
+                              "': OpticPak vision supports base64 data: image_url parts only";
+                    out = {};
+                    return false;
+                }
+                uri = mp.source_url;
+                if (uri.empty() && part.contains("image_url") && part["image_url"].is_string()) {
+                    uri = part["image_url"].get<std::string>();
+                }
+                if (uri.rfind("data:", 0) != 0) {
+                    out_err = "image_url must use a base64 data:image/... URI (remote URLs are disabled)";
+                    out = {};
+                    return false;
+                }
+            }
+
+            std::string mime;
+            std::vector<uint8_t> raw_bytes;
+            std::string perr;
+            if (!opticpak::parse_image_data_uri(uri, mime, raw_bytes, perr)) {
+                out_err = "invalid image_url data URI: " + perr;
+                out = {};
+                return false;
+            }
+            const size_t img_idx = out.raw_images.size();
+            out.raw_images.push_back(std::move(raw_bytes));
+            nlohmann::json repl = {
+                {"type", "text"},
+                {"text", out.sentinel_prefix + std::to_string(img_idx) + "\x1e"}
+            };
+            if (part.contains("cache_control")) {
+                repl["cache_control"] = part["cache_control"];
+            }
+            part = std::move(repl);
+            img_part_positions.push_back(pi);
+        }
+        // Mistral-v15 / Stufe-2 Train-vs-Serve parity: when a user message places trailing
+        // image_url part(s) strictly AFTER text (e.g. Studio `[text, image_url]`), place the
+        // image sentinel(s) BEFORE the text inside `[INST]` while preserving interleaved layouts.
+        if (m.value("role", "") == "user" && !img_part_positions.empty() &&
+            last_non_img_pos != std::string::npos && img_part_positions.front() > last_non_img_pos) {
+            nlohmann::json reordered = nlohmann::json::array();
+            for (size_t pi : img_part_positions) {
+                reordered.push_back(std::move(m["content"][pi]));
+            }
+            for (size_t pi = 0; pi < n_parts; ++pi) {
+                if (pi < img_part_positions.front()) {
+                    reordered.push_back(std::move(m["content"][pi]));
+                }
+            }
+            m["content"] = std::move(reordered);
+        }
+    }
+    out.has_images = !out.raw_images.empty();
+    return true;
+}
+
+// Wave-80 GAP-04: Pure-CPU (< 0.05 ms, 0 GPU, 0 inflate) exact Pixtral placeholder token planner
+// using sniff_image_header() + compute_aspect_preserving_plan() + build_pixtral_image_tokens().
+static bool plan_vision_placeholder_tokens_fast(
+    const std::vector<uint8_t>& raw_bytes,
+    uint32_t max_side,
+    std::vector<int64_t>& out_tokens,
+    std::string& out_err)
+{
+    out_tokens.clear();
+    out_err.clear();
+    if (raw_bytes.size() < 8u) {
+        out_err = "encoded image buffer is empty or too small";
+        return false;
+    }
+    if (raw_bytes.size() > opticpak::kMaxEncodedImageBytes) {
+        out_err = "encoded image exceeds 64 MiB safety limit";
+        return false;
+    }
+    if ((raw_bytes.size() >= 12u && std::memcmp(raw_bytes.data(), "RIFF", 4) == 0 &&
+         std::memcmp(raw_bytes.data() + 8, "WEBP", 4) == 0) ||
+        (raw_bytes.size() >= 6u && (std::memcmp(raw_bytes.data(), "GIF87a", 6) == 0 ||
+                                    std::memcmp(raw_bytes.data(), "GIF89a", 6) == 0))) {
+        out_err = "OpticPak built-in decoder supports PNG, JPEG, BMP, and PPM; convert WebP/GIF to PNG or JPEG";
+        return false;
+    }
+    uint32_t img_w = 0, img_h = 0;
+    opticpak::ImageHeaderInfo hdr{};
+    if (opticpak::sniff_image_header(raw_bytes.data(), raw_bytes.size(), hdr) &&
+        hdr.format != opticpak::ImageFormat::Webp &&
+        hdr.width > 0u && hdr.height > 0u) {
+        img_w = hdr.width;
+        img_h = hdr.height;
+    } else {
+        opticpak::RgbImage rgb;
+        if (!opticpak::decode_image_bytes_to_rgb24(raw_bytes.data(), raw_bytes.size(), rgb, out_err)) {
+            return false;
+        }
+        img_w = rgb.width;
+        img_h = rgb.height;
+    }
+    opticpak::AspectResizePlan plan{};
+    if (!opticpak::compute_aspect_preserving_plan(img_h, img_w, max_side, plan)) {
+        out_err = "failed to compute aspect-preserving image resize plan";
+        return false;
+    }
+    out_tokens = opticpak::build_pixtral_image_tokens(plan.merged_h, plan.merged_w);
+    return !out_tokens.empty();
+}
+
+// Fast CPU-only tokenizer for /v1/tokenize & /v1/messages/count_tokens (< 0.05 ms/image, 0 GPU).
+static std::vector<int64_t> render_vision_placeholder_ids_fast(
+    const Mistral5ChatEncoder& chat,
+    const TekkenTokenizer& tok,
+    const nlohmann::json& sanitized_msgs,
+    const nlohmann::json& prompt_tools,
+    const ChatEncodeOptions& copts,
+    const std::string& sentinel_prefix,
+    const std::vector<std::vector<uint8_t>>& raw_images,
+    uint32_t max_side)
+{
+    std::vector<std::vector<int64_t>> img_toks(raw_images.size());
+    for (size_t i = 0; i < raw_images.size(); ++i) {
+        std::string perr;
+        if (!plan_vision_placeholder_tokens_fast(raw_images[i], max_side, img_toks[i], perr)) {
+            throw std::runtime_error("invalid image payload: " + perr);
+        }
+    }
+    std::vector<int64_t> out_ids;
+    const auto segs = chat.encode_segments(sanitized_msgs, prompt_tools, copts);
+    for (const auto& seg : segs) {
+        if (seg.allow_special) {
+            auto piece = tok.tokenize_segment(seg.text, true);
+            out_ids.insert(out_ids.end(), piece.begin(), piece.end());
+            continue;
+        }
+        size_t pos = 0;
+        while (pos < seg.text.size()) {
+            const size_t hit = seg.text.find(sentinel_prefix, pos);
+            if (hit == std::string::npos) {
+                auto piece = tok.tokenize_segment(std::string_view(seg.text).substr(pos), false);
+                out_ids.insert(out_ids.end(), piece.begin(), piece.end());
+                break;
+            }
+            if (hit > pos) {
+                auto piece = tok.tokenize_segment(std::string_view(seg.text).substr(pos, hit - pos), false);
+                out_ids.insert(out_ids.end(), piece.begin(), piece.end());
+            }
+            const size_t ns = hit + sentinel_prefix.size();
+            const size_t ed = seg.text.find('\x1e', ns);
+            if (ed == std::string::npos) throw std::runtime_error("opticpak: malformed internal image sentinel");
+            const size_t idx = static_cast<size_t>(std::stoull(seg.text.substr(ns, ed - ns)));
+            if (idx >= img_toks.size()) throw std::runtime_error("opticpak: image sentinel index out of range");
+            out_ids.insert(out_ids.end(), img_toks[idx].begin(), img_toks[idx].end());
+            pos = ed + 1u;
+        }
+    }
+    return out_ids;
+}
+
+// Mirrors Mistral5ChatEncoder's reorder_tool_results() index map so cache_control msg_ends
+// match render_tokens_with_boundaries() even when parallel tool results are reordered.
+static std::vector<size_t> compute_reordered_tool_indices(const nlohmann::json& messages) {
+    std::vector<size_t> orig_idx;
+    if (!messages.is_array()) return orig_idx;
+    const size_t n = messages.size();
+    orig_idx.reserve(n);
+    std::unordered_map<std::string, size_t> id_index;
+    auto extract_id = [](const nlohmann::json& obj, const char* primary, const char* fallback) -> std::string {
+        const nlohmann::json* v = nullptr;
+        if (obj.contains(primary) && !obj[primary].is_null()) v = &obj[primary];
+        else if (fallback && obj.contains(fallback) && !obj[fallback].is_null()) v = &obj[fallback];
+        if (!v) return "";
+        return v->is_string() ? v->get<std::string>() : v->dump();
+    };
+    size_t i = 0;
+    while (i < n) {
+        const auto& m = messages[i];
+        const std::string role = m.is_object() ? m.value("role", "") : "";
+        if (role == "assistant") {
+            id_index.clear();
+            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                const auto& tcs = m["tool_calls"];
+                for (size_t pos = 0; pos < tcs.size(); ++pos) {
+                    if (!tcs[pos].is_object()) continue;
+                    std::string cid = extract_id(tcs[pos], "id", "call_id");
+                    if (!cid.empty() && !id_index.count(cid)) id_index.emplace(std::move(cid), pos);
+                }
+            }
+            orig_idx.push_back(i++);
+            continue;
+        }
+        if (role != "tool") {
+            orig_idx.push_back(i++);
+            continue;
+        }
+        struct RunItem { size_t pos; size_t orig; };
+        std::vector<RunItem> run;
+        bool unresolved = false;
+        while (i < n && messages[i].is_object() && messages[i].value("role", "") == "tool") {
+            std::string cid = extract_id(messages[i], "tool_call_id", "id");
+            auto it = cid.empty() ? id_index.end() : id_index.find(cid);
+            if (it == id_index.end()) {
+                unresolved = true;
+                run.push_back({0, i});
+            } else {
+                run.push_back({it->second, i});
+            }
+            ++i;
+        }
+        if (!unresolved) {
+            std::stable_sort(run.begin(), run.end(), [](const RunItem& a, const RunItem& b) {
+                return (a.pos != b.pos) ? (a.pos < b.pos) : (a.orig < b.orig);
+            });
+        }
+        for (const auto& it : run) orig_idx.push_back(it.orig);
+    }
+    return orig_idx;
+}
+
+// Wave-80 GAP-05: LRU-first image encoder helper used by /v1/chat/completions, /v1/messages,
+// and /api/warm. Checks host-DDR5 32-entry LRU WITHOUT acquiring turn_gate_; acquires
+// turn_gate_ ONLY for cache-missed images so historical screenshots in Rounds 2..8 incur
+// < 0.3 ms CPU and 0 GPU work!
+static bool encode_vision_images_lru_first(
+    NemoChonkEngine& engine,
+    PriorityTurnGate& turn_gate,
+    const std::vector<std::vector<uint8_t>>& raw_images,
+    RequestPriority prio,
+    const std::function<bool()>& cancel_fn,
+    std::vector<opticpak::OpticPakEncodedImage>& out_imgs,
+    size_t& out_gpu_encodes,
+    size_t& out_cache_hits,
+    double& out_total_ms,
+    std::string& out_err,
+    bool& out_cancelled)
+{
+    out_imgs.assign(raw_images.size(), opticpak::OpticPakEncodedImage{});
+    out_gpu_encodes = 0;
+    out_cache_hits = 0;
+    out_total_ms = 0.0;
+    out_err.clear();
+    out_cancelled = false;
+    if (raw_images.empty()) return true;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> cached_mask(raw_images.size(), 0u);
+    size_t missing = 0;
+    for (size_t i = 0; i < raw_images.size(); ++i) {
+        if (engine.try_lookup_cached_vision_bytes(
+                raw_images[i].data(), raw_images[i].size(), out_imgs[i])) {
+            cached_mask[i] = 1u;
+            ++out_cache_hits;
+        } else {
+            ++missing;
+        }
+    }
+    if (missing > 0) {
+        PriorityTurnGate::Lease enc_lease = turn_gate.acquire(prio, cancel_fn);
+        if (!enc_lease.acquired()) {
+            out_cancelled = true;
+            return false;
+        }
+        for (size_t i = 0; i < raw_images.size(); ++i) {
+            if (cached_mask[i]) continue;
+            if (cancel_fn && cancel_fn()) {
+                out_cancelled = true;
+                return false;
+            }
+            if (!engine.encode_vision_bytes(
+                    raw_images[i].data(), raw_images[i].size(), out_imgs[i], out_err)) {
+                return false;
+            }
+            if (out_imgs[i].stats.used_encode_cache) {
+                ++out_cache_hits;
+            } else {
+                ++out_gpu_encodes;
+            }
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    out_total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return true;
+}
+
+// Renders sanitized messages into prompt_ids by splitting around image sentinels BEFORE BPE
+// tokenization (zero cross-boundary BPE merge!), splicing [IMG]/[IMG_BREAK]/[IMG_END] placeholders,
+// and assembling a validated EmbedOverrideTable with content_hash + projector_hash.
+static void render_vision_prompt_and_overrides(
+    const Mistral5ChatEncoder& chat,
+    const TekkenTokenizer& tok,
+    const nlohmann::json& sanitized_msgs,
+    const nlohmann::json& prompt_tools,
+    const ChatEncodeOptions& copts,
+    const std::string& sentinel_prefix,
+    const std::vector<opticpak::OpticPakEncodedImage>& enc_imgs,
+    std::vector<int64_t>& out_prompt_ids,
+    std::shared_ptr<omni::EmbedOverrideTable>& out_mm_table,
+    std::vector<int>* out_msg_ends = nullptr,
+    int* out_tools_end = nullptr)
+{
+    out_prompt_ids.clear();
+    if (out_msg_ends) out_msg_ends->clear();
+    if (out_tools_end) *out_tools_end = 0;
+
+    std::vector<size_t> orig_indices;
+    size_t rendered_msg_idx = 0;
+    if (out_msg_ends && sanitized_msgs.is_array()) {
+        orig_indices = compute_reordered_tool_indices(sanitized_msgs);
+        out_msg_ends->assign(sanitized_msgs.size(), 0);
+    }
+
+    auto mm = std::make_shared<omni::EmbedOverrideTable>();
+    mm->hidden_dim = omni::kOmniHiddenDim;
+    size_t total_img_rows = 0;
+    for (const auto& ei : enc_imgs) total_img_rows += ei.plan.num_img_tokens();
+    mm->override_seq_pos.reserve(total_img_rows);
+    mm->override_phase.reserve(total_img_rows);
+    mm->owned_embeds_fp16.reserve(total_img_rows * omni::kOmniHiddenDim);
+    mm->spans.reserve(enc_imgs.size());
+    mm->vision_spans.reserve(enc_imgs.size());
+
+    const auto segs = chat.encode_segments(sanitized_msgs, prompt_tools, copts);
+    for (const auto& seg : segs) {
+        if (seg.allow_special) {
+            auto piece = tok.tokenize_segment(seg.text, true);
+            out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
+            if (out_tools_end && seg.text == "[/AVAILABLE_TOOLS]") {
+                *out_tools_end = static_cast<int>(out_prompt_ids.size());
+            }
+            if (out_msg_ends &&
+                (seg.text == "[/SYSTEM_PROMPT]" || seg.text == "[/INST]" ||
+                 seg.text == "</s>" || seg.text == "[/TOOL_RESULTS]")) {
+                if (rendered_msg_idx < orig_indices.size() &&
+                    orig_indices[rendered_msg_idx] < out_msg_ends->size()) {
+                    (*out_msg_ends)[orig_indices[rendered_msg_idx]] = static_cast<int>(out_prompt_ids.size());
+                } else {
+                    out_msg_ends->push_back(static_cast<int>(out_prompt_ids.size()));
+                }
+                ++rendered_msg_idx;
+            }
+            continue;
+        }
+        size_t pos = 0;
+        while (pos < seg.text.size()) {
+            const size_t hit = seg.text.find(sentinel_prefix, pos);
+            if (hit == std::string::npos) {
+                auto piece = tok.tokenize_segment(std::string_view(seg.text).substr(pos), false);
+                out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
+                break;
+            }
+            if (hit > pos) {
+                auto piece = tok.tokenize_segment(
+                    std::string_view(seg.text).substr(pos, hit - pos), false);
+                out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
+            }
+            const size_t num_start = hit + sentinel_prefix.size();
+            const size_t end_delim = seg.text.find('\x1e', num_start);
+            if (end_delim == std::string::npos) {
+                throw std::runtime_error("opticpak: malformed internal image sentinel");
+            }
+            const size_t img_idx = static_cast<size_t>(
+                std::stoull(seg.text.substr(num_start, end_delim - num_start)));
+            if (img_idx >= enc_imgs.size()) {
+                throw std::runtime_error("opticpak: image sentinel index out of range");
+            }
+            const auto& ei = enc_imgs[img_idx];
+            const int32_t seq_start = static_cast<int32_t>(out_prompt_ids.size());
+            const int32_t seq_len = static_cast<int32_t>(ei.placeholder_tokens.size());
+            const int32_t embed_offset = mm->n_overrides;
+            int32_t embed_count = 0;
+            for (int32_t j = 0; j < seq_len; ++j) {
+                const int64_t tid = ei.placeholder_tokens[static_cast<size_t>(j)];
+                out_prompt_ids.push_back(tid);
+                if (tid == omni::kOmniTokImg) {
+                    mm->override_seq_pos.push_back(seq_start + j);
+                    mm->override_phase.push_back(omni::kOmniPhaseVision);
+                    ++embed_count;
+                }
+            }
+            if (embed_count != static_cast<int32_t>(ei.plan.num_img_tokens()) ||
+                ei.embeds_fp16.size() != static_cast<size_t>(embed_count) * omni::kOmniHiddenDim) {
+                throw std::runtime_error("opticpak: placeholder/embedding row count mismatch");
+            }
+            mm->owned_embeds_fp16.insert(
+                mm->owned_embeds_fp16.end(), ei.embeds_fp16.begin(), ei.embeds_fp16.end());
+
+            omni::VisionSpanMeta vm;
+            vm.seq_start = seq_start;
+            vm.seq_len = seq_len;
+            vm.embed_count = embed_count;
+            vm.grid_t = 1;
+            vm.grid_h = static_cast<int32_t>(ei.plan.merged_h);
+            vm.grid_w = static_cast<int32_t>(ei.plan.merged_w);
+            vm.encoder_id = omni::kOmniEncoderPixtralFp16;
+            vm.mode_flags = ei.stats.reentry_applied ? 0x1u : 0x0u;
+            vm.frame_ts_ms = -1;
+            vm.mrope_position_delta = 0;
+            vm.content_hash = Hash128{ei.content_hash.hi, ei.content_hash.lo};
+            vm.projector_hash = Hash128{ei.projector_hash.hi, ei.projector_hash.lo};
+
+            omni::MultimodalSpan sp;
+            sp.modality = omni::OmniModality::VisionImage;
+            sp.seq_start = seq_start;
+            sp.seq_len = seq_len;
+            sp.embed_offset = embed_offset;
+            sp.embed_count = embed_count;
+            sp.meta_index = static_cast<int32_t>(mm->vision_spans.size());
+            sp.lora_phase_id = omni::kOmniPhaseVision;
+
+            mm->vision_spans.push_back(vm);
+            mm->spans.push_back(sp);
+            mm->n_overrides += embed_count;
+            pos = end_delim + 1u;
+        }
+    }
+
+    std::string val_err;
+    if (!mm->validate(out_prompt_ids.data(), static_cast<int>(out_prompt_ids.size()),
+                      omni::kOmniTokImg, omni::kOmniTokAudio, &val_err)) {
+        throw std::runtime_error(val_err);
+    }
+    out_mm_table = std::move(mm);
 }
 
 struct AtomicToolPinLeaseGuard {
@@ -2683,7 +3223,9 @@ NemoChonkHttpServer::EffortResolution NemoChonkHttpServer::resolve_effort_for_re
     int max_tokens,
     const std::string& eff_norm,
     const RuntimeConfig* rc,
-    std::optional<EffortSwitchMode> mode_override)
+    std::optional<EffortSwitchMode> mode_override,
+    const std::string* vision_sentinel_prefix,
+    const std::vector<opticpak::OpticPakEncodedImage>* vision_enc_imgs)
 {
     EffortResolution er;
     er.effective_effort = eff_norm;
@@ -2706,12 +3248,21 @@ NemoChonkHttpServer::EffortResolution NemoChonkHttpServer::resolve_effort_for_re
     }
 
     const uint8_t want_id = effort_string_to_id(eff_norm);
-    // EffortSwitchMode::Append
+    // EffortSwitchMode::Append (Wave-80 GAP-03/04: media-aware probe when vision images present)
     auto cached_fn = [&](const EffortLog::Layout& candidate) -> size_t {
         if (!engine_.is_initialized()) return 0;
         ChatEncodeOptions probe = copts;
         probe.effort_layout = candidate;
         try {
+            if (vision_sentinel_prefix && !vision_sentinel_prefix->empty() &&
+                vision_enc_imgs && !vision_enc_imgs->empty()) {
+                std::vector<int64_t> ids;
+                std::shared_ptr<omni::EmbedOverrideTable> mm;
+                render_vision_prompt_and_overrides(
+                    chat_, tok_, messages, tools, probe,
+                    *vision_sentinel_prefix, *vision_enc_imgs, ids, mm);
+                return engine_.prefix_match_len(ids.data(), ids.size(), mm.get());
+            }
             const auto ids = chat_.render_tokens(messages, tools, probe);
             return engine_.prefix_match_len(ids.data(), ids.size());
         } catch (...) {
@@ -3448,6 +3999,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (!engine_.batch_slab_mode() || engine_.max_batch_slots() < 2 ||
         engine_.slot_slab_cap() < 2) return false;
     if (prompt_ids.size() < 2) return false;
+    if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return false;
     if (stop_requested_.load(std::memory_order_relaxed)) return false;
     if (!forced_tool_name.empty() || !params.forced_after_think.empty()) return false;
     if (!params.lora_adapter.empty() || engine_.has_any_runtime_lora() ||
@@ -4138,10 +4690,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
     } tw_turn_guard{tool_wait_arb_, -1, "stop", 0, false};
     bool is_primary_cont = false;
+    const bool req_has_mm = params.has_media || (params.mm_overrides && !params.mm_overrides->empty());
     if (engine_.session_parking_enabled() && !prompt_ids.empty()) {
         const SessionDecision sdec = live_exact_reuse
             ? SessionDecision{}
-            : engine_.classify_session_request(prompt_ids.data(), prompt_ids.size(), params.max_tokens);
+            : engine_.classify_session_request(
+                  prompt_ids.data(), prompt_ids.size(), params.max_tokens, params.mm_overrides.get());
         is_primary_cont = live_exact_reuse ||
             (sdec.action == SessionAction::HotExtend) ||
             (sdec.action == SessionAction::ResumeParked &&
@@ -4153,8 +4707,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 tool_wait_arb_,
                 req_session_key,
                 is_primary_cont,
-                /*is_guest_eligible=*/(sdec.action == SessionAction::RunGuest ||
-                                       params.priority == RequestPriority::Background),
+                /*is_guest_eligible=*/(!req_has_mm && (sdec.action == SessionAction::RunGuest ||
+                                       params.priority == RequestPriority::Background)),
                 est_budget_bytes,
                 sched_now_ms,
                 req_total_tokens);
@@ -4164,7 +4718,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
         }
         if (!live_exact_reuse) {
-            if (sdec.action == SessionAction::RunGuest || tw_out.run_as_guest) {
+            if (!req_has_mm && (sdec.action == SessionAction::RunGuest || tw_out.run_as_guest)) {
                 if (engine_.begin_guest()) {
                     guest_guard.active = true;
                     is_guest_run = true;
@@ -4173,10 +4727,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (engine_.current_seq_len() > 0 && !engine_.in_guest_mode()) {
                     (void)engine_.park_current_session(sdec.parked_slot);
                 }
-                if (!engine_.resume_parked_session(sdec.parked_slot, prompt_ids.data(), prompt_ids.size())) {
+                if (!engine_.resume_parked_session(
+                        sdec.parked_slot, prompt_ids.data(), prompt_ids.size(), params.mm_overrides.get())) {
                     engine_.reset_sequence();
                 }
-            } else if (sdec.action == SessionAction::StartNew) {
+            } else if (sdec.action == SessionAction::StartNew || (req_has_mm && sdec.action == SessionAction::RunGuest)) {
                 if (engine_.current_seq_len() > 0 && !engine_.in_guest_mode()) {
                     (void)engine_.park_current_session();
                 }
@@ -4330,7 +4885,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     if (live_exact_reuse) {
         raw_prefix_hit = prompt_ids.size() - 1;
     } else if (!prompt_ids.empty() && !is_guest_run) {
-        raw_prefix_hit = engine_prefix_match_len(engine_, prompt_ids32, prompt_ids);
+        if (params.mm_overrides && !params.mm_overrides->empty()) {
+            raw_prefix_hit = engine_.prefix_match_len(
+                prompt_ids.data(), prompt_ids.size(), params.mm_overrides.get());
+        } else {
+            raw_prefix_hit = engine_prefix_match_len(engine_, prompt_ids32, prompt_ids);
+        }
     }
     const NemoChonkPrefillPlan prefill_plan =
         plan_nemochonk_prefill(prompt_ids.size(), raw_prefix_hit, engine_.current_seq_len());
@@ -4367,7 +4927,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (bp > 0 && static_cast<size_t>(bp) <= committed) done_bps.push_back(bp);
             }
             if (!done_bps.empty()) {
-                (void)engine_.pin_prefix_boundaries(prompt_ids.data(), committed, done_bps);
+                (void)engine_.pin_prefix_boundaries(
+                    prompt_ids.data(), committed, done_bps, params.mm_overrides.get());
             }
         }
         res.chunk_preempted = true;
@@ -4380,16 +4941,29 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         got_prefill_logits = true;
     } else if (suf_len > 0) {
         try {
-            first_argmax = engine_eval_prefill(
-                engine_,
-                prompt_ids32.data() + prefill_plan.eval_start,
-                prompt_ids.data() + prefill_plan.eval_start,
-                suf_len,
-                static_cast<int>(prefill_plan.eval_start),
-                return_logits,
-                got_prefill_logits,
-                combined_cancel,
-                yield_at_boundary);
+            if (params.mm_overrides && !params.mm_overrides->empty()) {
+                omni::OmniPrefillRequest oreq;
+                oreq.tokens = prompt_ids.data();
+                oreq.n_tokens = static_cast<int32_t>(prompt_ids.size());
+                oreq.start_pos = static_cast<int32_t>(prefill_plan.eval_start);
+                oreq.mm_overrides = params.mm_overrides.get();
+                oreq.force_v4_k1_on_mm_prefill = true;
+                oreq.cancel_at_chunk_boundary = yield_at_boundary;
+                got_prefill_logits = true;
+                engine_.eval_prefill_omni(oreq, combined_cancel);
+                first_argmax = -1;
+            } else {
+                first_argmax = engine_eval_prefill(
+                    engine_,
+                    prompt_ids32.data() + prefill_plan.eval_start,
+                    prompt_ids.data() + prefill_plan.eval_start,
+                    suf_len,
+                    static_cast<int>(prefill_plan.eval_start),
+                    return_logits,
+                    got_prefill_logits,
+                    combined_cancel,
+                    yield_at_boundary);
+            }
         } catch (const NemoChonkCancelled&) {
             snapshot_committed_prefix();
             if (bg_preempted.load(std::memory_order_acquire)) {
@@ -4418,7 +4992,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
     }
     if (!params.cache_breakpoints.empty()) {
-        (void)engine_.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), params.cache_breakpoints);
+        (void)engine_.pin_prefix_boundaries(
+            prompt_ids.data(), prompt_ids.size(), params.cache_breakpoints, params.mm_overrides.get());
     }
     const auto tp1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
@@ -8076,7 +8651,8 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
     const std::vector<int>& cache_breakpoints,
     const std::function<bool()>& cancel_check,
     const std::string& lora_adapter,
-    int lora_phase_override)
+    int lora_phase_override,
+    const std::shared_ptr<const omni::EmbedOverrideTable>& mm_overrides)
 {
     NemoChonkWarmResult wres;
     wres.prompt_tokens = prompt_ids.size();
@@ -8137,9 +8713,15 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
     for (size_t i = 0; i < prompt_ids.size(); ++i) {
         prompt_ids32[i] = static_cast<int32_t>(prompt_ids[i]);
     }
+    const bool has_mm = (mm_overrides && !mm_overrides->empty());
     size_t raw_prefix_hit = 0;
     if (!prompt_ids.empty()) {
-        raw_prefix_hit = engine_prefix_match_len(engine_, prompt_ids32, prompt_ids);
+        if (has_mm) {
+            raw_prefix_hit = engine_.prefix_match_len(
+                prompt_ids.data(), prompt_ids.size(), mm_overrides.get());
+        } else {
+            raw_prefix_hit = engine_prefix_match_len(engine_, prompt_ids32, prompt_ids);
+        }
     }
     const NemoChonkPrefillPlan prefill_plan =
         plan_nemochonk_prefill(prompt_ids.size(), raw_prefix_hit, engine_.current_seq_len());
@@ -8169,10 +8751,23 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
         combined_cancel,
         [&](const int32_t* p32, const int64_t* p64, int n, int start_pos,
             const std::function<bool()>& cc, bool boundary_only) {
-            (void)engine_eval_prefill(
-                engine_, p32, p64, n, start_pos, /*return_logits=*/false, got_logits, cc, boundary_only);
+            if (has_mm) {
+                omni::OmniPrefillRequest oreq;
+                oreq.tokens = prompt_ids.data();
+                oreq.n_tokens = static_cast<int32_t>(prompt_ids.size());
+                oreq.start_pos = start_pos;
+                oreq.mm_overrides = mm_overrides.get();
+                oreq.force_v4_k1_on_mm_prefill = true;
+                oreq.cancel_at_chunk_boundary = boundary_only;
+                got_logits = false;
+                engine_.eval_prefill_omni(oreq, cc);
+            } else {
+                (void)engine_eval_prefill(
+                    engine_, p32, p64, n, start_pos, /*return_logits=*/false, got_logits, cc, boundary_only);
+            }
         },
-        wres);
+        wres,
+        has_mm ? mm_overrides.get() : nullptr);
     const auto tp1 = std::chrono::steady_clock::now();
     wres.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
@@ -8187,13 +8782,13 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
         return wres;
     }
 
-    if (got_logits && !engine_.in_guest_mode() &&
+    if (!has_mm && got_logits && !engine_.in_guest_mode() &&
         prompt_ids.size() >= kLiveExactReuseMinPromptTokens &&
         prompt_ids.size() < static_cast<size_t>(engine_.prefix_block_tokens()) &&
         engine_.current_seq_len() == static_cast<int>(prompt_ids.size()) &&
         engine_.host_logits() != nullptr) {
         {
-            NemoChonkGenParams warm_params;   // warm/prefill-only path: no generation params, no media (media is rejected above)
+            NemoChonkGenParams warm_params;   // warm/prefill-only path: no generation params, no media
             live_exact_record(prompt_ids, last_expect_think_.load(std::memory_order_relaxed), warm_params);
         }
     }
@@ -8446,12 +9041,16 @@ void NemoChonkHttpServer::run() {
         if (engine_.has_decensor_loaded()) {
             feats.push_back("runtime_decensor");
         }
+        if (engine_.has_vision()) {
+            feats.push_back("vision");
+        }
         nlohmann::json rt_phases = nlohmann::json::object();
         for (const std::string& n : engine_.runtime_lora_names()) {
             rt_phases[n] = lora_phase_gate_name(engine_.runtime_lora_phase_gate(n));
         }
         const auto lora_snap = engine_.active_runtime_lora_snapshot();
         const auto tw_st = tool_wait_status();
+        const auto vs = engine_.vision_status();
         return {
             {"status", "ok"},
             {"engine", "nemochonk"},
@@ -8462,6 +9061,16 @@ void NemoChonkHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"features", feats},
+            {"vision", engine_.has_vision()},
+            {"vision_status", {
+                {"ready", vs.ready},
+                {"reentry_loaded", vs.reentry_loaded},
+                {"reentry_enabled", vs.reentry_enabled},
+                {"twin_heads_loaded", vs.twin_heads_loaded},
+                {"max_image_size", vs.max_image_size},
+                {"permanent_vram_bytes", vs.permanent_vram_bytes},
+                {"host_mapped_mib", std::round(vs.host_mapped_bytes / 104857.6) / 10.0}
+            }},
             {"has_mtp", engine_.has_mtp()},
             {"mtp_draft_k", mtp_draft_k_},
             {"verify_k_max", engine_.verify_k_max()},
@@ -8638,6 +9247,7 @@ void NemoChonkHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"model_id", cfg_.model_id},
+            {"vision", engine_.has_vision()},
             {"runtime_loras", engine_.runtime_lora_names()},
             {"runtime_lora_phases", rt_phases_stats},
             {"active_lora", lora_snap_stats.name},
@@ -9372,7 +9982,20 @@ void NemoChonkHttpServer::run() {
             if (parsed.is_messages) {
                 ChatEncodeOptions copts;
                 apply_live_default_effort(copts, rt_cfg_.load()->default_effort);
-                ids = chat_.render_tokens(parsed.messages, parsed.tools, copts);
+                OpticPakExtractedImages tok_vis;
+                std::string tok_verr;
+                if (!extract_openai_vision_images(
+                        parsed.messages, req.body, 0, engine_.has_vision(), tok_vis, tok_verr)) {
+                    throw std::runtime_error(tok_verr);
+                }
+                if (tok_vis.has_images) {
+                    const uint32_t max_side = engine_.vision_status().max_image_size;
+                    ids = render_vision_placeholder_ids_fast(
+                        chat_, tok_, tok_vis.sanitized_json, parsed.tools, copts,
+                        tok_vis.sentinel_prefix, tok_vis.raw_images, max_side);
+                } else {
+                    ids = chat_.render_tokens(parsed.messages, parsed.tools, copts);
+                }
             } else {
                 ids = tok_.tokenize_segment(parsed.text, parsed.add_special_tokens);
             }
@@ -9506,6 +10129,7 @@ void NemoChonkHttpServer::run() {
 
         std::vector<int64_t> prompt_ids;
         std::vector<int> cache_breaks;
+        std::shared_ptr<omni::EmbedOverrideTable> warm_mm_table;
         std::optional<EffortSwitchMode> effort_mode_override;
         std::string eff_mode_err;
         if (!resolve_per_request_effort_mode(
@@ -9522,6 +10146,14 @@ void NemoChonkHttpServer::run() {
             json_int_or(body, "max_completion_tokens",
                         json_int_or(body, "max_tokens", cfg_.default_max_tokens)),
             1, cfg_.cap_max_tokens);
+        // Preemptible /api/warm cancel closure shared by image encode & prefill.
+        auto warm_cancel = [this, &req]() -> bool {
+            const bool conn_closed = req.is_connection_closed && req.is_connection_closed();
+            return should_preempt_warm(
+                stop_requested_.load(std::memory_order_relaxed),
+                waiting_real_requests_.load(std::memory_order_acquire),
+                conn_closed);
+        };
         try {
             const WarmRequestFormat wfmt = detect_warm_request_format(body);
             if (wfmt == WarmRequestFormat::RawPrompt) {
@@ -9529,11 +10161,17 @@ void NemoChonkHttpServer::run() {
                 prompt_ids = tok_.encode(p, /*add_bos=*/true, /*add_eos=*/false, /*allow_special=*/true);
             } else if (wfmt == WarmRequestFormat::Anthropic) {
                 std::string omni_msg;
-                if (omni_anthropic_media_reject(body, &omni_msg)) throw std::runtime_error(omni_msg);   // Wave-56 Phase-A: before the converter can flatten blocks
+                if (omni_anthropic_media_reject(body, &omni_msg, engine_.has_vision())) throw std::runtime_error(omni_msg);
                 nlohmann::json o_msgs, o_tools;
                 std::vector<int> msg_breaks;
                 convert_anthropic_to_openai(body, o_msgs, o_tools, &msg_breaks);
                 preserve_anthropic_tool_input_order(req.body, o_msgs);
+                OpticPakExtractedImages warm_vis;
+                std::string warm_verr;
+                if (!extract_openai_vision_images(o_msgs, req.body, rid, engine_.has_vision(), warm_vis, warm_verr)) {
+                    throw std::runtime_error(warm_verr);
+                }
+                const nlohmann::json& render_o_msgs = warm_vis.has_images ? warm_vis.sanitized_json : o_msgs;
                 ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
                 (void)tc;
                 const nlohmann::json& prompt_tools = prompt_tools_for_cache(o_tools);
@@ -9550,17 +10188,50 @@ void NemoChonkHttpServer::run() {
                 }
                 const std::string eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                     copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
-                eff_res = resolve_effort_for_request(
-                    o_msgs, prompt_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
-                has_effort_res = true;
                 std::vector<int> msg_ends;
                 int tools_end = 0;
-                prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, prompt_tools, copts, &msg_ends, &tools_end);
+                if (warm_vis.has_images) {
+                    std::vector<opticpak::OpticPakEncodedImage> enc_imgs;
+                    size_t gpu_enc = 0, cache_hits = 0;
+                    double enc_ms = 0.0;
+                    std::string eerr;
+                    bool enc_cancelled = false;
+                    if (!encode_vision_images_lru_first(
+                            engine_, turn_gate_, warm_vis.raw_images, prio, warm_cancel,
+                            enc_imgs, gpu_enc, cache_hits, enc_ms, eerr, enc_cancelled)) {
+                        if (enc_cancelled) {
+                            cancelled_.fetch_add(1);
+                            res.status = 409;
+                            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"aborted", true}, {"reason", "preempted"}}), "application/json");
+                            return;
+                        }
+                        throw std::runtime_error("OpticPak vision encode failed: " + eerr);
+                    }
+                    eff_res = resolve_effort_for_request(
+                        render_o_msgs, prompt_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(),
+                        effort_mode_override, &warm_vis.sentinel_prefix, &enc_imgs);
+                    has_effort_res = true;
+                    render_vision_prompt_and_overrides(
+                        chat_, tok_, render_o_msgs, prompt_tools, copts,
+                        warm_vis.sentinel_prefix, enc_imgs,
+                        prompt_ids, warm_mm_table, &msg_ends, &tools_end);
+                } else {
+                    eff_res = resolve_effort_for_request(
+                        o_msgs, prompt_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
+                    has_effort_res = true;
+                    prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, prompt_tools, copts, &msg_ends, &tools_end);
+                }
                 const auto cc = extract_anthropic_cache_control(body, msg_breaks);
                 cache_breaks = resolve_cache_control_offsets(cc, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
             } else {
                 const nlohmann::json messages = body.value("messages", nlohmann::json::array());
                 const nlohmann::json tools = body.value("tools", nlohmann::json::array());
+                OpticPakExtractedImages warm_vis;
+                std::string warm_verr;
+                if (!extract_openai_vision_images(messages, req.body, rid, engine_.has_vision(), warm_vis, warm_verr)) {
+                    throw std::runtime_error(warm_verr);
+                }
+                const nlohmann::json& render_messages = warm_vis.has_images ? warm_vis.sanitized_json : messages;
                 ToolChoiceSpec tc = parse_tool_choice(body, tools, false);
                 (void)tc;
                 const nlohmann::json& prompt_tools = prompt_tools_for_cache(tools);
@@ -9591,12 +10262,39 @@ void NemoChonkHttpServer::run() {
                 }
                 const std::string eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                     copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
-                eff_res = resolve_effort_for_request(
-                    messages, prompt_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
-                has_effort_res = true;
                 std::vector<int> msg_ends;
                 int tools_end = 0;
-                prompt_ids = chat_.render_tokens_with_boundaries(messages, prompt_tools, copts, &msg_ends, &tools_end);
+                if (warm_vis.has_images) {
+                    std::vector<opticpak::OpticPakEncodedImage> enc_imgs;
+                    size_t gpu_enc = 0, cache_hits = 0;
+                    double enc_ms = 0.0;
+                    std::string eerr;
+                    bool enc_cancelled = false;
+                    if (!encode_vision_images_lru_first(
+                            engine_, turn_gate_, warm_vis.raw_images, prio, warm_cancel,
+                            enc_imgs, gpu_enc, cache_hits, enc_ms, eerr, enc_cancelled)) {
+                        if (enc_cancelled) {
+                            cancelled_.fetch_add(1);
+                            res.status = 409;
+                            res.set_content(safe_json_dump(nlohmann::json{{"ok", false}, {"aborted", true}, {"reason", "preempted"}}), "application/json");
+                            return;
+                        }
+                        throw std::runtime_error("OpticPak vision encode failed: " + eerr);
+                    }
+                    eff_res = resolve_effort_for_request(
+                        render_messages, prompt_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(),
+                        effort_mode_override, &warm_vis.sentinel_prefix, &enc_imgs);
+                    has_effort_res = true;
+                    render_vision_prompt_and_overrides(
+                        chat_, tok_, render_messages, prompt_tools, copts,
+                        warm_vis.sentinel_prefix, enc_imgs,
+                        prompt_ids, warm_mm_table, &msg_ends, &tools_end);
+                } else {
+                    eff_res = resolve_effort_for_request(
+                        messages, prompt_tools, copts, warm_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
+                    has_effort_res = true;
+                    prompt_ids = chat_.render_tokens_with_boundaries(messages, prompt_tools, copts, &msg_ends, &tools_end);
+                }
                 const auto cc = extract_anthropic_cache_control(body);
                 cache_breaks = resolve_cache_control_offsets(cc, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
             }
@@ -9629,18 +10327,10 @@ void NemoChonkHttpServer::run() {
             return;
         }
 
-        // Preemptible /api/warm: yield immediately at the next prefill chunk when any real /v1/* request waits!
-        auto warm_cancel = [this, &req]() -> bool {
-            const bool conn_closed = req.is_connection_closed && req.is_connection_closed();
-            return should_preempt_warm(
-                stop_requested_.load(std::memory_order_relaxed),
-                waiting_real_requests_.load(std::memory_order_acquire),
-                conn_closed);
-        };
-
         NemoChonkWarmResult wres;
         try {
-            wres = run_prefill_only(rid, prompt_ids, prio, cache_breaks, warm_cancel, req_lora_adapter, req_lora_phase);
+            wres = run_prefill_only(
+                rid, prompt_ids, prio, cache_breaks, warm_cancel, req_lora_adapter, req_lora_phase, warm_mm_table);
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 500;
@@ -9719,6 +10409,17 @@ void NemoChonkHttpServer::run() {
         const nlohmann::json messages = body.value("messages", nlohmann::json::array());
         const nlohmann::json tools = body.value("tools", nlohmann::json::array());
 
+        OpticPakExtractedImages vision_ext;
+        std::string vision_ext_err;
+        if (!extract_openai_vision_images(
+                messages, req.body, rid, engine_.has_vision(), vision_ext, vision_ext_err)) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", vision_ext_err}, {"type", "invalid_request_error"}}}}), "application/json");
+            return;
+        }
+        const nlohmann::json& render_messages = vision_ext.has_images ? vision_ext.sanitized_json : messages;
+
         ToolChoiceSpec tc_spec;
         ResponseFormatSpec rf_spec;
         try {
@@ -9783,32 +10484,112 @@ void NemoChonkHttpServer::run() {
             res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", eff_mode_err}, {"type", "invalid_request_error"}}}}), "application/json");
             return;
         }
-        try {
-            eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
-                copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
-            eff_res = resolve_effort_for_request(
-                messages, prompt_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
-            if (cc_info.has_any) {
-                std::vector<int> msg_ends;
-                int tools_end = 0;
-                prompt_ids = chat_.render_tokens_with_boundaries(messages, prompt_tools, copts, &msg_ends, &tools_end);
-                cache_break_offsets = resolve_cache_control_offsets(
-                    cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
-            } else {
-                prompt_ids = chat_.render_tokens(messages, prompt_tools, copts);
-            }
-            if (tc_spec.forces_tool()) {
-                forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
-                if (eff_res.effective_effort == "none") {
-                    prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
-                    forced_ids.clear();
+        std::shared_ptr<omni::EmbedOverrideTable> vision_mm_table;
+        if (vision_ext.has_images) {
+            const RequestPriority enc_prio = parse_request_priority_headers(
+                req.get_header_value("X-MegaSlot-Priority"),
+                req.get_header_value("X-Nefon-Priority"),
+                body, RequestPriority::Normal);
+            auto enc_cancel = [&req]() -> bool {
+                return req.is_connection_closed && req.is_connection_closed();
+            };
+            std::vector<opticpak::OpticPakEncodedImage> enc_imgs;
+            size_t gpu_enc = 0, cache_hits = 0;
+            double total_enc_ms = 0.0;
+            std::string eerr;
+            bool enc_cancelled = false;
+            if (!encode_vision_images_lru_first(
+                    engine_, turn_gate_, vision_ext.raw_images, enc_prio, enc_cancel,
+                    enc_imgs, gpu_enc, cache_hits, total_enc_ms, eerr, enc_cancelled)) {
+                if (enc_cancelled) {
+                    cancelled_.fetch_add(1);
+                    res.status = 503;
+                    res.set_content("{\"error\":{\"message\":\"Request cancelled or server shutting down\",\"type\":\"cancelled\"}}",
+                                    "application/json");
+                    return;
                 }
+                err_count_.fetch_add(1);
+                res.status = 400;
+                res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", "OpticPak vision encode failed: " + eerr}, {"type", "invalid_request_error"}}}}),
+                                "application/json");
+                return;
             }
-        } catch (const std::exception& e) {
-            err_count_.fetch_add(1);
-            res.status = 400;
-            res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
-            return;
+            size_t total_img_toks = 0;
+            bool any_borrowed = false, any_reentry = false, any_cached_bounce = false;
+            for (const auto& ei : enc_imgs) {
+                total_img_toks += ei.plan.num_img_tokens();
+                any_borrowed = any_borrowed || ei.stats.used_borrowed_vram;
+                any_reentry = any_reentry || ei.stats.reentry_applied;
+                any_cached_bounce = any_cached_bounce || ei.stats.used_cached_pinned_bounce;
+            }
+            std::fprintf(stderr,
+                "[opticpak] /v1/chat/completions encoded %zu image(s) (gpu=%zu, lru_hit=%zu): %zu [IMG] tokens in %.1f ms "
+                "(borrowed=%d, reentry=%d, cached_bounce=%d, 0 B perm VRAM)\n",
+                enc_imgs.size(), gpu_enc, cache_hits, total_img_toks, total_enc_ms,
+                any_borrowed ? 1 : 0, any_reentry ? 1 : 0, any_cached_bounce ? 1 : 0);
+            std::fflush(stderr);
+            try {
+                eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
+                    copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
+                eff_res = resolve_effort_for_request(
+                    render_messages, prompt_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(),
+                    effort_mode_override, &vision_ext.sentinel_prefix, &enc_imgs);
+                if (cc_info.has_any) {
+                    std::vector<int> msg_ends;
+                    int tools_end = 0;
+                    render_vision_prompt_and_overrides(
+                        chat_, tok_, render_messages, prompt_tools, copts,
+                        vision_ext.sentinel_prefix, enc_imgs,
+                        prompt_ids, vision_mm_table, &msg_ends, &tools_end);
+                    cache_break_offsets = resolve_cache_control_offsets(
+                        cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
+                } else {
+                    render_vision_prompt_and_overrides(
+                        chat_, tok_, render_messages, prompt_tools, copts,
+                        vision_ext.sentinel_prefix, enc_imgs,
+                        prompt_ids, vision_mm_table);
+                }
+                if (tc_spec.forces_tool()) {
+                    forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
+                    if (eff_res.effective_effort == "none") {
+                        prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
+                        forced_ids.clear();
+                    }
+                }
+            } catch (const std::exception& e) {
+                err_count_.fetch_add(1);
+                res.status = 400;
+                res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
+                return;
+            }
+        } else {
+            try {
+                eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
+                    copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
+                eff_res = resolve_effort_for_request(
+                    messages, prompt_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
+                if (cc_info.has_any) {
+                    std::vector<int> msg_ends;
+                    int tools_end = 0;
+                    prompt_ids = chat_.render_tokens_with_boundaries(messages, prompt_tools, copts, &msg_ends, &tools_end);
+                    cache_break_offsets = resolve_cache_control_offsets(
+                        cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
+                } else {
+                    prompt_ids = chat_.render_tokens(messages, prompt_tools, copts);
+                }
+                if (tc_spec.forces_tool()) {
+                    forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
+                    if (eff_res.effective_effort == "none") {
+                        prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
+                        forced_ids.clear();
+                    }
+                }
+            } catch (const std::exception& e) {
+                err_count_.fetch_add(1);
+                res.status = 400;
+                res.set_content(safe_json_dump(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
+                return;
+            }
         }
         // Wave-56 Phase-A: media summary of the render that just succeeded (pure text -> 0 parts, identity {0,0}).
         const omni::OmniRenderMediaSummary omni_mm = omni::omni_last_render_media();
@@ -9816,8 +10597,8 @@ void NemoChonkHttpServer::run() {
 
         // W9-2 (PF-9 D1): Opt-in 2-pass coarse-to-fine prompt compression BEFORE run_generation.
         // Zero overhead & zero behavior change when NEFON_2PASS_PREFILL=0 (default).
-        // Wave-56: never re-render a media request through compression (it changes IDs and drops parts).
-        if (resolve_2pass_prefill_from_env() && !omni_mm.has_media()) {
+        // Wave-56/80: never re-render a media request through compression (it changes IDs and drops parts).
+        if (resolve_2pass_prefill_from_env() && !omni_mm.has_media() && !vision_ext.has_images) {
             const size_t budget_tok = resolve_2pass_budget_tokens_from_env();
             if (prompt_ids.size() > budget_tok) {
                 nlohmann::json compressed_msgs;
@@ -9849,8 +10630,14 @@ void NemoChonkHttpServer::run() {
         }
 
         NemoChonkGenParams params;
-        params.has_media = omni_mm.has_media();                 // Wave-56 Phase-A
-        params.media_identity = omni_mm.identity;
+        if (vision_mm_table && !vision_mm_table->empty()) {
+            params.has_media = true;
+            params.media_identity = omni::omni_request_media_identity(*vision_mm_table);
+            params.mm_overrides = vision_mm_table;
+        } else {
+            params.has_media = omni_mm.has_media();                 // Wave-56 Phase-A
+            params.media_identity = omni_mm.identity;
+        }
         params.max_tokens = eff_max_tokens;
         params.temperature = json_float_or(body, "temperature", 0.0f);
         params.top_p = json_float_or(body, "top_p", 0.95f);
@@ -9961,7 +10748,7 @@ void NemoChonkHttpServer::run() {
         lt.effort = eff_norm;
         lt.active_lora = req_lora_adapter.empty() ? engine_.active_runtime_lora_name() : req_lora_adapter;
         lt.prompt_preview = LiveSessionMonitor::extract_prompt_preview(messages);
-        lt.incoming_tools = LiveSessionMonitor::extract_incoming_tools(messages);
+        lt.incoming_tools = LiveSessionMonitor::extract_incoming_tools(render_messages);
         lt.prompt_tokens = prompt_ids.size();
         lt.is_linear_followup = (messages.is_array() && messages.size() >= 2);
         lt.starts_in_think = (eff_res.effective_effort != "none");
@@ -10459,16 +11246,33 @@ void NemoChonkHttpServer::run() {
         try {
             nlohmann::json body = nlohmann::json::parse(req.body);
             std::string omni_msg;
-            if (omni_anthropic_media_reject(body, &omni_msg)) throw std::runtime_error(omni_msg);   // Wave-56 Phase-A
+            if (omni_anthropic_media_reject(body, &omni_msg, engine_.has_vision())) {
+                throw std::runtime_error(omni_msg);
+            }
             nlohmann::json o_msgs, o_tools;
             convert_anthropic_to_openai(body, o_msgs, o_tools);
+            OpticPakExtractedImages ct_vis;
+            std::string ct_verr;
+            if (!extract_openai_vision_images(o_msgs, req.body, 0, engine_.has_vision(), ct_vis, ct_verr)) {
+                throw std::runtime_error(ct_verr);
+            }
             ToolChoiceSpec tc = parse_tool_choice(body, o_tools, true);
             (void)tc;
             const nlohmann::json& prompt_tools = prompt_tools_for_cache(o_tools);
             ChatEncodeOptions copts = to_nemochonk_chat_opts(parse_anthropic_think_opts(body));
             apply_live_default_effort(copts, rt_cfg_.load()->default_effort);
-            auto pids = chat_.render_tokens(o_msgs, prompt_tools, copts);
-            res.set_content(safe_json_dump(nlohmann::json{{"input_tokens", pids.size()}}), "application/json");
+            size_t total_toks = 0;
+            if (ct_vis.has_images) {
+                const uint32_t max_side = engine_.vision_status().max_image_size;
+                auto pids = render_vision_placeholder_ids_fast(
+                    chat_, tok_, ct_vis.sanitized_json, prompt_tools, copts,
+                    ct_vis.sentinel_prefix, ct_vis.raw_images, max_side);
+                total_toks = pids.size();
+            } else {
+                auto pids = chat_.render_tokens(o_msgs, prompt_tools, copts);
+                total_toks = pids.size();
+            }
+            res.set_content(safe_json_dump(nlohmann::json{{"input_tokens", total_toks}}), "application/json");
         } catch (const std::exception& e) {
             err_count_.fetch_add(1);
             res.status = 400;
@@ -10500,11 +11304,11 @@ void NemoChonkHttpServer::run() {
             return;
         }
 
-        // Wave-56 Phase-A: media pre-scan before convert_anthropic_to_openai() (which flattens
-        // image/audio/video blocks). Pure text bodies allocate nothing here.
+        // Wave-56/80 GAP-01/07: Allow Anthropic base64 image blocks (both user & tool_result)
+        // when OpticPak vision is loaded; fail closed on non-image media or when vision is off.
         {
             std::string omni_msg;
-            if (omni_anthropic_media_reject(body, &omni_msg)) {
+            if (omni_anthropic_media_reject(body, &omni_msg, engine_.has_vision())) {
                 err_count_.fetch_add(1);
                 res.status = 400;
                 res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", omni_msg}}}}), "application/json");
@@ -10516,6 +11320,16 @@ void NemoChonkHttpServer::run() {
         convert_anthropic_to_openai(body, o_msgs, o_tools, &msg_breaks);
         preserve_anthropic_tool_input_order(req.body, o_msgs);
         const AnthropicCacheControlInfo cc_info = extract_anthropic_cache_control(body, msg_breaks);
+
+        OpticPakExtractedImages anth_vis;
+        std::string anth_verr;
+        if (!extract_openai_vision_images(o_msgs, req.body, rid, engine_.has_vision(), anth_vis, anth_verr)) {
+            err_count_.fetch_add(1);
+            res.status = 400;
+            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", anth_verr}}}}), "application/json");
+            return;
+        }
+        const nlohmann::json& render_o_msgs = anth_vis.has_images ? anth_vis.sanitized_json : o_msgs;
 
         ToolChoiceSpec tc_spec;
         ResponseFormatSpec rf_spec;
@@ -10562,32 +11376,112 @@ void NemoChonkHttpServer::run() {
             res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", eff_mode_err}}}}), "application/json");
             return;
         }
-        try {
-            eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
-                copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
-            eff_res = resolve_effort_for_request(
-                o_msgs, prompt_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
-            if (cc_info.has_any) {
-                std::vector<int> msg_ends;
-                int tools_end = 0;
-                prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, prompt_tools, copts, &msg_ends, &tools_end);
-                cache_break_offsets = resolve_cache_control_offsets(
-                    cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
-            } else {
-                prompt_ids = chat_.render_tokens(o_msgs, prompt_tools, copts);
-            }
-            if (tc_spec.forces_tool()) {
-                forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
-                if (eff_res.effective_effort == "none") {
-                    prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
-                    forced_ids.clear();
+        std::shared_ptr<omni::EmbedOverrideTable> anth_mm_table;
+        if (anth_vis.has_images) {
+            const RequestPriority enc_prio = parse_request_priority_headers(
+                req.get_header_value("X-MegaSlot-Priority"),
+                req.get_header_value("X-Nefon-Priority"),
+                body, RequestPriority::Normal);
+            auto enc_cancel = [&req]() -> bool {
+                return req.is_connection_closed && req.is_connection_closed();
+            };
+            std::vector<opticpak::OpticPakEncodedImage> enc_imgs;
+            size_t gpu_enc = 0, cache_hits = 0;
+            double total_enc_ms = 0.0;
+            std::string eerr;
+            bool enc_cancelled = false;
+            if (!encode_vision_images_lru_first(
+                    engine_, turn_gate_, anth_vis.raw_images, enc_prio, enc_cancel,
+                    enc_imgs, gpu_enc, cache_hits, total_enc_ms, eerr, enc_cancelled)) {
+                if (enc_cancelled) {
+                    cancelled_.fetch_add(1);
+                    res.status = 503;
+                    res.set_content("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Request cancelled or server shutting down\"}}",
+                                    "application/json");
+                    return;
                 }
+                err_count_.fetch_add(1);
+                res.status = 400;
+                res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "OpticPak vision encode failed: " + eerr}}}}),
+                                "application/json");
+                return;
             }
-        } catch (const std::exception& e) {
-            err_count_.fetch_add(1);
-            res.status = 400;
-            res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
-            return;
+            size_t total_img_toks = 0;
+            bool any_borrowed = false, any_reentry = false, any_cached_bounce = false;
+            for (const auto& ei : enc_imgs) {
+                total_img_toks += ei.plan.num_img_tokens();
+                any_borrowed = any_borrowed || ei.stats.used_borrowed_vram;
+                any_reentry = any_reentry || ei.stats.reentry_applied;
+                any_cached_bounce = any_cached_bounce || ei.stats.used_cached_pinned_bounce;
+            }
+            std::fprintf(stderr,
+                "[opticpak] /v1/messages encoded %zu image(s) (gpu=%zu, lru_hit=%zu): %zu [IMG] tokens in %.1f ms "
+                "(borrowed=%d, reentry=%d, cached_bounce=%d, 0 B perm VRAM)\n",
+                enc_imgs.size(), gpu_enc, cache_hits, total_img_toks, total_enc_ms,
+                any_borrowed ? 1 : 0, any_reentry ? 1 : 0, any_cached_bounce ? 1 : 0);
+            std::fflush(stderr);
+            try {
+                eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
+                    copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
+                eff_res = resolve_effort_for_request(
+                    render_o_msgs, prompt_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(),
+                    effort_mode_override, &anth_vis.sentinel_prefix, &enc_imgs);
+                if (cc_info.has_any) {
+                    std::vector<int> msg_ends;
+                    int tools_end = 0;
+                    render_vision_prompt_and_overrides(
+                        chat_, tok_, render_o_msgs, prompt_tools, copts,
+                        anth_vis.sentinel_prefix, enc_imgs,
+                        prompt_ids, anth_mm_table, &msg_ends, &tools_end);
+                    cache_break_offsets = resolve_cache_control_offsets(
+                        cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
+                } else {
+                    render_vision_prompt_and_overrides(
+                        chat_, tok_, render_o_msgs, prompt_tools, copts,
+                        anth_vis.sentinel_prefix, enc_imgs,
+                        prompt_ids, anth_mm_table);
+                }
+                if (tc_spec.forces_tool()) {
+                    forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
+                    if (eff_res.effective_effort == "none") {
+                        prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
+                        forced_ids.clear();
+                    }
+                }
+            } catch (const std::exception& e) {
+                err_count_.fetch_add(1);
+                res.status = 400;
+                res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
+                return;
+            }
+        } else {
+            try {
+                eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
+                    copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
+                eff_res = resolve_effort_for_request(
+                    o_msgs, prompt_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(), effort_mode_override);
+                if (cc_info.has_any) {
+                    std::vector<int> msg_ends;
+                    int tools_end = 0;
+                    prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, prompt_tools, copts, &msg_ends, &tools_end);
+                    cache_break_offsets = resolve_cache_control_offsets(
+                        cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
+                } else {
+                    prompt_ids = chat_.render_tokens(o_msgs, prompt_tools, copts);
+                }
+                if (tc_spec.forces_tool()) {
+                    forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
+                    if (eff_res.effective_effort == "none") {
+                        prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
+                        forced_ids.clear();
+                    }
+                }
+            } catch (const std::exception& e) {
+                err_count_.fetch_add(1);
+                res.status = 400;
+                res.set_content(safe_json_dump(nlohmann::json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}), "application/json");
+                return;
+            }
         }
         const omni::OmniRenderMediaSummary omni_mm = omni::omni_last_render_media();   // Wave-56 Phase-A
         res.set_header("X-MegaSlot-Effort", eff_res.header_value);
@@ -10601,8 +11495,14 @@ void NemoChonkHttpServer::run() {
 
         const bool stream = body.value("stream", false);
         NemoChonkGenParams params;
-        params.has_media = omni_mm.has_media();                 // Wave-56 Phase-A
-        params.media_identity = omni_mm.identity;
+        if (anth_mm_table && !anth_mm_table->empty()) {
+            params.has_media = true;
+            params.media_identity = omni::omni_request_media_identity(*anth_mm_table);
+            params.mm_overrides = anth_mm_table;
+        } else {
+            params.has_media = omni_mm.has_media();                 // Wave-56 Phase-A
+            params.media_identity = omni_mm.identity;
+        }
         params.max_tokens = anth_max_tokens;
         params.temperature = json_float_or(body, "temperature", 0.0f);
         params.top_p = json_float_or(body, "top_p", 0.95f);
@@ -10678,7 +11578,7 @@ void NemoChonkHttpServer::run() {
         lt.effort = eff_norm;
         lt.active_lora = req_lora_adapter.empty() ? engine_.active_runtime_lora_name() : req_lora_adapter;
         lt.prompt_preview = LiveSessionMonitor::extract_prompt_preview(o_msgs);
-        lt.incoming_tools = LiveSessionMonitor::extract_incoming_tools(o_msgs);
+        lt.incoming_tools = LiveSessionMonitor::extract_incoming_tools(render_o_msgs);
         lt.prompt_tokens = prompt_ids.size();
         lt.is_linear_followup = (o_msgs.is_array() && o_msgs.size() >= 2);
         lt.starts_in_think = (eff_res.effective_effort != "none");

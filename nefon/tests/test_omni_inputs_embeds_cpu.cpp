@@ -134,8 +134,10 @@ void test_validate() {
     CHECK(!t.validate(f.ids.data(), 2048, kOmniTokImg, kOmniTokAudio, &e) && e.find("whole number of rows") != std::string::npos, "truncated (non-multiple) buffer rejected");
     t = f.t; t.owned_embeds_fp16.resize((t.n_overrides - 1) * kOmniHiddenDim);
     CHECK(!t.validate(f.ids.data(), 2048, kOmniTokImg, kOmniTokAudio, &e) && e.find("shorter") != std::string::npos, "short buffer rejected");
-    t = f.t; t.n_overrides = 2049;
-    CHECK(!t.validate(f.ids.data(), 2048, kOmniTokImg, kOmniTokAudio, &e) && e.find("[0, 2048]") != std::string::npos, "n_overrides > 2048 rejected");
+    t = f.t; t.n_overrides = kOmniMaxMediaTokens + 1;
+    CHECK(!t.validate(f.ids.data(), 2048, kOmniTokImg, kOmniTokAudio, &e) && e.find("[0, kOmniMaxMediaTokens]") != std::string::npos, "n_overrides > kOmniMaxMediaTokens rejected");
+    t = f.t; t.shm_embeds_fp16 = t.owned_embeds_fp16.data(); t.shm_embeds_count = t.owned_embeds_fp16.size(); t.n_overrides = kOmniShmSlotRows + 1;
+    CHECK(!t.validate(f.ids.data(), 2048, kOmniTokImg, kOmniTokAudio, &e) && e.find("[0, 2048]") != std::string::npos, "SHM n_overrides > 2048 rejected");
     t = f.t; t.hidden_dim = 4096;
     CHECK(!t.validate(f.ids.data(), 2048, kOmniTokImg, kOmniTokAudio, &e), "hidden_dim mismatch rejected");
     t = f.t; t.shm_embeds_fp16 = t.owned_embeds_fp16.data(); t.shm_embeds_count = t.owned_embeds_fp16.size() - 8;

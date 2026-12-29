@@ -63,7 +63,7 @@ inline constexpr int32_t kOmniMaxChunkRows    = 2048;                           
 inline constexpr int64_t kOmniStageVramCap    = int64_t{16} * 1024 * 1024;              // 16.00 MiB strict cap
 inline constexpr int32_t kOmniShmSlotRows     = kOmniMaxChunkRows;                      // one SHM slot == one chunk
 inline constexpr int32_t kOmniPrefixBlock     = 256;                                    // prefix-cache block (H:640)
-inline constexpr int32_t kOmniMaxMediaTokens  = kOmniShmSlotRows;                      // hard media-token cap per request chunk
+inline constexpr int32_t kOmniMaxMediaTokens  = 16384;                                  // Wave-80 GAP-06: multi-screenshot Playwright (up to 40x 16:9 or 22x 756x756); SHM stays <= kOmniShmSlotRows=2048 and per-chunk GPU scatter <= 2048 (12 MiB)
 inline constexpr int64_t kOmniTokImg          = 10;                                     // [IMG]
 inline constexpr int64_t kOmniTokImgBreak     = 12;                                     // [IMG_BREAK]
 inline constexpr int64_t kOmniTokImgEnd       = 13;                                     // [IMG_END]
@@ -271,7 +271,8 @@ struct EmbedOverrideTable {
                   std::string* err = nullptr) const noexcept {
         auto fail = [&](const char* why) noexcept { if (err) *err = std::string("omni: ") + why; return false; };
         if (hidden_dim != kOmniHiddenDim) return fail("hidden_dim != 3072");
-        if (n_overrides < 0 || n_overrides > kOmniMaxMediaTokens) return fail("n_overrides outside [0, 2048]");
+        if (n_overrides < 0 || n_overrides > kOmniMaxMediaTokens) return fail("n_overrides outside [0, kOmniMaxMediaTokens]");
+        if (shm_embeds_fp16 != nullptr && n_overrides > kOmniShmSlotRows) return fail("SHM n_overrides outside [0, 2048]");
         if (static_cast<int>(override_seq_pos.size()) != n_overrides) return fail("override_seq_pos size mismatch");
         if (static_cast<int>(override_phase.size()) != n_overrides) return fail("override_phase size mismatch");
         if (!prompt_ids || n_tokens <= 0) return fail("prompt_ids null/empty");

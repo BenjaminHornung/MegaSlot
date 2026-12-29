@@ -55,6 +55,8 @@ void launch_w80_cd_dab_fused(
 #include "session_parking.hpp"
 #include "nemochonk_aql_replay.hpp" // Wave-77B: AqlReplaySession facade (HSA parts guarded by NEFON_HAS_HSA_RUNTIME)
 #include "nemochonk_hugepage_pin.hpp" // Wave-79: opt-in 2-MiB THP/HugeTLB + MTYPE_NC pinned 8M KV/IdxK pools
+#include "nemochonk_opticpak_runtime.hpp" // Wave-79/80: On-demand OpticPak 756x756 vision runtime (0 B permanent VRAM)
+#include "nemochonk_omni_shm.hpp"         // Wave-80: Omni EmbedOverrideTable + OmniPrefillRequest + block digests
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -1238,6 +1240,28 @@ public:
     size_t runtime_lora_vram_bytes() const noexcept { return runtime_lora_vram_bytes_; }
     bool has_decensor_loaded() const noexcept { return decensor_gpu_.is_uploaded(); }
     bool has_decensor() const noexcept { return decensor_gpu_.is_uploaded() && decensor_cfg_.is_enabled(); }
+    // Wave-79/80: On-demand OpticPak 756x756 Vision Runtime (0 B permanent VRAM).
+    bool has_vision() const noexcept { return opticpak_.is_ready(); }
+    opticpak::OpticPakStatusSnapshot vision_status() const { return opticpak_.status(); }
+    bool try_lookup_cached_vision_bytes(
+        const uint8_t* bytes,
+        size_t size,
+        opticpak::OpticPakEncodedImage& out,
+        uint32_t override_max_side = 0u) const {
+        return initialized_ && opticpak_.is_ready() &&
+               opticpak_.lookup_cached_image_bytes(bytes, size, out, override_max_side);
+    }
+    bool encode_vision_data_uri(
+        std::string_view data_uri,
+        opticpak::OpticPakEncodedImage& out,
+        std::string& err,
+        uint32_t override_max_side = 0u);
+    bool encode_vision_bytes(
+        const uint8_t* bytes,
+        size_t size,
+        opticpak::OpticPakEncodedImage& out,
+        std::string& err,
+        uint32_t override_max_side = 0u);
     DecensorRuntimeStatus decensor_status() const;
     bool set_decensor_runtime(
         bool enabled,
@@ -1304,9 +1328,16 @@ public:
     size_t arena_used_bytes() const noexcept { return arena_.used(); }
     size_t arena_capacity_bytes() const noexcept { return arena_.capacity(); }
 
-    size_t prefix_match_len(const int64_t* tokens, size_t n_tokens) const;
+    size_t prefix_match_len(
+        const int64_t* tokens,
+        size_t n_tokens,
+        const omni::EmbedOverrideTable* mm_overrides = nullptr) const;
     void set_pending_prefix_breakpoints(std::vector<int> offsets);
-    size_t pin_prefix_boundaries(const int64_t* tokens, size_t n_tokens, const std::vector<int>& offsets);
+    size_t pin_prefix_boundaries(
+        const int64_t* tokens,
+        size_t n_tokens,
+        const std::vector<int>& offsets,
+        const omni::EmbedOverrideTable* mm_overrides = nullptr);
     static constexpr int prefix_block_tokens() noexcept { return PREFIX_BLOCK_TOKENS; }
 
     // ---- W51: pure policy helpers (CPU-unit-tested in test_w49a_8m_zero_stall_cpu) ----
@@ -1513,9 +1544,17 @@ public:
 
     // ResidentMap + 4x ParkedSession guest isolation & multi-agent switching.
     bool session_parking_enabled() const noexcept { return session_parking_enabled_; }
-    SessionDecision classify_session_request(const int64_t* tokens, size_t n_tokens, int max_tokens);
+    SessionDecision classify_session_request(
+        const int64_t* tokens,
+        size_t n_tokens,
+        int max_tokens,
+        const omni::EmbedOverrideTable* mm_overrides = nullptr);
     int park_current_session(int exclude_slot = -1);
-    bool resume_parked_session(int slot, const int64_t* tokens, size_t n_tokens);
+    bool resume_parked_session(
+        int slot,
+        const int64_t* tokens,
+        size_t n_tokens,
+        const omni::EmbedOverrideTable* mm_overrides = nullptr);
     bool begin_guest();
     void end_guest();
     bool in_guest_mode() const noexcept { return in_guest_mode_; }
@@ -1537,6 +1576,11 @@ public:
         int start_pos = 0,
         const std::function<bool()>& cancel_check = nullptr,
         bool cancel_at_chunk_boundary_only = false);
+
+    // Wave-80: Multimodal prefill with vision/audio embedding overrides and media-aware prefix hashing.
+    void eval_prefill_omni(
+        const omni::OmniPrefillRequest& req,
+        const std::function<bool()>& cancel_check = nullptr);
 
     // Exact reused token count from the most recent eval_prefill() call (Sprint C PrefixXray).
     int last_prefill_reused() const noexcept { return last_prefill_reused_; }
@@ -2066,15 +2110,16 @@ private:
         uint32_t mb_lora_mask = 0; // per-microbatch active bitmask in superbatch mode
         uint64_t v4_class_hi = 0;  // W56B: V4 adapter/mode isolation
         uint64_t v4_class_lo = 0;
+        bool pageable_8m_active = false; // Wave-80 P2-D: isolate hot vs spilled GDP prefill graphs
         uint64_t last_use = 0;
     };
-    static constexpr int PREFILL_CHUNK_GRAPH_CACHE_SLOTS = 32;
+    static constexpr int PREFILL_CHUNK_GRAPH_CACHE_SLOTS = 48;
 
     // Wave-55B: equality is structural. No truncated hashes or packed shape fields.
     struct SbFfnGraphKey {
         int block, wide, chunk, lora_idx, lora_variant, cublas_mode;
         bool decensor, dec_valid, think, fp24, hoist, half, full;
-        bool k3, direct_i8, w1_i8, w2_i8, atomic_y, shexp_par, hot_tier;
+        bool k3, direct_i8, w1_i8, w2_i8, w2_i8_215_unified, atomic_y, shexp_par, hot_tier;
         bool moe_atomic_y, mr_i8, compact;
         uint64_t dec_hi, dec_lo;
         std::array<const void*, 10> bindings;
@@ -2110,7 +2155,18 @@ private:
         const std::string& n1, size_t e1,
         const std::string& n2, size_t e2);
 
-    void lookup_embeddings_to_device(const int64_t* tokens, int M, float* d_dst_dim);
+    void lookup_embeddings_to_device(
+        const int64_t* tokens, int M, float* d_dst_dim, int64_t slice_logical_pos = -1);
+    void scatter_mm_overrides_for_slice(float* d_dst, int64_t slice_logical_pos, int cm);
+    void init_opticpak_if_enabled();
+    void eval_prefill_impl(
+        const int64_t* tokens,
+        int n_tokens,
+        int start_pos,
+        const omni::EmbedOverrideTable* mm_overrides,
+        bool force_v4_k1_on_mm_prefill,
+        const std::function<bool()>& cancel_check,
+        bool cancel_at_chunk_boundary_only);
     void stage_prefill_token_ids(const int64_t* tokens, int count);
     void wait_clear_kv_prefetch();
     // Drops the cross-layer KV prefetch bookkeeping. The caller has already ordered stream_ after the copy.
@@ -2535,7 +2591,7 @@ private:
     }
     // Queues the extraction and its D2H copy on stream_; the caller synchronizes.
     void queue_topk_logprobs(const float* d_logits, int M, int top_logprobs, const int32_t* d_target_ids);
-    void destroy_m1_graphs();
+    void destroy_m1_graphs(bool keep_prefill_gdp_graphs = false);
     void destroy_m1_dsa_graphs();
     void destroy_mtp_graphs();
     void destroy_verify_graphs();
@@ -2617,7 +2673,10 @@ private:
     void decode_prof_end(int m_bin);
     void decode_prof_print_summary() const;
     void resolve_prefix_hashes_locked(
-        const int64_t* tokens, int max_blocks, std::vector<Hash128>& out_hashes) const;
+        const int64_t* tokens,
+        int max_blocks,
+        std::vector<Hash128>& out_hashes,
+        const std::vector<Hash128>* omni_digests = nullptr) const;
 
     void run_mixer(
         const BlockWeights& bw, int M, int past_len, bool save_spec_hist,
@@ -2704,6 +2763,8 @@ private:
     void save_prefix_boundaries(
         int old_pos, int new_pos, int ring_base_slot = -1, CkptKind kind = CkptKind::Prompt,
         bool capture_state = true);
+    bool save_prefix_boundaries_deferred_async(int old_pos, int new_pos);
+    void join_deferred_ladder() noexcept;
     void save_prefix_state_at_slot(
         const Hash128& h, int prefix_len, int ring_slot, CkptKind kind = CkptKind::Prompt);
     void touch_chain_root_last_locked(const std::vector<Hash128>& hashes, int n_blocks);
@@ -2724,7 +2785,10 @@ private:
         size_t mtp_base_off,
         size_t mtp_idx_rb);
     void free_parked_session_slots() noexcept;
-    int restore_longest_prefix(const int64_t* tokens, int max_restore_tokens);
+    int restore_longest_prefix(
+        const int64_t* tokens,
+        int max_restore_tokens,
+        const std::vector<Hash128>* omni_digests = nullptr);
     struct EvictedKvVictim {
         Hash128 hash{};
         std::shared_ptr<std::vector<uint8_t>> data;
@@ -2869,6 +2933,9 @@ private:
     cudaStream_t kv_stage_stream_ = nullptr;
     cudaEvent_t ev_kv_stage_start_ = nullptr;
     cudaEvent_t ev_kv_stage_done_ = nullptr;
+    // Wave-80 P2-B: dedicated events for async p1c_vram_single idx_k slab prefetch on kv_stage_stream_.
+    cudaEvent_t ev_idx_slab_start_ = nullptr;
+    cudaEvent_t ev_idx_slab_done_ = nullptr;
     bool moe_shexp_parallel_dag_ = false;
     cudaStream_t shexp_stream_ = nullptr;
     std::vector<cudaEvent_t> ev_shexp_fork_;
@@ -3106,11 +3173,31 @@ private:
     bool idx_native_writes_pending_ = false;    // GPU stored idx rows CPU has not waited for yet
     // Wave-75 P1-C: outside-arena VRAM idx slab (default 72 MiB = 1M single-shot, 0 evicted experts).
     // Wave-78 Track 3B D2: opt-in NEFON_DSA_SID64_DECODE=1 carves GpuSid64 + AnchorDelta-Sub15 inside d_vram_idx_slab_.
+    // Wave-80 P2-B: residency tag + async kv_stage_stream_ prefetch + optional post-spill hot-tier alias.
     uint8_t* d_vram_idx_slab_ = nullptr;
     size_t vram_idx_slab_bytes_ = 0;
     size_t vram_idx_slab_prefill_bytes_ = 0;
     int vram_idx_slab_single_rows_ = 0;         // total rows fitting in one full prefill slab shot
     int vram_idx_slab_mib_ = 0;
+    bool p1c_vram_single_cache_enabled_ = true;       // NEFON_P1C_VRAM_SINGLE_CACHE (default 1)
+    bool p1c_idx_slab_async_prefetch_enabled_ = true; // NEFON_P1C_IDX_ASYNC_PREFETCH (default 1)
+    bool p1c_idx_slab_hot_alias_enabled_ = false;     // NEFON_IDX_VRAM_SLAB_HOT_ALIAS (default 0)
+    bool dsa_auto_unique_stage_ = true;               // NEFON_DSA_AUTO_UNIQUE_STAGE (default 1)
+    bool w51_ladder_async_ = true;                    // NEFON_PREFIX_LADDER_ASYNC (default 1)
+    int p1c_slab_owner_idx_o_ = -1;
+    int p1c_slab_owner_rows_ = 0;
+    uint64_t p1c_slab_owner_row_offset_ = 0;
+    uint64_t p1c_slab_gen_ = 0;
+    bool p1c_slab_prefetch_inflight_ = false;
+    int p1c_slab_prefetch_idx_o_ = -1;
+    int p1c_slab_prefetch_rows_ = 0;
+    uint64_t p1c_slab_prefetch_row_offset_ = 0;
+    std::thread deferred_ladder_thread_;
+    std::atomic<bool> deferred_ladder_active_{false};
+    int deferred_ladder_end_pos_ = 0;
+    void invalidate_p1c_vram_slab_tag(bool wait_inflight = true) noexcept;
+    bool resolve_p1c_vram_slab_target(
+        uint8_t*& out_ptr, size_t& out_bytes, int& out_single_rows, bool& out_is_hot_alias) const noexcept;
     bool dsa_sid64_decode_ = false;             // NEFON_DSA_SID64_DECODE (default 0 opt-in)
     bool sid64_active_ = false;
     bool sid64_rollback_pending_ = false;
@@ -3624,6 +3711,9 @@ private:
     bool gdp_wy_wmma_c16_ = false;
     bool gdp_wy_fp16_bt16_ = false;
     bool gdp_wy_wmma_bt32_ = false;
+    bool gdp_wy_bt32_fused_bf16_ = false;
+    bool gdp_qkv_bf16_compact_ = false;
+    size_t gdp_qkv_buf_bytes_ = 0;
     bool dsa_idx_bf16_fused_ = true;
     bool dsa_kv_cross_prefetch_ = true;
     bool kv_prefetch_active_ = false;
@@ -4117,6 +4207,7 @@ private:
     size_t v4_m2_topk_slab_bytes_ = 0;
     size_t v4_m2_eu_kv_bytes_ = 0;
     size_t v4_m2_eu_topk_bytes_ = 0;
+    int v4_m2_raw_topk_cap_m_ = 0; // Wave-80 P2-A: lifted up to 256 rows for prefill tail reuse
     v4_nested::M2FfnMode v4_m2_ffn_mode_ = v4_nested::M2FfnMode::Full;
     v4_nested::M2FfnMode v4_prefill_m2_ffn_mode_ = v4_nested::M2FfnMode::Full;
     float v4_halt_tau_ = 0.0f;
@@ -4484,6 +4575,24 @@ private:
 
     bool shexp_hoist_half_ = false;
     bool longctx_8m_query_topk_batch_ = false;
+
+    // ---- Wave-79/80: On-Demand OpticPak 756x756 Vision Runtime & Media-Aware Prefix Identity ----
+    struct CommittedMediaSpan {
+        int32_t seq_start = 0;
+        int32_t seq_len = 0;
+        Hash128 content_hash{};
+        Hash128 projector_hash{};
+        bool operator==(const CommittedMediaSpan& o) const noexcept {
+            return seq_start == o.seq_start && seq_len == o.seq_len &&
+                   content_hash == o.content_hash && projector_hash == o.projector_hash;
+        }
+    };
+    opticpak::OpticPakRuntime opticpak_;
+    bool opticpak_borrow_arena_ = true;
+    const omni::EmbedOverrideTable* active_mm_overrides_ = nullptr;
+    std::vector<Hash128> history_omni_digests_;
+    std::vector<CommittedMediaSpan> history_media_spans_;
+    std::vector<Hash128> last_prefix_omni_digests_;
 };
 
 // Test entry point forwarding directly to the engine's internal two-stage argmax launcher.

@@ -498,7 +498,35 @@ inline void convert_anthropic_to_openai(
                 out_messages.push_back(std::move(omsg));
                 if (asst_break) mark_last();
             } else {
-                // User message: may contain tool_result blocks, visual blocks, and/or text blocks
+                // User message: may contain tool_result blocks, visual blocks, and/or text blocks.
+                // Wave-80 GAP-01: Convert Anthropic `type:"image"` (`source.type=="base64"` or `"url"`)
+                // to OpenAI `type:"image_url"` in BOTH top-level user arrays AND nested tool_result.content!
+                auto convert_anthropic_image_block = [](const nlohmann::json& blk) -> nlohmann::json {
+                    if (blk.is_object() && blk.value("type", "") == "image" &&
+                        blk.contains("source") && blk["source"].is_object()) {
+                        const auto& src = blk["source"];
+                        const std::string stype = src.value("type", "");
+                        if (stype == "base64" && src.contains("data") && src["data"].is_string()) {
+                            std::string mtype = src.value("media_type", "image/png");
+                            if (mtype.empty()) mtype = "image/png";
+                            nlohmann::json out = {
+                                {"type", "image_url"},
+                                {"image_url", {{"url", "data:" + mtype + ";base64," + src["data"].get<std::string>()}}}
+                            };
+                            if (blk.contains("cache_control")) out["cache_control"] = blk["cache_control"];
+                            return out;
+                        }
+                        if (stype == "url" && src.contains("url") && src["url"].is_string()) {
+                            nlohmann::json out = {
+                                {"type", "image_url"},
+                                {"image_url", {{"url", src["url"].get<std::string>()}}}
+                            };
+                            if (blk.contains("cache_control")) out["cache_control"] = blk["cache_control"];
+                            return out;
+                        }
+                    }
+                    return blk;
+                };
                 std::string user_text;
                 nlohmann::json user_parts = nlohmann::json::array();
                 bool has_visual_block = false;
@@ -510,15 +538,27 @@ inline void convert_anthropic_to_openai(
                     if (btype != "tool_result" && block_wants_cache(blk)) user_break = true;
                     if (btype == "tool_result") {
                         std::string tr_text;
+                        nlohmann::json tr_parts = nlohmann::json::array();
+                        bool tr_has_visual = false;
+                        bool tr_sub_break = false;
                         if (blk.contains("content")) {
                             const auto& trc = blk["content"];
                             if (trc.is_string()) {
                                 tr_text = trc.get<std::string>();
                             } else if (trc.is_array()) {
                                 for (const auto& sb : trc) {
-                                    if (sb.is_object() && sb.value("type", "") == "text" && sb.contains("text") && sb["text"].is_string()) {
+                                    if (!sb.is_object()) continue;
+                                    if (block_wants_cache(sb)) tr_sub_break = true;
+                                    const std::string st = sb.value("type", "");
+                                    if (st == "text" && sb.contains("text") && sb["text"].is_string()) {
+                                        const std::string t = sb["text"].get<std::string>();
                                         if (!tr_text.empty()) tr_text += "\n";
-                                        tr_text += sb["text"].get<std::string>();
+                                        tr_text += t;
+                                        tr_parts.push_back({{"type", "text"}, {"text", t}});
+                                    } else if (st == "image" || st == "image_url" ||
+                                               st == "video" || st == "video_url") {
+                                        tr_has_visual = true;
+                                        tr_parts.push_back(convert_anthropic_image_block(sb));
                                     }
                                 }
                             } else if (!trc.is_null()) {
@@ -526,15 +566,29 @@ inline void convert_anthropic_to_openai(
                             }
                         }
                         const bool is_err = blk.contains("is_error") && blk["is_error"].is_boolean() && blk["is_error"].get<bool>();
-                        if (is_err) {
-                            tr_text = tr_text.empty() ? "[tool error]" : ("[tool error] " + tr_text);
+                        if (tr_has_visual) {
+                            if (is_err) {
+                                nlohmann::json err_parts = nlohmann::json::array();
+                                err_parts.push_back({{"type", "text"}, {"text", "[tool error]"}});
+                                for (auto& p : tr_parts) err_parts.push_back(std::move(p));
+                                tr_parts = std::move(err_parts);
+                            }
+                            out_messages.push_back({
+                                {"role", "tool"},
+                                {"tool_call_id", blk.value("tool_use_id", "")},
+                                {"content", std::move(tr_parts)}
+                            });
+                        } else {
+                            if (is_err) {
+                                tr_text = tr_text.empty() ? "[tool error]" : ("[tool error] " + tr_text);
+                            }
+                            out_messages.push_back({
+                                {"role", "tool"},
+                                {"tool_call_id", blk.value("tool_use_id", "")},
+                                {"content", tr_text}
+                            });
                         }
-                        out_messages.push_back({
-                            {"role", "tool"},
-                            {"tool_call_id", blk.value("tool_use_id", "")},
-                            {"content", tr_text}
-                        });
-                        if (block_wants_cache(blk)) mark_last();
+                        if (block_wants_cache(blk) || tr_sub_break) mark_last();
                         emitted_tool = true;
                     } else if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
                         const std::string t = blk["text"].get<std::string>();
@@ -544,7 +598,7 @@ inline void convert_anthropic_to_openai(
                     } else if (btype == "image" || btype == "image_url" ||
                                btype == "video" || btype == "video_url") {
                         has_visual_block = true;
-                        user_parts.push_back(blk);
+                        user_parts.push_back(convert_anthropic_image_block(blk));
                     }
                 }
                 if (has_visual_block) {

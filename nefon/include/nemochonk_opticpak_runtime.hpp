@@ -52,7 +52,9 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2421,10 +2423,37 @@ inline bool sniff_image_header(const uint8_t* data, size_t size, ImageHeaderInfo
         out.channels = 3u;
         return out.width > 0u && out.height > 0u;
     }
-    if (data[0] == 'P' && data[1] == '6' && std::isspace(data[2])) {
+    if (data[0] == 'P' && data[1] == '6' && std::isspace(static_cast<unsigned char>(data[2]))) {
         out.format = ImageFormat::Ppm;
         out.channels = 3u;
-        return true;
+        size_t pos = 2u;
+        auto next_u32 = [&](uint32_t& val) noexcept -> bool {
+            while (pos < size) {
+                while (pos < size && std::isspace(static_cast<unsigned char>(data[pos]))) ++pos;
+                if (pos < size && data[pos] == '#') {
+                    while (pos < size && data[pos] != '\n') ++pos;
+                    continue;
+                }
+                break;
+            }
+            if (pos >= size || !std::isdigit(static_cast<unsigned char>(data[pos]))) return false;
+            uint64_t v = 0;
+            while (pos < size && std::isdigit(static_cast<unsigned char>(data[pos]))) {
+                v = v * 10u + static_cast<uint64_t>(data[pos] - '0');
+                if (v > 65536u) return false;
+                ++pos;
+            }
+            val = static_cast<uint32_t>(v);
+            return val > 0u;
+        };
+        uint32_t w = 0, h = 0;
+        if (next_u32(w) && next_u32(h)) {
+            out.width = w;
+            out.height = h;
+            out.bit_depth = 8u;
+            return true;
+        }
+        return false;
     }
     if (size >= 12u && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) {
         out.format = ImageFormat::Webp;
@@ -2468,7 +2497,12 @@ inline bool decode_image_bytes_to_rgb24(
     if (fallback_decoder) {
         return fallback_decoder(data, size, out, err);
     }
-    err = "unsupported image format (built-in decoder handles PNG, baseline JPEG, BMP, PPM)";
+    if ((size >= 12u && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) ||
+        (size >= 6u && (std::memcmp(data, "GIF87a", 6) == 0 || std::memcmp(data, "GIF89a", 6) == 0))) {
+        err = "OpticPak built-in decoder supports PNG, JPEG, BMP, and PPM; convert WebP/GIF to PNG or JPEG";
+        return false;
+    }
+    err = "unsupported image format (OpticPak built-in decoder supports PNG, JPEG, BMP, and PPM)";
     return false;
 }
 
@@ -3289,6 +3323,7 @@ struct OpticPakEncodeStats {
     StreamStagingMode staging_mode = StreamStagingMode::FullLayerPingPong;
     bool used_borrowed_vram = false;
     bool used_cached_pinned_bounce = false;
+    bool used_encode_cache = false;
     bool reentry_applied = false;
     uint64_t transient_vram_bytes = 0;
     uint64_t permanent_vram_bytes = 0;  // always 0
@@ -3339,9 +3374,12 @@ bool opticpak_gpu_encode_patches(
 // High-level standalone runtime controller (0 B permanent VRAM).
 class OpticPakRuntime {
 public:
+    static constexpr size_t kEncodedImageLruCapacity = 32u;
+
     OpticPakRuntime() = default;
 
     LoadResult init(const OpticPakRuntimeConfig& cfg) {
+        clear_encoded_image_cache();
         bounce_cache_.release();
         cfg_ = cfg;
         if (cfg_.max_image_size < kVitMergeUnit || cfg_.max_image_size > kOpticPakHardMaxSide) {
@@ -3352,12 +3390,92 @@ public:
     }
 
     void shutdown() noexcept {
+        clear_encoded_image_cache();
         bounce_cache_.release();
         weights_.close();
     }
 
     void release_pinned_bounce_cache() noexcept { bounce_cache_.release(); }
     const OpticPakPinnedBounceCache& pinned_bounce_cache() const noexcept { return bounce_cache_; }
+
+    void clear_encoded_image_cache() const noexcept {
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        encode_cache_lru_.clear();
+        encode_cache_hits_ = 0;
+        encode_cache_misses_ = 0;
+    }
+
+    size_t encoded_image_cache_size() const noexcept {
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        return encode_cache_lru_.size();
+    }
+
+    uint64_t encoded_image_cache_hits() const noexcept {
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        return encode_cache_hits_;
+    }
+
+    uint64_t encoded_image_cache_misses() const noexcept {
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        return encode_cache_misses_;
+    }
+
+    uint32_t effective_max_image_size(uint32_t override_max_image_size = 0u) const noexcept {
+        return (override_max_image_size >= kVitMergeUnit)
+                   ? std::min(override_max_image_size, kOpticPakHardMaxSide)
+                   : cfg_.max_image_size;
+    }
+
+    // Wave-80 GAP-05: Pure-CPU (< 0.3 ms, 0 B VRAM) lookup in the 32-entry DDR5 LRU cache
+    // keyed by (sha256_128(raw_bytes), projector_hash(), eff_max_side).
+    bool lookup_cached_image_bytes(
+        const uint8_t* bytes,
+        size_t size,
+        OpticPakEncodedImage& out,
+        uint32_t override_max_image_size = 0u) const {
+        if (!bytes || size == 0u || size > kMaxEncodedImageBytes) return false;
+        const EncodedCacheKey key = make_encode_cache_key(bytes, size, override_max_image_size);
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        for (auto it = encode_cache_lru_.begin(); it != encode_cache_lru_.end(); ++it) {
+            if (it->key == key) {
+                encode_cache_lru_.splice(encode_cache_lru_.begin(), encode_cache_lru_, it);
+                ++encode_cache_hits_;
+                out = *it->value;
+                out.stats.used_encode_cache = true;
+                out.stats.used_borrowed_vram = false;
+                out.stats.used_cached_pinned_bounce = false;
+                out.stats.transient_vram_bytes = 0ULL;
+                out.stats.permanent_vram_bytes = 0ULL;
+                out.stats.decode_preprocess_ms = 0.0;
+                out.stats.gpu_encode_ms = 0.0;
+                out.stats.total_ms = 0.0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert_cached_image_bytes(
+        const uint8_t* bytes,
+        size_t size,
+        const OpticPakEncodedImage& img,
+        uint32_t override_max_image_size = 0u) const {
+        if (!bytes || size == 0u || size > kMaxEncodedImageBytes) return;
+        const EncodedCacheKey key = make_encode_cache_key(bytes, size, override_max_image_size);
+        auto shared = std::make_shared<const OpticPakEncodedImage>(img);
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        for (auto it = encode_cache_lru_.begin(); it != encode_cache_lru_.end(); ++it) {
+            if (it->key == key) {
+                it->value = std::move(shared);
+                encode_cache_lru_.splice(encode_cache_lru_.begin(), encode_cache_lru_, it);
+                return;
+            }
+        }
+        encode_cache_lru_.push_front(EncodedCacheEntry{key, std::move(shared)});
+        while (encode_cache_lru_.size() > kEncodedImageLruCapacity) {
+            encode_cache_lru_.pop_back();
+        }
+    }
 
     bool is_ready() const noexcept { return weights_.is_open(); }
     bool has_reentry() const noexcept { return weights_.reentry().is_active(); }
@@ -3434,6 +3552,13 @@ public:
             err = "OpticPakRuntime is not initialized";
             return false;
         }
+        if (lookup_cached_image_bytes(bytes, size, out, override_max_image_size)) {
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+            ++encode_cache_misses_;
+        }
         PreprocessedPatches prep;
         uint32_t sw = 0, sh = 0;
         if (!decode_and_preprocess_bytes(bytes, size, prep, sw, sh, err, override_max_image_size)) {
@@ -3459,6 +3584,8 @@ public:
         out.content_hash = prep.content_hash;
         out.projector_hash = projector_hash();
         out.stats.permanent_vram_bytes = 0ULL;
+        out.stats.used_encode_cache = false;
+        insert_cached_image_bytes(bytes, size, out, override_max_image_size);
         return true;
     }
 
@@ -3478,10 +3605,38 @@ public:
     }
 
 private:
+    struct EncodedCacheKey {
+        Fingerprint128 raw_hash{};
+        Fingerprint128 proj_hash{};
+        uint32_t max_side = 0u;
+        bool operator==(const EncodedCacheKey& o) const noexcept {
+            return raw_hash == o.raw_hash && proj_hash == o.proj_hash && max_side == o.max_side;
+        }
+    };
+    struct EncodedCacheEntry {
+        EncodedCacheKey key{};
+        std::shared_ptr<const OpticPakEncodedImage> value;
+    };
+
+    EncodedCacheKey make_encode_cache_key(
+        const uint8_t* bytes,
+        size_t size,
+        uint32_t override_max_image_size) const noexcept {
+        EncodedCacheKey k;
+        k.raw_hash = detail::sha256_fingerprint_128(bytes, size);
+        k.proj_hash = projector_hash();
+        k.max_side = effective_max_image_size(override_max_image_size);
+        return k;
+    }
+
     OpticPakRuntimeConfig cfg_;
     OpticPakHostWeightStore weights_;
     ExternalImageDecoderFn external_decoder_;
     mutable OpticPakPinnedBounceCache bounce_cache_;
+    mutable std::mutex encode_cache_mtx_;
+    mutable std::list<EncodedCacheEntry> encode_cache_lru_;
+    mutable uint64_t encode_cache_hits_ = 0;
+    mutable uint64_t encode_cache_misses_ = 0;
 };
 
 }  // namespace opticpak

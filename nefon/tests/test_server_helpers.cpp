@@ -811,7 +811,7 @@ void test_multimodal_cli_and_anthropic_blocks() {
     }
     // --- Anthropic: image/video blocks must survive conversion --------------
     {
-        const json img = {{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", "image/png"}, {"data", "iVBOR"}}}};
+        const json img_oai = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,iVBOR"}}}};
         const json vid = {{"type", "video"}, {"source", {{"type", "base64"}, {"media_type", "video/mp4"}, {"data", "AAAA"}}}};
         const json req = json::parse(R"({"messages":[{"role":"user","content":[
             {"type":"text","text":"first"},
@@ -823,11 +823,25 @@ void test_multimodal_cli_and_anthropic_blocks() {
         bool ok = o_msgs.size() == 1 && o_msgs[0]["content"].is_array() && o_msgs[0]["content"].size() == 4;
         if (ok) {
             const auto& c = o_msgs[0]["content"];
-            ok = c[0] == json({{"type", "text"}, {"text", "first"}}) && c[1] == img &&
+            ok = c[0] == json({{"type", "text"}, {"text", "first"}}) && c[1] == img_oai &&
                  c[2] == json({{"type", "text"}, {"text", "second"}}) && c[3] == vid;
         }
-        check(ok, "Anthropic text/image/text/video blocks are preserved in order");
+        check(ok, "Anthropic text/image/text/video blocks are preserved in order (base64 image -> image_url)");
         check(ok && count_visual_blocks(o_msgs) == 2, "count_visual_blocks sees the 2 visual blocks");
+    }
+    // --- Anthropic: tool_result base64 image blocks survive conversion ------
+    {
+        const json req = json::parse(R"({"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_1","content":[
+                {"type":"text","text":"screenshot"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBOR"}}]}]}]})");
+        json o_msgs, o_tools;
+        convert_anthropic_to_openai(req, o_msgs, o_tools);
+        const bool ok = o_msgs.size() == 1 && o_msgs[0]["role"] == "tool" &&
+                        o_msgs[0]["content"].is_array() && o_msgs[0]["content"].size() == 2 &&
+                        o_msgs[0]["content"][0] == json({{"type", "text"}, {"text", "screenshot"}}) &&
+                        o_msgs[0]["content"][1] == json({{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,iVBOR"}}}});
+        check(ok, "Anthropic tool_result base64 image converts to OpenAI role=tool image_url");
     }
     // --- Anthropic: text-only user message is unchanged (string content) ----
     {

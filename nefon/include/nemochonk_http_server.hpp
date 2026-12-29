@@ -15,6 +15,7 @@
 #include "nemochonk_clm_sidecar.hpp"
 #include "nemochonk_deltaseam_service.hpp"
 #include "nemochonk_engine.hpp"
+#include "nemochonk_omni_shm.hpp"
 #include "nemochonk_multiplicity_kv.hpp"   // Wave-77B: MultiplicityShadowConfig for the opt-in shadow telemetry
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
@@ -6003,6 +6004,8 @@ struct NemoChonkGenParams {
     // byte-identical; the Hash128 is the request's media identity (omni::omni_request_media_identity).
     bool has_media = false;
     Hash128 media_identity{};
+    // Wave-80: Optional validated multimodal override table (null for pure text -> zero overhead).
+    std::shared_ptr<const omni::EmbedOverrideTable> mm_overrides;
     ResponseFormatSpec response_format;
     float nowait_bias = 0.0f;
     float think_close_ramp = 0.0f;
@@ -7204,13 +7207,21 @@ inline void run_warm_prefill_once(
     bool boundary_cancel_only,
     const std::function<bool()>& cancel_check,
     EvalPrefillFn&& eval_prefill_fn,
-    NemoChonkWarmResult& wres)
+    NemoChonkWarmResult& wres,
+    const omni::EmbedOverrideTable* mm_overrides = nullptr)
 {
+    auto pin_boundaries = [&](const int64_t* ids, size_t len, const std::vector<int>& bps) {
+        if constexpr (requires { eng.pin_prefix_boundaries(ids, len, bps, mm_overrides); }) {
+            (void)eng.pin_prefix_boundaries(ids, len, bps, mm_overrides);
+        } else {
+            (void)eng.pin_prefix_boundaries(ids, len, bps);
+        }
+    };
     const int suf_len = static_cast<int>(prompt_ids.size() - prefill_plan.eval_start);
     if (suf_len <= 0) {
         eng.capture_prefix_snapshot();
         if (!cache_breakpoints.empty()) {
-            (void)eng.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
+            pin_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
         }
         wres.committed_tokens = prompt_ids.size();
         return;
@@ -7229,7 +7240,7 @@ inline void run_warm_prefill_once(
         wres.committed_tokens = prompt_ids.size();
         eng.capture_prefix_snapshot();
         if (!cache_breakpoints.empty()) {
-            (void)eng.pin_prefix_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
+            pin_boundaries(prompt_ids.data(), prompt_ids.size(), cache_breakpoints);
         }
     } catch (const NemoChonkCancelled&) {
         const size_t reused = static_cast<size_t>(std::max(0, eng.last_prefill_reused()));
@@ -7247,7 +7258,7 @@ inline void run_warm_prefill_once(
                         }
                     }
                     if (!done_bps.empty()) {
-                        (void)eng.pin_prefix_boundaries(prompt_ids.data(), committed, done_bps);
+                        pin_boundaries(prompt_ids.data(), committed, done_bps);
                     }
                 }
             }
@@ -7515,6 +7526,7 @@ inline bool batch_coalesce_request_eligible(const NemoChonkGenParams& params,
                                             bool clm_residual_active,
                                             bool batch_logprobs_supported = false) {
     if (prompt_tokens == 0 || is_stream || has_on_token) return false;
+    if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return false;
     if (has_tools || forced_generation) return false;
     if (params.response_format.active() || params.persistent_mode ||
         params.persistent_verify_passes > 0) return false;
@@ -8312,7 +8324,9 @@ private:
         int max_tokens,
         const std::string& eff_norm,
         const RuntimeConfig* rc = nullptr,
-        std::optional<EffortSwitchMode> mode_override = std::nullopt);
+        std::optional<EffortSwitchMode> mode_override = std::nullopt,
+        const std::string* vision_sentinel_prefix = nullptr,
+        const std::vector<opticpak::OpticPakEncodedImage>* vision_enc_imgs = nullptr);
     std::shared_ptr<const GrammarVocabIndex> ensure_grammar_vocab();
     const std::vector<int32_t>& ensure_nowait_tokens();
     void log_mult_kv_shadow(uint64_t rid, const int64_t* ids, size_t n, size_t prefix_hit);
@@ -8351,7 +8365,8 @@ private:
         const std::vector<int>& cache_breakpoints,
         const std::function<bool()>& cancel_check = nullptr,
         const std::string& lora_adapter = {},
-        int lora_phase_override = -1);
+        int lora_phase_override = -1,
+        const std::shared_ptr<const omni::EmbedOverrideTable>& mm_overrides = nullptr);
 
     NemoChonkGenResult run_generation_impl(
         uint64_t rid,
