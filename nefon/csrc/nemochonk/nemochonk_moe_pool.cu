@@ -119,6 +119,54 @@ bool launch_exl3_moe_w2_iu8_bm128(
     bool a1_prequantized_per_kb,
     cudaStream_t stream);
 
+bool launch_exl3_moe_w2_iu8_bm256_mode(
+    half* a1_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w2_trellis,
+    size_t off_w2_svh,
+    size_t off_w2_bits,
+    int w2_mode,
+    float* partials,
+    int FF, int L, int E,
+    int grid_u,
+    int out_mode,
+    const float* topk_w,
+    int K,
+    bool a1_prequantized_per_kb,
+    cudaStream_t stream);
+
+bool launch_exl3_moe_w2_iu8_bm128_mode(
+    half* a1_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w2_trellis,
+    size_t off_w2_svh,
+    size_t off_w2_bits,
+    int w2_mode,
+    float* partials,
+    int FF, int L, int E,
+    int grid_u,
+    int out_mode,
+    const float* topk_w,
+    int K,
+    bool a1_prequantized_per_kb,
+    cudaStream_t stream);
+
 namespace nemochonk {
 
 namespace {
@@ -4200,6 +4248,11 @@ static bool nc_exl3_env_moe_compact_worklist() noexcept {
 
 static bool nc_exl3_env_moe_pf_w2_iu8_all() noexcept {
     static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W2_IU8_ALL", false);
+    return v;
+}
+
+static bool nc_exl3_env_moe_pf_w2_iu8_215() noexcept {
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W2_IU8_215", false);
     return v;
 }
 
@@ -11692,9 +11745,14 @@ static inline void nc_exl3_wmma_prefill_body(
                     const bool w2_iu8_ptrs_ok = (d_a1_rot_grp != nullptr) && (b2_pre.num_uniq != nullptr) &&
                                                 (b2_pre.uniq_e != nullptr) && (b2_pre.uniq_cnt != nullptr) &&
                                                 (b2_pre.uniq_base != nullptr) && (b2_pre.uniq_pairs != nullptr) &&
-                                                (d_experts != nullptr) && (d_w2_dst != nullptr);
+                                                (d_experts != nullptr) && (d_w2_dst != nullptr) &&
+                                                (EXL3_PF_TILE_M_128 > 0);
+                    const bool w2_iu8_mode_ok = (w2_mode == 15) ||
+                                                (nc_exl3_env_moe_pf_w2_iu8_215() &&
+                                                 (w2_mode == 215 || w2_mode == 2) &&
+                                                 (offsetof(Exl3MoeExpertDev, w2_bits) != 0));
                     const bool use_w2_iu8 = !use_nblock_outer && nc_exl3_env_moe_pf_w2_iu8() && use_bm256 && BF &&
-                                            (w2_mode == 15) && (k_grid2 == 1) && (FF == 4096) && (L == 768) &&
+                                            w2_iu8_mode_ok && (k_grid2 == 1) && (FF == 4096) && (L == 768) &&
                                             w2_iu8_ptrs_ok &&
                                             hf::exl3_moe_w2_iu8_bm256_eligible(
                                                 FF, L, E, bm256_tiles_grid, w2_out, w_slice != nullptr, K);
@@ -11795,7 +11853,8 @@ static inline void nc_exl3_wmma_prefill_body(
                     sp_w2 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
                         if (use_w2_iu8) {
                             const auto b2 = bucket(2);
-                            if (hf::launch_exl3_moe_w2_iu8_bm256(
+                            const bool b2_w2_ok = (w2_mode == 15)
+                                ? hf::launch_exl3_moe_w2_iu8_bm256(
                                     d_a1_rot_grp, b2.num_uniq, b2.uniq_idx, b2.uniq_e, b2.uniq_cnt,
                                     b2.uniq_base, b2.uniq_pairs, EXL3_PF_TILE_M_128,
                                     reinterpret_cast<const uint8_t*>(d_experts),
@@ -11803,12 +11862,24 @@ static inline void nc_exl3_wmma_prefill_body(
                                     offsetof(Exl3MoeExpertDev, w2_trellis),
                                     offsetof(Exl3MoeExpertDev, w2_svh),
                                     d_w2_dst, FF, L, E, bm256_tiles_grid, w2_out, w_slice, K,
-                                    /*a1_prequantized_per_kb=*/true, compute_stream)) {
+                                    /*a1_prequantized_per_kb=*/true, compute_stream)
+                                : hf::launch_exl3_moe_w2_iu8_bm256_mode(
+                                    d_a1_rot_grp, b2.num_uniq, b2.uniq_idx, b2.uniq_e, b2.uniq_cnt,
+                                    b2.uniq_base, b2.uniq_pairs, EXL3_PF_TILE_M_128,
+                                    reinterpret_cast<const uint8_t*>(d_experts),
+                                    sizeof(Exl3MoeExpertDev),
+                                    offsetof(Exl3MoeExpertDev, w2_trellis),
+                                    offsetof(Exl3MoeExpertDev, w2_svh),
+                                    offsetof(Exl3MoeExpertDev, w2_bits),
+                                    w2_mode,
+                                    d_w2_dst, FF, L, E, bm256_tiles_grid, w2_out, w_slice, K,
+                                    /*a1_prequantized_per_kb=*/true, compute_stream);
+                            if (b2_w2_ok) {
                                 // Reached only if every host-side mirror above agreed; a false
                                 // return here would mean W1 wrote INT8 that nothing reads as INT8.
                                 auto run_nonhot_w2 = [&](const auto& bk, int g_u, auto bm_tag) {
-                                    if (nc_exl3_env_moe_pf_w2_iu8_all() &&
-                                        hf::launch_exl3_moe_w2_iu8_bm128(
+                                    const bool nh_ok = nc_exl3_env_moe_pf_w2_iu8_all() && ((w2_mode == 15)
+                                        ? hf::launch_exl3_moe_w2_iu8_bm128(
                                             d_a1_rot_grp, bk.num_uniq, bk.uniq_idx, bk.uniq_e,
                                             bk.uniq_cnt, bk.uniq_base, bk.uniq_pairs, EXL3_PF_TILE_M_128,
                                             reinterpret_cast<const uint8_t*>(d_experts),
@@ -11816,7 +11887,19 @@ static inline void nc_exl3_wmma_prefill_body(
                                             offsetof(Exl3MoeExpertDev, w2_trellis),
                                             offsetof(Exl3MoeExpertDev, w2_svh),
                                             d_w2_dst, FF, L, E, g_u, w2_out, w_slice, K,
-                                            /*a1_prequantized_per_kb=*/false, compute_stream)) {
+                                            /*a1_prequantized_per_kb=*/false, compute_stream)
+                                        : hf::launch_exl3_moe_w2_iu8_bm128_mode(
+                                            d_a1_rot_grp, bk.num_uniq, bk.uniq_idx, bk.uniq_e,
+                                            bk.uniq_cnt, bk.uniq_base, bk.uniq_pairs, EXL3_PF_TILE_M_128,
+                                            reinterpret_cast<const uint8_t*>(d_experts),
+                                            sizeof(Exl3MoeExpertDev),
+                                            offsetof(Exl3MoeExpertDev, w2_trellis),
+                                            offsetof(Exl3MoeExpertDev, w2_svh),
+                                            offsetof(Exl3MoeExpertDev, w2_bits),
+                                            w2_mode,
+                                            d_w2_dst, FF, L, E, g_u, w2_out, w_slice, K,
+                                            /*a1_prequantized_per_kb=*/false, compute_stream));
+                                    if (nh_ok) {
                                         if (subprof_on) sp_w2_i8 = 3;
                                         return;
                                     }

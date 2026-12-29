@@ -289,6 +289,10 @@ public:
             const int wy_cap = (gdp_wy_max_m_ > 0 ? gdp_wy_max_m_ : kGdpWyShadowPrepLdsSafeMaxM) - 1;
             return std::min({verify_k_max_, MAX_SPEC_K, wy_cap, buf_k});
         }
+        if (gdp_deltalog_active_) {
+            const int dl_cap = std::max(1, gdp_deltalog_max_m_) - 1;
+            return std::min({verify_k_max_, MAX_SPEC_K, dl_cap, buf_k});
+        }
         return (gdp_ring_slots_ > 1)
             ? std::min({verify_k_max_, MAX_SPEC_K, gdp_ring_slots_ - 1, buf_k})
             : 0;
@@ -660,7 +664,7 @@ public:
     using VerifyRowMaskFill = std::function<void(uint32_t* masks, int stride_words, int K)>;
     void set_next_verify_row_masks(int stride_words, VerifyRowMaskFill fill);
     bool can_verify_masked(int draft_k) const noexcept {
-        return initialized_ && opt_.enable_spec_verify && gdp_ring_slots_ > 1 && draft_k > 0 &&
+        return initialized_ && opt_.enable_spec_verify && (gdp_ring_slots_ > 1 || gdp_deltalog_active_) && draft_k > 0 &&
                draft_k <= verify_capacity() && cur_pos_ + draft_k + 1 <= max_seq_len_;
     }
 
@@ -725,6 +729,8 @@ public:
     bool moe_shexp_parallel_dag_enabled() const noexcept { return moe_shexp_parallel_dag_; }
     int gdp_cder_mode() const noexcept { return gdp_cder_mode_; }
     bool gdp_wy_shadow_active() const noexcept { return gdp_wy_shadow_active_; }
+    bool gdp_deltalog_active() const noexcept { return gdp_deltalog_active_; }
+    int gdp_deltalog_max_m() const noexcept { return gdp_deltalog_max_m_; }
     int gdp_wy_committed_idx() const noexcept { return gdp_wy_host_committed_idx_; }
     bool page_balsa64_active() const noexcept { return page_balsa64_active_; }
     int page_balsa64_max_pages() const noexcept { return pb64_max_pages_; }
@@ -1210,6 +1216,7 @@ private:
         const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok = -1);
     void sync_gdp_ring_slot_to_device();
     void commit_gdp_wy_shadow_verify(int old_slot, int M, int accept_count);
+    void commit_gdp_deltalog_verify(int M, int n_acc);
     void dispatch_lm_head_m654(const float* x_f32, float* d_logits_out, int M) const;
     bool can_use_m654_fused_argmax(int M) const noexcept;
     void dispatch_lm_head_m654_argmax(
@@ -2211,6 +2218,17 @@ private:
     int gdp_cder_mode_ = 0;
     bool gdp_wy_shadow_active_ = false;
     bool gdp_wy_shadow_batch_only_ = false;
+    bool gdp_deltalog_enabled_ = false;
+    bool gdp_deltalog_active_ = false;
+    int gdp_deltalog_max_m_ = 0;
+    int gdp_deltalog_max_drafts_ = 0;
+    size_t gdp_deltalog_row_elems_ = 0;
+    size_t gdp_deltalog_layer_elems_ = 0;
+    size_t gdp_deltalog_saved_base_bytes_ = 0;
+    float* d_gdp_deltalog_ = nullptr;        // [num_gdp_layers, max_drafts, row_elems] in arena_
+    float* d_v4_gdp_deltalog_m0_ = nullptr;  // [kNumL3Pairs, row_elems] via cudaMalloc + RegionTable
+    size_t v4_gdp_deltalog_m0_bytes_ = 0;
+    size_t v4_gdp_deltalog_saved_bytes_ = 0;
     int gdp_wy_max_m_ = 0;
     int gdp_wy_host_committed_idx_ = 0;
     void* d_gdp_wy_layer_scratch_ = nullptr;

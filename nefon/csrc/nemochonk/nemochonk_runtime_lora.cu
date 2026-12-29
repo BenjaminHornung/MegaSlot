@@ -102,6 +102,43 @@ inline bool lora_prefill_wmma_enabled() noexcept {
 #endif
 }
 
+// Wave-76B: Opt-in Born-Rule L2 amplitude gating for multi-slot Runtime LoRA (default 0).
+// When >= 2 slots are simultaneously active on a row, preserves L2 norm sum(scale_eff_i^2) = max_abs^2
+// via p_i = |s_i| / sum(|s_j|), scale_eff_i = copysign(sqrt(p_i) * max_abs, s_i).
+// Single active slot is 100% unchanged.
+inline bool lora_born_rule_enabled() noexcept {
+    static const bool cached = parse_lora_env_flag("NEFON_LORA_BORN_RULE", false);
+    return cached;
+}
+
+__host__ __device__ __forceinline__ float lora_born_rule_scale_3(
+    int target_s,
+    float s0,
+    float s1,
+    float s2) noexcept
+{
+    const float sc[3] = {s0, s1, s2};
+    const float si = sc[target_s];
+    if (si == 0.0f) return 0.0f;
+    int n_act = 0;
+    float sum_abs = 0.0f;
+    float max_abs = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const float aj = fabsf(sc[j]);
+        if (aj > 0.0f) {
+            ++n_act;
+            sum_abs += aj;
+            if (aj > max_abs) max_abs = aj;
+        }
+    }
+    if (n_act <= 1 || !(sum_abs > 0.0f)) {
+        return si;
+    }
+    const float p = fabsf(si) / sum_abs;
+    return copysignf(sqrtf(p) * max_abs, si);
+}
+
 // Unpack 4 little-endian BF16 values stored in an 8-byte aligned uint2 into float4.
 // Exact bit-shift conversion matching __bfloat162float (preserves signed 0, Inf, NaN).
 __device__ __forceinline__ float4 bf16x4_uint2_to_float4(uint2 u) {
@@ -706,7 +743,7 @@ __global__ void runtime_lora_stage2_mtiled_bt_kernel(
 //     allowing BlockThreads=256 (2 waves/SIMD on 64 active CUs) when in_dim >= 2048.
 //   - Strictly width-32 __shfl_down (ROCm #6384 safe); 1 __syncthreads() total.
 //   - Writes slot-major d_tmp planes: [3, M, tmp_stride_per_slot].
-template <int BlockThreads, int MTile, bool EnableVec4>
+template <int BlockThreads, int MTile, bool EnableVec4, bool BornRule = false>
 __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
     const RuntimeLoRASlotDesc* __restrict__ d_slot1_table,
@@ -739,13 +776,15 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     const __nv_bfloat16* a_row[kNumLoraSlots] = {nullptr, nullptr, nullptr};
     float sc[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
     uint32_t active_mask[kNumLoraSlots] = {0u, 0u, 0u};
+    float born_raw_sc[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
+    uint32_t born_target_mask[kNumLoraSlots] = {0u, 0u, 0u};
     uint32_t union_mask = 0u;
 
     #pragma unroll
     for (int s = 0; s < kNumLoraSlots; ++s) {
         if (tbl[s] != nullptr) {
             const RuntimeLoRASlotDesc desc = tbl[s][slot_idx];
-            if (desc.rank > r0 && desc.scale != 0.0f && desc.a != nullptr && desc.b != nullptr &&
+            if (desc.rank > 0 && desc.scale != 0.0f && desc.a != nullptr && desc.b != nullptr &&
                 (desc.in_dim <= 0 || desc.in_dim == in_dim)) {
                 uint32_t mk = 0u;
                 #pragma unroll
@@ -754,7 +793,13 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
                         mk |= (1u << ml);
                     }
                 }
-                if (mk != 0u) {
+                if constexpr (BornRule) {
+                    if (mk != 0u) {
+                        born_raw_sc[s] = desc.scale;
+                        born_target_mask[s] = mk;
+                    }
+                }
+                if (desc.rank > r0 && mk != 0u) {
                     a_row[s] = desc.a + static_cast<size_t>(r0) * in_dim_sz;
                     sc[s] = desc.scale;
                     active_mask[s] = mk;
@@ -883,8 +928,15 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
                     for (int w = 0; w < kNumWarps; ++w) {
                         sum += sh_red[s][ml][w];
                     }
+                    float sv = sc[s];
+                    if constexpr (BornRule) {
+                        const float b0 = ((born_target_mask[0] & (1u << ml)) != 0u) ? born_raw_sc[0] : 0.0f;
+                        const float b1 = ((born_target_mask[1] & (1u << ml)) != 0u) ? born_raw_sc[1] : 0.0f;
+                        const float b2 = ((born_target_mask[2] & (1u << ml)) != 0u) ? born_raw_sc[2] : 0.0f;
+                        sv = lora_born_rule_scale_3(s, b0, b1, b2);
+                    }
                     t_s[static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(r0)] =
-                        sc[s] * sum;
+                        sv * sum;
                 }
             }
         }
@@ -1253,7 +1305,7 @@ __device__ __forceinline__ uint32_t lora_load_a_row_bf16x16_u4(
     return 1u;
 }
 
-template <bool SingleSlot>
+template <bool SingleSlot, bool BornRule = false>
 __global__ __launch_bounds__(kLoraWmmaS1Threads, 6)
 void runtime_lora_wmma_stage1_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
@@ -1298,8 +1350,10 @@ void runtime_lora_wmma_stage1_kernel(
 
     const __nv_bfloat16* a_row[kSlots];
     float sc[kSlots];
+    float born_raw_sc[kSlots];
     int rank_s[kSlots];
     uint32_t active_mask[kSlots];
+    uint32_t born_target_mask[kSlots];
     bool a_u4_ok[kSlots];
     uint32_t union_mask = 0u;
 
@@ -1307,12 +1361,14 @@ void runtime_lora_wmma_stage1_kernel(
     for (int s = 0; s < kSlots; ++s) {
         a_row[s] = nullptr;
         sc[s] = 0.0f;
+        born_raw_sc[s] = 0.0f;
         rank_s[s] = 0;
         active_mask[s] = 0u;
+        born_target_mask[s] = 0u;
         a_u4_ok[s] = false;
         if (tbl[s] != nullptr) {
             const RuntimeLoRASlotDesc d = tbl[s][slot_idx];
-            if (d.rank > r0 && d.scale != 0.0f && d.a != nullptr && d.b != nullptr &&
+            if (d.rank > 0 && d.scale != 0.0f && d.a != nullptr && d.b != nullptr &&
                 (d.in_dim <= 0 || d.in_dim == in_dim)) {
                 uint32_t mk = 0u;
                 if (d.phase_gate == 0u || d_row_phase_flags == nullptr) {
@@ -1325,7 +1381,13 @@ void runtime_lora_wmma_stage1_kernel(
                         }
                     }
                 }
-                if (mk != 0u) {
+                if constexpr (BornRule && !SingleSlot) {
+                    if (mk != 0u) {
+                        born_raw_sc[s] = d.scale;
+                        born_target_mask[s] = mk;
+                    }
+                }
+                if (d.rank > r0 && mk != 0u) {
                     if (gr_lane < d.rank) {
                         a_row[s] = d.a + static_cast<size_t>(gr_lane) * in_dim_sz;
                         a_u4_ok[s] = in_dim_a8 && ((reinterpret_cast<uintptr_t>(d.a) & 15u) == 0u);
@@ -1481,18 +1543,32 @@ void runtime_lora_wmma_stage1_kernel(
         const int g_r = r0 + e_rl;
         if (g_r < rank_s[s]) {
             float* t_s = d_tmp + static_cast<size_t>(s) * plane;
-            const float sv = sc[s];
+            const float sv_base = sc[s];
             if ((active_mask[s] & (1u << e_ml0)) != 0u) {
+                float sv0 = sv_base;
+                if constexpr (BornRule && !SingleSlot) {
+                    const float b0 = ((born_target_mask[0] & (1u << e_ml0)) != 0u) ? born_raw_sc[0] : 0.0f;
+                    const float b1 = ((born_target_mask[1] & (1u << e_ml0)) != 0u) ? born_raw_sc[1] : 0.0f;
+                    const float b2 = ((born_target_mask[2] & (1u << e_ml0)) != 0u) ? born_raw_sc[2] : 0.0f;
+                    sv0 = lora_born_rule_scale_3(s, b0, b1, b2);
+                }
                 const float sum0 = smem.s_red[0][e_ml0][e_rl] + smem.s_red[1][e_ml0][e_rl] +
                                    smem.s_red[2][e_ml0][e_rl] + smem.s_red[3][e_ml0][e_rl];
                 t_s[static_cast<size_t>(bm + e_ml0) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(g_r)] =
-                    sv * sum0;
+                    sv0 * sum0;
             }
             if ((active_mask[s] & (1u << e_ml1)) != 0u) {
+                float sv1 = sv_base;
+                if constexpr (BornRule && !SingleSlot) {
+                    const float b0 = ((born_target_mask[0] & (1u << e_ml1)) != 0u) ? born_raw_sc[0] : 0.0f;
+                    const float b1 = ((born_target_mask[1] & (1u << e_ml1)) != 0u) ? born_raw_sc[1] : 0.0f;
+                    const float b2 = ((born_target_mask[2] & (1u << e_ml1)) != 0u) ? born_raw_sc[2] : 0.0f;
+                    sv1 = lora_born_rule_scale_3(s, b0, b1, b2);
+                }
                 const float sum1 = smem.s_red[0][e_ml1][e_rl] + smem.s_red[1][e_ml1][e_rl] +
                                    smem.s_red[2][e_ml1][e_rl] + smem.s_red[3][e_ml1][e_rl];
                 t_s[static_cast<size_t>(bm + e_ml1) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(g_r)] =
-                    sv * sum1;
+                    sv1 * sum1;
             }
         }
         if constexpr (!SingleSlot) {
@@ -1509,7 +1585,7 @@ void runtime_lora_wmma_stage1_kernel(
 //   in CU L0/L1 (2x fewer L2/HBM reads of A).
 // - Supports MultiTarget=true (grid.z = target index 0..3) for horizontal {Q, K, V, wo_gate/idx_wk}
 //   fusion in ONE launch (4x fewer Stage-1 launches!).
-template <bool SingleSlot, bool MultiTarget>
+template <bool SingleSlot, bool MultiTarget, bool BornRule = false>
 __global__ __launch_bounds__(kLoraWmmaS1B32Thr, 3)
 void runtime_lora_wmma_stage1_bm32_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
@@ -1572,8 +1648,10 @@ void runtime_lora_wmma_stage1_bm32_kernel(
 
     const __nv_bfloat16* a_row[kSlots];
     float sc[kSlots];
+    float born_raw_sc[kSlots];
     int rank_s[kSlots];
     uint32_t active_mask[kSlots];
+    uint32_t born_target_mask[kSlots];
     bool a_u4_ok[kSlots];
     uint32_t union_mask = 0u;
 
@@ -1581,12 +1659,14 @@ void runtime_lora_wmma_stage1_bm32_kernel(
     for (int s = 0; s < kSlots; ++s) {
         a_row[s] = nullptr;
         sc[s] = 0.0f;
+        born_raw_sc[s] = 0.0f;
         rank_s[s] = 0;
         active_mask[s] = 0u;
+        born_target_mask[s] = 0u;
         a_u4_ok[s] = false;
         if (tbl[s] != nullptr) {
             const RuntimeLoRASlotDesc d = tbl[s][slot_idx];
-            if (d.rank > r0 && d.scale != 0.0f && d.a != nullptr && d.b != nullptr &&
+            if (d.rank > 0 && d.scale != 0.0f && d.a != nullptr && d.b != nullptr &&
                 (d.in_dim <= 0 || d.in_dim == in_dim)) {
                 uint32_t mk = 0u;
                 if (d.phase_gate == 0u || d_row_phase_flags == nullptr) {
@@ -1598,7 +1678,13 @@ void runtime_lora_wmma_stage1_bm32_kernel(
                         }
                     }
                 }
-                if (mk != 0u) {
+                if constexpr (BornRule && !SingleSlot) {
+                    if (mk != 0u) {
+                        born_raw_sc[s] = d.scale;
+                        born_target_mask[s] = mk;
+                    }
+                }
+                if (d.rank > r0 && mk != 0u) {
                     if (gr_lane < d.rank) {
                         a_row[s] = d.a + static_cast<size_t>(gr_lane) * in_dim_sz;
                         a_u4_ok[s] = in_dim_a8 && ((reinterpret_cast<uintptr_t>(d.a) & 15u) == 0u);
@@ -1755,18 +1841,32 @@ void runtime_lora_wmma_stage1_bm32_kernel(
         const int g_r = r0 + e_rl;
         if (g_r < rank_s[s]) {
             float* t_s = d_tmp + tgt_plane_off + static_cast<size_t>(s) * plane;
-            const float sv = sc[s];
+            const float sv_base = sc[s];
             if ((active_mask[s] & (1u << e_ml0)) != 0u) {
+                float sv0 = sv_base;
+                if constexpr (BornRule && !SingleSlot) {
+                    const float b0 = ((born_target_mask[0] & (1u << e_ml0)) != 0u) ? born_raw_sc[0] : 0.0f;
+                    const float b1 = ((born_target_mask[1] & (1u << e_ml0)) != 0u) ? born_raw_sc[1] : 0.0f;
+                    const float b2 = ((born_target_mask[2] & (1u << e_ml0)) != 0u) ? born_raw_sc[2] : 0.0f;
+                    sv0 = lora_born_rule_scale_3(s, b0, b1, b2);
+                }
                 const float sum0 = smem.s_red[0][e_ml0][e_rl] + smem.s_red[1][e_ml0][e_rl] +
                                    smem.s_red[2][e_ml0][e_rl] + smem.s_red[3][e_ml0][e_rl];
                 t_s[static_cast<size_t>(bm + e_ml0) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(g_r)] =
-                    sv * sum0;
+                    sv0 * sum0;
             }
             if ((active_mask[s] & (1u << e_ml1)) != 0u) {
+                float sv1 = sv_base;
+                if constexpr (BornRule && !SingleSlot) {
+                    const float b0 = ((born_target_mask[0] & (1u << e_ml1)) != 0u) ? born_raw_sc[0] : 0.0f;
+                    const float b1 = ((born_target_mask[1] & (1u << e_ml1)) != 0u) ? born_raw_sc[1] : 0.0f;
+                    const float b2 = ((born_target_mask[2] & (1u << e_ml1)) != 0u) ? born_raw_sc[2] : 0.0f;
+                    sv1 = lora_born_rule_scale_3(s, b0, b1, b2);
+                }
                 const float sum1 = smem.s_red[0][e_ml1][e_rl] + smem.s_red[1][e_ml1][e_rl] +
                                    smem.s_red[2][e_ml1][e_rl] + smem.s_red[3][e_ml1][e_rl];
                 t_s[static_cast<size_t>(bm + e_ml1) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(g_r)] =
-                    sv * sum1;
+                    sv1 * sum1;
             }
         }
         if constexpr (!SingleSlot) {
@@ -2590,15 +2690,32 @@ inline void launch_wmma_stage1_single_target(
     const LoraWmmaMultiTargetPack empty_pack{};
     const int r_blks1 = (tmp_stride_per_slot + kLoraWmmaS1BR - 1) / kLoraWmmaS1BR;
     const int m_blks_bm32 = (M + kLoraWmmaS1BM32 - 1) / kLoraWmmaS1BM32;
+    const bool use_born = !SingleSlot && lora_born_rule_enabled();
     if (m_blks_bm32 * r_blks1 >= 96) {
         const dim3 grid1(static_cast<unsigned int>(m_blks_bm32), static_cast<unsigned int>(r_blks1));
-        runtime_lora_wmma_stage1_bm32_kernel<SingleSlot, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+        if constexpr (!SingleSlot) {
+            if (use_born) {
+                runtime_lora_wmma_stage1_bm32_kernel<false, false, true><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, empty_pack, x, d_tmp,
+                    M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                return;
+            }
+        }
+        runtime_lora_wmma_stage1_bm32_kernel<SingleSlot, false, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
             d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, empty_pack, x, d_tmp,
             M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
     } else {
         const int m_blks1 = (M + kLoraWmmaS1BM - 1) / kLoraWmmaS1BM;
         const dim3 grid1(static_cast<unsigned int>(m_blks1), static_cast<unsigned int>(r_blks1));
-        runtime_lora_wmma_stage1_kernel<SingleSlot><<<grid1, kLoraWmmaS1Threads, 0, stream>>>(
+        if constexpr (!SingleSlot) {
+            if (use_born) {
+                runtime_lora_wmma_stage1_kernel<false, true><<<grid1, kLoraWmmaS1Threads, 0, stream>>>(
+                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                    M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                return;
+            }
+        }
+        runtime_lora_wmma_stage1_kernel<SingleSlot, false><<<grid1, kLoraWmmaS1Threads, 0, stream>>>(
             d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
             M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
     }
@@ -2654,19 +2771,34 @@ inline void launch_3slot_stage1_for_tile(
 {
     const int m_blocks1 = (M + MTile - 1) / MTile;
     const dim3 grid1(static_cast<unsigned int>(m_blocks1), static_cast<unsigned int>(tmp_stride_per_slot));
+    const bool use_born = lora_born_rule_enabled();
     if constexpr (MTile == 1) {
         if (in_dim >= 2048) {
-            runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4>
-                <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
-                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
-                    M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+            if (use_born) {
+                runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, true>
+                    <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                        M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+            } else {
+                runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, false>
+                    <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                        M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+            }
             return;
         }
     }
-    runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4>
-        <<<grid1, kStage1ShflThreads, 0, stream>>>(
-            d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
-            M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+    if (use_born) {
+        runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, true>
+            <<<grid1, kStage1ShflThreads, 0, stream>>>(
+                d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+    } else {
+        runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, false>
+            <<<grid1, kStage1ShflThreads, 0, stream>>>(
+                d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+    }
 }
 
 template <int BlockThreads, bool FuseClampedRelu2>
@@ -3972,9 +4104,15 @@ bool launch_nemochonk_runtime_lora_qkvz_wmma_3slot(
     const dim3 grid1(static_cast<unsigned int>(m_blks_bm32),
                      static_cast<unsigned int>(r_blks1),
                      static_cast<unsigned int>(pack.count));
-    runtime_lora_wmma_stage1_bm32_kernel<false, true><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
-        d_slot0_table, d_slot1_table, d_slot2_ptr, -1, pack, x, d_tmp,
-        M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+    if (lora_born_rule_enabled()) {
+        runtime_lora_wmma_stage1_bm32_kernel<false, true, true><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+            d_slot0_table, d_slot1_table, d_slot2_ptr, -1, pack, x, d_tmp,
+            M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+    } else {
+        runtime_lora_wmma_stage1_bm32_kernel<false, true, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+            d_slot0_table, d_slot1_table, d_slot2_ptr, -1, pack, x, d_tmp,
+            M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+    }
 
     const int m_blks2 = (M + kLoraWmmaS2BM - 1) / kLoraWmmaS2BM;
     const dim3 grid2(static_cast<unsigned int>(pack.total_n_tiles), static_cast<unsigned int>(m_blks2));

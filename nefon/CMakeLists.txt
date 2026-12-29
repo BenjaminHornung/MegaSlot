@@ -1542,6 +1542,16 @@ if(BUILD_TESTING)
     target_include_directories(test_w76_v4_bank_bf16_intactkv_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w76_v4_bank_bf16_intactkv_cpu COMMAND test_w76_v4_bank_bf16_intactkv_cpu)
 
+    # CPU-only: Wave-76B Track 1 (Frontier 3 DeltaLog-GDP3 Stage A 0-ULP Base + V4 READ_ONLY_GHOST + VRAM/signature checks).
+    add_executable(test_w76b_deltalog_gdp3_cpu tests/test_w76b_deltalog_gdp3_cpu.cpp)
+    target_include_directories(test_w76b_deltalog_gdp3_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w76b_deltalog_gdp3_cpu COMMAND test_w76b_deltalog_gdp3_cpu)
+
+    # CPU-only: Wave-76B Track 2 (Prefill W2 IU8 w2_mode=215/2 parity + Born-Rule multi-slot LoRA L2 norm conservation).
+    add_executable(test_w76b_pf_w2_iu8_born_cpu tests/test_w76b_pf_w2_iu8_born_cpu.cpp)
+    target_include_directories(test_w76b_pf_w2_iu8_born_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w76b_pf_w2_iu8_born_cpu COMMAND test_w76b_pf_w2_iu8_born_cpu)
+
     # CPU-only: native-linux pack / I token cache for unchanged chat messages.
     find_package(Threads REQUIRED)
     add_executable(test_segment_token_cache_cpu tests/test_segment_token_cache_cpu.cpp)

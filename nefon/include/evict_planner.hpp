@@ -300,6 +300,11 @@ struct CostBasedDraftPlanner {
     float    verify_cost_ms[MAX_K + 1]      = {};
     uint32_t verify_obs[MAX_K + 1]          = {};
     uint8_t  verify_outlier_streak[MAX_K + 1] = {};
+    // Cold-capture outlier guard (Wave-76B): tracks first observation per verify width k
+    // so a one-time HIP graph capture spike (e.g. 14.8 ms vs 7.4 ms steady M=2) never poisons
+    // verify_cost_ms[k] while acceptance tracking still proceeds normally.
+    bool     capture_guard_enabled          = true;
+    uint32_t cold_capture_seen_mask         = 0u;
 
     // Tree timing is isolated from linear-chain verification.
     float tree_row_ms = 1.02f;
@@ -460,6 +465,7 @@ struct CostBasedDraftPlanner {
             tree_width_obs[k] = 0;
             tree_width_outlier_streak[k] = 0;
         }
+        cold_capture_seen_mask = 0u;
         std::fill_n(tree_accept_bias, MAX_K, 0.0f);
         tree_accept_calibrated = false;
         elapsed_decode_ms = 0.0f;
@@ -467,6 +473,7 @@ struct CostBasedDraftPlanner {
         steps_since_probe = 0;
         total_probes = 0;
         total_decisions = 0;
+        cold_capture_seen_mask = 0u;
     }
 
     // Per-request reset: preserves learned hardware cost model (T_m1, C_verify, D_src),
@@ -489,6 +496,7 @@ struct CostBasedDraftPlanner {
         steps_since_probe = 0;
         total_probes = 0;
         total_decisions = 0;
+        cold_capture_seen_mask = 0u;
     }
 
     float baseline_utility() const noexcept {
@@ -506,6 +514,7 @@ struct CostBasedDraftPlanner {
             return;
         }
         elapsed_decode_ms += verify_ms;
+        if (should_skip_cold_capture(k, verify_ms)) return;
         update_cost_ema(verify_cost_ms[k], verify_obs[k], verify_outlier_streak[k], verify_ms);
     }
 
@@ -523,6 +532,7 @@ struct CostBasedDraftPlanner {
         t_m1_ms = verify_cost_ms[0];
         m1_obs = 0;
         m1_outlier_streak = 0;
+        cold_capture_seen_mask = 0u;
     }
 
     void load_wave63_defaults() noexcept {
@@ -942,6 +952,38 @@ struct CostBasedDraftPlanner {
         return (std::isfinite(cur_est) && cur_est > 0.05f && sample > 2.5f * cur_est);
     }
 
+    bool is_verify_warm(int j) const noexcept {
+        return (j == 0) ? (m1_obs > 0u) : (verify_obs[j] > 0u);
+    }
+
+    float nearest_warm_ref_ms(int k) const noexcept {
+        for (int d = 1; d <= MAX_K; ++d) {
+            const int lo = k - d;
+            if (lo >= 0 && is_verify_warm(lo)) {
+                const float v = (lo == 0) ? t_m1_ms : verify_cost_ms[lo];
+                if (std::isfinite(v) && v > 0.05f) return v;
+            }
+            const int hi = k + d;
+            if (hi <= MAX_K && is_verify_warm(hi)) {
+                const float v = verify_cost_ms[hi];
+                if (std::isfinite(v) && v > 0.05f) return v;
+            }
+        }
+        return 0.0f;
+    }
+
+    bool should_skip_cold_capture(int k, float verify_ms) noexcept {
+        if (k < 0 || k > MAX_K) return false;
+        const uint32_t bit = 1u << static_cast<unsigned>(k);
+        if ((cold_capture_seen_mask & bit) != 0u) return false;
+        cold_capture_seen_mask |= bit;
+        if (!capture_guard_enabled) return false;
+        const float ref_ms = nearest_warm_ref_ms(k);
+        if (ref_ms > 0.05f && verify_ms > 1.6f * ref_ms) return true;
+        if (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f && t_m1_ms < 15.0f && verify_ms > 25.0f) return true;
+        return false;
+    }
+
     void update_cost_ema(float& est, uint32_t& obs, uint8_t& outlier_streak, float sample) const noexcept {
         if (!(std::isfinite(sample) && sample > 0.05f && sample < 500.0f)) return;
         // P2-4 + R2: Reject transient outlier spikes (e.g. one-time HIP graph capture),
@@ -963,6 +1005,7 @@ struct CostBasedDraftPlanner {
     void record_m1(float ms) noexcept {
         if (!(std::isfinite(ms) && ms > 0.1f && ms < 500.0f)) return;
         elapsed_decode_ms += ms;
+        if (should_skip_cold_capture(0, ms)) return;
         update_cost_ema(t_m1_ms, m1_obs, m1_outlier_streak, ms);
         verify_cost_ms[0] = t_m1_ms;
     }
@@ -1064,7 +1107,9 @@ struct CostBasedDraftPlanner {
         }
         if (std::isfinite(verify_ms) && verify_ms > 0.1f && verify_ms < 500.0f && dk >= 1) {
             elapsed_decode_ms += verify_ms;
-            update_cost_ema(verify_cost_ms[dk], verify_obs[dk], verify_outlier_streak[dk], verify_ms);
+            if (!should_skip_cold_capture(dk, verify_ms)) {
+                update_cost_ema(verify_cost_ms[dk], verify_obs[dk], verify_outlier_streak[dk], verify_ms);
+            }
         }
         if (is_probe) {
             // P2-5: Credit emitted tokens (1 + accepted_k) at T_m1 so successful probes aren't charged as pure loss.

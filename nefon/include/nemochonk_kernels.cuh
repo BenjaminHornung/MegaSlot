@@ -665,6 +665,32 @@ struct BatchGdpDeltaOut {
 static_assert(offsetof(BatchGdpDeltaOut, qkv_raw) == 24 && offsetof(BatchGdpDeltaOut, d_row_draft_idx) == 32 &&
               sizeof(BatchGdpDeltaOut) == 48);
 
+// Wave-76B Frontier 3: DeltaLog-GDP3 compact per-row layout (all sub-offsets 16B-aligned).
+// One row stores (kn[H_V,R,DK], dv[H_V,R,DV], g_exp[H_V], qkv_raw[C]) in FP32.
+// Core v7 (H_V=24, DK=128, DV=64, R=3, C=16896): 30,744 floats = 122,976 B/row (8.04x smaller than 966 KiB state).
+struct GdpDeltaLogLayout {
+    size_t kn_off = 0;
+    size_t dv_off = 0;
+    size_t g_off = 0;
+    size_t qkv_off = 0;
+    size_t row_elems = 0;
+};
+
+inline constexpr GdpDeltaLogLayout compute_gdp_deltalog_layout(int H_V, int DK, int DV, int R, int C) noexcept {
+    const auto align4 = [](size_t n) noexcept -> size_t { return (n + 3ULL) & ~3ULL; };
+    GdpDeltaLogLayout l{};
+    const size_t kn = static_cast<size_t>(H_V) * static_cast<size_t>(R) * static_cast<size_t>(DK);
+    const size_t dv = static_cast<size_t>(H_V) * static_cast<size_t>(R) * static_cast<size_t>(DV);
+    const size_t ge = static_cast<size_t>(H_V);
+    const size_t qk = static_cast<size_t>(C);
+    l.kn_off = 0;
+    l.dv_off = align4(kn);
+    l.g_off = l.dv_off + align4(dv);
+    l.qkv_off = l.g_off + align4(ge);
+    l.row_elems = l.qkv_off + align4(qk);
+    return l;
+}
+
 // Fused GDP decode chain (conv1d_silu_k4 + compute_gates + recurrence_h3 [+ optional z_gate*silu + o_norm])
 // for M <= 8, conv_k == 4, H_QK == H_V, DK == 128, DV == 64, num_householder <= 8.
 // Uses 1 CTA per head (zero inter-CTA conv_state ring races; collapses 3-4 launches -> 1 launch!).
@@ -700,15 +726,21 @@ void launch_gdp_decode_fused_h3(
     const int32_t* d_gdp_slot_ids = nullptr,
     const BatchGdpDeltaOut* batch_delta = nullptr,
     float* d_pre_conv_out = nullptr,
-    float* d_pre_ssm_out = nullptr);
+    float* d_pre_ssm_out = nullptr,
+    float* dl_rows = nullptr,
+    float* dl_v4_m0 = nullptr,
+    int dl_max_draft_rows = 0,
+    int dl_commit_m0_only = 0);
 
 // Wave-58 / Opus #16/#17/#18 / W59D / W65B: strictly read-only R=3..8 Householder ghost readout (M = 1..8).
 // W65B P0 fix (true base_state_ghost):
 //   - Row m == 0 loads Pass-1's exact pre-batch snapshot (C_before(0), S_before(0)) from (d_pre_conv_in, d_pre_ssm_in).
 //   - Row m > 0  loads Pass-1's exact post-row-(m-1) snapshot (C_before(m), S_before(m)) from ring slot (cur_slot + m - 1) % ring_slots.
+//   - When (dl_v4_m0_in != nullptr) and (M == 1 || (dl_rows_in != nullptr && dl_max_draft_rows >= M - 1)),
+//     DeltaLog-GDP3 advances (s0a..s1b, qk_h, vh) in registers from Pass-1's compact DeltaLog instead of reloading ring slots.
 //   - Runs backward adjoint on s_qcur[128] with ZERO cross-row VGPR state mutation and ZERO HBM mutation of conv/ssm/pre state.
-// Requires non-null 16B-aligned (d_pre_conv_in, d_pre_ssm_in), and ring_slots >= M (with non-null d_ring_slot and non-zero strides) when M > 1.
-// Returns false if unsupported, missing pre-state pointers, or if ring_slots < M for M > 1.
+// Requires non-null 16B-aligned (d_pre_conv_in, d_pre_ssm_in), and either DeltaLog pointers or ring_slots >= M (with non-null d_ring_slot and non-zero strides) when M > 1.
+// Returns false if unsupported, missing pre-state pointers, or if ring_slots < M for M > 1 without DeltaLog.
 bool launch_gdp_decode_fused_h3_ghost_readonly(
     const float* qkv_raw_f32,
     const float* conv_w_f32,
@@ -734,7 +766,24 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     size_t ssm_hist_stride = 0,
     const int32_t* d_early_stop = nullptr,
     const float* d_pre_conv_in = nullptr,
-    const float* d_pre_ssm_in = nullptr);
+    const float* d_pre_ssm_in = nullptr,
+    const float* dl_rows_in = nullptr,
+    const float* dl_v4_m0_in = nullptr,
+    int dl_max_draft_rows = 0);
+
+// Wave-76B Frontier 3: single 32-layer mega-kernel committing accepted DeltaLog rows j=0..n_acc-1
+// (corresponding to verify rows m=1..n_acc) in-place onto single-slot SSM and conv state.
+// Launches dim3(H_V * (DV / 16), num_layers), 256 (dim3(96, 32), 256 for Core v7).
+// When n_acc <= 0, returns true immediately with 0 GPU work.
+bool launch_gdp_deltalog_commit_all32(
+    float* ssm_state_slot0,
+    float* conv_state_slot0,
+    const float* dl_base,
+    int num_layers,
+    int n_acc,
+    int max_draft_rows,
+    int H_V, int DK, int DV, int R, int C, int conv_k,
+    cudaStream_t stream);
 
 // Wave-58 / Opus Package #12 §3: 0-ring-slot GDP-H3 tree-verify kernels (<= 16 nodes).
 struct GdpTreeTopology {

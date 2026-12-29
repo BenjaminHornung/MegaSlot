@@ -5375,6 +5375,17 @@ void NemoChonkEngine::release() {
     d_shexp_routed_out_ = nullptr;
     gdp_wy_shadow_active_ = false;
     gdp_wy_shadow_batch_only_ = false;
+    gdp_deltalog_enabled_ = false;
+    gdp_deltalog_active_ = false;
+    gdp_deltalog_max_m_ = 0;
+    gdp_deltalog_max_drafts_ = 0;
+    gdp_deltalog_row_elems_ = 0;
+    gdp_deltalog_layer_elems_ = 0;
+    gdp_deltalog_saved_base_bytes_ = 0;
+    d_gdp_deltalog_ = nullptr;
+    d_v4_gdp_deltalog_m0_ = nullptr;
+    v4_gdp_deltalog_m0_bytes_ = 0;
+    v4_gdp_deltalog_saved_bytes_ = 0;
     gdp_wy_max_m_ = 0;
     gdp_wy_host_committed_idx_ = 0;
     d_gdp_wy_layer_scratch_ = nullptr;
@@ -6783,9 +6794,37 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     const bool fp_dsa_idx_host =
         resolve_dsa_idx_host_policy(max_seq_len_, hf::env::get("NEFON_NEMOCHONK_IDX_HOST"));
     const bool fp_statetier_int8 = nemochonk_statetier_int8_enabled();
-    const int fp_gdp_ring_slots = std::max(
-        opt_.enable_spec_verify ? std::clamp(verify_k_max_ + 1, 2, MAX_SPEC_K + 1) : 1,
-        (max_batch_slots_ > 1) ? max_batch_slots_ : 1);
+    const bool fp_v4_early_on = v4_requested_early();
+    const bool fp_v4_ro_ghost = resolve_bool_env("NEFON_V4_READONLY_GHOST", false);
+    const bool fp_wy_single =
+        !fp_v4_early_on && opt_.enable_spec_verify && gdp_wy_shadow_enabled() &&
+        !resolve_bool_env("NEFON_GDP_WY_SHADOW_BATCH_ONLY", false) &&
+        (verify_k_max_ + 1 <= kGdpWyShadowPrepLdsSafeMaxM) &&
+        (cfg_.gdp_n_qk_heads == cfg_.gdp_n_v_heads) &&
+        (cfg_.gdp_qk_head_dim == kGdpWyShadowDk) &&
+        (cfg_.gdp_v_head_dim == kGdpWyShadowDv) &&
+        (cfg_.gdp_num_householder == kGdpWyShadowR) &&
+        (cfg_.gdp_conv_kernel_size == kGdpWyShadowConvK);
+    const int fp_orig_ring_slots = opt_.enable_spec_verify
+        ? std::clamp(verify_k_max_ + 1, 2, MAX_SPEC_K + 1)
+        : 1;
+    const bool fp_deltalog_active =
+        resolve_bool_env("NEFON_GDP_DELTALOG", false) &&
+        opt_.enable_spec_verify &&
+        (max_batch_slots_ <= 1) &&
+        !fp_wy_single &&
+        gdp_decode_fused_ &&
+        (fp_orig_ring_slots <= 8) &&
+        (cfg_.num_gdp_layers > 0) &&
+        (cfg_.gdp_n_qk_heads == cfg_.gdp_n_v_heads) &&
+        (cfg_.gdp_qk_head_dim == 128) &&
+        (cfg_.gdp_v_head_dim == 64) &&
+        (cfg_.gdp_num_householder > 0 && cfg_.gdp_num_householder <= 8) &&
+        (cfg_.gdp_conv_kernel_size == 4) &&
+        (!fp_v4_early_on || fp_v4_ro_ghost);
+    const int fp_gdp_ring_slots = fp_deltalog_active
+        ? -fp_orig_ring_slots
+        : std::max(fp_orig_ring_slots, (max_batch_slots_ > 1) ? max_batch_slots_ : 1);
     const bool fp_out_is_exl3 = st_.has_tensor("output.trellis");
     int fp_draft_sl_n = 0;
     if (fp_has_mtp && !mtp_nanospec_.valid()) {
@@ -8058,8 +8097,51 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         ? std::max(std::clamp(verify_k_max_ + 1, 2, kGdpWyShadowPrepLdsSafeMaxM), wy_bmtp_m)
         : 0;
     gdp_wy_host_committed_idx_ = 0;
+    const int orig_spec_ring_slots = opt_.enable_spec_verify
+        ? std::clamp(verify_k_max_ + 1, 2, MAX_SPEC_K + 1)
+        : 1;
+    gdp_deltalog_enabled_ = resolve_bool_env("NEFON_GDP_DELTALOG", false);
+    const bool v4_ro_ghost_early = resolve_bool_env("NEFON_V4_READONLY_GHOST", false);
+    const bool dl_shape_ok =
+        (cfg_.num_gdp_layers > 0) &&
+        (QK_H == V_H) && (DK == 128) && (DV == 64) &&
+        (R_HH > 0 && R_HH <= 8) && (cfg_.gdp_conv_kernel_size == 4);
+    gdp_deltalog_active_ =
+        gdp_deltalog_enabled_ &&
+        opt_.enable_spec_verify &&
+        (max_batch_slots_ <= 1) &&
+        !gdp_wy_single &&
+        gdp_decode_fused_ &&
+        (orig_spec_ring_slots <= 8) &&
+        dl_shape_ok &&
+        (!v4_early_on || v4_ro_ghost_early);
+    if (gdp_deltalog_enabled_ && !gdp_deltalog_active_) {
+        const char* why =
+            !opt_.enable_spec_verify ? "spec_verify=0" :
+            (max_batch_slots_ > 1)   ? "max_batch_slots>1" :
+            gdp_wy_single            ? "wy_shadow_single_active" :
+            !gdp_decode_fused_       ? "gdp_decode_fused=0" :
+            (orig_spec_ring_slots > 8) ? "verify_k_max>7" :
+            !dl_shape_ok             ? "unsupported_gdp_shape" :
+                                       "v4_without_readonly_ghost";
+        std::fprintf(stderr,
+            "[nemochonk] DeltaLog-GDP3: NEFON_GDP_DELTALOG=1 disabled (%s); falling back to ring_save_hist\n",
+            why);
+        std::fflush(stderr);
+    }
+    if (gdp_deltalog_active_) {
+        gdp_deltalog_max_m_ = orig_spec_ring_slots;
+        gdp_deltalog_max_drafts_ = gdp_deltalog_max_m_ - 1;
+        const GdpDeltaLogLayout dl_lay = compute_gdp_deltalog_layout(V_H, DK, DV, R_HH, gdp_c_dim);
+        gdp_deltalog_row_elems_ = dl_lay.row_elems;
+        gdp_deltalog_layer_elems_ = size_t(gdp_deltalog_max_drafts_) * gdp_deltalog_row_elems_;
+        const size_t orig_base_bytes = size_t(orig_spec_ring_slots) * (gdp_state_elems_ + gdp_conv_elems_) * sizeof(float);
+        const size_t new_base_bytes =
+            (gdp_state_elems_ + gdp_conv_elems_ + size_t(cfg_.num_gdp_layers) * gdp_deltalog_layer_elems_) * sizeof(float);
+        gdp_deltalog_saved_base_bytes_ = (orig_base_bytes > new_base_bytes) ? (orig_base_bytes - new_base_bytes) : 0;
+    }
     gdp_ring_slots_ = opt_.enable_spec_verify
-        ? (gdp_wy_single ? kGdpWyShadowSlots : std::clamp(verify_k_max_ + 1, 2, MAX_SPEC_K + 1))
+        ? ((gdp_deltalog_active_) ? 1 : (gdp_wy_single ? kGdpWyShadowSlots : orig_spec_ring_slots))
         : 1;
     if (max_batch_slots_ > 1) {
         gdp_ring_slots_ = std::max(gdp_ring_slots_, max_batch_slots_);
@@ -8077,14 +8159,29 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             "[nemochonk] spec capacity: mtp_draft_k=%d verify_k_max=%d gdp_ring_slots=%d (%.2f MiB/slot, total=%.2f MiB)%s%s\n",
             mtp_draft_k_, verify_k_max_, gdp_ring_slots_, slot_mib, total_mib,
             (verify_k_max_ > mtp_draft_k_) ? " [decoupled suffix-verify]" : "",
-            gdp_wy_shadow_batch_only_
-                ? " [Block-WY shadow batch-only; single-stream fused H3]"
-                : (gdp_wy_shadow_active_ ? " [Block-WY 2-slot shadow ON]" : ""));
+            gdp_deltalog_active_
+                ? " [DeltaLog-GDP3 Stage A ON]"
+                : (gdp_wy_shadow_batch_only_
+                    ? " [Block-WY shadow batch-only; single-stream fused H3]"
+                    : (gdp_wy_shadow_active_ ? " [Block-WY 2-slot shadow ON]" : "")));
         std::fflush(stderr);
     }
     d_gdp_state_      = arena_.alloc_typed<float>(std::max<size_t>(1, size_t(gdp_ring_slots_) * gdp_state_elems_), "gdp_state_ring");
     d_gdp_conv_state_ = arena_.alloc_typed<float>(std::max<size_t>(1, size_t(gdp_ring_slots_) * gdp_conv_elems_), "gdp_conv_ring");
     d_gdp_ring_slot_  = arena_.alloc_typed<int32_t>(1, "gdp_ring_slot");
+    if (gdp_deltalog_active_) {
+        const size_t dl_total_elems = size_t(cfg_.num_gdp_layers) * gdp_deltalog_layer_elems_;
+        d_gdp_deltalog_ = arena_.alloc_typed<float>(std::max<size_t>(1, dl_total_elems), "gdp_deltalog");
+        HF_CUDA_CHECK(cudaMemsetAsync(d_gdp_deltalog_, 0, dl_total_elems * sizeof(float), stream_));
+        const double dl_mib = double(dl_total_elems * sizeof(float)) / (1024.0 * 1024.0);
+        const double saved_mib = double(gdp_deltalog_saved_base_bytes_) / (1024.0 * 1024.0);
+        std::fprintf(stderr,
+            "[nemochonk] DeltaLog-GDP3 ON: max_m=%d max_drafts=%d row=%.2f KiB log_32L=%.2f MiB base_vram_saved=%.2f MiB (vs %d-slot ring)\n",
+            gdp_deltalog_max_m_, gdp_deltalog_max_drafts_,
+            double(gdp_deltalog_row_elems_ * sizeof(float)) / 1024.0,
+            dl_mib, saved_mib, orig_spec_ring_slots);
+        std::fflush(stderr);
+    }
     if (gdp_wy_shadow_active_) {
         const GdpWyShadowLayerLayout wy_lay =
             compute_gdp_wy_shadow_layer_layout(gdp_wy_max_m_, V_H, DK, DV, R_HH);
@@ -12876,6 +12973,28 @@ void NemoChonkEngine::commit_gdp_wy_shadow_verify(int old_slot, int M, int accep
     }
 }
 
+void NemoChonkEngine::commit_gdp_deltalog_verify(int M, int n_acc) {
+    if (!gdp_deltalog_active_ || n_acc <= 0 || !d_gdp_deltalog_ || !d_gdp_state_) {
+        return;
+    }
+    const int eff_acc = std::min(n_acc, std::max(0, M - 1));
+    if (eff_acc <= 0) return;
+    const int QK_H = cfg_.gdp_n_qk_heads;
+    const int V_H  = cfg_.gdp_n_v_heads;
+    const int DK   = cfg_.gdp_qk_head_dim;
+    const int DV   = cfg_.gdp_v_head_dim;
+    const int R_HH = cfg_.gdp_num_householder;
+    const int CK   = cfg_.gdp_conv_kernel_size;
+    const int C    = QK_H * DK + QK_H * R_HH * DK + V_H * R_HH * DV;
+    if (!launch_gdp_deltalog_commit_all32(
+            d_gdp_state_, d_gdp_conv_state_, d_gdp_deltalog_,
+            cfg_.num_gdp_layers, eff_acc, gdp_deltalog_max_drafts_,
+            V_H, DK, DV, R_HH, C, CK, stream_)) {
+        throw std::runtime_error("NemoChonkEngine: launch_gdp_deltalog_commit_all32 failed");
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void NemoChonkEngine::release_m654_slabs() noexcept {
     auto free_slab = [](auto*& p) noexcept {
         if (p != nullptr) {
@@ -15682,6 +15801,13 @@ void NemoChonkEngine::release_v4_nested() noexcept {
     v4_batch_gdp_delta_max_drafts_ = 0;
     if (d_v4_gdp_state_)      { (void)cudaFree(d_v4_gdp_state_); d_v4_gdp_state_ = nullptr; }
     if (d_v4_gdp_conv_state_) { (void)cudaFree(d_v4_gdp_conv_state_); d_v4_gdp_conv_state_ = nullptr; }
+    if (d_v4_gdp_deltalog_m0_) {
+        hf::any_order::RegionTable::arena().drop(d_v4_gdp_deltalog_m0_, v4_gdp_deltalog_m0_bytes_);
+        (void)cudaFree(d_v4_gdp_deltalog_m0_);
+        d_v4_gdp_deltalog_m0_ = nullptr;
+    }
+    v4_gdp_deltalog_m0_bytes_ = 0;
+    v4_gdp_deltalog_saved_bytes_ = 0;
     if (d_v4_dc_base_)             { (void)cudaFree(d_v4_dc_base_); d_v4_dc_base_ = nullptr; }
     if (d_v4_pair_p_)         { (void)cudaFree(d_v4_pair_p_); d_v4_pair_p_ = nullptr; }
     if (d_v4_pair_tmp_)       { (void)cudaFree(d_v4_pair_tmp_); d_v4_pair_tmp_ = nullptr; }
@@ -15992,6 +16118,17 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
     HF_CUDA_CHECK(cudaMalloc(&d_v4_gdp_conv_state_, conv_bytes));
     HF_CUDA_CHECK(cudaMemsetAsync(d_v4_gdp_state_, 0, ssm_bytes, stream_));
     HF_CUDA_CHECK(cudaMemsetAsync(d_v4_gdp_conv_state_, 0, conv_bytes, stream_));
+    if (gdp_deltalog_active_ && resolve_bool_env("NEFON_V4_READONLY_GHOST", false) &&
+        cfg_.num_gdp_layers > 0 && gdp_deltalog_row_elems_ > 0) {
+        v4_gdp_deltalog_m0_bytes_ = size_t(v4_nested::kNumL3Pairs) * gdp_deltalog_row_elems_ * sizeof(float);
+        HF_CUDA_CHECK(cudaMalloc(&d_v4_gdp_deltalog_m0_, v4_gdp_deltalog_m0_bytes_));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_v4_gdp_deltalog_m0_, 0, v4_gdp_deltalog_m0_bytes_, stream_));
+        hf::any_order::RegionTable::arena().add(d_v4_gdp_deltalog_m0_, v4_gdp_deltalog_m0_bytes_);
+        const int orig_v4_slots = std::max(1, gdp_deltalog_max_m_);
+        const size_t orig_v4_bytes = size_t(orig_v4_slots) * (v4_gdp_state_stride_ + v4_gdp_conv_stride_) * sizeof(float);
+        const size_t new_v4_bytes = ssm_bytes + conv_bytes + v4_gdp_deltalog_m0_bytes_;
+        v4_gdp_deltalog_saved_bytes_ = (orig_v4_bytes > new_v4_bytes) ? (orig_v4_bytes - new_v4_bytes) : 0;
+    }
 
     // W56B: B=1..4 batch decode (B rows) and batch verify (batch_mtp_max_spec_m_ rows) both run
     // through run_v4_pair_micro_loop, so the pair scratch has to cover their widest packet too.
@@ -16277,6 +16414,14 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
         gdp_slot_mib, gdp_ring_slots_, sc_mib, v4_scratch_rows_, dlt_mib,
         host_bank.meta.adapter_sha256.substr(0, 16).c_str(),
         static_cast<unsigned long long>(v4_cache_class_id_u64_));
+    if (gdp_deltalog_active_) {
+        const double v4_m0_mib = double(v4_gdp_deltalog_m0_bytes_) / (1024.0 * 1024.0);
+        const double v4_saved_mib = double(v4_gdp_deltalog_saved_bytes_) / (1024.0 * 1024.0);
+        const double tot_saved_mib = double(gdp_deltalog_saved_base_bytes_ + v4_gdp_deltalog_saved_bytes_) / (1024.0 * 1024.0);
+        std::fprintf(stderr,
+            "[nemochonk] DeltaLog-GDP3 V4 Ghost ON: m0_log=%.2f MiB v4_vram_saved=%.2f MiB total_vram_saved=%.2f MiB (Base+V4 net vs %d-slot rings)\n",
+            v4_m0_mib, v4_saved_mib, tot_saved_mib, gdp_deltalog_max_m_);
+    }
     std::fflush(stderr);
 }
 
@@ -22352,15 +22497,20 @@ void NemoChonkEngine::run_mixer(
                    DK == 128 && DV == 64 && R_HH <= 8 &&
                    bw.gdp_o_norm != nullptr && d_buf_zgate_ != nullptr) {
             bool ghost_done = false;
+            const bool dl_v4_ghost_ok =
+                gdp_deltalog_active_ && d_v4_gdp_deltalog_m0_ != nullptr &&
+                d_gdp_deltalog_ != nullptr && M >= 1 && M <= gdp_deltalog_max_m_;
             if (v4_readonly_ghost_ && gdp_use_v4_m2_lane && M >= 1 && M <= 8 && d_batch_pkt == nullptr &&
                 d_v4_gdp_state_ != nullptr && d_v4_gdp_conv_state_ != nullptr &&
-                (M == 1 || (save_spec_hist && gdp_ring_slots_ >= M))) {
+                (M == 1 || (save_spec_hist && gdp_ring_slots_ >= M) || dl_v4_ghost_ok)) {
                 const int ps = v4_nested::pair_slot_for_gdp_block(spec.block_idx);
                 if (ps >= 0) {
                     const float* m1_conv_base = d_gdp_conv_state_ + conv_off;
                     const float* m1_ssm_base  = d_gdp_state_ + ssm_off;
                     const float* pre_conv_in  = d_v4_gdp_conv_state_ + size_t(ps) * v4_conv_layer_elems_;
                     const float* pre_ssm_in   = d_v4_gdp_state_      + size_t(ps) * v4_ssm_layer_elems_;
+                    const float* dl_rows_in   = dl_v4_ghost_ok ? (d_gdp_deltalog_ + size_t(spec.gdp_ordinal) * gdp_deltalog_layer_elems_) : nullptr;
+                    const float* dl_v4_m0_in  = dl_v4_ghost_ok ? (d_v4_gdp_deltalog_m0_ + size_t(ps) * gdp_deltalog_row_elems_) : nullptr;
                     ghost_done = launch_gdp_decode_fused_h3_ghost_readonly(
                         d_buf_qkv_, bw.gdp_conv_w, m1_conv_base,
                         d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
@@ -22371,20 +22521,38 @@ void NemoChonkEngine::run_mixer(
                         d_buf_zgate_, bw.gdp_o_norm, cfg_.norm_eps, cder_ratio,
                         d_gdp_ring_slot_, gdp_ring_slots_,
                         gdp_conv_elems_, gdp_state_elems_, active_v4_early_stop_,
-                        pre_conv_in, pre_ssm_in);
+                        pre_conv_in, pre_ssm_in,
+                        dl_rows_in, dl_v4_m0_in,
+                        dl_v4_ghost_ok ? gdp_deltalog_max_drafts_ : 0);
                 }
             }
             if (!ghost_done) {
                 float* pre_conv_out = nullptr;
                 float* pre_ssm_out  = nullptr;
+                int ps_cur = -1;
                 if (v4_loop_enabled_ && v4_readonly_ghost_ && !gdp_use_v4_m2_lane &&
                     d_batch_pkt == nullptr && d_v4_gdp_state_ != nullptr && d_v4_gdp_conv_state_ != nullptr) {
-                    const int ps = v4_nested::pair_slot_for_gdp_block(spec.block_idx);
-                    if (ps >= 0) {
-                        pre_conv_out = d_v4_gdp_conv_state_ + size_t(ps) * v4_conv_layer_elems_;
-                        pre_ssm_out  = d_v4_gdp_state_      + size_t(ps) * v4_ssm_layer_elems_;
+                    ps_cur = v4_nested::pair_slot_for_gdp_block(spec.block_idx);
+                    if (ps_cur >= 0) {
+                        pre_conv_out = d_v4_gdp_conv_state_ + size_t(ps_cur) * v4_conv_layer_elems_;
+                        pre_ssm_out  = d_v4_gdp_state_      + size_t(ps_cur) * v4_ssm_layer_elems_;
                     }
                 }
+                const bool use_dl_verify =
+                    gdp_deltalog_active_ && save_spec_hist && d_batch_pkt == nullptr &&
+                    !gdp_use_v4_m2_lane && d_gdp_deltalog_ != nullptr &&
+                    M >= 1 && M <= gdp_deltalog_max_m_;
+                const bool use_dl_v4_tail =
+                    gdp_deltalog_active_ && !save_spec_hist && d_batch_pkt == nullptr &&
+                    !gdp_use_v4_m2_lane && ps_cur >= 0 &&
+                    d_gdp_deltalog_ != nullptr && d_v4_gdp_deltalog_m0_ != nullptr &&
+                    M >= 2 && M <= gdp_deltalog_max_m_;
+                float* dl_rows_out = (use_dl_verify || use_dl_v4_tail)
+                    ? (d_gdp_deltalog_ + size_t(spec.gdp_ordinal) * gdp_deltalog_layer_elems_)
+                    : nullptr;
+                float* dl_v4_m0_out = ((use_dl_verify || use_dl_v4_tail) && ps_cur >= 0 && d_v4_gdp_deltalog_m0_ != nullptr)
+                    ? (d_v4_gdp_deltalog_m0_ + size_t(ps_cur) * gdp_deltalog_row_elems_)
+                    : nullptr;
                 launch_gdp_decode_fused_h3(
                     d_buf_qkv_, bw.gdp_conv_w, conv_st,
                     d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
@@ -22397,7 +22565,10 @@ void NemoChonkEngine::run_mixer(
                     d_gdp_ring_slot_, gdp_ring_slots_,
                     d_buf_zgate_, bw.gdp_o_norm, cfg_.norm_eps,
                     d_buf_qkv_, d_buf_g_, d_buf_beta_sig_, cder_ratio,
-                    nullptr, nullptr, pre_conv_out, pre_ssm_out);
+                    nullptr, nullptr, pre_conv_out, pre_ssm_out,
+                    dl_rows_out, dl_v4_m0_out,
+                    (dl_rows_out != nullptr || dl_v4_m0_out != nullptr) ? gdp_deltalog_max_drafts_ : 0,
+                    use_dl_verify ? 1 : 0);
             }
             if (prof_chunk_active_) prof_mark(kProfGdp);
         } else {
@@ -32978,7 +33149,7 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
         throw std::runtime_error("NemoChonkEngine::verify_draft_tokens: engine not initialized");
     }
     NemoChonkVerifyResult res;
-    if (!opt_.enable_spec_verify || gdp_ring_slots_ <= 1 || draft_k <= 0 || !draft_ids ||
+    if (!opt_.enable_spec_verify || (gdp_ring_slots_ <= 1 && !gdp_deltalog_active_) || draft_k <= 0 || !draft_ids ||
         cur_pos_ + draft_k + 1 > max_seq_len_) {
         res.accepted = 0;
         const bool want_lp1 = want_gpu_topk_logprobs(top_logprobs, return_logits, 1);
@@ -33119,7 +33290,9 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
 
     // Zero-Copy GDP State Ring rollback: slot (old_ring_slot + n_acc) % gdp_ring_slots_
     // ALREADY holds exact committed state S_{n_acc} -> 0 bytes D2D copied!
-    if (gdp_wy_shadow_active_ && !gdp_wy_shadow_batch_only_) {
+    if (gdp_deltalog_active_) {
+        commit_gdp_deltalog_verify(M, n_acc);
+    } else if (gdp_wy_shadow_active_ && !gdp_wy_shadow_batch_only_) {
         if (last_verify_ingraph_greedy_commit_) {
             // Device-side in-graph WY commit already ran and flipped d_gdp_wy_committed_idx_ = base ^ 1!
             gdp_wy_host_committed_idx_ = (old_ring_slot & 1) ^ 1;
@@ -33263,7 +33436,7 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens_sampled(
         throw std::runtime_error("NemoChonkEngine::verify_draft_tokens_sampled: masked verify needs can_verify_masked()");
     }
     NemoChonkVerifyResult res;
-    if (!opt_.enable_spec_verify || gdp_ring_slots_ <= 1 || draft_k <= 0 || !draft_ids ||
+    if (!opt_.enable_spec_verify || (gdp_ring_slots_ <= 1 && !gdp_deltalog_active_) || draft_k <= 0 || !draft_ids ||
         cur_pos_ + draft_k + 1 > max_seq_len_) {
         res.accepted = 0;
         res.next_token = eval_step_sampled(
@@ -33407,6 +33580,8 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens_sampled(
         // The verify graph already committed all GDP layers and flipped d_gdp_wy_committed_idx_.
         gdp_wy_host_committed_idx_ = (old_ring_slot & 1) ^ 1;
         gdp_ring_slot_ = gdp_wy_host_committed_idx_;
+    } else if (gdp_deltalog_active_) {
+        commit_gdp_deltalog_verify(M, n_acc);
     } else if (gdp_wy_shadow_active_ && !gdp_wy_shadow_batch_only_) {
         commit_gdp_wy_shadow_verify(old_ring_slot, M, n_acc + 1);
     } else {
@@ -36580,7 +36755,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         const int boundary_pos = (be.b + 1) * PREFIX_BLOCK_TOKENS;
         if (boundary_pos == new_pos) {
             save_prefix_state_at_slot(be.h, boundary_pos, snap_saving_ ? snap_slot() : gdp_ring_slot_, kind);
-        } else if (!(gdp_wy_shadow_active_ && !gdp_wy_shadow_batch_only_) && ring_base_slot >= 0 && boundary_pos > old_pos && boundary_pos < new_pos) {
+        } else if (!gdp_deltalog_active_ && !(gdp_wy_shadow_active_ && !gdp_wy_shadow_batch_only_) && ring_base_slot >= 0 && boundary_pos > old_pos && boundary_pos < new_pos) {
             const int step_idx = boundary_pos - old_pos - 1;
             if (step_idx >= 0 && step_idx < gdp_ring_slots_) {
                 const int exact_slot = (ring_base_slot + step_idx) % gdp_ring_slots_;

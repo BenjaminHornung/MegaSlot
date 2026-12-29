@@ -49,7 +49,11 @@ struct LoraLayout {
 inline constexpr LoraLayout kLoraLayouts[] = {
     {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "128,*,true", "RRRVRWVVVRR", LoraRole::Stage1, 0,
      3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
+    {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "128,*,true,false", "RRRVRWVVVRR", LoraRole::Stage1, 0,
+     3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
     {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "256,1,true", "RRRVRWVVVRR", LoraRole::Stage1, LoraTail::Wide,
+     3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
+    {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "256,1,true,false", "RRRVRWVVVRR", LoraRole::Stage1, LoraTail::Wide,
      3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
     {"runtime_lora_3slot_stage2_mtiled_bt_kernel", "*,64,false", "RRRVRWVVVVVRR", LoraRole::Stage2, 0,
      3, -1, 4, 5, -1, -1, 6, 7, 8, 9, -1, 11, 12},

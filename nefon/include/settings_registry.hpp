@@ -1450,6 +1450,15 @@ inline const std::vector<Spec>& registry() {
                         "Wave-76A Track 2 (F4B): opt-in BF16 V4 bank_micro with 48-CTA tiled kernels + fused combine(m=2)+reentry(m=3) (default 0)"),
         detail::mk_str("NEFON_PREFIX_FP_OVERRIDE", "", nullptr,
                        "Wave-76A Track 2 (Opus #23 IntactKV): optional 32-hex Hash128 override for prefix spill-dir fingerprint matching (use isolated --prefix-spill-dir)"),
+        // ---- Wave-76B registered runtime flags ----
+        detail::mk_bool("NEFON_GDP_DELTALOG", "0",
+                        "Wave-76B Track 1 (Frontier 3): opt-in DeltaLog-GDP3 Stage A (1-slot m=0 in-place + 1-launch 32L commit + DeltaLog V4 READ_ONLY_GHOST, -101 MiB VRAM; default 0)"),
+        detail::mk_bool("NEFON_EXL3_MOE_PF_W2_IU8_215", "0",
+                        "Wave-76B Track 2: opt-in routed-MoE prefill W2 IU8 WMMA for mixed w2_mode==215 & w2_mode==2 (Core v7++; default 0)"),
+        detail::mk_bool("NEFON_EVICT_CAPTURE_GUARD", "1",
+                        "Wave-76B Track 2: guard CostBasedDraftPlanner latency EMA against one-time cold HIP graph-capture spikes (default 1)"),
+        detail::mk_bool("NEFON_LORA_BORN_RULE", "0",
+                        "Wave-76B Track 2 (Modell Top-5 #2): opt-in Born-Rule L2 amplitude gating (sqrt-normalized weights) for multi-slot Runtime LoRA (default 0)"),
     };
     return reg;
 }

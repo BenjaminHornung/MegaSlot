@@ -352,6 +352,102 @@ int main() {
             check(mtp_st.draft_ms[1] == k1_before,
                   "Opus #22 #108: draft cost at K=6 does not mutate K=1");
         }
+
+        // --- Wave-76B: cold-capture outlier guard (live silicon 14.8ms vs 7.4ms bug) ---
+        {
+            // Scenario 1: K=1 is warm at 7.4 ms; first K=2 call hits one-time HIP graph capture (14.8 ms).
+            // Guard must skip latency EMA poisoning while still recording acceptance, and must keep
+            // K=2 competitive instead of trapping the session on K=1.
+            CostBasedDraftPlanner cg;
+            cg.reset_all();
+            cg.record_m1(7.4f);
+            cg.record_m1(7.4f);
+            for (int i = 0; i < 6; ++i) {
+                cg.record_outcome(DraftSource::Mtp, 1, 1, 1.5f, 7.4f, false);
+            }
+            const float k1_warm = cg.verify_cost_ms[1];
+            check(k1_warm < 8.5f, "Cold-capture test setup: K=1 warmed below 8.5 ms");
+            const float k2_seed = cg.verify_cost_ms[2];
+            const float k2_surv0_before = cg.sources[static_cast<int>(DraftSource::Mtp)].surv_ema[0];
+
+            // First-ever K=2 call spikes to 14.8 ms (2.0x K=1!).
+            cg.record_outcome(DraftSource::Mtp, 2, 2, 1.85f, 14.8f, false);
+            check_near(cg.verify_cost_ms[2], k2_seed,
+                       "Cold-capture guard: first-call 14.8 ms K=2 spike does NOT poison verify_cost_ms[2]");
+            check(cg.verify_obs[2] == 0u,
+                  "Cold-capture guard: skipped spike does not increment verify_obs[2]");
+            check((cg.cold_capture_seen_mask & (1u << 2)) != 0u,
+                  "Cold-capture guard: marks K=2 as seen");
+            check(cg.sources[static_cast<int>(DraftSource::Mtp)].surv_ema[0] > k2_surv0_before,
+                  "Cold-capture guard: acceptance EMA IS still updated on capture call");
+
+            // Steady-state second K=2 call at 8.8 ms IS recorded normally.
+            cg.record_outcome(DraftSource::Mtp, 2, 2, 1.85f, 8.8f, false);
+            check(cg.verify_obs[2] == 1u,
+                  "Cold-capture guard: steady second K=2 call updates verify_obs[2]");
+            check(cg.verify_cost_ms[2] < k2_seed,
+                  "Cold-capture guard: steady second K=2 call lowers verify_cost_ms[2]");
+
+            // Scenario 2: Sustained real latency increase (e.g. long-context 14.8 ms across calls)
+            // IS properly tracked after the single first-call skip.
+            CostBasedDraftPlanner cs;
+            cs.reset_all();
+            cs.record_m1(7.4f);
+            for (int i = 0; i < 6; ++i) {
+                cs.record_outcome(DraftSource::Mtp, 1, 1, 1.5f, 7.4f, false);
+            }
+            cs.verify_cost_ms[2] = 9.0f;
+            const float pre_spike = cs.verify_cost_ms[2];
+            cs.record_outcome(DraftSource::Mtp, 2, 1, 1.85f, 14.8f, false); // skipped once
+            check_near(cs.verify_cost_ms[2], pre_spike,
+                       "Cold-capture guard: sustained test skips isolated first spike");
+            for (int i = 0; i < 6; ++i) {
+                cs.record_outcome(DraftSource::Mtp, 2, 1, 1.85f, 14.8f, false);
+            }
+            check(cs.verify_cost_ms[2] > 12.0f,
+                  "Cold-capture guard: sustained real 14.8 ms latency IS tracked");
+
+            // Scenario 3: Opt-out (capture_guard_enabled=false) preserves legacy behavior.
+            CostBasedDraftPlanner co;
+            co.reset_all();
+            co.capture_guard_enabled = false;
+            co.record_m1(7.4f);
+            co.record_outcome(DraftSource::Mtp, 1, 1, 1.5f, 7.4f, false);
+            const float co_seed = co.verify_cost_ms[2];
+            co.record_outcome(DraftSource::Mtp, 2, 1, 1.85f, 14.8f, false);
+            check(co.verify_cost_ms[2] > co_seed,
+                  "Cold-capture guard opt-out records first 14.8 ms spike directly");
+            check(co.verify_obs[2] == 1u,
+                  "Cold-capture guard opt-out increments verify_obs[2]");
+
+            // Scenario 4: Absolute spike guard (>25 ms when t_m1_ms < 15 ms) and reset_session().
+            CostBasedDraftPlanner ca;
+            ca.reset_all();
+            const float k3_seed = ca.verify_cost_ms[3];
+            ca.observe_verify_latency(3, 30.0f);
+            check_near(ca.verify_cost_ms[3], k3_seed,
+                       "Cold-capture guard: >25 ms first spike when t_m1 < 15 ms is skipped");
+            ca.reset_session();
+            check(ca.cold_capture_seen_mask == 0u,
+                  "Cold-capture guard: reset_session clears cold_capture_seen_mask");
+
+            // Scenario 5: Wave-76A live regression: after first K=2 capture spike (14.8 ms vs 7.4 ms K=1),
+            // K=2 stays selectable when acceptance favors it instead of locking on K=1.
+            CostBasedDraftPlanner w76;
+            w76.reset_all();
+            w76.t_m1_ms = 6.2f;
+            w76.verify_cost_ms[0] = 6.2f;
+            w76.m1_obs = 4;
+            w76.verify_cost_ms[1] = 7.4f;
+            w76.verify_obs[1] = 4;
+            w76.verify_cost_ms[2] = 8.4f;
+            w76.verify_obs[2] = 0; // first K=2 call not yet seen
+            w76.record_outcome(DraftSource::Mtp, 2, 2, 1.85f, 14.8f, false);
+            const CostBasedDraftPlanner::Candidate c2[1] = {{DraftSource::Mtp, 2}};
+            const auto d2 = w76.choose_best(c2, 1, /*allow_probe=*/false);
+            check(d2.source == DraftSource::Mtp && d2.k == 2,
+                  "Wave-76A regression: K=2 remains selected after one-time 14.8 ms capture spike");
+        }
     }
 
     if (g_fails == 0) {

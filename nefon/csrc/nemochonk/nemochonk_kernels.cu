@@ -5237,7 +5237,11 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     BatchGdpDeltaOut batch_delta = {},
     const int32_t* __restrict__ d_early_stop = nullptr,
     float* __restrict__ d_pre_conv = nullptr,
-    float* __restrict__ d_pre_ssm = nullptr)
+    float* __restrict__ d_pre_ssm = nullptr,
+    float* __restrict__ dl_rows = nullptr,
+    float* __restrict__ dl_v4_m0 = nullptr,
+    int dl_max_draft_rows = 0,
+    int dl_commit_m0_only = 0)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     static_assert(!READ_ONLY_GHOST || (!MULTI_SLOT && !HAS_BATCH_DELTA && Stage == H3Stage::Full),
@@ -5267,6 +5271,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     const size_t k_dim = static_cast<size_t>(H_V) * num_householder * DK;
     const size_t v_dim = static_cast<size_t>(H_V) * num_householder * DV;
     const size_t C     = q_dim + k_dim + v_dim;
+    const GdpDeltaLogLayout dl_lay = compute_gdp_deltalog_layout(H_V, DK, DV, num_householder, static_cast<int>(C));
+    const bool dl_ghost = READ_ONLY_GHOST && (dl_v4_m0 != nullptr) &&
+        (M == 1 || (dl_rows != nullptr && dl_max_draft_rows >= M - 1));
+    const bool dl_commit_m0 = (!READ_ONLY_GHOST && !MULTI_SLOT && !HAS_BATCH_DELTA && dl_commit_m0_only != 0);
 
     const size_t multi_conv_stride = (conv_hist_stride > 0) ? conv_hist_stride : (C * 3ULL);
     const size_t multi_ssm_stride  = (ssm_hist_stride > 0)  ? ssm_hist_stride  : (static_cast<size_t>(H_V) * DV * DK);
@@ -5440,9 +5448,17 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         const float* qkv_m = qkv_raw + static_cast<size_t>(m) * C;
         const int conv_dst_slot = (cur_slot + m) % ring_slots;
         const int ssm_dst_slot  = (cur_slot + m) % ring_slots;
+        float* dl_w = nullptr;
+        if constexpr (!READ_ONLY_GHOST && !MULTI_SLOT && !HAS_BATCH_DELTA) {
+            if (m == 0) {
+                dl_w = dl_v4_m0;
+            } else if (dl_rows != nullptr && (m - 1) < dl_max_draft_rows) {
+                dl_w = dl_rows + static_cast<size_t>(m - 1) * dl_lay.row_elems;
+            }
+        }
 
         if constexpr (READ_ONLY_GHOST) {
-            if (m > 0) {
+            if (!dl_ghost && m > 0) {
                 // W65B P0 fix (true base_state_ghost):
                 // Row m == 0 already loaded (C_before(0), S_before(0)) from (d_pre_conv, d_pre_ssm).
                 // Row m > 0 must load (C_before(m), S_before(m)) == (C_after_p1(m-1), S_after_p1(m-1)),
@@ -5465,6 +5481,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                 if (emit_draft && batch_delta.qkv_raw != nullptr) {
                     *reinterpret_cast<float4*>(
                         batch_delta.qkv_raw + static_cast<size_t>(draft_idx) * C + qk_c_base) = x;
+                }
+            } else if constexpr (!READ_ONLY_GHOST && !MULTI_SLOT) {
+                if (dl_w != nullptr) {
+                    *reinterpret_cast<float4*>(dl_w + dl_lay.qkv_off + qk_c_base) = x;
                 }
             }
             const float4 y = make_float4(
@@ -5506,6 +5526,11 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                     const size_t kn_off = ((static_cast<size_t>(draft_idx) * H_V + h) * num_householder + (warp - 1)) * DK + (lane << 2);
                     *reinterpret_cast<float4*>(batch_delta.kn + kn_off) = yn;
                 }
+            } else if constexpr (!READ_ONLY_GHOST && !MULTI_SLOT) {
+                if (dl_w != nullptr && warp >= 1) {
+                    const size_t kn_off = (static_cast<size_t>(h) * num_householder + (warp - 1)) * DK + (lane << 2);
+                    *reinterpret_cast<float4*>(dl_w + dl_lay.kn_off + kn_off) = yn;
+                }
             }
         }
 
@@ -5513,6 +5538,13 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             if constexpr (HAS_BATCH_DELTA) {
                 if (draft_idx < 0)
                     flush_state_to(conv_state + static_cast<size_t>(slot_m) * multi_conv_stride, nullptr);
+            } else if constexpr (!READ_ONLY_GHOST && !MULTI_SLOT) {
+                if (dl_commit_m0 && m == 0 && is_qk_warp) {
+                    float4* sp = reinterpret_cast<float4*>(conv_cur + static_cast<size_t>(qk_c_base) * 3ULL);
+                    sp[0] = make_float4(qk_h0.x, qk_h1.x, qk_h2.x, qk_h0.y);
+                    sp[1] = make_float4(qk_h1.y, qk_h2.y, qk_h0.z, qk_h1.z);
+                    sp[2] = make_float4(qk_h2.z, qk_h0.w, qk_h1.w, qk_h2.w);
+                }
             }
             continue;
         }
@@ -5532,6 +5564,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             if constexpr (HAS_BATCH_DELTA) {
                 if (emit_draft && batch_delta.qkv_raw != nullptr) {
                     batch_delta.qkv_raw[static_cast<size_t>(draft_idx) * C + v_c] = x;
+                }
+            } else if constexpr (!READ_ONLY_GHOST && !MULTI_SLOT) {
+                if (dl_w != nullptr) {
+                    dl_w[dl_lay.qkv_off + v_c] = x;
                 }
             }
             s_v[v_u][v_d] = silu_safe(fmaf(vw0, vh0, fmaf(vw1, vh1, fmaf(vw2, vh2, vw3 * x))));
@@ -5563,6 +5599,10 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             if constexpr (HAS_BATCH_DELTA) {
                 if (emit_draft && dv_half == 0) {
                     batch_delta.g_exp[static_cast<size_t>(draft_idx) * H_V + h] = ge_out;
+                }
+            } else if constexpr (!READ_ONLY_GHOST && !MULTI_SLOT) {
+                if (dl_w != nullptr && dv_half == 0) {
+                    dl_w[dl_lay.g_off + h] = ge_out;
                 }
             }
         }
@@ -5640,6 +5680,12 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                         dv_dst[r0] = dv0;
                         dv_dst[r1] = dv1;
                     }
+                } else if constexpr (!READ_ONLY_GHOST && !MULTI_SLOT) {
+                    if (dl_w != nullptr && ln == 0) {
+                        float* dv_dst = dl_w + dl_lay.dv_off + (static_cast<size_t>(h) * num_householder + u) * DV;
+                        dv_dst[r0] = dv0;
+                        dv_dst[r1] = dv1;
+                    }
                 }
                 s0a.x = fmaf(dv0, k0.x, s0a.x); s0a.y = fmaf(dv0, k0.y, s0a.y);
                 s0a.z = fmaf(dv0, k0.z, s0a.z); s0a.w = fmaf(dv0, k0.w, s0a.w);
@@ -5672,13 +5718,17 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             out_f32[out_base + r1] = op1;
         }
 
-        // E. Save SSM rollback snapshot (or immediate in-place commit for row_k==0 in Batch-MTP)
+        // E. Save SSM rollback snapshot (or immediate in-place commit for row_k==0 in Batch-MTP / m==0 in DeltaLog-GDP3)
         if constexpr (!READ_ONLY_GHOST) {
             if constexpr (MULTI_SLOT && HAS_BATCH_DELTA) {
                 if (draft_idx < 0) {
                     flush_state_to(
                         conv_state + static_cast<size_t>(slot_m) * multi_conv_stride,
                         ssm_state  + static_cast<size_t>(slot_m) * multi_ssm_stride);
+                }
+            } else if constexpr (!MULTI_SLOT && !HAS_BATCH_DELTA) {
+                if (dl_commit_m0 && m == 0) {
+                    flush_state_to(conv_cur, ssm_cur);
                 }
             }
             if (ssm_ring_save) {
@@ -5711,6 +5761,50 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             }
         }
 
+        if constexpr (READ_ONLY_GHOST) {
+            // DeltaLog-GDP3: advance (s0a..s1b, qk_h, vh) in registers from Pass-1's compact DeltaLog
+            // (0-ULP bit-exact to Pass-1's S_before(m+1), C_before(m+1); zero HBM state reload or write!).
+            if (dl_ghost && m + 1 < M) {
+                const float* p1_row = (m == 0)
+                    ? dl_v4_m0
+                    : (dl_rows + static_cast<size_t>(m - 1) * dl_lay.row_elems);
+                const float* p1_kn  = p1_row + dl_lay.kn_off;
+                const float* p1_dv  = p1_row + dl_lay.dv_off;
+                const float* p1_gep = p1_row + dl_lay.g_off;
+                const float* p1_qkv = p1_row + dl_lay.qkv_off;
+
+                const float p1_ge = p1_gep[h];
+                s0a.x *= p1_ge; s0a.y *= p1_ge; s0a.z *= p1_ge; s0a.w *= p1_ge;
+                s0b.x *= p1_ge; s0b.y *= p1_ge; s0b.z *= p1_ge; s0b.w *= p1_ge;
+                s1a.x *= p1_ge; s1a.y *= p1_ge; s1a.z *= p1_ge; s1a.w *= p1_ge;
+                s1b.x *= p1_ge; s1b.y *= p1_ge; s1b.z *= p1_ge; s1b.w *= p1_ge;
+                for (int u = 0; u < num_householder; ++u) {
+                    const size_t k_off = (static_cast<size_t>(h) * num_householder + u) * DK + c0;
+                    const float4 k0 = *reinterpret_cast<const float4*>(p1_kn + k_off);
+                    const float4 k1 = *reinterpret_cast<const float4*>(p1_kn + k_off + 4);
+                    const float* dv_u = p1_dv + (static_cast<size_t>(h) * num_householder + u) * DV;
+                    const float dv0 = dv_u[r0];
+                    const float dv1 = dv_u[r1];
+                    s0a.x = fmaf(dv0, k0.x, s0a.x); s0a.y = fmaf(dv0, k0.y, s0a.y);
+                    s0a.z = fmaf(dv0, k0.z, s0a.z); s0a.w = fmaf(dv0, k0.w, s0a.w);
+                    s0b.x = fmaf(dv0, k1.x, s0b.x); s0b.y = fmaf(dv0, k1.y, s0b.y);
+                    s0b.z = fmaf(dv0, k1.z, s0b.z); s0b.w = fmaf(dv0, k1.w, s0b.w);
+                    s1a.x = fmaf(dv1, k0.x, s1a.x); s1a.y = fmaf(dv1, k0.y, s1a.y);
+                    s1a.z = fmaf(dv1, k0.z, s1a.z); s1a.w = fmaf(dv1, k0.w, s1a.w);
+                    s1b.x = fmaf(dv1, k1.x, s1b.x); s1b.y = fmaf(dv1, k1.y, s1b.y);
+                    s1b.z = fmaf(dv1, k1.z, s1b.z); s1b.w = fmaf(dv1, k1.w, s1b.w);
+                }
+                if (is_qk_warp) {
+                    const float4 p1_x = *reinterpret_cast<const float4*>(p1_qkv + qk_c_base);
+                    qk_h0 = qk_h1; qk_h1 = qk_h2; qk_h2 = p1_x;
+                }
+                if (is_v_thr) {
+                    const float p1_vx = p1_qkv[v_c];
+                    vh0 = vh1; vh1 = vh2; vh2 = p1_vx;
+                }
+            }
+        }
+
         if (m + 1 < M) {
             __syncthreads();
         }
@@ -5728,7 +5822,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             }
         }
     } else {
-        if (!conv_ring_save) {
+        if (!conv_ring_save && !dl_commit_m0) {
             if (is_qk_warp) {
                 float4* sp = reinterpret_cast<float4*>(conv_cur + static_cast<size_t>(qk_c_base) * 3ULL);
                 sp[0] = make_float4(qk_h0.x, qk_h1.x, qk_h2.x, qk_h0.y);
@@ -5740,7 +5834,7 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                 vs[0] = vh0; vs[1] = vh1; vs[2] = vh2;
             }
         }
-        if (!prep && !ssm_ring_save) {
+        if (!prep && !ssm_ring_save && !dl_commit_m0) {
             *reinterpret_cast<float4*>(ssm_cur + ssm_off0)     = s0a;
             *reinterpret_cast<float4*>(ssm_cur + ssm_off0 + 4) = s0b;
             *reinterpret_cast<float4*>(ssm_cur + ssm_off1)     = s1a;
@@ -5868,6 +5962,142 @@ void gdp_batch_delta_commit_kernel(
             const float x = delta.qkv_raw[static_cast<size_t>(d_idx) * C + c];
             for (int k = 0; k + 1 < state_len; ++k) st[k] = st[k + 1];
             st[state_len - 1] = x;
+        }
+    }
+}
+
+// Wave-76B Frontier 3: single 32-layer mega-kernel committing DeltaLog rows j=0..n_acc-1
+// (corresponding to verify rows m=1..n_acc) in-place onto single-slot SSM and conv state.
+// Grid: dim3(H_V * 4, num_layers) = dim3(96, 32) = 3,072 CTAs across 48 WGPs; Block: 256 threads.
+// All parameters are plain pointers/ints so graph_any_order classifies zero Arg::Opaque and zero globals.
+template <int R_FIXED, bool ALIGNED16>
+__global__ __launch_bounds__(256)
+void gdp_deltalog_commit_all32_kernel(
+    float* __restrict__ ssm_state_slot0,
+    float* __restrict__ conv_state_slot0,
+    const float* __restrict__ dl_base,
+    int num_layers,
+    int n_acc,
+    int max_draft_rows,
+    int H_V,
+    int C,
+    int conv_k,
+    int ssm_layer_elems,
+    int conv_layer_elems,
+    int dl_row_elems,
+    int dl_layer_elems,
+    int R_dyn)
+{
+    constexpr int DK = 128;
+    constexpr int DV = 64;
+    constexpr int ROWS_PER_CTA = DV / 4; // 16 DV rows/CTA
+
+    if (n_acc <= 0) return;
+    const int g = static_cast<int>(blockIdx.y);
+    if (g >= num_layers) return;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int n_ssm_blocks = H_V * 4;
+    if (bx >= n_ssm_blocks) return;
+
+    const int R = (R_FIXED > 0) ? R_FIXED : R_dyn;
+    const GdpDeltaLogLayout dl_lay = compute_gdp_deltalog_layout(H_V, DK, DV, R, C);
+    const int eff_acc = (n_acc < max_draft_rows) ? n_acc : max_draft_rows;
+    if (eff_acc <= 0) return;
+
+    const float* dl_layer = dl_base + static_cast<size_t>(g) * static_cast<size_t>(dl_layer_elems);
+    const int tid = threadIdx.x;
+    const int h = bx >> 2;
+    const int s = bx & 3;
+    const int row_local = tid >> 4; // 0..15
+    const int ln = tid & 15;        // 0..15
+    const int c0 = ln << 3;         // 0, 8, ..., 120
+    const int dv_row = s * ROWS_PER_CTA + row_local;
+
+    const size_t ssm_off = static_cast<size_t>(g) * static_cast<size_t>(ssm_layer_elems)
+                         + (static_cast<size_t>(h) * DV + dv_row) * DK + c0;
+    float* s_ptr = ssm_state_slot0 + ssm_off;
+
+    if constexpr (ALIGNED16) {
+        float4 s0 = *reinterpret_cast<const float4*>(s_ptr);
+        float4 s1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+        for (int j = 0; j < eff_acc; ++j) {
+            const float* row_p = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems);
+            const float ge = row_p[dl_lay.g_off + h];
+            s0.x *= ge; s0.y *= ge; s0.z *= ge; s0.w *= ge;
+            s1.x *= ge; s1.y *= ge; s1.z *= ge; s1.w *= ge;
+            const float* kn_base = row_p + dl_lay.kn_off + static_cast<size_t>(h) * static_cast<size_t>(R) * DK + c0;
+            const float* dv_base = row_p + dl_lay.dv_off + static_cast<size_t>(h) * static_cast<size_t>(R) * DV + dv_row;
+            if constexpr (R_FIXED > 0) {
+#pragma unroll
+                for (int u = 0; u < R_FIXED; ++u) {
+                    const float4 k0 = *reinterpret_cast<const float4*>(kn_base + u * DK);
+                    const float4 k1 = *reinterpret_cast<const float4*>(kn_base + u * DK + 4);
+                    const float dvu = dv_base[u * DV];
+                    s0.x = fmaf(dvu, k0.x, s0.x); s0.y = fmaf(dvu, k0.y, s0.y);
+                    s0.z = fmaf(dvu, k0.z, s0.z); s0.w = fmaf(dvu, k0.w, s0.w);
+                    s1.x = fmaf(dvu, k1.x, s1.x); s1.y = fmaf(dvu, k1.y, s1.y);
+                    s1.z = fmaf(dvu, k1.z, s1.z); s1.w = fmaf(dvu, k1.w, s1.w);
+                }
+            } else {
+                for (int u = 0; u < R; ++u) {
+                    const float4 k0 = *reinterpret_cast<const float4*>(kn_base + u * DK);
+                    const float4 k1 = *reinterpret_cast<const float4*>(kn_base + u * DK + 4);
+                    const float dvu = dv_base[u * DV];
+                    s0.x = fmaf(dvu, k0.x, s0.x); s0.y = fmaf(dvu, k0.y, s0.y);
+                    s0.z = fmaf(dvu, k0.z, s0.z); s0.w = fmaf(dvu, k0.w, s0.w);
+                    s1.x = fmaf(dvu, k1.x, s1.x); s1.y = fmaf(dvu, k1.y, s1.y);
+                    s1.z = fmaf(dvu, k1.z, s1.z); s1.w = fmaf(dvu, k1.w, s1.w);
+                }
+            }
+        }
+        *reinterpret_cast<float4*>(s_ptr)     = s0;
+        *reinterpret_cast<float4*>(s_ptr + 4) = s1;
+    } else {
+        float sv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sv[i] = s_ptr[i];
+        for (int j = 0; j < eff_acc; ++j) {
+            const float* row_p = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems);
+            const float ge = row_p[dl_lay.g_off + h];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sv[i] *= ge;
+            const float* kn_base = row_p + dl_lay.kn_off + static_cast<size_t>(h) * static_cast<size_t>(R) * DK + c0;
+            const float* dv_base = row_p + dl_lay.dv_off + static_cast<size_t>(h) * static_cast<size_t>(R) * DV + dv_row;
+            for (int u = 0; u < R; ++u) {
+                const float dvu = dv_base[u * DV];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sv[i] = fmaf(dvu, kn_base[u * DK + i], sv[i]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s_ptr[i] = sv[i];
+    }
+
+    if (conv_state_slot0 != nullptr && conv_k > 1) {
+        const int state_len = conv_k - 1;
+        float* c_layer = conv_state_slot0 + static_cast<size_t>(g) * static_cast<size_t>(conv_layer_elems);
+        const int c_stride = n_ssm_blocks * 256;
+        for (int c = bx * 256 + tid; c < C; c += c_stride) {
+            float* st = c_layer + static_cast<size_t>(c) * static_cast<size_t>(state_len);
+            if (state_len == 3) {
+                float h0 = st[0], h1 = st[1], h2 = st[2];
+                for (int j = 0; j < eff_acc; ++j) {
+                    const float* p_qkv = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems) + dl_lay.qkv_off;
+                    h0 = h1;
+                    h1 = h2;
+                    h2 = p_qkv[c];
+                }
+                st[0] = h0; st[1] = h1; st[2] = h2;
+            } else {
+                for (int j = 0; j < eff_acc; ++j) {
+                    const float* p_qkv = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems) + dl_lay.qkv_off;
+                    const float x = p_qkv[c];
+                    for (int k = 0; k + 1 < state_len; ++k) st[k] = st[k + 1];
+                    st[state_len - 1] = x;
+                }
+            }
         }
     }
 }
@@ -19683,7 +19913,11 @@ void launch_gdp_decode_fused_h3(
     const int32_t* d_gdp_slot_ids,
     const BatchGdpDeltaOut* batch_delta,
     float* d_pre_conv_out,
-    float* d_pre_ssm_out)
+    float* d_pre_ssm_out,
+    float* dl_rows,
+    float* dl_v4_m0,
+    int dl_max_draft_rows,
+    int dl_commit_m0_only)
 {
     if (M <= 0 || H_QK <= 0 || H_V <= 0 || DK <= 0 || DV <= 0 || num_householder <= 0 || conv_k <= 0) {
         return;
@@ -19728,6 +19962,9 @@ void launch_gdp_decode_fused_h3(
             ((reinterpret_cast<uintptr_t>(d_pre_ssm_out) & 15u) == 0u) &&
             (d_pre_conv_out != conv_state_f32) &&
             (d_pre_ssm_out != ssm_state_f32);
+        const bool dl_ok =
+            (dl_rows == nullptr || ((reinterpret_cast<uintptr_t>(dl_rows) & 15u) == 0u)) &&
+            (dl_v4_m0 == nullptr || ((reinterpret_cast<uintptr_t>(dl_v4_m0) & 15u) == 0u));
         auto launch = [&]<bool Multi, bool Delta>() {
             auto run = [&]<H3Stage Stage>(int blocks, int threads) {
                 gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage><<<blocks, threads, 0, stream>>>(
@@ -19740,7 +19977,11 @@ void launch_gdp_decode_fused_h3(
                     d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{},
                     nullptr,
                     (!Multi && pre_save_ok) ? d_pre_conv_out : nullptr,
-                    (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr);
+                    (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr,
+                    (!Multi && !Delta && dl_ok) ? dl_rows : nullptr,
+                    (!Multi && !Delta && dl_ok) ? dl_v4_m0 : nullptr,
+                    (!Multi && !Delta && dl_ok) ? dl_max_draft_rows : 0,
+                    (!Multi && !Delta && dl_ok) ? dl_commit_m0_only : 0);
             };
             if (split) {
                 run.template operator()<H3Stage::PrepareQK>(H_V, 32 * (num_householder + 1));
@@ -19809,7 +20050,10 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     size_t ssm_hist_stride,
     const int32_t* d_early_stop,
     const float* d_pre_conv_in,
-    const float* d_pre_ssm_in)
+    const float* d_pre_ssm_in,
+    const float* dl_rows_in,
+    const float* dl_v4_m0_in,
+    int dl_max_draft_rows)
 {
     if (M < 1 || M > 8 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
         DK != 128 || DV != 64 || conv_k != 4 ||
@@ -19820,16 +20064,26 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
         d_pre_conv_in == nullptr || d_pre_ssm_in == nullptr) {
         return false;
     }
-    if (ring_slots > 1 && d_ring_slot != nullptr &&
-        (conv_hist_stride == 0 || ssm_hist_stride == 0 ||
-         ((conv_hist_stride | ssm_hist_stride) & 3u) != 0u)) {
-        return false;
-    }
-    // W65B P0: row 0 loads (d_pre_conv_in, d_pre_ssm_in), and rows m=1..M-1 load Pass-1 ring snapshots
-    // at (cur_slot + m - 1) % ring_slots (strictly < M distinct slots, wraparound-safe for ring_slots >= M).
-    if (M > 1 && (ring_slots < M || d_ring_slot == nullptr ||
-                  conv_hist_stride == 0 || ssm_hist_stride == 0)) {
-        return false;
+    const bool use_deltalog_ghost =
+        (dl_v4_m0_in != nullptr) &&
+        (M == 1 || (dl_rows_in != nullptr && dl_max_draft_rows >= M - 1));
+    if (use_deltalog_ghost) {
+        if (((reinterpret_cast<uintptr_t>(dl_v4_m0_in) & 15u) != 0u) ||
+            (M > 1 && (reinterpret_cast<uintptr_t>(dl_rows_in) & 15u) != 0u)) {
+            return false;
+        }
+    } else {
+        if (ring_slots > 1 && d_ring_slot != nullptr &&
+            (conv_hist_stride == 0 || ssm_hist_stride == 0 ||
+             ((conv_hist_stride | ssm_hist_stride) & 3u) != 0u)) {
+            return false;
+        }
+        // W65B P0: row 0 loads (d_pre_conv_in, d_pre_ssm_in), and rows m=1..M-1 load Pass-1 ring snapshots
+        // at (cur_slot + m - 1) % ring_slots (strictly < M distinct slots, wraparound-safe for ring_slots >= M).
+        if (M > 1 && (ring_slots < M || d_ring_slot == nullptr ||
+                      conv_hist_stride == 0 || ssm_hist_stride == 0)) {
+            return false;
+        }
     }
     const uintptr_t algn =
         reinterpret_cast<uintptr_t>(qkv_raw_f32) |
@@ -19840,12 +20094,12 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
         reinterpret_cast<uintptr_t>(d_pre_ssm_in);
     if ((algn & 15u) != 0u) return false;
 
-    const int eff_ring_slots = (ring_slots > 1 && d_ring_slot != nullptr) ? ring_slots : 1;
+    const int eff_ring_slots = (!use_deltalog_ghost && ring_slots > 1 && d_ring_slot != nullptr) ? ring_slots : 1;
     const size_t eff_conv_stride = (eff_ring_slots > 1) ? conv_hist_stride : 0;
     const size_t eff_ssm_stride  = (eff_ring_slots > 1) ? ssm_hist_stride : 0;
     const int32_t* eff_d_ring    = (eff_ring_slots > 1) ? d_ring_slot : nullptr;
 
-    // Safe const_cast: READ_ONLY_GHOST=true statically compiles out every store to conv/ssm/pre state.
+    // Safe const_cast: READ_ONLY_GHOST=true statically compiles out every store to conv/ssm/pre/deltalog state.
     gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true><<<H_V, 512, 0, stream>>>(
         qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
         decay_raw, beta_raw, a_log, dt_bias,
@@ -19853,7 +20107,68 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
         const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
         nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
         z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop,
-        const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in));
+        const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
+        use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
+        use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
+        use_deltalog_ghost ? dl_max_draft_rows : 0,
+        0);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_gdp_deltalog_commit_all32(
+    float* ssm_state_slot0,
+    float* conv_state_slot0,
+    const float* dl_base,
+    int num_layers,
+    int n_acc,
+    int max_draft_rows,
+    int H_V, int DK, int DV, int R, int C, int conv_k,
+    cudaStream_t stream)
+{
+    if (n_acc <= 0) return true;
+    if (num_layers <= 0 || H_V <= 0 || DK != 128 || DV != 64 || R <= 0 || R > 8 ||
+        C <= 0 || conv_k <= 1 || max_draft_rows < n_acc ||
+        ssm_state_slot0 == nullptr || dl_base == nullptr) {
+        return false;
+    }
+    const GdpDeltaLogLayout dl_lay = compute_gdp_deltalog_layout(H_V, DK, DV, R, C);
+    const size_t ssm_layer_elems = static_cast<size_t>(H_V) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
+    const size_t conv_layer_elems = static_cast<size_t>(C) * static_cast<size_t>(conv_k - 1);
+    const size_t dl_layer_elems = static_cast<size_t>(max_draft_rows) * dl_lay.row_elems;
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(ssm_state_slot0) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dl_base) & 15u) == 0u) &&
+        ((ssm_layer_elems & 3u) == 0u) &&
+        ((dl_lay.row_elems & 3u) == 0u);
+    const dim3 grid(static_cast<unsigned int>(H_V * 4), static_cast<unsigned int>(num_layers));
+    const dim3 block(256);
+    if (R == 3) {
+        if (aligned16) {
+            gdp_deltalog_commit_all32_kernel<3, true><<<grid, block, 0, stream>>>(
+                ssm_state_slot0, conv_state_slot0, dl_base,
+                num_layers, n_acc, max_draft_rows, H_V, C, conv_k,
+                static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+                static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R);
+        } else {
+            gdp_deltalog_commit_all32_kernel<3, false><<<grid, block, 0, stream>>>(
+                ssm_state_slot0, conv_state_slot0, dl_base,
+                num_layers, n_acc, max_draft_rows, H_V, C, conv_k,
+                static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+                static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R);
+        }
+    } else if (aligned16) {
+        gdp_deltalog_commit_all32_kernel<0, true><<<grid, block, 0, stream>>>(
+            ssm_state_slot0, conv_state_slot0, dl_base,
+            num_layers, n_acc, max_draft_rows, H_V, C, conv_k,
+            static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+            static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R);
+    } else {
+        gdp_deltalog_commit_all32_kernel<0, false><<<grid, block, 0, stream>>>(
+            ssm_state_slot0, conv_state_slot0, dl_base,
+            num_layers, n_acc, max_draft_rows, H_V, C, conv_k,
+            static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+            static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

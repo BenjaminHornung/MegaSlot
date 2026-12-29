@@ -5051,6 +5051,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     }
     const bool can_gaad = (rt_turbo >= 1) && gaad.enabled();
     // P2-4: Reuse server-level planner so learned hardware costs persist across requests.
+    static const bool evict_capture_guard = []() {
+        const char* s = hf::env::get("NEFON_EVICT_CAPTURE_GUARD");
+        if (!s || !s[0]) return true;
+        return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
+    }();
+    evict_planner_.capture_guard_enabled = evict_capture_guard;
     evict_planner_.reset_session();
     auto& evict_planner = evict_planner_;
 
