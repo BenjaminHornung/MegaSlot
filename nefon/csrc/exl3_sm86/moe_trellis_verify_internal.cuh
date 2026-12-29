@@ -1482,8 +1482,11 @@ static inline void launch_exl3_splitk_nw8_f32(
     int M, int K, int N, int k_grid,
     const int32_t* d_early_stop, int done_bank, LoraTail order = {}
 ) {
+    // W80A P0-1: Patch 01 rolled wide_res_rows.cuh (SgprUniDefer1) fits HAS_TAIL=true, HAS_LORA=false
+    // well below gfx1100's 32 KiB L0 I-cache and fuses all 32 V4 early-stop residual updates, so
+    // need_tail no longer excludes d_early_stop != nullptr. Keep d_early_stop == nullptr on need_lora
+    // because Patch-L intentionally skips V4 early-stop projections.
     const bool need_tail = exl3_splitk_tail_fusion_enabled() &&
-                           (d_early_stop == nullptr) &&
                            (N == kWideResTailH);
     const bool need_lora = any_order::lora_tail_enabled() &&
                            (d_early_stop == nullptr) &&

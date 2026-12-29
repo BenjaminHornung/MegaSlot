@@ -5383,6 +5383,11 @@ static __global__ __launch_bounds__(256) void v4_bf16_combine_s2_t12_kernel(
     }
 
     if constexpr (!kRunEpi) {
+        // W80: Persist s_p_norm[m][0..2] in unused tmp_norm[m, tile=0, 5..7] so
+        // v4_bf16_combine_epi_reentry_s1_t12_kernel never reads tmp_part across peer CTAs.
+        if (tile == 0 && tid < kNumStreams) {
+            tmp_norm[static_cast<size_t>(m * kBf16Tiles) * kBf16NormStride + 5 + tid] = s_p_norm[tid];
+        }
         return;
     } else {
         __syncthreads();
@@ -5498,9 +5503,8 @@ static __global__ __launch_bounds__(256) void v4_bf16_combine_epi_reentry_s1_t12
     __shared__ float s_cscale[kNumStreams];
     __shared__ int s_do_skip;
 
-    // Need p_norm[s] directly from P_inout? Notice tmp_part[m][0..11][3+s] STILL holds m=2's spq[s]
-    // until we overwrite tmp_part below! Read it right here before writing reentry(m=3) partials!
-    const float* pt_base = tmp_part + static_cast<size_t>(m * kBf16Tiles) * kBf16PartStride;
+    // W80: Read p_norm[0..2] from tmp_norm[m, 0, 5..7] written by combine_s2_t12_kernel<!kRunEpi>.
+    // Do NOT read tmp_part across peer tiles: tiles below overwrite tmp_part[m, tile, ...] concurrently (WAR/NaN race).
     const float* nm_base = tmp_norm + static_cast<size_t>(m * kBf16Tiles) * kBf16NormStride;
     const bool check_skip = (micro_skip_tau > 0.0f && micro_skip_tau <= 1.0f);
     if (tid == 0) {
@@ -5514,13 +5518,13 @@ static __global__ __launch_bounds__(256) void v4_bf16_combine_epi_reentry_s1_t12
         if (tile == 0 && d_skip_flags != nullptr) d_skip_flags[m] = do_skip ? 1u : 0u;
     }
     if (tid < kNumStreams) {
-        float spq = 0.0f, zt = 0.0f;
+        float zt = 0.0f;
         for (int t = 0; t < kBf16Tiles; ++t) {
-            spq += pt_base[t * kBf16PartStride + 3 + tid];
             zt += nm_base[t * kBf16NormStride + tid];
         }
+        const float p_norm = nm_base[5 + tid];
         const float step_scale = kAlphaStep * eta_m2[pair_slot] * g_tanh;
-        s_cscale[tid] = fminf(1.0f, (kRldMax * fmaxf(sqrtf(spq), kRmsEps)) / fmaxf(sqrtf(zt), kRmsEps)) * step_scale;
+        s_cscale[tid] = fminf(1.0f, (kRldMax * p_norm) / fmaxf(sqrtf(zt), kRmsEps)) * step_scale;
     }
     __syncthreads();
 
@@ -5562,6 +5566,934 @@ static __global__ __launch_bounds__(256) void v4_bf16_combine_epi_reentry_s1_t12
         }
         if (tid == 0) pt[s] = d_reduce_part8(s_red);
         __syncthreads();
+    }
+}
+
+// ============================================================================
+// Wave-80C (NEFON_V4_W80_FUSED=1): M-shared BF16 bank_micro (grid=12, M<=4),
+// native d_row_mask restoration, fold_m2_wr(u1+u2) for LC-DMoE, and WAR-free
+// combine_epi_reentry_s1 (p_norm stored in tmp_norm[m, tile=0, 5..7]).
+// All kernel signatures use raw pointers & scalars only (0 Arg::Opaque, 0 globals).
+// ============================================================================
+
+__device__ __forceinline__ float d_warp_max_f32(float v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down(v, off, 32));
+#else
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off, 32));
+#endif
+    return v;
+}
+
+template <bool kHasPendingWr, int M_CAP>
+static __global__ __launch_bounds__(256) void w80_v4_bf16_reentry_mshared_s1_kernel(
+    const uint16_t* __restrict__ s_in_hi,
+    const uint8_t*  __restrict__ s_in_lo,
+    float*          __restrict__ P_out,
+    const uint16_t* __restrict__ erase0_bf16,
+    const uint16_t* __restrict__ reentry_down_bf16,
+    float*          __restrict__ tmp_part,
+    const float*    __restrict__ pending_upd1,
+    const float*    __restrict__ pending_upd2,
+    const float*    __restrict__ pending_wl,
+    const float*    __restrict__ pending_retl,
+    float           pending_max_forget,
+    int             M,
+    const int32_t*  __restrict__ d_early_stop)
+{
+    static_assert(M_CAP >= 1 && M_CAP <= 4, "M_CAP in [1, 4]");
+    if (d_early_stop != nullptr && d_early_stop[0] != 0) return;
+
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int d    = tile * kBf16TileCols + tid;
+
+    __shared__ float s_wr_w[kNumStreams];
+    __shared__ float s_wr_ret[kNumStreams];
+    __shared__ float s_part[kMicroHid + kMicroRank][8];
+    __shared__ float s_red[8];
+
+    if constexpr (kHasPendingWr) {
+        if (tid < kNumStreams) {
+            s_wr_w[tid]   = 2.0f * d_sigmoid(pending_wl[tid]);
+            s_wr_ret[tid] = 1.0f - pending_max_forget * d_sigmoid_neg(pending_retl[tid]);
+        }
+        __syncthreads();
+    }
+
+    float u_col[M_CAP];
+    if constexpr (kHasPendingWr) {
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < M) {
+                const size_t uoff = static_cast<size_t>(m) * kDim + static_cast<size_t>(d);
+                u_col[m] = pending_upd1[uoff] + (pending_upd2 != nullptr ? pending_upd2[uoff] : 0.0f);
+            } else {
+                u_col[m] = 0.0f;
+            }
+        }
+    }
+
+    #pragma unroll 1
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int idx = s * kDim + d;
+        float v[M_CAP];
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < M) {
+                const size_t off = static_cast<size_t>(m) * kFlatDim + static_cast<size_t>(idx);
+                float val = unpack24(s_in_hi[off], s_in_lo[off]);
+                if constexpr (kHasPendingWr) val = d_round24(fmaf(val, s_wr_ret[s], u_col[m] * s_wr_w[s]));
+                v[m] = val;
+                if (P_out != nullptr) P_out[off] = val;
+            } else {
+                v[m] = 0.0f;
+            }
+        }
+        float e0_w[kMicroHid];
+        #pragma unroll
+        for (int r = 0; r < kMicroHid; ++r)
+            e0_w[r] = bf16_u16_to_f32(erase0_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+        float rd_w[kMicroRank];
+        #pragma unroll
+        for (int r = 0; r < kMicroRank; ++r)
+            rd_w[r] = bf16_u16_to_f32(reentry_down_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+
+        #pragma unroll 1
+        for (int m = 0; m < M; ++m) {
+            float* pt = tmp_part + static_cast<size_t>(m * kBf16Tiles + tile) * kBf16PartStride;
+            const float vm = v[m];
+            const float sq = d_warp_sum_f32(vm * vm);
+            if (lane == 0) s_red[warp] = sq;
+            #pragma unroll
+            for (int r = 0; r < kMicroHid; ++r) {
+                const float ws = d_warp_sum_f32(e0_w[r] * vm);
+                if (lane == 0) s_part[r][warp] = ws;
+            }
+            #pragma unroll
+            for (int r = 0; r < kMicroRank; ++r) {
+                const float ws = d_warp_sum_f32(rd_w[r] * vm);
+                if (lane == 0) s_part[kMicroHid + r][warp] = ws;
+            }
+            __syncthreads();
+            if (tid < kMicroHid + kMicroRank) {
+                const float sum = d_reduce_part8(s_part[tid]);
+                if (tid < kMicroHid) pt[3 + s * kMicroHid + tid] = sum;
+                else pt[51 + s * kMicroRank + (tid - kMicroHid)] = sum;
+            }
+            if (tid == 0) pt[s] = d_reduce_part8(s_red);
+            __syncthreads();
+        }
+    }
+}
+
+template <bool kFusedRead, bool kHasPendingWr, int M_CAP>
+static __global__ __launch_bounds__(256) void w80_v4_bf16_reentry_mshared_s2_kernel(
+    const uint16_t* s_in_hi,
+    const uint8_t*  s_in_lo,
+    const float*    __restrict__ P_in,
+    uint16_t*       s_out_hi,
+    uint8_t*        s_out_lo,
+    const float*    __restrict__ tmp_part,
+    float*          __restrict__ tmp_norm,
+    float*          __restrict__ tmp_va,
+    float*          __restrict__ tmp_vb,
+    int32_t*        __restrict__ tmp_done,
+    const float*    __restrict__ erase0_b,
+    const float*    __restrict__ reentry_down_b,
+    const uint16_t* __restrict__ reentry_up_bf16,
+    const uint16_t* __restrict__ erase2_bf16,
+    const float*    __restrict__ erase2_b,
+    float           g_tanh,
+    float           abs_g_tanh,
+    int             pair_slot,
+    int             M,
+    const float*    __restrict__ read_logit,
+    const float*    __restrict__ norm_w,
+    float*          __restrict__ d_mixed_out,
+    float           norm_eps,
+    const float*    __restrict__ pending_upd1,
+    const float*    __restrict__ pending_upd2,
+    const float*    __restrict__ pending_wl,
+    const float*    __restrict__ pending_retl,
+    float           pending_max_forget,
+    const int32_t*  __restrict__ d_early_stop)
+{
+    static_assert(M_CAP >= 1 && M_CAP <= 4, "M_CAP in [1, 4]");
+    const bool es = (d_early_stop != nullptr && d_early_stop[0] != 0);
+    if (es && !kHasPendingWr) return;
+
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int d    = tile * kBf16TileCols + tid;
+
+    __shared__ float s_wr_w[kNumStreams];
+    __shared__ float s_wr_ret[kNumStreams];
+    __shared__ float s_inv[M_CAP][kNumStreams];
+    __shared__ float s_er[M_CAP][kMicroHid];
+    __shared__ float s_rd[M_CAP][kMicroRank];
+    __shared__ float s_part[2][8];
+    __shared__ float s_red[8];
+    __shared__ float s_r[kNumStreams];
+    __shared__ int   s_is_last;
+
+    if (es) {
+        if constexpr (kHasPendingWr) {
+            if (tid < kNumStreams) {
+                s_wr_w[tid]   = 2.0f * d_sigmoid(pending_wl[tid]);
+                s_wr_ret[tid] = 1.0f - pending_max_forget * d_sigmoid_neg(pending_retl[tid]);
+            }
+            __syncthreads();
+            for (int m = 0; m < M; ++m) {
+                const size_t uoff = static_cast<size_t>(m) * kDim + static_cast<size_t>(d);
+                const float u = pending_upd1[uoff] + (pending_upd2 != nullptr ? pending_upd2[uoff] : 0.0f);
+                for (int s = 0; s < kNumStreams; ++s) {
+                    const size_t off = static_cast<size_t>(m) * kFlatDim + static_cast<size_t>(s) * kDim + static_cast<size_t>(d);
+                    const float cur = unpack24(s_in_hi[off], s_in_lo[off]);
+                    uint16_t h; uint8_t l;
+                    pack24(fmaf(cur, s_wr_ret[s], u * s_wr_w[s]), h, l);
+                    s_out_hi[off] = h; s_out_lo[off] = l;
+                }
+            }
+        }
+        return;
+    }
+
+    if (tid < M_CAP * kNumStreams) {
+        const int rm = tid / kNumStreams, rs = tid - rm * kNumStreams;
+        if (rm < M) {
+            const float* pt_base = tmp_part + static_cast<size_t>(rm * kBf16Tiles) * kBf16PartStride;
+            float sq = 0.0f;
+            for (int t = 0; t < kBf16Tiles; ++t) sq += pt_base[t * kBf16PartStride + rs];
+            s_inv[rm][rs] = rsqrtf(sq / static_cast<float>(kDim) + kRmsEps);
+        }
+    }
+    __syncthreads();
+
+    if (tid < M_CAP * (kMicroHid + kMicroRank)) {
+        const int rm = tid / (kMicroHid + kMicroRank), rr = tid - rm * (kMicroHid + kMicroRank);
+        if (rm < M) {
+            const float* pt_base = tmp_part + static_cast<size_t>(rm * kBf16Tiles) * kBf16PartStride;
+            if (rr < kMicroHid) {
+                float acc = 0.0f;
+                for (int s = 0; s < kNumStreams; ++s) {
+                    float sa = 0.0f;
+                    for (int t = 0; t < kBf16Tiles; ++t) sa += pt_base[t * kBf16PartStride + 3 + s * kMicroHid + rr];
+                    acc += sa * s_inv[rm][s];
+                }
+                s_er[rm][rr] = d_silu(acc + erase0_b[static_cast<size_t>(pair_slot) * kMicroHid + rr]);
+            } else {
+                const int rk = rr - kMicroHid;
+                float acc = 0.0f;
+                for (int s = 0; s < kNumStreams; ++s) {
+                    float sa = 0.0f;
+                    for (int t = 0; t < kBf16Tiles; ++t) sa += pt_base[t * kBf16PartStride + 51 + s * kMicroRank + rk];
+                    acc += sa * s_inv[rm][s];
+                }
+                s_rd[rm][rk] = d_silu(acc + reentry_down_b[static_cast<size_t>(pair_slot) * kMicroRank + rk]);
+            }
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int idx = s * kDim + d;
+        float ru_w[kMicroRank], e2_w[kMicroHid];
+        #pragma unroll
+        for (int r = 0; r < kMicroRank; ++r)
+            ru_w[r] = bf16_u16_to_f32(reentry_up_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+        #pragma unroll
+        for (int r = 0; r < kMicroHid; ++r)
+            e2_w[r] = bf16_u16_to_f32(erase2_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+        const float eb = erase2_b[idx];
+
+        #pragma unroll 1
+        for (int m = 0; m < M; ++m) {
+            const size_t off = static_cast<size_t>(m) * kFlatDim + static_cast<size_t>(idx);
+            const float pv = P_in[off];
+            float wr = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < kMicroRank; ++r) wr = fmaf(ru_w[r], s_rd[m][r], wr);
+            float ea = eb;
+            #pragma unroll
+            for (int r = 0; r < kMicroHid; ++r) ea = fmaf(e2_w[r], s_er[m][r], ea);
+            const float beta_e = d_sigmoid(ea) * abs_g_tanh;
+            tmp_va[off] = (1.0f - beta_e) * pv;
+            tmp_vb[off] = wr;
+            const float bs = d_warp_sum_f32(pv * pv);
+            const float ws = d_warp_sum_f32(wr * wr);
+            if (lane == 0) { s_part[0][warp] = bs; s_part[1][warp] = ws; }
+            __syncthreads();
+            if (tid == 0) tmp_norm[static_cast<size_t>(m * kBf16Tiles + tile) * kBf16NormStride + s]     = d_reduce_part8(s_part[0]);
+            if (tid == 1) tmp_norm[static_cast<size_t>(m * kBf16Tiles + tile) * kBf16NormStride + 3 + s] = d_reduce_part8(s_part[1]);
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) s_is_last = d_v4_arrive_last(&tmp_done[0], kBf16Tiles);
+    __syncthreads();
+    if (!s_is_last) return;
+    d_v4_acquire_fence();
+
+    if constexpr (kFusedRead) {
+        if (tid < kNumStreams) s_r[tid] = d_sigmoid(read_logit[tid]);
+        __syncthreads();
+    }
+    for (int m = 0; m < M; ++m) {
+        const float* nm_base = tmp_norm + static_cast<size_t>(m * kBf16Tiles) * kBf16NormStride;
+        float cscale[kNumStreams];
+        #pragma unroll
+        for (int s = 0; s < kNumStreams; ++s) {
+            float bq = 0.0f, wq = 0.0f;
+            for (int t = 0; t < kBf16Tiles; ++t) {
+                bq += nm_base[t * kBf16NormStride + s];
+                wq += nm_base[t * kBf16NormStride + 3 + s];
+            }
+            cscale[s] = fminf(1.0f, (kRldMax * fmaxf(sqrtf(bq), kRmsEps)) / fmaxf(sqrtf(wq), kRmsEps)) * g_tanh;
+        }
+        const size_t row = static_cast<size_t>(m) * kFlatDim;
+        if constexpr (kFusedRead) {
+            float sq = 0.0f;
+            for (int col = tid; col < kDim; col += 256) {
+                float mix = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < kNumStreams; ++s) {
+                    const size_t off = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+                    uint16_t h; uint8_t l;
+                    pack24(tmp_va[off] + tmp_vb[off] * cscale[s], h, l);
+                    s_out_hi[off] = h; s_out_lo[off] = l;
+                    mix = fmaf(s_r[s], unpack24(h, l), mix);
+                }
+                sq = fmaf(mix, mix, sq);
+            }
+            sq = d_warp_sum_f32(sq);
+            if (lane == 0) s_red[warp] = sq;
+            __syncthreads();
+            if (tid == 0) s_red[0] = rsqrtf(d_reduce_part8(s_red) / static_cast<float>(kDim) + norm_eps);
+            __syncthreads();
+            const float inv = s_red[0];
+            for (int col = tid; col < kDim; col += 256) {
+                float mix = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < kNumStreams; ++s) {
+                    const size_t off = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+                    mix = fmaf(s_r[s], unpack24(s_out_hi[off], s_out_lo[off]), mix);
+                }
+                d_mixed_out[static_cast<size_t>(m) * kDim + static_cast<size_t>(col)] =
+                    mix * inv * (norm_w != nullptr ? norm_w[col] : 1.0f);
+            }
+            __syncthreads();
+        } else {
+            for (int s = 0; s < kNumStreams; ++s) {
+                for (int col = tid; col < kDim; col += 256) {
+                    const size_t off = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+                    uint16_t h; uint8_t l;
+                    pack24(tmp_va[off] + tmp_vb[off] * cscale[s], h, l);
+                    s_out_hi[off] = h; s_out_lo[off] = l;
+                }
+            }
+        }
+    }
+}
+
+template <bool kHasPendingWr, int M_CAP>
+static __global__ __launch_bounds__(256) void w80_v4_bf16_combine_mshared_s1_kernel(
+    const float*    __restrict__ P_in,
+    const uint16_t* __restrict__ s_cand_hi,
+    const uint8_t*  __restrict__ s_cand_lo,
+    const uint16_t* __restrict__ delta_down_bf16,
+    const float*    __restrict__ tok0_w_sum_f32,
+    float*          __restrict__ tmp_part,
+    const float*    __restrict__ pending_upd1,
+    const float*    __restrict__ pending_upd2,
+    const float*    __restrict__ pending_wl,
+    const float*    __restrict__ pending_retl,
+    float           pending_max_forget,
+    int             M,
+    const int32_t*  __restrict__ d_early_stop)
+{
+    static_assert(M_CAP >= 1 && M_CAP <= 4, "M_CAP in [1, 4]");
+    if (d_early_stop != nullptr && d_early_stop[0] != 0) return;
+
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int d    = tile * kBf16TileCols + tid;
+
+    __shared__ float s_wr_w[kNumStreams];
+    __shared__ float s_wr_ret[kNumStreams];
+    __shared__ float s_part[kMicroRank + kMicroHid][8];
+    __shared__ float s_red0[8];
+    __shared__ float s_red1[8];
+
+    if constexpr (kHasPendingWr) {
+        if (tid < kNumStreams) {
+            s_wr_w[tid]   = 2.0f * d_sigmoid(pending_wl[tid]);
+            s_wr_ret[tid] = 1.0f - pending_max_forget * d_sigmoid_neg(pending_retl[tid]);
+        }
+        __syncthreads();
+    }
+
+    float u_col[M_CAP];
+    if constexpr (kHasPendingWr) {
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < M) {
+                const size_t uoff = static_cast<size_t>(m) * kDim + static_cast<size_t>(d);
+                u_col[m] = pending_upd1[uoff] + (pending_upd2 != nullptr ? pending_upd2[uoff] : 0.0f);
+            } else {
+                u_col[m] = 0.0f;
+            }
+        }
+    }
+
+    #pragma unroll 1
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int idx = s * kDim + d;
+        float pv[M_CAP], dv[M_CAP];
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < M) {
+                const size_t off = static_cast<size_t>(m) * kFlatDim + static_cast<size_t>(idx);
+                pv[m] = P_in[off];
+                float cv = unpack24(s_cand_hi[off], s_cand_lo[off]);
+                if constexpr (kHasPendingWr) {
+                    cv = d_round24(fmaf(cv, s_wr_ret[s], u_col[m] * s_wr_w[s]));
+                }
+                dv[m] = cv - pv[m];
+            } else {
+                pv[m] = 0.0f; dv[m] = 0.0f;
+            }
+        }
+        float dd_w[kMicroRank], t0_w[kMicroHid];
+        #pragma unroll
+        for (int r = 0; r < kMicroRank; ++r)
+            dd_w[r] = bf16_u16_to_f32(delta_down_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+        #pragma unroll
+        for (int r = 0; r < kMicroHid; ++r)
+            t0_w[r] = tok0_w_sum_f32[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)];
+
+        #pragma unroll 1
+        for (int m = 0; m < M; ++m) {
+            float* pt = tmp_part + static_cast<size_t>(m * kBf16Tiles + tile) * kBf16PartStride;
+            const float dvm = dv[m], pvm = pv[m];
+            const float sd  = d_warp_sum_f32(dvm * dvm);
+            const float spq = d_warp_sum_f32(pvm * pvm);
+            if (lane == 0) { s_red0[warp] = sd; s_red1[warp] = spq; }
+            #pragma unroll
+            for (int r = 0; r < kMicroRank; ++r) {
+                const float ws = d_warp_sum_f32(dd_w[r] * dvm);
+                if (lane == 0) s_part[r][warp] = ws;
+            }
+            #pragma unroll
+            for (int r = 0; r < kMicroHid; ++r) {
+                const float ws = d_warp_sum_f32(t0_w[r] * pvm);
+                if (lane == 0) s_part[kMicroRank + r][warp] = ws;
+            }
+            __syncthreads();
+            if (tid < kMicroRank + kMicroHid) {
+                const float sum = d_reduce_part8(s_part[tid]);
+                if (tid < kMicroRank) pt[6 + s * kMicroRank + tid] = sum;
+                else pt[30 + s * kMicroHid + (tid - kMicroRank)] = sum;
+            }
+            if (tid == 0) {
+                pt[s]     = d_reduce_part8(s_red0);
+                pt[3 + s] = d_reduce_part8(s_red1);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <bool kFusedRead, bool kFusedDual, bool kHasPendingWr, bool kRunEpi, int M_CAP>
+static __global__ __launch_bounds__(256) void w80_v4_bf16_combine_mshared_s2_kernel(
+    const float*    __restrict__ P_in,
+    uint16_t*       __restrict__ s_cand_hi,
+    uint8_t*        __restrict__ s_cand_lo,
+    const float*    __restrict__ tmp_part,
+    float*          __restrict__ tmp_norm,
+    float*          __restrict__ tmp_va,
+    float*          __restrict__ tmp_vb,
+    int32_t*        __restrict__ tmp_done,
+    const float*    __restrict__ cross_stream,
+    const float*    __restrict__ film_gamma,
+    const float*    __restrict__ film_beta,
+    const uint16_t* __restrict__ delta_up_bf16,
+    const float*    __restrict__ tok0_b,
+    const uint16_t* __restrict__ tok2_bf16,
+    const float*    __restrict__ tok2_b,
+    const float*    __restrict__ eta,
+    float           g_tanh,
+    int             pair_slot,
+    int             M,
+    float           micro_skip_tau,
+    uint8_t*        __restrict__ d_skip_flags,
+    const uint8_t*  __restrict__ d_row_mask,
+    const float*    __restrict__ read_logit1,
+    const float*    __restrict__ norm_w1,
+    float*          __restrict__ out1,
+    const float*    __restrict__ read_logit2,
+    const float*    __restrict__ norm_w2,
+    float*          __restrict__ out2,
+    float           norm_eps,
+    const float*    __restrict__ pending_upd1,
+    const float*    __restrict__ pending_upd2,
+    const float*    __restrict__ pending_wl,
+    const float*    __restrict__ pending_retl,
+    float           pending_max_forget,
+    const int32_t*  __restrict__ d_early_stop)
+{
+    static_assert(M_CAP >= 1 && M_CAP <= 4, "M_CAP in [1, 4]");
+    constexpr bool fused_read = kRunEpi && kFusedRead;
+    constexpr bool fused_dual = fused_read && kFusedDual;
+    const bool es = (d_early_stop != nullptr && d_early_stop[0] != 0);
+    if (es && !fused_read) return;
+
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int d    = tile * kBf16TileCols + tid;
+
+    __shared__ float s_dh[M_CAP][kMicroRank];
+    __shared__ float s_th[M_CAP][kMicroHid];
+    __shared__ float s_inv_d[M_CAP][kNumStreams];
+    __shared__ float s_inv_p[M_CAP][kNumStreams];
+    __shared__ float s_p_norm[M_CAP][kNumStreams];
+    __shared__ float s_cs[9];
+    __shared__ float s_wr_w[kNumStreams];
+    __shared__ float s_wr_ret[kNumStreams];
+    __shared__ float s_part[2][8];
+    __shared__ float s_red1[8];
+    __shared__ float s_red2[8];
+    __shared__ float s_r[2 * kNumStreams];
+    __shared__ int   s_is_last;
+    __shared__ int   s_row_skip[M_CAP];
+
+    if (es) {
+        if constexpr (fused_read) {
+            if (tile != 0) return;
+            if (tid < kNumStreams) s_r[tid] = d_sigmoid(read_logit1[tid]);
+            if constexpr (fused_dual) {
+                if (tid < kNumStreams) s_r[kNumStreams + tid] = d_sigmoid(read_logit2[tid]);
+            }
+            __syncthreads();
+            for (int m = 0; m < M; ++m) {
+                const size_t row = static_cast<size_t>(m) * kFlatDim;
+                float sq1 = 0.0f, sq2 = 0.0f;
+                for (int col = tid; col < kDim; col += 256) {
+                    float m1 = 0.0f, m2 = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < kNumStreams; ++s) {
+                        const size_t off = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+                        const float v = unpack24(s_cand_hi[off], s_cand_lo[off]);
+                        m1 = fmaf(s_r[s], v, m1);
+                        if constexpr (fused_dual) m2 = fmaf(s_r[kNumStreams + s], v, m2);
+                    }
+                    sq1 = fmaf(m1, m1, sq1);
+                    if constexpr (fused_dual) sq2 = fmaf(m2, m2, sq2);
+                }
+                sq1 = d_warp_sum_f32(sq1);
+                if (lane == 0) s_red1[warp] = sq1;
+                if constexpr (fused_dual) {
+                    sq2 = d_warp_sum_f32(sq2);
+                    if (lane == 0) s_red2[warp] = sq2;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    s_red1[0] = rsqrtf(d_reduce_part8(s_red1) / static_cast<float>(kDim) + norm_eps);
+                    if constexpr (fused_dual)
+                        s_red2[0] = rsqrtf(d_reduce_part8(s_red2) / static_cast<float>(kDim) + norm_eps);
+                }
+                __syncthreads();
+                const float inv1 = s_red1[0];
+                const float inv2 = fused_dual ? s_red2[0] : 0.0f;
+                for (int col = tid; col < kDim; col += 256) {
+                    float m1 = 0.0f, m2 = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < kNumStreams; ++s) {
+                        const size_t off = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+                        const float v = unpack24(s_cand_hi[off], s_cand_lo[off]);
+                        m1 = fmaf(s_r[s], v, m1);
+                        if constexpr (fused_dual) m2 = fmaf(s_r[kNumStreams + s], v, m2);
+                    }
+                    const size_t dst_off = static_cast<size_t>(m) * kDim + static_cast<size_t>(col);
+                    out1[dst_off] = m1 * inv1 * (norm_w1 != nullptr ? norm_w1[col] : 1.0f);
+                    if constexpr (fused_dual)
+                        out2[dst_off] = m2 * inv2 * (norm_w2 != nullptr ? norm_w2[col] : 1.0f);
+                }
+                __syncthreads();
+            }
+        }
+        return;
+    }
+
+    if (tid < 9) s_cs[tid] = cross_stream[tid];
+    if constexpr (kHasPendingWr) {
+        if (tid < kNumStreams) {
+            s_wr_w[tid]   = 2.0f * d_sigmoid(pending_wl[tid]);
+            s_wr_ret[tid] = 1.0f - pending_max_forget * d_sigmoid_neg(pending_retl[tid]);
+        }
+    }
+
+    if (tid < M_CAP * kNumStreams) {
+        const int rm = tid / kNumStreams, rs = tid - rm * kNumStreams;
+        if (rm < M) {
+            const float* pt_base = tmp_part + static_cast<size_t>(rm * kBf16Tiles) * kBf16PartStride;
+            float sd = 0.0f, spq = 0.0f;
+            for (int t = 0; t < kBf16Tiles; ++t) {
+                sd  += pt_base[t * kBf16PartStride + rs];
+                spq += pt_base[t * kBf16PartStride + 3 + rs];
+            }
+            s_inv_d[rm][rs]  = rsqrtf(sd / static_cast<float>(kDim) + kRmsEps);
+            s_inv_p[rm][rs]  = rsqrtf(spq / static_cast<float>(kDim) + kRmsEps);
+            const float pnorm = fmaxf(sqrtf(spq), kRmsEps);
+            s_p_norm[rm][rs] = pnorm;
+            // Save p_norm into tmp_norm[rm, tile=0, 5 + rs] so combine_epi_reentry_s1 NEVER reads tmp_part (0 WAR race!)
+            if constexpr (!kRunEpi) {
+                if (tile == 0) tmp_norm[static_cast<size_t>(rm * kBf16Tiles) * kBf16NormStride + 5 + rs] = pnorm;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < M_CAP * (kMicroRank + kMicroHid)) {
+        const int rm = tid / (kMicroRank + kMicroHid), rr = tid - rm * (kMicroRank + kMicroHid);
+        if (rm < M) {
+            const float* pt_base = tmp_part + static_cast<size_t>(rm * kBf16Tiles) * kBf16PartStride;
+            if (rr < kMicroRank) {
+                float acc = 0.0f;
+                for (int s = 0; s < kNumStreams; ++s) {
+                    float sa = 0.0f;
+                    for (int t = 0; t < kBf16Tiles; ++t) sa += pt_base[t * kBf16PartStride + 6 + s * kMicroRank + rr];
+                    acc += sa * s_inv_d[rm][s];
+                }
+                s_dh[rm][rr] = d_silu(acc);
+            } else {
+                const int rh = rr - kMicroRank;
+                float acc = 0.0f;
+                for (int s = 0; s < kNumStreams; ++s) {
+                    float sa = 0.0f;
+                    for (int t = 0; t < kBf16Tiles; ++t) sa += pt_base[t * kBf16PartStride + 30 + s * kMicroHid + rh];
+                    acc += sa * s_inv_p[rm][s];
+                }
+                s_th[rm][rh] = d_silu(acc + tok0_b[static_cast<size_t>(pair_slot) * kMicroHid + rh]);
+            }
+        }
+    }
+    __syncthreads();
+
+    const float gmd = 1.0f + film_gamma[static_cast<size_t>(pair_slot) * kDim + static_cast<size_t>(d)];
+    const float btd = film_beta[static_cast<size_t>(pair_slot) * kDim + static_cast<size_t>(d)];
+    const bool check_skip = (micro_skip_tau > 0.0f && micro_skip_tau <= 1.0f);
+
+    float dr0[M_CAP], dr1[M_CAP], dr2[M_CAP];
+    float loc_bad[M_CAP], loc_max[M_CAP];
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        dr0[m] = 0.0f; dr1[m] = 0.0f; dr2[m] = 0.0f;
+        loc_bad[m] = 0.0f; loc_max[m] = 0.0f;
+        if (m < M) {
+            float u_col = 0.0f;
+            if constexpr (kHasPendingWr) {
+                const size_t uoff = static_cast<size_t>(m) * kDim + static_cast<size_t>(d);
+                u_col = pending_upd1[uoff] + (pending_upd2 != nullptr ? pending_upd2[uoff] : 0.0f);
+            }
+            const size_t row = static_cast<size_t>(m) * kFlatDim;
+            const size_t off0 = row + static_cast<size_t>(d);
+            const size_t off1 = row + static_cast<size_t>(kDim + d);
+            const size_t off2 = row + static_cast<size_t>(2 * kDim + d);
+            float c0 = unpack24(s_cand_hi[off0], s_cand_lo[off0]);
+            float c1 = unpack24(s_cand_hi[off1], s_cand_lo[off1]);
+            float c2 = unpack24(s_cand_hi[off2], s_cand_lo[off2]);
+            if constexpr (kHasPendingWr) {
+                c0 = d_round24(fmaf(c0, s_wr_ret[0], u_col * s_wr_w[0]));
+                c1 = d_round24(fmaf(c1, s_wr_ret[1], u_col * s_wr_w[1]));
+                c2 = d_round24(fmaf(c2, s_wr_ret[2], u_col * s_wr_w[2]));
+            }
+            dr0[m] = c0 - P_in[off0];
+            dr1[m] = c1 - P_in[off1];
+            dr2[m] = c2 - P_in[off2];
+        }
+    }
+
+    #pragma unroll 1
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int idx = s * kDim + d;
+        float du_w[kMicroRank], t2_w[kMicroHid];
+        #pragma unroll
+        for (int r = 0; r < kMicroRank; ++r)
+            du_w[r] = bf16_u16_to_f32(delta_up_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+        #pragma unroll
+        for (int r = 0; r < kMicroHid; ++r)
+            t2_w[r] = bf16_u16_to_f32(tok2_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+        const float tb = tok2_b[idx];
+        const float cs0 = s_cs[s * 3 + 0];
+        const float cs1 = s_cs[s * 3 + 1];
+        const float cs2 = s_cs[s * 3 + 2];
+
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < M) {
+                const float dr_s = (s == 0) ? dr0[m] : ((s == 1) ? dr1[m] : dr2[m]);
+                const float h = dr_s + cs0 * dr0[m] + cs1 * dr1[m] + cs2 * dr2[m];
+                float du = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < kMicroRank; ++r) du = fmaf(du_w[r], s_dh[m][r], du);
+                const size_t off = static_cast<size_t>(m) * kFlatDim + static_cast<size_t>(idx);
+                const float pv = P_in[off];
+                const float zv = h * gmd + btd * (pv * s_inv_p[m][s]) + du;
+                float ta = tb;
+                #pragma unroll
+                for (int r = 0; r < kMicroHid; ++r) ta = fmaf(t2_w[r], s_th[m][r], ta);
+                const float gt = d_sigmoid(ta);
+                if (check_skip) {
+                    if (!isfinite(ta) || !isfinite(gt)) loc_bad[m] = 1.0f;
+                    else loc_max[m] = fmaxf(loc_max[m], gt);
+                }
+                tmp_va[off] = zv;
+                tmp_vb[off] = gt;
+                const float zs = d_warp_sum_f32(zv * zv);
+                if (lane == 0) s_part[0][warp] = zs;
+                __syncthreads();
+                if (tid == 0) {
+                    tmp_norm[static_cast<size_t>(m * kBf16Tiles + tile) * kBf16NormStride + s] = d_reduce_part8(s_part[0]);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        if (m < M) {
+            const float wb = check_skip ? d_warp_sum_f32(loc_bad[m]) : 0.0f;
+            const float wm = check_skip ? d_warp_max_f32(loc_max[m]) : 0.0f;
+            if (lane == 0) { s_part[0][warp] = wb; s_part[1][warp] = wm; }
+            __syncthreads();
+            if (tid == 0) {
+                tmp_norm[static_cast<size_t>(m * kBf16Tiles + tile) * kBf16NormStride + 3] = d_reduce_part8(s_part[0]);
+            } else if (tid == 1) {
+                float mx = s_part[1][0];
+                for (int i = 1; i < 8; ++i) mx = fmaxf(mx, s_part[1][i]);
+                tmp_norm[static_cast<size_t>(m * kBf16Tiles + tile) * kBf16NormStride + 4] = mx;
+            }
+            __syncthreads();
+        }
+    }
+
+    if constexpr (!kRunEpi) {
+        return;
+    } else {
+        if (tid == 0) s_is_last = d_v4_arrive_last(&tmp_done[0], kBf16Tiles);
+        __syncthreads();
+        if (!s_is_last) return;
+        d_v4_acquire_fence();
+
+        if constexpr (fused_read) {
+            if (tid < kNumStreams) s_r[tid] = d_sigmoid(read_logit1[tid]);
+            if constexpr (fused_dual) {
+                if (tid < kNumStreams) s_r[kNumStreams + tid] = d_sigmoid(read_logit2[tid]);
+            }
+        }
+        if (tid < M) {
+            const float* nm_base = tmp_norm + static_cast<size_t>(tid * kBf16Tiles) * kBf16NormStride;
+            float tot_bad = 0.0f, blk_max_g = 0.0f;
+            for (int t = 0; t < kBf16Tiles; ++t) {
+                tot_bad   += nm_base[t * kBf16NormStride + 3];
+                blk_max_g  = fmaxf(blk_max_g, nm_base[t * kBf16NormStride + 4]);
+            }
+            const bool micro_skip = check_skip && (tot_bad == 0.0f) && skip_at(blk_max_g, micro_skip_tau);
+            if (d_skip_flags != nullptr) d_skip_flags[tid] = micro_skip ? 1u : 0u;
+            const bool mask_restore = (d_row_mask != nullptr) && (d_row_mask[tid] == 0u);
+            s_row_skip[tid] = (micro_skip || mask_restore) ? 1 : 0;
+        }
+        __syncthreads();
+
+        const float step_scale = kAlphaStep * eta[pair_slot] * g_tanh;
+        for (int m = 0; m < M; ++m) {
+            const bool do_skip = (s_row_skip[m] != 0);
+            const float* nm_base = tmp_norm + static_cast<size_t>(m * kBf16Tiles) * kBf16NormStride;
+            float cscale[kNumStreams];
+            #pragma unroll
+            for (int s = 0; s < kNumStreams; ++s) {
+                float zt = 0.0f;
+                for (int t = 0; t < kBf16Tiles; ++t) zt += nm_base[t * kBf16NormStride + s];
+                cscale[s] = fminf(1.0f, (kRldMax * s_p_norm[m][s]) / fmaxf(sqrtf(zt), kRmsEps)) * step_scale;
+            }
+            const size_t row = static_cast<size_t>(m) * kFlatDim;
+            if constexpr (fused_read) {
+                float sq1 = 0.0f, sq2 = 0.0f;
+                for (int col = tid; col < kDim; col += 256) {
+                    float m1 = 0.0f, m2 = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < kNumStreams; ++s) {
+                        const size_t off = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+                        const float pv = P_in[off];
+                        const float val = do_skip ? pv : (pv + cscale[s] * tmp_vb[off] * tmp_va[off]);
+                        uint16_t h; uint8_t l;
+                        pack24(val, h, l);
+                        s_cand_hi[off] = h; s_cand_lo[off] = l;
+                        const float rv = unpack24(h, l);
+                        m1 = fmaf(s_r[s], rv, m1);
+                        if constexpr (fused_dual) m2 = fmaf(s_r[kNumStreams + s], rv, m2);
+                    }
+                    sq1 = fmaf(m1, m1, sq1);
+                    if constexpr (fused_dual) sq2 = fmaf(m2, m2, sq2);
+                }
+                sq1 = d_warp_sum_f32(sq1);
+                if (lane == 0) s_red1[warp] = sq1;
+                if constexpr (fused_dual) {
+                    sq2 = d_warp_sum_f32(sq2);
+                    if (lane == 0) s_red2[warp] = sq2;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    s_red1[0] = rsqrtf(d_reduce_part8(s_red1) / static_cast<float>(kDim) + norm_eps);
+                    if constexpr (fused_dual)
+                        s_red2[0] = rsqrtf(d_reduce_part8(s_red2) / static_cast<float>(kDim) + norm_eps);
+                }
+                __syncthreads();
+                const float inv1 = s_red1[0];
+                const float inv2 = fused_dual ? s_red2[0] : 0.0f;
+                for (int col = tid; col < kDim; col += 256) {
+                    float m1 = 0.0f, m2 = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < kNumStreams; ++s) {
+                        const size_t off = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+                        const float rv = unpack24(s_cand_hi[off], s_cand_lo[off]);
+                        m1 = fmaf(s_r[s], rv, m1);
+                        if constexpr (fused_dual) m2 = fmaf(s_r[kNumStreams + s], rv, m2);
+                    }
+                    const size_t dst_off = static_cast<size_t>(m) * kDim + static_cast<size_t>(col);
+                    out1[dst_off] = m1 * inv1 * (norm_w1 != nullptr ? norm_w1[col] : 1.0f);
+                    if constexpr (fused_dual)
+                        out2[dst_off] = m2 * inv2 * (norm_w2 != nullptr ? norm_w2[col] : 1.0f);
+                }
+                __syncthreads();
+            } else {
+                for (int s = 0; s < kNumStreams; ++s) {
+                    for (int col = tid; col < kDim; col += 256) {
+                        const size_t off = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+                        const float pv = P_in[off];
+                        const float val = do_skip ? pv : (pv + cscale[s] * tmp_vb[off] * tmp_va[off]);
+                        uint16_t h; uint8_t l;
+                        pack24(val, h, l);
+                        s_cand_hi[off] = h; s_cand_lo[off] = l;
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int M_CAP>
+static __global__ __launch_bounds__(256) void w80_v4_bf16_combine_epi_reentry_s1_mshared_kernel(
+    float*          __restrict__ P_inout,
+    const float*    __restrict__ tmp_norm,
+    const float*    __restrict__ tmp_va,
+    const float*    __restrict__ tmp_vb,
+    const uint16_t* __restrict__ erase0_bf16,
+    const uint16_t* __restrict__ reentry_down_bf16,
+    const float*    __restrict__ eta_m2,
+    float           g_tanh,
+    int             pair_slot,
+    int             M,
+    float           micro_skip_tau,
+    uint8_t*        __restrict__ d_skip_flags,
+    const uint8_t*  __restrict__ d_row_mask,
+    float*          __restrict__ tmp_part_out,
+    const int32_t*  __restrict__ d_early_stop)
+{
+    static_assert(M_CAP >= 1 && M_CAP <= 4, "M_CAP in [1, 4]");
+    if (d_early_stop != nullptr && d_early_stop[0] != 0) return;
+
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int d    = tile * kBf16TileCols + tid;
+
+    __shared__ float s_part[kMicroHid + kMicroRank][8];
+    __shared__ float s_red[8];
+    __shared__ float s_cscale[M_CAP][kNumStreams];
+    __shared__ int   s_row_skip[M_CAP];
+
+    const bool check_skip = (micro_skip_tau > 0.0f && micro_skip_tau <= 1.0f);
+    if (tid < M) {
+        const float* nm_base = tmp_norm + static_cast<size_t>(tid * kBf16Tiles) * kBf16NormStride;
+        float tot_bad = 0.0f, blk_max_g = 0.0f;
+        for (int t = 0; t < kBf16Tiles; ++t) {
+            tot_bad   += nm_base[t * kBf16NormStride + 3];
+            blk_max_g  = fmaxf(blk_max_g, nm_base[t * kBf16NormStride + 4]);
+        }
+        const bool micro_skip = check_skip && (tot_bad == 0.0f) && skip_at(blk_max_g, micro_skip_tau);
+        if (tile == 0 && d_skip_flags != nullptr) d_skip_flags[tid] = micro_skip ? 1u : 0u;
+        const bool mask_restore = (d_row_mask != nullptr) && (d_row_mask[tid] == 0u);
+        s_row_skip[tid] = (micro_skip || mask_restore) ? 1 : 0;
+    }
+    if (tid < M_CAP * kNumStreams) {
+        const int rm = tid / kNumStreams, rs = tid - rm * kNumStreams;
+        if (rm < M) {
+            const float* nm_base = tmp_norm + static_cast<size_t>(rm * kBf16Tiles) * kBf16NormStride;
+            const float pnorm = nm_base[5 + rs]; // read-only from combine_s2! Zero WAR hazard on tmp_part_out!
+            float zt = 0.0f;
+            for (int t = 0; t < kBf16Tiles; ++t) zt += nm_base[t * kBf16NormStride + rs];
+            const float step_scale = kAlphaStep * eta_m2[pair_slot] * g_tanh;
+            s_cscale[rm][rs] = fminf(1.0f, (kRldMax * pnorm) / fmaxf(sqrtf(zt), kRmsEps)) * step_scale;
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int s = 0; s < kNumStreams; ++s) {
+        const int idx = s * kDim + d;
+        float e0_w[kMicroHid], rd_w[kMicroRank];
+        #pragma unroll
+        for (int r = 0; r < kMicroHid; ++r)
+            e0_w[r] = bf16_u16_to_f32(erase0_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+        #pragma unroll
+        for (int r = 0; r < kMicroRank; ++r)
+            rd_w[r] = bf16_u16_to_f32(reentry_down_bf16[static_cast<size_t>(r) * kFlatDim + static_cast<size_t>(idx)]);
+
+        #pragma unroll 1
+        for (int m = 0; m < M; ++m) {
+            const size_t off = static_cast<size_t>(m) * kFlatDim + static_cast<size_t>(idx);
+            const float pv = P_inout[off];
+            const float val = (s_row_skip[m] != 0) ? pv : (pv + s_cscale[m][s] * tmp_vb[off] * tmp_va[off]);
+            const float v = d_round24(val);
+            P_inout[off] = v;
+
+            float* pt = tmp_part_out + static_cast<size_t>(m * kBf16Tiles + tile) * kBf16PartStride;
+            const float sq = d_warp_sum_f32(v * v);
+            if (lane == 0) s_red[warp] = sq;
+            #pragma unroll
+            for (int r = 0; r < kMicroHid; ++r) {
+                const float ws = d_warp_sum_f32(e0_w[r] * v);
+                if (lane == 0) s_part[r][warp] = ws;
+            }
+            #pragma unroll
+            for (int r = 0; r < kMicroRank; ++r) {
+                const float ws = d_warp_sum_f32(rd_w[r] * v);
+                if (lane == 0) s_part[kMicroHid + r][warp] = ws;
+            }
+            __syncthreads();
+            if (tid < kMicroHid + kMicroRank) {
+                const float sum = d_reduce_part8(s_part[tid]);
+                if (tid < kMicroHid) pt[3 + s * kMicroHid + tid] = sum;
+                else pt[51 + s * kMicroRank + (tid - kMicroHid)] = sum;
+            }
+            if (tid == 0) pt[s] = d_reduce_part8(s_red);
+            __syncthreads();
+        }
     }
 }
 
@@ -6312,6 +7244,269 @@ inline void launch_v4_micro_bf16_combine_and_reentry_fp24(
             q, P_inout, q, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
             bank_m3.erase0_b, bank_m3.reentry_down_b, bank_m3.reentry_up_w_bf16, bank_m3.erase2_w_bf16, bank_m3.erase2_b,
             bank_m3.g_tanh, bank_m3.abs_g_tanh, pair_slot, nullptr, nullptr, nullptr, norm_eps,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+    }
+}
+
+// ============================================================================
+// Wave-80C launchers (NEFON_V4_W80_FUSED=1, M in [1, 4], grid=12 M-shared)
+// ============================================================================
+
+inline void launch_w80_v4_micro_reentry_bf16_fp24(
+    const V4MicroBankDevice& bank,
+    int pair_slot,
+    int M,
+    int tmp_cap_rows,
+    const uint16_t* hi_in,
+    const uint8_t* lo_in,
+    float* P_out,
+    uint16_t* hi_out,
+    uint8_t* lo_out,
+    void* tmp_buf,
+    cudaStream_t stream,
+    const float* read_logit = nullptr,
+    const float* norm_w = nullptr,
+    float* d_mixed_out = nullptr,
+    float norm_eps = kRmsEps,
+    const float* pending_upd1 = nullptr,
+    const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr,
+    const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr)
+{
+    if (!bank.loaded() || !bank.bf16_mode || pair_slot < 0 || pair_slot >= kNumL3Pairs ||
+        M < 1 || M > 4 || !hi_in || !lo_in || !P_out || !hi_out || !lo_out || !tmp_buf) return;
+    const V4Bf16TmpLayout lay = compute_v4_bf16_tmp_layout(std::max(M, tmp_cap_rows));
+    uint8_t* tb = static_cast<uint8_t*>(tmp_buf);
+    int32_t* tmp_done = reinterpret_cast<int32_t*>(tb + lay.off_done);
+    float* tmp_part   = reinterpret_cast<float*>(tb + lay.off_part);
+    float* tmp_norm   = reinterpret_cast<float*>(tb + lay.off_norm);
+    float* tmp_va     = reinterpret_cast<float*>(tb + lay.off_va);
+    float* tmp_vb     = reinterpret_cast<float*>(tb + lay.off_vb);
+    const bool fused_read = (read_logit != nullptr && d_mixed_out != nullptr);
+    const bool has_pwr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+
+    if (has_pwr) {
+        dev_detail::w80_v4_bf16_reentry_mshared_s1_kernel<true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            hi_in, lo_in, P_out, bank.erase0_w_bf16, bank.reentry_down_w_bf16, tmp_part,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, M, d_early_stop);
+    } else {
+        dev_detail::w80_v4_bf16_reentry_mshared_s1_kernel<false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            hi_in, lo_in, P_out, bank.erase0_w_bf16, bank.reentry_down_w_bf16, tmp_part,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, M, d_early_stop);
+    }
+    if (fused_read && has_pwr) {
+        dev_detail::w80_v4_bf16_reentry_mshared_s2_kernel<true, true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            hi_in, lo_in, P_out, hi_out, lo_out, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+            bank.erase0_b, bank.reentry_down_b, bank.reentry_up_w_bf16, bank.erase2_w_bf16, bank.erase2_b,
+            bank.g_tanh, bank.abs_g_tanh, pair_slot, M, read_logit, norm_w, d_mixed_out, norm_eps,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+    } else if (fused_read) {
+        dev_detail::w80_v4_bf16_reentry_mshared_s2_kernel<true, false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            hi_in, lo_in, P_out, hi_out, lo_out, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+            bank.erase0_b, bank.reentry_down_b, bank.reentry_up_w_bf16, bank.erase2_w_bf16, bank.erase2_b,
+            bank.g_tanh, bank.abs_g_tanh, pair_slot, M, read_logit, norm_w, d_mixed_out, norm_eps,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+    } else if (has_pwr) {
+        dev_detail::w80_v4_bf16_reentry_mshared_s2_kernel<false, true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            hi_in, lo_in, P_out, hi_out, lo_out, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+            bank.erase0_b, bank.reentry_down_b, bank.reentry_up_w_bf16, bank.erase2_w_bf16, bank.erase2_b,
+            bank.g_tanh, bank.abs_g_tanh, pair_slot, M, nullptr, nullptr, nullptr, norm_eps,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+    } else {
+        dev_detail::w80_v4_bf16_reentry_mshared_s2_kernel<false, false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            hi_in, lo_in, P_out, hi_out, lo_out, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+            bank.erase0_b, bank.reentry_down_b, bank.reentry_up_w_bf16, bank.erase2_w_bf16, bank.erase2_b,
+            bank.g_tanh, bank.abs_g_tanh, pair_slot, M, nullptr, nullptr, nullptr, norm_eps,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+    }
+}
+
+inline void launch_w80_v4_micro_combine_bf16_fp24(
+    const V4MicroBankDevice& bank,
+    int pair_slot,
+    int M,
+    int tmp_cap_rows,
+    const float* P_in,
+    uint16_t* hi_inout,
+    uint8_t* lo_inout,
+    void* tmp_buf,
+    cudaStream_t stream,
+    float micro_skip_tau = 0.0f,
+    uint8_t* d_skip_flags = nullptr,
+    const uint8_t* d_row_mask = nullptr,
+    const float* read_logit1 = nullptr,
+    const float* norm_w1 = nullptr,
+    float* out1 = nullptr,
+    const float* read_logit2 = nullptr,
+    const float* norm_w2 = nullptr,
+    float* out2 = nullptr,
+    float norm_eps = kRmsEps,
+    const float* pending_upd1 = nullptr,
+    const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr,
+    const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr)
+{
+    if (!bank.loaded() || !bank.bf16_mode || pair_slot < 0 || pair_slot >= kNumL3Pairs ||
+        M < 1 || M > 4 || !P_in || !hi_inout || !lo_inout || !tmp_buf) return;
+    const V4Bf16TmpLayout lay = compute_v4_bf16_tmp_layout(std::max(M, tmp_cap_rows));
+    uint8_t* tb = static_cast<uint8_t*>(tmp_buf);
+    int32_t* tmp_done = reinterpret_cast<int32_t*>(tb + lay.off_done);
+    float* tmp_part   = reinterpret_cast<float*>(tb + lay.off_part);
+    float* tmp_norm   = reinterpret_cast<float*>(tb + lay.off_norm);
+    float* tmp_va     = reinterpret_cast<float*>(tb + lay.off_va);
+    float* tmp_vb     = reinterpret_cast<float*>(tb + lay.off_vb);
+    const bool fused_read = (read_logit1 != nullptr && out1 != nullptr);
+    const bool fused_dual = fused_read && (read_logit2 != nullptr && out2 != nullptr);
+    const bool has_pwr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+
+    if (has_pwr) {
+        dev_detail::w80_v4_bf16_combine_mshared_s1_kernel<true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            P_in, hi_inout, lo_inout, bank.delta_down_w_bf16, bank.tok0_w_sum_f32, tmp_part,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, M, d_early_stop);
+    } else {
+        dev_detail::w80_v4_bf16_combine_mshared_s1_kernel<false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            P_in, hi_inout, lo_inout, bank.delta_down_w_bf16, bank.tok0_w_sum_f32, tmp_part,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, M, d_early_stop);
+    }
+    const float* rl2 = fused_dual ? read_logit2 : nullptr;
+    const float* nw2 = fused_dual ? norm_w2 : nullptr;
+    float* o2 = fused_dual ? out2 : nullptr;
+    if (fused_read && fused_dual) {
+        if (has_pwr) {
+            dev_detail::w80_v4_bf16_combine_mshared_s2_kernel<true, true, true, true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+                P_in, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+                bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
+                bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, M,
+                micro_skip_tau, d_skip_flags, d_row_mask,
+                read_logit1, norm_w1, out1, rl2, nw2, o2, norm_eps,
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+        } else {
+            dev_detail::w80_v4_bf16_combine_mshared_s2_kernel<true, true, false, true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+                P_in, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+                bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
+                bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, M,
+                micro_skip_tau, d_skip_flags, d_row_mask,
+                read_logit1, norm_w1, out1, rl2, nw2, o2, norm_eps,
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+        }
+    } else if (fused_read) {
+        if (has_pwr) {
+            dev_detail::w80_v4_bf16_combine_mshared_s2_kernel<true, false, true, true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+                P_in, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+                bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
+                bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, M,
+                micro_skip_tau, d_skip_flags, d_row_mask,
+                read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, norm_eps,
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+        } else {
+            dev_detail::w80_v4_bf16_combine_mshared_s2_kernel<true, false, false, true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+                P_in, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+                bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
+                bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, M,
+                micro_skip_tau, d_skip_flags, d_row_mask,
+                read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, norm_eps,
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+        }
+    } else {
+        if (has_pwr) {
+            dev_detail::w80_v4_bf16_combine_mshared_s2_kernel<false, false, true, true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+                P_in, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+                bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
+                bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, M,
+                micro_skip_tau, d_skip_flags, d_row_mask,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps,
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+        } else {
+            dev_detail::w80_v4_bf16_combine_mshared_s2_kernel<false, false, false, true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+                P_in, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+                bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
+                bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, M,
+                micro_skip_tau, d_skip_flags, d_row_mask,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps,
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+        }
+    }
+}
+
+inline void launch_w80_v4_micro_bf16_combine_and_reentry_fp24(
+    const V4MicroBankDevice& bank_m2,
+    const V4MicroBankDevice& bank_m3,
+    int pair_slot,
+    int M,
+    int tmp_cap_rows,
+    float* P_inout,
+    uint16_t* hi_inout,
+    uint8_t* lo_inout,
+    void* tmp_buf,
+    cudaStream_t stream,
+    float micro_skip_tau = 0.0f,
+    uint8_t* d_skip_flags = nullptr,
+    const uint8_t* d_row_mask = nullptr,
+    const float* read_logit = nullptr,
+    const float* norm_w = nullptr,
+    float* d_mixed_out = nullptr,
+    float norm_eps = kRmsEps,
+    const float* pending_upd1 = nullptr,
+    const float* pending_upd2 = nullptr,
+    const float* pending_wl = nullptr,
+    const float* pending_retl = nullptr,
+    float pending_max_forget = 0.0f,
+    const int32_t* d_early_stop = nullptr)
+{
+    if (!bank_m2.loaded() || !bank_m2.bf16_mode || !bank_m3.loaded() || !bank_m3.bf16_mode ||
+        pair_slot < 0 || pair_slot >= kNumL3Pairs || M < 1 || M > 4 ||
+        !P_inout || !hi_inout || !lo_inout || !tmp_buf) return;
+    const V4Bf16TmpLayout lay = compute_v4_bf16_tmp_layout(std::max(M, tmp_cap_rows));
+    uint8_t* tb = static_cast<uint8_t*>(tmp_buf);
+    int32_t* tmp_done = reinterpret_cast<int32_t*>(tb + lay.off_done);
+    float* tmp_part   = reinterpret_cast<float*>(tb + lay.off_part);
+    float* tmp_norm   = reinterpret_cast<float*>(tb + lay.off_norm);
+    float* tmp_va     = reinterpret_cast<float*>(tb + lay.off_va);
+    float* tmp_vb     = reinterpret_cast<float*>(tb + lay.off_vb);
+    const bool has_pwr = (pending_upd1 != nullptr && pending_wl != nullptr && pending_retl != nullptr);
+    const bool fused_read = (read_logit != nullptr && d_mixed_out != nullptr);
+
+    if (has_pwr) {
+        dev_detail::w80_v4_bf16_combine_mshared_s1_kernel<true, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            P_inout, hi_inout, lo_inout, bank_m2.delta_down_w_bf16, bank_m2.tok0_w_sum_f32, tmp_part,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, M, d_early_stop);
+        dev_detail::w80_v4_bf16_combine_mshared_s2_kernel<false, false, true, false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            P_inout, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+            bank_m2.cross_stream, bank_m2.film_gamma, bank_m2.film_beta, bank_m2.delta_up_w_bf16, bank_m2.tok0_b,
+            bank_m2.tok2_w_bf16, bank_m2.tok2_b, bank_m2.eta, bank_m2.g_tanh, pair_slot, M,
+            micro_skip_tau, d_skip_flags, d_row_mask,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps,
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+    } else {
+        dev_detail::w80_v4_bf16_combine_mshared_s1_kernel<false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            P_inout, hi_inout, lo_inout, bank_m2.delta_down_w_bf16, bank_m2.tok0_w_sum_f32, tmp_part,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, M, d_early_stop);
+        dev_detail::w80_v4_bf16_combine_mshared_s2_kernel<false, false, false, false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            P_inout, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+            bank_m2.cross_stream, bank_m2.film_gamma, bank_m2.film_beta, bank_m2.delta_up_w_bf16, bank_m2.tok0_b,
+            bank_m2.tok2_w_bf16, bank_m2.tok2_b, bank_m2.eta, bank_m2.g_tanh, pair_slot, M,
+            micro_skip_tau, d_skip_flags, d_row_mask,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+    }
+    dev_detail::w80_v4_bf16_combine_epi_reentry_s1_mshared_kernel<4><<<kBf16Tiles, 256, 0, stream>>>(
+        P_inout, tmp_norm, tmp_va, tmp_vb, bank_m3.erase0_w_bf16, bank_m3.reentry_down_w_bf16,
+        bank_m2.eta, bank_m2.g_tanh, pair_slot, M, micro_skip_tau, d_skip_flags, d_row_mask, tmp_part, d_early_stop);
+    if (fused_read) {
+        dev_detail::w80_v4_bf16_reentry_mshared_s2_kernel<true, false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            hi_inout, lo_inout, P_inout, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+            bank_m3.erase0_b, bank_m3.reentry_down_b, bank_m3.reentry_up_w_bf16, bank_m3.erase2_w_bf16, bank_m3.erase2_b,
+            bank_m3.g_tanh, bank_m3.abs_g_tanh, pair_slot, M, read_logit, norm_w, d_mixed_out, norm_eps,
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+    } else {
+        dev_detail::w80_v4_bf16_reentry_mshared_s2_kernel<false, false, 4><<<kBf16Tiles, 256, 0, stream>>>(
+            hi_inout, lo_inout, P_inout, hi_inout, lo_inout, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
+            bank_m3.erase0_b, bank_m3.reentry_down_b, bank_m3.reentry_up_w_bf16, bank_m3.erase2_w_bf16, bank_m3.erase2_b,
+            bank_m3.g_tanh, bank_m3.abs_g_tanh, pair_slot, M, nullptr, nullptr, nullptr, norm_eps,
             nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
     }
 }

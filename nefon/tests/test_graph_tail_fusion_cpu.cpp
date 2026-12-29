@@ -59,7 +59,8 @@ static void test_make_tail() {
     CHECK(t.max_forget == mf && t.eps == eps && t.rows == 3 && t.H == 3072 && t.total == 48 && t.arrivals == &c, "values");
     const void* stop = b;
     a[17] = &stop;
-    CHECK(tail_info(TailRole::Update, a).role == TailRole::None, "early stop flag");
+    const TailInfo i_es = tail_info(TailRole::Update, a);
+    CHECK(i_es.role == TailRole::Update && i_es.early_stop == stop, "update records early stop pointer");
     a[17] = &none;
     R = 4;
     CHECK(tail_info(TailRole::Update, a).role == TailRole::None, "four streams");
@@ -193,10 +194,99 @@ static void test_random() {
     CHECK(fused > 3000 && two > 300 && beside > 50 && saved > 0, "the test does not reach the interesting cases");
 }
 
+static void test_early_stop_fusion() {
+    int32_t es_a = 0, es_b = 0;
+    // 8-case d_early_stop truth table (direct predicate + end-to-end find_tails() via tail_info())
+    CHECK( tail_early_stop_compatible(nullptr, nullptr, false, nullptr), "Base single (null, null) must pass");
+    CHECK( tail_early_stop_compatible(nullptr, nullptr, true,  nullptr), "Base dual (null, null, null) must pass");
+    CHECK( tail_early_stop_compatible(&es_a,   nullptr, false, &es_a),   "V4 single matching es_a must pass");
+    CHECK( tail_early_stop_compatible(&es_a,   &es_a,   true,  &es_a),   "V4 dual matching es_a must pass");
+    CHECK(!tail_early_stop_compatible(&es_a,   nullptr, false, nullptr), "Mismatched producer es_a vs update null MUST fail closed");
+    CHECK(!tail_early_stop_compatible(nullptr, nullptr, false, &es_a),   "Mismatched producer null vs update es_a MUST fail closed");
+    CHECK(!tail_early_stop_compatible(&es_a,   &es_b,   true,  &es_a),   "Mismatched dual producer es_a/es_b MUST fail closed");
+    CHECK(!tail_early_stop_compatible(&es_a,   nullptr, true,  &es_a),   "Dual producer with one null MUST fail closed");
+
+    const auto make_prod_info = [](const void* y, const void* es) {
+        const void* dummy[18] = {};
+        int M = 4, K = 3072, N = 3072, kg = 8;
+        void* a[18];
+        for (int i = 0; i < 18; ++i) a[i] = &dummy[i];
+        a[ProducerArgs::y_f32] = &y;
+        a[ProducerArgs::M] = &M;
+        a[ProducerArgs::N] = &N;
+        a[ProducerArgs::k_grid] = &kg;
+        a[11] = &K;
+        a[ProducerArgs::d_early_stop] = &es;
+        return tail_info(TailRole::Producer, a);
+    };
+    const auto make_upd_info = [](const void* u0, const void* u1, const void* es) {
+        char buf[16]{};
+        void* ptrs[12];
+        for (int i = 0; i < 12; ++i) ptrs[i] = buf + i;
+        float mf = 0.25f, eps = 1e-6f;
+        int M = 4, H = 3072, R = 3;
+        void* a[18] = {&ptrs[0], &ptrs[1], &u0, &u1, &ptrs[4], &ptrs[5], &mf, &ptrs[6], &ptrs[7], &ptrs[8],
+                       &ptrs[9], &ptrs[10], &ptrs[11], &M, &H, &R, &eps, &es};
+        return tail_info(TailRole::Update, a);
+    };
+    const auto run_case = [&](const void* p0_es, const void* p1_es, bool has_p1, const void* upd_es,
+                              bool write_es_between_prods = false) {
+        const Region r0{0x10000, 0x11000}, r1{0x20000, 0x21000}, rw{0x30000, 0x31000};
+        const void* y0 = reinterpret_cast<const void*>(r0.lo);
+        const void* y1 = reinterpret_cast<const void*>(r1.lo);
+        std::vector<PlanItem> items;
+        std::vector<TailInfo> info;
+        auto es_reg = [](const void* p) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+            return Region{addr, addr + sizeof(int32_t)};
+        };
+        if (has_p1) {
+            PlanItem p;
+            p.acc = {{r1, true}};
+            if (p1_es) p.acc.push_back({es_reg(p1_es), false});
+            items.push_back(p);
+            info.push_back(make_prod_info(y1, p1_es));
+            if (write_es_between_prods && upd_es) {
+                PlanItem w;
+                w.acc = {{es_reg(upd_es), true}};
+                items.push_back(w);
+                info.push_back(TailInfo{});
+            }
+        }
+        {
+            PlanItem p;
+            p.acc = {{r0, true}};
+            if (p0_es) p.acc.push_back({es_reg(p0_es), false});
+            items.push_back(p);
+            info.push_back(make_prod_info(y0, p0_es));
+        }
+        {
+            PlanItem u;
+            u.acc = {{r0, false}, {rw, true}};
+            if (has_p1) u.acc.push_back({r1, false});
+            if (upd_es) u.acc.push_back({es_reg(upd_es), false});
+            items.push_back(u);
+            info.push_back(make_upd_info(y0, has_p1 ? y1 : nullptr, upd_es));
+        }
+        return find_tails(items, info).size() == 1;
+    };
+
+    CHECK( run_case(nullptr, nullptr, false, nullptr), "e2e Base single (null, null)");
+    CHECK( run_case(nullptr, nullptr, true,  nullptr), "e2e Base dual (null, null, null)");
+    CHECK( run_case(&es_a,   nullptr, false, &es_a),   "e2e V4 single matching es_a");
+    CHECK( run_case(&es_a,   &es_a,   true,  &es_a),   "e2e V4 dual matching es_a");
+    CHECK(!run_case(&es_a,   nullptr, false, nullptr), "e2e mismatched single es_a vs null");
+    CHECK(!run_case(nullptr, nullptr, false, &es_a),   "e2e mismatched single null vs es_a");
+    CHECK(!run_case(&es_a,   &es_b,   true,  &es_a),   "e2e mismatched dual es_a/es_b");
+    CHECK(!run_case(&es_a,   nullptr, true,  &es_a),   "e2e dual with one null");
+    CHECK(!run_case(&es_a,   &es_a,   true,  &es_a, true), "e2e dual with intervening *d_early_stop write MUST fail closed");
+}
+
 int main() {
     test_names();
     test_make_tail();
     test_width();
+    test_early_stop_fusion();
     test_random();
     std::printf("%s: %ld checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail != 0;

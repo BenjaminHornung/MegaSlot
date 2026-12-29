@@ -321,7 +321,7 @@ template <int ROWS, int CH>
 __device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
     constexpr int Q = kLoraTailRanksI8;
     // Cap chunking on multi-row INT8 (ROWS >= 4) so the grouped branch never bloats VGPRs and ungrouped stays at high occupancy.
-    constexpr int kEffChNoGrp = (ROWS >= 4) ? 1 : CH;
+    constexpr int kEffChNoGrp = (ROWS >= 4) ? ((CH > 3) ? 3 : CH) : CH;
     constexpr int kEffChGrp   = (ROWS >= 4) ? 1 : CH;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n = t.in_dim, last_row = t.M - 1, r0 = group * Q;
     if (t.table[0] == nullptr) return;
@@ -361,13 +361,31 @@ __device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
             }
     }
     __shared__ float s_red[Q][ROWS][8];
+    if constexpr (ROWS <= 4) {
+        // Interleave wave32 butterfly steps across all Q*ROWS accumulators: identical 16+8+4+2+1 FP32 tree per sum,
+        // collapsing Q*ROWS*5 serialized lgkmcnt(0) stalls into 1 full wait + overlapped partial waits.
 #pragma unroll
-    for (int q = 0; q < Q; ++q)
+        for (int off = 16; off > 0; off >>= 1) {
 #pragma unroll
-        for (int m = 0; m < ROWS; ++m) {
-            const float v = wave_sum(acc[q][m]);
-            if (lane == 0) s_red[q][m][wave] = v;
+            for (int q = 0; q < Q; ++q)
+#pragma unroll
+                for (int m = 0; m < ROWS; ++m) acc[q][m] += __shfl_down_sync(0xFFFFFFFFu, acc[q][m], off);
         }
+        if (lane == 0) {
+#pragma unroll
+            for (int q = 0; q < Q; ++q)
+#pragma unroll
+                for (int m = 0; m < ROWS; ++m) s_red[q][m][wave] = acc[q][m];
+        }
+    } else {
+#pragma unroll
+        for (int q = 0; q < Q; ++q)
+#pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                const float v = wave_sum(acc[q][m]);
+                if (lane == 0) s_red[q][m][wave] = v;
+            }
+    }
     __syncthreads();
     const int q = tid >> 4, m = tid & 15; // one lane per result
     if (q >= Q || m >= t.M || r0 + q >= d.rank || !phase_on(d.phase_gate, t.phase ? load<uint8_t>(t.phase + m) : 255u)) return;
@@ -434,12 +452,51 @@ __device__ __forceinline__ void add_ranks_bf16(const uint16_t* b, const float* h
 template <bool GROUPS>
 __device__ __forceinline__ void add_ranks_int8_loop(const LoraSlotInt8& d, const float* h, int out_dim, int first_col,
                                                     int n_groups, uint32_t g_off, float (&acc)[4]) {
+    constexpr int C = GROUPS ? kLoraChunk : 32; // ungrouped: 32 uint32_t = same 32 VGPRs as BF16 w[16][2], 1 burst for rank<=32
     const int lane = threadIdx.x & 31;
     const uint32_t off = static_cast<uint32_t>(lane) << 2;
     const int8_t* row = d.b + first_col;
     const float* scale = GROUPS ? d.b_groups : nullptr;
     float h_lane = 0.0f, e_lane = 0.0f;
-    for (int r0 = 0; r0 < d.rank; r0 += kLoraChunk) {
+    int r0 = 0;
+    for (; r0 + C <= d.rank; r0 += C) {
+        if ((r0 & 31) == 0) {
+            const bool on = r0 + lane < d.rank;
+            h_lane = load<float>(base_of(h + r0), on ? off : 0u);
+            e_lane = load<float>(base_of(d.b_scale + r0), on ? off : 0u);
+        }
+        uint32_t w[C];
+        float g[GROUPS ? C : 1];
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            row = base_of(row);
+            w[c] = load<uint32_t>(row, off);
+            if (c + 1 < C) row += out_dim;
+            if constexpr (GROUPS) {
+                scale = base_of(scale);
+                g[c] = load<float>(scale, g_off);
+                if (c + 1 < C) scale += n_groups;
+            }
+        }
+        if (r0 + C < d.rank) {
+            row += out_dim;
+            if constexpr (GROUPS) scale += n_groups;
+        }
+        const float hv = ((r0 & ~31) + lane < d.rank) ? h_lane * e_lane : 0.0f;
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            const float hr = from_lane(hv, (r0 & 31) + c);
+            if constexpr (GROUPS) {
+                const float gc = g[c];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) acc[k] = fmaf(i8_at(w[c], k) * gc, hr, acc[k]);
+            } else {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) acc[k] = fmaf(i8_at(w[c], k), hr, acc[k]);
+            }
+        }
+    }
+    for (; r0 < d.rank; r0 += kLoraChunk) {
         const bool on = (r0 & ~31) + lane < d.rank;
         if ((r0 & 31) == 0) {
             h_lane = load<float>(base_of(h + r0), on ? off : 0u);
@@ -553,9 +610,10 @@ __device__ __forceinline__ uint32_t fp16x2(float a, float b) {
 }
 
 // Row m of block blk. One wave, no barrier inside.
+template <int ForceInt8 = -1>
 __device__ __forceinline__ void run_row(const LoraTail& t, int blk, int m) {
     const uint32_t lane = threadIdx.x & 31;
-    const bool int8 = (t.kind & LoraTail::Int8) != 0, relu2 = (t.kind & LoraTail::Relu2Wht) != 0;
+    const bool int8 = (ForceInt8 >= 0) ? (ForceInt8 != 0) : ((t.kind & LoraTail::Int8) != 0), relu2 = (t.kind & LoraTail::Relu2Wht) != 0;
     const int col = blk << 7;
     const size_t at = static_cast<size_t>(m) * t.out_dim + col; // first column of the block in this row
     float* const y_row = t.y + at;
@@ -600,7 +658,11 @@ __device__ __forceinline__ void run_row(const LoraTail& t, int blk, int m) {
 
 // ---------------------------------------------------------------- who runs what
 __device__ __forceinline__ bool last_of(uint32_t* counter, uint32_t total) { // one lane. Sets the counter back for the next use
-#if defined(__HIP_PLATFORM_AMD__)
+#if HF_LORA_AMD
+    HF_LORA_GLOBAL uint32_t* const gc = (HF_LORA_GLOBAL uint32_t*)(counter);
+    const bool last = __scoped_atomic_fetch_add(gc, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u == total;
+    if (last) __scoped_atomic_store_n(gc, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#elif defined(__HIP_PLATFORM_AMD__)
     const bool last = __scoped_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u == total;
     if (last) __scoped_atomic_store_n(counter, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
 #else
@@ -632,6 +694,7 @@ __device__ __forceinline__ bool arrive_and_run(const LoraTail& t, int blk) {
 }
 // End of the stage-1 kernel. The last workgroup reports to all blocks at once. Blocks whose projection was faster are left to it,
 // its waves share them row by row.
+template <int ForceInt8 = -1>
 __device__ __forceinline__ void finish_stage1(const LoraTail& early, size_t lora_offset, const WideResTail& next, size_t next_offset) {
     __syncthreads(); // all waves have stored their part of h
     LoraTail lora = late_arg(early, lora_offset);
@@ -658,7 +721,7 @@ __device__ __forceinline__ void finish_stage1(const LoraTail& early, size_t lora
         lora = late_arg(early, lora_offset); // again: 30 scalar registers less to keep across the loop
         while (m >= lora.M) { m -= lora.M; ++b; }
         if (b >= lora.out_dim >> 7) break;
-        if (same(static_cast<uint32_t>(s_mine[b])) != 0u) run_row(lora, b, m);
+        if (same(static_cast<uint32_t>(s_mine[b])) != 0u) run_row<ForceInt8>(lora, b, m);
         m += 8;
     }
     const WideResTail residual = late_arg(next, next_offset);

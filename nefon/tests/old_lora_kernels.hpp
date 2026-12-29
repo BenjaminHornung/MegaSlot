@@ -17,6 +17,34 @@ namespace old_lora {
 #endif
 constexpr int kLoraWarpWidth = 32, kNumLoraSlots = 3, kStage2MTile = 8, kLoraWhtBN = 128, kI8TileM = 32, kI8TileRank = 64;
 
+__host__ __device__ __forceinline__ float lora_born_rule_scale_3(
+    int target_s,
+    float s0,
+    float s1,
+    float s2) noexcept
+{
+    const float sc[3] = {s0, s1, s2};
+    const float si = sc[target_s];
+    if (si == 0.0f) return 0.0f;
+    int n_act = 0;
+    float sum_abs = 0.0f;
+    float max_abs = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const float aj = fabsf(sc[j]);
+        if (aj > 0.0f) {
+            ++n_act;
+            sum_abs += aj;
+            if (aj > max_abs) max_abs = aj;
+        }
+    }
+    if (n_act <= 1 || !(sum_abs > 0.0f)) {
+        return si;
+    }
+    const float p = fabsf(si) / sum_abs;
+    return copysignf(sqrtf(p) * max_abs, si);
+}
+
 //@ include/nemochonk_runtime_lora.cuh
 struct RuntimeLoRASlotDesc {
     const __nv_bfloat16* a = nullptr; // [rank, in_dim] row-major BF16
@@ -198,7 +226,7 @@ __device__ __forceinline__ int i8_group_count(int dim, int group) noexcept {
     return (dim + group - 1) / group;
 }
 //@ csrc/nemochonk/nemochonk_runtime_lora.cu
-template <int BlockThreads, int MTile, bool EnableVec4>
+template <int BlockThreads, int MTile, bool EnableVec4, bool BornRule = false>
 __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
     const RuntimeLoRASlotDesc* __restrict__ d_slot1_table,
@@ -231,13 +259,15 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     const __nv_bfloat16* a_row[kNumLoraSlots] = {nullptr, nullptr, nullptr};
     float sc[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
     uint32_t active_mask[kNumLoraSlots] = {0u, 0u, 0u};
+    float born_raw_sc[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
+    uint32_t born_target_mask[kNumLoraSlots] = {0u, 0u, 0u};
     uint32_t union_mask = 0u;
 
     #pragma unroll
     for (int s = 0; s < kNumLoraSlots; ++s) {
         if (tbl[s] != nullptr) {
             const RuntimeLoRASlotDesc desc = tbl[s][slot_idx];
-            if (desc.rank > r0 && desc.scale != 0.0f && desc.a != nullptr && desc.b != nullptr &&
+            if (desc.rank > 0 && desc.scale != 0.0f && desc.a != nullptr && desc.b != nullptr &&
                 (desc.in_dim <= 0 || desc.in_dim == in_dim)) {
                 uint32_t mk = 0u;
                 #pragma unroll
@@ -246,7 +276,13 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
                         mk |= (1u << ml);
                     }
                 }
-                if (mk != 0u) {
+                if constexpr (BornRule) {
+                    if (mk != 0u) {
+                        born_raw_sc[s] = desc.scale;
+                        born_target_mask[s] = mk;
+                    }
+                }
+                if (desc.rank > r0 && mk != 0u) {
                     a_row[s] = desc.a + static_cast<size_t>(r0) * in_dim_sz;
                     sc[s] = desc.scale;
                     active_mask[s] = mk;
@@ -375,8 +411,15 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
                     for (int w = 0; w < kNumWarps; ++w) {
                         sum += sh_red[s][ml][w];
                     }
+                    float sv = sc[s];
+                    if constexpr (BornRule) {
+                        const float b0 = ((born_target_mask[0] & (1u << ml)) != 0u) ? born_raw_sc[0] : 0.0f;
+                        const float b1 = ((born_target_mask[1] & (1u << ml)) != 0u) ? born_raw_sc[1] : 0.0f;
+                        const float b2 = ((born_target_mask[2] & (1u << ml)) != 0u) ? born_raw_sc[2] : 0.0f;
+                        sv = lora_born_rule_scale_3(s, b0, b1, b2);
+                    }
                     t_s[static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(r0)] =
-                        sc[s] * sum;
+                        sv * sum;
                 }
             }
         }

@@ -47,7 +47,8 @@ static const std::string kUpdateParams =
 // Mirrors launch_exl3_splitk_nw8_f32() in csrc/exl3_sm86/moe_trellis_verify_internal.cuh.
 static std::pair<bool, bool> select_splitk_tails(bool tail_fusion_on, bool lora_tail_on,
                                                  const int32_t* d_early_stop, int N) {
-    const bool need_tail = tail_fusion_on && (d_early_stop == nullptr) && (N == kWideResTailH);
+    // W80A P0-1: rolled SgprUniDefer1 tail fits <32 KiB L0 I$ so V4 early_stop N=3072 enables HAS_TAIL.
+    const bool need_tail = tail_fusion_on && (N == kWideResTailH);
     const bool need_lora = lora_tail_on && (d_early_stop == nullptr) &&
                            (N > 0 && (N & 127) == 0 && (N >> 7) <= kLoraTailMaxBlocks);
     return {need_tail, need_lora};
@@ -116,8 +117,14 @@ static void test_patch_j_and_l_signature_compat() {
                         const Signature s = parse_signature(dem);
                         CHECK(!s.opaque && !s.uses_globals && s.bank_arg == 15 && s.args.size() == 18,
                               "sig broken for %s", dem.c_str());
-                        CHECK(tail_role(dem, s) == TailRole::Producer,
-                              "Patch J rejected producer %s", dem.c_str());
+                        const bool exp_tail = (std::string_view(has_tail) == "true");
+                        const bool exp_lora = (std::string_view(has_lora) == "true");
+                        const ProducerCaps caps = tail_producer_caps(dem, s);
+                        CHECK(caps.has_tail == exp_tail && caps.has_lora == exp_lora,
+                              "caps mismatch for %s", dem.c_str());
+                        const TailRole exp_role = (exp_tail || exp_lora) ? TailRole::Producer : TailRole::None;
+                        CHECK(tail_role(dem, s) == exp_role,
+                              "Patch J/L role mismatch for %s (has_tail=%s has_lora=%s)", dem.c_str(), has_tail, has_lora);
                     }
                 }
             }
@@ -144,13 +151,15 @@ static void test_patch_j_and_l_signature_compat() {
     pa[ProducerArgs::N] = &N;
     pa[ProducerArgs::k_grid] = &kg;
     pa[ProducerArgs::d_early_stop] = &stop_ptr;
-    CHECK(tail_info(TailRole::Producer, pa).role == TailRole::None,
-          "tail_info must reject non-null d_early_stop");
+    const TailInfo es_ti = tail_info(TailRole::Producer, pa);
+    CHECK(es_ti.role == TailRole::Producer && es_ti.early_stop == stop_ptr,
+          "W80A tail_info must accept non-null d_early_stop and preserve pointer");
     pa[ProducerArgs::d_early_stop] = &no_stop;
-    CHECK(tail_info(TailRole::Producer, pa).role == TailRole::Producer,
+    const TailInfo null_ti = tail_info(TailRole::Producer, pa);
+    CHECK(null_ti.role == TailRole::Producer && null_ti.early_stop == nullptr,
           "tail_info must accept null d_early_stop");
 
-    // Non-3072 producer must NOT fuse in find_tails().
+    // Non-3072 producer must NOT fuse in find_tails(); mismatched early_stop must NOT fuse.
     {
         std::vector<PlanItem> items(2);
         std::vector<TailInfo> info(2);
@@ -158,11 +167,17 @@ static void test_patch_j_and_l_signature_compat() {
         items[0].acc = {{Region{0x1000, 0x2000}, true, false, 0x1000}};
         items[1].known = true;
         items[1].acc = {{Region{0x1000, 0x2000}, false, false, 0x1000}};
-        info[0] = {TailRole::Producer, reinterpret_cast<const void*>(0x1000), {}, 4, 4096 >> 7};
-        info[1] = {TailRole::Update, nullptr, {reinterpret_cast<const void*>(0x1000), nullptr}, 4, 0};
+        info[0] = {TailRole::Producer, reinterpret_cast<const void*>(0x1000), {}, 4, 4096 >> 7, nullptr};
+        info[1] = {TailRole::Update, nullptr, {reinterpret_cast<const void*>(0x1000), nullptr}, 4, 0, nullptr};
         CHECK(find_tails(items, info, true).empty(), "find_tails must reject N=4096 != 3072");
         info[0].blocks = kWideResTailH >> 7;
         CHECK(find_tails(items, info, true).size() == 1, "find_tails must accept N=3072");
+        int32_t other_stop_flag = 0;
+        info[0].early_stop = stop_ptr;
+        info[1].early_stop = stop_ptr;
+        CHECK(find_tails(items, info, true).size() == 1, "find_tails must accept matching early_stop");
+        info[1].early_stop = &other_stop_flag;
+        CHECK(find_tails(items, info, true).empty(), "find_tails must reject mismatched early_stop");
     }
 
     // Verify Patch-L compatibility with (HAS_TAIL=false, HAS_LORA=true) and (true, true).
@@ -190,8 +205,8 @@ static void test_splitk_dispatch_truth_table() {
     CHECK((select_splitk_tails(true, false, nullptr, 768) == std::pair{false, false}), "routed_down N=768 -> slim (8.5 KB)");
     CHECK((select_splitk_tails(true, false, nullptr, 4096) == std::pair{false, false}), "N=4096 -> slim (8.5 KB)");
     CHECK((select_splitk_tails(true, false, nullptr, 12288) == std::pair{false, false}), "N=12288 -> slim (8.5 KB)");
-    CHECK((select_splitk_tails(true, false, nullptr, 3072) == std::pair{true, false}), "Patch-J N=3072 -> tail-only (25.9 KB)");
-    CHECK((select_splitk_tails(true, false, stop, 3072) == std::pair{false, false}), "V4 early_stop N=3072 -> slim (8.5 KB)");
+    CHECK((select_splitk_tails(true, false, nullptr, 3072) == std::pair{true, false}), "Patch-J N=3072 -> tail-only");
+    CHECK((select_splitk_tails(true, false, stop, 3072) == std::pair{true, false}), "W80A V4 early_stop N=3072 -> rolled SgprUniDefer1 tail-only");
 
     // Tail fusion disabled: everything slim.
     CHECK((select_splitk_tails(false, false, nullptr, 3072) == std::pair{false, false}), "no tail fusion -> slim");
@@ -201,7 +216,7 @@ static void test_splitk_dispatch_truth_table() {
     CHECK((select_splitk_tails(true, true, nullptr, 4096) == std::pair{false, true}), "LoRA N=4096 -> lora-only (31.4 KB)");
     CHECK((select_splitk_tails(true, true, nullptr, 12288) == std::pair{false, true}), "LoRA N=12288 (96 blks) -> lora-only");
     CHECK((select_splitk_tails(true, true, nullptr, 12416) == std::pair{false, false}), "N=12416 (>96 blks) -> slim");
-    CHECK((select_splitk_tails(true, true, stop, 3072) == std::pair{false, false}), "early_stop disables both");
+    CHECK((select_splitk_tails(true, true, stop, 3072) == std::pair{true, false}), "W80A early_stop enables tail-only, disables lora");
     CHECK((select_splitk_tails(true, true, nullptr, 3000) == std::pair{false, false}), "non-128-multiple N -> slim");
 
     std::printf("[PASS] test_splitk_dispatch_truth_table\n");

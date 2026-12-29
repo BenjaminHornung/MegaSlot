@@ -9,7 +9,7 @@
 //   - the update reads the complete result of a projection (same address, same rows, all 24 column blocks), and the second
 //     summand comes from a projection of the same kind or from a kernel that is finished before
 //   - nothing between the projection and the update touches a buffer of the update
-//   - no early-stop flag, which could make one of the kernels leave without counting
+//   - either no early-stop flag, or producer(s) and update share the identical d_early_stop pointer with no intervening writer
 // Otherwise the update stays a kernel of its own.
 // ============================================================================
 #include "graph_any_order.hpp"
@@ -36,14 +36,16 @@ inline bool has_kinds(const Signature& s, std::string_view want) noexcept {
     }
     return true;
 }
-inline TailRole tail_role(std::string_view dem, const Signature& s) {
-    if (dem.find("wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false>(") != std::string_view::npos ||
-        dem.find("wide_res_write_and_dual_read_h3072_r3_fp24_kernel(") != std::string_view::npos)
-        return has_kinds(s, kUpdateKinds) ? TailRole::Update : TailRole::None;
-    // exl3_splitk_f32_lds_kernel<K_BITS, NW_CTA, OUT_FP32, M_EQ_1, NT, FUSED_REDUCE, FFN_RELU2_ROT, ..>
+struct ProducerCaps {
+    bool has_tail = false;
+    bool has_lora = false;
+};
+
+inline ProducerCaps tail_producer_caps(std::string_view dem, const Signature& s) {
+    // exl3_splitk_f32_lds_kernel<K_BITS, NW_CTA, OUT_FP32, M_EQ_1, NT, FUSED_REDUCE, FFN_RELU2_ROT, PREROT_IN, HIP_M_CAP, HAS_TAIL, HAS_LORA>
     constexpr std::string_view name = "exl3_splitk_f32_lds_kernel<";
     const size_t at = dem.find(name);
-    if (at == std::string_view::npos || !has_kinds(s, kProducerKinds)) return TailRole::None;
+    if (at == std::string_view::npos || !has_kinds(s, kProducerKinds)) return {};
     std::vector<std::string_view> t;
     size_t b = at + name.size();
     for (size_t i = b; i < dem.size(); ++i) {
@@ -54,7 +56,22 @@ inline TailRole tail_role(std::string_view dem, const Signature& s) {
         b = i + 1;
         if (dem[i] == '>') break;
     }
-    return (t.size() >= 7 && t[1] == "8" && t[2] == "true" && t[5] == "true" && t[6] == "false") ? TailRole::Producer : TailRole::None;
+    if (!(t.size() >= 7 && t[1] == "8" && t[2] == "true" && t[5] == "true" && t[6] == "false")) return {};
+    ProducerCaps caps;
+    caps.has_tail = (t.size() < 10) || (t[9] == "true");
+    caps.has_lora = (t.size() < 11) || (t[10] == "true");
+    return caps;
+}
+
+inline TailRole tail_role(std::string_view dem, const Signature& s) {
+    if (dem.find("wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false>(") != std::string_view::npos ||
+        dem.find("wide_res_write_and_dual_read_h3072_r3_fp24_kernel(") != std::string_view::npos)
+        return has_kinds(s, kUpdateKinds) ? TailRole::Update : TailRole::None;
+    // W80A P0-1: separate HAS_TAIL (Patch J) and HAS_LORA (Patch L) capabilities so slim (false,false)
+    // kernels are rejected, (false,true) N=4096/12288 LoRA projections fuse Patch L only, and
+    // (true,false) V4 early-stop N=3072 projections fuse Patch J only.
+    const ProducerCaps caps = tail_producer_caps(dem, s);
+    return (caps.has_tail || caps.has_lora) ? TailRole::Producer : TailRole::None;
 }
 
 struct TailInfo {
@@ -62,25 +79,33 @@ struct TailInfo {
     const void* out = nullptr;         // producer: its result
     const void* in[2] = {};            // update: the two summands, the second one may be nullptr
     int rows = 0, blocks = 0;          // producer: 128-column blocks of the result
+    const void* early_stop = nullptr;  // W80: non-null allowed only when producer(s) and update share the exact same pointer
+    bool has_tail = true;              // W80A P0-1: producer compiled with HAS_TAIL=true
+    bool has_lora = true;              // W80A P0-1: producer compiled with HAS_LORA=true
 };
+inline bool tail_early_stop_compatible(const void* p0_es, const void* p1_es, bool has_p1, const void* upd_es) noexcept {
+    return p0_es == upd_es && (!has_p1 || p1_es == upd_es);
+}
 inline TailInfo tail_info(TailRole role, void* const* args) {
     const auto ptr = [&](int i) { return *static_cast<const void* const*>(args[i]); };
     const auto num = [&](int i) { return *static_cast<const int*>(args[i]); };
     TailInfo t;
     if (role == TailRole::Producer) {
         using A = ProducerArgs;
-        if (ptr(A::d_early_stop) || !ptr(A::y_f32) || num(A::N) < 128 || num(A::N) % 128 != 0 || num(A::M) < 1) return t;
+        if (!ptr(A::y_f32) || num(A::N) < 128 || num(A::N) % 128 != 0 || num(A::M) < 1) return t;
         t.out = ptr(A::y_f32);
         t.rows = num(A::M);
         t.blocks = num(A::N) >> 7;
+        t.early_stop = ptr(A::d_early_stop);
         t.role = role;
     } else if (role == TailRole::Update) {
         using A = UpdateArgs;
-        if (ptr(A::d_early_stop) || num(A::H) != kWideResTailH || num(A::num_res) != kWideResTailStreams || num(A::M) < 1 || !ptr(A::update) ||
+        if (num(A::H) != kWideResTailH || num(A::num_res) != kWideResTailStreams || num(A::M) < 1 || !ptr(A::update) ||
             !ptr(A::write_logit) || !ptr(A::retention_logit) || !ptr(A::read1) || !ptr(A::out1)) return t;
         t.in[0] = ptr(A::update);
         t.in[1] = ptr(A::extra);
         t.rows = num(A::M);
+        t.early_stop = ptr(A::d_early_stop);
         t.role = role;
     }
     return t;
@@ -153,7 +178,7 @@ inline std::vector<Fusion> find_tails(const std::vector<PlanItem>& items, const 
             if (!info[t].in[k]) continue;
             for (size_t j = t; j-- > 0;) {
                 if (!items[j].known) break; // nothing moves across a copy or an unknown kernel
-                if (info[j].role == TailRole::Producer && info[j].out == info[t].in[k]) {
+                if (info[j].role == TailRole::Producer && info[j].has_tail && info[j].out == info[t].in[k]) {
                     if (info[j].rows == info[t].rows && info[j].blocks * 128 == kWideResTailH && !used[j]) p[k] = static_cast<int>(j);
                     break;
                 }
@@ -167,6 +192,11 @@ inline std::vector<Fusion> find_tails(const std::vector<PlanItem>& items, const 
         f.last = hi_idx;
         f.first = lo_idx;
         if (f.last < 0) continue;
+        // W80: Allow Patch-J fusion when producer(s) and update share the exact same d_early_stop pointer
+        // (recovering 32 V4 fusions: 54 -> 86); fail closed on any mismatch.
+        const void* p0_es = info[static_cast<size_t>(f.last)].early_stop;
+        const void* p1_es = (f.first >= 0) ? info[static_cast<size_t>(f.first)].early_stop : nullptr;
+        if (!tail_early_stop_compatible(p0_es, p1_es, f.first >= 0, info[t].early_stop)) continue;
         // W74: if the earlier producer (e.g. Shexp W2) is strictly deeper than the later producer (e.g. routed_up),
         // promote the deeper one to f.last whenever it does not conflict with intermediate kernels (incl. hi_idx) so
         // routed_up is NOT pulled down out of Shexp W1's level into Shexp W2's level. Ties break to std::max.
@@ -187,6 +217,17 @@ inline std::vector<Fusion> find_tails(const std::vector<PlanItem>& items, const 
         for (size_t q = static_cast<size_t>(f.last) + 1; q < t && free_way; ++q) {
             if (!items[q].known) { free_way = false; break; }
             if (static_cast<int>(q) != f.first && overlap(items[q], items[t])) free_way = false;
+        }
+        if (free_way && info[t].early_stop != nullptr) {
+            // Ensure no kernel between the earliest fused producer and the update can mutate *d_early_stop.
+            const uintptr_t es_addr = reinterpret_cast<uintptr_t>(info[t].early_stop);
+            const size_t lo_q = static_cast<size_t>(f.first >= 0 ? std::min(f.first, f.last) : f.last) + 1;
+            for (size_t q = lo_q; q < t && free_way; ++q) {
+                if (!items[q].known) { free_way = false; break; }
+                for (const Access& x : items[q].acc) {
+                    if (x.write && es_addr >= x.r.lo && es_addr < x.r.hi) { free_way = false; break; }
+                }
+            }
         }
         if (!free_way) continue;
         f.total = info[static_cast<size_t>(f.last)].blocks + (f.first >= 0 ? info[static_cast<size_t>(f.first)].blocks : 0);

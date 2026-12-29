@@ -1488,6 +1488,9 @@ inline const std::vector<Spec>& registry() {
                         "Wave-79: opt-in 2-MiB MAP_PRIVATE+MADV_HUGEPAGE + hipHostRegister(Mapped|CoarseGrained=0xA) MTYPE_NC 8M KV/IdxK pools (512x fewer GPU PTEs; default 0)"),
         detail::mk_bool("NEFON_DH16_DOT2", "1",
                         "Wave-79B: FP16 h_lds (6 KiB) + v_dot2_f32_f16 DH16 EXL3 draft head stage-1 (0=legacy FP32 fallback; default 1)"),
+        // ---- Wave-80 registered runtime flags ----
+        detail::mk_bool("NEFON_V4_W80_FUSED", "0",
+                        "Wave-80 V4 Sub-11ms: opt-in M-shared BF16 bank_micro + d_row_mask + fold_m2_wr(u1+u2) + WAR-free c2_r3 + fused LC-RMSNorm-WHT128 + Q1 AQL-3 overlap + fused gate/CD-DAB (default 0)"),
     };
     return reg;
 }

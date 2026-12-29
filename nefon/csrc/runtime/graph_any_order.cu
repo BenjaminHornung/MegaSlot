@@ -51,7 +51,7 @@ __global__ __launch_bounds__(256) void nefon_lora_stage1_kernel(hf::LoraTail lor
     else if constexpr (V == kS1Int8Rows1) hf::lora_rows::stage1_int8<1, 3>(lora, group);
     else if constexpr (V == kS1Int8Rows4) hf::lora_rows::stage1_int8<4, 3>(lora, group);
     else hf::lora_rows::stage1_int8<8, 1>(lora, group);
-    hf::lora_rows::finish_stage1(lora, 0, next, sizeof(hf::LoraTail));
+    hf::lora_rows::finish_stage1<(V >= kS1Int8Rows1) ? 1 : 0>(lora, 0, next, sizeof(hf::LoraTail));
 }
 
 extern "C" {
@@ -77,6 +77,7 @@ struct Recorded {
     const void* src = nullptr;
     int arg = 0;                    // copy kind or memset value, or the counter bank the engine chose for a kernel
     TailRole role = TailRole::None; // kernel
+    ProducerCaps caps{};            // W80A P0-1: compiled HAS_TAIL / HAS_LORA flags
     const LoraLayout* lora = nullptr;
 };
 // What a kernel gets instead of its own arguments. nullptr = no change.
@@ -133,6 +134,7 @@ std::unordered_map<hipStream_t, std::unique_ptr<Capture>> g_caps;
 struct Known {
     Signature sig;
     TailRole role = TailRole::None;
+    ProducerCaps caps{};
     const LoraLayout* lora = nullptr;
     std::string mangled;
     std::string demangled;
@@ -198,6 +200,7 @@ const Known& known_kernel(const void* fn, hipStream_t s) {
             k.demangled = dem;
             k.sig = parse_signature(dem);
             k.role = tail_role(dem, k.sig);
+            k.caps = tail_producer_caps(dem, k.sig);
             k.lora = lora_layout(dem, k.sig);
         }
         std::free(dem);
@@ -281,9 +284,15 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
     std::vector<uint8_t> stage1(list.size(), 0);      // replaced by nefon_lora_stage1_kernel
     std::vector<int> stage1_of(list.size(), -1);      // projection -> its stage 1
     std::vector<TailInfo> info(list.size());
-    if (tail_fusion())
+    if (tail_fusion() || lora_tail())
         for (size_t i = 0; i < list.size(); ++i)
-            if (list[i].r->role != TailRole::None) info[i] = tail_info(list[i].r->role, list[i].p.kernelParams);
+            if (list[i].r->role != TailRole::None) {
+                info[i] = tail_info(list[i].r->role, list[i].p.kernelParams);
+                if (info[i].role == TailRole::Producer) {
+                    info[i].has_tail = list[i].r->caps.has_tail;
+                    info[i].has_lora = list[i].r->caps.has_lora;
+                }
+            }
     std::vector<PlanItem> work = c.items;
     std::vector<int> at(list.size());                 // work[i] is list[at[i]]
     for (size_t i = 0; i < at.size(); ++i) at[i] = static_cast<int>(i);
@@ -572,7 +581,7 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             g_stats.unknown += known ? 0 : 1;
             if (!known) { ++c.unknown; c.unknown_fn = fn; }
             if (c.sortable) {
-                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank, kernel.role, kernel.lora});
+                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank, kernel.role, kernel.caps, kernel.lora});
                 c.items.push_back(PlanItem{known ? c.acc : std::vector<Access>{}, known,
                                            uint64_t(grid.x) * grid.y * grid.z * block.x * block.y * block.z});
             }

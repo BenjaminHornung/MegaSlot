@@ -217,7 +217,8 @@ std::vector<LoraFusion> find_lora(const std::vector<PlanItem>& items, const std:
                 if (x.write && y >= x.r.lo && y < x.r.hi) p = static_cast<int>(j);
         }
         const bool relu2 = (b.kind & LoraTail::Relu2Wht) != 0;
-        bool ok = p > free_from && !used[size_t(p)] && info[size_t(p)].role == TailRole::Producer && info[size_t(p)].out == b.y && info[size_t(p)].rows == b.M &&
+        bool ok = p > free_from && !used[size_t(p)] && info[size_t(p)].role == TailRole::Producer && info[size_t(p)].has_lora && !info[size_t(p)].early_stop &&
+                  info[size_t(p)].out == b.y && info[size_t(p)].rows == b.M &&
                   info[size_t(p)].blocks * 128 == b.dim && info[size_t(p)].blocks <= kLoraTailMaxBlocks && y % 16 == 0 &&
                   (!relu2 || (b.w2_suh && b.rotated && reinterpret_cast<uintptr_t>(b.rotated) % 8 == 0 && reinterpret_cast<uintptr_t>(b.w2_suh) % 8 == 0));
         if (ok) {

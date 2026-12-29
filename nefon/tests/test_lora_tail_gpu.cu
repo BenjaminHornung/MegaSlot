@@ -35,7 +35,7 @@ template <bool INT8, bool WIDE, int ROWS, int CH>
 __global__ __launch_bounds__(256) void stage1_kernel(LoraTail lora, WideResTail next) {
     if constexpr (INT8) lora_rows::stage1_int8<ROWS, CH>(lora, blockIdx.x);
     else lora_rows::stage1_bf16<WIDE, ROWS, CH>(lora, blockIdx.x);
-    lora_rows::finish_stage1(lora, 0, next, sizeof(LoraTail));
+    lora_rows::finish_stage1<INT8 ? 1 : 0>(lora, 0, next, sizeof(LoraTail));
 }
 __global__ void nothing_kernel() {}
 

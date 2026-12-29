@@ -28,6 +28,25 @@
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_v4_nested_adapter.cuh"
 #include "nemochonk_v4_speed_bridges.cuh"
+#if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
+namespace hf::nemochonk::v4_speed {
+void launch_w80_lc_rmsnorm_wht128(
+    const uint16_t* blob, int m, int pair, const uint8_t* mask,
+    const float* z1, const float* z2, const float* r1, const float* r2,
+    const uint16_t* keep_f16, const float* routed_norm, const half* routed_suh,
+    half* x_rot_out, float eps, const int32_t* d_early_stop,
+    cudaStream_t stream, bool use_silu = false);
+void launch_w80_gate_early_stop_mshared(
+    const uint16_t* blob, int m, const float* h, const float* scalars, float tau,
+    float* scratch_mid, int32_t* scratch_done,
+    uint8_t* mask_out, int32_t* d_early_stop, int32_t* counters,
+    cudaStream_t stream);
+void launch_w80_cd_dab_fused(
+    const uint16_t* blob, int m, const uint8_t* mask,
+    const float* base, const float* v4, float* out,
+    cudaStream_t stream);
+} // namespace hf::nemochonk::v4_speed
+#endif
 #include "nemochonk_v4_prefix_cache.hpp"
 #include "nemochonk_schnellspur.hpp"
 #include "nemochonk_dh16_token_recycling.hpp"
@@ -4103,6 +4122,9 @@ private:
     float v4_halt_tau_ = 0.0f;
     float v4_micro_skip_tau_ = 0.0f;
     bool v4_bank_bf16_ = false;
+    bool v4_w80_fused_ = false;              // Wave-80 V4 Sub-11ms fused M-shared + Q1 LC-DMoE (NEFON_V4_W80_FUSED=1)
+    float* d_v4_routed_out_ = nullptr;       // [8, 3072] FP32 (96 KiB, RegionTable + QueueAffinity::RoutedMoE)
+    size_t v4_routed_out_bytes_ = 0;
     v4_nested::V4MicroBankDevice v4_bank_micro_{};
     // Optional PostHocHaltHead device weights (null unless the adapter carries them).
     void* d_v4_halt_base_ = nullptr;
@@ -4152,7 +4174,9 @@ private:
     uint8_t* d_v4_speed_mask_ = nullptr;     // [v4_speed_row_cap_] active byte mask
     float* d_v4_cd_out_ = nullptr;           // [v4_speed_row_cap_, 3072] FP32
     float* d_v4_dh_delta_ = nullptr;         // [v4_speed_row_cap_, 16384] FP32
-    float* d_v4_speed_mid_ = nullptr;        // [v4_speed_row_cap_, 64] FP32 (2-stage CD/DH scratch)
+    float* d_v4_speed_mid_ = nullptr;        // [v4_speed_row_cap_, 64] FP32 (2-stage CD/DH + W80 gate scratch)
+    size_t v4_speed_mid_bytes_ = 0;
+    int32_t* d_v4_gate_done_ = nullptr;      // [1] lock-free last-CTA arrival counter for W80 M-shared gate
     float* d_v4_gate_scalars_ = nullptr;     // [8, 4] FP32 (128 B outside arena_)
     float* h_v4_gate_scalars_pinned_ = nullptr; // [8, 4] FP32 pinned host staging
     float v4_prev_draft_probs_[8] = {};      // causal per-draft-step top-1 probs from previous draft
