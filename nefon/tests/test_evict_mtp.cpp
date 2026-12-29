@@ -450,6 +450,107 @@ int main() {
         }
     }
 
+    // --- Wave-78 T2: context-regime bucketed cost tables (Neon #4 Bug E1, 335K M=1 cliff) ---
+    {
+        using hf::CostBasedDraftPlanner;
+        using hf::DraftSource;
+        const auto regime_of = &CostBasedDraftPlanner::context_regime_for_tokens;
+        check(regime_of(0) == 0 && regime_of(2048) == 0,
+              "regime: <= 2048 tokens is the dense bucket");
+        check(regime_of(2049) == 1 && regime_of(163840) == 1,
+              "regime: 2049..163840 is the hot-tier bucket");
+        check(regime_of(163841) == 2 && regime_of(335255) == 2 &&
+                  regime_of(8388608) == 2,
+              "regime: > 163840 is the spilled-longctx bucket");
+
+        CostBasedDraftPlanner p;
+        check(p.context_regime() == 0, "regime: planner starts in the dense bucket");
+        // Short chat warms M=1 = 11 ms and C_verify[3] = 14 ms.
+        for (int i = 0; i < 6; ++i) p.record_m1(11.0f);
+        for (int i = 0; i < 8; ++i) p.record_outcome(DraftSource::Mtp, 3, 2, 1.3f, 14.0f, false);
+        const float short_m1 = p.t_m1_ms;
+        const float short_v3 = p.verify_cost_ms[3];
+        check(short_m1 < 11.5f && short_v3 < 14.5f, "regime: short chat warmed T_m1 and C_verify[3]");
+
+        // 335K chat: switching regime must not inherit the short-context tables.
+        p.reset_session();
+        p.set_context_regime(335255);
+        check(p.context_regime() == 2, "regime: switched to the spilled bucket");
+        check(p.m1_obs == 0u && p.verify_obs[3] == 0u, "regime: spilled bucket starts cold (no cross-pollination)");
+        check_near(p.t_m1_ms, CostBasedDraftPlanner::kWave63VerifyMs[0],
+                   "regime: spilled T_m1 starts from the Wave-63 default, not the stale 11 ms");
+        check_near(p.regime_saved_[0].t_m1_ms, short_m1, "regime: short chat snapshot preserved in slot 0");
+        // Same bucket again is a no-op that keeps learned state.
+        p.set_context_regime(400000);
+        check(p.context_regime() == 2, "regime: same bucket is a no-op");
+
+        // Drive 80 rounds at 335K (verify 53 ms, 47.9% acceptance, M=1 cliff 50 ms): never k=0.
+        const CostBasedDraftPlanner::Candidate cands[1] = {{DraftSource::Mtp, 3}};
+        int k0_rounds = 0;
+        for (int r = 0; r < 80; ++r) {
+            const auto d = p.choose_best(cands, 1, /*allow_probe=*/true);
+            if (d.k == 0) {
+                ++k0_rounds;
+                p.record_m1(50.0f);
+            } else {
+                const int acc = (r % 3 == 0) ? 0 : ((r % 3 == 1) ? 1 : 2);
+                p.record_outcome(DraftSource::Mtp, d.k, std::min(acc, d.k), 1.3f, 53.0f, d.is_probe);
+            }
+        }
+        check(k0_rounds == 0, "regime: 335K chat after a short chat never drops to k=0 (M=1 cliff)");
+        check(p.verify_cost_ms[3] > 45.0f, "regime: spilled C_verify[3] tracked the sustained 53 ms");
+        check(p.t_m1_ms > CostBasedDraftPlanner::kWave63VerifyMs[0] + 10.0f,
+              "regime: T_m1 rescaled proportionally to the shifted verify curve");
+        check(p.utility(DraftSource::Mtp, 3) > p.baseline_utility(),
+              "regime: M=4 beats the k=0 floor on the shifted curve");
+
+        // Back to a short chat: the short-context tables come back untouched (no reverse pollution).
+        p.reset_session();
+        p.set_context_regime(1000);
+        check(p.context_regime() == 0, "regime: switched back to the dense bucket");
+        check_near(p.t_m1_ms, short_m1, "regime: short T_m1 restored (no reverse pollution)");
+        check_near(p.verify_cost_ms[3], short_v3, "regime: short C_verify[3] restored (no reverse pollution)");
+        // The hot-tier bucket is independent too, and the spilled snapshot survives the round trip.
+        p.set_context_regime(120000);
+        check(p.context_regime() == 1 && p.m1_obs == 0u && p.verify_obs[3] == 0u,
+              "regime: hot-tier bucket starts cold");
+        p.set_context_regime(335255);
+        check(p.verify_cost_ms[3] > 45.0f, "regime: spilled snapshot survives a round trip");
+
+        // reset_all() clears every bucket and returns to regime 0.
+        p.reset_all();
+        check(p.context_regime() == 0, "regime: reset_all returns to the dense bucket");
+        p.set_context_regime(335255);
+        check(p.m1_obs == 0u && p.verify_obs[3] == 0u, "regime: reset_all clears the saved buckets");
+        check_near(p.t_m1_ms, CostBasedDraftPlanner::kWave63VerifyMs[0], "regime: reset_all restores defaults");
+    }
+
+    // --- Wave-78 T2: T_m1 rescale fires only on a genuine > 1.5x shape shift ---------------
+    {
+        using hf::CostBasedDraftPlanner;
+        using hf::DraftSource;
+        // Healthy Wave-63 curve (C_verify[3] = 12.68 vs T_m1 = 8.68): T_m1 stays untouched.
+        CostBasedDraftPlanner q;
+        for (int i = 0; i < 10; ++i) q.record_outcome(DraftSource::Mtp, 3, 2, 1.3f, 12.68f, false);
+        check_near(q.t_m1_ms, CostBasedDraftPlanner::kWave63VerifyMs[0],
+                   "rescale: healthy Wave-63 curve leaves T_m1 untouched");
+        // Sustained 30 ms verify[3] (> 1.5x the 1.46x shape) lifts T_m1 proportionally.
+        for (int i = 0; i < 12; ++i) q.record_outcome(DraftSource::Mtp, 3, 2, 1.3f, 30.0f, false);
+        check(q.t_m1_ms >= CostBasedDraftPlanner::M1_RESCALE_RATIO * 19.0f,
+              "rescale: sustained > 1.5x shape shift lifts T_m1");
+        check_near(q.verify_cost_ms[0], q.t_m1_ms, "rescale: verify_cost_ms[0] mirrors T_m1");
+        // observe_verify_latency takes the same path.
+        CostBasedDraftPlanner o;
+        o.observe_verify_latency(3, 53.0f);  // first k=3 sample: cold-capture skip (> 25 ms, T_m1 < 15)
+        for (int i = 0; i < 3; ++i) o.observe_verify_latency(3, 53.0f);
+        check(o.t_m1_ms > CostBasedDraftPlanner::kWave63VerifyMs[0] + 10.0f,
+              "rescale: observe_verify_latency also rescales T_m1 on a sustained shift");
+        // k = 0 never rescales.
+        const float m1_before = o.t_m1_ms;
+        o.rescale_m1_after_verify_shift(0);
+        check_near(o.t_m1_ms, m1_before, "rescale: k=0 is ignored");
+    }
+
     if (g_fails == 0) {
         std::printf("ok\n");
         return 0;

@@ -24,7 +24,7 @@ inline constexpr int    kStreamIndexDefaultTopK    = 2048;
 inline constexpr int    kStreamIndexMaxTopK        = 2048;      // Fixed prefill ping-pong merge capacity in DsaFastScratch
 inline constexpr size_t kLegacyIdxScoreBudgetBytes = 16ULL << 20; // 16 MiB legacy cap (prefill tiling only)
 inline constexpr int    kDsaFastMaxM               = 64;
-inline constexpr int    kStreamIndexMaxDecodeP     = 64;        // Max partition CTAs per decode call
+inline constexpr int    kStreamIndexMaxDecodeP     = 192;       // Max partition CTAs per decode call (2 CTAs/CU on 96-CU gfx1100; gated safely by buf_bytes)
 
 // Native-Linux pack / G (NEFON_DSA_STREAM_KEY_BLOCK=65536..262144): keys per chunk of the prefill indexer. Above B_K keys every
 // 64-query tile runs four kernels per chunk plus a merge. At 200,000 tokens that is three quarters of all prefill launches.

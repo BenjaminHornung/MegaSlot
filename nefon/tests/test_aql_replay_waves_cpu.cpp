@@ -139,6 +139,36 @@ int main() {
             }
         }
     }
+    // Wave-77 P0-(a) fuzz: verify dedicated trailing BARRIER_AND completion barrier across 500 random programs.
+    for (int prog = 0; prog < 500; ++prog) {
+        const Program p = make_program(rng);
+        AqlCompileOptions opt;
+        opt.level_schedule = true;
+        opt.one_acquire_per_wave = true;
+        opt.append_completion_barrier = true;
+        AqlReplayPlan plan;
+        std::string err;
+        const bool ok = compile_aql_template(p.dag, AqlReplayMode::Tier2Coalesced, &plan, &err, opt);
+        check(ok, err.c_str(), prog);
+        if (!ok) continue;
+        const size_t n = p.dag.nodes.size();
+        check(plan.packets.size() == n + 1u && plan.stats.standalone_barrier_packets == 1u,
+              "trailing BARRIER_AND packet appended", prog);
+        const auto& tail = plan.packets[n];
+        check(header_type(tail.header) == AqlPacketType::BarrierAnd && header_barrier(tail.header) &&
+                  header_release(tail.header) == AqlFenceScope::System,
+              "trailing BARRIER_AND enforces BARRIER=1 and SYSTEM release", prog);
+        // Simulate queue execution and confirm trailing BARRIER_AND finishes >= every dispatch end time.
+        double launched = 0.0, all_done = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double dur = rng() % 4 == 0 ? 1000.0 * (rng() % 50) : 1.0 + rng() % 10;
+            const double st = header_barrier(plan.packets[i].header) ? std::max(launched, all_done) : launched;
+            launched = st;
+            all_done = std::max(all_done, st + dur);
+        }
+        const double comp_t = header_barrier(tail.header) ? std::max(launched, all_done) : launched;
+        check(comp_t >= all_done, "completion barrier waits for every slow parallel leaf", prog);
+    }
     std::printf("%s: %ld checks, %ld failures; waves %ld in input order, %ld by level; acquires %ld, %ld with one per wave\n",
                 g_fails ? "FAIL" : "PASS", g_checks, g_fails, waves_in_order, waves_levels, acquires_all, acquires_one);
     return g_fails ? 1 : 0;

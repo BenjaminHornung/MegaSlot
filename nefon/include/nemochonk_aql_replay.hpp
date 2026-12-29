@@ -3,23 +3,32 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
+#include "graph_any_order.hpp"
+
 #if defined(__linux__) && defined(NEFON_HAS_HSA_RUNTIME)
+#include <mutex>
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
+#include <hsa/hsa_ven_amd_loader.h>
 #endif
 
 namespace hf {
 namespace nemochonk {
 namespace aql_replay {
 
-// Feature-flag modes mapped to NEFON_AQL_REPLAY=0|1|2.
+// Feature-flag modes mapped to NEFON_AQL_REPLAY=0|1|2|3.
 enum class AqlReplayMode : uint8_t {
     Off = 0,            // Fallback to hipGraphLaunch
-    Tier1System = 1,    // Pre-baked hsa_queue_t AQL ring, SYSTEM fences, single doorbell
-    Tier2Coalesced = 2, // AGENT/NONE fences on disjoint internal nodes + BARRIER bit, SYSTEM root/final
+    Tier1System = 1,    // 1-Queue: pre-baked hsa_queue_t AQL ring, SYSTEM fences, single doorbell
+    Tier2Coalesced = 2, // 1-Queue: AGENT/NONE fences + BARRIER bit + one_acquire_per_wave, HOST ring + VRAM kernargs
+    Tier3DualQueue = 3, // 2-Queue: Fork/Join HSA AQL DAG (Q0=Mixer+Shexp, Q1=RoutedMoE/LC-DMoE)
 };
 
 // Refinements for Tier-2. The defaults change nothing.
@@ -30,6 +39,10 @@ struct AqlCompileOptions {
     // Only the packet that opens a wave (barrier bit) acquires; the rest of the wave uses NONE. An acquire fence
     // covers every dispatch of the agent that has not entered its active phase yet, so it covers the whole wave.
     bool one_acquire_per_wave = false;
+    // Astra P0-(a) option: append a dedicated trailing BARRIER_AND packet (BARRIER=1, RELEASE=SYSTEM, completion_signal)
+    // instead of forcing BARRIER=1 on the final KernelDispatch packet. Lets parallel leaves in the last wave overlap
+    // while guaranteeing completion_signal NEVER fires before every prior dispatch finishes and flushes to SYSTEM scope.
+    bool append_completion_barrier = false;
 };
 
 // HSA AQL packet type codes (mirrors hsa_packet_type_t in <hsa/hsa.h>).
@@ -145,7 +158,41 @@ static_assert(offsetof(AqlPacketTemplate, kernarg_address) == 40);
 static_assert(offsetof(AqlPacketTemplate, reserved2) == 48);
 static_assert(offsetof(AqlPacketTemplate, completion_signal) == 56);
 
+// Exact 64-byte HSA AQL hsa_barrier_and_packet_t layout (little-endian 64-bit).
+struct alignas(64) AqlBarrierAndPacket {
+    uint16_t header = make_invalid_header();
+    uint16_t reserved0 = 0;
+    uint32_t reserved1 = 0;
+    uint64_t dep_signal[5] = {0, 0, 0, 0, 0};
+    uint64_t reserved2 = 0;
+    uint64_t completion_signal = 0;
+};
+
+static_assert(sizeof(AqlBarrierAndPacket) == 64, "AqlBarrierAndPacket must be exactly 64 bytes");
+static_assert(alignof(AqlBarrierAndPacket) == 64, "AqlBarrierAndPacket must be 64-byte aligned");
+static_assert(offsetof(AqlBarrierAndPacket, header) == 0);
+static_assert(offsetof(AqlBarrierAndPacket, reserved0) == 2);
+static_assert(offsetof(AqlBarrierAndPacket, reserved1) == 4);
+static_assert(offsetof(AqlBarrierAndPacket, dep_signal) == 8);
+static_assert(offsetof(AqlBarrierAndPacket, reserved2) == 48);
+static_assert(offsetof(AqlBarrierAndPacket, completion_signal) == 56);
+
+AqlPacketTemplate encode_barrier_and_packet(const AqlBarrierAndPacket& pkt) noexcept;
+AqlBarrierAndPacket decode_barrier_and_packet(const AqlPacketTemplate& pkt) noexcept;
+AqlPacketTemplate make_barrier_and_template(bool barrier,
+                                            AqlFenceScope acquire,
+                                            AqlFenceScope release,
+                                            const uint64_t dep_signals[5] = nullptr,
+                                            uint64_t completion_signal = 0u) noexcept;
+
 #if defined(__linux__) && defined(NEFON_HAS_HSA_RUNTIME)
+static_assert(sizeof(AqlBarrierAndPacket) == sizeof(hsa_barrier_and_packet_t));
+static_assert(offsetof(AqlBarrierAndPacket, header) == offsetof(hsa_barrier_and_packet_t, header));
+static_assert(offsetof(AqlBarrierAndPacket, reserved0) == offsetof(hsa_barrier_and_packet_t, reserved0));
+static_assert(offsetof(AqlBarrierAndPacket, reserved1) == offsetof(hsa_barrier_and_packet_t, reserved1));
+static_assert(offsetof(AqlBarrierAndPacket, dep_signal) == offsetof(hsa_barrier_and_packet_t, dep_signal));
+static_assert(offsetof(AqlBarrierAndPacket, reserved2) == offsetof(hsa_barrier_and_packet_t, reserved2));
+static_assert(offsetof(AqlBarrierAndPacket, completion_signal) == offsetof(hsa_barrier_and_packet_t, completion_signal));
 static_assert(sizeof(AqlPacketTemplate) == sizeof(hsa_kernel_dispatch_packet_t));
 static_assert(offsetof(AqlPacketTemplate, header) == offsetof(hsa_kernel_dispatch_packet_t, header));
 static_assert(offsetof(AqlPacketTemplate, setup) == offsetof(hsa_kernel_dispatch_packet_t, setup));
@@ -264,6 +311,11 @@ struct AqlNodeSpec {
     bool requires_system_acquire = false;   // Forces SYSTEM acquire even in Tier-2
     bool reads_host_updated_inputs = false; // Forces SYSTEM acquire even in Tier-2 (root wave defaults SYSTEM)
     bool serialize = false;                 // Buffers unknown: ordered against every other node (fail closed)
+    // Frontier-1 2-Queue DAG metadata (defaults preserve 100% single-queue compatibility).
+    uint8_t queue_hint = 0;                                             // 0 = Main (Q0), 1 = RoutedMoE (Q1)
+    int32_t done_bank = -1;                                             // >= 0 if node uses g_exl3_splitk_done[done_bank]
+    uint32_t done_bank_kernarg_offset = std::numeric_limits<uint32_t>::max(); // byte offset of int32 done_bank in kernarg
+    int32_t soft_tail_partner = -1;                                     // node index of Patch-J atomic partner (-1 = none)
 };
 
 // Directed producer -> consumer dependency using indices into DependencyDag::nodes [0..N-1].
@@ -411,16 +463,381 @@ constexpr uint64_t normalize_wait_timeout_ns(uint64_t requested_ns) noexcept {
     return requested_ns == 0 ? kDefaultWaitTimeoutNs : requested_ns;
 }
 
+// ============================================================================
+// Astra P0-(b) Testable Queue Lifecycle & Monotonic Timestamp Deadline Guard
+// ============================================================================
+// Encapsulates submission gating, signal-reset race prevention, monotonic HSA
+// timestamp retry loops, poisoning on timeout, and safe quiesce-before-free
+// teardown (refusing to free kernarg/signal memory if GPU fails to quiesce).
+class QueueLifecycleGuard {
+public:
+    bool can_reset_signal(std::string* err = nullptr) const noexcept;
+    bool can_submit(std::string* err = nullptr) const noexcept;
+    void mark_submitted() noexcept { awaiting_completion_ = true; }
+    void mark_completed() noexcept { awaiting_completion_ = false; }
+    void mark_poisoned() noexcept { poisoned_ = true; }
+    void reset_for_init() noexcept {
+        poisoned_ = false;
+        awaiting_completion_ = false;
+    }
+
+    bool is_poisoned() const noexcept { return poisoned_; }
+    bool is_awaiting_completion() const noexcept { return awaiting_completion_; }
+
+    // Retries `wait_fn(remaining_ticks)` against monotonic HSA timestamp `now_ticks_fn()` until
+    // `expected` is observed or the monotonic deadline expires. On timeout, poisons the queue and
+    // invokes `on_timeout_inactivate()`.
+    bool wait_until_deadline(uint64_t timeout_ns,
+                             uint64_t timestamp_freq_hz,
+                             int64_t expected,
+                             const std::function<uint64_t()>& now_ticks_fn,
+                             const std::function<int64_t(uint64_t wait_ticks)>& wait_fn,
+                             const std::function<void()>& on_timeout_inactivate,
+                             std::string* err = nullptr) noexcept;
+
+    // Safe teardown policy: returns true ONLY when it is memory-safe to destroy signals and free
+    // kernarg/ring slabs (no live GPU queue can still read them). If work is pending and not poisoned,
+    // attempts a bounded drain first; if poisoned or drain/destroy fails, returns false (leak safely
+    // rather than UAF a hung GPU).
+    bool prepare_safe_teardown(uint64_t drain_timeout_ns,
+                               const std::function<bool(uint64_t timeout_ns)>& drain_fn,
+                               const std::function<bool()>& inactivate_and_destroy_queues_fn,
+                               const std::function<bool()>& queues_quiesced_fn) noexcept;
+
+private:
+    bool poisoned_ = false;
+    bool awaiting_completion_ = false;
+};
+
+// ============================================================================
+// AMDGPU Code Object V5 (COV5) Metadata Parser, Offload Unbundler & Packer
+// ============================================================================
+enum class Cov5ValueKind : uint8_t {
+    ByValue = 0,
+    GlobalBuffer = 1,
+    DynamicSharedPointer = 2,
+    Sampler = 3,
+    Image = 4,
+    Pipe = 5,
+    Queue = 6,
+    HiddenBlockCountX = 10,
+    HiddenBlockCountY = 11,
+    HiddenBlockCountZ = 12,
+    HiddenGroupSizeX = 13,
+    HiddenGroupSizeY = 14,
+    HiddenGroupSizeZ = 15,
+    HiddenRemainderX = 16,
+    HiddenRemainderY = 17,
+    HiddenRemainderZ = 18,
+    HiddenGlobalOffsetX = 19,
+    HiddenGlobalOffsetY = 20,
+    HiddenGlobalOffsetZ = 21,
+    HiddenGridDims = 22,
+    HiddenDynamicLdsSize = 23,
+    HiddenPrintfBuffer = 24,
+    HiddenHostcallBuffer = 25,
+    HiddenMultigridSyncArg = 26,
+    HiddenHeapV1 = 27,
+    HiddenDefaultQueue = 28,
+    HiddenCompletionAction = 29,
+    HiddenPrivateBase = 30,
+    HiddenSharedBase = 31,
+    HiddenQueuePtr = 32,
+    HiddenNone = 33,
+    Unknown = 255,
+};
+
+constexpr bool cov5_value_kind_is_hidden(Cov5ValueKind kind) noexcept {
+    const uint8_t v = static_cast<uint8_t>(kind);
+    return v >= 10u && v <= 33u;
+}
+
+Cov5ValueKind parse_cov5_value_kind(std::string_view kind_str) noexcept;
+uint32_t expected_cov5_hidden_arg_size(Cov5ValueKind kind) noexcept;
+
+struct Cov5KernelArg {
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    Cov5ValueKind kind = Cov5ValueKind::Unknown;
+    std::string raw_kind;
+
+    bool is_hidden() const noexcept { return cov5_value_kind_is_hidden(kind); }
+};
+
+struct Cov5KernelMetadata {
+    std::string name;   // `.name` (mangled C++ kernel name)
+    std::string symbol; // `.symbol` (usually name + ".kd")
+    uint64_t kernel_object = 0;
+    uint64_t symbol_vaddr = 0; // ELF symbol st_value of `.symbol` if found
+    uint32_t kernarg_segment_size = 0;
+    uint32_t kernarg_segment_align = 8;
+    uint32_t group_segment_fixed_size = 0;
+    uint32_t private_segment_fixed_size = 0;
+    uint32_t max_flat_workgroup_size = 1024;
+    uint32_t wavefront_size = 32;
+    uint32_t sgpr_count = 0;
+    uint32_t vgpr_count = 0;
+    uint32_t version_major = 0;
+    uint32_t version_minor = 0;
+    bool uses_dynamic_stack = false;
+    bool has_hidden_args = false;
+    bool has_dynamic_lds_arg = false;
+    bool has_unsupported_hidden_args = false;
+    std::vector<Cov5KernelArg> explicit_args;
+    std::vector<Cov5KernelArg> hidden_args;
+};
+
+// Parses ALL NT_AMDGPU_METADATA (type 32, owner "AMDGPU") MsgPack notes inside an AMDGPU ELF64 code object.
+bool parse_amdgpu_cov5_elf(const uint8_t* elf_bytes,
+                           size_t elf_size,
+                           std::vector<Cov5KernelMetadata>* out_kernels,
+                           std::string* err = nullptr);
+
+// Unpacks a host HIP `.cu.o` ELF64's `.hip_fatbin` (`__CLANG_OFFLOAD_BUNDLE__`) for `target_substr` (e.g. "gfx1100").
+bool extract_gfx_elf_from_hip_object(const uint8_t* obj_bytes,
+                                     size_t obj_size,
+                                     std::string_view target_substr,
+                                     std::vector<uint8_t>* out_elf,
+                                     std::string* err = nullptr);
+
+struct Cov5PackOptions {
+    uint32_t max_private_segment_bytes = 65536u;
+    uint32_t max_group_segment_bytes = 65536u;
+    bool allow_dynamic_lds = true;
+    bool has_private_base = false;
+    uint32_t private_base = 0;
+    bool has_shared_base = false;
+    uint32_t shared_base = 0;
+    bool has_queue_ptr = false;
+    uint64_t queue_ptr = 0;
+};
+
+struct Cov5DispatchDims {
+    uint16_t dimensions = 3; // HIP dim3 uses 3 dimensions
+    uint32_t grid_blocks_x = 1;
+    uint32_t grid_blocks_y = 1;
+    uint32_t grid_blocks_z = 1;
+    uint16_t block_size_x = 1;
+    uint16_t block_size_y = 1;
+    uint16_t block_size_z = 1;
+    uint32_t dynamic_lds_bytes = 0;
+    uint64_t global_offset_x = 0;
+    uint64_t global_offset_y = 0;
+    uint64_t global_offset_z = 0;
+};
+
+struct Cov5PackedKernel {
+    std::vector<uint8_t> kernarg_bytes;
+    uint32_t total_group_segment_size = 0;
+    uint32_t private_segment_size = 0;
+    uint32_t grid_size_x = 1;
+    uint32_t grid_size_y = 1;
+    uint32_t grid_size_z = 1;
+};
+
+// Packs explicit kernel arguments (from hipLaunchKernel's void** params) AND all COV5 hidden arguments
+// at their exact ELF `.note` metadata offsets & widths. Fails closed on unsupported hidden args,
+// dynamic callstack, private scratch > threshold, LDS overflow, or explicit parameter mismatch.
+bool pack_cov5_kernarg(const Cov5KernelMetadata& meta,
+                       const Cov5DispatchDims& dims,
+                       void* const* explicit_params,
+                       size_t explicit_param_count,
+                       Cov5PackedKernel* out,
+                       std::string* err = nullptr,
+                       const Cov5PackOptions& opts = {});
+
+// ============================================================================
+// Patch-H ExportedGraphPlan -> DependencyDag Bridge (pure C++, fail-closed)
+// ============================================================================
+bool build_dag_from_exported_plan(const hf::any_order::ExportedGraphPlan& exported,
+                                  DependencyDag* out_dag,
+                                  std::string* err = nullptr);
+
+// ============================================================================
+// Frontier-1: 2-Queue Fork/Join HSA AQL DAG Compiler, Validator & Ring Emitter
+// ============================================================================
+inline constexpr int32_t kDualQueueMainBankMin = 0;
+inline constexpr int32_t kDualQueueMainBankMax = 3; // Queue 0 exclusively uses banks {0,1,2,3}
+inline constexpr int32_t kDualQueueAuxBankMin = 4;
+inline constexpr int32_t kDualQueueAuxBankMax = 7;  // Queue 1 exclusively uses banks {4,5,6,7}
+inline constexpr int32_t kMasterCompletionSignalId = -2;
+
+struct AqlDualQueueCompileOptions {
+    bool one_acquire_per_wave = true;
+    bool allow_bank_remap = true;
+    bool fail_closed_on_unremappable_bank = true;
+    uint32_t max_sync_signals = 1024u;
+    uint32_t max_bank_width_per_queue = 4u; // strictly <= 4 banks per queue
+};
+
+struct AqlDualQueueStats {
+    uint32_t total_nodes = 0;
+    uint32_t q0_kernel_count = 0;
+    uint32_t q1_kernel_count = 0;
+    uint32_t q0_barrier_and_count = 0;
+    uint32_t q1_barrier_and_count = 0;
+    uint32_t q0_barrier_bit_count = 0;
+    uint32_t q1_barrier_bit_count = 0;
+    uint32_t fork_signal_count = 0;
+    uint32_t join_signal_count = 0;
+    uint32_t total_sync_signals = 0;
+    uint32_t remapped_bank_count = 0;
+    uint32_t demoted_to_q0_count = 0;
+    uint32_t required_ring_capacity_q0 = 0;
+    uint32_t required_ring_capacity_q1 = 0;
+    uint32_t kernarg_slab_bytes = 0;
+};
+
+struct AqlDualQueuePacketMeta {
+    bool is_barrier_and = false;
+    uint32_t node_index = std::numeric_limits<uint32_t>::max();      // DAG node index for KernelDispatch
+    uint32_t exec_slab_index = std::numeric_limits<uint32_t>::max(); // index in shared KernargSlabLayout
+    int32_t signal_out_id = -1;                                      // >=0 sync signal, -2 master completion, -1 none
+    int32_t dep_signal_ids[5] = {-1, -1, -1, -1, -1};                // >=0 sync signals awaited by BarrierAnd
+};
+
+struct AqlDualQueuePlan {
+    AqlReplayMode mode = AqlReplayMode::Tier3DualQueue;
+    AqlDualQueueCompileOptions options;
+    std::vector<AqlPacketTemplate> q0_packets;
+    std::vector<AqlPacketTemplate> q1_packets;
+    std::vector<AqlDualQueuePacketMeta> q0_meta;
+    std::vector<AqlDualQueuePacketMeta> q1_meta;
+    std::vector<uint8_t> node_queue;        // 0 = Q0, 1 = Q1 (indexed by DAG node index)
+    std::vector<int32_t> remapped_done_bank;// -1 if unused, else [0..3] (Q0) or [4..7] (Q1)
+    KernargSlabLayout slab;                 // Single shared 64B-aligned kernarg slab across Q0 & Q1
+    uint32_t total_sync_signals = 0;
+    uint32_t required_ring_capacity_q0 = 0;
+    uint32_t required_ring_capacity_q1 = 0;
+    AqlDualQueueStats stats;
+
+    // Copies initial kernargs into shared 64B-aligned slab AND applies remapped Q0/Q1 counter banks.
+    bool init_slab_defaults(void* slab_base,
+                            size_t slab_bytes,
+                            const DependencyDag& dag,
+                            std::string* err = nullptr) const;
+
+    // Binds shared GPU slab base address into all KernelDispatch packets on both Q0 and Q1.
+    bool bind_kernarg_slab(uint64_t gpu_slab_base_addr, std::string* err = nullptr);
+
+    // Binds symbolic fork/join/q1_done sync signals AND master completion signal into packet handles.
+    bool bind_signals(const uint64_t* sync_signal_handles,
+                      size_t sync_signal_count,
+                      uint64_t master_completion_handle,
+                      std::string* err = nullptr);
+
+    bool patch_dynamic_arg_by_node(void* slab_base,
+                                   size_t slab_bytes,
+                                   uint32_t node_index,
+                                   KernargSlotTag tag,
+                                   const void* data,
+                                   uint32_t byte_size,
+                                   uint32_t user_id = 0,
+                                   std::string* err = nullptr) const;
+};
+
+// Compiles a DependencyDag into a deadlock-free, race-free 2-Queue Fork/Join HSA AQL DAG plan:
+// - Queue 0 (Main): Mixer + Shared Expert + Wide-Res + Post-Join + Master SYSTEM Completion Barrier.
+// - Queue 1 (Aux):  Routed MoE / LC-DMoE branch synchronized via fine-grained fork/join signals.
+// - Enforces strict disjoint g_exl3_splitk_done bank partitioning (Q0: {0..3}, Q1: {4..7}).
+bool compile_dual_queue_aql_template(const DependencyDag& dag,
+                                     AqlDualQueuePlan* out_plan,
+                                     std::string* err = nullptr,
+                                     const AqlDualQueueCompileOptions& options = {});
+
+// Independent 2-queue safety auditor: verifies bijection of nodes, disjoint banks, combined 2-queue
+// hardware graph acyclicity (zero deadlocks), happens-before & fence visibility for every explicit edge,
+// implicit RAW/WAR/WAW hazard, Patch-J post-tail consumer, and final Q0/Q1 SYSTEM completion barrier.
+bool validate_dual_queue_plan(const DependencyDag& dag,
+                              const AqlDualQueuePlan& plan,
+                              std::string* err = nullptr);
+
+struct DualEmitResult {
+    bool ok = false;
+    EmitResult q0{};
+    EmitResult q1{};
+    const char* error = "";
+};
+
+class AqlDualRingEmitter {
+public:
+    // Pre-flights BOTH rings (ring space, alignment, capacity, in-flight bound) before writing anything, then emits
+    // Q1 (aux) first so it immediately awaits fork signals, then Q0 (main). On any pre-flight failure nothing is
+    // written to either ring, so a Q0 that lacks space can never strand Q1 on a fork BARRIER_AND.
+    static DualEmitResult emit_dual_batch(const RingView& q0_ring,
+                                          const RingView& q1_ring,
+                                          const AqlDualQueuePlan& plan) noexcept;
+};
+
 #if defined(__linux__) && defined(NEFON_HAS_HSA_RUNTIME)
 struct ReplayQueueOptions {
     // Kernel arguments in VRAM. hipGraph does this whenever the CPU can reach all of VRAM (large BAR); with the slab in
     // host memory every kernel start waits for a PCIe read instead. Falls back to host memory without a large BAR.
     bool kernargs_in_vram = false;
+    // RDNA3 gfx1100 hardware invariant: AQL ring MUST stay in host memory (VRAM ring regresses 20x).
+    bool enforce_host_ring_only = true;
+
+    static constexpr ReplayQueueOptions recommended_rdna3() noexcept {
+        ReplayQueueOptions o{};
+        o.kernargs_in_vram = true;
+        o.enforce_host_ring_only = true;
+        return o;
+    }
+};
+
+// Dynamic dlopen/dlsym bridge to hsa_ven_amd_loader_1_03_pfn_t + ELF .note COV5 metadata introspection.
+class HsaCodeObjectCatalog {
+public:
+    HsaCodeObjectCatalog();
+    ~HsaCodeObjectCatalog();
+
+    HsaCodeObjectCatalog(const HsaCodeObjectCatalog&) = delete;
+    HsaCodeObjectCatalog& operator=(const HsaCodeObjectCatalog&) = delete;
+
+    // Process-wide shared catalog singleton (13.4 MiB flat across all AqlReplaySession builds;
+    // initialized once per GPU agent and refreshed only on lookup miss).
+    static HsaCodeObjectCatalog& shared();
+
+    // Initializes dynamic loader table and indexes all loaded agent code objects for `gpu_agent`.
+    bool init(hsa_agent_t gpu_agent, std::string* err = nullptr);
+    // Thread-safe fast path: skips rescanning when already initialized for `gpu_agent`.
+    bool ensure_initialized(hsa_agent_t gpu_agent, std::string* err = nullptr);
+    bool refresh(std::string* err = nullptr);
+    bool is_ready() const noexcept;
+    // Releases the code-object index (ELF metadata of every loaded kernel) and the loader handle; the catalog is
+    // not ready afterwards. AqlReplaySession keeps shared() resident across builds; direct callers can still clear().
+    void clear() noexcept;
+    size_t indexed_kernel_count() const noexcept;
+
+    // Resolves a HIP kernel function pointer + mangled name to its COV5 metadata + live kernel_object.
+    bool resolve_kernel(const void* hip_fn,
+                        std::string_view mangled_name,
+                        Cov5KernelMetadata* out,
+                        std::string* err = nullptr);
+
+    // Queries equivalent host-readable pointer for a device code-object address via hsa_ven_amd_loader.
+    bool query_host_address(const void* device_address, const void** host_address) const noexcept;
+
+    // Produces a KernargSnapshotFn callback ready for hf::any_order::Scope(stream, &exported, fn).
+    hf::any_order::KernargSnapshotFn make_snapshot_fn(const Cov5PackOptions& opts = {});
+
+private:
+    bool init_locked(hsa_agent_t gpu_agent, std::string* err);
+    bool refresh_locked(std::string* err);
+    void clear_locked() noexcept;
+
+    struct LoaderApi;
+    mutable std::mutex mu_;
+    std::unique_ptr<LoaderApi> api_;
+    hsa_agent_t gpu_agent_{};
+    bool ready_ = false;
+    std::unordered_map<std::string, Cov5KernelMetadata> by_name_;
+    std::unordered_map<const void*, std::string> fn_to_name_;
 };
 
 // RAII wrapper for a real amdkfd HSA user-mode queue + persistent kernarg slab + completion signal.
-// Enforces PCI BDF GPU matching, HSA timestamp-tick deadline waits, queue poisoning on timeout,
-// and strict teardown order: inactivate/destroy queue -> destroy signal -> free kernarg slab.
+// Enforces HOST ring + optional VRAM kernargs, PCI BDF GPU matching, monotonic HSA timestamp-tick
+// deadline waits, queue poisoning on timeout, and strict drain-before-free teardown order.
 class HsaReplayQueue {
 public:
     HsaReplayQueue() = default;
@@ -437,9 +854,9 @@ public:
 
     void destroy() noexcept;
 
-    bool is_ready() const noexcept { return queue_ != nullptr && !poisoned_; }
-    bool is_poisoned() const noexcept { return poisoned_; }
-    bool has_pending_work() const noexcept { return awaiting_completion_; }
+    bool is_ready() const noexcept { return queue_ != nullptr && !lifecycle_.is_poisoned(); }
+    bool is_poisoned() const noexcept { return lifecycle_.is_poisoned(); }
+    bool has_pending_work() const noexcept { return lifecycle_.is_awaiting_completion(); }
     uint64_t timestamp_freq_hz() const noexcept { return timestamp_freq_hz_; }
     const PciBdf& matched_pci() const noexcept { return matched_pci_; }
     hsa_agent_t gpu_agent() const noexcept { return gpu_agent_; }
@@ -458,8 +875,7 @@ public:
 
 private:
     bool hsa_initialized_by_us_ = false;
-    bool poisoned_ = false;
-    bool awaiting_completion_ = false;
+    QueueLifecycleGuard lifecycle_{};
     uint64_t timestamp_freq_hz_ = 0;
     PciBdf matched_pci_{};
     hsa_agent_t gpu_agent_{};
@@ -469,6 +885,100 @@ private:
     size_t kernarg_slab_bytes_ = 0;
     bool kernargs_in_vram_ = false;
     hsa_signal_t completion_signal_{};
+};
+
+// RAII wrapper for 2 HOST-ring HSA user-mode queues (q_main_ + q_aux_) sharing ONE VRAM kernarg slab,
+// with reusable fork/join HSA sync signals and a master SYSTEM completion signal.
+class HsaDualReplayQueue {
+public:
+    HsaDualReplayQueue() = default;
+    ~HsaDualReplayQueue();
+
+    HsaDualReplayQueue(const HsaDualReplayQueue&) = delete;
+    HsaDualReplayQueue& operator=(const HsaDualReplayQueue&) = delete;
+
+    bool init(uint32_t min_ring_capacity_q0,
+              uint32_t min_ring_capacity_q1,
+              size_t kernarg_slab_bytes,
+              uint32_t sync_signal_count,
+              std::string* err = nullptr,
+              const PciBdf* target_pci = nullptr,
+              const ReplayQueueOptions& options = ReplayQueueOptions::recommended_rdna3());
+
+    void destroy() noexcept;
+
+    bool is_ready() const noexcept { return q_main_ != nullptr && q_aux_ != nullptr && !lifecycle_.is_poisoned(); }
+    bool is_poisoned() const noexcept { return lifecycle_.is_poisoned(); }
+    bool has_pending_work() const noexcept { return lifecycle_.is_awaiting_completion(); }
+    hsa_agent_t gpu_agent() const noexcept { return gpu_agent_; }
+    void* kernarg_slab() const noexcept { return kernarg_slab_; }
+    size_t kernarg_slab_bytes() const noexcept { return kernarg_slab_bytes_; }
+    bool kernargs_in_vram() const noexcept { return kernargs_in_vram_; }
+    uint64_t master_completion_handle() const noexcept { return master_signal_.handle; }
+    const std::vector<uint64_t>& sync_signal_handles() const noexcept { return sync_handles_; }
+
+    bool reset_signals(std::string* err = nullptr) noexcept;
+    DualEmitResult emit_dual_batch(const AqlDualQueuePlan& plan) noexcept;
+    bool wait_completion(uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                         hsa_signal_value_t expected = 0,
+                         std::string* err = nullptr) noexcept;
+
+private:
+    bool hsa_initialized_by_us_ = false;
+    QueueLifecycleGuard lifecycle_{};
+    uint64_t timestamp_freq_hz_ = 0;
+    PciBdf matched_pci_{};
+    hsa_agent_t gpu_agent_{};
+    hsa_amd_memory_pool_t kernarg_pool_{};
+    hsa_queue_t* q_main_ = nullptr;
+    hsa_queue_t* q_aux_ = nullptr;
+    void* kernarg_slab_ = nullptr;
+    size_t kernarg_slab_bytes_ = 0;
+    bool kernargs_in_vram_ = false;
+    std::vector<hsa_signal_t> sync_signals_;
+    std::vector<uint64_t> sync_handles_;
+    hsa_signal_t master_signal_{};
+};
+
+// Clean 1-call Wave-77B integration facade for nemochonk_engine.cu:
+// Handles 1-Queue (Tier1/Tier2) AND 2-Queue Fork/Join (Tier3), HOST ring + VRAM kernargs,
+// dynamic COV5 code-object introspection, and fail-closed fallback to hipGraphLaunch.
+class AqlReplaySession {
+public:
+    AqlReplaySession();
+    ~AqlReplaySession();
+
+    AqlReplaySession(const AqlReplaySession&) = delete;
+    AqlReplaySession& operator=(const AqlReplaySession&) = delete;
+
+    // 1. Initialize code-object catalog once per GPU agent (before capture).
+    bool init_catalog(hsa_agent_t gpu_agent, std::string* err = nullptr);
+    bool init_catalog_for_pci(const PciBdf* target_pci = nullptr, std::string* err = nullptr);
+    hf::any_order::KernargSnapshotFn make_snapshot_fn(const Cov5PackOptions& opts = {});
+
+    // 2. Build executable 1-queue or 2-queue replay session directly from graph_any_order::ExportedGraphPlan.
+    // Returns false with diagnostic in `err` on any unsupported feature -> caller keeps hipGraphLaunch.
+    bool build_from_exported_plan(const hf::any_order::ExportedGraphPlan& exported,
+                                  AqlReplayMode mode,
+                                  const PciBdf* target_pci = nullptr,
+                                  std::string* err = nullptr,
+                                  const ReplayQueueOptions& queue_opts = ReplayQueueOptions::recommended_rdna3());
+
+    // 3. Execute one full decode/verify graph step and wait for SYSTEM-scoped completion.
+    bool replay_sync(uint64_t timeout_ns = kDefaultWaitTimeoutNs, std::string* err = nullptr) noexcept;
+
+    bool is_ready() const noexcept;
+    AqlReplayMode active_mode() const noexcept { return mode_; }
+    const AqlReplayPlan& single_plan() const noexcept { return single_plan_; }
+    const AqlDualQueuePlan& dual_plan() const noexcept { return dual_plan_; }
+    void destroy() noexcept;
+
+private:
+    AqlReplayMode mode_ = AqlReplayMode::Off;
+    AqlReplayPlan single_plan_;
+    AqlDualQueuePlan dual_plan_;
+    HsaReplayQueue single_queue_;
+    HsaDualReplayQueue dual_queue_;
 };
 #endif
 

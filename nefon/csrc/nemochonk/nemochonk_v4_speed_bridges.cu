@@ -433,6 +433,15 @@ __global__ __launch_bounds__(threads) void dh_stage2_kernel(const uint16_t* __re
     __syncthreads();
     delta[i] = dot_bf16_lds<16>(w + cd_u + size_t(i) * 16u, s_mid);
 }
+
+// Wave-78 Track 3A (Breakthrough #7): 1-thread WV zero-u32 kernel replacing 4-byte
+// cudaMemsetAsync in launch_v4_step200_halt_gate / launch_gate_masked so AQL replay sees
+// zero Kind::Memset commands and 0 Arg::Opaque signatures even with proxy early-exit active.
+__global__ __launch_bounds__(1) void v4_zero_u32_kernel(uint32_t* __restrict__ dst, int count) {
+    if (blockIdx.x == 0 && threadIdx.x == 0 && dst != nullptr && count > 0) {
+        for (int i = 0; i < count; ++i) dst[i] = 0u;
+    }
+}
 } // namespace
 
 void launch_gate(const uint16_t* blob, int m, const float* h, const float* scalars, float tau, uint8_t* mask,
@@ -442,22 +451,30 @@ void launch_gate(const uint16_t* blob, int m, const float* h, const float* scala
 }
 void launch_gate_masked(const uint16_t* blob, int m, const float* h, const float* scalars, float tau,
                         const uint8_t* in_mask, uint8_t* out_mask, int* d_any_active, cudaStream_t stream) {
+    static_assert(sizeof(int) == sizeof(uint32_t), "d_any_active must be 32-bit");
     if (m <= 0) {
-        if (d_any_active != nullptr) (void)cudaMemsetAsync(d_any_active, 0, sizeof(int), stream);
+        if (d_any_active != nullptr) {
+            v4_zero_u32_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<uint32_t*>(d_any_active), 1);
+        }
         return;
     }
     if (!blob || !h || !out_mask) return;
     if (m == 1) {
         gate_kernel<true, true><<<1, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
     } else {
-        if (d_any_active != nullptr) (void)cudaMemsetAsync(d_any_active, 0, sizeof(int), stream);
+        if (d_any_active != nullptr) {
+            v4_zero_u32_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<uint32_t*>(d_any_active), 1);
+        }
         gate_kernel<true, false><<<m, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
     }
 }
 void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, float tau,
                                  uint8_t* mask, int* d_any_active, float* d_prob_out, cudaStream_t stream) {
+    static_assert(sizeof(int) == sizeof(uint32_t), "d_any_active must be 32-bit");
     if (m <= 0) {
-        if (d_any_active != nullptr) (void)cudaMemsetAsync(d_any_active, 0, sizeof(int), stream);
+        if (d_any_active != nullptr) {
+            v4_zero_u32_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<uint32_t*>(d_any_active), 1);
+        }
         return;
     }
     if (!halt_w || !h || !mask) return;
@@ -465,7 +482,9 @@ void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, flo
         v4_step200_halt_gate_kernel<true><<<1, threads, 0, stream>>>(
             halt_w, h, tau, mask, d_any_active, d_prob_out);
     } else {
-        if (d_any_active != nullptr) (void)cudaMemsetAsync(d_any_active, 0, sizeof(int), stream);
+        if (d_any_active != nullptr) {
+            v4_zero_u32_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<uint32_t*>(d_any_active), 1);
+        }
         v4_step200_halt_gate_kernel<false><<<m, threads, 0, stream>>>(
             halt_w, h, tau, mask, d_any_active, d_prob_out);
     }

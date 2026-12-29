@@ -22,12 +22,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace hf::any_order {
+
+// Optional 2-queue affinity hint used by Frontier-1 2-Queue HSA AQL DAG compilation.
+// Main (Queue 0): Mixer (GDP/DSA) + Shared Expert + Wide-Res + Dense + LMHead.
+// RoutedMoE (Queue 1): Routed MoE / LC-DMoE branch (routed_down, router, group_experts, moe_w1/w2, routed_up, lc_kernel).
+enum class QueueAffinity : uint8_t { Main = 0, RoutedMoE = 1 };
 
 struct Region { uintptr_t lo = 0, hi = 0; };
 struct Access {
@@ -177,10 +186,39 @@ public:
         out = *it;
         return true;
     }
+    // Tag a memory span with a 2-queue affinity hint (e.g. MoE branch scratch / pool_ws / routed_out -> RoutedMoE).
+    // Independent of v_ so existing region resolution and splitting remain 100% unchanged.
+    void tag_affinity(const void* p, size_t n, QueueAffinity q) {
+        if (!p || !n) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(p), hi = lo + n;
+        std::erase_if(affinities_, [&](const AffinitySpan& s) { return s.r.lo == lo && s.r.hi == hi; });
+        affinities_.push_back(AffinitySpan{Region{lo, hi}, q});
+    }
+    void drop_affinity(const void* p, size_t n) {
+        if (!p || !n) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(p), hi = lo + n;
+        std::erase_if(affinities_, [&](const AffinitySpan& s) { return s.r.lo >= lo && s.r.hi <= hi; });
+    }
+    void clear_affinities() {
+        std::lock_guard<std::mutex> lk(mu_);
+        affinities_.clear();
+    }
+    std::vector<Region> affinity_regions(QueueAffinity q) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<Region> out;
+        for (const auto& s : affinities_) {
+            if (s.q == q) out.push_back(s.r);
+        }
+        return out;
+    }
     static RegionTable& arena() { static RegionTable t; return t; }
 private:
+    struct AffinitySpan { Region r; QueueAffinity q; };
     mutable std::mutex mu_;
     std::vector<Region> v_;
+    std::vector<AffinitySpan> affinities_;
 };
 
 // Byte offsets inside Exl3MultiKernelArgs / BatchGdpDeltaOut / Exl3GroupPlanView / Fp8MultiM1Args. static_asserts sit next to the
@@ -372,12 +410,174 @@ inline LevelPlan plan_levels(const std::vector<PlanItem>& items, int max_width =
     return p;
 }
 
+// ---------------------------------------------------------------- Frontier-1 AQL Export Bridge (opt-in)
+// Mechanically classifies whether a captured kernel belongs to the Routed-MoE / LC-DMoE branch (Queue 1)
+// vs the primary Mixer + Shared-Expert + Wide-Res + Dense trunk (Queue 0). This is strictly an affinity
+// HINT: the 2-queue AQL compiler independently proves zero RAW/WAR/WAW hazards and disjoint counter banks.
+inline QueueAffinity classify_queue_affinity(std::string_view demangled_name,
+                                             const std::vector<Access>& acc,
+                                             const std::vector<Region>& moe_regions) noexcept {
+    const size_t open = demangled_name.find('(');
+    const std::string_view fn = (open == std::string_view::npos) ? demangled_name : demangled_name.substr(0, open);
+    // Wide-res updates and standalone shared-expert / mixer kernels stay on Queue 0.
+    static constexpr std::string_view kMainForced[] = {
+        "wide_res_", "gdp_", "dsa_", "lm_head", "embed_lookup", "nefon_any_order_fence",
+    };
+    for (std::string_view tok : kMainForced) {
+        if (fn.find(tok) != std::string_view::npos) return QueueAffinity::Main;
+    }
+    // Any WRITE into a registered RoutedMoE workspace region tags the kernel for Queue 1.
+    for (const Access& a : acc) {
+        if (!a.write) continue;
+        for (const Region& mr : moe_regions) {
+            if (a.r.lo < mr.hi && mr.lo < a.r.hi) return QueueAffinity::RoutedMoE;
+        }
+    }
+    // Fallback name match for unambiguous Routed-MoE / LC-DMoE kernels.
+    static constexpr std::string_view kMoeTokens[] = {
+        "router_topk", "moe_router", "group_experts", "moe_w1_", "moe_w2_",
+        "exl3_moe_", "lc_dmoe", "lc_kernel", "routed_down", "routed_up",
+    };
+    for (std::string_view tok : kMoeTokens) {
+        if (fn.find(tok) != std::string_view::npos) return QueueAffinity::RoutedMoE;
+    }
+    return QueueAffinity::Main;
+}
+
+struct ExportedGraphNode {
+    enum class Kind : uint8_t { Kernel = 0, Memcpy = 1, Memset = 2 };
+    Kind kind = Kind::Kernel;
+    const void* host_fn = nullptr;
+    std::string mangled_name;
+    std::string demangled_name;
+    uint32_t grid_x = 1, grid_y = 1, grid_z = 1;    // workgroup counts (dim3 grid)
+    uint32_t block_x = 1, block_y = 1, block_z = 1; // workgroup sizes (dim3 block)
+    uint32_t dynamic_lds_bytes = 0;
+    uint32_t original_index = 0;
+    uint32_t level_order_index = 0;
+    uint8_t level_barrier = 1;
+    bool known_accesses = false;
+    bool uses_globals = false;
+    bool is_lora_stage1 = false;
+    bool has_fused_tail = false;
+    int bank_arg_index = -1;        // explicit parameter index of done_bank, or -1
+    int assigned_bank = 0;          // counter bank chosen during single-queue capture
+    int soft_partner_exec_idx = -1; // Patch-J dual-producer partner in level-sorted order (or -1)
+    int soft_lora_exec_idx = -1;    // Patch-L stage1 partner in level-sorted order (or -1)
+    QueueAffinity queue_hint = QueueAffinity::Main;
+    std::vector<Access> accesses;
+
+    // Populated if a KernargSnapshotFn callback was supplied to Scope (live inside sorted_copy).
+    bool kernarg_packed = false;
+    uint64_t kernel_object = 0;
+    uint32_t kernarg_size = 0;
+    uint32_t group_segment_size = 0;
+    uint32_t private_segment_size = 0;
+    uint32_t bank_arg_byte_offset = std::numeric_limits<uint32_t>::max();
+    std::vector<uint8_t> packed_kernarg;
+    std::string pack_error;
+};
+
+// Invoked inside graph_any_order::sorted_copy() while void** kernelParams and fused WideResTail /
+// LoraTail structs are live on the stack. Returns true on successful COV5 kernarg packing.
+using KernargSnapshotFn = std::function<bool(ExportedGraphNode& node, void* const* kernel_params)>;
+
+struct ExportedGraphPlan {
+    bool valid = false;
+    bool sorted = false;
+    bool has_non_kernel_commands = false;
+    bool has_unknown_kernels = false;
+    bool all_kernargs_packed = false;
+    size_t fused_tails = 0;
+    size_t fused_loras = 0;
+    int level_barriers = 0;
+    std::vector<ExportedGraphNode> nodes;                 // in level-sorted execution order [0..M-1]
+    std::vector<std::pair<uint32_t, uint32_t>> dep_edges; // exact RAW/WAR/WAW/serial edges (exec indices)
+    std::string fallback_reason;
+};
+
+// Computes exact dependency edges (u -> v in level-sorted execution order) from post-fusion PlanItems
+// and their LevelPlan permutation. Respects soft atomic-tail pairs (no hard barrier between partners),
+// while propagating post-tail consumer edges from BOTH dual-producer partners so a 2-queue scheduler
+// always joins both Queue 0 and Queue 1 before any post-tail consumer runs.
+inline void build_exported_dependency_edges(const std::vector<PlanItem>& items,
+                                            const LevelPlan& plan,
+                                            std::vector<std::pair<uint32_t, uint32_t>>* out_edges) {
+    if (!out_edges) return;
+    out_edges->clear();
+    const size_t n = items.size();
+    if (n == 0 || plan.order.size() != n) return;
+
+    std::vector<uint32_t> item_to_exec(n, 0u);
+    for (size_t exec_idx = 0; exec_idx < n; ++exec_idx) {
+        const int item_idx = plan.order[exec_idx];
+        if (item_idx < 0 || static_cast<size_t>(item_idx) >= n) return;
+        item_to_exec[static_cast<size_t>(item_idx)] = static_cast<uint32_t>(exec_idx);
+    }
+
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(n * 4u + 1u);
+    const auto add_edge = [&](size_t u_item, size_t v_item) {
+        const uint32_t ue = item_to_exec[u_item];
+        const uint32_t ve = item_to_exec[v_item];
+        if (ue >= ve) return;
+        const uint64_t key = (static_cast<uint64_t>(ue) << 32) | static_cast<uint64_t>(ve);
+        if (seen.insert(key).second) out_edges->emplace_back(ue, ve);
+    };
+
+    int last_serial = -1;
+    for (size_t v = 0; v < n; ++v) {
+        const PlanItem& iv = items[v];
+        if (!iv.known) {
+            const size_t start = (last_serial >= 0) ? static_cast<size_t>(last_serial) : 0u;
+            for (size_t u = start; u < v; ++u) add_edge(u, v);
+            last_serial = static_cast<int>(v);
+            continue;
+        }
+        if (last_serial >= 0) add_edge(static_cast<size_t>(last_serial), v);
+        const size_t start = (last_serial >= 0) ? static_cast<size_t>(last_serial + 1) : 0u;
+        for (size_t u = start; u < v; ++u) {
+            const PlanItem& iu = items[u];
+            if (!iu.known) continue;
+            bool hard_conflict = false;
+            for (const Access& b : iv.acc) {
+                for (const Access& a : iu.acc) {
+                    if (!(a.write || b.write)) continue;
+                    if (!(a.r.lo < b.r.hi && b.r.lo < a.r.hi)) continue;
+                    // Soft read between atomic-tail partners (Patch J / Patch L): coordinated in hardware.
+                    if (b.soft && !b.write && a.write &&
+                        (static_cast<int>(u) == iv.soft || static_cast<int>(u) == iv.soft_lora)) {
+                        continue;
+                    }
+                    hard_conflict = true;
+                    break;
+                }
+                if (hard_conflict) break;
+            }
+            if (hard_conflict) {
+                add_edge(u, v);
+                // If u carries a Patch-J or Patch-L atomic tail with partner p, either u or p may be the
+                // last arriving CTA that executes the tail writes, so v MUST wait for BOTH u and p!
+                if (iu.soft >= 0 && static_cast<size_t>(iu.soft) < n) {
+                    add_edge(static_cast<size_t>(iu.soft), v);
+                }
+                if (iu.soft_lora >= 0 && static_cast<size_t>(iu.soft_lora) < n) {
+                    add_edge(static_cast<size_t>(iu.soft_lora), v);
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- engine side
 // Put one right after cudaStreamBeginCapture() of a decode graph. No-op unless NEFON_GRAPH_ANY_ORDER=1 or
 // NEFON_GRAPH_LEVEL_ORDER=1, and the wrappers are linked in.
 class Scope {
 public:
     explicit Scope(void* stream);
+    // Opt-in overload for Frontier-1 AQL replay: exports the fused, level-sorted command DAG and optionally
+    // snapshots COV5-packed kernargs during capture without changing the existing hipGraph path.
+    Scope(void* stream, ExportedGraphPlan* export_out, KernargSnapshotFn snapshot_fn = {});
     ~Scope();
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
@@ -390,4 +590,12 @@ Stats stats() noexcept;
 bool level_order_enabled() noexcept; // NEFON_GRAPH_LEVEL_ORDER=1 and the wrappers are linked in
 bool lora_tail_enabled() noexcept;   // NEFON_GRAPH_LORA_TAIL=1 on top of NEFON_GRAPH_TAIL_FUSION=1
 
+// Loads this TU's code object into the HSA executable table before a HsaCodeObjectCatalog scan runs, so the
+// synthesized nefon_lora_stage1_kernel variants are indexed even on the very first LoRA-Tail capture. No-op
+// without HIP.
+#if defined(NEFON_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+void preload_synthesized_kernels() noexcept;
+#else
+inline void preload_synthesized_kernels() noexcept {}
+#endif
 } // namespace hf::any_order

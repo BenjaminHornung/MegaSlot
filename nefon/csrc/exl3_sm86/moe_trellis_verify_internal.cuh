@@ -1168,7 +1168,10 @@ struct Exl3SplitkKernelArgs {
     LoraTail lora;
 };
 static_assert(offsetof(Exl3SplitkKernelArgs, tail) == 112 && offsetof(Exl3SplitkKernelArgs, lora) == 240 && sizeof(Exl3SplitkKernelArgs) == 360);
-template <int K_BITS, int NW_CTA, bool OUT_FP32, bool M_EQ_1, bool NT, bool FUSED_REDUCE, bool FFN_RELU2_ROT = false, bool PREROT_IN = false, int HIP_M_CAP = 0>
+template <int K_BITS, int NW_CTA, bool OUT_FP32, bool M_EQ_1, bool NT, bool FUSED_REDUCE,
+          bool FFN_RELU2_ROT = false, bool PREROT_IN = false, int HIP_M_CAP = 0,
+          bool HAS_TAIL = (NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !FFN_RELU2_ROT),
+          bool HAS_LORA = (NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !FFN_RELU2_ROT)>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_splitk_f32_lds_kernel(
     const float* __restrict__ x_f32,      // [M, K] fp32 (if !PREROT_IN)
@@ -1441,14 +1444,64 @@ void exl3_splitk_f32_lds_kernel(
                 *reinterpret_cast<uint2*>(y_f16 + base) = o;
             }
         }
-        if constexpr (NW_CTA == 8 && OUT_FP32 && !FFN_RELU2_ROT) {
+        if constexpr (HAS_TAIL || HAS_LORA) {
+            static_assert(NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !FFN_RELU2_ROT,
+                          "HAS_TAIL/HAS_LORA require NW_CTA=8, OUT_FP32, FUSED_REDUCE, !FFN_RELU2_ROT");
             // The stage-1 kernel finishes the block if it is not ready yet.
-            if (lora.arrivals && !lora_rows::arrive_and_run(lora_rows::late_arg(lora, offsetof(Exl3SplitkKernelArgs, lora)), blk128)) return;
-            if (tail.arrivals) wide_res_rows::arrive_and_run(lora_rows::late_arg(tail, offsetof(Exl3SplitkKernelArgs, tail)));
+            if constexpr (HAS_LORA) {
+                if (lora.arrivals && !lora_rows::arrive_and_run(lora_rows::late_arg(lora, offsetof(Exl3SplitkKernelArgs, lora)), blk128)) return;
+            }
+            if constexpr (HAS_TAIL) {
+                if (tail.arrivals) wide_res_rows::arrive_and_run(lora_rows::late_arg(tail, offsetof(Exl3SplitkKernelArgs, tail)));
+            }
         }
     }
 }
 
+
+// W79B Rank #1: Match graph_any_order.cu tail_fusion() enablement so non-fusion and
+// non-eligible (N != kWideResTailH, d_early_stop != nullptr, or !lora_tail_enabled())
+// launches dispatch slim exl3_splitk_f32_lds_kernel specializations that fit inside
+// gfx1100's 32 KiB L0 I-cache while keeping Patch J / Patch L / COV5 ABI 100% intact.
+static inline bool exl3_splitk_tail_fusion_enabled() noexcept {
+    static const bool on = []() {
+        auto env_on = [](const char* name) {
+            const char* e = hf::env::get(name);
+            return e && e[0] && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
+        };
+        return env_on("NEFON_GRAPH_LEVEL_ORDER") && env_on("NEFON_GRAPH_TAIL_FUSION");
+    }();
+    return on;
+}
+
+template <int K_BITS, bool M_EQ_1, bool NT, bool PREROT_IN, int HIP_M_CAP>
+static inline void launch_exl3_splitk_nw8_f32(
+    dim3 grid, size_t smem_x, cudaStream_t stream,
+    const float* x_f32, const half* x_rot_in, const uint16_t* trellis,
+    const half* suh, const half* svh, float* partials, float* y_f32,
+    int M, int K, int N, int k_grid,
+    const int32_t* d_early_stop, int done_bank, LoraTail order = {}
+) {
+    const bool need_tail = exl3_splitk_tail_fusion_enabled() &&
+                           (d_early_stop == nullptr) &&
+                           (N == kWideResTailH);
+    const bool need_lora = any_order::lora_tail_enabled() &&
+                           (d_early_stop == nullptr) &&
+                           (N > 0 && (N & 127) == 0 && (N >> 7) <= kLoraTailMaxBlocks);
+    if (!need_tail && !need_lora) {
+        exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, false, false><<<grid, 256, smem_x, stream>>>(
+            x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+    } else if (need_tail && !need_lora) {
+        exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, true, false><<<grid, 256, smem_x, stream>>>(
+            x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+    } else if (!need_tail && need_lora) {
+        exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, false, true><<<grid, 256, smem_x, stream>>>(
+            x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+    } else {
+        exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, true, true><<<grid, 256, smem_x, stream>>>(
+            x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+    }
+}
 
 template<int B>
 static void submit_exl3_linear_impl(const Exl3VerifyLinearArgs& args) {
@@ -1465,8 +1518,8 @@ static void submit_exl3_linear_impl(const Exl3VerifyLinearArgs& args) {
                 } else
 #endif
                 {
-                    if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
-                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+                    if (out_fp32) launch_exl3_splitk_nw8_f32<B, true, NT, false, 0>(
+                        grid, smem_x, stream, x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                     else          exl3_splitk_f32_lds_kernel<B, 8, false, true,  NT, true,  false, false><<<grid, 256, smem_x, stream>>>(
                         x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, 1, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                 }
@@ -1486,8 +1539,8 @@ static void submit_exl3_linear_impl(const Exl3VerifyLinearArgs& args) {
                     } else
 #endif
                     {
-                        if (out_fp32) exl3_splitk_f32_lds_kernel<B, 8, true,  false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
-                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+                        if (out_fp32) launch_exl3_splitk_nw8_f32<B, false, NT, false, MCAP>(
+                            grid, smem_x, stream, x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                         else          exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true,  false, false, MCAP><<<grid, 256, smem_x, stream>>>(
                             x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                     }
@@ -1555,8 +1608,8 @@ static void submit_exl3_ffn_w2_impl(const Exl3VerifyFfnW2Args& args) {
     auto launch_w2 = [&]<bool NT>() {
         if (fused_reduce) {
             if (M == 1) {
-                exl3_splitk_f32_lds_kernel<B, 8, true, true,  NT, true,  false, true><<<g2, 256, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2, d_early_stop, done_bank, WideResTail{}, order);
+                launch_exl3_splitk_nw8_f32<B, true, NT, true, 0>(
+                    g2, smem2, stream, nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, 1, FF, N2, kg2, d_early_stop, done_bank, order);
             } else {
                 exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -1566,8 +1619,8 @@ static void submit_exl3_ffn_w2_impl(const Exl3VerifyFfnW2Args& args) {
                     } else
 #endif
                     {
-                        exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, MCAP><<<g2, 256, smem2, stream>>>(
-                            nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop, done_bank, WideResTail{}, order);
+                        launch_exl3_splitk_nw8_f32<B, false, NT, true, MCAP>(
+                            g2, smem2, stream, nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, M, FF, N2, kg2, d_early_stop, done_bank, order);
                     }
                 });
             }

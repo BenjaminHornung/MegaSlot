@@ -92,7 +92,8 @@ void test_buffer_sizing_invariants() {
         check(str_bytes == (8ULL << 20), "named L StreamIndex == 8.00 MiB exactly");
         check(s_str.idx_score_rows == 64, "named L StreamIndex M_Q == 64");
         check(compute_stream_decode_partitions(str_bytes, 7, 2048) == 64, "named L decode P==64 @ M=7");
-        check(compute_stream_decode_partitions(str_bytes, 1, 2048) == 64, "named L decode P==64 @ M=1");
+        check(compute_stream_decode_partitions(str_bytes, 1, 2048) == kStreamIndexMaxDecodeP,
+              "named L decode P==kStreamIndexMaxDecodeP (192) @ M=1");
     }
 
     // Above 256K default policy checks (including P1-6 max_idx_k guard)
@@ -120,8 +121,10 @@ void test_buffer_sizing_invariants() {
           "P capped to 32 when max_seq_len=65536, topk=2048");
     check(compute_stream_decode_partitions(k8MiB, 1, 2048, kStreamIndexMaxDecodeP, 131072ULL) == 64,
           "P == 64 when max_seq_len=131072, topk=2048");
-    check(compute_stream_decode_partitions(k8MiB, 1, 2048, kStreamIndexMaxDecodeP, 262144ULL) == 64,
-          "P capped to kStreamIndexMaxDecodeP=64 when max_seq_len=262144, topk=2048");
+    check(compute_stream_decode_partitions(k8MiB, 1, 2048, kStreamIndexMaxDecodeP, 262144ULL) == 128,
+          "P == 128 (<= kStreamIndexMaxDecodeP=192) when max_seq_len=262144, topk=2048");
+    check(compute_stream_decode_partitions(k8MiB, 1, 2048, kStreamIndexMaxDecodeP, 524288ULL) == kStreamIndexMaxDecodeP,
+          "P capped to kStreamIndexMaxDecodeP=192 when max_seq_len=524288, topk=2048");
     check(compute_stream_decode_partitions(k8MiB, 7, 2048, kStreamIndexMaxDecodeP, 8192ULL) == 4,
           "P capped to 4 at M=7 when max_seq_len=8192, topk=2048");
     // Ensure buffer limit still dominates when tighter than seq cap

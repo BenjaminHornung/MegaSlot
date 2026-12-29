@@ -1513,6 +1513,223 @@ inline bool prefold_macro_pass(const V4MacroBankHost& b, int pass_r, V4MacroPass
     return true;
 }
 
+// ============================================================================
+// Wave-77 F4C: V4 3x2 rtr_ro Macro-Pass (bank_p2 / bank_ref) CPU References
+// and 48-CTA (dim3(M, 12), 256) Zero-Spill FP24 HIP/CUDA Kernels
+// ============================================================================
+
+inline constexpr int kMacroTiles      = 12;
+inline constexpr int kMacroTileCols   = kDim / kMacroTiles; // 256 cols/tile across all 3 streams
+inline constexpr int kMacroPartStride = 160;                // floats per (m, tile) in macro tmp_part
+inline constexpr int kMacroNormStride = 8;                  // floats per (m, tile) in macro tmp_norm
+static_assert(kMacroTiles * kMacroTileCols == kDim, "kDim must be divisible by kMacroTiles");
+
+struct V4MacroTmpLayout {
+    size_t off_part = 0;
+    size_t off_norm = 0;
+    size_t off_va   = 0;
+    size_t off_vb   = 0;
+    size_t total_bytes = 0;
+};
+
+inline V4MacroTmpLayout compute_v4_macro_tmp_layout(int max_rows) noexcept {
+    auto al256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    const size_t mr = static_cast<size_t>(std::max(1, max_rows));
+    V4MacroTmpLayout l{};
+    l.off_part = 0;
+    l.off_norm = l.off_part + al256(mr * kMacroTiles * kMacroPartStride * sizeof(float));
+    l.off_va   = l.off_norm + al256(mr * kMacroTiles * kMacroNormStride * sizeof(float));
+    l.off_vb   = l.off_va   + al256(mr * kFlatDim * sizeof(float));
+    l.total_bytes = l.off_vb + al256(mr * kFlatDim * sizeof(float));
+    return l;
+}
+
+// Pure-CPU reference matching trueloop_v4_nested.py ReentryBankAdapter::prepare_reentry
+// (is_micro=false, prev_delta=None, decouple_reentry_gate=false).
+inline void ref_prepare_macro_pass_f32(
+    const V4MacroBankHost& b,
+    const V4MacroPassConsts& c,
+    int M,
+    const float* s_cur,
+    const float* x_entry,
+    float* s_in_out,
+    const uint8_t* row_mask = nullptr)
+{
+    if (!b.loaded || M <= 0 || !s_cur || !x_entry || !s_in_out) return;
+    std::vector<float> s_base(kFlatDim), cur_n(kFlatDim), wr(kFlatDim);
+    float er_h[kMacroHid], rd_h[kMacroRank];
+
+    for (int m = 0; m < M; ++m) {
+        const float* sc = s_cur + static_cast<size_t>(m) * kFlatDim;
+        const float* xe = x_entry + static_cast<size_t>(m) * kFlatDim;
+        float* out = s_in_out + static_cast<size_t>(m) * kFlatDim;
+        if (row_mask != nullptr && row_mask[m] == 0u) {
+            std::memcpy(out, sc, size_t(kFlatDim) * sizeof(float));
+            continue;
+        }
+        for (int i = 0; i < kFlatDim; ++i) {
+            s_base[static_cast<size_t>(i)] = (b.beta_anchor > 0.0f)
+                ? ((1.0f - b.beta_anchor) * sc[i] + b.beta_anchor * xe[i])
+                : sc[i];
+        }
+        detail::rms_norm_streams_cpu(sc, cur_n.data());
+
+        for (int r = 0; r < kMacroHid; ++r) {
+            double acc = double(c.erase0_b_folded[static_cast<size_t>(r)]);
+            const float* row = b.erase0_w.data() + static_cast<size_t>(r) * kFlatDim;
+            for (int col = 0; col < kFlatDim; ++col) {
+                acc += double(row[col]) * double(cur_n[static_cast<size_t>(col)]);
+            }
+            er_h[r] = detail::silu_f32(static_cast<float>(acc));
+        }
+        for (int r = 0; r < kMacroRank; ++r) {
+            double acc = double(c.reentry_down_b_folded[static_cast<size_t>(r)]);
+            const float* row = b.reentry_down_w.data() + static_cast<size_t>(r) * kFlatDim;
+            for (int col = 0; col < kFlatDim; ++col) {
+                acc += double(row[col]) * double(cur_n[static_cast<size_t>(col)]);
+            }
+            rd_h[r] = detail::silu_f32(static_cast<float>(acc));
+        }
+        for (int i = 0; i < kFlatDim; ++i) {
+            float acc = 0.0f;
+            const float* up_row = b.reentry_up_w.data() + static_cast<size_t>(i) * kMacroRank;
+            for (int r = 0; r < kMacroRank; ++r) acc += up_row[r] * rd_h[r];
+            wr[static_cast<size_t>(i)] = acc;
+        }
+        detail::clip_rld_streams_cpu(wr.data(), s_base.data());
+        for (int i = 0; i < kFlatDim; ++i) {
+            float acc = b.erase2_b[static_cast<size_t>(i)];
+            const float* e_row = b.erase2_w.data() + static_cast<size_t>(i) * kMacroHid;
+            for (int r = 0; r < kMacroHid; ++r) acc += e_row[r] * er_h[r];
+            const float beta_e = detail::sigmoid_f32(acc) * b.abs_g_tanh;
+            out[i] = (1.0f - beta_e) * s_base[static_cast<size_t>(i)] + b.g_tanh * wr[static_cast<size_t>(i)];
+        }
+    }
+}
+
+// Pure-CPU reference matching trueloop_v4_nested.py ReentryBankAdapter::combine_step
+// (is_micro=false, prev_delta=None, oscillation_ratio=None, no_combine_anchor=false).
+inline void ref_combine_macro_pass_f32(
+    const V4MacroBankHost& b,
+    const V4MacroPassConsts& c,
+    int M,
+    const float* s_prev,
+    const float* s_cand,
+    const float* x_entry,
+    float* s_next_out,
+    const uint8_t* row_mask = nullptr)
+{
+    if (!b.loaded || M <= 0 || !s_prev || !s_cand || !x_entry || !s_next_out) return;
+    const float step_scale = b.alpha_step * c.eta * b.g_tanh;
+    std::vector<float> d_raw(kFlatDim), d_norm(kFlatDim), sp_norm(kFlatDim), xa_norm(kFlatDim), z(kFlatDim);
+    float d_h[kMacroRank], t_h[kMicroHid];
+
+    for (int m = 0; m < M; ++m) {
+        const float* sp = s_prev + static_cast<size_t>(m) * kFlatDim;
+        const float* sc = s_cand + static_cast<size_t>(m) * kFlatDim;
+        const float* xe = x_entry + static_cast<size_t>(m) * kFlatDim;
+        float* out = s_next_out + static_cast<size_t>(m) * kFlatDim;
+        if (row_mask != nullptr && row_mask[m] == 0u) {
+            std::memcpy(out, sp, size_t(kFlatDim) * sizeof(float));
+            continue;
+        }
+        for (int i = 0; i < kFlatDim; ++i) d_raw[static_cast<size_t>(i)] = sc[i] - sp[i];
+        detail::rms_norm_streams_cpu(d_raw.data(), d_norm.data());
+        detail::rms_norm_streams_cpu(sp, sp_norm.data());
+        detail::rms_norm_streams_cpu(xe, xa_norm.data());
+
+        for (int r = 0; r < kMacroRank; ++r) {
+            double acc = 0.0;
+            const float* row = b.delta_down_w.data() + static_cast<size_t>(r) * kFlatDim;
+            for (int col = 0; col < kFlatDim; ++col) {
+                acc += double(row[col]) * double(d_norm[static_cast<size_t>(col)]);
+            }
+            d_h[r] = detail::silu_f32(static_cast<float>(acc));
+        }
+        for (int r = 0; r < kMicroHid; ++r) {
+            double acc = double(c.tok0_b_folded[static_cast<size_t>(r)]);
+            const float* row = b.tok0_w.data() + static_cast<size_t>(r) * (2 * kFlatDim);
+            for (int col = 0; col < kFlatDim; ++col) {
+                acc += double(row[col]) * double(sp_norm[static_cast<size_t>(col)]);
+                acc += double(row[kFlatDim + col]) * double(xa_norm[static_cast<size_t>(col)]);
+            }
+            t_h[r] = detail::silu_f32(static_cast<float>(acc));
+        }
+        for (int s = 0; s < kNumStreams; ++s) {
+            for (int d = 0; d < kDim; ++d) {
+                const size_t idx = static_cast<size_t>(s) * kDim + static_cast<size_t>(d);
+                float h = d_raw[idx];
+                for (int k = 0; k < kNumStreams; ++k) {
+                    h += b.cross_stream[static_cast<size_t>(s * kNumStreams + k)] *
+                         d_raw[static_cast<size_t>(k) * kDim + static_cast<size_t>(d)];
+                }
+                float du = 0.0f;
+                const float* du_row = b.delta_up_w.data() + idx * kMacroRank;
+                for (int r = 0; r < kMacroRank; ++r) du += du_row[r] * d_h[r];
+                const float anc = (b.beta_anchor > 0.0f) ? (b.beta_anchor * (xe[idx] - sp[idx])) : 0.0f;
+                z[idx] = h * (1.0f + c.film_gamma[static_cast<size_t>(d)]) +
+                         c.film_beta[static_cast<size_t>(d)] * sp_norm[idx] + du + anc;
+            }
+        }
+        detail::clip_rld_streams_cpu(z.data(), sp);
+        for (int i = 0; i < kFlatDim; ++i) {
+            float ta = b.tok2_b[static_cast<size_t>(i)];
+            const float* t2_row = b.tok2_w.data() + static_cast<size_t>(i) * kMicroHid;
+            for (int r = 0; r < kMicroHid; ++r) ta += t2_row[r] * t_h[r];
+            const float g_tok = detail::sigmoid_f32(ta);
+            out[i] = sp[i] + step_scale * g_tok * z[static_cast<size_t>(i)];
+        }
+    }
+}
+
+struct V4MacroBankDevice {
+    void* base = nullptr;
+    size_t bytes = 0;
+    const float* erase0_w = nullptr;       // [32, 9216]
+    const float* erase0_b = nullptr;       // [32]
+    const float* erase2_w_t = nullptr;     // [32, 9216] (transposed from [9216, 32])
+    const float* erase2_b = nullptr;       // [9216]
+    const float* reentry_down_w = nullptr; // [16, 9216]
+    const float* reentry_down_b = nullptr; // [16]
+    const float* reentry_up_w_t = nullptr; // [16, 9216] (transposed from [9216, 16])
+    const float* delta_down_w = nullptr;   // [16, 9216]
+    const float* delta_up_w_t = nullptr;   // [16, 9216] (transposed from [9216, 16])
+    const float* tok0_w = nullptr;         // [16, 18432]
+    const float* tok0_b = nullptr;         // [16]
+    const float* tok2_w_t = nullptr;       // [16, 9216] (transposed from [9216, 16])
+    const float* tok2_b = nullptr;         // [9216]
+    const float* film_gamma = nullptr;     // [3072]
+    const float* film_beta = nullptr;      // [3072]
+    const float* cross_stream = nullptr;   // [9]
+    float beta_anchor = 0.0f;
+    float alpha_step = 1.0f;
+    float eta = 0.0f;
+    float g_tanh = 0.0f;
+    float abs_g_tanh = 0.0f;
+    int pass_r = 0;
+
+    bool loaded() const noexcept { return base != nullptr; }
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    void release() noexcept {
+        if (base != nullptr) {
+            (void)cudaFree(base);
+            base = nullptr;
+        }
+        bytes = 0;
+        erase0_w = erase0_b = erase2_w_t = erase2_b = nullptr;
+        reentry_down_w = reentry_down_b = reentry_up_w_t = nullptr;
+        delta_down_w = delta_up_w_t = nullptr;
+        tok0_w = tok0_b = tok2_w_t = tok2_b = nullptr;
+        film_gamma = film_beta = cross_stream = nullptr;
+        beta_anchor = 0.0f;
+        alpha_step = 1.0f;
+        eta = g_tanh = abs_g_tanh = 0.0f;
+        pass_r = 0;
+    }
+#endif
+};
+
 inline bool load_v4_bank_micro_safetensors(
     const std::string& path,
     V4MicroBankHost& out,
@@ -6097,6 +6314,701 @@ inline void launch_v4_micro_bf16_combine_and_reentry_fp24(
             bank_m3.g_tanh, bank_m3.abs_g_tanh, pair_slot, nullptr, nullptr, nullptr, norm_eps,
             nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
     }
+}
+
+#endif // __HIPCC__ || __CUDACC__
+
+// ============================================================================
+// Wave-77 F4C: Device upload & 48-CTA (dim3(M, 12), 256) zero-spill FP24
+// macro-pass kernels (`bank_p2` r=2, `bank_ref` r=3..4). All kernel signatures
+// use raw pointers/scalars exclusively (0 Arg::Opaque, 0 __device__ globals).
+// ============================================================================
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+
+inline bool upload_v4_macro_bank(
+    const V4MacroBankHost& h,
+    int pass_r,
+    V4MacroBankDevice& d,
+    cudaStream_t stream,
+    std::string* err = nullptr)
+{
+    d.release();
+    if (!h.loaded) {
+        if (err) *err = "V4MacroBankHost is not loaded";
+        return false;
+    }
+    V4MacroPassConsts pc{};
+    if (!prefold_macro_pass(h, pass_r, pc)) {
+        if (err) *err = "prefold_macro_pass failed for pass_r=" + std::to_string(pass_r);
+        return false;
+    }
+    auto transpose_f32 = [](const std::vector<float>& src, int rows, int cols, std::vector<float>& dst) {
+        dst.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                dst[static_cast<size_t>(c) * static_cast<size_t>(rows) + static_cast<size_t>(r)] =
+                    src[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c)];
+            }
+        }
+    };
+    std::vector<float> er2_t, ru_t, du_t, tk2_t;
+    transpose_f32(h.erase2_w,     kFlatDim, kMacroHid,  er2_t);
+    transpose_f32(h.reentry_up_w, kFlatDim, kMacroRank, ru_t);
+    transpose_f32(h.delta_up_w,   kFlatDim, kMacroRank, du_t);
+    transpose_f32(h.tok2_w,       kFlatDim, kMicroHid,  tk2_t);
+
+    auto al = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    size_t off = 0;
+    auto take_f32 = [&](size_t elems) -> size_t {
+        const size_t cur = off;
+        off += al(elems * sizeof(float));
+        return cur;
+    };
+    const size_t o_er0_w = take_f32(h.erase0_w.size());
+    const size_t o_er0_b = take_f32(pc.erase0_b_folded.size());
+    const size_t o_er2_w = take_f32(er2_t.size());
+    const size_t o_er2_b = take_f32(h.erase2_b.size());
+    const size_t o_rd_w  = take_f32(h.reentry_down_w.size());
+    const size_t o_rd_b  = take_f32(pc.reentry_down_b_folded.size());
+    const size_t o_ru_w  = take_f32(ru_t.size());
+    const size_t o_dd_w  = take_f32(h.delta_down_w.size());
+    const size_t o_du_w  = take_f32(du_t.size());
+    const size_t o_t0_w  = take_f32(h.tok0_w.size());
+    const size_t o_t0_b  = take_f32(pc.tok0_b_folded.size());
+    const size_t o_t2_w  = take_f32(tk2_t.size());
+    const size_t o_t2_b  = take_f32(h.tok2_b.size());
+    const size_t o_fg    = take_f32(pc.film_gamma.size());
+    const size_t o_fb    = take_f32(pc.film_beta.size());
+    const size_t o_cs    = take_f32(h.cross_stream.size());
+
+    std::vector<uint8_t> staging(off, 0u);
+    auto put_f32 = [&](size_t dst_off, const float* src, size_t elems) {
+        std::memcpy(staging.data() + dst_off, src, elems * sizeof(float));
+    };
+    put_f32(o_er0_w, h.erase0_w.data(), h.erase0_w.size());
+    put_f32(o_er0_b, pc.erase0_b_folded.data(), pc.erase0_b_folded.size());
+    put_f32(o_er2_w, er2_t.data(), er2_t.size());
+    put_f32(o_er2_b, h.erase2_b.data(), h.erase2_b.size());
+    put_f32(o_rd_w,  h.reentry_down_w.data(), h.reentry_down_w.size());
+    put_f32(o_rd_b,  pc.reentry_down_b_folded.data(), pc.reentry_down_b_folded.size());
+    put_f32(o_ru_w,  ru_t.data(), ru_t.size());
+    put_f32(o_dd_w,  h.delta_down_w.data(), h.delta_down_w.size());
+    put_f32(o_du_w,  du_t.data(), du_t.size());
+    put_f32(o_t0_w,  h.tok0_w.data(), h.tok0_w.size());
+    put_f32(o_t0_b,  pc.tok0_b_folded.data(), pc.tok0_b_folded.size());
+    put_f32(o_t2_w,  tk2_t.data(), tk2_t.size());
+    put_f32(o_t2_b,  h.tok2_b.data(), h.tok2_b.size());
+    put_f32(o_fg,    pc.film_gamma.data(), pc.film_gamma.size());
+    put_f32(o_fb,    pc.film_beta.data(), pc.film_beta.size());
+    put_f32(o_cs,    h.cross_stream.data(), h.cross_stream.size());
+
+    void* dev = nullptr;
+    if (cudaMalloc(&dev, off) != cudaSuccess || dev == nullptr) {
+        if (err) *err = "cudaMalloc failed for V4MacroBankDevice";
+        return false;
+    }
+    if (cudaMemcpyAsync(dev, staging.data(), off, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        (void)cudaFree(dev);
+        if (err) *err = "cudaMemcpy failed for V4MacroBankDevice";
+        return false;
+    }
+    uint8_t* b = static_cast<uint8_t*>(dev);
+    auto ptr = [&](size_t ofs) noexcept -> const float* { return reinterpret_cast<const float*>(b + ofs); };
+    d.base           = dev;
+    d.bytes          = off;
+    d.erase0_w       = ptr(o_er0_w);
+    d.erase0_b       = ptr(o_er0_b);
+    d.erase2_w_t     = ptr(o_er2_w);
+    d.erase2_b       = ptr(o_er2_b);
+    d.reentry_down_w = ptr(o_rd_w);
+    d.reentry_down_b = ptr(o_rd_b);
+    d.reentry_up_w_t = ptr(o_ru_w);
+    d.delta_down_w   = ptr(o_dd_w);
+    d.delta_up_w_t   = ptr(o_du_w);
+    d.tok0_w         = ptr(o_t0_w);
+    d.tok0_b         = ptr(o_t0_b);
+    d.tok2_w_t       = ptr(o_t2_w);
+    d.tok2_b         = ptr(o_t2_b);
+    d.film_gamma     = ptr(o_fg);
+    d.film_beta      = ptr(o_fb);
+    d.cross_stream   = ptr(o_cs);
+    d.beta_anchor    = h.beta_anchor;
+    d.alpha_step     = h.alpha_step;
+    d.eta            = pc.eta;
+    d.g_tanh         = h.g_tanh;
+    d.abs_g_tanh     = h.abs_g_tanh;
+    d.pass_r         = pass_r;
+    return true;
+}
+
+namespace dev_detail {
+
+__device__ __forceinline__ float macro_cta_sum_256(float v, float* s_wsum) noexcept {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) s_wsum[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < 8) ? s_wsum[lane] : 0.0f;
+        t += __shfl_down_sync(0xffffffffu, t, 4);
+        t += __shfl_down_sync(0xffffffffu, t, 2);
+        t += __shfl_down_sync(0xffffffffu, t, 1);
+        if (lane == 0) s_wsum[0] = t;
+    }
+    __syncthreads();
+    const float res = s_wsum[0];
+    __syncthreads();
+    return res;
+}
+
+// Snapshot FP24 wide residual streams -> FP32 [M, 9216].
+static __global__ __launch_bounds__(256) void v4_macro_snapshot_fp24_to_f32_kernel(
+    const uint16_t* __restrict__ hi_in,
+    const uint8_t* __restrict__ lo_in,
+    float* __restrict__ out_f32,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (m >= M || t >= kMacroTiles) return;
+    const int col = t * kMacroTileCols + static_cast<int>(threadIdx.x);
+    const size_t row = static_cast<size_t>(m) * kFlatDim;
+#pragma unroll
+    for (int s = 0; s < kNumStreams; ++s) {
+        const size_t idx = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+        out_f32[idx] = unpack24(hi_in[idx], lo_in[idx]);
+    }
+}
+
+// Macro reentry Stage 1 (grid: dim3(M, 12), block: 256).
+// tmp_part layout per (m, tile): [ss_sc(3), er(3*32=96), rd(3*16=48)] = 147 floats <= 160.
+static __global__ __launch_bounds__(256) void v4_macro_reentry_s1_kernel(
+    const float* __restrict__ s_cur,
+    const float* __restrict__ erase0_w,
+    const float* __restrict__ reentry_down_w,
+    float* __restrict__ tmp_part,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (m >= M || t >= kMacroTiles) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = t * kMacroTileCols + tid;
+    const size_t row = static_cast<size_t>(m) * kFlatDim;
+    float* part = tmp_part + (static_cast<size_t>(m) * kMacroTiles + static_cast<size_t>(t)) * kMacroPartStride;
+    __shared__ float s_wsum[8];
+
+    for (int s = 0; s < kNumStreams; ++s) {
+        const size_t fidx = static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+        const float v = s_cur[row + fidx];
+        const float ss = macro_cta_sum_256(v * v, s_wsum);
+        if (tid == 0) part[s] = ss;
+        for (int r = 0; r < kMacroHid; ++r) {
+            const float prod = erase0_w[static_cast<size_t>(r) * kFlatDim + fidx] * v;
+            const float ps = macro_cta_sum_256(prod, s_wsum);
+            if (tid == 0) part[3 + s * kMacroHid + r] = ps;
+        }
+        for (int r = 0; r < kMacroRank; ++r) {
+            const float prod = reentry_down_w[static_cast<size_t>(r) * kFlatDim + fidx] * v;
+            const float ps = macro_cta_sum_256(prod, s_wsum);
+            if (tid == 0) part[3 + 3 * kMacroHid + s * kMacroRank + r] = ps;
+        }
+    }
+}
+
+// Macro reentry Stage 2 (grid: dim3(M, 12), block: 256).
+static __global__ __launch_bounds__(256) void v4_macro_reentry_s2_kernel(
+    const float* __restrict__ s_cur,
+    const float* __restrict__ x_entry,
+    const float* __restrict__ tmp_part,
+    const float* __restrict__ erase0_b,
+    const float* __restrict__ reentry_down_b,
+    const float* __restrict__ reentry_up_w_t,
+    const float* __restrict__ erase2_w_t,
+    const float* __restrict__ erase2_b,
+    float* __restrict__ tmp_wr,
+    float* __restrict__ tmp_beta,
+    float* __restrict__ tmp_norm,
+    float beta_anchor,
+    float abs_g_tanh,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (m >= M || t >= kMacroTiles) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = t * kMacroTileCols + tid;
+    const size_t row = static_cast<size_t>(m) * kFlatDim;
+    const float* part_m = tmp_part + static_cast<size_t>(m) * kMacroTiles * kMacroPartStride;
+    float* norm_t = tmp_norm + (static_cast<size_t>(m) * kMacroTiles + static_cast<size_t>(t)) * kMacroNormStride;
+    __shared__ float s_inv[kNumStreams];
+    __shared__ float s_er[kMacroHid];
+    __shared__ float s_rd[kMacroRank];
+    __shared__ float s_wsum[8];
+
+    if (tid < kNumStreams) {
+        float ss = 0.0f;
+        for (int tt = 0; tt < kMacroTiles; ++tt) {
+            ss += part_m[static_cast<size_t>(tt) * kMacroPartStride + tid];
+        }
+        s_inv[tid] = rsqrtf(ss / static_cast<float>(kDim) + kRmsEps);
+    }
+    __syncthreads();
+    if (tid < kMacroHid) {
+        float acc = erase0_b[tid];
+        for (int s = 0; s < kNumStreams; ++s) {
+            float ps = 0.0f;
+            for (int tt = 0; tt < kMacroTiles; ++tt) {
+                ps += part_m[static_cast<size_t>(tt) * kMacroPartStride + 3 + s * kMacroHid + tid];
+            }
+            acc += ps * s_inv[s];
+        }
+        s_er[tid] = d_silu(acc);
+    }
+    if (tid >= kMacroHid && tid < kMacroHid + kMacroRank) {
+        const int r = tid - kMacroHid;
+        float acc = reentry_down_b[r];
+        for (int s = 0; s < kNumStreams; ++s) {
+            float ps = 0.0f;
+            for (int tt = 0; tt < kMacroTiles; ++tt) {
+                ps += part_m[static_cast<size_t>(tt) * kMacroPartStride + 3 + 3 * kMacroHid + s * kMacroRank + r];
+            }
+            acc += ps * s_inv[s];
+        }
+        s_rd[r] = d_silu(acc);
+    }
+    __syncthreads();
+
+    for (int s = 0; s < kNumStreams; ++s) {
+        const size_t fidx = static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+        const float sc = s_cur[row + fidx];
+        const float xe = x_entry[row + fidx];
+        const float sb = (beta_anchor > 0.0f) ? ((1.0f - beta_anchor) * sc + beta_anchor * xe) : sc;
+        float wr = 0.0f;
+        for (int r = 0; r < kMacroRank; ++r) {
+            wr += reentry_up_w_t[static_cast<size_t>(r) * kFlatDim + fidx] * s_rd[r];
+        }
+        float ea = erase2_b[fidx];
+        for (int r = 0; r < kMacroHid; ++r) {
+            ea += erase2_w_t[static_cast<size_t>(r) * kFlatDim + fidx] * s_er[r];
+        }
+        tmp_wr[row + fidx] = wr;
+        tmp_beta[row + fidx] = d_sigmoid(ea) * abs_g_tanh;
+        const float n_wr = macro_cta_sum_256(wr * wr, s_wsum);
+        const float n_sb = macro_cta_sum_256(sb * sb, s_wsum);
+        if (tid == 0) {
+            norm_t[s] = n_wr;
+            norm_t[kNumStreams + s] = n_sb;
+        }
+    }
+}
+
+// Macro reentry Stage 3 (grid: dim3(M, 12), block: 256): exact RLD clip + FP24 write.
+static __global__ __launch_bounds__(256) void v4_macro_reentry_s3_fp24_kernel(
+    const float* __restrict__ s_cur,
+    const float* __restrict__ x_entry,
+    const float* __restrict__ tmp_wr,
+    const float* __restrict__ tmp_beta,
+    const float* __restrict__ tmp_norm,
+    uint16_t* __restrict__ hi_out,
+    uint8_t* __restrict__ lo_out,
+    float beta_anchor,
+    float g_tanh,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (m >= M || t >= kMacroTiles) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = t * kMacroTileCols + tid;
+    const size_t row = static_cast<size_t>(m) * kFlatDim;
+    const float* norm_m = tmp_norm + static_cast<size_t>(m) * kMacroTiles * kMacroNormStride;
+    __shared__ float s_rld[kNumStreams];
+    if (tid < kNumStreams) {
+        float dsq = 0.0f, rsq = 0.0f;
+        for (int tt = 0; tt < kMacroTiles; ++tt) {
+            const float* nt = norm_m + static_cast<size_t>(tt) * kMacroNormStride;
+            dsq += nt[tid];
+            rsq += nt[kNumStreams + tid];
+        }
+        const float dn = fmaxf(sqrtf(dsq), kRmsEps);
+        const float rn = fmaxf(sqrtf(rsq), kRmsEps);
+        s_rld[tid] = fminf(1.0f, (kRldMax * rn) / dn);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < kNumStreams; ++s) {
+        const size_t idx = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+        const float sc = s_cur[idx];
+        const float xe = x_entry[idx];
+        const float sb = (beta_anchor > 0.0f) ? ((1.0f - beta_anchor) * sc + beta_anchor * xe) : sc;
+        const float wr_c = tmp_wr[idx] * s_rld[s];
+        const float beta_e = tmp_beta[idx];
+        const float out = (1.0f - beta_e) * sb + g_tanh * wr_c;
+        uint16_t hi = 0;
+        uint8_t lo = 0;
+        pack24(out, hi, lo);
+        hi_out[idx] = hi;
+        lo_out[idx] = lo;
+    }
+}
+
+// Macro combine Stage 1 (grid: dim3(M, 12), block: 256).
+// tmp_part layout per (m, tile): [ss_dr(3), ss_sp(3), ss_xa(3), dd(3*16=48), tk_sp(3*16=48), tk_xa(3*16=48)] = 153 <= 160.
+static __global__ __launch_bounds__(256) void v4_macro_combine_s1_kernel(
+    const float* __restrict__ s_prev,
+    const uint16_t* __restrict__ hi_cand,
+    const uint8_t* __restrict__ lo_cand,
+    const float* __restrict__ x_entry,
+    const float* __restrict__ delta_down_w,
+    const float* __restrict__ tok0_w,
+    float* __restrict__ tmp_part,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (m >= M || t >= kMacroTiles) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = t * kMacroTileCols + tid;
+    const size_t row = static_cast<size_t>(m) * kFlatDim;
+    float* part = tmp_part + (static_cast<size_t>(m) * kMacroTiles + static_cast<size_t>(t)) * kMacroPartStride;
+    __shared__ float s_wsum[8];
+
+    for (int s = 0; s < kNumStreams; ++s) {
+        const size_t fidx = static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+        const float sp = s_prev[row + fidx];
+        const float sc = unpack24(hi_cand[row + fidx], lo_cand[row + fidx]);
+        const float dr = sc - sp;
+        const float xa = x_entry[row + fidx];
+        const float ss_dr = macro_cta_sum_256(dr * dr, s_wsum);
+        const float ss_sp = macro_cta_sum_256(sp * sp, s_wsum);
+        const float ss_xa = macro_cta_sum_256(xa * xa, s_wsum);
+        if (tid == 0) {
+            part[s] = ss_dr;
+            part[3 + s] = ss_sp;
+            part[6 + s] = ss_xa;
+        }
+        for (int r = 0; r < kMacroRank; ++r) {
+            const float ps = macro_cta_sum_256(delta_down_w[static_cast<size_t>(r) * kFlatDim + fidx] * dr, s_wsum);
+            if (tid == 0) part[9 + s * kMacroRank + r] = ps;
+        }
+        for (int r = 0; r < kMicroHid; ++r) {
+            const float* tk_row = tok0_w + static_cast<size_t>(r) * (2 * kFlatDim);
+            const float p_sp = macro_cta_sum_256(tk_row[fidx] * sp, s_wsum);
+            const float p_xa = macro_cta_sum_256(tk_row[kFlatDim + fidx] * xa, s_wsum);
+            if (tid == 0) {
+                part[57 + s * kMicroHid + r] = p_sp;
+                part[105 + s * kMicroHid + r] = p_xa;
+            }
+        }
+    }
+}
+
+// Macro combine Stage 2 (grid: dim3(M, 12), block: 256).
+static __global__ __launch_bounds__(256) void v4_macro_combine_s2_kernel(
+    const float* __restrict__ s_prev,
+    const uint16_t* __restrict__ hi_cand,
+    const uint8_t* __restrict__ lo_cand,
+    const float* __restrict__ x_entry,
+    const float* __restrict__ tmp_part,
+    const float* __restrict__ cross_stream,
+    const float* __restrict__ film_gamma,
+    const float* __restrict__ film_beta,
+    const float* __restrict__ delta_up_w_t,
+    const float* __restrict__ tok0_b,
+    const float* __restrict__ tok2_w_t,
+    const float* __restrict__ tok2_b,
+    float* __restrict__ tmp_z,
+    float* __restrict__ tmp_gtok,
+    float* __restrict__ tmp_norm,
+    float beta_anchor,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (m >= M || t >= kMacroTiles) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = t * kMacroTileCols + tid;
+    const size_t row = static_cast<size_t>(m) * kFlatDim;
+    const float* part_m = tmp_part + static_cast<size_t>(m) * kMacroTiles * kMacroPartStride;
+    float* norm_t = tmp_norm + (static_cast<size_t>(m) * kMacroTiles + static_cast<size_t>(t)) * kMacroNormStride;
+    __shared__ float s_inv_dr[kNumStreams];
+    __shared__ float s_inv_sp[kNumStreams];
+    __shared__ float s_inv_xa[kNumStreams];
+    __shared__ float s_dh[kMacroRank];
+    __shared__ float s_th[kMicroHid];
+    __shared__ float s_cs[kNumStreams * kNumStreams];
+    __shared__ float s_wsum[8];
+
+    if (tid < kNumStreams * kNumStreams) s_cs[tid] = cross_stream[tid];
+    if (tid < kNumStreams) {
+        float sd = 0.0f, ss = 0.0f, sx = 0.0f;
+        for (int tt = 0; tt < kMacroTiles; ++tt) {
+            const float* pt = part_m + static_cast<size_t>(tt) * kMacroPartStride;
+            sd += pt[tid];
+            ss += pt[3 + tid];
+            sx += pt[6 + tid];
+        }
+        s_inv_dr[tid] = rsqrtf(sd / static_cast<float>(kDim) + kRmsEps);
+        s_inv_sp[tid] = rsqrtf(ss / static_cast<float>(kDim) + kRmsEps);
+        s_inv_xa[tid] = rsqrtf(sx / static_cast<float>(kDim) + kRmsEps);
+    }
+    __syncthreads();
+    if (tid < kMacroRank) {
+        float acc = 0.0f;
+        for (int s = 0; s < kNumStreams; ++s) {
+            float ps = 0.0f;
+            for (int tt = 0; tt < kMacroTiles; ++tt) {
+                ps += part_m[static_cast<size_t>(tt) * kMacroPartStride + 9 + s * kMacroRank + tid];
+            }
+            acc += ps * s_inv_dr[s];
+        }
+        s_dh[tid] = d_silu(acc);
+    }
+    if (tid >= kMacroRank && tid < kMacroRank + kMicroHid) {
+        const int r = tid - kMacroRank;
+        float acc = tok0_b[r];
+        for (int s = 0; s < kNumStreams; ++s) {
+            float p_sp = 0.0f, p_xa = 0.0f;
+            for (int tt = 0; tt < kMacroTiles; ++tt) {
+                const float* pt = part_m + static_cast<size_t>(tt) * kMacroPartStride;
+                p_sp += pt[57 + s * kMicroHid + r];
+                p_xa += pt[105 + s * kMicroHid + r];
+            }
+            acc += p_sp * s_inv_sp[s] + p_xa * s_inv_xa[s];
+        }
+        s_th[r] = d_silu(acc);
+    }
+    __syncthreads();
+
+    float dr_v[kNumStreams];
+#pragma unroll
+    for (int s = 0; s < kNumStreams; ++s) {
+        const size_t idx = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+        dr_v[s] = unpack24(hi_cand[idx], lo_cand[idx]) - s_prev[idx];
+    }
+    const float fg = film_gamma[col];
+    const float fb = film_beta[col];
+    for (int s = 0; s < kNumStreams; ++s) {
+        const size_t fidx = static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+        const float sp = s_prev[row + fidx];
+        const float xe = x_entry[row + fidx];
+        float h = dr_v[s];
+#pragma unroll
+        for (int k = 0; k < kNumStreams; ++k) {
+            h += s_cs[s * kNumStreams + k] * dr_v[k];
+        }
+        float du = 0.0f;
+        for (int r = 0; r < kMacroRank; ++r) {
+            du += delta_up_w_t[static_cast<size_t>(r) * kFlatDim + fidx] * s_dh[r];
+        }
+        const float anc = (beta_anchor > 0.0f) ? (beta_anchor * (xe - sp)) : 0.0f;
+        const float zv = h * (1.0f + fg) + fb * (sp * s_inv_sp[s]) + du + anc;
+        float ta = tok2_b[fidx];
+        for (int r = 0; r < kMicroHid; ++r) {
+            ta += tok2_w_t[static_cast<size_t>(r) * kFlatDim + fidx] * s_th[r];
+        }
+        tmp_z[row + fidx] = zv;
+        tmp_gtok[row + fidx] = d_sigmoid(ta);
+        const float n_z  = macro_cta_sum_256(zv * zv, s_wsum);
+        const float n_sp = macro_cta_sum_256(sp * sp, s_wsum);
+        if (tid == 0) {
+            norm_t[s] = n_z;
+            norm_t[kNumStreams + s] = n_sp;
+        }
+    }
+}
+
+// Macro combine Stage 3 (grid: dim3(M, 12), block: 256): exact RLD clip + optional selective mask + FP24 write.
+static __global__ __launch_bounds__(256) void v4_macro_combine_s3_fp24_kernel(
+    const float* __restrict__ s_prev,
+    const float* __restrict__ tmp_z,
+    const float* __restrict__ tmp_gtok,
+    const float* __restrict__ tmp_norm,
+    const uint8_t* __restrict__ row_mask,
+    uint16_t* __restrict__ hi_out,
+    uint8_t* __restrict__ lo_out,
+    float step_scale,
+    int M)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (m >= M || t >= kMacroTiles) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = t * kMacroTileCols + tid;
+    const size_t row = static_cast<size_t>(m) * kFlatDim;
+    const bool keep_prev = (row_mask != nullptr && row_mask[m] == 0u);
+    const float* norm_m = tmp_norm + static_cast<size_t>(m) * kMacroTiles * kMacroNormStride;
+    __shared__ float s_rld[kNumStreams];
+    if (!keep_prev && tid < kNumStreams) {
+        float dsq = 0.0f, rsq = 0.0f;
+        for (int tt = 0; tt < kMacroTiles; ++tt) {
+            const float* nt = norm_m + static_cast<size_t>(tt) * kMacroNormStride;
+            dsq += nt[tid];
+            rsq += nt[kNumStreams + tid];
+        }
+        const float dn = fmaxf(sqrtf(dsq), kRmsEps);
+        const float rn = fmaxf(sqrtf(rsq), kRmsEps);
+        s_rld[tid] = fminf(1.0f, (kRldMax * rn) / dn);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < kNumStreams; ++s) {
+        const size_t idx = row + static_cast<size_t>(s) * kDim + static_cast<size_t>(col);
+        const float sp = s_prev[idx];
+        const float out = keep_prev ? sp : (sp + step_scale * tmp_gtok[idx] * (tmp_z[idx] * s_rld[s]));
+        uint16_t hi = 0;
+        uint8_t lo = 0;
+        pack24(out, hi, lo);
+        hi_out[idx] = hi;
+        lo_out[idx] = lo;
+    }
+}
+
+// Single-CTA deterministic Stage-1.5 halt gate for selective NEFON_V4_MACRO_TAU escalation.
+// Fail-open to escalate (mask=1) if p_halt is non-finite or weights absent.
+// Writes row_mask[0..M-1] and escalate_flag[0] (1 iff any row escalated) without atomics or globals.
+static __global__ __launch_bounds__(256) void v4_macro_halt_gate_kernel(
+    const float* __restrict__ w0,
+    const float* __restrict__ b0,
+    const float* __restrict__ w2,
+    const float* __restrict__ b2,
+    const float* __restrict__ h_d,
+    uint8_t* __restrict__ row_mask,
+    int32_t* __restrict__ escalate_flag,
+    float macro_tau,
+    int M)
+{
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float s_wsum[8];
+    int any_esc = 0;
+    for (int m = 0; m < M; ++m) {
+        const bool has_head = (w0 != nullptr && b0 != nullptr && w2 != nullptr && b2 != nullptr && h_d != nullptr);
+        float logit = has_head ? b2[0] : 0.0f;
+        if (has_head) {
+            const float* hm = h_d + static_cast<size_t>(m) * kDim;
+            for (int r = 0; r < kHaltHidden; ++r) {
+                const float* wr = w0 + static_cast<size_t>(r) * kDim;
+                float part = 0.0f;
+                for (int i = tid; i < kDim; i += 256) {
+                    part += wr[i] * hm[i];
+                }
+                const float dot = macro_cta_sum_256(part, s_wsum);
+                if (tid == 0) {
+                    const float x = b0[r] + dot;
+                    logit += w2[r] * d_silu(x);
+                }
+            }
+        }
+        if (tid == 0) {
+            const float p_halt = has_head ? d_sigmoid(logit) : NAN;
+            const bool halt_now = isfinite(p_halt) && halt_at(p_halt, macro_tau);
+            const uint8_t esc = halt_now ? 0u : 1u;
+            row_mask[m] = esc;
+            if (esc != 0u) any_esc = 1;
+        }
+        __syncthreads();
+    }
+    if (tid == 0 && escalate_flag != nullptr) {
+        *escalate_flag = any_esc;
+    }
+}
+
+} // namespace dev_detail
+
+inline void launch_v4_macro_snapshot_fp24_to_f32(
+    const uint16_t* hi_in,
+    const uint8_t* lo_in,
+    float* out_f32,
+    int M,
+    cudaStream_t stream)
+{
+    if (!hi_in || !lo_in || !out_f32 || M <= 0) return;
+    const dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(kMacroTiles), 1u);
+    dev_detail::v4_macro_snapshot_fp24_to_f32_kernel<<<grid, 256, 0, stream>>>(hi_in, lo_in, out_f32, M);
+}
+
+inline void launch_v4_macro_reentry_fp24(
+    const V4MacroBankDevice& bank,
+    int M,
+    int tmp_cap_rows,
+    const float* s_cur,
+    const float* x_entry,
+    uint16_t* hi_out,
+    uint8_t* lo_out,
+    void* tmp_buf,
+    cudaStream_t stream)
+{
+    if (!bank.loaded() || M <= 0 || !s_cur || !x_entry || !hi_out || !lo_out || !tmp_buf) return;
+    const V4MacroTmpLayout lay = compute_v4_macro_tmp_layout(std::max(M, tmp_cap_rows));
+    uint8_t* tb = static_cast<uint8_t*>(tmp_buf);
+    float* tmp_part = reinterpret_cast<float*>(tb + lay.off_part);
+    float* tmp_norm = reinterpret_cast<float*>(tb + lay.off_norm);
+    float* tmp_wr   = reinterpret_cast<float*>(tb + lay.off_va);
+    float* tmp_beta = reinterpret_cast<float*>(tb + lay.off_vb);
+    const dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(kMacroTiles), 1u);
+    dev_detail::v4_macro_reentry_s1_kernel<<<grid, 256, 0, stream>>>(
+        s_cur, bank.erase0_w, bank.reentry_down_w, tmp_part, M);
+    dev_detail::v4_macro_reentry_s2_kernel<<<grid, 256, 0, stream>>>(
+        s_cur, x_entry, tmp_part, bank.erase0_b, bank.reentry_down_b,
+        bank.reentry_up_w_t, bank.erase2_w_t, bank.erase2_b,
+        tmp_wr, tmp_beta, tmp_norm, bank.beta_anchor, bank.abs_g_tanh, M);
+    dev_detail::v4_macro_reentry_s3_fp24_kernel<<<grid, 256, 0, stream>>>(
+        s_cur, x_entry, tmp_wr, tmp_beta, tmp_norm, hi_out, lo_out,
+        bank.beta_anchor, bank.g_tanh, M);
+}
+
+inline void launch_v4_macro_combine_fp24(
+    const V4MacroBankDevice& bank,
+    int M,
+    int tmp_cap_rows,
+    const float* s_prev,
+    const uint16_t* hi_cand,
+    const uint8_t* lo_cand,
+    const float* x_entry,
+    uint16_t* hi_out,
+    uint8_t* lo_out,
+    void* tmp_buf,
+    const uint8_t* row_mask,
+    cudaStream_t stream)
+{
+    if (!bank.loaded() || M <= 0 || !s_prev || !hi_cand || !lo_cand || !x_entry || !hi_out || !lo_out || !tmp_buf) return;
+    const V4MacroTmpLayout lay = compute_v4_macro_tmp_layout(std::max(M, tmp_cap_rows));
+    uint8_t* tb = static_cast<uint8_t*>(tmp_buf);
+    float* tmp_part = reinterpret_cast<float*>(tb + lay.off_part);
+    float* tmp_norm = reinterpret_cast<float*>(tb + lay.off_norm);
+    float* tmp_z    = reinterpret_cast<float*>(tb + lay.off_va);
+    float* tmp_gtok = reinterpret_cast<float*>(tb + lay.off_vb);
+    const dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(kMacroTiles), 1u);
+    const float step_scale = bank.alpha_step * bank.eta * bank.g_tanh;
+    dev_detail::v4_macro_combine_s1_kernel<<<grid, 256, 0, stream>>>(
+        s_prev, hi_cand, lo_cand, x_entry, bank.delta_down_w, bank.tok0_w, tmp_part, M);
+    dev_detail::v4_macro_combine_s2_kernel<<<grid, 256, 0, stream>>>(
+        s_prev, hi_cand, lo_cand, x_entry, tmp_part, bank.cross_stream,
+        bank.film_gamma, bank.film_beta, bank.delta_up_w_t, bank.tok0_b,
+        bank.tok2_w_t, bank.tok2_b, tmp_z, tmp_gtok, tmp_norm, bank.beta_anchor, M);
+    dev_detail::v4_macro_combine_s3_fp24_kernel<<<grid, 256, 0, stream>>>(
+        s_prev, tmp_z, tmp_gtok, tmp_norm, row_mask, hi_out, lo_out, step_scale, M);
+}
+
+inline void launch_v4_macro_halt_gate(
+    const HaltHeadView& halt,
+    int M,
+    const float* h_d,
+    float macro_tau,
+    uint8_t* row_mask,
+    int32_t* escalate_flag,
+    cudaStream_t stream)
+{
+    if (M <= 0 || !row_mask || !escalate_flag) return;
+    dev_detail::v4_macro_halt_gate_kernel<<<1, 256, 0, stream>>>(
+        halt.w0, halt.b0, halt.w2, halt.b2, h_d, row_mask, escalate_flag, macro_tau, M);
 }
 
 #endif // __HIPCC__ || __CUDACC__

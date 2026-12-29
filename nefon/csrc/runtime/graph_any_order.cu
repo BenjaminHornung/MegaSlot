@@ -123,12 +123,20 @@ struct Capture {
     std::vector<PlanItem> items;    // one per entry of rec that is not a fence
     int unknown = 0;                // kernels whose buffers the parameter list does not tell. Nothing moves across them
     const void* unknown_fn = nullptr;
+    ExportedGraphPlan* export_out = nullptr; // opt-in Frontier-1 AQL bridge sink (nullptr = zero overhead)
+    KernargSnapshotFn snapshot_fn;
 };
 
 std::atomic<int> g_active{0};
 std::mutex g_mu;
 std::unordered_map<hipStream_t, std::unique_ptr<Capture>> g_caps;
-struct Known { Signature sig; TailRole role = TailRole::None; const LoraLayout* lora = nullptr; };
+struct Known {
+    Signature sig;
+    TailRole role = TailRole::None;
+    const LoraLayout* lora = nullptr;
+    std::string mangled;
+    std::string demangled;
+};
 std::unordered_map<const void*, Known> g_sigs;
 Stats g_stats;
 thread_local bool t_bypass = false;
@@ -183,9 +191,11 @@ const Known& known_kernel(const void* fn, hipStream_t s) {
     Known k;
     k.sig.opaque = true;
     if (const char* name = hipKernelNameRefByPtr(fn, s); name && name[0]) {
+        k.mangled = name;
         int st = 0;
         char* dem = abi::__cxa_demangle(name, nullptr, nullptr, &st);
         if (st == 0 && dem) {
+            k.demangled = dem;
             k.sig = parse_signature(dem);
             k.role = tail_role(dem, k.sig);
             k.lora = lora_layout(dem, k.sig);
@@ -320,6 +330,8 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
     // Residual updates that become the tail of the projection in front of them.
     uint32_t* counters = nullptr;
     std::vector<int> order_of;                        // final item -> index into work
+    std::vector<PlanItem> final_items;
+    LevelPlan raw_plan;
     if (tail_fusion() && hipGetSymbolAddress(reinterpret_cast<void**>(&counters), HIP_SYMBOL(g_tail_arrivals)) == hipSuccess && counters) {
         std::vector<TailInfo> winfo(work.size());
         for (size_t i = 0; i < work.size(); ++i)
@@ -336,12 +348,39 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
             }
         }
         fused = fusions.size();
-        plan = plan_levels(apply_tails(work, winfo, fusions, order_of), width);
+        final_items = apply_tails(work, winfo, fusions, order_of);
+        raw_plan = plan_levels(final_items, width);
+        plan = raw_plan;
         for (int& i : plan.order) i = at[static_cast<size_t>(order_of[static_cast<size_t>(i)])];
     } else {
-        plan = plan_levels(work, width);
+        final_items = std::move(work);
+        raw_plan = plan_levels(final_items, width);
+        plan = raw_plan;
         for (int& i : plan.order) i = at[static_cast<size_t>(i)];
     }
+
+    // Opt-in Frontier-1 AQL bridge export state (zero allocations when c.export_out == nullptr).
+    ExportedGraphPlan exported_tmp;
+    std::vector<int> final_to_exec;
+    std::vector<Region> moe_regions;
+    bool all_packed = true;
+    if (c.export_out != nullptr) {
+        exported_tmp.sorted = true;
+        exported_tmp.fused_tails = fused;
+        exported_tmp.fused_loras = loras_fused;
+        exported_tmp.level_barriers = raw_plan.levels;
+        exported_tmp.nodes.reserve(plan.order.size());
+        build_exported_dependency_edges(final_items, raw_plan, &exported_tmp.dep_edges);
+        final_to_exec.assign(final_items.size(), -1);
+        for (size_t k = 0; k < raw_plan.order.size(); ++k) {
+            const int fi = raw_plan.order[k];
+            if (fi >= 0 && static_cast<size_t>(fi) < final_to_exec.size()) {
+                final_to_exec[static_cast<size_t>(fi)] = static_cast<int>(k);
+            }
+        }
+        moe_regions = RegionTable::arena().affinity_regions(QueueAffinity::RoutedMoE);
+    }
+
     if (hipStreamBeginCapture(c.stream, hipStreamCaptureModeRelaxed) != hipSuccess) { (void)hipGetLastError(); return nullptr; }
     bool ok = true, open = false; // open: the last kernel had no barrier
     int banks = 0;                // kernels since the last barrier that may use a counter bank
@@ -356,6 +395,7 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
     };
     for (size_t k = 0; ok && k < plan.order.size(); ++k) {
         const size_t i = static_cast<size_t>(plan.order[k]);
+        const size_t fi = static_cast<size_t>(raw_plan.order[k]);
         const Item& it = list[i];
         const Recorded& r = *it.r;
         if (r.kind == Recorded::Kernel) {
@@ -365,17 +405,74 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
                 return (open ? hipExtLaunchKernel(fn, grid, block, args, lds, c.stream, nullptr, nullptr, hipExtAnyOrderLaunch)
                              : __real_hipLaunchKernel(fn, grid, block, args, lds, c.stream)) == hipSuccess;
             };
+            const auto export_kernel = [&](const void* fn, const dim3& grid, const dim3& block,
+                                           void* const* live_args, size_t lds, int bank_used, bool is_s1) {
+                if (c.export_out == nullptr) return;
+                const Known& kn = known_kernel(fn, c.stream);
+                const PlanItem& pi = final_items[fi];
+                ExportedGraphNode node;
+                node.kind = ExportedGraphNode::Kind::Kernel;
+                node.host_fn = fn;
+                node.mangled_name = kn.mangled;
+                node.demangled_name = kn.demangled;
+                node.grid_x = grid.x; node.grid_y = grid.y; node.grid_z = grid.z;
+                node.block_x = block.x; node.block_y = block.y; node.block_z = block.z;
+                node.dynamic_lds_bytes = static_cast<uint32_t>(lds);
+                node.original_index = static_cast<uint32_t>(i);
+                node.level_order_index = static_cast<uint32_t>(k);
+                node.level_barrier = plan.barrier[k];
+                node.known_accesses = pi.known;
+                node.uses_globals = kn.sig.uses_globals;
+                node.is_lora_stage1 = is_s1;
+                node.has_fused_tail = (change[i].tail != nullptr);
+                node.bank_arg_index = is_s1 ? -1 : kn.sig.bank_arg;
+                node.assigned_bank = bank_used;
+                node.soft_partner_exec_idx = (pi.soft >= 0 && static_cast<size_t>(pi.soft) < final_to_exec.size())
+                                                 ? final_to_exec[static_cast<size_t>(pi.soft)]
+                                                 : -1;
+                node.soft_lora_exec_idx = (pi.soft_lora >= 0 && static_cast<size_t>(pi.soft_lora) < final_to_exec.size())
+                                              ? final_to_exec[static_cast<size_t>(pi.soft_lora)]
+                                              : -1;
+                node.accesses = pi.acc;
+                node.queue_hint = pi.known ? classify_queue_affinity(kn.demangled, pi.acc, moe_regions) : QueueAffinity::Main;
+                if (!pi.known) exported_tmp.has_unknown_kernels = true;
+                if (c.snapshot_fn) {
+                    node.kernarg_packed = c.snapshot_fn(node, live_args);
+                    if (!node.kernarg_packed) all_packed = false;
+                } else {
+                    all_packed = false;
+                }
+                exported_tmp.nodes.push_back(std::move(node));
+            };
             if (stage1[i]) {
                 LoraTail lora = *change[i].lora;
                 WideResTail next = change[i].tail ? *change[i].tail : WideResTail{};
                 void* args[] = {&lora, &next};
-                ok = launch(stage1_kernel(lora), dim3(static_cast<unsigned>(lora.groups)), dim3(256), args, 0);
+                const void* s1_fn = stage1_kernel(lora);
+                const dim3 s1_grid(static_cast<unsigned>(lora.groups));
+                const dim3 s1_block(256);
+                export_kernel(s1_fn, s1_grid, s1_block, args, 0, 0, true);
+                ok = launch(s1_fn, s1_grid, s1_block, args, 0);
             } else {
-                void** args = ba.with(signature_of(r.fn, c.stream), it.p.kernelParams, banks > 0 ? bank_for(banks) : r.arg, change[i]);
+                const int chosen_bank = banks > 0 ? bank_for(banks) : r.arg;
+                void** args = ba.with(signature_of(r.fn, c.stream), it.p.kernelParams, chosen_bank, change[i]);
+                export_kernel(r.fn, r.grid, r.block, args, r.bytes, chosen_bank, false);
                 ok = launch(r.fn, r.grid, r.block, args, r.bytes);
                 ++banks;
             }
         } else {
+            if (c.export_out != nullptr) {
+                ExportedGraphNode node;
+                node.kind = (r.kind == Recorded::Copy) ? ExportedGraphNode::Kind::Memcpy : ExportedGraphNode::Kind::Memset;
+                node.original_index = static_cast<uint32_t>(i);
+                node.level_order_index = static_cast<uint32_t>(k);
+                node.level_barrier = 1;
+                node.known_accesses = false;
+                node.accesses = final_items[fi].acc;
+                exported_tmp.has_non_kernel_commands = true;
+                all_packed = false;
+                exported_tmp.nodes.push_back(std::move(node));
+            }
             fence();
             ok = ok && (r.kind == Recorded::Copy
                             ? __real_hipMemcpyAsync(r.dst, r.src, r.bytes, static_cast<hipMemcpyKind>(r.arg), c.stream)
@@ -390,20 +487,39 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
         (void)hipGraphDestroy(out);
         return nullptr;
     }
+    if (c.export_out != nullptr) {
+        exported_tmp.valid = true;
+        exported_tmp.all_kernargs_packed = all_packed && !exported_tmp.has_non_kernel_commands && !exported_tmp.nodes.empty();
+        *c.export_out = std::move(exported_tmp);
+    }
     return out;
 }
 
 } // namespace
 
-Scope::Scope(void* stream) {
-    if (!enabled() || !stream) return;
+Scope::Scope(void* stream) : Scope(stream, nullptr, {}) {}
+Scope::Scope(void* stream, ExportedGraphPlan* export_out, KernargSnapshotFn snapshot_fn) {
+    if (export_out != nullptr) *export_out = ExportedGraphPlan{};
+    if (!enabled() || !stream) {
+        if (export_out != nullptr) {
+            export_out->fallback_reason = "NEFON_GRAPH_ANY_ORDER/NEFON_GRAPH_LEVEL_ORDER disabled or null stream";
+        }
+        return;
+    }
     hipStream_t s = static_cast<hipStream_t>(stream);
     std::lock_guard<std::mutex> lk(g_mu);
     auto c = std::make_unique<Capture>();
     c->stream = s;
     c->group = Group(max_group());
     c->sortable = level_order();
-    if (!g_caps.emplace(s, std::move(c)).second) return; // nested scope: the outer one stays in charge
+    c->export_out = export_out;
+    c->snapshot_fn = std::move(snapshot_fn);
+    if (!g_caps.emplace(s, std::move(c)).second) {
+        if (export_out != nullptr) {
+            export_out->fallback_reason = "nested any_order::Scope active on stream";
+        }
+        return; // nested scope: the outer one stays in charge
+    }
     stream_ = stream;
     g_active.fetch_add(1, std::memory_order_release);
 }
@@ -418,6 +534,15 @@ Stats stats() noexcept {
 }
 bool level_order_enabled() noexcept { return level_order(); }
 bool lora_tail_enabled() noexcept { return lora_tail(); }
+
+void preload_synthesized_kernels() noexcept {
+    // hipFuncGetAttributes makes HIP load this TU's code object into the HSA executable table; the attribute values
+    // are discarded. Every stage-1 variant <0..6> is touched so the call stays complete if the fatbin is ever split.
+    hipFuncAttributes attr{};
+    [&]<int... V>(std::integer_sequence<int, V...>) {
+        (..., static_cast<void>(hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(&nefon_lora_stage1_kernel<V>))));
+    }(std::make_integer_sequence<int, 7>{});
+}
 
 } // namespace hf::any_order
 
@@ -495,7 +620,13 @@ hipError_t __wrap_hipStreamEndCapture(hipStream_t s, hipGraph_t* g) {
         ++g_stats.reordered_graphs;
         g_stats.fused_tails += fused;
         g_stats.fused_loras += loras;
-    } else ++g_stats.kept_graphs;
+    } else {
+        ++g_stats.kept_graphs;
+        if (c.export_out != nullptr && !c.export_out->valid && c.export_out->fallback_reason.empty()) {
+            c.export_out->fallback_reason = c.sortable ? "sorted_copy failed; original hipGraph kept"
+                                                       : "graph contains non-sortable command (event/hostFunc)";
+        }
+    }
     if (g_stats.reordered_graphs + g_stats.kept_graphs <= 24) {
         std::fprintf(stderr, "[nemochonk] NEFON_GRAPH_LEVEL_ORDER: %zu commands, %s, %d barriers, %zu residual updates and %zu LoRA targets fused\n",
                      c.items.size(), sorted ? "sorted into levels" : "launch order kept", sorted ? plan.levels : -1, fused, loras);
@@ -515,6 +646,12 @@ hipError_t __wrap_hipStreamEndCapture(hipStream_t s, hipGraph_t* g) {
 
 namespace hf::any_order {
 Scope::Scope(void*) {}
+Scope::Scope(void*, ExportedGraphPlan* export_out, KernargSnapshotFn) {
+    if (export_out != nullptr) {
+        *export_out = ExportedGraphPlan{};
+        export_out->fallback_reason = "CPU-only build without HIP any_order wrappers";
+    }
+}
 Scope::~Scope() = default;
 Stats stats() noexcept { return {}; }
 bool level_order_enabled() noexcept { return false; }

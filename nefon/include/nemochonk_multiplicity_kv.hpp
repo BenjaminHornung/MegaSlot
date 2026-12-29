@@ -1063,6 +1063,402 @@ private:
     ShadowStats                 stats_{};
 };
 
+// ---------------------------------------------------------------------------
+// Wave-77 Step-1 Additions: Slot Meta, L2 Distance, Exact Merge & Shadow Tracker
+// ---------------------------------------------------------------------------
+
+struct MultiplicityShadowConfig {
+    uint32_t match_len_min    = kDefaultMinMatchLen;
+    float    dist_thresh      = kDefaultDistThresh;
+    uint8_t  max_mult         = kMaxMultiplicityCap;
+    bool     shadow_only      = true;
+    size_t   max_dist_samples = 65536u;
+};
+
+struct MultiplicityKvSlotMeta {
+    uint8_t mult = 1u;
+
+    constexpr float log_mult() const noexcept {
+        return log_multiplicity(mult);
+    }
+
+    constexpr bool can_merge(uint8_t max_mult = kMaxMultiplicityCap) const noexcept {
+        return mult > 0u && mult < max_mult;
+    }
+
+    constexpr bool increment_saturating(uint8_t max_mult = kMaxMultiplicityCap) noexcept {
+        if (!can_merge(max_mult)) return false;
+        mult = static_cast<uint8_t>(mult + 1u);
+        return true;
+    }
+};
+
+// Euclidean L2 distance sqrt(||k_t - k_s||_2^2 + ||v_t - v_s||_2^2).
+// Returns +inf on null pointers, zero dimensions, or non-finite values.
+inline float kv_l2_dist(
+    const float* k_t,
+    const float* v_t,
+    const float* k_s,
+    const float* v_s,
+    size_t       d_k,
+    size_t       d_v) noexcept
+{
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    if (!k_t || !v_t || !k_s || !v_s || d_k == 0u || d_v == 0u) return kInf;
+
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < d_k; ++i) {
+        const double a = static_cast<double>(k_t[i]);
+        const double b = static_cast<double>(k_s[i]);
+        if (!std::isfinite(a) || !std::isfinite(b)) return kInf;
+        const double diff = a - b;
+        sum_sq += diff * diff;
+    }
+    for (size_t i = 0; i < d_v; ++i) {
+        const double a = static_cast<double>(v_t[i]);
+        const double b = static_cast<double>(v_s[i]);
+        if (!std::isfinite(a) || !std::isfinite(b)) return kInf;
+        const double diff = a - b;
+        sum_sq += diff * diff;
+    }
+    if (!std::isfinite(sum_sq) || sum_sq < 0.0) return kInf;
+    const float out = static_cast<float>(std::sqrt(sum_sq));
+    return std::isfinite(out) ? out : kInf;
+}
+
+// Exact running-mean merge into slot (k_s, v_s, meta):
+//   k_s <- (m * k_s + k_t) / (m + 1),  v_s <- (m * v_s + v_t) / (m + 1),  m <- m + 1.
+// Stops cleanly (returns false, zero mutation) when meta.mult == 0, meta.mult >= max_mult,
+// or any input pointer/dimension/value is invalid.
+inline bool merge_kv_running_mean(
+    float*                  k_s,
+    float*                  v_s,
+    const float*            k_t,
+    const float*            v_t,
+    size_t                  d_k,
+    size_t                  d_v,
+    MultiplicityKvSlotMeta& meta,
+    uint8_t                 max_mult = kMaxMultiplicityCap) noexcept
+{
+    if (!k_s || !v_s || !k_t || !v_t || d_k == 0u || d_v == 0u) return false;
+    if (!meta.can_merge(max_mult)) return false;
+    if (!detail::all_finite(k_s, d_k) || !detail::all_finite(k_t, d_k) ||
+        !detail::all_finite(v_s, d_v) || !detail::all_finite(v_t, d_v)) {
+        return false;
+    }
+    const double dm  = static_cast<double>(meta.mult);
+    const double inv = 1.0 / (dm + 1.0);
+    for (size_t i = 0; i < d_k; ++i) {
+        k_s[i] = static_cast<float>((dm * static_cast<double>(k_s[i]) + static_cast<double>(k_t[i])) * inv);
+    }
+    for (size_t i = 0; i < d_v; ++i) {
+        v_s[i] = static_cast<float>((dm * static_cast<double>(v_s[i]) + static_cast<double>(v_t[i])) * inv);
+    }
+    meta.mult = static_cast<uint8_t>(meta.mult + 1u);
+    return true;
+}
+
+// Relative L2 error ||cand - ref||_2 / max(||ref||_2, 1e-12).
+inline double relative_l2_error(const float* ref, const float* cand, size_t n) noexcept {
+    if (!ref || !cand || n == 0u) return std::numeric_limits<double>::infinity();
+    double diff_sq = 0.0;
+    double ref_sq  = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double r = static_cast<double>(ref[i]);
+        const double c = static_cast<double>(cand[i]);
+        if (!std::isfinite(r) || !std::isfinite(c)) return std::numeric_limits<double>::infinity();
+        const double d = c - r;
+        diff_sq += d * d;
+        ref_sq  += r * r;
+    }
+    const double denom = std::max(std::sqrt(ref_sq), 1e-12);
+    return std::sqrt(diff_sq) / denom;
+}
+
+struct ShadowTrackerSnapshot {
+    uint64_t total_tokens          = 0u;
+    uint64_t sam_hits              = 0u;
+    uint64_t mergeable_hits        = 0u;
+    uint64_t saturated_hits        = 0u;
+    uint64_t invalid_hits          = 0u;
+    uint64_t attn_err_samples      = 0u;
+    double   mergeable_fraction    = 0.0;
+    double   kv_compression_ratio  = 1.0;
+    double   mean_dist             = 0.0;
+    double   p95_dist              = 0.0;
+    double   mean_attn_rel_err     = 0.0;
+    double   max_attn_rel_err      = 0.0;
+};
+
+// Lightweight host-side shadow tracker for Opus #19 Invention 5B.
+// Consumes (match_len, candidate_slot, k_t, v_t, k_s, v_s) on SAM/suffix hits without mutating
+// KV when config.shadow_only == true. Records exact mergeable fraction, estimated KV compression
+// ratio, mean/p95 distance, and optional simulated attention error vs unmerged exact softmax.
+class MultiplicityKvShadowTracker {
+public:
+    explicit MultiplicityKvShadowTracker(MultiplicityShadowConfig cfg = MultiplicityShadowConfig{})
+        : cfg_(cfg)
+    {
+        if (cfg_.max_dist_samples == 0u) cfg_.max_dist_samples = 1u;
+    }
+
+    const MultiplicityShadowConfig& config() const noexcept { return cfg_; }
+
+    void reset() {
+        total_tokens_      = 0u;
+        sam_hits_          = 0u;
+        mergeable_hits_    = 0u;
+        saturated_hits_    = 0u;
+        invalid_hits_      = 0u;
+        dist_sum_          = 0.0;
+        dist_count_        = 0u;
+        dist_seen_         = 0u;
+        attn_err_sum_      = 0.0;
+        attn_err_max_      = 0.0;
+        attn_err_samples_  = 0u;
+        dist_samples_.clear();
+        slot_meta_.clear();
+    }
+
+    MultiplicityKvSlotMeta slot_meta(size_t slot) const noexcept {
+        return (slot < slot_meta_.size()) ? slot_meta_[slot] : MultiplicityKvSlotMeta{};
+    }
+
+    // Const-safe shadow observation: never mutates k_s or v_s.
+    // Returns true iff the token is eligible for merge (match_len >= match_len_min,
+    // dist < dist_thresh, and tracked slot multiplicity < max_mult).
+    bool observe(
+        int32_t      match_len,
+        size_t       candidate_slot,
+        const float* k_t,
+        const float* v_t,
+        const float* k_s,
+        const float* v_s,
+        size_t       d_k,
+        size_t       d_v,
+        const float* q_opt          = nullptr,
+        const float* ctx_k_opt      = nullptr,
+        const float* ctx_v_opt      = nullptr,
+        size_t       ctx_len        = 0u,
+        float        attn_scale     = 0.0f)
+    {
+        ++total_tokens_;
+        if (match_len < 0 || static_cast<uint32_t>(match_len) < cfg_.match_len_min) {
+            return false;
+        }
+        ++sam_hits_;
+        ensure_slot(candidate_slot);
+        MultiplicityKvSlotMeta& meta = slot_meta_[candidate_slot];
+        if (!meta.can_merge(cfg_.max_mult)) {
+            ++saturated_hits_;
+            return false;
+        }
+        const float dist = kv_l2_dist(k_t, v_t, k_s, v_s, d_k, d_v);
+        if (!std::isfinite(dist) || !std::isfinite(cfg_.dist_thresh) || cfg_.dist_thresh <= 0.0f) {
+            ++invalid_hits_;
+            return false;
+        }
+        record_dist(dist);
+        if (!(dist < cfg_.dist_thresh)) {
+            return false;
+        }
+
+        if (q_opt && ctx_k_opt && ctx_v_opt && ctx_len > 0u && candidate_slot < ctx_len && d_k == d_v) {
+            const double err = simulate_merge_attn_err(
+                q_opt, ctx_k_opt, ctx_v_opt, ctx_len, d_k, candidate_slot, meta, k_t, v_t, k_s, v_s, attn_scale);
+            if (std::isfinite(err)) {
+                attn_err_sum_ += err;
+                if (err > attn_err_max_) attn_err_max_ = err;
+                ++attn_err_samples_;
+            }
+        }
+
+        ++mergeable_hits_;
+        if (!cfg_.shadow_only) {
+            meta.increment_saturating(cfg_.max_mult);
+        }
+        return true;
+    }
+
+    // Active/shadow helper with mutable slot pointers: mutates k_s/v_s ONLY when !config().shadow_only.
+    bool observe_or_merge(
+        int32_t      match_len,
+        size_t       candidate_slot,
+        const float* k_t,
+        const float* v_t,
+        float*       k_s,
+        float*       v_s,
+        size_t       d_k,
+        size_t       d_v,
+        const float* q_opt      = nullptr,
+        const float* ctx_k_opt  = nullptr,
+        const float* ctx_v_opt  = nullptr,
+        size_t       ctx_len    = 0u,
+        float        attn_scale = 0.0f)
+    {
+        if (cfg_.shadow_only) {
+            return observe(match_len, candidate_slot, k_t, v_t, k_s, v_s, d_k, d_v,
+                           q_opt, ctx_k_opt, ctx_v_opt, ctx_len, attn_scale);
+        }
+        ++total_tokens_;
+        if (match_len < 0 || static_cast<uint32_t>(match_len) < cfg_.match_len_min) {
+            return false;
+        }
+        ++sam_hits_;
+        ensure_slot(candidate_slot);
+        MultiplicityKvSlotMeta& meta = slot_meta_[candidate_slot];
+        if (!meta.can_merge(cfg_.max_mult)) {
+            ++saturated_hits_;
+            return false;
+        }
+        const float dist = kv_l2_dist(k_t, v_t, k_s, v_s, d_k, d_v);
+        if (!std::isfinite(dist) || !std::isfinite(cfg_.dist_thresh) || cfg_.dist_thresh <= 0.0f) {
+            ++invalid_hits_;
+            return false;
+        }
+        record_dist(dist);
+        if (!(dist < cfg_.dist_thresh)) {
+            return false;
+        }
+        if (q_opt && ctx_k_opt && ctx_v_opt && ctx_len > 0u && candidate_slot < ctx_len && d_k == d_v) {
+            const double err = simulate_merge_attn_err(
+                q_opt, ctx_k_opt, ctx_v_opt, ctx_len, d_k, candidate_slot, meta, k_t, v_t, k_s, v_s, attn_scale);
+            if (std::isfinite(err)) {
+                attn_err_sum_ += err;
+                if (err > attn_err_max_) attn_err_max_ = err;
+                ++attn_err_samples_;
+            }
+        }
+        if (!merge_kv_running_mean(k_s, v_s, k_t, v_t, d_k, d_v, meta, cfg_.max_mult)) {
+            ++invalid_hits_;
+            return false;
+        }
+        ++mergeable_hits_;
+        return true;
+    }
+
+    ShadowTrackerSnapshot snapshot() const {
+        ShadowTrackerSnapshot s;
+        s.total_tokens     = total_tokens_;
+        s.sam_hits         = sam_hits_;
+        s.mergeable_hits   = mergeable_hits_;
+        s.saturated_hits   = saturated_hits_;
+        s.invalid_hits     = invalid_hits_;
+        s.attn_err_samples = attn_err_samples_;
+        if (total_tokens_ > 0u) {
+            s.mergeable_fraction = static_cast<double>(mergeable_hits_) / static_cast<double>(total_tokens_);
+            const uint64_t retained = (mergeable_hits_ < total_tokens_) ? (total_tokens_ - mergeable_hits_) : 1u;
+            s.kv_compression_ratio  = static_cast<double>(total_tokens_) / static_cast<double>(retained);
+        }
+        if (dist_count_ > 0u) {
+            s.mean_dist = dist_sum_ / static_cast<double>(dist_count_);
+        }
+        if (!dist_samples_.empty()) {
+            std::vector<float> sorted = dist_samples_;
+            std::sort(sorted.begin(), sorted.end());
+            const double pos = 0.95 * static_cast<double>(sorted.size() - 1u);
+            const size_t lo  = static_cast<size_t>(std::floor(pos));
+            const size_t hi  = std::min(lo + 1u, sorted.size() - 1u);
+            const double f   = pos - static_cast<double>(lo);
+            s.p95_dist = static_cast<double>(sorted[lo]) * (1.0 - f) + static_cast<double>(sorted[hi]) * f;
+        }
+        if (attn_err_samples_ > 0u) {
+            s.mean_attn_rel_err = attn_err_sum_ / static_cast<double>(attn_err_samples_);
+            s.max_attn_rel_err  = attn_err_max_;
+        }
+        return s;
+    }
+
+private:
+    void ensure_slot(size_t slot) {
+        if (slot >= slot_meta_.size()) {
+            slot_meta_.resize(slot + 1u, MultiplicityKvSlotMeta{});
+        }
+    }
+
+    void record_dist(float dist) {
+        dist_sum_ += static_cast<double>(dist);
+        ++dist_count_;
+        ++dist_seen_;
+        if (dist_samples_.size() < cfg_.max_dist_samples) {
+            dist_samples_.push_back(dist);
+        } else {
+            // Deterministic stride replacement (splitmix64) keeps memory strictly bounded.
+            const uint64_t r = detail::splitmix64(dist_seen_) % dist_seen_;
+            if (r < cfg_.max_dist_samples) {
+                dist_samples_[static_cast<size_t>(r)] = dist;
+            }
+        }
+    }
+
+    double simulate_merge_attn_err(
+        const float*                  q,
+        const float*                  ctx_k,
+        const float*                  ctx_v,
+        size_t                        ctx_len,
+        size_t                        dim,
+        size_t                        cand_slot,
+        const MultiplicityKvSlotMeta& meta,
+        const float*                  k_t,
+        const float*                  v_t,
+        const float*                  k_s,
+        const float*                  v_s,
+        float                         attn_scale) const
+    {
+        const float scale = (attn_scale > 0.0f) ? attn_scale : (1.0f / std::sqrt(static_cast<float>(dim)));
+
+        // Unmerged exact softmax: existing context (with slot multiplicities) + appended (k_t, v_t, m=1).
+        std::vector<float> k_unmerged(ctx_k, ctx_k + ctx_len * dim);
+        std::vector<float> v_unmerged(ctx_v, ctx_v + ctx_len * dim);
+        k_unmerged.insert(k_unmerged.end(), k_t, k_t + dim);
+        v_unmerged.insert(v_unmerged.end(), v_t, v_t + dim);
+        std::vector<uint8_t> m_unmerged(ctx_len + 1u, uint8_t{1});
+        for (size_t i = 0; i < std::min(ctx_len, slot_meta_.size()); ++i) {
+            m_unmerged[i] = slot_meta_[i].mult;
+        }
+        m_unmerged[cand_slot] = meta.mult;
+        m_unmerged[ctx_len]   = uint8_t{1};
+
+        // Merged softmax: candidate slot replaced with running mean and m + 1.
+        std::vector<float> k_merged(ctx_k, ctx_k + ctx_len * dim);
+        std::vector<float> v_merged(ctx_v, ctx_v + ctx_len * dim);
+        std::vector<uint8_t> m_merged(m_unmerged.begin(), m_unmerged.begin() + static_cast<std::ptrdiff_t>(ctx_len));
+        const double dm  = static_cast<double>(meta.mult);
+        const double inv = 1.0 / (dm + 1.0);
+        for (size_t i = 0; i < dim; ++i) {
+            k_merged[cand_slot * dim + i] = static_cast<float>(
+                (dm * static_cast<double>(k_s[i]) + static_cast<double>(k_t[i])) * inv);
+            v_merged[cand_slot * dim + i] = static_cast<float>(
+                (dm * static_cast<double>(v_s[i]) + static_cast<double>(v_t[i])) * inv);
+        }
+        m_merged[cand_slot] = static_cast<uint8_t>(meta.mult + 1u);
+
+        std::vector<float> out_ref(dim, 0.0f), out_mrg(dim, 0.0f);
+        if (!attention_with_multiplicity(q, k_unmerged.data(), v_unmerged.data(), m_unmerged.data(),
+                                         ctx_len + 1u, dim, scale, out_ref.data(), true) ||
+            !attention_with_multiplicity(q, k_merged.data(), v_merged.data(), m_merged.data(),
+                                         ctx_len, dim, scale, out_mrg.data(), true)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return relative_l2_error(out_ref.data(), out_mrg.data(), dim);
+    }
+
+    MultiplicityShadowConfig            cfg_;
+    uint64_t                            total_tokens_     = 0u;
+    uint64_t                            sam_hits_         = 0u;
+    uint64_t                            mergeable_hits_   = 0u;
+    uint64_t                            saturated_hits_   = 0u;
+    uint64_t                            invalid_hits_     = 0u;
+    double                              dist_sum_         = 0.0;
+    uint64_t                            dist_count_       = 0u;
+    uint64_t                            dist_seen_        = 0u;
+    double                              attn_err_sum_     = 0.0;
+    double                              attn_err_max_     = 0.0;
+    uint64_t                            attn_err_samples_ = 0u;
+    std::vector<float>                  dist_samples_;
+    std::vector<MultiplicityKvSlotMeta> slot_meta_;
+};
+
 }  // namespace mult_kv
 }  // namespace nemochonk
 }  // namespace hf

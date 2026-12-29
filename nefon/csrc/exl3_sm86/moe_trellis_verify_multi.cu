@@ -1990,6 +1990,16 @@ void launch_exl3_multi_linear_f32(
             if (const char* s = hf::env::get("NEFON_EXL3_MULTI_KG2"); s && s[0] != '\0') return std::atoi(s);
             return 0;
         }();
+        // W79B Rank #2: Decouple BIASFREE_4B from NEFON_EXL3_MULTI_KG2 so BIASFREE_4B can be
+        // A/B tested independently at legacy k_grid=4 (576 CTAs):
+        //   unset (-1) = follow legacy NEFON_EXL3_MULTI_KG2 coupling (off when KG2=0)
+        //   0          = force off (safe rollback, also lets KG2=1/2 isolate k_grid alone)
+        //   1          = enable BIASFREE_4B for GDP 4-out (cum_blk128==144, all_n_128, 4-bit, M=2..4)
+        //   2          = enable BIASFREE_4B for any all_n_128 multi-output bundle (cum_blk128<256)
+        static const int env_multi_bf4b = []() {
+            if (const char* s = hf::env::get("NEFON_EXL3_MULTI_BF4B"); s && s[0] != '\0') return std::atoi(s);
+            return -1;
+        }();
         bool all_n_128 = true;
         for (int i = 0; i < spec.count; ++i) {
             if ((args.out_n[i] & 127) != 0) { all_n_128 = false; break; }
@@ -2052,11 +2062,17 @@ void launch_exl3_multi_linear_f32(
                  (env_gdp_prerot == 1 &&
                   (cum_blk128 >= spec.count * 16 || (M >= 2 && cum_blk128 >= spec.count * 8))));
 
+            const bool bf4b_eligible =
+                fused_reduce && all_n_128 &&
+                ((env_multi_bf4b >= 2) ||
+                 (env_multi_bf4b == 1 && cum_blk128 == 144) ||
+                 (env_multi_bf4b < 0 && gdp_kg_eligible));
             const size_t smem_x_bf =
                 static_cast<size_t>((M == 3) ? 4 : M) * static_cast<size_t>(slice_K) * sizeof(half);
             const bool use_biasfree_4b =
-                gdp_kg_eligible && !launch_prerot && base_bits == 4 &&
+                bf4b_eligible && !launch_prerot && base_bits == 4 &&
                 use_hip_dot2 && (M >= 2 && M <= 4) &&
+                (k_blocks % k_grid) == 0 &&
                 smem_x_bf <= eff_smem_cap;
             const size_t smem_x_launch = use_biasfree_4b ? smem_x_bf : smem_x;
             const size_t xsum_tail_floats = use_biasfree_4b

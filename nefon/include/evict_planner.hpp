@@ -257,6 +257,47 @@ struct CostBasedDraftPlanner {
         8.68f, 10.49f, 12.70f, 12.68f, 15.64f, 17.75f, 18.10f, 19.00f
     };
 
+    // Wave-78 T2 (Neon #4 Bug E1): context-regime bucketed cost tables. Hardware verify costs
+    // differ by >4x between a dense short chat, a hot-VRAM-tier sparse chat and a post-spill long
+    // context, so the learned T_m1 / C_verify / tree tables are snapshotted per regime. Switching
+    // regimes never cross-pollutes them (a 335K chat must not inherit a short chat's 11 ms T_m1).
+    // Boundaries follow NEFON_8M_HOT_VRAM_TIER_TOKENS (163,840) and the dense-window size (2048).
+    static constexpr int     NUM_CTX_REGIMES         = 3;
+    static constexpr int64_t kRegimeDenseMaxTokens    = 2048;    // regime 0: <= 2048 (dense)
+    static constexpr int64_t kRegimeHotTierMaxTokens  = 163840;  // regime 1: 2049..163840 (hot VRAM tier)
+    // regime 2: > 163840 (spilled long context: native-8M pinned pools, M=1 cliff)
+
+    struct RegimeCosts {
+        float    t_m1_ms                           = kWave63VerifyMs[0];
+        uint32_t m1_obs                            = 0;
+        uint8_t  m1_outlier_streak                 = 0;
+        float    verify_cost_ms[MAX_K + 1]         = {};
+        uint32_t verify_obs[MAX_K + 1]             = {};
+        uint8_t  verify_outlier_streak[MAX_K + 1]  = {};
+        uint32_t cold_capture_seen_mask            = 0u;
+        float    tree_row_ms                       = 1.02f;
+        float    tree_width_ms[MAX_K + 1]          = {};
+        uint32_t tree_width_obs[MAX_K + 1]         = {};
+        uint8_t  tree_width_outlier_streak[MAX_K + 1] = {};
+
+        RegimeCosts() noexcept { reset_defaults(); }
+        void reset_defaults() noexcept {
+            t_m1_ms            = kWave63VerifyMs[0];
+            m1_obs             = 0;
+            m1_outlier_streak  = 0;
+            cold_capture_seen_mask = 0u;
+            tree_row_ms        = 1.02f;
+            for (int k = 0; k <= MAX_K; ++k) {
+                verify_cost_ms[k]           = default_verify_cost(k);
+                verify_obs[k]               = 0;
+                verify_outlier_streak[k]    = 0;
+                tree_width_ms[k]            = 0.0f;
+                tree_width_obs[k]           = 0;
+                tree_width_outlier_streak[k] = 0;
+            }
+        }
+    };
+
     struct DynamicKResult {
         int   k                = 0;     // Optimal draft length K in [0..k_max] (M = K + 1)
         int   verify_rows      = 1;     // M = K + 1
@@ -306,6 +347,10 @@ struct CostBasedDraftPlanner {
     bool     capture_guard_enabled          = true;
     uint32_t cold_capture_seen_mask         = 0u;
 
+    // Per-regime snapshots of the cost tables above (the live members are always the active regime's).
+    RegimeCosts regime_saved_[NUM_CTX_REGIMES];
+    int         ctx_regime_ = 0;
+    int64_t     hot_tier_max_tokens_ = kRegimeHotTierMaxTokens;
     // Tree timing is isolated from linear-chain verification.
     float tree_row_ms = 1.02f;
     float tree_width_ms[MAX_K + 1] = {};
@@ -453,19 +498,9 @@ struct CostBasedDraftPlanner {
         for (int i = 0; i < NUM_SOURCES; ++i) {
             init_source_priors(static_cast<DraftSource>(i));
         }
-        t_m1_ms = kWave63VerifyMs[0];
-        m1_obs = 0;
-        m1_outlier_streak = 0;
-        tree_row_ms = 1.02f;
-        for (int k = 0; k <= MAX_K; ++k) {
-            verify_cost_ms[k] = default_verify_cost(k);
-            verify_obs[k] = 0;
-            verify_outlier_streak[k] = 0;
-            tree_width_ms[k] = 0.0f;
-            tree_width_obs[k] = 0;
-            tree_width_outlier_streak[k] = 0;
-        }
-        cold_capture_seen_mask = 0u;
+        for (int r = 0; r < NUM_CTX_REGIMES; ++r) regime_saved_[r].reset_defaults();
+        ctx_regime_ = 0;
+        load_regime_costs_(regime_saved_[0]);
         std::fill_n(tree_accept_bias, MAX_K, 0.0f);
         tree_accept_calibrated = false;
         elapsed_decode_ms = 0.0f;
@@ -499,6 +534,69 @@ struct CostBasedDraftPlanner {
         cold_capture_seen_mask = 0u;
     }
 
+
+    // Regime bucket for a prompt length (static default + instance dynamic hot-tier boundary).
+    static int context_regime_for_tokens(int64_t prompt_tokens) noexcept {
+        if (prompt_tokens <= kRegimeDenseMaxTokens) return 0;
+        if (prompt_tokens <= kRegimeHotTierMaxTokens) return 1;
+        return 2;
+    }
+
+    int context_regime_for_tokens_live(int64_t prompt_tokens) const noexcept {
+        if (prompt_tokens <= kRegimeDenseMaxTokens) return 0;
+        if (hot_tier_max_tokens_ > kRegimeDenseMaxTokens &&
+            prompt_tokens <= hot_tier_max_tokens_) return 1;
+        return 2;
+    }
+
+    void set_hot_tier_max_tokens(int64_t hot_tier_tokens) noexcept {
+        hot_tier_max_tokens_ = (hot_tier_tokens > 0) ? hot_tier_tokens : 0;
+    }
+
+    int context_regime() const noexcept { return ctx_regime_; }
+
+    // Call once per request (after reset_session()) and cheaply per round so mid-turn spills
+    // never pollute regime 1. Same-regime calls are a 1-branch no-op that preserves learned state.
+    void set_context_regime(int prompt_tokens) noexcept {
+        const int target = context_regime_for_tokens_live(prompt_tokens);
+        if (target == ctx_regime_) return;
+        save_regime_costs_(regime_saved_[ctx_regime_]);
+        load_regime_costs_(regime_saved_[target]);
+        ctx_regime_ = target;
+        cold_capture_seen_mask = 0u;  // cold-capture protection is per request
+    }
+
+    void save_regime_costs_(RegimeCosts& s) const noexcept {
+        s.t_m1_ms = t_m1_ms;
+        s.m1_obs  = m1_obs;
+        s.m1_outlier_streak = m1_outlier_streak;
+        s.cold_capture_seen_mask = cold_capture_seen_mask;
+        s.tree_row_ms = tree_row_ms;
+        for (int k = 0; k <= MAX_K; ++k) {
+            s.verify_cost_ms[k]           = verify_cost_ms[k];
+            s.verify_obs[k]               = verify_obs[k];
+            s.verify_outlier_streak[k]    = verify_outlier_streak[k];
+            s.tree_width_ms[k]            = tree_width_ms[k];
+            s.tree_width_obs[k]           = tree_width_obs[k];
+            s.tree_width_outlier_streak[k] = tree_width_outlier_streak[k];
+        }
+    }
+
+    void load_regime_costs_(const RegimeCosts& s) noexcept {
+        t_m1_ms = s.t_m1_ms;
+        m1_obs  = s.m1_obs;
+        m1_outlier_streak = s.m1_outlier_streak;
+        cold_capture_seen_mask = s.cold_capture_seen_mask;
+        tree_row_ms = s.tree_row_ms;
+        for (int k = 0; k <= MAX_K; ++k) {
+            verify_cost_ms[k]           = s.verify_cost_ms[k];
+            verify_obs[k]               = s.verify_obs[k];
+            verify_outlier_streak[k]    = s.verify_outlier_streak[k];
+            tree_width_ms[k]            = s.tree_width_ms[k];
+            tree_width_obs[k]           = s.tree_width_obs[k];
+            tree_width_outlier_streak[k] = s.tree_width_outlier_streak[k];
+        }
+    }
     float baseline_utility() const noexcept {
         const float t = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : kWave63VerifyMs[0];
         return 1.0f / t;
@@ -516,6 +614,7 @@ struct CostBasedDraftPlanner {
         elapsed_decode_ms += verify_ms;
         if (should_skip_cold_capture(k, verify_ms)) return;
         update_cost_ema(verify_cost_ms[k], verify_obs[k], verify_outlier_streak[k], verify_ms);
+        rescale_m1_after_verify_shift(k);
     }
 
     // Seed/replace the verify latency curve (e.g. startup micro-profiler or post-Wave-64 curve).
@@ -1010,6 +1109,27 @@ struct CostBasedDraftPlanner {
         verify_cost_ms[0] = t_m1_ms;
     }
 
+
+    // Wave-78 T2 (Neon #4 Bug E1): a sustained regime shift of the learned verify curve (e.g.
+    // C_verify[3] 14 -> 53 ms after the 163,840-token hot-tier spill) must lift T_m1 with it.
+    // Otherwise the k=0 floor (1 / T_m1) keeps a stale short-context T_m1 and falsely beats
+    // u(Mtp, k), dropping a spilled long-context chat into the ~50 ms M=1 cliff (Bug V1) for
+    // 20-30 rounds. Trigger only when C_verify[k] exceeds 1.5x the Wave-63 shape relative to
+    // T_m1 (so a healthy, genuinely measured M=1 is never overridden); then T_m1 >= 0.85 *
+    // C_verify[k] (post-spill M=1 is never > 15% cheaper than M = k + 1). Self-correcting: the
+    // next real M=1 sample blends T_m1 back toward the measured value.
+    static constexpr float M1_RESCALE_TRIGGER = 1.5f;
+    static constexpr float M1_RESCALE_RATIO   = 0.85f;
+    void rescale_m1_after_verify_shift(int k) noexcept {
+        if (k < 1 || k > MAX_K) return;
+        const float t = t_m1_ms;
+        if (!(std::isfinite(t) && t > 0.05f)) return;
+        const float v = verify_cost_ms[k];
+        const float shape = default_verify_cost(k) / default_verify_cost(0);
+        if (!(std::isfinite(v) && v > M1_RESCALE_TRIGGER * shape * t)) return;
+        t_m1_ms = std::max(t, M1_RESCALE_RATIO * v);
+        verify_cost_ms[0] = t_m1_ms;
+    }
     void record_draft_only(DraftSource s, int drafted_k, float draft_ms, bool is_probe = false) noexcept {
         const int si = static_cast<int>(s);
         if (si <= 0 || si >= NUM_SOURCES) return;
@@ -1109,6 +1229,7 @@ struct CostBasedDraftPlanner {
             elapsed_decode_ms += verify_ms;
             if (!should_skip_cold_capture(dk, verify_ms)) {
                 update_cost_ema(verify_cost_ms[dk], verify_obs[dk], verify_outlier_streak[dk], verify_ms);
+                rescale_m1_after_verify_shift(dk);
             }
         }
         if (is_probe) {

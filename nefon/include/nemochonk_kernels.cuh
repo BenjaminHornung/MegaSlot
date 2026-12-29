@@ -1194,7 +1194,8 @@ void launch_dsa_idx_score_topk_stream_dpos(
     int M = 1,
     bool idx_int4 = false,
     const int32_t* d_early_stop = nullptr,
-    bool uniform_prefix_len = false);
+    bool uniform_prefix_len = false,
+    int idx_is_vram = -1);
 
 // Wave-6: DSA 0-Plateau Dynamic Positive-Support Top-K Truncation (NEFON_DSA_DYNAMIC_POS_TOPK=1).
 // Graph-safe, zero-sync per-row post-pass that rescores only the already-selected
@@ -1792,6 +1793,218 @@ void launch_dsa_idx_score_sid_skip_i4(
     const int32_t* d_early_stop = nullptr,
     const int32_t* d_row_lens = nullptr,
     bool clear_skipped_to_neg_inf = true);
+
+// ============================================================================
+// Wave-78 Track 1: Multi-CTA Parallel Merge, Coalesced uint4 NT Decode Indexer
+// (Dual-Zone Split + Active-Block-List), 0-FN GpuSid64 + AnchorDelta-Sub15,
+// and 256-Thread 2-Rows/Warp NT Exact-Union KV Gather (100% Pure-Kernel, AQL-Safe)
+// ============================================================================
+
+inline constexpr int      kSid64BlockSize       = 64;
+inline constexpr int      kSid64HeadDim         = 128;
+inline constexpr int      kSid64Heads           = 4;
+inline constexpr int      kSid64MaxVerifyM      = 8;
+inline constexpr int      kSid64NumAnchors      = 2;
+inline constexpr int      kSid64SeedTopBlocks   = 12;
+inline constexpr int      kSid64SeedRecentKeys  = 256;
+inline constexpr int      kSid64SeedSinks       = 128;
+inline constexpr int      kSid64SeedTotalCap    = 2048 + kSid64SeedRecentKeys + kSid64SeedTopBlocks * kSid64BlockSize; // 3072
+inline constexpr int      kStreamMergeParSplits = 16;
+
+inline constexpr uint16_t kSid64CountMask       = 0x007Fu; // [6:0] valid token count in [0..64]
+inline constexpr uint16_t kSid64FlagVaultedInf  = 0x8000u; // fail-closed: always keep block
+inline constexpr uint16_t kSid64FlagMutable     = 0x4000u; // fail-closed: partial/tail block
+inline constexpr uint16_t kSid64FlagSinkPin     = 0x2000u; // always keep block 0 (sinks)
+
+// 8 B metadata paired with SoA int8_t centroid[128] (136 B/blk total).
+struct alignas(8) Sid64Meta8 {
+    uint16_t c_scale_f16;   // INT8 centroid scale: c_hat[d] = float(c_i8[d]) * c_scale
+    uint16_t radius_f16;    // FP16 ceil(max_j ||k_j - c_hat||_2 * (1 + 1.6e-5) + 1e-7)
+    uint16_t max_norm_f16;  // FP16 ceil(max_j ||k_j||_2 * (1 + 1.6e-5) + 1e-7)
+    uint16_t flags_count;   // [6:0]=valid_count, [15]=VAULTED_INF, [14]=MUTABLE, [13]=SINK
+};
+static_assert(sizeof(Sid64Meta8) == 8 && alignof(Sid64Meta8) == 8, "Sid64Meta8 must be 8 B");
+
+struct alignas(64) Sid64AnchorQ {
+    float   q[kSid64Heads][kSid64HeadDim]; // 2048 B
+    float   w[kSid64Heads];                //   16 B
+    float   q_norm[kSid64Heads];           //   16 B
+    int32_t valid_blocks;                  //    4 B: [0, valid_blocks) have certified anc_bmax[b]
+    int32_t valid_flag;                    //    4 B: 1 = anchor populated, 0 = empty
+    int32_t pad[6];                        //   24 B -> 2112 B
+};
+static_assert(sizeof(Sid64AnchorQ) == 2112 && alignof(Sid64AnchorQ) == 64, "Sid64AnchorQ must be 2112 B");
+
+struct alignas(64) Sid64LayerCtrl {
+    int32_t built_blocks;      // full 64-tok blocks built in centroids_i8 / meta8
+    int32_t active_count;      // Stage-1 output: surviving block count
+    int32_t overflow_flag;     // 1 => fail-closed full scan in Stage-2
+    int32_t anc_write_slot;    // next anchor slot to update on refresh (0 or 1)
+    int32_t refresh_this_step; // 1 => record certified UB / exact block max into anc_bmax[anc_write_slot]
+    int32_t seed_blocks_cnt;   // reserved diagnostic counter
+    int32_t pad[10];
+};
+static_assert(sizeof(Sid64LayerCtrl) == 64, "Sid64LayerCtrl must be 64 B");
+
+// Multi-CTA 2-stage parallel merge over P partition Top-K lists (bit-exact vs legacy 1-CTA merge,
+// with warp-ballot zero-score skip, 8-warp parallel prefix scan, and zero i/per_p division).
+// If d_merge_tmp_k/j == nullptr, runs fast 1-CTA merge fallback (still warp-ballot + parallel scan).
+// Optional d_prev_topk_out (length topk) writes row M-1's Top-K in-kernel (0 cudaMemcpyAsync!).
+void launch_dsa_idx_stream_decode_merge_par(
+    const uint32_t* all_k,
+    const int32_t*  all_j,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    uint32_t* d_merge_tmp_k,   // optional: [M * S * topk] (or nullptr for 1-CTA fast path)
+    int32_t*  d_merge_tmp_j,   // optional: [M * S * topk]
+    int host_past_len,
+    int M, int topk, int P,
+    cudaStream_t stream,
+    const int32_t* d_past_len = nullptr,
+    const int32_t* d_early_stop = nullptr,
+    bool uniform_prefix_len = false,
+    int merge_splits = kStreamMergeParSplits,
+    const int32_t* d_num_active = nullptr,
+    const int32_t* d_overflow_flag = nullptr,
+    int active_block_size = kSid64BlockSize,
+    int32_t* d_prev_topk_out = nullptr,
+    Sid64LayerCtrl* d_sid64_ctrl = nullptr,
+    int max_blocks = 0);
+
+// Coalesced uint4 NT WHT-128 INT4 decode indexer (72 B/row, 64-row = 4,608 B = 9 x 32 x uint4).
+// Supports:
+//   (a) Dual-Zone Split-Pointer mode:
+//       - Simple split: hot_prefix_end > 0, hot_ring_cap == 0 => [0, hot_prefix_end) from idx_k_hot
+//       - Sink + circular ring: hot_ring_cap > 0 => [0, hot_sink_len) + recent ring from idx_k_hot
+//   (b) Active-Block-List mode: d_active_blocks != nullptr && d_num_active != nullptr
+//       (fails closed to full scan if d_overflow_flag != nullptr && *d_overflow_flag != 0).
+//   (c) Optional d_warm_tau[M] lower-bound pre-seed (strictly <= true tau_2048).
+//   (d) Optional exact anchor block-max tightening into d_anc_bmax_all[slot * max_blocks + b]
+//       when d_sid64_ctrl->refresh_this_step != 0.
+void launch_dsa_idx_stream_decode_i4_fast(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cold,
+    float* d_scores_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int host_past_len,
+    const int32_t* d_past_len,
+    int max_seq_cap,
+    int M, int topk,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr,
+    bool uniform_prefix_len = false,
+    const uint8_t* idx_k_hot = nullptr,
+    int hot_prefix_end = 0,
+    int hot_sink_len = 0,
+    int hot_ring_cap = 0,
+    const int32_t* d_active_blocks = nullptr,
+    const int32_t* d_num_active = nullptr,
+    const int32_t* d_overflow_flag = nullptr,
+    int active_block_size = kSid64BlockSize,
+    const float* d_warm_tau = nullptr,
+    int32_t* d_prev_topk_out = nullptr,
+    uint16_t* d_anc_bmax_all = nullptr,
+    Sid64LayerCtrl* d_sid64_ctrl = nullptr,
+    int max_blocks = 0);
+
+// GpuSid64 pure-kernel builder (100% AQL-safe: 0 cudaMemsetAsync / 0 cudaMemcpyAsync).
+//   - If d_past_len != nullptr: incremental 1-CTA decode mode (handles rollback clamping of
+//     built_blocks & anc_q[a].valid_blocks, builds newly completed 64-tok blocks, and resets
+//     d_ctrl->active_count = 0, d_ctrl->overflow_flag = 0 in-kernel!).
+//   - If d_past_len == nullptr: bulk build [first_block, first_block + num_blocks) (prefill/spill).
+void launch_dsa_sid64_build_range(
+    const uint8_t* idx_k_cold,
+    int8_t* d_centroids_i8,
+    Sid64Meta8* d_meta8,
+    Sid64LayerCtrl* d_ctrl,
+    int first_block,
+    int num_blocks,
+    int total_tokens,
+    cudaStream_t stream,
+    const int32_t* d_past_len = nullptr,
+    int M = 1,
+    Sid64AnchorQ* d_anc_q = nullptr,
+    const uint8_t* idx_k_hot = nullptr,
+    int hot_prefix_end = 0,
+    int hot_sink_len = 0,
+    int hot_ring_cap = 0,
+    const uint8_t* d_block_vaulted_flags = nullptr,
+    const int32_t* d_early_stop = nullptr);
+
+// GpuSid64 Stage-1a: All-8-Layer Pigeonhole Warm-Start tau_seed[0..M-1] (pure kernel, 0 sync).
+// Scores <= 3,072 deduplicated valid causal keys (prev_topk + recent 256 + sinks 128 + strided)
+// and emits exact downward-guarded tau_seed[m] <= true tau_2048[m] (or -FLT_MAX fail-closed).
+void launch_dsa_sid64_seed_tau(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cold,
+    const int32_t* d_prev_topk,
+    float* d_warm_tau,
+    int host_past_len,
+    const int32_t* d_past_len,
+    int M, int topk,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr,
+    const uint8_t* idx_k_hot = nullptr,
+    int hot_prefix_end = 0,
+    int hot_sink_len = 0,
+    int hot_ring_cap = 0,
+    Sid64LayerCtrl* d_ctrl = nullptr);
+
+// GpuSid64 Stage-1b: 0-FN SubsetNorm15 + AnchorDelta-Sub15 block pruner (pure kernel, 0 sync).
+// Evaluates min(U_abs, U_delta_0, U_delta_1) per 64-tok block, keeps all mutable/tail/sink/vaulted
+// blocks unconditionally, writes certified UB into anc_bmax[slot] when refresh_this_step != 0,
+// and appends surviving block IDs into d_active_blocks (setting d_ctrl->overflow_flag on overflow).
+void launch_dsa_sid64_prune_blocks(
+    const float* iq,
+    const float* iw_scaled,
+    const int8_t* d_centroids_i8,
+    const Sid64Meta8* d_meta8,
+    const float* d_warm_tau,
+    Sid64AnchorQ* d_anc_q,
+    uint16_t* d_anc_bmax_all,
+    Sid64LayerCtrl* d_ctrl,
+    int32_t* d_active_blocks,
+    int max_active_blocks,
+    int max_blocks,
+    int host_past_len,
+    const int32_t* d_past_len,
+    int M, int topk,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr,
+    bool reset_ctrl = false);
+
+// End-of-prefill helper: seeds anchor slot 0 (exact FP16-ceil block maxima) + prev_topk[0..topk-1].
+void launch_dsa_sid64_seed_anchor_from_prefill(
+    const float* d_iq_last,
+    const float* d_iw_last,
+    const uint8_t* idx_k_src,
+    const int32_t* d_topk_last,
+    int32_t* d_prev_topk_out,
+    Sid64AnchorQ* d_anc_q,
+    uint16_t* d_anc_bmax_slot0,
+    Sid64LayerCtrl* d_ctrl,
+    int total_tokens,
+    int topk,
+    int max_blocks,
+    cudaStream_t stream,
+    const uint8_t* d_idx_k_hot = nullptr,
+    int hot_tokens = 0,
+    int hot_sink_len = 0,
+    int hot_ring_cap = 0);
+
+// 256-thread (8 warps, 2 rows/warp = 32/32 active lanes, 2-way ILP) NT gather for 256 B K4V2 rows.
+void launch_dsa_eu_gather_rows_k4v2_256_nt(
+    const uint8_t* kv_cache_host_dev,
+    const int32_t* d_unique_pos,
+    const int32_t* d_union_count,
+    uint8_t* d_compact_kv,
+    int max_union_slots,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 // ============================================================================
 // 4b. Portable GPU Sampler & Lossless Speculative Verification (CUDA + HIP)

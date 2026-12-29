@@ -41,6 +41,13 @@ inline constexpr int kWordsPerLane = kWords / kLanes; // 8
 
 inline constexpr int tiles(int max_rows) noexcept { return max_rows <= kTileRows ? 1 : (max_rows + kTileRows - 1) / kTileRows; }
 
+// Active-tile early-out (tile 0 always runs to write *d_union_count and invalid-entry -1 remaps).
+BMU_FN bool tile_is_active(int tile, int eff_past, int M) noexcept {
+    if (tile <= 0) return true;
+    const int64_t end_tok = static_cast<int64_t>(eff_past) + static_cast<int64_t>(M);
+    return end_tok > (static_cast<int64_t>(tile) << kTileBits);
+}
+
 struct Lds {                                          // 32 + 16 + 4 KiB + 12 B = 53,260 B of the 64 KiB limit
     uint32_t bits[kWords];
     uint16_t rank[kWords];                            // set bits below this word, inside the tile (N <= 45,056)
@@ -116,7 +123,9 @@ BMU_FN void phase_mark(Lds& s, const Args& a, int tile, int n_tiles, int t) {
             valid += v[k] >= 0 ? 1u : 0u;
             below += ((v[k] >= 0) & (pt < tile)) ? 1u : 0u;
             mine += in;
-            lds_or(&s.bits[(v[k] & (kTileRows - 1)) >> 5], in << (v[k] & 31));
+            if (in) {
+                lds_or(&s.bits[(v[k] & (kTileRows - 1)) >> 5], 1u << (v[k] & 31));
+            }
         }
     }
     lds_add(&s.below, below);

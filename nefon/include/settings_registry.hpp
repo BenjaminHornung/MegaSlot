@@ -173,6 +173,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-7E: opt-in DIG-MTP rolling ring window for MTP DSA indexer K cache "
                        "(0 = disabled / full max_seq; valid positive [256, 65536]; "
                        "W=2048 saves 71.86 MiB VRAM at 1M INT4)"),
+        detail::mk_int("NEFON_MTP_DIG_SINK", "256", 0, 4096,
+                       "Wave-78 Track 3A (DIG-MTP v2): number of leading sink rows preserved outside the DIG-MTP ring (default 256 when DIG-MTP active)"),
         // ---- DFlash-2 / DSpark drafters ----
         detail::mk_bool("NEFON_DF2_FUSED_KV", "1",
                         "Fused Q8 K/V projection in the DFlash-2 tap ingest"),
@@ -1032,8 +1034,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-31/49A: per-segment HIP graph capture/replay for contiguous GDP+MoE blocks between DSA layers on 8M pageable (default 1; 0=rollback)"),
         detail::mk_int("NEFON_8M_CPU_SPIN_US", "200", 0, 2000,
                        "Wave-49A: spin-wait window in microseconds for persistent 8M CPU MQA/gather worker pool before CV sleep (default 200, clamp [0, 2000])"),
-        detail::mk_int("NEFON_8M_HOT_VRAM_TIER_TOKENS", "0", 0, 524288,
-                       "Wave-49A: opt-in 2-tier Hot-VRAM idx_k + mapped-pinned KV tier row cap on 8M pageable boots before lazy spill (default 0=off, try 262144)"),
+        detail::mk_int("NEFON_8M_HOT_VRAM_TIER_TOKENS", "0", 0, 2097152,
+                       "Wave-49A/78: opt-in 2-tier Hot-VRAM idx_k + mapped-pinned KV tier row cap on 8M pageable boots before lazy spill (default 0=off, up to 2097152)"),
         detail::mk_bool("NEFON_8M_GPU_SLAB_KO", "1",
                         "W50 GSK: GPU slab Key-Outer prefill scan for unpinned DDR5 idx layers past bounce rows using idle 16 MiB/layer pinned slices (0 B extra VRAM; default 1 when pageable 8M active, 0=AVX-512 fallback)"),
         detail::mk_bool("NEFON_LM_HEAD_654_FUSED_ARGMAX", "0",
@@ -1385,8 +1387,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-67A: primary spelling of NEFON_V4_ADAPTER_FUSE (V4 adapter launch fusion; default 1)"),
         detail::mk_bool("NEFON_8M_GSK_SID_PRUNE", "0",
                         "Wave-67A: opt-in 8M GSK SID active-block pruning (default 0)"),
-        detail::mk_int("NEFON_AQL_REPLAY", "0", 0, 2,
-                       "Wave-67A: opt-in AMDKFD HSA AQL replay mode (0=hipGraphLaunch, 1=Tier1System, 2=Tier2Coalesced)"),
+        detail::mk_int("NEFON_AQL_REPLAY", "0", 0, 3,
+                       "Wave-67A/77: opt-in AMDKFD HSA AQL replay mode (0=hipGraphLaunch, 1=Tier1System, 2=Tier2Coalesced, 3=Tier3DualQueueForkJoin)"),
         detail::mk_int("NEFON_V4_DC_GAMMA_ALLOW_UNSAFE", "0", 0, 1,
                        "Wave-67A: Opus #19 kill-guard override allowing non-zero NEFON_V4_DC_GAMMA (default 0)"),
         // ---- Wave-70B registered runtime flags ----
@@ -1459,6 +1461,33 @@ inline const std::vector<Spec>& registry() {
                         "Wave-76B Track 2: guard CostBasedDraftPlanner latency EMA against one-time cold HIP graph-capture spikes (default 1)"),
         detail::mk_bool("NEFON_LORA_BORN_RULE", "0",
                         "Wave-76B Track 2 (Modell Top-5 #2): opt-in Born-Rule L2 amplitude gating (sqrt-normalized weights) for multi-slot Runtime LoRA (default 0)"),
+        // ---- Wave-77 registered runtime flags ----
+        detail::mk_bool("NEFON_V4_MACRO_RTR_RO", "0",
+                        "Wave-77 Track 1 (Frontier 4C): opt-in V4 3x2 rtr_ro macro pass (macro_k_micro=1, dsa_read_only, DeltaLog-Ghost all 32 GDP layers; default 0)"),
+        detail::mk_float("NEFON_V4_MACRO_TAU", "0.0", 0.0, 1.0,
+                         "Wave-77 Track 1: Stage-1.5 halt threshold for selective V4 3x2 r=2 macro escalation (0.0 = unconditional when NEFON_V4_MACRO_RTR_RO=1)"),
+        detail::mk_float("NEFON_MTP_RWF_W", "0.0", 0.0, 0.25,
+                         "Wave-77 Track 1 (Modell Top-5 #1): opt-in Residual-Weight Fusion blending already-computed MTP-4b logits into trunk logits (default 0.0)"),
+        detail::mk_float("NEFON_WIENER_ALPHA", "1.0", 0.5, 1.0,
+                         "Wave-77 Track 1 (Modell Top-5 #1): opt-in Wiener logit shrinkage factor prior to sampling/min-p (default 1.0 = off)"),
+        // ---- Wave-77B registered runtime flags ----
+        detail::mk_bool("NEFON_AQL_MTP_DRAFT", "1",
+                        "Wave-77B Track 1: run MTP draft graphs on 1-Queue Tier2Coalesced HSA AQL replay whenever NEFON_AQL_REPLAY > 0 (default 1)"),
+        detail::mk_bool("NEFON_MULT_KV_SHADOW", "0",
+                        "Wave-77B Track 2 (Opus #19 5B): opt-in zero-mutation Multiplicity KV shadow-log telemetry for repeated >=16-tok spans (default 0)"),
+        // ---- Wave-78 & Wave-79B registered runtime flags ----
+        detail::mk_float("NEFON_V4_MAX_AUTO_TAU", "0.0", 0.0, 1.0,
+                         "Wave-78 Track 2: default PreBlock2Gate tau for effort=max/persistent (default 0.0 unlocks 40 V4 fusions)"),
+        detail::mk_bool("NEFON_DSA_DUAL_ZONE_IDX", "1",
+                        "Wave-78 Track 3B: split post-spill decode indexer across Hot-VRAM [0..H) + PCIe [H..seq) instead of abandoning Hot-VRAM (default 1)"),
+        detail::mk_bool("NEFON_DSA_SID64_DECODE", "0",
+                        "Wave-78 Track 3B: opt-in 0-FN GpuSid64 + AnchorDelta-Sub15 GPU block pruner inside idle 72 MiB VRAM slab for post-spill decode (default 0)"),
+        detail::mk_int("NEFON_EXL3_MULTI_BF4B", "-1", -1, 2,
+                       "Wave-79B: 45-70 VGPR BIASFREE_4B multi-splitk mode decoupled from NEFON_EXL3_MULTI_KG2 (-1=legacy, 0=off, 1=GDP 4-out @ k_grid=4, 2=all_n_128)"),
+        detail::mk_bool("NEFON_KV_HUGEPAGE_PIN", "0",
+                        "Wave-79: opt-in 2-MiB MAP_PRIVATE+MADV_HUGEPAGE + hipHostRegister(Mapped|CoarseGrained=0xA) MTYPE_NC 8M KV/IdxK pools (512x fewer GPU PTEs; default 0)"),
+        detail::mk_bool("NEFON_DH16_DOT2", "1",
+                        "Wave-79B: FP16 h_lds (6 KiB) + v_dot2_f32_f16 DH16 EXL3 draft head stage-1 (0=legacy FP32 fallback; default 1)"),
     };
     return reg;
 }

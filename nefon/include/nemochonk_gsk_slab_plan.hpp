@@ -729,6 +729,152 @@ struct GskSidPruneResult {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Wave-77B: 0-FN active-slab range compaction for the 72 MiB single-shot VRAM idx slab.
+//
+// Wave-75 stages up to 1,048,576 i4 idx rows (72 MiB @ 72 B/row) into VRAM in one shot and lets
+// the GPU brute-force scan them (SID_PRUNE=0: idx=31.5 s @ 513K, 53.0 s @ 670K). Above 512K the
+// GskSidSlabPruner already returns an exact 0-FN slab mask for the super-batch (e.g. only slabs
+// 10..55 of 256 active at 1M). This helper turns that mask into the minimal set of contiguous
+// DMA ranges covering exactly the active rows, packs them into shots of <= max_vram_slab_rows
+// rows (split slab-aligned once the active set exceeds one shot) and emits the exact
+// compact_row -> orig_row remap. Rows of pruned slabs are never staged: the pruner's 0-FN proof is
+// inherited unchanged, so the GPU scans only the compact active subset with a 100% 0-FN guarantee.
+//
+// Pure arithmetic, header-only, deterministic; no engine dependency.
+// ---------------------------------------------------------------------------
+
+inline constexpr uint32_t kVramIdxSlabRows72MiB = 1048576u;   // 72 MiB / kIdxRowBytesI4
+
+struct CompactSlabShot {
+    uint32_t compact_begin = 0;   // global compact row of the shot's first row
+    uint32_t compact_end   = 0;   // exclusive
+    uint32_t rows          = 0;   // compact_end - compact_begin (<= max_vram_slab_rows)
+};
+
+struct CompactSlabRange {
+    uint32_t shot_idx   = 0;      // VRAM slab shot this chunk is packed into
+    uint32_t slab_begin = 0;      // first source slab of the chunk (always slab-aligned)
+    uint32_t src_row    = 0;      // = slab_begin * slab_rows
+    uint32_t row_count  = 0;      // rows staged from [src_row, src_row + row_count); whole slabs except the tail
+    uint32_t dst_row    = 0;      // offset inside the shot; global compact row = shot_table[shot_idx].compact_begin + dst_row
+};
+
+struct CompactActiveSlabPlan {
+    bool        ok            = false;
+    const char* error         = nullptr;   // null when ok; on failure every vector is empty
+    uint32_t    total_rows    = 0;         // super-batch rows after tail clamping
+    uint32_t    slab_rows     = 0;
+    uint32_t    n_slabs       = 0;
+    uint32_t    slabs_active  = 0;         // active slabs holding >= 1 real row
+    uint32_t    active_rows   = 0;         // rows staged == compact_to_orig_row.size()
+    uint32_t    max_shot_rows = 0;
+    uint32_t    shots         = 0;         // = shot_table.size() = ceil(active_rows / max_shot_rows)
+    std::vector<CompactSlabShot>  shot_table;          // [shots]; every shot but the last is exactly full
+    std::vector<CompactSlabRange> ranges;              // ascending src_row, tiling [0, active_rows) compactly
+    std::vector<uint32_t>         compact_to_orig_row; // [active_rows]: strict bijection onto the active rows
+    std::vector<uint32_t>         active_slab_ids;     // sorted ascending
+
+    double row_compaction_ratio() const noexcept {     // total_rows / active_rows (>= 1)
+        return active_rows ? static_cast<double>(total_rows) / static_cast<double>(active_rows) : 0.0;
+    }
+    double row_skip_ratio() const noexcept {
+        return total_rows ? 1.0 - static_cast<double>(active_rows) / static_cast<double>(total_rows) : 0.0;
+    }
+};
+
+// `active_mask[s] != 0` marks slab s (rows [s * slab_rows, min(total_rows, (s + 1) * slab_rows)))
+// as 0-FN required. `total_rows` = 0 means "all n_slabs slabs are full". Active slabs that lie
+// entirely beyond total_rows (mask longer than the real super-batch) stage nothing and are dropped.
+// Fails closed (ok = false, empty vectors) on null mask / zero geometry / mask too short for
+// total_rows / slab_rows > max_vram_slab_rows (a single slab must fit one shot).
+inline CompactActiveSlabPlan build_compact_slab_ranges(
+    const uint8_t* active_mask, uint32_t n_slabs, uint32_t slab_rows,
+    uint32_t total_rows, uint32_t max_vram_slab_rows)
+{
+    CompactActiveSlabPlan p;
+    auto fail = [&](const char* why) {
+        p.ok = false;
+        p.error = why;
+        p.shot_table.clear();
+        p.ranges.clear();
+        p.compact_to_orig_row.clear();
+        p.active_slab_ids.clear();
+        return p;
+    };
+    if (slab_rows == 0 || max_vram_slab_rows == 0) return fail("zero slab geometry");
+    if (n_slabs > kMaxRows / slab_rows) return fail("slab grid overflows the row index space");
+    const uint64_t grid_rows = static_cast<uint64_t>(n_slabs) * slab_rows;
+    if (total_rows > grid_rows) return fail("total_rows exceeds n_slabs * slab_rows (mask too short)");
+    if (slab_rows > max_vram_slab_rows) return fail("slab_rows exceeds max_vram_slab_rows (one slab must fit one shot)");
+    if (n_slabs > 0 && active_mask == nullptr) return fail("null active_mask");
+    if (total_rows == 0) total_rows = static_cast<uint32_t>(grid_rows);
+    p.total_rows    = total_rows;
+    p.slab_rows     = slab_rows;
+    p.n_slabs       = n_slabs;
+    p.max_shot_rows = max_vram_slab_rows;
+
+    // Pass 1: active slabs that hold real rows (tail-clamped) -> ascending active_slab_ids.
+    uint64_t active_rows = 0;
+    for (uint32_t s = 0; s < n_slabs; ++s) {
+        if (active_mask[s] == 0) continue;
+        const uint64_t r0 = static_cast<uint64_t>(s) * slab_rows;
+        if (r0 >= total_rows) continue;
+        active_rows += std::min<uint64_t>(total_rows, r0 + slab_rows) - r0;
+        p.active_slab_ids.push_back(s);
+    }
+    p.slabs_active = static_cast<uint32_t>(p.active_slab_ids.size());
+    p.active_rows  = static_cast<uint32_t>(active_rows);   // <= total_rows <= kMaxRows by construction
+    if (active_rows == 0) {
+        p.ok = true;
+        return p;
+    }
+
+    // Pass 2: maximal runs of consecutive active slabs (the minimal DMA ranges before chunking).
+    std::vector<std::pair<uint32_t, uint32_t>> runs;   // [slab_begin, slab_end)
+    for (uint32_t i = 0; i < p.active_slab_ids.size();) {
+        uint32_t j = i;
+        while (j + 1 < p.active_slab_ids.size() &&
+               p.active_slab_ids[j + 1] == p.active_slab_ids[j] + 1) {
+            ++j;
+        }
+        runs.emplace_back(p.active_slab_ids[i], p.active_slab_ids[j] + 1);
+        i = j + 1;
+    }
+
+    // Pass 3: pack whole slabs into shots of slabs_per_shot slabs; a run that crosses a shot
+    // boundary is split there (slab-aligned), so every shot but the last is exactly full and the
+    // shot count is the row-exact minimum ceil(active_rows / max_vram_slab_rows).
+    const uint32_t slabs_per_shot = max_vram_slab_rows / slab_rows;   // >= 1 (validated above)
+    p.compact_to_orig_row.reserve(active_rows);
+    uint32_t shot_idx = 0, shot_slabs = 0, compact_begin = 0, dst = 0;
+    for (const auto& run : runs) {
+        uint32_t sb = run.first;
+        while (sb < run.second) {
+            if (shot_slabs == slabs_per_shot) {
+                p.shot_table.push_back(CompactSlabShot{compact_begin, compact_begin + dst, dst});
+                ++shot_idx;
+                shot_slabs   = 0;
+                compact_begin += dst;
+                dst          = 0;
+            }
+            const uint32_t take = std::min(run.second - sb, slabs_per_shot - shot_slabs);
+            const uint64_t src  = static_cast<uint64_t>(sb) * slab_rows;
+            const uint32_t cnt  = static_cast<uint32_t>(
+                std::min<uint64_t>(static_cast<uint64_t>(slab_rows) * take, total_rows - src));
+            p.ranges.push_back(CompactSlabRange{shot_idx, sb, static_cast<uint32_t>(src), cnt, dst});
+            for (uint32_t k = 0; k < cnt; ++k) p.compact_to_orig_row.push_back(static_cast<uint32_t>(src) + k);
+            dst       += cnt;
+            shot_slabs += take;
+            sb        += take;
+        }
+    }
+    p.shot_table.push_back(CompactSlabShot{compact_begin, compact_begin + dst, dst});
+    p.shots = shot_idx + 1;
+    p.ok    = true;
+    return p;
+}
+
 namespace sid_prune_detail {
 
 inline bool summary_fields_usable(const avx512_idx::Avx512BlockSummary& s, uint32_t expected_count) noexcept {

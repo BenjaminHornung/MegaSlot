@@ -1552,6 +1552,124 @@ if(BUILD_TESTING)
     target_include_directories(test_w76b_pf_w2_iu8_born_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w76b_pf_w2_iu8_born_cpu COMMAND test_w76b_pf_w2_iu8_born_cpu)
 
+    # CPU-only: Wave-77 Track 1 (Frontier 4C V4 3x2 rtr_ro macro pass + Modell Top-5 #1 MTP-4b RWF+Wiener logit fusion).
+    add_executable(test_w77_v4_3x2_rtr_ro_rwf_cpu tests/test_w77_v4_3x2_rtr_ro_rwf_cpu.cpp)
+    target_include_directories(test_w77_v4_3x2_rtr_ro_rwf_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w77_v4_3x2_rtr_ro_rwf_cpu COMMAND test_w77_v4_3x2_rtr_ro_rwf_cpu)
+
+    # CPU-only: Wave-77 Track 2 (Frontier 1 Patch-E 2-Queue HSA AQL DAG + real AMDGPU COV5 ELF metadata & kernarg packer).
+    add_executable(test_w77_aql_2queue_cov5_cpu
+        tests/test_w77_aql_2queue_cov5_cpu.cpp
+        csrc/nemochonk/nemochonk_aql_replay.cpp)
+    target_include_directories(test_w77_aql_2queue_cov5_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w77_aql_2queue_cov5_cpu COMMAND test_w77_aql_2queue_cov5_cpu)
+
+    # CPU-only: Wave-77 Track 3 (Opus #19 Multiplicity KV shadow-log + INT8 LoRA-Tail M=4 bit-exactness).
+    add_executable(test_w77_multiplicity_kv_lora_i8_cpu tests/test_w77_multiplicity_kv_lora_i8_cpu.cpp)
+    target_include_directories(test_w77_multiplicity_kv_lora_i8_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w77_multiplicity_kv_lora_i8_cpu COMMAND test_w77_multiplicity_kv_lora_i8_cpu)
+
+    # CPU-only: Wave-77B Track 1 (AQL replay engine wiring policy extracted verbatim from nemochonk_engine.hpp).
+    set(_w77b_aql_inc "${CMAKE_CURRENT_BINARY_DIR}/w77b_aql_wire_block.inc")
+    add_custom_command(
+        OUTPUT "${_w77b_aql_inc}"
+        COMMAND python3 -c "import pathlib, sys; txt = pathlib.Path(sys.argv[1]).read_text(); a = txt.index(sys.argv[3]); b = txt.index(sys.argv[4]) + len(sys.argv[4]); pathlib.Path(sys.argv[2]).write_text(txt[a:b] + chr(10))"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp" "${_w77b_aql_inc}"
+                "// [W77B_AQL_WIRE_BEGIN]" "// [W77B_AQL_WIRE_END]"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp"
+        COMMENT "Extracting [W77B_AQL_WIRE_BEGIN..END] from nemochonk_engine.hpp"
+        VERBATIM)
+    add_executable(test_w77b_engine_aql_wire_cpu
+        tests/test_w77b_engine_aql_wire_cpu.cpp
+        csrc/nemochonk/nemochonk_aql_replay.cpp
+        "${_w77b_aql_inc}")
+    target_include_directories(test_w77b_engine_aql_wire_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_BINARY_DIR})
+    add_test(NAME test_w77b_engine_aql_wire_cpu COMMAND test_w77b_engine_aql_wire_cpu)
+
+    # CPU-only: Wave-77B Track 2 (Live /api/config nowait_bias, NEFON_MULT_KV_SHADOW, CompactActiveSlabPlan 512K-2M).
+    add_executable(test_w77b_live_nowait_multkv_cpu tests/test_w77b_live_nowait_multkv_cpu.cpp)
+    target_link_libraries(test_w77b_live_nowait_multkv_cpu PRIVATE nefon_core Threads::Threads)
+    add_test(NAME test_w77b_live_nowait_multkv_cpu COMMAND test_w77b_live_nowait_multkv_cpu
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+    # CPU-only: Wave-78 Track 1 (64-CTA parallel merge, i4_fast b128, GpuSid64+AnchorDelta-Sub15, 256T NT gather).
+    add_executable(test_w78_fast_idx_merge_gather_cpu tests/test_w78_fast_idx_merge_gather_cpu.cpp)
+    target_include_directories(test_w78_fast_idx_merge_gather_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w78_fast_idx_merge_gather_cpu COMMAND test_w78_fast_idx_merge_gather_cpu)
+
+    # CPU-only: Wave-78 Track 2 (evict_planner 3-regime cost tables + effort=max tau=0).
+    add_executable(test_w78_evict_regime_cpu tests/test_w78_evict_regime_cpu.cpp)
+    target_include_directories(test_w78_evict_regime_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w78_evict_regime_cpu COMMAND test_w78_evict_regime_cpu)
+
+    # CPU-only: Wave-78 Track 3A (Hot-VRAM tier up to 2M + DIG-MTP v2 256-sink + 8-slot cyclic guard).
+    set(_w78_t3a_inc "${CMAKE_CURRENT_BINARY_DIR}/w78_t3a_policy_block.inc")
+    add_custom_command(
+        OUTPUT "${_w78_t3a_inc}"
+        COMMAND python3 -c "import pathlib, sys; txt = pathlib.Path(sys.argv[1]).read_text(); a = txt.index(sys.argv[3]); b = txt.index(sys.argv[4]) + len(sys.argv[4]); pathlib.Path(sys.argv[2]).write_text(txt[a:b] + chr(10))"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp" "${_w78_t3a_inc}"
+                "// [W78_T3A_POLICY_BEGIN]" "// [W78_T3A_POLICY_END]"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp"
+        COMMENT "Extracting [W78_T3A_POLICY_BEGIN..END] from nemochonk_engine.hpp"
+        VERBATIM)
+    add_executable(test_w78_engine_vram_idx_digmtp_cpu
+        tests/test_w78_engine_vram_idx_digmtp_cpu.cpp
+        "${_w78_t3a_inc}")
+    target_include_directories(test_w78_engine_vram_idx_digmtp_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_BINARY_DIR})
+    add_test(NAME test_w78_engine_vram_idx_digmtp_cpu COMMAND test_w78_engine_vram_idx_digmtp_cpu)
+
+    # CPU-only: Wave-78 Track 3B (Dual-Zone Idx, GpuSid64 slab carving, HugePage-Pin, Carbon P1-3 floor).
+    set(_w78_t3b_inc "${CMAKE_CURRENT_BINARY_DIR}/w78_t3b_policy_block.inc")
+    add_custom_command(
+        OUTPUT "${_w78_t3b_inc}"
+        COMMAND python3 -c "import pathlib, sys; txt = pathlib.Path(sys.argv[1]).read_text(); a = txt.index(sys.argv[3]); b = txt.index(sys.argv[4]) + len(sys.argv[4]); pathlib.Path(sys.argv[2]).write_text(txt[a:b] + chr(10))"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp" "${_w78_t3b_inc}"
+                "// [W78_T3B_POLICY_BEGIN]" "// [W78_T3B_POLICY_END]"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp"
+        COMMENT "Extracting [W78_T3B_POLICY_BEGIN..END] from nemochonk_engine.hpp"
+        VERBATIM)
+    add_executable(test_w78_sid64_engine_wire_cpu
+        tests/test_w78_sid64_engine_wire_cpu.cpp
+        "${_w78_t3b_inc}")
+    target_include_directories(test_w78_sid64_engine_wire_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(test_w78_sid64_engine_wire_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w78_sid64_engine_wire_cpu COMMAND test_w78_sid64_engine_wire_cpu)
+
+    # CPU-only: Wave-79 standalone modules (Active Multiplicity-KV, mFlashKV-GPU CLOCK+EDEN, 2-MiB HugePage-Pin, OpticPak Vision, W79B SplitK/BF4B).
+    add_executable(test_w79_multkv_active_cpu tests/test_w79_multkv_active_cpu.cpp)
+    target_include_directories(test_w79_multkv_active_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w79_multkv_active_cpu COMMAND test_w79_multkv_active_cpu)
+
+    add_executable(test_w79_mflashkv_gpu_cpu tests/test_w79_mflashkv_gpu_cpu.cpp)
+    target_include_directories(test_w79_mflashkv_gpu_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w79_mflashkv_gpu_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w79_mflashkv_gpu_cpu COMMAND test_w79_mflashkv_gpu_cpu)
+
+    add_executable(test_w79_hugepage_pin_cpu tests/test_w79_hugepage_pin_cpu.cpp)
+    target_include_directories(test_w79_hugepage_pin_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w79_hugepage_pin_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w79_hugepage_pin_cpu COMMAND test_w79_hugepage_pin_cpu)
+
+    add_executable(test_w79_opticpak_cpu tests/test_w79_opticpak_cpu.cpp)
+    target_include_directories(test_w79_opticpak_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w79_opticpak_cpu COMMAND test_w79_opticpak_cpu)
+
+    add_executable(test_w79b_splitk_bf4b_cpu tests/test_w79b_splitk_bf4b_cpu.cpp)
+    target_include_directories(test_w79b_splitk_bf4b_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w79b_splitk_bf4b_cpu COMMAND test_w79b_splitk_bf4b_cpu)
+
+    add_executable(test_w79b_lmhead_dh16_cpu tests/test_w79b_lmhead_dh16_cpu.cpp)
+    target_include_directories(test_w79b_lmhead_dh16_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w79b_lmhead_dh16_cpu COMMAND test_w79b_lmhead_dh16_cpu)
+
     # CPU-only: native-linux pack / I token cache for unchanged chat messages.
     find_package(Threads REQUIRED)
     add_executable(test_segment_token_cache_cpu tests/test_segment_token_cache_cpu.cpp)

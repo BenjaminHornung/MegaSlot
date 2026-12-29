@@ -15,6 +15,7 @@
 #include "nemochonk_clm_sidecar.hpp"
 #include "nemochonk_deltaseam_service.hpp"
 #include "nemochonk_engine.hpp"
+#include "nemochonk_multiplicity_kv.hpp"   // Wave-77B: MultiplicityShadowConfig for the opt-in shadow telemetry
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -6208,6 +6209,8 @@ struct NemoChonkMetricsSnapshot {
     uint64_t clm_draft_hits_total = 0;
     uint64_t clm_draft_accepts_total = 0;
     uint64_t clm_residual_fires_total = 0;
+    uint64_t mult_kv_shadow_candidates_total = 0;   // Wave-77B: prompt rows whose >= 16-token context recurred (NEFON_MULT_KV_SHADOW=1)
+    uint64_t mult_kv_shadow_tokens_total = 0;       // Wave-77B: prompt rows scanned by the mult-KV shadow telemetry
     bool busy = false;
     int seq_len = 0;
     int effective_max_context_tokens = 0;
@@ -6412,6 +6415,104 @@ inline ClmControlDenylist build_clm_control_denylist(const TekkenTokenizer& tok)
     return dl;
 }
 
+// ---------------------------------------------------------------------------
+// Wave-77B Opus #19 Invention 5B, Step 1: opt-in NEFON_MULT_KV_SHADOW=1 token-repeat shadow
+// telemetry. Pure CPU; zero KV mutation, zero logit change, zero GPU sync, zero work when OFF.
+//
+// For every prompt token i the multiplicity-KV commit rule asks whether the draft SAM's longest
+// suffix match reaches match_len_min (= 16), i.e. whether the (match_len_min)-token context that
+// ends at i already occurred earlier in the sequence. Each such row is one merge candidate whose
+// KV could collapse into the earlier copy; prefix-hit rows are repeated *session* spans restored
+// from the previous turn's cached prefix. Counts are exact: hash hits are verified token-by-token,
+// so a candidate is never over-counted (a 64-bit collision could only ever under-count).
+// ---------------------------------------------------------------------------
+
+inline bool mult_kv_shadow_env_enabled(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) != std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(raw, "1") || eq_ci(raw, "true") || eq_ci(raw, "on") || eq_ci(raw, "yes");
+}
+
+struct MultKvShadowReport {
+    uint64_t prompt_tokens     = 0;   // tokens scanned
+    uint64_t prefix_hit_tokens = 0;   // rows inside the restored session span (<= prompt_tokens)
+    uint64_t repeat_candidates = 0;   // rows whose >= match_len_min context recurred earlier
+    uint64_t repeat_spans      = 0;   // maximal runs of consecutive candidate rows
+    double   est_kv_reduction  = 0.0; // repeat_candidates / prompt_tokens: upper bound of mergeable KV rows
+};
+
+inline MultKvShadowReport count_mult_kv_shadow_candidates(
+    const int64_t* ids, size_t n, size_t prefix_hit, uint32_t match_len_min)
+{
+    MultKvShadowReport r;
+    r.prompt_tokens     = n;
+    r.prefix_hit_tokens = std::min(prefix_hit, n);
+    const size_t m = match_len_min;
+    if (!ids || m == 0 || n < m + 1u) return r;
+
+    // Rolling 64-bit polynomial hash over the context window ids[c .. c + m) of token c + m.
+    constexpr uint64_t kB = 0x100000001b3ull;   // FNV prime
+    uint64_t pow = 1;
+    for (size_t k = 1; k < m; ++k) pow *= kB;   // kB^(m-1)
+    uint64_t h = 0;
+    for (size_t k = 0; k < m; ++k) h = h * kB + static_cast<uint64_t>(ids[k]);
+    std::unordered_map<uint64_t, uint32_t> first_ctx;   // context hash -> first start position
+    first_ctx.reserve(std::min(n, size_t{1} << 20));
+    bool in_span = false;
+    for (size_t c = 0; c + m < n; ++c) {
+        if (c > 0) {
+            h = (h - static_cast<uint64_t>(ids[c - 1]) * pow) * kB + static_cast<uint64_t>(ids[c - 1 + m]);
+        }
+        const uint64_t key = h * 0x9e3779b97f4a7c15ull ^ (h >> 29);
+        auto it = first_ctx.find(key);
+        if (it != first_ctx.end() && std::equal(ids + it->second, ids + it->second + m, ids + c)) {
+            ++r.repeat_candidates;
+            if (!in_span) ++r.repeat_spans;
+            in_span = true;
+        } else {
+            if (it == first_ctx.end()) first_ctx.emplace(key, static_cast<uint32_t>(c));
+            in_span = false;
+        }
+    }
+    r.est_kv_reduction = n ? static_cast<double>(r.repeat_candidates) / static_cast<double>(n) : 0.0;
+    return r;
+}
+
+// Per-server counters. The caller gates on enabled(): when OFF nothing is touched (no allocation,
+// no atomics), so the default build has zero overhead. Thread-safe (atomics only).
+class MultKvShadowTelemetry {
+public:
+    explicit MultKvShadowTelemetry(bool enabled, mult_kv::MultiplicityShadowConfig cfg = {})
+        noexcept : enabled_(enabled), cfg_(cfg) {}
+
+    bool     enabled() const noexcept { return enabled_; }
+    uint32_t match_len_min() const noexcept { return cfg_.match_len_min; }
+    uint64_t candidates() const noexcept { return candidates_.load(std::memory_order_relaxed); }
+    uint64_t tokens() const noexcept { return tokens_.load(std::memory_order_relaxed); }
+
+    // Throws only std::bad_alloc from the scratch map.
+    MultKvShadowReport record(const int64_t* ids, size_t n, size_t prefix_hit) {
+        const MultKvShadowReport r = count_mult_kv_shadow_candidates(ids, n, prefix_hit, cfg_.match_len_min);
+        candidates_.fetch_add(r.repeat_candidates, std::memory_order_relaxed);
+        tokens_.fetch_add(r.prompt_tokens, std::memory_order_relaxed);
+        return r;
+    }
+
+private:
+    const bool enabled_;
+    const mult_kv::MultiplicityShadowConfig cfg_;
+    std::atomic<uint64_t> candidates_{0};
+    std::atomic<uint64_t> tokens_{0};
+};
 // ============================================================================
 // Sprint C: Immutable RuntimeConfig Snapshot, ActiveCtl CAS, SSE Cap & Helpers
 // ============================================================================
@@ -6537,6 +6638,7 @@ struct RuntimeConfig {
     bool clm_autosave = true;
     int think_budget = 0;                   // 0 = OFF/unlimited
     std::string default_effort = "high";    // "none"|"low"|"high"|"max"|"persistent"
+    float nowait_bias = 0.0f;               // Wave-77B: live default for per-request nowait_bias, finite in [0, 10]
     std::string effort_switch_mode = "exact"; // "exact"|"append"|"cap"|"hybrid"
     uint64_t spill_limit_gib = 0;
     std::string pinned_lora;
@@ -6550,6 +6652,7 @@ struct RuntimeConfig {
             {"clm_spec", clm_spec},
             {"clm_autosave", clm_autosave},
             {"think_budget", think_budget},
+            {"nowait_bias", nowait_bias},
             {"default_effort", default_effort},
             {"effort_switch_mode", effort_switch_mode},
             {"spill_limit_gib", spill_limit_gib},
@@ -6619,6 +6722,19 @@ public:
                 return 400;
             }
             out.think_budget = static_cast<int>(tb);
+        }
+        if (patch.contains("nowait_bias")) {
+            // Wave-77B: live default for both chat endpoints; an explicit per-request body value still wins.
+            if (!patch["nowait_bias"].is_number()) {
+                err = "'nowait_bias' must be a finite number in [0, 10]";
+                return 400;
+            }
+            const double nb = patch["nowait_bias"].get<double>();
+            if (!std::isfinite(nb) || nb < 0.0 || nb > 10.0) {
+                err = "'nowait_bias' must be a finite number in [0, 10]";
+                return 400;
+            }
+            out.nowait_bias = static_cast<float>(nb);
         }
         if (patch.contains("default_effort")) {
             if (!patch["default_effort"].is_string()) {
@@ -8199,6 +8315,7 @@ private:
         std::optional<EffortSwitchMode> mode_override = std::nullopt);
     std::shared_ptr<const GrammarVocabIndex> ensure_grammar_vocab();
     const std::vector<int32_t>& ensure_nowait_tokens();
+    void log_mult_kv_shadow(uint64_t rid, const int64_t* ids, size_t n, size_t prefix_hit);
 
     int32_t sample_logits(
         const float* logits,
@@ -8371,6 +8488,8 @@ private:
     std::shared_ptr<const GrammarVocabIndex> grammar_vocab_;
     std::once_flag nowait_tokens_once_;
     std::vector<int32_t> nowait_tokens_;
+    // Wave-77B: NEFON_MULT_KV_SHADOW=1 opt-in token-repeat shadow telemetry (default OFF = zero overhead).
+    MultKvShadowTelemetry mult_kv_shadow_{false};
 
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};

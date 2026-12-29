@@ -34,6 +34,8 @@
 #include "nemochonk_online_draft_ttt.hpp"
 #include "safetensors_loader.hpp"
 #include "session_parking.hpp"
+#include "nemochonk_aql_replay.hpp" // Wave-77B: AqlReplaySession facade (HSA parts guarded by NEFON_HAS_HSA_RUNTIME)
+#include "nemochonk_hugepage_pin.hpp" // Wave-79: opt-in 2-MiB THP/HugeTLB + MTYPE_NC pinned 8M KV/IdxK pools
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -164,6 +166,801 @@ struct NemoChonkVerifyResult {
     int32_t next_token = 0;
 };
 
+// Wave-77B Track 1: pure-C++ policy of the AQL replay wiring in nemochonk_engine.cu. No HIP/HSA types, so the CPU test
+// compiles this block verbatim: tests/test_w77b_engine_aql_wire_cpu.cpp includes the text between the two markers.
+#if defined(__linux__) && defined(NEFON_HAS_HSA_RUNTIME)
+#define NEFON_ENGINE_AQL_REPLAY 1
+#else
+#define NEFON_ENGINE_AQL_REPLAY 0
+#endif
+namespace aql_wire {
+// [W77B_AQL_WIRE_BEGIN]
+using aql_replay::AqlReplayMode;
+using aql_replay::PciBdf;
+
+enum class Kind : uint8_t { Verify = 0, M1 = 1, MacroR2 = 2, Draft = 3, Count = 4 };
+
+inline constexpr const char* kind_name(Kind k) noexcept {
+    switch (k) {
+        case Kind::Verify: return "verify_whole";
+        case Kind::M1: return "m1_whole";
+        case Kind::MacroR2: return "verify_macro_r2";
+        case Kind::Draft: return "draft_mtp";
+        default: return "?";
+    }
+}
+
+// NEFON_AQL_REPLAY: anything but 1..3 is Off (cudaGraphLaunch, as before Wave-77B).
+inline constexpr AqlReplayMode clamp_mode(int env) noexcept {
+    return (env >= 1 && env <= 3) ? static_cast<AqlReplayMode>(env) : AqlReplayMode::Off;
+}
+
+// The MTP draft graphs are single-layer linear chains: the 2-queue fork/join has nothing to split, so they take Tier-2.
+inline constexpr AqlReplayMode mode_for(Kind k, AqlReplayMode m) noexcept {
+    return k == Kind::Draft ? (m == AqlReplayMode::Tier3DualQueue ? AqlReplayMode::Tier2Coalesced : m) : m;
+}
+
+inline constexpr bool mtp_draft_default(AqlReplayMode m) noexcept { return m != AqlReplayMode::Off; }
+
+inline std::string format_pci_bdf(const PciBdf& b) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", b.domain, b.bus, b.device, b.function);
+    return buf;
+}
+
+inline constexpr bool pci_bdf_matches(const PciBdf& a, const PciBdf& b) noexcept {
+    return a.domain == b.domain && a.bus == b.bus && a.device == b.device && a.function == b.function;
+}
+
+// Engine-wide state. `disabled` is for failures that no graph can survive (no HSA loader, no /dev/kfd); `kind_disabled`
+// keeps one graph kind on cudaGraphLaunch after its build failed once, so a bad graph never rescans the code objects.
+struct Policy {
+    AqlReplayMode mode = AqlReplayMode::Off;
+    bool mtp_draft = false;
+    bool disabled = false;
+    uint8_t kind_disabled = 0;
+
+    constexpr bool want_build(Kind k) const noexcept {
+        if (mode == AqlReplayMode::Off || disabled || (k != Kind::Draft && k != Kind::Verify && k != Kind::M1 &&
+                                                       k != Kind::MacroR2)) return false;
+        if ((kind_disabled >> static_cast<uint8_t>(k)) & 1u) return false;
+        return k != Kind::Draft || mtp_draft;
+    }
+    constexpr AqlReplayMode build_mode(Kind k) const noexcept { return mode_for(k, mode); }
+    constexpr void on_env_failed() noexcept { disabled = true; }
+    constexpr void on_build_failed(Kind k) noexcept { kind_disabled |= static_cast<uint8_t>(1u << static_cast<uint8_t>(k)); }
+};
+
+// One graph cache entry. The session exists exactly while its replay is usable: a failed build never attaches one, and a
+// failed replay drops it, so a poisoned queue is never retried and the entry stays on cudaGraphLaunch.
+template <class Session>
+struct Slot {
+    std::unique_ptr<Session> session;
+    bool want_replay() const noexcept { return session != nullptr; }
+    void attach(std::unique_ptr<Session> s) noexcept { session = std::move(s); }
+    bool on_replay(bool ok) noexcept {
+        if (!ok) session.reset();
+        return ok;
+    }
+};
+// [W77B_AQL_WIRE_END]
+} // namespace aql_wire
+
+// Wave-78 Track 3A: pure-C++ policy helpers for Hot-VRAM IdxK expansion (524K -> 2,097,152),
+// exact 100% trunk+MTP expert reserve, DIG-MTP v2 (256 Sink + 8K/16K Sliding-Ring + 8-slot
+// cyclic future-slot guard band), zero-churn hot-tier state machine, and native-8M decode gates.
+// No CUDA/HIP types so tests/test_w78_engine_vram_idx_digmtp_cpu.cpp compiles this block verbatim.
+namespace w78_t3a {
+// [W78_T3A_POLICY_BEGIN]
+inline constexpr int kMaxHotVramTierTokens = 2097152;
+inline constexpr int kMinHotVramTierTokens = 65536;
+inline constexpr int kHotVramSlabAutoDisableTokens = 524288;
+inline constexpr int kDigMtpGuardSlots = 8;
+inline constexpr int kDigMtpDefaultSinkLarge = 256;
+
+inline constexpr int next_smaller_hot_rung(int rows) noexcept {
+    constexpr int kRungs[] = {
+        1572864, 1310720, 1048576, 786432, 524288, 393216, 262144, 131072, 65536};
+    for (int r : kRungs) {
+        if (rows > r) return r;
+    }
+    return 0;
+}
+
+// Extracts canonical "(layer_prefix, expert_id)" key from EXL3 expert tensor names so both
+// `layers.L.feed_forward.experts.E.w1.trellis` and `model.mtp_layers.0.ffn.experts.w1_experts.E.trellis`
+// account for 100% of trunk + MTP experts individually (never collapsing w1_experts/w2_experts).
+inline bool extract_exl3_expert_key(
+    std::string_view name, bool include_mtp, std::string& out_key)
+{
+    if (!include_mtp && name.find("mtp_layers.") != std::string_view::npos) {
+        return false;
+    }
+    constexpr std::string_view kTag = ".experts.";
+    const size_t tag = name.find(kTag);
+    if (tag == std::string_view::npos) return false;
+    std::string_view rest = name.substr(tag + kTag.size());
+    constexpr std::string_view kW1 = "w1_experts.";
+    constexpr std::string_view kW2 = "w2_experts.";
+    if (rest.size() > kW1.size() && rest.substr(0, kW1.size()) == kW1) {
+        rest.remove_prefix(kW1.size());
+    } else if (rest.size() > kW2.size() && rest.substr(0, kW2.size()) == kW2) {
+        rest.remove_prefix(kW2.size());
+    }
+    const size_t dot = rest.find('.');
+    const std::string_view id = (dot == std::string_view::npos) ? rest : rest.substr(0, dot);
+    if (id.empty()) return false;
+    for (char c : id) {
+        if (c < '0' || c > '9') return false;
+    }
+    out_key.clear();
+    out_key.reserve(tag + kTag.size() + id.size());
+    out_key.append(name.data(), tag + kTag.size());
+    out_key.append(id.data(), id.size());
+    return true;
+}
+
+// Reserves 100.0% of all trunk + MTP EXL3 experts (zero 2% tail trimming) plus per-expert
+// descriptor structs and MoE pool scratch so raising NEFON_8M_HOT_VRAM_TIER_TOKENS never
+// silently evicts a single expert.
+inline size_t compute_expert_reserve_bytes(
+    const std::vector<size_t>& aligned_expert_sizes,
+    size_t expert_dev_struct_bytes,
+    size_t moe_scratch_bytes = (4ULL << 20)) noexcept
+{
+    size_t total = aligned_expert_sizes.empty() ? 0ULL : moe_scratch_bytes;
+    for (size_t sz : aligned_expert_sizes) {
+        total += sz + expert_dev_struct_bytes;
+    }
+    return total;
+}
+
+// Computes exact safe 256-aligned Hot-VRAM tier token count up to 2,097,152, strictly bounded
+// by remaining arena headroom after 100% experts + Step-5 buffers and pinned host budget.
+inline int arm_hot_vram_tier_tokens(
+    int max_seq_len,
+    int req_hot_tokens,
+    size_t arena_free_bytes,
+    size_t expert_reserve_bytes,
+    size_t reserve_step5_bytes,
+    size_t idx_row_bytes,
+    size_t kv_row_bytes,
+    int n_idx_layers,
+    int n_dsa_layers,
+    size_t pinned_already_bytes,
+    size_t pinned_cap_bytes,
+    bool batch_slab_mode) noexcept
+{
+    if (batch_slab_mode || max_seq_len <= 1048576 || req_hot_tokens <= 0 ||
+        n_idx_layers <= 0 || n_dsa_layers <= 0 ||
+        idx_row_bytes == 0u || kv_row_bytes == 0u) {
+        return 0;
+    }
+    const size_t total_reserve = expert_reserve_bytes + reserve_step5_bytes;
+    if (arena_free_bytes <= total_reserve || pinned_already_bytes >= pinned_cap_bytes) {
+        return 0;
+    }
+    const size_t avail_vram = arena_free_bytes - total_reserve;
+    const size_t avail_pinned = pinned_cap_bytes - pinned_already_bytes;
+    const size_t idx_rows = avail_vram / (idx_row_bytes * static_cast<size_t>(n_idx_layers));
+    const size_t kv_rows  = avail_pinned / (kv_row_bytes * static_cast<size_t>(n_dsa_layers));
+    const int clamped_req = std::clamp(req_hot_tokens, 0, std::min(kMaxHotVramTierTokens, max_seq_len));
+    const size_t fit = std::min({static_cast<size_t>(clamped_req), idx_rows, kv_rows});
+    const size_t aligned = (fit / 256u) * 256u;
+    return (aligned >= static_cast<size_t>(kMinHotVramTierTokens)) ? static_cast<int>(aligned) : 0;
+}
+
+inline int resolve_vram_idx_slab_mib(
+    int hot_vram_tier_tokens, const char* env_primary, const char* env_alias) noexcept
+{
+    auto parse_clamped = [](const char* s, int def_v) noexcept -> int {
+        if (!s || !s[0]) return def_v;
+        char* endp = nullptr;
+        const long long v = std::strtoll(s, &endp, 10);
+        if (endp == s || *endp != '\0') return def_v;
+        return static_cast<int>(std::clamp<long long>(v, 0, 128));
+    };
+    if (env_primary && env_primary[0]) return parse_clamped(env_primary, 72);
+    if (env_alias && env_alias[0])     return parse_clamped(env_alias, 72);
+    return (hot_vram_tier_tokens >= kHotVramSlabAutoDisableTokens) ? 0 : 72;
+}
+
+// ---- DIG-MTP v2: 256 Sink + Sliding-Ring + 8-Slot Cyclic Future-Slot Guard Band ----
+
+inline int resolve_dig_mtp_sink(
+    int window, bool dig_active, bool batch_slab, const char* env_val) noexcept
+{
+    if (!dig_active || batch_slab || window <= 0) return 0;
+    const int def_sink = (window > 2048) ? kDigMtpDefaultSinkLarge : 0;
+    int req = def_sink;
+    if (env_val && env_val[0]) {
+        char* endp = nullptr;
+        const long long v = std::strtoll(env_val, &endp, 10);
+        if (endp != env_val && *endp == '\0') {
+            req = static_cast<int>(std::clamp<long long>(v, 0, 65536));
+        }
+    }
+    const int max_sink = std::max(0, std::min(window / 2, window - 256));
+    return std::clamp(req, 0, max_sink);
+}
+
+inline constexpr bool dig_mtp_use_outside_arena(
+    int window, bool dig_active, bool kv_is_ring, bool batch_slab) noexcept
+{
+    return dig_active && kv_is_ring && !batch_slab && window > 2048;
+}
+
+inline constexpr int dig_mtp_eff_guard(int cap, int sink, bool kv_is_ring) noexcept {
+    const int s = (sink > 0 && sink < cap) ? sink : 0;
+    const int ring = cap - s;
+    return (kv_is_ring && ring > kDigMtpGuardSlots) ? kDigMtpGuardSlots : 0;
+}
+
+inline constexpr int dig_mtp_mqa_topk(
+    int cap, int topk, int sink, bool dig_active, bool kv_is_ring) noexcept
+{
+    if (!dig_active) return topk;
+    if (kv_is_ring && cap <= topk) {
+        const int g = dig_mtp_eff_guard(cap, sink, kv_is_ring);
+        return std::max(1, cap - g);
+    }
+    return std::min(topk, cap);
+}
+
+inline constexpr int dig_mtp_phys_slot(int pos, int cap, int sink) noexcept {
+    if (cap <= 0 || pos < 0) return 0;
+    const int s = (sink > 0 && sink < cap) ? sink : 0;
+    if (pos < s) return pos;
+    const int ring = cap - s;
+    return s + ((pos - s) % ring);
+}
+
+// True iff physical slot `slot` in [0, cap) is safe to attend at current logical cursor `base`:
+//   - pinned sink slots [0, S) are ALWAYS valid once written (slot <= base);
+//   - ring slots [S, cap) are excluded whenever they fall inside the G-slot forward cyclic
+//     guard band phys(base + 1 .. base + G) once base + G >= cap (catching BOTH wrap-boundary
+//     base in [cap - G, cap - 1] and wrapped base >= cap, where rejected drafts from a prior
+//     M<=8 verify round live!).
+inline constexpr bool dig_mtp_slot_is_valid(
+    int slot, int base, int cap, int sink, int guard) noexcept
+{
+    if (cap <= 0 || base < 0 || slot < 0 || slot >= cap || slot > base) return false;
+    const int s = (sink > 0 && sink < cap) ? sink : 0;
+    if (slot < s) return true;
+    const int ring = cap - s;
+    const int g = (guard > 0 && guard < ring) ? guard : 0;
+    if (g == 0 || base + g < cap) return true;
+    const int base_u = (base - s) % ring;
+    const int u = slot - s;
+    int fwd = u - base_u;
+    if (fwd < 0) fwd += ring;
+    return (fwd == 0) || (fwd > g);
+}
+
+// Computes the skipped middle interval [out_sink_end, out_tail_start) during fresh prefill of `end`
+// tokens so DIG-MTP v2 populates BOTH the pinned sink [0, S) AND the full trailing ring
+// [end - 1 - (W - S), end - 1), skipping the overwritten middle (95%+ at 335K).
+inline constexpr bool dig_mtp_prefill_skip_window(
+    int end, int cap, int sink, int& out_sink_end, int& out_tail_start) noexcept
+{
+    const int s = (sink > 0 && sink < cap) ? sink : 0;
+    const int ring = cap - s;
+    if (end <= 1 || cap <= 0 || ring <= 0 || end - 1 <= cap) {
+        out_sink_end = 0;
+        out_tail_start = 0;
+        return false;
+    }
+    out_sink_end = s;
+    const int tail = end - 1 - ring;
+    out_tail_start = (tail > s) ? tail : s;
+    return out_tail_start > out_sink_end;
+}
+
+struct DigMtpBatchSlice {
+    int src_off = 0;
+    int dst_slot = 0;
+    int len = 0;
+};
+
+// Splits a contiguous logical write [kv_pos, kv_pos + count) into 0..3 contiguous physical writes
+// into a Sink+Ring buffer of capacity `cap` and pinned sink `sink`, guaranteeing sink slots [0, S)
+// are never overwritten by ring wraparound.
+inline int dig_mtp_batch_write_slices(
+    int kv_pos, int count, int cap, int sink, DigMtpBatchSlice out[3]) noexcept
+{
+    if (count <= 0 || cap <= 0 || kv_pos < 0) return 0;
+    const int s = (sink > 0 && sink < cap) ? sink : 0;
+    const int ring = cap - s;
+    int n_out = 0;
+    int sink_n = 0;
+    if (s > 0 && kv_pos < s) {
+        sink_n = std::min(count, s - kv_pos);
+        out[n_out++] = DigMtpBatchSlice{0, kv_pos, sink_n};
+    }
+    const int rem_n = count - sink_n;
+    if (rem_n > 0 && ring > 0) {
+        const int rem_pos = kv_pos + sink_n; // >= s
+        const int r_skip = (rem_n > ring) ? (rem_n - ring) : 0;
+        const int r_write = rem_n - r_skip;
+        const int src_off = sink_n + r_skip;
+        const int dst0 = s + ((rem_pos + r_skip - s) % ring);
+        const int first_n = std::min(r_write, cap - dst0);
+        const int second_n = r_write - first_n;
+        if (first_n > 0) {
+            out[n_out++] = DigMtpBatchSlice{src_off, dst0, first_n};
+        }
+        if (second_n > 0) {
+            out[n_out++] = DigMtpBatchSlice{src_off + first_n, s, second_n};
+        }
+    }
+    return n_out;
+}
+
+// ---- Bug B1: Zero-Churn Hot-Tier State Machine (eliminates 44x rows=0 double graph wipes) ----
+struct HotTierZeroChurnState {
+    int hot_tokens = 0;
+    bool armed = false;
+    bool active = false;
+    bool spilled = false;
+    bool rearm_pending = false;
+    uint64_t spill_calls = 0;
+    uint64_t zero_row_spills = 0;
+    uint64_t graph_wipes = 0;
+
+    void init(int tokens) noexcept {
+        hot_tokens = tokens;
+        armed = (tokens > 0);
+        active = armed;
+        spilled = false;
+        rearm_pending = false;
+    }
+
+    // On reset_sequence(): if previously spilled, stay in pageable mode and defer hot re-arm
+    // until the next request's target length is known (0 graph wipes, 0 bogus re-arm+spill!).
+    void on_reset_sequence() noexcept {
+        if (!armed) return;
+        if (spilled) {
+            rearm_pending = true;
+        }
+    }
+
+    // On spill_hot_tier_to_pageable(valid_rows): transitions hot -> pageable once.
+    bool on_spill(int valid_rows) noexcept {
+        if (!active) return false;
+        active = false;
+        spilled = true;
+        rearm_pending = false;
+        ++spill_calls;
+        if (valid_rows <= 0) ++zero_row_spills;
+        ++graph_wipes;
+        return true;
+    }
+
+    // Re-arms hot tier from spilled state ONLY when the upcoming sequence actually fits <= hot_tokens.
+    bool rearm_from_spilled() noexcept {
+        rearm_pending = false;
+        if (!armed || active) return false;
+        active = true;
+        spilled = false;
+        ++graph_wipes;
+        return true;
+    }
+
+    // Called at restore_longest_prefix(restored_tokens, max_restore_tokens).
+    // Returns +1 if spilled, -1 if re-armed hot, 0 if no tier transition (0 graph wipes!).
+    int on_restore_prefix(int restored_tokens, int max_restore_tokens, int resident_end) noexcept {
+        if (!armed) return 0;
+        if (active && restored_tokens > hot_tokens) {
+            on_spill(resident_end);
+            return +1;
+        }
+        if (spilled) {
+            if (restored_tokens <= hot_tokens && max_restore_tokens <= hot_tokens) {
+                rearm_from_spilled();
+                return -1;
+            }
+            rearm_pending = false;
+        }
+        return 0;
+    }
+
+    // Called when starting a fresh sequence of known length `target_tokens` (e.g. eval_prefill
+    // after a prefix miss, or direct forward_chunk at cur_pos == 0).
+    int on_begin_sequence(int target_tokens) noexcept {
+        if (!armed || !rearm_pending) return 0;
+        if (target_tokens <= hot_tokens) {
+            rearm_from_spilled();
+            return -1;
+        }
+        rearm_pending = false;
+        return 0;
+    }
+};
+
+// ---- Native-8M Decode / V4 / mFlashKV Pure Policy Gates ----
+
+inline constexpr bool want_cpu_avx512_m1_eligible(
+    int M, bool cpu_avx512_flag, bool has_indexer, bool dsa_idx_is_host,
+    bool idx_native_pool_active, bool has_linear_host_idx_cache,
+    bool idx_int4, int past_len, int min_pos, int num_dsa_layers) noexcept
+{
+    return (M == 1) && cpu_avx512_flag && has_indexer &&
+           dsa_idx_is_host && !idx_native_pool_active && has_linear_host_idx_cache &&
+           idx_int4 && (past_len + 1 >= min_pos) && (num_dsa_layers > 0);
+}
+
+inline constexpr bool mflashkv_bypass_under_native_pin(
+    bool has_native_kv_pool, bool has_native_idx_pool,
+    bool batch_slab_mode, bool cpu_mqa_explicit) noexcept
+{
+    return has_native_kv_pool && has_native_idx_pool && !batch_slab_mode && !cpu_mqa_explicit;
+}
+
+inline constexpr bool v4_early_stop_tier_eligible(
+    bool pageable_8m_active, bool kv_native_rows_ok, bool idx_native_rows_ok) noexcept
+{
+    return !pageable_8m_active || (kv_native_rows_ok && idx_native_rows_ok);
+}
+
+inline constexpr bool m1_v4_eu_stash_eligible(
+    int M, bool v4_loop_enabled, bool v4_m2_reuse_m1_topk,
+    bool dsa_kv_is_host, bool mqa_use_topk, bool has_raw_topk,
+    bool has_eu_staging, size_t eu_staging_bytes, int topk_cap, size_t kv_row_bytes) noexcept
+{
+    if (M != 1 || !v4_loop_enabled || !v4_m2_reuse_m1_topk || !dsa_kv_is_host ||
+        !mqa_use_topk || !has_raw_topk || !has_eu_staging ||
+        topk_cap <= 0 || kv_row_bytes == 0 || (kv_row_bytes & 3u) != 0u) {
+        return false;
+    }
+    const auto al256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
+    const size_t need = al256(static_cast<size_t>(topk_cap) * kv_row_bytes) +
+                        al256(static_cast<size_t>(topk_cap) * sizeof(int32_t));
+    return need <= eu_staging_bytes;
+}
+// [W78_T3A_POLICY_END]
+} // namespace w78_t3a
+
+// Wave-78 Track 3B + Wave-79: pure-C++ policy & layout helpers for:
+//   D1: NEFON_DSA_DUAL_ZONE_IDX (default 1) post-spill Dual-Zone [0..H) VRAM + [H..seq) PCIe split
+//   D2: NEFON_DSA_SID64_DECODE (default 0) GpuSid64 + AnchorDelta-Sub15 carving inside 72 MiB slab
+//   D3: NEFON_KV_HUGEPAGE_PIN (default 0) HugePagePinnedPool (2 MiB PDB0 MTYPE_NC) opt-in policy
+// Zero CUDA/HIP types so tests/test_w78_sid64_engine_wire_cpu.cpp compiles this block verbatim.
+namespace w78_t3b {
+// [W78_T3B_POLICY_BEGIN]
+inline constexpr int    kSid64BlockSize          = 64;
+inline constexpr int    kSid64HeadDim            = 128;
+inline constexpr int    kSid64Heads              = 4;
+inline constexpr int    kSid64MaxVerifyM         = 8;
+inline constexpr int    kSid64NumAnchors         = 2;
+inline constexpr size_t kSid64Meta8Bytes         = 8ULL;
+inline constexpr size_t kSid64AnchorQBytes       = 2112ULL;
+inline constexpr size_t kSid64CtrlBytes          = 64ULL;
+inline constexpr size_t kSid64SubAlignBytes      = 256ULL;
+inline constexpr size_t kSid64PrefillSlabAlign   = 131072ULL * 72ULL; // 9 MiB (kSlabRowsSmall * 72 B)
+inline constexpr size_t kSid64DefaultSlabBudget  = 72ULL << 20;       // 72 MiB outside-arena slab
+inline constexpr int    kSid64MinBlocks          = 64;                // 4,096 tokens minimum
+
+inline constexpr size_t sid64_align_up(size_t n, size_t a = kSid64SubAlignBytes) noexcept {
+    if (a == 0ULL) return n;
+    const size_t mask = a - 1ULL;
+    if (n > (static_cast<size_t>(-1) - mask)) return 0ULL;
+    return (n + mask) & ~mask;
+}
+
+// ---- D1: Post-Spill Dual-Zone Split Math & Zero-Stale Watermark Rules ----
+
+struct DualZoneSplit {
+    bool active = false;
+    int  hot_prefix_end = 0; // [0..hot_prefix_end) in VRAM d_dsa_idx_k_hot_, [hot_prefix_end..seq) in PCIe
+};
+
+inline constexpr DualZoneSplit compute_dual_zone_split(
+    bool   env_dual_zone_enabled,
+    bool   idx_native_active,
+    bool   idx_int4,
+    int    idx_h,
+    int    idx_d,
+    bool   has_hot_buffer,
+    int    hot_tier_tokens,
+    int    valid_hot_rows,
+    size_t kv_row_offset,
+    int    idx_o,
+    int    num_idx_layers) noexcept
+{
+    if (!env_dual_zone_enabled || !idx_native_active || !idx_int4 ||
+        idx_h != kSid64Heads || idx_d != kSid64HeadDim || !has_hot_buffer ||
+        hot_tier_tokens <= 0 || valid_hot_rows <= 0 ||
+        kv_row_offset != 0ULL || idx_o < 0 || idx_o >= num_idx_layers) {
+        return DualZoneSplit{false, 0};
+    }
+    const int clamped = (valid_hot_rows < hot_tier_tokens) ? valid_hot_rows : hot_tier_tokens;
+    return DualZoneSplit{clamped > 0, clamped};
+}
+
+inline constexpr int dual_zone_watermark_on_reset() noexcept {
+    return 0;
+}
+
+inline constexpr int dual_zone_watermark_on_spill(int valid_rows, int hot_tier_tokens) noexcept {
+    if (hot_tier_tokens <= 0 || valid_rows <= 0) return 0;
+    return (valid_rows < hot_tier_tokens) ? valid_rows : hot_tier_tokens;
+}
+
+inline constexpr int dual_zone_watermark_on_truncate(int cur_valid, int new_len) noexcept {
+    if (cur_valid <= 0 || new_len <= 0) return 0;
+    return (cur_valid < new_len) ? cur_valid : new_len;
+}
+
+inline constexpr int dual_zone_watermark_on_restore(
+    int restored_tokens, bool mirrored_to_hot, int hot_tier_tokens) noexcept
+{
+    if (!mirrored_to_hot || hot_tier_tokens <= 0 || restored_tokens <= 0) return 0;
+    return (restored_tokens < hot_tier_tokens) ? restored_tokens : hot_tier_tokens;
+}
+
+// ---- D2: GpuSid64 + AnchorDelta-Sub15 Carving Inside Existing 72 MiB d_vram_idx_slab_ ----
+
+inline int resolve_vram_idx_slab_mib_with_sid64(
+    int hot_vram_tier_tokens,
+    const char* env_primary,
+    const char* env_alias,
+    bool sid64_decode_enabled) noexcept
+{
+    auto parse_clamped = [](const char* s, int def_v) noexcept -> int {
+        if (!s || !s[0]) return def_v;
+        char* endp = nullptr;
+        const long long v = std::strtoll(s, &endp, 10);
+        if (endp == s || *endp != '\0') return def_v;
+        return static_cast<int>(std::clamp<long long>(v, 0, 128));
+    };
+    if (env_primary && env_primary[0]) return parse_clamped(env_primary, 72);
+    if (env_alias && env_alias[0])     return parse_clamped(env_alias, 72);
+    if (sid64_decode_enabled) return 72;
+    return (hot_vram_tier_tokens >= 524288) ? 0 : 72;
+}
+
+struct Sid64SlabPlan {
+    bool   valid = false;
+    int    num_layers = 0;
+    int    topk = 0;
+    int    max_blocks = 0;
+    int    max_tokens = 0;
+    size_t total_slab_bytes = 0;
+    size_t prefill_bytes = 0;         // [0 .. prefill_bytes) reserved for p1c prefill slab (disjoint!)
+    size_t sid64_base_off = 0;        // == sid64_align_up(prefill_bytes)
+    size_t sid64_used_bytes = 0;      // strictly <= total_slab_bytes - sid64_base_off
+    size_t centroids_off = 0;         // [L][centroids_layer_stride]
+    size_t centroids_layer_stride = 0;
+    size_t meta8_off = 0;             // [L][meta8_layer_stride]
+    size_t meta8_layer_stride = 0;
+    size_t anc_bmax_off = 0;          // [L][anc_bmax_layer_stride] (2 * max_blocks * sizeof(uint16_t))
+    size_t anc_bmax_layer_stride = 0;
+    size_t anc_q_off = 0;             // [L][anc_q_layer_stride] (2 * 2112 B)
+    size_t anc_q_layer_stride = 0;
+    size_t prev_topk_off = 0;         // [L][prev_topk_layer_stride] (topk * sizeof(int32_t))
+    size_t prev_topk_layer_stride = 0;
+    size_t ctrl_off = 0;              // [L][ctrl_layer_stride] (64 B aligned to 256 B)
+    size_t ctrl_layer_stride = 0;
+    size_t active_blocks_off = 0;     // shared 1-layer [max_blocks * sizeof(int32_t)]
+    size_t active_blocks_bytes = 0;
+    size_t warm_tau_off = 0;          // shared 1-layer [kSid64MaxVerifyM * sizeof(float)]
+    size_t warm_tau_bytes = 0;
+};
+
+inline constexpr size_t sid64_required_bytes_for_blocks(
+    int num_layers, int topk, int blocks) noexcept
+{
+    if (num_layers <= 0 || topk <= 0 || blocks <= 0) return 0ULL;
+    const size_t L = static_cast<size_t>(num_layers);
+    const size_t B = static_cast<size_t>(blocks);
+    const size_t K = static_cast<size_t>(topk);
+    const size_t cent_l  = sid64_align_up(B * static_cast<size_t>(kSid64HeadDim));
+    const size_t meta_l  = sid64_align_up(B * kSid64Meta8Bytes);
+    const size_t bmax_l  = sid64_align_up(B * static_cast<size_t>(kSid64NumAnchors) * sizeof(uint16_t));
+    const size_t ancq_l  = sid64_align_up(static_cast<size_t>(kSid64NumAnchors) * kSid64AnchorQBytes);
+    const size_t ptopk_l = sid64_align_up(K * sizeof(int32_t));
+    const size_t ctrl_l  = sid64_align_up(kSid64CtrlBytes);
+    const size_t act_b   = sid64_align_up(B * sizeof(int32_t));
+    const size_t tau_b   = sid64_align_up(static_cast<size_t>(kSid64MaxVerifyM) * sizeof(float));
+    return L * (cent_l + meta_l + bmax_l + ancq_l + ptopk_l + ctrl_l) + act_b + tau_b;
+}
+
+// Carves disjoint [prefill_slab | GpuSid64] inside `total_slab_bytes` (0.00 MiB new VRAM).
+// Every sub-buffer & per-layer slice is 256-byte aligned and non-overlapping for RegionTable.
+inline Sid64SlabPlan carve_sid64_in_slab(
+    size_t total_slab_bytes,
+    int    num_layers,
+    int    topk,
+    int    max_seq_len,
+    size_t prefill_align_bytes = kSid64PrefillSlabAlign) noexcept
+{
+    Sid64SlabPlan p{};
+    p.total_slab_bytes = total_slab_bytes;
+    p.num_layers = num_layers;
+    p.topk = topk;
+    if (total_slab_bytes == 0ULL || num_layers <= 0 || topk <= 0 || max_seq_len <= 0) {
+        return p;
+    }
+
+    // Reserve lower half (aligned to prefill ring unit, >= 2 slots) for p1c prefill when slab >= 36 MiB;
+    // for smaller slabs (< 36 MiB), dedicate the full slab to GpuSid64 so prefill never clobbers it.
+    size_t prefill_bytes = 0ULL;
+    if (prefill_align_bytes > 0ULL && total_slab_bytes >= 4ULL * prefill_align_bytes) {
+        prefill_bytes = ((total_slab_bytes / 2ULL) / prefill_align_bytes) * prefill_align_bytes;
+    }
+    const size_t sid64_base = sid64_align_up(prefill_bytes);
+    if (sid64_base >= total_slab_bytes) return p;
+    const size_t budget = total_slab_bytes - sid64_base;
+
+    const int max_seq_blocks = static_cast<int>(
+        std::min<int64_t>(
+            (static_cast<int64_t>(max_seq_len) + kSid64BlockSize - 1LL) / kSid64BlockSize,
+            static_cast<int64_t>(std::numeric_limits<int>::max() / kSid64BlockSize)));
+    if (max_seq_blocks <= 0) return p;
+
+    int lo = 0;
+    int hi = max_seq_blocks;
+    while (lo < hi) {
+        const int mid = lo + ((hi - lo + 1) / 2);
+        if (sid64_required_bytes_for_blocks(num_layers, topk, mid) <= budget) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (lo < kSid64MinBlocks && lo < max_seq_blocks) {
+        return p; // slab too small to cover even 4K tokens -> fail closed
+    }
+    if (lo <= 0) return p;
+
+    const size_t L = static_cast<size_t>(num_layers);
+    const size_t B = static_cast<size_t>(lo);
+    const size_t K = static_cast<size_t>(topk);
+
+    p.prefill_bytes = prefill_bytes;
+    p.sid64_base_off = sid64_base;
+    p.max_blocks = lo;
+    p.max_tokens = lo * kSid64BlockSize;
+
+    p.centroids_layer_stride = sid64_align_up(B * static_cast<size_t>(kSid64HeadDim));
+    p.meta8_layer_stride     = sid64_align_up(B * kSid64Meta8Bytes);
+    p.anc_bmax_layer_stride  = sid64_align_up(B * static_cast<size_t>(kSid64NumAnchors) * sizeof(uint16_t));
+    p.anc_q_layer_stride     = sid64_align_up(static_cast<size_t>(kSid64NumAnchors) * kSid64AnchorQBytes);
+    p.prev_topk_layer_stride = sid64_align_up(K * sizeof(int32_t));
+    p.ctrl_layer_stride      = sid64_align_up(kSid64CtrlBytes);
+    p.active_blocks_bytes    = sid64_align_up(B * sizeof(int32_t));
+    p.warm_tau_bytes         = sid64_align_up(static_cast<size_t>(kSid64MaxVerifyM) * sizeof(float));
+
+    size_t cur = sid64_base;
+    p.centroids_off     = cur; cur += L * p.centroids_layer_stride;
+    p.meta8_off         = cur; cur += L * p.meta8_layer_stride;
+    p.anc_bmax_off      = cur; cur += L * p.anc_bmax_layer_stride;
+    p.anc_q_off         = cur; cur += L * p.anc_q_layer_stride;
+    p.prev_topk_off     = cur; cur += L * p.prev_topk_layer_stride;
+    p.ctrl_off          = cur; cur += L * p.ctrl_layer_stride;
+    p.active_blocks_off = cur; cur += p.active_blocks_bytes;
+    p.warm_tau_off      = cur; cur += p.warm_tau_bytes;
+
+    p.sid64_used_bytes = cur - sid64_base;
+    p.valid = (cur <= total_slab_bytes) && (p.max_blocks > 0);
+    return p;
+}
+
+inline constexpr bool sid64_decode_step_eligible(
+    bool   sid64_active,
+    bool   idx_native_active,
+    bool   dsa_sparse_mode,
+    bool   idx_int4,
+    int    idx_h,
+    int    idx_d,
+    int    M,
+    int    past_len,
+    int    topk,
+    int    max_tokens,
+    int    idx_o,
+    int    num_layers,
+    size_t kv_row_offset,
+    bool   audit_enabled) noexcept
+{
+    return sid64_active && idx_native_active && dsa_sparse_mode && idx_int4 &&
+           idx_h == kSid64Heads && idx_d == kSid64HeadDim &&
+           M >= 1 && M <= kSid64MaxVerifyM &&
+           past_len >= 0 && topk > 0 &&
+           (past_len + M > topk) &&
+           (past_len + M <= max_tokens) &&
+           idx_o >= 0 && idx_o < num_layers &&
+           kv_row_offset == 0ULL && !audit_enabled;
+}
+
+inline constexpr int sid64_built_blocks_on_truncate(int cur_built, int new_len) noexcept {
+    if (cur_built <= 0 || new_len <= 0) return 0;
+    const int full = new_len >> 6;
+    return (cur_built < full) ? cur_built : full;
+}
+
+// ---- D3: Wave-79 HugePagePinnedPool Opt-In Policy (NEFON_KV_HUGEPAGE_PIN, default 0) ----
+
+struct HugePagePinDecision {
+    bool use_hugepage_pool = false;
+    bool request_noncoherent = false;
+};
+
+inline constexpr HugePagePinDecision resolve_hugepage_pin_policy(
+    bool env_hugepage_pin,
+    bool native_pin_active,
+    bool is_native_linux,
+    bool batch_slab_mode,
+    int  max_batch_slots,
+    bool env_noncoherent) noexcept
+{
+    if (!env_hugepage_pin || !native_pin_active || !is_native_linux ||
+        batch_slab_mode || max_batch_slots > 1) {
+        return HugePagePinDecision{false, false};
+    }
+    return HugePagePinDecision{true, env_noncoherent};
+}
+
+// ---- P1-3 (Carbon Audit): DIG-MTP Multi-Turn Restore Cursor & Valid-Floor Masking ----
+
+struct DigMtpRestoreState {
+    int mtp_kv_pos = 0;
+    int valid_floor_pos = 0;
+};
+
+// When a DIG-MTP ring is cleared during restore_longest_prefix / load_session / resume_parked_session,
+// preserve mtp_kv_pos = restored_tokens - 1 whenever restored_tokens > mqa_topk (guaranteed sparse MQA),
+// so mtp_kv_pos_ == past_len - 1 stays TRUE (keeping in-graph v_mtp_spec + v_greedy_commit enabled AND
+// preventing Turn >= 2 writes from clobbering pinned sink [0..sink)), while valid_floor_pos masks every
+// unpopulated ring/sink slot < valid_floor_pos to -1.
+inline constexpr DigMtpRestoreState resolve_dig_mtp_restore_cursor(
+    int  restored_tokens,
+    int  cap,
+    int  topk,
+    int  sink,
+    bool dig_active,
+    bool kv_is_ring) noexcept
+{
+    if (!dig_active || !kv_is_ring || restored_tokens <= 0 || cap <= 0 || topk <= 0) {
+        return DigMtpRestoreState{0, 0};
+    }
+    const int s = (sink > 0 && sink < cap) ? sink : 0;
+    const int ring = cap - s;
+    const int guard = (ring > 8) ? 8 : 0;
+    const int mqa_topk = (cap <= topk) ? ((cap - guard > 1) ? (cap - guard) : 1) : ((topk < cap) ? topk : cap);
+    if (restored_tokens > mqa_topk) {
+        const int pos = restored_tokens - 1;
+        return DigMtpRestoreState{pos, pos};
+    }
+    return DigMtpRestoreState{0, 0};
+}
+
+// Exact mirror of nemochonk_remap_mtp_dig_topk_kernel's validity predicate with valid_floor_pos.
+inline constexpr bool dig_mtp_slot_valid_with_floor(
+    int slot, int base, int cap, int sink, int guard, int valid_floor_pos) noexcept
+{
+    if (cap <= 0 || base < 0 || slot < 0 || slot >= cap || slot > base) return false;
+    const int s = (sink > 0 && sink < cap) ? sink : 0;
+    const int ring = cap - s;
+    const int g = (guard > 0 && guard < ring) ? guard : 0;
+    if (slot < s) {
+        return (valid_floor_pos <= 0) ? true : (slot >= valid_floor_pos);
+    }
+    if (ring <= 0) return false;
+    const int base_u = (base >= s) ? ((base - s) % ring) : 0;
+    const int u = slot - s;
+    int fwd = u - base_u;
+    if (fwd < 0) fwd += ring;
+    if (g > 0 && base + g >= cap && fwd >= 1 && fwd <= g) return false;
+    if (valid_floor_pos > 0) {
+        int diff = base_u - u;
+        if (diff < 0) diff += ring;
+        const int mapped = base - diff;
+        if (mapped < s || mapped < valid_floor_pos || mapped > base) return false;
+    }
+    return true;
+}
+// [W78_T3B_POLICY_END]
+} // namespace w78_t3b
 class NemoChonkEngine {
 public:
     static constexpr int MAX_SPEC_K = 16;
@@ -243,6 +1040,7 @@ public:
         int top_logprobs_k);
     int mtp_kv_pos() const { return mtp_kv_pos_; }
     int mtp_dig_window() const noexcept { return mtp_dig_window_; }
+    int mtp_dig_sink() const noexcept { return mtp_dig_sink_; }
     int mtp_idx_cap() const noexcept { return mtp_idx_cap_; }
     int mtp_kv_cap() const noexcept { return mtp_kv_cap_; }
     int mtp_window_tokens() const noexcept { return mtp_window_tokens_; }
@@ -565,6 +1363,96 @@ public:
         bool has_slab, bool sid_prune_on, int total_pos, int slab_rows) noexcept {
         return has_slab && !sid_prune_on && total_pos > 0 && slab_rows > 0 && total_pos <= slab_rows;
     }
+    // Wave-77 F4C: V4 3x2 rtr_ro macro pass eligibility & default-OFF invariant.
+    static constexpr bool v4_macro_rtr_ro_eligible(
+        bool flag_enabled,
+        bool v4_allow_macro,
+        bool v4_loop_enabled,
+        bool v4_readonly_ghost,
+        bool gdp_deltalog_active,
+        bool bank_p2_loaded,
+        bool wide_res_fp24,
+        bool core_v7_40blk) noexcept {
+        return flag_enabled && v4_allow_macro && v4_loop_enabled &&
+               v4_readonly_ghost && gdp_deltalog_active && bank_p2_loaded &&
+               wide_res_fp24 && core_v7_40blk;
+    }
+    static constexpr bool v4_macro_effort_tier_allows(v4_nested::V4EffortTier tier) noexcept {
+        return tier == v4_nested::V4EffortTier::High ||
+               tier == v4_nested::V4EffortTier::Max ||
+               tier == v4_nested::V4EffortTier::Persistent;
+    }
+    // Wave-77 Deliverable 2: MTP-4b RWF + Wiener logit fusion helpers (0 B VRAM when defaults 0.0 / 1.0).
+    static constexpr float kMtpRwfValidFloor = -1.0e30f;
+    static inline float clamp_mtp_rwf_w(float w) noexcept {
+        if (!std::isfinite(w)) return 0.0f;
+        return std::clamp(w, 0.0f, 0.25f);
+    }
+    static inline float clamp_wiener_alpha(float a) noexcept {
+        if (!std::isfinite(a)) return 1.0f;
+        return std::clamp(a, 0.5f, 1.0f);
+    }
+    static inline void rwf_wiener_fuse_full_cpu(
+        const float* z_trunk,
+        const float* z_mtp,
+        float* z_out,
+        int V,
+        float rwf_w_raw,
+        float wiener_alpha_raw) noexcept {
+        if (!z_trunk || !z_out || V <= 0) return;
+        const float w = clamp_mtp_rwf_w(rwf_w_raw);
+        const float a = clamp_wiener_alpha(wiener_alpha_raw);
+        if (w == 0.0f && a == 1.0f) {
+            if (z_out != z_trunk) std::memcpy(z_out, z_trunk, size_t(V) * sizeof(float));
+            return;
+        }
+        const bool blend = (w > 0.0f && z_mtp != nullptr);
+        const float one_m_w = 1.0f - w;
+        for (int v = 0; v < V; ++v) {
+            float z = z_trunk[v];
+            if (blend) {
+                const float zm = z_mtp[v];
+                if (std::isfinite(zm) && zm > kMtpRwfValidFloor) {
+                    z = one_m_w * z + w * zm;
+                }
+            }
+            z_out[v] = (a != 1.0f) ? (a * z) : z;
+        }
+    }
+    static inline void rwf_wiener_fuse_dh16_cpu(
+        const float* z_trunk,
+        const float* z_mtp_dh16,
+        const uint32_t* local_to_global,
+        float* z_out,
+        int V,
+        int dh16_v,
+        float rwf_w_raw,
+        float wiener_alpha_raw) noexcept {
+        if (!z_trunk || !z_out || V <= 0) return;
+        const float w = clamp_mtp_rwf_w(rwf_w_raw);
+        const float a = clamp_wiener_alpha(wiener_alpha_raw);
+        if (w == 0.0f && a == 1.0f) {
+            if (z_out != z_trunk) std::memcpy(z_out, z_trunk, size_t(V) * sizeof(float));
+            return;
+        }
+        if (a != 1.0f) {
+            for (int v = 0; v < V; ++v) z_out[v] = a * z_trunk[v];
+        } else if (z_out != z_trunk) {
+            std::memcpy(z_out, z_trunk, size_t(V) * sizeof(float));
+        }
+        if (w > 0.0f && z_mtp_dh16 != nullptr && local_to_global != nullptr && dh16_v > 0) {
+            const float one_m_w = 1.0f - w;
+            const float aw = a * w;
+            for (int li = 0; li < dh16_v; ++li) {
+                const uint32_t gid = local_to_global[li];
+                if (gid >= static_cast<uint32_t>(V)) continue;
+                const float zm = z_mtp_dh16[li];
+                if (std::isfinite(zm) && zm > kMtpRwfValidFloor) {
+                    z_out[gid] = one_m_w * z_out[gid] + aw * zm;
+                }
+            }
+        }
+    }
     // Bulk VRAM stage of the DSA layer's visible K4V2 rows before the prefill sparse-MQA launch
     // (NEFON_DSA_MQA_VRAM_STAGE: unset/-1 = auto i.e. on when the KV cache lives in zero-copy
     // host RAM and either the 8M pageable path is off or the driver-pinned native KV pool is active;
@@ -731,6 +1619,10 @@ public:
     bool gdp_wy_shadow_active() const noexcept { return gdp_wy_shadow_active_; }
     bool gdp_deltalog_active() const noexcept { return gdp_deltalog_active_; }
     int gdp_deltalog_max_m() const noexcept { return gdp_deltalog_max_m_; }
+    bool v4_macro_rtr_ro_active() const noexcept { return v4_macro_rtr_ro_active_; }
+    float v4_macro_tau() const noexcept { return v4_macro_tau_; }
+    float mtp_rwf_w() const noexcept { return mtp_rwf_w_; }
+    float wiener_alpha() const noexcept { return wiener_alpha_; }
     int gdp_wy_committed_idx() const noexcept { return gdp_wy_host_committed_idx_; }
     bool page_balsa64_active() const noexcept { return page_balsa64_active_; }
     int page_balsa64_max_pages() const noexcept { return pb64_max_pages_; }
@@ -902,6 +1794,15 @@ private:
     };
     static constexpr int PROF_EVENT_CAP = 768;
 
+    // Wave-77B: one HSA AQL replay session per graph cache entry (non-null => replay_sync() instead of cudaGraphLaunch).
+    // It is destroyed with the entry, which the destroy_*_graphs() calls do before moe_pool_.release() and arena_.release().
+#if NEFON_ENGINE_AQL_REPLAY
+    using AqlSession = hf::nemochonk::aql_replay::AqlReplaySession;
+#else
+    struct AqlSession {}; // no HSA runtime: the slots stay empty and every graph runs through cudaGraphLaunch
+#endif
+    using AqlSessionPtr = std::unique_ptr<AqlSession>;
+
     struct M1WholeGraphEntry {
         cudaGraphExec_t exec = nullptr;
         int regime = -1;
@@ -917,7 +1818,10 @@ private:
         bool v4_active = true;
         int v4_k_micro = 1;
         float v4_gate_tau = -1.0f;
+        int dual_zone_hot_rows = 0; // Wave-78 Track 3B: hot_prefix_end baked into graph (0 = single-zone PCIe)
+        bool sid64_active = false;  // Wave-78 Track 3B: GpuSid64 + AnchorDelta-Sub15 captured in graph
         uint64_t last_use = 0;
+        aql_wire::Slot<AqlSession> aql;
     };
     static constexpr int M1_WHOLE_GRAPH_CACHE_SLOTS = 16;
 
@@ -932,6 +1836,7 @@ private:
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
         uint64_t last_use = 0;
+        aql_wire::Slot<AqlSession> aql;
     };
     static constexpr int MTP_DRAFT_GRAPH_CACHE_SLOTS = 8;
 
@@ -947,6 +1852,7 @@ private:
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
         uint64_t last_use = 0;
+        aql_wire::Slot<AqlSession> aql;
     };
     static constexpr int MTP_CHAIN_GRAPH_CACHE_SLOTS = 16;
 
@@ -970,6 +1876,7 @@ private:
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
         uint64_t last_use = 0;
+        aql_wire::Slot<AqlSession> aql;
     };
     static constexpr int TURBO_V3_GRAPH_CACHE_SLOTS = 16;
 
@@ -993,7 +1900,10 @@ private:
         bool v4_active = true;
         int v4_k_micro = 1;
         float v4_gate_tau = -1.0f;
+        int dual_zone_hot_rows = 0; // Wave-78 Track 3B: hot_prefix_end baked into graph (0 = single-zone PCIe)
+        bool sid64_active = false;  // Wave-78 Track 3B: GpuSid64 + AnchorDelta-Sub15 captured in graph
         uint64_t last_use = 0;
+        aql_wire::Slot<AqlSession> aql;
     };
     static constexpr int VERIFY_GRAPH_CACHE_SLOTS = 16;
 
@@ -1200,12 +2110,26 @@ private:
         size_t scratch_avail_bytes, bool lora_tmp_in_scratch) const;
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void mtp_advance_cursor(int delta) noexcept;
+    int mtp_prefill_sink_end() const noexcept {
+        if (mtp_window_tokens_ > 0 || batch_slab_mode_ || in_guest_mode_) return 0;
+        if (mtp_kv_is_ring() && dig_mtp_active() && mtp_dig_sink_ > 0 && mtp_dig_sink_ < mtp_dig_window_) {
+            return mtp_dig_sink_;
+        }
+        return 0;
+    }
     int mtp_prefill_skip_before(int end) const noexcept {
         if (end < 0) return 0;
-        const int window = mtp_window_tokens_ > 0 ? mtp_window_tokens_ :
-            (mtp_kv_is_ring() && dig_mtp_active() && !batch_slab_mode_ && !in_guest_mode_
-                ? mtp_dig_window_ : 0);
-        return window > 0 ? std::max(0, end - 1 - window) : 0;
+        if (mtp_window_tokens_ > 0) {
+            return std::max(0, end - 1 - mtp_window_tokens_);
+        }
+        if (mtp_kv_is_ring() && dig_mtp_active() && !batch_slab_mode_ && !in_guest_mode_ && mtp_dig_window_ > 0) {
+            int sink_end = 0;
+            int tail_start = 0;
+            if (w78_t3a::dig_mtp_prefill_skip_window(end, mtp_dig_window_, mtp_dig_sink_, sink_end, tail_start)) {
+                return tail_start;
+            }
+        }
+        return 0;
     }
     void mtp_populate_prefill_slice(
         const int64_t* tokens, const float* d_h_prev, int count, int window_start, bool apply_window);
@@ -2003,8 +2927,13 @@ private:
     }
     int mtp_kv_pos_ = 0;
     int mtp_dig_window_ = 0;
+    int mtp_dig_sink_ = 0;
     int mtp_idx_cap_ = 0;
     int mtp_kv_cap_ = 0;
+    bool mtp_kv_outside_arena_ = false;
+    size_t mtp_kv_alloc_bytes_ = 0;
+    bool mtp_idx_outside_arena_ = false;
+    size_t mtp_idx_alloc_bytes_ = 0;
     int mtp_window_tokens_ = 0;
     bool mtp_window_batch_ = false;
     uint64_t mtp_window_gen_ = 0;
@@ -2014,7 +2943,9 @@ private:
     int mtp_kv_logical_pos_ = 0;
     int mtp_kv_valid_begin_ = 0;
     bool mtp_window_draft_blocked_ = false;
-    int32_t* d_mtp_idx_pos_ = nullptr; // [MAX_SPEC_K + 2] ring write + clamped score pos (only when dig_mtp_active())
+    int32_t* d_mtp_idx_pos_ = nullptr; // [MAX_SPEC_K + 3]: [0..K] ring write, [K+1] score pos, [K+2] valid_floor_pos (P1-3)
+    int32_t mtp_dig_valid_floor_pos_ = 0;  // Logical floor for cleared DIG-MTP ring after restore/load (0 = full history valid)
+    void set_mtp_dig_valid_floor(int floor_pos) noexcept;
     int mtp_draft_k_ = 3;
     int verify_k_max_ = 3;
     int runtime_max_spec_k_ = DEFAULT_MAX_SPEC_K;
@@ -2097,6 +3028,9 @@ private:
     int      hot_vram_tier_tokens_ = 0;
     bool     hot_vram_tier_active_ = false;
     bool     hot_vram_tier_spilled_ = false;
+    bool     hot_vram_rearm_pending_ = false;
+    bool     dsa_dual_zone_idx_ = true;             // Wave-78 Track 3B D1: NEFON_DSA_DUAL_ZONE_IDX (default 1)
+    int      hot_vram_dual_zone_valid_rows_ = 0;    // Strict valid watermark [0..H) mirrored in d_dsa_idx_k_hot_ post-spill
     bool     dsa_mqa_cpu_avx512_explicit_ = false;
     uint8_t* d_dsa_idx_k_hot_ = nullptr;
     uint8_t* h_dsa_kv_hot_ = nullptr;
@@ -2141,6 +3075,9 @@ private:
 
     // Native-Linux pack / F + Wave-75 (NEFON_KV_NATIVE_PIN + NEFON_IDX_NATIVE_PIN):
     // Driver-allocated noncoherent mapped pools readable & writable directly by the GPU up to 8M.
+    // Wave-79: opt-in HugePagePinnedPool (NEFON_KV_HUGEPAGE_PIN=1) for 2-MiB PDB0 MTYPE_NC pools.
+    hf::nemochonk::hugepage_pin::HugePagePinnedPool kv_native_hugepage_pool_;
+    hf::nemochonk::hugepage_pin::HugePagePinnedPool idx_native_hugepage_pool_;
     uint8_t* d_dsa_kv_pageable_ = nullptr;      // device address of h_dsa_kv_pageable_, nullptr = unpinned mmap
     uint8_t* d_dsa_idx_k_pageable_ = nullptr;   // device address of h_dsa_idx_k_pageable_, nullptr = unpinned mmap
     bool kv_native_noncoherent_ = false;        // actual flag granted by hipHostMalloc for KV pool
@@ -2148,11 +3085,70 @@ private:
     bool hot_kv_noncoherent_ = false;           // actual flag granted by hipHostMalloc for h_dsa_kv_hot_
     bool kv_native_writes_pending_ = false;     // GPU stored KV rows CPU has not waited for yet
     bool idx_native_writes_pending_ = false;    // GPU stored idx rows CPU has not waited for yet
-    // Wave-75 P1-C: outside-arena VRAM idx slab (default 36 MiB = 2 x 262,144 x 72 B ping-pong, 0 evicted experts).
+    // Wave-75 P1-C: outside-arena VRAM idx slab (default 72 MiB = 1M single-shot, 0 evicted experts).
+    // Wave-78 Track 3B D2: opt-in NEFON_DSA_SID64_DECODE=1 carves GpuSid64 + AnchorDelta-Sub15 inside d_vram_idx_slab_.
     uint8_t* d_vram_idx_slab_ = nullptr;
     size_t vram_idx_slab_bytes_ = 0;
-    int vram_idx_slab_single_rows_ = 0;         // total rows fitting in one full slab shot (524K @ 36 MiB, 1M @ 72 MiB)
+    size_t vram_idx_slab_prefill_bytes_ = 0;
+    int vram_idx_slab_single_rows_ = 0;         // total rows fitting in one full prefill slab shot
     int vram_idx_slab_mib_ = 0;
+    bool dsa_sid64_decode_ = false;             // NEFON_DSA_SID64_DECODE (default 0 opt-in)
+    bool sid64_active_ = false;
+    bool sid64_rollback_pending_ = false;
+    bool sid64_prefill_is_final_chunk_ = false;
+    w78_t3b::Sid64SlabPlan sid64_plan_{};
+    std::vector<int32_t> sid64_host_built_blocks_;
+
+    int8_t* sid64_centroids_layer(int idx_o) const noexcept {
+        return (sid64_active_ && d_vram_idx_slab_ && idx_o >= 0 && idx_o < sid64_plan_.num_layers)
+            ? reinterpret_cast<int8_t*>(d_vram_idx_slab_ + sid64_plan_.centroids_off +
+                                        size_t(idx_o) * sid64_plan_.centroids_layer_stride)
+            : nullptr;
+    }
+    Sid64Meta8* sid64_meta8_layer(int idx_o) const noexcept {
+        return (sid64_active_ && d_vram_idx_slab_ && idx_o >= 0 && idx_o < sid64_plan_.num_layers)
+            ? reinterpret_cast<Sid64Meta8*>(d_vram_idx_slab_ + sid64_plan_.meta8_off +
+                                            size_t(idx_o) * sid64_plan_.meta8_layer_stride)
+            : nullptr;
+    }
+    uint16_t* sid64_anc_bmax_layer(int idx_o) const noexcept {
+        return (sid64_active_ && d_vram_idx_slab_ && idx_o >= 0 && idx_o < sid64_plan_.num_layers)
+            ? reinterpret_cast<uint16_t*>(d_vram_idx_slab_ + sid64_plan_.anc_bmax_off +
+                                          size_t(idx_o) * sid64_plan_.anc_bmax_layer_stride)
+            : nullptr;
+    }
+    Sid64AnchorQ* sid64_anc_q_layer(int idx_o) const noexcept {
+        return (sid64_active_ && d_vram_idx_slab_ && idx_o >= 0 && idx_o < sid64_plan_.num_layers)
+            ? reinterpret_cast<Sid64AnchorQ*>(d_vram_idx_slab_ + sid64_plan_.anc_q_off +
+                                              size_t(idx_o) * sid64_plan_.anc_q_layer_stride)
+            : nullptr;
+    }
+    int32_t* sid64_prev_topk_layer(int idx_o) const noexcept {
+        return (sid64_active_ && d_vram_idx_slab_ && idx_o >= 0 && idx_o < sid64_plan_.num_layers)
+            ? reinterpret_cast<int32_t*>(d_vram_idx_slab_ + sid64_plan_.prev_topk_off +
+                                         size_t(idx_o) * sid64_plan_.prev_topk_layer_stride)
+            : nullptr;
+    }
+    Sid64LayerCtrl* sid64_ctrl_layer(int idx_o) const noexcept {
+        return (sid64_active_ && d_vram_idx_slab_ && idx_o >= 0 && idx_o < sid64_plan_.num_layers)
+            ? reinterpret_cast<Sid64LayerCtrl*>(d_vram_idx_slab_ + sid64_plan_.ctrl_off +
+                                                size_t(idx_o) * sid64_plan_.ctrl_layer_stride)
+            : nullptr;
+    }
+    int32_t* sid64_active_blocks_ptr() const noexcept {
+        return (sid64_active_ && d_vram_idx_slab_)
+            ? reinterpret_cast<int32_t*>(d_vram_idx_slab_ + sid64_plan_.active_blocks_off)
+            : nullptr;
+    }
+    float* sid64_warm_tau_ptr() const noexcept {
+        return (sid64_active_ && d_vram_idx_slab_)
+            ? reinterpret_cast<float*>(d_vram_idx_slab_ + sid64_plan_.warm_tau_off)
+            : nullptr;
+    }
+    void reset_sid64_state() noexcept;
+    void clamp_sid64_for_rollback(int target_pos, bool defer_device_clamp) noexcept;
+    void ensure_sid64_built_for_decode(int cur_pos);
+    void sid64_note_decode_built(int end_pos) noexcept;
 
     bool kv_native_pool_active() const noexcept {
         return d_dsa_kv_pageable_ != nullptr && pageable_8m_runtime_active() &&
@@ -2178,6 +3174,7 @@ private:
 
     void activate_hot_vram_tier_pointers() noexcept;
     void activate_pageable_8m_pointers() noexcept;
+    void rearm_hot_vram_tier_from_spilled();
     void maybe_spill_hot_tier_to_pageable(int needed_end);
     void spill_hot_tier_to_pageable(int valid_rows);
     int psr_cap_ = 0;
@@ -2558,6 +3555,21 @@ private:
     bool last_restore_had_evicted_ = false;
     std::string pci_bus_id_;
 
+    // ---- Wave-77B: Frontier-1 HSA AQL replay of the decode graphs (NEFON_AQL_REPLAY=0..3, default 0 = untouched) ----
+    aql_wire::Policy aql_{};
+    aql_replay::PciBdf aql_target_pci_{}; // the HIP device's BDF; every HSA queue and code object binds to it
+    void init_aql_replay();               // env + PCI BDF; logs one line when active
+    // Before cudaStreamBeginCapture: a session whose snapshot function packs COV5 kernargs during capture, or null when
+    // this graph kind stays on cudaGraphLaunch (plan and snapshot are left untouched then).
+    AqlSessionPtr aql_begin_capture(aql_wire::Kind kind, hf::any_order::ExportedGraphPlan* plan,
+                                     hf::any_order::KernargSnapshotFn* snapshot_fn);
+    // After cudaGraphInstantiate: compiles the exported plan, or logs once and keeps cudaGraphLaunch for this kind.
+    void aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr sess, const hf::any_order::ExportedGraphPlan& plan,
+                         aql_wire::Slot<AqlSession>& slot);
+    // replay_sync() when the entry has a session (stream_ drained first), else cudaGraphLaunch. A failed replay drops the
+    // session and launches the graph instead.
+    void launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGraphExec_t exec, const char* kind);
+
     // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs (with fixed-size LRU caches)
     bool use_m1_graphs_ = false;
     bool use_mtp_graphs_ = false;
@@ -2644,8 +3656,10 @@ private:
     uint64_t mtp_graph_launches_ = 0;
     uint64_t mtp_chain_launches_ = 0;
     VerifyGraphEntry verify_graph_cache_[MAX_SPEC_K + 2][VERIFY_GRAPH_CACHE_SLOTS] = {};
+    VerifyGraphEntry verify_macro_r2_graph_cache_[MAX_SPEC_K + 2][VERIFY_GRAPH_CACHE_SLOTS] = {};
     uint64_t verify_graph_clock_ = 0;
     uint64_t verify_graph_launches_ = 0;
+    uint64_t verify_macro_r2_graph_launches_ = 0;
     BatchGraphEntry batch_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_GRAPH_CACHE_SLOTS] = {};
     uint64_t batch_graph_clock_ = 0;
     bool use_batch_mtp_graphs_ = true;            // NEFON_BATCH_MTP_GRAPHS
@@ -3000,6 +4014,42 @@ private:
     bool v4_adapter_fuse_ = true;
     bool v4_readonly_ghost_ = false;
     bool v4_dsa_ro_skip_kv_ = true;
+    // Wave-77 F4C: opt-in V4 3x2 rtr_ro macro-ready pass (0 B VRAM & 0 graph nodes when OFF).
+    bool v4_macro_rtr_ro_enabled_ = false;
+    bool v4_macro_rtr_ro_active_ = false;
+    float v4_macro_tau_ = 0.0f;
+    bool in_v4_macro_r2_ = false;
+    v4_nested::V4MacroBankDevice v4_bank_p2_{};
+    v4_nested::V4MacroBankDevice v4_bank_ref_{};
+    std::vector<int> v4_macro_nonpair_slot_by_gdp_ord_;
+    int v4_macro_num_nonpair_gdp_ = 0;
+    float* d_v4_macro_pre_gdp_state_ = nullptr;
+    float* d_v4_macro_pre_gdp_conv_ = nullptr;
+    float* d_v4_macro_gdp_dl_m0_ = nullptr;
+    size_t v4_macro_pre_gdp_state_bytes_ = 0;
+    size_t v4_macro_pre_gdp_conv_bytes_ = 0;
+    size_t v4_macro_gdp_dl_m0_bytes_ = 0;
+    float* d_v4_macro_x_entry_ = nullptr;
+    float* d_v4_macro_s_cur_ = nullptr;
+    void* d_v4_macro_tmp_ = nullptr;
+    size_t v4_macro_x_bytes_ = 0;
+    size_t v4_macro_tmp_bytes_ = 0;
+    int v4_macro_scratch_rows_ = 0;
+    uint8_t* d_v4_macro_row_mask_ = nullptr;
+    int32_t* d_v4_macro_escalate_flag_ = nullptr;
+    int32_t* h_v4_macro_escalate_flag_ = nullptr;
+    bool v4_macro_rtr_ro_step_active(int M) const noexcept;
+    void destroy_v4_macro_r2_graphs() noexcept;
+    void emit_v4_macro_r2_body(
+        int M, int past_len, bool v_sparse, bool v_hist11, int v_mqa_splits,
+        bool v_fused_argmax, bool v_skip_argmax, bool v_mtp_spec, bool v_greedy_commit);
+    // Wave-77 Deliverable 2: opt-in MTP-4b RWF + Wiener logit fusion (0 B VRAM when defaults 0.0 / 1.0).
+    float mtp_rwf_w_ = 0.0f;
+    float wiener_alpha_ = 1.0f;
+    int mtp_rwf_valid_row_ = -1;
+    void apply_mtp_rwf_wiener_if_enabled(
+        float* d_logits, int M, bool in_verify,
+        const float* d_mtp_dh16_logits = nullptr) const;
     struct SchnellspurBuffers {
         float*   d_pre_gdp       = nullptr;
         float*   d_pre_conv      = nullptr;

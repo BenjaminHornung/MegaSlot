@@ -1092,6 +1092,23 @@ NemoChonkEngine::BatchMtpVerifyResult engine_forward_batch_verify(
     }
 }
 
+// Wave-78 T2 (Neon #4 Bug V2): effort=max / persistent run the full V4 3x1 with every Wave-74/76A
+// fusion unlocked. can_fuse_c2_r3, fold_m2_wr and v4_fuse_combine all require tau == 0 (no
+// restore_rows / row_gate); the former 0.095f bought 0.0% early-stop post-spill (15800/28290 still
+// gate on !pageable_8m_runtime_active()) while spawning 16 restore kernels per round
+// (+0.9..1.2 ms/round). This matches v4_nested::resolve_v4_effort_policy(Max).pre_block2_tau == 0.
+// An explicit NEFON_V4_PRE_BLOCK2_TAU still wins inside the engine; NEFON_V4_MAX_AUTO_TAU
+// (0..1, default 0) is the opt-out back to a gated max.
+static float resolve_v4_max_auto_tau() noexcept {
+    static const float v = []() {
+        const char* s = hf::env::get("NEFON_V4_MAX_AUTO_TAU");
+        if (!s || !s[0]) return 0.0f;
+        const float f = std::strtof(s, nullptr);
+        return std::isfinite(f) ? std::clamp(f, 0.0f, 1.0f) : 0.0f;
+    }();
+    return v;
+}
+
 // Wave-64/65: map normalized reasoning_effort (+ persistent_mode) via v4_nested::parse_v4_effort_tier
 // to V4EffortTier, locked PreBlock2Gate effort scalar [0..1], and calibrated auto tau
 // (when NEFON_V4_PRE_BLOCK2_TAU is unset).
@@ -1112,7 +1129,7 @@ static hf::nemochonk::v4_nested::V4EffortTier resolve_v4_effort_scalar_and_tau(
         case V4EffortTier::Persistent:
         case V4EffortTier::Max:
             out_effort_scalar = 1.0f;
-            out_auto_tau      = 0.095f;
+            out_auto_tau      = resolve_v4_max_auto_tau();  // Wave-78 T2: 0.0f unlocks all V4 fusions
             break;
         case V4EffortTier::High:
             out_effort_scalar = 0.75f;
@@ -1990,6 +2007,8 @@ std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& 
     metric("gauge", "prefix_cache_cached_tokens", "Tokens currently cached in NemoChonk prefix KV ring.", double(snap.prefix_cache.cached_tokens));
     metric("counter", "prefix_cache_saved_tokens_total", "Cumulative prompt tokens saved by NemoChonk prefix cache.", double(snap.prefix_cache.saved_tokens));
     metric("counter", "prefix_cache_evictions_total", "NemoChonk prefix cache evictions.", double(snap.prefix_cache.evictions));
+    metric("counter", "mult_kv_shadow_candidates_total", "Prompt tokens whose >= 16-token context recurred earlier (Multiplicity-KV merge candidates; NEFON_MULT_KV_SHADOW=1).", double(snap.mult_kv_shadow_candidates_total));
+    metric("counter", "mult_kv_shadow_tokens_total", "Prompt tokens scanned by the Multiplicity-KV shadow telemetry (NEFON_MULT_KV_SHADOW=1).", double(snap.mult_kv_shadow_tokens_total));
     metric("counter", "prefix_cache_disk_hits_total", "NemoChonk prefix disk spill hits.", double(snap.prefix_cache.disk_hits));
     return o;
 }
@@ -2002,6 +2021,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     int mtp_draft_k)
     : engine_(engine), tok_(tok), chat_(tok), cfg_(cfg), session_file_(std::move(session_file)),
       pinned_lora_(cfg.pinned_lora),
+      mult_kv_shadow_(mult_kv_shadow_env_enabled(hf::env::get("NEFON_MULT_KV_SHADOW"))),
       living_core_(cfg_.living_core_dir, cfg_.living_core_readonly),
       gpu_telemetry_(cfg_.gpu_telemetry_file, cfg_.living_core_dir,
                      engine_.is_initialized() ? engine_.pci_bus_id() : std::string{}),
@@ -2031,6 +2051,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
         init_rc.clm_spec = cfg_.clm_spec_enabled;
         init_rc.clm_autosave = true;
         init_rc.think_budget = (cfg_.think_budget > 0) ? cfg_.think_budget : 0;
+        init_rc.nowait_bias = cfg_.nowait_bias;   // Wave-77B: live-tunable via /api/config (per-request body still wins)
         init_rc.default_effort = "high";
         if (tok_.vocab_size() > 0) {
             std::string def_eff = tok_.default_reasoning_effort();
@@ -2061,6 +2082,13 @@ NemoChonkHttpServer::NemoChonkHttpServer(
         std::fflush(stderr);
     }
     tool_wait_arb_.configure(toolwait_preempt_enabled(), toolwait_ttl_ms_from_env(), kDefaultGuestBudgetBytes);
+    if (mult_kv_shadow_.enabled()) {
+        std::fprintf(stderr,
+                     "[NemoChonkServer] NEFON_MULT_KV_SHADOW=1: token-repeat shadow telemetry on "
+                     "(match_len>=%u; zero KV mutation, zero logit change, zero GPU sync)\n",
+                     mult_kv_shadow_.match_len_min());
+        std::fflush(stderr);
+    }
     gpu_telemetry_.start();
     if (engine_.spill_enabled() && !engine_.spill_dir().empty()) {
         effort_log_path_ = (std::filesystem::path(engine_.spill_dir()) / "effort_log.bin").string();
@@ -2391,6 +2419,27 @@ const std::vector<int32_t>& NemoChonkHttpServer::ensure_nowait_tokens() {
         nowait_tokens_ = resolve_nowait_token_ids(tok_);
     });
     return nowait_tokens_;
+}
+
+// Wave-77B: opt-in NEFON_MULT_KV_SHADOW=1 per-request shadow log (see count_mult_kv_shadow_candidates).
+void NemoChonkHttpServer::log_mult_kv_shadow(uint64_t rid, const int64_t* ids, size_t n, size_t prefix_hit) {
+    try {
+        const MultKvShadowReport r = mult_kv_shadow_.record(ids, n, prefix_hit);
+        std::fprintf(stderr,
+                     "[NemoChonkServer] mult_kv_shadow rid=%llu prompt_tokens=%llu prefix_hit=%llu "
+                     "candidates=%llu spans=%llu est_kv_reduction=%.4f (match_len>=%u)\n",
+                     static_cast<unsigned long long>(rid),
+                     static_cast<unsigned long long>(r.prompt_tokens),
+                     static_cast<unsigned long long>(r.prefix_hit_tokens),
+                     static_cast<unsigned long long>(r.repeat_candidates),
+                     static_cast<unsigned long long>(r.repeat_spans),
+                     r.est_kv_reduction, mult_kv_shadow_.match_len_min());
+        std::fflush(stderr);
+    } catch (const std::exception& e) {
+        // Telemetry must never fail a request (only std::bad_alloc is possible here).
+        std::fprintf(stderr, "[NemoChonkServer] mult_kv_shadow rid=%llu skipped: %s\n",
+                     static_cast<unsigned long long>(rid), e.what());
+    }
 }
 
 int NemoChonkHttpServer::effective_max_ctx() const {
@@ -4287,6 +4336,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         plan_nemochonk_prefill(prompt_ids.size(), raw_prefix_hit, engine_.current_seq_len());
     const size_t prefix_hit = prefill_plan.prefix_hit;
     res.prefix_hit = prefix_hit;
+    if (mult_kv_shadow_.enabled()) {
+        log_mult_kv_shadow(rid, prompt_ids.data(), prompt_ids.size(), prefix_hit);
+    }
     telemetry_.set_prefill_base(prefix_hit, prompt_ids.size());
     if (live_turn_seq > 0) {
         live_monitor_.mark_prefill_base(live_turn_seq, prefix_hit);
@@ -5058,6 +5110,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     }();
     evict_planner_.capture_guard_enabled = evict_capture_guard;
     evict_planner_.reset_session();
+    // Wave-78 T2 + Carbon P1-6: key learned cost tables by dynamic hot-VRAM tier cap so
+    // lifted NEFON_8M_HOT_VRAM_TIER_TOKENS (e.g. 524K..2M) or 0 (always spilled) map cleanly.
+    static const int64_t evict_hot_tier_cap = []() -> int64_t {
+        const char* s = hf::env::get("NEFON_8M_HOT_VRAM_TIER_TOKENS");
+        if (!s || !s[0]) return CostBasedDraftPlanner::kRegimeHotTierMaxTokens;
+        const int64_t v = std::atoll(s);
+        return (v >= 0) ? std::min<int64_t>(v, 2097152) : CostBasedDraftPlanner::kRegimeHotTierMaxTokens;
+    }();
+    evict_planner_.set_hot_tier_max_tokens(evict_hot_tier_cap);
+    evict_planner_.set_context_regime(static_cast<int>(std::min<int64_t>(history.size(), int64_t{1} << 30)));
     auto& evict_planner = evict_planner_;
 
     const SuffixIndexLease suffix_lease(history, can_ngram);
@@ -5065,6 +5127,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     schnellspur::SchnellspurController schnellspur_ctrl;
     const bool sam_branch_enabled = can_ngram && hf::nemochonk::ch_dsg::sam_branch_spec_env_enabled();
     hf::nemochonk::ch_dsg::LiveTokenSAM token_sam;
+    // Wave-78 T2 (Bug E2, verified): build(history) only indexes the last max_window_tokens_ tokens
+    // (~17.8K of a 2 MiB cap: 335K -> corpus=17,824 in ~4 ms, pinned by test_w78_evict_regime_cpu),
+    // and per-step sync(history) extends incrementally, so a 335K-8M chat pays no full-history scan.
     if (sam_branch_enabled) {
         token_sam.build(history);
     }
@@ -5108,6 +5173,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     };
 
     while (emitted < max_new) {
+        evict_planner.set_context_regime(engine_.current_seq_len());
         if (persistent_enabled &&
             check_active_ctl_bit(active_ctl_, live_turn_seq, kActiveCtlCloseThinkBit)) {
             persistent_ctrl.disable_for_turn("close_think");
@@ -5458,15 +5524,22 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                         if (ss_done) {
                                             const int target_len = chunk_base_pos + 1 + c_consumed;
                                             if (engine_.current_seq_len() > target_len) {
-                                                (void)engine_.rollback_last_verify(c_consumed);
+                                                if (!engine_.rollback_last_verify(c_consumed)) {
+                                                    engine_.truncate_to(target_len);
+                                                }
                                             }
                                             break;
                                         }
                                         if (ss_mid_stop) {
                                             const int target_len = chunk_base_pos + c_consumed;
                                             if (engine_.current_seq_len() > target_len) {
-                                                if (c_consumed > 0) (void)engine_.rollback_last_verify(c_consumed - 1);
-                                                else engine_.truncate_to(target_len);
+                                                if (c_consumed > 0) {
+                                                    if (!engine_.rollback_last_verify(c_consumed - 1)) {
+                                                        engine_.truncate_to(target_len);
+                                                    }
+                                                } else {
+                                                    engine_.truncate_to(target_len);
+                                                }
                                             }
                                             break;
                                         }
@@ -7242,6 +7315,9 @@ void NemoChonkHttpServer::run_cohort_batch(
                 plan_nemochonk_prefill(prompt.size(), raw_prefix_hit, engine_.current_seq_len());
             const size_t prefix_hit = prefill_plan.prefix_hit;
             actual_reused = prefix_hit;
+            if (mult_kv_shadow_.enabled()) {
+                log_mult_kv_shadow(lead->rid, prompt.data(), prompt.size(), prefix_hit);
+            }
 
             telemetry_.begin_prefill(lead->rid, lead->is_anthropic, prompt.size());
             telemetry_.set_prefill_base(prefix_hit, prompt.size());
@@ -8361,6 +8437,7 @@ void NemoChonkHttpServer::run() {
             "gpu_telemetry"
         });
         if (engine_.has_mtp()) feats.push_back("mtp");
+        if (mult_kv_shadow_.enabled()) feats.push_back("mult_kv_shadow");
         if (cfg_.ngram_draft) feats.push_back("ngram_draft");
         if (engine_.has_runtime_lora()) {
             feats.push_back("runtime_lora");
@@ -8579,7 +8656,7 @@ void NemoChonkHttpServer::run() {
             {"mtp_draft_k", mtp_draft_k_},
             {"verify_k_max", engine_.verify_k_max()},
             {"verify_capacity", engine_.verify_capacity()},
-            {"nowait_bias", cfg_.nowait_bias},
+            {"nowait_bias", rc->nowait_bias},
             {"think_close_ramp", cfg_.think_close_ramp},
             {"mtp_think_exit_prob", cfg_.mtp_think_exit_prob},
             {"entropy_think_exit", cfg_.entropy_think_exit},
@@ -9192,6 +9269,8 @@ void NemoChonkHttpServer::run() {
         snap.clm_draft_hits_total = clm_draft_hits_.load();
         snap.clm_draft_accepts_total = clm_draft_accepts_.load();
         snap.clm_residual_fires_total = clm_residual_fires_.load();
+        snap.mult_kv_shadow_candidates_total = mult_kv_shadow_.candidates();
+        snap.mult_kv_shadow_tokens_total = mult_kv_shadow_.tokens();
         snap.busy = busy_.load();
         snap.seq_len = engine_.current_seq_len();
         snap.effective_max_context_tokens = effective_max_ctx();
@@ -9806,7 +9885,7 @@ void NemoChonkHttpServer::run() {
             body, RequestPriority::Normal);
         params.cache_breakpoints = cache_break_offsets;
         params.response_format = std::move(rf_spec);
-        params.nowait_bias = std::max(0.0f, json_float_or(body, "nowait_bias", cfg_.nowait_bias));
+        params.nowait_bias = std::max(0.0f, json_float_or(body, "nowait_bias", req_rc->nowait_bias));
         params.think_close_ramp = std::max(0.0f, json_float_or(body, "think_close_ramp", cfg_.think_close_ramp));
         params.mtp_think_exit_prob = std::clamp(json_float_or(body, "mtp_think_exit_prob", cfg_.mtp_think_exit_prob), 0.0f, 1.0f);
         params.entropy_think_exit = std::clamp(json_float_or(body, "entropy_think_exit", cfg_.entropy_think_exit), 0.0f, 2.0f);
@@ -10556,7 +10635,7 @@ void NemoChonkHttpServer::run() {
             body, RequestPriority::Normal);
         params.cache_breakpoints = cache_break_offsets;
         params.response_format = std::move(rf_spec);
-        params.nowait_bias = std::max(0.0f, json_float_or(body, "nowait_bias", cfg_.nowait_bias));
+        params.nowait_bias = std::max(0.0f, json_float_or(body, "nowait_bias", req_rc->nowait_bias));
         params.think_close_ramp = std::max(0.0f, json_float_or(body, "think_close_ramp", cfg_.think_close_ramp));
         params.mtp_think_exit_prob = std::clamp(json_float_or(body, "mtp_think_exit_prob", cfg_.mtp_think_exit_prob), 0.0f, 1.0f);
         params.entropy_think_exit = std::clamp(json_float_or(body, "entropy_think_exit", cfg_.entropy_think_exit), 0.0f, 2.0f);

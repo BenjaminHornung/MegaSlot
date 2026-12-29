@@ -683,6 +683,138 @@ __device__ __forceinline__ void dh16_dot_row_pair_exl3_ring256_w32(
     }
 }
 
+// W79B Rank #5B: FP16 h_lds + v_dot2_f32_f16 EXL3 ring256 dot product helpers for draft_head_16k.
+//   - Linear FP16 h_lds layout (r * 256 + lane * 8) accesses 8 lanes x 4 banks = 32 banks
+//     with ZERO bank conflicts via a single ds_load_b128 (16 B = 8 x FP16 vs 2x ds_load_b128 FP32).
+//   - Uses full-rate lm654_mul1_hash_u16 + v_sad_hi_u8 + v_pk_fma_f16 (0 v_mul_lo_u32)
+//     and v_dot2_f32_f16 (2x fewer MACs, 0 v_fma_mix_f32).
+template <uint32_t BPW, bool ALIGNED8>
+__device__ __forceinline__ float dh16_dot_row_exl3_ring256_dot2_w32(
+    const uint32_t* row_ptr,
+    const uint16_t* h_lds_f16,
+    uint32_t col8,
+    uint32_t num_rings,
+    const Dh16RingPerm<BPW>& perm) noexcept
+{
+    constexpr uint32_t kWprWords = (kLmHeadWeightsPerRing * BPW) / 32u;
+    float acc = 0.0f;
+
+    auto consume = [&](uint2 p, uint32_t r) {
+        const uint4 hv = *reinterpret_cast<const uint4*>(&h_lds_f16[(r << 8) + col8]);
+        uint32_t s[8];
+        dh16_extract_ring_states<BPW>(p, perm, s);
+        const uint32_t w01 = dh16_decode_mul1_pair_h2(s[0], s[1]);
+        const uint32_t w23 = dh16_decode_mul1_pair_h2(s[2], s[3]);
+        const uint32_t w45 = dh16_decode_mul1_pair_h2(s[4], s[5]);
+        const uint32_t w67 = dh16_decode_mul1_pair_h2(s[6], s[7]);
+        acc = lm654_dot2_f16_acc(w01, hv.x, acc);
+        acc = lm654_dot2_f16_acc(w23, hv.y, acc);
+        acc = lm654_dot2_f16_acc(w45, hv.z, acc);
+        acc = lm654_dot2_f16_acc(w67, hv.w, acc);
+    };
+
+    const uint32_t* rp = row_ptr;
+    if (num_rings >= 2u) {
+        uint2 a = dh16_load_ring_u2<BPW, ALIGNED8>(rp, perm.load_lane);
+        rp += kWprWords;
+        uint32_t r = 0u;
+        #pragma clang loop unroll(disable)
+        for (; r + 2u < num_rings; r += 2u) {
+            const uint2 b = dh16_load_ring_u2<BPW, ALIGNED8>(rp, perm.load_lane);
+            rp += kWprWords;
+            consume(a, r);
+            a = dh16_load_ring_u2<BPW, ALIGNED8>(rp, perm.load_lane);
+            rp += kWprWords;
+            consume(b, r + 1u);
+        }
+        if (r + 1u < num_rings) {
+            const uint2 b = dh16_load_ring_u2<BPW, ALIGNED8>(rp, perm.load_lane);
+            consume(a, r);
+            consume(b, r + 1u);
+        } else {
+            consume(a, r);
+        }
+    } else if (num_rings == 1u) {
+        const uint2 a = dh16_load_ring_u2<BPW, ALIGNED8>(rp, perm.load_lane);
+        consume(a, 0u);
+    }
+    return acc;
+}
+
+template <uint32_t BPW, bool ALIGNED8>
+__device__ __forceinline__ void dh16_dot_row_pair_exl3_ring256_dot2_w32(
+    const uint32_t* row_ptr0,
+    const uint32_t* row_ptr1,
+    const uint16_t* h_lds_f16,
+    uint32_t col8,
+    uint32_t num_rings,
+    const Dh16RingPerm<BPW>& perm,
+    float& acc0,
+    float& acc1) noexcept
+{
+    constexpr uint32_t kWprWords = (kLmHeadWeightsPerRing * BPW) / 32u;
+    acc0 = 0.0f;
+    acc1 = 0.0f;
+
+    auto consume_pair = [&](uint2 p0, uint2 p1, uint32_t r) {
+        const uint4 hv = *reinterpret_cast<const uint4*>(&h_lds_f16[(r << 8) + col8]);
+        uint32_t s0[8], s1[8];
+        dh16_extract_ring_states<BPW>(p0, perm, s0);
+        dh16_extract_ring_states<BPW>(p1, perm, s1);
+        const uint32_t w0_0 = dh16_decode_mul1_pair_h2(s0[0], s0[1]);
+        const uint32_t w0_1 = dh16_decode_mul1_pair_h2(s0[2], s0[3]);
+        const uint32_t w0_2 = dh16_decode_mul1_pair_h2(s0[4], s0[5]);
+        const uint32_t w0_3 = dh16_decode_mul1_pair_h2(s0[6], s0[7]);
+        const uint32_t w1_0 = dh16_decode_mul1_pair_h2(s1[0], s1[1]);
+        const uint32_t w1_1 = dh16_decode_mul1_pair_h2(s1[2], s1[3]);
+        const uint32_t w1_2 = dh16_decode_mul1_pair_h2(s1[4], s1[5]);
+        const uint32_t w1_3 = dh16_decode_mul1_pair_h2(s1[6], s1[7]);
+        acc0 = lm654_dot2_f16_acc(w0_0, hv.x, acc0);
+        acc0 = lm654_dot2_f16_acc(w0_1, hv.y, acc0);
+        acc0 = lm654_dot2_f16_acc(w0_2, hv.z, acc0);
+        acc0 = lm654_dot2_f16_acc(w0_3, hv.w, acc0);
+        acc1 = lm654_dot2_f16_acc(w1_0, hv.x, acc1);
+        acc1 = lm654_dot2_f16_acc(w1_1, hv.y, acc1);
+        acc1 = lm654_dot2_f16_acc(w1_2, hv.z, acc1);
+        acc1 = lm654_dot2_f16_acc(w1_3, hv.w, acc1);
+    };
+
+    const uint32_t* rp0 = row_ptr0;
+    const uint32_t* rp1 = row_ptr1;
+    if (num_rings >= 2u) {
+        uint2 a0 = dh16_load_ring_u2<BPW, ALIGNED8>(rp0, perm.load_lane);
+        uint2 a1 = dh16_load_ring_u2<BPW, ALIGNED8>(rp1, perm.load_lane);
+        rp0 += kWprWords;
+        rp1 += kWprWords;
+        uint32_t r = 0u;
+        #pragma clang loop unroll(disable)
+        for (; r + 2u < num_rings; r += 2u) {
+            const uint2 b0 = dh16_load_ring_u2<BPW, ALIGNED8>(rp0, perm.load_lane);
+            const uint2 b1 = dh16_load_ring_u2<BPW, ALIGNED8>(rp1, perm.load_lane);
+            rp0 += kWprWords;
+            rp1 += kWprWords;
+            consume_pair(a0, a1, r);
+            a0 = dh16_load_ring_u2<BPW, ALIGNED8>(rp0, perm.load_lane);
+            a1 = dh16_load_ring_u2<BPW, ALIGNED8>(rp1, perm.load_lane);
+            rp0 += kWprWords;
+            rp1 += kWprWords;
+            consume_pair(b0, b1, r + 1u);
+        }
+        if (r + 1u < num_rings) {
+            const uint2 b0 = dh16_load_ring_u2<BPW, ALIGNED8>(rp0, perm.load_lane);
+            const uint2 b1 = dh16_load_ring_u2<BPW, ALIGNED8>(rp1, perm.load_lane);
+            consume_pair(a0, a1, r);
+            consume_pair(b0, b1, r + 1u);
+        } else {
+            consume_pair(a0, a1, r);
+        }
+    } else if (num_rings == 1u) {
+        const uint2 ta0 = dh16_load_ring_u2<BPW, ALIGNED8>(rp0, perm.load_lane);
+        const uint2 ta1 = dh16_load_ring_u2<BPW, ALIGNED8>(rp1, perm.load_lane);
+        consume_pair(ta0, ta1, 0u);
+    }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2538,41 +2670,47 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
     __shared__ float s_wmax[BM][kDot2WavesPerWg];
     __shared__ int32_t s_widx[BM][kDot2WavesPerWg];
 
-    const bool x_aligned16 =
-        ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u) && ((h_stride_elems & 3u) == 0u);
-    if (x_aligned16) {
-        #pragma unroll
-        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-            const float4* x4 = reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * h_stride);
-            uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
-            #pragma unroll
-            for (uint32_t i = tid; i < kLmHeadHiddenDim / 4u; i += kDot2BlockSize) {
-                const float4 v = x4[i];
-                h4[i] = make_uint2(
-                    lm654_f32x2_to_f16x2_bits(v.x, v.y),
-                    lm654_f32x2_to_f16x2_bits(v.z, v.w));
-            }
-        }
-    } else {
+    // W79B Rank #3: Branchless float4 (global_load_b128) prologue with overlapped loads.
+    // D=3072 -> 768 float4s / 256 threads = 3 float4s/thread exact (0 tail branches, 0 scalar gld32).
+    // On gfx1100, global_load_b128 requires only 4B alignment (const float* is always 4B-aligned),
+    // so __builtin_memcpy lowers cleanly to global_load_b128 without UB even if h_stride % 4 != 0.
+    constexpr uint32_t kF4PerThread = (kLmHeadHiddenDim / 4u) / kDot2BlockSize; // 3
+    static_assert((kLmHeadHiddenDim % (4u * kDot2BlockSize)) == 0u,
+                  "kLmHeadHiddenDim must be divisible by 4 * kDot2BlockSize");
+    const uint32_t tid_u = tid & (kDot2BlockSize - 1u);
+    {
+        float4 v[BM][kF4PerThread];
         #pragma unroll
         for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
             const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
-            for (uint32_t i = tid; i < kLmHeadHiddenDim; i += kDot2BlockSize) {
-                h_lds[m][i] = __builtin_bit_cast(uint16_t, __float2half_rn(xm[i]));
+            #pragma unroll
+            for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                const uint32_t idx = k * kDot2BlockSize + tid_u;
+                __builtin_memcpy(&v[m][k], xm + (idx << 2), sizeof(float4));
             }
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+            #pragma unroll
+            for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                const uint32_t idx = k * kDot2BlockSize + tid_u;
+                h4[idx] = make_uint2(
+                    lm654_f32x2_to_f16x2_bits(v[m][k].x, v[m][k].y),
+                    lm654_f32x2_to_f16x2_bits(v[m][k].z, v[m][k].w));
+            }
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            s_wmax[m][wave] = -FLT_MAX;
+            s_widx[m][wave] = 0x7FFFFFFF;
         }
     }
     __syncthreads();
 
     const uint32_t row_base = lm654_readfirstlane_u32(wg_id * kLmHeadRowsPerWg + wave * kDot2RowsPerWave);
-
-    float best_v[BM];
-    int32_t best_i[BM];
-    #pragma unroll
-    for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-        best_v[m] = -FLT_MAX;
-        best_i[m] = 0x7FFFFFFF;
-    }
 
 #if NEFON_LM654_HAS_RAW_BUF_LOAD
     const lm654_buf_rsrc_t inv_rsrc = lm654_make_buf_rsrc(inv_perm);
@@ -2598,23 +2736,49 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
             sc1 = row_sc[srow1];
 #endif
         }
+        // Lockstep 5-stage butterfly sum reduction across all 2*BM accumulators (bit-identical
+        // per-(row, m) addition order to calling wave32_sum_reduce independently, 8x fewer lgkm0).
+        float s0[BM], s1[BM];
         #pragma unroll
         for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-            const float s0 = wave32_sum_reduce(acc0[m]);
-            const float s1 = wave32_sum_reduce(acc1[m]);
-            if (lane == 0u) {
-                const float v0 = s0 * sc0;
-                const float v1 = s1 * sc1;
+            s0[m] = acc0[m];
+            s1[m] = acc1[m];
+        }
+        auto swiz_step = [&]<uint32_t PAT>() {
+            float p0[BM], p1[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                p0[m] = wave32_xor_f32<PAT>(s0[m]);
+                p1[m] = wave32_xor_f32<PAT>(s1[m]);
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                s0[m] += p0[m];
+                s1[m] += p1[m];
+            }
+        };
+        swiz_step.template operator()<0x041Fu>();
+        swiz_step.template operator()<0x081Fu>();
+        swiz_step.template operator()<0x101Fu>();
+        swiz_step.template operator()<0x201Fu>();
+        swiz_step.template operator()<0x401Fu>();
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                const float v0 = s0[m] * sc0;
+                const float v1 = s1[m] * sc1;
                 if constexpr (WRITE_LOGITS) {
                     const bool r0 = (mask_reserved_992_995 != 0u && orig0 >= 992u && orig0 <= 995u);
                     const bool r1 = (mask_reserved_992_995 != 0u && orig1 >= 992u && orig1 <= 995u);
                     d_logits_out[static_cast<size_t>(m) * l_stride + orig0] = r0 ? -INFINITY : v0;
                     d_logits_out[static_cast<size_t>(m) * l_stride + orig1] = r1 ? -INFINITY : v1;
                 }
-                lm654_argmax_update(v0, orig0, mask_reserved_992_995, banned_tok, banned_tok2,
-                                    best_v[m], best_i[m]);
-                lm654_argmax_update(v1, orig1, mask_reserved_992_995, banned_tok, banned_tok2,
-                                    best_v[m], best_i[m]);
+                float bv = s_wmax[m][wave];
+                int32_t bi = s_widx[m][wave];
+                lm654_argmax_update(v0, orig0, mask_reserved_992_995, banned_tok, banned_tok2, bv, bi);
+                lm654_argmax_update(v1, orig1, mask_reserved_992_995, banned_tok, banned_tok2, bv, bi);
+                s_wmax[m][wave] = bv;
+                s_widx[m][wave] = bi;
             }
         }
     };
@@ -2645,9 +2809,7 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
             const uint32_t w1_2 = dh16_decode_mul1_pair_h2(s1[4], s1[5]);
             const uint32_t w1_3 = dh16_decode_mul1_pair_h2(s1[6], s1[7]);
             const uint32_t h_off = r * kLmHeadWeightsPerRing + col8;
-            #pragma unroll
-            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-                const uint4 hv = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
+            auto dot_m = [&](uint32_t m, uint4 hv) {
                 acc0[m] = lm654_dot2_f16_acc(w0_0, hv.x, acc0[m]);
                 acc0[m] = lm654_dot2_f16_acc(w0_1, hv.y, acc0[m]);
                 acc0[m] = lm654_dot2_f16_acc(w0_2, hv.z, acc0[m]);
@@ -2656,10 +2818,23 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
                 acc1[m] = lm654_dot2_f16_acc(w1_1, hv.y, acc1[m]);
                 acc1[m] = lm654_dot2_f16_acc(w1_2, hv.z, acc1[m]);
                 acc1[m] = lm654_dot2_f16_acc(w1_3, hv.w, acc1[m]);
-#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
-                __builtin_amdgcn_sched_barrier(0);
-#endif
+            };
+            // W79B Rank #3: Unblock 4x serial ds_load_b128 -> lgkmcnt(0) stalls!
+            // Keep running (best_v, best_i) in s_wmax/s_widx (-8 VGPRs) and batch 2-wide
+            // pipelined ds_load_b128 across m=0..BM-1 so LDS latency overlaps decode + dot2
+            // while staying strictly <= 96 VGPR (0/0 spills) with bit-identical dot2 order.
+            uint4 hv[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                hv[m] = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
             }
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                dot_m(m, hv[m]);
+            }
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
         };
 
         for (uint32_t j = 0u; j < kDot2RowsPerWave; j += 2u) {
@@ -2711,13 +2886,6 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
         run_tier.template operator()<4u>(w4_buf, g5_end_wg * kLmHeadRowsPerWg);
     }
 
-    if (lane == 0u) {
-        #pragma unroll
-        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-            s_wmax[m][wave] = best_v[m];
-            s_widx[m][wave] = best_i[m];
-        }
-    }
     __syncthreads();
     if (tid < static_cast<uint32_t>(BM)) {
         const uint32_t m = tid;
@@ -3340,7 +3508,7 @@ fused_dlc_gemv_lora_f16_w32_kernel(
 //   Uses MALL-cached global loads (NOT DLC=1) to stay hot in 96 MiB L3!
 //   h_lds = 12 KiB (D <= 3072) -> 4 WGs/CU = 51.2 KiB <= 64 KiB -> 16 waves/SIMD!
 // ============================================================================
-template <draft_head_16k::WeightFormat FMT, bool DICE_MODE = false>
+template <draft_head_16k::WeightFormat FMT, bool DICE_MODE = false, bool FP16_DOT2 = false>
 __global__ void __launch_bounds__(kDh16ThreadsPerWg, 4)
 draft_head_16k_stage1_kernel(
     const void* __restrict__ d_weights,
@@ -3365,7 +3533,8 @@ draft_head_16k_stage1_kernel(
     if (dh16_early_stopped(d_early_stop)) return;
     using WF = draft_head_16k::WeightFormat;
     constexpr bool kIsExl3 = (FMT == WF::Exl3_6b || FMT == WF::Exl3_5b || FMT == WF::Exl3_4b);
-    constexpr bool kSwizzleH = kIsExl3 || (FMT == WF::Bf16) || (FMT == WF::Fp16);
+    constexpr bool kUseFp16Dot2 = FP16_DOT2 && kIsExl3;
+    constexpr bool kSwizzleH = (!kUseFp16Dot2 && kIsExl3) || (FMT == WF::Bf16) || (FMT == WF::Fp16);
     constexpr uint32_t kBpw =
         (FMT == WF::Exl3_6b) ? 6u :
         (FMT == WF::Exl3_5b) ? 5u :
@@ -3379,7 +3548,9 @@ draft_head_16k_stage1_kernel(
     const uint32_t wg_x = blockIdx.x;
     const uint32_t m_idx = blockIdx.y;
 
-    __shared__ alignas(16) float h_lds[kDh16HdsCap];
+    // W79B Rank #5B: FP16_DOT2 halves h_lds from 12,288 B -> 6,144 B (6,240 B total vs 12,384 B).
+    using HdsElem = std::conditional_t<kUseFp16Dot2, uint16_t, float>;
+    __shared__ alignas(16) HdsElem h_lds[kDh16HdsCap];
     __shared__ float s_wmax[kDh16RowsPerWg];
     __shared__ uint32_t s_wgid[kDh16RowsPerWg];
     __shared__ float s_wsum[kDh16RowsPerWg];
@@ -3398,7 +3569,40 @@ draft_head_16k_stage1_kernel(
     const float* h_global = d_h_in + static_cast<size_t>(m_idx) * static_cast<size_t>(D);
     const bool use_h_lds = (D <= kDh16HdsCap);
     const bool d_ring256 = ((D & 255u) == 0u);
-    if (use_h_lds) {
+    if constexpr (kUseFp16Dot2) {
+        // Host launcher guarantees D <= kDh16HdsCap and (D & 255u) == 0u for FP16_DOT2=true.
+        if (!use_h_lds || !d_ring256) return;
+        const uint32_t tid_u = tid & (kDh16ThreadsPerWg - 1u);
+        uint2* h4 = reinterpret_cast<uint2*>(h_lds);
+        if (D == kDh16HdsCap) {
+            constexpr uint32_t kF4PerThread = (kDh16HdsCap / 4u) / kDh16ThreadsPerWg; // 3 exact
+            static_assert((kDh16HdsCap % (4u * kDh16ThreadsPerWg)) == 0u,
+                          "kDh16HdsCap must divide evenly by 4 * kDh16ThreadsPerWg");
+            float4 v[kF4PerThread];
+            #pragma unroll
+            for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                const uint32_t idx = k * kDh16ThreadsPerWg + tid_u;
+                __builtin_memcpy(&v[k], h_global + (idx << 2), sizeof(float4));
+            }
+            #pragma unroll
+            for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                const uint32_t idx = k * kDh16ThreadsPerWg + tid_u;
+                h4[idx] = make_uint2(
+                    lm654_f32x2_to_f16x2_bits(v[k].x, v[k].y),
+                    lm654_f32x2_to_f16x2_bits(v[k].z, v[k].w));
+            }
+        } else {
+            const uint32_t n_f4 = D >> 2;
+            for (uint32_t idx = tid_u; idx < n_f4; idx += kDh16ThreadsPerWg) {
+                float4 v;
+                __builtin_memcpy(&v, h_global + (idx << 2), sizeof(float4));
+                h4[idx] = make_uint2(
+                    lm654_f32x2_to_f16x2_bits(v.x, v.y),
+                    lm654_f32x2_to_f16x2_bits(v.z, v.w));
+            }
+        }
+        __syncthreads();
+    } else if (use_h_lds) {
         if constexpr (kSwizzleH) {
             if (d_ring256) {
                 for (uint32_t d = tid; d < D; d += kDh16ThreadsPerWg) {
@@ -3432,8 +3636,7 @@ draft_head_16k_stage1_kernel(
     float m_run = -INFINITY;
     float s_run = 0.0f;
 
-    auto update_row_stats = [&](uint32_t row, float acc) {
-        acc = wave32_sum_reduce(acc);
+    auto update_row_lane0 = [&](uint32_t row, float acc_sum) {
         if (lane == 0u) {
             const uint32_t gid = d_local_to_global[row];
             const bool masked =
@@ -3441,7 +3644,7 @@ draft_head_16k_stage1_kernel(
                 (banned_tok >= 0 && gid == static_cast<uint32_t>(banned_tok)) ||
                 (banned_tok2 >= 0 && gid == static_cast<uint32_t>(banned_tok2));
             if (!masked) {
-                float val = kHasScale ? (acc * d_row_scale[row]) : acc;
+                float val = kHasScale ? (acc_sum * d_row_scale[row]) : acc_sum;
                 if (d_logit_delta != nullptr) {
                     val += d_logit_delta[row];
                 }
@@ -3467,7 +3670,61 @@ draft_head_16k_stage1_kernel(
         }
     };
 
-    if constexpr (kIsExl3) {
+    auto update_row_stats = [&](uint32_t row, float acc) {
+        update_row_lane0(row, wave32_sum_reduce(acc));
+    };
+
+    auto update_row_pair_stats = [&](uint32_t row0, float acc0, uint32_t row1, float acc1) {
+        // Lockstep 5-stage butterfly reduction across both rows (bit-exact with 2x wave32_sum_reduce).
+        auto swiz2 = [&]<uint32_t PAT>() {
+            const float p0 = wave32_xor_f32<PAT>(acc0);
+            const float p1 = wave32_xor_f32<PAT>(acc1);
+            acc0 += p0;
+            acc1 += p1;
+        };
+        swiz2.template operator()<0x041Fu>();
+        swiz2.template operator()<0x081Fu>();
+        swiz2.template operator()<0x101Fu>();
+        swiz2.template operator()<0x201Fu>();
+        swiz2.template operator()<0x401Fu>();
+        update_row_lane0(row0, acc0);
+        update_row_lane0(row1, acc1);
+    };
+
+    if constexpr (kUseFp16Dot2) {
+        const uint32_t row_words = (D * kBpw) / 32u;
+        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w_bytes);
+        const uint32_t num_rings = D >> 8;
+        const uint32_t col8 = lane << 3;
+        const Dh16RingPerm<kBpw> perm = dh16_make_ring_perm<kBpw>(lane);
+        auto run_exl3_dot2 = [&]<bool ALIGNED8>() {
+            uint32_t row = row_start;
+            for (; row + row_stride < draft_vocab; row += 2u * row_stride) {
+                const uint32_t row1 = row + row_stride;
+                const uint32_t* wrow0 = w_u32 + static_cast<size_t>(row) * static_cast<size_t>(row_words);
+                const uint32_t* wrow1 = w_u32 + static_cast<size_t>(row1) * static_cast<size_t>(row_words);
+                float acc0, acc1;
+                dh16_dot_row_pair_exl3_ring256_dot2_w32<kBpw, ALIGNED8>(
+                    wrow0, wrow1, h_lds, col8, num_rings, perm, acc0, acc1);
+                update_row_pair_stats(row, acc0, row1, acc1);
+            }
+            if (row < draft_vocab) {
+                const uint32_t* wrow = w_u32 + static_cast<size_t>(row) * static_cast<size_t>(row_words);
+                const float acc = dh16_dot_row_exl3_ring256_dot2_w32<kBpw, ALIGNED8>(
+                    wrow, h_lds, col8, num_rings, perm);
+                update_row_stats(row, acc);
+            }
+        };
+        if constexpr (kBpw == 4u) {
+            run_exl3_dot2.template operator()<true>();
+        } else {
+            if (exl3_align8) {
+                run_exl3_dot2.template operator()<true>();
+            } else {
+                run_exl3_dot2.template operator()<false>();
+            }
+        }
+    } else if constexpr (kIsExl3) {
         const uint32_t row_words = (D * kBpw) / 32u;
         const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w_bytes);
         if (d_ring256) {
@@ -4863,6 +5120,18 @@ hipError_t launch_dola_apc_m654_kernel(
 
 namespace {
 
+// W79B Rank #5B: FP16 h_lds + v_dot2_f32_f16 gate for EXL3 draft_head_16k_stage1_kernel.
+// Default ON (max logit diff < 1e-3 on parity fixtures, max prob diff < 1e-4, 100% top-1
+// agreement on realistic RMSNorm hidden states). Set NEFON_DH16_DOT2=0 for FP32 rollback.
+static inline bool dh16_dot2_enabled() noexcept {
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_DH16_DOT2");
+        if (s && s[0] != '\0') return draft_head_16k::parse_draft_head_16k_flag(s);
+        return true;
+    }();
+    return en;
+}
+
 template <draft_head_16k::WeightFormat FMT, bool DICE_MODE = false>
 inline hipError_t launch_dh16_stage1(
     const void* d_weights,
@@ -4887,11 +5156,24 @@ inline hipError_t launch_dh16_stage1(
     int dice_row_seed_stride = 1,
     const float* d_logit_delta = nullptr) noexcept
 {
+    using WF = draft_head_16k::WeightFormat;
     const dim3 block(kDh16ThreadsPerWg, 1u, 1u);
     if (chunk_m == 1u) {
         const dim3 grid(num_part_wgs, 1u, 1u);
+        if constexpr (FMT == WF::Exl3_6b || FMT == WF::Exl3_5b || FMT == WF::Exl3_4b) {
+            if (dh16_dot2_enabled() && D <= kDh16HdsCap && (D & 255u) == 0u) {
+                hipLaunchKernelGGL(
+                    (draft_head_16k_stage1_kernel<FMT, DICE_MODE, true>), grid, block, 0, stream,
+                    d_weights, d_row_scale, d_local_to_global, d_h_chunk,
+                    D, draft_vocab, need_prob, num_part_wgs,
+                    mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
+                    d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
+                    d_dice_inv_temps, d_dice_pos_offsets, d_logit_delta);
+                return hipGetLastError();
+            }
+        }
         hipLaunchKernelGGL(
-            (draft_head_16k_stage1_kernel<FMT, DICE_MODE>), grid, block, 0, stream,
+            (draft_head_16k_stage1_kernel<FMT, DICE_MODE, false>), grid, block, 0, stream,
             d_weights, d_row_scale, d_local_to_global, d_h_chunk,
             D, draft_vocab, need_prob, num_part_wgs,
             mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,

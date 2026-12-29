@@ -260,9 +260,69 @@ __device__ __forceinline__ void stage1_bf16(const LoraTail& t, int group) {
 
 // INT8, one slot. h[m][r] = a_scale[r] * sum_i A[r][i] * x[m][i], or with the scales of the input groups inside the sum.
 // kLoraTailRanksI8 ranks per workgroup, all rows, 256 lanes per sum.
+// GROUPS is specialized out of the K-loop so the common ungrouped INT8 path emits zero gs loads, zero integer division,
+// zero 1.0f multiplies, and minimal live VGPRs. For any CH, lane `tid` visits `tid, tid + 256, tid + 512, ...` in identical
+// order, preserving bit-exact FP32 accumulation.
+template <bool GROUPS, int ROWS, int CH>
+__device__ __forceinline__ void sum_int8(const LoraSlotInt8& d, const float* x, int n, int last_row, int r0, int tid,
+                                         int n_groups, int grp_shift, float (&acc)[kLoraTailRanksI8][ROWS]) {
+    constexpr int Q = kLoraTailRanksI8;
+    const int n4 = n >> 2;
+    for (int k0 = 0; k0 < n4; k0 += CH * 256) {
+        uint32_t aw[Q][CH];
+        float gs[GROUPS ? Q : 1][GROUPS ? CH : 1];
+        float xv[ROWS][CH][4];
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            const int i = k0 + c * 256 + tid;
+            const uint32_t at = i < n4 ? static_cast<uint32_t>(i) : 0u;
+            const uint32_t g = GROUPS ? ((grp_shift >= 0) ? ((at << 2) >> grp_shift)
+                                                          : ((at << 2) / static_cast<uint32_t>(d.a_group)))
+                                      : 0u;
+#pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                const size_t r = static_cast<size_t>(min(r0 + q, d.rank - 1));
+                aw[q][c] = load<uint32_t>(base_of(d.a + r * n), at << 2);
+                if constexpr (GROUPS) gs[q][c] = load<float>(base_of(d.a_groups + r * n_groups), g << 2);
+            }
+#pragma unroll
+            for (int m = 0; m < ROWS; ++m) load4(base_of(x + static_cast<size_t>(min(m, last_row)) * n), at << 4, xv[m][c]);
+        }
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            const bool on = k0 + c * 256 + tid < n4;
+#pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                const uint32_t w = on ? aw[q][c] : 0u;
+                if constexpr (GROUPS) {
+                    const float g = gs[q][c];
+#pragma unroll
+                    for (int m = 0; m < ROWS; ++m) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) acc[q][m] = fmaf(i8_at(w, k), xv[m][c][k] * g, acc[q][m]);
+#if HF_LORA_AMD
+                        // Keep AMDGPU from hoisting all Q*ROWS*4 (x * g) temporaries simultaneously on ROWS >= 8.
+                        if constexpr (ROWS >= 8) asm volatile("" : "+v"(acc[q][m]));
+#endif
+                    }
+                } else {
+#pragma unroll
+                    for (int m = 0; m < ROWS; ++m) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) acc[q][m] = fmaf(i8_at(w, k), xv[m][c][k], acc[q][m]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <int ROWS, int CH>
 __device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
     constexpr int Q = kLoraTailRanksI8;
+    // Cap chunking on multi-row INT8 (ROWS >= 4) so the grouped branch never bloats VGPRs and ungrouped stays at high occupancy.
+    constexpr int kEffChNoGrp = (ROWS >= 4) ? 1 : CH;
+    constexpr int kEffChGrp   = (ROWS >= 4) ? 1 : CH;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n = t.in_dim, last_row = t.M - 1, r0 = group * Q;
     if (t.table[0] == nullptr) return;
     const LoraSlotInt8 d = load_row(static_cast<const LoraSlotInt8*>(t.table[0]) + t.slot);
@@ -270,52 +330,34 @@ __device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
     const bool wide_loads = (n & 3) == 0 && (reinterpret_cast<uintptr_t>(t.x) & 15u) == 0u && (reinterpret_cast<uintptr_t>(d.a) & 3u) == 0u;
     const bool groups = d.a_groups != nullptr && d.a_group > 0;
     const int n_groups = groups ? (n + d.a_group - 1) / d.a_group : 0;
+    const int grp_shift = (groups && (d.a_group & (d.a_group - 1)) == 0) ? __builtin_ctz(static_cast<unsigned>(d.a_group)) : -1;
     float acc[Q][ROWS];
 #pragma unroll
     for (int q = 0; q < Q; ++q)
 #pragma unroll
         for (int m = 0; m < ROWS; ++m) acc[q][m] = 0.0f;
     if (wide_loads) {
-        const int n4 = n >> 2;
-        for (int k0 = 0; k0 < n4; k0 += CH * 256) {
-            uint32_t aw[Q][CH];
-            float gs[Q][CH], xv[ROWS][CH][4];
+        if (groups) sum_int8<true, ROWS, kEffChGrp>(d, t.x, n, last_row, r0, tid, n_groups, grp_shift, acc);
+        else sum_int8<false, ROWS, kEffChNoGrp>(d, t.x, n, last_row, r0, tid, 0, -1, acc);
+    } else if (groups) {
+        for (int i = tid; i < n; i += 256)
 #pragma unroll
-            for (int c = 0; c < CH; ++c) {
-                const int i = k0 + c * 256 + tid;
-                const uint32_t at = i < n4 ? static_cast<uint32_t>(i) : 0u, g = groups ? (at << 2) / static_cast<uint32_t>(d.a_group) : 0u;
+            for (int q = 0; q < Q; ++q) {
+                const size_t r = static_cast<size_t>(min(r0 + q, d.rank - 1));
+                const float av = static_cast<float>(load<int8_t>(d.a + r * n + i));
+                const int gi = (grp_shift >= 0) ? (i >> grp_shift) : (i / d.a_group);
+                const float g = load<float>(d.a_groups + r * n_groups + gi);
 #pragma unroll
-                for (int q = 0; q < Q; ++q) {
-                    const size_t r = static_cast<size_t>(min(r0 + q, d.rank - 1));
-                    aw[q][c] = load<uint32_t>(base_of(d.a + r * n), at << 2);
-                    gs[q][c] = load<float>(base_of((groups ? d.a_groups : d.a_scale) + r * n_groups), g << 2); // n_groups = g = 0 without groups
-                }
-#pragma unroll
-                for (int m = 0; m < ROWS; ++m) load4(base_of(t.x + static_cast<size_t>(min(m, last_row)) * n), at << 4, xv[m][c]);
+                for (int m = 0; m < ROWS; ++m) acc[q][m] = fmaf(av, load<float>(t.x + static_cast<size_t>(min(m, last_row)) * n + i) * g, acc[q][m]);
             }
-#pragma unroll
-            for (int c = 0; c < CH; ++c) {
-                const bool on = k0 + c * 256 + tid < n4;
-#pragma unroll
-                for (int q = 0; q < Q; ++q) {
-                    const float g = groups ? gs[q][c] : 1.0f;
-                    const uint32_t w = on ? aw[q][c] : 0u;
-#pragma unroll
-                    for (int m = 0; m < ROWS; ++m)
-#pragma unroll
-                        for (int k = 0; k < 4; ++k) acc[q][m] = fmaf(i8_at(w, k), xv[m][c][k] * g, acc[q][m]);
-                }
-            }
-        }
     } else {
         for (int i = tid; i < n; i += 256)
 #pragma unroll
             for (int q = 0; q < Q; ++q) {
                 const size_t r = static_cast<size_t>(min(r0 + q, d.rank - 1));
                 const float av = static_cast<float>(load<int8_t>(d.a + r * n + i));
-                const float g = groups ? load<float>(d.a_groups + r * n_groups + i / d.a_group) : 1.0f;
 #pragma unroll
-                for (int m = 0; m < ROWS; ++m) acc[q][m] = fmaf(av, load<float>(t.x + static_cast<size_t>(min(m, last_row)) * n + i) * g, acc[q][m]);
+                for (int m = 0; m < ROWS; ++m) acc[q][m] = fmaf(av, load<float>(t.x + static_cast<size_t>(min(m, last_row)) * n + i), acc[q][m]);
             }
     }
     __shared__ float s_red[Q][ROWS][8];
@@ -389,13 +431,59 @@ __device__ __forceinline__ void add_ranks_bf16(const uint16_t* b, const float* h
             acc[3] += bf16_hi(w[1]) * hr;
         }
 }
+template <bool GROUPS>
+__device__ __forceinline__ void add_ranks_int8_loop(const LoraSlotInt8& d, const float* h, int out_dim, int first_col,
+                                                    int n_groups, uint32_t g_off, float (&acc)[4]) {
+    const int lane = threadIdx.x & 31;
+    const uint32_t off = static_cast<uint32_t>(lane) << 2;
+    const int8_t* row = d.b + first_col;
+    const float* scale = GROUPS ? d.b_groups : nullptr;
+    float h_lane = 0.0f, e_lane = 0.0f;
+    for (int r0 = 0; r0 < d.rank; r0 += kLoraChunk) {
+        const bool on = (r0 & ~31) + lane < d.rank;
+        if ((r0 & 31) == 0) {
+            h_lane = load<float>(base_of(h + r0), on ? off : 0u);
+            e_lane = load<float>(base_of(d.b_scale + r0), on ? off : 0u);
+        }
+        uint32_t w[kLoraChunk];
+        float g[GROUPS ? kLoraChunk : 1];
+#pragma unroll
+        for (int c = 0; c < kLoraChunk; ++c) {
+            row = base_of(row);
+            w[c] = load<uint32_t>(row, off);
+            row += (r0 + c + 1 < d.rank) ? out_dim : 0;
+            if constexpr (GROUPS) {
+                scale = base_of(scale);
+                g[c] = load<float>(scale, g_off);
+                scale += (r0 + c + 1 < d.rank) ? n_groups : 0;
+            }
+        }
+        const float hv = on ? h_lane * e_lane : 0.0f;
+#pragma unroll
+        for (int c = 0; c < kLoraChunk; ++c) {
+            const float hr = from_lane(hv, (r0 & 31) + c);
+            if constexpr (GROUPS) {
+                const float gc = g[c];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) acc[k] = fmaf(i8_at(w[c], k) * gc, hr, acc[k]);
+            } else {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) acc[k] = fmaf(i8_at(w[c], k), hr, acc[k]);
+            }
+        }
+    }
+}
 __device__ __forceinline__ void add_ranks_int8(const LoraSlotInt8& d, const float* h, int out_dim, int first_col, float (&acc)[4]) {
     const int lane = threadIdx.x & 31;
     const bool groups = d.b_groups != nullptr && d.b_group > 0;
-    const int n_groups = groups ? (out_dim + d.b_group - 1) / d.b_group : 0;
+    if (!groups) {
+        add_ranks_int8_loop<false>(d, h, out_dim, first_col, 0, 0u, acc);
+        return;
+    }
+    const int n_groups = (out_dim + d.b_group - 1) / d.b_group;
     const uint32_t off = static_cast<uint32_t>(lane) << 2;
     const int8_t* row = d.b + first_col;
-    if (groups && (d.b_group & 3) != 0) { // every column with its own scale: nobody quantises like this, slow but right
+    if ((d.b_group & 3) != 0) { // every column with its own scale: nobody quantises like this, slow but right
         for (int r = 0; r < d.rank; ++r) {
             const float hr = load<float>(base_of(h + r)) * load<float>(base_of(d.b_scale + r));
             const uint32_t w = load<uint32_t>(base_of(row + static_cast<size_t>(r) * out_dim), off);
@@ -407,34 +495,11 @@ __device__ __forceinline__ void add_ranks_int8(const LoraSlotInt8& d, const floa
         }
         return;
     }
-    const uint32_t g_off = groups ? (static_cast<uint32_t>(first_col + 4 * lane) / static_cast<uint32_t>(d.b_group)) << 2 : 0u;
-    const float* scale = groups ? d.b_groups : d.b_scale; // without groups the value is loaded and not used
-    float h_lane = 0.0f, e_lane = 0.0f;
-    for (int r0 = 0; r0 < d.rank; r0 += kLoraChunk) {
-        const bool on = (r0 & ~31) + lane < d.rank;
-        if ((r0 & 31) == 0) {
-            h_lane = load<float>(base_of(h + r0), on ? off : 0u);
-            e_lane = load<float>(base_of(d.b_scale + r0), on ? off : 0u);
-        }
-        uint32_t w[kLoraChunk];
-        float g[kLoraChunk];
-#pragma unroll
-        for (int c = 0; c < kLoraChunk; ++c) {
-            row = base_of(row);
-            scale = base_of(scale);
-            w[c] = load<uint32_t>(row, off);
-            g[c] = load<float>(scale, g_off);
-            row += (r0 + c + 1 < d.rank) ? out_dim : 0;
-            scale += (r0 + c + 1 < d.rank) ? n_groups : 0;
-        }
-        const float hv = on ? h_lane * e_lane : 0.0f;
-#pragma unroll
-        for (int c = 0; c < kLoraChunk; ++c) {
-            const float hr = from_lane(hv, (r0 & 31) + c), gc = groups ? g[c] : 1.0f;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) acc[k] = fmaf(i8_at(w[c], k) * gc, hr, acc[k]);
-        }
-    }
+    const uint32_t col = static_cast<uint32_t>(first_col + 4 * lane);
+    const uint32_t g_idx = ((d.b_group & (d.b_group - 1)) == 0)
+        ? (col >> __builtin_ctz(static_cast<unsigned>(d.b_group)))
+        : (col / static_cast<uint32_t>(d.b_group));
+    add_ranks_int8_loop<true>(d, h, out_dim, first_col, n_groups, g_idx << 2, acc);
 }
 
 // clamped_relu2 as in lora_clamped_relu2_scalar() (BF16) and lora_clamped_relu2_inv() (INT8). The two old kernels differ here.
