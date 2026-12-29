@@ -208,6 +208,10 @@ endif()
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
 target_compile_definitions(nefon_core PUBLIC NEFON_VERSION="${PROJECT_VERSION}")
 target_compile_definitions(nefon_core PUBLIC MEGASLOT_VERSION="${PROJECT_VERSION}")
+# Native-Linux pack / K: every file that includes httplib.h must see the same two values, because the linker keeps only one of the
+# inline server constructors. The default listen queue holds 5 connections. When more clients connect at once, the kernel drops the
+# request and the client repeats it one second later.
+target_compile_definitions(nefon_core PUBLIC CPPHTTPLIB_LISTEN_BACKLOG=128 CPPHTTPLIB_TCP_NODELAY=true)
 if(LIBCURL_FOUND)
     target_compile_definitions(nefon_core PUBLIC NEFON_HAS_CURL=1)
     target_include_directories(nefon_core PUBLIC ${LIBCURL_INCLUDE_DIRS})
@@ -1520,6 +1524,11 @@ if(BUILD_TESTING)
         csrc/nemochonk/nemochonk_aql_replay.cpp)
     target_include_directories(test_aql_replay_waves_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_aql_replay_waves_cpu COMMAND test_aql_replay_waves_cpu)
+
+    # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
+    add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
+    target_link_libraries(test_http_listen_burst_cpu PRIVATE nefon_core Threads::Threads)
+    add_test(NAME test_http_listen_burst_cpu COMMAND test_http_listen_burst_cpu)
 
     # GPU: native-linux pack / J, old residual kernel against the tail, byte by byte.
     add_executable(test_wide_res_tail_gpu tests/test_wide_res_tail_gpu.cu)
