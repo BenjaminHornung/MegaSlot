@@ -45,6 +45,9 @@ struct Exl3MultiKernelArgs {
 static_assert(offsetof(Exl3MultiKernelArgs, trellis) == 0 &&
               offsetof(Exl3MultiKernelArgs, y_f32) == any_order::kExl3MultiWritesOff &&
               offsetof(Exl3MultiKernelArgs, y_f16) == any_order::kExl3MultiWritesOff + 32 &&
+              offsetof(Exl3MultiKernelArgs, count) == any_order::kExl3MultiCountOff &&
+              offsetof(Exl3MultiKernelArgs, K) == any_order::kExl3MultiKOff &&
+              offsetof(Exl3MultiKernelArgs, total_N) == any_order::kExl3MultiTotalNOff &&
               offsetof(Exl3MultiKernelArgs, gdn_conv_w) == any_order::kExl3MultiGdnOff &&
               offsetof(Exl3MultiKernelArgs, gdn_conv_out) == any_order::kExl3MultiGdnOff + 16 &&
               sizeof(Exl3MultiKernelArgs) == any_order::kExl3MultiGdnOff + 40);

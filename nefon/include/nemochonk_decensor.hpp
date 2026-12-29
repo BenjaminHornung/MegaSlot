@@ -275,6 +275,10 @@ public:
     // dynamically switch between think and answer strengths without re-capture.
     void set_think_mode(bool in_think_mode, const DecensorConfig& cfg, cudaStream_t stream);
 
+    // Exact effective mode strength scalar used by both solo `set_think_mode(...)`
+    // and per-row heterogeneous batch packets (`BatchDecodePacket::decensor_mode_s`).
+    float effective_mode_strength(bool in_think_mode, const DecensorConfig& cfg) const noexcept;
+
     void launch_apply_bf16(
         void* d_x_bf16,
         int M,
@@ -292,7 +296,8 @@ public:
         cudaStream_t stream) const;
 
     // Graph-safe 3-stream wide_residual decensor (`post_block_stream_mean` hook).
-    // Reads `*d_mode_strength_` updated by `set_think_mode(...)`.
+    // Reads `*d_mode_strength_` updated by `set_think_mode(...)`, or per-row
+    // `d_row_mode_strength[m]` when `d_row_mode_strength != nullptr && mode_stride != 0`.
     void launch_apply_wide_res_f32(
         float* d_streams_f32,
         int M,
@@ -300,11 +305,15 @@ public:
         int block_idx,
         const DecensorConfig& cfg,
         cudaStream_t stream,
-        int read_limit_m = -1) const;
+        int read_limit_m = -1,
+        const float* d_row_mode_strength = nullptr,
+        int mode_stride = 0) const;
 
     // Graph-safe wide_residual decensor over the FP24 split planes
     // (`NEFON_WIDE_RES_FP24=1`) [Sprint-2D]. Reads `*d_mode_strength_` updated
-    // by `set_think_mode(...)`, so it stays capture-safe for M=1 decode graphs.
+    // by `set_think_mode(...)`, or per-row `d_row_mode_strength[m]` when
+    // `d_row_mode_strength != nullptr && mode_stride != 0`, so it stays capture-safe
+    // for both M=1 decode graphs and heterogeneous B=2..4 batch decode graphs.
     //
     // `d_stream_hi` / `d_stream_lo` are the two device planes described on
     // `apply_decensor_wide_res_fp24_cpu`. `read_limit_m < 0` processes all M
@@ -318,7 +327,9 @@ public:
         int block_idx,
         const DecensorConfig& cfg,
         cudaStream_t stream,
-        int read_limit_m = -1) const;
+        int read_limit_m = -1,
+        const float* d_row_mode_strength = nullptr,
+        int mode_stride = 0) const;
 
 private:
     bool prepare_launch(

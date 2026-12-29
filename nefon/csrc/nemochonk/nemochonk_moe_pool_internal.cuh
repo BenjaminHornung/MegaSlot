@@ -2631,6 +2631,10 @@ inline bool nc_exl3_env_moe_w2_2n_unified() {
     static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W2_2N_UNIFIED");
     return v;
 }
+inline bool nc_exl3_env_moe_w2_2n_pipe() {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W2_2N_PIPE");
+    return v;
+}
 inline bool nc_exl3_env_moe_sort_cnt_desc() {
     static const bool v = nc_exl3_env_bool_default1("NEFON_EXL3_MOE_SORT_CNT_DESC");
     return v;

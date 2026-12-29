@@ -200,7 +200,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_w81_gdp_router.cu
         PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
     )
-    # Wave-81: keep W2 2n and EXL3 split-K/multi TUs VOPD-free (preserves --lto-partitions=16 via APPEND).
+    # Wave-81/83: keep W2 2n and EXL3 split-K/multi TUs VOPD-free (preserves --lto-partitions=16 via APPEND).
+    # Keep default FP contraction enabled so hardware v_fma_f32 is emitted (removing -ffp-contract=off restores w75..w80c parity).
     foreach(_w81_novopd_tu
         csrc/nemochonk/nemochonk_moe_pool_w2_group_2n.cu
         csrc/exl3_sm86/moe_trellis_verify_sk_234.cu
@@ -208,7 +209,7 @@ if(NEFON_USE_HIP)
         csrc/exl3_sm86/moe_trellis_verify_sk_6_8_35.cu
         csrc/exl3_sm86/moe_trellis_verify_multi.cu)
         set_property(SOURCE ${_w81_novopd_tu} APPEND PROPERTY
-            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>")
+            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0>")
     endforeach()
     set_source_files_properties(
         csrc/nemochonk/nemochonk_v7_rdna3_kernels.cu
@@ -1723,6 +1724,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_w81_w80c_regression_fix_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w81_w80c_regression_fix_cpu COMMAND test_w81_w80c_regression_fix_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
+    add_executable(test_w83_sid64_mflashkv_fix_cpu tests/test_w83_sid64_mflashkv_fix_cpu.cpp)
+    target_include_directories(test_w83_sid64_mflashkv_fix_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w83_sid64_mflashkv_fix_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w83_sid64_mflashkv_fix_cpu COMMAND test_w83_sid64_mflashkv_fix_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
     add_executable(test_w79_hugepage_pin_cpu tests/test_w79_hugepage_pin_cpu.cpp)
     target_include_directories(test_w79_hugepage_pin_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(test_w79_hugepage_pin_cpu PRIVATE Threads::Threads)
@@ -1842,6 +1848,14 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w82_step0_mtp_cpu COMMAND test_w82_step0_mtp_cpu)
 
+    # CPU-only: Wave-83 Track 2 (V4 ring/DeltaLog in-graph sampled DICE commit + static nowait_bias + V4 Step-0 unlock).
+    add_executable(test_w83_v4_ingraph_dice_nowait_cpu tests/test_w83_v4_ingraph_dice_nowait_cpu.cpp)
+    target_include_directories(test_w83_v4_ingraph_dice_nowait_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w83_v4_ingraph_dice_nowait_cpu PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME test_w83_v4_ingraph_dice_nowait_cpu COMMAND test_w83_v4_ingraph_dice_nowait_cpu)
+
     # CPU-only: Wave-82 P07b DSA-STR 1-warp NoPE-DSA pointer-copy OOV rescue, DIG-MTP bounds & TVD=0 parity.
     add_executable(test_w82_dsa_str_cpu tests/test_w82_dsa_str_cpu.cpp)
     target_include_directories(test_w82_dsa_str_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1871,6 +1885,52 @@ if(BUILD_TESTING)
         target_link_libraries(test_w82_b24_w49a_engine_cpu PRIVATE hip::host)
     endif()
     add_test(NAME test_w82_b24_w49a_engine_cpu COMMAND test_w82_b24_w49a_engine_cpu)
+
+    # CPU-only: Wave-83 Track 9 P0 hotfixes (FMA contraction, MTP topk shortcut renorm, mtp_dense_nt_override, rid=44 spill, 32/48 MiB slack, NEFON_VERIFY_K_MAX).
+    add_executable(test_w83_p0_hotfixes_cpu tests/test_w83_p0_hotfixes_cpu.cpp)
+    target_include_directories(test_w83_p0_hotfixes_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w83_p0_hotfixes_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w83_p0_hotfixes_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w83_p0_hotfixes_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w83_p0_hotfixes_cpu COMMAND test_w83_p0_hotfixes_cpu)
+    set_tests_properties(test_w83_p0_hotfixes_cpu PROPERTIES ENVIRONMENT "W83_SRC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+    # CPU-only: Wave-83 Track 1 B=2..4 continuous Studio streaming batching per-row decensor + V4 hygiene + 196608 rung.
+    add_executable(test_w83_b4_decensor_batch_cpu tests/test_w83_b4_decensor_batch_cpu.cpp)
+    target_include_directories(test_w83_b4_decensor_batch_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w83_b4_decensor_batch_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w83_b4_decensor_batch_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w83_b4_decensor_batch_cpu PRIVATE hip::host Threads::Threads)
+    else()
+        target_link_libraries(test_w83_b4_decensor_batch_cpu PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME test_w83_b4_decensor_batch_cpu COMMAND test_w83_b4_decensor_batch_cpu)
+
+    # CPU-only: Wave-83 Track 4 standalone NEFON_GRAPH_TAIL_DECENSOR (DYN_OUT=true + strided batch) & NEFON_EXL3_MOE_W2_2N_PIPE.
+    add_executable(test_w83_w2_pipe_and_decensor_tail_cpu tests/test_w83_w2_pipe_and_decensor_tail_cpu.cpp)
+    target_include_directories(test_w83_w2_pipe_and_decensor_tail_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(test_w83_w2_pipe_and_decensor_tail_cpu PRIVATE -Wno-unknown-pragmas)
+    add_test(NAME test_w83_w2_pipe_and_decensor_tail_cpu COMMAND test_w83_w2_pipe_and_decensor_tail_cpu)
+
+    # CPU-only: Wave-83 Track 5 NEFON_GRAPH_MTP_KNOWN + NEFON_MTP_GRAPH_OPT barrier reduction & MtpNormTail parity.
+    add_executable(test_w83_mtp_graph_fusion_cpu tests/test_w83_mtp_graph_fusion_cpu.cpp)
+    target_include_directories(test_w83_mtp_graph_fusion_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w83_mtp_graph_fusion_cpu COMMAND test_w83_mtp_graph_fusion_cpu)
+
+    # CPU-only: Wave-83 Track 6 OpticPak SHA-NI + AVX2 bicubic + 3x16 MiB ring + NoPE-FAS-KV 4 KiB u_l hook.
+    add_executable(test_w83_opticpak_nopefas_cpu tests/test_w83_opticpak_nopefas_cpu.cpp)
+    target_include_directories(test_w83_opticpak_nopefas_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_w83_opticpak_nopefas_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w83_opticpak_nopefas_cpu COMMAND test_w83_opticpak_nopefas_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

@@ -325,7 +325,8 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm(
     float* out2,
     int M, int H, int num_res, float eps,
     cudaStream_t stream,
-    int read_limit_m = -1);
+    int read_limit_m = -1,
+    int decensor_mode_stride = 0);
 
 // Opt-in BF16 wide residual helpers (additive; default FP32 signatures above remain unchanged).
 // Streams [M, num_res, H] are stored as IEEE-754 BF16 (uint16_t bits) while updates,
@@ -784,6 +785,21 @@ bool launch_gdp_deltalog_commit_all32(
     const float* dl_base,
     int num_layers,
     int n_acc,
+    int max_draft_rows,
+    int H_V, int DK, int DV, int R, int C, int conv_k,
+    cudaStream_t stream);
+
+// Wave-83 Track 2: HIP-Graph-capturable twin of launch_gdp_deltalog_commit_all32 that derives
+// n_acc on device (from d_sample_out[j].accepted != 0 when non-null, else d_argmax[j] == d_toks[1 + j]).
+bool launch_gdp_deltalog_commit_all32_ingraph(
+    float* ssm_state_slot0,
+    float* conv_state_slot0,
+    const float* dl_base,
+    int num_layers,
+    const GpuSampleRowOut* d_sample_out,
+    const int32_t* d_argmax,
+    const int32_t* d_toks,
+    int K,
     int max_draft_rows,
     int H_V, int DK, int DV, int R, int C, int conv_k,
     cudaStream_t stream);
@@ -1865,6 +1881,9 @@ inline constexpr int      kSid64SeedTopBlocks   = 12;
 inline constexpr int      kSid64SeedRecentKeys  = 256;
 inline constexpr int      kSid64SeedSinks       = 128;
 inline constexpr int      kSid64SeedTotalCap    = 2048 + kSid64SeedRecentKeys + kSid64SeedTopBlocks * kSid64BlockSize; // 3072
+inline constexpr int      kSid64SeedSplits      = 16;   // Wave-83 D1: grid=(16, M) -> 64 CTAs @ M=4
+inline constexpr int      kSid64SeedHistBins    = 2048; // 11-bit sortable-float histogram
+inline constexpr int      kSid64KeepBitsWords   = 4096; // 16 KiB covers up to 8,388,608 tokens (131,072 blocks)
 inline constexpr int      kStreamMergeParSplits = 16;
 
 inline constexpr uint16_t kSid64CountMask       = 0x007Fu; // [6:0] valid token count in [0..64]
@@ -2008,12 +2027,17 @@ void launch_dsa_sid64_seed_tau(
     int hot_prefix_end = 0,
     int hot_sink_len = 0,
     int hot_ring_cap = 0,
-    Sid64LayerCtrl* d_ctrl = nullptr);
+    Sid64LayerCtrl* d_ctrl = nullptr,
+    void* d_seed_scratch = nullptr,
+    size_t seed_scratch_bytes = 0ULL);
 
 // GpuSid64 Stage-1b: 0-FN SubsetNorm15 + AnchorDelta-Sub15 block pruner (pure kernel, 0 sync).
 // Evaluates min(U_abs, U_delta_0, U_delta_1) per 64-tok block, keeps all mutable/tail/sink/vaulted
-// blocks unconditionally, writes certified UB into anc_bmax[slot] when refresh_this_step != 0,
-// and appends surviving block IDs into d_active_blocks (setting d_ctrl->overflow_flag on overflow).
+// blocks unconditionally, writes certified UB into anc_bmax[slot] when refresh_this_step != 0.
+// When d_keep_bits_scratch (16 KiB) is provided, runs Wave-83 96-CTA 32-lane warp-parallel
+// bitmask pruning + 1-CTA parallel popcount prefix compaction emitting d_active_blocks[] in
+// 100% strictly ascending block order (zero atomicAdd scrambling, cold-only pruning when
+// hot_prefix_end > 0, and 75% cold-block fail-closed linear bypass via overflow_flag=1).
 void launch_dsa_sid64_prune_blocks(
     const float* iq,
     const float* iw_scaled,
@@ -2031,7 +2055,10 @@ void launch_dsa_sid64_prune_blocks(
     int M, int topk,
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr,
-    bool reset_ctrl = false);
+    bool reset_ctrl = false,
+    int hot_prefix_end = 0,
+    void* d_keep_bits_scratch = nullptr,
+    size_t keep_bits_scratch_bytes = 0ULL);
 
 // End-of-prefill helper: seeds anchor slot 0 (exact FP16-ceil block maxima) + prev_topk[0..topk-1].
 void launch_dsa_sid64_seed_anchor_from_prefill(
@@ -2251,6 +2278,18 @@ void launch_nemochonk_gpu_sample_verify_dice(
     cudaStream_t stream,
     bool mask_reserved_992_995 = false,
     const uint64_t* d_row_seeds = nullptr);
+
+// Wave-83 Track 2: HIP-Graph-capturable static uniform logit-bias kernel for nowait_bias.
+// Exits immediately when d_bias_strength[0] == 0.0f (outside [THINK]).
+void launch_nemochonk_apply_static_bias(
+    float* d_logits,
+    int M, int V,
+    const int32_t* d_bias_ids,
+    const int32_t* d_bias_count,
+    const float* d_bias_strength,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    cudaStream_t stream);
 
 // Converts sampling min_p in (0, 1) to its log cutoff ln(min_p) for temperature-scaled logits
 // (l_v / T >= max(l) / T + ln(min_p) <=> l_v >= max(l) + T * ln(min_p)); returns -inf when disabled.

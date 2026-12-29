@@ -319,26 +319,23 @@ __device__ __forceinline__ void run_decensor(const WideResTail& t, int m0, int m
     const float* const d_ms = uniform_ptr(dc.mode_s);
     const int d_K = uniform_i32(dc.K);
     const float d_ts = uniform(dc.threshold_scale);
-    const bool has1 = (t.out1 && t.read_logit1);
-    const bool has2 = (has1 && t.out2 && t.read_logit2);
-    for (int m = m0; m < m1; ++m) {
-        if (has2) {
-            nemochonk::w74_fused::write_decensor_and_dual_read_h3072_r3_fp24_row<true, true, 4>(
-                d_hi, d_lo, d_up, d_ex, d_wl, d_rl, t.max_forget,
-                d_dirs, d_taus, d_lw, d_ms, d_K, d_ts,
-                t.read_logit1, t.norm_w1, t.out1, t.read_logit2, t.norm_w2, t.out2, m, t.eps);
-        } else if (has1) {
-            nemochonk::w74_fused::write_decensor_and_dual_read_h3072_r3_fp24_row<true, false, 4>(
-                d_hi, d_lo, d_up, d_ex, d_wl, d_rl, t.max_forget,
-                d_dirs, d_taus, d_lw, d_ms, d_K, d_ts,
-                t.read_logit1, t.norm_w1, t.out1, nullptr, nullptr, nullptr, m, t.eps);
-        } else {
-            nemochonk::w74_fused::write_decensor_and_dual_read_h3072_r3_fp24_row<false, false, 4>(
-                d_hi, d_lo, d_up, d_ex, d_wl, d_rl, t.max_forget,
-                d_dirs, d_taus, d_lw, d_ms, d_K, d_ts,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m, t.eps);
-        }
-        if (m + 1 < m1) __syncthreads(); // shared buffers inside row helper are reused across rows
+    const float* const d_rl1 = uniform_ptr(t.read_logit1);
+    const float* const d_nw1 = uniform_ptr(t.norm_w1);
+    float* const d_out1 = uniform_ptr(t.out1);
+    const float* const d_rl2 = uniform_ptr(t.read_logit2);
+    const float* const d_nw2 = uniform_ptr(t.norm_w2);
+    float* const d_out2 = uniform_ptr(t.out2);
+    const int d_rows = uniform_i32(m1);
+    const int d_mode_stride = (uniform_i32(t.H) == kWideResTailHDecensorStrided) ? 1 : 0;
+    for (int m = m0; m < d_rows; ++m) {
+        // Wave-83 Track 4A + Track 1: single runtime-masked instantiation (DYN_OUT=true) eliminates 3x
+        // template duplication inside HAS_DECENSOR=true producers while preserving 0-ULP parity for both
+        // solo scalar mode_s (d_mode_stride=0) and B=2..4 per-row mode_s[m] (d_mode_stride=1).
+        nemochonk::w74_fused::write_decensor_and_dual_read_h3072_r3_fp24_row<true, true, 4, true>(
+            d_hi, d_lo, d_up, d_ex, d_wl, d_rl, t.max_forget,
+            d_dirs, d_taus, d_lw, d_ms, d_K, d_ts,
+            d_rl1, d_nw1, d_out1, d_rl2, d_nw2, d_out2, m, t.eps, d_mode_stride);
+        if (m + 1 < d_rows) __syncthreads(); // shared buffers inside row helper are reused across rows
     }
 }
 

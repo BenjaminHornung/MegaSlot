@@ -597,7 +597,10 @@ int launch_draft_head_16k_argmax_prob(
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
     const int32_t* d_early_stop = nullptr,
-    const float* d_logit_delta = nullptr);
+    const float* d_logit_delta = nullptr,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
 
 // W35-2: Fused DICE Gumbel-Max inside the L3-resident 16K Draft-Head (0 B extra logits HBM,
 //   0 extra kernel launches, 100% HIP-Graph-capturable!).
@@ -633,7 +636,82 @@ int launch_draft_head_16k_dice_argmax_prob(
     const float* d_logit_delta = nullptr,
     const float* d_dice_min_p_logs = nullptr,
     float dice_min_p_log = -__builtin_huge_valf(),
-    uint32_t dice_prob_mode = 0u);
+    uint32_t dice_prob_mode = 0u,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
+
+int launch_draft_head_16k_argmax_prob_fused_m1(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_logit_delta = nullptr,
+    int32_t* d_ctrl_stop = nullptr,
+    int32_t* d_ctrl_n_emit = nullptr,
+    int32_t* d_ctrl_steps_run = nullptr,
+    float* d_ctrl_cum_prob = nullptr,
+    int step_d = -1,
+    int k_steps = 0,
+    bool bellman_mode = false,
+    float spec_min = 0.0f,
+    float spec_chain1 = 0.0f,
+    float spec_chain2 = 0.0f,
+    float gate_a = 0.0f,
+    float gate_b0 = 0.0f,
+    bool spec_always_d0 = false,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
+
+int launch_draft_head_16k_dice_argmax_prob_fused_m1(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    const uint64_t* d_dice_row_seeds,
+    float dice_inv_temp,
+    int dice_pos_offset,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_dice_inv_temps = nullptr,
+    const int32_t* d_dice_pos_offsets = nullptr,
+    const float* d_logit_delta = nullptr,
+    const float* d_dice_min_p_logs = nullptr,
+    float dice_min_p_log = -__builtin_huge_valf(),
+    uint32_t dice_prob_mode = 0u,
+    int32_t* d_ctrl_stop = nullptr,
+    int32_t* d_ctrl_n_emit = nullptr,
+    int32_t* d_ctrl_steps_run = nullptr,
+    float* d_ctrl_cum_prob = nullptr,
+    int step_d = -1,
+    int k_steps = 0,
+    bool bellman_mode = false,
+    float spec_min = 0.0f,
+    float spec_chain1 = 0.0f,
+    float spec_chain2 = 0.0f,
+    float gate_a = 0.0f,
+    float gate_b0 = 0.0f,
+    bool spec_always_d0 = false,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -649,7 +727,10 @@ int launch_draft_head_16k_argmax_prob(
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
     const int32_t* d_early_stop = nullptr,
-    const float* d_logit_delta = nullptr);
+    const float* d_logit_delta = nullptr,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
 
 int launch_draft_head_16k_dice_argmax_prob(
     const void* d_weights,
@@ -674,7 +755,85 @@ int launch_draft_head_16k_dice_argmax_prob(
     const float* d_logit_delta = nullptr,
     const float* d_dice_min_p_logs = nullptr,
     float dice_min_p_log = -__builtin_huge_valf(),
-    uint32_t dice_prob_mode = 0u);
+    uint32_t dice_prob_mode = 0u,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
+
+// Wave-83 Track 5 (NEFON_MTP_GRAPH_OPT=1): single-launch M=1 draft_head_16k stage1+stage2
+// (+ optional fused TurboChip v3 gate on lane 0 when d_ctrl_stop != nullptr).
+// Eliminates 2 launches & 2 AQL barriers per MTP step (-6 per K=3 chain), 0 B extra VRAM, 0-ULP parity.
+int launch_draft_head_16k_argmax_prob_fused_m1(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_logit_delta = nullptr,
+    int32_t* d_ctrl_stop = nullptr,
+    int32_t* d_ctrl_n_emit = nullptr,
+    int32_t* d_ctrl_steps_run = nullptr,
+    float* d_ctrl_cum_prob = nullptr,
+    int step_d = -1,
+    int k_steps = 0,
+    bool bellman_mode = false,
+    float spec_min = 0.0f,
+    float spec_chain1 = 0.0f,
+    float spec_chain2 = 0.0f,
+    float gate_a = 0.0f,
+    float gate_b0 = 0.0f,
+    bool spec_always_d0 = false,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
+
+int launch_draft_head_16k_dice_argmax_prob_fused_m1(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int D, int draft_vocab,
+    int32_t* d_argmax_global_out,
+    float* d_prob_out,
+    const uint64_t* d_dice_row_seeds,
+    float dice_inv_temp,
+    int dice_pos_offset,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_dice_inv_temps = nullptr,
+    const int32_t* d_dice_pos_offsets = nullptr,
+    const float* d_logit_delta = nullptr,
+    const float* d_dice_min_p_logs = nullptr,
+    float dice_min_p_log = -__builtin_huge_valf(),
+    uint32_t dice_prob_mode = 0u,
+    int32_t* d_ctrl_stop = nullptr,
+    int32_t* d_ctrl_n_emit = nullptr,
+    int32_t* d_ctrl_steps_run = nullptr,
+    float* d_ctrl_cum_prob = nullptr,
+    int step_d = -1,
+    int k_steps = 0,
+    bool bellman_mode = false,
+    float spec_min = 0.0f,
+    float spec_chain1 = 0.0f,
+    float spec_chain2 = 0.0f,
+    float gate_a = 0.0f,
+    float gate_b0 = 0.0f,
+    bool spec_always_d0 = false,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
 #endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
@@ -810,7 +969,10 @@ inline int launch_draft_head_16k_argmax_prob(
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
     const int32_t* d_early_stop = nullptr,
-    const float* d_logit_delta = nullptr) noexcept {
+    const float* d_logit_delta = nullptr,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr) noexcept {
     (void)d_weights;
     (void)format_code;
     (void)d_row_scale;
@@ -827,6 +989,9 @@ inline int launch_draft_head_16k_argmax_prob(
     (void)banned_tok2;
     (void)d_early_stop;
     (void)d_logit_delta;
+    (void)d_nowait_local_ids;
+    (void)d_nowait_count;
+    (void)d_nowait_strength;
     return -1;
 }
 
@@ -853,7 +1018,10 @@ inline int launch_draft_head_16k_dice_argmax_prob(
     const float* d_logit_delta = nullptr,
     const float* d_dice_min_p_logs = nullptr,
     float dice_min_p_log = -__builtin_huge_valf(),
-    uint32_t dice_prob_mode = 0u) noexcept {
+    uint32_t dice_prob_mode = 0u,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr) noexcept {
     (void)d_weights; (void)format_code; (void)d_row_scale; (void)d_local_to_global;
     (void)d_h_in; (void)M; (void)D; (void)draft_vocab;
     (void)d_argmax_global_out; (void)d_prob_out;
@@ -862,6 +1030,7 @@ inline int launch_draft_head_16k_dice_argmax_prob(
     (void)d_early_stop; (void)d_dice_inv_temps; (void)d_dice_pos_offsets;
     (void)dice_row_seed_stride; (void)d_logit_delta;
     (void)d_dice_min_p_logs; (void)dice_min_p_log; (void)dice_prob_mode;
+    (void)d_nowait_local_ids; (void)d_nowait_count; (void)d_nowait_strength;
     return -1;
 }
 

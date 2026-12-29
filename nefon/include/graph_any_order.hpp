@@ -18,6 +18,7 @@
 // Only for captures with small M (decode, verify, MTP). Prefill workspaces run across the border of
 // d_shared_big_ and d_scratch_bf16_, so regions would not be a safe unit there.
 // ============================================================================
+#include "mtp_norm_tail.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -47,7 +48,7 @@ struct Access {
 };
 
 // ---------------------------------------------------------------- kernel signatures
-enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Fp8Multi, Tail, Fp24Planes, W363Fp8, Opaque };
+enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Fp8Multi, Tail, Fp24Planes, W363Fp8, MtpTail, Opaque };
 
 struct Signature {
     std::vector<Arg> args;
@@ -70,7 +71,8 @@ inline constexpr std::string_view kGlobalUsers[] = {
 // their counts, and an epilogue would run too early. So inside a group the wrapper gives every kernel but the first a bank
 // of its own. The first keeps the bank the engine chose: 0, or 1 on the aux stream.
 inline constexpr std::string_view kBankUsers[] = {
-    "exl3_splitk_f32_lds_kernel", "exl3_rmsnorm_splitk_f32_lds_kernel", "exl3_multi_splitk_f32_lds_kernel"};
+    "exl3_splitk_f32_lds_kernel", "exl3_rmsnorm_splitk_f32_lds_kernel", "exl3_multi_splitk_f32_lds_kernel",
+    "exl3_splitk_m1_mtp_tail_kernel"};
 inline constexpr int kCounterBanks = 8;                 // moe_trellis_verify_internal.cuh checks the array against it
 inline constexpr int kMaxGroup = kCounterBanks - 1;
 inline constexpr int bank_for(int position) noexcept { return position + 1; } // position 1, 2, ... inside the group
@@ -102,6 +104,7 @@ inline Arg classify_param(std::string_view t) noexcept {
     if (t.size() >= 8 && t.substr(t.size() - 8) == "LoraTail") return Arg::Tail;
     if (t.size() >= 10 && t.substr(t.size() - 10) == "FP24Planes") return Arg::Fp24Planes; // { uint16_t* hi; uint8_t* lo; }
     if (t.size() >= 11 && t.substr(t.size() - 11) == "W363Fp8Args") return Arg::W363Fp8; // W363Fp8Proj p[8]; int count; float clamp_scale;
+    if (t.size() >= 11 && t.substr(t.size() - 11) == "MtpNormTail") return Arg::MtpTail; // Wave-83 Track 5 M=1 MTP norm tail
     return Arg::Opaque;
 }
 
@@ -224,7 +227,67 @@ private:
 // Byte offsets inside Exl3MultiKernelArgs / BatchGdpDeltaOut / Exl3GroupPlanView / Fp8MultiM1Args. static_asserts sit next to the
 // structs.
 inline constexpr size_t kExl3MultiReads = 12, kExl3MultiWritesOff = 96, kExl3MultiWrites = 8;
+inline constexpr size_t kExl3MultiCountOff = 248, kExl3MultiKOff = 252, kExl3MultiTotalNOff = 256;
 inline constexpr size_t kExl3MultiGdnOff = 264, kExl3MultiGdnReads = 2, kExl3MultiGdnWrites = 3;
+// Wave-83 Track 5: 10 disjoint 4 MiB MTP scratch slices carved inside d_scratch_bf16_ (>= 64 MiB, 0 B extra VRAM).
+inline constexpr size_t kMtpScratchSlotBytes = 4ULL << 20;
+inline constexpr size_t kMtpScratchSlots = 10;
+// Audited draft_mtp kernel basenames (all verified opaque=0 against megaslot-serve __device_stub__ symbols).
+inline constexpr std::string_view kMtpKnownKernels[] = {
+    "nemochonk_embed_lookup_rows_kernel", "nemochonk_inc_i32_pred_kernel",
+    "w80_v4_cd_dab_fused_kernel", "dh_stage1_kernel", "dh_stage2_kernel",
+    "rmsnorm_concat_pair_f32_kernel", "dual_rmsnorm_f32_kernel", "rmsnorm_f32_f4_kernel",
+    "add_rmsnorm_f32_kernel", "add2_rmsnorm_f32_kernel", "layernorm_f32_kernel",
+    "exl3_splitk_f32_lds_kernel", "exl3_multi_splitk_f32_lds_kernel",
+    "exl3_rmsnorm_splitk_f32_lds_kernel", "exl3_splitk_m1_mtp_tail_kernel",
+    "wht128_in_multi_f32_kernel", "wht128_reduce_out_svh_kernel", "exl3_transposed_mma_fast_kernel",
+    "nemochonk_router_topk_w32_e512_fast_kernel", "nemochonk_router_topk_w32_e512_kernel",
+    "nemochonk_psr_rerank_kernel", "nemochonk_set_mtp_dig_pos_kernel", "nemochonk_remap_mtp_dig_topk_kernel",
+    "dsa_kv_quant_store_k4v2_eden_d256_kernel", "dsa_idx_q_prepare_kernel",
+    "dsa_idx_k_quant_store_i4_d128_kernel", "dsa_idx_stream_decode_i4_fast_kernel",
+    "dsa_idx_stream_decode_merge_par_stage1_kernel", "dsa_idx_stream_decode_merge_par_stage2_kernel",
+    "dsa_idx_stream_decode_merge_fast_kernel", "dsa_idx_dense_counts_kernel",
+    "dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel", "dsa_mqa_split_reduce_d256_kernel",
+    "dsa_str_reduce_top8_w32_kernel", "nemochonk_exl3_moe_w1_fused_m1_2n_kernel",
+    "nemochonk_exl3_moe_w2_splitk_2n_kernel", "draft_head_16k_stage1_kernel",
+    "draft_head_16k_stage2_kernel", "draft_head_16k_dice_stage2_kernel",
+    "draft_head_16k_m1_fused_stage12_kernel", "nemochonk_turbo_v3_gate_kernel",
+};
+inline std::string_view kernel_basename(std::string_view demangled_name) noexcept;
+inline bool is_known_mtp_kernel(std::string_view dem) noexcept {
+    const std::string_view base = kernel_basename(dem);
+    for (std::string_view k : kMtpKnownKernels) {
+        if (base == k) return true;
+    }
+    return false;
+}
+inline bool parse_template_bool_arg(std::string_view dem, std::string_view kernel_tok,
+                                    size_t arg_idx, bool& out) noexcept {
+    const size_t at = dem.find(kernel_tok);
+    if (at == std::string_view::npos) return false;
+    size_t b = at + kernel_tok.size();
+    int angle = 0;
+    size_t cur = 0;
+    for (size_t i = b; i < dem.size(); ++i) {
+        const char ch = dem[i];
+        if (ch == '<' || ch == '(') { ++angle; continue; }
+        if (angle > 0 && (ch == '>' || ch == ')')) { --angle; continue; }
+        if ((ch == ',' || ch == '>') && angle == 0) {
+            if (cur == arg_idx) {
+                std::string_view tok = dem.substr(b, i - b);
+                while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+                while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
+                if (tok == "true") { out = true; return true; }
+                if (tok == "false") { out = false; return true; }
+                return false;
+            }
+            if (ch == '>') return false;
+            ++cur;
+            b = i + 1;
+        }
+    }
+    return false;
+}
 inline constexpr size_t kGdpDeltaWrites = 4, kGdpDeltaReads = 1;
 inline constexpr size_t kGroupPlanReads = 7; // Exl3GroupPlanView: nothing but const pointers
 inline constexpr size_t kFp8MultiProj = 48, kFp8MultiReads = 3, kFp8MultiMax = 8; // {weights, scales, x, y, 4 ints} per projection, then their number
@@ -238,7 +301,7 @@ inline constexpr size_t kW363Fp8ArgsBytes = kW363Fp8CountOff + 8;               
 // Resolve = bool(const void* ptr, Region& out). Returns false if some buffer cannot be placed.
 template <typename Resolve>
 bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, std::vector<Access>& out,
-                      bool allow_w363 = true) {
+                      bool allow_w363 = true, std::string_view demangled = {}, bool allow_mtp_known = false) {
     out.clear();
     if (s.opaque) return false;
     auto add = [&](const void* p, bool w) {
@@ -256,12 +319,21 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
         }
         return true;
     };
+    std::vector<int> arg_acc_idx(s.args.size(), -1);
     for (size_t i = 0; i < s.args.size(); ++i) {
         bool ok = true;
         switch (s.args[i]) {
             case Arg::Value: break;
-            case Arg::Read:  ok = add(*static_cast<void* const*>(args[i]), false); break;
-            case Arg::Write: ok = add(*static_cast<void* const*>(args[i]), true); break;
+            case Arg::Read:
+                arg_acc_idx[i] = static_cast<int>(out.size());
+                ok = add(*static_cast<void* const*>(args[i]), false);
+                if (ok && static_cast<size_t>(arg_acc_idx[i]) == out.size()) arg_acc_idx[i] = -1;
+                break;
+            case Arg::Write:
+                arg_acc_idx[i] = static_cast<int>(out.size());
+                ok = add(*static_cast<void* const*>(args[i]), true);
+                if (ok && static_cast<size_t>(arg_acc_idx[i]) == out.size()) arg_acc_idx[i] = -1;
+                break;
             case Arg::Exl3Multi:
                 ok = add_n(args[i], 0, kExl3MultiReads, false) &&
                      add_n(args[i], kExl3MultiWritesOff, kExl3MultiWrites, true) &&
@@ -303,9 +375,102 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                 }
                 break;
             }
+            case Arg::MtpTail: {
+                if (!allow_mtp_known || !args[i]) { ok = false; break; }
+                int32_t mode = 0;
+                std::memcpy(&mode, static_cast<const char*>(args[i]) + mtp_tail_meta::kModeOff, sizeof(int32_t));
+                if (mode == static_cast<int32_t>(MtpNormTailMode::None)) break;
+                if (mode == static_cast<int32_t>(MtpNormTailMode::DualNorm)) {
+                    ok = add_n(args[i], mtp_tail_meta::kResOrXOff, 1, false) &&
+                         add_n(args[i], mtp_tail_meta::kNormW1Off, 2, false) &&
+                         add_n(args[i], mtp_tail_meta::kOut1Off, 2, true);
+                } else if (mode == static_cast<int32_t>(MtpNormTailMode::AddNorm)) {
+                    ok = add_n(args[i], mtp_tail_meta::kResOrXOff, 1, true) &&
+                         add_n(args[i], mtp_tail_meta::kAddendOff, 1, false) &&
+                         add_n(args[i], mtp_tail_meta::kNormW1Off, 1, false) &&
+                         add_n(args[i], mtp_tail_meta::kOut1Off, 1, true);
+                } else if (mode == static_cast<int32_t>(MtpNormTailMode::Add2Norm)) {
+                    ok = add_n(args[i], mtp_tail_meta::kResOrXOff, 1, true) &&
+                         add_n(args[i], mtp_tail_meta::kAddendOff, 2, false) &&
+                         add_n(args[i], mtp_tail_meta::kNormW1Off, 1, false) &&
+                         add_n(args[i], mtp_tail_meta::kOut1Off, 1, true);
+                } else {
+                    ok = false;
+                }
+                break;
+            }
             case Arg::Opaque: ok = false; break;
         }
         if (!ok) return false;
+    }
+    // Wave-83 Track 5: exact byte-span narrowing for disjoint 4 MiB MTP scratch slices (d_scratch_bf16_).
+    // Never narrows outside the enclosing RegionTable/HIP allocation; any unexpected layout keeps full region.
+    if (allow_mtp_known && !demangled.empty()) {
+        auto narrow_arg = [&](size_t arg_i, size_t bytes) {
+            if (bytes == 0 || bytes > kMtpScratchSlotBytes || arg_i >= arg_acc_idx.size()) return;
+            const int ai = arg_acc_idx[arg_i];
+            if (ai < 0) return;
+            Access& a = out[static_cast<size_t>(ai)];
+            if (a.at >= a.r.lo && a.at < a.r.hi && bytes <= (a.r.hi - a.at)) {
+                a.r = Region{a.at, a.at + bytes};
+            }
+        };
+        auto read_i = [&](size_t arg_i) -> int {
+            int v = 0;
+            std::memcpy(&v, args[arg_i], sizeof(int));
+            return v;
+        };
+        if (demangled.find("exl3_splitk_f32_lds_kernel<") != std::string_view::npos && s.args.size() >= 16) {
+            bool opt1 = false, ffn_rot = false, prerot = false;
+            (void)parse_template_bool_arg(demangled, "exl3_splitk_f32_lds_kernel<", 11, opt1);
+            const bool have_ffn = parse_template_bool_arg(demangled, "exl3_splitk_f32_lds_kernel<", 6, ffn_rot);
+            const bool have_pre = parse_template_bool_arg(demangled, "exl3_splitk_f32_lds_kernel<", 7, prerot);
+            const int M = read_i(10), K = read_i(11), N = read_i(12), kg = read_i(13);
+            if (!opt1 && M >= 1 && M <= 8 && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+                narrow_arg(5, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
+                if (have_ffn && ffn_rot) narrow_arg(7, size_t(M) * size_t(N) * sizeof(uint16_t));
+                if (have_pre && prerot) narrow_arg(1, size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (demangled.find("exl3_rmsnorm_splitk_f32_lds_kernel<") != std::string_view::npos && s.args.size() == 14) {
+            const int M = read_i(8), K = read_i(9), N = read_i(10), kg = read_i(11);
+            if (M >= 1 && M <= 8 && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+                narrow_arg(6, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
+            }
+        } else if (demangled.find("exl3_multi_splitk_f32_lds_kernel<") != std::string_view::npos &&
+                   s.args.size() == 7 && s.args[1] == Arg::Exl3Multi) {
+            bool prerot = false, bf4b = false, opt1 = false;
+            const bool have_pre = parse_template_bool_arg(demangled, "exl3_multi_splitk_f32_lds_kernel<", 6, prerot);
+            (void)parse_template_bool_arg(demangled, "exl3_multi_splitk_f32_lds_kernel<", 7, bf4b);
+            (void)parse_template_bool_arg(demangled, "exl3_multi_splitk_f32_lds_kernel<", 8, opt1);
+            int count = 0, K = 0, total_N = 0;
+            std::memcpy(&count, static_cast<const char*>(args[1]) + kExl3MultiCountOff, sizeof(int));
+            std::memcpy(&K, static_cast<const char*>(args[1]) + kExl3MultiKOff, sizeof(int));
+            std::memcpy(&total_N, static_cast<const char*>(args[1]) + kExl3MultiTotalNOff, sizeof(int));
+            const int M = read_i(3), kg = read_i(4);
+            if (!bf4b && !opt1 && M >= 1 && M <= 8 && count >= 1 && count <= 4 &&
+                K > 0 && K <= 65536 && total_N > 0 && total_N <= 65536 && kg >= 1 && kg <= 64) {
+                narrow_arg(2, size_t(kg) * size_t(M) * size_t(total_N) * sizeof(float));
+                if (have_pre && prerot) narrow_arg(0, size_t(count) * size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (demangled.find("wht128_in_multi_f32_kernel(") != std::string_view::npos &&
+                   s.args.size() == 5 && s.args[1] == Arg::Exl3Multi) {
+            int count = 0, K = 0;
+            std::memcpy(&count, static_cast<const char*>(args[1]) + kExl3MultiCountOff, sizeof(int));
+            std::memcpy(&K, static_cast<const char*>(args[1]) + kExl3MultiKOff, sizeof(int));
+            const int M = read_i(3);
+            if (M >= 1 && M <= 8 && count >= 1 && count <= 4 && K > 0 && K <= 65536) {
+                narrow_arg(2, size_t(count) * size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (demangled.find("exl3_splitk_m1_mtp_tail_kernel<") != std::string_view::npos &&
+                   s.args.size() == 13 && s.args[10] == Arg::MtpTail) {
+            bool prerot = false;
+            const bool have_pre = parse_template_bool_arg(demangled, "exl3_splitk_m1_mtp_tail_kernel<", 1, prerot);
+            const int K = read_i(7), N = read_i(8), kg = read_i(9);
+            if (K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+                narrow_arg(5, size_t(kg) * size_t(N) * sizeof(float));
+                if (have_pre && prerot) narrow_arg(1, size_t(K) * sizeof(uint16_t));
+            }
+        }
     }
     if (s.uses_globals) out.push_back({Region{1, 2}, true}); // pseudo region shared by all of them
     return true;

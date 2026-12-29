@@ -83,6 +83,7 @@ struct Recorded {
     TailUpdateKind update_kind = TailUpdateKind::None; // Wave-82 Patch-J G1/G2
     bool has_out1 = false;
     bool has_out2 = false;
+    bool has_mode_stride = false;
     ProducerCaps caps{};            // W80A P0-1: compiled HAS_TAIL / HAS_LORA flags
     const LoraLayout* lora = nullptr;
 };
@@ -144,6 +145,7 @@ struct Known {
     TailUpdateKind update_kind = TailUpdateKind::None;
     bool has_out1 = false;
     bool has_out2 = false;
+    bool has_mode_stride = false;
     ProducerCaps caps{};
     const LoraLayout* lora = nullptr;
     std::string mangled;
@@ -170,6 +172,10 @@ bool tail_fusion() {
 }
 bool tail_fusion_w82_gaps() {
     static const bool on = tail_fusion() && env_on("NEFON_GRAPH_TAIL_FUSION_W82_GAPS");
+    return on;
+}
+bool tail_decensor() {
+    static const bool on = tail_fusion() && (env_on("NEFON_GRAPH_TAIL_DECENSOR") || env_on("NEFON_GRAPH_TAIL_FUSION_W82_GAPS"));
     return on;
 }
 // Caller holds g_mu. Returns slot in [0, 63], or -1 if table is full or device copy fails (caller fails closed).
@@ -224,6 +230,10 @@ bool w363_known() {
     }();
     return on;
 }
+bool mtp_known() {
+    static const bool on = env_on("NEFON_GRAPH_MTP_KNOWN");
+    return on;
+}
 
 const Known& known_kernel(const void* fn, hipStream_t s) {
     auto it = g_sigs.find(fn);
@@ -237,11 +247,12 @@ const Known& known_kernel(const void* fn, hipStream_t s) {
         if (st == 0 && dem) {
             k.demangled = dem;
             k.sig = parse_signature(dem);
-            const TailMatch tm = tail_match(dem, k.sig, tail_fusion_w82_gaps());
+            const TailMatch tm = tail_match_ex(dem, k.sig, tail_fusion_w82_gaps(), tail_decensor());
             k.role = tm.role;
             k.update_kind = tm.update_kind;
             k.has_out1 = tm.has_out1;
             k.has_out2 = tm.has_out2;
+            k.has_mode_stride = tm.has_mode_stride;
             k.caps = tail_producer_caps(dem, k.sig);
             k.lora = lora_layout(dem, k.sig);
         }
@@ -386,9 +397,9 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
     LevelPlan raw_plan;
     if (tail_fusion() && hipGetSymbolAddress(reinterpret_cast<void**>(&counters), HIP_SYMBOL(g_tail_arrivals)) == hipSuccess && counters) {
         WideResTailSlot* dec_slots = nullptr;
-        const bool want_gaps = tail_fusion_w82_gaps();
+        const bool want_dec = tail_decensor();
         const bool have_dec_slots =
-            want_gaps && hipGetSymbolAddress(reinterpret_cast<void**>(&dec_slots), HIP_SYMBOL(g_tail_dec_slots)) == hipSuccess && dec_slots;
+            want_dec && hipGetSymbolAddress(reinterpret_cast<void**>(&dec_slots), HIP_SYMBOL(g_tail_dec_slots)) == hipSuccess && dec_slots;
         std::vector<TailInfo> winfo(work.size());
         std::vector<int> dec_slot_of(work.size(), -1);
         for (size_t i = 0; i < work.size(); ++i) {
@@ -424,7 +435,9 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
                     }
                 }
                 if (!all_have_dec) continue; // fail closed: leave standalone
-                tails.push_back(make_tail_decensor(uparams, &dec_slots[dec_slot_of[wi]].arrivals, f.total));
+                tails.push_back(make_tail_decensor(
+                    uparams, &dec_slots[dec_slot_of[wi]].arrivals, f.total,
+                    list[static_cast<size_t>(at[wi])].r->has_mode_stride));
             } else if (ukind == TailUpdateKind::WriteOnly) {
                 tails.push_back(make_tail_write_only(uparams, counters + (plain_idx++ % 64), f.total));
             } else {
@@ -660,7 +673,7 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             Capture& c = *it->second;
             const Known& kernel = known_kernel(fn, s);
             const Signature& sig = kernel.sig;
-            const bool known = collect_accesses(sig, args, resolve, c.acc, w363_known());
+            const bool known = collect_accesses(sig, args, resolve, c.acc, w363_known(), kernel.demangled, mtp_known());
             const int own_bank = sig.bank_arg >= 0 ? *static_cast<const int*>(args[sig.bank_arg]) : 0;
             elide = c.group.admit(c.acc, known);
             if (elide) args = ba.with(sig, args, bank_for(c.group.size() - 1));
@@ -672,7 +685,7 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             if (c.sortable) {
                 c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank,
                                          kernel.role, kernel.update_kind, kernel.has_out1, kernel.has_out2,
-                                         kernel.caps, kernel.lora});
+                                         kernel.has_mode_stride, kernel.caps, kernel.lora});
                 c.items.push_back(PlanItem{known ? c.acc : std::vector<Access>{}, known,
                                            uint64_t(grid.x) * grid.y * grid.z * block.x * block.y * block.z});
             }

@@ -2002,14 +2002,14 @@ namespace any_order {
 void register_decensor_tail_kernel(const void* base_fn, const void* dec_fn) noexcept;
 } // namespace any_order
 
-static inline bool exl3_splitk_w82_gaps_enabled() noexcept {
+static inline bool exl3_splitk_decensor_tail_enabled() noexcept {
     static const bool on = []() {
         auto env_on = [](const char* name) {
             const char* e = hf::env::get(name);
             return e && e[0] && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
         };
         return env_on("NEFON_GRAPH_LEVEL_ORDER") && env_on("NEFON_GRAPH_TAIL_FUSION") &&
-               env_on("NEFON_GRAPH_TAIL_FUSION_W82_GAPS");
+               (env_on("NEFON_GRAPH_TAIL_DECENSOR") || env_on("NEFON_GRAPH_TAIL_FUSION_W82_GAPS"));
     }();
     return on;
 }
@@ -2050,14 +2050,14 @@ static inline void launch_exl3_splitk_nw8_f32(
                 exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, false, false, true><<<grid, 256, smem_x, stream>>>(
                     x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
             } else if (need_tail && !need_lora) {
-                if (exl3_splitk_w82_gaps_enabled()) register_decensor_tail_pair<K_BITS, false, NT, PREROT_IN, HIP_M_CAP, false, true>();
+                if (exl3_splitk_decensor_tail_enabled()) register_decensor_tail_pair<K_BITS, false, NT, PREROT_IN, HIP_M_CAP, false, true>();
                 exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, true, false, true><<<grid, 256, smem_x, stream>>>(
                     x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
             } else if (!need_tail && need_lora) {
                 exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, false, true, true><<<grid, 256, smem_x, stream>>>(
                     x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
             } else {
-                if (exl3_splitk_w82_gaps_enabled()) register_decensor_tail_pair<K_BITS, false, NT, PREROT_IN, HIP_M_CAP, true, true>();
+                if (exl3_splitk_decensor_tail_enabled()) register_decensor_tail_pair<K_BITS, false, NT, PREROT_IN, HIP_M_CAP, true, true>();
                 exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, true, true, true><<<grid, 256, smem_x, stream>>>(
                     x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
             }
@@ -2069,14 +2069,14 @@ static inline void launch_exl3_splitk_nw8_f32(
         exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, false, false><<<grid, 256, smem_x, stream>>>(
             x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
     } else if (need_tail && !need_lora) {
-        if (exl3_splitk_w82_gaps_enabled()) register_decensor_tail_pair<K_BITS, M_EQ_1, NT, PREROT_IN, HIP_M_CAP, false, false>();
+        if (exl3_splitk_decensor_tail_enabled()) register_decensor_tail_pair<K_BITS, M_EQ_1, NT, PREROT_IN, HIP_M_CAP, false, false>();
         exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, true, false><<<grid, 256, smem_x, stream>>>(
             x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
     } else if (!need_tail && need_lora) {
         exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, false, true><<<grid, 256, smem_x, stream>>>(
             x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
     } else {
-        if (exl3_splitk_w82_gaps_enabled()) register_decensor_tail_pair<K_BITS, M_EQ_1, NT, PREROT_IN, HIP_M_CAP, true, false>();
+        if (exl3_splitk_decensor_tail_enabled()) register_decensor_tail_pair<K_BITS, M_EQ_1, NT, PREROT_IN, HIP_M_CAP, true, false>();
         exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, true, true><<<grid, 256, smem_x, stream>>>(
             x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
     }

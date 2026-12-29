@@ -1088,6 +1088,319 @@ inline void w80_build_super4096_cpu(
         static_cast<uint16_t>(kChildrenPerSuper | flags)};
 }
 
+// ============================================================================
+// Wave-83 Track 3: 0-FN Axis-Aligned Coordinate-Box Summary (Box64Meta8, 136 B/blk)
+//   Replaces isotropic L2 ball (centroid + radius, which loses sqrt(128) ~= 11.3x
+//   directional tightness on multi-template WHT-128 code/telemetry blocks!) with
+//   packed per-dimension outward-quantized (min_nib | max_nib << 4)[128] (128 B)
+//   + Box64Meta8 (8 B: 4 non-negative FP16 group scales with flag sign bits) =
+//   136 B/block (0.00 MiB extra VRAM vs Sid64Meta8!).
+//   - 1-pass build (2x faster than 2-pass centroid + radius!)
+//   - Exact 0-FN guarantee for all 4 signed head weights & all EvalFormat modes
+//   - Zero Cauchy-Schwarz sphere slack!
+// ============================================================================
+
+inline constexpr uint16_t kBoxFlagVaultedInf = 0x8000u; // g_scale_flags[0] bit 15
+inline constexpr uint16_t kBoxFlagMutable    = 0x8000u; // g_scale_flags[1] bit 15
+inline constexpr uint16_t kBoxFlagSinkPin    = 0x8000u; // g_scale_flags[2] bit 15
+inline constexpr uint16_t kBoxFlagBuilt      = 0x8000u; // g_scale_flags[3] bit 15
+inline constexpr uint16_t kBoxScaleMask      = 0x7FFFu;
+
+struct alignas(8) Box64Meta8 {
+    uint16_t g_scale_flags[4]; // bits[14:0] = non-negative FP16 group max scale; bit[15] = flags
+};
+static_assert(sizeof(Box64Meta8) == 8 && alignof(Box64Meta8) == 8, "Box64Meta8 must be 8 B");
+
+W80_SID_HD bool w83_box64_is_valid_full(const Box64Meta8& m) noexcept {
+    if ((m.g_scale_flags[3] & kBoxFlagBuilt) == 0u) return false;
+    if ((m.g_scale_flags[0] & kBoxFlagVaultedInf) != 0u) return false;
+    if ((m.g_scale_flags[1] & kBoxFlagMutable) != 0u) return false;
+    return true;
+}
+
+// Outward-quantize [x_min, x_max] onto (nib - 7.5f) * M_g such that:
+//   (lo_nib - 7.5f) * M_g <= x_min  AND  (hi_nib - 7.5f) * M_g >= x_max
+// Returns false if bounds cannot be certified (caller sets kBoxFlagVaultedInf).
+W80_SID_HD bool w83_box64_pack_outward_nibbles(
+    float x_min, float x_max, float mg, uint8_t& out_packed) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    if (!isfinite(x_min) || !isfinite(x_max) || !isfinite(mg) || mg < 0.0f || x_min > x_max) {
+        out_packed = 0xF0u;
+        return false;
+    }
+#else
+    if (!std::isfinite(x_min) || !std::isfinite(x_max) || !std::isfinite(mg) || mg < 0.0f || x_min > x_max) {
+        out_packed = 0xF0u;
+        return false;
+    }
+#endif
+    if (mg == 0.0f) {
+        if (x_min != 0.0f || x_max != 0.0f) {
+            out_packed = 0xF0u;
+            return false;
+        }
+        out_packed = static_cast<uint8_t>(7u | (7u << 4));
+        return true;
+    }
+    const float inv_mg = 1.0f / mg;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    if (!isfinite(inv_mg)) {
+        out_packed = 0xF0u;
+        return false;
+    }
+    int lo = static_cast<int>(floorf(x_min * inv_mg + 7.5f));
+    int hi = static_cast<int>(ceilf(x_max * inv_mg + 7.5f));
+#else
+    if (!std::isfinite(inv_mg)) {
+        out_packed = 0xF0u;
+        return false;
+    }
+    int lo = static_cast<int>(std::floor(x_min * inv_mg + 7.5f));
+    int hi = static_cast<int>(std::ceil(x_max * inv_mg + 7.5f));
+#endif
+    if (lo < 0) lo = 0;
+    if (lo > 15) lo = 15;
+    if (hi < 0) hi = 0;
+    if (hi > 15) hi = 15;
+    while (lo > 0 && (static_cast<float>(lo) - 7.5f) * mg > x_min) --lo;
+    while (hi < 15 && (static_cast<float>(hi) - 7.5f) * mg < x_max) ++hi;
+    if ((static_cast<float>(lo) - 7.5f) * mg > x_min ||
+        (static_cast<float>(hi) - 7.5f) * mg < x_max || lo > hi) {
+        out_packed = 0xF0u;
+        return false;
+    }
+    out_packed = static_cast<uint8_t>((lo & 0xFu) | ((hi & 0xFu) << 4));
+    return true;
+}
+
+// Pure-CPU exact mirror of dsa_box64_build_bulk_kernel for 0-FN certification tests.
+inline void w83_box64_build_block_cpu(
+    const uint8_t* idx_k_i4,
+    int total_tokens,
+    int blk_idx,
+    uint8_t* out_minmax_128,
+    Box64Meta8& out_meta) noexcept
+{
+    constexpr int B = kSid64BlockSize;
+    constexpr int D = kSid64HeadDim;
+    const int tok_lo = blk_idx * B;
+    const int tok_hi = std::min(tok_lo + B, total_tokens);
+    const int valid_cnt = (tok_hi > tok_lo) ? (tok_hi - tok_lo) : 0;
+    const uint16_t sfl = (blk_idx == 0) ? kBoxFlagSinkPin : 0u;
+    if (valid_cnt < B) {
+        std::memset(out_minmax_128, 0xF0, D);
+        out_meta = Box64Meta8{{0u, kBoxFlagMutable, sfl, 0u}};
+        return;
+    }
+
+    float lo[D], hi[D];
+    float gm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr float kFmax = std::numeric_limits<float>::max();
+    for (int d = 0; d < D; ++d) { lo[d] = kFmax; hi[d] = -kFmax; }
+    bool bad = false;
+
+    for (int j = tok_lo; j < tok_hi; ++j) {
+        const uint8_t* kr = idx_k_i4 + static_cast<size_t>(j) * 72ULL;
+        float g_sc[4];
+        for (int g = 0; g < 4; ++g) {
+            uint16_t hs = 0u;
+            std::memcpy(&hs, kr + 64 + g * 2, sizeof(uint16_t));
+            g_sc[g] = w80_fp16_bits_to_f32(hs);
+            if (!std::isfinite(g_sc[g]) || g_sc[g] < 0.0f || g_sc[g] > 65504.0f) {
+                bad = true;
+            } else {
+                gm[g] = std::max(gm[g], g_sc[g]);
+            }
+        }
+        if (bad) break;
+        for (int d = 0; d < D; ++d) {
+            const uint8_t byte = kr[d >> 1];
+            const uint32_t nib = (d & 1) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+            const float kv = (static_cast<float>(nib) - 7.5f) * g_sc[d >> 5];
+            lo[d] = std::min(lo[d], kv);
+            hi[d] = std::max(hi[d], kv);
+        }
+    }
+
+    uint16_t mg_bits[4] = {0u, 0u, 0u, 0u};
+    float mg_f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (!bad) {
+        for (int g = 0; g < 4; ++g) {
+            const uint16_t hb = w80_f32_to_fp16_ceil_bits(gm[g]);
+            const float mf = w80_fp16_bits_to_f32(hb);
+            if (!std::isfinite(mf) || mf < 0.0f || (hb & 0x8000u) != 0u) {
+                bad = true;
+                break;
+            }
+            mg_bits[g] = hb;
+            mg_f[g] = mf;
+        }
+    }
+
+    if (!bad) {
+        for (int d = 0; d < D; ++d) {
+            uint8_t pk = 0xF0u;
+            if (!w83_box64_pack_outward_nibbles(lo[d], hi[d], mg_f[d >> 5], pk)) {
+                bad = true;
+            }
+            out_minmax_128[d] = pk;
+        }
+    }
+    if (bad) std::memset(out_minmax_128, 0xF0, D);
+    out_meta = Box64Meta8{{
+        static_cast<uint16_t>(mg_bits[0] | (bad ? kBoxFlagVaultedInf : 0u)),
+        mg_bits[1],
+        static_cast<uint16_t>(mg_bits[2] | sfl),
+        static_cast<uint16_t>(mg_bits[3] | kBoxFlagBuilt)
+    }};
+}
+
+// Certified 0-FN box upper bound for one (PreparedQuery, packed_minmax[128], Box64Meta8).
+W80_SID_HD float w83_box64_compute_ub_0fn(
+    const W80PreparedQuery& pq,
+    const uint8_t* packed_minmax,
+    const Box64Meta8& meta,
+    int eval_format,
+    bool allow_sink_flag) noexcept
+{
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    const W80EvalErrorSpec spec = w80_make_eval_error_spec(eval_format);
+    if (!spec.supported || !pq.all_finite || !w83_box64_is_valid_full(meta)) return kInf;
+    if (!allow_sink_flag && (meta.g_scale_flags[2] & kBoxFlagSinkPin) != 0u) return kInf;
+
+    float mg[4];
+    for (int g = 0; g < 4; ++g) {
+        mg[g] = w80_fp16_bits_to_f32(static_cast<uint16_t>(meta.g_scale_flags[g] & kBoxScaleMask));
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        if (!isfinite(mg[g]) || mg[g] < 0.0f) return kInf;
+#else
+        if (!std::isfinite(mg[g]) || mg[g] < 0.0f) return kInf;
+#endif
+    }
+
+    float k_lo[kSid64HeadDim];
+    float k_hi[kSid64HeadDim];
+    float kn2 = 0.0f;
+    for (int d = 0; d < kSid64HeadDim; ++d) {
+        const float sc = mg[d >> 5];
+        const uint8_t p = packed_minmax[d];
+        const uint32_t lo_n = p & 0xFu;
+        const uint32_t hi_n = (p >> 4) & 0xFu;
+        if (lo_n > hi_n) return kInf;
+        k_lo[d] = (static_cast<float>(lo_n) - 7.5f) * sc;
+        k_hi[d] = (static_cast<float>(hi_n) - 7.5f) * sc;
+        const float am = (k_lo[d] < 0.0f ? -k_lo[d] : k_lo[d]);
+        const float bm = (k_hi[d] < 0.0f ? -k_hi[d] : k_hi[d]);
+        const float m = (am > bm) ? am : bm;
+        kn2 += m * m;
+    }
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    if (!isfinite(kn2)) return kInf;
+    const float k_norm = sqrtf(kn2) * (1.0f + kRelGuardF32);
+#else
+    if (!std::isfinite(kn2)) return kInf;
+    const float k_norm = std::sqrt(kn2) * (1.0f + kRelGuardF32);
+#endif
+    if (k_norm > spec.max_k_norm) return kInf;
+    const float k_ne = k_norm * (1.0f + 1.0e-5f);
+
+    float ub = 0.0f;
+    float sum_abs_w_bound = 0.0f;
+    float extra_err = 0.0f;
+    for (int h = 0; h < kSid64Heads; ++h) {
+        const float wh = pq.w_eval[h];
+        if (wh == 0.0f) continue;
+        const float aw = (wh < 0.0f) ? -wh : wh;
+        const int base = h * kSid64HeadDim;
+        float dot_ub = 0.0f;
+        float dot_lb = 0.0f;
+        float sum_abs = 0.0f;
+        for (int d = 0; d < kSid64HeadDim; ++d) {
+            const float qv = pq.q_eval[base + d];
+            const float t0 = qv * k_lo[d];
+            const float t1 = qv * k_hi[d];
+            dot_ub += (t0 > t1) ? t0 : t1;
+            dot_lb += (t0 < t1) ? t0 : t1;
+            const float a0 = (t0 < 0.0f) ? -t0 : t0;
+            const float a1 = (t1 < 0.0f) ? -t1 : t1;
+            sum_abs += (a0 > a1) ? a0 : a1;
+        }
+        const float s1 = pq.q_norm[h] * k_ne;
+        const float qu_s1 = pq.q_unc_l2[h] * k_ne;
+        const float s1_gpu = (s1 + qu_s1) * (1.0f + spec.k_rel_err) +
+                             spec.k_abs_err * (pq.q_l1[h] + pq.q_unc_l1[h]);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        if (!isfinite(dot_ub) || !isfinite(dot_lb) || !isfinite(sum_abs) ||
+            !isfinite(s1_gpu) || s1_gpu > kMaxSafeF32Dot || aw * s1_gpu > kMaxSafeF32Dot) {
+            return kInf;
+        }
+#else
+        if (!std::isfinite(dot_ub) || !std::isfinite(dot_lb) || !std::isfinite(sum_abs) ||
+            !std::isfinite(s1_gpu) || s1_gpu > kMaxSafeF32Dot || aw * s1_gpu > kMaxSafeF32Dot) {
+            return kInf;
+        }
+#endif
+        const float dot_e = kGamma128Rtz * sum_abs + 128.0f * kMinNormalF32;
+        if (wh > 0.0f) {
+            const float v = dot_ub + dot_e;
+            ub += wh * (v > 0.0f ? v : 0.0f);
+            sum_abs_w_bound += aw * (v > 0.0f ? v : 0.0f);
+        } else {
+            const float v = dot_lb - dot_e;
+            ub += wh * (v > 0.0f ? v : 0.0f);
+            sum_abs_w_bound += aw * (v > 0.0f ? v : 0.0f);
+        }
+        const float k_e  = spec.k_rel_err * s1 + spec.k_abs_err * pq.q_l1[h];
+        const float qu_e = qu_s1 * (1.0f + spec.k_rel_err) + spec.k_abs_err * pq.q_unc_l1[h];
+        const float a_e  = kGamma128Rtz * s1_gpu + 128.0f * kMinNormalF32;
+        const float s_e  = 16.0f * kUnitRoundoffF32 * s1_gpu;
+        extra_err += aw * (k_e + qu_e + a_e + s_e);
+    }
+    ub += kRelGuardF32 * (sum_abs_w_bound + pq.awqn_sum * k_norm) +
+          extra_err * (1.0f + 1.0e-5f) + 16.0f * kMinNormalF32 + 1.0e-6f;
+    if (spec.out_rel_err > 0.0f || spec.out_abs_err > 0.0f) {
+        const float aub = (ub < 0.0f) ? -ub : ub;
+        ub += aub * spec.out_rel_err + spec.out_abs_err;
+    }
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    if (!isfinite(ub) || fabsf(ub) > kMaxSafeF32Score) return kInf;
+#else
+    if (!std::isfinite(ub) || std::fabs(ub) > kMaxSafeF32Score) return kInf;
+#endif
+    return w80_step_f32_ulps(ub, 2);
+}
+
+#if W80_SID_HAS_HIP
+int launch_w83_box64_build_bulk(
+    const uint8_t* d_idx_k_cold,
+    const uint8_t* d_idx_k_hot,
+    int hot_prefix_end,
+    uint8_t* d_box_minmax,
+    Box64Meta8* d_box_meta8,
+    int first_block,
+    int num_blocks,
+    int total_tokens,
+    StreamHandle stream);
+
+int launch_w83_box64_prefill_slab_mask(
+    const float* d_iq,
+    const float* d_iw_scaled,
+    const uint8_t* d_box_minmax,
+    const Box64Meta8* d_box_meta8,
+    const float* d_tau,
+    const uint32_t* d_vis_limit,
+    int M,
+    int past_len,
+    int topk,
+    int built_blocks,
+    int num_blocks,
+    int num_slabs,
+    int eval_format,
+    uint8_t* d_active_slab_mask,
+    StreamHandle stream);
+#endif
+
 } // namespace w80_prefill_sid
 } // namespace nemochonk
 } // namespace hf

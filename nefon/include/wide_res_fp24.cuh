@@ -112,7 +112,7 @@ __device__ __forceinline__ T* scalar_ptr(T* p) noexcept {
 //   + (optional) wide_res_read_rmsnorm_f4_fp24_kernel<3, false> (x1 or x2)
 // Every intermediate FP24 round-trip matches the standalone 3-launch path bit-for-bit (0 ULPs).
 // Keeps exact FP24 planes packed (ushort4 + uchar4 = 3 VGPRs/quad instead of 4) to fit <= 96 VGPRs (8 CTA/WGP).
-template <bool HAS_OUT1, bool HAS_OUT2, int MAX_K = 4>
+template <bool HAS_OUT1, bool HAS_OUT2, int MAX_K = 4, bool DYN_OUT = false>
 __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
     uint16_t* __restrict__ streams_hi,
     uint8_t* __restrict__ streams_lo,
@@ -134,13 +134,24 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
     const float* __restrict__ norm_w2,
     float* __restrict__ out2,
     int m,
-    float eps)
+    float eps,
+    int decensor_mode_stride = 0)
 {
     constexpr int R = 3, IT = 3, H = 3072;
     constexpr float kInvR = 1.0f / static_cast<float>(R);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    bool dyn_out1 = HAS_OUT1;
+    bool dyn_out2 = HAS_OUT1 && HAS_OUT2;
+    if constexpr (DYN_OUT) {
+        dyn_out1 = (read_logit1 != nullptr && out1 != nullptr);
+        dyn_out2 = dyn_out1 && (read_logit2 != nullptr && out2 != nullptr);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+        dyn_out1 = __builtin_amdgcn_readfirstlane(dyn_out1 ? 1u : 0u) != 0u;
+        dyn_out2 = __builtin_amdgcn_readfirstlane(dyn_out2 ? 1u : 0u) != 0u;
+#endif
+    }
 
     __shared__ float s_w[R];
     __shared__ float s_ret[R];
@@ -155,8 +166,13 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
     if (tid < R) {
         s_w[tid] = 2.0f * sigmoid_safe(write_logit[tid]);
         s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(retention_logit[tid]);
-        if constexpr (HAS_OUT1) s_r1[tid] = sigmoid_safe(read_logit1[tid]);
-        if constexpr (HAS_OUT1 && HAS_OUT2) s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+        if constexpr (DYN_OUT) {
+            if (dyn_out1) s_r1[tid] = sigmoid_safe(read_logit1[tid]);
+            if (dyn_out2) s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+        } else {
+            if constexpr (HAS_OUT1) s_r1[tid] = sigmoid_safe(read_logit1[tid]);
+            if constexpr (HAS_OUT1 && HAS_OUT2) s_r2[tid] = sigmoid_safe(read_logit2[tid]);
+        }
     }
     __syncthreads();
 
@@ -166,7 +182,8 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
     uint8_t* lo_base = scalar_ptr(streams_lo + base_off);
     const float* dirs_base = scalar_ptr(decensor_dirs);
 
-    const float eff_strength = (K > 0) ? ((*decensor_mode_s) * (*decensor_layer_w)) : 0.0f;
+    const float mode_s = decensor_mode_s[decensor_mode_stride ? m : 0];
+    const float eff_strength = (K > 0) ? (mode_s * (*decensor_layer_w)) : 0.0f;
     const bool do_decensor = (eff_strength > 0.0f && K > 0);
 
     float partial[MAX_K];
@@ -255,7 +272,11 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
         }
     }
 
-    if constexpr (!HAS_OUT1) return;
+    if constexpr (DYN_OUT) {
+        if (!dyn_out1) return;
+    } else if constexpr (!HAS_OUT1) {
+        return;
+    }
 
     // 3. trailing RMSNorm read(s) directly from exact post-decensor FP24-round-tripped L1 lines
     float4 mix1[IT];
@@ -276,7 +297,7 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
             a1.y = fmaf(r1, sv.y, a1.y);
             a1.z = fmaf(r1, sv.z, a1.z);
             a1.w = fmaf(r1, sv.w, a1.w);
-            if constexpr (HAS_OUT2) {
+            if (DYN_OUT ? dyn_out2 : HAS_OUT2) {
                 const float r2 = s_r2[s];
                 a2.x = fmaf(r2, sv.x, a2.x);
                 a2.y = fmaf(r2, sv.y, a2.y);
@@ -286,7 +307,7 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
         }
         mix1[it] = a1;
         sq1 = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, fmaf(a1.w, a1.w, sq1))));
-        if constexpr (HAS_OUT2) {
+        if (DYN_OUT ? dyn_out2 : HAS_OUT2) {
             mix2[it] = a2;
             sq2 = fmaf(a2.x, a2.x, fmaf(a2.y, a2.y, fmaf(a2.z, a2.z, fmaf(a2.w, a2.w, sq2))));
         }
@@ -294,7 +315,7 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
 
     sq1 = warp_reduce_sum(sq1);
     if (lane == 0) s_red1[warp] = sq1;
-    if constexpr (HAS_OUT2) {
+    if (DYN_OUT ? dyn_out2 : HAS_OUT2) {
         sq2 = warp_reduce_sum(sq2);
         if (lane == 0) s_red2[warp] = sq2;
     }
@@ -302,7 +323,7 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
     if (warp == 0) {
         const float t1 = warp_reduce_sum((lane < 8) ? s_red1[lane] : 0.0f);
         if (lane == 0) s_red1[0] = rsqrtf(t1 / static_cast<float>(H) + eps);
-        if constexpr (HAS_OUT2) {
+        if (DYN_OUT ? dyn_out2 : HAS_OUT2) {
             const float t2 = warp_reduce_sum((lane < 8) ? s_red2[lane] : 0.0f);
             if (lane == 0) s_red2[0] = rsqrtf(t2 / static_cast<float>(H) + eps);
         }
@@ -310,7 +331,7 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
     __syncthreads();
 
     const float inv1 = s_red1[0];
-    const float inv2 = HAS_OUT2 ? s_red2[0] : 0.0f;
+    const float inv2 = (DYN_OUT ? dyn_out2 : HAS_OUT2) ? s_red2[0] : 0.0f;
 #pragma unroll
     for (int it = 0; it < IT; ++it) {
         const int d4 = (tid + it * 256) << 2;
@@ -319,7 +340,7 @@ __device__ __forceinline__ void write_decensor_and_dual_read_h3072_r3_fp24_row(
         *reinterpret_cast<float4*>(out1 + tok_off + d4) = make_float4(
             mix1[it].x * inv1 * nw1.x, mix1[it].y * inv1 * nw1.y,
             mix1[it].z * inv1 * nw1.z, mix1[it].w * inv1 * nw1.w);
-        if constexpr (HAS_OUT2) {
+        if (DYN_OUT ? dyn_out2 : HAS_OUT2) {
             const float4 nw2 = norm_w2 ? *reinterpret_cast<const float4*>(norm_w2 + d4)
                                        : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
             *reinterpret_cast<float4*>(out2 + tok_off + d4) = make_float4(

@@ -20,6 +20,7 @@
 #include "nemochonk_lm_head_654_runtime.hpp"
 #include "nemochonk_dp_mtp_tree.hpp"
 #include "nemochonk_ingraph_step0.hpp"
+#include "nemochonk_v4_ingraph_dice_nowait.hpp"
 #include "nemochonk_lazy_kv_ring.hpp"
 #include "nemochonk_page_balsa64.cuh"
 #include "prefix_disk_spill.hpp"
@@ -390,7 +391,40 @@ inline int arm_hot_vram_tier_tokens(
 
 // ---- Wave-82 Track B1: Explicit W49A non-slab B=2..4 batch reserve & partitioning ----
 
-inline constexpr size_t kW49aBatchSlackFloorBytes = 128ULL << 20;
+inline constexpr size_t kW49aBatchSlackFloorBytes = 32ULL << 20;
+inline constexpr size_t kW49aBatchSlackFloorMtpBytes = 48ULL << 20;
+
+inline constexpr size_t w49a_batch_slack_floor_bytes(int batch_mtp_max_k) noexcept {
+    return (batch_mtp_max_k >= 1) ? kW49aBatchSlackFloorMtpBytes : kW49aBatchSlackFloorBytes;
+}
+
+inline constexpr int resolve_mtp_topk_override(int override_env, int model_top_k) noexcept {
+    const int clamped = std::clamp(override_env, 0, 10);
+    return (clamped > 0 && clamped < model_top_k) ? clamped : model_top_k;
+}
+
+enum class HotTierSpillDecision : uint8_t {
+    NoOp = 0,
+    SpillToPageable = 1,
+    FailOtherSlotActive = 2,
+};
+
+inline constexpr HotTierSpillDecision decide_hot_tier_spill(
+    bool hot_vram_tier_active,
+    int needed_end,
+    int hot_vram_tier_tokens,
+    bool w49a_batch_decode,
+    int max_batch_slots,
+    bool other_batch_slot_active) noexcept
+{
+    if (!hot_vram_tier_active || needed_end <= hot_vram_tier_tokens) {
+        return HotTierSpillDecision::NoOp;
+    }
+    if (w49a_batch_decode && max_batch_slots > 1 && other_batch_slot_active) {
+        return HotTierSpillDecision::FailOtherSlotActive;
+    }
+    return HotTierSpillDecision::SpillToPageable;
+}
 inline constexpr int    kW49aBatchMinSlotHotTokens = 256;
 inline constexpr int    kW49aBatchMaxSlots = 4;
 inline constexpr size_t kW49aBatchLegacyPktBytes = 1280ULL;
@@ -539,7 +573,7 @@ inline int snap_hot_vram_rung_for_batch(int fit_tokens, int max_batch_slots) noe
     if (fit_tokens <= 0 || max_batch_slots < 2 || max_batch_slots > kW49aBatchMaxSlots) return 0;
     const int unit = 256 * max_batch_slots;
     constexpr int kRungs[] = {
-        1572864, 1310720, 1048576, 786432, 524288, 393216, 262144, 163840, 131072, 65536};
+        1572864, 1310720, 1048576, 786432, 524288, 393216, 262144, 196608, 163840, 131072, 65536};
     for (int r : kRungs) {
         if (r <= fit_tokens && (r % unit) == 0 && (r / max_batch_slots) >= kW49aBatchMinSlotHotTokens) {
             return r;
@@ -552,7 +586,7 @@ inline int snap_hot_vram_rung_for_batch(int fit_tokens, int max_batch_slots) noe
 }
 
 // Batch-aware W49A arming: preserves 100% expert_reserve_bytes + reserve_step5_bytes +
-// post_hot_dig_delta_bytes + slack_floor_bytes (default 128 MiB). Auto-trims hot_tokens
+// post_hot_dig_delta_bytes + slack_floor_bytes (default 32 MiB; 48 MiB when batch_mtp_max_k >= 1). Auto-trims hot_tokens
 // cleanly to a batch-divisible rung (e.g. 524,288 -> 262,144). Sets out_shortfall=true
 // if even 0 hot tokens cannot satisfy the reserve (fail-closed!).
 inline int arm_hot_vram_tier_tokens_for_batch(
@@ -738,6 +772,25 @@ inline constexpr bool w80_mode_a_probe_should_keep_active(
     if (sum_active_blocks >= sum_possible_blocks) return false;
     const int64_t skipped = sum_possible_blocks - sum_active_blocks;
     return (skipped * 100LL) >= (sum_possible_blocks * static_cast<int64_t>(min_skip_pct));
+}
+
+// Wave-83 P1: Mode-B zero-regression bypass — skip H2D/D2D slab compaction, orig-base upload,
+// and Dual-Zone invalidation whenever dead-slab skip is below threshold (e.g. 41/41 = 0.00%).
+inline constexpr int kW80ModeBMinSlabSkipPct = 10;
+
+inline constexpr bool w80_mode_b_should_compact(
+    uint32_t active_slabs, int num_slabs,
+    uint64_t active_rows, int total_pos,
+    int min_skip_pct = kW80ModeBMinSlabSkipPct) noexcept
+{
+    if (num_slabs <= 0 || total_pos <= 0 || active_slabs == 0u || active_rows == 0ULL) return false;
+    if (active_slabs >= static_cast<uint32_t>(num_slabs)) return false;
+    const int64_t skipped_slabs = static_cast<int64_t>(num_slabs) - static_cast<int64_t>(active_slabs);
+    if ((skipped_slabs * 100LL) < (static_cast<int64_t>(num_slabs) * static_cast<int64_t>(min_skip_pct))) {
+        return false;
+    }
+    if (active_rows >= static_cast<uint64_t>(total_pos)) return false;
+    return true;
 }
 
 inline constexpr int w80_mode_a_next_probe_pos(int current_total_pos) noexcept {
@@ -1394,6 +1447,7 @@ public:
             d_dsa_idx_k_cache_ == d_dsa_idx_k_hot_, d_dsa_kv_cache_ == d_dsa_kv_hot_,
             dsa_idx_is_host_, h_batch_pkt_ != nullptr && d_batch_pkt_ != nullptr);
     }
+    bool batch_decensor_per_row_supported() const noexcept { return true; }
     int slot_slab_cap() const noexcept { return slot_slab_cap_; }
     int slot_hot_vram_cap() const noexcept { return slot_hot_vram_cap_; }
     int pageable_slot_cap() const noexcept { return pageable_slot_cap_; }
@@ -1401,6 +1455,7 @@ public:
     void prefill_into_slot(int slot, const int64_t* tokens, int count);
     void fork_batch_slots_from_live(const int32_t* slot_ids, int B);
     void set_batch_slot_phase(int slot, uint8_t phase);
+    void set_batch_slot_decensor_think(int slot, bool in_think);
     void forward_batch_decode(
         const int32_t* slot_ids,
         const int64_t* tokens,
@@ -2065,6 +2120,12 @@ public:
         const NemoChonkSampleParams* row_sp,
         int B,
         bool allow_dice) noexcept;
+    // Wave-83 Track 2: V4 ring/DeltaLog in-graph sampled DICE commit + static in-graph nowait_bias.
+    bool v4_sampled_ingraph_commit_enabled() const noexcept { return v4_sampled_ingraph_commit_; }
+    bool dh16_nowait_bias_enabled() const noexcept { return dh16_nowait_bias_enabled_; }
+    void set_nowait_bias_tokens(const std::vector<int32_t>& token_ids);
+    void set_step_nowait_bias_from_sample_params(const NemoChonkSampleParams& sp) noexcept;
+    void clear_step_nowait_bias() noexcept;
 
     const float* host_logits() const;
     // W12-2: Per-row host verify logits [0..last_logits_rows_-1] for exact OpenAI logprobs + full MTP speed.
@@ -2103,6 +2164,8 @@ public:
     bool ingraph_mtp_kv_enabled() const noexcept { return ingraph_mtp_kv_; }
     bool mtp_ingraph_step0_enabled() const noexcept { return mtp_ingraph_step0_enabled_; }
     bool last_verify_ingraph_step0() const noexcept { return last_verify_ingraph_step0_; }
+    bool last_verify_ingraph_sampled_commit_ring() const noexcept { return last_verify_ingraph_sampled_commit_ring_; }
+    bool last_verify_ingraph_sampled_commit_deltalog() const noexcept { return last_verify_ingraph_sampled_commit_deltalog_; }
     uint64_t mtp_ingraph_step0_hits() const noexcept { return mtp_ingraph_step0_hits_; }
     uint64_t mtp_ingraph_step0_early_exits() const noexcept { return mtp_ingraph_step0_early_exits_; }
     int vocab_ema_stride() const noexcept { return vocab_ema_stride_; }
@@ -2346,6 +2409,7 @@ private:
         bool mask_reserved = false;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
+        bool dh16_nowait = false;
         uint64_t last_use = 0;
         aql_wire::Slot<AqlSession> aql;
     };
@@ -2364,6 +2428,7 @@ private:
         bool mask_reserved = false;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
+        bool dh16_nowait = false;
         uint64_t last_use = 0;
         aql_wire::Slot<AqlSession> aql;
     };
@@ -2390,6 +2455,7 @@ private:
         bool mask_reserved = false;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
+        bool dh16_nowait = false;
         uint64_t last_use = 0;
         aql_wire::Slot<AqlSession> aql;
     };
@@ -2403,11 +2469,12 @@ private:
         bool dev_emb = false;
         int lora_variant = 0; // 0=none/inactive fused path, 1+adapter_idx=active LoRA path
         bool skip_argmax = false; // true when sampled verify reads d_logits_ directly via GPU sampler
-        // Sampler params baked into the graph when the sampler is captured (v_mtp_mode 4); else all 0.
+        // Sampler params baked into the graph when the sampler is captured (v_mtp_mode 4 or 5); else all 0.
         float sample_temp = 0.0f;
         int   sample_top_k = 0;
         float sample_top_p = 0.0f;
         float sample_min_p = 0.0f;
+        bool ingraph_nowait = false;
         bool dynamic_pos_topk = false;
         int dynamic_k_min = 256;
         bool stride_is_refresh = false;
@@ -2422,6 +2489,7 @@ private:
         bool ingraph_step0_dice_16k = false;
         bool ingraph_step0_dice_dh16_fix = false;
         bool ingraph_step0_mask_reserved = false;
+        bool ingraph_step0_nowait_dh16 = false;
         int32_t ingraph_step0_banned_tok = -1;
         int32_t ingraph_step0_banned_tok2 = -1;
         uint64_t last_use = 0;
@@ -2452,7 +2520,10 @@ private:
         uint8_t  slab_mode;                        // 1 = disjoint per-slot slabs (no suffix-append)
         uint64_t row_seeds[MAX_BATCH_SPEC_M];
         uint8_t  lora_phase[MAX_BATCH_SPEC_M];     // per-row LoRA phase (0=Prompt, 1=Think, 2=Answer)
+        float    decensor_mode_s[MAX_BATCH_SPEC_M]; // per-row effective decensor mode strength (W83-T1)
     };
+    static_assert(sizeof(BatchDecodePacket) == 1280u,
+                  "BatchDecodePacket must stay 1280 B (fits NefonAqlBridgePage::batch_pkt_h2d[1536])");
 
     struct BatchGraphEntry {
         cudaGraphExec_t exec = nullptr;
@@ -2461,6 +2532,9 @@ private:
         int max_suf_append = 0;
         int lora_variant = 0;
         bool lora_active = false;
+        bool has_decensor = false;
+        bool wide_res_fp24 = false;
+        int v4_k_micro = 0;
         bool mask_reserved = true;
         bool fused_argmax = false;
         bool slab_mode = false;
@@ -3687,7 +3761,31 @@ private:
     bool dsa_sid64_decode_ = false;             // NEFON_DSA_SID64_DECODE (default 0 opt-in)
     bool sid64_active_ = false;
     bool sid64_rollback_pending_ = false;
+    uint32_t sid64_rollback_pending_mask_ = 0u; // Wave-83 S1: per-layer rollback reset bits
     bool sid64_prefill_is_final_chunk_ = false;
+    bool sid64_layer_needs_reset(int idx_o) const noexcept {
+        if (idx_o >= 0 && idx_o < 32) {
+            return (sid64_rollback_pending_mask_ & (1u << static_cast<uint32_t>(idx_o))) != 0u;
+        }
+        return sid64_rollback_pending_;
+    }
+    void clear_sid64_layer_rollback(int idx_o) noexcept {
+        if (idx_o >= 0 && idx_o < 32) {
+            sid64_rollback_pending_mask_ &= ~(1u << static_cast<uint32_t>(idx_o));
+            sid64_rollback_pending_ = (sid64_rollback_pending_mask_ != 0u);
+        }
+    }
+    void set_all_sid64_rollback_pending(int num_layers) noexcept {
+        if (num_layers <= 0) {
+            sid64_rollback_pending_mask_ = 0u;
+            sid64_rollback_pending_ = false;
+            return;
+        }
+        sid64_rollback_pending_mask_ = (num_layers >= 32)
+            ? 0xFFFFFFFFu
+            : ((1u << static_cast<uint32_t>(num_layers)) - 1u);
+        sid64_rollback_pending_ = true;
+    }
     w78_t3b::Sid64SlabPlan sid64_plan_{};
     std::vector<int32_t> sid64_host_built_blocks_;
     bool mflashkv_gpu_requested_ = false;       // NEFON_MFLASHKV_GPU (default 0 opt-in)
@@ -4141,9 +4239,27 @@ private:
     TopKLogprobRowOut* h_verify_topk_lp_ = nullptr; // [verify_buf_rows_] pinned
     int32_t* d_verify_lp_tgt_ids_ = nullptr;        // [verify_buf_rows_] emitted token per row
     bool sampled_ingraph_wy_ = false;         // NEFON_SAMPLED_INGRAPH_WY
+    bool v4_sampled_ingraph_commit_ = false;  // NEFON_V4_SAMPLED_INGRAPH_COMMIT (Wave-83 Track 2)
+    bool dh16_nowait_bias_enabled_ = false;   // NEFON_DH16_NOWAIT_BIAS (Wave-83 Track 2)
     bool sampler_scratch_warm_ = false;       // sampler scratch must exist before graph capture
     uint64_t* d_sample_row_seeds_ = nullptr;  // [verify_buf_rows_] (the sampler reads one seed per row)
     uint64_t* h_sample_row_seeds_ = nullptr;  // [verify_buf_rows_] pinned
+    // Wave-83 Track 2: static device-side hesitation bias table (outside arena_, < 1 KiB total).
+    std::vector<int32_t> nowait_bias_ids_host_;
+    std::vector<uint16_t> nowait_bias_dh16_ids_host_;
+    int32_t*  d_nowait_bias_ids_ = nullptr;
+    uint16_t* d_nowait_bias_dh16_ids_ = nullptr;
+    int32_t*  d_nowait_bias_count_ = nullptr;
+    int32_t*  d_nowait_bias_dh16_count_ = nullptr;
+    float*    d_nowait_bias_strength_ = nullptr;
+    float*    h_nowait_bias_strength_pinned_ = nullptr;
+    float     nowait_bias_uploaded_strength_ = 0.0f;
+    float     nowait_bias_cur_strength_ = 0.0f;
+    bool      nowait_bias_buffers_ready_ = false;
+    void init_nowait_bias_buffers();
+    void release_nowait_bias_buffers() noexcept;
+    void upload_nowait_bias_strength(float strength) noexcept;
+    void rebuild_dh16_nowait_local_ids_locked();
     int32_t* d_pen_ids_ = nullptr;
     int32_t* d_pen_counts_ = nullptr;
     int pen_cap_ = 0;
@@ -4205,6 +4321,9 @@ private:
     Hash128 decensor_map_content_hash_{};
     Hash128 active_decensor_hash_{};
     bool decensor_in_think_ = false;
+    bool batch_slot_decensor_think_[MAX_BATCH_SLOTS] = {};
+    const float* active_decensor_row_mode_s_ = nullptr;
+    int active_decensor_row_mode_stride_ = 0;
     int64_t think_open_id_ = 34;
     int64_t think_close_id_ = 35;
     void recompute_decensor_hash() noexcept;
@@ -4280,11 +4399,14 @@ private:
     uint64_t vocab_ema_round_ = 0;
     bool last_verify_ingraph_mtp_kv_ = false;
     bool last_verify_ingraph_greedy_commit_ = false;
-    bool last_verify_ingraph_sampled_commit_ = false; // sampler + WY commit ran inside the verify graph
+    bool last_verify_ingraph_sampled_commit_ = false; // sampler + commit ran inside the verify graph
+    bool last_verify_ingraph_sampled_commit_ring_ = false;     // Wave-83 Track 2: ordinary ring in-graph commit
+    bool last_verify_ingraph_sampled_commit_deltalog_ = false; // Wave-83 Track 2: DeltaLog in-graph commit
     // Wave-82 P07a: opt-in In-Graph Step-0 MTP Completion (`NEFON_MTP_INGRAPH_STEP0=0`, 0 B extra VRAM)
     bool mtp_ingraph_step0_enabled_ = false;
     bool last_verify_ingraph_step0_ = false;
     bool last_verify_ingraph_step0_from_bridge_ = false;
+    float last_verify_ingraph_step0_nowait_strength_ = 0.0f;
     bool ingraph_step0_valid_ = false;
     int32_t ingraph_step0_kv_pos_ = -1;
     int64_t ingraph_step0_tok_in_ = -1;
@@ -4301,20 +4423,23 @@ private:
     bool ingraph_step0_mask_reserved_ = false;
     int32_t ingraph_step0_banned_tok_ = -1;
     int32_t ingraph_step0_banned_tok2_ = -1;
+    float ingraph_step0_nowait_strength_ = 0.0f;
     uint64_t mtp_ingraph_step0_hits_ = 0;
     uint64_t mtp_ingraph_step0_early_exits_ = 0;
     void invalidate_ingraph_step0() noexcept {
         last_verify_ingraph_step0_ = false;
         last_verify_ingraph_step0_from_bridge_ = false;
+        last_verify_ingraph_step0_nowait_strength_ = 0.0f;
         ingraph_step0_valid_ = false;
     }
     void emit_ingraph_step0_mtp_tail(
         bool sp0, bool h11_0, int spl0, bool use_sl,
         bool dice_16k, const uint64_t* d_dice_seed, float dice_inv_temp,
-        float dice_min_p_log, bool dice_dh16_fix);
+        float dice_min_p_log, bool dice_dh16_fix, bool nowait_dh16 = false);
     void latch_ingraph_step0_after_verify(
         int n_acc, int64_t next_tok, bool is_sampled, float sample_temp, float sample_min_p,
-        uint64_t sample_seed, bool use_sl, int sl_refreshes, bool dice_16k, int lora_var);
+        uint64_t sample_seed, bool use_sl, int sl_refreshes, bool dice_16k, int lora_var,
+        float nowait_strength = 0.0f);
     // O(1) partial verify rollback state (A1 + P1-1)
     bool last_verify_valid_ = false;
     int last_verify_base_pos_ = 0;

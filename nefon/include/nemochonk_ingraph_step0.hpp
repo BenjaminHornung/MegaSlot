@@ -39,11 +39,13 @@ struct EligibilityInput {
     bool aql_bridge_ok = true;            // !aql_bridge_bound_ || ptr_in_aql_bridge(d_turbo_v3_ctrl_)
     bool dice_coupled_seed_active = false;// Wave-82 P0: round t+1 seed S_{t+1} is drawn after round t verify
     bool dsa_str_active = false;          // Wave-82 P07b: Step-0 needs TRACK_STR_TOP8 in draft_mtp
+    bool allow_v4 = false;                // Wave-83 Track 2: opt-in when NEFON_V4_SAMPLED_INGRAPH_COMMIT=1
+    bool v4_dh_active = false;            // Wave-83 Track 2: fail closed if V4 DH delta runs in draft_mtp
 };
 
 inline constexpr bool eligible(const EligibilityInput& in) noexcept {
     if (!in.enabled || !in.v_mtp_spec || !in.has_ingraph_commit) return false;
-    if (in.v4_active || in.skip_p1_commit_for_macro) return false;
+    if ((in.v4_active && !in.allow_v4) || (in.v4_active && in.v4_dh_active) || in.skip_p1_commit_for_macro) return false;
     if (in.M < 3) return false; // Clean fallback when K = M - 1 <= 1
     if (in.dfly21_active || in.nanospec_valid || in.mtp_window_tokens > 0) return false;
     if (in.tok_emb_wide || !in.has_dev_emb || !in.has_turbo_v3_ctrl) return false;
@@ -85,7 +87,8 @@ inline constexpr PreparedStep0 prepare_step0_host(
     int32_t past_len,
     int K,
     int32_t vocab_size,
-    int32_t max_seq_len) noexcept
+    int32_t max_seq_len,
+    const int32_t* d_sample_accepted = nullptr) noexcept
 {
     PreparedStep0 out{};
     int n_acc = 0;
@@ -93,6 +96,10 @@ inline constexpr PreparedStep0 prepare_step0_host(
         n_acc = d_wy_accept_count[0] - 1;
         if (n_acc < 0) n_acc = 0;
         if (n_acc > K) n_acc = K;
+    } else if (d_sample_accepted != nullptr) {
+        while (n_acc < K && d_sample_accepted[n_acc] != 0) {
+            ++n_acc;
+        }
     } else if (d_argmax != nullptr && d_toks != nullptr) {
         while (n_acc < K && d_argmax[n_acc] == d_toks[1 + n_acc]) {
             ++n_acc;
@@ -154,6 +161,7 @@ struct ConsumeKey {
     bool    mask_reserved = false;
     int32_t banned_tok = -1;
     int32_t banned_tok2 = -1;
+    float   nowait_strength = 0.0f;       // Wave-83 Track 2: DH16 nowait bias delta in effect (0.0f outside [THINK])
 };
 
 inline constexpr bool can_consume(const ConsumeKey& latched, const ConsumeKey& cur, int max_k) noexcept {
@@ -161,6 +169,7 @@ inline constexpr bool can_consume(const ConsumeKey& latched, const ConsumeKey& c
     if (latched.tok_in != cur.tok_in || latched.kv_pos != cur.kv_pos) return false;
     if (latched.lora_variant != cur.lora_variant) return false;
     if (latched.use_sl != cur.use_sl || latched.sl_refreshes != cur.sl_refreshes) return false;
+    if (latched.nowait_strength != cur.nowait_strength) return false;
     if (latched.dice_16k != cur.dice_16k) return false;
     if (cur.dice_16k) {
         if (latched.dice_temp != cur.dice_temp || latched.dice_seed != cur.dice_seed) return false;

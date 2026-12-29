@@ -76,6 +76,9 @@ using hf::nemochonk::w78_t3a::compute_w49a_slot_partition;
 using hf::nemochonk::w78_t3a::pack_disjoint_slot_perm_key;
 using hf::nemochonk::w78_t3a::w49a_batch_graph_allowed;
 using hf::nemochonk::w78_t3a::kW49aBatchSlackFloorBytes;
+using hf::nemochonk::w78_t3a::kW49aBatchSlackFloorMtpBytes;
+using hf::nemochonk::w78_t3a::w49a_batch_slack_floor_bytes;
+constexpr size_t kZaiTableSlackFloor128MiB = 128ULL << 20;
 
 W49aBatchReserveInput base_input(int B, int K, bool v4, bool wy, size_t wy_bytes_new) {
     W49aBatchReserveInput in{};
@@ -101,7 +104,7 @@ W49aBatchReserveInput base_input(int B, int K, bool v4, bool wy, size_t wy_bytes
     in.vocab_size = 129280;
     in.verify_buf_rows = 8;
     in.zerosync_bridge_active = false;
-    in.slack_floor_bytes = kW49aBatchSlackFloorBytes;
+    in.slack_floor_bytes = kZaiTableSlackFloor128MiB;
     return in;
 }
 
@@ -134,14 +137,14 @@ void test_vram_budget_table() {
         bool shortfall = false;
         const int trimmed = arm_hot_vram_tier_tokens_for_batch(
             kMaxSeq8M, 524288, B, free_after_pre, kExpertReserveBytes, kStep5ReserveBytes,
-            r.post_hot_dig_delta_bytes, kW49aBatchSlackFloorBytes,
+            r.post_hot_dig_delta_bytes, kZaiTableSlackFloor128MiB,
             kIdxRowBytes, kKvRowBytes, kNumIdxLayers, kNumDsaLayers,
             512ULL << 20, 8ULL << 30, /*batch_slab_mode=*/false, shortfall);
         check(!shortfall, "Base K=0 no shortfall");
         check(trimmed == 262144, "Base K=0 auto-trims 524288 -> 262144 for 128 MiB slack");
         const size_t hot_trim_bytes = size_t(trimmed) * kIdxRowBytes * kNumIdxLayers;
         const size_t slack_after_trim = free_after_pre - kExpertReserveBytes - kStep5ReserveBytes - hot_trim_bytes;
-        check(slack_after_trim >= kW49aBatchSlackFloorBytes, "Base K=0 slack >= 128 MiB after trim");
+        check(slack_after_trim >= kZaiTableSlackFloor128MiB, "Base K=0 slack >= 128 MiB after trim");
         check_near_mib(slack_after_trim, 173.396289, 0.01, "Base K=0 slack@262K");
     }
 
@@ -169,7 +172,7 @@ void test_vram_budget_table() {
         bool shortfall = false;
         const int trimmed = arm_hot_vram_tier_tokens_for_batch(
             kMaxSeq8M, 524288, 2, free_after_pre, kExpertReserveBytes, kStep5ReserveBytes,
-            r.post_hot_dig_delta_bytes, kW49aBatchSlackFloorBytes,
+            r.post_hot_dig_delta_bytes, kZaiTableSlackFloor128MiB,
             kIdxRowBytes, kKvRowBytes, kNumIdxLayers, kNumDsaLayers,
             512ULL << 20, 8ULL << 30, false, shortfall);
         check(!shortfall && trimmed == 262144, "V4 B=2 K=1 WY=0 trims to 262144");
@@ -187,7 +190,7 @@ void test_vram_budget_table() {
         bool shortfall = false;
         const int trimmed = arm_hot_vram_tier_tokens_for_batch(
             kMaxSeq8M, 524288, 4, free_after_pre, kExpertReserveBytes, kStep5ReserveBytes,
-            r.post_hot_dig_delta_bytes, kW49aBatchSlackFloorBytes,
+            r.post_hot_dig_delta_bytes, kZaiTableSlackFloor128MiB,
             kIdxRowBytes, kKvRowBytes, kNumIdxLayers, kNumDsaLayers,
             512ULL << 20, 8ULL << 30, false, shortfall);
         check(!shortfall && trimmed == 262144, "V4 B=4 K=1 WY=1 trims to 262144");
@@ -210,7 +213,7 @@ void test_vram_budget_table() {
         bool shortfall = false;
         const int trimmed = arm_hot_vram_tier_tokens_for_batch(
             kMaxSeq8M, 524288, 4, free_after_pre, kExpertReserveBytes, kStep5ReserveBytes,
-            r.post_hot_dig_delta_bytes, kW49aBatchSlackFloorBytes,
+            r.post_hot_dig_delta_bytes, kZaiTableSlackFloor128MiB,
             kIdxRowBytes, kKvRowBytes, kNumIdxLayers, kNumDsaLayers,
             512ULL << 20, 8ULL << 30, false, shortfall);
         check(!shortfall && trimmed == 262144, "V4 B=4 K=2 trims 524288 -> 262144");
@@ -230,10 +233,15 @@ void test_vram_budget_table() {
         bool shortfall = false;
         const int got = arm_hot_vram_tier_tokens_for_batch(
             kMaxSeq8M, 262144, 4, kExpertReserveBytes + kStep5ReserveBytes + (64ULL << 20),
-            kExpertReserveBytes, kStep5ReserveBytes, 0ULL, kW49aBatchSlackFloorBytes,
+            kExpertReserveBytes, kStep5ReserveBytes, 0ULL, kZaiTableSlackFloor128MiB,
             kIdxRowBytes, kKvRowBytes, kNumIdxLayers, kNumDsaLayers,
             512ULL << 20, 8ULL << 30, false, shortfall);
         check(shortfall && got == 0, "Fail-closed shortfall when arena cannot cover 100% experts + 128 MiB slack");
+        // Wave-83 P0 #4B: lowered default slack floors (32 MiB for K=0, 48 MiB for K>=1).
+        check(kW49aBatchSlackFloorBytes == (32ULL << 20), "default K=0 batch slack floor == 32 MiB");
+        check(kW49aBatchSlackFloorMtpBytes == (48ULL << 20), "default K>=1 batch slack floor == 48 MiB");
+        check(w49a_batch_slack_floor_bytes(0) == (32ULL << 20), "helper(K=0) == 32 MiB");
+        check(w49a_batch_slack_floor_bytes(1) == (48ULL << 20), "helper(K=1) == 48 MiB");
     }
     // 9. Slab mode & B=1 return 0 without disturbing existing paths.
     {

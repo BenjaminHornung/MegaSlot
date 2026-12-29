@@ -511,8 +511,13 @@ void mflashkv_gpu_write_through_kernel(
 
     const int base_pos = (d_past_len != nullptr) ? mf_load_i32_acq(d_past_len) : host_past_len;
     for (int m = 0; m < M; ++m) {
-        const int32_t pos = (d_write_pos != nullptr) ? d_write_pos[m] : (base_pos + m);
-        if (!row_idx_cacheable(pos) || (max_seq_cap > 0 && pos >= max_seq_cap)) continue;
+        // Wave-83 M2: avoid signed int32 overflow when base_pos + m approaches INT32_MAX.
+        const int64_t pos64 = (d_write_pos != nullptr)
+            ? static_cast<int64_t>(d_write_pos[m])
+            : (static_cast<int64_t>(base_pos) + static_cast<int64_t>(m));
+        if (pos64 < 0LL || pos64 > static_cast<int64_t>(kMaxCacheableRowIdx)) continue;
+        const int32_t pos = static_cast<int32_t>(pos64);
+        if (max_seq_cap > 0 && pos >= max_seq_cap) continue;
 
         const uint32_t set_idx = hash_set(pos, sets_mask, sets_shift);
         const uint32_t expected_tag = pack_tag(layer_id, pos);
@@ -675,7 +680,7 @@ void mflashkv_gpu_probe_gather_kernel(
             const bool in_range = (slot < n_sel);
             const int32_t src_p = in_range ? d_unique_pos[slot] : -1;
             const bool in_seq = has_d_past
-                ? (src_p <= past_len_val)
+                ? (past_len_val >= 0 && src_p <= past_len_val)
                 : (!has_host_seq || src_p < host_past_len_plus_m);
             const bool valid = in_range &&
                                (src_p >= 0) &&

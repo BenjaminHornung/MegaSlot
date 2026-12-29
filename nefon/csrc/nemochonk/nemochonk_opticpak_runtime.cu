@@ -1042,6 +1042,7 @@ struct TransientGpuGuard {
     DevStream owned_copy_stream = nullptr;
     DevEvent ev_copy_done[2] = {nullptr, nullptr};
     DevEvent ev_compute_done[2] = {nullptr, nullptr};
+    DevEvent ev_l0_ffn_done = nullptr;  // Wave-83: Layer-0 Attn-first early dispatch fence
     DevEvent ev_ring_done[kOpticPakAsyncRingSlots] = {nullptr, nullptr, nullptr, nullptr};
     BlasHandle owned_blas = nullptr;
     BlasHandle borrowed_blas = nullptr;
@@ -1064,6 +1065,7 @@ struct TransientGpuGuard {
             if (ev_ring_done[i]) (void)dev_event_destroy(ev_ring_done[i]);
             if (owned_ring_bounce[i]) (void)dev_host_free(owned_ring_bounce[i]);
         }
+        if (ev_l0_ffn_done) (void)dev_event_destroy(ev_l0_ffn_done);
         for (int i = 0; i < 2; ++i) {
             if (ev_copy_done[i]) (void)dev_event_destroy(ev_copy_done[i]);
             if (ev_compute_done[i]) (void)dev_event_destroy(ev_compute_done[i]);
@@ -1204,6 +1206,10 @@ bool opticpak_gpu_encode_patches(
         DevError e2 = dev_event_create(&guard.ev_compute_done[i]);
         if (e2 != kDevOk) return fail_dev("create ev_compute_done", e2);
     }
+    if (use_async_pipe) {
+        DevError el0 = dev_event_create(&guard.ev_l0_ffn_done);
+        if (el0 != kDevOk) return fail_dev("create ev_l0_ffn_done", el0);
+    }
 
     // OP-P0-2: Establish mutual entry ordering between compute_s and copy_s before
     // either stream touches borrowed VRAM pools (safe even if caller has prior queued work).
@@ -1268,33 +1274,37 @@ bool opticpak_gpu_encode_patches(
     void* ring_ptrs[kOpticPakAsyncRingSlots] = {nullptr, nullptr, nullptr, nullptr};
     bool ring_inflight[kOpticPakAsyncRingSlots] = {false, false, false, false};
     uint32_t ring_cursor = 0u;
+    // Wave-83: 3x16 MiB (48 MiB) V-Cache-resident ring cuts HIP event syncs & DMAs in half
+    // and eliminates the tiny 8 KiB tail slot on 104.01 MiB ViT layers.
+    const uint32_t active_ring_slots =
+        (use_async_pipe && cfg.ring_16m) ? kOpticPakFastRingSlots : kOpticPakAsyncRingSlots;
+    const size_t active_ring_chunk =
+        (use_async_pipe && cfg.ring_16m) ? kOpticPakFastRingChunkBytes : kOpticPakAsyncRingChunkBytes;
     OpticPakCopyPool* active_copy_pool = nullptr;
     std::unique_ptr<OpticPakCopyPool> owned_copy_pool;
 
     if (!mmap_pinned) {
         if (use_async_pipe) {
-            // Wave-81: L3-resident 4x8 MiB pinned host ring (32 MiB total vs 208 MiB legacy!)
-            // + lazy 4-thread parallel copy pool -> eliminates single-thread RFO thrash & cold pinning.
-            for (uint32_t i = 0u; i < kOpticPakAsyncRingSlots; ++i) {
+            for (uint32_t i = 0u; i < active_ring_slots; ++i) {
                 DevError ev_e = dev_event_create(&guard.ev_ring_done[i]);
                 if (ev_e != kDevOk) return fail_dev("create ev_ring_done", ev_e);
             }
             if (bounce_cache != nullptr) {
                 used_cached_bounce = true;
-                for (uint32_t i = 0u; i < kOpticPakAsyncRingSlots; ++i) {
+                for (uint32_t i = 0u; i < active_ring_slots; ++i) {
                     if (bounce_cache->ring_slots[i] == nullptr ||
-                        bounce_cache->ring_slot_bytes[i] < kOpticPakAsyncRingChunkBytes) {
+                        bounce_cache->ring_slot_bytes[i] < active_ring_chunk) {
                         if (bounce_cache->ring_slots[i] != nullptr && bounce_cache->free_fn != nullptr) {
                             bounce_cache->free_fn(bounce_cache->ring_slots[i]);
                             bounce_cache->ring_slots[i] = nullptr;
                             bounce_cache->ring_slot_bytes[i] = 0u;
                         }
-                        DevError e = dev_host_malloc(&bounce_cache->ring_slots[i], kOpticPakAsyncRingChunkBytes);
+                        DevError e = dev_host_malloc(&bounce_cache->ring_slots[i], active_ring_chunk);
                         if (e != kDevOk) {
                             (void)dev_last_error();
                             return fail_dev("host_malloc cached ring", e);
                         }
-                        bounce_cache->ring_slot_bytes[i] = kOpticPakAsyncRingChunkBytes;
+                        bounce_cache->ring_slot_bytes[i] = active_ring_chunk;
                         bounce_cache->free_fn = &opticpak_dev_host_free_thunk;
                     }
                     ring_ptrs[i] = bounce_cache->ring_slots[i];
@@ -1304,8 +1314,8 @@ bool opticpak_gpu_encode_patches(
                 }
                 active_copy_pool = bounce_cache->copy_pool.get();
             } else {
-                for (uint32_t i = 0u; i < kOpticPakAsyncRingSlots; ++i) {
-                    DevError e = dev_host_malloc(&guard.owned_ring_bounce[i], kOpticPakAsyncRingChunkBytes);
+                for (uint32_t i = 0u; i < active_ring_slots; ++i) {
+                    DevError e = dev_host_malloc(&guard.owned_ring_bounce[i], active_ring_chunk);
                     if (e != kDevOk) {
                         (void)dev_last_error();
                         return fail_dev("host_malloc ring", e);
@@ -1359,9 +1369,9 @@ bool opticpak_gpu_encode_patches(
         }
         size_t off = 0u;
         while (off < nbytes) {
-            const size_t chunk = std::min(kOpticPakAsyncRingChunkBytes, nbytes - off);
+            const size_t chunk = std::min(active_ring_chunk, nbytes - off);
             const uint32_t r = ring_cursor;
-            ring_cursor = (ring_cursor + 1u) % kOpticPakAsyncRingSlots;
+            ring_cursor = (ring_cursor + 1u) % active_ring_slots;
             if (ring_inflight[r]) {
                 DevError se = dev_event_sync(guard.ev_ring_done[r]);
                 if (se != kDevOk) return se;
@@ -1376,6 +1386,89 @@ bool opticpak_gpu_encode_patches(
             off += chunk;
         }
         return kDevOk;
+    };
+
+    // Wave-83: Pack multiple small/medium H2D transfers into full ring chunks to eliminate
+    // partial 4 KiB slot flushes & redundant ev_ring_done syncs on stem and projector paths.
+    struct RingCopyItem {
+        void* dst_dev;
+        const uint8_t* src_host;
+        size_t nbytes;
+    };
+    auto stage_ring_packed_h2d = [&](const RingCopyItem* items, size_t count, DevStream target_s) -> DevError {
+        if (mmap_pinned) {
+            for (size_t i = 0u; i < count; ++i) {
+                if (items[i].nbytes == 0u) continue;
+                DevError ce = dev_memcpy_h2d_async(items[i].dst_dev, items[i].src_host, items[i].nbytes, target_s);
+                if (ce != kDevOk) return ce;
+            }
+            return kDevOk;
+        }
+        struct PendingDma {
+            void* dst_dev;
+            size_t slot_off;
+            size_t nbytes;
+        };
+        PendingDma pending[8];
+        size_t pending_cnt = 0u;
+        size_t cur_off = 0u;
+        uint32_t cur_slot = 0u;
+        bool slot_acquired = false;
+
+        auto acquire_slot = [&]() -> DevError {
+            if (slot_acquired) return kDevOk;
+            cur_slot = ring_cursor;
+            ring_cursor = (ring_cursor + 1u) % active_ring_slots;
+            if (ring_inflight[cur_slot]) {
+                DevError se = dev_event_sync(guard.ev_ring_done[cur_slot]);
+                if (se != kDevOk) return se;
+            }
+            cur_off = 0u;
+            pending_cnt = 0u;
+            slot_acquired = true;
+            return kDevOk;
+        };
+        auto flush_slot = [&]() -> DevError {
+            if (!slot_acquired || pending_cnt == 0u) return kDevOk;
+            uint8_t* base = static_cast<uint8_t*>(ring_ptrs[cur_slot]);
+            for (size_t p = 0u; p < pending_cnt; ++p) {
+                DevError ce = dev_memcpy_h2d_async(
+                    pending[p].dst_dev, base + pending[p].slot_off, pending[p].nbytes, target_s);
+                if (ce != kDevOk) return ce;
+            }
+            DevError re = dev_event_record(guard.ev_ring_done[cur_slot], target_s);
+            if (re != kDevOk) return re;
+            ring_inflight[cur_slot] = true;
+            slot_acquired = false;
+            cur_off = 0u;
+            pending_cnt = 0u;
+            return kDevOk;
+        };
+
+        for (size_t i = 0u; i < count; ++i) {
+            const auto& it = items[i];
+            if (it.nbytes == 0u) continue;
+            if (it.nbytes > active_ring_chunk) {
+                DevError fe = flush_slot();
+                if (fe != kDevOk) return fe;
+                DevError ce = stage_ring_chunk_h2d(it.dst_dev, it.src_host, it.nbytes, target_s);
+                if (ce != kDevOk) return ce;
+                continue;
+            }
+            const size_t aligned_off = (cur_off + 63u) & ~static_cast<size_t>(63u);
+            if (slot_acquired && (pending_cnt >= 8u || aligned_off + it.nbytes > active_ring_chunk)) {
+                DevError fe = flush_slot();
+                if (fe != kDevOk) return fe;
+            }
+            DevError ae = acquire_slot();
+            if (ae != kDevOk) return ae;
+            const size_t dst_off = (cur_off + 63u) & ~static_cast<size_t>(63u);
+            uint8_t* base = static_cast<uint8_t*>(ring_ptrs[cur_slot]);
+            active_copy_pool->parallel_memcpy(base + dst_off, it.src_host, it.nbytes);
+            pending[pending_cnt++] = PendingDma{it.dst_dev, dst_off, it.nbytes};
+            cur_off = dst_off + it.nbytes;
+        }
+        return flush_slot();
     };
 
     bool slot_copy_inflight[2] = {false, false};
@@ -1416,7 +1509,10 @@ bool opticpak_gpu_encode_patches(
     };
 
     // 5. Upload Coords, Patches, Optional Re-Entry Weights, and PatchConv + ln_pre Stem.
-    std::vector<uint32_t> coords_rc(static_cast<size_t>(N) * 2u);
+    std::vector<uint32_t> coords_rc_local;
+    std::vector<uint32_t>& coords_rc =
+        (bounce_cache != nullptr) ? bounce_cache->coords_rc_scratch : coords_rc_local;
+    coords_rc.resize(static_cast<size_t>(N) * 2u);
     for (uint32_t i = 0; i < N; ++i) {
         coords_rc[static_cast<size_t>(i) * 2u + 0u] = prep.coords[i].row;
         coords_rc[static_cast<size_t>(i) * 2u + 1u] = prep.coords[i].col;
@@ -1428,32 +1524,35 @@ bool opticpak_gpu_encode_patches(
     const uint64_t ln_pre_off = align_up_256(patch_conv_bytes);
 
     if (use_async_pipe && !mmap_pinned) {
-        // Stage coords, patches, optional reentry weights, and stem via pinned ring (0 pageable staging!).
-        de = stage_ring_chunk_h2d(d_coords, reinterpret_cast<const uint8_t*>(coords_rc.data()),
-                                  coords_rc.size() * sizeof(uint32_t), compute_s);
-        if (de != kDevOk) return fail_dev("ring h2d coords", de);
-        de = stage_ring_chunk_h2d(d_q, reinterpret_cast<const uint8_t*>(prep.patches_bf16.data()),
-                                  prep.patches_bf16.size() * sizeof(uint16_t), compute_s);
-        if (de != kDevOk) return fail_dev("ring h2d patches_bf16", de);
+        // Wave-83: Pack coords, patches, optional reentry weights, and stem into full ring slot(s)
+        // (1 event sync instead of 4-7!).
+        RingCopyItem stem_items[7];
+        size_t n_stem = 0u;
+        stem_items[n_stem++] = RingCopyItem{
+            d_coords, reinterpret_cast<const uint8_t*>(coords_rc.data()),
+            coords_rc.size() * sizeof(uint32_t)};
+        stem_items[n_stem++] = RingCopyItem{
+            d_q, reinterpret_cast<const uint8_t*>(prep.patches_bf16.data()),
+            prep.patches_bf16.size() * sizeof(uint16_t)};
         if (reentry_active) {
             const auto& rw = weights.reentry();
             const size_t down_bytes = rw.down_bf16.size() * sizeof(uint16_t);
             const size_t up_bytes   = rw.up_bf16.size() * sizeof(uint16_t);
             const size_t mu_bytes   = rw.mu_bf16.size() * sizeof(uint16_t);
             uint8_t* dst_r = reinterpret_cast<uint8_t*>(d_reentry_w);
-            de = stage_ring_chunk_h2d(dst_r, reinterpret_cast<const uint8_t*>(rw.down_bf16.data()), down_bytes, compute_s);
-            if (de != kDevOk) return fail_dev("ring h2d reentry down", de);
-            de = stage_ring_chunk_h2d(dst_r + down_bytes, reinterpret_cast<const uint8_t*>(rw.up_bf16.data()), up_bytes, compute_s);
-            if (de != kDevOk) return fail_dev("ring h2d reentry up", de);
-            de = stage_ring_chunk_h2d(dst_r + down_bytes + up_bytes, reinterpret_cast<const uint8_t*>(rw.mu_bf16.data()), mu_bytes, compute_s);
-            if (de != kDevOk) return fail_dev("ring h2d reentry mu", de);
+            stem_items[n_stem++] = RingCopyItem{
+                dst_r, reinterpret_cast<const uint8_t*>(rw.down_bf16.data()), down_bytes};
+            stem_items[n_stem++] = RingCopyItem{
+                dst_r + down_bytes, reinterpret_cast<const uint8_t*>(rw.up_bf16.data()), up_bytes};
+            stem_items[n_stem++] = RingCopyItem{
+                dst_r + down_bytes + up_bytes, reinterpret_cast<const uint8_t*>(rw.mu_bf16.data()), mu_bytes};
         }
-        de = stage_ring_chunk_h2d(d_slot_ptr[0], weights.span_ptr(mf.patch_conv),
-                                  static_cast<size_t>(patch_conv_bytes), compute_s);
-        if (de != kDevOk) return fail_dev("ring h2d patch_conv", de);
-        de = stage_ring_chunk_h2d(d_slot_ptr[0] + ln_pre_off, weights.span_ptr(mf.ln_pre),
-                                  static_cast<size_t>(mf.ln_pre.byte_size), compute_s);
-        if (de != kDevOk) return fail_dev("ring h2d ln_pre", de);
+        stem_items[n_stem++] = RingCopyItem{
+            d_slot_ptr[0], weights.span_ptr(mf.patch_conv), static_cast<size_t>(patch_conv_bytes)};
+        stem_items[n_stem++] = RingCopyItem{
+            d_slot_ptr[0] + ln_pre_off, weights.span_ptr(mf.ln_pre), static_cast<size_t>(mf.ln_pre.byte_size)};
+        de = stage_ring_packed_h2d(stem_items, n_stem, compute_s);
+        if (de != kDevOk) return fail_dev("ring packed h2d stem", de);
     } else {
         de = dev_memcpy_h2d_async(d_coords, coords_rc.data(), coords_rc.size() * sizeof(uint32_t), compute_s);
         if (de != kDevOk) return fail_dev("h2d coords", de);
@@ -1484,6 +1583,14 @@ bool opticpak_gpu_encode_patches(
         if (de != kDevOk) return fail_dev("h2d ln_pre", de);
     }
 
+    // Wave-83: Slot 1 is untouched by stem compute; mark it ready BEFORE stem kernels so
+    // copy_s can stream Layer 0 into slot 1 simultaneously with patch_conv + ln_pre!
+    const bool overlap_stem_with_l0 = use_async_pipe && (budget.num_weight_slots >= 2u);
+    if (overlap_stem_with_l0) {
+        de = dev_event_record(guard.ev_compute_done[1], compute_s);
+        if (de != kDevOk) return fail_dev("record slot1 early init", de);
+    }
+
     // Build Pixtral 2D axial RoPE table on GPU.
     opticpak_build_rope_table_kernel<<<N, 64, 0, compute_s>>>(
         d_coords, N, kVitHeadDim / 2u, 1.0f / static_cast<float>(kVitHeadDim),
@@ -1506,7 +1613,7 @@ bool opticpak_gpu_encode_patches(
     }
     de = dev_event_record(guard.ev_compute_done[0], compute_s);
     if (de != kDevOk) return fail_dev("record stem done", de);
-    if (budget.num_weight_slots >= 2u) {
+    if (budget.num_weight_slots >= 2u && !overlap_stem_with_l0) {
         de = dev_event_record(guard.ev_compute_done[1], compute_s);
         if (de != kDevOk) return fail_dev("record slot1 init", de);
     }
@@ -1621,7 +1728,11 @@ bool opticpak_gpu_encode_patches(
     };
 
     // 7. Execute Layer Sequence Helper (Overlapped Full-Layer or Sub-Layer Ping-Pong).
-    auto run_layer_range = [&](uint32_t start_layer, uint32_t end_layer, bool capture_mid_at_target) -> bool {
+    // Wave-83: Supports non-zero `start_slot` (overlaps Layer 0 into slot 1 with stem compute!)
+    // and optional early Layer-0 Attn-first split (starts L0 Attn after 32 MiB instead of 104 MiB).
+    auto run_layer_range = [&](uint32_t start_layer, uint32_t end_layer, bool capture_mid_at_target,
+                               uint32_t start_slot, bool split_layer0, uint32_t& out_next_slot) -> bool {
+        out_next_slot = start_slot;
         if (start_layer >= end_layer) return true;
         const uint32_t count = end_layer - start_layer;
 
@@ -1629,7 +1740,7 @@ bool opticpak_gpu_encode_patches(
             // 2-chunk ping-pong per layer: chunk 2*i = Attn (32 MiB), chunk 2*i+1 = FFN (72 MiB).
             const uint32_t total_chunks = count * 2u;
             auto queue_chunk = [&](uint32_t c_idx) -> DevError {
-                const uint32_t slot = c_idx & 1u;
+                const uint32_t slot = (start_slot + c_idx) & 1u;
                 const uint32_t layer = start_layer + (c_idx >> 1);
                 const bool is_ffn = (c_idx & 1u) != 0u;
                 const uint8_t* src = is_ffn ? weights.layer_ffn_ptr(layer) : weights.layer_attn_ptr(layer);
@@ -1644,7 +1755,7 @@ bool opticpak_gpu_encode_patches(
             DevError e = queue_chunk(0u);
             if (e != kDevOk) return fail_dev("queue sub-chunk 0", e);
             for (uint32_t c_idx = 0u; c_idx < total_chunks; ++c_idx) {
-                const uint32_t slot = c_idx & 1u;
+                const uint32_t slot = (start_slot + c_idx) & 1u;
                 const uint32_t layer = start_layer + (c_idx >> 1);
                 const bool is_ffn = (c_idx & 1u) != 0u;
                 if (!use_async_pipe && c_idx + 1u < total_chunks) {
@@ -1669,13 +1780,14 @@ bool opticpak_gpu_encode_patches(
                     if (e != kDevOk) return fail_dev("prefetch sub-chunk", e);
                 }
             }
+            out_next_slot = (start_slot + total_chunks) & 1u;
             return true;
         }
 
         // FullLayerPingPong (2 slots x 104.01 MiB) or SingleSlotSync (1 slot x 104.01 MiB).
         const uint32_t nslots = budget.num_weight_slots;
         auto queue_layer = [&](uint32_t step) -> DevError {
-            const uint32_t slot = step % nslots;
+            const uint32_t slot = (start_slot + step) % nslots;
             const uint32_t layer = start_layer + step;
             DevError e = dev_stream_wait_event(copy_s, guard.ev_compute_done[slot]);
             if (e != kDevOk) return e;
@@ -1685,12 +1797,28 @@ bool opticpak_gpu_encode_patches(
             return dev_event_record(guard.ev_copy_done[slot], copy_s);
         };
 
-        DevError e = queue_layer(0u);
-        if (e != kDevOk) return fail_dev("queue layer 0", e);
+        DevError e = kDevOk;
+        if (split_layer0 && use_async_pipe && nslots >= 2u && guard.ev_l0_ffn_done != nullptr) {
+            // Wave-83: Split Layer 0 into Attn (32.00 MiB) -> launch L0 Attn immediately
+            // while copy_s streams L0 FFN (72.00 MiB), cutting cold pipeline stall by ~2.9 ms!
+            const uint32_t slot0 = start_slot % nslots;
+            e = dev_stream_wait_event(copy_s, guard.ev_compute_done[slot0]);
+            if (e != kDevOk) return fail_dev("wait slot for L0 attn", e);
+            e = h2d_weight_slice(slot0, d_slot_ptr[slot0], weights.layer_attn_ptr(start_layer),
+                                 static_cast<size_t>(kVitLayerAttnChunkBytes));
+            if (e != kDevOk) return fail_dev("queue L0 attn", e);
+            e = dev_event_record(guard.ev_copy_done[slot0], copy_s);
+            if (e != kDevOk) return fail_dev("record L0 attn copy", e);
+        } else {
+            e = queue_layer(0u);
+            if (e != kDevOk) return fail_dev("queue layer 0", e);
+        }
 
         for (uint32_t step = 0u; step < count; ++step) {
-            const uint32_t slot = step % nslots;
+            const uint32_t slot = (start_slot + step) % nslots;
             const uint32_t layer = start_layer + step;
+            const bool did_split0 = (step == 0u && split_layer0 && use_async_pipe &&
+                                     nslots >= 2u && guard.ev_l0_ffn_done != nullptr);
             if (!use_async_pipe && nslots >= 2u && step + 1u < count) {
                 e = queue_layer(step + 1u);
                 if (e != kDevOk) return fail_dev("prefetch next layer", e);
@@ -1702,6 +1830,17 @@ bool opticpak_gpu_encode_patches(
             e = dev_stream_wait_event(compute_s, guard.ev_copy_done[slot]);
             if (e != kDevOk) return fail_dev("wait layer copy", e);
             if (!run_attn_subblock(d_slot_ptr[slot])) return false;
+            if (did_split0) {
+                // Stream L0 FFN right after L0 Attn compute is queued on compute_s.
+                e = h2d_weight_slice(slot, d_slot_ptr[slot] + kLayerOffW1,
+                                     weights.layer_ffn_ptr(layer),
+                                     static_cast<size_t>(kVitLayerFfnChunkBytes));
+                if (e != kDevOk) return fail_dev("queue L0 ffn", e);
+                e = dev_event_record(guard.ev_l0_ffn_done, copy_s);
+                if (e != kDevOk) return fail_dev("record L0 ffn copy", e);
+                e = dev_stream_wait_event(compute_s, guard.ev_l0_ffn_done);
+                if (e != kDevOk) return fail_dev("wait L0 ffn copy", e);
+            }
             if (!run_ffn_subblock(d_slot_ptr[slot] + kLayerOffW1)) return false;
             e = dev_event_record(guard.ev_compute_done[slot], compute_s);
             if (e != kDevOk) return fail_dev("record layer compute", e);
@@ -1710,11 +1849,17 @@ bool opticpak_gpu_encode_patches(
                 if (e != kDevOk) return fail_dev("queue next layer", e);
             }
         }
+        out_next_slot = (start_slot + count) % nslots;
         return true;
     };
 
     // Pass 1: Layers 0..29 (capturing h_mid at input of Layer 22 if reentry_active).
-    if (!run_layer_range(0u, kNumVitLayers, reentry_active)) return false;
+    const uint32_t pass1_start_slot = overlap_stem_with_l0 ? 1u : 0u;
+    uint32_t next_free_slot = 0u;
+    if (!run_layer_range(0u, kNumVitLayers, reentry_active,
+                         pass1_start_slot, overlap_stem_with_l0, next_free_slot)) {
+        return false;
+    }
 
     // Optional C-2b Anchored Re-Entry (Layer 30 -> 22) + Pass 2: Layers 22..29.
     if (reentry_active) {
@@ -1740,49 +1885,54 @@ bool opticpak_gpu_encode_patches(
         if (bs != kBlasOk) return fail_blas("reentry up", bs);
 
         // Pass 2: re-run Layers 22..29!
-        if (!run_layer_range(kReentryTargetLayer, kNumVitLayers, false)) return false;
+        if (!run_layer_range(kReentryTargetLayer, kNumVitLayers, false,
+                             next_free_slot, false, next_free_slot)) {
+            return false;
+        }
     }
 
     // 8. Projector Pipeline (Exact vision_mmproj.py order!):
     //    (a) pre_mm_projector_norm on RAW patches (d_x -> d_norm)
     //    (b) PatchMerger channel-major F.unfold + merging_layer -> d_x[0..M, 2048]
     //    (c) VisionLanguageAdapter: w_in -> GELU(tanh) -> w_out -> FP16 checked
-    // Stage projector weights (62.004 MiB <= 72.004 MiB SubLayerSlot!) into weight slot 0.
+    // Stage projector weights (62.004 MiB <= 72.004 MiB SubLayerSlot!) into next free slot.
+    const uint32_t proj_slot    = (budget.num_weight_slots >= 2u) ? next_free_slot : 0u;
     const uint64_t off_pm_w     = 0ULL;
     const uint64_t off_pre_norm = align_up_256(mf.patch_merger.byte_size);
     const uint64_t off_w_in     = align_up_256(off_pre_norm + mf.pre_mm_projector_norm.byte_size);
     const uint64_t off_w_out    = align_up_256(off_w_in + mf.adapter_w_in.byte_size);
     const uint64_t proj_packed_bytes = off_w_out + mf.adapter_w_out.byte_size;
 
-    de = dev_stream_wait_event(copy_s, guard.ev_compute_done[0]);
-    if (de != kDevOk) return fail_dev("wait slot0 for projector", de);
+    de = dev_stream_wait_event(copy_s, guard.ev_compute_done[proj_slot]);
+    if (de != kDevOk) return fail_dev("wait proj_slot for projector", de);
     if (mmap_pinned) {
-        de = dev_memcpy_h2d_async(d_slot_ptr[0] + off_pm_w,
+        de = dev_memcpy_h2d_async(d_slot_ptr[proj_slot] + off_pm_w,
                                   weights.span_ptr(mf.patch_merger), static_cast<size_t>(mf.patch_merger.byte_size), copy_s);
         if (de != kDevOk) return fail_dev("h2d patch_merger", de);
-        de = dev_memcpy_h2d_async(d_slot_ptr[0] + off_pre_norm,
+        de = dev_memcpy_h2d_async(d_slot_ptr[proj_slot] + off_pre_norm,
                                   weights.span_ptr(mf.pre_mm_projector_norm), static_cast<size_t>(mf.pre_mm_projector_norm.byte_size), copy_s);
         if (de != kDevOk) return fail_dev("h2d pre_mm_projector_norm", de);
-        de = dev_memcpy_h2d_async(d_slot_ptr[0] + off_w_in,
+        de = dev_memcpy_h2d_async(d_slot_ptr[proj_slot] + off_w_in,
                                   weights.span_ptr(mf.adapter_w_in), static_cast<size_t>(mf.adapter_w_in.byte_size), copy_s);
         if (de != kDevOk) return fail_dev("h2d adapter_w_in", de);
-        de = dev_memcpy_h2d_async(d_slot_ptr[0] + off_w_out,
+        de = dev_memcpy_h2d_async(d_slot_ptr[proj_slot] + off_w_out,
                                   weights.span_ptr(mf.adapter_w_out), static_cast<size_t>(mf.adapter_w_out.byte_size), copy_s);
         if (de != kDevOk) return fail_dev("h2d adapter_w_out", de);
     } else if (use_async_pipe) {
-        // Wave-81: Stream the 4 projector tensors via chunked L3-resident pinned ring (overlaps with L29!).
-        de = stage_ring_chunk_h2d(d_slot_ptr[0] + off_pm_w,
-                                  weights.span_ptr(mf.patch_merger), static_cast<size_t>(mf.patch_merger.byte_size), copy_s);
-        if (de != kDevOk) return fail_dev("ring h2d patch_merger", de);
-        de = stage_ring_chunk_h2d(d_slot_ptr[0] + off_pre_norm,
-                                  weights.span_ptr(mf.pre_mm_projector_norm), static_cast<size_t>(mf.pre_mm_projector_norm.byte_size), copy_s);
-        if (de != kDevOk) return fail_dev("ring h2d pre_mm_projector_norm", de);
-        de = stage_ring_chunk_h2d(d_slot_ptr[0] + off_w_in,
-                                  weights.span_ptr(mf.adapter_w_in), static_cast<size_t>(mf.adapter_w_in.byte_size), copy_s);
-        if (de != kDevOk) return fail_dev("ring h2d adapter_w_in", de);
-        de = stage_ring_chunk_h2d(d_slot_ptr[0] + off_w_out,
-                                  weights.span_ptr(mf.adapter_w_out), static_cast<size_t>(mf.adapter_w_out.byte_size), copy_s);
-        if (de != kDevOk) return fail_dev("ring h2d adapter_w_out", de);
+        // Wave-83: Pack all 4 projector tensors into full V-Cache ring chunks (eliminates
+        // the tiny 4 KiB pre_mm_projector_norm flush & overlaps Layer 29 compute!).
+        const RingCopyItem proj_items[4] = {
+            {d_slot_ptr[proj_slot] + off_pm_w,
+             weights.span_ptr(mf.patch_merger), static_cast<size_t>(mf.patch_merger.byte_size)},
+            {d_slot_ptr[proj_slot] + off_pre_norm,
+             weights.span_ptr(mf.pre_mm_projector_norm), static_cast<size_t>(mf.pre_mm_projector_norm.byte_size)},
+            {d_slot_ptr[proj_slot] + off_w_in,
+             weights.span_ptr(mf.adapter_w_in), static_cast<size_t>(mf.adapter_w_in.byte_size)},
+            {d_slot_ptr[proj_slot] + off_w_out,
+             weights.span_ptr(mf.adapter_w_out), static_cast<size_t>(mf.adapter_w_out.byte_size)},
+        };
+        de = stage_ring_packed_h2d(proj_items, 4u, copy_s);
+        if (de != kDevOk) return fail_dev("ring packed h2d projector", de);
     } else {
         // Pack all 4 projector tensors into bounce[0] (62.0 MiB <= 72.0 MiB slot) and issue 1 DMA.
         if (slot_copy_inflight[0]) {
@@ -1795,22 +1945,22 @@ bool opticpak_gpu_encode_patches(
         std::memcpy(b0 + off_w_in,     weights.span_ptr(mf.adapter_w_in), static_cast<size_t>(mf.adapter_w_in.byte_size));
         std::memcpy(b0 + off_w_out,    weights.span_ptr(mf.adapter_w_out), static_cast<size_t>(mf.adapter_w_out.byte_size));
         slot_copy_inflight[0] = true;
-        de = dev_memcpy_h2d_async(d_slot_ptr[0], b0, static_cast<size_t>(proj_packed_bytes), copy_s);
+        de = dev_memcpy_h2d_async(d_slot_ptr[proj_slot], b0, static_cast<size_t>(proj_packed_bytes), copy_s);
         if (de != kDevOk) return fail_dev("h2d packed projector", de);
     }
-    de = dev_event_record(guard.ev_copy_done[0], copy_s);
+    de = dev_event_record(guard.ev_copy_done[proj_slot], copy_s);
     if (de != kDevOk) return fail_dev("record projector copy", de);
-    de = dev_stream_wait_event(compute_s, guard.ev_copy_done[0]);
+    de = dev_stream_wait_event(compute_s, guard.ev_copy_done[proj_slot]);
     if (de != kDevOk) return fail_dev("wait projector copy", de);
 
     // (a) pre_mm_projector_norm on raw patches: d_x [N, 2048] -> d_norm [N, 2048]
     if (use_wmma_fast_kernels) {
         opticpak_rmsnorm_bf16_vec4_kernel<<<N, 256, 0, compute_s>>>(
-            d_x, reinterpret_cast<const uint16_t*>(d_slot_ptr[0] + off_pre_norm),
+            d_x, reinterpret_cast<const uint16_t*>(d_slot_ptr[proj_slot] + off_pre_norm),
             d_norm, N, H, kVitDefaultRmsEps);
     } else {
         opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(
-            d_x, reinterpret_cast<const uint16_t*>(d_slot_ptr[0] + off_pre_norm),
+            d_x, reinterpret_cast<const uint16_t*>(d_slot_ptr[proj_slot] + off_pre_norm),
             d_norm, N, H, kVitDefaultRmsEps);
     }
 
@@ -1826,7 +1976,7 @@ bool opticpak_gpu_encode_patches(
             d_norm, d_unfolded_tmp, prep.plan.grid_w, prep.plan.merged_w, m_start, m_cur, H);
         BlasStatus bs = blas_gemm_bf16_rowmajor(
             blas, static_cast<int>(m_cur), static_cast<int>(H), static_cast<int>(kVitMergedInputDim),
-            d_slot_ptr[0] + off_pm_w, d_unfolded_tmp, d_x + static_cast<size_t>(m_start) * H, 1.0f, 0.0f);
+            d_slot_ptr[proj_slot] + off_pm_w, d_unfolded_tmp, d_x + static_cast<size_t>(m_start) * H, 1.0f, 0.0f);
         if (bs != kBlasOk) return fail_blas("patch_merger GEMM", bs);
     }
 
@@ -1834,7 +1984,7 @@ bool opticpak_gpu_encode_patches(
     {
         BlasStatus bs = blas_gemm_bf16_rowmajor(
             blas, static_cast<int>(M), static_cast<int>(kTextHiddenDim), static_cast<int>(H),
-            d_slot_ptr[0] + off_w_in, d_x, d_adapter_hid, 1.0f, 0.0f);
+            d_slot_ptr[proj_slot] + off_w_in, d_x, d_adapter_hid, 1.0f, 0.0f);
         if (bs != kBlasOk) return fail_blas("adapter w_in", bs);
 
         const size_t hid_elems = static_cast<size_t>(M) * kTextHiddenDim;
@@ -1850,7 +2000,7 @@ bool opticpak_gpu_encode_patches(
         // d_norm capacity is N * 2048 * 2 B = 2.67x M * 3072 * 2 B -> guaranteed safe!
         bs = blas_gemm_bf16_rowmajor(
             blas, static_cast<int>(M), static_cast<int>(kTextHiddenDim), static_cast<int>(kTextHiddenDim),
-            d_slot_ptr[0] + off_w_out, d_adapter_hid, d_norm, 1.0f, 0.0f);
+            d_slot_ptr[proj_slot] + off_w_out, d_adapter_hid, d_norm, 1.0f, 0.0f);
         if (bs != kBlasOk) return fail_blas("adapter w_out", bs);
 
         opticpak_bf16_to_fp16_checked_kernel<<<g_blocks, 256, 0, compute_s>>>(

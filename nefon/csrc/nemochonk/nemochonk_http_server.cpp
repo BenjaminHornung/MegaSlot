@@ -1172,6 +1172,41 @@ void engine_prepare_dice_round(
 }
 
 template <typename Eng>
+void engine_register_nowait_tokens(
+    Eng& eng,
+    const std::vector<int32_t>& ids)
+{
+    if constexpr (requires { eng.set_nowait_bias_tokens(ids); }) {
+        eng.set_nowait_bias_tokens(ids);
+    } else {
+        (void)eng;
+        (void)ids;
+    }
+}
+
+template <typename Eng>
+void engine_set_step_nowait_bias(
+    Eng& eng,
+    const NemoChonkSampleParams& sp) noexcept
+{
+    if constexpr (requires { eng.set_step_nowait_bias_from_sample_params(sp); }) {
+        eng.set_step_nowait_bias_from_sample_params(sp);
+    } else {
+        (void)eng;
+        (void)sp;
+    }
+}
+
+template <typename Eng>
+void engine_clear_step_nowait_bias(Eng& eng) noexcept {
+    if constexpr (requires { eng.clear_step_nowait_bias(); }) {
+        eng.clear_step_nowait_bias();
+    } else {
+        (void)eng;
+    }
+}
+
+template <typename Eng>
 void engine_prepare_dice_batch_slots(
     Eng& eng,
     const int32_t* slot_ids,
@@ -1514,6 +1549,17 @@ void engine_set_batch_slot_phase(Eng& eng, int slot, uint8_t phase) noexcept {
         (void)eng;
         (void)slot;
         (void)phase;
+    }
+}
+
+template <typename Eng>
+void engine_set_batch_slot_decensor_think(Eng& eng, int slot, bool in_think) noexcept {
+    if constexpr (requires { eng.set_batch_slot_decensor_think(slot, in_think); }) {
+        eng.set_batch_slot_decensor_think(slot, in_think);
+    } else {
+        (void)eng;
+        (void)slot;
+        (void)in_think;
     }
 }
 
@@ -2727,7 +2773,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
         engine_try_load_session(engine_, session_file_);
     }
     if (cfg_.nowait_bias > 0.0f) {
-        (void)ensure_nowait_tokens();
+        engine_register_nowait_tokens(engine_, ensure_nowait_tokens());
     }
     if (!cfg_.clm_path.empty() || !cfg_.clm_cold_path.empty()) {
         ClmConfig ccfg;
@@ -3488,6 +3534,10 @@ struct ServerHeteroBackend {
         engine_set_batch_slot_phase(owner_engine(), slot, phase);
     }
 
+    void set_batch_slot_decensor_think(int slot, bool in_think) noexcept {
+        engine_set_batch_slot_decensor_think(owner_engine(), slot, in_think);
+    }
+
     void forward_batch_decode(
         const int32_t* slot_ids,
         const int64_t* tokens,
@@ -3665,7 +3715,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (hetero_studio_batch_enabled_) {
         const char* studio_rej = hetero_studio_reject_reason(
             params, prompt_ids.size(), forced_tool,
-            engine_.has_any_runtime_lora(), engine_.has_decensor_loaded(), clm_res_active);
+            engine_.has_any_runtime_lora(), engine_.has_decensor_loaded(), clm_res_active,
+            engine_batch_decensor_per_row_supported(engine_));
         if (studio_rej[0] != '\0') return reject(studio_rej);
     } else {
         if (!engine_.batch_slab_mode() || engine_.max_batch_slots() < 2 ||
@@ -4613,6 +4664,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     nowait.think_close_id = static_cast<int32_t>(tok_.think_close_id());
     if (nowait.nowait_bias > 0.0f) {
         nowait.hesitation_ids = &ensure_nowait_tokens();
+        engine_register_nowait_tokens(engine_, *nowait.hesitation_ids);
     }
 
     // Greedy argmax fast-path: skip copying/scanning 262,144 floats on CPU whenever
@@ -5828,6 +5880,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             return round_sp;
         };
         auto draft_mtp_coupled = [&](int64_t lt, int p, int mk, int32_t* buf) -> int {
+            if (step_nowait) {
+                engine_set_step_nowait_bias(engine_, ensure_round_sp());
+            } else {
+                engine_clear_step_nowait_bias(engine_);
+            }
             if (!step_greedy_fast && engine_dice_coupled_seed_enabled(engine_)) {
                 engine_prepare_dice_round(engine_, ensure_round_sp(), /*allow_dice=*/(spec_verify_topk_lp <= 0));
             }

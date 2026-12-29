@@ -1840,6 +1840,374 @@ int launch_w80_sid64_remap_compact_topk(
     return static_cast<int>(hipGetLastError());
 }
 
+// ============================================================================
+// Wave-83 Track 3: Pure-GPU 1-Pass Box64 Builder & 32-Lane Slab Mask Emitter
+//   - 136 B/block (128 B packed min|max nibbles + 8 B Box64Meta8): 0 B new VRAM!
+//   - Zero Cauchy-Schwarz L2-ball slack on multi-template WHT-128 blocks!
+//   - 0 Arg::Opaque, 0 __device__ globals, 0 Memset/Memcpy, 0 live VOPD!
+// ============================================================================
+
+namespace {
+
+__global__ __launch_bounds__(256)
+void dsa_box64_build_bulk_kernel(
+    const uint8_t* __restrict__ d_idx_k_cold,
+    const uint8_t* __restrict__ d_idx_k_hot,
+    int hot_prefix_end,
+    uint8_t* __restrict__ d_box_minmax,
+    Box64Meta8* __restrict__ d_box_meta8,
+    int first_block,
+    int num_blocks,
+    int total_tokens)
+{
+    if (static_cast<int>(blockIdx.x) >= num_blocks) return;
+    constexpr int B = kSid64BlockSize;
+    constexpr int D = kSid64HeadDim;
+    const int blk_idx = first_block + static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane * 4;
+    const int g = lane >> 3;
+    const int g_off = 64 + g * 2;
+    const int tok_lo = blk_idx * B;
+    const int tok_hi = min(tok_lo + B, total_tokens);
+    const int valid_cnt = (tok_hi > tok_lo) ? (tok_hi - tok_lo) : 0;
+
+    uint8_t* dst = d_box_minmax + static_cast<size_t>(blk_idx) * D;
+    if (valid_cnt < B) {
+        if (tid < D) dst[tid] = 0xF0u;
+        if (tid == 0) {
+            const uint16_t sfl = (blk_idx == 0) ? kBoxFlagSinkPin : 0u;
+            d_box_meta8[blk_idx] = Box64Meta8{{0u, kBoxFlagMutable, sfl, 0u}};
+        }
+        return;
+    }
+
+    __shared__ float s_min[8][D];
+    __shared__ float s_max[8][D];
+    __shared__ float s_gmax[8][4];
+    __shared__ uint32_t s_bad;
+    __shared__ float s_mg[4];
+    __shared__ uint16_t s_mg_bits[4];
+
+    if (tid == 0) s_bad = 0u;
+    __syncthreads();
+
+    float lo0 = FLT_MAX, lo1 = FLT_MAX, lo2 = FLT_MAX, lo3 = FLT_MAX;
+    float hi0 = -FLT_MAX, hi1 = -FLT_MAX, hi2 = -FLT_MAX, hi3 = -FLT_MAX;
+    float gm = 0.0f;
+    uint32_t local_bad = 0u;
+
+    for (int j = tok_lo + warp; j < tok_hi; j += 8) {
+        const uint8_t* kr = w80_resolve_i4_row(j, d_idx_k_cold, d_idx_k_hot, hot_prefix_end);
+        const uint16_t packed = w80_load_u16_aligned(kr + lane * 2);
+        const uint16_t h_sc = w80_load_u16_aligned(kr + g_off);
+        const float g_sc = w80_fp16_bits_to_f32(h_sc);
+        if (!isfinite(g_sc) || g_sc < 0.0f || g_sc > 65504.0f) {
+            local_bad = 1u;
+        } else {
+            gm = fmaxf(gm, g_sc);
+            const float k0 = (static_cast<float>( packed        & 0xFu) - 7.5f) * g_sc;
+            const float k1 = (static_cast<float>((packed >>  4) & 0xFu) - 7.5f) * g_sc;
+            const float k2 = (static_cast<float>((packed >>  8) & 0xFu) - 7.5f) * g_sc;
+            const float k3 = (static_cast<float>((packed >> 12) & 0xFu) - 7.5f) * g_sc;
+            lo0 = fminf(lo0, k0); hi0 = fmaxf(hi0, k0);
+            lo1 = fminf(lo1, k1); hi1 = fmaxf(hi1, k1);
+            lo2 = fminf(lo2, k2); hi2 = fmaxf(hi2, k2);
+            lo3 = fminf(lo3, k3); hi3 = fmaxf(hi3, k3);
+        }
+    }
+    s_min[warp][d0 + 0] = lo0; s_min[warp][d0 + 1] = lo1; s_min[warp][d0 + 2] = lo2; s_min[warp][d0 + 3] = lo3;
+    s_max[warp][d0 + 0] = hi0; s_max[warp][d0 + 1] = hi1; s_max[warp][d0 + 2] = hi2; s_max[warp][d0 + 3] = hi3;
+    // Reduce group max across 8 lanes in each group (lane & 7).
+    gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, 4));
+    gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, 2));
+    gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, 1));
+    if ((lane & 7) == 0) s_gmax[warp][g] = gm;
+    if (local_bad != 0u) atomicOr(&s_bad, 1u);
+    __syncthreads();
+
+    if (tid < 4) {
+        float m = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, s_gmax[w][tid]);
+        const uint16_t hb = w80_f32_to_fp16_ceil_bits(m);
+        const float mf = w80_fp16_bits_to_f32(hb);
+        if (!isfinite(mf) || mf < 0.0f || (hb & 0x8000u) != 0u) {
+            atomicOr(&s_bad, 1u);
+            s_mg_bits[tid] = 0u;
+            s_mg[tid] = 0.0f;
+        } else {
+            s_mg_bits[tid] = hb;
+            s_mg[tid] = mf;
+        }
+    }
+    __syncthreads();
+
+    if (tid < D) {
+        if (s_bad != 0u) {
+            dst[tid] = 0xF0u;
+        } else {
+            float mn = s_min[0][tid];
+            float mx = s_max[0][tid];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                mn = fminf(mn, s_min[w][tid]);
+                mx = fmaxf(mx, s_max[w][tid]);
+            }
+            uint8_t pk = 0xF0u;
+            if (!w83_box64_pack_outward_nibbles(mn, mx, s_mg[tid >> 5], pk)) {
+                atomicOr(&s_bad, 1u);
+            }
+            dst[tid] = pk;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const uint16_t f0 = (s_bad != 0u) ? kBoxFlagVaultedInf : 0u;
+        const uint16_t f2 = (blk_idx == 0) ? kBoxFlagSinkPin : 0u;
+        const uint16_t f3 = kBoxFlagBuilt;
+        d_box_meta8[blk_idx] = Box64Meta8{{
+            static_cast<uint16_t>(s_mg_bits[0] | f0),
+            static_cast<uint16_t>(s_mg_bits[1]),
+            static_cast<uint16_t>(s_mg_bits[2] | f2),
+            static_cast<uint16_t>(s_mg_bits[3] | f3)
+        }};
+    }
+}
+
+__global__ __launch_bounds__(128)
+void dsa_box64_prefill_slab_mask_kernel(
+    const float* __restrict__ d_iq,
+    const float* __restrict__ d_iw_scaled,
+    const uint8_t* __restrict__ d_box_minmax,
+    const Box64Meta8* __restrict__ d_box_meta8,
+    const float* __restrict__ d_tau,
+    const uint32_t* __restrict__ d_vis_limit,
+    int M,
+    int past_len,
+    int topk,
+    int built_blocks,
+    int num_blocks,
+    int num_slabs,
+    int eval_format,
+    uint8_t* __restrict__ d_active_slab_mask)
+{
+    const int slab = static_cast<int>(blockIdx.x);
+    if (slab >= num_slabs) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane * 4;
+    const int g = lane >> 3;
+    const int tok_lo = slab << kSlabShift;
+    const int tok_hi = tok_lo + kSlabRows;
+    const int blk_lo = slab * kChildrenPerSuper;
+
+    const bool is_fp16_q = (eval_format == kEvalWmmaFp16 || eval_format == kEvalBf16Fused);
+    const bool is_bf16_o = (eval_format == kEvalBf16Fused);
+    const float k_rel_err   = is_fp16_q ? (1.0f / 2048.0f) : 0.0f;
+    const float k_abs_err   = is_fp16_q ? (1.0f / 8388608.0f) : 0.0f;
+    const float max_k_norm  = is_fp16_q ? kMaxWmmaFp16KNorm : FLT_MAX;
+    const float out_rel_err = is_bf16_o ? (1.0f / 256.0f) : 0.0f;
+    const float out_abs_err = is_bf16_o ? kMinNormalF32 : 0.0f;
+
+    __shared__ uint32_t s_any_vis;
+    __shared__ uint32_t s_keep_slab;
+    __shared__ W80QSubLds s_qsub;
+    // LDS <= 20 KiB for high WGP occupancy: stream child box bounds directly into VGPRs per wave.
+    if (tid == 0) {
+        s_any_vis = 0u;
+        s_keep_slab = (slab == 0 || blk_lo + kChildrenPerSuper > built_blocks || blk_lo + kChildrenPerSuper > num_blocks) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    uint32_t lv = 0u, lk = 0u;
+    for (int q = tid; q < M; q += 128) {
+        const uint32_t vq = (d_vis_limit != nullptr) ? d_vis_limit[q] : static_cast<uint32_t>(past_len + q + 1);
+        if (vq > static_cast<uint32_t>(tok_lo)) {
+            lv = 1u;
+            if (static_cast<uint32_t>(tok_hi) > vq || topk <= 0 || vq <= static_cast<uint32_t>(topk)) lk = 1u;
+        }
+    }
+    if (lv != 0u) atomicOr(&s_any_vis, 1u);
+    if (lk != 0u) atomicOr(&s_keep_slab, 1u);
+    __syncthreads();
+
+    if (s_any_vis == 0u) { if (tid == 0) d_active_slab_mask[slab] = 0u; return; }
+    if (s_keep_slab != 0u) { if (tid == 0) d_active_slab_mask[slab] = 1u; return; }
+
+    for (int q_base = 0; q_base < M; q_base += kSubQueries) {
+        w80_load_qsub_128(
+            s_qsub, d_iq, d_iw_scaled, d_tau, d_vis_limit,
+            M, past_len, topk, q_base, eval_format, 0.0f, tid);
+        __syncthreads();
+
+        // Each wave scans 16 of the 64 child blocks in this 4096-row slab using ALL 32 lanes!
+        uint32_t hit = 0u;
+        for (int bl = warp; bl < kChildrenPerSuper && hit == 0u; bl += 4) {
+            const int b = blk_lo + bl;
+            const Box64Meta8 meta = d_box_meta8[b];
+            const bool valid_b = w83_box64_is_valid_full(meta) &&
+                                 ((meta.g_scale_flags[2] & kBoxFlagSinkPin) == 0u);
+            if (!valid_b) { hit = 1u; break; }
+            const float mg_g = w80_fp16_bits_to_f32(static_cast<uint16_t>(meta.g_scale_flags[g] & kBoxScaleMask));
+            const uint32_t raw4 = *reinterpret_cast<const uint32_t*>(d_box_minmax + static_cast<size_t>(b) * kSid64HeadDim + d0);
+            float klo[4], khi[4];
+            float kn2 = 0.0f;
+            uint32_t bad_b = (!isfinite(mg_g) || mg_g < 0.0f) ? 1u : 0u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t pb = (raw4 >> (i * 8)) & 0xFFu;
+                const uint32_t lo_n = pb & 0xFu;
+                const uint32_t hi_n = (pb >> 4) & 0xFu;
+                if (lo_n > hi_n) bad_b = 1u;
+                klo[i] = (static_cast<float>(lo_n) - 7.5f) * mg_g;
+                khi[i] = (static_cast<float>(hi_n) - 7.5f) * mg_g;
+                const float am = fmaxf(fabsf(klo[i]), fabsf(khi[i]));
+                kn2 = fmaf(am, am, kn2);
+            }
+            kn2 = w80_warp_sum(kn2);
+            const float k_norm = isfinite(kn2) ? (sqrtf(kn2) * (1.0f + kRelGuardF32)) : INFINITY;
+            if (__ballot_sync(0xFFFFFFFFu, bad_b != 0u) != 0u || !isfinite(k_norm) || k_norm > max_k_norm) {
+                hit = 1u;
+                break;
+            }
+            const float k_ne = k_norm * (1.0f + 1.0e-5f);
+            const int b_tok_lo = b * kSid64BlockSize;
+            for (int qi = 0; qi < kSubQueries; ++qi) {
+                if (s_qsub.q_active[qi] == 0u || s_qsub.vis[qi] <= static_cast<uint32_t>(b_tok_lo)) continue;
+                if (s_qsub.q_bad[qi] != 0u || s_qsub.q_dense[qi] != 0u) { hit = 1u; break; }
+                const float q_sc_pre_arr[4] = {
+                    s_qsub.q_sc_pre[qi][0], s_qsub.q_sc_pre[qi][1],
+                    s_qsub.q_sc_pre[qi][2], s_qsub.q_sc_pre[qi][3]};
+                float ub = 0.0f, sum_aw = 0.0f, extra_e = 0.0f;
+                bool bad_q = false;
+                #pragma unroll
+                for (int h = 0; h < kSid64Heads; ++h) {
+                    const float wh = s_qsub.w_eval[qi][h];
+                    if (wh == 0.0f) continue;
+                    const float aw = fabsf(wh);
+                    const float sc_p = q_sc_pre_arr[h];
+                    float du = 0.0f, dl = 0.0f, sa = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float qv = static_cast<float>(s_qsub.q16[qi][h][d0 + i]) * sc_p;
+                        const float t0 = qv * klo[i];
+                        const float t1 = qv * khi[i];
+                        du += fmaxf(t0, t1);
+                        dl += fminf(t0, t1);
+                        sa += fmaxf(fabsf(t0), fabsf(t1));
+                    }
+                    du = w80_warp_sum(du);
+                    dl = w80_warp_sum(dl);
+                    sa = w80_warp_sum(sa);
+                    const float s1 = s_qsub.q_norm[qi][h] * k_ne;
+                    const float qu_s1 = s_qsub.q_unc_l2[qi][h] * k_ne;
+                    const float fp16_e = s_qsub.q_fp16_err[qi][h] * k_ne;
+                    const float s1_gpu = fmaf(s1 + qu_s1, 1.0f + k_rel_err,
+                                              k_abs_err * (s_qsub.q_l1[qi][h] + s_qsub.q_unc_l1[qi][h]));
+                    if (!isfinite(du) || !isfinite(dl) || !isfinite(sa) || !isfinite(s1_gpu) ||
+                        s1_gpu > kMaxSafeF32Dot || aw * s1_gpu > kMaxSafeF32Dot) {
+                        bad_q = true;
+                        break;
+                    }
+                    const float de = fmaf(kGamma128Rtz, sa, fp16_e + 128.0f * kMinNormalF32);
+                    const float vh = (wh > 0.0f) ? fmaxf(0.0f, du + de) : fmaxf(0.0f, dl - de);
+                    ub = fmaf(wh, vh, ub);
+                    sum_aw = fmaf(aw, vh, sum_aw);
+                    extra_e = fmaf(aw, fmaf(k_rel_err, s1, k_abs_err * s_qsub.q_l1[qi][h]) +
+                                       fmaf(qu_s1, 1.0f + k_rel_err, k_abs_err * s_qsub.q_unc_l1[qi][h]) +
+                                       fmaf(kGamma128Rtz, s1_gpu, 128.0f * kMinNormalF32) +
+                                       16.0f * kUnitRoundoffF32 * s1_gpu, extra_e);
+                }
+                if (bad_q) { hit = 1u; break; }
+                ub += kRelGuardF32 * fmaf(s_qsub.awqn_sum[qi], k_norm, sum_aw) +
+                      fmaf(extra_e, 1.0f + 1.0e-5f, 16.0f * kMinNormalF32 + 1.0e-6f);
+                if (out_rel_err > 0.0f || out_abs_err > 0.0f) {
+                    ub += fmaf(fabsf(ub), out_rel_err, out_abs_err);
+                }
+                if (!isfinite(ub) || fabsf(ub) > kMaxSafeF32Score) { hit = 1u; break; }
+                ub = w80_step_f32_ulps(ub, 2);
+                if (!isfinite(ub) || ub >= s_qsub.tau[qi]) { hit = 1u; break; }
+            }
+        }
+        if (lane == 0 && hit != 0u) atomicOr(&s_keep_slab, 1u);
+        __syncthreads();
+        if (s_keep_slab != 0u) {
+            if (tid == 0) d_active_slab_mask[slab] = 1u;
+            return;
+        }
+    }
+
+    if (tid == 0) d_active_slab_mask[slab] = 0u;
+}
+
+} // namespace
+
+int launch_w83_box64_build_bulk(
+    const uint8_t* d_idx_k_cold,
+    const uint8_t* d_idx_k_hot,
+    int hot_prefix_end,
+    uint8_t* d_box_minmax,
+    Box64Meta8* d_box_meta8,
+    int first_block,
+    int num_blocks,
+    int total_tokens,
+    StreamHandle stream)
+{
+    if ((!d_idx_k_cold && !d_idx_k_hot) || !d_box_minmax || !d_box_meta8 ||
+        first_block < 0 || num_blocks <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        dsa_box64_build_bulk_kernel,
+        dim3(static_cast<unsigned>(num_blocks)),
+        dim3(256u),
+        0,
+        stream,
+        d_idx_k_cold, d_idx_k_hot, hot_prefix_end,
+        d_box_minmax, d_box_meta8,
+        first_block, num_blocks, total_tokens);
+    return static_cast<int>(hipGetLastError());
+}
+
+int launch_w83_box64_prefill_slab_mask(
+    const float* d_iq,
+    const float* d_iw_scaled,
+    const uint8_t* d_box_minmax,
+    const Box64Meta8* d_box_meta8,
+    const float* d_tau,
+    const uint32_t* d_vis_limit,
+    int M,
+    int past_len,
+    int topk,
+    int built_blocks,
+    int num_blocks,
+    int num_slabs,
+    int eval_format,
+    uint8_t* d_active_slab_mask,
+    StreamHandle stream)
+{
+    if (!d_iq || !d_iw_scaled || !d_box_minmax || !d_box_meta8 || !d_active_slab_mask ||
+        M <= 0 || num_blocks <= 0 || num_slabs <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipLaunchKernelGGL(
+        dsa_box64_prefill_slab_mask_kernel,
+        dim3(static_cast<unsigned>(num_slabs)),
+        dim3(128u),
+        0,
+        stream,
+        d_iq, d_iw_scaled, d_box_minmax, d_box_meta8,
+        d_tau, d_vis_limit, M, past_len, topk,
+        built_blocks, num_blocks, num_slabs, eval_format,
+        d_active_slab_mask);
+    return static_cast<int>(hipGetLastError());
+}
+
 } // namespace w80_prefill_sid
 } // namespace nemochonk
 } // namespace hf

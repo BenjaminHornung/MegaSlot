@@ -307,14 +307,15 @@ __global__ void nemochonk_decensor_wide_res_f32_kernel(
     int num_residuals,
     int dim,
     int K,
-    float threshold_scale)
+    float threshold_scale,
+    int mode_stride = 0)
 {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M || num_residuals <= 0) {
         return;
     }
 
-    const float eff_strength = (*mode_strength_ptr) * (*layer_weight_ptr);
+    const float eff_strength = mode_strength_ptr[mode_stride ? m : 0] * (*layer_weight_ptr);
     if (eff_strength <= 0.0f) {
         return;
     }
@@ -463,7 +464,8 @@ void nemochonk_decensor_wide_res_fp24_buf_kernel(
     const float* __restrict__ mode_strength_ptr,
     int M,
     int K,
-    float threshold_scale)
+    float threshold_scale,
+    int mode_stride = 0)
 {
     static_assert(TILES >= 1 && TILES <= 4, "TILES out of supported range");
     static_assert(RES >= 1 && RES <= 4, "RES out of supported range");
@@ -475,7 +477,7 @@ void nemochonk_decensor_wide_res_fp24_buf_kernel(
         return;
     }
 
-    const float eff_strength = (*mode_strength_ptr) * (*layer_weight_ptr);
+    const float eff_strength = mode_strength_ptr[mode_stride ? m : 0] * (*layer_weight_ptr);
     if (eff_strength <= 0.0f) {
         return;
     }
@@ -609,14 +611,15 @@ void nemochonk_decensor_wide_res_fp24_generic_kernel(
     int num_residuals,
     int dim,
     int K,
-    float threshold_scale)
+    float threshold_scale,
+    int mode_stride = 0)
 {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M || num_residuals <= 0) {
         return;
     }
 
-    const float eff_strength = (*mode_strength_ptr) * (*layer_weight_ptr);
+    const float eff_strength = mode_strength_ptr[mode_stride ? m : 0] * (*layer_weight_ptr);
     if (eff_strength <= 0.0f) {
         return;
     }
@@ -1448,14 +1451,21 @@ void DecensorGpuState::launch_apply_f32(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-void DecensorGpuState::set_think_mode(bool in_think_mode, const DecensorConfig& cfg, cudaStream_t stream) {
-    if (!uploaded_ || d_mode_strength_ == nullptr) {
-        return;
+float DecensorGpuState::effective_mode_strength(bool in_think_mode, const DecensorConfig& cfg) const noexcept {
+    if (!uploaded_) {
+        return 0.0f;
     }
     const float mode_s = in_think_mode
         ? (cfg.think_strength >= 0.0f ? cfg.think_strength : default_think_strength_)
         : (cfg.answer_strength >= 0.0f ? cfg.answer_strength : default_answer_strength_);
-    const float eff = (cfg.strength_scale > 0.0f && mode_s > 0.0f) ? (cfg.strength_scale * mode_s) : 0.0f;
+    return (cfg.strength_scale > 0.0f && mode_s > 0.0f) ? (cfg.strength_scale * mode_s) : 0.0f;
+}
+
+void DecensorGpuState::set_think_mode(bool in_think_mode, const DecensorConfig& cfg, cudaStream_t stream) {
+    if (!uploaded_ || d_mode_strength_ == nullptr) {
+        return;
+    }
+    const float eff = effective_mode_strength(in_think_mode, cfg);
     if (eff == last_mode_strength_) {
         return;
     }
@@ -1470,9 +1480,13 @@ void DecensorGpuState::launch_apply_wide_res_f32(
     int block_idx,
     const DecensorConfig& cfg,
     cudaStream_t stream,
-    int read_limit_m) const
+    int read_limit_m,
+    const float* d_row_mode_strength,
+    int mode_stride) const
 {
-    if (!uploaded_ || d_streams_f32 == nullptr || d_mode_strength_ == nullptr ||
+    const float* mode_ptr = (d_row_mode_strength != nullptr) ? d_row_mode_strength : d_mode_strength_;
+    const int eff_stride = (d_row_mode_strength != nullptr && mode_stride != 0) ? 1 : 0;
+    if (!uploaded_ || d_streams_f32 == nullptr || mode_ptr == nullptr ||
         M <= 0 || num_residuals <= 0) {
         return;
     }
@@ -1496,12 +1510,13 @@ void DecensorGpuState::launch_apply_wide_res_f32(
         d_directions_ + dir_off,
         d_thresholds_ + tau_off,
         d_layer_weights_ + slot,
-        d_mode_strength_,
+        mode_ptr,
         eff_m,
         num_residuals,
         dim_,
         rank_,
-        eff_tau_scale);
+        eff_tau_scale,
+        eff_stride);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1513,10 +1528,14 @@ void DecensorGpuState::launch_apply_wide_res_fp24(
     int block_idx,
     const DecensorConfig& cfg,
     cudaStream_t stream,
-    int read_limit_m) const
+    int read_limit_m,
+    const float* d_row_mode_strength,
+    int mode_stride) const
 {
+    const float* mode_ptr = (d_row_mode_strength != nullptr) ? d_row_mode_strength : d_mode_strength_;
+    const int eff_stride = (d_row_mode_strength != nullptr && mode_stride != 0) ? 1 : 0;
     if (!uploaded_ || d_stream_hi == nullptr || d_stream_lo == nullptr ||
-        d_mode_strength_ == nullptr || M <= 0 || num_residuals <= 0) {
+        mode_ptr == nullptr || M <= 0 || num_residuals <= 0) {
         return;
     }
     if (block_idx < 0 || block_idx >= num_blocks_) {
@@ -1549,8 +1568,8 @@ void DecensorGpuState::launch_apply_wide_res_fp24(
 #define NEFON_DECENSOR_FP24_LAUNCH(TILES_V, RES_V)                             \
     nemochonk_decensor_wide_res_fp24_buf_kernel<TILES_V, RES_V>                \
         <<<eff_m, 256, 0, stream>>>(d_stream_hi, d_stream_lo, dirs, taus,      \
-                                    d_layer_weights_ + slot, d_mode_strength_, \
-                                    eff_m, rank_, eff_tau_scale)
+                                    d_layer_weights_ + slot, mode_ptr,         \
+                                    eff_m, rank_, eff_tau_scale, eff_stride)
 #define NEFON_DECENSOR_FP24_RES_SWITCH(TILES_V)                 \
     switch (num_residuals) {                                    \
         case 1: NEFON_DECENSOR_FP24_LAUNCH(TILES_V, 1); break;  \
@@ -1580,12 +1599,13 @@ void DecensorGpuState::launch_apply_wide_res_fp24(
             dirs,
             taus,
             d_layer_weights_ + slot,
-            d_mode_strength_,
+            mode_ptr,
             eff_m,
             num_residuals,
             dim_,
             rank_,
-            eff_tau_scale);
+            eff_tau_scale,
+            eff_stride);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

@@ -7907,7 +7907,8 @@ inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
                                                bool forced_tool,
                                                bool has_runtime_lora,
                                                bool has_decensor,
-                                               bool clm_residual_active) noexcept {
+                                               bool clm_residual_active,
+                                               bool decensor_batch_per_row_supported = false) noexcept {
     if (prompt_tokens < 2) return "prompt_too_short";
     if (params.max_tokens <= 0) return "invalid_max_tokens";
     if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return "media";
@@ -7917,9 +7918,17 @@ inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
     if (params.deepconf || params.deepconf_prune) return "deepconf";
     if (!params.cache_breakpoints.empty()) return "cache_breakpoints";
     if (has_runtime_lora || !params.lora_adapter.empty()) return "runtime_lora";
-    if (has_decensor) return "decensor";
+    if (has_decensor && !decensor_batch_per_row_supported) return "decensor";
     if (clm_residual_active) return "clm_residual";
     return "";
+}
+
+template <typename Eng>
+inline bool engine_batch_decensor_per_row_supported(const Eng& eng) noexcept {
+    if constexpr (requires { eng.batch_decensor_per_row_supported(); }) {
+        return static_cast<bool>(eng.batch_decensor_per_row_supported());
+    }
+    return false;
 }
 
 // Wave-82 Track B2 (ZAI P0 #5): precheck engine route capability BEFORE waiting in a
@@ -9545,9 +9554,19 @@ private:
             s.force_pos = 0;
         }
         backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
+        notify_slot_decensor_think(slot, s.in_think);
         scheduler_.complete_prefill(slot);
         scheduler_.mark_decoding(slot);
         return true;
+    }
+
+    void notify_slot_decensor_think(int slot, bool in_think) noexcept {
+        if constexpr (requires { backend_.set_batch_slot_decensor_think(slot, in_think); }) {
+            backend_.set_batch_slot_decensor_think(slot, in_think);
+        } else {
+            (void)slot;
+            (void)in_think;
+        }
     }
 
     void observe_slot_think_token(ActiveSlot& s, int64_t tok, bool is_forced) noexcept {
@@ -9704,6 +9723,7 @@ private:
                     s.in_think = false;
                     s.think_fired = true;
                     backend_.set_batch_slot_phase(slot, 2u);
+                    notify_slot_decensor_think(slot, false);
                 }
             }
 
@@ -9726,6 +9746,7 @@ private:
                         s.in_think = false;
                         s.think_fired = true;
                         backend_.set_batch_slot_phase(slot, 2u);
+                        notify_slot_decensor_think(slot, false);
                     }
                 }
             }
@@ -9751,6 +9772,7 @@ private:
             observe_slot_think_token(s, tok, is_forced_tok);
             if (!is_forced_tok && s.in_think != prev_in_think) {
                 backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
+                notify_slot_decensor_think(slot, s.in_think);
             }
             if (!is_forced_tok && s.force_toks.empty() &&
                 s.think_enabled && s.in_think && s.think_limit >= 0 &&
