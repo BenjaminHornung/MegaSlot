@@ -1424,6 +1424,25 @@ inline const std::vector<Spec>& registry() {
                         "Wave-74 Track A: Patch J f.last=argmax(base_level) overlap fix for Shexp W1 + routed_up (default 1)"),
         detail::mk_bool("NEFON_DECENSOR_FUSED_WR", "1",
                         "Wave-74 Track A: fused FP24 wide_res write+decensor+dual_read & block-0 init+read hotspot kernels (default 1)"),
+        // ---- Wave-75 registered runtime flags ----
+        detail::mk_bool("NEFON_EXL3_MOE_W2_2N_ALL_LDS", "0",
+                        "Wave-75 Track 1: opt-in LDS staging for cnt>=1 in W2 2n (default 0; +0.13 ms on gfx1100 vs hot-L2 __ldg)"),
+        detail::mk_bool("NEFON_EXL3_MOE_SORT_CNT_DESC", "1",
+                        "Wave-75 Track 1: cnt-descending unique-expert warp-ballot sort for routed MoE 2n wave-tail balance (default 1)"),
+        detail::mk_bool("NEFON_EXL3_MOE_W1_2N_V2", "0",
+                        "Wave-75 Track 1: opt-in W1 2n V2 with raw_buffer_load_b32 & XOR-2 s_x swizzle (default 0; +0.14 ms on gfx1100)"),
+        detail::mk_bool("NEFON_GRAPH_W363_KNOWN", "1",
+                        "Wave-75 Track 1: classify W363Fp8Args as known in Patch H graph_any_order eliminating 13 opaque serialization walls (default 1)"),
+        detail::mk_bool("NEFON_DSA_MQA_FAST_PAR", "0",
+                        "Wave-75 Track 1: opt-in head-group parallel + exp2f DSA sparse MQA k4v2 decode kernel (default 0)"),
+        detail::mk_int("NEFON_DSA_MQA_QGROUPS", "0", 0, 16,
+                       "Wave-75 Track 1: Q-head CTA groups for DSA sparse MQA k4v2 (0=auto: 1 if FAST_PAR=0 else 8; accepts 1|2|4|8|16)"),
+        detail::mk_bool("NEFON_IDX_NATIVE_PIN", "0",
+                        "Wave-75 Track 2: driver-pinned noncoherent 4.5 GiB DSA indexer pool (default follows NEFON_KV_NATIVE_PIN on native Linux)"),
+        detail::mk_int("NEFON_IDX_VRAM_SLAB_MIB", "72", 0, 128,
+                       "Wave-75 Track 2: outside-arena VRAM indexer slab in MiB for post-spill K2-warm prefill (default 72 = 1M single-shot when idx native pin active, 0=off)"),
+        detail::mk_bool("NEFON_SCHNELLSPUR_V4_ROUTE_A", "0",
+                        "Wave-75 Track 2: opt-in lossless two-stage Schnellspur draft-then-V4-verify across effort=low/high/max (default 0)"),
     };
     return reg;
 }

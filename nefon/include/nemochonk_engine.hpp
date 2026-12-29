@@ -451,6 +451,12 @@ public:
                !has_any_runtime_lora() && !dola_active_ &&
                (!v4_loop_enabled_ || (v4_skip_on_effort_none_ && v4_skip_request_));
     }
+    bool can_verify_schnellspur_v4_two_stage() const noexcept {
+        return initialized_ && !in_guest_mode_ && !batch_slab_mode_ &&
+               !has_any_runtime_lora() && !dola_active_ &&
+               v4_loop_enabled_ && (verify_buf_rows_ >= 5);
+    }
+    int verify_buf_rows() const noexcept { return verify_buf_rows_; }
     bool verify_schnellspur_burst(
         int64_t pending_token,
         const int64_t* draft_ids,
@@ -529,16 +535,44 @@ public:
         if (env_val && env_val[0]) return parse_env_int(env_val, 64, 8, 512);
         return (host_total_ram_bytes >= (32ULL << 30)) ? 128 : 64;
     }
+    // Wave-75 pure policy helpers (CPU-unit-tested in test_w75_longctx_v4_ss_cpu).
+    static constexpr bool ro_skip_kv_eligible(
+        bool dsa_read_only, bool flag_enabled, bool audit_enabled) noexcept {
+        return dsa_read_only && flag_enabled && !audit_enabled;
+    }
+    static constexpr bool env_idx_native_pin_default(
+        bool kv_native_pin_on, bool is_native_linux, const char* idx_env_override) noexcept {
+        if (idx_env_override && idx_env_override[0]) {
+            return (idx_env_override[0] == '1' || idx_env_override[0] == 't' ||
+                    idx_env_override[0] == 'T' || idx_env_override[0] == 'y' ||
+                    idx_env_override[0] == 'Y');
+        }
+        return kv_native_pin_on && is_native_linux;
+    }
+    static constexpr bool native_8m_graph_eligible(
+        bool pageable_8m, bool kv_native_pool, bool idx_native_pool,
+        bool cpu_mqa_active, int dsa_stride_kv,
+        bool want_cpu_avx512_m1, bool want_sid_gpu_m1) noexcept {
+        return pageable_8m && kv_native_pool && idx_native_pool &&
+               !cpu_mqa_active && (dsa_stride_kv < 2) &&
+               !want_cpu_avx512_m1 && !want_sid_gpu_m1;
+    }
+    static constexpr bool vram_idx_slab_single_shot_eligible(
+        bool has_slab, bool sid_prune_on, int total_pos, int slab_rows) noexcept {
+        return has_slab && !sid_prune_on && total_pos > 0 && slab_rows > 0 && total_pos <= slab_rows;
+    }
     // Bulk VRAM stage of the DSA layer's visible K4V2 rows before the prefill sparse-MQA launch
     // (NEFON_DSA_MQA_VRAM_STAGE: unset/-1 = auto i.e. on when the KV cache lives in zero-copy
-    // host RAM and the 8M pageable path is off; 0 = off; 1 = on). 0 B extra VRAM: the stage is
-    // the idle d_scratch_bf16_ pool.
+    // host RAM and either the 8M pageable path is off or the driver-pinned native KV pool is active;
+    // 0 = off; 1 = on). 0 B extra VRAM: the stage is the idle d_scratch_bf16_ pool.
     static constexpr bool mqa_vram_stage_eligible(
         int env_val, bool kv_is_host, bool pageable_8m, int m_rows, bool sparse,
         bool have_stage, bool prefetch_active, bool capturing,
-        size_t visible_end_rows, size_t row_bytes, size_t stage_cap_bytes) noexcept {
-        const bool on = (env_val == 1) || (env_val < 0 && kv_is_host && !pageable_8m);
-        if (!on || !kv_is_host || pageable_8m || m_rows < 16 || !sparse ||
+        size_t visible_end_rows, size_t row_bytes, size_t stage_cap_bytes,
+        bool kv_native_pool = false) noexcept {
+        const bool pool_ok = !pageable_8m || kv_native_pool;
+        const bool on = (env_val == 1) || (env_val < 0 && kv_is_host && pool_ok);
+        if (!on || !kv_is_host || !pool_ok || m_rows < 16 || !sparse ||
             !have_stage || prefetch_active || capturing) {
             return false;
         }
@@ -2071,6 +2105,9 @@ private:
         return longctx_pageable_8m_active_ && !hot_vram_tier_active_;
     }
     inline bool cpu_mqa_runtime_active() const noexcept {
+        if (kv_native_pool_active() && idx_native_pool_active() && !dsa_mqa_cpu_avx512_explicit_) {
+            return false;
+        }
         return dsa_mqa_cpu_avx512_ && (pageable_8m_runtime_active() || dsa_mqa_cpu_avx512_explicit_);
     }
     inline int dsa_active_row_cap() const noexcept {
@@ -2095,17 +2132,42 @@ private:
     void kv_mirror_step(int past_len, int M);
     void kv_mirror_release(bool scratch_lost);
 
-    // Native-Linux pack / F (NEFON_KV_NATIVE_PIN): the 4M/8M KV pool is one driver allocation the GPU can address, which
-    // the 6 GiB pin cap of WSL2 rules out. After the hot tier has spilled, decode then gathers its rows itself instead of
-    // sending every query to the CPU attention.
-    uint8_t* d_dsa_kv_pageable_ = nullptr;   // device address of h_dsa_kv_pageable_, nullptr = unpinned mmap
-    bool kv_native_writes_pending_ = false;  // the GPU stored rows the CPU has not waited for yet
+    // Native-Linux pack / F + Wave-75 (NEFON_KV_NATIVE_PIN + NEFON_IDX_NATIVE_PIN):
+    // Driver-allocated noncoherent mapped pools readable & writable directly by the GPU up to 8M.
+    uint8_t* d_dsa_kv_pageable_ = nullptr;      // device address of h_dsa_kv_pageable_, nullptr = unpinned mmap
+    uint8_t* d_dsa_idx_k_pageable_ = nullptr;   // device address of h_dsa_idx_k_pageable_, nullptr = unpinned mmap
+    bool kv_native_noncoherent_ = false;        // actual flag granted by hipHostMalloc for KV pool
+    bool idx_native_noncoherent_ = false;       // actual flag granted by hipHostMalloc for idx pool
+    bool hot_kv_noncoherent_ = false;           // actual flag granted by hipHostMalloc for h_dsa_kv_hot_
+    bool kv_native_writes_pending_ = false;     // GPU stored KV rows CPU has not waited for yet
+    bool idx_native_writes_pending_ = false;    // GPU stored idx rows CPU has not waited for yet
+    // Wave-75 P1-C: outside-arena VRAM idx slab (default 36 MiB = 2 x 262,144 x 72 B ping-pong, 0 evicted experts).
+    uint8_t* d_vram_idx_slab_ = nullptr;
+    size_t vram_idx_slab_bytes_ = 0;
+    int vram_idx_slab_single_rows_ = 0;         // total rows fitting in one full slab shot (524K @ 36 MiB, 1M @ 72 MiB)
+    int vram_idx_slab_mib_ = 0;
+
+    bool kv_native_pool_active() const noexcept {
+        return d_dsa_kv_pageable_ != nullptr && pageable_8m_runtime_active() &&
+               dsa_kv_is_host_ && !batch_slab_mode_;
+    }
+    bool idx_native_pool_active() const noexcept {
+        return d_dsa_idx_k_pageable_ != nullptr && pageable_8m_runtime_active() &&
+               dsa_idx_is_host_ && !batch_slab_mode_;
+    }
     bool kv_native_rows(int M) const noexcept {
-        return d_dsa_kv_pageable_ != nullptr && pageable_8m_runtime_active() && dsa_kv_is_host_ && !batch_slab_mode_ &&
-               M >= 1 && M <= 8 && dsa_stride_kv_ < 2;  // StrideKV has its own anchor copy
+        return kv_native_pool_active() && M >= 1 && (M > 8 || dsa_stride_kv_ < 2);
+    }
+    bool idx_native_rows(int M) const noexcept {
+        return idx_native_pool_active() && M >= 1 && (M > 8 || dsa_stride_kv_ < 2);
     }
     uint8_t* alloc_native_kv_pool(size_t bytes);
+    uint8_t* alloc_native_idx_pool(size_t bytes);
+    void init_vram_idx_slab();
+    void release_vram_idx_slab() noexcept;
     void kv_native_wait();
+    void idx_native_wait();
+    void native_pools_sync_for_cpu(bool need_kv, bool need_idx);
 
     void activate_hot_vram_tier_pointers() noexcept;
     void activate_pageable_8m_pointers() noexcept;

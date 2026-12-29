@@ -755,6 +755,26 @@ bool engine_schnellspur_can_verify(const Eng& eng) noexcept {
 }
 
 template <typename Eng>
+bool engine_schnellspur_can_v4_two_stage(const Eng& eng) noexcept {
+    if constexpr (requires(const Eng& ce) { { ce.can_verify_schnellspur_v4_two_stage() } -> std::convertible_to<bool>; }) {
+        return eng.can_verify_schnellspur_v4_two_stage();
+    } else {
+        (void)eng;
+        return false;
+    }
+}
+
+template <typename Eng>
+int engine_verify_buf_rows(const Eng& eng) noexcept {
+    if constexpr (requires(const Eng& ce) { { ce.verify_buf_rows() } -> std::convertible_to<int>; }) {
+        return eng.verify_buf_rows();
+    } else {
+        (void)eng;
+        return 7;
+    }
+}
+
+template <typename Eng>
 bool engine_schnellspur_v4_enabled(const Eng& eng) noexcept {
     if constexpr (requires(const Eng& ce) { { ce.v4_loop_enabled() } -> std::convertible_to<bool>; }) {
         return eng.v4_loop_enabled();
@@ -5337,11 +5357,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 // Opt-in via NEFON_SCHNELLSPUR=1 (default 0) and active only when the engine exposes
                 // verify_schnellspur_burst(). Falls through seamlessly to EVICT if gated or aborted.
                 if constexpr (engine_has_schnellspur_burst<EngT>()) {
+                    const bool ss_can_single = engine_schnellspur_can_verify(engine_);
+                    const bool ss_can_v4_rt_a = engine_schnellspur_can_v4_two_stage(engine_);
                     if (schnellspur_ctrl.enabled() && suf_dk > 0 &&
                         suf_matched_len >= schnellspur_ctrl.config().min_match_len &&
                         step_greedy_fast && !step_grammar && !step_nowait && !deepconf_rows_wanted &&
                         !has_penalties && params.logit_bias.empty() && params.temperature == 0.0f &&
-                        engine_schnellspur_can_verify(engine_)) {
+                        (ss_can_single || ss_can_v4_rt_a)) {
                         const int ss_headroom = std::min({
                             schnellspur::kMaxBurstK,
                             ctx_cap - pos - 1,
@@ -5380,10 +5402,153 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             }
                             const auto ss_dec = schnellspur_ctrl.evaluate(ss_in);
                             if (ss_dec.trigger && ss_dec.burst_k >= schnellspur::kMinBurstK &&
-                                ss_dec.burst_k <= ss_avail) {
+                                ss_dec.burst_k <= ss_avail &&
+                                (ss_dec.two_stage_v4 ? ss_can_v4_rt_a : ss_can_single)) {
                                 int64_t ss_draft64[schnellspur::kMaxBurstK] = {};
                                 for (int i = 0; i < ss_dec.burst_k; ++i) {
                                     ss_draft64[i] = static_cast<int64_t>(ss_buf[i]);
+                                }
+                                if (ss_dec.two_stage_v4) {
+                                    // Wave-75 Route A (NEFON_SCHNELLSPUR_V4_ROUTE_A=1):
+                                    // Lossless two-stage draft-then-verify through the exact M<=7 V4 decode graphs.
+                                    const int max_v4_verify_k = std::max(1, engine_verify_buf_rows(engine_) - 1);
+                                    int64_t cur_pending = next_tok;
+                                    int ss_acc = 0;
+                                    int ss_consumed = 0;
+                                    int ss_verify_calls = 0;
+                                    int64_t ss_bonus = cur_pending;
+                                    bool ss_done = false;
+                                    bool ss_mid_stop = false;
+                                    int64_t ss_stop_tok = -1;
+                                    const auto rt0 = std::chrono::steady_clock::now();
+                                    for (int off = 0; off < ss_dec.burst_k; ) {
+                                        const int step_k = schnellspur::v4_two_stage_next_step_k(
+                                            off, ss_dec.burst_k, max_v4_verify_k);
+                                        if (step_k <= 0) break;
+                                        const int chunk_base_pos = engine_.current_seq_len();
+                                        const auto vr = engine_verify_draft(
+                                            engine_, cur_pending, ss_buf + off, step_k, chunk_base_pos,
+                                            /*return_logits=*/false, /*top_logprobs=*/0);
+                                        ++ss_verify_calls;
+                                        const int c_acc = std::clamp(vr.n_accepted, 0, step_k);
+                                        ss_acc += c_acc;
+                                        int c_consumed = 0;
+                                        for (int i = 0; i < c_acc; ++i) {
+                                            const int64_t acc_tok = ss_draft64[off + i];
+                                            const bool was_grammar_off = !rag.should_mask();
+                                            if (!emit_one(acc_tok)) {
+                                                ss_done = true;
+                                                break;
+                                            }
+                                            ++c_consumed;
+                                            ++ss_consumed;
+                                            if (think_budget.due() || force_tool.due() ||
+                                                (was_grammar_off && rag.should_mask())) {
+                                                ss_stop_tok = acc_tok;
+                                                ss_mid_stop = true;
+                                                break;
+                                            }
+                                        }
+                                        if (ss_done) {
+                                            const int target_len = chunk_base_pos + 1 + c_consumed;
+                                            if (engine_.current_seq_len() > target_len) {
+                                                (void)engine_.rollback_last_verify(c_consumed);
+                                            }
+                                            break;
+                                        }
+                                        if (ss_mid_stop) {
+                                            const int target_len = chunk_base_pos + c_consumed;
+                                            if (engine_.current_seq_len() > target_len) {
+                                                if (c_consumed > 0) (void)engine_.rollback_last_verify(c_consumed - 1);
+                                                else engine_.truncate_to(target_len);
+                                            }
+                                            break;
+                                        }
+                                        ss_bonus = static_cast<int64_t>(vr.next_tok);
+                                        if (c_acc < step_k) break;
+                                        const int next_idx = off + step_k;
+                                        if (next_idx >= ss_dec.burst_k) break;
+                                        if (ss_bonus != ss_draft64[next_idx]) break;
+                                        // Bonus token matched ss_draft64[next_idx] — emit it without feeding yet.
+                                        const bool was_grammar_off = !rag.should_mask();
+                                        if (!emit_one(ss_bonus)) {
+                                            ss_done = true;
+                                            break;
+                                        }
+                                        ++ss_acc;
+                                        ++ss_consumed;
+                                        if (think_budget.due() || force_tool.due() ||
+                                            (was_grammar_off && rag.should_mask())) {
+                                            ss_stop_tok = ss_bonus;
+                                            ss_mid_stop = true;
+                                            break;
+                                        }
+                                        cur_pending = ss_bonus;
+                                        off = next_idx + 1;
+                                    }
+                                    const auto rt1 = std::chrono::steady_clock::now();
+                                    const double rt_ms = std::chrono::duration<double, std::milli>(rt1 - rt0).count();
+                                    suffix_idx.note_accepted(ss_acc);
+                                    schnellspur_ctrl.record_outcome(
+                                        ss_dec.burst_k, ss_acc, rt_ms, 0.0, ss_done || ss_mid_stop);
+                                    req_spec_steps += static_cast<uint64_t>(std::max(1, ss_verify_calls));
+                                    req_spec_verified += static_cast<uint64_t>(ss_dec.burst_k);
+                                    req_spec_accepted += static_cast<uint64_t>(ss_acc);
+                                    req_spec_consumed += static_cast<uint64_t>(ss_consumed);
+                                    total_spec_steps_.fetch_add(
+                                        static_cast<uint64_t>(std::max(1, ss_verify_calls)),
+                                        std::memory_order_relaxed);
+                                    total_spec_verified_.fetch_add(
+                                        static_cast<uint64_t>(ss_dec.burst_k), std::memory_order_relaxed);
+                                    total_spec_accepted_.fetch_add(
+                                        static_cast<uint64_t>(ss_consumed), std::memory_order_relaxed);
+                                    if (live_turn_seq > 0) {
+                                        live_batch.push_spec(
+                                            static_cast<size_t>(ss_dec.burst_k),
+                                            static_cast<size_t>(ss_consumed));
+                                    }
+                                    if (agspec_live && ss_consumed > 0) {
+                                        engine_.agspec_ingest_tokens(ss_draft64, ss_consumed);
+                                    }
+                                    if (ss_done) {
+                                        suffix_idx.forget_source();
+                                        break;
+                                    }
+                                    if (ss_mid_stop) {
+                                        suffix_idx.forget_source();
+                                        next_tok = ss_stop_tok;
+                                        if (think_budget.due()) {
+                                            const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                                            const size_t gen_before = res.gen_ids.size();
+                                            if (!think_budget.force_close(
+                                                    engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                                                req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                                                break;
+                                            }
+                                            req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                                        } else if (force_tool.due()) {
+                                            const size_t gen_before = res.gen_ids.size();
+                                            if (!force_tool.inject(
+                                                    engine_, next_tok, ctx_cap, eval_next_fn, emit_one)) {
+                                                req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                                                break;
+                                            }
+                                            req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                                        } else {
+                                            const int bpos = engine_.current_seq_len();
+                                            ++req_m1_steps;
+                                            if (rag.should_mask()) {
+                                                (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, true);
+                                                next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
+                                            } else {
+                                                next_tok = static_cast<int64_t>(
+                                                    engine_.eval_step(static_cast<int32_t>(next_tok), bpos, false));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    next_tok = ss_bonus;
+                                    continue;
                                 }
                                 schnellspur::EngineBurstOut ss_out{};
                                 if (engine_.verify_schnellspur_burst(

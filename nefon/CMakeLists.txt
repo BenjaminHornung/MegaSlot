@@ -1512,6 +1512,22 @@ if(BUILD_TESTING)
     target_include_directories(test_w74_exl3_lmhead_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w74_exl3_lmhead_cpu COMMAND test_w74_exl3_lmhead_cpu)
 
+    # CPU-only: Wave-75 Track 1 (Arg::W363Fp8, cnt-desc warp sort, W1 V2 s_x swizzle, DSA MQA exp2f par).
+    add_executable(test_w75_moe_mqa_w363_cpu tests/test_w75_moe_mqa_w363_cpu.cpp)
+    target_include_directories(test_w75_moe_mqa_w363_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w75_moe_mqa_w363_cpu COMMAND test_w75_moe_mqa_w363_cpu)
+
+    # CPU-only: Wave-75 Track 2 (B1 RO guard, P1-A/B/C/E native pin, D-B graphs, S-0 rollback, Schnellspur V4 Route A, 8-thread SID).
+    add_executable(test_w75_longctx_v4_ss_cpu tests/test_w75_longctx_v4_ss_cpu.cpp)
+    target_include_directories(test_w75_longctx_v4_ss_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w75_longctx_v4_ss_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w75_longctx_v4_ss_cpu COMMAND test_w75_longctx_v4_ss_cpu)
+
+    # CPU-only: Wave-75 Neon #2 0-FN WMMA/BF16/Opus-K2 SID Slab Pruner adversarial proof suite.
+    add_executable(test_w75_sid_wmma_0fn_cpu tests/test_w75_sid_wmma_0fn_cpu.cpp)
+    target_include_directories(test_w75_sid_wmma_0fn_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w75_sid_wmma_0fn_cpu COMMAND test_w75_sid_wmma_0fn_cpu)
+
     # CPU-only: native-linux pack / I token cache for unchanged chat messages.
     find_package(Threads REQUIRED)
     add_executable(test_segment_token_cache_cpu tests/test_segment_token_cache_cpu.cpp)

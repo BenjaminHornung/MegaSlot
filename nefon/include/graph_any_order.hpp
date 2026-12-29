@@ -37,7 +37,7 @@ struct Access {
 };
 
 // ---------------------------------------------------------------- kernel signatures
-enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Tail, Fp24Planes, Opaque };
+enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Tail, Fp24Planes, W363Fp8, Opaque };
 
 struct Signature {
     std::vector<Arg> args;
@@ -86,6 +86,7 @@ inline Arg classify_param(std::string_view t) noexcept {
     if (t.size() >= 17 && t.substr(t.size() - 17) == "Exl3GroupPlanView") return Arg::GroupPlan;
     if (t.size() >= 11 && t.substr(t.size() - 11) == "WideResTail") return Arg::Tail; // empty until the graph pass fills it in
     if (t.size() >= 10 && t.substr(t.size() - 10) == "FP24Planes") return Arg::Fp24Planes; // { uint16_t* hi; uint8_t* lo; }
+    if (t.size() >= 11 && t.substr(t.size() - 11) == "W363Fp8Args") return Arg::W363Fp8; // W363Fp8Proj p[8]; int count; float clamp_scale;
     return Arg::Opaque;
 }
 
@@ -181,10 +182,17 @@ inline constexpr size_t kExl3MultiReads = 12, kExl3MultiWritesOff = 96, kExl3Mul
 inline constexpr size_t kExl3MultiGdnOff = 264, kExl3MultiGdnReads = 2, kExl3MultiGdnWrites = 3;
 inline constexpr size_t kGdpDeltaWrites = 4, kGdpDeltaReads = 1;
 inline constexpr size_t kGroupPlanReads = 7; // Exl3GroupPlanView: nothing but const pointers
+// Byte offsets inside W363Fp8Proj / W363Fp8Args (static_asserts sit next to the structs in nemochonk_kernels.cu).
+inline constexpr size_t kW363Fp8MultiMax = 8;
+inline constexpr size_t kW363Fp8ProjBytes = 48;
+inline constexpr size_t kW363Fp8ProjYOff = 24;
+inline constexpr size_t kW363Fp8CountOff = kW363Fp8MultiMax * kW363Fp8ProjBytes; // 384
+inline constexpr size_t kW363Fp8ArgsBytes = kW363Fp8CountOff + 8;                  // 392
 
 // Resolve = bool(const void* ptr, Region& out). Returns false if some buffer cannot be placed.
 template <typename Resolve>
-bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, std::vector<Access>& out) {
+bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, std::vector<Access>& out,
+                      bool allow_w363 = true) {
     out.clear();
     if (s.opaque) return false;
     auto add = [&](const void* p, bool w) {
@@ -228,6 +236,18 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                 // Conservative: both split planes ({hi, lo}) treated as write accesses so no reader/writer reorders across them.
                 ok = add_n(args[i], 0, 2, true);
                 break;
+            case Arg::W363Fp8: {
+                if (!allow_w363 || !args[i]) { ok = false; break; }
+                int count = 0;
+                std::memcpy(&count, static_cast<const char*>(args[i]) + kW363Fp8CountOff, sizeof(int));
+                if (count < 0 || count > static_cast<int>(kW363Fp8MultiMax)) { ok = false; break; }
+                for (int j = 0; j < count && ok; ++j) {
+                    const size_t base = static_cast<size_t>(j) * kW363Fp8ProjBytes;
+                    ok = add_n(args[i], base + 0, 3, false) &&            // W, ue8m0, x (Read)
+                         add_n(args[i], base + kW363Fp8ProjYOff, 1, true); // y (Write)
+                }
+                break;
+            }
             case Arg::Opaque: ok = false; break;
         }
         if (!ok) return false;

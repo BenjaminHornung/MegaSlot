@@ -1,4 +1,5 @@
 #include "nemochonk_kernels.cuh"
+#include "graph_any_order.hpp"
 #include "nefon_platform.hpp"
 #include "nemochonk_stream_index.hpp"
 #include "nemochonk_exact_union.hpp"
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -12940,11 +12942,20 @@ void dsa_kv_quant_store_k4v2_eden_d256_kernel(
     }
 }
 
+// Native single-cycle 2^x (v_exp_f32) without exp2f's range/subnormal guard sequence.
+__device__ __forceinline__ float dsa_mqa_exp2f(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+}
+
 // EDEN-unbiased DSA Sparse MQA K4V2 kernel for D=256.
 // Exploits FWHT orthogonality:
 //   - Q rotated ONCE per (m, qh) -> ZERO inverse FWHT on K during KV scan!
 //   - Weighted V accumulated in rotated space -> ONE inverse FWHT on output!
-template <bool SPLIT_KV>
+template <bool SPLIT_KV, bool FAST_EXP2 = false>
 __global__ __launch_bounds__(256)
 void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
     const float* __restrict__ q_in,
@@ -12991,10 +13002,14 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
     const uint8_t k_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
     const uint8_t v_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleValue, lane);
 
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2   = 0.6931471805599453f;
+    const float eff_scale  = FAST_EXP2 ? (scale * kLog2E) : scale;
+
     float q0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     float q1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     if (has_h0) {
-        const float s0 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh0]) : scale;
+        const float s0 = (d_head_alpha != nullptr) ? (eff_scale * d_head_alpha[qh0]) : eff_scale;
         const size_t qb0 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh0)) * D + static_cast<size_t>(d0);
         const float4 qa = *reinterpret_cast<const float4*>(q_in + qb0);
         const float4 qb = *reinterpret_cast<const float4*>(q_in + qb0 + 4);
@@ -13004,7 +13019,7 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
         wht256_warp_inplace(q0, lane);
     }
     if (has_h1) {
-        const float s1 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh1]) : scale;
+        const float s1 = (d_head_alpha != nullptr) ? (eff_scale * d_head_alpha[qh1]) : eff_scale;
         const size_t qb1 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh1)) * D + static_cast<size_t>(d0);
         const float4 qa = *reinterpret_cast<const float4*>(q_in + qb1);
         const float4 qb = *reinterpret_cast<const float4*>(q_in + qb1 + 4);
@@ -13074,8 +13089,8 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
                                fmaf(q0[4], k4, fmaf(q0[5], k5, fmaf(q0[6], k6, q0[7] * k7)))))));
                     p0 = warp_allreduce_sum(p0);
                     const float mn = fmaxf(m0, p0);
-                    const float al = (l0 > 0.0f) ? __expf(m0 - mn) : 0.0f;
-                    const float pw = __expf(p0 - mn);
+                    const float al = (l0 > 0.0f) ? (FAST_EXP2 ? dsa_mqa_exp2f(m0 - mn) : __expf(m0 - mn)) : 0.0f;
+                    const float pw = FAST_EXP2 ? dsa_mqa_exp2f(p0 - mn) : __expf(p0 - mn);
                     l0 = l0 * al + pw;
                     a0[0] = fmaf(pw, v0, a0[0] * al); a0[1] = fmaf(pw, v1, a0[1] * al);
                     a0[2] = fmaf(pw, v2, a0[2] * al); a0[3] = fmaf(pw, v3, a0[3] * al);
@@ -13088,8 +13103,8 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
                                fmaf(q1[4], k4, fmaf(q1[5], k5, fmaf(q1[6], k6, q1[7] * k7)))))));
                     p1 = warp_allreduce_sum(p1);
                     const float mn = fmaxf(m1, p1);
-                    const float al = (l1 > 0.0f) ? __expf(m1 - mn) : 0.0f;
-                    const float pw = __expf(p1 - mn);
+                    const float al = (l1 > 0.0f) ? (FAST_EXP2 ? dsa_mqa_exp2f(m1 - mn) : __expf(m1 - mn)) : 0.0f;
+                    const float pw = FAST_EXP2 ? dsa_mqa_exp2f(p1 - mn) : __expf(p1 - mn);
                     l1 = l1 * al + pw;
                     a1[0] = fmaf(pw, v0, a1[0] * al); a1[1] = fmaf(pw, v1, a1[1] * al);
                     a1[2] = fmaf(pw, v2, a1[2] * al); a1[3] = fmaf(pw, v3, a1[3] * al);
@@ -13128,14 +13143,16 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
     } else {
         if (has_h0) {
             const size_t slot = (static_cast<size_t>(m) * n_heads + qh0) * static_cast<size_t>(num_splits) + split_id;
-            if (lane == 0) { split_m[slot] = m0; split_l[slot] = l0; }
+            const float m_store = (FAST_EXP2 && l0 > 0.0f) ? (m0 * kLn2) : m0;
+            if (lane == 0) { split_m[slot] = m_store; split_l[slot] = l0; }
             float* dst = split_o + slot * D + d0;
             *reinterpret_cast<float4*>(dst)     = make_float4(a0[0], a0[1], a0[2], a0[3]);
             *reinterpret_cast<float4*>(dst + 4) = make_float4(a0[4], a0[5], a0[6], a0[7]);
         }
         if (has_h1) {
             const size_t slot = (static_cast<size_t>(m) * n_heads + qh1) * static_cast<size_t>(num_splits) + split_id;
-            if (lane == 0) { split_m[slot] = m1; split_l[slot] = l1; }
+            const float m_store = (FAST_EXP2 && l1 > 0.0f) ? (m1 * kLn2) : m1;
+            if (lane == 0) { split_m[slot] = m_store; split_l[slot] = l1; }
             float* dst = split_o + slot * D + d0;
             *reinterpret_cast<float4*>(dst)     = make_float4(a1[0], a1[1], a1[2], a1[3]);
             *reinterpret_cast<float4*>(dst + 4) = make_float4(a1[4], a1[5], a1[6], a1[7]);
@@ -13143,13 +13160,312 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel(
     }
 }
 
-// Native single-cycle 2^x (v_exp_f32) without exp2f's range/subnormal guard sequence.
-__device__ __forceinline__ float dsa_mqa_exp2f(float x) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
-    return __builtin_amdgcn_exp2f(x);
-#else
-    return exp2f(x);
-#endif
+// Wave-75 Track 1 (F4A): Multi-CTA head-parallel EDEN K4V2 Sparse MQA kernel (D=256).
+// Splits Q heads across blockIdx.y with zero extra launch/barrier/scratch:
+//   HEADS_PER_CTA = 8 (q_groups=2 for n_heads=16): 1 head/warp, 0 merge syncs
+//   HEADS_PER_CTA = 4 (q_groups=4 for n_heads=16): 2 warps/head, 1 final LSE merge
+//   HEADS_PER_CTA = 2 (q_groups=8 for n_heads=16): 4 warps/head, 1 final LSE merge (32 CTAs @ M=4!)
+//   HEADS_PER_CTA = 1 (q_groups=16 for n_heads=16): 8 warps/head, 0 s_k/s_v LDS & 0 loop barriers (64 CTAs @ M=4!)
+// FAST_EXP2=true pre-scales Q by log2(e) and uses single-cycle v_exp_f32 (multiplying split_m by ln(2)
+// when SPLIT_KV=true so dsa_mqa_split_reduce_d256_kernel stays unchanged).
+template <bool SPLIT_KV, int HEADS_PER_CTA, bool FAST_EXP2>
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_k4v2_eden_d256_kvreuse_par_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    float* __restrict__ split_m,
+    float* __restrict__ split_l,
+    float* __restrict__ split_o,
+    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
+    uint32_t layer_idx,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
+{
+    static_assert(HEADS_PER_CTA == 1 || HEADS_PER_CTA == 2 || HEADS_PER_CTA == 4 || HEADS_PER_CTA == 8,
+                  "HEADS_PER_CTA must divide 8");
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 256;
+    constexpr size_t ROW_BYTES = 256;
+    constexpr int WARPS_PER_HEAD = 8 / HEADS_PER_CTA;
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2   = 0.6931471805599453f;
+
+    const int m = static_cast<int>(blockIdx.x);
+    const int q_grp = static_cast<int>(blockIdx.y);
+    const int split_id = static_cast<int>(blockIdx.z);
+    if (m >= M) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane << 3;
+    const int head_in_cta = (WARPS_PER_HEAD == 1) ? warp : (warp / WARPS_PER_HEAD);
+    const int sub_w       = (WARPS_PER_HEAD == 1) ? 0    : (warp % WARPS_PER_HEAD);
+    const int qh = q_grp * HEADS_PER_CTA + head_in_cta;
+    const bool has_h = (qh < n_heads);
+
+    const uint8_t k_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
+    const uint8_t v_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleValue, lane);
+    const float eff_scale = FAST_EXP2 ? (scale * kLog2E) : scale;
+
+    float q0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (has_h) {
+        const float s0 = (d_head_alpha != nullptr) ? (eff_scale * d_head_alpha[qh]) : eff_scale;
+        const size_t qb0 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * D + static_cast<size_t>(d0);
+        const float4 qa = *reinterpret_cast<const float4*>(q_in + qb0);
+        const float4 qb = *reinterpret_cast<const float4*>(q_in + qb0 + 4);
+        q0[0] = qa.x * s0; q0[1] = qa.y * s0; q0[2] = qa.z * s0; q0[3] = qa.w * s0;
+        q0[4] = qb.x * s0; q0[5] = qb.y * s0; q0[6] = qb.z * s0; q0[7] = qb.w * s0;
+        eden_apply_signs_8(q0, k_sign_byte);
+        wht256_warp_inplace(q0, lane);
+    }
+
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+    const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
+    const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+
+    const int k_begin = SPLIT_KV ? static_cast<int>((static_cast<int64_t>(n_sel) * split_id) / num_splits) : 0;
+    const int k_end   = SPLIT_KV ? static_cast<int>((static_cast<int64_t>(n_sel) * (split_id + 1)) / num_splits) : n_sel;
+
+    float m0 = -FLT_MAX, l0 = 0.0f;
+    float a0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    if constexpr (HEADS_PER_CTA == 1) {
+        // 0 s_k/s_v LDS, 0 __syncthreads() in the K-loop: 1 KV row decoded directly per warp!
+        __shared__ float s_merge_o[8][256];
+        __shared__ float s_merge_m[8];
+        __shared__ float s_merge_l[8];
+
+        if (has_h) {
+            for (int kb = k_begin + warp; kb < k_end; kb += 8) {
+                const int p = use_sparse ? idx_row[kb] : kb;
+                const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+                if (p < 0 || p >= seq_len || phys_p < 0 || (kv_row_cap > 0 && phys_p >= kv_row_cap)) continue;
+
+                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * ROW_BYTES;
+                uint32_t k_raw;
+                uint16_t v_raw, ks_bits, vs_bits;
+                dev_memcpy(&k_raw, row + (lane << 2), sizeof(uint32_t));
+                dev_memcpy(&v_raw, row + 128 + (lane << 1), sizeof(uint16_t));
+                dev_memcpy(&ks_bits, row + 192, sizeof(uint16_t));
+                dev_memcpy(&vs_bits, row + 208, sizeof(uint16_t));
+                float ks = nc_fp16_bits_to_f32(ks_bits);
+                float vs = nc_fp16_bits_to_f32(vs_bits);
+                if (!isfinite(ks)) ks = 0.0f;
+                if (!isfinite(vs)) vs = 0.0f;
+
+                float p0 = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    p0 = fmaf(q0[i], c_eden_lloyd_max_4b[(k_raw >> (i * 4)) & 0xFu] * ks, p0);
+                }
+                p0 = warp_allreduce_sum(p0);
+                const float mn = fmaxf(m0, p0);
+                const float al = (l0 > 0.0f) ? (FAST_EXP2 ? dsa_mqa_exp2f(m0 - mn) : __expf(m0 - mn)) : 0.0f;
+                const float pw = FAST_EXP2 ? dsa_mqa_exp2f(p0 - mn) : __expf(p0 - mn);
+                l0 = l0 * al + pw;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float vi = c_eden_lloyd_max_2b[(v_raw >> (i * 2)) & 3u] * vs;
+                    a0[i] = fmaf(pw, vi, a0[i] * al);
+                }
+                m0 = mn;
+            }
+        }
+        if (lane == 0) {
+            s_merge_m[warp] = m0;
+            s_merge_l[warp] = l0;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            s_merge_o[warp][d0 + j] = a0[j];
+        }
+        __syncthreads();
+
+        if (warp == 0 && has_h) {
+            float m_tot = -FLT_MAX;
+#pragma unroll
+            for (int sw = 0; sw < 8; ++sw) {
+                if (s_merge_l[sw] > 0.0f) m_tot = fmaxf(m_tot, s_merge_m[sw]);
+            }
+            float l_tot = 0.0f;
+            float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int sw = 0; sw < 8; ++sw) {
+                const float lw = s_merge_l[sw];
+                if (lw > 0.0f) {
+                    const float sc = FAST_EXP2
+                        ? dsa_mqa_exp2f(s_merge_m[sw] - m_tot)
+                        : __expf(s_merge_m[sw] - m_tot);
+                    l_tot += lw * sc;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        o[j] = fmaf(sc, s_merge_o[sw][d0 + j], o[j]);
+                    }
+                }
+            }
+            wht256_warp_inplace(o, lane);
+            eden_apply_signs_8(o, v_sign_byte);
+            if constexpr (!SPLIT_KV) {
+                const float inv = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+                float* dst = out_f32 + (static_cast<size_t>(m) * n_heads + qh) * D + d0;
+                *reinterpret_cast<float4*>(dst)     = make_float4(o[0] * inv, o[1] * inv, o[2] * inv, o[3] * inv);
+                *reinterpret_cast<float4*>(dst + 4) = make_float4(o[4] * inv, o[5] * inv, o[6] * inv, o[7] * inv);
+            } else {
+                const size_t slot = (static_cast<size_t>(m) * n_heads + qh) * static_cast<size_t>(num_splits) + split_id;
+                const float m_store = (FAST_EXP2 && l_tot > 0.0f) ? (m_tot * kLn2) : m_tot;
+                if (lane == 0) { split_m[slot] = m_store; split_l[slot] = l_tot; }
+                float* dst = split_o + slot * D + d0;
+                *reinterpret_cast<float4*>(dst)     = make_float4(o[0], o[1], o[2], o[3]);
+                *reinterpret_cast<float4*>(dst + 4) = make_float4(o[4], o[5], o[6], o[7]);
+            }
+        }
+    } else {
+        __shared__ union {
+            float s_k[8][8][32];
+            float s_merge_o[8][256];
+        } u_lds;
+        __shared__ float s_v[8][8][32];
+        __shared__ int s_valid[8];
+        __shared__ float s_merge_m[WARPS_PER_HEAD > 1 ? 8 : 1];
+        __shared__ float s_merge_l[WARPS_PER_HEAD > 1 ? 8 : 1];
+
+        for (int kb = k_begin; kb < k_end; kb += 8) {
+            const int n_tile = min(8, k_end - kb);
+            if (warp < n_tile) {
+                const int p = use_sparse ? idx_row[kb + warp] : (kb + warp);
+                const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+                const bool ok = (p >= 0 && p < seq_len && phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap));
+                if (lane == 0) s_valid[warp] = ok ? 1 : 0;
+                if (ok) {
+                    const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * ROW_BYTES;
+                    uint32_t k_raw;
+                    uint16_t v_raw, ks_bits, vs_bits;
+                    dev_memcpy(&k_raw, row + (lane << 2), sizeof(uint32_t));
+                    dev_memcpy(&v_raw, row + 128 + (lane << 1), sizeof(uint16_t));
+                    dev_memcpy(&ks_bits, row + 192, sizeof(uint16_t));
+                    dev_memcpy(&vs_bits, row + 208, sizeof(uint16_t));
+                    float ks = nc_fp16_bits_to_f32(ks_bits);
+                    float vs = nc_fp16_bits_to_f32(vs_bits);
+                    if (!isfinite(ks)) ks = 0.0f;
+                    if (!isfinite(vs)) vs = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        u_lds.s_k[warp][i][lane] = c_eden_lloyd_max_4b[(k_raw >> (i * 4)) & 0xFu] * ks;
+                        s_v[warp][i][lane] = c_eden_lloyd_max_2b[(v_raw >> (i * 2)) & 3u] * vs;
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (has_h) {
+                for (int t = sub_w; t < n_tile; t += WARPS_PER_HEAD) {
+                    if (!s_valid[t]) continue;
+                    const float k0 = u_lds.s_k[t][0][lane], k1 = u_lds.s_k[t][1][lane], k2 = u_lds.s_k[t][2][lane], k3 = u_lds.s_k[t][3][lane];
+                    const float k4 = u_lds.s_k[t][4][lane], k5 = u_lds.s_k[t][5][lane], k6 = u_lds.s_k[t][6][lane], k7 = u_lds.s_k[t][7][lane];
+                    const float v0 = s_v[t][0][lane], v1 = s_v[t][1][lane], v2 = s_v[t][2][lane], v3 = s_v[t][3][lane];
+                    const float v4 = s_v[t][4][lane], v5 = s_v[t][5][lane], v6 = s_v[t][6][lane], v7 = s_v[t][7][lane];
+                    float p0 = fmaf(q0[0], k0, fmaf(q0[1], k1, fmaf(q0[2], k2, fmaf(q0[3], k3,
+                               fmaf(q0[4], k4, fmaf(q0[5], k5, fmaf(q0[6], k6, q0[7] * k7)))))));
+                    p0 = warp_allreduce_sum(p0);
+                    const float mn = fmaxf(m0, p0);
+                    const float al = (l0 > 0.0f) ? (FAST_EXP2 ? dsa_mqa_exp2f(m0 - mn) : __expf(m0 - mn)) : 0.0f;
+                    const float pw = FAST_EXP2 ? dsa_mqa_exp2f(p0 - mn) : __expf(p0 - mn);
+                    l0 = l0 * al + pw;
+                    a0[0] = fmaf(pw, v0, a0[0] * al); a0[1] = fmaf(pw, v1, a0[1] * al);
+                    a0[2] = fmaf(pw, v2, a0[2] * al); a0[3] = fmaf(pw, v3, a0[3] * al);
+                    a0[4] = fmaf(pw, v4, a0[4] * al); a0[5] = fmaf(pw, v5, a0[5] * al);
+                    a0[6] = fmaf(pw, v6, a0[6] * al); a0[7] = fmaf(pw, v7, a0[7] * al);
+                    m0 = mn;
+                }
+            }
+            __syncthreads();
+        }
+
+        if constexpr (WARPS_PER_HEAD == 1) {
+            if (has_h) {
+                wht256_warp_inplace(a0, lane);
+                eden_apply_signs_8(a0, v_sign_byte);
+                if constexpr (!SPLIT_KV) {
+                    const float inv = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+                    float* dst = out_f32 + (static_cast<size_t>(m) * n_heads + qh) * D + d0;
+                    *reinterpret_cast<float4*>(dst)     = make_float4(a0[0] * inv, a0[1] * inv, a0[2] * inv, a0[3] * inv);
+                    *reinterpret_cast<float4*>(dst + 4) = make_float4(a0[4] * inv, a0[5] * inv, a0[6] * inv, a0[7] * inv);
+                } else {
+                    const size_t slot = (static_cast<size_t>(m) * n_heads + qh) * static_cast<size_t>(num_splits) + split_id;
+                    const float m_store = (FAST_EXP2 && l0 > 0.0f) ? (m0 * kLn2) : m0;
+                    if (lane == 0) { split_m[slot] = m_store; split_l[slot] = l0; }
+                    float* dst = split_o + slot * D + d0;
+                    *reinterpret_cast<float4*>(dst)     = make_float4(a0[0], a0[1], a0[2], a0[3]);
+                    *reinterpret_cast<float4*>(dst + 4) = make_float4(a0[4], a0[5], a0[6], a0[7]);
+                }
+            }
+        } else {
+            // u_lds.s_k is dead after the trailing __syncthreads() of the K loop above.
+            if (lane == 0) {
+                s_merge_m[warp] = m0;
+                s_merge_l[warp] = l0;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                u_lds.s_merge_o[warp][d0 + j] = a0[j];
+            }
+            __syncthreads();
+            if (sub_w == 0 && has_h) {
+                const int w_base = head_in_cta * WARPS_PER_HEAD;
+                float m_tot = -FLT_MAX;
+#pragma unroll
+                for (int sw = 0; sw < WARPS_PER_HEAD; ++sw) {
+                    if (s_merge_l[w_base + sw] > 0.0f) m_tot = fmaxf(m_tot, s_merge_m[w_base + sw]);
+                }
+                float l_tot = 0.0f;
+                float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int sw = 0; sw < WARPS_PER_HEAD; ++sw) {
+                    const float lw = s_merge_l[w_base + sw];
+                    if (lw > 0.0f) {
+                        const float sc = FAST_EXP2
+                            ? dsa_mqa_exp2f(s_merge_m[w_base + sw] - m_tot)
+                            : __expf(s_merge_m[w_base + sw] - m_tot);
+                        l_tot += lw * sc;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            o[j] = fmaf(sc, u_lds.s_merge_o[w_base + sw][d0 + j], o[j]);
+                        }
+                    }
+                }
+                wht256_warp_inplace(o, lane);
+                eden_apply_signs_8(o, v_sign_byte);
+                if constexpr (!SPLIT_KV) {
+                    const float inv = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+                    float* dst = out_f32 + (static_cast<size_t>(m) * n_heads + qh) * D + d0;
+                    *reinterpret_cast<float4*>(dst)     = make_float4(o[0] * inv, o[1] * inv, o[2] * inv, o[3] * inv);
+                    *reinterpret_cast<float4*>(dst + 4) = make_float4(o[4] * inv, o[5] * inv, o[6] * inv, o[7] * inv);
+                } else {
+                    const size_t slot = (static_cast<size_t>(m) * n_heads + qh) * static_cast<size_t>(num_splits) + split_id;
+                    const float m_store = (FAST_EXP2 && l_tot > 0.0f) ? (m_tot * kLn2) : m_tot;
+                    if (lane == 0) { split_m[slot] = m_store; split_l[slot] = l_tot; }
+                    float* dst = split_o + slot * D + d0;
+                    *reinterpret_cast<float4*>(dst)     = make_float4(o[0], o[1], o[2], o[3]);
+                    *reinterpret_cast<float4*>(dst + 4) = make_float4(o[4], o[5], o[6], o[7]);
+                }
+            }
+        }
+    }
 }
 
 // FlashAttention-2 16x16x16 WMMA / m16n8k16 MMA kernel for EDEN-Unbiased K4V2 (D=256).
@@ -21335,6 +21651,78 @@ void launch_dsa_kv_quant_store_k4v2(
     }
 }
 
+// Wave-75 Track 1 (F4A): Opt-in head-parallel + exp2f dispatch for EDEN K4V2 MQA (D=256).
+//   NEFON_DSA_MQA_FAST_PAR : 0 = legacy (default), 1 = v_exp_f32 + auto q_groups=8 (32 CTAs @ M=4)
+//   NEFON_DSA_MQA_QGROUPS  : 0 = auto (1 when FAST_PAR=0, 8 when FAST_PAR=1), else 1|2|4|8|16
+static bool dsa_mqa_fast_par_env() noexcept {
+    static const bool v = []() {
+        const char* s = hf::env::get("NEFON_DSA_MQA_FAST_PAR");
+        return (s && s[0]) && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    return v;
+}
+
+static int dsa_mqa_qgroups_env() noexcept {
+    static const int v = []() {
+        const char* s = hf::env::get("NEFON_DSA_MQA_QGROUPS");
+        if (!s || !s[0]) return 0;
+        const int x = std::atoi(s);
+        if (x == 1 || x == 2 || x == 4 || x == 8 || x == 16) return x;
+        return 0;
+    }();
+    return v;
+}
+
+template <bool SPLIT_KV>
+static bool try_launch_dsa_mqa_k4v2_eden_par(
+    const float* q_in, const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx, const int32_t* d_topk_counts,
+    float* out_f32, float* split_m, float* split_l, float* split_o,
+    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
+    uint32_t layer_idx, const int32_t* d_past_len, const int32_t* d_early_stop,
+    const float* d_head_alpha, const int32_t* d_row_lens, const int32_t* d_prefix_lens,
+    const int32_t* d_slot_phys_base, int kv_row_cap, cudaStream_t stream)
+{
+    if (n_heads != 16 || M > 8) return false;
+    const bool fast_par = dsa_mqa_fast_par_env();
+    const int raw_qg = dsa_mqa_qgroups_env();
+    const int eff_qg = (raw_qg > 0) ? raw_qg : (fast_par ? 8 : 1);
+    if (eff_qg == 1 && !fast_par) return false;
+
+    auto launch_h = [&]<int HPC, bool FE>() {
+        const int qg = n_heads / HPC;
+        dsa_sparse_mqa_k4v2_eden_d256_kvreuse_par_kernel<SPLIT_KV, HPC, FE><<<dim3(M, qg, num_splits), 256, 0, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            split_m, split_l, split_o,
+            past_len, M, n_heads, topk_cap, scale, num_splits, layer_idx,
+            d_past_len, d_early_stop, d_head_alpha, d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+    };
+    if (eff_qg == 1) {
+        dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<SPLIT_KV, true><<<dim3(M, 1, num_splits), 256, 0, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            split_m, split_l, split_o,
+            past_len, M, n_heads, topk_cap, scale, num_splits, layer_idx,
+            d_past_len, d_early_stop, d_head_alpha, d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+        return true;
+    }
+    if (fast_par) {
+        switch (eff_qg) {
+            case 2:  launch_h.template operator()<8, true>(); return true;
+            case 4:  launch_h.template operator()<4, true>(); return true;
+            case 8:  launch_h.template operator()<2, true>(); return true;
+            case 16: launch_h.template operator()<1, true>(); return true;
+            default: return false;
+        }
+    }
+    switch (eff_qg) {
+        case 2:  launch_h.template operator()<8, false>(); return true;
+        case 4:  launch_h.template operator()<4, false>(); return true;
+        case 8:  launch_h.template operator()<2, false>(); return true;
+        case 16: launch_h.template operator()<1, false>(); return true;
+        default: return false;
+    }
+}
+
 void launch_dsa_sparse_mqa_k4v2(
     const float* q_in,
     const uint8_t* kv_cache_bytes,
@@ -21409,10 +21797,16 @@ void launch_dsa_sparse_mqa_k4v2(
                     return;
                 }
 #endif
-                dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
-                    q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                    fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                    past_len, M, n_heads, topk_cap, scale, want_s, layer_idx, nullptr, d_early_stop, d_head_alpha);
+                if (!try_launch_dsa_mqa_k4v2_eden_par<true>(
+                        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                        fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                        past_len, M, n_heads, topk_cap, scale, want_s, layer_idx,
+                        nullptr, d_early_stop, d_head_alpha, nullptr, nullptr, nullptr, 0, stream)) {
+                    dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
+                        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                        fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                        past_len, M, n_heads, topk_cap, scale, want_s, layer_idx, nullptr, d_early_stop, d_head_alpha);
+                }
                 dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                     fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                     M, n_heads, want_s, d_early_stop);
@@ -21471,10 +21865,16 @@ void launch_dsa_sparse_mqa_k4v2(
                 } else
 #endif
                 {
-                    dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
-                        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                        nullptr, nullptr, nullptr,
-                        past_len, M, n_heads, topk_cap, scale, 1, layer_idx, nullptr, d_early_stop, d_head_alpha);
+                    if (!try_launch_dsa_mqa_k4v2_eden_par<false>(
+                            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                            nullptr, nullptr, nullptr,
+                            past_len, M, n_heads, topk_cap, scale, 1, layer_idx,
+                            nullptr, d_early_stop, d_head_alpha, nullptr, nullptr, nullptr, 0, stream)) {
+                        dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
+                            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                            nullptr, nullptr, nullptr,
+                            past_len, M, n_heads, topk_cap, scale, 1, layer_idx, nullptr, d_early_stop, d_head_alpha);
+                    }
                 }
             }
             return;
@@ -25450,11 +25850,17 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                     return;
                 }
 #endif
-                dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
-                    q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                    fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
-                    0, M, n_heads, topk_cap, scale, want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha,
-                    d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                if (!try_launch_dsa_mqa_k4v2_eden_par<true>(
+                        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                        fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                        0, M, n_heads, topk_cap, scale, want_s, layer_idx,
+                        d_past_len, d_early_stop, d_head_alpha, d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap, stream)) {
+                    dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
+                        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                        fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                        0, M, n_heads, topk_cap, scale, want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                        d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                }
                 dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
                     fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
                     M, n_heads, want_s, d_early_stop);
@@ -25520,11 +25926,17 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                 } else
 #endif
                 {
-                    dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
-                        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
-                        nullptr, nullptr, nullptr,
-                        0, M, n_heads, topk_cap, scale, 1, layer_idx, d_past_len, d_early_stop, d_head_alpha,
-                        d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                    if (!try_launch_dsa_mqa_k4v2_eden_par<false>(
+                            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                            nullptr, nullptr, nullptr,
+                            0, M, n_heads, topk_cap, scale, 1, layer_idx,
+                            d_past_len, d_early_stop, d_head_alpha, d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap, stream)) {
+                        dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<false><<<dim3(M, q_groups, 1), 256, 0, stream>>>(
+                            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                            nullptr, nullptr, nullptr,
+                            0, M, n_heads, topk_cap, scale, 1, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                    }
                 }
             }
             return;
@@ -28148,6 +28560,14 @@ struct W363Fp8Args {
     int count;
     float clamp_scale;
 };
+static_assert(kW363Fp8MultiMax == hf::any_order::kW363Fp8MultiMax, "graph_any_order.hpp W363Fp8MultiMax mismatch");
+static_assert(sizeof(W363Fp8Proj) == hf::any_order::kW363Fp8ProjBytes, "graph_any_order.hpp W363Fp8Proj size mismatch");
+static_assert(offsetof(W363Fp8Proj, W) == 0 && offsetof(W363Fp8Proj, ue8m0) == 8 && offsetof(W363Fp8Proj, x) == 16 &&
+              offsetof(W363Fp8Proj, y) == hf::any_order::kW363Fp8ProjYOff,
+              "graph_any_order.hpp W363Fp8Proj pointer layout mismatch");
+static_assert(offsetof(W363Fp8Args, p) == 0 && offsetof(W363Fp8Args, count) == hf::any_order::kW363Fp8CountOff &&
+              sizeof(W363Fp8Args) == hf::any_order::kW363Fp8ArgsBytes,
+              "graph_any_order.hpp W363Fp8Args layout mismatch");
 
 template <bool NT>
 __device__ __forceinline__ uint4 w363_ld_global_u4(const void* ptr) {

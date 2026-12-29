@@ -1172,41 +1172,42 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
             plan->uniq_cnt[32 + lane] = my_c1;
         }
 
-        // Partition into two buckets: cnt==1 -> uniq1[], cnt>=2 -> uniq_m_idx[]
+        // Partition into two buckets (cnt==1 -> uniq1[], cnt>=2 -> uniq_m_idx[] desc)
+        // AND emit uniq_sorted_idx[] in deterministic cnt-descending order (heavy experts first).
         const uint32_t lower = (1u << lane) - 1u;
-        int n1 = 0, nm = 0;
-        {
-            const bool valid = (lane < num_u);
-            const uint32_t m1 = nc_warp_ballot32(valid && my_c0 == 1);
-            const uint32_t mm = nc_warp_ballot32(valid && my_c0 >= 2);
-            if (valid && my_c0 == 1) {
-                const int o1 = n1 + __popc(m1 & lower);
-                plan->uniq1_e[o1]    = my_e0;
-                plan->uniq1_pair[o1] = my_p0;
-            }
-            if (valid && my_c0 >= 2) {
-                const int om = nm + __popc(mm & lower);
-                if (om < (EXL3_GRP_MAX_PAIRS / 2)) plan->uniq_m_idx[om] = lane;
-            }
-            n1 += __popc(m1);
-            nm += __popc(mm);
-        }
-        if (num_u > 32) {
-            const int u = 32 + lane;
+        const int c_hi = min(max_group_m, EXL3_GRP_MAX_M);
+        int n1 = 0, nm = 0, ns = 0;
+        auto emit_u1_2 = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
+            const int u = base_u + lane;
             const bool valid = (u < num_u);
-            const uint32_t m1 = nc_warp_ballot32(valid && my_c1 == 1);
-            const uint32_t mm = nc_warp_ballot32(valid && my_c1 >= 2);
-            if (valid && my_c1 == 1) {
+            const uint32_t m1 = nc_warp_ballot32(valid && my_c == 1);
+            if (valid && my_c == 1) {
                 const int o1 = n1 + __popc(m1 & lower);
-                plan->uniq1_e[o1]    = my_e1;
-                plan->uniq1_pair[o1] = my_p1;
-            }
-            if (valid && my_c1 >= 2) {
-                const int om = nm + __popc(mm & lower);
-                if (om < (EXL3_GRP_MAX_PAIRS / 2)) plan->uniq_m_idx[om] = u;
+                plan->uniq1_e[o1]    = my_e;
+                plan->uniq1_pair[o1] = my_p;
             }
             n1 += __popc(m1);
-            nm += __popc(mm);
+        };
+        emit_u1_2(0, my_e0, my_c0, my_p0);
+        if (num_u > 32) emit_u1_2(32, my_e1, my_c1, my_p1);
+        for (int c = c_hi; c >= 1; --c) {
+            auto emit_c = [&](int base_u, int32_t my_c) {
+                const int u = base_u + lane;
+                const bool valid = (u < num_u);
+                const uint32_t mc = nc_warp_ballot32(valid && my_c == c);
+                if (valid && my_c == c) {
+                    const int rank = __popc(mc & lower);
+                    plan->uniq_sorted_idx[ns + rank] = u;
+                    if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
+                        plan->uniq_m_idx[nm + rank] = u;
+                    }
+                }
+                const int pop = __popc(mc);
+                ns += pop;
+                if (c >= 2) nm += pop;
+            };
+            emit_c(0, my_c0);
+            if (num_u > 32) emit_c(32, my_c1);
         }
         if (lane == 0) {
             plan->num_uniq   = num_u;
@@ -1300,28 +1301,44 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
         }
 
         const uint32_t lower = (1u << lane) - 1u;
-        int n1 = 0, nm = 0;
-        auto emit_bank = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
+        const int c_hi = min(max_group_m, EXL3_GRP_MAX_M);
+        int n1 = 0, nm = 0, ns = 0;
+        auto emit_u1_4 = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
             const int u = base_u + lane;
             const bool valid = (u < num_u);
             const uint32_t m1 = nc_warp_ballot32(valid && my_c == 1);
-            const uint32_t mm = nc_warp_ballot32(valid && my_c >= 2);
             if (valid && my_c == 1) {
                 const int o1 = n1 + __popc(m1 & lower);
                 plan->uniq1_e[o1]    = my_e;
                 plan->uniq1_pair[o1] = my_p;
             }
-            if (valid && my_c >= 2) {
-                const int om = nm + __popc(mm & lower);
-                if (om < (EXL3_GRP_MAX_PAIRS / 2)) plan->uniq_m_idx[om] = u;
-            }
             n1 += __popc(m1);
-            nm += __popc(mm);
         };
-        emit_bank(0, my_e0, my_c0, my_p0);
-        if (num_u > 32) emit_bank(32, my_e1, my_c1, my_p1);
-        if (num_u > 64) emit_bank(64, my_e2, my_c2, my_p2);
-        if (num_u > 96) emit_bank(96, my_e3, my_c3, my_p3);
+        emit_u1_4(0, my_e0, my_c0, my_p0);
+        if (num_u > 32) emit_u1_4(32, my_e1, my_c1, my_p1);
+        if (num_u > 64) emit_u1_4(64, my_e2, my_c2, my_p2);
+        if (num_u > 96) emit_u1_4(96, my_e3, my_c3, my_p3);
+        for (int c = c_hi; c >= 1; --c) {
+            auto emit_c = [&](int base_u, int32_t my_c) {
+                const int u = base_u + lane;
+                const bool valid = (u < num_u);
+                const uint32_t mc = nc_warp_ballot32(valid && my_c == c);
+                if (valid && my_c == c) {
+                    const int rank = __popc(mc & lower);
+                    plan->uniq_sorted_idx[ns + rank] = u;
+                    if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
+                        plan->uniq_m_idx[nm + rank] = u;
+                    }
+                }
+                const int pop = __popc(mc);
+                ns += pop;
+                if (c >= 2) nm += pop;
+            };
+            emit_c(0, my_c0);
+            if (num_u > 32) emit_c(32, my_c1);
+            if (num_u > 64) emit_c(64, my_c2);
+            if (num_u > 96) emit_c(96, my_c3);
+        }
         if (lane == 0) {
             plan->num_uniq   = num_u;
             plan->num_uniq1  = n1;
@@ -1401,33 +1418,54 @@ __device__ __forceinline__ void nc_exl3_moe_group_experts_body(
     flush_bank(256, my_e8, my_c8);
 
     const uint32_t lower = (1u << lane) - 1u;
-    int n1 = 0, nm = 0;
-    auto emit_bank = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
+    const int c_hi = min(max_group_m, EXL3_GRP_MAX_M);
+    int n1 = 0, nm = 0, ns = 0;
+    auto emit_u1_9 = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
         const int u = base_u + lane;
         const bool valid = (u < num_u);
         const uint32_t m1 = nc_warp_ballot32(valid && my_c == 1);
-        const uint32_t mm = nc_warp_ballot32(valid && my_c >= 2);
         if (valid && my_c == 1) {
             const int o1 = n1 + __popc(m1 & lower);
             plan->uniq1_e[o1]    = my_e;
             plan->uniq1_pair[o1] = my_p;
         }
-        if (valid && my_c >= 2) {
-            const int om = nm + __popc(mm & lower);
-            if (om < (EXL3_GRP_MAX_PAIRS / 2)) plan->uniq_m_idx[om] = u;
-        }
         n1 += __popc(m1);
-        nm += __popc(mm);
     };
-    emit_bank(0,   my_e0, my_c0, my_p0);
-    if (num_u > 32)  emit_bank(32,  my_e1, my_c1, my_p1);
-    if (num_u > 64)  emit_bank(64,  my_e2, my_c2, my_p2);
-    if (num_u > 96)  emit_bank(96,  my_e3, my_c3, my_p3);
-    if (num_u > 128) emit_bank(128, my_e4, my_c4, my_p4);
-    if (num_u > 160) emit_bank(160, my_e5, my_c5, my_p5);
-    if (num_u > 192) emit_bank(192, my_e6, my_c6, my_p6);
-    if (num_u > 224) emit_bank(224, my_e7, my_c7, my_p7);
-    if (num_u > 256) emit_bank(256, my_e8, my_c8, my_p8);
+    emit_u1_9(0,   my_e0, my_c0, my_p0);
+    if (num_u > 32)  emit_u1_9(32,  my_e1, my_c1, my_p1);
+    if (num_u > 64)  emit_u1_9(64,  my_e2, my_c2, my_p2);
+    if (num_u > 96)  emit_u1_9(96,  my_e3, my_c3, my_p3);
+    if (num_u > 128) emit_u1_9(128, my_e4, my_c4, my_p4);
+    if (num_u > 160) emit_u1_9(160, my_e5, my_c5, my_p5);
+    if (num_u > 192) emit_u1_9(192, my_e6, my_c6, my_p6);
+    if (num_u > 224) emit_u1_9(224, my_e7, my_c7, my_p7);
+    if (num_u > 256) emit_u1_9(256, my_e8, my_c8, my_p8);
+    for (int c = c_hi; c >= 1; --c) {
+        auto emit_c = [&](int base_u, int32_t my_c) {
+            const int u = base_u + lane;
+            const bool valid = (u < num_u);
+            const uint32_t mc = nc_warp_ballot32(valid && my_c == c);
+            if (valid && my_c == c) {
+                const int rank = __popc(mc & lower);
+                plan->uniq_sorted_idx[ns + rank] = u;
+                if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
+                    plan->uniq_m_idx[nm + rank] = u;
+                }
+            }
+            const int pop = __popc(mc);
+            ns += pop;
+            if (c >= 2) nm += pop;
+        };
+        emit_c(0,   my_c0);
+        if (num_u > 32)  emit_c(32,  my_c1);
+        if (num_u > 64)  emit_c(64,  my_c2);
+        if (num_u > 96)  emit_c(96,  my_c3);
+        if (num_u > 128) emit_c(128, my_c4);
+        if (num_u > 160) emit_c(160, my_c5);
+        if (num_u > 192) emit_c(192, my_c6);
+        if (num_u > 224) emit_c(224, my_c7);
+        if (num_u > 256) emit_c(256, my_c8);
+    }
     if (lane == 0) {
         plan->num_uniq   = num_u;
         plan->num_uniq1  = n1;
@@ -10863,8 +10901,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         }
         HF_CUDA_CHECK(cudaPeekAtLastError());
 
+        static const bool env_sort_cnt_desc = nc_exl3_env_moe_sort_cnt_desc();
         const Exl3GroupPlanView plan_view{
-            &d_plan->num_uniq, d_plan->uniq_e, d_plan->uniq_cnt, &d_plan->uniq_pairs[0][0], nullptr, nullptr};
+            &d_plan->num_uniq, d_plan->uniq_e, d_plan->uniq_cnt, &d_plan->uniq_pairs[0][0], nullptr,
+            env_sort_cnt_desc ? d_plan->uniq_sorted_idx : nullptr};
         const Exl3GroupPlanView plan_view_m{
             &d_plan->num_uniq_m, d_plan->uniq_e, d_plan->uniq_cnt, &d_plan->uniq_pairs[0][0], nullptr, d_plan->uniq_m_idx};
         const int max_nm_grid = std::max(1, total_pairs / 2);

@@ -173,10 +173,11 @@ struct Exl3GroupPlanDev {
     int32_t uniq_e[EXL3_GRP_MAX_PAIRS];
     int32_t uniq_cnt[EXL3_GRP_MAX_PAIRS];
     int32_t uniq_pairs[EXL3_GRP_MAX_PAIRS][EXL3_GRP_MAX_M];
-    // Two-bucket split arrays (fits inside 16384 B: 10896 + 1088 + 1088 + 544 = 13616 B)
+    // Two-bucket split arrays (fits inside 16384 B: 10896 + 1088 + 1088 + 544 + 1088 = 14704 B)
     int32_t uniq1_e[EXL3_GRP_MAX_PAIRS];
     int32_t uniq1_pair[EXL3_GRP_MAX_PAIRS];
     int32_t uniq_m_idx[EXL3_GRP_MAX_PAIRS / 2];
+    int32_t uniq_sorted_idx[EXL3_GRP_MAX_PAIRS];
 };
 static_assert(sizeof(Exl3GroupPlanDev) <= EXL3_GRP_PLAN_BYTES,
               "Exl3GroupPlanDev must fit inside EXL3_GRP_PLAN_BYTES");
@@ -2625,6 +2626,33 @@ inline bool nc_exl3_env_moe_2n_tuned() {
     return v;
 }
 
+// Wave-75 Track 1 env switches (bisected on gfx1100 silicon: SORT_CNT_DESC=1 winner;
+// W2_2N_ALL_LDS & W1_2N_V2 defaulted 0 after silicon A/B showed +0.13/+0.14 ms):
+inline bool nc_exl3_env_bool_default1(const char* name) {
+    const char* s = hf::env::get(name);
+    if (!s || !s[0]) return true;
+    return !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F' ||
+             std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0);
+}
+inline bool nc_exl3_env_bool_default0(const char* name) {
+    const char* s = hf::env::get(name);
+    if (!s || !s[0]) return false;
+    return !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F' ||
+             std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0);
+}
+inline bool nc_exl3_env_moe_w2_2n_all_lds() {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W2_2N_ALL_LDS");
+    return v;
+}
+inline bool nc_exl3_env_moe_sort_cnt_desc() {
+    static const bool v = nc_exl3_env_bool_default1("NEFON_EXL3_MOE_SORT_CNT_DESC");
+    return v;
+}
+inline bool nc_exl3_env_moe_w1_2n_v2() {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W1_2N_V2");
+    return v;
+}
+
 inline int nc_exl3_resolve_2n_target_ctas(int persist_target_ctas, int env_grid) noexcept {
     if (env_grid <= 0) return persist_target_ctas;
     if (env_grid == 1) return std::clamp(persist_target_ctas * 4, 192, 1536);
@@ -2728,6 +2756,12 @@ static __device__ __forceinline__ void nc_exl3_stage_a1_lds_tuned(
 {
     const int slice_u4 = slice_u32 >> 2;
     const int tid = threadIdx.x;
+    if (slice_u4 == 128 && cnt == 1) {
+        const uint4* g0 = reinterpret_cast<const uint4*>(
+            a1_u32 + static_cast<size_t>(pair_ids[0]) * static_cast<size_t>(row_u32) + k_start_u32);
+        reinterpret_cast<uint4*>(s_a1_u32)[tid] = __ldg(g0 + tid);
+        return;
+    }
     if (slice_u4 == 128 && cnt >= 2 && cnt <= 4) {
         uint4* dst = reinterpret_cast<uint4*>(s_a1_u32);
         const uint4* g0 = reinterpret_cast<const uint4*>(
@@ -2955,6 +2989,355 @@ static __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_tuned(
     }
 }
 
+// Raw buffer resource load helpers for gfx11/gfx12 (shared by decode 2n V2 loops & prefill WMMA):
+// keeps trellis base in an SGPR 4-dword buffer descriptor via readfirstlane,
+// uses 32-bit unsigned byte voffset + SGPR soffset (0 v_add_co / 0 64-bit VGPR address pairs),
+// preserves s_clause, and keeps NT cache policy (SLC|DLC = 6 matching global_load slc dlc).
+// 0x31004000u matches AMD CK CK_BUFFER_RESOURCE_3RD_DWORD for gfx11 & gfx12.
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__) || \
+     defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+#define NC_EXL3_HAS_RAW_BUF_LOAD 1
+#else
+#define NC_EXL3_HAS_RAW_BUF_LOAD 0
+#endif
+
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+using nc_exl3_buf_rsrc_t = __amdgpu_buffer_rsrc_t;
+
+static __device__ __forceinline__ nc_exl3_buf_rsrc_t nc_exl3_make_buf_rsrc(const uint32_t* p) {
+    const uint64_t a = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32));
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+    return __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+}
+
+template <bool NT>
+static __device__ __forceinline__ uint32_t nc_exl3_buf_load_u32_rsrc(
+    nc_exl3_buf_rsrc_t rsrc, uint32_t dword_off, uint32_t soff_bytes = 0u)
+{
+    return __builtin_amdgcn_raw_buffer_load_b32(rsrc, dword_off << 2, soff_bytes, NT ? 6 : 0);
+}
+
+template <int K_BITS, bool NT>
+static __device__ __forceinline__ uint32_t nc_exl3_ld_pair_2n_rsrc(
+    nc_exl3_buf_rsrc_t rsrc, uint32_t soff_bytes, uint32_t lane_dw)
+{
+    static_assert(K_BITS == 2 || K_BITS == 15, "nc_exl3_ld_pair_2n_rsrc supports 2b and 1.5b");
+    return nc_exl3_buf_load_u32_rsrc<NT>(rsrc, lane_dw, soff_bytes);
+}
+#endif
+
+// Wave-75 Track 1: raw_buffer_load_b32-backed 2n pair fetch & V2 tuned loops (W1 & W2).
+template <int K_BITS, bool NT>
+static __device__ __forceinline__ void nc_exl3_prefetch4_pair_2n_v2(
+    const uint32_t* __restrict__ wp0,
+    size_t kt_stride,
+    int n_kt,
+    int lane,
+    uint32_t& pre0, uint32_t& pre1, uint32_t& pre2, uint32_t& pre3)
+{
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+    const nc_exl3_buf_rsrc_t rsrc = nc_exl3_make_buf_rsrc(wp0);
+    const uint32_t lane_dw = (K_BITS == 2) ? static_cast<uint32_t>(lane)
+                                           : static_cast<uint32_t>(lane < 24 ? lane : 23);
+    const uint32_t stride_b = static_cast<uint32_t>(kt_stride << 2);
+    pre0 = (n_kt > 0) ? nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(rsrc, 0u, lane_dw) : 0u;
+    pre1 = (n_kt > 1) ? nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(rsrc, stride_b, lane_dw) : 0u;
+    pre2 = (n_kt > 2) ? nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(rsrc, stride_b * 2u, lane_dw) : 0u;
+    pre3 = (n_kt > 3) ? nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(rsrc, stride_b * 3u, lane_dw) : 0u;
+#else
+    nc_exl3_prefetch4_pair_2n<K_BITS, NT>(wp0, kt_stride, n_kt, lane, pre0, pre1, pre2, pre3);
+#endif
+}
+
+// SWZ_B64=true expects s_x laid out as adjacent uint2 pairs (w[l4], w[l4+4]) at kt*4 + l4
+// via swz(k) = ((k & 3) << 1) | (k >> 2), enabling single conflict-free ds_load_b64 per token.
+// PAIR_REFILL=true batches two refills back-to-back (s_clause 0x1) after consuming two slots.
+template <int K_BITS, int CNT, bool NT, bool FROM_LDS, bool BIAS_FREE, bool HAS_PRE = false,
+          int DEPTH = 4, bool SWZ_B64 = false, bool REUSE_B = false, bool PAIR_REFILL = false>
+static __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_v2(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ in_rot_u32,
+    const int32_t* pair_ids,
+    int cnt,
+    int K_DIM,
+    int n_tiles,
+    int nt0,
+    int k_start,
+    int k_end,
+    int lane,
+    float* acc0_0, float* acc1_0,
+    float* acc0_1, float* acc1_1,
+    int x_row_u32 = 0,
+    uint32_t pre0 = 0u, uint32_t pre1 = 0u, uint32_t pre2 = 0u, uint32_t pre3 = 0u)
+{
+    static_assert(K_BITS == 2 || K_BITS == 15, "v2 2n loop supports 2b and 1.5b");
+    static_assert(DEPTH == 2 || DEPTH == 4, "v2 2n loop supports DEPTH 2 or 4");
+    static_assert(!SWZ_B64 || FROM_LDS, "SWZ_B64 requires FROM_LDS");
+    static_assert(!PAIR_REFILL || DEPTH == 4, "PAIR_REFILL requires DEPTH == 4");
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
+    const int n_kt = k_end - k_start;
+    if (n_kt <= 0) return;
+
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
+    const uint32_t* wp = trellis_u32 +
+        (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) *
+        static_cast<size_t>(TILE_U32);
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+    const nc_exl3_buf_rsrc_t wp_rsrc = nc_exl3_make_buf_rsrc(wp);
+    const uint32_t lane_dw = (K_BITS == 2) ? static_cast<uint32_t>(lane)
+                                           : static_cast<uint32_t>(lane < 24 ? lane : 23);
+    const uint32_t kt_stride_bytes = static_cast<uint32_t>(kt_stride << 2);
+    uint32_t soff_bytes = 0u;
+#endif
+    auto ld_next = [&]() -> uint32_t {
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+        const uint32_t v = nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, soff_bytes, lane_dw);
+        soff_bytes += kt_stride_bytes;
+        return v;
+#else
+        const uint32_t v = nc_exl3_ld_pair_2n<K_BITS, NT>(wp, lane);
+        wp += kt_stride;
+        return v;
+#endif
+    };
+    auto adv_wp = [&](uint32_t steps) {
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+        soff_bytes += kt_stride_bytes * steps;
+#else
+        wp += static_cast<size_t>(steps) * kt_stride;
+#endif
+    };
+
+    const size_t row_u32 = FROM_LDS ? static_cast<size_t>(x_row_u32) : static_cast<size_t>(K_DIM >> 1);
+    const uint32_t* x_base = in_rot_u32 + (FROM_LDS ? 0 : (k_start << 3)) + (SWZ_B64 ? ((lane & 3) << 1) : (lane & 3));
+    int x_off = 0;
+
+    constexpr bool STREAM_X = (CNT > 4) || (!FROM_LDS && DEPTH == 2);
+    uint32_t p_off32[STREAM_X ? 1 : CNT];
+    if constexpr (!STREAM_X) {
+#pragma unroll
+        for (int m = 0; m < CNT; ++m) {
+            if constexpr (FROM_LDS) {
+                const int rm = (m < cnt) ? m : 0;
+                p_off32[m] = static_cast<uint32_t>(rm) * static_cast<uint32_t>(row_u32);
+            } else {
+                const int pm = (m < cnt) ? pair_ids[m] : pair_ids[0];
+                p_off32[m] = static_cast<uint32_t>(pm) * static_cast<uint32_t>(row_u32);
+            }
+        }
+    }
+
+    float r0_0[CNT], r1_0[CNT], r0_1[CNT], r1_1[CNT];
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        r0_0[m] = acc0_0[m]; r1_0[m] = acc1_0[m];
+        r0_1[m] = acc0_1[m]; r1_1[m] = acc1_1[m];
+    }
+
+    uint32_t meta_lo, meta_hi, sh;
+    if constexpr (K_BITS == 2) {
+        meta_lo = static_cast<uint32_t>(lane >> 1);
+        meta_hi = (meta_lo + 15u) & 15u;
+        sh      = (lane & 1) ? 0u : 16u;
+    } else {
+        const uint32_t p15 = nc_pack_bf15_meta(lane);
+        meta_lo = p15 & 31u;
+        meta_hi = (p15 >> 5) & 31u;
+        sh      = (p15 >> 10) & 31u;
+    }
+
+    auto load_b = [&](int m, int off, uint32_t& b0, uint32_t& b1) {
+        const uint32_t* xp;
+        if constexpr (STREAM_X) {
+            if constexpr (FROM_LDS) {
+                const int rm = (m < cnt) ? m : 0;
+                xp = x_base + static_cast<size_t>(rm) * row_u32 + off;
+            } else {
+                const int pm = (m < cnt) ? pair_ids[m] : pair_ids[0];
+                xp = x_base + static_cast<size_t>(pm) * row_u32 + off;
+            }
+        } else {
+            xp = x_base + p_off32[m] + off;
+        }
+        if constexpr (SWZ_B64) {
+            const uint2 pair = *reinterpret_cast<const uint2*>(xp);
+            b0 = pair.x;
+            b1 = pair.y;
+        } else {
+            b0 = FROM_LDS ? xp[0] : __ldg(xp);
+            b1 = FROM_LDS ? xp[4] : __ldg(xp + 4);
+        }
+    };
+
+    auto dot_1t = [&](float (&a0_arr)[CNT], float (&a1_arr)[CNT],
+                      uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int off) {
+#pragma unroll
+        for (int m = 0; m < CNT; ++m) {
+            uint32_t b0, b1;
+            load_b(m, off, b0, b1);
+            a0_arr[m] = nc_exl3_dot2_f16_acc(a0, b0, nc_exl3_dot2_f16_acc(a2, b1, a0_arr[m]));
+            a1_arr[m] = nc_exl3_dot2_f16_acc(a1, b0, nc_exl3_dot2_f16_acc(a3, b1, a1_arr[m]));
+        }
+    };
+
+    auto consume_body = [&](uint32_t u0_lo, uint32_t u0_hi, uint32_t u1_lo, uint32_t u1_hi) {
+        if constexpr (REUSE_B && CNT <= 2) {
+            uint32_t b0[CNT], b1[CNT];
+#pragma unroll
+            for (int m = 0; m < CNT; ++m) load_b(m, x_off, b0[m], b1[m]);
+            uint32_t a0, a1, a2, a3;
+            if constexpr (K_BITS == 2) nc_dq8_2bit_from_words<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+            else                       nc_dq8_15bit_from_2u32<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+#pragma unroll
+            for (int m = 0; m < CNT; ++m) {
+                r0_0[m] = nc_exl3_dot2_f16_acc(a0, b0[m], nc_exl3_dot2_f16_acc(a2, b1[m], r0_0[m]));
+                r1_0[m] = nc_exl3_dot2_f16_acc(a1, b0[m], nc_exl3_dot2_f16_acc(a3, b1[m], r1_0[m]));
+            }
+            if constexpr (K_BITS == 2) nc_dq8_2bit_from_words<BIAS_FREE>(u1_lo, u1_hi, sh, a0, a1, a2, a3);
+            else                       nc_dq8_15bit_from_2u32<BIAS_FREE>(u1_lo, u1_hi, sh, a0, a1, a2, a3);
+#pragma unroll
+            for (int m = 0; m < CNT; ++m) {
+                r0_1[m] = nc_exl3_dot2_f16_acc(a0, b0[m], nc_exl3_dot2_f16_acc(a2, b1[m], r0_1[m]));
+                r1_1[m] = nc_exl3_dot2_f16_acc(a1, b0[m], nc_exl3_dot2_f16_acc(a3, b1[m], r1_1[m]));
+            }
+        } else if constexpr (REUSE_B && CNT <= 4) {
+            uint32_t a0, a1, a2, a3, c0, c1, c2, c3;
+            if constexpr (K_BITS == 2) {
+                nc_dq8_2bit_from_words<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+                nc_dq8_2bit_from_words<BIAS_FREE>(u1_lo, u1_hi, sh, c0, c1, c2, c3);
+            } else {
+                nc_dq8_15bit_from_2u32<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+                nc_dq8_15bit_from_2u32<BIAS_FREE>(u1_lo, u1_hi, sh, c0, c1, c2, c3);
+            }
+#pragma unroll
+            for (int m = 0; m < CNT; ++m) {
+                uint32_t b0, b1;
+                load_b(m, x_off, b0, b1);
+                r0_0[m] = nc_exl3_dot2_f16_acc(a0, b0, nc_exl3_dot2_f16_acc(a2, b1, r0_0[m]));
+                r1_0[m] = nc_exl3_dot2_f16_acc(a1, b0, nc_exl3_dot2_f16_acc(a3, b1, r1_0[m]));
+                r0_1[m] = nc_exl3_dot2_f16_acc(c0, b0, nc_exl3_dot2_f16_acc(c2, b1, r0_1[m]));
+                r1_1[m] = nc_exl3_dot2_f16_acc(c1, b0, nc_exl3_dot2_f16_acc(c3, b1, r1_1[m]));
+            }
+        } else {
+            uint32_t a0, a1, a2, a3;
+            if constexpr (K_BITS == 2) {
+                nc_dq8_2bit_from_words<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+                dot_1t(r0_0, r1_0, a0, a1, a2, a3, x_off);
+                nc_dq8_2bit_from_words<BIAS_FREE>(u1_lo, u1_hi, sh, a0, a1, a2, a3);
+                dot_1t(r0_1, r1_1, a0, a1, a2, a3, x_off);
+            } else {
+                nc_dq8_15bit_from_2u32<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+                dot_1t(r0_0, r1_0, a0, a1, a2, a3, x_off);
+                nc_dq8_15bit_from_2u32<BIAS_FREE>(u1_lo, u1_hi, sh, a0, a1, a2, a3);
+                dot_1t(r0_1, r1_1, a0, a1, a2, a3, x_off);
+            }
+        }
+        x_off += 8;
+        NC_EXL3_SCHED_BARRIER();
+    };
+
+    auto consume_and_refill = [&](uint32_t& slot_reg, bool do_refill) {
+        constexpr uint32_t BASE1 = (K_BITS == 2) ? 16u : 12u;
+        const uint32_t u0_lo = __shfl_sync(0xFFFFFFFFu, slot_reg, meta_lo);
+        const uint32_t u0_hi = __shfl_sync(0xFFFFFFFFu, slot_reg, meta_hi);
+        const uint32_t u1_lo = __shfl_sync(0xFFFFFFFFu, slot_reg, BASE1 + meta_lo);
+        const uint32_t u1_hi = __shfl_sync(0xFFFFFFFFu, slot_reg, BASE1 + meta_hi);
+        if (do_refill) slot_reg = ld_next();
+        consume_body(u0_lo, u0_hi, u1_lo, u1_hi);
+    };
+
+    if constexpr (DEPTH == 2) {
+        (void)pre2; (void)pre3;
+        uint32_t reg0, reg1;
+        if constexpr (HAS_PRE) {
+            reg0 = pre0; reg1 = pre1;
+            adv_wp(2u);
+        } else {
+            reg0 = ld_next();
+            reg1 = (n_kt > 1) ? ld_next() : 0u;
+        }
+        NC_EXL3_SCHED_BARRIER();
+
+        int kt = 0;
+        if (n_kt >= 2) {
+#pragma unroll 1
+            for (; kt + 4 <= n_kt; kt += 2) {
+                consume_and_refill(reg0, true);
+                consume_and_refill(reg1, true);
+            }
+        }
+        const int rem = n_kt - kt;
+#pragma unroll 1
+        for (int t = 0; t < rem; ++t) {
+            const uint32_t nxt = (t + 2 < rem) ? ld_next() : 0u;
+            consume_and_refill(reg0, false);
+            reg0 = reg1;
+            reg1 = nxt;
+        }
+    } else {
+        uint32_t reg0, reg1, reg2, reg3;
+        if constexpr (HAS_PRE) {
+            reg0 = pre0; reg1 = pre1; reg2 = pre2; reg3 = pre3;
+            adv_wp(4u);
+        } else {
+            reg0 = ld_next();
+            reg1 = (n_kt > 1) ? ld_next() : 0u;
+            reg2 = (n_kt > 2) ? ld_next() : 0u;
+            reg3 = (n_kt > 3) ? ld_next() : 0u;
+        }
+        NC_EXL3_SCHED_BARRIER();
+
+        int kt = 0;
+        if (n_kt >= 4) {
+#pragma unroll 1
+            for (; kt + 8 <= n_kt; kt += 4) {
+                if constexpr (PAIR_REFILL) {
+                    // Consume two slots then issue 2 adjacent raw_buffer_load_b32s -> s_clause 0x1!
+                    consume_and_refill(reg0, false);
+                    consume_and_refill(reg1, false);
+                    reg0 = ld_next();
+                    reg1 = ld_next();
+                    NC_EXL3_SCHED_BARRIER();
+                    consume_and_refill(reg2, false);
+                    consume_and_refill(reg3, false);
+                    reg2 = ld_next();
+                    reg3 = ld_next();
+                    NC_EXL3_SCHED_BARRIER();
+                } else {
+                    consume_and_refill(reg0, true);
+                    consume_and_refill(reg1, true);
+                    consume_and_refill(reg2, true);
+                    consume_and_refill(reg3, true);
+                }
+            }
+        }
+        const int rem = n_kt - kt;
+#pragma unroll 1
+        for (int t = 0; t < rem; ++t) {
+            const uint32_t nxt = (t + 4 < rem) ? ld_next() : 0u;
+            consume_and_refill(reg0, false);
+            reg0 = reg1;
+            reg1 = reg2;
+            reg2 = reg3;
+            reg3 = nxt;
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        acc0_0[m] = r0_0[m]; acc1_0[m] = r1_0[m];
+        acc0_1[m] = r0_1[m]; acc1_1[m] = r1_1[m];
+    }
+}
+
 
 #ifdef NC_POOL_PREFILL
 // ============================================================================
@@ -3098,43 +3481,6 @@ static __device__ __forceinline__ uint32_t nc_bf_pair_centered(uint32_t w0, uint
     const nc_h2_vec c = __builtin_bit_cast(nc_h2_vec, NC_EXL3_CENTER_NEG_H2);
     return __builtin_bit_cast(uint32_t, v + c);
 }
-
-// Raw buffer resource load helpers for gfx11/gfx12 (lifted from gemm_trellis_prefill.cu):
-// keeps trellis base in an SGPR 4-dword buffer descriptor via readfirstlane,
-// uses 32-bit unsigned byte voffset + SGPR soffset (0 v_add_co / 0 64-bit VGPR address pairs),
-// preserves s_clause, and keeps NT cache policy (SLC|DLC = 6 matching global_load slc dlc).
-// 0x31004000u matches AMD CK CK_BUFFER_RESOURCE_3RD_DWORD for gfx11 & gfx12.
-#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
-    __has_builtin(__builtin_amdgcn_raw_buffer_load_b32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-     defined(__gfx1200__) || defined(__gfx1201__) || \
-     defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
-#define NC_EXL3_HAS_RAW_BUF_LOAD 1
-#else
-#define NC_EXL3_HAS_RAW_BUF_LOAD 0
-#endif
-
-#if NC_EXL3_HAS_RAW_BUF_LOAD
-using nc_exl3_buf_rsrc_t = __amdgpu_buffer_rsrc_t;
-
-static __device__ __forceinline__ nc_exl3_buf_rsrc_t nc_exl3_make_buf_rsrc(const uint32_t* p) {
-    const uint64_t a = reinterpret_cast<uint64_t>(p);
-    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a));
-    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32));
-    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
-    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
-    return __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
-}
-
-template <bool NT>
-static __device__ __forceinline__ uint32_t nc_exl3_buf_load_u32_rsrc(
-    nc_exl3_buf_rsrc_t rsrc, uint32_t dword_off, uint32_t soff_bytes = 0u)
-{
-    return __builtin_amdgcn_raw_buffer_load_b32(rsrc, dword_off << 2, soff_bytes, NT ? 6 : 0);
-}
-#endif
 
 template <bool NT>
 static __device__ __forceinline__ uint32_t nc_exl3_buf_load_u32(const uint32_t* base, uint32_t dword_off) {

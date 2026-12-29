@@ -444,6 +444,7 @@ struct Config {
     double replay_scale_ms = 5.1;           // Opus #20 T(L) ≈ 3.6 + 5.1 * L^0.545
     double replay_exponent = 0.545;
     bool allow_v4_only_when_inactive = true;
+    bool allow_v4_two_stage = false;        // NEFON_SCHNELLSPUR_V4_ROUTE_A (default 0 for clean A/B)
     bool allow_sampled_verify = false;      // Greedy temp==0 first
 };
 
@@ -460,6 +461,7 @@ inline bool parse_env_bool_default_false(const char* s) noexcept {
 inline Config config_from_env() noexcept {
     Config cfg{};
     cfg.enabled = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR"));
+    cfg.allow_v4_two_stage = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR_V4_ROUTE_A"));
     if (const char* mm = hf::env::get("NEFON_SCHNELLSPUR_MIN_MATCH"); mm && mm[0]) {
         cfg.min_match_len = std::clamp(std::atoi(mm), 4, 256);
     }
@@ -470,6 +472,14 @@ inline Config config_from_env() noexcept {
         else                      cfg.max_burst_k = kMinBurstK;
     }
     return cfg;
+}
+
+// Lossless Route A chunk size for verifying draft_ids[off..burst_k-1] via M <= 7 V4 decode graphs.
+inline int v4_two_stage_next_step_k(int off, int burst_k, int max_verify_k) noexcept {
+    if (off < 0 || off >= burst_k || max_verify_k <= 0) return 0;
+    const int rem = burst_k - off;
+    const int cap = std::min(max_verify_k, 6);
+    return (rem < cap) ? rem : cap;
 }
 
 struct GateInput {
@@ -490,6 +500,7 @@ struct GateInput {
 
 struct Decision {
     bool trigger = false;
+    bool two_stage_v4 = false;      // Route A: verify draft tokens via M<=7 V4 decode graphs (100% exact)
     int burst_k = 0;                // 0, 16, 32, or 64
     double expected_tokens = 0.0;
     double expected_tok_per_ms = 0.0;
@@ -610,11 +621,17 @@ public:
             d.reason = SkipReason::ForceToolActive;
             return d;
         }
+        const bool v4_active_for_req = in.v4_enabled && in.effort != "none" && in.active_v4_rows > 0;
+        bool use_two_stage_v4 = false;
         if (!v4_effort_allowed(in.v4_enabled, in.effort, in.active_v4_rows,
                                cfg_.allow_v4_only_when_inactive)) {
-            ++stats_.bursts_skipped_v4;
-            d.reason = SkipReason::V4Guard;
-            return d;
+            if (cfg_.allow_v4_two_stage && v4_active_for_req) {
+                use_two_stage_v4 = true;
+            } else {
+                ++stats_.bursts_skipped_v4;
+                d.reason = SkipReason::V4Guard;
+                return d;
+            }
         }
         if (cooldown_remaining_ > 0) {
             ++stats_.bursts_skipped_cooldown;
@@ -644,6 +661,26 @@ public:
                    ? std::max(cfg_.min_burst_k, current_doubling_cap())
                    : cfg_.min_burst_k);
         const int eff_cap = std::min(hard_cap, dbl_cap);
+
+        if (use_two_stage_v4) {
+            int chosen_k = 0;
+            for (int cand_k : kBurstKCandidates) {
+                if (cand_k >= cfg_.min_burst_k && cand_k <= eff_cap) {
+                    chosen_k = cand_k;
+                }
+            }
+            if (chosen_k < cfg_.min_burst_k) {
+                ++stats_.bursts_skipped_gate;
+                d.reason = SkipReason::InsufficientHeadroom;
+                return d;
+            }
+            Decision best{};
+            best.trigger = true;
+            best.two_stage_v4 = true;
+            best.burst_k = chosen_k;
+            best.reason = SkipReason::None;
+            return best;
+        }
 
         const double base_tpm = (in.baseline_tok_per_ms > 0.0 && std::isfinite(in.baseline_tok_per_ms))
             ? in.baseline_tok_per_ms

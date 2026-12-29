@@ -117,6 +117,14 @@ bool enabled() {
     static const bool on = env_on("NEFON_GRAPH_ANY_ORDER") || level_order();
     return on;
 }
+bool w363_known() {
+    static const bool on = []() {
+        const char* e = hf::env::get("NEFON_GRAPH_W363_KNOWN");
+        if (!e || !e[0]) return true;
+        return !(e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F');
+    }();
+    return on;
+}
 
 const Known& known_kernel(const void* fn, hipStream_t s) {
     auto it = g_sigs.find(fn);
@@ -309,7 +317,7 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             Capture& c = *it->second;
             const Known& kernel = known_kernel(fn, s);
             const Signature& sig = kernel.sig;
-            const bool known = collect_accesses(sig, args, resolve, c.acc);
+            const bool known = collect_accesses(sig, args, resolve, c.acc, w363_known());
             const int own_bank = sig.bank_arg >= 0 ? *static_cast<const int*>(args[sig.bank_arg]) : 0;
             elide = c.group.admit(c.acc, known);
             if (elide) args = ba.with(sig, args, bank_for(c.group.size() - 1));

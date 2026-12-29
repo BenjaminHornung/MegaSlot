@@ -191,6 +191,8 @@ struct ChunkResult {
     uint64_t         rows_staged = 0;
 };
 
+struct GskSidPruneResult;
+
 class GskSlabPlanner {
 public:
     explicit GskSlabPlanner(const GskSlabLayout& layout) : layout_(layout) { reset_all(); }
@@ -311,9 +313,11 @@ public:
         return r;
     }
 
-    // Filtered sweep (Wave-67A): emits ops ONLY for slabs with active_slabs[s] != 0.
-    // Skipped slabs neither modify residency tags nor consume ring slots; if active_slabs
-    // is smaller than S, fails closed to full plan_chunk().
+    // Filtered sweep (Wave-67A / Wave-75): emits ops ONLY for slabs with active_slabs[s] != 0.
+    // Skipped slabs neither modify residency tags nor consume ring slots.
+    // Fail-closed: active_slabs MUST match the exact slab count S for layout_.slab_rows
+    // (rejects both undersized masks and wrong-granularity / oversized masks such as a
+    // 4096-row mask passed to an 8192-row planner!), and for S > 0 at least one slab must be active.
     ChunkResult plan_chunk_filtered(const ChunkRequest& req,
                                     const std::vector<uint8_t>& active_slabs,
                                     std::vector<GskOp>& ops) {
@@ -322,8 +326,20 @@ public:
             return ChunkResult{};
         }
         const uint32_t S = layout_.slab_count(req.end);
-        if (active_slabs.size() < S) {
+        if (active_slabs.size() != S) {
             return plan_chunk(req, ops);
+        }
+        if (S > 0u) {
+            bool any_active = false;
+            for (uint32_t s = 0; s < S; ++s) {
+                if (active_slabs[s] != 0u) {
+                    any_active = true;
+                    break;
+                }
+            }
+            if (!any_active) {
+                return plan_chunk(req, ops);
+            }
         }
         ops.clear();
         ChunkResult r;
@@ -411,6 +427,12 @@ public:
         return r;
     }
 
+    // Typed filtered sweep (Wave-75): verifies slab_rows granularity + exact mask length
+    // against layout_ before pruning; fails closed to full plan_chunk() on any mismatch.
+    inline ChunkResult plan_chunk_filtered(const ChunkRequest& req,
+                                           const GskSidPruneResult& prune_res,
+                                           std::vector<GskOp>& ops);
+
     // Fault injection for the mutation tests: skips the rewind / dirty trim (stale validity bug).
     void set_skip_nonmonotonic_invalidation_for_test(bool v) noexcept { skip_trim_ = v; }
 
@@ -470,13 +492,14 @@ inline bool verify_schedule(const GskSlabLayout& L, const std::vector<GskOp>& op
 }
 
 // Structural verifier for a filtered slab schedule produced by plan_chunk_filtered().
+// Enforces exact mask length active_slabs.size() == L.slab_count(total_rows).
 inline bool verify_filtered_schedule(const GskSlabLayout& L,
                                      const std::vector<GskOp>& ops,
                                      uint32_t total_rows,
                                      const std::vector<uint8_t>& active_slabs) noexcept {
     if (!L.ok()) return false;
     const uint32_t S = L.slab_count(total_rows);
-    if (active_slabs.size() < S) return false;
+    if (active_slabs.size() != S) return false;
     size_t expected_ops = 0;
     for (uint32_t s = 0; s < S; ++s) {
         if (active_slabs[s] != 0u) ++expected_ops;
@@ -636,6 +659,8 @@ enum class QueryEvalFormat : uint8_t {
     WmmaFp16    = 1, // GPU dsa_idx_score_h4_d128_wmma_i4_tm_kernel (FP16 prenorm Q & FP16 K, FP32 out)
     Bf16Fused   = 2, // GPU WmmaFp16 + BF16 score output rounding (dsa_idx_bf16_fused_)
     Unsupported = 3, // Fail-closed: unmodeled GPU kernel / operand rounding format
+    OpusK2Q12   = 4, // GPU opus_k2_int4_wmma_scan_kernel<Q_BITS=12> (group-32 INT12 Q & exact INT4 K)
+    OpusK2Q8    = 5, // GPU opus_k2_int4_wmma_scan_kernel<Q_BITS=8>  (group-32 INT8 Q & exact INT4 K)
 };
 
 struct GskSidPruneConfig {
@@ -657,6 +682,7 @@ struct GskSidPruneConfig {
 struct GskSidSubchunkPlan {
     uint32_t q_begin          = 0;
     uint32_t q_end            = 0;  // exclusive
+    uint32_t slab_rows        = 0;  // slab granularity R used to build active_mask
     uint32_t slabs_total      = 0;  // ceil(min(total_pos, past_len + q_end) / slab_rows)
     uint32_t slabs_active     = 0;
     uint32_t slabs_skipped    = 0;
@@ -679,6 +705,7 @@ struct GskSidPruneResult {
     bool        ok                     = false;
     bool        fail_closed            = false;
     const char* fallback_reason        = nullptr;
+    uint32_t    slab_rows              = 0;  // slab granularity R (4096 / 8192 / aligned)
     uint32_t    slabs_total            = 0;
     uint32_t    slabs_active           = 0;
     uint32_t    slabs_skipped          = 0;
@@ -721,15 +748,44 @@ inline double apply_tau_down_margin(double tau, double rel_margin) noexcept {
     return tau - std::fabs(tau) * rel_margin;
 }
 
-// Certified error profile for the target scorer (Wave-67A Astra P0/P1 fix).
+// Exact IEEE-754 error constants for Wave-75 airtight WMMA/OpusK2/BF16 bounds.
+// - kGamma128Rtz covers worst-case arbitrary-order directed/RTZ 128-term tensor-core
+//   FP32 accumulation (u_rtz = 2^-23 = 2 * u_f32), strictly covering both AMD RDNA3
+//   v_wmma_f32_16x16x16_f16 and NVIDIA mma.sync.m16n8k16.f32.f16.f16.f32.
+// - kMinNormalF32 = 2^-126 bounds single-op FP32/BF16 flush-to-zero (FTZ) error.
+// - kRcpUlpBracket = 8 brackets HIP v_rcp_f32 / CUDA rcp.approx.f32 divergence on
+//   1.0f / q_sc so midpoint-sensitive coordinates get exact 1-ULP operand uncertainty
+//   while 99.99% of coordinates incur 0 uncertainty.
+inline constexpr double kMinNormalF32     = 1.1754943508222875e-38; // 2^-126
+inline constexpr double kUnitRoundoffRtz  = 1.0 / 8388608.0;        // 2^-23
+inline constexpr double kGamma128Rtz      =
+    (128.0 * kUnitRoundoffRtz) / (1.0 - 128.0 * kUnitRoundoffRtz);
+inline constexpr double kMaxSafeF32Dot    = 1.0e36;                 // fail closed well before FLT_MAX
+inline constexpr double kMaxSafeF32Score  = 3.3e38;                 // fail closed before F32/BF16 Inf
+inline constexpr int    kRcpUlpBracket    = 8;
+
+inline float step_f32_ulps(float x, int steps) noexcept {
+    if (!std::isfinite(x)) return x;
+    const float dir = (steps >= 0) ? std::numeric_limits<float>::infinity()
+                                   : -std::numeric_limits<float>::infinity();
+    const int n = (steps >= 0) ? steps : -steps;
+    float y = x;
+    for (int i = 0; i < n; ++i) {
+        y = std::nextafter(y, dir);
+    }
+    return y;
+}
+
+// Certified error profile for the target scorer (Wave-67A/Wave-75 Astra P0/P1 airtight fix).
 struct EvalErrorSpec {
-    bool   supported   = false;
-    bool   fp16_q      = false;
-    double k_rel_err   = 0.0; // |k_eval[d] - k_f32[d]| <= k_rel_err * |k_f32[d]| + k_abs_err
-    double k_abs_err   = 0.0;
-    double max_k_norm  = std::numeric_limits<double>::infinity(); // fail-closed above FP16 overflow margin
-    double out_rel_err = 0.0; // output rounding (e.g., BF16 2^-8)
-    double out_abs_err = 0.0;
+    bool    supported   = false;
+    bool    fp16_q      = false;
+    int32_t k2_qmax     = 0;    // 2047 for OpusK2Q12, 127 for OpusK2Q8, 0 otherwise
+    double  k_rel_err   = 0.0;  // |k_eval[d] - k_f32[d]| <= k_rel_err * |k_f32[d]| + k_abs_err
+    double  k_abs_err   = 0.0;
+    double  max_k_norm  = std::numeric_limits<double>::infinity(); // fail-closed above FP16 overflow margin
+    double  out_rel_err = 0.0;  // output rounding (e.g., BF16 2^-8)
+    double  out_abs_err = 0.0;
 };
 
 inline EvalErrorSpec make_eval_error_spec(QueryEvalFormat fmt) noexcept {
@@ -740,10 +796,14 @@ inline EvalErrorSpec make_eval_error_spec(QueryEvalFormat fmt) noexcept {
             return s;
         case QueryEvalFormat::WmmaFp16:
             // Matches dsa_idx_q_prepare_wht128_kernel<true> (:6357-6366) and
-            // dsa_idx_score_h4_d128_wmma_i4_tm_kernel (:7696-7760, :8117-8126):
+            // dsa_idx_score_h4_d128_wmma_i4_tm_kernel (:7889-8060):
             //   q16 = fp16_rn(q * (1 / q_sc)), w_eff = w * q_sc
-            //   k16 = hfma2(nibble - 8, sc_h, 0.5h * sc_h)  (u_fp16 = 2^-11, subnorm floor <= 2^-23)
-            // Fail closed if max_norm_l2 > 55000.0 so even |-8 * sc_h| <= (8/7.5)*||k||_2 stays < 65504.
+            //   hs  = fp16_rn(0.5 * sc), |hs - 0.5*sc| <= 2^-25
+            //   k16 = hfma2(nibble - 8, sc_h, hs)
+            //   => |k16 - k_f32| <= 2^-11 * |k_f32| + (2 + 2^-11) * 2^-25 < 2^-11 * |k_f32| + 2^-23.
+            // Because every group-32 element has |nibble - 7.5| >= 0.5:
+            //   if nibble==0 appears, ||k||_2 >= sqrt(7.5^2 + 31*0.25)*|sc| = 8*|sc|,
+            //   so ||k||_2 <= 55000 guarantees |-8*sc| <= 55000 < 65504 (zero FP16 overflow!).
             s.supported  = true;
             s.fp16_q     = true;
             s.k_rel_err  = 1.0 / 2048.0;               // 2^-11
@@ -751,14 +811,26 @@ inline EvalErrorSpec make_eval_error_spec(QueryEvalFormat fmt) noexcept {
             s.max_k_norm = 55000.0;
             return s;
         case QueryEvalFormat::Bf16Fused:
-            // GPU WmmaFp16 operands + BF16 score output rounding (u_bf16 = 2^-8, subnorm <= 2^-132).
+            // GPU WmmaFp16 operands + BF16 score output rounding (u_bf16 = 2^-8, FTZ <= 2^-126).
             s.supported   = true;
             s.fp16_q      = true;
             s.k_rel_err   = 1.0 / 2048.0;
             s.k_abs_err   = 1.0 / 8388608.0;
             s.max_k_norm  = 55000.0;
             s.out_rel_err = 1.0 / 256.0;               // 2^-8
-            s.out_abs_err = 1.0e-38;                   // > 2^-132 BF16 min subnormal
+            s.out_abs_err = kMinNormalF32;             // >= 2^-133 BF16 subnormal & covers FTZ 2^-126
+            return s;
+        case QueryEvalFormat::OpusK2Q12:
+            // GPU opus_k2_prep_q_i4_kernel<12> + k2_wmma_score_tile_loaded<12>:
+            // Exact INT4 keys & exact FP32 group scales (k_rel_err = k_abs_err = 0),
+            // exact int32 group-32 dot products with group-32 INT12 quantized Q.
+            s.supported = true;
+            s.k2_qmax   = 2047;
+            return s;
+        case QueryEvalFormat::OpusK2Q8:
+            // GPU opus_k2_prep_q_i4_kernel<8> + k2_wmma_score_tile_loaded<8>.
+            s.supported = true;
+            s.k2_qmax   = 127;
             return s;
         case QueryEvalFormat::Unsupported:
         default:
@@ -769,13 +841,22 @@ inline EvalErrorSpec make_eval_error_spec(QueryEvalFormat fmt) noexcept {
 struct PreparedEvalMeta {
     double q_l1_group[avx512_idx::kNumHeads][avx512_idx::kNumGroups]{};
     double q_l1_total[avx512_idx::kNumHeads]{};
+    // Per-head / per-group operand rounding uncertainty from approximate GPU 1.0f/q_sc
+    // (v_rcp_f32 / rcp.approx.f32) across FP16 or INT12/INT8 rounding midpoints.
+    // Exactly 0 on non-midpoint coordinates -> zero pruning loss on normal workloads.
+    double q_uncert_l1_group[avx512_idx::kNumHeads][avx512_idx::kNumGroups]{};
+    double q_uncert_l1_total[avx512_idx::kNumHeads]{};
+    double q_uncert_l2[avx512_idx::kNumHeads]{};
 };
 
 // Prepares PreparedQuery matching the exact operand quantization of `spec`:
 // - ExactF32: identical to prepare_query(q_in, w_in, pq_out).
 // - WmmaFp16 / Bf16Fused: quantizes q per head using the exact GPU pre-norm FP16 formula
 //   (am = max |q|, q_sc = (am > 1e-6f) ? am * (1/16) : 1.0f, inv_q = 1.0f / q_sc,
-//    q16 = fp16_rn(q * inv_q), w_eff = w * q_sc).
+//    q16 = fp16_rn(q * inv_q), w_eff = w * q_sc) and brackets ±8 FP32 ULPs on q * inv_q
+//   to absorb approximate GPU reciprocal (v_rcp_f32) rounding flips at FP16 midpoints.
+// - OpusK2Q12 / OpusK2Q8: quantizes q per (head, group-32) matching opus_k2_prep_q_i4_kernel
+//   with ±8 FP32 ULP midpoint bracketing.
 inline void prepare_eval_query(const float* q_in,
                                const float* w_in,
                                const EvalErrorSpec& spec,
@@ -787,6 +868,7 @@ inline void prepare_eval_query(const float* q_in,
     constexpr int GS = avx512_idx::kGroupSize;
 
     alignas(64) float q_eval[H * D];
+    double q_uncert[H * D]{};
     float w_eval[H];
     bool ok = spec.supported;
 
@@ -806,21 +888,95 @@ inline void prepare_eval_query(const float* q_in,
                 const float av = std::fabs(v);
                 if (av > am) am = av;
             }
-            const float q_sc = (std::isfinite(am) && am > 1e-6f) ? (am * (1.0f / 16.0f)) : 1.0f;
+            const bool scaled = std::isfinite(am) && (am > 1e-6f);
+            const float q_sc = scaled ? (am * (1.0f / 16.0f)) : 1.0f;
             const float inv_q = (q_sc > 0.0f && std::isfinite(q_sc)) ? (1.0f / q_sc) : 1.0f;
             w_eval[h] = wh * q_sc;
             if (!std::isfinite(inv_q) || !std::isfinite(w_eval[h])) ok = false;
             for (int d = 0; d < D; ++d) {
-                const uint16_t h16 = avx512_idx::f32_to_fp16_bits(qh[d] * inv_q);
+                const float x_mid = qh[d] * inv_q;
+                const uint16_t h16 = avx512_idx::f32_to_fp16_bits(x_mid);
                 const float v16 = avx512_idx::fp16_bits_to_f32(h16);
                 q_eval[h * D + d] = v16;
-                if (!std::isfinite(v16)) ok = false;
+                if (!std::isfinite(x_mid) || !std::isfinite(v16)) {
+                    ok = false;
+                    q_uncert[h * D + d] = 0.0;
+                    continue;
+                }
+                if (scaled) {
+                    const float x_lo = step_f32_ulps(x_mid, -kRcpUlpBracket);
+                    const float x_hi = step_f32_ulps(x_mid,  kRcpUlpBracket);
+                    const float v_lo = avx512_idx::fp16_bits_to_f32(avx512_idx::f32_to_fp16_bits(x_lo));
+                    const float v_hi = avx512_idx::fp16_bits_to_f32(avx512_idx::f32_to_fp16_bits(x_hi));
+                    if (!std::isfinite(v_lo) || !std::isfinite(v_hi)) {
+                        ok = false;
+                        q_uncert[h * D + d] = 0.0;
+                    } else {
+                        q_uncert[h * D + d] = std::max(
+                            std::fabs(static_cast<double>(v_hi) - static_cast<double>(v16)),
+                            std::fabs(static_cast<double>(v16) - static_cast<double>(v_lo)));
+                    }
+                } else {
+                    q_uncert[h * D + d] = 0.0;
+                }
+            }
+        } else if (spec.k2_qmax > 0) {
+            w_eval[h] = wh;
+            const float inv_qmax = 1.0f / static_cast<float>(spec.k2_qmax);
+            const float qmax_f = static_cast<float>(spec.k2_qmax);
+            auto quant_k2 = [&](float s) noexcept -> int32_t {
+                const float r = std::nearbyint(s); // RTNE, matches CUDA/HIP rintf() in default mode
+                if (r >= qmax_f) return spec.k2_qmax;
+                if (r <= -qmax_f) return -spec.k2_qmax;
+                return static_cast<int32_t>(r);
+            };
+            for (int g = 0; g < G; ++g) {
+                const int base = g * GS;
+                float amax = 0.0f;
+                for (int i = 0; i < GS; ++i) {
+                    const float v = qh[base + i];
+                    if (!std::isfinite(v)) {
+                        ok = false;
+                        amax = std::numeric_limits<float>::infinity();
+                        break;
+                    }
+                    const float av = std::fabs(v);
+                    if (av > amax) amax = av;
+                }
+                const float q_sc = (std::isfinite(amax) && amax > 0.0f) ? (amax * inv_qmax) : 0.0f;
+                const float inv_sc = (q_sc > 0.0f && std::isfinite(q_sc)) ? (1.0f / q_sc) : 0.0f;
+                if (q_sc > 0.0f && !std::isfinite(inv_sc)) ok = false;
+                for (int i = 0; i < GS; ++i) {
+                    const int idx = h * D + base + i;
+                    if (!(inv_sc > 0.0f) || !std::isfinite(inv_sc)) {
+                        q_eval[idx] = 0.0f;
+                        q_uncert[idx] = 0.0;
+                        continue;
+                    }
+                    const float x_mid = qh[base + i] * inv_sc;
+                    const int32_t qi = quant_k2(x_mid);
+                    const double q_exact = static_cast<double>(qi) * static_cast<double>(q_sc);
+                    const float q_f = static_cast<float>(q_exact);
+                    q_eval[idx] = q_f;
+                    if (!std::isfinite(x_mid) || !std::isfinite(q_f)) {
+                        ok = false;
+                        q_uncert[idx] = 0.0;
+                        continue;
+                    }
+                    const int32_t qi_lo = quant_k2(step_f32_ulps(x_mid, -kRcpUlpBracket));
+                    const int32_t qi_hi = quant_k2(step_f32_ulps(x_mid,  kRcpUlpBracket));
+                    const double dq_lo = std::fabs(static_cast<double>(qi_lo) * static_cast<double>(q_sc) - static_cast<double>(q_f));
+                    const double dq_hi = std::fabs(static_cast<double>(qi_hi) * static_cast<double>(q_sc) - static_cast<double>(q_f));
+                    const double dq_rep = std::fabs(q_exact - static_cast<double>(q_f));
+                    q_uncert[idx] = std::max({dq_lo, dq_hi, dq_rep});
+                }
             }
         } else {
             w_eval[h] = wh;
             for (int d = 0; d < D; ++d) {
                 const float v = qh[d];
                 q_eval[h * D + d] = v;
+                q_uncert[h * D + d] = 0.0;
                 if (!std::isfinite(v)) ok = false;
             }
         }
@@ -831,25 +987,38 @@ inline void prepare_eval_query(const float* q_in,
 
     for (int h = 0; h < H; ++h) {
         double tot = 0.0;
+        double u_tot = 0.0;
+        double u_sq = 0.0;
         for (int g = 0; g < G; ++g) {
             double gl1 = 0.0;
+            double ul1 = 0.0;
             const int base = h * D + g * GS;
             for (int i = 0; i < GS; ++i) {
                 const double av = std::fabs(static_cast<double>(q_eval[base + i]));
                 if (std::isfinite(av)) gl1 += av;
+                const double uv = q_uncert[base + i];
+                if (std::isfinite(uv) && uv > 0.0) {
+                    ul1 += uv;
+                    u_sq += uv * uv;
+                }
             }
             meta_out.q_l1_group[h][g] = gl1;
+            meta_out.q_uncert_l1_group[h][g] = ul1;
             tot += gl1;
+            u_tot += ul1;
         }
         meta_out.q_l1_total[h] = tot;
+        meta_out.q_uncert_l1_total[h] = u_tot;
+        meta_out.q_uncert_l2[h] = std::sqrt(u_sq) * (1.0 + 1e-12);
     }
 }
 
 // Certified 0-FN block/slab bounds accounting for:
-//   - exact quantized operands (q_eval, w_eval)
+//   - exact quantized operands (q_eval, w_eval) + GPU v_rcp_f32 midpoint uncertainty
 //   - k operand rounding error (e.g. FP16 hfma2 k_h16 in WmmaFp16)
-//   - worst-case D=128 FP32 dot-product accumulation & head-sum rounding (gamma_128)
-//   - output rounding error (e.g. BF16 2^-8 in Bf16Fused)
+//   - worst-case arbitrary-order RTZ+FTZ D=128 FP32 dot-product accumulation (kGamma128Rtz)
+//   - per-head weighting & 4-head FMA reduction rounding + FP32 overflow guard
+//   - output rounding error (e.g. BF16 2^-8 + FTZ in Bf16Fused)
 inline void compute_eval_bounds_0fn(const avx512_idx::PreparedQuery& pq_eval,
                                     const PreparedEvalMeta& meta,
                                     const EvalErrorSpec& spec,
@@ -885,14 +1054,25 @@ inline void compute_eval_bounds_0fn(const avx512_idx::PreparedQuery& pq_eval,
         const double aw = std::fabs(static_cast<double>(pq_eval.w[h]));
         const double qn = pq_eval.q_norm[h];
         const double q1 = meta.q_l1_total[h];
+        const double qu2 = meta.q_uncert_l2[h];
+        const double qu1 = meta.q_uncert_l1_total[h];
         const double s1 = qn * k_norm_eff;
-        const double k_err =
-            (spec.k_rel_err * (1.0 + avx512_idx::kGamma128)) * s1 +
-            (spec.k_abs_err * (1.0 + avx512_idx::kGamma128)) * q1;
-        const double acc_err = 2.0 * avx512_idx::kGamma128 * s1;
-        const double sum_err = 16.0 * avx512_idx::kUnitRoundoffF32 * (s1 + spec.k_abs_err * q1);
-        extra_err += aw * (k_err + acc_err + sum_err);
+        const double q_unc_s1 = qu2 * k_norm_eff;
+        const double s1_gpu =
+            (s1 + q_unc_s1) * (1.0 + spec.k_rel_err) + spec.k_abs_err * (q1 + qu1);
+        // Fail closed before any GPU FP32 intermediate dot or weighted head term can overflow.
+        if (!std::isfinite(s1_gpu) || s1_gpu > kMaxSafeF32Dot || aw * s1_gpu > kMaxSafeF32Dot) {
+            out_lb = -kInf;
+            out_ub =  kInf;
+            return;
+        }
+        const double k_err = spec.k_rel_err * s1 + spec.k_abs_err * q1;
+        const double q_unc_err = q_unc_s1 * (1.0 + spec.k_rel_err) + spec.k_abs_err * qu1;
+        const double acc_err = kGamma128Rtz * s1_gpu + 128.0 * kMinNormalF32;
+        const double sum_err = 16.0 * avx512_idx::kUnitRoundoffF32 * s1_gpu;
+        extra_err += aw * (k_err + q_unc_err + acc_err + sum_err);
     }
+    extra_err = extra_err * (1.0 + 1e-12) + 16.0 * kMinNormalF32;
     if (extra_err > 0.0) extra_err += 1e-30;
     lb -= extra_err;
     ub += extra_err;
@@ -902,7 +1082,8 @@ inline void compute_eval_bounds_0fn(const avx512_idx::PreparedQuery& pq_eval,
         ub += std::fabs(ub) * spec.out_rel_err + spec.out_abs_err;
         if (!pq_eval.has_neg_weight && lb < 0.0) lb = 0.0;
     }
-    if (!std::isfinite(lb) || !std::isfinite(ub)) {
+    if (!std::isfinite(lb) || !std::isfinite(ub) ||
+        std::fabs(lb) > kMaxSafeF32Score || std::fabs(ub) > kMaxSafeF32Score) {
         out_lb = -kInf;
         out_ub =  kInf;
         return;
@@ -916,7 +1097,7 @@ inline void compute_eval_bounds_0fn(const avx512_idx::PreparedQuery& pq_eval,
 // Uses block-wide max_g_sc[0..3] so the error bound is O(1) per (block, query).
 inline bool compute_block_max_group_scales(const uint8_t* blk_rows,
                                            int32_t count,
-                                           double max_k_norm,
+                                           const EvalErrorSpec& spec,
                                            double out_max_sc[avx512_idx::kNumGroups]) noexcept {
     for (int g = 0; g < avx512_idx::kNumGroups; ++g) out_max_sc[g] = 0.0;
     for (int32_t t = 0; t < count; ++t) {
@@ -929,39 +1110,68 @@ inline bool compute_block_max_group_scales(const uint8_t* blk_rows,
             if (!std::isfinite(sc_f) || sc_f < 0.0f) return false;
             const double sc_d = static_cast<double>(sc_f);
             if (sc_d > out_max_sc[g]) out_max_sc[g] = sc_d;
-            // Conservative per-row FP16 k_h16 overflow guard: max |nibble - 8| = 8.0.
+            // Conservative per-row FP16 k_h16 overflow guard (WmmaFp16/Bf16Fused only).
             norm_sq_upper += 32.0 * (8.0 * sc_d) * (8.0 * sc_d);
-            if (8.0 * sc_d > 65000.0) return false;
+            if (spec.fp16_q && 8.0 * sc_d > 65000.0) return false;
         }
-        if (std::sqrt(norm_sq_upper) > max_k_norm * 1.1 && std::isfinite(max_k_norm)) {
+        if (std::isfinite(spec.max_k_norm) && std::sqrt(norm_sq_upper) > spec.max_k_norm * 1.1) {
             return false;
         }
     }
     return true;
 }
 
+// Backwards-compatible overload preserving the Wave-67A signature.
+inline bool compute_block_max_group_scales(const uint8_t* blk_rows,
+                                           int32_t count,
+                                           double max_k_norm,
+                                           double out_max_sc[avx512_idx::kNumGroups]) noexcept {
+    EvalErrorSpec s;
+    s.supported = true;
+    s.fp16_q = std::isfinite(max_k_norm);
+    s.max_k_norm = max_k_norm;
+    return compute_block_max_group_scales(blk_rows, count, s, out_max_sc);
+}
+
 inline double compute_row_score_err_bound(const avx512_idx::PreparedQuery& pq_eval,
                                           const PreparedEvalMeta& meta,
                                           const EvalErrorSpec& spec,
                                           const double max_g_sc[avx512_idx::kNumGroups]) noexcept {
+    constexpr double kInf = std::numeric_limits<double>::infinity();
     constexpr double kG128 = avx512_idx::kGamma128;
     double err = 0.0;
     for (int h = 0; h < avx512_idx::kNumHeads; ++h) {
         const double aw = std::fabs(static_cast<double>(pq_eval.w[h]));
         double s1 = 0.0;
+        double q_unc_s1 = 0.0;
         for (int g = 0; g < avx512_idx::kNumGroups; ++g) {
-            s1 += (7.5 * max_g_sc[g]) * meta.q_l1_group[h][g];
+            const double kmax = 7.5 * max_g_sc[g];
+            s1 += kmax * meta.q_l1_group[h][g];
+            q_unc_s1 += kmax * meta.q_uncert_l1_group[h][g];
         }
         const double q1 = meta.q_l1_total[h];
-        // |fl_cpu(dot) - fl_target(dot)| <= (2*gamma_128 + k_rel*(1+gamma_128))*S1 + k_abs*(1+gamma_128)*Q1
+        const double qu1 = meta.q_uncert_l1_total[h];
+        const double s1_gpu =
+            (s1 + q_unc_s1) * (1.0 + spec.k_rel_err) + spec.k_abs_err * (q1 + qu1);
+        if (!std::isfinite(s1_gpu) || s1_gpu > kMaxSafeF32Dot || aw * s1_gpu > kMaxSafeF32Dot) {
+            return kInf; // fail-closed: caller invalidates seed heap for this query
+        }
+        // |fl_cpu_avx(dot(q_eval, k)) - fl_target(dot(q_gpu, k_gpu))|:
+        //   CPU RTNE dot error:    kG128 * s1 + 128 * kMinNormalF32
+        //   Target RTZ dot error:  kGamma128Rtz * s1_gpu + 128 * kMinNormalF32
+        //   Key operand error:     k_rel_err * s1 + k_abs_err * q1
+        //   Query rcp error:       q_unc_s1 * (1 + k_rel_err) + k_abs_err * qu1
         const double dot_err =
-            (2.0 * kG128 + spec.k_rel_err * (1.0 + kG128)) * s1 +
-            (spec.k_abs_err * (1.0 + kG128)) * q1;
-        // Account for w_eval[h] * relu(dot_h) multiply and 4-head summation rounding.
-        const double sum_err = 16.0 * avx512_idx::kUnitRoundoffF32 * (s1 + spec.k_abs_err * q1);
+            kG128 * s1 +
+            kGamma128Rtz * s1_gpu +
+            spec.k_rel_err * s1 + spec.k_abs_err * q1 +
+            q_unc_s1 * (1.0 + spec.k_rel_err) + spec.k_abs_err * qu1 +
+            256.0 * kMinNormalF32;
+        // Account for w_eval[h] * relu(dot_h) multiply and 4-head FMA vs AVX hsum difference.
+        const double sum_err = 16.0 * avx512_idx::kUnitRoundoffF32 * (s1 + s1_gpu);
         err += aw * (dot_err + sum_err);
     }
-    return err + 1e-30;
+    return err * (1.0 + 1e-12) + 16.0 * kMinNormalF32 + 1e-30;
 }
 
 // Generalized enclosing superblock builder matching avx512_idx::super_detail::build_superblock
@@ -1128,6 +1338,7 @@ public:
             res.ok = true;
             res.fail_closed = true;
             res.fallback_reason = reason;
+            res.slab_rows = R;
             res.slabs_total = S_total;
             res.slabs_active = S_total;
             res.slabs_skipped = 0;
@@ -1144,6 +1355,7 @@ public:
                 GskSidSubchunkPlan sp;
                 sp.q_begin = q0;
                 sp.q_end = q1;
+                sp.slab_rows = R;
                 sp.slabs_total = sub_s;
                 sp.slabs_active = sub_s;
                 sp.slabs_skipped = 0;
@@ -1231,6 +1443,7 @@ public:
         res.ok = true;
         res.fail_closed = false;
         res.fallback_reason = nullptr;
+        res.slab_rows = R;
         res.slabs_total = S_total;
         res.chunk_bytes_full = static_cast<uint64_t>(total_pos) * kIdxRowBytesI4;
         res.active_mask.assign(S_total, 0u);
@@ -1249,6 +1462,7 @@ public:
             GskSidSubchunkPlan sp;
             sp.q_begin = q0;
             sp.q_end = q1;
+            sp.slab_rows = R;
             sp.slabs_total = sub_s;
             sp.active_mask.assign(sub_s, 0u);
 
@@ -1541,7 +1755,7 @@ public:
                                 idx_k_bytes + static_cast<size_t>(b) * kBlkSz * kIdxRowBytesI4;
                             double max_g_sc[avx512_idx::kNumGroups]{};
                             if (!sid_prune_detail::compute_block_max_group_scales(
-                                    blk_rows, avx512_idx::kBlockSize, eval_spec.max_k_norm, max_g_sc)) {
+                                    blk_rows, avx512_idx::kBlockSize, eval_spec, max_g_sc)) {
                                 continue; // fail-closed: skip non-finite / FP16-overflowing seed block
                             }
                             qlist.clear();
@@ -1589,7 +1803,8 @@ public:
                                     bool bad = !std::isfinite(row_err);
                                     for (int32_t t = 0; t < avx512_idx::kBlockSize && !bad; ++t) {
                                         const float sc = sc_ptr[t];
-                                        if (!std::isfinite(sc)) {
+                                        if (!std::isfinite(sc) ||
+                                            std::fabs(static_cast<double>(sc)) > sid_prune_detail::kMaxSafeF32Score) {
                                             bad = true;
                                             break;
                                         }
@@ -1709,6 +1924,23 @@ private:
     std::vector<std::vector<double>>                   seed_heaps_;
     std::vector<uint8_t>                               seed_nonfinite_;
 };
+
+// Inline definition of typed GskSlabPlanner::plan_chunk_filtered(req, GskSidPruneResult, ops).
+inline ChunkResult GskSlabPlanner::plan_chunk_filtered(const ChunkRequest& req,
+                                                       const GskSidPruneResult& prune_res,
+                                                       std::vector<GskOp>& ops) {
+    if (!layout_.ok() || req.layer >= layout_.num_layers || req.end < req.start || req.end > kMaxRows) {
+        ops.clear();
+        return ChunkResult{};
+    }
+    const uint32_t S = layout_.slab_count(req.end);
+    if (!prune_res.ok || prune_res.fail_closed ||
+        prune_res.slab_rows != layout_.slab_rows ||
+        prune_res.active_mask.size() != S) {
+        return plan_chunk(req, ops);
+    }
+    return plan_chunk_filtered(req, prune_res.active_mask, ops);
+}
 
 // Stateless convenience wrapper around GskSidSlabPruner.
 inline GskSidPruneResult select_active_slabs_0fn(
