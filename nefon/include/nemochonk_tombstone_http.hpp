@@ -184,18 +184,29 @@ struct JsonValue {
     std::vector<JsonValue> elements;                     // Array
     std::vector<std::pair<std::string, JsonValue>> members;  // Object
 
-    const JsonValue* find(std::string_view key) const {
-        if (type != Type::Object) {
-            return nullptr;
-        }
-        for (const auto& kv : members) {
-            if (kv.first == key) {
-                return &kv.second;
-            }
-        }
+    JsonValue() = default;
+    JsonValue(const JsonValue&) = default;
+    JsonValue(JsonValue&&) noexcept = default;
+    JsonValue& operator=(const JsonValue&) = default;
+    JsonValue& operator=(JsonValue&&) noexcept = default;
+    inline ~JsonValue();
+
+    inline const JsonValue* find(std::string_view key) const;
+};
+
+inline JsonValue::~JsonValue() = default;
+
+inline const JsonValue* JsonValue::find(std::string_view key) const {
+    if (type != Type::Object) {
         return nullptr;
     }
-};
+    for (const auto& kv : members) {
+        if (kv.first == key) {
+            return &kv.second;
+        }
+    }
+    return nullptr;
+}
 
 class JsonParser {
 public:

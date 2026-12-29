@@ -6,6 +6,8 @@
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_adaptive_mtp_k.hpp"
 #include "nemochonk_agspec_sam.hpp"
+#include "nemochonk_dh16_tree2.hpp"
+#include "m56_fast_path.hpp"
 #include "nemochonk_ch_dsg_sam.hpp"
 #include "nemochonk_schnellspur.hpp"
 #include "nemochonk_1m_safety.hpp"
@@ -952,6 +954,13 @@ static bool configure_persistent_params(
     params.persistent_tool_choice_none = tool_choice_json_is_none(body);
     params.persistent_mode = req_persistent && (eff_norm != "none");
     if (params.persistent_mode) {
+        // -1 disables ThinkBudget completely (0 means half of max_tokens!).
+        params.think_budget = -1;
+        params.client_think_budget = 0;
+        params.nowait_bias = 0.0f;
+        params.think_close_ramp = 0.0f;
+        params.mtp_think_exit_prob = 0.0f;
+        params.entropy_think_exit = 0.0f;
         params.persist_v3 = resolve_persist_v3_from_env();
         params.persist_exit_lambda = resolve_persist_exit_lambda_from_env();
         if (body.is_object()) {
@@ -968,13 +977,6 @@ static bool configure_persistent_params(
                 params.persist_difficulty_locked = it_lock->get<bool>();
             }
         }
-        // -1 disables ThinkBudget completely (0 means half of max_tokens!).
-        params.think_budget = -1;
-        params.client_think_budget = 0;
-        params.nowait_bias = 0.0f;
-        params.think_close_ramp = 0.0f;
-        params.mtp_think_exit_prob = 0.0f;
-        params.entropy_think_exit = 0.0f;
 
         // Default sentinel -1 activates autonomous Astra-style continuous mode.
         // Explicit persistent_verify_passes >= 0 preserves fixed-pass behavior.
@@ -1207,6 +1209,43 @@ void engine_clear_step_nowait_bias(Eng& eng) noexcept {
 }
 
 template <typename Eng>
+bool engine_mtp_ingraph_step0_dice_enabled(const Eng& eng) noexcept {
+    if constexpr (requires {
+        eng.mtp_ingraph_step0_enabled();
+        eng.mtp_ingraph_step0_dice_enabled();
+        eng.dice_coupled_seed_enabled();
+    }) {
+        return static_cast<bool>(eng.mtp_ingraph_step0_enabled()) &&
+               static_cast<bool>(eng.mtp_ingraph_step0_dice_enabled()) &&
+               static_cast<bool>(eng.dice_coupled_seed_enabled());
+    } else {
+        (void)eng;
+        return false;
+    }
+}
+
+template <typename Eng>
+bool engine_last_verify_ingraph_step0(const Eng& eng) noexcept {
+    if constexpr (requires { eng.last_verify_ingraph_step0(); }) {
+        return static_cast<bool>(eng.last_verify_ingraph_step0());
+    } else {
+        (void)eng;
+        return false;
+    }
+}
+
+template <typename Eng>
+void engine_set_next_round_dice_seed(Eng& eng, uint64_t next_seed, bool valid) noexcept {
+    if constexpr (requires { eng.set_next_round_dice_seed(next_seed, valid); }) {
+        eng.set_next_round_dice_seed(next_seed, valid);
+    } else {
+        (void)eng;
+        (void)next_seed;
+        (void)valid;
+    }
+}
+
+template <typename Eng>
 void engine_prepare_dice_batch_slots(
     Eng& eng,
     const int32_t* slot_ids,
@@ -1230,6 +1269,84 @@ struct VerifyOut {
     int n_accepted = 0;
     int32_t next_tok = 0;
 };
+
+template <typename Eng>
+VerifyOut engine_try_verify_dh16_tree2(
+    Eng& eng,
+    int64_t pending,
+    const int32_t* draft_buf,
+    int dk,
+    int max_m,
+    const hf::nemochonk::ch_dsg::LiveTokenSAM* sam,
+    const std::vector<int64_t>& history,
+    const std::function<int(const int32_t*, int)>& trim_barrier,
+    bool return_logits,
+    int top_logprobs,
+    bool& out_used_tree)
+{
+    out_used_tree = false;
+    VerifyOut out;
+    if constexpr (requires {
+        eng.dh16_tree2_enabled();
+        eng.dh16_tree2_config();
+        eng.last_draft_top2();
+        eng.can_verify_tree(max_m);
+        eng.verify_draft_tree(std::declval<const hf::nemochonk::dh16_tree2::TwoBranchTree&>(),
+                              static_cast<int64_t*>(nullptr), static_cast<int*>(nullptr),
+                              return_logits, top_logprobs);
+    }) {
+        if (!eng.dh16_tree2_enabled()) return out;
+        const auto& cfg = eng.dh16_tree2_config();
+        const auto& top2 = eng.last_draft_top2();
+        if (!top2.should_branch(cfg)) return out;
+        // Require Branch A root to agree with draft_buf[0] (never override pointer-copy / barrier-trimmed draft).
+        if (dk < 1 || draft_buf[0] != top2.tok1) return out;
+        int32_t b_tok2[1] = {top2.tok2};
+        if (trim_barrier(b_tok2, 1) != 1) return out;
+
+        const int cap_m = std::min(max_m, cfg.allow_m6 ? 6 : 5);
+        if (!eng.can_verify_tree(cap_m)) return out;
+
+        int32_t a_cont[hf::nemochonk::dh16_tree2::kMaxTreeM] = {};
+        const int a_cont_len = std::max(0, std::min(dk - 1, cap_m - 2));
+        for (int i = 0; i < a_cont_len; ++i) a_cont[i] = draft_buf[1 + i];
+
+        int32_t b_cont[hf::nemochonk::dh16_tree2::kMaxTreeM] = {};
+        int b_cont_len = 0;
+        double b_cont_prob = static_cast<double>(cfg.alpha_cont_default);
+        if (sam != nullptr && !sam->empty()) {
+            int32_t tail[16] = {};
+            const size_t n_h = std::min<size_t>(history.size(), 15u);
+            const size_t h_off = history.size() - n_h;
+            for (size_t i = 0; i < n_h; ++i) tail[i] = static_cast<int32_t>(history[h_off + i]);
+            tail[n_h] = top2.tok2;
+            int b_ml = 0;
+            b_cont_len = sam->query_continuation(tail, n_h + 1, /*min_match_len=*/2, /*max_draft_k=*/2, b_cont, &b_ml);
+            b_cont_len = trim_barrier(b_cont, b_cont_len);
+            if (b_cont_len > 0) b_cont_prob = static_cast<double>(cfg.sam_cont_prob);
+        }
+
+        const auto tree = hf::nemochonk::dh16_tree2::build_optimal_2branch_tree(
+            pending, top2, a_cont, a_cont_len, b_cont, b_cont_len, cap_m,
+            static_cast<double>(cfg.alpha_cont_default), b_cont_prob);
+        if (!tree.valid() || !eng.can_verify_tree(tree.M)) return out;
+
+        int64_t acc64[hf::nemochonk::dh16_tree2::kMaxTreeM] = {};
+        int n_acc = 0;
+        const NemoChonkVerifyResult vr = eng.verify_draft_tree(
+            tree, acc64, &n_acc, return_logits, top_logprobs);
+        out.n_accepted = std::clamp(n_acc, 0, static_cast<int>(hf::nemochonk::dh16_tree2::kMaxTreeM));
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[static_cast<size_t>(i)] = static_cast<int32_t>(acc64[i]);
+        }
+        out.next_tok = vr.next_token;
+        out_used_tree = true;
+    } else {
+        (void)eng; (void)pending; (void)draft_buf; (void)dk; (void)max_m;
+        (void)sam; (void)history; (void)trim_barrier; (void)return_logits; (void)top_logprobs;
+    }
+    return out;
+}
 
 template <typename Eng>
 constexpr bool engine_verify_draft_supports_topk_logprobs() noexcept {
@@ -4901,6 +5018,40 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             pen_counts[static_cast<size_t>(it->second)] += 1;
         }
     };
+    // Wave-84 TB: 1-ahead lookahead seed S_{t+1} for NEFON_MTP_INGRAPH_STEP0_DICE=1 (TVD=0 exact).
+    // Strictly dormant when NEFON_MTP_INGRAPH_STEP0_DICE=0 (0 extra splitmix64 calls).
+    bool has_next_round_seed = false;
+    uint64_t next_round_seed = 0ULL;
+    float next_round_seed_temp = 0.0f;
+    float next_round_seed_min_p = 0.0f;
+    int next_round_seed_valid_for_pos = -1;
+    auto invalidate_next_round_seed = [&]() noexcept {
+        has_next_round_seed = false;
+        next_round_seed = 0ULL;
+        next_round_seed_temp = 0.0f;
+        next_round_seed_min_p = 0.0f;
+        next_round_seed_valid_for_pos = -1;
+        engine_set_next_round_dice_seed(engine_, 0ULL, false);
+    };
+    struct NextRoundSeedGuard {
+        decltype(invalidate_next_round_seed)& fn;
+        ~NextRoundSeedGuard() { fn(); }
+    } next_round_seed_guard{invalidate_next_round_seed};
+    invalidate_next_round_seed();
+    auto draw_round_seed = [&]() noexcept -> uint64_t {
+        if (has_next_round_seed) {
+            const uint64_t s = next_round_seed;
+            const bool match =
+                (engine_.current_seq_len() == next_round_seed_valid_for_pos) &&
+                (std::fabs(next_round_seed_temp - params.temperature) <= 1e-7f) &&
+                (std::fabs(next_round_seed_min_p - params.min_p) <= 1e-7f);
+            has_next_round_seed = false;
+            next_round_seed = 0ULL;
+            next_round_seed_valid_for_pos = -1;
+            if (match) return s;
+        }
+        return splitmix64(rng_state);
+    };
     auto make_sample_params = [&](bool in_think_now, int think_used_now, int think_limit_now) -> NemoChonkSampleParams {
         NemoChonkSampleParams sp;
         sp.temperature = params.temperature;
@@ -4910,7 +5061,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         sp.repetition_penalty = params.repetition_penalty;
         sp.presence_penalty = params.presence_penalty;
         sp.frequency_penalty = params.frequency_penalty;
-        sp.rng_seed = splitmix64(rng_state);
+        sp.rng_seed = draw_round_seed();
         sp.penalty_token_ids = pen_ids.empty() ? nullptr : pen_ids.data();
         sp.penalty_token_counts = pen_counts.empty() ? nullptr : pen_counts.data();
         sp.num_penalty_tokens = static_cast<int>(pen_ids.size());
@@ -5532,7 +5683,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         if (!s || !s[0]) return true;
         return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
     }();
+    static const bool evict_utility_v2 = []() {
+        const char* s = hf::env::get("NEFON_EVICT_UTILITY_V2");
+        if (!s || !s[0]) return false;
+        return std::strcmp(s, "0") != 0 && std::strcmp(s, "off") != 0 && std::strcmp(s, "false") != 0;
+    }();
     evict_planner_.capture_guard_enabled = evict_capture_guard;
+    evict_planner_.utility_v2_enabled = evict_utility_v2;
     evict_planner_.reset_session();
     // Wave-78 T2 + Carbon P1-6: key learned cost tables by dynamic hot-VRAM tier cap so
     // lifted NEFON_8M_HOT_VRAM_TIER_TOKENS (e.g. 524K..2M) or 0 (always spilled) map cleanly.
@@ -6566,7 +6723,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     used_gaad = true;
                 } else if (dec.source == DraftSource::Mtp && can_mtp && dec.k >= 1) {
                     ran_mtp_this_step = true;
-                    const int mtp_req_k = dec.is_probe ? 1 : std::min({max_dk, step_mtp_k_cap, dec.k});
+                    const int mtp_req_k = (dec.is_probe && dec.k <= 1) ? 1 : std::min({max_dk, step_mtp_k_cap, dec.k});
                     const auto dm0 = std::chrono::steady_clock::now();
                     dk = draft_mtp_coupled(next_tok, pos, mtp_req_k, draft_buf);
                     const auto dm1 = std::chrono::steady_clock::now();
@@ -6820,10 +6977,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     : 0;
                 const bool verify_return_logits = deepconf_rows_wanted && !step_gpu_topk_lp;
                 if (step_greedy_fast) {
-                    vr = engine_verify_draft(
-                        engine_, next_tok, draft_buf, dk, pos,
-                        /*return_logits=*/verify_return_logits,
-                        verify_topk_lp);
+                    bool used_tree2 = false;
+                    if (ran_mtp_this_step && !step_spec_grammar && !deepconf_rows_wanted) {
+                        const int tree_cap_m = std::min(eff_verify_k + 1, hf::m56::m56_fast_path_enabled() ? 6 : 5);
+                        vr = engine_try_verify_dh16_tree2(
+                            engine_, next_tok, draft_buf, dk, tree_cap_m,
+                            sam_branch_enabled ? &token_sam : nullptr, history,
+                            trim_draft_barrier, verify_return_logits, verify_topk_lp, used_tree2);
+                    }
+                    if (!used_tree2) {
+                        vr = engine_verify_draft(
+                            engine_, next_tok, draft_buf, dk, pos,
+                            /*return_logits=*/verify_return_logits,
+                            verify_topk_lp);
+                    }
                 } else {
                     int64_t draft64[kMaxSpecDraft] = {};
                     for (int i = 0; i < dk; ++i) draft64[i] = static_cast<int64_t>(draft_buf[i]);
@@ -6835,11 +7002,30 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                 rag.fill_row_masks(draft_buf, K, masks, stride_words);
                             });
                     }
+                    const auto& cur_verify_sp = ensure_round_sp();
+                    const bool stage_next_seed =
+                        engine_mtp_ingraph_step0_dice_enabled(engine_) &&
+                        !step_spec_grammar && !has_penalties && params.logit_bias.empty() &&
+                        verify_topk_lp <= 0 && (params.temperature > 1e-6f) && (dk >= 2);
+                    if (stage_next_seed) {
+                        next_round_seed = splitmix64(rng_state);
+                        next_round_seed_temp = params.temperature;
+                        next_round_seed_min_p = params.min_p;
+                        has_next_round_seed = true;
+                        engine_set_next_round_dice_seed(engine_, next_round_seed, true);
+                    } else {
+                        invalidate_next_round_seed();
+                    }
                     const NemoChonkVerifyResult svr = engine_verify_draft_sampled(
                         engine_, next_tok, draft64, dk,
-                        ensure_round_sp(),
+                        cur_verify_sp,
                         /*return_logits=*/verify_return_logits,
                         verify_topk_lp);
+                    if (stage_next_seed && engine_last_verify_ingraph_step0(engine_)) {
+                        next_round_seed_valid_for_pos = engine_.current_seq_len();
+                    } else if (stage_next_seed) {
+                        invalidate_next_round_seed();
+                    }
                     vr.n_accepted = std::clamp(svr.accepted, 0, dk);
                     for (int i = 0; i < vr.n_accepted; ++i) vr.accepted[i] = draft_buf[i];
                     vr.next_tok = svr.next_token;
@@ -7318,6 +7504,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         } else {
             const int dc_topk = (deepconf_active && engine_gpu_topk_lp_enabled(engine_))
                 ? static_cast<int>(dc::kDeepConfMaxTopK) : 0;
+            invalidate_next_round_seed();
             next_tok = static_cast<int64_t>(engine_.eval_step_sampled(
                 next_tok, pos,
                 ensure_round_sp(),

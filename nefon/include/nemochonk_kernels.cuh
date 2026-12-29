@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "nemochonk_dsa_str.hpp"
+#include "nemochonk_dh16_tree2.hpp"
 #include "wide_res_fp24.cuh"
 
 // Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
@@ -773,7 +774,9 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const float* d_pre_ssm_in = nullptr,
     const float* dl_rows_in = nullptr,
     const float* dl_v4_m0_in = nullptr,
-    int dl_max_draft_rows = 0);
+    int dl_max_draft_rows = 0,
+    float* gate_sq_tmp = nullptr,
+    uint32_t* gate_done_tmp = nullptr);
 
 // Wave-76B Frontier 3: single 32-layer mega-kernel committing accepted DeltaLog rows j=0..n_acc-1
 // (corresponding to verify rows m=1..n_acc) in-place onto single-slot SSM and conv state.
@@ -802,6 +805,100 @@ bool launch_gdp_deltalog_commit_all32_ingraph(
     int K,
     int max_draft_rows,
     int H_V, int DK, int DV, int R, int C, int conv_k,
+    cudaStream_t stream);
+
+// Wave-84 Track D: 2-branch speculative tree GDP-H3 decode & DeltaLog commit + DSA tree mask/compact.
+bool launch_gdp_decode_fused_h3_tree(
+    const float* qkv_raw_f32,
+    const float* conv_w_f32,
+    float* conv_state_f32,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* ssm_state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder, int conv_k,
+    cudaStream_t stream,
+    float* conv_state_hist,
+    size_t conv_hist_stride,
+    float* ssm_state_hist,
+    size_t ssm_hist_stride,
+    const int32_t* d_ring_slot,
+    int ring_slots,
+    const float* z_gate_f32,
+    const float* o_norm_w,
+    float norm_eps,
+    float gdp_cder_ratio,
+    float* dl_rows,
+    float* dl_v4_m0,
+    int dl_max_draft_rows,
+    int dl_commit_m0_only,
+    const hf::nemochonk::dh16_tree2::TreeVerifyMeta& tree_meta);
+
+bool launch_gdp_deltalog_commit_tree_all32(
+    float* ssm_state_slot0,
+    float* conv_state_slot0,
+    const float* dl_base,
+    int num_layers,
+    const hf::nemochonk::dh16_tree2::GdpTreePath& tree_path,
+    int max_draft_rows,
+    int H_V, int DK, int DV, int R, int C, int conv_k,
+    cudaStream_t stream);
+
+void launch_dsa_idx_tree_merge_ancestors(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len,
+    const int32_t* d_past_len,
+    int M, int idx_h, int idx_d, int topk,
+    bool idx_int4,
+    const hf::nemochonk::dh16_tree2::TreeVerifyMeta& tree_meta,
+    cudaStream_t stream);
+
+void launch_dsa_sparse_mqa_tree_k4v2(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    int past_len,
+    const int32_t* d_past_len,
+    int M, int n_heads, int D, int topk_cap, float scale,
+    bool eden_unbiased, uint32_t layer_idx,
+    const float* d_head_alpha,
+    const hf::nemochonk::dh16_tree2::TreeVerifyMeta& tree_meta,
+    cudaStream_t stream);
+
+void launch_dsa_sparse_mqa_tree_fp8(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    int past_len,
+    const int32_t* d_past_len,
+    int M, int n_heads, int D, int topk_cap, float scale,
+    const float* d_head_alpha,
+    const hf::nemochonk::dh16_tree2::TreeVerifyMeta& tree_meta,
+    cudaStream_t stream);
+
+void launch_dsa_kv_compact_tree_all_layers(
+    uint8_t* d_kv_cache_base,
+    size_t kv_layer_bytes,
+    size_t kv_row_bytes,
+    uint8_t* d_idx_k_cache_base,
+    size_t idx_layer_bytes,
+    size_t idx_row_bytes,
+    int num_layers,
+    int base_pos,
+    const hf::nemochonk::dh16_tree2::GdpTreePath& tree_path,
     cudaStream_t stream);
 
 // Wave-58 / Opus Package #12 §3: 0-ring-slot GDP-H3 tree-verify kernels (<= 16 nodes).

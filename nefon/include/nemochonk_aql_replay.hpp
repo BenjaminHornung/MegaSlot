@@ -48,6 +48,15 @@ struct AqlCompileOptions {
     uint32_t max_banks_per_wave = 8u;              // matches hf::any_order::kCounterBanks (was effectively 4 via plan_levels)
     bool allow_bank_remap = true;                  // remap colliding done_bank across [0..max_banks_per_wave-1]
     bool fail_closed_on_unremappable_bank = true;  // reject unremappable done_bank >= max_banks_per_wave
+    // Wave-85 opt-in fence optimizations (both default false = conservative Tier-2 fences):
+    // - dedup_post_barrier_system_acquire: in-degree-0 nodes scheduled in waves > 0 (strictly after wave 0's
+    //   SYSTEM acquire + BARRIER=1) omit redundant SYSTEM acquire unless requires_system_acquire / reads_host_updated_inputs.
+    // - elide_gfx11_intra_agent_release: on gfx1100 (where GL0v/GL1 hold zero dirty lines and wave EOP CS_PARTIAL_FLUSH
+    //   drains all stores into coherent shared GL2), elides per-packet RELEASE=AGENT on intermediate non-serializing,
+    //   non-host_visible_output dispatches when append_completion_barrier=true, relying on wave-opener BARRIER=1 + ACQUIRE=AGENT
+    //   (GL0_INV/GL1_INV) and trailing BARRIER_AND RELEASE=SYSTEM.
+    bool dedup_post_barrier_system_acquire = false;
+    bool elide_gfx11_intra_agent_release = false;
 };
 
 // HSA AQL packet type codes (mirrors hsa_packet_type_t in <hsa/hsa.h>).
@@ -499,6 +508,7 @@ struct RingView {
     std::function<uint64_t()> load_write_index;
     std::function<void(uint64_t)> store_write_index_release;
     std::function<void(uint64_t)> ring_doorbell_release;
+    uint64_t* cached_read_index = nullptr; // Optional monotonic read_dispatch_id cache (skips scacquire load when free >= n)
 };
 
 // Emits packets [1..N-1] completely first, writes packet [0] body, publishes packet [0] header
@@ -718,6 +728,8 @@ struct AqlDualQueueCompileOptions {
     bool fail_closed_on_unremappable_bank = true;
     uint32_t max_sync_signals = 1024u;
     uint32_t max_bank_width_per_queue = 4u; // strictly <= 4 banks per queue
+    bool dedup_post_barrier_system_acquire = false;
+    bool elide_gfx11_intra_agent_release = false;
 };
 
 struct AqlDualQueueStats {
@@ -736,6 +748,12 @@ struct AqlDualQueueStats {
     uint32_t required_ring_capacity_q0 = 0;
     uint32_t required_ring_capacity_q1 = 0;
     uint32_t kernarg_slab_bytes = 0;
+    uint32_t acquire_none_count = 0;
+    uint32_t acquire_agent_count = 0;
+    uint32_t acquire_system_count = 0;
+    uint32_t release_none_count = 0;
+    uint32_t release_agent_count = 0;
+    uint32_t release_system_count = 0;
 };
 
 struct AqlDualQueuePacketMeta {
@@ -822,19 +840,22 @@ public:
 #if defined(__linux__) && defined(NEFON_HAS_HSA_RUNTIME)
 struct ReplayQueueOptions {
     // Kernel arguments in VRAM. hipGraph does this whenever the CPU can reach all of VRAM (large BAR); with the slab in
-    // host memory every kernel start waits for a PCIe read instead. Falls back to host memory without a large BAR.
-    bool kernargs_in_vram = false;
+    // host memory every kernel start waits for a PCIe read instead (+2.5..2.7 us/node on gfx1100!). Falls back to host
+    // memory automatically without a CPU-accessible coarse-grained VRAM pool.
+    bool kernargs_in_vram = true;
     // RDNA3 gfx1100 hardware invariant: AQL ring MUST stay in host memory (VRAM ring regresses 20x).
     bool enforce_host_ring_only = true;
-    // Wave-81 Track 2 opt-in features (all default false = exact legacy behavior).
+    // Wave-81/85 runtime options:
     bool use_shared_queue_pool = false;    // NEFON_AQL_SHARED_QUEUE_POOL=1
-    bool skip_clean_kernarg_flush = false; // Dirty-flagged VRAM PCIe BAR flush skip on immutable replays
+    bool skip_clean_kernarg_flush = true;  // Dirty-flagged VRAM PCIe BAR flush skip on immutable replays
     bool use_adaptive_wait = false;        // NEFON_AQL_ADAPTIVE_WAIT=1
+    uint8_t fence_opt_level = 0u;          // NEFON_AQL_FENCE_OPT (0=conservative, 1=sys-acq dedup, 2=gfx11 GL2 rel elide)
 
     static constexpr ReplayQueueOptions recommended_rdna3() noexcept {
         ReplayQueueOptions o{};
         o.kernargs_in_vram = true;
         o.enforce_host_ring_only = true;
+        o.skip_clean_kernarg_flush = true;
         return o;
     }
 };
@@ -964,6 +985,7 @@ private:
     uint32_t min_ring_capacity_ = kMinRecommendedRingCapacity;
     uint64_t last_pooled_queue_uid_ = 0;
     uint64_t active_pooled_queue_uid_ = 0;
+    uint64_t cached_read_index_ = 0;
     QueueLifecycleGuard lifecycle_{};
     aql2_w81::KernargSlabFlushTracker kernarg_flush_{};
     aql2_w81::AdaptiveWaitTracker adaptive_wait_{};
@@ -1007,19 +1029,34 @@ public:
     void* kernarg_slab() const noexcept { return kernarg_slab_; }
     size_t kernarg_slab_bytes() const noexcept { return kernarg_slab_bytes_; }
     bool kernargs_in_vram() const noexcept { return kernargs_in_vram_; }
+    bool uses_adaptive_wait() const noexcept { return use_adaptive_wait_; }
     uint64_t master_completion_handle() const noexcept { return master_signal_.handle; }
     const std::vector<uint64_t>& sync_signal_handles() const noexcept { return sync_handles_; }
+
+    void mark_kernarg_slab_dirty() noexcept { kernarg_flush_.mark_dirty(); }
+    const aql2_w81::KernargFlushStats& kernarg_flush_stats() const noexcept { return kernarg_flush_.stats(); }
+    const aql2_w81::AdaptiveWaitStats& adaptive_wait_stats() const noexcept { return adaptive_wait_.stats(); }
 
     bool reset_signals(std::string* err = nullptr) noexcept;
     DualEmitResult emit_dual_batch(const AqlDualQueuePlan& plan) noexcept;
     bool wait_completion(uint64_t timeout_ns = kDefaultWaitTimeoutNs,
                          hsa_signal_value_t expected = 0,
                          std::string* err = nullptr) noexcept;
+    bool wait_completion_adaptive(aql2_w81::GraphKind kind,
+                                  uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                  hsa_signal_value_t expected = 0,
+                                  std::string* err = nullptr) noexcept;
 
 private:
     bool hsa_initialized_by_us_ = false;
+    bool skip_clean_kernarg_flush_ = false;
+    bool use_adaptive_wait_ = false;
     bool unquiesced_leaked_ = false;
+    uint64_t cached_read_index_main_ = 0;
+    uint64_t cached_read_index_aux_ = 0;
     QueueLifecycleGuard lifecycle_{};
+    aql2_w81::KernargSlabFlushTracker kernarg_flush_{};
+    aql2_w81::AdaptiveWaitTracker adaptive_wait_{};
     uint64_t timestamp_freq_hz_ = 0;
     PciBdf matched_pci_{};
     hsa_agent_t gpu_agent_{};
@@ -1070,6 +1107,7 @@ public:
                      std::string* err = nullptr) noexcept;
 
     bool is_ready() const noexcept;
+    bool kernargs_in_vram() const noexcept;
     AqlReplayMode active_mode() const noexcept { return mode_; }
     const AqlReplayPlan& single_plan() const noexcept { return single_plan_; }
     const AqlDualQueuePlan& dual_plan() const noexcept { return dual_plan_; }

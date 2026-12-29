@@ -293,7 +293,7 @@ static void test_patch_j_argmax_level() {
         items[0] = {{{r_ffn_in, false}, {r_sh_inter, true}, {r_sc_sh, true}}, true, 384 * 256};
         // 1: Shexp W2 (reads sh_inter, writes sh_out, sc_sh) -> base level 2
         items[1] = {{{r_sh_inter, false}, {r_sh_out, true}, {r_sc_sh, true}}, true, 384 * 256};
-        info[1] = {TailRole::Producer, reinterpret_cast<const void*>(r_sh_out.lo), {}, 4, 24};
+        info[1] = {TailRole::Producer, TailUpdateKind::None, reinterpret_cast<const void*>(r_sh_out.lo), {}, 4, 24};
         // 2: moe_finish (reads moe_in, writes moe_out) -> base level 1 (independent of Shexp W1/W2!)
         items[2] = {{{r_moe_in, false}, {r_moe_out, true}}, true, 256 * 256};
         // 3: exl3_rmsnorm_prerot (reads moe_out, writes prerot) -> base level 2? Wait: make moe_finish lv 1, routed_up directly reads moe_out or prerot:
@@ -303,10 +303,10 @@ static void test_patch_j_argmax_level() {
         items[3] = {{{r_moe_out, false}, {r_prerot, true}}, true, 32 * 256};
         // 4: routed_up (reads prerot, writes rt_out, sc_rt/sc_sh)
         items[4] = {{{r_prerot, false}, {r_rt_out, true}, {shared_scratch ? r_sc_sh : r_sc_rt, true}}, true, 144 * 256};
-        info[4] = {TailRole::Producer, reinterpret_cast<const void*>(r_rt_out.lo), {}, 4, 24};
+        info[4] = {TailRole::Producer, TailUpdateKind::None, reinterpret_cast<const void*>(r_rt_out.lo), {}, 4, 24};
         // 5: wide_res_write_and_dual_read (reads sh_out, rt_out; writes streams, out1, out2)
         items[5] = {{{r_sh_out, false}, {r_rt_out, false}, {r_streams, true}, {r_out1, true}, {r_out2, true}}, true, 4 * 256};
-        info[5] = {TailRole::Update, nullptr, {reinterpret_cast<const void*>(r_sh_out.lo), reinterpret_cast<const void*>(r_rt_out.lo)}, 4, 0};
+        info[5] = {TailRole::Update, TailUpdateKind::DualRead, nullptr, {reinterpret_cast<const void*>(r_sh_out.lo), reinterpret_cast<const void*>(r_rt_out.lo)}, 4, 0};
         // 6: next block consumer reading out1
         items[6] = {{{r_out1, false}, {r_out2, false}}, true, 64 * 256};
         // Add a preamble producer for r_ffn_in so Shexp W1 is at level 2 and Shexp W2 is at level 3 (matching L+2 / L+3!)

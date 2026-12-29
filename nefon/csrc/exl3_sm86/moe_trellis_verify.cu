@@ -612,7 +612,15 @@ void launch_exl3_linear_decode_with_partials(
 
     // Native-Linux pack / L: split-K and reduction in one kernel, which can then carry LoRA and residual update as its tail.
     // The splits are the same, and the partial sums are added in the same order, so the bits are the same.
-    if (k_grid > 1 && out_fp32 && M <= 8 && any_order::lora_tail_enabled() && (w.in_features & 127) == 0 && (w.out_features & 127) == 0 &&
+    // Wave-84 Track A (NEFON_V4_W84_FUSED_M4=1): also fuse routed_up (768->3072) split-K + reduce for V4 M=4..6,
+    // eliminating 16 wht128_reduce_out_svh_kernel launches/step with identical sum_in_order=true bit parity.
+    static const bool w84_fused_m4 = []() {
+        const char* s = hf::env::get("NEFON_V4_W84_FUSED_M4");
+        return s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    const bool w84_routed_up_fuse =
+        w84_fused_m4 && M >= 4 && M <= 6 && w.in_features == 768 && w.out_features == 3072;
+    if (k_grid > 1 && out_fp32 && M <= 8 && (any_order::lora_tail_enabled() || w84_routed_up_fuse) && (w.in_features & 127) == 0 && (w.out_features & 127) == 0 &&
         ((w.in_features >> 7) % k_grid) == 0 && n_blocks128 <= EXL3_SPLITK_MAX_BLK128) {
         const size_t smem = exl3_opt1_smem_x(M, w.in_features / k_grid, 8, true, k_grid);
         const Exl3VerifyFfnW2Args a{w, const_cast<half*>(x_rot), partials_buf, y_f32, w.in_features, w.out_features, dim3(n_blocks128, k_grid), smem,

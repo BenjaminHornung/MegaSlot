@@ -192,6 +192,8 @@ if(NEFON_USE_HIP)
     set_source_files_properties(
         csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
         csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
+        csrc/nemochonk/nemochonk_prefill_box64.cu
+        csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_mflashkv_gpu.cu
         PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
     )
@@ -219,6 +221,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
         csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
+        csrc/nemochonk/nemochonk_prefill_box64.cu
+        csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         PROPERTIES
             LANGUAGE HIP
@@ -255,6 +259,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
         csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
+        csrc/nemochonk/nemochonk_prefill_box64.cu
+        csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
@@ -1755,6 +1761,11 @@ if(BUILD_TESTING)
     target_include_directories(test_w79b_lmhead_dh16_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w79b_lmhead_dh16_cpu COMMAND test_w79b_lmhead_dh16_cpu)
 
+    add_executable(test_w85_longctx_prefill_box64_cpu tests/test_w85_longctx_prefill_box64_cpu.cpp)
+    target_include_directories(test_w85_longctx_prefill_box64_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w85_longctx_prefill_box64_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w85_longctx_prefill_box64_cpu COMMAND test_w85_longctx_prefill_box64_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
     # CPU-only: Wave-81 GDP-H3 48-CTA SplitHalfDV/FusedHalfDV48 & Router+MoE-Plan(+PreRot) parity (54.26M checks).
     add_executable(test_w81_gdp_router_fuse_cpu tests/test_w81_gdp_router_fuse_cpu.cpp)
     target_include_directories(test_w81_gdp_router_fuse_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1791,6 +1802,14 @@ if(BUILD_TESTING)
     target_include_directories(test_w81_aql2_zerosync_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(test_w81_aql2_zerosync_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w81_aql2_zerosync_cpu COMMAND test_w81_aql2_zerosync_cpu)
+
+    # CPU-only: Wave-85 AQL-2/AQL-3 silicon regression root-cause & beat-hipGraph verification suite.
+    add_executable(test_w85_aql2_beat_hipgraph_cpu
+        tests/test_w85_aql2_beat_hipgraph_cpu.cpp
+        csrc/nemochonk/nemochonk_aql_replay.cpp)
+    target_include_directories(test_w85_aql2_beat_hipgraph_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w85_aql2_beat_hipgraph_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w85_aql2_beat_hipgraph_cpu COMMAND test_w85_aql2_beat_hipgraph_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
     # CPU-only: Astra 6.3 W81 P0/P1 fixes (mFlashKV CTA-flush race, AQL-2 pool quiesce + 3-state, graph_any_order basename).
     add_executable(test_w81_astra_p0_mflash_aql_cpu
@@ -1931,6 +1950,58 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     target_link_libraries(test_w83_opticpak_nopefas_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w83_opticpak_nopefas_cpu COMMAND test_w83_opticpak_nopefas_cpu)
+
+    # CPU-only: Wave-84 Track A V4 3x1 M=4..6 single-launch BF16 fused micro-loop + barrier replay.
+    add_executable(test_w84_v4_m4_sub11ms_cpu tests/test_w84_v4_m4_sub11ms_cpu.cpp)
+    target_include_directories(test_w84_v4_m4_sub11ms_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w84_v4_m4_sub11ms_cpu COMMAND test_w84_v4_m4_sub11ms_cpu)
+
+    # CPU-only: Wave-84 Track B S_{t+1} pre-staged Step-0 DICE seed (TVD=0) + NEFON_EVICT_UTILITY_V2 M=2-trap fix.
+    add_executable(test_w84_step0_dice_evict_cpu tests/test_w84_step0_dice_evict_cpu.cpp)
+    target_include_directories(test_w84_step0_dice_evict_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w84_step0_dice_evict_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w84_step0_dice_evict_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w84_step0_dice_evict_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w84_step0_dice_evict_cpu COMMAND test_w84_step0_dice_evict_cpu)
+
+    # CPU-only: Wave-84 Track C NoPE-FAS-KV GPU Priority-CLOCK + B=2..4 slot-0 DeltaLog-GDP3 + W49A reserve.
+    add_executable(test_w84_nopefas_gpu_and_b4_deltalog_cpu tests/test_w84_nopefas_gpu_and_b4_deltalog_cpu.cpp)
+    target_include_directories(test_w84_nopefas_gpu_and_b4_deltalog_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w84_nopefas_gpu_and_b4_deltalog_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w84_nopefas_gpu_and_b4_deltalog_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w84_nopefas_gpu_and_b4_deltalog_cpu PRIVATE hip::host Threads::Threads)
+    else()
+        target_link_libraries(test_w84_nopefas_gpu_and_b4_deltalog_cpu PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME test_w84_nopefas_gpu_and_b4_deltalog_cpu COMMAND test_w84_nopefas_gpu_and_b4_deltalog_cpu)
+
+    # CPU-only: Wave-84 Track D Hybrid 2-branch DH16/SAM speculative tree verification (TVD=0).
+    add_executable(test_w84_dh16_2branch_tree_cpu tests/test_w84_dh16_2branch_tree_cpu.cpp)
+    target_include_directories(test_w84_dh16_2branch_tree_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w84_dh16_2branch_tree_cpu COMMAND test_w84_dh16_2branch_tree_cpu)
+
+    # CPU-only: Wave-84 Track E Non-Hot MoE W1 Direct-IU8 BM128/BM64 + 4-band LPT ordering.
+    add_executable(test_w84_prefill_nonhot_moe_cpu tests/test_w84_prefill_nonhot_moe_cpu.cpp)
+    target_include_directories(test_w84_prefill_nonhot_moe_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w84_prefill_nonhot_moe_cpu COMMAND test_w84_prefill_nonhot_moe_cpu)
+
+    # CPU-only: Wave-85 Track 2 V4 3x2 rtr_ro Full P0-B Day-1 parity (208/208 tensors).
+    add_executable(test_w85_v4_p0b_full_parity_cpu tests/test_w85_v4_p0b_full_parity_cpu.cpp)
+    target_include_directories(test_w85_v4_p0b_full_parity_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w85_v4_p0b_full_parity_cpu COMMAND test_w85_v4_p0b_full_parity_cpu)
+
+    # CPU-only: Wave-85 Track 3 EAGLE-3 WideRes-Tap MTP-v5 contract & parity.
+    add_executable(test_w85_eagle3_wideres_tap_cpu tests/test_w85_eagle3_wideres_tap_cpu.cpp)
+    target_include_directories(test_w85_eagle3_wideres_tap_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w85_eagle3_wideres_tap_cpu COMMAND test_w85_eagle3_wideres_tap_cpu)
+    set_tests_properties(test_w85_eagle3_wideres_tap_cpu PROPERTIES ENVIRONMENT "W85_SRC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/..")
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

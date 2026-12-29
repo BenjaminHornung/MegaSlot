@@ -2,6 +2,7 @@
 #include "nemochonk_moe_pool_internal.cuh"
 #undef NC_POOL_PREFILL
 #include "nemochonk_w81_gdp_router.cuh"
+#include "nemochonk_w84_prefill_moe_plan.hpp"
 
 
 namespace hf {
@@ -70,6 +71,30 @@ bool launch_exl3_moe_w1_iu8_bm128(
     int FF, int L, int K, int E,
     int grid_u,
     bool a1_int8_out,
+    float clamp_scale,
+    cudaStream_t stream);
+
+bool exl3_moe_w1_iu8_bm64_eligible(int FF, int L, int E, int grid_u) noexcept;
+
+bool launch_exl3_moe_w1_iu8_bm64(
+    const float* x_f32,
+    half* x_rot_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w1_trellis,
+    size_t off_w1_svh,
+    size_t off_w1_suh,
+    size_t off_w2_suh,
+    half* a1_blk,
+    int FF, int L, int K, int E,
+    int grid_u,
     float clamp_scale,
     cudaStream_t stream);
 
@@ -1646,7 +1671,8 @@ void nemochonk_exl3_moe_build_tile_groups_kernel(
     int mt = 0,
     bool pair_hot = false,
     int hot_min_pairs = EXL3_PF_HOT_MIN_PAIRS,
-    bool combine_non_hot = false)
+    bool combine_non_hot = false,
+    bool lpt_bkt_sort = false)
 {
     const int lane = threadIdx.x;
     const int nt = *num_tiles_ptr;
@@ -1685,19 +1711,50 @@ void nemochonk_exl3_moe_build_tile_groups_kernel(
                 return ((tile_ord[i] - (e == e0 ? ord0 : 0)) & 1) == 0;
             };
             int n_bkt[EXL3_PF_BUCKETS] = {0, 0, 0};
-            for (int i0 = start_t; i0 < t; i0 += 32) {
-                const int i = i0 + lane;
-                int b = -1;
-                if (i < t) {
-                    if (pair_first(i))           b = 2;
-                    else if (!pair_first(i - 1)) b = combine_non_hot ? 0 : ((tile_cnt[i] > 64) ? 1 : 0);
-                }
-                for (int k = 0; k < EXL3_PF_BUCKETS; ++k) {
-                    const uint32_t mask = nc_warp_ballot32(b == k);
-                    if (b == k) {
-                        out_bkt_idx[(g * EXL3_PF_BUCKETS + k) * mt + n_bkt[k] + __popc(mask & ((1u << lane) - 1u))] = i;
+            if (lpt_bkt_sort) {
+                const int n_bands = combine_non_hot ? 4 : 2;
+                for (int band = 0; band < n_bands; ++band) {
+                    for (int i0 = start_t; i0 < t; i0 += 32) {
+                        const int i = i0 + lane;
+                        int b = -1;
+                        if (i < t) {
+                            if (pair_first(i)) {
+                                if (band < 2 && w84::w84_lpt_band_bm256(tile_cnt[i + 1]) == band) b = 2;
+                            } else if (!pair_first(i - 1)) {
+                                const int c0 = tile_cnt[i];
+                                if (combine_non_hot) {
+                                    if (w84::w84_lpt_band_nonhot(c0, true) == band) b = 0;
+                                } else {
+                                    const int bk = (c0 > 64) ? 1 : 0;
+                                    if (band < 2 && w84::w84_lpt_band_nonhot(c0, false) == band) b = bk;
+                                }
+                            }
+                        }
+                        for (int k = 0; k < EXL3_PF_BUCKETS; ++k) {
+                            if (k == 2 && band >= 2) continue;
+                            const uint32_t mask = nc_warp_ballot32(b == k);
+                            if (b == k) {
+                                out_bkt_idx[(g * EXL3_PF_BUCKETS + k) * mt + n_bkt[k] + __popc(mask & ((1u << lane) - 1u))] = i;
+                            }
+                            n_bkt[k] += __popc(mask);
+                        }
                     }
-                    n_bkt[k] += __popc(mask);
+                }
+            } else {
+                for (int i0 = start_t; i0 < t; i0 += 32) {
+                    const int i = i0 + lane;
+                    int b = -1;
+                    if (i < t) {
+                        if (pair_first(i))           b = 2;
+                        else if (!pair_first(i - 1)) b = combine_non_hot ? 0 : ((tile_cnt[i] > 64) ? 1 : 0);
+                    }
+                    for (int k = 0; k < EXL3_PF_BUCKETS; ++k) {
+                        const uint32_t mask = nc_warp_ballot32(b == k);
+                        if (b == k) {
+                            out_bkt_idx[(g * EXL3_PF_BUCKETS + k) * mt + n_bkt[k] + __popc(mask & ((1u << lane) - 1u))] = i;
+                        }
+                        n_bkt[k] += __popc(mask);
+                    }
                 }
             }
             if (lane == 0) {
@@ -4289,6 +4346,16 @@ static bool nc_exl3_env_moe_pf_w2_iu8_215() noexcept {
 
 static bool nc_exl3_env_moe_pf_w2_iu8_215_unified() noexcept {
     static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W2_IU8_215_UNIFIED", false);
+    return v;
+}
+
+static bool nc_exl3_env_moe_pf_w1_iu8_bm128() noexcept {
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W1_IU8_BM128", false);
+    return v;
+}
+
+static bool nc_exl3_env_moe_pf_w84_opt() noexcept {
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W84_OPT", false);
     return v;
 }
 
@@ -11606,9 +11673,17 @@ static inline void nc_exl3_wmma_prefill_body(
                 ((w2_mode == 15) || (w2_mode == 2) ||
                  (w2_mode == 215 && offsetof(Exl3MoeExpertDev, w2_bits) != 0));
             const bool use_bm256 = (env_bm256 || w2_iu8_215_unified_shape) && use_tm128 && use_bf && w1_mode != 0 && w2_mode != 0;
+            // Wave-84 Track E: NEFON_EXL3_MOE_PF_W1_IU8_BM128=1 promotes eligible W1=2-bit layers
+            // to 3-bucket BM=256/128/64 so non-hot tiles take compact BM=128 (32 KiB) & BM=64 (24 KiB, 256T)
+            // Direct-IU8 kernels while W2 stays on its proven FP16 db_w2<128/64> kernels.
+            const bool w1_iu8_bm128_3bkt_shape =
+                nc_exl3_env_moe_pf_w1_iu8_bm128() && !use_nblock_outer && use_bm256 &&
+                (w1_mode == 2) && (FF == 4096) && (L == 768) &&
+                hf::exl3_moe_w1_iu8_bm64_eligible(FF, L, E, bkt_tiles_grid);
+            const bool use_w84_lpt = nc_exl3_env_moe_pf_w84_opt();
             // With BM=256, default/0/2 run 2 buckets (bucket 2 = BM=256, bucket 0 = combined BM=128/64);
-            // explicit NEFON_EXL3_MOE_PF_SPLIT_BM=3 or Wave-80 unified W2 keeps the 3-bucket BM=256/128/64 split.
-            const bool bm256_3bkt      = use_bm256 && ((env_split_bm == 3) || w2_iu8_215_unified_shape);
+            // explicit NEFON_EXL3_MOE_PF_SPLIT_BM=3, Wave-80 unified W2, or Wave-84 W1_IU8_BM128 keeps 3-bucket.
+            const bool bm256_3bkt      = use_bm256 && ((env_split_bm == 3) || w2_iu8_215_unified_shape || w1_iu8_bm128_3bkt_shape);
             const int  split_bm        = !use_tm128 ? 0 : (use_bm256 ? (bm256_3bkt ? 3 : 2) : env_split_bm);
             const bool combine_non_hot = use_bm256 && !bm256_3bkt;
             const int  max_pair_tiles  = std::max(1, mt / 2);
@@ -11650,7 +11725,7 @@ static inline void nc_exl3_wmma_prefill_body(
                     max_groups, static_cast<int>(gp),
                     split_bm ? d_tile_e : nullptr, split_bm ? d_tile_ord : nullptr,
                     split_bm ? d_bkt_cnt : nullptr, split_bm ? d_bkt_idx : nullptr, mt,
-                    use_bm256, hot_min_pairs, combine_non_hot);
+                    use_bm256, hot_min_pairs, combine_non_hot, use_w84_lpt);
                 HF_CUDA_CHECK(cudaPeekAtLastError());
             });
             if (subprof_on && split_bm) {
@@ -11717,11 +11792,22 @@ static inline void nc_exl3_wmma_prefill_body(
                     // true predicate guarantees a true return and the FP16 prerot can be skipped
                     // for bucket(0) as well.
                     const auto b0_pre = bucket(0);
+                    const auto b1_pre = bucket(1);
+                    const bool use_w1_iu8_b1 = use_w1_iu8 && bm256_3bkt &&
+                                               nc_exl3_env_moe_pf_w1_iu8_bm128() &&
+                                               (bkt_tiles_grid > 0) &&
+                                               (b1_pre.num_uniq != nullptr) && (b1_pre.uniq_e != nullptr) &&
+                                               (b1_pre.uniq_cnt != nullptr) && (b1_pre.uniq_base != nullptr) &&
+                                               (b1_pre.uniq_pairs != nullptr) &&
+                                               hf::exl3_moe_w1_iu8_bm128_eligible(FF, L, E, bkt_tiles_grid);
+                    const bool w1_b0_is_bm64 = bm256_3bkt && nc_exl3_env_moe_pf_w1_iu8_bm128();
                     const bool use_w1_iu8_b0 = use_w1_iu8 && (b0_grid > 0) &&
                                                (b0_pre.num_uniq != nullptr) && (b0_pre.uniq_e != nullptr) &&
                                                (b0_pre.uniq_cnt != nullptr) && (b0_pre.uniq_base != nullptr) &&
                                                (b0_pre.uniq_pairs != nullptr) &&
-                                               hf::exl3_moe_w1_iu8_bm128_eligible(FF, L, E, b0_grid);
+                                               (w1_b0_is_bm64
+                                                   ? hf::exl3_moe_w1_iu8_bm64_eligible(FF, L, E, b0_grid)
+                                                   : hf::exl3_moe_w1_iu8_bm128_eligible(FF, L, E, b0_grid));
                     sp_sort += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
                         auto prerot_f16 = [&](const Exl3GroupPlanView& pv, int grid_u) {
                             nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(grid_u, L >> 7), 256, 0, compute_stream>>>(
@@ -11736,15 +11822,14 @@ static inline void nc_exl3_wmma_prefill_body(
                         // !pair_first(i - 1)), so buckets 2 / 1 / 0 tile the group exactly once and
                         // {1, 0} is precisely the set the INT8 prerot does not touch. No gap, no
                         // overlap, and bucket(2)'s FP16 slot bytes are simply never written.
-                        // P3 extends the same argument to bucket(0): when its BM=128 Direct-IU8
-                        // arm runs, exl3_moe_w1_prerot_x_i8_kernel<1> rotates AND quantises those
-                        // entries, so the FP16 prerot shrinks to bucket(1) alone (or to nothing at
-                        // all when combine_non_hot put every non-hot tile into bucket(0)).
+                        // P3 + Wave-84 extend the same argument to bucket(1) (BM=128) and bucket(0)
+                        // (BM=64 in 3bkt mode, BM=128 in 2bkt mode), shrinking FP16 prerot to empty
+                        // when all 3 buckets run Direct-IU8.
                         if (bm256_3bkt) {
-                            prerot_f16(bucket(1), bkt_tiles_grid);
-                            if (!use_w1_iu8_b0) prerot_f16(bucket(0), bkt_tiles_grid);
+                            if (!use_w1_iu8_b1) prerot_f16(b1_pre, bkt_tiles_grid);
+                            if (!use_w1_iu8_b0) prerot_f16(b0_pre, bkt_tiles_grid);
                         } else if (!use_w1_iu8_b0) {
-                            prerot_f16(bucket(0), grp_tiles_grid);
+                            prerot_f16(b0_pre, grp_tiles_grid);
                         }
                     });
 
@@ -11873,27 +11958,64 @@ static inline void nc_exl3_wmma_prefill_body(
                                         w1_db(bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
                                     }
                                 }
+                                bool b1_done = false;
                                 if (bm256_3bkt) {
-                                    w1_db(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
+                                    if (use_w1_iu8_b1) {
+                                        b1_done = hf::launch_exl3_moe_w1_iu8_bm128(
+                                            x_slice, d_x_rot_grp, b1_pre.num_uniq, b1_pre.uniq_idx,
+                                            b1_pre.uniq_e, b1_pre.uniq_cnt, b1_pre.uniq_base,
+                                            b1_pre.uniq_pairs, EXL3_PF_TILE_M_128,
+                                            reinterpret_cast<const uint8_t*>(d_experts),
+                                            sizeof(Exl3MoeExpertDev),
+                                            offsetof(Exl3MoeExpertDev, w1_trellis),
+                                            offsetof(Exl3MoeExpertDev, w1_svh),
+                                            offsetof(Exl3MoeExpertDev, w1_suh),
+                                            offsetof(Exl3MoeExpertDev, w2_suh),
+                                            d_a1_rot_grp, FF, L, K, E, bkt_tiles_grid,
+                                            /*a1_int8_out=*/false, clamp_scale_pf, compute_stream);
+                                    }
+                                    if (!b1_done) {
+                                        if (use_w1_iu8_b1) {
+                                            nemochonk_exl3_moe_prefill_prerot_x_kernel<EXL3_PF_TILE_M_128, false><<<dim3(bkt_tiles_grid, L >> 7), 256, 0, compute_stream>>>(
+                                                x_slice, b1_pre, d_experts, d_x_rot_grp, L, K, E);
+                                            HF_CUDA_CHECK(cudaPeekAtLastError());
+                                        }
+                                        w1_db(b1_pre, bkt_tiles_grid, std::integral_constant<int, 128>{});
+                                    }
                                 }
                                 // bucket(0) keeps FP16 a1 either way: only bucket(2) feeds the IU8
                                 // W2 kernel, so a1_int8_out is hard-false here and the FP16 w2_db
                                 // below reads exactly the halves it always did.
                                 bool b0_done = false;
                                 if (use_w1_iu8_b0) {
-                                    b0_done = hf::launch_exl3_moe_w1_iu8_bm128(
-                                        x_slice, d_x_rot_grp, b0_pre.num_uniq, b0_pre.uniq_idx,
-                                        b0_pre.uniq_e, b0_pre.uniq_cnt, b0_pre.uniq_base,
-                                        b0_pre.uniq_pairs, EXL3_PF_TILE_M_128,
-                                        reinterpret_cast<const uint8_t*>(d_experts),
-                                        sizeof(Exl3MoeExpertDev),
-                                        offsetof(Exl3MoeExpertDev, w1_trellis),
-                                        offsetof(Exl3MoeExpertDev, w1_svh),
-                                        offsetof(Exl3MoeExpertDev, w1_suh),
-                                        offsetof(Exl3MoeExpertDev, w2_suh),
-                                        d_a1_rot_grp, FF, L, K, E, b0_grid,
-                                        /*a1_int8_out=*/false, clamp_scale_pf, compute_stream);
-                                    if (subprof_on && b0_done) sp_w1_i8_b0 = 1;
+                                    b0_done = w1_b0_is_bm64
+                                        ? hf::launch_exl3_moe_w1_iu8_bm64(
+                                            x_slice, d_x_rot_grp, b0_pre.num_uniq, b0_pre.uniq_idx,
+                                            b0_pre.uniq_e, b0_pre.uniq_cnt, b0_pre.uniq_base,
+                                            b0_pre.uniq_pairs, EXL3_PF_TILE_M_128,
+                                            reinterpret_cast<const uint8_t*>(d_experts),
+                                            sizeof(Exl3MoeExpertDev),
+                                            offsetof(Exl3MoeExpertDev, w1_trellis),
+                                            offsetof(Exl3MoeExpertDev, w1_svh),
+                                            offsetof(Exl3MoeExpertDev, w1_suh),
+                                            offsetof(Exl3MoeExpertDev, w2_suh),
+                                            d_a1_rot_grp, FF, L, K, E, b0_grid,
+                                            clamp_scale_pf, compute_stream)
+                                        : hf::launch_exl3_moe_w1_iu8_bm128(
+                                            x_slice, d_x_rot_grp, b0_pre.num_uniq, b0_pre.uniq_idx,
+                                            b0_pre.uniq_e, b0_pre.uniq_cnt, b0_pre.uniq_base,
+                                            b0_pre.uniq_pairs, EXL3_PF_TILE_M_128,
+                                            reinterpret_cast<const uint8_t*>(d_experts),
+                                            sizeof(Exl3MoeExpertDev),
+                                            offsetof(Exl3MoeExpertDev, w1_trellis),
+                                            offsetof(Exl3MoeExpertDev, w1_svh),
+                                            offsetof(Exl3MoeExpertDev, w1_suh),
+                                            offsetof(Exl3MoeExpertDev, w2_suh),
+                                            d_a1_rot_grp, FF, L, K, E, b0_grid,
+                                            /*a1_int8_out=*/false, clamp_scale_pf, compute_stream);
+                                    if (subprof_on && b0_done) {
+                                        sp_w1_i8_b0 = (b1_done && w1_b0_is_bm64) ? 2 : 1;
+                                    }
                                 }
                                 if (!b0_done) {
                                     // Unreachable by construction (same mirror discipline as

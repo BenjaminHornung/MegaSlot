@@ -712,6 +712,29 @@ int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
     const float* d_nowait_strength = nullptr);
+
+// Wave-84 Track D: Single-row DH16 greedy argmax + exact top-2 extraction in the SAME
+// 2-stage launch (0 extra kernel launches; 3 KiB static BSS partial buffer, graph-safe).
+int launch_draft_head_16k_argmax_top2_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int D, int draft_vocab,
+    int32_t* d_argmax1_global_out,
+    float* d_prob1_out,
+    int32_t* d_argmax2_global_out,
+    float* d_prob2_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_logit_delta = nullptr,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -831,6 +854,27 @@ int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     float gate_a = 0.0f,
     float gate_b0 = 0.0f,
     bool spec_always_d0 = false,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr);
+
+int launch_draft_head_16k_argmax_top2_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int D, int draft_vocab,
+    int32_t* d_argmax1_global_out,
+    float* d_prob1_out,
+    int32_t* d_argmax2_global_out,
+    float* d_prob2_out,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_logit_delta = nullptr,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
     const float* d_nowait_strength = nullptr);
@@ -1031,6 +1075,32 @@ inline int launch_draft_head_16k_dice_argmax_prob(
     (void)dice_row_seed_stride; (void)d_logit_delta;
     (void)d_dice_min_p_logs; (void)dice_min_p_log; (void)dice_prob_mode;
     (void)d_nowait_local_ids; (void)d_nowait_count; (void)d_nowait_strength;
+    return -1;
+}
+
+inline int launch_draft_head_16k_argmax_top2_prob(
+    const void* d_weights,
+    int format_code,
+    const float* d_row_scale,
+    const uint32_t* d_local_to_global,
+    const float* d_h_in,
+    int D, int draft_vocab,
+    int32_t* d_argmax1_global_out,
+    float* d_prob1_out,
+    int32_t* d_argmax2_global_out,
+    float* d_prob2_out,
+    StreamHandle stream = nullptr,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    const int32_t* d_early_stop = nullptr,
+    const float* d_logit_delta = nullptr) noexcept {
+    (void)d_weights; (void)format_code; (void)d_row_scale; (void)d_local_to_global;
+    (void)d_h_in; (void)D; (void)draft_vocab;
+    (void)d_argmax1_global_out; (void)d_prob1_out;
+    (void)d_argmax2_global_out; (void)d_prob2_out;
+    (void)stream; (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2;
+    (void)d_early_stop; (void)d_logit_delta;
     return -1;
 }
 

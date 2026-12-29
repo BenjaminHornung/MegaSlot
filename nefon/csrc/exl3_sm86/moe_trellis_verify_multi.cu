@@ -932,7 +932,7 @@ static __device__ __forceinline__ void exl3_multi_k4_bf_pp(
 
 // Multi-Output Split-K with Per-Split LDS-WHT-in (or PREROT_IN shared-x pre-rotated input)
 // (+ optional Deterministic Last-CTA Epilogue, y_row_stride, and W74 bias-free 4b swizzled s_x!)
-template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false, bool BIASFREE_4B = false, bool OPT1 = false>
+template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false, bool BIASFREE_4B = false, bool OPT1 = false, bool W85_PIPE = false>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_multi_splitk_f32_lds_kernel(
     const float* __restrict__ x_f32, // [M, K] (when !PREROT_IN) or half [count, M, K] (when PREROT_IN)
@@ -949,6 +949,9 @@ void exl3_multi_splitk_f32_lds_kernel(
     static_assert(!OPT1 || (!BIASFREE_4B && NW_CTA == 8 && !M_EQ_1 && (BITS == 4 || BITS == 5 || BITS == 8) &&
                             FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
                   "OPT1 requires !BIASFREE_4B (W79B regression guard), NW_CTA=8, BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
+    static_assert(!W85_PIPE || (!OPT1 && !BIASFREE_4B && NW_CTA == 8 && !M_EQ_1 && (BITS == 4 || BITS == 5 || BITS == 8) &&
+                                FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
+                  "W85_PIPE requires !OPT1, !BIASFREE_4B, NW_CTA=8, BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
     constexpr int BF_M = BIASFREE_4B ? HIP_M_CAP : 1;
     constexpr int SWIZ_M = (HIP_M_CAP == 3) ? 4 : ((HIP_M_CAP == 5) ? 6 : HIP_M_CAP);
     extern __shared__ half s_x[]; // [M * slice_K] (or swizzled [n_kt_slice][4][SWIZ_M][2] u32 when BIASFREE_4B)
@@ -1186,7 +1189,7 @@ void exl3_multi_splitk_f32_lds_kernel(
                         }
                     }
                 }
-            } else if constexpr (!OPT1 && BITS == 4 && HIP_M_CAP == 3) {
+            } else if constexpr (!OPT1 && !W85_PIPE && BITS == 4 && HIP_M_CAP == 3) {
                 // W71-2B + W74: 2-tile K4 ping-pong keeps M=3 <= 96 VGPRs and fixes the 4-tile
                 // s_waitcnt=113 cliff (49.1 -> ~42 us) on both PREROT_IN and standard paths.
                 if (n_kt_slice > 0) {
@@ -1225,6 +1228,10 @@ void exl3_multi_splitk_f32_lds_kernel(
             } else {
                 if constexpr (OPT1) {
                     Exl3HipLoopsOpt1::exl3_hip_dot2_mcap_loop_pre<BITS, NT, true, HIP_M_CAP>(
+                        tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
+                        M, 0, n_kt_slice, lane_id, m5, pre0, rd0, rd2);
+                } else if constexpr (W85_PIPE) {
+                    Exl3HipLoopsW85::exl3_hip_dot2_mcap_loop_pre<BITS, NT, true, HIP_M_CAP>(
                         tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
                         M, 0, n_kt_slice, lane_id, m5, pre0, rd0, rd2);
                 } else {
@@ -1391,6 +1398,14 @@ void exl3_multi_splitk_f32_lds_kernel(
             const size_t part_base = static_cast<size_t>(m) * args.total_N + part_col;
             const float* pp = partials + part_base;
             float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+            if constexpr (W85_PIPE) {
+                const float* pp_row = partials + static_cast<size_t>(m) * args.total_N + (args.n_off[p] + (local_cta << 7));
+                exl3_accum_partials_pipe_f4<false>(pp_row, static_cast<uint32_t>(lane_id) << 4, ks_stride, k_grid, false, v0, v1, v2, v3);
+                (void)pp;
+            } else
+#endif
+            {
             int k = 0;
             for (; k + 3 < k_grid; k += 4) {
                 const float4 p0v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 0) * ks_stride);
@@ -1405,6 +1420,7 @@ void exl3_multi_splitk_f32_lds_kernel(
             for (; k < k_grid; ++k) {
                 const float4 pv = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k) * ks_stride);
                 v0 += pv.x; v1 += pv.y; v2 += pv.z; v3 += pv.w;
+            }
             }
             wht128_warp_f32(v0, v1, v2, v3, lane_id);
             if constexpr (BIASFREE_4B) {
@@ -2236,6 +2252,13 @@ void launch_exl3_multi_linear_f32(
                                                 x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
                                             return;
                                         }
+                                        if constexpr (NT) {
+                                            if (exl3_splitk_pipe_enabled() && all_n_128) {
+                                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
+                                                    x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
+                                                return;
+                                            }
+                                        }
                                     }
 #endif
                                     exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true><<<grid_m, 256, smem_x_launch, stream>>>(
@@ -2253,6 +2276,13 @@ void launch_exl3_multi_linear_f32(
                                         exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
                                             x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
                                         return;
+                                    }
+                                    if constexpr (NT) {
+                                        if (exl3_splitk_pipe_enabled() && all_n_128) {
+                                            exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
+                                                x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
+                                            return;
+                                        }
                                     }
                                 }
 #endif

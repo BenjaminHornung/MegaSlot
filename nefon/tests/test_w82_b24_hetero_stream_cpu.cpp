@@ -640,7 +640,7 @@ void test_four_concurrent_streaming_agents_staggered() {
     tok1.join(); tok2.join();
     check(sok1.tokens.size() == 6 && sok2.tokens.size() == 6 && sok1.fin.error.empty(),
           "runner fully recovered and batched cleanly after transient decode error");
-    for (int i = 0; i < 200 && backend.reset_calls.load() == resets_before_reset_err; ++i) {
+    for (int i = 0; i < 200 && (backend.reset_calls.load() == resets_before_reset_err || backend.circuit_breaker.fail_streak() == 0); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     check(backend.circuit_breaker.fail_streak() == 1 && !runner.stopping(),

@@ -29,11 +29,17 @@
 //     FWHT-256 + Rademacher original space) so V4 m=1..3 skip 3x dequant.
 // ============================================================================
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(NEFON_MFLASHKV_GPU_WITH_RUNTIME)
 #include <cuda_bf16.h>
@@ -78,14 +84,30 @@ inline constexpr uint32_t kTagRowMask          = 0x07FFFFFFu;
 inline constexpr int32_t  kMaxCacheableRowIdx  = static_cast<int32_t>(kTagRowMask); // 134,217,727
 
 // Meta encoding (uint32_t):
-//   [31:10] epoch (22 bits: 1..4,194,303; 0 = invalid/empty)
-//   [9:1]   step_stamp (9 bits: 0..511, shields lines hit in current step)
-//   [0]     ref (1 bit: CLOCK reference bit)
+//   Legacy (NOPE_FAS=false):
+//     [31:10] epoch (22 bits: 1..4,194,303; 0 = invalid/empty)
+//     [9:1]   step_stamp (9 bits: 0..511, shields lines hit in current step)
+//     [0]     ref (1 bit: CLOCK reference bit)
+//   NoPE-FAS Priority-CLOCK (NOPE_FAS=true, 0 B extra slab VRAM!):
+//     [31:10] epoch (22 bits: unchanged)
+//     [9:8]   prio (2 bits: 0..3, quantized |<k, u_l>| affinity; 3 = pin sink/hub)
+//     [7:1]   step_stamp (7 bits: 0..127, shields lines hit in current step)
+//     [0]     ref (1 bit: CLOCK reference bit)
 inline constexpr uint32_t kMetaRefBit          = 0x00000001u;
 inline constexpr uint32_t kMetaStepShift       = 1u;
 inline constexpr uint32_t kMetaStepMask        = 0x000001FFu;
+inline constexpr uint32_t kMetaPrioStepMask    = 0x0000007Fu;
+inline constexpr uint32_t kMetaPrioShift       = 8u;
+inline constexpr uint32_t kMetaPrioMask        = 0x00000003u;
 inline constexpr uint32_t kMetaEpochShift      = 10u;
 inline constexpr uint32_t kMetaEpochMask       = 0x003FFFFFu; // 4,194,303
+
+// Dyadic |<k, u_l>| thresholds mapping FP32 affinity into 2-bit priority {0..3}.
+// Separates unit-norm QK-normed keys (cos = 0.1/0.35/0.6/0.9 -> 0/1/2/3) while
+// preserving high-energy attention sinks (||k|| >> 1 -> prio 3).
+inline constexpr float    kNopeFasPrioT1       = 0.25f;
+inline constexpr float    kNopeFasPrioT2       = 0.50f;
+inline constexpr float    kNopeFasPrioT3       = 0.75f;
 
 // Exact EDEN-K4V2 constants matching nemochonk_kernels.cu:15120-15155 verbatim.
 inline constexpr uint32_t kEdenRoleKey         = 0x4B455931u; // "KEY1"
@@ -158,6 +180,34 @@ MFLASHKV_HD constexpr uint32_t meta_step(uint32_t m) noexcept {
 
 MFLASHKV_HD constexpr uint32_t meta_ref(uint32_t m) noexcept {
     return m & kMetaRefBit;
+}
+
+MFLASHKV_HD constexpr uint32_t pack_meta_prio(
+    uint32_t epoch, uint32_t step_stamp, uint32_t prio2, uint32_t ref_bit) noexcept {
+    return ((epoch & kMetaEpochMask) << kMetaEpochShift)
+         | ((prio2 & kMetaPrioMask) << kMetaPrioShift)
+         | ((step_stamp & kMetaPrioStepMask) << kMetaStepShift)
+         | (ref_bit & kMetaRefBit);
+}
+
+MFLASHKV_HD constexpr uint32_t meta_prio(uint32_t m) noexcept {
+    return (m >> kMetaPrioShift) & kMetaPrioMask;
+}
+
+MFLASHKV_HD constexpr uint32_t meta_step7(uint32_t m) noexcept {
+    return (m >> kMetaStepShift) & kMetaPrioStepMask;
+}
+
+MFLASHKV_HD uint32_t nope_fas_score_to_prio2(float abs_dot) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    if (!isfinite(abs_dot)) return 0u;
+#else
+    if (!std::isfinite(abs_dot)) return 0u;
+#endif
+    if (abs_dot >= kNopeFasPrioT3) return 3u;
+    if (abs_dot >= kNopeFasPrioT2) return 2u;
+    if (abs_dot >= kNopeFasPrioT1) return 1u;
+    return 0u;
 }
 
 // ----------------------------------------------------------------------------
@@ -406,6 +456,116 @@ MFLASHKV_HD uint32_t clock_select_victim(
 }
 
 // ----------------------------------------------------------------------------
+// Wave-84 Track C: 4-way NoPE-FAS-KV Priority-CLOCK victim selector
+//
+// Uses 2-bit priority stored in meta[9:8] and 7-bit step_stamp in meta[7:1]
+// (0 B extra slab VRAM). Effective eviction rank for unshielded ways is
+//   evict_rank = (prio << 1) | ref   in [0..7]
+// so:
+//   - prio=0 churn (rank 0..1) is ALWAYS evicted before prio=3 sinks (rank 6..7)
+//     even across consecutive steps after ref-bit sweeps!
+//   - Equal-priority entries behave identically to CLOCK (ref=0 before ref=1,
+//     tie-broken in CLOCK hand order starting at `hand`).
+//   - Same-step hit shield (ref==1 && step7==stamp7) protects active ways.
+//   - Duplicate suppression refreshes ref=1 & step7 while preserving max/new prio.
+// ----------------------------------------------------------------------------
+MFLASHKV_HD uint32_t priority_clock_select_victim_regs(
+    uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3,
+    uint32_t& m0, uint32_t& m1, uint32_t& m2, uint32_t& m3,
+    uint32_t& hand,
+    uint32_t expected_tag,
+    uint32_t cur_epoch,
+    uint32_t cur_step_stamp,
+    uint32_t new_prio,
+    bool& already_present) noexcept
+{
+    already_present = false;
+    const uint32_t stamp = cur_step_stamp & kMetaPrioStepMask;
+    const uint32_t np = new_prio & kMetaPrioMask;
+
+    // 1. Duplicate suppression: refresh matching tag in current epoch.
+    if (t0 == expected_tag && meta_epoch(m0) == cur_epoch) { m0 = pack_meta_prio(cur_epoch, stamp, np, 1u); already_present = true; return 0u; }
+    if (t1 == expected_tag && meta_epoch(m1) == cur_epoch) { m1 = pack_meta_prio(cur_epoch, stamp, np, 1u); already_present = true; return 1u; }
+    if (t2 == expected_tag && meta_epoch(m2) == cur_epoch) { m2 = pack_meta_prio(cur_epoch, stamp, np, 1u); already_present = true; return 2u; }
+    if (t3 == expected_tag && meta_epoch(m3) == cur_epoch) { m3 = pack_meta_prio(cur_epoch, stamp, np, 1u); already_present = true; return 3u; }
+
+    // 2. Empty or stale-epoch way: claim immediately without eviction.
+    if (t0 == 0u || meta_epoch(m0) != cur_epoch) return 0u;
+    if (t1 == 0u || meta_epoch(m1) != cur_epoch) return 1u;
+    if (t2 == 0u || meta_epoch(m2) != cur_epoch) return 2u;
+    if (t3 == 0u || meta_epoch(m3) != cur_epoch) return 3u;
+
+    // 3. Single bounded 4-way Priority-CLOCK sweep (CLOCK hand tie-break).
+    const uint32_t start = hand & 3u;
+    bool found = false;
+    uint32_t best_w = start;
+    uint32_t best_rank = 0xFFu;
+    bool found_fb = false;
+    uint32_t fb_w = start;
+    uint32_t fb_prio = 0xFFu;
+
+    for (uint32_t off = 0u; off < 4u; ++off) {
+        const uint32_t w = (start + off) & 3u;
+        const uint32_t m = mflashkv_get4(m0, m1, m2, m3, w);
+        const uint32_t ref = meta_ref(m);
+        const uint32_t pr = meta_prio(m);
+        const bool shielded = (ref != 0u) && (meta_step7(m) == stamp);
+        if (!shielded) {
+            const uint32_t rank = (pr << 1) | ref;
+            if (!found || rank < best_rank) {
+                found = true;
+                best_w = w;
+                best_rank = rank;
+            }
+        }
+        if (!found_fb || pr < fb_prio) {
+            found_fb = true;
+            fb_w = w;
+            fb_prio = pr;
+        }
+    }
+
+    if (found) {
+        // Clear ref bits on unshielded ref=1 ways ONLY when the selected victim itself had ref=1
+        // (preserving prio bits so high-priority sinks remain shielded from future churn).
+        if ((best_rank & 1u) != 0u) {
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                if (w == best_w) continue;
+                const uint32_t m = mflashkv_get4(m0, m1, m2, m3, w);
+                const uint32_t ref = meta_ref(m);
+                const bool shielded = (ref != 0u) && (meta_step7(m) == stamp);
+                if (!shielded && ref != 0u) {
+                    const uint32_t cleared = pack_meta_prio(cur_epoch, 0u, meta_prio(m), 0u);
+                    mflashkv_set4(m0, m1, m2, m3, w, cleared);
+                }
+            }
+        }
+        hand = (best_w + 1u) & 3u;
+        return best_w;
+    }
+
+    // 4. All 4 ways shielded in the exact same step: deterministic lowest-prio fallback.
+    hand = (fb_w + 1u) & 3u;
+    return fb_w;
+}
+
+MFLASHKV_HD uint32_t priority_clock_select_victim(
+    const uint32_t tags4[4],
+    uint32_t meta4[4],
+    uint32_t& hand,
+    uint32_t expected_tag,
+    uint32_t cur_epoch,
+    uint32_t cur_step_stamp,
+    uint32_t new_prio,
+    bool& already_present) noexcept
+{
+    return priority_clock_select_victim_regs(
+        tags4[0], tags4[1], tags4[2], tags4[3],
+        meta4[0], meta4[1], meta4[2], meta4[3],
+        hand, expected_tag, cur_epoch, cur_step_stamp, new_prio, already_present);
+}
+
+// ----------------------------------------------------------------------------
 // Shared exact FP16 / BF16 / EDEN Rademacher / FWHT-256 math (host + device)
 // Matches nemochonk_kernels.cu:209, 15135-15195 verbatim.
 // ----------------------------------------------------------------------------
@@ -529,6 +689,363 @@ inline void fwht256_cpu_inplace(float x[256]) noexcept {
     }
 }
 
+// Applies exact EDEN key orthogonal transform: y = FWHT_256(D_l * x).
+// Because (FWHT_256 * D_l) is orthogonal, <k_raw, u_l> == <k_rot, u_l_rot>,
+// letting the GPU score priority directly on stored K4V2 keys with zero inverse WHT.
+inline void eden_rotate_key_cpu(const float k_in[256], uint32_t layer_idx, float k_out[256]) noexcept {
+    for (int lane = 0; lane < 32; ++lane) {
+        const uint8_t kb = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
+        for (int j = 0; j < 8; ++j) {
+            k_out[lane * 8 + j] = k_in[lane * 8 + j] * (((kb >> j) & 1u) ? 1.0f : -1.0f);
+        }
+    }
+    fwht256_cpu_inplace(k_out);
+}
+
+// Minimal fail-closed safetensors loader compatible with export_nope_fas_u_v75s.py
+// (nope_fas_u_v75s.safetensors: [8, 256] BF16 = 4,096 B or FP32 = 8,192 B) and
+// Wave-83 NopeFasUStore format. Zero external deps; normalizes each row to unit L2
+// norm in FP32 and optionally pre-rotates with EDEN D_l + FWHT-256 on CPU once at init.
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+namespace nope_fas_io {
+
+inline constexpr uint32_t kMaxDsaLayers = 16u;
+inline constexpr uint64_t kMaxFileBytes = 16ULL << 20;
+inline constexpr uint64_t kMaxHdrBytes  = 1ULL << 20;
+
+enum class Dtype : uint8_t { Unknown = 0, BF16 = 1, F32 = 2, I32 = 3 };
+
+struct TensorSpan {
+    std::string name;
+    Dtype dtype = Dtype::Unknown;
+    std::vector<uint64_t> shape;
+    uint64_t begin = 0ULL;
+    uint64_t end = 0ULL;
+};
+
+struct MiniJson {
+    const char* p = nullptr;
+    const char* end = nullptr;
+    void ws() noexcept { while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p; }
+    bool take(char c) noexcept { ws(); if (p < end && *p == c) { ++p; return true; } return false; }
+    bool parse_str(std::string& out) {
+        out.clear(); ws();
+        if (p >= end || *p != '"') return false;
+        ++p;
+        while (p < end) {
+            const unsigned char c = static_cast<unsigned char>(*p++);
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= end) return false;
+                const char e = *p++;
+                if (e == '"' || e == '\\' || e == '/') out.push_back(e);
+                else if (e == 'b') out.push_back('\b');
+                else if (e == 'f') out.push_back('\f');
+                else if (e == 'n') out.push_back('\n');
+                else if (e == 'r') out.push_back('\r');
+                else if (e == 't') out.push_back('\t');
+                else if (e == 'u') {
+                    if (end - p < 4) return false;
+                    uint32_t cp = 0u;
+                    for (int i = 0; i < 4; ++i) {
+                        const char ch = *p++;
+                        uint32_t d = 0u;
+                        if (ch >= '0' && ch <= '9') d = static_cast<uint32_t>(ch - '0');
+                        else if (ch >= 'a' && ch <= 'f') d = static_cast<uint32_t>(10 + ch - 'a');
+                        else if (ch >= 'A' && ch <= 'F') d = static_cast<uint32_t>(10 + ch - 'A');
+                        else return false;
+                        cp = (cp << 4) | d;
+                    }
+                    out.push_back((cp < 0x80u) ? static_cast<char>(cp) : '?');
+                } else return false;
+            } else if (c < 0x20u) return false;
+            else out.push_back(static_cast<char>(c));
+        }
+        return false;
+    }
+    bool parse_u64(uint64_t& out) noexcept {
+        ws();
+        if (p >= end || *p < '0' || *p > '9') return false;
+        uint64_t v = 0ULL;
+        while (p < end && *p >= '0' && *p <= '9') {
+            const uint64_t d = static_cast<uint64_t>(*p++ - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
+            v = v * 10ULL + d;
+        }
+        out = v;
+        return true;
+    }
+    bool skip_val(int depth = 0) {
+        if (depth > 32) return false;
+        ws();
+        if (p >= end) return false;
+        if (*p == '"') { std::string t; return parse_str(t); }
+        if (*p == '{') {
+            ++p;
+            if (take('}')) return true;
+            for (;;) {
+                std::string k;
+                if (!parse_str(k) || !take(':') || !skip_val(depth + 1)) return false;
+                if (take('}')) return true;
+                if (!take(',')) return false;
+            }
+        }
+        if (*p == '[') {
+            ++p;
+            if (take(']')) return true;
+            for (;;) {
+                if (!skip_val(depth + 1)) return false;
+                if (take(']')) return true;
+                if (!take(',')) return false;
+            }
+        }
+        if (end - p >= 4 && std::memcmp(p, "true", 4) == 0) { p += 4; return true; }
+        if (end - p >= 5 && std::memcmp(p, "false", 5) == 0) { p += 5; return true; }
+        if (end - p >= 4 && std::memcmp(p, "null", 4) == 0) { p += 4; return true; }
+        if (*p == '-' || (*p >= '0' && *p <= '9')) {
+            if (*p == '-') ++p;
+            if (p >= end || *p < '0' || *p > '9') return false;
+            while (p < end && *p >= '0' && *p <= '9') ++p;
+            if (p < end && *p == '.') { ++p; if (p >= end || *p < '0' || *p > '9') return false;
+                                        while (p < end && *p >= '0' && *p <= '9') ++p; }
+            if (p < end && (*p == 'e' || *p == 'E')) {
+                ++p; if (p < end && (*p == '+' || *p == '-')) ++p;
+                if (p >= end || *p < '0' || *p > '9') return false;
+                while (p < end && *p >= '0' && *p <= '9') ++p;
+            }
+            return true;
+        }
+        return false;
+    }
+};
+
+inline bool parse_header(const uint8_t* data, size_t size, uint64_t& payload_off,
+                         std::vector<TensorSpan>& out, std::string& err) {
+    out.clear();
+    payload_off = 0ULL;
+    if (!data || size < 10u || size > kMaxFileBytes) {
+        err = "NoPE-FAS-KV: invalid safetensors buffer size";
+        return false;
+    }
+    uint64_t hdr_len = 0ULL;
+    std::memcpy(&hdr_len, data, sizeof(uint64_t));
+    if (hdr_len == 0ULL || hdr_len > kMaxHdrBytes || hdr_len > static_cast<uint64_t>(size) - 8ULL) {
+        err = "NoPE-FAS-KV: invalid safetensors header length";
+        return false;
+    }
+    payload_off = 8ULL + hdr_len;
+    const uint64_t payload_sz = static_cast<uint64_t>(size) - payload_off;
+    MiniJson js{reinterpret_cast<const char*>(data + 8u), reinterpret_cast<const char*>(data + 8u + hdr_len)};
+    if (!js.take('{')) { err = "NoPE-FAS-KV: header must be JSON object"; return false; }
+    if (!js.take('}')) {
+        for (;;) {
+            std::string key;
+            if (!js.parse_str(key) || !js.take(':')) { err = "NoPE-FAS-KV: malformed header key"; return false; }
+            if (key == "__metadata__") {
+                if (!js.skip_val(1)) { err = "NoPE-FAS-KV: malformed __metadata__"; return false; }
+            } else {
+                if (!js.take('{')) { err = "NoPE-FAS-KV: tensor entry must be object"; return false; }
+                TensorSpan sp; sp.name = key;
+                bool hd = false, hs = false, ho = false;
+                if (!js.take('}')) {
+                    for (;;) {
+                        std::string fk;
+                        if (!js.parse_str(fk) || !js.take(':')) { err = "NoPE-FAS-KV: malformed tensor field"; return false; }
+                        if (fk == "dtype") {
+                            std::string ds; if (!js.parse_str(ds)) { err = "NoPE-FAS-KV: invalid dtype"; return false; }
+                            if (ds == "BF16") sp.dtype = Dtype::BF16;
+                            else if (ds == "F32") sp.dtype = Dtype::F32;
+                            else if (ds == "I32") sp.dtype = Dtype::I32;
+                            hd = true;
+                        } else if (fk == "shape") {
+                            if (!js.take('[')) { err = "NoPE-FAS-KV: invalid shape"; return false; }
+                            if (!js.take(']')) {
+                                for (;;) {
+                                    uint64_t d = 0ULL;
+                                    if (!js.parse_u64(d)) { err = "NoPE-FAS-KV: invalid shape dim"; return false; }
+                                    sp.shape.push_back(d);
+                                    if (js.take(']')) break;
+                                    if (!js.take(',')) { err = "NoPE-FAS-KV: malformed shape array"; return false; }
+                                }
+                            }
+                            hs = true;
+                        } else if (fk == "data_offsets") {
+                            if (!js.take('[') || !js.parse_u64(sp.begin) || !js.take(',') ||
+                                !js.parse_u64(sp.end) || !js.take(']')) {
+                                err = "NoPE-FAS-KV: invalid data_offsets";
+                                return false;
+                            }
+                            ho = true;
+                        } else {
+                            if (!js.skip_val(2)) { err = "NoPE-FAS-KV: malformed extra field"; return false; }
+                        }
+                        if (js.take('}')) break;
+                        if (!js.take(',')) { err = "NoPE-FAS-KV: malformed tensor object"; return false; }
+                    }
+                }
+                if (!hd || !hs || !ho || sp.end < sp.begin || sp.end > payload_sz) {
+                    err = "NoPE-FAS-KV: incomplete or out-of-bounds tensor: " + key;
+                    return false;
+                }
+                out.push_back(std::move(sp));
+            }
+            if (js.take('}')) break;
+            if (!js.take(',')) { err = "NoPE-FAS-KV: malformed header object"; return false; }
+        }
+    }
+    js.ws();
+    if (js.p != js.end) { err = "NoPE-FAS-KV: trailing garbage in header"; return false; }
+    return true;
+}
+
+} // namespace nope_fas_io
+#endif
+
+inline bool load_nope_fas_u_safetensors_bytes(
+    const uint8_t* data,
+    size_t size,
+    uint32_t expected_layers,
+    bool eden_rotate,
+    std::vector<float>& out_u_f32,
+    std::string& err,
+    std::string* out_tensor_name = nullptr)
+{
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void)data; (void)size; (void)expected_layers; (void)eden_rotate;
+    (void)out_u_f32; (void)err; (void)out_tensor_name;
+    return false;
+#else
+    out_u_f32.clear();
+    uint64_t payload_off = 0ULL;
+    std::vector<nope_fas_io::TensorSpan> tensors;
+    if (!nope_fas_io::parse_header(data, size, payload_off, tensors, err)) return false;
+    const uint8_t* payload = data + payload_off;
+
+    auto find_t = [&](std::string_view nm) -> const nope_fas_io::TensorSpan* {
+        for (const auto& t : tensors) if (t.name == nm) return &t;
+        return nullptr;
+    };
+    static constexpr std::array<std::string_view, 8> kPriority = {{
+        "u_attn_svd1_fp32", "u_attn_svd1_bf16", "nope_fas.u_l",
+        "u_attn_clip_mean_fp32", "u_attn_clip_mean_bf16",
+        "u_attn_mean_fp32", "u_attn_mean_bf16", "u_l",
+    }};
+    const nope_fas_io::TensorSpan* chosen = nullptr;
+    for (std::string_view nm : kPriority) {
+        if ((chosen = find_t(nm)) != nullptr) break;
+    }
+    if (!chosen) {
+        for (const auto& t : tensors) {
+            if (t.shape.size() == 2u && t.shape[1] == kHeadDim &&
+                (t.dtype == nope_fas_io::Dtype::BF16 || t.dtype == nope_fas_io::Dtype::F32)) {
+                chosen = &t;
+                break;
+            }
+        }
+    }
+    if (!chosen || (chosen->dtype != nope_fas_io::Dtype::BF16 && chosen->dtype != nope_fas_io::Dtype::F32) ||
+        chosen->shape.size() != 2u || chosen->shape[1] != kHeadDim) {
+        err = "NoPE-FAS-KV: missing compatible [num_dsa_layers, 256] BF16/F32 u_l tensor";
+        return false;
+    }
+    const uint64_t nl_u64 = chosen->shape[0];
+    if (nl_u64 == 0ULL || nl_u64 > nope_fas_io::kMaxDsaLayers) {
+        err = "NoPE-FAS-KV: num_dsa_layers out of range [1..16]";
+        return false;
+    }
+    if (expected_layers > 0u && nl_u64 != static_cast<uint64_t>(expected_layers)) {
+        err = "NoPE-FAS-KV: layer count mismatch";
+        return false;
+    }
+    const size_t elem_sz = (chosen->dtype == nope_fas_io::Dtype::F32) ? 4u : 2u;
+    const uint64_t total_elems = nl_u64 * kHeadDim;
+    if ((chosen->end - chosen->begin) != total_elems * elem_sz) {
+        err = "NoPE-FAS-KV: tensor byte length mismatch";
+        return false;
+    }
+    const uint8_t* ptr = payload + chosen->begin;
+    out_u_f32.resize(static_cast<size_t>(total_elems));
+    const uint32_t nl = static_cast<uint32_t>(nl_u64);
+    for (uint32_t l = 0u; l < nl; ++l) {
+        float row[256];
+        double ss = 0.0;
+        const size_t row_off = static_cast<size_t>(l) * kHeadDim;
+        for (uint32_t d = 0u; d < kHeadDim; ++d) {
+            float v = 0.0f;
+            if (chosen->dtype == nope_fas_io::Dtype::F32) {
+                std::memcpy(&v, ptr + (row_off + d) * 4u, 4u);
+            } else {
+                uint16_t b = 0u;
+                std::memcpy(&b, ptr + (row_off + d) * 2u, 2u);
+                v = bf16_bits_to_f32(b);
+            }
+            if (!std::isfinite(v)) {
+                out_u_f32.clear();
+                err = "NoPE-FAS-KV: non-finite u_l element";
+                return false;
+            }
+            row[d] = v;
+            ss += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const double rn = std::sqrt(ss);
+        if (!std::isfinite(rn) || rn < 1e-6) {
+            out_u_f32.clear();
+            err = "NoPE-FAS-KV: degenerate zero u_l row";
+            return false;
+        }
+        const double inv = 1.0 / rn;
+        for (uint32_t d = 0u; d < kHeadDim; ++d) {
+            row[d] = static_cast<float>(static_cast<double>(row[d]) * inv);
+        }
+        if (eden_rotate) {
+            eden_rotate_key_cpu(row, l, out_u_f32.data() + row_off);
+        } else {
+            std::memcpy(out_u_f32.data() + row_off, row, sizeof(row));
+        }
+    }
+    if (out_tensor_name) *out_tensor_name = chosen->name;
+    return true;
+#endif
+}
+
+inline bool load_nope_fas_u_safetensors(
+    const std::string& path,
+    uint32_t expected_layers,
+    bool eden_rotate,
+    std::vector<float>& out_u_f32,
+    std::string& err,
+    std::string* out_tensor_name = nullptr)
+{
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void)path; (void)expected_layers; (void)eden_rotate;
+    (void)out_u_f32; (void)err; (void)out_tensor_name;
+    return false;
+#else
+    out_u_f32.clear();
+    if (path.empty()) {
+        err = "NoPE-FAS-KV: empty safetensors path";
+        return false;
+    }
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) {
+        err = "NoPE-FAS-KV: failed to open '" + path + "'";
+        return false;
+    }
+    const std::streamoff sz = f.tellg();
+    if (sz <= 0 || static_cast<uint64_t>(sz) > nope_fas_io::kMaxFileBytes) {
+        err = "NoPE-FAS-KV: invalid file size for '" + path + "'";
+        return false;
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    f.seekg(0, std::ios::beg);
+    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) {
+        err = "NoPE-FAS-KV: failed to read '" + path + "'";
+        return false;
+    }
+    return load_nope_fas_u_safetensors_bytes(buf.data(), buf.size(), expected_layers, eden_rotate, out_u_f32, err, out_tensor_name);
+#endif
+}
+
 // Pure-CPU exact match of nemochonk_kernels.cu EDEN-K4V2 / Uniform-K4V2 row dequant -> BF16.
 inline void dequant_k4v2_row_to_bf16_cpu(
     const uint8_t* row_bytes,
@@ -603,6 +1120,10 @@ inline void dequant_k4v2_row_to_bf16_cpu(
 struct MFlashKvGpuSlab {
     uint8_t*          base = nullptr;
     MFlashKvGpuLayout lay{};
+    // Wave-84 Track C: optional read-only [num_layers, 256] FP32 NoPE-FAS-KV u_l table
+    // (8 KiB outside arena for 8 DSA layers; pre-rotated with D_l + FWHT-256 when nope_fas_eden==true).
+    const float*      nope_fas_u = nullptr;
+    bool              nope_fas_eden = false;
 
     uint8_t* pool_ptr(uint32_t layer) const noexcept {
         return base + lay.layer_pool_byte_off(layer);

@@ -165,6 +165,15 @@ __device__ __forceinline__ void w81_dev_store_relaxed(uint32_t* p, uint32_t v) n
 #endif
 }
 
+__device__ __forceinline__ void w81_dev_store_release(uint32_t* p, uint32_t v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+#else
+    __threadfence();
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#endif
+}
+
 __device__ __forceinline__ void wht128_warp_f32(
     float& v0, float& v1, float& v2, float& v3, int lane_id) noexcept {
     float s0 = v0 + v1;
@@ -1084,21 +1093,53 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
             const float4* wp = reinterpret_cast<const float4*>(
                 as_global(conv_w + static_cast<size_t>(qk_c_base) * 4ULL));
             float4 y;
-            {
+            if constexpr (HAS_DELTALOG) {
+                // Pair-stream wp[0..1] then wp[2..3]: overlaps 2x float4 loads in flight
+                // while staying strictly <= 120 VGPR (110 VGPR -> 12 w/SIMD on <3,true,true>).
                 const float4 wa = wp[0];
-                y.x = silu_safe(fmaf(wa.x, h0.x, fmaf(wa.y, h1.x, fmaf(wa.z, h2.x, wa.w * x.x))));
-            }
-            {
                 const float4 wb = wp[1];
+                y.x = silu_safe(fmaf(wa.x, h0.x, fmaf(wa.y, h1.x, fmaf(wa.z, h2.x, wa.w * x.x))));
                 y.y = silu_safe(fmaf(wb.x, h0.y, fmaf(wb.y, h1.y, fmaf(wb.z, h2.y, wb.w * x.y))));
-            }
-            {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
                 const float4 wc = wp[2];
-                y.z = silu_safe(fmaf(wc.x, h0.z, fmaf(wc.y, h1.z, fmaf(wc.z, h2.z, wc.w * x.z))));
-            }
-            {
                 const float4 wd = wp[3];
+                y.z = silu_safe(fmaf(wc.x, h0.z, fmaf(wc.y, h1.z, fmaf(wc.z, h2.z, wc.w * x.z))));
                 y.w = silu_safe(fmaf(wd.x, h0.w, fmaf(wd.y, h1.w, fmaf(wd.z, h2.w, wd.w * x.w))));
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+            } else {
+                // Single-stream wp[0..3]: keeps <3,false,false> <= 96 VGPR (91 VGPR -> 16 w/SIMD!).
+                {
+                    const float4 wa = wp[0];
+                    y.x = silu_safe(fmaf(wa.x, h0.x, fmaf(wa.y, h1.x, fmaf(wa.z, h2.x, wa.w * x.x))));
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                {
+                    const float4 wb = wp[1];
+                    y.y = silu_safe(fmaf(wb.x, h0.y, fmaf(wb.y, h1.y, fmaf(wb.z, h2.y, wb.w * x.y))));
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                {
+                    const float4 wc = wp[2];
+                    y.z = silu_safe(fmaf(wc.x, h0.z, fmaf(wc.y, h1.z, fmaf(wc.z, h2.z, wc.w * x.z))));
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                {
+                    const float4 wd = wp[3];
+                    y.w = silu_safe(fmaf(wd.x, h0.w, fmaf(wd.y, h1.w, fmaf(wd.z, h2.w, wd.w * x.w))));
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
             }
 
             // Shift qk_h in LDS first so h1/h2/x die immediately after y & LDS write (saves ~12 VGPR!).
@@ -1308,6 +1349,10 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
         }
 
         if (need_cta_pair) {
+            // Ensure lanes 1..7's out_f32 float4 stores are sequenced-before lane 0's release fence.
+            if (warp == 0) {
+                __syncwarp();
+            }
             if (tid == 0) {
                 w81_dev_release_fence();
                 const uint32_t old = w81_dev_fetch_add_acq_rel(&gate_done_tmp[gate_slot * 32ULL], 1u);
@@ -1323,13 +1368,18 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
                     w81_dev_store_relaxed(&gate_done_tmp[gate_slot * 32ULL], 0u);
                 }
                 if (do_fused_gate && tid < 16) {
-                    w81_dev_acquire_fence();
+                    // No redundant 2nd acquire fence: fetch_add_acq_rel + s_barrier already ran,
+                    // and ld_coh_* emits slc dlc (GL2 direct) for sibling half & gate_sq_tmp.
                     const float sq0 = ld_coh_f32(&gate_sq_tmp[gate_slot * 4ULL + 0ULL]);
                     const float sq1 = ld_coh_f32(&gate_sq_tmp[gate_slot * 4ULL + 1ULL]);
                     const float inv_n =
                         rsqrtf((sq0 + sq1) * (1.0f / static_cast<float>(DV)) + norm_eps);
                     const int d4 = tid << 2;
-                    const float4 z4 = ld_coh_f32x4(out_f32 + out_base + d4);
+                    const int my_half = tid >> 3;
+                    // Reuse owning half directly from LDS s_out[0..31] (cuts slc dlc reads by 50%!).
+                    const float4 z4 = (my_half == dv_half)
+                        ? *reinterpret_cast<const float4*>(&s_out[(tid & 7) << 2])
+                        : ld_coh_f32x4(out_f32 + out_base + d4);
                     const float4 w4 = (o_norm_w != nullptr)
                         ? *reinterpret_cast<const float4*>(
                               as_global(o_norm_w + static_cast<size_t>(h) * DV + d4))
@@ -2073,7 +2123,8 @@ void launch_w81_gdp_h3_fused_halfdv48(
     uint32_t* gate_done_tmp,
     cudaStream_t stream)
 {
-    if (M <= 0 || H_V <= 0 || R <= 0 || R > 3 || gate_sq_tmp == nullptr || gate_done_tmp == nullptr) return;
+    if (M <= 0 || M > kGdpGateMaxM || H_V <= 0 || R <= 0 || R > 3 ||
+        gate_sq_tmp == nullptr || gate_done_tmp == nullptr) return;
     const bool has_dl_or_hist =
         (dl_rows != nullptr || dl_v4_m0 != nullptr || dl_commit_m0_only != 0 ||
          d_pre_conv_out != nullptr || d_pre_ssm_out != nullptr ||
@@ -2200,6 +2251,567 @@ void launch_w81_router_topk_and_moe_plan(
             else             dispatch.template operator()<false, false, false>();
         }
     }
+}
+
+// ===========================================================================
+// 3. Wave-85: 96-CTA QuarterDV VOPD-free DeltaLog READ_ONLY_GHOST kernel
+//    Grid: (4 * H_V = 96 CTAs), Block: 256 threads (16 DV rows/CTA, 1 row/half-warp).
+//    - 4x CTA parallelism vs legacy 24-CTA H3Stage::Full ghost (drives all 48 WGPs / 96 CUs).
+//    - Half the SSM state VGPRs per thread (float4 s0a, s0b only = 8 VGPR vs 16).
+//    - Single-pass DeltaLog advance in registers (0 state writes, 0 ring reloads).
+//    - Fused cached z_gate + o_norm_w epilogue (NO slc dlc on o_norm_w, LDS reuse of own quarter,
+//      reuses existing kGdpGateSqFloatsPerHead=4 & gate_done_tmp with 0 B extra VRAM!).
+// ===========================================================================
+template <int MAX_R = 3, bool HAS_Z_GATE = true>
+__global__ __launch_bounds__(256, 4)
+void w85_gdp_ghost_readonly_dv96_kernel(
+    const float* __restrict__ qkv_raw,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ decay_raw,
+    const float* __restrict__ beta_raw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* __restrict__ out_f32,
+    int M, int H_V, int num_householder,
+    const float* __restrict__ z_gate,
+    const float* __restrict__ o_norm_w,
+    float norm_eps,
+    float gdp_cder_ratio,
+    const int32_t* __restrict__ d_early_stop,
+    const float* __restrict__ d_pre_conv_in,
+    const float* __restrict__ d_pre_ssm_in,
+    const float* __restrict__ dl_rows_in,
+    const float* __restrict__ dl_v4_m0_in,
+    int dl_max_draft_rows,
+    float* __restrict__ gate_sq_tmp,
+    uint32_t* __restrict__ gate_done_tmp)
+{
+    if (d_early_stop != nullptr && *d_early_stop != 0) return;
+
+    constexpr int DK = 128;
+    constexpr int DV = 64;
+    constexpr int Q_DV = 16; // 4 CTAs per head (96 CTAs for H_V=24)
+    constexpr float INV_SQRT_DK = 0.08838834764831845f;
+
+    const int h = static_cast<int>(blockIdx.x) >> 2;
+    const int dv_q = static_cast<int>(blockIdx.x) & 3;
+    if (h >= H_V) return;
+
+    const int tid = static_cast<int>(threadIdx.x); // 0..255
+    const int warp = tid >> 5;                     // 0..7
+    const int lane = tid & 31;                     // 0..31
+    const int hw = tid >> 4;                       // 0..15 (1 DV row per half-warp!)
+    const int ln = tid & 15;                       // 0..15
+    const int c0 = ln << 3;                        // 0,8,...,120
+    const int r0 = dv_q * Q_DV + hw;
+
+    const uint32_t q_dim32 = static_cast<uint32_t>(H_V * DK);
+    const uint32_t k_dim32 = static_cast<uint32_t>(H_V * num_householder * DK);
+    const uint32_t C32 = q_dim32 + k_dim32 + static_cast<uint32_t>(H_V * num_householder * DV);
+    const size_t q_dim = q_dim32;
+    const size_t k_dim = k_dim32;
+    const size_t C = C32;
+
+    __shared__ alignas(16) float s_q[DK];
+    __shared__ alignas(16) float s_k[MAX_R][DK];
+    __shared__ alignas(16) float s_v[MAX_R][Q_DV];
+    __shared__ alignas(16) float s_out[Q_DV];
+    __shared__ alignas(16) float s_qk_h[3][MAX_R + 1][DK];
+    __shared__ float s_b[MAX_R];
+    __shared__ float s_g;
+
+    // 1. Load pre-batch SSM state (1 DV row = 8 floats/thread) ONCE.
+    const size_t ssm_off0 = (static_cast<size_t>(h) * DV + r0) * DK + c0;
+    float4 s0a = *reinterpret_cast<const float4*>(d_pre_ssm_in + ssm_off0);
+    float4 s0b = *reinterpret_cast<const float4*>(d_pre_ssm_in + ssm_off0 + 4);
+
+    // 2. Load pre-batch Q/K conv history into LDS (0 VGPR across recurrence!).
+    const bool is_qk_warp = (warp <= num_householder);
+    const int qk_c_base = is_qk_warp
+        ? ((warp == 0)
+               ? (h * DK + (lane << 2))
+               : (static_cast<int>(q_dim) + (h * num_householder + (warp - 1)) * DK + (lane << 2)))
+        : 0;
+    if (is_qk_warp) {
+        float4 h0, h1, h2;
+        ld_conv_qk_f4(d_pre_conv_in + static_cast<size_t>(qk_c_base) * 3ULL, h0, h1, h2);
+        *reinterpret_cast<float4*>(&s_qk_h[0][warp][lane << 2]) = h0;
+        *reinterpret_cast<float4*>(&s_qk_h[1][warp][lane << 2]) = h1;
+        *reinterpret_cast<float4*>(&s_qk_h[2][warp][lane << 2]) = h2;
+    }
+
+    // 3. Load V conv weights & pre-batch history (num_householder * 16 = 48 threads for R=3).
+    const int n_v_ch = num_householder * Q_DV;
+    const bool is_v_thr = (tid < n_v_ch);
+    int v_u = 0, v_d_local = 0, v_c = 0;
+    float vw0 = 0.f, vw1 = 0.f, vw2 = 0.f, vw3 = 0.f;
+    float vh0 = 0.f, vh1 = 0.f, vh2 = 0.f;
+    if (is_v_thr) {
+        v_u = tid >> 4;
+        v_d_local = tid & 15;
+        const int v_d = dv_q * Q_DV + v_d_local;
+        v_c = static_cast<int>(q_dim + k_dim) + (h * num_householder + v_u) * DV + v_d;
+        const float4 vw = *reinterpret_cast<const float4*>(
+            as_global(conv_w + static_cast<size_t>(v_c) * 4ULL));
+        vw0 = vw.x; vw1 = vw.y; vw2 = vw.z; vw3 = vw.w;
+        const float* vs = d_pre_conv_in + static_cast<size_t>(v_c) * 3ULL;
+        vh0 = vs[0]; vh1 = vs[1]; vh2 = vs[2];
+    }
+
+    const float a_log_h = (tid == 0) ? a_log[h] : 0.0f;
+    const float dt_bias_h = (tid == 0 && dt_bias != nullptr) ? dt_bias[h] : 0.0f;
+    const GdpDeltaLogLayout dl_lay =
+        compute_gdp_deltalog_layout(H_V, DK, DV, num_householder, static_cast<int>(C));
+
+    for (int m = 0; m < M; ++m) {
+        const float* qkv_m = qkv_raw + static_cast<size_t>(m) * C;
+
+        // A. Q/K conv1d + SiLU + L2-norm (read-only: do NOT mutate s_qk_h with Pass-2 x!)
+        if (is_qk_warp) {
+            const float4 x = *reinterpret_cast<const float4*>(qkv_m + qk_c_base);
+            const float4 h0 = *reinterpret_cast<const float4*>(&s_qk_h[0][warp][lane << 2]);
+            const float4 h1 = *reinterpret_cast<const float4*>(&s_qk_h[1][warp][lane << 2]);
+            const float4 h2 = *reinterpret_cast<const float4*>(&s_qk_h[2][warp][lane << 2]);
+            const float4* wp = reinterpret_cast<const float4*>(
+                as_global(conv_w + static_cast<size_t>(qk_c_base) * 4ULL));
+            // Issue all 4 conv_w float4 loads together (single s_clause, plenty of VGPR headroom < 96!).
+            const float4 wa = wp[0];
+            const float4 wb = wp[1];
+            const float4 wc = wp[2];
+            const float4 wd = wp[3];
+            const float4 y = make_float4(
+                silu_safe(fmaf(wa.x, h0.x, fmaf(wa.y, h1.x, fmaf(wa.z, h2.x, wa.w * x.x)))),
+                silu_safe(fmaf(wb.x, h0.y, fmaf(wb.y, h1.y, fmaf(wb.z, h2.y, wb.w * x.y)))),
+                silu_safe(fmaf(wc.x, h0.z, fmaf(wc.y, h1.z, fmaf(wc.z, h2.z, wc.w * x.z)))),
+                silu_safe(fmaf(wd.x, h0.w, fmaf(wd.y, h1.w, fmaf(wd.z, h2.w, wd.w * x.w)))));
+            const float sq = warp_allreduce_sum(
+                fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
+            float inv = rsqrtf(sq + 1e-6f);
+            if (warp == 0) inv *= INV_SQRT_DK;
+            float* dst = (warp == 0) ? (s_q + (lane << 2)) : (s_k[warp - 1] + (lane << 2));
+            *reinterpret_cast<float4*>(dst) =
+                make_float4(y.x * inv, y.y * inv, y.z * inv, y.w * inv);
+        }
+
+        // B. V conv1d + SiLU (read-only: do NOT mutate vh with Pass-2 x!)
+        if (is_v_thr) {
+            const float x = qkv_m[v_c];
+            s_v[v_u][v_d_local] =
+                silu_safe(fmaf(vw0, vh0, fmaf(vw1, vh1, fmaf(vw2, vh2, vw3 * x))));
+        }
+
+        // C. Decay & beta
+        if (tid == 0) {
+            const float raw = decay_raw[static_cast<size_t>(m) * H_V + h] + dt_bias_h;
+            float g = -__expf(a_log_h) * softplus_safe(raw);
+            if (has_lower_bound) g = fmaxf(g, lower_bound);
+            if (decay_shift != 0.0f) g = fminf(g + decay_shift, 0.0f);
+            g = apply_gdp_cder_f32(g, gdp_cder_ratio);
+            s_g = __expf(g);
+        }
+        if (tid < num_householder) {
+            s_b[tid] = sigmoid_safe(
+                beta_raw[(static_cast<size_t>(m) * H_V + h) * num_householder + tid]);
+        }
+        __syncthreads();
+
+        // D. Backward-adjoint lazy readout (exact Opus #16/#17/#18, zero state mutation).
+        if (warp == 0) {
+            const int c4 = lane << 2;
+            float4 qc = *reinterpret_cast<const float4*>(&s_q[c4]);
+            if constexpr (MAX_R == 3) {
+                if (num_householder == 3) {
+#pragma unroll
+                    for (int u = 2; u >= 0; --u) {
+                        const float4 ku = *reinterpret_cast<const float4*>(&s_k[u][c4]);
+                        const float dot = warp_allreduce_sum(
+                            fmaf(ku.x, qc.x, fmaf(ku.y, qc.y, fmaf(ku.z, qc.z, ku.w * qc.w))));
+                        const float cu = s_b[u] * dot;
+                        qc.x = fmaf(-cu, ku.x, qc.x);
+                        qc.y = fmaf(-cu, ku.y, qc.y);
+                        qc.z = fmaf(-cu, ku.z, qc.z);
+                        qc.w = fmaf(-cu, ku.w, qc.w);
+                        if (lane == 0) s_b[u] = cu;
+                    }
+                } else {
+                    for (int u = num_householder - 1; u >= 0; --u) {
+                        const float4 ku = *reinterpret_cast<const float4*>(&s_k[u][c4]);
+                        const float dot = warp_allreduce_sum(
+                            fmaf(ku.x, qc.x, fmaf(ku.y, qc.y, fmaf(ku.z, qc.z, ku.w * qc.w))));
+                        const float cu = s_b[u] * dot;
+                        qc.x = fmaf(-cu, ku.x, qc.x);
+                        qc.y = fmaf(-cu, ku.y, qc.y);
+                        qc.z = fmaf(-cu, ku.z, qc.z);
+                        qc.w = fmaf(-cu, ku.w, qc.w);
+                        if (lane == 0) s_b[u] = cu;
+                    }
+                }
+            } else {
+                for (int u = num_householder - 1; u >= 0; --u) {
+                    const float4 ku = *reinterpret_cast<const float4*>(&s_k[u][c4]);
+                    const float dot = warp_allreduce_sum(
+                        fmaf(ku.x, qc.x, fmaf(ku.y, qc.y, fmaf(ku.z, qc.z, ku.w * qc.w))));
+                    const float cu = s_b[u] * dot;
+                    qc.x = fmaf(-cu, ku.x, qc.x);
+                    qc.y = fmaf(-cu, ku.y, qc.y);
+                    qc.z = fmaf(-cu, ku.z, qc.z);
+                    qc.w = fmaf(-cu, ku.w, qc.w);
+                    if (lane == 0) s_b[u] = cu;
+                }
+            }
+            *reinterpret_cast<float4*>(&s_q[c4]) = qc;
+        }
+        __syncthreads();
+
+        const float ge = s_g;
+        const float4 qa = *reinterpret_cast<const float4*>(&s_q[c0]);
+        const float4 qb = *reinterpret_cast<const float4*>(&s_q[c0 + 4]);
+        float op0 = fmaf(s0a.x, qa.x, fmaf(s0a.y, qa.y, fmaf(s0a.z, qa.z, s0a.w * qa.w))) +
+                    fmaf(s0b.x, qb.x, fmaf(s0b.y, qb.y, fmaf(s0b.z, qb.z, s0b.w * qb.w)));
+        op0 = ge * half_warp_allreduce_sum(op0);
+        if (ln == 0) {
+#pragma unroll 1
+            for (int u = 0; u < num_householder; ++u) {
+                op0 = fmaf(s_b[u], s_v[u][hw], op0);
+            }
+            s_out[hw] = op0;
+        }
+        __syncthreads();
+
+        // E. Coalesced output write + optional fused cached z_gate / o_norm_w epilogue (4-CTA handshake).
+        const size_t out_base = (static_cast<size_t>(m) * H_V + h) * DV;
+        const size_t q_off = out_base + static_cast<size_t>(dv_q) * Q_DV;
+        if constexpr (HAS_Z_GATE) {
+            float zv = 0.0f;
+            if (tid < Q_DV) {
+                zv = s_out[tid] * silu_safe(z_gate[q_off + tid]);
+                s_out[tid] = zv;
+            }
+            const float q_sq = (tid < Q_DV) ? half_warp_allreduce_sum(zv * zv) : 0.0f;
+            if (warp == 0) __syncwarp();
+            if (tid < 4) {
+                *reinterpret_cast<float4*>(out_f32 + q_off + (tid << 2)) =
+                    *reinterpret_cast<const float4*>(&s_out[tid << 2]);
+            }
+            const size_t gate_slot = static_cast<size_t>(m) * H_V + h;
+            if (tid == 0) {
+                gate_sq_tmp[gate_slot * 4ULL + static_cast<size_t>(dv_q)] = q_sq;
+            }
+            if (warp == 0) __syncwarp();
+            if (tid == 0) {
+                w81_dev_release_fence();
+                const uint32_t old = w81_dev_fetch_add_acq_rel(&gate_done_tmp[gate_slot * 32ULL], 1u);
+                s_g = (old == 3u) ? 1.0f : 0.0f;
+            }
+            __syncthreads();
+            if (s_g != 0.0f) {
+                if (tid == 0) {
+                    w81_dev_store_relaxed(&gate_done_tmp[gate_slot * 32ULL], 0u);
+                }
+                if (tid < 16) {
+                    const float4 sqv = ld_coh_f32x4(&gate_sq_tmp[gate_slot * 4ULL]);
+                    const float inv_n =
+                        rsqrtf((sqv.x + sqv.y + sqv.z + sqv.w) * (1.0f / static_cast<float>(DV)) + norm_eps);
+                    const int d4 = tid << 2;
+                    const int q_owner = tid >> 2;
+                    const float4 z4 = (q_owner == dv_q)
+                        ? *reinterpret_cast<const float4*>(&s_out[(tid & 3) << 2])
+                        : ld_coh_f32x4(out_f32 + out_base + d4);
+                    // Cached load (NO slc dlc!) for tiny read-only o_norm_w (6 KiB total).
+                    const float4 w4 = (o_norm_w != nullptr)
+                        ? *reinterpret_cast<const float4*>(
+                              as_global(o_norm_w + static_cast<size_t>(h) * DV + d4))
+                        : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+                    *reinterpret_cast<float4*>(out_f32 + out_base + d4) = make_float4(
+                        z4.x * inv_n * w4.x,
+                        z4.y * inv_n * w4.y,
+                        z4.z * inv_n * w4.z,
+                        z4.w * inv_n * w4.w);
+                }
+            }
+        } else if (tid < 4) {
+            *reinterpret_cast<float4*>(out_f32 + q_off + (tid << 2)) =
+                *reinterpret_cast<const float4*>(&s_out[tid << 2]);
+        }
+
+        // F. DeltaLog-GDP3 in-register advance from Pass-1's compact DeltaLog (0-ULP bit-exact!).
+        if (m + 1 < M) {
+            const float* p1_row = (m == 0)
+                ? dl_v4_m0_in
+                : (dl_rows_in + static_cast<size_t>(m - 1) * dl_lay.row_elems);
+            const float* p1_kn  = p1_row + dl_lay.kn_off;
+            const float* p1_dv  = p1_row + dl_lay.dv_off;
+            const float  p1_ge  = p1_row[dl_lay.g_off + h];
+            const float* p1_qkv = p1_row + dl_lay.qkv_off;
+
+            s0a.x *= p1_ge; s0a.y *= p1_ge; s0a.z *= p1_ge; s0a.w *= p1_ge;
+            s0b.x *= p1_ge; s0b.y *= p1_ge; s0b.z *= p1_ge; s0b.w *= p1_ge;
+            const size_t h_off = static_cast<size_t>(h) * num_householder;
+#pragma unroll 1
+            for (int u = 0; u < num_householder; ++u) {
+                const size_t k_off = (h_off + u) * DK + c0;
+                const float4 k0 = *reinterpret_cast<const float4*>(p1_kn + k_off);
+                const float4 k1 = *reinterpret_cast<const float4*>(p1_kn + k_off + 4);
+                const float dv0 = p1_dv[(h_off + u) * DV + r0];
+                s0a.x = fmaf(dv0, k0.x, s0a.x); s0a.y = fmaf(dv0, k0.y, s0a.y);
+                s0a.z = fmaf(dv0, k0.z, s0a.z); s0a.w = fmaf(dv0, k0.w, s0a.w);
+                s0b.x = fmaf(dv0, k1.x, s0b.x); s0b.y = fmaf(dv0, k1.y, s0b.y);
+                s0b.z = fmaf(dv0, k1.z, s0b.z); s0b.w = fmaf(dv0, k1.w, s0b.w);
+            }
+            if (is_qk_warp) {
+                const float4 p1_x = *reinterpret_cast<const float4*>(p1_qkv + qk_c_base);
+                const float4 h1 = *reinterpret_cast<const float4*>(&s_qk_h[1][warp][lane << 2]);
+                const float4 h2 = *reinterpret_cast<const float4*>(&s_qk_h[2][warp][lane << 2]);
+                *reinterpret_cast<float4*>(&s_qk_h[0][warp][lane << 2]) = h1;
+                *reinterpret_cast<float4*>(&s_qk_h[1][warp][lane << 2]) = h2;
+                *reinterpret_cast<float4*>(&s_qk_h[2][warp][lane << 2]) = p1_x;
+            }
+            if (is_v_thr) {
+                const float p1_vx = p1_qkv[v_c];
+                vh0 = vh1; vh1 = vh2; vh2 = p1_vx;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// ===========================================================================
+// 4. Wave-85: VOPD-free DeltaLog-GDP3 commit_all32 (R==3, conv_k==4, 16B aligned)
+//    - Skips dead conv_state_slot0 reads when eff_acc >= 3 (saves 198 KiB x 32 = 6.19 MiB!).
+//    - Early-exits conv block for bx >= ((C + 255) >> 8) (31% of CTAs!).
+//    - Compiled with -mllvm -amdgpu-enable-vopd=0 -ffp-contract=off (0 VOPD, 0 spills).
+// ===========================================================================
+__global__ __launch_bounds__(256, 4)
+void w85_gdp_deltalog_commit_all32_kernel(
+    float* __restrict__ ssm_state_slot0,
+    float* __restrict__ conv_state_slot0,
+    const float* __restrict__ dl_base,
+    int num_layers,
+    int n_acc,
+    int max_draft_rows,
+    int H_V,
+    int C,
+    int ssm_layer_elems,
+    int conv_layer_elems,
+    int dl_row_elems,
+    int dl_layer_elems)
+{
+    constexpr int DK = 128;
+    constexpr int DV = 64;
+    constexpr int R = 3;
+    constexpr int ROWS_PER_CTA = DV / 4; // 16 DV rows/CTA
+
+    if (n_acc <= 0) return;
+    const int g = static_cast<int>(blockIdx.y);
+    if (g >= num_layers) return;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int n_ssm_blocks = H_V * 4;
+    if (bx >= n_ssm_blocks) return;
+
+    const GdpDeltaLogLayout dl_lay = compute_gdp_deltalog_layout(H_V, DK, DV, R, C);
+    const int eff_acc = (n_acc < max_draft_rows) ? n_acc : max_draft_rows;
+    if (eff_acc <= 0) return;
+
+    const float* dl_layer = dl_base + static_cast<size_t>(g) * static_cast<size_t>(dl_layer_elems);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int h = bx >> 2;
+    const int s = bx & 3;
+    const int row_local = tid >> 4;
+    const int ln = tid & 15;
+    const int c0 = ln << 3;
+    const int dv_row = s * ROWS_PER_CTA + row_local;
+
+    const size_t ssm_off = static_cast<size_t>(g) * static_cast<size_t>(ssm_layer_elems)
+                         + (static_cast<size_t>(h) * DV + dv_row) * DK + c0;
+    float* s_ptr = ssm_state_slot0 + ssm_off;
+
+    float4 s0 = *reinterpret_cast<const float4*>(s_ptr);
+    float4 s1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+    const size_t kn_h_off = dl_lay.kn_off + static_cast<size_t>(h) * R * DK + c0;
+    const size_t dv_h_off = dl_lay.dv_off + static_cast<size_t>(h) * R * DV + dv_row;
+    const size_t g_h_off = dl_lay.g_off + static_cast<size_t>(h);
+
+    for (int j = 0; j < eff_acc; ++j) {
+        const float* row_p = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems);
+        const float ge = row_p[g_h_off];
+        s0.x *= ge; s0.y *= ge; s0.z *= ge; s0.w *= ge;
+        s1.x *= ge; s1.y *= ge; s1.z *= ge; s1.w *= ge;
+        const float* kn_base = row_p + kn_h_off;
+        const float* dv_base = row_p + dv_h_off;
+#pragma unroll
+        for (int u = 0; u < R; ++u) {
+            const float4 k0 = *reinterpret_cast<const float4*>(kn_base + u * DK);
+            const float4 k1 = *reinterpret_cast<const float4*>(kn_base + u * DK + 4);
+            const float dvu = dv_base[u * DV];
+            s0.x = fmaf(dvu, k0.x, s0.x); s0.y = fmaf(dvu, k0.y, s0.y);
+            s0.z = fmaf(dvu, k0.z, s0.z); s0.w = fmaf(dvu, k0.w, s0.w);
+            s1.x = fmaf(dvu, k1.x, s1.x); s1.y = fmaf(dvu, k1.y, s1.y);
+            s1.z = fmaf(dvu, k1.z, s1.z); s1.w = fmaf(dvu, k1.w, s1.w);
+        }
+    }
+    *reinterpret_cast<float4*>(s_ptr)     = s0;
+    *reinterpret_cast<float4*>(s_ptr + 4) = s1;
+
+    if (conv_state_slot0 != nullptr) {
+        const int c = bx * 256 + tid;
+        if (c < C) {
+            float* c_layer = conv_state_slot0 + static_cast<size_t>(g) * static_cast<size_t>(conv_layer_elems);
+            float* st = c_layer + static_cast<size_t>(c) * 3ULL;
+            if (eff_acc >= 3) {
+                // Full 3-tap overwrite: zero dead reads from conv_state_slot0!
+                const float* p0 = dl_layer + static_cast<size_t>(eff_acc - 3) * static_cast<size_t>(dl_row_elems) + dl_lay.qkv_off;
+                const float* p1 = p0 + static_cast<size_t>(dl_row_elems);
+                const float* p2 = p1 + static_cast<size_t>(dl_row_elems);
+                st[0] = p0[c];
+                st[1] = p1[c];
+                st[2] = p2[c];
+            } else if (eff_acc == 2) {
+                const float h2_old = st[2];
+                const float* p0 = dl_layer + dl_lay.qkv_off;
+                const float* p1 = p0 + static_cast<size_t>(dl_row_elems);
+                st[0] = h2_old;
+                st[1] = p0[c];
+                st[2] = p1[c];
+            } else {
+                const float h1_old = st[1];
+                const float h2_old = st[2];
+                const float* p0 = dl_layer + dl_lay.qkv_off;
+                st[0] = h1_old;
+                st[1] = h2_old;
+                st[2] = p0[c];
+            }
+        }
+        // Handle hypothetical C > n_ssm_blocks * 256 (Core v7 has C=16896 <= 24576).
+        const int c_stride = n_ssm_blocks * 256;
+        for (int c2 = bx * 256 + tid + c_stride; c2 < C; c2 += c_stride) {
+            float* c_layer = conv_state_slot0 + static_cast<size_t>(g) * static_cast<size_t>(conv_layer_elems);
+            float* st = c_layer + static_cast<size_t>(c2) * 3ULL;
+            if (eff_acc >= 3) {
+                const float* p0 = dl_layer + static_cast<size_t>(eff_acc - 3) * static_cast<size_t>(dl_row_elems) + dl_lay.qkv_off;
+                const float* p1 = p0 + static_cast<size_t>(dl_row_elems);
+                const float* p2 = p1 + static_cast<size_t>(dl_row_elems);
+                st[0] = p0[c2];
+                st[1] = p1[c2];
+                st[2] = p2[c2];
+            } else if (eff_acc == 2) {
+                const float h2_old = st[2];
+                const float* p0 = dl_layer + dl_lay.qkv_off;
+                const float* p1 = p0 + static_cast<size_t>(dl_row_elems);
+                st[0] = h2_old;
+                st[1] = p0[c2];
+                st[2] = p1[c2];
+            } else {
+                const float h1_old = st[1];
+                const float h2_old = st[2];
+                const float* p0 = dl_layer + dl_lay.qkv_off;
+                st[0] = h1_old;
+                st[1] = h2_old;
+                st[2] = p0[c2];
+            }
+        }
+    }
+}
+
+bool launch_w85_gdp_h3_ghost_readonly(
+    const float* qkv_raw,
+    const float* conv_w,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* out_f32,
+    int M,
+    int H_V,
+    int R,
+    const float* z_gate,
+    const float* o_norm_w,
+    float norm_eps,
+    float gdp_cder_ratio,
+    const int32_t* d_early_stop,
+    const float* d_pre_conv_in,
+    const float* d_pre_ssm_in,
+    const float* dl_rows_in,
+    const float* dl_v4_m0_in,
+    int dl_max_draft_rows,
+    float* gate_sq_tmp,
+    uint32_t* gate_done_tmp,
+    cudaStream_t stream)
+{
+    if (M <= 0 || M > kGdpGateMaxM || H_V <= 0 || R <= 0 || R > 3 ||
+        qkv_raw == nullptr || conv_w == nullptr || decay_raw == nullptr ||
+        beta_raw == nullptr || a_log == nullptr || out_f32 == nullptr ||
+        d_pre_conv_in == nullptr || d_pre_ssm_in == nullptr || dl_v4_m0_in == nullptr) {
+        return false;
+    }
+    if (M > 1 && (dl_rows_in == nullptr || dl_max_draft_rows < M - 1)) {
+        return false;
+    }
+    if (z_gate != nullptr && (gate_sq_tmp == nullptr || gate_done_tmp == nullptr)) {
+        return false;
+    }
+    if (z_gate != nullptr) {
+        w85_gdp_ghost_readonly_dv96_kernel<3, true><<<4 * H_V, 256, 0, stream>>>(
+            qkv_raw, conv_w, decay_raw, beta_raw, a_log, dt_bias,
+            has_lower_bound, lower_bound, decay_shift, out_f32,
+            M, H_V, R, z_gate, o_norm_w, norm_eps, gdp_cder_ratio,
+            d_early_stop, d_pre_conv_in, d_pre_ssm_in,
+            dl_rows_in, dl_v4_m0_in, dl_max_draft_rows,
+            gate_sq_tmp, gate_done_tmp);
+    } else {
+        w85_gdp_ghost_readonly_dv96_kernel<3, false><<<4 * H_V, 256, 0, stream>>>(
+            qkv_raw, conv_w, decay_raw, beta_raw, a_log, dt_bias,
+            has_lower_bound, lower_bound, decay_shift, out_f32,
+            M, H_V, R, z_gate, o_norm_w, norm_eps, gdp_cder_ratio,
+            d_early_stop, d_pre_conv_in, d_pre_ssm_in,
+            dl_rows_in, dl_v4_m0_in, dl_max_draft_rows,
+            gate_sq_tmp, gate_done_tmp);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_w85_gdp_deltalog_commit_all32(
+    float* ssm_state_slot0,
+    float* conv_state_slot0,
+    const float* dl_base,
+    int num_layers,
+    int n_acc,
+    int max_draft_rows,
+    int H_V,
+    int C,
+    int conv_k,
+    cudaStream_t stream)
+{
+    if (n_acc <= 0) return true;
+    if (num_layers <= 0 || H_V <= 0 || C <= 0 || conv_k != 4 || max_draft_rows < n_acc ||
+        ssm_state_slot0 == nullptr || dl_base == nullptr) {
+        return false;
+    }
+    constexpr int DK = 128;
+    constexpr int DV = 64;
+    constexpr int R = 3;
+    const GdpDeltaLogLayout dl_lay = compute_gdp_deltalog_layout(H_V, DK, DV, R, C);
+    const size_t ssm_layer_elems = static_cast<size_t>(H_V) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
+    const size_t conv_layer_elems = static_cast<size_t>(C) * 3ULL;
+    const size_t dl_layer_elems = static_cast<size_t>(max_draft_rows) * dl_lay.row_elems;
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(ssm_state_slot0) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dl_base) & 15u) == 0u) &&
+        ((ssm_layer_elems & 3u) == 0u) &&
+        ((dl_lay.row_elems & 3u) == 0u);
+    if (!aligned16) return false;
+    const dim3 grid(static_cast<unsigned int>(H_V * 4), static_cast<unsigned int>(num_layers));
+    w85_gdp_deltalog_commit_all32_kernel<<<grid, 256, 0, stream>>>(
+        ssm_state_slot0, conv_state_slot0, dl_base,
+        num_layers, n_acc, max_draft_rows, H_V, C,
+        static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+        static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems));
+    return cudaGetLastError() == cudaSuccess;
 }
 
 } // namespace w81_gdp_router

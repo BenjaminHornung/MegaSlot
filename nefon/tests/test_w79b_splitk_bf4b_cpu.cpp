@@ -167,8 +167,8 @@ static void test_patch_j_and_l_signature_compat() {
         items[0].acc = {{Region{0x1000, 0x2000}, true, false, 0x1000}};
         items[1].known = true;
         items[1].acc = {{Region{0x1000, 0x2000}, false, false, 0x1000}};
-        info[0] = {TailRole::Producer, reinterpret_cast<const void*>(0x1000), {}, 4, 4096 >> 7, nullptr};
-        info[1] = {TailRole::Update, nullptr, {reinterpret_cast<const void*>(0x1000), nullptr}, 4, 0, nullptr};
+        info[0] = {TailRole::Producer, TailUpdateKind::None, reinterpret_cast<const void*>(0x1000), {}, 4, 4096 >> 7, nullptr};
+        info[1] = {TailRole::Update, TailUpdateKind::DualRead, nullptr, {reinterpret_cast<const void*>(0x1000), nullptr}, 4, 0, nullptr};
         CHECK(find_tails(items, info, true).empty(), "find_tails must reject N=4096 != 3072");
         info[0].blocks = kWideResTailH >> 7;
         CHECK(find_tails(items, info, true).size() == 1, "find_tails must accept N=3072");

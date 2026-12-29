@@ -2643,6 +2643,10 @@ inline bool nc_exl3_env_moe_w1_2n_v2() {
     static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W1_2N_V2");
     return v;
 }
+inline bool nc_exl3_env_moe_w1_2n_pipe() {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W1_2N_PIPE");
+    return v;
+}
 
 inline int nc_exl3_resolve_2n_target_ctas(int persist_target_ctas, int env_grid) noexcept {
     if (env_grid <= 0) return persist_target_ctas;
@@ -3320,6 +3324,204 @@ static __device__ __forceinline__ void nc_exl3_splitk_tile_loop_2n_v2(
             reg2 = reg3;
             reg3 = nxt;
         }
+    }
+
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        acc0_0[m] = r0_0[m]; acc1_0[m] = r1_0[m];
+        acc0_1[m] = r0_1[m]; acc1_1[m] = r1_1[m];
+    }
+}
+
+// Wave-85 T4: Pipelined raw_buffer_load_b32 4-deep clamped-soffset ring 2n tile loop for W1.
+// Fixes all 4 regressions of W1_2N_V2 while eliminating V2=F's 64-bit global_load & loop VALUs:
+//   1. Clamped-soffset 4-deep ring (for kt+4 < n_kt; kt += 4): 0 redundant loads when (n_kt&3)==0,
+//      single #pragma unroll 1 drain loop for 1..4 remaining tiles, 0 vmcnt(0) in steady loop.
+//   2. SGPR 4-dword buffer descriptor + SGPR soffset (0 v_add_co, 0 s_lshl_b64, 0 64-bit ptr pair).
+//   3. Immediate single-slot refill right after 4x ds_bpermute (fixes V2's PAIR_REFILL stall!).
+//   4. Pre-shifted bperm byte addresses (bp_lo0/hi0/lo1/hi1) via __builtin_amdgcn_ds_bpermute
+//      (eliminates 3x loop-invariant v_lshlrev_b32 per k-tile = -12 dead VALUs per 4-tile iter!).
+//   5. Linear s_x reads (SWZ_B64=false): avoids V2 Step A shfl_xor & lgkmcnt(0) doubling (4->8).
+// Exact ascending k-tile accumulation 0..n_kt-1 (0-ULP bit-exact with legacy/tuned 2n).
+template <int K_BITS, int CNT, bool NT, bool BIAS_FREE, bool HAS_PRE = true>
+static __device__ __forceinline__ void w85_exl3_splitk_tile_loop_2n_pipe(
+    const uint32_t* __restrict__ trellis_u32,
+    const uint32_t* __restrict__ s_x_u32,
+    int cnt,
+    int n_tiles,
+    int nt0,
+    int n_kt,
+    int lane,
+    float* acc0_0, float* acc1_0,
+    float* acc0_1, float* acc1_1,
+    int x_row_u32,
+    uint32_t pre0, uint32_t pre1, uint32_t pre2, uint32_t pre3)
+{
+    static_assert(K_BITS == 2 || K_BITS == 15, "w85 2n pipe loop supports 2b and 1.5b");
+    if (n_kt <= 0) return;
+
+    constexpr int TILE_U32 = hf::exl3_tile_u32(K_BITS);
+    const size_t kt_stride = static_cast<size_t>(n_tiles) * static_cast<size_t>(TILE_U32);
+    const uint32_t* wp = trellis_u32 + static_cast<size_t>(nt0) * static_cast<size_t>(TILE_U32);
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+    const nc_exl3_buf_rsrc_t wp_rsrc = nc_exl3_make_buf_rsrc(wp);
+    const uint32_t lane_dw = (K_BITS == 2) ? static_cast<uint32_t>(lane)
+                                           : static_cast<uint32_t>(lane < 24 ? lane : 23);
+    const uint32_t step_b = static_cast<uint32_t>(kt_stride << 2);
+    const uint32_t last_soff_b = static_cast<uint32_t>(n_kt - 1) * step_b;
+    uint32_t soff_b = step_b * 4u;
+    auto next_soff = [&]() __attribute__((always_inline)) -> uint32_t {
+        const uint32_t cur = (soff_b < last_soff_b) ? soff_b : last_soff_b;
+        soff_b = (soff_b < last_soff_b) ? (soff_b + step_b) : last_soff_b;
+        return cur;
+    };
+#else
+    const uint32_t* wp_seq = wp + (HAS_PRE ? (4 * kt_stride) : 0);
+    int kt_ld_seq = HAS_PRE ? 4 : 0;
+#endif
+
+    const uint32_t row_u32 = static_cast<uint32_t>(x_row_u32);
+    const uint32_t* x_base = s_x_u32 + (lane & 3);
+    uint32_t p_off32[CNT];
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        p_off32[m] = static_cast<uint32_t>((m < cnt) ? m : 0) * row_u32;
+    }
+
+    float r0_0[CNT], r1_0[CNT], r0_1[CNT], r1_1[CNT];
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) {
+        r0_0[m] = acc0_0[m]; r1_0[m] = acc1_0[m];
+        r0_1[m] = acc0_1[m]; r1_1[m] = acc1_1[m];
+    }
+
+    uint32_t meta_lo, meta_hi, sh;
+    if constexpr (K_BITS == 2) {
+        meta_lo = static_cast<uint32_t>(lane >> 1);
+        meta_hi = (meta_lo + 15u) & 15u;
+        sh      = (lane & 1) ? 0u : 16u;
+    } else {
+        const uint32_t p15 = nc_pack_bf15_meta(lane);
+        meta_lo = p15 & 31u;
+        meta_hi = (p15 >> 5) & 31u;
+        sh      = (p15 >> 10) & 31u;
+    }
+    constexpr uint32_t BASE1 = (K_BITS == 2) ? 16u : 12u;
+    const uint32_t bp_lo0 = meta_lo << 2;
+    const uint32_t bp_hi0 = meta_hi << 2;
+    const uint32_t bp_lo1 = (BASE1 + meta_lo) << 2;
+    const uint32_t bp_hi1 = (BASE1 + meta_hi) << 2;
+    int x_off = 0;
+
+    auto dot_1t = [&](float (&a0_arr)[CNT], float (&a1_arr)[CNT],
+                      uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int off) __attribute__((always_inline)) {
+#pragma unroll
+        for (int m = 0; m < CNT; ++m) {
+            const uint32_t* xp = x_base + p_off32[m] + off;
+            const uint32_t b0 = xp[0];
+            const uint32_t b1 = xp[4];
+            a0_arr[m] = nc_exl3_dot2_f16_acc(a0, b0, nc_exl3_dot2_f16_acc(a2, b1, a0_arr[m]));
+            a1_arr[m] = nc_exl3_dot2_f16_acc(a1, b0, nc_exl3_dot2_f16_acc(a3, b1, a1_arr[m]));
+        }
+    };
+
+    auto consume_and_refill = [&](uint32_t& slot_reg, bool do_refill) __attribute__((always_inline)) {
+        const uint32_t old = slot_reg;
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t u0_lo = __builtin_amdgcn_ds_bpermute(static_cast<int>(bp_lo0), static_cast<int>(old));
+        const uint32_t u0_hi = __builtin_amdgcn_ds_bpermute(static_cast<int>(bp_hi0), static_cast<int>(old));
+        const uint32_t u1_lo = __builtin_amdgcn_ds_bpermute(static_cast<int>(bp_lo1), static_cast<int>(old));
+        const uint32_t u1_hi = __builtin_amdgcn_ds_bpermute(static_cast<int>(bp_hi1), static_cast<int>(old));
+#else
+        const uint32_t u0_lo = __shfl_sync(0xFFFFFFFFu, old, bp_lo0 >> 2);
+        const uint32_t u0_hi = __shfl_sync(0xFFFFFFFFu, old, bp_hi0 >> 2);
+        const uint32_t u1_lo = __shfl_sync(0xFFFFFFFFu, old, bp_lo1 >> 2);
+        const uint32_t u1_hi = __shfl_sync(0xFFFFFFFFu, old, bp_hi1 >> 2);
+#endif
+        if (do_refill) {
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+            slot_reg = nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, next_soff(), lane_dw);
+#else
+            if (kt_ld_seq < n_kt) {
+                slot_reg = nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane);
+                wp_seq += kt_stride;
+                ++kt_ld_seq;
+            }
+#endif
+        }
+        uint32_t a0, a1, a2, a3;
+        if constexpr (K_BITS == 2) {
+            nc_dq8_2bit_from_words<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+            dot_1t(r0_0, r1_0, a0, a1, a2, a3, x_off);
+            nc_dq8_2bit_from_words<BIAS_FREE>(u1_lo, u1_hi, sh, a0, a1, a2, a3);
+            dot_1t(r0_1, r1_1, a0, a1, a2, a3, x_off);
+        } else {
+            nc_dq8_15bit_from_2u32<BIAS_FREE>(u0_lo, u0_hi, sh, a0, a1, a2, a3);
+            dot_1t(r0_0, r1_0, a0, a1, a2, a3, x_off);
+            nc_dq8_15bit_from_2u32<BIAS_FREE>(u1_lo, u1_hi, sh, a0, a1, a2, a3);
+            dot_1t(r0_1, r1_1, a0, a1, a2, a3, x_off);
+        }
+        x_off += 8;
+        NC_EXL3_SCHED_BARRIER();
+    };
+
+    uint32_t reg0, reg1, reg2, reg3;
+    int kt = 0;
+    if constexpr (HAS_PRE) {
+        reg0 = pre0; reg1 = pre1; reg2 = pre2; reg3 = pre3;
+        NC_EXL3_SCHED_BARRIER();
+        if (n_kt > 4) {
+#pragma unroll 1
+            for (; kt + 4 < n_kt; kt += 4) {
+                consume_and_refill(reg0, true);
+                consume_and_refill(reg1, true);
+                consume_and_refill(reg2, true);
+                consume_and_refill(reg3, true);
+            }
+        }
+    } else {
+        if (n_kt > 4) {
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+            reg0 = nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, 0u, lane_dw);
+            reg1 = nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, step_b, lane_dw);
+            reg2 = nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, step_b * 2u, lane_dw);
+            reg3 = nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, step_b * 3u, lane_dw);
+#else
+            reg0 = nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane); wp_seq += kt_stride; ++kt_ld_seq;
+            reg1 = nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane); wp_seq += kt_stride; ++kt_ld_seq;
+            reg2 = nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane); wp_seq += kt_stride; ++kt_ld_seq;
+            reg3 = nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane); wp_seq += kt_stride; ++kt_ld_seq;
+#endif
+            NC_EXL3_SCHED_BARRIER();
+#pragma unroll 1
+            for (; kt + 4 < n_kt; kt += 4) {
+                consume_and_refill(reg0, true);
+                consume_and_refill(reg1, true);
+                consume_and_refill(reg2, true);
+                consume_and_refill(reg3, true);
+            }
+        } else {
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+            reg0 = nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, 0u, lane_dw);
+            reg1 = (n_kt > 1) ? nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, step_b, lane_dw) : 0u;
+            reg2 = (n_kt > 2) ? nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, step_b * 2u, lane_dw) : 0u;
+            reg3 = (n_kt > 3) ? nc_exl3_ld_pair_2n_rsrc<K_BITS, NT>(wp_rsrc, step_b * 3u, lane_dw) : 0u;
+#else
+            reg0 = nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane); wp_seq += kt_stride; ++kt_ld_seq;
+            reg1 = (n_kt > 1) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane) : 0u; wp_seq += kt_stride; ++kt_ld_seq;
+            reg2 = (n_kt > 2) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane) : 0u; wp_seq += kt_stride; ++kt_ld_seq;
+            reg3 = (n_kt > 3) ? nc_exl3_ld_pair_2n<K_BITS, NT>(wp_seq, lane) : 0u; wp_seq += kt_stride; ++kt_ld_seq;
+#endif
+            NC_EXL3_SCHED_BARRIER();
+        }
+    }
+    const int rem = n_kt - kt;
+#pragma unroll 1
+    for (int t = 0; t < rem; ++t) {
+        consume_and_refill(reg0, false);
+        reg0 = reg1;
+        reg1 = reg2;
+        reg2 = reg3;
     }
 
 #pragma unroll

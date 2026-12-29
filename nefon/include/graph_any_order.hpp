@@ -683,7 +683,8 @@ inline QueueAffinity classify_queue_affinity(std::string_view demangled_name,
     // Fallback name match for unambiguous Routed-MoE / LC-DMoE kernels.
     static constexpr std::string_view kMoeTokens[] = {
         "router_topk", "moe_router", "group_experts", "moe_w1_", "moe_w2_",
-        "exl3_moe_", "lc_dmoe", "lc_kernel", "routed_down", "routed_up",
+        "exl3_moe_", "lc_dmoe", "lc_kernel", "w80_v4_lc_", "v4_speed_f32_to_f16",
+        "routed_down", "routed_up",
     };
     for (std::string_view tok : kMoeTokens) {
         if (base.find(tok) != std::string_view::npos) return QueueAffinity::RoutedMoE;

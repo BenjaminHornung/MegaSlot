@@ -113,6 +113,52 @@ void launch_w81_gdp_h3_fused_halfdv48(
     uint32_t* gate_done_tmp,
     cudaStream_t stream);
 
+// Wave-85: 96-CTA x 256t QuarterDV (16 DV rows/CTA, 1 row/half-warp) VOPD-free DeltaLog
+// READ_ONLY_GHOST kernel with fused cached z_gate + RMSNorm epilogue (reuses kGdpGateSqFloatsPerHead=4
+// and gate_done_tmp with 0 B extra VRAM; 4x CTA parallelism vs legacy 24-CTA H3Stage::Full ghost).
+// Returns false if preconditions are not met so caller can fall back cleanly.
+bool launch_w85_gdp_h3_ghost_readonly(
+    const float* qkv_raw,
+    const float* conv_w,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* out_f32,
+    int M,
+    int H_V,
+    int R,
+    const float* z_gate,
+    const float* o_norm_w,
+    float norm_eps,
+    float gdp_cder_ratio,
+    const int32_t* d_early_stop,
+    const float* d_pre_conv_in,
+    const float* d_pre_ssm_in,
+    const float* dl_rows_in,
+    const float* dl_v4_m0_in,
+    int dl_max_draft_rows,
+    float* gate_sq_tmp,
+    uint32_t* gate_done_tmp,
+    cudaStream_t stream);
+
+// Wave-85: VOPD-free DeltaLog-GDP3 commit_all32 (R==3, conv_k==4, 16B aligned).
+// Skips dead conv_state_slot0 loads when eff_acc >= 3 and unrolls j=1..3.
+bool launch_w85_gdp_deltalog_commit_all32(
+    float* ssm_state_slot0,
+    float* conv_state_slot0,
+    const float* dl_base,
+    int num_layers,
+    int n_acc,
+    int max_draft_rows,
+    int H_V,
+    int C,
+    int conv_k,
+    cudaStream_t stream);
+
 // Wave-81 Target B: Fused 1-CTA (128t) Router Top-K + Exl3GroupPlanDev (+ optional overlapped WHT-128 PreRot).
 // Eliminates 28 launches & 28 barriers per verify step (M in [2, 8], E <= 512, top_k <= 16, M * top_k <= 128).
 void launch_w81_router_topk_and_moe_plan(

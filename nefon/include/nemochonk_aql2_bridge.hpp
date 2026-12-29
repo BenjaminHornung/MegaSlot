@@ -328,7 +328,7 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
         int32_t  reserved0[11] = {};
         int32_t  batch_argmax[16] = {};     // B=2..4 forward_batch_decode argmax output
         uint32_t turbo_v3_pairs[16] = {};   // Up to 8x TurboV3 {tok, prob} output pairs
-        int32_t  reserved1[32] = {};
+        int32_t  sample_row_out[32] = {};   // Up to 16x GpuSampleRowOut {int32_t token, int32_t accepted}
     } d2h;
 
     // [Offset 0x400..0x9FF] HOST -> DEVICE BatchDecodePacket Slot (1536 B)
@@ -465,6 +465,14 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
         }
         return true;
     }
+
+    bool read_sample_out(void* out_rows, int m) const noexcept {
+        if (out_rows == nullptr || m < 0 || m > kMaxBridgeVerifyM) return false;
+        if (m > 0) {
+            std::memcpy(out_rows, d2h.sample_row_out, static_cast<size_t>(m) * 2u * sizeof(int32_t));
+        }
+        return true;
+    }
 };
 
 // Strict layout & cacheline separation guarantees.
@@ -487,6 +495,7 @@ static_assert(offsetof(NefonAqlBridgePage::HostToDev, v4_speed_mask) == 0x080u);
 static_assert(offsetof(NefonAqlBridgePage::HostToDev, sample_row_seeds) == 0x180u);
 static_assert(offsetof(NefonAqlBridgePage::DevToHost, draft_pair) == 0x040u);
 static_assert(offsetof(NefonAqlBridgePage::DevToHost, batch_argmax) == 0x100u);
+static_assert(offsetof(NefonAqlBridgePage::DevToHost, sample_row_out) == 0x180u);
 
 // Tracks whether any HIP work (prefill, paged-KV blit, legacy H2D fallback, D2H)
 // dirtied stream_ since the last cudaStreamSynchronize(stream_).
@@ -1759,6 +1768,7 @@ struct SharedQueueBackend {
     bool awaiting_completion = false;
     uint64_t queue_uid = 0u;
     uint64_t reuse_count = 0u;
+    uint64_t cached_read_index = 0u;
 };
 
 struct SharedQueuePoolOps {

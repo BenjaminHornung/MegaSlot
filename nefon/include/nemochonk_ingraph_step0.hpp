@@ -38,6 +38,7 @@ struct EligibilityInput {
     bool has_mtp_idx_pos = false;
     bool aql_bridge_ok = true;            // !aql_bridge_bound_ || ptr_in_aql_bridge(d_turbo_v3_ctrl_)
     bool dice_coupled_seed_active = false;// Wave-82 P0: round t+1 seed S_{t+1} is drawn after round t verify
+    bool dice_next_seed_staged = false;   // Wave-84 TB: true iff S_{t+1} is pre-staged in d_sample_row_seeds_[M]
     bool dsa_str_active = false;          // Wave-82 P07b: Step-0 needs TRACK_STR_TOP8 in draft_mtp
     bool allow_v4 = false;                // Wave-83 Track 2: opt-in when NEFON_V4_SAMPLED_INGRAPH_COMMIT=1
     bool v4_dh_active = false;            // Wave-83 Track 2: fail closed if V4 DH delta runs in draft_mtp
@@ -50,7 +51,7 @@ inline constexpr bool eligible(const EligibilityInput& in) noexcept {
     if (in.dfly21_active || in.nanospec_valid || in.mtp_window_tokens > 0) return false;
     if (in.tok_emb_wide || !in.has_dev_emb || !in.has_turbo_v3_ctrl) return false;
     if (!in.mtp_moe_graph_ok || !in.sampled_dice_ok) return false;
-    if (in.dice_coupled_seed_active || in.dsa_str_active) return false;
+    if ((in.dice_coupled_seed_active && !in.dice_next_seed_staged) || in.dsa_str_active) return false;
     if (!in.aql_bridge_ok || in.edm_active || in.audit_enabled) return false;
     if (in.dig_active && !in.has_mtp_idx_pos) return false;
     const int K = in.M - 1;

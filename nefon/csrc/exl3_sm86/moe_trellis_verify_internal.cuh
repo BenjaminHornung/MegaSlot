@@ -1259,6 +1259,407 @@ static __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
 
 }; // struct Exl3HipLoopsOpt1
 
+// ============================================================================
+// Wave-85 T4: Bit-exact 0-ULP clamped-soffset raw_buffer_load ring (no sched_barrier
+//             between tiles, no extra s_barrier, no s_x epilogue round-trip) +
+//             2-quad software-pipelined raw_buffer_load_b128 split-K epilogue.
+// Fixes all 4 regressions of OPT-1 (ab04_splitk_opt1 +0.26 ms Base / +0.32 ms V4):
+//   - No per-tile sched_barrier(0) (keeps cross-tile ds_load & VALU overlap; lk0 8->1..2)
+//   - No extra s_barrier / s_x LDS round-trip in epilogue (bar 4->3)
+//   - No re-associated k_mid reduction tree (0-ULP bit-exact with baseline OPT1=false)
+//   - ~20-26% SMALLER than baseline and ~53-56% SMALLER than OPT-1 (~5.4-6.5 KiB slim!)
+// ============================================================================
+struct Exl3HipLoopsW85 {
+
+template <int K_BITS, bool NT, int DEPTH, bool PAIR_REFILL, typename ConsumeFn>
+static __device__ __forceinline__ void exl3_hip_run_k4_ring(
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride_u32,
+    int k_start,
+    int k_end,
+    int lane_id,
+    const Exl3HipPrefetch0<K_BITS>& p0,
+    ConsumeFn&& consume_step
+) {
+    static_assert(K_BITS == 4 && (DEPTH == 3 || DEPTH == 4), "k4 ring supports DEPTH 3 or 4");
+    const int n_kt = k_end - k_start;
+    if (n_kt <= 0) return;
+#if EXL3_DEC_HAS_RAW_BUF && defined(__HIP_DEVICE_COMPILE__)
+    const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
+    const uint32_t voff_b = static_cast<uint32_t>(lane_id) << 2;
+    const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
+    const uint32_t bperm_prev = static_cast<uint32_t>(((lane_id + 31) & 31) << 2);
+    const uint32_t last_soff = static_cast<uint32_t>(n_kt - 1) * step_b;
+    auto next_soff = [&](uint32_t& soff) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t cur = (soff < last_soff) ? soff : last_soff;
+        soff = (soff < last_soff) ? (soff + step_b) : last_soff;
+        return cur;
+    };
+    auto dec4_pair = [&](uint32_t b, uint32_t a) __attribute__((always_inline)) {
+        uint32_t s;
+        HF_FSHF_IMM(s, b, a, 20);
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+        half2 f00 = decode_mul1_2_u16_hi<false, false>(s >> 8, s >> 4);
+        half2 f01 = decode_mul1_2_u16_hi<false, true>(s, b);
+        half2 f10 = decode_mul1_2_u16_hi<false, false>(b >> 12, b >> 8);
+        half2 f11 = decode_mul1_2_u16_hi<false, false>(b >> 4, b);
+#else
+        uint32_t a0, a1, a2, a3;
+        dq8_mul1_4bit_reg_mma_a(b, lane_id, a0, a1, a2, a3);
+        consume_step(a0, a1, a2, a3);
+        return;
+#endif
+        consume_step(
+            *reinterpret_cast<const uint32_t*>(&f00),
+            *reinterpret_cast<const uint32_t*>(&f10),
+            *reinterpret_cast<const uint32_t*>(&f01),
+            *reinterpret_cast<const uint32_t*>(&f11));
+    };
+    auto dec4 = [&](uint32_t b) __attribute__((always_inline)) {
+        dec4_pair(b, __builtin_amdgcn_ds_bpermute(static_cast<int>(bperm_prev), static_cast<int>(b)));
+    };
+    if (n_kt >= DEPTH) {
+        uint32_t w[DEPTH];
+        w[0] = p0.w0;
+        #pragma unroll
+        for (int i = 1; i < DEPTH; ++i) {
+            w[i] = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, step_b * static_cast<uint32_t>(i));
+        }
+        uint32_t soff = step_b * static_cast<uint32_t>(DEPTH);
+        int kt = 0;
+        #pragma unroll 1
+        for (; kt + DEPTH < n_kt; kt += DEPTH) {
+            if constexpr (PAIR_REFILL && DEPTH == 4) {
+                const uint32_t o0 = w[0], o1 = w[1];
+                const uint32_t a0 = __builtin_amdgcn_ds_bpermute(static_cast<int>(bperm_prev), static_cast<int>(o0));
+                const uint32_t a1 = __builtin_amdgcn_ds_bpermute(static_cast<int>(bperm_prev), static_cast<int>(o1));
+                const uint32_t s0 = next_soff(soff), s1 = next_soff(soff);
+                w[0] = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, s0);
+                w[1] = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, s1);
+                dec4_pair(o0, a0);
+                dec4_pair(o1, a1);
+
+                const uint32_t o2 = w[2], o3 = w[3];
+                const uint32_t a2 = __builtin_amdgcn_ds_bpermute(static_cast<int>(bperm_prev), static_cast<int>(o2));
+                const uint32_t a3 = __builtin_amdgcn_ds_bpermute(static_cast<int>(bperm_prev), static_cast<int>(o3));
+                const uint32_t s2 = next_soff(soff), s3 = next_soff(soff);
+                w[2] = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, s2);
+                w[3] = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, s3);
+                dec4_pair(o2, a2);
+                dec4_pair(o3, a3);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < DEPTH; ++i) {
+                    const uint32_t old = w[i];
+                    const uint32_t a = __builtin_amdgcn_ds_bpermute(static_cast<int>(bperm_prev), static_cast<int>(old));
+                    w[i] = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, next_soff(soff));
+                    dec4_pair(old, a);
+                }
+            }
+        }
+        const int rem = n_kt - kt;
+        #pragma unroll 1
+        for (int t = 0; t < rem; ++t) {
+            dec4(w[0]);
+            #pragma unroll
+            for (int i = 0; i + 1 < DEPTH; ++i) w[i] = w[i + 1];
+        }
+    } else {
+        uint32_t w0 = p0.w0;
+        uint32_t soff = step_b;
+        #pragma unroll 1
+        for (int t = 0; t < n_kt; ++t) {
+            const uint32_t nxt = (t + 1 < n_kt) ? exl3_dec_buf_load_u32<NT>(rsrc, voff_b, soff) : 0u;
+            soff += step_b;
+            dec4(w0);
+            w0 = nxt;
+        }
+    }
+#else
+    Exl3HipLoops::exl3_hip_run_k4_pp<NT, 2>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, p0, consume_step);
+#endif
+}
+
+template <int K_BITS, bool NT, int DEPTH, typename ConsumeFn>
+static __device__ __forceinline__ void exl3_hip_run_u2_ring(
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride_u32,
+    int k_start,
+    int k_end,
+    int lane_id,
+    const Dq5LaneMeta& m5,
+    const Exl3HipPrefetch0<K_BITS>& p0,
+    ConsumeFn&& consume_step
+) {
+    static_assert((K_BITS == 5 || K_BITS == 8) && (DEPTH == 3 || DEPTH == 4), "u2 ring supports K_BITS 5/8, DEPTH 3/4");
+    const int n_kt = k_end - k_start;
+    if (n_kt <= 0) return;
+#if EXL3_DEC_HAS_RAW_BUF && defined(__HIP_DEVICE_COMPILE__)
+    const exl3_dec_buf_rsrc_t rsrc = exl3_dec_make_rsrc(tile_ptr);
+    const uint32_t voff_b = (K_BITS == 5)
+        ? ((static_cast<uint32_t>(lane_id) + (static_cast<uint32_t>(lane_id) >> 2)) << 2)
+        : (static_cast<uint32_t>(lane_id) << 3);
+    const uint32_t step_b = static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t));
+    const uint32_t bperm_prev = static_cast<uint32_t>(((lane_id + 31) & 31) << 2);
+    const uint32_t last_soff = static_cast<uint32_t>(n_kt - 1) * step_b;
+    auto next_soff = [&](uint32_t& soff) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t cur = (soff < last_soff) ? soff : last_soff;
+        soff = (soff < last_soff) ? (soff + step_b) : last_soff;
+        return cur;
+    };
+    auto get_u0 = [&](uint2 v) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t send = (K_BITS == 5) ? (((lane_id & 3) == 3) ? v.y : v.x) : v.y;
+        return __builtin_amdgcn_ds_bpermute(static_cast<int>(bperm_prev), static_cast<int>(send));
+    };
+    auto decode_u0 = [&](uint2 v, uint32_t u0, uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) __attribute__((always_inline)) {
+        if constexpr (K_BITS == 5) {
+            const bool lo_half = ((lane_id & 2) == 0);
+            dq8_mul1_5bit_from_regs(lo_half ? u0 : v.x, lo_half ? v.x : v.y, v.x, v.y, m5, a0, a1, a2, a3);
+        } else {
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+            const half2 f00 = decode_mul1_2_u16_hi<false, true>(__funnelshift_r(v.x, u0, 24u), v.x);
+            const half2 f01 = decode_mul1_2_u16_hi<false, false>(v.x >> 8, v.x);
+            const half2 f10 = decode_mul1_2_u16_hi<false, true>(__funnelshift_r(v.y, v.x, 24u), v.y);
+            const half2 f11 = decode_mul1_2_u16_hi<false, false>(v.y >> 8, v.y);
+            a0 = *reinterpret_cast<const uint32_t*>(&f00);
+            a1 = *reinterpret_cast<const uint32_t*>(&f10);
+            a2 = *reinterpret_cast<const uint32_t*>(&f01);
+            a3 = *reinterpret_cast<const uint32_t*>(&f11);
+#else
+            exl3_dec8_decode_u2(v, lane_id, a0, a1, a2, a3);
+#endif
+        }
+    };
+    if (n_kt >= DEPTH) {
+        uint2 w[DEPTH];
+        w[0] = make_uint2(p0.w0, p0.w1);
+        #pragma unroll
+        for (int i = 1; i < DEPTH; ++i) {
+            w[i] = exl3_dec_buf_load_u2<NT>(rsrc, voff_b, step_b * static_cast<uint32_t>(i));
+        }
+        uint32_t soff = step_b * static_cast<uint32_t>(DEPTH);
+        int kt = 0;
+        #pragma unroll 1
+        for (; kt + DEPTH < n_kt; kt += DEPTH) {
+            // Decode w[i] into a0..a3 BEFORE refilling w[i] in-place so the loop-phi
+            // register pair dies prior to buffer_load_b64 (0 latch v_mov copies, 0 vmcnt(0)!).
+            #pragma unroll
+            for (int i = 0; i < DEPTH; ++i) {
+                const uint32_t u0 = get_u0(w[i]);
+                uint32_t a0, a1, a2, a3;
+                decode_u0(w[i], u0, a0, a1, a2, a3);
+                w[i] = exl3_dec_buf_load_u2<NT>(rsrc, voff_b, next_soff(soff));
+                consume_step(a0, a1, a2, a3);
+            }
+        }
+        const int rem = n_kt - kt;
+        #pragma unroll 1
+        for (int t = 0; t < rem; ++t) {
+            uint32_t a0, a1, a2, a3;
+            decode_u0(w[0], get_u0(w[0]), a0, a1, a2, a3);
+            consume_step(a0, a1, a2, a3);
+            #pragma unroll
+            for (int i = 0; i + 1 < DEPTH; ++i) w[i] = w[i + 1];
+        }
+    } else {
+        uint2 w0 = make_uint2(p0.w0, p0.w1);
+        uint32_t soff = step_b;
+        #pragma unroll 1
+        for (int t = 0; t < n_kt; ++t) {
+            const uint2 nxt = (t + 1 < n_kt) ? exl3_dec_buf_load_u2<NT>(rsrc, voff_b, soff) : make_uint2(0u, 0u);
+            soff += step_b;
+            uint32_t a0, a1, a2, a3;
+            decode_u0(w0, get_u0(w0), a0, a1, a2, a3);
+            consume_step(a0, a1, a2, a3);
+            w0 = nxt;
+        }
+    }
+#else
+    Exl3HipLoops::exl3_hip_run_u2_pp<K_BITS, NT, true>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, m5, p0, consume_step);
+#endif
+}
+
+template <int K_BITS, bool NT, bool LDS_X, int M_CAP>
+static __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride_u32,
+    const uint32_t* __restrict__ x_base_u32,
+    size_t x_row_stride_u32,
+    int M,
+    int k_start,
+    int k_end,
+    int lane_id,
+    const Dq5LaneMeta& m5,
+    const Exl3HipPrefetch0<K_BITS>& p0,
+    float d0[M_CAP],
+    float d2[M_CAP]
+) {
+    static_assert(M_CAP >= 2 && M_CAP <= 6, "Exl3HipLoopsW85 expects M_CAP in {2,3,4,5,6}");
+    if (k_start >= k_end) return;
+    const uint32_t* x_cur = x_base_u32;
+    const uint32_t row_stride_u32 = static_cast<uint32_t>(x_row_stride_u32);
+    uint32_t row_off[M_CAP];
+    #pragma unroll
+    for (int r = 0; r < M_CAP; ++r) {
+        row_off[r] = (r < M) ? (static_cast<uint32_t>(r) * row_stride_u32) : 0u;
+    }
+
+    auto acc_tile = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) __attribute__((always_inline)) {
+        if constexpr (M_CAP <= 4) {
+            uint32_t b0[M_CAP], b1[M_CAP];
+            #pragma unroll
+            for (int r = 0; r < M_CAP; ++r) {
+                const uint32_t* xr = x_cur + row_off[r];
+                b0[r] = LDS_X ? xr[0] : __ldg(xr);
+                b1[r] = LDS_X ? xr[4] : __ldg(xr + 4);
+            }
+            x_cur += 8;
+            #pragma unroll
+            for (int r = 0; r < M_CAP; ++r) {
+                d0[r] = dot2_f16_acc(a0, b0[r], dot2_f16_acc(a2, b1[r], d0[r]));
+                d2[r] = dot2_f16_acc(a1, b0[r], dot2_f16_acc(a3, b1[r], d2[r]));
+            }
+        } else {
+            #pragma unroll
+            for (int r0 = 0; r0 < M_CAP; r0 += 4) {
+                uint32_t b0[4], b1[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (r0 + i < M_CAP) {
+                        const uint32_t* xr = x_cur + row_off[r0 + i];
+                        b0[i] = LDS_X ? xr[0] : __ldg(xr);
+                        b1[i] = LDS_X ? xr[4] : __ldg(xr + 4);
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (r0 + i < M_CAP) {
+                        d0[r0 + i] = dot2_f16_acc(a0, b0[i], dot2_f16_acc(a2, b1[i], d0[r0 + i]));
+                        d2[r0 + i] = dot2_f16_acc(a1, b0[i], dot2_f16_acc(a3, b1[i], d2[r0 + i]));
+                    }
+                }
+            }
+            x_cur += 8;
+        }
+    };
+
+    if constexpr (K_BITS == 4) {
+        constexpr int D4 = (M_CAP <= 4) ? 4 : 3;
+        constexpr bool P4 = (M_CAP <= 4);
+        exl3_hip_run_k4_ring<4, NT, D4, P4>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, p0, acc_tile);
+    } else if constexpr (K_BITS == 5) {
+        constexpr int D5 = (M_CAP <= 4) ? 4 : 3;
+        exl3_hip_run_u2_ring<5, NT, D5>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, m5, p0, acc_tile);
+    } else if constexpr (K_BITS == 8) {
+        constexpr int D8 = (M_CAP <= 3) ? 4 : 3;
+        exl3_hip_run_u2_ring<8, NT, D8>(tile_ptr, kt_stride_u32, k_start, k_end, lane_id, m5, p0, acc_tile);
+    }
+    #pragma unroll
+    for (int r = 0; r < M_CAP; ++r) {
+        if (r < M) {
+            d0[r] += __shfl_xor(d0[r], 1, 32); d0[r] += __shfl_xor(d0[r], 2, 32);
+            d2[r] += __shfl_xor(d2[r], 1, 32); d2[r] += __shfl_xor(d2[r], 2, 32);
+        }
+    }
+}
+
+}; // struct Exl3HipLoopsW85
+
+// 0-ULP bit-exact 2-quad pipelined raw_buffer_load_b128 split-K partial reducer
+// (identical FP32 tree `(p0+p1)+(p2+p3)` and optional InOrder sequential accumulation).
+template <bool ALLOW_IN_ORDER>
+static __device__ __forceinline__ void exl3_accum_partials_pipe_f4(
+    const float* __restrict__ pp_row_base,
+    uint32_t lane_off_b,
+    size_t ks_stride,
+    int k_grid,
+    bool in_order,
+    float& v0, float& v1, float& v2, float& v3
+) {
+#if EXL3_DEC_HAS_RAW_BUF_F4 && defined(__HIP_DEVICE_COMPILE__)
+    const exl3_dec_buf_rsrc_t prsrc = exl3_dec_make_rsrc(reinterpret_cast<const uint32_t*>(pp_row_base));
+    const uint32_t step_b = static_cast<uint32_t>(ks_stride * sizeof(float));
+    uint32_t soff = 0u;
+    auto ld_q = [&](float4& q0, float4& q1, float4& q2, float4& q3) __attribute__((always_inline)) {
+        const uint32_t s0 = soff;
+        const uint32_t s1 = s0 + step_b;
+        const uint32_t s2 = s1 + step_b;
+        const uint32_t s3 = s2 + step_b;
+        soff = s3 + step_b;
+        q0 = exl3_dec_buf_load_f4(prsrc, lane_off_b, s0);
+        q1 = exl3_dec_buf_load_f4(prsrc, lane_off_b, s1);
+        q2 = exl3_dec_buf_load_f4(prsrc, lane_off_b, s2);
+        q3 = exl3_dec_buf_load_f4(prsrc, lane_off_b, s3);
+    };
+    auto acc_q = [&](const float4& p0v, const float4& p1v, const float4& p2v, const float4& p3v) __attribute__((always_inline)) {
+        if constexpr (ALLOW_IN_ORDER) {
+            if (in_order) {
+                v0 += p0v.x; v0 += p1v.x; v0 += p2v.x; v0 += p3v.x;
+                v1 += p0v.y; v1 += p1v.y; v1 += p2v.y; v1 += p3v.y;
+                v2 += p0v.z; v2 += p1v.z; v2 += p2v.z; v2 += p3v.z;
+                v3 += p0v.w; v3 += p1v.w; v3 += p2v.w; v3 += p3v.w;
+                return;
+            }
+        }
+        v0 += (p0v.x + p1v.x) + (p2v.x + p3v.x);
+        v1 += (p0v.y + p1v.y) + (p2v.y + p3v.y);
+        v2 += (p0v.z + p1v.z) + (p2v.z + p3v.z);
+        v3 += (p0v.w + p1v.w) + (p2v.w + p3v.w);
+    };
+    int k = 0;
+    if (k_grid >= 8) {
+        float4 c0, c1, c2, c3;
+        ld_q(c0, c1, c2, c3);
+        #pragma unroll 1
+        for (; k + 7 < k_grid; k += 4) {
+            float4 n0, n1, n2, n3;
+            ld_q(n0, n1, n2, n3);
+            acc_q(c0, c1, c2, c3);
+            c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        }
+        acc_q(c0, c1, c2, c3);
+        k += 4;
+    } else if (k_grid >= 4) {
+        float4 c0, c1, c2, c3;
+        ld_q(c0, c1, c2, c3);
+        acc_q(c0, c1, c2, c3);
+        k = 4;
+    }
+    #pragma unroll 1
+    for (; k < k_grid; ++k) {
+        const float4 pv = exl3_dec_buf_load_f4(prsrc, lane_off_b, soff);
+        soff += step_b;
+        v0 += pv.x; v1 += pv.y; v2 += pv.z; v3 += pv.w;
+    }
+#else
+    const float* pp = pp_row_base + (lane_off_b >> 2);
+    int k = 0;
+    for (; k + 3 < k_grid; k += 4) {
+        const float4 p0v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 0) * ks_stride);
+        const float4 p1v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 1) * ks_stride);
+        const float4 p2v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 2) * ks_stride);
+        const float4 p3v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 3) * ks_stride);
+        if constexpr (ALLOW_IN_ORDER) {
+            if (in_order) {
+                v0 += p0v.x; v0 += p1v.x; v0 += p2v.x; v0 += p3v.x;
+                v1 += p0v.y; v1 += p1v.y; v1 += p2v.y; v1 += p3v.y;
+                v2 += p0v.z; v2 += p1v.z; v2 += p2v.z; v2 += p3v.z;
+                v3 += p0v.w; v3 += p1v.w; v3 += p2v.w; v3 += p3v.w;
+                continue;
+            }
+        }
+        v0 += (p0v.x + p1v.x) + (p2v.x + p3v.x);
+        v1 += (p0v.y + p1v.y) + (p2v.y + p3v.y);
+        v2 += (p0v.z + p1v.z) + (p2v.z + p3v.z);
+        v3 += (p0v.w + p1v.w) + (p2v.w + p3v.w);
+    }
+    for (; k < k_grid; ++k) {
+        const float4 pv = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k) * ks_stride);
+        v0 += pv.x; v1 += pv.y; v2 += pv.z; v3 += pv.w;
+    }
+#endif
+}
+
 template <bool ALLOW_IN_ORDER>
 static __device__ __forceinline__ void exl3_accum_partials_range(
     const float* __restrict__ pp_row_base,
@@ -1365,6 +1766,16 @@ static __device__ __forceinline__ void exl3_accum_partials_range(
 static inline bool exl3_splitk_opt1_enabled() noexcept {
     static const bool on = []() {
         const char* s = hf::env::get("NEFON_EXL3_SPLITK_OPT1");
+        if (!s || !s[0]) return false;
+        return !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F' ||
+                 std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0);
+    }();
+    return on;
+}
+
+static inline bool exl3_splitk_pipe_enabled() noexcept {
+    static const bool on = []() {
+        const char* s = hf::env::get("NEFON_EXL3_SPLITK_PIPE");
         if (!s || !s[0]) return false;
         return !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F' ||
                  std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0);
@@ -1611,7 +2022,8 @@ template <int K_BITS, int NW_CTA, bool OUT_FP32, bool M_EQ_1, bool NT, bool FUSE
           bool HAS_TAIL = (NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !FFN_RELU2_ROT),
           bool HAS_LORA = (NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !FFN_RELU2_ROT),
           bool OPT1 = false,
-          bool HAS_DECENSOR = false>
+          bool HAS_DECENSOR = false,
+          bool W85_PIPE = false>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_splitk_f32_lds_kernel(
     const float* __restrict__ x_f32,      // [M, K] fp32 (if !PREROT_IN)
@@ -1739,6 +2151,13 @@ void exl3_splitk_f32_lds_kernel(
                               FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6,
                               "OPT1 requires NW_CTA=8, K_BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
                 Exl3HipLoopsOpt1::exl3_hip_dot2_mcap_loop_pre<K_BITS, NT, true, HIP_M_CAP>(
+                    tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
+                    M, 0, n_kt_slice, lane_id, m5, pre0, rd0, rd2);
+            } else if constexpr (W85_PIPE) {
+                static_assert(!OPT1 && NW_CTA == 8 && !M_EQ_1 && (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) &&
+                              FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6,
+                              "W85_PIPE requires !OPT1, NW_CTA=8, K_BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
+                Exl3HipLoopsW85::exl3_hip_dot2_mcap_loop_pre<K_BITS, NT, true, HIP_M_CAP>(
                     tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
                     M, 0, n_kt_slice, lane_id, m5, pre0, rd0, rd2);
             } else {
@@ -1914,6 +2333,15 @@ void exl3_splitk_f32_lds_kernel(
             const size_t base = static_cast<size_t>(m) * N + col;
             const float* pp = partials + base;
             float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+            if constexpr (W85_PIPE) {
+                const bool in_order = PREROT_IN && ((lora.kind & LoraTail::InOrder) != 0);
+                const float* pp_row = partials + static_cast<size_t>(m) * N + (blk128 << 7);
+                exl3_accum_partials_pipe_f4<PREROT_IN>(pp_row, static_cast<uint32_t>(lane_id) << 4, ks_stride, k_grid, in_order, v0, v1, v2, v3);
+                (void)pp;
+            } else
+#endif
+            {
             int k = 0;
             for (; k + 3 < k_grid; k += 4) {
                 const float4 p0v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 0) * ks_stride);
@@ -1937,6 +2365,7 @@ void exl3_splitk_f32_lds_kernel(
             for (; k < k_grid; ++k) {
                 const float4 pv = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k) * ks_stride);
                 v0 += pv.x; v1 += pv.y; v2 += pv.z; v3 += pv.w;
+            }
             }
             wht128_warp_f32(v0, v1, v2, v3, lane_id);
             v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
@@ -2063,6 +2492,13 @@ static inline void launch_exl3_splitk_nw8_f32(
             }
             return;
         }
+        if constexpr (!M_EQ_1 && NT && (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) && HIP_M_CAP >= 2 && HIP_M_CAP <= 6) {
+            if (!need_tail && !need_lora && exl3_splitk_pipe_enabled() && (N & 127) == 0) {
+                exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, false, false, false, false, true><<<grid, 256, smem_x, stream>>>(
+                    x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+                return;
+            }
+        }
     }
 #endif
     if (!need_tail && !need_lora) {
@@ -2130,6 +2566,13 @@ static void submit_exl3_linear_impl(const Exl3VerifyLinearArgs& args) {
                                         x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                                     return;
                                 }
+                                if constexpr (NT) {
+                                    if (exl3_splitk_pipe_enabled() && (w.out_features & 127) == 0) {
+                                        exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, false, false, MCAP, false, false, false, false, true><<<grid, 256, smem_x, stream>>>(
+                                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+                                        return;
+                                    }
+                                }
                             }
 #endif
                             exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, false, false, MCAP><<<grid, 256, smem_x, stream>>>(
@@ -2179,6 +2622,13 @@ static void submit_exl3_ffn_w1_impl(const Exl3VerifyFfnW1Args& args) {
                                 exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, true, false, MCAP, false, false, true><<<g1, 256, smem1, stream>>>(
                                     x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop, done_bank);
                                 return;
+                            }
+                            if constexpr (NT) {
+                                if (exl3_splitk_pipe_enabled() && (FF & 127) == 0) {
+                                    exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, true, false, MCAP, false, false, false, false, true><<<g1, 256, smem1, stream>>>(
+                                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop, done_bank);
+                                    return;
+                                }
                             }
                         }
 #endif

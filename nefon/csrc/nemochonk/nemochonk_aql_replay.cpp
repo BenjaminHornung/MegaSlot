@@ -780,6 +780,20 @@ bool compile_aql_template(const DependencyDag& dag,
             preds_by_pos[node_to_exec[v]].push_back(node_to_exec[u]);
         }
 
+        int64_t last_serialize_pos = -1;
+        for (uint32_t pos = 0; pos < n; ++pos) {
+            if (dag.nodes[exec_order[pos]].serialize) {
+                last_serialize_pos = static_cast<int64_t>(pos);
+            }
+        }
+        const bool allow_rel_elide =
+            options.elide_gfx11_intra_agent_release && options.append_completion_barrier;
+        const auto can_elide_rel_at = [&](uint32_t p_pos) noexcept -> bool {
+            if (!allow_rel_elide || static_cast<int64_t>(p_pos) <= last_serialize_pos) return false;
+            const auto& p_nd = dag.nodes[exec_order[p_pos]];
+            return !p_nd.serialize && !p_nd.host_visible_output;
+        };
+
         for (uint32_t pos = 0; pos < n; ++pos) {
             const uint32_t u = exec_order[pos];
             const auto& node = dag.nodes[u];
@@ -789,7 +803,9 @@ bool compile_aql_template(const DependencyDag& dag,
             bool need_agent_acquire = (has_explicit_in[u] != 0u);
 
             for (uint32_t p_pos : preds_by_pos[pos]) {
-                releases[p_pos] = max_fence(releases[p_pos], AqlFenceScope::Agent);
+                if (!can_elide_rel_at(p_pos)) {
+                    releases[p_pos] = max_fence(releases[p_pos], AqlFenceScope::Agent);
+                }
                 if (p_pos >= wave_start_pos) {
                     need_barrier = true;
                 }
@@ -799,7 +815,9 @@ bool compile_aql_template(const DependencyDag& dag,
                 auto wit = last_writer_pos.find(acc.buffer_id);
                 if (wit != last_writer_pos.end()) {
                     const uint32_t p_pos = wit->second;
-                    releases[p_pos] = max_fence(releases[p_pos], AqlFenceScope::Agent);
+                    if (!can_elide_rel_at(p_pos)) {
+                        releases[p_pos] = max_fence(releases[p_pos], AqlFenceScope::Agent);
+                    }
                     need_agent_acquire = true;
                     has_implicit_raw_waw = true;
                     if (p_pos >= wave_start_pos) {
@@ -893,9 +911,13 @@ bool compile_aql_template(const DependencyDag& dag,
                 remapped_done_bank[u] = assigned;
             }
 
-            // P1 fix: never emit NONE acquire on packet [0], root wave nodes, or host-updated consumers.
+            // P1 fix: never emit NONE acquire on packet [0], root wave nodes (unless deduplicated under
+            // Wave-85 dedup_post_barrier_system_acquire, since packet [0]'s SYSTEM acquire completes before CP MEC
+            // dispatches any subsequent packet [1..N-1]), or explicit host-updated consumers.
             const bool is_root_wave = (has_explicit_in[u] == 0u && !has_implicit_raw_waw);
-            if (pos == 0u || is_root_wave || node.requires_system_acquire || node.reads_host_updated_inputs) {
+            const bool root_needs_sys =
+                is_root_wave && (!options.dedup_post_barrier_system_acquire || !options.one_acquire_per_wave);
+            if (pos == 0u || root_needs_sys || node.requires_system_acquire || node.reads_host_updated_inputs) {
                 acquires[pos] = AqlFenceScope::System;
             } else if (need_agent_acquire) {
                 acquires[pos] = max_fence(acquires[pos], AqlFenceScope::Agent);
@@ -907,7 +929,9 @@ bool compile_aql_template(const DependencyDag& dag,
                                                 [](const AqlBufferAccess& a) { return a.is_write; });
             if ((!options.append_completion_barrier && pos == (n - 1u)) || node.host_visible_output) {
                 releases[pos] = AqlFenceScope::System;
-            } else if (has_explicit_out[u] != 0u || node.serialize || (options.append_completion_barrier && writes_any)) {
+            } else if (node.serialize ||
+                       (!can_elide_rel_at(pos) &&
+                        (has_explicit_out[u] != 0u || (options.append_completion_barrier && writes_any)))) {
                 releases[pos] = max_fence(releases[pos], AqlFenceScope::Agent);
             }
 
@@ -1100,6 +1124,10 @@ bool validate_aql_plan(const DependencyDag& dag,
 
     // Validate individual packets, Tier-1/completion/root/host-io invariants, AND Wave-81 P0 done_bank uniqueness.
     const uint32_t max_banks = std::clamp<uint32_t>(plan.options.max_banks_per_wave, 1u, 8u);
+    if (plan.options.elide_gfx11_intra_agent_release && !has_tail_barrier) {
+        set_err(err, "validate_aql_plan: elide_gfx11_intra_agent_release requires append_completion_barrier=true");
+        return false;
+    }
     if (!plan.remapped_done_bank.empty() && plan.remapped_done_bank.size() != n) {
         set_err(err, "validate_aql_plan: remapped_done_bank size mismatch");
         return false;
@@ -1176,7 +1204,7 @@ bool validate_aql_plan(const DependencyDag& dag,
                              " must release with SYSTEM fence");
             return false;
         }
-        if (has_tail_barrier) {
+        if (has_tail_barrier && !plan.options.elide_gfx11_intra_agent_release) {
             const bool writes_any = std::any_of(node.buffer_accesses.begin(), node.buffer_accesses.end(),
                                                 [](const AqlBufferAccess& a) { return a.is_write; });
             if (writes_any && rel == AqlFenceScope::None) {
@@ -1185,10 +1213,16 @@ bool validate_aql_plan(const DependencyDag& dag,
                 return false;
             }
         }
-        // P1 fix: packet [0], root wave nodes, and host-updated consumers must acquire with SYSTEM scope.
+        // P1 fix: packet [0], root nodes (unless dedup_post_barrier_system_acquire && one_acquire_per_wave,
+        // where packet [0]'s SYSTEM acquire covers the entire single-submit batch), and explicit host-updated
+        // consumers must acquire with SYSTEM scope.
         const bool is_root_wave = (has_explicit_in[u] == 0u && has_implicit_raw_waw[u] == 0u);
-        if ((pos == 0u || is_root_wave || node.requires_system_acquire || node.reads_host_updated_inputs) &&
-            acq != AqlFenceScope::System) {
+        const bool must_sys_acq =
+            pos == 0u ||
+            (is_root_wave && (!plan.options.dedup_post_barrier_system_acquire || !plan.options.one_acquire_per_wave)) ||
+            node.requires_system_acquire ||
+            node.reads_host_updated_inputs;
+        if (must_sys_acq && acq != AqlFenceScope::System) {
             set_err(err, "validate_aql_plan: packet " + std::to_string(pos) +
                              " (root/host-updated) must acquire with SYSTEM fence");
             return false;
@@ -1244,7 +1278,8 @@ bool validate_aql_plan(const DependencyDag& dag,
                              std::to_string(e.producer) + " -> " + std::to_string(e.consumer) + ")");
             return false;
         }
-        if (header_release(plan.packets[p_pos].header) == AqlFenceScope::None) {
+        if (!plan.options.elide_gfx11_intra_agent_release &&
+            header_release(plan.packets[p_pos].header) == AqlFenceScope::None) {
             set_err(err, "validate_aql_plan: illegal NONE release fence on producer node " +
                              std::to_string(e.producer));
             return false;
@@ -1270,7 +1305,8 @@ bool validate_aql_plan(const DependencyDag& dag,
                 return false;
             }
             if (nodes_have_raw_or_waw(prod, cons)) {
-                if (header_release(plan.packets[p_pos].header) == AqlFenceScope::None) {
+                if (!plan.options.elide_gfx11_intra_agent_release &&
+                    header_release(plan.packets[p_pos].header) == AqlFenceScope::None) {
                     set_err(err, "validate_aql_plan: illegal NONE release on buffer producer " +
                                      std::to_string(plan.exec_order[p_pos]));
                     return false;
@@ -1312,12 +1348,27 @@ EmitResult AqlRingEmitter::emit_batch(const RingView& ring, const AqlReplayPlan&
         return res;
     }
 
-    const uint64_t read_idx = ring.load_read_index();
     const uint64_t write_idx = ring.load_write_index();
-    const uint64_t in_flight = write_idx - read_idx;
-    if (in_flight > ring.capacity || (ring.capacity - in_flight) < n) {
-        res.error = "AQL ring full (backpressure triggered to avoid overwrite)";
-        return res;
+    bool space_ok = false;
+    if (ring.cached_read_index != nullptr) {
+        const uint64_t cached_r = *ring.cached_read_index;
+        if (write_idx >= cached_r) {
+            const uint64_t est_in_flight = write_idx - cached_r;
+            if (est_in_flight <= ring.capacity && (ring.capacity - est_in_flight) >= n) {
+                space_ok = true;
+            }
+        }
+    }
+    if (!space_ok) {
+        const uint64_t read_idx = ring.load_read_index();
+        if (ring.cached_read_index != nullptr) {
+            *ring.cached_read_index = read_idx;
+        }
+        const uint64_t in_flight = write_idx - read_idx;
+        if (in_flight > ring.capacity || (ring.capacity - in_flight) < n) {
+            res.error = "AQL ring full (backpressure triggered to avoid overwrite)";
+            return res;
+        }
     }
 
     const uint64_t mask = static_cast<uint64_t>(ring.capacity - 1u);
@@ -1334,11 +1385,11 @@ EmitResult AqlRingEmitter::emit_batch(const RingView& ring, const AqlReplayPlan&
     std::memcpy(slot0 + 4u, src0 + 4u, 60u);
 
     // Release-publish packet [0] header+setup word LAST so MEC never observes torn packets [1..N-1].
+    // store_write_index_release + ring_doorbell_release (screlease) order slot0_hdr before doorbell MMIO.
     write_combining_fence();
     const uint32_t full_header0 = plan.packets[0].packed_full_header();
     std::atomic_ref<uint32_t> slot0_hdr(*reinterpret_cast<uint32_t*>(slot0));
     slot0_hdr.store(full_header0, std::memory_order_release);
-    write_combining_fence();
 
     const uint64_t end_dispatch_id = write_idx + n;
     const uint64_t doorbell_val = end_dispatch_id - 1u;
@@ -3020,6 +3071,12 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
     uint32_t next_sig = 0u;
     uint32_t fork_signals = 0u, join_signals = 0u, remapped_banks = 0u;
     const uint32_t max_banks = std::clamp<uint32_t>(options.max_bank_width_per_queue, 1u, 4u);
+    int64_t last_serialize_rank = -1;
+    for (uint32_t r = 0; r < n; ++r) {
+        if (dag.nodes[topo_order[r]].serialize) {
+            last_serialize_rank = static_cast<int64_t>(r);
+        }
+    }
 
     for (uint32_t rank = 0; rank < n; ++rank) {
         const uint32_t u = topo_order[rank];
@@ -3096,7 +3153,16 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
         bool need_intra_barrier = false;
         for (uint32_t p : preds[u]) {
             if (raw_waw_edges.count(pack_edge_key(p, u)) != 0u) {
-                upgrade_packet_release(q_pkts[q_of[p]][pkt_idx_of[p]], AqlFenceScope::Agent);
+                const uint32_t p_rank = plan.slab.node_to_exec_index[p];
+                const bool can_elide_intra_rel =
+                    options.elide_gfx11_intra_agent_release &&
+                    q_of[p] == q &&
+                    static_cast<int64_t>(p_rank) > last_serialize_rank &&
+                    !dag.nodes[p].serialize &&
+                    !dag.nodes[p].host_visible_output;
+                if (!can_elide_intra_rel) {
+                    upgrade_packet_release(q_pkts[q_of[p]][pkt_idx_of[p]], AqlFenceScope::Agent);
+                }
             }
             if (q_of[p] == q && wave_of[p] == current_wave[q]) {
                 need_intra_barrier = true;
@@ -3153,8 +3219,10 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
         // 5. Acquire & Release fences.
         const bool is_first_kernel_on_q = (kernel_count[q] == 0u);
         const bool is_root_node = preds[u].empty();
+        const bool root_needs_sys =
+            is_root_node && (!options.dedup_post_barrier_system_acquire || !options.one_acquire_per_wave);
         AqlFenceScope acq = AqlFenceScope::None;
-        if (is_first_kernel_on_q || is_root_node || nd.requires_system_acquire || nd.reads_host_updated_inputs) {
+        if (is_first_kernel_on_q || root_needs_sys || nd.requires_system_acquire || nd.reads_host_updated_inputs) {
             acq = AqlFenceScope::System;
         } else if (has_raw_waw_in[u] != 0u || after_barrier_and) {
             acq = AqlFenceScope::Agent;
@@ -3169,10 +3237,16 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
 
         const bool writes_any = std::any_of(nd.buffer_accesses.begin(), nd.buffer_accesses.end(),
                                             [](const AqlBufferAccess& a) { return a.is_write; });
+        const bool can_elide_this_rel =
+            options.elide_gfx11_intra_agent_release &&
+            static_cast<int64_t>(rank) > last_serialize_rank &&
+            !nd.serialize &&
+            !nd.host_visible_output;
         AqlFenceScope rel = AqlFenceScope::None;
         if (nd.host_visible_output) {
             rel = AqlFenceScope::System;
-        } else if (has_data_out[u] != 0u || nd.serialize || writes_any || !adj[u].empty()) {
+        } else if (nd.serialize ||
+                   (!can_elide_this_rel && (has_data_out[u] != 0u || writes_any || !adj[u].empty()))) {
             rel = AqlFenceScope::Agent;
         }
 
@@ -3262,13 +3336,27 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
     plan.stats.required_ring_capacity_q0 = cap0;
     plan.stats.required_ring_capacity_q1 = cap1;
     plan.stats.kernarg_slab_bytes = plan.slab.total_bytes;
+    const auto tally_dual_pkt = [&](const AqlPacketTemplate& p) {
+        switch (header_acquire(p.header)) {
+            case AqlFenceScope::None:   ++plan.stats.acquire_none_count; break;
+            case AqlFenceScope::Agent:  ++plan.stats.acquire_agent_count; break;
+            case AqlFenceScope::System: ++plan.stats.acquire_system_count; break;
+        }
+        switch (header_release(p.header)) {
+            case AqlFenceScope::None:   ++plan.stats.release_none_count; break;
+            case AqlFenceScope::Agent:  ++plan.stats.release_agent_count; break;
+            case AqlFenceScope::System: ++plan.stats.release_system_count; break;
+        }
+    };
     for (size_t i = 0; i < plan.q0_packets.size(); ++i) {
         if (plan.q0_meta[i].is_barrier_and) ++plan.stats.q0_barrier_and_count;
         if (header_barrier(plan.q0_packets[i].header)) ++plan.stats.q0_barrier_bit_count;
+        tally_dual_pkt(plan.q0_packets[i]);
     }
     for (size_t i = 0; i < plan.q1_packets.size(); ++i) {
         if (plan.q1_meta[i].is_barrier_and) ++plan.stats.q1_barrier_and_count;
         if (header_barrier(plan.q1_packets[i].header)) ++plan.stats.q1_barrier_bit_count;
+        tally_dual_pkt(plan.q1_packets[i]);
     }
 
     if (!validate_dual_queue_plan(dag, plan, err)) return false;
@@ -3559,7 +3647,9 @@ bool validate_dual_queue_plan(const DependencyDag& dag,
                 return false;
             }
             if (raw_waw_edges.count(pack_edge_key(u, v)) != 0u) {
-                if (header_release(pkt_at(vu).header) == AqlFenceScope::None) {
+                const bool cross_q = (plan.node_queue[u] != plan.node_queue[v]);
+                if ((!plan.options.elide_gfx11_intra_agent_release || cross_q || dag.nodes[u].serialize) &&
+                    header_release(pkt_at(vu).header) == AqlFenceScope::None) {
                     set_err(err, "validate_dual_queue_plan: producer " + std::to_string(u) +
                                      " lacks >= AGENT release fence");
                     return false;
@@ -3593,7 +3683,8 @@ namespace {
 // indices afterwards, which is safe: only this thread advances write_index, and read_index can only free more space.
 const char* preflight_packet_vector(const RingView& ring,
                                     const std::vector<AqlPacketTemplate>& packets,
-                                    uint32_t required_cap) noexcept {
+                                    uint32_t required_cap,
+                                    uint64_t* out_write_idx = nullptr) noexcept {
     if (packets.empty()) return nullptr;
     if (ring.base_address == nullptr || !ring.load_read_index || !ring.load_write_index ||
         !ring.store_write_index_release || !ring.ring_doorbell_release) {
@@ -3607,27 +3698,37 @@ const char* preflight_packet_vector(const RingView& ring,
     }
     const uint64_t n = static_cast<uint64_t>(packets.size());
     if (n > ring.capacity) return "packet batch exceeds ring capacity";
-    const uint64_t in_flight = ring.load_write_index() - ring.load_read_index();
+    const uint64_t write_idx = ring.load_write_index();
+    if (out_write_idx != nullptr) *out_write_idx = write_idx;
+    if (ring.cached_read_index != nullptr) {
+        const uint64_t cached_r = *ring.cached_read_index;
+        if (write_idx >= cached_r) {
+            const uint64_t est_in_flight = write_idx - cached_r;
+            if (est_in_flight <= ring.capacity && (ring.capacity - est_in_flight) >= n) {
+                return nullptr;
+            }
+        }
+    }
+    const uint64_t read_idx = ring.load_read_index();
+    if (ring.cached_read_index != nullptr) {
+        *ring.cached_read_index = read_idx;
+    }
+    const uint64_t in_flight = write_idx - read_idx;
     if (in_flight > ring.capacity || (ring.capacity - in_flight) < n) {
         return "AQL ring full (backpressure triggered to avoid overwrite)";
     }
     return nullptr;
 }
 
-EmitResult emit_packet_vector(const RingView& ring,
-                              const std::vector<AqlPacketTemplate>& packets,
-                              uint32_t required_cap) noexcept {
+EmitResult emit_packet_vector_preflighted(const RingView& ring,
+                                          const std::vector<AqlPacketTemplate>& packets,
+                                          uint64_t write_idx) noexcept {
     EmitResult res{};
     if (packets.empty()) {
         res.ok = true;
         return res;
     }
-    if (const char* e = preflight_packet_vector(ring, packets, required_cap)) {
-        res.error = e;
-        return res;
-    }
     const uint64_t n = static_cast<uint64_t>(packets.size());
-    const uint64_t write_idx = ring.load_write_index();
     const uint64_t mask = static_cast<uint64_t>(ring.capacity - 1u);
     for (uint64_t i = 1; i < n; ++i) {
         uint8_t* dst = ring.base_address + (((write_idx + i) & mask) * 64u);
@@ -3640,7 +3741,6 @@ EmitResult emit_packet_vector(const RingView& ring,
     const uint32_t full_header0 = packets[0].packed_full_header();
     std::atomic_ref<uint32_t> slot0_hdr(*reinterpret_cast<uint32_t*>(slot0));
     slot0_hdr.store(full_header0, std::memory_order_release);
-    write_combining_fence();
 
     const uint64_t end_dispatch_id = write_idx + n;
     const uint64_t doorbell_val = end_dispatch_id - 1u;
@@ -3669,17 +3769,18 @@ DualEmitResult AqlDualRingEmitter::emit_dual_batch(const RingView& q0_ring,
     }
     // Pre-flight BOTH rings before the first byte (same checks as emit_packet_vector, nothing written yet), so a
     // Q0 ring-full can never leave an already-emitted Q1 waiting on a fork BARRIER_AND that nobody will signal.
-    if (const char* e = preflight_packet_vector(q1_ring, plan.q1_packets, plan.required_ring_capacity_q1)) {
+    uint64_t w1 = 0u, w0 = 0u;
+    if (const char* e = preflight_packet_vector(q1_ring, plan.q1_packets, plan.required_ring_capacity_q1, &w1)) {
         out.error = e;
         return out;
     }
-    if (const char* e = preflight_packet_vector(q0_ring, plan.q0_packets, plan.required_ring_capacity_q0)) {
+    if (const char* e = preflight_packet_vector(q0_ring, plan.q0_packets, plan.required_ring_capacity_q0, &w0)) {
         out.error = e;
         return out;
     }
     // Emit Q1 FIRST so Q1 enters its fork BARRIER_AND immediately with zero wakeup latency when Q0 signals!
     if (!plan.q1_packets.empty()) {
-        out.q1 = emit_packet_vector(q1_ring, plan.q1_packets, plan.required_ring_capacity_q1);
+        out.q1 = emit_packet_vector_preflighted(q1_ring, plan.q1_packets, w1);
         if (!out.q1.ok) {
             out.error = out.q1.error;
             return out;
@@ -3687,7 +3788,7 @@ DualEmitResult AqlDualRingEmitter::emit_dual_batch(const RingView& q0_ring,
     } else {
         out.q1.ok = true;
     }
-    out.q0 = emit_packet_vector(q0_ring, plan.q0_packets, plan.required_ring_capacity_q0);
+    out.q0 = emit_packet_vector_preflighted(q0_ring, plan.q0_packets, w0);
     if (!out.q0.ok) {
         out.error = out.q0.error;
         return out;
@@ -4573,6 +4674,7 @@ void HsaReplayQueue::destroy() noexcept {
     skip_clean_kernarg_flush_ = false;
     use_adaptive_wait_ = false;
     last_pooled_queue_uid_ = 0u;
+    cached_read_index_ = 0u;
     timestamp_freq_hz_ = 0;
     matched_pci_ = PciBdf{};
     if (hsa_initialized_by_us_ && safe_to_free && !leaked_this_destroy) {
@@ -4624,6 +4726,7 @@ EmitResult HsaReplayQueue::emit_batch(const AqlReplayPlan& plan) noexcept {
     view.ring_doorbell_release = [q = queue_](uint64_t v) {
         hsa_signal_store_screlease(q->doorbell_signal, static_cast<hsa_signal_value_t>(v));
     };
+    view.cached_read_index = &cached_read_index_;
     res = AqlRingEmitter::emit_batch(view, plan);
     if (res.ok) {
         lifecycle_.mark_submitted();
@@ -4739,6 +4842,7 @@ ReplayOutcome HsaReplayQueue::replay_sync_pooled_ex(AqlReplayPlan& plan,
     view.ring_doorbell_release = [q](uint64_t v) {
         hsa_signal_store_screlease(q->doorbell_signal, static_cast<hsa_signal_value_t>(v));
     };
+    view.cached_read_index = &lease->cached_read_index;
     const EmitResult er = AqlRingEmitter::emit_batch(view, plan);
     if (!er.ok) {
         const ReplayOutcome fail_kind = classify_emit_failure(er.packets_emitted, er.doorbell_rings);
@@ -4930,6 +5034,11 @@ bool HsaDualReplayQueue::init(uint32_t min_ring_capacity_q0,
     }
     std::memset(kernarg_slab_, 0, static_cast<size_t>(alloc_bytes));
     kernarg_slab_bytes_ = static_cast<size_t>(alloc_bytes);
+    skip_clean_kernarg_flush_ = options.skip_clean_kernarg_flush;
+    use_adaptive_wait_ = options.use_adaptive_wait;
+    cached_read_index_main_ = 0u;
+    cached_read_index_aux_ = 0u;
+    kernarg_flush_.mark_dirty();
 
     sync_signals_.reserve(sync_signal_count);
     sync_handles_.reserve(sync_signal_count);
@@ -5035,6 +5144,10 @@ void HsaDualReplayQueue::destroy() noexcept {
     sync_signals_.clear();
     sync_handles_.clear();
     kernargs_in_vram_ = false;
+    skip_clean_kernarg_flush_ = false;
+    use_adaptive_wait_ = false;
+    cached_read_index_main_ = 0u;
+    cached_read_index_aux_ = 0u;
     timestamp_freq_hz_ = 0;
     matched_pci_ = PciBdf{};
     if (hsa_initialized_by_us_ && safe_to_free) {
@@ -5074,9 +5187,15 @@ DualEmitResult HsaDualReplayQueue::emit_dual_batch(const AqlDualQueuePlan& plan)
         return res;
     }
     if (kernargs_in_vram_) {
-        flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+        if (skip_clean_kernarg_flush_) {
+            kernarg_flush_.flush_if_dirty([this]() {
+                flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+            });
+        } else {
+            flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+        }
     }
-    const auto make_view = [](hsa_queue_t* q) {
+    const auto make_view = [](hsa_queue_t* q, uint64_t* cached_r) {
         RingView v{};
         v.base_address = static_cast<uint8_t*>(q->base_address);
         v.capacity = q->size;
@@ -5086,9 +5205,13 @@ DualEmitResult HsaDualReplayQueue::emit_dual_batch(const AqlDualQueuePlan& plan)
         v.ring_doorbell_release = [q](uint64_t x) {
             hsa_signal_store_screlease(q->doorbell_signal, static_cast<hsa_signal_value_t>(x));
         };
+        v.cached_read_index = cached_r;
         return v;
     };
-    res = AqlDualRingEmitter::emit_dual_batch(make_view(q_main_), make_view(q_aux_), plan);
+    res = AqlDualRingEmitter::emit_dual_batch(
+        make_view(q_main_, &cached_read_index_main_),
+        make_view(q_aux_, &cached_read_index_aux_),
+        plan);
     if (res.ok) {
         lifecycle_.mark_submitted();
     }
@@ -5116,6 +5239,42 @@ bool HsaDualReplayQueue::wait_completion(uint64_t timeout_ns,
             if (q_main_ != nullptr) (void)hsa_queue_inactivate(q_main_);
         },
         err);
+}
+
+bool HsaDualReplayQueue::wait_completion_adaptive(aql2_w81::GraphKind kind,
+                                                  uint64_t timeout_ns,
+                                                  hsa_signal_value_t expected,
+                                                  std::string* err) noexcept {
+    if (master_signal_.handle == 0) {
+        set_err(err, "2-queue master signal not initialized");
+        return false;
+    }
+    if (expected != 0) {
+        return wait_completion(timeout_ns, expected, err);
+    }
+    const bool ok = adaptive_wait_.wait_lt_one(
+        kind,
+        timeout_ns,
+        timestamp_freq_hz_,
+        []() { return query_hsa_timestamp_ticks(); },
+        [this](uint64_t wait_ticks, aql2_w81::WaitState st) {
+            const hsa_wait_state_t hsa_st =
+                (st == aql2_w81::WaitState::Active) ? HSA_WAIT_STATE_ACTIVE : HSA_WAIT_STATE_BLOCKED;
+            return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                master_signal_, HSA_SIGNAL_CONDITION_LT, 1, wait_ticks, hsa_st));
+        },
+        [this]() {
+            lifecycle_.mark_poisoned();
+            if (q_aux_ != nullptr) (void)hsa_queue_inactivate(q_aux_);
+            if (q_main_ != nullptr) (void)hsa_queue_inactivate(q_main_);
+        },
+        err);
+    if (ok) {
+        lifecycle_.mark_completed();
+    } else {
+        lifecycle_.mark_poisoned();
+    }
+    return ok;
 }
 
 // ============================================================================
@@ -5178,6 +5337,8 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
         opts.one_acquire_per_wave = true;
         opts.allow_bank_remap = true;
         opts.fail_closed_on_unremappable_bank = true;
+        opts.dedup_post_barrier_system_acquire = (queue_opts.fence_opt_level >= 1u);
+        opts.elide_gfx11_intra_agent_release = (queue_opts.fence_opt_level >= 2u);
         AqlDualQueuePlan plan{};
         if (!compile_dual_queue_aql_template(dag, &plan, err, opts)) return false;
         if (!dual_queue_.init(plan.required_ring_capacity_q0, plan.required_ring_capacity_q1,
@@ -5191,6 +5352,7 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
             dual_queue_.destroy();
             return false;
         }
+        dual_queue_.mark_kernarg_slab_dirty();
         dual_plan_ = std::move(plan);
         mode_ = AqlReplayMode::Tier3DualQueue;
         return true;
@@ -5204,6 +5366,10 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
     opts.max_banks_per_wave = 8u;
     opts.allow_bank_remap = true;
     opts.fail_closed_on_unremappable_bank = true;
+    if (eff == AqlReplayMode::Tier2Coalesced) {
+        opts.dedup_post_barrier_system_acquire = (queue_opts.fence_opt_level >= 1u);
+        opts.elide_gfx11_intra_agent_release = (queue_opts.fence_opt_level >= 2u);
+    }
     AqlReplayPlan plan{};
     if (!compile_aql_template(dag, eff, &plan, err, opts)) return false;
     if (!single_queue_.init(plan.required_ring_capacity, plan.slab.total_bytes, err, target_pci, queue_opts)) {
@@ -5245,9 +5411,10 @@ ReplayOutcome AqlReplaySession::replay_sync_ex(aql2_w81::GraphKind kind,
             }
             return fail_kind;
         }
-        return dual_queue_.wait_completion(timeout_ns, 0, err)
-                   ? ReplayOutcome::Completed
-                   : ReplayOutcome::SubmittedUnknown;
+        const bool ok = dual_queue_.uses_adaptive_wait()
+                            ? dual_queue_.wait_completion_adaptive(kind, timeout_ns, 0, err)
+                            : dual_queue_.wait_completion(timeout_ns, 0, err);
+        return ok ? ReplayOutcome::Completed : ReplayOutcome::SubmittedUnknown;
     }
     if (mode_ == AqlReplayMode::Tier1System || mode_ == AqlReplayMode::Tier2Coalesced) {
         if (single_queue_.uses_shared_queue_pool()) {
@@ -5289,6 +5456,12 @@ bool AqlReplaySession::replay_sync(aql2_w81::GraphKind kind, uint64_t timeout_ns
 bool AqlReplaySession::is_ready() const noexcept {
     if (mode_ == AqlReplayMode::Tier3DualQueue) return dual_queue_.is_ready();
     if (mode_ == AqlReplayMode::Tier1System || mode_ == AqlReplayMode::Tier2Coalesced) return single_queue_.is_ready();
+    return false;
+}
+
+bool AqlReplaySession::kernargs_in_vram() const noexcept {
+    if (mode_ == AqlReplayMode::Tier3DualQueue) return dual_queue_.kernargs_in_vram();
+    if (mode_ == AqlReplayMode::Tier1System || mode_ == AqlReplayMode::Tier2Coalesced) return single_queue_.kernargs_in_vram();
     return false;
 }
 

@@ -5212,7 +5212,7 @@ void gdp_wy_stage3_kernel(
 // Without writable QKV scratch keep the original single-CTA path.
 enum class H3Stage { Full, PrepareQK, HalfDV };
 
-template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage, bool READ_ONLY_GHOST = false>
+template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage, bool READ_ONLY_GHOST = false, bool TREE_MODE = false>
 __global__ __launch_bounds__(512)
 void gdp_decode_fused_h3_dk128_dv64_kernel(
     const float* qkv_raw, float* qk_tmp, // scratch may alias raw QKV
@@ -5246,7 +5246,8 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     float* __restrict__ dl_rows = nullptr,
     float* __restrict__ dl_v4_m0 = nullptr,
     int dl_max_draft_rows = 0,
-    int dl_commit_m0_only = 0)
+    int dl_commit_m0_only = 0,
+    hf::nemochonk::dh16_tree2::TreeVerifyMeta tree_meta = {})
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     static_assert(!READ_ONLY_GHOST || (!MULTI_SLOT && !HAS_BATCH_DELTA && Stage == H3Stage::Full),
@@ -5476,6 +5477,55 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
                     ? (ssm_state + static_cast<size_t>(prev_slot_m) * ssm_hist_stride)
                     : ssm_state;
                 load_state_from(c_slot_m, s_slot_m);
+            }
+        }
+
+        if constexpr (TREE_MODE && !READ_ONLY_GHOST && !MULTI_SLOT && !HAS_BATCH_DELTA && Stage == H3Stage::Full) {
+            if (tree_meta.active != 0 && m == static_cast<int>(tree_meta.branch_b_start)) {
+                __syncthreads();
+                const int f_node = static_cast<int>(tree_meta.fork_node);
+                if (dl_commit_m0) {
+                    load_state_from(conv_cur, ssm_cur);
+                    if (f_node == 1 && dl_rows != nullptr && dl_max_draft_rows >= 1) {
+                        // Exact 1-step FP32 replay of edge (0 -> 1) from dl_rows[0] (0 B extra VRAM).
+                        const float* p1 = dl_rows;
+                        if (is_qk_warp) {
+                            const float4 x1 = *reinterpret_cast<const float4*>(p1 + dl_lay.qkv_off + qk_c_base);
+                            qk_h0 = qk_h1; qk_h1 = qk_h2; qk_h2 = x1;
+                        }
+                        if (is_v_thr) {
+                            const float xv1 = p1[dl_lay.qkv_off + v_c];
+                            vh0 = vh1; vh1 = vh2; vh2 = xv1;
+                        }
+                        const float ge1 = p1[dl_lay.g_off + h];
+                        s0a.x *= ge1; s0a.y *= ge1; s0a.z *= ge1; s0a.w *= ge1;
+                        s0b.x *= ge1; s0b.y *= ge1; s0b.z *= ge1; s0b.w *= ge1;
+                        s1a.x *= ge1; s1a.y *= ge1; s1a.z *= ge1; s1a.w *= ge1;
+                        s1b.x *= ge1; s1b.y *= ge1; s1b.z *= ge1; s1b.w *= ge1;
+                        for (int u = 0; u < num_householder; ++u) {
+                            const float* kn_u = p1 + dl_lay.kn_off + (static_cast<size_t>(h) * num_householder + u) * DK + c0;
+                            const float* dv_u = p1 + dl_lay.dv_off + (static_cast<size_t>(h) * num_householder + u) * DV;
+                            const float4 k0 = *reinterpret_cast<const float4*>(kn_u);
+                            const float4 k1 = *reinterpret_cast<const float4*>(kn_u + 4);
+                            const float dv0 = dv_u[r0];
+                            const float dv1 = dv_u[r1];
+                            s0a.x = fmaf(dv0, k0.x, s0a.x); s0a.y = fmaf(dv0, k0.y, s0a.y);
+                            s0a.z = fmaf(dv0, k0.z, s0a.z); s0a.w = fmaf(dv0, k0.w, s0a.w);
+                            s0b.x = fmaf(dv0, k1.x, s0b.x); s0b.y = fmaf(dv0, k1.y, s0b.y);
+                            s0b.z = fmaf(dv0, k1.z, s0b.z); s0b.w = fmaf(dv0, k1.w, s0b.w);
+                            s1a.x = fmaf(dv1, k0.x, s1a.x); s1a.y = fmaf(dv1, k0.y, s1a.y);
+                            s1a.z = fmaf(dv1, k0.z, s1a.z); s1a.w = fmaf(dv1, k0.w, s1a.w);
+                            s1b.x = fmaf(dv1, k1.x, s1b.x); s1b.y = fmaf(dv1, k1.y, s1b.y);
+                            s1b.z = fmaf(dv1, k1.z, s1b.z); s1b.w = fmaf(dv1, k1.w, s1b.w);
+                        }
+                    }
+                } else if (conv_ring_mode && ssm_ring_mode) {
+                    const int f_slot = (cur_slot + f_node) % ring_slots;
+                    load_state_from(
+                        conv_state + static_cast<size_t>(f_slot) * conv_hist_stride,
+                        ssm_state  + static_cast<size_t>(f_slot) * ssm_hist_stride);
+                }
+                __syncthreads();
             }
         }
 
@@ -5975,7 +6025,7 @@ void gdp_batch_delta_commit_kernel(
 // (corresponding to verify rows m=1..n_acc) in-place onto single-slot SSM and conv state.
 // Grid: dim3(H_V * 4, num_layers) = dim3(96, 32) = 3,072 CTAs across 48 WGPs; Block: 256 threads.
 // All parameters are plain pointers/ints so graph_any_order classifies zero Arg::Opaque and zero globals.
-template <int R_FIXED, bool ALIGNED16>
+template <int R_FIXED, bool ALIGNED16, bool USE_TREE = false>
 __device__ __forceinline__ void gdp_deltalog_commit_all32_body(
     float* __restrict__ ssm_state_slot0,
     float* __restrict__ conv_state_slot0,
@@ -5990,7 +6040,8 @@ __device__ __forceinline__ void gdp_deltalog_commit_all32_body(
     int conv_layer_elems,
     int dl_row_elems,
     int dl_layer_elems,
-    int R_dyn)
+    int R_dyn,
+    hf::nemochonk::dh16_tree2::GdpTreePath tree_path = {})
 {
     constexpr int DK = 128;
     constexpr int DV = 64;
@@ -6024,7 +6075,11 @@ __device__ __forceinline__ void gdp_deltalog_commit_all32_body(
     if constexpr (ALIGNED16) {
         float4 s0 = *reinterpret_cast<const float4*>(s_ptr);
         float4 s1 = *reinterpret_cast<const float4*>(s_ptr + 4);
-        for (int j = 0; j < eff_acc; ++j) {
+        for (int t = 0; t < eff_acc; ++t) {
+            const int j = USE_TREE ? static_cast<int>(tree_path.dl_idx[t]) : t;
+            if constexpr (USE_TREE) {
+                if (j < 0 || j >= max_draft_rows) continue;
+            }
             const float* row_p = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems);
             const float ge = row_p[dl_lay.g_off + h];
             s0.x *= ge; s0.y *= ge; s0.z *= ge; s0.w *= ge;
@@ -6060,7 +6115,11 @@ __device__ __forceinline__ void gdp_deltalog_commit_all32_body(
         float sv[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) sv[i] = s_ptr[i];
-        for (int j = 0; j < eff_acc; ++j) {
+        for (int t = 0; t < eff_acc; ++t) {
+            const int j = USE_TREE ? static_cast<int>(tree_path.dl_idx[t]) : t;
+            if constexpr (USE_TREE) {
+                if (j < 0 || j >= max_draft_rows) continue;
+            }
             const float* row_p = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems);
             const float ge = row_p[dl_lay.g_off + h];
 #pragma unroll
@@ -6087,7 +6146,11 @@ __device__ __forceinline__ void gdp_deltalog_commit_all32_body(
             float* st = c_layer + static_cast<size_t>(c) * static_cast<size_t>(state_len);
             if (state_len == 3) {
                 float h0 = st[0], h1 = st[1], h2 = st[2];
-                for (int j = 0; j < eff_acc; ++j) {
+                for (int t = 0; t < eff_acc; ++t) {
+                    const int j = USE_TREE ? static_cast<int>(tree_path.dl_idx[t]) : t;
+                    if constexpr (USE_TREE) {
+                        if (j < 0 || j >= max_draft_rows) continue;
+                    }
                     const float* p_qkv = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems) + dl_lay.qkv_off;
                     h0 = h1;
                     h1 = h2;
@@ -6095,7 +6158,11 @@ __device__ __forceinline__ void gdp_deltalog_commit_all32_body(
                 }
                 st[0] = h0; st[1] = h1; st[2] = h2;
             } else {
-                for (int j = 0; j < eff_acc; ++j) {
+                for (int t = 0; t < eff_acc; ++t) {
+                    const int j = USE_TREE ? static_cast<int>(tree_path.dl_idx[t]) : t;
+                    if constexpr (USE_TREE) {
+                        if (j < 0 || j >= max_draft_rows) continue;
+                    }
                     const float* p_qkv = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems) + dl_lay.qkv_off;
                     const float x = p_qkv[c];
                     for (int k = 0; k + 1 < state_len; ++k) st[k] = st[k + 1];
@@ -6106,7 +6173,7 @@ __device__ __forceinline__ void gdp_deltalog_commit_all32_body(
     }
 }
 
-template <int R_FIXED, bool ALIGNED16>
+template <int R_FIXED, bool ALIGNED16, bool USE_TREE = false>
 __global__ __launch_bounds__(256)
 void gdp_deltalog_commit_all32_kernel(
     float* __restrict__ ssm_state_slot0,
@@ -6122,12 +6189,13 @@ void gdp_deltalog_commit_all32_kernel(
     int conv_layer_elems,
     int dl_row_elems,
     int dl_layer_elems,
-    int R_dyn)
+    int R_dyn,
+    hf::nemochonk::dh16_tree2::GdpTreePath tree_path = {})
 {
-    gdp_deltalog_commit_all32_body<R_FIXED, ALIGNED16>(
+    gdp_deltalog_commit_all32_body<R_FIXED, ALIGNED16, USE_TREE>(
         ssm_state_slot0, conv_state_slot0, dl_base,
         num_layers, n_acc, max_draft_rows, H_V, C, conv_k,
-        ssm_layer_elems, conv_layer_elems, dl_row_elems, dl_layer_elems, R_dyn);
+        ssm_layer_elems, conv_layer_elems, dl_row_elems, dl_layer_elems, R_dyn, tree_path);
 }
 
 template <int R_FIXED, bool ALIGNED16>
@@ -23599,6 +23667,10 @@ void launch_gdp_decode_fused_h3(
             const char* s = hf::env::get("NEFON_GDP_H3_FUSED48");
             return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
         }();
+        static const bool h3_verify_opt_env = []() {
+            const char* s = hf::env::get("NEFON_GDP_H3_VERIFY_OPT");
+            return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+        }();
         static const bool h3_split_w81_env = []() {
             const char* s = hf::env::get("NEFON_GDP_H3_SPLIT_W81");
             return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
@@ -23618,7 +23690,7 @@ void launch_gdp_decode_fused_h3(
         // while the sibling CTA is still reading initial conv_cur[Q/K].
         const bool conv_ring_save = (conv_state_hist != nullptr && conv_hist_stride > 0 && d_ring_slot != nullptr);
         const bool use_w81_fused48 =
-            (h3_full_verify == 3 || h3_fused48_env) &&
+            (h3_full_verify == 3 || h3_fused48_env || h3_verify_opt_env) &&
             !multi_ok && !has_batch_delta &&
             num_householder <= 3 && M >= 1 && M <= w81_gdp_router::kGdpGateMaxM &&
             gate_sq_tmp != nullptr && gate_done_tmp != nullptr &&
@@ -23754,7 +23826,9 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const float* d_pre_ssm_in,
     const float* dl_rows_in,
     const float* dl_v4_m0_in,
-    int dl_max_draft_rows)
+    int dl_max_draft_rows,
+    float* gate_sq_tmp,
+    uint32_t* gate_done_tmp)
 {
     if (M < 1 || M > 8 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
         DK != 128 || DV != 64 || conv_k != 4 ||
@@ -23794,6 +23868,24 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
         reinterpret_cast<uintptr_t>(d_pre_conv_in) |
         reinterpret_cast<uintptr_t>(d_pre_ssm_in);
     if ((algn & 15u) != 0u) return false;
+
+    static const bool h3_verify_opt_ghost = []() {
+        const char* s = hf::env::get("NEFON_GDP_H3_VERIFY_OPT");
+        return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    if (h3_verify_opt_ghost && use_deltalog_ghost && num_householder <= 3 &&
+        M >= 1 && M <= w81_gdp_router::kGdpGateMaxM &&
+        (z_gate_f32 == nullptr || (gate_sq_tmp != nullptr && gate_done_tmp != nullptr))) {
+        if (w81_gdp_router::launch_w85_gdp_h3_ghost_readonly(
+                qkv_raw_f32, conv_w_f32, decay_raw, beta_raw, a_log, dt_bias,
+                has_lower_bound, lower_bound, decay_shift, out_f32,
+                M, H_V, num_householder, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+                d_early_stop, d_pre_conv_in, d_pre_ssm_in,
+                dl_rows_in, dl_v4_m0_in, dl_max_draft_rows,
+                gate_sq_tmp, gate_done_tmp, stream)) {
+            return true;
+        }
+    }
 
     const int eff_ring_slots = (!use_deltalog_ghost && ring_slots > 1 && d_ring_slot != nullptr) ? ring_slots : 1;
     const size_t eff_conv_stride = (eff_ring_slots > 1) ? conv_hist_stride : 0;
@@ -23844,6 +23936,17 @@ bool launch_gdp_deltalog_commit_all32(
     const dim3 grid(static_cast<unsigned int>(H_V * 4), static_cast<unsigned int>(num_layers));
     const dim3 block(256);
     if (R == 3) {
+        static const bool h3_verify_opt_commit = []() {
+            const char* s = hf::env::get("NEFON_GDP_H3_VERIFY_OPT");
+            return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+        }();
+        if (h3_verify_opt_commit && aligned16 && conv_k == 4) {
+            if (w81_gdp_router::launch_w85_gdp_deltalog_commit_all32(
+                    ssm_state_slot0, conv_state_slot0, dl_base,
+                    num_layers, n_acc, max_draft_rows, H_V, C, conv_k, stream)) {
+                return true;
+            }
+        }
         if (aligned16) {
             gdp_deltalog_commit_all32_kernel<3, true><<<grid, block, 0, stream>>>(
                 ssm_state_slot0, conv_state_slot0, dl_base,
@@ -23932,6 +24035,646 @@ bool launch_gdp_deltalog_commit_all32_ingraph(
             static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R);
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+// ============================================================================
+// Wave-84 Track D: 2-Branch Speculative Tree GDP / DeltaLog / DSA Kernels
+// ============================================================================
+
+__device__ __forceinline__ float dsa_tree_score_one_key(
+    const float* __restrict__ q_m,
+    const float* __restrict__ w_m,
+    const uint8_t* __restrict__ idx_k_cache_bytes,
+    int key_pos, int idx_h, int idx_d, bool idx_int4,
+    int lane)
+{
+    if (idx_int4 && idx_d == 128) {
+        const size_t row_bytes = dsa_idx_k_row_bytes_i4(128);
+        const uint8_t* k_row = idx_k_cache_bytes + static_cast<size_t>(key_pos) * row_bytes;
+        uint16_t packed, h_sc;
+        dev_memcpy(&packed, k_row + lane * 2, sizeof(uint16_t));
+        dev_memcpy(&h_sc, k_row + 64 + (lane >> 3) * 2, sizeof(uint16_t));
+        const float g_sc = nc_fp16_bits_to_f32(h_sc);
+        const float k0 = (static_cast<float>( packed        & 0xFu) - 7.5f) * g_sc;
+        const float k1 = (static_cast<float>((packed >>  4) & 0xFu) - 7.5f) * g_sc;
+        const float k2 = (static_cast<float>((packed >>  8) & 0xFu) - 7.5f) * g_sc;
+        const float k3 = (static_cast<float>((packed >> 12) & 0xFu) - 7.5f) * g_sc;
+        const int d0 = lane * 4;
+        float total = 0.0f;
+        for (int h = 0; h < idx_h; ++h) {
+            const float4 qh = *reinterpret_cast<const float4*>(q_m + static_cast<size_t>(h) * 128 + d0);
+            const float dot = warp_reduce_sum(fmaf(qh.x, k0, fmaf(qh.y, k1, fmaf(qh.z, k2, qh.w * k3))));
+            if (lane == 0) total = fmaf(w_m[h], fmaxf(0.0f, dot), total);
+        }
+        return total;
+    }
+    const size_t row_bytes = dsa_idx_k_row_bytes(idx_d);
+    const uint8_t* k_row = idx_k_cache_bytes + static_cast<size_t>(key_pos) * row_bytes;
+    float k_scale = 0.0f;
+    dev_memcpy(&k_scale, k_row + idx_d, sizeof(float));
+    float total = 0.0f;
+    for (int h = 0; h < idx_h; ++h) {
+        const float* q_h = q_m + static_cast<size_t>(h) * static_cast<size_t>(idx_d);
+        float dot = 0.0f;
+        for (int d = lane; d < idx_d; d += 32) {
+            dot = fmaf(q_h[d], nemochonk_fp8_e4m3fn_to_f32(k_row[d]), dot);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) total = fmaf(w_m[h], fmaxf(0.0f, dot * k_scale), total);
+    }
+    return total;
+}
+
+__global__ __launch_bounds__(256)
+void dsa_idx_tree_merge_ancestors_kernel(
+    const float* __restrict__ iq,
+    const float* __restrict__ iw_scaled,
+    const uint8_t* __restrict__ idx_k_cache_bytes,
+    int32_t* __restrict__ topk_idx,
+    int32_t* __restrict__ topk_counts,
+    int past_len,
+    const int32_t* __restrict__ d_past_len,
+    int M, int idx_h, int idx_d, int topk,
+    bool idx_int4,
+    hf::nemochonk::dh16_tree2::TreeVerifyMeta tree_meta)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m <= 0 || m >= M || topk <= 0 || tree_meta.active == 0) return;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (seq_len <= topk) {
+        if (tid == 0) topk_counts[m] = seq_len;
+        return;
+    }
+
+    int32_t* row = topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk);
+    __shared__ int s_cnt;
+    __shared__ float s_wmin_sc[8];
+    __shared__ int32_t s_wmin_j[8];
+    __shared__ int s_wmin_slot[8];
+    __shared__ float s_min_sc;
+    __shared__ int s_min_slot;
+    __shared__ float s_cand_sc;
+
+    if (eff_past + 1 <= topk) {
+        for (int i = tid; i <= eff_past; i += 256) row[i] = i;
+        if (tid == 0) s_cnt = eff_past + 1;
+    } else if (tid == 0) {
+        s_cnt = min(topk_counts[m], topk);
+    }
+    __syncthreads();
+
+    const float* q_m = iq + static_cast<size_t>(m) * static_cast<size_t>(idx_h) * static_cast<size_t>(idx_d);
+    const float* w_m = iw_scaled + static_cast<size_t>(m) * static_cast<size_t>(idx_h);
+
+    for (int s = 1; s <= m && s < hf::nemochonk::dh16_tree2::kMetaCap; ++s) {
+        if (((tree_meta.causal_mask[m] >> s) & 1u) == 0u) continue;
+        const int cand_j = eff_past + s;
+        if (s_cnt < topk) {
+            if (tid == 0) {
+                row[s_cnt] = cand_j;
+                s_cnt += 1;
+            }
+            __syncthreads();
+            continue;
+        }
+        if (warp == 0) {
+            const float sc = dsa_tree_score_one_key(q_m, w_m, idx_k_cache_bytes, cand_j, idx_h, idx_d, idx_int4, lane);
+            if (lane == 0) s_cand_sc = sc;
+        }
+        float lmin_sc = FLT_MAX;
+        int32_t lmin_j = -1;
+        int lmin_slot = -1;
+        for (int k = warp; k < s_cnt; k += 8) {
+            const int32_t j = row[k];
+            if (j < 0) continue;
+            const float sc = dsa_tree_score_one_key(q_m, w_m, idx_k_cache_bytes, j, idx_h, idx_d, idx_int4, lane);
+            if (lane == 0 && (lmin_slot < 0 || sc < lmin_sc || (sc == lmin_sc && j > lmin_j))) {
+                lmin_sc = sc;
+                lmin_j = j;
+                lmin_slot = k;
+            }
+        }
+        if (lane == 0) {
+            s_wmin_sc[warp] = lmin_sc;
+            s_wmin_j[warp] = lmin_j;
+            s_wmin_slot[warp] = lmin_slot;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gm_sc = FLT_MAX;
+            int32_t gm_j = -1;
+            int gm_slot = -1;
+            for (int w = 0; w < 8; ++w) {
+                const int sl = s_wmin_slot[w];
+                if (sl < 0) continue;
+                if (gm_slot < 0 || s_wmin_sc[w] < gm_sc || (s_wmin_sc[w] == gm_sc && s_wmin_j[w] > gm_j)) {
+                    gm_sc = s_wmin_sc[w];
+                    gm_j = s_wmin_j[w];
+                    gm_slot = sl;
+                }
+            }
+            s_min_sc = gm_sc;
+            s_min_slot = gm_slot;
+            if (s_min_slot >= 0 && s_cand_sc > s_min_sc) {
+                row[s_min_slot] = cand_j;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) topk_counts[m] = s_cnt;
+}
+
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_tree_k4v2_eden_d256_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    int past_len,
+    const int32_t* __restrict__ d_past_len,
+    int M, int n_heads, int topk_cap, float scale,
+    uint32_t layer_idx,
+    const float* __restrict__ d_head_alpha,
+    hf::nemochonk::dh16_tree2::TreeVerifyMeta tree_meta)
+{
+    constexpr int D = 256;
+    constexpr size_t ROW_BYTES = 256;
+    const int m = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    if (m >= M || qh >= n_heads) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane << 3;
+
+    const uint8_t k_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
+    const uint8_t v_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleValue, lane);
+    const float s0 = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
+    const size_t qb = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * D + static_cast<size_t>(d0);
+    const float4 qa = *reinterpret_cast<const float4*>(q_in + qb);
+    const float4 qb4 = *reinterpret_cast<const float4*>(q_in + qb + 4);
+    float q[8] = {qa.x * s0, qa.y * s0, qa.z * s0, qa.w * s0,
+                  qb4.x * s0, qb4.y * s0, qb4.z * s0, qb4.w * s0};
+    eden_apply_signs_8(q, k_sign_byte);
+    wht256_warp_inplace(q, lane);
+
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+    const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
+    const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int k = warp; k < n_sel; k += 8) {
+        const int p = use_sparse ? idx_row[k] : k;
+        if (!hf::nemochonk::dh16_tree2::is_tree_kv_visible(p, eff_past, m, tree_meta)) continue;
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * ROW_BYTES;
+        uint32_t k_raw;
+        uint16_t v_raw, ks_bits, vs_bits;
+        dev_memcpy(&k_raw, row + (lane << 2), sizeof(uint32_t));
+        dev_memcpy(&v_raw, row + 128 + (lane << 1), sizeof(uint16_t));
+        dev_memcpy(&ks_bits, row + 192, sizeof(uint16_t));
+        dev_memcpy(&vs_bits, row + 208, sizeof(uint16_t));
+        float ks = nc_fp16_bits_to_f32(ks_bits);
+        float vs = nc_fp16_bits_to_f32(vs_bits);
+        if (!isfinite(ks)) ks = 0.0f;
+        if (!isfinite(vs)) vs = 0.0f;
+
+        float prod = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            prod = fmaf(q[i], c_eden_lloyd_max_4b[(k_raw >> (i * 4)) & 0xFu] * ks, prod);
+        }
+        prod = warp_allreduce_sum(prod);
+        const float mn = fmaxf(m_w, prod);
+        const float al = (l_w > 0.0f) ? __expf(m_w - mn) : 0.0f;
+        const float pw = __expf(prod - mn);
+        l_w = l_w * al + pw;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float vi = c_eden_lloyd_max_2b[(v_raw >> (i * 2)) & 3u] * vs;
+            acc[i] = fmaf(pw, vi, acc[i] * al);
+        }
+        m_w = mn;
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_o[8][D];
+    if (lane == 0) {
+        s_m[warp] = m_w;
+        s_l[warp] = l_w;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s_o[warp][d0 + i] = acc[i];
+    __syncthreads();
+
+    if (warp == 0) {
+        float m_tot = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_l[w] > 0.0f) m_tot = fmaxf(m_tot, s_m[w]);
+        }
+        float l_tot = 0.0f;
+        float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float sc = __expf(s_m[w] - m_tot);
+                l_tot += s_l[w] * sc;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[i] = fmaf(sc, s_o[w][d0 + i], o[i]);
+            }
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] *= inv_l;
+        wht256_warp_inplace(o, lane);
+        eden_apply_signs_8(o, v_sign_byte);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out_f32[qb + i] = o[i];
+    }
+}
+
+template <bool IS_K4V2>
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_tree_general_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    int past_len,
+    const int32_t* __restrict__ d_past_len,
+    int M, int n_heads, int D, int topk_cap, float scale,
+    const float* __restrict__ d_head_alpha,
+    hf::nemochonk::dh16_tree2::TreeVerifyMeta tree_meta)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    if (m >= M || qh >= n_heads) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
+    const size_t q_base = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * static_cast<size_t>(D);
+    const size_t row_bytes = IS_K4V2 ? dsa_kv_row_stride_k4v2(D) : dsa_kv_row_bytes(D);
+
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int seq_len = eff_past + m + 1;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+    const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
+    const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+
+    extern __shared__ float s_dyn[];
+    float* s_m = s_dyn;
+    float* s_l = s_m + 8;
+    float* s_o = s_l + 8;
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    for (int d = lane; d < D; d += 32) s_o[warp * D + d] = 0.0f;
+
+    const size_t k4_bytes = static_cast<size_t>((D + 1) / 2);
+    const size_t v2_bytes = static_cast<size_t>((D + 3) / 4);
+    const size_t n_grp_k4 = static_cast<size_t>((D + DSA_KV_K4V2_GROUP - 1) / DSA_KV_K4V2_GROUP);
+    const size_t n_grp_fp8 = static_cast<size_t>((D + DSA_KV_QUANT_GROUP - 1) / DSA_KV_QUANT_GROUP);
+
+    for (int k = warp; k < n_sel; k += 8) {
+        const int p = use_sparse ? idx_row[k] : k;
+        if (!hf::nemochonk::dh16_tree2::is_tree_kv_visible(p, eff_past, m, tree_meta)) continue;
+        const uint8_t* row = kv_cache_bytes + static_cast<size_t>(p) * row_bytes;
+        float dot = 0.0f;
+        for (int d = lane; d < D; d += 32) {
+            float kv = 0.0f;
+            if constexpr (IS_K4V2) {
+                const uint8_t kb = row[d >> 1];
+                const int kn = (d & 1) ? ((kb >> 4) & 0xFu) : (kb & 0xFu);
+                uint16_t ks_bits = 0;
+                dev_memcpy(&ks_bits, row + k4_bytes + v2_bytes + static_cast<size_t>(d / DSA_KV_K4V2_GROUP) * 2u, 2u);
+                kv = (static_cast<float>(kn) - 8.0f) * nc_fp16_bits_to_f32(ks_bits);
+            } else {
+                float k_sc = 0.0f;
+                dev_memcpy(&k_sc, row + static_cast<size_t>(2 * D) + static_cast<size_t>(d / DSA_KV_QUANT_GROUP) * sizeof(float), sizeof(float));
+                kv = nemochonk_fp8_e4m3fn_to_f32(row[d]) * k_sc;
+            }
+            dot = fmaf(q_in[q_base + d] * eff_scale, kv, dot);
+        }
+        dot = warp_allreduce_sum(dot);
+        const float mn = fmaxf(m_w, dot);
+        const float al = (l_w > 0.0f) ? __expf(m_w - mn) : 0.0f;
+        const float pw = __expf(dot - mn);
+        l_w = l_w * al + pw;
+        for (int d = lane; d < D; d += 32) {
+            float vv = 0.0f;
+            if constexpr (IS_K4V2) {
+                const uint8_t vb = row[k4_bytes + (d >> 2)];
+                const int vn = (vb >> ((d & 3) * 2)) & 3u;
+                const size_t grp = static_cast<size_t>(d / DSA_KV_K4V2_GROUP);
+                uint16_t vs_bits = 0, vz_bits = 0;
+                dev_memcpy(&vs_bits, row + k4_bytes + v2_bytes + (n_grp_k4 + grp) * 2u, 2u);
+                dev_memcpy(&vz_bits, row + k4_bytes + v2_bytes + (2u * n_grp_k4 + grp) * 2u, 2u);
+                vv = static_cast<float>(vn) * nc_fp16_bits_to_f32(vs_bits) + nc_fp16_bits_to_f32(vz_bits);
+            } else {
+                float v_sc = 0.0f;
+                dev_memcpy(&v_sc, row + static_cast<size_t>(2 * D) + (n_grp_fp8 + static_cast<size_t>(d / DSA_KV_QUANT_GROUP)) * sizeof(float), sizeof(float));
+                vv = nemochonk_fp8_e4m3fn_to_f32(row[D + d]) * v_sc;
+            }
+            s_o[warp * D + d] = fmaf(pw, vv, s_o[warp * D + d] * al);
+        }
+        m_w = mn;
+    }
+    if (lane == 0) {
+        s_m[warp] = m_w;
+        s_l[warp] = l_w;
+    }
+    __syncthreads();
+    for (int d = tid; d < D; d += 256) {
+        float m_tot = -FLT_MAX;
+        for (int w = 0; w < 8; ++w) if (s_l[w] > 0.0f) m_tot = fmaxf(m_tot, s_m[w]);
+        float l_tot = 0.0f, o_d = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float sc = __expf(s_m[w] - m_tot);
+                l_tot += s_l[w] * sc;
+                o_d = fmaf(sc, s_o[w * D + d], o_d);
+            }
+        }
+        out_f32[q_base + d] = (l_tot > 0.0f) ? (o_d / l_tot) : 0.0f;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dsa_kv_compact_tree_all_layers_kernel(
+    uint8_t* __restrict__ d_kv_cache_base,
+    size_t kv_layer_bytes,
+    size_t kv_row_bytes,
+    uint8_t* __restrict__ d_idx_k_cache_base,
+    size_t idx_layer_bytes,
+    size_t idx_row_bytes,
+    int num_layers,
+    int base_pos,
+    hf::nemochonk::dh16_tree2::GdpTreePath tree_path)
+{
+    const int l = static_cast<int>(blockIdx.x);
+    if (l >= num_layers) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    uint8_t* kv_layer = d_kv_cache_base + static_cast<size_t>(l) * kv_layer_bytes;
+    uint8_t* idx_layer = (d_idx_k_cache_base != nullptr && idx_row_bytes > 0)
+        ? (d_idx_k_cache_base + static_cast<size_t>(l) * idx_layer_bytes)
+        : nullptr;
+    for (int e = 0; e < tree_path.len; ++e) {
+        const int dst_off = e + 1;
+        const int src_off = static_cast<int>(tree_path.dl_idx[e]) + 1;
+        if (src_off <= dst_off) continue;
+        const uint8_t* src_kv = kv_layer + static_cast<size_t>(base_pos + src_off) * kv_row_bytes;
+        uint8_t* dst_kv = kv_layer + static_cast<size_t>(base_pos + dst_off) * kv_row_bytes;
+        for (size_t i = static_cast<size_t>(tid); i < kv_row_bytes; i += 256) {
+            dst_kv[i] = src_kv[i];
+        }
+        if (idx_layer != nullptr) {
+            const uint8_t* src_idx = idx_layer + static_cast<size_t>(base_pos + src_off) * idx_row_bytes;
+            uint8_t* dst_idx = idx_layer + static_cast<size_t>(base_pos + dst_off) * idx_row_bytes;
+            for (size_t i = static_cast<size_t>(tid); i < idx_row_bytes; i += 256) {
+                dst_idx[i] = src_idx[i];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+bool launch_gdp_decode_fused_h3_tree(
+    const float* qkv_raw_f32,
+    const float* conv_w_f32,
+    float* conv_state_f32,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* ssm_state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder, int conv_k,
+    cudaStream_t stream,
+    float* conv_state_hist,
+    size_t conv_hist_stride,
+    float* ssm_state_hist,
+    size_t ssm_hist_stride,
+    const int32_t* d_ring_slot,
+    int ring_slots,
+    const float* z_gate_f32,
+    const float* o_norm_w,
+    float norm_eps,
+    float gdp_cder_ratio,
+    float* dl_rows,
+    float* dl_v4_m0,
+    int dl_max_draft_rows,
+    int dl_commit_m0_only,
+    const hf::nemochonk::dh16_tree2::TreeVerifyMeta& tree_meta)
+{
+    if (tree_meta.active == 0 || tree_meta.num_nodes != static_cast<uint8_t>(M) ||
+        M < 3 || M > hf::nemochonk::dh16_tree2::kMaxTreeM ||
+        tree_meta.fork_node > 1 ||
+        tree_meta.branch_b_start < tree_meta.fork_node + 2 ||
+        tree_meta.branch_b_start >= tree_meta.num_nodes ||
+        H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
+        DK != 128 || DV != 64 || conv_k != 4 ||
+        num_householder <= 0 || num_householder > 8 ||
+        !qkv_raw_f32 || !conv_w_f32 || !conv_state_f32 ||
+        !decay_raw || !beta_raw || !a_log || !ssm_state_f32 || !out_f32) {
+        return false;
+    }
+    const bool dl_ok = (dl_commit_m0_only != 0) && (dl_rows != nullptr) && (dl_max_draft_rows >= M - 1);
+    const bool ring_ok = (ring_slots >= M) && (conv_hist_stride > 0) && (ssm_hist_stride > 0);
+    if (!dl_ok && !ring_ok) return false;
+    const uintptr_t algn =
+        reinterpret_cast<uintptr_t>(qkv_raw_f32) |
+        reinterpret_cast<uintptr_t>(conv_w_f32) |
+        reinterpret_cast<uintptr_t>(conv_state_f32) |
+        reinterpret_cast<uintptr_t>(ssm_state_f32) |
+        (dl_ok ? reinterpret_cast<uintptr_t>(dl_rows) : 0u);
+    if ((algn & 15u) != 0u) return false;
+
+    const int eff_rings = std::max(1, ring_slots);
+    gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, false, true><<<H_V, 512, 0, stream>>>(
+        qkv_raw_f32, nullptr, conv_w_f32, conv_state_f32,
+        decay_raw, beta_raw, a_log, dt_bias,
+        has_lower_bound, lower_bound, decay_shift,
+        ssm_state_f32, out_f32, M, H_V, num_householder,
+        conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+        d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+        nullptr, BatchGdpDeltaOut{}, nullptr, nullptr, nullptr,
+        dl_ok ? dl_rows : nullptr,
+        (dl_ok && ((reinterpret_cast<uintptr_t>(dl_v4_m0) & 15u) == 0u)) ? dl_v4_m0 : nullptr,
+        dl_ok ? dl_max_draft_rows : 0,
+        dl_ok ? 1 : 0,
+        tree_meta);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_gdp_deltalog_commit_tree_all32(
+    float* ssm_state_slot0,
+    float* conv_state_slot0,
+    const float* dl_base,
+    int num_layers,
+    const hf::nemochonk::dh16_tree2::GdpTreePath& tree_path,
+    int max_draft_rows,
+    int H_V, int DK, int DV, int R, int C, int conv_k,
+    cudaStream_t stream)
+{
+    if (tree_path.len <= 0) return true;
+    if (tree_path.len >= hf::nemochonk::dh16_tree2::kMaxTreeM ||
+        num_layers <= 0 || H_V <= 0 || DK != 128 || DV != 64 || R <= 0 || R > 8 ||
+        C <= 0 || conv_k <= 1 || max_draft_rows <= 0 ||
+        !ssm_state_slot0 || !dl_base) {
+        return false;
+    }
+    const GdpDeltaLogLayout dl_lay = compute_gdp_deltalog_layout(H_V, DK, DV, R, C);
+    const size_t ssm_layer_elems = static_cast<size_t>(H_V) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
+    const size_t conv_layer_elems = static_cast<size_t>(C) * static_cast<size_t>(conv_k - 1);
+    const size_t dl_layer_elems = static_cast<size_t>(max_draft_rows) * dl_lay.row_elems;
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(ssm_state_slot0) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dl_base) & 15u) == 0u) &&
+        ((ssm_layer_elems & 3u) == 0u) &&
+        ((dl_lay.row_elems & 3u) == 0u);
+    const dim3 grid(static_cast<unsigned int>(H_V * 4), static_cast<unsigned int>(num_layers));
+    const dim3 block(256);
+    if (R == 3) {
+        if (aligned16) {
+            gdp_deltalog_commit_all32_kernel<3, true, true><<<grid, block, 0, stream>>>(
+                ssm_state_slot0, conv_state_slot0, dl_base, num_layers,
+                tree_path.len, max_draft_rows, H_V, C, conv_k,
+                static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+                static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R, tree_path);
+        } else {
+            gdp_deltalog_commit_all32_kernel<3, false, true><<<grid, block, 0, stream>>>(
+                ssm_state_slot0, conv_state_slot0, dl_base, num_layers,
+                tree_path.len, max_draft_rows, H_V, C, conv_k,
+                static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+                static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R, tree_path);
+        }
+    } else if (aligned16) {
+        gdp_deltalog_commit_all32_kernel<0, true, true><<<grid, block, 0, stream>>>(
+            ssm_state_slot0, conv_state_slot0, dl_base, num_layers,
+            tree_path.len, max_draft_rows, H_V, C, conv_k,
+            static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+            static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R, tree_path);
+    } else {
+        gdp_deltalog_commit_all32_kernel<0, false, true><<<grid, block, 0, stream>>>(
+            ssm_state_slot0, conv_state_slot0, dl_base, num_layers,
+            tree_path.len, max_draft_rows, H_V, C, conv_k,
+            static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+            static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems), R, tree_path);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void launch_dsa_idx_tree_merge_ancestors(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* idx_k_cache_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    int past_len,
+    const int32_t* d_past_len,
+    int M, int idx_h, int idx_d, int topk,
+    bool idx_int4,
+    const hf::nemochonk::dh16_tree2::TreeVerifyMeta& tree_meta,
+    cudaStream_t stream)
+{
+    if (M <= 1 || !iq || !iw_scaled || !idx_k_cache_bytes || !d_topk_idx || !d_topk_counts || tree_meta.active == 0) {
+        return;
+    }
+    dsa_idx_tree_merge_ancestors_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
+        iq, iw_scaled, idx_k_cache_bytes, d_topk_idx, d_topk_counts,
+        past_len, d_past_len, M, idx_h, idx_d, topk, idx_int4, tree_meta);
+}
+
+void launch_dsa_sparse_mqa_tree_k4v2(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    int past_len,
+    const int32_t* d_past_len,
+    int M, int n_heads, int D, int topk_cap, float scale,
+    bool eden_unbiased, uint32_t layer_idx,
+    const float* d_head_alpha,
+    const hf::nemochonk::dh16_tree2::TreeVerifyMeta& tree_meta,
+    cudaStream_t stream)
+{
+    if (M <= 0 || n_heads <= 0 || D <= 0 || tree_meta.active == 0) return;
+    const dim3 grid(static_cast<unsigned int>(M), static_cast<unsigned int>(n_heads));
+    if (eden_unbiased && D == 256) {
+        dsa_sparse_mqa_tree_k4v2_eden_d256_kernel<<<grid, 256, 0, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            past_len, d_past_len, M, n_heads, topk_cap, scale, layer_idx, d_head_alpha, tree_meta);
+    } else {
+        const size_t smem = (16ULL + 8ULL * static_cast<size_t>(D)) * sizeof(float);
+        dsa_sparse_mqa_tree_general_kernel<true><<<grid, 256, smem, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            past_len, d_past_len, M, n_heads, D, topk_cap, scale, d_head_alpha, tree_meta);
+    }
+}
+
+void launch_dsa_sparse_mqa_tree_fp8(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    int past_len,
+    const int32_t* d_past_len,
+    int M, int n_heads, int D, int topk_cap, float scale,
+    const float* d_head_alpha,
+    const hf::nemochonk::dh16_tree2::TreeVerifyMeta& tree_meta,
+    cudaStream_t stream)
+{
+    if (M <= 0 || n_heads <= 0 || D <= 0 || tree_meta.active == 0) return;
+    const dim3 grid(static_cast<unsigned int>(M), static_cast<unsigned int>(n_heads));
+    const size_t smem = (16ULL + 8ULL * static_cast<size_t>(D)) * sizeof(float);
+    dsa_sparse_mqa_tree_general_kernel<false><<<grid, 256, smem, stream>>>(
+        q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+        past_len, d_past_len, M, n_heads, D, topk_cap, scale, d_head_alpha, tree_meta);
+}
+
+void launch_dsa_kv_compact_tree_all_layers(
+    uint8_t* d_kv_cache_base,
+    size_t kv_layer_bytes,
+    size_t kv_row_bytes,
+    uint8_t* d_idx_k_cache_base,
+    size_t idx_layer_bytes,
+    size_t idx_row_bytes,
+    int num_layers,
+    int base_pos,
+    const hf::nemochonk::dh16_tree2::GdpTreePath& tree_path,
+    cudaStream_t stream)
+{
+    if (!d_kv_cache_base || num_layers <= 0 || kv_row_bytes == 0 || tree_path.len <= 0) return;
+    bool needs_copy = false;
+    for (int e = 0; e < tree_path.len; ++e) {
+        if (static_cast<int>(tree_path.dl_idx[e]) != e) { needs_copy = true; break; }
+    }
+    if (!needs_copy) return;
+    dsa_kv_compact_tree_all_layers_kernel<<<static_cast<unsigned int>(num_layers), 256, 0, stream>>>(
+        d_kv_cache_base, kv_layer_bytes, kv_row_bytes,
+        d_idx_k_cache_base, idx_layer_bytes, idx_row_bytes,
+        num_layers, base_pos, tree_path);
 }
 
 // ============================================================================

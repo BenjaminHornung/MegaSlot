@@ -363,6 +363,15 @@ struct CostBasedDraftPlanner {
     // verify_cost_ms[k] while acceptance tracking still proceeds normally.
     bool     capture_guard_enabled          = true;
     uint32_t cold_capture_seen_mask         = 0u;
+    // Wave-84 TB: opt-in utility-per-ms M=2..6 planner (NEFON_EVICT_UTILITY_V2=0):
+    //   - scales unobserved widths (verify_obs[k]==0) from the nearest warm anchor ratio
+    //   - periodically probes K+1 / K+2 when acceptance is high (p_acc > 0.60)
+    //   - accelerates downward convergence when an upward probe measures >25% faster latency
+    bool     utility_v2_enabled             = false;
+    int      utility_v2_probe_interval      = 16;
+    float    utility_v2_high_acc_thresh     = 0.60f;
+    int      steps_since_up_probe_          = 0;
+    int      up_probe_toggle_               = 0;
 
     // Per-(regime, v4_tier, lora_active) snapshots (18 classes). `regime_saved_` mirrors
     // the default (v4_tier=0, lora_active=false) slice for existing callers/tests.
@@ -535,6 +544,8 @@ struct CostBasedDraftPlanner {
         total_probes = 0;
         total_decisions = 0;
         cold_capture_seen_mask = 0u;
+        steps_since_up_probe_ = 0;
+        up_probe_toggle_ = 0;
     }
 
     // Per-request reset: preserves learned hardware cost model (T_m1, C_verify, D_src),
@@ -557,7 +568,11 @@ struct CostBasedDraftPlanner {
         steps_since_probe = 0;
         total_probes = 0;
         total_decisions = 0;
-        cold_capture_seen_mask = 0u;
+        if (!utility_v2_enabled) {
+            cold_capture_seen_mask = 0u;
+        }
+        steps_since_up_probe_ = 0;
+        up_probe_toggle_ = 0;
     }
 
 
@@ -601,7 +616,7 @@ struct CostBasedDraftPlanner {
         v4_tier_ = t;
         lora_active_ = l;
         cost_class_ = target;
-        cold_capture_seen_mask = 0u;  // cold-capture protection is per class transition/request
+        // Preserve target class's loaded cold_capture_seen_mask (initialized to 0u in reset_defaults()).
     }
 
     // Update regime using the END of the verify round (`pos + M`), not its start (`pos`).
@@ -648,8 +663,30 @@ struct CostBasedDraftPlanner {
             tree_width_outlier_streak[k] = s.tree_width_outlier_streak[k];
         }
     }
+    float effective_verify_cost(int k) const noexcept {
+        k = std::max(0, std::min(k, MAX_K));
+        if (!utility_v2_enabled || is_verify_warm(k)) return verify_cost(k);
+        int ref_k = -1;
+        const float ref_ms = nearest_warm_ref_ms_and_k(k, &ref_k);
+        if (ref_k >= 0 && std::isfinite(ref_ms) && ref_ms > 0.05f) {
+            const float ref_def = default_verify_cost(ref_k);
+            if (ref_def > 0.05f) {
+                const float scale = std::clamp(ref_ms / ref_def, 0.45f, 4.0f);
+                return std::max(0.1f, default_verify_cost(k) * scale);
+            }
+        }
+        return verify_cost(k);
+    }
+
+    float effective_t_m1() const noexcept {
+        if (!utility_v2_enabled || m1_obs > 0u) {
+            return (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : kWave63VerifyMs[0];
+        }
+        return effective_verify_cost(0);
+    }
+
     float baseline_utility() const noexcept {
-        const float t = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : kWave63VerifyMs[0];
+        const float t = effective_t_m1();
         return 1.0f / t;
     }
 
@@ -980,18 +1017,38 @@ struct CostBasedDraftPlanner {
         return e;
     }
 
+    float effective_draft_cost(DraftSource s, int k) const noexcept {
+        k = std::max(0, std::min(k, MAX_K));
+        if (!utility_v2_enabled || s != DraftSource::Mtp || k == 0) return draft_cost(s, k);
+        const auto& st = sources[static_cast<int>(s)];
+        if (st.draft_obs[k] > 0u) return draft_cost(s, k);
+        for (int d = 1; d <= MAX_K; ++d) {
+            for (int sign : {-1, 1}) {
+                const int rk = k + sign * d;
+                if (rk >= 1 && rk <= MAX_K && st.draft_obs[rk] > 0u) {
+                    const float rdef = default_mtp_draft_cost(rk);
+                    if (rdef > 0.05f && std::isfinite(st.draft_ms[rk]) && st.draft_ms[rk] > 0.0f) {
+                        const float scale = std::clamp(st.draft_ms[rk] / rdef, 0.25f, 4.0f);
+                        return std::max(0.0f, default_mtp_draft_cost(k) * scale);
+                    }
+                }
+            }
+        }
+        return draft_cost(s, k);
+    }
+
     float utility(DraftSource s, int k) const noexcept {
         if (s == DraftSource::None || k <= 0) return baseline_utility();
         k = std::min(k, MAX_K);
-        const float d_ms = draft_cost(s, k);
-        const float v_ms = verify_cost(k);
+        const float d_ms = effective_draft_cost(s, k);
+        const float v_ms = effective_verify_cost(k);
         if (s == DraftSource::Mtp) {
             // Exact attempt utility incorporating abstain rate (P2-5: expected draft cost uses D(1) on abstain):
             //   U = (p_abs * 1 + (1 - p_abs) * E_tok(k)) / (p_abs * D(1) + (1 - p_abs) * D(k) + p_abs * T_m1 + (1 - p_abs) * C_verify(k))
             const auto& st = sources[static_cast<int>(s)];
             const float p_abs = std::min(0.95f, std::max(0.0f, st.abstain_ema));
-            const float t_m1 = (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f) ? t_m1_ms : kWave63VerifyMs[0];
-            const float d1 = draft_cost(s, 1);
+            const float t_m1 = effective_t_m1();
+            const float d1 = effective_draft_cost(s, 1);
             const float e_draft = p_abs * d1 + (1.0f - p_abs) * d_ms;
             const float e_tok = p_abs * 1.0f + (1.0f - p_abs) * expected_tokens(s, k);
             const float e_cost = e_draft + p_abs * t_m1 + (1.0f - p_abs) * v_ms;
@@ -1035,21 +1092,67 @@ struct CostBasedDraftPlanner {
     Decision choose_best(const Candidate* cands, int n_cands, bool allow_probe = true) noexcept {
         ++total_decisions;
         ++steps_since_probe;
+        ++steps_since_up_probe_;
         const float u0 = baseline_utility();
         Decision best{DraftSource::None, 0, u0, false};
         if (!cands || n_cands <= 0) return best;
 
+        int mtp_max_k = 0;
         for (int i = 0; i < n_cands; ++i) {
             const DraftSource s = cands[i].source;
             const int mk = std::max(0, std::min(cands[i].max_k, MAX_K));
             if (s == DraftSource::None || mk == 0) continue;
+            if (s == DraftSource::Mtp && mk > mtp_max_k) mtp_max_k = mk;
             float u = u0;
             const int bk = best_k_for_source(s, mk, &u);
             if (bk > 0 && u > best.utility + 1e-6f) {
                 best = Decision{s, bk, u, false};
             }
         }
-        if (best.k > 0 || !allow_probe) return best;
+        if (best.k > 0) {
+            // Wave-84 TB (NEFON_EVICT_UTILITY_V2=1): periodic low-overhead upward-K probe
+            // so high-acceptance MTP runs can never lock onto a smaller K (e.g. M=2 trap).
+            if (utility_v2_enabled && allow_probe && best.source == DraftSource::Mtp &&
+                best.k < mtp_max_k &&
+                steps_since_up_probe_ >= std::max(1, utility_v2_probe_interval) &&
+                elapsed_decode_ms >= min_elapsed_probe &&
+                probe_spent_ms <= probe_budget_frac * elapsed_decode_ms) {
+                const float s_cur = eff_survival(DraftSource::Mtp, best.k - 1);
+                const float s_prev = (best.k == 1)
+                    ? 1.0f
+                    : std::max(eff_survival(DraftSource::Mtp, best.k - 2), 1e-3f);
+                const float p_cond = s_cur / s_prev;
+                const bool high_acc =
+                    (p_cond > utility_v2_high_acc_thresh) &&
+                    (best.k == 1 ||
+                     (eff_survival(DraftSource::Mtp, 0) > utility_v2_high_acc_thresh && s_cur >= 0.20f));
+                if (high_acc) {
+                    int probe_k = best.k + 1;
+                    const int k2 = best.k + 2;
+                    if (k2 <= mtp_max_k) {
+                        const bool k2_dominates =
+                            effective_verify_cost(k2) <= effective_verify_cost(probe_k) + 0.25f;
+                        const bool prefer_k2 =
+                            (best.k == 1 && verify_obs[k2] < 4u && k2_dominates) ||
+                            (k2_dominates && verify_obs[probe_k] >= 4u) ||
+                            ((up_probe_toggle_ & 1) != 0 && verify_obs[k2] < verify_obs[best.k]);
+                        if (prefer_k2) probe_k = k2;
+                    }
+                    const bool stale_or_cold =
+                        (verify_obs[probe_k] < 4u) ||
+                        (verify_obs[best.k] >= verify_obs[probe_k] + 16u);
+                    if (probe_k > best.k && probe_k <= mtp_max_k && stale_or_cold) {
+                        ++up_probe_toggle_;
+                        steps_since_up_probe_ = 0;
+                        steps_since_probe = 0;
+                        ++total_probes;
+                        return Decision{DraftSource::Mtp, probe_k, utility(DraftSource::Mtp, probe_k), true};
+                    }
+                }
+            }
+            return best;
+        }
+        if (!allow_probe) return best;
 
         // No candidate beat k=0: pick the best-utility losing candidate if probe budget allows.
         DraftSource probe_s = DraftSource::None;
@@ -1106,20 +1209,31 @@ struct CostBasedDraftPlanner {
         return (j == 0) ? (m1_obs > 0u) : (verify_obs[j] > 0u);
     }
 
-    float nearest_warm_ref_ms(int k) const noexcept {
+    float nearest_warm_ref_ms_and_k(int k, int* out_ref_k) const noexcept {
         for (int d = 1; d <= MAX_K; ++d) {
             const int lo = k - d;
             if (lo >= 0 && is_verify_warm(lo)) {
                 const float v = (lo == 0) ? t_m1_ms : verify_cost_ms[lo];
-                if (std::isfinite(v) && v > 0.05f) return v;
+                if (std::isfinite(v) && v > 0.05f) {
+                    if (out_ref_k) *out_ref_k = lo;
+                    return v;
+                }
             }
             const int hi = k + d;
             if (hi <= MAX_K && is_verify_warm(hi)) {
                 const float v = verify_cost_ms[hi];
-                if (std::isfinite(v) && v > 0.05f) return v;
+                if (std::isfinite(v) && v > 0.05f) {
+                    if (out_ref_k) *out_ref_k = hi;
+                    return v;
+                }
             }
         }
+        if (out_ref_k) *out_ref_k = -1;
         return 0.0f;
+    }
+
+    float nearest_warm_ref_ms(int k) const noexcept {
+        return nearest_warm_ref_ms_and_k(k, nullptr);
     }
 
     bool should_skip_cold_capture(int k, float verify_ms) noexcept {
@@ -1128,9 +1242,23 @@ struct CostBasedDraftPlanner {
         if ((cold_capture_seen_mask & bit) != 0u) return false;
         cold_capture_seen_mask |= bit;
         if (!capture_guard_enabled) return false;
-        const float ref_ms = nearest_warm_ref_ms(k);
-        if (ref_ms > 0.05f && verify_ms > 1.6f * ref_ms) return true;
-        if (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f && t_m1_ms < 15.0f && verify_ms > 25.0f) return true;
+        int ref_k = -1;
+        const float ref_ms = nearest_warm_ref_ms_and_k(k, &ref_k);
+        if (ref_ms > 0.05f) {
+            float thresh = 1.6f * ref_ms;
+            if (k >= 4 && ref_k >= 0) {
+                const float shape = default_verify_cost(k) / default_verify_cost(ref_k);
+                thresh = std::max(thresh, 1.25f * ref_ms * std::clamp(shape, 1.0f, 1.85f));
+            }
+            if (verify_ms > thresh) return true;
+        } else if (std::isfinite(t_m1_ms) && t_m1_ms > 0.05f && t_m1_ms < 15.0f) {
+            // Wave-84 TB: catch 15..25 ms cold graph captures (e.g. M=4 at 19.8 ms) even when k
+            // is the very first width observed in a cold cost class (ref_ms == 0).
+            const float cold_cap = (k >= 1)
+                ? std::min(25.0f, 1.5f * default_verify_cost(k))
+                : 25.0f;
+            if (verify_ms > cold_cap) return true;
+        }
         return false;
     }
 
@@ -1273,13 +1401,32 @@ struct CostBasedDraftPlanner {
         if (std::isfinite(draft_ms) && draft_ms >= 0.0f && draft_ms < 500.0f) {
             elapsed_decode_ms += draft_ms;
             if (!is_free_source(s) && dk >= 1) {
-                update_cost_ema(st.draft_ms[dk], st.draft_obs[dk], st.draft_outlier_streak[dk], draft_ms);
+                if (utility_v2_enabled && s == DraftSource::Mtp && st.draft_obs[dk] == 0u &&
+                    draft_ms > 0.05f && draft_ms <= 2.5f * default_mtp_draft_cost(dk)) {
+                    st.draft_ms[dk] = draft_ms;
+                    st.draft_obs[dk] = 1u;
+                    st.draft_outlier_streak[dk] = 0;
+                } else {
+                    update_cost_ema(st.draft_ms[dk], st.draft_obs[dk], st.draft_outlier_streak[dk], draft_ms);
+                }
             }
         }
         if (std::isfinite(verify_ms) && verify_ms > 0.1f && verify_ms < 500.0f && dk >= 1) {
             elapsed_decode_ms += verify_ms;
             if (!should_skip_cold_capture(dk, verify_ms)) {
-                update_cost_ema(verify_cost_ms[dk], verify_obs[dk], verify_outlier_streak[dk], verify_ms);
+                if (utility_v2_enabled && capture_guard_enabled && verify_obs[dk] == 0u) {
+                    // Cold-capture guard already filtered spikes: anchor directly on first real sample.
+                    verify_outlier_streak[dk] = 0;
+                    verify_cost_ms[dk] = verify_ms;
+                    verify_obs[dk] = 1u;
+                } else if (utility_v2_enabled && is_probe && verify_ms < 0.75f * verify_cost_ms[dk]) {
+                    // Upward probe proved this width is >25% faster than its stale/poisoned prior.
+                    verify_outlier_streak[dk] = 0;
+                    verify_cost_ms[dk] = 0.50f * verify_ms + 0.50f * verify_cost_ms[dk];
+                    ++verify_obs[dk];
+                } else {
+                    update_cost_ema(verify_cost_ms[dk], verify_obs[dk], verify_outlier_streak[dk], verify_ms);
+                }
                 rescale_m1_after_verify_shift(dk);
             }
         }

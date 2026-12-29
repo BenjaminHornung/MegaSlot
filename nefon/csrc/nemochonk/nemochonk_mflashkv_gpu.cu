@@ -174,6 +174,9 @@ __device__ __forceinline__ uint4 mf_ld_u4_ca(const uint4* ptr) noexcept {
 // Returns matched way in [0..3], or -1 on miss. When update_meta == true,
 // updates meta (ref=1, step_stamp) via CAS so concurrent hits never clobber
 // an epoch change. Pass update_meta == false on dsa_read_only passes.
+// When NOPE_FAS == true, preserves the 2-bit priority in meta[9:8] and stores
+// 7-bit step_stamp in meta[7:1] (0 extra KV loads, 0 B extra slab VRAM).
+template <bool NOPE_FAS = false>
 __device__ __forceinline__ int mf_probe_4way_hit(
     const uint32_t* __restrict__ tags_l,
     uint32_t* __restrict__ meta_l,
@@ -200,12 +203,85 @@ __device__ __forceinline__ int mf_probe_4way_hit(
     if (mask == 0u) return -1;
     const int way = __ffs(mask) - 1;
     if (update_meta && lane == way) {
-        const uint32_t desired = pack_meta(cur_epoch, cur_step_stamp, 1u);
+        const uint32_t desired = NOPE_FAS
+            ? pack_meta_prio(cur_epoch, cur_step_stamp, meta_prio(old_meta), 1u)
+            : pack_meta(cur_epoch, cur_step_stamp, 1u);
         if (old_meta != desired) {
             (void)mf_atomic_cas_u32(meta_l + base + way, old_meta, desired);
         }
     }
     return way;
+}
+
+// Wave-84 Track C: Compute 2-bit NoPE-FAS-KV priority (0..3) directly on the
+// already-loaded K4V2 row (15 uint4 words held in lanes 0..14 registers).
+// Because (FWHT_256 * D_l) is orthogonal, <k_raw, u_l> == <k_rot, FWHT_256(D_l * u_l)>,
+// so ZERO inverse WHT and ZERO extra global KV loads are needed!
+// MUST be called uniformly by all 32 lanes of the warp.
+template <bool EDEN_MODE>
+__device__ __forceinline__ uint32_t mf_compute_k4v2_nope_fas_prio(
+    uint4 u,
+    const float* __restrict__ nope_fas_u,
+    uint32_t layer_id,
+    int lane) noexcept
+{
+    const int k_src = lane >> 2; // 0..7
+    const uint32_t kx = mf_shfl_u32(u.x, k_src);
+    const uint32_t ky = mf_shfl_u32(u.y, k_src);
+    const uint32_t kz = mf_shfl_u32(u.z, k_src);
+    const uint32_t kw = mf_shfl_u32(u.w, k_src);
+    const uint32_t k_raw = (lane & 2) ? ((lane & 1) ? kw : kz) : ((lane & 1) ? ky : kx);
+
+    uint16_t ks_bits = 0u;
+    if constexpr (EDEN_MODE) {
+        ks_bits = static_cast<uint16_t>(mf_shfl_u32(u.x, 12) & 0xFFFFu);
+    } else {
+        const uint32_t s0 = mf_shfl_u32(u.x, 12);
+        const uint32_t s1 = mf_shfl_u32(u.y, 12);
+        const uint32_t s2 = mf_shfl_u32(u.z, 12);
+        const uint32_t s3 = mf_shfl_u32(u.w, 12);
+        const int g = lane >> 2;
+        const uint32_t sp = (g & 4) ? ((g & 2) ? s3 : s2) : ((g & 2) ? s1 : s0);
+        ks_bits = static_cast<uint16_t>((g & 1) ? (sp >> 16) : (sp & 0xFFFFu));
+    }
+
+    float ks = fp16_bits_to_f32(ks_bits);
+    if constexpr (EDEN_MODE) {
+        if (!isfinite(ks)) ks = 0.0f;
+    }
+
+    const float4* u_row4 = reinterpret_cast<const float4*>(
+        nope_fas_u + static_cast<size_t>(layer_id) * static_cast<size_t>(kHeadDim) + static_cast<size_t>(lane << 3));
+    const float4 u0 = u_row4[0];
+    const float4 u1 = u_row4[1];
+
+    float acc = 0.0f;
+    if constexpr (EDEN_MODE) {
+        acc = fmaf(kEdenLloydMax4b[(k_raw >> 0) & 0xFu] * ks, u0.x, acc);
+        acc = fmaf(kEdenLloydMax4b[(k_raw >> 4) & 0xFu] * ks, u0.y, acc);
+        acc = fmaf(kEdenLloydMax4b[(k_raw >> 8) & 0xFu] * ks, u0.z, acc);
+        acc = fmaf(kEdenLloydMax4b[(k_raw >> 12) & 0xFu] * ks, u0.w, acc);
+        acc = fmaf(kEdenLloydMax4b[(k_raw >> 16) & 0xFu] * ks, u1.x, acc);
+        acc = fmaf(kEdenLloydMax4b[(k_raw >> 20) & 0xFu] * ks, u1.y, acc);
+        acc = fmaf(kEdenLloydMax4b[(k_raw >> 24) & 0xFu] * ks, u1.z, acc);
+        acc = fmaf(kEdenLloydMax4b[(k_raw >> 28) & 0xFu] * ks, u1.w, acc);
+    } else {
+        acc = fmaf((static_cast<float>((k_raw >> 0) & 0xFu) - 8.0f) * ks, u0.x, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 4) & 0xFu) - 8.0f) * ks, u0.y, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 8) & 0xFu) - 8.0f) * ks, u0.z, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 12) & 0xFu) - 8.0f) * ks, u0.w, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 16) & 0xFu) - 8.0f) * ks, u1.x, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 20) & 0xFu) - 8.0f) * ks, u1.y, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 24) & 0xFu) - 8.0f) * ks, u1.z, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 28) & 0xFu) - 8.0f) * ks, u1.w, acc);
+    }
+
+    acc += mf_shfl_xor_f32(acc, 16);
+    acc += mf_shfl_xor_f32(acc, 8);
+    acc += mf_shfl_xor_f32(acc, 4);
+    acc += mf_shfl_xor_f32(acc, 2);
+    acc += mf_shfl_xor_f32(acc, 1);
+    return nope_fas_score_to_prio2(fabsf(acc));
 }
 
 // Exact self-inverse orthonormal FWHT-256 across one Wave32 (8 dims/lane, 0 B LDS).
@@ -483,7 +559,7 @@ void mflashkv_gpu_invalidate_range_kernel(
 // ----------------------------------------------------------------------------
 // Kernel 2: Single-wave write-through for newly quantized K4V2 tokens (M <= 8)
 // ----------------------------------------------------------------------------
-template <uint32_t SLOT_U4>
+template <uint32_t SLOT_U4, bool NOPE_FAS = false, bool EDEN_MODE = false>
 __global__ __launch_bounds__(32)
 void mflashkv_gpu_write_through_kernel(
     const uint4* __restrict__ kv_src_u4,
@@ -500,13 +576,14 @@ void mflashkv_gpu_write_through_kernel(
     int M,
     int max_seq_cap,
     const int32_t* __restrict__ d_early_stop,
-    const int32_t* __restrict__ d_write_pos)
+    const int32_t* __restrict__ d_write_pos,
+    const float* __restrict__ nope_fas_u)
 {
     if (blockIdx.x != 0u || mf_should_early_exit(d_early_stop)) return;
     const int lane = static_cast<int>(threadIdx.x);
     MFlashKvLayerCtrl* ctrl = reinterpret_cast<MFlashKvLayerCtrl*>(ctrl_l_raw);
     const uint32_t cur_epoch = mf_load_u32_acq(&ctrl->epoch);
-    const uint32_t cur_step_stamp = mf_load_u32_acq(&ctrl->step_seq) & kMetaStepMask;
+    const uint32_t cur_step_stamp = mf_load_u32_acq(&ctrl->step_seq) & (NOPE_FAS ? kMetaPrioStepMask : kMetaStepMask);
     if (cur_epoch == 0u || mf_load_u32_acq(&ctrl->force_miss) != 0u) return;
 
     const int base_pos = (d_past_len != nullptr) ? mf_load_i32_acq(d_past_len) : host_past_len;
@@ -523,6 +600,15 @@ void mflashkv_gpu_write_through_kernel(
         const uint32_t expected_tag = pack_tag(layer_id, pos);
         const size_t line_base = static_cast<size_t>(set_idx) << 2;
 
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (lane < static_cast<int>(SLOT_U4)) {
+            v = mf_ld_u4_ca(kv_src_u4 + (static_cast<size_t>(pos) << 4) + lane);
+        }
+        uint32_t prio = 0u;
+        if constexpr (NOPE_FAS) {
+            prio = mf_compute_k4v2_nope_fas_prio<EDEN_MODE>(v, nope_fas_u, layer_id, lane);
+        }
+
         uint32_t victim_packed = 0u;
         if (lane == 0) {
             const uint32_t t0 = tags_l[line_base + 0], t1 = tags_l[line_base + 1];
@@ -531,8 +617,11 @@ void mflashkv_gpu_write_through_kernel(
             uint32_t m2 = meta_l[line_base + 2], m3 = meta_l[line_base + 3];
             uint32_t hand = clock_l[set_idx];
             bool already = false;
-            const uint32_t victim = clock_select_victim_regs(
-                t0, t1, t2, t3, m0, m1, m2, m3, hand, expected_tag, cur_epoch, cur_step_stamp, already);
+            const uint32_t victim = NOPE_FAS
+                ? priority_clock_select_victim_regs(
+                      t0, t1, t2, t3, m0, m1, m2, m3, hand, expected_tag, cur_epoch, cur_step_stamp, prio, already)
+                : clock_select_victim_regs(
+                      t0, t1, t2, t3, m0, m1, m2, m3, hand, expected_tag, cur_epoch, cur_step_stamp, already);
             meta_l[line_base + 0] = m0; meta_l[line_base + 1] = m1;
             meta_l[line_base + 2] = m2; meta_l[line_base + 3] = m3;
             clock_l[set_idx] = hand;
@@ -541,13 +630,14 @@ void mflashkv_gpu_write_through_kernel(
         const uint32_t victim = mf_shfl_u32(victim_packed, 0);
 
         if (lane < static_cast<int>(SLOT_U4)) {
-            const uint4 v = mf_ld_u4_ca(kv_src_u4 + (static_cast<size_t>(pos) << 4) + lane);
             pool_l_u4[(line_base + victim) * SLOT_U4 + lane] = v;
         }
         __syncwarp();
         if (lane == 0) {
             tags_l[line_base + victim] = expected_tag;
-            meta_l[line_base + victim] = pack_meta(cur_epoch, cur_step_stamp, 1u);
+            meta_l[line_base + victim] = NOPE_FAS
+                ? pack_meta_prio(cur_epoch, cur_step_stamp, prio, 1u)
+                : pack_meta(cur_epoch, cur_step_stamp, 1u);
         }
         __syncwarp();
     }
@@ -601,7 +691,7 @@ __device__ __forceinline__ void mf_flush_cta_misses(
 // ----------------------------------------------------------------------------
 // Kernel 3: Phase-1 probe + gather (strictly READ-ONLY on kv_pool/tags/clock!)
 // ----------------------------------------------------------------------------
-template <uint32_t SLOT_U4>
+template <uint32_t SLOT_U4, bool NOPE_FAS = false>
 __global__ __launch_bounds__(256)
 void mflashkv_gpu_probe_gather_kernel(
     const uint4* __restrict__ kv_src_u4,
@@ -642,7 +732,7 @@ void mflashkv_gpu_probe_gather_kernel(
     const uint32_t cur_epoch  = mf_load_u32_acq(&ctrl->epoch);
     const uint32_t cur_step   = mf_load_u32_acq(&ctrl->step_seq);
     const uint32_t parity     = cur_step & 1u;
-    const uint32_t step_stamp = cur_step & kMetaStepMask;
+    const uint32_t step_stamp = cur_step & (NOPE_FAS ? kMetaPrioStepMask : kMetaStepMask);
     const bool force_miss     = (cur_epoch == 0u) || (mf_load_u32_acq(&ctrl->force_miss) != 0u);
 
     const int warp = static_cast<int>(threadIdx.x >> 5);
@@ -696,7 +786,7 @@ void mflashkv_gpu_probe_gather_kernel(
                 if (cacheable && !force_miss) {
                     set_idx = hash_set(src_p, sets_mask, sets_shift);
                     const uint32_t expected_tag = pack_tag(layer_id, src_p);
-                    hit_way = mf_probe_4way_hit(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
+                    hit_way = mf_probe_4way_hit<NOPE_FAS>(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
                 }
 
                 const size_t dst_row = static_cast<size_t>(slot) << 4;
@@ -743,7 +833,7 @@ void mflashkv_gpu_probe_gather_kernel(
 // Kernel 4: Phase-2 deterministic set-modulo owner CLOCK admission
 // (0 spinlocks, 0 torn 240-B rows, duplicate suppression, wraparound slice wipe)
 // ----------------------------------------------------------------------------
-template <uint32_t SLOT_U4>
+template <uint32_t SLOT_U4, bool NOPE_FAS = false, bool EDEN_MODE = false>
 __global__ __launch_bounds__(32)
 void mflashkv_gpu_admit_misses_kernel(
     const uint4* __restrict__ d_compact_u4,
@@ -761,7 +851,8 @@ void mflashkv_gpu_admit_misses_kernel(
     int max_union_slots,
     int max_seq_cap,
     int max_misses,
-    const int32_t* __restrict__ d_early_stop)
+    const int32_t* __restrict__ d_early_stop,
+    const float* __restrict__ nope_fas_u)
 {
     const bool early_stop = mf_should_early_exit(d_early_stop);
     const int lane = static_cast<int>(threadIdx.x);
@@ -773,7 +864,7 @@ void mflashkv_gpu_admit_misses_kernel(
     const uint32_t cur_epoch      = mf_load_u32_acq(&ctrl->epoch);
     const uint32_t cur_step       = mf_load_u32_acq(&ctrl->step_seq);
     const uint32_t parity         = cur_step & 1u;
-    const uint32_t cur_step_stamp = cur_step & kMetaStepMask;
+    const uint32_t cur_step_stamp = cur_step & (NOPE_FAS ? kMetaPrioStepMask : kMetaStepMask);
     const bool force_miss         = (mf_load_u32_acq(&ctrl->force_miss) != 0u);
     const int32_t raw_miss        = mf_load_i32_acq(&ctrl->miss_cnt[parity]);
     const int n_miss = (raw_miss <= 0) ? 0 : ((raw_miss > max_misses) ? max_misses : raw_miss);
@@ -830,6 +921,19 @@ void mflashkv_gpu_admit_misses_kernel(
                 const uint32_t expected_tag = pack_tag(layer_id, src_p);
                 const size_t line_base = static_cast<size_t>(set_idx) << 2;
 
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                uint32_t prio = 0u;
+                if constexpr (NOPE_FAS) {
+                    if (lane < static_cast<int>(SLOT_U4)) {
+                        if (d_compact_u4 != nullptr && slot >= 0 && slot < max_union_slots) {
+                            v = mf_ld_u4_ca(d_compact_u4 + (static_cast<size_t>(slot) << 4) + lane);
+                        } else {
+                            v = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                        }
+                    }
+                    prio = mf_compute_k4v2_nope_fas_prio<EDEN_MODE>(v, nope_fas_u, layer_id, lane);
+                }
+
                 uint32_t decision = 0u; // bit 2 = skip_copy, bits [1:0] = victim
                 if (lane == 0) {
                     const uint32_t t0 = tags_l[line_base + 0], t1 = tags_l[line_base + 1];
@@ -838,8 +942,11 @@ void mflashkv_gpu_admit_misses_kernel(
                     uint32_t m2 = meta_l[line_base + 2], m3 = meta_l[line_base + 3];
                     uint32_t hand = clock_l[set_idx];
                     bool already = false;
-                    const uint32_t victim = clock_select_victim_regs(
-                        t0, t1, t2, t3, m0, m1, m2, m3, hand, expected_tag, cur_epoch, cur_step_stamp, already);
+                    const uint32_t victim = NOPE_FAS
+                        ? priority_clock_select_victim_regs(
+                              t0, t1, t2, t3, m0, m1, m2, m3, hand, expected_tag, cur_epoch, cur_step_stamp, prio, already)
+                        : clock_select_victim_regs(
+                              t0, t1, t2, t3, m0, m1, m2, m3, hand, expected_tag, cur_epoch, cur_step_stamp, already);
                     meta_l[line_base + 0] = m0; meta_l[line_base + 1] = m1;
                     meta_l[line_base + 2] = m2; meta_l[line_base + 3] = m3;
                     clock_l[set_idx] = hand;
@@ -850,18 +957,21 @@ void mflashkv_gpu_admit_misses_kernel(
                 const uint32_t victim = decision & 3u;
 
                 if (lane < static_cast<int>(SLOT_U4)) {
-                    uint4 v;
-                    if (d_compact_u4 != nullptr && slot >= 0 && slot < max_union_slots) {
-                        v = mf_ld_u4_ca(d_compact_u4 + (static_cast<size_t>(slot) << 4) + lane);
-                    } else {
-                        v = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                    if constexpr (!NOPE_FAS) {
+                        if (d_compact_u4 != nullptr && slot >= 0 && slot < max_union_slots) {
+                            v = mf_ld_u4_ca(d_compact_u4 + (static_cast<size_t>(slot) << 4) + lane);
+                        } else {
+                            v = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                        }
                     }
                     pool_l_u4[(line_base + victim) * SLOT_U4 + lane] = v;
                 }
                 __syncwarp();
                 if (lane == 0) {
                     tags_l[line_base + victim] = expected_tag;
-                    meta_l[line_base + victim] = pack_meta(cur_epoch, cur_step_stamp, 1u);
+                    meta_l[line_base + victim] = NOPE_FAS
+                        ? pack_meta_prio(cur_epoch, cur_step_stamp, prio, 1u)
+                        : pack_meta(cur_epoch, cur_step_stamp, 1u);
                 }
                 __syncwarp();
             }
@@ -899,7 +1009,7 @@ void mflashkv_gpu_admit_misses_kernel(
 // ----------------------------------------------------------------------------
 // Kernel 5: Fused Phase-1 cache probe + slc/dlc miss + bit-exact K4V2/EDEN -> BF16
 // ----------------------------------------------------------------------------
-template <uint32_t SLOT_U4, bool EDEN_UNBIASED>
+template <uint32_t SLOT_U4, bool EDEN_UNBIASED, bool NOPE_FAS = false>
 __global__ __launch_bounds__(256)
 void mflashkv_gpu_probe_gather_dequant_bf16_kernel(
     const uint4* __restrict__ kv_src_u4,
@@ -932,7 +1042,7 @@ void mflashkv_gpu_probe_gather_dequant_bf16_kernel(
     const uint32_t cur_epoch  = mf_load_u32_acq(&ctrl->epoch);
     const uint32_t cur_step   = mf_load_u32_acq(&ctrl->step_seq);
     const uint32_t parity     = cur_step & 1u;
-    const uint32_t step_stamp = cur_step & kMetaStepMask;
+    const uint32_t step_stamp = cur_step & (NOPE_FAS ? kMetaPrioStepMask : kMetaStepMask);
     const bool force_miss     = (cur_epoch == 0u) || (mf_load_u32_acq(&ctrl->force_miss) != 0u);
     const bool inv_wht        = (inverse_wht_flag != 0);
     const bool record_misses  = (record_misses_flag != 0);
@@ -973,7 +1083,7 @@ void mflashkv_gpu_probe_gather_dequant_bf16_kernel(
                 if (cacheable && !force_miss) {
                     set_idx = hash_set(src_p, sets_mask, sets_shift);
                     const uint32_t expected_tag = pack_tag(layer_id, src_p);
-                    hit_way = mf_probe_4way_hit(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
+                    hit_way = mf_probe_4way_hit<NOPE_FAS>(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
                 }
 
                 uint4 u = make_uint4(0u, 0u, 0u, 0u);
@@ -1140,22 +1250,31 @@ void launch_mflashkv_gpu_write_through(
     uint32_t* clock_l = slab.clock_ptr(layer_id);
     uint8_t* ctrl_raw = reinterpret_cast<uint8_t*>(slab.ctrl_ptr(layer_id));
 
-    if (slab.lay.slot_bytes == 240u) {
-        mflashkv_gpu_write_through_kernel<15u><<<1, 32, 0, stream>>>(
-            kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw,
-            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-            host_past_len, d_past_len, M, max_seq_cap, d_early_stop, d_write_pos);
-    } else if (slab.lay.slot_bytes == 224u) {
-        mflashkv_gpu_write_through_kernel<14u><<<1, 32, 0, stream>>>(
-            kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw,
-            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-            host_past_len, d_past_len, M, max_seq_cap, d_early_stop, d_write_pos);
-    } else {
-        mflashkv_gpu_write_through_kernel<16u><<<1, 32, 0, stream>>>(
-            kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw,
-            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-            host_past_len, d_past_len, M, max_seq_cap, d_early_stop, d_write_pos);
-    }
+    const float* nf_u = slab.nope_fas_u;
+    const bool use_nf = (nf_u != nullptr);
+    const bool nf_eden = slab.nope_fas_eden;
+
+    auto dispatch = [&]<uint32_t SLOT_U4>() {
+        if (!use_nf) {
+            mflashkv_gpu_write_through_kernel<SLOT_U4, false, false><<<1, 32, 0, stream>>>(
+                kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw,
+                layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                host_past_len, d_past_len, M, max_seq_cap, d_early_stop, d_write_pos, nullptr);
+        } else if (nf_eden) {
+            mflashkv_gpu_write_through_kernel<SLOT_U4, true, true><<<1, 32, 0, stream>>>(
+                kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw,
+                layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                host_past_len, d_past_len, M, max_seq_cap, d_early_stop, d_write_pos, nf_u);
+        } else {
+            mflashkv_gpu_write_through_kernel<SLOT_U4, true, false><<<1, 32, 0, stream>>>(
+                kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw,
+                layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                host_past_len, d_past_len, M, max_seq_cap, d_early_stop, d_write_pos, nf_u);
+        }
+    };
+    if (slab.lay.slot_bytes == 240u) dispatch.template operator()<15u>();
+    else if (slab.lay.slot_bytes == 224u) dispatch.template operator()<14u>();
+    else dispatch.template operator()<16u>();
 }
 
 void launch_mflashkv_gpu_probe_gather(
@@ -1193,28 +1312,27 @@ void launch_mflashkv_gpu_probe_gather(
     const int max_m      = static_cast<int>(slab.lay.max_misses_per_layer);
     const int rec_flag   = record_misses ? 1 : 0;
 
-    if (slab.lay.slot_bytes == 240u) {
-        mflashkv_gpu_probe_gather_kernel<15u><<<grid, 256, 0, stream>>>(
-            kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw,
-            d_unique_pos, d_union_count, cmp_u4, d_out_id_topk,
-            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-            max_union_slots, max_seq_cap, max_m, rec_flag, fixed_count,
-            d_past_len, host_past_len_plus_m, d_early_stop);
-    } else if (slab.lay.slot_bytes == 224u) {
-        mflashkv_gpu_probe_gather_kernel<14u><<<grid, 256, 0, stream>>>(
-            kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw,
-            d_unique_pos, d_union_count, cmp_u4, d_out_id_topk,
-            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-            max_union_slots, max_seq_cap, max_m, rec_flag, fixed_count,
-            d_past_len, host_past_len_plus_m, d_early_stop);
-    } else {
-        mflashkv_gpu_probe_gather_kernel<16u><<<grid, 256, 0, stream>>>(
-            kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw,
-            d_unique_pos, d_union_count, cmp_u4, d_out_id_topk,
-            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-            max_union_slots, max_seq_cap, max_m, rec_flag, fixed_count,
-            d_past_len, host_past_len_plus_m, d_early_stop);
-    }
+    const bool use_nf = (slab.nope_fas_u != nullptr);
+    auto dispatch = [&]<uint32_t SLOT_U4>() {
+        if (!use_nf) {
+            mflashkv_gpu_probe_gather_kernel<SLOT_U4, false><<<grid, 256, 0, stream>>>(
+                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw,
+                d_unique_pos, d_union_count, cmp_u4, d_out_id_topk,
+                layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, rec_flag, fixed_count,
+                d_past_len, host_past_len_plus_m, d_early_stop);
+        } else {
+            mflashkv_gpu_probe_gather_kernel<SLOT_U4, true><<<grid, 256, 0, stream>>>(
+                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw,
+                d_unique_pos, d_union_count, cmp_u4, d_out_id_topk,
+                layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, rec_flag, fixed_count,
+                d_past_len, host_past_len_plus_m, d_early_stop);
+        }
+    };
+    if (slab.lay.slot_bytes == 240u) dispatch.template operator()<15u>();
+    else if (slab.lay.slot_bytes == 224u) dispatch.template operator()<14u>();
+    else dispatch.template operator()<16u>();
 }
 
 void launch_mflashkv_gpu_admit_misses(
@@ -1244,22 +1362,31 @@ void launch_mflashkv_gpu_admit_misses(
     uint8_t* ctrl_raw    = reinterpret_cast<uint8_t*>(slab.ctrl_ptr(layer_id));
     const int max_m      = static_cast<int>(slab.lay.max_misses_per_layer);
 
-    if (slab.lay.slot_bytes == 240u) {
-        mflashkv_gpu_admit_misses_kernel<15u><<<g, 32, 0, stream>>>(
-            cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw,
-            layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
-            max_union_slots, max_seq_cap, max_m, d_early_stop);
-    } else if (slab.lay.slot_bytes == 224u) {
-        mflashkv_gpu_admit_misses_kernel<14u><<<g, 32, 0, stream>>>(
-            cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw,
-            layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
-            max_union_slots, max_seq_cap, max_m, d_early_stop);
-    } else {
-        mflashkv_gpu_admit_misses_kernel<16u><<<g, 32, 0, stream>>>(
-            cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw,
-            layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
-            max_union_slots, max_seq_cap, max_m, d_early_stop);
-    }
+    const float* nf_u = slab.nope_fas_u;
+    const bool use_nf = (nf_u != nullptr);
+    const bool nf_eden = slab.nope_fas_eden;
+
+    auto dispatch = [&]<uint32_t SLOT_U4>() {
+        if (!use_nf) {
+            mflashkv_gpu_admit_misses_kernel<SLOT_U4, false, false><<<g, 32, 0, stream>>>(
+                cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw,
+                layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, d_early_stop, nullptr);
+        } else if (nf_eden) {
+            mflashkv_gpu_admit_misses_kernel<SLOT_U4, true, true><<<g, 32, 0, stream>>>(
+                cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw,
+                layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, d_early_stop, nf_u);
+        } else {
+            mflashkv_gpu_admit_misses_kernel<SLOT_U4, true, false><<<g, 32, 0, stream>>>(
+                cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw,
+                layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, d_early_stop, nf_u);
+        }
+    };
+    if (slab.lay.slot_bytes == 240u) dispatch.template operator()<15u>();
+    else if (slab.lay.slot_bytes == 224u) dispatch.template operator()<14u>();
+    else dispatch.template operator()<16u>();
 }
 
 void launch_mflashkv_gpu_probe_gather_dequant_bf16(
@@ -1301,35 +1428,27 @@ void launch_mflashkv_gpu_probe_gather_dequant_bf16(
     const int inv_flag   = inverse_wht_to_orig ? 1 : 0;
     const int rec_flag   = record_misses ? 1 : 0;
 
+    const bool use_nf = (slab.nope_fas_u != nullptr);
+    auto dispatch_dq = [&]<uint32_t SLOT_U4, bool EDEN>() {
+        if (!use_nf) {
+            mflashkv_gpu_probe_gather_dequant_bf16_kernel<SLOT_U4, EDEN, false><<<grid, 256, 0, stream>>>(
+                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw, d_unique_pos, d_union_count,
+                k_dst_u4, v_dst_u4, raw_u4, layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, inv_flag, rec_flag, d_early_stop);
+        } else {
+            mflashkv_gpu_probe_gather_dequant_bf16_kernel<SLOT_U4, EDEN, true><<<grid, 256, 0, stream>>>(
+                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw, d_unique_pos, d_union_count,
+                k_dst_u4, v_dst_u4, raw_u4, layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, inv_flag, rec_flag, d_early_stop);
+        }
+    };
     if (eden_unbiased) {
-        if (slab.lay.slot_bytes == 240u) {
-            mflashkv_gpu_probe_gather_dequant_bf16_kernel<15u, true><<<grid, 256, 0, stream>>>(
-                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw, d_unique_pos, d_union_count,
-                k_dst_u4, v_dst_u4, raw_u4, layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-                max_union_slots, max_seq_cap, max_m, inv_flag, rec_flag, d_early_stop);
-        } else if (slab.lay.slot_bytes == 224u) {
-            mflashkv_gpu_probe_gather_dequant_bf16_kernel<14u, true><<<grid, 256, 0, stream>>>(
-                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw, d_unique_pos, d_union_count,
-                k_dst_u4, v_dst_u4, raw_u4, layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-                max_union_slots, max_seq_cap, max_m, inv_flag, rec_flag, d_early_stop);
-        } else {
-            mflashkv_gpu_probe_gather_dequant_bf16_kernel<16u, true><<<grid, 256, 0, stream>>>(
-                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw, d_unique_pos, d_union_count,
-                k_dst_u4, v_dst_u4, raw_u4, layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-                max_union_slots, max_seq_cap, max_m, inv_flag, rec_flag, d_early_stop);
-        }
+        if (slab.lay.slot_bytes == 240u) dispatch_dq.template operator()<15u, true>();
+        else if (slab.lay.slot_bytes == 224u) dispatch_dq.template operator()<14u, true>();
+        else dispatch_dq.template operator()<16u, true>();
     } else {
-        if (slab.lay.slot_bytes == 240u) {
-            mflashkv_gpu_probe_gather_dequant_bf16_kernel<15u, false><<<grid, 256, 0, stream>>>(
-                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw, d_unique_pos, d_union_count,
-                k_dst_u4, v_dst_u4, raw_u4, layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-                max_union_slots, max_seq_cap, max_m, inv_flag, rec_flag, d_early_stop);
-        } else {
-            mflashkv_gpu_probe_gather_dequant_bf16_kernel<16u, false><<<grid, 256, 0, stream>>>(
-                kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw, d_unique_pos, d_union_count,
-                k_dst_u4, v_dst_u4, raw_u4, layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
-                max_union_slots, max_seq_cap, max_m, inv_flag, rec_flag, d_early_stop);
-        }
+        if (slab.lay.slot_bytes == 240u) dispatch_dq.template operator()<15u, false>();
+        else dispatch_dq.template operator()<16u, false>();
     }
 }
 

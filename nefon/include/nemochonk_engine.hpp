@@ -19,8 +19,11 @@
 #include "nemochonk_gdp_wy_shadow.cuh"
 #include "nemochonk_lm_head_654_runtime.hpp"
 #include "nemochonk_dp_mtp_tree.hpp"
+#include "nemochonk_dh16_tree2.hpp"
+#include "m56_fast_path.hpp"
 #include "nemochonk_ingraph_step0.hpp"
 #include "nemochonk_v4_ingraph_dice_nowait.hpp"
+#include "nemochonk_mtp_wideres_tap.hpp"
 #include "nemochonk_lazy_kv_ring.hpp"
 #include "nemochonk_page_balsa64.cuh"
 #include "prefix_disk_spill.hpp"
@@ -251,6 +254,9 @@ struct Policy {
     bool zerosync_bridge = false;   // Wave-81 opt-in NEFON_AQL_ZEROSYNC_BRIDGE (default false)
     bool shared_queue_pool = false; // Wave-81 opt-in NEFON_AQL_SHARED_QUEUE_POOL (default false)
     bool adaptive_wait = false;     // Wave-81 opt-in NEFON_AQL_ADAPTIVE_WAIT (default false)
+    bool vram_kernargs = true;      // Wave-85 NEFON_AQL_VRAM_KERNARGS (default true = local GDDR6 VRAM slab)
+    bool fast_preset = false;       // Wave-85 opt-in NEFON_AQL_FAST_PRESET (default false)
+    uint8_t fence_opt = 0;          // Wave-85 opt-in NEFON_AQL_FENCE_OPT (0..2, default 0)
     bool disabled = false;
     uint8_t kind_disabled = 0;
 
@@ -438,8 +444,10 @@ struct W49aBatchReserveInput {
     int    orig_spec_ring_slots = 4;
     int    new_ring_slots = 4;
     bool   baseline_deltalog_active = false;
+    bool   deltalog_batch_active = false;  // Wave-84 Track C: NEFON_GDP_DELTALOG_BATCH=1
     size_t gdp_slot_bytes = 0;             // (gdp_state_elems + gdp_conv_elems) * 4
     size_t baseline_deltalog_bytes = 0;    // 32 * 3 * 122,976 B when active
+    size_t deltalog_batch_bytes = 0;       // 32 * (orig_spec_ring_slots-1) * row_bytes when batch DeltaLog ON
     bool   v4_enabled = false;
     bool   wy_shadow_active = false;
     bool   wy_force_batch_only = false;
@@ -521,7 +529,8 @@ inline W49aBatchReserveBreakdown compute_w49a_batch_reserve(
     const size_t baseline_gdp = in.baseline_deltalog_active
         ? (in.gdp_slot_bytes + in.baseline_deltalog_bytes)
         : (static_cast<size_t>(eff_orig_slots) * in.gdp_slot_bytes);
-    const size_t new_gdp = static_cast<size_t>(eff_new_slots) * in.gdp_slot_bytes;
+    const size_t new_gdp = static_cast<size_t>(eff_new_slots) * in.gdp_slot_bytes +
+        (in.deltalog_batch_active ? in.deltalog_batch_bytes : 0ULL);
     out.pre_hot_ring_delta_bytes = (new_gdp > baseline_gdp) ? (new_gdp - baseline_gdp) : 0ULL;
 
     if (in.wy_shadow_active) {
@@ -543,7 +552,8 @@ inline W49aBatchReserveBreakdown compute_w49a_batch_reserve(
         const size_t base_v4 = in.baseline_deltalog_active
             ? (kW49aBatchV4M2SlotBytes + kW49aBatchV4GhostLogBytes)
             : (static_cast<size_t>(eff_orig_slots) * kW49aBatchV4M2SlotBytes);
-        const size_t new_v4 = static_cast<size_t>(eff_new_slots) * kW49aBatchV4M2SlotBytes;
+        const size_t new_v4 = static_cast<size_t>(eff_new_slots) * kW49aBatchV4M2SlotBytes +
+            (in.deltalog_batch_active ? kW49aBatchV4GhostLogBytes : 0ULL);
         out.outside_v4_m2_delta_bytes = (new_v4 > base_v4) ? (new_v4 - base_v4) : 0ULL;
         if (in.batch_mtp_max_k > 0) {
             const size_t total_drafts =
@@ -1396,6 +1406,8 @@ inline constexpr bool dig_mtp_slot_valid_with_floor(
 }
 // [W78_T3B_POLICY_END]
 } // namespace w78_t3b
+namespace gsk { struct GskSidPruneResult; }
+
 class NemoChonkEngine {
 public:
     static constexpr int MAX_SPEC_K = 16;
@@ -2091,6 +2103,25 @@ public:
                draft_k <= verify_capacity() && cur_pos_ + draft_k + 1 <= max_seq_len_;
     }
 
+    // Wave-84 Track D: Hybrid 2-Branch DH16/SAM Speculative Tree Verification on M56_FAST_PATH.
+    bool dh16_tree2_enabled() const noexcept { return dh16_tree2_enabled_; }
+    const dh16_tree2::Dh16Tree2Config& dh16_tree2_config() const noexcept { return dh16_tree2_cfg_; }
+    const dh16_tree2::Dh16Top2& last_draft_top2() const noexcept { return last_draft_top2_; }
+    bool can_verify_tree(int M) const noexcept {
+        return initialized_ && dh16_tree2_enabled_ && opt_.enable_spec_verify &&
+               !v4_loop_enabled_ && !gdp_wy_shadow_active_ &&
+               !pageable_8m_runtime_active() && !cpu_mqa_runtime_active() &&
+               (gdp_deltalog_active_ ? (gdp_ring_slot_ == 0) : (gdp_ring_slots_ >= M)) &&
+               M >= 3 && M <= dh16_tree2::kMaxTreeM &&
+               M <= verify_capacity() + 1 && cur_pos_ + M <= max_seq_len_;
+    }
+    NemoChonkVerifyResult verify_draft_tree(
+        const dh16_tree2::TwoBranchTree& tree,
+        int64_t* out_accepted_tokens = nullptr,
+        int* out_accepted_count = nullptr,
+        bool return_logits = false,
+        int top_logprobs = 0);
+
     // GPU top-k logprobs (NEFON_GPU_TOPK_LOGPROBS). When a verify call gets top_logprobs > 0 with
     // return_logits == false, rows [0..accepted] of host_verify_topk_logprobs() hold the emitted token's
     // logprob plus the top-k list, taken from the raw logits (before penalties / logit bias, T = 1).
@@ -2126,6 +2157,7 @@ public:
     void set_nowait_bias_tokens(const std::vector<int32_t>& token_ids);
     void set_step_nowait_bias_from_sample_params(const NemoChonkSampleParams& sp) noexcept;
     void clear_step_nowait_bias() noexcept;
+    void set_next_round_dice_seed(uint64_t next_seed, bool valid) noexcept;
 
     const float* host_logits() const;
     // W12-2: Per-row host verify logits [0..last_logits_rows_-1] for exact OpenAI logprobs + full MTP speed.
@@ -2163,6 +2195,7 @@ public:
     int moe_super_batch() const noexcept { return moe_super_batch_; }
     bool ingraph_mtp_kv_enabled() const noexcept { return ingraph_mtp_kv_; }
     bool mtp_ingraph_step0_enabled() const noexcept { return mtp_ingraph_step0_enabled_; }
+    bool mtp_ingraph_step0_dice_enabled() const noexcept { return mtp_ingraph_step0_dice_enabled_; }
     bool last_verify_ingraph_step0() const noexcept { return last_verify_ingraph_step0_; }
     bool last_verify_ingraph_sampled_commit_ring() const noexcept { return last_verify_ingraph_sampled_commit_ring_; }
     bool last_verify_ingraph_sampled_commit_deltalog() const noexcept { return last_verify_ingraph_sampled_commit_deltalog_; }
@@ -2406,6 +2439,7 @@ private:
         bool dice_16k = false;
         bool dice_dh16_fix = false;
         int dice_pos_off = -1;
+        int tap_depth = -1;
         bool mask_reserved = false;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
@@ -2425,6 +2459,7 @@ private:
         bool dice_16k = false;
         bool dice_dh16_fix = false;
         int dice_base_d = -1;
+        int tap_base_d = -1;
         bool mask_reserved = false;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
@@ -2488,6 +2523,7 @@ private:
         bool ingraph_step0_use_sl = false;
         bool ingraph_step0_dice_16k = false;
         bool ingraph_step0_dice_dh16_fix = false;
+        bool ingraph_step0_dice_next_seed = false;
         bool ingraph_step0_mask_reserved = false;
         bool ingraph_step0_nowait_dh16 = false;
         int32_t ingraph_step0_banned_tok = -1;
@@ -2754,6 +2790,8 @@ private:
     void sync_gdp_ring_slot_to_device();
     void commit_gdp_wy_shadow_verify(int old_slot, int M, int accept_count);
     void commit_gdp_deltalog_verify(int M, int n_acc);
+    void commit_gdp_deltalog_tree_verify(const dh16_tree2::GdpTreePath& tree_path);
+    void release_dh16_tree2() noexcept;
     void dispatch_lm_head_m654(const float* x_f32, float* d_logits_out, int M) const;
     bool can_use_m654_fused_argmax(int M) const noexcept;
     void dispatch_lm_head_m654_argmax(
@@ -3618,6 +3656,14 @@ private:
     bool lora_int8_device_enabled_ = false;
     RuntimeLoRAManager rt_lora_;
     bool dp_mtp_tree_enabled_ = false;
+    bool dh16_tree2_enabled_ = false;
+    dh16_tree2::Dh16Tree2Config dh16_tree2_cfg_{};
+    dh16_tree2::TreeVerifyMeta active_tree_meta_{};
+    dh16_tree2::Dh16Top2 last_draft_top2_{};
+    int32_t* d_dh16_top2_tok2_ = nullptr;
+    float*   d_dh16_top2_prob2_ = nullptr;
+    int32_t* h_dh16_top2_tok2_ = nullptr;
+    float*   h_dh16_top2_prob2_ = nullptr;
     dp_tree::DpMtpTreePolicy dp_mtp_tree_policy_{};
     // R12-2 / W14-4 Pre-Flight 4M/8M Unpinned DDR5 Router (NEFON_LONGCTX_PAGEABLE_8M=1)
     bool longctx_pageable_8m_active_ = false;
@@ -3791,6 +3837,10 @@ private:
     bool mflashkv_gpu_requested_ = false;       // NEFON_MFLASHKV_GPU (default 0 opt-in)
     bool mflashkv_gpu_enabled_ = false;
     bool mflashkv_gpu_dirty_from_prefill_ = false;
+    bool mflashkv_nope_fas_gpu_requested_ = false; // NEFON_MFLASHKV_NOPE_FAS_GPU (default 0 opt-in)
+    bool mflashkv_nope_fas_gpu_active_ = false;
+    float* d_mflashkv_nope_fas_u_ = nullptr;       // [num_dsa_layers, 256] FP32 (8 KiB outside arena)
+    size_t mflashkv_nope_fas_u_bytes_ = 0;
     hf::nemochonk::mflashkv_gpu::MFlashKvGpuSlab mflashkv_gpu_slab_{};
 
     int8_t* sid64_centroids_layer(int idx_o) const noexcept {
@@ -3913,6 +3963,80 @@ private:
         size_t score_buf_bytes,
         bool skip_dsa_prefill_sync);
 
+    // Wave-85 Track 6: opt-in NEFON_DSA_PREFILL_BOX64 & NEFON_PREFILL_GPU_PINNED_KV_GATHER (default 0).
+    int                   dsa_prefill_box64_ = 0;
+    bool                  prefill_gpu_pinned_kv_gather_ = false;
+    bool                  prefill_gpu_pinned_kv_gather_logged_ = false;
+    bool                  prefill_gpu_pinned_kv_gather_fallback_logged_ = false;
+    int                   w85_box64_num_layers_ = 0;
+    int                   w85_box64_max_blocks_ = 0;
+    int                   w85_box64_max_slabs_ = 0;
+    int                   w85_box64_tile_cap_ = 0;
+    int                   w85_box64_tau_cap_m_ = 0;
+    uint8_t*              d_w85_box64_minmax_ = nullptr;
+    void*                 d_w85_box64_meta8_ = nullptr;
+    uint32_t*             d_w85_box64_slab_orig_base_ = nullptr;
+    uint8_t*              d_w85_box64_slab_mask_ = nullptr;
+    float*                d_w85_box64_tau_ = nullptr;
+    int32_t*              d_w85_box64_tile_active_blocks_ = nullptr;
+    int32_t*              d_w85_box64_tile_active_count_ = nullptr;
+    int32_t*              d_w85_box64_overflow_flag_ = nullptr;
+    std::vector<int32_t>  w85_box64_built_blocks_;
+    std::vector<uint8_t>  h_w85_box64_slab_mask_;
+    std::vector<uint32_t> h_w85_box64_slab_orig_base_;
+    std::vector<int32_t>  h_w85_box64_tile_active_count_;
+    std::vector<int32_t>  w85_box64_bypass_until_pos_;
+    std::vector<int32_t>  w85_box64_probe_done_pos_;
+    bool                  w85_box64_mode_a_logged_ = false;
+    bool                  w85_box64_mode_a_bypass_logged_ = false;
+    bool                  w85_box64_mode_b_logged_ = false;
+    bool                  w85_box64_ring_logged_ = false;
+
+    void init_w85_prefill_box64_buffers();
+    void release_w85_prefill_box64_buffers() noexcept;
+    void reset_w85_prefill_box64_state() noexcept;
+    bool ensure_w85_box64_built(
+        const uint8_t* idx_k_cache,
+        const uint8_t* dz_hot_ptr,
+        int dz_hot_prefix_end,
+        int idx_o,
+        int past_len,
+        int total_pos,
+        int& out_built_blocks);
+    bool build_w85_prefill_box64_mode_a(
+        const uint8_t* idx_k_cache,
+        const uint8_t* dz_hot_ptr,
+        int dz_hot_prefix_end,
+        int idx_o,
+        int past_len,
+        int M,
+        int total_pos,
+        size_t score_buf_bytes,
+        DsaSidPruneView& out_view);
+    bool run_w85_prefill_box64_mode_b(
+        const uint8_t* idx_k_cache,
+        const uint8_t* h_idx_l,
+        const uint8_t* dz_hot_ptr,
+        int dz_hot_prefix_end,
+        int idx_o,
+        int past_len,
+        int M,
+        int total_pos,
+        float* score_buf,
+        size_t score_buf_bytes,
+        bool skip_dsa_prefill_sync);
+    bool build_w85_prefill_box64_slab_mask(
+        const uint8_t* idx_k_cache,
+        const uint8_t* dz_hot_ptr,
+        int dz_hot_prefix_end,
+        int idx_o,
+        int past_len,
+        int M,
+        int total_pos,
+        int eval_format,
+        uint32_t vslab_rows,
+        hf::nemochonk::gsk::GskSidPruneResult& out_res);
+
     bool kv_native_pool_active() const noexcept {
         return d_dsa_kv_pageable_ != nullptr && pageable_8m_runtime_active() &&
                dsa_kv_is_host_ && !batch_slab_mode_;
@@ -3979,6 +4103,7 @@ private:
     bool gdp_wy_shadow_active_ = false;
     bool gdp_wy_shadow_batch_only_ = false;
     bool gdp_deltalog_enabled_ = false;
+    bool gdp_deltalog_batch_enabled_ = false;
     bool gdp_deltalog_active_ = false;
     int gdp_deltalog_max_m_ = 0;
     int gdp_deltalog_max_drafts_ = 0;
@@ -4404,9 +4529,14 @@ private:
     bool last_verify_ingraph_sampled_commit_deltalog_ = false; // Wave-83 Track 2: DeltaLog in-graph commit
     // Wave-82 P07a: opt-in In-Graph Step-0 MTP Completion (`NEFON_MTP_INGRAPH_STEP0=0`, 0 B extra VRAM)
     bool mtp_ingraph_step0_enabled_ = false;
+    bool mtp_ingraph_step0_dice_enabled_ = false;
     bool last_verify_ingraph_step0_ = false;
     bool last_verify_ingraph_step0_from_bridge_ = false;
     float last_verify_ingraph_step0_nowait_strength_ = 0.0f;
+    bool last_verify_ingraph_step0_dice_next_seed_ = false;
+    uint64_t last_verify_ingraph_step0_next_seed_ = 0ULL;
+    uint64_t next_round_dice_seed_ = 0ULL;
+    bool next_round_dice_seed_valid_ = false;
     bool ingraph_step0_valid_ = false;
     int32_t ingraph_step0_kv_pos_ = -1;
     int64_t ingraph_step0_tok_in_ = -1;
@@ -4430,6 +4560,8 @@ private:
         last_verify_ingraph_step0_ = false;
         last_verify_ingraph_step0_from_bridge_ = false;
         last_verify_ingraph_step0_nowait_strength_ = 0.0f;
+        last_verify_ingraph_step0_dice_next_seed_ = false;
+        last_verify_ingraph_step0_next_seed_ = 0ULL;
         ingraph_step0_valid_ = false;
     }
     void emit_ingraph_step0_mtp_tail(
@@ -4926,6 +5058,14 @@ private:
     size_t v4_macro_gdp_dl_m0_bytes_ = 0;
     float* d_v4_macro_x_entry_ = nullptr;
     float* d_v4_macro_s_cur_ = nullptr;
+    float* d_v4_macro_s_ar_ = nullptr;
+    float* d_v4_macro_s_marlin_ = nullptr;
+    float* d_v4_macro_marlin_topk_v_ = nullptr;
+    int32_t* d_v4_macro_marlin_topk_i_ = nullptr;
+    size_t v4_macro_marlin_topk_bytes_ = 0;
+    bool v4_macro_p0b_enabled_ = false;
+    bool v4_macro_p0b_full_enabled_ = false;
+    v4_nested::V4MacroP0bDevice v4_macro_p0b_{};
     void* d_v4_macro_tmp_ = nullptr;
     size_t v4_macro_x_bytes_ = 0;
     size_t v4_macro_tmp_bytes_ = 0;
@@ -5000,6 +5140,7 @@ private:
     float v4_micro_skip_tau_ = 0.0f;
     bool v4_bank_bf16_ = false;
     bool v4_w80_fused_ = false;              // Wave-80 V4 Sub-11ms fused M-shared + Q1 LC-DMoE (NEFON_V4_W80_FUSED=1)
+    bool v4_w84_fused_m4_ = false;           // Wave-84 Track A fused single-launch BF16 M=4..6 (NEFON_V4_W84_FUSED_M4=1)
     float* d_v4_routed_out_ = nullptr;       // [8, 3072] FP32 (96 KiB, RegionTable + QueueAffinity::RoutedMoE)
     size_t v4_routed_out_bytes_ = 0;
     v4_nested::V4MicroBankDevice v4_bank_micro_{};
@@ -5064,6 +5205,35 @@ private:
     void update_v4_prev_step_entropy_from_topk(const TopKLogprobRowOut& row) noexcept;
     void sync_v4_speed_mask_row0(int src_row) noexcept;
     void release_v4_speed_bridges() noexcept;
+
+    // Wave-85 T3: EAGLE-3 WideRes-Tap MTP-v5 residual adapter (NEFON_MTP_WIDERES_TAP_ENABLE=1 + PATH)
+    // Zero B VRAM, 0 files opened, 0 extra launches when OFF.
+    void init_mtp_wideres_tap_if_enabled();
+    void release_mtp_wideres_tap() noexcept;
+    bool mtp_wideres_tap_needs_mid_hiddens() const noexcept {
+        return mtp_wideres_tap_active_ && mtp_wideres_tap_cfg_.needs_mid_hiddens();
+    }
+    bool mtp_wideres_tap_needs_depth_key() const noexcept {
+        return mtp_wideres_tap_active_ && mtp_wideres_tap_cfg_.needs_depth_graph_key();
+    }
+    void capture_mtp_wideres_tap_mid_hidden(int b, int M, bool last_row_only) noexcept;
+    void prepare_mtp_wideres_tap_from_row(int wr_row, int mid_row, const float* h39_src) noexcept;
+    void prepare_mtp_wideres_tap_from_greedy(int M, const int32_t* d_argmax, const int32_t* d_toks) noexcept;
+    void prepare_mtp_wideres_tap_from_dacc(int M, const int32_t* d_wy_accept_count) noexcept;
+    void prepare_mtp_wideres_tap_from_sampled(int M, const GpuSampleRowOut* d_sample_out) noexcept;
+    void apply_mtp_wideres_tap_residual(const float*& h_prev, int depth, const int32_t* d_early_stop) noexcept;
+    bool mtp_wideres_tap_active_ = false;
+    mtp_wideres_tap::TapConfig mtp_wideres_tap_cfg_{};
+    mtp_wideres_tap::TapVramBudget mtp_wideres_tap_budget_{};
+    int eagle3_tap_row_cap_ = 0;
+    uint16_t* d_eagle3_w_down_ = nullptr;   // BF16 [rank, in_streams * dim]
+    uint16_t* d_eagle3_w_up_ = nullptr;     // BF16 [dim, rank]
+    float* d_tap_verify_h12_ = nullptr;     // FP32 [row_cap, dim] (multitap / hybrid only)
+    float* d_tap_verify_h27_ = nullptr;     // FP32 [row_cap, dim] (multitap / hybrid only)
+    float* d_eagle3_last_tap_ = nullptr;    // FP32 [in_streams, dim] (RMS-normed)
+    float* d_eagle3_z_ = nullptr;           // FP32 [rank]
+    float* d_eagle3_delta_ = nullptr;       // FP32 [dim]
+    float* d_eagle3_out_ = nullptr;         // FP32 [dim]
     int longctx_8m_l3_mode_ = 0; // 0=off, 1=vcache, 2=hashneedle, 3=hybrid
     std::unique_ptr<longctx_8m_hub::LongCtx8MHub> longctx_8m_hub_;
     std::vector<int32_t> longctx_8m_tok_i32_;
