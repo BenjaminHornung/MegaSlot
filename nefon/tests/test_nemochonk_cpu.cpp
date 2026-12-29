@@ -1410,7 +1410,7 @@ void test_dsa_k4v2_cpu() {
 
     auto run_case = [](int past_len, int M, int n_heads, int D, int topk, bool sparse, const char* label) {
         const int max_seq = past_len + M;
-        const size_t kv_bytes = static_cast<size_t>(max_seq) * dsa_kv_row_bytes_k4v2(D);
+        const size_t kv_bytes = static_cast<size_t>(max_seq) * dsa_kv_row_stride_k4v2(D); // rows are stored 256 B apart (W39-2)
         std::vector<uint8_t> kv_cache(kv_bytes, 0);
 
         std::vector<float> k_in(static_cast<size_t>(max_seq) * D);
