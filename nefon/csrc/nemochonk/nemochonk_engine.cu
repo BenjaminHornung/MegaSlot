@@ -38876,7 +38876,7 @@ int NemoChonkEngine::draft_mtp(
             H, cfg_.norm_eps, stream_, d_early_stop);
 
         launch_linear(mtp_.mtp_linear, d_mtp_cat_, d_mtp_res_, 1, false,
-                      d_scratch_bf16_, cublas_, stream_, -1, d_early_stop);
+                      d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_, d_early_stop);
 
         // Dense dpos mode reads no indexer query (see run_mixer); only the indexer key must be stored.
         const bool scorer_sparse = dig_mtp_active() ? (mtp_idx_cap_ > topk && sparse_mode) : sparse_mode;
@@ -39035,16 +39035,16 @@ int NemoChonkEngine::draft_mtp(
             launch_layernorm_f32(d_mtp_normed_, mtp_.idx_q_in_norm_w, mtp_.idx_q_in_norm_b,
                                  d_idx_q_in_, 1, H, cfg_.mtp_dsa_norm_eps, stream_, d_early_stop);
             launch_linear(mtp_.idx_wq_b, d_idx_q_in_, d_idx_q_, 1, false,
-                          d_scratch_bf16_, cublas_, stream_, -1, d_early_stop);
+                          d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_, d_early_stop);
         }
         if (!mtp_idx_wk_fused) {
             launch_linear(mtp_.idx_wk, d_mtp_normed_, d_idx_k_, 1, false,
-                          d_scratch_bf16_, cublas_, stream_, -1, d_early_stop);
+                          d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_, d_early_stop);
         }
         if (need_idx_query) {
             if (!(fused & kIdxW)) {
                 launch_linear(mtp_.idx_weights_proj, d_mtp_normed_, d_idx_w_, 1, false,
-                              d_scratch_bf16_, cublas_, stream_, -1, d_early_stop);
+                              d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_, d_early_stop);
             }
             launch_dsa_idx_q_prepare(d_idx_q_, d_idx_w_, d_idx_q_, d_idx_w_scaled_,
                                      1, idx_h, idx_d, stream_, idx_int4_, d_early_stop);
@@ -39170,7 +39170,7 @@ int NemoChonkEngine::draft_mtp(
             }
         }
         launch_linear(mtp_.wo, d_dsa_attn_out_, d_sublayer_y_, 1, false,
-                      d_scratch_bf16_, cublas_, stream_, -1, d_early_stop);
+                      d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_, d_early_stop);
         // Fusion 3: d_mtp_res_ += d_sublayer_y_ + rmsnorm(ffn_norm) -> d_mtp_normed_ in 1 launch.
         launch_add_rmsnorm_f32(
             d_mtp_res_, d_sublayer_y_, mtp_.ffn_norm, d_mtp_normed_,
@@ -39228,15 +39228,15 @@ int NemoChonkEngine::draft_mtp(
             } else if (decode_fp8_multi_ &&
                        launch_fp8_ffn_clamped_relu2_m1(
                            mtp_.shexp_w1, mtp_.shexp_w2, d_mtp_normed_, d_shexp_inter_, d_shexp_out_,
-                           cfg_.squared_relu_tanh_clamp_scale, stream_, -1, d_early_stop)) {
+                           cfg_.squared_relu_tanh_clamp_scale, stream_, mtp_dense_nt_override_, d_early_stop)) {
                 // BF16/FP8: w1 applies the activation, so this is 2 launches instead of 3.
             } else {
                 launch_linear(mtp_.shexp_w1, d_mtp_normed_, d_shexp_inter_, 1, false,
-                              d_scratch_bf16_, cublas_, stream_, -1, d_early_stop);
+                              d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_, d_early_stop);
                 launch_clamped_relu2_inplace(d_shexp_inter_, size_t(sh_ff),
                                              cfg_.squared_relu_tanh_clamp_scale, stream_, d_early_stop);
                 launch_linear(mtp_.shexp_w2, d_shexp_inter_, d_shexp_out_, 1, false,
-                              d_scratch_bf16_, cublas_, stream_, -1, d_early_stop);
+                              d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_, d_early_stop);
             }
 
             if (mtp_has_moe_pool) {
@@ -39251,7 +39251,7 @@ int NemoChonkEngine::draft_mtp(
                 launch_rmsnorm_f32(d_moe_out_, mtp_.routed_norm, d_moe_out_, 1,
                                    cfg_.moe_latent_dim, cfg_.norm_eps, stream_, d_early_stop);
                 launch_linear(mtp_.routed_up, d_moe_out_, d_routed_out_, 1, false,
-                              d_scratch_bf16_, cublas_, stream_, -1, d_early_stop);
+                              d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_, d_early_stop);
                 // Fusion 4: d_mtp_res_ += d_shexp_out_ + d_routed_out_ + rmsnorm(mtp_.norm) -> d_mtp_hidden_.
                 launch_add2_rmsnorm_f32(
                     d_mtp_res_, d_shexp_out_, d_routed_out_, mtp_.norm, d_mtp_hidden_,
