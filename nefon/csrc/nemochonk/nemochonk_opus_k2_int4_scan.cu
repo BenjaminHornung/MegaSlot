@@ -2602,6 +2602,21 @@ void opus_k2_qfold_stage2_gather_rescore_kernel(
 //       deterministic (score DESC, idx ASC) top-K preselection with ZERO
 //       atomics on the tie path.
 // ============================================================================
+// Wave-82 WP#18 M18-6: opt-in descending LPT query-block dispatch for causal Opus-K2 kernels.
+// Default 0 = ascending legacy. When 1 and CAUSAL, dispatches longest causal blocks first so short
+// blocks fill the final wave (~91.4% -> ~99.2% WGP utilization, 100% bit-exact).
+bool opus_k2_lpt_desc_env_cached() noexcept {
+    static const bool enabled =
+        opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_LPT_DESC"), false);
+    return enabled;
+}
+
+__host__ __device__ __forceinline__ uint32_t opus_k2_map_lpt_idx(
+    uint32_t idx, uint32_t count, bool lpt_desc) noexcept
+{
+    return (lpt_desc && count > 1u && idx < count) ? (count - 1u - idx) : idx;
+}
+
 template <int Q_BITS>
 constexpr int k2_lds_bytes() {
     return kQBlockLds<Q_BITS>;
@@ -2630,7 +2645,8 @@ void opus_k2_int4_wmma_scan_kernel(
     uint32_t        cand_cap,
     uint32_t        topk_u,
     float*          __restrict__ dense_scores,
-    size_t          score_stride)
+    size_t          score_stride,
+    bool            lpt_desc = false)
 {
     __shared__ __align__(16) uint8_t s_q[k2_lds_bytes<Q_BITS>()];
     // Per-lane candidate staging (4 KiB): drops Q8 LDS to 14,592 B (8 CTAs/WGP) and Q12 to 18,688 B (6 CTAs/WGP).
@@ -2645,7 +2661,8 @@ void opus_k2_int4_wmma_scan_kernel(
     const int      row  = lane & 15;
     const int      hi16 = lane >> 4;
 
-    const uint32_t qb    = gid / wgs_per_qb;
+    const uint32_t n_qblocks = static_cast<uint32_t>(gridDim.x) / wgs_per_qb;
+    const uint32_t qb    = CAUSAL ? opus_k2_map_lpt_idx(gid / wgs_per_qb, n_qblocks, lpt_desc) : (gid / wgs_per_qb);
     const uint32_t wg_sl = gid % wgs_per_qb;
     const uint32_t sl    = wg_sl * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave);
 
@@ -2852,7 +2869,8 @@ void opus_k2_twostage_q8_scan_kernel(
     uint32_t*       __restrict__ cand_cnt,
     uint32_t*       __restrict__ overflow_flag,
     uint32_t        cand_cap,
-    uint32_t        topk_u)
+    uint32_t        topk_u,
+    bool            lpt_desc = false)
 {
     __shared__ __align__(16) uint8_t s_q[kTwoStageQ8Lds];
     constexpr uint32_t kStage = 4u;
@@ -2872,7 +2890,8 @@ void opus_k2_twostage_q8_scan_kernel(
     const int      row  = lane & 15;
     const int      hi16 = lane >> 4;
 
-    const uint32_t qb    = gid / wgs_per_qb;
+    const uint32_t n_qblocks = static_cast<uint32_t>(gridDim.x) / wgs_per_qb;
+    const uint32_t qb    = CAUSAL ? opus_k2_map_lpt_idx(gid / wgs_per_qb, n_qblocks, lpt_desc) : (gid / wgs_per_qb);
     const uint32_t wg_sl = gid % wgs_per_qb;
     const uint32_t sl    = wg_sl * static_cast<uint32_t>(kWavesPerWg) + static_cast<uint32_t>(wave);
 
@@ -4016,11 +4035,14 @@ void opus_k2_overflow_qblock_fallback_wmma_kernel(
     uint32_t          n_keys,
     int               topk,
     int32_t*          __restrict__ d_topk_idx,
-    int32_t*          __restrict__ d_topk_counts)
+    int32_t*          __restrict__ d_topk_counts,
+    bool              lpt_desc = false)
 {
     if (d_overflow == nullptr || *d_overflow == 0u) return;
 
-    const uint32_t qb   = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t qb   = CAUSAL
+        ? opus_k2_map_lpt_idx(static_cast<uint32_t>(blockIdx.x), static_cast<uint32_t>(gridDim.x), lpt_desc)
+        : static_cast<uint32_t>(blockIdx.x);
     const int      tid  = static_cast<int>(threadIdx.x);
     const int      wave = tid >> 5;
     const int      lane = tid & 31;
@@ -5042,11 +5064,14 @@ void opus_k2_overflow_qblock_fallback_wmma_compact_kernel(
     int32_t*          __restrict__ d_topk_idx,
     int32_t*          __restrict__ d_topk_counts,
     const uint32_t*   __restrict__ slab_orig_base,
-    uint32_t          num_compact_slabs)
+    uint32_t          num_compact_slabs,
+    bool              lpt_desc = false)
 {
     if (d_overflow == nullptr || *d_overflow == 0u) return;
 
-    const uint32_t qb   = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t qb   = CAUSAL
+        ? opus_k2_map_lpt_idx(static_cast<uint32_t>(blockIdx.x), static_cast<uint32_t>(gridDim.x), lpt_desc)
+        : static_cast<uint32_t>(blockIdx.x);
     const int      tid  = static_cast<int>(threadIdx.x);
     const int      wave = tid >> 5;
     const int      lane = tid & 31;
@@ -5606,7 +5631,8 @@ int launch_overflow_fallback_impl(
                 stream,
                 d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_idx_k_i4, d_vis_limit,
                 d_cands, d_cand_cnt, d_overflow, cand_cap, M, past_len, key_base, n_keys,
-                topk, d_topk_idx, d_topk_counts, d_slab_orig_base, num_compact_slabs);
+                topk, d_topk_idx, d_topk_counts, d_slab_orig_base, num_compact_slabs,
+                CAUSAL && opus_k2_lpt_desc_env_cached());
             return static_cast<int>(hipGetLastError());
         }
     }
@@ -5618,7 +5644,8 @@ int launch_overflow_fallback_impl(
         stream,
         d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_idx_k_i4, d_vis_limit,
         d_cands, d_cand_cnt, d_overflow, cand_cap, M, past_len, key_base, n_keys,
-        topk, d_topk_idx, d_topk_counts);
+        topk, d_topk_idx, d_topk_counts,
+        CAUSAL && opus_k2_lpt_desc_env_cached());
     return static_cast<int>(hipGetLastError());
 }
 
@@ -5670,7 +5697,8 @@ int launch_scan_impl(
         d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau, d_vis, d_idx_k_i4,
         M, past_len, key_base, n_keys, tiles_per_wave, wgs_per_qb, tau_margin,
         d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-        d_dense_scores, score_stride);
+        d_dense_scores, score_stride,
+        CAUSAL && opus_k2_lpt_desc_env_cached());
     return static_cast<int>(hipGetLastError());
 }
 
@@ -5710,6 +5738,7 @@ int launch_twostage_q12_impl(
     const uint32_t total_waves_per_qb = wgs_per_qb * static_cast<uint32_t>(kWavesPerWg);
     const uint32_t tiles_per_wave = (n_tiles + total_waves_per_qb - 1u) / total_waves_per_qb;
 
+    const bool lpt_desc = CAUSAL && opus_k2_lpt_desc_env_cached();
     if (opus_k2_rsc_pack_env_cached()) {
         hipLaunchKernelGGL(
             (opus_k2_twostage_q8_scan_kernel<CAUSAL, true>),
@@ -5719,7 +5748,7 @@ int launch_twostage_q12_impl(
             stream,
             d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
             M, past_len, key_base, n_keys, tiles_per_wave, wgs_per_qb, tau_margin,
-            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u);
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u, lpt_desc);
     } else {
         hipLaunchKernelGGL(
             (opus_k2_twostage_q8_scan_kernel<CAUSAL, false>),
@@ -5729,7 +5758,7 @@ int launch_twostage_q12_impl(
             stream,
             d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
             M, past_len, key_base, n_keys, tiles_per_wave, wgs_per_qb, tau_margin,
-            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u);
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u, lpt_desc);
     }
     return static_cast<int>(hipGetLastError());
 }
@@ -6132,7 +6161,8 @@ void opus_k2_v2_mq64_stage1_kernel(
     const int32_t*  __restrict__ active_count,  // optional device-side exact count (<= n_active_blocks)
     uint32_t        sid_block_size,             // keys per SID block (power of two, >= 64)
     uint32_t        spb_shift,                  // log2(sid_block_size >> 6)
-    uint32_t        spb_mask)                   // (sid_block_size >> 6) - 1
+    uint32_t        spb_mask,                   // (sid_block_size >> 6) - 1
+    bool            lpt_desc = false)
 {
     __shared__ __align__(16) uint8_t            s_q[kV2QBlocksPerGroup][kV2QBlockLdsBytes];
     __shared__ __align__(16) K2V2SharedKeyStrip s_kbuf[2];
@@ -6149,7 +6179,8 @@ void opus_k2_v2_mq64_stage1_kernel(
     const int      row  = lane & 15;
     const int      hi16 = lane >> 4;
 
-    const uint32_t grp     = gid / wgs_per_grp;
+    const uint32_t n_groups = static_cast<uint32_t>(gridDim.x) / wgs_per_grp;
+    const uint32_t grp     = CAUSAL ? opus_k2_map_lpt_idx(gid / wgs_per_grp, n_groups, lpt_desc) : (gid / wgs_per_grp);
     const uint32_t wg_sl   = gid % wgs_per_grp;
     const uint32_t qb_base = grp * static_cast<uint32_t>(kV2QBlocksPerGroup);
     const uint32_t qb      = qb_base + static_cast<uint32_t>(qb_l);
@@ -6388,7 +6419,8 @@ void opus_k2_v2_stage2_q12_rescore_kernel(
     OpusK2Cand*     __restrict__ out_cands,
     uint32_t*       __restrict__ cand_cnt,
     uint32_t        cand_cap,
-    uint32_t        topk_u)
+    uint32_t        topk_u,
+    bool            lpt_desc = false)
 {
     __shared__ __align__(16) uint4   s_p0[kWavesPerWg][kIdxHeads * kIdxKTiles];     // 4 * 512 = 2,048 B
     __shared__ __align__(8)  uint2   s_p1[kWavesPerWg][kIdxHeads * kIdxKTiles];     // 4 * 256 = 1,024 B
@@ -6399,7 +6431,8 @@ void opus_k2_v2_stage2_q12_rescore_kernel(
     const int      tid      = static_cast<int>(threadIdx.x);
     const int      wave     = tid >> 5;
     const int      lane     = tid & 31;
-    const uint32_t q_global = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(kWavesPerWg) +
+    const uint32_t bid      = opus_k2_map_lpt_idx(static_cast<uint32_t>(blockIdx.x), static_cast<uint32_t>(gridDim.x), lpt_desc);
+    const uint32_t q_global = bid * static_cast<uint32_t>(kWavesPerWg) +
                               static_cast<uint32_t>(wave);
     if (q_global >= static_cast<uint32_t>(M)) return;
 
@@ -6766,7 +6799,8 @@ void opus_k2_v2_inline_mq32_q12_kernel(
     uint32_t        spb_shift,
     uint32_t        spb_mask,
     const uint32_t* __restrict__ slab_orig_base,
-    uint32_t        num_compact_slabs)
+    uint32_t        num_compact_slabs,
+    bool            lpt_desc = false)
 {
     __shared__ __align__(16) uint8_t             s_q[kV2iQBlocksPerGroup][kV2iQBlockLdsBytes];
     __shared__ __align__(16) K2V2iSharedKeyStrip s_kbuf[2];
@@ -6783,7 +6817,8 @@ void opus_k2_v2_inline_mq32_q12_kernel(
     const int      row  = lane & 15;
     const int      hi16 = lane >> 4;
 
-    const uint32_t grp     = gid / wgs_per_grp;
+    const uint32_t n_groups = static_cast<uint32_t>(gridDim.x) / wgs_per_grp;
+    const uint32_t grp     = CAUSAL ? opus_k2_map_lpt_idx(gid / wgs_per_grp, n_groups, lpt_desc) : (gid / wgs_per_grp);
     const uint32_t wg_sl   = gid % wgs_per_grp;
     const uint32_t qb_base = grp * static_cast<uint32_t>(kV2iQBlocksPerGroup);
     const uint32_t qb      = qb_base + static_cast<uint32_t>(qb_l);
@@ -7057,6 +7092,7 @@ int launch_opus_k2_v2_inline_impl(
     if (wgs_per_grp == 0u) wgs_per_grp = 1u;
     const uint32_t steps_per_wg = (n_steps + wgs_per_grp - 1u) / wgs_per_grp;
 
+    const bool lpt_desc = CAUSAL && opus_k2_lpt_desc_env_cached();
     if (sparse) {
         hipLaunchKernelGGL(
             (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, true>),
@@ -7069,7 +7105,7 @@ int launch_opus_k2_v2_inline_impl(
             d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
             d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
             static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask,
-            nullptr, 0u);
+            nullptr, 0u, lpt_desc);
     } else {
         hipLaunchKernelGGL(
             (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, false>),
@@ -7081,7 +7117,7 @@ int launch_opus_k2_v2_inline_impl(
             M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
             d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
             nullptr, 0u, nullptr, 0u, 0u, 0u,
-            d_slab_orig_base, num_compact_slabs);
+            d_slab_orig_base, num_compact_slabs, lpt_desc);
     }
     // No Stage 2: cand_cnt / out_cands are already exact and compacted.
     return static_cast<int>(hipGetLastError());
@@ -7158,6 +7194,7 @@ int launch_opus_k2_v2_impl(
     if (wgs_per_grp == 0u) wgs_per_grp = 1u;
     const uint32_t steps_per_wg = (n_steps + wgs_per_grp - 1u) / wgs_per_grp;
 
+    const bool lpt_desc = CAUSAL && opus_k2_lpt_desc_env_cached();
     if (sparse) {
         hipLaunchKernelGGL(
             (opus_k2_v2_mq64_stage1_kernel<CAUSAL, true>),
@@ -7169,7 +7206,7 @@ int launch_opus_k2_v2_impl(
             M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
             d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
             d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
-            static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask);
+            static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask, lpt_desc);
     } else {
         hipLaunchKernelGGL(
             (opus_k2_v2_mq64_stage1_kernel<CAUSAL, false>),
@@ -7180,7 +7217,7 @@ int launch_opus_k2_v2_impl(
             d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
             M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
             d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-            nullptr, 0u, nullptr, 0u, 0u, 0u);
+            nullptr, 0u, nullptr, 0u, 0u, 0u, lpt_desc);
     }
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) return static_cast<int>(e);
@@ -7194,7 +7231,7 @@ int launch_opus_k2_v2_impl(
         0,
         stream,
         d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_idx_k_i4,
-        M, key_base, tau_margin, d_out_cands, d_cand_cnt, cand_cap, topk_u);
+        M, key_base, tau_margin, d_out_cands, d_cand_cnt, cand_cap, topk_u, lpt_desc);
     return static_cast<int>(hipGetLastError());
 }
 

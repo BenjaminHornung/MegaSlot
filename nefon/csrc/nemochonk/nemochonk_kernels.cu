@@ -30504,7 +30504,8 @@ void dice_draft_argmax_gumbel_kernel(
     int pos_offset,
     bool mask_reserved_992_995,
     int32_t banned_tok,
-    int32_t banned_tok2)
+    int32_t banned_tok2,
+    bool broadcast_pos_offset = false)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -30512,7 +30513,7 @@ void dice_draft_argmax_gumbel_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const uint64_t row_seed = row_seeds[static_cast<size_t>(m) * static_cast<size_t>(row_seed_stride)];
-    const int m_hash = m + pos_offset;
+    const int m_hash = broadcast_pos_offset ? pos_offset : (m + pos_offset);
     const bool greedy = (temperature <= 1e-6f);
     const float inv_t = greedy ? 1.0f : (1.0f / temperature);
     const float* row = draft_logits + static_cast<size_t>(m) * static_cast<size_t>(V_draft);
@@ -31039,7 +31040,8 @@ void launch_dice_draft_argmax_gumbel(
     cudaStream_t stream,
     bool mask_reserved_992_995,
     int32_t banned_tok,
-    int32_t banned_tok2)
+    int32_t banned_tok2,
+    bool broadcast_pos_offset)
 {
     if (M <= 0 || V_draft <= 0 || V_full <= 0 || d_draft_logits == nullptr ||
         d_out_tokens == nullptr || d_row_seeds == nullptr) {
@@ -31049,7 +31051,7 @@ void launch_dice_draft_argmax_gumbel(
     dice_draft_argmax_gumbel_kernel<<<M, 256, 0, stream>>>(
         d_draft_logits, d_draft_to_full_id, d_out_tokens,
         M, V_draft, V_full, temperature, d_row_seeds, eff_stride, pos_offset,
-        mask_reserved_992_995, banned_tok, banned_tok2);
+        mask_reserved_992_995, banned_tok, banned_tok2, broadcast_pos_offset);
 }
 
 namespace {

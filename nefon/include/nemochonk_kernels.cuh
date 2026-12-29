@@ -2207,11 +2207,26 @@ void launch_nemochonk_gpu_sample_verify_dice(
     bool mask_reserved_992_995 = false,
     const uint64_t* d_row_seeds = nullptr);
 
+// Converts sampling min_p in (0, 1) to its log cutoff ln(min_p) for temperature-scaled logits
+// (l_v / T >= max(l) / T + ln(min_p) <=> l_v >= max(l) + T * ln(min_p)); returns -inf when disabled.
+__host__ __device__ inline float dice_min_p_log_cutoff(float min_p) noexcept {
+    // IEEE-754: (min_p > 0.0f && min_p < 1.0f) is already false for NaN, -inf, and +inf.
+    if (!(min_p > 0.0f && min_p < 1.0f)) return -__builtin_huge_valf();
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    return logf(min_p);
+#else
+    return std::log(min_p);
+#endif
+}
+
 // DICE draft argmax under the exact same sampler_hash_gumbel field (0 B RNG state transfer).
 // d_draft_logits is [M, V_draft]; d_draft_to_full_id is optional [V_draft] mapping local draft IDs
 // to full-vocab IDs (nullptr => identity, e.g. V_draft == V_full == 147456; for 16K draft head
 // V_draft=16384, V_full=147456). Writes full-vocab IDs (or -1 if no allowed candidate) to d_out_tokens[M].
-// row_seed for row r = d_row_seeds[r * row_seed_stride]; hash row argument = r + pos_offset.
+// row_seed for row r = d_row_seeds[r * row_seed_stride]; hash row argument =
+//   broadcast_pos_offset ? pos_offset : (r + pos_offset).
+// Pass broadcast_pos_offset=true for batched same-temp draft_mtp_batch launches where every row
+// targets the same verify-local position `step` (not `r + step`).
 // Optional banned_tok/banned_tok2/mask_reserved_992_995 must match the verify call for coupling.
 // No scratch/allocation/host sync -> safe inside HIP Graph capture.
 void launch_dice_draft_argmax_gumbel(
@@ -2226,7 +2241,8 @@ void launch_dice_draft_argmax_gumbel(
     cudaStream_t stream,
     bool mask_reserved_992_995 = false,
     int32_t banned_tok = -1,
-    int32_t banned_tok2 = -1);
+    int32_t banned_tok2 = -1,
+    bool broadcast_pos_offset = false);
 
 struct alignas(16) TopKLogprobRowOut {
     int32_t target_id;

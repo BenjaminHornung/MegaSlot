@@ -78,6 +78,24 @@ __device__ __forceinline__ float uniform(float v) {
     return v;
 #endif
 }
+__device__ __forceinline__ int uniform_i32(int v) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    return static_cast<int>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v)));
+#else
+    return v;
+#endif
+}
+template <typename T>
+__device__ __forceinline__ T* uniform_ptr(T* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    const uint64_t u = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+    return reinterpret_cast<T*>(static_cast<uintptr_t>(static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32)));
+#else
+    return p;
+#endif
+}
 
 // Keeps a pointer in scalar registers and hides it from loop strength reduction, which would turn every address of the row loop
 // into its own 64-bit vector register pair.
@@ -208,7 +226,74 @@ __device__ __forceinline__ void run_rows(
     }
 }
 
+// Wave-82 Patch-J G2: stream update only (no mix / norm / out stores). Same loads and per-element
+// arithmetic order as wide_res_write_f4_fp24_kernel<3, false>, so the FP24 planes are bit-identical.
+__device__ __forceinline__ void write_only_rows(
+    uint16_t* __restrict__ streams_hi, uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update, const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit, const float* __restrict__ retention_logit, float max_forget,
+    int m0, int m1)
+{
+    constexpr int R = kWideResTailStreams, IT = 3, W = kWideResTailH;
+    const int tid = threadIdx.x;
+    const uint32_t o16 = static_cast<uint32_t>(tid) << 4, o8 = static_cast<uint32_t>(tid) << 3, o4 = static_cast<uint32_t>(tid) << 2;
+    __shared__ float s_gate[2][R];
+    if (tid < R) {
+        const float w = load<float>(write_logit, tid * 4u, 0), r = load<float>(retention_logit, tid * 4u, 0);
+        s_gate[0][tid] = 2.0f * sigmoid(w);
+        s_gate[1][tid] = 1.0f - max_forget * sigmoid_neg(r);
+    }
+    __syncthreads();
+    float g[2][R];
+#pragma unroll
+    for (int k = 0; k < 2; ++k)
+#pragma unroll
+        for (int s = 0; s < R; ++s) g[k][s] = uniform(s_gate[k][s]);
+    for (int m = m0; m < m1; ++m) {
+        const size_t tok = static_cast<size_t>(m) * W;
+        uint16_t* const hi = scalar(streams_hi + tok * R + 1024);
+        uint8_t* const lo = scalar(streams_lo + tok * R);
+        const float* const pu = scalar(update + tok + 1024);
+        const float* const pe = extra_update ? scalar(extra_update + tok + 1024) : nullptr;
+        float4 u[IT], eu[IT];
+        ushort4 h[IT][R];
+        uchar4 l[IT][R];
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            u[it] = load<float4>(it < 2 ? pu : pu + 1024, o16, it < 2 ? (it - 1) * 4096 : 0);
+            eu[it] = pe ? load<float4>(it < 2 ? pe : pe + 1024, o16, it < 2 ? (it - 1) * 4096 : 0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int s = 0; s < R; ++s) {
+#pragma unroll
+            for (int it = 0; it < IT; ++it) {
+                h[it][s] = load<ushort4>(hi + s * W, o8, (it - 1) * 2048);
+                l[it][s] = load<uchar4>(lo + s * W, o4, it * 1024);
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            float4 x = u[it];
+            if (pe) { x.x += eu[it].x; x.y += eu[it].y; x.z += eu[it].z; x.w += eu[it].w; }
+#pragma unroll
+            for (int s = 0; s < R; ++s) {
+                const float4 old = unpack(h[it][s], l[it][s]);
+                const float4 upd = make_float4(
+                    fmaf(old.x, g[1][s], x.x * g[0][s]), fmaf(old.y, g[1][s], x.y * g[0][s]),
+                    fmaf(old.z, g[1][s], x.z * g[0][s]), fmaf(old.w, g[1][s], x.w * g[0][s]));
+                pack(upd, h[it][s], l[it][s]);
+                store<ushort4>(hi + s * W, o8, (it - 1) * 2048, h[it][s]);
+                store<uchar4>(lo + s * W, o4, it * 1024, l[it][s]);
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void run(const WideResTail& t, int m0, int m1) {
+    if (!t.out1) {
+        write_only_rows(t.streams_hi, t.streams_lo, t.update, t.extra_update, t.write_logit, t.retention_logit, t.max_forget, m0, m1);
+        return;
+    }
     if (t.out2 && t.read_logit2)
         run_rows<true>(t.streams_hi, t.streams_lo, t.update, t.extra_update, t.write_logit, t.retention_logit, t.max_forget,
                        t.read_logit1, t.norm_w1, t.out1, t.read_logit2, t.norm_w2, t.out2, m0, m1, t.H, t.eps);
@@ -216,6 +301,76 @@ __device__ __forceinline__ void run(const WideResTail& t, int m0, int m1) {
         run_rows<false>(t.streams_hi, t.streams_lo, t.update, t.extra_update, t.write_logit, t.retention_logit, t.max_forget,
                         t.read_logit1, t.norm_w1, t.out1, nullptr, nullptr, nullptr, m0, m1, t.H, t.eps);
 }
+
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__CUDACC__) || defined(__HIPCC__) || defined(HF_WIDE_RES_FUSED_CPU_TEST)
+// Wave-82 Patch-J G1: dedicated Decensor tail path kept OUT of wide_res_rows::run() / arrive_and_run()
+// so the 48 non-hotspot HAS_TAIL=true producers and nefon_lora_stage1_kernel retain 84 VGPR and <32 KiB L0 I-cache.
+__device__ __forceinline__ void run_decensor(const WideResTail& t, int m0, int m1) {
+    const WideResDecensorDesc& dc = *reinterpret_cast<const WideResDecensorDesc*>(uniform_ptr(t.arrivals) + 2);
+    uint16_t* const d_hi = uniform_ptr(t.streams_hi);
+    uint8_t* const d_lo = uniform_ptr(t.streams_lo);
+    const float* const d_up = uniform_ptr(t.update);
+    const float* const d_ex = uniform_ptr(t.extra_update);
+    const float* const d_wl = uniform_ptr(t.write_logit);
+    const float* const d_rl = uniform_ptr(t.retention_logit);
+    const float* const d_dirs = uniform_ptr(dc.dirs);
+    const float* const d_taus = uniform_ptr(dc.taus);
+    const float* const d_lw = uniform_ptr(dc.layer_w);
+    const float* const d_ms = uniform_ptr(dc.mode_s);
+    const int d_K = uniform_i32(dc.K);
+    const float d_ts = uniform(dc.threshold_scale);
+    const bool has1 = (t.out1 && t.read_logit1);
+    const bool has2 = (has1 && t.out2 && t.read_logit2);
+    for (int m = m0; m < m1; ++m) {
+        if (has2) {
+            nemochonk::w74_fused::write_decensor_and_dual_read_h3072_r3_fp24_row<true, true, 4>(
+                d_hi, d_lo, d_up, d_ex, d_wl, d_rl, t.max_forget,
+                d_dirs, d_taus, d_lw, d_ms, d_K, d_ts,
+                t.read_logit1, t.norm_w1, t.out1, t.read_logit2, t.norm_w2, t.out2, m, t.eps);
+        } else if (has1) {
+            nemochonk::w74_fused::write_decensor_and_dual_read_h3072_r3_fp24_row<true, false, 4>(
+                d_hi, d_lo, d_up, d_ex, d_wl, d_rl, t.max_forget,
+                d_dirs, d_taus, d_lw, d_ms, d_K, d_ts,
+                t.read_logit1, t.norm_w1, t.out1, nullptr, nullptr, nullptr, m, t.eps);
+        } else {
+            nemochonk::w74_fused::write_decensor_and_dual_read_h3072_r3_fp24_row<false, false, 4>(
+                d_hi, d_lo, d_up, d_ex, d_wl, d_rl, t.max_forget,
+                d_dirs, d_taus, d_lw, d_ms, d_K, d_ts,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m, t.eps);
+        }
+        if (m + 1 < m1) __syncthreads(); // shared buffers inside row helper are reused across rows
+    }
+}
+
+__device__ __forceinline__ void arrive_and_run_decensor(const WideResTail& t, unsigned int done = 1u) {
+    __syncthreads();
+    __shared__ int s_go;
+    if (threadIdx.x == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        const unsigned int old = __scoped_atomic_fetch_add(t.arrivals, done, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+#else
+        __threadfence();
+        const unsigned int old = atomicAdd(t.arrivals, done);
+#endif
+        s_go = old + done == static_cast<unsigned int>(t.total);
+        if (s_go) {
+#if defined(__HIP_PLATFORM_AMD__)
+            __scoped_atomic_store_n(t.arrivals, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#else
+            *t.arrivals = 0u;
+#endif
+        }
+    }
+    __syncthreads();
+    if (!s_go) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+#else
+    __threadfence();
+#endif
+    run_decensor(t, 0, t.rows);
+}
+#endif
 
 // The tail of a projection. Called by the workgroup that has just stored `done` finished 128-column blocks, at least one. The one
 // that finishes the last block of all projections feeding this update runs the update for every row.

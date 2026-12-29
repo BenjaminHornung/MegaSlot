@@ -43,5 +43,26 @@ static_assert(offsetof(WideResTail, arrivals) == 0 && offsetof(WideResTail, max_
 
 inline constexpr int kWideResTailH = 3072; // the only geometry the tail supports: 4 floats x 256 lanes x 3
 inline constexpr int kWideResTailStreams = 3;
+// Wave-82 Patch-J G1 zero-ABI sentinel: when WideResTail::H == kWideResTailHDecensor, the immutable
+// 40-byte decensor descriptor sits immediately after the arrival counter at (t.arrivals + 2).
+// WideResTail layout (128 B, arrivals@0, max_forget@104) stays byte-for-byte unchanged.
+inline constexpr int kWideResTailHDecensor = -3072;
+
+struct alignas(8) WideResDecensorDesc {
+    const float* dirs = nullptr;
+    const float* taus = nullptr;
+    const float* layer_w = nullptr;
+    const float* mode_s = nullptr;
+    int K = 0;
+    float threshold_scale = 0.0f;
+};
+static_assert(sizeof(WideResDecensorDesc) == 40);
+
+struct alignas(8) WideResTailSlot {
+    uint32_t arrivals = 0u;
+    uint32_t pad = 0u;
+    WideResDecensorDesc dec{};
+};
+static_assert(offsetof(WideResTailSlot, arrivals) == 0 && offsetof(WideResTailSlot, dec) == 8 && sizeof(WideResTailSlot) == 48);
 
 } // namespace hf

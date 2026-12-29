@@ -607,6 +607,9 @@ int launch_draft_head_16k_argmax_prob(
 //   - When d_dice_row_seeds == nullptr, delegates directly to launch_draft_head_16k_argmax_prob.
 //   - Per-row d_dice_inv_temps[m] <= 0.0f runs greedy for that row (exact mix of greedy/sampled!).
 //   - d_dice_pos_offsets (optional [M]) overrides m_hash per row; else m_hash = m + dice_pos_offset.
+//   - dice_prob_mode: 0 = legacy T=1 softmax prob of Gumbel winner, no min_p truncation;
+//                     1 = Wave-82 P0 min_p truncation (via d_dice_min_p_logs / dice_min_p_log)
+//                         + temperature-scaled peak softmax prob max_v q_T(v) = 1 / Z_T.
 int launch_draft_head_16k_dice_argmax_prob(
     const void* d_weights,
     int format_code,
@@ -627,7 +630,10 @@ int launch_draft_head_16k_dice_argmax_prob(
     const float* d_dice_inv_temps = nullptr,
     const int32_t* d_dice_pos_offsets = nullptr,
     int dice_row_seed_stride = 1,
-    const float* d_logit_delta = nullptr);
+    const float* d_logit_delta = nullptr,
+    const float* d_dice_min_p_logs = nullptr,
+    float dice_min_p_log = -__builtin_huge_valf(),
+    uint32_t dice_prob_mode = 0u);
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -665,7 +671,10 @@ int launch_draft_head_16k_dice_argmax_prob(
     const float* d_dice_inv_temps = nullptr,
     const int32_t* d_dice_pos_offsets = nullptr,
     int dice_row_seed_stride = 1,
-    const float* d_logit_delta = nullptr);
+    const float* d_logit_delta = nullptr,
+    const float* d_dice_min_p_logs = nullptr,
+    float dice_min_p_log = -__builtin_huge_valf(),
+    uint32_t dice_prob_mode = 0u);
 #endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
@@ -841,7 +850,10 @@ inline int launch_draft_head_16k_dice_argmax_prob(
     const float* d_dice_inv_temps = nullptr,
     const int32_t* d_dice_pos_offsets = nullptr,
     int dice_row_seed_stride = 1,
-    const float* d_logit_delta = nullptr) noexcept {
+    const float* d_logit_delta = nullptr,
+    const float* d_dice_min_p_logs = nullptr,
+    float dice_min_p_log = -__builtin_huge_valf(),
+    uint32_t dice_prob_mode = 0u) noexcept {
     (void)d_weights; (void)format_code; (void)d_row_scale; (void)d_local_to_global;
     (void)d_h_in; (void)M; (void)D; (void)draft_vocab;
     (void)d_argmax_global_out; (void)d_prob_out;
@@ -849,6 +861,7 @@ inline int launch_draft_head_16k_dice_argmax_prob(
     (void)stream; (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2;
     (void)d_early_stop; (void)d_dice_inv_temps; (void)d_dice_pos_offsets;
     (void)dice_row_seed_stride; (void)d_logit_delta;
+    (void)d_dice_min_p_logs; (void)dice_min_p_log; (void)dice_prob_mode;
     return -1;
 }
 

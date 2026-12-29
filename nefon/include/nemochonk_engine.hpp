@@ -1751,6 +1751,20 @@ public:
         int max_k,
         std::vector<int64_t>& out_draft_ids);
 
+    // Wave-82 P0: coupled DICE round RNG staging (must run BEFORE draft_mtp / draft_mtp_batch
+    // so draft and verify share the exact same Gumbel-Max field for round seed S_t).
+    bool dice_coupled_seed_enabled() const noexcept { return dice_coupled_seed_enabled_; }
+    void prepare_dice_round(
+        uint64_t rng_seed,
+        float temperature,
+        float min_p = 0.0f,
+        bool allow_dice = true) noexcept;
+    void prepare_dice_batch_slots(
+        const int32_t* slot_ids,
+        const NemoChonkSampleParams* row_sp,
+        int B,
+        bool allow_dice) noexcept;
+
     const float* host_logits() const;
     // W12-2: Per-row host verify logits [0..last_logits_rows_-1] for exact OpenAI logprobs + full MTP speed.
     const float* host_verify_logits_row(int row) const noexcept {
@@ -2010,6 +2024,7 @@ private:
         int regime = -1;
         bool use_sl = false;
         bool dice_16k = false;
+        bool dice_dh16_fix = false;
         int dice_pos_off = -1;
         bool mask_reserved = false;
         int32_t banned_tok = -1;
@@ -2026,6 +2041,7 @@ private:
         int regime = -1;
         bool use_sl = false;
         bool dice_16k = false;
+        bool dice_dh16_fix = false;
         int dice_base_d = -1;
         bool mask_reserved = false;
         int32_t banned_tok = -1;
@@ -2051,6 +2067,7 @@ private:
         float gate_a = 0.0f;
         float gate_b0 = 0.0f;
         bool dice_16k = false;
+        bool dice_dh16_fix = false;
         bool mask_reserved = false;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
@@ -2135,6 +2152,7 @@ private:
     struct alignas(64) BatchMtpDiceCtrl {
         uint64_t dice_seeds[MAX_BATCH_SLOTS];
         float    dice_inv_temps[MAX_BATCH_SLOTS];
+        float    dice_min_p_logs[MAX_BATCH_SLOTS];
         int32_t  dice_pos_offsets[8][MAX_BATCH_SLOTS];
     };
 
@@ -2150,6 +2168,7 @@ private:
         bool mask_reserved = false;
         bool spec_always_d0 = false;
         bool dice_16k = false;
+        bool dice_dh16_fix = false;
         bool slab_mode = false;
         bool exact_suffix_merge = false;
         float spec_min = 0.0f;
@@ -4801,15 +4820,21 @@ private:
 
     // ---- W33-5: Opt-in DICE (TVD=0) + DFly2.1 16K/Graph + shexp_hoist_half + 8M query_topk_batch (ALL default OFF) ----
     bool dice_quota_enabled_ = false;
+    bool dice_coupled_seed_enabled_ = true;
+    bool dice_dh16_fix_enabled_ = true;
     uint64_t dice_single_seed_ = 0ULL;
     float dice_single_temp_ = 0.0f;
+    float dice_single_min_p_ = 0.0f;
     bool dice_single_valid_ = false;
     uint64_t* d_dice_single_seed_ = nullptr; // [1]
     uint64_t* h_dice_single_seed_pinned_ = nullptr; // [1]
     float* d_dice_single_inv_temp_ = nullptr; // [1]
     float* h_dice_single_inv_temp_pinned_ = nullptr; // [1]
+    float* d_dice_single_min_p_log_ = nullptr; // [1]
+    float* h_dice_single_min_p_log_pinned_ = nullptr; // [1]
     uint64_t dice_slot_seed_[MAX_BATCH_SLOTS] = {};
     float dice_slot_temp_[MAX_BATCH_SLOTS] = {};
+    float dice_slot_min_p_[MAX_BATCH_SLOTS] = {};
     bool dice_slot_valid_[MAX_BATCH_SLOTS] = {};
     uint64_t* d_dice_batch_seeds_ = nullptr; // [MAX_BATCH_SLOTS]
     uint64_t* h_dice_batch_seeds_pinned_ = nullptr; // [MAX_BATCH_SLOTS]

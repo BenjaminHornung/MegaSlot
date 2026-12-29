@@ -10830,7 +10830,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const int32_t* d_early_stop,
     const VerifyOverlapWorkspace* override_ws,
     bool plan_already_built,
-    bool prerot_already_built)
+    bool prerot_already_built,
+    int top_k_override)
 {
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0 || M > EXL3_GPU_BATCH_MAX_M) {
         return;
@@ -10839,7 +10840,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const int E = ld.num_experts;
     const int L = cfg_.moe_latent_dim;
     const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
-    const int K = cfg_.moe_top_k;
+    const int K = (top_k_override > 0 && top_k_override < cfg_.moe_top_k) ? top_k_override : cfg_.moe_top_k;
     const int total_pairs = M * K;
     const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
 
@@ -12349,13 +12350,15 @@ void NemoChonkMoePool::launch_m1_exl3_full_vram_direct(
     const float* d_x_f32,
     float* d_y_out_f32,
     cudaStream_t compute_stream,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    int top_k_override)
 {
     if (!is_layer_gpu_direct_exl3(layer_idx)) return;
     launch_exl3_gpu_routed(
         layer_idx, d_x_f32, d_y_out_f32,
         d_topk_ids, d_topk_weights,
-        1, /*add_to_y=*/false, compute_stream, d_early_stop);
+        1, /*add_to_y=*/false, compute_stream, d_early_stop,
+        nullptr, false, false, top_k_override);
 }
 
 void NemoChonkMoePool::record_m1_exl3_full_vram_stats() noexcept {

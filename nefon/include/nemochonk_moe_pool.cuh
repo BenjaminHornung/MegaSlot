@@ -163,7 +163,8 @@ public:
         const float* d_x_f32,
         float* d_y_out_f32,
         cudaStream_t compute_stream,
-        const int32_t* d_early_stop = nullptr);
+        const int32_t* d_early_stop = nullptr,
+        int top_k_override = 0);
     void record_m1_exl3_full_vram_stats() noexcept;
 
     // Split API + convenience wrapper for M > 1 (prefill & M=2..8 speculative verification):
@@ -771,7 +772,8 @@ private:
         const int32_t* d_early_stop = nullptr,
         const VerifyOverlapWorkspace* override_ws = nullptr,
         bool plan_already_built = false,
-        bool prerot_already_built = false);
+        bool prerot_already_built = false,
+        int top_k_override = 0);
     void launch_exl3_gpu_routed_prefill(
         int layer_idx,
         const float* d_x_f32,

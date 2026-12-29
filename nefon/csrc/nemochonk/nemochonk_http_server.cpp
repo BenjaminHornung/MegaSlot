@@ -1146,6 +1146,50 @@ int engine_draft_mtp(Eng& eng, int64_t last_tok, int pos, int max_k, int32_t* ou
     }
 }
 
+template <typename Eng>
+bool engine_dice_coupled_seed_enabled(const Eng& eng) noexcept {
+    if constexpr (requires { eng.dice_coupled_seed_enabled(); }) {
+        return static_cast<bool>(eng.dice_coupled_seed_enabled());
+    } else {
+        (void)eng;
+        return false;
+    }
+}
+
+template <typename Eng>
+void engine_prepare_dice_round(
+    Eng& eng,
+    const NemoChonkSampleParams& sp,
+    bool allow_dice) noexcept
+{
+    if constexpr (requires { eng.prepare_dice_round(sp.rng_seed, sp.temperature, sp.min_p, allow_dice); }) {
+        eng.prepare_dice_round(sp.rng_seed, sp.temperature, sp.min_p, allow_dice);
+    } else {
+        (void)eng;
+        (void)sp;
+        (void)allow_dice;
+    }
+}
+
+template <typename Eng>
+void engine_prepare_dice_batch_slots(
+    Eng& eng,
+    const int32_t* slot_ids,
+    const NemoChonkSampleParams* row_sp,
+    int B,
+    bool allow_dice) noexcept
+{
+    if constexpr (requires { eng.prepare_dice_batch_slots(slot_ids, row_sp, B, allow_dice); }) {
+        eng.prepare_dice_batch_slots(slot_ids, row_sp, B, allow_dice);
+    } else {
+        (void)eng;
+        (void)slot_ids;
+        (void)row_sp;
+        (void)B;
+        (void)allow_dice;
+    }
+}
+
 struct VerifyOut {
     int32_t accepted[kMaxSpecDraft] = {};
     int n_accepted = 0;
@@ -6179,6 +6223,31 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
              (step_greedy_fast ||
               (!step_grammar && !step_nowait && !has_penalties && params.logit_bias.empty() &&
                engine_verify_draft_sampled_supports_logits<EngT>())));
+        // Wave-82 P0: draw round seed S_t lazily BEFORE draft_mtp so draft and verify share the
+        // exact same Gumbel-Max field (NEFON_DICE_COUPLED_SEED=1; 0 restores legacy S_{t-1} != S_t).
+        const int spec_requested_topk = params.return_logprobs
+            ? std::clamp(params.top_logprobs, 1, kMaxTopLogprobs)
+            : 0;
+        const int spec_deepconf_topk = deepconf_active
+            ? static_cast<int>(dc::kDeepConfMaxTopK) : 0;
+        const int spec_verify_topk_lp = step_gpu_topk_lp
+            ? std::max(spec_requested_topk, spec_deepconf_topk)
+            : 0;
+        bool has_round_sp = false;
+        NemoChonkSampleParams round_sp{};
+        auto ensure_round_sp = [&]() -> const NemoChonkSampleParams& {
+            if (!has_round_sp) {
+                round_sp = make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit);
+                has_round_sp = true;
+            }
+            return round_sp;
+        };
+        auto draft_mtp_coupled = [&](int64_t lt, int p, int mk, int32_t* buf) -> int {
+            if (!step_greedy_fast && engine_dice_coupled_seed_enabled(engine_)) {
+                engine_prepare_dice_round(engine_, ensure_round_sp(), /*allow_dice=*/(spec_verify_topk_lp <= 0));
+            }
+            return engine_draft_mtp(engine_, lt, p, mk, buf);
+        };
         if (!force_tool.active() && (!step_grammar || step_spec_grammar) && !clm_residual_here &&
             spec_logprobs_ok &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
@@ -6824,7 +6893,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             int32_t mtp_pad_buf[kMaxSpecDraft] = {};
                             const int mtp_req = std::min({static_cast<int>(sp_plan.target_k), max_dk, step_mtp_k_cap});
                             const int mtp_n = (mtp_req > dk)
-                                ? engine_draft_mtp(engine_, next_tok, pos, mtp_req, mtp_pad_buf)
+                                ? draft_mtp_coupled(next_tok, pos, mtp_req, mtp_pad_buf)
                                 : 0;
                             if (mtp_n > dk) {
                                 const auto spliced = hf::nemochonk::agspec::splice_sam_pad_mtp_chain(
@@ -6857,7 +6926,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     ran_mtp_this_step = true;
                     const int mtp_req_k = dec.is_probe ? 1 : std::min({max_dk, step_mtp_k_cap, dec.k});
                     const auto dm0 = std::chrono::steady_clock::now();
-                    dk = engine_draft_mtp(engine_, next_tok, pos, mtp_req_k, draft_buf);
+                    dk = draft_mtp_coupled(next_tok, pos, mtp_req_k, draft_buf);
                     const auto dm1 = std::chrono::steady_clock::now();
                     chosen_draft_ms = std::chrono::duration<double, std::milli>(dm1 - dm0).count();
 
@@ -7002,7 +7071,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                 int32_t mtp_pad_buf[kMaxSpecDraft] = {};
                                 const int mtp_req = std::min({static_cast<int>(sp_plan.target_k), max_dk, step_mtp_k_cap});
                                 const int mtp_n = (mtp_req > dk)
-                                    ? engine_draft_mtp(engine_, next_tok, pos, mtp_req, mtp_pad_buf)
+                                    ? draft_mtp_coupled(next_tok, pos, mtp_req, mtp_pad_buf)
                                     : 0;
                                 if (mtp_n > dk) {
                                     const auto spliced = hf::nemochonk::agspec::splice_sam_pad_mtp_chain(
@@ -7023,7 +7092,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 }
                 if (dk == 0 && can_mtp && (!adaptive_mtp_k_active || step_mtp_k_cap >= 1)) {
                     ran_mtp_this_step = true;
-                    dk = engine_draft_mtp(engine_, next_tok, pos, std::min(max_dk, step_mtp_k_cap), draft_buf);
+                    dk = draft_mtp_coupled(next_tok, pos, std::min(max_dk, step_mtp_k_cap), draft_buf);
                     if (early_exit.check_mtp_draft(
                             think_budget.in_think, think_budget.used,
                             engine_.last_draft_d0_token(), engine_.last_draft_d0_prob()) &&
@@ -7126,7 +7195,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     }
                     const NemoChonkVerifyResult svr = engine_verify_draft_sampled(
                         engine_, next_tok, draft64, dk,
-                        make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit),
+                        ensure_round_sp(),
                         /*return_logits=*/verify_return_logits,
                         verify_topk_lp);
                     vr.n_accepted = std::clamp(svr.accepted, 0, dk);
@@ -7609,7 +7678,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 ? static_cast<int>(dc::kDeepConfMaxTopK) : 0;
             next_tok = static_cast<int64_t>(engine_.eval_step_sampled(
                 next_tok, pos,
-                make_sample_params(think_budget.in_think, think_budget.used, think_budget.limit),
+                ensure_round_sp(),
                 dc_topk));
             if (deepconf_active) {
                 if (dc_topk > 0) {
@@ -8861,6 +8930,12 @@ void NemoChonkHttpServer::run_cohort_batch(
                 all_bmtp_eligible = all_bmtp_eligible && sampler_plain;
                 const bool want_lp = (lp_top_k > 0) && batch_lp_ok && sampler_plain;
                 if (all_bmtp_eligible || want_lp) {
+                    if (all_bmtp_eligible && !all_greedy && engine_dice_coupled_seed_enabled(engine_)) {
+                        // Wave-82 P0: stage per-slot round RNG seed S_{t,b} BEFORE draft_mtp_batch
+                        // so batch draft and verify share the exact same Gumbel-Max field.
+                        engine_prepare_dice_batch_slots(
+                            engine_, slot_ids.data(), row_sp.data(), active_B, /*allow_dice=*/!want_lp);
+                    }
                     // Without drafts this is a plain batched decode step that also returns logprobs.
                     const NemoChonkEngine::BatchMtpDraftResult draft_res = all_bmtp_eligible
                         ? engine_draft_mtp_batch(

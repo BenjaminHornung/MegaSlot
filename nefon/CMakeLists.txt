@@ -1596,6 +1596,20 @@ if(BUILD_TESTING)
         target_compile_options(test_w82_v4_macro_rescue_cpu PRIVATE -ffp-contract=off)
     endif()
     add_test(NAME test_w82_v4_macro_rescue_cpu COMMAND test_w82_v4_macro_rescue_cpu)
+
+    # CPU-only: Wave-82 P0 (DICE coupled round RNG seed S_t, bit-exact hash/pos alignment,
+    # DH16 min_p truncation + 1/Z_T peak prob fix, TVD=0 chi-squared, acceptance-jump MC).
+    add_executable(test_w82_dice_seed_coupling_cpu tests/test_w82_dice_seed_coupling_cpu.cpp)
+    target_include_directories(test_w82_dice_seed_coupling_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w82_dice_seed_coupling_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w82_dice_seed_coupling_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w82_dice_seed_coupling_cpu PRIVATE hip::host)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w82_dice_seed_coupling_cpu PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME test_w82_dice_seed_coupling_cpu COMMAND test_w82_dice_seed_coupling_cpu)
     # CPU-only: Wave-77 Track 2 (Frontier 1 Patch-E 2-Queue HSA AQL DAG + real AMDGPU COV5 ELF metadata & kernarg packer).
     add_executable(test_w77_aql_2queue_cov5_cpu
         tests/test_w77_aql_2queue_cov5_cpu.cpp

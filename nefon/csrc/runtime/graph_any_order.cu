@@ -32,6 +32,9 @@ __global__ void nefon_any_order_fence_kernel() {}
 // Native-Linux pack / J: one counter per fused residual update, zero between uses. Two updates never overlap, both write the
 // streams, so 64 are plenty.
 __device__ uint32_t g_tail_arrivals[64] = {};
+// Wave-82 Patch-J G1: immutable 40-byte decensor descriptors paired with their arrival counter (zero-ABI route).
+// Content-addressed by exact (dirs, taus, layer_w, mode_s, K, threshold_scale) tuple so different graphs never alias.
+__device__ hf::WideResTailSlot g_tail_dec_slots[64] = {};
 
 // Native-Linux pack / L: one window per LoRA target, used in turn. Counters are zero between uses, [kLoraTailMaxBlocks] counts the
 // workgroups of stage 1.
@@ -77,11 +80,15 @@ struct Recorded {
     const void* src = nullptr;
     int arg = 0;                    // copy kind or memset value, or the counter bank the engine chose for a kernel
     TailRole role = TailRole::None; // kernel
+    TailUpdateKind update_kind = TailUpdateKind::None; // Wave-82 Patch-J G1/G2
+    bool has_out1 = false;
+    bool has_out2 = false;
     ProducerCaps caps{};            // W80A P0-1: compiled HAS_TAIL / HAS_LORA flags
     const LoraLayout* lora = nullptr;
 };
 // What a kernel gets instead of its own arguments. nullptr = no change.
 struct Change {
+    const void* fn = nullptr;       // optional replacement kernel (Wave-82 Patch-J G1 decensor variant)
     WideResTail* tail = nullptr;    // projection
     LoraTail* lora = nullptr;       // projection, or a stage-1 kernel that is replaced
     float* partials = nullptr;      // projection
@@ -134,12 +141,18 @@ std::unordered_map<hipStream_t, std::unique_ptr<Capture>> g_caps;
 struct Known {
     Signature sig;
     TailRole role = TailRole::None;
+    TailUpdateKind update_kind = TailUpdateKind::None;
+    bool has_out1 = false;
+    bool has_out2 = false;
     ProducerCaps caps{};
     const LoraLayout* lora = nullptr;
     std::string mangled;
     std::string demangled;
 };
 std::unordered_map<const void*, Known> g_sigs;
+std::unordered_map<const void*, const void*> g_decensor_variants;
+WideResDecensorDesc g_dec_slot_host[64] = {};
+size_t g_dec_slot_count = 0;
 Stats g_stats;
 thread_local bool t_bypass = false;
 
@@ -154,6 +167,31 @@ bool level_order() {
 bool tail_fusion() {
     static const bool on = level_order() && env_on("NEFON_GRAPH_TAIL_FUSION");
     return on;
+}
+bool tail_fusion_w82_gaps() {
+    static const bool on = tail_fusion() && env_on("NEFON_GRAPH_TAIL_FUSION_W82_GAPS");
+    return on;
+}
+// Caller holds g_mu. Returns slot in [0, 63], or -1 if table is full or device copy fails (caller fails closed).
+int resolve_decensor_slot_locked(WideResTailSlot* dev_slots, const WideResDecensorDesc& desc) {
+    for (size_t i = 0; i < g_dec_slot_count; ++i) {
+        const WideResDecensorDesc& e = g_dec_slot_host[i];
+        if (e.dirs == desc.dirs && e.taus == desc.taus && e.layer_w == desc.layer_w &&
+            e.mode_s == desc.mode_s && e.K == desc.K &&
+            std::memcmp(&e.threshold_scale, &desc.threshold_scale, sizeof(float)) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    if (g_dec_slot_count >= 64) return -1;
+    const size_t slot = g_dec_slot_count;
+    void* dst = reinterpret_cast<char*>(dev_slots + slot) + offsetof(WideResTailSlot, dec);
+    if (hipMemcpy(dst, &desc, sizeof(desc), hipMemcpyHostToDevice) != hipSuccess) {
+        (void)hipGetLastError();
+        return -1;
+    }
+    g_dec_slot_host[slot] = desc;
+    ++g_dec_slot_count;
+    return static_cast<int>(slot);
 }
 bool lora_tail() {
     static const bool on = tail_fusion() && env_on("NEFON_GRAPH_LORA_TAIL");
@@ -199,7 +237,11 @@ const Known& known_kernel(const void* fn, hipStream_t s) {
         if (st == 0 && dem) {
             k.demangled = dem;
             k.sig = parse_signature(dem);
-            k.role = tail_role(dem, k.sig);
+            const TailMatch tm = tail_match(dem, k.sig, tail_fusion_w82_gaps());
+            k.role = tm.role;
+            k.update_kind = tm.update_kind;
+            k.has_out1 = tm.has_out1;
+            k.has_out2 = tm.has_out2;
             k.caps = tail_producer_caps(dem, k.sig);
             k.lora = lora_layout(dem, k.sig);
         }
@@ -287,7 +329,8 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
     if (tail_fusion() || lora_tail())
         for (size_t i = 0; i < list.size(); ++i)
             if (list[i].r->role != TailRole::None) {
-                info[i] = tail_info(list[i].r->role, list[i].p.kernelParams);
+                info[i] = tail_info(list[i].r->role, list[i].p.kernelParams,
+                                    list[i].r->update_kind, list[i].r->has_out1, list[i].r->has_out2);
                 if (info[i].role == TailRole::Producer) {
                     info[i].has_tail = list[i].r->caps.has_tail;
                     info[i].has_lora = list[i].r->caps.has_lora;
@@ -342,16 +385,56 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
     std::vector<PlanItem> final_items;
     LevelPlan raw_plan;
     if (tail_fusion() && hipGetSymbolAddress(reinterpret_cast<void**>(&counters), HIP_SYMBOL(g_tail_arrivals)) == hipSuccess && counters) {
+        WideResTailSlot* dec_slots = nullptr;
+        const bool want_gaps = tail_fusion_w82_gaps();
+        const bool have_dec_slots =
+            want_gaps && hipGetSymbolAddress(reinterpret_cast<void**>(&dec_slots), HIP_SYMBOL(g_tail_dec_slots)) == hipSuccess && dec_slots;
         std::vector<TailInfo> winfo(work.size());
-        for (size_t i = 0; i < work.size(); ++i)
-            if (!stage1[static_cast<size_t>(at[i])]) winfo[i] = info[static_cast<size_t>(at[i])];
-        const std::vector<Fusion> fusions = find_tails(work, winfo, tail_fusion_argmax_level());
-        tails.reserve(fusions.size());
-        for (const Fusion& f : fusions) {
-            tails.push_back(make_tail(list[static_cast<size_t>(at[static_cast<size_t>(f.update)])].p.kernelParams, counters + tails.size() % 64, f.total));
+        std::vector<int> dec_slot_of(work.size(), -1);
+        for (size_t i = 0; i < work.size(); ++i) {
+            if (stage1[static_cast<size_t>(at[i])]) continue;
+            const TailInfo& ti = info[static_cast<size_t>(at[i])];
+            if (ti.role == TailRole::Update && ti.update_kind == TailUpdateKind::Decensor) {
+                if (!have_dec_slots) continue;
+                const int slot = resolve_decensor_slot_locked(
+                    dec_slots, tail_decensor_desc(list[static_cast<size_t>(at[i])].p.kernelParams));
+                if (slot < 0) continue; // fail closed: leave standalone
+                dec_slot_of[i] = slot;
+            }
+            winfo[i] = ti;
+        }
+        const std::vector<Fusion> raw_fusions = find_tails(work, winfo, tail_fusion_argmax_level());
+        std::vector<Fusion> fusions;
+        fusions.reserve(raw_fusions.size());
+        tails.reserve(raw_fusions.size());
+        size_t plain_idx = 0;
+        for (const Fusion& f : raw_fusions) {
+            const size_t wi = static_cast<size_t>(f.update);
+            void* const* uparams = list[static_cast<size_t>(at[wi])].p.kernelParams;
+            const TailUpdateKind ukind = winfo[wi].update_kind;
+            if (ukind == TailUpdateKind::Decensor) {
+                // Only swap to the dedicated HAS_DECENSOR=true variant if EVERY producer in this fusion has one.
+                bool all_have_dec = true;
+                for (int k : {f.last, f.first}) {
+                    if (k < 0) continue;
+                    const size_t p = static_cast<size_t>(at[static_cast<size_t>(k)]);
+                    if (g_decensor_variants.find(list[p].r->fn) == g_decensor_variants.end()) {
+                        all_have_dec = false;
+                        break;
+                    }
+                }
+                if (!all_have_dec) continue; // fail closed: leave standalone
+                tails.push_back(make_tail_decensor(uparams, &dec_slots[dec_slot_of[wi]].arrivals, f.total));
+            } else if (ukind == TailUpdateKind::WriteOnly) {
+                tails.push_back(make_tail_write_only(uparams, counters + (plain_idx++ % 64), f.total));
+            } else {
+                tails.push_back(make_tail(uparams, counters + (plain_idx++ % 64), f.total));
+            }
+            fusions.push_back(f);
             for (int k : {f.last, f.first}) {
                 if (k < 0) continue;
                 const size_t p = static_cast<size_t>(at[static_cast<size_t>(k)]);
+                if (ukind == TailUpdateKind::Decensor) change[p].fn = g_decensor_variants.at(list[p].r->fn);
                 change[p].tail = &tails.back();
                 if (stage1_of[p] >= 0) change[static_cast<size_t>(stage1_of[p])].tail = &tails.back();
             }
@@ -464,9 +547,10 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
                 ok = launch(s1_fn, s1_grid, s1_block, args, 0);
             } else {
                 const int chosen_bank = banks > 0 ? bank_for(banks) : r.arg;
+                const void* eff_fn = change[i].fn ? change[i].fn : r.fn;
                 void** args = ba.with(signature_of(r.fn, c.stream), it.p.kernelParams, chosen_bank, change[i]);
-                export_kernel(r.fn, r.grid, r.block, args, r.bytes, chosen_bank, false);
-                ok = launch(r.fn, r.grid, r.block, args, r.bytes);
+                export_kernel(eff_fn, r.grid, r.block, args, r.bytes, chosen_bank, false);
+                ok = launch(eff_fn, r.grid, r.block, args, r.bytes);
                 ++banks;
             }
         } else {
@@ -543,6 +627,11 @@ Stats stats() noexcept {
 }
 bool level_order_enabled() noexcept { return level_order(); }
 bool lora_tail_enabled() noexcept { return lora_tail(); }
+void register_decensor_tail_kernel(const void* base_fn, const void* dec_fn) noexcept {
+    if (!base_fn || !dec_fn) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_decensor_variants[base_fn] = dec_fn;
+}
 
 void preload_synthesized_kernels() noexcept {
     // hipFuncGetAttributes makes HIP load this TU's code object into the HSA executable table; the attribute values
@@ -581,7 +670,9 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             g_stats.unknown += known ? 0 : 1;
             if (!known) { ++c.unknown; c.unknown_fn = fn; }
             if (c.sortable) {
-                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank, kernel.role, kernel.caps, kernel.lora});
+                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank,
+                                         kernel.role, kernel.update_kind, kernel.has_out1, kernel.has_out2,
+                                         kernel.caps, kernel.lora});
                 c.items.push_back(PlanItem{known ? c.acc : std::vector<Access>{}, known,
                                            uint64_t(grid.x) * grid.y * grid.z * block.x * block.y * block.z});
             }

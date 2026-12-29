@@ -201,11 +201,13 @@ __device__ float g_dh16_part_max[kDh16MaxChunkM * kDh16MaxPartWgs];
 __device__ uint32_t g_dh16_part_gid[kDh16MaxChunkM * kDh16MaxPartWgs];
 __device__ float g_dh16_part_sum[kDh16MaxChunkM * kDh16MaxPartWgs];
 // W35-2: Extra bounded BSS partials exclusively for DICE mode (zero hipMalloc, zero greedy impact!).
-//   g_dh16_part_score holds perturbed best score (val * inv_t + gumbel),
-//   g_dh16_part_max   holds UNPERTURBED raw logit of the chosen winner best_g,
-//   g_dh16_part_mrun  holds true UNPERTURBED WG max logit (since Gumbel winner != max raw logit!).
+//   g_dh16_part_score    holds perturbed best score (val * inv_t + gumbel),
+//   g_dh16_part_max      holds best_raw (unperturbed raw logit when mode=0; scaled val*inv_t when mode=1),
+//   g_dh16_part_mrun     holds true UNPERTURBED WG max (raw when mode=0; scaled val*inv_t when mode=1),
+//   g_dh16_part_mrun_gid holds unperturbed WG argmax gid (mode=1 min_p fallback safety).
 __device__ float g_dh16_part_score[kDh16MaxChunkM * kDh16MaxPartWgs];
 __device__ float g_dh16_part_mrun[kDh16MaxChunkM * kDh16MaxPartWgs];
+__device__ uint32_t g_dh16_part_mrun_gid[kDh16MaxChunkM * kDh16MaxPartWgs];
 
 // Exact bit-for-bit mirror of nemochonk_kernels.cu::sampler_hash_gumbel + kSamplerRowMix
 // (shared RNG field with verify stage, 0 B RNG state transfer).
@@ -222,8 +224,10 @@ __device__ __forceinline__ float dh16_sampler_hash_u01(uint64_t seed, int m, uin
     const uint64_t h = dh16_sampler_splitmix64(
         seed ^ (static_cast<uint64_t>(m + 1) * kDh16SamplerRowMix) ^
         (static_cast<uint64_t>(tag) * 0x94d049bb133111ebULL));
-    // Strict open interval (0, 1) with full 32-bit tail precision
-    return (static_cast<float>(static_cast<uint32_t>(h)) + 0.5f) * 2.3283064365386963e-10f;
+    // Strict open interval (0, 1) with full 32-bit tail precision; clamp below 1.0f to match
+    // nemochonk_kernels.cu::sampler_hash_u01 bit-for-bit on uint32_t(h) == 0xFFFFFFFFu.
+    const float u = (static_cast<float>(static_cast<uint32_t>(h)) + 0.5f) * 2.3283064365386963e-10f;
+    return fminf(u, 0.99999994f);
 }
 
 __device__ __forceinline__ float dh16_sampler_hash_gumbel(uint64_t seed, int m, uint32_t v) noexcept {
@@ -3528,7 +3532,8 @@ draft_head_16k_stage1_kernel(
     int dice_pos_offset = 0,
     const float* __restrict__ d_dice_inv_temps = nullptr,
     const int32_t* __restrict__ d_dice_pos_offsets = nullptr,
-    const float* __restrict__ d_logit_delta = nullptr)
+    const float* __restrict__ d_logit_delta = nullptr,
+    uint32_t dice_prob_mode = 0u)
 {
     if (dh16_early_stopped(d_early_stop)) return;
     using WF = draft_head_16k::WeightFormat;
@@ -3556,6 +3561,7 @@ draft_head_16k_stage1_kernel(
     __shared__ float s_wsum[kDh16RowsPerWg];
     __shared__ float s_wscore[DICE_MODE ? kDh16RowsPerWg : 1u];
     __shared__ float s_wmrun[DICE_MODE ? kDh16RowsPerWg : 1u];
+    __shared__ uint32_t s_wmrun_gid[DICE_MODE ? kDh16RowsPerWg : 1u];
 
     uint64_t dice_seed = 0ULL;
     float dice_inv_t = 0.0f;
@@ -3634,6 +3640,7 @@ draft_head_16k_stage1_kernel(
     float best_raw = -INFINITY;
     uint32_t best_gid = kDh16InvalidGid;
     float m_run = -INFINITY;
+    uint32_t m_run_gid = kDh16InvalidGid;
     float s_run = 0.0f;
 
     auto update_row_lane0 = [&](uint32_t row, float acc_sum) {
@@ -3649,22 +3656,35 @@ draft_head_16k_stage1_kernel(
                     val += d_logit_delta[row];
                 }
                 if constexpr (DICE_MODE) {
+                    const float scaled_val = (dice_inv_t > 0.0f) ? (val * dice_inv_t) : val;
+                    const float pval = (dice_prob_mode != 0u) ? scaled_val : val;
                     const float score = (dice_inv_t > 0.0f)
-                        ? (val * dice_inv_t + dh16_sampler_hash_gumbel(dice_seed, dice_m_hash, gid))
+                        ? (scaled_val + dh16_sampler_hash_gumbel(dice_seed, dice_m_hash, gid))
                         : val;
                     if (dh16_better(score, gid, best_val, best_gid)) {
                         best_val = score;
-                        best_raw = val;
+                        best_raw = pval;
                         best_gid = gid;
+                    }
+                    if (need_prob != 0u) {
+                        if (dice_prob_mode != 0u && dh16_better(pval, gid, m_run, m_run_gid)) {
+                            m_run_gid = gid;
+                        }
+                        dh16_online_ms_update(pval, m_run, s_run);
+                    } else if (dice_prob_mode != 0u) {
+                        if (dh16_better(pval, gid, m_run, m_run_gid)) {
+                            m_run = pval;
+                            m_run_gid = gid;
+                        }
                     }
                 } else {
                     if (dh16_better(val, gid, best_val, best_gid)) {
                         best_val = val;
                         best_gid = gid;
                     }
-                }
-                if (need_prob != 0u) {
-                    dh16_online_ms_update(val, m_run, s_run);
+                    if (need_prob != 0u) {
+                        dh16_online_ms_update(val, m_run, s_run);
+                    }
                 }
             }
         }
@@ -3915,6 +3935,7 @@ draft_head_16k_stage1_kernel(
             s_wscore[wave] = best_val;
             s_wmax[wave] = best_raw;
             s_wmrun[wave] = m_run;
+            s_wmrun_gid[wave] = m_run_gid;
         } else {
             s_wmax[wave] = best_val;
         }
@@ -3928,6 +3949,7 @@ draft_head_16k_stage1_kernel(
             float wg_raw = s_wmax[0];
             uint32_t wg_g = s_wgid[0];
             float wg_m = s_wmrun[0];
+            uint32_t wg_mg = s_wmrun_gid[0];
             float wg_s = (need_prob != 0u) ? s_wsum[0] : 0.0f;
             #pragma unroll
             for (uint32_t w = 1u; w < kDh16RowsPerWg; ++w) {
@@ -3939,16 +3961,29 @@ draft_head_16k_stage1_kernel(
                     wg_g = og;
                 }
                 if (need_prob != 0u) {
+                    if (dice_prob_mode != 0u && dh16_better(s_wmrun[w], s_wmrun_gid[w], wg_m, wg_mg)) {
+                        wg_mg = s_wmrun_gid[w];
+                    }
                     dh16_online_ms_merge(s_wmrun[w], s_wsum[w], wg_m, wg_s);
+                } else if (dice_prob_mode != 0u) {
+                    if (dh16_better(s_wmrun[w], s_wmrun_gid[w], wg_m, wg_mg)) {
+                        wg_m = s_wmrun[w];
+                        wg_mg = s_wmrun_gid[w];
+                    }
                 }
             }
             const uint32_t slot = m_idx * num_part_wgs + wg_x;
             g_dh16_part_score[slot] = wg_sc;
             g_dh16_part_max[slot] = wg_raw;
             g_dh16_part_gid[slot] = wg_g;
-            if (need_prob != 0u) {
+            if (need_prob != 0u || dice_prob_mode != 0u) {
                 g_dh16_part_mrun[slot] = wg_m;
-                g_dh16_part_sum[slot] = wg_s;
+                if (dice_prob_mode != 0u) {
+                    g_dh16_part_mrun_gid[slot] = wg_mg;
+                }
+                if (need_prob != 0u) {
+                    g_dh16_part_sum[slot] = wg_s;
+                }
             }
         } else {
             float wg_v = s_wmax[0];
@@ -3987,7 +4022,7 @@ draft_head_16k_stage1_kernel(
 //   so BM=4 and BM=8 stay strictly <= 96 VGPRs (16 waves/SIMD = 100% occ, 0/0 spills).
 //   Runs the exact same per-token FMA chain in identical order -> 0-ULP parity!
 // ============================================================================
-template <draft_head_16k::WeightFormat FMT, uint32_t BM, bool DICE_MODE = false>
+template <draft_head_16k::WeightFormat FMT, uint32_t BM, bool DICE_MODE = false, bool DICE_FIX_MODE = false>
 __global__ void __launch_bounds__(kDh16ThreadsPerWg, 4)
 draft_head_16k_stage1_multi_kernel(
     const void* __restrict__ d_weights,
@@ -4011,6 +4046,7 @@ draft_head_16k_stage1_multi_kernel(
     int dice_row_seed_stride = 1,
     const float* __restrict__ d_logit_delta = nullptr)
 {
+    constexpr bool kDiceFix = DICE_MODE && DICE_FIX_MODE;
     if (dh16_early_stopped(d_early_stop)) return;
     using WF = draft_head_16k::WeightFormat;
     constexpr bool kIsExl3 = (FMT == WF::Exl3_6b || FMT == WF::Exl3_5b || FMT == WF::Exl3_4b);
@@ -4034,6 +4070,7 @@ draft_head_16k_stage1_multi_kernel(
     __shared__ float s_wmrun[BM][kDh16RowsPerWg];
     __shared__ float s_wsum[BM][kDh16RowsPerWg];
     __shared__ float s_wscore[DICE_MODE ? BM : 1u][DICE_MODE ? kDh16RowsPerWg : 1u];
+    __shared__ uint32_t s_wmrun_gid[kDiceFix ? BM : 1u][kDiceFix ? kDh16RowsPerWg : 1u];
     __shared__ uint64_t s_dice_seed[DICE_MODE ? BM : 1u];
     __shared__ float s_dice_invt[DICE_MODE ? BM : 1u];
     __shared__ int32_t s_dice_mhash[DICE_MODE ? BM : 1u];
@@ -4049,6 +4086,9 @@ draft_head_16k_stage1_multi_kernel(
             s_wsum[m][wave] = 0.0f;
             if constexpr (DICE_MODE) {
                 s_wscore[m][wave] = -INFINITY;
+            }
+            if constexpr (kDiceFix) {
+                s_wmrun_gid[m][wave] = kDh16InvalidGid;
             }
         }
     }
@@ -4123,15 +4163,37 @@ draft_head_16k_stage1_multi_kernel(
                     }
                     if constexpr (DICE_MODE) {
                         const float inv_t = s_dice_invt[m];
+                        const float scaled_val = (inv_t > 0.0f) ? (val * inv_t) : val;
+                        const float pval = kDiceFix ? scaled_val : val;
                         const float score = (inv_t > 0.0f)
-                            ? (val * inv_t + dh16_sampler_hash_gumbel(s_dice_seed[m], s_dice_mhash[m], gid))
+                            ? (scaled_val + dh16_sampler_hash_gumbel(s_dice_seed[m], s_dice_mhash[m], gid))
                             : val;
                         const float bs = s_wscore[m][wave];
                         const uint32_t bg = s_wgid[m][wave];
                         if (dh16_better(score, gid, bs, bg)) {
                             s_wscore[m][wave] = score;
-                            s_wmax[m][wave] = val;
+                            s_wmax[m][wave] = pval;
                             s_wgid[m][wave] = gid;
+                        }
+                        if (need_prob != 0u) {
+                            float mr = s_wmrun[m][wave];
+                            float sr = s_wsum[m][wave];
+                            if constexpr (kDiceFix) {
+                                uint32_t mgid = s_wmrun_gid[m][wave];
+                                if (dh16_better(pval, gid, mr, mgid)) {
+                                    s_wmrun_gid[m][wave] = gid;
+                                }
+                            }
+                            dh16_online_ms_update(pval, mr, sr);
+                            s_wmrun[m][wave] = mr;
+                            s_wsum[m][wave] = sr;
+                        } else if constexpr (kDiceFix) {
+                            float mr = s_wmrun[m][wave];
+                            uint32_t mgid = s_wmrun_gid[m][wave];
+                            if (dh16_better(pval, gid, mr, mgid)) {
+                                s_wmrun[m][wave] = pval;
+                                s_wmrun_gid[m][wave] = gid;
+                            }
                         }
                     } else {
                         const float bv = s_wmax[m][wave];
@@ -4140,13 +4202,13 @@ draft_head_16k_stage1_multi_kernel(
                             s_wmax[m][wave] = val;
                             s_wgid[m][wave] = gid;
                         }
-                    }
-                    if (need_prob != 0u) {
-                        float mr = s_wmrun[m][wave];
-                        float sr = s_wsum[m][wave];
-                        dh16_online_ms_update(val, mr, sr);
-                        s_wmrun[m][wave] = mr;
-                        s_wsum[m][wave] = sr;
+                        if (need_prob != 0u) {
+                            float mr = s_wmrun[m][wave];
+                            float sr = s_wsum[m][wave];
+                            dh16_online_ms_update(val, mr, sr);
+                            s_wmrun[m][wave] = mr;
+                            s_wsum[m][wave] = sr;
+                        }
                     }
                 }
             }
@@ -4374,6 +4436,7 @@ draft_head_16k_stage1_multi_kernel(
             float wg_raw = s_wmax[m][0];
             uint32_t wg_g = s_wgid[m][0];
             float wg_m = s_wmrun[m][0];
+            uint32_t wg_mg = kDiceFix ? s_wmrun_gid[m][0] : kDh16InvalidGid;
             float wg_s = (need_prob != 0u) ? s_wsum[m][0] : 0.0f;
             #pragma unroll
             for (uint32_t w = 1u; w < kDh16RowsPerWg; ++w) {
@@ -4385,14 +4448,30 @@ draft_head_16k_stage1_multi_kernel(
                     wg_g = og;
                 }
                 if (need_prob != 0u) {
+                    if constexpr (kDiceFix) {
+                        if (dh16_better(s_wmrun[m][w], s_wmrun_gid[m][w], wg_m, wg_mg)) {
+                            wg_mg = s_wmrun_gid[m][w];
+                        }
+                    }
                     dh16_online_ms_merge(s_wmrun[m][w], s_wsum[m][w], wg_m, wg_s);
+                } else if constexpr (kDiceFix) {
+                    if (dh16_better(s_wmrun[m][w], s_wmrun_gid[m][w], wg_m, wg_mg)) {
+                        wg_m = s_wmrun[m][w];
+                        wg_mg = s_wmrun_gid[m][w];
+                    }
                 }
             }
             const uint32_t slot = (m_base + m) * num_part_wgs + wg_x;
             g_dh16_part_score[slot] = wg_sc;
             g_dh16_part_max[slot] = wg_raw;
             g_dh16_part_gid[slot] = wg_g;
-            if (need_prob != 0u) {
+            if constexpr (kDiceFix) {
+                g_dh16_part_mrun[slot] = wg_m;
+                g_dh16_part_mrun_gid[slot] = wg_mg;
+                if (need_prob != 0u) {
+                    g_dh16_part_sum[slot] = wg_s;
+                }
+            } else if (need_prob != 0u) {
                 g_dh16_part_mrun[slot] = wg_m;
                 g_dh16_part_sum[slot] = wg_s;
             }
@@ -4566,26 +4645,86 @@ draft_head_16k_stage2_kernel(
     }
 }
 
-// W35-2: DICE Stage-2 global argmax over g_dh16_part_score + UNPERTURBED softmax prob
-//        expf(best_raw - m_run) / s_run of the chosen token (0 B LDS, 0 s_barrier).
+// W35-2 / W82 P0: DICE Stage-2 global argmax over g_dh16_part_score.
+//   dice_prob_mode == 0: legacy T=1 softmax prob expf(best_raw - m_run) / s_run of Gumbel winner, no min_p.
+//   dice_prob_mode == 1: exact min_p cutoff (cutoff = m_run + min_p_log over scaled pval = val * inv_t;
+//                        WG-winner filter + global unperturbed argmax m_run_gid fallback) and
+//                        temperature-scaled peak softmax prob 1 / s_run (= max_v q_T(v)) so valid
+//                        non-top-1 Gumbel wins are never killed by chain2=0.45.
 __global__ void __launch_bounds__(32)
 draft_head_16k_dice_stage2_kernel(
     uint32_t num_part_wgs,
     uint32_t need_prob,
     int32_t* __restrict__ d_argmax_global_out,
     float* __restrict__ d_prob_out,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const float* __restrict__ d_dice_inv_temps = nullptr,
+    float dice_inv_temp = 0.0f,
+    const float* __restrict__ d_dice_min_p_logs = nullptr,
+    float dice_min_p_log = -__builtin_huge_valf(),
+    uint32_t dice_prob_mode = 0u)
 {
     if (dh16_early_stopped(d_early_stop)) return;
     const uint32_t lane = threadIdx.x;
     const uint32_t m_idx = blockIdx.x;
     const uint32_t base = m_idx * num_part_wgs;
 
+    const float dice_inv_t_m = (d_dice_inv_temps != nullptr) ? d_dice_inv_temps[m_idx] : dice_inv_temp;
+    const float min_p_log_m = (d_dice_min_p_logs != nullptr) ? d_dice_min_p_logs[m_idx] : dice_min_p_log;
+
     float best_sc = -INFINITY;
     float best_raw = -INFINITY;
     uint32_t best_g = kDh16InvalidGid;
     float m_run = -INFINITY;
+    uint32_t m_run_gid = kDh16InvalidGid;
     float s_run = 0.0f;
+
+    auto apply_min_p_filter = [&]() {
+        const bool min_p_active =
+            (dice_prob_mode != 0u) && (dice_inv_t_m > 0.0f) &&
+            isfinite(min_p_log_m) && (min_p_log_m > -1e30f) && isfinite(m_run);
+        if (!min_p_active || best_g == kDh16InvalidGid) return;
+        const float cutoff = m_run + min_p_log_m;
+        if (best_raw >= cutoff) return;
+        float f_sc = -INFINITY;
+        float f_raw = -INFINITY;
+        uint32_t f_g = kDh16InvalidGid;
+        for (uint32_t i = lane; i < num_part_wgs; i += kWaveSize) {
+            const float praw = g_dh16_part_max[base + i];
+            const uint32_t pg = g_dh16_part_gid[base + i];
+            if (pg != kDh16InvalidGid && praw >= cutoff) {
+                const float psc = g_dh16_part_score[base + i];
+                if (dh16_better(psc, pg, f_sc, f_g)) {
+                    f_sc = psc;
+                    f_raw = praw;
+                    f_g = pg;
+                }
+            }
+        }
+        auto xor_filt = [&]<uint32_t PAT>() {
+            const float osc = wave32_xor_f32<PAT>(f_sc);
+            const float oraw = wave32_xor_f32<PAT>(f_raw);
+            const uint32_t og = wave32_xor_u32<PAT>(f_g);
+            if (dh16_better(osc, og, f_sc, f_g)) {
+                f_sc = osc;
+                f_raw = oraw;
+                f_g = og;
+            }
+        };
+        xor_filt.template operator()<0x041Fu>();
+        xor_filt.template operator()<0x081Fu>();
+        xor_filt.template operator()<0x101Fu>();
+        xor_filt.template operator()<0x201Fu>();
+        xor_filt.template operator()<0x401Fu>();
+        if (f_g != kDh16InvalidGid) {
+            best_sc = f_sc;
+            best_raw = f_raw;
+            best_g = f_g;
+        } else if (m_run_gid != kDh16InvalidGid) {
+            best_raw = m_run;
+            best_g = m_run_gid;
+        }
+    };
 
     if (need_prob == 0u) {
         for (uint32_t i = lane; i < num_part_wgs; i += kWaveSize) {
@@ -4594,14 +4733,35 @@ draft_head_16k_dice_stage2_kernel(
             if (dh16_better(ps, pg, best_sc, best_g)) {
                 best_sc = ps;
                 best_g = pg;
+                if (dice_prob_mode != 0u) {
+                    best_raw = g_dh16_part_max[base + i];
+                }
+            }
+            if (dice_prob_mode != 0u) {
+                const float pm = g_dh16_part_mrun[base + i];
+                const uint32_t pmg = g_dh16_part_mrun_gid[base + i];
+                if (dh16_better(pm, pmg, m_run, m_run_gid)) {
+                    m_run = pm;
+                    m_run_gid = pmg;
+                }
             }
         }
         auto xor_argmax = [&]<uint32_t PAT>() {
             const float os = wave32_xor_f32<PAT>(best_sc);
             const uint32_t og = wave32_xor_u32<PAT>(best_g);
+            const float oraw = (dice_prob_mode != 0u) ? wave32_xor_f32<PAT>(best_raw) : -INFINITY;
             if (dh16_better(os, og, best_sc, best_g)) {
                 best_sc = os;
                 best_g = og;
+                if (dice_prob_mode != 0u) best_raw = oraw;
+            }
+            if (dice_prob_mode != 0u) {
+                const float om = wave32_xor_f32<PAT>(m_run);
+                const uint32_t omg = wave32_xor_u32<PAT>(m_run_gid);
+                if (dh16_better(om, omg, m_run, m_run_gid)) {
+                    m_run = om;
+                    m_run_gid = omg;
+                }
             }
         };
         xor_argmax.template operator()<0x041Fu>();
@@ -4609,6 +4769,7 @@ draft_head_16k_dice_stage2_kernel(
         xor_argmax.template operator()<0x101Fu>();
         xor_argmax.template operator()<0x201Fu>();
         xor_argmax.template operator()<0x401Fu>();
+        apply_min_p_filter();
         if (lane == 0u) {
             d_argmax_global_out[m_idx] = (best_g == kDh16InvalidGid) ? -1 : static_cast<int32_t>(best_g);
         }
@@ -4626,6 +4787,12 @@ draft_head_16k_dice_stage2_kernel(
             best_raw = praw;
             best_g = pg;
         }
+        if (dice_prob_mode != 0u) {
+            const uint32_t pmg = g_dh16_part_mrun_gid[base + i];
+            if (dh16_better(pm, pmg, m_run, m_run_gid)) {
+                m_run_gid = pmg;
+            }
+        }
         dh16_online_ms_merge(pm, ps, m_run, s_run);
     }
 
@@ -4640,6 +4807,12 @@ draft_head_16k_dice_stage2_kernel(
         }
         const float om = wave32_xor_f32<PAT>(m_run);
         const float os = wave32_xor_f32<PAT>(s_run);
+        if (dice_prob_mode != 0u) {
+            const uint32_t omg = wave32_xor_u32<PAT>(m_run_gid);
+            if (dh16_better(om, omg, m_run, m_run_gid)) {
+                m_run_gid = omg;
+            }
+        }
         dh16_online_ms_merge(om, os, m_run, s_run);
     };
     xor_reduce_step.template operator()<0x041Fu>();
@@ -4648,12 +4821,16 @@ draft_head_16k_dice_stage2_kernel(
     xor_reduce_step.template operator()<0x201Fu>();
     xor_reduce_step.template operator()<0x401Fu>();
 
+    apply_min_p_filter();
+
     if (lane == 0u) {
         d_argmax_global_out[m_idx] = (best_g == kDh16InvalidGid) ? -1 : static_cast<int32_t>(best_g);
         if (d_prob_out != nullptr) {
             float prob = 0.0f;
             if (best_g != kDh16InvalidGid && isfinite(best_raw) && isfinite(m_run) && s_run > 0.0f) {
-                prob = expf(best_raw - m_run) / s_run;
+                prob = (dice_prob_mode != 0u)
+                    ? (1.0f / s_run)
+                    : (expf(best_raw - m_run) / s_run);
                 if (prob > 1.0f) prob = 1.0f;
                 if (prob < 0.0f) prob = 0.0f;
             }
@@ -5154,7 +5331,8 @@ inline hipError_t launch_dh16_stage1(
     const float* d_dice_inv_temps = nullptr,
     const int32_t* d_dice_pos_offsets = nullptr,
     int dice_row_seed_stride = 1,
-    const float* d_logit_delta = nullptr) noexcept
+    const float* d_logit_delta = nullptr,
+    uint32_t dice_prob_mode = 0u) noexcept
 {
     using WF = draft_head_16k::WeightFormat;
     const dim3 block(kDh16ThreadsPerWg, 1u, 1u);
@@ -5168,7 +5346,7 @@ inline hipError_t launch_dh16_stage1(
                     D, draft_vocab, need_prob, num_part_wgs,
                     mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
                     d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
-                    d_dice_inv_temps, d_dice_pos_offsets, d_logit_delta);
+                    d_dice_inv_temps, d_dice_pos_offsets, d_logit_delta, dice_prob_mode);
                 return hipGetLastError();
             }
         }
@@ -5178,13 +5356,25 @@ inline hipError_t launch_dh16_stage1(
             D, draft_vocab, need_prob, num_part_wgs,
             mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
             d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
-            d_dice_inv_temps, d_dice_pos_offsets, d_logit_delta);
+            d_dice_inv_temps, d_dice_pos_offsets, d_logit_delta, dice_prob_mode);
         return hipGetLastError();
     }
     if (chunk_m <= 4u) {
         const dim3 grid(num_part_wgs, 1u, 1u);
+        if constexpr (DICE_MODE) {
+            if (dice_prob_mode != 0u) {
+                hipLaunchKernelGGL(
+                    (draft_head_16k_stage1_multi_kernel<FMT, 4u, true, true>), grid, block, 0, stream,
+                    d_weights, d_row_scale, d_local_to_global, d_h_chunk,
+                    chunk_m, D, draft_vocab, need_prob, num_part_wgs,
+                    mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
+                    d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
+                    d_dice_inv_temps, d_dice_pos_offsets, dice_row_seed_stride, d_logit_delta);
+                return hipGetLastError();
+            }
+        }
         hipLaunchKernelGGL(
-            (draft_head_16k_stage1_multi_kernel<FMT, 4u, DICE_MODE>), grid, block, 0, stream,
+            (draft_head_16k_stage1_multi_kernel<FMT, 4u, DICE_MODE, false>), grid, block, 0, stream,
             d_weights, d_row_scale, d_local_to_global, d_h_chunk,
             chunk_m, D, draft_vocab, need_prob, num_part_wgs,
             mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
@@ -5193,8 +5383,20 @@ inline hipError_t launch_dh16_stage1(
         return hipGetLastError();
     }
     const dim3 grid(num_part_wgs, (chunk_m + 7u) >> 3, 1u);
+    if constexpr (DICE_MODE) {
+        if (dice_prob_mode != 0u) {
+            hipLaunchKernelGGL(
+                (draft_head_16k_stage1_multi_kernel<FMT, 8u, true, true>), grid, block, 0, stream,
+                d_weights, d_row_scale, d_local_to_global, d_h_chunk,
+                chunk_m, D, draft_vocab, need_prob, num_part_wgs,
+                mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
+                d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
+                d_dice_inv_temps, d_dice_pos_offsets, dice_row_seed_stride, d_logit_delta);
+            return hipGetLastError();
+        }
+    }
     hipLaunchKernelGGL(
-        (draft_head_16k_stage1_multi_kernel<FMT, 8u, DICE_MODE>), grid, block, 0, stream,
+        (draft_head_16k_stage1_multi_kernel<FMT, 8u, DICE_MODE, false>), grid, block, 0, stream,
         d_weights, d_row_scale, d_local_to_global, d_h_chunk,
         chunk_m, D, draft_vocab, need_prob, num_part_wgs,
         mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
@@ -5226,7 +5428,10 @@ int launch_draft_head_16k_dice_argmax_prob(
     const float* d_dice_inv_temps,
     const int32_t* d_dice_pos_offsets,
     int dice_row_seed_stride,
-    const float* d_logit_delta)
+    const float* d_logit_delta,
+    const float* d_dice_min_p_logs,
+    float dice_min_p_log,
+    uint32_t dice_prob_mode)
 #else
 int launch_draft_head_16k_dice_argmax_prob(
     const void* d_weights,
@@ -5248,7 +5453,10 @@ int launch_draft_head_16k_dice_argmax_prob(
     const float* d_dice_inv_temps,
     const int32_t* d_dice_pos_offsets,
     int dice_row_seed_stride,
-    const float* d_logit_delta)
+    const float* d_logit_delta,
+    const float* d_dice_min_p_logs,
+    float dice_min_p_log,
+    uint32_t dice_prob_mode)
 #endif
 {
     if (d_dice_row_seeds == nullptr) {
@@ -5300,6 +5508,7 @@ int launch_draft_head_16k_dice_argmax_prob(
         const uint64_t* seed_chunk = d_dice_row_seeds + static_cast<size_t>(m_base) * static_cast<size_t>(dice_row_seed_stride);
         const float* invt_chunk = (d_dice_inv_temps != nullptr) ? (d_dice_inv_temps + m_base) : nullptr;
         const int32_t* poff_chunk = (d_dice_pos_offsets != nullptr) ? (d_dice_pos_offsets + m_base) : nullptr;
+        const float* minp_chunk = (d_dice_min_p_logs != nullptr) ? (d_dice_min_p_logs + m_base) : nullptr;
         const float* delta_chunk = (d_logit_delta != nullptr)
             ? (d_logit_delta + static_cast<size_t>(m_base) * static_cast<size_t>(uV))
             : nullptr;
@@ -5311,49 +5520,49 @@ int launch_draft_head_16k_dice_argmax_prob(
                 err = launch_dh16_stage1<WF::Bf16, true>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk, chunk_m, uD, uV, need_prob, num_part_wgs,
                     uMaskRes, banned_tok, banned_tok2, stream, d_early_stop,
-                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk);
+                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk, dice_prob_mode);
                 break;
             case WF::Fp16:
                 err = launch_dh16_stage1<WF::Fp16, true>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk, chunk_m, uD, uV, need_prob, num_part_wgs,
                     uMaskRes, banned_tok, banned_tok2, stream, d_early_stop,
-                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk);
+                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk, dice_prob_mode);
                 break;
             case WF::Int8:
                 err = launch_dh16_stage1<WF::Int8, true>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk, chunk_m, uD, uV, need_prob, num_part_wgs,
                     uMaskRes, banned_tok, banned_tok2, stream, d_early_stop,
-                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk);
+                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk, dice_prob_mode);
                 break;
             case WF::Fp8E4M3:
                 err = launch_dh16_stage1<WF::Fp8E4M3, true>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk, chunk_m, uD, uV, need_prob, num_part_wgs,
                     uMaskRes, banned_tok, banned_tok2, stream, d_early_stop,
-                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk);
+                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk, dice_prob_mode);
                 break;
             case WF::Fp8E5M2:
                 err = launch_dh16_stage1<WF::Fp8E5M2, true>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk, chunk_m, uD, uV, need_prob, num_part_wgs,
                     uMaskRes, banned_tok, banned_tok2, stream, d_early_stop,
-                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk);
+                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk, dice_prob_mode);
                 break;
             case WF::Exl3_6b:
                 err = launch_dh16_stage1<WF::Exl3_6b, true>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk, chunk_m, uD, uV, need_prob, num_part_wgs,
                     uMaskRes, banned_tok, banned_tok2, stream, d_early_stop,
-                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk);
+                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk, dice_prob_mode);
                 break;
             case WF::Exl3_5b:
                 err = launch_dh16_stage1<WF::Exl3_5b, true>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk, chunk_m, uD, uV, need_prob, num_part_wgs,
                     uMaskRes, banned_tok, banned_tok2, stream, d_early_stop,
-                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk);
+                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk, dice_prob_mode);
                 break;
             case WF::Exl3_4b:
                 err = launch_dh16_stage1<WF::Exl3_4b, true>(
                     d_weights, d_row_scale, d_local_to_global, h_chunk, chunk_m, uD, uV, need_prob, num_part_wgs,
                     uMaskRes, banned_tok, banned_tok2, stream, d_early_stop,
-                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk);
+                    seed_chunk, dice_inv_temp, poff_base, invt_chunk, poff_chunk, dice_row_seed_stride, delta_chunk, dice_prob_mode);
                 break;
         }
         if (err != hipSuccess) {
@@ -5364,7 +5573,8 @@ int launch_draft_head_16k_dice_argmax_prob(
             dim3(chunk_m, 1u, 1u),
             dim3(kWaveSize, 1u, 1u),
             0, stream,
-            num_part_wgs, need_prob, argmax_chunk, prob_chunk, d_early_stop);
+            num_part_wgs, need_prob, argmax_chunk, prob_chunk, d_early_stop,
+            invt_chunk, dice_inv_temp, minp_chunk, dice_min_p_log, dice_prob_mode);
         if (hipGetLastError() != hipSuccess) {
             return -1;
         }

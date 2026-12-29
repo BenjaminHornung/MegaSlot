@@ -18,15 +18,27 @@
 namespace hf::any_order {
 
 enum class TailRole : uint8_t { None, Producer, Update };
+enum class TailUpdateKind : uint8_t { None, DualRead, WriteOnly, Decensor };
 
-// Parameter positions, checked against the kinds in kProducerKinds / kUpdateKinds.
+// Parameter positions, checked against the kinds in kProducerKinds / kUpdateKinds / kWriteOnlyKinds / kDecensorKinds.
 struct ProducerArgs { static constexpr int partials = 5, y_f32 = 6, M = 10, N = 12, k_grid = 13, d_early_stop = 14, tail = 16, lora = 17; };
 struct UpdateArgs {
     static constexpr int hi = 0, lo = 1, update = 2, extra = 3, write_logit = 4, retention_logit = 5, max_forget = 6, read1 = 7, norm1 = 8,
                          out1 = 9, read2 = 10, norm2 = 11, out2 = 12, M = 13, H = 14, num_res = 15, eps = 16, d_early_stop = 17;
 };
+struct WriteOnlyArgs {
+    static constexpr int hi = 0, lo = 1, update = 2, extra = 3, write_logit = 4, retention_logit = 5, max_forget = 6,
+                         M = 7, H = 8, num_res = 9, d_early_stop = 10;
+};
+struct DecensorArgs {
+    static constexpr int hi = 0, lo = 1, update = 2, extra = 3, write_logit = 4, retention_logit = 5, max_forget = 6,
+                         dec_dirs = 7, dec_taus = 8, dec_layer_w = 9, dec_mode_s = 10, K = 11, threshold_scale = 12,
+                         read1 = 13, norm1 = 14, out1 = 15, read2 = 16, norm2 = 17, out2 = 18, M = 19, eps = 20, d_early_stop = 21;
+};
 inline constexpr std::string_view kProducerKinds = "RRRRRWWWRVVVVVRVTT"; // R const pointer, W pointer, V value, T WideResTail / LoraTail
 inline constexpr std::string_view kUpdateKinds = "WWRRRRVRRWRRWVVVVR";
+inline constexpr std::string_view kWriteOnlyKinds = "WWRRRRVVVVR";
+inline constexpr std::string_view kDecensorKinds = "WWRRRRVRRRRVVRRWRRWVVR";
 
 inline bool has_kinds(const Signature& s, std::string_view want) noexcept {
     if (s.opaque || s.args.size() != want.size()) return false;
@@ -39,6 +51,13 @@ inline bool has_kinds(const Signature& s, std::string_view want) noexcept {
 struct ProducerCaps {
     bool has_tail = false;
     bool has_lora = false;
+};
+
+struct TailMatch {
+    TailRole role = TailRole::None;
+    TailUpdateKind update_kind = TailUpdateKind::None;
+    bool has_out1 = false;
+    bool has_out2 = false;
 };
 
 inline ProducerCaps tail_producer_caps(std::string_view dem, const Signature& s) {
@@ -63,19 +82,41 @@ inline ProducerCaps tail_producer_caps(std::string_view dem, const Signature& s)
     return caps;
 }
 
-inline TailRole tail_role(std::string_view dem, const Signature& s) {
+inline TailMatch tail_match(std::string_view dem, const Signature& s, bool w82_gaps = false) {
     if (dem.find("wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false>(") != std::string_view::npos ||
-        dem.find("wide_res_write_and_dual_read_h3072_r3_fp24_kernel(") != std::string_view::npos)
-        return has_kinds(s, kUpdateKinds) ? TailRole::Update : TailRole::None;
+        dem.find("wide_res_write_and_dual_read_h3072_r3_fp24_kernel(") != std::string_view::npos) {
+        return has_kinds(s, kUpdateKinds) ? TailMatch{TailRole::Update, TailUpdateKind::DualRead, true, true} : TailMatch{};
+    }
+    if (w82_gaps) {
+        // Wave-82 Patch-J G2: V4 write-only residual update.
+        if (dem.find("wide_res_write_f4_fp24_kernel<3, false>(") != std::string_view::npos) {
+            return has_kinds(s, kWriteOnlyKinds) ? TailMatch{TailRole::Update, TailUpdateKind::WriteOnly, false, false} : TailMatch{};
+        }
+        // Wave-82 Patch-J G1: Decensor-hotspot fused residual update (<true,true>, <true,false>, <false,false>).
+        if (dem.find("wide_res_write_decensor_and_dual_read_h3072_r3_fp24_kernel<true, true>(") != std::string_view::npos) {
+            return has_kinds(s, kDecensorKinds) ? TailMatch{TailRole::Update, TailUpdateKind::Decensor, true, true} : TailMatch{};
+        }
+        if (dem.find("wide_res_write_decensor_and_dual_read_h3072_r3_fp24_kernel<true, false>(") != std::string_view::npos) {
+            return has_kinds(s, kDecensorKinds) ? TailMatch{TailRole::Update, TailUpdateKind::Decensor, true, false} : TailMatch{};
+        }
+        if (dem.find("wide_res_write_decensor_and_dual_read_h3072_r3_fp24_kernel<false, false>(") != std::string_view::npos) {
+            return has_kinds(s, kDecensorKinds) ? TailMatch{TailRole::Update, TailUpdateKind::Decensor, false, false} : TailMatch{};
+        }
+    }
     // W80A P0-1: separate HAS_TAIL (Patch J) and HAS_LORA (Patch L) capabilities so slim (false,false)
     // kernels are rejected, (false,true) N=4096/12288 LoRA projections fuse Patch L only, and
     // (true,false) V4 early-stop N=3072 projections fuse Patch J only.
     const ProducerCaps caps = tail_producer_caps(dem, s);
-    return (caps.has_tail || caps.has_lora) ? TailRole::Producer : TailRole::None;
+    return (caps.has_tail || caps.has_lora) ? TailMatch{TailRole::Producer, TailUpdateKind::None, false, false} : TailMatch{};
+}
+
+inline TailRole tail_role(std::string_view dem, const Signature& s, bool w82_gaps = false) {
+    return tail_match(dem, s, w82_gaps).role;
 }
 
 struct TailInfo {
     TailRole role = TailRole::None;
+    TailUpdateKind update_kind = TailUpdateKind::None;
     const void* out = nullptr;         // producer: its result
     const void* in[2] = {};            // update: the two summands, the second one may be nullptr
     int rows = 0, blocks = 0;          // producer: 128-column blocks of the result
@@ -86,7 +127,9 @@ struct TailInfo {
 inline bool tail_early_stop_compatible(const void* p0_es, const void* p1_es, bool has_p1, const void* upd_es) noexcept {
     return p0_es == upd_es && (!has_p1 || p1_es == upd_es);
 }
-inline TailInfo tail_info(TailRole role, void* const* args) {
+inline TailInfo tail_info(TailRole role, void* const* args,
+                          TailUpdateKind update_kind = TailUpdateKind::DualRead,
+                          bool dec_has_out1 = true, bool dec_has_out2 = true) {
     const auto ptr = [&](int i) { return *static_cast<const void* const*>(args[i]); };
     const auto num = [&](int i) { return *static_cast<const int*>(args[i]); };
     TailInfo t;
@@ -99,14 +142,42 @@ inline TailInfo tail_info(TailRole role, void* const* args) {
         t.early_stop = ptr(A::d_early_stop);
         t.role = role;
     } else if (role == TailRole::Update) {
-        using A = UpdateArgs;
-        if (num(A::H) != kWideResTailH || num(A::num_res) != kWideResTailStreams || num(A::M) < 1 || !ptr(A::update) ||
-            !ptr(A::write_logit) || !ptr(A::retention_logit) || !ptr(A::read1) || !ptr(A::out1)) return t;
-        t.in[0] = ptr(A::update);
-        t.in[1] = ptr(A::extra);
-        t.rows = num(A::M);
-        t.early_stop = ptr(A::d_early_stop);
-        t.role = role;
+        if (update_kind == TailUpdateKind::WriteOnly) {
+            using A = WriteOnlyArgs;
+            if (num(A::H) != kWideResTailH || num(A::num_res) != kWideResTailStreams || num(A::M) < 1 ||
+                !ptr(A::hi) || !ptr(A::lo) || !ptr(A::update) || !ptr(A::write_logit) || !ptr(A::retention_logit)) return t;
+            t.in[0] = ptr(A::update);
+            t.in[1] = ptr(A::extra);
+            t.rows = num(A::M);
+            t.early_stop = ptr(A::d_early_stop);
+            t.role = role;
+            t.update_kind = update_kind;
+        } else if (update_kind == TailUpdateKind::Decensor) {
+            using A = DecensorArgs;
+            const int K = num(A::K);
+            if (num(A::M) < 1 || K < 1 || K > 4 ||
+                !ptr(A::hi) || !ptr(A::lo) || !ptr(A::update) || !ptr(A::write_logit) || !ptr(A::retention_logit) ||
+                !ptr(A::dec_dirs) || !ptr(A::dec_taus) || !ptr(A::dec_layer_w) || !ptr(A::dec_mode_s)) return t;
+            if (dec_has_out1 && (!ptr(A::read1) || !ptr(A::out1))) return t;
+            if (!dec_has_out1 && (ptr(A::out1) || ptr(A::out2))) return t;
+            if (dec_has_out2 && (!dec_has_out1 || !ptr(A::read2) || !ptr(A::out2))) return t;
+            t.in[0] = ptr(A::update);
+            t.in[1] = ptr(A::extra);
+            t.rows = num(A::M);
+            t.early_stop = ptr(A::d_early_stop);
+            t.role = role;
+            t.update_kind = update_kind;
+        } else {
+            using A = UpdateArgs;
+            if (num(A::H) != kWideResTailH || num(A::num_res) != kWideResTailStreams || num(A::M) < 1 || !ptr(A::update) ||
+                !ptr(A::write_logit) || !ptr(A::retention_logit) || !ptr(A::read1) || !ptr(A::out1)) return t;
+            t.in[0] = ptr(A::update);
+            t.in[1] = ptr(A::extra);
+            t.rows = num(A::M);
+            t.early_stop = ptr(A::d_early_stop);
+            t.role = role;
+            t.update_kind = TailUpdateKind::DualRead;
+        }
     }
     return t;
 }
@@ -118,6 +189,38 @@ inline WideResTail make_tail(void* const* a, uint32_t* arrivals, int total) {
     get(t.update, A::update); get(t.extra_update, A::extra); get(t.write_logit, A::write_logit); get(t.retention_logit, A::retention_logit);
     get(t.read_logit1, A::read1); get(t.norm_w1, A::norm1); get(t.read_logit2, A::read2); get(t.norm_w2, A::norm2);
     get(t.max_forget, A::max_forget); get(t.eps, A::eps); get(t.rows, A::M); get(t.H, A::H);
+    t.arrivals = arrivals;
+    t.total = total;
+    return t;
+}
+inline WideResTail make_tail_write_only(void* const* a, uint32_t* arrivals, int total) {
+    using A = WriteOnlyArgs;
+    WideResTail t;
+    const auto get = [&](auto& field, int i) { std::memcpy(&field, a[i], sizeof(field)); };
+    get(t.streams_hi, A::hi); get(t.streams_lo, A::lo);
+    get(t.update, A::update); get(t.extra_update, A::extra); get(t.write_logit, A::write_logit); get(t.retention_logit, A::retention_logit);
+    get(t.max_forget, A::max_forget); get(t.rows, A::M); get(t.H, A::H);
+    t.arrivals = arrivals;
+    t.total = total;
+    return t;
+}
+inline WideResDecensorDesc tail_decensor_desc(void* const* a) {
+    using A = DecensorArgs;
+    WideResDecensorDesc d;
+    const auto get = [&](auto& field, int i) { std::memcpy(&field, a[i], sizeof(field)); };
+    get(d.dirs, A::dec_dirs); get(d.taus, A::dec_taus); get(d.layer_w, A::dec_layer_w); get(d.mode_s, A::dec_mode_s);
+    get(d.K, A::K); get(d.threshold_scale, A::threshold_scale);
+    return d;
+}
+inline WideResTail make_tail_decensor(void* const* a, uint32_t* arrivals, int total) {
+    using A = DecensorArgs;
+    WideResTail t;
+    const auto get = [&](auto& field, int i) { std::memcpy(&field, a[i], sizeof(field)); };
+    get(t.streams_hi, A::hi); get(t.streams_lo, A::lo); get(t.out1, A::out1); get(t.out2, A::out2);
+    get(t.update, A::update); get(t.extra_update, A::extra); get(t.write_logit, A::write_logit); get(t.retention_logit, A::retention_logit);
+    get(t.read_logit1, A::read1); get(t.norm_w1, A::norm1); get(t.read_logit2, A::read2); get(t.norm_w2, A::norm2);
+    get(t.max_forget, A::max_forget); get(t.eps, A::eps); get(t.rows, A::M);
+    t.H = kWideResTailHDecensor;
     t.arrivals = arrivals;
     t.total = total;
     return t;
