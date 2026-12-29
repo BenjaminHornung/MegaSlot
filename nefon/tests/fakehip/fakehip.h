@@ -28,7 +28,10 @@ struct Op {
     const void* tail_counter = nullptr;                      // set if a residual update runs as the tail of this kernel
     int tail_total = 0;                                      // column blocks that have to arrive before it runs
     std::vector<std::pair<const void*, bool>> tail_args;     // its buffers, true = written
+    std::string lora;                                        // set if LoRA stage 2 runs as the tail of this kernel (LoraTail), see fakehip.cpp
+    std::vector<std::pair<const void*, bool>> lora_args;     // its buffers, true = written
     std::vector<std::pair<const void*, bool>> args;  // pointer, written
+    std::shared_ptr<const std::vector<Op>> original; // Graph: the capture this graph was sorted from, nullptr = it was not sorted
 };
 void start();
 std::vector<Op> stop();

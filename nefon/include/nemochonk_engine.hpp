@@ -3034,6 +3034,7 @@ private:
     v4_nested::M2FfnMode v4_prefill_m2_ffn_mode_ = v4_nested::M2FfnMode::Full;
     float v4_halt_tau_ = 0.0f;
     float v4_micro_skip_tau_ = 0.0f;
+    bool v4_bank_bf16_ = false;
     v4_nested::V4MicroBankDevice v4_bank_micro_{};
     // Optional PostHocHaltHead device weights (null unless the adapter carries them).
     void* d_v4_halt_base_ = nullptr;

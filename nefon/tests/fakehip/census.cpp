@@ -85,7 +85,7 @@ static void dump(const char* path, const std::vector<fh::Op>& ops) {
         if (p >= (char*)it->p + it->n) return other();
         return it->tag + "+" + std::to_string((char*)p - (char*)it->p);
     };
-    for (auto& o : ops) {
+    const auto row = [&](FILE* f, const fh::Op& o) {
         fprintf(f, "%d\t%s\t%d\t%ld\t%zu", (int)o.kind, (o.any_order ? "~" + o.name : o.name).c_str(), (int)o.in_graph,
                 (long)o.grid[0] * o.grid[1] * o.grid[2], o.bytes);
         if (o.kind == fh::Op::Kernel)
@@ -99,8 +99,21 @@ static void dump(const char* path, const std::vector<fh::Op>& ops) {
             fprintf(f, "\tT%p:%d", o.tail_counter, o.tail_total);
             for (auto& a : o.tail_args) fprintf(f, "\t%c%p|%s%s", a.second ? 'w' : 'r', a.first, fh::is_host(a.first) ? "HOST" : "", reg(a.first).c_str());
         }
+        if (o.kind == fh::Op::Kernel && !o.lora.empty()) { // q, u: buffers of the fused LoRA stage 2, read and written
+            fprintf(f, "\t%s", o.lora.c_str());
+            for (auto& a : o.lora_args) fprintf(f, "\t%c%p|%s%s", a.second ? 'u' : 'q', a.first, fh::is_host(a.first) ? "HOST" : "", reg(a.first).c_str());
+        }
         if (o.kind == fh::Op::Kernel) fprintf(f, "\t#%ld", o.seq);
         fputc('\n', f);
+    };
+    for (auto& o : ops) row(f, o);
+    fclose(f);
+    f = fopen((std::string(path) + ".orig").c_str(), "w"); // the graphs before they were sorted, for ordercheck.py
+    if (!f) return;
+    for (auto& o : ops) {
+        if (o.kind != fh::Op::Graph) continue;
+        row(f, o);
+        if (o.original) for (auto& q : *o.original) row(f, q);
     }
     fclose(f);
 }

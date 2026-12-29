@@ -39,14 +39,36 @@ __device__ __forceinline__ void pack(float4 v, ushort4& h, uchar4& l) {
 }
 
 // Address = uniform base + 32-bit offset of the lane + constant. The compiler can then keep the base in scalar registers and
-// needs three vector registers for all addresses of a row instead of two for each access.
+// needs three vector registers for all addresses of a row instead of two for each access. The pointers come out of a struct, so the
+// compiler does not know that they are global addresses. The cast tells it, otherwise it uses the slower flat instructions.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+template <int BYTES> struct Raw;
+template <> struct Raw<4> { typedef uint32_t type; };
+template <> struct Raw<8> { typedef uint32_t type __attribute__((ext_vector_type(2))); };
+template <> struct Raw<16> { typedef uint32_t type __attribute__((ext_vector_type(4))); };
+#endif
 template <typename T>
 __device__ __forceinline__ T load(const void* base, uint32_t lane_off, int c) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    typedef typename Raw<sizeof(T)>::type R;
+    const R r = *(const __attribute__((address_space(1))) R*)((const __attribute__((address_space(1))) char*)base + lane_off + c);
+    T v;
+    __builtin_memcpy(&v, &r, sizeof(T));
+    return v;
+#else
     return *reinterpret_cast<const T*>(reinterpret_cast<const char*>(base) + lane_off + c);
+#endif
 }
 template <typename T>
 __device__ __forceinline__ void store(void* base, uint32_t lane_off, int c, T v) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    typedef typename Raw<sizeof(T)>::type R;
+    R r;
+    __builtin_memcpy(&r, &v, sizeof(T));
+    *(__attribute__((address_space(1))) R*)((__attribute__((address_space(1))) char*)base + lane_off + c) = r;
+#else
     *reinterpret_cast<T*>(reinterpret_cast<char*>(base) + lane_off + c) = v;
+#endif
 }
 // A value that is the same in all lanes, moved to a scalar register.
 __device__ __forceinline__ float uniform(float v) {
@@ -86,8 +108,8 @@ __device__ __forceinline__ void run_rows(
     __shared__ float s_red1[8];
     __shared__ float s_red2[8];
     if (tid < R) {
-        const float w = write_logit[tid], r = retention_logit[tid], a = read_logit1[tid];
-        const float b = HAS_OUT2 ? read_logit2[tid] : 0.0f;
+        const float w = load<float>(write_logit, tid * 4u, 0), r = load<float>(retention_logit, tid * 4u, 0), a = load<float>(read_logit1, tid * 4u, 0);
+        const float b = HAS_OUT2 ? load<float>(read_logit2, tid * 4u, 0) : 0.0f;
         s_gate[0][tid] = 2.0f * sigmoid(w);
         s_gate[1][tid] = 1.0f - max_forget * sigmoid_neg(r);
         s_gate[2][tid] = sigmoid(a);
@@ -195,19 +217,19 @@ __device__ __forceinline__ void run(const WideResTail& t, int m0, int m1) {
                         t.read_logit1, t.norm_w1, t.out1, nullptr, nullptr, nullptr, m0, m1, t.H, t.eps);
 }
 
-// The tail of a projection. Called by the workgroup that has just stored one finished 128-column block. The one that finishes the
-// last block of all projections feeding this update runs the update for every row.
-__device__ __forceinline__ void arrive_and_run(const WideResTail& t) {
+// The tail of a projection. Called by the workgroup that has just stored `done` finished 128-column blocks, at least one. The one
+// that finishes the last block of all projections feeding this update runs the update for every row.
+__device__ __forceinline__ void arrive_and_run(const WideResTail& t, unsigned int done = 1u) {
     __syncthreads(); // all waves of this group have stored their part of the result
     __shared__ int s_go;
     if (threadIdx.x == 0) {
 #if defined(__HIP_PLATFORM_AMD__)
-        const unsigned int old = __scoped_atomic_fetch_add(t.arrivals, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        const unsigned int old = __scoped_atomic_fetch_add(t.arrivals, done, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
 #else
         __threadfence();
-        const unsigned int old = atomicAdd(t.arrivals, 1u);
+        const unsigned int old = atomicAdd(t.arrivals, done);
 #endif
-        s_go = old + 1u == static_cast<unsigned int>(t.total);
+        s_go = old + done == static_cast<unsigned int>(t.total);
         if (s_go) {
 #if defined(__HIP_PLATFORM_AMD__)
             __scoped_atomic_store_n(t.arrivals, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);

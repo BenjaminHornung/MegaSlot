@@ -43,10 +43,12 @@ std::unordered_map<const void*, KInfo>& kernels_() {
 #define kernels kernels_()
 struct GraphImpl {
     std::vector<Op> ops;
+    std::shared_ptr<const std::vector<Op>> original;
 };
 struct StreamImpl {
     bool cap = false;
     GraphImpl* g = nullptr;
+    GraphImpl* last = nullptr; // captured before, neither instantiated nor destroyed yet
     int id = 0;
 };
 StreamImpl null_stream;
@@ -144,7 +146,9 @@ static std::vector<char> parse_args(const std::string& dem) {
                 r.push_back(cur.find("Exl3MultiKernelArgs") != std::string::npos ? 'm'
                             : cur.find("BatchGdpDeltaOut") != std::string::npos  ? 'b'
                             : cur.find("Exl3GroupPlanView") != std::string::npos ? 'g'
+                            : cur.find("Fp8MultiM1Args") != std::string::npos    ? 'f'
                             : cur.find("WideResTail") != std::string::npos       ? 't'
+                            : cur.find("LoraTail") != std::string::npos          ? 'l'
                             : cur.find('*') == std::string::npos
                                 ? 'v'
                                 : (cur.find(" const*") != std::string::npos ? 'c' : 'w'));
@@ -322,6 +326,37 @@ static hipError_t launch_impl(const void* f, dim3 g, dim3 b, void** args, hipStr
                     o.tail_counter = q[0];
                     o.tail_total = v[2]; // max_forget, eps, total, rows, H
                 }
+            } else if (it->second.ptr[i] == 'l') { // LoRA stage 2 that runs as the tail of this kernel (LoraTail)
+                struct { void *arrivals, *done, *table[3], *x, *h, *y, *suh, *rotated, *phase; float clamp; int slot, M, in, out, stride, groups, kind; } t;
+                static_assert(sizeof(t) == 120);
+                std::memcpy(&t, args[i], sizeof(t));
+                const bool stage1 = o.name.find("nefon_lora_stage1_kernel") != std::string::npos;
+                if (t.arrivals && (stage1 || o.name.find("exl3_splitk_f32_lds_kernel") != std::string::npos)) {
+                    if (stage1) {
+                        for (void* q : t.table) add(q, false);
+                        add(t.x, false);
+                        add(t.h, true);
+                        add(t.phase, false);
+                    }
+                    for (auto [q, w] : {std::pair<void*, bool>{t.table[0], false}, {t.table[1], false}, {t.table[2], false}, {t.h, false}, {t.y, true},
+                                        {t.suh, false}, {t.rotated, true}, {t.phase, false}})
+                        if (q) o.lora_args.push_back({q, w});
+                    // L<counters>:<1 stage 1, 0 projection>:slot:kind:M:in:out:stride:groups:<partial sums>:<bytes>
+                    const void* part = stage1 ? nullptr : *static_cast<void**>(args[5]);
+                    const long bytes = stage1 ? 0 : 4L * *static_cast<int*>(args[10]) * *static_cast<int*>(args[12]) * *static_cast<int*>(args[13]);
+                    char b[256];
+                    std::snprintf(b, sizeof(b), "L%p:%d:%d:%d:%d:%d:%d:%d:%d:%p:%ld", t.arrivals, stage1, t.slot, t.kind, t.M, t.in, t.out, t.stride, t.groups, part, bytes);
+                    o.lora = b;
+                }
+            } else if (it->second.ptr[i] == 'f') { // Fp8MultiM1Args
+                const char* q = static_cast<const char*>(args[i]);
+                int n;
+                std::memcpy(&n, q + 384, 4);
+                for (int k = 0; k < n; ++k) {
+                    void* t[4];
+                    std::memcpy(t, q + 48 * k, 32);
+                    for (int j = 0; j < 4; ++j) if (t[j]) add(t[j], j == 3);
+                }
             } else if (it->second.ptr[i] == 'g') {
                 void* const* q = static_cast<void* const*>(args[i]);
                 for (int k = 0; k < 7; ++k) add(q[k], false);
@@ -335,12 +370,13 @@ static hipError_t launch_impl(const void* f, dim3 g, dim3 b, void** args, hipStr
     static long seq = 0;
     if (auto q = seq_of.find(o.nargs > 0 ? args[0] : nullptr); q != seq_of.end()) o.seq = q->second;
     else o.seq = ++seq;
-    // Kernels that count finished workgroups in g_exl3_splitk_done[done_bank], the last argument in front of a WideResTail.
+    // Kernels that count finished workgroups in g_exl3_splitk_done[done_bank], the last argument in front of the tails.
     if (o.nargs > 0 && (o.name.find("exl3_splitk_f32_lds_kernel") != std::string::npos ||
                         o.name.find("exl3_rmsnorm_splitk_f32_lds_kernel") != std::string::npos ||
                         o.name.find("exl3_multi_splitk_f32_lds_kernel") != std::string::npos)) {
         const auto& kp = it->second.ptr;
-        const size_t at = kp.back() == 't' ? kp.size() - 2 : kp.size() - 1;
+        size_t at = kp.size() - 1;
+        while (at > 0 && (kp[at] == 't' || kp[at] == 'l')) --at;
         if (kp[at] == 'v') o.bank = *static_cast<const int*>(args[at]);
     }
     if (on_launch) on_launch(o, args);
@@ -361,7 +397,7 @@ static hipError_t launch_impl(const void* f, dim3 g, dim3 b, void** args, hipStr
         o.copy->bytes.reserve(kp.size());
         for (size_t i = 0; i < kp.size(); ++i) {
             const char* a = static_cast<const char*>(args[i]);
-            o.copy->bytes.emplace_back(a, a + (kp[i] == 'm' ? 304 : kp[i] == 'g' ? 56 : kp[i] == 't' ? 128 : kp[i] == 'b' ? 40 : kp[i] == 'v' ? 4 : 8));
+            o.copy->bytes.emplace_back(a, a + (kp[i] == 'm' ? 304 : kp[i] == 'f' ? 392 : kp[i] == 'g' ? 56 : kp[i] == 't' ? 128 : kp[i] == 'l' ? 120 : kp[i] == 'b' ? 40 : kp[i] == 'v' ? 4 : 8));
             o.copy->bytes.back().resize(512);
             o.copy->ptr.push_back(o.copy->bytes.back().data());
         }
@@ -491,9 +527,19 @@ hipError_t hipStreamBeginCapture(hipStream_t s, hipStreamCaptureMode) {
     p->g = new GraphImpl;
     return hipSuccess;
 }
+static std::unordered_map<GraphImpl*, StreamImpl*> last_of;
+static void not_last(GraphImpl* g) {
+    if (auto it = last_of.find(g); it != last_of.end()) {
+        if (it->second->last == g) it->second->last = nullptr;
+        last_of.erase(it);
+    }
+}
 hipError_t hipStreamEndCapture(hipStream_t s, hipGraph_t* g) {
     auto* p = S(s);
     p->cap = false;
+    if (p->last) p->g->original = std::make_shared<const std::vector<Op>>(p->last->ops); // captured a second time
+    p->last = p->g;
+    last_of[p->g] = p;
     *g = reinterpret_cast<hipGraph_t>(p->g);
     p->g = nullptr;
     return hipSuccess;
@@ -507,6 +553,7 @@ hipError_t hipStreamGetCaptureInfo(hipStream_t s, hipStreamCaptureStatus* st, un
     return hipStreamIsCapturing(s, st);
 }
 hipError_t hipGraphInstantiate(hipGraphExec_t* e, hipGraph_t g, hipGraphNode_t*, char*, size_t) {
+    not_last(reinterpret_cast<GraphImpl*>(g));
     auto* x = new GraphImpl(*reinterpret_cast<GraphImpl*>(g));
     *e = reinterpret_cast<hipGraphExec_t>(x);
     return hipSuccess;
@@ -515,6 +562,7 @@ hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t* e, hipGraph_t g, unsigne
     return hipGraphInstantiate(e, g, nullptr, nullptr, 0);
 }
 hipError_t hipGraphDestroy(hipGraph_t g) {
+    not_last(reinterpret_cast<GraphImpl*>(g));
     delete reinterpret_cast<GraphImpl*>(g);
     return hipSuccess;
 }
@@ -530,6 +578,7 @@ hipError_t hipGraphLaunch(hipGraphExec_t e, hipStream_t s) {
     o.kind = Op::Graph;
     o.name = "hipGraphLaunch";
     o.bytes = g->ops.size();
+    o.original = g->original;
     push(s, std::move(o));
     for (Op n : g->ops) {
         n.in_graph = true;

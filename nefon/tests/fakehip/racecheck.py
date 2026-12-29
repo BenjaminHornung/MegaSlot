@@ -45,6 +45,8 @@ def update_id(fields, kinds):  # buffers of a residual update, independent of wh
 
 def check(path, ref=None, verbose=True):
     rows = [l.rstrip("\n").split("\t") for l in open(path)]
+    if any(re.match(r"L0x", a) for f in rows for a in f[5:]):
+        return [("this graph has LoRA tails", "", "use ordercheck.py")]
     bad, sizes, n, elided, fences, open_ = [], collections.Counter(), 0, 0, 0, False
     grp, last_w, last_any, moved, top, crews, tails, updates = [], {}, {}, 0, 0, {}, 0, collections.Counter()
 

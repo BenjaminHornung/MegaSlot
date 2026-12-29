@@ -20,12 +20,12 @@ namespace hf::any_order {
 enum class TailRole : uint8_t { None, Producer, Update };
 
 // Parameter positions, checked against the kinds in kProducerKinds / kUpdateKinds.
-struct ProducerArgs { static constexpr int y_f32 = 6, M = 10, N = 12, d_early_stop = 14, tail = 16; };
+struct ProducerArgs { static constexpr int partials = 5, y_f32 = 6, M = 10, N = 12, k_grid = 13, d_early_stop = 14, tail = 16, lora = 17; };
 struct UpdateArgs {
     static constexpr int hi = 0, lo = 1, update = 2, extra = 3, write_logit = 4, retention_logit = 5, max_forget = 6, read1 = 7, norm1 = 8,
                          out1 = 9, read2 = 10, norm2 = 11, out2 = 12, M = 13, H = 14, num_res = 15, eps = 16, d_early_stop = 17;
 };
-inline constexpr std::string_view kProducerKinds = "RRRRRWWWRVVVVVRVT"; // R const pointer, W pointer, V value, T WideResTail
+inline constexpr std::string_view kProducerKinds = "RRRRRWWWRVVVVVRVTT"; // R const pointer, W pointer, V value, T WideResTail / LoraTail
 inline constexpr std::string_view kUpdateKinds = "WWRRRRVRRWRRWVVVVR";
 
 inline bool has_kinds(const Signature& s, std::string_view want) noexcept {
@@ -69,7 +69,7 @@ inline TailInfo tail_info(TailRole role, void* const* args) {
     TailInfo t;
     if (role == TailRole::Producer) {
         using A = ProducerArgs;
-        if (ptr(A::d_early_stop) || !ptr(A::y_f32) || num(A::N) != kWideResTailH || num(A::M) < 1) return t;
+        if (ptr(A::d_early_stop) || !ptr(A::y_f32) || num(A::N) < 128 || num(A::N) % 128 != 0 || num(A::M) < 1) return t;
         t.out = ptr(A::y_f32);
         t.rows = num(A::M);
         t.blocks = num(A::N) >> 7;
@@ -154,7 +154,7 @@ inline std::vector<Fusion> find_tails(const std::vector<PlanItem>& items, const 
             for (size_t j = t; j-- > 0;) {
                 if (!items[j].known) break; // nothing moves across a copy or an unknown kernel
                 if (info[j].role == TailRole::Producer && info[j].out == info[t].in[k]) {
-                    if (info[j].rows == info[t].rows && !used[j]) p[k] = static_cast<int>(j);
+                    if (info[j].rows == info[t].rows && info[j].blocks * 128 == kWideResTailH && !used[j]) p[k] = static_cast<int>(j);
                     break;
                 }
             }
@@ -256,6 +256,8 @@ inline std::vector<PlanItem> apply_tails(const std::vector<PlanItem>& items, con
         }
         if (f.first >= 0) l.soft = place[static_cast<size_t>(f.first)];
     }
+    for (PlanItem& it : out)
+        if (it.soft_lora >= 0) it.soft_lora = place[static_cast<size_t>(it.soft_lora)];
     return out;
 }
 

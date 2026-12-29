@@ -1,5 +1,6 @@
 #include "nemochonk_quant.cuh"
 #include "env_compat.hpp"
+#include "graph_any_order.hpp"
 #include "nemochonk_q4_trunk.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "nontemporal_load.cuh"
@@ -696,6 +697,9 @@ struct Fp8MultiM1Args {
     int count;
     float clamp_scale;
 };
+// Native-Linux pack: the graph pass reads the buffers of this kernel out of the struct (include/graph_any_order.hpp).
+static_assert(sizeof(Fp8MultiM1Proj) == any_order::kFp8MultiProj && offsetof(Fp8MultiM1Proj, y) == 8 * any_order::kFp8MultiReads &&
+              kFp8LinearMultiM1Max == any_order::kFp8MultiMax && offsetof(Fp8MultiM1Args, count) == any_order::kFp8MultiProj * any_order::kFp8MultiMax);
 
 // 16-byte load tagged as global memory (pointers inside by-value structs lose the kernarg inference).
 template <bool NT>

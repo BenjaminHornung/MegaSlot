@@ -24,12 +24,35 @@
 #include <unordered_map>
 
 #include "env_compat.hpp"
+#include "graph_lora_fusion.hpp"
 #include "graph_tail_fusion.hpp"
+#include "lora_rows.cuh"
 
 __global__ void nefon_any_order_fence_kernel() {}
 // Native-Linux pack / J: one counter per fused residual update, zero between uses. Two updates never overlap, both write the
 // streams, so 64 are plenty.
 __device__ uint32_t g_tail_arrivals[64] = {};
+
+// Native-Linux pack / L: one window per LoRA target, used in turn. Counters are zero between uses, [kLoraTailMaxBlocks] counts the
+// workgroups of stage 1.
+__device__ uint32_t g_lora_counters[hf::any_order::kLoraWindows][128] = {};
+__device__ float g_lora_h[hf::any_order::kLoraWindows][hf::any_order::kLoraWindowFloats];
+static_assert(hf::kLoraTailMaxBlocks < 128);
+
+// Stage 1 with all its loads issued at once, and the part of stage 2 that is left when the projection was faster.
+enum : int { kS1Bf16Wide, kS1Bf16Rows1, kS1Bf16Rows4, kS1Bf16Rows8, kS1Int8Rows1, kS1Int8Rows4, kS1Int8Rows8 };
+template <int V>
+__global__ __launch_bounds__(256) void nefon_lora_stage1_kernel(hf::LoraTail lora, hf::WideResTail next) {
+    const int group = blockIdx.x;
+    if constexpr (V == kS1Bf16Wide) hf::lora_rows::stage1_bf16<true, 1, 4>(lora, group);
+    else if constexpr (V == kS1Bf16Rows1) hf::lora_rows::stage1_bf16<false, 1, 4>(lora, group);
+    else if constexpr (V == kS1Bf16Rows4) hf::lora_rows::stage1_bf16<false, 4, 2>(lora, group);
+    else if constexpr (V == kS1Bf16Rows8) hf::lora_rows::stage1_bf16<false, 8, 1>(lora, group);
+    else if constexpr (V == kS1Int8Rows1) hf::lora_rows::stage1_int8<1, 3>(lora, group);
+    else if constexpr (V == kS1Int8Rows4) hf::lora_rows::stage1_int8<4, 3>(lora, group);
+    else hf::lora_rows::stage1_int8<8, 1>(lora, group);
+    hf::lora_rows::finish_stage1(lora, 0, next, sizeof(hf::LoraTail));
+}
 
 extern "C" {
 hipError_t __real_hipLaunchKernel(const void*, dim3, dim3, void**, size_t, hipStream_t);
@@ -54,20 +77,42 @@ struct Recorded {
     const void* src = nullptr;
     int arg = 0;                    // copy kind or memset value, or the counter bank the engine chose for a kernel
     TailRole role = TailRole::None; // kernel
+    const LoraLayout* lora = nullptr;
 };
-// Argument list with another counter bank. Points into `args`, so use it before those go away.
+// What a kernel gets instead of its own arguments. nullptr = no change.
+struct Change {
+    WideResTail* tail = nullptr;    // projection
+    LoraTail* lora = nullptr;       // projection, or a stage-1 kernel that is replaced
+    float* partials = nullptr;      // projection
+    float* h = nullptr;             // LoRA kernel that stays, at h_arg
+    int h_arg = -1;
+};
+// Argument list with another counter bank and the changes above. Points into `args`, so use it before those go away.
 struct BankArgs {
     std::vector<void*> v;
     int bank = 0;
-    void** with(const Signature& s, void** args, int b, WideResTail* tail = nullptr) {
-        if (s.bank_arg < 0) return args;
+    float *partials = nullptr, *h = nullptr;
+    void** with(const Signature& s, void** args, int b, const Change& c = {}) {
+        if (s.bank_arg < 0 && !c.h) return args;
         v.assign(args, args + s.args.size());
-        bank = b;
-        v[static_cast<size_t>(s.bank_arg)] = &bank;
-        if (tail) v[ProducerArgs::tail] = tail;
+        if (s.bank_arg >= 0) {
+            bank = b;
+            v[static_cast<size_t>(s.bank_arg)] = &bank;
+        }
+        if (c.tail) v[ProducerArgs::tail] = c.tail;
+        if (c.lora) v[ProducerArgs::lora] = c.lora;
+        if (c.partials) { partials = c.partials; v[ProducerArgs::partials] = &partials; }
+        if (c.h) { h = c.h; v[static_cast<size_t>(c.h_arg)] = &h; }
         return v.data();
     }
 };
+const void* stage1_kernel(const LoraTail& t) {
+#define NEFON_S1(V) reinterpret_cast<const void*>(&nefon_lora_stage1_kernel<V>)
+    if (t.kind & LoraTail::Int8) return t.M == 1 ? NEFON_S1(kS1Int8Rows1) : t.M <= 4 ? NEFON_S1(kS1Int8Rows4) : NEFON_S1(kS1Int8Rows8);
+    if (t.kind & LoraTail::Wide) return NEFON_S1(kS1Bf16Wide);
+    return t.M == 1 ? NEFON_S1(kS1Bf16Rows1) : t.M <= 4 ? NEFON_S1(kS1Bf16Rows4) : NEFON_S1(kS1Bf16Rows8);
+#undef NEFON_S1
+}
 struct Capture {
     hipStream_t stream = nullptr;
     Group group;
@@ -76,12 +121,14 @@ struct Capture {
     bool sortable = false;          // level order requested and nothing seen that forbids it
     std::vector<Recorded> rec;
     std::vector<PlanItem> items;    // one per entry of rec that is not a fence
+    int unknown = 0;                // kernels whose buffers the parameter list does not tell. Nothing moves across them
+    const void* unknown_fn = nullptr;
 };
 
 std::atomic<int> g_active{0};
 std::mutex g_mu;
 std::unordered_map<hipStream_t, std::unique_ptr<Capture>> g_caps;
-struct Known { Signature sig; TailRole role = TailRole::None; };
+struct Known { Signature sig; TailRole role = TailRole::None; const LoraLayout* lora = nullptr; };
 std::unordered_map<const void*, Known> g_sigs;
 Stats g_stats;
 thread_local bool t_bypass = false;
@@ -96,6 +143,10 @@ bool level_order() {
 }
 bool tail_fusion() {
     static const bool on = level_order() && env_on("NEFON_GRAPH_TAIL_FUSION");
+    return on;
+}
+bool lora_tail() {
+    static const bool on = tail_fusion() && env_on("NEFON_GRAPH_LORA_TAIL");
     return on;
 }
 bool tail_fusion_argmax_level() {
@@ -137,6 +188,7 @@ const Known& known_kernel(const void* fn, hipStream_t s) {
         if (st == 0 && dem) {
             k.sig = parse_signature(dem);
             k.role = tail_role(dem, k.sig);
+            k.lora = lora_layout(dem, k.sig);
         }
         std::free(dem);
     }
@@ -180,11 +232,14 @@ void before_other_command(hipStream_t s, const Recorded* what = nullptr) {
     if (!it->second->sortable) return;
     if (!what) { it->second->sortable = false; return; }
     it->second->rec.push_back(*what);
-    it->second->items.push_back(PlanItem{{}, /*known=*/false, 0});
+    PlanItem item{{}, /*known=*/false, 0}; // nothing moves across it, the buffers only say what is still needed
+    for (const auto& [p, write] : {std::pair<const void*, bool>{what->src, false}, {what->dst, true}})
+        if (Region r; p && resolve(p, r)) item.acc.push_back({r, write, false, reinterpret_cast<uintptr_t>(p)});
+    it->second->items.push_back(std::move(item));
 }
 
 // Captures the kernels of `g` again in level order. Returns nullptr if anything does not fit: the caller keeps `g`.
-hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& plan, size_t& fused) {
+hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& plan, size_t& fused, size_t& loras_fused) {
     size_t n = 0;
     if (c.items.size() < 4 || hipGraphGetNodes(g, nullptr, &n) != hipSuccess || n != c.rec.size()) return nullptr;
     std::vector<hipGraphNode_t> nodes(n);
@@ -211,32 +266,85 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
         list.push_back(it);
     }
     if (list.size() != c.items.size()) return nullptr;
-    // Residual updates that become the tail of the projection in front of them.
-    std::vector<int> origin;
-    std::vector<WideResTail> tails;                   // reserved below, kernels point into it while they are captured
-    std::vector<WideResTail*> tail_of(list.size(), nullptr);
-    uint32_t* counters = nullptr;
-    fused = 0;
-    if (tail_fusion() && hipGetSymbolAddress(reinterpret_cast<void**>(&counters), HIP_SYMBOL(g_tail_arrivals)) == hipSuccess && counters) {
-        std::vector<TailInfo> info(list.size());
+
+    std::vector<Change> change(list.size());
+    std::vector<uint8_t> stage1(list.size(), 0);      // replaced by nefon_lora_stage1_kernel
+    std::vector<int> stage1_of(list.size(), -1);      // projection -> its stage 1
+    std::vector<TailInfo> info(list.size());
+    if (tail_fusion())
         for (size_t i = 0; i < list.size(); ++i)
             if (list[i].r->role != TailRole::None) info[i] = tail_info(list[i].r->role, list[i].p.kernelParams);
-        const std::vector<Fusion> fusions = find_tails(c.items, info, tail_fusion_argmax_level());
+    std::vector<PlanItem> work = c.items;
+    std::vector<int> at(list.size());                 // work[i] is list[at[i]]
+    for (size_t i = 0; i < at.size(); ++i) at[i] = static_cast<int>(i);
+    std::vector<LoraTail> loras;                      // reserved below, kernels point into both while they are captured
+    std::vector<WideResTail> tails;
+    fused = loras_fused = 0;
+
+    // LoRA stage 2 as the tail of the projection, stage 1 beside it.
+    uint32_t* lora_counters = nullptr;
+    float* lora_h = nullptr;
+    if (lora_tail() && hipGetSymbolAddress(reinterpret_cast<void**>(&lora_counters), HIP_SYMBOL(g_lora_counters)) == hipSuccess && lora_counters &&
+        hipGetSymbolAddress(reinterpret_cast<void**>(&lora_h), HIP_SYMBOL(g_lora_h)) == hipSuccess && lora_h) {
+        std::vector<LoraPart> part(list.size());
+        for (size_t i = 0; i < list.size(); ++i)
+            if (list[i].r->lora) part[i] = lora_part(list[i].r->lora, list[i].p.kernelParams);
+        const auto args_of = [&](int i) -> void* const* { return list[static_cast<size_t>(i)].p.kernelParams; };
+        const std::vector<LoraFusion> fusions = find_lora(work, info, part, args_of, resolve);
+        const auto h_of = [&](int w) { return lora_h + static_cast<size_t>(w) * kLoraWindowFloats; };
+        loras.reserve(fusions.size());
+        for (const LoraFusion& f : fusions) {
+            const size_t a = static_cast<size_t>(f.stage1), b = static_cast<size_t>(f.stage2);
+            if (f.projection < 0) {
+                change[a].h = change[b].h = h_of(f.window);
+                change[a].h_arg = part[a].h_arg;
+                change[b].h_arg = part[b].h_arg;
+                continue;
+            }
+            const size_t p = static_cast<size_t>(f.projection);
+            uint32_t* const counters = lora_counters + static_cast<size_t>(f.window) * 128;
+            loras.push_back(make_lora(part[a], part[b], counters, counters + kLoraTailMaxBlocks, h_of(f.window)));
+            loras.back().kind |= static_cast<const LoraTail*>(args_of(f.projection)[ProducerArgs::lora])->kind & LoraTail::InOrder;
+            change[p].lora = change[a].lora = &loras.back();
+            change[p].partials = f.partials;
+            stage1[a] = 1;
+            stage1_of[p] = f.stage1;
+        }
+        loras_fused = loras.size();
+        const auto window = [&](int w) {
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(h_of(w));
+            return Region{lo, lo + kLoraWindowFloats * sizeof(float)};
+        };
+        work = apply_lora(work, part, fusions, at, window);
+    }
+    // Residual updates that become the tail of the projection in front of them.
+    uint32_t* counters = nullptr;
+    std::vector<int> order_of;                        // final item -> index into work
+    if (tail_fusion() && hipGetSymbolAddress(reinterpret_cast<void**>(&counters), HIP_SYMBOL(g_tail_arrivals)) == hipSuccess && counters) {
+        std::vector<TailInfo> winfo(work.size());
+        for (size_t i = 0; i < work.size(); ++i)
+            if (!stage1[static_cast<size_t>(at[i])]) winfo[i] = info[static_cast<size_t>(at[i])];
+        const std::vector<Fusion> fusions = find_tails(work, winfo, tail_fusion_argmax_level());
         tails.reserve(fusions.size());
         for (const Fusion& f : fusions) {
-            tails.push_back(make_tail(list[static_cast<size_t>(f.update)].p.kernelParams, counters + tails.size() % 64, f.total));
-            tail_of[static_cast<size_t>(f.last)] = &tails.back();
-            if (f.first >= 0) tail_of[static_cast<size_t>(f.first)] = &tails.back();
+            tails.push_back(make_tail(list[static_cast<size_t>(at[static_cast<size_t>(f.update)])].p.kernelParams, counters + tails.size() % 64, f.total));
+            for (int k : {f.last, f.first}) {
+                if (k < 0) continue;
+                const size_t p = static_cast<size_t>(at[static_cast<size_t>(k)]);
+                change[p].tail = &tails.back();
+                if (stage1_of[p] >= 0) change[static_cast<size_t>(stage1_of[p])].tail = &tails.back();
+            }
         }
         fused = fusions.size();
-        plan = plan_levels(apply_tails(c.items, info, fusions, origin), width);
-        for (int& i : plan.order) i = origin[static_cast<size_t>(i)];
+        plan = plan_levels(apply_tails(work, winfo, fusions, order_of), width);
+        for (int& i : plan.order) i = at[static_cast<size_t>(order_of[static_cast<size_t>(i)])];
     } else {
-        plan = plan_levels(c.items, width);
+        plan = plan_levels(work, width);
+        for (int& i : plan.order) i = at[static_cast<size_t>(i)];
     }
     if (hipStreamBeginCapture(c.stream, hipStreamCaptureModeRelaxed) != hipSuccess) { (void)hipGetLastError(); return nullptr; }
     bool ok = true, open = false; // open: the last kernel had no barrier
-    int pos = 0;                  // position inside the level
+    int banks = 0;                // kernels since the last barrier that may use a counter bank
     BankArgs ba;
     const auto fence = [&]() {
         if (!open) return;
@@ -247,15 +355,26 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
         open = false;
     };
     for (size_t k = 0; ok && k < plan.order.size(); ++k) {
-        const Item& it = list[static_cast<size_t>(plan.order[k])];
+        const size_t i = static_cast<size_t>(plan.order[k]);
+        const Item& it = list[i];
         const Recorded& r = *it.r;
         if (r.kind == Recorded::Kernel) {
             open = plan.barrier[k] == 0;
-            pos = open ? pos + 1 : 0;
-            void** args = ba.with(signature_of(r.fn, c.stream), it.p.kernelParams, open ? bank_for(pos) : r.arg,
-                                  tail_of[static_cast<size_t>(plan.order[k])]);
-            ok = (open ? hipExtLaunchKernel(r.fn, r.grid, r.block, args, r.bytes, c.stream, nullptr, nullptr, hipExtAnyOrderLaunch)
-                       : __real_hipLaunchKernel(r.fn, r.grid, r.block, args, r.bytes, c.stream)) == hipSuccess;
+            if (!open) banks = 0;
+            const auto launch = [&](const void* fn, const dim3& grid, const dim3& block, void** args, size_t lds) {
+                return (open ? hipExtLaunchKernel(fn, grid, block, args, lds, c.stream, nullptr, nullptr, hipExtAnyOrderLaunch)
+                             : __real_hipLaunchKernel(fn, grid, block, args, lds, c.stream)) == hipSuccess;
+            };
+            if (stage1[i]) {
+                LoraTail lora = *change[i].lora;
+                WideResTail next = change[i].tail ? *change[i].tail : WideResTail{};
+                void* args[] = {&lora, &next};
+                ok = launch(stage1_kernel(lora), dim3(static_cast<unsigned>(lora.groups)), dim3(256), args, 0);
+            } else {
+                void** args = ba.with(signature_of(r.fn, c.stream), it.p.kernelParams, banks > 0 ? bank_for(banks) : r.arg, change[i]);
+                ok = launch(r.fn, r.grid, r.block, args, r.bytes);
+                ++banks;
+            }
         } else {
             fence();
             ok = ok && (r.kind == Recorded::Copy
@@ -298,6 +417,7 @@ Stats stats() noexcept {
     return g_stats;
 }
 bool level_order_enabled() noexcept { return level_order(); }
+bool lora_tail_enabled() noexcept { return lora_tail(); }
 
 } // namespace hf::any_order
 
@@ -325,8 +445,9 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             ++g_stats.kernels;
             g_stats.elided += elide ? 1 : 0;
             g_stats.unknown += known ? 0 : 1;
+            if (!known) { ++c.unknown; c.unknown_fn = fn; }
             if (c.sortable) {
-                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank, kernel.role});
+                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank, kernel.role, kernel.lora});
                 c.items.push_back(PlanItem{known ? c.acc : std::vector<Access>{}, known,
                                            uint64_t(grid.x) * grid.y * grid.z * block.x * block.y * block.z});
             }
@@ -366,17 +487,23 @@ hipError_t __wrap_hipStreamEndCapture(hipStream_t s, hipGraph_t* g) {
     if (e != hipSuccess || it == g_caps.end() || !level_order()) return e;
     Capture& c = *it->second;
     LevelPlan plan;
-    size_t fused = 0;
-    hipGraph_t sorted = c.sortable ? sorted_copy(c, *g, max_group(), plan, fused) : nullptr;
+    size_t fused = 0, loras = 0;
+    hipGraph_t sorted = c.sortable ? sorted_copy(c, *g, max_group(), plan, fused, loras) : nullptr;
     if (sorted) {
         (void)hipGraphDestroy(*g);
         *g = sorted;
         ++g_stats.reordered_graphs;
         g_stats.fused_tails += fused;
+        g_stats.fused_loras += loras;
     } else ++g_stats.kept_graphs;
-    if (g_stats.reordered_graphs + g_stats.kept_graphs <= 24)
-        std::fprintf(stderr, "[nemochonk] NEFON_GRAPH_LEVEL_ORDER: %zu commands, %s, %d barriers, %zu residual updates fused\n", c.items.size(),
-                     sorted ? "sorted into levels" : "launch order kept", sorted ? plan.levels : -1, fused);
+    if (g_stats.reordered_graphs + g_stats.kept_graphs <= 24) {
+        std::fprintf(stderr, "[nemochonk] NEFON_GRAPH_LEVEL_ORDER: %zu commands, %s, %d barriers, %zu residual updates and %zu LoRA targets fused\n",
+                     c.items.size(), sorted ? "sorted into levels" : "launch order kept", sorted ? plan.levels : -1, fused, loras);
+        if (c.unknown > 0) {
+            const char* name = hipKernelNameRefByPtr(c.unknown_fn, s);
+            std::fprintf(stderr, "[nemochonk] NEFON_GRAPH_LEVEL_ORDER: %d kernels with unknown buffers run alone, for example %s\n", c.unknown, name ? name : "?");
+        }
+    }
     c.rec.clear();
     c.items.clear();
     return e;
@@ -391,6 +518,7 @@ Scope::Scope(void*) {}
 Scope::~Scope() = default;
 Stats stats() noexcept { return {}; }
 bool level_order_enabled() noexcept { return false; }
+bool lora_tail_enabled() noexcept { return false; }
 } // namespace hf::any_order
 
 #endif

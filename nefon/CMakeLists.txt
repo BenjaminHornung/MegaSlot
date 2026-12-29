@@ -1501,6 +1501,15 @@ if(BUILD_TESTING)
     target_compile_options(test_wide_res_rows_cpu PRIVATE -Wno-unknown-pragmas)
     add_test(NAME test_wide_res_rows_cpu COMMAND test_wide_res_rows_cpu)
 
+    # CPU-only: native-linux pack / L LoRA as the tail of a projection (graph pass, new device code against the old kernels, about 20 s).
+    add_executable(test_graph_lora_fusion_cpu tests/test_graph_lora_fusion_cpu.cpp)
+    target_include_directories(test_graph_lora_fusion_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_graph_lora_fusion_cpu COMMAND test_graph_lora_fusion_cpu)
+    add_executable(test_lora_rows_cpu tests/test_lora_rows_cpu.cpp)
+    target_include_directories(test_lora_rows_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(test_lora_rows_cpu PRIVATE -Wno-unknown-pragmas -fno-strict-aliasing -ffp-contract=off)
+    add_test(NAME test_lora_rows_cpu COMMAND test_lora_rows_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
     # CPU-only: Wave-74 Track A (Arg::Fp24Planes, Patch J argmax(base_level), V4 tau==0, fused decensor+wide_res).
     add_executable(test_w74_v4_tail_cpu tests/test_w74_v4_tail_cpu.cpp)
     target_include_directories(test_w74_v4_tail_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -1527,6 +1536,11 @@ if(BUILD_TESTING)
     add_executable(test_w75_sid_wmma_0fn_cpu tests/test_w75_sid_wmma_0fn_cpu.cpp)
     target_include_directories(test_w75_sid_wmma_0fn_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w75_sid_wmma_0fn_cpu COMMAND test_w75_sid_wmma_0fn_cpu)
+
+    # CPU-only: Wave-76A Track 2 (F4B V4 bank_micro BF16 48-CTA tiled kernels + fused c2+r3 + Opus #23 IntactKV override).
+    add_executable(test_w76_v4_bank_bf16_intactkv_cpu tests/test_w76_v4_bank_bf16_intactkv_cpu.cpp)
+    target_include_directories(test_w76_v4_bank_bf16_intactkv_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w76_v4_bank_bf16_intactkv_cpu COMMAND test_w76_v4_bank_bf16_intactkv_cpu)
 
     # CPU-only: native-linux pack / I token cache for unchanged chat messages.
     find_package(Threads REQUIRED)
@@ -1565,6 +1579,15 @@ if(BUILD_TESTING)
     target_link_libraries(test_wide_res_tail_gpu PRIVATE nefon_core)
     add_test(NAME test_wide_res_tail_gpu COMMAND test_wide_res_tail_gpu)
     set_tests_properties(test_wide_res_tail_gpu PROPERTIES LABELS "gpu")
+
+    # GPU: native-linux pack / L, the LoRA kernels in use today against the tail, byte by byte, and what a target costs.
+    add_executable(test_lora_tail_gpu tests/test_lora_tail_gpu.cu)
+    if(NEFON_USE_HIP)
+        set_source_files_properties(tests/test_lora_tail_gpu.cu PROPERTIES LANGUAGE HIP)
+    endif()
+    target_link_libraries(test_lora_tail_gpu PRIVATE nefon_core)
+    add_test(NAME test_lora_tail_gpu COMMAND test_lora_tail_gpu)
+    set_tests_properties(test_lora_tail_gpu PROPERTIES LABELS "gpu")
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

@@ -1312,6 +1312,8 @@ inline const std::vector<Spec>& registry() {
                         "Native-Linux pack / A: drop the AQL barrier bit between independent neighbour kernels when a decode graph is captured (HIP only; default 0)"),
         detail::mk_bool("NEFON_GRAPH_TAIL_FUSION", "0",
                         "Native-Linux pack / J: the last workgroup of a projection also runs the residual update and norm behind it, 72 kernels and barriers less per verify pass (needs NEFON_GRAPH_LEVEL_ORDER=1; default 0)"),
+        detail::mk_bool("NEFON_GRAPH_LORA_TAIL", "0",
+                        "Native-Linux pack / L: LoRA stage 1 runs beside its projection and stage 2 as the tail of it, no barrier of their own (decode graphs, needs NEFON_GRAPH_TAIL_FUSION=1; default 0)"),
         detail::mk_bool("NEFON_WIDE_RES_FAST_ROW", "0",
                         "Native-Linux pack / J: residual update and norm for H=3072 with all loads issued at once, same bits as the default kernel (default 0)"),
         detail::mk_int("NEFON_PROMPT_CPU_CACHE_MIB", "0", 0, 4096,
@@ -1370,8 +1372,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-65: opt-in lossless 128 KiB DH16 token recycling adjacency matrix with BreakEvenGate (default 0)"),
         detail::mk_bool("NEFON_ONLINE_TTT_ASYNC_RING", "0",
                         "Wave-65: opt-in non-blocking 64-slot pinned-FP16 async ring (384 KiB) + 304 KiB snapshot publisher for OnlineDraftTTT (default 0)"),
-        detail::mk_int("NEFON_MTP_DENSE_NT_OVERRIDE", "-1", -1, 1,
-                       "Wave-65: Dense-MTP EXL3 non-temporal load override (-1 = default, 0 = disable NT for MALL hit, 1 = force NT)"),
+        detail::mk_int("NEFON_MTP_DENSE_NT_OVERRIDE", "0", -1, 1,
+                       "Wave-65/76A: Dense-MTP EXL3 non-temporal load override (-1 = legacy auto, 0 = disable NT for MALL hit [default], 1 = force NT)"),
         // ---- Wave-67A / Wave-69 registered runtime flags ----
         detail::mk_bool("NEFON_SB_HOIST_DENSE", "0",
                         "Wave-67A: alias for NEFON_SB_HOIST_DENSE_FFN (2x4096 fused FP16 Dense FFN hoist; default 0)"),
@@ -1443,6 +1445,11 @@ inline const std::vector<Spec>& registry() {
                        "Wave-75 Track 2: outside-arena VRAM indexer slab in MiB for post-spill K2-warm prefill (default 72 = 1M single-shot when idx native pin active, 0=off)"),
         detail::mk_bool("NEFON_SCHNELLSPUR_V4_ROUTE_A", "0",
                         "Wave-75 Track 2: opt-in lossless two-stage Schnellspur draft-then-V4-verify across effort=low/high/max (default 0)"),
+        // ---- Wave-76A registered runtime flags ----
+        detail::mk_bool("NEFON_V4_BANK_BF16", "0",
+                        "Wave-76A Track 2 (F4B): opt-in BF16 V4 bank_micro with 48-CTA tiled kernels + fused combine(m=2)+reentry(m=3) (default 0)"),
+        detail::mk_str("NEFON_PREFIX_FP_OVERRIDE", "", nullptr,
+                       "Wave-76A Track 2 (Opus #23 IntactKV): optional 32-hex Hash128 override for prefix spill-dir fingerprint matching (use isolated --prefix-spill-dir)"),
     };
     return reg;
 }

@@ -3,6 +3,7 @@
 #include "kernel_contract.cuh"
 #include "env_compat.hpp"
 #include "graph_any_order.hpp"
+#include "lora_rows.cuh"
 #include "wide_res_rows.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
@@ -297,7 +298,9 @@ static __device__ __forceinline__ void exl3_hip_run_u2_pp(
         else                       return exl3_dec8_load_u2<NT>(tpg, lane_id);
     };
 #endif
-    auto dec_and_step = [&](uint2 v) {
+    // Without the attribute clang keeps this a real function for K_BITS=8 when the inputs come from global memory: one call per tile, flat
+    // instead of global loads, 128 bytes of stack.
+    auto dec_and_step = [&](uint2 v) __attribute__((always_inline)) {
         uint32_t a0, a1, a2, a3;
         if constexpr (K_BITS == 5) exl3_dec5_decode_u2(v, lane_id, m5, a0, a1, a2, a3);
         else                       exl3_dec8_decode_u2(v, lane_id, a0, a1, a2, a3);
@@ -406,7 +409,8 @@ static __device__ __forceinline__ void exl3_hip_run_k4_pp(
         return ld_weight<NT>(tpg + lane_off);
     };
 #endif
-    auto dec_and_step = [&](uint32_t w) {
+    // The same as in exl3_hip_run_u2_pp: a real function for M >= 2 otherwise.
+    auto dec_and_step = [&](uint32_t w) __attribute__((always_inline)) {
         uint32_t a0, a1, a2, a3;
         dq8_mul1_4bit_reg_mma_a(w, lane_id, a0, a1, a2, a3);
         consume_step(a0, a1, a2, a3);
@@ -658,7 +662,7 @@ static __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
         row_off[r] = (r < M) ? (static_cast<uint32_t>(r) * row_stride_u32) : 0u;
     }
 
-    auto acc_tile = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    auto acc_tile = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) __attribute__((always_inline)) {
         if constexpr (M_CAP <= 4) {
             uint32_t b0[M_CAP], b1[M_CAP];
             #pragma unroll
@@ -1131,6 +1135,7 @@ struct Exl3VerifyFfnW2Args {
     const int32_t* d_early_stop;
     int done_bank;
     cudaStream_t stream;
+    bool sum_in_order = false; // Native-Linux pack / L: add the partial sums like wht128_reduce_out_svh_kernel
 };
 template<int B> void submit_exl3_ffn_w2(const Exl3VerifyFfnW2Args&);
 template<> void submit_exl3_ffn_w2<1>(const Exl3VerifyFfnW2Args&);
@@ -1152,6 +1157,17 @@ template<> void submit_exl3_ffn_w2<35>(const Exl3VerifyFfnW2Args&);
 //     - FUSED_REDUCE=true ALSO eliminates reduce launch (-208 more launches/tok) via last-CTA epilogue!
 //     - Optional FFN_RELU2_ROT epilogue fuses ClampedReLU2 + *w2_suh + WHT-128 -> a1_rot_f16!
 // ============================================================================
+// Layout of the argument block of the kernel below, for the arguments that are read late (lora_rows::late_arg).
+struct Exl3SplitkKernelArgs {
+    const void* pointers[9];
+    float clamp_scale;
+    int M, K, N, k_grid;
+    const int32_t* d_early_stop;
+    int done_bank;
+    WideResTail tail;
+    LoraTail lora;
+};
+static_assert(offsetof(Exl3SplitkKernelArgs, tail) == 112 && offsetof(Exl3SplitkKernelArgs, lora) == 240 && sizeof(Exl3SplitkKernelArgs) == 360);
 template <int K_BITS, int NW_CTA, bool OUT_FP32, bool M_EQ_1, bool NT, bool FUSED_REDUCE, bool FFN_RELU2_ROT = false, bool PREROT_IN = false, int HIP_M_CAP = 0>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_splitk_f32_lds_kernel(
@@ -1168,7 +1184,8 @@ void exl3_splitk_f32_lds_kernel(
     int M, int K, int N, int k_grid,
     const int32_t* __restrict__ d_early_stop = nullptr,
     int done_bank = 0,
-    WideResTail tail = {}                 // Native-Linux pack / J, filled in by the graph pass only
+    WideResTail tail = {},                // Native-Linux pack / J, filled in by the graph pass only
+    LoraTail lora = {}                    // Native-Linux pack / L, the same. kind & InOrder is set by the launch code
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [M * slice_K] when !PREROT_IN
@@ -1380,6 +1397,15 @@ void exl3_splitk_f32_lds_kernel(
                 const float4 p1v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 1) * ks_stride);
                 const float4 p2v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 2) * ks_stride);
                 const float4 p3v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 3) * ks_stride);
+                if constexpr (PREROT_IN) {
+                    if (lora.kind & LoraTail::InOrder) { // same bits as wht128_reduce_out_svh_kernel
+                        v0 += p0v.x; v0 += p1v.x; v0 += p2v.x; v0 += p3v.x;
+                        v1 += p0v.y; v1 += p1v.y; v1 += p2v.y; v1 += p3v.y;
+                        v2 += p0v.z; v2 += p1v.z; v2 += p2v.z; v2 += p3v.z;
+                        v3 += p0v.w; v3 += p1v.w; v3 += p2v.w; v3 += p3v.w;
+                        continue;
+                    }
+                }
                 v0 += (p0v.x + p1v.x) + (p2v.x + p3v.x);
                 v1 += (p0v.y + p1v.y) + (p2v.y + p3v.y);
                 v2 += (p0v.z + p1v.z) + (p2v.z + p3v.z);
@@ -1416,7 +1442,9 @@ void exl3_splitk_f32_lds_kernel(
             }
         }
         if constexpr (NW_CTA == 8 && OUT_FP32 && !FFN_RELU2_ROT) {
-            if (tail.arrivals) wide_res_rows::arrive_and_run(tail);
+            // The stage-1 kernel finishes the block if it is not ready yet.
+            if (lora.arrivals && !lora_rows::arrive_and_run(lora_rows::late_arg(lora, offsetof(Exl3SplitkKernelArgs, lora)), blk128)) return;
+            if (tail.arrivals) wide_res_rows::arrive_and_run(lora_rows::late_arg(tail, offsetof(Exl3SplitkKernelArgs, tail)));
         }
     }
 }
@@ -1521,12 +1549,14 @@ static void submit_exl3_ffn_w1_impl(const Exl3VerifyFfnW1Args& args) {
 
 template<int B>
 static void submit_exl3_ffn_w2_impl(const Exl3VerifyFfnW2Args& args) {
-    const auto& [w2, a1_rot, partials, y_f32, FF, N2, g2, smem2, kg2, nw2, M, nt, fused_reduce, use_hip_dot2, d_early_stop, done_bank, stream] = args;
+    const auto& [w2, a1_rot, partials, y_f32, FF, N2, g2, smem2, kg2, nw2, M, nt, fused_reduce, use_hip_dot2, d_early_stop, done_bank, stream, sum_in_order] = args;
+    LoraTail order;
+    order.kind = sum_in_order ? LoraTail::InOrder : 0;
     auto launch_w2 = [&]<bool NT>() {
         if (fused_reduce) {
             if (M == 1) {
                 exl3_splitk_f32_lds_kernel<B, 8, true, true,  NT, true,  false, true><<<g2, 256, smem2, stream>>>(
-                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2, d_early_stop, done_bank);
+                    nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, 1, FF, N2, kg2, d_early_stop, done_bank, WideResTail{}, order);
             } else {
                 exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -1537,7 +1567,7 @@ static void submit_exl3_ffn_w2_impl(const Exl3VerifyFfnW2Args& args) {
 #endif
                     {
                         exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true,  false, true, MCAP><<<g2, 256, smem2, stream>>>(
-                            nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop, done_bank);
+                            nullptr, a1_rot, w2.trellis, nullptr, w2.svh, partials, y_f32, nullptr, nullptr, 0.0f, M, FF, N2, kg2, d_early_stop, done_bank, WideResTail{}, order);
                     }
                 });
             }

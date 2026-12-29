@@ -609,6 +609,19 @@ void launch_exl3_linear_decode_with_partials(
         k_grid *= 2;
     }
 
+    // Native-Linux pack / L: split-K and reduction in one kernel, which can then carry LoRA and residual update as its tail.
+    // The splits are the same, and the partial sums are added in the same order, so the bits are the same.
+    if (k_grid > 1 && out_fp32 && M <= 8 && any_order::lora_tail_enabled() && (w.in_features & 127) == 0 && (w.out_features & 127) == 0 &&
+        ((w.in_features >> 7) % k_grid) == 0 && n_blocks128 <= EXL3_SPLITK_MAX_BLK128) {
+        const size_t smem = static_cast<size_t>(M) * static_cast<size_t>(w.in_features / k_grid) * sizeof(half);
+        const Exl3VerifyFfnW2Args a{w, const_cast<half*>(x_rot), partials_buf, y_f32, w.in_features, w.out_features, dim3(n_blocks128, k_grid), smem,
+                                    k_grid, 8, M, nt, /*fused_reduce=*/true, use_hip_dot2, d_early_stop, exl3_splitk_bank_for_stream(stream), stream,
+                                    /*sum_in_order=*/true};
+        exl3_dispatch_bits_verify(w.bits, [&]<int B>() { submit_exl3_ffn_w2<B>(a); });
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
     if (k_grid == 1) {
         dispatch_fused_k1();
     } else {

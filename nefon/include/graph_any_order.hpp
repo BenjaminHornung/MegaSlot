@@ -34,10 +34,11 @@ struct Access {
     Region r;
     bool write = false;
     bool soft = false; // read of a result whose producer may still run, see PlanItem::soft
+    uintptr_t at = 0;  // the pointer itself
 };
 
 // ---------------------------------------------------------------- kernel signatures
-enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Tail, Fp24Planes, W363Fp8, Opaque };
+enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Fp8Multi, Tail, Fp24Planes, W363Fp8, Opaque };
 
 struct Signature {
     std::vector<Arg> args;
@@ -77,6 +78,9 @@ inline Arg classify_param(std::string_view t) noexcept {
     while (!t.empty() && t.back() == ' ') t.remove_suffix(1);
     if (t.find('*') != std::string_view::npos) {
         // "float const*" reads, "float*" writes. A pointer to pointers hides buffers behind one level.
+        // The LoRA slot tables hold pointers too, but only to adapter weights, which no kernel of a graph writes.
+        constexpr std::string_view slot = "RuntimeLoRASlotDesc const*";
+        if (const size_t p = t.find(slot); p != std::string_view::npos && t.substr(p + slot.size()) == " const*") return Arg::Read;
         if (t.find('*') != t.rfind('*')) return Arg::Opaque;
         return t.find(" const*") != std::string_view::npos ? Arg::Read : Arg::Write;
     }
@@ -84,7 +88,9 @@ inline Arg classify_param(std::string_view t) noexcept {
     if (t.size() >= 19 && t.substr(t.size() - 19) == "Exl3MultiKernelArgs") return Arg::Exl3Multi;
     if (t.size() >= 16 && t.substr(t.size() - 16) == "BatchGdpDeltaOut") return Arg::GdpDelta;
     if (t.size() >= 17 && t.substr(t.size() - 17) == "Exl3GroupPlanView") return Arg::GroupPlan;
+    if (t.size() >= 14 && t.substr(t.size() - 14) == "Fp8MultiM1Args") return Arg::Fp8Multi;
     if (t.size() >= 11 && t.substr(t.size() - 11) == "WideResTail") return Arg::Tail; // empty until the graph pass fills it in
+    if (t.size() >= 8 && t.substr(t.size() - 8) == "LoraTail") return Arg::Tail;
     if (t.size() >= 10 && t.substr(t.size() - 10) == "FP24Planes") return Arg::Fp24Planes; // { uint16_t* hi; uint8_t* lo; }
     if (t.size() >= 11 && t.substr(t.size() - 11) == "W363Fp8Args") return Arg::W363Fp8; // W363Fp8Proj p[8]; int count; float clamp_scale;
     return Arg::Opaque;
@@ -120,10 +126,10 @@ inline Signature parse_signature(std::string_view dem) {
     }
     for (std::string_view g : kBankUsers) {
         if (dem.substr(0, open).find(g) == std::string_view::npos) continue;
-        // the signature ends with (.., const int32_t* d_early_stop, int done_bank) or with one more WideResTail
+        // the signature ends with (.., const int32_t* d_early_stop, int done_bank), then WideResTail and LoraTail if it has them
         size_t n = s.args.size();
         std::string_view head = params;
-        if (n > 0 && s.args[n - 1] == Arg::Tail) { --n; head = head.substr(0, head.rfind(',')); }
+        while (n > 0 && s.args[n - 1] == Arg::Tail) { --n; head = head.substr(0, head.rfind(',')); }
         const bool as_expected = n >= 2 && s.args[n - 1] == Arg::Value && s.args[n - 2] == Arg::Read &&
                                  head.substr(head.rfind(',') + 1).find("int") != std::string_view::npos;
         if (as_expected) s.bank_arg = static_cast<int>(n) - 1;
@@ -177,11 +183,13 @@ private:
     std::vector<Region> v_;
 };
 
-// Byte offsets inside Exl3MultiKernelArgs / BatchGdpDeltaOut / Exl3GroupPlanView. static_asserts sit next to the structs.
+// Byte offsets inside Exl3MultiKernelArgs / BatchGdpDeltaOut / Exl3GroupPlanView / Fp8MultiM1Args. static_asserts sit next to the
+// structs.
 inline constexpr size_t kExl3MultiReads = 12, kExl3MultiWritesOff = 96, kExl3MultiWrites = 8;
 inline constexpr size_t kExl3MultiGdnOff = 264, kExl3MultiGdnReads = 2, kExl3MultiGdnWrites = 3;
 inline constexpr size_t kGdpDeltaWrites = 4, kGdpDeltaReads = 1;
 inline constexpr size_t kGroupPlanReads = 7; // Exl3GroupPlanView: nothing but const pointers
+inline constexpr size_t kFp8MultiProj = 48, kFp8MultiReads = 3, kFp8MultiMax = 8; // {weights, scales, x, y, 4 ints} per projection, then their number
 // Byte offsets inside W363Fp8Proj / W363Fp8Args (static_asserts sit next to the structs in nemochonk_kernels.cu).
 inline constexpr size_t kW363Fp8MultiMax = 8;
 inline constexpr size_t kW363Fp8ProjBytes = 48;
@@ -199,7 +207,7 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
         if (!p) return true;
         Region r;
         if (!resolve(p, r)) return false;
-        out.push_back({r, w});
+        out.push_back({r, w, false, reinterpret_cast<uintptr_t>(p)});
         return true;
     };
     auto add_n = [&](const void* base, size_t off, size_t n, bool w) {
@@ -226,6 +234,15 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                 ok = add_n(args[i], 0, kGdpDeltaWrites, true) && add_n(args[i], 8 * kGdpDeltaWrites, kGdpDeltaReads, false);
                 break;
             case Arg::GroupPlan: ok = add_n(args[i], 0, kGroupPlanReads, false); break;
+            case Arg::Fp8Multi: {
+                int n;
+                std::memcpy(&n, static_cast<const char*>(args[i]) + kFp8MultiProj * kFp8MultiMax, sizeof(n));
+                ok = n >= 0 && n <= static_cast<int>(kFp8MultiMax);
+                for (int k = 0; ok && k < n; ++k)
+                    ok = add_n(args[i], kFp8MultiProj * static_cast<size_t>(k), kFp8MultiReads, false) &&
+                         add_n(args[i], kFp8MultiProj * static_cast<size_t>(k) + 8 * kFp8MultiReads, 1, true);
+                break;
+            }
             case Arg::Tail: {
                 const void* used;
                 std::memcpy(&used, args[i], sizeof(used));
@@ -295,6 +312,8 @@ struct PlanItem {
     uint64_t threads = 0;    // small kernels start first inside a level, a large one would fill the queue ahead of them
     int soft = -1;           // the item behind the accesses marked soft. It may run beside this one, but not after it
                              // (graph_tail_fusion.hpp)
+    int soft_lora = -1;      // the same for LoRA stage 1 (graph_lora_fusion.hpp)
+    bool light = false;      // tiny kernel, does not count for the width of a level
 };
 struct LevelPlan {
     std::vector<int> order;       // indices into the captured list
@@ -317,7 +336,7 @@ inline LevelPlan plan_levels(const std::vector<PlanItem>& items, int max_width =
             for (const Access& a : it.acc)
                 for (const Slot& s : slots)
                     if (a.r.lo < s.r.hi && s.r.lo < a.r.hi) {
-                        const int gap = (a.soft && it.soft >= 0 && s.writer == it.soft) ? 0 : 1;
+                        const int gap = (a.soft && s.writer >= 0 && (s.writer == it.soft || s.writer == it.soft_lora)) ? 0 : 1;
                         lv = std::max(lv, a.write ? 1 + std::max(s.write, s.read) : gap + s.write);
                     }
             for (const Access& a : it.acc) {
@@ -340,14 +359,15 @@ inline LevelPlan plan_levels(const std::vector<PlanItem>& items, int max_width =
         return level[x] != level[y] ? level[x] < level[y] : items[x].threads < items[y].threads;
     });
     p.barrier.assign(static_cast<size_t>(n), 0);
-    int width = 0;
+    int width = 0; // kernels since the last barrier, tiny ones not counted
     for (int k = 0; k < n; ++k) {
-        const bool first = k == 0 || level[static_cast<size_t>(p.order[static_cast<size_t>(k)])] !=
-                                     level[static_cast<size_t>(p.order[static_cast<size_t>(k - 1)])];
-        width = (first || width >= std::max(1, max_width)) ? 0 : width;
-        p.barrier[static_cast<size_t>(k)] = width == 0;
-        p.levels += width == 0;
-        ++width;
+        const size_t i = static_cast<size_t>(p.order[static_cast<size_t>(k)]);
+        const bool first = k == 0 || level[i] != level[static_cast<size_t>(p.order[static_cast<size_t>(k - 1)])];
+        const bool wait = first || (!items[i].light && width >= std::max(1, max_width));
+        if (wait) width = 0;
+        p.barrier[static_cast<size_t>(k)] = wait;
+        p.levels += wait;
+        width += !items[i].light;
     }
     return p;
 }
@@ -365,8 +385,9 @@ private:
     void* stream_ = nullptr;
 };
 
-struct Stats { uint64_t kernels = 0, elided = 0, fences = 0, unknown = 0, reordered_graphs = 0, kept_graphs = 0, fused_tails = 0; };
+struct Stats { uint64_t kernels = 0, elided = 0, fences = 0, unknown = 0, reordered_graphs = 0, kept_graphs = 0, fused_tails = 0, fused_loras = 0; };
 Stats stats() noexcept;
 bool level_order_enabled() noexcept; // NEFON_GRAPH_LEVEL_ORDER=1 and the wrappers are linked in
+bool lora_tail_enabled() noexcept;   // NEFON_GRAPH_LORA_TAIL=1 on top of NEFON_GRAPH_TAIL_FUSION=1
 
 } // namespace hf::any_order

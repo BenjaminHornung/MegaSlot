@@ -54,6 +54,14 @@ static void test_signatures() {
                         "__half*, int, int, int, int, float, __half const*, bool)");
     CHECK(!s.opaque && s.args.size() == 11 && s.args[1] == Arg::GroupPlan && s.args[2] == Arg::Read && s.args[3] == Arg::Write,
           "expert group plan");
+    s = parse_signature("void hf::nemochonk::(anonymous namespace)::fp8_linear_multi_m1_kernel<true>(hf::nemochonk::(anonymous namespace)::Fp8MultiM1Args, int const*)");
+    CHECK(!s.opaque && s.args.size() == 2 && s.args[0] == Arg::Fp8Multi, "fused M=1 projections");
+    s = parse_signature("void ns::lora_kernel<128>(ns::RuntimeLoRASlotDesc const*, ns::RuntimeLoRASlotDesc const* const*, float*)");
+    CHECK(!s.opaque && s.args[0] == Arg::Read && s.args[1] == Arg::Read && s.args[2] == Arg::Write, "LoRA slot tables");
+    CHECK(parse_signature("void f(ns::RuntimeLoRASlotDesc const**)").opaque, "a kernel that may write the pointer to the table");
+    CHECK(parse_signature("void f(ns::Other const* const*)").opaque, "other pointers to pointers stay opaque");
+    s = parse_signature("void hf::exl3_splitk_f32_lds_kernel<4, 8>(float const*, float*, int const*, int, hf::WideResTail, hf::LoraTail)");
+    CHECK(s.bank_arg == 3 && !s.uses_globals && !s.opaque, "bank argument in front of two tails");
 }
 
 static void test_group_rule() {
@@ -172,6 +180,21 @@ static void test_collect_and_regions() {
     void* p_args[] = {&plan};
     CHECK(collect_accesses(parse_signature("void f(ns::Exl3GroupPlanView)"), p_args, resolve, acc) && acc.size() == 4 && !acc[3].write,
           "group plan pointers");
+    struct Proj { const void *w, *scales, *x; void* y; int n[4]; };
+    struct { Proj p[kFp8MultiMax]; int count; float clamp; } f{};
+    static_assert(sizeof(Proj) == kFp8MultiProj && offsetof(Proj, y) == 8 * kFp8MultiReads);
+    f.p[0] = {in, in, in, out, {}};
+    f.p[1] = {in, nullptr, in, out + 8, {}};
+    f.p[2] = {outside, outside, outside, outside, {}}; // behind `count`
+    f.count = 2;
+    void* f_args[] = {&f};
+    const Signature fs = parse_signature("void f(ns::Fp8MultiM1Args)");
+    CHECK(collect_accesses(fs, f_args, resolve, acc) && acc.size() == 7 && acc[3].write && acc[6].write && !acc[5].write &&
+          acc[6].at == reinterpret_cast<uintptr_t>(out + 8), "fused M=1 projections");
+    f.count = 3;
+    CHECK(!collect_accesses(fs, f_args, resolve, acc), "one buffer of the third projection is unknown");
+    f.count = 9;
+    CHECK(!collect_accesses(fs, f_args, resolve, acc), "impossible number of projections");
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(arena);
     CHECK(t.split(arena + 512) && t.find(arena + 511, r) && r.lo == a0 && r.hi == a0 + 512, "split, lower part");
     CHECK(t.find(arena + 512, r) && r.lo == a0 + 512 && r.hi == a0 + 1024 && t.find(arena + 1024, r) && r.lo == a0 + 1024, "split, upper part");

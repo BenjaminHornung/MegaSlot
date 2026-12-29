@@ -1,4 +1,5 @@
 #include "nemochonk_runtime_lora.cuh"
+#include "lora_tail.hpp"
 #include "nemochonk_lora.hpp"
 
 #if defined(NEFON_HAS_V7_RDNA3_KERNELS) && \
@@ -33,6 +34,17 @@
 
 namespace hf {
 namespace nemochonk {
+
+// Native-Linux pack / L: include/lora_rows.cuh reads the slot tables through its own copies of the two structs.
+template <typename A, typename B>
+constexpr bool same_slot_layout = sizeof(A) == sizeof(B) && offsetof(A, scale) == offsetof(B, scale) && offsetof(A, rank) == offsetof(B, rank) &&
+                                  offsetof(A, in_dim) == offsetof(B, in_dim) && offsetof(A, out_dim) == offsetof(B, out_dim) && offsetof(A, phase_gate) == offsetof(B, phase_gate);
+static_assert(same_slot_layout<RuntimeLoRASlotDesc, LoraSlotBf16> && offsetof(RuntimeLoRASlotDesc, b) == offsetof(LoraSlotBf16, b));
+static_assert(sizeof(RuntimeLoRAInt8SlotDesc) == sizeof(LoraSlotInt8) && offsetof(RuntimeLoRAInt8SlotDesc, b_i8) == offsetof(LoraSlotInt8, b) &&
+              offsetof(RuntimeLoRAInt8SlotDesc, a_sc) == offsetof(LoraSlotInt8, a_scale) && offsetof(RuntimeLoRAInt8SlotDesc, b_sc_eff) == offsetof(LoraSlotInt8, b_scale) &&
+              offsetof(RuntimeLoRAInt8SlotDesc, rank) == offsetof(LoraSlotInt8, rank) && offsetof(RuntimeLoRAInt8SlotDesc, phase_gate) == offsetof(LoraSlotInt8, phase_gate) &&
+              offsetof(RuntimeLoRAInt8SlotDesc, a_gsc) == offsetof(LoraSlotInt8, a_groups) && offsetof(RuntimeLoRAInt8SlotDesc, b_gsc) == offsetof(LoraSlotInt8, b_groups) &&
+              offsetof(RuntimeLoRAInt8SlotDesc, a_group) == offsetof(LoraSlotInt8, a_group) && offsetof(RuntimeLoRAInt8SlotDesc, b_group) == offsetof(LoraSlotInt8, b_group));
 
 namespace {
 
