@@ -578,6 +578,264 @@ void test_step200_halt_gate_real_weights() {
     CHECK(v::halt_gate_batch_cpu(hw.data(), 4, hbatch.data(), 1.0f, mask.data()) == 1);
     CHECK((mask == std::array<uint8_t, 4>{1u, 1u, 1u, 1u}));
 }
+
+// Host mirror of the Wave-69 device helpers (fp32_lo16 / fp32_hi16 / dot_bf16_lds)
+// and 2-stage multi-CTA CD-DAB / DH16 + parallelized LC output projection.
+float host_fp32_lo16(uint32_t p) { return std::bit_cast<float>(p << 16); }
+float host_fp32_hi16(uint32_t p) { return std::bit_cast<float>(p & 0xffff0000u); }
+
+template <int N>
+float host_dot_bf16_lds(const uint16_t* row_w, const float* s_mid, int mode) {
+    float acc = 0.f;
+    if (mode == 2 && (N & 7) == 0 && (reinterpret_cast<uintptr_t>(row_w) & 15u) == 0u) {
+        struct U4 { uint32_t x, y, z, w; };
+        const auto* w4 = reinterpret_cast<const U4*>(row_w);
+        for (int k = 0; k < N / 8; ++k) {
+            const U4 p = w4[k];
+            const int r = k * 8;
+            acc = std::fma(host_fp32_lo16(p.x), s_mid[r + 0], acc);
+            acc = std::fma(host_fp32_hi16(p.x), s_mid[r + 1], acc);
+            acc = std::fma(host_fp32_lo16(p.y), s_mid[r + 2], acc);
+            acc = std::fma(host_fp32_hi16(p.y), s_mid[r + 3], acc);
+            acc = std::fma(host_fp32_lo16(p.z), s_mid[r + 4], acc);
+            acc = std::fma(host_fp32_hi16(p.z), s_mid[r + 5], acc);
+            acc = std::fma(host_fp32_lo16(p.w), s_mid[r + 6], acc);
+            acc = std::fma(host_fp32_hi16(p.w), s_mid[r + 7], acc);
+        }
+        return acc;
+    }
+    if (mode >= 1 && (N & 1) == 0 && (reinterpret_cast<uintptr_t>(row_w) & 3u) == 0u) {
+        const auto* w2 = reinterpret_cast<const uint32_t*>(row_w);
+        for (int k = 0; k < N / 2; ++k) {
+            const uint32_t p = w2[k];
+            const int r = k * 2;
+            acc = std::fma(host_fp32_lo16(p), s_mid[r + 0], acc);
+            acc = std::fma(host_fp32_hi16(p), s_mid[r + 1], acc);
+        }
+        return acc;
+    }
+    for (int r = 0; r < N; ++r) {
+        acc = std::fma(v::fp32(row_w[r]), s_mid[r], acc);
+    }
+    return acc;
+}
+
+void test_w69_two_stage_and_parallel_lc_parity() {
+    // Verify production blob alignment assumptions (4 mod 16 bytes -> uint32_t aligned).
+    CHECK(((size_t(v::lc_offset) * sizeof(uint16_t)) & 3u) == 0u);
+    CHECK(((size_t(v::lc_offset + v::up) * sizeof(uint16_t)) & 3u) == 0u);
+    CHECK(((size_t(v::cd_offset + v::cd_b) * sizeof(uint16_t)) & 3u) == 0u);
+    CHECK(((size_t(v::cd_offset + v::cd_u) * sizeof(uint16_t)) & 3u) == 0u);
+
+    // 1. Exact BF16 pair unpacking parity across edge cases.
+    const std::array<uint16_t, 8> edge_bf16{
+        0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x3f80u, 0xbf80u, 0x7f7fu, 0xff7fu};
+    for (size_t i = 0; i < edge_bf16.size(); i += 2) {
+        uint32_t packed = uint32_t(edge_bf16[i]) | (uint32_t(edge_bf16[i + 1]) << 16);
+        const float lo = host_fp32_lo16(packed);
+        const float hi = host_fp32_hi16(packed);
+        const float lo_ref = v::fp32(edge_bf16[i]);
+        const float hi_ref = v::fp32(edge_bf16[i + 1]);
+        CHECK(std::bit_cast<uint32_t>(lo) == std::bit_cast<uint32_t>(lo_ref));
+        CHECK(std::bit_cast<uint32_t>(hi) == std::bit_cast<uint32_t>(hi_ref));
+    }
+
+    // 2. Deterministic pseudo-random BF16 blob + multi-row activations (m=4).
+    auto rand_bf16 = [](uint64_t seed) -> uint16_t {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        const int v = int((seed * 2685821657736338717ULL) >> 53) - 1024;
+        return v::bf16(float(v) / 4096.f);
+    };
+    alignas(16) std::vector<uint16_t> blob_storage(v::blob_bytes / sizeof(uint16_t), 0u);
+    uint16_t* cd = blob_storage.data() + v::cd_offset;
+    for (int i = 0; i < v::cd_size; ++i) {
+        cd[i] = rand_bf16(uint64_t(i) + 17ULL);
+    }
+    // Force a few exact zero gamma/beta entries to test step-0 -0.0f preservation.
+    cd[v::gamma_cd + 5] = 0u;
+    cd[v::beta_cd + 5] = 0u;
+
+    constexpr int M = 4;
+    const std::array<uint8_t, M> mask{0u, 1u, 0u, 1u};
+    std::vector<float> base(M * dim), v4(M * dim), mid_cd(M * 64, -123.f);
+    std::vector<float> out_ref(M * dim, -999.f), out_2s(M * dim, 999.f);
+    for (int r = 0; r < M; ++r) {
+        for (int i = 0; i < dim; ++i) {
+            base[size_t(r) * dim + i] = float(((r * 97 + i * 31) % 257) - 128) / 256.f;
+            v4[size_t(r) * dim + i] = float(((r * 53 + i * 17) % 251) - 125) / 192.f;
+        }
+        base[size_t(r) * dim + 5] = -0.0f;
+        v4[size_t(r) * dim + 5] = -0.0f;
+    }
+
+    // Check both HAS_BASE=true and HAS_BASE=false against cd_batch_cpu and exact 2-stage FMA math.
+    for (bool has_base : {true, false}) {
+        const float* base_ptr = has_base ? base.data() : nullptr;
+        for (int mode = 0; mode <= 2; ++mode) {
+            std::fill(mid_cd.begin(), mid_cd.end(), -123.f);
+            std::fill(out_2s.begin(), out_2s.end(), 999.f);
+            // Stage 1: <<<m, 256>>>
+            for (int row = 0; row < M; ++row) {
+                if (mask[row] == 0u) continue;
+                float x[dim];
+                for (int i = 0; i < dim; ++i) {
+                    const size_t idx = size_t(row) * dim + i;
+                    x[i] = has_base ? (v4[idx] - base[idx]) : v4[idx];
+                }
+                v::normalize(x, dim);
+                for (int j = 0; j < 64; ++j) {
+                    float a = v::dot(cd + size_t(j) * dim, x, dim);
+                    mid_cd[size_t(row) * 64 + j] = v::lc_silu(a);
+                }
+            }
+            // Stage 2: <<<dim3(12, m), 256>>>
+            for (int row = 0; row < M; ++row) {
+                for (int bx = 0; bx < 12; ++bx) {
+                    for (int t = 0; t < 256; ++t) {
+                        const int i = bx * 256 + t;
+                        const size_t idx = size_t(row) * dim + i;
+                        if (mask[row] == 0u) {
+                            out_2s[idx] = has_base ? base[idx] : v4[idx];
+                            continue;
+                        }
+                        const float y = host_dot_bf16_lds<64>(
+                            cd + v::cd_b + size_t(i) * 64u, mid_cd.data() + size_t(row) * 64u, mode);
+                        const float src = has_base ? base[idx] : v4[idx];
+                        const float diff = has_base ? (v4[idx] - base[idx]) : v4[idx];
+                        const float d = v::fp32(cd[v::gamma_cd + i]) * y +
+                                        v::fp32(cd[v::beta_cd + i]) * diff;
+                        out_2s[idx] = (d == 0.f) ? src : (src + d);
+                    }
+                }
+            }
+            // Verify inactive rows untouched by Stage 1, -0.0f preserved at idx 5, and tight parity vs cd_batch_cpu.
+            v::cd_batch_cpu(cd, M, mask.data(), base_ptr, v4.data(), out_ref.data());
+            float max_err = 0.f;
+            for (int row = 0; row < M; ++row) {
+                const size_t off = size_t(row) * dim;
+                if (mask[row] == 0u) {
+                    CHECK(mid_cd[size_t(row) * 64] == -123.f);
+                    CHECK(std::memcmp(out_2s.data() + off, out_ref.data() + off, dim * sizeof(float)) == 0);
+                } else {
+                    CHECK(std::bit_cast<uint32_t>(out_2s[off + 5]) == 0x80000000u);
+                    for (int i = 0; i < dim; ++i) {
+                        max_err = std::max(max_err, std::abs(out_2s[off + i] - out_ref[off + i]));
+                    }
+                }
+            }
+            CHECK(max_err < 1e-5f);
+            // Across all 3 alignment paths (scalar / uint32 / uint4), Stage 2 must be bit-identical.
+            static std::vector<float> out_mode0;
+            if (mode == 0) out_mode0 = out_2s;
+            else CHECK(std::memcmp(out_2s.data(), out_mode0.data(), out_2s.size() * sizeof(float)) == 0);
+        }
+    }
+
+    // 3. 2-stage DH16 (<<<m, 256>>> -> <<<dim3(64, m), 256>>>) parity vs dh_cpu.
+    std::vector<float> mid_dh(M * 16, -77.f), delta_2s(M * vocab, 555.f), delta_ref(vocab, 0.f);
+    for (int mode = 0; mode <= 2; ++mode) {
+        std::fill(mid_dh.begin(), mid_dh.end(), -77.f);
+        std::fill(delta_2s.begin(), delta_2s.end(), 555.f);
+        for (int row = 0; row < M; ++row) {
+            if (mask[row] == 0u) continue;
+            for (int j = 0; j < 16; ++j) {
+                mid_dh[size_t(row) * 16 + j] = v::dot(cd + v::cd_v + size_t(j) * dim,
+                                                      v4.data() + size_t(row) * dim, dim);
+            }
+        }
+        for (int row = 0; row < M; ++row) {
+            for (int bx = 0; bx < 64; ++bx) {
+                for (int t = 0; t < 256; ++t) {
+                    const int i = bx * 256 + t;
+                    const size_t idx = size_t(row) * vocab + i;
+                    if (mask[row] == 0u) {
+                        delta_2s[idx] = 0.f;
+                        continue;
+                    }
+                    delta_2s[idx] = host_dot_bf16_lds<16>(
+                        cd + v::cd_u + size_t(i) * 16u, mid_dh.data() + size_t(row) * 16u, mode);
+                }
+            }
+        }
+        for (int row = 0; row < M; ++row) {
+            const size_t off = size_t(row) * vocab;
+            if (mask[row] == 0u) {
+                CHECK(mid_dh[size_t(row) * 16] == -77.f);
+                CHECK(std::all_of(delta_2s.begin() + off, delta_2s.begin() + off + vocab,
+                                  [](float x) { return std::bit_cast<uint32_t>(x) == 0u; }));
+            } else {
+                v::dh_cpu(cd, v4.data() + size_t(row) * dim, delta_ref.data());
+                float max_err = 0.f;
+                for (int i = 0; i < vocab; ++i) {
+                    max_err = std::max(max_err, std::abs(delta_2s[off + i] - delta_ref[i]));
+                }
+                CHECK(max_err < 1e-5f);
+            }
+        }
+        static std::vector<float> dh_mode0;
+        if (mode == 0) dh_mode0 = delta_2s;
+        else CHECK(std::memcmp(delta_2s.data(), dh_mode0.data(), delta_2s.size() * sizeof(float)) == 0);
+    }
+
+    // 4. Parallelized LC output projection (i = t, t+256, t+512, dot_bf16_lds<80>) parity vs lc_cpu.
+    uint16_t* lc = blob_storage.data() + v::lc_offset;
+    for (int i = 0; i < v::pair_size; ++i) {
+        lc[i] = rand_bf16(uint64_t(i) + 99991ULL);
+    }
+    lc[v::alpha + 7] = 0u;
+    std::array<float, latent> z1{}, z2{}, keep{}, out_lc_ref{}, out_lc_par{};
+    std::array<float, experts> r1{}, r2{};
+    for (int i = 0; i < latent; ++i) {
+        z1[i] = float((i * 19) % 101 - 50) / 128.f;
+        z2[i] = float((i * 23) % 103 - 51) / 128.f;
+        keep[i] = float((i * 29) % 107 - 53) / 64.f;
+    }
+    keep[7] = -0.0f;
+    for (int i = 0; i < experts; ++i) {
+        r1[i] = float((i * 13) % 97 - 48) / 128.f;
+        r2[i] = float((i * 11) % 89 - 44) / 128.f;
+    }
+    for (bool use_silu : {false, true}) {
+        float x[2048], mid[80];
+        for (int i = 0; i < latent; ++i) {
+            x[i] = z2[i] - z1[i];
+            x[latent + i] = z2[i];
+        }
+        for (int i = 0; i < experts; ++i) x[2 * latent + i] = r2[i] - r1[i];
+        v::normalize(x, latent, lc);
+        v::normalize(x + latent, latent, lc + latent);
+        v::normalize(x + 2 * latent, experts, lc + 2 * latent);
+        for (int j = 0; j < 80; ++j) {
+            const float pre = v::dot(lc + v::dz + j * latent, x, latent) +
+                              v::dot(lc + v::z2w + j * latent, x + latent, latent) +
+                              v::dot(lc + v::rw + j * experts, x + 2 * latent, experts);
+            mid[j] = use_silu ? v::lc_silu(pre) : v::clamped_relu2_limit(pre);
+        }
+        std::array<float, latent> out_mode0{};
+        for (int mode = 0; mode <= 2; ++mode) {
+            for (int t = 0; t < 256; ++t) {
+                for (int i = t; i < latent; i += 256) {
+                    const float a = v::fp32(lc[v::alpha + i]);
+                    out_lc_par[i] = (a == 0.f)
+                        ? keep[i]
+                        : (keep[i] + a * host_dot_bf16_lds<80>(lc + v::up + size_t(i) * 80u, mid, mode));
+                }
+            }
+            v::lc_cpu(lc, 0, z1.data(), z2.data(), r1.data(), r2.data(), keep.data(), out_lc_ref.data(), use_silu);
+            CHECK(std::bit_cast<uint32_t>(out_lc_par[7]) == 0x80000000u);
+            float max_err = 0.f;
+            for (int i = 0; i < latent; ++i) {
+                max_err = std::max(max_err, std::abs(out_lc_par[i] - out_lc_ref[i]));
+            }
+            CHECK(max_err < 1e-5f);
+            if (mode == 0) out_mode0 = out_lc_par;
+            else CHECK(std::memcmp(out_lc_par.data(), out_mode0.data(), sizeof(out_lc_par)) == 0);
+        }
+    }
+    std::puts("Wave-69 2-stage CD/DH + parallel LC parity passed");
+}
 } // namespace
 
 int main() {
@@ -588,5 +846,6 @@ int main() {
     test_gate_and_ghost();
     test_step200_halt_gate_synthetic_and_negative();
     test_step200_halt_gate_real_weights();
+    test_w69_two_stage_and_parallel_lc_parity();
     std::printf("%d V4 speed bridge checks passed\n", checks);
 }

@@ -389,9 +389,11 @@ void launch_depth_contrastive_f32(const float* z_base, const float* z_deep, floa
                                   int m, int width, float gamma, const uint8_t* mask,
                                   cudaStream_t stream);
 // base=nullptr selects inline 2x1 mode (aligns v4 directly; inactive rows copy v4).
+// Optional scratch_mid (at least m * 64 floats, disjoint from out/mask) enables 2-stage multi-CTA dispatch.
 void launch_cd(const uint16_t* blob, int m, const uint8_t* mask, const float* base, const float* v4,
-               float* out, cudaStream_t stream);
+               float* out, cudaStream_t stream, float* scratch_mid = nullptr);
+// Optional scratch_mid (at least m * 16 floats, disjoint from delta/mask) enables 2-stage multi-CTA dispatch.
 void launch_dh(const uint16_t* blob, int m, const uint8_t* mask, const float* mtp, float* delta,
-               cudaStream_t stream);
+               cudaStream_t stream, float* scratch_mid = nullptr);
 #endif
 } // namespace hf::nemochonk::v4_speed

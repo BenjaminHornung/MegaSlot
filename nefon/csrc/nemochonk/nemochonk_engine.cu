@@ -6680,7 +6680,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 "NEFON_NEMOCHONK_VERIFY_GRAPHS", "NEFON_NEMOCHONK_GRAPH_CACHE",
                 "NEFON_NEMOCHONK_FUSE_GRAPH_AC", "NEFON_NEMOCHONK_INGRAPH_MTP_KV",
                 "NEFON_NEMOCHONK_SKIP_MTP_ROW0", "NEFON_NEMOCHONK_VOCAB_EMA_STRIDE",
-                "NEFON_NEMOCHONK_MAPPED_EMB", "NEFON_NEMOCHONK_EVICT_PLANNER",
+                "NEFON_NEMOCHONK_MAPPED_EMB", "NEFON_NEMOCHONK_MAPPED_EMB_MMAP",
+                "NEFON_NEMOCHONK_EVICT_PLANNER",
                 "NEFON_NEMOCHONK_NGRAM_FIRST", "NEFON_NEMOCHONK_SUFFIX_HYBRID",
                 "NEFON_NEMOCHONK_ADAEDL_MAX_K", "NEFON_NEMOCHONK_W2_SPARSITY_PROBE",
                 "NEFON_NEMOCHONK_HOT_FILE", "NEFON_NEMOCHONK_XC_HALF",
@@ -6958,23 +6959,35 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             !tok_emb_wide_ &&
             resolve_bool_env("NEFON_NEMOCHONK_MAPPED_EMB", true);
         if (want_mapped_emb && tok_emb_ptr_ && te.nbytes > 0) {
-            // Fast path A: zero-extra-RAM in-place read-only mapping (CUDA / Linux KFD)
-            const uintptr_t a = reinterpret_cast<uintptr_t>(tok_emb_ptr_);
-            const uintptr_t al = a & ~uintptr_t(4095);
-            const size_t reg_len = (te.nbytes + size_t(a - al) + 4095ULL) & ~4095ULL;
-            if (cudaHostRegister(reinterpret_cast<void*>(al), reg_len,
-                                 cudaHostRegisterMapped | cudaHostRegisterReadOnly) == cudaSuccess) {
-                void* d_base = nullptr;
-                if (cudaHostGetDevicePointer(&d_base, reinterpret_cast<void*>(al), 0) == cudaSuccess && d_base != nullptr) {
-                    tok_emb_reg_ptr_ = reinterpret_cast<void*>(al);
-                    tok_emb_reg_bytes_ = reg_len;
-                    d_tok_emb_mapped_ = static_cast<const uint8_t*>(d_base) + size_t(a - al);
+#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)) && defined(__linux__)
+            // On HIP/Linux, amdkfd rounds cudaHostRegister lengths up to 4 KiB and rejects
+            // overlapping registrations with adjacent safetensors tensors (e.g. suh in shard 1).
+            // Default to Fast path B (pinned-mapped copy) whenever te.nbytes <= 2.5 GiB.
+            const bool allow_mmap_register =
+                resolve_bool_env("NEFON_NEMOCHONK_MAPPED_EMB_MMAP", te.nbytes > (2560ULL << 20));
+#else
+            const bool allow_mmap_register =
+                resolve_bool_env("NEFON_NEMOCHONK_MAPPED_EMB_MMAP", true);
+#endif
+            // Fast path A: zero-extra-RAM in-place read-only mapping (CUDA / opt-in Linux KFD)
+            if (allow_mmap_register) {
+                const uintptr_t a = reinterpret_cast<uintptr_t>(tok_emb_ptr_);
+                const uintptr_t al = a & ~uintptr_t(4095);
+                const size_t reg_len = (te.nbytes + size_t(a - al) + 4095ULL) & ~4095ULL;
+                if (cudaHostRegister(reinterpret_cast<void*>(al), reg_len,
+                                     cudaHostRegisterMapped | cudaHostRegisterReadOnly) == cudaSuccess) {
+                    void* d_base = nullptr;
+                    if (cudaHostGetDevicePointer(&d_base, reinterpret_cast<void*>(al), 0) == cudaSuccess && d_base != nullptr) {
+                        tok_emb_reg_ptr_ = reinterpret_cast<void*>(al);
+                        tok_emb_reg_bytes_ = reg_len;
+                        d_tok_emb_mapped_ = static_cast<const uint8_t*>(d_base) + size_t(a - al);
+                    } else {
+                        (void)cudaGetLastError();
+                        (void)cudaHostUnregister(reinterpret_cast<void*>(al));
+                    }
                 } else {
                     (void)cudaGetLastError();
-                    (void)cudaHostUnregister(reinterpret_cast<void*>(al));
                 }
-            } else {
-                (void)cudaGetLastError();
             }
 
             // Fast path B: pinned mapped host copy (WSL2 /dev/dxg rejects hostRegister on mmap; capped at 2.5 GiB)
@@ -10688,6 +10701,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             if (has_dh) {
                 HF_CUDA_CHECK(cudaMalloc(&d_v4_dh_delta_, size_t(rcap) * 16384ULL * sizeof(float)));
             }
+            if (has_cd || has_dh) {
+                HF_CUDA_CHECK(cudaMalloc(&d_v4_speed_mid_, size_t(rcap) * 64ULL * sizeof(float)));
+            }
             v4_speed_enabled_ = true;
             v4_speed_has_gate_ = has_gate;
             v4_speed_has_lc_ = has_lc;
@@ -10699,7 +10715,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                                          size_t(rcap) * sizeof(uint8_t) +
                                          (has_gate ? 8ULL * 4ULL * sizeof(float) : 0ULL) +
                                          (has_cd ? size_t(rcap) * 3072ULL * sizeof(float) : 0ULL) +
-                                         (has_dh ? size_t(rcap) * 16384ULL * sizeof(float) : 0ULL)) / (1024.0 * 1024.0);
+                                         (has_dh ? size_t(rcap) * 16384ULL * sizeof(float) : 0ULL) +
+                                         ((has_cd || has_dh) ? size_t(rcap) * 64ULL * sizeof(float) : 0ULL)) / (1024.0 * 1024.0);
             std::fprintf(stderr,
                 "[nemochonk] NEFON_V4_SPEED_BRIDGES=1 loaded (blob=%.2f MiB arena, scratch=%.2f MiB, rows=%d, gate=%d tau=%s(%.3f) lc=%d(max_novel=0) cd=%d dh=%d)\n",
                 double(v4_speed::blob_bytes) / (1024.0 * 1024.0), sc_mib, rcap,
@@ -14951,6 +14968,7 @@ void NemoChonkEngine::release_v4_speed_bridges() noexcept {
     if (d_v4_speed_mask_)         { (void)cudaFree(d_v4_speed_mask_);         d_v4_speed_mask_ = nullptr; }
     if (d_v4_cd_out_)             { (void)cudaFree(d_v4_cd_out_);             d_v4_cd_out_ = nullptr; }
     if (d_v4_dh_delta_)           { (void)cudaFree(d_v4_dh_delta_);           d_v4_dh_delta_ = nullptr; }
+    if (d_v4_speed_mid_)          { (void)cudaFree(d_v4_speed_mid_);          d_v4_speed_mid_ = nullptr; }
     if (d_v4_gate_scalars_)       { (void)cudaFree(d_v4_gate_scalars_);       d_v4_gate_scalars_ = nullptr; }
     if (h_v4_gate_scalars_pinned_){ (void)cudaFreeHost(h_v4_gate_scalars_pinned_); h_v4_gate_scalars_pinned_ = nullptr; }
     if (d_v4_speed_blob_)         { (void)cudaFree(d_v4_speed_blob_);         d_v4_speed_blob_ = nullptr; }
@@ -18576,7 +18594,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             d_v4_speed_blob_ && d_v4_cd_out_ && d_v4_speed_mask_ &&
             n_act >= 1 && n_act <= v4_speed_row_cap_) {
             v4_speed::launch_cd(d_v4_speed_blob_, n_act, d_v4_speed_mask_, /*base=*/nullptr,
-                                d_batch_mtp_x_, d_v4_cd_out_, stream_);
+                                d_batch_mtp_x_, d_v4_cd_out_, stream_, d_v4_speed_mid_);
             h_mtp_in = d_v4_cd_out_;
         }
 
@@ -18869,7 +18887,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             if (v4_speed_has_dh_ && v4_loop_enabled_ && d_v4_speed_blob_ && d_v4_dh_delta_ &&
                 d_v4_speed_mask_ && dh16_draft_vocab_ == 16384 && n_act <= v4_speed_row_cap_) {
                 v4_speed::launch_dh(d_v4_speed_blob_, n_act, d_v4_speed_mask_,
-                                    d_batch_mtp_normed_, d_v4_dh_delta_, stream_);
+                                    d_batch_mtp_normed_, d_v4_dh_delta_, stream_, d_v4_speed_mid_);
                 dh_delta_ptr = d_v4_dh_delta_;
             }
             if (dc_dice != nullptr && step < 8) {
@@ -32098,7 +32116,7 @@ int NemoChonkEngine::draft_mtp(
         if (g_idx == 0 && v4_speed_has_cd_ && v4_loop_enabled_ &&
             d_v4_speed_blob_ && d_v4_cd_out_ && d_v4_speed_mask_ && v4_speed_row_cap_ >= 1) {
             v4_speed::launch_cd(d_v4_speed_blob_, 1, d_v4_speed_mask_, /*base=*/nullptr,
-                                d_last_trunk_hidden_, d_v4_cd_out_, stream_);
+                                d_last_trunk_hidden_, d_v4_cd_out_, stream_, d_v4_speed_mid_);
             h_prev = d_v4_cd_out_;
         }
         // Fusion 1: norm_e(d_mixed_) + norm_h(h_prev) -> d_mtp_cat_[0..2H) in 1 launch (nullable w_e/w_h safe).
@@ -32515,7 +32533,7 @@ int NemoChonkEngine::draft_mtp(
             if (v4_speed_has_dh_ && v4_loop_enabled_ && d_v4_speed_blob_ && d_v4_dh_delta_ &&
                 d_v4_speed_mask_ && dh16_draft_vocab_ == 16384 && v4_speed_row_cap_ >= 1) {
                 v4_speed::launch_dh(d_v4_speed_blob_, 1, d_v4_speed_mask_,
-                                    d_mtp_hidden_, d_v4_dh_delta_, stream_);
+                                    d_mtp_hidden_, d_v4_dh_delta_, stream_, d_v4_speed_mid_);
                 dh_delta_ptr = d_v4_dh_delta_;
             }
             if (dice_16k_single_ok) {

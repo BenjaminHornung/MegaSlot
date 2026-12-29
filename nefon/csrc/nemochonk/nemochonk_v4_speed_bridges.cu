@@ -47,6 +47,34 @@ __device__ __forceinline__ float linear_f32(const float* w, const float* x, int 
     return reduce32(sum);
 }
 __device__ __forceinline__ float silu(float v) { return v / (1.f + expf(-v)); }
+__device__ __forceinline__ float fp32_lo16(uint32_t p) { return __uint_as_float(p << 16); }
+__device__ __forceinline__ float fp32_hi16(uint32_t p) { return __uint_as_float(p & 0xffff0000u); }
+// Exact left-to-right BF16 x FP32(LDS) dot product with zero warp reductions.
+// Production blob matrices (lc up, cd_b, cd_u) sit at 4 mod 16 bytes (uint32_t-aligned).
+// Unroll 4 pipelines 4 uint32_t loads (8 BF16s) in flight while staying <= 25 VGPR (0/0 spills).
+template <int N>
+__device__ __forceinline__ float dot_bf16_lds(const uint16_t* __restrict__ row_w,
+                                              const float* __restrict__ s_mid) {
+    float acc = 0.f;
+    if constexpr ((N & 1) == 0) {
+        if ((reinterpret_cast<uintptr_t>(row_w) & 3u) == 0u) {
+            const uint32_t* __restrict__ w2 = reinterpret_cast<const uint32_t*>(row_w);
+#pragma unroll 4
+            for (int k = 0; k < N / 2; ++k) {
+                const uint32_t p = w2[k];
+                const int r = k * 2;
+                acc = fmaf(fp32_lo16(p), s_mid[r + 0], acc);
+                acc = fmaf(fp32_hi16(p), s_mid[r + 1], acc);
+            }
+            return acc;
+        }
+    }
+#pragma unroll 1
+    for (int r = 0; r < N; ++r) {
+        acc = fmaf(fp32(row_w[r]), s_mid[r], acc);
+    }
+    return acc;
+}
 __device__ __forceinline__ float sigmoid_stable(float y) {
     const float z = expf(-fabsf(y));
     return y >= 0.f ? (1.f / (1.f + z)) : (z / (1.f + z));
@@ -181,14 +209,13 @@ __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const ui
         if (!(t & 31)) mid[i] = USE_SILU ? silu(a) : clamped_relu2_limit(a);
     }
     __syncthreads();
-    for (int i = t / 32; i < 768; i += waves) {
-        float y = linear(w + up + i * 80, mid, 80);
-        if (!(t & 31)) {
-            int j = row * 768 + i;
-            float a = fp32(w[alpha + i]);
-            float h = __half2float(__ushort_as_half(keep[j]));
-            out[j] = a == 0 ? h : h + a * y;
-        }
+    // All 256 threads compute 3 output dims each directly from mid[80] in LDS (0 warp shuffles).
+#pragma unroll 1
+    for (int i = t; i < 768; i += threads) {
+        const size_t j = size_t(row) * 768u + size_t(i);
+        const float a = fp32(w[alpha + i]);
+        const float h = __half2float(__ushort_as_half(keep[j]));
+        out[j] = (a == 0.f) ? h : (h + a * dot_bf16_lds<80>(w + up + size_t(i) * 80u, mid));
     }
 }
 
@@ -314,6 +341,98 @@ __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const
         }
     }
 }
+
+// 2-stage multi-CTA CD-DAB and DH16 kernels (used when scratch_mid != nullptr).
+// Stage 1 computes mid[row, 0..rank-1]; Stage 2 spreads all output dims across CTAs (0 warp reductions).
+template <bool HAS_BASE>
+__global__ __launch_bounds__(threads) void cd_stage1_kernel(const uint16_t* __restrict__ w,
+                                                            const uint8_t* __restrict__ mask,
+                                                            const float* __restrict__ base,
+                                                            const float* __restrict__ v4,
+                                                            float* __restrict__ scratch_mid) {
+    const int row = blockIdx.x, t = threadIdx.x;
+    if (row_inactive(mask, row)) return;
+    if constexpr (HAS_BASE) {
+        base += size_t(row) * 3072u;
+    }
+    v4 += size_t(row) * 3072u;
+    float* __restrict__ mid_row = scratch_mid + size_t(row) * 64u;
+    __shared__ float x[3072], sums[waves];
+    for (int i = t; i < 3072; i += threads) {
+        if constexpr (HAS_BASE) {
+            x[i] = v4[i] - base[i];
+        } else {
+            x[i] = v4[i];
+        }
+    }
+    rms(x, 3072, sums);
+    for (int i = t / 32; i < 64; i += waves) {
+        const float a = linear(w + size_t(i) * 3072u, x, 3072);
+        if (!(t & 31)) mid_row[i] = silu(a);
+    }
+}
+
+template <bool HAS_BASE>
+__global__ __launch_bounds__(threads) void cd_stage2_kernel(const uint16_t* __restrict__ w,
+                                                            const uint8_t* __restrict__ mask,
+                                                            const float* __restrict__ base,
+                                                            const float* __restrict__ v4,
+                                                            const float* __restrict__ scratch_mid,
+                                                            float* __restrict__ out) {
+    const int row = blockIdx.y, t = threadIdx.x;
+    const int i = blockIdx.x * threads + t;
+    if constexpr (HAS_BASE) {
+        base += size_t(row) * 3072u;
+    }
+    v4 += size_t(row) * 3072u;
+    out += size_t(row) * 3072u;
+    if (row_inactive(mask, row)) {
+        out[i] = HAS_BASE ? base[i] : v4[i];
+        return;
+    }
+    __shared__ float s_mid[64];
+    if (t < 64) s_mid[t] = scratch_mid[size_t(row) * 64u + size_t(t)];
+    __syncthreads();
+    const float y = dot_bf16_lds<64>(w + cd_b + size_t(i) * 64u, s_mid);
+    const float src = HAS_BASE ? base[i] : v4[i];
+    const float diff = HAS_BASE ? (v4[i] - base[i]) : v4[i];
+    const float d = fp32(w[gamma_cd + i]) * y + fp32(w[beta_cd + i]) * diff;
+    out[i] = (d == 0.f) ? src : (src + d);
+}
+
+__global__ __launch_bounds__(threads) void dh_stage1_kernel(const uint16_t* __restrict__ w,
+                                                            const uint8_t* __restrict__ mask,
+                                                            const float* __restrict__ mtp,
+                                                            float* __restrict__ scratch_mid) {
+    const int row = blockIdx.x, t = threadIdx.x;
+    if (row_inactive(mask, row)) return;
+    mtp += size_t(row) * 3072u;
+    float* __restrict__ mid_row = scratch_mid + size_t(row) * 16u;
+    __shared__ float x[3072];
+    for (int i = t; i < 3072; i += threads) x[i] = mtp[i];
+    __syncthreads();
+    for (int i = t / 32; i < 16; i += waves) {
+        const float a = linear(w + cd_v + size_t(i) * 3072u, x, 3072);
+        if (!(t & 31)) mid_row[i] = a;
+    }
+}
+
+__global__ __launch_bounds__(threads) void dh_stage2_kernel(const uint16_t* __restrict__ w,
+                                                            const uint8_t* __restrict__ mask,
+                                                            const float* __restrict__ scratch_mid,
+                                                            float* __restrict__ delta) {
+    const int row = blockIdx.y, t = threadIdx.x;
+    const int i = blockIdx.x * threads + t;
+    delta += size_t(row) * 16384u;
+    if (row_inactive(mask, row)) {
+        delta[i] = 0.f;
+        return;
+    }
+    __shared__ float s_mid[16];
+    if (t < 16) s_mid[t] = scratch_mid[size_t(row) * 16u + size_t(t)];
+    __syncthreads();
+    delta[i] = dot_bf16_lds<16>(w + cd_u + size_t(i) * 16u, s_mid);
+}
 } // namespace
 
 void launch_gate(const uint16_t* blob, int m, const float* h, const float* scalars, float tau, uint8_t* mask,
@@ -371,17 +490,36 @@ void launch_depth_contrastive_f32(const float* z_base, const float* z_deep, floa
     depth_contrastive_f32_kernel<<<m, threads, 0, stream>>>(z_base, z_deep, z_out, width, gamma, mask);
 }
 void launch_cd(const uint16_t* blob, int m, const uint8_t* mask, const float* base, const float* v4,
-               float* out, cudaStream_t stream) {
+               float* out, cudaStream_t stream, float* scratch_mid) {
     if (m <= 0 || !blob || !v4 || !out) return;
+    const uint16_t* w = blob + cd_offset;
+    if (scratch_mid != nullptr && m <= 65535) {
+        const dim3 grid2(3072 / threads, static_cast<unsigned>(m));
+        if (base != nullptr) {
+            cd_stage1_kernel<true><<<m, threads, 0, stream>>>(w, mask, base, v4, scratch_mid);
+            cd_stage2_kernel<true><<<grid2, threads, 0, stream>>>(w, mask, base, v4, scratch_mid, out);
+        } else {
+            cd_stage1_kernel<false><<<m, threads, 0, stream>>>(w, mask, nullptr, v4, scratch_mid);
+            cd_stage2_kernel<false><<<grid2, threads, 0, stream>>>(w, mask, nullptr, v4, scratch_mid, out);
+        }
+        return;
+    }
     if (base != nullptr) {
-        align_kernel<false, true><<<m, threads, 0, stream>>>(blob + cd_offset, mask, base, v4, out);
+        align_kernel<false, true><<<m, threads, 0, stream>>>(w, mask, base, v4, out);
     } else {
-        align_kernel<false, false><<<m, threads, 0, stream>>>(blob + cd_offset, mask, nullptr, v4, out);
+        align_kernel<false, false><<<m, threads, 0, stream>>>(w, mask, nullptr, v4, out);
     }
 }
 void launch_dh(const uint16_t* blob, int m, const uint8_t* mask, const float* mtp, float* delta,
-               cudaStream_t stream) {
-    if (m > 0 && blob && mtp && delta)
-        align_kernel<true, true><<<m, threads, 0, stream>>>(blob + cd_offset, mask, mtp, nullptr, delta);
+               cudaStream_t stream, float* scratch_mid) {
+    if (m <= 0 || !blob || !mtp || !delta) return;
+    const uint16_t* w = blob + cd_offset;
+    if (scratch_mid != nullptr && m <= 65535) {
+        const dim3 grid2(16384 / threads, static_cast<unsigned>(m));
+        dh_stage1_kernel<<<m, threads, 0, stream>>>(w, mask, mtp, scratch_mid);
+        dh_stage2_kernel<<<grid2, threads, 0, stream>>>(w, mask, scratch_mid, delta);
+        return;
+    }
+    align_kernel<true, true><<<m, threads, 0, stream>>>(w, mask, mtp, nullptr, delta);
 }
 } // namespace hf::nemochonk::v4_speed

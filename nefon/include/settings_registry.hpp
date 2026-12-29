@@ -474,6 +474,8 @@ inline const std::vector<Spec>& registry() {
                        "WHT-128 symmetric INT4 DSA indexer K cache (auto enables at >=131072 on EXL3)"),
         detail::mk_bool("NEFON_NEMOCHONK_MAPPED_EMB", "1",
                         "Zero-copy mapped host token embeddings for device-side lookup"),
+        detail::mk_bool("NEFON_NEMOCHONK_MAPPED_EMB_MMAP", "0",
+                        "Allow cudaHostRegister directly on mmap-backed tok_embeddings.weight (default 0 on HIP/Linux <= 2.5 GiB to avoid amdkfd 4-KiB cross-tensor overlap; uses pinned-mapped copy instead)"),
         detail::mk_int("NEFON_NEMOCHONK_PREFILL_CHUNK", "0", 0, 65536,
                        "NemoChonk prefill chunk size override (0 = auto; clamped [128, 2048] with arena headroom guard)"),
         detail::mk_bool("NEFON_NEMOCHONK_PREFILL_PROFILE", "0",
@@ -1340,6 +1342,21 @@ inline const std::vector<Spec>& registry() {
                         "Wave-65: opt-in non-blocking 64-slot pinned-FP16 async ring (384 KiB) + 304 KiB snapshot publisher for OnlineDraftTTT (default 0)"),
         detail::mk_int("NEFON_MTP_DENSE_NT_OVERRIDE", "-1", -1, 1,
                        "Wave-65: Dense-MTP EXL3 non-temporal load override (-1 = default, 0 = disable NT for MALL hit, 1 = force NT)"),
+        // ---- Wave-67A / Wave-69 registered runtime flags ----
+        detail::mk_bool("NEFON_SB_HOIST_DENSE", "0",
+                        "Wave-67A: alias for NEFON_SB_HOIST_DENSE_FFN (2x4096 fused FP16 Dense FFN hoist; default 0)"),
+        detail::mk_bool("NEFON_SB_HOIST_GATE", "0",
+                        "Wave-67A: opt-in LoRA-safe Gate-only Step 1 SuperBatch hoist (default 0)"),
+        detail::mk_bool("NEFON_SB_HOIST_ROUTED_UP", "0",
+                        "Wave-67A: opt-in Base routed_up 1x8192 SuperBatch hoist (default 0)"),
+        detail::mk_bool("NEFON_V4_ADAPTER_FUSED", "1",
+                        "Wave-67A: primary spelling of NEFON_V4_ADAPTER_FUSE (V4 adapter launch fusion; default 1)"),
+        detail::mk_bool("NEFON_8M_GSK_SID_PRUNE", "0",
+                        "Wave-67A: opt-in 8M GSK SID active-block pruning (default 0)"),
+        detail::mk_int("NEFON_AQL_REPLAY", "0", 0, 2,
+                       "Wave-67A: opt-in AMDKFD HSA AQL replay mode (0=hipGraphLaunch, 1=Tier1System, 2=Tier2Coalesced)"),
+        detail::mk_int("NEFON_V4_DC_GAMMA_ALLOW_UNSAFE", "0", 0, 1,
+                       "Wave-67A: Opus #19 kill-guard override allowing non-zero NEFON_V4_DC_GAMMA (default 0)"),
     };
     return reg;
 }

@@ -2938,6 +2938,7 @@ private:
     uint8_t* d_v4_speed_mask_ = nullptr;     // [v4_speed_row_cap_] active byte mask
     float* d_v4_cd_out_ = nullptr;           // [v4_speed_row_cap_, 3072] FP32
     float* d_v4_dh_delta_ = nullptr;         // [v4_speed_row_cap_, 16384] FP32
+    float* d_v4_speed_mid_ = nullptr;        // [v4_speed_row_cap_, 64] FP32 (2-stage CD/DH scratch)
     float* d_v4_gate_scalars_ = nullptr;     // [8, 4] FP32 (128 B outside arena_)
     float* h_v4_gate_scalars_pinned_ = nullptr; // [8, 4] FP32 pinned host staging
     float v4_prev_draft_probs_[8] = {};      // causal per-draft-step top-1 probs from previous draft
