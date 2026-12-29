@@ -3,6 +3,7 @@
 #include "nemochonk_moe_pool.cuh"
 #include "env_compat.hpp"
 #include "arena_allocator.cuh"
+#include "graph_any_order.hpp"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "hipblaslt_compat.hpp"
 #include "nemochonk_mxfp4_cpu.hpp"
@@ -190,6 +191,9 @@ struct Exl3GroupPlanView {
     const int32_t* uniq_idx = nullptr; // optional indirection table for bucketed launches (uniq_m / nm1 / nm2 / nm34)
     const int32_t* uniq_start = nullptr; // optional device-resident starting global tile index for contiguous tile groups
 };
+// The graph analysis (graph_any_order.hpp) reads this struct as a list of const pointers. Adapt it if a field changes.
+static_assert(sizeof(Exl3GroupPlanView) == any_order::kGroupPlanReads * sizeof(void*),
+              "graph_any_order.hpp: Exl3GroupPlanView is not a list of const pointers any more");
 
 // Pointers read out of Exl3MoeExpertDev have no known address space, so LLVM emits flat_load for
 // them. Flat loads also count in lgkmcnt, which makes LDS reads (staged activations, WMMA inputs)

@@ -81,6 +81,7 @@ set(_pool_tus
 
 set(NEFON_GPU_SOURCES
     csrc/runtime/arena_allocator.cu
+    csrc/runtime/graph_any_order.cu
     csrc/runtime/host_hugepage_dma.cu
     csrc/runtime/model_weights.cu
     csrc/runtime/prefix_ring_cache.cu
@@ -207,6 +208,10 @@ endif()
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
 target_compile_definitions(nefon_core PUBLIC NEFON_VERSION="${PROJECT_VERSION}")
 target_compile_definitions(nefon_core PUBLIC MEGASLOT_VERSION="${PROJECT_VERSION}")
+# Native-Linux pack / K: every file that includes httplib.h must see the same two values, because the linker keeps only one of the
+# inline server constructors. The default listen queue holds 5 connections. When more clients connect at once, the kernel drops the
+# request and the client repeats it one second later.
+target_compile_definitions(nefon_core PUBLIC CPPHTTPLIB_LISTEN_BACKLOG=128 CPPHTTPLIB_TCP_NODELAY=true)
 if(LIBCURL_FOUND)
     target_compile_definitions(nefon_core PUBLIC NEFON_HAS_CURL=1)
     target_include_directories(nefon_core PUBLIC ${LIBCURL_INCLUDE_DIRS})
@@ -262,6 +267,11 @@ if(NEFON_USE_HIP)
         "$<$<COMPILE_LANGUAGE:CXX>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
         "$<$<COMPILE_LANGUAGE:HIP>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
     )
+    # Native-Linux pack / A: NEFON_GRAPH_ANY_ORDER. The wrappers live in csrc/runtime/graph_any_order.cu.
+    foreach(_ao_fn hipLaunchKernel hipMemcpyAsync hipMemsetAsync hipEventRecord hipStreamWaitEvent
+            hipLaunchHostFunc hipStreamEndCapture)
+        target_link_options(nefon_core INTERFACE "LINKER:--wrap=${_ao_fn}")
+    endforeach()
     target_link_libraries(nefon_core PUBLIC
         hip::host
         roc::hipblas
@@ -1476,6 +1486,58 @@ if(BUILD_TESTING)
     target_include_directories(test_w67_aql_replay_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w67_aql_replay_cpu COMMAND test_w67_aql_replay_cpu)
+
+    # CPU-only: native-linux pack / A barrier elision (signature parsing, group rule, device-global guard).
+    add_executable(test_graph_any_order_cpu tests/test_graph_any_order_cpu.cpp)
+    target_include_directories(test_graph_any_order_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_graph_any_order_cpu COMMAND test_graph_any_order_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # CPU-only: native-linux pack / J residual update as the tail of a projection (graph pass, row code against the old kernel).
+    add_executable(test_graph_tail_fusion_cpu tests/test_graph_tail_fusion_cpu.cpp)
+    target_include_directories(test_graph_tail_fusion_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_graph_tail_fusion_cpu COMMAND test_graph_tail_fusion_cpu)
+    add_executable(test_wide_res_rows_cpu tests/test_wide_res_rows_cpu.cpp)
+    target_include_directories(test_wide_res_rows_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(test_wide_res_rows_cpu PRIVATE -Wno-unknown-pragmas)
+    add_test(NAME test_wide_res_rows_cpu COMMAND test_wide_res_rows_cpu)
+
+    # CPU-only: native-linux pack / I token cache for unchanged chat messages.
+    find_package(Threads REQUIRED)
+    add_executable(test_segment_token_cache_cpu tests/test_segment_token_cache_cpu.cpp)
+    target_include_directories(test_segment_token_cache_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_segment_token_cache_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_segment_token_cache_cpu COMMAND test_segment_token_cache_cpu)
+
+    # CPU-only: native-linux pack / B KV mirror in the idle prefill scratch (layout and coherence protocol).
+    add_executable(test_kv_scratch_mirror_cpu tests/test_kv_scratch_mirror_cpu.cpp)
+    target_include_directories(test_kv_scratch_mirror_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_kv_scratch_mirror_cpu COMMAND test_kv_scratch_mirror_cpu)
+
+    # CPU-only: native-linux pack / C one-kernel DSA row union against the sort-based reference.
+    add_executable(test_dsa_union_bitmap_cpu tests/test_dsa_union_bitmap_cpu.cpp)
+    target_include_directories(test_dsa_union_bitmap_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_dsa_union_bitmap_cpu COMMAND test_dsa_union_bitmap_cpu)
+
+    # CPU-only: native-linux pack / E level schedule and fence rules of the AQL replay on a model of an AQL queue.
+    add_executable(test_aql_replay_waves_cpu
+        tests/test_aql_replay_waves_cpu.cpp
+        csrc/nemochonk/nemochonk_aql_replay.cpp)
+    target_include_directories(test_aql_replay_waves_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_aql_replay_waves_cpu COMMAND test_aql_replay_waves_cpu)
+
+    # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
+    add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
+    target_link_libraries(test_http_listen_burst_cpu PRIVATE nefon_core Threads::Threads)
+    add_test(NAME test_http_listen_burst_cpu COMMAND test_http_listen_burst_cpu)
+
+    # GPU: native-linux pack / J, old residual kernel against the tail, byte by byte.
+    add_executable(test_wide_res_tail_gpu tests/test_wide_res_tail_gpu.cu)
+    if(NEFON_USE_HIP)
+        set_source_files_properties(tests/test_wide_res_tail_gpu.cu PROPERTIES LANGUAGE HIP)
+    endif()
+    target_link_libraries(test_wide_res_tail_gpu PRIVATE nefon_core)
+    add_test(NAME test_wide_res_tail_gpu COMMAND test_wide_res_tail_gpu)
+    set_tests_properties(test_wide_res_tail_gpu PROPERTIES LABELS "gpu")
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

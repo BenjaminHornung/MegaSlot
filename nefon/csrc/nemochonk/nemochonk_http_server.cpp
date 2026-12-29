@@ -1482,6 +1482,16 @@ public:
         indexed_len_ = n;
     }
 
+    // Native-Linux pack / I: goes on with an index built for a history that shares its first `common` tokens with this one.
+    // Leftover entries behind `common` cannot give a wrong draft, every lookup compares the tokens before it uses a position.
+    // They only take the place of better ones, so SuffixIndexLease starts over when there are too many.
+    void extend(const std::vector<int64_t>& history, int common) {
+        const int n = static_cast<int>(history.size());
+        for (int i = std::max(2, std::min(indexed_len_, common)); i < n; ++i) insert_at(history, i);
+        indexed_len_ = n;
+        forget_source();
+    }
+
     void sync(const std::vector<int64_t>& history) {
         const int n = static_cast<int>(history.size());
         // Keep the very last position out until the next token arrives so we don't self-match end-of-history.
@@ -1600,6 +1610,67 @@ private:
     int indexed_len_ = 0;
     int src_ = -1;                 // next source position of a running copy, -1 = none
     mutable int last_start_ = -1;  // source position of the draft handed out last
+};
+
+// Native-Linux pack / I (NEFON_PROMPT_CPU_CACHE_MIB > 0): the copy index outlives the request. Rebuilding it for 230,000 tokens
+// took 5 ms per call. One index is kept. A request that finds it in use builds its own.
+class SuffixIndexLease {
+public:
+    SuffixIndexLease(const std::vector<int64_t>& history, bool wanted) : history_(history) {
+        if (wanted && prompt_cpu_cache_mib() > 0) {
+            std::vector<int64_t> old;
+            {
+                std::lock_guard<std::mutex> lk(kept().mu);
+                index_ = std::move(kept().index);
+                old.swap(kept().history);
+                stale_ = index_ ? kept().stale : 0;
+            }
+            keep_ = true;
+            if (index_) {
+                const size_t lim = std::min(old.size(), history.size());
+                const auto diff = std::mismatch(old.begin(), old.begin() + static_cast<std::ptrdiff_t>(lim), history.begin());
+                const size_t common = static_cast<size_t>(diff.first - old.begin());
+                stale_ += old.size() - common;
+                if (stale_ <= kMaxStale) {
+                    index_->extend(history, static_cast<int>(common));
+                    return;
+                }
+                stale_ = 0;
+            }
+        }
+        index_ = std::make_unique<PromptSuffixIndex>();
+        if (wanted) index_->build(history);
+    }
+    ~SuffixIndexLease() {
+        if (!keep_) return;
+        try {
+            std::vector<int64_t> h = history_;
+            std::lock_guard<std::mutex> lk(kept().mu);
+            kept().index = std::move(index_);
+            kept().history = std::move(h);
+            kept().stale = stale_;
+        } catch (...) {} // no memory for the copy: the next request builds a new index
+    }
+    SuffixIndexLease(const SuffixIndexLease&) = delete;
+    SuffixIndexLease& operator=(const SuffixIndexLease&) = delete;
+    PromptSuffixIndex& operator*() const noexcept { return *index_; }
+
+    static int prompt_cpu_cache_mib() {
+        static const int v = []() {
+            const char* s = hf::env::get("NEFON_PROMPT_CPU_CACHE_MIB");
+            return (s && s[0]) ? std::clamp(std::atoi(s), 0, 4096) : 0;
+        }();
+        return v;
+    }
+
+private:
+    static constexpr size_t kMaxStale = 2000; // indexed tokens that are no longer part of the history
+    struct Kept { std::mutex mu; std::unique_ptr<PromptSuffixIndex> index; std::vector<int64_t> history; size_t stale = 0; };
+    static Kept& kept() { static Kept k; return k; }
+    const std::vector<int64_t>& history_;
+    std::unique_ptr<PromptSuffixIndex> index_;
+    size_t stale_ = 0;
+    bool keep_ = false;
 };
 
 static GaaDLiteDrafter make_gaad_drafter(const TekkenTokenizer& tok,
@@ -1916,6 +1987,11 @@ NemoChonkHttpServer::NemoChonkHttpServer(
                      engine_.is_initialized() ? engine_.pci_bus_id() : std::string{}),
       hetero_runner_enabled_(parse_hetero_batch_runner_env())
 {
+    if (const int mib = SuffixIndexLease::prompt_cpu_cache_mib(); mib > 0) {
+        tok_.set_segment_cache_bytes(size_t(mib) << 20);
+        std::fprintf(stderr, "[NemoChonkServer] NEFON_PROMPT_CPU_CACHE_MIB=%d: tokens of unchanged messages and the copy index stay between calls\n", mib);
+        std::fflush(stderr);
+    }
     if (pinned_lora_.empty()) {
         if (const char* lp = hf::env::get("NEFON_LORA_PINNED"); lp && lp[0] != '\0') {
             pinned_lora_ = lp;
@@ -4952,10 +5028,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     evict_planner_.reset_session();
     auto& evict_planner = evict_planner_;
 
-    PromptSuffixIndex suffix_idx;
-    if (can_ngram) {
-        suffix_idx.build(history);
-    }
+    const SuffixIndexLease suffix_lease(history, can_ngram);
+    PromptSuffixIndex& suffix_idx = *suffix_lease;
     schnellspur::SchnellspurController schnellspur_ctrl;
     const bool sam_branch_enabled = can_ngram && hf::nemochonk::ch_dsg::sam_branch_spec_env_enabled();
     hf::nemochonk::ch_dsg::LiveTokenSAM token_sam;

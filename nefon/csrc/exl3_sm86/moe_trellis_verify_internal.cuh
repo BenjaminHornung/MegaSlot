@@ -2,6 +2,8 @@
 
 #include "kernel_contract.cuh"
 #include "env_compat.hpp"
+#include "graph_any_order.hpp"
+#include "wide_res_rows.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
 
@@ -20,7 +22,9 @@ namespace hf {
 static constexpr int EXL3_SPLITK_MAX_BLK128 = 4096;
 // W38-1: 2-bank split-K completion counters (bank 0 = main stream, bank 1 = registered aux stream
 // such as shexp_stream_ under NEFON_MOE_SHEXP_PARALLEL_DAG=1). Static .bss, 32 KiB total, zero arena impact.
-static __device__ unsigned int g_exl3_splitk_done[2][EXL3_SPLITK_MAX_BLK128];
+// Native-Linux pack / A: banks 2..7 go to kernels that overlap inside a graph (graph_any_order.hpp, kBankUsers).
+static __device__ unsigned int g_exl3_splitk_done[8][EXL3_SPLITK_MAX_BLK128];
+static_assert(sizeof(g_exl3_splitk_done) / sizeof(g_exl3_splitk_done[0]) == hf::any_order::kCounterBanks);
 static __device__ __forceinline__ float exl3_ld_coh_f32(const float* p) {
 #if defined(__HIP_PLATFORM_AMD__)
     return __scoped_atomic_load_n(const_cast<float*>(p), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -64,7 +68,7 @@ static __device__ __forceinline__ void exl3_lds_sync() {
 }
 
 static __device__ __forceinline__ int exl3_splitk_arrive_last(int blk, int k_grid, int done_bank = 0) {
-    unsigned int* slot = &g_exl3_splitk_done[done_bank & 1][blk];
+    unsigned int* slot = &g_exl3_splitk_done[done_bank & 7][blk];
 #if defined(__HIP_PLATFORM_AMD__)
     // __ATOMIC_ACQ_REL at __MEMORY_SCOPE_DEVICE already ensures prior stores in this CTA are
     // drained to GL2 before the atomic and acquires prior CTAs' stores on return (no redundant __threadfence!).
@@ -1163,7 +1167,8 @@ void exl3_splitk_f32_lds_kernel(
     float clamp_scale,
     int M, int K, int N, int k_grid,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    int done_bank = 0
+    int done_bank = 0,
+    WideResTail tail = {}                 // Native-Linux pack / J, filled in by the graph pass only
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [M * slice_K] when !PREROT_IN
@@ -1409,6 +1414,9 @@ void exl3_splitk_f32_lds_kernel(
                 o.y = *reinterpret_cast<const uint32_t*>(&h1);
                 *reinterpret_cast<uint2*>(y_f16 + base) = o;
             }
+        }
+        if constexpr (NW_CTA == 8 && OUT_FP32 && !FFN_RELU2_ROT) {
+            if (tail.arrivals) wide_res_rows::arrive_and_run(tail);
         }
     }
 }

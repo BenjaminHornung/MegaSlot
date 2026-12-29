@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nemochonk_exemplar_draft.hpp"
+#include "nemochonk_kv_scratch_mirror.hpp"
 #include "arena_allocator.cuh"
 #include "cache_scout.hpp"
 #include "evict_planner.hpp"
@@ -2075,6 +2076,37 @@ private:
     inline int dsa_active_row_cap() const noexcept {
         return hot_vram_tier_active_ ? hot_vram_tier_tokens_ : max_seq_len_;
     }
+    // Native-Linux pack / B: copy of the DSA KV in the idle super-batch scratch. While it is active,
+    // dsa_kv_is_host_ is false and dsa_kv_layer_dev() points into VRAM.
+    // Native-Linux pack / H: scratch of the routed projections in passes of up to 8 rows, see init_moe_branch_scratch().
+    __nv_bfloat16* d_moe_branch_scratch_ = nullptr;
+    void init_moe_branch_scratch();
+    __nv_bfloat16* routed_scratch(int M) const noexcept {
+        return (d_moe_branch_scratch_ != nullptr && M <= 8) ? d_moe_branch_scratch_ : d_scratch_bf16_;
+    }
+    KvScratchMirror kv_mirror_;
+    int kv_mirror_keep_rows_ = 0;
+    uint8_t* d_kv_mirror_extra_ = nullptr;
+    uint8_t* dsa_kv_layer_dev(int qo) const noexcept {
+        return kv_mirror_.active() ? kv_mirror_.layer(qo) : d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_;
+    }
+    static size_t kv_mirror_extra_bytes();
+    void init_kv_scratch_mirror(int m_wide);
+    void kv_mirror_step(int past_len, int M);
+    void kv_mirror_release(bool scratch_lost);
+
+    // Native-Linux pack / F (NEFON_KV_NATIVE_PIN): the 4M/8M KV pool is one driver allocation the GPU can address, which
+    // the 6 GiB pin cap of WSL2 rules out. After the hot tier has spilled, decode then gathers its rows itself instead of
+    // sending every query to the CPU attention.
+    uint8_t* d_dsa_kv_pageable_ = nullptr;   // device address of h_dsa_kv_pageable_, nullptr = unpinned mmap
+    bool kv_native_writes_pending_ = false;  // the GPU stored rows the CPU has not waited for yet
+    bool kv_native_rows(int M) const noexcept {
+        return d_dsa_kv_pageable_ != nullptr && pageable_8m_runtime_active() && dsa_kv_is_host_ && !batch_slab_mode_ &&
+               M >= 1 && M <= 8 && dsa_stride_kv_ < 2;  // StrideKV has its own anchor copy
+    }
+    uint8_t* alloc_native_kv_pool(size_t bytes);
+    void kv_native_wait();
+
     void activate_hot_vram_tier_pointers() noexcept;
     void activate_pageable_8m_pointers() noexcept;
     void maybe_spill_hot_tier_to_pageable(int needed_end);
@@ -2130,6 +2162,22 @@ private:
     int32_t* d_gdp_wy_accept_count_ = nullptr;
     float* d_gdp_state_ = nullptr;       // [gdp_ring_slots_, gdp_state_elems_]
     float* d_gdp_conv_state_ = nullptr;  // [gdp_ring_slots_, gdp_conv_elems_]
+
+    // Native-Linux pack / D (NEFON_PREFIX_SNAP_INLINE): a prefix snapshot needs the recurrent state at a 256-token boundary.
+    // Instead of ending the prefill pass there and running the tail as a second pass, only the GDP recurrence stops at
+    // the boundary: its state is copied to a ring slot that is idle during prefill, everything else runs in one pass.
+    bool snap_inline_ = false;
+    bool snap_saving_ = false;           // save_prefix_boundaries reads snap_slot() and d_snap_trunk_hidden_
+    int snap_split_pos_ = -1;            // boundary inside the running pass (absolute position), -1 = none
+    float* d_snap_trunk_hidden_ = nullptr;
+    bool snap_inline_usable() const noexcept;
+    int snap_slot() const noexcept { return (gdp_ring_slot_ + 1) % std::max(1, gdp_ring_slots_); }
+    // Rows of a pass [past_len, past_len + M) that lie before the boundary, 0 if the boundary is not inside.
+    int snap_split_rows(int past_len, int M) const noexcept {
+        return (snap_split_pos_ > past_len && snap_split_pos_ < past_len + M) ? snap_split_pos_ - past_len : 0;
+    }
+    void copy_gdp_layer_to_snap_slot(float* ssm, size_t ssm_stride, float* conv, size_t conv_stride);
+    void copy_snap_trunk_hidden(const float* d_hidden_rows, int first_pos, int rows);
     int8_t* d_gdp_state_q_ = nullptr;
     float* d_gdp_state_s_ = nullptr;
 

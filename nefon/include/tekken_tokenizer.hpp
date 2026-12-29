@@ -10,6 +10,8 @@
 
 #include "tokenizer.hpp" // hf::TransparentStringHash, hf::TransparentStringEq
 
+#include "segment_token_cache.hpp"
+
 struct pcre2_real_code_8;
 typedef struct pcre2_real_code_8 pcre2_code_8;
 
@@ -37,6 +39,10 @@ public:
         bool allow_special = false) const;
 
     std::vector<int64_t> tokenize_segment(std::string_view text, bool allow_special = false) const;
+
+    // Native-Linux pack / I: exact cache in front of tokenize_segment(), 0 = off (default).
+    void set_segment_cache_bytes(size_t bytes) const { cache_.set_limit(bytes); }
+    SegmentTokenCache::Stats segment_cache_stats() const { return cache_.stats(); }
 
     std::string decode(const std::vector<int64_t>& ids, bool skip_special_tokens = false) const;
     std::string decode_one(int64_t id, bool skip_special_tokens = false) const;
@@ -82,6 +88,8 @@ public:
     void encode_ordinary(std::string_view text, std::vector<int64_t>& out) const;
 
 private:
+    std::vector<int64_t> tokenize_segment_uncached(std::string_view text, bool allow_special) const;
+    mutable SegmentTokenCache cache_;
     void reset();
     void compile_regex(const std::string& pattern);
     void rebuild_special_index();

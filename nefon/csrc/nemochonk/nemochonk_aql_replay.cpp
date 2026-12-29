@@ -11,6 +11,9 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #if defined(__linux__)
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,6 +23,16 @@ namespace hf {
 namespace nemochonk {
 namespace aql_replay {
 namespace {
+
+// VRAM is mapped write-combined. A plain release store does not order such writes, sfence does. The ring itself is in
+// VRAM with HSA_ALLOCATE_QUEUE_DEV_MEM=1.
+void write_combining_fence() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_sfence();
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
 
 bool checked_align_up_u32(uint32_t v, uint32_t align, uint32_t* out) noexcept {
     uint64_t aligned = 0;
@@ -160,6 +173,50 @@ bool has_barrier_between(const std::vector<AqlPacketTemplate>& packets,
         if (header_barrier(packets[p].header)) return true;
     }
     return false;
+}
+
+// Position of the last packet <= pos that has both the barrier bit and an acquire fence, -1 = none. Such a packet starts
+// after everything before it has completed, and its fence covers every packet behind it.
+std::vector<int64_t> last_acquiring_barrier(const std::vector<AqlPacketTemplate>& packets) {
+    std::vector<int64_t> out(packets.size(), -1);
+    int64_t last = -1;
+    for (size_t i = 0; i < packets.size(); ++i) {
+        if (header_barrier(packets[i].header) && header_acquire(packets[i].header) != AqlFenceScope::None)
+            last = static_cast<int64_t>(i);
+        out[i] = last;
+    }
+    return out;
+}
+
+// Orderings that are not explicit edges: buffer hazards in input order, and serializing nodes against all others.
+void add_implied_edges(const DependencyDag& dag, bool hazards, std::vector<AqlEdge>* edges) {
+    std::unordered_map<uint64_t, uint32_t> writer;                // last writer of a buffer
+    std::unordered_map<uint64_t, std::vector<uint32_t>> readers;  // readers since that write
+    uint32_t since_serial = 0u;                                   // first node after the last serializing one
+    for (uint32_t v = 0; v < dag.nodes.size(); ++v) {
+        const auto& node = dag.nodes[v];
+        if (node.serialize) {
+            for (uint32_t u = since_serial > 0u ? since_serial - 1u : 0u; u < v; ++u) edges->push_back({u, v});
+            since_serial = v + 1u;
+        } else if (since_serial > 0u) {
+            edges->push_back({since_serial - 1u, v});
+        }
+        if (!hazards) continue;
+        for (const auto& a : node.buffer_accesses) {
+            if (const auto w = writer.find(a.buffer_id); w != writer.end() && w->second != v) edges->push_back({w->second, v});
+            if (a.is_write)
+                for (uint32_t r : readers[a.buffer_id])
+                    if (r != v) edges->push_back({r, v});
+        }
+        for (const auto& a : node.buffer_accesses) {
+            if (a.is_write) {
+                writer[a.buffer_id] = v;
+                readers[a.buffer_id].clear();
+            }
+        }
+        for (const auto& a : node.buffer_accesses)
+            if (!a.is_write) readers[a.buffer_id].push_back(v);
+    }
 }
 
 void tally_fence_stats(const AqlPacketTemplate& pkt, AqlCompileStats* stats) noexcept {
@@ -503,7 +560,8 @@ bool AqlReplayPlan::patch_dynamic_arg_by_node(void* slab_base,
 bool compile_aql_template(const DependencyDag& dag,
                           AqlReplayMode mode,
                           AqlReplayPlan* out_plan,
-                          std::string* err) {
+                          std::string* err,
+                          const AqlCompileOptions& options) {
     if (out_plan == nullptr) {
         set_err(err, "compile_aql_template: out_plan is null");
         return false;
@@ -537,8 +595,12 @@ bool compile_aql_template(const DependencyDag& dag,
     std::unordered_set<uint64_t> seen_edges;
     seen_edges.reserve(dag.edges.size() * 2u + 1u);
 
-    for (size_t e_idx = 0; e_idx < dag.edges.size(); ++e_idx) {
-        const auto& e = dag.edges[e_idx];
+    // Tier-1 runs the nodes one by one, so only Tier-2 needs the implied orderings.
+    std::vector<AqlEdge> order_edges = dag.edges;
+    if (mode == AqlReplayMode::Tier2Coalesced) add_implied_edges(dag, options.level_schedule, &order_edges);
+
+    for (size_t e_idx = 0; e_idx < order_edges.size(); ++e_idx) {
+        const auto& e = order_edges[e_idx];
         if (e.producer >= n || e.consumer >= n) {
             set_err(err, "edge " + std::to_string(e_idx) + ": node index out of range");
             return false;
@@ -561,12 +623,14 @@ bool compile_aql_template(const DependencyDag& dag,
     }
 
     std::vector<uint32_t> exec_order;
+    std::vector<uint32_t> depth(n, 0u);
     exec_order.reserve(n);
     while (!ready.empty()) {
         const uint32_t u = ready.top();
         ready.pop();
         exec_order.push_back(u);
         for (uint32_t v : adj[u]) {
+            depth[v] = std::max(depth[v], depth[u] + 1u);
             if (--indeg[v] == 0u) ready.push(v);
         }
     }
@@ -574,6 +638,10 @@ bool compile_aql_template(const DependencyDag& dag,
     if (exec_order.size() != n) {
         set_err(err, "compile_aql_template: cycle detected in dependency DAG");
         return false;
+    }
+    if (mode == AqlReplayMode::Tier2Coalesced && options.level_schedule) {
+        std::sort(exec_order.begin(), exec_order.end(),
+                  [&](uint32_t a, uint32_t b) { return depth[a] != depth[b] ? depth[a] < depth[b] : a < b; });
     }
 
     std::vector<uint32_t> node_to_exec(n, 0u);
@@ -700,9 +768,21 @@ bool compile_aql_template(const DependencyDag& dag,
         }
     }
 
+    if (mode == AqlReplayMode::Tier2Coalesced && options.one_acquire_per_wave) {
+        for (uint32_t pos = 0u, opener = 0u; pos < n; ++pos) {
+            if (pos == 0u || barriers[pos] != 0u) {
+                opener = pos;
+            } else if (acquires[pos] == AqlFenceScope::Agent && opener > 0u) {
+                acquires[opener] = max_fence(acquires[opener], AqlFenceScope::Agent);
+                acquires[pos] = AqlFenceScope::None;
+            }
+        }
+    }
+
     // Build 64-byte aligned persistent kernarg slab layout + AQL packet templates (checked u64 math).
     AqlReplayPlan plan{};
     plan.mode = mode;
+    plan.options = options;
     plan.exec_order = std::move(exec_order);
     plan.required_ring_capacity = ring_cap;
     plan.packets.resize(n);
@@ -899,6 +979,31 @@ bool validate_aql_plan(const DependencyDag& dag,
         }
     }
 
+    // With one acquire per wave a consumer may use NONE if a packet between it and the producer has the barrier bit and acquires.
+    const std::vector<int64_t> covered = last_acquiring_barrier(plan.packets);
+    const auto acquires_after = [&](uint32_t p_pos, uint32_t c_pos) {
+        return header_acquire(plan.packets[c_pos].header) != AqlFenceScope::None ||
+               (plan.options.one_acquire_per_wave && covered[c_pos] > static_cast<int64_t>(p_pos));
+    };
+
+    // A serializing node may touch anything: it runs alone, sees everything before it, and everything behind it sees its writes.
+    if (plan.mode == AqlReplayMode::Tier2Coalesced) {
+        const auto fenced = [&](uint32_t pos) {
+            return header_barrier(plan.packets[pos].header) && header_acquire(plan.packets[pos].header) != AqlFenceScope::None;
+        };
+        for (uint32_t pos = 0, unreleased = 0; pos < n; ++pos) {  // unreleased = packets since the last serializing node without release
+            const bool released = header_release(plan.packets[pos].header) != AqlFenceScope::None;
+            if (!dag.nodes[plan.exec_order[pos]].serialize) {
+                unreleased += released ? 0u : 1u;
+                continue;
+            }
+            if ((pos > 0u && !fenced(pos)) || unreleased != 0u || !released || (pos + 1u < n && !fenced(pos + 1u))) {
+                set_err(err, "validate_aql_plan: node " + std::to_string(plan.exec_order[pos]) + " must run alone between two fences");
+                return false;
+            }
+        }
+    }
+
     // Verify every explicit DAG edge respects topo order, barrier ordering, and >= AGENT fences.
     for (const auto& e : dag.edges) {
         const uint32_t p_pos = pos_of[e.producer];
@@ -918,7 +1023,7 @@ bool validate_aql_plan(const DependencyDag& dag,
                              std::to_string(e.producer));
             return false;
         }
-        if (header_acquire(plan.packets[c_pos].header) == AqlFenceScope::None) {
+        if (!acquires_after(p_pos, c_pos)) {
             set_err(err, "validate_aql_plan: illegal NONE acquire fence on consumer node " +
                              std::to_string(e.consumer));
             return false;
@@ -944,7 +1049,7 @@ bool validate_aql_plan(const DependencyDag& dag,
                                      std::to_string(plan.exec_order[p_pos]));
                     return false;
                 }
-                if (header_acquire(plan.packets[c_pos].header) == AqlFenceScope::None) {
+                if (!acquires_after(p_pos, c_pos)) {
                     set_err(err, "validate_aql_plan: illegal NONE acquire on buffer consumer " +
                                      std::to_string(plan.exec_order[c_pos]));
                     return false;
@@ -1003,9 +1108,11 @@ EmitResult AqlRingEmitter::emit_batch(const RingView& ring, const AqlReplayPlan&
     std::memcpy(slot0 + 4u, src0 + 4u, 60u);
 
     // Release-publish packet [0] header+setup word LAST so MEC never observes torn packets [1..N-1].
+    write_combining_fence();
     const uint32_t full_header0 = plan.packets[0].packed_full_header();
     std::atomic_ref<uint32_t> slot0_hdr(*reinterpret_cast<uint32_t*>(slot0));
     slot0_hdr.store(full_header0, std::memory_order_release);
+    write_combining_fence();
 
     const uint64_t end_dispatch_id = write_idx + n;
     const uint64_t doorbell_val = end_dispatch_id - 1u;
@@ -1069,6 +1176,24 @@ hsa_status_t find_agents_cb(hsa_agent_t agent, void* data) {
     return HSA_STATUS_SUCCESS;
 }
 
+// First coarse-grained VRAM pool the runtime may allocate from.
+hsa_status_t find_vram_pool_cb(hsa_amd_memory_pool_t pool, void* data) {
+    auto* out = static_cast<hsa_amd_memory_pool_t*>(data);
+    hsa_amd_segment_t seg{};
+    uint32_t flags = 0;
+    bool alloc_ok = false;
+    if (out->handle == 0u &&
+        hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &seg) == HSA_STATUS_SUCCESS &&
+        seg == HSA_AMD_SEGMENT_GLOBAL &&
+        hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags) == HSA_STATUS_SUCCESS &&
+        (flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED) != 0u &&
+        hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED, &alloc_ok) == HSA_STATUS_SUCCESS &&
+        alloc_ok) {
+        *out = pool;
+    }
+    return HSA_STATUS_SUCCESS;
+}
+
 hsa_status_t find_kernarg_pool_cb(hsa_amd_memory_pool_t pool, void* data) {
     auto* st = static_cast<AgentSearchState*>(data);
     if (st->found_kernarg) return HSA_STATUS_SUCCESS;
@@ -1103,7 +1228,8 @@ HsaReplayQueue::~HsaReplayQueue() {
 bool HsaReplayQueue::init(uint32_t min_ring_capacity,
                           size_t kernarg_slab_bytes,
                           std::string* err,
-                          const PciBdf* target_pci) {
+                          const PciBdf* target_pci,
+                          const ReplayQueueOptions& options) {
     destroy();
     const auto support = detect_amdkfd_replay_support();
     if (!support.supported) {
@@ -1175,6 +1301,17 @@ bool HsaReplayQueue::init(uint32_t min_ring_capacity,
         destroy();
         return false;
     }
+    if (options.kernargs_in_vram) {
+        hsa_amd_memory_pool_t vram{};
+        hsa_amd_memory_pool_access_t access = HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED;
+        if (hsa_amd_agent_iterate_memory_pools(gpu_agent_, find_vram_pool_cb, &vram) == HSA_STATUS_SUCCESS && vram.handle != 0u &&
+            hsa_amd_agent_memory_pool_get_info(search.cpu, vram, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access) ==
+                HSA_STATUS_SUCCESS &&
+            access != HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) {
+            kernarg_pool_ = vram;
+            kernargs_in_vram_ = true;
+        }
+    }
     if (hsa_amd_memory_pool_allocate(kernarg_pool_, static_cast<size_t>(alloc_bytes), 0, &kernarg_slab_) !=
             HSA_STATUS_SUCCESS ||
         kernarg_slab_ == nullptr) {
@@ -1182,7 +1319,8 @@ bool HsaReplayQueue::init(uint32_t min_ring_capacity,
         destroy();
         return false;
     }
-    if (hsa_amd_agents_allow_access(1, &gpu_agent_, nullptr, kernarg_slab_) != HSA_STATUS_SUCCESS) {
+    const hsa_agent_t users[2] = {gpu_agent_, search.cpu};
+    if (hsa_amd_agents_allow_access(kernargs_in_vram_ ? 2u : 1u, users, nullptr, kernarg_slab_) != HSA_STATUS_SUCCESS) {
         set_err(err, "hsa_amd_agents_allow_access(kernarg) failed");
         destroy();
         return false;
@@ -1228,6 +1366,7 @@ void HsaReplayQueue::destroy() noexcept {
     }
     awaiting_completion_ = false;
     poisoned_ = false;
+    kernargs_in_vram_ = false;
     timestamp_freq_hz_ = 0;
     matched_pci_ = PciBdf{};
     if (hsa_initialized_by_us_ && queue_destroyed_ok) {
@@ -1266,6 +1405,16 @@ EmitResult HsaReplayQueue::emit_batch(const AqlReplayPlan& plan) noexcept {
     if (awaiting_completion_) {
         res.error = "prior batch has not completed; refusing to overwrite kernarg/signal";
         return res;
+    }
+    if (kernargs_in_vram_) {
+        // The doorbell can overtake argument writes that are still on their way to VRAM. Reading the last byte back forces
+        // them out (same sequence as GraphKernelArgManager::ReadBackOrFlush in CLR).
+        auto* last = static_cast<volatile uint8_t*>(kernarg_slab_) + (kernarg_slab_bytes_ - 1u);
+        const uint8_t keep = *last;
+        write_combining_fence();
+        *last = keep;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        (void)*last;
     }
     RingView view{};
     view.base_address = static_cast<uint8_t*>(queue_->base_address);

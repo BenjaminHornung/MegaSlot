@@ -10715,10 +10715,13 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         return 4;
     }();
 
+    const bool small_ws = (override_ws == nullptr) && (d_small_ws_ != nullptr) && (M <= 8);
     uint8_t* ws_base = override_ws
         ? static_cast<uint8_t*>(override_ws->d_plan_and_partials)
-        : static_cast<uint8_t*>(d_exl3_ws_);
-    const size_t ws_cap_bytes = override_ws ? override_ws->ws_bytes : exl3_ws_bytes_;
+        : static_cast<uint8_t*>(small_ws ? d_small_ws_ : d_exl3_ws_);
+    const size_t ws_cap_bytes = override_ws
+        ? override_ws->ws_bytes
+        : (small_ws ? small_ws_bytes_ : exl3_ws_bytes_);
     half* const a1_rot_buf = override_ws ? override_ws->d_a1_rot : d_exl3_a1_rot_;
     uint32_t* const w2_done_buf = override_ws ? override_ws->d_w2_done : d_exl3_w2_done_;
     const int w2_done_cap = override_ws ? override_ws->layout.done_cap : exl3_w2_done_cap_;

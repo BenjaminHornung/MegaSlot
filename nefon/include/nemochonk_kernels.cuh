@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "wide_res_fp24.cuh"
 
 // Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
 #ifndef MEGA_EARLY_EXIT_IF_STOPPED
@@ -394,33 +395,7 @@ void launch_wide_res_write_decensor_and_dual_read_rmsnorm_bf16(
 // Each residual scalar is split into streams_hi (top 16 bits, uint16_t) + streams_lo (bits 15..8,
 // uint8_t) with exact FP32 round-to-nearest-even at bit 7; finite overflow saturates to max finite
 // E8M15, Inf/NaN hi-bits kept; RMSNorm/updates accumulate in FP32.
-__host__ __device__ __forceinline__ void wide_res_fp32_to_fp24_rne(float v, uint16_t& hi, uint8_t& lo) noexcept {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const uint32_t bits = __float_as_uint(v);
-#else
-    uint32_t bits = 0u;
-    std::memcpy(&bits, &v, sizeof(bits));
-#endif
-    const bool is_special = ((bits & 0x7F800000u) == 0x7F800000u);
-    const uint32_t lsb = (bits >> 8) & 1u;
-    const uint32_t rb = is_special ? bits : (bits + 0x7Fu + lsb);
-    const uint32_t safe = (!is_special && ((rb & 0x7F800000u) == 0x7F800000u))
-                              ? ((bits & 0x80000000u) | 0x7F7FFF00u)
-                              : rb;
-    hi = static_cast<uint16_t>(safe >> 16);
-    lo = static_cast<uint8_t>((safe >> 8) & 0xFFu);
-}
-
-__host__ __device__ __forceinline__ float wide_res_fp24_to_fp32(uint16_t hi, uint8_t lo) noexcept {
-    const uint32_t bits = (static_cast<uint32_t>(hi) << 16) | (static_cast<uint32_t>(lo) << 8);
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    return __uint_as_float(bits);
-#else
-    float v = 0.0f;
-    std::memcpy(&v, &bits, sizeof(v));
-    return v;
-#endif
-}
+// wide_res_fp32_to_fp24_rne and wide_res_fp24_to_fp32 live in wide_res_fp24.cuh.
 
 void launch_wide_res_init_fp24(
     const float* emb,
@@ -686,6 +661,9 @@ struct BatchGdpDeltaOut {
     const int32_t* d_row_draft_idx = nullptr; // [M]: -1 for row_k==0 (commit in-place to slot_b!), >=0 index into [0..max_draft_rows-1] for draft rows (do NOT overwrite slot_b!)
     int max_draft_rows = 0;
 };
+// graph_any_order.hpp reads the buffer pointers of this struct by offset.
+static_assert(offsetof(BatchGdpDeltaOut, qkv_raw) == 24 && offsetof(BatchGdpDeltaOut, d_row_draft_idx) == 32 &&
+              sizeof(BatchGdpDeltaOut) == 48);
 
 // Fused GDP decode chain (conv1d_silu_k4 + compute_gates + recurrence_h3 [+ optional z_gate*silu + o_norm])
 // for M <= 8, conv_k == 4, H_QK == H_V, DK == 128, DV == 64, num_householder <= 8.

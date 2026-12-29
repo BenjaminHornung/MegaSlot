@@ -334,6 +334,23 @@ int main() {
             const auto d_rst = cm.choose_best(mcand, 1, /*allow_probe=*/false);
             check(d_rst.source == DraftSource::Mtp && d_rst.k >= 3 && d_rst.k != 2,
                   "FastMTP v3: reset_session restores k >= 3");
+
+            // Opus #22 mutant-audit gaps (#13 and #108):
+            check(suffix_source_for_match_len(3) == DraftSource::Suffix3,
+                  "Opus #22 #13: match_len == 3 maps to Suffix3");
+            check(suffix_source_for_match_len(2) == DraftSource::None,
+                  "Opus #22 #13: match_len == 2 maps to None");
+            CostBasedDraftPlanner cm_cost;
+            cm_cost.reset_session();
+            auto& mtp_st = cm_cost.sources[static_cast<int>(DraftSource::Mtp)];
+            const float k1_before = mtp_st.draft_ms[1];
+            for (int i = 0; i < 100; ++i) {
+                cm_cost.record_draft_only(DraftSource::Mtp, 6, 9.0f);
+            }
+            check(std::fabs(mtp_st.draft_ms[6] - 9.0f) < 0.5f,
+                  "Opus #22 #108: draft cost lands at drafted K=6");
+            check(mtp_st.draft_ms[1] == k1_before,
+                  "Opus #22 #108: draft cost at K=6 does not mutate K=1");
         }
     }
 

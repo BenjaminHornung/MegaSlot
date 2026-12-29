@@ -113,6 +113,7 @@ void TekkenTokenizer::reset() {
         regex_ = nullptr;
     }
     regex_jit_ = false;
+    cache_.clear(); // the tokens belong to the old vocabulary
     decoder_.clear();
     is_special_.clear();
     encoder_.clear();
@@ -511,6 +512,14 @@ int64_t TekkenTokenizer::special_token_id(std::string_view name) const {
 }
 
 std::vector<int64_t> TekkenTokenizer::tokenize_segment(std::string_view text, bool allow_special) const {
+    std::vector<int64_t> out;
+    if (cache_.find(text, allow_special, out)) return out;
+    out = tokenize_segment_uncached(text, allow_special);
+    cache_.insert(text, allow_special, out.data(), out.size());
+    return out;
+}
+
+std::vector<int64_t> TekkenTokenizer::tokenize_segment_uncached(std::string_view text, bool allow_special) const {
     std::vector<int64_t> out;
     if (text.empty()) return out;
 

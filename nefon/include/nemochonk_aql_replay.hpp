@@ -22,6 +22,16 @@ enum class AqlReplayMode : uint8_t {
     Tier2Coalesced = 2, // AGENT/NONE fences on disjoint internal nodes + BARRIER bit, SYSTEM root/final
 };
 
+// Refinements for Tier-2. The defaults change nothing.
+struct AqlCompileOptions {
+    // Order the nodes by dependency depth instead of keeping the input order. The order is taken from the explicit
+    // edges plus the buffer_accesses hazards in input order. One barrier per level, as few as the longest chain allows.
+    bool level_schedule = false;
+    // Only the packet that opens a wave (barrier bit) acquires; the rest of the wave uses NONE. An acquire fence
+    // covers every dispatch of the agent that has not entered its active phase yet, so it covers the whole wave.
+    bool one_acquire_per_wave = false;
+};
+
 // HSA AQL packet type codes (mirrors hsa_packet_type_t in <hsa/hsa.h>).
 enum class AqlPacketType : uint8_t {
     VendorSpecific = 0,
@@ -227,6 +237,8 @@ struct KernargPatchSlot {
 };
 
 // Optional fine-grained buffer access metadata for hazard checks on nodes without explicit DAG edges.
+// List everything that kernels share, __device__ variables included. They do not appear in the kernel arguments: a split-K
+// projection writes g_exl3_splitk_done[done_bank], so two of them with the same bank must not run at the same time.
 struct AqlBufferAccess {
     uint64_t buffer_id = 0;
     bool is_write = false;
@@ -251,6 +263,7 @@ struct AqlNodeSpec {
     bool host_visible_output = false;       // Forces SYSTEM release even in Tier-2
     bool requires_system_acquire = false;   // Forces SYSTEM acquire even in Tier-2
     bool reads_host_updated_inputs = false; // Forces SYSTEM acquire even in Tier-2 (root wave defaults SYSTEM)
+    bool serialize = false;                 // Buffers unknown: ordered against every other node (fail closed)
 };
 
 // Directed producer -> consumer dependency using indices into DependencyDag::nodes [0..N-1].
@@ -311,6 +324,7 @@ uint64_t ns_to_hsa_ticks(uint64_t ns, uint64_t timestamp_freq_hz) noexcept;
 
 struct AqlReplayPlan {
     AqlReplayMode mode = AqlReplayMode::Off;
+    AqlCompileOptions options;
     std::vector<AqlPacketTemplate> packets; // Execution order [0..N-1]
     std::vector<uint32_t> exec_order;       // exec_index -> DependencyDag::nodes index
     KernargSlabLayout slab;
@@ -355,7 +369,8 @@ struct AqlReplayPlan {
 bool compile_aql_template(const DependencyDag& dag,
                           AqlReplayMode mode,
                           AqlReplayPlan* out_plan,
-                          std::string* err = nullptr);
+                          std::string* err = nullptr,
+                          const AqlCompileOptions& options = {});
 
 // Independent safety auditor: verifies topo order, 64B slab invariants, ring capacity,
 // final completion BARRIER=1 (when N > 1), SYSTEM acquire on packet [0]/root wave/host-updated nodes,
@@ -397,6 +412,12 @@ constexpr uint64_t normalize_wait_timeout_ns(uint64_t requested_ns) noexcept {
 }
 
 #if defined(__linux__) && defined(NEFON_HAS_HSA_RUNTIME)
+struct ReplayQueueOptions {
+    // Kernel arguments in VRAM. hipGraph does this whenever the CPU can reach all of VRAM (large BAR); with the slab in
+    // host memory every kernel start waits for a PCIe read instead. Falls back to host memory without a large BAR.
+    bool kernargs_in_vram = false;
+};
+
 // RAII wrapper for a real amdkfd HSA user-mode queue + persistent kernarg slab + completion signal.
 // Enforces PCI BDF GPU matching, HSA timestamp-tick deadline waits, queue poisoning on timeout,
 // and strict teardown order: inactivate/destroy queue -> destroy signal -> free kernarg slab.
@@ -411,7 +432,8 @@ public:
     bool init(uint32_t min_ring_capacity,
               size_t kernarg_slab_bytes,
               std::string* err = nullptr,
-              const PciBdf* target_pci = nullptr);
+              const PciBdf* target_pci = nullptr,
+              const ReplayQueueOptions& options = {});
 
     void destroy() noexcept;
 
@@ -424,6 +446,7 @@ public:
     hsa_queue_t* queue() const noexcept { return queue_; }
     void* kernarg_slab() const noexcept { return kernarg_slab_; }
     size_t kernarg_slab_bytes() const noexcept { return kernarg_slab_bytes_; }
+    bool kernargs_in_vram() const noexcept { return kernargs_in_vram_; }
     hsa_signal_t completion_signal() const noexcept { return completion_signal_; }
 
     // Refuses to reset if queue is poisoned or prior GPU work has not yet signaled completion.
@@ -444,6 +467,7 @@ private:
     hsa_queue_t* queue_ = nullptr;
     void* kernarg_slab_ = nullptr;
     size_t kernarg_slab_bytes_ = 0;
+    bool kernargs_in_vram_ = false;
     hsa_signal_t completion_signal_{};
 };
 #endif
