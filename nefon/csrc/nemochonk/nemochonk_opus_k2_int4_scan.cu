@@ -354,8 +354,21 @@ __device__ __forceinline__ void k2_find_cut_bin11_desc_128(
     }
 }
 
+// Remap compact 4096-row slab key index back to original token position (Wave-80 Mode B).
+__device__ __forceinline__ uint32_t k2_remap_compact_key(
+    uint32_t key_abs,
+    const uint32_t* slab_orig_base,
+    uint32_t num_compact_slabs)
+{
+    if (slab_orig_base == nullptr) return key_abs;
+    const uint32_t sb = key_abs >> 12;
+    return (sb < num_compact_slabs) ? (slab_orig_base[sb] + (key_abs & 4095u)) : key_abs;
+}
+
 // Compute shared strided-sample (span, s_cnt) for a 16-query block qb.
 // Keys are key_base + opus_k2_sample_offset(i, span, s_cnt): strictly increasing and distinct.
+// When compact_slabs == true (Mode-B compacted VRAM slab), sample across all active compact rows
+// [key_base, key_base + n_keys) and apply causal orig_key < vq filtering in the histogram kernel.
 template <bool CAUSAL>
 __device__ __forceinline__ void k2_compute_qb_sample_span(
     uint32_t        qb,
@@ -367,10 +380,11 @@ __device__ __forceinline__ void k2_compute_qb_sample_span(
     int             sample_k,
     const uint32_t* vis_limit,
     uint32_t&       out_span,
-    uint32_t&       out_s_cnt)
+    uint32_t&       out_s_cnt,
+    bool            compact_slabs = false)
 {
     const uint32_t key_end = key_base + n_keys;
-    if (!CAUSAL) {
+    if (!CAUSAL || compact_slabs) {
         out_span = n_keys;
     } else {
         uint32_t v_min = key_end;
@@ -1679,7 +1693,9 @@ void opus_k2_warm_tau_sample_wmma_kernel(
     int             topk,
     uint32_t        wgs_per_qb,
     float*          __restrict__ sample_scores,
-    uint32_t*       __restrict__ tau_u32_out)
+    uint32_t*       __restrict__ tau_u32_out,
+    const uint32_t* __restrict__ slab_orig_base = nullptr,
+    int             num_compact_slabs = 0)
 {
     __shared__ __align__(16) uint8_t s_q[kQBlockLds<Q_BITS>];
 
@@ -1701,6 +1717,7 @@ void opus_k2_warm_tau_sample_wmma_kernel(
     const bool q_active = (q_global_i < M);
     const uint32_t q_global = static_cast<uint32_t>(q_global_i);
     const uint32_t key_end = key_base + n_keys;
+    const bool is_compact = (slab_orig_base != nullptr && num_compact_slabs > 0);
     const uint32_t vq = q_active
         ? (CAUSAL
             ? ((vis_in != nullptr) ? vis_in[q_global] : static_cast<uint32_t>(past_len + q_global_i + 1))
@@ -1708,8 +1725,8 @@ void opus_k2_warm_tau_sample_wmma_kernel(
         : key_base;
     const uint32_t hi_q = (vq < key_end) ? vq : key_end;
 
-    const bool do_seed = (seed_keys != nullptr && seed_k == topk && topk > 0 && seed_row_stride == 0);
-    const bool do_rec  = (!do_seed && use_recent_min && topk > 0);
+    const bool do_seed = (!is_compact && seed_keys != nullptr && seed_k == topk && topk > 0 && seed_row_stride == 0);
+    const bool do_rec  = (!is_compact && !do_seed && use_recent_min && topk > 0);
     const uint32_t topk_u = (topk > 0) ? static_cast<uint32_t>(topk) : 0u;
     uint32_t rec_lo = key_base;
     bool rec_ok = true;
@@ -1722,7 +1739,7 @@ void opus_k2_warm_tau_sample_wmma_kernel(
     uint32_t span = 0u, s_cnt = 0u;
     if (sample_scores != nullptr && sample_k > 0) {
         k2_compute_qb_sample_span<CAUSAL>(
-            qb, M, past_len, key_base, n_keys, topk, sample_k, vis_in, span, s_cnt);
+            qb, M, past_len, key_base, n_keys, topk, sample_k, vis_in, span, s_cnt, is_compact);
     }
     const uint32_t n_tiles_0 = (do_seed || do_rec) ? ((topk_u + 15u) >> 4) : 0u;
     const uint32_t n_tiles_1 = (s_cnt > 0u) ? ((s_cnt + 15u) >> 4) : 0u;
@@ -1832,7 +1849,9 @@ void opus_k2_hist_tau_from_samples_kernel(
     float           rank_z,
     float           tau_margin,
     const uint32_t* __restrict__ tau_prev_u32,
-    float*          __restrict__ tau_out)
+    float*          __restrict__ tau_out,
+    const uint32_t* __restrict__ slab_orig_base = nullptr,
+    int             num_compact_slabs = 0)
 {
     const int q_idx = static_cast<int>(blockIdx.x);
     if (q_idx >= M) return;
@@ -1849,10 +1868,12 @@ void opus_k2_hist_tau_from_samples_kernel(
     __shared__ uint32_t s_mask;
     __shared__ int32_t  s_rem_k;
 
+    const bool is_compact = (slab_orig_base != nullptr && num_compact_slabs > 0);
+    const uint32_t n_cslabs_u = is_compact ? static_cast<uint32_t>(num_compact_slabs) : 0u;
     const uint32_t qb = static_cast<uint32_t>(q_idx) / static_cast<uint32_t>(kQBlockRows);
     uint32_t span = 0u, s_cnt = 0u;
     k2_compute_qb_sample_span<CAUSAL>(
-        qb, M, past_len, key_base, n_keys, topk, sample_k, vis_in, span, s_cnt);
+        qb, M, past_len, key_base, n_keys, topk, sample_k, vis_in, span, s_cnt, is_compact);
     if (s_cnt > kMaxSample) s_cnt = kMaxSample;
 
     const uint32_t prev_u = (tau_prev_u32 != nullptr) ? tau_prev_u32[q_idx] : 0u;
@@ -1891,7 +1912,8 @@ void opus_k2_hist_tau_from_samples_kernel(
     bool loc_bad = false;
     for (uint32_t i = static_cast<uint32_t>(tid); i < s_cnt; i += 256u) {
         const uint32_t k_abs = key_base + k2_sample_key_offset<PIGEON>(i, span, s_cnt);
-        const bool ok_causal = (!CAUSAL || k_abs < vq) && (k_abs < key_end);
+        const uint32_t orig_k = is_compact ? k2_remap_compact_key(k_abs, slab_orig_base, n_cslabs_u) : k_abs;
+        const bool ok_causal = (!CAUSAL || orig_k < vq) && (k_abs < key_end);
         if (!ok_causal) {
             s_sk[i] = 0u;
         } else {
@@ -1908,7 +1930,6 @@ void opus_k2_hist_tau_from_samples_kernel(
         }
     }
     if (loc_bad) atomicExch(&s_bad, 1u);
-    const uint32_t rank = opus_k2_sample_rank(static_cast<uint32_t>(topk), s_cnt, span, rank_z);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         loc_cnt += __shfl_xor(loc_cnt, off, 32);
@@ -1916,8 +1937,19 @@ void opus_k2_hist_tau_from_samples_kernel(
     if (lane == 0 && loc_cnt != 0u) atomicAdd(&s_valid_cnt, loc_cnt);
     __syncthreads();
 
+    const uint32_t eff_valid = s_valid_cnt;
+    const uint32_t rank = is_compact
+        ? opus_k2_sample_rank(
+              static_cast<uint32_t>(topk),
+              eff_valid,
+              (s_cnt > 0u)
+                  ? max(eff_valid, static_cast<uint32_t>((static_cast<uint64_t>(span) * eff_valid + s_cnt - 1u) / s_cnt))
+                  : eff_valid,
+              rank_z)
+        : opus_k2_sample_rank(static_cast<uint32_t>(topk), s_cnt, span, rank_z);
+
     float sample_tau = -FLT_MAX;
-    if (s_bad == 0u && s_valid_cnt >= rank) {
+    if (s_bad == 0u && eff_valid >= rank && rank > 0u) {
         uint32_t cut11 = 0u;
         uint32_t gt11 = 0u;
         bool found = false;
@@ -1932,7 +1964,7 @@ void opus_k2_hist_tau_from_samples_kernel(
         const int      shifts[3]    = {13, 5, 0};
         const uint32_t bin_masks[3] = {0xFFu, 0xFFu, 0x1Fu};
         const int      max_bins[3]  = {255, 255, 31};
-        const bool     all_causal_ok = (!CAUSAL) || (s_valid_cnt == s_cnt);
+        const bool     all_causal_ok = (!CAUSAL) || (eff_valid == s_cnt);
 
         for (int pass = 0; pass < 3; ++pass) {
             const int32_t rem_cur = s_rem_k;
@@ -1947,7 +1979,8 @@ void opus_k2_hist_tau_from_samples_kernel(
                 bool ok = all_causal_ok;
                 if (!ok) {
                     const uint32_t k_abs = key_base + k2_sample_key_offset<PIGEON>(i, span, s_cnt);
-                    ok = (k_abs < vq) && (k_abs < key_end);
+                    const uint32_t orig_k = is_compact ? k2_remap_compact_key(k_abs, slab_orig_base, n_cslabs_u) : k_abs;
+                    ok = (orig_k < vq) && (k_abs < key_end);
                 }
                 if (ok) {
                     const uint32_t sk = s_sk[i];
@@ -3962,15 +3995,7 @@ __device__ __forceinline__ uint32_t k2_group_tie_alloc(
 //       (W19-6: deterministic (score DESC, idx ASC) top-K even on 100% ties;
 //       early-exits as soon as every rescued row is complete).
 // ============================================================================
-__device__ __forceinline__ uint32_t k2_remap_compact_key(
-    uint32_t key_abs,
-    const uint32_t* slab_orig_base,
-    uint32_t num_compact_slabs)
-{
-    if (slab_orig_base == nullptr) return key_abs;
-    const uint32_t sb = key_abs >> 12;
-    return (sb < num_compact_slabs) ? (slab_orig_base[sb] + (key_abs & 4095u)) : key_abs;
-}
+// k2_remap_compact_key is defined above k2_compute_qb_sample_span.
 
 template <int Q_BITS, bool CAUSAL>
 __global__ __launch_bounds__(128, 4)
@@ -4856,7 +4881,9 @@ int launch_warm_tau_sample_wmma_impl(
     uint32_t*       d_tau_u32_preinit,
     float*          d_tau_out,
     hipStream_t     stream,
-    float           rank_z)
+    float           rank_z,
+    const uint32_t* d_slab_orig_base = nullptr,
+    int             num_compact_slabs = 0)
 {
     const uint32_t n_qblocks = static_cast<uint32_t>((M + kQBlockRows - 1) / kQBlockRows);
     const int eff_sample_k = (sample_k > kMaxWarmSample) ? kMaxWarmSample : sample_k;
@@ -4874,7 +4901,8 @@ int launch_warm_tau_sample_wmma_impl(
         stream,
         d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_vis_limit, d_idx_k_i4, d_seed_keys,
         M, past_len, key_base, n_keys, seed_k, seed_row_stride, use_recent_min,
-        eff_sample_k, topk, wgs_per_qb, d_sample_scores, d_tau_u32_preinit);
+        eff_sample_k, topk, wgs_per_qb, d_sample_scores, d_tau_u32_preinit,
+        d_slab_orig_base, num_compact_slabs);
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) return static_cast<int>(e);
 
@@ -4886,7 +4914,8 @@ int launch_warm_tau_sample_wmma_impl(
             0,
             stream,
             d_sample_scores, d_vis_limit, M, past_len, key_base, n_keys,
-            eff_sample_k, topk, rank_z, tau_margin, d_tau_u32_preinit, d_tau_out);
+            eff_sample_k, topk, rank_z, tau_margin, d_tau_u32_preinit, d_tau_out,
+            d_slab_orig_base, num_compact_slabs);
     } else {
         hipLaunchKernelGGL(
             (opus_k2_hist_tau_from_samples_kernel<CAUSAL, static_cast<uint32_t>(kMaxWarmSample), PIGEON>),
@@ -4895,7 +4924,8 @@ int launch_warm_tau_sample_wmma_impl(
             0,
             stream,
             d_sample_scores, d_vis_limit, M, past_len, key_base, n_keys,
-            eff_sample_k, topk, rank_z, tau_margin, d_tau_u32_preinit, d_tau_out);
+            eff_sample_k, topk, rank_z, tau_margin, d_tau_u32_preinit, d_tau_out,
+            d_slab_orig_base, num_compact_slabs);
     }
     return static_cast<int>(hipGetLastError());
 }
@@ -7636,7 +7666,7 @@ int launch_opus_k2_int4_wmma_dsa_scan(
                     params.M, params.past_len, params.key_base, params.n_keys,
                     has_seed ? params.seed_k : 0, 0, use_rec,
                     eff_sk, params.topk, eff_tm, d_sample_buf, d_tau_u32, d_tau_slot, stream,
-                    eff_rz);
+                    eff_rz, params.d_slab_orig_base, params.num_compact_slabs);
             };
             auto run_sample_bits = [&]<int QB>() {
                 if (params.causal) {

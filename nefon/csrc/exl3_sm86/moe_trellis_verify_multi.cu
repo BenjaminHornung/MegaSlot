@@ -929,7 +929,7 @@ static __device__ __forceinline__ void exl3_multi_k4_bf_pp(
 
 // Multi-Output Split-K with Per-Split LDS-WHT-in (or PREROT_IN shared-x pre-rotated input)
 // (+ optional Deterministic Last-CTA Epilogue, y_row_stride, and W74 bias-free 4b swizzled s_x!)
-template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false, bool BIASFREE_4B = false>
+template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false, bool BIASFREE_4B = false, bool OPT1 = false>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_multi_splitk_f32_lds_kernel(
     const float* __restrict__ x_f32, // [M, K] (when !PREROT_IN) or half [count, M, K] (when PREROT_IN)
@@ -943,6 +943,9 @@ void exl3_multi_splitk_f32_lds_kernel(
     static_assert(!BIASFREE_4B || (NW_CTA == 8 && !M_EQ_1 && !PREROT_IN && BITS == 4 && FUSED_REDUCE &&
                                    HIP_M_CAP >= 2 && HIP_M_CAP <= 4),
                   "BIASFREE_4B requires NW_CTA=8, M in 2..4, !PREROT_IN, BITS=4, FUSED_REDUCE");
+    static_assert(!OPT1 || (!BIASFREE_4B && NW_CTA == 8 && !M_EQ_1 && (BITS == 4 || BITS == 5 || BITS == 8) &&
+                            FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 4),
+                  "OPT1 requires !BIASFREE_4B (W79B regression guard), NW_CTA=8, BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..4");
     constexpr int BF_M = BIASFREE_4B ? HIP_M_CAP : 1;
     constexpr int SWIZ_M = (HIP_M_CAP == 3) ? 4 : HIP_M_CAP;
     extern __shared__ half s_x[]; // [M * slice_K] (or swizzled [n_kt_slice][4][SWIZ_M][2] u32 when BIASFREE_4B)
@@ -1150,7 +1153,7 @@ void exl3_multi_splitk_f32_lds_kernel(
                         }
                     }
                 }
-            } else if constexpr (BITS == 4 && HIP_M_CAP == 3) {
+            } else if constexpr (!OPT1 && BITS == 4 && HIP_M_CAP == 3) {
                 // W71-2B + W74: 2-tile K4 ping-pong keeps M=3 <= 96 VGPRs and fixes the 4-tile
                 // s_waitcnt=113 cliff (49.1 -> ~42 us) on both PREROT_IN and standard paths.
                 if (n_kt_slice > 0) {
@@ -1187,9 +1190,15 @@ void exl3_multi_splitk_f32_lds_kernel(
                     }
                 }
             } else {
-                Exl3HipLoops::exl3_hip_dot2_mcap_loop_pre<BITS, NT, true, HIP_M_CAP>(
-                    tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
-                    M, 0, n_kt_slice, lane_id, m5, m6, pre0, rd0, rd2);
+                if constexpr (OPT1) {
+                    Exl3HipLoopsOpt1::exl3_hip_dot2_mcap_loop_pre<BITS, NT, true, HIP_M_CAP>(
+                        tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
+                        M, 0, n_kt_slice, lane_id, m5, pre0, rd0, rd2);
+                } else {
+                    Exl3HipLoops::exl3_hip_dot2_mcap_loop_pre<BITS, NT, true, HIP_M_CAP>(
+                        tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
+                        M, 0, n_kt_slice, lane_id, m5, m6, pre0, rd0, rd2);
+                }
             }
             if (tid_in_g == 0) {
                 float* dst_ks = partials + static_cast<size_t>(ks) * M * args.total_N + part_col_tile;
@@ -1287,6 +1296,52 @@ void exl3_multi_splitk_f32_lds_kernel(
         const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
         const float sf0 = __low2float(s0), sf1 = __high2float(s0), sf2 = __low2float(s1), sf3 = __high2float(s1);
 
+#if defined(__HIP_PLATFORM_AMD__)
+        if constexpr (OPT1) {
+            static_assert(NW_CTA == 8 && HIP_M_CAP >= 2 && HIP_M_CAP <= 4 && !BIASFREE_4B);
+            const bool use_8warp = (k_grid >= 4) && ((args.out_n[p] & 127) == 0);
+            const int m = static_cast<int>(lora_rows::same(static_cast<uint32_t>(warp_id & 3)));
+            const int k_half = static_cast<int>(lora_rows::same(static_cast<uint32_t>(warp_id >> 2)));
+            const int k_mid = (k_grid == 4) ? 2 : (((k_grid >> 1) + 2) & ~3);
+            const bool active_sum = (m < M) && (use_8warp || (k_half == 0));
+
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            if (active_sum) {
+                const float* pp_row = partials + static_cast<size_t>(m) * args.total_N + (args.n_off[p] + (local_cta << 7));
+                const int ks_lo = (use_8warp && k_half != 0) ? k_mid : 0;
+                const int ks_hi = (use_8warp && k_half == 0) ? k_mid : k_grid;
+                exl3_accum_partials_range<false>(pp_row, static_cast<uint32_t>(lane_id) << 4, ks_stride, ks_lo, ks_hi, false, v0, v1, v2, v3);
+            }
+            if (use_8warp) {
+                float* s_epi = reinterpret_cast<float*>(s_x);
+                if (k_half != 0 && m < M) {
+                    *reinterpret_cast<float4*>(s_epi + static_cast<size_t>(m) * 128 + (lane_id << 2)) =
+                        make_float4(v0, v1, v2, v3);
+                }
+                exl3_lds_sync();
+                if (k_half == 0 && m < M) {
+                    const float4 hi = *reinterpret_cast<const float4*>(s_epi + static_cast<size_t>(m) * 128 + (lane_id << 2));
+                    v0 += hi.x; v1 += hi.y; v2 += hi.z; v3 += hi.w;
+                }
+            }
+            if (k_half == 0 && m < M) {
+                wht128_warp_f32(v0, v1, v2, v3, lane_id);
+                v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
+                const size_t out_base = static_cast<size_t>(m) * row_stride + local_col;
+                if (args.y_f32[p] != nullptr) {
+                    *reinterpret_cast<float4*>(args.y_f32[p] + out_base) = make_float4(v0, v1, v2, v3);
+                }
+                if (args.y_f16[p] != nullptr) {
+                    uint2 o;
+                    const half2 h0 = __floats2half2_rn(v0, v1);
+                    const half2 h1 = __floats2half2_rn(v2, v3);
+                    o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                    o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                    *reinterpret_cast<uint2*>(args.y_f16[p] + out_base) = o;
+                }
+            }
+        } else
+#endif
         for (int m = warp_id; m < M; m += NW_CTA) {
             const size_t part_base = static_cast<size_t>(m) * args.total_N + part_col;
             const float* pp = partials + part_base;
@@ -2028,7 +2083,7 @@ void launch_exl3_multi_linear_f32(
             }
         }
         const int slice_K       = (k_blocks / k_grid) << 7;
-        const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
+        const size_t smem_x     = exl3_opt1_smem_x(M, slice_K, fused_reduce ? 8 : 4, fused_reduce, k_grid);
         if ((k_grid > 1 || force_gdp_kg1) && smem_x <= eff_smem_cap) {
             // W71-2B (Astra #2B): Pre-rotate shared-x WHT-128 once across multi-output bundles
             // (eliminates 36x redundant per-CTA WHT-128s on GDP 4-out: 13,824 -> 384 at M=4).
@@ -2123,6 +2178,15 @@ void launch_exl3_multi_linear_f32(
                                     x_rot_arg, args, partials, 1, k_grid, d_early_stop, done_bank);
                             } else {
                                 exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+#if defined(__HIP_PLATFORM_AMD__)
+                                    if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 4) {
+                                        if (exl3_splitk_opt1_enabled() && all_n_128) {
+                                            exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
+                                                x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
+                                            return;
+                                        }
+                                    }
+#endif
                                     exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true><<<grid_m, 256, smem_x_launch, stream>>>(
                                         x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
                                 });
@@ -2131,6 +2195,15 @@ void launch_exl3_multi_linear_f32(
                             exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop, done_bank);
                         } else {
                             exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+#if defined(__HIP_PLATFORM_AMD__)
+                                if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 4) {
+                                    if (exl3_splitk_opt1_enabled() && all_n_128) {
+                                        exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
+                                            x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
+                                        return;
+                                    }
+                                }
+#endif
                                 exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
                             });
                         }

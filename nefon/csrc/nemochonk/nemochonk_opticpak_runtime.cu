@@ -227,12 +227,10 @@ __device__ __forceinline__ float d_bf16_to_f32(uint16_t b) noexcept {
 
 __device__ __forceinline__ uint16_t d_f32_to_bf16(float f) noexcept {
     const uint32_t u = __float_as_uint(f);
-    const uint32_t exp = u & 0x7F800000u;
-    if (exp == 0x7F800000u) {
-        return static_cast<uint16_t>((u >> 16) | ((u & 0x007FFFFFu) ? 0x0040u : 0u));
-    }
-    const uint32_t bias = 0x7FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>((u + bias) >> 16);
+    const uint32_t rne = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+    const uint32_t qnan = (u >> 16) | 0x0040u;
+    const uint32_t mask = 0u - static_cast<uint32_t>((u & 0x7FFFFFFFu) > 0x7F800000u);
+    return static_cast<uint16_t>(rne ^ ((rne ^ qnan) & mask));
 }
 
 __device__ __forceinline__ uint16_t d_f32_to_fp16_rne(float f) noexcept {
@@ -278,6 +276,104 @@ __device__ __forceinline__ float d_warp_sum_32(float v) noexcept {
 #endif
     return v;
 }
+
+// Wave-81: Half-wave (16-lane) reductions stay strictly within hi=0 (lanes 0..15)
+// and hi=1 (lanes 16..31) — exact match for gfx1100 WMMA 16x16 accumulator rows!
+__device__ __forceinline__ float d_halfwarp_max_16(float v) noexcept {
+#if OPTICPAK_USE_HIP
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+#else
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float d_halfwarp_sum_16(float v) noexcept {
+#if OPTICPAK_USE_HIP
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+#else
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+#endif
+    return v;
+}
+
+// Single-instruction hardware base-2 exponential (v_exp_f32_e32) on gfx1100.
+// Avoids ocml's 13-instruction Cody-Waite range-reduced expf() emitted without -ffast-math.
+__device__ __forceinline__ float d_fast_exp2f(float x) noexcept {
+#if OPTICPAK_USE_HIP && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+    float y;
+    __asm__("v_exp_f32_e32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
+
+__device__ __forceinline__ uint2 d_pack_bf16x4(float v0, float v1, float v2, float v3) noexcept {
+    const uint32_t p0 = static_cast<uint32_t>(d_f32_to_bf16(v0)) |
+                        (static_cast<uint32_t>(d_f32_to_bf16(v1)) << 16);
+    const uint32_t p1 = static_cast<uint32_t>(d_f32_to_bf16(v2)) |
+                        (static_cast<uint32_t>(d_f32_to_bf16(v3)) << 16);
+    return make_uint2(p0, p1);
+}
+
+#if OPTICPAK_USE_HIP && defined(__gfx1100__)
+#define OPTICPAK_HAS_GFX1100_BF16_WMMA 1
+using op_bf16x16_t = short __attribute__((ext_vector_type(16)));
+using op_f32x8_t   = float __attribute__((ext_vector_type(8)));
+using op_u32x8_t   = uint32_t __attribute__((ext_vector_type(8)));
+using op_u32x4_t   = uint32_t __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ op_f32x8_t op_wmma_bf16_f32(
+    op_bf16x16_t a, op_bf16x16_t b, op_f32x8_t c) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#else
+    (void)a; (void)b; return c;
+#endif
+}
+
+__device__ __forceinline__ int op_lds_swz_c8(int row, int c8) noexcept {
+    return (c8 ^ ((row >> 1) & 3)) << 3;
+}
+
+__device__ __forceinline__ op_bf16x16_t op_ld_bf16x16_swz(
+    const uint16_t* row_ptr, int row, int ks) noexcept {
+    const op_u32x4_t a = *reinterpret_cast<const op_u32x4_t*>(row_ptr + op_lds_swz_c8(row, ks * 2));
+    const op_u32x4_t b = *reinterpret_cast<const op_u32x4_t*>(row_ptr + op_lds_swz_c8(row, ks * 2 + 1));
+    const op_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(op_bf16x16_t, v);
+}
+
+__device__ __forceinline__ op_bf16x16_t op_ld_bf16x16_lin(const uint16_t* ptr) noexcept {
+    const op_u32x4_t a = *reinterpret_cast<const op_u32x4_t*>(ptr);
+    const op_u32x4_t b = *reinterpret_cast<const op_u32x4_t*>(ptr + 8);
+    const op_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(op_bf16x16_t, v);
+}
+
+__device__ __forceinline__ void op_wave_lds_barrier() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#endif
+}
+#else
+#define OPTICPAK_HAS_GFX1100_BF16_WMMA 0
+#endif
 
 // ----------------------------------------------------------------------------
 // Kernel 1: Build Pixtral Interleaved 2D Axial RoPE Tables [N, 64] FP32
@@ -346,6 +442,62 @@ __global__ void __launch_bounds__(256) opticpak_rmsnorm_bf16_kernel(
     for (uint32_t i = tid; i < dim; i += 256u) {
         const float v = d_bf16_to_f32(xt[i]) * inv_rms * d_bf16_to_f32(w[i]);
         ot[i] = d_f32_to_bf16(v);
+    }
+}
+
+// Wave-81: Vectorized 4xBF16 (uint2) RMSNorm (requires dim % 4 == 0, e.g. dim=2048).
+__global__ void __launch_bounds__(256) opticpak_rmsnorm_bf16_vec4_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ out,
+    uint32_t n_tokens,
+    uint32_t dim,
+    float eps) {
+    const uint32_t tok = blockIdx.x;
+    if (tok >= n_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t dim4 = dim >> 2;
+    const uint2* xt4 = reinterpret_cast<const uint2*>(x + static_cast<size_t>(tok) * dim);
+    const uint2* wt4 = reinterpret_cast<const uint2*>(w);
+    uint2* ot4 = reinterpret_cast<uint2*>(out + static_cast<size_t>(tok) * dim);
+
+    float local_ss = 0.0f;
+    for (uint32_t i = tid; i < dim4; i += 256u) {
+        const uint2 xv = xt4[i];
+        const float v0 = d_bf16_to_f32(static_cast<uint16_t>(xv.x & 0xFFFFu));
+        const float v1 = d_bf16_to_f32(static_cast<uint16_t>(xv.x >> 16));
+        const float v2 = d_bf16_to_f32(static_cast<uint16_t>(xv.y & 0xFFFFu));
+        const float v3 = d_bf16_to_f32(static_cast<uint16_t>(xv.y >> 16));
+        local_ss += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    }
+    const float warp_ss = d_warp_sum_32(local_ss);
+
+    __shared__ float smem[8];
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane_id = tid & 31u;
+    if (lane_id == 0u) smem[warp_id] = warp_ss;
+    __syncthreads();
+
+    if (warp_id == 0u) {
+        const float v = (lane_id < 8u) ? smem[lane_id] : 0.0f;
+        const float total_ss = d_warp_sum_32(v);
+        if (lane_id == 0u) smem[0] = rsqrtf(total_ss / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = smem[0];
+    for (uint32_t i = tid; i < dim4; i += 256u) {
+        const uint2 xv = xt4[i];
+        const uint2 wv = wt4[i];
+        const float y0 = d_bf16_to_f32(static_cast<uint16_t>(xv.x & 0xFFFFu)) * inv_rms *
+                         d_bf16_to_f32(static_cast<uint16_t>(wv.x & 0xFFFFu));
+        const float y1 = d_bf16_to_f32(static_cast<uint16_t>(xv.x >> 16)) * inv_rms *
+                         d_bf16_to_f32(static_cast<uint16_t>(wv.x >> 16));
+        const float y2 = d_bf16_to_f32(static_cast<uint16_t>(xv.y & 0xFFFFu)) * inv_rms *
+                         d_bf16_to_f32(static_cast<uint16_t>(wv.y & 0xFFFFu));
+        const float y3 = d_bf16_to_f32(static_cast<uint16_t>(xv.y >> 16)) * inv_rms *
+                         d_bf16_to_f32(static_cast<uint16_t>(wv.y >> 16));
+        ot4[i] = d_pack_bf16x4(y0, y1, y2, y3);
     }
 }
 
@@ -489,6 +641,173 @@ __global__ void __launch_bounds__(128) opticpak_flash_attn_bidir_bf16_kernel(
 }
 
 // ----------------------------------------------------------------------------
+// Kernel 4B (Wave-81, opt-in): RDNA3 gfx1100 BF16 WMMA Bidirectional FlashAttention
+//   - Zero global N*N workspace (O(N) memory, 0 B extra VRAM!)
+//   - 128 threads = 4 Wave32s, BQ=64 (16 Q rows/warp), BK=32 (2x16 K/V sub-tiles)
+//   - 22 KiB LDS: s_k[32][128] XOR-swizzled (8 KiB) + s_v_t[128][40] (10 KiB)
+//                 + s_p[4][2][16][16] (4 KiB)
+//   - Pre-scaled base-2 online softmax using single-instruction v_exp_f32_e32
+//     and 1 O_acc rescale per 32 K/V rows (64x fewer exp calls per score vs scalar!)
+//   - Half-wave 16-lane __shfl_xor(8,4,2,1) max/sum matches WMMA accumulator layout.
+// ----------------------------------------------------------------------------
+#if OPTICPAK_HAS_GFX1100_BF16_WMMA
+__global__ void __launch_bounds__(128) opticpak_flash_attn_bidir_wmma_bf16_kernel(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k,
+    const uint16_t* __restrict__ v,
+    uint16_t* __restrict__ out,
+    uint32_t n_tokens,
+    uint32_t num_heads) {
+    constexpr uint32_t kHeadDim = 128u;
+    constexpr uint32_t kBk = 32u;
+    constexpr uint32_t kVtStride = 40u;  // 16B-aligned padded stride (80 B = 20 banks)
+    // (1 / sqrt(128)) * log2(e)
+    constexpr float kScaleLog2e = 0.12751743510735868f;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane_id = tid & 31u;
+    const uint32_t l16 = lane_id & 15u;
+    const uint32_t hi = lane_id >> 4;
+    const uint32_t head = blockIdx.y;
+    const uint32_t q_tile_base = blockIdx.x * 64u + warp_id * 16u;
+    const uint32_t q_row_ab = q_tile_base + l16;
+    const uint32_t hidden = num_heads * kHeadDim;
+    const uint32_t head_off = head * kHeadDim;
+
+    __shared__ alignas(16) uint16_t s_k[kBk][kHeadDim];
+    __shared__ alignas(16) uint16_t s_v_t[kHeadDim][kVtStride];
+    __shared__ alignas(16) uint16_t s_p[4][2][16][16];
+
+    const bool valid_q_ab = (q_row_ab < n_tokens);
+    const uint16_t* q_row_ptr = valid_q_ab
+        ? (q + static_cast<size_t>(q_row_ab) * hidden + head_off)
+        : nullptr;
+
+    op_f32x8_t o_acc[8];
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+        o_acc[dt] = op_f32x8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    float m_i[8];
+    float l_i[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        m_i[i] = -1e30f;
+        l_i[i] = 0.0f;
+    }
+
+    const uint32_t ld_row_in_step = tid >> 4;  // 0..7
+    const uint32_t ld_c8 = tid & 15u;          // 0..15 (8 BF16 = 16 B per chunk)
+    const uint32_t ld_d_base = ld_c8 * 8u;
+
+    for (uint32_t kv_start = 0u; kv_start < n_tokens; kv_start += kBk) {
+        // 1. Cooperative vectorized load of K (XOR-swizzled) & V (transposed).
+#pragma unroll
+        for (uint32_t step = 0u; step < 4u; ++step) {
+            const uint32_t row = step * 8u + ld_row_in_step;
+            const uint32_t kv_row = kv_start + row;
+            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+            if (kv_row < n_tokens) {
+                const size_t kv_off = static_cast<size_t>(kv_row) * hidden + head_off + ld_d_base;
+                kv = *reinterpret_cast<const uint4*>(k + kv_off);
+                vv = *reinterpret_cast<const uint4*>(v + kv_off);
+            }
+            *reinterpret_cast<uint4*>(&s_k[row][op_lds_swz_c8(static_cast<int>(row), static_cast<int>(ld_c8))]) = kv;
+            s_v_t[ld_d_base + 0u][row] = static_cast<uint16_t>(vv.x & 0xFFFFu);
+            s_v_t[ld_d_base + 1u][row] = static_cast<uint16_t>(vv.x >> 16);
+            s_v_t[ld_d_base + 2u][row] = static_cast<uint16_t>(vv.y & 0xFFFFu);
+            s_v_t[ld_d_base + 3u][row] = static_cast<uint16_t>(vv.y >> 16);
+            s_v_t[ld_d_base + 4u][row] = static_cast<uint16_t>(vv.z & 0xFFFFu);
+            s_v_t[ld_d_base + 5u][row] = static_cast<uint16_t>(vv.z >> 16);
+            s_v_t[ld_d_base + 6u][row] = static_cast<uint16_t>(vv.w & 0xFFFFu);
+            s_v_t[ld_d_base + 7u][row] = static_cast<uint16_t>(vv.w >> 16);
+        }
+        __syncthreads();
+
+        // 2. Compute S0 = Q[16,128] @ K[0:16,128]^T and S1 = Q[16,128] @ K[16:32,128]^T.
+        op_f32x8_t s0 = op_f32x8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        op_f32x8_t s1 = op_f32x8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            op_bf16x16_t a_q;
+            if (valid_q_ab) {
+                a_q = op_ld_bf16x16_lin(q_row_ptr + kt * 16);
+            } else {
+                const op_u32x8_t z = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                a_q = __builtin_bit_cast(op_bf16x16_t, z);
+            }
+            const op_bf16x16_t b_k0 = op_ld_bf16x16_swz(&s_k[l16][0], static_cast<int>(l16), kt);
+            const op_bf16x16_t b_k1 = op_ld_bf16x16_swz(&s_k[16u + l16][0], static_cast<int>(l16), kt);
+            s0 = op_wmma_bf16_f32(a_q, b_k0, s0);
+            s1 = op_wmma_bf16_f32(a_q, b_k1, s1);
+        }
+
+        // 3. Scale by (1/sqrt(128)) * log2(e) + tail mask for partial last K/V tile.
+        const bool is_tail = (kv_start + kBk > n_tokens);
+        const bool valid_k0 = !is_tail || (kv_start + l16 < n_tokens);
+        const bool valid_k1 = !is_tail || (kv_start + 16u + l16 < n_tokens);
+
+        // 4. Single online-softmax update & single O_acc rescale for all 32 K/V rows!
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float sv0 = valid_k0 ? (s0[i] * kScaleLog2e) : -1e30f;
+            const float sv1 = valid_k1 ? (s1[i] * kScaleLog2e) : -1e30f;
+            const float tm = d_halfwarp_max_16(fmaxf(sv0, sv1));
+            const float m_new = fmaxf(m_i[i], tm);
+            const float alpha = d_fast_exp2f(m_i[i] - m_new);
+            const float p0 = valid_k0 ? d_fast_exp2f(sv0 - m_new) : 0.0f;
+            const float p1 = valid_k1 ? d_fast_exp2f(sv1 - m_new) : 0.0f;
+
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                o_acc[dt][i] *= alpha;
+            }
+            l_i[i] = l_i[i] * alpha + d_halfwarp_sum_16(p0 + p1);
+            m_i[i] = m_new;
+
+            const uint32_t r_local = static_cast<uint32_t>(2 * i) + hi;
+            s_p[warp_id][0][r_local][l16] = d_f32_to_bf16(p0);
+            s_p[warp_id][1][r_local][l16] = d_f32_to_bf16(p1);
+        }
+        op_wave_lds_barrier();
+
+        // 5. O_acc += P0[16,16] @ V0[16,128] + P1[16,16] @ V1[16,128].
+        const op_bf16x16_t a_p0 = op_ld_bf16x16_lin(&s_p[warp_id][0][l16][0]);
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            const op_bf16x16_t b_v0 = op_ld_bf16x16_lin(&s_v_t[dt * 16 + static_cast<int>(l16)][0]);
+            o_acc[dt] = op_wmma_bf16_f32(a_p0, b_v0, o_acc[dt]);
+        }
+        if (kv_start + 16u < n_tokens) {
+            const op_bf16x16_t a_p1 = op_ld_bf16x16_lin(&s_p[warp_id][1][l16][0]);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const op_bf16x16_t b_v1 = op_ld_bf16x16_lin(&s_v_t[dt * 16 + static_cast<int>(l16)][16]);
+                o_acc[dt] = op_wmma_bf16_f32(a_p1, b_v1, o_acc[dt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 6. Normalize & store BF16 output rows.
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t q_row = q_tile_base + static_cast<uint32_t>(2 * i) + hi;
+        if (q_row < n_tokens) {
+            const float inv_l = (l_i[i] > 0.0f) ? (1.0f / l_i[i]) : 0.0f;
+            uint16_t* o_row_ptr = out + static_cast<size_t>(q_row) * hidden + head_off;
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                o_row_ptr[dt * 16 + static_cast<int>(l16)] = d_f32_to_bf16(o_acc[dt][i] * inv_l);
+            }
+        }
+    }
+}
+#endif
+
+// ----------------------------------------------------------------------------
 // Kernel 5: Fused SwiGLU gate = silu(gate) * up (BF16)
 // ----------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) opticpak_swiglu_bf16_kernel(
@@ -501,6 +820,43 @@ __global__ void __launch_bounds__(256) opticpak_swiglu_bf16_kernel(
     const float u = d_bf16_to_f32(up[idx]);
     const float silu_g = g / (1.0f + expf(-g));
     gate[idx] = d_f32_to_bf16(silu_g * u);
+}
+
+// Wave-81: Vectorized 4xBF16 SwiGLU using NaN-safe single-instruction v_exp_f32_e32.
+__device__ __forceinline__ float d_fast_silu_f32(float g) noexcept {
+    constexpr float kLog2e = 1.4426950408889634f;
+    if (g < -80.0f) return 0.0f;
+    const float t = d_fast_exp2f(fminf(-g * kLog2e, 125.0f));
+    return g / (1.0f + t);
+}
+
+__global__ void __launch_bounds__(256) opticpak_swiglu_bf16_vec4_kernel(
+    uint16_t* __restrict__ gate,
+    const uint16_t* __restrict__ up,
+    size_t n_elems) {
+    const size_t n4 = n_elems >> 2;
+    const size_t i4 = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (i4 < n4) {
+        uint2* g4 = reinterpret_cast<uint2*>(gate);
+        const uint2* u4 = reinterpret_cast<const uint2*>(up);
+        const uint2 gv = g4[i4];
+        const uint2 uv = u4[i4];
+        const float y0 = d_fast_silu_f32(d_bf16_to_f32(static_cast<uint16_t>(gv.x & 0xFFFFu))) *
+                         d_bf16_to_f32(static_cast<uint16_t>(uv.x & 0xFFFFu));
+        const float y1 = d_fast_silu_f32(d_bf16_to_f32(static_cast<uint16_t>(gv.x >> 16))) *
+                         d_bf16_to_f32(static_cast<uint16_t>(uv.x >> 16));
+        const float y2 = d_fast_silu_f32(d_bf16_to_f32(static_cast<uint16_t>(gv.y & 0xFFFFu))) *
+                         d_bf16_to_f32(static_cast<uint16_t>(uv.y & 0xFFFFu));
+        const float y3 = d_fast_silu_f32(d_bf16_to_f32(static_cast<uint16_t>(gv.y >> 16))) *
+                         d_bf16_to_f32(static_cast<uint16_t>(uv.y >> 16));
+        g4[i4] = d_pack_bf16x4(y0, y1, y2, y3);
+        return;
+    }
+    const size_t tail_idx = (n4 << 2) + (i4 - n4);
+    if (tail_idx < n_elems) {
+        gate[tail_idx] = d_f32_to_bf16(
+            d_fast_silu_f32(d_bf16_to_f32(gate[tail_idx])) * d_bf16_to_f32(up[tail_idx]));
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -610,6 +966,40 @@ __global__ void __launch_bounds__(256) opticpak_gelu_tanh_bf16_kernel(
     data[idx] = d_f32_to_bf16(y);
 }
 
+// Wave-81: Vectorized 4xBF16 GELU(tanh) using single-instruction v_exp_f32_e32.
+__device__ __forceinline__ float d_fast_gelu_tanh_f32(float x) noexcept {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kTwoLog2e = 2.8853900817779268f;
+    const float inner = kSqrt2OverPi * (x + 0.044715f * x * x * x);
+    const float z = inner * kTwoLog2e;
+    if (z > 80.0f) return x;
+    if (z < -80.0f) return 0.0f;
+    const float ez = d_fast_exp2f(fminf(z, 125.0f));
+    const float th = (ez - 1.0f) / (ez + 1.0f);
+    return 0.5f * x * (1.0f + th);
+}
+
+__global__ void __launch_bounds__(256) opticpak_gelu_tanh_bf16_vec4_kernel(
+    uint16_t* __restrict__ data,
+    size_t n_elems) {
+    const size_t n4 = n_elems >> 2;
+    const size_t i4 = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (i4 < n4) {
+        uint2* d4 = reinterpret_cast<uint2*>(data);
+        const uint2 dv = d4[i4];
+        const float y0 = d_fast_gelu_tanh_f32(d_bf16_to_f32(static_cast<uint16_t>(dv.x & 0xFFFFu)));
+        const float y1 = d_fast_gelu_tanh_f32(d_bf16_to_f32(static_cast<uint16_t>(dv.x >> 16)));
+        const float y2 = d_fast_gelu_tanh_f32(d_bf16_to_f32(static_cast<uint16_t>(dv.y & 0xFFFFu)));
+        const float y3 = d_fast_gelu_tanh_f32(d_bf16_to_f32(static_cast<uint16_t>(dv.y >> 16)));
+        d4[i4] = d_pack_bf16x4(y0, y1, y2, y3);
+        return;
+    }
+    const size_t tail_idx = (n4 << 2) + (i4 - n4);
+    if (tail_idx < n_elems) {
+        data[tail_idx] = d_f32_to_bf16(d_fast_gelu_tanh_f32(d_bf16_to_f32(data[tail_idx])));
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 10: BF16 -> FP16 Conversion + Fail-Closed Non-Finite Detector
 // ----------------------------------------------------------------------------
@@ -644,6 +1034,7 @@ struct TransientGpuGuard {
     void* owned_act_vram = nullptr;
     void* owned_flag_vram = nullptr;
     void* owned_pinned_bounce[2] = {nullptr, nullptr};
+    void* owned_ring_bounce[kOpticPakAsyncRingSlots] = {nullptr, nullptr, nullptr, nullptr};
     void* registered_mmap = nullptr;
     DevStream active_compute_stream = nullptr;
     DevStream active_copy_stream = nullptr;
@@ -651,6 +1042,7 @@ struct TransientGpuGuard {
     DevStream owned_copy_stream = nullptr;
     DevEvent ev_copy_done[2] = {nullptr, nullptr};
     DevEvent ev_compute_done[2] = {nullptr, nullptr};
+    DevEvent ev_ring_done[kOpticPakAsyncRingSlots] = {nullptr, nullptr, nullptr, nullptr};
     BlasHandle owned_blas = nullptr;
     BlasHandle borrowed_blas = nullptr;
     DevStream saved_blas_stream = nullptr;
@@ -668,6 +1060,10 @@ struct TransientGpuGuard {
             (void)blas_set_stream(borrowed_blas, saved_blas_stream);
         }
         if (owned_blas) (void)blas_destroy(owned_blas);
+        for (uint32_t i = 0u; i < kOpticPakAsyncRingSlots; ++i) {
+            if (ev_ring_done[i]) (void)dev_event_destroy(ev_ring_done[i]);
+            if (owned_ring_bounce[i]) (void)dev_host_free(owned_ring_bounce[i]);
+        }
         for (int i = 0; i < 2; ++i) {
             if (ev_copy_done[i]) (void)dev_event_destroy(ev_copy_done[i]);
             if (ev_compute_done[i]) (void)dev_event_destroy(ev_compute_done[i]);
@@ -712,10 +1108,23 @@ bool opticpak_gpu_encode_patches(
     }
 
     const bool reentry_active = cfg.enable_reentry && weights.reentry().is_active() && (cfg.reentry_alpha != 0.0f);
+    // Clean 2x2 flag decoupling:
+    //   - async_pipeline ONLY controls 4T L3 ring + async H2D/compute overlap + dynamic ffn_tile_rows.
+    //   - wmma_attn ONLY controls WMMA FlashAttention + vec4/beta=1 compute kernels.
+    const bool use_async_pipe = cfg.async_pipeline;
+    const bool use_wmma_fast_kernels = cfg.wmma_attn;
     const uint64_t avail_w = (borrowed && borrowed->weight_pool_ptr) ? borrowed->weight_pool_bytes : 0ULL;
     const uint64_t avail_a = (borrowed && borrowed->act_pool_ptr) ? borrowed->act_pool_bytes : 0ULL;
-    const OpticPakStagingBudget budget = plan_opticpak_staging(
+    OpticPakStagingBudget budget = plan_opticpak_staging(
         N, M, reentry_active, cfg.staging_mode, avail_w, avail_a);
+    if (use_async_pipe && avail_a > 0ULL) {
+        // Grow ffn_tile_rows (up to full single-pass N) within borrowed act_pool headroom
+        // (+256 B reserved at tail for d_nonfinite_flag so zero hipMalloc occurs per encode!).
+        budget.act = plan_activation_layout_for_budget(
+            N, M, reentry_active, avail_a, /*allow_grow_ffn_tile=*/true);
+        budget.total_transient_vram_bytes = budget.weight_pool_bytes + budget.act.total_bytes;
+        budget.fits_borrowed_arena = (avail_w >= budget.weight_pool_bytes) && (avail_a >= budget.act.total_bytes);
+    }
     if (!budget.act.valid) {
         err = "opticpak_gpu_encode_patches: failed to plan activation layout";
         return false;
@@ -757,11 +1166,18 @@ bool opticpak_gpu_encode_patches(
         d_act_pool = static_cast<uint8_t*>(guard.owned_act_vram);
     }
 
-    {
+    // Independent overflow-safe nonfinite-flag tail-borrow guard (decoupled from async_pipeline/wmma_attn).
+    const OpticPakExecFlags exec_flags = resolve_opticpak_exec_flags(
+        cfg, used_borrowed_a, used_borrowed_a ? borrowed->act_pool_bytes : 0ULL, budget.act.total_bytes);
+    uint32_t* d_nonfinite_flag = nullptr;
+    if (exec_flags.borrow_nonfinite_flag) {
+        // Carve nonfinite flag from idle borrowed act_pool tail (0 hipMalloc / 0 hipFree!).
+        d_nonfinite_flag = reinterpret_cast<uint32_t*>(d_act_pool + exec_flags.nonfinite_flag_offset);
+    } else {
         DevError e = dev_malloc(&guard.owned_flag_vram, sizeof(uint32_t));
         if (e != kDevOk) return fail_dev("malloc nonfinite_flag", e);
+        d_nonfinite_flag = static_cast<uint32_t*>(guard.owned_flag_vram);
     }
-    uint32_t* d_nonfinite_flag = static_cast<uint32_t*>(guard.owned_flag_vram);
 
     // 2. Streams, Events, and hipBLAS Handle.
     DevStream compute_s = nullptr;
@@ -849,44 +1265,126 @@ bool opticpak_gpu_encode_patches(
     }
 
     void* bounce_ptrs[2] = {nullptr, nullptr};
+    void* ring_ptrs[kOpticPakAsyncRingSlots] = {nullptr, nullptr, nullptr, nullptr};
+    bool ring_inflight[kOpticPakAsyncRingSlots] = {false, false, false, false};
+    uint32_t ring_cursor = 0u;
+    OpticPakCopyPool* active_copy_pool = nullptr;
+    std::unique_ptr<OpticPakCopyPool> owned_copy_pool;
+
     if (!mmap_pinned) {
-        const uint32_t bounce_slots = budget.num_weight_slots;
-        const size_t need_bytes = static_cast<size_t>(budget.weight_slot_bytes);
-        if (bounce_cache != nullptr) {
-            used_cached_bounce = true;
-            for (uint32_t i = 0; i < bounce_slots; ++i) {
-                if (bounce_cache->slots[i] == nullptr || bounce_cache->slot_bytes[i] < need_bytes) {
-                    if (bounce_cache->slots[i] != nullptr && bounce_cache->free_fn != nullptr) {
-                        bounce_cache->free_fn(bounce_cache->slots[i]);
-                        bounce_cache->slots[i] = nullptr;
-                        bounce_cache->slot_bytes[i] = 0u;
+        if (use_async_pipe) {
+            // Wave-81: L3-resident 4x8 MiB pinned host ring (32 MiB total vs 208 MiB legacy!)
+            // + lazy 4-thread parallel copy pool -> eliminates single-thread RFO thrash & cold pinning.
+            for (uint32_t i = 0u; i < kOpticPakAsyncRingSlots; ++i) {
+                DevError ev_e = dev_event_create(&guard.ev_ring_done[i]);
+                if (ev_e != kDevOk) return fail_dev("create ev_ring_done", ev_e);
+            }
+            if (bounce_cache != nullptr) {
+                used_cached_bounce = true;
+                for (uint32_t i = 0u; i < kOpticPakAsyncRingSlots; ++i) {
+                    if (bounce_cache->ring_slots[i] == nullptr ||
+                        bounce_cache->ring_slot_bytes[i] < kOpticPakAsyncRingChunkBytes) {
+                        if (bounce_cache->ring_slots[i] != nullptr && bounce_cache->free_fn != nullptr) {
+                            bounce_cache->free_fn(bounce_cache->ring_slots[i]);
+                            bounce_cache->ring_slots[i] = nullptr;
+                            bounce_cache->ring_slot_bytes[i] = 0u;
+                        }
+                        DevError e = dev_host_malloc(&bounce_cache->ring_slots[i], kOpticPakAsyncRingChunkBytes);
+                        if (e != kDevOk) {
+                            (void)dev_last_error();
+                            return fail_dev("host_malloc cached ring", e);
+                        }
+                        bounce_cache->ring_slot_bytes[i] = kOpticPakAsyncRingChunkBytes;
+                        bounce_cache->free_fn = &opticpak_dev_host_free_thunk;
                     }
-                    DevError e = dev_host_malloc(&bounce_cache->slots[i], need_bytes);
+                    ring_ptrs[i] = bounce_cache->ring_slots[i];
+                }
+                if (!bounce_cache->copy_pool) {
+                    bounce_cache->copy_pool = std::make_unique<OpticPakCopyPool>(kOpticPakAsyncCopyThreads);
+                }
+                active_copy_pool = bounce_cache->copy_pool.get();
+            } else {
+                for (uint32_t i = 0u; i < kOpticPakAsyncRingSlots; ++i) {
+                    DevError e = dev_host_malloc(&guard.owned_ring_bounce[i], kOpticPakAsyncRingChunkBytes);
                     if (e != kDevOk) {
                         (void)dev_last_error();
-                        return fail_dev("host_malloc cached bounce", e);
+                        return fail_dev("host_malloc ring", e);
                     }
-                    bounce_cache->slot_bytes[i] = need_bytes;
-                    bounce_cache->free_fn = &opticpak_dev_host_free_thunk;
+                    ring_ptrs[i] = guard.owned_ring_bounce[i];
                 }
-                bounce_ptrs[i] = bounce_cache->slots[i];
+                owned_copy_pool = std::make_unique<OpticPakCopyPool>(kOpticPakAsyncCopyThreads);
+                active_copy_pool = owned_copy_pool.get();
             }
         } else {
-            for (uint32_t i = 0; i < bounce_slots; ++i) {
-                DevError e = dev_host_malloc(&guard.owned_pinned_bounce[i], need_bytes);
-                if (e != kDevOk) {
-                    (void)dev_last_error();
-                    return fail_dev("host_malloc bounce", e);
+            const uint32_t bounce_slots = budget.num_weight_slots;
+            const size_t need_bytes = static_cast<size_t>(budget.weight_slot_bytes);
+            if (bounce_cache != nullptr) {
+                used_cached_bounce = true;
+                for (uint32_t i = 0; i < bounce_slots; ++i) {
+                    if (bounce_cache->slots[i] == nullptr || bounce_cache->slot_bytes[i] < need_bytes) {
+                        if (bounce_cache->slots[i] != nullptr && bounce_cache->free_fn != nullptr) {
+                            bounce_cache->free_fn(bounce_cache->slots[i]);
+                            bounce_cache->slots[i] = nullptr;
+                            bounce_cache->slot_bytes[i] = 0u;
+                        }
+                        DevError e = dev_host_malloc(&bounce_cache->slots[i], need_bytes);
+                        if (e != kDevOk) {
+                            (void)dev_last_error();
+                            return fail_dev("host_malloc cached bounce", e);
+                        }
+                        bounce_cache->slot_bytes[i] = need_bytes;
+                        bounce_cache->free_fn = &opticpak_dev_host_free_thunk;
+                    }
+                    bounce_ptrs[i] = bounce_cache->slots[i];
                 }
-                bounce_ptrs[i] = guard.owned_pinned_bounce[i];
+            } else {
+                for (uint32_t i = 0; i < bounce_slots; ++i) {
+                    DevError e = dev_host_malloc(&guard.owned_pinned_bounce[i], need_bytes);
+                    if (e != kDevOk) {
+                        (void)dev_last_error();
+                        return fail_dev("host_malloc bounce", e);
+                    }
+                    bounce_ptrs[i] = guard.owned_pinned_bounce[i];
+                }
             }
         }
     }
+
+    // Wake persistent copy workers for this encode call (0.0% CPU when idle, ~0.5 us wake).
+    OpticPakCopyPool::ActiveSession copy_session(active_copy_pool);
+
+    auto stage_ring_chunk_h2d = [&](void* dst_dev, const uint8_t* src_host, size_t nbytes, DevStream target_s) -> DevError {
+        if (mmap_pinned) {
+            return dev_memcpy_h2d_async(dst_dev, src_host, nbytes, target_s);
+        }
+        size_t off = 0u;
+        while (off < nbytes) {
+            const size_t chunk = std::min(kOpticPakAsyncRingChunkBytes, nbytes - off);
+            const uint32_t r = ring_cursor;
+            ring_cursor = (ring_cursor + 1u) % kOpticPakAsyncRingSlots;
+            if (ring_inflight[r]) {
+                DevError se = dev_event_sync(guard.ev_ring_done[r]);
+                if (se != kDevOk) return se;
+            }
+            active_copy_pool->parallel_memcpy(ring_ptrs[r], src_host + off, chunk);
+            DevError ce = dev_memcpy_h2d_async(
+                static_cast<uint8_t*>(dst_dev) + off, ring_ptrs[r], chunk, target_s);
+            if (ce != kDevOk) return ce;
+            ce = dev_event_record(guard.ev_ring_done[r], target_s);
+            if (ce != kDevOk) return ce;
+            ring_inflight[r] = true;
+            off += chunk;
+        }
+        return kDevOk;
+    };
 
     bool slot_copy_inflight[2] = {false, false};
     auto h2d_weight_slice = [&](uint32_t slot, void* dst_dev, const uint8_t* src_host, size_t nbytes) -> DevError {
         if (mmap_pinned) {
             return dev_memcpy_h2d_async(dst_dev, src_host, nbytes, copy_s);
+        }
+        if (use_async_pipe) {
+            return stage_ring_chunk_h2d(dst_dev, src_host, nbytes, copy_s);
         }
         // Race-free bounce reuse: ensure prior DMA from bounce_ptrs[slot] completed before CPU memcpy.
         if (slot_copy_inflight[slot]) {
@@ -925,24 +1423,65 @@ bool opticpak_gpu_encode_patches(
     }
     DevError de = dev_memset_async(d_nonfinite_flag, 0, sizeof(uint32_t), compute_s);
     if (de != kDevOk) return fail_dev("memset flag", de);
-    de = dev_memcpy_h2d_async(d_coords, coords_rc.data(), coords_rc.size() * sizeof(uint32_t), compute_s);
-    if (de != kDevOk) return fail_dev("h2d coords", de);
-    de = dev_memcpy_h2d_async(d_q, prep.patches_bf16.data(),
-                              prep.patches_bf16.size() * sizeof(uint16_t), compute_s);
-    if (de != kDevOk) return fail_dev("h2d patches_bf16", de);
+    const auto& mf = weights.manifest();
+    const uint64_t patch_conv_bytes = mf.patch_conv.byte_size;
+    const uint64_t ln_pre_off = align_up_256(patch_conv_bytes);
 
-    if (reentry_active) {
-        const auto& rw = weights.reentry();
-        const size_t down_bytes = rw.down_bf16.size() * sizeof(uint16_t);
-        const size_t up_bytes   = rw.up_bf16.size() * sizeof(uint16_t);
-        const size_t mu_bytes   = rw.mu_bf16.size() * sizeof(uint16_t);
-        uint8_t* dst_r = reinterpret_cast<uint8_t*>(d_reentry_w);
-        de = dev_memcpy_h2d_async(dst_r, rw.down_bf16.data(), down_bytes, compute_s);
-        if (de != kDevOk) return fail_dev("h2d reentry down", de);
-        de = dev_memcpy_h2d_async(dst_r + down_bytes, rw.up_bf16.data(), up_bytes, compute_s);
-        if (de != kDevOk) return fail_dev("h2d reentry up", de);
-        de = dev_memcpy_h2d_async(dst_r + down_bytes + up_bytes, rw.mu_bf16.data(), mu_bytes, compute_s);
-        if (de != kDevOk) return fail_dev("h2d reentry mu", de);
+    if (use_async_pipe && !mmap_pinned) {
+        // Stage coords, patches, optional reentry weights, and stem via pinned ring (0 pageable staging!).
+        de = stage_ring_chunk_h2d(d_coords, reinterpret_cast<const uint8_t*>(coords_rc.data()),
+                                  coords_rc.size() * sizeof(uint32_t), compute_s);
+        if (de != kDevOk) return fail_dev("ring h2d coords", de);
+        de = stage_ring_chunk_h2d(d_q, reinterpret_cast<const uint8_t*>(prep.patches_bf16.data()),
+                                  prep.patches_bf16.size() * sizeof(uint16_t), compute_s);
+        if (de != kDevOk) return fail_dev("ring h2d patches_bf16", de);
+        if (reentry_active) {
+            const auto& rw = weights.reentry();
+            const size_t down_bytes = rw.down_bf16.size() * sizeof(uint16_t);
+            const size_t up_bytes   = rw.up_bf16.size() * sizeof(uint16_t);
+            const size_t mu_bytes   = rw.mu_bf16.size() * sizeof(uint16_t);
+            uint8_t* dst_r = reinterpret_cast<uint8_t*>(d_reentry_w);
+            de = stage_ring_chunk_h2d(dst_r, reinterpret_cast<const uint8_t*>(rw.down_bf16.data()), down_bytes, compute_s);
+            if (de != kDevOk) return fail_dev("ring h2d reentry down", de);
+            de = stage_ring_chunk_h2d(dst_r + down_bytes, reinterpret_cast<const uint8_t*>(rw.up_bf16.data()), up_bytes, compute_s);
+            if (de != kDevOk) return fail_dev("ring h2d reentry up", de);
+            de = stage_ring_chunk_h2d(dst_r + down_bytes + up_bytes, reinterpret_cast<const uint8_t*>(rw.mu_bf16.data()), mu_bytes, compute_s);
+            if (de != kDevOk) return fail_dev("ring h2d reentry mu", de);
+        }
+        de = stage_ring_chunk_h2d(d_slot_ptr[0], weights.span_ptr(mf.patch_conv),
+                                  static_cast<size_t>(patch_conv_bytes), compute_s);
+        if (de != kDevOk) return fail_dev("ring h2d patch_conv", de);
+        de = stage_ring_chunk_h2d(d_slot_ptr[0] + ln_pre_off, weights.span_ptr(mf.ln_pre),
+                                  static_cast<size_t>(mf.ln_pre.byte_size), compute_s);
+        if (de != kDevOk) return fail_dev("ring h2d ln_pre", de);
+    } else {
+        de = dev_memcpy_h2d_async(d_coords, coords_rc.data(), coords_rc.size() * sizeof(uint32_t), compute_s);
+        if (de != kDevOk) return fail_dev("h2d coords", de);
+        de = dev_memcpy_h2d_async(d_q, prep.patches_bf16.data(),
+                                  prep.patches_bf16.size() * sizeof(uint16_t), compute_s);
+        if (de != kDevOk) return fail_dev("h2d patches_bf16", de);
+
+        if (reentry_active) {
+            const auto& rw = weights.reentry();
+            const size_t down_bytes = rw.down_bf16.size() * sizeof(uint16_t);
+            const size_t up_bytes   = rw.up_bf16.size() * sizeof(uint16_t);
+            const size_t mu_bytes   = rw.mu_bf16.size() * sizeof(uint16_t);
+            uint8_t* dst_r = reinterpret_cast<uint8_t*>(d_reentry_w);
+            de = dev_memcpy_h2d_async(dst_r, rw.down_bf16.data(), down_bytes, compute_s);
+            if (de != kDevOk) return fail_dev("h2d reentry down", de);
+            de = dev_memcpy_h2d_async(dst_r + down_bytes, rw.up_bf16.data(), up_bytes, compute_s);
+            if (de != kDevOk) return fail_dev("h2d reentry up", de);
+            de = dev_memcpy_h2d_async(dst_r + down_bytes + up_bytes, rw.mu_bf16.data(), mu_bytes, compute_s);
+            if (de != kDevOk) return fail_dev("h2d reentry mu", de);
+        }
+
+        // Stem: patch_conv [2048, 588] + ln_pre [2048] staged into slot 0.
+        de = dev_memcpy_h2d_async(d_slot_ptr[0], weights.span_ptr(mf.patch_conv),
+                                  static_cast<size_t>(patch_conv_bytes), compute_s);
+        if (de != kDevOk) return fail_dev("h2d patch_conv", de);
+        de = dev_memcpy_h2d_async(d_slot_ptr[0] + ln_pre_off, weights.span_ptr(mf.ln_pre),
+                                  static_cast<size_t>(mf.ln_pre.byte_size), compute_s);
+        if (de != kDevOk) return fail_dev("h2d ln_pre", de);
     }
 
     // Build Pixtral 2D axial RoPE table on GPU.
@@ -950,26 +1489,21 @@ bool opticpak_gpu_encode_patches(
         d_coords, N, kVitHeadDim / 2u, 1.0f / static_cast<float>(kVitHeadDim),
         std::log(kVitDefaultRopeTheta), d_rope_cos, d_rope_sin);
 
-    // Stem: patch_conv [2048, 588] + ln_pre [2048] staged into slot 0.
-    const auto& mf = weights.manifest();
-    const uint64_t patch_conv_bytes = mf.patch_conv.byte_size;
-    const uint64_t ln_pre_off = align_up_256(patch_conv_bytes);
-    de = dev_memcpy_h2d_async(d_slot_ptr[0], weights.span_ptr(mf.patch_conv),
-                              static_cast<size_t>(patch_conv_bytes), compute_s);
-    if (de != kDevOk) return fail_dev("h2d patch_conv", de);
-    de = dev_memcpy_h2d_async(d_slot_ptr[0] + ln_pre_off, weights.span_ptr(mf.ln_pre),
-                              static_cast<size_t>(mf.ln_pre.byte_size), compute_s);
-    if (de != kDevOk) return fail_dev("h2d ln_pre", de);
-
     {
         BlasStatus bs = blas_gemm_bf16_rowmajor(
             blas, static_cast<int>(N), static_cast<int>(kHiddenDim), static_cast<int>(kPatchConvInFeatures),
             d_slot_ptr[0], d_q, d_norm, 1.0f, 0.0f);
         if (bs != kBlasOk) return fail_blas("patch_conv GEMM", bs);
     }
-    opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(
-        d_norm, reinterpret_cast<const uint16_t*>(d_slot_ptr[0] + ln_pre_off),
-        d_x, N, kHiddenDim, kVitDefaultRmsEps);
+    if (use_wmma_fast_kernels) {
+        opticpak_rmsnorm_bf16_vec4_kernel<<<N, 256, 0, compute_s>>>(
+            d_norm, reinterpret_cast<const uint16_t*>(d_slot_ptr[0] + ln_pre_off),
+            d_x, N, kHiddenDim, kVitDefaultRmsEps);
+    } else {
+        opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(
+            d_norm, reinterpret_cast<const uint16_t*>(d_slot_ptr[0] + ln_pre_off),
+            d_x, N, kHiddenDim, kVitDefaultRmsEps);
+    }
     de = dev_event_record(guard.ev_compute_done[0], compute_s);
     if (de != kDevOk) return fail_dev("record stem done", de);
     if (budget.num_weight_slots >= 2u) {
@@ -985,6 +1519,9 @@ bool opticpak_gpu_encode_patches(
     const uint32_t resid_blocks = static_cast<uint32_t>((x_total_elems + 255u) / 256u);
     const dim3 rope_grid(N, kVitNumHeads);
     const dim3 attn_grid((N + 3u) / 4u, kVitNumHeads);
+#if OPTICPAK_HAS_GFX1100_BF16_WMMA
+    const dim3 attn_wmma_grid((N + 63u) / 64u, kVitNumHeads);
+#endif
 
     auto run_attn_subblock = [&](const uint8_t* w_attn_base) -> bool {
         const uint16_t* w_wk   = reinterpret_cast<const uint16_t*>(w_attn_base + kLayerOffWk);
@@ -993,7 +1530,11 @@ bool opticpak_gpu_encode_patches(
         const uint16_t* w_wv   = reinterpret_cast<const uint16_t*>(w_attn_base + kLayerOffWv);
         const uint16_t* w_norm = reinterpret_cast<const uint16_t*>(w_attn_base + kLayerOffAttnNorm);
 
-        opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(d_x, w_norm, d_norm, N, H, kVitDefaultRmsEps);
+        if (use_wmma_fast_kernels) {
+            opticpak_rmsnorm_bf16_vec4_kernel<<<N, 256, 0, compute_s>>>(d_x, w_norm, d_norm, N, H, kVitDefaultRmsEps);
+        } else {
+            opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(d_x, w_norm, d_norm, N, H, kVitDefaultRmsEps);
+        }
         BlasStatus bs;
         bs = blas_gemm_bf16_rowmajor(blas, static_cast<int>(N), static_cast<int>(H), static_cast<int>(H), w_wq, d_norm, d_q);
         if (bs != kBlasOk) return fail_blas("attn wq", bs);
@@ -1006,13 +1547,30 @@ bool opticpak_gpu_encode_patches(
             d_q, d_k, d_rope_cos, d_rope_sin, N, kVitNumHeads, kVitHeadDim);
 
         // Reuse d_norm as attn_out (QKV GEMMs already finished reading d_norm).
+#if OPTICPAK_HAS_GFX1100_BF16_WMMA
+        if (exec_flags.use_wmma_attn) {
+            opticpak_flash_attn_bidir_wmma_bf16_kernel<<<attn_wmma_grid, 128, 0, compute_s>>>(
+                d_q, d_k, d_v, d_norm, N, kVitNumHeads);
+        } else {
+            opticpak_flash_attn_bidir_bf16_kernel<<<attn_grid, 128, 0, compute_s>>>(
+                d_q, d_k, d_v, d_norm, N, kVitNumHeads);
+        }
+#else
         opticpak_flash_attn_bidir_bf16_kernel<<<attn_grid, 128, 0, compute_s>>>(
             d_q, d_k, d_v, d_norm, N, kVitNumHeads);
+#endif
 
-        // Reuse d_q as wo output buffer, then residual-add into d_x.
-        bs = blas_gemm_bf16_rowmajor(blas, static_cast<int>(N), static_cast<int>(H), static_cast<int>(H), w_wo, d_norm, d_q);
-        if (bs != kBlasOk) return fail_blas("attn wo", bs);
-        opticpak_residual_add_bf16_kernel<<<resid_blocks, 256, 0, compute_s>>>(d_x, d_q, x_total_elems);
+        if (use_wmma_fast_kernels) {
+            // Wave-81: Fuse residual add directly into wo GEMM (beta=1.0f -> d_x += attn_out @ wo^T),
+            // eliminating 30 residual_add launches and 30 * 3 * N * H * 2 B HBM traffic!
+            bs = blas_gemm_bf16_rowmajor(blas, static_cast<int>(N), static_cast<int>(H), static_cast<int>(H), w_wo, d_norm, d_x, 1.0f, 1.0f);
+            if (bs != kBlasOk) return fail_blas("attn wo fused", bs);
+        } else {
+            // Reuse d_q as wo output buffer, then residual-add into d_x.
+            bs = blas_gemm_bf16_rowmajor(blas, static_cast<int>(N), static_cast<int>(H), static_cast<int>(H), w_wo, d_norm, d_q);
+            if (bs != kBlasOk) return fail_blas("attn wo", bs);
+            opticpak_residual_add_bf16_kernel<<<resid_blocks, 256, 0, compute_s>>>(d_x, d_q, x_total_elems);
+        }
         return true;
     };
 
@@ -1023,7 +1581,11 @@ bool opticpak_gpu_encode_patches(
         const uint16_t* w_w3   = reinterpret_cast<const uint16_t*>(w_ffn_base + (kLayerOffW3 - kLayerOffW1));
         const uint16_t* w_norm = reinterpret_cast<const uint16_t*>(w_ffn_base + (kLayerOffFfnNorm - kLayerOffW1));
 
-        opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(d_x, w_norm, d_norm, N, H, kVitDefaultRmsEps);
+        if (use_wmma_fast_kernels) {
+            opticpak_rmsnorm_bf16_vec4_kernel<<<N, 256, 0, compute_s>>>(d_x, w_norm, d_norm, N, H, kVitDefaultRmsEps);
+        } else {
+            opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(d_x, w_norm, d_norm, N, H, kVitDefaultRmsEps);
+        }
 
         // Alias gate & up tiles inside QKV region (Q/K/V are dead during FFN).
         const uint64_t single_tile_bytes = align_up_256(static_cast<uint64_t>(ffn_tile) * I * sizeof(uint16_t));
@@ -1042,8 +1604,14 @@ bool opticpak_gpu_encode_patches(
             if (bs != kBlasOk) return fail_blas("ffn w3", bs);
 
             const size_t tile_elems = static_cast<size_t>(m_cur) * I;
-            const uint32_t sw_blocks = static_cast<uint32_t>((tile_elems + 255u) / 256u);
-            opticpak_swiglu_bf16_kernel<<<sw_blocks, 256, 0, compute_s>>>(d_gate, d_up, tile_elems);
+            if (use_wmma_fast_kernels) {
+                const size_t vec_work = (tile_elems >> 2) + (tile_elems & 3u);
+                const uint32_t sw_blocks = static_cast<uint32_t>((vec_work + 255u) / 256u);
+                opticpak_swiglu_bf16_vec4_kernel<<<sw_blocks, 256, 0, compute_s>>>(d_gate, d_up, tile_elems);
+            } else {
+                const uint32_t sw_blocks = static_cast<uint32_t>((tile_elems + 255u) / 256u);
+                opticpak_swiglu_bf16_kernel<<<sw_blocks, 256, 0, compute_s>>>(d_gate, d_up, tile_elems);
+            }
 
             // Accumulate directly onto d_x (beta = 1.0f) -> zero extra buffer & saves residual add!
             bs = blas_gemm_bf16_rowmajor(blas, static_cast<int>(m_cur), static_cast<int>(H), static_cast<int>(I), w_w2, d_gate, x_res_tile, 1.0f, 1.0f);
@@ -1079,7 +1647,7 @@ bool opticpak_gpu_encode_patches(
                 const uint32_t slot = c_idx & 1u;
                 const uint32_t layer = start_layer + (c_idx >> 1);
                 const bool is_ffn = (c_idx & 1u) != 0u;
-                if (c_idx + 1u < total_chunks) {
+                if (!use_async_pipe && c_idx + 1u < total_chunks) {
                     e = queue_chunk(c_idx + 1u);
                     if (e != kDevOk) return fail_dev("prefetch sub-chunk", e);
                 }
@@ -1096,6 +1664,10 @@ bool opticpak_gpu_encode_patches(
                 }
                 e = dev_event_record(guard.ev_compute_done[slot], compute_s);
                 if (e != kDevOk) return fail_dev("record sub-chunk compute", e);
+                if (use_async_pipe && c_idx + 1u < total_chunks) {
+                    e = queue_chunk(c_idx + 1u);
+                    if (e != kDevOk) return fail_dev("prefetch sub-chunk", e);
+                }
             }
             return true;
         }
@@ -1119,7 +1691,7 @@ bool opticpak_gpu_encode_patches(
         for (uint32_t step = 0u; step < count; ++step) {
             const uint32_t slot = step % nslots;
             const uint32_t layer = start_layer + step;
-            if (nslots >= 2u && step + 1u < count) {
+            if (!use_async_pipe && nslots >= 2u && step + 1u < count) {
                 e = queue_layer(step + 1u);
                 if (e != kDevOk) return fail_dev("prefetch next layer", e);
             }
@@ -1133,9 +1705,9 @@ bool opticpak_gpu_encode_patches(
             if (!run_ffn_subblock(d_slot_ptr[slot] + kLayerOffW1)) return false;
             e = dev_event_record(guard.ev_compute_done[slot], compute_s);
             if (e != kDevOk) return fail_dev("record layer compute", e);
-            if (nslots == 1u && step + 1u < count) {
+            if (step + 1u < count && (use_async_pipe || nslots == 1u)) {
                 e = queue_layer(step + 1u);
-                if (e != kDevOk) return fail_dev("queue single-slot layer", e);
+                if (e != kDevOk) return fail_dev("queue next layer", e);
             }
         }
         return true;
@@ -1197,6 +1769,20 @@ bool opticpak_gpu_encode_patches(
         de = dev_memcpy_h2d_async(d_slot_ptr[0] + off_w_out,
                                   weights.span_ptr(mf.adapter_w_out), static_cast<size_t>(mf.adapter_w_out.byte_size), copy_s);
         if (de != kDevOk) return fail_dev("h2d adapter_w_out", de);
+    } else if (use_async_pipe) {
+        // Wave-81: Stream the 4 projector tensors via chunked L3-resident pinned ring (overlaps with L29!).
+        de = stage_ring_chunk_h2d(d_slot_ptr[0] + off_pm_w,
+                                  weights.span_ptr(mf.patch_merger), static_cast<size_t>(mf.patch_merger.byte_size), copy_s);
+        if (de != kDevOk) return fail_dev("ring h2d patch_merger", de);
+        de = stage_ring_chunk_h2d(d_slot_ptr[0] + off_pre_norm,
+                                  weights.span_ptr(mf.pre_mm_projector_norm), static_cast<size_t>(mf.pre_mm_projector_norm.byte_size), copy_s);
+        if (de != kDevOk) return fail_dev("ring h2d pre_mm_projector_norm", de);
+        de = stage_ring_chunk_h2d(d_slot_ptr[0] + off_w_in,
+                                  weights.span_ptr(mf.adapter_w_in), static_cast<size_t>(mf.adapter_w_in.byte_size), copy_s);
+        if (de != kDevOk) return fail_dev("ring h2d adapter_w_in", de);
+        de = stage_ring_chunk_h2d(d_slot_ptr[0] + off_w_out,
+                                  weights.span_ptr(mf.adapter_w_out), static_cast<size_t>(mf.adapter_w_out.byte_size), copy_s);
+        if (de != kDevOk) return fail_dev("ring h2d adapter_w_out", de);
     } else {
         // Pack all 4 projector tensors into bounce[0] (62.0 MiB <= 72.0 MiB slot) and issue 1 DMA.
         if (slot_copy_inflight[0]) {
@@ -1218,9 +1804,15 @@ bool opticpak_gpu_encode_patches(
     if (de != kDevOk) return fail_dev("wait projector copy", de);
 
     // (a) pre_mm_projector_norm on raw patches: d_x [N, 2048] -> d_norm [N, 2048]
-    opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(
-        d_x, reinterpret_cast<const uint16_t*>(d_slot_ptr[0] + off_pre_norm),
-        d_norm, N, H, kVitDefaultRmsEps);
+    if (use_wmma_fast_kernels) {
+        opticpak_rmsnorm_bf16_vec4_kernel<<<N, 256, 0, compute_s>>>(
+            d_x, reinterpret_cast<const uint16_t*>(d_slot_ptr[0] + off_pre_norm),
+            d_norm, N, H, kVitDefaultRmsEps);
+    } else {
+        opticpak_rmsnorm_bf16_kernel<<<N, 256, 0, compute_s>>>(
+            d_x, reinterpret_cast<const uint16_t*>(d_slot_ptr[0] + off_pre_norm),
+            d_norm, N, H, kVitDefaultRmsEps);
+    }
 
     // (b) Tiled channel-major PatchMerger -> d_x [M, 2048]
     uint16_t* d_out_fp16     = reinterpret_cast<uint16_t*>(d_act_pool + lay.off_q);
@@ -1247,7 +1839,13 @@ bool opticpak_gpu_encode_patches(
 
         const size_t hid_elems = static_cast<size_t>(M) * kTextHiddenDim;
         const uint32_t g_blocks = static_cast<uint32_t>((hid_elems + 255u) / 256u);
-        opticpak_gelu_tanh_bf16_kernel<<<g_blocks, 256, 0, compute_s>>>(d_adapter_hid, hid_elems);
+        if (use_wmma_fast_kernels) {
+            const size_t g_vec_work = (hid_elems >> 2) + (hid_elems & 3u);
+            const uint32_t gv_blocks = static_cast<uint32_t>((g_vec_work + 255u) / 256u);
+            opticpak_gelu_tanh_bf16_vec4_kernel<<<gv_blocks, 256, 0, compute_s>>>(d_adapter_hid, hid_elems);
+        } else {
+            opticpak_gelu_tanh_bf16_kernel<<<g_blocks, 256, 0, compute_s>>>(d_adapter_hid, hid_elems);
+        }
 
         // d_norm capacity is N * 2048 * 2 B = 2.67x M * 3072 * 2 B -> guaranteed safe!
         bs = blas_gemm_bf16_rowmajor(

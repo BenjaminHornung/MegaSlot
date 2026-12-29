@@ -174,6 +174,69 @@ inline const char* v4_effort_tier_name(V4EffortTier t) noexcept {
     return "unknown";
 }
 
+// Wave-81 Astra §5.1: Max and Persistent share identical effective V4 depth/scalar/tau/skip
+// semantics (K=3, scalar=1.0, pre_block2_tau=0.0, skip=false). Normalize them to one canonical
+// prefix-cache / exact-logit state class so max <-> persistent gets 100% prefix reuse.
+constexpr V4EffortTier canonical_v4_prefix_tier(V4EffortTier tier) noexcept {
+    return (tier == V4EffortTier::Persistent) ? V4EffortTier::Max : tier;
+}
+
+// Wave-81 Astra §3.1: single authoritative auto-tau mapping shared by adapter policy and HTTP server.
+constexpr float resolve_v4_policy_auto_tau(V4EffortTier tier, float max_auto_tau = 0.0f) noexcept {
+    switch (tier) {
+        case V4EffortTier::Persistent:
+        case V4EffortTier::Max:
+            return (max_auto_tau >= 0.0f && max_auto_tau <= 1.0f) ? max_auto_tau : 0.0f;
+        case V4EffortTier::High:
+            return 0.375f;
+        case V4EffortTier::Low:
+            return 0.65f;
+        case V4EffortTier::None:
+            return 1.0f;
+        case V4EffortTier::Medium:
+        default:
+            return 0.635f;
+    }
+}
+
+// Wave-81 Astra §3.1: Direct effort=none (skip_on_effort_none=1) and adaptive none cannot both apply.
+constexpr bool resolve_v4_none_mode_supported(bool skip_on_effort_none, bool none_adaptive) noexcept {
+    return !(skip_on_effort_none && none_adaptive);
+}
+
+// Wave-81 Astra §3.2: monotone Stage-1 (PreBlock2Gate) x Stage-1.5 (Halt) intersection.
+// A row already gated off (pre_active == 0) MUST remain 0; Halt may only narrow active rows.
+NEFON_V4_HD constexpr uint8_t intersect_pre_gate_and_halt(
+    uint8_t pre_active, uint8_t halt_continue) noexcept
+{
+    return (pre_active != 0u && halt_continue != 0u) ? 1u : 0u;
+}
+
+inline void simulate_pre_gate_halt_intersection(
+    const uint8_t* pre_mask,
+    const uint8_t* halt_mask,
+    int m,
+    uint8_t* out_mask,
+    int& out_rows_masked,
+    bool& out_all_zero) noexcept
+{
+    out_rows_masked = 0;
+    bool any_active = false;
+    if (!out_mask || m <= 0) {
+        out_all_zero = true;
+        return;
+    }
+    for (int i = 0; i < m; ++i) {
+        const uint8_t pre_a = pre_mask ? pre_mask[i] : 1u;
+        const uint8_t halt_c = halt_mask ? halt_mask[i] : 1u;
+        const uint8_t act = intersect_pre_gate_and_halt(pre_a, halt_c);
+        out_mask[i] = act;
+        if (act == 0u) ++out_rows_masked;
+        else any_active = true;
+    }
+    out_all_zero = !any_active;
+}
+
 struct V4EffortPolicyOptions {
     bool none_adaptive = false;             // opt-in NEFON_V4_NONE_ADAPTIVE=1
     bool allow_macro = false;               // opt-in once Modal proves 3x1 vs 3x4
@@ -254,6 +317,7 @@ constexpr V4EffortLoopPolicy resolve_v4_effort_policy(
                 p.k_micro = 1;
                 p.k_macro = 1;
                 p.max_macro_cap = 1;
+                p.pre_block2_tau = resolve_v4_policy_auto_tau(V4EffortTier::None);
                 p.effort_scalar = 0.00f;
             }
             break;
@@ -261,7 +325,7 @@ constexpr V4EffortLoopPolicy resolve_v4_effort_policy(
             p.k_micro = 2;
             p.k_macro = 1;
             p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 2) : 1;
-            p.pre_block2_tau = 0.62f;
+            p.pre_block2_tau = resolve_v4_policy_auto_tau(V4EffortTier::Low);
             p.adaptive_macro_tau = opts.allow_macro ? 0.35f : 0.0f;
             p.effort_scalar = 0.25f;
             p.selective_gate = true;
@@ -284,6 +348,7 @@ constexpr V4EffortLoopPolicy resolve_v4_effort_policy(
             p.k_micro = 3;
             p.k_macro = opts.allow_macro ? (req_macro ? req_macro : 2) : 1;
             p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 2) : 1;
+            p.pre_block2_tau = resolve_v4_policy_auto_tau(V4EffortTier::High);
             p.adaptive_macro_tau = opts.allow_macro ? 0.50f : 0.0f;
             p.effort_scalar = 0.75f;
             p.use_lc_dmoe = true;
@@ -296,6 +361,7 @@ constexpr V4EffortLoopPolicy resolve_v4_effort_policy(
             p.k_micro = 3;
             p.k_macro = opts.allow_macro ? (req_macro ? req_macro : 4) : 1;
             p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 4) : 1;
+            p.pre_block2_tau = resolve_v4_policy_auto_tau(tier);
             p.adaptive_macro_tau = opts.allow_macro ? 0.55f : 0.0f;
             p.effort_scalar = 1.00f;
             p.use_lc_dmoe = true;
@@ -526,6 +592,11 @@ struct V4MacroPassConsts {
 struct V4MacroBankHost {
     std::string prefix;                        // "adapter.bank_p2." or "adapter.bank_ref."
     float beta_anchor = 0.0f;                  // 0.0f for bank_p2, 0.25f for bank_ref
+    // Wave-82 P0 (--macro-rescue-fixes parity, trueloop_v4_nested.py ReentryBankAdapter is_micro=false).
+    // All three default to false == exact legacy Step-232 EMA + Stage-1.5 Halt math (0 behavior change).
+    bool no_combine_anchor = false;            // macro_no_combine_anchor: combine_step skips +beta_anchor*(xe-sp)
+    bool decouple_reentry_gate = false;        // macro_decouple_reentry_gate: beta_e=sigmoid*0.25, wr un-gated
+    bool fix_eta_clamp = false;                // macro_fix_eta_clamp: eta=clamp(base*(0.25+1.5*sig),0,1.5)
     float alpha_step = 1.0f;
     float loop_gate = 0.0f;
     float g_tanh = 0.0f;
@@ -1018,6 +1089,64 @@ inline bool parse_flat_json_object(
     return true;
 }
 
+// Wave-82 P0: strict JSON-boolean decoder for the --macro-rescue-fixes metadata keys that
+// train_trueloop_v4_nested_g4.py::_resolve_macro_rescue_overrides writes into safetensors
+// config_json (json.dumps(TrueLoopV4Config.to_dict()) -> Python bool => "true"/"false").
+// Only the exact tokens "true" / "1" enable a flag; a missing key, "false", "0", "null", an
+// empty value, or any malformed token fails closed to legacy=false (Step-232 behavior).
+inline bool json_flag_true(const std::unordered_map<std::string, std::string>& kv, const char* key) noexcept {
+    const auto it = kv.find(key);
+    if (it == kv.end()) return false;
+    return it->second == "true" || it->second == "1";
+}
+
+struct MacroRescueFlags {
+    bool no_combine_anchor = false;
+    bool decouple_reentry_gate = false;
+    bool fix_eta_clamp = false;
+};
+
+inline MacroRescueFlags parse_macro_rescue_flags(
+    const std::unordered_map<std::string, std::string>& kv) noexcept
+{
+    MacroRescueFlags f;
+    f.no_combine_anchor   = json_flag_true(kv, "macro_no_combine_anchor");
+    f.decouple_reentry_gate = json_flag_true(kv, "macro_decouple_reentry_gate");
+    f.fix_eta_clamp       = json_flag_true(kv, "macro_fix_eta_clamp");
+    return f;
+}
+
+inline void apply_macro_rescue_flags(const MacroRescueFlags& f, V4MacroBankHost& b) noexcept {
+    b.no_combine_anchor     = f.no_combine_anchor;
+    b.decouple_reentry_gate = f.decouple_reentry_gate;
+    b.fix_eta_clamp         = f.fix_eta_clamp;
+}
+
+// Host-derived kernel-argument scalars for the rescue flags. Every HIP kernel signature stays
+// unchanged: the flags only select which constant is passed in the existing float argument.
+//   combine_anchor : combine_step anchor beta. macro_no_combine_anchor -> 0.0f so the
+//                    `anc = (beta>0) ? beta*(xe-sp) : 0` term is exactly 0 (Python skips the add).
+//                    prepare_reentry keeps using beta_anchor for s_base (Python keeps it there).
+//   erase_gate     : prepare_reentry beta_e = sigmoid(erase) * erase_gate.
+//                    decoupled -> 0.25 (Python `* 0.25`); legacy -> |tanh(loop_gate)|.
+//   wr_gate        : prepare_reentry wr = clip_rld(wr_raw, s_base) * wr_gate.
+//                    decoupled -> 1.0 (Python un-gated); legacy -> tanh(loop_gate).
+// combine_step's step_scale = alpha_step * eta * tanh(loop_gate) is NOT touched by the decouple
+// flag (Python combine_step always uses g_outer = tanh(loop_gate)); eta is pre-folded on host.
+struct MacroRescueScalars {
+    float combine_anchor = 0.0f;
+    float erase_gate = 0.0f;
+    float wr_gate = 0.0f;
+};
+
+inline MacroRescueScalars macro_rescue_scalars(const V4MacroBankHost& b) noexcept {
+    MacroRescueScalars s;
+    s.combine_anchor = b.no_combine_anchor ? 0.0f : b.beta_anchor;
+    s.erase_gate     = b.decouple_reentry_gate ? 0.25f : b.abs_g_tanh;
+    s.wr_gate        = b.decouple_reentry_gate ? 1.0f : b.g_tanh;
+    return s;
+}
+
 inline bool read_tensor_f32(
     std::FILE* fp,
     uint64_t data_base,
@@ -1419,6 +1548,7 @@ inline bool load_v4_macro_banks_safetensors(
     }
     float beta_p2 = 0.0f;
     float beta_ref = kBetaAnchor;
+    detail::MacroRescueFlags rescue{}; // Wave-82 P0: --macro-rescue-fixes (absent -> all false == legacy)
     const auto cit = index.meta_kv.find("config_json");
     if (cit != index.meta_kv.end() && !cit->second.empty()) {
         std::unordered_map<std::string, std::string> ckv;
@@ -1431,9 +1561,13 @@ inline bool load_v4_macro_banks_safetensors(
         if (auto it = ckv.find("beta_macro_ref"); it != ckv.end() && !it->second.empty()) {
             beta_ref = std::strtof(it->second.c_str(), nullptr);
         }
+        rescue = detail::parse_macro_rescue_flags(ckv);
     }
-    return detail::read_macro_bank(fp, index, "adapter.bank_p2.", beta_p2, bank_p2, err) &&
-           detail::read_macro_bank(fp, index, "adapter.bank_ref.", beta_ref, bank_ref, err);
+    if (!detail::read_macro_bank(fp, index, "adapter.bank_p2.", beta_p2, bank_p2, err)) return false;
+    if (!detail::read_macro_bank(fp, index, "adapter.bank_ref.", beta_ref, bank_ref, err)) return false;
+    detail::apply_macro_rescue_flags(rescue, bank_p2);
+    detail::apply_macro_rescue_flags(rescue, bank_ref);
+    return true;
 }
 
 inline bool prefold_micro_pass(const V4MicroBankHost& w, int pass_idx, V4MicroPassConsts& out) {
@@ -1487,7 +1621,13 @@ inline bool prefold_macro_pass(const V4MacroBankHost& b, int pass_r, V4MacroPass
     const float base_eta = (pass_r <= 2) ? 1.0f : std::min(1.0f, 2.0f / (rf + 1.0f));
     float ea = b.eta_b[0];
     for (int k = 0; k < kCondDim; ++k) ea += b.eta_w[static_cast<size_t>(k)] * out.cond[static_cast<size_t>(k)];
-    out.eta = std::clamp(base_eta * 2.0f * detail::sigmoid_f32(ea), 0.0f, 1.0f);
+    // Wave-82 P0 (macro_fix_eta_clamp) == trueloop_v4_nested.py effective_eta (is_micro=false):
+    //   rescue: mod = 0.25 + 1.50 * sigmoid(ea); eta = clamp(base_eta * mod, 0.0, 1.5)
+    //   legacy: mod = 2.00 * sigmoid(ea);         eta = clamp(base_eta * mod, 0.0, 1.0)
+    const float sig_ea = detail::sigmoid_f32(ea);
+    out.eta = b.fix_eta_clamp
+        ? std::clamp(base_eta * (0.25f + 1.50f * sig_ea), 0.0f, 1.5f)
+        : std::clamp(base_eta * 2.0f * sig_ea, 0.0f, 1.0f);
 
     out.erase0_b_folded.resize(kMacroHid);
     for (int i = 0; i < kMacroHid; ++i) {
@@ -1545,7 +1685,9 @@ inline V4MacroTmpLayout compute_v4_macro_tmp_layout(int max_rows) noexcept {
 }
 
 // Pure-CPU reference matching trueloop_v4_nested.py ReentryBankAdapter::prepare_reentry
-// (is_micro=false, prev_delta=None, decouple_reentry_gate=false).
+// (is_micro=false, prev_delta=None, decouple_reentry_gate per V4MacroBankHost flags).
+// Wave-82 P0: honors macro_decouple_reentry_gate via detail::macro_rescue_scalars (same scalars
+// the HIP kernels receive); flags=false reproduces the legacy path bit-for-bit.
 inline void ref_prepare_macro_pass_f32(
     const V4MacroBankHost& b,
     const V4MacroPassConsts& c,
@@ -1556,6 +1698,7 @@ inline void ref_prepare_macro_pass_f32(
     const uint8_t* row_mask = nullptr)
 {
     if (!b.loaded || M <= 0 || !s_cur || !x_entry || !s_in_out) return;
+    const detail::MacroRescueScalars rs = detail::macro_rescue_scalars(b);
     std::vector<float> s_base(kFlatDim), cur_n(kFlatDim), wr(kFlatDim);
     float er_h[kMacroHid], rd_h[kMacroRank];
 
@@ -1601,14 +1744,16 @@ inline void ref_prepare_macro_pass_f32(
             float acc = b.erase2_b[static_cast<size_t>(i)];
             const float* e_row = b.erase2_w.data() + static_cast<size_t>(i) * kMacroHid;
             for (int r = 0; r < kMacroHid; ++r) acc += e_row[r] * er_h[r];
-            const float beta_e = detail::sigmoid_f32(acc) * b.abs_g_tanh;
-            out[i] = (1.0f - beta_e) * s_base[static_cast<size_t>(i)] + b.g_tanh * wr[static_cast<size_t>(i)];
+            const float beta_e = detail::sigmoid_f32(acc) * rs.erase_gate;
+            out[i] = (1.0f - beta_e) * s_base[static_cast<size_t>(i)] + rs.wr_gate * wr[static_cast<size_t>(i)];
         }
     }
 }
 
 // Pure-CPU reference matching trueloop_v4_nested.py ReentryBankAdapter::combine_step
-// (is_micro=false, prev_delta=None, oscillation_ratio=None, no_combine_anchor=false).
+// (is_micro=false, prev_delta=None, oscillation_ratio=None, no_combine_anchor per flags).
+// Wave-82 P0: honors macro_no_combine_anchor via detail::macro_rescue_scalars (combine_anchor);
+// step_scale keeps tanh(loop_gate) exactly like Python combine_step. Flags=false == legacy bits.
 inline void ref_combine_macro_pass_f32(
     const V4MacroBankHost& b,
     const V4MacroPassConsts& c,
@@ -1621,6 +1766,7 @@ inline void ref_combine_macro_pass_f32(
 {
     if (!b.loaded || M <= 0 || !s_prev || !s_cand || !x_entry || !s_next_out) return;
     const float step_scale = b.alpha_step * c.eta * b.g_tanh;
+    const detail::MacroRescueScalars rs = detail::macro_rescue_scalars(b);
     std::vector<float> d_raw(kFlatDim), d_norm(kFlatDim), sp_norm(kFlatDim), xa_norm(kFlatDim), z(kFlatDim);
     float d_h[kMacroRank], t_h[kMicroHid];
 
@@ -1666,7 +1812,7 @@ inline void ref_combine_macro_pass_f32(
                 float du = 0.0f;
                 const float* du_row = b.delta_up_w.data() + idx * kMacroRank;
                 for (int r = 0; r < kMacroRank; ++r) du += du_row[r] * d_h[r];
-                const float anc = (b.beta_anchor > 0.0f) ? (b.beta_anchor * (xe[idx] - sp[idx])) : 0.0f;
+                const float anc = (rs.combine_anchor > 0.0f) ? (rs.combine_anchor * (xe[idx] - sp[idx])) : 0.0f;
                 z[idx] = h * (1.0f + c.film_gamma[static_cast<size_t>(d)]) +
                          c.film_beta[static_cast<size_t>(d)] * sp_norm[idx] + du + anc;
             }
@@ -1702,6 +1848,11 @@ struct V4MacroBankDevice {
     const float* film_beta = nullptr;      // [3072]
     const float* cross_stream = nullptr;   // [9]
     float beta_anchor = 0.0f;
+    // Wave-82 P0 (--macro-rescue-fixes): host-derived kernel args, see detail::macro_rescue_scalars.
+    // Defaults reproduce legacy exactly (combine_anchor=beta_anchor, erase_gate=abs_g_tanh, wr_gate=g_tanh).
+    float combine_anchor = 0.0f;           // combine_s2 `beta_anchor` arg (0.0f => anchor term skipped)
+    float erase_gate = 0.0f;               // reentry_s2 `abs_g_tanh` arg (0.25f when decoupled)
+    float wr_gate = 0.0f;                  // reentry_s3 `g_tanh` arg (1.0f when decoupled)
     float alpha_step = 1.0f;
     float eta = 0.0f;
     float g_tanh = 0.0f;
@@ -1722,7 +1873,8 @@ struct V4MacroBankDevice {
         delta_down_w = delta_up_w_t = nullptr;
         tok0_w = tok0_b = tok2_w_t = tok2_b = nullptr;
         film_gamma = film_beta = cross_stream = nullptr;
-        beta_anchor = 0.0f;
+        beta_anchor = combine_anchor = 0.0f;
+        erase_gate = wr_gate = 0.0f;
         alpha_step = 1.0f;
         eta = g_tanh = abs_g_tanh = 0.0f;
         pass_r = 0;
@@ -1841,6 +1993,7 @@ inline bool load_v4_bank_micro_safetensors(
     // Wave-65: optionally load bank_p2 and bank_ref when present (zero impact on micro-only fixtures).
     float beta_p2 = 0.0f;
     float beta_ref = kBetaAnchor;
+    detail::MacroRescueFlags rescue{}; // Wave-82 P0: --macro-rescue-fixes (absent -> all false == legacy)
     if (!cfg_json.empty()) {
         std::unordered_map<std::string, std::string> ckv;
         if (detail::parse_flat_json_object(cfg_json, ckv, nullptr)) {
@@ -1852,10 +2005,13 @@ inline bool load_v4_bank_micro_safetensors(
             if (auto it = ckv.find("beta_macro_ref"); it != ckv.end() && !it->second.empty()) {
                 beta_ref = std::strtof(it->second.c_str(), nullptr);
             }
+            rescue = detail::parse_macro_rescue_flags(ckv);
         }
     }
     if (!detail::read_macro_bank(fp, index, "adapter.bank_p2.", beta_p2, out.bank_p2, err)) return false;
     if (!detail::read_macro_bank(fp, index, "adapter.bank_ref.", beta_ref, out.bank_ref, err)) return false;
+    detail::apply_macro_rescue_flags(rescue, out.bank_p2);
+    detail::apply_macro_rescue_flags(rescue, out.bank_ref);
     detail::prefold_pass_m2(out);
     out.loaded = true;
     return true;
@@ -7630,6 +7786,10 @@ inline bool upload_v4_macro_bank(
     d.film_beta      = ptr(o_fb);
     d.cross_stream   = ptr(o_cs);
     d.beta_anchor    = h.beta_anchor;
+    const detail::MacroRescueScalars rs = detail::macro_rescue_scalars(h); // Wave-82 P0
+    d.combine_anchor = rs.combine_anchor;
+    d.erase_gate     = rs.erase_gate;
+    d.wr_gate        = rs.wr_gate;
     d.alpha_step     = h.alpha_step;
     d.eta            = pc.eta;
     d.g_tanh         = h.g_tanh;
@@ -8153,10 +8313,10 @@ inline void launch_v4_macro_reentry_fp24(
     dev_detail::v4_macro_reentry_s2_kernel<<<grid, 256, 0, stream>>>(
         s_cur, x_entry, tmp_part, bank.erase0_b, bank.reentry_down_b,
         bank.reentry_up_w_t, bank.erase2_w_t, bank.erase2_b,
-        tmp_wr, tmp_beta, tmp_norm, bank.beta_anchor, bank.abs_g_tanh, M);
+        tmp_wr, tmp_beta, tmp_norm, bank.beta_anchor, bank.erase_gate, M);
     dev_detail::v4_macro_reentry_s3_fp24_kernel<<<grid, 256, 0, stream>>>(
         s_cur, x_entry, tmp_wr, tmp_beta, tmp_norm, hi_out, lo_out,
-        bank.beta_anchor, bank.g_tanh, M);
+        bank.beta_anchor, bank.wr_gate, M);
 }
 
 inline void launch_v4_macro_combine_fp24(
@@ -8187,7 +8347,7 @@ inline void launch_v4_macro_combine_fp24(
     dev_detail::v4_macro_combine_s2_kernel<<<grid, 256, 0, stream>>>(
         s_prev, hi_cand, lo_cand, x_entry, tmp_part, bank.cross_stream,
         bank.film_gamma, bank.film_beta, bank.delta_up_w_t, bank.tok0_b,
-        bank.tok2_w_t, bank.tok2_b, tmp_z, tmp_gtok, tmp_norm, bank.beta_anchor, M);
+        bank.tok2_w_t, bank.tok2_b, tmp_z, tmp_gtok, tmp_norm, bank.combine_anchor, M);
     dev_detail::v4_macro_combine_s3_fp24_kernel<<<grid, 256, 0, stream>>>(
         s_prev, tmp_z, tmp_gtok, tmp_norm, row_mask, hi_out, lo_out, step_scale, M);
 }

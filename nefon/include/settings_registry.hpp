@@ -1147,6 +1147,18 @@ inline const std::vector<Spec>& registry() {
                         "Borrow idle prefill scratch pools for 0 B hipMalloc vision encoding"),
         detail::mk_str("NEFON_OPTICPAK_STREAM_MODE", "auto", "auto|full|sublayer|single",
                        "OpticPak weight streaming mode: auto|full|sublayer|single"),
+        detail::mk_bool("NEFON_OPTICPAK_ASYNC_PIPELINE", "0",
+                        "Wave-81/82: opt-in chunked 4x8 MiB L3-resident pinned ring + 4-thread parallel H2D/compute overlap + dynamic single-pass FFN tile rows (default 0, decoupled from wmma_attn/prefetch, 0 B perm VRAM)"),
+        detail::mk_bool("NEFON_OPTICPAK_WMMA_ATTN", "0",
+                        "Wave-81/82: opt-in gfx1100 BF16 WMMA FlashAttention (v_wmma_f32_16x16x16_bf16_w32, base-2 online softmax) + vectorized vec4 BF16 elementwise kernels + fused wo beta=1 (default 0, decoupled from async_pipeline, 0 B perm VRAM)"),
+        detail::mk_int("NEFON_OPTICPAK_LRU_CAP", "256", 0, 4096,
+                       "Wave-82: max encoded-image entries in host-DDR5 OpticPak LRU cache ([0, 4096], default 256, 0=disabled, 0 B perm VRAM)"),
+        detail::mk_bool("NEFON_OPTICPAK_PREFETCH", "0",
+                        "Wave-82: opt-in background MADV_SEQUENTIAL page-touch prefetch thread on OpticPak mmap open (decoupled from async_pipeline, no MADV_WILLNEED, default 0, 0 B perm VRAM)"),
+        detail::mk_bool("NEFON_OPTICPAK_BOOT_WARMUP", "0",
+                        "Wave-82: opt-in joinable Background dry-run encode_vision_bytes warmup launched before svr.listen() (warms page cache, PTEs, ring, module, Tensile .co & plan cache; default 0, 0 B perm VRAM)"),
+        detail::mk_str("NEFON_OPTICPAK_WARMUP_SIZES", "1280x720", nullptr,
+                       "Wave-82: comma-separated WxH synthetic 24-bit BMP sizes for NEFON_OPTICPAK_BOOT_WARMUP=1 (default 1280x720)"),
         detail::mk_bool("NEFON_GDP_WY_SPLIT3_LEGACY", "0",
                         "Sprint-1A: revert GDP-WY prefill from single-plane FP16 WMMA + FP32 state back to legacy Split-FP16-3 (default 0)"),
         // ---- Wave-58 Phase A/B: Multi-CTA MoE plan, W2 IU8 fold, GDP-WY BT16, LoRA auto-INT8, V4 speed bridges, CH-DSG ----
@@ -1236,9 +1248,7 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_EXL3_MR_WHT_I8_INTERLEAVE", "0",
                         "W45-1: opt-in Phase-3 interleaving inside iu8 BK=64 prefill GEMM K-loop (default 0 = legacy)"),
         detail::mk_bool("NEFON_DSA_MQA_FAST_K4_VLOOKAHEAD", "1",
-                        "W45-2: 1-subtile V2 gather lookahead inside FAST_K4 WMMA FA2 prefill kernel (default 1; 0=non-lookahead)"),
-        detail::mk_bool("NEFON_DSA_MQA_WMMA_FAST_K4_VLOOKAHEAD", "1",
-                        "Launcher-side spelling of NEFON_DSA_MQA_FAST_K4_VLOOKAHEAD (nemochonk_kernels.cu reads the shorter name; same default 1). Registered so launchers that set this name boot with 0 unknown-flag warnings"),
+                        "W45-2: 1-subtile V2 gather lookahead inside FAST_K4 WMMA FA2 prefill kernel (default 1; 0=non-lookahead; legacy alias: NEFON_DSA_MQA_WMMA_FAST_K4_VLOOKAHEAD)"),
         detail::mk_int("NEFON_MTP_DENSE_FP8", "0", 0, 2,
                        "W45-3: opt-in MXFP8 conversion for BF16 MTP dense weights (0=BF16 legacy, 1=routed_down+up, 2=+gate+idx_wk)"),
         // ---- Wave-46C: Opus-K2 0-ULP sample-4K / wave-packed rescore + iu8 BM256 2-pass epilogue ----
@@ -1407,7 +1417,7 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_8M_GSK_SID_PRUNE", "0",
                         "Wave-67A: opt-in 8M GSK SID active-block pruning (default 0)"),
         detail::mk_int("NEFON_AQL_REPLAY", "0", 0, 3,
-                       "Wave-67A/77: opt-in AMDKFD HSA AQL replay mode (0=hipGraphLaunch, 1=Tier1System, 2=Tier2Coalesced, 3=Tier3DualQueueForkJoin)"),
+                       "Wave-67A/77/81: opt-in AMDKFD HSA AQL replay mode (0=hipGraphLaunch, 1=Tier1System, 2=Tier2Coalesced w/ 8-bank done_bank remap, 3=Tier3DualQueueForkJoin)"),
         detail::mk_int("NEFON_V4_DC_GAMMA_ALLOW_UNSAFE", "0", 0, 1,
                        "Wave-67A: Opus #19 kill-guard override allowing non-zero NEFON_V4_DC_GAMMA (default 0)"),
         // ---- Wave-70B registered runtime flags ----
@@ -1428,10 +1438,16 @@ inline const std::vector<Spec>& registry() {
                         "Wave-73 Track 1: coalesced 1-load + deep vmcnt(3)/vmcnt(1) + 16 CTA/WGP tuned 2n routed MoE kernels (default 0)"),
         detail::mk_int("NEFON_EXL3_KGRID_FULLWAVE", "0", 0, 2,
                        "Wave-73 Track 2: full-wave k_grid for N=3072 EXL3 decode (0=legacy 144 CTAs, 1=288 CTAs, 2=96 CTAs)"),
-        detail::mk_int("NEFON_GDP_H3_FULL_VERIFY", "0", 0, 2,
-                       "Wave-73 Track 2: fuse PrepareQK+HalfDV+gate_and_norm into single H3Stage::Full launch (-64 launches/barriers; 0=off, 1=M2..4, 2=M1..8)"),
+        detail::mk_int("NEFON_GDP_H3_FULL_VERIFY", "0", 0, 3,
+                       "Wave-73/81 Track 2: fuse PrepareQK+HalfDV+gate_and_norm into single launch (0=off, 1=Full M2..4, 2=Full M1..8, 3=Wave-81 48-CTA FusedHalfDV48)"),
+        detail::mk_bool("NEFON_GDP_H3_SPLIT_W81", "0",
+                        "Wave-81: opt-in 48-CTA SplitHalfDV replacement for H3Stage::HalfDV (75/83 VGPR, 2.6 KiB LDS; default 0)"),
+        detail::mk_bool("NEFON_GDP_H3_FUSED48", "0",
+                        "Wave-81: opt-in single-launch 48-CTA FusedHalfDV48 replacement for PrepareQK+HalfDV+gate_and_norm (alias for NEFON_GDP_H3_FULL_VERIFY=3; default 0)"),
         detail::mk_bool("NEFON_ROUTER_TOPK_FAST", "0",
                         "Wave-73 Track 2: coalesced float4 + in-register rank-sort 512E router top-K kernel (default 0)"),
+        detail::mk_int("NEFON_ROUTER_MOE_PLAN_FUSE", "0", 0, 2,
+                       "Wave-81: opt-in fused router_topk + exl3_moe_group_experts (-28 launches/barriers per verify step; 0=off, 1=router+plan, 2=router+plan+WHT128 prerot; default 0)"),
         // ---- Wave-74 registered runtime flags ----
         detail::mk_int("NEFON_EXL3_MULTI_KG2", "0", 0, 2,
                        "Wave-74 Track B: GDP 4-out full-wave split-K + bias-free 4b decode + swizzled s_x ds_load_b128 (0=legacy k_grid=4, 1=k_grid=2/288 CTAs, 2=k_grid=1/144 CTAs)"),
@@ -1492,6 +1508,14 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-77B registered runtime flags ----
         detail::mk_bool("NEFON_AQL_MTP_DRAFT", "1",
                         "Wave-77B Track 1: run MTP draft graphs on 1-Queue Tier2Coalesced HSA AQL replay whenever NEFON_AQL_REPLAY > 0 (default 1)"),
+        detail::mk_bool("NEFON_AQL_ZEROSYNC_BRIDGE", "0",
+                        "Wave-81 Track 2: opt-in 4-KiB coherent NefonAqlBridgePage + hip_stream_dirty_ guard skipping steady-state H2D/Memset/D2H & cudaStreamSynchronize under NEFON_AQL_REPLAY>0 (default 0)"),
+        detail::mk_bool("NEFON_AQL_SHARED_QUEUE_POOL", "0",
+                        "Wave-81 Track 2: opt-in process-shared HsaReplayQueue pool per PCI BDF + dirty-flagged VRAM kernarg BAR flush skip under NEFON_AQL_REPLAY>0 (default 0)"),
+        detail::mk_bool("NEFON_AQL_ADAPTIVE_WAIT", "0",
+                        "Wave-81 Track 2: opt-in EMA-guided 2-phase HSA_WAIT_STATE_ACTIVE/BLOCKED completion wait under NEFON_AQL_REPLAY>0 (default 0)"),
+        detail::mk_bool("NEFON_AQL_BATCH_DECODE", "0",
+                        "Wave-81 Track 2: opt-in 1-Queue AQL-2 replay for forward_batch_decode (B=2..4) under NEFON_AQL_REPLAY>0 (default 0)"),
         detail::mk_bool("NEFON_MULT_KV_SHADOW", "0",
                         "Wave-77B Track 2 (Opus #19 5B): opt-in zero-mutation Multiplicity KV shadow-log telemetry for repeated >=16-tok spans (default 0)"),
         // ---- Wave-78 & Wave-79B registered runtime flags ----
@@ -1534,6 +1558,11 @@ inline const std::vector<Spec>& registry() {
                         "Wave-79/80: opt-in 4-way set-associative pure-GPU CLOCK VRAM KV cache inside d_vram_idx_slab_ (0.00 MiB new VRAM, O(1) epoch invalidation, AQL/hipGraph safe; default 0)"),
         detail::mk_int("NEFON_MFLASHKV_GPU_SETS", "8192", 1024, 16384,
                        "Wave-79/80: power-of-2 sets per DSA layer for mFlashKV-GPU (8192 = 62.752 MiB, 4096 = 31.377 MiB leaving 40.623 MiB for 2M+ GpuSid64)"),
+        // ---- Wave-81 registered runtime flags (opt-in, default 0) ----
+        detail::mk_bool("NEFON_EXL3_MOE_W2_2N_UNIFIED", "0",
+                        "Wave-81: opt-in unified-215 W2 2n L0-I$ shrink (<32 KB, 2-SGPR shift cascade) + isolated cnt==1 DEPTH=4 global-pipelined loop without ALL_LDS (default 0)"),
+        detail::mk_bool("NEFON_EXL3_SPLITK_OPT1", "0",
+                        "Wave-81 OPT-1: opt-in M=2..4 exl3_splitk/multi_splitk 4-tile b4 s_clause 0x3 + 4-deep b5/b8 u2_double_pp + 8-warp (m, k_half) parallel split-K epilogue (default 0; keeps BIASFREE_4B=false)"),
     };
     return reg;
 }
@@ -1733,6 +1762,19 @@ inline std::vector<std::string> normalize_environment(const std::vector<std::str
     return out;
 }
 
+// Legacy spelling aliases resolved onto one canonical registry entry.
+struct LegacyAlias {
+    const char* legacy;
+    const char* canonical;
+};
+
+inline const std::vector<LegacyAlias>& legacy_aliases() {
+    static const std::vector<LegacyAlias> a = {
+        {"NEFON_DSA_MQA_WMMA_FAST_K4_VLOOKAHEAD", "NEFON_DSA_MQA_FAST_K4_VLOOKAHEAD"},
+    };
+    return a;
+}
+
 // Conflicting / redundant switch pairs.
 inline const std::vector<Conflict>& conflicts() {
     static const std::vector<Conflict> c = {
@@ -1753,6 +1795,9 @@ inline const std::vector<Conflict>& conflicts() {
          "two different GDN M=1 conv fusions; pick one"},
         {"NEFON_KV_CACHE", "NEFON_STATETIER_INT8", "warning",
          "NEFON_STATETIER_INT8 quantizes the recurrent state on top of the KV mode"},
+        {"NEFON_V4_SKIP_ON_EFFORT_NONE", "NEFON_V4_NONE_ADAPTIVE", "warning",
+         "Direct effort=none (NEFON_V4_SKIP_ON_EFFORT_NONE=1) rejects unsupported "
+         "NEFON_V4_NONE_ADAPTIVE=1 override"},
     };
     return c;
 }
@@ -1760,7 +1805,48 @@ inline const std::vector<Conflict>& conflicts() {
 // Validate an environment snapshot. `entries` of the snapshot must be "NAME=VALUE".
 inline Report validate(const std::vector<std::string>& env) {
     Report rep;
-    const std::vector<std::string> norm_env = normalize_environment(env);
+    std::vector<std::string> norm_env = normalize_environment(env);
+    // Wave-81 Astra §9.1: resolve legacy spelling aliases onto their canonical entry,
+    // warn on legacy alias use, and reject conflicting dual definitions.
+    for (const auto& al : legacy_aliases()) {
+        const std::string leg_pfx = std::string(al.legacy) + "=";
+        const std::string can_pfx = std::string(al.canonical) + "=";
+        bool has_leg = false, has_can = false;
+        std::string leg_val, can_val;
+        for (const auto& kv : norm_env) {
+            if (detail::starts_with(kv, leg_pfx.c_str())) {
+                has_leg = true;
+                leg_val = detail::trim(kv.substr(leg_pfx.size()));
+            } else if (detail::starts_with(kv, can_pfx.c_str())) {
+                has_can = true;
+                can_val = detail::trim(kv.substr(can_pfx.size()));
+            }
+        }
+        if (!has_leg) continue;
+        std::vector<std::string> next;
+        next.reserve(norm_env.size() + 1);
+        for (const auto& kv : norm_env) {
+            if (detail::starts_with(kv, leg_pfx.c_str())) continue;
+            next.push_back(kv);
+        }
+        if (has_can) {
+            if (leg_val != can_val) {
+                rep.errors.push_back(
+                    std::string(al.legacy) + "=" + leg_val +
+                    " conflicts with canonical " + al.canonical + "=" + can_val);
+            } else {
+                rep.warnings.push_back(
+                    std::string(al.legacy) + " is a deprecated alias for " +
+                    al.canonical + " (canonical value retained)");
+            }
+        } else {
+            rep.warnings.push_back(
+                std::string(al.legacy) + " is a deprecated alias for " +
+                al.canonical + " (mapped to canonical spelling)");
+            next.push_back(can_pfx + leg_val);
+        }
+        norm_env.swap(next);
+    }
     const auto& reg = registry();
     rep.registered = static_cast<int>(reg.size());
     rep.entries.reserve(reg.size());
@@ -2114,6 +2200,55 @@ inline constexpr int kDsaDynamicKMinLo = 64;
 inline constexpr int kDsaDynamicKMinHi = 2048;
 inline constexpr int kDsaDynamicSinkTokens = 4;
 inline constexpr int kDsaDynamicRecentWindow = 128;
+
+// Wave-81 Astra §9.1: structured resolved-setting telemetry helper (no raw prompts/secrets).
+struct ResolvedSetting {
+    const char* name = "";
+    std::string requested;
+    const char* origin = "default";
+    std::string resolved;
+    bool eligible = true;
+    bool selected = true;
+    uint64_t calls = 0;
+    const char* fallback_reason = "none";
+};
+
+inline std::string format_resolved_setting(const ResolvedSetting& s) {
+    char buf[512];
+    std::snprintf(
+        buf, sizeof(buf),
+        "%s requested=%s origin=%s resolved=%s eligible=%d selected=%d calls=%llu fallback=%s",
+        s.name ? s.name : "",
+        s.requested.c_str(),
+        s.origin ? s.origin : "default",
+        s.resolved.c_str(),
+        s.eligible ? 1 : 0,
+        s.selected ? 1 : 0,
+        static_cast<unsigned long long>(s.calls),
+        s.fallback_reason ? s.fallback_reason : "none");
+    return std::string(buf);
+}
+
+inline std::string format_runtime_resolved_summary(
+    int dig_window,
+    int dig_sink,
+    int hot_vram_tokens,
+    bool hot_vram_active,
+    int mtp_window_tokens,
+    const char* non_batch_reason = "none")
+{
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "dig_window=%d dig_sink=%d hot_vram_tokens=%d hot_vram_active=%d mtp_window=%d non_batch_reason=%s",
+        dig_window,
+        dig_sink,
+        hot_vram_tokens,
+        hot_vram_active ? 1 : 0,
+        mtp_window_tokens,
+        (non_batch_reason && non_batch_reason[0]) ? non_batch_reason : "none");
+    return std::string(buf);
+}
 
 }  // namespace settings
 }  // namespace hf

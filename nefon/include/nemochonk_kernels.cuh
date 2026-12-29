@@ -730,7 +730,9 @@ void launch_gdp_decode_fused_h3(
     float* dl_rows = nullptr,
     float* dl_v4_m0 = nullptr,
     int dl_max_draft_rows = 0,
-    int dl_commit_m0_only = 0);
+    int dl_commit_m0_only = 0,
+    float* gate_sq_tmp = nullptr,
+    uint32_t* gate_done_tmp = nullptr);
 
 // Wave-58 / Opus #16/#17/#18 / W59D / W65B: strictly read-only R=3..8 Householder ghost readout (M = 1..8).
 // W65B P0 fix (true base_state_ghost):

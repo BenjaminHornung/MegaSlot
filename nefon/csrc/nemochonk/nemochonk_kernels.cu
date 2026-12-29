@@ -1,4 +1,5 @@
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_w81_gdp_router.cuh"
 #include "graph_any_order.hpp"
 #include "nefon_platform.hpp"
 #include "nemochonk_stream_index.hpp"
@@ -22229,7 +22230,9 @@ void launch_gdp_decode_fused_h3(
     float* dl_rows,
     float* dl_v4_m0,
     int dl_max_draft_rows,
-    int dl_commit_m0_only)
+    int dl_commit_m0_only,
+    float* gate_sq_tmp,
+    uint32_t* gate_done_tmp)
 {
     if (M <= 0 || H_QK <= 0 || H_V <= 0 || DK <= 0 || DV <= 0 || num_householder <= 0 || conv_k <= 0) {
         return;
@@ -22256,18 +22259,21 @@ void launch_gdp_decode_fused_h3(
         (batch_delta->qkv_raw == nullptr || ((reinterpret_cast<uintptr_t>(batch_delta->qkv_raw) & 15u) == 0u));
     if (conv_k == 4 && H_QK == H_V && DK == 128 && DV == 64 &&
         num_householder <= 8 && aligned16 && (multi_ok || (d_gdp_slot_ids == nullptr && M <= 8))) {
-        // W73-2: Opt-in single-launch H3Stage::Full (fuses PrepareQK + HalfDV + gate_and_norm,
-        // eliminating 64 launches + 64 barriers per verify step across 32 GDP layers).
-        //   0 = legacy split (default), 1 = M in [2, 4], >=2 = M in [1, 8].
+        // W73-2 / W81: Opt-in single-launch H3Stage::Full (1/2) or 48-CTA FusedHalfDV48 (3)
+        // and opt-in 48-CTA SplitHalfDV (NEFON_GDP_H3_SPLIT_W81=1).
         static const int h3_full_verify = []() {
             const char* s = hf::env::get("NEFON_GDP_H3_FULL_VERIFY");
             if (!s || !s[0]) return 0;
             return std::atoi(s);
         }();
-        const bool force_full =
-            (h3_full_verify == 1 && M >= 2 && M <= 4) ||
-            (h3_full_verify >= 2 && M >= 1 && M <= 8);
-        const bool split = !force_full && qkv_tmp_f32 && (reinterpret_cast<uintptr_t>(qkv_tmp_f32) & 15u) == 0;
+        static const bool h3_fused48_env = []() {
+            const char* s = hf::env::get("NEFON_GDP_H3_FUSED48");
+            return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+        }();
+        static const bool h3_split_w81_env = []() {
+            const char* s = hf::env::get("NEFON_GDP_H3_SPLIT_W81");
+            return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+        }();
         const bool pre_save_ok =
             (d_pre_conv_out != nullptr && d_pre_ssm_out != nullptr) &&
             ((reinterpret_cast<uintptr_t>(d_pre_conv_out) & 15u) == 0u) &&
@@ -22277,6 +22283,42 @@ void launch_gdp_decode_fused_h3(
         const bool dl_ok =
             (dl_rows == nullptr || ((reinterpret_cast<uintptr_t>(dl_rows) & 15u) == 0u)) &&
             (dl_v4_m0 == nullptr || ((reinterpret_cast<uintptr_t>(dl_v4_m0) & 15u) == 0u));
+
+        // Wave-81 Option A2: single-launch 48-CTA FusedHalfDV48 (replaces PrepareQK + HalfDV + gate_and_norm).
+        // Precondition (!conv_ring_save || eff_rings >= M) guarantees ring writes never wrap onto cur_slot
+        // while the sibling CTA is still reading initial conv_cur[Q/K].
+        const bool conv_ring_save = (conv_state_hist != nullptr && conv_hist_stride > 0 && d_ring_slot != nullptr);
+        const bool use_w81_fused48 =
+            (h3_full_verify == 3 || h3_fused48_env) &&
+            !multi_ok && !has_batch_delta &&
+            num_householder <= 3 && M >= 1 && M <= w81_gdp_router::kGdpGateMaxM &&
+            gate_sq_tmp != nullptr && gate_done_tmp != nullptr &&
+            (!conv_ring_save || eff_rings >= M);
+        if (use_w81_fused48) {
+            w81_gdp_router::launch_w81_gdp_h3_fused_halfdv48(
+                qkv_raw_f32, conv_w_f32, conv_state_f32,
+                decay_raw, beta_raw, a_log, dt_bias,
+                has_lower_bound, lower_bound, decay_shift,
+                ssm_state_f32, out_f32, M, H_V, num_householder,
+                conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+                d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+                nullptr,
+                pre_save_ok ? d_pre_conv_out : nullptr,
+                pre_save_ok ? d_pre_ssm_out : nullptr,
+                dl_ok ? dl_rows : nullptr,
+                dl_ok ? dl_v4_m0 : nullptr,
+                dl_ok ? dl_max_draft_rows : 0,
+                dl_ok ? dl_commit_m0_only : 0,
+                gate_sq_tmp, gate_done_tmp, stream);
+            return;
+        }
+
+        const bool force_full =
+            (h3_full_verify == 1 && M >= 2 && M <= 4) ||
+            (h3_full_verify == 2 && M >= 1 && M <= 8);
+        const bool split = !force_full && qkv_tmp_f32 && (reinterpret_cast<uintptr_t>(qkv_tmp_f32) & 15u) == 0;
+        const bool use_w81_split =
+            split && h3_split_w81_env && !multi_ok && !has_batch_delta && num_householder <= 3;
         auto launch = [&]<bool Multi, bool Delta>() {
             auto run = [&]<H3Stage Stage>(int blocks, int threads) {
                 gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage><<<blocks, threads, 0, stream>>>(
@@ -22297,7 +22339,25 @@ void launch_gdp_decode_fused_h3(
             };
             if (split) {
                 run.template operator()<H3Stage::PrepareQK>(H_V, 32 * (num_householder + 1));
-                run.template operator()<H3Stage::HalfDV>(2 * H_V, 256);
+                if (use_w81_split) {
+                    w81_gdp_router::launch_w81_gdp_h3_split_halfdv(
+                        qkv_raw_f32, qkv_tmp_f32, conv_w_f32, conv_state_f32,
+                        decay_raw, beta_raw, a_log, dt_bias,
+                        has_lower_bound, lower_bound, decay_shift,
+                        ssm_state_f32, out_f32, M, H_V, num_householder,
+                        conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+                        d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+                        nullptr,
+                        pre_save_ok ? d_pre_conv_out : nullptr,
+                        pre_save_ok ? d_pre_ssm_out : nullptr,
+                        dl_ok ? dl_rows : nullptr,
+                        dl_ok ? dl_v4_m0 : nullptr,
+                        dl_ok ? dl_max_draft_rows : 0,
+                        dl_ok ? dl_commit_m0_only : 0,
+                        stream);
+                } else {
+                    run.template operator()<H3Stage::HalfDV>(2 * H_V, 256);
+                }
             } else {
                 run.template operator()<H3Stage::Full>(H_V, 512);
             }

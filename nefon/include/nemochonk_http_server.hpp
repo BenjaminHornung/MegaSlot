@@ -4841,14 +4841,25 @@ struct PersistentVerifyController {
         }
     }
 
+    enum class ThinkPhase : uint8_t {
+        AwaitOpen = 0, // Before [THINK] (leading whitespace tolerated — NEVER kills controller)
+        Thinking  = 1, // Inside [THINK]..[/THINK]
+        Closed    = 2, // Absorbing post-[/THINK] state (disables verifier for rest of turn)
+    };
+
     bool continuous = false;
     bool has_active_tools = false;
     bool disabled_for_turn = false;
-    // W5-PersistV3 cue-off safety: set by run_generation when PERSIST v3 is active,
-    // NEFON_PERSISTENT_MAX_NUDGES=0 or persistent_tool_nudges==0. NO cue is ever injected
-    // (effective_max_checks()==0, should_intercept() always false, cue_ids stays empty) while
-    // the deadline, think anti-loop and telemetry keep working.
+    ThinkPhase think_phase = ThinkPhase::AwaitOpen;
+    // W5-PersistV3 / Astra-H2 cue-off safety: set ONLY when NEFON_PERSIST_MAX_NUDGES=0 or
+    // when PERSIST v3 has valid features and active exit ready. persistent_tool_nudges==0
+    // ONLY caps tool-active turns via effective_tool_nudge_cap(), NEVER text-only turns.
     bool cues_suppressed = false;
+    uint64_t cues_requested = 0;
+    uint64_t cues_started = 0;
+    uint64_t cues_completed = 0;
+    uint64_t cues_interrupted = 0;
+    bool cue_request_pending_ = false;
     int passes_remaining = 0;
     int passes_used = 0;
     int max_checks = 8;
@@ -4927,11 +4938,9 @@ struct PersistentVerifyController {
     }
 
     int effective_max_checks() const noexcept {
-        // W5-PersistV3: gate full cue suppression on cues_suppressed ONLY. max_tool_nudges==0
-        // alone must NOT zero non-tool turns (they still use max_continuous_nudges); it only
-        // caps tool turns via effective_tool_nudge_cap() below. cues_suppressed is set by
-        // run_generation when persist_v3 is on, NEFON_PERSISTENT_MAX_NUDGES==0, or the request
-        // explicitly passed persistent_tool_nudges==0.
+        // Astra-H2 Fix #3: gate full cue suppression on cues_suppressed ONLY. max_tool_nudges==0
+        // MUST NOT zero non-tool turns (they still use max_continuous_nudges); it only caps
+        // tool turns via effective_tool_nudge_cap() below.
         if (cues_suppressed) return 0;
         int cap = std::min(std::max(0, max_checks), std::max(0, max_continuous_nudges));
         if (has_active_tools) {
@@ -4948,14 +4957,46 @@ struct PersistentVerifyController {
         }
     }
 
-    // One-way latch: once the initial thinking phase exits (normal [/THINK],
-    // close-think, budget close, or early exit), permanently disarm the
-    // verifier so a stray [THINK] inside delta.content can never inject a
-    // verification cue into the answer/tool-call stream.
+    // Explicit 3-state machine: AwaitOpen -> Thinking -> Closed.
+    // ONLY the Thinking -> Closed edge (or explicit non-whitespace direct answer skipping [THINK])
+    // disables the controller — leading whitespace before [THINK] stays in AwaitOpen and MUST NEVER
+    // kill persistent mode or its mid-think timeout. Closed is absorbing.
     void observe_think_phase(bool in_think) noexcept {
-        if (!in_think && !disabled_for_turn) {
-            disable_for_turn("think_closed");
+        if (think_phase == ThinkPhase::AwaitOpen) {
+            if (in_think) {
+                think_phase = ThinkPhase::Thinking;
+            }
+            return;
         }
+        if (think_phase == ThinkPhase::Thinking) {
+            if (!in_think) {
+                think_phase = ThinkPhase::Closed;
+                if (!disabled_for_turn) {
+                    disable_for_turn("think_closed");
+                }
+            }
+            return;
+        }
+    }
+
+    void observe_think_phase(bool in_think, std::string_view piece) noexcept {
+        if (think_phase == ThinkPhase::AwaitOpen) {
+            if (in_think) {
+                think_phase = ThinkPhase::Thinking;
+                return;
+            }
+            for (char c : piece) {
+                if (!std::isspace(static_cast<unsigned char>(c))) {
+                    think_phase = ThinkPhase::Closed;
+                    if (!disabled_for_turn) {
+                        disable_for_turn("think_skipped");
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        observe_think_phase(in_think);
     }
 
     void reset_current_segment() noexcept {
@@ -5004,7 +5045,7 @@ struct PersistentVerifyController {
     }
 
     bool active() const noexcept {
-        if (disabled_for_turn || cue_ids.empty() || think_close_id < 0) return false;
+        if (disabled_for_turn || think_phase == ThinkPhase::Closed || cue_ids.empty() || think_close_id < 0) return false;
         if (has_active_tools && passes_used >= effective_tool_nudge_cap()) return false;
         return continuous ? (passes_used < effective_max_checks()) : (passes_remaining > 0);
     }
@@ -5119,7 +5160,10 @@ struct PersistentVerifyController {
         bool in_think,
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
     {
-        if (disabled_for_turn || !in_think) return false;
+        if (disabled_for_turn || think_phase == ThinkPhase::Closed || !in_think) return false;
+        if (think_phase == ThinkPhase::AwaitOpen) {
+            think_phase = ThinkPhase::Thinking;
+        }
         if (deadline_exceeded(now)) {
             if (stop_reason.empty()) stop_reason = "deadline_exceeded";
             return true;
@@ -5142,27 +5186,45 @@ struct PersistentVerifyController {
                tail.find("[TOOL_CALLS]") != std::string::npos;
     }
 
+    // Unified decision gate for BOTH fixed-pass (persistent_verify_passes > 0) and continuous mode.
+    // Order: Cancel -> Absolute Deadline -> Answer Reserve -> Loop/Tool Guard -> Goal Marker -> Optional Pass.
     bool should_intercept(
         bool in_think,
         int64_t candidate_tok,
         int remaining_output_budget,
-        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+        bool cancelled = false) noexcept
     {
-        if (disabled_for_turn) return false;
+        if (disabled_for_turn || think_phase == ThinkPhase::Closed) return false;
         if (!in_think || candidate_tok != think_close_id) return false;
+        if (think_phase == ThinkPhase::AwaitOpen) {
+            think_phase = ThinkPhase::Thinking;
+        }
         if (cue_ids.empty() || think_close_id < 0) return false;
-        if (cues_suppressed) return false; // W5-PersistV3: never inject a cue (no side effects)
+        if (cues_suppressed) return false; // never inject a cue (no side effects)
+
+        // 1. Cancel
+        if (cancelled) {
+            disable_for_turn("cancelled");
+            return false;
+        }
+        // 2. Absolute Deadline (applies to BOTH fixed-pass and continuous mode; 0 cues after T)
+        if (deadline_exceeded(now)) {
+            if (stop_reason.empty()) stop_reason = "deadline_exceeded";
+            return false;
+        }
+        // 3. Answer Reserve (Headroom)
+        const int need = static_cast<int>(cue_ids.size()) + std::max(64, min_headroom);
+        if (remaining_output_budget < need) {
+            if (stop_reason.empty()) stop_reason = "headroom";
+            return false;
+        }
+        // 4. Loop / Tool Guard
         if (has_raw_tool_markup_in_think_tail(think_tail)) {
             disable_for_turn("tool_xml_in_think");
             return false;
         }
-        // P2/B4 (Opus Packet #8 + Opus Window #1): verbatim cue-echo hard stop, evaluated
-        // BEFORE every goal-met check and unconditionally. The model is repeating the
-        // injected cue instead of verifying; injecting it again would feed the echo loop.
-        // A tail echoing >= kCueEchoWindow contiguous chars of the cue is an echo loop
-        // even when it ends with [VERIFIED]/[GOAL_MET]: both default cues contain the
-        // marker mid-text, so an echo cut at the marker must not read as compliant
-        // (goal_met is only reported by the checks below when there is NO cue echo).
+        // Verbatim cue-echo hard stop (evaluated before goal-met checks).
         if (think_tail_echoes_cue()) {
             disable_for_turn("cue_echo");
             return false;
@@ -5171,8 +5233,12 @@ struct PersistentVerifyController {
             if (stop_reason.empty()) stop_reason = "active_tools_round";
             return false;
         }
-
-        // Inter-nudge repetition / near-empty guard (O(1) memory, arbitrary period length).
+        if (loop_detector.is_looping()) {
+            if (stop_reason.empty()) stop_reason = "anti_loop";
+            disabled_for_turn = true;
+            return false;
+        }
+        // Inter-nudge repetition / near-empty guard (preserve goal_met priority for short [VERIFIED]).
         if (passes_used > 0 && segment_digest_count > 0) {
             if (continuous && has_persistent_goal_met_marker(think_tail)) {
                 stop_reason = "goal_met";
@@ -5191,68 +5257,70 @@ struct PersistentVerifyController {
                 return false;
             }
         }
-
-        const int need = static_cast<int>(cue_ids.size()) + std::max(64, min_headroom);
-
+        // 5. Goal Marker (continuous mode exits on pre-cue or post-cue [VERIFIED]/[GOAL_MET])
+        if (continuous && has_persistent_goal_met_marker(think_tail)) {
+            stop_reason = "goal_met";
+            return false;
+        }
+        // 6. Optional Pass
+        if (has_active_tools && passes_used >= effective_tool_nudge_cap()) {
+            if (stop_reason.empty()) stop_reason = "max_checks";
+            return false;
+        }
         if (!continuous) {
-            if (has_active_tools && passes_used >= effective_tool_nudge_cap()) {
-                if (stop_reason.empty()) stop_reason = "max_checks";
-                return false;
-            }
             if (passes_remaining <= 0) {
                 if (passes_used > 0 && stop_reason.empty()) stop_reason = "fixed_passes";
                 return false;
             }
-            if (remaining_output_budget < need) {
-                if (stop_reason.empty()) stop_reason = "headroom";
+        } else {
+            const int eff_max = effective_max_checks();
+            if (passes_used >= eff_max) {
+                if (stop_reason.empty()) {
+                    stop_reason = (has_active_tools && effective_tool_nudge_cap() <= 0)
+                        ? "active_tools_round"
+                        : "max_checks";
+                }
                 return false;
             }
-            stop_reason.clear();
-            return true;
-        }
-
-        if (deadline_exceeded(now)) {
-            if (stop_reason.empty()) stop_reason = "deadline_exceeded";
-            return false;
-        }
-        // Goal-met marker counts even before the first cue (passes_used == 0): with the
-        // persist contract in the prompt the model can finish small tasks at the FIRST
-        // think-close instead of burning verify nudges (faster than max on easy tasks).
-        if (has_persistent_goal_met_marker(think_tail)) {
-            stop_reason = "goal_met";
-            return false;
-        }
-        const int eff_max = effective_max_checks();
-        if (passes_used >= eff_max) {
-            if (stop_reason.empty()) {
-                stop_reason = (has_active_tools && effective_tool_nudge_cap() <= 0)
-                    ? "active_tools_round"
-                    : "max_checks";
-            }
-            return false;
-        }
-        if (loop_detector.is_looping()) {
-            if (stop_reason.empty()) stop_reason = "anti_loop";
-            disabled_for_turn = true;
-            return false;
-        }
-        if (remaining_output_budget < need) {
-            if (stop_reason.empty()) stop_reason = "headroom";
-            return false;
         }
         stop_reason.clear();
+        if (!cue_request_pending_) {
+            ++cues_requested;
+            cue_request_pending_ = true;
+        }
         return true;
     }
 
-    template <typename EngineT, typename EvalFn, typename EmitFn>
+    template <typename EngineT, typename EvalFn, typename EmitFn, typename CancelFn>
     bool inject_cue(
         EngineT& engine,
         int64_t& next_tok,
         int ctx_cap,
         EvalFn&& eval_next,
-        EmitFn&& emit_one)
+        EmitFn&& emit_one,
+        CancelFn&& cancel_fn)
     {
-        if (!active()) return true;
+        if (!active()) {
+            cue_request_pending_ = false;
+            return true;
+        }
+        if (!cue_request_pending_) {
+            ++cues_requested;
+        }
+        cue_request_pending_ = false;
+
+        if (cancel_fn()) {
+            ++cues_interrupted;
+            disable_for_turn("cancelled");
+            return false;
+        }
+        if (deadline_exceeded()) {
+            ++cues_interrupted;
+            if (stop_reason.empty()) stop_reason = "deadline_exceeded";
+            return false;
+        }
+
+        ++cues_started;
         if (!continuous) --passes_remaining;
         ++passes_used;
         record_current_segment_digest();
@@ -5266,14 +5334,41 @@ struct PersistentVerifyController {
         in_cue_injection = true;
 
         for (size_t i = 0; i < cue_ids.size(); ++i) {
+            if (cancel_fn()) {
+                ++cues_interrupted;
+                disable_for_turn("cancelled");
+                return false;
+            }
+            if (engine.current_seq_len() >= ctx_cap) {
+                ++cues_interrupted;
+                return false;
+            }
             const int64_t ctok = cue_ids[i];
-            if (!emit_one(ctok)) return false;
+            if (!emit_one(ctok)) {
+                ++cues_interrupted;
+                return false;
+            }
             const int cur_pos = engine.current_seq_len();
-            if (cur_pos >= ctx_cap) return false;
             const bool is_last = (i + 1 == cue_ids.size());
             next_tok = eval_next(ctok, cur_pos, is_last);
         }
+        ++cues_completed;
         return true;
+    }
+
+    template <typename EngineT, typename EvalFn, typename EmitFn>
+    bool inject_cue(
+        EngineT& engine,
+        int64_t& next_tok,
+        int ctx_cap,
+        EvalFn&& eval_next,
+        EmitFn&& emit_one)
+    {
+        return inject_cue(
+            engine, next_tok, ctx_cap,
+            std::forward<EvalFn>(eval_next),
+            std::forward<EmitFn>(emit_one),
+            []() noexcept { return false; });
     }
 
     template <typename EngineT, typename EvalFn, typename EmitFn>
@@ -5390,7 +5485,7 @@ inline bool parse_persistent_tool_nudges_from_json(
     if (it->is_number_float()) {
         const double d = it->get<double>();
         if (!std::isfinite(d) || std::trunc(d) != d) {
-            out_err = "persistent_tool_nudges must be an integer (or null) in [0, 8]";
+            out_err = "persistent_tool_nudges must be an integer (or null) in [0, 32]";
             return false;
         }
         if (d <= 0.0) {
@@ -5402,7 +5497,7 @@ inline bool parse_persistent_tool_nudges_from_json(
         }
         return true;
     }
-    out_err = "persistent_tool_nudges must be an integer (or null) in [0, 8]";
+    out_err = "persistent_tool_nudges must be an integer (or null) in [0, 32]";
     return false;
 }
 
@@ -5432,10 +5527,12 @@ struct PersistV3ThinkExitTracker {
     int entropy_head = 0;
     int entropy_count = 0;
     float think_entropy_32 = 0.0f;
+    bool has_entropy = false;
 
     // Rolling draft accept rate in [0,1] (exponential moving average, alpha = 1/32).
     float draft_accept_rate = 0.0f;
     int draft_observations = 0;
+    bool has_draft_accept = false;
 
     int think_tokens = 0;
     bool in_think = false;
@@ -5460,8 +5557,10 @@ struct PersistV3ThinkExitTracker {
         entropy_head = 0;
         entropy_count = 0;
         think_entropy_32 = 0.0f;
+        has_entropy = false;
         draft_accept_rate = 0.0f;
         draft_observations = 0;
+        has_draft_accept = false;
         think_tokens = 0;
         in_think = false;
         prev_was_newline = false;
@@ -5472,9 +5571,27 @@ struct PersistV3ThinkExitTracker {
         triggered_once = false;
     }
 
-    // Feed one sampled token's entropy (natural log of the softmax entropy over the
-    // sampled distribution). Pass 0.0f on the GPU greedy fast-path (no D2H copy).
+    bool has_required_features() const noexcept {
+        return has_entropy && has_p_think_close;
+    }
+
+    bool is_shadow_only() const noexcept {
+        return !persist_v3_enabled || exit_lambda <= 0.0f || !has_required_features();
+    }
+
+    // True only when V3 is actively armed AND all required features have valid observations.
+    // Verify cues MUST NOT be suppressed while V3 is disabled or missing features.
+    bool active_exit_ready() const noexcept {
+        return persist_v3_enabled &&
+               exit_lambda > 0.0f &&
+               has_required_features() &&
+               persist_round == 0 &&
+               !difficulty_locked;
+    }
+
+    // Feed one sampled token's finite Shannon entropy (nats). Never treat uninitialized 0.0 as valid.
     void observe_entropy(float entropy_nats) noexcept {
+        if (!std::isfinite(entropy_nats) || entropy_nats < 0.0f) return;
         entropy_ring[static_cast<size_t>(entropy_head)] = entropy_nats;
         entropy_head = (entropy_head + 1) % kEntropyWindow;
         if (entropy_count < kEntropyWindow) ++entropy_count;
@@ -5485,11 +5602,13 @@ struct PersistV3ThinkExitTracker {
             // Normalize: log(kEntropyWindow) is the max entropy for a 32-way uniform.
             const float norm = mean / 3.4657359027997265f; // ln(32)
             think_entropy_32 = norm < 0.0f ? 0.0f : (norm > 1.0f ? 1.0f : norm);
+            has_entropy = true;
         }
     }
 
     void observe_draft_accept(bool accepted) noexcept {
         ++draft_observations;
+        has_draft_accept = true;
         const float alpha = 1.0f / 32.0f;
         const float target = accepted ? 1.0f : 0.0f;
         draft_accept_rate += alpha * (target - draft_accept_rate);
@@ -5498,6 +5617,7 @@ struct PersistV3ThinkExitTracker {
     }
 
     void set_p_think_close(float p) noexcept {
+        if (!std::isfinite(p) || p < 0.0f || p > 1.0f) return;
         p_think_close = p;
         has_p_think_close = true;
     }
@@ -5506,7 +5626,8 @@ struct PersistV3ThinkExitTracker {
         loop_veto_active = veto;
     }
 
-    // Feed one decoded text piece while inside [THINK]; detects \n\n paragraph boundaries.
+    // Feed one decoded text piece while inside [THINK]; detects \n\n paragraph boundaries
+    // and clears the boundary latch as soon as new non-blank text arrives.
     void observe_think_piece(std::string_view piece) noexcept {
         if (!in_think) return;
         for (char c : piece) {
@@ -5518,6 +5639,9 @@ struct PersistV3ThinkExitTracker {
                 prev_was_newline = true;
             } else {
                 prev_was_newline = false;
+                if (!std::isspace(static_cast<unsigned char>(c))) {
+                    at_paragraph_boundary = false;
+                }
             }
         }
     }
@@ -5530,21 +5654,28 @@ struct PersistV3ThinkExitTracker {
     }
 
     void update_exit_score() noexcept {
-        // Bounded blend: p_think_close (when available) + normalized entropy + (1 - accept).
-        float score = think_entropy_32 * 0.5f + (1.0f - draft_accept_rate) * 0.5f;
-        if (has_p_think_close) {
-            score = p_think_close * 0.5f + score * 0.5f;
+        if (!has_required_features()) {
+            think_exit_score = 0.0f;
+            return;
         }
+        float sum = think_entropy_32 * 0.25f + p_think_close * 0.5f;
+        float weight = 0.75f;
+        if (has_draft_accept) {
+            sum += (1.0f - draft_accept_rate) * 0.25f;
+            weight += 0.25f;
+        }
+        const float score = sum / weight;
         think_exit_score = score < 0.0f ? 0.0f : (score > 1.0f ? 1.0f : score);
     }
 
     bool should_force_think_close() const noexcept {
         if (!persist_v3_enabled) return false;
         if (exit_lambda <= 0.0f) return false; // shadow mode: NEVER triggers
+        if (!has_required_features()) return false; // missing entropy or p_think_close -> shadow-only
         if (persist_round != 0) return false;
         if (difficulty_locked) return false;
         if (loop_veto_active) return false; // Paket #6 hard loop-guard veto
-        if (has_p_think_close && p_think_close < kMinPCloseFloor) return false; // Paket #6 p_close floor
+        if (p_think_close < kMinPCloseFloor) return false; // Paket #6 p_close floor (has_p_think_close is true)
         if (think_tokens < kMinThinkTokens) return false;
         if (!at_paragraph_boundary) return false;
         if (think_exit_score < exit_lambda) return false;
@@ -5993,6 +6124,11 @@ struct NemoChonkGenParams {
     int think_budget = -1;
     int client_think_budget = 0;
     std::string reasoning_effort;
+    // Wave-81 Astra §5.1: immutable layout-effective effort from resolve_effort_for_request
+    // (empty falls back to reasoning_effort for existing callers/tests).
+    std::string effective_reasoning_effort;
+    // Wave-81 Astra §8.3: optional X-MegaSlot-Session client-bound fairness ID (never cache proof).
+    std::string session_id;
     bool start_in_think = false;
     bool allow_parallel_tools = true;
     std::vector<std::string> stop_sequences;
@@ -6018,7 +6154,7 @@ struct NemoChonkGenParams {
     bool persistent_mode = false;
     int persistent_verify_passes = -1; // -1 = autonomous continuous mode when persistent_mode=true; >=0 = fixed passes
     int persistent_max_checks = 8;     // max checks in autonomous continuous mode (1..32)
-    int persistent_tool_nudges = PersistentVerifyController::kDefaultMaxToolNudges; // max nudges when tools schema is active (0..8)
+    int persistent_tool_nudges = PersistentVerifyController::kDefaultMaxToolNudges; // max nudges when tools schema is active (0..32)
     int persistent_min_headroom = 256;
     double persistent_timeout_s = 0.0;        // 0 = no wall-clock deadline (max 86400s)
     double persistent_clock_interval_s = 0.0; // 0 = off or auto (>=60s timeout)
@@ -6122,7 +6258,12 @@ struct NemoChonkGenResult {
     // PR 2 + PR 3: generic loop / tool-flood guard telemetry (all effort tiers).
     std::string loop_stop_reason;
     bool tool_flood_stopped = false;
+    bool recovered_loop = false;
     bool prompt_echo_warn = false;
+    uint64_t persistent_cues_requested = 0;
+    uint64_t persistent_cues_started = 0;
+    uint64_t persistent_cues_completed = 0;
+    uint64_t persistent_cues_interrupted = 0;
     // W5-PersistV3 think-exit telemetry.
     float think_exit_score = 0.0f;
     bool think_exit_triggered = false;
@@ -6170,11 +6311,190 @@ struct NemoChonkGenResult {
     int batch_size = 1;                       // 1 = plain B=1 generation
     uint64_t batch_steps = 0;                 // forward_batch_decode steps this row took part in
     size_t batch_shared_prefix_len = 0;       // shared prompt length P of the coalesced prefill
+    // Wave-81 Astra §5.1/§8.3: per-turn prefix and non-batching telemetry.
+    size_t prefix_common_tokens = 0;
+    size_t prefix_probed_tokens = 0;
+    size_t prefix_matched_tokens = 0;
+    size_t prefix_restored_tokens = 0;
+    size_t prefix_replayed_tokens = 0;
+    int prefix_first_diff = -1;
+    std::string prefix_miss_reason = "none";
+    double checkpoint_ms = 0.0;
+    std::string non_batch_reason;
 };
 
-// PR 3: CLM sidecar learning must skip loop/tool-flood stops, NEVER normal finish_reason=="length".
+// Wave-81 Astra §5.1: one immutable effort plan shared by prompt layout, start_in_think,
+// [THINK] open-ban, and V4 guard tier.
+struct RequestEffortPlan {
+    std::string requested_effort;
+    std::string effective_effort;
+    bool start_in_think = false;
+};
+
+inline RequestEffortPlan resolve_request_effort_plan(
+    const std::string& requested_effort,
+    const std::string& resolved_effective_effort)
+{
+    RequestEffortPlan p;
+    p.requested_effort = requested_effort;
+    p.effective_effort = resolved_effective_effort.empty() ? requested_effort : resolved_effective_effort;
+    // Direct "none" always hard-bans [THINK], so keep start_in_think and V4 guard tier aligned.
+    if (p.requested_effort == "none") {
+        p.effective_effort = "none";
+    }
+    p.start_in_think = (p.effective_effort != "none");
+    return p;
+}
+
+// Wave-81 Astra §5.1: derive canonical V4 tier & skip flag directly from NemoChonkGenParams
+// (shared by live exact-logit reuse key and V4 guard; Max and Persistent normalize identically).
+inline hf::nemochonk::v4_nested::V4EffortTier resolve_canonical_v4_key_from_params(
+    const NemoChonkGenParams& params,
+    bool v4_none_adaptive,
+    bool v4_skip_on_effort_none,
+    bool& out_skip_req) noexcept
+{
+    using hf::nemochonk::v4_nested::V4EffortTier;
+    const std::string& eff = params.effective_reasoning_effort.empty()
+        ? params.reasoning_effort
+        : params.effective_reasoning_effort;
+    V4EffortTier tier = V4EffortTier::Medium;
+    if (params.reasoning_effort == "none" || eff == "none") {
+        tier = V4EffortTier::None;
+    } else if (params.persistent_mode) {
+        tier = V4EffortTier::Persistent;
+    } else if (!hf::nemochonk::v4_nested::parse_v4_effort_tier(eff, tier)) {
+        tier = V4EffortTier::Medium;
+    }
+    const bool eff_none_adapt = v4_none_adaptive && !v4_skip_on_effort_none;
+    out_skip_req = (v4_skip_on_effort_none &&
+                    (params.reasoning_effort == "none" || eff == "none" ||
+                     (tier == V4EffortTier::None && !eff_none_adapt)));
+    return hf::nemochonk::v4_nested::canonical_v4_prefix_tier(tier);
+}
+
+inline bool live_exact_v4_key_matches(
+    hf::nemochonk::v4_nested::V4EffortTier cached_tier,
+    bool cached_skip,
+    hf::nemochonk::v4_nested::V4EffortTier req_tier,
+    bool req_skip) noexcept
+{
+    return hf::nemochonk::v4_nested::canonical_v4_prefix_tier(cached_tier) ==
+               hf::nemochonk::v4_nested::canonical_v4_prefix_tier(req_tier) &&
+           cached_skip == req_skip;
+}
+
+// PR 3 + Astra-H2 Fix #6: CLM sidecar learning must skip loop, recovered-loop, and tool-flood
+// stops — NEVER normal finish_reason=="length".
 inline bool should_skip_clm_learning_for_result(const NemoChonkGenResult& res) noexcept {
-    return !res.loop_stop_reason.empty() || res.tool_flood_stopped;
+    return !res.loop_stop_reason.empty() || res.tool_flood_stopped || res.recovered_loop;
+}
+
+struct ClmCleanSegment {
+    std::vector<int32_t> tokens;
+    size_t first_target_idx = 0;
+};
+
+// Split gen_ids around synthetic injected ranges ([begin, end)) so 0 synthetic cue, clock-reminder,
+// or force-close tokens ever enter CLM learning and no false n-gram bridges across an omitted span.
+inline std::vector<ClmCleanSegment> extract_clean_clm_segments(
+    const std::vector<int64_t>& prompt_ids,
+    const std::vector<int64_t>& gen_ids,
+    const std::vector<std::pair<size_t, size_t>>& synthetic_ranges,
+    size_t prompt_ctx_cap = 12u,
+    size_t min_seg_tokens = 6u)
+{
+    std::vector<ClmCleanSegment> out;
+    if (gen_ids.empty()) return out;
+
+    std::vector<std::pair<size_t, size_t>> merged;
+    merged.reserve(synthetic_ranges.size());
+    for (const auto& [b_raw, e_raw] : synthetic_ranges) {
+        const size_t b = std::min(b_raw, gen_ids.size());
+        const size_t e = std::min(e_raw, gen_ids.size());
+        if (b < e) merged.emplace_back(b, e);
+    }
+    std::sort(merged.begin(), merged.end());
+    std::vector<std::pair<size_t, size_t>> norm;
+    for (const auto& r : merged) {
+        if (!norm.empty() && r.first <= norm.back().second) {
+            norm.back().second = std::max(norm.back().second, r.second);
+        } else {
+            norm.push_back(r);
+        }
+    }
+
+    auto push_seg = [&](size_t b, size_t e, bool include_prompt_ctx) {
+        if (e <= b || (e - b) < min_seg_tokens) return;
+        ClmCleanSegment seg;
+        const size_t p_ctx = include_prompt_ctx ? std::min(prompt_ctx_cap, prompt_ids.size()) : 0u;
+        const size_t p_off = prompt_ids.size() - p_ctx;
+        seg.tokens.reserve(p_ctx + (e - b));
+        for (size_t i = 0; i < p_ctx; ++i) {
+            seg.tokens.push_back(static_cast<int32_t>(prompt_ids[p_off + i]));
+        }
+        for (size_t i = b; i < e; ++i) {
+            seg.tokens.push_back(static_cast<int32_t>(gen_ids[i]));
+        }
+        seg.first_target_idx = p_ctx;
+        out.push_back(std::move(seg));
+    };
+
+    size_t cursor = 0;
+    for (const auto& [b, e] : norm) {
+        if (cursor < b) {
+            push_seg(cursor, b, cursor == 0);
+        }
+        cursor = e;
+    }
+    if (cursor < gen_ids.size()) {
+        push_seg(cursor, gen_ids.size(), cursor == 0);
+    }
+    return out;
+}
+
+enum class InnerBurstStopReason : uint8_t {
+    None = 0,
+    ThinkLoopClose,
+    PersistentMidClose,
+    ThinkBudgetDue,
+    ForceToolDue,
+    GrammarTurnedOn,
+    NowaitTurnedOff,
+};
+
+// Shared per-token inner stop check for Verify and Schnellspur (K=64) commit loops so a burst
+// cannot overshoot deadline, think-loop, budget, tool-force, grammar or nowait boundaries.
+inline InnerBurstStopReason check_inner_burst_post_emit_stop(
+    bool think_loop_force_close,
+    bool in_think,
+    bool persistent_enabled,
+    PersistentVerifyController& persistent_ctrl,
+    bool think_budget_due,
+    bool force_tool_due,
+    bool grammar_just_turned_on,
+    bool nowait_just_turned_off,
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
+{
+    if (think_loop_force_close && in_think) {
+        return InnerBurstStopReason::ThinkLoopClose;
+    }
+    if (persistent_enabled && persistent_ctrl.should_force_close_mid_think(in_think, now)) {
+        return InnerBurstStopReason::PersistentMidClose;
+    }
+    if (think_budget_due) {
+        return InnerBurstStopReason::ThinkBudgetDue;
+    }
+    if (force_tool_due) {
+        return InnerBurstStopReason::ForceToolDue;
+    }
+    if (grammar_just_turned_on) {
+        return InnerBurstStopReason::GrammarTurnedOn;
+    }
+    if (nowait_just_turned_off) {
+        return InnerBurstStopReason::NowaitTurnedOff;
+    }
+    return InnerBurstStopReason::None;
 }
 
 struct NemoChonkWarmResult {
@@ -7119,7 +7439,8 @@ inline EffortSwitchOutcome resolve_effort_switch_policy(
 inline std::string make_scheduler_session_key(
     const std::string& client_name,
     bool is_anthropic,
-    const std::vector<int64_t>& prompt_ids)
+    const std::vector<int64_t>& prompt_ids,
+    const std::string& explicit_session_id = {})
 {
     const std::string base = client_name.empty()
         ? (is_anthropic ? "anthropic-api" : "openai-api")
@@ -7132,6 +7453,33 @@ inline std::string make_scheduler_session_key(
             h ^= (v & 0xFFu);
             h *= 1099511628211ULL;
             v >>= 8;
+        }
+    }
+    // Wave-81 Astra §8.3: fold client-bound X-MegaSlot-Session header for fairness ONLY
+    // (never used as cache proof). Trimmed, bounded to 128 bytes; omitted header stays identical.
+    size_t s_lo = 0;
+    size_t s_hi = explicit_session_id.size();
+    while (s_lo < s_hi && static_cast<unsigned char>(explicit_session_id[s_lo]) <= ' ') ++s_lo;
+    while (s_hi > s_lo && static_cast<unsigned char>(explicit_session_id[s_hi - 1]) <= ' ') --s_hi;
+    if (s_hi > s_lo) {
+        const size_t s_len = std::min<size_t>(s_hi - s_lo, 128u);
+        // Domain separator prevents collision with raw token-prefix hashes.
+        static constexpr uint8_t kSep[4] = {0xFFu, 0x53u, 0x45u, 0x53u};
+        for (uint8_t sb : kSep) {
+            h ^= sb;
+            h *= 1099511628211ULL;
+        }
+        uint64_t len64 = static_cast<uint64_t>(s_len);
+        for (int b = 0; b < 8; ++b) {
+            h ^= (len64 & 0xFFu);
+            h *= 1099511628211ULL;
+            len64 >>= 8;
+        }
+        for (size_t i = 0; i < s_len; ++i) {
+            unsigned char ch = static_cast<unsigned char>(explicit_session_id[s_lo + i]);
+            if (ch < 0x20u || ch == 0x7Fu) ch = '_';
+            h ^= ch;
+            h *= 1099511628211ULL;
         }
     }
     static constexpr char kHex[] = "0123456789abcdef";
@@ -7517,6 +7865,37 @@ inline uint64_t batch_cohort_key(const std::vector<int64_t>& prompt_tokens,
     return h;
 }
 
+// Wave-81 Astra §8.3: single primary non-batching reason per request (empty == eligible).
+inline const char* batch_coalesce_reject_reason(const NemoChonkGenParams& params,
+                                                size_t prompt_tokens,
+                                                bool has_tools,
+                                                bool forced_generation,
+                                                bool is_stream,
+                                                bool has_on_token,
+                                                bool clm_residual_active,
+                                                bool batch_logprobs_supported = false) noexcept {
+    if (prompt_tokens == 0) return "empty_prompt";
+    if (is_stream || has_on_token) return "stream";
+    if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return "media";
+    if (has_tools || forced_generation) return "tools";
+    if (params.response_format.active()) return "response_format";
+    if (params.persistent_mode || params.persistent_verify_passes > 0) return "persistent";
+    if (params.return_logprobs && !batch_logprobs_supported) return "logprobs";
+    if ((params.deepconf || params.deepconf_prune) && !batch_logprobs_supported) return "deepconf";
+    if (!params.logit_bias.empty() || !params.forced_after_think.empty()) return "logit_bias_or_forced";
+    if (!params.prefill_forced_prefix.empty() || !params.cache_breakpoints.empty()) return "forced_prefix_or_breakpoints";
+    if (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f ||
+        params.repetition_penalty != 1.0f) {
+        return "penalties";
+    }
+    if (params.nowait_bias > 0.0f || params.think_close_ramp > 0.0f ||
+        params.mtp_think_exit_prob > 0.0f || params.entropy_think_exit > 0.0f) {
+        return "think_exit_or_nowait";
+    }
+    if (clm_residual_active) return "clm_residual";
+    return "";
+}
+
 inline bool batch_coalesce_request_eligible(const NemoChonkGenParams& params,
                                             size_t prompt_tokens,
                                             bool has_tools,
@@ -7525,25 +7904,9 @@ inline bool batch_coalesce_request_eligible(const NemoChonkGenParams& params,
                                             bool has_on_token,
                                             bool clm_residual_active,
                                             bool batch_logprobs_supported = false) {
-    if (prompt_tokens == 0 || is_stream || has_on_token) return false;
-    if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return false;
-    if (has_tools || forced_generation) return false;
-    if (params.response_format.active() || params.persistent_mode ||
-        params.persistent_verify_passes > 0) return false;
-    if (params.return_logprobs && !batch_logprobs_supported) return false;
-    if ((params.deepconf || params.deepconf_prune) && !batch_logprobs_supported) return false;
-    if (!params.logit_bias.empty() || !params.forced_after_think.empty()) return false;
-    if (!params.prefill_forced_prefix.empty() || !params.cache_breakpoints.empty()) return false;
-    if (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f ||
-        params.repetition_penalty != 1.0f) {
-        return false;
-    }
-    if (params.nowait_bias > 0.0f || params.think_close_ramp > 0.0f ||
-        params.mtp_think_exit_prob > 0.0f || params.entropy_think_exit > 0.0f) {
-        return false;
-    }
-    if (clm_residual_active) return false;
-    return true;
+    return batch_coalesce_reject_reason(
+               params, prompt_tokens, has_tools, forced_generation,
+               is_stream, has_on_token, clm_residual_active, batch_logprobs_supported)[0] == '\0';
 }
 
 // ============================================================================
@@ -8326,7 +8689,8 @@ private:
         const RuntimeConfig* rc = nullptr,
         std::optional<EffortSwitchMode> mode_override = std::nullopt,
         const std::string* vision_sentinel_prefix = nullptr,
-        const std::vector<opticpak::OpticPakEncodedImage>* vision_enc_imgs = nullptr);
+        const std::vector<opticpak::OpticPakEncodedImage>* vision_enc_imgs = nullptr,
+        bool persistent_mode = false);
     std::shared_ptr<const GrammarVocabIndex> ensure_grammar_vocab();
     const std::vector<int32_t>& ensure_nowait_tokens();
     void log_mult_kv_shadow(uint64_t rid, const int64_t* ids, size_t n, size_t prefix_hit);
@@ -8436,6 +8800,8 @@ private:
 
     void start_clm_save_worker();
     void stop_clm_save_worker();
+    void start_opticpak_warmup();
+    void stop_opticpak_warmup();
     void trigger_clm_async_save();
     bool enqueue_clm_ingest_jobs(std::vector<ClmIngestJob> jobs, bool* shutting_down = nullptr);
     void process_clm_ingest_job(ClmIngestJob& job);
@@ -8464,6 +8830,9 @@ private:
     // Wave-56 Phase-A: media identity of the recorded logits; token-only reuse never crosses a media change.
     Hash128 live_exact_media_identity_{};
     bool live_exact_has_media_ = false;
+    // Wave-81 Astra §5.1: canonical V4 effort tier + skip state so live exact-logit hits never cross tiers.
+    hf::nemochonk::v4_nested::V4EffortTier live_exact_v4_tier_ = hf::nemochonk::v4_nested::V4EffortTier::Medium;
+    bool live_exact_v4_skip_ = false;
     mutable std::mutex pinned_lora_mtx_;
     std::string pinned_lora_;
     std::atomic<float> slot0_saved_alpha_{1.0f};
@@ -8551,6 +8920,7 @@ private:
     std::shared_ptr<HeteroBatchRunner> hetero_runner_;
     mutable std::mutex hetero_runner_mtx_;
     std::atomic<void*> svr_ptr_{nullptr};
+    opticpak::OpticPakBootWarmupRunner opticpak_warmup_;
 };
 
 } // namespace nemochonk

@@ -263,9 +263,26 @@ struct CostBasedDraftPlanner {
     // regimes never cross-pollutes them (a 335K chat must not inherit a short chat's 11 ms T_m1).
     // Boundaries follow NEFON_8M_HOT_VRAM_TIER_TOKENS (163,840) and the dense-window size (2048).
     static constexpr int     NUM_CTX_REGIMES         = 3;
+    static constexpr int     NUM_V4_TIERS            = 3; // 0: none/low, 1: medium, 2: high/max/persistent
+    static constexpr int     NUM_LORA_STATES         = 2; // 0: base, 1: lora active
+    static constexpr int     NUM_COST_CLASSES        = NUM_CTX_REGIMES * NUM_V4_TIERS * NUM_LORA_STATES; // 18
     static constexpr int64_t kRegimeDenseMaxTokens    = 2048;    // regime 0: <= 2048 (dense)
     static constexpr int64_t kRegimeHotTierMaxTokens  = 163840;  // regime 1: 2049..163840 (hot VRAM tier)
     // regime 2: > 163840 (spilled long context: native-8M pinned pools, M=1 cliff)
+
+    static constexpr int cost_class_index(int ctx_regime, int v4_tier, bool lora_active) noexcept {
+        const int r = (ctx_regime < 0) ? 0 : ((ctx_regime >= NUM_CTX_REGIMES) ? (NUM_CTX_REGIMES - 1) : ctx_regime);
+        const int t = (v4_tier < 0) ? 0 : ((v4_tier >= NUM_V4_TIERS) ? (NUM_V4_TIERS - 1) : v4_tier);
+        const int l = lora_active ? 1 : 0;
+        return (r * NUM_V4_TIERS + t) * NUM_LORA_STATES + l;
+    }
+
+    // Maps V4EffortTier (0=None, 1=Low, 2=Medium, 3=High, 4=Max, 5=Persistent) to 3 tier buckets.
+    static constexpr int v4_tier_bucket(int v4_effort_tier_enum) noexcept {
+        if (v4_effort_tier_enum <= 1) return 0;
+        if (v4_effort_tier_enum == 2) return 1;
+        return 2;
+    }
 
     struct RegimeCosts {
         float    t_m1_ms                           = kWave63VerifyMs[0];
@@ -347,9 +364,14 @@ struct CostBasedDraftPlanner {
     bool     capture_guard_enabled          = true;
     uint32_t cold_capture_seen_mask         = 0u;
 
-    // Per-regime snapshots of the cost tables above (the live members are always the active regime's).
+    // Per-(regime, v4_tier, lora_active) snapshots (18 classes). `regime_saved_` mirrors
+    // the default (v4_tier=0, lora_active=false) slice for existing callers/tests.
+    RegimeCosts cost_class_saved_[NUM_COST_CLASSES];
     RegimeCosts regime_saved_[NUM_CTX_REGIMES];
     int         ctx_regime_ = 0;
+    int         v4_tier_ = 0;
+    bool        lora_active_ = false;
+    int         cost_class_ = 0;
     int64_t     hot_tier_max_tokens_ = kRegimeHotTierMaxTokens;
     // Tree timing is isolated from linear-chain verification.
     float tree_row_ms = 1.02f;
@@ -498,9 +520,13 @@ struct CostBasedDraftPlanner {
         for (int i = 0; i < NUM_SOURCES; ++i) {
             init_source_priors(static_cast<DraftSource>(i));
         }
+        for (int c = 0; c < NUM_COST_CLASSES; ++c) cost_class_saved_[c].reset_defaults();
         for (int r = 0; r < NUM_CTX_REGIMES; ++r) regime_saved_[r].reset_defaults();
         ctx_regime_ = 0;
-        load_regime_costs_(regime_saved_[0]);
+        v4_tier_ = 0;
+        lora_active_ = false;
+        cost_class_ = 0;
+        load_regime_costs_(cost_class_saved_[0]);
         std::fill_n(tree_accept_bias, MAX_K, 0.0f);
         tree_accept_calibrated = false;
         elapsed_decode_ms = 0.0f;
@@ -554,16 +580,41 @@ struct CostBasedDraftPlanner {
     }
 
     int context_regime() const noexcept { return ctx_regime_; }
+    int v4_tier() const noexcept { return v4_tier_; }
+    bool lora_active() const noexcept { return lora_active_; }
+    int cost_class() const noexcept { return cost_class_; }
+
+    // Switch active (ctx_regime, v4_tier, lora_active) cost class using the END position
+    // of the operation (e.g. pos + M for verify rounds). Same-class calls are a fast no-op.
+    void set_cost_class(int64_t end_tokens, int v4_tier, bool lora_active) noexcept {
+        const int r = context_regime_for_tokens_live(end_tokens);
+        const int t = std::clamp(v4_tier, 0, NUM_V4_TIERS - 1);
+        const bool l = lora_active;
+        const int target = cost_class_index(r, t, l);
+        if (target == cost_class_ && r == ctx_regime_ && t == v4_tier_ && l == lora_active_) return;
+        save_regime_costs_(cost_class_saved_[cost_class_]);
+        if (v4_tier_ == 0 && !lora_active_) {
+            regime_saved_[ctx_regime_] = cost_class_saved_[cost_class_];
+        }
+        load_regime_costs_(cost_class_saved_[target]);
+        ctx_regime_ = r;
+        v4_tier_ = t;
+        lora_active_ = l;
+        cost_class_ = target;
+        cold_capture_seen_mask = 0u;  // cold-capture protection is per class transition/request
+    }
+
+    // Update regime using the END of the verify round (`pos + M`), not its start (`pos`).
+    void set_context_regime_for_round(int64_t pos, int verify_rows) noexcept {
+        const int64_t m = (verify_rows > 0) ? static_cast<int64_t>(verify_rows) : 0;
+        const int64_t end_pos = (pos > 0) ? (pos + m) : m;
+        set_cost_class(end_pos, v4_tier_, lora_active_);
+    }
 
     // Call once per request (after reset_session()) and cheaply per round so mid-turn spills
     // never pollute regime 1. Same-regime calls are a 1-branch no-op that preserves learned state.
-    void set_context_regime(int prompt_tokens) noexcept {
-        const int target = context_regime_for_tokens_live(prompt_tokens);
-        if (target == ctx_regime_) return;
-        save_regime_costs_(regime_saved_[ctx_regime_]);
-        load_regime_costs_(regime_saved_[target]);
-        ctx_regime_ = target;
-        cold_capture_seen_mask = 0u;  // cold-capture protection is per request
+    void set_context_regime(int64_t prompt_tokens) noexcept {
+        set_cost_class(prompt_tokens, v4_tier_, lora_active_);
     }
 
     void save_regime_costs_(RegimeCosts& s) const noexcept {

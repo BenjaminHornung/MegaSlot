@@ -414,17 +414,99 @@ inline LevelPlan plan_levels(const std::vector<PlanItem>& items, int max_width =
 // Mechanically classifies whether a captured kernel belongs to the Routed-MoE / LC-DMoE branch (Queue 1)
 // vs the primary Mixer + Shared-Expert + Wide-Res + Dense trunk (Queue 0). This is strictly an affinity
 // HINT: the 2-queue AQL compiler independently proves zero RAW/WAR/WAW hazards and disjoint counter banks.
+// Extracts the unqualified kernel basename with trailing parameter list "(...)",
+// trailing template argument list "<...>", return type, and namespace qualifiers stripped.
+// Example: "void hf::nemochonk::w81_gdp_router::w81_router_topk_and_moe_plan_kernel<false, (ns::gdp_t)0>(float*)"
+//       -> "w81_router_topk_and_moe_plan_kernel"
+inline std::string_view kernel_basename(std::string_view demangled_name) noexcept {
+    auto trim_right = [](std::string_view sv) noexcept {
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' || sv.back() == '\r')) {
+            sv.remove_suffix(1);
+        }
+        return sv;
+    };
+    auto strip_trailing_token = [&](std::string_view sv, std::string_view tok) noexcept {
+        if (sv.size() >= tok.size() && sv.substr(sv.size() - tok.size()) == tok) {
+            const size_t cut = sv.size() - tok.size();
+            if (cut == 0 || sv[cut - 1] == ' ' || sv[cut - 1] == ')') {
+                return trim_right(sv.substr(0, cut));
+            }
+        }
+        return sv;
+    };
+    std::string_view fn = trim_right(demangled_name);
+    // Strip trailing linker/compiler suffixes such as "[clone .kd]", "noexcept", "const".
+    if (!fn.empty() && fn.back() == ']') {
+        int depth = 0;
+        for (size_t i = fn.size(); i-- > 0;) {
+            if (fn[i] == ']') ++depth;
+            else if (fn[i] == '[' && --depth == 0) { fn = trim_right(fn.substr(0, i)); break; }
+        }
+    }
+    fn = strip_trailing_token(fn, "noexcept");
+    fn = strip_trailing_token(fn, "const");
+    // Strip only a trailing parameter list "(...)" using balanced backward matching,
+    // NOT find('(') — otherwise "(anonymous namespace)" truncates the kernel name.
+    if (!fn.empty() && fn.back() == ')') {
+        int depth = 0;
+        for (size_t i = fn.size(); i-- > 0;) {
+            if (fn[i] == ')') ++depth;
+            else if (fn[i] == '(' && --depth == 0) { fn = trim_right(fn.substr(0, i)); break; }
+        }
+    }
+    // Strip trailing template arguments "<...>" using balanced backward matching so
+    // namespace tokens inside template arguments (e.g. "(ns::gdp_enum)0") cannot hijack rfind("::").
+    if (!fn.empty() && fn.back() == '>') {
+        int depth = 0;
+        for (size_t i = fn.size(); i-- > 0;) {
+            if (fn[i] == '>') ++depth;
+            else if (fn[i] == '<' && --depth == 0) { fn = trim_right(fn.substr(0, i)); break; }
+        }
+    }
+    // Pick the RIGHTMOST separator among "::" and whitespace so BOTH:
+    //   - "void (anonymous namespace)::my_kernel" (rightmost is "::") AND
+    //   - "ns::gdp_ret_t my_router_topk_kernel" / "std::enable_if<...>::type my_kernel" (rightmost is ' ')
+    // strip return types and namespaces cleanly without leaking "::" from a namespaced return type.
+    size_t start = 0;
+    if (const size_t sep = fn.rfind("::"); sep != std::string_view::npos) {
+        start = std::max(start, sep + 2);
+    }
+    if (const size_t sp = fn.rfind(' '); sp != std::string_view::npos) {
+        start = std::max(start, sp + 1);
+    }
+    fn = fn.substr(start);
+    while (!fn.empty() && (fn.front() == '*' || fn.front() == '&')) {
+        fn.remove_prefix(1);
+    }
+    return fn;
+}
+
 inline QueueAffinity classify_queue_affinity(std::string_view demangled_name,
                                              const std::vector<Access>& acc,
                                              const std::vector<Region>& moe_regions) noexcept {
-    const size_t open = demangled_name.find('(');
-    const std::string_view fn = (open == std::string_view::npos) ? demangled_name : demangled_name.substr(0, open);
-    // Wide-res updates and standalone shared-expert / mixer kernels stay on Queue 0.
+    // Wave-81 Astra W81-03b fix: classify strictly on kernel_basename() (namespace, return type,
+    // template args, and params stripped) so "w81_gdp_router::w81_router_topk_and_moe_plan_kernel"
+    // matches on "w81_router_topk_and_moe_plan_kernel" (RoutedMoE / Queue 1) instead of "gdp_"
+    // inside its enclosing namespace.
+    // Verified buffer dependencies in nemochonk_engine.cu:30935 & nemochonk_moe_pool.cu:13257-13290:
+    //   - Reads:  d_router_logits_ (written earlier by bw.gate on Q0), biases, d_early_stop,
+    //             optional d_moe_in_/d_exl3_expert_table_.
+    //   - Writes: d_topk_ids_, d_topk_weights_, d_plan (and optional d_x_rot) inside d_small_ws_
+    //             (pool_ws, explicitly tagged QueueAffinity::RoutedMoE at nemochonk_engine.cu:19354)
+    //             or verify_overlap_ws_.
+    //   - Never consumed by run_mixer() or any interceptor (gated off when router_moe_plan_fuse runs).
+    // Therefore w81_router_topk_and_moe_plan_kernel MUST classify as QueueAffinity::RoutedMoE (Q1),
+    // matching legacy nemochonk_router_topk_* kernels, while w81_gdp_decode_fused_h3_* stays Main (Q0).
+    const std::string_view base = kernel_basename(demangled_name);
+    // Wide-res updates and standalone shared-expert / mixer / mFlashKV-GPU kernels stay on Queue 0.
+    // (Wave-81 P1-6: keep mflashkv_gpu_* and mflashkv_eu_* on Queue 0 even when their exact-union
+    // staging buffer aliases d_scratch_bf16_ overlapping a RoutedMoE affinity span.)
     static constexpr std::string_view kMainForced[] = {
-        "wide_res_", "gdp_", "dsa_", "lm_head", "embed_lookup", "nefon_any_order_fence",
+        "wide_res_", "gdp_", "dsa_", "mflashkv_gpu_", "mflashkv_eu_",
+        "lm_head", "embed_lookup", "nefon_any_order_fence",
     };
     for (std::string_view tok : kMainForced) {
-        if (fn.find(tok) != std::string_view::npos) return QueueAffinity::Main;
+        if (base.find(tok) != std::string_view::npos) return QueueAffinity::Main;
     }
     // Any WRITE into a registered RoutedMoE workspace region tags the kernel for Queue 1.
     for (const Access& a : acc) {
@@ -439,7 +521,7 @@ inline QueueAffinity classify_queue_affinity(std::string_view demangled_name,
         "exl3_moe_", "lc_dmoe", "lc_kernel", "routed_down", "routed_up",
     };
     for (std::string_view tok : kMoeTokens) {
-        if (fn.find(tok) != std::string_view::npos) return QueueAffinity::RoutedMoE;
+        if (base.find(tok) != std::string_view::npos) return QueueAffinity::RoutedMoE;
     }
     return QueueAffinity::Main;
 }

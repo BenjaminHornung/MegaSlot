@@ -1,0 +1,140 @@
+#pragma once
+
+// Wave-81 Track 3: Opt-in 48-CTA GDP-H3 HalfDV (SplitHalfDV + single-launch FusedHalfDV48)
+// and fused Router Top-K + Exl3GroupPlanDev (+ optional overlapped WHT-128 PreRot).
+//
+// All kernels live in dedicated TU `csrc/nemochonk/nemochonk_w81_gdp_router.cu` compiled with
+// `-mllvm -amdgpu-enable-vopd=0 -ffp-contract=off` (0 VOPD, 0 live VOPD, 0/0 spills,
+// 0 mutable __device__ globals, 0 Arg::Opaque under graph_any_order::parse_signature()).
+
+#include "nemochonk_kernels.cuh"
+#include "nemochonk_moe_pool.cuh"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace hf {
+namespace nemochonk {
+namespace w81_gdp_router {
+
+// Per-engine FusedHalfDV48 epilogue scratch sizing (zero per-step memset; auto-reset by 2nd CTA).
+static constexpr int kGdpGateMaxM = 8;
+static constexpr size_t kGdpGateSqFloatsPerHead = 4ULL;
+static constexpr size_t kGdpGateDoneWordsPerHead = 32ULL;
+
+inline constexpr size_t gdp_gate_sq_bytes(int H_V) noexcept {
+    return (H_V > 0)
+        ? (static_cast<size_t>(kGdpGateMaxM) * static_cast<size_t>(H_V) * kGdpGateSqFloatsPerHead * sizeof(float))
+        : 0ULL;
+}
+
+inline constexpr size_t gdp_gate_done_bytes(int H_V) noexcept {
+    return (H_V > 0)
+        ? (static_cast<size_t>(kGdpGateMaxM) * static_cast<size_t>(H_V) * kGdpGateDoneWordsPerHead * sizeof(uint32_t))
+        : 0ULL;
+}
+
+// Wave-81 Option A1: 48-CTA x 256t drop-in SplitHalfDV replacement for H3Stage::HalfDV
+// (75/83 VGPR, 16 w/SIMD, 2.6 KiB LDS, 0/0 spills, 0 VOPD).
+// Requires: M in [1, 8], H_QK == H_V, DK == 128, DV == 64, R in [1, 3], conv_k == 4, 16B aligned.
+void launch_w81_gdp_h3_split_halfdv(
+    const float* qkv_raw,
+    float* qkv_tmp,
+    const float* conv_w,
+    float* conv_state,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* ssm_state,
+    float* out_f32,
+    int M,
+    int H_V,
+    int R,
+    float* conv_state_hist,
+    size_t conv_hist_stride,
+    float* ssm_state_hist,
+    size_t ssm_hist_stride,
+    const int32_t* d_ring_slot,
+    int ring_slots,
+    const float* z_gate,
+    const float* o_norm_w,
+    float norm_eps,
+    float gdp_cder_ratio,
+    const int32_t* d_early_stop,
+    float* d_pre_conv_out,
+    float* d_pre_ssm_out,
+    float* dl_rows,
+    float* dl_v4_m0,
+    int dl_max_draft_rows,
+    int dl_commit_m0_only,
+    cudaStream_t stream);
+
+// Wave-81 Option A2: Single-launch 48-CTA x 256t FusedHalfDV48 replacement for PrepareQK + HalfDV + gate_and_norm
+// (101/113 VGPR, 12 w/SIMD, 8.7 KiB LDS, 0/0 spills, 0 VOPD, spin-free auto-reset epilogue).
+// Precondition: (!conv_ring_save || ring_slots >= M) and non-null gate_sq_tmp + gate_done_tmp (zeroed once at init).
+void launch_w81_gdp_h3_fused_halfdv48(
+    const float* qkv_raw,
+    const float* conv_w,
+    float* conv_state,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* ssm_state,
+    float* out_f32,
+    int M,
+    int H_V,
+    int R,
+    float* conv_state_hist,
+    size_t conv_hist_stride,
+    float* ssm_state_hist,
+    size_t ssm_hist_stride,
+    const int32_t* d_ring_slot,
+    int ring_slots,
+    const float* z_gate,
+    const float* o_norm_w,
+    float norm_eps,
+    float gdp_cder_ratio,
+    const int32_t* d_early_stop,
+    float* d_pre_conv_out,
+    float* d_pre_ssm_out,
+    float* dl_rows,
+    float* dl_v4_m0,
+    int dl_max_draft_rows,
+    int dl_commit_m0_only,
+    float* gate_sq_tmp,
+    uint32_t* gate_done_tmp,
+    cudaStream_t stream);
+
+// Wave-81 Target B: Fused 1-CTA (128t) Router Top-K + Exl3GroupPlanDev (+ optional overlapped WHT-128 PreRot).
+// Eliminates 28 launches & 28 barriers per verify step (M in [2, 8], E <= 512, top_k <= 16, M * top_k <= 128).
+void launch_w81_router_topk_and_moe_plan(
+    const float* router_logits,
+    const float* router_biases,
+    bool bias_on_logits,
+    float routed_scale,
+    int32_t* topk_ids,
+    float* topk_weights,
+    Exl3GroupPlanDev* plan,
+    int M,
+    int num_experts,
+    int top_k,
+    int grp_max_m,
+    const int32_t* d_early_stop,
+    bool fuse_prerot,
+    const float* x_f32,
+    const Exl3MoeExpertDev* experts,
+    half* x_rot_pairs,
+    int L,
+    cudaStream_t stream);
+
+} // namespace w81_gdp_router
+} // namespace nemochonk
+} // namespace hf

@@ -26,9 +26,10 @@ int main() {
     CHECK_EQ(think_limit(0, 9000, 8192), 4096);
     // the answer always keeps 256 tokens, even against a client budget
     CHECK_EQ(think_limit(-1, 100000, 8192), 8192 - 256);
-    // short max_tokens (<= 256) still enforces a budget while reserving >= 2/3 for the answer
-    CHECK_EQ(think_limit(-1, 500, 256), 256 - (256 * 2) / 3);
-    CHECK_EQ(think_limit(-1, 500, 32), 0);
+    // short max_tokens (<= 384) uses monotonic reserve min(256, ceil(2N/3)) -> floor(N/3) think room
+    CHECK_EQ(think_limit(-1, 500, 256), 85);
+    CHECK_EQ(think_limit(-1, 500, 257), 85);
+    CHECK_EQ(think_limit(-1, 500, 32), 10);
     // effort levels map to a share of max_tokens; the top levels and unknowns set no budget
     CHECK_EQ(effort_think_budget("minimal", 8192), 1024);
     CHECK_EQ(effort_think_budget("low", 8192), 2048);
@@ -38,7 +39,7 @@ int main() {
     CHECK_EQ(effort_think_budget("", 8192), 0);
     // effort budget on a server with thinking cap off, with max_tokens 8192, still leaves the answer room
     CHECK_EQ(think_limit(-1, effort_think_budget("high", 8192), 8192), 6144);
-    CHECK_EQ(think_limit(-1, effort_think_budget("high", 300), 300), 44);
+    CHECK_EQ(think_limit(-1, effort_think_budget("high", 300), 300), 100);
     std::printf(fails ? "FAILED\n" : "ok\n");
     return fails ? 1 : 0;
 }

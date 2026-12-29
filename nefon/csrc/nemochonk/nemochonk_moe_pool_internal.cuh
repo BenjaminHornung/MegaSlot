@@ -148,8 +148,8 @@ inline constexpr int nc_exl3_nblock_grid(int groups, int requested) noexcept {
 }
 // ===== NC_EXL3_NBLOCK_LAYOUT_END =====
 
-static constexpr int EXL3_GRP_MAX_PAIRS = 272; // covers M <= 17, K <= 16
-static constexpr int EXL3_GRP_MAX_M     = 8;   // keep grouped tile size at 8 to preserve occupancy
+// EXL3_GRP_MAX_PAIRS, EXL3_GRP_MAX_M, EXL3_GRP_PLAN_BYTES, and Exl3GroupPlanDev
+// are defined in include/nemochonk_moe_pool.cuh (shared with nemochonk_w81_gdp_router.cu).
 static constexpr int EXL3_PF_TILE_M     = 64;  // WMMA/MMA grouped prefill tile size (up to 64 tokens/tile = 4x16 WMMA!)
 static constexpr int EXL3_PF_TILE_M_128 = 128; // Shared-LDS DB WMMA grouped prefill tile size (up to 128 tokens/tile = 8x16 WMMA!)
 static constexpr int EXL3_PF_FUSED_TILE_M = 32; // Fused W1->W2 grouped prefill tile size (up to 32 tokens/tile = 2x16 WMMA!)
@@ -163,24 +163,6 @@ static_assert(static_cast<size_t>(EXL3_PF_MALL_CAP_PAIRS) * 4096ULL * sizeof(hal
 static constexpr int EXL3_PF_BUCKETS = 3;            // tile size buckets per group: BM = 64, 128, 256
 static constexpr int EXL3_PF_HOT_MIN_PAIRS = 129;     // min pairs of a BM=256 tile (NEFON_EXL3_MOE_PF_BM256=1; override NEFON_EXL3_MOE_PF_HOT_MIN_PAIRS)
 static constexpr int EXL3_PREFILL_LDS_MAX_E = 1024;
-static constexpr size_t EXL3_GRP_PLAN_BYTES = 16384ULL; // 256-aligned prefix carved from d_exl3_ws_
-
-struct Exl3GroupPlanDev {
-    int32_t num_uniq;
-    int32_t num_uniq1;
-    int32_t num_uniq_m;
-    int32_t pad0;
-    int32_t uniq_e[EXL3_GRP_MAX_PAIRS];
-    int32_t uniq_cnt[EXL3_GRP_MAX_PAIRS];
-    int32_t uniq_pairs[EXL3_GRP_MAX_PAIRS][EXL3_GRP_MAX_M];
-    // Two-bucket split arrays (fits inside 16384 B: 10896 + 1088 + 1088 + 544 + 1088 = 14704 B)
-    int32_t uniq1_e[EXL3_GRP_MAX_PAIRS];
-    int32_t uniq1_pair[EXL3_GRP_MAX_PAIRS];
-    int32_t uniq_m_idx[EXL3_GRP_MAX_PAIRS / 2];
-    int32_t uniq_sorted_idx[EXL3_GRP_MAX_PAIRS];
-};
-static_assert(sizeof(Exl3GroupPlanDev) <= EXL3_GRP_PLAN_BYTES,
-              "Exl3GroupPlanDev must fit inside EXL3_GRP_PLAN_BYTES");
 
 // Lightweight view shared by M=2..17 (Exl3GroupPlanDev) and M>17 (tiled prefill plan).
 struct Exl3GroupPlanView {
@@ -2642,6 +2624,10 @@ inline bool nc_exl3_env_bool_default0(const char* name) {
 }
 inline bool nc_exl3_env_moe_w2_2n_all_lds() {
     static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W2_2N_ALL_LDS");
+    return v;
+}
+inline bool nc_exl3_env_moe_w2_2n_unified() {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W2_2N_UNIFIED");
     return v;
 }
 inline bool nc_exl3_env_moe_sort_cnt_desc() {

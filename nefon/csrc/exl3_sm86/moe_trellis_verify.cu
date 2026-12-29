@@ -613,7 +613,7 @@ void launch_exl3_linear_decode_with_partials(
     // The splits are the same, and the partial sums are added in the same order, so the bits are the same.
     if (k_grid > 1 && out_fp32 && M <= 8 && any_order::lora_tail_enabled() && (w.in_features & 127) == 0 && (w.out_features & 127) == 0 &&
         ((w.in_features >> 7) % k_grid) == 0 && n_blocks128 <= EXL3_SPLITK_MAX_BLK128) {
-        const size_t smem = static_cast<size_t>(M) * static_cast<size_t>(w.in_features / k_grid) * sizeof(half);
+        const size_t smem = exl3_opt1_smem_x(M, w.in_features / k_grid, 8, true, k_grid);
         const Exl3VerifyFfnW2Args a{w, const_cast<half*>(x_rot), partials_buf, y_f32, w.in_features, w.out_features, dim3(n_blocks128, k_grid), smem,
                                     k_grid, 8, M, nt, /*fused_reduce=*/true, use_hip_dot2, d_early_stop, exl3_splitk_bank_for_stream(stream), stream,
                                     /*sum_in_order=*/true};
@@ -1032,7 +1032,7 @@ void launch_exl3_linear_f32(
     k_grid                  = exl3_bump_kgrid_for_smem(
         k_grid, k_blocks, M, std::min(32, max_kg_mem), smem_cap);
     const int slice_K       = (k_blocks / k_grid) << 7;
-    const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
+    const size_t smem_x     = exl3_opt1_smem_x(M, slice_K, nw_cta, fused_reduce, k_grid);
 
     if (smem_x > smem_cap || k_grid == 1) {
         // Fallback when slice_K doesn't fit LDS or k_grid == 1
@@ -1514,7 +1514,7 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
             k_grid = env_routed_up_kg;
         }
         const int slice_K = (k_blocks / k_grid) << 7;
-        const size_t smem_x = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
+        const size_t smem_x = exl3_opt1_smem_x(M, slice_K, 8, true, k_grid);
         if (k_grid > 1 && smem_x <= smem_cap) {
             const bool suh_aligned = ((reinterpret_cast<uintptr_t>(w.suh) & 7u) == 0u);
             const size_t x_rot_bytes =
@@ -1715,7 +1715,7 @@ void launch_exl3_ffn_clamped_relu2_f32(
     const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
     const size_t ffn_smem_cap = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
     const int kg1 = exl3_pick_fused_sk_kgrid(base1, kb1, M, fused_reduce, max_kg1, env_ffn_target, nw1, ffn_smem_cap, w1.bits);
-    const size_t smem1 = static_cast<size_t>(M) * static_cast<size_t>((kb1 / kg1) << 7) * sizeof(half);
+    const size_t smem1 = exl3_opt1_smem_x(M, (kb1 / kg1) << 7, nw1, fused_reduce, kg1);
     dim3 g1(base1, kg1);
     const int done_bank = exl3_splitk_bank_for_stream(stream);
     const Exl3VerifyFfnW1Args args_ffn_w1{w1, w2, x_f32, a1_rot, partials, clamp_scale, K1, FF, g1, smem1, kg1, nw1, M, nt, fused_reduce, use_hip_dot2, d_early_stop, done_bank, stream};
@@ -1736,7 +1736,7 @@ void launch_exl3_ffn_clamped_relu2_f32(
     const int base2 = (N2 >> 4) / nw2;
     const int max_kg2 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * N2)));
     const int kg2 = exl3_pick_fused_sk_kgrid(base2, kb2, M, fused_reduce, max_kg2, env_ffn_target, nw2, ffn_smem_cap, w2.bits);
-    const size_t smem2 = static_cast<size_t>(M) * static_cast<size_t>((kb2 / kg2) << 7) * sizeof(half);
+    const size_t smem2 = exl3_opt1_smem_x(M, (kb2 / kg2) << 7, nw2, fused_reduce, kg2);
     dim3 g2(base2, kg2);
     const Exl3VerifyFfnW2Args args_ffn_w2{w2, a1_rot, partials, y_f32, FF, N2, g2, smem2, kg2, nw2, M, nt, fused_reduce, use_hip_dot2, d_early_stop, done_bank, stream};
     exl3_dispatch_bits_verify(w2.bits, [&]<int B>() {

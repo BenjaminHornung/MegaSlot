@@ -65,6 +65,33 @@ struct Exl3MoeExpertDev {
     int32_t         w2_bits = 4;
 };
 
+static constexpr int EXL3_GRP_MAX_PAIRS = 272; // covers M <= 17, K <= 16
+static constexpr int EXL3_GRP_MAX_M     = 8;   // keep grouped tile size at 8 to preserve occupancy
+static constexpr size_t EXL3_GRP_PLAN_BYTES = 16384ULL; // 256-aligned prefix carved from workspace
+
+struct Exl3GroupPlanDev {
+    int32_t num_uniq;
+    int32_t num_uniq1;
+    int32_t num_uniq_m;
+    int32_t pad0;
+    int32_t uniq_e[EXL3_GRP_MAX_PAIRS];
+    int32_t uniq_cnt[EXL3_GRP_MAX_PAIRS];
+    int32_t uniq_pairs[EXL3_GRP_MAX_PAIRS][EXL3_GRP_MAX_M];
+    // Two-bucket split arrays (fits inside 16384 B: 10896 + 1088 + 1088 + 544 + 1088 = 14704 B)
+    int32_t uniq1_e[EXL3_GRP_MAX_PAIRS];
+    int32_t uniq1_pair[EXL3_GRP_MAX_PAIRS];
+    int32_t uniq_m_idx[EXL3_GRP_MAX_PAIRS / 2];
+    int32_t uniq_sorted_idx[EXL3_GRP_MAX_PAIRS];
+};
+static_assert(sizeof(Exl3GroupPlanDev) <= EXL3_GRP_PLAN_BYTES,
+              "Exl3GroupPlanDev must fit inside EXL3_GRP_PLAN_BYTES");
+static_assert((offsetof(Exl3GroupPlanDev, uniq_e) & 15u) == 0u,
+              "Exl3GroupPlanDev::uniq_e must be 16-byte aligned");
+static_assert((offsetof(Exl3GroupPlanDev, uniq_cnt) & 15u) == 0u,
+              "Exl3GroupPlanDev::uniq_cnt must be 16-byte aligned");
+static_assert((offsetof(Exl3GroupPlanDev, uniq_pairs) & 15u) == 0u,
+              "Exl3GroupPlanDev::uniq_pairs must be 16-byte aligned");
+
 class NemoChonkMoePool {
 public:
     NemoChonkMoePool() = default;
@@ -157,6 +184,43 @@ public:
         float* d_y_out_f32 = nullptr,
         cudaEvent_t ev_router_done = nullptr,
         cudaEvent_t ev_moe_done = nullptr);
+
+    // Wave-81 opt-in fused Router Top-K + Exl3GroupPlanDev (+ optional WHT-128 PreRot).
+    // Requires a dedicated zero-alias workspace (either verify_overlap_ws_ when launch_now=true,
+    // or d_small_ws_ under NEFON_GRAPH_LEVEL_ORDER=1) so writing d_plan before run_mixer()
+    // can never alias prefill/mixer scratch (d_exl3_ws_ / d_scratch_bf16_).
+    bool can_fuse_router_and_plan(
+        int layer_idx,
+        int M,
+        int num_experts,
+        const float* d_x_f32,
+        const float* d_router_logits,
+        int32_t* d_topk_ids,
+        float* d_topk_weights,
+        bool launch_now,
+        cudaStream_t moe_stream,
+        const float* d_y_out_f32 = nullptr) const noexcept;
+
+    bool begin_route_and_plan_async(
+        int layer_idx,
+        const float* d_router_logits,
+        const float* d_router_biases,
+        bool bias_on_logits,
+        float routed_scale,
+        int num_experts,
+        int32_t* d_topk_ids,
+        float* d_topk_weights,
+        int M,
+        cudaStream_t compute_stream,
+        const float* d_x_f32,
+        bool fuse_prerot,
+        bool is_spec_verify = false,
+        bool launch_now = false,
+        cudaStream_t moe_stream = nullptr,
+        float* d_y_out_f32 = nullptr,
+        cudaEvent_t ev_router_done = nullptr,
+        cudaEvent_t ev_moe_done = nullptr,
+        const int32_t* d_early_stop = nullptr);
 
     // Zero-alias concurrent verify-only MoE workspace (disjoint from d_exl3_ws_ / d_shared_big_ / d_scratch_bf16_).
     // All sub-regions are 256-byte aligned and packed inside one out-of-arena device allocation.
@@ -290,7 +354,9 @@ public:
         cudaStream_t moe_stream,
         cudaEvent_t ev_router_done = nullptr,
         cudaEvent_t ev_moe_done = nullptr,
-        const int32_t* d_early_stop = nullptr);
+        const int32_t* d_early_stop = nullptr,
+        bool plan_already_built = false,
+        bool prerot_already_built = false);
 
     // Graph-capturable join back onto main_stream via cudaStreamWaitEvent(main_stream, ev_moe_done, 0).
     void join_routed_moe_on_stream(
@@ -703,7 +769,9 @@ private:
         bool add_to_y,
         cudaStream_t compute_stream,
         const int32_t* d_early_stop = nullptr,
-        const VerifyOverlapWorkspace* override_ws = nullptr);
+        const VerifyOverlapWorkspace* override_ws = nullptr,
+        bool plan_already_built = false,
+        bool prerot_already_built = false);
     void launch_exl3_gpu_routed_prefill(
         int layer_idx,
         const float* d_x_f32,
@@ -800,6 +868,10 @@ private:
     void* d_exl3_ws_ = nullptr;
     void* d_small_ws_ = nullptr;
     size_t small_ws_bytes_ = 0;
+    bool exl3_batch_plan_prebuilt_ = false;
+    bool exl3_batch_prerot_prebuilt_ = false;
+    int exl3_batch_plan_layer_ = -1;
+    int exl3_batch_plan_m_ = 0;
     int32_t* d_exl3_tok_idx_ = nullptr;
     float* d_exl3_tok_w_ = nullptr;
     uint8_t* d_exl3_stage_ = nullptr;

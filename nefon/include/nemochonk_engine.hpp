@@ -58,6 +58,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_opticpak_runtime.hpp" // Wave-79/80: On-demand OpticPak 756x756 vision runtime (0 B permanent VRAM)
 #include "nemochonk_omni_shm.hpp"         // Wave-80: Omni EmbedOverrideTable + OmniPrefillRequest + block digests
 #include "nemochonk_mflashkv_gpu.cuh"     // Wave-79/80: opt-in 4-way CLOCK pure-GPU VRAM KV cache inside d_vram_idx_slab_
+#include "nemochonk_w81_gdp_router.cuh"   // Wave-81: opt-in 48-CTA GDP-H3 HalfDV & fused Router+MoE-Plan kernels
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -200,7 +201,7 @@ namespace aql_wire {
 using aql_replay::AqlReplayMode;
 using aql_replay::PciBdf;
 
-enum class Kind : uint8_t { Verify = 0, M1 = 1, MacroR2 = 2, Draft = 3, Count = 4 };
+enum class Kind : uint8_t { Verify = 0, M1 = 1, MacroR2 = 2, Draft = 3, BatchDecode = 4, Count = 5 };
 
 inline constexpr const char* kind_name(Kind k) noexcept {
     switch (k) {
@@ -208,6 +209,7 @@ inline constexpr const char* kind_name(Kind k) noexcept {
         case Kind::M1: return "m1_whole";
         case Kind::MacroR2: return "verify_macro_r2";
         case Kind::Draft: return "draft_mtp";
+        case Kind::BatchDecode: return "batch_decode";
         default: return "?";
     }
 }
@@ -217,9 +219,11 @@ inline constexpr AqlReplayMode clamp_mode(int env) noexcept {
     return (env >= 1 && env <= 3) ? static_cast<AqlReplayMode>(env) : AqlReplayMode::Off;
 }
 
-// The MTP draft graphs are single-layer linear chains: the 2-queue fork/join has nothing to split, so they take Tier-2.
+// Draft and BatchDecode graphs take 1-Queue Tier-2 when Tier-3 is requested (0 cross-queue sync tax).
 inline constexpr AqlReplayMode mode_for(Kind k, AqlReplayMode m) noexcept {
-    return k == Kind::Draft ? (m == AqlReplayMode::Tier3DualQueue ? AqlReplayMode::Tier2Coalesced : m) : m;
+    return (k == Kind::Draft || k == Kind::BatchDecode)
+               ? (m == AqlReplayMode::Tier3DualQueue ? AqlReplayMode::Tier2Coalesced : m)
+               : m;
 }
 
 inline constexpr bool mtp_draft_default(AqlReplayMode m) noexcept { return m != AqlReplayMode::Off; }
@@ -239,14 +243,23 @@ inline constexpr bool pci_bdf_matches(const PciBdf& a, const PciBdf& b) noexcept
 struct Policy {
     AqlReplayMode mode = AqlReplayMode::Off;
     bool mtp_draft = false;
+    bool batch_decode = false;      // Wave-81 opt-in NEFON_AQL_BATCH_DECODE (default false)
+    bool zerosync_bridge = false;   // Wave-81 opt-in NEFON_AQL_ZEROSYNC_BRIDGE (default false)
+    bool shared_queue_pool = false; // Wave-81 opt-in NEFON_AQL_SHARED_QUEUE_POOL (default false)
+    bool adaptive_wait = false;     // Wave-81 opt-in NEFON_AQL_ADAPTIVE_WAIT (default false)
     bool disabled = false;
     uint8_t kind_disabled = 0;
 
     constexpr bool want_build(Kind k) const noexcept {
-        if (mode == AqlReplayMode::Off || disabled || (k != Kind::Draft && k != Kind::Verify && k != Kind::M1 &&
-                                                       k != Kind::MacroR2)) return false;
+        if (mode == AqlReplayMode::Off || disabled ||
+            (k != Kind::Draft && k != Kind::Verify && k != Kind::M1 &&
+             k != Kind::MacroR2 && k != Kind::BatchDecode)) {
+            return false;
+        }
         if ((kind_disabled >> static_cast<uint8_t>(k)) & 1u) return false;
-        return k != Kind::Draft || mtp_draft;
+        if (k == Kind::Draft) return mtp_draft;
+        if (k == Kind::BatchDecode) return batch_decode;
+        return true;
     }
     constexpr AqlReplayMode build_mode(Kind k) const noexcept { return mode_for(k, mode); }
     constexpr void on_env_failed() noexcept { disabled = true; }
@@ -387,26 +400,65 @@ inline int resolve_vram_idx_slab_mib(
     return (hot_vram_tier_tokens >= kHotVramSlabAutoDisableTokens) ? 0 : 72;
 }
 
-// Wave-80 Pillar 3: post-spill alias helper (0 B extra VRAM when d_vram_idx_slab_ was
-// auto-disabled for hot_vram_tier_tokens >= 524K and the conversation spilled to host RAM).
+// Wave-80/81 Pillar 3: post-spill VRAM slab selector.
+// ALWAYS prefer dedicated d_vram_idx_slab_ whenever it exists and fits min_needed_bytes
+// (preserving Dual-Zone hot_vram_dual_zone_valid_rows_ for decode!).
+// Only alias post-spill d_dsa_idx_k_hot_ when d_vram_idx_slab_ is absent (auto-disabled
+// for hot >= 524K) OR genuinely too small for min_needed_bytes.
 inline uint8_t* effective_vram_idx_slab(
     uint8_t* d_slab, size_t slab_bytes,
     uint8_t* d_hot, bool spilled, size_t hot_bytes,
-    size_t& out_bytes) noexcept
+    size_t& out_bytes,
+    size_t min_needed_bytes = 0ULL) noexcept
 {
-    // W80C P1-4: post-spill prefer idle d_dsa_idx_k_hot_ (e.g. 288 MiB) whenever larger than
-    // slab_bytes (e.g. 24-54 MiB with mFlashKV-GPU), giving Mode B plenty of single-shot capacity.
+    const bool slab_ok = (d_slab != nullptr && slab_bytes > 0ULL);
+    const bool slab_fits = slab_ok && (min_needed_bytes == 0ULL || slab_bytes >= min_needed_bytes);
+    if (slab_fits) {
+        out_bytes = slab_bytes;
+        return d_slab;
+    }
     if (spilled && d_hot != nullptr && hot_bytes >= 2ULL * (4096ULL * 72ULL) &&
-        (d_slab == nullptr || hot_bytes > slab_bytes)) {
+        (!slab_ok || hot_bytes > slab_bytes)) {
         out_bytes = hot_bytes;
         return d_hot;
     }
-    if (d_slab != nullptr && slab_bytes > 0ULL) {
+    if (slab_ok) {
         out_bytes = slab_bytes;
         return d_slab;
     }
     out_bytes = 0ULL;
     return nullptr;
+}
+
+// Wave-81: Mode-B slab compaction activates ONLY when total_pos exceeds P1-C single-shot
+// capacity (e.g. >872K with mFlashKV-GPU or >1.04M without); <= single-shot capacity keeps
+// P1-C async overlap + Dual-Zone intact.
+inline constexpr bool w80_prefill_use_mode_b_over_p1c_single(
+    bool p1c_single_fits, int total_pos, int p1c_single_rows) noexcept
+{
+    return !p1c_single_fits && total_pos > p1c_single_rows;
+}
+
+// Wave-81: Mode-A zero-regression adaptive pruning gate. Requires >= min_skip_pct% block
+// skip on a probe chunk to stay active; otherwise bypasses tile_screen + M=64 fragmentation
+// (letting full-speed OpusK2 + Q-Fold run with 0% regression) until total_pos doubles.
+inline constexpr int kW80ModeAMinSkipPct = 25;
+
+inline constexpr bool w80_mode_a_probe_should_keep_active(
+    int64_t sum_active_blocks, int64_t sum_possible_blocks,
+    int min_skip_pct = kW80ModeAMinSkipPct) noexcept
+{
+    if (sum_possible_blocks <= 0 || sum_active_blocks < 0) return false;
+    if (sum_active_blocks >= sum_possible_blocks) return false;
+    const int64_t skipped = sum_possible_blocks - sum_active_blocks;
+    return (skipped * 100LL) >= (sum_possible_blocks * static_cast<int64_t>(min_skip_pct));
+}
+
+inline constexpr int w80_mode_a_next_probe_pos(int current_total_pos) noexcept {
+    if (current_total_pos <= 0) return 32768;
+    return (current_total_pos > (INT32_MAX / 2))
+        ? INT32_MAX
+        : (current_total_pos * 2);
 }
 
 // ---- DIG-MTP v2: 256 Sink + Sliding-Ring + 8-Slot Cyclic Future-Slot Guard Band ----
@@ -1285,6 +1337,11 @@ public:
         opticpak::OpticPakEncodedImage& out,
         std::string& err,
         uint32_t override_max_side = 0u);
+    bool warmup_vision(
+        const std::vector<std::pair<uint32_t, uint32_t>>& sizes,
+        double& gpu_ms,
+        std::string& err,
+        const std::function<bool()>& cancel_check = nullptr);
     DecensorRuntimeStatus decensor_status() const;
     bool set_decensor_runtime(
         bool enabled,
@@ -1339,7 +1396,32 @@ public:
     // Wave-65: resolve per-request V4EffortLoopPolicy via v4_nested::resolve_v4_effort_policy.
     void set_v4_request_effort_tier(v4_nested::V4EffortTier tier) noexcept;
     v4_nested::V4EffortTier v4_request_effort_tier() const noexcept { return v4_request_effort_tier_; }
+    v4_nested::V4EffortTier active_v4_canonical_prefix_tier() const noexcept {
+        return v4_nested::canonical_v4_prefix_tier(v4_request_effort_tier_);
+    }
+    bool v4_none_adaptive() const noexcept { return v4_none_adaptive_; }
+    bool v4_skip_on_effort_none() const noexcept { return v4_skip_on_effort_none_; }
+    // Wave-81 Astra §5.3/§9.1: expose effective armed hot-tier token capacity to HTTP/planners/logs.
+    int effective_hot_vram_tokens() const noexcept { return hot_vram_tier_tokens_; }
+    bool hot_vram_tier_active() const noexcept { return hot_vram_tier_active_; }
+    bool aql_state_poisoned() const noexcept { return aql_state_poisoned_; }
     const v4_nested::V4EffortLoopPolicy& active_v4_effort_policy() const noexcept { return v4_request_policy_; }
+    // Wave-81 Astra §5.1: pure canonical V4 prefix-cache class derivation (Max == Persistent).
+    static uint64_t compute_v4_prefix_class_id_u64(
+        uint64_t base_class_id_u64,
+        v4_nested::V4EffortTier tier,
+        int eff_k,
+        bool skip_req) noexcept
+    {
+        const v4_nested::V4EffortTier canon = v4_nested::canonical_v4_prefix_tier(tier);
+        const uint64_t req_mix = v4_prefix::splitmix64(
+            0x5736374546465254ULL ^
+            static_cast<uint64_t>(canon) ^
+            (static_cast<uint64_t>(eff_k) << 8) ^
+            (static_cast<uint64_t>(skip_req ? 1u : 0u) << 16));
+        const uint64_t id = v4_prefix::splitmix64(base_class_id_u64 ^ req_mix);
+        return (id != 0ULL) ? id : v4_prefix::kV4NonZeroFallbackId;
+    }
     // Wave-65: optional lossless DH16 token recycling (NEFON_DH16_RECYCLING=1; 0 B when off).
     size_t propose_dh16_recycled_candidates(int64_t prev_global_id, int64_t* out_global_ids, size_t max_out) noexcept;
     float active_v4_pre_block2_tau() const noexcept {
@@ -1354,6 +1436,13 @@ public:
     size_t prefix_match_len(
         const int64_t* tokens,
         size_t n_tokens,
+        const omni::EmbedOverrideTable* mm_overrides = nullptr) const;
+    // Wave-81 Astra §5.1: race-free Append probe for a specific effective V4 tier (never mutates engine state).
+    size_t prefix_match_len_for_effort(
+        const int64_t* tokens,
+        size_t n_tokens,
+        v4_nested::V4EffortTier tier,
+        bool skip_req,
         const omni::EmbedOverrideTable* mm_overrides = nullptr) const;
     void set_pending_prefix_breakpoints(std::vector<int> offsets);
     size_t pin_prefix_boundaries(
@@ -1607,6 +1696,10 @@ public:
 
     // Exact reused token count from the most recent eval_prefill() call (Sprint C PrefixXray).
     int last_prefill_reused() const noexcept { return last_prefill_reused_; }
+    int last_prefill_common() const noexcept { return last_prefill_common_; }
+    int last_prefill_restored() const noexcept { return last_prefill_restored_; }
+    int last_prefix_first_diff() const noexcept { return last_prefix_first_diff_; }
+    const char* last_prefix_miss_reason() const noexcept { return last_prefix_miss_reason_; }
     bool last_prefill_ckpt_evicted() const noexcept { return last_prefill_ckpt_evicted_; }
     std::string pci_bus_id() const { return pci_bus_id_; }
 
@@ -2032,6 +2125,7 @@ private:
         int32_t banned_tok = -2;
         int32_t banned_tok2 = -2;
         uint64_t last_use = 0;
+        aql_wire::Slot<AqlSession> aql;
     };
     static constexpr int BATCH_GRAPH_CACHE_SLOTS = 8;
     static constexpr int BATCH_MTP_GRAPH_CACHE_SLOTS = 16;
@@ -2624,6 +2718,8 @@ private:
     void init_seg8m_graphs_if_enabled();
     void destroy_seg8m_graphs() noexcept;
     void init_gdp_4out_bf16_flag() noexcept;
+    void init_w81_gdp_router_if_enabled();
+    void release_w81_gdp_router() noexcept;
     void init_dfly21_if_enabled();
     void release_dfly21() noexcept;
     void init_dola_apc_if_enabled();
@@ -2699,7 +2795,9 @@ private:
         const int64_t* tokens,
         int max_blocks,
         std::vector<Hash128>& out_hashes,
-        const std::vector<Hash128>* omni_digests = nullptr) const;
+        const std::vector<Hash128>* omni_digests = nullptr,
+        const Hash128* seed_override = nullptr,
+        const Hash128* state_override = nullptr) const;
 
     void run_mixer(
         const BlockWeights& bw, int M, int past_len, bool save_spec_hist,
@@ -3187,11 +3285,13 @@ private:
     // Wave-79: opt-in HugePagePinnedPool (NEFON_KV_HUGEPAGE_PIN=1) for 2-MiB PDB0 MTYPE_NC pools.
     hf::nemochonk::hugepage_pin::HugePagePinnedPool kv_native_hugepage_pool_;
     hf::nemochonk::hugepage_pin::HugePagePinnedPool idx_native_hugepage_pool_;
+    hf::nemochonk::hugepage_pin::HugePagePinnedPool hot_kv_hugepage_pool_; // Wave-81: 2-MiB MADV_HUGEPAGE pool for h_dsa_kv_hot_
     uint8_t* d_dsa_kv_pageable_ = nullptr;      // device address of h_dsa_kv_pageable_, nullptr = unpinned mmap
     uint8_t* d_dsa_idx_k_pageable_ = nullptr;   // device address of h_dsa_idx_k_pageable_, nullptr = unpinned mmap
     bool kv_native_noncoherent_ = false;        // actual flag granted by hipHostMalloc for KV pool
     bool idx_native_noncoherent_ = false;       // actual flag granted by hipHostMalloc for idx pool
     bool hot_kv_noncoherent_ = false;           // actual flag granted by hipHostMalloc for h_dsa_kv_hot_
+    bool hot_kv_aliases_pageable_ = false;      // Wave-81: h_dsa_kv_hot_ zero-copy aliases kv_native_hugepage_pool_ (kv_8m)
     bool kv_native_writes_pending_ = false;     // GPU stored KV rows CPU has not waited for yet
     bool idx_native_writes_pending_ = false;    // GPU stored idx rows CPU has not waited for yet
     // Wave-75 P1-C: outside-arena VRAM idx slab (default 72 MiB = 1M single-shot, 0 evicted experts).
@@ -3305,7 +3405,12 @@ private:
     std::vector<int32_t>  w80_super_built_slabs_;
     std::vector<uint8_t>  h_w80_slab_mask_;
     std::vector<uint32_t> h_w80_slab_orig_base_;
+    std::vector<int32_t>  h_w80_tile_active_count_;
+    std::vector<int32_t>  w80_mode_a_bypass_until_pos_;
+    std::vector<int32_t>  w80_mode_a_probe_done_pos_;
+    int                   w80_mode_a_min_skip_pct_ = w78_t3a::kW80ModeAMinSkipPct;
     bool                  w80_mode_a_logged_ = false;
+    bool                  w80_mode_a_bypass_logged_ = false;
     bool                  w80_mode_b_logged_ = false;
     bool                  w80_hot_alias_logged_ = false;
 
@@ -3748,14 +3853,35 @@ private:
         const MoeCacheStats& ms, uint64_t m1_graphs, uint64_t shortcut_overlaps) noexcept;
     uint64_t dsa_prefill_flushes_ = 0;
     int last_prefill_reused_ = 0;
+    int last_prefill_common_ = 0;
+    int last_prefill_restored_ = 0;
+    int last_prefix_first_diff_ = -1;
+    const char* last_prefix_miss_reason_ = "none";
     bool last_prefill_ckpt_evicted_ = false;
     bool last_restore_had_evicted_ = false;
     std::string pci_bus_id_;
 
-    // ---- Wave-77B: Frontier-1 HSA AQL replay of the decode graphs (NEFON_AQL_REPLAY=0..3, default 0 = untouched) ----
+    // ---- Wave-77B/81: Frontier-1 HSA AQL replay + opt-in Zero-Sync Bridge (NEFON_AQL_REPLAY=0..3, default 0) ----
     aql_wire::Policy aql_{};
     aql_replay::PciBdf aql_target_pci_{}; // the HIP device's BDF; every HSA queue and code object binds to it
+    hf::nemochonk::aql2_w81::NefonAqlBridgePage* h_aql_bridge_ = nullptr;
+    hf::nemochonk::aql2_w81::NefonAqlBridgePage* d_aql_bridge_ = nullptr;
+    hf::nemochonk::aql2_w81::BridgeStreamTracker aql_stream_tracker_{};
+    bool aql_bridge_bound_ = false;
+    bool aql_state_poisoned_ = false;
+    bool aql_bridge_quarantined_ = false;
+    std::vector<AqlSessionPtr> aql_quarantined_sessions_;
+    bool aql_last_verify_used_replay_ = false;
+    double aql_last_replay_ms_ = 0.0;
     void init_aql_replay();               // env + PCI BDF; logs one line when active
+    void init_aql_zerosync_bridge();      // opt-in NEFON_AQL_ZEROSYNC_BRIDGE=1 coherent 4-KiB bridge page
+    void release_aql_zerosync_bridge() noexcept;
+    bool ptr_in_aql_bridge(const void* p) const noexcept {
+        if (!d_aql_bridge_ || !p) return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(d_aql_bridge_);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        return addr >= base && addr < base + sizeof(hf::nemochonk::aql2_w81::NefonAqlBridgePage);
+    }
     // Before cudaStreamBeginCapture: a session whose snapshot function packs COV5 kernargs during capture, or null when
     // this graph kind stays on cudaGraphLaunch (plan and snapshot are left untouched then).
     AqlSessionPtr aql_begin_capture(aql_wire::Kind kind, hf::any_order::ExportedGraphPlan* plan,
@@ -3763,9 +3889,14 @@ private:
     // After cudaGraphInstantiate: compiles the exported plan, or logs once and keeps cudaGraphLaunch for this kind.
     void aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr sess, const hf::any_order::ExportedGraphPlan& plan,
                          aql_wire::Slot<AqlSession>& slot);
-    // replay_sync() when the entry has a session (stream_ drained first), else cudaGraphLaunch. A failed replay drops the
-    // session and launches the graph instead.
-    void launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGraphExec_t exec, const char* kind);
+    // replay_sync() when the entry has a session (stream_ drained only when dirty/non-bridge), else cudaGraphLaunch.
+    // Returns true iff AQL replay executed; a failed replay drops the session and falls back to cudaGraphLaunch.
+    bool launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGraphExec_t exec, const char* kind,
+                          hf::nemochonk::aql2_w81::GraphKind graph_kind = hf::nemochonk::aql2_w81::GraphKind::Verify,
+                          bool bridge_active = false,
+                          bool caller_needs_h2d = true,
+                          bool caller_needs_v4_memset = true,
+                          bool caller_needs_d2h = true);
 
     // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs (with fixed-size LRU caches)
     bool use_m1_graphs_ = false;
@@ -3917,51 +4048,84 @@ private:
             rt.lo ^ active_decensor_hash_.lo
         };
     }
-    int active_v4_eff_k_micro() const noexcept {
+    int active_v4_eff_k_micro_for(v4_nested::V4EffortTier tier, bool policy_set, bool skip_req) const noexcept {
         if (!v4_loop_enabled_) return 1;
-        if (v4_skip_on_effort_none_ && v4_skip_request_) return 1;
-        const int raw = v4_request_policy_set_
-            ? std::min(v4_k_micro_, v4_request_policy_.k_micro)
+        if (v4_skip_on_effort_none_ && skip_req) return 1;
+        const v4_nested::V4EffortTier canon = v4_nested::canonical_v4_prefix_tier(tier);
+        v4_nested::V4EffortPolicyOptions opts{};
+        opts.none_adaptive = v4_none_adaptive_ && !v4_skip_on_effort_none_;
+        opts.allow_macro = v4_allow_macro_;
+        opts.depth_contrastive_gamma = v4_dc_gamma_;
+        opts.depth_contrastive_alpha = v4_dc_alpha_;
+        const int policy_k = policy_set
+            ? v4_nested::resolve_v4_effort_policy(canon, opts).k_micro
             : v4_k_micro_;
+        const int raw = policy_set ? std::min(v4_k_micro_, policy_k) : v4_k_micro_;
         return std::clamp(
             (raw >= 3 && v4_bank_micro_.erase0_b_m3 == nullptr) ? 2 : raw,
             1, 3);
     }
-    uint64_t active_v4_prefix_class_id_u64() const noexcept {
+    int active_v4_eff_k_micro() const noexcept {
+        return active_v4_eff_k_micro_for(
+            v4_request_effort_tier_, v4_request_policy_set_, v4_skip_request_);
+    }
+    uint64_t active_v4_prefix_class_id_u64_for(
+        v4_nested::V4EffortTier tier, bool policy_set, bool skip_req) const noexcept
+    {
         if (!v4_loop_enabled_ || !v4_prefix_cache_enabled_) return v4_cache_class_id_u64_;
-        const int eff_k = active_v4_eff_k_micro();
-        const bool skip_req = (v4_skip_on_effort_none_ && v4_skip_request_);
-        if (!v4_request_policy_set_ && eff_k == v4_k_micro_ && !skip_req) {
+        const bool eff_skip = (v4_skip_on_effort_none_ && skip_req);
+        const int eff_k = active_v4_eff_k_micro_for(tier, policy_set, skip_req);
+        if (!policy_set && eff_k == v4_k_micro_ && !eff_skip) {
             return v4_cache_class_id_u64_;
         }
-        // Opus #19: isolate prefix-cache keys across per-request effort tiers and effective k_micro.
-        const uint64_t req_mix = v4_prefix::splitmix64(
-            0x5736374546465254ULL ^
-            static_cast<uint64_t>(v4_request_effort_tier_) ^
-            (static_cast<uint64_t>(eff_k) << 8) ^
-            (static_cast<uint64_t>(skip_req ? 1u : 0u) << 16));
-        const uint64_t id = v4_prefix::splitmix64(v4_cache_class_id_u64_ ^ req_mix);
-        return (id != 0ULL) ? id : v4_prefix::kV4NonZeroFallbackId;
+        // Opus #19 + W81 Astra §5.1: canonicalize Max/Persistent to one state class while
+        // isolating distinct effective V4 tiers, k_micro, and skip_req.
+        return compute_v4_prefix_class_id_u64(v4_cache_class_id_u64_, tier, eff_k, eff_skip);
     }
-    Hash128 active_v4_prefix_class_hash() const noexcept {
+    uint64_t active_v4_prefix_class_id_u64() const noexcept {
+        return active_v4_prefix_class_id_u64_for(
+            v4_request_effort_tier_, v4_request_policy_set_, v4_skip_request_);
+    }
+    Hash128 active_v4_prefix_class_hash_for(
+        v4_nested::V4EffortTier tier, bool policy_set, bool skip_req) const noexcept
+    {
         if (!v4_loop_enabled_ || !v4_prefix_cache_enabled_) return v4_cache_class_hash_;
-        const int eff_k = active_v4_eff_k_micro();
-        const bool skip_req = (v4_skip_on_effort_none_ && v4_skip_request_);
-        if (!v4_request_policy_set_ && eff_k == v4_k_micro_ && !skip_req) {
+        const bool eff_skip = (v4_skip_on_effort_none_ && skip_req);
+        const int eff_k = active_v4_eff_k_micro_for(tier, policy_set, skip_req);
+        if (!policy_set && eff_k == v4_k_micro_ && !eff_skip) {
             return v4_cache_class_hash_;
         }
-        const uint64_t cid = active_v4_prefix_class_id_u64();
+        const uint64_t cid = active_v4_prefix_class_id_u64_for(tier, policy_set, skip_req);
         return Hash128{
             v4_cache_class_hash_.hi ^ cid,
             v4_cache_class_hash_.lo ^ v4_prefix::splitmix64(cid ^ 0x9E3779B97F4A7C15ULL)
         };
     }
-    Hash128 active_prefix_state_hash() const noexcept {
+    Hash128 active_v4_prefix_class_hash() const noexcept {
+        return active_v4_prefix_class_hash_for(
+            v4_request_effort_tier_, v4_request_policy_set_, v4_skip_request_);
+    }
+    Hash128 active_prefix_state_hash_for(
+        v4_nested::V4EffortTier tier, bool policy_set, bool skip_req) const noexcept
+    {
         const Hash128 ah = active_adapter_state_hash();
-        const Hash128 v4h = active_v4_prefix_class_hash();
+        const Hash128 v4h = active_v4_prefix_class_hash_for(tier, policy_set, skip_req);
         return Hash128{
             ah.hi ^ atomic_tool_pin_hash_.hi ^ v4h.hi,
             ah.lo ^ atomic_tool_pin_hash_.lo ^ v4h.lo
+        };
+    }
+    Hash128 active_prefix_state_hash() const noexcept {
+        return active_prefix_state_hash_for(
+            v4_request_effort_tier_, v4_request_policy_set_, v4_skip_request_);
+    }
+    Hash128 active_prefix_seed_hash_for(
+        v4_nested::V4EffortTier tier, bool policy_set, bool skip_req) const noexcept
+    {
+        const Hash128 ah = active_prefix_state_hash_for(tier, policy_set, skip_req);
+        return Hash128{
+            model_fp_hash_.hi ^ ah.hi,
+            model_fp_hash_.lo ^ ah.lo
         };
     }
     Hash128 active_prefix_seed_hash() const noexcept {
@@ -3969,11 +4133,8 @@ private:
         // so all readers (disk spill, prefix chains, classify_session_request, and
         // save_session/load_session hdr.model_fp) stay symmetric without double-XOR.
         // atomic_tool_pin_hash_ is {0,0} when no tool pins are active.
-        const Hash128 ah = active_prefix_state_hash();
-        return Hash128{
-            model_fp_hash_.hi ^ ah.hi,
-            model_fp_hash_.lo ^ ah.lo
-        };
+        return active_prefix_seed_hash_for(
+            v4_request_effort_tier_, v4_request_policy_set_, v4_skip_request_);
     }
     uint64_t model_fp_ = 0;
     uint64_t weights_tokenizer_fp_ = 0;
@@ -4023,6 +4184,13 @@ private:
     int guest_parked_slot_ = -1;
     int pending_hot_resume_slot_ = -1;
     int guest_max_extent_ = 0;
+
+    // ---- Wave-81: opt-in FusedHalfDV48 epilogue scratch (0 B when off) & Router+MoE-Plan mode ----
+    float* d_gdp_gate_sq_tmp_ = nullptr;
+    uint32_t* d_gdp_gate_done_tmp_ = nullptr;
+    size_t gdp_gate_sq_bytes_ = 0;
+    size_t gdp_gate_done_bytes_ = 0;
+    int router_moe_plan_fuse_mode_ = 0; // 0=off, 1=router+plan, 2=router+plan+WHT128 prerot
 
     // ---- Wave-29 WS-A-2: fused prefill MTP-KV populate (append-only, end of private section) ----
     // [mtp_kv_batch_cap_ + 1, dim] FP32 staging that splices the previous chunk's

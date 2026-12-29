@@ -148,8 +148,12 @@ __global__ __launch_bounds__(threads) void v4_step200_halt_gate_kernel(
     if (t < 32) {
         float y = linear_f32(halt_w + halt_w2, mid, halt_hidden) + halt_w[halt_b2];
         if (t == 0) {
+            // Wave-81 Astra §3.2: monotone intersection (active = pre_active & halt_continue).
+            // Never overwrite a 0 already set by PreBlock2Gate back to 1.
+            const uint8_t pre_active = (mask[row] != 0u) ? 1u : 0u;
             const float prob = sigmoid_stable(y);
-            const uint8_t active = !(prob >= tau) ? 1u : 0u;
+            const uint8_t halt_continue = !(prob >= tau) ? 1u : 0u;
+            const uint8_t active = static_cast<uint8_t>(pre_active & halt_continue);
             mask[row] = active;
             if (d_prob_out != nullptr) d_prob_out[row] = prob;
             if (d_any_active != nullptr) {

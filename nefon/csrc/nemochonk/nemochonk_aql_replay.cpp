@@ -99,6 +99,13 @@ bool nodes_have_raw_or_waw(const AqlNodeSpec& earlier, const AqlNodeSpec& later)
     return false;
 }
 
+bool can_patch_single_queue_done_bank(const AqlNodeSpec& node) noexcept {
+    return node.done_bank_kernarg_offset != std::numeric_limits<uint32_t>::max() &&
+           (node.done_bank_kernarg_offset % sizeof(int32_t)) == 0u &&
+           node.done_bank_kernarg_offset <= node.kernarg_size &&
+           (node.kernarg_size - node.done_bank_kernarg_offset) >= sizeof(int32_t);
+}
+
 bool validate_node_spec(const AqlNodeSpec& node, uint32_t index, std::string* err) {
     if (node.dimensions < 1 || node.dimensions > 3) {
         set_err(err, "node " + std::to_string(index) + ": dimensions must be in [1, 3]");
@@ -500,6 +507,18 @@ bool AqlReplayPlan::init_slab_defaults(void* slab_base,
         if (!node.initial_kernarg.empty()) {
             std::memcpy(bytes + e.offset, node.initial_kernarg.data(), node.initial_kernarg.size());
         }
+        if (e.node_index < remapped_done_bank.size()) {
+            const int32_t assigned = remapped_done_bank[e.node_index];
+            if (assigned >= 0 && node.done_bank_kernarg_offset != std::numeric_limits<uint32_t>::max()) {
+                if ((node.done_bank_kernarg_offset % sizeof(int32_t)) != 0u ||
+                    node.done_bank_kernarg_offset > e.size ||
+                    (e.size - node.done_bank_kernarg_offset) < sizeof(int32_t)) {
+                    set_err(err, "init_slab_defaults: done_bank_kernarg_offset invalid or out of bounds");
+                    return false;
+                }
+                std::memcpy(bytes + e.offset + node.done_bank_kernarg_offset, &assigned, sizeof(int32_t));
+            }
+        }
     }
     return true;
 }
@@ -693,17 +712,44 @@ bool compile_aql_template(const DependencyDag& dag,
         node_to_exec[exec_order[pos]] = pos;
     }
 
-    // Compute per-packet barrier bit & acquire/release fences.
+    // Compute per-packet barrier bit, acquire/release fences, and Wave-81 8-bank done_bank remap.
+    const uint32_t max_banks = std::clamp<uint32_t>(options.max_banks_per_wave, 1u, 8u);
     std::vector<uint8_t> barriers(n, 0u);
     std::vector<AqlFenceScope> acquires(n, AqlFenceScope::None);
     std::vector<AqlFenceScope> releases(n, AqlFenceScope::None);
+    std::vector<int32_t> remapped_done_bank(n, -1);
     uint32_t implicit_hazard_count = 0u;
+    uint32_t bank_overflow_splits = 0u;
+    uint32_t fixed_bank_collision_splits = 0u;
+    uint32_t remapped_bank_count = 0u;
+    uint32_t max_banks_in_wave = 0u;
 
     if (mode == AqlReplayMode::Tier1System) {
         for (uint32_t pos = 0; pos < n; ++pos) {
+            const uint32_t u = exec_order[pos];
+            const auto& node = dag.nodes[u];
             barriers[pos] = (pos > 0u) ? 1u : 0u;
             acquires[pos] = AqlFenceScope::System;
             releases[pos] = AqlFenceScope::System;
+            if (node.done_bank >= 0) {
+                const bool can_remap = options.allow_bank_remap && can_patch_single_queue_done_bank(node);
+                if (static_cast<uint32_t>(node.done_bank) >= max_banks) {
+                    if (can_remap) {
+                        remapped_done_bank[u] = 0;
+                        ++remapped_bank_count;
+                    } else if (options.fail_closed_on_unremappable_bank) {
+                        set_err(err, "compile_aql_template: unremappable node " + std::to_string(u) +
+                                         " has done_bank=" + std::to_string(node.done_bank) +
+                                         " >= max_banks=" + std::to_string(max_banks));
+                        return false;
+                    } else {
+                        remapped_done_bank[u] = node.done_bank;
+                    }
+                } else {
+                    remapped_done_bank[u] = node.done_bank;
+                }
+                max_banks_in_wave = std::max<uint32_t>(max_banks_in_wave, 1u);
+            }
         }
     } else {
         // Tier-2 Coalesced:
@@ -712,6 +758,8 @@ bool compile_aql_template(const DependencyDag& dag,
         // - Final packet [N-1] (when N > 1) ALWAYS sets BARRIER=1 so slow parallel branches finish
         //   before completion_signal fires (prevents premature kernarg reuse / UAF).
         // - Final packet [N-1] and host_visible_output nodes ALWAYS release at SYSTEM scope.
+        // - Wave-81 P0 fix: tracks g_exl3_splitk_done banks [0..max_banks-1] per BARRIER=0 wave,
+        //   remapping colliding split-K nodes across 8 banks (splitting wave if > max_banks or fixed collision).
         std::vector<uint8_t> has_explicit_in(n, 0u);
         std::vector<uint8_t> has_explicit_out(n, 0u);
         for (const auto& e : dag.edges) {
@@ -722,6 +770,8 @@ bool compile_aql_template(const DependencyDag& dag,
         std::unordered_map<uint64_t, uint32_t> last_writer_pos;
         std::unordered_map<uint64_t, uint32_t> last_reader_pos;
         uint32_t wave_start_pos = 0u;
+        uint32_t bank_count_in_wave = 0u;
+        uint32_t wave_bank_mask = 0u;
 
         std::vector<std::vector<uint32_t>> preds_by_pos(n);
         for (uint64_t key : seen_edges) {
@@ -773,6 +823,32 @@ bool compile_aql_template(const DependencyDag& dag,
                 }
             }
 
+            // Wave-81 P0 done_bank wave-width / collision check.
+            const bool uses_bank = (node.done_bank >= 0);
+            const bool can_remap = uses_bank && options.allow_bank_remap && can_patch_single_queue_done_bank(node);
+            bool split_for_bank_overflow = false;
+            bool split_for_fixed_collision = false;
+
+            if (uses_bank && !need_barrier) {
+                if (bank_count_in_wave >= max_banks) {
+                    need_barrier = true;
+                    split_for_bank_overflow = true;
+                } else if (!can_remap) {
+                    if (options.fail_closed_on_unremappable_bank &&
+                        static_cast<uint32_t>(node.done_bank) >= max_banks) {
+                        set_err(err, "compile_aql_template: unremappable node " + std::to_string(u) +
+                                         " has done_bank=" + std::to_string(node.done_bank) +
+                                         " >= max_banks=" + std::to_string(max_banks));
+                        return false;
+                    }
+                    if (static_cast<uint32_t>(node.done_bank) < max_banks &&
+                        ((wave_bank_mask >> static_cast<uint32_t>(node.done_bank)) & 1u) != 0u) {
+                        need_barrier = true;
+                        split_for_fixed_collision = true;
+                    }
+                }
+            }
+
             // P0-(a) fix: when NOT appending a dedicated completion barrier packet, final packet [N-1]
             // ALWAYS sets BARRIER=1 when N > 1 so no slower parallel branch can remain in flight past
             // completion_signal release. When append_completion_barrier=true, the trailing BARRIER_AND
@@ -784,8 +860,37 @@ bool compile_aql_template(const DependencyDag& dag,
             if (pos > 0u && need_barrier) {
                 barriers[pos] = 1u;
                 wave_start_pos = pos;
+                bank_count_in_wave = 0u;
+                wave_bank_mask = 0u;
+                if (split_for_bank_overflow) ++bank_overflow_splits;
+                if (split_for_fixed_collision) ++fixed_bank_collision_splits;
             } else {
                 barriers[pos] = 0u;
+            }
+
+            if (uses_bank) {
+                int32_t assigned = -1;
+                if (can_remap) {
+                    const uint32_t free_bit = static_cast<uint32_t>(std::countr_zero(~wave_bank_mask));
+                    if (free_bit >= max_banks) {
+                        set_err(err, "compile_aql_template: internal done_bank allocator overflow");
+                        return false;
+                    }
+                    assigned = static_cast<int32_t>(free_bit);
+                    if (assigned != node.done_bank) ++remapped_bank_count;
+                } else {
+                    if (static_cast<uint32_t>(node.done_bank) >= max_banks) {
+                        set_err(err, "compile_aql_template: unremappable node " + std::to_string(u) +
+                                         " has done_bank=" + std::to_string(node.done_bank) +
+                                         " outside [0.." + std::to_string(max_banks - 1u) + "]");
+                        return false;
+                    }
+                    assigned = node.done_bank;
+                }
+                wave_bank_mask |= (1u << static_cast<uint32_t>(assigned));
+                ++bank_count_in_wave;
+                max_banks_in_wave = std::max(max_banks_in_wave, bank_count_in_wave);
+                remapped_done_bank[u] = assigned;
             }
 
             // P1 fix: never emit NONE acquire on packet [0], root wave nodes, or host-updated consumers.
@@ -831,7 +936,9 @@ bool compile_aql_template(const DependencyDag& dag,
     AqlReplayPlan plan{};
     plan.mode = mode;
     plan.options = options;
+    plan.options.max_banks_per_wave = max_banks;
     plan.exec_order = std::move(exec_order);
+    plan.remapped_done_bank = std::move(remapped_done_bank);
     plan.required_ring_capacity = ring_cap;
     plan.packets.resize(n);
     plan.slab.entries.resize(n);
@@ -908,6 +1015,10 @@ bool compile_aql_template(const DependencyDag& dag,
     plan.stats.node_count = n;
     plan.stats.edge_count = static_cast<uint32_t>(seen_edges.size());
     plan.stats.implicit_hazard_edges = implicit_hazard_count;
+    plan.stats.bank_overflow_splits = bank_overflow_splits;
+    plan.stats.fixed_bank_collision_splits = fixed_bank_collision_splits;
+    plan.stats.remapped_bank_count = remapped_bank_count;
+    plan.stats.max_banks_in_wave = max_banks_in_wave;
     plan.stats.required_ring_capacity = ring_cap;
     plan.stats.kernarg_slab_bytes = static_cast<uint32_t>(slab_cursor);
 
@@ -987,13 +1098,46 @@ bool validate_aql_plan(const DependencyDag& dag,
         }
     }
 
-    // Validate individual packets and Tier-1/completion/root/host-io invariants.
+    // Validate individual packets, Tier-1/completion/root/host-io invariants, AND Wave-81 P0 done_bank uniqueness.
+    const uint32_t max_banks = std::clamp<uint32_t>(plan.options.max_banks_per_wave, 1u, 8u);
+    if (!plan.remapped_done_bank.empty() && plan.remapped_done_bank.size() != n) {
+        set_err(err, "validate_aql_plan: remapped_done_bank size mismatch");
+        return false;
+    }
+    uint32_t wave_bank_mask = 0u;
     for (uint32_t pos = 0; pos < n; ++pos) {
         const auto& pkt = plan.packets[pos];
         const uint32_t u = plan.exec_order[pos];
         const auto& node = dag.nodes[u];
         if (header_type(pkt.header) != AqlPacketType::KernelDispatch) {
             set_err(err, "validate_aql_plan: packet " + std::to_string(pos) + " is not KernelDispatch");
+            return false;
+        }
+        if (pos == 0u || header_barrier(pkt.header)) {
+            wave_bank_mask = 0u;
+        }
+        if (node.done_bank >= 0) {
+            const int32_t bk = (!plan.remapped_done_bank.empty()) ? plan.remapped_done_bank[u] : node.done_bank;
+            if (bk < 0 || static_cast<uint32_t>(bk) >= max_banks || static_cast<uint32_t>(bk) >= 8u) {
+                set_err(err, "validate_aql_plan: done_bank out of range [0.." + std::to_string(max_banks - 1u) +
+                                 "] on node " + std::to_string(u) + " (bank=" + std::to_string(bk) + ")");
+                return false;
+            }
+            const uint32_t bit = 1u << static_cast<uint32_t>(bk);
+            if ((wave_bank_mask & bit) != 0u) {
+                set_err(err, "validate_aql_plan: P0 done_bank collision in BARRIER=0 wave on bank " +
+                                 std::to_string(bk) + " (node " + std::to_string(u) +
+                                 ", pos " + std::to_string(pos) + ")");
+                return false;
+            }
+            if (!can_patch_single_queue_done_bank(node) && bk != node.done_bank) {
+                set_err(err, "validate_aql_plan: done_bank remapped without valid kernarg patch offset on node " +
+                                 std::to_string(u));
+                return false;
+            }
+            wave_bank_mask |= bit;
+        } else if (!plan.remapped_done_bank.empty() && plan.remapped_done_bank[u] != -1) {
+            set_err(err, "validate_aql_plan: unexpected remapped_done_bank on non-splitk node " + std::to_string(u));
             return false;
         }
         if (pkt.reserved0 != 0u || pkt.reserved2 != 0u) {
@@ -4085,8 +4229,124 @@ hf::any_order::KernargSnapshotFn HsaCodeObjectCatalog::make_snapshot_fn(const Co
 }
 
 // ============================================================================
+// Wave-81 Track 2: Process-Wide SharedReplayQueuePool Singleton (opt-in)
+// ============================================================================
+namespace {
+
+aql2_w81::SharedReplayQueuePool& shared_replay_queue_pool() {
+    static aql2_w81::SharedReplayQueuePool pool = []() {
+        aql2_w81::SharedQueuePoolOps ops{};
+        ops.create_queue = [](const aql2_w81::SharedQueueKey& key,
+                              uint32_t ring_capacity,
+                              aql2_w81::SharedQueueBackend* out,
+                              std::string* err) -> bool {
+            if (out == nullptr) {
+                set_err(err, "shared_replay_queue_pool: out is null");
+                return false;
+            }
+            const auto support = detect_amdkfd_replay_support();
+            if (!support.supported) {
+                set_err(err, support.reason);
+                return false;
+            }
+            if (env_flag_set_nonzero("HSA_ALLOCATE_QUEUE_DEV_MEM")) {
+                set_err(err, "HSA_ALLOCATE_QUEUE_DEV_MEM is set; HOST ring required on gfx1100");
+                return false;
+            }
+            if (hsa_init() != HSA_STATUS_SUCCESS) {
+                set_err(err, "shared_replay_queue_pool: hsa_init failed");
+                return false;
+            }
+            uint64_t freq_hz = 0u;
+            if (hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &freq_hz) != HSA_STATUS_SUCCESS ||
+                freq_hz == 0u) {
+                hsa_shut_down();
+                set_err(err, "shared_replay_queue_pool: failed to query HSA timestamp frequency");
+                return false;
+            }
+            PciBdf bdf{key.domain, key.bus, key.device, key.function, true};
+            AgentSearchState search{};
+            search.target_pci = &bdf;
+            if (hsa_iterate_agents(find_agents_cb, &search) != HSA_STATUS_SUCCESS || !search.found_gpu) {
+                hsa_shut_down();
+                set_err(err, "shared_replay_queue_pool: failed to find GPU agent matching PCI BDF");
+                return false;
+            }
+            uint32_t q_min = 0, q_max = 0;
+            if (hsa_agent_get_info(search.gpu, HSA_AGENT_INFO_QUEUE_MIN_SIZE, &q_min) != HSA_STATUS_SUCCESS ||
+                hsa_agent_get_info(search.gpu, HSA_AGENT_INFO_QUEUE_MAX_SIZE, &q_max) != HSA_STATUS_SUCCESS) {
+                hsa_shut_down();
+                set_err(err, "shared_replay_queue_pool: failed to query queue size limits");
+                return false;
+            }
+            const uint32_t q_size = next_pow2_u32(std::max(ring_capacity, q_min));
+            if (q_size == 0u || q_size > q_max) {
+                hsa_shut_down();
+                set_err(err, "shared_replay_queue_pool: requested ring capacity exceeds GPU limit");
+                return false;
+            }
+            hsa_queue_t* q = nullptr;
+            if (hsa_queue_create(search.gpu, q_size, HSA_QUEUE_TYPE_SINGLE, nullptr, nullptr,
+                                 std::numeric_limits<uint32_t>::max(), std::numeric_limits<uint32_t>::max(),
+                                 &q) != HSA_STATUS_SUCCESS ||
+                q == nullptr) {
+                hsa_shut_down();
+                set_err(err, "shared_replay_queue_pool: hsa_queue_create failed");
+                return false;
+            }
+            hsa_signal_t sig{};
+            if (hsa_signal_create(1, 0, nullptr, &sig) != HSA_STATUS_SUCCESS) {
+                (void)hsa_queue_inactivate(q);
+                (void)hsa_queue_destroy(q);
+                hsa_shut_down();
+                set_err(err, "shared_replay_queue_pool: hsa_signal_create failed");
+                return false;
+            }
+            out->handle = static_cast<void*>(q);
+            out->signal_handle = sig.handle;
+            out->capacity = q->size;
+            out->timestamp_freq_hz = freq_hz;
+            return true;
+        };
+        ops.inactivate_queue = [](aql2_w81::SharedQueueBackend& b) {
+            if (b.handle != nullptr) {
+                (void)hsa_queue_inactivate(static_cast<hsa_queue_t*>(b.handle));
+            }
+        };
+        ops.is_quiesced = [](aql2_w81::SharedQueueBackend& b) -> bool {
+            if (b.poisoned || b.awaiting_completion) return false;
+            if (b.handle == nullptr) return true;
+            auto* q = static_cast<hsa_queue_t*>(b.handle);
+            const uint64_t r = hsa_queue_load_read_index_scacquire(q);
+            const uint64_t w = hsa_queue_load_write_index_relaxed(q);
+            return r == w;
+        };
+        ops.destroy_queue = [](aql2_w81::SharedQueueBackend& b) {
+            if (b.handle != nullptr) {
+                (void)hsa_queue_destroy(static_cast<hsa_queue_t*>(b.handle));
+                b.handle = nullptr;
+            }
+            if (b.signal_handle != 0u) {
+                hsa_signal_t sig{b.signal_handle};
+                (void)hsa_signal_destroy(sig);
+                b.signal_handle = 0u;
+            }
+            hsa_shut_down();
+        };
+        return aql2_w81::SharedReplayQueuePool(std::move(ops), /*max_idle_per_key=*/4u);
+    }();
+    return pool;
+}
+
+} // namespace
+
+// ============================================================================
 // HsaReplayQueue (1-Queue HOST ring + optional VRAM kernargs, Astra P0 hardened)
 // ============================================================================
+aql2_w81::SharedQueuePoolStats HsaReplayQueue::shared_queue_pool_stats() {
+    return shared_replay_queue_pool().stats();
+}
+
 HsaReplayQueue::~HsaReplayQueue() {
     destroy();
 }
@@ -4132,6 +4392,9 @@ bool HsaReplayQueue::init(uint32_t min_ring_capacity,
     }
     gpu_agent_ = search.gpu;
     matched_pci_ = search.matched_pci;
+    if (!matched_pci_.valid && target_pci != nullptr && target_pci->valid) {
+        matched_pci_ = *target_pci;
+    }
 
     if (hsa_amd_agent_iterate_memory_pools(search.cpu, find_kernarg_pool_cb, &search) != HSA_STATUS_SUCCESS ||
         !search.found_kernarg) {
@@ -4154,14 +4417,21 @@ bool HsaReplayQueue::init(uint32_t min_ring_capacity,
         destroy();
         return false;
     }
+    min_ring_capacity_ = q_size;
+    use_shared_queue_pool_ = options.use_shared_queue_pool && matched_pci_.valid;
+    skip_clean_kernarg_flush_ = options.skip_clean_kernarg_flush;
+    use_adaptive_wait_ = options.use_adaptive_wait;
+    last_pooled_queue_uid_ = 0u;
 
-    if (hsa_queue_create(gpu_agent_, q_size, HSA_QUEUE_TYPE_SINGLE, nullptr, nullptr,
-                         std::numeric_limits<uint32_t>::max(), std::numeric_limits<uint32_t>::max(),
-                         &queue_) != HSA_STATUS_SUCCESS ||
-        queue_ == nullptr) {
-        set_err(err, "hsa_queue_create failed");
-        destroy();
-        return false;
+    if (!use_shared_queue_pool_) {
+        if (hsa_queue_create(gpu_agent_, q_size, HSA_QUEUE_TYPE_SINGLE, nullptr, nullptr,
+                             std::numeric_limits<uint32_t>::max(), std::numeric_limits<uint32_t>::max(),
+                             &queue_) != HSA_STATUS_SUCCESS ||
+            queue_ == nullptr) {
+            set_err(err, "hsa_queue_create failed");
+            destroy();
+            return false;
+        }
     }
 
     uint64_t alloc_bytes = 0u;
@@ -4198,29 +4468,76 @@ bool HsaReplayQueue::init(uint32_t min_ring_capacity,
     }
     std::memset(kernarg_slab_, 0, static_cast<size_t>(alloc_bytes));
     kernarg_slab_bytes_ = static_cast<size_t>(alloc_bytes);
+    kernarg_flush_.mark_dirty();
 
-    if (hsa_signal_create(1, 0, nullptr, &completion_signal_) != HSA_STATUS_SUCCESS) {
-        set_err(err, "hsa_signal_create failed");
-        destroy();
-        return false;
+    if (!use_shared_queue_pool_) {
+        if (hsa_signal_create(1, 0, nullptr, &completion_signal_) != HSA_STATUS_SUCCESS) {
+            set_err(err, "hsa_signal_create failed");
+            destroy();
+            return false;
+        }
     }
     lifecycle_.reset_for_init();
     return true;
 }
 
 void HsaReplayQueue::destroy() noexcept {
-    // Astra P0-(b): drain/quiesce/destroy queue FIRST; refuse to free signal/kernarg slab if
-    // poisoned/unquiesced so a hung GPU can never UAF freed memory.
-    bool q_quiesced = true;
+    // Astra P0-(b) / W81-03a: drain/quiesce/destroy queue FIRST; refuse to free signal/kernarg slab
+    // (or shut down HSA) if poisoned/unquiesced — including in shared-pool mode where queue_ == nullptr!
+    bool q_quiesced = false;
+    bool leaked_this_destroy = false;
     const bool safe_to_free = lifecycle_.prepare_safe_teardown(
         kDefaultWaitTimeoutNs,
-        [this](uint64_t timeout_ns) { return wait_completion(timeout_ns, 0, nullptr); },
+        [this](uint64_t timeout_ns) {
+            if (use_shared_queue_pool_) return false;
+            return wait_completion(timeout_ns, 0, nullptr);
+        },
         [this, &q_quiesced]() {
-            if (queue_ == nullptr) return true;
+            if (use_shared_queue_pool_) {
+                const bool pool_unquiesced =
+                    pool_quarantined_ ||
+                    (active_pooled_queue_uid_ != 0u &&
+                     shared_replay_queue_pool().is_uid_quarantined(active_pooled_queue_uid_));
+                q_quiesced = evaluate_teardown_quiesce(
+                    /*is_shared_pool=*/true,
+                    lifecycle_.is_poisoned(),
+                    lifecycle_.is_awaiting_completion(),
+                    pool_unquiesced,
+                    /*hw_queue_present=*/false,
+                    /*hw_read_eq_write=*/false,
+                    /*completion_sig_done=*/false);
+                return q_quiesced;
+            }
+            if (queue_ == nullptr) {
+                q_quiesced = evaluate_teardown_quiesce(
+                    /*is_shared_pool=*/false,
+                    lifecycle_.is_poisoned(),
+                    lifecycle_.is_awaiting_completion(),
+                    /*pool_quarantined=*/false,
+                    /*hw_queue_present=*/false,
+                    /*hw_read_eq_write=*/false,
+                    /*completion_sig_done=*/false);
+                return q_quiesced;
+            }
+            const bool was_poisoned = lifecycle_.is_poisoned();
             (void)hsa_queue_inactivate(queue_);
             const uint64_t r = hsa_queue_load_read_index_scacquire(queue_);
             const uint64_t w = hsa_queue_load_write_index_relaxed(queue_);
-            q_quiesced = (r == w);
+            const bool sig_done = (completion_signal_.handle != 0) &&
+                                  (hsa_signal_load_scacquire(completion_signal_) == 0);
+            q_quiesced = evaluate_teardown_quiesce(
+                /*is_shared_pool=*/false,
+                was_poisoned,
+                lifecycle_.is_awaiting_completion(),
+                /*pool_quarantined=*/false,
+                /*hw_queue_present=*/true,
+                /*hw_read_eq_write=*/(r == w),
+                /*completion_sig_done=*/sig_done);
+            if (was_poisoned && !q_quiesced) {
+                // Keep queue inactivated and leaked rather than destroying a live GPU queue.
+                queue_ = nullptr;
+                return false;
+            }
             const hsa_status_t dst = hsa_queue_destroy(queue_);
             queue_ = nullptr;
             return dst == HSA_STATUS_SUCCESS;
@@ -4237,17 +4554,28 @@ void HsaReplayQueue::destroy() noexcept {
             kernarg_slab_ = nullptr;
             kernarg_slab_bytes_ = 0;
         }
+        pool_quarantined_ = false;
+        active_pooled_queue_uid_ = 0u;
     } else {
+        leaked_this_destroy = true;
+        unquiesced_leaked_ = true;
+        if (use_shared_queue_pool_) {
+            pool_quarantined_ = true;
+        }
         std::fprintf(stderr,
-                     "[aql_replay] WARNING: queue did not cleanly quiesce/destroy; leaking signal/kernarg slab to prevent UAF\n");
+                     "[aql_replay] WARNING: queue/pool did not cleanly quiesce/destroy; quarantining signal/kernarg slab to prevent UAF\n");
         completion_signal_.handle = 0;
         kernarg_slab_ = nullptr;
         kernarg_slab_bytes_ = 0;
     }
     kernargs_in_vram_ = false;
+    use_shared_queue_pool_ = false;
+    skip_clean_kernarg_flush_ = false;
+    use_adaptive_wait_ = false;
+    last_pooled_queue_uid_ = 0u;
     timestamp_freq_hz_ = 0;
     matched_pci_ = PciBdf{};
-    if (hsa_initialized_by_us_ && safe_to_free) {
+    if (hsa_initialized_by_us_ && safe_to_free && !leaked_this_destroy) {
         hsa_shut_down();
         hsa_initialized_by_us_ = false;
     }
@@ -4279,7 +4607,13 @@ EmitResult HsaReplayQueue::emit_batch(const AqlReplayPlan& plan) noexcept {
         return res;
     }
     if (kernargs_in_vram_) {
-        flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+        if (skip_clean_kernarg_flush_) {
+            kernarg_flush_.flush_if_dirty([this]() {
+                flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+            });
+        } else {
+            flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+        }
     }
     RingView view{};
     view.base_address = static_cast<uint8_t*>(queue_->base_address);
@@ -4317,6 +4651,169 @@ bool HsaReplayQueue::wait_completion(uint64_t timeout_ns,
             if (queue_ != nullptr) (void)hsa_queue_inactivate(queue_);
         },
         err);
+}
+
+bool HsaReplayQueue::wait_completion_adaptive(aql2_w81::GraphKind kind,
+                                              uint64_t timeout_ns,
+                                              hsa_signal_value_t expected,
+                                              std::string* err) noexcept {
+    if (completion_signal_.handle == 0) {
+        set_err(err, "completion signal not initialized");
+        return false;
+    }
+    if (expected != 0) {
+        return wait_completion(timeout_ns, expected, err);
+    }
+    const bool ok = adaptive_wait_.wait_lt_one(
+        kind,
+        timeout_ns,
+        timestamp_freq_hz_,
+        []() { return query_hsa_timestamp_ticks(); },
+        [this](uint64_t wait_ticks, aql2_w81::WaitState st) {
+            const hsa_wait_state_t hsa_st =
+                (st == aql2_w81::WaitState::Active) ? HSA_WAIT_STATE_ACTIVE : HSA_WAIT_STATE_BLOCKED;
+            return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                completion_signal_, HSA_SIGNAL_CONDITION_LT, 1, wait_ticks, hsa_st));
+        },
+        [this]() {
+            lifecycle_.mark_poisoned();
+            if (queue_ != nullptr) (void)hsa_queue_inactivate(queue_);
+        },
+        err);
+    if (ok) {
+        lifecycle_.mark_completed();
+    } else {
+        lifecycle_.mark_poisoned();
+    }
+    return ok;
+}
+
+ReplayOutcome HsaReplayQueue::replay_sync_pooled_ex(AqlReplayPlan& plan,
+                                                       aql2_w81::GraphKind kind,
+                                                       uint64_t timeout_ns,
+                                                       std::string* err) noexcept {
+    if (!use_shared_queue_pool_ || kernarg_slab_ == nullptr || !matched_pci_.valid) {
+        set_err(err, "replay_sync_pooled: pooled mode not initialized");
+        return ReplayOutcome::NotSubmitted;
+    }
+    if (lifecycle_.is_poisoned() || pool_quarantined_) {
+        set_err(err, "replay_sync_pooled: session/pool poisoned from prior unquiesced submit");
+        return ReplayOutcome::SubmittedUnknown;
+    }
+    const aql2_w81::SharedQueueKey key{
+        matched_pci_.domain, matched_pci_.bus, matched_pci_.device, matched_pci_.function};
+    auto lease = shared_replay_queue_pool().acquire(key, std::max(min_ring_capacity_, plan.required_ring_capacity), err);
+    if (!lease) {
+        return ReplayOutcome::NotSubmitted;
+    }
+    auto* q = static_cast<hsa_queue_t*>(lease->handle);
+    hsa_signal_t sig{lease->signal_handle};
+    if (q == nullptr || sig.handle == 0u) {
+        lease.mark_poisoned();
+        set_err(err, "replay_sync_pooled: invalid leased queue or signal");
+        return ReplayOutcome::NotSubmitted;
+    }
+    if (lease->queue_uid != last_pooled_queue_uid_) {
+        plan.bind_completion_signal(sig.handle);
+        last_pooled_queue_uid_ = lease->queue_uid;
+    }
+    hsa_signal_silent_store_relaxed(sig, 1);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    if (kernargs_in_vram_) {
+        if (skip_clean_kernarg_flush_) {
+            kernarg_flush_.flush_if_dirty([this]() {
+                flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+            });
+        } else {
+            flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+        }
+    }
+
+    RingView view{};
+    view.base_address = static_cast<uint8_t*>(q->base_address);
+    view.capacity = q->size;
+    view.load_read_index = [q]() { return hsa_queue_load_read_index_scacquire(q); };
+    view.load_write_index = [q]() { return hsa_queue_load_write_index_relaxed(q); };
+    view.store_write_index_release = [q](uint64_t v) { hsa_queue_store_write_index_screlease(q, v); };
+    view.ring_doorbell_release = [q](uint64_t v) {
+        hsa_signal_store_screlease(q->doorbell_signal, static_cast<hsa_signal_value_t>(v));
+    };
+    const EmitResult er = AqlRingEmitter::emit_batch(view, plan);
+    if (!er.ok) {
+        const ReplayOutcome fail_kind = classify_emit_failure(er.packets_emitted, er.doorbell_rings);
+        set_err(err, er.error);
+        if (fail_kind == ReplayOutcome::SubmittedUnknown) {
+            active_pooled_queue_uid_ = lease->queue_uid;
+            pool_quarantined_ = true;
+            lease.mark_poisoned();
+            lifecycle_.mark_submitted();
+            lifecycle_.mark_poisoned();
+        }
+        return fail_kind;
+    }
+    active_pooled_queue_uid_ = lease->queue_uid;
+    lease.mark_submitted();
+    lifecycle_.mark_submitted();
+
+    bool wait_ok = false;
+    const uint64_t freq_hz = (lease->timestamp_freq_hz != 0u) ? lease->timestamp_freq_hz : timestamp_freq_hz_;
+    if (use_adaptive_wait_) {
+        wait_ok = adaptive_wait_.wait_lt_one(
+            kind,
+            timeout_ns,
+            freq_hz,
+            []() { return query_hsa_timestamp_ticks(); },
+            [sig](uint64_t wait_ticks, aql2_w81::WaitState st) {
+                const hsa_wait_state_t hsa_st =
+                    (st == aql2_w81::WaitState::Active) ? HSA_WAIT_STATE_ACTIVE : HSA_WAIT_STATE_BLOCKED;
+                return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                    sig, HSA_SIGNAL_CONDITION_LT, 1, wait_ticks, hsa_st));
+            },
+            [q, &lease, this]() {
+                pool_quarantined_ = true;
+                lease.mark_poisoned();
+                lifecycle_.mark_poisoned();
+                (void)hsa_queue_inactivate(q);
+            },
+            err);
+    } else {
+        QueueLifecycleGuard step_guard{};
+        step_guard.mark_submitted();
+        wait_ok = step_guard.wait_until_deadline(
+            timeout_ns,
+            freq_hz,
+            0,
+            []() { return query_hsa_timestamp_ticks(); },
+            [sig](uint64_t wait_ticks) {
+                return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                    sig, HSA_SIGNAL_CONDITION_EQ, 0, wait_ticks, HSA_WAIT_STATE_BLOCKED));
+            },
+            [q, &lease, this]() {
+                pool_quarantined_ = true;
+                lease.mark_poisoned();
+                lifecycle_.mark_poisoned();
+                (void)hsa_queue_inactivate(q);
+            },
+            err);
+    }
+    if (wait_ok) {
+        active_pooled_queue_uid_ = 0u;
+        lease.mark_completed();
+        lifecycle_.mark_completed();
+        return ReplayOutcome::Completed;
+    }
+    pool_quarantined_ = true;
+    lease.mark_poisoned();
+    lifecycle_.mark_poisoned();
+    return ReplayOutcome::SubmittedUnknown;
+}
+
+bool HsaReplayQueue::replay_sync_pooled(AqlReplayPlan& plan,
+                                        aql2_w81::GraphKind kind,
+                                        uint64_t timeout_ns,
+                                        std::string* err) noexcept {
+    return replay_sync_pooled_ex(plan, kind, timeout_ns, err) == ReplayOutcome::Completed;
 }
 
 // ============================================================================
@@ -4456,23 +4953,57 @@ bool HsaDualReplayQueue::init(uint32_t min_ring_capacity_q0,
 }
 
 void HsaDualReplayQueue::destroy() noexcept {
-    bool q_quiesced = true;
+    bool q_quiesced = false;
     const bool safe_to_free = lifecycle_.prepare_safe_teardown(
         kDefaultWaitTimeoutNs,
         [this](uint64_t timeout_ns) { return wait_completion(timeout_ns, 0, nullptr); },
         [this, &q_quiesced]() {
-            bool ok = true;
-            auto tear = [&](hsa_queue_t*& q) {
+            const bool was_poisoned = lifecycle_.is_poisoned();
+            const bool any_hw = (q_aux_ != nullptr || q_main_ != nullptr);
+            if (!any_hw) {
+                q_quiesced = evaluate_teardown_quiesce(
+                    /*is_shared_pool=*/false,
+                    was_poisoned,
+                    lifecycle_.is_awaiting_completion(),
+                    /*pool_quarantined=*/false,
+                    /*hw_queue_present=*/false,
+                    /*hw_read_eq_write=*/false,
+                    /*completion_sig_done=*/false);
+                return q_quiesced;
+            }
+            bool all_eq = true;
+            auto check_and_inactivate = [&](hsa_queue_t* q) {
                 if (q == nullptr) return;
                 (void)hsa_queue_inactivate(q);
                 const uint64_t r = hsa_queue_load_read_index_scacquire(q);
                 const uint64_t w = hsa_queue_load_write_index_relaxed(q);
-                q_quiesced = q_quiesced && (r == w);
+                all_eq = all_eq && (r == w);
+            };
+            check_and_inactivate(q_aux_);
+            check_and_inactivate(q_main_);
+            const bool sig_done = (master_signal_.handle != 0) &&
+                                  (hsa_signal_load_scacquire(master_signal_) == 0);
+            q_quiesced = evaluate_teardown_quiesce(
+                /*is_shared_pool=*/false,
+                was_poisoned,
+                lifecycle_.is_awaiting_completion(),
+                /*pool_quarantined=*/false,
+                /*hw_queue_present=*/true,
+                /*hw_read_eq_write=*/all_eq,
+                /*completion_sig_done=*/sig_done);
+            if (was_poisoned && !q_quiesced) {
+                q_aux_ = nullptr;
+                q_main_ = nullptr;
+                return false;
+            }
+            bool ok = true;
+            auto destroy_q = [&](hsa_queue_t*& q) {
+                if (q == nullptr) return;
                 if (hsa_queue_destroy(q) != HSA_STATUS_SUCCESS) ok = false;
                 q = nullptr;
             };
-            tear(q_aux_);
-            tear(q_main_);
+            destroy_q(q_aux_);
+            destroy_q(q_main_);
             return ok;
         },
         [&q_quiesced]() { return q_quiesced; });
@@ -4494,8 +5025,9 @@ void HsaDualReplayQueue::destroy() noexcept {
             kernarg_slab_bytes_ = 0;
         }
     } else {
+        unquiesced_leaked_ = true;
         std::fprintf(stderr,
-                     "[aql_replay] WARNING: 2-queue pair did not cleanly quiesce/destroy; leaking signals/slab to prevent UAF\n");
+                     "[aql_replay] WARNING: 2-queue pair did not cleanly quiesce/destroy; quarantining signals/slab to prevent UAF\n");
         master_signal_.handle = 0;
         kernarg_slab_ = nullptr;
         kernarg_slab_bytes_ = 0;
@@ -4668,6 +5200,10 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
     opts.level_schedule = false; // ExportedGraphPlan is already level-sorted by graph_any_order!
     opts.one_acquire_per_wave = (eff == AqlReplayMode::Tier2Coalesced);
     opts.append_completion_barrier = true; // Astra P0-(a) dedicated SYSTEM completion barrier
+    // Wave-81 P0 fix: automatically enforce 8-bank done_bank wave remapping for NEFON_AQL_REPLAY=2!
+    opts.max_banks_per_wave = 8u;
+    opts.allow_bank_remap = true;
+    opts.fail_closed_on_unremappable_bank = true;
     AqlReplayPlan plan{};
     if (!compile_aql_template(dag, eff, &plan, err, opts)) return false;
     if (!single_queue_.init(plan.required_ring_capacity, plan.slab.total_bytes, err, target_pci, queue_opts)) {
@@ -4678,33 +5214,76 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
         single_queue_.destroy();
         return false;
     }
-    plan.bind_completion_signal(single_queue_.completion_signal().handle);
+    single_queue_.mark_kernarg_slab_dirty();
+    if (!single_queue_.uses_shared_queue_pool()) {
+        plan.bind_completion_signal(single_queue_.completion_signal().handle);
+    }
     single_plan_ = std::move(plan);
     mode_ = eff;
     return true;
 }
 
-bool AqlReplaySession::replay_sync(uint64_t timeout_ns, std::string* err) noexcept {
+ReplayOutcome AqlReplaySession::replay_sync_ex(aql2_w81::GraphKind kind,
+                                               uint64_t timeout_ns,
+                                               std::string* err) noexcept {
     if (mode_ == AqlReplayMode::Tier3DualQueue) {
-        if (!dual_queue_.reset_signals(err)) return false;
+        if (dual_queue_.is_poisoned()) {
+            set_err(err, "dual replay queue poisoned after prior unquiesced submit");
+            return ReplayOutcome::SubmittedUnknown;
+        }
+        if (!dual_queue_.reset_signals(err)) {
+            return dual_queue_.is_poisoned() ? ReplayOutcome::SubmittedUnknown : ReplayOutcome::NotSubmitted;
+        }
         const auto res = dual_queue_.emit_dual_batch(dual_plan_);
         if (!res.ok) {
             set_err(err, res.error);
-            return false;
+            const ReplayOutcome fail_kind = classify_emit_failure(
+                res.q0.packets_emitted + res.q1.packets_emitted,
+                res.q0.doorbell_rings + res.q1.doorbell_rings);
+            if (fail_kind == ReplayOutcome::SubmittedUnknown) {
+                dual_queue_.mark_poisoned();
+            }
+            return fail_kind;
         }
-        return dual_queue_.wait_completion(timeout_ns, 0, err);
+        return dual_queue_.wait_completion(timeout_ns, 0, err)
+                   ? ReplayOutcome::Completed
+                   : ReplayOutcome::SubmittedUnknown;
     }
     if (mode_ == AqlReplayMode::Tier1System || mode_ == AqlReplayMode::Tier2Coalesced) {
-        if (!single_queue_.reset_completion_signal(1, err)) return false;
+        if (single_queue_.uses_shared_queue_pool()) {
+            return single_queue_.replay_sync_pooled_ex(single_plan_, kind, timeout_ns, err);
+        }
+        if (single_queue_.is_poisoned()) {
+            set_err(err, "replay queue poisoned after prior unquiesced submit");
+            return ReplayOutcome::SubmittedUnknown;
+        }
+        if (!single_queue_.reset_completion_signal(1, err)) {
+            return single_queue_.is_poisoned() ? ReplayOutcome::SubmittedUnknown : ReplayOutcome::NotSubmitted;
+        }
         const auto res = single_queue_.emit_batch(single_plan_);
         if (!res.ok) {
             set_err(err, res.error);
-            return false;
+            const ReplayOutcome fail_kind = classify_emit_failure(res.packets_emitted, res.doorbell_rings);
+            if (fail_kind == ReplayOutcome::SubmittedUnknown) {
+                single_queue_.mark_poisoned();
+            }
+            return fail_kind;
         }
-        return single_queue_.wait_completion(timeout_ns, 0, err);
+        const bool ok = single_queue_.uses_adaptive_wait()
+                            ? single_queue_.wait_completion_adaptive(kind, timeout_ns, 0, err)
+                            : single_queue_.wait_completion(timeout_ns, 0, err);
+        return ok ? ReplayOutcome::Completed : ReplayOutcome::SubmittedUnknown;
     }
     set_err(err, "AqlReplaySession not built");
-    return false;
+    return ReplayOutcome::NotSubmitted;
+}
+
+bool AqlReplaySession::replay_sync(uint64_t timeout_ns, std::string* err) noexcept {
+    return replay_sync_ex(aql2_w81::GraphKind::Verify, timeout_ns, err) == ReplayOutcome::Completed;
+}
+
+bool AqlReplaySession::replay_sync(aql2_w81::GraphKind kind, uint64_t timeout_ns, std::string* err) noexcept {
+    return replay_sync_ex(kind, timeout_ns, err) == ReplayOutcome::Completed;
 }
 
 bool AqlReplaySession::is_ready() const noexcept {

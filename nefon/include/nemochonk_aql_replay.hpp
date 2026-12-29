@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "graph_any_order.hpp"
+#include "nemochonk_aql2_bridge.hpp"
 
 #if defined(__linux__) && defined(NEFON_HAS_HSA_RUNTIME)
 #include <mutex>
@@ -43,6 +44,10 @@ struct AqlCompileOptions {
     // instead of forcing BARRIER=1 on the final KernelDispatch packet. Lets parallel leaves in the last wave overlap
     // while guaranteeing completion_signal NEVER fires before every prior dispatch finishes and flushes to SYSTEM scope.
     bool append_completion_barrier = false;
+    // Wave-81 P0 done_bank 8-bank wave remap (eliminates w79b_aql2 sha16 drift when >=5 split-K kernels coalesce).
+    uint32_t max_banks_per_wave = 8u;              // matches hf::any_order::kCounterBanks (was effectively 4 via plan_levels)
+    bool allow_bank_remap = true;                  // remap colliding done_bank across [0..max_banks_per_wave-1]
+    bool fail_closed_on_unremappable_bank = true;  // reject unremappable done_bank >= max_banks_per_wave
 };
 
 // HSA AQL packet type codes (mirrors hsa_packet_type_t in <hsa/hsa.h>).
@@ -358,6 +363,10 @@ struct AqlCompileStats {
     uint32_t release_system_count = 0;
     uint32_t disjoint_no_barrier_count = 0;
     uint32_t implicit_hazard_edges = 0;
+    uint32_t bank_overflow_splits = 0;
+    uint32_t fixed_bank_collision_splits = 0;
+    uint32_t remapped_bank_count = 0;
+    uint32_t max_banks_in_wave = 0;
     uint32_t required_ring_capacity = 0;
     uint32_t kernarg_slab_bytes = 0;
 };
@@ -379,6 +388,7 @@ struct AqlReplayPlan {
     AqlCompileOptions options;
     std::vector<AqlPacketTemplate> packets; // Execution order [0..N-1]
     std::vector<uint32_t> exec_order;       // exec_index -> DependencyDag::nodes index
+    std::vector<int32_t> remapped_done_bank;// DAG node index -> -1 if unused, else [0..max_banks_per_wave-1]
     KernargSlabLayout slab;
     uint32_t required_ring_capacity = 0;
     AqlCompileStats stats;
@@ -440,6 +450,46 @@ struct EmitResult {
     uint32_t doorbell_rings = 0;
     const char* error = "";
 };
+
+// Astra W81-03a: 3-state replay outcome distinguishing safe pre-submit failures (where
+// hipGraphLaunch fallback is legal) from post-submit timeouts / unknown GPU state (where
+// launching a second graph on live GPU state would cause double execution, KV corruption, or UAF).
+enum class ReplayOutcome : uint8_t {
+    NotSubmitted = 0,     // Safe: zero packets rung on the GPU queue; hipGraphLaunch fallback allowed
+    Completed = 1,        // Success: completion signal observed with SYSTEM scope
+    SubmittedUnknown = 2, // UNSAFE: packets may still be in flight; quarantine & abort (NO fallback!)
+};
+
+inline constexpr bool replay_allows_hip_fallback(ReplayOutcome outcome) noexcept {
+    return outcome == ReplayOutcome::NotSubmitted;
+}
+
+// Pure-C++ classification of an emit failure using actual ring-emission counters.
+inline constexpr ReplayOutcome classify_emit_failure(uint32_t packets_emitted,
+                                                     uint32_t doorbell_rings) noexcept {
+    return (packets_emitted == 0u && doorbell_rings == 0u)
+               ? ReplayOutcome::NotSubmitted
+               : ReplayOutcome::SubmittedUnknown;
+}
+
+// Pure-C++ teardown quiesce predicate shared by HsaReplayQueue::destroy() and
+// HsaDualReplayQueue::destroy() so shared-pool mode NEVER defaults q_quiesced = true when
+// queue_ == nullptr and a poisoned/unquiesced lease or lifecycle exists.
+inline constexpr bool evaluate_teardown_quiesce(bool is_shared_pool,
+                                                bool lifecycle_poisoned,
+                                                bool lifecycle_awaiting,
+                                                bool pool_quarantined,
+                                                bool hw_queue_present,
+                                                bool hw_read_eq_write,
+                                                bool completion_sig_done) noexcept {
+    if (is_shared_pool) {
+        return !lifecycle_poisoned && !lifecycle_awaiting && !pool_quarantined;
+    }
+    if (!hw_queue_present) {
+        return !lifecycle_poisoned && !lifecycle_awaiting;
+    }
+    return hw_read_eq_write && (!lifecycle_poisoned || completion_sig_done);
+}
 
 // Abstraction over an HSA user-mode queue ring so emission ordering & wraparound can be tested on CPU.
 struct RingView {
@@ -776,6 +826,10 @@ struct ReplayQueueOptions {
     bool kernargs_in_vram = false;
     // RDNA3 gfx1100 hardware invariant: AQL ring MUST stay in host memory (VRAM ring regresses 20x).
     bool enforce_host_ring_only = true;
+    // Wave-81 Track 2 opt-in features (all default false = exact legacy behavior).
+    bool use_shared_queue_pool = false;    // NEFON_AQL_SHARED_QUEUE_POOL=1
+    bool skip_clean_kernarg_flush = false; // Dirty-flagged VRAM PCIe BAR flush skip on immutable replays
+    bool use_adaptive_wait = false;        // NEFON_AQL_ADAPTIVE_WAIT=1
 
     static constexpr ReplayQueueOptions recommended_rdna3() noexcept {
         ReplayQueueOptions o{};
@@ -854,7 +908,12 @@ public:
 
     void destroy() noexcept;
 
-    bool is_ready() const noexcept { return queue_ != nullptr && !lifecycle_.is_poisoned(); }
+    bool is_ready() const noexcept {
+        if (use_shared_queue_pool_) {
+            return kernarg_slab_ != nullptr && !lifecycle_.is_poisoned();
+        }
+        return queue_ != nullptr && !lifecycle_.is_poisoned();
+    }
     bool is_poisoned() const noexcept { return lifecycle_.is_poisoned(); }
     bool has_pending_work() const noexcept { return lifecycle_.is_awaiting_completion(); }
     uint64_t timestamp_freq_hz() const noexcept { return timestamp_freq_hz_; }
@@ -864,7 +923,17 @@ public:
     void* kernarg_slab() const noexcept { return kernarg_slab_; }
     size_t kernarg_slab_bytes() const noexcept { return kernarg_slab_bytes_; }
     bool kernargs_in_vram() const noexcept { return kernargs_in_vram_; }
+    bool uses_shared_queue_pool() const noexcept { return use_shared_queue_pool_; }
+    bool uses_adaptive_wait() const noexcept { return use_adaptive_wait_; }
+    bool is_pool_quarantined() const noexcept { return pool_quarantined_; }
+    bool unquiesced_leaked() const noexcept { return unquiesced_leaked_; }
+    void mark_poisoned() noexcept { lifecycle_.mark_poisoned(); }
     hsa_signal_t completion_signal() const noexcept { return completion_signal_; }
+
+    void mark_kernarg_slab_dirty() noexcept { kernarg_flush_.mark_dirty(); }
+    const aql2_w81::KernargFlushStats& kernarg_flush_stats() const noexcept { return kernarg_flush_.stats(); }
+    const aql2_w81::AdaptiveWaitStats& adaptive_wait_stats() const noexcept { return adaptive_wait_.stats(); }
+    static aql2_w81::SharedQueuePoolStats shared_queue_pool_stats();
 
     // Refuses to reset if queue is poisoned or prior GPU work has not yet signaled completion.
     bool reset_completion_signal(hsa_signal_value_t value = 1, std::string* err = nullptr) noexcept;
@@ -872,10 +941,32 @@ public:
     bool wait_completion(uint64_t timeout_ns = kDefaultWaitTimeoutNs,
                          hsa_signal_value_t expected = 0,
                          std::string* err = nullptr) noexcept;
+    bool wait_completion_adaptive(aql2_w81::GraphKind kind,
+                                  uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                  hsa_signal_value_t expected = 0,
+                                  std::string* err = nullptr) noexcept;
+    ReplayOutcome replay_sync_pooled_ex(AqlReplayPlan& plan,
+                                        aql2_w81::GraphKind kind,
+                                        uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                        std::string* err = nullptr) noexcept;
+    bool replay_sync_pooled(AqlReplayPlan& plan,
+                            aql2_w81::GraphKind kind,
+                            uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                            std::string* err = nullptr) noexcept;
 
 private:
     bool hsa_initialized_by_us_ = false;
+    bool use_shared_queue_pool_ = false;
+    bool skip_clean_kernarg_flush_ = false;
+    bool use_adaptive_wait_ = false;
+    bool pool_quarantined_ = false;
+    bool unquiesced_leaked_ = false;
+    uint32_t min_ring_capacity_ = kMinRecommendedRingCapacity;
+    uint64_t last_pooled_queue_uid_ = 0;
+    uint64_t active_pooled_queue_uid_ = 0;
     QueueLifecycleGuard lifecycle_{};
+    aql2_w81::KernargSlabFlushTracker kernarg_flush_{};
+    aql2_w81::AdaptiveWaitTracker adaptive_wait_{};
     uint64_t timestamp_freq_hz_ = 0;
     PciBdf matched_pci_{};
     hsa_agent_t gpu_agent_{};
@@ -910,6 +1001,8 @@ public:
     bool is_ready() const noexcept { return q_main_ != nullptr && q_aux_ != nullptr && !lifecycle_.is_poisoned(); }
     bool is_poisoned() const noexcept { return lifecycle_.is_poisoned(); }
     bool has_pending_work() const noexcept { return lifecycle_.is_awaiting_completion(); }
+    bool unquiesced_leaked() const noexcept { return unquiesced_leaked_; }
+    void mark_poisoned() noexcept { lifecycle_.mark_poisoned(); }
     hsa_agent_t gpu_agent() const noexcept { return gpu_agent_; }
     void* kernarg_slab() const noexcept { return kernarg_slab_; }
     size_t kernarg_slab_bytes() const noexcept { return kernarg_slab_bytes_; }
@@ -925,6 +1018,7 @@ public:
 
 private:
     bool hsa_initialized_by_us_ = false;
+    bool unquiesced_leaked_ = false;
     QueueLifecycleGuard lifecycle_{};
     uint64_t timestamp_freq_hz_ = 0;
     PciBdf matched_pci_{};
@@ -965,7 +1059,15 @@ public:
                                   const ReplayQueueOptions& queue_opts = ReplayQueueOptions::recommended_rdna3());
 
     // 3. Execute one full decode/verify graph step and wait for SYSTEM-scoped completion.
+    //    `replay_sync_ex()` distinguishes NotSubmitted (safe hipGraphLaunch fallback) from
+    //    SubmittedUnknown (timeout/post-submit error: MUST quarantine & abort, NO fallback).
+    ReplayOutcome replay_sync_ex(aql2_w81::GraphKind kind,
+                                 uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                 std::string* err = nullptr) noexcept;
     bool replay_sync(uint64_t timeout_ns = kDefaultWaitTimeoutNs, std::string* err = nullptr) noexcept;
+    bool replay_sync(aql2_w81::GraphKind kind,
+                     uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                     std::string* err = nullptr) noexcept;
 
     bool is_ready() const noexcept;
     AqlReplayMode active_mode() const noexcept { return mode_; }

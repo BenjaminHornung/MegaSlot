@@ -1,3 +1,5 @@
+#pragma once
+
 #define NC_POOL_PREFILL 1
 #include "nemochonk_moe_pool_internal.cuh"
 #undef NC_POOL_PREFILL
@@ -279,22 +281,6 @@ void launch_db_w1(const DbW1& args)
     else with_bits(args.w1_mode, bm_tag, launch);
 }
 
-template void launch_db_w1<false, false, 64, false>(const DbW1&);
-template void launch_db_w1<false, false, 128, false>(const DbW1&);
-template void launch_db_w1<false, true, 64, false>(const DbW1&);
-template void launch_db_w1<false, true, 128, false>(const DbW1&);
-template void launch_db_w1<true, false, 64, false>(const DbW1&);
-template void launch_db_w1<true, false, 128, false>(const DbW1&);
-template void launch_db_w1<true, true, 64, false>(const DbW1&);
-template void launch_db_w1<true, true, 128, false>(const DbW1&);
-template void launch_db_w1<false, false, 0, false>(const DbW1&);
-template void launch_db_w1<false, true, 0, false>(const DbW1&);
-template void launch_db_w1<true, false, 0, false>(const DbW1&);
-template void launch_db_w1<true, true, 0, false>(const DbW1&);
-template void launch_db_w1<false, true, 256, false>(const DbW1&);
-template void launch_db_w1<true, true, 256, false>(const DbW1&);
-template void launch_db_w1<false, true, 256, true>(const DbW1&);
-template void launch_db_w1<true, true, 256, true>(const DbW1&);
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
@@ -341,14 +327,6 @@ void launch_bucket_w1(const BucketW1& args)
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-template void launch_bucket_w1<false, false, 64>(const BucketW1&);
-template void launch_bucket_w1<false, false, 128>(const BucketW1&);
-template void launch_bucket_w1<false, true, 64>(const BucketW1&);
-template void launch_bucket_w1<false, true, 128>(const BucketW1&);
-template void launch_bucket_w1<true, false, 64>(const BucketW1&);
-template void launch_bucket_w1<true, false, 128>(const BucketW1&);
-template void launch_bucket_w1<true, true, 64>(const BucketW1&);
-template void launch_bucket_w1<true, true, 128>(const BucketW1&);
 #endif
 
 } // namespace pool_detail

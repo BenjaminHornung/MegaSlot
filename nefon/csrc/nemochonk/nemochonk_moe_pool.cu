@@ -1,6 +1,7 @@
 #define NC_POOL_PREFILL 1
 #include "nemochonk_moe_pool_internal.cuh"
 #undef NC_POOL_PREFILL
+#include "nemochonk_w81_gdp_router.cuh"
 
 
 namespace hf {
@@ -10764,7 +10765,9 @@ bool NemoChonkMoePool::launch_routed_moe_on_stream(
     cudaStream_t moe_stream,
     cudaEvent_t ev_router_done,
     cudaEvent_t ev_moe_done,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    bool plan_already_built,
+    bool prerot_already_built)
 {
     if (moe_stream == nullptr || main_stream == moe_stream) return false;
     cudaEvent_t ev_rd = ev_router_done ? ev_router_done : ev_verify_router_done_;
@@ -10781,7 +10784,8 @@ bool NemoChonkMoePool::launch_routed_moe_on_stream(
     HF_CUDA_CHECK(cudaStreamWaitEvent(moe_stream, ev_rd, 0));
     launch_exl3_gpu_routed(
         layer_idx, d_x_f32, eff_out, d_topk_ids, d_topk_weights,
-        M, add_to_y, moe_stream, d_early_stop, &verify_overlap_ws_);
+        M, add_to_y, moe_stream, d_early_stop, &verify_overlap_ws_,
+        plan_already_built, prerot_already_built);
     HF_CUDA_CHECK(cudaEventRecord(ev_md, moe_stream));
 
     verify_overlap_in_flight_ = true;
@@ -10824,7 +10828,9 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     bool add_to_y,
     cudaStream_t compute_stream,
     const int32_t* d_early_stop,
-    const VerifyOverlapWorkspace* override_ws)
+    const VerifyOverlapWorkspace* override_ws,
+    bool plan_already_built,
+    bool prerot_already_built)
 {
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0 || M > EXL3_GPU_BATCH_MAX_M) {
         return;
@@ -10975,19 +10981,23 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const size_t u1_smem_bytes  = size_t(L) * sizeof(half);
     if (M >= 2 && have_plan_prefix && total_pairs <= EXL3_GRP_MAX_PAIRS && grp_smem_bytes <= 32768ULL) {
         const size_t x_rot_verify_bytes = size_t(total_pairs) * size_t(L) * sizeof(half);
-        const bool use_verify_prerot =
-            env_verify_prerot && ((L & 127) == 0) &&
-            (partials_cap_floats * sizeof(float) >= x_rot_verify_bytes);
+        const bool can_prerot_ws =
+            ((L & 127) == 0) && (partials_cap_floats * sizeof(float) >= x_rot_verify_bytes);
+        const bool use_verify_prerot = plan_already_built
+            ? (prerot_already_built && can_prerot_ws)
+            : (env_verify_prerot && can_prerot_ws);
         half* d_x_rot_verify = use_verify_prerot ? reinterpret_cast<half*>(d_partials) : nullptr;
-        if (use_verify_prerot) {
-            const int g_grp = 1 + total_pairs * (L >> 7);
-            nemochonk_exl3_moe_group_experts_and_prerot_kernel<<<g_grp, 32, 0, compute_stream>>>(
-                d_topk_ids, d_plan, d_x_f32, d_experts, d_x_rot_verify, total_pairs, L, K, E, grp_max_m);
-        } else {
-            nemochonk_exl3_moe_group_experts_kernel<<<1, 32, 0, compute_stream>>>(
-                d_topk_ids, d_plan, total_pairs, E, grp_max_m);
+        if (!plan_already_built) {
+            if (use_verify_prerot) {
+                const int g_grp = 1 + total_pairs * (L >> 7);
+                nemochonk_exl3_moe_group_experts_and_prerot_kernel<<<g_grp, 32, 0, compute_stream>>>(
+                    d_topk_ids, d_plan, d_x_f32, d_experts, d_x_rot_verify, total_pairs, L, K, E, grp_max_m);
+            } else {
+                nemochonk_exl3_moe_group_experts_kernel<<<1, 32, 0, compute_stream>>>(
+                    d_topk_ids, d_plan, total_pairs, E, grp_max_m);
+            }
+            HF_CUDA_CHECK(cudaPeekAtLastError());
         }
-        HF_CUDA_CHECK(cudaPeekAtLastError());
 
         static const bool env_sort_cnt_desc = nc_exl3_env_moe_sort_cnt_desc();
         const Exl3GroupPlanView plan_view{
@@ -12465,11 +12475,18 @@ void NemoChonkMoePool::finish_exl3_batch(
     // AND grouped tiled GPU prefill (M > 8): zero host syncs, zero D2H/H2D, zero atomics!
     if (exl3_batch_used_gpu_route_ && is_layer_gpu_direct_exl3(layer_idx) &&
         exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
+        const bool plan_ready =
+            exl3_batch_plan_prebuilt_ && exl3_batch_plan_layer_ == layer_idx && exl3_batch_plan_m_ == M;
+        const bool prerot_ready = plan_ready && exl3_batch_prerot_prebuilt_;
+        exl3_batch_plan_prebuilt_ = false;
+        exl3_batch_prerot_prebuilt_ = false;
+        exl3_batch_plan_layer_ = -1;
+        exl3_batch_plan_m_ = 0;
         if (M <= EXL3_GPU_BATCH_MAX_M) {
             launch_exl3_gpu_routed(
                 layer_idx, d_x_f32, d_y_out_f32,
                 exl3_batch_topk_ids_ptr_, exl3_batch_topk_w_ptr_,
-                M, add_to_y, compute_stream);
+                M, add_to_y, compute_stream, nullptr, nullptr, plan_ready, prerot_ready);
         } else {
             launch_exl3_gpu_routed_prefill(
                 layer_idx, d_x_f32, d_y_out_f32,
@@ -13055,6 +13072,10 @@ void NemoChonkMoePool::begin_route_async(
     cudaEvent_t ev_router_done,
     cudaEvent_t ev_moe_done)
 {
+    exl3_batch_plan_prebuilt_ = false;
+    exl3_batch_prerot_prebuilt_ = false;
+    exl3_batch_plan_layer_ = -1;
+    exl3_batch_plan_m_ = 0;
     if (exl3_mode_) {
         (void)is_spec_verify;
         exl3_batch_topk_ids_ptr_ = d_topk_ids;
@@ -13139,6 +13160,143 @@ void NemoChonkMoePool::begin_route_async(
     } else {
         async_cpu_dispatched_ = false;
     }
+}
+
+bool NemoChonkMoePool::can_fuse_router_and_plan(
+    int layer_idx,
+    int M,
+    int num_experts,
+    const float* d_x_f32,
+    const float* d_router_logits,
+    int32_t* d_topk_ids,
+    float* d_topk_weights,
+    bool launch_now,
+    cudaStream_t moe_stream,
+    const float* d_y_out_f32) const noexcept
+{
+    if (!exl3_mode_ || !is_layer_gpu_direct_exl3(layer_idx)) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return false;
+    const int K = cfg_.moe_top_k;
+    const int L = cfg_.moe_latent_dim;
+    if (M < 2 || M > 8 || M > EXL3_GPU_BATCH_MAX_M) return false;
+    if (num_experts <= 0 || num_experts > 512 || K <= 0 || K > 16) return false;
+    const int total_pairs = M * K;
+    if (total_pairs <= 0 || total_pairs > 128 || total_pairs > EXL3_GRP_MAX_PAIRS) return false;
+    if (!d_x_f32 || !d_router_logits || !d_topk_ids || !d_topk_weights) return false;
+    const int grp_max_m = resolve_verify_grp_max_m(M);
+    if (size_t(grp_max_m) * size_t(L) * sizeof(half) > 32768ULL) return false;
+
+    // Workspace non-aliasing gate: NEVER write d_plan into d_exl3_ws_ (which aliases prefill/mixer
+    // scratch d_scratch_bf16_ before run_mixer()). Require either verify_overlap_ws_ (when launching
+    // immediately on moe_stream) OR dedicated zero-alias d_small_ws_ (under NEFON_GRAPH_LEVEL_ORDER=1).
+    if (launch_now && moe_verify_overlap_enabled_ && verify_overlap_ws_.ready() && moe_stream != nullptr) {
+        const float* eff_out = d_y_out_f32 ? d_y_out_f32 : verify_overlap_ws_.d_routed_out;
+        return verify_overlap_ws_.ws_bytes > EXL3_GRP_PLAN_BYTES + 4096ULL &&
+               can_launch_routed_moe_on_stream(layer_idx, M, d_x_f32, d_topk_ids, d_topk_weights, moe_stream, eff_out);
+    }
+    return (d_small_ws_ != nullptr) && (small_ws_bytes_ > EXL3_GRP_PLAN_BYTES + 4096ULL);
+}
+
+bool NemoChonkMoePool::begin_route_and_plan_async(
+    int layer_idx,
+    const float* d_router_logits,
+    const float* d_router_biases,
+    bool bias_on_logits,
+    float routed_scale,
+    int num_experts,
+    int32_t* d_topk_ids,
+    float* d_topk_weights,
+    int M,
+    cudaStream_t compute_stream,
+    const float* d_x_f32,
+    bool fuse_prerot,
+    bool is_spec_verify,
+    bool launch_now,
+    cudaStream_t moe_stream,
+    float* d_y_out_f32,
+    cudaEvent_t ev_router_done,
+    cudaEvent_t ev_moe_done,
+    const int32_t* d_early_stop)
+{
+    (void)is_spec_verify;
+    exl3_batch_plan_prebuilt_ = false;
+    exl3_batch_prerot_prebuilt_ = false;
+    exl3_batch_plan_layer_ = -1;
+    exl3_batch_plan_m_ = 0;
+
+    if (!can_fuse_router_and_plan(layer_idx, M, num_experts, d_x_f32, d_router_logits,
+                                  d_topk_ids, d_topk_weights, launch_now, moe_stream, d_y_out_f32)) {
+        return false;
+    }
+
+    const int K = cfg_.moe_top_k;
+    const int L = cfg_.moe_latent_dim;
+    const int total_pairs = M * K;
+    const int grp_max_m = resolve_verify_grp_max_m(M);
+    const Exl3MoeExpertDev* d_experts =
+        d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
+    const size_t x_rot_verify_bytes = size_t(total_pairs) * size_t(L) * sizeof(half);
+
+    const bool use_overlap =
+        launch_now && moe_verify_overlap_enabled_ && verify_overlap_ws_.ready() &&
+        moe_stream != nullptr && moe_stream != compute_stream;
+
+    if (use_overlap) {
+        cudaEvent_t ev_rd = ev_router_done ? ev_router_done : ev_verify_router_done_;
+        cudaEvent_t ev_md = ev_moe_done ? ev_moe_done : ev_verify_moe_done_;
+        if (ev_rd == nullptr || ev_md == nullptr) return false;
+        float* eff_out = d_y_out_f32 ? d_y_out_f32 : verify_overlap_ws_.d_routed_out;
+        auto* ws_base = static_cast<uint8_t*>(verify_overlap_ws_.d_plan_and_partials);
+        auto* d_plan = reinterpret_cast<Exl3GroupPlanDev*>(ws_base);
+        const size_t partials_bytes = verify_overlap_ws_.ws_bytes - EXL3_GRP_PLAN_BYTES;
+        const bool do_prerot = fuse_prerot && ((L & 127) == 0) && (partials_bytes >= x_rot_verify_bytes);
+        half* d_x_rot = do_prerot ? reinterpret_cast<half*>(ws_base + EXL3_GRP_PLAN_BYTES) : nullptr;
+
+        HF_CUDA_CHECK(cudaEventRecord(ev_rd, compute_stream));
+        HF_CUDA_CHECK(cudaStreamWaitEvent(moe_stream, ev_rd, 0));
+        w81_gdp_router::launch_w81_router_topk_and_moe_plan(
+            d_router_logits, d_router_biases, bias_on_logits, routed_scale,
+            d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
+            d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, moe_stream);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        launch_exl3_gpu_routed(
+            layer_idx, d_x_f32, eff_out, d_topk_ids, d_topk_weights,
+            M, /*add_to_y=*/false, moe_stream, d_early_stop, &verify_overlap_ws_,
+            /*plan_already_built=*/true, /*prerot_already_built=*/do_prerot);
+        HF_CUDA_CHECK(cudaEventRecord(ev_md, moe_stream));
+
+        verify_overlap_in_flight_ = true;
+        verify_overlap_layer_idx_ = layer_idx;
+        verify_overlap_M_ = M;
+        verify_overlap_out_ptr_ = eff_out;
+        verify_overlap_join_event_ = ev_md;
+        exl3_batch_topk_ids_ptr_ = d_topk_ids;
+        exl3_batch_topk_w_ptr_ = d_topk_weights;
+        exl3_batch_used_gpu_route_ = false;
+        return true;
+    }
+
+    // Dedicated zero-alias d_small_ws_ path (e.g. NEFON_GRAPH_LEVEL_ORDER=1 / AQL-2).
+    auto* ws_base = static_cast<uint8_t*>(d_small_ws_);
+    auto* d_plan = reinterpret_cast<Exl3GroupPlanDev*>(ws_base);
+    const size_t partials_bytes = small_ws_bytes_ - EXL3_GRP_PLAN_BYTES;
+    const bool do_prerot = fuse_prerot && ((L & 127) == 0) && (partials_bytes >= x_rot_verify_bytes);
+    half* d_x_rot = do_prerot ? reinterpret_cast<half*>(ws_base + EXL3_GRP_PLAN_BYTES) : nullptr;
+
+    w81_gdp_router::launch_w81_router_topk_and_moe_plan(
+        d_router_logits, d_router_biases, bias_on_logits, routed_scale,
+        d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
+        d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, compute_stream);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    exl3_batch_topk_ids_ptr_ = d_topk_ids;
+    exl3_batch_topk_w_ptr_ = d_topk_weights;
+    exl3_batch_used_gpu_route_ = true;
+    exl3_batch_plan_prebuilt_ = true;
+    exl3_batch_prerot_prebuilt_ = do_prerot;
+    exl3_batch_plan_layer_ = layer_idx;
+    exl3_batch_plan_m_ = M;
+    return true;
 }
 
 void NemoChonkMoePool::finish_layer(

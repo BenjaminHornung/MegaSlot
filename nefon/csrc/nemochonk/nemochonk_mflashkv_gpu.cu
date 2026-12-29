@@ -139,18 +139,16 @@ __device__ __forceinline__ float mf_shfl_xor_f32(float v, int mask) noexcept {
 #endif
 }
 
-// Coalesced 16-B streaming load from pinned DDR5 bypassing GL0 (dlc) and
-// marking GL2 evict-first (slc) so cold misses never thrash MALL/L2.
+// Coalesced 16-B streaming load from pinned DDR5 bypassing GL0/GL2 so cold misses
+// never thrash MALL/L2.
+// Wave-81 B1 FIX: NEVER use raw __asm__("global_load_b128 ...") on gfx1100!
+// LLVM SIInsertWaitcnts treats INLINEASM as 0-latency and omits s_waitcnt vmcnt(0)
+// before global_store_b128 / dequant consumers (and "=v" without earlyclobber aliases
+// the 64-bit source pointer into v[0:3]), causing silent corruption on every miss.
+// __builtin_nontemporal_load emits a real hardware nontemporal global_load_b128 with
+// full compiler waitcnt tracking and register interference (matching w78_ld_u4_nt).
 __device__ __forceinline__ uint4 mf_ld_u4_slc_dlc(const uint4* ptr) noexcept {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
-    uint4 v;
-    __asm__ __volatile__(
-        "global_load_b128 %0, %1, off slc dlc"
-        : "=v"(v)
-        : "v"(ptr)
-        : "memory");
-    return v;
-#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
     using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
     using u32x4_gp = const __attribute__((address_space(1))) u32x4_t*;
     const u32x4_t v = __builtin_nontemporal_load(
@@ -551,6 +549,51 @@ void mflashkv_gpu_write_through_kernel(
 }
 
 // ----------------------------------------------------------------------------
+// Wave-81 Astra W81-01 fix: race-free, divergence-free CTA LDS miss-batch flush.
+// All 3 __syncthreads() are unconditional across all 256 threads in the CTA.
+// Only thread 0 reads/resets s_miss_cnt and publishes immutable s_flush_cnt + s_global_base
+// between Barrier 1 and Barrier 2, so slower waves can NEVER observe s_miss_cnt == 0 early
+// or skip an inner barrier.
+// ----------------------------------------------------------------------------
+template <int MISS_BATCH_CAP>
+__device__ __forceinline__ void mf_flush_cta_misses(
+    uint2* s_miss_buf,
+    int32_t* s_miss_cnt,
+    int32_t* s_flush_cnt,
+    int32_t* s_global_base,
+    int32_t* global_miss_cnt,
+    uint2* miss_list_l,
+    int max_misses) noexcept
+{
+    // Unconditional barrier 1: all prior atomicAdd(s_miss_cnt, 1) and s_miss_buf[] writes visible.
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        const int32_t raw_cnt = *s_miss_cnt;
+        const int32_t n_snap = (raw_cnt <= 0)
+            ? 0
+            : ((raw_cnt > MISS_BATCH_CAP) ? MISS_BATCH_CAP : raw_cnt);
+        *s_flush_cnt = n_snap;
+        *s_global_base = (n_snap > 0)
+            ? mf_atomic_add_i32_rlx(global_miss_cnt, n_snap)
+            : 0;
+        *s_miss_cnt = 0;
+    }
+    // Unconditional barrier 2: immutable s_flush_cnt, s_global_base, and s_miss_cnt=0 visible to all waves.
+    __syncthreads();
+    const int32_t n_local = *s_flush_cnt;
+    const int32_t g_base = *s_global_base;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (tid < n_local) {
+        const int64_t m_idx = static_cast<int64_t>(g_base) + static_cast<int64_t>(tid);
+        if (m_idx >= 0 && m_idx < static_cast<int64_t>(max_misses)) {
+            miss_list_l[static_cast<size_t>(m_idx)] = s_miss_buf[tid];
+        }
+    }
+    // Unconditional barrier 3: all reads of s_miss_buf/s_flush_cnt/s_global_base finish before reuse.
+    __syncthreads();
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 3: Phase-1 probe + gather (strictly READ-ONLY on kv_pool/tags/clock!)
 // ----------------------------------------------------------------------------
 template <uint32_t SLOT_U4>
@@ -599,58 +642,95 @@ void mflashkv_gpu_probe_gather_kernel(
 
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
-    const int slot_start = static_cast<int>(blockIdx.x) * 8 + warp;
     const int slot_stride = static_cast<int>(gridDim.x) * 8;
     const int loop_limit = (d_out_id_topk != nullptr) ? max_union_slots : n_sel;
 
-    for (int slot = slot_start; slot < loop_limit; slot += slot_stride) {
-        const bool in_range = (slot < n_sel);
-        const int32_t src_p = in_range ? d_unique_pos[slot] : -1;
-        const bool in_seq = has_d_past
-            ? (src_p <= past_len_val)
-            : (!has_host_seq || src_p < host_past_len_plus_m);
-        const bool valid = in_range &&
-                           (src_p >= 0) &&
-                           (max_seq_cap <= 0 || src_p < max_seq_cap) &&
-                           in_seq;
-        if (d_out_id_topk != nullptr && lane == 0) {
-            d_out_id_topk[slot] = valid ? slot : -1;
+    // Wave-81 C2(a): CTA-level LDS miss batching (8 warps x 8 iters = <= 64 misses/flush).
+    // Replaces up to 48-88 contended global atomics per CTA on ctrl->miss_cnt[parity]
+    // with 1-2 batched global atomics and coalesced uint2 miss_list_l stores.
+    constexpr int kMissBatchCap = 64;
+    __shared__ uint2   s_miss_buf[kMissBatchCap];
+    __shared__ int32_t s_miss_cnt;
+    __shared__ int32_t s_flush_cnt;
+    __shared__ int32_t s_global_base;
+    if (record_misses) {
+        if (threadIdx.x == 0u) {
+            s_miss_cnt = 0;
+            s_flush_cnt = 0;
+            s_global_base = 0;
         }
-        if (!valid) continue;
+        __syncthreads();
+    }
 
-        const bool cacheable = row_idx_cacheable(src_p);
-        int hit_way = -1;
-        uint32_t set_idx = 0u;
-        if (cacheable && !force_miss) {
-            set_idx = hash_set(src_p, sets_mask, sets_shift);
-            const uint32_t expected_tag = pack_tag(layer_id, src_p);
-            hit_way = mf_probe_4way_hit(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
-        }
+    const auto flush_cta_misses = [&]() {
+        mf_flush_cta_misses<kMissBatchCap>(
+            s_miss_buf, &s_miss_cnt, &s_flush_cnt, &s_global_base,
+            &ctrl->miss_cnt[parity], miss_list_l, max_misses);
+    };
 
-        const size_t dst_row = static_cast<size_t>(slot) << 4;
-        if (hit_way >= 0) {
-            if (lane < 16) {
-                uint4 v;
-                if (lane < static_cast<int>(SLOT_U4)) {
-                    const size_t src_idx = ((static_cast<size_t>(set_idx) << 2) + hit_way) * SLOT_U4 + lane;
-                    v = mf_ld_u4_ca(pool_l_u4 + src_idx);
+    int iter = 0;
+    for (int cta_base = static_cast<int>(blockIdx.x) * 8; cta_base < loop_limit; cta_base += slot_stride, ++iter) {
+        const int slot = cta_base + warp;
+        if (slot < loop_limit) {
+            const bool in_range = (slot < n_sel);
+            const int32_t src_p = in_range ? d_unique_pos[slot] : -1;
+            const bool in_seq = has_d_past
+                ? (src_p <= past_len_val)
+                : (!has_host_seq || src_p < host_past_len_plus_m);
+            const bool valid = in_range &&
+                               (src_p >= 0) &&
+                               (max_seq_cap <= 0 || src_p < max_seq_cap) &&
+                               in_seq;
+            if (d_out_id_topk != nullptr && lane == 0) {
+                d_out_id_topk[slot] = valid ? slot : -1;
+            }
+            if (valid) {
+                const bool cacheable = row_idx_cacheable(src_p);
+                int hit_way = -1;
+                uint32_t set_idx = 0u;
+                if (cacheable && !force_miss) {
+                    set_idx = hash_set(src_p, sets_mask, sets_shift);
+                    const uint32_t expected_tag = pack_tag(layer_id, src_p);
+                    hit_way = mf_probe_4way_hit(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
+                }
+
+                const size_t dst_row = static_cast<size_t>(slot) << 4;
+                if (hit_way >= 0) {
+                    if (lane < 16) {
+                        uint4 v;
+                        if (lane < static_cast<int>(SLOT_U4)) {
+                            const size_t src_idx = ((static_cast<size_t>(set_idx) << 2) + hit_way) * SLOT_U4 + lane;
+                            v = mf_ld_u4_ca(pool_l_u4 + src_idx);
+                        } else {
+                            v = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                        d_compact_u4[dst_row + lane] = v;
+                    }
                 } else {
-                    v = make_uint4(0u, 0u, 0u, 0u);
-                }
-                d_compact_u4[dst_row + lane] = v;
-            }
-        } else {
-            if (lane < 16) {
-                const uint4 v = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
-                d_compact_u4[dst_row + lane] = v;
-            }
-            if (record_misses && cacheable && lane == 0) {
-                const int m_idx = mf_atomic_add_i32_rlx(&ctrl->miss_cnt[parity], 1);
-                if (m_idx >= 0 && m_idx < max_misses) {
-                    miss_list_l[m_idx] = make_uint2(static_cast<uint32_t>(slot), static_cast<uint32_t>(src_p));
+                    if (lane < 16) {
+                        const uint4 v = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                        d_compact_u4[dst_row + lane] = v;
+                    }
+                    if (record_misses && cacheable && lane == 0) {
+                        const int l_idx = atomicAdd(&s_miss_cnt, 1);
+                        if (l_idx >= 0 && l_idx < kMissBatchCap) {
+                            s_miss_buf[l_idx] = make_uint2(static_cast<uint32_t>(slot), static_cast<uint32_t>(src_p));
+                        } else {
+                            const int m_idx = mf_atomic_add_i32_rlx(&ctrl->miss_cnt[parity], 1);
+                            if (m_idx >= 0 && m_idx < max_misses) {
+                                miss_list_l[m_idx] = make_uint2(static_cast<uint32_t>(slot), static_cast<uint32_t>(src_p));
+                            }
+                        }
+                    }
                 }
             }
         }
+        if (record_misses && ((iter & 7) == 7)) {
+            flush_cta_misses();
+        }
+    }
+    if (record_misses) {
+        flush_cta_misses();
     }
 }
 
@@ -714,52 +794,72 @@ void mflashkv_gpu_admit_misses_kernel(
     }
 
     if (!early_stop && cur_epoch != 0u && n_miss > 0) {
-        for (int i = 0; i < n_miss; ++i) {
-            const uint2 entry = miss_list_l[i];
-            const int32_t slot  = static_cast<int32_t>(entry.x);
-            const int32_t src_p = static_cast<int32_t>(entry.y);
-            if (!row_idx_cacheable(src_p) || (max_seq_cap > 0 && src_p >= max_seq_cap)) continue;
-
-            const uint32_t set_idx = hash_set(src_p, sets_mask, sets_shift);
-            if ((set_idx & owner_mask) != owner_id) continue;
-
-            const uint32_t expected_tag = pack_tag(layer_id, src_p);
-            const size_t line_base = static_cast<size_t>(set_idx) << 2;
-
-            uint32_t decision = 0u; // bit 2 = skip_copy, bits [1:0] = victim
-            if (lane == 0) {
-                const uint32_t t0 = tags_l[line_base + 0], t1 = tags_l[line_base + 1];
-                const uint32_t t2 = tags_l[line_base + 2], t3 = tags_l[line_base + 3];
-                uint32_t m0 = meta_l[line_base + 0], m1 = meta_l[line_base + 1];
-                uint32_t m2 = meta_l[line_base + 2], m3 = meta_l[line_base + 3];
-                uint32_t hand = clock_l[set_idx];
-                bool already = false;
-                const uint32_t victim = clock_select_victim_regs(
-                    t0, t1, t2, t3, m0, m1, m2, m3, hand, expected_tag, cur_epoch, cur_step_stamp, already);
-                meta_l[line_base + 0] = m0; meta_l[line_base + 1] = m1;
-                meta_l[line_base + 2] = m2; meta_l[line_base + 3] = m3;
-                clock_l[set_idx] = hand;
-                decision = (already ? 4u : 0u) | (victim & 3u);
-            }
-            decision = mf_shfl_u32(decision, 0);
-            if ((decision & 4u) != 0u) continue;
-            const uint32_t victim = decision & 3u;
-
-            if (lane < static_cast<int>(SLOT_U4)) {
-                uint4 v;
-                if (d_compact_u4 != nullptr && slot >= 0 && slot < max_union_slots) {
-                    v = mf_ld_u4_ca(d_compact_u4 + (static_cast<size_t>(slot) << 4) + lane);
-                } else {
-                    v = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+        // Wave-81 C2(b): 32-lane coalesced miss-list filtering.
+        // All 32 lanes load 32 uint2 entries in parallel, test owner match via
+        // mf_ballot_sync, skip empty 32-entry chunks in 1 cycle (~88% @ G=256),
+        // and admit matching entries in strictly ascending index order (__ffs) ->
+        // 100% bit-identical CLOCK hand evolution and victim selection.
+        for (int base_i = 0; base_i < n_miss; base_i += 32) {
+            const int idx = base_i + lane;
+            uint32_t lane_slot = 0u;
+            int32_t  lane_src_p = -1;
+            uint32_t lane_set = 0u;
+            bool lane_mine = false;
+            if (idx < n_miss) {
+                const uint2 entry = miss_list_l[idx];
+                lane_slot  = entry.x;
+                lane_src_p = static_cast<int32_t>(entry.y);
+                if (row_idx_cacheable(lane_src_p) && (max_seq_cap <= 0 || lane_src_p < max_seq_cap)) {
+                    lane_set = hash_set(lane_src_p, sets_mask, sets_shift);
+                    lane_mine = ((lane_set & owner_mask) == owner_id);
                 }
-                pool_l_u4[(line_base + victim) * SLOT_U4 + lane] = v;
             }
-            __syncwarp();
-            if (lane == 0) {
-                tags_l[line_base + victim] = expected_tag;
-                meta_l[line_base + victim] = pack_meta(cur_epoch, cur_step_stamp, 1u);
+            uint32_t match_mask = mf_ballot_sync(lane_mine ? 1u : 0u);
+            while (match_mask != 0u) {
+                const int b = __ffs(static_cast<int>(match_mask)) - 1;
+                match_mask &= (match_mask - 1u);
+                const int32_t  slot    = static_cast<int32_t>(mf_shfl_u32(lane_slot, b));
+                const int32_t  src_p   = static_cast<int32_t>(mf_shfl_u32(static_cast<uint32_t>(lane_src_p), b));
+                const uint32_t set_idx = mf_shfl_u32(lane_set, b);
+
+                const uint32_t expected_tag = pack_tag(layer_id, src_p);
+                const size_t line_base = static_cast<size_t>(set_idx) << 2;
+
+                uint32_t decision = 0u; // bit 2 = skip_copy, bits [1:0] = victim
+                if (lane == 0) {
+                    const uint32_t t0 = tags_l[line_base + 0], t1 = tags_l[line_base + 1];
+                    const uint32_t t2 = tags_l[line_base + 2], t3 = tags_l[line_base + 3];
+                    uint32_t m0 = meta_l[line_base + 0], m1 = meta_l[line_base + 1];
+                    uint32_t m2 = meta_l[line_base + 2], m3 = meta_l[line_base + 3];
+                    uint32_t hand = clock_l[set_idx];
+                    bool already = false;
+                    const uint32_t victim = clock_select_victim_regs(
+                        t0, t1, t2, t3, m0, m1, m2, m3, hand, expected_tag, cur_epoch, cur_step_stamp, already);
+                    meta_l[line_base + 0] = m0; meta_l[line_base + 1] = m1;
+                    meta_l[line_base + 2] = m2; meta_l[line_base + 3] = m3;
+                    clock_l[set_idx] = hand;
+                    decision = (already ? 4u : 0u) | (victim & 3u);
+                }
+                decision = mf_shfl_u32(decision, 0);
+                if ((decision & 4u) != 0u) continue;
+                const uint32_t victim = decision & 3u;
+
+                if (lane < static_cast<int>(SLOT_U4)) {
+                    uint4 v;
+                    if (d_compact_u4 != nullptr && slot >= 0 && slot < max_union_slots) {
+                        v = mf_ld_u4_ca(d_compact_u4 + (static_cast<size_t>(slot) << 4) + lane);
+                    } else {
+                        v = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                    }
+                    pool_l_u4[(line_base + victim) * SLOT_U4 + lane] = v;
+                }
+                __syncwarp();
+                if (lane == 0) {
+                    tags_l[line_base + victim] = expected_tag;
+                    meta_l[line_base + victim] = pack_meta(cur_epoch, cur_step_stamp, 1u);
+                }
+                __syncwarp();
             }
-            __syncwarp();
         }
     }
 
@@ -834,47 +934,81 @@ void mflashkv_gpu_probe_gather_dequant_bf16_kernel(
 
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
-    const int slot_start = static_cast<int>(blockIdx.x) * 8 + warp;
     const int slot_stride = static_cast<int>(gridDim.x) * 8;
 
-    for (int slot = slot_start; slot < ucnt; slot += slot_stride) {
-        const int32_t src_p = d_unique_pos[slot];
-        if (src_p < 0 || (max_seq_cap > 0 && src_p >= max_seq_cap)) continue;
-
-        const bool cacheable = row_idx_cacheable(src_p);
-        int hit_way = -1;
-        uint32_t set_idx = 0u;
-        if (cacheable && !force_miss) {
-            set_idx = hash_set(src_p, sets_mask, sets_shift);
-            const uint32_t expected_tag = pack_tag(layer_id, src_p);
-            hit_way = mf_probe_4way_hit(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
+    constexpr int kMissBatchCap = 64;
+    __shared__ uint2   s_miss_buf[kMissBatchCap];
+    __shared__ int32_t s_miss_cnt;
+    __shared__ int32_t s_flush_cnt;
+    __shared__ int32_t s_global_base;
+    if (record_misses) {
+        if (threadIdx.x == 0u) {
+            s_miss_cnt = 0;
+            s_flush_cnt = 0;
+            s_global_base = 0;
         }
+        __syncthreads();
+    }
 
-        uint4 u = make_uint4(0u, 0u, 0u, 0u);
-        if (hit_way >= 0) {
-            if (lane < static_cast<int>(SLOT_U4)) {
-                const size_t src_idx = ((static_cast<size_t>(set_idx) << 2) + hit_way) * SLOT_U4 + lane;
-                u = mf_ld_u4_ca(pool_l_u4 + src_idx);
-            }
-        } else {
-            if (lane < 15) {
-                u = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
-            }
-            if (record_misses && cacheable && lane == 0) {
-                const int m_idx = mf_atomic_add_i32_rlx(&ctrl->miss_cnt[parity], 1);
-                if (m_idx >= 0 && m_idx < max_misses) {
-                    miss_list_l[m_idx] = make_uint2(static_cast<uint32_t>(slot), static_cast<uint32_t>(src_p));
+    const auto flush_cta_misses = [&]() {
+        mf_flush_cta_misses<kMissBatchCap>(
+            s_miss_buf, &s_miss_cnt, &s_flush_cnt, &s_global_base,
+            &ctrl->miss_cnt[parity], miss_list_l, max_misses);
+    };
+
+    int iter = 0;
+    for (int cta_base = static_cast<int>(blockIdx.x) * 8; cta_base < ucnt; cta_base += slot_stride, ++iter) {
+        const int slot = cta_base + warp;
+        if (slot < ucnt) {
+            const int32_t src_p = d_unique_pos[slot];
+            if (src_p >= 0 && (max_seq_cap <= 0 || src_p < max_seq_cap)) {
+                const bool cacheable = row_idx_cacheable(src_p);
+                int hit_way = -1;
+                uint32_t set_idx = 0u;
+                if (cacheable && !force_miss) {
+                    set_idx = hash_set(src_p, sets_mask, sets_shift);
+                    const uint32_t expected_tag = pack_tag(layer_id, src_p);
+                    hit_way = mf_probe_4way_hit(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
                 }
+
+                uint4 u = make_uint4(0u, 0u, 0u, 0u);
+                if (hit_way >= 0) {
+                    if (lane < static_cast<int>(SLOT_U4)) {
+                        const size_t src_idx = ((static_cast<size_t>(set_idx) << 2) + hit_way) * SLOT_U4 + lane;
+                        u = mf_ld_u4_ca(pool_l_u4 + src_idx);
+                    }
+                } else {
+                    if (lane < 15) {
+                        u = mf_ld_u4_slc_dlc(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                    }
+                    if (record_misses && cacheable && lane == 0) {
+                        const int l_idx = atomicAdd(&s_miss_cnt, 1);
+                        if (l_idx >= 0 && l_idx < kMissBatchCap) {
+                            s_miss_buf[l_idx] = make_uint2(static_cast<uint32_t>(slot), static_cast<uint32_t>(src_p));
+                        } else {
+                            const int m_idx = mf_atomic_add_i32_rlx(&ctrl->miss_cnt[parity], 1);
+                            if (m_idx >= 0 && m_idx < max_misses) {
+                                miss_list_l[m_idx] = make_uint2(static_cast<uint32_t>(slot), static_cast<uint32_t>(src_p));
+                            }
+                        }
+                    }
+                }
+
+                if (d_compact_raw_u4 != nullptr && lane < 16) {
+                    d_compact_raw_u4[(static_cast<size_t>(slot) << 4) + lane] = (lane < 15) ? u : make_uint4(0u, 0u, 0u, 0u);
+                }
+
+                uint4* k_dst = d_eu_k_bf16_u4 + (static_cast<size_t>(slot) << 5); // 32 x uint4 = 256 BF16
+                uint4* v_dst = d_eu_v_bf16_u4 + (static_cast<size_t>(slot) << 5);
+                mf_dequant_store_kv_bf16_from_u4<EDEN_UNBIASED>(u, lane, layer_id, inv_wht, k_dst, v_dst);
             }
         }
-
-        if (d_compact_raw_u4 != nullptr && lane < 16) {
-            d_compact_raw_u4[(static_cast<size_t>(slot) << 4) + lane] = (lane < 15) ? u : make_uint4(0u, 0u, 0u, 0u);
+        if (record_misses && ((iter & 7) == 7)) {
+            flush_cta_misses();
         }
-
-        uint4* k_dst = d_eu_k_bf16_u4 + (static_cast<size_t>(slot) << 5); // 32 x uint4 = 256 BF16
-        uint4* v_dst = d_eu_v_bf16_u4 + (static_cast<size_t>(slot) << 5);
-        mf_dequant_store_kv_bf16_from_u4<EDEN_UNBIASED>(u, lane, layer_id, inv_wht, k_dst, v_dst);
+    }
+    if (record_misses) {
+        flush_cta_misses();
     }
 }
 

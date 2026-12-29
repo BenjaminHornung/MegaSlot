@@ -42,8 +42,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -57,8 +59,13 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #if !defined(_WIN32)
 #include <cerrno>
@@ -2946,6 +2953,51 @@ inline OpticPakActivationLayout plan_activation_layout(
     return lay;
 }
 
+// Wave-81: Grow FFN tile rows up to num_patches when a borrowed activation pool has
+// headroom (reserving 256 B at the tail for d_nonfinite_flag so hipMalloc(4) is skipped).
+// Keeps 512-row baseline when available_act_vram_bytes == 0 or allow_grow == false.
+inline OpticPakActivationLayout plan_activation_layout_for_budget(
+    uint32_t num_patches,
+    uint32_t num_merged,
+    bool enable_reentry,
+    uint64_t available_act_vram_bytes,
+    bool allow_grow_ffn_tile,
+    uint32_t base_ffn_tile_rows = 512u) noexcept {
+    OpticPakActivationLayout base =
+        plan_activation_layout(num_patches, num_merged, enable_reentry, base_ffn_tile_rows);
+    if (!base.valid || !allow_grow_ffn_tile || available_act_vram_bytes == 0ULL) {
+        return base;
+    }
+    if (base.ffn_tile_rows >= num_patches) {
+        return base;
+    }
+    // Check if full single-pass FFN (ffn_tile_rows == num_patches) fits with +256 B flag headroom.
+    const OpticPakActivationLayout full =
+        plan_activation_layout(num_patches, num_merged, enable_reentry, num_patches);
+    if (full.valid && align_up_256(full.total_bytes) + 256ULL <= available_act_vram_bytes) {
+        return full;
+    }
+    // Otherwise try largest 64-row-aligned tile that fits with +256 B headroom.
+    uint32_t hi = num_patches;
+    uint32_t lo = base.ffn_tile_rows;
+    OpticPakActivationLayout best = base;
+    while (lo + 64u <= hi) {
+        const uint32_t mid = ((lo + hi) / 2u + 63u) & ~63u;
+        if (mid <= base.ffn_tile_rows || mid > num_patches) break;
+        const OpticPakActivationLayout cand =
+            plan_activation_layout(num_patches, num_merged, enable_reentry, mid);
+        if (cand.valid && align_up_256(cand.total_bytes) + 256ULL <= available_act_vram_bytes) {
+            best = cand;
+            lo = mid;
+            if (mid == num_patches) break;
+        } else {
+            if (mid <= 64u) break;
+            hi = mid - 64u;
+        }
+    }
+    return best;
+}
+
 inline OpticPakStagingBudget plan_opticpak_staging(
     uint32_t num_patches,
     uint32_t num_merged,
@@ -3045,7 +3097,8 @@ public:
         const std::string& mmproj_path,
         const std::string& reentry_path = "",
         const std::string& twin_heads_path = "",
-        bool require_exact_filesize = false) {
+        bool require_exact_filesize = false,
+        bool enable_async_prefetch = false) {
         close();
 
         VitManifestOptions vopts;
@@ -3098,6 +3151,28 @@ public:
         mapped_bytes_ = static_cast<size_t>(manifest_.file_size);
         // Hint sequential page-cache streaming without locking RAM permanently.
         (void)::madvise(p, mapped_bytes_, MADV_SEQUENTIAL);
+        // Opt-in background joinable touch loop populates page cache + PTEs on the
+        // exact mapping encodes read (0 B VRAM, 0 ms boot stall). MADV_WILLNEED is
+        // intentionally omitted: verified no-op on XFS/kernel 7.3 and can block close().
+        if (enable_async_prefetch && mapped_bytes_ > 0u) {
+            stop_prefetch_.store(false, std::memory_order_relaxed);
+            uint8_t* base_p = static_cast<uint8_t*>(p);
+            const size_t total_sz = mapped_bytes_;
+            prefetch_thread_ = std::thread([this, base_p, total_sz]() {
+                constexpr size_t kStep = 4096u;
+                constexpr size_t kCheckEvery = 512u * kStep;  // check cancel every 2 MiB
+                uint64_t sink = 0;
+                for (size_t off = 0; off < total_sz; off += kStep) {
+                    if ((off & (kCheckEvery - 1u)) == 0u &&
+                        stop_prefetch_.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    sink += base_p[off];
+                }
+                (void)sink;
+                __asm__ __volatile__("" : : "r"(sink) : "memory");
+            });
+        }
 #else
         close();
         return {false, "mmap host weight store requires POSIX"};
@@ -3142,6 +3217,10 @@ public:
     }
 
     void close() noexcept {
+        stop_prefetch_.store(true, std::memory_order_relaxed);
+        if (prefetch_thread_.joinable()) {
+            prefetch_thread_.join();
+        }
 #if !defined(_WIN32)
         if (mapped_) {
             ::munmap(const_cast<uint8_t*>(mapped_), mapped_bytes_);
@@ -3196,6 +3275,8 @@ private:
     OpticPakReentryWeights reentry_;
     OpticPakTwinHeads twin_heads_;
     Fingerprint128 projector_hash_{};
+    std::atomic<bool> stop_prefetch_{false};
+    std::thread prefetch_thread_;
 };
 
 // ----------------------------------------------------------------------------
@@ -3229,11 +3310,186 @@ inline constexpr bool kDefaultAllowPinHostMmap = true;
 // Eliminates per-screenshot hipHostMalloc/hipFreeHost KFD ioctl & page-pinning churn
 // across repeated Playwright screenshots. Uses a type-erased deleter function pointer
 // populated by the GPU TU so pure-CPU builds link with zero GPU runtime symbols.
+// Wave-81: L3-resident chunked pinned host staging ring + lazy 4-thread parallel copy pool.
+inline constexpr uint32_t kOpticPakAsyncRingSlots      = 4u;
+inline constexpr size_t   kOpticPakAsyncRingChunkBytes = 8ULL << 20;  // 8 MiB/slot -> 32 MiB total (vs 208 MiB legacy)
+inline constexpr uint32_t kOpticPakAsyncCopyThreads    = 4u;          // caller + 3 persistent workers (lazy init)
+inline constexpr size_t   kOpticPakParallelThreshold   = 512ULL << 10; // use workers only for >= 512 KiB
+
+struct OpticPakChunkSpan {
+    size_t offset = 0u;
+    size_t length = 0u;
+};
+
+inline void compute_opticpak_chunk_spans(
+    size_t total_bytes,
+    size_t chunk_bytes,
+    std::vector<OpticPakChunkSpan>& out) {
+    out.clear();
+    if (total_bytes == 0u || chunk_bytes == 0u) return;
+    const size_t n = (total_bytes + chunk_bytes - 1u) / chunk_bytes;
+    out.reserve(n);
+    for (size_t off = 0u; off < total_bytes; off += chunk_bytes) {
+        out.push_back(OpticPakChunkSpan{off, std::min(chunk_bytes, total_bytes - off)});
+    }
+}
+
+class OpticPakCopyPool {
+public:
+    explicit OpticPakCopyPool(uint32_t total_threads = kOpticPakAsyncCopyThreads)
+        : n_workers_(total_threads > 1u ? (total_threads - 1u) : 0u) {
+        workers_.reserve(n_workers_);
+        for (uint32_t i = 0u; i < n_workers_; ++i) {
+            workers_.emplace_back([this, i]() { worker_loop(i); });
+        }
+    }
+
+    ~OpticPakCopyPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+            session_active_ = false;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    OpticPakCopyPool(const OpticPakCopyPool&) = delete;
+    OpticPakCopyPool& operator=(const OpticPakCopyPool&) = delete;
+
+    uint32_t total_threads() const noexcept { return n_workers_ + 1u; }
+
+    struct ActiveSession {
+        explicit ActiveSession(OpticPakCopyPool* p) noexcept : pool_(p) {
+            if (pool_) pool_->begin_session();
+        }
+        ~ActiveSession() noexcept {
+            if (pool_) pool_->end_session();
+        }
+        ActiveSession(const ActiveSession&) = delete;
+        ActiveSession& operator=(const ActiveSession&) = delete;
+        OpticPakCopyPool* pool_ = nullptr;
+    };
+
+    void parallel_memcpy(void* dst, const void* src, size_t nbytes) noexcept {
+        if (nbytes == 0u) return;
+        if (n_workers_ == 0u || nbytes < kOpticPakParallelThreshold) {
+            std::memcpy(dst, src, nbytes);
+            return;
+        }
+        const uint32_t n_threads = n_workers_ + 1u;
+        const size_t raw_slice = (nbytes + n_threads - 1u) / n_threads;
+        // Align slice boundaries to 64 B cache lines to eliminate false sharing.
+        const size_t slice = (raw_slice + 63u) & ~static_cast<size_t>(63u);
+
+        job_dst_ = static_cast<uint8_t*>(dst);
+        job_src_ = static_cast<const uint8_t*>(src);
+        job_bytes_ = nbytes;
+        job_slice_ = slice;
+        done_count_.store(0u, std::memory_order_relaxed);
+
+        const uint64_t next_seq = job_seq_.load(std::memory_order_relaxed) + 1u;
+        job_seq_.store(next_seq, std::memory_order_release);
+
+        // If called outside an ActiveSession, wake sleeping workers.
+        if (!session_flag_.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            cv_.notify_all();
+        }
+
+        // Caller thread executes slice 0.
+        const size_t end0 = std::min(slice, nbytes);
+        if (end0 > 0u) {
+            std::memcpy(job_dst_, job_src_, end0);
+        }
+
+        // Wait for all worker threads to finish their slices.
+        while (done_count_.load(std::memory_order_acquire) < n_workers_) {
+            cpu_pause();
+        }
+    }
+
+private:
+    static inline void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    void begin_session() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            session_active_ = true;
+            session_flag_.store(true, std::memory_order_release);
+        }
+        cv_.notify_all();
+    }
+
+    void end_session() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            session_active_ = false;
+            session_flag_.store(false, std::memory_order_release);
+        }
+        cv_.notify_all();
+    }
+
+    void worker_loop(uint32_t worker_idx) noexcept {
+        uint64_t seen_seq = 0u;
+        while (true) {
+            const uint64_t cur = job_seq_.load(std::memory_order_acquire);
+            if (cur != seen_seq) {
+                seen_seq = cur;
+                const size_t start = static_cast<size_t>(worker_idx + 1u) * job_slice_;
+                if (start < job_bytes_) {
+                    const size_t end = std::min(start + job_slice_, job_bytes_);
+                    std::memcpy(job_dst_ + start, job_src_ + start, end - start);
+                }
+                done_count_.fetch_add(1u, std::memory_order_release);
+                continue;
+            }
+            if (session_flag_.load(std::memory_order_acquire)) {
+                cpu_pause();
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_.wait(lk, [&]() {
+                return stop_ || session_active_ || job_seq_.load(std::memory_order_acquire) != seen_seq;
+            });
+            if (stop_ && job_seq_.load(std::memory_order_acquire) == seen_seq) {
+                return;
+            }
+        }
+    }
+
+    uint32_t n_workers_ = 0u;
+    std::vector<std::thread> workers_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    bool session_active_ = false;
+    std::atomic<bool> session_flag_{false};
+    std::atomic<uint64_t> job_seq_{0u};
+    std::atomic<uint32_t> done_count_{0u};
+    uint8_t* job_dst_ = nullptr;
+    const uint8_t* job_src_ = nullptr;
+    size_t job_bytes_ = 0u;
+    size_t job_slice_ = 0u;
+};
+
 struct OpticPakPinnedBounceCache {
     using FreeFn = void (*)(void*) noexcept;
 
     void*  slots[2]        = {nullptr, nullptr};
     size_t slot_bytes[2]   = {0u, 0u};
+    // Wave-81: L3-resident 4x8 MiB chunked ring buffers (allocated lazily when async_pipeline=true).
+    void*  ring_slots[kOpticPakAsyncRingSlots]      = {nullptr, nullptr, nullptr, nullptr};
+    size_t ring_slot_bytes[kOpticPakAsyncRingSlots] = {0u, 0u, 0u, 0u};
+    std::unique_ptr<OpticPakCopyPool> copy_pool;
     FreeFn free_fn         = nullptr;
     bool   mmap_pin_failed = false;
 
@@ -3244,12 +3500,18 @@ struct OpticPakPinnedBounceCache {
     OpticPakPinnedBounceCache& operator=(const OpticPakPinnedBounceCache&) = delete;
 
     OpticPakPinnedBounceCache(OpticPakPinnedBounceCache&& o) noexcept
-        : free_fn(o.free_fn), mmap_pin_failed(o.mmap_pin_failed) {
+        : copy_pool(std::move(o.copy_pool)), free_fn(o.free_fn), mmap_pin_failed(o.mmap_pin_failed) {
         for (int i = 0; i < 2; ++i) {
             slots[i] = o.slots[i];
             slot_bytes[i] = o.slot_bytes[i];
             o.slots[i] = nullptr;
             o.slot_bytes[i] = 0u;
+        }
+        for (uint32_t i = 0; i < kOpticPakAsyncRingSlots; ++i) {
+            ring_slots[i] = o.ring_slots[i];
+            ring_slot_bytes[i] = o.ring_slot_bytes[i];
+            o.ring_slots[i] = nullptr;
+            o.ring_slot_bytes[i] = 0u;
         }
         o.free_fn = nullptr;
         o.mmap_pin_failed = false;
@@ -3258,6 +3520,7 @@ struct OpticPakPinnedBounceCache {
     OpticPakPinnedBounceCache& operator=(OpticPakPinnedBounceCache&& o) noexcept {
         if (this != &o) {
             release();
+            copy_pool = std::move(o.copy_pool);
             free_fn = o.free_fn;
             mmap_pin_failed = o.mmap_pin_failed;
             for (int i = 0; i < 2; ++i) {
@@ -3266,6 +3529,12 @@ struct OpticPakPinnedBounceCache {
                 o.slots[i] = nullptr;
                 o.slot_bytes[i] = 0u;
             }
+            for (uint32_t i = 0; i < kOpticPakAsyncRingSlots; ++i) {
+                ring_slots[i] = o.ring_slots[i];
+                ring_slot_bytes[i] = o.ring_slot_bytes[i];
+                o.ring_slots[i] = nullptr;
+                o.ring_slot_bytes[i] = 0u;
+            }
             o.free_fn = nullptr;
             o.mmap_pin_failed = false;
         }
@@ -3273,12 +3542,20 @@ struct OpticPakPinnedBounceCache {
     }
 
     void release() noexcept {
+        copy_pool.reset();
         for (int i = 0; i < 2; ++i) {
             if (slots[i] != nullptr && free_fn != nullptr) {
                 free_fn(slots[i]);
             }
             slots[i] = nullptr;
             slot_bytes[i] = 0u;
+        }
+        for (uint32_t i = 0; i < kOpticPakAsyncRingSlots; ++i) {
+            if (ring_slots[i] != nullptr && free_fn != nullptr) {
+                free_fn(ring_slots[i]);
+            }
+            ring_slots[i] = nullptr;
+            ring_slot_bytes[i] = 0u;
         }
         mmap_pin_failed = false;
     }
@@ -3292,9 +3569,19 @@ struct OpticPakPinnedBounceCache {
     }
 
     size_t total_allocated_bytes() const noexcept {
-        return slot_bytes[0] + slot_bytes[1];
+        size_t total = slot_bytes[0] + slot_bytes[1];
+        for (uint32_t i = 0; i < kOpticPakAsyncRingSlots; ++i) total += ring_slot_bytes[i];
+        return total;
+    }
+
+    size_t total_ring_allocated_bytes() const noexcept {
+        size_t total = 0u;
+        for (uint32_t i = 0; i < kOpticPakAsyncRingSlots; ++i) total += ring_slot_bytes[i];
+        return total;
     }
 };
+
+inline constexpr size_t kEncodedImageLruDefaultCapacity = 256u;
 
 struct OpticPakRuntimeConfig {
     std::string mmproj_path;                // vision_mmproj_ema_bf16.safetensors
@@ -3306,6 +3593,184 @@ struct OpticPakRuntimeConfig {
     StreamStagingMode staging_mode = StreamStagingMode::Auto;
     bool allow_pin_host_mmap = kDefaultAllowPinHostMmap;  // false on AMD HIP/ROCm Linux; uses cached pinned bounce
     bool require_exact_filesize = false;
+    bool async_pipeline = false;            // Wave-81/82: NEFON_OPTICPAK_ASYNC_PIPELINE ONLY (4T L3 ring + async H2D overlap + dynamic ffn_tile_rows)
+    bool wmma_attn = false;                 // Wave-81/82: NEFON_OPTICPAK_WMMA_ATTN ONLY (WMMA FlashAttention + vec4/beta=1 compute kernels)
+    bool boot_prefetch = false;             // Wave-82: NEFON_OPTICPAK_PREFETCH (decoupled MADV_SEQUENTIAL touch thread, default 0)
+    size_t lru_cap = kEncodedImageLruDefaultCapacity;  // Wave-82: NEFON_OPTICPAK_LRU_CAP (default 256)
+};
+
+// Decoupled 2x2 execution policy + independent overflow-safe nonfinite-flag tail borrow guard.
+struct OpticPakExecFlags {
+    bool use_async_ring_pipeline = false;   // async_pipeline ONLY
+    bool use_wmma_attn = false;             // wmma_attn ONLY (build guard checked at launch site)
+    bool use_fast_compute_kernels = false;  // wmma_attn ONLY (vec4 rmsnorm/swiglu/gelu + fused attn wo beta=1.0f)
+    bool borrow_nonfinite_flag = false;     // independent of async_pipeline/wmma_attn; requires >= 256 B borrowed tail
+    uint64_t nonfinite_flag_offset = 0ULL;
+};
+
+inline OpticPakExecFlags resolve_opticpak_exec_flags(
+    const OpticPakRuntimeConfig& cfg,
+    bool used_borrowed_act_pool,
+    uint64_t borrowed_act_pool_bytes,
+    uint64_t act_layout_total_bytes) noexcept {
+    OpticPakExecFlags f{};
+    f.use_async_ring_pipeline = cfg.async_pipeline;
+    f.use_wmma_attn = cfg.wmma_attn;
+    f.use_fast_compute_kernels = cfg.wmma_attn;
+    const uint64_t flag_off = align_up_256(act_layout_total_bytes);
+    if (used_borrowed_act_pool &&
+        flag_off >= act_layout_total_bytes &&
+        borrowed_act_pool_bytes >= 256ULL &&
+        flag_off <= borrowed_act_pool_bytes - 256ULL) {
+        f.borrow_nonfinite_flag = true;
+        f.nonfinite_flag_offset = flag_off;
+    }
+    return f;
+}
+
+// Builds a valid uncompressed 24-bit bottom-up BMP with a deterministic non-degenerate gradient
+// for boot dry-run warmup (decoded cleanly by img_detail::decode_bmp_rgb24, zero external deps).
+inline std::vector<uint8_t> build_synthetic_bmp_rgb24(uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u ||
+        width > kMaxDecodedImageSide || height > kMaxDecodedImageSide ||
+        static_cast<uint64_t>(width) * height > kMaxDecodedImagePixels) {
+        return {};
+    }
+    const size_t row_stride = ((static_cast<size_t>(width) * 3u) + 3u) & ~size_t(3u);
+    const size_t pixel_bytes = row_stride * static_cast<size_t>(height);
+    if (pixel_bytes > kMaxEncodedImageBytes - 54u) {
+        return {};
+    }
+    const size_t total_bytes = 54u + pixel_bytes;
+    std::vector<uint8_t> bmp(total_bytes, 0u);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        bmp[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+        bmp[off + 1u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        bmp[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+        bmp[off + 1u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        bmp[off + 2u] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        bmp[off + 3u] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    bmp[0u] = 'B';
+    bmp[1u] = 'M';
+    wr32(2u, static_cast<uint32_t>(total_bytes));
+    wr32(10u, 54u);
+    wr32(14u, 40u);
+    wr32(18u, width);
+    wr32(22u, height);
+    wr16(26u, 1u);
+    wr16(28u, 24u);
+    wr32(30u, 0u);
+    wr32(34u, static_cast<uint32_t>(pixel_bytes));
+
+    for (uint32_t y = 0u; y < height; ++y) {
+        const uint32_t src_y = height - 1u - y;
+        uint8_t* row = bmp.data() + 54u + static_cast<size_t>(src_y) * row_stride;
+        for (uint32_t x = 0u; x < width; ++x) {
+            row[x * 3u + 0u] = static_cast<uint8_t>((x * 3u) & 0xFFu);               // B
+            row[x * 3u + 1u] = static_cast<uint8_t>((y * 5u) & 0xFFu);               // G
+            row[x * 3u + 2u] = static_cast<uint8_t>(64u + ((x + y) & 0x7Fu));        // R
+        }
+    }
+    return bmp;
+}
+
+// Parses comma-separated "WxH" entries for NEFON_OPTICPAK_WARMUP_SIZES (max 8 entries).
+inline std::vector<std::pair<uint32_t, uint32_t>> parse_opticpak_warmup_sizes(std::string_view spec) {
+    constexpr size_t kMaxWarmupSizes = 8u;
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1u);
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1u);
+        return s;
+    };
+    auto parse_u32 = [](std::string_view s, uint32_t& val) -> bool {
+        if (s.empty()) return false;
+        uint64_t acc = 0ULL;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10ULL + static_cast<uint64_t>(c - '0');
+            if (acc > kMaxDecodedImageSide) return false;
+        }
+        val = static_cast<uint32_t>(acc);
+        return true;
+    };
+    spec = trim(spec);
+    if (spec.empty()) {
+        out.emplace_back(1280u, 720u);
+        return out;
+    }
+    size_t pos = 0u;
+    while (pos < spec.size() && out.size() < kMaxWarmupSizes) {
+        const size_t comma = spec.find(',', pos);
+        const std::string_view tok = trim(
+            (comma == std::string_view::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos));
+        pos = (comma == std::string_view::npos) ? spec.size() : (comma + 1u);
+        const size_t sep = tok.find_first_of("xX");
+        if (sep == std::string_view::npos) continue;
+        uint32_t w = 0u, h = 0u;
+        if (!parse_u32(trim(tok.substr(0u, sep)), w) || !parse_u32(trim(tok.substr(sep + 1u)), h)) {
+            continue;
+        }
+        if (w < kVitMergeUnit || h < kVitMergeUnit ||
+            static_cast<uint64_t>(w) * h > kMaxDecodedImagePixels) {
+            continue;
+        }
+        out.emplace_back(w, h);
+    }
+    return out;
+}
+
+// RAII joinable background warmup thread runner (cancel-safe, idempotent stop()).
+class OpticPakBootWarmupRunner {
+public:
+    OpticPakBootWarmupRunner() = default;
+    ~OpticPakBootWarmupRunner() { stop(); }
+    OpticPakBootWarmupRunner(const OpticPakBootWarmupRunner&) = delete;
+    OpticPakBootWarmupRunner& operator=(const OpticPakBootWarmupRunner&) = delete;
+
+    bool start(std::function<void(const std::atomic<bool>&)> job) {
+        if (!job) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (stop_requested_.load(std::memory_order_acquire) || thread_.joinable()) {
+            return false;
+        }
+        thread_ = std::thread([this, fn = std::move(job)]() mutable {
+            try {
+                fn(stop_requested_);
+            } catch (...) {
+            }
+        });
+        return true;
+    }
+
+    void request_cancel() noexcept {
+        stop_requested_.store(true, std::memory_order_release);
+    }
+
+    void stop() noexcept {
+        stop_requested_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    bool is_cancel_requested() const noexcept {
+        return stop_requested_.load(std::memory_order_acquire);
+    }
+
+    bool joinable() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return thread_.joinable();
+    }
+
+private:
+    mutable std::mutex mtx_;
+    std::atomic<bool> stop_requested_{false};
+    std::thread thread_;
 };
 
 struct OpticPakEncodeStats {
@@ -3374,7 +3839,7 @@ bool opticpak_gpu_encode_patches(
 // High-level standalone runtime controller (0 B permanent VRAM).
 class OpticPakRuntime {
 public:
-    static constexpr size_t kEncodedImageLruCapacity = 32u;
+    static constexpr size_t kEncodedImageLruCapacity = kEncodedImageLruDefaultCapacity;
 
     OpticPakRuntime() = default;
 
@@ -3382,11 +3847,13 @@ public:
         clear_encoded_image_cache();
         bounce_cache_.release();
         cfg_ = cfg;
+        set_encoded_image_cache_capacity(cfg_.lru_cap);
         if (cfg_.max_image_size < kVitMergeUnit || cfg_.max_image_size > kOpticPakHardMaxSide) {
             return {false, "max_image_size must be in [28, 1540]"};
         }
         return weights_.open(
-            cfg_.mmproj_path, cfg_.reentry_path, cfg_.twin_heads_path, cfg_.require_exact_filesize);
+            cfg_.mmproj_path, cfg_.reentry_path, cfg_.twin_heads_path,
+            cfg_.require_exact_filesize, cfg_.boot_prefetch);
     }
 
     void shutdown() noexcept {
@@ -3397,6 +3864,19 @@ public:
 
     void release_pinned_bounce_cache() noexcept { bounce_cache_.release(); }
     const OpticPakPinnedBounceCache& pinned_bounce_cache() const noexcept { return bounce_cache_; }
+
+    void set_encoded_image_cache_capacity(size_t cap) noexcept {
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        encode_cache_cap_ = cap;
+        while (encode_cache_lru_.size() > encode_cache_cap_) {
+            encode_cache_lru_.pop_back();
+        }
+    }
+
+    size_t encoded_image_cache_capacity() const noexcept {
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        return encode_cache_cap_;
+    }
 
     void clear_encoded_image_cache() const noexcept {
         std::lock_guard<std::mutex> lk(encode_cache_mtx_);
@@ -3426,8 +3906,8 @@ public:
                    : cfg_.max_image_size;
     }
 
-    // Wave-80 GAP-05: Pure-CPU (< 0.3 ms, 0 B VRAM) lookup in the 32-entry DDR5 LRU cache
-    // keyed by (sha256_128(raw_bytes), projector_hash(), eff_max_side).
+    // Wave-80/82: Pure-CPU (< 0.3 ms, 0 B VRAM) lookup in the 256-entry (NEFON_OPTICPAK_LRU_CAP)
+    // DDR5 LRU cache keyed by (sha256_128(raw_bytes), projector_hash(), eff_max_side).
     bool lookup_cached_image_bytes(
         const uint8_t* bytes,
         size_t size,
@@ -3436,6 +3916,7 @@ public:
         if (!bytes || size == 0u || size > kMaxEncodedImageBytes) return false;
         const EncodedCacheKey key = make_encode_cache_key(bytes, size, override_max_image_size);
         std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        if (encode_cache_cap_ == 0u) return false;
         for (auto it = encode_cache_lru_.begin(); it != encode_cache_lru_.end(); ++it) {
             if (it->key == key) {
                 encode_cache_lru_.splice(encode_cache_lru_.begin(), encode_cache_lru_, it);
@@ -3455,6 +3936,22 @@ public:
         return false;
     }
 
+    bool evict_cached_image_bytes(
+        const uint8_t* bytes,
+        size_t size,
+        uint32_t override_max_image_size = 0u) const {
+        if (!bytes || size == 0u || size > kMaxEncodedImageBytes) return false;
+        const EncodedCacheKey key = make_encode_cache_key(bytes, size, override_max_image_size);
+        std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        for (auto it = encode_cache_lru_.begin(); it != encode_cache_lru_.end(); ++it) {
+            if (it->key == key) {
+                encode_cache_lru_.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
+
     void insert_cached_image_bytes(
         const uint8_t* bytes,
         size_t size,
@@ -3464,6 +3961,7 @@ public:
         const EncodedCacheKey key = make_encode_cache_key(bytes, size, override_max_image_size);
         auto shared = std::make_shared<const OpticPakEncodedImage>(img);
         std::lock_guard<std::mutex> lk(encode_cache_mtx_);
+        if (encode_cache_cap_ == 0u) return;
         for (auto it = encode_cache_lru_.begin(); it != encode_cache_lru_.end(); ++it) {
             if (it->key == key) {
                 it->value = std::move(shared);
@@ -3472,7 +3970,7 @@ public:
             }
         }
         encode_cache_lru_.push_front(EncodedCacheEntry{key, std::move(shared)});
-        while (encode_cache_lru_.size() > kEncodedImageLruCapacity) {
+        while (encode_cache_lru_.size() > encode_cache_cap_) {
             encode_cache_lru_.pop_back();
         }
     }
@@ -3635,6 +4133,7 @@ private:
     mutable OpticPakPinnedBounceCache bounce_cache_;
     mutable std::mutex encode_cache_mtx_;
     mutable std::list<EncodedCacheEntry> encode_cache_lru_;
+    size_t encode_cache_cap_ = kEncodedImageLruCapacity;
     mutable uint64_t encode_cache_hits_ = 0;
     mutable uint64_t encode_cache_misses_ = 0;
 };
