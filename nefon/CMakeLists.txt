@@ -1488,6 +1488,13 @@ if(BUILD_TESTING)
     target_include_directories(test_graph_any_order_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_graph_any_order_cpu COMMAND test_graph_any_order_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # CPU-only: native-linux pack / I token cache for unchanged chat messages.
+    find_package(Threads REQUIRED)
+    add_executable(test_segment_token_cache_cpu tests/test_segment_token_cache_cpu.cpp)
+    target_include_directories(test_segment_token_cache_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_segment_token_cache_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_segment_token_cache_cpu COMMAND test_segment_token_cache_cpu)
+
     # CPU-only: native-linux pack / B KV mirror in the idle prefill scratch (layout and coherence protocol).
     add_executable(test_kv_scratch_mirror_cpu tests/test_kv_scratch_mirror_cpu.cpp)
     target_include_directories(test_kv_scratch_mirror_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
