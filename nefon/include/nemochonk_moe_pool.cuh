@@ -140,6 +140,10 @@ public:
     void record_m1_exl3_full_vram_stats() noexcept;
 
     // Split API + convenience wrapper for M > 1 (prefill & M=2..8 speculative verification):
+    // When launch_now=true (requires NEFON_MOE_VERIFY_OVERLAP=1 and alloc_verify_overlap_workspace()),
+    // forks moe_stream off compute_stream via ev_router_done (or pool-owned event), launches
+    // Group/Prerotate -> W1 -> W2 strictly in the dedicated zero-alias verify-overlap workspace,
+    // and records ev_moe_done so compute_stream can overlap Mixer + Shared Expert concurrently.
     void begin_route_async(
         int layer_idx,
         const int32_t* d_topk_ids,
@@ -147,7 +151,151 @@ public:
         int M,
         cudaStream_t compute_stream,
         const float* d_x_f32 = nullptr,
-        bool is_spec_verify = false);
+        bool is_spec_verify = false,
+        bool launch_now = false,
+        cudaStream_t moe_stream = nullptr,
+        float* d_y_out_f32 = nullptr,
+        cudaEvent_t ev_router_done = nullptr,
+        cudaEvent_t ev_moe_done = nullptr);
+
+    // Zero-alias concurrent verify-only MoE workspace (disjoint from d_exl3_ws_ / d_shared_big_ / d_scratch_bf16_).
+    // All sub-regions are 256-byte aligned and packed inside one out-of-arena device allocation.
+    static constexpr size_t kVerifyOverlapPlanBytes = 16384ULL;
+    static constexpr int    kVerifyOverlapDoneStride = 32;
+    static constexpr int    kVerifyOverlapMaxPairs = 272;
+    static constexpr int    kVerifyOverlapMaxSplitK = 16;
+    static constexpr int    kVerifyOverlapMaxLatentDim = 16384; // L * sizeof(half) <= 32 KiB s_x LDS
+    static constexpr int    kVerifyOverlapMaxFfDim = 65536;
+    static constexpr size_t kVerifyOverlapMinPartialsBytes = 4352ULL; // ensures ws_bytes > plan + 4096
+
+    struct VerifyOverlapLayout {
+        int max_m = 0;
+        int max_topk = 0;
+        int latent_dim = 0;
+        int ff_dim = 0;
+        int max_split_k = 0;
+        int max_pairs = 0;
+        int done_cap = 0;
+
+        size_t off_plan = 0;
+        size_t bytes_plan = 0;
+        size_t off_partials = 0;
+        size_t bytes_partials = 0;
+        size_t off_a1_rot = 0;
+        size_t bytes_a1_rot = 0;
+        size_t off_done = 0;
+        size_t bytes_done = 0;
+        size_t off_routed_out = 0;
+        size_t bytes_routed_out = 0;
+        size_t total_bytes = 0;
+
+        constexpr bool valid() const noexcept {
+            return total_bytes > 0 && max_m > 0 && max_topk > 0 &&
+                   latent_dim > 0 && ff_dim > 0 && max_split_k > 0 &&
+                   max_pairs > 0 && done_cap > 0;
+        }
+        constexpr size_t ws_bytes() const noexcept { return bytes_plan + bytes_partials; }
+        constexpr size_t partials_cap_floats() const noexcept { return bytes_partials / sizeof(float); }
+    };
+
+    struct VerifyOverlapWorkspace {
+        void* base = nullptr;
+        VerifyOverlapLayout layout{};
+        void* d_plan_and_partials = nullptr; // [plan (16 KiB) | partials/x_rot_verify]
+        half* d_a1_rot = nullptr;            // [max_pairs, ff_dim]
+        uint32_t* d_w2_done = nullptr;       // [done_cap * 32], zero-initialized & self-resetting
+        float* d_routed_out = nullptr;       // [max_m, latent_dim], disjoint from scratch spans
+        size_t ws_bytes = 0;                 // bytes_plan + bytes_partials
+
+        bool ready() const noexcept {
+            return base != nullptr && d_plan_and_partials != nullptr &&
+                   d_a1_rot != nullptr && d_w2_done != nullptr &&
+                   d_routed_out != nullptr && layout.valid() &&
+                   ws_bytes == layout.ws_bytes();
+        }
+        bool scratch_overlaps_range(uintptr_t addr, size_t bytes) const noexcept {
+            if (!base || bytes == 0 || !layout.valid()) return false;
+            const uintptr_t s0 = reinterpret_cast<uintptr_t>(base);
+            const size_t scratch_end = layout.off_routed_out;
+            return ranges_overlap(s0, scratch_end, addr, bytes);
+        }
+        bool overlaps_range(uintptr_t addr, size_t bytes) const noexcept {
+            if (!base || bytes == 0 || layout.total_bytes == 0) return false;
+            const uintptr_t s0 = reinterpret_cast<uintptr_t>(base);
+            return ranges_overlap(s0, layout.total_bytes, addr, bytes);
+        }
+    };
+
+    static constexpr bool ranges_overlap(uintptr_t a, size_t a_bytes, uintptr_t b, size_t b_bytes) noexcept {
+        if (a_bytes == 0 || b_bytes == 0) return false;
+        const uintptr_t a_end = (a <= UINTPTR_MAX - a_bytes) ? (a + a_bytes) : UINTPTR_MAX;
+        const uintptr_t b_end = (b <= UINTPTR_MAX - b_bytes) ? (b + b_bytes) : UINTPTR_MAX;
+        return (a < b_end) && (b < a_end);
+    }
+
+    static VerifyOverlapLayout compute_verify_overlap_layout(
+        int max_m,
+        int max_topk,
+        int latent_dim,
+        int split_k,
+        int ff_dim) noexcept;
+
+    bool moe_verify_overlap_enabled() const noexcept { return moe_verify_overlap_enabled_; }
+    void set_moe_verify_overlap_enabled(bool enabled) noexcept { moe_verify_overlap_enabled_ = enabled; }
+
+    // Allocates an out-of-arena verify-only MoE workspace (zero shift to arena_.used() / .mslot offsets).
+    // Call once at init (never during HIP/CUDA stream capture). Optionally verifies zero overlap with
+    // an external alias-guard span such as (d_shared_big_, shared_big_bytes + scratch_bf16_bytes).
+    bool alloc_verify_overlap_workspace(
+        int max_m,
+        int max_topk,
+        int L,
+        int split_k,
+        int ff_dim = 0,
+        const void* alias_guard_base = nullptr,
+        size_t alias_guard_bytes = 0);
+    void free_verify_overlap_workspace() noexcept;
+    bool has_verify_overlap_workspace() const noexcept { return verify_overlap_ws_.ready(); }
+    const VerifyOverlapWorkspace& verify_overlap_workspace() const noexcept { return verify_overlap_ws_; }
+    float* verify_overlap_routed_out() const noexcept { return verify_overlap_ws_.d_routed_out; }
+    cudaEvent_t verify_router_done_event() const noexcept { return ev_verify_router_done_; }
+    cudaEvent_t verify_moe_done_event() const noexcept { return ev_verify_moe_done_; }
+    bool verify_overlap_in_flight() const noexcept { return verify_overlap_in_flight_; }
+
+    bool can_launch_routed_moe_on_stream(
+        int layer_idx,
+        int M,
+        const float* d_x_f32,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        cudaStream_t moe_stream,
+        const float* d_y_out_f32 = nullptr) const noexcept;
+
+    // Graph-capturable fork onto moe_stream (NO host syncs, NO cudaMalloc/cudaFree, NO shared_big alias):
+    //   1) cudaEventRecord(ev_rd, main_stream)
+    //   2) cudaStreamWaitEvent(moe_stream, ev_rd, 0)
+    //   3) launch Group/Prerotate -> W1 -> W2 on moe_stream using ONLY verify_overlap_ws_ + d_y_out
+    //   4) cudaEventRecord(ev_md, moe_stream)
+    // Caller runs Mixer + Shared Expert on main_stream, then calls join_routed_moe_on_stream(main_stream).
+    // Passing d_y_out_f32 == nullptr writes into verify_overlap_ws_.d_routed_out.
+    bool launch_routed_moe_on_stream(
+        int layer_idx,
+        const float* d_x_f32,
+        float* d_y_out_f32,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        int M,
+        bool add_to_y,
+        cudaStream_t main_stream,
+        cudaStream_t moe_stream,
+        cudaEvent_t ev_router_done = nullptr,
+        cudaEvent_t ev_moe_done = nullptr,
+        const int32_t* d_early_stop = nullptr);
+
+    // Graph-capturable join back onto main_stream via cudaStreamWaitEvent(main_stream, ev_moe_done, 0).
+    void join_routed_moe_on_stream(
+        cudaStream_t main_stream,
+        cudaEvent_t ev_moe_done = nullptr);
 
     void finish_layer(
         int layer_idx,
@@ -551,7 +699,8 @@ private:
         int M,
         bool add_to_y,
         cudaStream_t compute_stream,
-        const int32_t* d_early_stop = nullptr);
+        const int32_t* d_early_stop = nullptr,
+        const VerifyOverlapWorkspace* override_ws = nullptr);
     void launch_exl3_gpu_routed_prefill(
         int layer_idx,
         const float* d_x_f32,
@@ -621,6 +770,15 @@ private:
     bool exl3_moe_w2_xpref_ = false;
     bool exl3_moe_w2_2n_m1_ = true;
     bool exl3_moe_w2_2n_mb_ = true;
+    bool moe_verify_overlap_enabled_ = false;
+    VerifyOverlapWorkspace verify_overlap_ws_{};
+    cudaEvent_t ev_verify_router_done_ = nullptr;
+    cudaEvent_t ev_verify_moe_done_ = nullptr;
+    bool verify_overlap_in_flight_ = false;
+    int verify_overlap_layer_idx_ = -1;
+    int verify_overlap_M_ = 0;
+    float* verify_overlap_out_ptr_ = nullptr;
+    cudaEvent_t verify_overlap_join_event_ = nullptr;
     size_t exl3_reclaimed_scratch_bytes_ = 0;
     int exl3_max_m_slot_ = 0;
     size_t exl3_max_expert_bytes_ = 0;

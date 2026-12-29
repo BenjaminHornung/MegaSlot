@@ -6032,6 +6032,10 @@ void NemoChonkMoePool::release() {
     full_vram_exl3_ = false;
     trunk_full_vram_exl3_ = false;
     exl3_resident_only_ = false;
+    exl3_moe_w2_2n_m1_ = true;
+    exl3_moe_w2_2n_mb_ = true;
+    free_verify_overlap_workspace();
+    moe_verify_overlap_enabled_ = false;
     exl3_reclaimed_scratch_bytes_ = 0;
     max_num_experts_ = 0;
     max_ff_dim_ = 0;
@@ -8016,7 +8020,11 @@ void NemoChonkMoePool::init_exl3(
         d_exl3_h1_f32_   = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(float)));
         d_exl3_a1_f16_   = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(half)));
         d_exl3_y_f32_    = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float)));
-        exl3_reclaimed_scratch_bytes_ = 0;
+        exl3_moe_w2_2n_m1_ = true;
+    exl3_moe_w2_2n_mb_ = true;
+    free_verify_overlap_workspace();
+    moe_verify_overlap_enabled_ = false;
+    exl3_reclaimed_scratch_bytes_ = 0;
     } else {
         d_exl3_x_f16_    = nullptr;
         d_exl3_h1_f32_   = nullptr;
@@ -8425,6 +8433,7 @@ void NemoChonkMoePool::init_exl3(
         exl3_moe_w2_xpref_       = parse_bool_env("NEFON_EXL3_MOE_W2_X_PREFETCH", kGfx11MoEFastDefault);
         exl3_moe_w2_2n_m1_       = parse_bool_env("NEFON_EXL3_W2_2N_M1", true);
         exl3_moe_w2_2n_mb_       = parse_bool_env("NEFON_EXL3_W2_2N_MB", true);
+        moe_verify_overlap_enabled_ = parse_bool_env("NEFON_MOE_VERIFY_OVERLAP", false);
         if (nc_exl3_moe_nblock_outer_enabled()) {
             // Sprint-2A: N-Block-Outer tile readers exist only for the 2-N-tile W2 kernels.
             // Force them on; the non-2n 64-column W2 path must never run on a repacked arena.
@@ -9028,6 +9037,7 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
         exl3_moe_w2_xpref_       = parse_bool_env("NEFON_EXL3_MOE_W2_X_PREFETCH", kGfx11MoEFastDefault);
         exl3_moe_w2_2n_m1_       = parse_bool_env("NEFON_EXL3_W2_2N_M1", true);
         exl3_moe_w2_2n_mb_       = parse_bool_env("NEFON_EXL3_W2_2N_MB", true);
+        moe_verify_overlap_enabled_ = parse_bool_env("NEFON_MOE_VERIFY_OVERLAP", false);
         if (nc_exl3_moe_nblock_outer_enabled()) {
             // Sprint-2A: N-Block-Outer tile readers exist only for the 2-N-tile W2 kernels.
             // Force them on; the non-2n 64-column W2 path must never run on a repacked arena.
@@ -10037,7 +10047,11 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         d_exl3_h1_f32_   = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(float)));
         d_exl3_a1_f16_   = reinterpret_cast<half*>(carve(size_t(exl3_max_m_slot_) * size_t(max_ff_dim_) * sizeof(half)));
         d_exl3_y_f32_    = reinterpret_cast<float*>(carve(size_t(exl3_max_m_slot_) * size_t(L) * sizeof(float)));
-        exl3_reclaimed_scratch_bytes_ = 0;
+        exl3_moe_w2_2n_m1_ = true;
+    exl3_moe_w2_2n_mb_ = true;
+    free_verify_overlap_workspace();
+    moe_verify_overlap_enabled_ = false;
+    exl3_reclaimed_scratch_bytes_ = 0;
     } else {
         d_exl3_x_f16_    = nullptr;
         d_exl3_h1_f32_   = nullptr;
@@ -10211,6 +10225,7 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         exl3_moe_w2_xpref_       = parse_bool_env("NEFON_EXL3_MOE_W2_X_PREFETCH", kGfx11MoEFastDefault);
         exl3_moe_w2_2n_m1_       = parse_bool_env("NEFON_EXL3_W2_2N_M1", true);
         exl3_moe_w2_2n_mb_       = parse_bool_env("NEFON_EXL3_W2_2N_MB", true);
+        moe_verify_overlap_enabled_ = parse_bool_env("NEFON_MOE_VERIFY_OVERLAP", false);
         if (nc_exl3_moe_nblock_outer_enabled()) {
             // Sprint-2A: N-Block-Outer tile readers exist only for the 2-N-tile W2 kernels.
             // Force them on; the non-2n 64-column W2 path must never run on a repacked arena.
@@ -10326,6 +10341,323 @@ void NemoChonkMoePool::apply_cg_ass_dead_lane_mask(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+namespace {
+
+static_assert(NemoChonkMoePool::kVerifyOverlapPlanBytes == EXL3_GRP_PLAN_BYTES,
+              "kVerifyOverlapPlanBytes must match EXL3_GRP_PLAN_BYTES");
+static_assert(NemoChonkMoePool::kVerifyOverlapDoneStride == EXL3_W2_DONE_STRIDE,
+              "kVerifyOverlapDoneStride must match EXL3_W2_DONE_STRIDE");
+static_assert(NemoChonkMoePool::kVerifyOverlapMaxPairs == EXL3_GRP_MAX_PAIRS,
+              "kVerifyOverlapMaxPairs must match EXL3_GRP_MAX_PAIRS");
+
+inline bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a == 0 || b == 0) {
+        out = 0;
+        return true;
+    }
+    if (a > SIZE_MAX / b) return false;
+    out = a * b;
+    return true;
+}
+
+inline bool checked_add_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a > SIZE_MAX - b) return false;
+    out = a + b;
+    return true;
+}
+
+inline bool checked_align256(size_t n, size_t& out) noexcept {
+    if (n > SIZE_MAX - 255ULL) return false;
+    out = (n + 255ULL) & ~255ULL;
+    return true;
+}
+
+inline int resolve_verify_grp_max_m(int M) noexcept {
+    static const bool env_cap_m4 = parse_bool_env("NEFON_MOE_VERIFY_CAP_M4", false);
+    static const bool env_force_m8 = parse_bool_env("NEFON_MOE_VERIFY_FORCE_M8", false);
+    return (M <= 4) ? M
+        : ((env_cap_m4 && !env_force_m8 && M <= 7) ? 4 : std::min(M, EXL3_GRP_MAX_M));
+}
+
+} // namespace
+
+NemoChonkMoePool::VerifyOverlapLayout NemoChonkMoePool::compute_verify_overlap_layout(
+    int max_m,
+    int max_topk,
+    int latent_dim,
+    int split_k,
+    int ff_dim) noexcept
+{
+    VerifyOverlapLayout lay{};
+    if (max_m <= 0 || max_m > EXL3_GPU_BATCH_MAX_M ||
+        max_topk <= 0 || latent_dim <= 0 || latent_dim > kVerifyOverlapMaxLatentDim ||
+        split_k <= 0 || split_k > kVerifyOverlapMaxSplitK ||
+        ff_dim <= 0 || ff_dim > kVerifyOverlapMaxFfDim) {
+        return lay;
+    }
+    size_t max_pairs_sz = 0;
+    if (!checked_mul_size(size_t(max_m), size_t(max_topk), max_pairs_sz) ||
+        max_pairs_sz == 0 || max_pairs_sz > size_t(kVerifyOverlapMaxPairs)) {
+        return lay;
+    }
+
+    size_t pair_l = 0, part_w2_floats = 0, part_w2_bytes = 0;
+    size_t x_rot_bytes = 0, pair_ff = 0, a1_rot_bytes = 0;
+    size_t out_floats = 0, out_bytes = 0;
+    if (!checked_mul_size(max_pairs_sz, size_t(latent_dim), pair_l) ||
+        !checked_mul_size(size_t(split_k), pair_l, part_w2_floats) ||
+        !checked_mul_size(part_w2_floats, sizeof(float), part_w2_bytes) ||
+        !checked_mul_size(pair_l, sizeof(half), x_rot_bytes) ||
+        !checked_mul_size(max_pairs_sz, size_t(ff_dim), pair_ff) ||
+        !checked_mul_size(pair_ff, sizeof(half), a1_rot_bytes) ||
+        !checked_mul_size(size_t(max_m), size_t(latent_dim), out_floats) ||
+        !checked_mul_size(out_floats, sizeof(float), out_bytes)) {
+        return lay;
+    }
+
+    const size_t done_cap_sz = ((size_t(latent_dim) - 1ULL) >> 7) + 1ULL;
+    const int done_cap = static_cast<int>(done_cap_sz);
+    size_t done_u32 = 0, done_raw_bytes = 0;
+    if (!checked_mul_size(done_cap_sz, size_t(kVerifyOverlapDoneStride), done_u32) ||
+        !checked_mul_size(done_u32, sizeof(uint32_t), done_raw_bytes)) {
+        return lay;
+    }
+
+    size_t raw_partials = std::max({part_w2_bytes, x_rot_bytes, kVerifyOverlapMinPartialsBytes});
+    size_t b_plan = 0, b_part = 0, b_a1 = 0, b_done = 0, b_out = 0;
+    if (!checked_align256(kVerifyOverlapPlanBytes, b_plan) ||
+        !checked_align256(raw_partials, b_part) ||
+        !checked_align256(a1_rot_bytes, b_a1) ||
+        !checked_align256(done_raw_bytes, b_done) ||
+        !checked_align256(out_bytes, b_out)) {
+        return lay;
+    }
+
+    size_t cur = 0;
+    lay.off_plan = cur;
+    lay.bytes_plan = b_plan;
+    if (!checked_add_size(cur, b_plan, cur)) return VerifyOverlapLayout{};
+    lay.off_partials = cur;
+    lay.bytes_partials = b_part;
+    if (!checked_add_size(cur, b_part, cur)) return VerifyOverlapLayout{};
+    lay.off_a1_rot = cur;
+    lay.bytes_a1_rot = b_a1;
+    if (!checked_add_size(cur, b_a1, cur)) return VerifyOverlapLayout{};
+    lay.off_done = cur;
+    lay.bytes_done = b_done;
+    if (!checked_add_size(cur, b_done, cur)) return VerifyOverlapLayout{};
+    lay.off_routed_out = cur;
+    lay.bytes_routed_out = b_out;
+    if (!checked_add_size(cur, b_out, cur)) return VerifyOverlapLayout{};
+
+    lay.max_m = max_m;
+    lay.max_topk = max_topk;
+    lay.latent_dim = latent_dim;
+    lay.ff_dim = ff_dim;
+    lay.max_split_k = split_k;
+    lay.max_pairs = static_cast<int>(max_pairs_sz);
+    lay.done_cap = done_cap;
+    lay.total_bytes = cur;
+    return lay;
+}
+
+void NemoChonkMoePool::free_verify_overlap_workspace() noexcept {
+    if (ev_verify_router_done_) {
+        (void)cudaEventDestroy(ev_verify_router_done_);
+        ev_verify_router_done_ = nullptr;
+    }
+    if (ev_verify_moe_done_) {
+        (void)cudaEventDestroy(ev_verify_moe_done_);
+        ev_verify_moe_done_ = nullptr;
+    }
+    if (verify_overlap_ws_.base) {
+        (void)cudaFree(verify_overlap_ws_.base);
+    }
+    verify_overlap_ws_ = VerifyOverlapWorkspace{};
+    verify_overlap_in_flight_ = false;
+    verify_overlap_layer_idx_ = -1;
+    verify_overlap_M_ = 0;
+    verify_overlap_out_ptr_ = nullptr;
+    verify_overlap_join_event_ = nullptr;
+}
+
+bool NemoChonkMoePool::alloc_verify_overlap_workspace(
+    int max_m,
+    int max_topk,
+    int L,
+    int split_k,
+    int ff_dim,
+    const void* alias_guard_base,
+    size_t alias_guard_bytes)
+{
+    free_verify_overlap_workspace();
+    const int eff_ff = (ff_dim > 0)
+        ? ff_dim
+        : ((max_ff_dim_ > 0) ? max_ff_dim_ : cfg_.moe_expert_hidden_dim);
+    const VerifyOverlapLayout lay = compute_verify_overlap_layout(max_m, max_topk, L, split_k, eff_ff);
+    if (!lay.valid()) {
+        return false;
+    }
+
+    void* base = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&base, lay.total_bytes));
+    uint8_t* bp = static_cast<uint8_t*>(base);
+
+    VerifyOverlapWorkspace ws{};
+    ws.base = base;
+    ws.layout = lay;
+    ws.d_plan_and_partials = static_cast<void*>(bp + lay.off_plan);
+    ws.d_a1_rot = reinterpret_cast<half*>(bp + lay.off_a1_rot);
+    ws.d_w2_done = reinterpret_cast<uint32_t*>(bp + lay.off_done);
+    ws.d_routed_out = reinterpret_cast<float*>(bp + lay.off_routed_out);
+    ws.ws_bytes = lay.ws_bytes();
+
+    // Enforce zero overlap with pool shared workspace (which aliases d_shared_big_ + d_scratch_bf16_),
+    // serialized pool buffers (d_exl3_a1_rot_, d_exl3_w2_done_), and optional caller alias guard.
+    const bool bad_alias =
+        (d_exl3_ws_ != nullptr && exl3_ws_bytes_ > 0 &&
+         ws.overlaps_range(reinterpret_cast<uintptr_t>(d_exl3_ws_), exl3_ws_bytes_)) ||
+        (d_exl3_a1_rot_ != nullptr &&
+         ws.overlaps_range(reinterpret_cast<uintptr_t>(d_exl3_a1_rot_),
+                           size_t(EXL3_GPU_BATCH_MAX_M) * size_t(std::max(1, cfg_.moe_top_k)) *
+                               size_t(std::max(1, max_ff_dim_)) * sizeof(half))) ||
+        (d_exl3_w2_done_ != nullptr && exl3_w2_done_cap_ > 0 &&
+         ws.overlaps_range(reinterpret_cast<uintptr_t>(d_exl3_w2_done_),
+                           size_t(exl3_w2_done_cap_) * size_t(EXL3_W2_DONE_STRIDE) * sizeof(uint32_t))) ||
+        (alias_guard_base != nullptr && alias_guard_bytes > 0 &&
+         ws.overlaps_range(reinterpret_cast<uintptr_t>(alias_guard_base), alias_guard_bytes));
+    if (bad_alias) {
+        (void)cudaFree(base);
+        return false;
+    }
+
+    HF_CUDA_CHECK(cudaMemset(ws.d_w2_done, 0, lay.bytes_done));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_verify_router_done_, cudaEventDisableTiming));
+    HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_verify_moe_done_, cudaEventDisableTiming));
+    verify_overlap_ws_ = ws;
+    return true;
+}
+
+bool NemoChonkMoePool::can_launch_routed_moe_on_stream(
+    int layer_idx,
+    int M,
+    const float* d_x_f32,
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    cudaStream_t moe_stream,
+    const float* d_y_out_f32) const noexcept
+{
+    if (!exl3_mode_ || !is_layer_gpu_direct_exl3(layer_idx) || !verify_overlap_ws_.ready()) return false;
+    if (verify_overlap_in_flight_) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return false;
+    if (!d_x_f32 || !d_topk_ids || !d_topk_weights || !moe_stream) return false;
+
+    const auto& ld = layers_[size_t(layer_idx)];
+    const int L = cfg_.moe_latent_dim;
+    const int FF = (ld.ff_dim > 0) ? ld.ff_dim : cfg_.moe_expert_hidden_dim;
+    const int K = cfg_.moe_top_k;
+    const auto& lay = verify_overlap_ws_.layout;
+    if (M < 1 || M > EXL3_GPU_BATCH_MAX_M || M > lay.max_m) return false;
+    if (K < 1 || K > lay.max_topk) return false;
+    if (L < 1 || L > lay.latent_dim || (((size_t(L) - 1ULL) >> 7) + 1ULL) > size_t(lay.done_cap)) return false;
+    if (FF < 1 || FF > lay.ff_dim) return false;
+
+    const int total_pairs = M * K;
+    if (total_pairs <= 0 || total_pairs > lay.max_pairs || total_pairs > EXL3_GRP_MAX_PAIRS) return false;
+
+    if (M == 1) {
+        if (size_t(L) * sizeof(half) > 32768ULL) return false;
+    } else {
+        if (verify_overlap_ws_.ws_bytes <= EXL3_GRP_PLAN_BYTES + 4096ULL) return false;
+        const int grp_max_m = resolve_verify_grp_max_m(M);
+        if (grp_max_m > EXL3_GRP_MAX_M && nc_exl3_moe_nblock_outer_enabled()) return false;
+        if (size_t(grp_max_m) * size_t(L) * sizeof(half) > 32768ULL) return false;
+    }
+
+    // Inputs must be disjoint from the entire verify-overlap allocation (scratch + d_routed_out).
+    const size_t x_bytes = size_t(M) * size_t(L) * sizeof(float);
+    const size_t id_bytes = size_t(total_pairs) * sizeof(int32_t);
+    const size_t wt_bytes = size_t(total_pairs) * sizeof(float);
+    if (verify_overlap_ws_.overlaps_range(reinterpret_cast<uintptr_t>(d_x_f32), x_bytes) ||
+        verify_overlap_ws_.overlaps_range(reinterpret_cast<uintptr_t>(d_topk_ids), id_bytes) ||
+        verify_overlap_ws_.overlaps_range(reinterpret_cast<uintptr_t>(d_topk_weights), wt_bytes)) {
+        return false;
+    }
+
+    const float* eff_out = d_y_out_f32 ? d_y_out_f32 : verify_overlap_ws_.d_routed_out;
+    if (!eff_out) return false;
+    // Output may be verify_overlap_ws_.d_routed_out, but must NEVER alias scratch or d_exl3_ws_.
+    const uintptr_t out_addr = reinterpret_cast<uintptr_t>(eff_out);
+    if (verify_overlap_ws_.scratch_overlaps_range(out_addr, x_bytes)) return false;
+    if (d_exl3_ws_ != nullptr && exl3_ws_bytes_ > 0 &&
+        ranges_overlap(out_addr, x_bytes, reinterpret_cast<uintptr_t>(d_exl3_ws_), exl3_ws_bytes_)) {
+        return false;
+    }
+    return true;
+}
+
+bool NemoChonkMoePool::launch_routed_moe_on_stream(
+    int layer_idx,
+    const float* d_x_f32,
+    float* d_y_out_f32,
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    int M,
+    bool add_to_y,
+    cudaStream_t main_stream,
+    cudaStream_t moe_stream,
+    cudaEvent_t ev_router_done,
+    cudaEvent_t ev_moe_done,
+    const int32_t* d_early_stop)
+{
+    if (moe_stream == nullptr || main_stream == moe_stream) return false;
+    cudaEvent_t ev_rd = ev_router_done ? ev_router_done : ev_verify_router_done_;
+    cudaEvent_t ev_md = ev_moe_done ? ev_moe_done : ev_verify_moe_done_;
+    if (ev_rd == nullptr || ev_md == nullptr) return false;
+
+    float* eff_out = d_y_out_f32 ? d_y_out_f32 : verify_overlap_ws_.d_routed_out;
+    if (!can_launch_routed_moe_on_stream(layer_idx, M, d_x_f32, d_topk_ids, d_topk_weights, moe_stream, eff_out)) {
+        return false;
+    }
+
+    // Graph-capturable fork: NO host syncs, NO cudaMalloc/cudaFree, NO d_shared_big_ / d_exl3_ws_ access.
+    HF_CUDA_CHECK(cudaEventRecord(ev_rd, main_stream));
+    HF_CUDA_CHECK(cudaStreamWaitEvent(moe_stream, ev_rd, 0));
+    launch_exl3_gpu_routed(
+        layer_idx, d_x_f32, eff_out, d_topk_ids, d_topk_weights,
+        M, add_to_y, moe_stream, d_early_stop, &verify_overlap_ws_);
+    HF_CUDA_CHECK(cudaEventRecord(ev_md, moe_stream));
+
+    verify_overlap_in_flight_ = true;
+    verify_overlap_layer_idx_ = layer_idx;
+    verify_overlap_M_ = M;
+    verify_overlap_out_ptr_ = eff_out;
+    verify_overlap_join_event_ = ev_md;
+    return true;
+}
+
+void NemoChonkMoePool::join_routed_moe_on_stream(
+    cudaStream_t main_stream,
+    cudaEvent_t ev_moe_done)
+{
+    cudaEvent_t ev = ev_moe_done ? ev_moe_done : verify_overlap_join_event_;
+    if (ev != nullptr) {
+        HF_CUDA_CHECK(cudaStreamWaitEvent(main_stream, ev, 0));
+    }
+    if (verify_overlap_in_flight_) {
+        const uint64_t slots = uint64_t(verify_overlap_M_) * uint64_t(cfg_.moe_top_k);
+        stats_.total_token_layers += uint64_t(verify_overlap_M_);
+        stats_.total_routed_slots += slots;
+        stats_.hits_vram += slots;
+        stats_.total_vram_hits += slots;
+        verify_overlap_in_flight_ = false;
+        verify_overlap_layer_idx_ = -1;
+        verify_overlap_M_ = 0;
+        verify_overlap_out_ptr_ = nullptr;
+        verify_overlap_join_event_ = nullptr;
+    }
+}
+
 void NemoChonkMoePool::launch_exl3_gpu_routed(
     int layer_idx,
     const float* d_x_f32,
@@ -10335,7 +10667,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     int M,
     bool add_to_y,
     cudaStream_t compute_stream,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const VerifyOverlapWorkspace* override_ws)
 {
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0 || M > EXL3_GPU_BATCH_MAX_M) {
         return;
@@ -10347,6 +10680,18 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const int K = cfg_.moe_top_k;
     const int total_pairs = M * K;
     const Exl3MoeExpertDev* d_experts = d_exl3_expert_table_ + size_t(layer_idx) * size_t(max_num_experts_);
+
+    if (override_ws != nullptr) {
+        if (!override_ws->ready() ||
+            M > override_ws->layout.max_m ||
+            K > override_ws->layout.max_topk ||
+            L > override_ws->layout.latent_dim ||
+            FF > override_ws->layout.ff_dim ||
+            total_pairs > override_ws->layout.max_pairs) {
+            throw std::runtime_error(
+                "NemoChonkMoePool::launch_exl3_gpu_routed: invalid or undersized verify-overlap workspace");
+        }
+    }
 
     auto pick_bits_mode = [](uint64_t mask) noexcept -> int {
         if (mask == (uint64_t{1} << 2)) return 2;
@@ -10370,11 +10715,17 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         return 4;
     }();
 
-    uint8_t* ws_base = static_cast<uint8_t*>(d_exl3_ws_);
+    uint8_t* ws_base = override_ws
+        ? static_cast<uint8_t*>(override_ws->d_plan_and_partials)
+        : static_cast<uint8_t*>(d_exl3_ws_);
+    const size_t ws_cap_bytes = override_ws ? override_ws->ws_bytes : exl3_ws_bytes_;
+    half* const a1_rot_buf = override_ws ? override_ws->d_a1_rot : d_exl3_a1_rot_;
+    uint32_t* const w2_done_buf = override_ws ? override_ws->d_w2_done : d_exl3_w2_done_;
+    const int w2_done_cap = override_ws ? override_ws->layout.done_cap : exl3_w2_done_cap_;
     Exl3GroupPlanDev* d_plan = reinterpret_cast<Exl3GroupPlanDev*>(ws_base);
-    const bool have_plan_prefix = (exl3_ws_bytes_ > EXL3_GRP_PLAN_BYTES + 4096ULL);
+    const bool have_plan_prefix = (ws_cap_bytes > EXL3_GRP_PLAN_BYTES + 4096ULL);
     float* d_partials = reinterpret_cast<float*>(ws_base + (have_plan_prefix ? EXL3_GRP_PLAN_BYTES : 0ULL));
-    const size_t partials_cap_floats = (exl3_ws_bytes_ - (have_plan_prefix ? EXL3_GRP_PLAN_BYTES : 0ULL)) / sizeof(float);
+    const size_t partials_cap_floats = (ws_cap_bytes - (have_plan_prefix ? EXL3_GRP_PLAN_BYTES : 0ULL)) / sizeof(float);
 
     const int max_kg2 = std::max(1, static_cast<int>(partials_cap_floats / (size_t(total_pairs) * size_t(L))));
     const bool use_nblock_outer = nc_exl3_moe_nblock_outer_enabled();
@@ -10389,8 +10740,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     // so force them on whenever the arena is repacked (FF % 128 == 0 is already enforced by
     // the w1 loader guard, where N = FF).
     const bool use_2n_w1 = (env_w1_2n || nc_exl3_moe_nblock_outer_enabled()) && ((FF & 127) == 0);
-    const bool use_w2_fused_sk = exl3_moe_w2_fused_sk_ && d_exl3_w2_done_ != nullptr &&
-                                 ((L & 127) == 0) && ((L >> 7) <= exl3_w2_done_cap_);
+    const bool use_w2_fused_sk = exl3_moe_w2_fused_sk_ && w2_done_buf != nullptr &&
+                                 ((L & 127) == 0) && ((L >> 7) <= w2_done_cap);
     const bool use_2b_vara = exl3_moe_2b_vara_;
     // Both buckets share the fused completion counters. Keep the explicit opt-out.
     static const bool env_twobucket_fused = parse_bool_env("NEFON_EXL3_MOE_TWOBUCKET_FUSED", true);
@@ -10414,8 +10765,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         const dim3 g_w1(FF >> 7, K);
         const pool_detail::DecodeM1 args{
             .d_x_f32 = d_x_f32, .d_y_out_f32 = d_y_out_f32, .d_topk_ids = d_topk_ids,
-            .d_topk_weights = d_topk_weights, .d_experts = d_experts, .a1_rot = d_exl3_a1_rot_,
-            .d_partials = d_partials, .done = d_exl3_w2_done_, .L = L, .FF = FF, .K = K, .E = E,
+            .d_topk_weights = d_topk_weights, .d_experts = d_experts, .a1_rot = a1_rot_buf,
+            .d_partials = d_partials, .done = w2_done_buf, .L = L, .FF = FF, .K = K, .E = E,
             .k_grid2 = k_grid2, .w1_mode = w1_mode, .w2_mode = w2_mode,
             .clamp_scale = cfg_.squared_relu_tanh_clamp_scale, .add_to_y = add_to_y,
             .use_nblock_outer = use_nblock_outer, .use_2n_w1 = use_2n_w1, .use_bf_decode = use_bf_decode,
@@ -10450,11 +10801,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     // Opt-in legacy cap: NEFON_MOE_VERIFY_CAP_M4=1 restores the old grp_max_m=4 cap at M=5..7.
     // Pre-rotates (pair, 128-col chunk) ONCE in parallel with block 0 grouping into W2 partial
     // scratch (opt-out: NEFON_MOE_VERIFY_PREROT=0).
-    static const bool env_cap_m4 = parse_bool_env("NEFON_MOE_VERIFY_CAP_M4", false);
-    static const bool env_force_m8 = parse_bool_env("NEFON_MOE_VERIFY_FORCE_M8", false);
     static const bool env_verify_prerot = parse_bool_env("NEFON_MOE_VERIFY_PREROT", true);
-    const int grp_max_m = (M <= 4) ? M
-        : ((env_cap_m4 && !env_force_m8 && M <= 7) ? 4 : std::min(M, EXL3_GRP_MAX_M));
+    const int grp_max_m = resolve_verify_grp_max_m(M);
     // Sprint-2A Part 3, Site 6 fence: both w1_fused_grouped_2n and w2_splitk_2n_grouped now support
     // grp_max_m <= EXL3_GRP_MAX_M (8); fail loudly if a future caller ever exceeds EXL3_GRP_MAX_M
     // under NBLOCK_OUTER where fallback K-outer readers cannot read a repacked arena.
@@ -10537,8 +10885,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
 
         const pool_detail::DecodeGroup args{
             .d_x_f32 = d_x_f32, .d_y_out_f32 = d_y_out_f32, .d_topk_ids = d_topk_ids,
-            .d_topk_weights = d_topk_weights, .d_experts = d_experts, .a1_rot = d_exl3_a1_rot_,
-            .d_partials = d_partials, .done = d_exl3_w2_done_, .L = L, .FF = FF, .K = K, .E = E,
+            .d_topk_weights = d_topk_weights, .d_experts = d_experts, .a1_rot = a1_rot_buf,
+            .d_partials = d_partials, .done = w2_done_buf, .L = L, .FF = FF, .K = K, .E = E,
             .k_grid2 = k_grid2, .w1_mode = w1_mode, .w2_mode = w2_mode,
             .clamp_scale = cfg_.squared_relu_tanh_clamp_scale, .add_to_y = add_to_y,
             .use_nblock_outer = use_nblock_outer, .use_2n_w1 = use_2n_w1, .use_bf_decode = use_bf_decode,
@@ -10575,6 +10923,10 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     }
 
     // Fallback 5-kernel (4-kernel with FUSED_SK=1) split-K path (for extraordinarily large L > 16384 or total_pairs > 272)
+    if (override_ws != nullptr) {
+        throw std::runtime_error(
+            "NemoChonkMoePool: verify-overlap workspace cannot fall back to legacy 5-kernel EXL3 path");
+    }
     if (use_nblock_outer) {
         throw std::runtime_error("N-Block-Outer decode cannot use the legacy 1N split-K fallback");
     }
@@ -12444,14 +12796,27 @@ void NemoChonkMoePool::begin_route_async(
     int M,
     cudaStream_t compute_stream,
     const float* d_x_f32,
-    bool is_spec_verify)
+    bool is_spec_verify,
+    bool launch_now,
+    cudaStream_t moe_stream,
+    float* d_y_out_f32,
+    cudaEvent_t ev_router_done,
+    cudaEvent_t ev_moe_done)
 {
     if (exl3_mode_) {
-        (void)layer_idx;
-        (void)d_x_f32;
         (void)is_spec_verify;
         exl3_batch_topk_ids_ptr_ = d_topk_ids;
         exl3_batch_topk_w_ptr_ = d_topk_weights;
+        if (launch_now && moe_verify_overlap_enabled_ && is_layer_gpu_direct_exl3(layer_idx) &&
+            verify_overlap_ws_.ready() && moe_stream != nullptr && moe_stream != compute_stream &&
+            d_x_f32 != nullptr &&
+            launch_routed_moe_on_stream(
+                layer_idx, d_x_f32, d_y_out_f32, d_topk_ids, d_topk_weights,
+                M, /*add_to_y=*/false, compute_stream, moe_stream,
+                ev_router_done, ev_moe_done)) {
+            exl3_batch_used_gpu_route_ = false;
+            return;
+        }
         if (is_layer_gpu_direct_exl3(layer_idx) && (M <= EXL3_GPU_BATCH_MAX_M || can_use_exl3_prefill_grouped(layer_idx, M))) {
             // Zero-sync GPU-indexed path for M=1..17 (verify / M=1) and grouped tiled prefill (M > 17).
             exl3_batch_used_gpu_route_ = true;
@@ -12541,6 +12906,25 @@ void NemoChonkMoePool::finish_layer(
         (void)d_scratch_f32;
         (void)cublas;
         (void)is_spec_verify;
+        if (verify_overlap_in_flight_) {
+            if (verify_overlap_layer_idx_ != layer_idx || verify_overlap_M_ != M) {
+                throw std::runtime_error(
+                    "NemoChonkMoePool::finish_layer: mismatched in-flight verify-overlap layer/M");
+            }
+            float* const launched_out = verify_overlap_out_ptr_;
+            join_routed_moe_on_stream(compute_stream);
+            if (d_y_out_f32 != nullptr && launched_out != nullptr && d_y_out_f32 != launched_out) {
+                if (add_to_y) {
+                    throw std::runtime_error(
+                        "NemoChonkMoePool::finish_layer: verify-overlap launched add_to_y=false into a different output buffer");
+                }
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_y_out_f32, launched_out,
+                    size_t(M) * size_t(cfg_.moe_latent_dim) * sizeof(float),
+                    cudaMemcpyDeviceToDevice, compute_stream));
+            }
+            return;
+        }
         if (M == 1 && exl3_batch_used_gpu_route_ && is_layer_gpu_direct_exl3(layer_idx) &&
             exl3_batch_topk_ids_ptr_ && exl3_batch_topk_w_ptr_) {
             launch_exl3_gpu_routed(

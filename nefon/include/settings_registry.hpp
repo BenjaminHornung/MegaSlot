@@ -1357,6 +1357,17 @@ inline const std::vector<Spec>& registry() {
                        "Wave-67A: opt-in AMDKFD HSA AQL replay mode (0=hipGraphLaunch, 1=Tier1System, 2=Tier2Coalesced)"),
         detail::mk_int("NEFON_V4_DC_GAMMA_ALLOW_UNSAFE", "0", 0, 1,
                        "Wave-67A: Opus #19 kill-guard override allowing non-zero NEFON_V4_DC_GAMMA (default 0)"),
+        // ---- Wave-70B registered runtime flags ----
+        detail::mk_bool("NEFON_SCHNELLSPUR", "0",
+                        "Wave-70: opt-in lossless Schnellspur long-copy burst verification (K=16..64; default 0)"),
+        detail::mk_bool("NEFON_V4_DSA_RO_SKIP_KV", "1",
+                        "Wave-70B Astra #4B: skip dead wk/wv/idx_wk projections on read-only V4 DSA m>=2 passes (default 1; 0 = legacy)"),
+        detail::mk_int("NEFON_EXL3_GDP_PREROT", "0", 0, 2,
+                       "Wave-71A Astra #2B: opt-in pre-rotated shared-x WHT-128 reuse across multi-output EXL3 projections (0=off, 1=auto, 2=force; default 0)"),
+        detail::mk_bool("NEFON_EXL3_ROUTED_UP_PRENORM", "0",
+                        "Wave-71A Astra #2C: opt-in pre-normalized + pre-rotated routed_up EXL3 dispatch eliminating redundant per-CTA RMSNorm/WHT (default 0)"),
+        detail::mk_bool("NEFON_MOE_VERIFY_OVERLAP", "1",
+                        "Wave-71A Astra #1: concurrent routed-MoE verify fork/join overlapping Mixer+SharedExpert (default 1)"),
     };
     return reg;
 }

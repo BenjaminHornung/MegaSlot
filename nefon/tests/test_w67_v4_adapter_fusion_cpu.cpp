@@ -773,6 +773,113 @@ void test_astra_audit_regressions(const v::V4MicroBankHost& base) {
     }
 }
 
+void test_wave70b_batched_block_reductions() {
+    auto seq_block_sum_tree = [](const float partials[8][32], int nwarps) -> float {
+        float wsum[8]{};
+        for (int w = 0; w < nwarps; ++w) {
+            float lane[32];
+            for (int l = 0; l < 32; ++l) lane[l] = partials[w][l];
+            for (int off = 16; off > 0; off >>= 1) {
+                for (int l = 0; l + off < 32; ++l) lane[l] += lane[l + off];
+            }
+            wsum[w] = lane[0];
+        }
+        float w0[32]{};
+        for (int l = 0; l < 32; ++l) w0[l] = (l < nwarps) ? wsum[l] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            for (int l = 0; l + off < 32; ++l) w0[l] += w0[l + off];
+        }
+        return w0[0];
+    };
+
+    auto batched_block_sum_24 = [](const float partials[24][8][32], int nwarps, float out[24]) {
+        float s_part[24][8]{};
+        for (int ch = 0; ch < 24; ++ch) {
+            for (int w = 0; w < nwarps; ++w) {
+                float lane[32];
+                for (int l = 0; l < 32; ++l) lane[l] = partials[ch][w][l];
+                for (int off = 16; off > 0; off >>= 1) {
+                    for (int l = 0; l + off < 32; ++l) lane[l] += lane[l + off];
+                }
+                s_part[ch][w] = lane[0];
+            }
+        }
+        for (int tid = 0; tid < 24; ++tid) {
+            const float p0 = (0 < nwarps) ? (s_part[tid][0] + 0.0f) : 0.0f;
+            const float p1 = (1 < nwarps) ? (s_part[tid][1] + 0.0f) : 0.0f;
+            const float p2 = (2 < nwarps) ? (s_part[tid][2] + 0.0f) : 0.0f;
+            const float p3 = (3 < nwarps) ? (s_part[tid][3] + 0.0f) : 0.0f;
+            const float p4 = (4 < nwarps) ? (s_part[tid][4] + 0.0f) : 0.0f;
+            const float p5 = (5 < nwarps) ? (s_part[tid][5] + 0.0f) : 0.0f;
+            const float p6 = (6 < nwarps) ? (s_part[tid][6] + 0.0f) : 0.0f;
+            const float p7 = (7 < nwarps) ? (s_part[tid][7] + 0.0f) : 0.0f;
+            out[tid] = ((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7));
+        }
+    };
+
+    XorShift64 rng;
+    float eb[v::kMicroHid]{}, rb[v::kMicroRank]{}, tb[v::kMicroHid]{};
+    for (int i = 0; i < v::kMicroHid; ++i) {
+        eb[i] = rng.uniform_signed(0.5f);
+        tb[i] = rng.uniform_signed(0.5f);
+    }
+    for (int i = 0; i < v::kMicroRank; ++i) rb[i] = rng.uniform_signed(0.5f);
+
+    for (int mode = 0; mode < 5; ++mode) {
+        for (int nwarps : {1, 4, 8}) {
+            float partials[24][8][32]{};
+            for (int ch = 0; ch < 24; ++ch) {
+                for (int w = 0; w < nwarps; ++w) {
+                    for (int l = 0; l < 32; ++l) {
+                        if (mode == 0) {
+                            partials[ch][w][l] = rng.uniform_signed(3.0f);
+                        } else if (mode == 1) {
+                            partials[ch][w][l] = ((ch + w + l) & 1) ? 1e18f : -1e18f + 1.0f;
+                        } else if (mode == 2) {
+                            partials[ch][w][l] = ((w + l) & 1) ? std::numeric_limits<float>::denorm_min() * float(l + 1)
+                                                               : -std::numeric_limits<float>::denorm_min() * float(w + 1);
+                        } else if (mode == 3) {
+                            partials[ch][w][l] = -0.0f;
+                        } else {
+                            partials[ch][w][l] = ((ch + w + l) & 1) ? 0.0f : -0.0f;
+                        }
+                    }
+                }
+            }
+
+            float seq_sum[24]{}, bat_sum[24]{};
+            for (int ch = 0; ch < 24; ++ch) seq_sum[ch] = seq_block_sum_tree(partials[ch], nwarps);
+            batched_block_sum_24(partials, nwarps, bat_sum);
+
+            bool all_bit_eq = true;
+            for (int ch = 0; ch < 24; ++ch) {
+                if (std::bit_cast<uint32_t>(seq_sum[ch]) != std::bit_cast<uint32_t>(bat_sum[ch])) {
+                    all_bit_eq = false;
+                }
+            }
+            CHECK(all_bit_eq, "wave70b #4A: batched 24-ch reduction bit-exact vs 24x d_block_sum_f32");
+
+            // Check reentry mapping (16 er + 8 rd) and combine mapping (8 dh + 16 th).
+            bool maps_eq = true;
+            for (int r = 0; r < v::kMicroHid; ++r) {
+                const uint32_t er_s = std::bit_cast<uint32_t>(v::detail::silu_f32(seq_sum[r] + eb[r]));
+                const uint32_t er_b = std::bit_cast<uint32_t>(v::detail::silu_f32(bat_sum[r] + eb[r]));
+                const uint32_t th_s = std::bit_cast<uint32_t>(v::detail::silu_f32(seq_sum[v::kMicroRank + r] + tb[r]));
+                const uint32_t th_b = std::bit_cast<uint32_t>(v::detail::silu_f32(bat_sum[v::kMicroRank + r] + tb[r]));
+                if (er_s != er_b || th_s != th_b) maps_eq = false;
+            }
+            for (int r = 0; r < v::kMicroRank; ++r) {
+                const uint32_t rd_s = std::bit_cast<uint32_t>(v::detail::silu_f32(seq_sum[v::kMicroHid + r] + rb[r]));
+                const uint32_t rd_b = std::bit_cast<uint32_t>(v::detail::silu_f32(bat_sum[v::kMicroHid + r] + rb[r]));
+                const uint32_t dh_s = std::bit_cast<uint32_t>(v::detail::silu_f32(seq_sum[r]));
+                const uint32_t dh_b = std::bit_cast<uint32_t>(v::detail::silu_f32(bat_sum[r]));
+                if (rd_s != rd_b || dh_s != dh_b) maps_eq = false;
+            }
+            CHECK(maps_eq, "wave70b #4A: reentry & combine silu outputs bit-exact");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -784,6 +891,7 @@ int main() {
     test_fusion3_combine_s2_dual_read(w);
     test_full_kmicro_2_and_3_chain(w);
     test_astra_audit_regressions(w);
+    test_wave70b_batched_block_reductions();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -1022,6 +1022,16 @@ struct CostBasedDraftPlanner {
             st.surv_ema[j] = std::min(MAX_SURV, std::max(MIN_SURV, next));
             ++st.obs_cnt[j];
         }
+        if (is_free_source(s) && dk >= 1 && ak == dk) {
+            // Opus #21: a fully accepted copy says nothing about the positions behind it.
+            // Relax depressed tail entries so the planner does not stay pinned at K=3.
+            float tail = st.surv_ema[dk - 1];
+            for (int j = dk; j < MAX_K; ++j) {
+                tail *= 0.97f;
+                if (st.surv_ema[j] < tail) st.surv_ema[j] += a_s * (tail - st.surv_ema[j]);
+                if (st.obs_cnt[j] < st.obs_cnt[dk - 1]) ++st.obs_cnt[j];
+            }
+        }
         if (probe_succeeded && s == DraftSource::Mtp) {
             // A k=1 probe only observes position 0, leaving tail surv_ema[1..] stuck at
             // depressed hard-phase values. Relax depressed tail entries toward a conservative

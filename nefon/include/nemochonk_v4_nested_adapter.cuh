@@ -2456,6 +2456,15 @@ __device__ __forceinline__ float d_sigmoid_neg(float x) noexcept {
     return 1.0f / (1.0f + __expf(x));
 }
 
+__device__ __forceinline__ float d_warp_sum_f32(float v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+#else
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off, 32);
+#endif
+    return v;
+}
+
 __device__ __forceinline__ float d_block_sum_f32(float v, float* s_red) noexcept {
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -3011,6 +3020,7 @@ static __global__ __launch_bounds__(256) void v4_micro_combine_s2_kernel(
 
     __shared__ float s_dh[kMicroRank];
     __shared__ float s_th[kMicroHid];
+    __shared__ float s_part[kMicroRank + kMicroHid][8];
     __shared__ float s_cs[kNumStreams * kNumStreams];
     __shared__ float s_red[8];
     __shared__ float s_p_inv[kNumStreams];
@@ -3293,6 +3303,7 @@ static __global__ __launch_bounds__(256) void v4_micro_reentry_single_fp24_fused
     __shared__ float s_inv[kNumStreams];
     __shared__ float s_er[kMicroHid];
     __shared__ float s_rd[kMicroRank];
+    __shared__ float s_part[kMicroHid + kMicroRank][8];
     __shared__ float z24[kFlatDim];
 
     if constexpr (kHasPendingWr) {
@@ -3383,13 +3394,38 @@ static __global__ __launch_bounds__(256) void v4_micro_reentry_single_fp24_fused
 
     const float* eb = erase0_b + static_cast<size_t>(pair_slot) * kMicroHid;
     const float* rb = reentry_down_b + static_cast<size_t>(pair_slot) * kMicroRank;
+    static_assert(kMicroHid + kMicroRank == 24, "s_part layout assumes 16 hidden + 8 rank");
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    #pragma unroll
     for (int r = 0; r < kMicroHid; ++r) {
-        const float sum = d_block_sum_f32(er_acc[r], s_red);
-        if (tid == 0) s_er[r] = d_silu(sum + eb[r]);
+        const float wsum = d_warp_sum_f32(er_acc[r]);
+        if (lane == 0) s_part[r][warp] = wsum;
     }
+    #pragma unroll
     for (int r = 0; r < kMicroRank; ++r) {
-        const float sum = d_block_sum_f32(rd_acc[r], s_red);
-        if (tid == 0) s_rd[r] = d_silu(sum + rb[r]);
+        const float wsum = d_warp_sum_f32(rd_acc[r]);
+        if (lane == 0) s_part[kMicroHid + r][warp] = wsum;
+    }
+    __syncthreads();
+    if (tid < kMicroHid + kMicroRank) {
+        // Exact deterministic pairwise order matching d_block_sum_f32's __shfl_down tree over warps 0..7.
+        const float p0 = (0 < nwarps) ? (s_part[tid][0] + 0.0f) : 0.0f;
+        const float p1 = (1 < nwarps) ? (s_part[tid][1] + 0.0f) : 0.0f;
+        const float p2 = (2 < nwarps) ? (s_part[tid][2] + 0.0f) : 0.0f;
+        const float p3 = (3 < nwarps) ? (s_part[tid][3] + 0.0f) : 0.0f;
+        const float p4 = (4 < nwarps) ? (s_part[tid][4] + 0.0f) : 0.0f;
+        const float p5 = (5 < nwarps) ? (s_part[tid][5] + 0.0f) : 0.0f;
+        const float p6 = (6 < nwarps) ? (s_part[tid][6] + 0.0f) : 0.0f;
+        const float p7 = (7 < nwarps) ? (s_part[tid][7] + 0.0f) : 0.0f;
+        const float sum = ((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7));
+        if (tid < kMicroHid) {
+            s_er[tid] = d_silu(sum + eb[tid]);
+        } else {
+            const int rr = tid - kMicroHid;
+            s_rd[rr] = d_silu(sum + rb[rr]);
+        }
     }
     __syncthreads();
 
@@ -3509,6 +3545,7 @@ static __global__ __launch_bounds__(256) void v4_micro_combine_single_fp24_fused
 
     __shared__ float s_dh[kMicroRank];
     __shared__ float s_th[kMicroHid];
+    __shared__ float s_part[kMicroRank + kMicroHid][8];
     __shared__ float s_cs[kNumStreams * kNumStreams];
     __shared__ float s_red[8];
     __shared__ float s_inv_d[kNumStreams];
@@ -3643,13 +3680,38 @@ static __global__ __launch_bounds__(256) void v4_micro_combine_single_fp24_fused
     }
 
     const float* tb = tok0_b + static_cast<size_t>(pair_slot) * kMicroHid;
+    static_assert(kMicroRank + kMicroHid == 24, "s_part layout assumes 8 rank + 16 hidden");
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    #pragma unroll
     for (int r = 0; r < kMicroRank; ++r) {
-        const float sum = d_block_sum_f32(d_acc[r], s_red);
-        if (tid == 0) s_dh[r] = d_silu(sum);
+        const float wsum = d_warp_sum_f32(d_acc[r]);
+        if (lane == 0) s_part[r][warp] = wsum;
     }
+    #pragma unroll
     for (int r = 0; r < kMicroHid; ++r) {
-        const float sum = d_block_sum_f32(t_acc[r], s_red);
-        if (tid == 0) s_th[r] = d_silu(sum + tb[r]);
+        const float wsum = d_warp_sum_f32(t_acc[r]);
+        if (lane == 0) s_part[kMicroRank + r][warp] = wsum;
+    }
+    __syncthreads();
+    if (tid < kMicroRank + kMicroHid) {
+        // Exact deterministic pairwise order matching d_block_sum_f32's __shfl_down tree over warps 0..7.
+        const float p0 = (0 < nwarps) ? (s_part[tid][0] + 0.0f) : 0.0f;
+        const float p1 = (1 < nwarps) ? (s_part[tid][1] + 0.0f) : 0.0f;
+        const float p2 = (2 < nwarps) ? (s_part[tid][2] + 0.0f) : 0.0f;
+        const float p3 = (3 < nwarps) ? (s_part[tid][3] + 0.0f) : 0.0f;
+        const float p4 = (4 < nwarps) ? (s_part[tid][4] + 0.0f) : 0.0f;
+        const float p5 = (5 < nwarps) ? (s_part[tid][5] + 0.0f) : 0.0f;
+        const float p6 = (6 < nwarps) ? (s_part[tid][6] + 0.0f) : 0.0f;
+        const float p7 = (7 < nwarps) ? (s_part[tid][7] + 0.0f) : 0.0f;
+        const float sum = ((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7));
+        if (tid < kMicroRank) {
+            s_dh[tid] = d_silu(sum);
+        } else {
+            const int rr = tid - kMicroRank;
+            s_th[rr] = d_silu(sum + tb[rr]);
+        }
     }
     __syncthreads();
 

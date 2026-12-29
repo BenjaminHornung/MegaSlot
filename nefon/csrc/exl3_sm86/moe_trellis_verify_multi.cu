@@ -777,11 +777,12 @@ void exl3_multi_fused_k1_m1_kernel(
     }
 }
 
-// Multi-Output Split-K with Per-Split LDS-WHT-in (+ optional Deterministic Last-CTA Epilogue & y_row_stride!)
-template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0>
+// Multi-Output Split-K with Per-Split LDS-WHT-in (or PREROT_IN shared-x pre-rotated input)
+// (+ optional Deterministic Last-CTA Epilogue & y_row_stride!)
+template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_multi_splitk_f32_lds_kernel(
-    const float* __restrict__ x_f32, // [M, K]
+    const float* __restrict__ x_f32, // [M, K] (when !PREROT_IN) or half [count, M, K] (when PREROT_IN)
     Exl3MultiKernelArgs args,
     float* __restrict__ partials,    // [k_grid, M, total_N]
     int M, int k_grid,
@@ -815,26 +816,38 @@ void exl3_multi_splitk_f32_lds_kernel(
     const int n_kt_slice     = kb_per << 3;
 
     const int total_in_blks = (M_EQ_1 ? 1 : M) * kb_per;
-    for (int idx = warp_id; idx < total_in_blks; idx += NW_CTA) {
-        const int m     = M_EQ_1 ? 0 : (idx / kb_per);
-        const int lkb   = M_EQ_1 ? idx : (idx - m * kb_per);
-        const int g_col = ((kb_start + lkb) << 7) + (lane_id << 2);
-        const int l_col = (lkb << 7) + (lane_id << 2);
-        const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + g_col);
-        const uint2 sv  = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.suh[p]) + g_col));
-        const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
-        const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
-        float v0 = xf.x * __low2float(s0);
-        float v1 = xf.y * __high2float(s0);
-        float v2 = xf.z * __low2float(s1);
-        float v3 = xf.w * __high2float(s1);
-        wht128_warp_f32(v0, v1, v2, v3, lane_id);
-        uint2 ov;
-        const half2 o0 = __floats2half2_rn(v0, v1);
-        const half2 o1 = __floats2half2_rn(v2, v3);
-        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
-        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
-        *reinterpret_cast<uint2*>(s_x + static_cast<size_t>(m) * slice_K + l_col) = ov;
+    if constexpr (!PREROT_IN) {
+        for (int idx = warp_id; idx < total_in_blks; idx += NW_CTA) {
+            const int m     = M_EQ_1 ? 0 : (idx / kb_per);
+            const int lkb   = M_EQ_1 ? idx : (idx - m * kb_per);
+            const int g_col = ((kb_start + lkb) << 7) + (lane_id << 2);
+            const int l_col = (lkb << 7) + (lane_id << 2);
+            const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + g_col);
+            const uint2 sv  = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.suh[p]) + g_col));
+            const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
+            const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
+            float v0 = xf.x * __low2float(s0);
+            float v1 = xf.y * __high2float(s0);
+            float v2 = xf.z * __low2float(s1);
+            float v3 = xf.w * __high2float(s1);
+            wht128_warp_f32(v0, v1, v2, v3, lane_id);
+            uint2 ov;
+            const half2 o0 = __floats2half2_rn(v0, v1);
+            const half2 o1 = __floats2half2_rn(v2, v3);
+            ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+            ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+            *reinterpret_cast<uint2*>(s_x + static_cast<size_t>(m) * slice_K + l_col) = ov;
+        }
+    } else {
+        const half* x_rot_p = reinterpret_cast<const half*>(x_f32) + static_cast<size_t>(p) * (M_EQ_1 ? 1 : M) * K;
+        for (int idx = warp_id; idx < total_in_blks; idx += NW_CTA) {
+            const int m     = M_EQ_1 ? 0 : (idx / kb_per);
+            const int lkb   = M_EQ_1 ? idx : (idx - m * kb_per);
+            const int g_col = ((kb_start + lkb) << 7) + (lane_id << 2);
+            const int l_col = (lkb << 7) + (lane_id << 2);
+            *reinterpret_cast<uint2*>(s_x + static_cast<size_t>(m) * slice_K + l_col) =
+                __ldg(reinterpret_cast<const uint2*>(x_rot_p + static_cast<size_t>(m) * K + g_col));
+        }
     }
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(exl3_as_global(args.trellis[p]));
     const size_t kt_stride_u32  = static_cast<size_t>(n_tiles_p) * TILE_U32;
@@ -888,9 +901,47 @@ void exl3_multi_splitk_f32_lds_kernel(
             float rd0[HIP_M_CAP], rd2[HIP_M_CAP];
             #pragma unroll
             for (int r = 0; r < HIP_M_CAP; ++r) { rd0[r] = 0.0f; rd2[r] = 0.0f; }
-            Exl3HipLoops::exl3_hip_dot2_mcap_loop_pre<BITS, NT, true, HIP_M_CAP>(
-                tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
-                M, 0, n_kt_slice, lane_id, m5, m6, pre0, rd0, rd2);
+            if constexpr (PREROT_IN && BITS == 4 && HIP_M_CAP == 3) {
+                // W71-2B: 2-tile K4 ping-pong keeps PREROT_IN M=3 <= 96 VGPRs (8 CTAs/WGP, 0 spills)
+                // instead of hitting LLVM's 4-tile 102-VGPR cliff (6 CTAs/WGP).
+                if (n_kt_slice > 0) {
+                    const uint32_t* x_cur = x_base_u32;
+                    const uint32_t row_stride_u32 = static_cast<uint32_t>(slice_K >> 1);
+                    uint32_t row_off[3];
+                    #pragma unroll
+                    for (int r = 0; r < 3; ++r) {
+                        row_off[r] = (r < M) ? (static_cast<uint32_t>(r) * row_stride_u32) : 0u;
+                    }
+                    auto acc_tile = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+                        uint32_t b0[3], b1[3];
+                        #pragma unroll
+                        for (int r = 0; r < 3; ++r) {
+                            const uint32_t* xr = x_cur + row_off[r];
+                            b0[r] = xr[0];
+                            b1[r] = xr[4];
+                        }
+                        x_cur += 8;
+                        #pragma unroll
+                        for (int r = 0; r < 3; ++r) {
+                            rd0[r] = dot2_f16_acc(a0, b0[r], dot2_f16_acc(a2, b1[r], rd0[r]));
+                            rd2[r] = dot2_f16_acc(a1, b0[r], dot2_f16_acc(a3, b1[r], rd2[r]));
+                        }
+                    };
+                    Exl3HipLoops::exl3_hip_run_k4_pp<NT, 2>(
+                        tile_ptr, kt_stride_u32, 0, n_kt_slice, lane_id, pre0, acc_tile);
+                    #pragma unroll
+                    for (int r = 0; r < 3; ++r) {
+                        if (r < M) {
+                            rd0[r] += __shfl_xor(rd0[r], 1, 32); rd0[r] += __shfl_xor(rd0[r], 2, 32);
+                            rd2[r] += __shfl_xor(rd2[r], 1, 32); rd2[r] += __shfl_xor(rd2[r], 2, 32);
+                        }
+                    }
+                }
+            } else {
+                Exl3HipLoops::exl3_hip_dot2_mcap_loop_pre<BITS, NT, true, HIP_M_CAP>(
+                    tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
+                    M, 0, n_kt_slice, lane_id, m5, m6, pre0, rd0, rd2);
+            }
             if (tid_in_g == 0) {
                 float* dst_ks = partials + static_cast<size_t>(ks) * M * args.total_N + part_col_tile;
                 #pragma unroll
@@ -1019,8 +1070,10 @@ void wht128_in_multi_f32_shared_x_kernel(
     const float* __restrict__ x_f32,
     Exl3MultiKernelArgs args,
     half* __restrict__ x_rot_all,
-    int M
+    int M,
+    const int32_t* __restrict__ d_early_stop = nullptr
 ) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int k_blocks = args.K >> 7;
     const int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (warp_global >= M * k_blocks) return;
@@ -1654,14 +1707,71 @@ void launch_exl3_multi_linear_f32(
         const int slice_K       = (k_blocks / k_grid) << 7;
         const size_t smem_x     = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
         if (k_grid > 1 && smem_x <= smem_cap) {
+            // W71-2B (Astra #2B): Pre-rotate shared-x WHT-128 once across multi-output bundles
+            // (eliminates 36x redundant per-CTA WHT-128s on GDP 4-out: 13,824 -> 384 at M=4).
+            // NEFON_EXL3_GDP_PREROT: 0 = off (per-CTA WHT), 1 = default auto threshold, 2 = force ON.
+            static const int env_gdp_prerot = []() {
+                const char* s = hf::env::get("NEFON_EXL3_GDP_PREROT");
+                if (s && s[0] != '\0') return std::atoi(s);
+                return 0; // W71A silicon [M]: opt-in until graph barrier removal (Patch H)
+            }();
+            bool suh_aligned = true;
+            for (int i = 0; i < spec.count; ++i) {
+                if (!args.suh[i] || (reinterpret_cast<uintptr_t>(args.suh[i]) & 7u) != 0u) {
+                    suh_aligned = false;
+                    break;
+                }
+            }
+            const size_t x_rot_bytes_pre = align256(
+                static_cast<size_t>(spec.count) * static_cast<size_t>(M) * static_cast<size_t>(args.K) * sizeof(half));
+            const size_t part_bytes =
+                static_cast<size_t>(k_grid) * static_cast<size_t>(M) * static_cast<size_t>(args.total_N) * sizeof(float);
+            const bool launch_prerot =
+                fused_reduce &&
+                spec.count >= 2 &&
+                (args.K & 127) == 0 &&
+                (reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u &&
+                suh_aligned &&
+                scratch != nullptr &&
+                x_rot_bytes_pre <= (4ULL << 20) &&
+                (x_rot_bytes_pre + part_bytes <= (32ULL << 20)) &&
+                ((env_gdp_prerot >= 2) ||
+                 (env_gdp_prerot == 1 &&
+                  (cum_blk128 >= spec.count * 16 || (M >= 2 && cum_blk128 >= spec.count * 8))));
+
             ScratchBumpAllocator sb(scratch, 32ULL << 20);
+            half* x_rot_all = nullptr;
+            if (launch_prerot) {
+                x_rot_all = sb.alloc_typed<half>(
+                    static_cast<size_t>(spec.count) * static_cast<size_t>(M) * static_cast<size_t>(args.K));
+                const int in_warps = M * k_blocks;
+                if (in_warps <= 96) {
+                    wht128_in_multi_f32_shared_x_kernel<<<in_warps, 32, 0, stream>>>(
+                        x_f32, args, x_rot_all, M, d_early_stop);
+                } else {
+                    wht128_in_multi_f32_shared_x_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
+                        x_f32, args, x_rot_all, M, d_early_stop);
+                }
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+            }
             auto* partials = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * args.total_N);
             dim3 grid_m(base_ctas, k_grid);
             const int done_bank = exl3_splitk_bank_for_stream(stream);
             auto launch_m = [&]<bool NT>() {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
                     if (fused_reduce) {
-                        if (M == 1) {
+                        if (launch_prerot) {
+                            const float* x_rot_arg = reinterpret_cast<const float*>(x_rot_all);
+                            if (M == 1) {
+                                exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true, 0, true><<<grid_m, 256, smem_x, stream>>>(
+                                    x_rot_arg, args, partials, 1, k_grid, d_early_stop, done_bank);
+                            } else {
+                                exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                                    exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true><<<grid_m, 256, smem_x, stream>>>(
+                                        x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
+                                });
+                            }
+                        } else if (M == 1) {
                             exl3_multi_splitk_f32_lds_kernel<8, true, B, NT, true><<<grid_m, 256, smem_x, stream>>>(x_f32, args, partials, 1, k_grid, d_early_stop, done_bank);
                         } else {
                             exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {

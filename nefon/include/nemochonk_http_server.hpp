@@ -1,5 +1,6 @@
 #pragma once
 
+#include "overthink_penalty.hpp"
 #include "env_compat.hpp"
 #include "nemochonk_infgram_drafter.hpp"
 #ifndef NEFON_INFGRAM_ADAPTER_ONLY
@@ -1943,7 +1944,11 @@ inline const std::vector<std::string>& default_nowait_hesitation_strings() {
 inline std::vector<int32_t> resolve_nowait_token_ids(const TekkenTokenizer& tok) {
     std::vector<int32_t> ids;
     const int V = tok.vocab_size();
-    const auto& targets = default_nowait_hesitation_strings();
+    // Opus #21: four English hesitation words plus the DE/EN overthink markers (arXiv:2606.00206).
+    std::vector<std::string> targets = default_nowait_hesitation_strings();
+    for (std::string& w : overthink_markers_from_env(hf::env::get("NEFON_OVERTHINK_MARKERS"))) {
+        targets.push_back(std::move(w));
+    }
     for (const std::string& w : targets) {
         auto enc = tok.tokenize_segment(w, /*allow_special=*/false);
         if (enc.size() == 1 && enc[0] >= 0 && enc[0] < V && !tok.is_special_token(enc[0])) {

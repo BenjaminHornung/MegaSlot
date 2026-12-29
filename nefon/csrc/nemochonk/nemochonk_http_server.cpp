@@ -7,6 +7,7 @@
 #include "nemochonk_adaptive_mtp_k.hpp"
 #include "nemochonk_agspec_sam.hpp"
 #include "nemochonk_ch_dsg_sam.hpp"
+#include "nemochonk_schnellspur.hpp"
 #include "nemochonk_1m_safety.hpp"
 #include "server_helpers.hpp"
 #include "nemochonk_omni_shm.hpp"   // Wave-56 Phase-A: typed media parts, media policy, media identity
@@ -736,6 +737,37 @@ const TopKLogprobRowOut* engine_verify_topk_logprob_row(const Eng& eng, int row)
 }
 
 template <typename Eng>
+constexpr bool engine_has_schnellspur_burst() noexcept {
+    return requires(Eng& e, int64_t pending_tok, const int64_t* draft_ids, int draft_k,
+                    schnellspur::EngineBurstOut& out) {
+        { e.verify_schnellspur_burst(pending_tok, draft_ids, draft_k, out) } -> std::convertible_to<bool>;
+    };
+}
+
+template <typename Eng>
+bool engine_schnellspur_can_verify(const Eng& eng) noexcept {
+    if constexpr (requires(const Eng& ce) { { ce.can_verify_schnellspur() } -> std::convertible_to<bool>; }) {
+        return eng.can_verify_schnellspur();
+    } else {
+        (void)eng;
+        return true;
+    }
+}
+
+template <typename Eng>
+bool engine_schnellspur_v4_enabled(const Eng& eng) noexcept {
+    if constexpr (requires(const Eng& ce) { { ce.v4_loop_enabled() } -> std::convertible_to<bool>; }) {
+        return eng.v4_loop_enabled();
+    } else if constexpr (requires(const Eng& ce) { ce.active_v4_effort_policy(); }) {
+        const auto& pol = eng.active_v4_effort_policy();
+        return pol.k_micro > 1 || pol.k_macro > 1;
+    } else {
+        (void)eng;
+        return false;
+    }
+}
+
+template <typename Eng>
 constexpr bool engine_verify_draft_sampled_supports_logits() noexcept {
     return requires(Eng& e,
                     int64_t pending,
@@ -1414,6 +1446,7 @@ public:
     static constexpr uint32_t kBuckets = 1u << 20; // 2 x 8 MiB host RAM; 32,768 buckets forgot most 4-grams after ~64K tokens
     static constexpr uint32_t kMask = kBuckets - 1u;
     static constexpr int32_t kEmpty = -1;
+    static constexpr int kMaxMatchLen = 32; // Opus #20: matched_len >= 32 hits 8 more tokens at 81% vs 16% at 6-7
 
     struct Slot2 {
         int32_t p0 = kEmpty; // most recent end index
@@ -1460,7 +1493,8 @@ public:
     }
 
     // Lookup suffix tail[0..tail_len-1] in `history` (positions < max_end_pos).
-    // Prefers longest exact match (up to 6-gram -> min_ng) and most recent occurrence.
+    // Prefers longest exact match (up to kMaxMatchLen=32 -> min_ng) and most recent occurrence.
+    // Callers feeding EVICT must clamp via suffix_source_for_match_len(), which buckets >= 6 into Suffix6.
     int query_tail(const std::vector<int64_t>& history,
                    const int64_t* tail, int tail_len,
                    int max_end_pos, int max_draft,
@@ -1476,8 +1510,8 @@ public:
 
         auto eval_cand = [&](int32_t p, int req_ng) {
             if (p < req_ng - 1 || p >= limit) return;
-            // Verify exact match backwards up to min(6, tail_len)
-            const int max_chk = std::min({6, tail_len, p + 1});
+            // Verify exact match backwards up to min(kMaxMatchLen, tail_len, p + 1)
+            const int max_chk = std::min({kMaxMatchLen, tail_len, p + 1});
             int matched = 0;
             while (matched < max_chk &&
                    history[static_cast<size_t>(p - matched)] == tail[tail_len - 1 - matched]) {
@@ -1518,15 +1552,25 @@ public:
     static constexpr int kStickyCheck = 8;
     int query_source(const std::vector<int64_t>& history, int max_draft, int32_t* out_draft,
                      int* out_matched_len = nullptr) {
+        if (out_matched_len) *out_matched_len = 0;
         const int n = static_cast<int>(history.size());
-        if (max_draft <= 0 || src_ < kStickyCheck || src_ >= n - 1 ||
+        if (max_draft <= 0 || n < kStickyCheck || src_ < kStickyCheck || src_ >= n - 1 ||
             !std::equal(history.end() - kStickyCheck, history.end(), history.begin() + (src_ - kStickyCheck))) {
             src_ = -1;
             return 0;
         }
         const int avail = std::min(max_draft, n - src_);
         for (int k = 0; k < avail; ++k) out_draft[k] = static_cast<int32_t>(history[static_cast<size_t>(src_ + k)]);
-        if (out_matched_len) *out_matched_len = 6; // EVICT's best suffix bucket
+        if (out_matched_len) {
+            const int max_chk = std::min({kMaxMatchLen, src_, n});
+            int matched = kStickyCheck;
+            while (matched < max_chk &&
+                   history[static_cast<size_t>(src_ - 1 - matched)] ==
+                       history[static_cast<size_t>(n - 1 - matched)]) {
+                ++matched;
+            }
+            *out_matched_len = matched;
+        }
         last_start_ = src_;
         return avail;
     }
@@ -4912,6 +4956,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     if (can_ngram) {
         suffix_idx.build(history);
     }
+    schnellspur::SchnellspurController schnellspur_ctrl;
     const bool sam_branch_enabled = can_ngram && hf::nemochonk::ch_dsg::sam_branch_spec_env_enabled();
     hf::nemochonk::ch_dsg::LiveTokenSAM token_sam;
     if (sam_branch_enabled) {
@@ -5168,7 +5213,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (sam_branch_enabled) token_sam.sync(history);
             }
             const int n_hist = static_cast<int>(history.size());
-            const int tail_n = std::min(6, n_hist);
+            const int tail_n = std::min(PromptSuffixIndex::kMaxMatchLen, n_hist);
             const int64_t* tail_ptr = (tail_n > 0) ? (history.data() + (n_hist - tail_n)) : nullptr;
 
             if (use_evict_planner) {
@@ -5177,12 +5222,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 int32_t suf_buf[kMaxSpecDraft] = {};
                 int suf_dk = 0;
                 int suf_matched_len = 0;
+                bool suf_from_sticky = false;
+                bool suf_from_sam = false;
                 DraftSource suf_src = DraftSource::None;
                 if (can_ngram && max_dk >= 2 && tail_n >= 3) {
                     const int min_ng = (tail_n >= 4) ? 3 : 3;
                     suf_dk = suffix_idx.query_source(
                         history, std::min(max_dk, eff_verify_k), suf_buf, &suf_matched_len);
-                    if (suf_dk == 0) {
+                    if (suf_dk > 0) {
+                        suf_from_sticky = true;
+                    } else {
                         suf_dk = suffix_idx.query_tail(
                             history, tail_ptr, tail_n, n_hist - 1, std::min(max_dk, eff_verify_k),
                             suf_buf, min_ng, &suf_matched_len);
@@ -5197,11 +5246,167 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             std::memcpy(suf_buf, sam_buf, static_cast<size_t>(sam_dk) * sizeof(int32_t));
                             suf_dk = sam_dk;
                             suf_matched_len = sam_ml;
+                            suf_from_sam = true;
                         }
                     }
                     suf_dk = trim_draft_barrier(suf_buf, suf_dk);
                     suf_src = suffix_source_for_match_len(suf_matched_len);
                 }
+
+                // Wave-70 Track A: Opus #20 Schnellspur long-copy burst hook (K in {16, 32, 64}).
+                // Opt-in via NEFON_SCHNELLSPUR=1 (default 0) and active only when the engine exposes
+                // verify_schnellspur_burst(). Falls through seamlessly to EVICT if gated or aborted.
+                if constexpr (engine_has_schnellspur_burst<EngT>()) {
+                    if (schnellspur_ctrl.enabled() && suf_dk > 0 &&
+                        suf_matched_len >= schnellspur_ctrl.config().min_match_len &&
+                        step_greedy_fast && !step_grammar && !step_nowait && !deepconf_rows_wanted &&
+                        !has_penalties && params.logit_bias.empty() && params.temperature == 0.0f &&
+                        engine_schnellspur_can_verify(engine_)) {
+                        const int ss_headroom = std::min({
+                            schnellspur::kMaxBurstK,
+                            ctx_cap - pos - 1,
+                            rem_toks - 1,
+                            think_headroom - 1});
+                        if (ss_headroom >= schnellspur_ctrl.config().min_burst_k) {
+                            int32_t ss_buf[schnellspur::kMaxBurstK] = {};
+                            int ss_ml = 0;
+                            int ss_avail = suf_from_sam
+                                ? token_sam.query_continuation_i64(
+                                      history.data(), history.size(), /*min_match_len=*/4,
+                                      ss_headroom, ss_buf, &ss_ml)
+                                : (suf_from_sticky
+                                    ? suffix_idx.query_source(history, ss_headroom, ss_buf, &ss_ml)
+                                    : suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1,
+                                                            ss_headroom, ss_buf, /*min_ng=*/4, &ss_ml));
+                            ss_avail = trim_draft_barrier(ss_buf, ss_avail);
+                            const bool ss_v4_on = engine_schnellspur_v4_enabled(engine_);
+                            const int ss_v4_rows = (ss_v4_on && params.reasoning_effort != "none") ? 1 : 0;
+                            schnellspur::GateInput ss_in{};
+                            ss_in.matched_len = std::max(suf_matched_len, ss_ml);
+                            ss_in.available_draft_len = ss_avail;
+                            ss_in.headroom = ss_headroom;
+                            ss_in.is_sticky_source = suf_from_sticky;
+                            ss_in.temperature = params.temperature;
+                            ss_in.has_grammar = step_grammar;
+                            ss_in.has_penalties = has_penalties;
+                            ss_in.has_logit_bias = !params.logit_bias.empty();
+                            ss_in.force_tool_active = force_tool.active();
+                            ss_in.v4_enabled = ss_v4_on;
+                            ss_in.effort = params.reasoning_effort;
+                            ss_in.active_v4_rows = ss_v4_rows;
+                            if (evict_planner.t_m1_ms > 0.0f && std::isfinite(evict_planner.t_m1_ms)) {
+                                // Leave default baseline unless caller supplies a verified K<=6 baseline.
+                                ss_in.baseline_tok_per_ms = 0.0;
+                            }
+                            const auto ss_dec = schnellspur_ctrl.evaluate(ss_in);
+                            if (ss_dec.trigger && ss_dec.burst_k >= schnellspur::kMinBurstK &&
+                                ss_dec.burst_k <= ss_avail) {
+                                int64_t ss_draft64[schnellspur::kMaxBurstK] = {};
+                                for (int i = 0; i < ss_dec.burst_k; ++i) {
+                                    ss_draft64[i] = static_cast<int64_t>(ss_buf[i]);
+                                }
+                                schnellspur::EngineBurstOut ss_out{};
+                                if (engine_.verify_schnellspur_burst(
+                                        next_tok, ss_draft64, ss_dec.burst_k, ss_out)) {
+                                    const int ss_acc = std::clamp(ss_out.accepted_len, 0, ss_dec.burst_k);
+                                    suffix_idx.note_accepted(ss_acc);
+                                    bool ss_done = false;
+                                    bool ss_mid_stop = false;
+                                    int ss_consumed = 0;
+                                    int64_t ss_stop_tok = -1;
+                                    for (int i = 0; i < ss_acc; ++i) {
+                                        const int64_t acc_tok = ss_draft64[i];
+                                        const bool was_grammar_off = !rag.should_mask();
+                                        if (!emit_one(acc_tok)) {
+                                            ss_done = true;
+                                            break;
+                                        }
+                                        ++ss_consumed;
+                                        if (think_budget.due() || force_tool.due() ||
+                                            (was_grammar_off && rag.should_mask())) {
+                                            ss_stop_tok = acc_tok;
+                                            ss_mid_stop = true;
+                                            break;
+                                        }
+                                    }
+                                    schnellspur_ctrl.record_outcome(
+                                        ss_dec.burst_k, ss_acc, ss_out.burst_ms, ss_out.replay_ms,
+                                        ss_done || ss_mid_stop);
+                                    ++req_spec_steps;
+                                    req_spec_verified += static_cast<uint64_t>(ss_dec.burst_k);
+                                    req_spec_accepted += static_cast<uint64_t>(ss_acc);
+                                    req_spec_consumed += static_cast<uint64_t>(ss_consumed);
+                                    total_spec_steps_.fetch_add(1, std::memory_order_relaxed);
+                                    total_spec_verified_.fetch_add(
+                                        static_cast<uint64_t>(ss_dec.burst_k), std::memory_order_relaxed);
+                                    total_spec_accepted_.fetch_add(
+                                        static_cast<uint64_t>(ss_consumed), std::memory_order_relaxed);
+                                    if (live_turn_seq > 0) {
+                                        live_batch.push_spec(
+                                            static_cast<size_t>(ss_dec.burst_k),
+                                            static_cast<size_t>(ss_consumed));
+                                    }
+                                    if (agspec_live && ss_consumed > 0) {
+                                        engine_.agspec_ingest_tokens(ss_draft64, ss_consumed);
+                                    }
+                                    if (ss_done) {
+                                        suffix_idx.forget_source();
+                                        const int target_len = pos + 1 + ss_consumed;
+                                        if (engine_.current_seq_len() > target_len) {
+                                            engine_.truncate_to(target_len);
+                                        }
+                                        break;
+                                    }
+                                    if (ss_mid_stop) {
+                                        suffix_idx.forget_source();
+                                        const int target_len = pos + ss_consumed;
+                                        if (engine_.current_seq_len() > target_len) {
+                                            engine_.truncate_to(target_len);
+                                        }
+                                        next_tok = ss_stop_tok;
+                                        if (think_budget.due()) {
+                                            const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                                            const size_t gen_before = res.gen_ids.size();
+                                            if (!think_budget.force_close(
+                                                    engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra)) {
+                                                req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                                                break;
+                                            }
+                                            req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                                        } else if (force_tool.due()) {
+                                            const size_t gen_before = res.gen_ids.size();
+                                            if (!force_tool.inject(
+                                                    engine_, next_tok, ctx_cap, eval_next_fn, emit_one)) {
+                                                req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                                                break;
+                                            }
+                                            req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                                        } else {
+                                            const int bpos = engine_.current_seq_len();
+                                            ++req_m1_steps;
+                                            if (rag.should_mask()) {
+                                                (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, true);
+                                                next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
+                                            } else {
+                                                next_tok = static_cast<int64_t>(
+                                                    engine_.eval_step(static_cast<int32_t>(next_tok), bpos, false));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    next_tok = static_cast<int64_t>(ss_out.bonus_token);
+                                    continue;
+                                }
+                                schnellspur_ctrl.record_abort();
+                                suffix_idx.forget_source();
+                            }
+                        }
+                    }
+                } else {
+                    (void)suf_from_sam;
+                    (void)suf_from_sticky;
+                }
+                schnellspur_ctrl.tick_non_burst_step();
 
                 int32_t clm_buf[kMaxSpecDraft] = {};
                 int clm_dk = 0;
@@ -6158,6 +6363,22 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         res.persistent_budget_notice = persistent_ctrl.tools_budget_notice;
     }
     res.think_forced = think_budget.fired;
+    if (schnellspur_ctrl.stats().bursts_attempted > 0 || schnellspur_ctrl.stats().bursts_aborted > 0) {
+        const auto& ss = schnellspur_ctrl.stats();
+        std::fprintf(stderr,
+            "[schnellspur] req=%llu bursts=%llu acc_tok=%llu avg_acc=%.2f full=%llu partial=%llu zero=%llu replayed=%llu aborted=%llu eff_tps=%.1f\n",
+            static_cast<unsigned long long>(rid),
+            static_cast<unsigned long long>(ss.bursts_attempted),
+            static_cast<unsigned long long>(ss.bursts_accepted_tokens),
+            ss.avg_burst_accept_len(),
+            static_cast<unsigned long long>(ss.bursts_full_match),
+            static_cast<unsigned long long>(ss.bursts_partial_match),
+            static_cast<unsigned long long>(ss.bursts_zero_match),
+            static_cast<unsigned long long>(ss.bursts_replayed),
+            static_cast<unsigned long long>(ss.bursts_aborted),
+            ss.effective_tok_per_ms() * 1000.0);
+        std::fflush(stderr);
+    }
     res.mtp_accepted_tokens = static_cast<size_t>(req_mtp_accepted_toks);
     res.clm_accepted_tokens = static_cast<size_t>(req_clm_accepted_toks);
     if (infgram_drafter_enabled_) {
@@ -10067,6 +10288,11 @@ void NemoChonkHttpServer::run() {
         params.start_in_think = (eff_res.effective_effort != "none");
         params.think_budget = (req_rc->think_budget > 0) ? req_rc->think_budget : -1;
         params.client_think_budget = resolve_anthropic_think_budget(body, 0);
+        if (!anth_persistent && params.client_think_budget <= 0 && cfg_.think_budget_from_effort) {
+            const std::string effort_key = copts.reasoning_effort.empty() ? eff_norm : copts.reasoning_effort;
+            const int eb = effort_think_budget(effort_key, params.max_tokens);
+            if (eb > 0) params.client_think_budget = eb;
+        }
         if (eff_res.cap_think_budget > 0) {
             params.client_think_budget = (params.client_think_budget > 0)
                 ? std::min(params.client_think_budget, eff_res.cap_think_budget)

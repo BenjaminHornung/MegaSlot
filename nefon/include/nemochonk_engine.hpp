@@ -28,6 +28,7 @@
 #include "nemochonk_v4_nested_adapter.cuh"
 #include "nemochonk_v4_speed_bridges.cuh"
 #include "nemochonk_v4_prefix_cache.hpp"
+#include "nemochonk_schnellspur.hpp"
 #include "nemochonk_dh16_token_recycling.hpp"
 #include "nemochonk_online_draft_ttt.hpp"
 #include "safetensors_loader.hpp"
@@ -443,6 +444,17 @@ public:
     // Second, independent greedy ban ([THINK] at reasoning_effort=none); -1 = off.
     void set_greedy_banned_token2(int32_t tok) noexcept { greedy_banned_tok2_ = tok; }
     void set_v4_skip_request(bool skip) noexcept { v4_skip_request_ = skip; }
+    bool v4_loop_enabled() const noexcept { return v4_loop_enabled_; }
+    bool can_verify_schnellspur() const noexcept {
+        return initialized_ && !in_guest_mode_ && !batch_slab_mode_ &&
+               !has_any_runtime_lora() && !dola_active_ &&
+               (!v4_loop_enabled_ || (v4_skip_on_effort_none_ && v4_skip_request_));
+    }
+    bool verify_schnellspur_burst(
+        int64_t pending_token,
+        const int64_t* draft_ids,
+        int draft_k,
+        hf::nemochonk::schnellspur::EngineBurstOut& out);
     // Wave-64 P0 #2: pass request reasoning_effort scalar [0..1] and calibrated auto tau
     // (honored whenever NEFON_V4_PRE_BLOCK2_TAU is unset/auto).
     void set_v4_request_effort(float effort_scalar, float auto_tau) noexcept {
@@ -1876,6 +1888,10 @@ private:
     cudaStream_t shexp_stream_ = nullptr;
     std::vector<cudaEvent_t> ev_shexp_fork_;
     std::vector<cudaEvent_t> ev_shexp_join_;
+    bool moe_verify_overlap_ = false;
+    cudaStream_t moe_verify_stream_ = nullptr;
+    std::vector<cudaEvent_t> ev_moe_router_done_;
+    std::vector<cudaEvent_t> ev_moe_done_;
     __nv_bfloat16* d_shexp_scratch_bf16_ = nullptr;
     size_t shexp_scratch_bf16_elems_ = 0;
     float* d_shexp_lora_tmp_ = nullptr;
@@ -2855,6 +2871,25 @@ private:
     bool v4_m2_reuse_m1_topk_ = false;
     bool v4_adapter_fuse_ = true;
     bool v4_readonly_ghost_ = false;
+    bool v4_dsa_ro_skip_kv_ = true;
+    struct SchnellspurBuffers {
+        float*   d_pre_gdp       = nullptr;
+        float*   d_pre_conv      = nullptr;
+        float*   d_pre_trunk_hid = nullptr;
+        float*   d_pre_v4_gdp    = nullptr;
+        float*   d_pre_v4_conv   = nullptr;
+        int32_t* d_argmax        = nullptr;
+        size_t   pre_gdp_elems       = 0;
+        size_t   pre_conv_elems      = 0;
+        size_t   pre_trunk_hid_elems = 0;
+        size_t   pre_v4_gdp_elems    = 0;
+        size_t   pre_v4_conv_elems   = 0;
+        bool     allocated           = false;
+    };
+    SchnellspurBuffers ss_{};
+    bool ensure_schnellspur_buffers() noexcept;
+    void release_schnellspur_buffers() noexcept;
+    void compute_schnellspur_argmax(int M, int32_t* h_argmax_out);
     double vram_tail_gbps_ = 0.0;
     bool wddm_eviction_detected_ = false;
     std::atomic<int> prefill_done_toks_{0};

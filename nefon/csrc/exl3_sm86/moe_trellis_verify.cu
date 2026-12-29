@@ -1261,6 +1261,83 @@ void exl3_rmsnorm_splitk_f32_lds_kernel(
     }
 }
 
+// W71-2C (Astra #2C): Pre-compute RMSNorm + suh + WHT-128 once per token row (1 CTA/row)
+// matching exl3_rmsnorm_splitk_f32_lds_kernel (NW_CTA=8) bit-for-bit, so split-K CTAs reuse
+// submit_exl3_ffn_w2 (PREROT_IN=true, dot2 HIP_M_CAP, 0 s_w LDS, 0 redundant RMSNorm/WHT).
+// Does NOT mutate x_in_f32.
+static inline bool exl3_routed_up_prenorm_enabled() {
+    static const bool enabled = []() {
+        const char* s = hf::env::get("NEFON_EXL3_ROUTED_UP_PRENORM");
+        if (s && s[0] != '\0') return std::atoi(s) != 0;
+        return false; // W71A silicon [M]: opt-in until graph barrier removal (Patch H)
+    }();
+    return enabled;
+}
+
+__global__ __launch_bounds__(256)
+void exl3_rmsnorm_prerot_f32_kernel(
+    const float* __restrict__ x_in_f32,   // [M, K] unnormalized input (never mutated)
+    const float* __restrict__ norm_w_f32, // [K] RMSNorm gamma
+    float eps,
+    const half* __restrict__ suh,         // [K] fp16
+    half* __restrict__ x_norm_rot,        // [M, K] fp16 rotated output
+    int M, int K,
+    const int32_t* __restrict__ d_early_stop = nullptr
+) {
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const float* src  = x_in_f32 + static_cast<size_t>(m) * K;
+
+    __shared__ float s_red[8];
+    __shared__ float s_inv_rms;
+
+    float sq = 0.0f;
+    for (int d = tid; d < K; d += 256) {
+        const float v = src[d];
+        sq = fmaf(v, v, sq);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    }
+    if (lane_id == 0) s_red[warp_id] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += s_red[i];
+        s_inv_rms = rsqrtf(tot / static_cast<float>(K) + eps);
+    }
+    __syncthreads();
+
+    const float inv = s_inv_rms;
+    const int k_blocks = K >> 7;
+    half* dst = x_norm_rot + static_cast<size_t>(m) * K;
+    for (int kb = warp_id; kb < k_blocks; kb += 8) {
+        const int col = (kb << 7) + (lane_id << 2);
+        const float4 xf = *reinterpret_cast<const float4*>(src + col);
+        const float4 nw = __ldg(reinterpret_cast<const float4*>(norm_w_f32 + col));
+        const uint2  sv = __ldg(reinterpret_cast<const uint2*>(suh + col));
+        const half2  s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2  s1 = *reinterpret_cast<const half2*>(&sv.y);
+        float v0 = (xf.x * inv * nw.x) * __low2float(s0);
+        float v1 = (xf.y * inv * nw.y) * __high2float(s0);
+        float v2 = (xf.z * inv * nw.z) * __low2float(s1);
+        float v3 = (xf.w * inv * nw.w) * __high2float(s1);
+        wht128_warp_f32(v0, v1, v2, v3, lane_id);
+        uint2 ov;
+        const half2 o0 = __floats2half2_rn(v0, v1);
+        const half2 o1 = __floats2half2_rn(v2, v3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(dst + col) = ov;
+    }
+}
+
 bool launch_exl3_rmsnorm_linear_f32_ex(
     const float* x_in_f32,
     const float* norm_w_f32,
@@ -1283,11 +1360,12 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
         (reinterpret_cast<uintptr_t>(norm_w_f32) & 15u) != 0u) return false;
     if (w.bits != 4 && w.bits != 5 && w.bits != 6 && w.bits != 8) return false;
 
-    const int n_blocks128 = N >> 7;
-    const int k_blocks    = K >> 7;
-    const bool nt         = nefon_nontemporal_weight_loads(M, nt_override);
-    const size_t smem_cap = exl3_splitk_lds_smem_cap(M, true);
-    const int done_bank   = exl3_splitk_bank_for_stream(stream);
+    const int n_blocks128   = N >> 7;
+    const int k_blocks      = K >> 7;
+    const bool nt           = nefon_nontemporal_weight_loads(M, nt_override);
+    const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+    const size_t smem_cap   = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
+    const int done_bank     = exl3_splitk_bank_for_stream(stream);
 
     auto dispatch_bits4568 = [&]<bool NT, bool USE_SK>(dim3 grid, size_t smem, float* partials, int k_grid) {
         auto go = [&]<int B>() {
@@ -1315,8 +1393,11 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
             if (const char* s = hf::env::get("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
             return 0;
         }();
+        const size_t sb_cap = std::min<size_t>(
+            16ULL << 20,
+            static_cast<size_t>(32) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float));
         const int max_kg_mem = std::max(1, static_cast<int>(
-            (16ULL << 20) / (static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float))));
+            sb_cap / (static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float))));
         static const int env_routed_up_kg = []() {
             if (const char* s = hf::env::get("NEFON_ROUTED_UP_KG"); s && s[0] != '\0') return std::atoi(s);
             return 0;
@@ -1330,9 +1411,34 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
         const int slice_K = (k_blocks / k_grid) << 7;
         const size_t smem_x = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
         if (k_grid > 1 && smem_x <= smem_cap) {
-            ScratchBumpAllocator sb(scratch, 32ULL << 20);
-            auto* partials = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * N);
+            const bool suh_aligned = ((reinterpret_cast<uintptr_t>(w.suh) & 7u) == 0u);
+            const size_t x_rot_bytes =
+                (static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(half) + 255ULL) & ~255ULL;
+            const size_t part_bytes =
+                static_cast<size_t>(k_grid) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
             dim3 grid(n_blocks128, k_grid);
+            if (exl3_routed_up_prenorm_enabled() && suh_aligned && (x_rot_bytes + part_bytes <= sb_cap)) {
+                ScratchBumpAllocator sb(scratch, sb_cap);
+                auto* x_norm_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * static_cast<size_t>(K));
+                auto* partials   = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * static_cast<size_t>(M) * static_cast<size_t>(N));
+                exl3_rmsnorm_prerot_f32_kernel<<<M, 256, 0, stream>>>(
+                    x_in_f32, norm_w_f32, eps, w.suh, x_norm_rot, M, K, d_early_stop);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                const Exl3VerifyFfnW2Args args_w2{
+                    w, x_norm_rot, partials, y_f32, K, N, grid, smem_x, k_grid, /*nw2=*/8,
+                    M, nt, /*fused_reduce=*/true, use_hip_dot2, d_early_stop, done_bank, stream};
+                switch (w.bits) {
+                    case 4: submit_exl3_ffn_w2<4>(args_w2); break;
+                    case 5: submit_exl3_ffn_w2<5>(args_w2); break;
+                    case 6: submit_exl3_ffn_w2<6>(args_w2); break;
+                    case 8: submit_exl3_ffn_w2<8>(args_w2); break;
+                    default: break;
+                }
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                return true;
+            }
+            ScratchBumpAllocator sb(scratch, sb_cap);
+            auto* partials = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * N);
             if (nt) dispatch_bits4568.template operator()<true, true>(grid, smem_x, partials, k_grid);
             else    dispatch_bits4568.template operator()<false, true>(grid, smem_x, partials, k_grid);
             HF_CUDA_CHECK(cudaPeekAtLastError());
