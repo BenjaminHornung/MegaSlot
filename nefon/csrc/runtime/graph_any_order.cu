@@ -24,8 +24,12 @@
 #include <unordered_map>
 
 #include "env_compat.hpp"
+#include "graph_tail_fusion.hpp"
 
 __global__ void nefon_any_order_fence_kernel() {}
+// Native-Linux pack / J: one counter per fused residual update, zero between uses. Two updates never overlap, both write the
+// streams, so 64 are plenty.
+__device__ uint32_t g_tail_arrivals[64] = {};
 
 extern "C" {
 hipError_t __real_hipLaunchKernel(const void*, dim3, dim3, void**, size_t, hipStream_t);
@@ -49,16 +53,18 @@ struct Recorded {
     void* dst = nullptr;            // copy, memset
     const void* src = nullptr;
     int arg = 0;                    // copy kind or memset value, or the counter bank the engine chose for a kernel
+    TailRole role = TailRole::None; // kernel
 };
 // Argument list with another counter bank. Points into `args`, so use it before those go away.
 struct BankArgs {
     std::vector<void*> v;
     int bank = 0;
-    void** with(const Signature& s, void** args, int b) {
+    void** with(const Signature& s, void** args, int b, WideResTail* tail = nullptr) {
         if (s.bank_arg < 0) return args;
         v.assign(args, args + s.args.size());
         bank = b;
         v[static_cast<size_t>(s.bank_arg)] = &bank;
+        if (tail) v[ProducerArgs::tail] = tail;
         return v.data();
     }
 };
@@ -75,7 +81,8 @@ struct Capture {
 std::atomic<int> g_active{0};
 std::mutex g_mu;
 std::unordered_map<hipStream_t, std::unique_ptr<Capture>> g_caps;
-std::unordered_map<const void*, Signature> g_sigs;
+struct Known { Signature sig; TailRole role = TailRole::None; };
+std::unordered_map<const void*, Known> g_sigs;
 Stats g_stats;
 thread_local bool t_bypass = false;
 
@@ -85,6 +92,10 @@ bool env_on(const char* name) {
 }
 bool level_order() {
     static const bool on = env_on("NEFON_GRAPH_LEVEL_ORDER");
+    return on;
+}
+bool tail_fusion() {
+    static const bool on = level_order() && env_on("NEFON_GRAPH_TAIL_FUSION");
     return on;
 }
 int max_group() {
@@ -99,19 +110,23 @@ bool enabled() {
     return on;
 }
 
-const Signature& signature_of(const void* fn, hipStream_t s) {
+const Known& known_kernel(const void* fn, hipStream_t s) {
     auto it = g_sigs.find(fn);
     if (it != g_sigs.end()) return it->second;
-    Signature sig;
-    sig.opaque = true;
+    Known k;
+    k.sig.opaque = true;
     if (const char* name = hipKernelNameRefByPtr(fn, s); name && name[0]) {
         int st = 0;
         char* dem = abi::__cxa_demangle(name, nullptr, nullptr, &st);
-        if (st == 0 && dem) sig = parse_signature(dem);
+        if (st == 0 && dem) {
+            k.sig = parse_signature(dem);
+            k.role = tail_role(dem, k.sig);
+        }
         std::free(dem);
     }
-    return g_sigs.emplace(fn, std::move(sig)).first->second;
+    return g_sigs.emplace(fn, std::move(k)).first->second;
 }
+const Signature& signature_of(const void* fn, hipStream_t s) { return known_kernel(fn, s).sig; }
 
 bool resolve(const void* p, Region& out) {
     if (RegionTable::arena().find(p, out)) return true;
@@ -153,7 +168,7 @@ void before_other_command(hipStream_t s, const Recorded* what = nullptr) {
 }
 
 // Captures the kernels of `g` again in level order. Returns nullptr if anything does not fit: the caller keeps `g`.
-hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& plan) {
+hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& plan, size_t& fused) {
     size_t n = 0;
     if (c.items.size() < 4 || hipGraphGetNodes(g, nullptr, &n) != hipSuccess || n != c.rec.size()) return nullptr;
     std::vector<hipGraphNode_t> nodes(n);
@@ -180,7 +195,29 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
         list.push_back(it);
     }
     if (list.size() != c.items.size()) return nullptr;
-    plan = plan_levels(c.items, width);
+    // Residual updates that become the tail of the projection in front of them.
+    std::vector<int> origin;
+    std::vector<WideResTail> tails;                   // reserved below, kernels point into it while they are captured
+    std::vector<WideResTail*> tail_of(list.size(), nullptr);
+    uint32_t* counters = nullptr;
+    fused = 0;
+    if (tail_fusion() && hipGetSymbolAddress(reinterpret_cast<void**>(&counters), HIP_SYMBOL(g_tail_arrivals)) == hipSuccess && counters) {
+        std::vector<TailInfo> info(list.size());
+        for (size_t i = 0; i < list.size(); ++i)
+            if (list[i].r->role != TailRole::None) info[i] = tail_info(list[i].r->role, list[i].p.kernelParams);
+        const std::vector<Fusion> fusions = find_tails(c.items, info);
+        tails.reserve(fusions.size());
+        for (const Fusion& f : fusions) {
+            tails.push_back(make_tail(list[static_cast<size_t>(f.update)].p.kernelParams, counters + tails.size() % 64, f.total));
+            tail_of[static_cast<size_t>(f.last)] = &tails.back();
+            if (f.first >= 0) tail_of[static_cast<size_t>(f.first)] = &tails.back();
+        }
+        fused = fusions.size();
+        plan = plan_levels(apply_tails(c.items, info, fusions, origin), width);
+        for (int& i : plan.order) i = origin[static_cast<size_t>(i)];
+    } else {
+        plan = plan_levels(c.items, width);
+    }
     if (hipStreamBeginCapture(c.stream, hipStreamCaptureModeRelaxed) != hipSuccess) { (void)hipGetLastError(); return nullptr; }
     bool ok = true, open = false; // open: the last kernel had no barrier
     int pos = 0;                  // position inside the level
@@ -199,7 +236,8 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
         if (r.kind == Recorded::Kernel) {
             open = plan.barrier[k] == 0;
             pos = open ? pos + 1 : 0;
-            void** args = ba.with(signature_of(r.fn, c.stream), it.p.kernelParams, open ? bank_for(pos) : r.arg);
+            void** args = ba.with(signature_of(r.fn, c.stream), it.p.kernelParams, open ? bank_for(pos) : r.arg,
+                                  tail_of[static_cast<size_t>(plan.order[k])]);
             ok = (open ? hipExtLaunchKernel(r.fn, r.grid, r.block, args, r.bytes, c.stream, nullptr, nullptr, hipExtAnyOrderLaunch)
                        : __real_hipLaunchKernel(r.fn, r.grid, r.block, args, r.bytes, c.stream)) == hipSuccess;
         } else {
@@ -261,7 +299,8 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
         auto it = g_caps.find(s);
         if (it != g_caps.end()) {
             Capture& c = *it->second;
-            const Signature& sig = signature_of(fn, s);
+            const Known& kernel = known_kernel(fn, s);
+            const Signature& sig = kernel.sig;
             const bool known = collect_accesses(sig, args, resolve, c.acc);
             const int own_bank = sig.bank_arg >= 0 ? *static_cast<const int*>(args[sig.bank_arg]) : 0;
             elide = c.group.admit(c.acc, known);
@@ -271,7 +310,7 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             g_stats.elided += elide ? 1 : 0;
             g_stats.unknown += known ? 0 : 1;
             if (c.sortable) {
-                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank});
+                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank, kernel.role});
                 c.items.push_back(PlanItem{known ? c.acc : std::vector<Access>{}, known,
                                            uint64_t(grid.x) * grid.y * grid.z * block.x * block.y * block.z});
             }
@@ -311,15 +350,17 @@ hipError_t __wrap_hipStreamEndCapture(hipStream_t s, hipGraph_t* g) {
     if (e != hipSuccess || it == g_caps.end() || !level_order()) return e;
     Capture& c = *it->second;
     LevelPlan plan;
-    hipGraph_t sorted = c.sortable ? sorted_copy(c, *g, max_group(), plan) : nullptr;
+    size_t fused = 0;
+    hipGraph_t sorted = c.sortable ? sorted_copy(c, *g, max_group(), plan, fused) : nullptr;
     if (sorted) {
         (void)hipGraphDestroy(*g);
         *g = sorted;
         ++g_stats.reordered_graphs;
+        g_stats.fused_tails += fused;
     } else ++g_stats.kept_graphs;
     if (g_stats.reordered_graphs + g_stats.kept_graphs <= 24)
-        std::fprintf(stderr, "[nemochonk] NEFON_GRAPH_LEVEL_ORDER: %zu commands, %s, %d barriers\n", c.items.size(),
-                     sorted ? "sorted into levels" : "launch order kept", sorted ? plan.levels : -1);
+        std::fprintf(stderr, "[nemochonk] NEFON_GRAPH_LEVEL_ORDER: %zu commands, %s, %d barriers, %zu residual updates fused\n", c.items.size(),
+                     sorted ? "sorted into levels" : "launch order kept", sorted ? plan.levels : -1, fused);
     c.rec.clear();
     c.items.clear();
     return e;

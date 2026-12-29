@@ -6,6 +6,7 @@
 #include "env_compat.hpp"
 #include "nemochonk_quant.cuh"
 #include "nontemporal_load.cuh"
+#include "wide_res_rows.cuh"
 #include "../exl3_sm86/mcg_codebook.cuh"
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
 #include "nemochonk_opus_k2_int4_scan.cuh"
@@ -2484,6 +2485,45 @@ void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
             }
         }
     }
+}
+
+// Native-Linux pack / J (NEFON_WIDE_RES_FAST_ROW=1): the kernel above for H = 3072 and three streams. Same bits, but a row waits
+// for memory about 4 times instead of about 19 times (include/wide_res_rows.cuh).
+__global__ __launch_bounds__(256)
+void wide_res_write_and_dual_read_h3072_r3_fp24_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, int H, int num_res, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = blockIdx.x;
+    if (m >= M || num_res != kWideResTailStreams) return;
+    WideResTail t;
+    t.streams_hi = streams_hi; t.streams_lo = streams_lo; t.update = update; t.extra_update = extra_update;
+    t.write_logit = write_logit; t.retention_logit = retention_logit; t.max_forget = max_forget;
+    t.read_logit1 = read_logit1; t.norm_w1 = norm_w1; t.out1 = out1;
+    t.read_logit2 = read_logit2; t.norm_w2 = norm_w2; t.out2 = out2;
+    t.eps = eps; t.H = H;
+    wide_res_rows::run(t, m, m + 1);
+}
+static bool wide_res_fast_row_enabled() {
+    static const bool on = []() {
+        const char* e = hf::env::get("NEFON_WIDE_RES_FAST_ROW");
+        return e && e[0] == '1';
+    }();
+    return on;
 }
 
 // ============================================================================
@@ -18412,7 +18452,12 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
                 return;
             }
         }
-        if (H == 3072) {
+        if (H == kWideResTailH && num_res == kWideResTailStreams && wide_res_fast_row_enabled() && update != nullptr &&
+            write_logit != nullptr && retention_logit != nullptr && read_logit1 != nullptr) {
+            wide_res_write_and_dual_read_h3072_r3_fp24_kernel<<<M, 256, 0, stream>>>(
+                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
+        } else if (H == 3072) {
             wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
                 read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);

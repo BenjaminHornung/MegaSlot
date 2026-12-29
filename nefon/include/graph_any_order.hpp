@@ -30,10 +30,14 @@
 namespace hf::any_order {
 
 struct Region { uintptr_t lo = 0, hi = 0; };
-struct Access { Region r; bool write = false; };
+struct Access {
+    Region r;
+    bool write = false;
+    bool soft = false; // read of a result whose producer may still run, see PlanItem::soft
+};
 
 // ---------------------------------------------------------------- kernel signatures
-enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Opaque };
+enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Tail, Opaque };
 
 struct Signature {
     std::vector<Arg> args;
@@ -80,6 +84,7 @@ inline Arg classify_param(std::string_view t) noexcept {
     if (t.size() >= 19 && t.substr(t.size() - 19) == "Exl3MultiKernelArgs") return Arg::Exl3Multi;
     if (t.size() >= 16 && t.substr(t.size() - 16) == "BatchGdpDeltaOut") return Arg::GdpDelta;
     if (t.size() >= 17 && t.substr(t.size() - 17) == "Exl3GroupPlanView") return Arg::GroupPlan;
+    if (t.size() >= 11 && t.substr(t.size() - 11) == "WideResTail") return Arg::Tail; // empty until the graph pass fills it in
     return Arg::Opaque;
 }
 
@@ -113,10 +118,12 @@ inline Signature parse_signature(std::string_view dem) {
     }
     for (std::string_view g : kBankUsers) {
         if (dem.substr(0, open).find(g) == std::string_view::npos) continue;
-        const size_t n = s.args.size(); // the signature ends with (.., const int32_t* d_early_stop, int done_bank)
-        const size_t comma = params.rfind(',');
+        // the signature ends with (.., const int32_t* d_early_stop, int done_bank) or with one more WideResTail
+        size_t n = s.args.size();
+        std::string_view head = params;
+        if (n > 0 && s.args[n - 1] == Arg::Tail) { --n; head = head.substr(0, head.rfind(',')); }
         const bool as_expected = n >= 2 && s.args[n - 1] == Arg::Value && s.args[n - 2] == Arg::Read &&
-                                 params.substr(comma + 1).find("int") != std::string_view::npos;
+                                 head.substr(head.rfind(',') + 1).find("int") != std::string_view::npos;
         if (as_expected) s.bank_arg = static_cast<int>(n) - 1;
         else s.uses_globals = true;
     }
@@ -210,6 +217,12 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                 ok = add_n(args[i], 0, kGdpDeltaWrites, true) && add_n(args[i], 8 * kGdpDeltaWrites, kGdpDeltaReads, false);
                 break;
             case Arg::GroupPlan: ok = add_n(args[i], 0, kGroupPlanReads, false); break;
+            case Arg::Tail: {
+                const void* used;
+                std::memcpy(&used, args[i], sizeof(used));
+                ok = used == nullptr; // a kernel that already carries a tail is not analysed again
+                break;
+            }
             case Arg::Opaque: ok = false; break;
         }
         if (!ok) return false;
@@ -255,6 +268,8 @@ struct PlanItem {
     std::vector<Access> acc;
     bool known = true;       // false: runs alone, and nothing moves across it (copies, opaque kernels)
     uint64_t threads = 0;    // small kernels start first inside a level, a large one would fill the queue ahead of them
+    int soft = -1;           // the item behind the accesses marked soft. It may run beside this one, but not after it
+                             // (graph_tail_fusion.hpp)
 };
 struct LevelPlan {
     std::vector<int> order;       // indices into the captured list
@@ -262,7 +277,7 @@ struct LevelPlan {
     int levels = 0;               // number of barriers, the one of the very first kernel included
 };
 inline LevelPlan plan_levels(const std::vector<PlanItem>& items, int max_width = 8) {
-    struct Slot { Region r; int write = 0, read = 0; }; // last level that wrote / read the region
+    struct Slot { Region r; int write = 0, read = 0, writer = -1; }; // last level that wrote / read the region, last writer
     const int n = static_cast<int>(items.size());
     std::vector<Slot> slots;
     std::vector<int> level(static_cast<size_t>(n), 0);
@@ -276,13 +291,17 @@ inline LevelPlan plan_levels(const std::vector<PlanItem>& items, int max_width =
         } else {
             for (const Access& a : it.acc)
                 for (const Slot& s : slots)
-                    if (a.r.lo < s.r.hi && s.r.lo < a.r.hi) lv = std::max(lv, 1 + (a.write ? std::max(s.write, s.read) : s.write));
+                    if (a.r.lo < s.r.hi && s.r.lo < a.r.hi) {
+                        const int gap = (a.soft && it.soft >= 0 && s.writer == it.soft) ? 0 : 1;
+                        lv = std::max(lv, a.write ? 1 + std::max(s.write, s.read) : gap + s.write);
+                    }
             for (const Access& a : it.acc) {
                 Slot* own = nullptr;
                 for (Slot& s : slots) if (s.r.lo == a.r.lo && s.r.hi == a.r.hi) { own = &s; break; }
                 if (!own) { slots.push_back(Slot{a.r, 0, 0}); own = &slots.back(); }
                 int& at = a.write ? own->write : own->read;
                 at = std::max(at, lv);
+                if (a.write) own->writer = i;
             }
         }
         level[static_cast<size_t>(i)] = lv;
@@ -321,7 +340,7 @@ private:
     void* stream_ = nullptr;
 };
 
-struct Stats { uint64_t kernels = 0, elided = 0, fences = 0, unknown = 0, reordered_graphs = 0, kept_graphs = 0; };
+struct Stats { uint64_t kernels = 0, elided = 0, fences = 0, unknown = 0, reordered_graphs = 0, kept_graphs = 0, fused_tails = 0; };
 Stats stats() noexcept;
 bool level_order_enabled() noexcept; // NEFON_GRAPH_LEVEL_ORDER=1 and the wrappers are linked in
 

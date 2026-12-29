@@ -1488,6 +1488,15 @@ if(BUILD_TESTING)
     target_include_directories(test_graph_any_order_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_graph_any_order_cpu COMMAND test_graph_any_order_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # CPU-only: native-linux pack / J residual update as the tail of a projection (graph pass, row code against the old kernel).
+    add_executable(test_graph_tail_fusion_cpu tests/test_graph_tail_fusion_cpu.cpp)
+    target_include_directories(test_graph_tail_fusion_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_graph_tail_fusion_cpu COMMAND test_graph_tail_fusion_cpu)
+    add_executable(test_wide_res_rows_cpu tests/test_wide_res_rows_cpu.cpp)
+    target_include_directories(test_wide_res_rows_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(test_wide_res_rows_cpu PRIVATE -Wno-unknown-pragmas)
+    add_test(NAME test_wide_res_rows_cpu COMMAND test_wide_res_rows_cpu)
+
     # CPU-only: native-linux pack / I token cache for unchanged chat messages.
     find_package(Threads REQUIRED)
     add_executable(test_segment_token_cache_cpu tests/test_segment_token_cache_cpu.cpp)
@@ -1511,6 +1520,12 @@ if(BUILD_TESTING)
         csrc/nemochonk/nemochonk_aql_replay.cpp)
     target_include_directories(test_aql_replay_waves_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_aql_replay_waves_cpu COMMAND test_aql_replay_waves_cpu)
+
+    # GPU: native-linux pack / J, old residual kernel against the tail, byte by byte.
+    add_executable(test_wide_res_tail_gpu tests/test_wide_res_tail_gpu.cu)
+    target_link_libraries(test_wide_res_tail_gpu PRIVATE nefon_core)
+    add_test(NAME test_wide_res_tail_gpu COMMAND test_wide_res_tail_gpu)
+    set_tests_properties(test_wide_res_tail_gpu PROPERTIES LABELS "gpu")
 
     add_executable(test_nemochonk_gpu_parity tests/test_nemochonk_gpu_parity.cu)
     target_link_libraries(test_nemochonk_gpu_parity PRIVATE nefon_core)

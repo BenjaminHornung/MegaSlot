@@ -3,6 +3,7 @@
 #include "kernel_contract.cuh"
 #include "env_compat.hpp"
 #include "graph_any_order.hpp"
+#include "wide_res_rows.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
 
@@ -1166,7 +1167,8 @@ void exl3_splitk_f32_lds_kernel(
     float clamp_scale,
     int M, int K, int N, int k_grid,
     const int32_t* __restrict__ d_early_stop = nullptr,
-    int done_bank = 0
+    int done_bank = 0,
+    WideResTail tail = {}                 // Native-Linux pack / J, filled in by the graph pass only
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     extern __shared__ half s_x[]; // [M * slice_K] when !PREROT_IN
@@ -1412,6 +1414,9 @@ void exl3_splitk_f32_lds_kernel(
                 o.y = *reinterpret_cast<const uint32_t*>(&h1);
                 *reinterpret_cast<uint2*>(y_f16 + base) = o;
             }
+        }
+        if constexpr (NW_CTA == 8 && OUT_FP32 && !FFN_RELU2_ROT) {
+            if (tail.arrivals) wide_res_rows::arrive_and_run(tail);
         }
     }
 }
