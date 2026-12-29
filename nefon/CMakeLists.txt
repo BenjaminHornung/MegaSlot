@@ -1808,6 +1808,70 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w81_astra_prefix_v4_cpu COMMAND test_w81_astra_prefix_v4_cpu)
 
+    # CPU-only: Wave-82 Track B2 continuous heterogeneous streaming batcher for Studio agents.
+    add_executable(test_w82_b24_hetero_stream_cpu tests/test_w82_b24_hetero_stream_cpu.cpp)
+    target_include_directories(test_w82_b24_hetero_stream_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w82_b24_hetero_stream_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w82_b24_hetero_stream_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w82_b24_hetero_stream_cpu PRIVATE hip::host Threads::Threads)
+    else()
+        target_link_libraries(test_w82_b24_hetero_stream_cpu PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME test_w82_b24_hetero_stream_cpu COMMAND test_w82_b24_hetero_stream_cpu)
+
+    # CPU-only: Wave-82 P1 #3 M=5..6 5-cliff elimination routing & Patch-J/L ProducerCaps parity.
+    add_executable(test_w82_m56_cliffs_cpu tests/test_w82_m56_cliffs_cpu.cpp)
+    target_include_directories(test_w82_m56_cliffs_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w82_m56_cliffs_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w82_m56_cliffs_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w82_m56_cliffs_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w82_m56_cliffs_cpu COMMAND test_w82_m56_cliffs_cpu)
+
+    # CPU-only: Wave-82 P07a In-Graph Step-0 MTP completion eligibility, latch, DICE/DSA-STR gating & parity.
+    add_executable(test_w82_step0_mtp_cpu tests/test_w82_step0_mtp_cpu.cpp)
+    target_include_directories(test_w82_step0_mtp_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w82_step0_mtp_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w82_step0_mtp_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w82_step0_mtp_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w82_step0_mtp_cpu COMMAND test_w82_step0_mtp_cpu)
+
+    # CPU-only: Wave-82 P07b DSA-STR 1-warp NoPE-DSA pointer-copy OOV rescue, DIG-MTP bounds & TVD=0 parity.
+    add_executable(test_w82_dsa_str_cpu tests/test_w82_dsa_str_cpu.cpp)
+    target_include_directories(test_w82_dsa_str_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w82_dsa_str_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w82_dsa_str_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w82_dsa_str_cpu PRIVATE hip::host)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w82_dsa_str_cpu PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME test_w82_dsa_str_cpu COMMAND test_w82_dsa_str_cpu)
+
+    # CPU-only: Wave-82 Track B3 Batch-MTP B=2,K=1 per-slot state/DIG/rollback isolation & exact VRAM deltas.
+    add_executable(test_w82_batch_mtp_slots_cpu tests/test_w82_batch_mtp_slots_cpu.cpp)
+    target_include_directories(test_w82_batch_mtp_slots_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w82_batch_mtp_slots_cpu COMMAND test_w82_batch_mtp_slots_cpu)
+
+    # CPU-only: Wave-82 Track B1 W49A 8M + Hot-VRAM + B=2..4 non-slab multi-slot engine route & VRAM reserve.
+    add_executable(test_w82_b24_w49a_engine_cpu tests/test_w82_b24_w49a_engine_cpu.cpp)
+    target_include_directories(test_w82_b24_w49a_engine_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w82_b24_w49a_engine_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w82_b24_w49a_engine_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w82_b24_w49a_engine_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w82_b24_w49a_engine_cpu COMMAND test_w82_b24_w49a_engine_cpu)
+
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
     target_link_libraries(test_http_listen_burst_cpu PRIVATE nefon_core Threads::Threads)

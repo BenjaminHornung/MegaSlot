@@ -840,7 +840,7 @@ static inline bool exl3_5b_fullwave_enabled() {
 static inline int exl3_apply_5b_fullwave(
     int k_grid, int base_ctas, int k_blocks, int M, bool fused_reduce,
     int max_kg_mem, int env_target_override, int nw_cta, size_t smem_cap,
-    int bits, bool enabled
+    int bits, bool enabled, bool m56_fast = false
 ) {
     if (!enabled || env_target_override > 0 || !fused_reduce || nw_cta != 8 || bits != 5 || M <= 0 || M > 8) {
         return k_grid;
@@ -861,7 +861,7 @@ static inline int exl3_apply_5b_fullwave(
         k_grid = best;
     }
     // Rule 2: Eliminate n_kt=16 over-splitting on 384-CTA Shexp/DSA 5b (384 -> 192 CTAs, kb_per >= 4).
-    if (M <= 4 && k_blocks >= 16 && base_ctas * k_grid >= 288 && (k_blocks / k_grid) < 4) {
+    if (hf::m56::exl3_5b_fullwave_rule2_eligible(M, m56_fast) && k_blocks >= 16 && base_ctas * k_grid >= 288 && (k_blocks / k_grid) < 4) {
         for (int d = cap; d >= 2; --d) {
             if ((k_blocks % d) != 0) continue;
             if ((k_blocks / d) < 4) continue;
@@ -912,7 +912,8 @@ static inline int exl3_pick_fused_sk_kgrid(
         env_target_override, nw_cta, smem_cap, exl3_kgrid_fullwave_mode());
     return exl3_apply_5b_fullwave(
         kg, base_ctas, k_blocks, M, fused_reduce, max_kg_mem,
-        env_target_override, nw_cta, smem_cap, bits, exl3_5b_fullwave_enabled());
+        env_target_override, nw_cta, smem_cap, bits, exl3_5b_fullwave_enabled(),
+        hf::m56::m56_fast_path_enabled());
 }
 
 __global__ __launch_bounds__(256)

@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "nemochonk_dsa_str.hpp"
 #include "wide_res_fp24.cuh"
 
 // Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
@@ -1432,6 +1433,50 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     const int32_t* d_prefix_lens = nullptr,
     const int32_t* d_slot_phys_base = nullptr,
     int kv_row_cap = 0);
+
+// Wave-82 P07b: 1-warp NoPE-DSA Pointer-Copy Top-8 extractor (M=1, n_heads<=16, D=256, EDEN K4V2).
+void launch_dsa_sparse_mqa_k4v2_eden_str_dpos(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    const int32_t* d_past_len, int mqa_splits,
+    int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream,
+    uint32_t layer_idx,
+    const int32_t* d_early_stop,
+    void* d_str_scratch,
+    size_t str_scratch_bytes,
+    hf::nemochonk::dsa_str::Top8* d_str_top8_out,
+    const int32_t* d_logical_pos,
+    int32_t host_logical_pos,
+    int32_t cap,
+    int32_t sink_slots,
+    int32_t guard_slots,
+    bool dig_active,
+    bool kv_is_ring,
+    const int32_t* d_valid_floor_pos);
+
+void launch_dsa_sparse_mqa_k4v2_eden_str(
+    const float* q_in,
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    int past_len, int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream,
+    uint32_t layer_idx,
+    void* d_str_scratch,
+    size_t str_scratch_bytes,
+    hf::nemochonk::dsa_str::Top8* d_str_top8_out,
+    int32_t host_logical_pos,
+    int32_t cap,
+    int32_t sink_slots,
+    int32_t guard_slots,
+    bool dig_active,
+    bool kv_is_ring,
+    const int32_t* d_valid_floor_pos);
 
 // ============================================================================
 // Wave-29 Workstream B: NEFON_DSA_STRIDE_KV (0|2|3) + StrideMTP-ZeroPCIe

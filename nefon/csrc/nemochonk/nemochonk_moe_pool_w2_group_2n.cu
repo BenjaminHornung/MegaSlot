@@ -242,9 +242,9 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
                             // unproved cnt==1 global-xsum BIAS_FREE path that caused acc collapse under
                             // both BF_W2_UNIQ1=1 (0.552) and COMPACT_WORKLIST=1 (0.601) AND eliminates
                             // the extra global a1_rot re-read in nc_exl3_sum_x_u32_f16<false>.
-                            // For MAX_M > 4, disable DEEP15 on cnt==1 to avoid inflating VGPR/SGPR of
-                            // the grouped kernel (keeps M <= 4 100% identical).
-                            nc_exl3_splitk_tile_loop_2n<B, NT, VARA2, (MAX_M <= 4), false>(
+                            // For MAX_M > 6, disable DEEP15 on cnt==1 to avoid inflating VGPR/SGPR of
+                            // the grouped kernel (M <= 4 unchanged; M in {5,6} opt-in via NEFON_M56_FAST_PATH=1).
+                            nc_exl3_splitk_tile_loop_2n<B, NT, VARA2, (MAX_M <= 6), false>(
                                 trellis_u32, x0_u32, n_tiles, nt0, k_start, k_end, lane,
                                 acc0_0[0], acc1_0[0], acc0_1[0], acc1_1[0]);
                         }
@@ -642,7 +642,7 @@ static __device__ __forceinline__ void w81_splitk_tile_loop_2n_lds_d4(
     float* acc0_1, float* acc1_1,
     uint32_t pre0, uint32_t pre1, uint32_t pre2, uint32_t pre3)
 {
-    static_assert(CNT >= 2 && CNT <= 4, "w81 LDS loop supports CNT in {2, 3, 4}");
+    static_assert(CNT >= 2 && CNT <= 6, "w81 LDS loop supports CNT in {2, 3, 4, 5, 6}");
     if (n_kt <= 0) return;
 
 #if NC_EXL3_HAS_RAW_BUF_LOAD
@@ -747,7 +747,7 @@ static __device__ __forceinline__ void w81_splitk_tile_loop_2n_lds_d4(
 }
 
 template <int BITS_MODE, int MAX_M, bool NT = true, bool FUSED_REDUCE = true, bool BIAS_FREE = true>
-__global__ __launch_bounds__(128, 16)
+__global__ __launch_bounds__(128, (MAX_M <= 4) ? 16 : 1)
 void w81_exl3_moe_w2_splitk_2n_unified_kernel(
     const half* __restrict__ a1_rot,
     Exl3GroupPlanView plan,
@@ -767,8 +767,8 @@ void w81_exl3_moe_w2_splitk_2n_unified_kernel(
 {
     static_assert(BITS_MODE == 2 || BITS_MODE == 15 || BITS_MODE == 215,
                   "w81_exl3_moe_w2_splitk_2n_unified_kernel supports BITS_MODE in {2, 15, 215}");
-    static_assert(MAX_M >= 2 && MAX_M <= 4,
-                  "w81_exl3_moe_w2_splitk_2n_unified_kernel targets decode M <= 4");
+    static_assert(MAX_M >= 2 && MAX_M <= 6,
+                  "w81_exl3_moe_w2_splitk_2n_unified_kernel targets decode M <= 6");
     extern __shared__ uint4 s_w2_smem_u4[];
 
     const int num_u = *plan.num_uniq;
@@ -918,6 +918,28 @@ void w81_exl3_moe_w2_splitk_2n_unified_kernel(
 #endif
                                         s_a1_u32, kt_stride_bytes, n_kt, lane, slice_u32, meta,
                                         acc0_0, acc1_0, acc0_1, acc1_1, pre0, pre1, pre2, pre3);
+                                } else if constexpr (MAX_M >= 5) {
+                                    if (cnt == 5) {
+                                        w81_splitk_tile_loop_2n_lds_d4<5, NT, BIAS_FREE>(
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+                                            wp_rsrc,
+#else
+                                            wp0,
+#endif
+                                            s_a1_u32, kt_stride_bytes, n_kt, lane, slice_u32, meta,
+                                            acc0_0, acc1_0, acc0_1, acc1_1, pre0, pre1, pre2, pre3);
+                                    } else if constexpr (MAX_M >= 6) {
+                                        if (cnt == 6) {
+                                            w81_splitk_tile_loop_2n_lds_d4<6, NT, BIAS_FREE>(
+#if NC_EXL3_HAS_RAW_BUF_LOAD
+                                                wp_rsrc,
+#else
+                                                wp0,
+#endif
+                                                s_a1_u32, kt_stride_bytes, n_kt, lane, slice_u32, meta,
+                                                acc0_0, acc1_0, acc0_1, acc1_1, pre0, pre1, pre2, pre3);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1023,6 +1045,7 @@ void launch_w2_group_2n(const DecodeGroup& args)
     const bool env_w2_unified = nc_exl3_env_moe_w2_2n_unified();
     dispatch_mm(args.grp_max_m, [&](auto max_m_tag) {
         constexpr int MM = decltype(max_m_tag)::value;
+        constexpr int MM_EXOTIC = (MM == 5 || MM == 6) ? EXL3_GRP_MAX_M : MM;
         const int p_uk_grp = nc_exl3_resolve_2n_w2_uk_grid(
             args.k_grid2, args.grp_u_cap, args.n_nb_w2, args.persist_target_ctas, env_2n_grid);
         const dim3 g_w2_2n(args.n_nb_w2,
@@ -1030,7 +1053,7 @@ void launch_w2_group_2n(const DecodeGroup& args)
                            args.use_persist_w2 ? 1 : args.grp_u_cap);
         auto launch_w2_g2n = [&]<int BM, bool NB = false>() {
             if constexpr (NT && VARA2 && FUSED && (BM == 2 || BM == 15 || BM == 215)) {
-                if constexpr (!NB && MM <= 4) {
+                if constexpr (!NB && MM <= 6) {
                     if constexpr (MM >= 2) {
                         if (env_2n_tuned && args.use_a1_lds && !env_w2_all_lds && env_w2_unified && args.use_bf_decode) {
                             w81_exl3_moe_w2_splitk_2n_unified_kernel<BM, MM, NT, FUSED, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
@@ -1040,33 +1063,35 @@ void launch_w2_group_2n(const DecodeGroup& args)
                             return;
                         }
                     }
-                    if (env_2n_tuned && args.use_a1_lds && env_w2_all_lds && args.use_bf_decode) {
+                    if (env_2n_tuned && args.use_a1_lds && (env_w2_all_lds || MM > 4) && args.use_bf_decode) {
                         nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, true, false, true, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
                             args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
                             args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
                             args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
                         return;
                     }
-                    if (env_2n_tuned && args.use_a1_lds && env_w2_all_lds) {
+                    if (env_2n_tuned && args.use_a1_lds && (env_w2_all_lds || MM > 4)) {
                         nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, false, false, true, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
                             args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
                             args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
                             args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
                         return;
                     }
-                    if (env_2n_tuned && args.use_bf_decode) {
-                        nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, true, false, true, false><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
-                            args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
-                            args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
-                            args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
-                        return;
-                    }
-                    if (env_2n_tuned) {
-                        nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, false, false, true, false><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
-                            args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
-                            args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
-                            args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
-                        return;
+                    if constexpr (MM <= 4) {
+                        if (env_2n_tuned && args.use_bf_decode) {
+                            nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, true, false, true, false><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
+                                args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
+                                args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
+                                args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
+                            return;
+                        }
+                        if (env_2n_tuned) {
+                            nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, false, false, true, false><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
+                                args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
+                                args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
+                                args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
+                            return;
+                        }
                     }
                 }
                 if (args.use_bf_decode) {
@@ -1086,21 +1111,21 @@ void launch_w2_group_2n(const DecodeGroup& args)
         else switch (args.w2_mode) {
             case 2:   launch_w2_g2n.template operator()<2>(); break;
             case 3:
-                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<3, MM, NT, FUSED, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
+                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<3, MM_EXOTIC, NT, FUSED, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
                     args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
                     args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
                     args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
                 break;
             case 15:  launch_w2_g2n.template operator()<15>(); break;
             case 23:
-                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<23, MM, NT, FUSED, VARA2><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
+                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<23, MM_EXOTIC, NT, FUSED, VARA2><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
                     args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
                     args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
                     args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
                 break;
             case 215: launch_w2_g2n.template operator()<215>(); break;
             case 253:
-                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<253, MM, NT, FUSED, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
+                nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<253, MM_EXOTIC, NT, FUSED, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
                     args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
                     args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.M, args.K, args.add_to_y, args.use_a1_lds, args.xpref,
                     args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);

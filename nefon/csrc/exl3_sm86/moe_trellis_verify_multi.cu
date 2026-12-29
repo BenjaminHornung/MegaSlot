@@ -941,13 +941,13 @@ void exl3_multi_splitk_f32_lds_kernel(
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     static_assert(!BIASFREE_4B || (NW_CTA == 8 && !M_EQ_1 && !PREROT_IN && BITS == 4 && FUSED_REDUCE &&
-                                   HIP_M_CAP >= 2 && HIP_M_CAP <= 4),
-                  "BIASFREE_4B requires NW_CTA=8, M in 2..4, !PREROT_IN, BITS=4, FUSED_REDUCE");
+                                   HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
+                  "BIASFREE_4B requires NW_CTA=8, M in 2..6, !PREROT_IN, BITS=4, FUSED_REDUCE");
     static_assert(!OPT1 || (!BIASFREE_4B && NW_CTA == 8 && !M_EQ_1 && (BITS == 4 || BITS == 5 || BITS == 8) &&
-                            FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 4),
-                  "OPT1 requires !BIASFREE_4B (W79B regression guard), NW_CTA=8, BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..4");
+                            FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
+                  "OPT1 requires !BIASFREE_4B (W79B regression guard), NW_CTA=8, BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
     constexpr int BF_M = BIASFREE_4B ? HIP_M_CAP : 1;
-    constexpr int SWIZ_M = (HIP_M_CAP == 3) ? 4 : HIP_M_CAP;
+    constexpr int SWIZ_M = (HIP_M_CAP == 3) ? 4 : ((HIP_M_CAP == 5) ? 6 : HIP_M_CAP);
     extern __shared__ half s_x[]; // [M * slice_K] (or swizzled [n_kt_slice][4][SWIZ_M][2] u32 when BIASFREE_4B)
     __shared__ float s_xsum_w[BF_M][NW_CTA];
     constexpr int TILE_U32 = exl3_tile_u32(BITS);
@@ -1129,7 +1129,7 @@ void exl3_multi_splitk_f32_lds_kernel(
                             rd2[1] = dot2_f16_acc(a1, v01.z, dot2_f16_acc(a3, v01.w, rd2[1]));
                             rd0[2] = dot2_f16_acc(a0, v2.x, dot2_f16_acc(a2, v2.y, rd0[2]));
                             rd2[2] = dot2_f16_acc(a1, v2.x, dot2_f16_acc(a3, v2.y, rd2[2]));
-                        } else {
+                        } else if constexpr (HIP_M_CAP == 4) {
                             const uint4 v23 = *reinterpret_cast<const uint4*>(x_swiz_cur + 4);
                             x_swiz_cur += kSwizStep;
                             rd0[0] = dot2_f16_acc(a0, v01.x, dot2_f16_acc(a2, v01.y, rd0[0]));
@@ -1140,6 +1140,36 @@ void exl3_multi_splitk_f32_lds_kernel(
                             rd2[2] = dot2_f16_acc(a1, v23.x, dot2_f16_acc(a3, v23.y, rd2[2]));
                             rd0[3] = dot2_f16_acc(a0, v23.z, dot2_f16_acc(a2, v23.w, rd0[3]));
                             rd2[3] = dot2_f16_acc(a1, v23.z, dot2_f16_acc(a3, v23.w, rd2[3]));
+                        } else if constexpr (HIP_M_CAP == 5) {
+                            const uint4 v23 = *reinterpret_cast<const uint4*>(x_swiz_cur + 4);
+                            const uint2 v4  = *reinterpret_cast<const uint2*>(x_swiz_cur + 8);
+                            x_swiz_cur += kSwizStep;
+                            rd0[0] = dot2_f16_acc(a0, v01.x, dot2_f16_acc(a2, v01.y, rd0[0]));
+                            rd2[0] = dot2_f16_acc(a1, v01.x, dot2_f16_acc(a3, v01.y, rd2[0]));
+                            rd0[1] = dot2_f16_acc(a0, v01.z, dot2_f16_acc(a2, v01.w, rd0[1]));
+                            rd2[1] = dot2_f16_acc(a1, v01.z, dot2_f16_acc(a3, v01.w, rd2[1]));
+                            rd0[2] = dot2_f16_acc(a0, v23.x, dot2_f16_acc(a2, v23.y, rd0[2]));
+                            rd2[2] = dot2_f16_acc(a1, v23.x, dot2_f16_acc(a3, v23.y, rd2[2]));
+                            rd0[3] = dot2_f16_acc(a0, v23.z, dot2_f16_acc(a2, v23.w, rd0[3]));
+                            rd2[3] = dot2_f16_acc(a1, v23.z, dot2_f16_acc(a3, v23.w, rd2[3]));
+                            rd0[4] = dot2_f16_acc(a0, v4.x,  dot2_f16_acc(a2, v4.y,  rd0[4]));
+                            rd2[4] = dot2_f16_acc(a1, v4.x,  dot2_f16_acc(a3, v4.y,  rd2[4]));
+                        } else {
+                            const uint4 v23 = *reinterpret_cast<const uint4*>(x_swiz_cur + 4);
+                            const uint4 v45 = *reinterpret_cast<const uint4*>(x_swiz_cur + 8);
+                            x_swiz_cur += kSwizStep;
+                            rd0[0] = dot2_f16_acc(a0, v01.x, dot2_f16_acc(a2, v01.y, rd0[0]));
+                            rd2[0] = dot2_f16_acc(a1, v01.x, dot2_f16_acc(a3, v01.y, rd2[0]));
+                            rd0[1] = dot2_f16_acc(a0, v01.z, dot2_f16_acc(a2, v01.w, rd0[1]));
+                            rd2[1] = dot2_f16_acc(a1, v01.z, dot2_f16_acc(a3, v01.w, rd2[1]));
+                            rd0[2] = dot2_f16_acc(a0, v23.x, dot2_f16_acc(a2, v23.y, rd0[2]));
+                            rd2[2] = dot2_f16_acc(a1, v23.x, dot2_f16_acc(a3, v23.y, rd2[2]));
+                            rd0[3] = dot2_f16_acc(a0, v23.z, dot2_f16_acc(a2, v23.w, rd0[3]));
+                            rd2[3] = dot2_f16_acc(a1, v23.z, dot2_f16_acc(a3, v23.w, rd2[3]));
+                            rd0[4] = dot2_f16_acc(a0, v45.x, dot2_f16_acc(a2, v45.y, rd0[4]));
+                            rd2[4] = dot2_f16_acc(a1, v45.x, dot2_f16_acc(a3, v45.y, rd2[4]));
+                            rd0[5] = dot2_f16_acc(a0, v45.z, dot2_f16_acc(a2, v45.w, rd0[5]));
+                            rd2[5] = dot2_f16_acc(a1, v45.z, dot2_f16_acc(a3, v45.w, rd2[5]));
                         }
                     };
                     // BATCH_TILES=2 across M=2..4 eliminates M=3 s_waitcnt=113 cliff and holds vgpr <= 96.
@@ -1298,46 +1328,58 @@ void exl3_multi_splitk_f32_lds_kernel(
 
 #if defined(__HIP_PLATFORM_AMD__)
         if constexpr (OPT1) {
-            static_assert(NW_CTA == 8 && HIP_M_CAP >= 2 && HIP_M_CAP <= 4 && !BIASFREE_4B);
+            static_assert(NW_CTA == 8 && HIP_M_CAP >= 2 && HIP_M_CAP <= 6 && !BIASFREE_4B);
             const bool use_8warp = (k_grid >= 4) && ((args.out_n[p] & 127) == 0);
-            const int m = static_cast<int>(lora_rows::same(static_cast<uint32_t>(warp_id & 3)));
             const int k_half = static_cast<int>(lora_rows::same(static_cast<uint32_t>(warp_id >> 2)));
             const int k_mid = (k_grid == 4) ? 2 : (((k_grid >> 1) + 2) & ~3);
-            const bool active_sum = (m < M) && (use_8warp || (k_half == 0));
+            constexpr int M_PASSES = (HIP_M_CAP <= 4) ? 1 : 2;
+            #pragma unroll
+            for (int mp = 0; mp < M_PASSES; ++mp) {
+                const int m_base = mp * 4;
+                if constexpr (M_PASSES > 1) {
+                    if (m_base >= M) break;
+                }
+                const int m_loc = static_cast<int>(lora_rows::same(static_cast<uint32_t>(warp_id & 3)));
+                const int m = m_base + m_loc;
+                const bool active_sum = (m < M) && (use_8warp || (k_half == 0));
 
-            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-            if (active_sum) {
-                const float* pp_row = partials + static_cast<size_t>(m) * args.total_N + (args.n_off[p] + (local_cta << 7));
-                const int ks_lo = (use_8warp && k_half != 0) ? k_mid : 0;
-                const int ks_hi = (use_8warp && k_half == 0) ? k_mid : k_grid;
-                exl3_accum_partials_range<false>(pp_row, static_cast<uint32_t>(lane_id) << 4, ks_stride, ks_lo, ks_hi, false, v0, v1, v2, v3);
-            }
-            if (use_8warp) {
-                float* s_epi = reinterpret_cast<float*>(s_x);
-                if (k_half != 0 && m < M) {
-                    *reinterpret_cast<float4*>(s_epi + static_cast<size_t>(m) * 128 + (lane_id << 2)) =
-                        make_float4(v0, v1, v2, v3);
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                if (active_sum) {
+                    const float* pp_row = partials + static_cast<size_t>(m) * args.total_N + (args.n_off[p] + (local_cta << 7));
+                    const int ks_lo = (use_8warp && k_half != 0) ? k_mid : 0;
+                    const int ks_hi = (use_8warp && k_half == 0) ? k_mid : k_grid;
+                    exl3_accum_partials_range<false>(pp_row, static_cast<uint32_t>(lane_id) << 4, ks_stride, ks_lo, ks_hi, false, v0, v1, v2, v3);
                 }
-                exl3_lds_sync();
+                if (use_8warp) {
+                    float* s_epi = reinterpret_cast<float*>(s_x);
+                    if (k_half != 0 && m < M) {
+                        *reinterpret_cast<float4*>(s_epi + static_cast<size_t>(m_loc) * 128 + (lane_id << 2)) =
+                            make_float4(v0, v1, v2, v3);
+                    }
+                    exl3_lds_sync();
+                    if (k_half == 0 && m < M) {
+                        const float4 hi = *reinterpret_cast<const float4*>(s_epi + static_cast<size_t>(m_loc) * 128 + (lane_id << 2));
+                        v0 += hi.x; v1 += hi.y; v2 += hi.z; v3 += hi.w;
+                    }
+                }
                 if (k_half == 0 && m < M) {
-                    const float4 hi = *reinterpret_cast<const float4*>(s_epi + static_cast<size_t>(m) * 128 + (lane_id << 2));
-                    v0 += hi.x; v1 += hi.y; v2 += hi.z; v3 += hi.w;
+                    wht128_warp_f32(v0, v1, v2, v3, lane_id);
+                    v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
+                    const size_t out_base = static_cast<size_t>(m) * row_stride + local_col;
+                    if (args.y_f32[p] != nullptr) {
+                        *reinterpret_cast<float4*>(args.y_f32[p] + out_base) = make_float4(v0, v1, v2, v3);
+                    }
+                    if (args.y_f16[p] != nullptr) {
+                        uint2 o;
+                        const half2 h0 = __floats2half2_rn(v0, v1);
+                        const half2 h1 = __floats2half2_rn(v2, v3);
+                        o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                        o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                        *reinterpret_cast<uint2*>(args.y_f16[p] + out_base) = o;
+                    }
                 }
-            }
-            if (k_half == 0 && m < M) {
-                wht128_warp_f32(v0, v1, v2, v3, lane_id);
-                v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
-                const size_t out_base = static_cast<size_t>(m) * row_stride + local_col;
-                if (args.y_f32[p] != nullptr) {
-                    *reinterpret_cast<float4*>(args.y_f32[p] + out_base) = make_float4(v0, v1, v2, v3);
-                }
-                if (args.y_f16[p] != nullptr) {
-                    uint2 o;
-                    const half2 h0 = __floats2half2_rn(v0, v1);
-                    const half2 h1 = __floats2half2_rn(v2, v3);
-                    o.x = *reinterpret_cast<const uint32_t*>(&h0);
-                    o.y = *reinterpret_cast<const uint32_t*>(&h1);
-                    *reinterpret_cast<uint2*>(args.y_f16[p] + out_base) = o;
+                if constexpr (M_PASSES > 1) {
+                    if (use_8warp && mp + 1 < M_PASSES && m_base + 4 < M) exl3_lds_sync();
                 }
             }
         } else
@@ -2066,11 +2108,12 @@ void launch_exl3_multi_linear_f32(
             base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}), no_overshoot);
         k_grid                  = exl3_bump_kgrid_for_smem(
             k_grid, k_blocks, M, std::min(32, max_kg_mem), smem_cap);
+        const bool m56_fast = hf::m56::m56_fast_path_enabled();
         bool force_gdp_kg1 = false;
         size_t eff_smem_cap = smem_cap;
         if (gdp_kg_eligible) {
-            if (env_multi_kg2 >= 2 && M <= 4) {
-                const size_t sx1 = static_cast<size_t>((M == 3) ? 4 : M) * static_cast<size_t>(k_blocks << 7) * sizeof(half);
+            if (env_multi_kg2 >= 2 && hf::m56::exl3_multi_kg2_ge2_m_eligible(M, m56_fast)) {
+                const size_t sx1 = static_cast<size_t>(hf::m56::exl3_multi_bf4b_swiz_m(M)) * static_cast<size_t>(k_blocks << 7) * sizeof(half);
                 if (sx1 <= 24576ULL) {
                     k_grid = 1;
                     force_gdp_kg1 = true;
@@ -2123,10 +2166,10 @@ void launch_exl3_multi_linear_f32(
                  (env_multi_bf4b == 1 && cum_blk128 == 144) ||
                  (env_multi_bf4b < 0 && gdp_kg_eligible));
             const size_t smem_x_bf =
-                static_cast<size_t>((M == 3) ? 4 : M) * static_cast<size_t>(slice_K) * sizeof(half);
+                static_cast<size_t>(hf::m56::exl3_multi_bf4b_swiz_m(M)) * static_cast<size_t>(slice_K) * sizeof(half);
             const bool use_biasfree_4b =
                 bf4b_eligible && !launch_prerot && base_bits == 4 &&
-                use_hip_dot2 && (M >= 2 && M <= 4) &&
+                use_hip_dot2 && hf::m56::exl3_multi_bf4b_m_eligible(M, m56_fast) &&
                 (k_blocks % k_grid) == 0 &&
                 smem_x_bf <= eff_smem_cap;
             const size_t smem_x_launch = use_biasfree_4b ? smem_x_bf : smem_x;
@@ -2159,8 +2202,12 @@ void launch_exl3_multi_linear_f32(
                         exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 2, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 2, k_grid, d_early_stop, done_bank);
                     } else if (M == 3) {
                         exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 3, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 3, k_grid, d_early_stop, done_bank);
-                    } else {
+                    } else if (M == 4) {
                         exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 4, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 4, k_grid, d_early_stop, done_bank);
+                    } else if (M == 5) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 5, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 5, k_grid, d_early_stop, done_bank);
+                    } else {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 6, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 6, k_grid, d_early_stop, done_bank);
                     }
                 };
                 if (nt) launch_bf.template operator()<true>();
@@ -2179,8 +2226,9 @@ void launch_exl3_multi_linear_f32(
                             } else {
                                 exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
-                                    if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 4) {
-                                        if (exl3_splitk_opt1_enabled() && all_n_128) {
+                                    if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 6) {
+                                        if (exl3_splitk_opt1_enabled() &&
+                                            hf::m56::exl3_opt1_m_eligible(MCAP, m56_fast) && all_n_128) {
                                             exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
                                                 x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
                                             return;
@@ -2196,8 +2244,9 @@ void launch_exl3_multi_linear_f32(
                         } else {
                             exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
 #if defined(__HIP_PLATFORM_AMD__)
-                                if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 4) {
-                                    if (exl3_splitk_opt1_enabled() && all_n_128) {
+                                if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 6) {
+                                    if (exl3_splitk_opt1_enabled() &&
+                                        hf::m56::exl3_opt1_m_eligible(MCAP, m56_fast) && all_n_128) {
                                         exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
                                             x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
                                         return;

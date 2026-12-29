@@ -10532,8 +10532,8 @@ inline bool checked_align256(size_t n, size_t& out) noexcept {
 inline int resolve_verify_grp_max_m(int M) noexcept {
     static const bool env_cap_m4 = parse_bool_env("NEFON_MOE_VERIFY_CAP_M4", false);
     static const bool env_force_m8 = parse_bool_env("NEFON_MOE_VERIFY_FORCE_M8", false);
-    return (M <= 4) ? M
-        : ((env_cap_m4 && !env_force_m8 && M <= 7) ? 4 : std::min(M, EXL3_GRP_MAX_M));
+    return hf::m56::resolve_verify_grp_max_m_policy(
+        M, env_cap_m4, env_force_m8, hf::m56::m56_fast_path_enabled());
 }
 
 } // namespace

@@ -200,7 +200,8 @@ void launch_w2_group(const DecodeGroup& args)
 {
     const auto pv = unpack(args.plan);
     dispatch_mm(args.grp_max_m, [&](auto max_m_tag) {
-        constexpr int MM = decltype(max_m_tag)::value;
+        constexpr int MM_RAW = decltype(max_m_tag)::value;
+        constexpr int MM = (MM_RAW == 5 || MM_RAW == 6) ? EXL3_GRP_MAX_M : MM_RAW;
         switch (args.w2_mode) {
             case 2:
                 nemochonk_exl3_moe_w2_splitk_grouped_kernel<2, MM, NT, FUSED, VARA2><<<args.g_w2, 128, args.w2_grp_smem, args.compute_stream>>>(

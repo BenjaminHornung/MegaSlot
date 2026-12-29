@@ -6321,6 +6321,11 @@ struct NemoChonkGenResult {
     std::string prefix_miss_reason = "none";
     double checkpoint_ms = 0.0;
     std::string non_batch_reason;
+    // Wave-82 Track B2: per-request continuous streaming batch telemetry.
+    std::string batch_mode = "solo";          // "solo" | "hetero_b2" | "hetero_b4" | "cohort_b2" | "cohort_b4"
+    double batch_size_avg = 1.0;              // mean active batch size across decode steps joined
+    double batch_agg_tok_s = 0.0;             // aggregate batch decode tok/s across joined steps
+    double coalesce_wait_ms = 0.0;            // time spent in coalesce window (0 on instant bypass)
 };
 
 // Wave-81 Astra §5.1: one immutable effort plan shared by prompt layout, start_in_think,
@@ -7865,7 +7870,125 @@ inline uint64_t batch_cohort_key(const std::vector<int64_t>& prompt_tokens,
     return h;
 }
 
-// Wave-81 Astra §8.3: single primary non-batching reason per request (empty == eligible).
+inline const char* format_batch_mode(bool is_hetero, int batch_size) noexcept {
+    if (batch_size <= 1) return "solo";
+    if (is_hetero) {
+        if (batch_size <= 2) return "hetero_b2";
+        if (batch_size <= 4) return "hetero_b4";
+        return "hetero_b8";
+    }
+    if (batch_size <= 2) return "cohort_b2";
+    if (batch_size <= 4) return "cohort_b4";
+    return "cohort_b8";
+}
+
+inline bool parse_hetero_studio_batch_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_HETERO_STUDIO_BATCH");
+    if (!v || !v[0]) return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
+}
+
+// Wave-82 Track B2: Studio continuous-batch eligibility (empty == eligible).
+// Lifts artificial exclusions on stream, tools, mixed prompts/lengths, nowait_bias,
+// think_budget, think_early_exit, and RequestEffortPlan; keeps genuinely solo ops solo.
+inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
+                                               size_t prompt_tokens,
+                                               bool forced_tool,
+                                               bool has_runtime_lora,
+                                               bool has_decensor,
+                                               bool clm_residual_active) noexcept {
+    if (prompt_tokens < 2) return "prompt_too_short";
+    if (params.max_tokens <= 0) return "invalid_max_tokens";
+    if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return "media";
+    if (params.persistent_mode || params.persistent_verify_passes > 0) return "persistent";
+    if (params.response_format.active()) return "grammar";
+    if (forced_tool || !params.forced_after_think.empty()) return "forced_tool";
+    if (params.deepconf || params.deepconf_prune) return "deepconf";
+    if (!params.cache_breakpoints.empty()) return "cache_breakpoints";
+    if (has_runtime_lora || !params.lora_adapter.empty()) return "runtime_lora";
+    if (has_decensor) return "decensor";
+    if (clm_residual_active) return "clm_residual";
+    return "";
+}
+
+// Wave-82 Track B2 (ZAI P0 #5): precheck engine route capability BEFORE waiting in a
+// coalesce window, eliminating the 20 ms wait -> exception -> B=1 fallback loop.
+// When require_hetero_slot_prefill=true (HeteroStreamBatchRunner calling prefill_into_slot),
+// non-slab engines MUST expose non_slab_batch_ready()==true (Track B1) or fail closed to solo.
+template <typename Eng>
+inline const char* engine_batch_route_reject_reason(const Eng& eng,
+                                                    bool require_hetero_slot_prefill = false) noexcept {
+    if (!eng.is_initialized()) return "engine_uninitialized";
+    int max_slots = 1;
+    if constexpr (requires { eng.max_batch_slots(); }) {
+        max_slots = static_cast<int>(eng.max_batch_slots());
+    }
+    if (max_slots < 2) return "batch_disabled_or_b1";
+    bool slab_mode = false;
+    if constexpr (requires { eng.batch_slab_mode(); }) {
+        slab_mode = static_cast<bool>(eng.batch_slab_mode());
+    }
+    if (slab_mode) {
+        int cap = 0;
+        if constexpr (requires { eng.slot_slab_cap(); }) {
+            cap = static_cast<int>(eng.slot_slab_cap());
+        }
+        if (cap < 2) return "no_slot_capacity";
+        return "";
+    }
+    bool non_slab_ready = false;
+    if constexpr (requires { eng.non_slab_batch_ready(); }) {
+        non_slab_ready = static_cast<bool>(eng.non_slab_batch_ready());
+    }
+    bool pageable_8m = false;
+    if constexpr (requires { eng.longctx_pageable_8m_active(); }) {
+        pageable_8m = static_cast<bool>(eng.longctx_pageable_8m_active());
+    }
+    if (pageable_8m) {
+        if (!non_slab_ready) return "pageable_8m_no_nonslab_batch";
+        return "";
+    }
+    if (require_hetero_slot_prefill && !non_slab_ready) {
+        return "no_slab_mode_for_hetero";
+    }
+    return "";
+}
+
+// Wave-82 Track B1+B2 seam: resolve per-slot KV capacity for HeteroStreamBatchRunner.
+// Uses slot_slab_cap() in slab mode, slot_hot_vram_cap() in W49A non-slab batch mode,
+// and effective_max_ctx as fallback.
+template <typename Eng>
+inline int engine_hetero_slot_cap(const Eng& eng, int effective_max_ctx) noexcept {
+    bool slab_mode = false;
+    if constexpr (requires { eng.batch_slab_mode(); }) {
+        slab_mode = static_cast<bool>(eng.batch_slab_mode());
+    }
+    if (slab_mode) {
+        if constexpr (requires { eng.slot_slab_cap(); }) {
+            return static_cast<int>(eng.slot_slab_cap());
+        }
+    }
+    if constexpr (requires { eng.non_slab_batch_ready(); eng.slot_hot_vram_cap(); }) {
+        if (eng.non_slab_batch_ready() && eng.slot_hot_vram_cap() > 0) {
+            return static_cast<int>(eng.slot_hot_vram_cap());
+        }
+    }
+    return effective_max_ctx;
+}
+
+// Wave-81 Astra §8.3 + Wave-82 Track B2: single primary non-batching reason per request
+// (empty == eligible). When hetero_studio_mode=false, preserves exact W81 legacy rules.
 inline const char* batch_coalesce_reject_reason(const NemoChonkGenParams& params,
                                                 size_t prompt_tokens,
                                                 bool has_tools,
@@ -7873,7 +7996,17 @@ inline const char* batch_coalesce_reject_reason(const NemoChonkGenParams& params
                                                 bool is_stream,
                                                 bool has_on_token,
                                                 bool clm_residual_active,
-                                                bool batch_logprobs_supported = false) noexcept {
+                                                bool batch_logprobs_supported = false,
+                                                bool hetero_studio_mode = false) noexcept {
+    if (hetero_studio_mode) {
+        (void)has_tools;
+        (void)is_stream;
+        (void)has_on_token;
+        (void)batch_logprobs_supported;
+        return hetero_studio_reject_reason(
+            params, prompt_tokens, forced_generation,
+            /*has_runtime_lora=*/false, /*has_decensor=*/false, clm_residual_active);
+    }
     if (prompt_tokens == 0) return "empty_prompt";
     if (is_stream || has_on_token) return "stream";
     if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return "media";
@@ -7903,10 +8036,237 @@ inline bool batch_coalesce_request_eligible(const NemoChonkGenParams& params,
                                             bool is_stream,
                                             bool has_on_token,
                                             bool clm_residual_active,
-                                            bool batch_logprobs_supported = false) {
+                                            bool batch_logprobs_supported = false,
+                                            bool hetero_studio_mode = false) {
     return batch_coalesce_reject_reason(
                params, prompt_tokens, has_tools, forced_generation,
-               is_stream, has_on_token, clm_residual_active, batch_logprobs_supported)[0] == '\0';
+               is_stream, has_on_token, clm_residual_active,
+               batch_logprobs_supported, hetero_studio_mode)[0] == '\0';
+}
+
+// Wave-82 Track B2: bounded exponential cooldown circuit breaker replacing permanent
+// batch_coalesce_disabled_. Auto-probes (half-open) after cooldown and resets on success.
+class BatchCircuitBreaker {
+public:
+    explicit BatchCircuitBreaker(uint64_t threshold = 3,
+                                 uint64_t base_cooldown_ms = 5000,
+                                 uint64_t max_cooldown_ms = 60000) noexcept
+        : threshold_(std::max<uint64_t>(1, threshold)),
+          base_cooldown_ms_(std::max<uint64_t>(1, base_cooldown_ms)),
+          max_cooldown_ms_(std::max<uint64_t>(base_cooldown_ms_, max_cooldown_ms)) {}
+
+    bool allow(uint64_t now_ms) const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return cooldown_until_ms_ == 0 || now_ms >= cooldown_until_ms_;
+    }
+
+    // Returns true when this failure opened or extended a temporary cooldown (never permanent).
+    bool record_failure(uint64_t now_ms) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ++fail_streak_;
+        ++transient_fallbacks_;
+        if (fail_streak_ < threshold_) return false;
+        const uint64_t shift = std::min<uint64_t>(fail_streak_ - threshold_, 4u);
+        uint64_t cd = base_cooldown_ms_;
+        for (uint64_t i = 0; i < shift; ++i) {
+            if (cd >= max_cooldown_ms_ / 2u) {
+                cd = max_cooldown_ms_;
+                break;
+            }
+            cd *= 2u;
+        }
+        current_cooldown_ms_ = std::min(cd, max_cooldown_ms_);
+        cooldown_until_ms_ = now_ms + current_cooldown_ms_;
+        return true;
+    }
+
+    void record_success() noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cooldown_until_ms_ != 0 || fail_streak_ >= threshold_) {
+            ++recoveries_;
+        }
+        fail_streak_ = 0;
+        current_cooldown_ms_ = 0;
+        cooldown_until_ms_ = 0;
+    }
+
+    bool cooldown_active(uint64_t now_ms) const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return cooldown_until_ms_ != 0 && now_ms < cooldown_until_ms_;
+    }
+
+    uint64_t cooldown_remaining_ms(uint64_t now_ms) const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cooldown_until_ms_ == 0 || now_ms >= cooldown_until_ms_) return 0;
+        return cooldown_until_ms_ - now_ms;
+    }
+
+    uint64_t fail_streak() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return fail_streak_;
+    }
+    uint64_t transient_fallbacks() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return transient_fallbacks_;
+    }
+    uint64_t recoveries() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return recoveries_;
+    }
+
+private:
+    const uint64_t threshold_;
+    const uint64_t base_cooldown_ms_;
+    const uint64_t max_cooldown_ms_;
+    mutable std::mutex mtx_;
+    uint64_t fail_streak_ = 0;
+    uint64_t transient_fallbacks_ = 0;
+    uint64_t recoveries_ = 0;
+    uint64_t current_cooldown_ms_ = 0;
+    uint64_t cooldown_until_ms_ = 0;
+};
+
+// Wave-82 Track B2: thread-safe batch telemetry exposed via /api/stats and per-request timings.
+class BatchTelemetryCounters {
+public:
+    void record_eligible() noexcept { eligible_requests_.fetch_add(1, std::memory_order_relaxed); }
+    void record_batched(double avg_b, double coalesce_wait_ms) noexcept {
+        batched_requests_.fetch_add(1, std::memory_order_relaxed);
+        add_batch_size_sample(avg_b);
+        add_coalesce_wait(coalesce_wait_ms);
+    }
+    void record_solo(const std::string& reason, double coalesce_wait_ms = 0.0) {
+        solo_requests_.fetch_add(1, std::memory_order_relaxed);
+        add_batch_size_sample(1.0);
+        add_coalesce_wait(coalesce_wait_ms);
+        if (!reason.empty() && reason != "none") {
+            std::lock_guard<std::mutex> lk(reasons_mtx_);
+            non_batch_reasons_[reason] += 1;
+            last_non_batch_reason_ = reason;
+        }
+    }
+    void record_fallback() noexcept { fallback_count_.fetch_add(1, std::memory_order_relaxed); }
+    void record_preemption() noexcept { preemptions_.fetch_add(1, std::memory_order_relaxed); }
+    void record_batch_step(int B, double step_us) noexcept {
+        if (B <= 0) return;
+        total_batch_tokens_.fetch_add(static_cast<uint64_t>(B), std::memory_order_relaxed);
+        if (step_us > 0.0) {
+            total_batch_decode_us_.fetch_add(static_cast<uint64_t>(step_us), std::memory_order_relaxed);
+        }
+    }
+    void set_active_slots(int slots) noexcept {
+        active_slots_.store(std::max(0, slots), std::memory_order_relaxed);
+    }
+    void set_last_batch_mode(bool is_hetero, int peak_b) noexcept {
+        last_mode_hetero_.store(is_hetero, std::memory_order_relaxed);
+        last_peak_batch_.store(std::max(1, peak_b), std::memory_order_relaxed);
+    }
+
+    double batch_size_avg() const noexcept {
+        const uint64_t n = batch_size_samples_.load(std::memory_order_relaxed);
+        if (n == 0) return 1.0;
+        return static_cast<double>(sum_batch_size_milli_.load(std::memory_order_relaxed)) /
+               (static_cast<double>(n) * 1000.0);
+    }
+
+    double batch_agg_tok_s() const noexcept {
+        const uint64_t us = total_batch_decode_us_.load(std::memory_order_relaxed);
+        if (us == 0) return 0.0;
+        return static_cast<double>(total_batch_tokens_.load(std::memory_order_relaxed)) /
+               (static_cast<double>(us) / 1e6);
+    }
+
+    double coalesce_wait_ms_avg() const noexcept {
+        const uint64_t n = coalesce_wait_samples_.load(std::memory_order_relaxed);
+        if (n == 0) return 0.0;
+        return (static_cast<double>(total_coalesce_wait_us_.load(std::memory_order_relaxed)) / 1000.0) /
+               static_cast<double>(n);
+    }
+
+    nlohmann::json to_json(bool enabled,
+                           bool studio_enabled,
+                           int max_slots,
+                           const BatchCircuitBreaker& cb,
+                           uint64_t now_ms) const {
+        nlohmann::json reasons = nlohmann::json::object();
+        std::string last_reason;
+        {
+            std::lock_guard<std::mutex> lk(reasons_mtx_);
+            for (const auto& kv : non_batch_reasons_) {
+                reasons[kv.first] = kv.second;
+            }
+            last_reason = last_non_batch_reason_;
+        }
+        const int cur_active = active_slots_.load(std::memory_order_relaxed);
+        const int mode_b = (cur_active > 0) ? cur_active : last_peak_batch_.load(std::memory_order_relaxed);
+        return {
+            {"enabled", enabled},
+            {"studio_batch_enabled", studio_enabled},
+            {"mode", format_batch_mode(last_mode_hetero_.load(std::memory_order_relaxed), mode_b)},
+            {"active_slots", cur_active},
+            {"max_slots", max_slots},
+            {"eligible_requests", eligible_requests_.load(std::memory_order_relaxed)},
+            {"batched_requests", batched_requests_.load(std::memory_order_relaxed)},
+            {"solo_requests", solo_requests_.load(std::memory_order_relaxed)},
+            {"batch_size_avg", batch_size_avg()},
+            {"batch_agg_tok_s", batch_agg_tok_s()},
+            {"coalesce_wait_ms_avg", coalesce_wait_ms_avg()},
+            {"fallback_count", fallback_count_.load(std::memory_order_relaxed)},
+            {"preemptions", preemptions_.load(std::memory_order_relaxed)},
+            {"cooldown_active", cb.cooldown_active(now_ms)},
+            {"fail_streak", cb.fail_streak()},
+            {"cooldown_remaining_ms", cb.cooldown_remaining_ms(now_ms)},
+            {"recoveries", cb.recoveries()},
+            {"non_batch_reasons", std::move(reasons)},
+            {"last_non_batch_reason", last_reason.empty() ? "none" : last_reason}
+        };
+    }
+
+private:
+    void add_batch_size_sample(double b) noexcept {
+        const uint64_t milli = static_cast<uint64_t>(std::max(1000.0, b * 1000.0));
+        sum_batch_size_milli_.fetch_add(milli, std::memory_order_relaxed);
+        batch_size_samples_.fetch_add(1, std::memory_order_relaxed);
+    }
+    void add_coalesce_wait(double ms) noexcept {
+        if (ms < 0.0) ms = 0.0;
+        total_coalesce_wait_us_.fetch_add(static_cast<uint64_t>(ms * 1000.0), std::memory_order_relaxed);
+        coalesce_wait_samples_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    std::atomic<uint64_t> eligible_requests_{0};
+    std::atomic<uint64_t> batched_requests_{0};
+    std::atomic<uint64_t> solo_requests_{0};
+    std::atomic<uint64_t> fallback_count_{0};
+    std::atomic<uint64_t> preemptions_{0};
+    std::atomic<uint64_t> sum_batch_size_milli_{0};
+    std::atomic<uint64_t> batch_size_samples_{0};
+    std::atomic<uint64_t> total_batch_tokens_{0};
+    std::atomic<uint64_t> total_batch_decode_us_{0};
+    std::atomic<uint64_t> total_coalesce_wait_us_{0};
+    std::atomic<uint64_t> coalesce_wait_samples_{0};
+    std::atomic<int> active_slots_{0};
+    std::atomic<bool> last_mode_hetero_{false};
+    std::atomic<int> last_peak_batch_{1};
+    mutable std::mutex reasons_mtx_;
+    std::unordered_map<std::string, uint64_t> non_batch_reasons_;
+    std::string last_non_batch_reason_;
+};
+
+// Safe numerically stable top-1 probability helper for per-slot entropy early exit.
+inline float compute_top1_prob_from_logits(const float* logits, int vocab_size) noexcept {
+    if (!logits || vocab_size <= 0) return -1.0f;
+    float max_l = logits[0];
+    for (int i = 1; i < vocab_size; ++i) {
+        if (logits[i] > max_l) max_l = logits[i];
+    }
+    if (!std::isfinite(max_l)) return -1.0f;
+    double sum = 0.0;
+    for (int i = 0; i < vocab_size; ++i) {
+        sum += std::exp(static_cast<double>(logits[i] - max_l));
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return -1.0f;
+    return static_cast<float>(1.0 / sum);
 }
 
 // ============================================================================
@@ -7952,9 +8312,16 @@ struct HeteroFinishInfo {
     bool preempted = false;
     bool console_aborted = false;
     double queue_ms = 0.0;
+    double coalesce_wait_ms = 0.0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     int batch_size = 1;
+    double batch_size_avg = 1.0;
+    double batch_agg_tok_s = 0.0;
+    std::string batch_mode = "solo";
+    std::string non_batch_reason;
+    int think_tokens = 0;
+    bool think_forced = false;
     uint64_t batch_steps = 0;
     size_t batch_shared_prefix_len = 0;
     size_t prefix_hit = 0;
@@ -8055,6 +8422,14 @@ public:
     bool stop_requested() const noexcept { return stop_.load(std::memory_order_acquire); }
     bool finished() const noexcept { return closed_.load(std::memory_order_acquire); }
 
+    // Consumer-side request to close [THINK] on this slot only without aborting sibling slots.
+    void request_force_close_think() noexcept {
+        force_close_think_.store(true, std::memory_order_release);
+    }
+    bool consume_force_close_think() noexcept {
+        return force_close_think_.exchange(false, std::memory_order_acq_rel);
+    }
+
     // Producer terminal transition: queued token events remain drainable in
     // FIFO order before WaitStatus::Finished is reported.
     void set_finished(HeteroFinishInfo info) {
@@ -8102,6 +8477,7 @@ private:
     std::atomic<bool> closed_{false};
     std::atomic<bool> abort_{false};
     std::atomic<bool> stop_{false};
+    std::atomic<bool> force_close_think_{false};
     HeteroFinishInfo finish_{};
 };
 
@@ -8128,6 +8504,7 @@ public:
         RequestPriority priority = RequestPriority::Normal;
         uint64_t seq = 0;
         std::chrono::steady_clock::time_point enqueued_at{};
+        std::string session_key;
     };
 
     struct SlotState {
@@ -8137,6 +8514,7 @@ public:
         int prefilled = 0;
         RequestPriority priority = RequestPriority::Normal;
         uint64_t seq = 0;
+        std::string session_key;
     };
 
     struct Chunk {
@@ -8164,15 +8542,17 @@ public:
     }
 
     uint64_t enqueue(uint64_t rid, int prompt_tokens, RequestPriority priority,
-                     std::chrono::steady_clock::time_point now) {
+                     std::chrono::steady_clock::time_point now,
+                     std::string session_key = {}) {
         PendingJob p;
         p.rid = rid;
         p.prompt_tokens = std::max(0, prompt_tokens);
         p.priority = priority;
         p.seq = ++next_seq_;
         p.enqueued_at = now;
-        pending_.push_back(p);
-        return p.seq;
+        p.session_key = std::move(session_key);
+        pending_.push_back(std::move(p));
+        return pending_.back().seq;
     }
 
     int pending_count() const noexcept { return static_cast<int>(pending_.size()); }
@@ -8203,6 +8583,15 @@ public:
             if (opt_.srpt_aging_ms <= 0) return false;
             return now - p.enqueued_at >= std::chrono::milliseconds(opt_.srpt_aging_ms);
         };
+        auto active_for_session = [&](const std::string& sk) -> int {
+            if (sk.empty()) return 0;
+            int cnt = 0;
+            for (int i = 0; i < opt_.max_slots; ++i) {
+                const SlotState& st = slots_[static_cast<size_t>(i)];
+                if (st.phase != Phase::Free && st.session_key == sk) ++cnt;
+            }
+            return cnt;
+        };
         size_t best = 0;
         bool best_aged = is_aged(pending_[0]);
         for (size_t i = 1; i < pending_.size(); ++i) {
@@ -8216,6 +8605,11 @@ public:
                 better = p.seq < b.seq; // FIFO among overdue waiters
             } else if (p.priority != b.priority) {
                 better = static_cast<int>(p.priority) < static_cast<int>(b.priority);
+            } else if (!p.session_key.empty() && !b.session_key.empty() &&
+                       p.session_key != b.session_key &&
+                       active_for_session(p.session_key) != active_for_session(b.session_key)) {
+                // X-MegaSlot-Session fairness: prefer the session with fewer active slots.
+                better = active_for_session(p.session_key) < active_for_session(b.session_key);
             } else if (p.prompt_tokens != b.prompt_tokens) {
                 better = p.prompt_tokens < b.prompt_tokens;
             } else {
@@ -8227,7 +8621,7 @@ public:
             }
         }
 
-        const PendingJob job = pending_[best];
+        const PendingJob job = std::move(pending_[best]);
         pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(best));
         SlotState& s = slots_[static_cast<size_t>(free_slot)];
         s = SlotState{};
@@ -8237,6 +8631,7 @@ public:
         s.prefilled = 0;
         s.priority = job.priority;
         s.seq = job.seq;
+        s.session_key = job.session_key;
         return free_slot;
     }
 
@@ -8356,6 +8751,43 @@ public:
     int slot_prefilled(int slot) const noexcept {
         const SlotState* s = slot_state(slot);
         return s ? s->prefilled : 0;
+    }
+    RequestPriority slot_priority(int slot) const noexcept {
+        const SlotState* s = slot_state(slot);
+        return s ? s->priority : RequestPriority::Background;
+    }
+    const std::string& slot_session_key(int slot) const noexcept {
+        static const std::string kEmpty;
+        const SlotState* s = slot_state(slot);
+        return s ? s->session_key : kEmpty;
+    }
+    // Highest priority among waiting pending jobs (Background when empty).
+    RequestPriority highest_pending_priority() const noexcept {
+        RequestPriority best = RequestPriority::Background;
+        for (const auto& p : pending_) {
+            if (static_cast<int>(p.priority) < static_cast<int>(best)) best = p.priority;
+        }
+        return best;
+    }
+    // Returns the lowest-priority occupied slot strictly lower than incoming_prio (newest first),
+    // or -1 if none can be preempted.
+    int find_preemptable_slot(RequestPriority incoming_prio) const noexcept {
+        int victim = -1;
+        for (int i = 0; i < opt_.max_slots; ++i) {
+            const SlotState& s = slots_[static_cast<size_t>(i)];
+            if (s.phase == Phase::Free) continue;
+            if (static_cast<int>(s.priority) <= static_cast<int>(incoming_prio)) continue;
+            if (victim < 0) {
+                victim = i;
+                continue;
+            }
+            const SlotState& v = slots_[static_cast<size_t>(victim)];
+            if (static_cast<int>(s.priority) > static_cast<int>(v.priority) ||
+                (s.priority == v.priority && s.seq > v.seq)) {
+                victim = i;
+            }
+        }
+        return victim;
     }
     const std::array<SlotState, kMaxSlots>& slots() const noexcept { return slots_; }
     const std::vector<PendingJob>& pending_jobs() const noexcept { return pending_; }
@@ -8524,14 +8956,963 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<Cohort>> cohorts_;
 };
 
-// W19-R4 (2d): scheduler / batch provenance fields shared by every `timings` JSON object.
+// W19-R4 (2d) + Wave-82 Track B2: scheduler / batch provenance fields shared by every `timings` JSON object.
 inline void append_batch_timing_json(nlohmann::json& timings, const NemoChonkGenResult& res) {
     timings["queue_ms"] = res.queue_ms;
     timings["park_ms"] = res.park_ms;
+    timings["coalesce_wait_ms"] = res.coalesce_wait_ms;
     timings["batch_size"] = res.batch_size;
+    timings["batch_size_avg"] = res.batch_size_avg;
     timings["batch_steps"] = res.batch_steps;
+    timings["batch_agg_tok_s"] = res.batch_agg_tok_s;
+    timings["batch_mode"] = res.batch_mode.empty() ? "solo" : res.batch_mode;
     timings["batch_shared_prefix_len"] = res.batch_shared_prefix_len;
+    timings["non_batch_reason"] = res.non_batch_reason.empty() ? "none" : res.non_batch_reason;
 }
+
+// ============================================================================
+// Wave-82 Track B2: Mockable continuous heterogeneous streaming batch runner.
+// Templated over `Backend` so Track B1's W49A multi-slot engine plugs straight
+// in AND CPU ASan/UBSan tests drive real 4-slot concurrent streaming agents
+// with zero GPU dependency.
+// ============================================================================
+template <typename Backend>
+class HeteroStreamBatchRunner {
+public:
+    struct Options {
+        int max_slots = 4;
+        int slot_cap = 0;
+        int prefill_chunk_tokens = 1024;
+        int mailbox_capacity = 64;
+        int mailbox_resume_watermark = 16;
+        bool studio_mode = false;
+        int coalesce_ms_override = -1; // >= 0 overrides NEFON_BATCH_COALESCE_MS
+    };
+
+    struct Request {
+        uint64_t rid = 0;
+        std::vector<int64_t> prompt;
+        NemoChonkGenParams params;
+        uint64_t rng_state = 0;
+        int max_new = 0;
+        bool greedy = true;
+        bool has_tools = false;
+        bool start_in_think = false;
+        std::string session_key;
+        RequestEffortPlan effort_plan;
+        int32_t banned_tok = -1;
+        std::vector<int32_t> bias_ids;
+        std::vector<float> bias_vals;
+        // Per-slot thinking / nowait / early-exit state (isolated per slot).
+        bool think_enabled = false;
+        int think_limit = -1; // -1 = unlimited, 0 = zero-think immediate close, >0 = cap
+        int64_t think_open_id = 34;
+        int64_t think_close_id = 35;
+        int64_t tool_calls_id = -1;
+        std::vector<int64_t> think_close_toks;
+        std::vector<int64_t> early_close_toks;
+        float nowait_bias = 0.0f;
+        float think_close_ramp = 0.0f;
+        std::vector<int32_t> hesitation_ids;
+        float mtp_think_exit_prob = 0.0f;
+        float entropy_think_exit = 0.0f;
+        int think_exit_min_tokens = 32;
+        int think_exit_steps = 8;
+    };
+
+    HeteroStreamBatchRunner(Backend& backend, Options opt)
+        : backend_(backend), opt_(normalize_options(opt)),
+          scheduler_(make_scheduler_options(opt_)) {}
+
+    ~HeteroStreamBatchRunner() { stop(); }
+
+    HeteroStreamBatchRunner(const HeteroStreamBatchRunner&) = delete;
+    HeteroStreamBatchRunner& operator=(const HeteroStreamBatchRunner&) = delete;
+
+    void start() {
+        std::lock_guard<std::mutex> lk(stop_mtx_);
+        if (!thread_.joinable()) {
+            thread_ = std::thread([this]() { run_loop(); });
+        }
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> lk(stop_mtx_);
+        if (stop_called_) return;
+        stop_called_ = true;
+        stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> qlk(mu_);
+            for (const auto& mb : live_mailboxes_) {
+                if (mb) mb->request_abort();
+            }
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        {
+            std::lock_guard<std::mutex> qlk(mu_);
+            for (const auto& mb : live_mailboxes_) {
+                if (!mb || mb->finished()) continue;
+                HeteroFinishInfo fi;
+                fi.finish_reason = "stop";
+                fi.aborted = true;
+                fi.error = "server stopping";
+                mb->set_finished(std::move(fi));
+            }
+            live_mailboxes_.clear();
+            pending_.clear();
+        }
+        jobs_.clear();
+        scheduler_.reset();
+        active_slot_count_.store(0, std::memory_order_relaxed);
+    }
+
+    bool submit(Request&& req, std::shared_ptr<SlotMailbox>& out_mailbox) {
+        if (stop_.load(std::memory_order_acquire)) return false;
+        auto mb = std::make_shared<SlotMailbox>(
+            static_cast<size_t>(opt_.mailbox_capacity),
+            static_cast<size_t>(opt_.mailbox_resume_watermark));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_.load(std::memory_order_acquire) || pending_.size() >= kMaxPending) {
+                return false;
+            }
+            if (backend_.has_any_runtime_lora()) {
+                if (lora_phase_locked_ && lora_expect_think_ != req.start_in_think) {
+                    return false;
+                }
+                lora_phase_locked_ = true;
+                lora_expect_think_ = req.start_in_think;
+            }
+            Pending p;
+            p.req = std::move(req);
+            p.mailbox = mb;
+            p.enq_tp = Clock::now();
+            pending_.push_back(std::move(p));
+            live_mailboxes_.insert(mb);
+        }
+        cv_.notify_all();
+        out_mailbox = std::move(mb);
+        return true;
+    }
+
+    bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
+    int active_slot_count() const noexcept { return active_slot_count_.load(std::memory_order_relaxed); }
+
+private:
+    static constexpr size_t kMaxPending = 32;
+    using Clock = std::chrono::steady_clock;
+
+    static Options normalize_options(Options o) {
+        o.max_slots = std::clamp(o.max_slots, 1, HeteroBatchScheduler::kMaxSlots);
+        o.prefill_chunk_tokens = std::clamp(o.prefill_chunk_tokens, 512, 2048);
+        o.mailbox_capacity = std::clamp(o.mailbox_capacity, 8, 1024);
+        o.mailbox_resume_watermark =
+            std::clamp(o.mailbox_resume_watermark, 1, std::max(1, o.mailbox_capacity - 1));
+        return o;
+    }
+
+    static HeteroBatchScheduler::Options make_scheduler_options(const Options& o) {
+        HeteroBatchScheduler::Options so;
+        so.max_slots = o.max_slots;
+        so.prefill_chunk_tokens = o.prefill_chunk_tokens;
+        so.srpt_aging_ms = 2000;
+        return so;
+    }
+
+    static uint64_t hetero_splitmix64(uint64_t& x) noexcept {
+        uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    static double ms_between(Clock::time_point a, Clock::time_point b) noexcept {
+        return std::max(0.0, std::chrono::duration<double, std::milli>(b - a).count());
+    }
+
+    static double us_between(Clock::time_point a, Clock::time_point b) noexcept {
+        return std::max(0.0, std::chrono::duration<double, std::micro>(b - a).count());
+    }
+
+    int resolve_coalesce_ms() const noexcept {
+        if (opt_.coalesce_ms_override >= 0) {
+            return std::min(opt_.coalesce_ms_override, kBatchCoalesceMaxMs);
+        }
+        return resolve_batch_coalesce_ms();
+    }
+
+    struct Pending {
+        Request req;
+        std::shared_ptr<SlotMailbox> mailbox;
+        Clock::time_point enq_tp{};
+        double coalesce_wait_ms = 0.0;
+    };
+
+    struct ActiveSlot {
+        Request req;
+        std::shared_ptr<SlotMailbox> mailbox;
+        int slot = -1;
+        int suffix_len = 0;
+        int64_t pending_input = 0;
+        int emitted = 0;
+        int max_new = 0;
+        bool greedy = true;
+        uint64_t rng = 0;
+        bool prefill_done = false;
+        double prefill_ms = 0.0;
+        double coalesce_wait_ms = 0.0;
+        double queue_ms = 0.0;
+        Clock::time_point enq_tp{};
+        Clock::time_point admit_tp{};
+        Clock::time_point prefill_start_tp{};
+        Clock::time_point decode_start_tp{};
+        Clock::time_point stalled_since{};
+        size_t stalled_depth = 0;
+        uint64_t steps = 0;
+        int observed_batch = 1;
+        uint64_t batch_size_sum = 0;
+        uint64_t batch_tok_sum = 0;
+        double batch_decode_us_sum = 0.0;
+        bool has_deferred = false;
+        int64_t deferred_tok = -1;
+        std::shared_ptr<const TokenLogprobEntry> deferred_lp;
+        bool finish_after_deferred = false;
+        int32_t banned_tok = -1;
+        std::vector<int32_t> bias_ids;
+        std::vector<float> bias_vals;
+        std::unordered_map<int32_t, int32_t> pen_counts;
+        // Per-slot thinking / nowait / early-exit state (never shared across slots).
+        bool think_enabled = false;
+        bool in_think = false;
+        bool think_fired = false;
+        int think_used = 0;
+        int think_limit = -1;
+        int64_t think_open_id = 34;
+        int64_t think_close_id = 35;
+        int64_t tool_calls_id = -1;
+        std::vector<int64_t> think_close_toks;
+        std::vector<int64_t> early_close_toks;
+        std::vector<int64_t> force_toks;
+        size_t force_pos = 0;
+        std::vector<int32_t> hesitation_ids;
+        NoWaitBiasController nowait{};
+        ThinkEarlyExitController early_exit{};
+    };
+
+    Backend& backend_;
+    Options opt_;
+    HeteroBatchScheduler scheduler_;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> active_slot_count_{0};
+    std::deque<Pending> pending_;
+    std::unordered_set<std::shared_ptr<SlotMailbox>> live_mailboxes_;
+    bool lora_phase_locked_ = false;
+    bool lora_expect_think_ = false;
+
+    // Runner-thread-only state.
+    std::unordered_map<uint64_t, Pending> jobs_;
+    std::array<std::unique_ptr<ActiveSlot>, HeteroBatchScheduler::kMaxSlots> active_{};
+    double batch_lease_queue_ms_ = 0.0;
+
+    std::mutex stop_mtx_;
+    std::thread thread_;
+    bool stop_called_ = false;
+
+    void refresh_active_count() noexcept {
+        int n = 0;
+        for (const auto& s : active_) {
+            if (s) ++n;
+        }
+        active_slot_count_.store(n, std::memory_order_relaxed);
+        backend_.set_active_slots(n);
+    }
+
+    void finish_unadmitted_mailbox(const std::shared_ptr<SlotMailbox>& mb,
+                                   bool aborted,
+                                   bool preempted = false,
+                                   const char* err = nullptr,
+                                   double coalesce_wait_ms = 0.0) {
+        if (!mb) return;
+        HeteroFinishInfo fi;
+        fi.finish_reason = "stop";
+        fi.aborted = aborted;
+        fi.preempted = preempted;
+        fi.coalesce_wait_ms = coalesce_wait_ms;
+        if (err && err[0]) fi.error = err;
+        mb->set_finished(std::move(fi));
+        std::lock_guard<std::mutex> lk(mu_);
+        live_mailboxes_.erase(mb);
+    }
+
+    void finalize_slot(int slot, const char* reason, bool aborted, bool preempted = false,
+                       const std::string& error = {}, bool reset_hw = true) {
+        if (slot < 0 || slot >= HeteroBatchScheduler::kMaxSlots) return;
+        auto& ptr = active_[static_cast<size_t>(slot)];
+        if (!ptr) {
+            scheduler_.finish_slot(slot);
+            refresh_active_count();
+            return;
+        }
+        ActiveSlot& s = *ptr;
+        const bool was_prefilled = s.prefill_done;
+        HeteroFinishInfo fi;
+        fi.finish_reason = (reason && reason[0]) ? reason : "stop";
+        fi.error = error;
+        fi.aborted = aborted;
+        fi.preempted = preempted;
+        fi.coalesce_wait_ms = s.coalesce_wait_ms;
+        fi.queue_ms = s.queue_ms + ms_between(s.enq_tp, s.admit_tp);
+        if (s.prefill_done) {
+            fi.prefill_ms = s.prefill_ms;
+            fi.decode_ms = ms_between(s.decode_start_tp, Clock::now());
+        }
+        fi.batch_size = std::max(1, s.observed_batch);
+        fi.batch_size_avg = (s.steps > 0)
+            ? (static_cast<double>(s.batch_size_sum) / static_cast<double>(s.steps))
+            : 1.0;
+        fi.batch_agg_tok_s = (s.batch_decode_us_sum > 0.0)
+            ? (static_cast<double>(s.batch_tok_sum) / (s.batch_decode_us_sum / 1e6))
+            : 0.0;
+        fi.batch_mode = format_batch_mode(true, fi.batch_size);
+        fi.batch_steps = s.steps;
+        fi.batch_shared_prefix_len = 0;
+        fi.prefix_hit = 0;
+        fi.think_tokens = s.think_used;
+        fi.think_forced = s.think_fired;
+        fi.final_rng = s.rng;
+        fi.has_final_rng = true;
+        if (preempted) backend_.record_preemption();
+        s.mailbox->set_finished(std::move(fi));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            live_mailboxes_.erase(s.mailbox);
+        }
+        scheduler_.finish_slot(slot);
+        ptr.reset();
+        refresh_active_count();
+        if (reset_hw && was_prefilled) {
+            if constexpr (requires { backend_.reset_slot(slot); }) {
+                try {
+                    backend_.reset_slot(slot);
+                } catch (...) {
+                    backend_.record_batch_failure();
+                }
+            }
+        }
+    }
+
+    bool any_active() const noexcept {
+        for (const auto& s : active_) {
+            if (s) return true;
+        }
+        return false;
+    }
+
+    void take_pending_snapshot(bool stamp_wait_from_enqueue) {
+        std::deque<Pending> incoming;
+        const auto snap_tp = Clock::now();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            incoming.swap(pending_);
+        }
+        for (auto& p : incoming) {
+            if (!p.mailbox || stop_.load(std::memory_order_acquire) ||
+                p.mailbox->abort_requested() || p.mailbox->stop_requested()) {
+                if (p.mailbox) {
+                    finish_unadmitted_mailbox(
+                        p.mailbox,
+                        stop_.load(std::memory_order_acquire) || p.mailbox->abort_requested(),
+                        false,
+                        (stop_.load(std::memory_order_acquire) || p.mailbox->abort_requested())
+                            ? "cancelled before admission" : nullptr,
+                        p.coalesce_wait_ms);
+                }
+                continue;
+            }
+            if (stamp_wait_from_enqueue) {
+                p.coalesce_wait_ms = ms_between(p.enq_tp, snap_tp);
+            }
+            const uint64_t rid = p.req.rid;
+            const int prompt_tokens = static_cast<int>(p.req.prompt.size());
+            const RequestPriority prio = p.req.params.priority;
+            const Clock::time_point enq_tp = p.enq_tp;
+            std::string sk = p.req.session_key;
+            if (jobs_.find(rid) != jobs_.end()) {
+                finish_unadmitted_mailbox(p.mailbox, true, false, "duplicate request id", p.coalesce_wait_ms);
+                continue;
+            }
+            jobs_.emplace(rid, std::move(p));
+            scheduler_.enqueue(rid, prompt_tokens, prio, enq_tp, std::move(sk));
+        }
+    }
+
+    bool maybe_preempt_for_pending() {
+        if (!opt_.studio_mode || scheduler_.pending_count() == 0 || scheduler_.free_slot_count() > 0) {
+            return false;
+        }
+        const RequestPriority top_prio = scheduler_.highest_pending_priority();
+        const int victim = scheduler_.find_preemptable_slot(top_prio);
+        if (victim < 0) return false;
+        finalize_slot(victim, "stop", true, true, {});
+        return true;
+    }
+
+    bool admit_slots() {
+        bool progress = false;
+        for (;;) {
+            (void)maybe_preempt_for_pending();
+            const int slot = scheduler_.admit_next(Clock::now());
+            if (slot < 0) break;
+            const uint64_t rid = scheduler_.slot_rid(slot);
+            auto it = jobs_.find(rid);
+            if (it == jobs_.end()) {
+                scheduler_.finish_slot(slot);
+                continue;
+            }
+            Pending job = std::move(it->second);
+            jobs_.erase(it);
+            if (!job.mailbox || job.mailbox->abort_requested() || job.mailbox->stop_requested() ||
+                stop_.load(std::memory_order_acquire)) {
+                if (job.mailbox) {
+                    finish_unadmitted_mailbox(
+                        job.mailbox,
+                        stop_.load(std::memory_order_acquire) || job.mailbox->abort_requested(),
+                        false,
+                        "cancelled before admission",
+                        job.coalesce_wait_ms);
+                }
+                scheduler_.finish_slot(slot);
+                progress = true;
+                continue;
+            }
+            auto s = std::make_unique<ActiveSlot>();
+            s->slot = slot;
+            s->enq_tp = job.enq_tp;
+            s->admit_tp = Clock::now();
+            s->coalesce_wait_ms = job.coalesce_wait_ms;
+            s->queue_ms = batch_lease_queue_ms_;
+            s->mailbox = job.mailbox;
+            s->greedy = job.req.greedy;
+            s->max_new = std::max(1, job.req.max_new);
+            s->rng = job.req.rng_state;
+            s->banned_tok = job.req.banned_tok;
+            s->bias_ids = std::move(job.req.bias_ids);
+            s->bias_vals = std::move(job.req.bias_vals);
+            s->think_enabled = job.req.think_enabled;
+            s->in_think = job.req.start_in_think && job.req.think_enabled;
+            s->think_limit = job.req.think_limit;
+            s->think_open_id = job.req.think_open_id;
+            s->think_close_id = job.req.think_close_id;
+            s->tool_calls_id = job.req.has_tools ? job.req.tool_calls_id : -1;
+            s->think_close_toks = std::move(job.req.think_close_toks);
+            s->early_close_toks = std::move(job.req.early_close_toks);
+            s->hesitation_ids = std::move(job.req.hesitation_ids);
+            s->nowait.nowait_bias = std::max(0.0f, job.req.nowait_bias);
+            s->nowait.think_close_ramp = std::max(0.0f, job.req.think_close_ramp);
+            s->nowait.think_close_id = static_cast<int32_t>(s->think_close_id);
+            s->nowait.hesitation_ids = s->hesitation_ids.empty() ? nullptr : &s->hesitation_ids;
+            s->early_exit.mtp_think_exit_prob = job.req.mtp_think_exit_prob;
+            s->early_exit.entropy_think_exit = job.req.entropy_think_exit;
+            s->early_exit.min_think_tokens = job.req.think_exit_min_tokens;
+            s->early_exit.entropy_steps = job.req.think_exit_steps;
+            s->early_exit.think_close_id = s->think_close_id;
+            s->req = std::move(job.req);
+            active_[static_cast<size_t>(slot)] = std::move(s);
+            refresh_active_count();
+            progress = true;
+        }
+        return progress;
+    }
+
+    bool service_slots() {
+        bool progress = false;
+        for (int slot = 0; slot < HeteroBatchScheduler::kMaxSlots; ++slot) {
+            auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr) continue;
+            ActiveSlot& s = *ptr;
+            if (s.mailbox->abort_requested()) {
+                finalize_slot(slot, "stop", true, false, "client aborted");
+                progress = true;
+                continue;
+            }
+            if (s.mailbox->stop_requested()) {
+                finalize_slot(slot, "stop", false, false, {});
+                progress = true;
+                continue;
+            }
+            if (s.mailbox->consume_force_close_think() && s.in_think && s.force_toks.empty()) {
+                const auto& seq = !s.early_close_toks.empty() ? s.early_close_toks : s.think_close_toks;
+                if (!seq.empty()) {
+                    s.force_toks = seq;
+                    s.force_pos = 0;
+                    progress = true;
+                }
+            }
+            if (!s.prefill_done) continue;
+            const size_t depth = s.mailbox->size();
+            if (depth >= s.mailbox->capacity() ||
+                ((s.has_deferred || scheduler_.slot_phase(slot) == HeteroBatchScheduler::Phase::Paused) &&
+                 depth > s.mailbox->resume_watermark())) {
+                const auto now = Clock::now();
+                if (s.stalled_since == Clock::time_point{} || depth < s.stalled_depth)
+                    s.stalled_since = now;
+                s.stalled_depth = depth;
+                if (now - s.stalled_since >= std::chrono::seconds(60)) {
+                    finalize_slot(slot, "stop", true, false, "stream stalled for 60s");
+                    progress = true;
+                    continue;
+                }
+            } else {
+                s.stalled_since = {};
+            }
+            if (s.has_deferred) {
+                if (s.mailbox->can_resume() &&
+                    s.mailbox->try_push(s.deferred_tok, s.deferred_lp)) {
+                    s.has_deferred = false;
+                    s.deferred_lp.reset();
+                    s.emitted += 1;
+                    progress = true;
+                    if (s.finish_after_deferred) {
+                        finalize_slot(slot, "length", false, false, {});
+                        continue;
+                    }
+                    scheduler_.resume_slot(slot);
+                    if (s.mailbox->full()) scheduler_.pause_slot(slot);
+                }
+            } else if (scheduler_.slot_phase(slot) == HeteroBatchScheduler::Phase::Decoding) {
+                if (s.mailbox->full()) {
+                    scheduler_.pause_slot(slot);
+                    progress = true;
+                }
+            } else if (scheduler_.slot_phase(slot) == HeteroBatchScheduler::Phase::Paused) {
+                if (s.mailbox->can_resume()) {
+                    scheduler_.resume_slot(slot);
+                    progress = true;
+                }
+            }
+        }
+        return progress;
+    }
+
+    bool process_one_prefill() {
+        const int slot = scheduler_.next_prefill_slot();
+        if (slot < 0) return false;
+        auto& ptr = active_[static_cast<size_t>(slot)];
+        if (!ptr) {
+            scheduler_.finish_slot(slot);
+            refresh_active_count();
+            return true;
+        }
+        ActiveSlot& s = *ptr;
+        if (s.mailbox->abort_requested() || s.mailbox->stop_requested() ||
+            stop_.load(std::memory_order_acquire)) {
+            finalize_slot(slot, "stop",
+                          stop_.load(std::memory_order_acquire) || s.mailbox->abort_requested(),
+                          false, "cancelled before prefill");
+            return true;
+        }
+        const int n = static_cast<int>(s.req.prompt.size());
+        const int cap = backend_.slot_cap();
+        if (n < 2 || (cap > 0 && n - 1 > cap)) {
+            finalize_slot(slot, "stop", true, false, "prompt invalid for slot prefill");
+            return true;
+        }
+        s.prefill_start_tp = Clock::now();
+        try {
+            backend_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
+        } catch (const std::exception& e) {
+            backend_.record_batch_failure();
+            finalize_slot(slot, "stop", true, false, e.what());
+            return true;
+        } catch (...) {
+            backend_.record_batch_failure();
+            finalize_slot(slot, "stop", true, false, "prefill_into_slot failed");
+            return true;
+        }
+        const auto now = Clock::now();
+        s.prefill_ms = ms_between(s.prefill_start_tp, now);
+        s.prefill_done = true;
+        s.decode_start_tp = now;
+        s.suffix_len = n - 1;
+        s.pending_input = s.req.prompt.back();
+        // Zero-think request that entered in [THINK]: immediately queue close sequence.
+        if (s.think_enabled && s.in_think && s.think_limit == 0 && !s.think_close_toks.empty()) {
+            s.force_toks = s.think_close_toks;
+            s.force_pos = 0;
+        }
+        backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
+        scheduler_.complete_prefill(slot);
+        scheduler_.mark_decoding(slot);
+        return true;
+    }
+
+    void observe_slot_think_token(ActiveSlot& s, int64_t tok, bool is_forced) noexcept {
+        if (!s.think_enabled) return;
+        if (tok == s.think_open_id) {
+            s.in_think = true;
+        } else if (tok == s.think_close_id ||
+                   (s.tool_calls_id >= 0 && s.in_think && tok == s.tool_calls_id)) {
+            s.in_think = false;
+        } else if (s.in_think && !is_forced) {
+            ++s.think_used;
+        }
+    }
+
+    bool process_decode_step() {
+        std::vector<int> dec = scheduler_.decoding_slots();
+        size_t keep = 0;
+        for (size_t i = 0; i < dec.size(); ++i) {
+            const int slot = dec[i];
+            auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr) {
+                scheduler_.finish_slot(slot);
+                refresh_active_count();
+                continue;
+            }
+            ActiveSlot& s = *ptr;
+            if (!s.prefill_done || s.has_deferred || s.mailbox->full() ||
+                s.mailbox->abort_requested() || s.mailbox->stop_requested()) {
+                if (s.mailbox->full() && !s.has_deferred) scheduler_.pause_slot(slot);
+                continue;
+            }
+            dec[keep++] = slot;
+        }
+        dec.resize(keep);
+        if (dec.empty()) return false;
+
+        const int B = static_cast<int>(dec.size());
+        const int V = backend_.vocab_size();
+        std::vector<int32_t> slot_ids(static_cast<size_t>(B));
+        std::vector<int64_t> step_toks(static_cast<size_t>(B));
+        std::vector<int32_t> suffix_lens(static_cast<size_t>(B));
+        std::vector<NemoChonkSampleParams> row_sp(static_cast<size_t>(B));
+        std::vector<std::vector<int32_t>> pen_ids(static_cast<size_t>(B));
+        std::vector<std::vector<int32_t>> pen_counts(static_cast<size_t>(B));
+        std::vector<std::vector<int32_t>> step_bias_ids(static_cast<size_t>(B));
+        std::vector<std::vector<float>> step_bias_vals(static_cast<size_t>(B));
+        std::vector<int32_t> out_tokens(static_cast<size_t>(B), 0);
+        bool any_lp = false;
+        const bool any_runtime_lora = backend_.has_any_runtime_lora();
+        for (int b = 0; b < B; ++b) {
+            const int slot = dec[static_cast<size_t>(b)];
+            ActiveSlot& s = *active_[static_cast<size_t>(slot)];
+            const NemoChonkGenParams& p = s.req.params;
+            slot_ids[static_cast<size_t>(b)] = slot;
+            step_toks[static_cast<size_t>(b)] = s.pending_input;
+            suffix_lens[static_cast<size_t>(b)] = s.suffix_len;
+            if (any_runtime_lora && b == 0) {
+                backend_.set_lora_expect_think(s.req.start_in_think);
+            }
+            NemoChonkSampleParams sp{};
+            sp.temperature = s.greedy ? 0.0f : p.temperature;
+            sp.top_p = s.greedy ? 1.0f : p.top_p;
+            sp.min_p = s.greedy ? 0.0f : p.min_p;
+            sp.top_k = s.greedy ? 0 : p.top_k;
+            sp.repetition_penalty = p.repetition_penalty;
+            sp.presence_penalty = p.presence_penalty;
+            sp.frequency_penalty = p.frequency_penalty;
+            sp.rng_seed = s.greedy ? 0ULL : hetero_splitmix64(s.rng);
+            if (!s.pen_counts.empty()) {
+                pen_ids[static_cast<size_t>(b)].reserve(s.pen_counts.size());
+                pen_counts[static_cast<size_t>(b)].reserve(s.pen_counts.size());
+                for (const auto& kv : s.pen_counts) {
+                    pen_ids[static_cast<size_t>(b)].push_back(kv.first);
+                    pen_counts[static_cast<size_t>(b)].push_back(kv.second);
+                }
+                sp.penalty_token_ids = pen_ids[static_cast<size_t>(b)].data();
+                sp.penalty_token_counts = pen_counts[static_cast<size_t>(b)].data();
+                sp.num_penalty_tokens = static_cast<int>(pen_ids[static_cast<size_t>(b)].size());
+            }
+            // Per-slot NoWait hesitation bias & [/THINK] ramp (no-op outside [THINK]).
+            if (s.nowait.active_now(s.in_think, s.think_used, s.think_limit)) {
+                step_bias_ids[static_cast<size_t>(b)] = s.bias_ids;
+                step_bias_vals[static_cast<size_t>(b)] = s.bias_vals;
+                s.nowait.append_active_biases(
+                    s.in_think, s.think_used, s.think_limit, V, s.banned_tok,
+                    step_bias_ids[static_cast<size_t>(b)],
+                    step_bias_vals[static_cast<size_t>(b)]);
+                sp.logit_bias_ids = step_bias_ids[static_cast<size_t>(b)].data();
+                sp.logit_bias_vals = step_bias_vals[static_cast<size_t>(b)].data();
+                sp.num_logit_bias = static_cast<int>(step_bias_ids[static_cast<size_t>(b)].size());
+            } else {
+                sp.logit_bias_ids = s.bias_ids.empty() ? nullptr : s.bias_ids.data();
+                sp.logit_bias_vals = s.bias_vals.empty() ? nullptr : s.bias_vals.data();
+                sp.num_logit_bias = static_cast<int>(s.bias_ids.size());
+            }
+            row_sp[static_cast<size_t>(b)] = sp;
+            const bool need_early_logits =
+                s.early_exit.entropy_think_exit > 0.0f &&
+                s.early_exit.eligible(s.in_think, s.think_used);
+            any_lp = any_lp || p.return_logprobs || need_early_logits;
+        }
+
+        const auto step_t0 = Clock::now();
+        try {
+            backend_.forward_batch_decode(
+                slot_ids.data(), step_toks.data(), suffix_lens.data(),
+                /*shared_prefix_len=*/0, B,
+                /*all_greedy=*/false, row_sp.data(), out_tokens.data(), any_lp);
+        } catch (const std::exception& e) {
+            backend_.record_batch_failure();
+            for (int b = 0; b < B; ++b) {
+                finalize_slot(dec[static_cast<size_t>(b)], "stop", true, false, e.what());
+            }
+            return true;
+        } catch (...) {
+            backend_.record_batch_failure();
+            for (int b = 0; b < B; ++b) {
+                finalize_slot(dec[static_cast<size_t>(b)], "stop", true, false,
+                              "hetero batch decode failed");
+            }
+            return true;
+        }
+        const double step_us = us_between(step_t0, Clock::now());
+        backend_.record_batch_success();
+        backend_.record_batch_step(B, step_us);
+        backend_.set_last_batch_mode(true, B);
+
+        for (int b = 0; b < B; ++b) {
+            const int slot = dec[static_cast<size_t>(b)];
+            auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr) continue;
+            ActiveSlot& s = *ptr;
+            s.suffix_len += 1;
+            s.steps += 1;
+            s.observed_batch = std::max(s.observed_batch, B);
+            s.batch_size_sum += static_cast<uint64_t>(B);
+            s.batch_tok_sum += static_cast<uint64_t>(B);
+            s.batch_decode_us_sum += step_us;
+
+            int64_t tok = static_cast<int64_t>(out_tokens[static_cast<size_t>(b)]);
+            bool is_forced_tok = false;
+            std::shared_ptr<const TokenLogprobEntry> lp;
+
+            // Unemitted-candidate replacement for per-slot force-close sequences:
+            // preserves KV_IDs == Prompt + ConfirmedEmittedIDs strictly per slot.
+            if (!s.force_toks.empty()) {
+                if (s.force_pos < s.force_toks.size()) {
+                    tok = s.force_toks[s.force_pos++];
+                    is_forced_tok = true;
+                }
+                if (s.force_pos >= s.force_toks.size()) {
+                    s.force_toks.clear();
+                    s.force_pos = 0;
+                    s.in_think = false;
+                    s.think_fired = true;
+                    backend_.set_batch_slot_phase(slot, 2u);
+                }
+            }
+
+            if (!is_forced_tok &&
+                s.early_exit.entropy_think_exit > 0.0f &&
+                s.early_exit.eligible(s.in_think, s.think_used)) {
+                const float* row = backend_.host_verify_logits_row(b);
+                const float top1_p = compute_top1_prob_from_logits(row, V);
+                if (top1_p >= 0.0f &&
+                    s.early_exit.observe_top1_prob(s.in_think, s.think_used, top1_p) &&
+                    tok != s.think_close_id && !s.early_close_toks.empty()) {
+                    s.force_toks = s.early_close_toks;
+                    s.force_pos = 0;
+                    s.early_exit.reset();
+                    tok = s.force_toks[s.force_pos++];
+                    is_forced_tok = true;
+                    if (s.force_pos >= s.force_toks.size()) {
+                        s.force_toks.clear();
+                        s.force_pos = 0;
+                        s.in_think = false;
+                        s.think_fired = true;
+                        backend_.set_batch_slot_phase(slot, 2u);
+                    }
+                }
+            }
+
+            if (!is_forced_tok && backend_.is_stop_token(tok)) {
+                finalize_slot(slot, "stop", false, false, {});
+                continue;
+            }
+            if (!is_forced_tok && s.req.params.return_logprobs) {
+                const float* row = backend_.host_verify_logits_row(b);
+                if (row) {
+                    auto e = std::make_shared<TokenLogprobEntry>(compute_token_logprob_host(
+                        row, V, tok, s.req.params.top_logprobs,
+                        [](int64_t) { return std::string(); }));
+                    lp = std::move(e);
+                }
+            }
+            s.pending_input = tok;
+            if (!is_forced_tok && tok >= 0 && tok < V) {
+                s.pen_counts[static_cast<int32_t>(tok)] += 1;
+            }
+            const bool prev_in_think = s.in_think;
+            observe_slot_think_token(s, tok, is_forced_tok);
+            if (!is_forced_tok && s.in_think != prev_in_think) {
+                backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
+            }
+            if (!is_forced_tok && s.force_toks.empty() &&
+                s.think_enabled && s.in_think && s.think_limit >= 0 &&
+                s.think_used >= s.think_limit && !s.think_close_toks.empty()) {
+                s.force_toks = s.think_close_toks;
+                s.force_pos = 0;
+            }
+            if (s.mailbox->try_push(tok, lp)) {
+                s.emitted += 1;
+                if (s.emitted >= s.max_new) {
+                    finalize_slot(slot, "length", false, false, {});
+                    continue;
+                }
+                if (s.mailbox->full()) scheduler_.pause_slot(slot);
+            } else {
+                s.has_deferred = true;
+                s.deferred_tok = tok;
+                s.deferred_lp = std::move(lp);
+                s.finish_after_deferred = (s.emitted + 1 >= s.max_new);
+                scheduler_.pause_slot(slot);
+            }
+        }
+        return true;
+    }
+
+    void preempt_background_for_gate() {
+        for (int slot = 0; slot < HeteroBatchScheduler::kMaxSlots; ++slot) {
+            auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr) continue;
+            if (scheduler_.slot_priority(slot) == RequestPriority::Background) {
+                finalize_slot(slot, "stop", true, true, {});
+            }
+        }
+        // Requeue ALL unadmitted jobs back into pending_ so none are stranded when yielding the lease.
+        std::deque<Pending> requeue;
+        for (auto& kv : jobs_) {
+            requeue.push_back(std::move(kv.second));
+        }
+        jobs_.clear();
+        scheduler_.reset();
+        refresh_active_count();
+        if (!requeue.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            while (!requeue.empty()) {
+                pending_.push_front(std::move(requeue.back()));
+                requeue.pop_back();
+            }
+        }
+    }
+
+    void cleanup_on_stop() {
+        for (int slot = 0; slot < HeteroBatchScheduler::kMaxSlots; ++slot) {
+            if (active_[static_cast<size_t>(slot)]) {
+                finalize_slot(slot, "stop", true, false, "server stopping", /*reset_hw=*/false);
+            }
+        }
+        jobs_.clear();
+        scheduler_.reset();
+        refresh_active_count();
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& mb : live_mailboxes_) {
+            if (!mb || mb->finished()) continue;
+            HeteroFinishInfo fi;
+            fi.finish_reason = "stop";
+            fi.aborted = true;
+            fi.error = "server stopping";
+            mb->set_finished(std::move(fi));
+        }
+        live_mailboxes_.clear();
+        pending_.clear();
+    }
+
+    void run_loop() {
+        backend_.on_worker_thread_init();
+        for (;;) {
+            RequestPriority batch_prio = RequestPriority::Background;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (stop_.load(std::memory_order_acquire)) break;
+                if (pending_.empty()) {
+                    cv_.wait(lk, [this]() {
+                        return stop_.load(std::memory_order_acquire) || !pending_.empty();
+                    });
+                }
+                const int ms = resolve_coalesce_ms();
+                if (ms > 0 && !pending_.empty() &&
+                    pending_.size() < static_cast<size_t>(opt_.max_slots)) {
+                    cv_.wait_until(lk, pending_.front().enq_tp + std::chrono::milliseconds(ms), [this]() {
+                        return stop_.load(std::memory_order_acquire) ||
+                               pending_.size() >= static_cast<size_t>(opt_.max_slots);
+                    });
+                }
+                if (stop_.load(std::memory_order_acquire)) break;
+                const auto wait_done_tp = Clock::now();
+                for (auto& p : pending_) {
+                    p.coalesce_wait_ms = ms_between(p.enq_tp, wait_done_tp);
+                    if (static_cast<int>(p.req.params.priority) < static_cast<int>(batch_prio)) {
+                        batch_prio = p.req.params.priority;
+                    }
+                }
+            }
+            if (stop_.load(std::memory_order_acquire)) break;
+
+            // `bg_preempted` MUST outlive `lease`.
+            std::atomic<bool> bg_preempted{false};
+            const auto lease_tp0 = Clock::now();
+            auto lease = backend_.acquire_lease(
+                batch_prio,
+                [this]() { return stop_.load(std::memory_order_acquire); },
+                &bg_preempted);
+            if (!lease) {
+                if (stop_.load(std::memory_order_acquire)) break;
+                continue;
+            }
+            batch_lease_queue_ms_ = ms_between(lease_tp0, Clock::now());
+
+            take_pending_snapshot(/*stamp_wait_from_enqueue=*/false);
+            while (!stop_.load(std::memory_order_acquire) && (!jobs_.empty() || any_active())) {
+                if (bg_preempted.load(std::memory_order_acquire)) {
+                    preempt_background_for_gate();
+                    break;
+                }
+                // Staggered continuous join: pull compatible arrivals while active slots run.
+                if (opt_.studio_mode) {
+                    take_pending_snapshot(/*stamp_wait_from_enqueue=*/true);
+                }
+                bool progress = admit_slots();
+                if (service_slots()) progress = true;
+                if (stop_.load(std::memory_order_acquire)) break;
+                if (process_one_prefill()) progress = true;
+                if (process_decode_step()) progress = true;
+                if (service_slots()) progress = true;
+                if (opt_.studio_mode) {
+                    take_pending_snapshot(/*stamp_wait_from_enqueue=*/true);
+                    if (admit_slots()) progress = true;
+                }
+                if (!progress) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait_for(lk, std::chrono::milliseconds(2), [this]() {
+                        return stop_.load(std::memory_order_acquire) || !pending_.empty();
+                    });
+                }
+            }
+            backend_.invalidate_live_exact();
+            try {
+                backend_.reset_sequence();
+            } catch (const std::exception&) {
+                // Record transient failure via circuit breaker; NEVER permanently kill the runner.
+                backend_.record_batch_failure();
+                backend_.clear_session_on_error();
+            } catch (...) {
+                backend_.record_batch_failure();
+                backend_.clear_session_on_error();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (pending_.empty()) lora_phase_locked_ = false;
+            }
+        }
+        cleanup_on_stop();
+    }
+};
 
 // W29-4: DeepConf-CB4 + Self-Certainty timings (omitted entirely when inactive so the
 // default response JSON stays byte-identical to the pre-W29-4 baseline).
@@ -8774,7 +10155,8 @@ private:
         const std::shared_ptr<const RuntimeConfig>& rc,
         const std::string& client_name,
         const std::function<void(const TokenLogprobEntry&)>& on_logprob,
-        NemoChonkGenResult& out);
+        NemoChonkGenResult& out,
+        std::string* out_reject_reason = nullptr);
     void stop_hetero_batch_runner();
     std::shared_ptr<HeteroBatchRunner> ensure_hetero_batch_runner();
     void record_batch_row_stats(const BatchCoalesceJob& job,
@@ -8815,8 +10197,8 @@ private:
     PriorityTurnGate turn_gate_;
     std::atomic<int> waiting_real_requests_{0};
     BatchCohortRegistry batch_cohorts_;
-    std::atomic<uint64_t> batch_fail_streak_{0};
-    std::atomic<bool> batch_coalesce_disabled_{false};
+    BatchCircuitBreaker batch_circuit_breaker_{3, 5000, 60000};
+    BatchTelemetryCounters batch_telemetry_;
     std::atomic<bool> last_expect_think_{false};
     mutable std::mutex live_exact_mtx_;
     bool live_exact_valid_ = false;
@@ -8914,8 +10296,9 @@ private:
     const bool infgram_drafter_enabled_{parse_infgram_drafter_env()};
     InfGramServerAdapter infgram_adapter_{infgram_drafter_enabled_};
     GpuTelemetryMonitor gpu_telemetry_;
-    // Wave-48B opt-in heterogeneous batch runner. Declared after other members
-    // so constructor initializer order stays warning-free.
+    // Wave-48B / Wave-82 Track B2 opt-in heterogeneous continuous batching.
+    // Declared after other members so constructor initializer order stays warning-free.
+    bool hetero_studio_batch_enabled_ = false;
     bool hetero_runner_enabled_ = false;
     std::shared_ptr<HeteroBatchRunner> hetero_runner_;
     mutable std::mutex hetero_runner_mtx_;

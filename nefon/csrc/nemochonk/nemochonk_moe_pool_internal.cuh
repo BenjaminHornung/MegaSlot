@@ -2,6 +2,7 @@
 
 #include "nemochonk_moe_pool.cuh"
 #include "env_compat.hpp"
+#include "m56_fast_path.hpp"
 #include "arena_allocator.cuh"
 #include "graph_any_order.hpp"
 #include "exl3_sm86/mcg_codebook.cuh"
@@ -5368,10 +5369,13 @@ void launch_m1(const DecodeM1& args);
 
 template<class F>
 inline void dispatch_mm(int grp_max_m, F&& fn) {
-    if (grp_max_m == 2)      fn(std::integral_constant<int, 2>{});
-    else if (grp_max_m == 3) fn(std::integral_constant<int, 3>{});
-    else if (grp_max_m == 4) fn(std::integral_constant<int, 4>{});
-    else                     fn(std::integral_constant<int, EXL3_GRP_MAX_M>{});
+    const int tier = hf::m56::resolve_moe_dispatch_mm(grp_max_m, hf::m56::m56_fast_path_enabled());
+    if (tier == 2)      fn(std::integral_constant<int, 2>{});
+    else if (tier == 3) fn(std::integral_constant<int, 3>{});
+    else if (tier == 4) fn(std::integral_constant<int, 4>{});
+    else if (tier == 5) fn(std::integral_constant<int, 5>{});
+    else if (tier == 6) fn(std::integral_constant<int, 6>{});
+    else                fn(std::integral_constant<int, EXL3_GRP_MAX_M>{});
 }
 
 template<bool NT, bool FUSED, bool VARA2>

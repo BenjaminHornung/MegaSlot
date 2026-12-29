@@ -1,5 +1,6 @@
 #define NEFON_V4_SPEED_KERNEL_TU
 #include "nemochonk_v4_speed_bridges.cuh"
+#include "m56_fast_path.hpp"
 #include <cuda_fp16.h>
 
 namespace hf::nemochonk::v4_speed {
@@ -789,6 +790,116 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_mshared_kernel
     }
 }
 
+// Wave-82 P1 #3: Single 8-CTA M-shared PreBlock2Gate for M in {5, 6}.
+// Chunks M in tiles of 3 rows (3 * 3076 * 4 = 36,912 B LDS, staying well under 64 KiB)
+// with 0-ULP exact FP32 math and a single cross-CTA arrival barrier.
+__global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_m56_kernel(
+    const uint16_t* __restrict__ gate_w,
+    const float*    __restrict__ h,
+    const float*    __restrict__ scalars,
+    float           tau,
+    int             M,
+    float*          __restrict__ scratch_mid,
+    int32_t*        __restrict__ scratch_done,
+    uint8_t*        __restrict__ mask_out,
+    int32_t*        __restrict__ d_early_stop,
+    int32_t*        __restrict__ counters)
+{
+    constexpr int CHUNK = 3;
+    const int cta  = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int hid  = cta * waves + warp;
+
+    __shared__ alignas(16) float s_x[CHUNK][3076];
+    __shared__ float s_red[waves];
+    __shared__ int   s_is_last;
+
+    const float b1 = fp32(gate_w[gate_bias + hid]);
+    const uint2* __restrict__ w4 = reinterpret_cast<const uint2*>(gate_w + static_cast<size_t>(hid) * 3076u);
+
+    for (int m_base = 0; m_base < M; m_base += CHUNK) {
+        const int chunk = min(CHUNK, M - m_base);
+        for (int r = 0; r < chunk; ++r) {
+            const int m = m_base + r;
+            const size_t h_off = static_cast<size_t>(m) * 3072u;
+            float sq = 0.f;
+            for (int i = tid; i < 3072; i += threads) {
+                const float v = h[h_off + static_cast<size_t>(i)];
+                s_x[r][i] = v;
+                sq = fmaf(v, v, sq);
+            }
+            if (tid < 4) s_x[r][3072 + tid] = scalars ? scalars[static_cast<size_t>(m) * 4u + tid] : 0.f;
+            sq = reduce32(sq);
+            if (lane == 0) s_red[warp] = sq;
+            __syncthreads();
+            const float tot = reduce32((lane < waves) ? s_red[lane] : 0.f);
+            const float inv = rsqrtf(tot / 3072.f + 1e-6f);
+            for (int i = tid; i < 3072; i += threads) s_x[r][i] *= inv;
+            __syncthreads();
+        }
+
+        float acc[CHUNK];
+#pragma unroll
+        for (int r = 0; r < CHUNK; ++r) acc[r] = 0.f;
+        for (int j = lane; j < 769; j += 32) {
+            const uint2 wv = w4[j];
+            const float w0 = fp32_lo16(wv.x);
+            const float w1 = fp32_hi16(wv.x);
+            const float w2 = fp32_lo16(wv.y);
+            const float w3 = fp32_hi16(wv.y);
+            const int base = j << 2;
+#pragma unroll
+            for (int r = 0; r < CHUNK; ++r) {
+                if (r < chunk) {
+                    const float4 xv = *reinterpret_cast<const float4*>(&s_x[r][base]);
+                    acc[r] = fmaf(w0, xv.x, acc[r]);
+                    acc[r] = fmaf(w1, xv.y, acc[r]);
+                    acc[r] = fmaf(w2, xv.z, acc[r]);
+                    acc[r] = fmaf(w3, xv.w, acc[r]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < CHUNK; ++r) {
+            if (r < chunk) {
+                const float sum = reduce32(acc[r]) + b1;
+                if (lane == 0) scratch_mid[static_cast<size_t>(m_base + r) * 64u + static_cast<size_t>(hid)] = silu(sum);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) s_is_last = w80_arrive_last(&scratch_done[0], 8);
+    __syncthreads();
+    if (!s_is_last) return;
+    w80_acquire_fence();
+
+    if (warp < M) {
+        const float* mid_row = scratch_mid + static_cast<size_t>(warp) * 64u;
+        const float y = w80_linear_bf16_vec4(gate_w + gate_out, mid_row, 64, lane) +
+                        fp32(gate_w[gate_out + 64]) +
+                        fp32(gate_w[gate_out + 65]);
+        if (lane == 0) {
+            const uint8_t active = (sigmoid_stable(y) >= tau) ? 1u : 0u;
+            mask_out[warp] = active;
+            s_red[warp] = static_cast<float>(active);
+        }
+    }
+    __syncthreads();
+    if (tid == 0 && d_early_stop != nullptr) {
+        int any = 0;
+        for (int m = 0; m < M; ++m) any |= (s_red[m] != 0.f);
+        const int es = (any == 0) ? 1 : 0;
+        d_early_stop[0] = es;
+        if (counters != nullptr) {
+            atomicAdd(&counters[0], 1);
+            if (es) atomicAdd(&counters[1], 1);
+        }
+    }
+}
+
 template <bool HAS_BASE>
 __global__ __launch_bounds__(threads) void w80_v4_cd_dab_fused_kernel(
     const uint16_t* __restrict__ cd_w,
@@ -977,9 +1088,15 @@ void launch_w80_gate_early_stop_mshared(
     uint8_t* mask_out, int32_t* d_early_stop, int32_t* counters,
     cudaStream_t stream)
 {
-    if (m < 1 || m > 4 || !blob || !h || !scratch_mid || !scratch_done || !mask_out) return;
-    w80_detail::w80_v4_gate_early_stop_mshared_kernel<4><<<8, threads, 0, stream>>>(
-        blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+    if (!blob || !h || !scratch_mid || !scratch_done || !mask_out) return;
+    const auto route = hf::m56::resolve_v4_gate_route(m, true, true, hf::m56::m56_fast_path_enabled());
+    if (route == hf::m56::V4GateRoute::MShared4) {
+        w80_detail::w80_v4_gate_early_stop_mshared_kernel<4><<<8, threads, 0, stream>>>(
+            blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+    } else if (route == hf::m56::V4GateRoute::MShared56) {
+        w80_detail::w80_v4_gate_early_stop_m56_kernel<<<8, threads, 0, stream>>>(
+            blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+    }
 }
 
 void launch_w80_cd_dab_fused(

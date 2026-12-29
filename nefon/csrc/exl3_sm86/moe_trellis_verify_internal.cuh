@@ -2,6 +2,7 @@
 
 #include "kernel_contract.cuh"
 #include "env_compat.hpp"
+#include "m56_fast_path.hpp"
 #include "graph_any_order.hpp"
 #include "lora_rows.cuh"
 #include "wide_res_rows.cuh"
@@ -1216,7 +1217,7 @@ static __device__ __forceinline__ void exl3_hip_dot2_mcap_loop_pre(
     float d0[M_CAP],
     float d2[M_CAP]
 ) {
-    static_assert(M_CAP >= 2 && M_CAP <= 4, "Exl3HipLoopsOpt1 expects M_CAP in {2,3,4}");
+    static_assert(M_CAP >= 2 && M_CAP <= 6, "Exl3HipLoopsOpt1 expects M_CAP in {2,3,4,5,6}");
     if (k_start >= k_end) return;
     const uint32_t* x_cur = x_base_u32;
     const uint32_t row_stride_u32 = static_cast<uint32_t>(x_row_stride_u32);
@@ -1373,8 +1374,9 @@ static inline bool exl3_splitk_opt1_enabled() noexcept {
 
 static inline size_t exl3_opt1_smem_x(int M, int slice_K, int nw_cta, bool fused_reduce, int k_grid) noexcept {
     size_t bytes = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
-    if (exl3_splitk_opt1_enabled() && nw_cta == 8 && fused_reduce && M >= 2 && M <= 4 && k_grid >= 4) {
-        const size_t min_epi = static_cast<size_t>(M) * static_cast<size_t>(512);
+    if (exl3_splitk_opt1_enabled() && nw_cta == 8 && fused_reduce &&
+        hf::m56::exl3_opt1_m_eligible(M, hf::m56::m56_fast_path_enabled()) && k_grid >= 4) {
+        const size_t min_epi = static_cast<size_t>(std::min(M, 4)) * static_cast<size_t>(512);
         if (bytes < min_epi) bytes = min_epi;
     }
     return bytes;
@@ -1734,8 +1736,8 @@ void exl3_splitk_f32_lds_kernel(
             for (int r = 0; r < HIP_M_CAP; ++r) { rd0[r] = 0.0f; rd2[r] = 0.0f; }
             if constexpr (OPT1) {
                 static_assert(NW_CTA == 8 && !M_EQ_1 && (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) &&
-                              FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 4,
-                              "OPT1 requires NW_CTA=8, K_BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..4");
+                              FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6,
+                              "OPT1 requires NW_CTA=8, K_BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
                 Exl3HipLoopsOpt1::exl3_hip_dot2_mcap_loop_pre<K_BITS, NT, true, HIP_M_CAP>(
                     tile_ptr, kt_stride_u32, x_base_u32, static_cast<size_t>(slice_K >> 1),
                     M, 0, n_kt_slice, lane_id, m5, pre0, rd0, rd2);
@@ -1839,59 +1841,71 @@ void exl3_splitk_f32_lds_kernel(
 
 #if defined(__HIP_PLATFORM_AMD__)
         if constexpr (OPT1) {
-            static_assert(NW_CTA == 8 && HIP_M_CAP >= 2 && HIP_M_CAP <= 4);
+            static_assert(NW_CTA == 8 && HIP_M_CAP >= 2 && HIP_M_CAP <= 6);
             const bool in_order = PREROT_IN && ((lora.kind & LoraTail::InOrder) != 0);
             const bool use_8warp = (k_grid >= 4) && !in_order && ((N & 127) == 0);
-            const int m = static_cast<int>(lora_rows::same(static_cast<uint32_t>(warp_id & 3)));
             const int k_half = static_cast<int>(lora_rows::same(static_cast<uint32_t>(warp_id >> 2)));
             const int k_mid = (k_grid == 4) ? 2 : (((k_grid >> 1) + 2) & ~3);
-            const bool active_sum = (m < M) && (use_8warp || (k_half == 0));
-
-            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-            const size_t base = static_cast<size_t>(m) * N + col;
-            if (active_sum) {
-                const float* pp_row = partials + static_cast<size_t>(m) * N + (blk128 << 7);
-                const int ks_lo = (use_8warp && k_half != 0) ? k_mid : 0;
-                const int ks_hi = (use_8warp && k_half == 0) ? k_mid : k_grid;
-                exl3_accum_partials_range<PREROT_IN>(pp_row, static_cast<uint32_t>(lane_id) << 4, ks_stride, ks_lo, ks_hi, in_order, v0, v1, v2, v3);
-            }
-            if (use_8warp) {
-                float* s_epi = reinterpret_cast<float*>(s_x);
-                if (k_half != 0 && m < M) {
-                    *reinterpret_cast<float4*>(s_epi + static_cast<size_t>(m) * 128 + (lane_id << 2)) =
-                        make_float4(v0, v1, v2, v3);
+            constexpr int M_PASSES = (HIP_M_CAP <= 4) ? 1 : 2;
+            #pragma unroll
+            for (int mp = 0; mp < M_PASSES; ++mp) {
+                const int m_base = mp * 4;
+                if constexpr (M_PASSES > 1) {
+                    if (m_base >= M) break;
                 }
-                exl3_lds_sync();
+                const int m_loc = static_cast<int>(lora_rows::same(static_cast<uint32_t>(warp_id & 3)));
+                const int m = m_base + m_loc;
+                const bool active_sum = (m < M) && (use_8warp || (k_half == 0));
+
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                const size_t base = static_cast<size_t>(m) * N + col;
+                if (active_sum) {
+                    const float* pp_row = partials + static_cast<size_t>(m) * N + (blk128 << 7);
+                    const int ks_lo = (use_8warp && k_half != 0) ? k_mid : 0;
+                    const int ks_hi = (use_8warp && k_half == 0) ? k_mid : k_grid;
+                    exl3_accum_partials_range<PREROT_IN>(pp_row, static_cast<uint32_t>(lane_id) << 4, ks_stride, ks_lo, ks_hi, in_order, v0, v1, v2, v3);
+                }
+                if (use_8warp) {
+                    float* s_epi = reinterpret_cast<float*>(s_x);
+                    if (k_half != 0 && m < M) {
+                        *reinterpret_cast<float4*>(s_epi + static_cast<size_t>(m_loc) * 128 + (lane_id << 2)) =
+                            make_float4(v0, v1, v2, v3);
+                    }
+                    exl3_lds_sync();
+                    if (k_half == 0 && m < M) {
+                        const float4 hi = *reinterpret_cast<const float4*>(s_epi + static_cast<size_t>(m_loc) * 128 + (lane_id << 2));
+                        v0 += hi.x; v1 += hi.y; v2 += hi.z; v3 += hi.w;
+                    }
+                }
                 if (k_half == 0 && m < M) {
-                    const float4 hi = *reinterpret_cast<const float4*>(s_epi + static_cast<size_t>(m) * 128 + (lane_id << 2));
-                    v0 += hi.x; v1 += hi.y; v2 += hi.z; v3 += hi.w;
-                }
-            }
-            if (k_half == 0 && m < M) {
-                wht128_warp_f32(v0, v1, v2, v3, lane_id);
-                v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
-
-                if constexpr (FFN_RELU2_ROT) {
-                    v0 = exl3_clamped_relu2_f32(v0, clamp_scale) * uf0;
-                    v1 = exl3_clamped_relu2_f32(v1, clamp_scale) * uf1;
-                    v2 = exl3_clamped_relu2_f32(v2, clamp_scale) * uf2;
-                    v3 = exl3_clamped_relu2_f32(v3, clamp_scale) * uf3;
                     wht128_warp_f32(v0, v1, v2, v3, lane_id);
-                    uint2 o;
-                    const half2 h0 = __floats2half2_rn(v0, v1);
-                    const half2 h1 = __floats2half2_rn(v2, v3);
-                    o.x = *reinterpret_cast<const uint32_t*>(&h0);
-                    o.y = *reinterpret_cast<const uint32_t*>(&h1);
-                    *reinterpret_cast<uint2*>(y_f16 + base) = o;
-                } else if constexpr (OUT_FP32) {
-                    *reinterpret_cast<float4*>(y_f32 + base) = make_float4(v0, v1, v2, v3);
-                } else {
-                    uint2 o;
-                    const half2 h0 = __floats2half2_rn(v0, v1);
-                    const half2 h1 = __floats2half2_rn(v2, v3);
-                    o.x = *reinterpret_cast<const uint32_t*>(&h0);
-                    o.y = *reinterpret_cast<const uint32_t*>(&h1);
-                    *reinterpret_cast<uint2*>(y_f16 + base) = o;
+                    v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
+
+                    if constexpr (FFN_RELU2_ROT) {
+                        v0 = exl3_clamped_relu2_f32(v0, clamp_scale) * uf0;
+                        v1 = exl3_clamped_relu2_f32(v1, clamp_scale) * uf1;
+                        v2 = exl3_clamped_relu2_f32(v2, clamp_scale) * uf2;
+                        v3 = exl3_clamped_relu2_f32(v3, clamp_scale) * uf3;
+                        wht128_warp_f32(v0, v1, v2, v3, lane_id);
+                        uint2 o;
+                        const half2 h0 = __floats2half2_rn(v0, v1);
+                        const half2 h1 = __floats2half2_rn(v2, v3);
+                        o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                        o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                        *reinterpret_cast<uint2*>(y_f16 + base) = o;
+                    } else if constexpr (OUT_FP32) {
+                        *reinterpret_cast<float4*>(y_f32 + base) = make_float4(v0, v1, v2, v3);
+                    } else {
+                        uint2 o;
+                        const half2 h0 = __floats2half2_rn(v0, v1);
+                        const half2 h1 = __floats2half2_rn(v2, v3);
+                        o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                        o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                        *reinterpret_cast<uint2*>(y_f16 + base) = o;
+                    }
+                }
+                if constexpr (M_PASSES > 1) {
+                    if (use_8warp && mp + 1 < M_PASSES && m_base + 4 < M) exl3_lds_sync();
                 }
             }
         } else
@@ -2029,8 +2043,9 @@ static inline void launch_exl3_splitk_nw8_f32(
                            (d_early_stop == nullptr) &&
                            (N > 0 && (N & 127) == 0 && (N >> 7) <= kLoraTailMaxBlocks);
 #if defined(__HIP_PLATFORM_AMD__)
-    if constexpr (!M_EQ_1 && (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) && HIP_M_CAP >= 2 && HIP_M_CAP <= 4) {
-        if (exl3_splitk_opt1_enabled() && (N & 127) == 0) {
+    if constexpr (!M_EQ_1 && (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) && HIP_M_CAP >= 2 && HIP_M_CAP <= 6) {
+        if (exl3_splitk_opt1_enabled() &&
+            hf::m56::exl3_opt1_m_eligible(HIP_M_CAP, hf::m56::m56_fast_path_enabled()) && (N & 127) == 0) {
             if (!need_tail && !need_lora) {
                 exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, false, false, true><<<grid, 256, smem_x, stream>>>(
                     x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
@@ -2107,8 +2122,10 @@ static void submit_exl3_linear_impl(const Exl3VerifyLinearArgs& args) {
                             grid, smem_x, stream, x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                         else {
 #if defined(__HIP_PLATFORM_AMD__)
-                            if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 4) {
-                                if (exl3_splitk_opt1_enabled() && (w.out_features & 127) == 0) {
+                            if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 6) {
+                                if (exl3_splitk_opt1_enabled() &&
+                                    hf::m56::exl3_opt1_m_eligible(MCAP, hf::m56::m56_fast_path_enabled()) &&
+                                    (w.out_features & 127) == 0) {
                                     exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, false, false, MCAP, false, false, true><<<grid, 256, smem_x, stream>>>(
                                         x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                                     return;
@@ -2155,8 +2172,10 @@ static void submit_exl3_ffn_w1_impl(const Exl3VerifyFfnW1Args& args) {
 #endif
                     {
 #if defined(__HIP_PLATFORM_AMD__)
-                        if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 4) {
-                            if (exl3_splitk_opt1_enabled() && (FF & 127) == 0) {
+                        if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 6) {
+                            if (exl3_splitk_opt1_enabled() &&
+                                hf::m56::exl3_opt1_m_eligible(MCAP, hf::m56::m56_fast_path_enabled()) &&
+                                (FF & 127) == 0) {
                                 exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, true, false, MCAP, false, false, true><<<g1, 256, smem1, stream>>>(
                                     x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop, done_bank);
                                 return;

@@ -23,6 +23,7 @@
 
 #include "nemochonk_v7_rdna3_kernels.cuh"
 #include "nemochonk_draft_head_16k.hpp"
+#include "m56_fast_path.hpp"
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 
@@ -2654,7 +2655,7 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
     float* __restrict__ d_stage_vals,      // [BM, 1152]
     int32_t* __restrict__ d_stage_idx)     // [BM, 1152]
 {
-    static_assert(BM >= 1 && BM <= 4, "BM must be in [1, 4]");
+    static_assert(BM >= 1 && BM <= 6, "BM must be in [1, 6]");
     constexpr uint32_t kDot2WavesPerWg = 8u;
     constexpr uint32_t kDot2BlockSize = kDot2WavesPerWg * 32u; // 256
     constexpr uint32_t kDot2RowsPerWave = kLmHeadRowsPerWg / kDot2WavesPerWg; // 16
@@ -2683,25 +2684,46 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
                   "kLmHeadHiddenDim must be divisible by 4 * kDot2BlockSize");
     const uint32_t tid_u = tid & (kDot2BlockSize - 1u);
     {
-        float4 v[BM][kF4PerThread];
-        #pragma unroll
-        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-            const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+        if constexpr (BM > 4) {
             #pragma unroll
-            for (uint32_t k = 0u; k < kF4PerThread; ++k) {
-                const uint32_t idx = k * kDot2BlockSize + tid_u;
-                __builtin_memcpy(&v[m][k], xm + (idx << 2), sizeof(float4));
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                float4 vm[kF4PerThread];
+                const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kDot2BlockSize + tid_u;
+                    __builtin_memcpy(&vm[k], xm + (idx << 2), sizeof(float4));
+                }
+                uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kDot2BlockSize + tid_u;
+                    h4[idx] = make_uint2(
+                        lm654_f32x2_to_f16x2_bits(vm[k].x, vm[k].y),
+                        lm654_f32x2_to_f16x2_bits(vm[k].z, vm[k].w));
+                }
             }
-        }
-        #pragma unroll
-        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-            uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+        } else {
+            float4 v[BM][kF4PerThread];
             #pragma unroll
-            for (uint32_t k = 0u; k < kF4PerThread; ++k) {
-                const uint32_t idx = k * kDot2BlockSize + tid_u;
-                h4[idx] = make_uint2(
-                    lm654_f32x2_to_f16x2_bits(v[m][k].x, v[m][k].y),
-                    lm654_f32x2_to_f16x2_bits(v[m][k].z, v[m][k].w));
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kDot2BlockSize + tid_u;
+                    __builtin_memcpy(&v[m][k], xm + (idx << 2), sizeof(float4));
+                }
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kDot2BlockSize + tid_u;
+                    h4[idx] = make_uint2(
+                        lm654_f32x2_to_f16x2_bits(v[m][k].x, v[m][k].y),
+                        lm654_f32x2_to_f16x2_bits(v[m][k].z, v[m][k].w));
+                }
             }
         }
     }
@@ -2827,18 +2849,30 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
             // Keep running (best_v, best_i) in s_wmax/s_widx (-8 VGPRs) and batch 2-wide
             // pipelined ds_load_b128 across m=0..BM-1 so LDS latency overlaps decode + dot2
             // while staying strictly <= 96 VGPR (0/0 spills) with bit-identical dot2 order.
-            uint4 hv[BM];
-            #pragma unroll
-            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-                hv[m] = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
-            }
-            #pragma unroll
-            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
-                dot_m(m, hv[m]);
-            }
+            if constexpr (BM > 4) {
+                // Wave-82: stream h_lds per row for BM in {5,6} to avoid 20..24 extra live VGPRs.
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    const uint4 hvm = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
+                    dot_m(m, hvm);
 #if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
-            __builtin_amdgcn_sched_barrier(0);
+                    __builtin_amdgcn_sched_barrier(0);
 #endif
+                }
+            } else {
+                uint4 hv[BM];
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    hv[m] = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
+                }
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    dot_m(m, hv[m]);
+                }
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+            }
         };
 
         for (uint32_t j = 0u; j < kDot2RowsPerWave; j += 2u) {
@@ -5156,15 +5190,39 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
                     nullptr, ls, stage_vals, stage_idx);
             }
         };
-        switch (M) {
-            case 1: launch_fast.template operator()<1>(); break;
-            case 2: launch_fast.template operator()<2>(); break;
-            case 3: launch_fast.template operator()<3>(); break;
-            case 4: launch_fast.template operator()<4>(); break;
-            case 5: launch_fast_wide.template operator()<5>(); break;
-            case 6: launch_fast_wide.template operator()<6>(); break;
-            case 7: launch_fast_wide.template operator()<7>(); break;
-            default: launch_fast_wide.template operator()<8>(); break;
+        auto launch_dot2_m56 = [&]<int BM>() {
+            if (d_logits_out != nullptr) {
+                hipLaunchKernelGGL(
+                    (lm_head_tiered_654_fast_argmax_dot2_kernel<BM, true>),
+                    grid1, block_dot2, 0, stream,
+                    x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                    p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                    d_logits_out, ls, stage_vals, stage_idx);
+            } else {
+                hipLaunchKernelGGL(
+                    (lm_head_tiered_654_fast_argmax_dot2_kernel<BM, false>),
+                    grid1, block_dot2, 0, stream,
+                    x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                    p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                    nullptr, ls, stage_vals, stage_idx);
+            }
+        };
+        const auto route = hf::m56::resolve_lm_head_654_fast_route(
+            M, use_dot2, hf::m56::m56_fast_path_enabled());
+        if (route == hf::m56::LmHead654FastRoute::Dot2_5To6) {
+            if (M == 5) launch_dot2_m56.template operator()<5>();
+            else        launch_dot2_m56.template operator()<6>();
+        } else {
+            switch (M) {
+                case 1: launch_fast.template operator()<1>(); break;
+                case 2: launch_fast.template operator()<2>(); break;
+                case 3: launch_fast.template operator()<3>(); break;
+                case 4: launch_fast.template operator()<4>(); break;
+                case 5: launch_fast_wide.template operator()<5>(); break;
+                case 6: launch_fast_wide.template operator()<6>(); break;
+                case 7: launch_fast_wide.template operator()<7>(); break;
+                default: launch_fast_wide.template operator()<8>(); break;
+            }
         }
     } else if (M == 1) {
         if (d_logits_out != nullptr) {

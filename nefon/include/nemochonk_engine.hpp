@@ -8,6 +8,7 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_decensor.hpp"
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_dsa_str.hpp"
 #include "nemochonk_lora.hpp"
 #include "nemochonk_moe_pool.cuh"
 #include "nemochonk_quant.cuh"
@@ -18,6 +19,7 @@
 #include "nemochonk_gdp_wy_shadow.cuh"
 #include "nemochonk_lm_head_654_runtime.hpp"
 #include "nemochonk_dp_mtp_tree.hpp"
+#include "nemochonk_ingraph_step0.hpp"
 #include "nemochonk_lazy_kv_ring.hpp"
 #include "nemochonk_page_balsa64.cuh"
 #include "prefix_disk_spill.hpp"
@@ -58,6 +60,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_opticpak_runtime.hpp" // Wave-79/80: On-demand OpticPak 756x756 vision runtime (0 B permanent VRAM)
 #include "nemochonk_omni_shm.hpp"         // Wave-80: Omni EmbedOverrideTable + OmniPrefillRequest + block digests
 #include "nemochonk_mflashkv_gpu.cuh"     // Wave-79/80: opt-in 4-way CLOCK pure-GPU VRAM KV cache inside d_vram_idx_slab_
+#include "nemochonk_batch_mtp_slots.hpp"  // Wave-82 B3: pure-C++ per-slot Batch-MTP/DIG-MTP isolation state machine
 #include "nemochonk_w81_gdp_router.cuh"   // Wave-81: opt-in 48-CTA GDP-H3 HalfDV & fused Router+MoE-Plan kernels
 
 #include <cublas_v2.h>
@@ -383,6 +386,289 @@ inline int arm_hot_vram_tier_tokens(
     const size_t fit = std::min({static_cast<size_t>(clamped_req), idx_rows, kv_rows});
     const size_t aligned = (fit / 256u) * 256u;
     return (aligned >= static_cast<size_t>(kMinHotVramTierTokens)) ? static_cast<int>(aligned) : 0;
+}
+
+// ---- Wave-82 Track B1: Explicit W49A non-slab B=2..4 batch reserve & partitioning ----
+
+inline constexpr size_t kW49aBatchSlackFloorBytes = 128ULL << 20;
+inline constexpr int    kW49aBatchMinSlotHotTokens = 256;
+inline constexpr int    kW49aBatchMaxSlots = 4;
+inline constexpr size_t kW49aBatchLegacyPktBytes = 1280ULL;
+inline constexpr size_t kW49aBatchV4M2SlotBytes = 7913472ULL;        // 7.546875 MiB (8 pairs)
+inline constexpr size_t kW49aBatchV4GhostLogBytes = 983808ULL;       // 8 * 122,976 B = 0.938232 MiB
+inline constexpr size_t kW49aBatchV4DraftDeltaSlotBytes = 985088ULL; // 8 * 123,136 B = 0.939453 MiB
+
+struct W49aBatchReserveInput {
+    int    max_batch_slots = 1;
+    int    max_seq_len = 0;
+    int    orig_spec_ring_slots = 4;
+    int    new_ring_slots = 4;
+    bool   baseline_deltalog_active = false;
+    size_t gdp_slot_bytes = 0;             // (gdp_state_elems + gdp_conv_elems) * 4
+    size_t baseline_deltalog_bytes = 0;    // 32 * 3 * 122,976 B when active
+    bool   v4_enabled = false;
+    bool   wy_shadow_active = false;
+    bool   wy_force_batch_only = false;
+    size_t wy_arena_bytes_new = 0;         // scratch + commit_cache + qkv_hist for new wy_max_m
+    size_t wy_arena_bytes_baseline = 0;    // baseline B=1 wy arena bytes (0 if V4 disabled it at B=1)
+    bool   mtp_loaded = false;
+    int    dig_window = 0;
+    bool   dig_outside_arena = false;
+    int    batch_mtp_max_k = 0;
+    size_t dsa_kv_row_bytes = 256;
+    size_t mtp_idx_k_row_bytes = 72;
+    int    hidden_dim = 4096;
+    int    vocab_size = 129280;
+    int    verify_buf_rows = 8;
+    bool   zerosync_bridge_active = false;
+    size_t slack_floor_bytes = kW49aBatchSlackFloorBytes;
+};
+
+struct W49aBatchReserveBreakdown {
+    size_t pre_hot_ring_delta_bytes = 0;
+    size_t pre_hot_wy_delta_bytes = 0;
+    size_t post_hot_dig_delta_bytes = 0;
+    size_t outside_v4_m2_delta_bytes = 0;
+    size_t outside_v4_draft_delta_bytes = 0;
+    size_t outside_bmtp_ctrl_bytes = 0;
+    size_t outside_verify_exp_bytes = 0;
+    size_t outside_pkt_bytes = 0;
+    size_t pre_hot_arena_delta_bytes = 0;
+    size_t total_outside_delta_bytes = 0;
+    size_t total_device_delta_bytes = 0;
+    size_t slack_floor_bytes = 0;
+};
+
+inline size_t w49a_batch_mtp_ctrl_outside_bytes(
+    int B, int K, int hidden_dim, int max_batch_slots_const = 4, int max_batch_spec_m = 16) noexcept
+{
+    if (B <= 1 || K <= 0 || hidden_dim <= 0) return 0ULL;
+    const size_t H = static_cast<size_t>(hidden_dim);
+    const size_t m_spec = static_cast<size_t>(B) * static_cast<size_t>(K + 1);
+    const size_t b_h_bytes = static_cast<size_t>(B) * H * sizeof(float);
+    const size_t cat_bytes = m_spec * (2ULL * H) * sizeof(float);
+    // Exact mirror of nemochonk_engine.cu Batch-MTP control allocations (outside arena_).
+    constexpr size_t kCtrlStructBytes = 1024ULL; // BatchMtpDraftCtrl conservative upper bound
+    return 6ULL * b_h_bytes + cat_bytes +
+           static_cast<size_t>(max_batch_slots_const) * (sizeof(int32_t) + sizeof(float) + sizeof(int32_t)) +
+           kCtrlStructBytes + static_cast<size_t>(max_batch_spec_m) * 2ULL * sizeof(float);
+}
+
+inline size_t w49a_batch_verify_exp_outside_bytes(
+    int B, int K, int hidden_dim, int vocab_size, int verify_buf_rows,
+    bool include_topk_lp = false) noexcept
+{
+    if (B <= 1 || K <= 0 || hidden_dim <= 0 || vocab_size <= 0) return 0ULL;
+    const int m_spec = B * (K + 1);
+    if (m_spec <= verify_buf_rows) return 0ULL;
+    const size_t ms = static_cast<size_t>(m_spec);
+    constexpr size_t kArgmaxStage1Chunks = 512ULL;
+    constexpr size_t kGpuSampleRowOutBytes = 16ULL;
+    size_t bytes =
+        ms * static_cast<size_t>(vocab_size) * sizeof(float) +
+        ms * static_cast<size_t>(hidden_dim) * sizeof(float) +
+        ms * kArgmaxStage1Chunks * (sizeof(float) + sizeof(int32_t)) +
+        ms * (sizeof(int32_t) + kGpuSampleRowOutBytes);
+    if (include_topk_lp) {
+        constexpr size_t kTopKLogprobRowOutBytes = 256ULL;
+        bytes += ms * (kTopKLogprobRowOutBytes + sizeof(int32_t));
+    }
+    return bytes;
+}
+
+inline W49aBatchReserveBreakdown compute_w49a_batch_reserve(
+    const W49aBatchReserveInput& in) noexcept
+{
+    W49aBatchReserveBreakdown out{};
+    if (in.max_batch_slots <= 1) return out;
+
+    const int eff_orig_slots = std::max(1, in.orig_spec_ring_slots);
+    const int eff_new_slots = std::max(eff_orig_slots, in.new_ring_slots);
+    const size_t baseline_gdp = in.baseline_deltalog_active
+        ? (in.gdp_slot_bytes + in.baseline_deltalog_bytes)
+        : (static_cast<size_t>(eff_orig_slots) * in.gdp_slot_bytes);
+    const size_t new_gdp = static_cast<size_t>(eff_new_slots) * in.gdp_slot_bytes;
+    out.pre_hot_ring_delta_bytes = (new_gdp > baseline_gdp) ? (new_gdp - baseline_gdp) : 0ULL;
+
+    if (in.wy_shadow_active) {
+        const size_t base_wy = in.wy_force_batch_only ? 0ULL : in.wy_arena_bytes_baseline;
+        out.pre_hot_wy_delta_bytes = (in.wy_arena_bytes_new > base_wy)
+            ? (in.wy_arena_bytes_new - base_wy)
+            : 0ULL;
+    }
+
+    if (in.mtp_loaded && in.batch_mtp_max_k > 0 && in.dig_window > 0 &&
+        in.dig_window < in.max_seq_len && !in.dig_outside_arena) {
+        const size_t extra_slots = static_cast<size_t>(in.max_batch_slots - 1);
+        out.post_hot_dig_delta_bytes =
+            extra_slots * static_cast<size_t>(in.dig_window) *
+            (in.dsa_kv_row_bytes + in.mtp_idx_k_row_bytes);
+    }
+
+    if (in.v4_enabled) {
+        const size_t base_v4 = in.baseline_deltalog_active
+            ? (kW49aBatchV4M2SlotBytes + kW49aBatchV4GhostLogBytes)
+            : (static_cast<size_t>(eff_orig_slots) * kW49aBatchV4M2SlotBytes);
+        const size_t new_v4 = static_cast<size_t>(eff_new_slots) * kW49aBatchV4M2SlotBytes;
+        out.outside_v4_m2_delta_bytes = (new_v4 > base_v4) ? (new_v4 - base_v4) : 0ULL;
+        if (in.batch_mtp_max_k > 0) {
+            const size_t total_drafts =
+                static_cast<size_t>(in.max_batch_slots) * static_cast<size_t>(in.batch_mtp_max_k);
+            out.outside_v4_draft_delta_bytes = total_drafts * kW49aBatchV4DraftDeltaSlotBytes;
+        }
+    }
+
+    out.outside_bmtp_ctrl_bytes =
+        w49a_batch_mtp_ctrl_outside_bytes(in.max_batch_slots, in.batch_mtp_max_k, in.hidden_dim);
+    out.outside_verify_exp_bytes =
+        w49a_batch_verify_exp_outside_bytes(
+            in.max_batch_slots, in.batch_mtp_max_k, in.hidden_dim, in.vocab_size, in.verify_buf_rows);
+    out.outside_pkt_bytes = in.zerosync_bridge_active ? 0ULL : kW49aBatchLegacyPktBytes;
+
+    out.pre_hot_arena_delta_bytes = out.pre_hot_ring_delta_bytes + out.pre_hot_wy_delta_bytes;
+    out.total_outside_delta_bytes =
+        out.outside_v4_m2_delta_bytes + out.outside_v4_draft_delta_bytes +
+        out.outside_bmtp_ctrl_bytes + out.outside_verify_exp_bytes + out.outside_pkt_bytes;
+    out.total_device_delta_bytes =
+        out.pre_hot_arena_delta_bytes + out.post_hot_dig_delta_bytes + out.total_outside_delta_bytes;
+    out.slack_floor_bytes = in.slack_floor_bytes;
+    return out;
+}
+
+inline int snap_hot_vram_rung_for_batch(int fit_tokens, int max_batch_slots) noexcept {
+    if (fit_tokens <= 0 || max_batch_slots < 2 || max_batch_slots > kW49aBatchMaxSlots) return 0;
+    const int unit = 256 * max_batch_slots;
+    constexpr int kRungs[] = {
+        1572864, 1310720, 1048576, 786432, 524288, 393216, 262144, 163840, 131072, 65536};
+    for (int r : kRungs) {
+        if (r <= fit_tokens && (r % unit) == 0 && (r / max_batch_slots) >= kW49aBatchMinSlotHotTokens) {
+            return r;
+        }
+    }
+    const int aligned = (fit_tokens / unit) * unit;
+    return (aligned >= kMinHotVramTierTokens && (aligned / max_batch_slots) >= kW49aBatchMinSlotHotTokens)
+        ? aligned
+        : 0;
+}
+
+// Batch-aware W49A arming: preserves 100% expert_reserve_bytes + reserve_step5_bytes +
+// post_hot_dig_delta_bytes + slack_floor_bytes (default 128 MiB). Auto-trims hot_tokens
+// cleanly to a batch-divisible rung (e.g. 524,288 -> 262,144). Sets out_shortfall=true
+// if even 0 hot tokens cannot satisfy the reserve (fail-closed!).
+inline int arm_hot_vram_tier_tokens_for_batch(
+    int max_seq_len,
+    int req_hot_tokens,
+    int max_batch_slots,
+    size_t arena_free_bytes,
+    size_t expert_reserve_bytes,
+    size_t reserve_step5_bytes,
+    size_t post_hot_dig_delta_bytes,
+    size_t slack_floor_bytes,
+    size_t idx_row_bytes,
+    size_t kv_row_bytes,
+    int n_idx_layers,
+    int n_dsa_layers,
+    size_t pinned_already_bytes,
+    size_t pinned_cap_bytes,
+    bool batch_slab_mode,
+    bool& out_shortfall) noexcept
+{
+    out_shortfall = false;
+    if (batch_slab_mode || max_batch_slots < 2 || max_batch_slots > kW49aBatchMaxSlots ||
+        max_seq_len <= 1048576 || req_hot_tokens <= 0 ||
+        n_idx_layers <= 0 || n_dsa_layers <= 0 ||
+        idx_row_bytes == 0u || kv_row_bytes == 0u) {
+        return 0;
+    }
+    const size_t total_reserve =
+        expert_reserve_bytes + reserve_step5_bytes + post_hot_dig_delta_bytes + slack_floor_bytes;
+    if (arena_free_bytes < total_reserve || pinned_already_bytes >= pinned_cap_bytes) {
+        out_shortfall = true;
+        return 0;
+    }
+    const size_t avail_vram = arena_free_bytes - total_reserve;
+    const size_t avail_pinned = pinned_cap_bytes - pinned_already_bytes;
+    const size_t idx_rows = avail_vram / (idx_row_bytes * static_cast<size_t>(n_idx_layers));
+    const size_t kv_rows  = avail_pinned / (kv_row_bytes * static_cast<size_t>(n_dsa_layers));
+    const int clamped_req = std::clamp(req_hot_tokens, 0, std::min(kMaxHotVramTierTokens, max_seq_len));
+    const size_t fit = std::min({static_cast<size_t>(clamped_req), idx_rows, kv_rows});
+    const int snapped = snap_hot_vram_rung_for_batch(static_cast<int>(fit), max_batch_slots);
+    if (snapped <= 0) {
+        out_shortfall = true;
+        return 0;
+    }
+    return snapped;
+}
+
+struct W49aSlotPartition {
+    int slot_stride = 0;
+    int begin = 0;
+    int end = 0;
+};
+
+inline constexpr W49aSlotPartition compute_w49a_slot_partition(
+    int total_rows, int max_batch_slots, int slot) noexcept
+{
+    if (total_rows <= 0 || max_batch_slots <= 0 || slot < 0 || slot >= max_batch_slots) {
+        return {};
+    }
+    const int stride = ((total_rows / max_batch_slots) / 256) * 256;
+    if (stride <= 0) return {};
+    return W49aSlotPartition{stride, slot * stride, (slot + 1) * stride};
+}
+
+// Encodes (slot_id[r], row_len[r] >= 2048) for up to 16 packed rows in disjoint-slot mode
+// so graph capture never aliases slot_idx_ptr offsets or per-row hist11 flags.
+inline constexpr uint64_t pack_disjoint_slot_perm_key(
+    const int32_t* slot_ids, const int32_t* row_lens, int count) noexcept
+{
+    if (!slot_ids || !row_lens || count <= 0) return 0ULL;
+    const int n = (count < 16) ? count : 16;
+    uint64_t key = 0ULL;
+    for (int i = 0; i < n; ++i) {
+        const uint64_t s = static_cast<uint64_t>(slot_ids[i] & 0x3);
+        const uint64_t h = (row_lens[i] >= 2048) ? 1ULL : 0ULL;
+        const uint64_t nib = s | (h << 2) | (1ULL << 3); // bit 3 = occupied row marker
+        key |= (nib << (i * 4));
+    }
+    return key;
+}
+
+inline constexpr bool w49a_non_slab_batch_ready_check(
+    bool initialized,
+    bool w49a_batch_decode,
+    bool batch_slab_mode,
+    int  max_batch_slots,
+    bool longctx_pageable_8m_active,
+    bool hot_vram_tier_active,
+    int  hot_vram_tier_tokens,
+    int  slot_hot_vram_cap,
+    int  pageable_slot_cap,
+    bool has_hot_idx_ptr,
+    bool has_hot_kv_ptr,
+    bool idx_points_to_hot,
+    bool kv_points_to_hot,
+    bool dsa_idx_is_host,
+    bool has_batch_pkt) noexcept
+{
+    return initialized && w49a_batch_decode && !batch_slab_mode &&
+           max_batch_slots >= 2 && max_batch_slots <= kW49aBatchMaxSlots &&
+           longctx_pageable_8m_active && hot_vram_tier_active &&
+           hot_vram_tier_tokens > 0 && slot_hot_vram_cap > 0 &&
+           pageable_slot_cap > 0 && has_hot_idx_ptr && has_hot_kv_ptr &&
+           idx_points_to_hot && kv_points_to_hot && !dsa_idx_is_host &&
+           has_batch_pkt;
+}
+
+inline constexpr bool w49a_batch_graph_allowed(
+    bool w49a_hot_ok, int B, int batch_mtp_max_k, bool wy_shadow_active, bool is_verify) noexcept
+{
+    if (!w49a_hot_ok || B < 2 || B > kW49aBatchMaxSlots) return false;
+    if (!is_verify) {
+        return true; // B=2..4 decode graph unlocked on W49A hot tier
+    }
+    // B=2, K=1, WY=0 verify graph unlocked on W49A hot tier.
+    return (B == 2) && (batch_mtp_max_k <= 1) && !wy_shadow_active;
 }
 
 inline int resolve_vram_idx_slab_mib(
@@ -1098,7 +1384,19 @@ public:
     int max_batch_slots() const noexcept { return max_batch_slots_; }
     int batch_suffix_cap() const noexcept { return slot_suffix_cap_; }
     bool batch_slab_mode() const noexcept { return batch_slab_mode_; }
+    bool w49a_batch_decode_enabled() const noexcept { return w49a_batch_decode_; }
+    bool non_slab_batch_ready() const noexcept {
+        return w78_t3a::w49a_non_slab_batch_ready_check(
+            initialized_, w49a_batch_decode_, batch_slab_mode_, max_batch_slots_,
+            longctx_pageable_8m_active_, hot_vram_tier_active_, hot_vram_tier_tokens_,
+            slot_hot_vram_cap_, pageable_slot_cap_,
+            d_dsa_idx_k_hot_ != nullptr, d_dsa_kv_hot_ != nullptr,
+            d_dsa_idx_k_cache_ == d_dsa_idx_k_hot_, d_dsa_kv_cache_ == d_dsa_kv_hot_,
+            dsa_idx_is_host_, h_batch_pkt_ != nullptr && d_batch_pkt_ != nullptr);
+    }
     int slot_slab_cap() const noexcept { return slot_slab_cap_; }
+    int slot_hot_vram_cap() const noexcept { return slot_hot_vram_cap_; }
+    int pageable_slot_cap() const noexcept { return pageable_slot_cap_; }
     bool batch_exact_suffix_merge() const noexcept { return batch_exact_suffix_merge_; }
     void prefill_into_slot(int slot, const int64_t* tokens, int count);
     void fork_batch_slots_from_live(const int32_t* slot_ids, int B);
@@ -1114,6 +1412,8 @@ public:
         int32_t* out_tokens,
         bool return_logits = false);
     int batch_mtp_max_k() const noexcept { return batch_mtp_max_k_; }
+    bool batch_mtp_isolated() const noexcept { return batch_mtp_isolated_; }
+    const batch_mtp_iso::BatchMtpSlotStateManager& batch_mtp_slots() const noexcept { return batch_mtp_slots_; }
     BatchMtpDraftResult draft_mtp_batch(
         const int32_t* slot_ids,
         const int64_t* last_tokens,
@@ -1636,6 +1936,7 @@ public:
     void capture_prefix_snapshot();
     void commit_decode_checkpoint();
     void reset_sequence();
+    void reset_sequence(int slot);
     void truncate_to(int new_len);
     bool rollback_last_verify(int consumed);
     uint64_t model_fp() const noexcept { return model_fp_; }
@@ -1800,6 +2101,10 @@ public:
     int idx_score_rows() const noexcept { return idx_score_rows_; }
     int moe_super_batch() const noexcept { return moe_super_batch_; }
     bool ingraph_mtp_kv_enabled() const noexcept { return ingraph_mtp_kv_; }
+    bool mtp_ingraph_step0_enabled() const noexcept { return mtp_ingraph_step0_enabled_; }
+    bool last_verify_ingraph_step0() const noexcept { return last_verify_ingraph_step0_; }
+    uint64_t mtp_ingraph_step0_hits() const noexcept { return mtp_ingraph_step0_hits_; }
+    uint64_t mtp_ingraph_step0_early_exits() const noexcept { return mtp_ingraph_step0_early_exits_; }
     int vocab_ema_stride() const noexcept { return vocab_ema_stride_; }
     bool gdp_decode_fused_enabled() const noexcept { return gdp_decode_fused_; }
     bool dsa_idx_bf16_fused_enabled() const noexcept { return dsa_idx_bf16_fused_; }
@@ -1812,6 +2117,10 @@ public:
     bool gdp_wy_shadow_active() const noexcept { return gdp_wy_shadow_active_; }
     bool gdp_deltalog_active() const noexcept { return gdp_deltalog_active_; }
     int gdp_deltalog_max_m() const noexcept { return gdp_deltalog_max_m_; }
+    bool dsa_str_pointer_copy_enabled() const noexcept { return dsa_str_pointer_copy_enabled_; }
+    uint64_t dsa_str_hits() const noexcept { return dsa_str_hits_; }
+    uint64_t dsa_str_oov_rescues() const noexcept { return dsa_str_oov_rescues_; }
+    uint64_t dsa_str_cont_ext() const noexcept { return dsa_str_cont_ext_; }
     bool v4_macro_rtr_ro_active() const noexcept { return v4_macro_rtr_ro_active_; }
     float v4_macro_tau() const noexcept { return v4_macro_tau_; }
     float mtp_rwf_w() const noexcept { return mtp_rwf_w_; }
@@ -2013,6 +2322,13 @@ private:
         float v4_gate_tau = -1.0f;
         int dual_zone_hot_rows = 0; // Wave-78 Track 3B: hot_prefix_end baked into graph (0 = single-zone PCIe)
         bool sid64_active = false;  // Wave-78 Track 3B: GpuSid64 + AnchorDelta-Sub15 captured in graph
+        bool ingraph_step0 = false; // Wave-82 P07a: Step-0 MTP completion captured in verify_whole tail
+        bool ingraph_step0_use_sl = false;
+        bool ingraph_step0_dice_16k = false;
+        bool ingraph_step0_dice_dh16_fix = false;
+        bool ingraph_step0_mask_reserved = false;
+        int32_t ingraph_step0_banned_tok = -1;
+        int32_t ingraph_step0_banned_tok2 = -1;
         uint64_t last_use = 0;
         aql_wire::Slot<AqlSession> aql;
     };
@@ -2023,6 +2339,7 @@ private:
         int g_idx = -1;
         int regime = -1;
         bool use_sl = false;
+        bool dsa_str = false;
         bool dice_16k = false;
         bool dice_dh16_fix = false;
         int dice_pos_off = -1;
@@ -2040,6 +2357,7 @@ private:
         int len = 0;
         int regime = -1;
         bool use_sl = false;
+        bool dsa_str = false;
         bool dice_16k = false;
         bool dice_dh16_fix = false;
         int dice_base_d = -1;
@@ -2066,6 +2384,7 @@ private:
         bool spec_always_d0 = false;
         float gate_a = 0.0f;
         float gate_b0 = 0.0f;
+        bool dsa_str = false;
         bool dice_16k = false;
         bool dice_dh16_fix = false;
         bool mask_reserved = false;
@@ -2098,6 +2417,13 @@ private:
         float v4_gate_tau = -1.0f;
         int dual_zone_hot_rows = 0; // Wave-78 Track 3B: hot_prefix_end baked into graph (0 = single-zone PCIe)
         bool sid64_active = false;  // Wave-78 Track 3B: GpuSid64 + AnchorDelta-Sub15 captured in graph
+        bool ingraph_step0 = false; // Wave-82 P07a: Step-0 MTP completion captured in verify_whole tail
+        bool ingraph_step0_use_sl = false;
+        bool ingraph_step0_dice_16k = false;
+        bool ingraph_step0_dice_dh16_fix = false;
+        bool ingraph_step0_mask_reserved = false;
+        int32_t ingraph_step0_banned_tok = -1;
+        int32_t ingraph_step0_banned_tok2 = -1;
         uint64_t last_use = 0;
         aql_wire::Slot<AqlSession> aql;
     };
@@ -2139,6 +2465,7 @@ private:
         bool fused_argmax = false;
         bool slab_mode = false;
         bool exact_suffix_merge = false;
+        uint64_t slot_perm_key = 0;
         int32_t banned_tok = -2;
         int32_t banned_tok2 = -2;
         uint64_t last_use = 0;
@@ -2206,6 +2533,7 @@ private:
         bool mask_reserved = false;
         bool slab_mode = false;
         bool exact_suffix_merge = false;
+        uint64_t slot_perm_key = 0;
         int eff_lp_k = 0;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
@@ -3095,10 +3423,24 @@ private:
     int max_batch_slots_ = 1;
     int slot_suffix_cap_ = 4096;
     bool batch_slab_mode_ = false;
+    bool w49a_batch_decode_ = false;
     int slot_slab_cap_ = 0;
+    int slot_hot_vram_cap_ = 0;
+    int pageable_slot_cap_ = 0;
+    uint64_t w49a_last_batch_reserve_bytes_ = 0;
+    uint64_t w49a_last_arena_slack_bytes_ = 0;
     bool batch_exact_suffix_merge_ = false;
     size_t kv_row_offset_ = 0;
     int kv_row_cap_ = 0;
+    inline bool w49a_batch_hot_active() const noexcept {
+        return w49a_batch_decode_ && !batch_slab_mode_ &&
+               max_batch_slots_ >= 2 && max_batch_slots_ <= w78_t3a::kW49aBatchMaxSlots &&
+               longctx_pageable_8m_active_ && hot_vram_tier_active_ &&
+               hot_vram_tier_tokens_ > 0 && slot_hot_vram_cap_ > 0 &&
+               d_dsa_idx_k_hot_ != nullptr && d_dsa_kv_hot_ != nullptr &&
+               d_dsa_idx_k_cache_ == d_dsa_idx_k_hot_ && d_dsa_kv_cache_ == d_dsa_kv_hot_ &&
+               !dsa_idx_is_host_;
+    }
     BatchDecodePacket* h_batch_pkt_ = nullptr;
     BatchDecodePacket* d_batch_pkt_ = nullptr;
     uint8_t batch_slot_phase_[MAX_BATCH_SLOTS] = {};
@@ -3166,6 +3508,8 @@ private:
     uint64_t batch_mtp_window_gen_ = 0;
     int batch_mtp_prefix_len_ = -1;
     int batch_mtp_suffix_valid_[MAX_BATCH_SLOTS] = {};
+    bool batch_mtp_isolated_ = false; // NEFON_BATCH_MTP_ISOLATED (default 0)
+    batch_mtp_iso::BatchMtpSlotStateManager batch_mtp_slots_{};
     int mtp_kv_logical_pos_ = 0;
     int mtp_kv_valid_begin_ = 0;
     bool mtp_window_draft_blocked_ = false;
@@ -3747,6 +4091,11 @@ private:
     int dsa_index_cache_tag_m_ = 0;
     int dsa_index_cache_tag_topk_ = 0;
     int dsa_index_cache_tag_src_qo_ = -1;
+    // Wave-82 P07b: opt-in 1-warp NoPE-DSA pointer-copy OOV rescue & contiguous continuation (0 B VRAM)
+    bool dsa_str_pointer_copy_enabled_ = false;
+    uint64_t dsa_str_hits_ = 0;
+    uint64_t dsa_str_oov_rescues_ = 0;
+    uint64_t dsa_str_cont_ext_ = 0;
 
     float* d_logits_ = nullptr;            // [MAX_SPEC_K + 1, vocab_size]
     float* d_argmax_scratch_ = nullptr;    // max(standard argmax+prob, lm_screen, nanospec)
@@ -3932,6 +4281,40 @@ private:
     bool last_verify_ingraph_mtp_kv_ = false;
     bool last_verify_ingraph_greedy_commit_ = false;
     bool last_verify_ingraph_sampled_commit_ = false; // sampler + WY commit ran inside the verify graph
+    // Wave-82 P07a: opt-in In-Graph Step-0 MTP Completion (`NEFON_MTP_INGRAPH_STEP0=0`, 0 B extra VRAM)
+    bool mtp_ingraph_step0_enabled_ = false;
+    bool last_verify_ingraph_step0_ = false;
+    bool last_verify_ingraph_step0_from_bridge_ = false;
+    bool ingraph_step0_valid_ = false;
+    int32_t ingraph_step0_kv_pos_ = -1;
+    int64_t ingraph_step0_tok_in_ = -1;
+    int32_t ingraph_step0_tok_out_ = -1;
+    float ingraph_step0_prob_ = 0.0f;
+    int ingraph_step0_lora_variant_ = -1;
+    bool ingraph_step0_use_sl_ = false;
+    int ingraph_step0_sl_refreshes_ = -1;
+    bool ingraph_step0_dice_16k_ = false;
+    float ingraph_step0_dice_temp_ = 0.0f;
+    float ingraph_step0_dice_min_p_ = 0.0f;
+    bool ingraph_step0_dice_dh16_fix_ = false;
+    uint64_t ingraph_step0_dice_seed_ = 0;
+    bool ingraph_step0_mask_reserved_ = false;
+    int32_t ingraph_step0_banned_tok_ = -1;
+    int32_t ingraph_step0_banned_tok2_ = -1;
+    uint64_t mtp_ingraph_step0_hits_ = 0;
+    uint64_t mtp_ingraph_step0_early_exits_ = 0;
+    void invalidate_ingraph_step0() noexcept {
+        last_verify_ingraph_step0_ = false;
+        last_verify_ingraph_step0_from_bridge_ = false;
+        ingraph_step0_valid_ = false;
+    }
+    void emit_ingraph_step0_mtp_tail(
+        bool sp0, bool h11_0, int spl0, bool use_sl,
+        bool dice_16k, const uint64_t* d_dice_seed, float dice_inv_temp,
+        float dice_min_p_log, bool dice_dh16_fix);
+    void latch_ingraph_step0_after_verify(
+        int n_acc, int64_t next_tok, bool is_sampled, float sample_temp, float sample_min_p,
+        uint64_t sample_seed, bool use_sl, int sl_refreshes, bool dice_16k, int lora_var);
     // O(1) partial verify rollback state (A1 + P1-1)
     bool last_verify_valid_ = false;
     int last_verify_base_pos_ = 0;

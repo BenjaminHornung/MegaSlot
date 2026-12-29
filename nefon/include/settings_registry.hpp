@@ -978,6 +978,8 @@ inline const std::vector<Spec>& registry() {
                         "Run Batch-MTP draft chains and packed verify rounds as captured GPU graphs with one host sync each (default 1, 0 = eager path)"),
         detail::mk_int("NEFON_BATCH_MTP_K", "0", 0, 3,
                        "Wave-23: speculative MTP draft steps per slot inside B=2..4 continuous batching (default 0, clamped [0, 3])"),
+        detail::mk_bool("NEFON_BATCH_MTP_ISOLATED", "0",
+                        "Wave-82 B3: fail-closed per-slot Batch-MTP/DIG-MTP state isolation, wrap-safe ring cursors, staggered EOS reset, and no silent K reduction (default 0)"),
         detail::mk_bool("NEFON_PAGEABLE_TILED_GATHER", "1",
                         "Wave-23: zero-VRAM tiled union sparse-gather for 8M 128K+ prefill (default 1)"),
         // ---- Wave-29: StrideKV / StrideMTP-ZeroPCIe, CG-ASS, DeepConf-CB4, decode graph & gdp_4out ----
@@ -1038,6 +1040,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-49A: spin-wait window in microseconds for persistent 8M CPU MQA/gather worker pool before CV sleep (default 200, clamp [0, 2000])"),
         detail::mk_int("NEFON_8M_HOT_VRAM_TIER_TOKENS", "0", 0, 2097152,
                        "Wave-49A/78: opt-in 2-tier Hot-VRAM idx_k + mapped-pinned KV tier row cap on 8M pageable boots before lazy spill (default 0=off, up to 2097152)"),
+        detail::mk_bool("NEFON_W49A_BATCH_DECODE", "0",
+                        "Wave-82 B1: opt-in non-slab W49A 8M + Hot-VRAM multi-slot batch route (B=2..4) with explicit batch reserve, 128 MiB slack floor, disjoint per-slot KV/IDX/hot partitions, and batch graph capture (default 0=off)"),
         detail::mk_bool("NEFON_8M_GPU_SLAB_KO", "1",
                         "W50 GSK: GPU slab Key-Outer prefill scan for unpinned DDR5 idx layers past bounce rows using idle 16 MiB/layer pinned slices (0 B extra VRAM; default 1 when pageable 8M active, 0=AVX-512 fallback)"),
         detail::mk_bool("NEFON_LM_HEAD_654_FUSED_ARGMAX", "0",
@@ -1278,6 +1282,8 @@ inline const std::vector<Spec>& registry() {
                         "Sprint-1B Part 3: fuse Opus-K3 fused_norm_wht straight to prequantized INT8 and feed exl3_linear_clamped_relu2_wht128_prequant_i8 at shexp_w1/dense_w1 prefill (0 B extra VRAM, exact fallback when ineligible; default 0)"),
         detail::mk_bool("NEFON_HETERO_BATCH_RUNNER", "0",
                         "Wave-48B: opt-in heterogeneous batch runner (mixed prefill/decode slots in one step; default 0)"),
+        detail::mk_bool("NEFON_HETERO_STUDIO_BATCH", "0",
+                        "Wave-82 Track B2: opt-in continuous heterogeneous streaming batcher for Studio agents (lifts exclusions on stream, tools, mixed prompts/lengths, nowait_bias, think_budget, and think_early_exit; keeps media/persistent/grammar solo; default 0)"),
         detail::mk_bool("NEFON_AVX512_SUPERBLOCKS", "1",
                         "Wave-48B: AVX-512 host indexer superblock tiling (default 1, 0 = per-block scan)"),
         // ---- W51: bulk DSA-MQA VRAM stage + bounded prefix pin leases + boilerplate-hit gate ----
@@ -1415,6 +1421,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-65: opt-in non-blocking 64-slot pinned-FP16 async ring (384 KiB) + 304 KiB snapshot publisher for OnlineDraftTTT (default 0)"),
         detail::mk_int("NEFON_MTP_DENSE_NT_OVERRIDE", "0", -1, 1,
                        "Wave-65/76A: Dense-MTP EXL3 non-temporal load override (-1 = legacy auto, 0 = disable NT for MALL hit [default], 1 = force NT)"),
+        detail::mk_bool("NEFON_MTP_INGRAPH_STEP0", "0",
+                        "Wave-82 P07a: opt-in in-graph Step-0 MTP completion in verify_whole post-commit tail (0 B VRAM, default 0)"),
         // ---- Wave-67A / Wave-69 registered runtime flags ----
         detail::mk_bool("NEFON_SB_HOIST_DENSE", "0",
                         "Wave-67A: alias for NEFON_SB_HOIST_DENSE_FFN (2x4096 fused FP16 Dense FFN hoist; default 0)"),
@@ -1533,6 +1541,8 @@ inline const std::vector<Spec>& registry() {
                          "Wave-78 Track 2: default PreBlock2Gate tau for effort=max/persistent (default 0.0 unlocks 40 V4 fusions)"),
         detail::mk_bool("NEFON_DSA_DUAL_ZONE_IDX", "1",
                         "Wave-78 Track 3B: split post-spill decode indexer across Hot-VRAM [0..H) + PCIe [H..seq) instead of abandoning Hot-VRAM (default 1)"),
+        detail::mk_bool("NEFON_DSA_STR_POINTER_COPY", "0",
+                        "Wave-82 P07b: opt-in 1-warp NoPE-DSA pointer-copy OOV rescue & contiguous continuation in MTP drafting (0 B VRAM, TVD=0, default 0)"),
         detail::mk_bool("NEFON_DSA_SID64_DECODE", "0",
                         "Wave-78 Track 3B: opt-in 0-FN GpuSid64 + AnchorDelta-Sub15 GPU block pruner inside idle 72 MiB VRAM slab for post-spill decode (default 0)"),
         detail::mk_int("NEFON_DSA_PREFILL_SID64_SPARSE", "0", 0, 1,
@@ -1573,6 +1583,9 @@ inline const std::vector<Spec>& registry() {
                         "Wave-81: opt-in unified-215 W2 2n L0-I$ shrink (<32 KB, 2-SGPR shift cascade) + isolated cnt==1 DEPTH=4 global-pipelined loop without ALL_LDS (default 0)"),
         detail::mk_bool("NEFON_EXL3_SPLITK_OPT1", "0",
                         "Wave-81 OPT-1: opt-in M=2..4 exl3_splitk/multi_splitk 4-tile b4 s_clause 0x3 + 4-deep b5/b8 u2_double_pp + 8-warp (m, k_half) parallel split-K epilogue (default 0; keeps BIASFREE_4B=false)"),
+        // ---- Wave-82 P1 #3 registered runtime flag (opt-in, default 0) ----
+        detail::mk_bool("NEFON_M56_FAST_PATH", "0",
+                        "Wave-82 P1 #3: opt-in fast path closing all 5 verified M<=4 cliffs for M=5..6 verify (MoE dispatch_mm {5,6} + DEEP15 + TUNED/W81, LM head dot2 M=5..6 + DSA tiled5/6, 5B_FULLWAVE Rule 2, SPLITK_OPT1/MULTI_KG2/MULTI_BF4B M=5..6, V4_W80_FUSED gate M=5..6; default 0 = 100% bit-identical legacy)"),
     };
     return reg;
 }
