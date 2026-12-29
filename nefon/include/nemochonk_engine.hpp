@@ -57,6 +57,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_hugepage_pin.hpp" // Wave-79: opt-in 2-MiB THP/HugeTLB + MTYPE_NC pinned 8M KV/IdxK pools
 #include "nemochonk_opticpak_runtime.hpp" // Wave-79/80: On-demand OpticPak 756x756 vision runtime (0 B permanent VRAM)
 #include "nemochonk_omni_shm.hpp"         // Wave-80: Omni EmbedOverrideTable + OmniPrefillRequest + block digests
+#include "nemochonk_mflashkv_gpu.cuh"     // Wave-79/80: opt-in 4-way CLOCK pure-GPU VRAM KV cache inside d_vram_idx_slab_
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -384,6 +385,28 @@ inline int resolve_vram_idx_slab_mib(
     if (env_primary && env_primary[0]) return parse_clamped(env_primary, 72);
     if (env_alias && env_alias[0])     return parse_clamped(env_alias, 72);
     return (hot_vram_tier_tokens >= kHotVramSlabAutoDisableTokens) ? 0 : 72;
+}
+
+// Wave-80 Pillar 3: post-spill alias helper (0 B extra VRAM when d_vram_idx_slab_ was
+// auto-disabled for hot_vram_tier_tokens >= 524K and the conversation spilled to host RAM).
+inline uint8_t* effective_vram_idx_slab(
+    uint8_t* d_slab, size_t slab_bytes,
+    uint8_t* d_hot, bool spilled, size_t hot_bytes,
+    size_t& out_bytes) noexcept
+{
+    // W80C P1-4: post-spill prefer idle d_dsa_idx_k_hot_ (e.g. 288 MiB) whenever larger than
+    // slab_bytes (e.g. 24-54 MiB with mFlashKV-GPU), giving Mode B plenty of single-shot capacity.
+    if (spilled && d_hot != nullptr && hot_bytes >= 2ULL * (4096ULL * 72ULL) &&
+        (d_slab == nullptr || hot_bytes > slab_bytes)) {
+        out_bytes = hot_bytes;
+        return d_hot;
+    }
+    if (d_slab != nullptr && slab_bytes > 0ULL) {
+        out_bytes = slab_bytes;
+        return d_slab;
+    }
+    out_bytes = 0ULL;
+    return nullptr;
 }
 
 // ---- DIG-MTP v2: 256 Sink + Sliding-Ring + 8-Slot Cyclic Future-Slot Guard Band ----
@@ -3204,6 +3227,10 @@ private:
     bool sid64_prefill_is_final_chunk_ = false;
     w78_t3b::Sid64SlabPlan sid64_plan_{};
     std::vector<int32_t> sid64_host_built_blocks_;
+    bool mflashkv_gpu_requested_ = false;       // NEFON_MFLASHKV_GPU (default 0 opt-in)
+    bool mflashkv_gpu_enabled_ = false;
+    bool mflashkv_gpu_dirty_from_prefill_ = false;
+    hf::nemochonk::mflashkv_gpu::MFlashKvGpuSlab mflashkv_gpu_slab_{};
 
     int8_t* sid64_centroids_layer(int idx_o) const noexcept {
         return (sid64_active_ && d_vram_idx_slab_ && idx_o >= 0 && idx_o < sid64_plan_.num_layers)
@@ -3255,6 +3282,70 @@ private:
     void clamp_sid64_for_rollback(int target_pos, bool defer_device_clamp) noexcept;
     void ensure_sid64_built_for_decode(int cur_pos);
     void sid64_note_decode_built(int end_pos) noexcept;
+
+    // Wave-80 Pillar 3: opt-in NEFON_DSA_PREFILL_SID64_SPARSE (0=off, 1=Mode-A + Mode-B).
+    int                   dsa_prefill_sid64_sparse_ = 0;
+    int                   w80_num_layers_ = 0;
+    int                   w80_max_blocks_ = 0;
+    int                   w80_max_slabs_ = 0;
+    int                   w80_tile_cap_ = 0;
+    int                   w80_tau_cap_m_ = 0;
+    int8_t*               d_w80_sid64_cent_ = nullptr;
+    Sid64Meta8*           d_w80_sid64_meta_ = nullptr;
+    Sid64LayerCtrl*       d_w80_sid64_ctrl_ = nullptr;
+    int8_t*               d_w80_super_cent_ = nullptr;
+    Sid64Meta8*           d_w80_super_meta_ = nullptr;
+    uint32_t*             d_w80_slab_orig_base_ = nullptr;
+    uint8_t*              d_w80_slab_mask_ = nullptr;
+    float*                d_w80_prefill_tau_ = nullptr;
+    int32_t*              d_w80_tile_active_blocks_ = nullptr;
+    int32_t*              d_w80_tile_active_count_ = nullptr;
+    int32_t*              d_w80_overflow_flag_ = nullptr;
+    std::vector<int32_t>  w80_sid64_built_blocks_;
+    std::vector<int32_t>  w80_super_built_slabs_;
+    std::vector<uint8_t>  h_w80_slab_mask_;
+    std::vector<uint32_t> h_w80_slab_orig_base_;
+    bool                  w80_mode_a_logged_ = false;
+    bool                  w80_mode_b_logged_ = false;
+    bool                  w80_hot_alias_logged_ = false;
+
+    void init_w80_prefill_sid64_buffers();
+    void release_w80_prefill_sid64_buffers() noexcept;
+    void reset_w80_prefill_sid64_state() noexcept;
+    bool ensure_w80_sid64_and_super_built(
+        const uint8_t* idx_k_cache,
+        const uint8_t* dz_hot_ptr,
+        int dz_hot_prefix_end,
+        int idx_o,
+        int past_len,
+        int total_pos,
+        int8_t*& out_cent,
+        Sid64Meta8*& out_meta,
+        int8_t*& out_super_cent,
+        Sid64Meta8*& out_super_meta,
+        int& out_built_blocks);
+    bool build_w80_prefill_sid64_mode_a(
+        const uint8_t* idx_k_cache,
+        const uint8_t* dz_hot_ptr,
+        int dz_hot_prefix_end,
+        int idx_o,
+        int past_len,
+        int M,
+        int total_pos,
+        size_t score_buf_bytes,
+        DsaSidPruneView& out_view);
+    bool run_w80_prefill_sid64_mode_b(
+        const uint8_t* idx_k_cache,
+        const uint8_t* h_idx_l,
+        const uint8_t* dz_hot_ptr,
+        int dz_hot_prefix_end,
+        int idx_o,
+        int past_len,
+        int M,
+        int total_pos,
+        float* score_buf,
+        size_t score_buf_bytes,
+        bool skip_dsa_prefill_sync);
 
     bool kv_native_pool_active() const noexcept {
         return d_dsa_kv_pageable_ != nullptr && pageable_8m_runtime_active() &&

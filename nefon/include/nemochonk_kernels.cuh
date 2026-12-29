@@ -1110,16 +1110,25 @@ constexpr int DSA_STREAM_MAX_K_PUBLIC = 2048;
 // to a build without this struct.
 // ----------------------------------------------------------------------------
 struct DsaSidPruneView {
-    const int32_t* d_active_blocks   = nullptr; // [tiles][row_stride] ascending block ids
-    const int32_t* d_active_count    = nullptr; // Optional [tiles] exact device-side counts
-    int            max_active_blocks = 0;       // Host upper bound on entries per tile
-    int            row_stride        = 0;       // Elements between tile rows (>= max_active_blocks)
-    int            sid_block_size    = 256;     // Keys per SID block (power of two, >= 64)
+    const int32_t*  d_active_blocks     = nullptr; // [tiles][row_stride] ascending block ids
+    const int32_t*  d_active_count      = nullptr; // Optional [tiles] exact device-side counts
+    int             max_active_blocks   = 0;       // Host upper bound on entries per tile
+    int             row_stride          = 0;       // Elements between tile rows (>= max_active_blocks)
+    int             sid_block_size      = 256;     // Keys per SID block (power of two, >= 64)
+    // Wave-80 Pillar 3 optional extensions (default values preserve legacy ABI & behavior).
+    const float*    d_warm_tau          = nullptr; // Optional [M] certified lower-bound tau_q
+    const uint32_t* d_slab_orig_base    = nullptr; // Optional [num_compact_slabs] compact->orig 4096-row slab bases (Mode B)
+    int             num_compact_slabs   = 0;
+    int             compact_active_rows = 0;       // Active row count in compacted VRAM slab (Mode B)
+    bool            force_v2_inline     = false;   // Force OpusK2 V2_INLINE Q12 path
 
     bool valid() const noexcept {
         return d_active_blocks != nullptr && max_active_blocks > 0 &&
                row_stride >= max_active_blocks && sid_block_size >= 64 &&
                (sid_block_size & (sid_block_size - 1)) == 0;
+    }
+    bool has_w80_mode_b() const noexcept {
+        return d_slab_orig_base != nullptr && num_compact_slabs > 0 && compact_active_rows > 0;
     }
 };
 

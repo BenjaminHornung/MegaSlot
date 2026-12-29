@@ -209,6 +209,14 @@ struct OpusK2ScanParams {
     const int32_t*  d_active_count  = nullptr; // [1] device int32, <= n_active_blocks
     int             sid_block_size  = 256;     // keys per SID block (matches sid_gpu_block_size_)
 
+    // --- Wave-80 Pillar 3: Mode-B compact slab remap + forced V2_INLINE ------
+    // Optional compact-to-original 4096-row slab base map:
+    //   orig_key = d_slab_orig_base[c >> 12] + (c & 4095u)
+    // nullptr => contiguous indexing (bit-identical to legacy behavior).
+    const uint32_t* d_slab_orig_base  = nullptr; // [num_compact_slabs] strictly ascending orig_row_base
+    int             num_compact_slabs = 0;
+    bool            force_v2_inline   = false;   // true => force OpusK2 V2_INLINE Q12 path
+
     // Caller-owned scratch buffer (reuses existing <= 8 MiB d_idx_scores_).
     void*           d_scratch      = nullptr;
     size_t          scratch_bytes  = 0;
@@ -1532,7 +1540,9 @@ int launch_opus_k2_overflow_row_fallback(
     bool              causal,
     int32_t*          d_topk_idx,
     int32_t*          d_topk_counts,
-    StreamHandle      stream);
+    StreamHandle      stream,
+    const uint32_t*   d_slab_orig_base = nullptr,
+    uint32_t          num_compact_slabs = 0u);
 
 int launch_opus_k2_int4_wmma_dsa_scan(
     const OpusK2ScanParams& params,

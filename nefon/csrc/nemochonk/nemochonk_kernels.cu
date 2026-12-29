@@ -23656,19 +23656,22 @@ static bool try_launch_opus_k2_warm_topk(
     int sample_k,
     cudaStream_t stream,
     const DsaSidPruneView* sid_prune = nullptr,
-    int sid_prune_tile = 0)
+    int sid_prune_tile = 0,
+    int sid_warm_tau_off = 0)
 {
-    if (!opus_k2::opus_k2_env_enabled() || !get_opus_k2_warm_tau_enabled()) return false;
+    const bool w80_mode_b = (sid_prune != nullptr) && sid_prune->has_w80_mode_b();
+    const bool w80_force_k2 = (sid_prune != nullptr) && (sid_prune->force_v2_inline || w80_mode_b);
+    if (!w80_force_k2 && (!opus_k2::opus_k2_env_enabled() || !get_opus_k2_warm_tau_enabled())) return false;
     if (!iq || !iw_scaled || !idx_k_cache_bytes || !d_scores_scratch || !d_topk_idx || !d_topk_counts) {
         return false;
     }
-    if (M <= 8 || M > 2048 || topk <= 0 || max_seq <= topk * 2) return false;
+    if (M <= 8 || M > 2048 || topk <= 0 || (!w80_mode_b && max_seq <= topk * 2)) return false;
     if (((reinterpret_cast<uintptr_t>(iq) & 15ULL) != 0ULL) ||
         ((reinterpret_cast<uintptr_t>(d_scores_scratch) & 15ULL) != 0ULL)) {
         return false;
     }
 
-    const int q_bits = get_opus_k2_qbits();
+    const int q_bits = w80_force_k2 ? 12 : get_opus_k2_qbits();
     const auto lay = opus_k2::compute_opus_k2_scratch_layout(
         static_cast<size_t>(M), static_cast<size_t>(cand_cap), q_bits);
     if (!lay.valid || scores_buf_bytes < lay.total_bytes) return false;
@@ -23683,13 +23686,20 @@ static bool try_launch_opus_k2_warm_topk(
     // Estimated tau: keeps ~topk + slack keys per row. The guaranteed bounds (topk-th of 4096 samples,
     // previous row's top-k minimum) kept ~max_seq/2 keys and overflowed cand_cap on nearly every row.
     // Rows with cand_cnt < topk are recomputed exactly by the overflow rescue below.
-    p.strided_sample_k = sample_k;
-    p.strided_rank_z = opus_k2::kWarmRankZ;
+    if (sid_prune != nullptr && sid_prune->d_warm_tau != nullptr) {
+        p.d_warm_tau = sid_prune->d_warm_tau + sid_warm_tau_off;
+        p.strided_sample_k = 0;
+        p.strided_rank_z = 0.0f;
+    } else {
+        p.strided_sample_k = sample_k;
+        p.strided_rank_z = opus_k2::kWarmRankZ;
+    }
     p.topk = topk;
     p.M = M;
     p.past_len = past_len;
     p.key_base = 0u;
-    p.n_keys = static_cast<uint32_t>(max_seq);
+    p.n_keys = w80_mode_b ? static_cast<uint32_t>(sid_prune->compact_active_rows)
+                          : static_cast<uint32_t>(max_seq);
     p.cand_cap = cand_cap;
     p.q_bits = q_bits;
     p.causal = true;
@@ -23698,10 +23708,17 @@ static bool try_launch_opus_k2_warm_topk(
     p.allow_large_scratch = true;
     p.d_scratch = d_scores_scratch;
     p.scratch_bytes = scores_buf_bytes;
-    // Sprint-2C: attach the screened block row for this 64-query tile. p.key_base
-    // is 0 here, so the launcher's `key_base % sid_block_size == 0` precondition
-    // always holds. A null / invalid view leaves the dense scan untouched.
-    if (sid_prune != nullptr && sid_prune->valid() && M > 0 && M <= 64 && sid_prune_tile >= 0) {
+    p.force_v2_inline = w80_force_k2;
+    // Sprint-2C / Wave-80 Pillar 3: Mode B passes compacted 4096-row slabs with
+    // compact->orig base map; Mode A attaches the screened block row for this 64-query tile.
+    // p.key_base is 0 here, so `key_base % sid_block_size == 0` always holds.
+    if (w80_mode_b) {
+        p.d_slab_orig_base = sid_prune->d_slab_orig_base;
+        p.num_compact_slabs = sid_prune->num_compact_slabs;
+        p.d_active_blocks = nullptr;
+        p.d_active_count = nullptr;
+        p.n_active_blocks = 0;
+    } else if (sid_prune != nullptr && sid_prune->valid() && M > 0 && M <= 64 && sid_prune_tile >= 0) {
         p.d_active_blocks = sid_prune->d_active_blocks +
                             static_cast<size_t>(sid_prune_tile) * static_cast<size_t>(sid_prune->row_stride);
         p.d_active_count = (sid_prune->d_active_count != nullptr)
@@ -23752,7 +23769,7 @@ static bool try_launch_opus_k2_warm_topk(
         }
     };
 
-    if (strict_fallback) {
+    if (strict_fallback && !w80_force_k2) {
         if (opus_k2::launch_opus_k2_select_topk_from_cands(
                 d_cands, d_cand_cnt, d_overflow, cand_cap, topk, past_len, M,
                 d_topk_idx, d_topk_counts, stream, nullptr, /*mark_overflow_rows=*/false) != 0) {
@@ -23782,8 +23799,9 @@ static bool try_launch_opus_k2_warm_topk(
     if (opus_k2::launch_opus_k2_overflow_row_fallback(
             d_qn, d_q_half_sc, d_q_bias, d_w_copy, idx_k_cache_bytes, nullptr,
             d_cands, d_cand_cnt, d_overflow, cand_cap, M, past_len,
-            0u, static_cast<uint32_t>(max_seq), topk, q_bits, true,
-            d_topk_idx, d_topk_counts, stream) != 0) {
+            0u, p.n_keys, topk, q_bits, true,
+            d_topk_idx, d_topk_counts, stream,
+            p.d_slab_orig_base, static_cast<uint32_t>(std::max(0, p.num_compact_slabs))) != 0) {
         return false;
     }
     return true;
@@ -26877,10 +26895,15 @@ void launch_dsa_idx_score_topk_stream_impl(
     const bool idx_k_in_host_mem = !ko_slab && is_ptr_host_memory(idx_k_cache_bytes);
     bool skip_ko_for_k2 = false;
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
-    skip_ko_for_k2 = !ko_slab && opus_k2::opus_k2_env_enabled() && (key_outer_mode != 2) &&
+    const bool w80_mode_b_ko = (sid_prune != nullptr) && sid_prune->has_w80_mode_b();
+    const bool w80_force_k2_ko = (sid_prune != nullptr) && (sid_prune->force_v2_inline || w80_mode_b_ko);
+    skip_ko_for_k2 = !ko_slab &&
+                     (opus_k2::opus_k2_env_enabled() || w80_force_k2_ko) &&
+                     (key_outer_mode != 2 || w80_force_k2_ko) &&
                      !idx_k_in_host_mem &&
                      idx_int4 && idx_d == 128 && idx_h == 4 && d_row_lens == nullptr &&
-                     (total_pos_ko > topk * 2) && (scores_buf_bytes >= opus_k2::kMaxScratchBytes);
+                     (w80_mode_b_ko || total_pos_ko > topk * 2) &&
+                     (scores_buf_bytes >= opus_k2::kMaxScratchBytes);
 #endif
     const bool ko_eligible = ko_slab || (!skip_ko_for_k2 &&
         ((key_outer_mode == 2) ||
@@ -27149,19 +27172,24 @@ void launch_dsa_idx_score_topk_stream_impl(
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
     // Zero-dense-score K2 warm-tau candidate Top-K: groups are independent (tau comes from a key sample,
     // not from the previous group), with graceful streaming fallback if the buffer is too tight.
-    if (opus_k2::opus_k2_env_enabled() && get_opus_k2_warm_tau_enabled() &&
+    const bool w80_mode_b = (sid_prune != nullptr) && sid_prune->has_w80_mode_b();
+    const bool w80_force_k2 = (sid_prune != nullptr) && (sid_prune->force_v2_inline || w80_mode_b);
+    const bool k2_warm_on = (opus_k2::opus_k2_env_enabled() && get_opus_k2_warm_tau_enabled()) || w80_force_k2;
+    if (k2_warm_on &&
         !idx_k_in_host_mem &&
         idx_int4 && idx_d == 128 && idx_h == 4 && M > 8 &&
-        d_row_lens == nullptr && (past_len + M) > topk * 2) {
+        d_row_lens == nullptr && (w80_mode_b || (past_len + M) > topk * 2)) {
         int k2_m_grp = 0;
         uint32_t k2_cap = 0u;
         int k2_sample = 0;
-        if (pick_opus_k2_warm_shape(M, topk, get_opus_k2_qbits(), past_len + M, scores_buf_bytes,
+        const int k2_qbits = w80_force_k2 ? 12 : get_opus_k2_qbits();
+        const int k2_keys_bound = w80_mode_b ? std::max(past_len + M, topk + 1) : (past_len + M);
+        if (pick_opus_k2_warm_shape(M, topk, k2_qbits, k2_keys_bound, scores_buf_bytes,
                                     k2_m_grp, k2_cap, k2_sample)) {
             // Sprint-2C: one scan call must cover exactly one screened 64-query
             // tile, because the block list is only certified 0-FN for the queries
             // that produced it and Stage-1 shares a key strip across MQ=64.
-            const bool k2_sid_prune = (sid_prune != nullptr) && sid_prune->valid();
+            const bool k2_sid_prune = !w80_mode_b && (sid_prune != nullptr) && sid_prune->valid();
             if (k2_sid_prune && k2_m_grp > 64) k2_m_grp = 64;
             bool k2_completed = true;
             int step_m = 0;
@@ -27186,8 +27214,13 @@ void launch_dsa_idx_score_topk_stream_impl(
                         out_idx_q, out_cnt_q,
                         past_q, sm, max_seq_q, topk,
                         k2_cap, k2_sample, stream,
-                        k2_sid_prune ? sid_prune : nullptr,
-                        sid_prune_tile0 + (off >> 6))) {
+                        (k2_sid_prune || w80_mode_b) ? sid_prune : nullptr,
+                        sid_prune_tile0 + (off >> 6),
+                        off)) {
+                    if (w80_mode_b) {
+                        throw std::runtime_error(
+                            "launch_dsa_idx_score_topk_stream_impl: Wave-80 Mode-B OpusK2 V2_INLINE launch failed");
+                    }
                     if (!try_launch_opus_k2_dense_topk_chunked(
                             iq_q, iw_q, idx_k_cache_bytes,
                             reinterpret_cast<float*>(d_scores_scratch), scores_buf_bytes,
@@ -27214,6 +27247,9 @@ void launch_dsa_idx_score_topk_stream_impl(
                 }
             }
             if (k2_completed) return;
+        } else if (w80_mode_b) {
+            throw std::runtime_error(
+                "launch_dsa_idx_score_topk_stream_impl: Wave-80 Mode-B scratch too small for OpusK2 V2_INLINE");
         }
     }
 #endif

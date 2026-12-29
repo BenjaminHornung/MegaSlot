@@ -16,6 +16,7 @@
 #include "nemochonk_draft_head_16k.hpp"
 #include "nemochonk_stream_index.hpp"
 #include "nemochonk_exact_union.hpp"
+#include "nemochonk_bitmap_union.hpp"
 #include "nemochonk_longctx_4m_controller.hpp"
 #include "settings_registry.hpp"
 #include "nefon_platform.hpp"
@@ -39,7 +40,9 @@
 #endif
 #if defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3
 #include "nemochonk_opus_k1_moe_wmma.cuh"
+#include "nemochonk_opus_k2_int4_scan.cuh"
 #include "nemochonk_opus_k3_fused_norm_wht.cuh"
+#include "nemochonk_prefill_sid64_sparse.cuh"
 #endif
 
 #include <algorithm>
@@ -2325,6 +2328,124 @@ void nemochonk_remap_mtp_dig_topk_kernel(
             }
         }
     }
+}
+
+// Wave-79/80: 1-kernel bitmap ExactUnion (0 Arg::Opaque, 0 globals) paired with mFlashKV-GPU
+// probe_gather/admit_misses so we never run the legacy full-PCIe dsa_eu_gather_rows_k4v2_256_nt_kernel.
+__device__ __forceinline__ bool mflashkv_eu_should_early_exit(const int32_t* d_early_stop) noexcept {
+    if (d_early_stop == nullptr) return false;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    const int st = __builtin_amdgcn_readfirstlane(
+        __scoped_atomic_load_n(const_cast<int32_t*>(d_early_stop), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+    return st != 0;
+#else
+    return *reinterpret_cast<const volatile int32_t*>(d_early_stop) != 0;
+#endif
+}
+
+__global__ __launch_bounds__(hf::nemochonk::bmu::kLanes)
+void mflashkv_eu_bitmap_union_kernel(
+    const int32_t* __restrict__ d_topk_idx,
+    const int32_t* __restrict__ d_topk_counts,
+    int past_len,
+    const int32_t* __restrict__ d_past_len,
+    int M,
+    int K,
+    int32_t* __restrict__ unique_pos,
+    int32_t* __restrict__ remapped_topk,
+    int32_t* __restrict__ d_union_count,
+    const int32_t* __restrict__ d_early_stop)
+{
+    namespace bmu = hf::nemochonk::bmu;
+    if (mflashkv_eu_should_early_exit(d_early_stop)) return;
+    const int eff_past = d_past_len ? *d_past_len : past_len;
+    const int tile = static_cast<int>(blockIdx.x);
+    if (!bmu::tile_is_active(tile, eff_past, M)) return;
+    __shared__ bmu::Lds s;
+    const int t = static_cast<int>(threadIdx.x);
+    const int n_tiles = static_cast<int>(gridDim.x);
+    const bmu::Args a{d_topk_idx, d_topk_counts, eff_past, M, K, unique_pos, remapped_topk, d_union_count};
+
+    bmu::phase_clear(s, t);
+    __syncthreads();
+    bmu::phase_mark(s, a, tile, n_tiles, t);
+    __syncthreads();
+    bmu::phase_count(s, t);
+    __syncthreads();
+    BMU_NO_UNROLL
+    for (int off = 1; off < bmu::kLanes; off <<= 1) {
+        const uint32_t add = bmu::phase_scan_read(s, t, off);
+        __syncthreads();
+        bmu::phase_scan_add(s, t, add);
+        __syncthreads();
+    }
+    bmu::phase_rank(s, t);
+    __syncthreads();
+    bmu::phase_emit(s, a, tile, n_tiles, t);
+}
+
+static bool launch_mflashkv_eu_gather(
+    const hf::nemochonk::mflashkv_gpu::MFlashKvGpuSlab& mflash_slab,
+    uint32_t mflash_layer,
+    const uint8_t* kv_cache_host_dev,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    int host_past_len,
+    const int32_t* d_past_len,
+    int max_seq_len,
+    int M,
+    int topk_cap,
+    size_t row_bytes,
+    void* staging_buf,
+    size_t staging_bytes,
+    bool record_misses,
+    const uint8_t*& out_staged_kv,
+    const int32_t*& out_remapped_topk,
+    cudaStream_t stream,
+    const int32_t** out_unique_pos,
+    const int32_t** out_d_union_count,
+    const int32_t* d_early_stop)
+{
+    namespace bmu = hf::nemochonk::bmu;
+    if (!mflash_slab.base || !mflash_slab.lay.valid || mflash_layer >= mflash_slab.lay.num_layers) return false;
+    if (!kv_cache_host_dev || !d_topk_idx || !staging_buf || row_bytes != 256ULL) return false;
+    if (M < kExactUnionMinM || M > kExactUnionMaxM || topk_cap < bmu::kBatch) return false;
+    if ((reinterpret_cast<uintptr_t>(kv_cache_host_dev) & 15u) != 0u) return false;
+    if (d_past_len == nullptr && host_past_len < topk_cap) return false;
+
+    const ExactUnionLayout lay = exact_union_layout(
+        M, topk_cap, max_seq_len, row_bytes, staging_bytes, /*require_compact_kv=*/true);
+    if (!lay.valid) return false;
+    uint8_t* base = static_cast<uint8_t*>(staging_buf);
+    int32_t* unique_pos = reinterpret_cast<int32_t*>(base + lay.unique_pos_off);
+    int32_t* remapped_topk = reinterpret_cast<int32_t*>(base + lay.remapped_topk_off);
+    int32_t* d_union_count = reinterpret_cast<int32_t*>(base + lay.union_count_off);
+    uint8_t* compact_kv = base + lay.compact_kv_off;
+    if ((reinterpret_cast<uintptr_t>(compact_kv) & 15u) != 0u) return false;
+
+    const int n_tiles = bmu::tiles(max_seq_len);
+    mflashkv_eu_bitmap_union_kernel<<<n_tiles, bmu::kLanes, 0, stream>>>(
+        d_topk_idx, d_topk_counts, host_past_len, d_past_len, M, topk_cap,
+        unique_pos, remapped_topk, d_union_count, d_early_stop);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_probe_gather(
+        mflash_slab, mflash_layer, kv_cache_host_dev,
+        unique_pos, d_union_count, compact_kv,
+        lay.N, max_seq_len, stream, d_early_stop, record_misses);
+    if (record_misses) {
+        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_admit_misses(
+            mflash_slab, mflash_layer, compact_kv, kv_cache_host_dev,
+            lay.N, max_seq_len, stream, d_early_stop);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    out_staged_kv = compact_kv;
+    out_remapped_topk = remapped_topk;
+    const bool gaps = (n_tiles > 1);
+    if (out_unique_pos) *out_unique_pos = gaps ? nullptr : unique_pos;
+    if (out_d_union_count) *out_d_union_count = gaps ? nullptr : d_union_count;
+    return true;
 }
 
 // Wave-78 Track 3A (Breakthrough #3): single-launch M=1 host->VRAM K4V2 stash into d_v4_m2_eu_staging_
@@ -5458,6 +5579,7 @@ void NemoChonkEngine::release() {
     pageable_idx_bounce_bytes_ = 0;
     pageable_idx_bounce_rows_ = 0;
     release_vram_idx_slab();
+    release_w80_prefill_sid64_buffers();
     if (h_dsa_kv_pageable_) {
         if (d_dsa_kv_pageable_) {
             hf::any_order::RegionTable::arena().drop(d_dsa_kv_pageable_, dsa_kv_pageable_bytes_);
@@ -5556,6 +5678,11 @@ void NemoChonkEngine::release() {
     sid64_prefill_is_final_chunk_ = false;
     sid64_plan_ = {};
     sid64_host_built_blocks_.clear();
+    dsa_prefill_sid64_sparse_ = 0;
+    mflashkv_gpu_requested_ = false;
+    mflashkv_gpu_enabled_ = false;
+    mflashkv_gpu_dirty_from_prefill_ = false;
+    mflashkv_gpu_slab_ = {};
     dsa_mqa_cpu_avx512_explicit_ = false;
     dsa_kv_hot_layer_bytes_ = 0;
     dsa_idx_k_hot_layer_bytes_ = 0;
@@ -8848,6 +8975,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         hot_vram_rearm_pending_ = false;
         dsa_dual_zone_idx_ = resolve_bool_env("NEFON_DSA_DUAL_ZONE_IDX", true);
         dsa_sid64_decode_ = resolve_bool_env("NEFON_DSA_SID64_DECODE", false);
+        mflashkv_gpu_requested_ = resolve_bool_env("NEFON_MFLASHKV_GPU", false);
         hot_vram_dual_zone_valid_rows_ = 0;
         if (!batch_slab_mode_ && max_seq_len_ > 1048576 && dsa_kv_is_host_ && dsa_idx_is_host_ &&
             idx_int4_ && num_indexer_layers_ > 0 && cfg_.num_dsa_layers > 0) {
@@ -12572,6 +12700,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     if (d_dsa_idx_k_pageable_ != nullptr) {
         init_vram_idx_slab();
     }
+    init_w80_prefill_sid64_buffers();
     init_gdp_4out_bf16_flag();
     init_dfly21_if_enabled();
     init_dola_apc_if_enabled();
@@ -17835,6 +17964,10 @@ void NemoChonkEngine::rearm_hot_vram_tier_from_spilled() {
     destroy_m1_graphs(/*keep_prefill_gdp_graphs=*/true);
     resident_.clear();
     activate_hot_vram_tier_pointers();
+    if (mflashkv_gpu_enabled_ && stream_ && !w51_stream_is_capturing(stream_)) {
+        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_invalidate_all(mflashkv_gpu_slab_, stream_);
+        mflashkv_gpu_dirty_from_prefill_ = false;
+    }
 #ifdef __linux__
     if (h_dsa_kv_pageable_ && !d_dsa_kv_pageable_ && dsa_kv_pageable_bytes_ > 0) {
         (void)madvise(h_dsa_kv_pageable_, dsa_kv_pageable_bytes_, MADV_DONTNEED);
@@ -18054,11 +18187,12 @@ uint8_t* NemoChonkEngine::alloc_native_idx_pool(size_t bytes) {
 
 void NemoChonkEngine::init_vram_idx_slab() {
     release_vram_idx_slab();
+    release_w80_prefill_sid64_buffers();
     if (!d_dsa_idx_k_pageable_ || dsa_idx_k_row_bytes_ == 0 || !idx_int4_) return;
     const char* env_primary = hf::env::get("NEFON_IDX_VRAM_SLAB_MIB");
     const char* env_alias = hf::env::get("NEFON_8M_VRAM_IDX_SLAB_MIB");
     const int req_mib = w78_t3b::resolve_vram_idx_slab_mib_with_sid64(
-        hot_vram_tier_tokens_, env_primary, env_alias, dsa_sid64_decode_);
+        hot_vram_tier_tokens_, env_primary, env_alias, dsa_sid64_decode_ || mflashkv_gpu_requested_);
     if (req_mib <= 0) {
         if ((!env_primary || !env_primary[0]) && (!env_alias || !env_alias[0]) &&
             hot_vram_tier_tokens_ >= w78_t3a::kHotVramSlabAutoDisableTokens) {
@@ -18066,9 +18200,9 @@ void NemoChonkEngine::init_vram_idx_slab() {
                 "[nemochonk] Wave-78: outside-arena VRAM idx slab skipped by default (hot_vram_tier_tokens=%d >= %d; set NEFON_IDX_VRAM_SLAB_MIB>0 to force)\n",
                 hot_vram_tier_tokens_, w78_t3a::kHotVramSlabAutoDisableTokens);
             std::fflush(stderr);
-        } else if (dsa_sid64_decode_) {
+        } else if (dsa_sid64_decode_ || mflashkv_gpu_requested_) {
             std::fprintf(stderr,
-                "[nemochonk] Wave-78 NEFON_DSA_SID64_DECODE=1 OFF: slab disabled (NEFON_IDX_VRAM_SLAB_MIB=0); fail-closed to stream decode\n");
+                "[nemochonk] Wave-78/80 slab-resident features OFF: slab disabled (NEFON_IDX_VRAM_SLAB_MIB=0); fail-closed\n");
             std::fflush(stderr);
         }
         return;
@@ -18082,7 +18216,7 @@ void NemoChonkEngine::init_vram_idx_slab() {
         (void)cudaGetLastError();
         std::fprintf(stderr,
             "[nemochonk] NEFON_IDX_VRAM_SLAB_MIB=%d OFF: insufficient outside-arena VRAM%s\n",
-            req_mib, dsa_sid64_decode_ ? " (NEFON_DSA_SID64_DECODE fail-closed)" : "");
+            req_mib, (dsa_sid64_decode_ || mflashkv_gpu_requested_) ? " (fail-closed)" : "");
         std::fflush(stderr);
         return;
     }
@@ -18093,24 +18227,87 @@ void NemoChonkEngine::init_vram_idx_slab() {
     vram_idx_slab_single_rows_ = static_cast<int>(
         std::min<size_t>(size_t(std::numeric_limits<int>::max()), slab_bytes / dsa_idx_k_row_bytes_));
 
-    if (dsa_sid64_decode_ && !batch_slab_mode_ && num_indexer_layers_ > 0 &&
-        cfg_.dsa_n_heads == w78_t3b::kSid64Heads &&
-        cfg_.dsa_head_dim == w78_t3b::kSid64HeadDim &&
-        cfg_.dsa_topk > 0) {
-        const w78_t3b::Sid64SlabPlan plan = w78_t3b::carve_sid64_in_slab(
-            slab_bytes, num_indexer_layers_, cfg_.dsa_topk, max_seq_len_, align_bytes);
-        if (plan.valid) {
-            sid64_plan_ = plan;
-            sid64_active_ = true;
-            sid64_rollback_pending_ = false;
-            vram_idx_slab_prefill_bytes_ = plan.prefill_bytes;
+    // Wave-79/80 (MF-P0-1): carve mFlashKV-GPU FIRST inside [0, lay.total_bytes), then shift
+    // GpuSid64 into the strictly disjoint remainder [lay.total_bytes, slab_bytes).
+    mflashkv_gpu_enabled_ = false;
+    mflashkv_gpu_dirty_from_prefill_ = false;
+    mflashkv_gpu_slab_ = {};
+    size_t mflash_used_bytes = 0ULL;
+    if (mflashkv_gpu_requested_ && !batch_slab_mode_ &&
+        cfg_.num_dsa_layers > 0 && kv_mode_ == NemoChonkKvMode::K4V2 &&
+        dsa_kv_row_bytes_ == 256ULL) {
+        hf::nemochonk::mflashkv_gpu::MFlashKvGpuConfig mcfg{};
+        mcfg.num_layers = static_cast<uint32_t>(cfg_.num_dsa_layers);
+        mcfg.sets_per_layer = static_cast<uint32_t>(std::max(0, resolve_int_env("NEFON_MFLASHKV_GPU_SETS", 8192)));
+        mcfg.slot_bytes = 240u; // lossless default for both Uniform & EDEN K4V2
+        mcfg.budget_bytes = std::min(hf::nemochonk::mflashkv_gpu::kMaxBudgetBytes, slab_bytes);
+        const auto lay = hf::nemochonk::mflashkv_gpu::compute_layout(mcfg);
+        if (lay.valid) {
+            mflashkv_gpu_slab_.base = d_vram_idx_slab_;
+            mflashkv_gpu_slab_.lay = lay;
+            hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_init_all(mflashkv_gpu_slab_, stream_);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            mflashkv_gpu_enabled_ = true;
+            mflash_used_bytes = lay.total_bytes; // 256-B aligned
+            // Cap p1c prefill staging strictly within pool_bytes (never touches tags/meta/clock/miss/ctrl).
+            vram_idx_slab_prefill_bytes_ = (lay.pool_bytes / align_bytes) * align_bytes;
             vram_idx_slab_single_rows_ = static_cast<int>(
                 std::min<size_t>(size_t(std::numeric_limits<int>::max()),
                                  vram_idx_slab_prefill_bytes_ / dsa_idx_k_row_bytes_));
+            hf::any_order::RegionTable::arena().add(d_vram_idx_slab_, mflash_used_bytes);
+            std::fprintf(stderr,
+                "[nemochonk] Wave-80 NEFON_MFLASHKV_GPU=1 ON inside d_vram_idx_slab_: slab=%.3f MiB (mflash=%.3f MiB [%uL x %u sets x 4 ways x %u B], prefill_cap=%.3f MiB [%d rows], remainder=%.3f MiB, 0.00 MiB new VRAM)\n",
+                double(slab_bytes) / (1024.0 * 1024.0),
+                double(mflash_used_bytes) / (1024.0 * 1024.0),
+                lay.num_layers, lay.sets_per_layer, lay.slot_bytes,
+                double(vram_idx_slab_prefill_bytes_) / (1024.0 * 1024.0),
+                vram_idx_slab_single_rows_,
+                double(slab_bytes - mflash_used_bytes) / (1024.0 * 1024.0));
+            std::fflush(stderr);
+        } else {
+            std::fprintf(stderr,
+                "[nemochonk] Wave-80 NEFON_MFLASHKV_GPU=1 OFF: invalid/over-budget config (layers=%u, sets=%u, slab=%.3f MiB, max=%.3f MiB); fail-closed\n",
+                mcfg.num_layers, mcfg.sets_per_layer,
+                double(slab_bytes) / (1024.0 * 1024.0),
+                double(mcfg.budget_bytes) / (1024.0 * 1024.0));
+            std::fflush(stderr);
+        }
+    }
+
+    if (dsa_sid64_decode_ && !batch_slab_mode_ && num_indexer_layers_ > 0 &&
+        cfg_.dsa_n_heads == w78_t3b::kSid64Heads &&
+        cfg_.dsa_head_dim == w78_t3b::kSid64HeadDim &&
+        cfg_.dsa_topk > 0 && slab_bytes > mflash_used_bytes) {
+        // prefill_align_bytes = 0 when mFlashKV-GPU already occupies [0, mflash_used_bytes)!
+        const size_t sid64_align = mflashkv_gpu_enabled_ ? 0ULL : align_bytes;
+        w78_t3b::Sid64SlabPlan plan = w78_t3b::carve_sid64_in_slab(
+            slab_bytes - mflash_used_bytes, num_indexer_layers_, cfg_.dsa_topk, max_seq_len_, sid64_align);
+        if (plan.valid) {
+            if (mflash_used_bytes > 0ULL) {
+                plan.total_slab_bytes   = slab_bytes;
+                plan.sid64_base_off    += mflash_used_bytes;
+                plan.centroids_off     += mflash_used_bytes;
+                plan.meta8_off         += mflash_used_bytes;
+                plan.anc_bmax_off      += mflash_used_bytes;
+                plan.anc_q_off         += mflash_used_bytes;
+                plan.prev_topk_off     += mflash_used_bytes;
+                plan.ctrl_off          += mflash_used_bytes;
+                plan.active_blocks_off += mflash_used_bytes;
+                plan.warm_tau_off      += mflash_used_bytes;
+            }
+            sid64_plan_ = plan;
+            sid64_active_ = true;
+            sid64_rollback_pending_ = false;
             sid64_host_built_blocks_.assign(static_cast<size_t>(num_indexer_layers_), 0);
             auto& reg = hf::any_order::RegionTable::arena();
-            if (plan.prefill_bytes > 0ULL) {
-                reg.add(d_vram_idx_slab_, plan.prefill_bytes);
+            if (!mflashkv_gpu_enabled_) {
+                vram_idx_slab_prefill_bytes_ = plan.prefill_bytes;
+                vram_idx_slab_single_rows_ = static_cast<int>(
+                    std::min<size_t>(size_t(std::numeric_limits<int>::max()),
+                                     vram_idx_slab_prefill_bytes_ / dsa_idx_k_row_bytes_));
+                if (plan.prefill_bytes > 0ULL) {
+                    reg.add(d_vram_idx_slab_, plan.prefill_bytes);
+                }
             }
             for (int l = 0; l < plan.num_layers; ++l) {
                 reg.add(sid64_centroids_layer(l), plan.centroids_layer_stride);
@@ -18135,10 +18332,13 @@ void NemoChonkEngine::init_vram_idx_slab() {
         }
         std::fprintf(stderr,
             "[nemochonk] Wave-78 NEFON_DSA_SID64_DECODE=1 OFF: slab=%.1f MiB insufficient to carve GpuSid64; fail-closed\n",
-            double(slab_bytes) / (1024.0 * 1024.0));
+            double(slab_bytes - mflash_used_bytes) / (1024.0 * 1024.0));
         std::fflush(stderr);
     }
 
+    if (mflashkv_gpu_enabled_) {
+        return;
+    }
     hf::any_order::RegionTable::arena().add(d_vram_idx_slab_, vram_idx_slab_bytes_);
     std::fprintf(stderr,
         "[nemochonk] Wave-75 P1-C outside-arena VRAM idx slab ON: %.1f MiB (%d single-shot rows, 0 evicted experts)\n",
@@ -18212,11 +18412,15 @@ void NemoChonkEngine::release_vram_idx_slab() noexcept {
     sid64_rollback_pending_ = false;
     sid64_plan_ = {};
     sid64_host_built_blocks_.clear();
+    mflashkv_gpu_enabled_ = false;
+    mflashkv_gpu_dirty_from_prefill_ = false;
+    mflashkv_gpu_slab_ = {};
 }
 
 void NemoChonkEngine::reset_sid64_state() noexcept {
     std::fill(sid64_host_built_blocks_.begin(), sid64_host_built_blocks_.end(), 0);
     sid64_rollback_pending_ = false;
+    reset_w80_prefill_sid64_state();
     if (!sid64_active_ || !d_vram_idx_slab_ || !stream_ || w51_stream_is_capturing(stream_)) return;
     const size_t L = static_cast<size_t>(sid64_plan_.num_layers);
     if (L == 0ULL) return;
@@ -18235,6 +18439,14 @@ void NemoChonkEngine::clamp_sid64_for_rollback(int target_pos, bool defer_device
         if (clamped < built) shrank = true;
         built = clamped;
     }
+    const int32_t clamped_blks = std::max(0, target_pos) >> 6;
+    const int32_t clamped_slabs = std::max(0, target_pos) >> 12;
+    for (int32_t& built : w80_sid64_built_blocks_) {
+        if (clamped_blks < built) built = clamped_blks;
+    }
+    for (int32_t& built_s : w80_super_built_slabs_) {
+        if (clamped_slabs < built_s) built_s = clamped_slabs;
+    }
     if (!shrank) return;
     if (defer_device_clamp) {
         // In-graph dsa_sid64_build_incremental_dpos_kernel clamps d_ctrl->built_blocks and
@@ -18243,6 +18455,524 @@ void NemoChonkEngine::clamp_sid64_for_rollback(int target_pos, bool defer_device
     } else {
         reset_sid64_state();
     }
+}
+
+void NemoChonkEngine::release_w80_prefill_sid64_buffers() noexcept {
+    auto free_ptr = [](auto*& p) noexcept {
+        if (p != nullptr) { (void)cudaFree(p); p = nullptr; }
+    };
+    free_ptr(d_w80_sid64_cent_);
+    free_ptr(d_w80_sid64_meta_);
+    free_ptr(d_w80_sid64_ctrl_);
+    free_ptr(d_w80_super_cent_);
+    free_ptr(d_w80_super_meta_);
+    free_ptr(d_w80_slab_orig_base_);
+    free_ptr(d_w80_slab_mask_);
+    free_ptr(d_w80_prefill_tau_);
+    free_ptr(d_w80_tile_active_blocks_);
+    free_ptr(d_w80_tile_active_count_);
+    free_ptr(d_w80_overflow_flag_);
+    w80_num_layers_ = 0;
+    w80_max_blocks_ = 0;
+    w80_max_slabs_ = 0;
+    w80_tile_cap_ = 0;
+    w80_tau_cap_m_ = 0;
+    w80_sid64_built_blocks_.clear();
+    w80_super_built_slabs_.clear();
+    h_w80_slab_mask_.clear();
+    h_w80_slab_orig_base_.clear();
+    w80_mode_a_logged_ = false;
+    w80_mode_b_logged_ = false;
+    w80_hot_alias_logged_ = false;
+}
+
+void NemoChonkEngine::reset_w80_prefill_sid64_state() noexcept {
+    std::fill(w80_sid64_built_blocks_.begin(), w80_sid64_built_blocks_.end(), 0);
+    std::fill(w80_super_built_slabs_.begin(), w80_super_built_slabs_.end(), 0);
+    if (!stream_ || w51_stream_is_capturing(stream_)) return;
+    if (d_w80_sid64_ctrl_ != nullptr && w80_num_layers_ > 0) {
+        (void)cudaMemsetAsync(
+            d_w80_sid64_ctrl_, 0,
+            static_cast<size_t>(w80_num_layers_) * sizeof(Sid64LayerCtrl), stream_);
+    }
+    if (d_w80_overflow_flag_ != nullptr) {
+        (void)cudaMemsetAsync(d_w80_overflow_flag_, 0, sizeof(int32_t), stream_);
+    }
+}
+
+void NemoChonkEngine::init_w80_prefill_sid64_buffers() {
+    release_w80_prefill_sid64_buffers();
+    dsa_prefill_sid64_sparse_ = std::clamp(resolve_int_env("NEFON_DSA_PREFILL_SID64_SPARSE", 0), 0, 1);
+    if (dsa_prefill_sid64_sparse_ == 0) return;
+#if !(defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3)
+    dsa_prefill_sid64_sparse_ = 0;
+    return;
+#else
+    if (batch_slab_mode_ || !idx_int4_ || num_indexer_layers_ <= 0 ||
+        cfg_.dsa_n_heads != w78_t3b::kSid64Heads ||
+        cfg_.dsa_head_dim != w78_t3b::kSid64HeadDim ||
+        cfg_.dsa_topk <= 0 ||
+        cfg_.dsa_topk >= static_cast<int>(w80_prefill_sid::kPigeonSampleK) ||
+        max_seq_len_ <= 0) {
+        std::fprintf(stderr,
+            "[nemochonk] Wave-80 NEFON_DSA_PREFILL_SID64_SPARSE=1 OFF: incompatible geometry (batch_slab=%d int4=%d h=%d d=%d topk=%d)\n",
+            batch_slab_mode_ ? 1 : 0, idx_int4_ ? 1 : 0, cfg_.dsa_n_heads, cfg_.dsa_head_dim, cfg_.dsa_topk);
+        std::fflush(stderr);
+        dsa_prefill_sid64_sparse_ = 0;
+        return;
+    }
+
+    const int n_layers = num_indexer_layers_;
+    // W80C P1-3: cap dedicated prefill Sid64 allocation to NEFON_DSA_PREFILL_SID64_MAX_TOKENS
+    // (default 2M saves 115 MiB outside-arena VRAM vs 8M while still covering up to 2M context).
+    const int alloc_max_tokens = std::clamp(
+        resolve_int_env("NEFON_DSA_PREFILL_SID64_MAX_TOKENS", std::min(max_seq_len_, 2097152)),
+        65536, max_seq_len_);
+    const int max_blocks = (alloc_max_tokens + 63) / 64;
+    const int max_slabs = (alloc_max_tokens + 4095) / 4096;
+    const int max_blks128 = (max_blocks + 1) / 2;
+    const int max_m = std::max({2048, max_chunk_, moe_super_batch_});
+    const int tile_cap = std::clamp((max_m + 63) / 64, 1, 64);
+    const int tau_cap_m = std::max(tile_cap * 64, max_m);
+    const bool need_own_sid64 = !(sid64_active_ && d_vram_idx_slab_ != nullptr &&
+                                  sid64_plan_.num_layers == n_layers &&
+                                  sid64_plan_.max_tokens >= alloc_max_tokens);
+
+    size_t total_bytes = 0ULL;
+    auto try_alloc = [&]<typename T>(T*& ptr, size_t count) -> bool {
+        const size_t bytes = std::max<size_t>(1ULL, count) * sizeof(T);
+        void* raw = nullptr;
+        if (cudaMalloc(&raw, bytes) != cudaSuccess || raw == nullptr) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        ptr = static_cast<T*>(raw);
+        total_bytes += bytes;
+        return true;
+    };
+
+    bool ok = true;
+    if (need_own_sid64) {
+        ok = ok && try_alloc(d_w80_sid64_cent_, static_cast<size_t>(n_layers) * static_cast<size_t>(max_blocks) * 128ULL);
+        ok = ok && try_alloc(d_w80_sid64_meta_, static_cast<size_t>(n_layers) * static_cast<size_t>(max_blocks));
+        ok = ok && try_alloc(d_w80_sid64_ctrl_, static_cast<size_t>(n_layers));
+    }
+    ok = ok && try_alloc(d_w80_super_cent_, static_cast<size_t>(n_layers) * static_cast<size_t>(max_slabs) * 128ULL);
+    ok = ok && try_alloc(d_w80_super_meta_, static_cast<size_t>(n_layers) * static_cast<size_t>(max_slabs));
+    ok = ok && try_alloc(d_w80_slab_orig_base_, static_cast<size_t>(max_slabs));
+    ok = ok && try_alloc(d_w80_slab_mask_, static_cast<size_t>(max_slabs));
+    ok = ok && try_alloc(d_w80_prefill_tau_, static_cast<size_t>(tau_cap_m));
+    ok = ok && try_alloc(d_w80_tile_active_blocks_, static_cast<size_t>(tile_cap) * static_cast<size_t>(max_blks128));
+    ok = ok && try_alloc(d_w80_tile_active_count_, static_cast<size_t>(tile_cap));
+    ok = ok && try_alloc(d_w80_overflow_flag_, 1ULL);
+
+    if (!ok) {
+        release_w80_prefill_sid64_buffers();
+        dsa_prefill_sid64_sparse_ = 0;
+        std::fprintf(stderr,
+            "[nemochonk] Wave-80 NEFON_DSA_PREFILL_SID64_SPARSE=1 OFF: insufficient VRAM (requested=%.2f MiB); fail-closed\n",
+            double(total_bytes) / (1024.0 * 1024.0));
+        std::fflush(stderr);
+        return;
+    }
+
+    w80_num_layers_ = n_layers;
+    w80_max_blocks_ = max_blocks;
+    w80_max_slabs_ = max_slabs;
+    w80_tile_cap_ = tile_cap;
+    w80_tau_cap_m_ = tau_cap_m;
+    w80_sid64_built_blocks_.assign(static_cast<size_t>(n_layers), 0);
+    w80_super_built_slabs_.assign(static_cast<size_t>(n_layers), 0);
+    h_w80_slab_mask_.assign(static_cast<size_t>(max_slabs), 0u);
+    h_w80_slab_orig_base_.assign(static_cast<size_t>(max_slabs), 0u);
+    reset_w80_prefill_sid64_state();
+
+    std::fprintf(stderr,
+        "[nemochonk] Wave-80 NEFON_DSA_PREFILL_SID64_SPARSE=1 ARMED (layers=%d, max_blocks=%d, max_slabs=%d, tile_cap=%d, shared_sid64=%d, vram=%.2f MiB)\n",
+        n_layers, max_blocks, max_slabs, tile_cap, need_own_sid64 ? 0 : 1,
+        double(total_bytes) / (1024.0 * 1024.0));
+    std::fflush(stderr);
+#endif
+}
+
+bool NemoChonkEngine::ensure_w80_sid64_and_super_built(
+    const uint8_t* idx_k_cache,
+    const uint8_t* dz_hot_ptr,
+    int dz_hot_prefix_end,
+    int idx_o,
+    int past_len,
+    int total_pos,
+    int8_t*& out_cent,
+    Sid64Meta8*& out_meta,
+    int8_t*& out_super_cent,
+    Sid64Meta8*& out_super_meta,
+    int& out_built_blocks)
+{
+#if !(defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3)
+    (void)idx_k_cache; (void)dz_hot_ptr; (void)dz_hot_prefix_end;
+    (void)idx_o; (void)past_len; (void)total_pos;
+    (void)out_cent; (void)out_meta; (void)out_super_cent; (void)out_super_meta;
+    (void)out_built_blocks;
+    return false;
+#else
+    if (dsa_prefill_sid64_sparse_ == 0 || !idx_k_cache || total_pos <= 0 ||
+        idx_o < 0 || idx_o >= w80_num_layers_ ||
+        !d_w80_super_cent_ || !d_w80_super_meta_) {
+        return false;
+    }
+    const int num_blocks = (total_pos + 63) / 64;
+    const int num_slabs = (total_pos + 4095) / 4096;
+    if (num_blocks > w80_max_blocks_ || num_slabs > w80_max_slabs_) return false;
+
+    const bool use_shared_sid64 =
+        sid64_active_ && d_vram_idx_slab_ != nullptr &&
+        sid64_plan_.num_layers == w80_num_layers_ &&
+        total_pos <= sid64_plan_.max_tokens;
+    if (!use_shared_sid64 && (!d_w80_sid64_cent_ || !d_w80_sid64_meta_ || !d_w80_sid64_ctrl_)) {
+        return false;
+    }
+
+    int8_t* s_cent = use_shared_sid64
+        ? sid64_centroids_layer(idx_o)
+        : (d_w80_sid64_cent_ + static_cast<size_t>(idx_o) * static_cast<size_t>(w80_max_blocks_) * 128ULL);
+    Sid64Meta8* s_meta = use_shared_sid64
+        ? sid64_meta8_layer(idx_o)
+        : (d_w80_sid64_meta_ + static_cast<size_t>(idx_o) * static_cast<size_t>(w80_max_blocks_));
+    Sid64LayerCtrl* s_ctrl = use_shared_sid64
+        ? sid64_ctrl_layer(idx_o)
+        : (d_w80_sid64_ctrl_ + idx_o);
+    int8_t* sup_cent = d_w80_super_cent_ + static_cast<size_t>(idx_o) * static_cast<size_t>(w80_max_slabs_) * 128ULL;
+    Sid64Meta8* sup_meta = d_w80_super_meta_ + static_cast<size_t>(idx_o) * static_cast<size_t>(w80_max_slabs_);
+
+    int32_t& built = use_shared_sid64
+        ? sid64_host_built_blocks_[static_cast<size_t>(idx_o)]
+        : w80_sid64_built_blocks_[static_cast<size_t>(idx_o)];
+    int32_t& built_super = w80_super_built_slabs_[static_cast<size_t>(idx_o)];
+    const int past_full = std::max(0, past_len) >> 6;
+    const int past_slabs = std::max(0, past_len) >> 12;
+    if ((use_shared_sid64 && sid64_rollback_pending_) || built > past_full) {
+        built = 0;
+        built_super = 0;
+        HF_CUDA_CHECK(cudaMemsetAsync(
+            s_ctrl, 0,
+            use_shared_sid64 ? sid64_plan_.ctrl_layer_stride : sizeof(Sid64LayerCtrl), stream_));
+        if (use_shared_sid64) {
+            HF_CUDA_CHECK(cudaMemsetAsync(
+                sid64_anc_q_layer(idx_o), 0, sid64_plan_.anc_q_layer_stride, stream_));
+            sid64_rollback_pending_ = false;
+        }
+    } else if (built_super > past_slabs) {
+        built_super = past_slabs;
+    }
+
+    const int full_blks = total_pos >> 6;
+    if (full_blks > built) {
+        launch_dsa_sid64_build_range(
+            idx_k_cache, s_cent, s_meta, s_ctrl,
+            built, full_blks - built, total_pos, stream_,
+            nullptr, 1, nullptr, dz_hot_ptr, dz_hot_prefix_end, 0, 0, nullptr, nullptr);
+        built = full_blks;
+    }
+    const int full_slabs = full_blks >> 6;
+    if (num_slabs > built_super) {
+        if (w80_prefill_sid::launch_w80_sid64_build_super4096(
+                s_cent, s_meta, sup_cent, sup_meta,
+                built_super, num_slabs - built_super, full_blks, stream_) != 0) {
+            return false;
+        }
+        // Keep partial tail slab dirty so it is refreshed as new blocks land.
+        built_super = full_slabs;
+    }
+
+    out_cent = s_cent;
+    out_meta = s_meta;
+    out_super_cent = sup_cent;
+    out_super_meta = sup_meta;
+    out_built_blocks = full_blks;
+    return true;
+#endif
+}
+
+bool NemoChonkEngine::build_w80_prefill_sid64_mode_a(
+    const uint8_t* idx_k_cache,
+    const uint8_t* dz_hot_ptr,
+    int dz_hot_prefix_end,
+    int idx_o,
+    int past_len,
+    int M,
+    int total_pos,
+    size_t score_buf_bytes,
+    DsaSidPruneView& out_view)
+{
+#if !(defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3)
+    (void)idx_k_cache; (void)dz_hot_ptr; (void)dz_hot_prefix_end;
+    (void)idx_o; (void)past_len; (void)M; (void)total_pos;
+    (void)score_buf_bytes; (void)out_view;
+    return false;
+#else
+    if (dsa_prefill_sid64_sparse_ == 0 || !idx_int4_ || !idx_k_cache ||
+        !d_idx_q_ || !d_idx_w_scaled_ || !d_w80_prefill_tau_ ||
+        !d_w80_tile_active_blocks_ || !d_w80_tile_active_count_) {
+        return false;
+    }
+    if (M <= 8 || M > w80_tile_cap_ * 64 || M > w80_tau_cap_m_ ||
+        total_pos < 32768 || total_pos <= cfg_.dsa_topk ||
+        score_buf_bytes < opus_k2::kMaxScratchBytes ||
+        cfg_.dsa_topk <= 0 ||
+        cfg_.dsa_topk >= static_cast<int>(w80_prefill_sid::kPigeonSampleK)) {
+        return false;
+    }
+
+    int8_t* s_cent = nullptr;
+    Sid64Meta8* s_meta = nullptr;
+    int8_t* sup_cent = nullptr;
+    Sid64Meta8* sup_meta = nullptr;
+    int built_blocks = 0;
+    if (!ensure_w80_sid64_and_super_built(
+            idx_k_cache, dz_hot_ptr, dz_hot_prefix_end, idx_o, past_len, total_pos,
+            s_cent, s_meta, sup_cent, sup_meta, built_blocks)) {
+        return false;
+    }
+
+    const int num_blocks = (total_pos + 63) / 64;
+    const int num_slabs = (total_pos + 4095) / 4096;
+    const int max_blks128 = (num_blocks + 1) / 2;
+
+    if (w80_prefill_sid::launch_w80_sid64_prefill_pigeonhole_tau(
+            d_idx_q_, d_idx_w_scaled_, idx_k_cache, dz_hot_ptr,
+            s_cent, s_meta, built_blocks, dz_hot_prefix_end,
+            total_pos, past_len, nullptr, M, cfg_.dsa_topk,
+            w80_prefill_sid::kEvalOpusK2Q12, /*seed_mode=*/2,
+            d_w80_prefill_tau_, stream_) != 0) {
+        return false;
+    }
+
+    w80_prefill_sid::W80PrefillScreenParams sp{};
+    sp.d_iq = d_idx_q_;
+    sp.d_iw_scaled = d_idx_w_scaled_;
+    sp.d_centroids_i8 = s_cent;
+    sp.d_meta8 = s_meta;
+    sp.d_super_cent_i8 = sup_cent;
+    sp.d_super_meta8 = sup_meta;
+    sp.d_tau = d_w80_prefill_tau_;
+    sp.d_vis_limit = nullptr;
+    sp.M = M;
+    sp.past_len = past_len;
+    sp.topk = cfg_.dsa_topk;
+    sp.built_blocks = built_blocks;
+    sp.num_blocks = num_blocks;
+    sp.num_slabs = num_slabs;
+    sp.eval_format = w80_prefill_sid::kEvalOpusK2Q12;
+    sp.tau_rel_margin = 0.0f;
+
+    out_view = {};
+    if (w80_prefill_sid::launch_w80_sid64_prefill_tile_screen(
+            sp, /*emit_block_size=*/128,
+            d_w80_tile_active_blocks_, d_w80_tile_active_count_, d_w80_overflow_flag_,
+            max_blks128, max_blks128, &out_view, stream_) != 0) {
+        return false;
+    }
+    out_view.d_warm_tau = d_w80_prefill_tau_;
+    out_view.force_v2_inline = true;
+
+    if (!w80_mode_a_logged_) {
+        w80_mode_a_logged_ = true;
+        std::fprintf(stderr,
+            "[nemochonk] Wave-80 Pillar 3 Mode-A ACTIVE: GpuSid64->EMIT128 -> OpusK2 V2_INLINE<CAUSAL,SPARSE=true> (M=%d, total_pos=%d, blks128=%d, 0 sync)\n",
+            M, total_pos, max_blks128);
+        std::fflush(stderr);
+    }
+    return true;
+#endif
+}
+
+bool NemoChonkEngine::run_w80_prefill_sid64_mode_b(
+    const uint8_t* idx_k_cache,
+    const uint8_t* h_idx_l,
+    const uint8_t* dz_hot_ptr,
+    int dz_hot_prefix_end,
+    int idx_o,
+    int past_len,
+    int M,
+    int total_pos,
+    float* score_buf,
+    size_t score_buf_bytes,
+    bool skip_dsa_prefill_sync)
+{
+#if !(defined(NEFON_HAS_OPUS_K1_K2_K3) && NEFON_HAS_OPUS_K1_K2_K3)
+    (void)idx_k_cache; (void)h_idx_l; (void)dz_hot_ptr; (void)dz_hot_prefix_end;
+    (void)idx_o; (void)past_len; (void)M; (void)total_pos;
+    (void)score_buf; (void)score_buf_bytes; (void)skip_dsa_prefill_sync;
+    return false;
+#else
+    if (dsa_prefill_sid64_sparse_ == 0 || !idx_int4_ || !idx_k_cache || !h_idx_l ||
+        !d_idx_q_ || !d_idx_w_scaled_ || !d_w80_prefill_tau_ ||
+        !d_w80_slab_mask_ || !d_w80_slab_orig_base_ || !score_buf) {
+        return false;
+    }
+    if (M <= 8 || M > w80_tau_cap_m_ || total_pos < 32768 || total_pos <= cfg_.dsa_topk ||
+        dsa_idx_k_row_bytes_ != 72ULL || score_buf_bytes < opus_k2::kMaxScratchBytes ||
+        cfg_.dsa_topk <= 0 ||
+        cfg_.dsa_topk >= static_cast<int>(w80_prefill_sid::kPigeonSampleK)) {
+        return false;
+    }
+
+    size_t eff_slab_bytes = 0ULL;
+    const size_t hot_total_bytes = static_cast<size_t>(num_indexer_layers_) * dsa_idx_k_hot_layer_bytes_;
+    uint8_t* eff_vram_slab = w78_t3a::effective_vram_idx_slab(
+        d_vram_idx_slab_, vram_idx_slab_prefill_bytes_,
+        d_dsa_idx_k_hot_, hot_vram_tier_spilled_, hot_total_bytes,
+        eff_slab_bytes);
+    if (eff_vram_slab == nullptr) return false;
+    const int eff_slab_single_rows = static_cast<int>(
+        std::min<size_t>(static_cast<size_t>(std::numeric_limits<int>::max()),
+                         (eff_slab_bytes / dsa_idx_k_row_bytes_) & ~static_cast<size_t>(4095ULL)));
+    if (eff_slab_single_rows < 4096) return false;
+
+    int8_t* s_cent = nullptr;
+    Sid64Meta8* s_meta = nullptr;
+    int8_t* sup_cent = nullptr;
+    Sid64Meta8* sup_meta = nullptr;
+    int built_blocks = 0;
+    if (!ensure_w80_sid64_and_super_built(
+            idx_k_cache, dz_hot_ptr, dz_hot_prefix_end, idx_o, past_len, total_pos,
+            s_cent, s_meta, sup_cent, sup_meta, built_blocks)) {
+        return false;
+    }
+
+    const int num_blocks = (total_pos + 63) / 64;
+    const int num_slabs = (total_pos + 4095) / 4096;
+    if (num_slabs <= 0 || static_cast<size_t>(num_slabs) > h_w80_slab_mask_.size()) return false;
+
+    if (w80_prefill_sid::launch_w80_sid64_prefill_pigeonhole_tau(
+            d_idx_q_, d_idx_w_scaled_, idx_k_cache, dz_hot_ptr,
+            s_cent, s_meta, built_blocks, dz_hot_prefix_end,
+            total_pos, past_len, nullptr, M, cfg_.dsa_topk,
+            w80_prefill_sid::kEvalOpusK2Q12, /*seed_mode=*/2,
+            d_w80_prefill_tau_, stream_) != 0) {
+        return false;
+    }
+
+    w80_prefill_sid::W80PrefillScreenParams sp{};
+    sp.d_iq = d_idx_q_;
+    sp.d_iw_scaled = d_idx_w_scaled_;
+    sp.d_centroids_i8 = s_cent;
+    sp.d_meta8 = s_meta;
+    sp.d_super_cent_i8 = sup_cent;
+    sp.d_super_meta8 = sup_meta;
+    sp.d_tau = d_w80_prefill_tau_;
+    sp.d_vis_limit = nullptr;
+    sp.M = M;
+    sp.past_len = past_len;
+    sp.topk = cfg_.dsa_topk;
+    sp.built_blocks = built_blocks;
+    sp.num_blocks = num_blocks;
+    sp.num_slabs = num_slabs;
+    sp.eval_format = w80_prefill_sid::kEvalOpusK2Q12;
+    sp.tau_rel_margin = 0.0f;
+
+    if (w80_prefill_sid::launch_w80_sid64_prefill_slab_mask(
+            sp, /*refine_children=*/true, d_w80_slab_mask_, stream_) != 0) {
+        return false;
+    }
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        h_w80_slab_mask_.data(), d_w80_slab_mask_,
+        static_cast<size_t>(num_slabs), cudaMemcpyDeviceToHost, stream_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    const gsk::CompactActiveSlabPlan plan = gsk::build_compact_slab_ranges(
+        h_w80_slab_mask_.data(),
+        static_cast<uint32_t>(num_slabs),
+        4096u,
+        static_cast<uint32_t>(total_pos),
+        static_cast<uint32_t>(eff_slab_single_rows));
+    if (!plan.ok || plan.shots != 1u || plan.active_rows == 0u ||
+        plan.active_rows > static_cast<uint32_t>(eff_slab_single_rows)) {
+        return false;
+    }
+
+    const uint32_t n_base = w80_prefill_sid::w80_build_slab_orig_base_from_plan(
+        plan, 0u, h_w80_slab_orig_base_.data(), static_cast<uint32_t>(w80_max_slabs_));
+    if (n_base == 0u) return false;
+
+    // W80C P0-2 / P0-3 / P0-4: drain & invalidate any async Patch-07 slab tag, mark mFlashKV-GPU
+    // dirty whenever writing d_vram_idx_slab_, and reset Dual-Zone whenever aliasing d_dsa_idx_k_hot_.
+    invalidate_p1c_vram_slab_tag(/*wait_inflight=*/true);
+    if (mflashkv_gpu_enabled_ && eff_vram_slab == d_vram_idx_slab_ && d_vram_idx_slab_ != nullptr) {
+        mflashkv_gpu_dirty_from_prefill_ = true;
+    }
+    const bool using_hot_alias = (eff_vram_slab == d_dsa_idx_k_hot_ && d_dsa_idx_k_hot_ != nullptr);
+    if (using_hot_alias) {
+        // Post-spill d_dsa_idx_k_hot_ is overwritten with compacted slabs; invalidate
+        // the Dual-Zone mirror watermark so decode never reads corrupted prefix rows.
+        hot_vram_dual_zone_valid_rows_ = w78_t3b::dual_zone_watermark_on_reset();
+        if (!w80_hot_alias_logged_) {
+            w80_hot_alias_logged_ = true;
+            std::fprintf(stderr,
+                "[nemochonk] Wave-80 Pillar 3 Mode-B: aliasing post-spill d_dsa_idx_k_hot_ (%.1f MiB, %d rows) as VRAM slab (0 B extra VRAM; dual-zone mirror invalidated)\n",
+                double(eff_slab_bytes) / (1024.0 * 1024.0), eff_slab_single_rows);
+            std::fflush(stderr);
+        }
+    }
+
+    const uint32_t past_u = static_cast<uint32_t>(std::max(0, past_len));
+    for (const gsk::CompactSlabRange& r : plan.ranges) {
+        if (r.shot_idx != 0u || r.row_count == 0u) continue;
+        const uint32_t r_end = r.src_row + r.row_count;
+        uint8_t* dst = eff_vram_slab + static_cast<size_t>(r.dst_row) * dsa_idx_k_row_bytes_;
+        if (r.src_row < past_u) {
+            const uint32_t h_rows = std::min(r_end, past_u) - r.src_row;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                dst,
+                h_idx_l + static_cast<size_t>(r.src_row) * dsa_idx_k_row_bytes_,
+                static_cast<size_t>(h_rows) * dsa_idx_k_row_bytes_,
+                cudaMemcpyHostToDevice, stream_));
+            dst += static_cast<size_t>(h_rows) * dsa_idx_k_row_bytes_;
+        }
+        if (r_end > past_u) {
+            const uint32_t d_start = std::max(r.src_row, past_u);
+            const uint32_t d_rows = r_end - d_start;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                dst,
+                idx_k_cache + static_cast<size_t>(d_start) * dsa_idx_k_row_bytes_,
+                static_cast<size_t>(d_rows) * dsa_idx_k_row_bytes_,
+                cudaMemcpyDeviceToDevice, stream_));
+        }
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_w80_slab_orig_base_, h_w80_slab_orig_base_.data(),
+        static_cast<size_t>(n_base) * sizeof(uint32_t),
+        cudaMemcpyHostToDevice, stream_));
+
+    DsaSidPruneView mode_b_view{};
+    mode_b_view.d_warm_tau = d_w80_prefill_tau_;
+    mode_b_view.d_slab_orig_base = d_w80_slab_orig_base_;
+    mode_b_view.num_compact_slabs = static_cast<int>(n_base);
+    mode_b_view.compact_active_rows = static_cast<int>(plan.active_rows);
+    mode_b_view.force_v2_inline = true;
+
+    launch_dsa_idx_score_topk_stream(
+        d_idx_q_, d_idx_w_scaled_, eff_vram_slab,
+        score_buf, score_buf_bytes,
+        d_idx_topk_, d_idx_counts_,
+        past_len, M, cfg_.dsa_n_heads, cfg_.dsa_head_dim, cfg_.dsa_topk,
+        stream_, idx_int4_, skip_dsa_prefill_sync,
+        /*d_row_lens=*/nullptr, &mode_b_view, 0);
+
+    if (!w80_mode_b_logged_) {
+        w80_mode_b_logged_ = true;
+        const double skip_pct = (num_slabs > 0)
+            ? (100.0 * double(num_slabs - static_cast<int>(plan.slabs_active)) / double(num_slabs))
+            : 0.0;
+        std::fprintf(stderr,
+            "[nemochonk] Wave-80 Pillar 3 Mode-B ACTIVE: slabs=%u/%d (%.2f%% dead-slab skip), active_rows=%u/%d, alias_hot=%d -> OpusK2 V2_INLINE<CAUSAL>\n",
+            plan.slabs_active, num_slabs, skip_pct,
+            plan.active_rows, total_pos, using_hot_alias ? 1 : 0);
+        std::fflush(stderr);
+    }
+    return true;
+#endif
 }
 
 void NemoChonkEngine::ensure_sid64_built_for_decode(int cur_pos) {
@@ -18583,6 +19313,10 @@ void NemoChonkEngine::spill_hot_tier_to_pageable(int valid_rows) {
 
     // Wave-80 P2-D: preserve GDP prefill-chunk graphs (now keyed by pageable_8m_active) across spill.
     destroy_m1_graphs(/*keep_prefill_gdp_graphs=*/true);
+    if (mflashkv_gpu_enabled_ && stream_ && !w51_stream_is_capturing(stream_)) {
+        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_invalidate_all(mflashkv_gpu_slab_, stream_);
+        mflashkv_gpu_dirty_from_prefill_ = false;
+    }
     const int n_rows = std::clamp(valid_rows, 0, hot_vram_tier_tokens_);
     if (!cpu_mqa_state_) cpu_mqa_state_ = std::make_unique<CpuMqaState>();
     auto* pool = cpu_mqa_state_->ensure_mqa_spin_pool(
@@ -23345,6 +24079,10 @@ void NemoChonkEngine::reset_sequence() {
     if (kv_mirror_.active()) dsa_kv_is_host_ = true;
     kv_mirror_.invalidate(); // the sequence is gone, nothing to write back
     reset_mflashkv_state();
+    if (mflashkv_gpu_enabled_ && stream_ && !w51_stream_is_capturing(stream_)) {
+        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_invalidate_all(mflashkv_gpu_slab_, stream_);
+        mflashkv_gpu_dirty_from_prefill_ = false;
+    }
     wait_clear_kv_prefetch();
     invalidate_sid_block_summaries();
     set_cur_pos(0);
@@ -23510,6 +24248,7 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
     if (!initialized_ || !last_verify_valid_ || gdp_deltalog_active_) return false;
     if (consumed < 0 || consumed > last_verify_n_acc_) return false;
     const int target_pos = last_verify_base_pos_ + 1 + consumed;
+    const int old_cur_pos = cur_pos_;
     if (target_pos == cur_pos_) return true;
     if (target_pos > cur_pos_) return false;
     mflashkv_drain_all_lookahead();
@@ -23575,6 +24314,13 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
         mf_built = std::min<int32_t>(mf_built, target_pos / static_cast<int32_t>(mflashkv::kTokensPerPage));
     }
     reset_mflashkv_state();
+    if (mflashkv_gpu_enabled_ && old_cur_pos > target_pos && stream_ && !w51_stream_is_capturing(stream_)) {
+        const uint32_t all_layers = (mflashkv_gpu_slab_.lay.num_layers < 32u)
+            ? ((1u << mflashkv_gpu_slab_.lay.num_layers) - 1u)
+            : 0xFFFFFFFFu;
+        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_invalidate_range(
+            mflashkv_gpu_slab_, all_layers, target_pos, old_cur_pos - target_pos, stream_);
+    }
     has_dfly21_h_ = false;
     dfly21_last_topk_valid_[0] = dfly21_last_topk_valid_[1] = false;
     dfly21_verify_topk_valid_[0] = dfly21_verify_topk_valid_[1] = false;
@@ -27084,7 +27830,18 @@ void NemoChonkEngine::run_mixer(
                 // Several query rows share most of their KV rows: read each one over PCIe only once.
                 const uint8_t* staged_kv = nullptr;
                 const int32_t *remapped_topk = nullptr, *unique_pos = nullptr, *union_count = nullptr;
-                if (launch_dsa_exact_union_host_kv(
+                const bool mf_eu_ok =
+                    mflashkv_gpu_enabled_ && kv_mode_ == NemoChonkKvMode::K4V2 &&
+                    dsa_kv_is_host_ && kv_row_offset_ == 0ULL &&
+                    static_cast<uint32_t>(qo) < mflashkv_gpu_slab_.lay.num_layers &&
+                    launch_mflashkv_eu_gather(
+                        mflashkv_gpu_slab_, static_cast<uint32_t>(qo), kv_cache,
+                        d_idx_topk_, d_idx_counts_, past_len, nullptr, dsa_active_row_cap(),
+                        M, cfg_.dsa_topk, dsa_kv_row_bytes_,
+                        d_scratch_bf16_, scratch_bf16_elems_ * sizeof(__nv_bfloat16),
+                        /*record_misses=*/!dsa_read_only,
+                        staged_kv, remapped_topk, stream_, &unique_pos, &union_count, nullptr);
+                if (mf_eu_ok || launch_dsa_exact_union_host_kv(
                         kv_cache, d_idx_topk_, d_idx_counts_, past_len, dsa_active_row_cap(), M, cfg_.dsa_topk,
                         dsa_kv_row_bytes_, d_scratch_bf16_, scratch_bf16_elems_ * sizeof(__nv_bfloat16),
                         staged_kv, remapped_topk, stream_, &unique_pos, &union_count)) {
@@ -27131,8 +27888,21 @@ void NemoChonkEngine::run_mixer(
                 launch_dsa_kv_quant_store_k4v2_dpos(
                     d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, dsa_active_row_cap(), D, stream_, M,
                     nullptr, kv_eden_unbiased_, static_cast<uint32_t>(qo));
+                if (mflashkv_gpu_enabled_ && dsa_kv_is_host_ && kv_row_offset_ == 0ULL &&
+                    dsa_kv_row_bytes_ == 256ULL && static_cast<uint32_t>(qo) < mflashkv_gpu_slab_.lay.num_layers) {
+                    if (M <= 8) {
+                        // MUST pass d_early_stop = nullptr to match DDR5 quant-store (MF-P0-2(c)).
+                        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_write_through(
+                            mflashkv_gpu_slab_, static_cast<uint32_t>(qo), kv_cache,
+                            /*host_past_len=*/0, d_dsa_pos_, M, dsa_active_row_cap(), stream_,
+                            /*d_early_stop=*/nullptr, /*d_write_pos=*/nullptr);
+                    } else {
+                        mflashkv_gpu_dirty_from_prefill_ = true;
+                    }
+                }
             } else {
-                launch_dsa_kv_quant_store_fp8_dpos(d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, dsa_active_row_cap(), D, stream_, M);
+                launch_dsa_kv_quant_store_fp8_dpos(
+                    d_dsa_k_, d_dsa_v_, kv_cache, d_dsa_pos_, dsa_active_row_cap(), D, stream_, M);
             }
             if (kv_native) kv_native_writes_pending_ = true;
         } else {
@@ -27140,8 +27910,20 @@ void NemoChonkEngine::run_mixer(
                 launch_dsa_kv_quant_store_k4v2(
                     d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, dsa_active_row_cap(), D, stream_,
                     kv_eden_unbiased_, static_cast<uint32_t>(qo));
+                if (mflashkv_gpu_enabled_ && dsa_kv_is_host_ && kv_row_offset_ == 0ULL &&
+                    dsa_kv_row_bytes_ == 256ULL && static_cast<uint32_t>(qo) < mflashkv_gpu_slab_.lay.num_layers) {
+                    if (M <= 8) {
+                        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_write_through(
+                            mflashkv_gpu_slab_, static_cast<uint32_t>(qo), kv_cache,
+                            past_len, nullptr, M, dsa_active_row_cap(), stream_,
+                            /*d_early_stop=*/nullptr, /*d_write_pos=*/nullptr);
+                    } else {
+                        mflashkv_gpu_dirty_from_prefill_ = true;
+                    }
+                }
             } else {
-                launch_dsa_kv_quant_store_fp8(d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, dsa_active_row_cap(), D, stream_);
+                launch_dsa_kv_quant_store_fp8(
+                    d_dsa_k_, d_dsa_v_, kv_cache, past_len, M, dsa_active_row_cap(), D, stream_);
             }
             if (kv_native) kv_native_writes_pending_ = true;
         }
@@ -28144,12 +28926,21 @@ void NemoChonkEngine::run_mixer(
                         }
                     }
                 }
-                // Sprint-2C: certified 0-FN SID block screen, one row per 64-query
-                // tile. `prune_ok == false` (the default) leaves every call below
-                // with sid_prune == nullptr, i.e. the bit-identical dense scan.
+                // Sprint-2C / Wave-80 Pillar 3: certified 0-FN SID block screen, one row
+                // per 64-query tile. `prune_ok == false` (the default) leaves every call
+                // below with sid_prune == nullptr, i.e. the bit-identical dense scan.
                 DsaSidPruneView sid_prune{};
-                const bool prune_ok = build_prefill_sid_prune(
-                    idx_k_cache, idx_o, past_len, M, total_pos, idx_h, idx_d, sid_prune);
+                bool prune_ok = false;
+                if (dsa_prefill_sid64_sparse_ != 0 && !idx_native && spec.use_sparse &&
+                    M > 8 && total_pos >= 32768 && total_pos > cfg_.dsa_topk) {
+                    prune_ok = build_w80_prefill_sid64_mode_a(
+                        idx_k_cache, nullptr, 0, idx_o, past_len, M, total_pos,
+                        score_buf_bytes, sid_prune);
+                }
+                if (!prune_ok && dsa_prefill_sid64_sparse_ == 0) {
+                    prune_ok = build_prefill_sid_prune(
+                        idx_k_cache, idx_o, past_len, M, total_pos, idx_h, idx_d, sid_prune);
+                }
                 const DsaSidPruneView* sid_prune_ptr = prune_ok ? &sid_prune : nullptr;
                 // Wave-75 P1-C + 8-thread 0-FN GskSidSlabPruner over outside-arena VRAM idx slab.
                 static const bool env_gsk_sid_prune_p1c = resolve_bool_env("NEFON_8M_GSK_SID_PRUNE", false);
@@ -28174,6 +28965,7 @@ void NemoChonkEngine::run_mixer(
                 const bool p1c_vram_single =
                     idx_native && spec.use_sparse && (total_pos > cfg_.dsa_topk) &&
                     (M > 8) && (h_dsa_idx_k_pageable_ != nullptr) &&
+                    !(dsa_prefill_sid64_sparse_ != 0 && total_pos >= 32768) &&
                     have_p1c_slab && (p1c_slab_bytes > 0ULL) &&
                     vram_idx_slab_single_shot_eligible(
                         p1c_slab_ptr != nullptr, env_gsk_sid_prune_p1c, total_pos, p1c_slab_single_rows);
@@ -28256,6 +29048,7 @@ void NemoChonkEngine::run_mixer(
                         nullptr, /*uniform_prefix_len=*/false,
                         dz_eager_hot_ptr, dz_eager.hot_prefix_end, 0, 0);
                 } else if (p1c_vram_single) {
+                    if (mflashkv_gpu_enabled_ && !p1c_slab_is_hot_alias) mflashkv_gpu_dirty_from_prefill_ = true;
                     const uint8_t* h_idx_l = h_dsa_idx_k_pageable_ +
                         size_t(idx_o) * dsa_idx_k_layer_bytes_ + kv_row_offset_ * dsa_idx_k_row_bytes_;
                     // Wave-80 P2-B: drain any in-flight async kv_stage_stream_ idx_k prefetch into p1c_slab_ptr
@@ -28330,7 +29123,20 @@ void NemoChonkEngine::run_mixer(
                             p1c_slab_is_hot_alias ? 1 : 0);
                         std::fflush(stderr);
                     }
-                    if (dsa_idx_bf16_fused_) {
+                    DsaSidPruneView w80_single_view{};
+                    const bool w80_single_ok =
+                        (dsa_prefill_sid64_sparse_ != 0) &&
+                        build_w80_prefill_sid64_mode_a(
+                            p1c_slab_ptr, nullptr, 0, idx_o, past_len, M, total_pos,
+                            score_buf_bytes, w80_single_view);
+                    if (w80_single_ok) {
+                        launch_dsa_idx_score_topk_stream(
+                            d_idx_q_, d_idx_w_scaled_, p1c_slab_ptr,
+                            score_buf, score_buf_bytes,
+                            d_idx_topk_, d_idx_counts_,
+                            past_len, M, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_,
+                            skip_dsa_prefill_sync, nullptr, &w80_single_view, 0);
+                    } else if (dsa_idx_bf16_fused_) {
                         launch_dsa_idx_score_topk_stream_bf16(
                             d_idx_q_, d_idx_w_scaled_, p1c_slab_ptr,
                             reinterpret_cast<uint16_t*>(score_buf), score_buf_bytes,
@@ -28343,8 +29149,24 @@ void NemoChonkEngine::run_mixer(
                             d_idx_topk_, d_idx_counts_,
                             past_len, M, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync);
                     }
+                } else if (const bool w80_mode_b_ok =
+                               (dsa_prefill_sid64_sparse_ != 0) && idx_native && !p1c_vram_single &&
+                               spec.use_sparse && idx_int4_ && (idx_h == 4) && (idx_d == 128) &&
+                               (dsa_idx_k_row_bytes_ == 72ULL) && (M > 8) &&
+                               (total_pos >= 32768) && (total_pos > cfg_.dsa_topk) &&
+                               (h_dsa_idx_k_pageable_ != nullptr) &&
+                               run_w80_prefill_sid64_mode_b(
+                                   idx_k_cache,
+                                   h_dsa_idx_k_pageable_ + size_t(idx_o) * dsa_idx_k_layer_bytes_ +
+                                       kv_row_offset_ * dsa_idx_k_row_bytes_,
+                                   dz_eager_hot_ptr, dz_eager.hot_prefix_end,
+                                   idx_o, past_len, M, total_pos,
+                                   score_buf, score_buf_bytes, skip_dsa_prefill_sync);
+                           w80_mode_b_ok) {
+                    (void)w80_mode_b_ok;
                 } else if (p1c_vram_ring) {
                     invalidate_p1c_vram_slab_tag(/*wait_inflight=*/true);
+                    if (mflashkv_gpu_enabled_) mflashkv_gpu_dirty_from_prefill_ = true;
                     using namespace hf::nemochonk::gsk;
                     const uint8_t* h_idx_l = h_dsa_idx_k_pageable_ +
                         size_t(idx_o) * dsa_idx_k_layer_bytes_ + kv_row_offset_ * dsa_idx_k_row_bytes_;
@@ -28542,6 +29364,13 @@ void NemoChonkEngine::run_mixer(
                     const int score_chunk = std::min(M, kStreamIndexQueryTile);
                     for (int off = 0; off < M; off += score_chunk) {
                         const int sm = std::min(score_chunk, M - off);
+                        DsaSidPruneView sv_chunk{};
+                        const DsaSidPruneView* sv_ptr = sid_prune_ptr;
+                        if (sv_ptr != nullptr && sv_ptr->d_warm_tau != nullptr) {
+                            sv_chunk = *sv_ptr;
+                            sv_chunk.d_warm_tau += off;
+                            sv_ptr = &sv_chunk;
+                        }
                         if (dsa_idx_bf16_fused_) {
                             launch_dsa_idx_score_topk_stream_bf16(
                                 d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
@@ -28551,7 +29380,7 @@ void NemoChonkEngine::run_mixer(
                                 d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
                                 d_idx_counts_ + off,
                                 past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync,
-                                /*d_row_lens=*/nullptr, sid_prune_ptr, off >> 6);
+                                /*d_row_lens=*/nullptr, sv_ptr, off >> 6);
                         } else {
                             launch_dsa_idx_score_topk_stream(
                                 d_idx_q_ + size_t(off) * size_t(idx_h * idx_d),
@@ -28561,7 +29390,7 @@ void NemoChonkEngine::run_mixer(
                                 d_idx_topk_ + size_t(off) * size_t(cfg_.dsa_topk),
                                 d_idx_counts_ + off,
                                 past_len + off, sm, idx_h, idx_d, cfg_.dsa_topk, stream_, idx_int4_, skip_dsa_prefill_sync,
-                                /*d_row_lens=*/nullptr, sid_prune_ptr, off >> 6);
+                                /*d_row_lens=*/nullptr, sv_ptr, off >> 6);
                         }
                     }
                 } else if (dsa_idx_bf16_fused_) {
@@ -28795,7 +29624,20 @@ void NemoChonkEngine::run_mixer(
                 const size_t eu_stage_bytes = eu_direct_stash ? v4_m2_eu_staging_bytes_ : staging_bytes_all;
                 const uint8_t* staged_kv = nullptr;
                 const int32_t* remapped_topk = nullptr;
-                if (launch_dsa_exact_union_host_kv_dpos(
+                const bool mf_eu_ok =
+                    mflashkv_gpu_enabled_ && kv_mode_ == NemoChonkKvMode::K4V2 &&
+                    kv_row_offset_ == 0ULL &&
+                    static_cast<uint32_t>(qo) < mflashkv_gpu_slab_.lay.num_layers &&
+                    launch_mflashkv_eu_gather(
+                        mflashkv_gpu_slab_, static_cast<uint32_t>(qo), kv_cache,
+                        mqa_raw_topk_ptr, mqa_counts_ptr,
+                        /*host_past_len=*/0, d_dsa_pos_, dsa_active_row_cap(),
+                        M, cfg_.dsa_topk, dsa_kv_row_bytes_,
+                        eu_stage_buf, eu_stage_bytes,
+                        /*record_misses=*/!dsa_read_only,
+                        staged_kv, remapped_topk, stream_,
+                        &eu_unique_pos, &eu_d_union_count, active_v4_early_stop_);
+                if (mf_eu_ok || launch_dsa_exact_union_host_kv_dpos(
                         kv_cache, mqa_raw_topk_ptr, mqa_counts_ptr,
                         d_dsa_pos_, dsa_active_row_cap(), M, cfg_.dsa_topk, dsa_kv_row_bytes_,
                         eu_stage_buf, eu_stage_bytes,
@@ -28839,12 +29681,37 @@ void NemoChonkEngine::run_mixer(
                 const size_t kv_bytes_aligned = (size_t(cfg_.dsa_topk) * dsa_kv_row_bytes_ + 255ULL) & ~255ULL;
                 uint8_t* const d_compact_kv = d_v4_m2_eu_staging_;
                 int32_t* const d_id_topk = reinterpret_cast<int32_t*>(d_v4_m2_eu_staging_ + kv_bytes_aligned);
-                const int grid = std::clamp((cfg_.dsa_topk + 7) / 8, 1, 512);
-                nemochonk_m1_gather_stash_kv_dpos_kernel<<<grid, 256, 0, stream_>>>(
-                    kv_cache, mqa_raw_topk_ptr, mqa_counts_ptr, d_dsa_pos_,
-                    0, cfg_.dsa_topk, static_cast<int>(dsa_kv_row_bytes_),
-                    d_compact_kv, d_id_topk, nullptr);
-                HF_CUDA_CHECK(cudaPeekAtLastError());
+                if (mflashkv_gpu_enabled_ && kv_mode_ == NemoChonkKvMode::K4V2 &&
+                    kv_row_offset_ == 0ULL && dsa_kv_row_bytes_ == 256ULL &&
+                    static_cast<uint32_t>(qo) < mflashkv_gpu_slab_.lay.num_layers &&
+                    ((reinterpret_cast<uintptr_t>(kv_cache) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(d_compact_kv) & 15u) == 0u)) {
+                    const bool record_misses = !dsa_read_only;
+                    if (!w51_stream_is_capturing(stream_) &&
+                        (p1c_slab_owner_idx_o_ >= 0 || p1c_slab_prefetch_inflight_)) {
+                        invalidate_p1c_vram_slab_tag(/*wait_inflight=*/true);
+                    }
+                    hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_probe_gather(
+                        mflashkv_gpu_slab_, static_cast<uint32_t>(qo), kv_cache,
+                        mqa_raw_topk_ptr, mqa_counts_ptr, d_compact_kv,
+                        cfg_.dsa_topk, dsa_active_row_cap(), stream_,
+                        /*d_early_stop=*/nullptr, record_misses,
+                        /*d_past_len=*/d_dsa_pos_, /*host_past_len_plus_m=*/0,
+                        /*d_out_id_topk=*/d_id_topk, /*fixed_count=*/cfg_.dsa_topk);
+                    if (record_misses) {
+                        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_admit_misses(
+                            mflashkv_gpu_slab_, static_cast<uint32_t>(qo), d_compact_kv, kv_cache,
+                            cfg_.dsa_topk, dsa_active_row_cap(), stream_, /*d_early_stop=*/nullptr);
+                    }
+                    HF_CUDA_CHECK(cudaPeekAtLastError());
+                } else {
+                    const int grid = std::clamp((cfg_.dsa_topk + 7) / 8, 1, 512);
+                    nemochonk_m1_gather_stash_kv_dpos_kernel<<<grid, 256, 0, stream_>>>(
+                        kv_cache, mqa_raw_topk_ptr, mqa_counts_ptr, d_dsa_pos_,
+                        0, cfg_.dsa_topk, static_cast<int>(dsa_kv_row_bytes_),
+                        d_compact_kv, d_id_topk, nullptr);
+                    HF_CUDA_CHECK(cudaPeekAtLastError());
+                }
                 mqa_kv_ptr = d_compact_kv;
                 mqa_topk_ptr = d_id_topk;
                 v4_m2_eu_kv_ptr_ = d_compact_kv;
@@ -28916,7 +29783,20 @@ void NemoChonkEngine::run_mixer(
                    M >= kExactUnionMinM && M <= kExactUnionMaxM && total_pos > cfg_.dsa_topk) {
             const uint8_t* staged_kv = nullptr;
             const int32_t* remapped_topk = nullptr;
-            if (launch_dsa_exact_union_host_kv(
+            const bool mf_eu_ok =
+                mflashkv_gpu_enabled_ && kv_mode_ == NemoChonkKvMode::K4V2 &&
+                kv_row_offset_ == 0ULL &&
+                static_cast<uint32_t>(qo) < mflashkv_gpu_slab_.lay.num_layers &&
+                launch_mflashkv_eu_gather(
+                    mflashkv_gpu_slab_, static_cast<uint32_t>(qo), kv_cache,
+                    mqa_raw_topk_ptr, mqa_counts_ptr,
+                    past_len, nullptr, dsa_active_row_cap(),
+                    M, cfg_.dsa_topk, dsa_kv_row_bytes_,
+                    d_scratch_bf16_, staging_bytes_all,
+                    /*record_misses=*/!dsa_read_only,
+                    staged_kv, remapped_topk, stream_,
+                    &eu_unique_pos, &eu_d_union_count, nullptr);
+            if (mf_eu_ok || launch_dsa_exact_union_host_kv(
                     kv_cache, mqa_raw_topk_ptr, mqa_counts_ptr,
                     past_len, dsa_active_row_cap(), M, cfg_.dsa_topk, dsa_kv_row_bytes_,
                     d_scratch_bf16_, staging_bytes_all,
@@ -28939,12 +29819,37 @@ void NemoChonkEngine::run_mixer(
                 const size_t kv_bytes_aligned = (size_t(cfg_.dsa_topk) * dsa_kv_row_bytes_ + 255ULL) & ~255ULL;
                 uint8_t* const d_compact_kv = d_v4_m2_eu_staging_;
                 int32_t* const d_id_topk = reinterpret_cast<int32_t*>(d_v4_m2_eu_staging_ + kv_bytes_aligned);
-                const int grid = std::clamp((cfg_.dsa_topk + 7) / 8, 1, 512);
-                nemochonk_m1_gather_stash_kv_dpos_kernel<<<grid, 256, 0, stream_>>>(
-                    kv_cache, mqa_raw_topk_ptr, mqa_counts_ptr, nullptr,
-                    total_pos, cfg_.dsa_topk, static_cast<int>(dsa_kv_row_bytes_),
-                    d_compact_kv, d_id_topk, nullptr);
-                HF_CUDA_CHECK(cudaPeekAtLastError());
+                if (mflashkv_gpu_enabled_ && kv_mode_ == NemoChonkKvMode::K4V2 &&
+                    kv_row_offset_ == 0ULL && dsa_kv_row_bytes_ == 256ULL &&
+                    static_cast<uint32_t>(qo) < mflashkv_gpu_slab_.lay.num_layers &&
+                    ((reinterpret_cast<uintptr_t>(kv_cache) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(d_compact_kv) & 15u) == 0u)) {
+                    const bool record_misses = !dsa_read_only;
+                    if (!w51_stream_is_capturing(stream_) &&
+                        (p1c_slab_owner_idx_o_ >= 0 || p1c_slab_prefetch_inflight_)) {
+                        invalidate_p1c_vram_slab_tag(/*wait_inflight=*/true);
+                    }
+                    hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_probe_gather(
+                        mflashkv_gpu_slab_, static_cast<uint32_t>(qo), kv_cache,
+                        mqa_raw_topk_ptr, mqa_counts_ptr, d_compact_kv,
+                        cfg_.dsa_topk, dsa_active_row_cap(), stream_,
+                        /*d_early_stop=*/nullptr, record_misses,
+                        /*d_past_len=*/nullptr, /*host_past_len_plus_m=*/total_pos,
+                        /*d_out_id_topk=*/d_id_topk, /*fixed_count=*/cfg_.dsa_topk);
+                    if (record_misses) {
+                        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_admit_misses(
+                            mflashkv_gpu_slab_, static_cast<uint32_t>(qo), d_compact_kv, kv_cache,
+                            cfg_.dsa_topk, dsa_active_row_cap(), stream_, /*d_early_stop=*/nullptr);
+                    }
+                    HF_CUDA_CHECK(cudaPeekAtLastError());
+                } else {
+                    const int grid = std::clamp((cfg_.dsa_topk + 7) / 8, 1, 512);
+                    nemochonk_m1_gather_stash_kv_dpos_kernel<<<grid, 256, 0, stream_>>>(
+                        kv_cache, mqa_raw_topk_ptr, mqa_counts_ptr, nullptr,
+                        total_pos, cfg_.dsa_topk, static_cast<int>(dsa_kv_row_bytes_),
+                        d_compact_kv, d_id_topk, nullptr);
+                    HF_CUDA_CHECK(cudaPeekAtLastError());
+                }
                 mqa_kv_ptr = d_compact_kv;
                 mqa_topk_ptr = d_id_topk;
                 v4_m2_eu_kv_ptr_ = d_compact_kv;
@@ -29183,11 +30088,14 @@ void NemoChonkEngine::run_mixer(
                 bool pf_slab_is_hot_alias = false;
                 if (next_idx_o >= 0 && next_idx_o != cur_idx_o && base_past > 0 &&
                     (base_past + next_m) > cfg_.dsa_topk &&
+                    !(dsa_prefill_sid64_sparse_ != 0 && (base_past + next_m) >= 32768) &&
                     resolve_p1c_vram_slab_target(pf_slab_ptr, pf_slab_bytes, pf_slab_single_rows, pf_slab_is_hot_alias) &&
                     vram_idx_slab_single_shot_eligible(
                         pf_slab_ptr != nullptr, env_gsk_sid_prune_pf, base_past + next_m, pf_slab_single_rows)) {
                     if (pf_slab_is_hot_alias) {
                         hot_vram_dual_zone_valid_rows_ = 0;
+                    } else if (mflashkv_gpu_enabled_) {
+                        mflashkv_gpu_dirty_from_prefill_ = true;
                     }
                     const uint8_t* h_next_idx = h_dsa_idx_k_pageable_ +
                         size_t(next_idx_o) * dsa_idx_k_layer_bytes_ + kv_row_offset_ * dsa_idx_k_row_bytes_;
@@ -32825,6 +33733,11 @@ void NemoChonkEngine::forward_chunk(
     int prefill_abs_end)
 {
     if (M <= 0) return;
+    if (mflashkv_gpu_enabled_ && mflashkv_gpu_dirty_from_prefill_ && M <= 8 &&
+        stream_ && !w51_stream_is_capturing(stream_)) {
+        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_invalidate_all(mflashkv_gpu_slab_, stream_);
+        mflashkv_gpu_dirty_from_prefill_ = false;
+    }
     if (dsa_index_cache_mask_ != 0) {
         ++dsa_index_cache_pass_id_;
         dsa_index_cache_valid_ = false;
@@ -40577,6 +41490,10 @@ int NemoChonkEngine::restore_longest_prefix(
         reset_mflashkv_state(); // also wait for outstanding page IO
         flush_all_pageable_append_rings();
     }
+    if (mflashkv_gpu_enabled_ && stream_ && !w51_stream_is_capturing(stream_)) {
+        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_invalidate_all(mflashkv_gpu_slab_, stream_);
+        mflashkv_gpu_dirty_from_prefill_ = false;
+    }
     native_pools_sync_for_cpu(dsa_kv_is_host_, dsa_idx_is_host_); // Wave-75 Fence Matrix #12
     // Use the validated checkpoint length (and max_restore_tokens so a partial hit on a >hot prompt
     // does not bounce hot->pageable twice). Disk fallback can land below the hot limit.
@@ -41198,6 +42115,10 @@ bool NemoChonkEngine::load_session(const std::string& path) {
             mflashkv::reset_sequence_pages(*mflashkv_cache_, *mflashkv_pred_,
                                            mflashkv_built_pages_, mflashkv_has_last_q_);
         }
+    }
+    if (mflashkv_gpu_enabled_ && stream_ && !w51_stream_is_capturing(stream_)) {
+        hf::nemochonk::mflashkv_gpu::launch_mflashkv_gpu_invalidate_all(mflashkv_gpu_slab_, stream_);
+        mflashkv_gpu_dirty_from_prefill_ = false;
     }
     // Guarantee clean engine state if any subsequent read fails after touching GPU/host KV memory.
     bool committed = false;

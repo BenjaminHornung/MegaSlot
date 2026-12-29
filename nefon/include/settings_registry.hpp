@@ -1501,6 +1501,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-78 Track 3B: split post-spill decode indexer across Hot-VRAM [0..H) + PCIe [H..seq) instead of abandoning Hot-VRAM (default 1)"),
         detail::mk_bool("NEFON_DSA_SID64_DECODE", "0",
                         "Wave-78 Track 3B: opt-in 0-FN GpuSid64 + AnchorDelta-Sub15 GPU block pruner inside idle 72 MiB VRAM slab for post-spill decode (default 0)"),
+        detail::mk_int("NEFON_DSA_PREFILL_SID64_SPARSE", "0", 0, 1,
+                       "Wave-80 Pillar 3: opt-in 1M 0-FN prefill GpuSid64 screener + CompactActiveSlabPlan -> OpusK2 V2_INLINE SPARSE=true (0=off, 1=Mode-A hot<=512K + Mode-B spilled 512K-2M+; default 0)"),
         detail::mk_int("NEFON_EXL3_MULTI_BF4B", "-1", -1, 2,
                        "Wave-79B: 45-70 VGPR BIASFREE_4B multi-splitk mode decoupled from NEFON_EXL3_MULTI_KG2 (-1=legacy, 0=off, 1=GDP 4-out @ k_grid=4, 2=all_n_128)"),
         detail::mk_bool("NEFON_KV_HUGEPAGE_PIN", "0",
@@ -1526,6 +1528,12 @@ inline const std::vector<Spec>& registry() {
                         "Wave-80 P2-C: auto unique-row host-KV staging when M<=512 & total_pos>=131K or M<=2048 & total_pos>=393K, bypassing full-prefix PCIe copy (default 1)"),
         detail::mk_bool("NEFON_PREFIX_LADDER_ASYNC", "1",
                         "Wave-80 P2-D: offload end-of-prefill deferred prefix-ladder KV/idx capture to background CPU thread when pools are host-resident (default 1)"),
+        detail::mk_int("NEFON_DSA_PREFILL_SID64_MAX_TOKENS", "2097152", 65536, 8388608,
+                       "Wave-80C P1-3: max sequence length pre-allocated for NEFON_DSA_PREFILL_SID64_SPARSE buffers (default 2M saves 115 MiB VRAM vs 8M)"),
+        detail::mk_bool("NEFON_MFLASHKV_GPU", "0",
+                        "Wave-79/80: opt-in 4-way set-associative pure-GPU CLOCK VRAM KV cache inside d_vram_idx_slab_ (0.00 MiB new VRAM, O(1) epoch invalidation, AQL/hipGraph safe; default 0)"),
+        detail::mk_int("NEFON_MFLASHKV_GPU_SETS", "8192", 1024, 16384,
+                       "Wave-79/80: power-of-2 sets per DSA layer for mFlashKV-GPU (8192 = 62.752 MiB, 4096 = 31.377 MiB leaving 40.623 MiB for 2M+ GpuSid64)"),
     };
     return reg;
 }

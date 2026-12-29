@@ -128,6 +128,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_engine.cu
     csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
     csrc/nemochonk/nemochonk_v4_speed_bridges.cu
+    csrc/nemochonk/nemochonk_mflashkv_gpu.cu
     csrc/nemochonk/nemochonk_exemplar_draft.cu
     csrc/nemochonk/nemochonk_opticpak_runtime.cu
 )
@@ -183,6 +184,7 @@ endif()
 if(NEFON_USE_HIP)
     set_source_files_properties(
         csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
+        csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
         PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
     )
     set_source_files_properties(
@@ -196,6 +198,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_opus_k1_moe_wmma.cu
         csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
+        csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         PROPERTIES
             LANGUAGE HIP
@@ -231,6 +234,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_opus_k1_moe_wmma.cu
         csrc/nemochonk/nemochonk_opus_k2_int4_scan.cu
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
+        csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
