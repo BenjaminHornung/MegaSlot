@@ -10370,11 +10370,13 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         return 4;
     }();
 
-    uint8_t* ws_base = static_cast<uint8_t*>(d_exl3_ws_);
+    const bool small_ws = d_small_ws_ != nullptr && M <= 8;
+    uint8_t* ws_base = static_cast<uint8_t*>(small_ws ? d_small_ws_ : d_exl3_ws_);
+    const size_t ws_bytes = small_ws ? small_ws_bytes_ : exl3_ws_bytes_;
     Exl3GroupPlanDev* d_plan = reinterpret_cast<Exl3GroupPlanDev*>(ws_base);
-    const bool have_plan_prefix = (exl3_ws_bytes_ > EXL3_GRP_PLAN_BYTES + 4096ULL);
+    const bool have_plan_prefix = (ws_bytes > EXL3_GRP_PLAN_BYTES + 4096ULL);
     float* d_partials = reinterpret_cast<float*>(ws_base + (have_plan_prefix ? EXL3_GRP_PLAN_BYTES : 0ULL));
-    const size_t partials_cap_floats = (exl3_ws_bytes_ - (have_plan_prefix ? EXL3_GRP_PLAN_BYTES : 0ULL)) / sizeof(float);
+    const size_t partials_cap_floats = (ws_bytes - (have_plan_prefix ? EXL3_GRP_PLAN_BYTES : 0ULL)) / sizeof(float);
 
     const int max_kg2 = std::max(1, static_cast<int>(partials_cap_floats / (size_t(total_pairs) * size_t(L))));
     const bool use_nblock_outer = nc_exl3_moe_nblock_outer_enabled();

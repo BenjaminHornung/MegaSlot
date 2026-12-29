@@ -234,6 +234,9 @@ public:
     bool cpu_verify_miss_enabled() const { return cpu_verify_miss_enabled_; }
     bool moe_stats_enabled() const { return moe_stats_enabled_; }
     bool is_exl3_mode() const noexcept { return exl3_mode_; }
+    // Native-Linux pack / H: grouping tables and W2 partials of passes with up to 8 rows go here instead of the start of the
+    // prefill workspace, which the mixer branch uses as well. nullptr switches it off.
+    void set_small_pass_workspace(void* p, size_t bytes) noexcept { d_small_ws_ = p; small_ws_bytes_ = p ? bytes : 0; }
     bool enable_exl3_resident_only() noexcept;
     bool is_exl3_resident_only() const noexcept { return exl3_mode_ && exl3_resident_only_; }
     bool is_trunk_full_vram_exl3() const noexcept { return exl3_mode_ && trunk_full_vram_exl3_; }
@@ -637,6 +640,8 @@ private:
     half* d_exl3_a1_f16_ = nullptr;
     float* d_exl3_y_f32_ = nullptr;
     void* d_exl3_ws_ = nullptr;
+    void* d_small_ws_ = nullptr;
+    size_t small_ws_bytes_ = 0;
     int32_t* d_exl3_tok_idx_ = nullptr;
     float* d_exl3_tok_w_ = nullptr;
     uint8_t* d_exl3_stage_ = nullptr;

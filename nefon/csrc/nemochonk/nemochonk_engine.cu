@@ -10504,6 +10504,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         if (opt.moe_tail_skip > 0.0f && moe_pool_.tail_skip_thresh() <= 0.0f) {
             moe_pool_.set_tail_skip_thresh(opt.moe_tail_skip);
         }
+        init_moe_branch_scratch();
 
         // Pin top-K_pin highest-prior-bias experts per MoE layer via super-expert protection mask
         const int num_pool_layers = moe_pool_.num_layers();
@@ -15861,6 +15862,25 @@ void NemoChonkEngine::kv_native_wait() {
     if (!kv_native_writes_pending_) return;
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
     kv_native_writes_pending_ = false;
+}
+
+// Native-Linux pack / H (NEFON_GRAPH_LEVEL_ORDER=1). The MoE branch and the mixer branch of a block do not depend on each
+// other, but both use the start of d_scratch_bf16_ and of the prefill workspace, and a shared buffer counts as a dependency.
+// In passes of up to 8 rows the MoE branch therefore works in its own 32 MiB at the end of d_scratch_bf16_: 16 MiB for the
+// expert pool, 16 MiB for the routed projections. Such passes need less than 40 MiB at the start of the buffer, and the only
+// other user of its end, stage_kv_prefix(), never runs for them.
+void NemoChonkEngine::init_moe_branch_scratch() {
+    d_moe_branch_scratch_ = nullptr;
+    moe_pool_.set_small_pass_workspace(nullptr, 0);
+    constexpr size_t kPart = 16ULL << 20;
+    const size_t cap = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
+    if (!hf::any_order::level_order_enabled() || d_scratch_bf16_ == nullptr || cap < 6 * kPart || !moe_pool_.is_exl3_mode()) return;
+    const uintptr_t end = reinterpret_cast<uintptr_t>(d_scratch_bf16_) + cap;
+    uint8_t* const pool_ws = reinterpret_cast<uint8_t*>((end - 2 * kPart) & ~uintptr_t(4095));
+    auto& regions = hf::any_order::RegionTable::arena();
+    if (!regions.split(pool_ws) || !regions.split(pool_ws + kPart)) return;
+    d_moe_branch_scratch_ = reinterpret_cast<__nv_bfloat16*>(pool_ws + kPart);
+    moe_pool_.set_small_pass_workspace(pool_ws, kPart);
 }
 
 // Native-Linux pack / B: see include/nemochonk_kv_scratch_mirror.hpp.
@@ -25798,7 +25818,7 @@ void NemoChonkEngine::run_block_multi(
                 bw.routed_down.exl3, d_moe_in_, M, stream_);
             launch_gate();
         } else {
-            launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, M, false, d_scratch_bf16_, cublas_, stream_);
+            launch_linear(bw.routed_down, d_sc_in_, d_moe_in_, M, false, routed_scratch(M), cublas_, stream_);
             launch_gate();
         }
         apply_runtime_lora_if_targeted(bw.lora_slot_routed_down, d_sc_in_, d_moe_in_, M, H, cfg_.moe_latent_dim);
@@ -26124,7 +26144,8 @@ void NemoChonkEngine::run_block_multi(
             ? kv_prefetch_safe_bottom_
             : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
         void* up_sk_scratch = routed_up_sk_scratch_ptr(
-            d_scratch_bf16_, up_sk_avail, M, bw.routed_up.exl3.out_features);
+            routed_scratch(M), d_moe_branch_scratch_ ? std::min<size_t>(up_sk_avail, 16ULL << 20) : up_sk_avail, M,
+            bw.routed_up.exl3.out_features);
         routed_w2_fused = hf::launch_exl3_rmsnorm_linear_f32_ex(
             d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
             d_routed_out_, M, stream_, up_sk_scratch, -1, nullptr);
@@ -26135,7 +26156,7 @@ void NemoChonkEngine::run_block_multi(
     } else {
         launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M, cfg_.moe_latent_dim, cfg_.norm_eps, stream_);
         if (prof_chunk_active_) prof_mark(kProfNorms);
-        launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, M, false, d_scratch_bf16_, cublas_, stream_);
+        launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, M, false, routed_scratch(M), cublas_, stream_);
         apply_runtime_lora_if_targeted(bw.lora_slot_routed_up, d_moe_out_, d_routed_out_, M, cfg_.moe_latent_dim, H);
         if (prof_chunk_active_) prof_mark(kProfDense);
     }

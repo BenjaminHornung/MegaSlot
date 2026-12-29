@@ -3,7 +3,9 @@
 //   2. group rule against a brute-force oracle on random kernel sequences: no two kernels of a group
 //      conflict, and a barrier is kept only where one is needed (or the group is full / unknown)
 //   3. arena regions, including pointers into the middle of a sub-allocation
-//   4. guard: every kernel that uses a mutable __device__ global, directly or through a helper, is in kGlobalUsers or kBankUsers
+//   4. level order against an oracle: conflicting kernels keep their order and are separated by a barrier, and no shorter
+//      schedule exists (longest dependency chain)
+//   5. guard: every kernel that uses a mutable __device__ global, directly or through a helper, is in kGlobalUsers or kBankUsers
 // usage: test_graph_any_order_cpu [path to nefon/]
 #include "graph_any_order.hpp"
 
@@ -20,6 +22,8 @@
 using namespace hf::any_order;
 static int g_fail = 0, g_checks = 0;
 #define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_fail; std::printf("FAIL %s:%d: ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
+
+struct Exl3Plan { const void* p[kGroupPlanReads]; };
 
 static void test_signatures() {
     auto s = parse_signature("void hf::exl3_splitk_f32_lds_kernel<4, 8, true, false, true, true, false, false, 4>"
@@ -45,6 +49,11 @@ static void test_signatures() {
     }
     CHECK(parse_signature("void ns::other_kernel<1>(float*, int const*, int)").bank_arg == -1, "no bank argument");
     for (int p = 1; p < kMaxGroup; ++p) CHECK(bank_for(p) >= 2 && bank_for(p) < kCounterBanks && bank_for(p) != bank_for(p - 1), "bank_for");
+    s = parse_signature("void hf::nemochonk::(anonymous namespace)::nemochonk_exl3_moe_w1_fused_grouped_kernel<2, 4, true, true, true, true>"
+                        "(float const*, hf::nemochonk::(anonymous namespace)::Exl3GroupPlanView, hf::nemochonk::Exl3MoeExpertDev const*, "
+                        "__half*, int, int, int, int, float, __half const*, bool)");
+    CHECK(!s.opaque && s.args.size() == 11 && s.args[1] == Arg::GroupPlan && s.args[2] == Arg::Read && s.args[3] == Arg::Write,
+          "expert group plan");
 }
 
 static void test_group_rule() {
@@ -78,6 +87,61 @@ static void test_group_rule() {
     std::printf("group rule: %ld of %ld random kernels joined a group\n", joined, total);
 }
 
+static bool clash(const std::vector<Access>& a, const std::vector<Access>& b) {
+    for (const Access& x : a)
+        for (const Access& y : b)
+            if ((x.write || y.write) && x.r.lo < y.r.hi && y.r.lo < x.r.hi) return true;
+    return false;
+}
+
+static void test_level_order() {
+    std::mt19937 rng(41);
+    long before = 0, after = 0, moved = 0;
+    for (int trial = 0; trial < 3000; ++trial) {
+        const int n = 1 + int(rng() % 60), regions = 3 + int(rng() % 25);
+        const int width = trial % 3 == 0 ? 1 + int(rng() % 4) : 1000;
+        std::vector<PlanItem> it(static_cast<size_t>(n));
+        for (PlanItem& p : it) {
+            p.known = rng() % 30 != 0;
+            p.threads = 32u << (rng() % 12);
+            p.acc.resize(1 + rng() % 4);
+            for (Access& x : p.acc) { // some regions overlap without being equal
+                const uintptr_t lo = 0x1000 + 0x100 * (rng() % regions);
+                x = {Region{lo, lo + (rng() % 9 == 0 ? 0x180 : 0x100)}, (rng() % 3) == 0};
+            }
+            if (!p.known) p.acc.clear();
+        }
+        const auto dep = [&](int a, int b) { return !it[size_t(a)].known || !it[size_t(b)].known || clash(it[size_t(a)].acc, it[size_t(b)].acc); };
+        std::vector<int> chain(static_cast<size_t>(n), 1); // oracle: longest chain of dependent kernels
+        int longest = 0;
+        for (int b = 0; b < n; ++b) {
+            for (int a = 0; a < b; ++a) if (dep(a, b)) chain[size_t(b)] = std::max(chain[size_t(b)], chain[size_t(a)] + 1);
+            longest = std::max(longest, chain[size_t(b)]);
+        }
+        const LevelPlan p = plan_levels(it, width);
+        std::vector<int> pos(static_cast<size_t>(n), -1), wave(static_cast<size_t>(n), 0);
+        int w = 0, run = 0, barriers = 0;
+        for (int k = 0; k < n; ++k) {
+            const int i = p.order[size_t(k)];
+            CHECK(i >= 0 && i < n && pos[size_t(i)] < 0, "trial %d: order is not a permutation", trial);
+            pos[size_t(i)] = k;
+            if (p.barrier[size_t(k)]) { ++w; ++barriers; run = 0; }
+            CHECK(++run <= width, "trial %d: group wider than %d", trial, width);
+            wave[size_t(i)] = w;
+            moved += i != k;
+        }
+        CHECK(p.barrier[0] == 1 && barriers == p.levels, "trial %d: barrier count", trial);
+        for (int a = 0; a < n; ++a)
+            for (int b = a + 1; b < n; ++b)
+                if (dep(a, b)) CHECK(wave[size_t(a)] < wave[size_t(b)], "trial %d: %d and %d depend on each other, waves %d %d", trial, a, b, wave[size_t(a)], wave[size_t(b)]);
+        if (width >= n) CHECK(p.levels == longest, "trial %d: %d levels, longest chain %d", trial, p.levels, longest);
+        before += n;
+        after += p.levels;
+    }
+    std::printf("level order: %ld random kernels, %ld barriers left, %ld moved\n", before, after, moved);
+    CHECK(plan_levels({}).order.empty(), "empty list");
+}
+
 static void test_collect_and_regions() {
     RegionTable t;
     static char arena[4096];
@@ -104,6 +168,14 @@ static void test_collect_and_regions() {
     void* m_args[] = {&m};
     CHECK(collect_accesses(parse_signature("void f(hf::Exl3MultiKernelArgs)"), m_args, resolve, acc) && acc.size() == 3 &&
           acc[2].write, "struct pointers");
+    Exl3Plan plan{{in, nullptr, in, in, nullptr, nullptr, in}};
+    void* p_args[] = {&plan};
+    CHECK(collect_accesses(parse_signature("void f(ns::Exl3GroupPlanView)"), p_args, resolve, acc) && acc.size() == 4 && !acc[3].write,
+          "group plan pointers");
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(arena);
+    CHECK(t.split(arena + 512) && t.find(arena + 511, r) && r.lo == a0 && r.hi == a0 + 512, "split, lower part");
+    CHECK(t.find(arena + 512, r) && r.lo == a0 + 512 && r.hi == a0 + 1024 && t.find(arena + 1024, r) && r.lo == a0 + 1024, "split, upper part");
+    CHECK(!t.split(arena + 512) && !t.split(arena + 3000), "split at a border or outside changes nothing");
     t.drop(arena, 2048);
     CHECK(!t.find(arena, r), "dropped");
 }
@@ -174,6 +246,7 @@ static void test_global_guard(const std::string& root) {
 int main(int argc, char** argv) {
     test_signatures();
     test_group_rule();
+    test_level_order();
     test_collect_and_regions();
     test_global_guard(argc > 1 ? argv[1] : "");
     std::printf("%s: %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);

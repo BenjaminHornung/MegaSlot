@@ -2062,6 +2062,12 @@ private:
     }
     // Native-Linux pack / B: copy of the DSA KV in the idle super-batch scratch. While it is active,
     // dsa_kv_is_host_ is false and dsa_kv_layer_dev() points into VRAM.
+    // Native-Linux pack / H: scratch of the routed projections in passes of up to 8 rows, see init_moe_branch_scratch().
+    __nv_bfloat16* d_moe_branch_scratch_ = nullptr;
+    void init_moe_branch_scratch();
+    __nv_bfloat16* routed_scratch(int M) const noexcept {
+        return (d_moe_branch_scratch_ != nullptr && M <= 8) ? d_moe_branch_scratch_ : d_scratch_bf16_;
+    }
     KvScratchMirror kv_mirror_;
     int kv_mirror_keep_rows_ = 0;
     uint8_t* d_kv_mirror_extra_ = nullptr;

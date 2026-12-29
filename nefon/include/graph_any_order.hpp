@@ -33,7 +33,7 @@ struct Region { uintptr_t lo = 0, hi = 0; };
 struct Access { Region r; bool write = false; };
 
 // ---------------------------------------------------------------- kernel signatures
-enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, Opaque };
+enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Opaque };
 
 struct Signature {
     std::vector<Arg> args;
@@ -79,6 +79,7 @@ inline Arg classify_param(std::string_view t) noexcept {
     if (is_scalar_type(t)) return Arg::Value;
     if (t.size() >= 19 && t.substr(t.size() - 19) == "Exl3MultiKernelArgs") return Arg::Exl3Multi;
     if (t.size() >= 16 && t.substr(t.size() - 16) == "BatchGdpDeltaOut") return Arg::GdpDelta;
+    if (t.size() >= 17 && t.substr(t.size() - 17) == "Exl3GroupPlanView") return Arg::GroupPlan;
     return Arg::Opaque;
 }
 
@@ -138,6 +139,19 @@ public:
         const uintptr_t lo = reinterpret_cast<uintptr_t>(p), hi = lo + n;
         std::erase_if(v_, [&](const Region& r) { return r.lo >= lo && r.hi <= hi; });
     }
+    // Cuts the region around `at` in two. Only valid if no kernel that starts below `at` reaches beyond it.
+    bool split(const void* at) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const uintptr_t a = reinterpret_cast<uintptr_t>(at);
+        for (size_t i = 0; i < v_.size(); ++i) {
+            if (a <= v_[i].lo || a >= v_[i].hi) continue;
+            const Region hi{a, v_[i].hi};
+            v_[i].hi = a;
+            v_.insert(std::upper_bound(v_.begin(), v_.end(), a, [](uintptr_t x, const Region& r) { return x < r.lo; }), hi);
+            return true;
+        }
+        return false;
+    }
     bool find(const void* p, Region& out) const {
         std::lock_guard<std::mutex> lk(mu_);
         const uintptr_t a = reinterpret_cast<uintptr_t>(p);
@@ -154,10 +168,11 @@ private:
     std::vector<Region> v_;
 };
 
-// Byte offsets inside Exl3MultiKernelArgs / BatchGdpDeltaOut. static_asserts sit next to the structs.
+// Byte offsets inside Exl3MultiKernelArgs / BatchGdpDeltaOut / Exl3GroupPlanView. static_asserts sit next to the structs.
 inline constexpr size_t kExl3MultiReads = 12, kExl3MultiWritesOff = 96, kExl3MultiWrites = 8;
 inline constexpr size_t kExl3MultiGdnOff = 264, kExl3MultiGdnReads = 2, kExl3MultiGdnWrites = 3;
 inline constexpr size_t kGdpDeltaWrites = 4, kGdpDeltaReads = 1;
+inline constexpr size_t kGroupPlanReads = 7; // Exl3GroupPlanView: nothing but const pointers
 
 // Resolve = bool(const void* ptr, Region& out). Returns false if some buffer cannot be placed.
 template <typename Resolve>
@@ -194,6 +209,7 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             case Arg::GdpDelta:
                 ok = add_n(args[i], 0, kGdpDeltaWrites, true) && add_n(args[i], 8 * kGdpDeltaWrites, kGdpDeltaReads, false);
                 break;
+            case Arg::GroupPlan: ok = add_n(args[i], 0, kGroupPlanReads, false); break;
             case Arg::Opaque: ok = false; break;
         }
         if (!ok) return false;
@@ -230,9 +246,71 @@ private:
     int size_ = 0, max_;
 };
 
+// ---------------------------------------------------------------- level order (NEFON_GRAPH_LEVEL_ORDER=1)
+// The group rule keeps the launch order, so a kernel can only join its neighbours. But the MoE branch and the mixer branch
+// of a block are independent as a whole, and in launch order one waits for the other. plan_levels() sorts a captured list
+// into dependency levels: a level holds kernels that do not touch each other's buffers, and only its first kernel carries
+// the barrier bit. Conflicting kernels never change their relative order.
+struct PlanItem {
+    std::vector<Access> acc;
+    bool known = true;       // false: runs alone, and nothing moves across it (copies, opaque kernels)
+    uint64_t threads = 0;    // small kernels start first inside a level, a large one would fill the queue ahead of them
+};
+struct LevelPlan {
+    std::vector<int> order;       // indices into the captured list
+    std::vector<uint8_t> barrier; // parallel to order: 1 = waits for everything before it
+    int levels = 0;               // number of barriers, the one of the very first kernel included
+};
+inline LevelPlan plan_levels(const std::vector<PlanItem>& items, int max_width = 8) {
+    struct Slot { Region r; int write = 0, read = 0; }; // last level that wrote / read the region
+    const int n = static_cast<int>(items.size());
+    std::vector<Slot> slots;
+    std::vector<int> level(static_cast<size_t>(n), 0);
+    int floor = 0, top = 0; // nothing may be placed at or below floor
+    for (int i = 0; i < n; ++i) {
+        const PlanItem& it = items[static_cast<size_t>(i)];
+        int lv = floor + 1;
+        if (!it.known) {
+            lv = top + 1;
+            floor = lv;
+        } else {
+            for (const Access& a : it.acc)
+                for (const Slot& s : slots)
+                    if (a.r.lo < s.r.hi && s.r.lo < a.r.hi) lv = std::max(lv, 1 + (a.write ? std::max(s.write, s.read) : s.write));
+            for (const Access& a : it.acc) {
+                Slot* own = nullptr;
+                for (Slot& s : slots) if (s.r.lo == a.r.lo && s.r.hi == a.r.hi) { own = &s; break; }
+                if (!own) { slots.push_back(Slot{a.r, 0, 0}); own = &slots.back(); }
+                int& at = a.write ? own->write : own->read;
+                at = std::max(at, lv);
+            }
+        }
+        level[static_cast<size_t>(i)] = lv;
+        top = std::max(top, lv);
+    }
+    LevelPlan p;
+    p.order.resize(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) p.order[static_cast<size_t>(i)] = i;
+    std::stable_sort(p.order.begin(), p.order.end(), [&](int a, int b) {
+        const size_t x = static_cast<size_t>(a), y = static_cast<size_t>(b);
+        return level[x] != level[y] ? level[x] < level[y] : items[x].threads < items[y].threads;
+    });
+    p.barrier.assign(static_cast<size_t>(n), 0);
+    int width = 0;
+    for (int k = 0; k < n; ++k) {
+        const bool first = k == 0 || level[static_cast<size_t>(p.order[static_cast<size_t>(k)])] !=
+                                     level[static_cast<size_t>(p.order[static_cast<size_t>(k - 1)])];
+        width = (first || width >= std::max(1, max_width)) ? 0 : width;
+        p.barrier[static_cast<size_t>(k)] = width == 0;
+        p.levels += width == 0;
+        ++width;
+    }
+    return p;
+}
+
 // ---------------------------------------------------------------- engine side
-// Put one right after cudaStreamBeginCapture() of a decode graph. No-op unless NEFON_GRAPH_ANY_ORDER=1 and
-// the wrappers are linked in.
+// Put one right after cudaStreamBeginCapture() of a decode graph. No-op unless NEFON_GRAPH_ANY_ORDER=1 or
+// NEFON_GRAPH_LEVEL_ORDER=1, and the wrappers are linked in.
 class Scope {
 public:
     explicit Scope(void* stream);
@@ -243,7 +321,8 @@ private:
     void* stream_ = nullptr;
 };
 
-struct Stats { uint64_t kernels = 0, elided = 0, fences = 0, unknown = 0; };
+struct Stats { uint64_t kernels = 0, elided = 0, fences = 0, unknown = 0, reordered_graphs = 0, kept_graphs = 0; };
 Stats stats() noexcept;
+bool level_order_enabled() noexcept; // NEFON_GRAPH_LEVEL_ORDER=1 and the wrappers are linked in
 
 } // namespace hf::any_order

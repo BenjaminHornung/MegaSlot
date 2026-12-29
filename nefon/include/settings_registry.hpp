@@ -1306,6 +1306,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-59: opt-in V4 read-only ghost m=2 pass (no KV/idx writes; default 0)"),
         detail::mk_bool("NEFON_GRAPH_ANY_ORDER", "0",
                         "Native-Linux pack / A: drop the AQL barrier bit between independent neighbour kernels when a decode graph is captured (HIP only; default 0)"),
+        detail::mk_bool("NEFON_GRAPH_LEVEL_ORDER", "0",
+                        "Native-Linux pack / H: capture decode graphs a second time in dependency levels, so that the MoE branch overlaps the mixer branch (HIP only, includes NEFON_GRAPH_ANY_ORDER; default 0)"),
         detail::mk_int("NEFON_GRAPH_ANY_ORDER_MAX", "4", 1, 7,
                        "Native-Linux pack / A: largest number of kernels that may overlap in one barrier group (default 4)"),
         detail::mk_bool("NEFON_KV_SCRATCH_MIRROR", "0",
