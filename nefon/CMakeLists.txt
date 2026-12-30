@@ -129,6 +129,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_page_balsa64.cu
     csrc/nemochonk/nemochonk_gdp_wy_shadow.cu
     csrc/nemochonk/nemochonk_4m_native.cu
+    csrc/nemochonk/nemochonk_rqbalsa18_inplace.cu
     csrc/nemochonk/nemochonk_longctx_4m_controller.cu
     ${_pool_tus}
     csrc/nemochonk/nemochonk_engine.cu
@@ -205,6 +206,7 @@ if(NEFON_USE_HIP)
     # Wave-81/83: keep W2 2n and EXL3 split-K/multi TUs VOPD-free (preserves --lto-partitions=16 via APPEND).
     # Keep default FP contraction enabled so hardware v_fma_f32 is emitted (removing -ffp-contract=off restores w75..w80c parity).
     foreach(_w81_novopd_tu
+        csrc/nemochonk/nemochonk_rqbalsa18_inplace.cu
         csrc/nemochonk/nemochonk_moe_pool_w2_group_2n.cu
         csrc/exl3_sm86/moe_trellis_verify_sk_234.cu
         csrc/exl3_sm86/moe_trellis_verify_sk_5_15_25.cu
@@ -2153,6 +2155,18 @@ if(BUILD_TESTING)
     add_test(NAME test_w95_e8fda8a_dualknob_lora_golden_cpu
              COMMAND test_w95_e8fda8a_dualknob_lora_golden_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # CPU-only: Wave-96 Zoom-Out P0 slab decoupling, dual-CCD topology, MALL-coloring,
+    # exact DH20K entropy, cost-coupled Bellman spec_chain, & Macro-R2 TopK reuse suite.
+    add_executable(test_w96_p0_mall_topology_specdepth_cpu
+        tests/test_w96_p0_mall_topology_specdepth_cpu.cpp
+        "${_w78_t3b_inc}")
+    target_include_directories(test_w96_p0_mall_topology_specdepth_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+        ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(test_w96_p0_mall_topology_specdepth_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w96_p0_mall_topology_specdepth_cpu COMMAND test_w96_p0_mall_topology_specdepth_cpu)
+
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
     target_include_directories(test_w87_b4_hang_sid64_none_cpu PRIVATE
@@ -2298,6 +2312,29 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w95_opticpak_logm_kv_merge_cpu COMMAND test_w95_opticpak_logm_kv_merge_cpu)
+
+    # CPU-only: Wave-96 T2 Zero-New-VRAM In-Place RqBalsa18 2.0M VRAM Index Morph (0-FN + byte budget + boundaries).
+    add_executable(test_w96_rqbalsa18_inplace_2m_cpu tests/test_w96_rqbalsa18_inplace_2m_cpu.cpp)
+    target_include_directories(test_w96_rqbalsa18_inplace_2m_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w96_rqbalsa18_inplace_2m_cpu COMMAND test_w96_rqbalsa18_inplace_2m_cpu)
+
+    # CPU-only: Wave-96 T3 TKM-MTP + SA-HCB Anti-Loop + Smooth Gumbel alpha_h(T).
+    add_executable(test_w96_tkm_mtp_sahcb_gumbel_cpu tests/test_w96_tkm_mtp_sahcb_gumbel_cpu.cpp)
+    target_include_directories(test_w96_tkm_mtp_sahcb_gumbel_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w96_tkm_mtp_sahcb_gumbel_cpu COMMAND test_w96_tkm_mtp_sahcb_gumbel_cpu)
+
+    # CPU-only: Wave-96 T4 CoW spilled-prefix reuse + Super4096-VRAM 8M + 16T parallel Tekken.
+    add_executable(test_w96_cow_prefix_super4096_8m_cpu tests/test_w96_cow_prefix_super4096_8m_cpu.cpp)
+    target_link_libraries(test_w96_cow_prefix_super4096_8m_cpu PRIVATE nefon_core Threads::Threads)
+    target_include_directories(test_w96_cow_prefix_super4096_8m_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_definitions(test_w96_cow_prefix_super4096_8m_cpu PRIVATE W85_BOX64_STANDALONE_CPU_TEST=1)
+    add_test(NAME test_w96_cow_prefix_super4096_8m_cpu COMMAND test_w96_cow_prefix_super4096_8m_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

@@ -2860,8 +2860,17 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_)
 {
     if (const int mib = SuffixIndexLease::prompt_cpu_cache_mib(); mib > 0) {
-        tok_.set_segment_cache_bytes(size_t(mib) << 20);
-        std::fprintf(stderr, "[NemoChonkServer] NEFON_PROMPT_CPU_CACHE_MIB=%d: tokens of unchanged messages and the copy index stay between calls\n", mib);
+        const char* ms = hf::env::get("NEFON_SEGMENT_CACHE_MAX_MSG_MIB");
+        const bool has_msg_ovr = (ms && ms[0] != '\0');
+        const int max_msg_mib = has_msg_ovr ? std::clamp(std::atoi(ms), 1, 512) : 64;
+        const size_t eff_cache_mib = has_msg_ovr
+            ? std::max(static_cast<size_t>(mib), static_cast<size_t>(max_msg_mib))
+            : static_cast<size_t>(mib);
+        tok_.set_segment_cache_bytes(eff_cache_mib << 20);
+        tok_.set_segment_cache_max_msg_bytes(static_cast<size_t>(max_msg_mib) << 20);
+        std::fprintf(stderr,
+                     "[NemoChonkServer] NEFON_PROMPT_CPU_CACHE_MIB=%d (eff=%zu MiB, max_msg=%d MiB): tokens of unchanged messages and the copy index stay between calls\n",
+                     mib, eff_cache_mib, max_msg_mib);
         std::fflush(stderr);
     }
     if (pinned_lora_.empty()) {
@@ -5513,6 +5522,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     bool think_loop_recovered = false;
     bool think_loop_anchor_tried = false;
     std::string think_loop_reason;
+    const bool sa_hcb_enabled = !rag.has_grammar() && resolve_sa_hcb_antiloop_from_env();
+    hf::nemochonk::sa_hcb::SaHcbDetector sa_hcb_detector;
     if (content_loop_guard_enabled && think_budget.enabled) {
         think_budget.ensure_early_close_tokens(tok_);
     }
@@ -5688,9 +5699,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             think_loop_recovered = false;
             think_loop_anchor_tried = false;
             think_loop_reason.clear();
-        } else if (was_in_think_before_obs && !think_budget.in_think &&
-                   engine_.gdp_spectral_anchor_armed()) {
-            engine_.disarm_gdp_spectral_anchor();
+            if (sa_hcb_enabled) sa_hcb_detector.reset();
+        } else if (was_in_think_before_obs && !think_budget.in_think) {
+            if (engine_.gdp_spectral_anchor_armed()) {
+                engine_.disarm_gdp_spectral_anchor();
+            }
+            if (engine_.dsa_cycle_span_mask_armed()) {
+                engine_.clear_dsa_cycle_span_mask();
+            }
         }
         // W5-PersistV3: track think-phase transitions + think tokens for the exit tracker.
         if (persist_v3_tracker.persist_v3_enabled || params.persist_exit_lambda > 0.0f) {
@@ -5715,6 +5731,37 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             persist_v3_tracker.observe_think_piece(piece);
             if (persistent_enabled) {
                 persistent_ctrl.observe_think_token(tok_id, piece, tok_.think_open_id());
+            }
+            if (sa_hcb_enabled && !persistent_ctrl.in_cue_injection &&
+                !think_loop_recovered &&
+                tok_id != tok_.think_open_id() && tok_id != tok_.think_close_id()) {
+                const auto sa_act = sa_hcb_detector.observe(
+                    static_cast<int32_t>(tok_id),
+                    piece,
+                    static_cast<int32_t>(engine_.current_seq_len()));
+                if (sa_act.triggered) {
+                    sa_hcb_triggers_.fetch_add(1, std::memory_order_relaxed);
+                    if (sa_act.layer == hf::nemochonk::sa_hcb::TriggerLayer::SamExact) {
+                        sa_hcb_sam_triggers_.fetch_add(1, std::memory_order_relaxed);
+                    } else if (sa_act.layer == hf::nemochonk::sa_hcb::TriggerLayer::SimHash64) {
+                        sa_hcb_simhash_triggers_.fetch_add(1, std::memory_order_relaxed);
+                    } else if (sa_act.layer == hf::nemochonk::sa_hcb::TriggerLayer::JlCosine) {
+                        sa_hcb_jl_triggers_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (sa_act.escalate_gdp_anchor && engine_.gdp_spectral_anchor_enabled()) {
+                        (void)engine_.arm_gdp_spectral_anchor(engine_.gdp_spectral_anchor_pulse_steps());
+                    }
+                    if (sa_act.dsa_cycle_mask_lo >= 0 && sa_act.dsa_cycle_mask_hi > sa_act.dsa_cycle_mask_lo) {
+                        engine_.set_dsa_cycle_span_mask(
+                            sa_act.dsa_cycle_mask_lo, sa_act.dsa_cycle_mask_hi, sa_act.mask_steps);
+                    }
+                    if (live_turn_seq > 0) {
+                        live_monitor_.record_loop_guard(
+                            live_turn_seq,
+                            std::string("sa_hcb:") + hf::nemochonk::sa_hcb::trigger_layer_name(sa_act.layer),
+                            {}, /*alert=*/false);
+                    }
+                }
             }
             if (content_loop_guard_enabled && !persistent_ctrl.in_cue_injection &&
                 !think_loop_recovered &&
@@ -5964,6 +6011,27 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     evict_planner_.set_cost_class(
         static_cast<int64_t>(history.size()), evict_v4_tier, evict_lora_active);
     auto& evict_planner = evict_planner_;
+    // Wave-96: opt-in cost-coupled Bellman break-even survival gate for MTP spec_chain1/2 (default OFF).
+    static const bool bellman_spec_chain_enabled = []() noexcept {
+        const char* s = hf::env::get("NEFON_BELLMAN_SPEC_CHAIN");
+        return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    const float bellman_base_spec_min = engine_.spec_min();
+    const float bellman_base_chain1 = engine_.spec_chain1();
+    const float bellman_base_chain2 = engine_.spec_chain2();
+    float bellman_cur_chain1 = bellman_base_chain1;
+    float bellman_cur_chain2 = bellman_base_chain2;
+    struct BellmanSpecChainRestoreGuard {
+        std::decay_t<decltype(engine_)>& eng;
+        bool active;
+        float smin;
+        float c1;
+        float c2;
+        ~BellmanSpecChainRestoreGuard() noexcept {
+            if (active) eng.set_spec_thresholds(smin, c1, c2);
+        }
+    } bellman_restore_guard{engine_, bellman_spec_chain_enabled,
+                            bellman_base_spec_min, bellman_base_chain1, bellman_base_chain2};
 
     const SuffixIndexLease suffix_lease(history, can_ngram);
     PromptSuffixIndex& suffix_idx = *suffix_lease;
@@ -6056,6 +6124,21 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     while (emitted < max_new) {
         evict_planner.set_cost_class(
             static_cast<int64_t>(engine_.current_seq_len()) + 1, evict_v4_tier, evict_lora_active);
+        if (bellman_spec_chain_enabled) {
+            const auto bsc = evict_planner.compute_bellman_spec_chain(
+                true, bellman_base_chain1, bellman_base_chain2);
+            const float next_c1 = bsc.active
+                ? hf::CostBasedDraftPlanner::quantize_bellman_threshold(bsc.chain1, 0.01f)
+                : bellman_base_chain1;
+            const float next_c2 = bsc.active
+                ? hf::CostBasedDraftPlanner::quantize_bellman_threshold(bsc.chain2, 0.01f)
+                : bellman_base_chain2;
+            if (next_c1 != bellman_cur_chain1 || next_c2 != bellman_cur_chain2) {
+                bellman_cur_chain1 = next_c1;
+                bellman_cur_chain2 = next_c2;
+                engine_.set_spec_thresholds(bellman_base_spec_min, bellman_cur_chain1, bellman_cur_chain2);
+            }
+        }
         if (persistent_enabled) {
             persistent_ctrl.cues_suppressed =
                 (persistent_ctrl.max_continuous_nudges == 0) ||
@@ -7459,6 +7542,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 sd_in.persistent_mode = sd_persistent;
                 sd_in.bypass_active = false;
                 sd_in.mtp_draft_source = ran_mtp_this_step && !used_hybrid_ext && !agspec_draft_used && !clm_draft_used;
+                if (sd_in.mtp_draft_source && engine_.specdepth_exact_entropy_enabled() &&
+                    engine_.v4_prev_draft_entropy_count() > 0) {
+                    sd_in.exact_h = engine_.v4_prev_draft_entropies();
+                    sd_in.exact_h_count = engine_.v4_prev_draft_entropy_count();
+                }
                 sd_dec = specdepth_policy_.enabled
                     ? specdepth::decide_specdepth_round(specdepth_policy_, sd_in)
                     : dual_knob::decide_dual_knob_round(dual_knob_policy_, sd_in);
@@ -10239,6 +10327,16 @@ void NemoChonkHttpServer::run() {
             {"zero_qkv_hotswap_hits", engine_.zero_qkv_hotswap_hits()},
             {"zero_qkv_hotswap_rejects", engine_.zero_qkv_hotswap_rejects()},
             {"zero_qkv_last_preserved_tokens", engine_.last_lora_swap_preserved_tokens()},
+            {"sa_hcb", {
+                {"enabled", resolve_sa_hcb_antiloop_from_env()},
+                {"triggers", sa_hcb_triggers_.load(std::memory_order_relaxed)},
+                {"sam_exact", sa_hcb_sam_triggers_.load(std::memory_order_relaxed)},
+                {"simhash64", sa_hcb_simhash_triggers_.load(std::memory_order_relaxed)},
+                {"jl_cosine", sa_hcb_jl_triggers_.load(std::memory_order_relaxed)},
+                {"cycle_mask_armed", engine_.dsa_cycle_span_mask_armed()},
+                {"cycle_mask_lo", engine_.dsa_cycle_mask_lo()},
+                {"cycle_mask_hi", engine_.dsa_cycle_mask_hi()}
+            }},
             {"slot0", slots["slot0"]},
             {"slot1", slots["slot1"]},
             {"slot2", slots["slot2"]},

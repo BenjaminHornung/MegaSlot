@@ -31,6 +31,7 @@ struct VerifyMacroR2GraphKey {
     float v4_gate_tau = -1.0f;
     int dual_zone_hot_rows = 0;
     bool sid64_active = false;
+    bool macro_r2_topk_reuse = false;
 
     constexpr bool operator==(const VerifyMacroR2GraphKey& o) const noexcept {
         return regime == o.regime &&
@@ -47,12 +48,29 @@ struct VerifyMacroR2GraphKey {
                v4_k_micro == o.v4_k_micro &&
                v4_gate_tau == o.v4_gate_tau &&
                dual_zone_hot_rows == o.dual_zone_hot_rows &&
-               sid64_active == o.sid64_active;
+               sid64_active == o.sid64_active &&
+               macro_r2_topk_reuse == o.macro_r2_topk_reuse;
     }
     constexpr bool operator!=(const VerifyMacroR2GraphKey& o) const noexcept {
         return !(*this == o);
     }
 };
+
+// Wave-96: opt-in V4 3x2 Macro Pass-2 reuse of Pass-1 per-layer TopK (skips 2nd cold PCIe IdxK scan).
+constexpr bool should_reuse_macro_r2_topk(
+    bool flag_enabled,
+    bool macro_r2_active,
+    bool has_buffers,
+    int cur_pos,
+    int hot_vram_tokens,
+    bool spilled,
+    int M,
+    int cap_m) noexcept
+{
+    if (!flag_enabled || !macro_r2_active || !has_buffers) return false;
+    if (M < 1 || M > cap_m) return false;
+    return spilled || (cur_pos > hot_vram_tokens);
+}
 
 // P1-3: Dead Pass-1 lm_head/argmax/vh-copy skip & duplicate Pass-1 MTP deferral policy.
 // Active only when NEFON_V4_MACRO_R2_W91_OPT=1 (strictly default 0).

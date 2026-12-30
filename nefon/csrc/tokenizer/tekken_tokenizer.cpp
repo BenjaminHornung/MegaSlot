@@ -2,6 +2,8 @@
 #include <pcre2.h>
 
 #include "tekken_tokenizer.hpp"
+#include "nemochonk_tekken_parallel.hpp"
+#include "env_compat.hpp"
 #include "json.hpp"
 
 #include <algorithm>
@@ -100,6 +102,28 @@ static size_t find_invalid_utf8_span(std::string_view s) {
 
 } // namespace
 
+struct TekkenTokenizer::ParallelIndex {
+    tekken_parallel::FlatByteRankTable table;
+};
+
+bool TekkenTokenizer::parallel_encode_enabled() const noexcept {
+    const int ovr = parallel_override_.load(std::memory_order_relaxed);
+    if (ovr >= 0) return ovr != 0;
+    const char* s = hf::env::get("NEFON_TEKKEN_PARALLEL_ENCODE");
+    if (!s || s[0] == '\0') return false;
+    return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y';
+}
+
+std::shared_ptr<const TekkenTokenizer::ParallelIndex> TekkenTokenizer::ensure_parallel_index() const {
+    std::lock_guard<std::mutex> lk(parallel_mu_);
+    if (!parallel_index_) {
+        auto idx = std::make_shared<ParallelIndex>();
+        idx->table.build_from_encoder_map(encoder_);
+        parallel_index_ = std::move(idx);
+    }
+    return parallel_index_;
+}
+
 TekkenTokenizer::~TekkenTokenizer() {
     if (regex_) {
         pcre2_code_free(regex_);
@@ -113,6 +137,11 @@ void TekkenTokenizer::reset() {
         regex_ = nullptr;
     }
     regex_jit_ = false;
+    regex_pattern_verified_ = false;
+    {
+        std::lock_guard<std::mutex> lk(parallel_mu_);
+        parallel_index_.reset();
+    }
     cache_.clear(); // the tokens belong to the old vocabulary
     decoder_.clear();
     is_special_.clear();
@@ -162,6 +191,7 @@ void TekkenTokenizer::compile_regex(const std::string& pattern) {
             ": " + reinterpret_cast<const char*>(errbuf));
     }
     regex_jit_ = (pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE) == 0);
+    regex_pattern_verified_ = tekken_parallel::is_verified_tekken_pattern(pat);
 }
 
 void TekkenTokenizer::rebuild_special_index() {
@@ -461,6 +491,22 @@ void TekkenTokenizer::encode_ordinary(std::string_view text, std::vector<int64_t
     if (text.empty()) return;
     if (!regex_) {
         throw std::runtime_error("TekkenTokenizer: encode_ordinary called before load()");
+    }
+    if (parallel_encode_enabled() &&
+        text.size() >= tekken_parallel::kDefaultMinParallelBytes) {
+        auto pidx = ensure_parallel_index();
+        if (pidx && !pidx->table.empty()) {
+            tekken_parallel::encode_ordinary_parallel(
+                pidx->table,
+                regex_,
+                regex_jit_,
+                regex_pattern_verified_,
+                text,
+                out,
+                parallel_max_threads_.load(std::memory_order_relaxed),
+                tekken_parallel::kDefaultMinParallelBytes);
+            return;
+        }
     }
     out.reserve(out.size() + text.size() / 3 + 16);
     pcre2_match_data* md = pcre2_match_data_create_from_pattern(regex_, nullptr);

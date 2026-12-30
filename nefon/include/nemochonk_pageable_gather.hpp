@@ -60,6 +60,11 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+#include <fstream>
+#include <string>
+#include <string_view>
+#endif
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -102,6 +107,195 @@ inline constexpr int compute_bounce_half_rows(
 // Platform Prefetch, Pause & Fixed-Width Row Copy Helpers
 // ============================================================================
 
+namespace topology {
+
+struct CpuTopologyEntry {
+    int cpu_id = 0;
+    int package_id = 0;
+    int core_id = 0;
+    int ccd_id = 0;
+};
+
+inline int parse_cpu_list_first(const std::string& s) noexcept {
+    int val = 0;
+    bool any = false;
+    for (char c : s) {
+        if (c >= '0' && c <= '9') {
+            val = val * 10 + (c - '0');
+            any = true;
+        } else if (any) {
+            break;
+        }
+    }
+    return any ? val : -1;
+}
+
+inline std::vector<int> zen4_32t_fallback_order() {
+    // Dual-CCD Zen4 32T (CCD0: 0..7,16..23; CCD1: 8..15,24..31).
+    // Reserves CPU 0 for HTTP/HIP submission; first 14 entries cover exactly
+    // {1,2,3,4,5,6, 8,9,10,11,12,13,14,15} interleaved across CCD0 and CCD1
+    // (zero SMT sibling collisions for any worker count <= 15).
+    return {1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 13, 14, 15, 7};
+}
+
+inline std::vector<int> build_physical_dual_ccd_order(
+    const std::vector<CpuTopologyEntry>& entries,
+    bool reserve_cpu0 = true)
+{
+    if (entries.empty()) return {};
+    std::vector<CpuTopologyEntry> sorted = entries;
+    std::sort(sorted.begin(), sorted.end(), [](const CpuTopologyEntry& a, const CpuTopologyEntry& b) {
+        if (a.package_id != b.package_id) return a.package_id < b.package_id;
+        if (a.core_id != b.core_id) return a.core_id < b.core_id;
+        return a.cpu_id < b.cpu_id;
+    });
+
+    // Deduplicate SMT siblings: pick lowest logical CPU ID per (package_id, core_id).
+    std::vector<CpuTopologyEntry> phys;
+    phys.reserve(sorted.size());
+    for (const auto& e : sorted) {
+        if (phys.empty() ||
+            phys.back().package_id != e.package_id ||
+            phys.back().core_id != e.core_id) {
+            phys.push_back(e);
+        }
+    }
+
+    // Group physical cores by (package_id, ccd_id).
+    struct CcdBucket {
+        int pkg = 0;
+        int ccd = 0;
+        std::vector<int> cpus;
+    };
+    std::vector<CcdBucket> buckets;
+    const bool drop_cpu0 = reserve_cpu0 && phys.size() > 1u;
+    for (const auto& e : phys) {
+        if (drop_cpu0 && e.cpu_id == 0) continue;
+        auto it = std::find_if(buckets.begin(), buckets.end(), [&](const CcdBucket& b) {
+            return b.pkg == e.package_id && b.ccd == e.ccd_id;
+        });
+        if (it == buckets.end()) {
+            buckets.push_back(CcdBucket{e.package_id, e.ccd_id, {e.cpu_id}});
+        } else {
+            it->cpus.push_back(e.cpu_id);
+        }
+    }
+    std::sort(buckets.begin(), buckets.end(), [](const CcdBucket& a, const CcdBucket& b) {
+        if (a.pkg != b.pkg) return a.pkg < b.pkg;
+        return a.ccd < b.ccd;
+    });
+    for (auto& b : buckets) {
+        std::sort(b.cpus.begin(), b.cpus.end());
+    }
+
+    // Match the Zen4 14-core dual-CCD layout {1..6, 8..15} first, keeping core 7
+    // at index 14 (reserving CPU 0 for HIP/HTTP and CPU 7 for OS housekeeping at 14 workers).
+    int deferred_cpu7 = -1;
+    if (phys.size() == 16u && buckets.size() == 2u &&
+        buckets[0].cpus.size() == 7u && buckets[1].cpus.size() == 8u &&
+        buckets[0].cpus.back() == 7 && buckets[1].cpus.front() == 8) {
+        deferred_cpu7 = buckets[0].cpus.back();
+        buckets[0].cpus.pop_back();
+    }
+
+    std::vector<int> out;
+    out.reserve(phys.size());
+    size_t max_len = 0u;
+    for (const auto& b : buckets) {
+        if (b.cpus.size() > max_len) max_len = b.cpus.size();
+    }
+    for (size_t i = 0u; i < max_len; ++i) {
+        for (const auto& b : buckets) {
+            if (i < b.cpus.size()) {
+                out.push_back(b.cpus[i]);
+            }
+        }
+    }
+    if (deferred_cpu7 >= 0) {
+        out.push_back(deferred_cpu7);
+    }
+    return out;
+}
+
+#if defined(__linux__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+inline int read_sysfs_int_default(const std::string& path, int def_val) noexcept {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return def_val;
+    int v = def_val;
+    ifs >> v;
+    return ifs.fail() ? def_val : v;
+}
+
+inline std::vector<int> detect_physical_dual_ccd_order(unsigned hw_hint = 0u) {
+    const unsigned hw = (hw_hint > 0u) ? hw_hint : std::thread::hardware_concurrency();
+    const unsigned scan_n = (hw > 0u && hw <= 1024u) ? hw : 64u;
+    std::vector<CpuTopologyEntry> entries;
+    entries.reserve(scan_n);
+    for (unsigned cpu = 0u; cpu < scan_n; ++cpu) {
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        const int core_id = read_sysfs_int_default(base + "/topology/core_id", -1);
+        if (core_id < 0) continue;
+        const int pkg_id = read_sysfs_int_default(base + "/topology/physical_package_id", 0);
+        int ccd_id = read_sysfs_int_default(base + "/topology/cluster_id", -1);
+        if (ccd_id < 0 || ccd_id >= 65535) {
+            std::ifstream l3f(base + "/cache/index3/shared_cpu_list");
+            std::string l3_str;
+            if (l3f.is_open() && std::getline(l3f, l3_str)) {
+                const int first_l3 = parse_cpu_list_first(l3_str);
+                ccd_id = (first_l3 >= 0) ? first_l3 : 0;
+            } else {
+                ccd_id = 0;
+            }
+        }
+        entries.push_back(CpuTopologyEntry{static_cast<int>(cpu), pkg_id, core_id, ccd_id});
+    }
+    std::vector<int> order = build_physical_dual_ccd_order(entries, /*reserve_cpu0=*/true);
+    if (order.empty() && hw >= 32u) {
+        return zen4_32t_fallback_order();
+    }
+    return order;
+}
+#else
+inline std::vector<int> detect_physical_dual_ccd_order(unsigned hw_hint = 0u) {
+    const unsigned hw = (hw_hint > 0u) ? hw_hint : std::thread::hardware_concurrency();
+    if (hw >= 32u) return zen4_32t_fallback_order();
+    return {};
+}
+#endif
+
+inline int resolve_gather_target_cpu(
+    std::size_t tid,
+    std::size_t num_threads,
+    bool spread_ccds,
+    bool physical_cores_mode,
+    const std::vector<int>& phys_order,
+    unsigned hw) noexcept
+{
+    if (hw == 0u) return -1;
+    if (physical_cores_mode) {
+        const std::size_t idx = (tid > 0u) ? (tid - 1u) : 0u;
+        if (!phys_order.empty()) {
+            return phys_order[idx % phys_order.size()];
+        }
+        if (hw >= 32u) {
+            constexpr int kFallback[15] = {1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 13, 14, 15, 7};
+            return kFallback[idx % 15u];
+        }
+    }
+    int target_cpu = static_cast<int>(tid % hw);
+    if (hw >= 32u && tid < 16u) {
+        // Legacy WSL2 Hyper-V numbering (retained verbatim when NEFON_CPU_GATHER_PHYSICAL_CORES=0).
+        if (spread_ccds && num_threads > 1u && num_threads <= 8u) {
+            target_cpu = static_cast<int>((tid * 4u) % 32u);
+        } else {
+            target_cpu = static_cast<int>(tid * 2u);
+        }
+    }
+    return target_cpu;
+}
+
+} // namespace topology
+
 namespace detail {
 
 inline void cpu_pause() noexcept {
@@ -142,22 +336,24 @@ inline void copy_row_240(uint8_t* dst, const uint8_t* src) noexcept {
     std::memcpy(dst, src, kDefaultK4V2RowBytes);
 }
 
-inline void pin_thread_to_core(std::size_t tid, std::size_t num_threads, bool spread_ccds) noexcept {
+inline void pin_thread_to_core(
+    std::size_t tid,
+    std::size_t num_threads,
+    bool spread_ccds,
+    bool physical_cores_mode = false,
+    const std::vector<int>* cached_phys_order = nullptr) noexcept
+{
 #if defined(__linux__)
     const unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0u) return;
-    int target_cpu = static_cast<int>(tid % hw);
-    if (hw >= 32u && tid < 16u) {
-        // On dual-CCD Ryzen 9 7950X3D in WSL2, even logical CPUs 0,2,...,30
-        // map to distinct physical cores 0..15.
-        if (spread_ccds && num_threads > 1u && num_threads <= 8u) {
-            // Spread workers across both CCDs (e.g. 8 threads -> 0,4,8,12,16,20,24,28)
-            // so both Infinity Fabric read links participate in DDR5 streaming.
-            target_cpu = static_cast<int>((tid * 4u) % 32u);
-        } else {
-            target_cpu = static_cast<int>(tid * 2u);
-        }
-    }
+    std::vector<int> local_order;
+    const std::vector<int>& order =
+        (cached_phys_order != nullptr) ? *cached_phys_order
+        : (physical_cores_mode ? (local_order = topology::detect_physical_dual_ccd_order(hw))
+                               : local_order);
+    const int target_cpu = topology::resolve_gather_target_cpu(
+        tid, num_threads, spread_ccds, physical_cores_mode, order, hw);
+    if (target_cpu < 0) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(target_cpu, &set);
@@ -166,6 +362,8 @@ inline void pin_thread_to_core(std::size_t tid, std::size_t num_threads, bool sp
     (void)tid;
     (void)num_threads;
     (void)spread_ccds;
+    (void)physical_cores_mode;
+    (void)cached_phys_order;
 #endif
 }
 
@@ -201,12 +399,17 @@ public:
         std::size_t num_threads = kDefaultGatherThreads,
         bool pin_physical_cores = true,
         bool spread_ccds = false,
-        std::size_t spin_iters = kDefaultSpinIters)
+        std::size_t spin_iters = kDefaultSpinIters,
+        bool use_physical_dual_ccd = false)
         : num_threads_(std::clamp<std::size_t>(num_threads, 1u, 65535u)),
           pin_physical_cores_(pin_physical_cores),
           spread_ccds_(spread_ccds),
+          use_physical_dual_ccd_(use_physical_dual_ccd),
           spin_iters_(spin_iters)
     {
+        if (pin_physical_cores_ && use_physical_dual_ccd_) {
+            phys_dual_ccd_order_ = topology::detect_physical_dual_ccd_order();
+        }
         if (num_threads_ > 1u) {
             workers_.reserve(num_threads_ - 1u);
             for (std::size_t tid = 1u; tid < num_threads_; ++tid) {
@@ -348,7 +551,9 @@ private:
 
     void worker_loop(std::size_t tid) noexcept {
         if (pin_physical_cores_) {
-            detail::pin_thread_to_core(tid, num_threads_, spread_ccds_);
+            detail::pin_thread_to_core(
+                tid, num_threads_, spread_ccds_, use_physical_dual_ccd_,
+                use_physical_dual_ccd_ ? &phys_dual_ccd_order_ : nullptr);
         }
         uint64_t seen_gen = 0u;
         for (;;) {
@@ -418,6 +623,8 @@ private:
     std::size_t num_threads_ = 1u;
     bool pin_physical_cores_ = true;
     bool spread_ccds_ = true;
+    bool use_physical_dual_ccd_ = false;
+    std::vector<int> phys_dual_ccd_order_;
     std::size_t spin_iters_ = kDefaultSpinIters;
 
     std::mutex dispatch_mtx_;

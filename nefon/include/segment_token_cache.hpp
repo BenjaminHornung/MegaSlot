@@ -31,6 +31,14 @@ public:
         max_ = max_bytes;
         trim();
     }
+    void set_max_msg_bytes(size_t max_msg_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_msg_bytes_ = max_msg_bytes;
+    }
+    size_t max_msg_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return max_msg_bytes_;
+    }
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         index_.clear();
@@ -55,7 +63,8 @@ public:
         if (text.size() < kMinText) return;
         const size_t cost = text.size() + n * sizeof(int32_t) + kOverhead;
         std::lock_guard<std::mutex> lk(mu_);
-        if (cost > max_ || index_.count(Key{text, special}) != 0) return;
+        if (max_ == 0 || cost > max_ || (max_msg_bytes_ > 0 && cost > max_msg_bytes_) ||
+            index_.count(Key{text, special}) != 0) return;
         lru_.emplace_front();
         Entry& e = lru_.front();
         e.text.assign(text);
@@ -101,7 +110,7 @@ private:
     mutable std::mutex mu_;
     std::list<Entry> lru_;
     std::unordered_map<Key, std::list<Entry>::iterator, Hash> index_;
-    size_t max_ = 0, bytes_ = 0;
+    size_t max_ = 0, max_msg_bytes_ = 0, bytes_ = 0;
     Stats stats_;
 };
 

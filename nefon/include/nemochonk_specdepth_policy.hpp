@@ -195,6 +195,82 @@ inline float h_min_from_p1(float p1) noexcept {
     return static_cast<float>(std::min(h, 12.0));
 }
 
+// Wave-96: Exact single-pass online Shannon entropy accumulator (0 B extra permanent VRAM):
+//   H = ln(Z) - (1 / Z) * sum_i exp(z_i - m) * (z_i - m)
+// Matches the exact GPU reduction inside draft_head_16k/20k (NEFON_SPECDEPTH_EXACT_ENTROPY=1).
+struct OnlineSoftmaxEntropyState {
+    float m_run = -INFINITY;
+    float s_run = 0.0f;
+    float sz_run = 0.0f;
+
+    void update(float val) noexcept {
+        if (std::isfinite(val)) {
+            if (val > m_run) {
+                if (m_run > -INFINITY && s_run > 0.0f) {
+                    const float delta = m_run - val;
+                    const float alpha = std::exp(delta);
+                    sz_run = (alpha > 0.0f) ? (alpha * (sz_run + delta * s_run)) : 0.0f;
+                    s_run = s_run * alpha + 1.0f;
+                } else {
+                    s_run = 1.0f;
+                    sz_run = 0.0f;
+                }
+                m_run = val;
+            } else if (std::isfinite(m_run)) {
+                const float d = val - m_run;
+                const float e = std::exp(d);
+                s_run += e;
+                if (e > 0.0f) sz_run += d * e;
+            }
+        } else if (val == INFINITY) {
+            m_run = INFINITY;
+            s_run = INFINITY;
+            sz_run = 0.0f;
+        }
+    }
+
+    void merge(float om, float os, float osz) noexcept {
+        const float nm = std::fmax(m_run, om);
+        if (nm > -INFINITY) {
+            if (std::isfinite(nm)) {
+                float ns = 0.0f;
+                float nsz = 0.0f;
+                if (m_run > -INFINITY && s_run > 0.0f) {
+                    const float da = m_run - nm;
+                    const float a = std::exp(da);
+                    if (a > 0.0f) {
+                        ns += s_run * a;
+                        nsz += a * (sz_run + da * s_run);
+                    }
+                }
+                if (om > -INFINITY && os > 0.0f) {
+                    const float db = om - nm;
+                    const float b = std::exp(db);
+                    if (b > 0.0f) {
+                        ns += os * b;
+                        nsz += b * (osz + db * os);
+                    }
+                }
+                s_run = ns;
+                sz_run = nsz;
+            } else {
+                s_run = ((m_run == nm) ? s_run : 0.0f) + ((om == nm) ? os : 0.0f);
+                sz_run = 0.0f;
+            }
+            m_run = nm;
+        }
+    }
+
+    float finalize_entropy_nats() const noexcept {
+        if (!(std::isfinite(m_run) && std::isfinite(s_run) && s_run > 0.0f && std::isfinite(sz_run))) {
+            return 0.0f;
+        }
+        const float h = std::log(s_run) - (sz_run / s_run);
+        if (!std::isfinite(h) || h < 0.0f) return 0.0f;
+        return std::min(h, 12.0f);
+    }
+};
+
 // Helper retaining validated Lagrangian shadow thresholds (tau_m1, tau_multi)
 // for future specdepth_policy_v2.json Lagrangian feature exports.
 inline float lagrangian_route_score(const SpecDepthPolicy& p, float p_hard, bool isolate_m1) noexcept {

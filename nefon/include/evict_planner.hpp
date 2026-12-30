@@ -1439,6 +1439,89 @@ struct CostBasedDraftPlanner {
             if (extra > 0.0f) probe_spent_ms += extra;
         }
     }
+
+    // Wave-96: Cost-coupled Bellman break-even survival gate for MTP spec_chain1 / spec_chain2.
+    //   S_k* = clamp((C_verify[k+1] - C_verify[k]) / (C_verify[k] + T_draft), 0.015, 0.45)
+    // Falls back fail-closed to legacy (spec_chain1, spec_chain2) when disabled or when the
+    // active regime lacks sufficient observations.
+    struct BellmanSpecChainThresholds {
+        bool  active  = false;
+        float chain1  = 0.35f;
+        float chain2  = 0.45f;
+        float s1_star = 0.35f;
+        float s2_star = 0.45f;
+    };
+
+    static constexpr float kBellmanChainMin = 0.015f;
+    static constexpr float kBellmanChainMax = 0.45f;
+
+    static float quantize_bellman_threshold(float v, float step = 0.01f) noexcept {
+        if (!std::isfinite(v)) return kBellmanChainMax;
+        if (v <= kBellmanChainMin) return kBellmanChainMin;
+        if (v >= kBellmanChainMax) return kBellmanChainMax;
+        if (!(step > 0.0f)) return v;
+        const float q = std::round(v / step) * step;
+        return std::clamp(q, kBellmanChainMin, kBellmanChainMax);
+    }
+
+    BellmanSpecChainThresholds compute_bellman_spec_chain(
+        bool enabled,
+        float legacy_chain1,
+        float legacy_chain2,
+        uint32_t min_obs = 4u,
+        float draft_ms_override = -1.0f) const noexcept
+    {
+        BellmanSpecChainThresholds out{};
+        out.active = false;
+        out.chain1 = legacy_chain1;
+        out.chain2 = legacy_chain2;
+        out.s1_star = legacy_chain1;
+        out.s2_star = legacy_chain2;
+        if (!enabled) return out;
+
+        const bool have_m2 = (verify_obs[1] >= min_obs) && std::isfinite(verify_cost_ms[1]) && (verify_cost_ms[1] > 0.05f);
+        const bool have_m3 = (verify_obs[2] >= min_obs) && std::isfinite(verify_cost_ms[2]) && (verify_cost_ms[2] > 0.05f);
+        const bool have_m4 = (verify_obs[3] >= min_obs) && std::isfinite(verify_cost_ms[3]) && (verify_cost_ms[3] > 0.05f);
+        if (!have_m2 || (!have_m3 && !have_m4)) {
+            return out; // fail-closed: insufficient observations in active regime
+        }
+
+        const float c1 = verify_cost_ms[1];
+        const float c2 = have_m3 ? verify_cost_ms[2] : (0.5f * (verify_cost_ms[1] + verify_cost_ms[3]));
+        const float c3 = have_m4 ? verify_cost_ms[3] : (c2 + std::max(0.0f, c2 - c1));
+
+        const auto& mtp_st = sources[static_cast<int>(DraftSource::Mtp)];
+        auto resolve_t_draft = [&](int k) noexcept -> float {
+            if (draft_ms_override >= 0.0f && std::isfinite(draft_ms_override)) {
+                return draft_ms_override;
+            }
+            if (k >= 1 && k <= MAX_K && mtp_st.draft_obs[k] > 0u &&
+                std::isfinite(mtp_st.draft_ms[k]) && mtp_st.draft_ms[k] >= 0.0f) {
+                return mtp_st.draft_ms[k];
+            }
+            if (mtp_st.draft_obs[1] > 0u &&
+                std::isfinite(mtp_st.draft_ms[1]) && mtp_st.draft_ms[1] >= 0.0f) {
+                return mtp_st.draft_ms[1];
+            }
+            return default_mtp_draft_cost(std::clamp(k, 1, MAX_K));
+        };
+
+        const float td1 = resolve_t_draft(1);
+        const float td2 = resolve_t_draft(2);
+        const float den1 = c1 + td1;
+        const float den2 = c2 + td2;
+        if (!(std::isfinite(den1) && den1 > 1e-3f && std::isfinite(den2) && den2 > 1e-3f)) {
+            return out;
+        }
+        const float s1 = std::clamp((c2 - c1) / den1, kBellmanChainMin, kBellmanChainMax);
+        const float s2 = std::clamp((c3 - c2) / den2, kBellmanChainMin, kBellmanChainMax);
+        out.active = true;
+        out.s1_star = s1;
+        out.s2_star = s2;
+        out.chain1 = s1;
+        out.chain2 = s2;
+        return out;
+    }
 };
 
 } // namespace hf

@@ -5479,6 +5479,25 @@ inline bool resolve_content_loop_guard_from_env() noexcept
     return !(equals("0") || equals("off") || equals("false"));
 }
 
+// Wave-96 T3: opt-in SA-HCB 3-layer 0.00 ms anti-loop + NoPE-DSA duplicate-cycle span mask (default 0).
+inline bool resolve_sa_hcb_antiloop_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_SA_HCB_ANTILOOP");
+    if (!s || !s[0]) return false;
+    char buf[8];
+    int n = 0;
+    for (const char* p = s; *p != '\0' && n < 7; ++p) {
+        buf[n++] = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    }
+    buf[n] = '\0';
+    const auto equals = [&](const char* lit) noexcept -> bool {
+        int i = 0;
+        while (i < n && lit[i] != '\0' && buf[i] == lit[i]) ++i;
+        return i == n && lit[i] == '\0';
+    };
+    return equals("1") || equals("on") || equals("true") || equals("yes");
+}
+
 inline bool parse_persistent_tool_nudges_from_json(
     const nlohmann::json& body,
     int& out_val,
@@ -10942,6 +10961,10 @@ private:
     std::atomic<uint64_t> total_spec_accepted_{0};
     std::atomic<uint64_t> total_m1_steps_{0};
     std::atomic<uint64_t> total_think_forced_{0};
+    std::atomic<uint64_t> sa_hcb_triggers_{0};
+    std::atomic<uint64_t> sa_hcb_sam_triggers_{0};
+    std::atomic<uint64_t> sa_hcb_simhash_triggers_{0};
+    std::atomic<uint64_t> sa_hcb_jl_triggers_{0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<size_t> cached_vram_free_bytes_{0};

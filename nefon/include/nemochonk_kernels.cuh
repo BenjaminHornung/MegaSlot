@@ -1624,6 +1624,56 @@ void launch_dsa_logm_canon_dedup_topk(
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr);
 
+// Wave-96 T3: SA-HCB 0 B-VRAM NoPE-DSA Duplicate-Cycle Span Mask.
+// Masks out positions in [mask_lo, mask_hi) by writing -1 into d_topk_idx (already skipped by all MQA kernels).
+// Zero launches when mask_lo < 0 || mask_hi <= mask_lo.
+void launch_dsa_apply_cycle_span_mask(
+    int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int past_len,
+    int M,
+    int topk_cap,
+    int32_t mask_lo,
+    int32_t mask_hi,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+// Wave-96 T3: TKM-MTP GPU mirror index builder, 16-B coalesced PCIe gather, and draft step cursor.
+void launch_tkm_mtp_build_mirror_pos(
+    const int32_t* d_trunk_topk,
+    const int32_t* d_trunk_count,
+    const int32_t* d_past_len,
+    int host_past_len,
+    int trunk_topk_cap,
+    int max_total_rows,
+    int sink_rows,
+    int local_rows,
+    int long_range_budget,
+    int32_t* d_mirror_pos,
+    int32_t* d_mirror_count,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+void launch_tkm_mtp_gather_mirror_kv(
+    const uint8_t* d_host_mtp_kv_linear,
+    const int32_t* d_mirror_pos,
+    const int32_t* d_mirror_count,
+    uint8_t* d_mirror_kv,
+    int max_mirror_rows,
+    int max_seq_len,
+    int row_bytes,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+void launch_tkm_mtp_set_step_pos(
+    const int32_t* d_mirror_count,
+    int step_d,
+    int max_mirror_rows,
+    int32_t* d_step_pos_out,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
     const uint8_t* kv_cache_bytes,

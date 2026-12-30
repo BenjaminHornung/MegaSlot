@@ -101,6 +101,8 @@ struct V4PairMallNtPolicy {
 //   0: Legacy (-1 everywhere; 100% bit-identical to 47b90ed).
 //   1: Temporal MALL-cached (nt_override = 0) across all micro-passes m=1..k_micro (0/0/0 for 3x1, 0/0 for 2x1).
 //   2: Same as 1 for m < k_micro, plus nt_override = 1 (slc=1 dlc=1) on final pass m == k_micro (0/0/1 for 3x1, 0/1 for 2x1).
+//      When w96_mall_color_opt=true (NEFON_W96_MALL_COLOR_OPT=1), mode 2 also forces b1_shexp (15.03 MiB) to
+//      nt_override = 1 (slc dlc) across all micro-passes so cached pair weights + MTP/DH20K stay <= 96 MiB MALL.
 // Only activates when eff_k_micro >= 2 and 1 <= M <= 17 (nefon_nontemporal_weight_loads range).
 // Non-reused projections (indexer under reuse_m1_topk, shexp under Skip, routed_bridge/gate when skipped in m>=2,
 // unfused dsa_kv under ro_skip_kv) stay -1 so they never pollute the 96 MiB MALL.
@@ -113,7 +115,8 @@ constexpr V4PairMallNtPolicy resolve_v4_pair_mall_policy(
     V4PairFfnMode ffn_mode,
     bool v4_speed_lc_active,
     bool reuse_m1_topk_active,
-    bool dsa_ro_skip_kv_active) noexcept
+    bool dsa_ro_skip_kv_active,
+    bool w96_mall_color_opt = false) noexcept
 {
     if (mode <= 0 || mode > 2 || eff_k_micro < 2 || M < 1 || M > 17 ||
         micro_pass < 1 || micro_pass > eff_k_micro) {
@@ -133,7 +136,7 @@ constexpr V4PairMallNtPolicy resolve_v4_pair_mall_policy(
     p.dense = target_nt;
     p.dsa_kv = dsa_ro_skip_kv_active ? -1 : target_nt;
     p.indexer = reuse_m1_topk_active ? -1 : target_nt;
-    p.shexp = reuse_shexp ? target_nt : -1;
+    p.shexp = reuse_shexp ? ((mode == 2 && w96_mall_color_opt) ? 1 : target_nt) : -1;
     p.routed_bridge = reuse_routed_bridge ? target_nt : -1;
     p.gate = reuse_gate ? target_nt : -1;
     p.routed_moe_experts = -1;  // Strictly invariant: never cache 512E routed MoE in MALL.
@@ -154,9 +157,10 @@ constexpr V4PairMallFootprint compute_v4_pair_mall_footprint(
     bool v4_speed_lc_active,
     bool reuse_m1_topk_active,
     bool dsa_ro_skip_kv_active,
-    const V4PairWeightBytes& w = kCoreV7PairWeights) noexcept
+    const V4PairWeightBytes& w = kCoreV7PairWeights,
+    bool w96_mall_color_opt = false) noexcept
 {
-    const bool reuse_shexp = (ffn_mode != V4PairFfnMode::Skip);
+    const bool reuse_shexp = (ffn_mode != V4PairFfnMode::Skip) && !w96_mall_color_opt;
     const bool reuse_routed_bridge =
         (ffn_mode == V4PairFfnMode::Full) ||
         (ffn_mode == V4PairFfnMode::ReuseRoutes) ||

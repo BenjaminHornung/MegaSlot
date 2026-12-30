@@ -745,7 +745,8 @@ int launch_draft_head_16k_argmax_prob_fused_m1(
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
     const float* d_nowait_strength = nullptr,
-    uint32_t logit_delta_cols = 0u);
+    uint32_t logit_delta_cols = 0u,
+    float* d_entropy_out = nullptr);
 
 int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     const void* d_weights,
@@ -786,7 +787,8 @@ int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
     const float* d_nowait_strength = nullptr,
-    uint32_t logit_delta_cols = 0u);
+    uint32_t logit_delta_cols = 0u,
+    float* d_entropy_out = nullptr);
 
 // Wave-84 Track D: Single-row DH16 greedy argmax + exact top-2 extraction in the SAME
 // 2-stage launch (0 extra kernel launches; 3 KiB static BSS partial buffer, graph-safe).
@@ -895,7 +897,8 @@ int launch_draft_head_16k_argmax_prob_fused_m1(
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
     const float* d_nowait_strength = nullptr,
-    uint32_t logit_delta_cols = 0u);
+    uint32_t logit_delta_cols = 0u,
+    float* d_entropy_out = nullptr);
 
 int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     const void* d_weights,
@@ -935,7 +938,9 @@ int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     bool spec_always_d0 = false,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u,
+    float* d_entropy_out = nullptr);
 
 int launch_draft_head_16k_argmax_top2_prob(
     const void* d_weights,

@@ -37,6 +37,153 @@ namespace nemochonk {
 
 namespace {
 
+// Wave-96: Opt-in RDNA3 gfx1100 slc+dlc (aux=6) MALL bypass helpers & gate.
+// Strictly default OFF (NEFON_W96_MALL_COLOR_OPT=0) so existing kernels are bit-identical.
+inline bool w96_mall_color_opt_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* s = hf::env::get("NEFON_W96_MALL_COLOR_OPT");
+        return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    return enabled;
+}
+
+__device__ __forceinline__ uint4 w96_ld_u4_slc_dlc_byteoff(const void* uniform_base, int32_t byte_off) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b128) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_t v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, byte_off, 0, 6);
+    return make_uint4(v.x, v.y, v.z, v.w);
+#else
+    return *reinterpret_cast<const uint4*>(
+        reinterpret_cast<const uint8_t*>(uniform_base) + byte_off);
+#endif
+}
+
+__device__ __forceinline__ uint2 w96_ld_u2_slc_dlc_byteoff(const void* uniform_base, int32_t byte_off) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b64) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+    const u32x2_t v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, byte_off, 0, 6);
+    return make_uint2(v.x, v.y);
+#else
+    return *reinterpret_cast<const uint2*>(
+        reinterpret_cast<const uint8_t*>(uniform_base) + byte_off);
+#endif
+}
+
+__device__ __forceinline__ uint4 w96_ld_u4_slc_dlc_off(const uint4* base, int elem_off) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b128) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_t v = __builtin_amdgcn_raw_buffer_load_b128(
+        rsrc, static_cast<int32_t>(elem_off) * 16, 0, 6);
+    return make_uint4(v.x, v.y, v.z, v.w);
+#else
+    return *(base + elem_off);
+#endif
+}
+
+__device__ __forceinline__ uint2 w96_ld_u2_slc_dlc_off(const uint2* base, int elem_off) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b64) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+    const u32x2_t v = __builtin_amdgcn_raw_buffer_load_b64(
+        rsrc, static_cast<int32_t>(elem_off) * 8, 0, 6);
+    return make_uint2(v.x, v.y);
+#else
+    return *(base + elem_off);
+#endif
+}
+
+__device__ __forceinline__ float4 w96_ld_f4_slc_dlc_off(const float* base, size_t elem_off_f32) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b128) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_t v = __builtin_amdgcn_raw_buffer_load_b128(
+        rsrc, static_cast<int32_t>(elem_off_f32 * sizeof(float)), 0, 6);
+    return make_float4(
+        __uint_as_float(v.x), __uint_as_float(v.y),
+        __uint_as_float(v.z), __uint_as_float(v.w));
+#else
+    return *reinterpret_cast<const float4*>(base + elem_off_f32);
+#endif
+}
+
+__device__ __forceinline__ void w96_st_f4_slc_dlc_off(float* base, size_t elem_off_f32, float4 val) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_store_b128) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_t v = {
+        __float_as_uint(val.x), __float_as_uint(val.y),
+        __float_as_uint(val.z), __float_as_uint(val.w)
+    };
+    __builtin_amdgcn_raw_buffer_store_b128(
+        v, rsrc, static_cast<int32_t>(elem_off_f32 * sizeof(float)), 0, 6);
+#else
+    *reinterpret_cast<float4*>(base + elem_off_f32) = val;
+#endif
+}
+
 // ============================================================================
 // Portable Host/Device Math & Warp Reduction Helpers
 // ============================================================================
@@ -5463,7 +5610,7 @@ void gdp_wy_stage3_kernel(
 // Without writable QKV scratch keep the original single-CTA path.
 enum class H3Stage { Full, PrepareQK, HalfDV };
 
-template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage, bool READ_ONLY_GHOST = false, bool TREE_MODE = false>
+template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage, bool READ_ONLY_GHOST = false, bool TREE_MODE = false, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(512)
 void gdp_decode_fused_h3_dk128_dv64_kernel(
     const float* qkv_raw, float* qk_tmp, // scratch may alias raw QKV
@@ -5558,10 +5705,17 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
     float4 s1a = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 s1b = make_float4(0.f, 0.f, 0.f, 0.f);
     if constexpr (!MULTI_SLOT && !prep) {
-        s0a = *reinterpret_cast<const float4*>(init_ssm + ssm_off0);
-        s0b = *reinterpret_cast<const float4*>(init_ssm + ssm_off0 + 4);
-        s1a = *reinterpret_cast<const float4*>(init_ssm + ssm_off1);
-        s1b = *reinterpret_cast<const float4*>(init_ssm + ssm_off1 + 4);
+        if constexpr (W96_MALL_COLOR_OPT) {
+            s0a = w96_ld_f4_slc_dlc_off(init_ssm, ssm_off0);
+            s0b = w96_ld_f4_slc_dlc_off(init_ssm, ssm_off0 + 4);
+            s1a = w96_ld_f4_slc_dlc_off(init_ssm, ssm_off1);
+            s1b = w96_ld_f4_slc_dlc_off(init_ssm, ssm_off1 + 4);
+        } else {
+            s0a = *reinterpret_cast<const float4*>(init_ssm + ssm_off0);
+            s0b = *reinterpret_cast<const float4*>(init_ssm + ssm_off0 + 4);
+            s1a = *reinterpret_cast<const float4*>(init_ssm + ssm_off1);
+            s1b = *reinterpret_cast<const float4*>(init_ssm + ssm_off1 + 4);
+        }
     }
 
     // 2. Load Q/K conv weights & state into warps 0..R registers (100% resident across all M steps!)
@@ -5623,18 +5777,39 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             vs[0] = vh0; vs[1] = vh1; vs[2] = vh2;
         }
         if constexpr (prep) return;
-        *reinterpret_cast<float4*>(s_dst + ssm_off0)     = s0a;
-        *reinterpret_cast<float4*>(s_dst + ssm_off0 + 4) = s0b;
-        *reinterpret_cast<float4*>(s_dst + ssm_off1)     = s1a;
-        *reinterpret_cast<float4*>(s_dst + ssm_off1 + 4) = s1b;
+        if constexpr (W96_MALL_COLOR_OPT) {
+            if (s_dst != d_pre_ssm) {
+                w96_st_f4_slc_dlc_off(s_dst, ssm_off0,     s0a);
+                w96_st_f4_slc_dlc_off(s_dst, ssm_off0 + 4, s0b);
+                w96_st_f4_slc_dlc_off(s_dst, ssm_off1,     s1a);
+                w96_st_f4_slc_dlc_off(s_dst, ssm_off1 + 4, s1b);
+            } else {
+                *reinterpret_cast<float4*>(s_dst + ssm_off0)     = s0a;
+                *reinterpret_cast<float4*>(s_dst + ssm_off0 + 4) = s0b;
+                *reinterpret_cast<float4*>(s_dst + ssm_off1)     = s1a;
+                *reinterpret_cast<float4*>(s_dst + ssm_off1 + 4) = s1b;
+            }
+        } else {
+            *reinterpret_cast<float4*>(s_dst + ssm_off0)     = s0a;
+            *reinterpret_cast<float4*>(s_dst + ssm_off0 + 4) = s0b;
+            *reinterpret_cast<float4*>(s_dst + ssm_off1)     = s1a;
+            *reinterpret_cast<float4*>(s_dst + ssm_off1 + 4) = s1b;
+        }
     };
 
     auto load_state_from = [&](const float* c_src, const float* s_src) {
         if constexpr (!prep) {
-            s0a = *reinterpret_cast<const float4*>(s_src + ssm_off0);
-            s0b = *reinterpret_cast<const float4*>(s_src + ssm_off0 + 4);
-            s1a = *reinterpret_cast<const float4*>(s_src + ssm_off1);
-            s1b = *reinterpret_cast<const float4*>(s_src + ssm_off1 + 4);
+            if constexpr (W96_MALL_COLOR_OPT) {
+                s0a = w96_ld_f4_slc_dlc_off(s_src, ssm_off0);
+                s0b = w96_ld_f4_slc_dlc_off(s_src, ssm_off0 + 4);
+                s1a = w96_ld_f4_slc_dlc_off(s_src, ssm_off1);
+                s1b = w96_ld_f4_slc_dlc_off(s_src, ssm_off1 + 4);
+            } else {
+                s0a = *reinterpret_cast<const float4*>(s_src + ssm_off0);
+                s0b = *reinterpret_cast<const float4*>(s_src + ssm_off0 + 4);
+                s1a = *reinterpret_cast<const float4*>(s_src + ssm_off1);
+                s1b = *reinterpret_cast<const float4*>(s_src + ssm_off1 + 4);
+            }
         }
         if (is_qk_warp) {
             const float4* sp = reinterpret_cast<const float4*>(c_src + static_cast<size_t>(qk_c_base) * 3ULL);
@@ -6069,16 +6244,30 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
             }
             if (ssm_ring_save) {
                 float* dst_s = ssm_state + static_cast<size_t>(ssm_dst_slot) * ssm_hist_stride;
-                *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
-                *reinterpret_cast<float4*>(dst_s + ssm_off0 + 4) = s0b;
-                *reinterpret_cast<float4*>(dst_s + ssm_off1)     = s1a;
-                *reinterpret_cast<float4*>(dst_s + ssm_off1 + 4) = s1b;
+                if constexpr (W96_MALL_COLOR_OPT) {
+                    w96_st_f4_slc_dlc_off(dst_s, ssm_off0,     s0a);
+                    w96_st_f4_slc_dlc_off(dst_s, ssm_off0 + 4, s0b);
+                    w96_st_f4_slc_dlc_off(dst_s, ssm_off1,     s1a);
+                    w96_st_f4_slc_dlc_off(dst_s, ssm_off1 + 4, s1b);
+                } else {
+                    *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
+                    *reinterpret_cast<float4*>(dst_s + ssm_off0 + 4) = s0b;
+                    *reinterpret_cast<float4*>(dst_s + ssm_off1)     = s1a;
+                    *reinterpret_cast<float4*>(dst_s + ssm_off1 + 4) = s1b;
+                }
             } else if (ssm_state_hist && m < M - 1) {
                 float* dst_s = ssm_state_hist + static_cast<size_t>(m) * ssm_hist_stride;
-                *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
-                *reinterpret_cast<float4*>(dst_s + ssm_off0 + 4) = s0b;
-                *reinterpret_cast<float4*>(dst_s + ssm_off1)     = s1a;
-                *reinterpret_cast<float4*>(dst_s + ssm_off1 + 4) = s1b;
+                if constexpr (W96_MALL_COLOR_OPT) {
+                    w96_st_f4_slc_dlc_off(dst_s, ssm_off0,     s0a);
+                    w96_st_f4_slc_dlc_off(dst_s, ssm_off0 + 4, s0b);
+                    w96_st_f4_slc_dlc_off(dst_s, ssm_off1,     s1a);
+                    w96_st_f4_slc_dlc_off(dst_s, ssm_off1 + 4, s1b);
+                } else {
+                    *reinterpret_cast<float4*>(dst_s + ssm_off0)     = s0a;
+                    *reinterpret_cast<float4*>(dst_s + ssm_off0 + 4) = s0b;
+                    *reinterpret_cast<float4*>(dst_s + ssm_off1)     = s1a;
+                    *reinterpret_cast<float4*>(dst_s + ssm_off1 + 4) = s1b;
+                }
             }
         }
 
@@ -25444,24 +25633,44 @@ void launch_gdp_decode_fused_h3(
         const bool split = !force_full && qkv_tmp_f32 && (reinterpret_cast<uintptr_t>(qkv_tmp_f32) & 15u) == 0;
         const bool use_w81_split =
             split && h3_split_w81_env && !multi_ok && !has_batch_delta && !hola_psi_ok && num_householder <= 3;
+        const bool w96_mall = w96_mall_color_opt_enabled();
         auto launch = [&]<bool Multi, bool Delta>() {
             auto run = [&]<H3Stage Stage>(int blocks, int threads) {
-                gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage><<<blocks, threads, 0, stream>>>(
-                    qkv_raw_f32, qkv_tmp_f32, conv_w_f32, conv_state_f32,
-                    decay_raw, beta_raw, a_log, dt_bias,
-                    has_lower_bound, lower_bound, decay_shift,
-                    ssm_state_f32, out_f32, M, H_V, num_householder,
-                    conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
-                    d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
-                    d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{},
-                    nullptr,
-                    (!Multi && pre_save_ok) ? d_pre_conv_out : nullptr,
-                    (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr,
-                    (!Multi && !Delta && dl_ok) ? dl_rows : nullptr,
-                    (!Multi && !Delta && dl_ok) ? dl_v4_m0 : nullptr,
-                    (!Multi && !Delta && dl_ok) ? dl_max_draft_rows : 0,
-                    (!Multi && !Delta && dl_ok) ? dl_commit_m0_only : 0,
-                    (!Multi && !Delta && hola_psi_ok) ? d_hola_psi_partials : nullptr);
+                if (w96_mall) {
+                    gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage, false, false, true><<<blocks, threads, 0, stream>>>(
+                        qkv_raw_f32, qkv_tmp_f32, conv_w_f32, conv_state_f32,
+                        decay_raw, beta_raw, a_log, dt_bias,
+                        has_lower_bound, lower_bound, decay_shift,
+                        ssm_state_f32, out_f32, M, H_V, num_householder,
+                        conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+                        d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+                        d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{},
+                        nullptr,
+                        (!Multi && pre_save_ok) ? d_pre_conv_out : nullptr,
+                        (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_rows : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_v4_m0 : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_max_draft_rows : 0,
+                        (!Multi && !Delta && dl_ok) ? dl_commit_m0_only : 0,
+                        (!Multi && !Delta && hola_psi_ok) ? d_hola_psi_partials : nullptr);
+                } else {
+                    gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage, false, false, false><<<blocks, threads, 0, stream>>>(
+                        qkv_raw_f32, qkv_tmp_f32, conv_w_f32, conv_state_f32,
+                        decay_raw, beta_raw, a_log, dt_bias,
+                        has_lower_bound, lower_bound, decay_shift,
+                        ssm_state_f32, out_f32, M, H_V, num_householder,
+                        conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+                        d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+                        d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{},
+                        nullptr,
+                        (!Multi && pre_save_ok) ? d_pre_conv_out : nullptr,
+                        (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_rows : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_v4_m0 : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_max_draft_rows : 0,
+                        (!Multi && !Delta && dl_ok) ? dl_commit_m0_only : 0,
+                        (!Multi && !Delta && hola_psi_ok) ? d_hola_psi_partials : nullptr);
+                }
             };
             if (split) {
                 run.template operator()<H3Stage::PrepareQK>(H_V, 32 * (num_householder + 1));
@@ -25652,18 +25861,33 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     }
 
     // Safe const_cast: READ_ONLY_GHOST=true statically compiles out every store to conv/ssm/pre/deltalog state.
-    gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true><<<H_V, 512, 0, stream>>>(
-        qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
-        decay_raw, beta_raw, a_log, dt_bias,
-        has_lower_bound, lower_bound, decay_shift,
-        const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
-        nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
-        z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop,
-        const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
-        use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
-        use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
-        use_deltalog_ghost ? dl_max_draft_rows : 0,
-        0);
+    if (w96_mall_color_opt_enabled()) {
+        gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true, false, true><<<H_V, 512, 0, stream>>>(
+            qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
+            decay_raw, beta_raw, a_log, dt_bias,
+            has_lower_bound, lower_bound, decay_shift,
+            const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
+            nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
+            z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop,
+            const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
+            use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
+            use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
+            use_deltalog_ghost ? dl_max_draft_rows : 0,
+            0);
+    } else {
+        gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true, false, false><<<H_V, 512, 0, stream>>>(
+            qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
+            decay_raw, beta_raw, a_log, dt_bias,
+            has_lower_bound, lower_bound, decay_shift,
+            const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
+            nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
+            z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop,
+            const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
+            use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
+            use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
+            use_deltalog_ghost ? dl_max_draft_rows : 0,
+            0);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -28482,6 +28706,276 @@ void launch_dsa_logm_canon_dedup_topk(
     dsa_logm_canon_dedup_topk_kernel<<<M, 256, 0, stream>>>(
         d_topk_idx, d_topk_counts, d_kv_logm_canon,
         past_len, d_past_len, M, topk_cap, kv_logm_cap, d_early_stop);
+}
+
+// ============================================================================
+// Wave-96 T3: SA-HCB Duplicate-Cycle Span Mask & TKM-MTP Mirror Gather Kernels
+// Dedicated kernels keep all existing MQA/indexer kernels 100% bit-identical.
+// ============================================================================
+
+__global__ __launch_bounds__(256)
+void dsa_apply_cycle_span_mask_kernel(
+    int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    const int32_t* __restrict__ d_past_len,
+    int past_len,
+    int M,
+    int topk_cap,
+    int32_t mask_lo,
+    int32_t mask_hi,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M || topk_idx == nullptr || topk_cap <= 0) return;
+    const int seq_len = ((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1;
+    if (seq_len <= topk_cap) return;
+    const int raw_cnt = (topk_counts != nullptr) ? topk_counts[m] : topk_cap;
+    const int n_sel = (raw_cnt < 0) ? 0 : ((raw_cnt > topk_cap) ? topk_cap : raw_cnt);
+    int32_t* row = topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap);
+    for (int j = static_cast<int>(threadIdx.x); j < n_sel; j += 256) {
+        const int32_t p = row[j];
+        if (p >= mask_lo && p < mask_hi) {
+            row[j] = -1;
+        }
+    }
+}
+
+void launch_dsa_apply_cycle_span_mask(
+    int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int past_len,
+    int M,
+    int topk_cap,
+    int32_t mask_lo,
+    int32_t mask_hi,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (mask_lo < 0 || mask_hi <= mask_lo || M <= 0 || d_topk_idx == nullptr || topk_cap <= 0) {
+        return;
+    }
+    dsa_apply_cycle_span_mask_kernel<<<M, 256, 0, stream>>>(
+        d_topk_idx, d_topk_counts, d_past_len, past_len, M, topk_cap, mask_lo, mask_hi, d_early_stop);
+}
+
+__global__ __launch_bounds__(256)
+void tkm_mtp_build_mirror_pos_kernel(
+    const int32_t* __restrict__ trunk_topk,
+    const int32_t* __restrict__ trunk_count,
+    const int32_t* __restrict__ d_past_len,
+    int host_past_len,
+    int trunk_topk_cap,
+    int max_total_rows,
+    int sink_rows,
+    int local_rows,
+    int long_range_budget,
+    int32_t* __restrict__ mirror_pos,
+    int32_t* __restrict__ mirror_count,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int kHtSize = 4096;
+    constexpr int kHtMask = kHtSize - 1;
+    __shared__ int32_t s_ht[kHtSize];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < kHtSize; i += 256) {
+        s_ht[i] = -1;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const int eff_max = (max_total_rows < 0) ? 0 : ((max_total_rows > 2048) ? 2048 : max_total_rows);
+        const int cur_past = (d_past_len != nullptr) ? *d_past_len : host_past_len;
+        const int seq_len = (cur_past >= 0) ? (cur_past + 1) : 0;
+        if (seq_len <= 0 || eff_max == 0) {
+            *mirror_count = 0;
+            return;
+        }
+        const int eff_sink = (sink_rows < 0) ? 0 : ((sink_rows > eff_max) ? eff_max : sink_rows);
+        const int sink_end = (seq_len < eff_sink) ? seq_len : eff_sink;
+        int n = 0;
+        for (int p = 0; p < sink_end && n < eff_max; ++p) {
+            mirror_pos[n++] = p;
+        }
+        const int rem_after_sink = eff_max - sink_end;
+        const int eff_local_cfg = (local_rows < 0) ? 0 : ((local_rows > rem_after_sink) ? rem_after_sink : local_rows);
+        const int avail_local = seq_len - sink_end;
+        const int local_span = (avail_local < eff_local_cfg) ? avail_local : eff_local_cfg;
+        const int local_start = seq_len - ((local_span > 0) ? local_span : 0);
+
+        int lr_cap = eff_max - n - ((local_span > 0) ? local_span : 0);
+        if (long_range_budget < lr_cap) lr_cap = (long_range_budget > 0) ? long_range_budget : 0;
+        int n_lr = 0;
+
+        if (trunk_topk != nullptr && trunk_topk_cap > 0 && lr_cap > 0 && local_start > sink_end) {
+            const int raw_cnt = (trunk_count != nullptr) ? *trunk_count : trunk_topk_cap;
+            const int n_sel = (raw_cnt < 0) ? 0 : ((raw_cnt > trunk_topk_cap) ? trunk_topk_cap : raw_cnt);
+            for (int i = 0; i < n_sel && n_lr < lr_cap; ++i) {
+                const int32_t p = trunk_topk[i];
+                if (p < sink_end || p >= local_start) continue;
+                const bool need_prev = (p - 1 >= sink_end) && (p - 1 < local_start);
+                if (n_lr + 1 == lr_cap) {
+                    uint32_t sl = (static_cast<uint32_t>(p) * 2654435761u) & static_cast<uint32_t>(kHtMask);
+                    for (int st = 0; st < kHtSize; ++st) {
+                        const int32_t cur = s_ht[sl];
+                        if (cur == -1) {
+                            s_ht[sl] = p;
+                            mirror_pos[n++] = p;
+                            ++n_lr;
+                            break;
+                        }
+                        if (cur == p) break;
+                        sl = (sl + 1u) & static_cast<uint32_t>(kHtMask);
+                    }
+                    continue;
+                }
+                if (need_prev && n_lr < lr_cap) {
+                    const int32_t pm = p - 1;
+                    uint32_t sl = (static_cast<uint32_t>(pm) * 2654435761u) & static_cast<uint32_t>(kHtMask);
+                    for (int st = 0; st < kHtSize; ++st) {
+                        const int32_t cur = s_ht[sl];
+                        if (cur == -1) {
+                            s_ht[sl] = pm;
+                            mirror_pos[n++] = pm;
+                            ++n_lr;
+                            break;
+                        }
+                        if (cur == pm) break;
+                        sl = (sl + 1u) & static_cast<uint32_t>(kHtMask);
+                    }
+                }
+                if (n_lr < lr_cap) {
+                    uint32_t sl = (static_cast<uint32_t>(p) * 2654435761u) & static_cast<uint32_t>(kHtMask);
+                    for (int st = 0; st < kHtSize; ++st) {
+                        const int32_t cur = s_ht[sl];
+                        if (cur == -1) {
+                            s_ht[sl] = p;
+                            mirror_pos[n++] = p;
+                            ++n_lr;
+                            break;
+                        }
+                        if (cur == p) break;
+                        sl = (sl + 1u) & static_cast<uint32_t>(kHtMask);
+                    }
+                }
+            }
+        }
+        for (int p = local_start; p < seq_len && n < eff_max; ++p) {
+            mirror_pos[n++] = p;
+        }
+        *mirror_count = n;
+    }
+}
+
+void launch_tkm_mtp_build_mirror_pos(
+    const int32_t* d_trunk_topk,
+    const int32_t* d_trunk_count,
+    const int32_t* d_past_len,
+    int host_past_len,
+    int trunk_topk_cap,
+    int max_total_rows,
+    int sink_rows,
+    int local_rows,
+    int long_range_budget,
+    int32_t* d_mirror_pos,
+    int32_t* d_mirror_count,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (!d_mirror_pos || !d_mirror_count) return;
+    tkm_mtp_build_mirror_pos_kernel<<<1, 256, 0, stream>>>(
+        d_trunk_topk, d_trunk_count, d_past_len, host_past_len,
+        trunk_topk_cap, max_total_rows, sink_rows, local_rows, long_range_budget,
+        d_mirror_pos, d_mirror_count, d_early_stop);
+}
+
+// 16-B coalesced PCIe gather: 2 rows per warp (16 lanes x uint4 = 256 B/row).
+__global__ __launch_bounds__(256)
+void tkm_mtp_gather_mirror_kv_kernel(
+    const uint8_t* __restrict__ host_kv_linear,
+    const int32_t* __restrict__ mirror_pos,
+    const int32_t* __restrict__ mirror_count,
+    uint8_t* __restrict__ mirror_kv,
+    int max_mirror_rows,
+    int max_seq_len,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr size_t kRowU4 = 16ULL; // 256 B / 16 B
+    const int raw_cnt = (mirror_count != nullptr) ? *mirror_count : max_mirror_rows;
+    const int n_rows = (raw_cnt < 0) ? 0 : ((raw_cnt > max_mirror_rows) ? max_mirror_rows : raw_cnt);
+
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int sub  = lane >> 4;
+    const int c    = lane & 15;
+    const int slot = static_cast<int>(blockIdx.x) * 16 + warp * 2 + sub;
+    if (slot >= n_rows) return;
+
+    const int32_t p = mirror_pos[slot];
+    uint4* dst_u4 = reinterpret_cast<uint4*>(mirror_kv);
+    if (p >= 0 && p < max_seq_len) {
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(host_kv_linear);
+        dst_u4[static_cast<size_t>(slot) * kRowU4 + static_cast<size_t>(c)] =
+            src_u4[static_cast<size_t>(p) * kRowU4 + static_cast<size_t>(c)];
+    } else {
+        dst_u4[static_cast<size_t>(slot) * kRowU4 + static_cast<size_t>(c)] = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+void launch_tkm_mtp_gather_mirror_kv(
+    const uint8_t* d_host_mtp_kv_linear,
+    const int32_t* d_mirror_pos,
+    const int32_t* d_mirror_count,
+    uint8_t* d_mirror_kv,
+    int max_mirror_rows,
+    int max_seq_len,
+    int row_bytes,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (!d_host_mtp_kv_linear || !d_mirror_pos || !d_mirror_kv ||
+        max_mirror_rows <= 0 || max_seq_len <= 0 || row_bytes != 256) {
+        return;
+    }
+    const int grid = (max_mirror_rows + 15) / 16;
+    tkm_mtp_gather_mirror_kv_kernel<<<grid, 256, 0, stream>>>(
+        d_host_mtp_kv_linear, d_mirror_pos, d_mirror_count, d_mirror_kv,
+        max_mirror_rows, max_seq_len, d_early_stop);
+}
+
+__global__ __launch_bounds__(32)
+void tkm_mtp_set_step_pos_kernel(
+    const int32_t* __restrict__ mirror_count,
+    int step_d,
+    int max_mirror_rows,
+    int32_t* __restrict__ step_pos_out,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    if (threadIdx.x == 0) {
+        const int base = (mirror_count != nullptr) ? *mirror_count : 0;
+        int pos = base + step_d;
+        if (pos < 0) pos = 0;
+        if (max_mirror_rows > 0 && pos >= max_mirror_rows) pos = max_mirror_rows - 1;
+        *step_pos_out = pos;
+    }
+}
+
+void launch_tkm_mtp_set_step_pos(
+    const int32_t* d_mirror_count,
+    int step_d,
+    int max_mirror_rows,
+    int32_t* d_step_pos_out,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (!d_mirror_count || !d_step_pos_out || max_mirror_rows <= 0) return;
+    tkm_mtp_set_step_pos_kernel<<<1, 32, 0, stream>>>(
+        d_mirror_count, step_d, max_mirror_rows, d_step_pos_out, d_early_stop);
 }
 
 template <bool SPLIT_KV>
@@ -31421,7 +31915,7 @@ void dsa_idx_hot_w90_zero_hist_kernel(
     }
 }
 
-template <int FIXED_M, int THREADS>
+template <int FIXED_M, int THREADS, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(THREADS)
 void dsa_idx_hot_w90_score_hist11_kernel(
     const float* __restrict__ iq,
@@ -31487,11 +31981,19 @@ void dsa_idx_hot_w90_score_hist11_kernel(
     auto prefetch32 = [&](int tok_lo, uint4& o0, uint4& o1, uint4& o2, uint4& o3, uint4& o4) {
         const uint4* src_u4 = reinterpret_cast<const uint4*>(
             idx_k_hot + static_cast<size_t>(tok_lo) * 72ULL);
-        o0 = w78_ld_u4_ca(src_u4 + lane);
-        o1 = w78_ld_u4_ca(src_u4 + 32 + lane);
-        o2 = w78_ld_u4_ca(src_u4 + 64 + lane);
-        o3 = w78_ld_u4_ca(src_u4 + 96 + lane);
-        if (lane < 16) o4 = w78_ld_u4_ca(src_u4 + 128 + lane);
+        if constexpr (W96_MALL_COLOR_OPT) {
+            o0 = w96_ld_u4_slc_dlc_off(src_u4, lane);
+            o1 = w96_ld_u4_slc_dlc_off(src_u4, 32 + lane);
+            o2 = w96_ld_u4_slc_dlc_off(src_u4, 64 + lane);
+            o3 = w96_ld_u4_slc_dlc_off(src_u4, 96 + lane);
+            if (lane < 16) o4 = w96_ld_u4_slc_dlc_off(src_u4, 128 + lane);
+        } else {
+            o0 = w78_ld_u4_ca(src_u4 + lane);
+            o1 = w78_ld_u4_ca(src_u4 + 32 + lane);
+            o2 = w78_ld_u4_ca(src_u4 + 64 + lane);
+            o3 = w78_ld_u4_ca(src_u4 + 96 + lane);
+            if (lane < 16) o4 = w78_ld_u4_ca(src_u4 + 128 + lane);
+        }
     };
 
     auto commit32 = [&](const uint4& o0, const uint4& o1, const uint4& o2, const uint4& o3, const uint4& o4) {
@@ -31504,16 +32006,30 @@ void dsa_idx_hot_w90_score_hist11_kernel(
 
     auto load_tail = [&](int tok_lo, int valid) {
         if (lane < valid) {
-            dev_memcpy(my_wblk_u8 + lane * 72,
-                       idx_k_hot + static_cast<size_t>(tok_lo + lane) * 72ULL, 72);
+            if constexpr (W96_MALL_COLOR_OPT) {
+                const uint8_t* sbase = idx_k_hot + static_cast<size_t>(tok_lo) * 72ULL;
+                const int32_t row_off = lane * 72;
+                uint8_t* drow = my_wblk_u8 + row_off;
+                uint4* du4 = reinterpret_cast<uint4*>(drow);
+                du4[0] = w96_ld_u4_slc_dlc_byteoff(sbase, row_off + 0);
+                du4[1] = w96_ld_u4_slc_dlc_byteoff(sbase, row_off + 16);
+                du4[2] = w96_ld_u4_slc_dlc_byteoff(sbase, row_off + 32);
+                du4[3] = w96_ld_u4_slc_dlc_byteoff(sbase, row_off + 48);
+                *reinterpret_cast<uint2*>(drow + 64) =
+                    w96_ld_u2_slc_dlc_byteoff(sbase, row_off + 64);
+            } else {
+                dev_memcpy(my_wblk_u8 + lane * 72,
+                           idx_k_hot + static_cast<size_t>(tok_lo + lane) * 72ULL, 72);
+            }
         }
     };
 
     // Uniform scalar K$ loader for iq (hits L0 K$ scalar cache into SGPRs: 0 VGPR, 0 LDS, 0 vmcnt!).
-    // For FIXED_M >= 7, use L1$ vector float4 loads to keep SGPR usage below 106 with 0 SGPR spills.
+    // For FIXED_M >= 7 (or >= 6 when W96_MALL_COLOR_OPT keeps the 4-SGPR buffer rsrc live), use L1$
+    // vector float4 loads to keep SGPR usage below 106 with 0 SGPR spills.
     auto load_q_f4_scalar = [](const float* ptr) -> float4 {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-        if constexpr (FIXED_M <= 6) {
+        if constexpr (W96_MALL_COLOR_OPT ? (FIXED_M <= 5) : (FIXED_M <= 6)) {
             const uintptr_t u = reinterpret_cast<uintptr_t>(ptr);
             const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
             const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
@@ -32245,15 +32761,28 @@ bool try_launch_dsa_idx_hot_decode_w90(
     dsa_idx_hot_w90_zero_hist_kernel<<<M, 256, 0, stream>>>(
         g_hist, host_past_len, d_past_len, M, topk, uniform_prefix_len, d_early_stop);
 
-    switch (M) {
-        case 1: dsa_idx_hot_w90_score_hist11_kernel<1, 256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
-        case 2: dsa_idx_hot_w90_score_hist11_kernel<2, 256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
-        case 3: dsa_idx_hot_w90_score_hist11_kernel<3, 256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
-        case 4: dsa_idx_hot_w90_score_hist11_kernel<4, 256><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
-        case 5: dsa_idx_hot_w90_score_hist11_kernel<5, 128><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
-        case 6: dsa_idx_hot_w90_score_hist11_kernel<6, 128><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
-        case 7: dsa_idx_hot_w90_score_hist11_kernel<7, 128><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
-        default: dsa_idx_hot_w90_score_hist11_kernel<8, 128><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+    if (w96_mall_color_opt_enabled()) {
+        switch (M) {
+            case 1: dsa_idx_hot_w90_score_hist11_kernel<1, 256, true><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 2: dsa_idx_hot_w90_score_hist11_kernel<2, 256, true><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 3: dsa_idx_hot_w90_score_hist11_kernel<3, 256, true><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 4: dsa_idx_hot_w90_score_hist11_kernel<4, 256, true><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 5: dsa_idx_hot_w90_score_hist11_kernel<5, 128, true><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 6: dsa_idx_hot_w90_score_hist11_kernel<6, 128, true><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 7: dsa_idx_hot_w90_score_hist11_kernel<7, 128, true><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            default: dsa_idx_hot_w90_score_hist11_kernel<8, 128, true><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+        }
+    } else {
+        switch (M) {
+            case 1: dsa_idx_hot_w90_score_hist11_kernel<1, 256, false><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 2: dsa_idx_hot_w90_score_hist11_kernel<2, 256, false><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 3: dsa_idx_hot_w90_score_hist11_kernel<3, 256, false><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 4: dsa_idx_hot_w90_score_hist11_kernel<4, 256, false><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 5: dsa_idx_hot_w90_score_hist11_kernel<5, 128, false><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 6: dsa_idx_hot_w90_score_hist11_kernel<6, 128, false><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            case 7: dsa_idx_hot_w90_score_hist11_kernel<7, 128, false><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+            default: dsa_idx_hot_w90_score_hist11_kernel<8, 128, false><<<grid_p, 128, 0, stream>>>(iq, iw_scaled, idx_k_hot, g_scores, g_hist, host_past_len, M, topk, stride, d_past_len, d_early_stop, uniform_prefix_len); break;
+        }
     }
 
     dsa_idx_hot_w90_select_cut_kernel<<<M, 256, 0, stream>>>(

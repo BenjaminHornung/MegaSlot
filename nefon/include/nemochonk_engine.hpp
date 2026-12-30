@@ -77,6 +77,11 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_w81_gdp_router.cuh"   // Wave-81: opt-in 48-CTA GDP-H3 HalfDV & fused Router+MoE-Plan kernels
 #include "nemochonk_wss_moe.hpp"         // Wave-87 T1: WSS-MoE Wiener-Sphere 28 KiB loader & singleton-prune config
 #include "nemochonk_gdp_spectral_anchor.hpp" // Wave-88 T2: opt-in breaker-gated GDP-Spectral-Anchor loop-killer
+#include "nemochonk_tkm_mtp.hpp"           // Wave-96 T3: opt-in TKM-MTP (-0.625 MiB net VRAM, 512K-8M mirror)
+#include "nemochonk_sa_hcb_antiloop.hpp"   // Wave-96 T3: opt-in SA-HCB 3-layer anti-loop & DSA cycle-span mask
+#include "nemochonk_dsa_gumbel_scale.hpp"  // Wave-96 T3: opt-in smooth 512K->8M alpha_h(T) Gumbel-tail scaling
+#include "nemochonk_cow_prefix_arena.hpp"    // Wave-96 T4: opt-in CoW spilled-prefix reuse + dead MTP compaction + atomic NVMe spill
+#include "nemochonk_super4096_8m.hpp"        // Wave-96 T4: opt-in Super4096-VRAM (<=16 MiB @ 8M) 2-level coarse indexer
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -758,17 +763,21 @@ inline constexpr int canonicalize_batch_slot_order(
 }
 
 inline int resolve_vram_idx_slab_mib(
-    int hot_vram_tier_tokens, const char* env_primary, const char* env_alias) noexcept
+    int hot_vram_tier_tokens, const char* env_primary, const char* env_alias,
+    bool hot_plus_mflash_slab = false) noexcept
 {
-    auto parse_clamped = [](const char* s, int def_v) noexcept -> int {
+    const long long max_mib = hot_plus_mflash_slab ? 256LL : 128LL;
+    auto parse_clamped = [max_mib](const char* s, int def_v) noexcept -> int {
         if (!s || !s[0]) return def_v;
         char* endp = nullptr;
         const long long v = std::strtoll(s, &endp, 10);
         if (endp == s || *endp != '\0') return def_v;
-        return static_cast<int>(std::clamp<long long>(v, 0, 128));
+        return static_cast<int>(std::clamp<long long>(v, 0, max_mib));
     };
-    if (env_primary && env_primary[0]) return parse_clamped(env_primary, 72);
-    if (env_alias && env_alias[0])     return parse_clamped(env_alias, 72);
+    const int def_val = hot_plus_mflash_slab ? 132 : 72;
+    if (env_primary && env_primary[0]) return parse_clamped(env_primary, def_val);
+    if (env_alias && env_alias[0])     return parse_clamped(env_alias, def_val);
+    if (hot_plus_mflash_slab) return 132;
     return (hot_vram_tier_tokens >= kHotVramSlabAutoDisableTokens) ? 0 : 72;
 }
 
@@ -1191,19 +1200,45 @@ inline int resolve_vram_idx_slab_mib_with_sid64(
     int hot_vram_tier_tokens,
     const char* env_primary,
     const char* env_alias,
-    bool sid64_decode_enabled) noexcept
+    bool sid64_decode_enabled,
+    bool hot_plus_mflash_slab = false) noexcept
 {
-    auto parse_clamped = [](const char* s, int def_v) noexcept -> int {
+    const long long max_mib = hot_plus_mflash_slab ? 256LL : 128LL;
+    auto parse_clamped = [max_mib](const char* s, int def_v) noexcept -> int {
         if (!s || !s[0]) return def_v;
         char* endp = nullptr;
         const long long v = std::strtoll(s, &endp, 10);
         if (endp == s || *endp != '\0') return def_v;
-        return static_cast<int>(std::clamp<long long>(v, 0, 128));
+        return static_cast<int>(std::clamp<long long>(v, 0, max_mib));
     };
-    if (env_primary && env_primary[0]) return parse_clamped(env_primary, 72);
-    if (env_alias && env_alias[0])     return parse_clamped(env_alias, 72);
+    const int def_val = hot_plus_mflash_slab ? 132 : 72;
+    if (env_primary && env_primary[0]) return parse_clamped(env_primary, def_val);
+    if (env_alias && env_alias[0])     return parse_clamped(env_alias, def_val);
+    if (hot_plus_mflash_slab) return 132;
     if (sid64_decode_enabled) return 72;
     return (hot_vram_tier_tokens >= 524288) ? 0 : 72;
+}
+
+// Wave-96: Exact VRAM reserve deducted from arena_free_now during Hot-VRAM sizing when
+// NEFON_HOT_PLUS_MFLASH_SLAB=1 so BOTH Hot-VRAM (e.g. 393K-524K) AND outside-arena
+// d_vram_idx_slab_ (e.g. 132 MiB = mFlashKV-GPU + 4Mi Box64) coexist with zero OOM/overlap.
+inline size_t compute_hot_plus_mflash_slab_reserve_bytes(
+    bool hot_plus_mflash_slab,
+    int hot_vram_tier_tokens_req,
+    const char* env_primary,
+    const char* env_alias,
+    bool sid64_or_mflash_requested,
+    size_t idx_row_bytes) noexcept
+{
+    if (!hot_plus_mflash_slab || idx_row_bytes == 0ULL) return 0ULL;
+    const int req_mib = resolve_vram_idx_slab_mib_with_sid64(
+        hot_vram_tier_tokens_req, env_primary, env_alias,
+        sid64_or_mflash_requested, /*hot_plus_mflash_slab=*/true);
+    if (req_mib <= 0) return 0ULL;
+    const size_t align_bytes = 131072ULL * idx_row_bytes;
+    const size_t raw_bytes = static_cast<size_t>(req_mib) << 20;
+    const size_t slab_bytes = (raw_bytes / align_bytes) * align_bytes;
+    return (slab_bytes >= 2ULL * align_bytes) ? slab_bytes : 0ULL;
 }
 
 struct Sid64SlabPlan {
@@ -1828,6 +1863,10 @@ public:
     bool v4_micro_m3_available() const noexcept { return v4_bank_micro_.erase0_b_m3 != nullptr; }
     int v4_prev_draft_prob_count() const noexcept { return v4_prev_draft_prob_count_; }
     const float* v4_prev_draft_probs() const noexcept { return v4_prev_draft_probs_; }
+    // Wave-96: exact Shannon entropy H_DH20K from draft_head_16k/20k (0 when OFF).
+    bool specdepth_exact_entropy_enabled() const noexcept { return specdepth_exact_entropy_; }
+    int v4_prev_draft_entropy_count() const noexcept { return v4_prev_draft_entropy_count_; }
+    const float* v4_prev_draft_entropies() const noexcept { return v4_prev_draft_entropies_; }
     int v4_specdepth_k_micro_override() const noexcept { return v4_specdepth_k_micro_override_; }
     int v4_specdepth_r_macro_override() const noexcept { return v4_specdepth_r_macro_override_; }
     void set_specdepth_prefix_isolation(bool enabled, uint64_t salt) noexcept {
@@ -2215,6 +2254,11 @@ public:
     }
     void clear_session_on_error() noexcept;
     const ResidentMap& resident_map() const noexcept { return resident_; }
+    // Wave-96 T4 telemetry accessors (read-only; 0 B overhead when default OFF).
+    cow_prefix::CowArenaStats cow_prefix_arena_stats() const noexcept { return cow_prefix_arena_.stats(); }
+    bool prefix_cow_spilled_reuse_enabled() const noexcept { return prefix_cow_spilled_reuse_enabled_; }
+    bool dsa_super4096_8m_enabled() const noexcept { return dsa_super4096_8m_enabled_; }
+    size_t super4096_8m_vram_bytes() const noexcept { return super4096_8m_vram_bytes_; }
     Hash128 active_adapter_hash() const noexcept {
         std::lock_guard<std::mutex> lk(active_lora_mtx_);
         return active_runtime_lora_hash_;
@@ -2367,6 +2411,26 @@ public:
     }
     bool arm_gdp_spectral_anchor(int steps = 0) noexcept;
     void disarm_gdp_spectral_anchor() noexcept;
+    // Wave-96 T3: SA-HCB NoPE-DSA Duplicate-Cycle Span Mask (0 B VRAM; default inactive).
+    void set_dsa_cycle_span_mask(int32_t lo, int32_t hi, int steps = 64) noexcept;
+    void clear_dsa_cycle_span_mask() noexcept;
+    bool dsa_cycle_span_mask_armed() const noexcept {
+        return dsa_cycle_mask_lo_ >= 0 &&
+               dsa_cycle_mask_hi_ > dsa_cycle_mask_lo_ &&
+               dsa_cycle_mask_steps_left_ > 0;
+    }
+    int32_t dsa_cycle_mask_lo() const noexcept { return dsa_cycle_mask_lo_; }
+    int32_t dsa_cycle_mask_hi() const noexcept { return dsa_cycle_mask_hi_; }
+    // Wave-96 T3: TKM-MTP & Smooth Gumbel alpha_h(T) status accessors.
+    bool tkm_mtp_active() const noexcept {
+        return tkm_mtp_enabled_ && !batch_slab_mode_ &&
+               d_mtp_mirror_kv_ != nullptr &&
+               d_mtp_mirror_pos_ != nullptr &&
+               d_mtp_kv_pageable_ != nullptr;
+    }
+    uint64_t tkm_mirror_gather_calls() const noexcept { return tkm_mirror_gather_calls_; }
+    bool dsa_gumbel_alpha_scale_enabled() const noexcept { return dsa_gumbel_alpha_scale_enabled_; }
+    float dsa_gumbel_beta() const noexcept { return dsa_gumbel_beta_; }
     bool statetier_int8() const { return statetier_int8_; }
     bool q4_trunk() const { return use_q4_trunk_; }
     bool is_moe_exl3() const { return moe_pool_.is_exl3_mode(); }
@@ -2609,6 +2673,7 @@ private:
         float v4_gate_tau = -1.0f;
         int dual_zone_hot_rows = 0; // Wave-78 Track 3B: hot_prefix_end baked into graph (0 = single-zone PCIe)
         bool sid64_active = false;  // Wave-78 Track 3B: GpuSid64 + AnchorDelta-Sub15 captured in graph
+        bool macro_r2_topk_reuse = false; // Wave-96: V4 3x2 Macro Pass-2 TopK reuse baked into graph
         bool ingraph_step0 = false; // Wave-82 P07a: Step-0 MTP completion captured in verify_whole tail
         bool ingraph_step0_use_sl = false;
         bool ingraph_step0_dice_16k = false;
@@ -2710,6 +2775,7 @@ private:
         float v4_gate_tau = -1.0f;
         int dual_zone_hot_rows = 0; // Wave-78 Track 3B: hot_prefix_end baked into graph (0 = single-zone PCIe)
         bool sid64_active = false;  // Wave-78 Track 3B: GpuSid64 + AnchorDelta-Sub15 captured in graph
+        bool macro_r2_topk_reuse = false; // Wave-96: V4 3x2 Macro Pass-2 TopK reuse baked into graph
         bool ingraph_step0 = false; // Wave-82 P07a: Step-0 MTP completion captured in verify_whole tail
         bool ingraph_step0_use_sl = false;
         bool ingraph_step0_dice_16k = false;
@@ -2968,6 +3034,7 @@ private:
     }
     int mtp_prefill_skip_before(int end) const noexcept {
         if (end < 0) return 0;
+        if (tkm_mtp_active()) return 0;
         if (mtp_window_tokens_ > 0) {
             return std::max(0, end - 1 - mtp_window_tokens_);
         }
@@ -3399,6 +3466,11 @@ private:
     void init_gdp_spectral_anchor_if_enabled();
     void release_gdp_spectral_anchor() noexcept;
     void consume_gdp_spectral_anchor_steps(int committed_tokens) noexcept;
+    // Wave-96 T3 helpers (zero allocation when default OFF).
+    void init_tkm_mtp_if_enabled(int max_seq_len);
+    void release_tkm_mtp() noexcept;
+    void consume_dsa_cycle_span_mask_steps(int committed_tokens) noexcept;
+    void maybe_update_dsa_gumbel_alpha(int total_pos) noexcept;
     void init_dfly21_if_enabled();
     void release_dfly21() noexcept;
     void init_dola_apc_if_enabled();
@@ -3987,6 +4059,10 @@ private:
     float*   d_dh16_top2_prob2_ = nullptr;
     int32_t* h_dh16_top2_tok2_ = nullptr;
     float*   h_dh16_top2_prob2_ = nullptr;
+    // Wave-96: NEFON_SPECDEPTH_EXACT_ENTROPY (default 0; 32 B outside arena only when enabled).
+    bool     specdepth_exact_entropy_ = false;
+    float*   d_dh16_entropy_out_ = nullptr;
+    float*   h_dh16_entropy_out_ = nullptr;
     dp_tree::DpMtpTreePolicy dp_mtp_tree_policy_{};
     // R12-2 / W14-4 Pre-Flight 4M/8M Unpinned DDR5 Router (NEFON_LONGCTX_PAGEABLE_8M=1)
     bool longctx_pageable_8m_active_ = false;
@@ -4044,6 +4120,17 @@ private:
     bool     hot_vram_rearm_pending_ = false;
     bool     dsa_dual_zone_idx_ = true;             // Wave-78 Track 3B D1: NEFON_DSA_DUAL_ZONE_IDX (default 1)
     int      hot_vram_dual_zone_valid_rows_ = 0;    // Strict valid watermark [0..H) mirrored in d_dsa_idx_k_hot_ post-spill
+    bool     rqbalsa18_inplace_enabled_ = false;    // Wave-96 T2: NEFON_DSA_RQBALSA18_INPLACE_2M (default 0)
+    bool     rqbalsa18_morphed_ = false;            // true iff d_dsa_idx_k_hot_ holds 18 B RqBalsa18Row sketches
+    int      rqbalsa18_cap_tokens_ = 0;             // (hot_vram_tier_tokens_ * 72) / 18 = 4 * hot_vram_tier_tokens_
+    std::vector<int32_t> rqbalsa18_layer_valid_rows_; // per-indexer-layer valid sketch watermark [0..V)
+    void reset_rqbalsa18_state() noexcept;
+    bool maybe_morph_hot_to_rqbalsa18(int n_rows);
+    bool try_launch_rqbalsa18_decode_idx(
+        const uint8_t* idx_k_cache, int idx_o, int past_len, const int32_t* d_pos,
+        int M, int idx_h, int idx_d, bool dsa_read_only, bool uniform_prefix_len,
+        bool dsa_sparse_mode, bool idx_native, size_t scores_buf_bytes,
+        const int32_t* d_early_stop);
     bool     dsa_mqa_cpu_avx512_explicit_ = false;
     uint8_t* d_dsa_idx_k_hot_ = nullptr;
     uint8_t* h_dsa_kv_hot_ = nullptr;
@@ -4169,6 +4256,8 @@ private:
     w78_t3b::Sid64SlabPlan sid64_plan_{};
     std::vector<int32_t> sid64_host_built_blocks_;
     bool mflashkv_gpu_requested_ = false;       // NEFON_MFLASHKV_GPU (default 0 opt-in)
+    bool hot_plus_mflash_slab_ = false;         // Wave-96: NEFON_HOT_PLUS_MFLASH_SLAB (default 0 opt-in)
+    bool w96_mall_color_opt_ = false;           // Wave-96: NEFON_W96_MALL_COLOR_OPT (default 0 opt-in)
     bool mflashkv_gpu_enabled_ = false;
     bool mflashkv_gpu_dirty_from_prefill_ = false;
     bool mflashkv_nope_fas_gpu_requested_ = false; // NEFON_MFLASHKV_NOPE_FAS_GPU (default 0 opt-in)
@@ -4325,6 +4414,11 @@ private:
     bool                  w85_box64_mode_a_bypass_logged_ = false;
     bool                  w85_box64_mode_b_logged_ = false;
     bool                  w85_box64_ring_logged_ = false;
+    // Wave-96 T4: opt-in Super4096-VRAM (<= 16 MiB @ 8M) 2-level coarse indexer (default OFF).
+    bool                  dsa_super4096_8m_enabled_ = false;
+    int                   w85_box64_alloc_max_tokens_ = 0;
+    super4096_8m::Super4096Summary* d_super4096_8m_summaries_ = nullptr;
+    size_t                super4096_8m_vram_bytes_ = 0;
 
     void init_w85_prefill_box64_buffers();
     void release_w85_prefill_box64_buffers() noexcept;
@@ -5187,6 +5281,22 @@ private:
     int agentic_single_pass_tail_max_ = 0;
     mutable agentic_ttft::HotTailSnapshotRing hot_tail_ring_{};
     mutable agentic_ttft::MultiChainFastHashCache multi_fast_hash_cache_{};
+    // Wave-96 T4: opt-in generation-tagged CoW spilled-prefix reuse & dead-MTP compaction (default OFF).
+    bool prefix_cow_spilled_reuse_enabled_ = false;
+    bool cow_pending_meta_invalidate_ = false;
+    std::string prefix_spilled_nvme_dir_;
+    cow_prefix::CowPrefixBlockLayout cow_prefix_layout_{};
+    mutable cow_prefix::CowPrefixArena cow_prefix_arena_{};
+    mutable cow_prefix::CowNvmeSpillStore cow_nvme_spill_{};
+    cow_prefix::CowPrefixContextTag active_cow_prefix_tag_for(
+        const Hash128* seed_override = nullptr,
+        const Hash128* state_override = nullptr,
+        uint64_t v4_cid_override = 0ULL,
+        bool use_v4_cid_override = false) const noexcept;
+    bool cow_spilled_reuse_eligible(int max_restore_tokens) const noexcept;
+    int cow_current_meta_built_blocks() const noexcept;
+    void cow_clamp_meta_built_blocks(int keep_blocks) noexcept;
+    void cow_flush_pending_meta_invalidate() noexcept;
 
     // ResidentMap + 4x ParkedSession Guest Isolation
     ResidentMap resident_;
@@ -5224,6 +5334,33 @@ private:
     uint32_t* d_gdp_spectral_anchor_mask_ = nullptr; // 96 B device bitmask (32x24)
     size_t gdp_spectral_anchor_mask_bytes_ = 0;
     uint32_t h_gdp_spectral_anchor_flag_val_ = 0u;
+
+    // ---- Wave-96 T3: opt-in TKM-MTP (-0.625 MiB net VRAM), SA-HCB cycle mask, Gumbel alpha_h(T) ----
+    bool tkm_mtp_enabled_ = false;
+    hf::nemochonk::hugepage_pin::HugePagePinnedPool mtp_tkm_hugepage_pool_;
+    uint8_t* h_mtp_kv_pageable_ = nullptr;
+    uint8_t* d_mtp_kv_pageable_ = nullptr;
+    size_t   mtp_kv_pageable_bytes_ = 0;
+    bool     mtp_kv_pageable_is_hip_host_ = false;
+    uint8_t* d_mtp_mirror_kv_ = nullptr;     // 512 KiB outside arena_
+    int32_t* d_mtp_mirror_pos_ = nullptr;    // 8 KiB outside arena_
+    int32_t* d_mtp_mirror_count_ = nullptr;  // 4 B outside arena_
+    int32_t* d_tkm_step_pos_ = nullptr;      // 4 B outside arena_
+    int32_t* d_tkm_trunk_topk_ = nullptr;    // 8 KiB outside arena_
+    int32_t* d_tkm_trunk_count_ = nullptr;   // 4 B outside arena_
+    int      tkm_trunk_topk_cap_ = 0;
+    bool     tkm_trunk_topk_valid_ = false;
+    uint64_t tkm_mirror_gather_calls_ = 0;
+
+    int32_t dsa_cycle_mask_lo_ = -1;
+    int32_t dsa_cycle_mask_hi_ = -1;
+    int     dsa_cycle_mask_steps_left_ = 0;
+
+    bool               dsa_gumbel_alpha_scale_enabled_ = false;
+    float              dsa_gumbel_beta_ = 0.0f;
+    std::vector<float> h_dsa_gumbel_base_8m_alpha_;
+    int                dsa_gumbel_last_pos_ = -1;
+    bool               dsa_gumbel_alpha_dirty_ = false;
 
     // ---- Wave-29 WS-A-2: fused prefill MTP-KV populate (append-only, end of private section) ----
     // [mtp_kv_batch_cap_ + 1, dim] FP32 staging that splices the previous chunk's
@@ -5457,6 +5594,14 @@ private:
     bool v4_halt_tap_parity_ = false;
     // Wave-91 T2: opt-in zero-KL-drift V4 3x2 rtr_ro optimizations (NEFON_V4_MACRO_R2_W91_OPT=1, default 0).
     bool v4_macro_r2_w91_opt_ = false;
+    // Wave-96: NEFON_V4_MACRO_R2_TOPK_REUSE (default 0; 8 x max_M x topk allocated only when enabled).
+    bool v4_macro_r2_topk_reuse_ = false;
+    bool v4_macro_r2_topk_active_here_ = false;
+    int32_t* d_v4_macro_r2_topk_idx_ = nullptr;
+    int32_t* d_v4_macro_r2_topk_counts_ = nullptr;
+    size_t v4_macro_r2_topk_idx_bytes_ = 0;
+    size_t v4_macro_r2_topk_counts_bytes_ = 0;
+    int v4_macro_r2_topk_cap_m_ = 0;
     const float* active_v4_macro_next_film_gamma_ = nullptr;
     const float* active_v4_macro_next_film_beta_ = nullptr;
     bool v4_zero_lmhead_cert_skip_ = false;
@@ -5629,6 +5774,8 @@ private:
     float* h_v4_gate_scalars_pinned_ = nullptr; // [8, 4] FP32 pinned host staging
     float v4_prev_draft_probs_[8] = {};      // causal per-draft-step top-1 probs from previous draft
     int v4_prev_draft_prob_count_ = 0;
+    float v4_prev_draft_entropies_[8] = {};  // Wave-96: exact Shannon entropy H_DH20K per draft step
+    int v4_prev_draft_entropy_count_ = 0;
     float v4_prev_step_entropy_ = 0.0f;      // causal previous target step nat entropy [0, 12]
     void upload_v4_gate_scalars(int M) noexcept;
     void update_v4_prev_step_entropy_from_logits(const float* logits, int V) noexcept;

@@ -1,7 +1,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -42,7 +45,17 @@ public:
 
     // Native-Linux pack / I: exact cache in front of tokenize_segment(), 0 = off (default).
     void set_segment_cache_bytes(size_t bytes) const { cache_.set_limit(bytes); }
+    void set_segment_cache_max_msg_bytes(size_t bytes) const { cache_.set_max_msg_bytes(bytes); }
     SegmentTokenCache::Stats segment_cache_stats() const { return cache_.stats(); }
+
+    // Wave-96 T4: opt-in parallel flat-table chunked BPE encoder (NEFON_TEKKEN_PARALLEL_ENCODE=1).
+    void set_parallel_encode(bool enabled) const noexcept {
+        parallel_override_.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    }
+    void set_parallel_max_threads(size_t max_threads) const noexcept {
+        parallel_max_threads_.store(max_threads, std::memory_order_relaxed);
+    }
+    bool parallel_encode_enabled() const noexcept;
 
     std::string decode(const std::vector<int64_t>& ids, bool skip_special_tokens = false) const;
     std::string decode_one(int64_t id, bool skip_special_tokens = false) const;
@@ -90,6 +103,13 @@ public:
 private:
     std::vector<int64_t> tokenize_segment_uncached(std::string_view text, bool allow_special) const;
     mutable SegmentTokenCache cache_;
+    struct ParallelIndex;
+    std::shared_ptr<const ParallelIndex> ensure_parallel_index() const;
+    mutable std::mutex parallel_mu_;
+    mutable std::shared_ptr<const ParallelIndex> parallel_index_;
+    mutable std::atomic<int> parallel_override_{-1}; // -1 = read NEFON_TEKKEN_PARALLEL_ENCODE env, 0 = off, 1 = on
+    mutable std::atomic<size_t> parallel_max_threads_{16};
+    bool regex_pattern_verified_ = false;
     void reset();
     void compile_regex(const std::string& pattern);
     void rebuild_special_index();
