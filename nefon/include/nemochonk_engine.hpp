@@ -2858,7 +2858,7 @@ private:
         int block, wide, chunk, lora_idx, lora_variant, cublas_mode;
         bool decensor, dec_valid, think, fp24, hoist, half, full;
         bool k3, direct_i8, w1_i8, w2_i8, w2_i8_215_unified, atomic_y, shexp_par, hot_tier;
-        bool moe_atomic_y, mr_i8, compact;
+        bool moe_atomic_y, mr_i8, compact, w94_opt;
         uint64_t dec_hi, dec_lo;
         std::array<const void*, 10> bindings;
         bool operator==(const SbFfnGraphKey&) const = default;

@@ -107,10 +107,31 @@ __device__ __forceinline__ T* scalar(T* p) {
     return p;
 }
 
+// W94-T3: Pure-LDS CTA barrier for kernels whose synchronized traffic is strictly __shared__ LDS
+// (all global inputs read-only or thread-disjoint). Emits workgroup-local fences + s_barrier without
+// buffer_gl0_inv or barrier-forced vmcnt(0)/vscnt(0) stalls on gfx11/gfx12.
+template <bool LDS_BAR = false>
+__device__ __forceinline__ void cta_lds_barrier() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(NEFON_HIP_WMMA_GFX11) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (LDS_BAR) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+        __builtin_amdgcn_s_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+        return;
+    }
+#endif
+    __syncthreads();
+}
+
 // Rows [m0, m1), called by all 256 lanes of a workgroup. __restrict__ tells the compiler that a store to the streams cannot
-// change a later load.
-template <bool HAS_OUT2>
-__device__ __forceinline__ void run_rows(
+// change a later load. Unified across write-only, 1-output, and 2-output modes via wave-uniform flags so producers with
+// HAS_TAIL=true emit 1 copy of the IT=3 x R=3 FP24 pack/unpack body instead of 3 (~15 KiB smaller L0-I$ footprint) while
+// issuing all IT=3 x R=3 stream loads concurrently with 0-ULP identical arithmetic.
+template <bool LDS_BAR = false>
+__device__ __forceinline__ void run_rows_unified(
     uint16_t* __restrict__ streams_hi, uint8_t* __restrict__ streams_lo,
     const float* __restrict__ update, const float* __restrict__ extra_update,
     const float* __restrict__ write_logit, const float* __restrict__ retention_logit, float max_forget,
@@ -119,6 +140,8 @@ __device__ __forceinline__ void run_rows(
     int m0, int m1, int H, float eps)
 {
     constexpr int R = kWideResTailStreams, IT = 3, W = kWideResTailH;
+    const bool has_out1 = uniform_i32(out1 != nullptr ? 1 : 0) != 0;
+    const bool has_out2 = has_out1 && (uniform_i32((out2 != nullptr && read_logit2 != nullptr) ? 1 : 0) != 0);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     // One lane holds 4 values: 16 bytes of float, 8 bytes of the high plane, 4 bytes of the low plane.
     const uint32_t o16 = static_cast<uint32_t>(tid) << 4, o8 = static_cast<uint32_t>(tid) << 3, o4 = static_cast<uint32_t>(tid) << 2;
@@ -126,14 +149,15 @@ __device__ __forceinline__ void run_rows(
     __shared__ float s_red1[8];
     __shared__ float s_red2[8];
     if (tid < R) {
-        const float w = load<float>(write_logit, tid * 4u, 0), r = load<float>(retention_logit, tid * 4u, 0), a = load<float>(read_logit1, tid * 4u, 0);
-        const float b = HAS_OUT2 ? load<float>(read_logit2, tid * 4u, 0) : 0.0f;
+        const float w = load<float>(write_logit, tid * 4u, 0), r = load<float>(retention_logit, tid * 4u, 0);
+        const float a = has_out1 ? load<float>(read_logit1, tid * 4u, 0) : 0.0f;
+        const float b = has_out2 ? load<float>(read_logit2, tid * 4u, 0) : 0.0f;
         s_gate[0][tid] = 2.0f * sigmoid(w);
         s_gate[1][tid] = 1.0f - max_forget * sigmoid_neg(r);
-        s_gate[2][tid] = sigmoid(a);
-        s_gate[3][tid] = HAS_OUT2 ? sigmoid(b) : 0.0f;
+        s_gate[2][tid] = has_out1 ? sigmoid(a) : 0.0f;
+        s_gate[3][tid] = has_out2 ? sigmoid(b) : 0.0f;
     }
-    __syncthreads();
+    cta_lds_barrier<LDS_BAR>();
     float g[4][R];
 #pragma unroll
     for (int k = 0; k < 4; ++k)
@@ -180,126 +204,59 @@ __device__ __forceinline__ void run_rows(
                 pack(upd, h[it][s], l[it][s]);
                 store<ushort4>(hi + s * W, o8, (it - 1) * 2048, h[it][s]);
                 store<uchar4>(lo + s * W, o4, it * 1024, l[it][s]);
-                a.x = fmaf(g[2][s], upd.x, a.x); a.y = fmaf(g[2][s], upd.y, a.y);
-                a.z = fmaf(g[2][s], upd.z, a.z); a.w = fmaf(g[2][s], upd.w, a.w);
-                if constexpr (HAS_OUT2) {
+                if (has_out1) {
+                    a.x = fmaf(g[2][s], upd.x, a.x); a.y = fmaf(g[2][s], upd.y, a.y);
+                    a.z = fmaf(g[2][s], upd.z, a.z); a.w = fmaf(g[2][s], upd.w, a.w);
+                }
+                if (has_out2) {
                     b.x = fmaf(g[3][s], upd.x, b.x); b.y = fmaf(g[3][s], upd.y, b.y);
                     b.z = fmaf(g[3][s], upd.z, b.z); b.w = fmaf(g[3][s], upd.w, b.w);
                 }
             }
             mix1[it] = a;
             mix2[it] = b;
-            sq1 = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sq1))));
-            if constexpr (HAS_OUT2) sq2 = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, sq2))));
+            if (has_out1) sq1 = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sq1))));
+            if (has_out2) sq2 = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, sq2))));
         }
+        if (!has_out1) continue;
         // 3. ask for the norm weights, their latency hides behind the sums
         float4 nw1[IT], nw2[IT];
 #pragma unroll
         for (int it = 0; it < IT; ++it) {
             nw1[it] = norm_w1 ? load<float4>(scalar(norm_w1 + it * 1024), o16, 0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-            nw2[it] = (HAS_OUT2 && norm_w2) ? load<float4>(scalar(norm_w2 + it * 1024), o16, 0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            nw2[it] = (has_out2 && norm_w2) ? load<float4>(scalar(norm_w2 + it * 1024), o16, 0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         }
         sq1 = reduce_sum(sq1);
-        if constexpr (HAS_OUT2) sq2 = reduce_sum(sq2);
+        if (has_out2) sq2 = reduce_sum(sq2);
         if (lane == 0) { s_red1[warp] = sq1; s_red2[warp] = sq2; }
-        __syncthreads();
+        cta_lds_barrier<LDS_BAR>();
         if (warp == 0) {
             const float t1 = reduce_sum((lane < 8) ? s_red1[lane] : 0.0f);
-            const float t2 = HAS_OUT2 ? reduce_sum((lane < 8) ? s_red2[lane] : 0.0f) : 0.0f;
+            const float t2 = has_out2 ? reduce_sum((lane < 8) ? s_red2[lane] : 0.0f) : 0.0f;
             if (lane == 0) {
                 s_red1[0] = rsqrtf(t1 / static_cast<float>(H) + eps);
-                if constexpr (HAS_OUT2) s_red2[0] = rsqrtf(t2 / static_cast<float>(H) + eps);
+                if (has_out2) s_red2[0] = rsqrtf(t2 / static_cast<float>(H) + eps);
             }
         }
-        __syncthreads();
-        const float i1 = uniform(s_red1[0]), i2 = HAS_OUT2 ? uniform(s_red2[0]) : 0.0f;
+        cta_lds_barrier<LDS_BAR>();
+        const float i1 = uniform(s_red1[0]), i2 = has_out2 ? uniform(s_red2[0]) : 0.0f;
         // 4. normalised inputs of the next block
 #pragma unroll
         for (int it = 0; it < IT; ++it) {
             store<float4>(scalar(out1 + tok + it * 1024), o16, 0, make_float4(
                 mix1[it].x * i1 * nw1[it].x, mix1[it].y * i1 * nw1[it].y, mix1[it].z * i1 * nw1[it].z, mix1[it].w * i1 * nw1[it].w));
-            if constexpr (HAS_OUT2)
+            if (has_out2)
                 store<float4>(scalar(out2 + tok + it * 1024), o16, 0, make_float4(
                     mix2[it].x * i2 * nw2[it].x, mix2[it].y * i2 * nw2[it].y, mix2[it].z * i2 * nw2[it].z, mix2[it].w * i2 * nw2[it].w));
         }
-        if (m + 1 < m1) __syncthreads(); // s_red1/2 are reused by the next row
+        if (m + 1 < m1) cta_lds_barrier<LDS_BAR>(); // s_red1/2 are reused by the next row
     }
 }
 
-// Wave-82 Patch-J G2: stream update only (no mix / norm / out stores). Same loads and per-element
-// arithmetic order as wide_res_write_f4_fp24_kernel<3, false>, so the FP24 planes are bit-identical.
-__device__ __forceinline__ void write_only_rows(
-    uint16_t* __restrict__ streams_hi, uint8_t* __restrict__ streams_lo,
-    const float* __restrict__ update, const float* __restrict__ extra_update,
-    const float* __restrict__ write_logit, const float* __restrict__ retention_logit, float max_forget,
-    int m0, int m1)
-{
-    constexpr int R = kWideResTailStreams, IT = 3, W = kWideResTailH;
-    const int tid = threadIdx.x;
-    const uint32_t o16 = static_cast<uint32_t>(tid) << 4, o8 = static_cast<uint32_t>(tid) << 3, o4 = static_cast<uint32_t>(tid) << 2;
-    __shared__ float s_gate[2][R];
-    if (tid < R) {
-        const float w = load<float>(write_logit, tid * 4u, 0), r = load<float>(retention_logit, tid * 4u, 0);
-        s_gate[0][tid] = 2.0f * sigmoid(w);
-        s_gate[1][tid] = 1.0f - max_forget * sigmoid_neg(r);
-    }
-    __syncthreads();
-    float g[2][R];
-#pragma unroll
-    for (int k = 0; k < 2; ++k)
-#pragma unroll
-        for (int s = 0; s < R; ++s) g[k][s] = uniform(s_gate[k][s]);
-    for (int m = m0; m < m1; ++m) {
-        const size_t tok = static_cast<size_t>(m) * W;
-        uint16_t* const hi = scalar(streams_hi + tok * R + 1024);
-        uint8_t* const lo = scalar(streams_lo + tok * R);
-        const float* const pu = scalar(update + tok + 1024);
-        const float* const pe = extra_update ? scalar(extra_update + tok + 1024) : nullptr;
-        float4 u[IT], eu[IT];
-        ushort4 h[IT][R];
-        uchar4 l[IT][R];
-#pragma unroll
-        for (int it = 0; it < IT; ++it) {
-            u[it] = load<float4>(it < 2 ? pu : pu + 1024, o16, it < 2 ? (it - 1) * 4096 : 0);
-            eu[it] = pe ? load<float4>(it < 2 ? pe : pe + 1024, o16, it < 2 ? (it - 1) * 4096 : 0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
-#pragma unroll
-        for (int s = 0; s < R; ++s) {
-#pragma unroll
-            for (int it = 0; it < IT; ++it) {
-                h[it][s] = load<ushort4>(hi + s * W, o8, (it - 1) * 2048);
-                l[it][s] = load<uchar4>(lo + s * W, o4, it * 1024);
-            }
-        }
-#pragma unroll
-        for (int it = 0; it < IT; ++it) {
-            float4 x = u[it];
-            if (pe) { x.x += eu[it].x; x.y += eu[it].y; x.z += eu[it].z; x.w += eu[it].w; }
-#pragma unroll
-            for (int s = 0; s < R; ++s) {
-                const float4 old = unpack(h[it][s], l[it][s]);
-                const float4 upd = make_float4(
-                    fmaf(old.x, g[1][s], x.x * g[0][s]), fmaf(old.y, g[1][s], x.y * g[0][s]),
-                    fmaf(old.z, g[1][s], x.z * g[0][s]), fmaf(old.w, g[1][s], x.w * g[0][s]));
-                pack(upd, h[it][s], l[it][s]);
-                store<ushort4>(hi + s * W, o8, (it - 1) * 2048, h[it][s]);
-                store<uchar4>(lo + s * W, o4, it * 1024, l[it][s]);
-            }
-        }
-    }
-}
-
+template <bool LDS_BAR = false>
 __device__ __forceinline__ void run(const WideResTail& t, int m0, int m1) {
-    if (!t.out1) {
-        write_only_rows(t.streams_hi, t.streams_lo, t.update, t.extra_update, t.write_logit, t.retention_logit, t.max_forget, m0, m1);
-        return;
-    }
-    if (t.out2 && t.read_logit2)
-        run_rows<true>(t.streams_hi, t.streams_lo, t.update, t.extra_update, t.write_logit, t.retention_logit, t.max_forget,
-                       t.read_logit1, t.norm_w1, t.out1, t.read_logit2, t.norm_w2, t.out2, m0, m1, t.H, t.eps);
-    else
-        run_rows<false>(t.streams_hi, t.streams_lo, t.update, t.extra_update, t.write_logit, t.retention_logit, t.max_forget,
-                        t.read_logit1, t.norm_w1, t.out1, nullptr, nullptr, nullptr, m0, m1, t.H, t.eps);
+    run_rows_unified<LDS_BAR>(t.streams_hi, t.streams_lo, t.update, t.extra_update, t.write_logit, t.retention_logit, t.max_forget,
+                              t.read_logit1, t.norm_w1, t.out1, t.read_logit2, t.norm_w2, t.out2, m0, m1, t.H, t.eps);
 }
 
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__CUDACC__) || defined(__HIPCC__) || defined(HF_WIDE_RES_FUSED_CPU_TEST)

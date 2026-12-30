@@ -314,11 +314,13 @@ int run_preflight_only(const CliArgs& args) {
     } while (0)
 
 struct ShmMapping {
-    int      fd       = -1;
-    uint8_t* ptr      = nullptr;
-    size_t   bytes    = 0;
-    bool     mlocked  = false;
-    bool     reg_host = false;
+    int         fd          = -1;
+    uint8_t*    ptr         = nullptr;
+    size_t      bytes       = 0;
+    bool        mlocked     = false;
+    bool        reg_host    = false;
+    bool        owns_unlink = false;
+    std::string path;
 
     void close() noexcept {
         if (reg_host && ptr) {
@@ -336,6 +338,10 @@ struct ShmMapping {
         if (fd >= 0) {
             ::close(fd);
             fd = -1;
+        }
+        if (owns_unlink && !path.empty()) {
+            (void)::unlink(path.c_str());
+            owns_unlink = false;
         }
     }
     ~ShmMapping() { close(); }
@@ -598,6 +604,10 @@ int main(int argc, char** argv) {
     if (args.preflight_only) {
         return run_preflight_only(args);
     }
+    if (args.no_persistent && !args.rtt_bench) {
+        std::fprintf(stderr, "Error: --no-persistent is only supported with --rtt-bench.\n");
+        return 1;
+    }
 
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
@@ -629,14 +639,21 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Open & mlock /dev/shm region.
+    // Open & mlock /dev/shm region (W94-T1 P1-6: O_NOFOLLOW + S_ISREG check + unlink on close).
     ShmMapping shm;
     shm.bytes = Pro7ShmLayout::kTotalBytes;
-    shm.fd = ::open(args.shm_name.c_str(), O_RDWR | O_CREAT, 0600);
+    shm.path = args.shm_name;
+    shm.fd = ::open(args.shm_name.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (shm.fd < 0) {
         std::fprintf(stderr, "Failed to open shm %s: %s\n", args.shm_name.c_str(), std::strerror(errno));
         return 2;
     }
+    struct stat st_shm{};
+    if (::fstat(shm.fd, &st_shm) != 0 || !S_ISREG(st_shm.st_mode)) {
+        std::fprintf(stderr, "Refusing non-regular shm path %s\n", args.shm_name.c_str());
+        return 2;
+    }
+    shm.owns_unlink = true;
     (void)::fchmod(shm.fd, 0600);
     if (::ftruncate(shm.fd, static_cast<off_t>(shm.bytes)) != 0) {
         std::fprintf(stderr, "ftruncate failed: %s\n", std::strerror(errno));
@@ -708,18 +725,23 @@ int main(int argc, char** argv) {
     PRO7_HIP_CHECK(hipMemcpy(d_state_dev, &d_state, sizeof(Pro7DeviceState), hipMemcpyHostToDevice));
 
     hipStream_t stream = nullptr;
+    hipStream_t copy_stream = nullptr;
     int least_prio = 0, greatest_prio = 0;
     (void)hipDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
     PRO7_HIP_CHECK(hipStreamCreateWithPriority(&stream, hipStreamNonBlocking, greatest_prio));
+    // W94-T1 P0-1: dedicated non-blocking H2D copy stream so AppendKvChunk never deadlocks behind
+    // the infinite persistent polling kernel on `stream`.
+    PRO7_HIP_CHECK(hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking));
 
     int rc = 0;
     if (args.rtt_bench) {
         rc = run_rtt_bench(args, mailbox, qo_cmd_host, qo_rsp_host, shm_qo_ptr,
                            zero_copy_active, d_append_slab, d_state_dev, stream, tick_ns);
     } else {
-        // Full HBM2 static arena allocation.
+        // Full HBM2 static arena allocation (W94-T1 P0-4/P1-1: zero-init + 0xFF sp_index before READY).
         uint8_t* d_arena = nullptr;
         PRO7_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_arena), layout.aligned_total_bytes));
+        PRO7_HIP_CHECK(hipMemset(d_arena, 0, layout.aligned_total_bytes));
         for (uint32_t l = 0; l < kDsaLayers; ++l) {
             auto& lp = d_state.layers[l];
             lp.k4v2 = d_arena + layout.layer_k4v2_off(l);
@@ -733,6 +755,9 @@ int main(int argc, char** argv) {
             lp.skv_slots = static_cast<uint32_t>(layout.skv_slots_per_layer);
             lp.sp_table_cap = static_cast<uint32_t>(layout.sp_table_cap_per_layer);
             lp.n_blocks = static_cast<uint32_t>(layout.box64_blocks_per_layer);
+            if (lp.sp_index && lp.sp_table_cap > 0u) {
+                PRO7_HIP_CHECK(hipMemset(lp.sp_index, 0xFF, uint64_t{lp.sp_table_cap} * sizeof(uint32_t)));
+            }
         }
         PRO7_HIP_CHECK(hipMemcpy(d_state_dev, &d_state, sizeof(Pro7DeviceState), hipMemcpyHostToDevice));
 
@@ -750,35 +775,7 @@ int main(int argc, char** argv) {
 
         uint64_t gpu_tail = 0;
         uint64_t gpu_rsp_head = 0;
-        while (!g_stop_requested.load(std::memory_order_acquire) &&
-               hdr->shutdown_flag.load(std::memory_order_acquire) == 0u) {
-            Pro7CmdDesc cmd{};
-            if (cmd_ring->try_pop(cmd)) {
-                if (!validate_cmd(cmd, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes, layout.max_tokens)) {
-                    Pro7RspDesc bad{};
-                    bad.seq = cmd.seq;
-                    bad.layer = cmd.layer;
-                    bad.status = static_cast<uint32_t>(Pro7Status::BadDesc);
-                    sign_rsp(bad);
-                    while (!rsp_ring->try_push(bad)) cpu_pause();
-                    continue;
-                }
-                const auto op = static_cast<Pro7Opcode>(cmd.opcode);
-                if (op == Pro7Opcode::AppendKvChunk && cmd.payload_bytes > 0u) {
-                    (void)hipMemcpyAsync(d_append_slab + cmd.payload_offset,
-                                         shm_app_ptr + cmd.payload_offset,
-                                         cmd.payload_bytes, hipMemcpyHostToDevice, stream);
-                } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk ||
-                            op == Pro7Opcode::PingRttBench) && cmd.payload_bytes > 0u) {
-                    std::memcpy(qo_cmd_host + cmd.payload_offset,
-                                shm_qo_ptr + cmd.payload_offset, cmd.payload_bytes);
-                }
-                mailbox->cmd_slots[gpu_tail & 63ull] = cmd;
-                cpu_sfence();
-                std::atomic_ref<uint64_t>(mailbox->gpu_cmd_tail).store(gpu_tail + 1ull, std::memory_order_release);
-                ++gpu_tail;
-                if (op == Pro7Opcode::Shutdown) break;
-            }
+        auto drain_gpu_responses = [&]() {
             while (std::atomic_ref<uint64_t>(mailbox->gpu_rsp_tail).load(std::memory_order_acquire) > gpu_rsp_head) {
                 const Pro7RspDesc rsp = mailbox->rsp_slots[gpu_rsp_head & 63ull];
                 if (rsp.payload_bytes > 0u &&
@@ -790,14 +787,81 @@ int main(int argc, char** argv) {
                 while (!rsp_ring->try_push(rsp)) cpu_pause();
                 ++gpu_rsp_head;
             }
+        };
+
+        while (!g_stop_requested.load(std::memory_order_acquire) &&
+               hdr->shutdown_flag.load(std::memory_order_acquire) == 0u) {
+            Pro7CmdDesc cmd{};
+            if (cmd_ring->try_pop(cmd)) {
+                const auto op = static_cast<Pro7Opcode>(cmd.opcode);
+                const bool dual_mismatch =
+                    (op == Pro7Opcode::AppendKvChunk) &&
+                    (((cmd.flags & kPro7FlagDualK8v8) != 0u) != args.dual_k8v8);
+                if (dual_mismatch ||
+                    !validate_cmd(cmd, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes, layout.max_tokens)) {
+                    Pro7RspDesc bad{};
+                    bad.seq = cmd.seq;
+                    bad.layer = cmd.layer;
+                    bad.status = static_cast<uint32_t>(Pro7Status::BadDesc);
+                    sign_rsp(bad);
+                    while (!rsp_ring->try_push(bad)) cpu_pause();
+                    continue;
+                }
+                // W94-T1 P1-3: enforce gpu_cmd_head backpressure so we never overwrite unread mailbox slots.
+                while ((gpu_tail - std::atomic_ref<uint64_t>(mailbox->gpu_cmd_head).load(std::memory_order_acquire)) >= 64ull) {
+                    drain_gpu_responses();
+                    if (g_stop_requested.load(std::memory_order_acquire)) break;
+                    cpu_pause();
+                }
+                if (g_stop_requested.load(std::memory_order_acquire)) break;
+
+                if (op == Pro7Opcode::AppendKvChunk && cmd.payload_bytes > 0u) {
+                    // W94-T1 P0-1: copy on dedicated copy_stream and synchronize BEFORE publishing gpu_cmd_tail!
+                    const hipError_t ce = hipMemcpyAsync(
+                        d_append_slab + cmd.payload_offset,
+                        shm_app_ptr + cmd.payload_offset,
+                        cmd.payload_bytes, hipMemcpyHostToDevice, copy_stream);
+                    const hipError_t se = (ce == hipSuccess) ? hipStreamSynchronize(copy_stream) : ce;
+                    if (se != hipSuccess) {
+                        Pro7RspDesc err_rsp{};
+                        err_rsp.seq = cmd.seq;
+                        err_rsp.layer = cmd.layer;
+                        err_rsp.status = static_cast<uint32_t>(Pro7Status::InternalErr);
+                        sign_rsp(err_rsp);
+                        while (!rsp_ring->try_push(err_rsp)) cpu_pause();
+                        continue;
+                    }
+                } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk ||
+                            op == Pro7Opcode::PingRttBench) && cmd.payload_bytes > 0u) {
+                    std::memcpy(qo_cmd_host + cmd.payload_offset,
+                                shm_qo_ptr + cmd.payload_offset, cmd.payload_bytes);
+                }
+                mailbox->cmd_slots[gpu_tail & 63ull] = cmd;
+                cpu_sfence();
+                std::atomic_ref<uint64_t>(mailbox->gpu_cmd_tail).store(gpu_tail + 1ull, std::memory_order_release);
+                ++gpu_tail;
+                if (op == Pro7Opcode::Shutdown) {
+                    // W94-T1 P1-3: flush all pending responses including Shutdown ACK before breaking!
+                    while (gpu_rsp_head < gpu_tail && !g_stop_requested.load(std::memory_order_acquire)) {
+                        drain_gpu_responses();
+                        cpu_pause();
+                    }
+                    break;
+                }
+            }
+            drain_gpu_responses();
             cpu_pause();
         }
 
+        hdr->ready_flag.store(0u, std::memory_order_release);
         std::atomic_ref<uint32_t>(mailbox->stop_flag).store(1u, std::memory_order_release);
+        (void)hipStreamSynchronize(copy_stream);
         (void)hipStreamSynchronize(stream);
+        drain_gpu_responses();
         (void)hipFree(d_arena);
     }
 
+    (void)hipStreamDestroy(copy_stream);
     (void)hipStreamDestroy(stream);
     (void)hipFree(d_state_dev);
     free_device_state(d_state);

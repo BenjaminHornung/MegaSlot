@@ -1275,6 +1275,8 @@ inline const std::vector<Spec>& registry() {
                         "W45-2: 1-subtile V2 gather lookahead inside FAST_K4 WMMA FA2 prefill kernel (default 1; 0=non-lookahead; legacy alias: NEFON_DSA_MQA_WMMA_FAST_K4_VLOOKAHEAD)"),
         detail::mk_bool("NEFON_DSA_PREFILL_MQA_W93_WMMA", "0",
                         "W92-P3: opt-in 0-ULP gfx1100 MQA prefill kernel (V<=96 7 CTAs/WGP, 0 buffer_gl0_inv, 0 ds_swizzle, DPP xor1, permlanex16 xor16, 8-sub V2 burst, 0-way s_vt[8][34][16]; default 0 = legacy)"),
+        detail::mk_bool("NEFON_PREFILL_W94_OPT", "0",
+                        "W94-T3: opt-in prefill 7K-wall ISA opts (MoE W2 out_mode=3 hardware global_atomic_add_f32 replacing CAS retry loops [FTZ on subnormals, RNE on normals]; OpusK2 V2_INLINE Q8R/Q12 pure-LDS barriers; wide_res run_rows/f4_fp24 pure-LDS barriers; default 0 = legacy)"),
         detail::mk_int("NEFON_MTP_DENSE_FP8", "0", 0, 2,
                        "W45-3: opt-in MXFP8 conversion for BF16 MTP dense weights (0=BF16 legacy, 1=routed_down+up, 2=+gate+idx_wk)"),
         // ---- Wave-46C: Opus-K2 0-ULP sample-4K / wave-packed rescore + iu8 BM256 2-pass epilogue ----

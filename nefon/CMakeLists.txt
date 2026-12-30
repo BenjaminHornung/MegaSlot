@@ -2217,6 +2217,15 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w93_mqa_wmma_cpu COMMAND test_w93_mqa_wmma_cpu)
 
+    # CPU-only: W94-T3 Prefill 7K-wall ISA opts (MoE W2 global_atomic_add_f32, OpusK2 & wide_res pure-LDS barriers).
+    add_executable(test_w94_prefill_7k_wall_cpu tests/test_w94_prefill_7k_wall_cpu.cpp)
+    target_include_directories(test_w94_prefill_7k_wall_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_definitions(test_w94_prefill_7k_wall_cpu PRIVATE
+        W94_SRC_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME test_w94_prefill_7k_wall_cpu COMMAND test_w94_prefill_7k_wall_cpu)
+
     # CPU-only: Wave-90 Track 1 Hot-VRAM 335K-501K DSA indexer/MQA rocket (NEFON_DSA_HOT_DECODE_W90_OPT).
     add_executable(test_w90_hot_vram_dsa_idx_mqa_cpu tests/test_w90_hot_vram_dsa_idx_mqa_cpu.cpp)
     target_include_directories(test_w90_hot_vram_dsa_idx_mqa_cpu PRIVATE
@@ -2250,6 +2259,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     target_link_libraries(test_w92_moe_w2_dyn_lds_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w92_moe_w2_dyn_lds_cpu COMMAND test_w92_moe_w2_dyn_lds_cpu)
+
+    # CPU-only: Wave-94 Track 2 Active-LoRA L0-I$ shrink + MTP-4b stack composition matrix.
+    add_executable(test_w94_lora_l0i_mtp_compose_cpu tests/test_w94_lora_l0i_mtp_compose_cpu.cpp)
+    target_include_directories(test_w94_lora_l0i_mtp_compose_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w94_lora_l0i_mtp_compose_cpu COMMAND test_w94_lora_l0i_mtp_compose_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

@@ -7963,10 +7963,25 @@ __device__ __forceinline__ void exl3_w54_k2_decode(
     p3 = exl3_mul1_direct_u8_pair<true, false>(v << 14, v);
 }
 
+// W94-T3: Hardware global_atomic_add_f32 for plain coarse-grained VRAM (mirrors
+// nemochonk_moe_pool_internal.cuh::nc_exl3_atomic_add_vram). Eliminates the 64 software
+// global_atomic_cmpswap_b32 retry loops + 64 global_load_b32 pre-reads + 128 vmcnt(0) stalls
+// per MoE W2 epilogue. Denormals are flushed to zero (FTZ); normal FP32 uses RNE.
+template <bool FAST_F32_ATOMIC>
+__device__ __forceinline__ void exl3_w94_atomic_add_y(float* p, float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (FAST_F32_ATOMIC) {
+        (void)unsafeAtomicAdd(p, v);
+        return;
+    }
+#endif
+    (void)atomicAdd(p, v);
+}
+
 // Wave-73 / Wave-76B: Shared body for K_BITS=15 and K_BITS=2 routed-MoE W2 IU8 (BM=256 / BM=128).
 // filter_bits == 0 accepts every expert in the plan; filter_bits in {2, 15} processes only experts
 // whose w2_bits matches so mixed w2_mode == 215 layers run two disjoint zero-overhead passes.
-template <int K_BITS, bool INTERLEAVE, bool PER_KB = false, bool FOLD = false, int BM = 256, bool W91_RING = false>
+template <int K_BITS, bool INTERLEAVE, bool PER_KB = false, bool FOLD = false, int BM = 256, bool W91_RING = false, bool FAST_F32_ATOMIC = false>
 __device__ __forceinline__ void exl3_moe_w2_iu8_bm256_body(
     const uint8_t* __restrict__ a1_q_blk,
     const int32_t* __restrict__ num_uniq,
@@ -8550,10 +8565,10 @@ __device__ __forceinline__ void exl3_moe_w2_iu8_bm256_body(
                                 if (out_mode == 3) {
                                     const float wt = __ldg(topk_w + pair_w);
                                     float* y = partials + static_cast<size_t>(pair_w / K) * L + bn + col4;
-                                    atomicAdd(y + 0, v0 * wt);
-                                    atomicAdd(y + 1, v1 * wt);
-                                    atomicAdd(y + 2, v2 * wt);
-                                    atomicAdd(y + 3, v3 * wt);
+                                    exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 0, v0 * wt);
+                                    exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 1, v1 * wt);
+                                    exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 2, v2 * wt);
+                                    exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 3, v3 * wt);
                                 } else {
                                     const size_t dst_off = static_cast<size_t>(pair_w) * L + bn + col4;
                                     const half2 o[2] = {__floats2half2_rn(v0, v1), __floats2half2_rn(v2, v3)};
@@ -8646,10 +8661,10 @@ __device__ __forceinline__ void exl3_moe_w2_iu8_bm256_body(
                             if (out_mode == 3) {
                                 const float wt = __ldg(topk_w + pair_w);
                                 float* y = partials + static_cast<size_t>(pair_w / K) * L + bn + col4;
-                                atomicAdd(y + 0, v0 * wt);
-                                atomicAdd(y + 1, v1 * wt);
-                                atomicAdd(y + 2, v2 * wt);
-                                atomicAdd(y + 3, v3 * wt);
+                                exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 0, v0 * wt);
+                                exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 1, v1 * wt);
+                                exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 2, v2 * wt);
+                                exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 3, v3 * wt);
                             } else {
                                 const size_t dst_off = static_cast<size_t>(pair_w) * L + bn + col4;
                                 const half2 o[2] = {__floats2half2_rn(v0, v1), __floats2half2_rn(v2, v3)};
@@ -8676,7 +8691,7 @@ __device__ __forceinline__ void exl3_moe_w2_iu8_bm256_body(
     }
 }
 
-template <bool INTERLEAVE, bool PER_KB = false, bool FOLD = false, int BM = 256>
+template <bool INTERLEAVE, bool PER_KB = false, bool FOLD = false, int BM = 256, bool FAST_F32_ATOMIC = false>
 __global__ __launch_bounds__((BM == 256 && PER_KB && !FOLD) ? 1024 : 512, (BM == 256 && PER_KB) ? 1 : 2)
 void exl3_moe_w2_iu8_bm256_k15_kernel(
     const uint8_t* __restrict__ a1_q_blk,
@@ -8699,13 +8714,13 @@ void exl3_moe_w2_iu8_bm256_k15_kernel(
     size_t off_w2_bits = 0,
     int filter_bits = 0
 ) {
-    exl3_moe_w2_iu8_bm256_body<15, INTERLEAVE, PER_KB, FOLD, BM>(
+    exl3_moe_w2_iu8_bm256_body<15, INTERLEAVE, PER_KB, FOLD, BM, false, FAST_F32_ATOMIC>(
         a1_q_blk, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs,
         tile_m, experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
         partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
 }
 
-template <bool INTERLEAVE, bool PER_KB = false, bool FOLD = false, int BM = 256>
+template <bool INTERLEAVE, bool PER_KB = false, bool FOLD = false, int BM = 256, bool FAST_F32_ATOMIC = false>
 __global__ __launch_bounds__((BM == 256 && PER_KB && !FOLD) ? 1024 : 512, (BM == 256 && PER_KB) ? 1 : 2)
 void exl3_moe_w2_iu8_bm256_k2_kernel(
     const uint8_t* __restrict__ a1_q_blk,
@@ -8728,7 +8743,7 @@ void exl3_moe_w2_iu8_bm256_k2_kernel(
     size_t off_w2_bits = 0,
     int filter_bits = 0
 ) {
-    exl3_moe_w2_iu8_bm256_body<2, INTERLEAVE, PER_KB, FOLD, BM>(
+    exl3_moe_w2_iu8_bm256_body<2, INTERLEAVE, PER_KB, FOLD, BM, false, FAST_F32_ATOMIC>(
         a1_q_blk, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs,
         tile_m, experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
         partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
@@ -8737,7 +8752,7 @@ void exl3_moe_w2_iu8_bm256_k2_kernel(
 // Wave-91 Track 3 (W91-P1): Dedicated pure-rate W2 IU8 kernels with W89-style Zero-Copy
 // bank-colored A[3]/B[2][4] ring, 512T, min_warps_per_eu=8 (2 CTAs/WGP, <=192V),
 // PER_KB=false / FOLD=false (pure INT32 K-loop), BM=128 LDS=32,768 B.
-template <bool INTERLEAVE, int BM>
+template <bool INTERLEAVE, int BM, bool FAST_F32_ATOMIC = false>
 __global__ __launch_bounds__(512, 8)
 void exl3_moe_w91_w2_iu8_k15_kernel(
     const uint8_t* __restrict__ a1_q_blk,
@@ -8761,13 +8776,13 @@ void exl3_moe_w91_w2_iu8_k15_kernel(
     int filter_bits = 0
 ) {
     static_assert(BM == 256 || BM == 128, "W91 W2 IU8 supports BM=256 and BM=128");
-    exl3_moe_w2_iu8_bm256_body<15, INTERLEAVE, false, false, BM, true>(
+    exl3_moe_w2_iu8_bm256_body<15, INTERLEAVE, false, false, BM, true, FAST_F32_ATOMIC>(
         a1_q_blk, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs,
         tile_m, experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
         partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
 }
 
-template <bool INTERLEAVE, int BM>
+template <bool INTERLEAVE, int BM, bool FAST_F32_ATOMIC = false>
 __global__ __launch_bounds__(512, 8)
 void exl3_moe_w91_w2_iu8_k2_kernel(
     const uint8_t* __restrict__ a1_q_blk,
@@ -8791,7 +8806,7 @@ void exl3_moe_w91_w2_iu8_k2_kernel(
     int filter_bits = 0
 ) {
     static_assert(BM == 256 || BM == 128, "W91 W2 IU8 supports BM=256 and BM=128");
-    exl3_moe_w2_iu8_bm256_body<2, INTERLEAVE, false, false, BM, true>(
+    exl3_moe_w2_iu8_bm256_body<2, INTERLEAVE, false, false, BM, true, FAST_F32_ATOMIC>(
         a1_q_blk, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs,
         tile_m, experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
         partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
@@ -9046,7 +9061,7 @@ void exl3_moe_w2_iu8_215_quant_inplace_kernel(
     }
 }
 
-template <int BM, bool INTERLEAVE>
+template <int BM, bool INTERLEAVE, bool FAST_F32_ATOMIC = false>
 __global__ __launch_bounds__((BM == 64) ? 256 : 512, (BM == 64) ? 10 : 8)
 void exl3_moe_w2_iu8_215_unified_kernel(
     const uint8_t* __restrict__ a1_q_blk,
@@ -9429,10 +9444,10 @@ void exl3_moe_w2_iu8_215_unified_kernel(
                                 if (out_mode == 3) {
                                     const float wt = __ldg(topk_w + pair_w);
                                     float* y = partials + static_cast<size_t>(pair_w / K) * L + bn + col4;
-                                    atomicAdd(y + 0, v0 * wt);
-                                    atomicAdd(y + 1, v1 * wt);
-                                    atomicAdd(y + 2, v2 * wt);
-                                    atomicAdd(y + 3, v3 * wt);
+                                    exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 0, v0 * wt);
+                                    exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 1, v1 * wt);
+                                    exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 2, v2 * wt);
+                                    exl3_w94_atomic_add_y<FAST_F32_ATOMIC>(y + 3, v3 * wt);
                                 } else {
                                     const size_t dst_off = static_cast<size_t>(pair_w) * L + bn + col4;
                                     const half2 o[2] = {__floats2half2_rn(v0, v1), __floats2half2_rn(v2, v3)};
@@ -10432,6 +10447,14 @@ void exl3_moe_w1_iu8_bm64_k2_kernel(
 // test, factored out so nemochonk_moe_pool.cu can decide BEFORE it launches W1 whether the fused
 // INT8 W1 epilogue is safe. The launcher below calls this very function, so the producer and the
 // consumer can never disagree about whether a1_rot holds INT8 or FP16.
+static inline bool exl3_prefill_w94_opt_enabled() {
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_PREFILL_W94_OPT");
+        return (s && s[0] != '\0' && s[0] != '0');
+    }();
+    return en;
+}
+
 bool exl3_moe_w2_iu8_bm256_eligible(
     int FF, int L, int E, int grid_u, int out_mode, bool has_topk_w, int K
 ) noexcept {
@@ -10495,9 +10518,20 @@ bool launch_exl3_moe_w2_iu8_bm256(
     }
 
     const dim3 g_grid(L >> 7, static_cast<unsigned>(grid_u));
+    const bool w94_fast_atomic = (out_mode == 3) && exl3_prefill_w94_opt_enabled();
     const auto launch_gemm = [&]<bool INTERLEAVE, bool PER_KB, bool FOLD = false>() {
         constexpr int threads = PER_KB && !FOLD ? 1024 : 512;
-        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, FOLD, 256><<<g_grid, threads, 0, stream>>>(
+        if constexpr (!FOLD) {
+            if (w94_fast_atomic) {
+                exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, false, 256, true><<<g_grid, threads, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(a1_blk_inplace),
+                    num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                    partials, E, out_mode, topk_w, K);
+                return;
+            }
+        }
+        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, FOLD, 256, false><<<g_grid, threads, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(a1_blk_inplace),
             num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
             experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
@@ -10588,12 +10622,21 @@ bool launch_exl3_moe_w2_iu8_bm128(
     }
 
     const dim3 g_grid(L >> 7, static_cast<unsigned>(grid_u));
+    const bool w94_fast_atomic = (out_mode == 3) && exl3_prefill_w94_opt_enabled();
     const auto launch_gemm = [&]<bool INTERLEAVE, bool PER_KB>() {
-        exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, false, 128><<<g_grid, 512, 0, stream>>>(
-            reinterpret_cast<const uint8_t*>(a1_blk_inplace),
-            num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-            experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
-            partials, E, out_mode, topk_w, K);
+        if (w94_fast_atomic) {
+            exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, false, 128, true><<<g_grid, 512, 0, stream>>>(
+                reinterpret_cast<const uint8_t*>(a1_blk_inplace),
+                num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                partials, E, out_mode, topk_w, K);
+        } else {
+            exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, false, 128, false><<<g_grid, 512, 0, stream>>>(
+                reinterpret_cast<const uint8_t*>(a1_blk_inplace),
+                num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                partials, E, out_mode, topk_w, K);
+        }
     };
     if (exl3_mr_wht_i8_interleave_enabled()) {
         if (a1_prequantized_per_kb) launch_gemm.template operator()<true, true>();
@@ -10672,16 +10715,37 @@ static bool launch_exl3_moe_w2_iu8_mode_impl(
     }
 
     const dim3 g_grid(L >> 7, static_cast<unsigned>(grid_u));
+    const bool w94_fast_atomic = (out_mode == 3) && exl3_prefill_w94_opt_enabled();
     const auto launch_k = [&]<int K_BITS, bool INTERLEAVE, bool PER_KB, bool FOLD = false>(int filter_bits) {
         constexpr int threads = (BM == 256 && PER_KB && !FOLD) ? 1024 : 512;
         if constexpr (K_BITS == 15) {
-            exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, FOLD, BM><<<g_grid, threads, 0, stream>>>(
+            if constexpr (!FOLD) {
+                if (w94_fast_atomic) {
+                    exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, false, BM, true><<<g_grid, threads, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(a1_blk_inplace),
+                        num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                    return;
+                }
+            }
+            exl3_moe_w2_iu8_bm256_k15_kernel<INTERLEAVE, PER_KB, FOLD, BM, false><<<g_grid, threads, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(a1_blk_inplace),
                 num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
                 experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
                 partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
         } else {
-            exl3_moe_w2_iu8_bm256_k2_kernel<INTERLEAVE, PER_KB, FOLD, BM><<<g_grid, threads, 0, stream>>>(
+            if constexpr (!FOLD) {
+                if (w94_fast_atomic) {
+                    exl3_moe_w2_iu8_bm256_k2_kernel<INTERLEAVE, PER_KB, false, BM, true><<<g_grid, threads, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(a1_blk_inplace),
+                        num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                    return;
+                }
+            }
+            exl3_moe_w2_iu8_bm256_k2_kernel<INTERLEAVE, PER_KB, FOLD, BM, false><<<g_grid, threads, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(a1_blk_inplace),
                 num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
                 experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
@@ -10858,31 +10922,56 @@ bool launch_exl3_moe_w91_w2_iu8(
     const dim3 g_grid(static_cast<unsigned>(L >> 7), static_cast<unsigned>(grid_u));
     const uint8_t* a1_q = reinterpret_cast<const uint8_t*>(a1_blk_inplace);
     const bool interleave = exl3_mr_wht_i8_interleave_enabled();
+    const bool w94_fast_atomic = (out_mode == 3) && exl3_prefill_w94_opt_enabled();
 
     auto launch_k = [&]<int K_BITS, int BM_V>(int filter_bits) {
         if constexpr (K_BITS == 15) {
             if (interleave) {
-                exl3_moe_w91_w2_iu8_k15_kernel<true, BM_V><<<g_grid, 512, 0, stream>>>(
-                    a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
-                    partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                if (w94_fast_atomic)
+                    exl3_moe_w91_w2_iu8_k15_kernel<true, BM_V, true><<<g_grid, 512, 0, stream>>>(
+                        a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                else
+                    exl3_moe_w91_w2_iu8_k15_kernel<true, BM_V, false><<<g_grid, 512, 0, stream>>>(
+                        a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
             } else {
-                exl3_moe_w91_w2_iu8_k15_kernel<false, BM_V><<<g_grid, 512, 0, stream>>>(
-                    a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
-                    partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                if (w94_fast_atomic)
+                    exl3_moe_w91_w2_iu8_k15_kernel<false, BM_V, true><<<g_grid, 512, 0, stream>>>(
+                        a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                else
+                    exl3_moe_w91_w2_iu8_k15_kernel<false, BM_V, false><<<g_grid, 512, 0, stream>>>(
+                        a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
             }
         } else {
             if (interleave) {
-                exl3_moe_w91_w2_iu8_k2_kernel<true, BM_V><<<g_grid, 512, 0, stream>>>(
-                    a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
-                    partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                if (w94_fast_atomic)
+                    exl3_moe_w91_w2_iu8_k2_kernel<true, BM_V, true><<<g_grid, 512, 0, stream>>>(
+                        a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                else
+                    exl3_moe_w91_w2_iu8_k2_kernel<true, BM_V, false><<<g_grid, 512, 0, stream>>>(
+                        a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
             } else {
-                exl3_moe_w91_w2_iu8_k2_kernel<false, BM_V><<<g_grid, 512, 0, stream>>>(
-                    a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
-                    partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                if (w94_fast_atomic)
+                    exl3_moe_w91_w2_iu8_k2_kernel<false, BM_V, true><<<g_grid, 512, 0, stream>>>(
+                        a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
+                else
+                    exl3_moe_w91_w2_iu8_k2_kernel<false, BM_V, false><<<g_grid, 512, 0, stream>>>(
+                        a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                        experts_dev, expert_stride, off_w2_trellis, off_w2_svh,
+                        partials, E, out_mode, topk_w, K, off_w2_bits, filter_bits);
             }
         }
     };
@@ -10991,19 +11080,32 @@ bool launch_exl3_moe_w2_iu8_215_unified(
     const dim3 g_grid(static_cast<unsigned>(L >> 7), static_cast<unsigned>(grid_u));
     const uint8_t* a1_q = reinterpret_cast<const uint8_t*>(a1_blk_inplace);
     const bool interleave = exl3_mr_wht_i8_interleave_enabled();
+    const bool w94_fast_atomic = (out_mode == 3) && exl3_prefill_w94_opt_enabled();
 
     auto dispatch_bm = [&]<int BM_V>() {
         constexpr int kThreads = (BM_V == 64) ? 256 : 512;
         if (interleave) {
-            exl3_moe_w2_iu8_215_unified_kernel<BM_V, true><<<g_grid, kThreads, 0, stream>>>(
-                a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-                experts_dev, expert_stride, off_w2_trellis, off_w2_svh, bits_off, default_bits,
-                partials, E, out_mode, topk_w, K);
+            if (w94_fast_atomic)
+                exl3_moe_w2_iu8_215_unified_kernel<BM_V, true, true><<<g_grid, kThreads, 0, stream>>>(
+                    a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh, bits_off, default_bits,
+                    partials, E, out_mode, topk_w, K);
+            else
+                exl3_moe_w2_iu8_215_unified_kernel<BM_V, true, false><<<g_grid, kThreads, 0, stream>>>(
+                    a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh, bits_off, default_bits,
+                    partials, E, out_mode, topk_w, K);
         } else {
-            exl3_moe_w2_iu8_215_unified_kernel<BM_V, false><<<g_grid, kThreads, 0, stream>>>(
-                a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
-                experts_dev, expert_stride, off_w2_trellis, off_w2_svh, bits_off, default_bits,
-                partials, E, out_mode, topk_w, K);
+            if (w94_fast_atomic)
+                exl3_moe_w2_iu8_215_unified_kernel<BM_V, false, true><<<g_grid, kThreads, 0, stream>>>(
+                    a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh, bits_off, default_bits,
+                    partials, E, out_mode, topk_w, K);
+            else
+                exl3_moe_w2_iu8_215_unified_kernel<BM_V, false, false><<<g_grid, kThreads, 0, stream>>>(
+                    a1_q, num_uniq, uniq_idx, uniq_e, uniq_cnt, uniq_base, uniq_pairs, tile_m,
+                    experts_dev, expert_stride, off_w2_trellis, off_w2_svh, bits_off, default_bits,
+                    partials, E, out_mode, topk_w, K);
         }
     };
 

@@ -2359,7 +2359,7 @@ void wide_res_write_fp24_kernel(
     }
 }
 
-template <int F4_ITERS, bool CHECK_BOUNDS>
+template <int F4_ITERS, bool CHECK_BOUNDS, bool LDS_BAR = false>
 __global__ __launch_bounds__(256)
 void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
     uint16_t* __restrict__ streams_hi,
@@ -2401,7 +2401,7 @@ void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
         s_r1[tid]  = sigmoid_safe(read_logit1[tid]);
         if (has_out2) s_r2[tid] = sigmoid_safe(read_logit2[tid]);
     }
-    __syncthreads();
+    wide_res_rows::cta_lds_barrier<LDS_BAR>();
 
     const size_t tok_off = static_cast<size_t>(m) * static_cast<size_t>(H);
     const size_t base_off = static_cast<size_t>(m) * static_cast<size_t>(num_res) * static_cast<size_t>(H);
@@ -2465,7 +2465,7 @@ void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
         sq2 = warp_reduce_sum(sq2);
         if (lane == 0) s_red2[warp] = sq2;
     }
-    __syncthreads();
+    wide_res_rows::cta_lds_barrier<LDS_BAR>();
     if (warp == 0) {
         float t1 = warp_reduce_sum((lane < nwarps) ? s_red1[lane] : 0.0f);
         if (lane == 0) s_red1[0] = rsqrtf(t1 / static_cast<float>(H) + eps);
@@ -2474,7 +2474,7 @@ void wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel(
             if (lane == 0) s_red2[0] = rsqrtf(t2 / static_cast<float>(H) + eps);
         }
     }
-    __syncthreads();
+    wide_res_rows::cta_lds_barrier<LDS_BAR>();
 
     const float inv1 = s_red1[0];
     const float inv2 = has_out2 ? s_red2[0] : 0.0f;
@@ -2525,6 +2525,37 @@ void wide_res_write_and_dual_read_h3072_r3_fp24_kernel(
     t.read_logit2 = read_logit2; t.norm_w2 = norm_w2; t.out2 = out2;
     t.eps = eps; t.H = H;
     wide_res_rows::run(t, m, m + 1);
+}
+
+// W94-T3: Pure-LDS barrier sibling of wide_res_write_and_dual_read_h3072_r3_fp24_kernel (0-ULP).
+__global__ __launch_bounds__(256)
+void wide_res_write_and_dual_read_h3072_r3_fp24_w94_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* __restrict__ out2,
+    int M, int H, int num_res, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = blockIdx.x;
+    if (m >= M || num_res != kWideResTailStreams) return;
+    WideResTail t;
+    t.streams_hi = streams_hi; t.streams_lo = streams_lo; t.update = update; t.extra_update = extra_update;
+    t.write_logit = write_logit; t.retention_logit = retention_logit; t.max_forget = max_forget;
+    t.read_logit1 = read_logit1; t.norm_w1 = norm_w1; t.out1 = out1;
+    t.read_logit2 = read_logit2; t.norm_w2 = norm_w2; t.out2 = out2;
+    t.eps = eps; t.H = H;
+    wide_res_rows::run<true>(t, m, m + 1);
 }
 
 // W74 Track 4A: fused wide_res_write + decensor_fp24 + (optional) single/dual RMSNorm read for H=3072, R=3, K<=4.
@@ -2593,6 +2624,14 @@ static bool wide_res_fast_row_enabled() {
     static const bool on = []() {
         const char* e = hf::env::get("NEFON_WIDE_RES_FAST_ROW");
         return e && e[0] == '1';
+    }();
+    return on;
+}
+
+static bool prefill_w94_opt_enabled() {
+    static const bool on = []() {
+        const char* e = hf::env::get("NEFON_PREFILL_W94_OPT");
+        return e && e[0] != '\0' && e[0] != '0';
     }();
     return on;
 }
@@ -24319,15 +24358,28 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
                 return;
             }
         }
+        const bool w94_lds_bar = prefill_w94_opt_enabled();
         if (H == kWideResTailH && num_res == kWideResTailStreams && wide_res_fast_row_enabled() && update != nullptr &&
             write_logit != nullptr && retention_logit != nullptr && read_logit1 != nullptr) {
-            wide_res_write_and_dual_read_h3072_r3_fp24_kernel<<<M, 256, 0, stream>>>(
-                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
-                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
+            if (w94_lds_bar) {
+                wide_res_write_and_dual_read_h3072_r3_fp24_w94_kernel<<<M, 256, 0, stream>>>(
+                    streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                    read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
+            } else {
+                wide_res_write_and_dual_read_h3072_r3_fp24_kernel<<<M, 256, 0, stream>>>(
+                    streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                    read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
+            }
         } else if (H == 3072) {
-            wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false><<<M, 256, 0, stream>>>(
-                streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
-                read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
+            if (w94_lds_bar) {
+                wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false, true><<<M, 256, 0, stream>>>(
+                    streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                    read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
+            } else {
+                wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false, false><<<M, 256, 0, stream>>>(
+                    streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+                    read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, H, num_res, eps, d_early_stop);
+            }
         } else if (H == 4096) {
             wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<4, false><<<M, 256, 0, stream>>>(
                 streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,

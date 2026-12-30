@@ -4200,22 +4200,47 @@ hsa_status_t find_agents_cb(hsa_agent_t agent, void* data) {
     return HSA_STATUS_SUCCESS;
 }
 
-// First coarse-grained VRAM pool the runtime may allocate from.
+// First CPU-accessible coarse-grained VRAM pool the runtime may allocate from (W94-T4 S1-F1).
+struct VramPoolSearch {
+    hsa_agent_t cpu{};
+    hsa_amd_memory_pool_t pool{};
+};
+
 hsa_status_t find_vram_pool_cb(hsa_amd_memory_pool_t pool, void* data) {
-    auto* out = static_cast<hsa_amd_memory_pool_t*>(data);
+    auto* st = static_cast<VramPoolSearch*>(data);
     hsa_amd_segment_t seg{};
     uint32_t flags = 0;
     bool alloc_ok = false;
-    if (out->handle == 0u &&
+    hsa_amd_memory_pool_access_t access = HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED;
+    if (st->pool.handle == 0u &&
         hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &seg) == HSA_STATUS_SUCCESS &&
         seg == HSA_AMD_SEGMENT_GLOBAL &&
         hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags) == HSA_STATUS_SUCCESS &&
         (flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED) != 0u &&
         hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED, &alloc_ok) == HSA_STATUS_SUCCESS &&
-        alloc_ok) {
-        *out = pool;
+        alloc_ok &&
+        hsa_amd_agent_memory_pool_get_info(st->cpu, pool, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access) ==
+            HSA_STATUS_SUCCESS &&
+        access != HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) {
+        st->pool = pool;
     }
     return HSA_STATUS_SUCCESS;
+}
+
+// W94-T4 S1-F2: fence_opt >= 2 (intra-agent release elision) relies on gfx11* write-through GL0v/GL1.
+bool target_gpu_is_gfx11(const PciBdf* target_pci) noexcept {
+    if (hsa_init() != HSA_STATUS_SUCCESS) return false;
+    AgentSearchState search{};
+    search.target_pci = target_pci;
+    bool gfx11 = false;
+    if (hsa_iterate_agents(find_agents_cb, &search) == HSA_STATUS_SUCCESS && search.found_gpu) {
+        char name[64] = {};
+        if (hsa_agent_get_info(search.gpu, HSA_AGENT_INFO_NAME, name) == HSA_STATUS_SUCCESS) {
+            gfx11 = (std::strncmp(name, "gfx11", 5) == 0);
+        }
+    }
+    hsa_shut_down();
+    return gfx11;
 }
 
 hsa_status_t find_kernarg_pool_cb(hsa_amd_memory_pool_t pool, void* data) {
@@ -4871,29 +4896,48 @@ bool HsaReplayQueue::init(uint32_t min_ring_capacity,
         return false;
     }
     if (options.kernargs_in_vram) {
-        hsa_amd_memory_pool_t vram{};
-        hsa_amd_memory_pool_access_t access = HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED;
-        if (hsa_amd_agent_iterate_memory_pools(gpu_agent_, find_vram_pool_cb, &vram) == HSA_STATUS_SUCCESS &&
-            vram.handle != 0u &&
-            hsa_amd_agent_memory_pool_get_info(search.cpu, vram, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access) ==
-                HSA_STATUS_SUCCESS &&
-            access != HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) {
-            kernarg_pool_ = vram;
-            kernargs_in_vram_ = true;
+        VramPoolSearch vsearch{};
+        vsearch.cpu = search.cpu;
+        if (hsa_amd_agent_iterate_memory_pools(gpu_agent_, find_vram_pool_cb, &vsearch) == HSA_STATUS_SUCCESS &&
+            vsearch.pool.handle != 0u) {
+            void* vram_slab = nullptr;
+            const hsa_status_t vst =
+                hsa_amd_memory_pool_allocate(vsearch.pool, static_cast<size_t>(alloc_bytes), 0, &vram_slab);
+            if (vst == HSA_STATUS_SUCCESS && vram_slab != nullptr) {
+                const hsa_agent_t vram_users[2] = {gpu_agent_, search.cpu};
+                if (hsa_amd_agents_allow_access(2u, vram_users, nullptr, vram_slab) == HSA_STATUS_SUCCESS) {
+                    kernarg_pool_ = vsearch.pool;
+                    kernarg_slab_ = vram_slab;
+                    kernargs_in_vram_ = true;
+                } else {
+                    (void)hsa_amd_memory_pool_free(vram_slab);
+                    std::fprintf(stderr,
+                                 "[aql_replay][WARN] VRAM kernarg allow_access failed (%zu B); falling back to host KERNARG_INIT pool\n",
+                                 static_cast<size_t>(alloc_bytes));
+                }
+            } else {
+                std::fprintf(stderr,
+                             "[aql_replay][WARN] VRAM kernarg pool allocate failed (status=%d, %zu B); falling back to host KERNARG_INIT pool\n",
+                             static_cast<int>(vst), static_cast<size_t>(alloc_bytes));
+            }
         }
     }
-    if (hsa_amd_memory_pool_allocate(kernarg_pool_, static_cast<size_t>(alloc_bytes), 0, &kernarg_slab_) !=
-            HSA_STATUS_SUCCESS ||
-        kernarg_slab_ == nullptr) {
-        set_err(err, "hsa_amd_memory_pool_allocate(kernarg) failed");
-        destroy();
-        return false;
-    }
-    const hsa_agent_t users[2] = {gpu_agent_, search.cpu};
-    if (hsa_amd_agents_allow_access(kernargs_in_vram_ ? 2u : 1u, users, nullptr, kernarg_slab_) != HSA_STATUS_SUCCESS) {
-        set_err(err, "hsa_amd_agents_allow_access(kernarg) failed");
-        destroy();
-        return false;
+    if (kernarg_slab_ == nullptr) {
+        kernarg_pool_ = search.kernarg_pool;
+        kernargs_in_vram_ = false;
+        if (hsa_amd_memory_pool_allocate(kernarg_pool_, static_cast<size_t>(alloc_bytes), 0, &kernarg_slab_) !=
+                HSA_STATUS_SUCCESS ||
+            kernarg_slab_ == nullptr) {
+            set_err(err, "hsa_amd_memory_pool_allocate(kernarg) failed");
+            destroy();
+            return false;
+        }
+        const hsa_agent_t users[1] = {gpu_agent_};
+        if (hsa_amd_agents_allow_access(1u, users, nullptr, kernarg_slab_) != HSA_STATUS_SUCCESS) {
+            set_err(err, "hsa_amd_agents_allow_access(kernarg) failed");
+            destroy();
+            return false;
+        }
     }
     std::memset(kernarg_slab_, 0, static_cast<size_t>(alloc_bytes));
     kernarg_slab_bytes_ = static_cast<size_t>(alloc_bytes);
@@ -5336,29 +5380,48 @@ bool HsaDualReplayQueue::init(uint32_t min_ring_capacity_q0,
         return false;
     }
     if (options.kernargs_in_vram) {
-        hsa_amd_memory_pool_t vram{};
-        hsa_amd_memory_pool_access_t access = HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED;
-        if (hsa_amd_agent_iterate_memory_pools(gpu_agent_, find_vram_pool_cb, &vram) == HSA_STATUS_SUCCESS &&
-            vram.handle != 0u &&
-            hsa_amd_agent_memory_pool_get_info(search.cpu, vram, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access) ==
-                HSA_STATUS_SUCCESS &&
-            access != HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) {
-            kernarg_pool_ = vram;
-            kernargs_in_vram_ = true;
+        VramPoolSearch vsearch{};
+        vsearch.cpu = search.cpu;
+        if (hsa_amd_agent_iterate_memory_pools(gpu_agent_, find_vram_pool_cb, &vsearch) == HSA_STATUS_SUCCESS &&
+            vsearch.pool.handle != 0u) {
+            void* vram_slab = nullptr;
+            const hsa_status_t vst =
+                hsa_amd_memory_pool_allocate(vsearch.pool, static_cast<size_t>(alloc_bytes), 0, &vram_slab);
+            if (vst == HSA_STATUS_SUCCESS && vram_slab != nullptr) {
+                const hsa_agent_t vram_users[2] = {gpu_agent_, search.cpu};
+                if (hsa_amd_agents_allow_access(2u, vram_users, nullptr, vram_slab) == HSA_STATUS_SUCCESS) {
+                    kernarg_pool_ = vsearch.pool;
+                    kernarg_slab_ = vram_slab;
+                    kernargs_in_vram_ = true;
+                } else {
+                    (void)hsa_amd_memory_pool_free(vram_slab);
+                    std::fprintf(stderr,
+                                 "[aql_replay][WARN] VRAM shared kernarg allow_access failed (%zu B); falling back to host KERNARG_INIT pool\n",
+                                 static_cast<size_t>(alloc_bytes));
+                }
+            } else {
+                std::fprintf(stderr,
+                             "[aql_replay][WARN] VRAM shared kernarg pool allocate failed (status=%d, %zu B); falling back to host KERNARG_INIT pool\n",
+                             static_cast<int>(vst), static_cast<size_t>(alloc_bytes));
+            }
         }
     }
-    if (hsa_amd_memory_pool_allocate(kernarg_pool_, static_cast<size_t>(alloc_bytes), 0, &kernarg_slab_) !=
-            HSA_STATUS_SUCCESS ||
-        kernarg_slab_ == nullptr) {
-        set_err(err, "hsa_amd_memory_pool_allocate(shared kernarg slab) failed");
-        destroy();
-        return false;
-    }
-    const hsa_agent_t users[2] = {gpu_agent_, search.cpu};
-    if (hsa_amd_agents_allow_access(kernargs_in_vram_ ? 2u : 1u, users, nullptr, kernarg_slab_) != HSA_STATUS_SUCCESS) {
-        set_err(err, "hsa_amd_agents_allow_access(shared kernarg slab) failed");
-        destroy();
-        return false;
+    if (kernarg_slab_ == nullptr) {
+        kernarg_pool_ = search.kernarg_pool;
+        kernargs_in_vram_ = false;
+        if (hsa_amd_memory_pool_allocate(kernarg_pool_, static_cast<size_t>(alloc_bytes), 0, &kernarg_slab_) !=
+                HSA_STATUS_SUCCESS ||
+            kernarg_slab_ == nullptr) {
+            set_err(err, "hsa_amd_memory_pool_allocate(shared kernarg slab) failed");
+            destroy();
+            return false;
+        }
+        const hsa_agent_t users[1] = {gpu_agent_};
+        if (hsa_amd_agents_allow_access(1u, users, nullptr, kernarg_slab_) != HSA_STATUS_SUCCESS) {
+            set_err(err, "hsa_amd_agents_allow_access(shared kernarg slab) failed");
+            destroy();
+            return false;
+        }
     }
     std::memset(kernarg_slab_, 0, static_cast<size_t>(alloc_bytes));
     kernarg_slab_bytes_ = static_cast<size_t>(alloc_bytes);
@@ -5660,13 +5723,21 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
         return false;
     }
 
+    uint8_t eff_fence_opt = queue_opts.fence_opt_level;
+    if (eff_fence_opt >= 2u && !target_gpu_is_gfx11(target_pci)) {
+        std::fprintf(stderr,
+                     "[aql_replay][WARN] fence_opt=%u requested on non-gfx11 GPU; clamping to 1\n",
+                     static_cast<unsigned>(eff_fence_opt));
+        eff_fence_opt = 1u;
+    }
+
     if (eff == AqlReplayMode::Tier3DualQueue) {
         AqlDualQueueCompileOptions opts{};
         opts.one_acquire_per_wave = true;
         opts.allow_bank_remap = true;
         opts.fail_closed_on_unremappable_bank = true;
-        opts.dedup_post_barrier_system_acquire = (queue_opts.fence_opt_level >= 1u);
-        opts.elide_gfx11_intra_agent_release = (queue_opts.fence_opt_level >= 2u);
+        opts.dedup_post_barrier_system_acquire = (eff_fence_opt >= 1u);
+        opts.elide_gfx11_intra_agent_release = (eff_fence_opt >= 2u);
         opts.coarse_tail_mode = queue_opts.coarse_tail_mode;
         if (queue_opts.coarse_tail_mode) {
             opts.max_cross_queue_signals = 2u;
@@ -5700,8 +5771,8 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
     opts.allow_bank_remap = true;
     opts.fail_closed_on_unremappable_bank = true;
     if (eff == AqlReplayMode::Tier2Coalesced) {
-        opts.dedup_post_barrier_system_acquire = (queue_opts.fence_opt_level >= 1u);
-        opts.elide_gfx11_intra_agent_release = (queue_opts.fence_opt_level >= 2u);
+        opts.dedup_post_barrier_system_acquire = (eff_fence_opt >= 1u);
+        opts.elide_gfx11_intra_agent_release = (eff_fence_opt >= 2u);
     }
     AqlReplayPlan plan{};
     if (!compile_aql_template(dag, eff, &plan, err, opts)) return false;

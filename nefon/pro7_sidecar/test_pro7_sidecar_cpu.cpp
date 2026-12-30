@@ -365,6 +365,21 @@ void test_abi_and_validation() {
     app.payload_bytes -= 1; sign_cmd(app);
     CHECK(!validate_cmd(app, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes, 6201031));
 
+    // W94-T1 P0-4: DsaPrefillChunk must enforce past_len + n_tokens <= max_tokens
+    Pro7CmdDesc pf{};
+    pf.seq = 3;
+    pf.payload_offset = 0;
+    pf.layer = 0;
+    pf.opcode = static_cast<uint16_t>(Pro7Opcode::DsaPrefillChunk);
+    pf.n_tokens = 64;
+    pf.past_len = 6201031 - 64;
+    pf.topk = 2048;
+    pf.payload_bytes = static_cast<uint32_t>(decode_req_bytes(64));
+    sign_cmd(pf);
+    CHECK(validate_cmd(pf, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes, 6201031));
+    pf.past_len = 6201031 - 63; sign_cmd(pf);
+    CHECK(!validate_cmd(pf, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes, 6201031));
+
     // Response validation
     Pro7RspDesc r{};
     r.seq = 1;
@@ -478,6 +493,22 @@ void test_arena_and_rtt_crit() {
     cfg_dual.dual_k8v8 = true;
     CHECK(std::fabs(Pro7Hbm2ArenaLayout::effective_bytes_per_tok(cfg_dual) - 2607.44) < 1e-9);
     CHECK(Pro7Hbm2ArenaLayout::analytic_max_tokens_rounded(cfg_dual) == 6109709ull);
+
+    // W94-T1 P0-3: verify 4-byte uint32_t* alignment & zero ResetSeq OOB on pin_bitmap across all 8 layers x 4 layouts!
+    Pro7ArenaConfig cfg96_dual = cfg96;
+    cfg96_dual.dual_k8v8 = true;
+    for (const auto& ac : {cfg0, cfg_dual, cfg96, cfg96_dual}) {
+        const auto lay = Pro7Hbm2ArenaLayout::build_max_fit(ac);
+        CHECK(lay.ok);
+        const uint64_t stride = lay.bytes_pin_bitmap / kDsaLayers;
+        CHECK((stride % sizeof(uint32_t)) == 0ull);
+        CHECK(stride == lay.pin_words_per_layer * sizeof(uint32_t));
+        for (uint32_t l = 0; l < kDsaLayers; ++l) {
+            const uint64_t loff = lay.layer_pin_bitmap_off(l);
+            CHECK((loff % sizeof(uint32_t)) == 0ull);
+            CHECK(loff + lay.pin_words_per_layer * sizeof(uint32_t) <= lay.off_pin_bitmap + lay.bytes_pin_bitmap);
+        }
+    }
 
     // Pure K4V2+idx check (~6,382,492 linear)
     Pro7ArenaConfig cfg_pure = cfg0;
@@ -633,6 +664,30 @@ void test_eden_and_skv_parity() {
         }
     }
     CHECK(max_err <= 1e-5f);
+
+    // W94-T1 P1-4: 64-probe SidePoolIndex at 2x load factor (load = 0.5) achieves 0 overflows over 50K random tokens
+    {
+        constexpr uint32_t kN = 50000u;
+        constexpr uint32_t kCapStress = kN * 2u;
+        std::vector<uint32_t> tbl(kCapStress, kSidePoolEmptySlot);
+        uint32_t fails = 0;
+        std::mt19937 rng_s(9401u);
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t tok = (rng_s() % 5000000u);
+            const uint32_t sb = side_pool_bucket(tok, kCapStress);
+            bool placed = false;
+            for (uint32_t p = 0; p < kSkvMaxProbe; ++p) {
+                const uint32_t idx = (sb + p) % kCapStress;
+                if (tbl[idx] == kSidePoolEmptySlot) {
+                    tbl[idx] = i;
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) ++fails;
+        }
+        CHECK(fails == 0u);
+    }
 
     // Split-KV online-softmax combine parity vs single-pass FP32 softmax
     std::vector<float> logits(256), vals(256);

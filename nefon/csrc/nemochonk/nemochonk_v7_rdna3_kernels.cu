@@ -6106,7 +6106,10 @@ draft_head_16k_stage1_multi_kernel(
     const int32_t* __restrict__ d_dice_pos_offsets = nullptr,
     int dice_row_seed_stride = 1,
     const float* __restrict__ d_logit_delta = nullptr,
-    uint32_t logit_delta_cols = 0u)
+    uint32_t logit_delta_cols = 0u,
+    const uint16_t* __restrict__ d_nowait_local_ids = nullptr,
+    const int32_t* __restrict__ d_nowait_count = nullptr,
+    const float* __restrict__ d_nowait_strength = nullptr)
 {
     constexpr bool kDiceFix = DICE_MODE && DICE_FIX_MODE;
     if (dh16_early_stopped(d_early_stop)) return;
@@ -6126,7 +6129,7 @@ draft_head_16k_stage1_multi_kernel(
     const uint32_t m_base = blockIdx.y * BM;
     const uint32_t uM = (chunk_m - m_base < BM) ? (chunk_m - m_base) : BM;
 
-    // Only 1-2 KiB LDS for BM=8 (leaves >61 KiB free -> never LDS-limited!).
+    // Only 1-2 KiB LDS for BM=8 (leaves >58 KiB free with s_nw_mask -> never LDS-limited!).
     // Holds per-wave running argmax/online-softmax so those states consume 0 VGPRs.
     __shared__ float s_wmax[BM][kDh16RowsPerWg];
     __shared__ uint32_t s_wgid[BM][kDh16RowsPerWg];
@@ -6139,6 +6142,42 @@ draft_head_16k_stage1_multi_kernel(
     __shared__ int32_t s_dice_mhash[DICE_MODE ? BM : 1u];
     __shared__ const float* s_delta_batch[DICE_MODE ? 1u : 1u];
     __shared__ uint32_t s_delta_stride[DICE_MODE ? 1u : 1u];
+    constexpr uint32_t kDh16NowaitMaxIds = 128u;
+    constexpr uint32_t kDh16NowaitBitsetRows = 24576u; // 768 u32 = exact 3 * 256 clear (covers DH20K)
+    constexpr uint32_t kDh16NowaitBitsetWords = kDh16NowaitBitsetRows >> 5;
+    __shared__ uint32_t s_nw_mask[kDh16NowaitBitsetWords];
+    __shared__ float s_nw_strength;
+
+    {
+        const bool nw_ptrs =
+            (d_nowait_local_ids != nullptr) &&
+            (d_nowait_count != nullptr) &&
+            (d_nowait_strength != nullptr) &&
+            (draft_vocab <= kDh16NowaitBitsetRows);
+        const float nw_st_raw = nw_ptrs ? d_nowait_strength[0] : 0.0f;
+        const int32_t nw_cnt_raw = (nw_ptrs && nw_st_raw != 0.0f) ? d_nowait_count[0] : 0;
+        const uint32_t nw_cnt = (nw_cnt_raw > 0)
+            ? ((static_cast<uint32_t>(nw_cnt_raw) < kDh16NowaitMaxIds)
+                   ? static_cast<uint32_t>(nw_cnt_raw)
+                   : kDh16NowaitMaxIds)
+            : 0u;
+        const bool nw_active = (nw_st_raw != 0.0f) && (nw_cnt > 0u);
+        if (tid == 0u) {
+            s_nw_strength = nw_active ? nw_st_raw : 0.0f;
+        }
+        if (nw_active) {
+            for (uint32_t w = tid; w < kDh16NowaitBitsetWords; w += kDh16ThreadsPerWg) {
+                s_nw_mask[w] = 0u;
+            }
+            __syncthreads();
+            if (tid < nw_cnt) {
+                const uint32_t li = d_nowait_local_ids[tid];
+                if (li < kDh16NowaitBitsetRows) {
+                    atomicOr(&s_nw_mask[li >> 5], 1u << (li & 31u));
+                }
+            }
+        }
+    }
 
     if (lane == 0u) {
         #pragma unroll
@@ -6155,13 +6194,13 @@ draft_head_16k_stage1_multi_kernel(
             }
         }
     }
+    if (tid == 0u) {
+        s_delta_batch[0] = (d_logit_delta != nullptr)
+            ? (d_logit_delta + static_cast<size_t>(m_base) * static_cast<size_t>(eff_delta_cols))
+            : nullptr;
+        s_delta_stride[0] = eff_delta_cols;
+    }
     if constexpr (DICE_MODE) {
-        if (tid == 0u) {
-            s_delta_batch[0] = (d_logit_delta != nullptr)
-                ? (d_logit_delta + static_cast<size_t>(m_base) * static_cast<size_t>(eff_delta_cols))
-                : nullptr;
-            s_delta_stride[0] = eff_delta_cols;
-        }
         if (tid < uM) {
             const uint32_t mg = m_base + tid;
             s_dice_seed[tid] = (d_dice_row_seeds != nullptr)
@@ -6172,8 +6211,8 @@ draft_head_16k_stage1_multi_kernel(
                 ? d_dice_pos_offsets[mg]
                 : (static_cast<int32_t>(mg) + dice_pos_offset);
         }
-        __syncthreads();
     }
+    __syncthreads();
 
     const uint32_t row_start = wg_x * kDh16RowsPerWg + wave;
     const uint32_t row_stride = num_part_wgs * kDh16RowsPerWg;
@@ -6202,13 +6241,18 @@ draft_head_16k_stage1_multi_kernel(
         }
         const float* delta_row = nullptr;
         uint32_t delta_stride = 0u;
-        if constexpr (DICE_MODE) {
-            if (lane == 0u && !masked && row < eff_delta_cols) {
-                const float* db = s_delta_batch[0];
-                if (db != nullptr) {
-                    delta_row = db + row;
-                    delta_stride = s_delta_stride[0];
-                }
+        float nw_bias = 0.0f;
+        if (lane == 0u && !masked) {
+            const float* db = s_delta_batch[0];
+            const uint32_t ds = s_delta_stride[0];
+            if (db != nullptr && row < ds) {
+                delta_row = db + row;
+                delta_stride = ds;
+            }
+            const float nw_st = s_nw_strength;
+            if (nw_st != 0.0f && row < kDh16NowaitBitsetRows &&
+                ((s_nw_mask[row >> 5] & (1u << (row & 31u))) != 0u)) {
+                nw_bias = nw_st;
             }
         }
         #pragma unroll
@@ -6217,13 +6261,10 @@ draft_head_16k_stage1_multi_kernel(
                 const float sm = wave32_sum_reduce(acc[m]);
                 if (lane == 0u && !masked) {
                     float val = kHasScale ? (sm * sc) : sm;
-                    if constexpr (DICE_MODE) {
-                        if (delta_row != nullptr) {
-                            val += delta_row[static_cast<size_t>(m) * static_cast<size_t>(delta_stride)];
-                        }
-                    } else if (d_logit_delta != nullptr && row < eff_delta_cols) {
-                        val += d_logit_delta[static_cast<size_t>(m_base + m) * static_cast<size_t>(eff_delta_cols) + row];
+                    if (delta_row != nullptr) {
+                        val += delta_row[static_cast<size_t>(m) * static_cast<size_t>(delta_stride)];
                     }
+                    val += nw_bias;
                     if constexpr (DICE_MODE) {
                         const float inv_t = s_dice_invt[m];
                         const float scaled_val = (inv_t > 0.0f) ? (val * inv_t) : val;
@@ -7887,7 +7928,7 @@ inline hipError_t launch_dh16_stage1(
                     mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
                     d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
                     d_dice_inv_temps, d_dice_pos_offsets, dice_row_seed_stride, d_logit_delta,
-                    logit_delta_cols);
+                    logit_delta_cols, d_nowait_local_ids, d_nowait_count, d_nowait_strength);
                 return hipGetLastError();
             }
         }
@@ -7898,7 +7939,7 @@ inline hipError_t launch_dh16_stage1(
             mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
             d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
             d_dice_inv_temps, d_dice_pos_offsets, dice_row_seed_stride, d_logit_delta,
-            logit_delta_cols);
+            logit_delta_cols, d_nowait_local_ids, d_nowait_count, d_nowait_strength);
         return hipGetLastError();
     }
     const dim3 grid(num_part_wgs, (chunk_m + 7u) >> 3, 1u);
@@ -7911,7 +7952,7 @@ inline hipError_t launch_dh16_stage1(
                 mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
                 d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
                 d_dice_inv_temps, d_dice_pos_offsets, dice_row_seed_stride, d_logit_delta,
-                logit_delta_cols);
+                logit_delta_cols, d_nowait_local_ids, d_nowait_count, d_nowait_strength);
             return hipGetLastError();
         }
     }
@@ -7922,7 +7963,7 @@ inline hipError_t launch_dh16_stage1(
         mask_reserved_992_995, banned_tok, banned_tok2, d_early_stop,
         d_dice_row_seeds, dice_inv_temp, dice_pos_offset,
         d_dice_inv_temps, d_dice_pos_offsets, dice_row_seed_stride, d_logit_delta,
-        logit_delta_cols);
+        logit_delta_cols, d_nowait_local_ids, d_nowait_count, d_nowait_strength);
     return hipGetLastError();
 }
 

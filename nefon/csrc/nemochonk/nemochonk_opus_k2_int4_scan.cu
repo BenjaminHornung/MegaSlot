@@ -6676,10 +6676,38 @@ __device__ __forceinline__ void k2_v2i_tile_from_strip(
     }
 }
 
+// W94-T3: Pure-LDS workgroup barrier for OpusK2 V2_INLINE (Q12/Q8R).
+// Every global input is strictly read-only throughout the kernel, and out_cands/cand_cnt/
+// overflow_flag are write/atomic-only (never read back). Every barrier synchronizes solely
+// __shared__ LDS (s_q, s_kbuf, s_cta_max_vq, s_bad_q_mask), eliminating buffer_gl0_inv and
+// barrier-forced vmcnt(0)/vscnt(0) stalls at every 128-key strip on gfx11/gfx12.
+static inline bool opus_k2_prefill_w94_opt_enabled() noexcept {
+    static const bool en =
+        opus_k2_parse_bool_str(std::getenv("NEFON_PREFILL_W94_OPT"), false);
+    return en;
+}
+
+template <bool LDS_BAR = false>
+__device__ __forceinline__ void k2_cta_lds_barrier() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(NEFON_HIP_WMMA_GFX11) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (LDS_BAR) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+        __builtin_amdgcn_s_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+        return;
+    }
+#endif
+    __syncthreads();
+}
+
 // Cooperative 512-thread loader: 256 threads per q-block, one (head, group) pair
 // and one query row each. Both Q12 planes are copied verbatim from HBM (no
 // Q12 -> Q8 projection, no residual accumulation), and the meta table is filled
 // with the same (q_half_sc12, q_bias12) pair Stage 2 reads straight from HBM.
+template <bool LDS_BAR = false>
 __device__ __forceinline__ void k2_v2i_load_mq32_q12_to_lds_512(
     const uint8_t* __restrict__ qn12_base,
     const float*   __restrict__ q_half_sc12_base,
@@ -6708,7 +6736,7 @@ __device__ __forceinline__ void k2_v2i_load_mq32_q12_to_lds_512(
     bool row_bad = false;
 
     if (tid < kV2iQBlocksPerGroup) s_bad_q_mask[tid] = 0u;
-    __syncthreads();
+    k2_cta_lds_barrier<LDS_BAR>();
 
     uint8_t* qb_lds = s_q[qb_loc];
     K2QMeta* s_meta = reinterpret_cast<K2QMeta*>(qb_lds + kQNibbleLds<12>);
@@ -6763,14 +6791,14 @@ __device__ __forceinline__ void k2_v2i_load_mq32_q12_to_lds_512(
     if (row_bad) {
         atomicOr(&s_bad_q_mask[qb_loc], 1u << static_cast<uint32_t>(r));
     }
-    __syncthreads();
+    k2_cta_lds_barrier<LDS_BAR>();
 }
 
 // Single-kernel inline-Q12 scan. Mirrors opus_k2_v2_mq64_stage1_kernel's control
 // flow (same slicing, same double-buffered prefetch, same SPARSE contract) but
 // scores exactly and applies Stage 2's keeper rule inline, so out_cands /
 // cand_cnt are final on return.
-template <bool CAUSAL, bool SPARSE>
+template <bool CAUSAL, bool SPARSE, bool LDS_BAR = false>
 __global__ __launch_bounds__(kV2iBlockThreads, 1)
 void opus_k2_v2_inline_mq32_q12_kernel(
     const uint8_t*  __restrict__ qn12_base,
@@ -6823,7 +6851,7 @@ void opus_k2_v2_inline_mq32_q12_kernel(
     const uint32_t qb_base = grp * static_cast<uint32_t>(kV2iQBlocksPerGroup);
     const uint32_t qb      = qb_base + static_cast<uint32_t>(qb_l);
 
-    k2_v2i_load_mq32_q12_to_lds_512(
+    k2_v2i_load_mq32_q12_to_lds_512<LDS_BAR>(
         qn12_base, q_half_sc12_base, q_bias12_base, w_copy, M, qb_base, tid, s_q, s_bad_q_mask);
 
     const uint32_t n_tiles = (n_keys + static_cast<uint32_t>(kKeyTileRows) - 1u) /
@@ -6882,10 +6910,10 @@ void opus_k2_v2_inline_mq32_q12_kernel(
 
     if constexpr (CAUSAL) {
         if (tid == 0) s_cta_max_vq = 0u;
-        __syncthreads();
+        k2_cta_lds_barrier<LDS_BAR>();
         const uint32_t w_max = k2_wave_max_u32(vq);
         if (lane == 0 && sub == 0) atomicMax(&s_cta_max_vq, w_max);
-        __syncthreads();
+        k2_cta_lds_barrier<LDS_BAR>();
         const uint32_t cta_max_vq = s_cta_max_vq;
         const uint32_t first_key  = key_base + (phys_step(s0) << kV2iStripShift);
         const uint32_t first_orig = k2_remap_compact_key(first_key, slab_orig_base, num_compact_slabs);
@@ -6983,7 +7011,7 @@ void opus_k2_v2_inline_mq32_q12_kernel(
     K2V2iPrefetchRegs pf;
     k2_v2i_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_gp, lane);
     k2_v2i_commit_key_strip(s_kbuf[0], pf, sub, ld_gp, lane);
-    __syncthreads();
+    k2_cta_lds_barrier<LDS_BAR>();
 
     for (uint32_t st = s0; st < s1; ++st) {
         const uint32_t pst = phys_step(st);
@@ -7023,7 +7051,7 @@ void opus_k2_v2_inline_mq32_q12_kernel(
 
         if (has_nxt) {
             k2_v2i_commit_key_strip(s_kbuf[buf_nxt], pf, sub, ld_gp, lane);
-            __syncthreads();
+            k2_cta_lds_barrier<LDS_BAR>();
         }
     }
 
@@ -7086,6 +7114,7 @@ __device__ __forceinline__ uint16_t k2_v2i_q8r_calc_k_l2_bf16_up(
 // Cooperative 512-thread loader (256 thr/qblock): unpacks Q12 -> balanced Q8 +
 // exact per-(query,group) L2 Cauchy-Schwarz coeff E_g into s_q (21,504 B).
 // Reuses s_kbuf[0] as temporary err_pair scratch (2,048 B) before key prefetch.
+template <bool LDS_BAR = false>
 __device__ __forceinline__ void k2_v2i_q8r_load_mq32_to_lds_512(
     const uint8_t* __restrict__ qn12_base,
     const float*   __restrict__ q_half_sc12_base,
@@ -7127,7 +7156,7 @@ __device__ __forceinline__ void k2_v2i_q8r_load_mq32_to_lds_512(
             row_bad = true;
         }
     }
-    __syncthreads();
+    k2_cta_lds_barrier<LDS_BAR>();
 
     float qhs12 = 0.0f;
     int32_t sum_q8 = 0;
@@ -7194,7 +7223,7 @@ __device__ __forceinline__ void k2_v2i_q8r_load_mq32_to_lds_512(
     s_meta[hg * kQBlockRows + r] = e;
 
     s_err_tmp[qb_loc * 256 + sub_tid] = err_hg;
-    __syncthreads();
+    k2_cta_lds_barrier<LDS_BAR>();
     if (sub_tid < kIdxNumGroups * kQBlockRows) {
         const float* et = s_err_tmp + qb_loc * 256;
         const float eg_tot = ((et[sub_tid] + et[sub_tid + 64]) +
@@ -7207,7 +7236,7 @@ __device__ __forceinline__ void k2_v2i_q8r_load_mq32_to_lds_512(
     if (row_bad) {
         atomicOr(&s_bad_q_mask[qb_loc], 1u << static_cast<uint32_t>(r));
     }
-    __syncthreads();
+    k2_cta_lds_barrier<LDS_BAR>();
 }
 
 // gp==0 loads full 8 B sc (+64); gp==1 loads only 4 B sc.y (+68), cutting gp=1 sc bytes in half.
@@ -7428,7 +7457,7 @@ __device__ __forceinline__ float k2_v2i_q8r_rescore_one_q12_l1(
     return sum;
 }
 
-template <bool CAUSAL, bool SPARSE>
+template <bool CAUSAL, bool SPARSE, bool LDS_BAR = false>
 __global__ __launch_bounds__(kV2iBlockThreads, 1)
 void opus_k2_v2_inline_mq32_q8r_kernel(
     const uint8_t*  __restrict__ qn12_base,
@@ -7481,7 +7510,7 @@ void opus_k2_v2_inline_mq32_q8r_kernel(
     const uint32_t qb_base  = grp * static_cast<uint32_t>(kV2iQBlocksPerGroup);
     const uint32_t qb       = qb_base + static_cast<uint32_t>(qb_l);
 
-    k2_v2i_q8r_load_mq32_to_lds_512(
+    k2_v2i_q8r_load_mq32_to_lds_512<LDS_BAR>(
         qn12_base, q_half_sc12_base, w_copy, M, qb_base, tid, s_q,
         reinterpret_cast<float*>(&s_kbuf[0]), s_bad_q_mask);
 
@@ -7541,10 +7570,10 @@ void opus_k2_v2_inline_mq32_q8r_kernel(
 
     if constexpr (CAUSAL) {
         if (tid == 0) s_cta_max_vq = 0u;
-        __syncthreads();
+        k2_cta_lds_barrier<LDS_BAR>();
         const uint32_t w_max = k2_wave_max_u32(vq);
         if (lane == 0 && sub == 0) atomicMax(&s_cta_max_vq, w_max);
-        __syncthreads();
+        k2_cta_lds_barrier<LDS_BAR>();
         const uint32_t cta_max_vq = s_cta_max_vq;
         const uint32_t first_key  = key_base + (phys_step(s0) << kV2iStripShift);
         const uint32_t first_orig = k2_remap_compact_key(first_key, slab_orig_base, num_compact_slabs);
@@ -7649,7 +7678,7 @@ void opus_k2_v2_inline_mq32_q8r_kernel(
     K2V2iQ8rPrefetchRegs pf;
     k2_v2i_q8r_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_gp, lane);
     k2_v2i_q8r_commit_key_strip(s_kbuf[0], pf, sub, ld_gp, lane);
-    __syncthreads();
+    k2_cta_lds_barrier<LDS_BAR>();
 
     for (uint32_t st = s0; st < s1; ++st) {
         const uint32_t pst = phys_step(st);
@@ -7687,7 +7716,7 @@ void opus_k2_v2_inline_mq32_q8r_kernel(
 
         if (has_nxt) {
             k2_v2i_q8r_commit_key_strip(s_kbuf[buf_nxt], pf, sub, ld_gp, lane);
-            __syncthreads();
+            k2_cta_lds_barrier<LDS_BAR>();
         }
     }
 
@@ -7757,65 +7786,58 @@ int launch_opus_k2_v2_inline_impl(
     const uint32_t steps_per_wg = (n_steps + wgs_per_grp - 1u) / wgs_per_grp;
 
     const bool lpt_desc = CAUSAL && opus_k2_lpt_desc_env_cached();
+    const bool w94_lds_bar = opus_k2_prefill_w94_opt_enabled();
     const bool use_q8r =
         opus_k2_v2_inline_q8r_env_enabled() &&
         (d_qn12 != nullptr) && (d_q_half_sc12 != nullptr) && (d_q_bias12 != nullptr) &&
         (d_w_copy != nullptr) && (d_tau != nullptr) && (d_idx_k_i4 != nullptr) &&
         (d_out_cands != nullptr) && (d_cand_cnt != nullptr) && (d_overflow != nullptr);
+    auto launch_q8r = [&]<bool SP, bool LB>() {
+        hipLaunchKernelGGL(
+            (opus_k2_v2_inline_mq32_q8r_kernel<CAUSAL, SP, LB>),
+            dim3(n_groups * wgs_per_grp),
+            dim3(static_cast<unsigned int>(kV2iBlockThreads)),
+            0,
+            stream,
+            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+            SP ? d_active_blocks : nullptr, SP ? static_cast<uint32_t>(n_active_blocks) : 0u,
+            SP ? d_active_count : nullptr, SP ? static_cast<uint32_t>(sid_block_size) : 0u,
+            SP ? spb_shift : 0u, SP ? spb_mask : 0u,
+            SP ? nullptr : d_slab_orig_base, SP ? 0u : num_compact_slabs, lpt_desc);
+    };
     if (use_q8r) {
         if (sparse) {
-            hipLaunchKernelGGL(
-                (opus_k2_v2_inline_mq32_q8r_kernel<CAUSAL, true>),
-                dim3(n_groups * wgs_per_grp),
-                dim3(static_cast<unsigned int>(kV2iBlockThreads)),
-                0,
-                stream,
-                d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
-                M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
-                d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-                d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
-                static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask,
-                nullptr, 0u, lpt_desc);
+            if (w94_lds_bar) launch_q8r.template operator()<true, true>();
+            else             launch_q8r.template operator()<true, false>();
         } else {
-            hipLaunchKernelGGL(
-                (opus_k2_v2_inline_mq32_q8r_kernel<CAUSAL, false>),
-                dim3(n_groups * wgs_per_grp),
-                dim3(static_cast<unsigned int>(kV2iBlockThreads)),
-                0,
-                stream,
-                d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
-                M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
-                d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-                nullptr, 0u, nullptr, 0u, 0u, 0u,
-                d_slab_orig_base, num_compact_slabs, lpt_desc);
+            if (w94_lds_bar) launch_q8r.template operator()<false, true>();
+            else             launch_q8r.template operator()<false, false>();
         }
         return static_cast<int>(hipGetLastError());
     }
+    auto launch_q12 = [&]<bool SP, bool LB>() {
+        hipLaunchKernelGGL(
+            (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, SP, LB>),
+            dim3(n_groups * wgs_per_grp),
+            dim3(static_cast<unsigned int>(kV2iBlockThreads)),
+            0,
+            stream,
+            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+            SP ? d_active_blocks : nullptr, SP ? static_cast<uint32_t>(n_active_blocks) : 0u,
+            SP ? d_active_count : nullptr, SP ? static_cast<uint32_t>(sid_block_size) : 0u,
+            SP ? spb_shift : 0u, SP ? spb_mask : 0u,
+            SP ? nullptr : d_slab_orig_base, SP ? 0u : num_compact_slabs, lpt_desc);
+    };
     if (sparse) {
-        hipLaunchKernelGGL(
-            (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, true>),
-            dim3(n_groups * wgs_per_grp),
-            dim3(static_cast<unsigned int>(kV2iBlockThreads)),
-            0,
-            stream,
-            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
-            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
-            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-            d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
-            static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask,
-            nullptr, 0u, lpt_desc);
+        if (w94_lds_bar) launch_q12.template operator()<true, true>();
+        else             launch_q12.template operator()<true, false>();
     } else {
-        hipLaunchKernelGGL(
-            (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, false>),
-            dim3(n_groups * wgs_per_grp),
-            dim3(static_cast<unsigned int>(kV2iBlockThreads)),
-            0,
-            stream,
-            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
-            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
-            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-            nullptr, 0u, nullptr, 0u, 0u, 0u,
-            d_slab_orig_base, num_compact_slabs, lpt_desc);
+        if (w94_lds_bar) launch_q12.template operator()<false, true>();
+        else             launch_q12.template operator()<false, false>();
     }
     // No Stage 2: cand_cnt / out_cands are already exact and compacted.
     return static_cast<int>(hipGetLastError());

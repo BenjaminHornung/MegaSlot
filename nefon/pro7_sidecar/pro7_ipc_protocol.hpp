@@ -84,6 +84,7 @@ inline constexpr uint64_t kSkvDualRowBytes    = 576ull; // full K8V8 dual row
 inline constexpr uint64_t kSkvResY1RowBytes   = 336ull; // 128B K4_lo + 192B V6_lo + 16B meta/scales
 inline constexpr uint64_t kSkvIndexEntryBytes = 4ull;   // open-addressed uint32 slot (tok verified inside record)
 inline constexpr uint64_t kSkvLoadFactor      = 2ull;   // 2x load factor
+inline constexpr uint32_t kSkvMaxProbe        = 64u;    // W94-T1 P1-4: 64-probe linear window (<1e-15 fail @ 0.5 load)
 inline constexpr uint64_t kSkvP02Denom        = 50ull;  // p_hi = 0.02 = 1/50
 
 static_assert(kK4V2RowBytes + kIdxI4RowBytes == 312ull, "312 B/tok/L");
@@ -439,7 +440,7 @@ inline bool validate_cmd(
         case Pro7Opcode::DsaPrefillChunk: {
             if (c.layer >= kDsaLayers) return false;
             if (c.n_tokens == 0 || c.n_tokens > kMaxPrefillChunkM) return false;
-            if (c.past_len > max_tokens) return false;
+            if (uint64_t{c.past_len} + uint64_t{c.n_tokens} > max_tokens) return false;
             if (c.topk == 0 || c.topk > kMaxTopK) return false;
             const uint64_t need = decode_req_bytes(c.n_tokens);
             const uint64_t rsp_need = decode_rsp_bytes(c.n_tokens);
@@ -718,7 +719,7 @@ struct Pro7Hbm2ArenaLayout {
         const uint64_t skv_slots = cfg.enable_skv ? ((req_tokens + kSkvP02Denom - 1ull) / kSkvP02Denom) : 0ull;
         const uint64_t sp_cap = cfg.enable_skv ? (kSkvLoadFactor * skv_slots) : 0ull;
         const uint64_t pin_words = cfg.enable_skv ? ((req_tokens + 31ull) / 32ull) : 0ull;
-        const uint64_t pin_bytes_per_l = cfg.enable_skv ? ((req_tokens + 7ull) / 8ull) : 0ull;
+        const uint64_t pin_bytes_per_l = cfg.enable_skv ? (pin_words * sizeof(uint32_t)) : 0ull;
         const uint64_t skv_row_b = cfg.dual_k8v8 ? kSkvDualRowBytes : kSkvResY1RowBytes;
 
         const uint64_t b_k4v2 = uint64_t{kDsaLayers} * req_tokens * kK4V2RowBytes;

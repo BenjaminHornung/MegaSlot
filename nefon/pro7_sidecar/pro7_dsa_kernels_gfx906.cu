@@ -428,7 +428,8 @@ __device__ __forceinline__ int32_t pro7_skv_lookup_slot(
     if (!pin_bitmap || !sp_index || !skv_pool || sp_table_cap == 0u || skv_slots == 0u) return -1;
     if (((pin_bitmap[tok >> 5] >> (tok & 31u)) & 1u) == 0u) return -1;
     const uint32_t start = side_pool_bucket(tok, sp_table_cap);
-    for (uint32_t p = 0; p < 8u; ++p) {
+    const uint32_t max_p = (sp_table_cap < kSkvMaxProbe) ? sp_table_cap : kSkvMaxProbe;
+    for (uint32_t p = 0; p < max_p; ++p) {
         uint32_t idx = start + p;
         if (idx >= sp_table_cap) idx -= sp_table_cap;
         const uint32_t slot = sp_index[idx];
@@ -696,10 +697,13 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
     uint32_t&              out_status,
     uint32_t&              out_aux) noexcept
 {
-    const uint32_t topk = (req_topk < past_len) ? req_topk : past_len;
-    const uint32_t hot_end = ((cmd_flags & kPro7FlagHotPrefix) != 0u) ? cmd_aux : 0u;
-    const uint32_t eff_flags = dual_k8v8 ? (cmd_flags | kPro7FlagDualK8v8) : (cmd_flags & ~kPro7FlagDualK8v8);
     const Pro7LayerDevicePtrs* lp = &st->layers[L];
+    const uint32_t eff_past = (past_len <= lp->max_tokens) ? past_len : lp->max_tokens;
+    const uint32_t hot_end_raw = ((cmd_flags & kPro7FlagHotPrefix) != 0u) ? cmd_aux : 0u;
+    const uint32_t hot_end = (hot_end_raw < eff_past) ? hot_end_raw : eff_past;
+    const uint32_t avail = eff_past - hot_end;
+    const uint32_t topk = (req_topk < avail) ? req_topk : avail;
+    const uint32_t eff_flags = dual_k8v8 ? (cmd_flags | kPro7FlagDualK8v8) : (cmd_flags & ~kPro7FlagDualK8v8);
 
     const uint16_t* q_attn = reinterpret_cast<const uint16_t*>(req_ptr);
     const uint16_t* q_idx  = reinterpret_cast<const uint16_t*>(req_ptr + decode_q_attn_bytes(M));
@@ -707,104 +711,144 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
     uint16_t*       a_out  = reinterpret_cast<uint16_t*>(rsp_ptr);
     float*          l_out  = reinterpret_cast<float*>(rsp_ptr + decode_attn_out_bytes(M));
 
+    // W94-T1 P1-5: when topk == 0 (empty visible prefix), emit zero attn_out and -FLT_MAX LSE directly
+    // without touching stale d_split_{m,l,o}.
+    if (topk == 0u) {
+        if (blockIdx.x < M) {
+            const uint32_t m = blockIdx.x;
+            uint16_t* dst_a = a_out + uint64_t{m} * kQHeads * kHeadDim;
+            float*    dst_l = l_out + uint64_t{m} * kQHeads;
+            for (uint32_t i = threadIdx.x; i < kQHeads * kHeadDim; i += blockDim.x) dst_a[i] = 0u;
+            if (threadIdx.x < kQHeads) dst_l[threadIdx.x] = -3.402823466e+38f;
+        }
+        pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        out_status = static_cast<uint32_t>(Pro7Status::Ok);
+        out_aux = 0u;
+        return;
+    }
+
+    // Initialize running per-row top-k min-heaps (d_hist[0..M-1] = heap_sz, d_hist[kMaxDecodeM] = total_act_blks).
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         *st->d_active_count = 0u;
         *st->d_overflow_flag = 0u;
         *st->d_skv_hits = 0u;
-        for (uint32_t m = 0; m < M; ++m) st->d_cand_cnt[m] = 0u;
+        st->d_hist[kMaxDecodeM] = 0u;
+        for (uint32_t m = 0; m < M; ++m) {
+            st->d_cand_cnt[m] = 0u;
+            st->d_hist[m] = 0u;
+        }
+    }
+    if (blockIdx.x < M) {
+        const uint32_t m = blockIdx.x;
+        int32_t* out_ids = st->d_topk_ids + m * kMaxTopK;
+        float*   out_sc  = st->d_topk_scores + m * kMaxTopK;
+        for (uint32_t i = threadIdx.x; i < topk; i += blockDim.x) {
+            out_ids[i] = -1;
+            out_sc[i] = -3.402823466e+38f;
+        }
     }
     pro7_grid_barrier(st->d_bar_cnt, local_gen);
 
-    // Phase 1: Box64 cold-block pruning (0-FN fail-closed).
-    const uint32_t n_blocks = (past_len + kBoxBlockSize - 1u) / kBoxBlockSize;
+    // W94-T1 P0-2: Chunked multi-pass Box64 + INT4 scan with live running top-k threshold tau[m].
+    // Each chunk is <= 256 blocks (256 * 64 = 16,384 == kPro7MaxCandPerRow tokens), mathematically
+    // guaranteeing ZERO silent candidate drops across up to 6.2M+ tokens while pruning 0-FN via live tau[m]!
+    constexpr uint32_t kChunkBlocks = kPro7MaxCandPerRow / kBoxBlockSize; // 256 blocks = 16,384 tokens
+    const uint32_t n_blocks = (eff_past + kBoxBlockSize - 1u) / kBoxBlockSize;
     const bool use_box64 = ((eff_flags & kPro7FlagBox64) != 0u) && lp->box64_meta && lp->box64_minmax && (n_blocks > 0u);
     const bool use_q12 = (eff_flags & kPro7FlagQ12Udot8) != 0u;
     const float extra_q_rel = use_q12 ? (1.0f / 2047.0f) : (1.0f / 127.0f);
     const uint32_t tid_g = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride_g = gridDim.x * blockDim.x;
+    const uint32_t wave_g = tid_g >> 6;
+    const uint32_t n_waves = stride_g >> 6;
+    const uint32_t lane = threadIdx.x & 63u;
     const uint32_t start_blk = hot_end >> 6;
+    const bool keep_all_small = (avail <= topk);
 
-    if (use_box64) {
-        for (uint32_t b = start_blk + tid_g; b < n_blocks; b += stride_g) {
+    for (uint32_t b_lo = start_blk; b_lo < n_blocks; b_lo += kChunkBlocks) {
+        const uint32_t b_hi = ((b_lo + kChunkBlocks) < n_blocks) ? (b_lo + kChunkBlocks) : n_blocks;
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            *st->d_active_count = 0u;
+            for (uint32_t m = 0; m < M; ++m) st->d_cand_cnt[m] = 0u;
+        }
+        pro7_grid_barrier(st->d_bar_cnt, local_gen);
+
+        bool all_heaps_full = !keep_all_small && use_box64;
+        if (all_heaps_full) {
+            for (uint32_t m = 0; m < M; ++m) {
+                if (st->d_hist[m] < topk) { all_heaps_full = false; break; }
+            }
+        }
+
+        // Sub-phase 1: Box64 0-FN cold-block prune for chunk [b_lo, b_hi) using live tau[m] = heap root.
+        for (uint32_t b = b_lo + tid_g; b < b_hi; b += stride_g) {
             bool keep = false;
-            const Box64Meta8 meta = lp->box64_meta[b];
-            const uint8_t* mm = lp->box64_minmax + uint64_t{b} * kBox64MinMaxBytes;
-            if (!pro7_box64_is_valid_full(meta)) {
+            if (!all_heaps_full) {
                 keep = true;
             } else {
-                for (uint32_t m = 0; m < M; ++m) {
-                    const float ub = pro7_box64_block_ub_0fn(
-                        q_idx + uint64_t{m} * kIdxHeads * kIdxDim,
-                        w_proj + uint64_t{m} * kIdxHeads,
-                        meta, mm, extra_q_rel);
-                    if (ub >= -3.0e38f) { keep = true; break; }
+                const Box64Meta8 meta = lp->box64_meta[b];
+                if (!pro7_box64_is_valid_full(meta)) {
+                    keep = true;
+                } else {
+                    const uint8_t* mm = lp->box64_minmax + uint64_t{b} * kBox64MinMaxBytes;
+                    for (uint32_t m = 0; m < M; ++m) {
+                        const float tau_m = st->d_topk_scores[m * kMaxTopK];
+                        const float ub = pro7_box64_block_ub_0fn(
+                            q_idx + uint64_t{m} * kIdxHeads * kIdxDim,
+                            w_proj + uint64_t{m} * kIdxHeads,
+                            meta, mm, extra_q_rel);
+                        if (ub >= tau_m) { keep = true; break; }
+                    }
                 }
             }
             if (keep) {
                 const uint32_t pos = atomicAdd(st->d_active_count, 1u);
                 if (pos < kPro7MaxActiveBlocks) st->d_active_blocks[pos] = b;
-                else atomicOr(st->d_overflow_flag, 1u);
             }
         }
-    } else if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *st->d_overflow_flag = 1u;
-    }
-    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        pro7_grid_barrier(st->d_bar_cnt, local_gen);
 
-    // Phase 2: Candidate scoring via INT4 scan (1 Wave64 = 1 block = 64 contiguous tokens).
-    const bool dense_fb = (*st->d_overflow_flag != 0u);
-    const uint32_t act_blks = dense_fb ? (n_blocks - start_blk) : *st->d_active_count;
-    const uint32_t wave_g = tid_g >> 6;
-    const uint32_t n_waves = stride_g >> 6;
-    const uint32_t lane = threadIdx.x & 63u;
+        const uint32_t chunk_act = *st->d_active_count;
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            st->d_hist[kMaxDecodeM] += chunk_act;
+        }
 
-    for (uint32_t bi = wave_g; bi < act_blks; bi += n_waves) {
-        const uint32_t phys_blk = dense_fb ? (start_blk + bi) : st->d_active_blocks[bi];
-        const uint32_t tok = phys_blk * kBoxBlockSize + lane;
-        if (tok >= hot_end && tok < past_len) {
-            const uint8_t* row72 = lp->idx_i4 + uint64_t{tok} * kIdxI4RowBytes;
-            for (uint32_t m = 0; m < M; ++m) {
-                const float sc = use_q12
-                    ? pro7_score_tok_i4_q12_udot8_fp16q(
-                          row72, q_idx + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads)
-                    : pro7_score_tok_i4_sdot4_fp16q(
-                          row72, q_idx + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads);
-                const uint32_t slot = atomicAdd(&st->d_cand_cnt[m], 1u);
-                if (slot < kPro7MaxCandPerRow) {
-                    const uint32_t off = m * kPro7MaxCandPerRow + slot;
-                    st->d_cand_keys[off] = tok;
-                    st->d_cand_scores[off] = sc;
-                } else {
-                    atomicOr(st->d_overflow_flag, 2u);
+        // Sub-phase 2: INT4 scan over surviving blocks in this chunk (<= 16,384 tokens -> 0 drops!).
+        for (uint32_t bi = wave_g; bi < chunk_act; bi += n_waves) {
+            const uint32_t phys_blk = st->d_active_blocks[bi];
+            const uint32_t tok = phys_blk * kBoxBlockSize + lane;
+            if (tok >= hot_end && tok < eff_past) {
+                const uint8_t* row72 = lp->idx_i4 + uint64_t{tok} * kIdxI4RowBytes;
+                for (uint32_t m = 0; m < M; ++m) {
+                    const float sc = use_q12
+                        ? pro7_score_tok_i4_q12_udot8_fp16q(
+                              row72, q_idx + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads)
+                        : pro7_score_tok_i4_sdot4_fp16q(
+                              row72, q_idx + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads);
+                    if (st->d_hist[m] >= topk && sc <= st->d_topk_scores[m * kMaxTopK]) continue;
+                    const uint32_t slot = atomicAdd(&st->d_cand_cnt[m], 1u);
+                    if (slot < kPro7MaxCandPerRow) {
+                        const uint32_t off = m * kPro7MaxCandPerRow + slot;
+                        st->d_cand_keys[off] = tok;
+                        st->d_cand_scores[off] = sc;
+                    } else {
+                        atomicOr(st->d_overflow_flag, 2u);
+                    }
                 }
             }
         }
-    }
-    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        pro7_grid_barrier(st->d_bar_cnt, local_gen);
 
-    // Phase 3: Exact top-k selection per row (CTAs 0..M-1).
-    if (blockIdx.x < M && threadIdx.x == 0) {
-        const uint32_t m = blockIdx.x;
-        const uint32_t cnt_raw = st->d_cand_cnt[m];
-        const uint32_t cnt = (cnt_raw < kPro7MaxCandPerRow) ? cnt_raw : kPro7MaxCandPerRow;
-        const uint32_t base_c = m * kPro7MaxCandPerRow;
-        int32_t* out_ids = st->d_topk_ids + m * kMaxTopK;
-        float*   out_sc  = st->d_topk_scores + m * kMaxTopK;
+        // Sub-phase 3: Merge chunk survivors into running per-row top-k min-heap (CTAs 0..M-1).
+        if (blockIdx.x < M && threadIdx.x == 0) {
+            const uint32_t m = blockIdx.x;
+            const uint32_t cnt_raw = st->d_cand_cnt[m];
+            const uint32_t cnt = (cnt_raw < kPro7MaxCandPerRow) ? cnt_raw : kPro7MaxCandPerRow;
+            const uint32_t base_c = m * kPro7MaxCandPerRow;
+            int32_t* out_ids = st->d_topk_ids + m * kMaxTopK;
+            float*   out_sc  = st->d_topk_scores + m * kMaxTopK;
+            uint32_t hsz = st->d_hist[m];
 
-        if (cnt <= topk) {
-            for (uint32_t i = 0; i < cnt; ++i) {
-                out_ids[i] = static_cast<int32_t>(st->d_cand_keys[base_c + i]);
-                out_sc[i] = st->d_cand_scores[base_c + i];
-            }
-            for (uint32_t i = cnt; i < topk; ++i) {
-                out_ids[i] = -1;
-                out_sc[i] = -3.402823466e+38f;
-            }
-        } else {
-            for (uint32_t i = 0; i < topk; ++i) {
-                out_ids[i] = static_cast<int32_t>(st->d_cand_keys[base_c + i]);
-                out_sc[i] = st->d_cand_scores[base_c + i];
-            }
             auto sift_down = [&](uint32_t idx) {
                 while (true) {
                     const uint32_t l = idx * 2u + 1u;
@@ -818,20 +862,31 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
                     idx = sm;
                 }
             };
-            for (int32_t i = static_cast<int32_t>(topk / 2u) - 1; i >= 0; --i) {
-                sift_down(static_cast<uint32_t>(i));
-            }
-            for (uint32_t i = topk; i < cnt; ++i) {
+
+            for (uint32_t i = 0; i < cnt; ++i) {
                 const float s = st->d_cand_scores[base_c + i];
-                if (s > out_sc[0]) {
+                const int32_t tk = static_cast<int32_t>(st->d_cand_keys[base_c + i]);
+                if (hsz < topk) {
+                    out_sc[hsz] = s;
+                    out_ids[hsz] = tk;
+                    ++hsz;
+                    if (hsz == topk) {
+                        for (int32_t p = static_cast<int32_t>(topk / 2u) - 1; p >= 0; --p) {
+                            sift_down(static_cast<uint32_t>(p));
+                        }
+                    }
+                } else if (s > out_sc[0]) {
                     out_sc[0] = s;
-                    out_ids[0] = static_cast<int32_t>(st->d_cand_keys[base_c + i]);
+                    out_ids[0] = tk;
                     sift_down(0u);
                 }
             }
+            st->d_hist[m] = hsz;
         }
+        pro7_grid_barrier(st->d_bar_cnt, local_gen);
     }
-    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+
+    const uint32_t act_blks = st->d_hist[kMaxDecodeM];
 
     // Phase 4: Split-KV sparse MQA gather.
     const uint32_t n_splits = gridDim.x / M;
@@ -892,11 +947,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
     while (true) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             uint32_t spins = 0u;
+            bool stopped = false;
             while (pro7_sys_load_u64_acq(&d_mailbox->gpu_cmd_tail) == cmd_head) {
                 if (pro7_sys_load_u32_acq(&d_mailbox->stop_flag) != 0u) {
                     st->d_cur_cmd->opcode = static_cast<uint16_t>(Pro7Opcode::Shutdown);
                     st->d_cur_cmd->seq = 0ull;
                     pro7_agent_store_u64_rel(st->d_epoch, my_epoch + 1ull);
+                    stopped = true;
                     break;
                 }
                 if (++spins >= 64u) {
@@ -904,7 +961,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
                     spins = 0u;
                 }
             }
-            if (pro7_sys_load_u64_acq(&d_mailbox->gpu_cmd_tail) != cmd_head) {
+            // W94-T1 P1-5: do not overwrite stop_flag Shutdown with a concurrent gpu_cmd_tail update.
+            if (!stopped && pro7_sys_load_u64_acq(&d_mailbox->gpu_cmd_tail) != cmd_head) {
                 const uint64_t slot = cmd_head & 63ull;
                 const Pro7CmdDesc* src = &d_mailbox->cmd_slots[slot];
                 uint64_t* dst64 = reinterpret_cast<uint64_t*>(st->d_cur_cmd);
@@ -972,26 +1030,36 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
         } else if (op == Pro7Opcode::ResetSeq) {
             const uint32_t cmd_layer = cptr->layer;
             const uint32_t cmd_past = cptr->past_len;
-            if (blockIdx.x == 0 && threadIdx.x == 0) {
+            if (cmd_layer >= kDsaLayers && cmd_layer != kLayerAll) {
+                status = static_cast<uint32_t>(Pro7Status::BadDesc);
+            } else {
                 const uint32_t l_beg = (cmd_layer == kLayerAll) ? 0u : cmd_layer;
                 const uint32_t l_end = (cmd_layer == kLayerAll) ? kDsaLayers : (cmd_layer + 1u);
-                for (uint32_t l = l_beg; l < l_end; ++l) {
-                    st->d_layer_past_len[l] = cmd_past;
-                    if (cmd_past == 0u) st->d_skv_alloc[l] = 0u;
+                if (blockIdx.x == 0 && threadIdx.x == 0) {
+                    for (uint32_t l = l_beg; l < l_end; ++l) {
+                        st->d_layer_past_len[l] = cmd_past;
+                        if (cmd_past == 0u) st->d_skv_alloc[l] = 0u;
+                    }
+                    rsp_aux = cmd_past;
                 }
-                rsp_aux = cmd_past;
-            }
-            if (cmd_past == 0u) {
-                const uint32_t l_beg = (cmd_layer == kLayerAll) ? 0u : cmd_layer;
-                const uint32_t l_end = (cmd_layer == kLayerAll) ? kDsaLayers : (cmd_layer + 1u);
                 for (uint32_t l = l_beg; l < l_end; ++l) {
                     const Pro7LayerDevicePtrs* lp = &st->layers[l];
-                    const uint32_t pw = (lp->max_tokens + 31u) / 32u;
-                    if (lp->pin_bitmap) {
-                        for (uint32_t i = tid_g; i < pw; i += stride_g) lp->pin_bitmap[i] = 0u;
+                    // W94-T1 P0-4/P1-1: zero box64_meta for reset/truncated blocks so stale bounds never survive.
+                    if (lp->box64_meta && lp->n_blocks > 0u) {
+                        const uint32_t b_start = (cmd_past == 0u) ? 0u : (cmd_past >> 6);
+                        const Box64Meta8 zero_meta{{0u, 0u, 0u, 0u}};
+                        for (uint32_t b = b_start + tid_g; b < lp->n_blocks; b += stride_g) {
+                            lp->box64_meta[b] = zero_meta;
+                        }
                     }
-                    if (lp->sp_index) {
-                        for (uint32_t i = tid_g; i < lp->sp_table_cap; i += stride_g) lp->sp_index[i] = kSidePoolEmptySlot;
+                    if (cmd_past == 0u) {
+                        const uint32_t pw = (lp->max_tokens + 31u) / 32u;
+                        if (lp->pin_bitmap) {
+                            for (uint32_t i = tid_g; i < pw; i += stride_g) lp->pin_bitmap[i] = 0u;
+                        }
+                        if (lp->sp_index) {
+                            for (uint32_t i = tid_g; i < lp->sp_table_cap; i += stride_g) lp->sp_index[i] = kSidePoolEmptySlot;
+                        }
                     }
                 }
             }
@@ -1001,97 +1069,154 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
             const uint32_t cmd_layer = cptr->layer;
             const uint32_t cmd_past = cptr->past_len;
             const uint32_t cmd_flags = cptr->flags;
-            const uint8_t* pay = d_append_slab + cptr->payload_offset;
-            const auto* hdr = reinterpret_cast<const AppendChunkHdr*>(pay);
+            const bool cmd_dual = (cmd_flags & kPro7FlagDualK8v8) != 0u;
+            const bool sidecar_dual = (dual_k8v8 != 0u);
+            const uint32_t expect_skv = ((cmd_flags & kPro7FlagHasSkvRes) != 0u) ? cptr->aux : 0u;
             const Pro7LayerDevicePtrs* lp = &st->layers[cmd_layer];
-            const uint32_t n_tok = hdr->n_tok;
-            const uint32_t n_skv = hdr->n_skv;
-            if (uint64_t{cmd_past} + n_tok > lp->max_tokens) {
-                status = static_cast<uint32_t>(Pro7Status::OobSeq);
+            if (cmd_dual != sidecar_dual || cptr->payload_bytes < sizeof(AppendChunkHdr)) {
+                status = static_cast<uint32_t>(Pro7Status::BadDesc);
             } else {
-                const uint64_t k4v2_sz = align_up_u64(uint64_t{n_tok} * kK4V2RowBytes, 64ull);
-                const uint64_t idx_sz  = align_up_u64(uint64_t{n_tok} * kIdxI4RowBytes, 64ull);
-                const uint64_t pin_sz  = align_up_u64((uint64_t{n_tok} + 7ull) / 8ull, 64ull);
-                const uint8_t* src_k4v2 = pay + sizeof(AppendChunkHdr);
-                const uint8_t* src_idx  = src_k4v2 + k4v2_sz;
-                const uint8_t* src_pin  = src_idx + idx_sz;
-                const uint8_t* src_skv  = src_pin + pin_sz;
+                const uint8_t* pay = d_append_slab + cptr->payload_offset;
+                const auto* hdr = reinterpret_cast<const AppendChunkHdr*>(pay);
+                const uint32_t n_tok = hdr->n_tok;
+                const uint32_t n_skv = hdr->n_skv;
+                // W94-T1 P0-4: validate inner header n_tok/n_skv & exact payload length before dereferencing slab/arena!
+                if (n_tok != cptr->n_tokens || n_skv != expect_skv ||
+                    append_payload_bytes(n_tok, n_skv, sidecar_dual) > cptr->payload_bytes) {
+                    status = static_cast<uint32_t>(Pro7Status::BadDesc);
+                } else if (uint64_t{cmd_past} + uint64_t{n_tok} > lp->max_tokens) {
+                    status = static_cast<uint32_t>(Pro7Status::OobSeq);
+                } else {
+                    const uint64_t k4v2_sz = align_up_u64(uint64_t{n_tok} * kK4V2RowBytes, 64ull);
+                    const uint64_t idx_sz  = align_up_u64(uint64_t{n_tok} * kIdxI4RowBytes, 64ull);
+                    const uint64_t pin_sz  = align_up_u64((uint64_t{n_tok} + 7ull) / 8ull, 64ull);
+                    const uint8_t* src_k4v2 = pay + sizeof(AppendChunkHdr);
+                    const uint8_t* src_idx  = src_k4v2 + k4v2_sz;
+                    const uint8_t* src_pin  = src_idx + idx_sz;
+                    const uint8_t* src_skv  = src_pin + pin_sz;
 
-                const uint64_t total_k4v2_u4 = (uint64_t{n_tok} * kK4V2RowBytes) >> 4;
-                const uint4* sk_u4 = reinterpret_cast<const uint4*>(src_k4v2);
-                uint4* dk_u4 = reinterpret_cast<uint4*>(lp->k4v2 + uint64_t{cmd_past} * kK4V2RowBytes);
-                for (uint64_t i = tid_g; i < total_k4v2_u4; i += stride_g) dk_u4[i] = sk_u4[i];
+                    const uint64_t total_k4v2_u4 = (uint64_t{n_tok} * kK4V2RowBytes) >> 4;
+                    const uint4* sk_u4 = reinterpret_cast<const uint4*>(src_k4v2);
+                    uint4* dk_u4 = reinterpret_cast<uint4*>(lp->k4v2 + uint64_t{cmd_past} * kK4V2RowBytes);
+                    for (uint64_t i = tid_g; i < total_k4v2_u4; i += stride_g) dk_u4[i] = sk_u4[i];
 
-                const uint64_t total_idx_u2 = (uint64_t{n_tok} * kIdxI4RowBytes) >> 3;
-                const uint2* si_u2 = reinterpret_cast<const uint2*>(src_idx);
-                uint2* di_u2 = reinterpret_cast<uint2*>(lp->idx_i4 + uint64_t{cmd_past} * kIdxI4RowBytes);
-                for (uint64_t i = tid_g; i < total_idx_u2; i += stride_g) di_u2[i] = si_u2[i];
+                    const uint64_t total_idx_u2 = (uint64_t{n_tok} * kIdxI4RowBytes) >> 3;
+                    const uint2* si_u2 = reinterpret_cast<const uint2*>(src_idx);
+                    uint2* di_u2 = reinterpret_cast<uint2*>(lp->idx_i4 + uint64_t{cmd_past} * kIdxI4RowBytes);
+                    for (uint64_t i = tid_g; i < total_idx_u2; i += stride_g) di_u2[i] = si_u2[i];
 
-                if (lp->box64_meta && n_tok > 0u) {
-                    const uint32_t b0 = cmd_past >> 6;
-                    const uint32_t b1 = (cmd_past + n_tok - 1u) >> 6;
-                    for (uint32_t b = b0 + tid_g; b <= b1; b += stride_g) {
-                        lp->box64_meta[b].g_scale_flags[1] |= kBoxFlagMutable;
-                    }
-                }
-
-                if (blockIdx.x == 0 && threadIdx.x == 0 && n_skv > 0u && lp->skv_pool && lp->sp_index && lp->pin_bitmap) {
-                    const bool is_dual = (cmd_flags & kPro7FlagDualK8v8) != 0u || dual_k8v8 != 0u;
-                    const uint64_t rec_pay = is_dual ? kSkvDualRowBytes : kSkvResY1RowBytes;
-                    const uint64_t rec_stride = sizeof(SkvRecordHdr) + rec_pay;
-                    for (uint32_t r = 0; r < n_skv; ++r) {
-                        const auto* rh = reinterpret_cast<const SkvRecordHdr*>(src_skv + uint64_t{r} * rec_stride);
-                        const uint32_t slot = st->d_skv_alloc[cmd_layer];
-                        if (slot >= lp->skv_slots) {
-                            status = static_cast<uint32_t>(Pro7Status::SkvFull);
-                            break;
+                    if (lp->box64_meta && n_tok > 0u) {
+                        const uint32_t b0 = cmd_past >> 6;
+                        const uint32_t b1 = (cmd_past + n_tok - 1u) >> 6;
+                        for (uint32_t b = b0 + tid_g; b <= b1 && b < lp->n_blocks; b += stride_g) {
+                            lp->box64_meta[b].g_scale_flags[1] |= kBoxFlagMutable;
                         }
-                        const uint8_t* rp = src_skv + uint64_t{r} * rec_stride + sizeof(SkvRecordHdr);
-                        uint8_t* dp = lp->skv_pool + uint64_t{slot} * rec_pay;
-                        for (uint64_t b = 0; b < rec_pay; ++b) dp[b] = rp[b];
-                        const uint32_t start_b = side_pool_bucket(rh->tok, lp->sp_table_cap);
-                        bool inserted = false;
-                        for (uint32_t p = 0; p < 8u; ++p) {
-                            uint32_t idx = start_b + p;
-                            if (idx >= lp->sp_table_cap) idx -= lp->sp_table_cap;
-                            if (lp->sp_index[idx] == kSidePoolEmptySlot) {
-                                lp->sp_index[idx] = slot;
-                                lp->pin_bitmap[rh->tok >> 5] |= (1u << (rh->tok & 31u));
-                                st->d_skv_alloc[cmd_layer] = slot + 1u;
-                                inserted = true;
+                    }
+
+                    if (blockIdx.x == 0 && threadIdx.x == 0 && n_skv > 0u &&
+                        lp->skv_pool && lp->sp_index && lp->pin_bitmap && lp->sp_table_cap > 0u) {
+                        const uint64_t rec_pay = sidecar_dual ? kSkvDualRowBytes : kSkvResY1RowBytes;
+                        const uint64_t rec_stride = sizeof(SkvRecordHdr) + rec_pay;
+                        const uint32_t max_p = (lp->sp_table_cap < kSkvMaxProbe) ? lp->sp_table_cap : kSkvMaxProbe;
+                        for (uint32_t r = 0; r < n_skv; ++r) {
+                            const auto* rh = reinterpret_cast<const SkvRecordHdr*>(src_skv + uint64_t{r} * rec_stride);
+                            // W94-T1 P0-4: validate rh->tok < max_tokens BEFORE touching pin_bitmap/sp_index!
+                            if (rh->tok >= lp->max_tokens) {
+                                status = static_cast<uint32_t>(Pro7Status::OobSeq);
                                 break;
                             }
+                            const uint8_t* rp = src_skv + uint64_t{r} * rec_stride + sizeof(SkvRecordHdr);
+                            const uint32_t start_b = side_pool_bucket(rh->tok, lp->sp_table_cap);
+                            // W94-T1 P1-4: probe up to kSkvMaxProbe (64) and update in-place if tok already exists.
+                            uint32_t existing_slot = kSidePoolEmptySlot;
+                            uint32_t empty_idx = kSidePoolEmptySlot;
+                            for (uint32_t p = 0; p < max_p; ++p) {
+                                uint32_t idx = start_b + p;
+                                if (idx >= lp->sp_table_cap) idx -= lp->sp_table_cap;
+                                const uint32_t cur_slot = lp->sp_index[idx];
+                                if (cur_slot == kSidePoolEmptySlot) {
+                                    empty_idx = idx;
+                                    break;
+                                }
+                                if (cur_slot < lp->skv_slots) {
+                                    const uint32_t cur_tok = sidecar_dual
+                                        ? reinterpret_cast<const SkvDualK8v8*>(
+                                              lp->skv_pool + uint64_t{cur_slot} * kSkvDualRowBytes)->tok_id
+                                        : reinterpret_cast<const SkvResidualY1*>(
+                                              lp->skv_pool + uint64_t{cur_slot} * kSkvResY1RowBytes)->tok_id;
+                                    if (cur_tok == rh->tok) {
+                                        existing_slot = cur_slot;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (existing_slot != kSidePoolEmptySlot) {
+                                uint8_t* dp = lp->skv_pool + uint64_t{existing_slot} * rec_pay;
+                                for (uint64_t b = 0; b < rec_pay; ++b) dp[b] = rp[b];
+                                lp->pin_bitmap[rh->tok >> 5] |= (1u << (rh->tok & 31u));
+                            } else if (empty_idx != kSidePoolEmptySlot) {
+                                const uint32_t slot = st->d_skv_alloc[cmd_layer];
+                                if (slot >= lp->skv_slots) {
+                                    status = static_cast<uint32_t>(Pro7Status::SkvFull);
+                                    break;
+                                }
+                                uint8_t* dp = lp->skv_pool + uint64_t{slot} * rec_pay;
+                                for (uint64_t b = 0; b < rec_pay; ++b) dp[b] = rp[b];
+                                lp->sp_index[empty_idx] = slot;
+                                lp->pin_bitmap[rh->tok >> 5] |= (1u << (rh->tok & 31u));
+                                st->d_skv_alloc[cmd_layer] = slot + 1u;
+                            } else {
+                                status = static_cast<uint32_t>(Pro7Status::SkvFull);
+                            }
                         }
-                        if (!inserted) status = static_cast<uint32_t>(Pro7Status::SkvFull);
                     }
-                }
-                if (blockIdx.x == 0 && threadIdx.x == 0) {
-                    const uint32_t end_pos = cmd_past + n_tok;
-                    if (end_pos > st->d_layer_past_len[cmd_layer]) st->d_layer_past_len[cmd_layer] = end_pos;
-                    rsp_aux = st->d_layer_past_len[cmd_layer];
+                    if (blockIdx.x == 0 && threadIdx.x == 0) {
+                        const uint32_t end_pos = cmd_past + n_tok;
+                        if (end_pos > st->d_layer_past_len[cmd_layer]) st->d_layer_past_len[cmd_layer] = end_pos;
+                        rsp_aux = st->d_layer_past_len[cmd_layer];
+                    }
                 }
             }
             pro7_grid_barrier(st->d_bar_cnt, local_gen);
         } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk) &&
                    cptr->layer < kDsaLayers && cptr->n_tokens >= 1u &&
+                   cptr->topk >= 1u && cptr->topk <= kMaxTopK &&
                    (op == Pro7Opcode::DsaPrefillChunk || cptr->n_tokens <= kMaxDecodeM)) {
-            uint32_t q_off = 0u;
-            uint32_t last_aux = 0u;
             const uint32_t total_m = cptr->n_tokens;
             const bool is_prefill = (op == Pro7Opcode::DsaPrefillChunk);
             const bool causal = is_prefill && ((cptr->flags & kPro7FlagCausal) != 0u);
-            while (q_off < total_m) {
-                const uint32_t sub_m = ((total_m - q_off) > kMaxDecodeM) ? kMaxDecodeM : (total_m - q_off);
-                const uint32_t sub_past = cptr->past_len + (causal ? (q_off + sub_m) : 0u);
-                pro7_exec_dsa_decode_coop(
-                    cptr->layer, sub_m, sub_past, cptr->topk, cptr->flags, cptr->aux,
-                    d_qo_cmd_slab + cptr->payload_offset + decode_req_bytes(q_off),
-                    d_qo_rsp_slab + cptr->payload_offset + decode_rsp_bytes(q_off),
-                    st, local_gen, dual_k8v8, status, last_aux);
-                q_off += sub_m;
+            const Pro7LayerDevicePtrs* lp = &st->layers[cptr->layer];
+            const uint64_t req_need = decode_req_bytes(total_m);
+            const uint64_t rsp_need = decode_rsp_bytes(total_m);
+            // W94-T1 P0-4 + P1-2: validate past_len + n_tokens <= max_tokens and Q/O slab bounds!
+            if (cptr->payload_offset > qo_slab_bytes ||
+                req_need > qo_slab_bytes - cptr->payload_offset ||
+                rsp_need > qo_slab_bytes - cptr->payload_offset) {
+                status = static_cast<uint32_t>(Pro7Status::BadDesc);
+                pro7_grid_barrier(st->d_bar_cnt, local_gen);
+            } else if ((is_prefill ? (uint64_t{cptr->past_len} + uint64_t{total_m}) : uint64_t{cptr->past_len}) > lp->max_tokens) {
+                status = static_cast<uint32_t>(Pro7Status::OobSeq);
+                pro7_grid_barrier(st->d_bar_cnt, local_gen);
+            } else {
+                uint32_t q_off = 0u;
+                uint32_t last_aux = 0u;
+                const uint32_t eff_cmd_flags = is_prefill ? (cptr->flags & ~kPro7FlagHotPrefix) : cptr->flags;
+                const uint32_t eff_cmd_aux   = is_prefill ? 0u : cptr->aux;
+                while (q_off < total_m) {
+                    // W94-T1 P1-2: for causal prefill, step 1 row at a time for exact per-row causal visibility.
+                    const uint32_t rem = total_m - q_off;
+                    const uint32_t sub_m = causal ? 1u : ((rem > kMaxDecodeM) ? kMaxDecodeM : rem);
+                    const uint32_t sub_past = cptr->past_len + (causal ? (q_off + 1u) : 0u);
+                    pro7_exec_dsa_decode_coop(
+                        cptr->layer, sub_m, sub_past, cptr->topk, eff_cmd_flags, eff_cmd_aux,
+                        d_qo_cmd_slab + cptr->payload_offset + decode_req_bytes(q_off),
+                        d_qo_rsp_slab + cptr->payload_offset + decode_rsp_bytes(q_off),
+                        st, local_gen, dual_k8v8, status, last_aux);
+                    q_off += sub_m;
+                }
+                rsp_bytes = static_cast<uint32_t>(rsp_need);
+                rsp_aux = last_aux;
             }
-            rsp_bytes = static_cast<uint32_t>(decode_rsp_bytes(total_m));
-            rsp_aux = last_aux;
         } else if (op == Pro7Opcode::Noop) {
             pro7_grid_barrier(st->d_bar_cnt, local_gen);
         } else {
