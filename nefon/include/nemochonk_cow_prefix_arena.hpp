@@ -19,9 +19,11 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -29,11 +31,20 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#if defined(__SSE4_2__) && (defined(__x86_64__) || defined(_M_X64))
+#include <nmmintrin.h>
+#define NEFON_COW_CRC32C_SSE42 1
+#else
+#define NEFON_COW_CRC32C_SSE42 0
+#endif
+
 #if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define NEFON_COW_PREFIX_POSIX 1
 #else
@@ -47,12 +58,18 @@ namespace cow_prefix {
 inline constexpr int      kPrefixBlockTokens = 256;
 inline constexpr uint32_t kNvmeMagic         = 0x5850434Eu; // "NCPX"
 inline constexpr uint32_t kNvmeVersion       = 1u;
-inline constexpr uint32_t kFlagCompactNoMtpKv  = 1u << 0;
-inline constexpr uint32_t kFlagCompactNoMtpIdx = 1u << 1;
-inline constexpr uint32_t kSpillTagCompactBit  = 0x80000u;
+inline constexpr uint32_t kFlagCompactNoMtpKv    = 1u << 0;
+inline constexpr uint32_t kFlagCompactNoMtpIdx   = 1u << 1;
+inline constexpr uint32_t kFlagSeededPayloadCrc  = 1u << 2; // Wave-101 [S3]: piece_seed(hdr_crc, serial)
+inline constexpr uint32_t kSpillTagCompactBit    = 0x80000u;
+inline constexpr size_t   kNvmeDirectAlign       = 4096u;
+inline constexpr size_t   kNvmeDefaultPipeBytes  = 16u * 1024u * 1024u;
+inline constexpr uint32_t kNvmePieceSeedMagic    = 0x5E55105Eu;
 
 // ----------------------------------------------------------------------------
-// 1. Deterministic Castagnoli CRC32C (polynomial 0x82F63B78u, table-driven)
+// 1. Deterministic Castagnoli CRC32C (polynomial 0x82F63B78u)
+//    Wave-101 [S3]: hardware SSE4.2 _mm_crc32_u64 fast path (12-20x faster,
+//    bit-identical to software table) + piece_seed(hdr_crc, serial).
 // ----------------------------------------------------------------------------
 
 inline const std::array<uint32_t, 256>& crc32c_table() noexcept {
@@ -70,7 +87,7 @@ inline const std::array<uint32_t, 256>& crc32c_table() noexcept {
     return kTable;
 }
 
-inline uint32_t crc32c_update(uint32_t crc, const void* data, size_t len) noexcept {
+inline uint32_t crc32c_update_sw(uint32_t crc, const void* data, size_t len) noexcept {
     if (data == nullptr || len == 0u) return crc;
     const auto& tbl = crc32c_table();
     const auto* p = static_cast<const uint8_t*>(data);
@@ -81,8 +98,69 @@ inline uint32_t crc32c_update(uint32_t crc, const void* data, size_t len) noexce
     return c;
 }
 
+inline uint32_t crc32c_sw(const void* data, size_t len) noexcept {
+    return crc32c_update_sw(0xFFFFFFFFu, data, len) ^ 0xFFFFFFFFu;
+}
+
+inline uint32_t crc32c_update_hw(uint32_t crc, const void* data, size_t len) noexcept {
+    if (data == nullptr || len == 0u) return crc;
+#if NEFON_COW_CRC32C_SSE42
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t c = static_cast<uint64_t>(crc);
+    while (len >= 8u) {
+        uint64_t w = 0ULL;
+        std::memcpy(&w, p, 8u);
+        c = _mm_crc32_u64(c, w);
+        p += 8u;
+        len -= 8u;
+    }
+    uint32_t c32 = static_cast<uint32_t>(c);
+    if (len >= 4u) {
+        uint32_t w = 0u;
+        std::memcpy(&w, p, 4u);
+        c32 = _mm_crc32_u32(c32, w);
+        p += 4u;
+        len -= 4u;
+    }
+    if (len >= 2u) {
+        uint16_t w = 0u;
+        std::memcpy(&w, p, 2u);
+        c32 = _mm_crc32_u16(c32, w);
+        p += 2u;
+        len -= 2u;
+    }
+    if (len != 0u) {
+        c32 = _mm_crc32_u8(c32, *p);
+    }
+    return c32;
+#else
+    return crc32c_update_sw(crc, data, len);
+#endif
+}
+
+inline uint32_t crc32c_hw(const void* data, size_t len) noexcept {
+    return crc32c_update_hw(0xFFFFFFFFu, data, len) ^ 0xFFFFFFFFu;
+}
+
+inline uint32_t crc32c_update(uint32_t crc, const void* data, size_t len) noexcept {
+    return crc32c_update_hw(crc, data, len);
+}
+
 inline uint32_t crc32c(const void* data, size_t len) noexcept {
     return crc32c_update(0xFFFFFFFFu, data, len) ^ 0xFFFFFFFFu;
+}
+
+inline constexpr bool crc32c_has_sse42() noexcept {
+    return NEFON_COW_CRC32C_SSE42 != 0;
+}
+
+// Binds each block/piece CRC to its header CRC and monotonic serial/block index.
+inline uint32_t piece_seed(uint32_t hdr_crc, uint64_t serial) noexcept {
+    return crc32c_update(hdr_crc ^ kNvmePieceSeedMagic, &serial, sizeof(serial));
+}
+
+inline uint32_t crc32c_seeded(uint32_t seed, const void* data, size_t len) noexcept {
+    return crc32c_update(seed, data, len) ^ 0xFFFFFFFFu;
 }
 
 // ----------------------------------------------------------------------------
@@ -260,6 +338,608 @@ inline uint32_t compute_nvme_header_crc32c(const CowNvmeBlockHeader& hdr) noexce
     return crc32c(&hdr, offsetof(CowNvmeBlockHeader, header_crc32c));
 }
 
+// Header CRC over invariant metadata (payload_crc32c/header_crc32c zeroed) for piece_seed().
+inline uint32_t compute_nvme_seed_hdr_crc(CowNvmeBlockHeader hdr) noexcept {
+    hdr.payload_crc32c = 0u;
+    hdr.header_crc32c = 0ULL;
+    return crc32c(&hdr, offsetof(CowNvmeBlockHeader, header_crc32c));
+}
+
+inline uint32_t compute_nvme_payload_crc32c(
+    const CowNvmeBlockHeader& hdr,
+    const void* payload,
+    size_t payload_bytes) noexcept
+{
+    if ((hdr.flags & kFlagSeededPayloadCrc) != 0u) {
+        const uint32_t seed = piece_seed(compute_nvme_seed_hdr_crc(hdr), static_cast<uint64_t>(hdr.block_idx));
+        return crc32c_seeded(seed, payload, payload_bytes);
+    }
+    return crc32c(payload, payload_bytes);
+}
+
+// ----------------------------------------------------------------------------
+// 4A. Wave-101 [S3]: 4-KiB-Aligned Double-Buffered O_DIRECT Pipe
+//     (Clean EINVAL/EOPNOTSUPP fallback to buffered pread/pwrite on tmpfs.)
+// ----------------------------------------------------------------------------
+
+inline size_t align_up_4k(size_t n) noexcept {
+    const size_t mask = kNvmeDirectAlign - 1u;
+    return (n + mask) & ~mask;
+}
+
+struct CowNvmeStoreOptions {
+    bool   odirect_pipe     = false;                 // NEFON_NVME_ODIRECT_PIPE (default false)
+    bool   durable          = true;                  // false => atomic rename + batched syncfs()
+    bool   seeded_crc       = false;                 // bind payload CRC via piece_seed(hdr_crc, block_idx)
+    bool   ancestor_gc      = false;                 // NEFON_NVME_ANCESTOR_GC (default false)
+    size_t pipe_piece_bytes = kNvmeDefaultPipeBytes; // 16 MiB default (2 x piece_bytes double buffer)
+    size_t protect_recent   = 3u;                    // Wave-101 [S5]: top-N freshest turn protection
+};
+
+#if NEFON_COW_PREFIX_POSIX
+class AlignedDirectPipe {
+public:
+    explicit AlignedDirectPipe(size_t piece_bytes = kNvmeDefaultPipeBytes) noexcept
+        : piece_bytes_(std::max<size_t>(kNvmeDirectAlign, align_up_4k(piece_bytes))) {}
+
+    ~AlignedDirectPipe() noexcept {
+        for (int i = 0; i < 2; ++i) {
+            if (buf_[i] != nullptr) {
+                std::free(buf_[i]);
+                buf_[i] = nullptr;
+            }
+        }
+    }
+
+    AlignedDirectPipe(const AlignedDirectPipe&) = delete;
+    AlignedDirectPipe& operator=(const AlignedDirectPipe&) = delete;
+
+    bool valid() const noexcept { return buf_[0] != nullptr && buf_[1] != nullptr; }
+    size_t piece_bytes() const noexcept { return piece_bytes_; }
+    bool used_odirect_fallback() const noexcept { return used_fallback_; }
+    bool used_odirect() const noexcept { return used_odirect_; }
+
+    bool alloc_buffers() noexcept {
+        if (valid()) return true;
+        for (int i = 0; i < 2; ++i) {
+            void* ptr = nullptr;
+            if (::posix_memalign(&ptr, kNvmeDirectAlign, piece_bytes_) != 0 || ptr == nullptr) {
+                return false;
+            }
+            buf_[i] = static_cast<uint8_t*>(ptr);
+        }
+        return true;
+    }
+
+    static bool pwrite_all(int fd, const void* buf, size_t len, off_t off, bool& try_fallback) noexcept {
+        const auto* p = static_cast<const uint8_t*>(buf);
+        size_t done = 0u;
+        while (done < len) {
+            const ssize_t n = ::pwrite(fd, p + done, len - done, off + static_cast<off_t>(done));
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && errno == EINVAL && try_fallback) {
+                // Runtime O_DIRECT rejection (e.g. tmpfs or stacked fs): strip O_DIRECT and retry.
+                const int fl = ::fcntl(fd, F_GETFL);
+                if (fl >= 0) {
+#if defined(O_DIRECT)
+                    (void)::fcntl(fd, F_SETFL, fl & ~O_DIRECT);
+#endif
+                }
+                try_fallback = false;
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static ssize_t pread_chunk(int fd, void* buf, size_t len, off_t off, bool& try_fallback) noexcept {
+        auto* p = static_cast<uint8_t*>(buf);
+        size_t done = 0u;
+        while (done < len) {
+            const ssize_t n = ::pread(fd, p + done, len - done, off + static_cast<off_t>(done));
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+            } else if (n == 0) {
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EINVAL && try_fallback) {
+                const int fl = ::fcntl(fd, F_GETFL);
+                if (fl >= 0) {
+#if defined(O_DIRECT)
+                    (void)::fcntl(fd, F_SETFL, fl & ~O_DIRECT);
+#endif
+                }
+                try_fallback = false;
+                continue;
+            } else {
+                return -1;
+            }
+        }
+        return static_cast<ssize_t>(done);
+    }
+
+    int open_write_direct(const char* path, bool want_direct) noexcept {
+        used_fallback_ = false;
+        used_odirect_ = false;
+        int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#if defined(O_DIRECT)
+        if (want_direct) {
+            const int fd = ::open(path, flags | O_DIRECT, 0600);
+            if (fd >= 0) {
+                used_odirect_ = true;
+                return fd;
+            }
+            if (errno == EINVAL || errno == EOPNOTSUPP) {
+                used_fallback_ = true;
+            } else {
+                return -1;
+            }
+        }
+#else
+        if (want_direct) used_fallback_ = true;
+#endif
+        return ::open(path, flags, 0600);
+    }
+
+    int open_read_direct(const char* path, bool want_direct) noexcept {
+        used_fallback_ = false;
+        used_odirect_ = false;
+        int flags = O_RDONLY;
+#if defined(O_DIRECT)
+        if (want_direct) {
+            const int fd = ::open(path, flags | O_DIRECT);
+            if (fd >= 0) {
+                used_odirect_ = true;
+                return fd;
+            }
+            if (errno == EINVAL || errno == EOPNOTSUPP) {
+                used_fallback_ = true;
+            } else {
+                return -1;
+            }
+        }
+#else
+        if (want_direct) used_fallback_ = true;
+#endif
+        return ::open(path, flags);
+    }
+
+    // Double-buffered write of [hdr][payload] using 2 x piece_bytes_ 4-KiB-aligned buffers.
+    // Final file is ftruncated to exact (hdr_bytes + payload_bytes) bytes.
+    bool write_two_parts(
+        const char* path,
+        bool want_direct,
+        bool durable,
+        const void* hdr,
+        size_t hdr_bytes,
+        const void* payload,
+        size_t payload_bytes)
+    {
+        if (!alloc_buffers()) return false;
+        const int fd = open_write_direct(path, want_direct);
+        if (fd < 0) return false;
+
+        bool can_fallback = used_odirect_;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool has_job = false;
+        bool stop = false;
+        bool io_ok = true;
+        int job_slot = 0;
+        size_t job_len = 0u;
+        off_t job_off = 0;
+        bool slot_busy[2] = {false, false};
+
+        std::thread writer([&]() {
+            for (;;) {
+                int sl = 0;
+                size_t len = 0u;
+                off_t off = 0;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&]() { return has_job || stop; });
+                    if (!has_job && stop) break;
+                    sl = job_slot;
+                    len = job_len;
+                    off = job_off;
+                    has_job = false;
+                }
+                if (io_ok && len > 0u) {
+                    const bool ok = pwrite_all(fd, buf_[sl], len, off, can_fallback);
+                    if (!ok) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        io_ok = false;
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    slot_busy[sl] = false;
+                }
+                cv.notify_all();
+            }
+        });
+
+        auto submit = [&](int sl, size_t aligned_len, off_t off) -> bool {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return !has_job; });
+            if (!io_ok) return false;
+            slot_busy[sl] = true;
+            job_slot = sl;
+            job_len = aligned_len;
+            job_off = off;
+            has_job = true;
+            cv.notify_all();
+            return true;
+        };
+
+        auto acquire_slot = [&](int sl) -> bool {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return !slot_busy[sl]; });
+            return io_ok;
+        };
+
+        int cur = 0;
+        size_t fill = 0u;
+        off_t file_off = 0;
+        bool ok = true;
+
+        auto append = [&](const void* src, size_t len) {
+            if (!ok || len == 0u) return;
+            const auto* p = static_cast<const uint8_t*>(src);
+            size_t rem = len;
+            while (rem > 0u) {
+                if (fill == 0u && !acquire_slot(cur)) {
+                    ok = false;
+                    return;
+                }
+                const size_t take = std::min(rem, piece_bytes_ - fill);
+                std::memcpy(buf_[cur] + fill, p, take);
+                fill += take;
+                p += take;
+                rem -= take;
+                if (fill == piece_bytes_) {
+                    if (!submit(cur, piece_bytes_, file_off)) {
+                        ok = false;
+                        return;
+                    }
+                    file_off += static_cast<off_t>(piece_bytes_);
+                    cur ^= 1;
+                    fill = 0u;
+                }
+            }
+        };
+
+        append(hdr, hdr_bytes);
+        append(payload, payload_bytes);
+        if (ok && fill > 0u) {
+            const size_t aligned_tail = align_up_4k(fill);
+            if (aligned_tail > fill) {
+                std::memset(buf_[cur] + fill, 0, aligned_tail - fill);
+            }
+            if (!submit(cur, aligned_tail, file_off)) ok = false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            cv.notify_all();
+        }
+        writer.join();
+
+        if (!can_fallback && used_odirect_) used_fallback_ = true;
+        const size_t exact_size = hdr_bytes + payload_bytes;
+        if (!io_ok) ok = false;
+        if (ok && ::ftruncate(fd, static_cast<off_t>(exact_size)) != 0) ok = false;
+        if (ok && durable && ::fsync(fd) != 0) ok = false;
+        if (::close(fd) != 0) ok = false;
+        return ok;
+    }
+
+    // Double-buffered read of a file into an exact caller-provided [hdr][payload] pair.
+    // Fails closed if file_size != exact_size (when check_exact_size == true) or I/O errors.
+    bool read_two_parts(
+        const char* path,
+        bool want_direct,
+        void* hdr_dst,
+        size_t hdr_bytes,
+        void* payload_dst,
+        size_t payload_bytes,
+        size_t* out_file_size = nullptr)
+    {
+        if (!alloc_buffers()) return false;
+        const int fd = open_read_direct(path, want_direct);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+            (void)::close(fd);
+            return false;
+        }
+        const size_t fsize = static_cast<size_t>(st.st_size);
+        if (out_file_size) *out_file_size = fsize;
+        if (fsize != hdr_bytes + payload_bytes) {
+            (void)::close(fd);
+            return false;
+        }
+
+        bool can_fallback = used_odirect_;
+        const size_t n_chunks = (fsize == 0u) ? 0u : ((fsize + piece_bytes_ - 1u) / piece_bytes_);
+        if (n_chunks == 0u) {
+            (void)::close(fd);
+            return true;
+        }
+
+        size_t chunk_len[2] = {0u, 0u};
+        bool chunk_ok[2] = {true, true};
+        std::mutex mu;
+        std::condition_variable cv;
+        bool slot_ready[2] = {false, false};
+        bool slot_req[2] = {false, false};
+        size_t req_chunk_idx[2] = {0u, 0u};
+        bool stop = false;
+
+        auto issue_read = [&](int sl, size_t cidx) {
+            const off_t off = static_cast<off_t>(cidx * piece_bytes_);
+            const size_t expect = std::min(piece_bytes_, fsize - cidx * piece_bytes_);
+            const size_t read_len = used_odirect_ ? align_up_4k(expect) : expect;
+            const ssize_t got = pread_chunk(fd, buf_[sl], read_len, off, can_fallback);
+            if (got < static_cast<ssize_t>(expect)) {
+                chunk_ok[sl] = false;
+                chunk_len[sl] = 0u;
+            } else {
+                chunk_ok[sl] = true;
+                chunk_len[sl] = expect;
+            }
+        };
+
+        std::thread reader([&]() {
+            for (;;) {
+                int sl = -1;
+                size_t cidx = 0u;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&]() { return slot_req[0] || slot_req[1] || stop; });
+                    if (slot_req[0]) { sl = 0; cidx = req_chunk_idx[0]; slot_req[0] = false; }
+                    else if (slot_req[1]) { sl = 1; cidx = req_chunk_idx[1]; slot_req[1] = false; }
+                    else break;
+                }
+                issue_read(sl, cidx);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    slot_ready[sl] = true;
+                }
+                cv.notify_all();
+            }
+        });
+
+        auto enqueue = [&](int sl, size_t cidx) {
+            std::lock_guard<std::mutex> lk(mu);
+            slot_ready[sl] = false;
+            req_chunk_idx[sl] = cidx;
+            slot_req[sl] = true;
+            cv.notify_all();
+        };
+
+        enqueue(0, 0u);
+        size_t pos = 0u;
+        bool ok = true;
+        for (size_t cidx = 0u; cidx < n_chunks; ++cidx) {
+            const int sl = static_cast<int>(cidx & 1u);
+            if (cidx + 1u < n_chunks) {
+                enqueue(sl ^ 1, cidx + 1u);
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return slot_ready[sl]; });
+            }
+            if (!chunk_ok[sl]) {
+                ok = false;
+                break;
+            }
+            const uint8_t* src = buf_[sl];
+            size_t rem = chunk_len[sl];
+            if (pos < hdr_bytes) {
+                const size_t take = std::min(rem, hdr_bytes - pos);
+                std::memcpy(static_cast<uint8_t*>(hdr_dst) + pos, src, take);
+                src += take;
+                rem -= take;
+                pos += take;
+            }
+            if (rem > 0u && payload_dst != nullptr) {
+                const size_t p_off = pos - hdr_bytes;
+                const size_t take = std::min(rem, payload_bytes - p_off);
+                std::memcpy(static_cast<uint8_t*>(payload_dst) + p_off, src, take);
+                pos += take;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            cv.notify_all();
+        }
+        reader.join();
+        if (!can_fallback && used_odirect_) used_fallback_ = true;
+        (void)::close(fd);
+        return ok && (pos == fsize);
+    }
+
+private:
+    size_t piece_bytes_ = kNvmeDefaultPipeBytes;
+    uint8_t* buf_[2] = {nullptr, nullptr};
+    bool used_odirect_ = false;
+    bool used_fallback_ = false;
+};
+#endif
+
+// ----------------------------------------------------------------------------
+// 4B. Wave-101 [S5]: Eviction Tiering (protect_recent=3) & Mid-Tensor CRC32C
+// ----------------------------------------------------------------------------
+
+enum class EvictionTier : int {
+    OldMiddleChain = 0, // single-child non-root non-recent internal node (evict first)
+    OldLeaf        = 1, // abandoned leaf (0 children)
+    BranchFork     = 2, // shared branch fork (>1 children)
+    RecentTurn     = 50, // top-protect_recent freshest non-root turns
+    Root           = 100 // root node (evict last)
+};
+
+struct EvictionCandidate {
+    uint64_t node_id        = 0ULL;
+    uint64_t last_used      = 0ULL;
+    uint32_t children_count = 0u;
+    bool     is_root        = false;
+    size_t   bytes          = 0u;
+};
+
+struct EvictionDecision {
+    uint64_t     node_id = 0ULL;
+    EvictionTier tier    = EvictionTier::OldMiddleChain;
+    uint64_t     last_used = 0ULL;
+};
+
+// Returns eviction decisions ordered [first_victim, ..., last_victim].
+// Protects Root (tier 100) and top-`protect_recent` freshest non-root turns (tier 50),
+// then BranchFork (tier 2), OldLeaf (tier 1), and evicts OldMiddleChain (tier 0) first.
+inline std::vector<EvictionDecision> plan_eviction_order(
+    const std::vector<EvictionCandidate>& nodes,
+    size_t protect_recent = 3u)
+{
+    std::vector<size_t> non_root_indices;
+    non_root_indices.reserve(nodes.size());
+    for (size_t i = 0u; i < nodes.size(); ++i) {
+        if (!nodes[i].is_root) non_root_indices.push_back(i);
+    }
+    std::sort(non_root_indices.begin(), non_root_indices.end(), [&](size_t a, size_t b) {
+        if (nodes[a].last_used != nodes[b].last_used) return nodes[a].last_used > nodes[b].last_used;
+        return nodes[a].node_id > nodes[b].node_id;
+    });
+    std::unordered_set<uint64_t> protected_ids;
+    const size_t keep_recent = std::min(protect_recent, non_root_indices.size());
+    for (size_t i = 0u; i < keep_recent; ++i) {
+        protected_ids.insert(nodes[non_root_indices[i]].node_id);
+    }
+
+    std::vector<EvictionDecision> order;
+    order.reserve(nodes.size());
+    for (const auto& n : nodes) {
+        EvictionTier tier = EvictionTier::OldMiddleChain;
+        if (n.is_root) {
+            tier = EvictionTier::Root;
+        } else if (protected_ids.count(n.node_id) != 0u) {
+            tier = EvictionTier::RecentTurn;
+        } else if (n.children_count > 1u) {
+            tier = EvictionTier::BranchFork;
+        } else if (n.children_count == 0u) {
+            tier = EvictionTier::OldLeaf;
+        } else {
+            tier = EvictionTier::OldMiddleChain;
+        }
+        order.push_back(EvictionDecision{n.node_id, tier, n.last_used});
+    }
+    std::sort(order.begin(), order.end(), [](const EvictionDecision& a, const EvictionDecision& b) {
+        if (a.tier != b.tier) return static_cast<int>(a.tier) < static_cast<int>(b.tier);
+        if (a.last_used != b.last_used) return a.last_used < b.last_used;
+        return a.node_id < b.node_id;
+    });
+    return order;
+}
+
+struct MidTensorSampleDesc {
+    const char* name        = nullptr;
+    uint32_t    dtype_id    = 0u;
+    bool        is_expert   = false;
+    const void* data        = nullptr; // optional in-memory bytes
+    size_t      byte_size   = 0u;
+    uint64_t    file_offset = 0ULL;    // used when data == nullptr && file_path != nullptr
+    const char* file_path   = nullptr;
+};
+
+// Deterministic 1-KiB mid-tensor CRC32C sampler distinguishing same-shape fine-tunes.
+// Samples centered [mid - take/2, mid - take/2 + take) from up to max_dense_per_dtype
+// dense tensors per dtype (default 4096) and max_expert_tensors expert tensors (default 256).
+inline uint32_t compute_model_midtensor_crc32c(
+    const std::vector<MidTensorSampleDesc>& tensors,
+    size_t sample_bytes = 1024u,
+    size_t max_dense_per_dtype = 4096u,
+    size_t max_expert_tensors = 256u,
+    bool* out_ok = nullptr)
+{
+    if (out_ok) *out_ok = true;
+    std::vector<size_t> order(tensors.size());
+    for (size_t i = 0u; i < tensors.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const auto& ta = tensors[a];
+        const auto& tb = tensors[b];
+        if (ta.is_expert != tb.is_expert) return !ta.is_expert;
+        if (ta.dtype_id != tb.dtype_id) return ta.dtype_id < tb.dtype_id;
+        const std::string_view na = ta.name ? std::string_view(ta.name) : std::string_view{};
+        const std::string_view nb = tb.name ? std::string_view(tb.name) : std::string_view{};
+        if (na != nb) return na < nb;
+        if (ta.byte_size != tb.byte_size) return ta.byte_size < tb.byte_size;
+        return ta.file_offset < tb.file_offset;
+    });
+
+    uint32_t crc = 0xFFFFFFFFu;
+    std::unordered_map<uint32_t, size_t> dense_counts;
+    size_t expert_count = 0u;
+    std::vector<uint8_t> scratch;
+    if (sample_bytes > 0u) scratch.resize(sample_bytes);
+
+    for (size_t idx : order) {
+        const auto& t = tensors[idx];
+        const std::string_view nm = t.name ? std::string_view(t.name) : std::string_view{};
+        const bool is_exp = t.is_expert || (nm.find(".experts.") != std::string_view::npos);
+        if (is_exp) {
+            if (expert_count >= max_expert_tensors) continue;
+            ++expert_count;
+        } else {
+            size_t& dc = dense_counts[t.dtype_id];
+            if (dc >= max_dense_per_dtype) continue;
+            ++dc;
+        }
+        const uint32_t tag = is_exp ? 0xE1E10001u : 0xD1D10001u;
+        crc = crc32c_update(crc, &tag, sizeof(tag));
+        crc = crc32c_update(crc, &t.dtype_id, sizeof(t.dtype_id));
+        const uint64_t bsz = static_cast<uint64_t>(t.byte_size);
+        crc = crc32c_update(crc, &bsz, sizeof(bsz));
+        if (!nm.empty()) crc = crc32c_update(crc, nm.data(), nm.size());
+
+        const size_t take = std::min(sample_bytes, t.byte_size);
+        if (take == 0u) continue;
+        const size_t mid = t.byte_size / 2u;
+        const size_t start = (mid >= take / 2u) ? (mid - take / 2u) : 0u;
+        if (t.data != nullptr) {
+            crc = crc32c_update(crc, static_cast<const uint8_t*>(t.data) + start, take);
+        } else if (t.file_path != nullptr && t.file_path[0] != '\0') {
+            FILE* f = std::fopen(t.file_path, "rb");
+            if (!f) {
+                if (out_ok) *out_ok = false;
+                continue;
+            }
+            const uint64_t seek_off = t.file_offset + static_cast<uint64_t>(start);
+            bool rd_ok = false;
+#if NEFON_COW_PREFIX_POSIX
+            const ssize_t got = ::pread(::fileno(f), scratch.data(), take, static_cast<off_t>(seek_off));
+            rd_ok = (got == static_cast<ssize_t>(take));
+#else
+            rd_ok = (std::fseek(f, static_cast<long>(seek_off), SEEK_SET) == 0) &&
+                    (std::fread(scratch.data(), 1u, take, f) == take);
+#endif
+            std::fclose(f);
+            if (!rd_ok) {
+                if (out_ok) *out_ok = false;
+                continue;
+            }
+            crc = crc32c_update(crc, scratch.data(), take);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 class CowNvmeSpillStore {
 public:
     struct BlockMeta {
@@ -268,11 +948,21 @@ public:
         uint32_t prefix_tokens = 0u;
         uint32_t flags         = 0u;
         uint64_t payload_bytes = 0ULL;
+        uint32_t refcount      = 1u; // >1 pins block against ancestor-superseding GC
     };
 
     CowNvmeSpillStore() = default;
 
     bool init(const std::string& dir, uint64_t model_fp, uint32_t expected_flags) {
+        return init(dir, model_fp, expected_flags, CowNvmeStoreOptions{});
+    }
+
+    bool init(
+        const std::string& dir,
+        uint64_t model_fp,
+        uint32_t expected_flags,
+        const CowNvmeStoreOptions& opts)
+    {
         std::lock_guard<std::mutex> lk(mu_);
         enabled_ = false;
         dir_.clear();
@@ -280,6 +970,12 @@ public:
         writes_ = 0u;
         reads_ = 0u;
         crc_errors_ = 0u;
+        skipped_prefix_writes_ = 0u;
+        unlinked_ancestors_ = 0u;
+        reclaimed_bytes_ = 0u;
+        syncfs_calls_ = 0u;
+        odirect_fallback_count_ = 0u;
+        opts_ = opts;
         if (dir.empty()) return false;
         std::error_code ec;
         char fp_hex[24];
@@ -309,7 +1005,12 @@ public:
                 }
             }
         }
+        reparent_.clear();
+        load_reparent_map_locked();
         enabled_ = true;
+        if (opts_.ancestor_gc) {
+            (void)gc_superseded_ancestors_locked();
+        }
         return true;
     }
 
@@ -318,6 +1019,7 @@ public:
         enabled_ = false;
         dir_.clear();
         index_.clear();
+        reparent_.clear();
     }
 
     bool enabled() const noexcept {
@@ -327,6 +1029,16 @@ public:
 
     const std::string& dir() const noexcept { return dir_; }
 
+    const CowNvmeStoreOptions& options() const noexcept { return opts_; }
+
+    bool set_block_refcount(Hash128 hash, uint32_t refcount) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(hash);
+        if (it == index_.end()) return false;
+        it->second.refcount = refcount;
+        return true;
+    }
+
     bool has_block(Hash128 hash, BlockMeta* out_meta = nullptr) const {
         std::lock_guard<std::mutex> lk(mu_);
         if (!enabled_) return false;
@@ -334,6 +1046,35 @@ public:
         if (it == index_.end()) return false;
         if (out_meta) *out_meta = it->second;
         return true;
+    }
+
+    // Batched filesystem sync for durable=false cache-spill bursts.
+    bool flush_syncfs() {
+        std::string dir_copy;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!enabled_) return false;
+            dir_copy = dir_;
+        }
+#if NEFON_COW_PREFIX_POSIX && defined(__linux__)
+        const int dfd = ::open(dir_copy.c_str(), O_RDONLY);
+        if (dfd < 0) return false;
+        const int rc = ::syncfs(dfd);
+        (void)::close(dfd);
+        if (rc != 0) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        ++syncfs_calls_;
+        return true;
+#else
+        return true;
+#endif
+    }
+
+    // Runs ancestor-superseding GC explicitly; returns number of unlinked strict-prefix blocks.
+    size_t gc_superseded_ancestors() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_) return 0u;
+        return gc_superseded_ancestors_locked();
     }
 
     bool write_block_atomic(
@@ -345,11 +1086,19 @@ public:
         if (!payload && payload_bytes > 0u) return false;
         std::string dir_copy;
         uint32_t eff_flags = meta.flags;
+        CowNvmeStoreOptions opts_copy;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_) return false;
+            // Wave-101 [S4]: skip spilling strict prefixes of an already-spilled longer chain.
+            if (opts_.ancestor_gc && is_covered_by_longer_chain_locked(hash)) {
+                ++skipped_prefix_writes_;
+                return true;
+            }
             dir_copy = dir_;
+            opts_copy = opts_;
             if (eff_flags == 0u) eff_flags = expected_flags_;
+            if (opts_copy.seeded_crc) eff_flags |= kFlagSeededPayloadCrc;
         }
 
         CowNvmeBlockHeader hdr{};
@@ -358,12 +1107,12 @@ public:
         hdr.flags          = eff_flags;
         hdr.block_idx      = meta.block_idx;
         hdr.prefix_tokens  = meta.prefix_tokens;
-        hdr.payload_crc32c = crc32c(payload, payload_bytes);
         hdr.payload_bytes  = static_cast<uint64_t>(payload_bytes);
         hdr.hash_hi        = hash.hi;
         hdr.hash_lo        = hash.lo;
         hdr.parent_hi      = meta.parent_hash.hi;
         hdr.parent_lo      = meta.parent_hash.lo;
+        hdr.payload_crc32c = compute_nvme_payload_crc32c(hdr, payload, payload_bytes);
         hdr.header_crc32c  = static_cast<uint64_t>(compute_nvme_header_crc32c(hdr));
 
         const std::string final_path = make_block_path(dir_copy, hash);
@@ -381,17 +1130,18 @@ public:
         const std::string tmp_path = final_path + tmp_suffix;
 
         bool ok = false;
+        bool saw_fallback = false;
 #if NEFON_COW_PREFIX_POSIX
-        const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd >= 0) {
-            ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
-                 (payload_bytes == 0u || write_all_fd(fd, payload, payload_bytes));
-            if (ok && ::fsync(fd) != 0) ok = false;
-            if (::close(fd) != 0) ok = false;
+        if (opts_copy.odirect_pipe) {
+            AlignedDirectPipe pipe(opts_copy.pipe_piece_bytes);
+            ok = pipe.write_two_parts(
+                tmp_path.c_str(), /*want_direct=*/true, opts_copy.durable,
+                &hdr, sizeof(hdr), payload, payload_bytes);
+            saw_fallback = pipe.used_odirect_fallback();
             if (ok) {
                 if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
                     ok = false;
-                } else {
+                } else if (opts_copy.durable) {
                     const int dfd = ::open(dir_copy.c_str(), O_RDONLY);
                     if (dfd >= 0) {
                         (void)::fsync(dfd);
@@ -401,6 +1151,28 @@ public:
             }
             if (!ok) {
                 (void)::unlink(tmp_path.c_str());
+            }
+        } else {
+            const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) {
+                ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
+                     (payload_bytes == 0u || write_all_fd(fd, payload, payload_bytes));
+                if (ok && opts_copy.durable && ::fsync(fd) != 0) ok = false;
+                if (::close(fd) != 0) ok = false;
+                if (ok) {
+                    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+                        ok = false;
+                    } else if (opts_copy.durable) {
+                        const int dfd = ::open(dir_copy.c_str(), O_RDONLY);
+                        if (dfd >= 0) {
+                            (void)::fsync(dfd);
+                            (void)::close(dfd);
+                        }
+                    }
+                }
+                if (!ok) {
+                    (void)::unlink(tmp_path.c_str());
+                }
             }
         }
 #else
@@ -425,11 +1197,16 @@ public:
         BlockMeta stored = meta;
         stored.flags = eff_flags;
         stored.payload_bytes = static_cast<uint64_t>(payload_bytes);
+        if (stored.refcount == 0u) stored.refcount = 1u;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (enabled_) {
                 index_[hash] = stored;
                 ++writes_;
+                if (saw_fallback) ++odirect_fallback_count_;
+                if (opts_.ancestor_gc) {
+                    (void)gc_superseded_ancestors_locked();
+                }
             }
         }
         return true;
@@ -443,25 +1220,57 @@ public:
     {
         std::string path;
         uint32_t exp_flags = 0u;
+        CowNvmeStoreOptions opts_copy;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_) return false;
             path = make_block_path(dir_, hash);
             exp_flags = expected_flags_;
+            opts_copy = opts_;
         }
+        CowNvmeBlockHeader hdr{};
+        bool saw_fallback = false;
+#if NEFON_COW_PREFIX_POSIX
+        if (opts_copy.odirect_pipe) {
+            AlignedDirectPipe pipe(opts_copy.pipe_piece_bytes);
+            size_t fsize = 0u;
+            const bool rd_ok = pipe.read_two_parts(
+                path.c_str(), /*want_direct=*/true,
+                &hdr, sizeof(hdr), dst_payload, expected_payload_bytes, &fsize);
+            saw_fallback = pipe.used_odirect_fallback();
+            if (!rd_ok) {
+                bump_crc_error();
+                return false;
+            }
+        } else {
+            FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) return false;
+            if (std::fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+                std::fclose(f);
+                bump_crc_error();
+                return false;
+            }
+            if (expected_payload_bytes > 0u) {
+                if (!dst_payload ||
+                    std::fread(dst_payload, 1, expected_payload_bytes, f) != expected_payload_bytes) {
+                    std::fclose(f);
+                    bump_crc_error();
+                    return false;
+                }
+            }
+            // Reject trailing garbage bytes past declared payload.
+            uint8_t extra = 0u;
+            if (std::fread(&extra, 1, 1, f) != 0u) {
+                std::fclose(f);
+                bump_crc_error();
+                return false;
+            }
+            std::fclose(f);
+        }
+#else
         FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return false;
-        CowNvmeBlockHeader hdr{};
         if (std::fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
-            std::fclose(f);
-            bump_crc_error();
-            return false;
-        }
-        if (hdr.magic != kNvmeMagic || hdr.version != kNvmeVersion ||
-            hdr.hash_hi != hash.hi || hdr.hash_lo != hash.lo ||
-            hdr.payload_bytes != static_cast<uint64_t>(expected_payload_bytes) ||
-            (exp_flags != 0u && hdr.flags != exp_flags) ||
-            hdr.header_crc32c != static_cast<uint64_t>(compute_nvme_header_crc32c(hdr))) {
             std::fclose(f);
             bump_crc_error();
             return false;
@@ -474,7 +1283,6 @@ public:
                 return false;
             }
         }
-        // Reject trailing garbage bytes past declared payload.
         uint8_t extra = 0u;
         if (std::fread(&extra, 1, 1, f) != 0u) {
             std::fclose(f);
@@ -482,8 +1290,17 @@ public:
             return false;
         }
         std::fclose(f);
-
-        const uint32_t got_crc = crc32c(dst_payload, expected_payload_bytes);
+#endif
+        const uint32_t flag_mask = ~kFlagSeededPayloadCrc;
+        if (hdr.magic != kNvmeMagic || hdr.version != kNvmeVersion ||
+            hdr.hash_hi != hash.hi || hdr.hash_lo != hash.lo ||
+            hdr.payload_bytes != static_cast<uint64_t>(expected_payload_bytes) ||
+            (exp_flags != 0u && (hdr.flags & flag_mask) != (exp_flags & flag_mask)) ||
+            hdr.header_crc32c != static_cast<uint64_t>(compute_nvme_header_crc32c(hdr))) {
+            bump_crc_error();
+            return false;
+        }
+        const uint32_t got_crc = compute_nvme_payload_crc32c(hdr, dst_payload, expected_payload_bytes);
         if (got_crc != hdr.payload_crc32c) {
             bump_crc_error();
             return false;
@@ -494,10 +1311,12 @@ public:
             out_meta->prefix_tokens = hdr.prefix_tokens;
             out_meta->flags = hdr.flags;
             out_meta->payload_bytes = hdr.payload_bytes;
+            out_meta->refcount = 1u;
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
             ++reads_;
+            if (saw_fallback) ++odirect_fallback_count_;
         }
         return true;
     }
@@ -518,8 +1337,164 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return crc_errors_;
     }
+    uint64_t skipped_prefix_writes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return skipped_prefix_writes_;
+    }
+    uint64_t unlinked_ancestors() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return unlinked_ancestors_;
+    }
+    uint64_t reclaimed_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return reclaimed_bytes_;
+    }
+    uint64_t syncfs_calls() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return syncfs_calls_;
+    }
+    uint64_t odirect_fallback_count() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return odirect_fallback_count_;
+    }
 
 private:
+    Hash128 effective_parent_locked(Hash128 child, Hash128 raw_parent) const noexcept {
+        auto it = reparent_.find(child);
+        return (it != reparent_.end()) ? it->second : raw_parent;
+    }
+
+    bool is_covered_by_longer_chain_locked(Hash128 h) const noexcept {
+        if (h.is_zero()) return false;
+        for (const auto& kv : index_) {
+            if (kv.first == h) continue;
+            if (effective_parent_locked(kv.first, kv.second.parent_hash) == h) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Atomic persistence for shortened fork-branch edges (child -> surviving ancestor).
+    // Keeps on-disk .ncpx headers & seeded CRCs 100% immutable across restarts.
+    void load_reparent_map_locked() {
+        const std::string path = (std::filesystem::path(dir_) / ".gc_reparent").string();
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return;
+        Hash128 pair[2]{};
+        while (std::fread(pair, sizeof(Hash128), 2u, f) == 2u) {
+            if (index_.count(pair[0]) != 0u && !pair[1].is_zero()) {
+                reparent_[pair[0]] = pair[1];
+            }
+        }
+        std::fclose(f);
+    }
+
+    void save_reparent_map_locked() const {
+        const std::filesystem::path final_path = std::filesystem::path(dir_) / ".gc_reparent";
+        if (reparent_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(final_path, ec);
+            return;
+        }
+        const std::string tmp_path = final_path.string() + ".tmp." +
+            std::to_string(seq_.load(std::memory_order_relaxed));
+        FILE* f = std::fopen(tmp_path.c_str(), "wb");
+        if (!f) return;
+        bool ok = true;
+        for (const auto& kv : reparent_) {
+            const Hash128 pair[2] = {kv.first, kv.second};
+            if (std::fwrite(pair, sizeof(Hash128), 2u, f) != 2u) {
+                ok = false;
+                break;
+            }
+        }
+        if (std::fclose(f) != 0) ok = false;
+        if (ok) {
+            std::error_code ec;
+            std::filesystem::rename(tmp_path, final_path, ec);
+        } else {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+        }
+    }
+
+    // Wave-101 [S4]: unlink strict-prefix ancestors with children == 1 && refcount <= 1.
+    // Strictly preserves leaf tips (children == 0), branch forks (children > 1), and pinned nodes (refcount > 1).
+    // Preserves fork-point child counts across reopen by recording shortened edges in .gc_reparent.
+    size_t gc_superseded_ancestors_locked() {
+        if (index_.empty()) return 0u;
+        std::unordered_map<Hash128, uint32_t, Hash128Hasher> children;
+        std::unordered_map<Hash128, Hash128, Hash128Hasher> single_child;
+        children.reserve(index_.size());
+        for (const auto& kv : index_) {
+            const Hash128 p = effective_parent_locked(kv.first, kv.second.parent_hash);
+            if (!p.is_zero() && index_.count(p) != 0u) {
+                ++children[p];
+                single_child[p] = kv.first;
+            }
+        }
+        std::vector<Hash128> victims;
+        std::unordered_set<Hash128, Hash128Hasher> victim_set;
+        for (const auto& kv : index_) {
+            const auto cit = children.find(kv.first);
+            const uint32_t ch = (cit != children.end()) ? cit->second : 0u;
+            if (ch == 1u && kv.second.refcount <= 1u) {
+                victims.push_back(kv.first);
+                victim_set.insert(kv.first);
+            }
+        }
+        if (victims.empty()) return 0u;
+
+        // Resolve surviving ancestor for any node whose effective parent is being removed.
+        auto find_surviving_parent = [&](Hash128 start) -> Hash128 {
+            Hash128 cur = start;
+            for (size_t step = 0u; step <= index_.size(); ++step) {
+                if (cur.is_zero() || index_.count(cur) == 0u) return Hash128{};
+                if (victim_set.count(cur) == 0u) return cur;
+                const auto it = index_.find(cur);
+                if (it == index_.end()) return Hash128{};
+                cur = effective_parent_locked(cur, it->second.parent_hash);
+            }
+            return Hash128{};
+        };
+
+        bool reparent_dirty = false;
+        for (const Hash128& vh : victims) {
+            const auto scit = single_child.find(vh);
+            if (scit == single_child.end()) continue;
+            const Hash128 child = scit->second;
+            if (victim_set.count(child) != 0u) continue;
+            const auto vit = index_.find(vh);
+            if (vit == index_.end()) continue;
+            const Hash128 surv = find_surviving_parent(effective_parent_locked(vh, vit->second.parent_hash));
+            if (!surv.is_zero()) {
+                reparent_[child] = surv;
+                reparent_dirty = true;
+            }
+        }
+
+        size_t removed = 0u;
+        for (const Hash128& vh : victims) {
+            auto it = index_.find(vh);
+            if (it == index_.end()) continue;
+            const uint64_t sz = sizeof(CowNvmeBlockHeader) + it->second.payload_bytes;
+            const std::string p = make_block_path(dir_, vh);
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+            if (!ec) {
+                if (reparent_.erase(vh) > 0u) reparent_dirty = true;
+                index_.erase(it);
+                ++unlinked_ancestors_;
+                reclaimed_bytes_ += sz;
+                ++removed;
+            }
+        }
+        if (reparent_dirty) {
+            save_reparent_map_locked();
+        }
+        return removed;
+    }
     static std::string make_block_path(const std::string& dir, Hash128 h) {
         char name[48];
         std::snprintf(name, sizeof(name), "%016llx%016llx.ncpx",
@@ -574,9 +1549,10 @@ private:
         CowNvmeBlockHeader hdr{};
         const size_t got = std::fread(&hdr, 1, sizeof(hdr), f);
         std::fclose(f);
+        const uint32_t flag_mask = ~kFlagSeededPayloadCrc;
         if (got != sizeof(hdr) || hdr.magic != kNvmeMagic || hdr.version != kNvmeVersion ||
             hdr.hash_hi != h.hi || hdr.hash_lo != h.lo ||
-            (expected_flags_ != 0u && hdr.flags != expected_flags_) ||
+            (expected_flags_ != 0u && (hdr.flags & flag_mask) != (expected_flags_ & flag_mask)) ||
             hdr.header_crc32c != static_cast<uint64_t>(compute_nvme_header_crc32c(hdr))) {
             return false;
         }
@@ -585,6 +1561,7 @@ private:
         out.prefix_tokens = hdr.prefix_tokens;
         out.flags = hdr.flags;
         out.payload_bytes = hdr.payload_bytes;
+        out.refcount = 1u;
         return true;
     }
 
@@ -596,12 +1573,19 @@ private:
     mutable std::mutex mu_;
     bool enabled_ = false;
     uint32_t expected_flags_ = 0u;
+    CowNvmeStoreOptions opts_{};
     std::string dir_;
     std::unordered_map<Hash128, BlockMeta, Hash128Hasher> index_;
+    std::unordered_map<Hash128, Hash128, Hash128Hasher> reparent_;
     std::atomic<uint64_t> seq_{1u};
     mutable uint64_t writes_ = 0u;
     mutable uint64_t reads_ = 0u;
     mutable uint64_t crc_errors_ = 0u;
+    mutable uint64_t skipped_prefix_writes_ = 0u;
+    mutable uint64_t unlinked_ancestors_ = 0u;
+    mutable uint64_t reclaimed_bytes_ = 0u;
+    mutable uint64_t syncfs_calls_ = 0u;
+    mutable uint64_t odirect_fallback_count_ = 0u;
 };
 
 // ----------------------------------------------------------------------------

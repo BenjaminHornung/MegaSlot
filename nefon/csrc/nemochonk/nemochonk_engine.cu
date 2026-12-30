@@ -14637,10 +14637,22 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     if (prefix_cow_spilled_reuse_enabled_ && prefix_ring_enabled_ &&
         !disk_spill_.enabled() && !prefix_spilled_nvme_dir_.empty() &&
         kv_block_payload_bytes_ > 0) {
-        if (cow_nvme_spill_.init(prefix_spilled_nvme_dir_, model_fp_, cow_prefix_layout_.flags)) {
+        cow_prefix::CowNvmeStoreOptions nvme_opts{};
+        if (const char* s = hf::env::get("NEFON_NVME_ODIRECT_PIPE");
+            s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T')) {
+            nvme_opts.odirect_pipe = true;
+            nvme_opts.durable = false;
+            nvme_opts.seeded_crc = true;
+        }
+        if (const char* s = hf::env::get("NEFON_NVME_ANCESTOR_GC");
+            s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T')) {
+            nvme_opts.ancestor_gc = true;
+        }
+        if (cow_nvme_spill_.init(prefix_spilled_nvme_dir_, model_fp_, cow_prefix_layout_.flags, nvme_opts)) {
             std::fprintf(stderr,
-                "[nemochonk] Wave-96 T4 NEFON_PREFIX_SPILLED_NVME_DIR=%s armed (atomic temp+rename + CRC32C, flags=0x%x)\n",
-                cow_nvme_spill_.dir().c_str(), cow_prefix_layout_.flags);
+                "[nemochonk] Wave-96 T4 NEFON_PREFIX_SPILLED_NVME_DIR=%s armed (atomic temp+rename + CRC32C, flags=0x%x, odirect_pipe=%d, ancestor_gc=%d)\n",
+                cow_nvme_spill_.dir().c_str(), cow_prefix_layout_.flags,
+                nvme_opts.odirect_pipe ? 1 : 0, nvme_opts.ancestor_gc ? 1 : 0);
             std::fflush(stderr);
         } else {
             std::fprintf(stderr,

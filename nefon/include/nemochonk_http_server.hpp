@@ -30,6 +30,7 @@
 #include "nemochonk_tool_tombstone.hpp"       // Wave-100: Invention BC/BD Quad-Aligned 512 B Tool-Span-Tombstone
 #include "nemochonk_apsc_hsr_blp.hpp"         // Wave-100 T2: opt-in APSC-HSR + BLP-Cert 0-FN async co-indexing
 #include "nemochonk_bp_ctc.hpp"               // Wave-100 T2: opt-in Tri-Stage BP-CTC counterfactual </think> probe
+#include "nemochonk_turn_anchor_rewind.hpp"   // Wave-101 [S2]: opt-in ReasoningRestoreCache + 8-slot pre_gen_pos rewind
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -11579,6 +11580,10 @@ private:
     bool perf_audit_header_enabled_ = false;
     perf_audit::AuditReport perf_audit_report_{};
     std::unique_ptr<pro7_async_vision::Pro7AsyncVisionQueue> pro7_async_vision_;
+    // Wave-101 [S2]: opt-in ReasoningRestoreCache + 8-slot rolling pre_gen_pos rewind ring (default OFF).
+    bool reasoning_restore_cache_enabled_ = false;
+    ReasoningRestoreCache reasoning_restore_cache_;
+    turn_anchor::TurnAnchorRewindRing turn_anchor_ring_;
 };
 
 } // namespace nemochonk

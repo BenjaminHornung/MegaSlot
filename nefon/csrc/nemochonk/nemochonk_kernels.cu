@@ -1,4 +1,5 @@
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_gdp_fp64_exp.cuh"
 #include "nemochonk_prefill_box64.cuh"
 #include "nemochonk_w81_gdp_router.cuh"
 #include "graph_any_order.hpp"
@@ -4575,6 +4576,7 @@ void gdp_conv1d_silu_general_kernel(
     }
 }
 
+template <bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(256)
 void gdp_compute_gates_kernel(
     const float* __restrict__ decay_raw,
@@ -4600,11 +4602,7 @@ void gdp_compute_gates_kernel(
         const int h = static_cast<int>(idx % static_cast<size_t>(V_HEADS));
         const float raw = decay_raw[idx] + (dt_bias ? dt_bias[h] : 0.0f);
         const float sp = softplus_safe(raw);
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-        float g = -__expf(a_log[h]) * sp;
-#else
-        float g = -std::exp(a_log[h]) * sp;
-#endif
+        float g = -gdp_alog_exp_f32<EXACT_EXP_DECAY>(a_log[h]) * sp;
         if (has_lower_bound) {
             g = fmaxf(g, lower_bound);
         }
@@ -4620,6 +4618,7 @@ void gdp_compute_gates_kernel(
 // Grid: (H_V * 4) = 96 CTAs (saturates all 96 CUs on RX 7900 XTX & 128+ SMs on RTX 4090/5090!).
 // Block: 256 threads (8 warps = 16 half-warps; 16 DV-rows/CTA, 8 state floats = 2 float4/thread!).
 // State layout: [H_V, DV, DK] FP32.
+template <bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(256)
 void gdp_recurrence_h3_dk128_dv64_kernel(
     const float* __restrict__ qkv_convolved,
@@ -4696,7 +4695,7 @@ void gdp_recurrence_h3_dk128_dv64_kernel(
         __syncthreads();
 
         // 2. Decay state once + Householder reflections (zero __syncthreads inside!)
-        const float g_exp = __expf(g_f32[static_cast<size_t>(m) * H_V + h]);
+        const float g_exp = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g_f32[static_cast<size_t>(m) * H_V + h]);
         s0.x *= g_exp; s0.y *= g_exp; s0.z *= g_exp; s0.w *= g_exp;
         s1.x *= g_exp; s1.y *= g_exp; s1.z *= g_exp; s1.w *= g_exp;
 
@@ -4757,6 +4756,7 @@ void gdp_recurrence_h3_dk128_dv64_kernel(
 // Q/K vectors in parallel across all 8 warps, and prefetches g/beta/v into LDS.
 // Stores Q/K and recurrent state S in exact FP32 (0 extra global VRAM, 100% bit-exact parity
 // vs serial reference, ~2.0x faster on RX 7900 XTX: 32L x M=512 ~19.3-21.7 ms -> ~10.1 ms).
+template <bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(256)
 void gdp_recurrence_h3_dk128_dv64_prefill_c16_kernel(
     const float* __restrict__ qkv_convolved,
@@ -4836,7 +4836,7 @@ void gdp_recurrence_h3_dk128_dv64_prefill_c16_kernel(
 
         // 2. Cooperative prefetch of g, beta, and v_target into LDS.
         if (tid < cur_c) {
-            s_g[tid] = __expf(g_f32[static_cast<size_t>(m0 + tid) * H_V + h]);
+            s_g[tid] = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g_f32[static_cast<size_t>(m0 + tid) * H_V + h]);
         }
         if (tid < cur_c * R) {
             const int cm = tid / R;
@@ -4901,6 +4901,7 @@ void gdp_recurrence_h3_dk128_dv64_prefill_c16_kernel(
 
 // Tier 4A: CHUNK=8, 2 DV rows/thread GDP-H3 prefill (17.6 KiB LDS -> 2-3 CTAs/CU!).
 // Opt-in via NEFON_GDP_PREFILL_C8=1 for A/B benchmarking against c16.
+template <bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(128)
 void gdp_recurrence_h3_dk128_dv64_prefill_c8_2r_kernel(
     const float* __restrict__ qkv_convolved,
@@ -4978,7 +4979,7 @@ void gdp_recurrence_h3_dk128_dv64_prefill_c8_2r_kernel(
         }
 
         if (tid < cur_c) {
-            s_g[tid] = __expf(g_f32[static_cast<size_t>(m0 + tid) * H_V + h]);
+            s_g[tid] = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g_f32[static_cast<size_t>(m0 + tid) * H_V + h]);
         }
         if (tid < cur_c * R) {
             const int cm = tid / R;
@@ -5058,7 +5059,7 @@ void gdp_recurrence_h3_dk128_dv64_prefill_c8_2r_kernel(
 // CHUNK=8, 128 threads (4 waves/CTA), 17.125 KiB LDS (4+ CTAs/WGP).
 // Stages outputs in s_out[CHUNK][ROWS_PER_CTA] and flushes coalesced float4 stores once per chunk.
 // Optionally fuses g_exp and beta directly from raw gate tensors when FUSE_GATES=true.
-template <bool FUSE_GATES>
+template <bool FUSE_GATES, bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(128)
 void gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel(
     const float* __restrict__ qkv_convolved,
@@ -5116,7 +5117,7 @@ void gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel(
     float neg_exp_a_log = 0.0f;
     float dt_bias_h = 0.0f;
     if constexpr (FUSE_GATES) {
-        neg_exp_a_log = wr_uniform_f32(-__expf(a_log[h]));
+        neg_exp_a_log = wr_uniform_f32(-gdp_alog_exp_f32<EXACT_EXP_DECAY>(a_log[h]));
         dt_bias_h = (dt_bias != nullptr) ? dt_bias[h] : 0.0f;
     }
 
@@ -5156,9 +5157,9 @@ void gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel(
                 if (has_lower_bound) g = fmaxf(g, lower_bound);
                 if (decay_shift != 0.0f) g = fminf(g + decay_shift, 0.0f);
                 g = apply_gdp_cder_f32(g, gdp_cder_ratio);
-                s_g[tid] = __expf(g);
+                s_g[tid] = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g);
             } else {
-                s_g[tid] = __expf(g_f32[static_cast<size_t>(m0 + tid) * H_V + h]);
+                s_g[tid] = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g_f32[static_cast<size_t>(m0 + tid) * H_V + h]);
             }
         } else if (tid >= 32 && tid < 32 + cur_c * R) {
             const int bi = tid - 32;
@@ -5437,6 +5438,7 @@ void gdp_wy_stage1_kernel(
 //   - DV = U - W S_0^T  (written in-place back into U_buf)
 //   - O_inter[t] = S_0 * (exp(G[t*R+R-1]) * Qn[t])  (written to out_f32)
 //   - S_next = exp(G_end) * S_0 + DV^T * K_dec
+template <bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(256)
 void gdp_wy_stage2_kernel(
     const float* __restrict__ W_buf,
@@ -5531,11 +5533,11 @@ void gdp_wy_stage2_kernel(
         __syncthreads();
 
         const float g_end = s_G[N_cur - 1];
-        const float ge = __expf(g_end);
+        const float ge = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g_end);
         s0.x *= ge; s0.y *= ge; s0.z *= ge; s0.w *= ge;
         s1.x *= ge; s1.y *= ge; s1.z *= ge; s1.w *= ge;
         for (int j = 0; j < N_cur; ++j) {
-            const float dv_dec = s_dv[j][row_local] * __expf(g_end - s_G[j]);
+            const float dv_dec = s_dv[j][row_local] * gdp_decay_exp_f32<EXACT_EXP_DECAY>(g_end - s_G[j]);
             const float4 ka = *reinterpret_cast<const float4*>(&s_wk[j][c0]);
             const float4 kb = *reinterpret_cast<const float4*>(&s_wk[j][c0 + 4]);
             s0.x = fmaf(dv_dec, ka.x, s0.x); s0.y = fmaf(dv_dec, ka.y, s0.y);
@@ -5651,7 +5653,7 @@ void gdp_wy_stage3_kernel(
 // Without writable QKV scratch keep the original single-CTA path.
 enum class H3Stage { Full, PrepareQK, HalfDV };
 
-template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage, bool READ_ONLY_GHOST = false, bool TREE_MODE = false, bool W96_MALL_COLOR_OPT = false>
+template <bool MULTI_SLOT, bool HAS_BATCH_DELTA, H3Stage Stage, bool READ_ONLY_GHOST = false, bool TREE_MODE = false, bool W96_MALL_COLOR_OPT = false, bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(512)
 void gdp_decode_fused_h3_dk128_dv64_kernel(
     const float* qkv_raw, float* qk_tmp, // scratch may alias raw QKV
@@ -6188,11 +6190,11 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
         // C. Compute decay g_exp & beta[0..R-1]
         if (tid == 0) {
             const float raw = decay_raw[static_cast<size_t>(m) * H_V + h] + dt_bias_h;
-            float g = -__expf(a_log_h) * softplus_safe(raw);
+            float g = -gdp_alog_exp_f32<EXACT_EXP_DECAY>(a_log_h) * softplus_safe(raw);
             if (has_lower_bound) g = fmaxf(g, lower_bound);
             if (decay_shift != 0.0f) g = fminf(g + decay_shift, 0.0f);
             g = apply_gdp_cder_f32(g, gdp_cder_ratio);
-            const float ge_out = __expf(g);
+            const float ge_out = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g);
             s_g = ge_out;
             if constexpr (HAS_BATCH_DELTA) {
                 if (emit_draft && dv_half == 0) {
@@ -6527,10 +6529,17 @@ void gdp_decode_fused_h3_dk128_dv64_kernel(
 
 // Wave-88 T2 / Wave-100 P0: Dedicated breaker-gated GDP-Spectral-Anchor kernel (keeps
 // gdp_decode_fused_h3_dk128_dv64_kernel signature and hot loop 100% untouched).
+// When *d_anchor_flag != 0 and bit (anchor_layer_idx * H_V + h) is set in d_anchor_mask:
+//   - Applies beta = 0 (write-freeze) and alpha *= anchor_alpha_damp on Band(HL<hl_max) heads ONLY.
+//   - Records damped g_exp and dv = 0 into DeltaLog so DeltaLog-GDP3 ghost/commit remain 0-ULP exact.
+// On all other heads (incl. 100% of HL>=200 needle heads) or when *d_anchor_flag == 0:
+//   - 0-ULP bitwise identical to gdp_decode_fused_h3_dk128_dv64_kernel<false, false, Full, READ_ONLY_GHOST>.
 // When W96_MALL_COLOR_OPT=true (NEFON_W96_MALL_COLOR_OPT=1), all 1-touch ssm_state,
 // conv_state, pre_conv/pre_ssm, and DeltaLog loads/stores use gfx1100 slc+dlc (aux=6),
 // closing the 34.69 MiB/step MALL leak on solo decode.
-template <bool READ_ONLY_GHOST = false, bool W96_MALL_COLOR_OPT = false>
+// When EXACT_EXP_DECAY=true (NEFON_GDP_FP64_EXP_DECAY=1), slow-head near-zero decay uses
+// 6th-order FP64 Horner Taylor exp(g) (0-ULP vs exp(double)).
+template <bool READ_ONLY_GHOST = false, bool W96_MALL_COLOR_OPT = false, bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(512)
 void gdp_decode_fused_h3_spectral_anchor_kernel(
     const float* qkv_raw,
@@ -6906,11 +6915,11 @@ void gdp_decode_fused_h3_spectral_anchor_kernel(
 
         if (tid == 0) {
             const float raw = decay_raw[static_cast<size_t>(m) * H_V + h] + dt_bias_h;
-            float g = -__expf(a_log_h) * softplus_safe(raw);
+            float g = -gdp_alog_exp_f32<EXACT_EXP_DECAY>(a_log_h) * softplus_safe(raw);
             if (has_lower_bound) g = fmaxf(g, lower_bound);
             if (decay_shift != 0.0f) g = fminf(g + decay_shift, 0.0f);
             g = apply_gdp_cder_f32(g, gdp_cder_ratio);
-            float ge_out = __expf(g);
+            float ge_out = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g);
             if (anchor_hit) ge_out *= anchor_alpha_damp;
             s_g = ge_out;
             if constexpr (!READ_ONLY_GHOST) {
@@ -7539,6 +7548,7 @@ void gdp_deltalog_commit_all32_ingraph_kernel(
 
 // General fallback GDP recurrence supporting arbitrary DK, DV, num_householder.
 // Grid: (H_V), Block: 256 threads.
+template <bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(256)
 void gdp_recurrence_h3_general_kernel(
     const float* __restrict__ qkv_convolved,
@@ -7589,7 +7599,7 @@ void gdp_recurrence_h3_general_kernel(
             __syncthreads();
         }
         const float* row = qkv_convolved + static_cast<size_t>(m) * qkv_dim;
-        const float g_exp = __expf(g_f32[static_cast<size_t>(m) * H_V + h]);
+        const float g_exp = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g_f32[static_cast<size_t>(m) * H_V + h]);
 
         for (int u = 0; u < num_householder; ++u) {
             const float* k_ptr = row + q_dim + (static_cast<size_t>(h_qk) * num_householder + u) * static_cast<size_t>(DK);
@@ -25652,9 +25662,15 @@ void launch_gdp_compute_gates(
     }
     const size_t total = static_cast<size_t>(M) * static_cast<size_t>(V_HEADS) * static_cast<size_t>(num_householder);
     const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
-    gdp_compute_gates_kernel<<<blocks, 256, 0, stream>>>(
-        decay_raw, beta_raw, a_log, dt_bias, has_lower_bound, lower_bound, decay_shift,
-        gdp_cder_ratio, g_out, beta_out, M, V_HEADS, num_householder);
+    if (gdp_fp64_exp_decay_enabled()) {
+        gdp_compute_gates_kernel<true><<<blocks, 256, 0, stream>>>(
+            decay_raw, beta_raw, a_log, dt_bias, has_lower_bound, lower_bound, decay_shift,
+            gdp_cder_ratio, g_out, beta_out, M, V_HEADS, num_householder);
+    } else {
+        gdp_compute_gates_kernel<false><<<blocks, 256, 0, stream>>>(
+            decay_raw, beta_raw, a_log, dt_bias, has_lower_bound, lower_bound, decay_shift,
+            gdp_cder_ratio, g_out, beta_out, M, V_HEADS, num_householder);
+    }
 }
 
 void launch_gdp_recurrence_h3(
@@ -25690,29 +25706,61 @@ void launch_gdp_recurrence_h3(
                 ((reinterpret_cast<uintptr_t>(qkv_convolved) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(state_f32) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(out_f32) & 15u) == 0u);
+            const bool fp64_exp = gdp_fp64_exp_decay_enabled();
             if (M >= 64 && use_v2 && !explicit_c8 && aligned16_v2) {
-                gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<false><<<H_V * 8, 128, 0, stream>>>(
-                    qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
-                    M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
-                    nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 1.0f);
+                if (fp64_exp) {
+                    gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<false, true><<<H_V * 8, 128, 0, stream>>>(
+                        qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                        M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                        nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 1.0f);
+                } else {
+                    gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<false, false><<<H_V * 8, 128, 0, stream>>>(
+                        qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                        M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                        nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 1.0f);
+                }
             } else if (explicit_c8) {
-                gdp_recurrence_h3_dk128_dv64_prefill_c8_2r_kernel<<<H_V * 4, 128, 0, stream>>>(
-                    qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
-                    M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots);
+                if (fp64_exp) {
+                    gdp_recurrence_h3_dk128_dv64_prefill_c8_2r_kernel<true><<<H_V * 4, 128, 0, stream>>>(
+                        qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                        M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots);
+                } else {
+                    gdp_recurrence_h3_dk128_dv64_prefill_c8_2r_kernel<false><<<H_V * 4, 128, 0, stream>>>(
+                        qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                        M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots);
+                }
             } else {
-                gdp_recurrence_h3_dk128_dv64_prefill_c16_kernel<<<H_V * 4, 256, 0, stream>>>(
-                    qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
-                    M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots);
+                if (fp64_exp) {
+                    gdp_recurrence_h3_dk128_dv64_prefill_c16_kernel<true><<<H_V * 4, 256, 0, stream>>>(
+                        qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                        M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots);
+                } else {
+                    gdp_recurrence_h3_dk128_dv64_prefill_c16_kernel<false><<<H_V * 4, 256, 0, stream>>>(
+                        qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                        M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots);
+                }
             }
         } else {
-            gdp_recurrence_h3_dk128_dv64_kernel<<<H_V * 4, 256, 0, stream>>>(
-                qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
-                M, H_QK, H_V, num_householder, state_hist, hist_stride, d_ring_slot, ring_slots);
+            if (gdp_fp64_exp_decay_enabled()) {
+                gdp_recurrence_h3_dk128_dv64_kernel<true><<<H_V * 4, 256, 0, stream>>>(
+                    qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                    M, H_QK, H_V, num_householder, state_hist, hist_stride, d_ring_slot, ring_slots);
+            } else {
+                gdp_recurrence_h3_dk128_dv64_kernel<false><<<H_V * 4, 256, 0, stream>>>(
+                    qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                    M, H_QK, H_V, num_householder, state_hist, hist_stride, d_ring_slot, ring_slots);
+            }
         }
     } else {
-        gdp_recurrence_h3_general_kernel<<<H_V, 256, 0, stream>>>(
-            qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
-            M, H_QK, H_V, DK, DV, num_householder, state_hist, hist_stride, d_ring_slot, ring_slots);
+        if (gdp_fp64_exp_decay_enabled()) {
+            gdp_recurrence_h3_general_kernel<true><<<H_V, 256, 0, stream>>>(
+                qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                M, H_QK, H_V, DK, DV, num_householder, state_hist, hist_stride, d_ring_slot, ring_slots);
+        } else {
+            gdp_recurrence_h3_general_kernel<false><<<H_V, 256, 0, stream>>>(
+                qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                M, H_QK, H_V, DK, DV, num_householder, state_hist, hist_stride, d_ring_slot, ring_slots);
+        }
     }
 }
 
@@ -25746,18 +25794,33 @@ void launch_gdp_recurrence_h3_prefill_v2(
     const bool can_fuse = (decay_raw != nullptr && beta_raw != nullptr && a_log != nullptr);
     if (DK == 128 && DV == 64 && num_householder == 3 && aligned16) {
         if (can_fuse) {
-            gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<true><<<H_V * 8, 128, 0, stream>>>(
-                qkv_convolved, nullptr, nullptr, state_f32, out_f32,
-                M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
-                decay_raw, beta_raw, a_log, dt_bias,
-                has_lower_bound, lower_bound, decay_shift, gdp_cder_ratio);
+            if (gdp_fp64_exp_decay_enabled()) {
+                gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<true, true><<<H_V * 8, 128, 0, stream>>>(
+                    qkv_convolved, nullptr, nullptr, state_f32, out_f32,
+                    M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                    decay_raw, beta_raw, a_log, dt_bias,
+                    has_lower_bound, lower_bound, decay_shift, gdp_cder_ratio);
+            } else {
+                gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<true, false><<<H_V * 8, 128, 0, stream>>>(
+                    qkv_convolved, nullptr, nullptr, state_f32, out_f32,
+                    M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                    decay_raw, beta_raw, a_log, dt_bias,
+                    has_lower_bound, lower_bound, decay_shift, gdp_cder_ratio);
+            }
             return;
         }
         if (g_f32 != nullptr && beta_f32 != nullptr) {
-            gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<false><<<H_V * 8, 128, 0, stream>>>(
-                qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
-                M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
-                nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 1.0f);
+            if (gdp_fp64_exp_decay_enabled()) {
+                gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<false, true><<<H_V * 8, 128, 0, stream>>>(
+                    qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                    M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                    nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 1.0f);
+            } else {
+                gdp_recurrence_h3_dk128_dv64_prefill_v2_kernel<false, false><<<H_V * 8, 128, 0, stream>>>(
+                    qkv_convolved, g_f32, beta_f32, state_f32, out_f32,
+                    M, H_QK, H_V, hist_stride, d_ring_slot, ring_slots,
+                    nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 1.0f);
+            }
             return;
         }
     }
@@ -25881,48 +25944,35 @@ void launch_gdp_decode_fused_h3(
             const float eff_damp =
                 (spectral_anchor->alpha_damp >= 0.5f && spectral_anchor->alpha_damp <= 1.0f)
                     ? spectral_anchor->alpha_damp : 0.95f;
+            auto run_sa = [&]<bool Mall, bool ExactExp>() {
+                gdp_decode_fused_h3_spectral_anchor_kernel<false, Mall, ExactExp><<<H_V, 512, 0, stream>>>(
+                    qkv_raw_f32, conv_w_f32, conv_state_f32,
+                    decay_raw, beta_raw, a_log, dt_bias,
+                    has_lower_bound, lower_bound, decay_shift,
+                    ssm_state_f32, out_f32, M, H_V, num_householder,
+                    conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+                    d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+                    nullptr,
+                    pre_save_ok ? d_pre_conv_out : nullptr,
+                    pre_save_ok ? d_pre_ssm_out : nullptr,
+                    dl_ok ? dl_rows : nullptr,
+                    dl_ok ? dl_v4_m0 : nullptr,
+                    dl_ok ? dl_max_draft_rows : 0,
+                    dl_ok ? dl_commit_m0_only : 0,
+                    spectral_anchor->d_flag,
+                    spectral_anchor->d_mask,
+                    spectral_anchor->mask_words,
+                    spectral_anchor->layer_idx,
+                    eff_damp,
+                    hola_psi_ok ? d_hola_psi_partials : nullptr);
+            };
+            const bool sa_fp64_exp = gdp_fp64_exp_decay_enabled();
             if (w96_mall_color_opt_enabled()) {
-                gdp_decode_fused_h3_spectral_anchor_kernel<false, true><<<H_V, 512, 0, stream>>>(
-                    qkv_raw_f32, conv_w_f32, conv_state_f32,
-                    decay_raw, beta_raw, a_log, dt_bias,
-                    has_lower_bound, lower_bound, decay_shift,
-                    ssm_state_f32, out_f32, M, H_V, num_householder,
-                    conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
-                    d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
-                    nullptr,
-                    pre_save_ok ? d_pre_conv_out : nullptr,
-                    pre_save_ok ? d_pre_ssm_out : nullptr,
-                    dl_ok ? dl_rows : nullptr,
-                    dl_ok ? dl_v4_m0 : nullptr,
-                    dl_ok ? dl_max_draft_rows : 0,
-                    dl_ok ? dl_commit_m0_only : 0,
-                    spectral_anchor->d_flag,
-                    spectral_anchor->d_mask,
-                    spectral_anchor->mask_words,
-                    spectral_anchor->layer_idx,
-                    eff_damp,
-                    hola_psi_ok ? d_hola_psi_partials : nullptr);
+                if (sa_fp64_exp) run_sa.template operator()<true, true>();
+                else run_sa.template operator()<true, false>();
             } else {
-                gdp_decode_fused_h3_spectral_anchor_kernel<false, false><<<H_V, 512, 0, stream>>>(
-                    qkv_raw_f32, conv_w_f32, conv_state_f32,
-                    decay_raw, beta_raw, a_log, dt_bias,
-                    has_lower_bound, lower_bound, decay_shift,
-                    ssm_state_f32, out_f32, M, H_V, num_householder,
-                    conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
-                    d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
-                    nullptr,
-                    pre_save_ok ? d_pre_conv_out : nullptr,
-                    pre_save_ok ? d_pre_ssm_out : nullptr,
-                    dl_ok ? dl_rows : nullptr,
-                    dl_ok ? dl_v4_m0 : nullptr,
-                    dl_ok ? dl_max_draft_rows : 0,
-                    dl_ok ? dl_commit_m0_only : 0,
-                    spectral_anchor->d_flag,
-                    spectral_anchor->d_mask,
-                    spectral_anchor->mask_words,
-                    spectral_anchor->layer_idx,
-                    eff_damp,
-                    hola_psi_ok ? d_hola_psi_partials : nullptr);
+                if (sa_fp64_exp) run_sa.template operator()<false, true>();
+                else run_sa.template operator()<false, false>();
             }
             return;
         }
@@ -25963,42 +26013,34 @@ void launch_gdp_decode_fused_h3(
         const bool use_w81_split =
             split && h3_split_w81_env && !multi_ok && !has_batch_delta && !hola_psi_ok && num_householder <= 3;
         const bool w96_mall = w96_mall_color_opt_enabled();
+        const bool fp64_exp = gdp_fp64_exp_decay_enabled();
         auto launch = [&]<bool Multi, bool Delta>() {
             auto run = [&]<H3Stage Stage>(int blocks, int threads) {
+                auto run_cfg = [&]<bool Mall, bool ExactExp>() {
+                    constexpr bool EffExact = (Stage != H3Stage::PrepareQK) && ExactExp;
+                    gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage, false, false, Mall, EffExact><<<blocks, threads, 0, stream>>>(
+                        qkv_raw_f32, qkv_tmp_f32, conv_w_f32, conv_state_f32,
+                        decay_raw, beta_raw, a_log, dt_bias,
+                        has_lower_bound, lower_bound, decay_shift,
+                        ssm_state_f32, out_f32, M, H_V, num_householder,
+                        conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+                        d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
+                        d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{},
+                        nullptr,
+                        (!Multi && pre_save_ok) ? d_pre_conv_out : nullptr,
+                        (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_rows : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_v4_m0 : nullptr,
+                        (!Multi && !Delta && dl_ok) ? dl_max_draft_rows : 0,
+                        (!Multi && !Delta && dl_ok) ? dl_commit_m0_only : 0,
+                        (!Multi && !Delta && hola_psi_ok) ? d_hola_psi_partials : nullptr);
+                };
                 if (w96_mall) {
-                    gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage, false, false, true><<<blocks, threads, 0, stream>>>(
-                        qkv_raw_f32, qkv_tmp_f32, conv_w_f32, conv_state_f32,
-                        decay_raw, beta_raw, a_log, dt_bias,
-                        has_lower_bound, lower_bound, decay_shift,
-                        ssm_state_f32, out_f32, M, H_V, num_householder,
-                        conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
-                        d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
-                        d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{},
-                        nullptr,
-                        (!Multi && pre_save_ok) ? d_pre_conv_out : nullptr,
-                        (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr,
-                        (!Multi && !Delta && dl_ok) ? dl_rows : nullptr,
-                        (!Multi && !Delta && dl_ok) ? dl_v4_m0 : nullptr,
-                        (!Multi && !Delta && dl_ok) ? dl_max_draft_rows : 0,
-                        (!Multi && !Delta && dl_ok) ? dl_commit_m0_only : 0,
-                        (!Multi && !Delta && hola_psi_ok) ? d_hola_psi_partials : nullptr);
+                    if (fp64_exp) run_cfg.template operator()<true, true>();
+                    else run_cfg.template operator()<true, false>();
                 } else {
-                    gdp_decode_fused_h3_dk128_dv64_kernel<Multi, Delta, Stage, false, false, false><<<blocks, threads, 0, stream>>>(
-                        qkv_raw_f32, qkv_tmp_f32, conv_w_f32, conv_state_f32,
-                        decay_raw, beta_raw, a_log, dt_bias,
-                        has_lower_bound, lower_bound, decay_shift,
-                        ssm_state_f32, out_f32, M, H_V, num_householder,
-                        conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
-                        d_ring_slot, eff_rings, z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio,
-                        d_gdp_slot_ids, Delta ? *batch_delta : BatchGdpDeltaOut{},
-                        nullptr,
-                        (!Multi && pre_save_ok) ? d_pre_conv_out : nullptr,
-                        (!Multi && pre_save_ok) ? d_pre_ssm_out : nullptr,
-                        (!Multi && !Delta && dl_ok) ? dl_rows : nullptr,
-                        (!Multi && !Delta && dl_ok) ? dl_v4_m0 : nullptr,
-                        (!Multi && !Delta && dl_ok) ? dl_max_draft_rows : 0,
-                        (!Multi && !Delta && dl_ok) ? dl_commit_m0_only : 0,
-                        (!Multi && !Delta && hola_psi_ok) ? d_hola_psi_partials : nullptr);
+                    if (fp64_exp) run_cfg.template operator()<false, true>();
+                    else run_cfg.template operator()<false, false>();
                 }
             };
             if (split) {
@@ -26168,75 +26210,59 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
         const float eff_damp =
             (spectral_anchor->alpha_damp >= 0.5f && spectral_anchor->alpha_damp <= 1.0f)
                 ? spectral_anchor->alpha_damp : 0.95f;
+        auto run_sa_ghost = [&]<bool Mall, bool ExactExp>() {
+            gdp_decode_fused_h3_spectral_anchor_kernel<true, Mall, ExactExp><<<H_V, 512, 0, stream>>>(
+                qkv_raw_f32, conv_w_f32, const_cast<float*>(conv_state_f32),
+                decay_raw, beta_raw, a_log, dt_bias,
+                has_lower_bound, lower_bound, decay_shift,
+                const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
+                nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
+                z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, d_early_stop,
+                const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
+                use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
+                use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
+                use_deltalog_ghost ? dl_max_draft_rows : 0,
+                0,
+                spectral_anchor->d_flag,
+                spectral_anchor->d_mask,
+                spectral_anchor->mask_words,
+                spectral_anchor->layer_idx,
+                eff_damp,
+                nullptr);
+        };
+        const bool sa_fp64_exp = gdp_fp64_exp_decay_enabled();
         if (w96_mall_color_opt_enabled()) {
-            gdp_decode_fused_h3_spectral_anchor_kernel<true, true><<<H_V, 512, 0, stream>>>(
-                qkv_raw_f32, conv_w_f32, const_cast<float*>(conv_state_f32),
-                decay_raw, beta_raw, a_log, dt_bias,
-                has_lower_bound, lower_bound, decay_shift,
-                const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
-                nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
-                z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, d_early_stop,
-                const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
-                use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
-                use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
-                use_deltalog_ghost ? dl_max_draft_rows : 0,
-                0,
-                spectral_anchor->d_flag,
-                spectral_anchor->d_mask,
-                spectral_anchor->mask_words,
-                spectral_anchor->layer_idx,
-                eff_damp,
-                nullptr);
+            if (sa_fp64_exp) run_sa_ghost.template operator()<true, true>();
+            else run_sa_ghost.template operator()<true, false>();
         } else {
-            gdp_decode_fused_h3_spectral_anchor_kernel<true, false><<<H_V, 512, 0, stream>>>(
-                qkv_raw_f32, conv_w_f32, const_cast<float*>(conv_state_f32),
-                decay_raw, beta_raw, a_log, dt_bias,
-                has_lower_bound, lower_bound, decay_shift,
-                const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
-                nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
-                z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, d_early_stop,
-                const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
-                use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
-                use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
-                use_deltalog_ghost ? dl_max_draft_rows : 0,
-                0,
-                spectral_anchor->d_flag,
-                spectral_anchor->d_mask,
-                spectral_anchor->mask_words,
-                spectral_anchor->layer_idx,
-                eff_damp,
-                nullptr);
+            if (sa_fp64_exp) run_sa_ghost.template operator()<false, true>();
+            else run_sa_ghost.template operator()<false, false>();
         }
         return cudaGetLastError() == cudaSuccess;
     }
 
     // Safe const_cast: READ_ONLY_GHOST=true statically compiles out every store to conv/ssm/pre/deltalog state.
+    auto run_ghost = [&]<bool Mall, bool ExactExp>() {
+        gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true, false, Mall, ExactExp><<<H_V, 512, 0, stream>>>(
+            qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
+            decay_raw, beta_raw, a_log, dt_bias,
+            has_lower_bound, lower_bound, decay_shift,
+            const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
+            nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
+            z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop,
+            const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
+            use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
+            use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
+            use_deltalog_ghost ? dl_max_draft_rows : 0,
+            0);
+    };
+    const bool ghost_fp64_exp = gdp_fp64_exp_decay_enabled();
     if (w96_mall_color_opt_enabled()) {
-        gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true, false, true><<<H_V, 512, 0, stream>>>(
-            qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
-            decay_raw, beta_raw, a_log, dt_bias,
-            has_lower_bound, lower_bound, decay_shift,
-            const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
-            nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
-            z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop,
-            const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
-            use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
-            use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
-            use_deltalog_ghost ? dl_max_draft_rows : 0,
-            0);
+        if (ghost_fp64_exp) run_ghost.template operator()<true, true>();
+        else run_ghost.template operator()<true, false>();
     } else {
-        gdp_decode_fused_h3_dk128_dv64_kernel<false, false, H3Stage::Full, true, false, false><<<H_V, 512, 0, stream>>>(
-            qkv_raw_f32, nullptr, conv_w_f32, const_cast<float*>(conv_state_f32),
-            decay_raw, beta_raw, a_log, dt_bias,
-            has_lower_bound, lower_bound, decay_shift,
-            const_cast<float*>(ssm_state_f32), out_f32, M, H_V, num_householder,
-            nullptr, eff_conv_stride, nullptr, eff_ssm_stride, eff_d_ring, eff_ring_slots,
-            z_gate_f32, o_norm_w, norm_eps, gdp_cder_ratio, nullptr, BatchGdpDeltaOut{}, d_early_stop,
-            const_cast<float*>(d_pre_conv_in), const_cast<float*>(d_pre_ssm_in),
-            use_deltalog_ghost ? const_cast<float*>(dl_rows_in) : nullptr,
-            use_deltalog_ghost ? const_cast<float*>(dl_v4_m0_in) : nullptr,
-            use_deltalog_ghost ? dl_max_draft_rows : 0,
-            0);
+        if (ghost_fp64_exp) run_ghost.template operator()<false, true>();
+        else run_ghost.template operator()<false, false>();
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -27721,10 +27747,17 @@ void launch_gdp_recurrence_h3_wy_fp32(
             beta_f32 + static_cast<size_t>(m_off) * H_V * num_householder,
             W_buf, U_buf, Kn_buf, Qn_buf, G_buf,
             cur_m, H_QK, H_V, nc);
-        gdp_wy_stage2_kernel<<<H_V * 4, 256, 0, stream>>>(
-            W_buf, U_buf, Kn_buf, Qn_buf, G_buf,
-            state_f32, out_f32 + static_cast<size_t>(m_off) * H_V * DV,
-            cur_m, H_V, nc, hist_stride, d_ring_slot, ring_slots);
+        if (gdp_fp64_exp_decay_enabled()) {
+            gdp_wy_stage2_kernel<true><<<H_V * 4, 256, 0, stream>>>(
+                W_buf, U_buf, Kn_buf, Qn_buf, G_buf,
+                state_f32, out_f32 + static_cast<size_t>(m_off) * H_V * DV,
+                cur_m, H_V, nc, hist_stride, d_ring_slot, ring_slots);
+        } else {
+            gdp_wy_stage2_kernel<false><<<H_V * 4, 256, 0, stream>>>(
+                W_buf, U_buf, Kn_buf, Qn_buf, G_buf,
+                state_f32, out_f32 + static_cast<size_t>(m_off) * H_V * DV,
+                cur_m, H_V, nc, hist_stride, d_ring_slot, ring_slots);
+        }
         gdp_wy_stage3_kernel<<<grid_ch, 256, 0, stream>>>(
             U_buf, Kn_buf, Qn_buf, G_buf,
             out_f32 + static_cast<size_t>(m_off) * H_V * DV,

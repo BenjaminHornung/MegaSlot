@@ -3073,8 +3073,16 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       batch_hugepage_and_unlock_enabled_(parse_batch_hugepage_and_unlock_env()),
       pro7_async_opticpak_enabled_(parse_pro7_async_opticpak_env()),
       hetero_studio_batch_enabled_(parse_hetero_studio_batch_env() || b4_studio_turbo_enabled_),
-      hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_)
+      hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_),
+      reasoning_restore_cache_enabled_(turn_anchor::reasoning_restore_cache_env_enabled())
 {
+    reasoning_restore_cache_.set_enabled(reasoning_restore_cache_enabled_);
+    if (reasoning_restore_cache_enabled_) {
+        std::fprintf(stderr,
+                     "[NemoChonkServer] Wave-101 [S2] NEFON_REASONING_RESTORE_CACHE=1 armed (cap=%zu, turn_anchor_ring=%zu)\n",
+                     reasoning_restore_cache_.capacity(), turn_anchor::TurnAnchorRewindRing::kCapacity);
+        std::fflush(stderr);
+    }
     if (pro7_async_opticpak_enabled_) {
         pro7_async_vision_ = std::make_unique<pro7_async_vision::Pro7AsyncVisionQueue>();
         pro7_async_vision_->start(/*enabled=*/true, /*initially_connected=*/false);
@@ -11627,6 +11635,7 @@ void NemoChonkHttpServer::run() {
                     }}
                 };
             }()},
+            {"prefix_rescue", turn_anchor_ring_.stats_json(reasoning_restore_cache_enabled_, reasoning_restore_cache_)},
             {"idle_gap_scheduler", [&]() -> nlohmann::json {
                 const auto ig = idle_gap_scheduler_.stats();
                 return nlohmann::json{
@@ -12908,6 +12917,9 @@ void NemoChonkHttpServer::run() {
             return;
         }
         std::shared_ptr<omni::EmbedOverrideTable> vision_mm_table;
+        std::shared_ptr<nlohmann::json> rrc_msgs_ptr;
+        uint64_t rrc_session_key = 0ULL;
+        uint64_t rrc_tools_hash = 0ULL;
         if (vision_ext.has_images) {
             const RequestPriority enc_prio = parse_request_priority_headers(
                 req.get_header_value("X-MegaSlot-Priority"),
@@ -13004,17 +13016,39 @@ void NemoChonkHttpServer::run() {
             try {
                 eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                     copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
+                const nlohmann::json* chat_msgs_in = &messages;
+                if (reasoning_restore_cache_enabled_) {
+                    rrc_msgs_ptr = std::make_shared<nlohmann::json>(messages);
+                    rrc_session_key = turn_anchor::compute_session_key(req.get_header_value("X-MegaSlot-Session"));
+                    rrc_tools_hash = turn_anchor::compute_canonical_tools_hash(prompt_tools);
+                    if (copts.preserve_thinking) {
+                        const size_t n_rest = reasoning_restore_cache_.restore_messages(*rrc_msgs_ptr);
+                        turn_anchor_ring_.note_reasoning_restored(n_rest);
+                    } else {
+                        reasoning_restore_cache_.note_opt_out();
+                    }
+                    const auto rw = turn_anchor_ring_.lookup(
+                        rrc_session_key, *rrc_msgs_ptr, eff_norm, rrc_tools_hash, true);
+                    if (rw.exact_continue) {
+                        res.set_header("X-MegaSlot-Prefix-Rescue", "continue");
+                    } else if (rw.rewound) {
+                        res.set_header("X-MegaSlot-Prefix-Rescue", "rewind:" + std::to_string(rw.rewind_pre_gen_pos));
+                    } else {
+                        res.set_header("X-MegaSlot-Prefix-Rescue", "miss:" + rw.miss_reason.format_compact());
+                    }
+                    chat_msgs_in = rrc_msgs_ptr.get();
+                }
                 eff_res = resolve_effort_for_request(
-                    messages, prompt_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(),
+                    *chat_msgs_in, prompt_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(),
                     effort_mode_override, nullptr, nullptr, req_persistent);
                 if (cc_info.has_any) {
                     std::vector<int> msg_ends;
                     int tools_end = 0;
-                    prompt_ids = chat_.render_tokens_with_boundaries(messages, prompt_tools, copts, &msg_ends, &tools_end);
+                    prompt_ids = chat_.render_tokens_with_boundaries(*chat_msgs_in, prompt_tools, copts, &msg_ends, &tools_end);
                     cache_break_offsets = resolve_cache_control_offsets(
                         cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
                 } else {
-                    prompt_ids = chat_.render_tokens(messages, prompt_tools, copts);
+                    prompt_ids = chat_.render_tokens(*chat_msgs_in, prompt_tools, copts);
                 }
                 if (tc_spec.forces_tool()) {
                     forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
@@ -13376,6 +13410,10 @@ void NemoChonkHttpServer::run() {
                 gres.infgram_ood_skips, gres.infgram_hit_rate);
             append_batch_timing_json(resp["timings"], gres);
             append_deepconf_timings_json(resp["timings"], gres);
+            if (rrc_msgs_ptr && !gres.console_aborted) {
+                reasoning_restore_cache_.record_turn(*rrc_msgs_ptr, clean_content, parsed_calls, reasoning);
+                turn_anchor_ring_.record_anchor(rrc_session_key, *rrc_msgs_ptr, prompt_ids.size(), eff_norm, rrc_tools_hash);
+            }
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
             set_cache_breakpoint_header(res, cache_break_offsets);
             res.set_content(safe_json_dump(resp), "application/json");
@@ -13423,6 +13461,9 @@ void NemoChonkHttpServer::run() {
                     SseKeepAlive keepalive(LiveTelemetry::now_ms());
                     bool any_tool = false;
                     bool stop_cut = false;
+                    std::string rrc_acc_reasoning;
+                    std::string rrc_acc_content;
+                    nlohmann::json rrc_acc_tools = nlohmann::json::array();
 
                     std::vector<TokenLogprobEntry> pending_lps;
                     auto take_pending_lps_json = [&]() -> nlohmann::json {
@@ -13436,6 +13477,7 @@ void NemoChonkHttpServer::run() {
 
                     auto emit_content = [&](const std::string& s) {
                         if (!s.empty()) {
+                            if (rrc_msgs_ptr) rrc_acc_content += s;
                             if (params.return_logprobs && !pending_lps.empty()) {
                                 const nlohmann::json lp = take_pending_lps_json();
                                 (void)send_chunk(nlohmann::json{{"content", s}}, nullptr, nullptr, &lp);
@@ -13447,6 +13489,7 @@ void NemoChonkHttpServer::run() {
                     };
                     auto emit_tool = [&](const nlohmann::json& tc) {
                         any_tool = true;
+                        if (rrc_msgs_ptr) rrc_acc_tools.push_back(tc);
                         if (tc.contains("function") && tc["function"].is_object()) {
                             live_monitor_.record_tool_call(
                                 live_turn_seq,
@@ -13465,6 +13508,7 @@ void NemoChonkHttpServer::run() {
                         if (piece.empty() || stop_cut) return true;
                         auto [rd, cd] = sp.feed(piece);
                         if (!rd.empty()) {
+                            if (rrc_msgs_ptr) rrc_acc_reasoning += rd;
                             if (params.return_logprobs && !pending_lps.empty()) {
                                 const nlohmann::json lp = take_pending_lps_json();
                                 if (!send_chunk(nlohmann::json{{"reasoning_content", rd}}, nullptr, nullptr, &lp)) return false;
@@ -13527,6 +13571,7 @@ void NemoChonkHttpServer::run() {
                     if (!rem_u8.empty()) (void)handle_piece(rem_u8);
                     auto [rf, cf] = sp.finish();
                     if (!rf.empty()) {
+                        if (rrc_msgs_ptr) rrc_acc_reasoning += rf;
                         if (params.return_logprobs && !pending_lps.empty()) {
                             const nlohmann::json lp = take_pending_lps_json();
                             (void)send_chunk(nlohmann::json{{"reasoning_content", rf}}, nullptr, nullptr, &lp);
@@ -13565,6 +13610,10 @@ void NemoChonkHttpServer::run() {
 
                     const std::string finish = gres.console_aborted ? "stop" : (any_tool ? "tool_calls" : gres.finish_reason);
                     record_tool_wait_finish(rid, finish);
+                    if (rrc_msgs_ptr && !gres.console_aborted) {
+                        reasoning_restore_cache_.record_turn(*rrc_msgs_ptr, rrc_acc_content, rrc_acc_tools, rrc_acc_reasoning);
+                        turn_anchor_ring_.record_anchor(rrc_session_key, *rrc_msgs_ptr, prompt_ids.size(), eff_norm, rrc_tools_hash);
+                    }
                     if (params.return_logprobs && !pending_lps.empty()) {
                         const nlohmann::json lp = take_pending_lps_json();
                         (void)send_chunk(nlohmann::json::object(), finish, nullptr, &lp);
@@ -13823,6 +13872,9 @@ void NemoChonkHttpServer::run() {
             return;
         }
         std::shared_ptr<omni::EmbedOverrideTable> anth_mm_table;
+        std::shared_ptr<nlohmann::json> anth_rrc_msgs;
+        uint64_t anth_rrc_sess = 0ULL;
+        uint64_t anth_rrc_tools = 0ULL;
         if (anth_vis.has_images) {
             const RequestPriority enc_prio = parse_request_priority_headers(
                 req.get_header_value("X-MegaSlot-Priority"),
@@ -13919,17 +13971,39 @@ void NemoChonkHttpServer::run() {
             try {
                 eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                     copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
+                const nlohmann::json* anth_msgs_in = &o_msgs;
+                if (reasoning_restore_cache_enabled_) {
+                    anth_rrc_msgs = std::make_shared<nlohmann::json>(o_msgs);
+                    anth_rrc_sess = turn_anchor::compute_session_key(req.get_header_value("X-MegaSlot-Session"));
+                    anth_rrc_tools = turn_anchor::compute_canonical_tools_hash(prompt_tools);
+                    if (copts.preserve_thinking) {
+                        const size_t n_rest = reasoning_restore_cache_.restore_messages(*anth_rrc_msgs);
+                        turn_anchor_ring_.note_reasoning_restored(n_rest);
+                    } else {
+                        reasoning_restore_cache_.note_opt_out();
+                    }
+                    const auto rw = turn_anchor_ring_.lookup(
+                        anth_rrc_sess, *anth_rrc_msgs, eff_norm, anth_rrc_tools, true);
+                    if (rw.exact_continue) {
+                        res.set_header("X-MegaSlot-Prefix-Rescue", "continue");
+                    } else if (rw.rewound) {
+                        res.set_header("X-MegaSlot-Prefix-Rescue", "rewind:" + std::to_string(rw.rewind_pre_gen_pos));
+                    } else {
+                        res.set_header("X-MegaSlot-Prefix-Rescue", "miss:" + rw.miss_reason.format_compact());
+                    }
+                    anth_msgs_in = anth_rrc_msgs.get();
+                }
                 eff_res = resolve_effort_for_request(
-                    o_msgs, prompt_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(),
+                    *anth_msgs_in, prompt_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(),
                     effort_mode_override, nullptr, nullptr, anth_persistent);
                 if (cc_info.has_any) {
                     std::vector<int> msg_ends;
                     int tools_end = 0;
-                    prompt_ids = chat_.render_tokens_with_boundaries(o_msgs, prompt_tools, copts, &msg_ends, &tools_end);
+                    prompt_ids = chat_.render_tokens_with_boundaries(*anth_msgs_in, prompt_tools, copts, &msg_ends, &tools_end);
                     cache_break_offsets = resolve_cache_control_offsets(
                         cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
                 } else {
-                    prompt_ids = chat_.render_tokens(o_msgs, prompt_tools, copts);
+                    prompt_ids = chat_.render_tokens(*anth_msgs_in, prompt_tools, copts);
                 }
                 if (tc_spec.forces_tool()) {
                     forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
@@ -14171,6 +14245,10 @@ void NemoChonkHttpServer::run() {
                 {"stop_sequence", gres.matched_stop_sequence.empty() ? nlohmann::json(nullptr) : nlohmann::json(gres.matched_stop_sequence)},
                 {"usage", usage.to_json()}
             };
+            if (anth_rrc_msgs && !gres.console_aborted) {
+                reasoning_restore_cache_.record_turn(*anth_rrc_msgs, clean_content, parsed_calls, reasoning);
+                turn_anchor_ring_.record_anchor(anth_rrc_sess, *anth_rrc_msgs, prompt_ids.size(), eff_norm, anth_rrc_tools);
+            }
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
             set_cache_breakpoint_header(res, cache_break_offsets);
             res.set_content(safe_json_dump(resp), "application/json");

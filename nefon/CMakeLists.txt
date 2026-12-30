@@ -2385,6 +2385,15 @@ if(BUILD_TESTING)
     target_compile_definitions(test_w96_cow_prefix_super4096_8m_cpu PRIVATE W85_BOX64_STANDALONE_CPU_TEST=1)
     add_test(NAME test_w96_cow_prefix_super4096_8m_cpu COMMAND test_w96_cow_prefix_super4096_8m_cpu)
 
+    # CPU-only: Wave-101 [S1]-[S5] NimbleChonk verified steals (FP64 Horner exp, ReasoningRestore+rewind,
+    # SSE4.2 CRC32C + O_DIRECT Pipe, ancestor-superseding GC, protect_recent=3 + mid-tensor CRC32C).
+    add_executable(test_w101_nimble_steals_cpu tests/test_w101_nimble_steals_cpu.cpp)
+    target_link_libraries(test_w101_nimble_steals_cpu PRIVATE Threads::Threads)
+    target_include_directories(test_w101_nimble_steals_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w101_nimble_steals_cpu COMMAND test_w101_nimble_steals_cpu)
+
     # CPU-only: Wave-97 T4 Invention AG (AG-Hybrid-Transport) + B=4 Shared CoW Prefix Tree.
     add_executable(test_w97_ag_transport_b4_cow_cpu tests/test_w97_ag_transport_b4_cow_cpu.cpp)
     target_include_directories(test_w97_ag_transport_b4_cow_cpu PRIVATE

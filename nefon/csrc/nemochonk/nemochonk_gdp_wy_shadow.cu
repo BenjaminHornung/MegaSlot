@@ -1,4 +1,5 @@
 #include "nemochonk_gdp_wy_shadow.cuh"
+#include "nemochonk_gdp_fp64_exp.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -70,6 +71,7 @@ __device__ __forceinline__ int wy_read_slot(const int32_t* d_idx) noexcept {
 // Strictly CTA-uniform barriers (LLVM #207883 safe). Zero cooperative launch.
 // ============================================================================
 
+template <bool EXACT_EXP_DECAY = false>
 __global__ __launch_bounds__(256)
 void gdp_wy_shadow_prep_kernel(
     const float* __restrict__ qkv_in,
@@ -148,7 +150,7 @@ void gdp_wy_shadow_prep_kernel(
         for (int t = 0; t < M; ++t) {
             float g_t = decay_in[size_t(t) * size_t(H_V) + size_t(h)];
             if (fused_gates) {
-                g_t = -__expf(a_log_h) * wy_softplus_safe(g_t + dt_bias_h);
+                g_t = -gdp_alog_exp_f32<EXACT_EXP_DECAY>(a_log_h) * wy_softplus_safe(g_t + dt_bias_h);
                 if (has_lower_bound) g_t = fmaxf(g_t, lower_bound);
                 if (decay_shift != 0.0f) g_t = fminf(g_t + decay_shift, 0.0f);
             }
@@ -818,16 +820,29 @@ bool launch_gdp_wy_shadow_verify_layer(
     double* alpha_buf   = reinterpret_cast<double*>(p + lay.off_alpha_cum_f64);
     double* beta_buf    = reinterpret_cast<double*>(p + lay.off_beta_f64);
 
-    gdp_wy_shadow_prep_kernel<<<static_cast<unsigned int>(args.H_V), 256, 0, stream>>>(
-        args.qkv_in, args.conv_w,
-        args.conv_slot0, args.conv_slot1,
-        args.d_committed_idx,
-        args.decay_in, args.beta_in, args.a_log, args.dt_bias,
-        args.has_lower_bound ? 1 : 0, args.lower_bound, args.decay_shift,
-        Kn_buf, W_buf, U_dv_buf, Qn_buf,
-        T_wy_buf, G_cum_buf, alpha_buf, beta_buf,
-        args.d_cache_kn_f32, args.d_cache_g_cum_f64, args.d_qkv_raw_hist,
-        args.M, args.max_m, args.H_QK, args.H_V);
+    if (gdp_fp64_exp_decay_enabled()) {
+        gdp_wy_shadow_prep_kernel<true><<<static_cast<unsigned int>(args.H_V), 256, 0, stream>>>(
+            args.qkv_in, args.conv_w,
+            args.conv_slot0, args.conv_slot1,
+            args.d_committed_idx,
+            args.decay_in, args.beta_in, args.a_log, args.dt_bias,
+            args.has_lower_bound ? 1 : 0, args.lower_bound, args.decay_shift,
+            Kn_buf, W_buf, U_dv_buf, Qn_buf,
+            T_wy_buf, G_cum_buf, alpha_buf, beta_buf,
+            args.d_cache_kn_f32, args.d_cache_g_cum_f64, args.d_qkv_raw_hist,
+            args.M, args.max_m, args.H_QK, args.H_V);
+    } else {
+        gdp_wy_shadow_prep_kernel<false><<<static_cast<unsigned int>(args.H_V), 256, 0, stream>>>(
+            args.qkv_in, args.conv_w,
+            args.conv_slot0, args.conv_slot1,
+            args.d_committed_idx,
+            args.decay_in, args.beta_in, args.a_log, args.dt_bias,
+            args.has_lower_bound ? 1 : 0, args.lower_bound, args.decay_shift,
+            Kn_buf, W_buf, U_dv_buf, Qn_buf,
+            T_wy_buf, G_cum_buf, alpha_buf, beta_buf,
+            args.d_cache_kn_f32, args.d_cache_g_cum_f64, args.d_qkv_raw_hist,
+            args.M, args.max_m, args.H_QK, args.H_V);
+    }
 
     gdp_wy_shadow_verify_apply_kernel<<<static_cast<unsigned int>(args.H_V * 4), 256, 0, stream>>>(
         W_buf, U_dv_buf, Kn_buf, Qn_buf, G_cum_buf,
