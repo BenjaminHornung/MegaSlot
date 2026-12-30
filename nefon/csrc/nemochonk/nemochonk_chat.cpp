@@ -222,6 +222,36 @@ size_t find_balanced_json_end(std::string_view s, size_t start, size_t& out_json
     return std::string::npos;
 }
 
+} // namespace
+
+bool is_valid_tool_call_name(std::string_view name, const nlohmann::json* tools) {
+    if (name.empty() || name.size() > 64 ||
+        name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")
+            != std::string_view::npos) return false;
+    if (!tools || tools->empty()) return true;
+    for (const auto& tool : *tools) {
+        const auto& fn = tool.contains("function") ? tool["function"] : tool;
+        if (fn.contains("name") && fn["name"].is_string() &&
+            fn["name"].get_ref<const std::string&>() == name) return true;
+    }
+    return false;
+}
+
+namespace {
+// Legacy unclosed-THINK recovery is only safe at finish, for a complete call.
+size_t unclosed_think_call(std::string_view text) {
+    const size_t tc = text.find(kTagToolCalls);
+    if (tc == text.npos) return text.npos;
+    const size_t start = tc + kTagToolCalls.size();
+    const size_t args = text.find(kTagArgs, start);
+    if (args == text.npos || !is_valid_tool_call_name(text.substr(start, args - start), nullptr))
+        return text.npos;
+    size_t json = 0;
+    const size_t end = find_balanced_json_end(text, args + kTagArgs.size(), json);
+    return end != text.npos && text[json] == '{' && strip_ws(text.substr(end)).empty()
+        ? tc : text.npos;
+}
+
 void strip_think_and_eos(std::string_view raw, std::string* out_reasoning, std::string& out_without_think) {
     out_without_think.clear();
     if (out_reasoning) out_reasoning->clear();
@@ -245,8 +275,9 @@ void strip_think_and_eos(std::string_view raw, std::string* out_reasoning, std::
         if (c == std::string_view::npos) {
             // Unclosed [THINK]: if [TOOL_CALLS] appeared without [/THINK], keep prose before
             // [TOOL_CALLS] in reasoning and preserve [TOOL_CALLS]... in body for tool parsing.
-            size_t tc = raw.find(kTagToolCalls, body_start);
-            if (tc != std::string_view::npos) {
+            const size_t offset = unclosed_think_call(raw.substr(body_start));
+            if (offset != std::string_view::npos) {
+                const size_t tc = body_start + offset;
                 if (out_reasoning) {
                     if (!out_reasoning->empty()) out_reasoning->push_back('\n');
                     out_reasoning->append(raw.substr(body_start, tc - body_start));
@@ -730,20 +761,25 @@ std::pair<std::string, std::string> Mistral5StreamParser::feed(std::string_view 
 
         if (state_ == State::InThink) {
             size_t close_pos = buf_.find(kTagThinkClose);
-            size_t tc_pos = buf_.find(kTagToolCalls);
-            if (close_pos != std::string::npos && (tc_pos == std::string::npos || close_pos < tc_pos)) {
+            if (close_pos != std::string::npos) {
                 out_reasoning.append(buf_, 0, close_pos);
                 buf_.erase(0, close_pos + kTagThinkClose.size());
                 state_ = State::InContent;
                 continue;
             }
-            if (tc_pos != std::string::npos) {
-                out_reasoning.append(buf_, 0, tc_pos);
-                buf_.erase(0, tc_pos); // keep "[TOOL_CALLS]" in buf_ for InContent / tool parsing
-                state_ = State::InContent;
-                continue;
-            }
             size_t safe = safe_close_prefix_len(buf_);
+            // Hold a possible unclosed-THINK call, but stream quoted markers as reasoning.
+            const size_t tc = buf_.find(kTagToolCalls);
+            if (tc != std::string::npos) {
+                const auto tail = std::string_view(buf_).substr(tc + kTagToolCalls.size());
+                const auto bracket = tail.find('[');
+                const auto name = tail.substr(0, bracket);
+                if (tail.empty() || (is_valid_tool_call_name(name, nullptr) &&
+                    (bracket == tail.npos || tail.substr(bracket).starts_with(kTagArgs) ||
+                     kTagArgs.starts_with(tail.substr(bracket))))) {
+                    safe = tc;
+                }
+            }
             if (safe > 0) {
                 out_reasoning.append(buf_, 0, safe);
                 buf_.erase(0, safe);
@@ -781,7 +817,9 @@ std::pair<std::string, std::string> Mistral5StreamParser::finish() {
     std::string out_content;
     if (!buf_.empty()) {
         if (state_ == State::InThink) {
-            out_reasoning = std::move(buf_);
+            const size_t tc = unclosed_think_call(buf_);
+            out_reasoning = buf_.substr(0, tc);
+            if (tc != std::string::npos) out_content = buf_.substr(tc);
         } else {
             out_content = std::move(buf_);
         }
@@ -790,23 +828,13 @@ std::pair<std::string, std::string> Mistral5StreamParser::finish() {
     return {out_reasoning, out_content};
 }
 
-void Mistral5StreamParser::parse_tool_calls(
-    const std::string& content_raw,
-    std::string& out_clean_content,
-    nlohmann::json& out_tool_calls,
-    const nlohmann::json& /*tools*/,
-    const std::string& id_prefix
-) {
-    std::string dummy_reasoning;
-    parse_response(content_raw, dummy_reasoning, out_clean_content, out_tool_calls, id_prefix);
-}
-
-void Mistral5StreamParser::parse_response(
+void parse_mistral5_response(
     const std::string& raw_text,
     std::string& out_reasoning,
     std::string& out_clean_content,
     nlohmann::json& out_tool_calls,
-    const std::string& id_prefix
+    const std::string& id_prefix,
+    const nlohmann::json* tools
 ) {
     out_tool_calls = nlohmann::json::array();
     out_clean_content.clear();
@@ -839,49 +867,35 @@ void Mistral5StreamParser::parse_response(
         out_clean_content.append(body, pos, tc_pos - pos);
 
         const size_t name_start = tc_pos + kTagToolCalls.size();
-        const size_t next_tc_before_args = body.find(kTagToolCalls, name_start);
-        size_t args_tag = body.find(kTagArgs, name_start);
-        if (next_tc_before_args != std::string::npos &&
-            (args_tag == std::string::npos || next_tc_before_args < args_tag)) {
-            // Empty-arg [TOOL_CALLS]name closed by a following [TOOL_CALLS] (no [ARGS] tag).
-            const std::string empty_fn = strip_ws(
-                std::string_view(body).substr(name_start, next_tc_before_args - name_start));
-            if (!empty_fn.empty()) {
+        const size_t next_tc = body.find(kTagToolCalls, name_start);
+        const size_t args_tag = body.find(kTagArgs, name_start);
+        const size_t name_end = std::min(next_tc, args_tag);
+        const std::string fn_name = body.substr(name_start, name_end - name_start);
+        if (!is_valid_tool_call_name(fn_name, tools)) {
+            // Preserve prose and resynchronize without counting a bogus zero-arg call.
+            pos = name_start;
+            if (args_tag < next_tc) {
+                // A quoted marker inside rejected arguments is not another call.
+                size_t start = 0;
+                const size_t end = find_balanced_json_end(body, args_tag + kTagArgs.size(), start);
+                if (end != std::string::npos) {
+                    out_clean_content.append(body, name_start, end - name_start);
+                    pos = end;
+                }
+            }
+            continue;
+        }
+        if (args_tag == std::string::npos || next_tc < args_tag) {
+            if (next_tc != std::string::npos || ended_with_eos) {
                 out_tool_calls.push_back({
                     {"id", id_prefix + std::to_string(++call_idx)},
                     {"type", "function"},
-                    {"function", {
-                        {"name", empty_fn},
-                        {"arguments", "{}"}
-                    }}
+                    {"function", {{"name", fn_name}, {"arguments", "{}"}}}
                 });
             }
-            pos = next_tc_before_args;
+            pos = next_tc;
             continue;
         }
-        if (args_tag == std::string::npos) {
-            // P2-4: a bare [TOOL_CALLS]name ending at clean EOS (no [ARGS]) is a valid
-            // zero-arg tool call. Without </s> at EOF it is a truncated tail -> drop cleanly
-            // (no bogus call, no raw [TOOL_CALLS] leak into visible content).
-            if (ended_with_eos) {
-                const std::string bare_fn = strip_ws(
-                    std::string_view(body).substr(name_start));
-                if (!bare_fn.empty()) {
-                    out_tool_calls.push_back({
-                        {"id", id_prefix + std::to_string(++call_idx)},
-                        {"type", "function"},
-                        {"function", {
-                            {"name", bare_fn},
-                            {"arguments", "{}"}
-                        }}
-                    });
-                }
-            }
-            break;
-        }
-
-        const std::string fn_name = strip_ws(
-            std::string_view(body).substr(name_start, args_tag - name_start));
         const size_t args_start = args_tag + kTagArgs.size();
 
         size_t json_start = 0;
@@ -893,7 +907,7 @@ void Mistral5StreamParser::parse_response(
             std::string tail = strip_ws(
                 std::string_view(body).substr(args_start,
                     next_tc == std::string::npos ? std::string_view::npos : next_tc - args_start));
-            if (tail.empty() && !fn_name.empty() &&
+            if (tail.empty() &&
                 (next_tc != std::string::npos || ended_with_eos)) {
                 out_tool_calls.push_back({
                     {"id", id_prefix + std::to_string(++call_idx)},
@@ -926,7 +940,7 @@ void Mistral5StreamParser::parse_response(
             valid = false;
         }
 
-        if (valid && !fn_name.empty()) {
+        if (valid) {
             out_tool_calls.push_back({
                 {"id", id_prefix + std::to_string(++call_idx)},
                 {"type", "function"},
@@ -943,6 +957,19 @@ void Mistral5StreamParser::parse_response(
     }
 
     out_clean_content = strip_ws(out_clean_content);
+}
+
+void Mistral5StreamParser::parse_tool_calls(
+    const std::string& content, std::string& clean, nlohmann::json& calls,
+    const nlohmann::json& tools, const std::string& prefix) {
+    std::string reasoning;
+    parse_mistral5_response(content, reasoning, clean, calls, prefix, &tools);
+}
+
+void Mistral5StreamParser::parse_response(
+    const std::string& raw, std::string& reasoning, std::string& clean,
+    nlohmann::json& calls, const std::string& prefix) {
+    parse_mistral5_response(raw, reasoning, clean, calls, prefix, nullptr);
 }
 
 } // namespace nemochonk

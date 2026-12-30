@@ -156,6 +156,8 @@ enum class Pro7Opcode : uint16_t {
     ResetSeq        = 4, // RESET_SEQ (O(1) reset or truncate to past_len)
     PingRttBench    = 5, // PING_RTT_BENCH (doorbell + payload echo)
     Shutdown        = 6, // SHUTDOWN (clean persistent-kernel exit)
+    Ep2LoadExpert   = 7, // separate EP2 channel, never accepted by validate_cmd
+    Ep2RunLayer     = 8,
 };
 
 enum class Pro7Status : uint32_t {

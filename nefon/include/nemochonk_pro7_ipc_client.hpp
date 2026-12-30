@@ -46,6 +46,21 @@ namespace hf {
 namespace nemochonk {
 namespace pro7_ipc {
 
+inline constexpr int effective_min_pos(int setting, int hot, int mirror, int topk) noexcept {
+    return setting > 0 ? setting : (hot || mirror ? std::max(hot, mirror) : topk);
+}
+
+// Four input cache lines per row. Never copy the 16 padding bytes.
+inline void pack_kv256(uint8_t* dst, const uint8_t* src, uint32_t rows) noexcept {
+    static_assert(hf::pro7_sidecar::kK4V2RowBytes == 240);
+    for (; rows; --rows, dst += 240, src += 256) {
+        std::memcpy(dst, src, 64);
+        std::memcpy(dst + 64, src + 64, 64);
+        std::memcpy(dst + 128, src + 128, 64);
+        std::memcpy(dst + 192, src + 192, 48);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exact Phase-A Protocol Layout Parity Assertions (Zero Protocol Duplication)
 // ---------------------------------------------------------------------------
@@ -402,6 +417,8 @@ public:
             const uint8_t* src_kv = kv_k4v2_bytes + static_cast<size_t>(off) * kv_row_stride;
             if (kv_row_stride == hf::pro7_sidecar::kK4V2RowBytes) {
                 std::memcpy(dst_kv, src_kv, static_cast<size_t>(n_tok) * hf::pro7_sidecar::kK4V2RowBytes);
+            } else if (kv_row_stride == 256) {
+                pack_kv256(dst_kv, src_kv, n_tok);
             } else {
                 for (uint32_t i = 0; i < n_tok; ++i) {
                     std::memcpy(dst_kv + static_cast<size_t>(i) * hf::pro7_sidecar::kK4V2RowBytes,
@@ -481,6 +498,8 @@ public:
             M == 0u || M > hf::pro7_sidecar::kMaxDecodeM ||
             !query_f32 || !weights_f32 || !out_o_f32 || !out_lse_f32 ||
             max_pos > max_tok || hot_prefix_end > max_pos ||
+            ((flags & hf::pro7_sidecar::kPro7FlagCausal) &&
+             (max_pos < M || hot_prefix_end > max_pos - M)) ||
             topk == 0u || topk > hf::pro7_sidecar::kMaxTopK) {
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -550,7 +569,8 @@ public:
         cmd.layer = layer;
         cmd.step = ++step_counter_;
         cmd.n_tokens = M;
-        cmd.past_len = max_pos;
+        // API takes the exclusive visible end. Track A causal descriptors take the base.
+        cmd.past_len = (eff_flags & hf::pro7_sidecar::kPro7FlagCausal) ? max_pos - M : max_pos;
         cmd.flags = eff_flags;
         cmd.opcode = static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::DsaDecodeStep);
         cmd.topk = static_cast<uint16_t>(topk);

@@ -12,7 +12,8 @@
 //   8. Pop!_OS / ROCR_VISIBLE_DEVICES / iGPU / ECC preflight validation
 // ============================================================================
 
-#include "pro7_ipc_protocol.hpp"
+#define PRO7_CPU_TEST
+#include "pro7_dsa_kernels_gfx906.hpp"
 #include "nemochonk_eden_kv.hpp"
 
 #include <algorithm>
@@ -910,9 +911,94 @@ void test_preflight_logic() {
     CHECK(evaluate_preflight(bad).has("ULIMIT_MEMLOCK"));
 }
 
+// CPU model of the byte histograms, Wave64 compaction and stable scatter.
+void check_selection(const std::vector<float>& scores, uint32_t hot, uint32_t n,
+                     uint32_t k, uint32_t m, uint32_t rows) {
+    k = std::min(n, k);
+    const uint32_t waves = 4 * ((kPro7GridCtas + rows - 1 - m) / rows);
+    const uint32_t span = (n + waves - 1) / waves;
+    std::vector<std::vector<uint32_t>> stripes(waves);
+    std::vector<uint32_t> expected;
+    for (uint32_t i = 0; i < n; ++i) {
+        stripes[i / span].push_back(hot + i);
+        expected.push_back(hot + i);
+    }
+    std::partial_sort(expected.begin(), expected.begin() + k, expected.end(),
+        [&](uint32_t a, uint32_t b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+    expected.resize(k);
+
+    uint32_t prefix = 0, mask = 0, rank = k;
+    for (int shift : {24, 16, 8, 0}) {
+        std::array<uint32_t, 256> hist{};
+        for (auto& stripe : stripes) {
+            std::vector<uint32_t> compact;
+            for (auto id : stripe) {
+                const uint32_t key = pro7_score_key(scores[id]);
+                if (shift == 8 && key >= prefix) compact.push_back(id);
+                if ((key & mask) == prefix) ++hist[(key >> shift) & 255u];
+            }
+            if (shift == 8 && compact.size() <= 1024) stripe.swap(compact);
+        }
+        for (int bin = 255; bin >= 0; --bin) {
+            if (rank <= hist[bin]) {
+                prefix |= uint32_t(bin) << shift;
+                break;
+            }
+            rank -= hist[bin];
+        }
+        mask |= 255u << shift;
+    }
+    std::vector<uint32_t> actual(k, UINT32_MAX);
+    uint32_t above = 0, same = 0;
+    for (const auto& stripe : stripes) {
+        for (auto id : stripe) {
+            const uint32_t key = pro7_score_key(scores[id]);
+            if (key > prefix) actual.at(above++) = id;
+            if (key == prefix && same < rank) actual.at(k - rank + same++) = id;
+        }
+    }
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual.begin(), actual.end());
+    CHECK(actual == expected && above + same == k);
+}
+
+void test_radix_selection() {
+    std::mt19937 rng(104);
+    std::vector<float> scores(100000);
+    for (int kind = 0; kind < 4; ++kind) {
+        for (float& x : scores) {
+            const float u = static_cast<float>(rng() % 1000000) / 1000000.0f;
+            if (kind == 0) x = 2 * u - 1;
+            if (kind == 1) x = u < 0.97f ? -1.0f : u;
+            if (kind == 2) x = rng() & 1 ? -0.0f : 0.0f;
+            if (kind == 3) x = 1.0f;
+        }
+        if (kind == 3) scores.back() = std::nextafter(1.0f, 2.0f);
+        for (uint32_t k : {1u, 37u, 2048u, 4096u}) {
+            check_selection(scores, 0, 100000, k, 0, 1);
+            check_selection(scores, 13, 99987, k, 7, 8);
+            for (uint32_t rows = 2; rows <= 7; ++rows)
+                check_selection(scores, 0, 2049, k, rows - 1, rows);
+        }
+    }
+    // A hotter prefix and higher-scoring future tokens must both be excluded.
+    constexpr uint32_t past = 5000, hot = 2871;
+    for (uint32_t i = 0; i < scores.size(); ++i) scores[i] = i < hot ? 1e6f : float(i);
+    for (uint32_t m = 0; m < 4; ++m) {
+        const uint32_t n = pro7_visible(past, hot, m, true);
+        CHECK(hot + n == past + m + 1);
+        CHECK(pro7_visible(past, hot, m, false) == past - hot);
+        check_selection(scores, hot, n, 2048, m, 4);
+        check_selection(scores, past, pro7_visible(past, past, m, true), 2048, m, 4);
+    }
+}
+
 } // namespace
 
 int main() {
+    test_radix_selection();
     test_abi_and_validation();
     test_spsc_ring_mt();
     test_arena_and_rtt_crit();

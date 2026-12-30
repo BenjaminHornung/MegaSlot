@@ -32,6 +32,8 @@ namespace hf {
 class LiveSessionMonitor {
 public:
     static constexpr size_t kMaxTurns = 16;
+    static constexpr size_t kMaxActiveTurns = 128;
+    static constexpr size_t kMaxSessionIdBytes = 128;
     static constexpr size_t kMaxTrace = 48;
     static constexpr size_t kMaxTextBytes = 16384; // 16 KiB cap per text field
     static constexpr size_t kMaxToolCallsPerTurn = 16;
@@ -120,14 +122,26 @@ public:
         size_t chars = 0;
     };
 
+    struct QueuedRequestInfo {
+        uint64_t req_id = 0;
+        std::string session_id;
+        std::string client;
+        std::string effort;
+        size_t queue_position = 0; // 1..N assigned in to_json() if 0
+        double waiting_s = 0.0;
+        size_t prompt_tokens = 0;
+    };
+
     struct TurnSnapshot {
         uint64_t seq = 0;
         uint64_t req_id = 0;
+        int slot_id = 0;
         int64_t ts_ms = 0;
         int64_t prefill_start_ms = 0;
         int64_t prefill_done_ms = 0;
         bool active = false;
-        std::string phase = "idle"; // idle|prefill|thinking|generating|tool_call|done
+        std::string phase = "idle"; // idle|queued|admitted|prefill|thinking|generating|tool_call|done
+        std::string session_id;
         std::string client = "openai-api";
         std::string endpoint;
         std::string model;
@@ -142,7 +156,9 @@ public:
         size_t prev_prompt_tokens = 0;
         size_t prefix_hit = 0;
         size_t prefill_base_pos = 0;
+        size_t prefill_done_toks = 0;
         size_t prefill_total_toks = 0;
+        bool has_explicit_prefill_progress = false;
         size_t reasoning_tokens = 0;
         size_t answer_tokens = 0;
         size_t spec_verified = 0;
@@ -187,6 +203,8 @@ public:
 
     struct BeginTurnInfo {
         uint64_t req_id = 0;
+        int slot_id = 0;
+        std::string session_id;
         std::string client;
         std::string endpoint;
         std::string model;
@@ -334,6 +352,30 @@ public:
 
     size_t max_context() const noexcept {
         return max_context_.load(std::memory_order_acquire);
+    }
+
+    void set_max_batch_slots(int slots) noexcept {
+        max_batch_slots_.store(std::max(1, slots), std::memory_order_release);
+    }
+
+    int max_batch_slots() const noexcept {
+        return max_batch_slots_.load(std::memory_order_acquire);
+    }
+
+    static std::string sanitize_session_id(std::string_view raw) {
+        size_t lo = 0;
+        size_t hi = raw.size();
+        while (lo < hi && static_cast<unsigned char>(raw[lo]) <= ' ') ++lo;
+        while (hi > lo && static_cast<unsigned char>(raw[hi - 1]) <= ' ') --hi;
+        std::string out;
+        out.reserve(std::min<size_t>(hi - lo, kMaxSessionIdBytes));
+        for (size_t i = lo; i < hi && out.size() < kMaxSessionIdBytes; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(raw[i]);
+            if (ch >= 0x20u && ch <= 0x7Eu) {
+                out.push_back(static_cast<char>(ch));
+            }
+        }
+        return out;
     }
 
     static bool read_capture_text_env() {
@@ -785,7 +827,7 @@ public:
         capture_text_.store(enabled, std::memory_order_release);
         if (!enabled) {
             std::lock_guard<std::mutex> lk(mtx_);
-            for (auto& t : turns_) {
+            auto strip_turn = [](TurnSnapshot& t) {
                 t.prompt_preview.clear();
                 t.reasoning.clear();
                 t.content.clear();
@@ -793,7 +835,9 @@ public:
                 for (auto& it : t.incoming_tools) it.chars = 0;
                 t.xray.before.clear();
                 t.xray.after.clear();
-            }
+            };
+            for (auto& [_, t] : active_turns_) strip_turn(t);
+            for (auto& t : turns_) strip_turn(t);
             for (auto& [_, ss] : last_prompt_by_session_) {
                 strip_xray_snippets_inplace(ss.latched_bust.detail);
             }
@@ -819,10 +863,12 @@ public:
         TurnSnapshot ts;
         ts.seq = seq;
         ts.req_id = info.req_id;
+        ts.slot_id = std::max(0, info.slot_id);
         ts.ts_ms = tnow;
         ts.prefill_start_ms = 0;
         ts.active = true;
         ts.phase = "queued";
+        ts.session_id = sanitize_session_id(info.session_id);
         ts.client = info.client.empty() ? "openai-api" : info.client;
         ts.endpoint = info.endpoint;
         ts.model = info.model;
@@ -830,8 +876,13 @@ public:
         ts.active_lora = info.active_lora;
         ts.prompt_tokens = info.prompt_tokens;
         ts.prefill_base_pos = 0;
+        ts.prefill_done_toks = 0;
         ts.prefill_total_toks = info.prompt_tokens;
-        const std::string sess_key = info.session_key.empty() ? (ts.client + "|" + ts.endpoint) : info.session_key;
+        ts.has_explicit_prefill_progress = false;
+        const std::string default_sess_key = ts.session_id.empty()
+            ? (ts.client + "|" + ts.endpoint)
+            : (ts.client + "|" + ts.endpoint + "|" + ts.session_id);
+        const std::string sess_key = info.session_key.empty() ? default_sess_key : info.session_key;
         ts.session_key = sess_key;
         if (auto it = last_prompt_by_session_.find(sess_key); it != last_prompt_by_session_.end()) {
             ts.prev_prompt_tokens = it->second.prompt_tokens;
@@ -858,14 +909,97 @@ public:
             }
         }
 
-        turns_.push_front(std::move(ts));
-        while (turns_.size() > kMaxTurns) {
-            turns_.pop_back();
+        if (active_turns_.size() >= kMaxActiveTurns) {
+            auto oldest = active_turns_.begin();
+            for (auto it = active_turns_.begin(); it != active_turns_.end(); ++it) {
+                if (it->first < oldest->first) oldest = it;
+            }
+            TurnSnapshot evicted = std::move(oldest->second);
+            active_turns_.erase(oldest);
+            evicted.active = false;
+            evicted.phase = "done";
+            if (evicted.finish_reason.empty()) evicted.finish_reason = "evicted";
+            push_finished_locked(std::move(evicted));
         }
+        active_turns_.emplace(seq, std::move(ts));
 
         add_trace_locked(tnow, "REQ", ts_tag_detail(info), std::to_string(info.prompt_tokens) + "t", "info");
         notify_update_locked();
         return seq;
+    }
+
+    void assign_slot(uint64_t turn_seq, int slot_id, bool mark_prefill = false) {
+        if (turn_seq == 0) return;
+        const int64_t tnow = now_ms();
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto ait = active_turns_.find(turn_seq);
+        if (ait == active_turns_.end()) return;
+        TurnSnapshot& t = ait->second;
+        t.slot_id = std::max(0, slot_id);
+        if (t.phase == "queued") {
+            t.phase = mark_prefill ? "prefill" : "admitted";
+            if (mark_prefill && t.prefill_start_ms == 0) {
+                t.prefill_start_ms = tnow;
+            }
+        } else if (mark_prefill && t.phase == "admitted") {
+            t.phase = "prefill";
+            if (t.prefill_start_ms == 0) {
+                t.prefill_start_ms = tnow;
+            }
+        }
+        notify_update_locked();
+    }
+
+    void update_prefill_progress(uint64_t turn_seq,
+                                 size_t done_toks,
+                                 size_t total_toks = 0,
+                                 size_t prefix_hit = 0,
+                                 bool update_prefix_hit = false) {
+        if (turn_seq == 0) return;
+        const int64_t tnow = now_ms();
+        std::lock_guard<std::mutex> lk(mtx_);
+        TurnSnapshot* t = find_turn_locked(turn_seq);
+        if (!t) return;
+        if (update_prefix_hit) {
+            t->prefix_hit = std::min(prefix_hit, t->prompt_tokens);
+            t->prefill_base_pos = t->prefix_hit;
+        }
+        if (total_toks > 0) {
+            t->prefill_total_toks = total_toks;
+        }
+        t->prefill_done_toks = done_toks;
+        t->has_explicit_prefill_progress = true;
+        if (t->phase == "queued" || t->phase == "admitted") {
+            t->phase = "prefill";
+            if (t->prefill_start_ms == 0) t->prefill_start_ms = tnow;
+        }
+        notify_update_locked();
+    }
+
+    void record_token(uint64_t turn_seq,
+                      std::string_view reasoning_delta,
+                      std::string_view content_delta,
+                      bool is_reasoning,
+                      size_t n_tokens = 1) {
+        append_stream_delta(
+            turn_seq,
+            reasoning_delta,
+            content_delta,
+            is_reasoning ? n_tokens : 0,
+            is_reasoning ? 0 : n_tokens);
+    }
+
+    void record_spec_step(uint64_t turn_seq, size_t n_verified, size_t n_accepted) {
+        if (turn_seq == 0 || (n_verified == 0 && n_accepted == 0)) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        TurnSnapshot* t = find_turn_locked(turn_seq);
+        if (!t) return;
+        t->spec_verified += n_verified;
+        t->spec_accepted += n_accepted;
+        if (t->spec_verified > 0) {
+            t->spec_accept_pct = std::min(100.0, (double(t->spec_accepted) / double(t->spec_verified)) * 100.0);
+        }
+        notify_update_locked();
     }
 
     // Record exact actual reused tokens from NemoChonkEngine::eval_prefill, compute PrefixXray
@@ -1176,7 +1310,9 @@ public:
         t->phase = "prefill";
         t->prefix_hit = std::min(prefix_hit, t->prompt_tokens);
         t->prefill_base_pos = t->prefix_hit;
+        t->prefill_done_toks = 0;
         t->prefill_total_toks = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
+        t->has_explicit_prefill_progress = false;
         t->prefill_start_ms = tnow;
         notify_update_locked();
     }
@@ -1189,6 +1325,8 @@ public:
         t->prefix_hit = std::min(prefix_hit, t->prompt_tokens);
         t->prefill_base_pos = t->prefix_hit;
         t->prefill_total_toks = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
+        t->prefill_done_toks = t->prefill_total_toks;
+        t->has_explicit_prefill_progress = true;
         t->prefill_done_ms = tnow;
         const size_t new_tok = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
         t->prefill_tps = (prefill_ms > 0.5 && new_tok > 0)
@@ -1388,21 +1526,29 @@ public:
         add_trace_locked(tnow, "DONE",
                          t->client + " " + std::to_string(total_out_tokens) + "t (" + finish_reason + ")",
                          m, st);
+        if (auto ait = active_turns_.find(turn_seq); ait != active_turns_.end()) {
+            TurnSnapshot finished = std::move(ait->second);
+            active_turns_.erase(ait);
+            push_finished_locked(std::move(finished));
+        }
         notify_update_locked();
     }
 
     bool finish_turn_if_active(uint64_t turn_seq, const std::string& finish_reason) {
         const int64_t tnow = now_ms();
         std::lock_guard<std::mutex> lk(mtx_);
-        TurnSnapshot* t = find_turn_locked(turn_seq);
-        if (!t || !t->active) return false;
-        t->active = false;
-        t->phase = "done";
-        t->finish_reason = finish_reason;
+        auto ait = active_turns_.find(turn_seq);
+        if (ait == active_turns_.end() || !ait->second.active) return false;
+        TurnSnapshot finished = std::move(ait->second);
+        active_turns_.erase(ait);
+        finished.active = false;
+        finished.phase = "done";
+        finished.finish_reason = finish_reason;
         add_trace_locked(tnow, "DONE",
-                         t->client + " (" + finish_reason + ")",
+                         finished.client + " (" + finish_reason + ")",
                          "abort",
                          (finish_reason == "error") ? "alert" : "warn");
+        push_finished_locked(std::move(finished));
         notify_update_locked();
         return true;
     }
@@ -1420,19 +1566,62 @@ public:
     nlohmann::json to_json(uint64_t since_seq = 0,
                            size_t live_seq_len = 0,
                            std::optional<uint64_t> since_trace = std::nullopt,
-                           size_t max_context = 0) const {
+                           size_t max_context = 0,
+                           const std::vector<QueuedRequestInfo>& queued_snapshot = {},
+                           std::string_view session_id_filter = {}) const {
         const size_t eff_max_ctx = (max_context > 0) ? max_context : max_context_.load(std::memory_order_acquire);
+        const int eff_max_batch_slots = std::max(1, max_batch_slots_.load(std::memory_order_acquire));
+        const std::string sess_filter = sanitize_session_id(session_id_filter);
         std::lock_guard<std::mutex> lk(mtx_);
-        const TurnSnapshot* latest = nullptr;
-        for (const auto& t : turns_) {
+
+        std::vector<const TurnSnapshot*> active_all;
+        active_all.reserve(active_turns_.size());
+        std::vector<const TurnSnapshot*> active_slots;
+        active_slots.reserve(active_turns_.size());
+        for (const auto& [_, t] : active_turns_) {
+            active_all.push_back(&t);
             if (t.active && t.phase != "queued") {
-                latest = &t;
+                active_slots.push_back(&t);
+            }
+        }
+        std::sort(active_all.begin(), active_all.end(),
+                  [](const TurnSnapshot* a, const TurnSnapshot* b) { return a->seq > b->seq; });
+        std::sort(active_slots.begin(), active_slots.end(),
+                  [](const TurnSnapshot* a, const TurnSnapshot* b) {
+                      if (a->slot_id != b->slot_id) return a->slot_id < b->slot_id;
+                      return a->seq < b->seq;
+                  });
+
+        const bool allow_global_seq_len = (active_slots.size() <= 1);
+
+        auto matches_filter = [&](const TurnSnapshot& t) -> bool {
+            return sess_filter.empty() || t.session_id == sess_filter;
+        };
+
+        const TurnSnapshot* latest = nullptr;
+        for (const TurnSnapshot* t : active_all) {
+            if (t->active && t->phase != "queued" && matches_filter(*t)) {
+                latest = t;
                 break;
             }
         }
-        if (!latest && !turns_.empty()) {
-            latest = &turns_.front();
+        if (!latest) {
+            for (const TurnSnapshot* t : active_all) {
+                if (t->active && matches_filter(*t)) {
+                    latest = t;
+                    break;
+                }
+            }
         }
+        if (!latest) {
+            for (const auto& t : turns_) {
+                if (matches_filter(t)) {
+                    latest = &t;
+                    break;
+                }
+            }
+        }
+
         // Surface any latched PREFIX_BUST alarm across tracked sessions (so a small guest/title
         // call NEVER clears the main session's alarm!).
         CircuitBreakerState latched_pb{"ok", "OK"};
@@ -1459,10 +1648,52 @@ public:
             latest, live_seq_len, eff_max_ctx, (latched_pb.status != "ok") ? &latched_pb : nullptr);
 
         const int64_t tnow = now_ms();
-        nlohmann::json turns_arr = nlohmann::json::array();
+        nlohmann::json slots_arr = nlohmann::json::array();
+        for (const TurnSnapshot* t : active_slots) {
+            slots_arr.push_back(turn_to_json(*t, live_seq_len, tnow, allow_global_seq_len));
+        }
+
+        std::vector<QueuedRequestInfo> q_sorted = queued_snapshot;
+        std::vector<size_t> q_idx(q_sorted.size());
+        for (size_t i = 0; i < q_idx.size(); ++i) q_idx[i] = i;
+        std::stable_sort(q_idx.begin(), q_idx.end(), [&](size_t a, size_t b) {
+            const size_t pa = (q_sorted[a].queue_position > 0) ? q_sorted[a].queue_position : static_cast<size_t>(-1);
+            const size_t pb = (q_sorted[b].queue_position > 0) ? q_sorted[b].queue_position : static_cast<size_t>(-1);
+            return pa < pb;
+        });
+        nlohmann::json queued_arr = nlohmann::json::array();
+        for (size_t i = 0; i < q_idx.size(); ++i) {
+            const QueuedRequestInfo& q = q_sorted[q_idx[i]];
+            const double wait_s = (std::isfinite(q.waiting_s) && q.waiting_s > 0.0)
+                ? (std::round(q.waiting_s * 100.0) / 100.0)
+                : 0.0;
+            queued_arr.push_back({
+                {"req_id", q.req_id},
+                {"session_id", sanitize_session_id(q.session_id)},
+                {"client", q.client.empty() ? "openai-api" : q.client},
+                {"effort", q.effort},
+                {"queue_position", i + 1},
+                {"waiting_s", wait_s},
+                {"prompt_tokens", q.prompt_tokens}
+            });
+        }
+
+        std::vector<const TurnSnapshot*> merged_turns;
+        merged_turns.reserve(active_all.size() + turns_.size());
+        for (const TurnSnapshot* t : active_all) {
+            merged_turns.push_back(t);
+        }
         for (const auto& t : turns_) {
-            if (since_seq > 0 && t.seq <= since_seq && !t.active) continue;
-            turns_arr.push_back(turn_to_json(t, live_seq_len, tnow));
+            if (since_seq > 0 && t.seq <= since_seq) continue;
+            merged_turns.push_back(&t);
+        }
+        std::sort(merged_turns.begin(), merged_turns.end(),
+                  [](const TurnSnapshot* a, const TurnSnapshot* b) { return a->seq > b->seq; });
+        const size_t max_emit = std::max(kMaxTurns, active_all.size());
+        nlohmann::json turns_arr = nlohmann::json::array();
+        for (const TurnSnapshot* t : merged_turns) {
+            if (since_seq == 0 && !t->active && turns_arr.size() >= max_emit) continue;
+            turns_arr.push_back(turn_to_json(*t, live_seq_len, tnow, allow_global_seq_len));
         }
 
         nlohmann::json trace_arr = nlohmann::json::array();
@@ -1485,9 +1716,9 @@ public:
 
         const bool keep_text = capture_text_.load(std::memory_order_acquire);
         const TurnSnapshot* xray_turn = nullptr;
-        for (const auto& t : turns_) {
-            if (t.has_xray && t.prompt_tokens >= kMinTrackedPromptTokens && t.is_linear_followup) {
-                xray_turn = &t;
+        for (const TurnSnapshot* t : merged_turns) {
+            if (t->has_xray && t->prompt_tokens >= kMinTrackedPromptTokens && t->is_linear_followup) {
+                xray_turn = t;
                 break;
             }
         }
@@ -1501,10 +1732,14 @@ public:
             {"latest_seq", next_seq_},
             {"latest_trace_seq", trace_seq_},
             {"max_context", eff_max_ctx},
+            {"max_batch_slots", eff_max_batch_slots},
+            {"active_slot_count", active_slots.size()},
+            {"slots", std::move(slots_arr)},
+            {"queued", std::move(queued_arr)},
             {"active", latest ? latest->active : false},
             {"phase", latest ? latest->phase : "idle"},
             {"turns", std::move(turns_arr)},
-            {"current", latest ? turn_to_json(*latest, live_seq_len, tnow) : nlohmann::json(nullptr)},
+            {"current", latest ? turn_to_json(*latest, live_seq_len, tnow, allow_global_seq_len) : nlohmann::json(nullptr)},
             {"prefix_xray", std::move(xray_j)},
             {"prefix_bust_sessions", std::move(latched_sessions)},
             {"router_trace", std::move(trace_arr)},
@@ -1530,7 +1765,10 @@ private:
         return s;
     }
 
-    static nlohmann::json turn_to_json(const TurnSnapshot& t, size_t live_seq_len = 0, int64_t tnow_ms = 0) {
+    static nlohmann::json turn_to_json(const TurnSnapshot& t,
+                                       size_t live_seq_len = 0,
+                                       int64_t tnow_ms = 0,
+                                       bool allow_global_seq_len = true) {
         nlohmann::json inc = nlohmann::json::array();
         for (const auto& it : t.incoming_tools) {
             inc.push_back({{"name", it.name}, {"count", it.count}, {"chars", it.chars}});
@@ -1552,9 +1790,13 @@ private:
         double pre_eta_s = 0.0;
         if (t.active && t.phase == "prefill") {
             const int64_t now = (tnow_ms > 0) ? tnow_ms : now_ms();
-            pre_done = (live_seq_len > t.prefill_base_pos)
-                ? std::min(live_seq_len - t.prefill_base_pos, pre_total)
-                : 0;
+            if (t.has_explicit_prefill_progress) {
+                pre_done = std::min(t.prefill_done_toks, pre_total);
+            } else if (allow_global_seq_len && live_seq_len > t.prefill_base_pos) {
+                pre_done = std::min(live_seq_len - t.prefill_base_pos, pre_total);
+            } else {
+                pre_done = 0;
+            }
             pre_elapsed_s = (t.prefill_start_ms > 0 && now >= t.prefill_start_ms)
                 ? std::max(0.05, double(now - t.prefill_start_ms) / 1000.0)
                 : 0.05;
@@ -1576,6 +1818,8 @@ private:
         return {
             {"seq", t.seq},
             {"req_id", t.req_id},
+            {"slot_id", t.slot_id},
+            {"session_id", t.session_id},
             {"ts_ms", t.ts_ms},
             {"active", t.active},
             {"phase", t.phase},
@@ -1616,10 +1860,20 @@ private:
     }
 
     TurnSnapshot* find_turn_locked(uint64_t seq) {
+        if (auto it = active_turns_.find(seq); it != active_turns_.end()) {
+            return &it->second;
+        }
         for (auto& t : turns_) {
             if (t.seq == seq) return &t;
         }
         return nullptr;
+    }
+
+    void push_finished_locked(TurnSnapshot&& ts) {
+        turns_.push_front(std::move(ts));
+        while (turns_.size() > kMaxTurns) {
+            turns_.pop_back();
+        }
     }
 
     void add_trace_locked(int64_t tnow,
@@ -1757,6 +2011,7 @@ private:
     std::atomic<bool> capture_text_{true};
     bool head_cap_ = false;
     std::atomic<size_t> max_context_{0};
+    std::atomic<int> max_batch_slots_{1};
     std::atomic<uint64_t> version_{0};
     mutable std::mutex mtx_;
     std::condition_variable update_cv_;
@@ -1769,6 +2024,7 @@ private:
     int ledger_day_ = 0;
     std::map<std::string, LedgerRow> today_;
     std::unordered_map<std::string, SessionState> last_prompt_by_session_;
+    std::unordered_map<uint64_t, TurnSnapshot> active_turns_;
     std::deque<TurnSnapshot> turns_;
     std::deque<TraceEntry> trace_;
 };

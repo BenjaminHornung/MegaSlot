@@ -4547,7 +4547,37 @@ void test_w5_loop_and_cache_guards_cpu() {
 
         // (g) Truncation fixes — Streaming Mistral5ToolCallStreamParser
         {
-            const nlohmann::json dummy_tools = nlohmann::json::array({{{"type", "function"}}});
+            const auto dummy_tools = nlohmann::json::parse(R"([
+                {"type":"function","function":{"name":"web_search"}},
+                {"type":"function","function":{"name":"ping"}},
+                {"type":"function","function":{"name":"cut"}}
+            ])");
+            const std::string prose = "quoted \"marker\"\n" + std::string(350, 'x') + "[/THINK]";
+            const std::string raw = "[THINK]quote [TOOL_CALLS]ping[ARGS]{}[/THINK]"
+                                    "[TOOL_CALLS]" + prose + "[TOOL_CALLS]unknown[TOOL_CALLS]ping";
+            std::string reasoning, content;
+            nlohmann::json calls;
+            parse_mistral5_response(raw + "</s>", reasoning, content, calls, "call_", &dummy_tools);
+            check(reasoning == "quote [TOOL_CALLS]ping[ARGS]{}" && content == prose + "unknown" &&
+                  calls.size() == 1 && calls[0]["function"]["name"] == "ping",
+                  "W104: reasoning and malformed names cannot consume the real call");
+            Mistral5StreamParser split;
+            Mistral5ToolCallStreamParser stream(dummy_tools, "call_", true, 1);
+            std::string sr, sc;
+            nlohmann::json streamed = nlohmann::json::array();
+            auto text = [&](const std::string& s) { sc += s; };
+            auto tool = [&](const nlohmann::json& j) { streamed.push_back(j); };
+            for (char ch : raw) {
+                auto [r, c] = split.feed(std::string(1, ch));
+                sr += r;
+                stream.feed(c, text, tool);
+            }
+            auto [rf, cf] = split.finish();
+            stream.feed(cf, text, tool);
+            stream.finish(text, tool, true);
+            check(sr + rf == reasoning && sc == content && streamed.size() == 1 &&
+                  streamed[0]["function"]["name"] == "ping",
+                  "W104: byte-split SSE ignores quoted and undeclared calls before cap");
             // Cut right after [ARGS] with clean_eos=false
             Mistral5ToolCallStreamParser sp1(dummy_tools, "call_", true, 0);
             std::string streamed_c1;

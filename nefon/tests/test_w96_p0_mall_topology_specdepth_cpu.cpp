@@ -467,6 +467,9 @@ void test_macro_r2_topk_reuse() {
     check(k0 == k1, "identical VerifyMacroR2GraphKey must compare equal");
     k1.macro_r2_topk_reuse = true;
     check(k0 != k1, "VerifyMacroR2GraphKey must distinguish macro_r2_topk_reuse");
+    k1 = k0;
+    k1.macro_tau_positive = true;
+    check(k0 != k1, "VerifyMacroR2GraphKey must distinguish masked combine");
 
     check(!mr2::should_reuse_macro_r2_topk(false, true, true, 600000, 524288, true, 4, 8),
           "macro-r2 TopK reuse must stay OFF when flag=false");

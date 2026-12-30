@@ -384,15 +384,8 @@ bool alloc_device_state(Pro7DeviceState& st) {
     ok &= alloc(st.d_bar_cnt, 2);
     ok &= alloc(st.d_bar_gen, 1);
     ok &= alloc(st.d_layer_past_len, kDsaLayers);
-    ok &= alloc(st.d_active_blocks, kPro7MaxActiveBlocks);
-    ok &= alloc(st.d_active_count, 1);
-    ok &= alloc(st.d_overflow_flag, 1);
-    ok &= alloc(st.d_hist, kMaxDecodeM * kPro7HistBins);
-    ok &= alloc(st.d_cand_keys, kMaxDecodeM * kPro7MaxCandPerRow);
-    ok &= alloc(st.d_cand_scores, kMaxDecodeM * kPro7MaxCandPerRow);
-    ok &= alloc(st.d_cand_cnt, kMaxDecodeM);
+    ok &= alloc(st.d_hist, 2u * kPro7GridCtas * kPro7BlockThreads + 1u);
     ok &= alloc(st.d_topk_ids, kMaxDecodeM * kMaxTopK);
-    ok &= alloc(st.d_topk_scores, kMaxDecodeM * kMaxTopK);
     ok &= alloc(st.d_split_m, kPro7GridCtas * kQHeads);
     ok &= alloc(st.d_split_l, kPro7GridCtas * kQHeads);
     ok &= alloc(st.d_split_o, kPro7GridCtas * kQHeads * kHeadDim);
@@ -410,9 +403,7 @@ bool alloc_device_state(Pro7DeviceState& st) {
 void free_device_state(Pro7DeviceState& st) noexcept {
     auto f = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     f(st.d_cur_cmd); f(st.d_epoch); f(st.d_bar_cnt); f(st.d_bar_gen);
-    f(st.d_layer_past_len); f(st.d_active_blocks); f(st.d_active_count);
-    f(st.d_overflow_flag); f(st.d_hist); f(st.d_cand_keys); f(st.d_cand_scores);
-    f(st.d_cand_cnt); f(st.d_topk_ids); f(st.d_topk_scores);
+    f(st.d_layer_past_len); f(st.d_hist); f(st.d_topk_ids);
     f(st.d_split_m); f(st.d_split_l); f(st.d_split_o);
     f(st.d_skv_alloc); f(st.d_skv_hits);
 }
@@ -726,6 +717,11 @@ int main(int argc, char** argv) {
                                  hipHostMallocMapped | hipHostMallocCoherent));
     PRO7_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_append_slab), Pro7ShmLayout::kAppendSlabBytes));
 
+    uint8_t* append_host = nullptr;
+    if (!zero_copy_active && !args.rtt_bench) {
+        PRO7_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&append_host), Pro7ShmLayout::kAppendSlabBytes));
+    }
+
     Pro7DeviceState d_state{};
     if (!alloc_device_state(d_state)) {
         std::fprintf(stderr, "Failed to allocate Pro7DeviceState workspace.\n");
@@ -753,6 +749,12 @@ int main(int argc, char** argv) {
         uint8_t* d_arena = nullptr;
         PRO7_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_arena), layout.aligned_total_bytes));
         PRO7_HIP_CHECK(hipMemset(d_arena, 0, layout.aligned_total_bytes));
+        if (layout.max_tokens * uint64_t{kMaxDecodeM} * sizeof(uint32_t) > layout.bytes_workspace) {
+            std::fprintf(stderr, "DSA scores exceed arena workspace.\n");
+            (void)hipFree(d_arena);
+            return 2;
+        }
+        d_state.d_scores = reinterpret_cast<uint32_t*>(d_arena + layout.off_workspace);
         for (uint32_t l = 0; l < kDsaLayers; ++l) {
             auto& lp = d_state.layers[l];
             lp.k4v2 = d_arena + layout.layer_k4v2_off(l);
@@ -841,9 +843,14 @@ int main(int argc, char** argv) {
 
                 if (op == Pro7Opcode::AppendKvChunk && cmd.payload_bytes > 0u) {
                     // W94-T1 P0-1: copy on dedicated copy_stream and synchronize BEFORE publishing gpu_cmd_tail!
+                    const uint8_t* src = shm_app_ptr + cmd.payload_offset;
+                    if (append_host) {
+                        std::memcpy(append_host, src, cmd.payload_bytes);
+                        src = append_host;
+                    }
                     const hipError_t ce = hipMemcpyAsync(
                         d_append_slab + cmd.payload_offset,
-                        shm_app_ptr + cmd.payload_offset,
+                        src,
                         cmd.payload_bytes, hipMemcpyHostToDevice, copy_stream);
                     const hipError_t se = (ce == hipSuccess) ? hipStreamSynchronize(copy_stream) : ce;
                     if (se != hipSuccess) {
@@ -905,6 +912,7 @@ int main(int argc, char** argv) {
     (void)hipFree(d_state_dev);
     free_device_state(d_state);
     (void)hipFree(d_append_slab);
+    if (append_host) (void)hipHostFree(append_host);
     (void)hipHostFree(qo_rsp_host);
     (void)hipHostFree(qo_cmd_host);
     (void)hipHostFree(mailbox);

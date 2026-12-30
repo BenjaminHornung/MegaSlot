@@ -604,7 +604,7 @@ __device__ __forceinline__ void pro7_grid_barrier(uint32_t* d_bar_cnt, uint32_t&
     }
 #if defined(__HIP_DEVICE_COMPILE__)
     // Vega20 (gfx906) fix: invalidate ALL L1 TCP lines (including non-volatile global reads of
-    // d_active_blocks, d_cand_*, d_topk_*, d_split_*, k4v2, idx_i4), not just volatile/glc lines.
+    // d_scores, d_hist, d_topk_*, d_split_*, k4v2, idx_i4), not just volatile/glc lines.
     asm volatile("s_waitcnt vmcnt(0)\n\tbuffer_wbinvl1" ::: "memory");
 #endif
     __syncthreads();
@@ -759,6 +759,123 @@ __device__ __forceinline__ void pro7_sparse_mqa_combine_row(
     }
 }
 
+// Each wave owns a contiguous interval. Inclusive scan in descending bin order.
+__device__ __forceinline__ uint32_t pro7_wave_prefix(uint32_t x, uint32_t lane) {
+    for (int d = 1; d < 64; d <<= 1) {
+        const uint32_t y = __shfl_up(x, d, 64);
+        if (lane >= static_cast<uint32_t>(d)) x += y;
+    }
+    return x;
+}
+
+// Phase-disjoint scratch. Each lane stages its 72-byte key once for all rows.
+union Pro7Tile {
+    uint2 rows[256][9];
+    uint32_t indices[4][1024];
+    uint32_t sample[256];
+};
+
+// Two 16-bit stages, each resolved one byte at a time. Stage two keeps the
+// surviving indices in LDS. A crowded wave simply replays its dense keys.
+__device__ __forceinline__ void pro7_select(
+    const Pro7DeviceState* st, uint32_t M, uint32_t past, uint32_t hot, bool causal,
+    uint32_t stride, uint32_t k, Pro7Tile& tile, uint32_t& gen) {
+    const uint32_t t = threadIdx.x, lane = t & 63u, w = t >> 6;
+    const uint32_t m = blockIdx.x % M;
+    const uint32_t waves = 4u * ((gridDim.x + M - 1u - m) / M);
+    const uint32_t wave = 4u * (blockIdx.x / M) + w;
+    const uint32_t n = pro7_visible(past, hot, m, causal);
+    const uint32_t span = (n + waves - 1u) / waves;
+    const uint32_t begin = min(n, wave * span);
+    const uint32_t len = min(span, n - begin);
+    const uint32_t* keys = st->d_scores + m * stride;
+    int32_t* ids = st->d_topk_ids + m * kMaxTopK;
+    constexpr uint32_t cap = 1024;
+    auto& indices = tile.indices;
+    __shared__ uint32_t bins[256], sums[4], chosen[2];
+    uint32_t rank = min(n, k), prefix = 0, mask = 0;
+    uint32_t kept = 0;
+    const uint64_t lower = (1ull << lane) - 1ull;
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        bins[t] = 0;
+        __syncthreads();
+        const bool compact = shift == 0 && kept <= cap;
+        const uint32_t count = compact ? kept : len;
+        for (uint32_t i = 0; i < count; i += 64) {
+            const bool valid = i + lane < count;
+            const uint32_t j = compact && valid ? indices[w][i + lane] : begin + i + lane;
+            const uint32_t key = valid ? keys[j] : 0u;
+            if (shift == 8) {
+                const uint64_t votes = __ballot(valid && key >= prefix);
+                const uint32_t pos = kept + __popcll(votes & lower);
+                if (valid && key >= prefix && pos < cap) indices[w][pos] = j;
+                kept += __popcll(votes);
+            }
+            if (valid && (key & mask) == prefix) atomicAdd(&bins[(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        // Alternate buffers so a fast CTA cannot overwrite a peer's input.
+        uint32_t* hist = st->d_hist + ((shift / 8) & 1) * gridDim.x * 256u;
+        hist[blockIdx.x * 256u + t] = bins[t];
+        pro7_grid_barrier(st->d_bar_cnt, gen);
+
+        const uint32_t bin = 255u - t;
+        uint32_t freq = 0;
+        for (uint32_t b = m; b < gridDim.x; b += M) freq += hist[b * 256u + bin];
+        uint32_t end = pro7_wave_prefix(freq, lane);
+        if (lane == 63) sums[w] = end;
+        __syncthreads();
+        for (uint32_t a = 0; a < w; ++a) end += sums[a];
+        if (end >= rank && end - freq < rank) {
+            chosen[0] = prefix | (bin << shift);
+            chosen[1] = rank - (end - freq);
+        }
+        __syncthreads();
+        prefix = chosen[0];
+        rank = chosen[1];
+        mask |= 255u << shift;
+    }
+
+    // Count then scatter in token order, taking exactly rank cutoff ties.
+    uint32_t* counts = st->d_hist + gridDim.x * 256u + m * 2u;
+    const uint32_t count = kept <= cap ? kept : len;
+    uint32_t above = 0, same = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t i = 0; i < count; i += 64) {
+            const bool valid = i + lane < count;
+            const uint32_t j = kept <= cap && valid ? indices[w][i + lane] : begin + i + lane;
+            const uint32_t key = valid ? keys[j] : 0u;
+            const uint64_t gt = __ballot(valid && key > prefix);
+            const uint64_t eq = __ballot(valid && key == prefix);
+            if (pass && valid) {
+                if (key > prefix) ids[above + __popcll(gt & lower)] = hot + j;
+                const uint32_t tie = same + __popcll(eq & lower);
+                if (key == prefix && tie < rank) ids[min(k, n) - rank + tie] = hot + j;
+            }
+            above += __popcll(gt);
+            same += __popcll(eq);
+        }
+        if (!pass) {
+            if (!lane) {
+                counts[wave * 2u * M] = above;
+                counts[wave * 2u * M + 1u] = same;
+            }
+            pro7_grid_barrier(st->d_bar_cnt, gen);
+            above = same = 0;
+            for (uint32_t a = lane; a < wave; a += 64) {
+                above += counts[a * 2u * M];
+                same += counts[a * 2u * M + 1u];
+            }
+            for (int d = 32; d; d >>= 1) {
+                above += __shfl_xor(above, d, 64);
+                same += __shfl_xor(same, d, 64);
+            }
+        }
+    }
+    pro7_grid_barrier(st->d_bar_cnt, gen);
+}
+
 // Persistent-kernel helper: run full DSA decode step for M in [1..8] cooperatively across 60 CTAs.
 __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
     uint32_t               L,
@@ -776,7 +893,8 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
     uint32_t&              out_aux) noexcept
 {
     const Pro7LayerDevicePtrs* lp = &st->layers[L];
-    const uint32_t eff_past = (past_len <= lp->max_tokens) ? past_len : lp->max_tokens;
+    const bool causal = (cmd_flags & kPro7FlagCausal) != 0u;
+    const uint32_t eff_past = past_len + (causal ? M : 0u);
     const uint32_t hot_end_raw = ((cmd_flags & kPro7FlagHotPrefix) != 0u) ? cmd_aux : 0u;
     const uint32_t hot_end = (hot_end_raw < eff_past) ? hot_end_raw : eff_past;
     const uint32_t avail = eff_past - hot_end;
@@ -840,176 +958,113 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
         __syncthreads();
     }
 
-    // Initialize running per-row top-k min-heaps (d_hist[0..M-1] = heap_sz, d_hist[kMaxDecodeM] = total_act_blks).
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *st->d_active_count = 0u;
-        *st->d_overflow_flag = 0u;
-        *st->d_skv_hits = 0u;
-        st->d_hist[kMaxDecodeM] = 0u;
-        for (uint32_t m = 0; m < M; ++m) {
-            st->d_cand_cnt[m] = 0u;
-            st->d_hist[m] = 0u;
-        }
-    }
-    if (blockIdx.x < M) {
-        const uint32_t m = blockIdx.x;
-        int32_t* out_ids = st->d_topk_ids + m * kMaxTopK;
-        float*   out_sc  = st->d_topk_scores + m * kMaxTopK;
-        for (uint32_t i = threadIdx.x; i < topk; i += blockDim.x) {
-            out_ids[i] = -1;
-            out_sc[i] = -3.402823466e+38f;
-        }
-    }
-    pro7_grid_barrier(st->d_bar_cnt, local_gen);
-
-    // W94-T1 P0-2: Chunked multi-pass Box64 + INT4 scan with live running top-k threshold tau[m].
-    // Each chunk is <= 256 blocks (256 * 64 = 16,384 == kPro7MaxCandPerRow tokens), mathematically
-    // guaranteeing ZERO silent candidate drops across up to 6.2M+ tokens while pruning 0-FN via live tau[m]!
-    constexpr uint32_t kChunkBlocks = kPro7MaxCandPerRow / kBoxBlockSize; // 256 blocks = 16,384 tokens
-    const uint32_t n_blocks = (eff_past + kBoxBlockSize - 1u) / kBoxBlockSize;
-    const bool use_box64 = ((eff_flags & kPro7FlagBox64) != 0u) && lp->box64_meta && lp->box64_minmax && (n_blocks > 0u);
-    const float extra_q_rel = use_q12 ? (1.0f / 2047.0f) : (1.0f / 127.0f);
-    const uint32_t tid_g = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t stride_g = gridDim.x * blockDim.x;
-    const uint32_t wave_g = tid_g >> 6;
-    const uint32_t n_waves = stride_g >> 6;
-    const uint32_t lane = threadIdx.x & 63u;
-    const uint32_t start_blk = hot_end >> 6;
-    const bool keep_all_small = (avail <= topk);
-
-    for (uint32_t b_lo = start_blk; b_lo < n_blocks; b_lo += kChunkBlocks) {
-        const uint32_t b_hi = ((b_lo + kChunkBlocks) < n_blocks) ? (b_lo + kChunkBlocks) : n_blocks;
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            *st->d_active_count = 0u;
-            for (uint32_t m = 0; m < M; ++m) st->d_cand_cnt[m] = 0u;
-        }
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t step = gridDim.x * blockDim.x;
+    const uint32_t n_splits = gridDim.x / M;
+    if (tid == 0) *st->d_skv_hits = 0;
+    const bool box = (eff_flags & kPro7FlagBox64) && lp->box64_meta && lp->box64_minmax &&
+                     past_len - hot_end >= 16384u;
+    const uint32_t first = hot_end >> 6;
+    const uint32_t last = (eff_past + 63u) >> 6;
+    uint32_t* active_blocks = st->d_hist + 2u * gridDim.x * 256u;
+    if (!tid) *active_blocks = last - first;
+    __shared__ Pro7Tile tile;
+    const uint32_t seed = box ? first + 256u : last;
+    // Dense keys are indexed by relative token ID. No candidate append atomics.
+    // Seed a conservative Box64 threshold from the first 256 physical blocks.
+    if (avail <= topk) {
+        for (uint32_t i = tid; i < M * avail; i += step)
+            st->d_topk_ids[(i / avail) * kMaxTopK + i % avail] = hot_end + i % avail;
         pro7_grid_barrier(st->d_bar_cnt, local_gen);
-
-        bool all_heaps_full = !keep_all_small && use_box64;
-        if (all_heaps_full) {
-            for (uint32_t m = 0; m < M; ++m) {
-                if (st->d_hist[m] < topk) { all_heaps_full = false; break; }
-            }
-        }
-
-        // Sub-phase 1: Box64 0-FN cold-block prune for chunk [b_lo, b_hi) using live tau[m] = heap root.
-        for (uint32_t b = b_lo + tid_g; b < b_hi; b += stride_g) {
-            bool keep = false;
-            if (!all_heaps_full) {
-                keep = true;
-            } else {
-                const Box64Meta8 meta = lp->box64_meta[b];
-                if (!pro7_box64_is_valid_full(meta)) {
-                    keep = true;
-                } else {
-                    const uint8_t* mm = lp->box64_minmax + uint64_t{b} * kBox64MinMaxBytes;
-                    for (uint32_t m = 0; m < M; ++m) {
-                        const float tau_m = st->d_topk_scores[m * kMaxTopK];
-                        const float ub = pro7_box64_block_ub_0fn(
-                            s_q_idx_fp16 + uint64_t{m} * kIdxHeads * kIdxDim,
-                            s_w + uint64_t{m} * kIdxHeads,
-                            meta, mm, extra_q_rel);
-                        if (ub >= tau_m) { keep = true; break; }
+    } else {
+        for (uint32_t phase = 0; phase <= uint32_t(box); ++phase) {
+            const uint32_t lo = phase ? seed : first;
+            const uint32_t hi = phase ? last : seed;
+            if (phase) {
+                if (blockIdx.x < M) {
+                    const uint32_t m = blockIdx.x;
+                    auto& sample = tile.sample;
+                    sample[threadIdx.x] = 0;
+                    __syncthreads();
+                    for (uint32_t i = threadIdx.x; i < seed * 64u - hot_end; i += 256u)
+                        atomicAdd(&sample[st->d_scores[m * lp->max_tokens + i] >> 24], 1u);
+                    __syncthreads();
+                    if (!threadIdx.x) {
+                        uint32_t r = topk;
+                        uint32_t bin = 255;
+                        while (bin && sample[bin] < r) r -= sample[bin--];
+                        st->d_hist[m] = bin << 24;
                     }
                 }
+                pro7_grid_barrier(st->d_bar_cnt, local_gen);
             }
-            if (keep) {
-                const uint32_t pos = atomicAdd(st->d_active_count, 1u);
-                if (pos < kPro7MaxActiveBlocks) st->d_active_blocks[pos] = b;
-            }
-        }
-        pro7_grid_barrier(st->d_bar_cnt, local_gen);
-
-        const uint32_t chunk_act = *st->d_active_count;
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            st->d_hist[kMaxDecodeM] += chunk_act;
-        }
-
-        // Sub-phase 2: INT4 scan over surviving blocks in this chunk (<= 16,384 tokens -> 0 drops!).
-        for (uint32_t bi = wave_g; bi < chunk_act; bi += n_waves) {
-            const uint32_t phys_blk = st->d_active_blocks[bi];
-            const uint32_t tok = phys_blk * kBoxBlockSize + lane;
-            if (tok >= hot_end && tok < eff_past) {
-                const uint8_t* row72 = lp->idx_i4 + uint64_t{tok} * kIdxI4RowBytes;
-                for (uint32_t m = 0; m < M; ++m) {
-                    const float sc = use_q12
-                        ? pro7_score_tok_i4_q12_udot8_fp16q(
-                              row72, s_q_idx_fp16 + uint64_t{m} * kIdxHeads * kIdxDim, s_w + uint64_t{m} * kIdxHeads)
-                        : pro7_score_tok_i4_sdot4_q8_lds(
-                              row72, s_q8 + uint64_t{m} * kIdxHeads * kIdxDim,
-                              s_q_sc + uint64_t{m} * kIdxHeads * 4u,
-                              s_w + uint64_t{m} * kIdxHeads);
-                    if (st->d_hist[m] >= topk && sc <= st->d_topk_scores[m * kMaxTopK]) continue;
-                    const uint32_t slot = atomicAdd(&st->d_cand_cnt[m], 1u);
-                    if (slot < kPro7MaxCandPerRow) {
-                        const uint32_t off = m * kPro7MaxCandPerRow + slot;
-                        st->d_cand_keys[off] = tok;
-                        st->d_cand_scores[off] = sc;
-                    } else {
-                        atomicOr(st->d_overflow_flag, 2u);
-                    }
-                }
-            }
-        }
-        pro7_grid_barrier(st->d_bar_cnt, local_gen);
-
-        // Sub-phase 3: Merge chunk survivors into running per-row top-k min-heap (CTAs 0..M-1).
-        if (blockIdx.x < M && threadIdx.x == 0) {
-            const uint32_t m = blockIdx.x;
-            const uint32_t cnt_raw = st->d_cand_cnt[m];
-            const uint32_t cnt = (cnt_raw < kPro7MaxCandPerRow) ? cnt_raw : kPro7MaxCandPerRow;
-            const uint32_t base_c = m * kPro7MaxCandPerRow;
-            int32_t* out_ids = st->d_topk_ids + m * kMaxTopK;
-            float*   out_sc  = st->d_topk_scores + m * kMaxTopK;
-            uint32_t hsz = st->d_hist[m];
-
-            auto sift_down = [&](uint32_t idx) {
-                while (true) {
-                    const uint32_t l = idx * 2u + 1u;
-                    const uint32_t r = l + 1u;
-                    uint32_t sm = idx;
-                    if (l < topk && out_sc[l] < out_sc[sm]) sm = l;
-                    if (r < topk && out_sc[r] < out_sc[sm]) sm = r;
-                    if (sm == idx) break;
-                    const float ts = out_sc[idx]; out_sc[idx] = out_sc[sm]; out_sc[sm] = ts;
-                    const int32_t ti = out_ids[idx]; out_ids[idx] = out_ids[sm]; out_ids[sm] = ti;
-                    idx = sm;
-                }
-            };
-
-            for (uint32_t i = 0; i < cnt; ++i) {
-                const float s = st->d_cand_scores[base_c + i];
-                const int32_t tk = static_cast<int32_t>(st->d_cand_keys[base_c + i]);
-                if (hsz < topk) {
-                    out_sc[hsz] = s;
-                    out_ids[hsz] = tk;
-                    ++hsz;
-                    if (hsz == topk) {
-                        for (int32_t p = static_cast<int32_t>(topk / 2u) - 1; p >= 0; --p) {
-                            sift_down(static_cast<uint32_t>(p));
+            const uint32_t lane = threadIdx.x & 63u;
+            const uint32_t waves = step >> 6;
+            uint64_t active = ~0ull;
+            uint32_t bit = 0;
+            for (uint32_t b = lo + (tid >> 6); b < hi; b += waves, bit = (bit + 1u) & 63u) {
+                // Check the next 64 blocks of this wave in parallel.
+                if (phase && !bit) {
+                    const uint32_t probe = b + lane * waves;
+                    bool skip = false;
+                    if (probe < hi) {
+                        const Box64Meta8 meta = lp->box64_meta[probe];
+                        if (pro7_box64_is_valid_full(meta)) {
+                            skip = true;
+                            for (uint32_t m = 0; m < M; ++m) {
+                                const float ub = pro7_box64_block_ub_0fn(
+                                    s_q_idx_fp16 + m * kIdxHeads * kIdxDim, s_w + m * kIdxHeads,
+                                    meta, lp->box64_minmax + uint64_t{probe} * kBox64MinMaxBytes,
+                                    use_q12 ? (1.0f / 2047.0f) : (1.0f / 127.0f));
+                                if (!isfinite(ub) || pro7_score_key(ub) >= st->d_hist[m]) {
+                                    skip = false;
+                                    break;
+                                }
+                            }
                         }
                     }
-                } else if (s > out_sc[0]) {
-                    out_sc[0] = s;
-                    out_ids[0] = tk;
-                    sift_down(0u);
+                    active = __ballot(!skip);
+                    if (!lane && active != ~0ull) atomicSub(active_blocks, uint32_t(__popcll(~active)));
+                }
+                const bool keep = (active >> bit) & 1u;
+                const uint32_t tok = b * 64u + lane;
+                if (tok < hot_end || tok >= eff_past) continue;
+                // Materialize the nine aligned pairs once, outside the M loop.
+                auto& row = tile.rows[threadIdx.x];
+                if (keep) {
+                    const auto* src = reinterpret_cast<const uint2*>(lp->idx_i4 + uint64_t{tok} * kIdxI4RowBytes);
+#pragma unroll
+                    for (int i = 0; i < 9; ++i) row[i] = src[i];
+                }
+                const auto* row72 = reinterpret_cast<const uint8_t*>(row);
+                for (uint32_t m = 0; m < M; ++m) {
+                    if (causal && tok > past_len + m) continue;
+                    uint32_t key = 0;
+                    if (keep) {
+                        const float sc = use_q12
+                            ? pro7_score_tok_i4_q12_udot8_fp16q(
+                                  row72, s_q_idx_fp16 + m * kIdxHeads * kIdxDim, s_w + m * kIdxHeads)
+                            : pro7_score_tok_i4_sdot4_q8_lds(
+                                  row72, s_q8 + m * kIdxHeads * kIdxDim,
+                                  s_q_sc + m * kIdxHeads * 4u, s_w + m * kIdxHeads);
+                        key = pro7_score_key(sc);
+                    }
+                    st->d_scores[m * lp->max_tokens + tok - hot_end] = key;
                 }
             }
-            st->d_hist[m] = hsz;
+            pro7_grid_barrier(st->d_bar_cnt, local_gen);
         }
-        pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        pro7_select(st, M, past_len, hot_end, causal, lp->max_tokens, topk, tile, local_gen);
     }
+    const uint32_t act_blks = *active_blocks;
 
-    const uint32_t act_blks = st->d_hist[kMaxDecodeM];
-
-    // Phase 4: Split-KV sparse MQA gather.
-    const uint32_t n_splits = gridDim.x / M;
+    // Split-KV sparse MQA gather.
     const uint32_t active_ctas = n_splits * M;
     if (blockIdx.x < active_ctas && topk > 0u) {
         const uint32_t m = blockIdx.x / n_splits;
         const uint32_t s = blockIdx.x % n_splits;
         pro7_sparse_mqa_split_work(
-            m, s, n_splits, L, topk,
+            m, s, n_splits, L, min(topk, pro7_visible(past_len, hot_end, m, causal)),
             q_attn + uint64_t{m} * kQHeads * kHeadDim,
             st->d_topk_ids + m * kMaxTopK,
             lp->k4v2, lp->pin_bitmap, lp->sp_index, lp->skv_pool,
@@ -1029,9 +1084,7 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
     }
     pro7_grid_barrier(st->d_bar_cnt, local_gen);
 
-    out_status = ((*st->d_overflow_flag & 2u) != 0u)
-        ? static_cast<uint32_t>(Pro7Status::OverflowFallback)
-        : static_cast<uint32_t>(Pro7Status::Ok);
+    out_status = static_cast<uint32_t>(Pro7Status::Ok);
     out_aux = (act_blks << 16) | (*st->d_skv_hits & 0xFFFFu);
 }
 
@@ -1405,7 +1458,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
                    (op == Pro7Opcode::DsaPrefillChunk || cptr->n_tokens <= kMaxDecodeM)) {
             const uint32_t total_m = cptr->n_tokens;
             const bool is_prefill = (op == Pro7Opcode::DsaPrefillChunk);
-            const bool causal = is_prefill && ((cptr->flags & kPro7FlagCausal) != 0u);
+            const bool causal = ((cptr->flags & kPro7FlagCausal) != 0u);
             const Pro7LayerDevicePtrs* lp = &st->layers[cptr->layer];
             const uint64_t req_need = decode_req_bytes(total_m);
             const uint64_t rsp_need = decode_rsp_bytes(total_m);
@@ -1415,7 +1468,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
                 rsp_need > qo_slab_bytes - cptr->payload_offset) {
                 status = static_cast<uint32_t>(Pro7Status::BadDesc);
                 pro7_grid_barrier(st->d_bar_cnt, local_gen);
-            } else if ((is_prefill ? (uint64_t{cptr->past_len} + uint64_t{total_m}) : uint64_t{cptr->past_len}) > lp->max_tokens) {
+            } else if (((is_prefill || causal) ? (uint64_t{cptr->past_len} + uint64_t{total_m}) : uint64_t{cptr->past_len}) > lp->max_tokens) {
                 status = static_cast<uint32_t>(Pro7Status::OobSeq);
                 pro7_grid_barrier(st->d_bar_cnt, local_gen);
             } else {
@@ -1426,8 +1479,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
                 while (q_off < total_m) {
                     // W94-T1 P1-2: for causal prefill, step 1 row at a time for exact per-row causal visibility.
                     const uint32_t rem = total_m - q_off;
-                    const uint32_t sub_m = causal ? 1u : ((rem > kMaxDecodeM) ? kMaxDecodeM : rem);
-                    const uint32_t sub_past = cptr->past_len + (causal ? (q_off + 1u) : 0u);
+                    const uint32_t sub_m = is_prefill && causal ? 1u : ((rem > kMaxDecodeM) ? kMaxDecodeM : rem);
+                    const uint32_t sub_past = cptr->past_len + (causal ? q_off : 0u);
                     pro7_exec_dsa_decode_coop(
                         cptr->layer, sub_m, sub_past, cptr->topk, eff_cmd_flags, eff_cmd_aux,
                         d_qo_cmd_slab + cptr->payload_offset + decode_req_bytes(q_off),

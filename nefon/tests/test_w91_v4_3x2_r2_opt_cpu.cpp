@@ -58,7 +58,7 @@ using hf::v4_macro_r2_w91::wide_res_write_film_dual_read_row_cpu;
 using hf::v4_macro_r2_w91::wr_sigmoid_neg_safe_cpu;
 using hf::v4_macro_r2_w91::wr_sigmoid_safe_cpu;
 
-// (a) VerifyMacroR2GraphKey: all 15 fields including the 4 previously missing fields.
+// (a) VerifyMacroR2GraphKey: all 17 fields including the 4 previously missing fields.
 void test_verify_macro_r2_graph_key() {
     VerifyMacroR2GraphKey base{};
     base.regime = 0x02000033;
@@ -86,6 +86,8 @@ void test_verify_macro_r2_graph_key() {
     { auto k = base; k.dynamic_k_min = 512;      CHECK(k != base); }
     { auto k = base; k.stride_is_refresh = true; CHECK(k != base); }
     { auto k = base; k.stride_r_base = 64;       CHECK(k != base); }
+    { auto k = base; k.macro_r2_topk_reuse = true; CHECK(k != base); }
+    { auto k = base; k.macro_tau_positive = true; CHECK(k != base); }
 
     // All 11 pre-existing fields MUST continue to invalidate key equality.
     { auto k = base; k.regime ^= 1;              CHECK(k != base); }
@@ -100,7 +102,7 @@ void test_verify_macro_r2_graph_key() {
     { auto k = base; k.dual_zone_hot_rows = 0;   CHECK(k != base); }
     { auto k = base; k.sid64_active = false;     CHECK(k != base); }
 
-    std::printf("  [OK] (a) VerifyMacroR2GraphKey distinguishes all 15 fields (incl. 4 P1-1 fixes)\n");
+    std::printf("  [OK] (a) VerifyMacroR2GraphKey distinguishes all 17 fields (incl. 4 P1-1 fixes)\n");
 }
 
 // (b) P2-1: Ghost96 x GDP-Spectral-Anchor composition & numerical equivalence.

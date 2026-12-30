@@ -57,6 +57,7 @@ struct AuditInputs {
     bool  aql_actually_active = false;
     bool  opticpak_au_int8 = false;
     bool  opticpak_au_int8_native_wmma = false;
+    bool any_v4_macro_tau_positive = false;
 };
 
 struct Finding {
@@ -215,12 +216,12 @@ inline AuditReport evaluate(const AuditInputs& in) {
     }
 
     // 7. V4_HALT_MISSING_TAP_PARITY
-    if (in.v4_macro_tau > 0.0f && !in.v4_halt_tap_parity) {
+    if ((in.v4_macro_tau > 0.0f || in.any_v4_macro_tau_positive) && !in.v4_halt_tap_parity) {
         add("V4_HALT_MISSING_TAP_PARITY",
             "conflict",
-            "v4_macro_tau=" + std::to_string(in.v4_macro_tau) +
+            "Positive V4 macro tau"
                 " without NEFON_V4_HALT_TAP_PARITY=1 reads pre-coda B37 instead of post-B39 readout",
-            "Enable NEFON_V4_HALT_TAP_PARITY=1 when NEFON_V4_MACRO_TAU > 0");
+            "Enable NEFON_V4_HALT_TAP_PARITY=1 when any macro tau is positive");
     }
 
     // 8. AQL_SILENT_GRAPH_FALLBACK

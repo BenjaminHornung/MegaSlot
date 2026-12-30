@@ -12,6 +12,42 @@
 
 namespace hf::v4_macro_r2_w91 {
 
+struct EffortMacroPolicy {
+    bool allow_macro;
+    float macro_tau;
+};
+
+inline float clamp_effort_macro_tau(float tau) noexcept {
+    if (!std::isfinite(tau) || tau < -1.0f) return -1.0f;
+    return tau > 1.0f ? 1.0f : tau;
+}
+
+// V4EffortTier ordinals, independent of the device adapter header.
+inline EffortMacroPolicy resolve_effort_macro_policy(
+    int tier, bool policy_set, float base_tau, bool enable_high,
+    float tau_high, float tau_max, float tau_persistent) noexcept
+{
+    if (!policy_set) return {true, base_tau};
+    float tau;
+    switch (tier) {
+        case 3: // High
+            if (!enable_high) return {false, 0.0f};
+            tau = tau_high;
+            break;
+        case 4: tau = tau_max; break;
+        case 5: tau = tau_persistent; break;
+        default: return {false, 0.0f};
+    }
+    tau = clamp_effort_macro_tau(tau);
+    return {true, tau >= 0.0f ? tau : base_tau};
+}
+
+constexpr bool should_bypass_leapstep_in_pass1(
+    bool step_v4_macro_r2, float step_v4_macro_tau, bool v_macro_zlh_halt_step) noexcept
+{
+    return step_v4_macro_r2 && (step_v4_macro_tau == 0.0f || v_macro_zlh_halt_step);
+}
+
 // Exact cache key for verify_macro_r2_graph_cache_ (P1-1 bugfix).
 // Includes the 4 previously omitted fields:
 //   dynamic_pos_topk, dynamic_k_min, stride_is_refresh, stride_r_base
@@ -32,6 +68,7 @@ struct VerifyMacroR2GraphKey {
     int dual_zone_hot_rows = 0;
     bool sid64_active = false;
     bool macro_r2_topk_reuse = false;
+    bool macro_tau_positive = false;
 
     constexpr bool operator==(const VerifyMacroR2GraphKey& o) const noexcept {
         return regime == o.regime &&
@@ -49,7 +86,8 @@ struct VerifyMacroR2GraphKey {
                v4_gate_tau == o.v4_gate_tau &&
                dual_zone_hot_rows == o.dual_zone_hot_rows &&
                sid64_active == o.sid64_active &&
-               macro_r2_topk_reuse == o.macro_r2_topk_reuse;
+               macro_r2_topk_reuse == o.macro_r2_topk_reuse &&
+               macro_tau_positive == o.macro_tau_positive;
     }
     constexpr bool operator!=(const VerifyMacroR2GraphKey& o) const noexcept {
         return !(*this == o);

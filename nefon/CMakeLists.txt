@@ -532,6 +532,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME megaslot_ui_api COMMAND test_megaslot_ui_api)
 
+    # CPU-only: Wave-104 Track F multi-batch B=4 + queue LiveSessionMonitor telemetry suite.
+    add_executable(test_w104_multibatch_live_monitor_cpu tests/test_w104_multibatch_live_monitor_cpu.cpp)
+    target_include_directories(test_w104_multibatch_live_monitor_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w104_multibatch_live_monitor_cpu COMMAND test_w104_multibatch_live_monitor_cpu)
+
     # CPU-only: PolyStrata curated draft vocabulary (loader/remap), the Q4_0 block-32
     # planar draft-head math the GEMV kernels call, and the NEFON_* settings registry.
     # Header-only on purpose: no GPU, no nefon_core, runs in seconds.
@@ -2132,6 +2139,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w91_v4_3x2_r2_opt_cpu COMMAND test_w91_v4_3x2_r2_opt_cpu)
 
+    add_executable(test_w104_effort_macro_cpu tests/test_w104_effort_macro_cpu.cpp)
+    target_include_directories(test_w104_effort_macro_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w104_effort_macro_cpu COMMAND test_w104_effort_macro_cpu)
+
     # CPU-only: Wave-88 Track 2 GDP-Spectral-Anchor breaker-gated loop-killer.
     add_executable(test_w88_gdp_spectral_anchor_cpu tests/test_w88_gdp_spectral_anchor_cpu.cpp)
     target_include_directories(test_w88_gdp_spectral_anchor_cpu PRIVATE
@@ -2423,6 +2434,11 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
     target_link_libraries(test_w98_pro7_phase_b_ipc_cpu PRIVATE Threads::Threads rt)
     add_test(NAME test_w98_pro7_phase_b_ipc_cpu COMMAND test_w98_pro7_phase_b_ipc_cpu)
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NEFON_USE_HIP)
+        add_executable(test_pro7_ep2_cpu tests/test_pro7_ep2_cpu.cpp)
+        add_test(NAME test_pro7_ep2_cpu COMMAND test_pro7_ep2_cpu)
+    endif()
 
     # CPU-only: Wave-98 T3 binary .tekken.bin cache + idle-gap scheduler + perf-audit header.
     add_executable(test_w98_fastboot_idlegap_perfaudit_cpu tests/test_w98_fastboot_idlegap_perfaudit_cpu.cpp)

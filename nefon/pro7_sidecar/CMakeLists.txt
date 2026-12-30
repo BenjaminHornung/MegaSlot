@@ -25,6 +25,12 @@ target_compile_options(megaslot-pro7-sidecar PRIVATE
 )
 target_link_libraries(megaslot-pro7-sidecar PRIVATE hip::host Threads::Threads rt)
 
+option(PRO7_BUILD_EP2 "Compile experimental EP2 launchers (no automatic dispatch)" OFF)
+if(PRO7_BUILD_EP2)
+    set_source_files_properties(pro7_ep2_kernels_gfx906.cu PROPERTIES LANGUAGE HIP)
+    target_sources(megaslot-pro7-sidecar PRIVATE pro7_ep2_kernels_gfx906.cu)
+endif()
+
 option(PRO7_BUILD_CPU_TESTS "Build standalone C++20 CPU unit tests (0% GPU)" OFF)
 if(PRO7_BUILD_CPU_TESTS)
     add_executable(test_pro7_sidecar_cpu test_pro7_sidecar_cpu.cpp)

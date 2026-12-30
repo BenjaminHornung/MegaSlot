@@ -35,6 +35,7 @@
 #include "nemochonk_router_int8.hpp"
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_v4_nested_adapter.cuh"
+#include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
 #include "nemochonk_v4_leapstep.hpp"
@@ -1937,8 +1938,7 @@ public:
     bool can_verify_schnellspur_v4(int draft_k = hf::nemochonk::schnellspur::kV4MinBurstK) const noexcept {
         const bool v4_macro_active =
             in_v4_macro_r2_ ||
-            (v4_macro_rtr_ro_active_ &&
-             (!v4_request_policy_set_ || v4_macro_effort_tier_allows(v4_request_effort_tier_)));
+            (v4_macro_rtr_ro_active_ && active_v4_macro_policy().allow_macro);
         const int eff_k_micro_raw = v4_request_policy_set_
             ? std::min(v4_k_micro_, v4_request_policy_.k_micro)
             : v4_k_micro_;
@@ -2158,10 +2158,19 @@ public:
                v4_readonly_ghost && gdp_deltalog_active && bank_p2_loaded &&
                wide_res_fp24 && core_v7_40blk;
     }
-    static constexpr bool v4_macro_effort_tier_allows(v4_nested::V4EffortTier tier) noexcept {
-        return tier == v4_nested::V4EffortTier::High ||
-               tier == v4_nested::V4EffortTier::Max ||
-               tier == v4_nested::V4EffortTier::Persistent;
+    hf::v4_macro_r2_w91::EffortMacroPolicy active_v4_macro_policy() const noexcept {
+        return hf::v4_macro_r2_w91::resolve_effort_macro_policy(
+            static_cast<int>(v4_request_effort_tier_), v4_request_policy_set_, v4_macro_tau_,
+            v4_macro_enable_high_, v4_macro_tau_high_, v4_macro_tau_max_, v4_macro_tau_persistent_);
+    }
+    float active_v4_macro_tau() const noexcept { return active_v4_macro_policy().macro_tau; }
+    bool any_v4_macro_tau_positive() const noexcept {
+        return v4_macro_tau_ > 0 || v4_macro_tau_high_ > 0 ||
+               v4_macro_tau_max_ > 0 || v4_macro_tau_persistent_ > 0;
+    }
+    bool v4_macro_effort_overridden() const noexcept {
+        return !v4_macro_enable_high_ || v4_macro_tau_high_ >= 0 ||
+               v4_macro_tau_max_ >= 0 || v4_macro_tau_persistent_ >= 0;
     }
     // Wave-77 Deliverable 2: MTP-4b RWF + Wiener logit fusion helpers (0 B VRAM when defaults 0.0 / 1.0).
     static constexpr float kMtpRwfValidFloor = -1.0e30f;
@@ -2632,6 +2641,12 @@ public:
     uint64_t dsa_str_cont_ext() const noexcept { return dsa_str_cont_ext_; }
     bool v4_macro_rtr_ro_active() const noexcept { return v4_macro_rtr_ro_active_; }
     float v4_macro_tau() const noexcept { return v4_macro_tau_; }
+    bool v4_macro_enable_high() const noexcept { return v4_macro_enable_high_; }
+    float v4_macro_tau_high() const noexcept { return v4_macro_tau_high_; }
+    float v4_macro_tau_max() const noexcept { return v4_macro_tau_max_; }
+    float v4_macro_tau_persistent() const noexcept { return v4_macro_tau_persistent_; }
+    uint64_t v4_macro_r2_checked() const noexcept { return verify_macro_r2_checked_.load(std::memory_order_relaxed); }
+    uint64_t v4_macro_r2_launches() const noexcept { return verify_macro_r2_graph_launches_.load(std::memory_order_relaxed); }
     float mtp_rwf_w() const noexcept { return mtp_rwf_w_; }
     float wiener_alpha() const noexcept { return wiener_alpha_; }
     int gdp_wy_committed_idx() const noexcept { return gdp_wy_host_committed_idx_; }
@@ -2912,6 +2927,8 @@ private:
     static constexpr int TURBO_V3_GRAPH_CACHE_SLOTS = 16;
 
     struct VerifyGraphEntry {
+        float v4_macro_tau = -1.0f;
+        bool macro_tau_positive = false;
         cudaGraphExec_t exec = nullptr;
         int regime = -1;
         int32_t banned_tok = -2;
@@ -3635,6 +3652,15 @@ private:
     void init_dualccd_vcache_coindex_if_enabled();
     void release_dualccd_vcache_coindex() noexcept;
     // Wave-98 T2 helpers (0 B VRAM, zero overhead when NEFON_PRO7_DUAL_GPU=0).
+    int pro7_min_pos_ = 0;
+    bool pro7_stream_prefill_ = false;
+    int pro7_effective_min_pos() const noexcept {
+        return pro7_ipc::effective_min_pos(pro7_min_pos_, hot_vram_tier_tokens_, kv_mirror_.rows(), cfg_.dsa_topk);
+    }
+    bool pro7_remote(int end) const noexcept {
+        return pro7_ipc_connected() && end > pro7_effective_min_pos() &&
+               static_cast<uint64_t>(end) <= pro7_client_.max_tokens();
+    }
     void init_pro7_dual_gpu_if_enabled() noexcept;
     void release_pro7_dual_gpu() noexcept;
     void pro7_sync_truncate_if_needed(int target_pos) noexcept;
@@ -3644,7 +3670,7 @@ private:
     bool pro7_try_attend_and_merge_decode_layer(
         int qo, int M, int past_len, int remote_end, bool dsa_read_only,
         const uint8_t* h_kv_layer, const uint8_t* h_idx_layer,
-        const float* o_local_f32, const float* lse_local_f32,
+        int hot_prefix_end,
         float* out_o_f32, float* out_lse_f32) noexcept;
     void ak5_maybe_capture_snapshot(int32_t prev_pos, int32_t new_pos) noexcept;
     void consume_dsa_cycle_span_mask_steps(int committed_tokens) noexcept;
@@ -5296,7 +5322,8 @@ private:
     VerifyGraphEntry verify_macro_r2_graph_cache_[MAX_SPEC_K + 2][VERIFY_GRAPH_CACHE_SLOTS] = {};
     uint64_t verify_graph_clock_ = 0;
     uint64_t verify_graph_launches_ = 0;
-    uint64_t verify_macro_r2_graph_launches_ = 0;
+    std::atomic<uint64_t> verify_macro_r2_checked_{0};
+    std::atomic<uint64_t> verify_macro_r2_graph_launches_{0};
     BatchGraphEntry batch_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_GRAPH_CACHE_SLOTS] = {};
     uint64_t batch_graph_clock_ = 0;
     bool use_batch_mtp_graphs_ = true;            // NEFON_BATCH_MTP_GRAPHS
@@ -5890,6 +5917,10 @@ private:
     bool v4_macro_rtr_ro_enabled_ = false;
     bool v4_macro_rtr_ro_active_ = false;
     float v4_macro_tau_ = 0.0f;
+    bool v4_macro_enable_high_ = true;
+    float v4_macro_tau_high_ = -1.0f;
+    float v4_macro_tau_max_ = -1.0f;
+    float v4_macro_tau_persistent_ = -1.0f;
     bool in_v4_macro_r2_ = false;
     v4_nested::V4MacroBankDevice v4_bank_p2_{};
     v4_nested::V4MacroBankDevice v4_bank_ref_{};
@@ -5954,7 +5985,8 @@ private:
     void emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig);
     void emit_v4_macro_r2_body(
         int M, int past_len, bool v_sparse, bool v_hist11, int v_mqa_splits,
-        bool v_fused_argmax, bool v_skip_argmax, bool v_mtp_spec, bool v_greedy_commit);
+        bool v_fused_argmax, bool v_skip_argmax, bool v_mtp_spec, bool v_greedy_commit,
+        float step_v4_macro_tau);
     // Wave-77 Deliverable 2: opt-in MTP-4b RWF + Wiener logit fusion (0 B VRAM when defaults 0.0 / 1.0).
     float mtp_rwf_w_ = 0.0f;
     float wiener_alpha_ = 1.0f;

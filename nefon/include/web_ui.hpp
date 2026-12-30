@@ -2170,6 +2170,84 @@ pre.snippet {
 }
 .xray-banner.warn { background: #38270f; border-bottom-color: #b8821d; color: #f7c95e; }
 .xray-banner.show { display: block; }
+/* Multi-batch B=4 slot lanes + aggregate throughput + queue strip */
+.mb-strip {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 5px 8px; background: #13181e; border-bottom: 1px solid #2d3642;
+  font-family: var(--mono); color: #dce6e2; flex-shrink: 0;
+}
+.mb-strip[hidden] { display: none; }
+.mb-strip-m2 { padding: 6px 10px; }
+.mb-bar {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  font-size: 8px; font-weight: 700; color: #94a59f; white-space: nowrap;
+}
+.mb-bar-l, .mb-bar-r { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mb-agg { color: #39d353; }
+.mb-agg.pf { color: #e2b857; }
+.mb-q-cnt { color: #94a59f; }
+.mb-q-cnt.has-q { color: #79b8ff; }
+.mb-lanes {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
+}
+.mb-lanes.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.mb-lanes.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mb-lane {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  padding: 3px 6px; background: #191f26; border: 1px solid #2d3642;
+  border-left: 2px solid #3c4654; text-align: left; color: #dce6e2;
+  font-family: var(--mono); font-size: 7.5px; line-height: 1.25;
+}
+.mb-lane.active { cursor: pointer; }
+.mb-lane.active:hover { border-color: #5b7188; }
+.mb-lane.sel { border-color: #79b8ff; background: #1a2431; }
+.mb-lane.ph-prefill { border-left-color: #e2b857; }
+.mb-lane.ph-think { border-left-color: #d99a26; }
+.mb-lane.ph-answer { border-left-color: #39d353; }
+.mb-lane.ph-tool, .mb-lane.ph-admit { border-left-color: #2e5ea8; }
+.mb-lane.idle { color: #6e7f79; background: #151a20; }
+.mb-l-top {
+  display: flex; justify-content: space-between; align-items: center; gap: 4px;
+  font-weight: 700; white-space: nowrap;
+}
+.mb-l-id { color: #dce6e2; }
+.mb-lane.idle .mb-l-id { color: #6e7f79; }
+.mb-l-ph { font-size: 7px; padding: 0 3px; border: 1px solid #354251; color: #849690; }
+.mb-l-ph.prefill { border-color: #7d5c1a; color: #e2b857; background: #261f10; }
+.mb-l-ph.think { border-color: #7d5c1a; color: #f2c14e; background: #261e10; }
+.mb-l-ph.answer { border-color: #2b8a56; color: #39d353; background: #14281d; }
+.mb-l-ph.tool, .mb-l-ph.admit { border-color: #2e5ea8; color: #8ab4f8; background: #162336; }
+.mb-l-mid {
+  display: flex; justify-content: space-between; align-items: center; gap: 4px;
+  white-space: nowrap; overflow: hidden;
+}
+.mb-l-sess { color: #8ab4f8; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.mb-l-eff { color: #94a59f; font-size: 7px; flex-shrink: 0; }
+.mb-l-tps { color: #f0f5f2; font-weight: 700; flex-shrink: 0; }
+.mb-pbar {
+  height: 3px; background: #0f1318; border: 1px solid #26303c; overflow: hidden;
+}
+.mb-pfill { height: 100%; background: #2e5ea8; }
+.mb-pfill.prefill { background: #e2b857; }
+.mb-pfill.done { background: #2b8a56; }
+.mb-l-bot {
+  display: flex; justify-content: space-between; gap: 4px;
+  color: #94a59f; font-size: 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mb-queue {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  padding-top: 3px; border-top: 1px solid #232b35; font-size: 7.5px;
+}
+.mb-q-lbl { font-weight: 700; color: #79b8ff; margin-right: 2px; white-space: nowrap; }
+.mb-q-item {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 5px; background: #191f26; border: 1px solid #2d3642;
+  border-left: 2px solid #2e5ea8; color: #dce6e2; white-space: nowrap;
+}
+.mb-q-item .pos { color: #79b8ff; font-weight: 700; }
+.mb-q-item .eff { color: #e2b857; }
+.mb-q-item .dim { color: #849690; }
+@media (max-width: 980px) { .mb-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .gpu-mini-row {
   display: flex; align-items: center; gap: 5px; margin-top: 2px;
   font-size: 7.2px; font-family: var(--mono); color: #b7c8c2; white-space: nowrap;
@@ -2452,6 +2530,7 @@ pre.snippet {
             </div>
           </div>
           <div class="xray-banner" id="xray-banner-1"></div>
+          <div class="mb-strip" id="mb-strip-1" hidden></div>
 
           <div class="session-log" id="session-log">
             <div class="empty-crt">
@@ -2572,6 +2651,7 @@ pre.snippet {
           </div>
         </div>
         <div class="xray-banner" id="xray-banner-2"></div>
+        <div class="mb-strip mb-strip-m2" id="mb-strip-2" hidden></div>
 
         <div class="cp-split">
           <!-- Left (~64%): Full-Height Live Pi Stream -->
@@ -3876,6 +3956,7 @@ let liveConfig = null;
 let liveLedger = null;
 let liveGpu = null;
 let activeTurnSeq = 0;
+let selectedSlotSeq = 0;
 let sseAbort = null;
 let sseEs = null;
 let sseRetryTimer = null;
@@ -4473,6 +4554,7 @@ function setMode(m) {
 )MS_UI_12";
         s += R"MS_UI_13(  document.getElementById('btn-chat').classList.toggle('active', monMode === 'chat');
   document.getElementById('composer').classList.toggle('show', monMode === 'chat');
+  renderMultiBatchStrips();
   renderSessionViews();
 }
 function setM2Mode(m) {
@@ -4480,6 +4562,7 @@ function setM2Mode(m) {
   document.getElementById('m2-btn-mon').classList.toggle('active', m2Mode === 'monitor');
   document.getElementById('m2-btn-chat').classList.toggle('active', m2Mode === 'chat');
   document.getElementById('m2-composer').classList.toggle('show', m2Mode === 'chat');
+  renderMultiBatchStrips();
   renderSessionViews();
 }
 
@@ -5444,10 +5527,186 @@ function renderChatHtml(scope) {
   }).join('');
 }
 
+function mbPhaseInfo(slot) {
+  if (!slot || !slot.active) return { code: 'idle', label: 'IDLE', cls: 'idle' };
+  const p = String(slot.phase || '').toLowerCase();
+  if (p === 'prefill') return { code: 'prefill', label: 'PREFILL', cls: 'ph-prefill' };
+  if (p === 'thinking') return { code: 'think', label: 'THINK', cls: 'ph-think' };
+  if (p === 'generating') return { code: 'answer', label: 'ANSWER', cls: 'ph-answer' };
+  if (p === 'tool_call') return { code: 'tool', label: 'TOOL', cls: 'ph-tool' };
+  if (p === 'admitted') return { code: 'admit', label: 'ADMIT', cls: 'ph-admit' };
+  return { code: 'answer', label: p ? p.toUpperCase() : 'ACTIVE', cls: 'ph-answer' };
+}
+
+function mbShortLabel(sessId, client, maxLen) {
+  const s = String(sessId || '').trim() || String(client || '').trim() || 'req';
+  const lim = maxLen || 14;
+  return s.length > lim ? (s.slice(0, lim - 1) + '…') : s;
+}
+
+function mbShortEffort(eff) {
+  const e = String(eff || '').trim().toUpperCase();
+  if (!e) return '';
+  if (e === 'PERSISTENT') return 'PERSIST';
+  return e.slice(0, 7);
+}
+
+function getMultiBatchState() {
+  const ls = (!demoMode && liveSession && typeof liveSession === 'object') ? liveSession : {};
+  const slots = Array.isArray(ls.slots) ? ls.slots.filter(x => x && typeof x === 'object') : [];
+  const queued = Array.isArray(ls.queued) ? ls.queued.filter(x => x && typeof x === 'object') : [];
+  const cfgMax = Number(ls.max_batch_slots);
+  const maxSlotIdx = slots.reduce((m, s) => Math.max(m, Number.isFinite(Number(s.slot_id)) ? Number(s.slot_id) : 0), -1);
+  const maxBatchSlots = Math.max(
+    1,
+    Math.min(8, Number.isFinite(cfgMax) && cfgMax > 0 ? Math.round(cfgMax) : 1),
+    maxSlotIdx + 1);
+  const showMulti = !demoMode && (maxBatchSlots > 1 || slots.length > 1 || queued.length > 0);
+  const activeCount = Number.isFinite(Number(ls.active_slot_count))
+    ? Math.max(slots.length, Math.round(Number(ls.active_slot_count)))
+    : slots.length;
+  let aggDecTps = 0;
+  let aggPreTps = 0;
+  for (const s of slots) {
+    if (String(s.phase || '').toLowerCase() === 'prefill') {
+      const pt = Number(s.live_prefill_tps);
+      if (Number.isFinite(pt) && pt > 0) aggPreTps += pt;
+    } else {
+      const dt = Number(s.live_decode_tps);
+      if (Number.isFinite(dt) && dt > 0) aggDecTps += dt;
+    }
+  }
+  return { slots, queued, maxBatchSlots, showMulti, activeCount, aggDecTps, aggPreTps };
+}
+
+function toggleSelectSlotSeq(seq) {
+  const n = Number(seq || 0);
+  if (!(n > 0)) return;
+  selectedSlotSeq = (selectedSlotSeq === n) ? 0 : n;
+  renderMultiBatchStrips();
+  renderSessionViews();
+}
+
+function renderMultiBatchStrips() {
+  const mb = getMultiBatchState();
+  if (selectedSlotSeq > 0 && !mb.slots.some(s => Number(s.seq || 0) === selectedSlotSeq)) {
+    selectedSlotSeq = 0;
+  }
+  const bySlotId = new Map();
+  for (const s of mb.slots) {
+    const sid = Number.isFinite(Number(s.slot_id)) ? Math.max(0, Math.round(Number(s.slot_id))) : 0;
+    if (!bySlotId.has(sid)) bySlotId.set(sid, s);
+  }
+  const laneCount = mb.maxBatchSlots <= 1 ? Math.max(1, mb.slots.length) : mb.maxBatchSlots;
+  const colsCls = laneCount === 2 ? 'cols-2' : (laneCount === 3 ? 'cols-3' : '');
+
+  const buildHtml = (compact) => {
+    const lanes = [];
+    for (let i = 0; i < laneCount; ++i) {
+      const sl = bySlotId.get(i) || null;
+      const pi = mbPhaseInfo(sl);
+      if (!sl) {
+        lanes.push(
+          `<div class="mb-lane idle">` +
+            `<div class="mb-l-top"><span class="mb-l-id">SLOT ${i}</span><span class="mb-l-ph">IDLE</span></div>` +
+            `<div class="mb-l-mid"><span class="mb-l-sess">—</span><span class="mb-l-tps">—</span></div>` +
+            `<div class="mb-pbar"><div class="mb-pfill" style="width:0%"></div></div>` +
+            `<div class="mb-l-bot"><span>T:0 A:0</span><span>H:— · S:—</span></div>` +
+          `</div>`
+        );
+        continue;
+      }
+      const seqNum = Number(sl.seq || 0);
+      const isSel = (selectedSlotSeq > 0 && selectedSlotSeq === seqNum);
+      const fullLbl = String(sl.session_id || sl.client || ('req#' + (sl.req_id || seqNum)));
+      const shortLbl = mbShortLabel(sl.session_id, sl.client, compact ? 12 : 18);
+      const effTxt = mbShortEffort(sl.effort);
+      const isPre = String(sl.phase || '').toLowerCase() === 'prefill';
+      const prePctRaw = Number(sl.prefill_pct);
+      const prePct = Number.isFinite(prePctRaw) ? Math.max(0, Math.min(100, prePctRaw)) : 0;
+      const tpsVal = isPre ? Number(sl.live_prefill_tps || 0) : Number(sl.live_decode_tps || 0);
+      const tpsTxt = (Number.isFinite(tpsVal) && tpsVal > 0)
+        ? (isPre ? (Math.round(tpsVal) + ' pf/s') : (tpsVal.toFixed(1) + ' t/s'))
+        : (isPre ? (prePct.toFixed(0) + '%') : '—');
+      const rTok = Math.max(0, Math.round(Number(sl.reasoning_tokens || 0)));
+      const aTok = Math.max(0, Math.round(Number(sl.answer_tokens || 0)));
+      const pTok = Math.max(0, Math.round(Number(sl.prompt_tokens || 0)));
+      const hitPct = Number(sl.prefix_hit_ratio);
+      const hitTxt = Number.isFinite(hitPct) ? (hitPct.toFixed(0) + '%') : '0%';
+      const specVer = Number(sl.spec_verified || 0);
+      const specPct = Number(sl.spec_accept_pct);
+      const specTxt = (specVer > 0 && Number.isFinite(specPct)) ? (Math.min(100, Math.max(0, specPct)).toFixed(0) + '%') : '—';
+      const fillCls = isPre ? 'prefill' : 'done';
+      const fillW = isPre ? prePct : (pTok > 0 || prePct > 0 ? 100 : 0);
+      lanes.push(
+        `<button type="button" class="mb-lane active ${pi.cls} ${isSel ? 'sel' : ''}" data-slot-seq="${seqNum}" title="${esc(fullLbl + (sl.model ? ' · ' + sl.model : '') + (sl.req_id ? ' · req #' + sl.req_id : ''))}">` +
+          `<div class="mb-l-top"><span class="mb-l-id">SLOT ${i}</span><span class="mb-l-ph ${pi.code}">${esc(pi.label)}</span></div>` +
+          `<div class="mb-l-mid"><span class="mb-l-sess">${esc(shortLbl)}</span>${effTxt ? `<span class="mb-l-eff">${esc(effTxt)}</span>` : ''}<span class="mb-l-tps">${esc(tpsTxt)}</span></div>` +
+          `<div class="mb-pbar"><div class="mb-pfill ${fillCls}" style="width:${fillW.toFixed(1)}%"></div></div>` +
+          `<div class="mb-l-bot"><span>T:${rTok} A:${aTok} · P:${esc(fmtTok(pTok))}</span><span>H:${esc(hitTxt)} · S:${esc(specTxt)}</span></div>` +
+        `</button>`
+      );
+    }
+    const qHtml = mb.queued.length > 0
+      ? `<div class="mb-queue"><span class="mb-q-lbl">QUEUE: ${mb.queued.length} wartend</span>` +
+        mb.queued.map((q, idx) => {
+          const qPos = Number(q.queue_position) > 0 ? Math.round(Number(q.queue_position)) : (idx + 1);
+          const qFull = String(q.session_id || q.client || ('req#' + (q.req_id || qPos)));
+          const qLbl = mbShortLabel(q.session_id, q.client, compact ? 11 : 16);
+          const qEff = mbShortEffort(q.effort);
+          const qWait = Number.isFinite(Number(q.waiting_s)) ? Math.max(0, Number(q.waiting_s)).toFixed(1) : '0.0';
+          const qTok = fmtTok(Math.max(0, Math.round(Number(q.prompt_tokens || 0))));
+          return `<span class="mb-q-item" title="${esc(qFull + (q.req_id ? ' · req #' + q.req_id : ''))}">` +
+            `<span class="pos">#${qPos}</span><span>${esc(qLbl)}</span>` +
+            `${qEff ? `<span class="eff">${esc(qEff)}</span>` : ''}` +
+            `<span class="dim">${esc(qTok)} · ${esc(qWait)}s</span></span>`;
+        }).join('') + `</div>`
+      : '';
+    const aggParts = [`<span class="mb-agg">Σ ${mb.aggDecTps.toFixed(1)} tok/s</span>`];
+    if (mb.aggPreTps > 0) aggParts.push(`<span class="mb-agg pf">PF ${Math.round(mb.aggPreTps)} t/s</span>`);
+    aggParts.push(`<span class="mb-q-cnt ${mb.queued.length > 0 ? 'has-q' : ''}">QUEUE: ${mb.queued.length} wartend</span>`);
+    return (
+      `<div class="mb-bar">` +
+        `<div class="mb-bar-l"><span>MULTI-BATCH B=${laneCount}</span><span>${mb.slots.length}/${laneCount} ACTIVE</span></div>` +
+        `<div class="mb-bar-r">${aggParts.join('<span>·</span>')}</div>` +
+      `</div>` +
+      `<div class="mb-lanes ${colsCls}">${lanes.join('')}</div>` +
+      qHtml
+    );
+  };
+
+  [['mb-strip-1', true, monMode === 'monitor'], ['mb-strip-2', false, m2Mode === 'monitor']].forEach(([id, isCompact, isMon]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (!mb.showMulti || !isMon) {
+      el.hidden = true;
+      el.dataset.mbHtml = '';
+      if (el.innerHTML) el.innerHTML = '';
+      return;
+    }
+    el.hidden = false;
+    const html = buildHtml(isCompact);
+    if (el.dataset.mbHtml !== html) {
+      el.innerHTML = html;
+      el.dataset.mbHtml = html;
+      el.querySelectorAll('.mb-lane.active[data-slot-seq]').forEach(btn => {
+        btn.addEventListener('click', () => toggleSelectSlotSeq(btn.dataset.slotSeq));
+      });
+    }
+  });
+}
+
 function renderSessionViews() {
+  const mb = getMultiBatchState();
+  const pickedSlot = (selectedSlotSeq > 0)
+    ? mb.slots.find(s => Number(s.seq || 0) === selectedSlotSeq)
+    : null;
   const curTurn = demoMode
     ? { seq:42, active:true, phase:'generating', client:'pi', endpoint:'/v1/messages', model:'Swift-NemoChonk-95B-v5', active_lora:'slot1-dt-v4', prompt_tokens:42600, prefix_hit:38400, prefix_hit_ratio:90.1, reasoning_tokens:642, answer_tokens:318, live_decode_tps:296.8, spec_accept_pct:77.3, prompt_preview:'Tighten evict_planner.hpp watermark logic so Slot 2 stays warm during multi-file C++ refactors.', incoming_tools:[{name:'read_file',count:1,chars:4800},{name:'grep_search',count:1,chars:920}], reasoning:'1. Slot 1 stays frozen in arena 0.\n2. Raising watermark 0.85 -> 0.92 avoids premature spills.', content:'Updated should_evict_kv() watermark guard from 0.85f to 0.92f.', tool_calls:[] }
-    : (liveSession && liveSession.current);
+    : (pickedSlot || (liveSession && liveSession.current));
+  const multiHdr = (!demoMode && (mb.slots.length > 1 || mb.queued.length > 0))
+    ? `B=${mb.maxBatchSlots} · ${mb.slots.length}/${mb.maxBatchSlots} ACTIVE · Σ ${mb.aggDecTps.toFixed(1)} tok/s · Q:${mb.queued.length}`
+    : '';
 
   const t1 = document.getElementById('session-log');
   if (monMode === 'chat') {
@@ -5462,10 +5721,12 @@ function renderSessionViews() {
       t1.dataset.chatHtml = nextChat;
     }
   } else {
-    document.getElementById('crt-title-txt').textContent = curTurn
+    document.getElementById('crt-title-txt').textContent = multiHdr
+      ? `LIVE MONITOR · ${multiHdr}`
+      : (curTurn
 )MS_UI_16";
-        s += R"MS_UI_17(      ? `LIVE MONITOR · ${curTurn.client} · ${curTurn.endpoint} · #${curTurn.seq}`
-      : 'Waiting for a session';
+        s += R"MS_UI_17(        ? `LIVE MONITOR · ${curTurn.client} · ${curTurn.endpoint} · #${curTurn.seq}`
+        : 'Waiting for a session');
     if (curTurn) patchTurnDom(t1, curTurn, true, 'm1');
   }
   applyAutoScroll(t1);
@@ -5483,9 +5744,11 @@ function renderSessionViews() {
       t2.dataset.chatHtml = nextChat;
     }
   } else {
-    document.getElementById('m2-title-txt').textContent = curTurn
-      ? `2ND-MONITOR · ${curTurn.client} · ${curTurn.endpoint} · #${curTurn.seq}`
-      : 'Waiting for a session';
+    document.getElementById('m2-title-txt').textContent = multiHdr
+      ? `2ND-MONITOR · ${multiHdr}`
+      : (curTurn
+        ? `2ND-MONITOR · ${curTurn.client} · ${curTurn.endpoint} · #${curTurn.seq}`
+        : 'Waiting for a session');
     if (curTurn) patchTurnDom(t2, curTurn, false, 'm2');
   }
   applyAutoScroll(t2);
@@ -6139,6 +6402,7 @@ function renderAll() {
   renderLedgerStrips();
   renderDecensorSwitch();
   renderOpsdcControls();
+  renderMultiBatchStrips();
   renderSessionViews();
   renderTab3();
   renderSettings();

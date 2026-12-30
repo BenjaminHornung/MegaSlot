@@ -6,17 +6,29 @@
 // ============================================================================
 
 #include "pro7_ipc_protocol.hpp"
+#ifndef PRO7_CPU_TEST
 #include <hip/hip_runtime.h>
+#endif
 
 namespace hf {
 namespace pro7_sidecar {
 
 inline constexpr uint32_t kPro7GridCtas          = 60u;  // 1 CTA/CU on Vega20 (60 CUs)
 inline constexpr uint32_t kPro7BlockThreads       = 256u; // 4 x Wave64
-inline constexpr uint32_t kPro7MaxCandPerRow      = 16384u;
-inline constexpr uint32_t kPro7HistBins           = 2048u;
-inline constexpr uint32_t kPro7MaxActiveBlocks    = 131072u; // covers up to 8M tokens / 64
+// Monotonic IEEE-754 key. Collapse signed zero and rank NaNs last.
+PRO7_HD uint32_t pro7_score_key(float score) noexcept {
+    const uint32_t bits = pro7_f32_to_u32(score);
+    const uint32_t mag = bits & 0x7fffffffu;
+    if (mag > 0x7f800000u) return 0u;
+    if (!mag) return 0x80000000u;
+    return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+}
 
+PRO7_HD uint32_t pro7_visible(uint32_t past, uint32_t hot, uint32_t m, bool causal) noexcept {
+    return past - hot + (causal ? m + 1u : 0u);
+}
+
+#ifndef PRO7_CPU_TEST
 struct Pro7LayerDevicePtrs {
     uint8_t*    k4v2         = nullptr; // [max_tokens, 240]
     uint8_t*    idx_i4       = nullptr; // [max_tokens, 72]
@@ -39,15 +51,9 @@ struct Pro7DeviceState {
     uint32_t*    d_bar_cnt        = nullptr; // 2 x u32
     uint32_t*    d_bar_gen        = nullptr; // 1 x u32
     uint32_t*    d_layer_past_len = nullptr; // [8]
-    uint32_t*    d_active_blocks  = nullptr; // [kPro7MaxActiveBlocks]
-    uint32_t*    d_active_count   = nullptr; // [1]
-    uint32_t*    d_overflow_flag  = nullptr; // [1]
-    uint32_t*    d_hist           = nullptr; // [kMaxDecodeM * kPro7HistBins]
-    uint32_t*    d_cand_keys      = nullptr; // [kMaxDecodeM * kPro7MaxCandPerRow]
-    float*       d_cand_scores    = nullptr; // [kMaxDecodeM * kPro7MaxCandPerRow]
-    uint32_t*    d_cand_cnt       = nullptr; // [kMaxDecodeM]
+    uint32_t*    d_scores         = nullptr; // arena workspace, [M, max_tokens] ordered keys
+    uint32_t*    d_hist           = nullptr; // double-buffered [2, grid, 256] + active block count
     int32_t*     d_topk_ids       = nullptr; // [kMaxDecodeM * kMaxTopK]
-    float*       d_topk_scores    = nullptr; // [kMaxDecodeM * kMaxTopK]
     float*       d_split_m        = nullptr; // [kPro7GridCtas * kQHeads]
     float*       d_split_l        = nullptr; // [kPro7GridCtas * kQHeads]
     float*       d_split_o        = nullptr; // [kPro7GridCtas * kQHeads * kHeadDim]
@@ -125,5 +131,6 @@ hipError_t launch_pro7_box64_build(
     uint32_t       blk_count,
     hipStream_t    stream);
 
+#endif
 } // namespace pro7_sidecar
 } // namespace hf

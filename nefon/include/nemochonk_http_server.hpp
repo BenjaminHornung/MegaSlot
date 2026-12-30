@@ -1000,6 +1000,14 @@ private:
 //   - safe preemptible Background generation (entering High/Normal signals the active
 //     Background holder's atomic cancel flag; cleared safely on release before return),
 //   - clean cancellation if a queued client disconnects before receiving its slot.
+struct PriorityTurnGateQueueMeta {
+    uint64_t req_id = 0;
+    std::string session_id;
+    std::string client;
+    std::string effort;
+    size_t prompt_tokens = 0;
+};
+
 class PriorityTurnGate {
 public:
     struct QueueCounts {
@@ -1008,6 +1016,8 @@ public:
         size_t background = 0;
         size_t total() const noexcept { return high + normal + background; }
     };
+
+    using QueueMeta = PriorityTurnGateQueueMeta;
 
     struct QueuePolicy {
         bool prefill_srpt = true;
@@ -1085,9 +1095,10 @@ public:
                   int poll_ms = 25,
                   bool allow_after_stop = false,
                   std::atomic<bool>* preempt_flag = nullptr,
-                  uint32_t work_hint = 0)
+                  uint32_t work_hint = 0,
+                  QueueMeta queue_meta = {})
     {
-        return acquire_impl(prio, cancel_check, /*has_timeout=*/false, 0, poll_ms, allow_after_stop, preempt_flag, work_hint);
+        return acquire_impl(prio, cancel_check, /*has_timeout=*/false, 0, poll_ms, allow_after_stop, preempt_flag, work_hint, std::move(queue_meta));
     }
 
     Lease acquire_for(RequestPriority prio,
@@ -1096,9 +1107,10 @@ public:
                       int poll_ms = 25,
                       bool allow_after_stop = false,
                       std::atomic<bool>* preempt_flag = nullptr,
-                      uint32_t work_hint = 0)
+                      uint32_t work_hint = 0,
+                      QueueMeta queue_meta = {})
     {
-        return acquire_impl(prio, cancel_check, /*has_timeout=*/true, std::max(0, timeout_ms), poll_ms, allow_after_stop, preempt_flag, work_hint);
+        return acquire_impl(prio, cancel_check, /*has_timeout=*/true, std::max(0, timeout_ms), poll_ms, allow_after_stop, preempt_flag, work_hint, std::move(queue_meta));
     }
 
     void notify_stop() {
@@ -1118,6 +1130,33 @@ public:
         return c;
     }
 
+    std::vector<LiveSessionMonitor::QueuedRequestInfo> queued_snapshot() const {
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<LiveSessionMonitor::QueuedRequestInfo> out;
+        std::vector<const Waiter*> sorted;
+        std::lock_guard<std::mutex> lk(mtx_);
+        sorted.reserve(waiters_.size());
+        for (const Waiter* w : waiters_) sorted.push_back(w);
+        std::sort(sorted.begin(), sorted.end(), [](const Waiter* a, const Waiter* b) {
+            if (a->prio != b->prio) return static_cast<int>(a->prio) < static_cast<int>(b->prio);
+            return a->seq < b->seq;
+        });
+        out.reserve(sorted.size());
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            const Waiter* w = sorted[i];
+            LiveSessionMonitor::QueuedRequestInfo qi;
+            qi.req_id = w->meta.req_id;
+            qi.session_id = w->meta.session_id;
+            qi.client = w->meta.client;
+            qi.effort = w->meta.effort;
+            qi.queue_position = i + 1;
+            qi.waiting_s = std::max(0.0, std::chrono::duration<double>(now - w->enqueued_at).count());
+            qi.prompt_tokens = w->meta.prompt_tokens;
+            out.push_back(std::move(qi));
+        }
+        return out;
+    }
+
 private:
     Lease acquire_impl(RequestPriority prio,
                        const std::function<bool()>& cancel_check,
@@ -1126,7 +1165,8 @@ private:
                        int poll_ms,
                        bool allow_after_stop,
                        std::atomic<bool>* preempt_flag,
-                       uint32_t work_hint)
+                       uint32_t work_hint,
+                       QueueMeta queue_meta)
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         std::unique_lock<std::mutex> lk(mtx_);
@@ -1161,6 +1201,7 @@ private:
         w.preempt_flag = (prio == RequestPriority::Background) ? preempt_flag : nullptr;
         w.enqueued_at = std::chrono::steady_clock::now();
         w.work_hint = work_hint;          // Astra #11: assigned before the waiter is published under mtx_
+        w.meta = std::move(queue_meta);
         w.granted = false;
         waiters_.push_back(&w);
 
@@ -1212,6 +1253,7 @@ private:
         std::chrono::steady_clock::time_point enqueued_at{};
         bool granted = false;
         uint32_t work_hint = 0; // remaining prefill tokens; 0 = unknown -> FIFO
+        QueueMeta meta;
     };
 
     void erase_waiter_locked(Waiter* target) {
@@ -2970,6 +3012,11 @@ inline int resolve_max_identical_tool_calls_from_env() noexcept {
     return static_cast<int>(std::clamp<long>(v, 2L, 16L));
 }
 
+bool is_valid_tool_call_name(std::string_view name, const nlohmann::json* tools = nullptr);
+void parse_mistral5_response(const std::string& raw, std::string& reasoning, std::string& clean,
+                             nlohmann::json& calls, const std::string& prefix,
+                             const nlohmann::json* tools);
+
 // PR 2: Lightweight streaming [TOOL_CALLS] flood & duplicate guard.
 // Invoked in run_generation::emit_one AFTER on_token so the closing '}' of the
 // last valid call still reaches SSE cleanly (never aborts with HTTP 503).
@@ -2985,6 +3032,7 @@ struct ToolCallFloodGuard {
         NonParallel,
     };
 
+    const nlohmann::json* allowed_tools = nullptr;
     int max_total_calls = 16;
     int max_identical_calls = 3;
     bool allow_parallel = true;
@@ -3049,8 +3097,8 @@ struct ToolCallFloodGuard {
         buf.append(piece.data(), piece.size());
 
         auto record_completed = [&](std::string_view fn_raw, std::string_view args_raw) -> StopReason {
-            const std::string fn = trim_ascii_ws(std::string(fn_raw));
-            if (fn.empty()) return StopReason::None;
+            if (!is_valid_tool_call_name(fn_raw, allowed_tools)) return StopReason::None;
+            const std::string fn(fn_raw);
             ++total_calls;
             const std::string key = canonical_key(fn, args_raw);
             const int cnt = ++identical_counts[key];
@@ -3200,12 +3248,26 @@ public:
             size_t args_pos = buf_.find(kArgs, kTc.size());
             if (next_tc_early != std::string::npos &&
                 (args_pos == std::string::npos || next_tc_early < args_pos)) {
-                // Empty-argument call ("[TOOL_CALLS]name" with no [ARGS]) closed by next [TOOL_CALLS].
-                emit_parsed_block(buf_.substr(0, next_tc_early) + "[ARGS]</s>", on_content, on_tool);
+                const auto name = std::string_view(buf_).substr(kTc.size(), next_tc_early - kTc.size());
+                if (is_valid_tool_call_name(name, &tools_)) {
+                    emit_parsed_block(buf_.substr(0, next_tc_early) + "</s>", on_content, on_tool);
+                } else if (!name.empty()) {
+                    on_content(std::string(name));
+                }
                 buf_.erase(0, next_tc_early);
                 continue;
             }
             if (args_pos == std::string::npos) {
+                // Release invalid prose immediately, retaining any split marker in the scanner.
+                const auto tail = std::string_view(buf_).substr(kTc.size());
+                const auto bracket = tail.find('[');
+                if ((!tail.empty() && !is_valid_tool_call_name(tail.substr(0, bracket))) ||
+                    (bracket != tail.npos && !kArgs.starts_with(tail.substr(bracket)) &&
+                     !kTc.starts_with(tail.substr(bracket)))) {
+                    buf_.erase(0, kTc.size());
+                    in_call_ = false;
+                    continue;
+                }
                 break;
             }
 
@@ -9540,6 +9602,11 @@ public:
         bool has_tools = false;
         bool start_in_think = false;
         std::string session_key;
+        LiveSessionMonitor* live_monitor = nullptr;
+        uint64_t live_turn_seq = 0;
+        std::string session_id;
+        std::string client_name;
+        std::string effort;
         RequestEffortPlan effort_plan;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
@@ -9684,6 +9751,37 @@ public:
     bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
     int active_slot_count() const noexcept { return active_slot_count_.load(std::memory_order_relaxed); }
 
+    std::vector<LiveSessionMonitor::QueuedRequestInfo> queued_snapshot() const {
+        const auto now = Clock::now();
+        std::vector<LiveSessionMonitor::QueuedRequestInfo> out;
+        std::lock_guard<std::mutex> lk(mu_);
+        out.reserve(waiting_jobs_snapshot_.size() + pending_.size());
+        for (const auto& e : waiting_jobs_snapshot_) {
+            LiveSessionMonitor::QueuedRequestInfo qi;
+            qi.req_id = e.req_id;
+            qi.session_id = e.session_id;
+            qi.client = e.client;
+            qi.effort = e.effort;
+            qi.prompt_tokens = e.prompt_tokens;
+            qi.waiting_s = std::max(0.0, std::chrono::duration<double>(now - e.enq_tp).count());
+            out.push_back(std::move(qi));
+        }
+        for (const auto& p : pending_) {
+            LiveSessionMonitor::QueuedRequestInfo qi;
+            qi.req_id = p.req.rid;
+            qi.session_id = p.req.session_id;
+            qi.client = p.req.client_name;
+            qi.effort = p.req.effort;
+            qi.prompt_tokens = p.req.prompt.size();
+            qi.waiting_s = std::max(0.0, std::chrono::duration<double>(now - p.enq_tp).count());
+            out.push_back(std::move(qi));
+        }
+        for (size_t i = 0; i < out.size(); ++i) {
+            out[i].queue_position = i + 1;
+        }
+        return out;
+    }
+
     void active_lora_cohort_snapshot(bool& out_locked, std::string& out_stack_id) const {
         std::lock_guard<std::mutex> lk(mu_);
         out_locked = lora_cohort_guard_.locked();
@@ -9794,6 +9892,7 @@ private:
         Clock::time_point decode_start_tp{};
         Clock::time_point stalled_since{};
         size_t stalled_depth = 0;
+        size_t cow_prefix_hit = 0;
         uint64_t steps = 0;
         uint64_t spec_steps = 0;
         uint64_t spec_verified = 0;
@@ -9837,11 +9936,21 @@ private:
     Options opt_;
     HeteroBatchScheduler scheduler_;
 
+    struct QueuedEntry {
+        uint64_t req_id = 0;
+        std::string session_id;
+        std::string client;
+        std::string effort;
+        size_t prompt_tokens = 0;
+        Clock::time_point enq_tp{};
+    };
+
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<bool> stop_{false};
     std::atomic<int> active_slot_count_{0};
     std::deque<Pending> pending_;
+    std::vector<QueuedEntry> waiting_jobs_snapshot_;
     std::unordered_set<std::shared_ptr<SlotMailbox>> live_mailboxes_;
     bool lora_phase_locked_ = false;
     bool lora_expect_think_ = false;
@@ -10022,13 +10131,35 @@ private:
         return false;
     }
 
+    void publish_waiting_jobs() {
+        std::vector<QueuedEntry> snap;
+        snap.reserve(jobs_.size());
+        for (const auto& kv : jobs_) {
+            const auto& p = kv.second;
+            snap.push_back(QueuedEntry{
+                p.req.rid, p.req.session_id, p.req.client_name, p.req.effort,
+                p.req.prompt.size(), p.enq_tp});
+        }
+        std::sort(snap.begin(), snap.end(), [](const QueuedEntry& a, const QueuedEntry& b) {
+            return a.enq_tp < b.enq_tp;
+        });
+        std::lock_guard<std::mutex> lk(mu_);
+        waiting_jobs_snapshot_ = std::move(snap);
+    }
+
     void take_pending_snapshot(bool stamp_wait_from_enqueue) {
         std::deque<Pending> incoming;
         const auto snap_tp = Clock::now();
         {
             std::lock_guard<std::mutex> lk(mu_);
             incoming.swap(pending_);
+            for (const auto& p : incoming) {
+                waiting_jobs_snapshot_.push_back(QueuedEntry{
+                    p.req.rid, p.req.session_id, p.req.client_name, p.req.effort,
+                    p.req.prompt.size(), p.enq_tp});
+            }
         }
+        bool changed = !incoming.empty();
         for (auto& p : incoming) {
             if (!p.mailbox || stop_.load(std::memory_order_acquire) ||
                 p.mailbox->abort_requested() || p.mailbox->stop_requested()) {
@@ -10063,6 +10194,7 @@ private:
             jobs_.emplace(rid, std::move(p));
             scheduler_.enqueue(rid, prompt_tokens, prio, enq_tp, std::move(sk));
         }
+        if (changed) publish_waiting_jobs();
     }
 
     bool maybe_preempt_for_pending() {
@@ -10146,10 +10278,14 @@ private:
             s->early_exit.entropy_steps = job.req.think_exit_steps;
             s->early_exit.think_close_id = s->think_close_id;
             s->req = std::move(job.req);
+            if (s->req.live_monitor && s->req.live_turn_seq > 0) {
+                s->req.live_monitor->assign_slot(s->req.live_turn_seq, slot, /*mark_prefill=*/false);
+            }
             active_[static_cast<size_t>(slot)] = std::move(s);
             refresh_active_count();
             progress = true;
         }
+        if (progress) publish_waiting_jobs();
         return progress;
     }
 
@@ -10277,6 +10413,9 @@ private:
             return true;
         }
         s.prefill_start_tp = Clock::now();
+        if (s.req.live_monitor && s.req.live_turn_seq > 0) {
+            s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, 0);
+        }
         try {
             backend_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
         } catch (const std::exception& e) {
@@ -10304,6 +10443,9 @@ private:
         backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
         notify_slot_decensor_think(slot, s.in_think);
         notify_slot_v4_skip(slot, s.req.effort_plan.effective_effort == "none");
+        if (s.req.live_monitor && s.req.live_turn_seq > 0) {
+            s.req.live_monitor->mark_prefill_done(s.req.live_turn_seq, 0, s.prefill_ms, s.in_think);
+        }
         scheduler_.complete_prefill(slot);
         scheduler_.mark_decoding(slot);
         return true;
@@ -10371,7 +10513,11 @@ private:
 
             const auto t0 = Clock::now();
             for (int slot : cand_slots) {
-                active_[static_cast<size_t>(slot)]->prefill_start_tp = t0;
+                ActiveSlot& cs = *active_[static_cast<size_t>(slot)];
+                cs.prefill_start_tp = t0;
+                if (cs.req.live_monitor && cs.req.live_turn_seq > 0) {
+                    cs.req.live_monitor->mark_prefill_base(cs.req.live_turn_seq, 0);
+                }
             }
             std::unordered_map<int, std::string> fail_err;
             auto is_failed = [&](int slot) -> bool {
@@ -10414,6 +10560,16 @@ private:
                     try {
                         backend_.copy_slot_prefix_from(
                             step.src_slot_id, step.slot_id, static_cast<int>(step.end_tok));
+                        ActiveSlot& fs = *active_[static_cast<size_t>(step.slot_id)];
+                        fs.cow_prefix_hit = static_cast<size_t>(step.end_tok);
+                        if (fs.req.live_monitor && fs.req.live_turn_seq > 0) {
+                            fs.req.live_monitor->update_prefill_progress(
+                                fs.req.live_turn_seq, 0,
+                                fs.req.prompt.size() > static_cast<size_t>(step.end_tok)
+                                    ? (fs.req.prompt.size() - 1u - static_cast<size_t>(step.end_tok))
+                                    : 0u,
+                                fs.cow_prefix_hit, /*update_prefix_hit=*/true);
+                        }
                     } catch (const std::exception& e) {
                         backend_.record_batch_failure();
                         fail_err[step.slot_id] = e.what();
@@ -10429,6 +10585,11 @@ private:
                             active_[static_cast<size_t>(step.slot_id)]->req.prompt.data(),
                             static_cast<int>(step.start_tok),
                             static_cast<int>(step.end_tok));
+                        ActiveSlot& fs = *active_[static_cast<size_t>(step.slot_id)];
+                        if (fs.req.live_monitor && fs.req.live_turn_seq > 0) {
+                            fs.req.live_monitor->update_prefill_progress(
+                                fs.req.live_turn_seq, static_cast<size_t>(step.end_tok));
+                        }
                     } catch (const std::exception& e) {
                         backend_.record_batch_failure();
                         fail_err[step.slot_id] = e.what();
@@ -10462,6 +10623,10 @@ private:
                 backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
                 notify_slot_decensor_think(slot, s.in_think);
                 notify_slot_v4_skip(slot, s.req.effort_plan.effective_effort == "none");
+                if (s.req.live_monitor && s.req.live_turn_seq > 0) {
+                    s.req.live_monitor->mark_prefill_done(
+                        s.req.live_turn_seq, s.cow_prefix_hit, s.prefill_ms, s.in_think);
+                }
                 scheduler_.complete_prefill(slot);
                 scheduler_.mark_decoding(slot);
             }
@@ -10491,8 +10656,7 @@ private:
         if (!s.think_enabled) return;
         if (tok == s.think_open_id) {
             s.in_think = true;
-        } else if (tok == s.think_close_id ||
-                   (s.tool_calls_id >= 0 && s.in_think && tok == s.tool_calls_id)) {
+        } else if (tok == s.think_close_id) {
             s.in_think = false;
         } else if (s.in_think && !is_forced) {
             ++s.think_used;
@@ -10727,9 +10891,16 @@ private:
                     const int n_em = std::max(1, std::min(4, v_res.n_emitted[b]));
                     const int dk_r = std::max(0, draft_res.draft_k[b]);
                     if (slot_max_k[static_cast<size_t>(b)] > 0) {
+                        const int n_acc = std::clamp(v_res.n_accepted[b], 0, dk_r);
                         s.spec_steps += 1;
                         s.spec_verified += static_cast<uint64_t>(dk_r);
-                        s.spec_accepted += static_cast<uint64_t>(std::clamp(v_res.n_accepted[b], 0, dk_r));
+                        s.spec_accepted += static_cast<uint64_t>(n_acc);
+                        if (s.req.live_monitor && s.req.live_turn_seq > 0 && dk_r > 0) {
+                            s.req.live_monitor->record_spec_step(
+                                s.req.live_turn_seq,
+                                static_cast<size_t>(dk_r),
+                                static_cast<size_t>(n_acc));
+                        }
                     }
                     s.suffix_len += n_em;
                     if (v_res.mtp_ok) {
@@ -11012,10 +11183,13 @@ private:
         refresh_active_count();
         if (!requeue.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
+            waiting_jobs_snapshot_.clear();
             while (!requeue.empty()) {
                 pending_.push_front(std::move(requeue.back()));
                 requeue.pop_back();
             }
+        } else {
+            publish_waiting_jobs();
         }
     }
 
@@ -11043,6 +11217,7 @@ private:
         }
         live_mailboxes_.clear();
         pending_.clear();
+        waiting_jobs_snapshot_.clear();
         lora_cohort_guard_.reset();
     }
 
@@ -11399,6 +11574,7 @@ private:
         std::string* out_reject_reason = nullptr);
     void stop_hetero_batch_runner();
     std::shared_ptr<HeteroBatchRunner> ensure_hetero_batch_runner();
+    std::vector<LiveSessionMonitor::QueuedRequestInfo> collect_queued_snapshot() const;
     void record_batch_row_stats(const BatchCoalesceJob& job,
                                 const NemoChonkGenResult& res,
                                 size_t actual_reused,
