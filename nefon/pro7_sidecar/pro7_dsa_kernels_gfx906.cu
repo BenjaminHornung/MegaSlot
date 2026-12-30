@@ -42,6 +42,18 @@ __device__ __forceinline__ void pro7_sleep_1() noexcept {
 #endif
 }
 
+__device__ __forceinline__ void pro7_sleep_32() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_sleep 32" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pro7_sleep_127() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_sleep 127" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ uint64_t pro7_sys_load_u64_acq(const uint64_t* p) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
     return __scoped_atomic_load_n(const_cast<uint64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -352,6 +364,43 @@ __device__ __forceinline__ float pro7_score_tok_i4_sdot4_fp16q(
     return total;
 }
 
+// Fast LDS-staged Q8 sdot4 scorer (zero PCIe coherent reads, zero redundant Q quantization).
+__device__ __forceinline__ float pro7_score_tok_i4_sdot4_q8_lds(
+    const uint8_t* row72,
+    const int8_t*  q_idx_i8,  // [4, 128] in LDS (16B aligned)
+    const float*   q_sc_16,   // [4, 4] in LDS
+    const float*   w_row) noexcept // [4] in LDS
+{
+    const uint32_t s01 = *reinterpret_cast<const uint32_t*>(row72 + 64);
+    const uint32_t s23 = *reinterpret_cast<const uint32_t*>(row72 + 68);
+    const float g_sc[4] = {
+        pro7_fp16_to_f32(static_cast<uint16_t>(s01 & 0xFFFFu)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s01 >> 16)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s23 & 0xFFFFu)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s23 >> 16)),
+    };
+
+    float total = 0.0f;
+    for (uint32_t h = 0; h < kIdxHeads; ++h) {
+        const int8_t* qh = q_idx_i8 + h * kIdxDim;
+        float hdot = 0.0f;
+        for (int g = 0; g < 4; ++g) {
+            const int gbase = g * 32;
+            int32_t acc = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t k_u16 = *reinterpret_cast<const uint16_t*>(row72 + g * 16 + j * 2);
+                const int32_t k4 = pro7_unpack_4nib_to_i8x4(k_u16);
+                const int32_t q4 = *reinterpret_cast<const int32_t*>(qh + gbase + j * 4);
+                acc = pro7_sdot4(q4, k4, acc);
+            }
+            hdot = fmaf(static_cast<float>(acc), g_sc[g] * (0.5f * q_sc_16[h * 4u + g]), hdot);
+        }
+        total = fmaf(w_row[h], fmaxf(0.0f, hdot), total);
+    }
+    return total;
+}
+
 // Compute one token's INT4 DSA score using Q12 3-slice Horner v_dot8_u32_u4 (zero K unpacking!).
 // q_i12 in [-2047..2047] -> q_u12 = q_i12 + 2048 = 256*q_hi + 16*q_mid + q_lo.
 // sum q_i12*(u - 7.5) = (256*I_hi + 16*I_mid + I_lo) - 2048*sum(u) - 7.5*sum(q_i12).
@@ -514,8 +563,10 @@ __device__ __forceinline__ void pro7_load_kv4_lane(
     const uint16_t k_word = *reinterpret_cast<const uint16_t*>(base + lane * 2);
     const uint8_t  v_byte = base[128 + lane];
     if (use_eden) {
-        const float ks = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 192));
-        const float vs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 208));
+        float ks = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 192));
+        float vs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 208));
+        if (!isfinite(ks)) ks = 0.0f;
+        if (!isfinite(vs)) vs = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             k_out[i] = pro7_lloyd4((k_word >> (i * 4)) & 0xFu) * ks;
@@ -523,9 +574,12 @@ __device__ __forceinline__ void pro7_load_kv4_lane(
         }
     } else {
         const int g = lane >> 3; // 8 groups of 32 dims -> 8 lanes per group
-        const float ks = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 192 + g * 2));
-        const float vs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 208 + g * 2));
-        const float vz = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 224 + g * 2));
+        float ks = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 192 + g * 2));
+        float vs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 208 + g * 2));
+        float vz = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 224 + g * 2));
+        if (!isfinite(ks)) ks = 0.0f;
+        if (!isfinite(vs)) vs = 0.0f;
+        if (!isfinite(vz)) vz = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             k_out[i] = (static_cast<float>((k_word >> (i * 4)) & 0xFu) - 8.0f) * ks;
@@ -548,6 +602,11 @@ __device__ __forceinline__ void pro7_grid_barrier(uint32_t* d_bar_cnt, uint32_t&
             if (++spins > 16u) pro7_sleep_1();
         }
     }
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Vega20 (gfx906) fix: invalidate ALL L1 TCP lines (including non-volatile global reads of
+    // d_active_blocks, d_cand_*, d_topk_*, d_split_*, k4v2, idx_i4), not just volatile/glc lines.
+    asm volatile("s_waitcnt vmcnt(0)\n\tbuffer_wbinvl1" ::: "memory");
+#endif
     __syncthreads();
 }
 
@@ -556,6 +615,7 @@ __device__ __forceinline__ void pro7_sparse_mqa_split_work(
     uint32_t        m_row,
     uint32_t        split_id,
     uint32_t        n_splits,
+    uint32_t        layer_idx,
     uint32_t        topk,
     const uint16_t* q_row_fp16,     // [16, 256]
     const int32_t*  topk_ids_row,   // [topk]
@@ -577,6 +637,7 @@ __device__ __forceinline__ void pro7_sparse_mqa_split_work(
     const uint32_t chunk = (topk + n_splits - 1u) / n_splits;
     const uint32_t beg = split_id * chunk;
     const uint32_t end = (beg + chunk < topk) ? (beg + chunk) : topk;
+    const bool use_eden = (flags & kPro7FlagEden) != 0u;
 
     constexpr float kInvSqrtD = 1.0f / 16.0f;
     uint32_t local_hits = 0u;
@@ -587,7 +648,16 @@ __device__ __forceinline__ void pro7_sparse_mqa_split_work(
         float qv[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            qv[i] = pro7_fp16_to_f32(qh[lane * 4 + i]);
+            qv[i] = pro7_fp16_to_f32(qh[lane * 4 + i]) * kInvSqrtD;
+        }
+        // P0 EDEN parity: q . (D_k * H_norm * k_hat_rot) == (H_norm * D_k * q) . k_hat_rot
+        // (matches XTX dsa_sparse_mqa_k4v2_eden_d256_* kernels 1:1).
+        if (use_eden) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qv[i] *= pro7_rademacher_sign(layer_idx, kEdenRoleKey, static_cast<uint32_t>(lane * 4 + i));
+            }
+            pro7_wave64_fwht256_inplace(qv, lane);
         }
 
         float m_loc = -3.402823466e+38f;
@@ -607,7 +677,7 @@ __device__ __forceinline__ void pro7_sparse_mqa_split_work(
             float dot = 0.0f;
 #pragma unroll
             for (int i = 0; i < 4; ++i) dot = fmaf(qv[i], kv[i], dot);
-            dot = pro7_wave64_sum(dot) * kInvSqrtD;
+            dot = pro7_wave64_sum(dot);
 
             const float mn = fmaxf(m_loc, dot);
             const float corr = (l_loc > 0.0f) ? expf(m_loc - mn) : 0.0f;
@@ -735,6 +805,41 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
         return;
     }
 
+    // Stage q_idx_fp16, w_proj, and pre-quantized Q8 into LDS once per DsaDecodeStep so the
+    // inner 27K..6.2M-token scan issues ZERO uncached hipHostMallocCoherent PCIe reads!
+    alignas(16) __shared__ uint16_t s_q_idx_fp16[kMaxDecodeM * kIdxHeads * kIdxDim];
+    alignas(16) __shared__ int8_t   s_q8[kMaxDecodeM * kIdxHeads * kIdxDim];
+    __shared__ float s_q_sc[kMaxDecodeM * kIdxHeads * 4u];
+    __shared__ float s_w[kMaxDecodeM * kIdxHeads];
+    const uint32_t q_idx_elems = M * kIdxHeads * kIdxDim;
+    for (uint32_t i = threadIdx.x; i < q_idx_elems; i += blockDim.x) {
+        s_q_idx_fp16[i] = q_idx[i];
+    }
+    if (threadIdx.x < M * kIdxHeads) {
+        s_w[threadIdx.x] = w_proj[threadIdx.x];
+    }
+    __syncthreads();
+    const bool use_q12 = (eff_flags & kPro7FlagQ12Udot8) != 0u;
+    if (!use_q12) {
+        const uint32_t total_groups = M * kIdxHeads * 4u; // <= 128 groups
+        for (uint32_t grp = threadIdx.x; grp < total_groups; grp += blockDim.x) {
+            const uint32_t base = grp * 32u;
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                amax = fmaxf(amax, fabsf(pro7_fp16_to_f32(s_q_idx_fp16[base + i])));
+            }
+            const float q_sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+            const float inv_sc = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
+            s_q_sc[grp] = q_sc;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                int32_t qi = static_cast<int32_t>(rintf(pro7_fp16_to_f32(s_q_idx_fp16[base + i]) * inv_sc));
+                qi = (qi > 127) ? 127 : ((qi < -127) ? -127 : qi);
+                s_q8[base + i] = static_cast<int8_t>(qi);
+            }
+        }
+        __syncthreads();
+    }
+
     // Initialize running per-row top-k min-heaps (d_hist[0..M-1] = heap_sz, d_hist[kMaxDecodeM] = total_act_blks).
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         *st->d_active_count = 0u;
@@ -763,7 +868,6 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
     constexpr uint32_t kChunkBlocks = kPro7MaxCandPerRow / kBoxBlockSize; // 256 blocks = 16,384 tokens
     const uint32_t n_blocks = (eff_past + kBoxBlockSize - 1u) / kBoxBlockSize;
     const bool use_box64 = ((eff_flags & kPro7FlagBox64) != 0u) && lp->box64_meta && lp->box64_minmax && (n_blocks > 0u);
-    const bool use_q12 = (eff_flags & kPro7FlagQ12Udot8) != 0u;
     const float extra_q_rel = use_q12 ? (1.0f / 2047.0f) : (1.0f / 127.0f);
     const uint32_t tid_g = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride_g = gridDim.x * blockDim.x;
@@ -802,8 +906,8 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
                     for (uint32_t m = 0; m < M; ++m) {
                         const float tau_m = st->d_topk_scores[m * kMaxTopK];
                         const float ub = pro7_box64_block_ub_0fn(
-                            q_idx + uint64_t{m} * kIdxHeads * kIdxDim,
-                            w_proj + uint64_t{m} * kIdxHeads,
+                            s_q_idx_fp16 + uint64_t{m} * kIdxHeads * kIdxDim,
+                            s_w + uint64_t{m} * kIdxHeads,
                             meta, mm, extra_q_rel);
                         if (ub >= tau_m) { keep = true; break; }
                     }
@@ -830,9 +934,11 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
                 for (uint32_t m = 0; m < M; ++m) {
                     const float sc = use_q12
                         ? pro7_score_tok_i4_q12_udot8_fp16q(
-                              row72, q_idx + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads)
-                        : pro7_score_tok_i4_sdot4_fp16q(
-                              row72, q_idx + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads);
+                              row72, s_q_idx_fp16 + uint64_t{m} * kIdxHeads * kIdxDim, s_w + uint64_t{m} * kIdxHeads)
+                        : pro7_score_tok_i4_sdot4_q8_lds(
+                              row72, s_q8 + uint64_t{m} * kIdxHeads * kIdxDim,
+                              s_q_sc + uint64_t{m} * kIdxHeads * 4u,
+                              s_w + uint64_t{m} * kIdxHeads);
                     if (st->d_hist[m] >= topk && sc <= st->d_topk_scores[m * kMaxTopK]) continue;
                     const uint32_t slot = atomicAdd(&st->d_cand_cnt[m], 1u);
                     if (slot < kPro7MaxCandPerRow) {
@@ -903,7 +1009,7 @@ __device__ __forceinline__ void pro7_exec_dsa_decode_coop(
         const uint32_t m = blockIdx.x / n_splits;
         const uint32_t s = blockIdx.x % n_splits;
         pro7_sparse_mqa_split_work(
-            m, s, n_splits, topk,
+            m, s, n_splits, L, topk,
             q_attn + uint64_t{m} * kQHeads * kHeadDim,
             st->d_topk_ids + m * kMaxTopK,
             lp->k4v2, lp->pin_bitmap, lp->sp_index, lp->skv_pool,
@@ -945,16 +1051,19 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
     const Pro7DeviceState* st,
     uint64_t               qo_slab_bytes,
     uint64_t               append_slab_bytes,
-    uint32_t               dual_k8v8)
+    uint32_t               dual_k8v8,
+    uint64_t               idle_backoff_ticks)
 {
     uint64_t my_epoch = 0ull;
     uint32_t local_gen = 0u;
     uint64_t cmd_head = 0ull;
     uint64_t rsp_tail = 0ull;
+    const uint64_t deep_idle_ticks = idle_backoff_ticks * 10ull; // 50 ms when idle_backoff_ticks = 5 ms
 
     while (true) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             uint32_t spins = 0u;
+            const uint64_t idle_t0 = (idle_backoff_ticks > 0ull) ? pro7_memrealtime() : 0ull;
             bool stopped = false;
             while (pro7_sys_load_u64_acq(&d_mailbox->gpu_cmd_tail) == cmd_head) {
                 if (pro7_sys_load_u32_acq(&d_mailbox->stop_flag) != 0u) {
@@ -963,6 +1072,17 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
                     pro7_agent_store_u64_rel(st->d_epoch, my_epoch + 1ull);
                     stopped = true;
                     break;
+                }
+                if (idle_backoff_ticks > 0ull && spins == 0u) {
+                    const uint64_t idle_dt = pro7_memrealtime() - idle_t0;
+                    if (idle_dt >= deep_idle_ticks) {
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) pro7_sleep_127(); // ~19 us max wake, >100x less PCIe traffic
+                        continue;
+                    } else if (idle_dt >= idle_backoff_ticks) {
+                        pro7_sleep_32(); // ~1.2 us sleep, ~10x less PCIe traffic
+                        continue;
+                    }
                 }
                 if (++spins >= 64u) {
                     pro7_sleep_2();
@@ -981,7 +1101,18 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
             }
         } else if (threadIdx.x == 0) {
             uint32_t spins = 0u;
+            const uint64_t idle_t0 = (idle_backoff_ticks > 0ull) ? pro7_memrealtime() : 0ull;
             while (pro7_agent_load_u64_acq(st->d_epoch) == my_epoch) {
+                if (idle_backoff_ticks > 0ull && spins == 0u) {
+                    const uint64_t idle_dt = pro7_memrealtime() - idle_t0;
+                    if (idle_dt >= deep_idle_ticks) {
+                        pro7_sleep_127(); // ~4.7 us max wake; zero lag behind WG0
+                        continue;
+                    } else if (idle_dt >= idle_backoff_ticks) {
+                        pro7_sleep_32();
+                        continue;
+                    }
+                }
                 if (++spins >= 64u) {
                     pro7_sleep_1();
                     spins = 0u;
@@ -1118,6 +1249,88 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel
                         const uint32_t b1 = (cmd_past + n_tok - 1u) >> 6;
                         for (uint32_t b = b0 + tid_g; b <= b1 && b < lp->n_blocks; b += stride_g) {
                             lp->box64_meta[b].g_scale_flags[1] |= kBoxFlagMutable;
+                        }
+                        // Ensure newly written idx_i4 rows are visible to all CTAs, then build full
+                        // 64-token Box64 blocks inline so cold-block pruning actually activates!
+                        const uint32_t b_full_end = (cmd_past + n_tok) >> 6;
+                        if (lp->box64_minmax && b_full_end > b0) {
+                            pro7_grid_barrier(st->d_bar_cnt, local_gen);
+                            __shared__ uint32_t s_b64_bad;
+                            __shared__ float    s_b64_gm[4];
+                            const uint32_t d = threadIdx.x;
+                            const uint32_t g = d >> 5;
+                            for (uint32_t blk = b0 + blockIdx.x; blk < b_full_end && blk < lp->n_blocks; blk += gridDim.x) {
+                                if (d == 0u) s_b64_bad = 0u;
+                                if (d < 4u) s_b64_gm[d] = 0.0f;
+                                __syncthreads();
+                                const uint32_t tok_lo = blk * kBoxBlockSize;
+                                float lo = 3.402823466e+38f, hi = -3.402823466e+38f, gm_loc = 0.0f;
+                                uint32_t bad_loc = 0u;
+                                if (d < kIdxDim) {
+                                    for (uint32_t t = tok_lo; t < tok_lo + kBoxBlockSize; ++t) {
+                                        const uint8_t* kr = lp->idx_i4 + uint64_t{t} * kIdxI4RowBytes;
+                                        const float gs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(kr + 64 + g * 2));
+                                        if (!isfinite(gs) || gs < 0.0f || gs > 65504.0f) { bad_loc = 1u; break; }
+                                        gm_loc = fmaxf(gm_loc, gs);
+                                        const uint8_t byte = kr[d >> 1];
+                                        const uint32_t nib = (d & 1u) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+                                        const float kv = (static_cast<float>(nib) - 7.5f) * gs;
+                                        lo = fminf(lo, kv);
+                                        hi = fmaxf(hi, kv);
+                                    }
+                                    if (bad_loc) atomicOr(&s_b64_bad, 1u);
+                                    if ((d & 31u) == 0u) s_b64_gm[g] = gm_loc;
+                                }
+                                __syncthreads();
+                                const uint16_t sfl = (blk == 0u) ? kBoxFlagSinkPin : 0u;
+                                if (d < kIdxDim) {
+                                    if (s_b64_bad) {
+                                        lp->box64_minmax[uint64_t{blk} * kBox64MinMaxBytes + d] = 0xF0u;
+                                    } else {
+                                        uint16_t mg_bits = pro7_f32_to_fp16(s_b64_gm[g]);
+                                        if (pro7_fp16_to_f32(mg_bits) < s_b64_gm[g]) mg_bits = static_cast<uint16_t>(mg_bits + 1u);
+                                        const float mg = pro7_fp16_to_f32(mg_bits);
+                                        uint8_t pk = 0xF0u;
+                                        if (mg == 0.0f) {
+                                            pk = (lo == 0.0f && hi == 0.0f) ? 0x77u : 0xF0u;
+                                            if (pk == 0xF0u) atomicOr(&s_b64_bad, 1u);
+                                        } else if (isfinite(mg) && mg > 0.0f) {
+                                            const float inv = 1.0f / mg;
+                                            int l_n = static_cast<int>(floorf(lo * inv + 7.5f));
+                                            int h_n = static_cast<int>(ceilf(hi * inv + 7.5f));
+                                            l_n = (l_n < 0) ? 0 : ((l_n > 15) ? 15 : l_n);
+                                            h_n = (h_n < 0) ? 0 : ((h_n > 15) ? 15 : h_n);
+                                            while (l_n > 0 && (static_cast<float>(l_n) - 7.5f) * mg > lo) --l_n;
+                                            while (h_n < 15 && (static_cast<float>(h_n) - 7.5f) * mg < hi) ++h_n;
+                                            if (l_n <= h_n && (static_cast<float>(l_n) - 7.5f) * mg <= lo &&
+                                                (static_cast<float>(h_n) - 7.5f) * mg >= hi) {
+                                                pk = static_cast<uint8_t>((l_n & 0xFu) | ((h_n & 0xFu) << 4));
+                                            } else {
+                                                atomicOr(&s_b64_bad, 1u);
+                                            }
+                                        } else {
+                                            atomicOr(&s_b64_bad, 1u);
+                                        }
+                                        lp->box64_minmax[uint64_t{blk} * kBox64MinMaxBytes + d] = pk;
+                                    }
+                                }
+                                __syncthreads();
+                                if (d == 0u) {
+                                    uint16_t mb[4];
+                                    for (int i = 0; i < 4; ++i) {
+                                        uint16_t h = pro7_f32_to_fp16(s_b64_gm[i]);
+                                        if (pro7_fp16_to_f32(h) < s_b64_gm[i]) h = static_cast<uint16_t>(h + 1u);
+                                        mb[i] = static_cast<uint16_t>(h & kBoxScaleMask);
+                                    }
+                                    lp->box64_meta[blk] = Box64Meta8{{
+                                        static_cast<uint16_t>(mb[0] | (s_b64_bad ? kBoxFlagVaultedInf : 0u)),
+                                        mb[1],
+                                        static_cast<uint16_t>(mb[2] | sfl),
+                                        static_cast<uint16_t>(mb[3] | kBoxFlagBuilt)
+                                    }};
+                                }
+                                __syncthreads();
+                            }
                         }
                     }
 
@@ -1352,6 +1565,7 @@ extern "C" __global__ void pro7_dsa_sparse_mqa_eden_k4v2_gfx906(
     uint32_t        m_rows,
     uint32_t        n_splits,
     uint32_t        topk,
+    uint32_t        layer_idx,
     uint32_t        sp_table_cap,
     uint32_t        skv_slots,
     uint32_t        flags,
@@ -1361,7 +1575,7 @@ extern "C" __global__ void pro7_dsa_sparse_mqa_eden_k4v2_gfx906(
     const uint32_t s = blockIdx.x % n_splits;
     if (m >= m_rows) return;
     pro7_sparse_mqa_split_work(
-        m, s, n_splits, topk,
+        m, s, n_splits, layer_idx, topk,
         q_attn_fp16 + uint64_t{m} * kQHeads * kHeadDim,
         topk_ids + uint64_t{m} * topk,
         k4v2, pin_bitmap, sp_index, skv_pool,
@@ -1537,11 +1751,12 @@ hipError_t launch_pro7_persistent_poll(
     uint64_t               qo_slab_bytes,
     uint64_t               append_slab_bytes,
     uint32_t               dual_k8v8,
-    hipStream_t            stream)
+    hipStream_t            stream,
+    uint64_t               idle_backoff_ticks)
 {
     void* args[] = {
         &d_mailbox, &d_qo_cmd_slab, &d_qo_rsp_slab, &d_append_slab,
-        &d_state, &qo_slab_bytes, &append_slab_bytes, &dual_k8v8
+        &d_state, &qo_slab_bytes, &append_slab_bytes, &dual_k8v8, &idle_backoff_ticks
     };
     return hipLaunchCooperativeKernel(
         reinterpret_cast<void*>(&pro7_persistent_poll_kernel),
@@ -1618,7 +1833,7 @@ hipError_t launch_pro7_sparse_mqa_eden_k4v2(
     const uint32_t eff_splits = (n_splits == 0u) ? 1u : n_splits;
     pro7_dsa_sparse_mqa_eden_k4v2_gfx906<<<dim3(m_rows * eff_splits), dim3(kPro7BlockThreads), 0, stream>>>(
         q_attn_fp16, topk_ids, k4v2, pin_bitmap, sp_index, skv_pool,
-        split_m, split_l, split_o, m_rows, eff_splits, topk,
+        split_m, split_l, split_o, m_rows, eff_splits, topk, layer_idx,
         sp_table_cap, skv_slots, flags, skv_hits_out);
     pro7_dsa_sparse_mqa_combine_gfx906<<<dim3(m_rows), dim3(kPro7BlockThreads), 0, stream>>>(
         split_m, split_l, split_o, attn_out_fp16, lse_out,

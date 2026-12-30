@@ -57,9 +57,10 @@ __device__ __forceinline__ uint4 w96_ld_u4_slc_dlc_byteoff(const void* uniform_b
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
     const u32x4_t v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, byte_off, 0, 6);
@@ -79,9 +80,10 @@ __device__ __forceinline__ uint2 w96_ld_u2_slc_dlc_byteoff(const void* uniform_b
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
     const u32x2_t v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, byte_off, 0, 6);
@@ -101,9 +103,10 @@ __device__ __forceinline__ uint4 w96_ld_u4_slc_dlc_off(const uint4* base, int el
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
     const u32x4_t v = __builtin_amdgcn_raw_buffer_load_b128(
@@ -123,9 +126,10 @@ __device__ __forceinline__ uint2 w96_ld_u2_slc_dlc_off(const uint2* base, int el
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
     const u32x2_t v = __builtin_amdgcn_raw_buffer_load_b64(
@@ -145,9 +149,10 @@ __device__ __forceinline__ float4 w96_ld_f4_slc_dlc_off(const float* base, size_
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
     const u32x4_t v = __builtin_amdgcn_raw_buffer_load_b128(
@@ -169,9 +174,10 @@ __device__ __forceinline__ void w96_st_f4_slc_dlc_off(float* base, size_t elem_o
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
     const u32x4_t v = {
@@ -194,9 +200,10 @@ __device__ __forceinline__ float w96_ld_f32_slc_dlc_off(const float* base, size_
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     const uint32_t v = __builtin_amdgcn_raw_buffer_load_b32(
         rsrc, static_cast<int32_t>(elem_off_f32 * sizeof(float)), 0, 6);
@@ -215,9 +222,10 @@ __device__ __forceinline__ void w96_st_f32_slc_dlc_off(float* base, size_t elem_
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     __builtin_amdgcn_raw_buffer_store_b32(
         __float_as_uint(val), rsrc, static_cast<int32_t>(elem_off_f32 * sizeof(float)), 0, 6);
@@ -12902,9 +12910,10 @@ __device__ __forceinline__ uint4 w78_ld_u4_nt_off(const uint4* base, int elem_of
      defined(__gfx1200__) || defined(__gfx1201__))
     const uint64_t a = reinterpret_cast<uint64_t>(base);
     using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
     const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
-        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
-        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
     const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
     using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
     const u32x4_t v = __builtin_amdgcn_raw_buffer_load_b128(

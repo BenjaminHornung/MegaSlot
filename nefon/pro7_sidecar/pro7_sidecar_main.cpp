@@ -556,10 +556,11 @@ int run_rtt_bench(
 
     // Launch persistent cooperative poller once for S1/S2/S3/S5/S6.
     if (!args.no_persistent) {
+        const uint64_t idle_ticks_5ms = static_cast<uint64_t>(tick_ns > 0.0 ? (5.0e6 / tick_ns) : 125000.0);
         PRO7_HIP_CHECK(launch_pro7_persistent_poll(
             mailbox, qo_cmd_host, qo_rsp_host, d_append_slab, d_state_dev,
             Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes,
-            args.dual_k8v8 ? 1u : 0u, stream));
+            args.dual_k8v8 ? 1u : 0u, stream, idle_ticks_5ms));
 
         bench_persistent("S1 64B Path-A", 64u, 64u, false, false);
         bench_persistent("S2 6400B Path-A (EP2)", 6400u, 6400u, false, false);
@@ -772,10 +773,11 @@ int main(int argc, char** argv) {
         PRO7_HIP_CHECK(hipMemcpy(d_state_dev, &d_state, sizeof(Pro7DeviceState), hipMemcpyHostToDevice));
 
         if (!args.no_persistent) {
+            const uint64_t idle_ticks_5ms = static_cast<uint64_t>(wall_khz > 0 ? wall_khz : 25000) * 5ull;
             PRO7_HIP_CHECK(launch_pro7_persistent_poll(
                 mailbox, qo_cmd_host, qo_rsp_host, d_append_slab, d_state_dev,
                 Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes,
-                args.dual_k8v8 ? 1u : 0u, stream));
+                args.dual_k8v8 ? 1u : 0u, stream, idle_ticks_5ms));
         }
         hdr->ready_flag.store(1u, std::memory_order_release);
         std::printf("Sidecar READY: shm=%s max_tokens=%llu k_pro=%u (%s)\n",
@@ -785,8 +787,10 @@ int main(int argc, char** argv) {
 
         uint64_t gpu_tail = 0;
         uint64_t gpu_rsp_head = 0;
-        auto drain_gpu_responses = [&]() {
+        auto drain_gpu_responses = [&]() -> bool {
+            bool any = false;
             while (std::atomic_ref<uint64_t>(mailbox->gpu_rsp_tail).load(std::memory_order_acquire) > gpu_rsp_head) {
+                any = true;
                 const Pro7RspDesc rsp = mailbox->rsp_slots[gpu_rsp_head & 63ull];
                 if (rsp.payload_bytes > 0u &&
                     rsp.payload_offset <= Pro7ShmLayout::kQoSlabBytes &&
@@ -795,17 +799,21 @@ int main(int argc, char** argv) {
                                 qo_rsp_host + rsp.payload_offset, rsp.payload_bytes);
                 }
                 while (!rsp_ring->try_push(rsp)) {
-                    if (g_stop_requested.load(std::memory_order_acquire)) return;
+                    if (g_stop_requested.load(std::memory_order_acquire)) return any;
                     cpu_pause();
                 }
                 ++gpu_rsp_head;
             }
+            return any;
         };
 
+        uint64_t last_active_ns = now_mono_raw_ns();
         while (!g_stop_requested.load(std::memory_order_acquire) &&
                hdr->shutdown_flag.load(std::memory_order_acquire) == 0u) {
+            bool active = false;
             Pro7CmdDesc cmd{};
             if (cmd_ring->try_pop(cmd)) {
+                active = true;
                 const auto op = static_cast<Pro7Opcode>(cmd.opcode);
                 const bool dual_mismatch =
                     (op == Pro7Opcode::AppendKvChunk) &&
@@ -868,8 +876,20 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            drain_gpu_responses();
-            cpu_pause();
+            if (drain_gpu_responses()) active = true;
+            if (active) {
+                last_active_ns = now_mono_raw_ns();
+            } else {
+                const uint64_t idle_ns = now_mono_raw_ns() - last_active_ns;
+                if (idle_ns >= 50000000ull) {
+                    const timespec ts{0, 50000L}; // 50 us deep idle sleep
+                    ::nanosleep(&ts, nullptr);
+                } else if (idle_ns >= 5000000ull) {
+                    std::this_thread::yield();
+                } else {
+                    cpu_pause();
+                }
+            }
         }
 
         hdr->ready_flag.store(0u, std::memory_order_release);

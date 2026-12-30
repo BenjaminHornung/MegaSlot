@@ -29322,6 +29322,10 @@ bool NemoChonkEngine::pro7_try_attend_and_merge_decode_layer(
         pro7_client_.record_fallback();
         return false;
     }
+    if (dsa_read_only && static_cast<uint32_t>(remote_end) > synced) {
+        pro7_client_.record_fallback();
+        return false;
+    }
     if (!dsa_read_only && static_cast<uint32_t>(remote_end) > synced) {
         if (!pro7_sync_append_layer_rows(
                 qo, synced, static_cast<uint32_t>(remote_end) - synced, h_kv_layer, h_idx_layer)) {
@@ -44868,7 +44872,7 @@ void NemoChonkEngine::forward_chunk(
         (M == 1) && (v4_loop_enabled_ ? (use_m1_graphs_ && !audit_dumper_.enabled()) : use_graphs) &&
         !cder_dynamic_active && !eg_looper_enabled_ && !gdp_spectral_anchor_armed() &&
         !dsa_cycle_span_mask_armed() && !dsa_tool_tombstone_armed() && !hsr_vram_only_dsa_mode_ &&
-        !(pro7_dual_gpu_enabled_ && pro7_client_.connected()) &&
+        !(pro7_dual_gpu_enabled_ && pro7_client_.connected() && (past_len + M > cfg_.dsa_topk)) &&
         !want_cpu_avx512_m1 && !want_sid_gpu_m1 && (!want_stride_kv || pure_stride_graphable) &&
         (!pageable_8m_runtime_active() || native_8m_graph_ok) && !cpu_mqa_runtime_active() &&
         (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct()) &&
@@ -44884,7 +44888,7 @@ void NemoChonkEngine::forward_chunk(
         (M >= 2 && M <= verify_buf_rows_) && !decode_bucket_prof_enabled_ && (active_mm_overrides_ == nullptr) &&
         use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active && !eg_looper_enabled_ &&
         !gdp_spectral_anchor_armed() && !dsa_cycle_span_mask_armed() && !dsa_tool_tombstone_armed() && !hsr_vram_only_dsa_mode_ &&
-        !(pro7_dual_gpu_enabled_ && pro7_client_.connected()) &&
+        !(pro7_dual_gpu_enabled_ && pro7_client_.connected() && (past_len + M > cfg_.dsa_topk)) &&
         (!want_stride_kv || pure_stride_graphable) &&
         (!pageable_8m_runtime_active() || native_8m_verify_graph_ok) && !cpu_mqa_runtime_active() &&
         (cfg_.num_moe_layers == 0 || moe_pool_.is_trunk_gpu_direct()) &&

@@ -283,13 +283,13 @@ __global__ void __launch_bounds__(256) opticpak_au_g128_i8_bf16_wmma_kernel(
     for (int ni = 0; ni < TN; ++ni) {
         const int g = bn + br0 + ni * 16;
         if (g < N) {
-            uint16_t* dst = Y_bf16 + static_cast<size_t>(m0_base) * static_cast<size_t>(N) + static_cast<size_t>(g);
             int m = m0_base;
 #pragma unroll
             for (int mi = 0; mi < TM; ++mi) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     if (m < M) {
+                        uint16_t* dst = Y_bf16 + static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(g);
                         if constexpr (BETA_MODE == 0) {
                             *dst = au_d_f32_to_bf16(acc[mi][ni][i]);
                         } else if constexpr (BETA_MODE == 1) {
@@ -299,7 +299,6 @@ __global__ void __launch_bounds__(256) opticpak_au_g128_i8_bf16_wmma_kernel(
                             *dst = au_d_f32_to_bf16(alpha * acc[mi][ni][i] + prev);
                         }
                     }
-                    dst += 2 * static_cast<size_t>(N);
                     m += 2;
                 }
             }

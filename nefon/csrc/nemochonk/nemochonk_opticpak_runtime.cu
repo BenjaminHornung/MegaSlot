@@ -1142,13 +1142,13 @@ __global__ void __launch_bounds__(256) opticpak_bf16_gemm_wmma_kernel(
     for (int ni = 0; ni < TN; ++ni) {
         const int g = bn + br0 + ni * 16;
         if (g < N) {
-            uint16_t* dst = Y + static_cast<size_t>(m0_base) * static_cast<size_t>(N) + static_cast<size_t>(g);
             int m = m0_base;
 #pragma unroll
             for (int mi = 0; mi < TM; ++mi) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     if (m < M) {
+                        uint16_t* dst = Y + static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(g);
                         if constexpr (BETA_MODE == 0) {
                             *dst = d_f32_to_bf16(acc[mi][ni][i]);
                         } else if constexpr (BETA_MODE == 1) {
@@ -1158,7 +1158,6 @@ __global__ void __launch_bounds__(256) opticpak_bf16_gemm_wmma_kernel(
                             *dst = d_f32_to_bf16(alpha * acc[mi][ni][i] + prev);
                         }
                     }
-                    dst += 2 * static_cast<size_t>(N);
                     m += 2;
                 }
             }
@@ -1277,19 +1276,18 @@ __global__ void __launch_bounds__(256) opticpak_bf16_w1w3_swiglu_wmma_kernel(
     const int g = bn + br0;
     if (g < N) {
         const int m0_base = bm + warp_m * WM + hi;
-        uint16_t* dst = Out + static_cast<size_t>(m0_base) * static_cast<size_t>(N) + static_cast<size_t>(g);
         int m = m0_base;
 #pragma unroll
         for (int mi = 0; mi < TM; ++mi) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 if (m < M) {
+                    uint16_t* dst = Out + static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(g);
                     const float g_val = g_acc[mi][i];
                     const float u_val = u_acc[mi][i];
                     // Match unfused BF16 SwiGLU boundary cleanly with FP32 precision inside register.
                     *dst = d_f32_to_bf16(d_fast_silu_f32(g_val) * u_val);
                 }
-                dst += 2 * static_cast<size_t>(N);
                 m += 2;
             }
         }

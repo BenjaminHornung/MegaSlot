@@ -68,7 +68,8 @@ hipError_t launch_pro7_persistent_poll(
     uint64_t               qo_slab_bytes,
     uint64_t               append_slab_bytes,
     uint32_t               dual_k8v8,
-    hipStream_t            stream);
+    hipStream_t            stream,
+    uint64_t               idle_backoff_ticks = 125000ull); // 5 ms @ 25 MHz wall_clock
 
 // Standalone non-persistent kernel launchers (used by S4 RTT comparison & unit dispatch).
 hipError_t launch_pro7_ping_echo(
