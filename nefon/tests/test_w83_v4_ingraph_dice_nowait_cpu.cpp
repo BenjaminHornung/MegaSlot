@@ -190,10 +190,18 @@ void test_static_nowait_table_and_matching() {
     build_dh16_nowait_local_ids(tbl, l2g, dh_ids);
     check((dh_ids == std::vector<uint16_t>{1, 3}), "DH16 local IDs remapped accurately");
 
-    // > 16384 DH16 rows fails closed (empty list).
+    // 20K DH16 rows keep hesitation IDs at 16384 and 20479 without truncation.
+    static_assert(kDh16NowaitMaxRows == 24576u);
+    std::vector<uint32_t> l2g_20k(20480u, 9999u);
+    l2g_20k[16384u] = 7u;
+    l2g_20k[20479u] = 42u;
+    build_dh16_nowait_local_ids(tbl, l2g_20k, dh_ids);
+    check((dh_ids == std::vector<uint16_t>{16384u, 20479u}), "DH16 20K local IDs 16384 & 20479 kept");
+
+    // > 24576 DH16 rows fails closed (empty list).
     std::vector<uint32_t> huge_l2g(kDh16NowaitMaxRows + 1, 7u);
     build_dh16_nowait_local_ids(tbl, huge_l2g, dh_ids);
-    check(dh_ids.empty(), "DH16 > 16384 rows skipped cleanly");
+    check(dh_ids.empty(), "DH16 > 24576 rows skipped cleanly");
 
     // match_static_nowait_bias cases.
     {

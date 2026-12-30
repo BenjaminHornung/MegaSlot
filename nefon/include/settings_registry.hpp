@@ -1593,6 +1593,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-84 Track F: opt-in r=2 PassBlockAttnRes + PerBlockPassFiLM parity hooks for Session-2 V4 3x2 rtr_ro adapters (default 0)"),
         detail::mk_bool("NEFON_V4_MACRO_P0B_FULL", "0",
                         "Wave-85 T2: opt-in full P0-B parity hooks (pass_attnres, pass_film, dsa_qo_p2, dsa_qo_ref, marlin_bridge, good_readers, sinkloop_affine; 208/208 tensors, default 0)"),
+        detail::mk_bool("NEFON_V4_MACRO_R2_W91_OPT", "0",
+                        "Wave-91 T2: opt-in zero-KL-drift V4 3x2 rtr_ro optimizations (skip dead Pass-1 lm_head/argmax/vh-copy at TAU=0 & duplicate Pass-1 MTP at TAU>0, fused wr_write_film_dual_read_fp24 for p0b_film, batched 2-launch DIG-MTP KV/idx_k stores; default 0)"),
         detail::mk_float("NEFON_MTP_RWF_W", "0.0", 0.0, 0.25,
                          "Wave-77 Track 1 (Modell Top-5 #1): opt-in Residual-Weight Fusion blending already-computed MTP-4b logits into trunk logits (default 0.0)"),
         detail::mk_float("NEFON_WIENER_ALPHA", "1.0", 0.5, 1.0,
@@ -1715,7 +1717,7 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_WSS_MOE_SINGLETON_PRUNE", "0",
                         "Wave-87 T1: opt-in batch-aware singleton-only L1/tangent-sphere MoE pruner for M>=2 verify waves (keeps all shared multi-row experts and each row top-1 untouched; default 0 = off)"),
         detail::mk_float("NEFON_WSS_MOE_SINGLETON_EPS", "0.05", 0.0, 0.35,
-                         "Wave-87 T1: certified tangent-sphere epsilon budget (cos >= sqrt(1 - eps^2)) for NEFON_WSS_MOE_SINGLETON_PRUNE, clamped to [0.0, 0.25] (default 0.05)"),
+                         "Wave-87 T1: certified tangent-sphere epsilon budget (cos >= sqrt(1 - eps^2)) for NEFON_WSS_MOE_SINGLETON_PRUNE, clamped to [0.0, 0.35] (default 0.05)"),
         // ---- Wave-87 Track 2 registered runtime flags (strictly default-off) ----
         detail::mk_bool("NEFON_V4_ZERO_LMHEAD_CERT_SKIP", "0",
                         "Wave-87 T2 (Invention G): opt-in Zero-LMHead certified Pass-3 skip gate inside V4 3x1 micro-loop using exact lm_head row-norm ball R_max & Popoviciu/Banach bounds (0 extra lm_head passes, 0 host syncs; fail-closed if uncalibrated; default 0)"),
@@ -1735,6 +1737,9 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-89 Track 2 registered runtime flag (opt-in, default 0) ----
         detail::mk_bool("NEFON_PREFILL_W89_NONMOE_OPT", "0",
                         "Wave-89 Track 2: opt-in non-MoE prefill optimization (dense MR-WHT-I8 BM=256 BK=64 zero-copy ping-pong + compact EPI2 epilogue + GDP-WY BT=32 FP16 T/GP, 7-barrier scale reduction, div-free V loads, un-fenced Stage-1 WMMA; 0 = 100% bit-identical legacy)"),
+        // ---- Wave-91 Track 3 (W91-P1) registered runtime flag (opt-in, default 0) ----
+        detail::mk_bool("NEFON_PREFILL_W91_W2_IU8", "0",
+                        "Wave-91 Track 3 (W91-P1): opt-in routed-MoE W2 IU8 (BM=256/128, 512T, PER_KB=false, FOLD=false, BM=128 32 KiB LDS; pure K15, K2, and 2-pass non-branching 215; bucket 0 <=64 rows falls back to FP16 db_w2<64>; W1 stays fast FP16 a1) + W89 zero-copy bank-colored A[3]/B[2][4] ring on W2 and W1 BM=128 (0 = bit-identical legacy)"),
     };
     return reg;
 }

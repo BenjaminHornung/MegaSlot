@@ -3,6 +3,7 @@
 #undef NC_POOL_PREFILL
 #include "nemochonk_w81_gdp_router.cuh"
 #include "nemochonk_w84_prefill_moe_plan.hpp"
+#include "nemochonk_w91_prefill_w2_iu8.hpp"
 
 
 namespace hf {
@@ -221,6 +222,36 @@ bool launch_exl3_moe_w2_iu8_215_unified(
     const float* topk_w,
     int K,
     bool a1_already_i8_single_scale,
+    cudaStream_t stream);
+
+// Wave-91 Track 3 (W91-P1): pure-rate routed-MoE W2 IU8 (BM=256/128, 512T, PER_KB=false)
+// + W89-style Zero-Copy bank-colored A[3]/B[2][4] ring (b0 <=64 stays FP16 db_w2<64>).
+bool exl3_moe_w91_w2_iu8_eligible(
+    int FF, int L, int E, int grid_u, int w2_mode, int out_mode, bool has_topk_w, int K,
+    size_t off_w2_bits) noexcept;
+
+bool launch_exl3_moe_w91_w2_iu8(
+    half* a1_blk_inplace,
+    const int32_t* num_uniq,
+    const int32_t* uniq_idx,
+    const int32_t* uniq_e,
+    const int32_t* uniq_cnt,
+    const int32_t* uniq_base,
+    const int32_t* uniq_pairs,
+    int tile_m,
+    const uint8_t* experts_dev,
+    size_t expert_stride,
+    size_t off_w2_trellis,
+    size_t off_w2_svh,
+    size_t off_w2_bits,
+    int w2_mode,
+    float* partials,
+    int FF, int L, int E,
+    int grid_u,
+    int BM,
+    int out_mode,
+    const float* topk_w,
+    int K,
     cudaStream_t stream);
 
 namespace nemochonk {
@@ -4356,6 +4387,11 @@ static bool nc_exl3_env_moe_pf_w1_iu8_bm128() noexcept {
 
 static bool nc_exl3_env_moe_pf_w84_opt() noexcept {
     static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W84_OPT", false);
+    return v;
+}
+
+static bool nc_exl3_env_prefill_w91_w2_iu8() noexcept {
+    static const bool v = parse_bool_env("NEFON_PREFILL_W91_W2_IU8", false);
     return v;
 }
 
@@ -11684,7 +11720,15 @@ static inline void nc_exl3_wmma_prefill_body(
                 (k_grid2 == 1) && (FF == 4096) && (L == 768) &&
                 ((w2_mode == 15) || (w2_mode == 2) ||
                  (w2_mode == 215 && offsetof(Exl3MoeExpertDev, w2_bits) != 0));
-            const bool use_bm256 = (env_bm256 || w2_iu8_215_unified_shape) && use_tm128 && use_bf && w1_mode != 0 && w2_mode != 0;
+            // Wave-91 Track 3 (W91-P1): opt-in 3-bucket routed-MoE W2 IU8 (BM=256/128, 512T,
+            // PER_KB=false, BM=128 32 KiB LDS) + FP16 db_w2<64> fallback for bucket(0) <=64 rows.
+            const bool w91_w2_iu8_shape =
+                nc_exl3_env_prefill_w91_w2_iu8() && !w2_iu8_215_unified_shape &&
+                use_tm128 && use_bf && !use_nblock_outer &&
+                (k_grid2 == 1) && (FF == 4096) && (L == 768) &&
+                ((w2_mode == 15) || (w2_mode == 2) ||
+                 (w2_mode == 215 && offsetof(Exl3MoeExpertDev, w2_bits) != 0));
+            const bool use_bm256 = (env_bm256 || w2_iu8_215_unified_shape || w91_w2_iu8_shape) && use_tm128 && use_bf && w1_mode != 0 && w2_mode != 0;
             // Wave-84 Track E: NEFON_EXL3_MOE_PF_W1_IU8_BM128=1 promotes eligible W1=2-bit layers
             // to 3-bucket BM=256/128/64 so non-hot tiles take compact BM=128 (32 KiB) & BM=64 (24 KiB, 256T)
             // Direct-IU8 kernels while W2 stays on its proven FP16 db_w2<128/64> kernels.
@@ -11694,8 +11738,9 @@ static inline void nc_exl3_wmma_prefill_body(
                 hf::exl3_moe_w1_iu8_bm64_eligible(FF, L, E, bkt_tiles_grid);
             const bool use_w84_lpt = nc_exl3_env_moe_pf_w84_opt();
             // With BM=256, default/0/2 run 2 buckets (bucket 2 = BM=256, bucket 0 = combined BM=128/64);
-            // explicit NEFON_EXL3_MOE_PF_SPLIT_BM=3, Wave-80 unified W2, or Wave-84 W1_IU8_BM128 keeps 3-bucket.
-            const bool bm256_3bkt      = use_bm256 && ((env_split_bm == 3) || w2_iu8_215_unified_shape || w1_iu8_bm128_3bkt_shape);
+            // explicit NEFON_EXL3_MOE_PF_SPLIT_BM=3, Wave-80 unified W2, Wave-84 W1_IU8_BM128,
+            // or Wave-91 W2_IU8 keeps 3-bucket so bucket(0) <=64 falls back cleanly to FP16 db_w2<64>.
+            const bool bm256_3bkt      = use_bm256 && ((env_split_bm == 3) || w2_iu8_215_unified_shape || w1_iu8_bm128_3bkt_shape || w91_w2_iu8_shape);
             const int  split_bm        = !use_tm128 ? 0 : (use_bm256 ? (bm256_3bkt ? 3 : 2) : env_split_bm);
             const bool combine_non_hot = use_bm256 && !bm256_3bkt;
             const int  max_pair_tiles  = std::max(1, mt / 2);
@@ -11908,11 +11953,20 @@ static inline void nc_exl3_wmma_prefill_body(
                                                         hf::exl3_moe_w2_iu8_215_unified_eligible(
                                                             FF, L, E, bm256_tiles_grid, 256, w2_mode, w2_out,
                                                             w_slice != nullptr, K);
+                    // Wave-91 Track 3 (W91-P1): keeps W1 in fast FP16 a1 epilogue (use_w2_iu8=false)
+                    // and dispatches zero-copy ring W2 IU8 on b2 (BM=256) and b1 (BM=128, 32 KiB LDS)
+                    // while b0 (<=64 rows) stays pure FP16 db_w2<64> (5 CTAs/WGP).
+                    const bool use_w91_w2_iu8 = w91_w2_iu8_shape && !use_w2_iu8_215_unified &&
+                                                use_bm256 && BF && w2_iu8_ptrs_ok &&
+                                                ((reinterpret_cast<uintptr_t>(d_a1_rot_grp) & 15u) == 0u) &&
+                                                hf::exl3_moe_w91_w2_iu8_eligible(
+                                                    FF, L, E, bm256_tiles_grid, w2_mode, w2_out,
+                                                    w_slice != nullptr, K, offsetof(Exl3MoeExpertDev, w2_bits));
                     const bool w2_iu8_mode_ok = (w2_mode == 15) ||
                                                 (nc_exl3_env_moe_pf_w2_iu8_215() &&
                                                  (w2_mode == 215 || w2_mode == 2) &&
                                                  (offsetof(Exl3MoeExpertDev, w2_bits) != 0));
-                    const bool use_w2_iu8 = !use_w2_iu8_215_unified &&
+                    const bool use_w2_iu8 = !use_w2_iu8_215_unified && !use_w91_w2_iu8 &&
                                             !use_nblock_outer && nc_exl3_env_moe_pf_w2_iu8() && use_bm256 && BF &&
                                             w2_iu8_mode_ok && (k_grid2 == 1) && (FF == 4096) && (L == 768) &&
                                             w2_iu8_ptrs_ok &&
@@ -11922,9 +11976,10 @@ static inline void nc_exl3_wmma_prefill_body(
                         // W1's bucket(2) epilogue writes INT8 a1 exactly when use_w2_iu8 holds
                         // (I8O = I8 && BM == 256 && !NB), and W2 bucket(2) then runs the IU8
                         // BM=256 kernel. Wave-80 unified W2 keeps W1 FP16 (sp_w2_i8 = 4).
+                        // Wave-91 W2 IU8 keeps W1 FP16 (sp_w2_i8 = 5).
                         sp_w1_i8 = (BF && use_w2_iu8) ? 1 : 0;
                         sp_w1_i8_b0 = 0;
-                        sp_w2_i8 = use_w2_iu8_215_unified ? 4 : (use_w2_iu8 ? 1 : 0);
+                        sp_w2_i8 = use_w91_w2_iu8 ? 5 : (use_w2_iu8_215_unified ? 4 : (use_w2_iu8 ? 1 : 0));
                     }
                     sp_w1 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
                         if constexpr (BF) {
@@ -12050,6 +12105,36 @@ static inline void nc_exl3_wmma_prefill_body(
                         run_stage(w1_db, (split_bm & 1) != 0, grp_tiles_grid);
                     });
                     sp_w2 += nc_moe_pf_subprof_time(subprof_on, compute_stream, [&]() {
+                        if (use_w91_w2_iu8) {
+                            auto run_w91_w2 = [&](const auto& bk, int g_u, auto bm_tag) {
+                                constexpr int kBmReq = decltype(bm_tag)::value;
+                                if constexpr (kBmReq == 256 || kBmReq == 128) {
+                                    const bool ok = hf::launch_exl3_moe_w91_w2_iu8(
+                                        d_a1_rot_grp,
+                                        bk.num_uniq, bk.uniq_idx, bk.uniq_e, bk.uniq_cnt,
+                                        bk.uniq_base, bk.uniq_pairs, EXL3_PF_TILE_M_128,
+                                        reinterpret_cast<const uint8_t*>(d_experts),
+                                        sizeof(Exl3MoeExpertDev),
+                                        offsetof(Exl3MoeExpertDev, w2_trellis),
+                                        offsetof(Exl3MoeExpertDev, w2_svh),
+                                        offsetof(Exl3MoeExpertDev, w2_bits),
+                                        w2_mode, d_w2_dst, FF, L, E, g_u, kBmReq,
+                                        w2_out, w_slice, K, compute_stream);
+                                    if (!ok) w2_db(bk, g_u, bm_tag);
+                                } else {
+                                    // bucket(0) <=64 rows: keep FP16 db_w2<64> (5 CTAs/WGP).
+                                    w2_db(bk, g_u, bm_tag);
+                                }
+                            };
+                            run_w91_w2(bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
+                            if (bm256_3bkt) {
+                                run_w91_w2(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
+                                run_w91_w2(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
+                            } else {
+                                w2_db(bucket(0), w2_tiles_grid, std::integral_constant<int, 0>{});
+                            }
+                            return;
+                        }
                         if (use_w2_iu8_215_unified) {
                             auto run_unified_w2 = [&](const auto& bk, int g_u, auto bm_tag) {
                                 constexpr int kBmReq = (decltype(bm_tag)::value == 0) ? 128 : decltype(bm_tag)::value;

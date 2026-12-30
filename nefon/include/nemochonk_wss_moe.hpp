@@ -64,7 +64,10 @@ inline constexpr size_t kWssMoeCombinedMetaBytes = 2u * kWssMoePhiFp16Bytes;    
 inline constexpr size_t kWssMoeMaxHeaderBytes    = 16ULL << 20;
 
 inline constexpr float kWssMoeDefaultSingletonEps = 0.05f;
+#ifndef HF_NEMOCHONK_WSS_MOE_MAX_SINGLETON_EPS_DEFINED
+#define HF_NEMOCHONK_WSS_MOE_MAX_SINGLETON_EPS_DEFINED
 inline constexpr float kWssMoeMaxSingletonEps     = 0.35f;
+#endif
 inline constexpr int   kWssMoeDefaultKMin         = 4;
 inline constexpr int   kWssMoeDefaultLatentDim    = 768;
 inline constexpr float kWssMoeDefaultZSigma       = 3.5f;

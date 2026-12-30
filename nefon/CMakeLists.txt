@@ -467,6 +467,13 @@ if(BUILD_TESTING)
     target_include_directories(test_mqa_hot_cold_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME mqa_hot_cold_cpu COMMAND test_mqa_hot_cold_cpu)
 
+    # Wave-91 Track 3 (W91-P1): Routed-MoE W2 IU8 + Zero-Copy A[3]/B[2][4] ring CPU checks.
+    add_executable(test_w91_prefill_w2_iu8_cpu tests/test_w91_prefill_w2_iu8_cpu.cpp)
+    target_include_directories(test_w91_prefill_w2_iu8_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(test_w91_prefill_w2_iu8_cpu PRIVATE
+        SETTINGS_REGISTRY_PATH="${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp")
+    add_test(NAME w91_prefill_w2_iu8_cpu COMMAND test_w91_prefill_w2_iu8_cpu)
+
     # Strata/PolyStrata agent serving: exact-prefix reasoning restoration, message-boundary
     # checkpoints, Anthropic cache_control breakpoints, non-evicting warm-up guard (CPU).
     add_executable(test_poly_serving_prefix tests/test_poly_serving_prefix.cpp)
@@ -2075,6 +2082,18 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w90_v4_pair_mall_reuse_cpu COMMAND test_w90_v4_pair_mall_reuse_cpu)
 
+    # CPU-only: Wave-91 T2 V4 3x2 rtr_ro bugfixes & opt-in zero-KL-drift speedup suite.
+    add_executable(test_w91_v4_3x2_r2_opt_cpu tests/test_w91_v4_3x2_r2_opt_cpu.cpp)
+    target_include_directories(test_w91_v4_3x2_r2_opt_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w91_v4_3x2_r2_opt_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w91_v4_3x2_r2_opt_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w91_v4_3x2_r2_opt_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w91_v4_3x2_r2_opt_cpu COMMAND test_w91_v4_3x2_r2_opt_cpu)
+
     # CPU-only: Wave-88 Track 2 GDP-Spectral-Anchor breaker-gated loop-killer.
     add_executable(test_w88_gdp_spectral_anchor_cpu tests/test_w88_gdp_spectral_anchor_cpu.cpp)
     target_include_directories(test_w88_gdp_spectral_anchor_cpu PRIVATE
@@ -2133,6 +2152,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w89_m854_int8sym_router_int8_cpu COMMAND test_w89_m854_int8sym_router_int8_cpu)
+
+    # CPU-only: Wave-91 T1 DraftHead-20K unlock & real-file Core v7.5-S companion parity.
+    add_executable(test_w91_draft20k_and_companions_cpu tests/test_w91_draft20k_and_companions_cpu.cpp)
+    target_include_directories(test_w91_draft20k_and_companions_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w91_draft20k_and_companions_cpu COMMAND test_w91_draft20k_and_companions_cpu)
 
     # CPU-only: Wave-90 Track 1 Hot-VRAM 335K-501K DSA indexer/MQA rocket (NEFON_DSA_HOT_DECODE_W90_OPT).
     add_executable(test_w90_hot_vram_dsa_idx_mqa_cpu tests/test_w90_hot_vram_dsa_idx_mqa_cpu.cpp)

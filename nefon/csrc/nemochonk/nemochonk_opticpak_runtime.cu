@@ -63,6 +63,7 @@ using BlasStatus = hipblasStatus_t;
 
 inline constexpr DevError kDevOk = hipSuccess;
 inline constexpr BlasStatus kBlasOk = HIPBLAS_STATUS_SUCCESS;
+inline constexpr BlasStatus kBlasExecFail = HIPBLAS_STATUS_EXECUTION_FAILED;
 
 inline const char* dev_err_str(DevError e) noexcept { return hipGetErrorString(e); }
 inline DevError dev_malloc(void** p, size_t n) noexcept { return hipMalloc(p, n); }
@@ -108,6 +109,7 @@ inline DevError dev_memset_async(void* dst, int v, size_t n, DevStream s) noexce
     return hipMemsetAsync(dst, v, n, s);
 }
 inline DevError dev_last_error() noexcept { return hipGetLastError(); }
+inline DevError dev_peek_last_error() noexcept { return hipPeekAtLastError(); }
 
 inline BlasStatus blas_create(BlasHandle* h) noexcept { return hipblasCreate(h); }
 inline BlasStatus blas_destroy(BlasHandle h) noexcept { return hipblasDestroy(h); }
@@ -148,6 +150,7 @@ using BlasStatus = cublasStatus_t;
 
 inline constexpr DevError kDevOk = cudaSuccess;
 inline constexpr BlasStatus kBlasOk = CUBLAS_STATUS_SUCCESS;
+inline constexpr BlasStatus kBlasExecFail = CUBLAS_STATUS_EXECUTION_FAILED;
 
 inline const char* dev_err_str(DevError e) noexcept { return cudaGetErrorString(e); }
 inline DevError dev_malloc(void** p, size_t n) noexcept { return cudaMalloc(p, n); }
@@ -187,6 +190,7 @@ inline DevError dev_memset_async(void* dst, int v, size_t n, DevStream s) noexce
     return cudaMemsetAsync(dst, v, n, s);
 }
 inline DevError dev_last_error() noexcept { return cudaGetLastError(); }
+inline DevError dev_peek_last_error() noexcept { return cudaPeekAtLastError(); }
 
 inline BlasStatus blas_create(BlasHandle* h) noexcept { return cublasCreate(h); }
 inline BlasStatus blas_destroy(BlasHandle h) noexcept { return cublasDestroy(h); }
@@ -1150,7 +1154,8 @@ __global__ void __launch_bounds__(256) opticpak_bf16_gemm_wmma_kernel(
                         } else if constexpr (BETA_MODE == 1) {
                             *dst = d_f32_to_bf16(acc[mi][ni][i] + d_bf16_to_f32(*dst));
                         } else {
-                            *dst = d_f32_to_bf16(alpha * acc[mi][ni][i] + beta * d_bf16_to_f32(*dst));
+                            const float prev = (beta != 0.0f) ? (beta * d_bf16_to_f32(*dst)) : 0.0f;
+                            *dst = d_f32_to_bf16(alpha * acc[mi][ni][i] + prev);
                         }
                     }
                     dst += 2 * static_cast<size_t>(N);
@@ -2117,7 +2122,7 @@ bool opticpak_gpu_encode_patches(
                         wp, xp, yp, gm, gn, gk, alpha, beta);
                 }
             }
-            return kBlasOk;
+            return (dev_peek_last_error() == kDevOk) ? kBlasOk : kBlasExecFail;
         }
 #endif
         return blas_gemm_bf16_rowmajor(blas, gm, gn, gk, W_row_NK, X_row_MK, Y_row_MN, alpha, beta);

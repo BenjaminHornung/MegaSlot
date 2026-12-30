@@ -1573,7 +1573,7 @@ public:
         // Conservative initial seeds (ns) aligned to gfx1100 measured latencies.
         est_ns_[static_cast<size_t>(GraphKind::Verify)] = 6'000'000ULL;
         est_ns_[static_cast<size_t>(GraphKind::M1)] = 5'000'000ULL;
-        est_ns_[static_cast<size_t>(GraphKind::MacroR2)] = 3'000'000ULL;
+        est_ns_[static_cast<size_t>(GraphKind::MacroR2)] = 7'000'000ULL;
         est_ns_[static_cast<size_t>(GraphKind::Draft)] = 240'000ULL;
         est_ns_[static_cast<size_t>(GraphKind::DraftV3Chain)] = 600'000ULL;
         est_ns_[static_cast<size_t>(GraphKind::BatchDecode)] = 7'000'000ULL;

@@ -698,6 +698,7 @@ template <int ForceInt8 = -1>
 __device__ __forceinline__ void finish_stage1(const LoraTail& early, size_t lora_offset, const WideResTail& next, size_t next_offset) {
     __syncthreads(); // all waves have stored their part of h
     LoraTail lora = late_arg(early, lora_offset);
+    if (lora.groups < 1) return;
     __shared__ int s_last;
     if (threadIdx.x == 0) s_last = last_of(lora.groups_done, static_cast<uint32_t>(lora.groups));
     __syncthreads();
@@ -706,7 +707,7 @@ __device__ __forceinline__ void finish_stage1(const LoraTail& early, size_t lora
     __shared__ float s_count[8];
     const int tid = threadIdx.x, blocks = lora.out_dim >> 7;
     int mine = 0;
-    if (tid < blocks) {
+    if (tid < blocks && tid < kLoraTailMaxBlocks) {
         mine = last_of(lora.arrivals + tid, 2u);
         s_mine[tid] = mine;
     }
@@ -716,13 +717,16 @@ __device__ __forceinline__ void finish_stage1(const LoraTail& early, size_t lora
     acquire();
     const int done = static_cast<int>(wide_res_rows::uniform(s_count[0] + s_count[1] + s_count[2])); // 96 blocks = 3 waves
     if (done == 0) return;
-    int b = 0, m = static_cast<int>(same(static_cast<uint32_t>(tid >> 5)));
-    while (true) {
-        lora = late_arg(early, lora_offset); // again: 30 scalar registers less to keep across the loop
-        while (m >= lora.M) { m -= lora.M; ++b; }
-        if (b >= lora.out_dim >> 7) break;
-        if (same(static_cast<uint32_t>(s_mine[b])) != 0u) run_row<ForceInt8>(lora, b, m);
-        m += 8;
+    if (lora.M >= 1) {
+        int b = 0, m = static_cast<int>(same(static_cast<uint32_t>(tid >> 5)));
+        while (true) {
+            lora = late_arg(early, lora_offset); // again: 30 scalar registers less to keep across the loop
+            if (lora.M < 1) break;
+            while (m >= lora.M) { m -= lora.M; ++b; }
+            if (b >= (lora.out_dim >> 7) || b >= kLoraTailMaxBlocks) break;
+            if (same(static_cast<uint32_t>(s_mine[b])) != 0u) run_row<ForceInt8>(lora, b, m);
+            m += 8;
+        }
     }
     const WideResTail residual = late_arg(next, next_offset);
     if (residual.arrivals) wide_res_rows::arrive_and_run(residual, static_cast<unsigned int>(done));

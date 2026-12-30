@@ -23597,6 +23597,275 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
     }
 }
 
+// Wave-91 T2 (P1-6): fused optional FP24 residual write + P0-B pass_film_r2 + dual RMSNorm read.
+// Preserves exact FP24 round-trip boundaries of sequential wr_write -> pass_film_r2 -> wr_dual_read.
+// Uses global address-space vectorized loads/stores and holds packed FP24 planes in 27 VGPRs (0 spills).
+template <bool HAS_WRITE, bool HAS_OUT2>
+__global__ __launch_bounds__(256)
+void wide_res_write_film_dual_read_h3072_r3_fp24_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ film_gamma,
+    const float* __restrict__ film_beta,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* out1,
+    const float* __restrict__ read_logit2,
+    const float* __restrict__ norm_w2,
+    float* out2,
+    int M, float eps,
+    const int32_t* __restrict__ d_early_stop = nullptr)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    constexpr int W = 3072;
+    constexpr int R = 3;
+    constexpr int IT = 3;
+    constexpr float kInvW = 1.0f / static_cast<float>(W);
+    constexpr float kFilmEps = 1e-6f;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t o16 = static_cast<uint32_t>(tid) << 4;
+    const uint32_t o8 = static_cast<uint32_t>(tid) << 3;
+    const uint32_t o4 = static_cast<uint32_t>(tid) << 2;
+
+    __shared__ float s_gate[4][R];
+    __shared__ float s_red_f[R][8];
+    __shared__ float s_red_o[2][8];
+    if (tid < R) {
+        s_gate[0][tid] = HAS_WRITE ? (2.0f * sigmoid_safe(ld_weight<false>(write_logit + tid))) : 0.0f;
+        s_gate[1][tid] = HAS_WRITE ? (1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + tid))) : 1.0f;
+        s_gate[2][tid] = sigmoid_safe(ld_weight<false>(read_logit1 + tid));
+        s_gate[3][tid] = HAS_OUT2 ? sigmoid_safe(ld_weight<false>(read_logit2 + tid)) : 0.0f;
+    }
+    __syncthreads();
+
+    float g_w[R], g_ret[R], g_r1[R], g_r2[R];
+#pragma unroll
+    for (int s = 0; s < R; ++s) {
+        g_w[s] = wide_res_rows::uniform(s_gate[0][s]);
+        g_ret[s] = wide_res_rows::uniform(s_gate[1][s]);
+        g_r1[s] = wide_res_rows::uniform(s_gate[2][s]);
+        g_r2[s] = HAS_OUT2 ? wide_res_rows::uniform(s_gate[3][s]) : 0.0f;
+    }
+
+    const size_t tok = static_cast<size_t>(m) * static_cast<size_t>(W);
+    uint16_t* const hi = wide_res_rows::scalar(streams_hi + tok * R);
+    uint8_t* const lo = wide_res_rows::scalar(streams_lo + tok * R);
+
+    float4 u[HAS_WRITE ? IT : 1];
+    float4 eu[HAS_WRITE ? IT : 1];
+    if constexpr (HAS_WRITE) {
+        const float* const pu = wide_res_rows::scalar(update + tok);
+        const float* const pe = extra_update ? wide_res_rows::scalar(extra_update + tok) : nullptr;
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            u[it] = wide_res_rows::load<float4>(pu, o16, it * 4096);
+            eu[it] = pe ? wide_res_rows::load<float4>(pe, o16, it * 4096) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (pe) {
+                u[it].x += eu[it].x; u[it].y += eu[it].y;
+                u[it].z += eu[it].z; u[it].w += eu[it].w;
+            }
+        }
+    }
+
+    ushort4 h_buf[IT][R];
+    uchar4 l_buf[IT][R];
+    float sq_f[R] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int s = 0; s < R; ++s) {
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            ushort4 h0 = wide_res_rows::load<ushort4>(hi + s * W, o8, it * 2048);
+            uchar4 l0 = wide_res_rows::load<uchar4>(lo + s * W, o4, it * 1024);
+            float4 v = wide_res_rows::unpack(h0, l0);
+            if constexpr (HAS_WRITE) {
+                const float4 upd = make_float4(
+                    fmaf(v.x, g_ret[s], u[it].x * g_w[s]),
+                    fmaf(v.y, g_ret[s], u[it].y * g_w[s]),
+                    fmaf(v.z, g_ret[s], u[it].z * g_w[s]),
+                    fmaf(v.w, g_ret[s], u[it].w * g_w[s]));
+                wide_res_rows::pack(upd, h0, l0);
+                v = wide_res_rows::unpack(h0, l0);
+            }
+            h_buf[it][s] = h0;
+            l_buf[it][s] = l0;
+            sq_f[s] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq_f[s]))));
+        }
+    }
+
+#pragma unroll
+    for (int s = 0; s < R; ++s) {
+        const float ws = warp_reduce_sum(sq_f[s]);
+        if (lane == 0) s_red_f[s][warp] = ws;
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int s = 0; s < R; ++s) {
+            const float tot = warp_reduce_sum((lane < 8) ? s_red_f[s][lane] : 0.0f);
+            if (lane == 0) s_red_f[s][0] = rsqrtf(tot * kInvW + kFilmEps);
+        }
+    }
+    __syncthreads();
+
+    float inv_f[R];
+#pragma unroll
+    for (int s = 0; s < R; ++s) inv_f[s] = wide_res_rows::uniform(s_red_f[s][0]);
+
+    const float* const pg = wide_res_rows::scalar(film_gamma);
+    const float* const pb = wide_res_rows::scalar(film_beta);
+    float4 mix1[IT];
+    float4 mix2[HAS_OUT2 ? IT : 1];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const float4 gm = wide_res_rows::load<float4>(pg, o16, it * 4096);
+        const float4 bt = wide_res_rows::load<float4>(pb, o16, it * 4096);
+        const float g0 = 1.0f + gm.x, g1 = 1.0f + gm.y, g2 = 1.0f + gm.z, g3 = 1.0f + gm.w;
+        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int s = 0; s < R; ++s) {
+            const float4 v = wide_res_rows::unpack(h_buf[it][s], l_buf[it][s]);
+            const float f = inv_f[s];
+            const float4 vf = make_float4(
+                v.x * g0 + bt.x * (v.x * f),
+                v.y * g1 + bt.y * (v.y * f),
+                v.z * g2 + bt.z * (v.z * f),
+                v.w * g3 + bt.w * (v.w * f));
+            ushort4 hf;
+            uchar4 lf;
+            wide_res_rows::pack(vf, hf, lf);
+            wide_res_rows::store<ushort4>(hi + s * W, o8, it * 2048, hf);
+            wide_res_rows::store<uchar4>(lo + s * W, o4, it * 1024, lf);
+            const float4 v24 = wide_res_rows::unpack(hf, lf);
+            a.x = fmaf(g_r1[s], v24.x, a.x);
+            a.y = fmaf(g_r1[s], v24.y, a.y);
+            a.z = fmaf(g_r1[s], v24.z, a.z);
+            a.w = fmaf(g_r1[s], v24.w, a.w);
+            if constexpr (HAS_OUT2) {
+                b.x = fmaf(g_r2[s], v24.x, b.x);
+                b.y = fmaf(g_r2[s], v24.y, b.y);
+                b.z = fmaf(g_r2[s], v24.z, b.z);
+                b.w = fmaf(g_r2[s], v24.w, b.w);
+            }
+        }
+        mix1[it] = a;
+        sq1 = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sq1))));
+        if constexpr (HAS_OUT2) {
+            mix2[it] = b;
+            sq2 = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, sq2))));
+        }
+    }
+
+    sq1 = warp_reduce_sum(sq1);
+    if constexpr (HAS_OUT2) sq2 = warp_reduce_sum(sq2);
+    if (lane == 0) {
+        s_red_o[0][warp] = sq1;
+        if constexpr (HAS_OUT2) s_red_o[1][warp] = sq2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float t1 = warp_reduce_sum((lane < 8) ? s_red_o[0][lane] : 0.0f);
+        const float t2 = HAS_OUT2 ? warp_reduce_sum((lane < 8) ? s_red_o[1][lane] : 0.0f) : 0.0f;
+        if (lane == 0) {
+            s_red_o[0][0] = rsqrtf(t1 * kInvW + eps);
+            if constexpr (HAS_OUT2) s_red_o[1][0] = rsqrtf(t2 * kInvW + eps);
+        }
+    }
+    __syncthreads();
+
+    const float i1 = wide_res_rows::uniform(s_red_o[0][0]);
+    const float i2 = HAS_OUT2 ? wide_res_rows::uniform(s_red_o[1][0]) : 0.0f;
+    float* const p_o1 = wide_res_rows::scalar(out1 + tok);
+    float* const p_o2 = HAS_OUT2 ? wide_res_rows::scalar(out2 + tok) : nullptr;
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const float4 nw1 = norm_w1 ? wide_res_rows::load<float4>(wide_res_rows::scalar(norm_w1), o16, it * 4096)
+                                   : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        wide_res_rows::store<float4>(p_o1, o16, it * 4096, make_float4(
+            mix1[it].x * i1 * nw1.x, mix1[it].y * i1 * nw1.y,
+            mix1[it].z * i1 * nw1.z, mix1[it].w * i1 * nw1.w));
+        if constexpr (HAS_OUT2) {
+            const float4 nw2 = norm_w2 ? wide_res_rows::load<float4>(wide_res_rows::scalar(norm_w2), o16, it * 4096)
+                                       : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            wide_res_rows::store<float4>(p_o2, o16, it * 4096, make_float4(
+                mix2[it].x * i2 * nw2.x, mix2[it].y * i2 * nw2.y,
+                mix2[it].z * i2 * nw2.z, mix2[it].w * i2 * nw2.w));
+        }
+    }
+}
+
+bool launch_wide_res_write_film_dual_read_fp24(
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* film_gamma,
+    const float* film_beta,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (M <= 0 || H != 3072 || num_res != 3 ||
+        !streams_hi || !streams_lo || !film_gamma || !film_beta ||
+        !read_logit1 || !out1) {
+        return false;
+    }
+    const bool has_write = (update != nullptr);
+    if (has_write && (!write_logit || !retention_logit)) return false;
+    const bool has_out2 = (read_logit2 != nullptr && out2 != nullptr);
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(streams_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(streams_lo) & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(film_gamma) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(film_beta) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out1) & 15u) == 0u) &&
+        (update == nullptr || (reinterpret_cast<uintptr_t>(update) & 15u) == 0u) &&
+        (extra_update == nullptr || (reinterpret_cast<uintptr_t>(extra_update) & 15u) == 0u) &&
+        (norm_w1 == nullptr || (reinterpret_cast<uintptr_t>(norm_w1) & 15u) == 0u) &&
+        (!has_out2 || (reinterpret_cast<uintptr_t>(out2) & 15u) == 0u) &&
+        (!has_out2 || norm_w2 == nullptr || (reinterpret_cast<uintptr_t>(norm_w2) & 15u) == 0u);
+    if (!aligned) return false;
+
+    if (has_write && has_out2) {
+        wide_res_write_film_dual_read_h3072_r3_fp24_kernel<true, true><<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+            film_gamma, film_beta, read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, eps, d_early_stop);
+    } else if (has_write) {
+        wide_res_write_film_dual_read_h3072_r3_fp24_kernel<true, false><<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+            film_gamma, film_beta, read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, M, eps, d_early_stop);
+    } else if (has_out2) {
+        wide_res_write_film_dual_read_h3072_r3_fp24_kernel<false, true><<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, nullptr, nullptr, nullptr, nullptr, max_forget,
+            film_gamma, film_beta, read_logit1, norm_w1, out1, read_logit2, norm_w2, out2, M, eps, d_early_stop);
+    } else {
+        wide_res_write_film_dual_read_h3072_r3_fp24_kernel<false, false><<<M, 256, 0, stream>>>(
+            streams_hi, streams_lo, nullptr, nullptr, nullptr, nullptr, max_forget,
+            film_gamma, film_beta, read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, M, eps, d_early_stop);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool launch_wide_res_write_decensor_and_dual_read_h3072_r3_fp24(
     uint16_t* streams_hi,
     uint8_t* streams_lo,
@@ -24476,7 +24745,15 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
         const char* s = hf::env::get("NEFON_GDP_H3_VERIFY_OPT");
         return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
     }();
-    if (h3_verify_opt_ghost && use_deltalog_ghost && num_householder <= 3 &&
+    // Wave-91 T2 (P2-1): evaluate spectral anchor BEFORE Ghost96 fast path so
+    // NEFON_GDP_H3_VERIFY_OPT=1 and NEFON_GDP_SPECTRAL_ANCHOR=1 compose cleanly.
+    const bool use_spectral_anchor =
+        (spectral_anchor != nullptr) &&
+        (spectral_anchor->d_flag != nullptr) &&
+        (spectral_anchor->d_mask != nullptr) &&
+        (spectral_anchor->mask_words > 0) &&
+        (spectral_anchor->layer_idx >= 0);
+    if (!use_spectral_anchor && h3_verify_opt_ghost && use_deltalog_ghost && num_householder <= 3 &&
         M >= 1 && M <= w81_gdp_router::kGdpGateMaxM &&
         (z_gate_f32 == nullptr || (gate_sq_tmp != nullptr && gate_done_tmp != nullptr))) {
         if (w81_gdp_router::launch_w85_gdp_h3_ghost_readonly(
@@ -24495,12 +24772,6 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const size_t eff_ssm_stride  = (eff_ring_slots > 1) ? ssm_hist_stride : 0;
     const int32_t* eff_d_ring    = (eff_ring_slots > 1) ? d_ring_slot : nullptr;
 
-    const bool use_spectral_anchor =
-        (spectral_anchor != nullptr) &&
-        (spectral_anchor->d_flag != nullptr) &&
-        (spectral_anchor->d_mask != nullptr) &&
-        (spectral_anchor->mask_words > 0) &&
-        (spectral_anchor->layer_idx >= 0);
     if (use_spectral_anchor) {
         const float eff_damp =
             (spectral_anchor->alpha_damp >= 0.5f && spectral_anchor->alpha_damp <= 1.0f)

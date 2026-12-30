@@ -62,6 +62,7 @@ namespace hf::nemochonk::router_int8 {
 inline constexpr const char* kEnvRouterPhantomFoldInt8 = "NEFON_ROUTER_PHANTOMFOLD_INT8";
 inline constexpr const char* kEnvRouterInt8Path = "NEFON_ROUTER_INT8_PATH";
 inline constexpr std::string_view kFormatTag = "nemochonk_router_phantomfold_int8_v1";
+inline constexpr std::string_view kSchemaV1Tag = "router_phantomfold_int8_v1";
 
 inline constexpr float kDefaultPhantomTau = 0.01f;
 inline constexpr uint32_t kDefaultNumMoeLayers = 28u;
@@ -189,12 +190,15 @@ struct RouterInt8Weight {
     const uint32_t* q_packed = nullptr;      // [num_experts, dim / 4] packed 4x int8 LE
     const float* row_sc = nullptr;           // [num_experts] F32 per-row scale
     const uint16_t* mean_cone_f16 = nullptr; // [dim] F16 Rank-1 mean-cone g_bar (optional)
+    const float* norm_w_div = nullptr;       // [dim] F32 non-owning shortcut_norm_w for eff_mc (0 B extra)
     int num_experts = 0;
     int dim = 0;
+    uint8_t uses_x_norm = 0u;                // 1: eff_mc_int8 (divides x_sc by norm_w_div), 0: phtr_mc
 
     bool valid() const noexcept {
         return q_packed != nullptr && row_sc != nullptr &&
-               num_experts > 0 && dim > 0 && (dim % 4) == 0;
+               num_experts > 0 && dim > 0 && (dim % 4) == 0 &&
+               (uses_x_norm == 0u || norm_w_div != nullptr);
     }
 };
 
@@ -205,6 +209,7 @@ struct QuantizedRouterLayer {
     uint32_t num_experts = 0u;
     uint32_t hidden_dim = 0u;
     uint32_t phantom_cols_zeroed = 0u;
+    uint8_t uses_x_norm = 0u;              // 1: eff_mc_int8 (reads pre-gamma x_norm), 0: phtr_mc
     bool has_mean_cone = false;
     std::vector<uint32_t> q_packed;        // [E * (H / 4)] packed 4x int8 LE
     std::vector<float> row_sc;             // [E] FP32 least-squares refined scale
@@ -377,7 +382,9 @@ inline bool quantize_router_phtr_mc_int8(
 }
 
 // ----------------------------------------------------------------------------
-// Exact CPU Reference GEMV (matches gfx1100 kernel algebraically)
+// Exact CPU Reference GEMV (matches gfx1100 kernel algebraically).
+// When norm_w_div != nullptr (eff_mc_int8, uses_x_norm == 1), recovers pre-gamma
+// x_norm[d] = x_in[d] / norm_w_div[d] in FP32 with fail-closed zero/NaN check.
 // ----------------------------------------------------------------------------
 inline bool eval_router_int8_gemv_cpu(
     const uint32_t* q_packed,
@@ -389,20 +396,30 @@ inline bool eval_router_int8_gemv_cpu(
     uint32_t H,
     uint32_t M,
     uint32_t x_stride,
-    uint32_t y_stride) noexcept {
+    uint32_t y_stride,
+    const float* norm_w_div = nullptr) noexcept {
     if (!q_packed || !row_sc || !x_in || !y_out || E == 0u || H == 0u || M == 0u ||
         (H % 4u) != 0u || x_stride < H || y_stride < E) {
         return false;
+    }
+    if (norm_w_div != nullptr) {
+        for (uint32_t d = 0u; d < H; ++d) {
+            const float g = norm_w_div[d];
+            if (!std::isfinite(g) || g == 0.0f) return false;
+        }
     }
     const uint32_t wpr = H / 4u;
     for (uint32_t m = 0u; m < M; ++m) {
         const float* xm = x_in + static_cast<size_t>(m) * x_stride;
         float* ym = y_out + static_cast<size_t>(m) * y_stride;
+        auto x_at = [&](uint32_t d) noexcept -> double {
+            const float rv = xm[d];
+            return static_cast<double>(norm_w_div ? (rv / norm_w_div[d]) : rv);
+        };
         double mc_shift = 0.0;
         if (mean_cone_f16 != nullptr) {
             for (uint32_t d = 0u; d < H; ++d) {
-                mc_shift += static_cast<double>(f16_bits_to_f32(mean_cone_f16[d])) *
-                            static_cast<double>(xm[d]);
+                mc_shift += static_cast<double>(f16_bits_to_f32(mean_cone_f16[d])) * x_at(d);
             }
         }
         for (uint32_t e = 0u; e < E; ++e) {
@@ -411,10 +428,10 @@ inline bool eval_router_int8_gemv_cpu(
             for (uint32_t w = 0u; w < wpr; ++w) {
                 const uint32_t pk = row[w];
                 const uint32_t d0 = w * 4u;
-                acc += static_cast<double>(unpack_i8_from_u32(pk, 0u)) * static_cast<double>(xm[d0 + 0u]);
-                acc += static_cast<double>(unpack_i8_from_u32(pk, 1u)) * static_cast<double>(xm[d0 + 1u]);
-                acc += static_cast<double>(unpack_i8_from_u32(pk, 2u)) * static_cast<double>(xm[d0 + 2u]);
-                acc += static_cast<double>(unpack_i8_from_u32(pk, 3u)) * static_cast<double>(xm[d0 + 3u]);
+                acc += static_cast<double>(unpack_i8_from_u32(pk, 0u)) * x_at(d0 + 0u);
+                acc += static_cast<double>(unpack_i8_from_u32(pk, 1u)) * x_at(d0 + 1u);
+                acc += static_cast<double>(unpack_i8_from_u32(pk, 2u)) * x_at(d0 + 2u);
+                acc += static_cast<double>(unpack_i8_from_u32(pk, 3u)) * x_at(d0 + 3u);
             }
             ym[e] = static_cast<float>(acc * static_cast<double>(row_sc[e]) + mc_shift);
         }
@@ -756,8 +773,12 @@ inline bool load_router_int8_safetensors(const std::string& path,
     if (!reader.parse(entries, meta, perr)) return fail(perr);
 
     if (auto it = meta.find("format"); it != meta.end() && !it->second.empty() &&
-        it->second != kFormatTag) {
+        it->second != kFormatTag && it->second != kSchemaV1Tag) {
         return fail("router_int8: unsupported format '" + it->second + "'");
+    }
+    if (auto it = meta.find("schema_version"); it != meta.end() && !it->second.empty() &&
+        it->second != kSchemaV1Tag && it->second != kFormatTag) {
+        return fail("router_int8: unsupported schema_version '" + it->second + "'");
     }
     std::string mode = "phtr_mc";
     if (auto it = meta.find("mode"); it != meta.end() && !it->second.empty()) {
@@ -765,12 +786,17 @@ inline bool load_router_int8_safetensors(const std::string& path,
         if (mode == "eff_fold_mc" || mode == "eff_fold") {
             return fail(
                 "router_int8: mode='" + it->second +
-                "' requires pre-gamma x_norm hook; cannot run on gamma-scaled d_sc_in_ (use phtr_mc)");
+                "' requires explicit per-layer uses_x_norm (use adaptive_mc_int8 or phtr_mc)");
         }
-        if (mode != "phtr_mc" && mode != "phtr_mc_int8" && mode != "int8_sym") {
+        if (mode != "phtr_mc" && mode != "phtr_mc_int8" && mode != "int8_sym" &&
+            mode != "adaptive_mc_int8") {
             return fail("router_int8: unsupported mode '" + it->second + "'");
         }
     }
+    const bool is_adaptive = (mode == "adaptive_mc_int8");
+    const bool require_mean_restore =
+        (meta.count("emit_mean_restore") && detail::ascii_lower(meta["emit_mean_restore"]) == "true") ||
+        (meta.count("mean_center") && detail::ascii_lower(meta["mean_center"]) == "true");
 
     // Validate bounds & non-overlapping ranges across all tensors.
     std::vector<const detail::StEntry*> sorted_entries;
@@ -805,6 +831,7 @@ inline bool load_router_int8_safetensors(const std::string& path,
         const detail::StEntry* qw = nullptr;
         const detail::StEntry* sc = nullptr;
         const detail::StEntry* mc = nullptr;
+        const detail::StEntry* uxn = nullptr;
     };
     std::map<std::pair<bool, int>, RawLayer> grouped;
     for (const auto& e : entries) {
@@ -821,9 +848,12 @@ inline bool load_router_int8_safetensors(const std::string& path,
         } else if (field == "row_scale" || field == "row_sc" || field == "scale") {
             if (rl.sc != nullptr) return fail("router_int8: duplicate row_scale for " + e.name);
             rl.sc = &e;
-        } else if (field == "mean_cone" || field == "g_bar") {
+        } else if (field == "mean_cone" || field == "g_bar" || field == "mean_col_fp16") {
             if (rl.mc != nullptr) return fail("router_int8: duplicate mean_cone for " + e.name);
             rl.mc = &e;
+        } else if (field == "uses_x_norm") {
+            if (rl.uxn != nullptr) return fail("router_int8: duplicate uses_x_norm for " + e.name);
+            rl.uxn = &e;
         } else {
             return fail("router_int8: unrecognized gate tensor field '" + std::string(field) + "'");
         }
@@ -911,6 +941,27 @@ inline bool load_router_int8_safetensors(const std::string& path,
                 return fail("router_int8: non-finite row_scale at layer idx=" +
                             std::to_string(key.second) + " row=" + std::to_string(e));
             }
+        }
+
+        if (rl.uxn != nullptr) {
+            if (rl.uxn->dtype != "U8" || rl.uxn->shape.size() != 1u || rl.uxn->shape[0] != 1u) {
+                return fail("router_int8: uses_x_norm must be U8 [1] for layer idx=" +
+                            std::to_string(key.second));
+            }
+            if (!read_tensor_bytes(*rl.uxn, raw) || raw.size() != 1u) return false;
+            if (raw[0] > 1u) {
+                return fail("router_int8: uses_x_norm must be 0 or 1 for layer idx=" +
+                            std::to_string(key.second));
+            }
+            layer.uses_x_norm = raw[0];
+        } else if (is_adaptive) {
+            return fail("router_int8: adaptive_mc_int8 missing uses_x_norm for layer idx=" +
+                        std::to_string(key.second));
+        }
+
+        if (require_mean_restore && rl.mc == nullptr) {
+            return fail("router_int8: T18 mean restoration vector missing for layer idx=" +
+                        std::to_string(key.second));
         }
 
         if (rl.mc != nullptr) {

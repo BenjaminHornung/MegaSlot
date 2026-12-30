@@ -20,7 +20,8 @@ namespace v4_ingraph {
 // Zero-dependency header shared between nemochonk_engine.cu and CPU unit tests.
 
 inline constexpr int32_t kMaxStaticNowaitBiasTokens = 128;
-inline constexpr uint32_t kDh16NowaitMaxRows = 16384u;
+// Supports 16K, 20K, and 24K draft heads (<= uint16_t max and <= 64 KiB/CU FP32 LDS in stage1).
+inline constexpr uint32_t kDh16NowaitMaxRows = 24576u;
 
 struct NowaitBiasMatch {
     bool  ingraph_ok = false;

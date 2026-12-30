@@ -3711,7 +3711,7 @@ void launch_wss_moe_singleton_prune(
         (M * top_k) > EXL3_GRP_MAX_PAIRS || !std::isfinite(eps) || eps <= 0.0f) {
         return;
     }
-    const float clamped_eps = std::clamp(eps, 0.0f, 0.25f);
+    const float clamped_eps = std::clamp(eps, 0.0f, wss_moe::kWssMoeMaxSingletonEps);
     nemochonk_wss_moe_singleton_prune_kernel<<<1, 32, 0, stream>>>(
         topk_ids, topk_weights, wss_nu_row, M, num_experts, top_k,
         std::max(1, k_min), d_lat, z_sigma, clamped_eps, d_early_stop);
@@ -3792,7 +3792,7 @@ void launch_w81_router_topk_and_moe_plan_wss(
         fuse_prerot && x_f32 != nullptr && experts != nullptr && x_rot_pairs != nullptr &&
         L > 0 && ((L & 127) == 0);
     const float clamped_eps = (std::isfinite(wss_singleton_eps) && wss_singleton_eps > 0.0f)
-        ? std::clamp(wss_singleton_eps, 0.0f, 0.25f) : 0.0f;
+        ? std::clamp(wss_singleton_eps, 0.0f, wss_moe::kWssMoeMaxSingletonEps) : 0.0f;
 
     auto dispatch = [&]<bool KDOWN, bool VEC4, bool PREROT>() {
         w81_router_topk_and_moe_plan_wss_kernel<KDOWN, VEC4, PREROT><<<1, 128, 0, stream>>>(

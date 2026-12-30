@@ -8,7 +8,7 @@
 // draft proposals.
 //
 // Exact footprint proof:
-//   16,384 * 4 * sizeof(uint16_t) = 131,072 bytes = 128 KiB (L2-resident!).
+//   24,576 * 4 * sizeof(uint16_t) = 196,608 bytes = 192 KiB (L2-resident!).
 //
 // Recency/LRU replacement:
 //   Slot 0 is MRU, slot 3 is LRU. Hits promote to slot 0; misses shift right
@@ -31,13 +31,14 @@
 
 namespace hf::nemochonk::dh16_recycling {
 
-inline constexpr std::size_t kDh16Vocab = 16384u;
+// Supports 16K, 20K, and 24K draft heads (24,576 * 4 * 2 B = 192 KiB, L2-resident on host).
+inline constexpr std::size_t kDh16Vocab = 24576u;
 inline constexpr std::size_t kRecycleWays = 4u;
 inline constexpr uint16_t kEmptyId = 0xFFFFu;
 inline constexpr bool kLosslessTvdZero = true;
 
 // ============================================================================
-// 128 KiB Adjacency Matrix (16,384 x 4 x uint16_t, MRU-to-LRU order)
+// 192 KiB Adjacency Matrix (24,576 x 4 x uint16_t, MRU-to-LRU order)
 // ============================================================================
 
 struct alignas(64) Dh16AdjacencyTable {
@@ -123,10 +124,10 @@ struct alignas(64) Dh16AdjacencyTable {
     }
 };
 
-static_assert(sizeof(Dh16AdjacencyTable) == 131072u,
-              "DH16 token recycling adjacency table must be exactly 128 KiB");
+static_assert(sizeof(Dh16AdjacencyTable) == 196608u,
+              "DH16 token recycling adjacency table must be exactly 192 KiB");
 static_assert(sizeof(Dh16AdjacencyTable) == kDh16Vocab * kRecycleWays * sizeof(uint16_t),
-              "Exact 16384 x 4 x uint16_t layout check");
+              "Exact 24576 x 4 x uint16_t layout check");
 
 // ============================================================================
 // Break-Even Gate: p_accept_ema > delta_t_moe_ms * tps_ema / 1000.0f
@@ -226,7 +227,7 @@ private:
 };
 
 // ============================================================================
-// Combined Zero-Alloc DH16 Token Recycler (128 KiB Table + Break-Even Gate)
+// Combined Zero-Alloc DH16 Token Recycler (192 KiB Table + Break-Even Gate)
 // ============================================================================
 
 struct RecyclingStats {

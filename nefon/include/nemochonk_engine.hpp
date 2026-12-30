@@ -5268,6 +5268,10 @@ private:
     int32_t* h_v4_macro_escalate_flag_ = nullptr;
     // Wave-87 T2: Stage-1.5 halt_head tap-parity (D2) & Zero-LMHead certified Pass-3 skip (D1).
     bool v4_halt_tap_parity_ = false;
+    // Wave-91 T2: opt-in zero-KL-drift V4 3x2 rtr_ro optimizations (NEFON_V4_MACRO_R2_W91_OPT=1, default 0).
+    bool v4_macro_r2_w91_opt_ = false;
+    const float* active_v4_macro_next_film_gamma_ = nullptr;
+    const float* active_v4_macro_next_film_beta_ = nullptr;
     bool v4_zero_lmhead_cert_skip_ = false;
     bool v4_zero_lmhead_cert_skip_active_ = false;
     float v4_zero_lmhead_eps_ = 0.05f;
@@ -5277,6 +5281,7 @@ private:
     int32_t* d_v4_p3_skip_all_ = nullptr;     // [8] int32 (32 B, pair-local Pass-3 early-exit flag)
     bool v4_macro_rtr_ro_step_active(int M) const noexcept;
     void destroy_v4_macro_r2_graphs() noexcept;
+    void emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig);
     void emit_v4_macro_r2_body(
         int M, int past_len, bool v_sparse, bool v_hist11, int v_mqa_splits,
         bool v_fused_argmax, bool v_skip_argmax, bool v_mtp_spec, bool v_greedy_commit);
@@ -5406,6 +5411,7 @@ private:
     bool v4_speed_has_lc_ = false;
     bool v4_speed_has_cd_ = false;
     bool v4_speed_has_dh_ = false;
+    int v4_speed_dh_cols_ = 0;               // 16384 when v4_cd_dab U_cd [16384,16] loaded
     float v4_pre_block2_tau_ = 0.50f;
     bool v4_pre_block2_tau_explicit_ = false;
     float v4_request_effort_scalar_ = 0.50f;  // none=0.0, low=0.25, med=0.50, high=0.75, max/persist=1.0

@@ -11,7 +11,7 @@
 //   5. Part 2 Singleton-Only pruning across 12,000+ M=2..6 routing waves:
 //      0 shared experts ever dropped, 0 top-1 experts dropped, 0 tangent-sphere
 //      violations (cos >= sqrt(1 - eps^2)), M=1 untouched, eps<=0 untouched,
-//      eps clamped [0, 0.25], CG-ASS dead rows preserved, k_min=4 floor enforced.
+//      eps clamped [0, 0.35], CG-ASS dead rows preserved, k_min=4 floor enforced.
 //   6. graph_any_order::parse_signature() == 0 Arg::Opaque & RoutedMoE affinity
 //      for all 4 new WSS-MoE kernels.
 
@@ -351,6 +351,29 @@ void test_part2_adversarial_invariants() {
         check(clamp_singleton_eps(0.30f) == 0.30f, "clamp eps 0.30 -> 0.30");
         check(clamp_singleton_eps(0.35f) == 0.35f, "clamp eps 0.35 -> 0.35");
         check(clamp_singleton_eps(0.50f) == 0.35f, "clamp eps 0.50 -> 0.35");
+        check(kWssMoeMaxSingletonEps == 0.35f, "kWssMoeMaxSingletonEps == 0.35f (P1-1)");
+
+        // P1-1 regression check: eps=0.35f must NOT be silently clamped down to 0.25f.
+        // Construct a singleton expert whose tangent-sphere L1/L2 ratio sits strictly in (0.25, 0.35):
+        //   row 0 has top1=10.0, 4 shared/large=5.0, and 1 singleton with w=3.2 (all nu=1.0).
+        //   s2_all = sqrt(100 + 4*25 + 10.24) = sqrt(210.24) ~= 14.4997,
+        //   with d_lat=0 (no z_sigma term) ratio = 3.2 / 14.4997 ~= 0.2207? Let's use w=4.3:
+        //   s2_all = sqrt(100 + 4*25 + 18.49) = sqrt(218.49) ~= 14.7814 -> ratio = 4.3 / 14.7814 ~= 0.2909 in (0.25, 0.35)!
+        {
+            int32_t ids25[12] = {0, 1, 2, 3, 4, 5,   0, 1, 2, 3, 4, 6};
+            float   w25[12]   = {10.0f, 5.0f, 5.0f, 5.0f, 5.0f, 4.3f,
+                                 10.0f, 5.0f, 5.0f, 5.0f, 5.0f, 4.3f};
+            int32_t ids35[12];
+            float   w35[12];
+            std::memcpy(ids35, ids25, sizeof(ids25));
+            std::memcpy(w35, w25, sizeof(w25));
+            const auto st25 = singleton_prune_batch_cpu(ids25, w25, nullptr, 2, 32, 6, 0.25f, 4, 0, 0.0f);
+            const auto st35 = singleton_prune_batch_cpu(ids35, w35, nullptr, 2, 32, 6, 0.35f, 4, 0, 0.0f);
+            check(st25.pruned_slots == 0 && ids25[5] == 5 && ids25[11] == 6,
+                  "P1-1: eps=0.25f keeps ratio~0.291 singletons");
+            check(st35.pruned_slots == 2 && ids35[5] == -1 && ids35[11] == -1,
+                  "P1-1: eps=0.35f prunes ratio~0.291 singletons (NOT clamped to 0.25f)");
+        }
 
         int32_t ids[20] = {0,1,2,3,4,5,6,7,8,9, 10,11,12,13,14,15,16,17,18,19};
         float w[20];

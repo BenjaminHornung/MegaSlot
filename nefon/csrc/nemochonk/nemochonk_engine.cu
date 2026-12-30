@@ -1,4 +1,5 @@
 #include "nemochonk_engine.hpp"
+#include "v4_macro_r2_w91_policy.hpp"
 #include "mtp_diagsplit.hpp"
 #include "graph_any_order.hpp"
 #include "mtp_norm_tail.hpp"
@@ -8314,7 +8315,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             } else if (aligned_auto) {
                 std::string conflict_name;
                 const auto iso = st_.check_tensor_4kib_page_isolated("tok_embeddings.weight", &conflict_name, 4096);
-                allow_mmap_register = iso.isolated || (te.nbytes > (2560ULL << 20));
+                allow_mmap_register = iso.isolated;
                 if (iso.isolated) {
                     std::fprintf(stderr,
                         "[nemochonk] NEFON_MAPPED_EMB_MMAP_ALIGNED_AUTO=1: tok_embeddings.weight is 4-KiB page-isolated "
@@ -8680,6 +8681,19 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                             std::to_string(bw.num_experts) + "x" + std::to_string(H) + ", got " +
                             std::to_string(ql->num_experts) + "x" + std::to_string(ql->hidden_dim) + ")");
                     }
+                    if (ql->uses_x_norm != 0u) {
+                        const std::vector<float> gamma_chk =
+                            read_f32_host(ep + "shortcut_moe_pre_norm.weight", size_t(H));
+                        for (size_t d = 0; d < size_t(H); ++d) {
+                            const float gv = gamma_chk[d];
+                            if (!std::isfinite(gv) || std::fabs(gv) < 1e-30f) {
+                                throw std::runtime_error(
+                                    "NemoChonkEngine: router_int8 eff_mc_int8 (uses_x_norm=1) rejected at layer " +
+                                    std::to_string(ep_layer_idx) + " col=" + std::to_string(d) +
+                                    " (non-finite or near-zero shortcut_moe_pre_norm gamma)");
+                            }
+                        }
+                    }
                 } else {
                     if (!router_int8_path.empty()) {
                         throw std::runtime_error(
@@ -8776,7 +8790,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 }
                 bw.gate = {};
                 bw.gate_int8 = router_int8::RouterInt8Weight{
-                    d_q, d_sc, d_mc, bw.num_experts, H};
+                    d_q, d_sc, d_mc,
+                    (ql->uses_x_norm != 0u) ? bw.shortcut_norm_w : nullptr,
+                    bw.num_experts, H, ql->uses_x_norm};
                 if (!can_fold_thermo && has_router_bias) {
                     bw.router_biases = upload_f32(bias_key, size_t(bw.num_experts));
                     if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
@@ -12819,6 +12835,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             v4_speed_has_lc_ = has_lc;
             v4_speed_has_cd_ = has_cd;
             v4_speed_has_dh_ = has_dh;
+            v4_speed_dh_cols_ = has_dh ? 16384 : 0;
             v4_speed_row_cap_ = rcap;
             const double sc_mib = double(hk_elems * (sizeof(uint16_t) + sizeof(float)) +
                                          r1_elems * sizeof(float) +
@@ -13500,6 +13517,13 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     }
     init_online_ttt_async_if_enabled();
     init_dh16_recycling_if_enabled();
+    if (v4_speed_has_dh_ && v4_speed_dh_cols_ > 0 && draft_head_16k_active_ &&
+        dh16_draft_vocab_ > v4_speed_dh_cols_) {
+        std::fprintf(stderr,
+            "[nemochonk] V4Speed: DH delta [0..%d) applied; appended rows [%d..%d) use 0.0f delta\n",
+            v4_speed_dh_cols_, v4_speed_dh_cols_, dh16_draft_vocab_);
+        std::fflush(stderr);
+    }
     init_exemplar_draft_if_enabled();
 
     eg_looper_.reset();
@@ -15275,6 +15299,7 @@ void NemoChonkEngine::dispatch_router_gate(
         p.x_stride_elems = p.H;
         p.y_stride_elems = p.E;
         p.d_early_stop = d_early_stop;
+        p.norm_w_div = (bw.gate_int8.uses_x_norm != 0u) ? bw.gate_int8.norm_w_div : nullptr;
         if (v7_rdna3::launch_router_int8_gemv(p, stream_) != cudaSuccess) {
             throw std::runtime_error("NemoChonkEngine: launch_router_int8_gemv failed");
         }
@@ -18059,6 +18084,7 @@ void NemoChonkEngine::release_v4_speed_bridges() noexcept {
     v4_speed_has_lc_ = false;
     v4_speed_has_cd_ = false;
     v4_speed_has_dh_ = false;
+    v4_speed_dh_cols_ = 0;
     v4_pre_block2_tau_ = 0.50f;
     v4_pre_block2_tau_explicit_ = false;
     v4_gate_h1_only_ = true;
@@ -18221,6 +18247,127 @@ bool NemoChonkEngine::v4_macro_rtr_ro_step_active(int M) const noexcept {
     return v4_macro_effort_tier_allows(v4_request_effort_tier_);
 }
 
+void NemoChonkEngine::emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig) {
+    const int H = cfg_.dim;
+    nemochonk_set_dec_i32_kernel<<<1, 1, 0, stream_>>>(d_dsa_pos_, d_mtp_pos_);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    launch_mtp_prep_cat_rmsnorm(
+        d_tok_emb_mapped_, d_dsa_toks_, d_last_trunk_hidden_, d_verify_hiddens_,
+        mtp_.norm_e, mtp_.norm_h, d_mtp_cat_, M, H, H,
+        cfg_.vocab_size, cfg_.norm_eps, tok_emb_dtype_code_, stream_);
+    launch_linear(mtp_.mtp_linear, d_mtp_cat_, d_ffn_in_, M, false, d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_);
+    maybe_launch_mtp_diagsplit_add(d_mtp_cat_, d_ffn_in_, M);
+    launch_rmsnorm_f32(d_ffn_in_, mtp_.attn_norm, d_sublayer_y_, M, H, cfg_.norm_eps, stream_);
+    if (mtp_.wk.is_exl3 && mtp_.wv.is_exl3 && mtp_.idx_wk.is_exl3 &&
+        mtp_.wk.exl3.bits == mtp_.wv.exl3.bits &&
+        mtp_.wk.exl3.bits == mtp_.idx_wk.exl3.bits) {
+        const hf::Exl3Linear* ws[3] = {&mtp_.wk.exl3, &mtp_.wv.exl3, &mtp_.idx_wk.exl3};
+        float* ys[3] = {d_dsa_k_, d_dsa_v_, d_idx_k_};
+        launch_exl3_matrix_linear_multi(ws, ys, 3, d_sublayer_y_, M, d_scratch_bf16_, stream_, mtp_dense_nt_override_);
+    } else {
+        launch_linear(mtp_.wk, d_sublayer_y_, d_dsa_k_, M, false, d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_);
+        launch_linear(mtp_.wv, d_sublayer_y_, d_dsa_v_, M, false, d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_);
+        launch_linear(mtp_.idx_wk, d_sublayer_y_, d_idx_k_, M, false, d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_);
+    }
+    const int D = cfg_.head_dim;
+    const int idx_d = cfg_.mtp_dsa_head_dim;
+    // P0-1 (Carbon Audit): apply DIG-MTP Sink+Ring slot translation inside verify_macro_r2
+    // (matching forward_chunk) so past_len >= W never writes OOB past d_mtp_kv_cache_ / d_mtp_idx_k_cache_.
+    if (dig_mtp_active()) {
+        nemochonk_set_mtp_dig_pos_kernel<<<1, 32, 0, stream_>>>(
+            d_mtp_pos_, d_mtp_idx_pos_, nullptr, M, mtp_idx_cap_, nullptr, mtp_dig_sink_);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        if (batch_dig) {
+            // Wave-91 T2 (P1-5): batched 2-launch dispatch using per-row d_write_pos = d_mtp_idx_pos_.
+            if (mtp_kv_is_ring()) {
+                if (kv_mode_ == NemoChonkKvMode::K4V2) {
+                    launch_dsa_kv_quant_store_k4v2_dpos(
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_idx_pos_, mtp_kv_cap_, D, stream_, M,
+                        nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers),
+                        /*d_write_pos=*/d_mtp_idx_pos_);
+                } else {
+                    launch_dsa_kv_quant_store_fp8_dpos(
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_idx_pos_, mtp_kv_cap_, D, stream_, M,
+                        nullptr, /*d_write_pos=*/d_mtp_idx_pos_);
+                }
+            } else {
+                if (kv_mode_ == NemoChonkKvMode::K4V2) {
+                    launch_dsa_kv_quant_store_k4v2_dpos(
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M,
+                        nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
+                } else {
+                    launch_dsa_kv_quant_store_fp8_dpos(
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
+                }
+            }
+            if (idx_int4_) {
+                launch_dsa_idx_k_quant_store_i4_dpos(
+                    d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+                    d_mtp_idx_k_cache_, d_mtp_idx_pos_, mtp_idx_cap_, idx_d, stream_, M,
+                    nullptr, /*d_write_pos=*/d_mtp_idx_pos_);
+            } else {
+                launch_dsa_idx_k_quant_store_fp8_dpos(
+                    d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+                    d_mtp_idx_k_cache_, d_mtp_idx_pos_, mtp_idx_cap_, idx_d, stream_, M,
+                    nullptr, /*d_write_pos=*/d_mtp_idx_pos_);
+            }
+        } else {
+            for (int m = 0; m < M; ++m) {
+                if (mtp_kv_is_ring()) {
+                    const float* k_m = d_dsa_k_ + size_t(m) * size_t(D);
+                    const float* v_m = d_dsa_v_ + size_t(m) * size_t(D);
+                    if (kv_mode_ == NemoChonkKvMode::K4V2) {
+                        launch_dsa_kv_quant_store_k4v2_dpos(
+                            k_m, v_m, d_mtp_kv_cache_, d_mtp_idx_pos_ + m, mtp_kv_cap_, D, stream_, 1,
+                            nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
+                    } else {
+                        launch_dsa_kv_quant_store_fp8_dpos(
+                            k_m, v_m, d_mtp_kv_cache_, d_mtp_idx_pos_ + m, mtp_kv_cap_, D, stream_, 1);
+                    }
+                }
+                const float* ik_m = d_idx_k_ + size_t(m) * size_t(idx_d);
+                if (idx_int4_) {
+                    launch_dsa_idx_k_quant_store_i4_dpos(
+                        ik_m, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+                        d_mtp_idx_k_cache_, d_mtp_idx_pos_ + m, mtp_idx_cap_, idx_d, stream_, 1);
+                } else {
+                    launch_dsa_idx_k_quant_store_fp8_dpos(
+                        ik_m, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+                        d_mtp_idx_k_cache_, d_mtp_idx_pos_ + m, mtp_idx_cap_, idx_d, stream_, 1);
+                }
+            }
+            if (!mtp_kv_is_ring()) {
+                if (kv_mode_ == NemoChonkKvMode::K4V2) {
+                    launch_dsa_kv_quant_store_k4v2_dpos(
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M,
+                        nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
+                } else {
+                    launch_dsa_kv_quant_store_fp8_dpos(
+                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
+                }
+            }
+        }
+    } else {
+        if (kv_mode_ == NemoChonkKvMode::K4V2) {
+            launch_dsa_kv_quant_store_k4v2_dpos(
+                d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M,
+                nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
+        } else {
+            launch_dsa_kv_quant_store_fp8_dpos(
+                d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
+        }
+        if (idx_int4_) {
+            launch_dsa_idx_k_quant_store_i4_dpos(
+                d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+                d_mtp_idx_k_cache_, d_mtp_pos_, max_seq_len_, idx_d, stream_, M);
+        } else {
+            launch_dsa_idx_k_quant_store_fp8_dpos(
+                d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
+                d_mtp_idx_k_cache_, d_mtp_pos_, max_seq_len_, idx_d, stream_, M);
+        }
+    }
+}
+
 void NemoChonkEngine::emit_v4_macro_r2_body(
     int M, int past_len, bool v_sparse, bool v_hist11, int v_mqa_splits,
     bool v_fused_argmax, bool v_skip_argmax, bool v_mtp_spec, bool v_greedy_commit)
@@ -18280,6 +18427,25 @@ void NemoChonkEngine::emit_v4_macro_r2_body(
         s_reentry_in, d_v4_macro_x_entry_,
         d_streams_hi_, d_streams_lo_, d_v4_macro_tmp_, stream_);
     const bool p0b_film = v4_macro_p0b_.has_pass_film;
+    const bool fuse_p0b_film =
+        p0b_film && v4_macro_r2_w91_opt_ && wide_res_fp24_ &&
+        (H == hf::v4_macro_r2_w91::kWrFilmH) &&
+        (cfg_.num_residuals == hf::v4_macro_r2_w91::kWrFilmStreams) &&
+        (v4_macro_p0b_.film_gamma != nullptr) && (v4_macro_p0b_.film_beta != nullptr);
+    bool b2_read_done = false;
+    if (fuse_p0b_film) {
+        const auto& b2 = blocks_[2];
+        const bool b2_moe = (b2.spec.ffn_type == FfnType::Moe);
+        b2_read_done = launch_wide_res_write_film_dual_read_fp24(
+            d_streams_hi_, d_streams_lo_,
+            nullptr, nullptr, nullptr, nullptr, cfg_.wide_max_forget,
+            v4_macro_p0b_.film_gamma, v4_macro_p0b_.film_beta,
+            b2.attn_conn.read_logit, b2.attn_conn.norm_w, d_mixed_,
+            b2_moe ? b2.shortcut_read_logit : nullptr,
+            b2_moe ? b2.shortcut_norm_w : nullptr,
+            b2_moe ? d_sc_in_ : nullptr,
+            M, H, cfg_.num_residuals, cfg_.norm_eps, stream_, nullptr);
+    }
     if (!p0b_film) {
         const auto& b2 = blocks_[2];
         if (b2.spec.ffn_type == FfnType::Moe) {
@@ -18289,6 +18455,7 @@ void NemoChonkEngine::emit_v4_macro_r2_body(
         } else {
             wr_read(b2.attn_conn.read_logit, b2.attn_conn.norm_w, d_mixed_, M);
         }
+        b2_read_done = true;
     }
 
     // 2. Execute all 36 span blocks (2..37) with macro_k_micro=1, dsa_read_only=true (0 B extra KV),
@@ -18298,25 +18465,37 @@ void NemoChonkEngine::emit_v4_macro_r2_body(
         bool& m2_flag;
         const int32_t*& active_es;
         const int32_t*& step_es;
+        const float*& next_fg;
+        const float*& next_fb;
         bool prev_macro;
         bool prev_m2;
         const int32_t* prev_aes;
         const int32_t* prev_ses;
-        MacroR2ScopeGuard(bool& mf, bool& m2f, const int32_t*& aes, const int32_t*& ses) noexcept
+        const float* prev_fg;
+        const float* prev_fb;
+        MacroR2ScopeGuard(bool& mf, bool& m2f, const int32_t*& aes, const int32_t*& ses,
+                          const float*& nfg, const float*& nfb) noexcept
             : macro_flag(mf), m2_flag(m2f), active_es(aes), step_es(ses),
-              prev_macro(mf), prev_m2(m2f), prev_aes(aes), prev_ses(ses) {
+              next_fg(nfg), next_fb(nfb),
+              prev_macro(mf), prev_m2(m2f), prev_aes(aes), prev_ses(ses),
+              prev_fg(nfg), prev_fb(nfb) {
             macro_flag = true;
             m2_flag = true;
             active_es = nullptr;
             step_es = nullptr;
+            next_fg = nullptr;
+            next_fb = nullptr;
         }
         ~MacroR2ScopeGuard() noexcept {
             macro_flag = prev_macro;
             m2_flag = prev_m2;
             active_es = prev_aes;
             step_es = prev_ses;
+            next_fg = prev_fg;
+            next_fb = prev_fb;
         }
-    } macro_guard{in_v4_macro_r2_, in_v4_micro_m2_, active_v4_early_stop_, v4_step_early_stop_};
+    } macro_guard{in_v4_macro_r2_, in_v4_micro_m2_, active_v4_early_stop_, v4_step_early_stop_,
+                  active_v4_macro_next_film_gamma_, active_v4_macro_next_film_beta_};
 
     for (int b = 2; b <= 37; ++b) {
         const float* next_r1 = nullptr;
@@ -18325,7 +18504,8 @@ void NemoChonkEngine::emit_v4_macro_r2_body(
         const float* next_r2 = nullptr;
         const float* next_nw2 = nullptr;
         float* next_out2 = nullptr;
-        if (!p0b_film && b < 37) {
+        const bool fuse_next = (!p0b_film || fuse_p0b_film) && (b < 37);
+        if (fuse_next) {
             const auto& nb = blocks_[b + 1];
             next_r1 = nb.attn_conn.read_logit;
             next_nw1 = nb.attn_conn.norm_w;
@@ -18336,17 +18516,27 @@ void NemoChonkEngine::emit_v4_macro_r2_body(
                 next_out2 = d_sc_in_;
             }
         }
-        if (p0b_film) {
+        if (fuse_p0b_film && b < 37) {
+            active_v4_macro_next_film_gamma_ = v4_macro_p0b_.film_gamma + size_t(b - 1) * size_t(H);
+            active_v4_macro_next_film_beta_  = v4_macro_p0b_.film_beta  + size_t(b - 1) * size_t(H);
+        } else {
+            active_v4_macro_next_film_gamma_ = nullptr;
+            active_v4_macro_next_film_beta_  = nullptr;
+        }
+        const bool cur_read_done = (b == 2) ? b2_read_done : (!p0b_film || fuse_p0b_film);
+        if (p0b_film && !cur_read_done) {
             v4_nested::launch_v4_macro_pass_film_r2_fp24(
                 v4_macro_p0b_, b - 2, M, d_streams_hi_, d_streams_lo_, stream_);
         }
         run_block_multi(
-            b, M, past_len, /*save_spec_hist=*/false, /*read_already_done=*/!p0b_film,
+            b, M, past_len, /*save_spec_hist=*/false, /*read_already_done=*/cur_read_done,
             next_r1, next_nw1, next_out1, next_r2, next_nw2, next_out2,
             /*dsa_use_dpos=*/true, v_sparse, v_hist11, v_mqa_splits,
             /*next_dsa_qo=*/-1, /*d_batch_pkt=*/nullptr, 0, 0, 0,
             /*gdp_use_v4_m2_lane=*/false, /*dsa_read_only=*/true,
             v4_nested::M2FfnMode::Full, -1, -1, -1, 0);
+        active_v4_macro_next_film_gamma_ = nullptr;
+        active_v4_macro_next_film_beta_  = nullptr;
         if (mtp_wideres_tap_needs_mid_hiddens()) {
             capture_mtp_wideres_tap_mid_hidden(b, M, /*last_row_only=*/false);
         }
@@ -18419,87 +18609,10 @@ void NemoChonkEngine::emit_v4_macro_r2_body(
         }
     }
     if (v_mtp_spec) {
-        nemochonk_set_dec_i32_kernel<<<1, 1, 0, stream_>>>(d_dsa_pos_, d_mtp_pos_);
-        HF_CUDA_CHECK(cudaPeekAtLastError());
-        launch_mtp_prep_cat_rmsnorm(
-            d_tok_emb_mapped_, d_dsa_toks_, d_last_trunk_hidden_, d_verify_hiddens_,
-            mtp_.norm_e, mtp_.norm_h, d_mtp_cat_, M, H, H,
-            cfg_.vocab_size, cfg_.norm_eps, tok_emb_dtype_code_, stream_);
-        launch_linear(mtp_.mtp_linear, d_mtp_cat_, d_ffn_in_, M, false, d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_);
-        maybe_launch_mtp_diagsplit_add(d_mtp_cat_, d_ffn_in_, M);
-        launch_rmsnorm_f32(d_ffn_in_, mtp_.attn_norm, d_sublayer_y_, M, H, cfg_.norm_eps, stream_);
-        if (mtp_.wk.is_exl3 && mtp_.wv.is_exl3 && mtp_.idx_wk.is_exl3 &&
-            mtp_.wk.exl3.bits == mtp_.wv.exl3.bits &&
-            mtp_.wk.exl3.bits == mtp_.idx_wk.exl3.bits) {
-            const hf::Exl3Linear* ws[3] = {&mtp_.wk.exl3, &mtp_.wv.exl3, &mtp_.idx_wk.exl3};
-            float* ys[3] = {d_dsa_k_, d_dsa_v_, d_idx_k_};
-            launch_exl3_matrix_linear_multi(ws, ys, 3, d_sublayer_y_, M, d_scratch_bf16_, stream_, mtp_dense_nt_override_);
-        } else {
-            launch_linear(mtp_.wk, d_sublayer_y_, d_dsa_k_, M, false, d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_);
-            launch_linear(mtp_.wv, d_sublayer_y_, d_dsa_v_, M, false, d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_);
-            launch_linear(mtp_.idx_wk, d_sublayer_y_, d_idx_k_, M, false, d_scratch_bf16_, cublas_, stream_, mtp_dense_nt_override_);
-        }
-        const int D = cfg_.head_dim;
-        const int idx_d = cfg_.mtp_dsa_head_dim;
-        // P0-1 (Carbon Audit): apply DIG-MTP Sink+Ring slot translation inside verify_macro_r2
-        // (matching forward_chunk) so past_len >= W never writes OOB past d_mtp_kv_cache_ / d_mtp_idx_k_cache_.
-        if (dig_mtp_active()) {
-            nemochonk_set_mtp_dig_pos_kernel<<<1, 32, 0, stream_>>>(
-                d_mtp_pos_, d_mtp_idx_pos_, nullptr, M, mtp_idx_cap_, nullptr, mtp_dig_sink_);
-            HF_CUDA_CHECK(cudaPeekAtLastError());
-            for (int m = 0; m < M; ++m) {
-                if (mtp_kv_is_ring()) {
-                    const float* k_m = d_dsa_k_ + size_t(m) * size_t(D);
-                    const float* v_m = d_dsa_v_ + size_t(m) * size_t(D);
-                    if (kv_mode_ == NemoChonkKvMode::K4V2) {
-                        launch_dsa_kv_quant_store_k4v2_dpos(
-                            k_m, v_m, d_mtp_kv_cache_, d_mtp_idx_pos_ + m, mtp_kv_cap_, D, stream_, 1,
-                            nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
-                    } else {
-                        launch_dsa_kv_quant_store_fp8_dpos(
-                            k_m, v_m, d_mtp_kv_cache_, d_mtp_idx_pos_ + m, mtp_kv_cap_, D, stream_, 1);
-                    }
-                }
-                const float* ik_m = d_idx_k_ + size_t(m) * size_t(idx_d);
-                if (idx_int4_) {
-                    launch_dsa_idx_k_quant_store_i4_dpos(
-                        ik_m, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
-                        d_mtp_idx_k_cache_, d_mtp_idx_pos_ + m, mtp_idx_cap_, idx_d, stream_, 1);
-                } else {
-                    launch_dsa_idx_k_quant_store_fp8_dpos(
-                        ik_m, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
-                        d_mtp_idx_k_cache_, d_mtp_idx_pos_ + m, mtp_idx_cap_, idx_d, stream_, 1);
-                }
-            }
-            if (!mtp_kv_is_ring()) {
-                if (kv_mode_ == NemoChonkKvMode::K4V2) {
-                    launch_dsa_kv_quant_store_k4v2_dpos(
-                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M,
-                        nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
-                } else {
-                    launch_dsa_kv_quant_store_fp8_dpos(
-                        d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
-                }
-            }
-        } else {
-            if (kv_mode_ == NemoChonkKvMode::K4V2) {
-                launch_dsa_kv_quant_store_k4v2_dpos(
-                    d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M,
-                    nullptr, kv_eden_unbiased_, static_cast<uint32_t>(cfg_.num_dsa_layers));
-            } else {
-                launch_dsa_kv_quant_store_fp8_dpos(
-                    d_dsa_k_, d_dsa_v_, d_mtp_kv_cache_, d_mtp_pos_, max_seq_len_, D, stream_, M);
-            }
-            if (idx_int4_) {
-                launch_dsa_idx_k_quant_store_i4_dpos(
-                    d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
-                    d_mtp_idx_k_cache_, d_mtp_pos_, max_seq_len_, idx_d, stream_, M);
-            } else {
-                launch_dsa_idx_k_quant_store_fp8_dpos(
-                    d_idx_k_, mtp_.idx_k_norm_w, mtp_.idx_k_norm_b, cfg_.mtp_dsa_norm_eps,
-                    d_mtp_idx_k_cache_, d_mtp_pos_, max_seq_len_, idx_d, stream_, M);
-            }
-        }
+        emit_v4_macro_mtp_prep_and_kv(
+            M,
+            hf::v4_macro_r2_w91::should_batch_dig_mtp_kv_store(
+                v4_macro_r2_w91_opt_, dig_mtp_active(), M));
         if (v_greedy_commit) {
             nemochonk_verify_commit_kernel<<<1, 256, 0, stream_>>>(
                 d_argmax_, d_dsa_toks_, d_verify_hiddens_,
@@ -19062,6 +19175,9 @@ void NemoChonkEngine::release_v4_nested() noexcept {
     v4_macro_rtr_ro_enabled_ = false;
     v4_macro_rtr_ro_active_ = false;
     v4_halt_tap_parity_ = false;
+    v4_macro_r2_w91_opt_ = false;
+    active_v4_macro_next_film_gamma_ = nullptr;
+    active_v4_macro_next_film_beta_ = nullptr;
     if (d_v4_cert_mask_) {
         hf::any_order::RegionTable::arena().drop(d_v4_cert_mask_, 64u);
         (void)cudaFree(d_v4_cert_mask_);
@@ -19578,6 +19694,7 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
     // Wave-77 F4C: opt-in V4 3x2 rtr_ro macro pass (0 B extra VRAM & 0 graph changes when OFF).
     v4_macro_rtr_ro_enabled_ = resolve_bool_env("NEFON_V4_MACRO_RTR_RO", false);
     v4_halt_tap_parity_ = resolve_bool_env("NEFON_V4_HALT_TAP_PARITY", false);
+    v4_macro_r2_w91_opt_ = resolve_bool_env("NEFON_V4_MACRO_R2_W91_OPT", false);
     v4_macro_tau_ = [&]() {
         const float v = resolve_float_env("NEFON_V4_MACRO_TAU", 0.0f);
         return (v > 0.0f && std::isfinite(v)) ? std::min(v, 1.0f) : 0.0f;
@@ -19908,15 +20025,17 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
                 v4_macro_p0b_.has_good_readers || v4_macro_p0b_.has_sinkloop_affine;
             const bool p0b_on = v4_macro_p0b_.has_pass_attnres || v4_macro_p0b_.has_pass_film;
             char mac_id[96];
-            std::snprintf(mac_id, sizeof(mac_id), ":rtrro=1:mactau=%08x%s:htp=%d",
+            std::snprintf(mac_id, sizeof(mac_id), ":rtrro=1:mactau=%08x%s:htp=%d%s",
                           static_cast<unsigned>(mtau_bits),
                           p0b_full_on ? ":p0bf=1" : (p0b_on ? ":p0b=1" : ""),
-                          v4_halt_tap_parity_ ? 1 : 0);
+                          v4_halt_tap_parity_ ? 1 : 0,
+                          v4_macro_r2_w91_opt_ ? ":mr2w91=1" : "");
             v4_cache_class_id_ += mac_id;
             extra_mix = v4_prefix::splitmix64(
                 extra_mix ^ 0x5737374D4143524FULL ^ uint64_t(mtau_bits) ^
                 (p0b_full_on ? 0x57383550304246ULL : (p0b_on ? 0x573834503042ULL : 0ULL)) ^
-                (v4_halt_tap_parity_ ? 0x48545031ULL : 0ULL));
+                (v4_halt_tap_parity_ ? 0x48545031ULL : 0ULL) ^
+                (v4_macro_r2_w91_opt_ ? 0x5739314D5232ULL : 0ULL));
         }
         if (v4_zero_lmhead_cert_skip_active_) {
             uint32_t eps_bits = 0, rm_bits = 0, bl_bits = 0;
@@ -27011,11 +27130,14 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         if (draft_head_16k_active_) {
 #if defined(NEFON_HAS_V7_RDNA3_KERNELS) && (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__))
             const float* dh_delta_ptr = nullptr;
+            uint32_t dh_delta_cols = 0u;
             if (v4_speed_has_dh_ && v4_loop_enabled_ && d_v4_speed_blob_ && d_v4_dh_delta_ &&
-                d_v4_speed_mask_ && dh16_draft_vocab_ == 16384 && n_act <= v4_speed_row_cap_) {
+                d_v4_speed_mask_ && v4_speed_dh_cols_ > 0 && dh16_draft_vocab_ >= v4_speed_dh_cols_ &&
+                n_act <= v4_speed_row_cap_) {
                 v4_speed::launch_dh(d_v4_speed_blob_, n_act, d_v4_speed_mask_,
                                     d_batch_mtp_normed_, d_v4_dh_delta_, stream_, d_v4_speed_mid_);
                 dh_delta_ptr = d_v4_dh_delta_;
+                dh_delta_cols = static_cast<uint32_t>(v4_speed_dh_cols_);
             }
             if (dc_dice != nullptr && step < 8) {
                 if (v7_rdna3::launch_draft_head_16k_dice_argmax_prob(
@@ -27029,7 +27151,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                         /*dice_row_seed_stride=*/1, dh_delta_ptr,
                         dc_dice->dice_min_p_logs, -__builtin_huge_valf(),
                         dice_dh16_fix_enabled_ ? 1u : 0u,
-                        draft_nw_ids, draft_nw_cnt, draft_nw_st) != 0) {
+                        draft_nw_ids, draft_nw_cnt, draft_nw_st, dh_delta_cols) != 0) {
                     throw std::runtime_error("NemoChonkEngine::draft_mtp_batch: launch_draft_head_16k_dice_argmax_prob failed");
                 }
             } else if (v7_rdna3::launch_draft_head_16k_argmax_prob(
@@ -27039,7 +27161,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                     d_batch_draft_toks_, d_batch_draft_probs_, stream_,
                     mask_reserved_992_995_, greedy_banned_tok_, greedy_banned_tok2_,
                     /*d_early_stop=*/nullptr, dh_delta_ptr,
-                    draft_nw_ids, draft_nw_cnt, draft_nw_st) != 0) {
+                    draft_nw_ids, draft_nw_cnt, draft_nw_st, dh_delta_cols) != 0) {
                 throw std::runtime_error("NemoChonkEngine::draft_mtp_batch: launch_draft_head_16k_argmax_prob failed");
             }
 #else
@@ -35653,6 +35775,20 @@ void NemoChonkEngine::run_block_multi(
                 M, H, R_RES, cfg_.norm_eps, stream_, /*read_limit_m=*/-1,
                 active_decensor_row_mode_s_ ? active_decensor_row_mode_stride_ : 0);
             }
+        } else if (active_v4_macro_next_film_gamma_ != nullptr &&
+                   active_v4_macro_next_film_beta_ != nullptr &&
+                   wide_res_fp24_ && !dec.valid() && H == hf::v4_macro_r2_w91::kWrFilmH &&
+                   R_RES == hf::v4_macro_r2_w91::kWrFilmStreams && next_r1 != nullptr) {
+            if (!launch_wide_res_write_film_dual_read_fp24(
+                    d_streams_hi_, d_streams_lo_,
+                    upd1, upd2, conn.write_logit, conn.retention_logit, cfg_.wide_max_forget,
+                    active_v4_macro_next_film_gamma_, active_v4_macro_next_film_beta_,
+                    next_r1, next_nw1, next_out1,
+                    next_r2, next_nw2, next_out2,
+                    M, H, R_RES, cfg_.norm_eps, stream_, active_v4_early_stop_)) {
+                throw std::runtime_error(
+                    "NemoChonkEngine: launch_wide_res_write_film_dual_read_fp24 failed (alignment/shape mismatch)");
+            }
         } else {
             wr_write_dual_read(
                 upd1, upd2,
@@ -40304,7 +40440,8 @@ void NemoChonkEngine::forward_chunk(
             (draft_head_16k_active_ && d_sample_row_seeds_ != nullptr);
         const bool v_step0_v4_dh_active =
             v4_speed_has_dh_ && (d_v4_speed_blob_ != nullptr) && (d_v4_dh_delta_ != nullptr) &&
-            (d_v4_speed_mask_ != nullptr) && (dh16_draft_vocab_ == 16384) && (v4_speed_row_cap_ >= 1);
+            (d_v4_speed_mask_ != nullptr) && (v4_speed_dh_cols_ > 0) &&
+            (dh16_draft_vocab_ >= v4_speed_dh_cols_) && (v4_speed_row_cap_ >= 1);
         const bool v_ingraph_step0 = hf::nemochonk::ingraph_step0::eligible({
             .enabled = mtp_ingraph_step0_enabled_,
             .v_mtp_spec = v_mtp_spec,
@@ -40336,6 +40473,22 @@ void NemoChonkEngine::forward_chunk(
             .v4_dh_active = v_step0_v4_dh_active,
         }) && !v_rwf_verify_active && (mtp_rwf_w_ == 0.0f && wiener_alpha_ == 1.0f);
         const bool v_key_step0_next_seed = v_ingraph_step0 && v_step0_dice_next_seed;
+        const hf::v4_macro_r2_w91::P1MacroSkipDecision v_p1_macro_skip =
+            hf::v4_macro_r2_w91::resolve_p1_macro_skip({
+                .w91_opt = v4_macro_r2_w91_opt_,
+                .step_v4_macro_r2 = step_v4_macro_r2,
+                .macro_tau = v4_macro_tau_,
+                .return_logits = return_logits,
+                .caller_needs_logits = caller_needs_logits,
+                .dfly21_active = dfly21_active_,
+                .dola_active = dola_active_,
+                .sampled_commit_any = v_sampled_commit_any,
+                .rwf_verify_active = v_rwf_verify_active,
+                .audit_enabled = audit_dumper_.enabled(),
+                .v_mtp_spec = v_mtp_spec,
+                .greedy_commit_wy = v_greedy_commit_wy,
+                .ingraph_step0 = v_ingraph_step0,
+            });
         const int v_k_micro_raw = v4_request_policy_set_
             ? std::min(v4_k_micro_, v4_request_policy_.k_micro)
             : v4_k_micro_;
@@ -40528,27 +40681,29 @@ void NemoChonkEngine::forward_chunk(
             if (n_blocks == 0) {
                 wr_read(d_final_read_logit_, d_final_norm_w_, d_mixed_, M);
             }
-            if (mtp_.loaded && d_verify_hiddens_) {
-                HF_CUDA_CHECK(launch_nemochonk_copy_f32(d_mixed_, d_verify_hiddens_, M * H, stream_));
-            }
-            if (dfly21_active_) {
-                capture_dfly21_final_hidden(M, /*is_verify=*/true, /*last_row_only=*/false);
-            }
-            if (v_fused_argmax) {
-                dispatch_lm_head_m654_argmax(d_mixed_, M, d_argmax_, greedy_banned_tok_, greedy_banned_tok2_);
-            } else {
-                if (lm_head_654_active_) {
-                    dispatch_lm_head_m654(d_mixed_, d_logits_, M);
-                } else {
-                    launch_linear(w_output_, d_mixed_, d_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
+            if (!v_p1_macro_skip.skip_p1_lmhead) {
+                if (mtp_.loaded && d_verify_hiddens_) {
+                    HF_CUDA_CHECK(launch_nemochonk_copy_f32(d_mixed_, d_verify_hiddens_, M * H, stream_));
                 }
-                if (!dispatch_dola_apc_if_active(d_dfly21_verify_h1_, d_logits_, M, v_skip_argmax ? nullptr : d_argmax_)) {
-                    if (mask_reserved_992_995_) {
-                        launch_mask_reserved_logits_992_995(d_logits_, M, cfg_.vocab_size, stream_);
+                if (dfly21_active_) {
+                    capture_dfly21_final_hidden(M, /*is_verify=*/true, /*last_row_only=*/false);
+                }
+                if (v_fused_argmax) {
+                    dispatch_lm_head_m654_argmax(d_mixed_, M, d_argmax_, greedy_banned_tok_, greedy_banned_tok2_);
+                } else {
+                    if (lm_head_654_active_) {
+                        dispatch_lm_head_m654(d_mixed_, d_logits_, M);
+                    } else {
+                        launch_linear(w_output_, d_mixed_, d_logits_, M, false, d_scratch_bf16_, cublas_, stream_);
                     }
-                    if (!v_skip_argmax) {
-                        launch_argmax_batch(d_logits_, d_argmax_, M, cfg_.vocab_size, stream_, greedy_banned_tok_,
-                                            d_argmax_stage_vals_, d_argmax_stage_idx_, mask_reserved_992_995_, greedy_banned_tok2_);
+                    if (!dispatch_dola_apc_if_active(d_dfly21_verify_h1_, d_logits_, M, v_skip_argmax ? nullptr : d_argmax_)) {
+                        if (mask_reserved_992_995_) {
+                            launch_mask_reserved_logits_992_995(d_logits_, M, cfg_.vocab_size, stream_);
+                        }
+                        if (!v_skip_argmax) {
+                            launch_argmax_batch(d_logits_, d_argmax_, M, cfg_.vocab_size, stream_, greedy_banned_tok_,
+                                                d_argmax_stage_vals_, d_argmax_stage_idx_, mask_reserved_992_995_, greedy_banned_tok2_);
+                        }
                     }
                 }
             }
@@ -40574,7 +40729,7 @@ void NemoChonkEngine::forward_chunk(
                         d_sample_row_seeds_);
                 }
             }
-            if (v_mtp_spec && !v_skip_p1_commit_for_macro) {
+            if (v_mtp_spec && !v_skip_p1_commit_for_macro && !v_p1_macro_skip.defer_p1_mtp) {
                 // Speculatively populate all M MTP KV rows inside the graph (rejected tail rows are
                 // overwritten on the next verify round, identical invariant to gdp_state_ring!).
                 nemochonk_set_dec_i32_kernel<<<1, 1, 0, stream_>>>(d_dsa_pos_, d_mtp_pos_);
@@ -40859,6 +41014,15 @@ void NemoChonkEngine::forward_chunk(
                 }
                 run_r2_now = (*h_v4_macro_escalate_flag_ != 0);
             }
+            if (!run_r2_now && v_p1_macro_skip.defer_p1_mtp) {
+                // Wave-91 T2 (P1-3): Pass-1 graph skipped duplicate MTP prep/KV for TAU > 0; emit exactly once on halt.
+                aql_stream_tracker_.mark_hip_stream_dirty();
+                v_used_aql = false;
+                emit_v4_macro_mtp_prep_and_kv(
+                    M,
+                    hf::v4_macro_r2_w91::should_batch_dig_mtp_kv_store(
+                        v4_macro_r2_w91_opt_, dig_mtp_active(), M));
+            }
             if (!run_r2_now && v_mtp_spec && v_greedy_commit && !v_greedy_commit_wy && !v_sampled_commit_any) {
                 // Audit F2: the Pass-1 graph skipped this commit (see above). Pass-1 is final when r=2 does not
                 // run, so commit it here with the Pass-1 argmax -- same args as the in-graph launch.
@@ -40874,16 +41038,46 @@ void NemoChonkEngine::forward_chunk(
                 }
             }
             if (run_r2_now) {
+                // Wave-91 T2 (P1-1): include dynamic_pos_topk, dynamic_k_min, stride_is_refresh, stride_r_base.
+                const hf::v4_macro_r2_w91::VerifyMacroR2GraphKey mr2_key{
+                    .regime = v_regime,
+                    .banned_tok = v_key_banned,
+                    .banned_tok2 = v_key_banned2,
+                    .dev_emb = use_dev_emb_in_graph,
+                    .lora_variant = cur_lora_var,
+                    .skip_argmax = v_skip_argmax,
+                    .dynamic_pos_topk = dsa_dynamic_pos_topk_,
+                    .dynamic_k_min = dsa_dynamic_k_min_,
+                    .stride_is_refresh = key_stride_refresh,
+                    .stride_r_base = key_stride_r_base,
+                    .v4_active = step_v4_active,
+                    .v4_k_micro = step_v4_k_micro,
+                    .v4_gate_tau = step_v4_gate_tau,
+                    .dual_zone_hot_rows = v_dual_zone_hot_rows,
+                    .sid64_active = v_sid64_active,
+                };
                 VerifyGraphEntry* mr2_entry = nullptr;
                 for (int s = 0; s < v_cap; ++s) {
                     auto& e = verify_macro_r2_graph_cache_[M][s];
-                    if (e.exec && e.regime == v_regime &&
-                        e.banned_tok == v_key_banned && e.banned_tok2 == v_key_banned2 &&
-                        e.dev_emb == use_dev_emb_in_graph && e.lora_variant == cur_lora_var &&
-                        e.skip_argmax == v_skip_argmax &&
-                        e.v4_active == step_v4_active && e.v4_k_micro == step_v4_k_micro &&
-                        e.v4_gate_tau == step_v4_gate_tau &&
-                        e.dual_zone_hot_rows == v_dual_zone_hot_rows && e.sid64_active == v_sid64_active) {
+                    if (!e.exec) continue;
+                    const hf::v4_macro_r2_w91::VerifyMacroR2GraphKey ek{
+                        .regime = e.regime,
+                        .banned_tok = e.banned_tok,
+                        .banned_tok2 = e.banned_tok2,
+                        .dev_emb = e.dev_emb,
+                        .lora_variant = e.lora_variant,
+                        .skip_argmax = e.skip_argmax,
+                        .dynamic_pos_topk = e.dynamic_pos_topk,
+                        .dynamic_k_min = e.dynamic_k_min,
+                        .stride_is_refresh = e.stride_is_refresh,
+                        .stride_r_base = e.stride_r_base,
+                        .v4_active = e.v4_active,
+                        .v4_k_micro = e.v4_k_micro,
+                        .v4_gate_tau = e.v4_gate_tau,
+                        .dual_zone_hot_rows = e.dual_zone_hot_rows,
+                        .sid64_active = e.sid64_active,
+                    };
+                    if (ek == mr2_key) {
                         mr2_entry = &e;
                         break;
                     }
@@ -40914,17 +41108,21 @@ void NemoChonkEngine::forward_chunk(
                     HF_CUDA_CHECK(cudaGraphInstantiate(&mr2_entry->exec, g2, nullptr, nullptr, 0));
                     aql_end_capture(aql_wire::Kind::MacroR2, M, std::move(aql_sess2), aql_plan2, mr2_entry->aql);
                     HF_CUDA_CHECK(cudaGraphDestroy(g2));
-                    mr2_entry->regime = v_regime;
-                    mr2_entry->banned_tok = v_key_banned;
-                    mr2_entry->banned_tok2 = v_key_banned2;
-                    mr2_entry->dev_emb = use_dev_emb_in_graph;
-                    mr2_entry->lora_variant = cur_lora_var;
-                    mr2_entry->skip_argmax = v_skip_argmax;
-                    mr2_entry->v4_active = step_v4_active;
-                    mr2_entry->v4_k_micro = step_v4_k_micro;
-                    mr2_entry->v4_gate_tau = step_v4_gate_tau;
-                    mr2_entry->dual_zone_hot_rows = v_dual_zone_hot_rows;
-                    mr2_entry->sid64_active = v_sid64_active;
+                    mr2_entry->regime = mr2_key.regime;
+                    mr2_entry->banned_tok = mr2_key.banned_tok;
+                    mr2_entry->banned_tok2 = mr2_key.banned_tok2;
+                    mr2_entry->dev_emb = mr2_key.dev_emb;
+                    mr2_entry->lora_variant = mr2_key.lora_variant;
+                    mr2_entry->skip_argmax = mr2_key.skip_argmax;
+                    mr2_entry->dynamic_pos_topk = mr2_key.dynamic_pos_topk;
+                    mr2_entry->dynamic_k_min = mr2_key.dynamic_k_min;
+                    mr2_entry->stride_is_refresh = mr2_key.stride_is_refresh;
+                    mr2_entry->stride_r_base = mr2_key.stride_r_base;
+                    mr2_entry->v4_active = mr2_key.v4_active;
+                    mr2_entry->v4_k_micro = mr2_key.v4_k_micro;
+                    mr2_entry->v4_gate_tau = mr2_key.v4_gate_tau;
+                    mr2_entry->dual_zone_hot_rows = mr2_key.dual_zone_hot_rows;
+                    mr2_entry->sid64_active = mr2_key.sid64_active;
                 }
                 mr2_entry->last_use = ++verify_graph_clock_;
                 const bool mr2_used_aql = launch_graph_aql(
@@ -43059,51 +43257,9 @@ bool NemoChonkEngine::verify_schnellspur_burst_impl(
                                       cudaMemcpyDeviceToDevice, stream_));
     }
 
-    // 2. Pack toks[0..M-1] = [pending_token, draft_ids[0..draft_k-1]].
-    int64_t toks[hf::nemochonk::schnellspur::kMaxBurstK + 1];
-    toks[0] = pending_token;
-    std::memcpy(toks + 1, draft_ids, size_t(draft_k) * sizeof(int64_t));
-
-    // 3. Forward burst via forward_chunk (all M normalized hidden rows remain in d_mixed_),
-    //    then verify via exact greedy argmax or exact TVD=0 point-mass rejection sampling.
-    int accepted_len = 0;
-    int32_t bonus_token = 0;
-    uint64_t rng_out = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-    forward_chunk(toks, M,
-                  /*compute_logits=*/false, /*return_logits=*/false,
-                  /*all_token_logits=*/false, /*save_spec_hist=*/false,
-                  nullptr, nullptr, /*skip_host_sync_if_no_copy=*/true);
-    if (is_sampled) {
-        if (!compute_schnellspur_sampled_verify(
-                draft_ids, draft_k, *sampled_params, accepted_len, bonus_token, rng_out)) {
-            return false;
-        }
-    } else {
-        int32_t argmax[hf::nemochonk::schnellspur::kMaxBurstK + 1] = {};
-        compute_schnellspur_argmax(M, argmax);
-        const auto vr = hf::nemochonk::schnellspur::verify_burst_greedy(draft_ids, draft_k, argmax);
-        accepted_len = vr.accepted_len;
-        bonus_token = vr.bonus_token;
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    out.burst_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-    // 4. Plan Commit / Replay (Theorems 3 & 4).
-    const auto plan = hf::nemochonk::schnellspur::plan_commit_replay(
-        draft_k, accepted_len, accepted_len);
-
-    out.draft_k = draft_k;
-    out.accepted_len = accepted_len;
-    out.bonus_token = bonus_token;
-    out.replayed = plan.needs_replay;
-    out.v4_burst = use_v4;
-    out.sampled = is_sampled;
-    out.rng_state_out = rng_out;
-
-    // 5. Commit / Replay (Theorems 3 & 4).
-    if (plan.needs_replay) {
-        const auto rt0 = std::chrono::steady_clock::now();
+    // Wave-91 P1-4: shared fail-closed rollback helper restoring Snapshot #1 + all host/KV trackers
+    // to pre-burst state (used both on failed sampled verify and on normal replay).
+    auto rollback_to_pre_burst = [&]() {
         // Wave-75 S-0: mirror rollback_last_verify() tracker cleanup before replay.
         mflashkv_drain_all_lookahead();
         flush_all_pageable_append_rings();
@@ -43194,6 +43350,55 @@ bool NemoChonkEngine::verify_schnellspur_burst_impl(
         if (v4_loop_enabled_) {
             sync_v4_speed_mask_row0(0);
         }
+    };
+
+    // 2. Pack toks[0..M-1] = [pending_token, draft_ids[0..draft_k-1]].
+    int64_t toks[hf::nemochonk::schnellspur::kMaxBurstK + 1];
+    toks[0] = pending_token;
+    std::memcpy(toks + 1, draft_ids, size_t(draft_k) * sizeof(int64_t));
+
+    // 3. Forward burst via forward_chunk (all M normalized hidden rows remain in d_mixed_),
+    //    then verify via exact greedy argmax or exact TVD=0 point-mass rejection sampling.
+    int accepted_len = 0;
+    int32_t bonus_token = 0;
+    uint64_t rng_out = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    forward_chunk(toks, M,
+                  /*compute_logits=*/false, /*return_logits=*/false,
+                  /*all_token_logits=*/false, /*save_spec_hist=*/false,
+                  nullptr, nullptr, /*skip_host_sync_if_no_copy=*/true);
+    if (is_sampled) {
+        if (!compute_schnellspur_sampled_verify(
+                draft_ids, draft_k, *sampled_params, accepted_len, bonus_token, rng_out)) {
+            rollback_to_pre_burst();
+            return false;
+        }
+    } else {
+        int32_t argmax[hf::nemochonk::schnellspur::kMaxBurstK + 1] = {};
+        compute_schnellspur_argmax(M, argmax);
+        const auto vr = hf::nemochonk::schnellspur::verify_burst_greedy(draft_ids, draft_k, argmax);
+        accepted_len = vr.accepted_len;
+        bonus_token = vr.bonus_token;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    out.burst_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    // 4. Plan Commit / Replay (Theorems 3 & 4).
+    const auto plan = hf::nemochonk::schnellspur::plan_commit_replay(
+        draft_k, accepted_len, accepted_len);
+
+    out.draft_k = draft_k;
+    out.accepted_len = accepted_len;
+    out.bonus_token = bonus_token;
+    out.replayed = plan.needs_replay;
+    out.v4_burst = use_v4;
+    out.sampled = is_sampled;
+    out.rng_state_out = rng_out;
+
+    // 5. Commit / Replay (Theorems 3 & 4).
+    if (plan.needs_replay) {
+        const auto rt0 = std::chrono::steady_clock::now();
+        rollback_to_pre_burst();
 
         forward_chunk(toks, plan.replay_tokens,
                       /*compute_logits=*/false, /*return_logits=*/false,
@@ -45173,11 +45378,14 @@ int NemoChonkEngine::draft_mtp(
         } else if (draft_head_16k_active_) {
 #if defined(NEFON_HAS_V7_RDNA3_KERNELS) && (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__))
             const float* dh_delta_ptr = nullptr;
+            uint32_t dh_delta_cols = 0u;
             if (v4_speed_has_dh_ && v4_loop_enabled_ && d_v4_speed_blob_ && d_v4_dh_delta_ &&
-                d_v4_speed_mask_ && dh16_draft_vocab_ == 16384 && v4_speed_row_cap_ >= 1) {
+                d_v4_speed_mask_ && v4_speed_dh_cols_ > 0 && dh16_draft_vocab_ >= v4_speed_dh_cols_ &&
+                v4_speed_row_cap_ >= 1) {
                 v4_speed::launch_dh(d_v4_speed_blob_, 1, d_v4_speed_mask_,
                                     d_mtp_hidden_, d_v4_dh_delta_, stream_, d_v4_speed_mid_);
                 dh_delta_ptr = d_v4_dh_delta_;
+                dh_delta_cols = static_cast<uint32_t>(v4_speed_dh_cols_);
             }
             const uint16_t* nw_ids = dh16_nowait_active ? d_nowait_bias_dh16_ids_ : nullptr;
             const int32_t* nw_cnt = dh16_nowait_active ? d_nowait_bias_dh16_count_ : nullptr;
@@ -45187,10 +45395,13 @@ int NemoChonkEngine::draft_mtp(
                 d_dh16_top2_tok2_ != nullptr && d_dh16_top2_prob2_ != nullptr;
             bool dh16_fused_done = false;
             if (mtp_graph_opt && (!edm_ || mtp_w89_turbo) && !want_tree2_top2) {
-                int32_t* cs = d_v3_gate_ctrl ? &d_v3_gate_ctrl->stop_flag : nullptr;
-                int32_t* cn = d_v3_gate_ctrl ? &d_v3_gate_ctrl->n_emit : nullptr;
-                int32_t* cr = d_v3_gate_ctrl ? &d_v3_gate_ctrl->steps_run : nullptr;
-                float*   cc = d_v3_gate_ctrl ? &d_v3_gate_ctrl->cum_prob : nullptr;
+                // Wave-91 P1-2: keep V3 stop-gate unfused when EDM is active so launch_edm_match
+                // runs BEFORE launch_turbo_v3_gate reads d_tok_out / d_prob_out.
+                const bool fuse_v3_gate = (d_v3_gate_ctrl != nullptr) && !edm_;
+                int32_t* cs = fuse_v3_gate ? &d_v3_gate_ctrl->stop_flag : nullptr;
+                int32_t* cn = fuse_v3_gate ? &d_v3_gate_ctrl->n_emit : nullptr;
+                int32_t* cr = fuse_v3_gate ? &d_v3_gate_ctrl->steps_run : nullptr;
+                float*   cc = fuse_v3_gate ? &d_v3_gate_ctrl->cum_prob : nullptr;
                 if (dice_16k_single_ok) {
                     const int eff_dice_pos = (dice_pos_off >= 0) ? dice_pos_off : g_idx;
                     dh16_fused_done = (v7_rdna3::launch_draft_head_16k_dice_argmax_prob_fused_m1(
@@ -45206,7 +45417,7 @@ int NemoChonkEngine::draft_mtp(
                         cs, cn, cr, cc, v3_step_d, k_steps, turbochip_v3_bellman_,
                         spec_min_, spec_chain1_, spec_chain2_,
                         turbochip_v3_gate_a_, turbochip_v3_gate_b0_, spec_always_d0_,
-                        nw_ids, nw_cnt, nw_st) == 0);
+                        nw_ids, nw_cnt, nw_st, dh_delta_cols) == 0);
                 } else {
                     dh16_fused_done = (v7_rdna3::launch_draft_head_16k_argmax_prob_fused_m1(
                         d_dh16_weights_, dh16_format_code_,
@@ -45218,9 +45429,9 @@ int NemoChonkEngine::draft_mtp(
                         cs, cn, cr, cc, v3_step_d, k_steps, turbochip_v3_bellman_,
                         spec_min_, spec_chain1_, spec_chain2_,
                         turbochip_v3_gate_a_, turbochip_v3_gate_b0_, spec_always_d0_,
-                        nw_ids, nw_cnt, nw_st) == 0);
+                        nw_ids, nw_cnt, nw_st, dh_delta_cols) == 0);
                 }
-                if (dh16_fused_done && d_v3_gate_ctrl != nullptr && out_v3_gate_fused != nullptr) {
+                if (dh16_fused_done && fuse_v3_gate && out_v3_gate_fused != nullptr) {
                     *out_v3_gate_fused = true;
                 }
             }
@@ -45238,7 +45449,7 @@ int NemoChonkEngine::draft_mtp(
                         d_early_stop, d_dice_single_inv_temp_, /*d_dice_pos_offsets=*/nullptr,
                         /*dice_row_seed_stride=*/1, dh_delta_ptr,
                         d_dice_single_min_p_log_, -__builtin_huge_valf(),
-                        dice_dh16_fix_enabled_ ? 1u : 0u, nw_ids, nw_cnt, nw_st) != 0) {
+                        dice_dh16_fix_enabled_ ? 1u : 0u, nw_ids, nw_cnt, nw_st, dh_delta_cols) != 0) {
                     throw std::runtime_error("NemoChonkEngine: launch_draft_head_16k_dice_argmax_prob failed");
                 }
             } else if (!dh16_fused_done && want_tree2_top2) {
@@ -45248,7 +45459,7 @@ int NemoChonkEngine::draft_mtp(
                         d_mtp_hidden_, H, dh16_draft_vocab_,
                         d_tok_out, d_prob_out, d_dh16_top2_tok2_, d_dh16_top2_prob2_,
                         stream_, /*mask_reserved_992_995=*/false, /*banned_tok=*/-1, /*banned_tok2=*/-1,
-                        d_early_stop, dh_delta_ptr, nw_ids, nw_cnt, nw_st) != 0) {
+                        d_early_stop, dh_delta_ptr, nw_ids, nw_cnt, nw_st, dh_delta_cols) != 0) {
                     throw std::runtime_error("NemoChonkEngine: launch_draft_head_16k_argmax_top2_prob failed");
                 }
             } else if (!dh16_fused_done && v7_rdna3::launch_draft_head_16k_argmax_prob(
@@ -45257,7 +45468,7 @@ int NemoChonkEngine::draft_mtp(
                     d_mtp_hidden_, 1, H, dh16_draft_vocab_,
                     d_tok_out, d_prob_out, stream_,
                     /*mask_reserved_992_995=*/false, /*banned_tok=*/-1, /*banned_tok2=*/-1,
-                    d_early_stop, dh_delta_ptr, nw_ids, nw_cnt, nw_st) != 0) {
+                    d_early_stop, dh_delta_ptr, nw_ids, nw_cnt, nw_st, dh_delta_cols) != 0) {
                 throw std::runtime_error("NemoChonkEngine: launch_draft_head_16k_argmax_prob failed");
             }
             if (edm_) {

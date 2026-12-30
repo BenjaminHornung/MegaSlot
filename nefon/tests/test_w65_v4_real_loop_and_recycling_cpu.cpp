@@ -393,12 +393,12 @@ void test_lc_silu_depth_contrastive_and_cd_null_base() {
 }
 
 // ============================================================================
-// 4. DH16 Token Recycling (128 KiB, LRU/MRU, Break-Even Gate, TVD=0)
+// 4. DH16 Token Recycling (192 KiB, LRU/MRU, Break-Even Gate, TVD=0)
 // ============================================================================
 
 void test_dh16_token_recycling() {
-    static_assert(sizeof(dr::Dh16AdjacencyTable) == 131072u);
-    static_assert(dr::Dh16TokenRecycler::table_bytes() == 131072u);
+    static_assert(sizeof(dr::Dh16AdjacencyTable) == 196608u);
+    static_assert(dr::Dh16TokenRecycler::table_bytes() == 196608u);
     static_assert(dr::Dh16TokenRecycler::is_lossless_tvd_zero());
 
     dr::BreakEvenGateConfig gcfg{};
@@ -407,9 +407,12 @@ void test_dh16_token_recycling() {
     gcfg.safety_margin = 1.0f;
     dr::Dh16TokenRecycler rec(gcfg);
 
-    // Invalid/OOV IDs rejected safely.
-    CHECK(!rec.record_rejected_draft(16384u, 5u));
-    CHECK(!rec.record_rejected_draft(5u, 16384u));
+    // 20K rows (16384..20479) accepted; >= kDh16Vocab (24576) rejected safely.
+    CHECK(rec.record_rejected_draft(20479u, 16384u));
+    uint16_t c20[dr::kRecycleWays]{};
+    CHECK(rec.table().lookup(20479u, c20) == 1u && c20[0] == 16384u);
+    CHECK(!rec.record_rejected_draft(24576u, 5u));
+    CHECK(!rec.record_rejected_draft(5u, 24576u));
     CHECK(rec.stats().rejected_records == 2ull);
 
     // Record 5 candidates for token 42 -> verify MRU order and LRU eviction of oldest (10).

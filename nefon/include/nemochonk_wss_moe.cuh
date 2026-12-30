@@ -16,6 +16,11 @@ namespace hf {
 namespace nemochonk {
 namespace wss_moe {
 
+#ifndef HF_NEMOCHONK_WSS_MOE_MAX_SINGLETON_EPS_DEFINED
+#define HF_NEMOCHONK_WSS_MOE_MAX_SINGLETON_EPS_DEFINED
+inline constexpr float kWssMoeMaxSingletonEps = 0.35f;
+#endif
+
 __device__ __forceinline__ float wss_apply_phi(
     const half* __restrict__ wss_phi_row,
     int32_t eid,
@@ -59,7 +64,7 @@ __device__ __forceinline__ void wss_moe_singleton_prune_lds_w32(
     if (M < 2 || M > 17 || num_experts <= 0 || top_k <= 0 || top_k > 16 || eps <= 0.0f) {
         return;
     }
-    const float eff_eps = fminf(eps, 0.25f);
+    const float eff_eps = fminf(eps, kWssMoeMaxSingletonEps);
     const int total_pairs = M * top_k;
     const int clamped_k_min = (k_min < 1) ? 1 : k_min;
     const float z_over_sqrt_d =

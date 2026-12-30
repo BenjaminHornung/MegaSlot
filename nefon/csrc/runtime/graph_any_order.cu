@@ -376,8 +376,11 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
             }
             const size_t p = static_cast<size_t>(f.projection);
             uint32_t* const counters = lora_counters + static_cast<size_t>(f.window) * 128;
-            loras.push_back(make_lora(part[a], part[b], counters, counters + kLoraTailMaxBlocks, h_of(f.window)));
-            loras.back().kind |= static_cast<const LoraTail*>(args_of(f.projection)[ProducerArgs::lora])->kind & LoraTail::InOrder;
+            LoraTail made = make_lora(part[a], part[b], counters, counters + kLoraTailMaxBlocks, h_of(f.window));
+            // W89-T4 P2 guard: never fuse a zero-row or zero-group stage1 kernel.
+            if (made.M < 1 || made.groups < 1) continue;
+            made.kind |= static_cast<const LoraTail*>(args_of(f.projection)[ProducerArgs::lora])->kind & LoraTail::InOrder;
+            loras.push_back(made);
             change[p].lora = change[a].lora = &loras.back();
             change[p].partials = f.partials;
             stage1[a] = 1;

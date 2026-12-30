@@ -203,6 +203,7 @@ struct RouterInt8GemvParams {
     uint32_t x_stride_elems = 0u;            // >= H
     uint32_t y_stride_elems = 0u;            // >= E
     const int32_t* d_early_stop = nullptr;   // optional graph early-stop device flag
+    const float* norm_w_div = nullptr;       // optional [H] F32 shortcut_norm_w for eff_mc (uses_x_norm==1)
 };
 
 inline bool validate_router_int8_gemv_params(const RouterInt8GemvParams& p) noexcept {
@@ -425,15 +426,24 @@ inline bool router_int8_gemv_cpu_ref(const RouterInt8GemvParams& p) noexcept {
     if (!validate_router_int8_gemv_params(p)) {
         return false;
     }
+    if (p.norm_w_div != nullptr) {
+        for (uint32_t d = 0u; d < p.H; ++d) {
+            const float g = p.norm_w_div[d];
+            if (!std::isfinite(g) || g == 0.0f) return false;
+        }
+    }
     const uint32_t wpr = p.H >> 2;
     for (uint32_t m = 0u; m < p.M; ++m) {
         const float* xm = p.x_in + static_cast<size_t>(m) * p.x_stride_elems;
         float* ym = p.y_out + static_cast<size_t>(m) * p.y_stride_elems;
+        auto x_at = [&](uint32_t d) noexcept -> double {
+            const float rv = xm[d];
+            return static_cast<double>(p.norm_w_div ? (rv / p.norm_w_div[d]) : rv);
+        };
         double mc = 0.0;
         if (p.mean_cone_f16 != nullptr) {
             for (uint32_t d = 0u; d < p.H; ++d) {
-                mc += static_cast<double>(f16_bits_to_f32_host(p.mean_cone_f16[d])) *
-                      static_cast<double>(xm[d]);
+                mc += static_cast<double>(f16_bits_to_f32_host(p.mean_cone_f16[d])) * x_at(d);
             }
         }
         for (uint32_t e = 0u; e < p.E; ++e) {
@@ -444,7 +454,7 @@ inline bool router_int8_gemv_cpu_ref(const RouterInt8GemvParams& p) noexcept {
                 const uint32_t d0 = w << 2;
                 for (uint32_t k = 0u; k < 4u; ++k) {
                     const int8_t qi = static_cast<int8_t>((pk >> (k * 8u)) & 0xFFu);
-                    acc += static_cast<double>(qi) * static_cast<double>(xm[d0 + k]);
+                    acc += static_cast<double>(qi) * x_at(d0 + k);
                 }
             }
             ym[e] = static_cast<float>(acc * static_cast<double>(p.row_sc[e]) + mc);
@@ -661,7 +671,8 @@ int launch_draft_head_16k_argmax_prob(
     const float* d_logit_delta = nullptr,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 
 // W35-2: Fused DICE Gumbel-Max inside the L3-resident 16K Draft-Head (0 B extra logits HBM,
 //   0 extra kernel launches, 100% HIP-Graph-capturable!).
@@ -700,7 +711,8 @@ int launch_draft_head_16k_dice_argmax_prob(
     uint32_t dice_prob_mode = 0u,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 
 int launch_draft_head_16k_argmax_prob_fused_m1(
     const void* d_weights,
@@ -732,7 +744,8 @@ int launch_draft_head_16k_argmax_prob_fused_m1(
     bool spec_always_d0 = false,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 
 int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     const void* d_weights,
@@ -772,7 +785,8 @@ int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     bool spec_always_d0 = false,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 
 // Wave-84 Track D: Single-row DH16 greedy argmax + exact top-2 extraction in the SAME
 // 2-stage launch (0 extra kernel launches; 3 KiB static BSS partial buffer, graph-safe).
@@ -795,7 +809,8 @@ int launch_draft_head_16k_argmax_top2_prob(
     const float* d_logit_delta = nullptr,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 #else
 int launch_draft_head_16k_argmax_prob(
     const void* d_weights,
@@ -814,7 +829,8 @@ int launch_draft_head_16k_argmax_prob(
     const float* d_logit_delta = nullptr,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 
 int launch_draft_head_16k_dice_argmax_prob(
     const void* d_weights,
@@ -842,7 +858,8 @@ int launch_draft_head_16k_dice_argmax_prob(
     uint32_t dice_prob_mode = 0u,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 
 // Wave-83 Track 5 (NEFON_MTP_GRAPH_OPT=1): single-launch M=1 draft_head_16k stage1+stage2
 // (+ optional fused TurboChip v3 gate on lane 0 when d_ctrl_stop != nullptr).
@@ -877,7 +894,8 @@ int launch_draft_head_16k_argmax_prob_fused_m1(
     bool spec_always_d0 = false,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 
 int launch_draft_head_16k_dice_argmax_prob_fused_m1(
     const void* d_weights,
@@ -938,7 +956,8 @@ int launch_draft_head_16k_argmax_top2_prob(
     const float* d_logit_delta = nullptr,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr);
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u);
 #endif
 bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
@@ -1231,7 +1250,8 @@ inline int launch_draft_head_16k_argmax_prob(
     const float* d_logit_delta = nullptr,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr) noexcept {
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u) noexcept {
     (void)d_weights;
     (void)format_code;
     (void)d_row_scale;
@@ -1251,6 +1271,7 @@ inline int launch_draft_head_16k_argmax_prob(
     (void)d_nowait_local_ids;
     (void)d_nowait_count;
     (void)d_nowait_strength;
+    (void)logit_delta_cols;
     return -1;
 }
 
@@ -1280,7 +1301,8 @@ inline int launch_draft_head_16k_dice_argmax_prob(
     uint32_t dice_prob_mode = 0u,
     const uint16_t* d_nowait_local_ids = nullptr,
     const int32_t* d_nowait_count = nullptr,
-    const float* d_nowait_strength = nullptr) noexcept {
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u) noexcept {
     (void)d_weights; (void)format_code; (void)d_row_scale; (void)d_local_to_global;
     (void)d_h_in; (void)M; (void)D; (void)draft_vocab;
     (void)d_argmax_global_out; (void)d_prob_out;
@@ -1290,6 +1312,7 @@ inline int launch_draft_head_16k_dice_argmax_prob(
     (void)dice_row_seed_stride; (void)d_logit_delta;
     (void)d_dice_min_p_logs; (void)dice_min_p_log; (void)dice_prob_mode;
     (void)d_nowait_local_ids; (void)d_nowait_count; (void)d_nowait_strength;
+    (void)logit_delta_cols;
     return -1;
 }
 
@@ -1309,13 +1332,19 @@ inline int launch_draft_head_16k_argmax_top2_prob(
     int32_t banned_tok = -1,
     int32_t banned_tok2 = -1,
     const int32_t* d_early_stop = nullptr,
-    const float* d_logit_delta = nullptr) noexcept {
+    const float* d_logit_delta = nullptr,
+    const uint16_t* d_nowait_local_ids = nullptr,
+    const int32_t* d_nowait_count = nullptr,
+    const float* d_nowait_strength = nullptr,
+    uint32_t logit_delta_cols = 0u) noexcept {
     (void)d_weights; (void)format_code; (void)d_row_scale; (void)d_local_to_global;
     (void)d_h_in; (void)D; (void)draft_vocab;
     (void)d_argmax1_global_out; (void)d_prob1_out;
     (void)d_argmax2_global_out; (void)d_prob2_out;
     (void)stream; (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2;
     (void)d_early_stop; (void)d_logit_delta;
+    (void)d_nowait_local_ids; (void)d_nowait_count; (void)d_nowait_strength;
+    (void)logit_delta_cols;
     return -1;
 }
 

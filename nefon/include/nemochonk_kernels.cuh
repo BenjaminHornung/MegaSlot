@@ -447,6 +447,28 @@ void launch_wide_res_write_and_dual_read_rmsnorm_fp24(
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr);
 
+// Wave-91 T2 (P1-6): fused optional FP24 residual write + P0-B pass_film_r2 + dual RMSNorm read (H=3072, R=3).
+// Returns true if launched, false if shape/alignment preconditions are unmet (caller falls back to unfused path).
+bool launch_wide_res_write_film_dual_read_fp24(
+    uint16_t* streams_hi,
+    uint8_t* streams_lo,
+    const float* update,
+    const float* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* film_gamma,
+    const float* film_beta,
+    const float* read_logit1,
+    const float* norm_w1,
+    float* out1,
+    const float* read_logit2,
+    const float* norm_w2,
+    float* out2,
+    int M, int H, int num_res, float eps,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
 // ============================================================================
 // 2. Clamped Squared-ReLU, RMSNorm, LayerNorm, Vector Add
 // ============================================================================
