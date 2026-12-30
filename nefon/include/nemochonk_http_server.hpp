@@ -27,6 +27,9 @@
 #include "nemochonk_uam_tree_a3b2.hpp"        // Wave-99 Patch 01: UAM-Tree x WSS-MoE Balanced M=6 A3B2 (default OFF)
 #include "nemochonk_pro7_async_vision.hpp"    // Wave-99 (Invention AX): opt-in async Pro VII W8A16 vision overlap queue
 #include "nemochonk_batch_unlock_policy.hpp"  // Wave-99: opt-in B=4 HugePage + slot cap + shared-LoRA/grammar unlock
+#include "nemochonk_tool_tombstone.hpp"       // Wave-100: Invention BC/BD Quad-Aligned 512 B Tool-Span-Tombstone
+#include "nemochonk_apsc_hsr_blp.hpp"         // Wave-100 T2: opt-in APSC-HSR + BLP-Cert 0-FN async co-indexing
+#include "nemochonk_bp_ctc.hpp"               // Wave-100 T2: opt-in Tri-Stage BP-CTC counterfactual </think> probe
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -5565,6 +5568,36 @@ inline void resolve_wss_moe_singleton_from_env(bool& out_enabled, float& out_eps
     }
 }
 
+// Wave-100 T2: opt-in APSC-HSR + BLP-Cert & Tri-Stage BP-CTC (all default OFF).
+inline bool resolve_hsr_apsc_pipeline_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_HSR_APSC_PIPELINE");
+    if (!s || !s[0]) return false;
+    return (s[0] == '1' && s[1] == '\0') ||
+           std::strcmp(s, "true") == 0 || std::strcmp(s, "on") == 0;
+}
+
+inline bool resolve_bp_ctc_enabled_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_PERSISTENT_BP_CTC");
+    if (!s || !s[0]) return false;
+    return (s[0] == '1' && s[1] == '\0') ||
+           std::strcmp(s, "true") == 0 || std::strcmp(s, "on") == 0;
+}
+
+inline int resolve_bp_ctc_probe_stride_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_BP_CTC_PROBE_STRIDE");
+    if (!s || !s[0]) return hf::nemochonk::bp_ctc::kDefaultProbeStride;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || !end || *end != '\0') return hf::nemochonk::bp_ctc::kDefaultProbeStride;
+    return std::clamp(
+        static_cast<int>(v),
+        hf::nemochonk::bp_ctc::kMinProbeStride,
+        hf::nemochonk::bp_ctc::kMaxProbeStride);
+}
+
 inline bool resolve_hsr_eligible_for_request(bool return_logprobs, int top_logprobs) noexcept
 {
     return resolve_hsr_horizon_spec_from_env() && !return_logprobs && top_logprobs <= 0;
@@ -6321,6 +6354,9 @@ struct NemoChonkGenParams {
     // CH-DSG opt-in tool-output corpus harvested from incoming `tool` messages (empty when NEFON_CH_DSG_ENABLE=0).
     std::vector<std::string> ch_dsg_tool_outputs;
     std::vector<std::string> ch_dsg_tool_names;
+    // Wave-100 (Invention BC/BD): optional per-request tool-span tombstones (`tombstone_spans: [[s, e], ...]`).
+    // Strictly ignored / empty when NEFON_DSA_TOOL_TOMBSTONE=0 (default).
+    std::vector<hf::nemochonk::tool_tombstone::ToolTombstoneSpan> tombstone_spans;
     uint8_t clm_scope_id = 0;                 // optional per-request .clm namespace (0..255)
     bool return_logprobs = false;             // W8-11: OpenAI logprobs: true (0 overhead when false)
     int top_logprobs = 0;                     // W8-11: OpenAI top_logprobs clamped [0, 20]
@@ -11490,6 +11526,20 @@ private:
     std::atomic<uint64_t> specsplice_mtp_splices_{0};
     std::atomic<uint64_t> specsplice_anchor_hits_{0};
     std::atomic<uint64_t> specsplice_clamped_{0};
+    // Wave-100 T2: Tri-Stage BP-CTC config & /api/stats counters (default OFF).
+    bool                  bp_ctc_enabled_ = false;
+    int                   bp_ctc_probe_stride_ = hf::nemochonk::bp_ctc::kDefaultProbeStride;
+    std::atomic<uint64_t> bp_ctc_probes_run_{0};
+    std::atomic<uint64_t> bp_ctc_early_thinks_triggered_{0};
+    std::atomic<uint64_t> bp_ctc_vetoes_contradiction_{0};
+    std::atomic<uint64_t> bp_ctc_tokens_saved_est_{0};
+    // Wave-100 T3: MSWF-XUC water-filling telemetry counters (default OFF).
+    std::atomic<uint64_t> mswf_steps_{0};
+    std::atomic<uint64_t> mswf_het_steps_{0};
+    std::atomic<uint64_t> mswf_total_m_tot_{0};
+    std::atomic<uint64_t> mswf_total_draft_k_{0};
+    std::atomic<int> mswf_last_m_tot_{0};
+    std::array<std::atomic<int>, 4> mswf_last_k_{0, 0, 0, 0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<size_t> cached_vram_free_bytes_{0};

@@ -703,6 +703,9 @@ bool launch_gdp_wy_stage1_T(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream)
 // scan when NEFON_GDP_WY_PAR_SCAN!=0 and M>=512,
 // otherwise single-pass grid (H_V * 4) x 256 threads. S0 resident in VGPRs, Split-FP16-3 WMMA.
 bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept;
+// Wave-100 P04 (Wall #3A): Compact 1,064-insn from_prep C*=16 path for already-convolved QKV + g + beta.
+// 0-ULP mathematically identical to stage1_T + stage23_fused_wmma while avoiding the bloated 3,486-insn kernel.
+bool launch_gdp_wy_wmma_c16_from_prep(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept;
 // Optional additive fused conv1d_silu_k4 + compute_gates + WY-WMMA Stage1+Stage23 (+ optional norm).
 bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept;
 // Same fused path with QKV input supplied as packed BF16 [M][C] (uint16 bit pattern, 16 B aligned).
@@ -840,6 +843,13 @@ inline bool launch_gdp_wy_wmma_bt32_fp16(
 
 inline bool launch_gdp_wy_wmma_bt32_fused(
     const GdpWyWmmaBt32FusedArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    (void)args;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_gdp_wy_wmma_c16_from_prep(
+    const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
     (void)args;
     (void)stream;
     return false;

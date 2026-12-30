@@ -75,6 +75,7 @@ set(_pool_tus
     csrc/nemochonk/nemochonk_moe_pool_decode.cu
     csrc/nemochonk/nemochonk_moe_pool_w2_group.cu
     csrc/nemochonk/nemochonk_moe_pool_w2_group_2n.cu
+    csrc/nemochonk/nemochonk_w100_b4_hybrid_moe.cu
     csrc/nemochonk/nemochonk_moe_pool_db_w1_a.cu
     csrc/nemochonk/nemochonk_moe_pool_db_w1_b.cu
     csrc/nemochonk/nemochonk_moe_pool_db_w1_c.cu
@@ -135,11 +136,13 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_engine.cu
     csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
     csrc/nemochonk/nemochonk_v4_speed_bridges.cu
+    csrc/nemochonk/nemochonk_v4_leapstep.cu
     csrc/nemochonk/nemochonk_mflashkv_gpu.cu
     csrc/nemochonk/nemochonk_exemplar_draft.cu
     csrc/nemochonk/nemochonk_opticpak_runtime.cu
     csrc/nemochonk/nemochonk_opticpak_au_int8.cu
     csrc/nemochonk/nemochonk_w81_gdp_router.cu
+    csrc/nemochonk/nemochonk_w100_prefill_bm32_iu8.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -203,13 +206,16 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_opticpak_runtime.cu
         csrc/nemochonk/nemochonk_opticpak_au_int8.cu
         csrc/nemochonk/nemochonk_w81_gdp_router.cu
+        csrc/nemochonk/nemochonk_w100_prefill_bm32_iu8.cu
         PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
     )
     # Wave-81/83: keep W2 2n and EXL3 split-K/multi TUs VOPD-free (preserves --lto-partitions=16 via APPEND).
     # Keep default FP contraction enabled so hardware v_fma_f32 is emitted (removing -ffp-contract=off restores w75..w80c parity).
     foreach(_w81_novopd_tu
         csrc/nemochonk/nemochonk_rqbalsa18_inplace.cu
+        csrc/nemochonk/nemochonk_v4_leapstep.cu
         csrc/nemochonk/nemochonk_moe_pool_w2_group_2n.cu
+        csrc/nemochonk/nemochonk_w100_b4_hybrid_moe.cu
         csrc/exl3_sm86/moe_trellis_verify_sk_234.cu
         csrc/exl3_sm86/moe_trellis_verify_sk_5_15_25.cu
         csrc/exl3_sm86/moe_trellis_verify_sk_6_8_35.cu
@@ -2362,6 +2368,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w98_hsr_outer_loop_dualccd_coindex_cpu COMMAND test_w98_hsr_outer_loop_dualccd_coindex_cpu)
 
+    # CPU-only: Wave-100 T2 APSC-HSR + BLP-Cert (0-FN 100K+ sweep + concurrent overlap) & Tri-Stage BP-CTC (2000-session proof).
+    add_executable(test_w100_apsc_hsr_bp_ctc_cpu tests/test_w100_apsc_hsr_bp_ctc_cpu.cpp)
+    target_link_libraries(test_w100_apsc_hsr_bp_ctc_cpu PRIVATE Threads::Threads)
+    target_include_directories(test_w100_apsc_hsr_bp_ctc_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w100_apsc_hsr_bp_ctc_cpu COMMAND test_w100_apsc_hsr_bp_ctc_cpu)
+
     # CPU-only: Wave-96 T4 CoW spilled-prefix reuse + Super4096-VRAM 8M + 16T parallel Tekken.
     add_executable(test_w96_cow_prefix_super4096_8m_cpu tests/test_w96_cow_prefix_super4096_8m_cpu.cpp)
     target_link_libraries(test_w96_cow_prefix_super4096_8m_cpu PRIVATE nefon_core Threads::Threads)
@@ -2377,6 +2391,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w97_ag_transport_b4_cow_cpu COMMAND test_w97_ag_transport_b4_cow_cpu)
+
+    # CPU-only: Wave-100 T5 AG-Monoid (Contractive Rank-3 Householder-Affine Monoid State Teleportation).
+    add_executable(test_w100_ag_monoid_teleport_cpu tests/test_w100_ag_monoid_teleport_cpu.cpp)
+    target_include_directories(test_w100_ag_monoid_teleport_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w100_ag_monoid_teleport_cpu COMMAND test_w100_ag_monoid_teleport_cpu)
 
     # CPU-only: Wave-98 T2 Pro VII (16 GiB HBM2) Phase-B POSIX SHM IPC Client & LSE Merge.
     add_executable(test_w98_pro7_phase_b_ipc_cpu tests/test_w98_pro7_phase_b_ipc_cpu.cpp)
@@ -2423,6 +2444,28 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w99_carbon2_p0_fixes_cpu COMMAND test_w99_carbon2_p0_fixes_cpu)
+
+    # CPU-only: Wave-100 Patch 01 (100% 96 MiB MALL closure policy + Real-File LeapStep macro_r1_to_r2 + Invention BC/BD Tool-Span-Tombstone).
+    add_executable(test_w100_mall_leapstep_tombstone_cpu tests/test_w100_mall_leapstep_tombstone_cpu.cpp)
+    target_include_directories(test_w100_mall_leapstep_tombstone_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w100_mall_leapstep_tombstone_cpu COMMAND test_w100_mall_leapstep_tombstone_cpu)
+
+    # CPU-only: Wave-100 Patch 03 B=4 Two-Bucket Hybrid MoE parity + MSWF-XUC water-filling + Anchor-Protected WSS-MoE.
+    add_executable(test_w100_b4_hybrid_moe_mswf_cpu tests/test_w100_b4_hybrid_moe_mswf_cpu.cpp)
+    target_compile_definitions(test_w100_b4_hybrid_moe_mswf_cpu PRIVATE W100_B4_HYBRID_MOE_CPU_ONLY=1)
+    target_include_directories(test_w100_b4_hybrid_moe_mswf_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w100_b4_hybrid_moe_mswf_cpu COMMAND test_w100_b4_hybrid_moe_mswf_cpu)
+
+    # CPU-only: Wave-100 P04 prefill 10K+ walls (SB=8192 + BM=32/64 IU8 + GDP-WY from_prep + SDMA0 + P-WSS-MoE).
+    add_executable(test_w100_prefill_walls_sdma_cpu tests/test_w100_prefill_walls_sdma_cpu.cpp)
+    target_include_directories(test_w100_prefill_walls_sdma_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w100_prefill_walls_sdma_cpu COMMAND test_w100_prefill_walls_sdma_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

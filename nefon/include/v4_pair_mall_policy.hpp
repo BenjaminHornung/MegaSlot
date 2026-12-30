@@ -193,4 +193,39 @@ constexpr V4PairMallFootprint compute_v4_pair_mall_footprint(
     return fp;
 }
 
+// Wave-100 P1 (W100-P0): Under V4 Mode 2 + NEFON_W96_MALL_COLOR_OPT=1, stream the 19E MTP
+// routed experts (26.95 MiB, run once per outer step) with NT=1 (slc) so
+// V4 Pair (46.50 MiB) + Draft20K (30.10 MiB) + MTP Dense (18.35 MiB) = 94.95 MiB <= 96.00 MiB
+// remains 100% MALL-resident without capacity eviction!
+inline constexpr size_t kMtpDenseBytes      = 19241370ULL; // ~18.35 MiB
+inline constexpr size_t kMtp19ExpertsBytes  = 28259123ULL; // ~26.95 MiB
+inline constexpr size_t kDraft20kBytes      = 31562138ULL; // ~30.10 MiB
+
+constexpr int resolve_mtp_19e_nt_override(
+    bool v4_loop_enabled,
+    int v4_pair_mall_cache,
+    bool w96_mall_color_opt) noexcept
+{
+    return (v4_loop_enabled && v4_pair_mall_cache == 2 && w96_mall_color_opt) ? 1 : -1;
+}
+
+constexpr size_t compute_v4_mode2_mall_resident_bytes(
+    bool w96_mall_color_opt,
+    bool v4_speed_lc_active = false,
+    bool reuse_m1_topk_active = true,
+    bool dsa_ro_skip_kv_active = true) noexcept
+{
+    const auto fp = compute_v4_pair_mall_footprint(
+        V4PairFfnMode::SharedOnly,
+        v4_speed_lc_active,
+        reuse_m1_topk_active,
+        dsa_ro_skip_kv_active,
+        kCoreV7PairWeights,
+        w96_mall_color_opt);
+    const size_t mtp_bytes = w96_mall_color_opt
+        ? kMtpDenseBytes
+        : (kMtpDenseBytes + kMtp19ExpertsBytes);
+    return fp.m1_cached_bytes + kDraft20kBytes + mtp_bytes;
+}
+
 }  // namespace hf::v4_pair_mall

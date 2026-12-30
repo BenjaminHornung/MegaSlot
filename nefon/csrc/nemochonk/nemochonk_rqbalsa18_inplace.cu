@@ -14,6 +14,7 @@
 // ============================================================================
 
 #include "nemochonk_rqbalsa18_inplace.cuh"
+#include "env_compat.hpp"
 
 #include <cstdint>
 
@@ -22,6 +23,14 @@ namespace nemochonk {
 namespace rqbalsa18_inplace {
 
 namespace {
+
+inline bool rq18_w96_mall_color_opt_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* s = hf::env::get("NEFON_W96_MALL_COLOR_OPT");
+        return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    return enabled;
+}
 
 // ----------------------------------------------------------------------------
 // Device Helpers (Scalar Early-Exit, Wave32 Shuffles, slc+dlc NT Loads)
@@ -113,6 +122,31 @@ __device__ __forceinline__ uint4 rq18_ld_u4_nt_off(const uint4* base, int elem_o
     return make_uint4(v.x, v.y, v.z, v.w);
 #else
     return rq18_ld_u4_nt(base + elem_off);
+#endif
+}
+
+// Wave-100 P3: Guaranteed slc+dlc (aux=6) 16-bit load on wave-uniform 72 B exact row base
+// so Stage-2 DDR5 exact refinement (6.75-28.1 MiB/step @ 2M) never pollutes the 96 MiB MALL!
+__device__ __forceinline__ uint16_t rq18_ld_u16_slc_dlc_off(
+    const uint8_t* uniform_row_base, int32_t byte_off) noexcept
+{
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b16) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(uniform_row_base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    return __builtin_amdgcn_raw_buffer_load_b16(rsrc, byte_off, 0, 6);
+#else
+    uint16_t v = 0u;
+    m4_memcpy(&v, uniform_row_base + byte_off, sizeof(uint16_t));
+    return v;
 #endif
 }
 
@@ -683,7 +717,7 @@ void rqbalsa18_stage1_bound_prune_kernel(
 // Kernel 5: Stage-2 Coalesced Exact 72 B DDR5 Tail Gather & Re-Score
 // ----------------------------------------------------------------------------
 
-template <int FIXED_M>
+template <int FIXED_M, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(256)
 void rqbalsa18_stage2_exact_refine_kernel(
     const float* __restrict__   d_iq,
@@ -734,8 +768,13 @@ void rqbalsa18_stage2_exact_refine_kernel(
         }
         const uint8_t* row72 = d_idx_k_exact + static_cast<size_t>(j) * kIdxKRowBytesI4;
         uint16_t packed = 0u, h_sc = 0u;
-        m4_memcpy(&packed, row72 + lane * 2, sizeof(uint16_t));
-        m4_memcpy(&h_sc, row72 + g_off, sizeof(uint16_t));
+        if constexpr (W96_MALL_COLOR_OPT) {
+            packed = rq18_ld_u16_slc_dlc_off(row72, lane * 2);
+            h_sc   = rq18_ld_u16_slc_dlc_off(row72, g_off);
+        } else {
+            m4_memcpy(&packed, row72 + lane * 2, sizeof(uint16_t));
+            m4_memcpy(&h_sc, row72 + g_off, sizeof(uint16_t));
+        }
         const float g_sc = m4_fp16_bits_to_f32(h_sc);
         const float k0 = (static_cast<float>( packed        & 0xFu) - 7.5f) * g_sc;
         const float k1 = (static_cast<float>((packed >>  4) & 0xFu) - 7.5f) * g_sc;
@@ -1202,16 +1241,21 @@ void launch_rqbalsa18_decode_topk(
     }
 
     const int grid_s2 = 192;
-    switch (M) {
-        case 1: rqbalsa18_stage2_exact_refine_kernel<1><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
-        case 2: rqbalsa18_stage2_exact_refine_kernel<2><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
-        case 3: rqbalsa18_stage2_exact_refine_kernel<3><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
-        case 4: rqbalsa18_stage2_exact_refine_kernel<4><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
-        case 5: rqbalsa18_stage2_exact_refine_kernel<5><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
-        case 6: rqbalsa18_stage2_exact_refine_kernel<6><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
-        case 7: rqbalsa18_stage2_exact_refine_kernel<7><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
-        default: rqbalsa18_stage2_exact_refine_kernel<8><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
-    }
+    const bool w96_mall = rq18_w96_mall_color_opt_enabled();
+    auto launch_s2 = [&]<bool W96>() {
+        switch (M) {
+            case 1: rqbalsa18_stage2_exact_refine_kernel<1, W96><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
+            case 2: rqbalsa18_stage2_exact_refine_kernel<2, W96><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
+            case 3: rqbalsa18_stage2_exact_refine_kernel<3, W96><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
+            case 4: rqbalsa18_stage2_exact_refine_kernel<4, W96><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
+            case 5: rqbalsa18_stage2_exact_refine_kernel<5, W96><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
+            case 6: rqbalsa18_stage2_exact_refine_kernel<6, W96><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
+            case 7: rqbalsa18_stage2_exact_refine_kernel<7, W96><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
+            default: rqbalsa18_stage2_exact_refine_kernel<8, W96><<<grid_s2, 256, 0, stream>>>(d_iq, d_iw_scaled, d_idx_k_exact, ctrl, d_cand_idx, d_cand_keys, lay.cand_cap, past_len, d_past_len, max_seq_cap, M, topk, uniform_prefix_len, d_early_stop); break;
+        }
+    };
+    if (w96_mall) launch_s2.template operator()<true>();
+    else          launch_s2.template operator()<false>();
 
     rqbalsa18_stage2_select_topk_kernel<<<M, 256, 0, stream>>>(
         ctrl, d_cand_idx, d_cand_keys, d_topk_idx, d_topk_counts, lay.cand_cap,

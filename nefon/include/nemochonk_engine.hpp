@@ -37,6 +37,8 @@
 #include "nemochonk_v4_nested_adapter.cuh"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
+#include "nemochonk_v4_leapstep.hpp"
+#include "nemochonk_tool_tombstone.hpp"
 #include "v4_pair_mall_policy.hpp"
 #if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
 namespace hf::nemochonk::v4_speed {
@@ -83,10 +85,13 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_dsa_gumbel_scale.hpp"  // Wave-96 T3: opt-in smooth 512K->8M alpha_h(T) Gumbel-tail scaling
 #include "nemochonk_cow_prefix_arena.hpp"    // Wave-96 T4: opt-in CoW spilled-prefix reuse + dead MTP compaction + atomic NVMe spill
 #include "nemochonk_ag_hybrid_transport.hpp" // Wave-97 T4 / Invention AG: opt-in position-free NoPE-DSA suffix transport
+#include "nemochonk_ag_monoid.hpp"           // Wave-100 T5 / AG-Monoid: opt-in contractive rank-3 Householder-affine monoid teleportation
 #include "nemochonk_super4096_8m.hpp"        // Wave-96 T4: opt-in Super4096-VRAM (<=16 MiB @ 8M) 2-level coarse indexer
 #include "nemochonk_hsr_controller.hpp"      // Wave-97 T1: opt-in HSR Horizon-Speculative Retrieval (0 B perm VRAM, TVD=0)
 #include "nemochonk_hsr_outer_loop.hpp"      // Wave-98 T1: live outer HSR macro-draft/verify orchestration loop
 #include "nemochonk_dualccd_vcache_coindex.hpp" // Wave-98 T1: opt-in Dual-CCD 96 MiB 3D V-Cache 2M-8M CPU co-indexer
+#include "nemochonk_apsc_hsr_blp.hpp"        // Wave-100 T2: opt-in APSC-HSR + BLP-Cert 0-FN async 8L co-indexing
+#include "nemochonk_bp_ctc.hpp"              // Wave-100 T2: opt-in Tri-Stage BP-CTC counterfactual </think> probe
 #include "nemochonk_ak5_gdp3_ring.hpp"       // Wave-97 T1: opt-in AK5 4-slot Host-RAM GDP3 loop-excision snapshot ring
 #include "nemochonk_pro7_ipc_client.hpp"   // Wave-98 T2: opt-in Pro VII 16 GiB HBM2 Phase-B POSIX shm IPC client
 
@@ -2302,6 +2307,13 @@ public:
     // Wave-97 T4 / Invention AG telemetry accessors (0 B overhead when default OFF).
     bool ag_hybrid_transport_enabled() const noexcept { return ag_hybrid_enabled_; }
     ag_hybrid::AgHybridStats ag_hybrid_stats() const noexcept { return ag_hybrid_stats_; }
+    // Wave-100 T5 / AG-Monoid telemetry & cache accessors (0 B RAM/VRAM when default OFF).
+    bool ag_monoid_enabled() const noexcept { return ag_monoid_enabled_; }
+    ag_monoid::AgMonoidStats ag_monoid_stats() const noexcept {
+        return ag_monoid_enabled_ ? ag_monoid_cache_.stats() : ag_monoid_stats_;
+    }
+    ag_monoid::AgMonoidDocumentCache& ag_monoid_cache() noexcept { return ag_monoid_cache_; }
+    const ag_monoid::AgMonoidDocumentCache& ag_monoid_cache() const noexcept { return ag_monoid_cache_; }
     Hash128 active_adapter_hash() const noexcept {
         std::lock_guard<std::mutex> lk(active_lora_mtx_);
         return active_runtime_lora_hash_;
@@ -2464,6 +2476,19 @@ public:
     }
     int32_t dsa_cycle_mask_lo() const noexcept { return dsa_cycle_mask_lo_; }
     int32_t dsa_cycle_mask_hi() const noexcept { return dsa_cycle_mask_hi_; }
+    // Wave-100 (Invention BC/BD): Quad-Aligned 512 B Tool-Span-Tombstone (0 B perm VRAM; default OFF).
+    bool dsa_tool_tombstone_enabled() const noexcept { return dsa_tool_tombstone_enabled_; }
+    bool dsa_tool_tombstone_armed() const noexcept {
+        return dsa_tool_tombstone_enabled_ && dsa_tool_tombstone_count_ > 0;
+    }
+    int32_t dsa_tool_tombstone_count() const noexcept { return dsa_tool_tombstone_count_; }
+    hf::nemochonk::tool_tombstone::TombstoneBuildResult set_dsa_tool_tombstones(
+        const std::vector<hf::nemochonk::tool_tombstone::ToolTombstoneSpan>& raw_spans,
+        int32_t current_seq_len) noexcept;
+    void clear_dsa_tool_tombstones() noexcept;
+    // Wave-100 (Deliverable 2): Real-File LeapStep macro_r1_to_r2 status accessors (default OFF).
+    bool v4_leapstep_active() const noexcept { return v4_leapstep_active_; }
+    hf::nemochonk::v4_leapstep::LeapStepRank v4_leapstep_rank() const noexcept { return v4_leapstep_rank_; }
     // Wave-96 T3: TKM-MTP & Smooth Gumbel alpha_h(T) status accessors.
     bool tkm_mtp_active() const noexcept {
         return tkm_mtp_enabled_ && !batch_slab_mode_ &&
@@ -2530,6 +2555,26 @@ public:
         return dualccd_coindexer_ ? dualccd_coindexer_->stats()
                                   : hf::nemochonk::dualccd_coindex::DualCcdCoIndexStats{};
     }
+
+    // Wave-100 T2: opt-in APSC-HSR + BLP-Cert asynchronous 8L query streaming & 0-FN Pareto cert (default OFF).
+    bool hsr_apsc_pipeline_enabled() const noexcept {
+        return hsr_apsc_pipeline_enabled_ && apsc_pipeline_ != nullptr;
+    }
+    bool apsc_begin_round(int32_t pos_start, int max_drafts) noexcept;
+    bool apsc_on_draft_step(int step_idx) noexcept;
+    void apsc_flush_drafts(int drafted_count, double draft_ms) noexcept;
+    void apsc_end_round() noexcept;
+    hf::nemochonk::apsc_hsr::ApscBlpStats apsc_hsr_blp_stats() const noexcept {
+        return apsc_pipeline_
+            ? apsc_pipeline_->stats(hsr_apsc_pipeline_enabled_)
+            : hf::nemochonk::apsc_hsr::ApscBlpStats{};
+    }
+
+    // Wave-100 T2: opt-in Tri-Stage BP-CTC zero-VRAM counterfactual </think> M=1 probe reusing
+    // W97-T1's d_shared_big_ GDP3 snapshot (0 B extra VRAM; restores exact [THINK] state immediately).
+    bool probe_think_close_counterfactual(
+        int64_t think_close_id,
+        hf::nemochonk::bp_ctc::BpCtcProbeInput& out_probe) noexcept;
 
     bool ak5_gdp3_ring_enabled() const noexcept { return ak5_enabled_ && ak5_ring_.allocated(); }
     int ak5_ring_interval() const noexcept { return ak5_ring_.interval(); }
@@ -3075,6 +3120,8 @@ private:
         bool decensor, dec_valid, think, fp24, hoist, half, full;
         bool k3, direct_i8, w1_i8, w2_i8, w2_i8_215_unified, atomic_y, shexp_par, hot_tier;
         bool moe_atomic_y, mr_i8, compact, w94_opt;
+        bool w100_walls;
+        int pwss_k;
         uint64_t dec_hi, dec_lo;
         std::array<const void*, 10> bindings;
         bool operator==(const SbFfnGraphKey&) const = default;
@@ -4038,6 +4085,23 @@ private:
     // Wave-80 P2-B: dedicated events for async p1c_vram_single idx_k slab prefetch on kv_stage_stream_.
     cudaEvent_t ev_idx_slab_start_ = nullptr;
     cudaEvent_t ev_idx_slab_done_ = nullptr;
+    // Wave-100 P04 (Wall #3B): lazy-created non-blocking SDMA0 double-buffer Key-Outer prefetch.
+    cudaStream_t sdma_prefetch_stream_ = nullptr;
+    cudaEvent_t ev_sdma_pf_start_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_sdma_pf_done_[2] = {nullptr, nullptr};
+    uint8_t* d_sdma_pf_buf_[2] = {nullptr, nullptr};
+    size_t sdma_pf_buf_bytes_[2] = {0, 0};
+    bool sdma_pf_inflight_[2] = {false, false};
+    bool sdma_pf_start_recorded_[2] = {false, false};
+    int sdma_pf_owner_idx_o_[2] = {-1, -1};
+    int sdma_pf_owner_dsa_qo_[2] = {-1, -1};
+    int sdma_pf_owner_rows_[2] = {0, 0};
+    int sdma_pf_active_slot_ = -1;
+    void ensure_sdma_prefetch_stream();
+    void destroy_sdma_prefetch_resources() noexcept;
+    void schedule_sdma_key_outer_prefetch(int next_idx_o, int next_dsa_qo, int base_past, int next_m);
+    void wait_consume_sdma_key_outer_prefetch(int idx_o, int qo);
+    void release_sdma_prefetch_slot(int slot);
     bool moe_shexp_parallel_dag_ = false;
     cudaStream_t shexp_stream_ = nullptr;
     std::vector<cudaEvent_t> ev_shexp_fork_;
@@ -4396,6 +4460,10 @@ private:
     bool hot_plus_mflash_slab_ = false;         // Wave-96: NEFON_HOT_PLUS_MFLASH_SLAB (default 0 opt-in)
     bool w96_mall_color_opt_ = false;           // Wave-96: NEFON_W96_MALL_COLOR_OPT (default 0 opt-in)
     bool prefill_wideres_mall_tile_ = false;    // Wave-98: NEFON_PREFILL_WIDERES_MALL_TILE (default 0 opt-in)
+    bool prefill_w100_walls_ = false;           // Wave-100 P04: NEFON_PREFILL_W100_WALLS (default 0 opt-in)
+    bool prefill_sdma_key_outer_ = false;       // Wave-100 P04: NEFON_PREFILL_SDMA_KEY_OUTER (default 0 opt-in)
+    int  prefill_wss_moe_k_ = 0;                // Wave-100 P04: NEFON_PREFILL_WSS_MOE_K (0=off, 6..9=active)
+    int  prefill_prompt_len_for_pwss_ = 0;      // >0 strictly during eval_prefill prompt passes (0 in decode)
     bool mflashkv_gpu_enabled_ = false;
     bool mflashkv_gpu_dirty_from_prefill_ = false;
     bool mflashkv_nope_fas_gpu_requested_ = false; // NEFON_MFLASHKV_NOPE_FAS_GPU (default 0 opt-in)
@@ -5441,6 +5509,11 @@ private:
     bool ag_hybrid_sequence_tainted_ = false;
     ag_hybrid::AgHybridConfig ag_hybrid_cfg_{};
     mutable ag_hybrid::AgHybridStats ag_hybrid_stats_{};
+    // Wave-100 T5 / AG-Monoid: opt-in rank-3 Householder-affine monoid cache (0 B when OFF).
+    bool ag_monoid_enabled_ = false;
+    ag_monoid::AgMonoidConfig ag_monoid_cfg_{};
+    ag_monoid::AgMonoidDocumentCache ag_monoid_cache_{};
+    mutable ag_monoid::AgMonoidStats ag_monoid_stats_{};
     bool try_ag_hybrid_transport_in_prefill(
         const int64_t* tokens,
         int n_tokens,
@@ -5506,6 +5579,11 @@ private:
     int32_t dsa_cycle_mask_hi_ = -1;
     int     dsa_cycle_mask_steps_left_ = 0;
 
+    // Wave-100 (Invention BC/BD): Quad-Aligned 512 B Tool-Span-Tombstone (0 B permanent VRAM).
+    bool dsa_tool_tombstone_enabled_ = false;
+    hf::nemochonk::tool_tombstone::ToolTombstoneTable dsa_tool_tombstones_{};
+    int32_t dsa_tool_tombstone_count_ = 0;
+
     bool               dsa_gumbel_alpha_scale_enabled_ = false;
     float              dsa_gumbel_beta_ = 0.0f;
     std::vector<float> h_dsa_gumbel_base_8m_alpha_;
@@ -5538,6 +5616,29 @@ private:
     // ---- Wave-98 T1: opt-in Dual-CCD 96 MiB 3D V-Cache 2M-8M CPU Co-Indexer (0 threads when OFF) ----
     bool                                        dsa_dualccd_vcache_coindex_enabled_ = false;
     std::unique_ptr<hf::nemochonk::dualccd_coindex::DualCcdVcacheCoIndexer> dualccd_coindexer_;
+
+    // ---- Wave-100 T2: opt-in APSC-HSR + BLP-Cert (default OFF, 0 B extra permanent GPU VRAM) ----
+    void init_apsc_hsr_blp_if_enabled();
+    void release_apsc_hsr_blp() noexcept;
+    bool hsr_snapshot_gdp_to_shared_big_impl(int max_draft_m, bool require_hsr_spilled) noexcept;
+    bool try_resolve_apsc_blp_verify(
+        int qo, int idx_o, int past_len, int M, int idx_h, int idx_d, bool dsa_sparse_mode) noexcept;
+    bool                                        hsr_apsc_pipeline_enabled_ = false;
+    bool                                        apsc_round_active_ = false;
+    bool                                        apsc_verify_active_ = false;
+    int32_t                                     apsc_round_pos_start_ = 0;
+    int                                         apsc_round_drafted_ = 0;
+    int                                         apsc_verify_row_offset_ = 0;
+    uint32_t                                    apsc_step_layer_mask_ = 0u;
+    std::unique_ptr<hf::nemochonk::apsc_hsr::ApscHsrPipeline> apsc_pipeline_;
+    float*                                      h_apsc_draft_q_ = nullptr; // [8 * 512] pinned host
+    float*                                      h_apsc_draft_w_ = nullptr; // [8 * 4] pinned host
+    std::vector<float>                          h_apsc_ver_q_;
+    std::vector<float>                          h_apsc_ver_w_;
+    std::vector<int32_t>                        h_apsc_ver_topk_;
+    std::vector<int32_t>                        h_apsc_ver_counts_;
+    std::vector<float>                          h_bp_ctc_h39_;
+    std::vector<float>                          h_bp_ctc_snap_hid_;
 
     bool                                        ak5_enabled_ = false;
     uint64_t                                    ak5_generation_ = 1;
@@ -5710,6 +5811,16 @@ private:
     static bool v4_requested_early() noexcept;
     void init_v4_nested_if_enabled();
     void release_v4_nested() noexcept;
+    void init_v4_leapstep_if_enabled();
+    void release_v4_leapstep() noexcept;
+    bool v4_leapstep_step_active(int M, bool step_v4_active, bool macro_r2_ran) const noexcept;
+    void capture_v4_leapstep_h_prev(int M) const;
+    const float* apply_v4_leapstep_for_lm_head(
+        const float* d_f_src, int M, bool step_v4_active, bool macro_r2_ran) const;
+    int mtp_moe_nt_override() const noexcept {
+        return hf::v4_pair_mall::resolve_mtp_19e_nt_override(
+            v4_loop_enabled_, v4_pair_mall_cache_, w96_mall_color_opt_);
+    }
     void mirror_v4_m2_gdp_from_m1(int slot = 0);
     double probe_vram_tail_gbps(bool log_result = true) noexcept;
     const int32_t* maybe_eval_v4_early_stop_after_b1(int M, bool step_v4_active) noexcept;
@@ -5756,6 +5867,24 @@ private:
     bool v4_dsa_ro_skip_kv_ = true;
     int v4_pair_mall_cache_ = 0;  // Wave-90 T2: NEFON_V4_PAIR_MALL_CACHE in {0, 1, 2} (default 0)
     hf::v4_pair_mall::V4PairMallNtPolicy active_v4_pair_mall_nt_{};
+    // Wave-100 (Deliverable 2): Real-File LeapStep macro_r1_to_r2 (0 B VRAM when OFF).
+    // Modell Safety Addendum: `d_v4_leapstep_h_out_` is strictly separate from `d_mixed_`
+    // and fed EXCLUSIVELY to `lm_head`; raw `d_mixed_` (`h_39`) stays untouched for MTP-4b & stage15_halt.
+    bool v4_leapstep_active_ = false;
+    hf::nemochonk::v4_leapstep::LeapStepRank v4_leapstep_rank_ =
+        hf::nemochonk::v4_leapstep::LeapStepRank::Invalid;
+    int v4_leapstep_rank_dim_ = 0;
+    int v4_leapstep_max_m_ = 0;
+    uint16_t* d_v4_leapstep_u_ = nullptr;      // U [rank, 3072] or C [3072, 3072] BF16
+    uint16_t* d_v4_leapstep_v_ = nullptr;      // V [3072, rank] BF16 (nullptr for full)
+    float* d_v4_leapstep_z_ = nullptr;         // [max_m, rank] FP32 scratch (nullptr for full)
+    float* d_v4_leapstep_h_prev_ = nullptr;    // [max_m, 3072] FP32 scratch for x_entry readout
+    float* d_v4_leapstep_h_out_ = nullptr;     // [max_m, 3072] FP32 separate lm_head-only output
+    size_t v4_leapstep_u_bytes_ = 0;
+    size_t v4_leapstep_v_bytes_ = 0;
+    size_t v4_leapstep_z_bytes_ = 0;
+    size_t v4_leapstep_h_prev_bytes_ = 0;
+    size_t v4_leapstep_h_out_bytes_ = 0;
     // Wave-77 F4C: opt-in V4 3x2 rtr_ro macro-ready pass (0 B VRAM & 0 graph nodes when OFF).
     bool v4_macro_rtr_ro_enabled_ = false;
     bool v4_macro_rtr_ro_active_ = false;

@@ -369,6 +369,7 @@ static __device__ __forceinline__ void nc_exl3_stage_a1_lds(
 
 // Exact bit-compatible W2 split-K reduce body executed by the single winning last CTA (4 warps).
 // Preserves the exact 8-slot reduction tree of nemochonk_exl3_moe_w2_reduce_kernel.
+template <bool W96_MALL_COLOR_OPT = false>
 static __device__ __forceinline__ void nc_exl3_w2_reduce_body(
     float s_acc[8][128],
     const float* __restrict__ partials,
@@ -430,7 +431,7 @@ static __device__ __forceinline__ void nc_exl3_w2_reduce_body(
                 }
                 hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-                const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_svh + col));
+                const uint2 sv = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w2_svh, static_cast<uint32_t>(col));
                 const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
                 const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
                 sum0 = fmaf(v0 * __low2float(s0),  wt, sum0);
@@ -462,6 +463,7 @@ static __device__ __forceinline__ void nc_exl3_w2_reduce_body(
     }
 }
 
+template <bool W96_MALL_COLOR_OPT = false>
 static __device__ __forceinline__ void nc_exl3_w2_fused_epilogue_sacc_n(
     float s_acc[8][128],
     const float* __restrict__ partials,
@@ -485,7 +487,7 @@ static __device__ __forceinline__ void nc_exl3_w2_fused_epilogue_sacc_n(
     nc_exl3_lds_sync();
     if (!s_is_last) return;
     nc_exl3_epilogue_acquire_fence();
-    nc_exl3_w2_reduce_body(
+    nc_exl3_w2_reduce_body<W96_MALL_COLOR_OPT>(
         s_acc, partials, topk_ids, topk_w, experts, y_out_f32,
         nb, L, M, K, E, k_grid, add_to_y);
 }
@@ -5830,7 +5832,7 @@ struct PrefillW2 {
 template<bool NT, bool VARA2, bool BF, int MNM, int TM>
 void launch_prefill_w2(const PrefillW2& args);
 
-void launch_m1_w1w2_fused_2b(const DecodeM1& args);
+void launch_m1_w1w2_fused_2b(const DecodeM1& args, bool use_nt = false, bool w96_mall_color = false);
 
 } // namespace pool_detail
 } // namespace hf::nemochonk

@@ -54,9 +54,11 @@ enum class CopyOrder : uint8_t {
 };
 
 struct AgHybridConfig {
-    bool   enabled            = false;
-    int    heal_window_tokens = kDefaultHealWindowTokens;
-    double max_edit_ratio     = kDefaultMaxEditRatio;
+    bool   enabled                 = false;
+    int    heal_window_tokens      = kDefaultHealWindowTokens;
+    double max_edit_ratio          = kDefaultMaxEditRatio;
+    bool   monoid_teleport_enabled = false;
+    int    monoid_anchor_heads     = 79;
 };
 
 struct AgHybridGates {
@@ -129,6 +131,8 @@ struct AgHybridPlan {
     double suffix_speedup_ratio        = 1.0; // baseline_suffix_tokens / recompute_tokens
     double full_prompt_speedup_ratio   = 1.0; // T_new / recompute_tokens (when P is cached)
     size_t edit_hunk_count             = 0; // 1 for single contiguous edit; >1 for bounded multi-hunk
+    bool   monoid_teleport_eligible    = false; // Wave-100 T5 / AG-Monoid opt-in flag
+    int    monoid_anchor_heads         = 0;
 
     // Exact [src_start, dst_start, count] transport range for unchanged NoPE-DSA KV + IdxK
     // rows: [T_old - S + W_heal .. T_old) -> [T_new - S + W_heal .. T_new).
@@ -375,6 +379,11 @@ inline AgHybridPlan plan_ag_hybrid_transport(
 
     plan.kv_range  = build_transport_range(old_tail_start, new_tail_start, transported);
     plan.idx_range = plan.kv_range;
+    plan.monoid_teleport_eligible =
+        cfg.monoid_teleport_enabled &&
+        cfg.monoid_anchor_heads >= 1 &&
+        cfg.monoid_anchor_heads <= 768;
+    plan.monoid_anchor_heads = plan.monoid_teleport_eligible ? cfg.monoid_anchor_heads : 0;
     plan.eligible  = true;
     plan.reason    = "ok";
     return plan;

@@ -223,12 +223,13 @@ inline HsrRoundResult run_hsr_macro_round(
         return res;
     }
 
-    // 3. RAII scope guard guaranteeing vram_only=false AND GDP restore even on exception/cancel.
+    // 3. RAII scope guard guaranteeing vram_only=false, APSC round close, AND GDP restore even on exception/cancel.
     struct HsrSessionGuard {
         Ops&    ops;
         int32_t pos_start;
         bool    vram_only_on = false;
         bool    restored     = false;
+        bool    apsc_begun   = false;
         ~HsrSessionGuard() noexcept {
             if (vram_only_on) {
                 (void)ops.set_vram_only(false);
@@ -238,8 +239,19 @@ inline HsrRoundResult run_hsr_macro_round(
                 (void)ops.restore_gdp_and_rewind(pos_start);
                 restored = true;
             }
+            if (apsc_begun) {
+                if constexpr (requires { ops.on_apsc_end_round(); }) {
+                    ops.on_apsc_end_round();
+                }
+                apsc_begun = false;
+            }
         }
-    } guard{ops, req.pos_start, false, false};
+    } guard{ops, req.pos_start, false, false, false};
+
+    if constexpr (requires { ops.on_apsc_begin_round(req.pos_start, k1_eff); }) {
+        ops.on_apsc_begin_round(req.pos_start, k1_eff);
+        guard.apsc_begun = true;
+    }
 
     if (!ops.set_vram_only(true)) {
         guard.restored = true;
@@ -291,6 +303,14 @@ inline HsrRoundResult run_hsr_macro_round(
         ++drafted;
         draft_in = draft_tok;
 
+        // Wave-100 T2: APSC-HSR async 8L query streaming + proactive CPU needle miss early abort.
+        if constexpr (requires { ops.on_apsc_draft_step(j); }) {
+            if (ops.on_apsc_draft_step(j)) {
+                res.early_flushed = true;
+                break;
+            }
+        }
+
         if (req.is_stop_or_eos && req.is_stop_or_eos(draft_tok)) {
             res.stopped_on_eos = true;
             break;
@@ -299,6 +319,10 @@ inline HsrRoundResult run_hsr_macro_round(
     const double t_draft_1 = ops.now_ms();
     res.draft_ms = std::max(0.0, t_draft_1 - t_draft_0);
     res.drafted_count = drafted;
+
+    if constexpr (requires { ops.on_apsc_flush_drafts(drafted, res.draft_ms); }) {
+        ops.on_apsc_flush_drafts(drafted, res.draft_ms);
+    }
 
     // 5. Disable VRAM-only mode & restore exact GDP snapshot + rewind cur_pos_ to pos_start.
     guard.vram_only_on = false;

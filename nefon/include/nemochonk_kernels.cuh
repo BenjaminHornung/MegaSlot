@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include "nemochonk_dsa_str.hpp"
 #include "nemochonk_dh16_tree2.hpp"
+#include "nemochonk_tool_tombstone.hpp"
 #include "wide_res_fp24.cuh"
 
 // Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
@@ -173,7 +174,8 @@ void launch_batch_mtp_draft_step_advance_and_gate(
     float spec_chain1,
     float spec_chain2,
     bool spec_always_d0,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool advance_row_last_pos = false);
 
 // Leading accepted drafts per slot. Exactly one of d_argmax / d_sample_out is non-null.
 // Slot b owns rows [row_off[b], row_off[b] + slot_dk[b]]; row r verifies d_token_ids[r + 1].
@@ -1636,6 +1638,21 @@ void launch_dsa_apply_cycle_span_mask(
     int topk_cap,
     int32_t mask_lo,
     int32_t mask_hi,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+// Wave-100 (Invention BC/BD): 0 B-VRAM Quad-Aligned 512 B Tool-Span-Tombstone Mask.
+// Passes the 64-span 512 B POD table by value in constant kernarg memory (0 B perm VRAM, 0 sync)
+// and masks any tombstoned token index in d_topk_idx to -1 (skipped with -inf weight by MQA).
+void launch_dsa_apply_tool_tombstone_mask(
+    int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int past_len,
+    int M,
+    int topk_cap,
+    const hf::nemochonk::tool_tombstone::ToolTombstoneTable& table,
+    int32_t span_count,
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr);
 

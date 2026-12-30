@@ -3338,6 +3338,171 @@ bool split3_legacy_enabled() noexcept {
     return enabled;
 }
 
+// Wave-100 P04 (Wall #3A): Packs already-convolved QKV + (g_f32, beta_f32) into PrepLayout<Split>
+// so the compact 1,064-insn gdp_wy_stage1_T_from_prep_c16_kernel + stage23_from_prep_c16_kernel
+// execute for M >= 1024 without falling back to the 3,486-insn monolithic Stage-2/3 kernel.
+template <bool Split>
+__global__ __launch_bounds__(kPrepThreads, 4)
+void gdp_wy_pack_prep_c16_kernel(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ g_f32,
+    const float* __restrict__ beta_f32,
+    _Float16* __restrict__ q_p,
+    _Float16* __restrict__ k_p,
+    PrepValue<Split>* __restrict__ v_p,
+    float* __restrict__ g_meta,
+    int slice_off, int M, int H_V, int nc_s, int c_per_blk)
+{
+    const int h       = static_cast<int>(blockIdx.x);
+    const int c_start = static_cast<int>(blockIdx.y) * c_per_blk;
+    if (h >= H_V || c_start >= nc_s) return;
+    const int n_c = imin(c_per_blk, nc_s - c_start);
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const size_t q_dim   = size_t(H_V) * kDK;
+    const size_t k_dim   = size_t(H_V) * kRV * kDK;
+    const size_t qkv_dim = q_dim + k_dim + size_t(H_V) * kRV * kDV;
+
+    const bool is_qk     = (warp < 4);
+    const bool active_ch = (warp < 5) || (lane < 16);
+    const int  u_k       = warp - 1;
+    const int  v_u       = (warp == 4) ? (lane >> 4) : 2;
+    const int  v_l16     = lane & 15;
+    const size_t ch_off  = is_qk
+        ? ((warp == 0) ? (size_t(h) * kDK + size_t(lane << 2))
+                       : (q_dim + (size_t(h) * kRV + size_t(u_k)) * kDK + size_t(lane << 2)))
+        : (q_dim + k_dim + (size_t(h) * kRV + size_t(v_u)) * kDV + size_t(v_l16 << 2));
+
+    __shared__ float s_beta[kRV][kC];
+    const int dk_tile = lane >> 2;
+    const int dk_in   = (lane & 3) << 2;
+
+#pragma unroll 1
+    for (int lc = 0; lc < n_c; ++lc) {
+        const int    c    = c_start + lc;
+        const int    m0   = slice_off + c * kC;
+        const int    L    = imin(kC, M - m0);
+        const size_t slot = size_t(h) * size_t(nc_s) + size_t(c);
+
+        if (warp == 5) {
+            float g_t = (lane < L) ? (g_f32[size_t(m0 + lane) * size_t(H_V) + size_t(h)] * kLog2E) : 0.0f;
+            float G_t = g_t;
+#pragma unroll
+            for (int off = 1; off < kC; off <<= 1) {
+                const float prev = __shfl_up(G_t, off, 32);
+                if (lane >= off && lane < kC) G_t += prev;
+            }
+            const float G_end = __shfl(G_t, kC - 1, 32);
+            if (lane < kC) {
+                const bool valid = (lane < L);
+                const float e_gt = gdp_exp2f(fminf(G_t, 0.0f));
+                const float c_d  = gdp_exp2f(fminf(G_end - G_t, 0.0f));
+                float* gm = g_meta + (slot << 8);
+                gm[192 + lane] = e_gt;
+                if (lane == kC - 1) gm[208] = gdp_exp2f(fminf(G_end, 0.0f));
+#pragma unroll
+                for (int u = 0; u < kRV; ++u) {
+                    const float bu = valid
+                        ? beta_f32[(size_t(m0 + lane) * size_t(H_V) + size_t(h)) * kRV + size_t(u)]
+                        : 0.0f;
+                    const int j = lane * kRV + u;
+                    gm[j]       = G_t;
+                    gm[48 + j]  = bu;
+                    gm[96 + j]  = bu * e_gt;
+                    gm[144 + j] = c_d;
+                    s_beta[u][lane] = bu;
+                }
+            }
+        }
+        __syncthreads();
+
+        _Float16* qp0 = q_p + (slot * kPrepPlanes<Split>) * 2048 + dk_tile * 256 + dk_in;
+        _Float16* qp1 = qp0 + 2048;
+        _Float16* kp0 = k_p + (slot * kPrepPlanes<Split>) * 6144 + dk_tile * 768 + dk_in;
+        _Float16* kp1 = kp0 + 6144;
+        PrepValue<Split>* vp = v_p + slot * 3072 + size_t(v_l16 << 2);
+
+#pragma unroll 1
+        for (int t = 0; t < kC; ++t) {
+            float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (active_ch && t < L) {
+                y = ld_f4_nt(qkv_conv + size_t(m0 + t) * qkv_dim + ch_off);
+            }
+            if (is_qk) {
+                const float sq  = warp_sum(fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
+                const float inv = (t < L) ? (rsqrtf(sq + kNormEps) * (warp == 0 ? kInvSqrtDk : 1.0f)) : 0.0f;
+                uint2 hi2, lo2;
+                if constexpr (Split) {
+                    pack_split4_unit(y, inv, hi2, lo2);
+                } else {
+                    hi2 = make_uint2(uint32_t(f16_bits(y.x * inv)) | (uint32_t(f16_bits(y.y * inv)) << 16),
+                                     uint32_t(f16_bits(y.z * inv)) | (uint32_t(f16_bits(y.w * inv)) << 16));
+                }
+                if (warp == 0) {
+                    *reinterpret_cast<uint2*>(qp0 + t * 16) = hi2;
+                    if constexpr (Split) *reinterpret_cast<uint2*>(qp1 + t * 16) = lo2;
+                } else {
+                    const int j = t * kRV + u_k;
+                    *reinterpret_cast<uint2*>(kp0 + j * 16) = hi2;
+                    if constexpr (Split) *reinterpret_cast<uint2*>(kp1 + j * 16) = lo2;
+                }
+            } else if (active_ch) {
+                const float bj = (t < L) ? s_beta[v_u][t] : 0.0f;
+                const int j = t * kRV + v_u;
+                const float4 v = make_float4(y.x * bj, y.y * bj, y.z * bj, y.w * bj);
+                if constexpr (Split) {
+                    *reinterpret_cast<float4*>(vp + j * kDV) = v;
+                } else {
+                    const auto half_bits = [](float x) {
+                        return uint32_t(f16_bits(fminf(fmaxf(x, -kF16MaxFinite), kF16MaxFinite)));
+                    };
+                    *reinterpret_cast<uint2*>(vp + j * kDV) =
+                        make_uint2(half_bits(v.x) | (half_bits(v.y) << 16),
+                                   half_bits(v.z) | (half_bits(v.w) << 16));
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <bool Split>
+bool launch_gdp_wy_wmma_c16_from_prep_impl(
+    const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept
+{
+    const int slice_M = pick_prep_slice_tokens<Split>(args.M, args.H_QK, args.H_V, args.scratch_bytes);
+    if (slice_M <= 0) return false;
+    for (int slice_off = 0; slice_off < args.M; slice_off += slice_M) {
+        const int sm   = (slice_M < args.M - slice_off) ? slice_M : (args.M - slice_off);
+        const int nc_s = static_cast<int>(gdp_wy_wmma_num_chunks(sm));
+        const int c_per_blk = (nc_s >= 32) ? 4 : ((nc_s >= 16) ? 2 : 1);
+        const int n_tblocks = (nc_s + c_per_blk - 1) / c_per_blk;
+        const auto pl = make_prep_layout<Split>(args.T_scratch, sm, args.H_QK, args.H_V);
+
+        const dim3 grid_prep(static_cast<unsigned>(args.H_V), static_cast<unsigned>(n_tblocks), 1u);
+        gdp_wy_pack_prep_c16_kernel<Split><<<grid_prep, kPrepThreads, 0, stream>>>(
+            args.qkv_convolved, args.g_f32, args.beta_f32,
+            pl.q_p, pl.k_p, pl.v_p, pl.g_meta,
+            slice_off, args.M, args.H_V, nc_s, c_per_blk);
+        if (hipGetLastError() != hipSuccess) return false;
+
+        const dim3 grid_s1(static_cast<unsigned>(args.H_V), static_cast<unsigned>(nc_s), 1u);
+        gdp_wy_stage1_T_from_prep_c16_kernel<Split><<<grid_s1, kBlockThreads, 0, stream>>>(
+            pl.q_p, pl.k_p, pl.g_meta, pl.t_p, args.H_V, nc_s);
+        if (hipGetLastError() != hipSuccess) return false;
+
+        const dim3 grid_s23(static_cast<unsigned>(args.H_V) * static_cast<unsigned>(kDvTiles), 1u, 1u);
+        gdp_wy_stage23_from_prep_c16_kernel<Split><<<grid_s23, kBlockThreads, 0, stream>>>(
+            pl.q_p, pl.k_p, pl.v_p, pl.t_p, pl.g_meta,
+            args.state_f32, args.out_f32, slice_off, sm, args.H_V, nc_s);
+        if (hipGetLastError() != hipSuccess) return false;
+    }
+    return true;
+}
+
 template <bool Split, typename QkvT>
 bool launch_fused_conv_gates_c16_impl(
     const GdpWyWmmaFusedArgs& args, const QkvT* qkv_raw, GdpWyWmmaStream_t stream) noexcept
@@ -3509,6 +3674,15 @@ bool launch_gdp_wy_stage23_fused_wmma(const GdpWyWmmaArgs& args, GdpWyWmmaStream
         args.qkv_convolved, args.g_f32, args.beta_f32,
         args.T_scratch, args.scratch_bytes, args.state_f32, args.out_f32,
         args.M, args.H_QK, args.H_V, fp, stream);
+}
+
+bool launch_gdp_wy_wmma_c16_from_prep(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    size_t need = 0;
+    if (!validate_args(args, need)) return false;
+    if (args.H_QK != args.H_V) return false;
+    return split3_legacy_enabled()
+        ? launch_gdp_wy_wmma_c16_from_prep_impl<true>(args, stream)
+        : launch_gdp_wy_wmma_c16_from_prep_impl<false>(args, stream);
 }
 
 bool launch_gdp_wy_fused_conv_gates_c16(const GdpWyWmmaFusedArgs& args, GdpWyWmmaStream_t stream) noexcept {

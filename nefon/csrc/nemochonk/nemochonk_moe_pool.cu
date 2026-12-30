@@ -4,6 +4,9 @@
 #include "nemochonk_w81_gdp_router.cuh"
 #include "nemochonk_w84_prefill_moe_plan.hpp"
 #include "nemochonk_w91_prefill_w2_iu8.hpp"
+#include "nemochonk_w100_b4_hybrid_moe.cuh"
+#include "nemochonk_w100_prefill_bm32_iu8.cuh"
+#include "nemochonk_prefill_w100_plan.hpp"
 
 
 namespace hf {
@@ -1625,6 +1628,7 @@ void nemochonk_exl3_moe_group_experts_kernel(
 //   - Blocks 1.. independently pre-rotate each (pair, 128-col chunk) using w1_suh + WHT-128
 //     into FP16 x_rot_pairs[pair, L] (aliasing W2 partials before W2 executes).
 // Eliminates 32x redundant WHT-128 transforms per expert pair across W1 output tiles!
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(32)
 void nemochonk_exl3_moe_group_experts_and_prerot_kernel(
     const int32_t* __restrict__ topk_ids,            // [total_pairs]
@@ -1660,7 +1664,7 @@ void nemochonk_exl3_moe_group_experts_and_prerot_kernel(
     const int col  = (kb << 7) + (lane << 2);
 
     const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
-    const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
+    const uint2 sv  = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_suh, static_cast<uint32_t>(col));
     const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
     const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
 
@@ -3251,6 +3255,7 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
 
 
 // Stage 1 (fallback): Per-pair input scaling by expert w1_suh + WHT-128 -> FP16 [total_pairs, L]
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_prerot_x_kernel(
     const float* __restrict__ x_f32,                 // [M, L]
@@ -3274,7 +3279,7 @@ void nemochonk_exl3_moe_prerot_x_kernel(
     const int col = (kb << 7) + (lane << 2);
 
     const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
-    const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
+    const uint2 sv  = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_suh, static_cast<uint32_t>(col));
     const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
     const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
 
@@ -3345,6 +3350,7 @@ void nemochonk_exl3_moe_w1_reduce_relu2_rot_kernel(
 }
 
 // Stage 5: Deterministic W2 split-K reduce + WHT-128 + w2_svh * weight -> y_out_f32 [M, L] (zero atomics!)
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(256)
 void nemochonk_exl3_moe_w2_reduce_kernel(
     const float* __restrict__ partials,              // [k_grid, M * K, L]
@@ -3417,7 +3423,7 @@ void nemochonk_exl3_moe_w2_reduce_kernel(
         // (and diag(w2_svh_k) does not commute with H).
         hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-        const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_svh + col));
+        const uint2 sv = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w2_svh, static_cast<uint32_t>(col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
         sum0 = fmaf(v0 * __low2float(s0),  wt, sum0);
@@ -3448,6 +3454,7 @@ void nemochonk_exl3_moe_w2_reduce_kernel(
 // 10-warp (320-thread) single-pass W2 reduce for K == 10:
 // Eliminates the 2-pass warp tail (warps 0..1 doing 2 serial WHT-128s while 2..7 stall)!
 // Bit-exact with the 8-warp reduction tree: ((s0+s8)+(s1+s9))+s2+s3+s4+s5+s6+s7.
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(320)
 void nemochonk_exl3_moe_w2_reduce_10w_kernel(
     const float* __restrict__ partials,              // [k_grid, M * 10, L]
@@ -3515,7 +3522,7 @@ void nemochonk_exl3_moe_w2_reduce_10w_kernel(
             // WHT-128 MUST remain per-expert (diag(w2_svh_k) does not commute with H).
             hf::wht128_warp_f32(v0, v1, v2, v3, lane);
 
-            const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_svh + col));
+            const uint2 sv = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w2_svh, static_cast<uint32_t>(col));
             const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
             const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
             sum0 = (v0 * __low2float(s0))  * wt;
@@ -3630,14 +3637,27 @@ inline void nc_launch_exl3_w2_reduce(
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr)
 {
+    const bool w96_mc = nc_exl3_env_w96_mall_color_opt();
     if (use_10w && K == 10) {
-        nemochonk_exl3_moe_w2_reduce_10w_kernel<<<dim3(L >> 7, M), 320, 0, stream>>>(
-            d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
-            L, M, E, k_grid, add_to_y, d_pair_to_slot, d_early_stop);
+        if (w96_mc) {
+            nemochonk_exl3_moe_w2_reduce_10w_kernel<true><<<dim3(L >> 7, M), 320, 0, stream>>>(
+                d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
+                L, M, E, k_grid, add_to_y, d_pair_to_slot, d_early_stop);
+        } else {
+            nemochonk_exl3_moe_w2_reduce_10w_kernel<false><<<dim3(L >> 7, M), 320, 0, stream>>>(
+                d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
+                L, M, E, k_grid, add_to_y, d_pair_to_slot, d_early_stop);
+        }
     } else {
-        nemochonk_exl3_moe_w2_reduce_kernel<<<dim3(L >> 7, M), 256, 0, stream>>>(
-            d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
-            L, M, K, E, k_grid, add_to_y, d_pair_to_slot, d_early_stop);
+        if (w96_mc) {
+            nemochonk_exl3_moe_w2_reduce_kernel<true><<<dim3(L >> 7, M), 256, 0, stream>>>(
+                d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
+                L, M, K, E, k_grid, add_to_y, d_pair_to_slot, d_early_stop);
+        } else {
+            nemochonk_exl3_moe_w2_reduce_kernel<false><<<dim3(L >> 7, M), 256, 0, stream>>>(
+                d_partials, d_topk_ids, d_topk_weights, d_experts, d_y_out_f32,
+                L, M, K, E, k_grid, add_to_y, d_pair_to_slot, d_early_stop);
+        }
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -4365,6 +4385,11 @@ static bool nc_exl3_env_moe_compact_worklist() noexcept {
     return v;
 }
 
+static bool nc_exl3_env_b4_hybrid_moe_w100() noexcept {
+    static const bool v = parse_bool_env("NEFON_B4_HYBRID_MOE_W100", false);
+    return v;
+}
+
 static bool nc_exl3_env_moe_pf_w2_iu8_all() noexcept {
     static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_W2_IU8_ALL", false);
     return v;
@@ -4392,6 +4417,16 @@ static bool nc_exl3_env_moe_pf_w84_opt() noexcept {
 
 static bool nc_exl3_env_prefill_w91_w2_iu8() noexcept {
     static const bool v = parse_bool_env("NEFON_PREFILL_W91_W2_IU8", false);
+    return v;
+}
+
+static bool nc_exl3_env_prefill_w100_walls() noexcept {
+    static const bool v = parse_bool_env("NEFON_PREFILL_W100_WALLS", false);
+    return v;
+}
+
+static bool nc_exl3_env_prefill_w94_fast_atomic() noexcept {
+    static const bool v = parse_bool_env("NEFON_PREFILL_W94_OPT", false);
     return v;
 }
 
@@ -10953,7 +10988,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     bool plan_already_built,
     bool prerot_already_built,
     int top_k_override,
-    bool mtp_w89_turbo)
+    bool mtp_w89_turbo,
+    int nt_override)
 {
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0 || M > EXL3_GPU_BATCH_MAX_M) {
         return;
@@ -11000,7 +11036,12 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         return 4;
     }();
 
-    const bool small_ws = (override_ws == nullptr) && (d_small_ws_ != nullptr) && (M <= 8);
+    const bool env_b4_w100 = nc_exl3_env_b4_hybrid_moe_w100();
+    const bool small_ws_cap_ok = (M <= 8) || (env_b4_w100 && M <= 16 &&
+        small_ws_bytes_ >= EXL3_GRP_PLAN_BYTES +
+            size_t(std::min((M == 1) ? env_kg2_m1 : env_kg2_mb, std::max(1, FF >> 4))) *
+            size_t(total_pairs) * size_t(L) * sizeof(float));
+    const bool small_ws = (override_ws == nullptr) && (d_small_ws_ != nullptr) && small_ws_cap_ok;
     uint8_t* ws_base = override_ws
         ? static_cast<uint8_t*>(override_ws->d_plan_and_partials)
         : static_cast<uint8_t*>(small_ws ? d_small_ws_ : d_exl3_ws_);
@@ -11020,11 +11061,16 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     int k_grid2 = std::min({(M == 1) ? env_kg2_m1 : env_kg2_mb, std::max(1, FF >> 4), max_kg2});
     if (use_nblock_outer) k_grid2 = nc_exl3_nblock_grid(FF >> 7, k_grid2);
 
-    // Wave-89 Track 1: MTP experts fit inside free 96 MiB MALL headroom, so disable streaming
-    // slc/dlc bypass (NT=false) when mtp_w89_turbo is active.
-    const bool use_nt = (mtp_w89_turbo && M == 1)
-        ? false
-        : hf::nefon_nontemporal_weight_loads(M);
+    // Wave-89 Track 1 / Wave-100 P1 (T1 + T3): MTP experts fit inside free 96 MiB MALL headroom
+    // when V4 Mode 2 is not active (including B=4 M<=4 draft_mtp_batch under NEFON_B4_HYBRID_MOE_W100=1),
+    // so disable slc/dlc (NT=false); explicit nt_override (e.g. V4_PAIR_MALL_CACHE=2 &&
+    // W96_MALL_COLOR_OPT=1 -> nt_override=1) overrides to shed 26.95 MiB from MALL.
+    const bool is_mtp_layer = (layer_idx == cfg_.num_moe_layers);
+    const bool use_nt = (nt_override >= 0)
+        ? (nt_override != 0)
+        : (((mtp_w89_turbo && M == 1) || (env_b4_w100 && is_mtp_layer && M <= 4))
+               ? false
+               : hf::nefon_nontemporal_weight_loads(M));
 
     const bool use_2n_w2_m1 = exl3_moe_w2_2n_m1_ && ((L & 127) == 0);
     static const bool env_w1_2n = parse_bool_env("NEFON_EXL3_MOE_W1_2N", false);
@@ -11068,7 +11114,7 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             ((FF & 127) == 0) && ((L & 127) == 0) && K >= 1 && K <= 16 &&
             w2_done_buf != nullptr && ((L >> 7) <= w2_done_cap) &&
             partials_cap_floats >= static_cast<size_t>(FF >> 7) * static_cast<size_t>(K) * static_cast<size_t>(L)) {
-            pool_detail::launch_m1_w1w2_fused_2b(args);
+            pool_detail::launch_m1_w1w2_fused_2b(args, use_nt, use_nt && nc_exl3_env_w96_mall_color_opt());
             return;
         }
         if (use_w2_fused_sk) {
@@ -11111,6 +11157,51 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             "falls back to K-outer readers, which cannot read a repacked arena. Run with "
             "NEFON_EXL3_MOE_NBLOCK_OUTER=0.");
     }
+    // Wave-100 P1: Dedicated Two-Bucket B=4 M_tot=2..16 hybrid MoE path (Bucket A cnt<=6 2n pipe +
+    // split dynamic LDS, Bucket B 7<=cnt<=16 IU8 V_WMMA <=4 KiB LDS, 0 splits, 0 VOPD, 0 spills).
+    if (env_b4_w100 && !plan_already_built && !use_nblock_outer && use_w2_fused_sk &&
+        M >= 2 && M <= w100_moe::kW100HotMaxM && have_plan_prefix &&
+        total_pairs <= EXL3_GRP_MAX_PAIRS && (L & 127) == 0 && (FF & 127) == 0 &&
+        (w1_mode == 2 || w1_mode == 15 || w1_mode == 215) &&
+        (w2_mode == 2 || w2_mode == 15 || w2_mode == 215) &&
+        partials_cap_floats >= size_t(k_grid2) * size_t(total_pairs) * size_t(L)) {
+        static const int w100_wgp_count = []() {
+            int dev = 0;
+            cudaDeviceProp prop{};
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                prop.multiProcessorCount > 0) {
+                return prop.multiProcessorCount;
+            }
+            return 48;
+        }();
+        const w100_moe::W100HybridMoeArgs w100_args{
+            .d_x_f32 = d_x_f32,
+            .d_y_out_f32 = d_y_out_f32,
+            .d_topk_ids = d_topk_ids,
+            .d_topk_weights = d_topk_weights,
+            .d_experts = d_experts,
+            .d_plan = reinterpret_cast<w100_moe::W100TwoBucketPlanDev*>(d_plan),
+            .d_partials = d_partials,
+            .d_a1_rot = a1_rot_buf,
+            .d_done_counters = w2_done_buf,
+            .L = L,
+            .FF = FF,
+            .M = M,
+            .K = K,
+            .E = E,
+            .k_grid2 = k_grid2,
+            .w1_mode = w1_mode,
+            .w2_mode = w2_mode,
+            .persist_target_ctas = std::max(96, w100_wgp_count * 4),
+            .clamp_scale = cfg_.squared_relu_tanh_clamp_scale,
+            .add_to_y = add_to_y,
+            .use_nt = use_nt,
+            .compute_stream = compute_stream};
+        if (w100_moe::w100_launch_b4_hybrid_moe(w100_args)) {
+            return;
+        }
+    }
+
     const size_t grp_smem_bytes = size_t(grp_max_m) * size_t(L) * sizeof(half);
     const size_t u1_smem_bytes  = size_t(L) * sizeof(half);
     if (M >= 2 && have_plan_prefix && total_pairs <= EXL3_GRP_MAX_PAIRS && grp_smem_bytes <= 32768ULL) {
@@ -11124,8 +11215,13 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         if (!plan_already_built) {
             if (use_verify_prerot) {
                 const int g_grp = 1 + total_pairs * (L >> 7);
-                nemochonk_exl3_moe_group_experts_and_prerot_kernel<<<g_grp, 32, 0, compute_stream>>>(
-                    d_topk_ids, d_plan, d_x_f32, d_experts, d_x_rot_verify, total_pairs, L, K, E, grp_max_m);
+                if (nc_exl3_env_w96_mall_color_opt()) {
+                    nemochonk_exl3_moe_group_experts_and_prerot_kernel<true><<<g_grp, 32, 0, compute_stream>>>(
+                        d_topk_ids, d_plan, d_x_f32, d_experts, d_x_rot_verify, total_pairs, L, K, E, grp_max_m);
+                } else {
+                    nemochonk_exl3_moe_group_experts_and_prerot_kernel<false><<<g_grp, 32, 0, compute_stream>>>(
+                        d_topk_ids, d_plan, d_x_f32, d_experts, d_x_rot_verify, total_pairs, L, K, E, grp_max_m);
+                }
             } else {
                 nemochonk_exl3_moe_group_experts_kernel<<<1, 32, 0, compute_stream>>>(
                     d_topk_ids, d_plan, total_pairs, E, grp_max_m);
@@ -11163,7 +11259,9 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
         const bool use_compact_wl = env_compact_wl && use_2n_w2_mb && use_w2_fused_sk &&
                                     (grp_max_m <= EXL3_GRP_MAX_M) && ((L & 127) == 0) &&
                                     (n_nb_w1 > 0) && (n_nb_w2 > 0);
-        const bool eff_twobucket = use_twobucket && !use_compact_wl;
+        const bool eff_twobucket = (use_twobucket && !use_compact_wl) ||
+                                   (env_b4_w100 && M > 6 && !use_nblock_outer && use_w2_fused_sk &&
+                                    use_2n_w2_u1 && use_2n_w2_mb);
         const int grp_u_cap = eff_twobucket ? max_nm_grid : total_pairs;
         const bool use_persist_w1 = (env_persistent_decode || use_compact_wl) && (n_nb_w1 > 0);
         const bool use_persist_w2 = (env_persistent_decode || use_compact_wl) && (n_nb_w2 > 0) &&
@@ -11242,8 +11340,13 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const int max_kg1 = std::max(1, static_cast<int>(partials_cap_floats / (size_t(total_pairs) * size_t(FF))));
     const int k_grid1 = std::min({(M == 1) ? 2 : 1, std::max(1, L >> 4), max_kg1});
 
-    nemochonk_exl3_moe_prerot_x_kernel<<<dim3(((L >> 7) + 3) / 4, total_pairs), 128, 0, compute_stream>>>(
-        d_x_f32, d_topk_ids, d_experts, d_exl3_x_rot_, L, K, E);
+    if (nc_exl3_env_w96_mall_color_opt()) {
+        nemochonk_exl3_moe_prerot_x_kernel<true><<<dim3(((L >> 7) + 3) / 4, total_pairs), 128, 0, compute_stream>>>(
+            d_x_f32, d_topk_ids, d_experts, d_exl3_x_rot_, L, K, E);
+    } else {
+        nemochonk_exl3_moe_prerot_x_kernel<false><<<dim3(((L >> 7) + 3) / 4, total_pairs), 128, 0, compute_stream>>>(
+            d_x_f32, d_topk_ids, d_experts, d_exl3_x_rot_, L, K, E);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     pool_detail::launch_split_w1({
@@ -11741,8 +11844,11 @@ static inline void nc_exl3_wmma_prefill_body(
                  (w2_mode == 215 && offsetof(Exl3MoeExpertDev, w2_bits) != 0));
             // Wave-91 Track 3 (W91-P1): opt-in 3-bucket routed-MoE W2 IU8 (BM=256/128, 512T,
             // PER_KB=false, BM=128 32 KiB LDS) + FP16 db_w2<64> fallback for bucket(0) <=64 rows.
+            // Wave-100 P04 (Wall #1): NEFON_PREFILL_W100_WALLS=1 also activates this 3-bucket
+            // shape and replaces bucket(0) FP16 fallback with dynamic BM=32/64 W2-IU8.
+            const bool w100_walls_on = nc_exl3_env_prefill_w100_walls();
             const bool w91_w2_iu8_shape =
-                nc_exl3_env_prefill_w91_w2_iu8() && !w2_iu8_215_unified_shape &&
+                (nc_exl3_env_prefill_w91_w2_iu8() || w100_walls_on) && !w2_iu8_215_unified_shape &&
                 use_tm128 && use_bf && !use_nblock_outer &&
                 (k_grid2 == 1) && (FF == 4096) && (L == 768) &&
                 ((w2_mode == 15) || (w2_mode == 2) ||
@@ -12141,8 +12247,28 @@ static inline void nc_exl3_wmma_prefill_body(
                                         w2_out, w_slice, K, compute_stream);
                                     if (!ok) w2_db(bk, g_u, bm_tag);
                                 } else {
-                                    // bucket(0) <=64 rows: keep FP16 db_w2<64> (5 CTAs/WGP).
-                                    w2_db(bk, g_u, bm_tag);
+                                    // Wave-100 P04 (Wall #1): eliminate 100% of bucket(0) FP16 fallback
+                                    // with dynamic BM=32/64 (16-row n_m16 exit) W2-IU8 when opted in.
+                                    bool b0_iu8_ok = false;
+                                    if (w100_walls_on) {
+                                        b0_iu8_ok = hf::launch_exl3_moe_w100_w2_iu8_bm32_64(
+                                            d_a1_rot_grp,
+                                            bk.num_uniq, bk.uniq_idx, bk.uniq_e, bk.uniq_cnt,
+                                            bk.uniq_base, bk.uniq_pairs, EXL3_PF_TILE_M_128,
+                                            reinterpret_cast<const uint8_t*>(d_experts),
+                                            sizeof(Exl3MoeExpertDev),
+                                            offsetof(Exl3MoeExpertDev, w2_trellis),
+                                            offsetof(Exl3MoeExpertDev, w2_svh),
+                                            offsetof(Exl3MoeExpertDev, w2_bits),
+                                            w2_mode, d_w2_dst, FF, L, E, g_u,
+                                            w2_out, w_slice, K,
+                                            nc_exl3_env_prefill_w94_fast_atomic(),
+                                            compute_stream);
+                                    }
+                                    if (!b0_iu8_ok) {
+                                        // Default OFF (or fallback): keep FP16 db_w2<64> (5 CTAs/WGP).
+                                        w2_db(bk, g_u, bm_tag);
+                                    }
                                 }
                             };
                             run_w91_w2(bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
@@ -12590,14 +12716,15 @@ void NemoChonkMoePool::launch_m1_exl3_full_vram_direct(
     cudaStream_t compute_stream,
     const int32_t* d_early_stop,
     int top_k_override,
-    bool mtp_w89_turbo)
+    bool mtp_w89_turbo,
+    int nt_override)
 {
     if (!is_layer_gpu_direct_exl3(layer_idx)) return;
     launch_exl3_gpu_routed(
         layer_idx, d_x_f32, d_y_out_f32,
         d_topk_ids, d_topk_weights,
         1, /*add_to_y=*/false, compute_stream, d_early_stop,
-        nullptr, false, false, top_k_override, mtp_w89_turbo);
+        nullptr, false, false, top_k_override, mtp_w89_turbo, nt_override);
 }
 
 void NemoChonkMoePool::record_m1_exl3_full_vram_stats() noexcept {
@@ -13420,10 +13547,13 @@ bool NemoChonkMoePool::can_fuse_router_and_plan(
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return false;
     const int K = cfg_.moe_top_k;
     const int L = cfg_.moe_latent_dim;
-    if (M < 2 || M > 8 || M > EXL3_GPU_BATCH_MAX_M) return false;
+    const bool b4_w100 = nc_exl3_env_b4_hybrid_moe_w100();
+    const int max_plan_m = b4_w100 ? 16 : 8;
+    const int max_plan_pairs = b4_w100 ? EXL3_GRP_MAX_PAIRS : 128;
+    if (M < 2 || M > max_plan_m || M > EXL3_GPU_BATCH_MAX_M) return false;
     if (num_experts <= 0 || num_experts > 512 || K <= 0 || K > 16) return false;
     const int total_pairs = M * K;
-    if (total_pairs <= 0 || total_pairs > 128 || total_pairs > EXL3_GRP_MAX_PAIRS) return false;
+    if (total_pairs <= 0 || total_pairs > max_plan_pairs || total_pairs > EXL3_GRP_MAX_PAIRS) return false;
     if (!d_x_f32 || !d_router_logits || !d_topk_ids || !d_topk_weights) return false;
     const int grp_max_m = resolve_verify_grp_max_m(M);
     if (size_t(grp_max_m) * size_t(L) * sizeof(half) > 32768ULL) return false;

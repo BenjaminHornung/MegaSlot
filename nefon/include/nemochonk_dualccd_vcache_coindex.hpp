@@ -618,6 +618,165 @@ inline float score_row_exact(
 #endif
 }
 
+// Wave-100 T2: Exact L2 norm ||k_i||_2 of a 72 B WHT-128 INT4 IdxK row.
+// (2 * nibble - 15)^2 is an exact integer in {1, 9, 25, ..., 225}, so group norm^2
+// is 0.25 * int_sum * sc[g]^2 with full IEEE-754 double accuracy.
+inline double row_l2_norm_i4_f64(const uint8_t row[kIdxKRowBytesI4]) noexcept {
+    static constexpr uint16_t kSq2N15[16] = {
+        225u, 169u, 121u, 81u, 49u, 25u, 9u, 1u,
+          1u,   9u,  25u, 49u, 81u, 121u, 169u, 225u
+    };
+    double norm_sq = 0.0;
+    for (int g = 0; g < kNumGroups; ++g) {
+        uint16_t hb = 0;
+        std::memcpy(&hb, row + 64 + g * 2, sizeof(uint16_t));
+        const double sg = static_cast<double>(detail::fp16_bits_to_f32_scalar(hb));
+        if (!std::isfinite(sg)) return std::numeric_limits<double>::infinity();
+        uint32_t sum_sq4 = 0u;
+        const int boff = g * kGroupBytes;
+        for (int b = 0; b < 16; ++b) {
+            const uint8_t byte = row[boff + b];
+            sum_sq4 += kSq2N15[byte & 0x0Fu];
+            sum_sq4 += kSq2N15[(byte >> 4) & 0x0Fu];
+        }
+        norm_sq += (0.25 * static_cast<double>(sum_sq4)) * (sg * sg);
+    }
+    if (!std::isfinite(norm_sq) || norm_sq < 0.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return std::sqrt(norm_sq);
+}
+
+// Certified upward-rounded FP32 L2 norm upper bound (guaranteed >= exact ||k_i||_2).
+inline float row_l2_norm_i4_upper(const uint8_t row[kIdxKRowBytesI4]) noexcept {
+    const double n = row_l2_norm_i4_f64(row);
+    if (!std::isfinite(n)) return std::numeric_limits<float>::infinity();
+    float f = static_cast<float>(n);
+    if (static_cast<double>(f) < n) {
+        f = std::nextafter(f, std::numeric_limits<float>::infinity());
+    }
+    return f;
+}
+
+inline constexpr int kMaxMicroBatchG = 8;
+
+// Wave-100 T2: Single-pass 72 B row load + dequantization shared across G in [1..8] queries
+// with exact 0-ULP score parity vs score_row_scalar_ref AND simultaneous exact ||k_i||_2!
+inline void score_row_batch_g_and_norm(
+    const PreparedIdxQuery* pqs,
+    int G,
+    const uint8_t row[kIdxKRowBytesI4],
+    float out_scores[kMaxMicroBatchG],
+    float& out_norm_upper) noexcept
+{
+    const int g_eff = std::clamp(G, 0, kMaxMicroBatchG);
+    if (g_eff <= 0 || !pqs || !row) {
+        out_norm_upper = 0.0f;
+        return;
+    }
+
+#if NEFON_DUALCCD_HAS_AVX512
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m512  c75    = _mm512_set1_ps(7.5f);
+
+    uint64_t sc_bits = 0;
+    std::memcpy(&sc_bits, row + 64, sizeof(uint64_t));
+#if NEFON_DUALCCD_HAS_F16C
+    const __m128 sc4 = _mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<long long>(sc_bits)));
+    alignas(16) float sc[4];
+    _mm_store_ps(sc, sc4);
+#else
+    float sc[4];
+    for (int g = 0; g < 4; ++g) {
+        sc[g] = detail::fp16_bits_to_f32_scalar(static_cast<uint16_t>((sc_bits >> (g * 16)) & 0xFFFFu));
+    }
+#endif
+
+    // Dequantize all 4 groups ONCE into 8 ZMM registers (shared across all G queries!).
+    __m512 ev_s[kNumGroups];
+    __m512 od_s[kNumGroups];
+    for (int g = 0; g < kNumGroups; ++g) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + g * kGroupBytes));
+        const __m128i lo_u8 = _mm_and_si128(raw, mask0f);
+        const __m128i hi_u8 = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
+        const __m512  ev_f = _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(lo_u8)), c75);
+        const __m512  od_f = _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(hi_u8)), c75);
+        const __m512  sg   = _mm512_set1_ps(sc[g]);
+        ev_s[g] = _mm512_mul_ps(ev_f, sg);
+        od_s[g] = _mm512_mul_ps(od_f, sg);
+    }
+
+    // Exact upward-rounded row L2 norm from the already-loaded row bytes (double accuracy).
+    out_norm_upper = row_l2_norm_i4_upper(row);
+
+    for (int qi = 0; qi < g_eff; ++qi) {
+        const PreparedIdxQuery& pq = pqs[qi];
+        __m512 acc0 = _mm512_setzero_ps();
+        __m512 acc1 = _mm512_setzero_ps();
+        __m512 acc2 = _mm512_setzero_ps();
+        __m512 acc3 = _mm512_setzero_ps();
+        for (int g = 0; g < kNumGroups; ++g) {
+            acc0 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_ev[0][g]), ev_s[g], acc0);
+            acc0 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_od[0][g]), od_s[g], acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_ev[1][g]), ev_s[g], acc1);
+            acc1 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_od[1][g]), od_s[g], acc1);
+            acc2 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_ev[2][g]), ev_s[g], acc2);
+            acc2 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_od[2][g]), od_s[g], acc2);
+            acc3 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_ev[3][g]), ev_s[g], acc3);
+            acc3 = _mm512_fmadd_ps(_mm512_load_ps(pq.q_od[3][g]), od_s[g], acc3);
+        }
+        const float d0 = detail::hsum16_exact_tree_avx512(acc0);
+        const float d1 = detail::hsum16_exact_tree_avx512(acc1);
+        const float d2 = detail::hsum16_exact_tree_avx512(acc2);
+        const float d3 = detail::hsum16_exact_tree_avx512(acc3);
+        float total = 0.0f;
+        total = std::fmaf(pq.w_scaled[0], (d0 > 0.0f) ? d0 : 0.0f, total);
+        total = std::fmaf(pq.w_scaled[1], (d1 > 0.0f) ? d1 : 0.0f, total);
+        total = std::fmaf(pq.w_scaled[2], (d2 > 0.0f) ? d2 : 0.0f, total);
+        total = std::fmaf(pq.w_scaled[3], (d3 > 0.0f) ? d3 : 0.0f, total);
+        out_scores[qi] = total;
+    }
+#else
+    float sc[kNumGroups];
+    for (int g = 0; g < kNumGroups; ++g) {
+        uint16_t hb = 0;
+        std::memcpy(&hb, row + 64 + g * 2, sizeof(uint16_t));
+        sc[g] = detail::fp16_bits_to_f32_scalar(hb);
+    }
+    float ev_s[kNumGroups][16];
+    float od_s[kNumGroups][16];
+    for (int g = 0; g < kNumGroups; ++g) {
+        const float sg = sc[g];
+        const int boff = g * kGroupBytes;
+        for (int b = 0; b < 16; ++b) {
+            const uint8_t byte = row[boff + b];
+            ev_s[g][b] = (static_cast<float>(byte & 0x0Fu) - 7.5f) * sg;
+            od_s[g][b] = (static_cast<float>((byte >> 4) & 0x0Fu) - 7.5f) * sg;
+        }
+    }
+    out_norm_upper = row_l2_norm_i4_upper(row);
+    for (int qi = 0; qi < g_eff; ++qi) {
+        const PreparedIdxQuery& pq = pqs[qi];
+        float acc[kNumHeads][16] = {};
+        for (int g = 0; g < kNumGroups; ++g) {
+            for (int b = 0; b < 16; ++b) {
+                for (int h = 0; h < kNumHeads; ++h) {
+                    acc[h][b] = std::fmaf(pq.q_ev[h][g][b], ev_s[g][b], acc[h][b]);
+                    acc[h][b] = std::fmaf(pq.q_od[h][g][b], od_s[g][b], acc[h][b]);
+                }
+            }
+        }
+        float total = 0.0f;
+        for (int h = 0; h < kNumHeads; ++h) {
+            const float dot = detail::hsum16_exact_tree_scalar(acc[h]);
+            const float relu = (dot > 0.0f) ? dot : 0.0f;
+            total = std::fmaf(pq.w_scaled[h], relu, total);
+        }
+        out_scores[qi] = total;
+    }
+#endif
+}
+
 #if NEFON_DUALCCD_HAS_AVX512_VNNI
 // Certified 0-FN fast AVX-512 VNNI upper-bound screen over a 72 B INT4 IdxK row:
 //   1-Lipschitz ReLU error bound collapses all 4 heads into 1 ef_tot vector + 1 gidx permute
@@ -797,6 +956,18 @@ inline int32_t score_exact_single_threaded_ref(
 // ---------------------------------------------------------------------------
 // 4. Lock-Free MTYPE_CC-Compatible Dual-CCD 96 MiB 3D V-Cache Co-Indexer
 // ---------------------------------------------------------------------------
+// Wave-100 T2: Per-query output descriptor for G<=8 batched BLP-Cert scan.
+// For every block b in [0, num_blocks), populates exact top-1 / top-2 draft scores
+// and shared block_max_norm_all[b] in ONE single pass over DDR5 IdxK.
+struct BatchG8QueryOutput {
+    std::vector<int32_t> shortlist_idx;      // sorted (score DESC, idx ASC), len <= k_sup
+    std::vector<float>   shortlist_scores;   // exact draft scores of shortlist_idx
+    std::vector<float>   blk_s_max_out;      // [num_blocks] exact max_{i in b \ S} s_draft(i) (-inf if empty)
+    std::vector<float>   blk_norm_max_out;   // [num_blocks] certified upper bound max_{i in b \ S} ||k_i||_2
+    int32_t              num_blocks = 0;
+    int32_t              active_blocks_scanned = 0;
+};
+
 struct DualCcdCoIndexStats {
     size_t   ccd0_workers           = 0;
     size_t   ccd1_workers           = 0;
@@ -842,6 +1013,7 @@ public:
         const size_t n_workers = partition_.total_workers();
         worker_heaps_.assign(n_workers, {});
         for (auto& h : worker_heaps_) h.reserve(kDefaultTopK);
+        worker_batch_heaps_.assign(n_workers, {});
         merge_buf_.reserve(n_workers * static_cast<size_t>(kDefaultTopK));
 
         stop_.store(false, std::memory_order_release);
@@ -884,10 +1056,15 @@ public:
         }
         workers_.clear();
         worker_heaps_.clear();
+        worker_batch_heaps_.clear();
         merge_buf_.clear();
         active_block_list_.clear();
         active_block_bits_.clear();
         prefetch_block_list_.clear();
+        batch_blk_top1_score_.clear();
+        batch_blk_top1_idx_.clear();
+        batch_blk_top2_score_.clear();
+        batch_blk_norm_max_.clear();
     }
 
     bool running() const noexcept { return started_.load(std::memory_order_acquire); }
@@ -979,6 +1156,7 @@ public:
         // Preempt any CCD0 lookahead prefetch immediately so all 14 cores join exact scoring.
         prefetch_abort_.exchange(true, std::memory_order_seq_cst);
 
+        query_payload_.mode = JobMode::SingleExact;
         query_payload_.idx_k_base = idx_k_base;
         query_payload_.seq_len = seq_len;
         query_payload_.topk = (seq_len > 0 && topk > 0) ? std::min(topk, seq_len) : 0;
@@ -1017,13 +1195,239 @@ public:
             }
         }
 
-        query_next_blk_.store(0, std::memory_order_release);
-        workers_done_.store(0, std::memory_order_release);
+        query_next_blk_.store(0, std::memory_order_seq_cst);
+        workers_done_.store(0, std::memory_order_seq_cst);
         query_rounds_.fetch_add(1, std::memory_order_relaxed);
         const uint64_t next_gen = prev_q + 1ULL;
-        query_gen_.store(next_gen, std::memory_order_release);
+        query_gen_.store(next_gen, std::memory_order_seq_cst);
         wake_parked_workers();
         return next_gen;
+    }
+
+    // Wave-100 T2: Single-pass G in [1..8] batched exact scan across all Dual-CCD workers!
+    // Loads & dequantizes each 72 B IdxK row ONCE for all G queries simultaneously, emitting:
+    //   - exact top-K_sup (default 4,096) shortlist S_q (score DESC, idx ASC)
+    //   - exact per-block pruned upper bounds (blk_s_max_out[b], blk_norm_max_out[b]) over b \ S_q
+    // Thread-safe via submit_mtx_ + strict std::memory_order_seq_cst handoff (0 TSan races).
+    bool score_batch_g8_blp_sync(
+        int G,
+        const float* const* idx_q_ptrs,
+        const float* const* idx_w_ptrs,
+        const uint8_t* idx_k_base,
+        int32_t seq_len,
+        int32_t k_sup,
+        const int32_t* active_blocks,
+        int32_t num_active_blocks,
+        BatchG8QueryOutput* out_queries)
+    {
+        if (!started_.load(std::memory_order_seq_cst) || G <= 0 || G > kMaxMicroBatchG ||
+            !idx_q_ptrs || !idx_w_ptrs || !idx_k_base || seq_len <= 0 || k_sup <= 0 || !out_queries) {
+            return false;
+        }
+        std::lock_guard<std::mutex> submit_lk(submit_mtx_);
+        const uint64_t prev_q = query_gen_.load(std::memory_order_seq_cst);
+        while (done_gen_.load(std::memory_order_seq_cst) != prev_q) {
+            if (stop_.load(std::memory_order_seq_cst)) return false;
+            detail::cpu_pause_hint();
+        }
+        prefetch_abort_.store(true, std::memory_order_seq_cst);
+
+        const int32_t eff_k_sup = std::min(k_sup, seq_len);
+        const int32_t num_blocks = (seq_len + kBox64BlockTokens - 1) / kBox64BlockTokens;
+
+        query_payload_.mode = JobMode::BatchG8Blp;
+        query_payload_.batch_g = G;
+        query_payload_.idx_k_base = idx_k_base;
+        query_payload_.seq_len = seq_len;
+        query_payload_.topk = eff_k_sup;
+        query_payload_.num_seq_blocks = num_blocks;
+        query_payload_.batch_out = out_queries;
+        for (int qi = 0; qi < G; ++qi) {
+            prepare_idx_query(idx_q_ptrs[qi], idx_w_ptrs[qi], query_payload_.batch_pq[static_cast<size_t>(qi)]);
+        }
+
+        if (active_blocks == nullptr) {
+            query_payload_.use_block_list = false;
+            query_payload_.total_blocks = num_blocks;
+        } else {
+            const size_t words = static_cast<size_t>((num_blocks + 63) / 64);
+            if (active_block_bits_.size() < words) active_block_bits_.resize(words, 0ULL);
+            std::fill_n(active_block_bits_.data(), words, 0ULL);
+            active_block_list_.clear();
+            const size_t res_cap = static_cast<size_t>(std::min(num_blocks, std::max(0, num_active_blocks)));
+            if (active_block_list_.capacity() < res_cap) active_block_list_.reserve(res_cap);
+            for (int32_t i = 0; i < num_active_blocks; ++i) {
+                const int32_t b = active_blocks[i];
+                if (b < 0 || b >= num_blocks) continue;
+                const uint64_t bit = 1ULL << (b & 63);
+                uint64_t& w = active_block_bits_[static_cast<size_t>(b >> 6)];
+                if ((w & bit) != 0ULL) continue;
+                w |= bit;
+                active_block_list_.push_back(b);
+            }
+            query_payload_.use_block_list = true;
+            query_payload_.total_blocks = static_cast<int32_t>(active_block_list_.size());
+        }
+
+        const size_t total_g_blks = static_cast<size_t>(G) * static_cast<size_t>(num_blocks);
+        batch_blk_top1_score_.assign(total_g_blks, -std::numeric_limits<float>::infinity());
+        batch_blk_top1_idx_.assign(total_g_blks, -1);
+        batch_blk_top2_score_.assign(total_g_blks, -std::numeric_limits<float>::infinity());
+        batch_blk_norm_max_.assign(static_cast<size_t>(num_blocks), 0.0f);
+
+        query_next_blk_.store(0, std::memory_order_seq_cst);
+        workers_done_.store(0, std::memory_order_seq_cst);
+        query_rounds_.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t next_gen = prev_q + 1ULL;
+        query_gen_.store(next_gen, std::memory_order_seq_cst);
+        wake_parked_workers();
+
+        while (done_gen_.load(std::memory_order_seq_cst) < next_gen) {
+            if (stop_.load(std::memory_order_seq_cst)) return false;
+            detail::cpu_pause_hint();
+        }
+        return true;
+    }
+
+    // Wave-100 T2: Exact 0-FN localized block rescan over ONLY the violating blocks identified
+    // by BLP-Cert, merging into the exact top-K heap seeded by the re-scored shortlist S.
+    // Inline for small violating counts (< 128 blocks) to avoid thread wakeup overhead;
+    // parallelized across all 14 Dual-CCD cores when >= 128 blocks violate.
+    int32_t rescan_violating_blocks_0fn(
+        const PreparedIdxQuery& pq_ver,
+        const uint8_t* idx_k_base,
+        int32_t seq_len,
+        int32_t topk,
+        const int32_t* violating_blocks,
+        int32_t num_violating_blocks,
+        const int32_t* shortlist_idx,
+        int32_t shortlist_count,
+        std::vector<TopKEntry>& in_out_heap)
+    {
+        if (!idx_k_base || seq_len <= 0 || topk <= 0) {
+            return static_cast<int32_t>(in_out_heap.size());
+        }
+        const int32_t eff_k = std::min(topk, seq_len);
+        if (!violating_blocks || num_violating_blocks <= 0) {
+            std::sort(in_out_heap.begin(), in_out_heap.end(), topk_better);
+            if (static_cast<int32_t>(in_out_heap.size()) > eff_k) {
+                in_out_heap.resize(static_cast<size_t>(eff_k));
+            }
+            return static_cast<int32_t>(in_out_heap.size());
+        }
+
+        const int32_t num_blocks = (seq_len + kBox64BlockTokens - 1) / kBox64BlockTokens;
+        // Build sorted shortlist copy for O(log K_sup) per-block 64-bit exclusion mask.
+        std::vector<int32_t> sl_sorted;
+        if (shortlist_idx && shortlist_count > 0) {
+            sl_sorted.assign(shortlist_idx, shortlist_idx + shortlist_count);
+            std::sort(sl_sorted.begin(), sl_sorted.end());
+        }
+        auto block_in_s_mask = [&](int32_t blk) noexcept -> uint64_t {
+            if (sl_sorted.empty()) return 0ULL;
+            const int32_t t0 = blk * kBox64BlockTokens;
+            const int32_t t1 = t0 + kBox64BlockTokens;
+            auto it = std::lower_bound(sl_sorted.begin(), sl_sorted.end(), t0);
+            uint64_t mask = 0ULL;
+            while (it != sl_sorted.end() && *it < t1) {
+                mask |= (1ULL << (*it - t0));
+                ++it;
+            }
+            return mask;
+        };
+
+        // Ensure in_out_heap is a valid bounded min-heap of size <= eff_k.
+        if (static_cast<int32_t>(in_out_heap.size()) > eff_k) {
+            std::partial_sort(in_out_heap.begin(), in_out_heap.begin() + eff_k,
+                              in_out_heap.end(), topk_better);
+            in_out_heap.resize(static_cast<size_t>(eff_k));
+        }
+        std::make_heap(in_out_heap.begin(), in_out_heap.end(), topk_better);
+
+        if (num_violating_blocks < 128 || !started_.load(std::memory_order_seq_cst)) {
+            uint64_t rows_done = 0;
+            for (int32_t vi = 0; vi < num_violating_blocks; ++vi) {
+                const int32_t blk = violating_blocks[vi];
+                if (blk < 0 || blk >= num_blocks) continue;
+                const uint64_t skip_mask = block_in_s_mask(blk);
+                const int32_t t0 = blk * kBox64BlockTokens;
+                const int32_t t1 = std::min(seq_len, t0 + kBox64BlockTokens);
+                const int32_t n_rows = t1 - t0;
+                const uint8_t* ptr = idx_k_base + static_cast<size_t>(t0) * kIdxKRowBytesI4;
+                for (int32_t r = 0; r < n_rows; ++r) {
+                    if ((skip_mask & (1ULL << r)) != 0ULL) continue;
+                    const float sc = score_row_exact(pq_ver, ptr + static_cast<size_t>(r) * kIdxKRowBytesI4);
+                    topk_push_bounded(in_out_heap, eff_k, TopKEntry{sc, t0 + r});
+                    ++rows_done;
+                }
+            }
+            if (rows_done > 0) {
+                rows_scored_.fetch_add(rows_done, std::memory_order_relaxed);
+                bytes_scored_.fetch_add(rows_done * kIdxKRowBytesI4, std::memory_order_relaxed);
+            }
+            std::sort(in_out_heap.begin(), in_out_heap.end(), topk_better);
+            return static_cast<int32_t>(in_out_heap.size());
+        }
+
+        // Parallel 14-worker localized rescan for large drift spikes (>= 128 violating blocks).
+        std::vector<int32_t> extra_idx(static_cast<size_t>(eff_k));
+        std::vector<float>   extra_sc(static_cast<size_t>(eff_k));
+        int32_t extra_n = 0;
+        {
+            std::lock_guard<std::mutex> submit_lk(submit_mtx_);
+            const uint64_t prev_q = query_gen_.load(std::memory_order_seq_cst);
+            while (done_gen_.load(std::memory_order_seq_cst) != prev_q) {
+                if (stop_.load(std::memory_order_seq_cst)) break;
+                detail::cpu_pause_hint();
+            }
+            prefetch_abort_.store(true, std::memory_order_seq_cst);
+
+            query_payload_.mode = JobMode::SingleExact;
+            query_payload_.pq = pq_ver;
+            query_payload_.idx_k_base = idx_k_base;
+            query_payload_.seq_len = seq_len;
+            query_payload_.topk = eff_k;
+            query_payload_.out_topk_idx = extra_idx.data();
+            query_payload_.out_topk_scores = extra_sc.data();
+            query_payload_.out_count = &extra_n;
+
+            const size_t words = static_cast<size_t>((num_blocks + 63) / 64);
+            if (active_block_bits_.size() < words) active_block_bits_.resize(words, 0ULL);
+            std::fill_n(active_block_bits_.data(), words, 0ULL);
+            active_block_list_.clear();
+            for (int32_t i = 0; i < num_violating_blocks; ++i) {
+                const int32_t b = violating_blocks[i];
+                if (b < 0 || b >= num_blocks) continue;
+                const uint64_t bit = 1ULL << (b & 63);
+                uint64_t& w = active_block_bits_[static_cast<size_t>(b >> 6)];
+                if ((w & bit) != 0ULL) continue;
+                w |= bit;
+                active_block_list_.push_back(b);
+            }
+            query_payload_.use_block_list = true;
+            query_payload_.total_blocks = static_cast<int32_t>(active_block_list_.size());
+
+            query_next_blk_.store(0, std::memory_order_seq_cst);
+            workers_done_.store(0, std::memory_order_seq_cst);
+            query_rounds_.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t next_gen = prev_q + 1ULL;
+            query_gen_.store(next_gen, std::memory_order_seq_cst);
+            wake_parked_workers();
+            while (done_gen_.load(std::memory_order_seq_cst) < next_gen) {
+                if (stop_.load(std::memory_order_seq_cst)) break;
+                detail::cpu_pause_hint();
+            }
+        }
+        // Merge non-shortlist winners from violating blocks into in_out_heap (deduplicating S).
+        for (int32_t i = 0; i < extra_n; ++i) {
+            const int32_t tid = extra_idx[static_cast<size_t>(i)];
+            if (!sl_sorted.empty() && std::binary_search(sl_sorted.begin(), sl_sorted.end(), tid)) {
+                continue;
+            }
+            topk_push_bounded(in_out_heap, eff_k, TopKEntry{extra_sc[static_cast<size_t>(i)], tid});
+        }
+        std::sort(in_out_heap.begin(), in_out_heap.end(), topk_better);
+        return static_cast<int32_t>(in_out_heap.size());
     }
 
     bool poll_done(uint64_t gen) const noexcept {
@@ -1085,6 +1489,11 @@ public:
     }
 
 private:
+    enum class JobMode : uint8_t {
+        SingleExact = 0,
+        BatchG8Blp  = 1,
+    };
+
     struct PrefetchPayload {
         const uint8_t* idx_k_base = nullptr;
         int32_t        seq_len    = 0;
@@ -1092,15 +1501,20 @@ private:
     };
 
     struct QueryPayload {
-        PreparedIdxQuery pq{};
-        const uint8_t*   idx_k_base      = nullptr;
-        int32_t          seq_len         = 0;
-        int32_t          topk            = 0;
-        int32_t          total_blocks    = 0;
-        bool             use_block_list  = false;
-        int32_t*         out_topk_idx    = nullptr;
-        float*           out_topk_scores = nullptr;
-        int32_t*         out_count       = nullptr;
+        JobMode                                       mode            = JobMode::SingleExact;
+        int                                           batch_g         = 0;
+        PreparedIdxQuery                              pq{};
+        std::array<PreparedIdxQuery, kMaxMicroBatchG> batch_pq{};
+        const uint8_t*                                idx_k_base      = nullptr;
+        int32_t                                       seq_len         = 0;
+        int32_t                                       topk            = 0;
+        int32_t                                       num_seq_blocks  = 0;
+        int32_t                                       total_blocks    = 0;
+        bool                                          use_block_list  = false;
+        int32_t*                                      out_topk_idx    = nullptr;
+        float*                                        out_topk_scores = nullptr;
+        int32_t*                                      out_count       = nullptr;
+        BatchG8QueryOutput*                           batch_out       = nullptr;
     };
 
     void wake_parked_workers() noexcept {
@@ -1149,7 +1563,202 @@ private:
         if (aborted) prefetch_aborts_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    void execute_batch_g8_blp(size_t wid, uint64_t qgen) noexcept {
+        const QueryPayload& qp = query_payload_;
+        const int G = std::clamp(qp.batch_g, 1, kMaxMicroBatchG);
+        const int32_t total_blks = qp.total_blocks;
+        const int32_t num_seq_blks = qp.num_seq_blocks;
+        const int32_t eff_k = qp.topk;
+        const size_t n_workers = workers_.size();
+
+        auto& w_heaps = worker_batch_heaps_[wid];
+        for (int qi = 0; qi < G; ++qi) {
+            auto& h = w_heaps[static_cast<size_t>(qi)];
+            h.clear();
+            if (eff_k > 0 && static_cast<int32_t>(h.capacity()) < eff_k) {
+                h.reserve(static_cast<size_t>(eff_k));
+            }
+        }
+
+        uint64_t local_rows = 0;
+        if (eff_k > 0 && total_blks > 0 && qp.idx_k_base != nullptr) {
+            const int32_t per_w = (total_blks + static_cast<int32_t>(n_workers) - 1) /
+                                  static_cast<int32_t>(n_workers);
+            const int32_t b0 = std::min(total_blks, static_cast<int32_t>(wid) * per_w);
+            const int32_t b1 = std::min(total_blks, b0 + per_w);
+
+            float row_sc[kMaxMicroBatchG];
+            for (int32_t bi = b0; bi < b1; ++bi) {
+                const int32_t blk = qp.use_block_list
+                    ? active_block_list_[static_cast<size_t>(bi)]
+                    : bi;
+                const int32_t t0 = blk * kBox64BlockTokens;
+                const int32_t t1 = std::min(qp.seq_len, t0 + kBox64BlockTokens);
+                const int32_t n_rows = t1 - t0;
+                const uint8_t* ptr = qp.idx_k_base + static_cast<size_t>(t0) * kIdxKRowBytesI4;
+
+                float top1_s[kMaxMicroBatchG];
+                int32_t top1_i[kMaxMicroBatchG];
+                float top2_s[kMaxMicroBatchG];
+                for (int qi = 0; qi < G; ++qi) {
+                    top1_s[qi] = -std::numeric_limits<float>::infinity();
+                    top1_i[qi] = -1;
+                    top2_s[qi] = -std::numeric_limits<float>::infinity();
+                }
+                float blk_nmax = 0.0f;
+
+                for (int32_t r = 0; r < n_rows; ++r) {
+                    if (r + 8 < n_rows) {
+                        detail::prefetch_t0_line(ptr + static_cast<size_t>(r + 8) * kIdxKRowBytesI4);
+                        detail::prefetch_t0_line(ptr + static_cast<size_t>(r + 8) * kIdxKRowBytesI4 + 64u);
+                    }
+                    float r_norm = 0.0f;
+                    score_row_batch_g_and_norm(
+                        qp.batch_pq.data(), G,
+                        ptr + static_cast<size_t>(r) * kIdxKRowBytesI4,
+                        row_sc, r_norm);
+                    if (r_norm > blk_nmax) blk_nmax = r_norm;
+                    const int32_t tid = t0 + r;
+                    for (int qi = 0; qi < G; ++qi) {
+                        const float sc = row_sc[qi];
+                        topk_push_bounded(w_heaps[static_cast<size_t>(qi)], eff_k, TopKEntry{sc, tid});
+                        if (sc > top1_s[qi] || (sc == top1_s[qi] && (top1_i[qi] < 0 || tid < top1_i[qi]))) {
+                            top2_s[qi] = top1_s[qi];
+                            top1_s[qi] = sc;
+                            top1_i[qi] = tid;
+                        } else if (sc > top2_s[qi]) {
+                            top2_s[qi] = sc;
+                        }
+                    }
+                }
+                batch_blk_norm_max_[static_cast<size_t>(blk)] = blk_nmax;
+                for (int qi = 0; qi < G; ++qi) {
+                    const size_t off = static_cast<size_t>(qi) * static_cast<size_t>(num_seq_blks) +
+                                       static_cast<size_t>(blk);
+                    batch_blk_top1_score_[off] = top1_s[qi];
+                    batch_blk_top1_idx_[off]   = top1_i[qi];
+                    batch_blk_top2_score_[off] = top2_s[qi];
+                }
+                local_rows += static_cast<uint64_t>(n_rows);
+            }
+        }
+        if (local_rows > 0) {
+            rows_scored_.fetch_add(local_rows, std::memory_order_relaxed);
+            bytes_scored_.fetch_add(local_rows * kIdxKRowBytesI4, std::memory_order_relaxed);
+        }
+
+        const size_t finished = workers_done_.fetch_add(1, std::memory_order_seq_cst) + 1u;
+        if (finished == n_workers) {
+            // Merge each query qi in [0..G-1] into exact top-K_sup shortlist S_qi AND exact
+            // per-block pruned upper bounds (blk_s_max_out[b], blk_norm_max_out[b]) over b \ S_qi!
+            std::vector<uint8_t> cnt_in_s(static_cast<size_t>(num_seq_blks), 0u);
+            std::vector<int32_t> touched_blks;
+            touched_blks.reserve(static_cast<size_t>(std::min(eff_k, num_seq_blks)));
+            std::vector<int32_t> sl_sorted;
+            sl_sorted.reserve(static_cast<size_t>(eff_k));
+
+            for (int qi = 0; qi < G; ++qi) {
+                BatchG8QueryOutput& out = qp.batch_out[qi];
+                out.num_blocks = num_seq_blks;
+                out.active_blocks_scanned = total_blks;
+                out.shortlist_idx.clear();
+                out.shortlist_scores.clear();
+
+                merge_buf_.clear();
+                for (size_t w = 0; w < n_workers; ++w) {
+                    const auto& wh = worker_batch_heaps_[w][static_cast<size_t>(qi)];
+                    merge_buf_.insert(merge_buf_.end(), wh.begin(), wh.end());
+                }
+                const int32_t avail = static_cast<int32_t>(merge_buf_.size());
+                const int32_t out_n = std::min(eff_k, avail);
+                if (out_n > 0) {
+                    if (out_n < avail) {
+                        std::partial_sort(merge_buf_.begin(), merge_buf_.begin() + out_n,
+                                          merge_buf_.end(), topk_better);
+                    } else {
+                        std::sort(merge_buf_.begin(), merge_buf_.end(), topk_better);
+                    }
+                    out.shortlist_idx.resize(static_cast<size_t>(out_n));
+                    out.shortlist_scores.resize(static_cast<size_t>(out_n));
+                    for (int32_t i = 0; i < out_n; ++i) {
+                        out.shortlist_idx[static_cast<size_t>(i)] = merge_buf_[static_cast<size_t>(i)].idx;
+                        out.shortlist_scores[static_cast<size_t>(i)] = merge_buf_[static_cast<size_t>(i)].score;
+                    }
+                }
+
+                const size_t q_base = static_cast<size_t>(qi) * static_cast<size_t>(num_seq_blks);
+                out.blk_s_max_out.assign(
+                    batch_blk_top1_score_.begin() + static_cast<std::ptrdiff_t>(q_base),
+                    batch_blk_top1_score_.begin() + static_cast<std::ptrdiff_t>(q_base + static_cast<size_t>(num_seq_blks)));
+                out.blk_norm_max_out = batch_blk_norm_max_;
+
+                // Exact exclusion of shortlist tokens S_qi from blk_s_max_out / blk_norm_max_out.
+                touched_blks.clear();
+                sl_sorted.assign(out.shortlist_idx.begin(), out.shortlist_idx.end());
+                std::sort(sl_sorted.begin(), sl_sorted.end());
+                for (int32_t tid : sl_sorted) {
+                    const int32_t b = tid / kBox64BlockTokens;
+                    if (b < 0 || b >= num_seq_blks) continue;
+                    if (cnt_in_s[static_cast<size_t>(b)] == 0u) {
+                        touched_blks.push_back(b);
+                    }
+                    ++cnt_in_s[static_cast<size_t>(b)];
+                }
+
+                const PreparedIdxQuery& pq = qp.batch_pq[static_cast<size_t>(qi)];
+                for (int32_t b : touched_blks) {
+                    const uint8_t c = cnt_in_s[static_cast<size_t>(b)];
+                    const int32_t t0 = b * kBox64BlockTokens;
+                    const int32_t t1 = std::min(qp.seq_len, t0 + kBox64BlockTokens);
+                    const int32_t n_rows = t1 - t0;
+                    if (static_cast<int32_t>(c) >= n_rows) {
+                        // Entire block is inside shortlist S_qi -> zero pruned keys!
+                        out.blk_s_max_out[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
+                        out.blk_norm_max_out[static_cast<size_t>(b)] = 0.0f;
+                    } else if (c == 1u) {
+                        // Fast O(1) exact update: locate the single S_qi token in block b.
+                        auto it = std::lower_bound(sl_sorted.begin(), sl_sorted.end(), t0);
+                        const int32_t s_tid = (it != sl_sorted.end()) ? *it : -1;
+                        if (s_tid == batch_blk_top1_idx_[q_base + static_cast<size_t>(b)]) {
+                            out.blk_s_max_out[static_cast<size_t>(b)] =
+                                batch_blk_top2_score_[q_base + static_cast<size_t>(b)];
+                        }
+                        // Else top1 is outside S_qi so blk_s_max_out[b] stays top1.
+                        // blk_norm_max_out[b] = max_{i in b} ||k_i||_2 >= max_{i in b \ S} ||k_i||_2 (sound).
+                    } else {
+                        // >= 2 shortlist tokens in block b: rescan ONLY the remaining rows of this single block.
+                        auto it = std::lower_bound(sl_sorted.begin(), sl_sorted.end(), t0);
+                        uint64_t in_s_mask = 0ULL;
+                        while (it != sl_sorted.end() && *it < t1) {
+                            in_s_mask |= (1ULL << (*it - t0));
+                            ++it;
+                        }
+                        float max_s = -std::numeric_limits<float>::infinity();
+                        float max_n = 0.0f;
+                        const uint8_t* ptr = qp.idx_k_base + static_cast<size_t>(t0) * kIdxKRowBytesI4;
+                        for (int32_t r = 0; r < n_rows; ++r) {
+                            if ((in_s_mask & (1ULL << r)) != 0ULL) continue;
+                            const uint8_t* row = ptr + static_cast<size_t>(r) * kIdxKRowBytesI4;
+                            const float sc = score_row_exact(pq, row);
+                            const float nm = row_l2_norm_i4_upper(row);
+                            if (sc > max_s) max_s = sc;
+                            if (nm > max_n) max_n = nm;
+                        }
+                        out.blk_s_max_out[static_cast<size_t>(b)] = max_s;
+                        out.blk_norm_max_out[static_cast<size_t>(b)] = max_n;
+                    }
+                    cnt_in_s[static_cast<size_t>(b)] = 0u;
+                }
+            }
+            done_gen_.store(qgen, std::memory_order_seq_cst);
+        }
+    }
+
     void execute_query(size_t wid, uint64_t qgen) noexcept {
+        if (query_payload_.mode == JobMode::BatchG8Blp) {
+            execute_batch_g8_blp(wid, qgen);
+            return;
+        }
         const QueryPayload& qp = query_payload_;
         const int32_t total_blks = qp.total_blocks;
         const int32_t eff_k = qp.topk;
@@ -1269,7 +1878,7 @@ private:
                 }
             }
             if (qp.out_count) *qp.out_count = out_n;
-            done_gen_.store(qgen, std::memory_order_release);
+            done_gen_.store(qgen, std::memory_order_seq_cst);
         }
     }
 
@@ -1279,7 +1888,7 @@ private:
         size_t idle_spins = 0;
 
         while (!stop_.load(std::memory_order_acquire)) {
-            const uint64_t cur_q = query_gen_.load(std::memory_order_acquire);
+            const uint64_t cur_q = query_gen_.load(std::memory_order_seq_cst);
             if (cur_q != last_q) {
                 last_q = cur_q;
                 idle_spins = 0;
@@ -1328,12 +1937,18 @@ private:
     size_t           idle_spin_iters_ = kDefaultIdleSpinIters;
     DualCcdPartition partition_{};
 
-    std::vector<std::thread>             workers_;
-    std::vector<std::vector<TopKEntry>>  worker_heaps_;
-    std::vector<TopKEntry>               merge_buf_;
-    std::vector<int32_t>                 active_block_list_;
-    std::vector<uint64_t>                active_block_bits_;
-    std::vector<int32_t>                 prefetch_block_list_;
+    std::vector<std::thread>                                           workers_;
+    std::vector<std::vector<TopKEntry>>                                worker_heaps_;
+    std::vector<std::array<std::vector<TopKEntry>, kMaxMicroBatchG>>   worker_batch_heaps_;
+    std::vector<TopKEntry>                                             merge_buf_;
+    std::vector<int32_t>                                               active_block_list_;
+    std::vector<uint64_t>                                              active_block_bits_;
+    std::vector<int32_t>                                               prefetch_block_list_;
+    std::vector<float>                                                 batch_blk_top1_score_;
+    std::vector<int32_t>                                               batch_blk_top1_idx_;
+    std::vector<float>                                                 batch_blk_top2_score_;
+    std::vector<float>                                                 batch_blk_norm_max_;
+    std::mutex                                                         submit_mtx_;
 
     PrefetchPayload prefetch_payload_{};
     QueryPayload    query_payload_{};

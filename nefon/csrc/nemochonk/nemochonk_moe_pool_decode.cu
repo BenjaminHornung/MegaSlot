@@ -3265,7 +3265,7 @@ void launch_scalar_w1(const ScalarW1& args)
 //   - Staggers nb2=(nb+i)%n_nb2 arrivals so all (L>>7)=6 reductions run in parallel
 //   - Deadlock-free: invalid expert slots still arrive on every nb2 counter
 // ============================================================================
-template <bool NT, bool BIAS_FREE>
+template <bool NT, bool BIAS_FREE, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w1w2_fused_m1_kernel(
     const float* __restrict__ x_f32,                 // [1, L]
@@ -3324,7 +3324,7 @@ void nemochonk_exl3_moe_w1w2_fused_m1_kernel(
         for (int kb = warp; kb < k_blks; kb += 4) {
             const int col = (kb << 7) + (lane << 2);
             const float4 xf = *reinterpret_cast<const float4*>(x_f32 + col);
-            const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
+            const uint2 sv  = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_suh, static_cast<uint32_t>(col));
             const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
             const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
             float v0 = xf.x * __low2float(s0);
@@ -3370,8 +3370,8 @@ void nemochonk_exl3_moe_w1w2_fused_m1_kernel(
                 const float xsum = nc_exl3_sum_x_u32_f16<true>(s_x_u32, L >> 1, lane);
                 nc_exl3_bf_w1_post_wht(v0, v1, v2, v3, xsum, lane);
             }
-            const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
-            const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
+            const uint2 sv = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_svh, static_cast<uint32_t>(col));
+            const uint2 du = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w2_suh, static_cast<uint32_t>(col));
             const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
             const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -3485,7 +3485,7 @@ void nemochonk_exl3_moe_w1w2_fused_m1_kernel(
         nc_exl3_lds_sync();
         if (s_is_last) {
             nc_exl3_epilogue_acquire_fence();
-            nc_exl3_w2_reduce_body(
+            nc_exl3_w2_reduce_body<W96_MALL_COLOR_OPT>(
                 s_acc, partials, topk_ids, topk_w, experts, y_out_f32,
                 nb2, L, 1, K, E, k_grid, add_to_y);
         }
@@ -3495,18 +3495,27 @@ void nemochonk_exl3_moe_w1w2_fused_m1_kernel(
     }
 }
 
-void launch_m1_w1w2_fused_2b(const DecodeM1& args)
+void launch_m1_w1w2_fused_2b(const DecodeM1& args, bool use_nt, bool w96_mall_color)
 {
-    if (args.use_bf_decode) {
-        nemochonk_exl3_moe_w1w2_fused_m1_kernel<false, true><<<args.g_w1, 128, args.smem_bytes, args.compute_stream>>>(
-            args.d_x_f32, args.d_topk_ids, args.d_topk_weights, args.d_experts,
-            args.d_partials, args.d_y_out_f32, args.done,
-            args.L, args.FF, args.K, args.E, args.clamp_scale, args.add_to_y, args.d_early_stop);
+    auto run = [&]<bool NT, bool W96>() {
+        if (args.use_bf_decode) {
+            nemochonk_exl3_moe_w1w2_fused_m1_kernel<NT, true, W96><<<args.g_w1, 128, args.smem_bytes, args.compute_stream>>>(
+                args.d_x_f32, args.d_topk_ids, args.d_topk_weights, args.d_experts,
+                args.d_partials, args.d_y_out_f32, args.done,
+                args.L, args.FF, args.K, args.E, args.clamp_scale, args.add_to_y, args.d_early_stop);
+        } else {
+            nemochonk_exl3_moe_w1w2_fused_m1_kernel<NT, false, W96><<<args.g_w1, 128, args.smem_bytes, args.compute_stream>>>(
+                args.d_x_f32, args.d_topk_ids, args.d_topk_weights, args.d_experts,
+                args.d_partials, args.d_y_out_f32, args.done,
+                args.L, args.FF, args.K, args.E, args.clamp_scale, args.add_to_y, args.d_early_stop);
+        }
+    };
+    if (use_nt) {
+        if (w96_mall_color) run.template operator()<true, true>();
+        else                run.template operator()<true, false>();
     } else {
-        nemochonk_exl3_moe_w1w2_fused_m1_kernel<false, false><<<args.g_w1, 128, args.smem_bytes, args.compute_stream>>>(
-            args.d_x_f32, args.d_topk_ids, args.d_topk_weights, args.d_experts,
-            args.d_partials, args.d_y_out_f32, args.done,
-            args.L, args.FF, args.K, args.E, args.clamp_scale, args.add_to_y, args.d_early_stop);
+        if (w96_mall_color) run.template operator()<false, true>();
+        else                run.template operator()<false, false>();
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

@@ -1318,6 +1318,10 @@ inline const std::vector<Spec>& registry() {
                         "Wave-82 Track B2: opt-in continuous heterogeneous streaming batcher for Studio agents (lifts exclusions on stream, tools, mixed prompts/lengths, nowait_bias, think_budget, and think_early_exit; keeps media/persistent/grammar solo; default 0)"),
         detail::mk_bool("NEFON_B4_STUDIO_TURBO", "0",
                         "Wave-86 T3: opt-in B=2..4 Studio batch turbo (lifts advisory cache_breakpoints & inactive-LoRA rejects, adds continuous streaming Batch-MTP + exact all_greedy fast path, unlocks W49A B=2..4 K=1..3 verify & draft graphs with any_order scope, static in-graph nowait_bias=1.0, DH16 nowait draft, mixed T=0.6/T=0.0 DICE draft fix, and canonical slot ordering; default 0)"),
+        detail::mk_bool("NEFON_B4_HYBRID_MOE_W100", "0",
+                        "Wave-100 P1: opt-in B=4 M_tot=8..16 two-bucket hybrid MoE (cnt<=6 2n pipe + split LDS, 7<=cnt<=16 IU8 V_WMMA <=4 KiB LDS, pregroup M<=16, MALL-pinned MTP M<=4, disjoint-slab draft_mtp_batch graph; default 0 = bit-identical f90c8858)"),
+        detail::mk_bool("NEFON_B4_MSWF_WATERFILL", "0",
+                        "Wave-100 MSWF-XUC: opt-in Dinkelbach-Knapsack marginal-survival heterogeneous draft-length water-filling (K_b in [0..8] inside M_tot<=16) + anchor-protected cross-slot WSS-MoE mask planner + /api/stats mswf_xuc telemetry (default 0 = uniform bmtp_k)"),
         detail::mk_bool("NEFON_AVX512_SUPERBLOCKS", "1",
                         "Wave-48B: AVX-512 host indexer superblock tiling (default 1, 0 = per-block scan)"),
         // ---- W51: bulk DSA-MQA VRAM stage + bounded prefix pin leases + boilerplate-hit gate ----
@@ -1439,6 +1443,10 @@ inline const std::vector<Spec>& registry() {
                        "Wave-97 T4 / Invention AG: bounded GDP-H3 causal healing suffix window W_heal in tokens (64..4096; default 512)"),
         detail::mk_float("NEFON_AG_MAX_EDIT_RATIO", "0.10", 0.01, 0.35,
                          "Wave-97 T4 / Invention AG: fail-closed maximum edited middle-span ratio max(old_edit, new_edit)/max(T_old, T_new) (0.01..0.35; default 0.10)"),
+        detail::mk_bool("NEFON_AG_MONOID_TELEPORT", "0",
+                        "Wave-100 T5 / AG-Monoid: opt-in contractive rank-3 Householder-affine monoid state teleportation for exact middle-edit anchor delta propagation and arbitrary-order multi-file RAG assembly (0 B VRAM; default 0)"),
+        detail::mk_int("NEFON_AG_MONOID_ANCHOR_HEADS", "79", 1, 768,
+                       "Wave-100 T5 / AG-Monoid: number of HL_0>=1000 GDP-H3 anchor heads retaining FP16 M_seg transition matrices (1..768; default 79 = 2.47 MiB host RAM/doc)"),
         detail::mk_bool("NEFON_BATCH_SHARED_COW_PREFIX", "0",
                         "Wave-97 T4: opt-in B=2..4 shared CoW prefix tree prefill deduplication and refcounted block isolation (default 0)"),
         detail::mk_bool("NEFON_BATCH_HUGEPAGE_AND_UNLOCK", "0",
@@ -1715,6 +1723,13 @@ inline const std::vector<Spec>& registry() {
                        "Wave-99 Patch 01 (Invention AW): token stride between SPRT-Latent-Backtrack checkpoints (16..128, default 32)"),
         detail::mk_bool("NEFON_UAM_TREE_A3B2", "0",
                         "Wave-99 Patch 01: opt-in UAM-Tree x WSS-MoE balanced M=6 sibling tree A3B2 (parent={-1,0,1,2,0,4}) enabled when WSS-MoE eps>=0.25 or uncertain fork p1 in [0.30,0.72] & p2>=0.15 (TVD=0, fail-closed, default 0)"),
+        // ---- Wave-100 T2: APSC-HSR + BLP-Cert & Tri-Stage BP-CTC (all default OFF) ----
+        detail::mk_bool("NEFON_HSR_APSC_PIPELINE", "0",
+                        "Wave-100 T2: opt-in APSC-HSR + BLP-Cert asynchronous G=8 micro-batched 8L (q_draft,w_draft) streaming into 14T DualCcdVcacheCoIndexer + 16-bin Cauchy-Schwarz Pareto supershortlist (K_sup=4096) & exact 0-FN block-localized fallback (0 B extra VRAM, 100% TVD=0, default 0)"),
+        detail::mk_bool("NEFON_PERSISTENT_BP_CTC", "0",
+                        "Wave-100 T2: opt-in Tri-Stage BP-CTC for effort=max/persistent unlocking SpecDepth (allow_persistent) + Verbatim/Deterministic 1x1 bypass + Banach-Pinsker Counterfactual </think> Convergence Probe reusing d_shared_big_ GDP snapshot (0 B extra VRAM, default 0)"),
+        detail::mk_int("NEFON_BP_CTC_PROBE_STRIDE", "64", 32, 128,
+                       "Wave-100 T2: token stride between Banach-Pinsker Counterfactual </think> convergence probes inside [THINK] when NEFON_PERSISTENT_BP_CTC=1 (32..128, default 64)"),
         detail::mk_bool("NEFON_DSA_SID64_DECODE", "0",
                         "Wave-78 Track 3B: opt-in 0-FN GpuSid64 + AnchorDelta-Sub15 GPU block pruner inside idle 72 MiB VRAM slab for post-spill decode (default 0)"),
         detail::mk_bool("NEFON_DSA_SID64_PREFILL_EAGER", "0",
@@ -1796,7 +1811,14 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_CPU_GATHER_PHYSICAL_CORES", "0",
                         "Wave-96: detect Linux physical core + dual-CCD L3 topology for GatherThreadPool pinning (0 SMT sibling collisions across CCD0+CCD1; default 0 = legacy)"),
         detail::mk_bool("NEFON_W96_MALL_COLOR_OPT", "0",
-                        "Wave-96: RDNA3 gfx1100 slc+dlc (aux=6) MALL bypass on 1-touch IdxK loads (hot_w90, OpusK2), 1-touch 32L GDP ssm_state R/W, 1-touch 512E MoE w1_svh/w2_suh/w1_suh scales, and V4_PAIR_MALL_CACHE=2 b1_shexp (default 0)"),
+                        "Wave-96/Wave-100: RDNA3 gfx1100 slc+dlc (aux=6) MALL bypass on 1-touch IdxK loads (hot_w90, OpusK2, RqBalsa18 stage2), 1-touch 32L GDP ssm_state/conv_state/DeltaLog R/W (incl. spectral_anchor), v4_speed_bridges, 512E MoE scales/prerot/w2_reduce, and V4_PAIR_MALL_CACHE=2 b1_shexp + MTP 19E experts (default 0)"),
+        // ---- Wave-100 Patch 01: Real-File V4 LeapStep macro_r1_to_r2 & Invention BC/BD Tool-Span-Tombstone (all default OFF) ----
+        detail::mk_str("NEFON_V4_LEAPSTEP_PATH", "", nullptr,
+                       "Wave-100: optional path to leapstep_v4_ridge.safetensors (schema_version=leapstep_v4_ridge_v1) for readout-space macro_r1_to_r2 BF16 LeapStep on V4 3x1 (0 B VRAM & no-op when empty; fail-closed if !v4_loop_enabled or v4_macro_rtr_ro_active)"),
+        detail::mk_str("NEFON_V4_LEAPSTEP_RANK", "r256", "r128|r256|full",
+                       "Wave-100: BF16 operator rank for NEFON_V4_LEAPSTEP_PATH (r128=1.5 MiB, r256=3.0 MiB, full=18.0 MiB MALL-resident; default r256)"),
+        detail::mk_bool("NEFON_DSA_TOOL_TOMBSTONE", "0",
+                        "Wave-100 (Invention BC/BD): opt-in Quad-Aligned 512 B (64 disjoint spans) NoPE-DSA tool-span-tombstone masking with Age>=2048 guard (0 B perm VRAM, 100% CoW prefix hit; request tombstone_spans strictly ignored when 0)"),
         detail::mk_bool("NEFON_PREFILL_WIDERES_MALL_TILE", "0",
                         "Wave-98: sub-tile WideRes reads/writes/updates above 2048 rows (<=54 MiB FP24 / <=72 MiB FP32 <= 96 MiB gfx1100 MALL) across [0,2048) and [2048,N) with 0-ULP row-independent parity and 0 B new VRAM (default 0)"),
         detail::mk_bool("NEFON_SPECDEPTH_EXACT_ENTROPY", "0",
@@ -1890,6 +1912,13 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-95 Part B: Invention AB Dual-Knob Compute Allocator (default OFF, 0 B VRAM) ----
         detail::mk_str("NEFON_DUAL_KNOB_POLICY_PATH", "", nullptr,
                        "Wave-95 Part B: path to Dual-Knob Compute Allocator policy JSON (dual_knob_policy_v1.json; empty = OFF, 0 B VRAM, bit-identical legacy; alpha_wsp forced 0.0f until Schur-WSP cassette resident)"),
+        // ---- Wave-100 Patch 04: Prefill 10K+ Wall-Breaker (all strictly default OFF) ----
+        detail::mk_bool("NEFON_PREFILL_W100_WALLS", "0",
+                        "Wave-100 P04: opt-in lossless prefill wall-breaker enabling budget-safe SB=8192 superbatch sizing (0 B extra permanent VRAM, pairs with WideRes<=2048 MALL tiling), dynamic BM=32/64 (16-row n_m16 exit) W2-IU8 bucket(0) kernel (0% FP16 fallback), and compact 1,064-insn from_prep GDP-WY dispatch for M>=1024 (default 0 = bit-identical legacy)"),
+        detail::mk_bool("NEFON_PREFILL_SDMA_KEY_OUTER", "0",
+                        "Wave-100 P04: opt-in dedicated non-blocking SDMA0 side-stream double-buffered async Box64-filtered Key-Outer (IdxK+K4V2) prefetch hiding PCIe stalls across the 9-block non-DSA compute window (lazy-created only when 1; default 0 = off)"),
+        detail::mk_int("NEFON_PREFILL_WSS_MOE_K", "0", 0, 10,
+                       "Wave-100 P04 Tier-2: opt-in prefill WSS-MoE Wiener tail pruning (0 = off, 6..9 = prune interior prompt tokens [sink_guard..T-query_tail_guard) from k=10 to k_pf with exact weight renormalization while strictly pinning k=10 on [0..256), [T-512..T), and 100% of decode steps; recommended 7 for 10,300+ tok/s)"),
     };
     return reg;
 }

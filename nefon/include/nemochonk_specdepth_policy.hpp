@@ -92,12 +92,21 @@ struct SpecDepthPolicy {
     float target_iso_tps   = 200.0f;
 
     // Options
-    SignalMode signal_mode      = SignalMode::HMinFromP1;
-    bool       allow_persistent = false;
+    SignalMode signal_mode               = SignalMode::HMinFromP1;
+    bool       allow_persistent          = false;
+    // Wave-100 T2 (Tri-Stage BP-CTC Stage A): default OFF; when enabled lifts persistent
+    // restriction cleanly and routes Verbatim/Deterministic spans (SpecSplice-K12 / Grammar / H<=0.15)
+    // directly to Base 1x1 without wasting V4 macro passes.
+    bool       persistent_bp_ctc_enabled = false;
+    float      verbatim_h_bypass_nats    = 0.15f;
 
     // Runtime caps set at boot from engine capability (fail-closed)
     bool macro_r2_available    = false;
     int  max_k_micro_available = 3;
+
+    bool effective_allow_persistent() const noexcept {
+        return allow_persistent || persistent_bp_ctc_enabled;
+    }
 
     int effective_hard_r_macro() const noexcept {
         return (macro_r2_available && hard_r_macro >= 2) ? 2 : 1;
@@ -125,6 +134,7 @@ struct SpecDepthInput {
     bool         persistent_mode = false;// persistent_mode / V4EffortTier::Persistent
     bool         bypass_active = false;  // batch/guest/grammar/deepconf/tree2/rwf
     bool         mtp_draft_source = false; // true iff dk came from MTP so p1[] aligns with drafts
+    bool         verbatim_deterministic_span = false; // Wave-100 T2: SpecSplice-K12 / Grammar deterministic span
     float        p1_surrogate_hard = 0.50f;
     float        p1_surrogate_easy = 0.80f;
 };
@@ -562,22 +572,36 @@ inline SpecDepthDecision decide_specdepth_round(
 
     if (!policy.loaded || !policy.enabled ||
         in.effort_is_none ||
-        (in.persistent_mode && !policy.allow_persistent) ||
+        (in.persistent_mode && !policy.effective_allow_persistent()) ||
         in.bypass_active) {
+        return dec;
+    }
+
+    // Wave-100 T2 Stage A: Verbatim / Deterministic Span Bypass (SpecSplice-K12 / Grammar -> Base 1x1).
+    if (policy.persistent_bp_ctc_enabled && in.verbatim_deterministic_span && in.dk > 0) {
+        dec.applied = true;
+        dec.route = SpecDepthRoute::Easy_1x1_M4;
+        dec.eff_dk = in.dk;
+        dec.k_micro_override = 1;
+        dec.r_macro_override = 1;
+        dec.evict_v4_tier_override = 0;
         return dec;
     }
 
     const int n_draft = std::clamp(in.dk, 0, kMaxDraftTracked);
     std::array<float, kMaxDraftTracked> h_vec{};
+    bool has_entropy_signal = in.h_prev_exact_fresh && std::isfinite(in.h_prev_exact) && in.h_prev_exact >= 0.0f;
     for (int j = 0; j < n_draft; ++j) {
         float hj = 0.0f;
         if (in.exact_h != nullptr && j < in.exact_h_count &&
             std::isfinite(in.exact_h[j]) && in.exact_h[j] >= 0.0f) {
             hj = in.exact_h[j];
+            has_entropy_signal = true;
         } else if (policy.signal_mode == SignalMode::ExactOnly) {
             if (j == 0 && in.h_prev_exact_fresh &&
                 std::isfinite(in.h_prev_exact) && in.h_prev_exact >= 0.0f) {
                 hj = in.h_prev_exact;
+                has_entropy_signal = true;
             }
         } else if (policy.signal_mode == SignalMode::P1Surrogate) {
             if (in.mtp_draft_source && in.p1 != nullptr && j < in.p1_count &&
@@ -585,15 +609,19 @@ inline SpecDepthDecision decide_specdepth_round(
                 if (in.p1[j] <= in.p1_surrogate_hard) hj = policy.h_hard_nats;
                 else if (in.p1[j] <= in.p1_surrogate_easy) hj = policy.h_easy_nats;
                 else hj = 0.0f;
+                has_entropy_signal = true;
             }
         } else {
             // SignalMode::HMinFromP1 (default Rung A0: conservative lower bound, 0 extra sync).
-            if (in.mtp_draft_source && in.p1 != nullptr && j < in.p1_count) {
+            if (in.mtp_draft_source && in.p1 != nullptr && j < in.p1_count &&
+                std::isfinite(in.p1[j]) && in.p1[j] > 1e-7f && in.p1[j] <= 1.0f) {
                 hj = h_min_from_p1(in.p1[j]);
+                has_entropy_signal = true;
             }
             if (j == 0 && in.h_prev_exact_fresh &&
                 std::isfinite(in.h_prev_exact) && in.h_prev_exact > hj) {
                 hj = in.h_prev_exact;
+                has_entropy_signal = true;
             }
         }
         h_vec[static_cast<size_t>(j)] = hj;
@@ -619,6 +647,18 @@ inline SpecDepthDecision decide_specdepth_round(
     dec.h_round = h_round;
     dec.p_hard_0 = p_hard_0;
     dec.p_hard_round = p_hard_r;
+
+    // Wave-100 T2 Stage A: Low-entropy deterministic span bypass (H <= 0.15 nats -> Base 1x1).
+    if (policy.persistent_bp_ctc_enabled && in.dk > 0 && has_entropy_signal &&
+        std::isfinite(policy.verbatim_h_bypass_nats) &&
+        h_round <= policy.verbatim_h_bypass_nats) {
+        dec.route = SpecDepthRoute::Easy_1x1_M4;
+        dec.eff_dk = in.dk;
+        dec.k_micro_override = 1;
+        dec.r_macro_override = 1;
+        dec.evict_v4_tier_override = 0;
+        return dec;
+    }
 
     const int eff_hard_k = policy.effective_hard_k_micro();
     const int eff_hard_r = policy.effective_hard_r_macro();

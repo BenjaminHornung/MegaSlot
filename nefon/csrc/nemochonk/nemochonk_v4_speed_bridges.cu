@@ -1,11 +1,118 @@
 #define NEFON_V4_SPEED_KERNEL_TU
 #include "nemochonk_v4_speed_bridges.cuh"
+#include "env_compat.hpp"
 #include "m56_fast_path.hpp"
 #include <cuda_fp16.h>
 
 namespace hf::nemochonk::v4_speed {
 namespace {
 constexpr int threads = 256, waves = threads / 32;
+
+inline bool v4s_w96_mall_color_opt_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* s = hf::env::get("NEFON_W96_MALL_COLOR_OPT");
+        return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    return enabled;
+}
+
+template <bool W96_MALL_COLOR_OPT>
+__device__ __forceinline__ uint16_t v4s_ld_u16(const uint16_t* uniform_base, size_t elem_off) noexcept {
+    if constexpr (W96_MALL_COLOR_OPT) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b16) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+        const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
+        using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+        const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+            static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+            (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+        return __builtin_amdgcn_raw_buffer_load_b16(rsrc, static_cast<int32_t>(elem_off << 1), 0, 6);
+#else
+        return uniform_base[elem_off];
+#endif
+    } else {
+        return uniform_base[elem_off];
+    }
+}
+
+template <bool W96_MALL_COLOR_OPT>
+__device__ __forceinline__ uint32_t v4s_ld_u32(const uint16_t* uniform_base, size_t u16_off) noexcept {
+    if constexpr (W96_MALL_COLOR_OPT) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+        const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
+        using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+        const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+            static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+            (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+        return __builtin_amdgcn_raw_buffer_load_b32(rsrc, static_cast<int32_t>(u16_off << 1), 0, 6);
+#else
+        return *reinterpret_cast<const uint32_t*>(uniform_base + u16_off);
+#endif
+    } else {
+        return *reinterpret_cast<const uint32_t*>(uniform_base + u16_off);
+    }
+}
+
+template <bool W96_MALL_COLOR_OPT>
+__device__ __forceinline__ uint2 v4s_ld_u2(const uint16_t* uniform_base, size_t u16_off) noexcept {
+    if constexpr (W96_MALL_COLOR_OPT) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b64) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+        const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
+        using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+        const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+            static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+            (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+        using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+        const u32x2_t v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, static_cast<int32_t>(u16_off << 1), 0, 6);
+        return make_uint2(v.x, v.y);
+#else
+        return *reinterpret_cast<const uint2*>(uniform_base + u16_off);
+#endif
+    } else {
+        return *reinterpret_cast<const uint2*>(uniform_base + u16_off);
+    }
+}
+
+template <bool W96_MALL_COLOR_OPT>
+__device__ __forceinline__ float v4s_ld_f32(const float* uniform_base, size_t f32_off) noexcept {
+    if constexpr (W96_MALL_COLOR_OPT) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+        const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
+        using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+        const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+            static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a))) |
+            (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32))) << 32));
+        const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+        return __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(rsrc, static_cast<int32_t>(f32_off << 2), 0, 6));
+#else
+        return uniform_base[f32_off];
+#endif
+    } else {
+        return uniform_base[f32_off];
+    }
+}
 
 __device__ float reduce32(float v) {
     for (int d = 16; d; d >>= 1) {
@@ -18,7 +125,8 @@ __device__ float reduce32(float v) {
     return v;
 }
 
-__device__ void rms(float* x, int n, float* sums, const uint16_t* scale = nullptr) {
+template <bool W96_MALL_COLOR_OPT = false>
+__device__ void rms(float* x, int n, float* sums, const uint16_t* scale_base = nullptr, size_t scale_off = 0) {
     int t = threadIdx.x;
     float sum = 0;
     for (int i = t; i < n; i += threads)
@@ -28,23 +136,25 @@ __device__ void rms(float* x, int n, float* sums, const uint16_t* scale = nullpt
     __syncthreads();
     float inv = rsqrtf(reduce32((t & 31) < waves ? sums[t & 31] : 0.f) / n + 1e-6f);
     for (int i = t; i < n; i += threads)
-        x[i] = x[i] * inv * (scale ? fp32(scale[i]) : 1.f);
+        x[i] = x[i] * inv * (scale_base ? fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(scale_base, scale_off + size_t(i))) : 1.f);
     __syncthreads();
 }
 
 // One wave per matrix row, with adjacent lanes reading adjacent BF16 weights.
-__device__ float linear(const uint16_t* w, const float* x, int n) {
+template <bool W96_MALL_COLOR_OPT = false>
+__device__ float linear(const uint16_t* w_base, size_t w_off, const float* x, int n) {
     float sum = 0;
 #pragma unroll 2
     for (int j = threadIdx.x & 31; j < n; j += 32)
-        sum += fp32(w[j]) * x[j];
+        sum += fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w_base, w_off + size_t(j))) * x[j];
     return reduce32(sum);
 }
-__device__ __forceinline__ float linear_f32(const float* w, const float* x, int n) {
+template <bool W96_MALL_COLOR_OPT = false>
+__device__ __forceinline__ float linear_f32(const float* w_base, size_t w_off, const float* x, int n) {
     float sum = 0.f;
 #pragma unroll 2
     for (int j = threadIdx.x & 31; j < n; j += 32)
-        sum += w[j] * x[j];
+        sum += v4s_ld_f32<W96_MALL_COLOR_OPT>(w_base, w_off + size_t(j)) * x[j];
     return reduce32(sum);
 }
 __device__ __forceinline__ float silu(float v) { return v / (1.f + expf(-v)); }
@@ -53,17 +163,17 @@ __device__ __forceinline__ float fp32_hi16(uint32_t p) { return __uint_as_float(
 // Exact left-to-right BF16 x FP32(LDS) dot product with zero warp reductions.
 // Production blob matrices (lc up, cd_b, cd_u) sit at 4 mod 16 bytes (uint32_t-aligned).
 // Unroll 4 pipelines 4 uint32_t loads (8 BF16s) in flight while staying <= 25 VGPR (0/0 spills).
-template <int N>
-__device__ __forceinline__ float dot_bf16_lds(const uint16_t* __restrict__ row_w,
+template <int N, bool W96_MALL_COLOR_OPT = false>
+__device__ __forceinline__ float dot_bf16_lds(const uint16_t* __restrict__ w_base,
+                                              size_t row_off,
                                               const float* __restrict__ s_mid) {
     float acc = 0.f;
     if constexpr ((N & 1) == 0) {
-        if ((reinterpret_cast<uintptr_t>(row_w) & 3u) == 0u) {
-            const uint32_t* __restrict__ w2 = reinterpret_cast<const uint32_t*>(row_w);
+        if ((reinterpret_cast<uintptr_t>(w_base + row_off) & 3u) == 0u) {
 #pragma unroll 4
             for (int k = 0; k < N / 2; ++k) {
-                const uint32_t p = w2[k];
                 const int r = k * 2;
+                const uint32_t p = v4s_ld_u32<W96_MALL_COLOR_OPT>(w_base, row_off + size_t(r));
                 acc = fmaf(fp32_lo16(p), s_mid[r + 0], acc);
                 acc = fmaf(fp32_hi16(p), s_mid[r + 1], acc);
             }
@@ -72,7 +182,7 @@ __device__ __forceinline__ float dot_bf16_lds(const uint16_t* __restrict__ row_w
     }
 #pragma unroll 1
     for (int r = 0; r < N; ++r) {
-        acc = fmaf(fp32(row_w[r]), s_mid[r], acc);
+        acc = fmaf(fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w_base, row_off + size_t(r))), s_mid[r], acc);
     }
     return acc;
 }
@@ -85,7 +195,7 @@ __device__ __forceinline__ bool row_inactive(const uint8_t* mask, int row) {
 }
 
 // Same-step gate writes only the scheduling mask. It has no state pointers.
-template <bool USE_IN_MASK, bool SINGLE_ROW>
+template <bool USE_IN_MASK, bool SINGLE_ROW, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void gate_kernel(const uint16_t* w, const float* h,
                                                        const float* scalars, float tau,
                                                        const uint8_t* in_mask, uint8_t* mask,
@@ -107,14 +217,17 @@ __global__ __launch_bounds__(threads) void gate_kernel(const uint16_t* w, const 
     for (int i = t; i < 3072; i += threads)
         x[i] = h[h_off + i];
     if (t < 4) x[3072 + t] = scalars ? scalars[size_t(row) * 4u + t] : 0.f;
-    rms(x, 3072, sums);
+    rms<W96_MALL_COLOR_OPT>(x, 3072, sums);
     for (int i = t / 32; i < 64; i += waves) {
-        float a = linear(w + size_t(i) * 3076u, x, 3076) + fp32(w[gate_bias + i]);
+        float a = linear<W96_MALL_COLOR_OPT>(w, size_t(i) * 3076u, x, 3076) +
+                  fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w, size_t(gate_bias + i)));
         if (!(t & 31)) mid[i] = silu(a);
     }
     __syncthreads();
     if (t < 32) {
-        float y = linear(w + gate_out, mid, 64) + fp32(w[gate_out + 64]) + fp32(w[gate_out + 65]);
+        float y = linear<W96_MALL_COLOR_OPT>(w, size_t(gate_out), mid, 64) +
+                  fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w, size_t(gate_out + 64))) +
+                  fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w, size_t(gate_out + 65)));
         if (t == 0) {
             const uint8_t active = (sigmoid_stable(y) >= tau) ? 1u : 0u;
             mask[row] = active;
@@ -131,7 +244,7 @@ __global__ __launch_bounds__(threads) void gate_kernel(const uint16_t* w, const 
 
 // Wave-60B calibrated Stage-1.5 PostHocHaltHead: Linear(3072->128) -> SiLU -> Linear(128->1) -> Sigmoid.
 // No RMSNorm, no scalar features. mask[row]=0 when prob >= tau (skip m=2), 1 otherwise (fail-open on NaN).
-template <bool SINGLE_ROW>
+template <bool SINGLE_ROW, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void v4_step200_halt_gate_kernel(
     const float* halt_w, const float* h, float tau,
     uint8_t* mask, int* d_any_active, float* d_prob_out) {
@@ -142,12 +255,14 @@ __global__ __launch_bounds__(threads) void v4_step200_halt_gate_kernel(
         x[i] = h[h_off + i];
     __syncthreads();
     for (int i = t / 32; i < halt_hidden; i += waves) {
-        float a = linear_f32(halt_w + size_t(i) * size_t(halt_dim), x, halt_dim) + halt_w[halt_b0 + i];
+        float a = linear_f32<W96_MALL_COLOR_OPT>(halt_w, size_t(i) * size_t(halt_dim), x, halt_dim) +
+                  v4s_ld_f32<W96_MALL_COLOR_OPT>(halt_w, size_t(halt_b0 + i));
         if (!(t & 31)) mid[i] = silu(a);
     }
     __syncthreads();
     if (t < 32) {
-        float y = linear_f32(halt_w + halt_w2, mid, halt_hidden) + halt_w[halt_b2];
+        float y = linear_f32<W96_MALL_COLOR_OPT>(halt_w, size_t(halt_w2), mid, halt_hidden) +
+                  v4s_ld_f32<W96_MALL_COLOR_OPT>(halt_w, size_t(halt_b2));
         if (t == 0) {
             // Wave-81 Astra §3.2: monotone intersection (active = pre_active & halt_continue).
             // Never overwrite a 0 already set by PreBlock2Gate back to 1.
@@ -168,7 +283,7 @@ __global__ __launch_bounds__(threads) void v4_step200_halt_gate_kernel(
     }
 }
 
-template <bool USE_SILU>
+template <bool USE_SILU, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const uint8_t* mask, const float* z1,
                                                      const float* z2, const float* r1, const float* r2,
                                                      const uint16_t* keep, float* out) {
@@ -205,12 +320,13 @@ __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const ui
         int j = row * 512 + i;
         x[1536 + i] = r2[j] - r1[j];
     }
-    rms(x, 768, sums, w);
-    rms(x + 768, 768, sums, w + 768);
-    rms(x + 1536, 512, sums, w + 1536);
+    rms<W96_MALL_COLOR_OPT>(x, 768, sums, w, 0u);
+    rms<W96_MALL_COLOR_OPT>(x + 768, 768, sums, w, 768u);
+    rms<W96_MALL_COLOR_OPT>(x + 1536, 512, sums, w, 1536u);
     for (int i = t / 32; i < 80; i += waves) {
-        float a = linear(w + dz + i * 768, x, 768) + linear(w + z2w + i * 768, x + 768, 768) +
-                  linear(w + rw + i * 512, x + 1536, 512);
+        float a = linear<W96_MALL_COLOR_OPT>(w, size_t(dz + i * 768), x, 768) +
+                  linear<W96_MALL_COLOR_OPT>(w, size_t(z2w + i * 768), x + 768, 768) +
+                  linear<W96_MALL_COLOR_OPT>(w, size_t(rw + i * 512), x + 1536, 512);
         if (!(t & 31)) mid[i] = USE_SILU ? silu(a) : clamped_relu2_limit(a);
     }
     __syncthreads();
@@ -218,9 +334,9 @@ __global__ __launch_bounds__(threads) void lc_kernel(const uint16_t* w, const ui
 #pragma unroll 1
     for (int i = t; i < 768; i += threads) {
         const size_t j = size_t(row) * 768u + size_t(i);
-        const float a = fp32(w[alpha + i]);
+        const float a = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w, size_t(alpha + i)));
         const float h = __half2float(__ushort_as_half(keep[j]));
-        out[j] = (a == 0.f) ? h : (h + a * dot_bf16_lds<80>(w + up + size_t(i) * 80u, mid));
+        out[j] = (a == 0.f) ? h : (h + a * dot_bf16_lds<80, W96_MALL_COLOR_OPT>(w, size_t(up) + size_t(i) * 80u, mid));
     }
 }
 
@@ -281,7 +397,7 @@ __global__ __launch_bounds__(threads) void depth_contrastive_f32_kernel(
 
 // CD input alignment and optional DH16 logit delta have different inputs and launch points.
 // HAS_BASE=false guarantees compile-time elimination of all base pointer arithmetic/loads (Opus #18 #6).
-template <bool DH, bool HAS_BASE = true>
+template <bool DH, bool HAS_BASE = true, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const uint8_t* mask,
                                                         const float* base, const float* v4, float* out) {
     const int row = blockIdx.x, t = threadIdx.x;
@@ -324,23 +440,24 @@ __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const
         }
     }
     if constexpr (!DH)
-        rms(x, 3072, sums);
+        rms<W96_MALL_COLOR_OPT>(x, 3072, sums);
     else
         __syncthreads();
     for (int i = t / 32; i < rank; i += waves) {
-        float a = linear(w + (DH ? cd_v : 0) + i * 3072, x, 3072);
+        float a = linear<W96_MALL_COLOR_OPT>(w, size_t(DH ? cd_v : 0) + size_t(i) * 3072u, x, 3072);
         if (!(t & 31)) mid[i] = DH ? a : silu(a);
     }
     __syncthreads();
     for (int i = t / 32; i < width; i += waves) {
-        float y = linear(w + (DH ? cd_u : cd_b) + i * rank, mid, rank);
+        float y = linear<W96_MALL_COLOR_OPT>(w, size_t(DH ? cd_u : cd_b) + size_t(i) * size_t(rank), mid, rank);
         if (!(t & 31)) {
             if constexpr (DH)
                 out[i] = y;
             else {
                 const float src = HAS_BASE ? base[i] : v4[i];
                 const float diff = HAS_BASE ? (v4[i] - base[i]) : v4[i];
-                float d = fp32(w[gamma_cd + i]) * y + fp32(w[beta_cd + i]) * diff;
+                float d = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w, size_t(gamma_cd + i))) * y +
+                          fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w, size_t(beta_cd + i))) * diff;
                 out[i] = d == 0.f ? src : src + d;
             }
         }
@@ -349,7 +466,7 @@ __global__ __launch_bounds__(threads) void align_kernel(const uint16_t* w, const
 
 // 2-stage multi-CTA CD-DAB and DH16 kernels (used when scratch_mid != nullptr).
 // Stage 1 computes mid[row, 0..rank-1]; Stage 2 spreads all output dims across CTAs (0 warp reductions).
-template <bool HAS_BASE>
+template <bool HAS_BASE, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void cd_stage1_kernel(const uint16_t* __restrict__ w,
                                                             const uint8_t* __restrict__ mask,
                                                             const float* __restrict__ base,
@@ -370,14 +487,14 @@ __global__ __launch_bounds__(threads) void cd_stage1_kernel(const uint16_t* __re
             x[i] = v4[i];
         }
     }
-    rms(x, 3072, sums);
+    rms<W96_MALL_COLOR_OPT>(x, 3072, sums);
     for (int i = t / 32; i < 64; i += waves) {
-        const float a = linear(w + size_t(i) * 3072u, x, 3072);
+        const float a = linear<W96_MALL_COLOR_OPT>(w, size_t(i) * 3072u, x, 3072);
         if (!(t & 31)) mid_row[i] = silu(a);
     }
 }
 
-template <bool HAS_BASE>
+template <bool HAS_BASE, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void cd_stage2_kernel(const uint16_t* __restrict__ w,
                                                             const uint8_t* __restrict__ mask,
                                                             const float* __restrict__ base,
@@ -398,13 +515,15 @@ __global__ __launch_bounds__(threads) void cd_stage2_kernel(const uint16_t* __re
     __shared__ float s_mid[64];
     if (t < 64) s_mid[t] = scratch_mid[size_t(row) * 64u + size_t(t)];
     __syncthreads();
-    const float y = dot_bf16_lds<64>(w + cd_b + size_t(i) * 64u, s_mid);
+    const float y = dot_bf16_lds<64, W96_MALL_COLOR_OPT>(w, size_t(cd_b) + size_t(i) * 64u, s_mid);
     const float src = HAS_BASE ? base[i] : v4[i];
     const float diff = HAS_BASE ? (v4[i] - base[i]) : v4[i];
-    const float d = fp32(w[gamma_cd + i]) * y + fp32(w[beta_cd + i]) * diff;
+    const float d = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w, size_t(gamma_cd + i))) * y +
+                    fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w, size_t(beta_cd + i))) * diff;
     out[i] = (d == 0.f) ? src : (src + d);
 }
 
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void dh_stage1_kernel(const uint16_t* __restrict__ w,
                                                             const uint8_t* __restrict__ mask,
                                                             const float* __restrict__ mtp,
@@ -417,11 +536,12 @@ __global__ __launch_bounds__(threads) void dh_stage1_kernel(const uint16_t* __re
     for (int i = t; i < 3072; i += threads) x[i] = mtp[i];
     __syncthreads();
     for (int i = t / 32; i < 16; i += waves) {
-        const float a = linear(w + cd_v + size_t(i) * 3072u, x, 3072);
+        const float a = linear<W96_MALL_COLOR_OPT>(w, size_t(cd_v) + size_t(i) * 3072u, x, 3072);
         if (!(t & 31)) mid_row[i] = a;
     }
 }
 
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void dh_stage2_kernel(const uint16_t* __restrict__ w,
                                                             const uint8_t* __restrict__ mask,
                                                             const float* __restrict__ scratch_mid,
@@ -436,7 +556,7 @@ __global__ __launch_bounds__(threads) void dh_stage2_kernel(const uint16_t* __re
     __shared__ float s_mid[16];
     if (t < 16) s_mid[t] = scratch_mid[size_t(row) * 16u + size_t(t)];
     __syncthreads();
-    delta[i] = dot_bf16_lds<16>(w + cd_u + size_t(i) * 16u, s_mid);
+    delta[i] = dot_bf16_lds<16, W96_MALL_COLOR_OPT>(w, size_t(cd_u) + size_t(i) * 16u, s_mid);
 }
 
 // Wave-78 Track 3A (Breakthrough #7): 1-thread WV zero-u32 kernel replacing 4-byte
@@ -519,42 +639,41 @@ __device__ __forceinline__ void w80_wht128_warp_f32(
     v3 = h3 * kW80Wht128R;
 }
 
+template <bool W96_MALL_COLOR_OPT = false>
 __device__ __forceinline__ float w80_linear_bf16_vec4(
-    const uint16_t* __restrict__ w, const float* __restrict__ x, int n, int lane) noexcept {
+    const uint16_t* __restrict__ w_base, size_t w_off, const float* __restrict__ x, int n, int lane) noexcept {
     float sum = 0.f;
-    if (((reinterpret_cast<uintptr_t>(w) & 7u) == 0u) && ((n & 3) == 0)) {
-        const uint2* __restrict__ w4 = reinterpret_cast<const uint2*>(w);
+    if (((reinterpret_cast<uintptr_t>(w_base + w_off) & 7u) == 0u) && ((n & 3) == 0)) {
         const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
         const int n4 = n >> 2;
 #pragma unroll 2
         for (int j = lane; j < n4; j += 32) {
-            const uint2 wv = w4[j];
+            const uint2 wv = v4s_ld_u2<W96_MALL_COLOR_OPT>(w_base, w_off + (static_cast<size_t>(j) << 2));
             const float4 xv = x4[j];
             sum = fmaf(fp32_lo16(wv.x), xv.x, sum);
             sum = fmaf(fp32_hi16(wv.x), xv.y, sum);
             sum = fmaf(fp32_lo16(wv.y), xv.z, sum);
             sum = fmaf(fp32_hi16(wv.y), xv.w, sum);
         }
-    } else if (((reinterpret_cast<uintptr_t>(w) & 3u) == 0u) && ((n & 1) == 0)) {
-        const uint32_t* __restrict__ w2 = reinterpret_cast<const uint32_t*>(w);
+    } else if (((reinterpret_cast<uintptr_t>(w_base + w_off) & 3u) == 0u) && ((n & 1) == 0)) {
         const float2* __restrict__ x2 = reinterpret_cast<const float2*>(x);
         const int n2 = n >> 1;
 #pragma unroll 2
         for (int j = lane; j < n2; j += 32) {
-            const uint32_t wv = w2[j];
+            const uint32_t wv = v4s_ld_u32<W96_MALL_COLOR_OPT>(w_base, w_off + (static_cast<size_t>(j) << 1));
             const float2 xv = x2[j];
             sum = fmaf(fp32_lo16(wv), xv.x, sum);
             sum = fmaf(fp32_hi16(wv), xv.y, sum);
         }
     } else {
         for (int j = lane; j < n; j += 32) {
-            sum = fmaf(fp32(w[j]), x[j], sum);
+            sum = fmaf(fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(w_base, w_off + static_cast<size_t>(j))), x[j], sum);
         }
     }
     return reduce32(sum);
 }
 
-template <bool USE_SILU>
+template <bool USE_SILU, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void w80_v4_lc_rmsnorm_wht128_kernel(
     const uint16_t* __restrict__ pair_w,
     const uint8_t*  __restrict__ mask,
@@ -627,27 +746,27 @@ __global__ __launch_bounds__(threads) void w80_v4_lc_rmsnorm_wht128_kernel(
 
         const float inv0 = s_inv[0], inv1 = s_inv[1], inv2 = s_inv[2];
         for (int i = tid; i < 768; i += threads) {
-            s_x[i]       = s_x[i]       * inv0 * fp32(pair_w[i]);
-            s_x[768 + i] = s_x[768 + i] * inv1 * fp32(pair_w[768 + i]);
+            s_x[i]       = s_x[i]       * inv0 * fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(pair_w, static_cast<size_t>(i)));
+            s_x[768 + i] = s_x[768 + i] * inv1 * fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(pair_w, 768u + static_cast<size_t>(i)));
         }
         for (int i = tid; i < 512; i += threads) {
-            s_x[1536 + i] = s_x[1536 + i] * inv2 * fp32(pair_w[1536 + i]);
+            s_x[1536 + i] = s_x[1536 + i] * inv2 * fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(pair_w, 1536u + static_cast<size_t>(i)));
         }
         __syncthreads();
 
         for (int h = warp; h < 80; h += waves) {
             const float a =
-                w80_linear_bf16_vec4(pair_w + dz  + static_cast<size_t>(h) * 768u, s_x,        768, lane) +
-                w80_linear_bf16_vec4(pair_w + z2w + static_cast<size_t>(h) * 768u, s_x + 768,  768, lane) +
-                w80_linear_bf16_vec4(pair_w + rw  + static_cast<size_t>(h) * 512u, s_x + 1536, 512, lane);
+                w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(pair_w, size_t(dz)  + static_cast<size_t>(h) * 768u, s_x,        768, lane) +
+                w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(pair_w, size_t(z2w) + static_cast<size_t>(h) * 768u, s_x + 768,  768, lane) +
+                w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(pair_w, size_t(rw)  + static_cast<size_t>(h) * 512u, s_x + 1536, 512, lane);
             if (lane == 0) s_mid[h] = USE_SILU ? silu(a) : clamped_relu2_limit(a);
         }
         __syncthreads();
 
         for (int i = tid; i < 768; i += threads) {
-            const float a = fp32(pair_w[alpha + i]);
+            const float a = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(pair_w, size_t(alpha + i)));
             const float h = __half2float(__ushort_as_half(keep_f16[z_off + static_cast<size_t>(i)]));
-            const float y = (a == 0.f) ? h : (h + a * dot_bf16_lds<80>(pair_w + up + static_cast<size_t>(i) * 80u, s_mid));
+            const float y = (a == 0.f) ? h : (h + a * dot_bf16_lds<80, W96_MALL_COLOR_OPT>(pair_w, size_t(up) + static_cast<size_t>(i) * 80u, s_mid));
             s_x[i] = y;
             sq_out = fmaf(y, y, sq_out);
         }
@@ -686,7 +805,7 @@ __global__ __launch_bounds__(threads) void w80_v4_lc_rmsnorm_wht128_kernel(
     }
 }
 
-template <int M_CAP>
+template <int M_CAP, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_mshared_kernel(
     const uint16_t* __restrict__ gate_w,
     const float*    __restrict__ h,
@@ -728,14 +847,13 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_mshared_kernel
         __syncthreads();
     }
 
-    const uint16_t* w_row = gate_w + static_cast<size_t>(hid) * 3076u;
+    const size_t w_row_off = static_cast<size_t>(hid) * 3076u;
     float acc[M_CAP];
 #pragma unroll
     for (int m = 0; m < M_CAP; ++m) acc[m] = 0.f;
 
-    const uint2* __restrict__ w4 = reinterpret_cast<const uint2*>(w_row);
     for (int j = lane; j < 769; j += 32) {
-        const uint2 wv = w4[j];
+        const uint2 wv = v4s_ld_u2<W96_MALL_COLOR_OPT>(gate_w, w_row_off + (static_cast<size_t>(j) << 2));
         const float w0 = fp32_lo16(wv.x);
         const float w1 = fp32_hi16(wv.x);
         const float w2 = fp32_lo16(wv.y);
@@ -752,7 +870,7 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_mshared_kernel
             }
         }
     }
-    const float b1 = fp32(gate_w[gate_bias + hid]);
+    const float b1 = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(gate_w, size_t(gate_bias + hid)));
 #pragma unroll
     for (int m = 0; m < M_CAP; ++m) {
         if (m < M) {
@@ -769,9 +887,9 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_mshared_kernel
 
     if (warp < M) {
         const float* mid_row = scratch_mid + static_cast<size_t>(warp) * 64u;
-        const float y = w80_linear_bf16_vec4(gate_w + gate_out, mid_row, 64, lane) +
-                        fp32(gate_w[gate_out + 64]) +
-                        fp32(gate_w[gate_out + 65]);
+        const float y = w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(gate_w, size_t(gate_out), mid_row, 64, lane) +
+                        fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(gate_w, size_t(gate_out + 64))) +
+                        fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(gate_w, size_t(gate_out + 65)));
         if (lane == 0) {
             const uint8_t active = (sigmoid_stable(y) >= tau) ? 1u : 0u;
             mask_out[warp] = active;
@@ -794,6 +912,7 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_mshared_kernel
 // Wave-82 P1 #3: Single 8-CTA M-shared PreBlock2Gate for M in {5, 6}.
 // Chunks M in tiles of 3 rows (3 * 3076 * 4 = 36,912 B LDS, staying well under 64 KiB)
 // with 0-ULP exact FP32 math and a single cross-CTA arrival barrier.
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_m56_kernel(
     const uint16_t* __restrict__ gate_w,
     const float*    __restrict__ h,
@@ -817,8 +936,8 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_m56_kernel(
     __shared__ float s_red[waves];
     __shared__ int   s_is_last;
 
-    const float b1 = fp32(gate_w[gate_bias + hid]);
-    const uint2* __restrict__ w4 = reinterpret_cast<const uint2*>(gate_w + static_cast<size_t>(hid) * 3076u);
+    const float b1 = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(gate_w, size_t(gate_bias + hid)));
+    const size_t w_row_off = static_cast<size_t>(hid) * 3076u;
 
     for (int m_base = 0; m_base < M; m_base += CHUNK) {
         const int chunk = min(CHUNK, M - m_base);
@@ -845,7 +964,7 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_m56_kernel(
 #pragma unroll
         for (int r = 0; r < CHUNK; ++r) acc[r] = 0.f;
         for (int j = lane; j < 769; j += 32) {
-            const uint2 wv = w4[j];
+            const uint2 wv = v4s_ld_u2<W96_MALL_COLOR_OPT>(gate_w, w_row_off + (static_cast<size_t>(j) << 2));
             const float w0 = fp32_lo16(wv.x);
             const float w1 = fp32_hi16(wv.x);
             const float w2 = fp32_lo16(wv.y);
@@ -879,9 +998,9 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_m56_kernel(
 
     if (warp < M) {
         const float* mid_row = scratch_mid + static_cast<size_t>(warp) * 64u;
-        const float y = w80_linear_bf16_vec4(gate_w + gate_out, mid_row, 64, lane) +
-                        fp32(gate_w[gate_out + 64]) +
-                        fp32(gate_w[gate_out + 65]);
+        const float y = w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(gate_w, size_t(gate_out), mid_row, 64, lane) +
+                        fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(gate_w, size_t(gate_out + 64))) +
+                        fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(gate_w, size_t(gate_out + 65)));
         if (lane == 0) {
             const uint8_t active = (sigmoid_stable(y) >= tau) ? 1u : 0u;
             mask_out[warp] = active;
@@ -901,7 +1020,7 @@ __global__ __launch_bounds__(threads) void w80_v4_gate_early_stop_m56_kernel(
     }
 }
 
-template <bool HAS_BASE>
+template <bool HAS_BASE, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(threads) void w80_v4_cd_dab_fused_kernel(
     const uint16_t* __restrict__ cd_w,
     const uint8_t*  __restrict__ mask,
@@ -949,16 +1068,17 @@ __global__ __launch_bounds__(threads) void w80_v4_cd_dab_fused_kernel(
     __syncthreads();
 
     for (int r = warp; r < 64; r += waves) {
-        const float a = w80_linear_bf16_vec4(cd_w + static_cast<size_t>(r) * 3072u, s_x, 3072, lane);
+        const float a = w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(cd_w, static_cast<size_t>(r) * 3072u, s_x, 3072, lane);
         if (lane == 0) s_mid[r] = silu(a);
     }
     __syncthreads();
 
     for (int i = tid; i < 3072; i += threads) {
-        const float y = dot_bf16_lds<64>(cd_w + cd_b + static_cast<size_t>(i) * 64u, s_mid);
+        const float y = dot_bf16_lds<64, W96_MALL_COLOR_OPT>(cd_w, size_t(cd_b) + static_cast<size_t>(i) * 64u, s_mid);
         const float src = HAS_BASE ? base[i] : v4[i];
         const float diff = HAS_BASE ? (v4[i] - base[i]) : v4[i];
-        const float d = fp32(cd_w[gamma_cd + i]) * y + fp32(cd_w[beta_cd + i]) * diff;
+        const float d = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(cd_w, size_t(gamma_cd + i))) * y +
+                        fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(cd_w, size_t(beta_cd + i))) * diff;
         out[i] = (d == 0.f) ? src : (src + d);
     }
 }
@@ -966,8 +1086,12 @@ __global__ __launch_bounds__(threads) void w80_v4_cd_dab_fused_kernel(
 
 void launch_gate(const uint16_t* blob, int m, const float* h, const float* scalars, float tau, uint8_t* mask,
                  cudaStream_t stream) {
-    if (m > 0)
-        gate_kernel<false, false><<<m, threads, 0, stream>>>(blob, h, scalars, tau, nullptr, mask, nullptr);
+    if (m <= 0) return;
+    if (v4s_w96_mall_color_opt_enabled()) {
+        gate_kernel<false, false, true><<<m, threads, 0, stream>>>(blob, h, scalars, tau, nullptr, mask, nullptr);
+    } else {
+        gate_kernel<false, false, false><<<m, threads, 0, stream>>>(blob, h, scalars, tau, nullptr, mask, nullptr);
+    }
 }
 void launch_gate_masked(const uint16_t* blob, int m, const float* h, const float* scalars, float tau,
                         const uint8_t* in_mask, uint8_t* out_mask, int* d_any_active, cudaStream_t stream) {
@@ -979,13 +1103,16 @@ void launch_gate_masked(const uint16_t* blob, int m, const float* h, const float
         return;
     }
     if (!blob || !h || !out_mask) return;
+    const bool w96 = v4s_w96_mall_color_opt_enabled();
     if (m == 1) {
-        gate_kernel<true, true><<<1, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
+        if (w96) gate_kernel<true, true, true><<<1, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
+        else     gate_kernel<true, true, false><<<1, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
     } else {
         if (d_any_active != nullptr) {
             v4_zero_u32_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<uint32_t*>(d_any_active), 1);
         }
-        gate_kernel<true, false><<<m, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
+        if (w96) gate_kernel<true, false, true><<<m, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
+        else     gate_kernel<true, false, false><<<m, threads, 0, stream>>>(blob, h, scalars, tau, in_mask, out_mask, d_any_active);
     }
 }
 void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, float tau,
@@ -998,27 +1125,30 @@ void launch_v4_step200_halt_gate(const float* halt_w, int m, const float* h, flo
         return;
     }
     if (!halt_w || !h || !mask) return;
+    const bool w96 = v4s_w96_mall_color_opt_enabled();
     if (m == 1) {
-        v4_step200_halt_gate_kernel<true><<<1, threads, 0, stream>>>(
-            halt_w, h, tau, mask, d_any_active, d_prob_out);
+        if (w96) v4_step200_halt_gate_kernel<true, true><<<1, threads, 0, stream>>>(halt_w, h, tau, mask, d_any_active, d_prob_out);
+        else     v4_step200_halt_gate_kernel<true, false><<<1, threads, 0, stream>>>(halt_w, h, tau, mask, d_any_active, d_prob_out);
     } else {
         if (d_any_active != nullptr) {
             v4_zero_u32_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<uint32_t*>(d_any_active), 1);
         }
-        v4_step200_halt_gate_kernel<false><<<m, threads, 0, stream>>>(
-            halt_w, h, tau, mask, d_any_active, d_prob_out);
+        if (w96) v4_step200_halt_gate_kernel<false, true><<<m, threads, 0, stream>>>(halt_w, h, tau, mask, d_any_active, d_prob_out);
+        else     v4_step200_halt_gate_kernel<false, false><<<m, threads, 0, stream>>>(halt_w, h, tau, mask, d_any_active, d_prob_out);
     }
 }
 void launch_lc(const uint16_t* blob, int m, int pair, const uint8_t* mask, const float* z1, const float* z2,
                const float* r1, const float* r2, const uint16_t* keep, float* out, cudaStream_t stream,
                bool use_silu) {
     if (m <= 0 || unsigned(pair) >= 8) return;
+    const uint16_t* pw = blob + lc_offset + pair * pair_size;
+    const bool w96 = v4s_w96_mall_color_opt_enabled();
     if (use_silu) {
-        lc_kernel<true><<<m, threads, 0, stream>>>(blob + lc_offset + pair * pair_size, mask, z1, z2, r1, r2,
-                                                   keep, out);
+        if (w96) lc_kernel<true, true><<<m, threads, 0, stream>>>(pw, mask, z1, z2, r1, r2, keep, out);
+        else     lc_kernel<true, false><<<m, threads, 0, stream>>>(pw, mask, z1, z2, r1, r2, keep, out);
     } else {
-        lc_kernel<false><<<m, threads, 0, stream>>>(blob + lc_offset + pair * pair_size, mask, z1, z2, r1, r2,
-                                                    keep, out);
+        if (w96) lc_kernel<false, true><<<m, threads, 0, stream>>>(pw, mask, z1, z2, r1, r2, keep, out);
+        else     lc_kernel<false, false><<<m, threads, 0, stream>>>(pw, mask, z1, z2, r1, r2, keep, out);
     }
 }
 void launch_depth_contrastive_f32(const float* z_base, const float* z_deep, float* z_out,
@@ -1032,34 +1162,54 @@ void launch_cd(const uint16_t* blob, int m, const uint8_t* mask, const float* ba
                float* out, cudaStream_t stream, float* scratch_mid) {
     if (m <= 0 || !blob || !v4 || !out) return;
     const uint16_t* w = blob + cd_offset;
+    const bool w96 = v4s_w96_mall_color_opt_enabled();
     if (scratch_mid != nullptr && m <= 65535) {
         const dim3 grid2(3072 / threads, static_cast<unsigned>(m));
         if (base != nullptr) {
-            cd_stage1_kernel<true><<<m, threads, 0, stream>>>(w, mask, base, v4, scratch_mid);
-            cd_stage2_kernel<true><<<grid2, threads, 0, stream>>>(w, mask, base, v4, scratch_mid, out);
+            if (w96) {
+                cd_stage1_kernel<true, true><<<m, threads, 0, stream>>>(w, mask, base, v4, scratch_mid);
+                cd_stage2_kernel<true, true><<<grid2, threads, 0, stream>>>(w, mask, base, v4, scratch_mid, out);
+            } else {
+                cd_stage1_kernel<true, false><<<m, threads, 0, stream>>>(w, mask, base, v4, scratch_mid);
+                cd_stage2_kernel<true, false><<<grid2, threads, 0, stream>>>(w, mask, base, v4, scratch_mid, out);
+            }
         } else {
-            cd_stage1_kernel<false><<<m, threads, 0, stream>>>(w, mask, nullptr, v4, scratch_mid);
-            cd_stage2_kernel<false><<<grid2, threads, 0, stream>>>(w, mask, nullptr, v4, scratch_mid, out);
+            if (w96) {
+                cd_stage1_kernel<false, true><<<m, threads, 0, stream>>>(w, mask, nullptr, v4, scratch_mid);
+                cd_stage2_kernel<false, true><<<grid2, threads, 0, stream>>>(w, mask, nullptr, v4, scratch_mid, out);
+            } else {
+                cd_stage1_kernel<false, false><<<m, threads, 0, stream>>>(w, mask, nullptr, v4, scratch_mid);
+                cd_stage2_kernel<false, false><<<grid2, threads, 0, stream>>>(w, mask, nullptr, v4, scratch_mid, out);
+            }
         }
         return;
     }
     if (base != nullptr) {
-        align_kernel<false, true><<<m, threads, 0, stream>>>(w, mask, base, v4, out);
+        if (w96) align_kernel<false, true, true><<<m, threads, 0, stream>>>(w, mask, base, v4, out);
+        else     align_kernel<false, true, false><<<m, threads, 0, stream>>>(w, mask, base, v4, out);
     } else {
-        align_kernel<false, false><<<m, threads, 0, stream>>>(w, mask, nullptr, v4, out);
+        if (w96) align_kernel<false, false, true><<<m, threads, 0, stream>>>(w, mask, nullptr, v4, out);
+        else     align_kernel<false, false, false><<<m, threads, 0, stream>>>(w, mask, nullptr, v4, out);
     }
 }
 void launch_dh(const uint16_t* blob, int m, const uint8_t* mask, const float* mtp, float* delta,
                cudaStream_t stream, float* scratch_mid) {
     if (m <= 0 || !blob || !mtp || !delta) return;
     const uint16_t* w = blob + cd_offset;
+    const bool w96 = v4s_w96_mall_color_opt_enabled();
     if (scratch_mid != nullptr && m <= 65535) {
         const dim3 grid2(16384 / threads, static_cast<unsigned>(m));
-        dh_stage1_kernel<<<m, threads, 0, stream>>>(w, mask, mtp, scratch_mid);
-        dh_stage2_kernel<<<grid2, threads, 0, stream>>>(w, mask, scratch_mid, delta);
+        if (w96) {
+            dh_stage1_kernel<true><<<m, threads, 0, stream>>>(w, mask, mtp, scratch_mid);
+            dh_stage2_kernel<true><<<grid2, threads, 0, stream>>>(w, mask, scratch_mid, delta);
+        } else {
+            dh_stage1_kernel<false><<<m, threads, 0, stream>>>(w, mask, mtp, scratch_mid);
+            dh_stage2_kernel<false><<<grid2, threads, 0, stream>>>(w, mask, scratch_mid, delta);
+        }
         return;
     }
-    align_kernel<true, true><<<m, threads, 0, stream>>>(w, mask, mtp, nullptr, delta);
+    if (w96) align_kernel<true, true, true><<<m, threads, 0, stream>>>(w, mask, mtp, nullptr, delta);
+    else     align_kernel<true, true, false><<<m, threads, 0, stream>>>(w, mask, mtp, nullptr, delta);
 }
 
 void launch_w80_lc_rmsnorm_wht128(
@@ -1072,14 +1222,27 @@ void launch_w80_lc_rmsnorm_wht128(
     if (m <= 0 || unsigned(pair) >= 8u || !blob || !z1 || !z2 || !r1 || !r2 ||
         !keep_f16 || !routed_norm || !routed_suh || !x_rot_out) return;
     const uint16_t* pair_w = blob + lc_offset + static_cast<size_t>(pair) * pair_size;
+    const bool w96 = v4s_w96_mall_color_opt_enabled();
     if (use_silu) {
-        w80_detail::w80_v4_lc_rmsnorm_wht128_kernel<true><<<m, threads, 0, stream>>>(
-            pair_w, mask, z1, z2, r1, r2, keep_f16, routed_norm, routed_suh,
-            x_rot_out, eps, d_early_stop);
+        if (w96) {
+            w80_detail::w80_v4_lc_rmsnorm_wht128_kernel<true, true><<<m, threads, 0, stream>>>(
+                pair_w, mask, z1, z2, r1, r2, keep_f16, routed_norm, routed_suh,
+                x_rot_out, eps, d_early_stop);
+        } else {
+            w80_detail::w80_v4_lc_rmsnorm_wht128_kernel<true, false><<<m, threads, 0, stream>>>(
+                pair_w, mask, z1, z2, r1, r2, keep_f16, routed_norm, routed_suh,
+                x_rot_out, eps, d_early_stop);
+        }
     } else {
-        w80_detail::w80_v4_lc_rmsnorm_wht128_kernel<false><<<m, threads, 0, stream>>>(
-            pair_w, mask, z1, z2, r1, r2, keep_f16, routed_norm, routed_suh,
-            x_rot_out, eps, d_early_stop);
+        if (w96) {
+            w80_detail::w80_v4_lc_rmsnorm_wht128_kernel<false, true><<<m, threads, 0, stream>>>(
+                pair_w, mask, z1, z2, r1, r2, keep_f16, routed_norm, routed_suh,
+                x_rot_out, eps, d_early_stop);
+        } else {
+            w80_detail::w80_v4_lc_rmsnorm_wht128_kernel<false, false><<<m, threads, 0, stream>>>(
+                pair_w, mask, z1, z2, r1, r2, keep_f16, routed_norm, routed_suh,
+                x_rot_out, eps, d_early_stop);
+        }
     }
 }
 
@@ -1091,12 +1254,23 @@ void launch_w80_gate_early_stop_mshared(
 {
     if (!blob || !h || !scratch_mid || !scratch_done || !mask_out) return;
     const auto route = hf::m56::resolve_v4_gate_route(m, true, true, hf::m56::m56_fast_path_enabled());
+    const bool w96 = v4s_w96_mall_color_opt_enabled();
     if (route == hf::m56::V4GateRoute::MShared4) {
-        w80_detail::w80_v4_gate_early_stop_mshared_kernel<4><<<8, threads, 0, stream>>>(
-            blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+        if (w96) {
+            w80_detail::w80_v4_gate_early_stop_mshared_kernel<4, true><<<8, threads, 0, stream>>>(
+                blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+        } else {
+            w80_detail::w80_v4_gate_early_stop_mshared_kernel<4, false><<<8, threads, 0, stream>>>(
+                blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+        }
     } else if (route == hf::m56::V4GateRoute::MShared56) {
-        w80_detail::w80_v4_gate_early_stop_m56_kernel<<<8, threads, 0, stream>>>(
-            blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+        if (w96) {
+            w80_detail::w80_v4_gate_early_stop_m56_kernel<true><<<8, threads, 0, stream>>>(
+                blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+        } else {
+            w80_detail::w80_v4_gate_early_stop_m56_kernel<false><<<8, threads, 0, stream>>>(
+                blob, h, scalars, tau, m, scratch_mid, scratch_done, mask_out, d_early_stop, counters);
+        }
     }
 }
 
@@ -1107,10 +1281,13 @@ void launch_w80_cd_dab_fused(
 {
     if (m <= 0 || !blob || !v4 || !out) return;
     const uint16_t* cd_w = blob + cd_offset;
+    const bool w96 = v4s_w96_mall_color_opt_enabled();
     if (base != nullptr) {
-        w80_detail::w80_v4_cd_dab_fused_kernel<true><<<m, threads, 0, stream>>>(cd_w, mask, base, v4, out);
+        if (w96) w80_detail::w80_v4_cd_dab_fused_kernel<true, true><<<m, threads, 0, stream>>>(cd_w, mask, base, v4, out);
+        else     w80_detail::w80_v4_cd_dab_fused_kernel<true, false><<<m, threads, 0, stream>>>(cd_w, mask, base, v4, out);
     } else {
-        w80_detail::w80_v4_cd_dab_fused_kernel<false><<<m, threads, 0, stream>>>(cd_w, mask, nullptr, v4, out);
+        if (w96) w80_detail::w80_v4_cd_dab_fused_kernel<false, true><<<m, threads, 0, stream>>>(cd_w, mask, nullptr, v4, out);
+        else     w80_detail::w80_v4_cd_dab_fused_kernel<false, false><<<m, threads, 0, stream>>>(cd_w, mask, nullptr, v4, out);
     }
 }
 } // namespace hf::nemochonk::v4_speed
