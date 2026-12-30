@@ -1278,6 +1278,26 @@ void launch_mflashkv_gpu_dequant_k4v2_to_bf16(
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr);
 
+// Wave-97 T1: HSR strictly VRAM-resident current-epoch top-K selector.
+// Scans mFlashKV-GPU tags/meta purely in VRAM (0 PCIe reads, 0 indexer GEMMs,
+// 0 mutable globals), prioritizing sinks [0..256), recent local window, and
+// other cached hot needles while honoring optional SA-HCB cycle-span mask
+// [mask_lo, mask_hi). Returns count = 0 if force_miss != 0 or epoch == 0.
+void launch_mflashkv_gpu_build_hsr_resident_topk(
+    const MFlashKvGpuSlab& slab,
+    uint32_t layer_id,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int host_past_len,
+    int M,
+    int topk_cap,
+    int local_window,
+    int32_t mask_lo,
+    int32_t mask_hi,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
 #endif // runtime declarations
 
 } // namespace mflashkv_gpu

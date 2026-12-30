@@ -68,6 +68,10 @@ inline constexpr double kDefaultEnvDelta = 0.05;
 inline constexpr uint32_t kDefaultMaxMergeRun = 4096u;
 inline constexpr float kLogmTombstoneBias = -std::numeric_limits<float>::infinity();
 inline constexpr int32_t kLogmCanonKeep = -1;
+inline constexpr uint32_t kAvDefaultMCap = 2u;
+inline constexpr double kAvDefaultEnvDelta = 0.05;
+inline constexpr uint32_t kAvCompactSigDim = 8u;              // 8 band-pooled FP16 values = 16 B/cell/layer
+inline constexpr std::size_t kAvMaxTrackedAliases = 1024u;  // <= 8 KiB bounded 1-hop alias table
 
 // Exact EDEN-unbiased Lloyd-Max codebooks matching nemochonk_kernels.cu (0-bit ABI change).
 inline constexpr float kEdenLloydMax2b[4] = {
@@ -1019,6 +1023,542 @@ struct MergedNoPeDsaKv {
     }
     return MergeStatus::Ok;
 }
+
+// ============================================================================
+// Wave-97: Invention AV (AV-BackSub) — Multi-Turn Playwright Visual-Diff Merge
+// ============================================================================
+// Composes directly on top of Wave-95 Invention X's d_kv_logm_bias_ and d_kv_logm_canon_
+// buffers (0 B new VRAM, 0 new GPU kernels):
+//   - Turn t (newest screenshot) stays 100% FRESH (0.000 forward deletion, 0.000000 px drift).
+//   - Unchanged (r, c) patches in Turn t-1 are tombstoned (-inf bias) and redirected to
+//     Turn t's live canonical slot, transferring multiplicity m_new = min(m_cap, m_t + m_{t-1})
+//     with m_cap = 2 default (prevents static chrome/navbar logit over-weighting over 20+ turns).
+//   - Preserves [IMG_BREAK]=12, [IMG_END]=13, text tokens, and all changed (r, c) regions verbatim.
+//   - Strict fail-closed on resized frames (grid_rows/grid_cols mismatch), invalid metadata,
+//     disabled flags, and reset/truncate/load transitions.
+
+struct AvBackSubConfig {
+    bool enabled = false;
+    double av_delta = kAvDefaultEnvDelta;  // clamped to [0.0, kSafeDeltaMax=0.05]
+    uint32_t m_cap = kAvDefaultMCap;       // 2u default; 0u = unbounded lossless (Theorem AV1)
+
+    [[nodiscard]] constexpr bool is_valid() const noexcept {
+        return is_finite_double(av_delta) && av_delta >= kSafeDeltaMin && av_delta <= kSafeDeltaMax;
+    }
+};
+
+struct AvFrameMeta {
+    int32_t grid_rows = 0;
+    int32_t grid_cols = 0;
+    int32_t num_layers = 0;
+    int32_t span_start = 0;
+    int32_t span_len = 0;
+    int32_t span_base = 0;
+    int32_t span_width = 0;
+    std::vector<int32_t> img_pos;                 // [n_cells] strictly ascending [IMG]=10 positions
+    std::vector<uint64_t> patch_key_hash;         // [num_layers * n_cells]
+    std::vector<uint16_t> patch_compact_fp16;     // [num_layers * n_cells * kAvCompactSigDim]
+    std::vector<uint16_t> cell_mult;              // [num_layers * n_cells]
+    std::vector<int32_t> cell_canon_slot;         // [num_layers * n_cells] effective live slot
+
+    [[nodiscard]] bool empty() const noexcept {
+        return grid_rows <= 0 || grid_cols <= 0 || num_layers <= 0 || img_pos.empty();
+    }
+
+    [[nodiscard]] std::size_t n_cells() const noexcept {
+        return img_pos.size();
+    }
+
+    [[nodiscard]] std::size_t host_bytes() const noexcept {
+        return sizeof(*this) +
+               img_pos.size() * sizeof(int32_t) +
+               patch_key_hash.size() * sizeof(uint64_t) +
+               patch_compact_fp16.size() * sizeof(uint16_t) +
+               cell_mult.size() * sizeof(uint16_t) +
+               cell_canon_slot.size() * sizeof(int32_t);
+    }
+
+    void clear() noexcept {
+        grid_rows = 0;
+        grid_cols = 0;
+        num_layers = 0;
+        span_start = 0;
+        span_len = 0;
+        span_base = 0;
+        span_width = 0;
+        img_pos.clear();
+        patch_key_hash.clear();
+        patch_compact_fp16.clear();
+        cell_mult.clear();
+        cell_canon_slot.clear();
+    }
+
+    void prepare(int32_t rows, int32_t cols, int32_t layers,
+                 int32_t s_start, int32_t s_len,
+                 const std::vector<int32_t>& positions) {
+        clear();
+        if (rows <= 0 || cols <= 0 || layers <= 0 || positions.empty()) return;
+        const std::size_t cells = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+        if (cells != positions.size()) return;
+        const std::size_t nl = static_cast<std::size_t>(layers);
+        if (cells > std::numeric_limits<std::size_t>::max() / nl) return;
+        const std::size_t tot = nl * cells;
+        if (tot > std::numeric_limits<std::size_t>::max() / kAvCompactSigDim) return;
+
+        grid_rows = rows;
+        grid_cols = cols;
+        num_layers = layers;
+        span_start = s_start;
+        span_len = s_len;
+        span_base = positions.front();
+        span_width = positions.back() + 1 - span_base;
+        img_pos = positions;
+        patch_key_hash.assign(tot, 0u);
+        patch_compact_fp16.assign(tot * kAvCompactSigDim, 0u);
+        cell_mult.assign(tot, 1u);
+        cell_canon_slot.assign(tot, -1);
+    }
+};
+
+struct AvRedirectPatch {
+    int32_t pos = -1;
+    float new_bias = 0.0f;
+    int32_t new_canon = kLogmCanonKeep;
+};
+
+struct AvBackSubStats {
+    std::size_t grid_cells = 0u;
+    std::size_t subsumed_prev_anchors = 0u;
+    std::size_t subsumed_prev_cells = 0u;
+    std::size_t kept_prev_anchors = 0u;
+    std::size_t cur_active_anchors = 0u;
+    std::size_t cur_img_tokens = 0u;
+    uint32_t max_multiplicity_seen = 1u;
+    bool skipped_resize_mismatch = false;
+    bool skipped_invalid_meta = false;
+};
+
+namespace detail {
+
+[[nodiscard]] inline uint64_t av_hash_row_256(const uint8_t row[kK4V2RowStrideBytes]) noexcept {
+    // 64-bit FNV-1a mixed with SplitMix64 finalizer over the full 256-byte row.
+    uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0u; i < kK4V2RowStrideBytes; ++i) {
+        h ^= static_cast<uint64_t>(row[i]);
+        h *= 1099511628211ULL;
+    }
+    h ^= (h >> 30);
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= (h >> 27);
+    h *= 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
+}
+
+inline void av_compute_compact_sig_fp16(
+    const float k_vec[kNoPeDsaHeadDim],
+    uint16_t sig_out[kAvCompactSigDim]) noexcept {
+    constexpr uint32_t kBand = kNoPeDsaHeadDim / kAvCompactSigDim;  // 32 dims/band
+    for (uint32_t b = 0u; b < kAvCompactSigDim; ++b) {
+        double acc = 0.0;
+        const uint32_t base = b * kBand;
+        for (uint32_t i = 0u; i < kBand; ++i) {
+            acc += static_cast<double>(k_vec[base + i]);
+        }
+        sig_out[b] = logm_f32_to_fp16_rne(static_cast<float>(acc / static_cast<double>(kBand)));
+    }
+}
+
+[[nodiscard]] inline bool av_compact_sig_match(
+    const uint16_t a[kAvCompactSigDim],
+    const uint16_t b[kAvCompactSigDim],
+    double av_delta) noexcept {
+    if (av_delta == 0.0) {
+        return std::memcmp(a, b, kAvCompactSigDim * sizeof(uint16_t)) == 0;
+    }
+    double d2 = 0.0;
+    for (uint32_t i = 0u; i < kAvCompactSigDim; ++i) {
+        const double diff = static_cast<double>(logm_fp16_to_f32(a[i])) -
+                            static_cast<double>(logm_fp16_to_f32(b[i]));
+        d2 += diff * diff;
+    }
+    return d2 <= av_delta * av_delta;
+}
+
+[[nodiscard]] inline bool av_kv_rows_match(
+    const uint8_t prev_row[kK4V2RowStrideBytes],
+    const uint8_t cur_row[kK4V2RowStrideBytes],
+    bool eden_unbiased,
+    double av_delta) noexcept {
+    if (std::memcmp(prev_row, cur_row, kK4V2RowStrideBytes) == 0) {
+        return true;
+    }
+    if (av_delta <= 0.0) {
+        return false;
+    }
+    float pk[kNoPeDsaHeadDim], pv[kNoPeDsaHeadDim];
+    float ck[kNoPeDsaHeadDim], cv[kNoPeDsaHeadDim];
+    const bool ok_p = eden_unbiased ? unpack_k4v2_eden_row_256(prev_row, pk, pv)
+                                    : unpack_k4v2_uniform_row_256(prev_row, pk, pv);
+    const bool ok_c = eden_unbiased ? unpack_k4v2_eden_row_256(cur_row, ck, cv)
+                                    : unpack_k4v2_uniform_row_256(cur_row, ck, cv);
+    if (!ok_p || !ok_c) {
+        return false;
+    }
+    double dk2 = 0.0;
+    double dv2 = 0.0;
+    for (uint32_t d = 0u; d < kNoPeDsaHeadDim; ++d) {
+        const double dk = static_cast<double>(pk[d]) - static_cast<double>(ck[d]);
+        const double dv = static_cast<double>(pv[d]) - static_cast<double>(cv[d]);
+        dk2 += dk * dk;
+        dv2 += dv * dv;
+    }
+    const double d2_lim = av_delta * av_delta;
+    return (dk2 <= d2_lim) && (dv2 <= d2_lim);
+}
+
+[[nodiscard]] inline uint32_t av_bias_to_mult(float bias) noexcept {
+    if (!std::isfinite(bias) || bias <= 0.0f) return 1u;
+    const double m = std::exp(static_cast<double>(bias));
+    if (!std::isfinite(m) || m < 1.0) return 1u;
+    const double clamped = std::min(m, 65535.0);
+    return static_cast<uint32_t>(std::max<long>(1L, std::lround(clamped)));
+}
+
+[[nodiscard]] inline uint32_t av_combine_mult(uint32_t m_cur, uint32_t m_prev, uint32_t m_cap) noexcept {
+    const uint64_t sum = static_cast<uint64_t>(std::max(1u, m_cur)) +
+                         static_cast<uint64_t>(std::max(1u, m_prev));
+    if (m_cap == 0u) {
+        return static_cast<uint32_t>(std::min<uint64_t>(sum, 65535ULL));
+    }
+    // Preserve intra-frame Invention X multiplicity if m_cur already exceeds m_cap;
+    // cap cross-turn accumulation strictly at m_cap (default 2).
+    if (m_cur >= m_cap) {
+        return m_cur;
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(sum, static_cast<uint64_t>(m_cap)));
+}
+
+}  // namespace detail
+
+class AvBackSubSession {
+public:
+    struct AliasLink {
+        int32_t old_pos = -1;
+        int32_t target_pos = -1;
+    };
+
+    void clear() noexcept {
+        prev_.clear();
+        for (auto& v : aliases_) v.clear();
+        aliases_.clear();
+        total_subsumed_anchors_ = 0u;
+        total_turns_processed_ = 0u;
+        total_resize_resets_ = 0u;
+    }
+
+    [[nodiscard]] bool has_prev_frame() const noexcept { return !prev_.empty(); }
+    [[nodiscard]] const AvFrameMeta& prev_frame() const noexcept { return prev_; }
+    [[nodiscard]] uint64_t total_subsumed_anchors() const noexcept { return total_subsumed_anchors_; }
+    [[nodiscard]] uint64_t total_turns_processed() const noexcept { return total_turns_processed_; }
+    [[nodiscard]] uint64_t total_resize_resets() const noexcept { return total_resize_resets_; }
+
+    [[nodiscard]] std::size_t host_memory_bytes() const noexcept {
+        std::size_t alias_bytes = 0u;
+        for (const auto& v : aliases_) alias_bytes += v.size() * sizeof(AliasLink);
+        return sizeof(*this) + prev_.host_bytes() + alias_bytes;
+    }
+
+    void commit_frame(AvFrameMeta&& next_frame, bool had_resize_reset = false) {
+        if (had_resize_reset) {
+            ++total_resize_resets_;
+            for (auto& v : aliases_) v.clear();
+        }
+        prev_ = std::move(next_frame);
+        if (prev_.num_layers > 0 && aliases_.size() != static_cast<std::size_t>(prev_.num_layers)) {
+            aliases_.assign(static_cast<std::size_t>(prev_.num_layers), {});
+        }
+        ++total_turns_processed_;
+    }
+
+    // Apply AV-BackSub for a single NoPE-DSA layer `qo` on top of Turn t's already-prefilled
+    // (and optionally Invention-X intra-merged) K4V2/EDEN KV + bias + canon arrays.
+    // Turn t's K/V bytes and cur_span_canon are NEVER modified (0.000 forward deletion, 0.0 px drift).
+    [[nodiscard]] MergeStatus apply_turn_backsub_layer(
+        int qo,
+        const AvBackSubConfig& cfg,
+        int32_t grid_rows,
+        int32_t grid_cols,
+        int32_t cur_span_start,
+        int32_t cur_span_len,
+        const std::vector<int32_t>& cur_img_pos,
+        const uint8_t* cur_span_kv,
+        float* cur_span_bias,
+        const int32_t* cur_span_canon,
+        const uint8_t* prev_span_kv,
+        float* prev_span_bias,
+        int32_t* prev_span_canon,
+        bool eden_unbiased,
+        AvFrameMeta& next_frame_io,
+        std::vector<AvRedirectPatch>& out_extra_chain_patches,
+        AvBackSubStats* out_stats = nullptr) {
+        if (out_stats != nullptr) *out_stats = AvBackSubStats{};
+        out_extra_chain_patches.clear();
+        if (!cfg.enabled) return MergeStatus::Ok;
+        if (!cfg.is_valid()) return MergeStatus::ErrInvalidDelta;
+        if (qo < 0 || next_frame_io.num_layers <= 0 || qo >= next_frame_io.num_layers) {
+            return MergeStatus::ErrInvalidShape;
+        }
+        if (grid_rows <= 0 || grid_cols <= 0 || cur_img_pos.empty()) {
+            if (out_stats != nullptr) out_stats->skipped_invalid_meta = true;
+            return MergeStatus::ErrInvalidShape;
+        }
+        const std::size_t n_cells = static_cast<std::size_t>(grid_rows) * static_cast<std::size_t>(grid_cols);
+        if (n_cells != cur_img_pos.size() || cur_span_kv == nullptr ||
+            cur_span_bias == nullptr || cur_span_canon == nullptr) {
+            if (out_stats != nullptr) out_stats->skipped_invalid_meta = true;
+            return MergeStatus::ErrInvalidShape;
+        }
+        for (std::size_t i = 0u; i < n_cells; ++i) {
+            if (cur_img_pos[i] < 0 || (i > 0u && cur_img_pos[i] <= cur_img_pos[i - 1u])) {
+                if (out_stats != nullptr) out_stats->skipped_invalid_meta = true;
+                return MergeStatus::ErrInvalidShape;
+            }
+        }
+        if (next_frame_io.empty()) {
+            next_frame_io.prepare(grid_rows, grid_cols, next_frame_io.num_layers,
+                                  cur_span_start, cur_span_len, cur_img_pos);
+        }
+        if (next_frame_io.grid_rows != grid_rows || next_frame_io.grid_cols != grid_cols ||
+            next_frame_io.n_cells() != n_cells) {
+            if (out_stats != nullptr) out_stats->skipped_invalid_meta = true;
+            return MergeStatus::ErrInvalidShape;
+        }
+
+        const std::size_t l = static_cast<std::size_t>(qo);
+        const std::size_t l_off = l * n_cells;
+        const int32_t cur_base = cur_img_pos.front();
+        const int32_t cur_width = cur_img_pos.back() + 1 - cur_base;
+
+        // Snapshot Turn t's per-cell metadata (NEVER mutates cur_span_kv or cur_span_canon).
+        std::vector<int32_t> cur_eff_slots(n_cells, -1);
+        std::vector<uint32_t> cur_anchor_mult(static_cast<std::size_t>(cur_width), 1u);
+        std::vector<uint8_t> cur_is_active_anchor(static_cast<std::size_t>(cur_width), 0u);
+        float k_tmp[kNoPeDsaHeadDim], v_tmp[kNoPeDsaHeadDim];
+        std::size_t cur_active_count = 0u;
+
+        for (std::size_t idx = 0u; idx < n_cells; ++idx) {
+            const int32_t pos = cur_img_pos[idx];
+            const int32_t rel = pos - cur_base;
+            if (rel < 0 || rel >= cur_width) return MergeStatus::ErrInvalidShape;
+            const uint8_t* row = cur_span_kv + static_cast<std::size_t>(rel) * kK4V2RowStrideBytes;
+            next_frame_io.patch_key_hash[l_off + idx] = detail::av_hash_row_256(row);
+            const bool unpack_ok = eden_unbiased ? unpack_k4v2_eden_row_256(row, k_tmp, v_tmp)
+                                                 : unpack_k4v2_uniform_row_256(row, k_tmp, v_tmp);
+            if (!unpack_ok) {
+                return MergeStatus::ErrNonFiniteInput;
+            }
+            detail::av_compute_compact_sig_fp16(
+                k_tmp, next_frame_io.patch_compact_fp16.data() + (l_off + idx) * kAvCompactSigDim);
+
+            const int32_t c_slot = (cur_span_canon[rel] >= 0) ? cur_span_canon[rel] : pos;
+            cur_eff_slots[idx] = c_slot;
+            next_frame_io.cell_canon_slot[l_off + idx] = c_slot;
+            if (c_slot >= cur_base && c_slot < cur_base + cur_width) {
+                const int32_t crel = c_slot - cur_base;
+                if (cur_span_canon[crel] < 0) {
+                    const uint32_t m_c = detail::av_bias_to_mult(cur_span_bias[crel]);
+                    cur_anchor_mult[static_cast<std::size_t>(crel)] = m_c;
+                    if (!cur_is_active_anchor[static_cast<std::size_t>(crel)]) {
+                        cur_is_active_anchor[static_cast<std::size_t>(crel)] = 1u;
+                        ++cur_active_count;
+                    }
+                    next_frame_io.cell_mult[l_off + idx] = static_cast<uint16_t>(std::min<uint32_t>(m_c, 65535u));
+                }
+            }
+        }
+
+        if (out_stats != nullptr) {
+            out_stats->grid_cells = n_cells;
+            out_stats->cur_img_tokens = n_cells;
+            out_stats->cur_active_anchors = cur_active_count;
+        }
+
+        // Fail closed if no previous frame or frame dimensions changed (resize mismatch).
+        if (!has_prev_frame() || prev_span_bias == nullptr || prev_span_canon == nullptr) {
+            if (out_stats != nullptr) {
+                for (std::size_t idx = 0u; idx < n_cells; ++idx) {
+                    out_stats->max_multiplicity_seen = std::max(
+                        out_stats->max_multiplicity_seen,
+                        static_cast<uint32_t>(next_frame_io.cell_mult[l_off + idx]));
+                }
+            }
+            return MergeStatus::Ok;
+        }
+        if (prev_.grid_rows != grid_rows || prev_.grid_cols != grid_cols ||
+            prev_.num_layers != next_frame_io.num_layers || prev_.n_cells() != n_cells) {
+            if (out_stats != nullptr) {
+                out_stats->skipped_resize_mismatch = true;
+            }
+            return MergeStatus::Ok;
+        }
+        if (prev_.span_base + prev_.span_width > cur_base) {
+            // Overlapping/non-monotonic spans fail closed.
+            if (out_stats != nullptr) {
+                out_stats->skipped_invalid_meta = true;
+            }
+            return MergeStatus::Ok;
+        }
+
+        // Group Turn t-1's cells by their effective live canonical anchor `p_prev_eff`.
+        const int32_t prev_base = prev_.span_base;
+        const int32_t prev_width = prev_.span_width;
+        std::vector<uint8_t> visited(n_cells, 0u);
+        std::size_t subsumed_anchors = 0u;
+        std::size_t subsumed_cells = 0u;
+        std::size_t kept_anchors = 0u;
+
+        // Track updated cur_anchor_mult so multiple merges into one cur slot never exceed m_cap.
+        std::vector<std::pair<int32_t, int32_t>> subsumed_pairs;  // (prev_anchor_pos, cur_anchor_pos)
+
+        for (std::size_t i = 0u; i < n_cells; ++i) {
+            if (visited[i]) continue;
+            const int32_t p_prev_eff = prev_.cell_canon_slot[l_off + i];
+            if (p_prev_eff < prev_base || p_prev_eff >= prev_base + prev_width) {
+                visited[i] = 1u;
+                continue;
+            }
+            const int32_t prev_rel = p_prev_eff - prev_base;
+            if (prev_span_canon[prev_rel] >= 0 || !std::isfinite(prev_span_bias[prev_rel])) {
+                visited[i] = 1u;
+                continue;
+            }
+
+            // Collect all Turn t-1 cells belonging to anchor `p_prev_eff`.
+            std::vector<std::size_t> group;
+            group.push_back(i);
+            visited[i] = 1u;
+            for (std::size_t j = i + 1u; j < n_cells; ++j) {
+                if (!visited[j] && prev_.cell_canon_slot[l_off + j] == p_prev_eff) {
+                    group.push_back(j);
+                    visited[j] = 1u;
+                }
+            }
+
+            // Subsumption safety: every cell in `p_prev_eff` must map to the SAME single live
+            // canonical anchor in Turn t AND pass the exact / delta patch-match predicate.
+            const int32_t p_cur_eff = cur_eff_slots[group[0]];
+            bool can_subsume = (p_cur_eff >= cur_base && p_cur_eff < cur_base + cur_width);
+            if (can_subsume) {
+                can_subsume = (cur_span_canon[p_cur_eff - cur_base] < 0);
+            }
+            for (std::size_t g = 0u; g < group.size() && can_subsume; ++g) {
+                const std::size_t idx = group[g];
+                if (cur_eff_slots[idx] != p_cur_eff) {
+                    can_subsume = false;
+                    break;
+                }
+                const int32_t cur_rel = p_cur_eff - cur_base;
+                if (prev_span_kv != nullptr) {
+                    const uint8_t* pr = prev_span_kv + static_cast<std::size_t>(prev_rel) * kK4V2RowStrideBytes;
+                    const uint8_t* cr = cur_span_kv + static_cast<std::size_t>(cur_rel) * kK4V2RowStrideBytes;
+                    if (!detail::av_kv_rows_match(pr, cr, eden_unbiased, cfg.av_delta)) {
+                        can_subsume = false;
+                    }
+                } else {
+                    if (cfg.av_delta == 0.0) {
+                        if (prev_.patch_key_hash[l_off + idx] != next_frame_io.patch_key_hash[l_off + idx]) {
+                            can_subsume = false;
+                        }
+                    } else {
+                        const uint16_t* ps = prev_.patch_compact_fp16.data() + (l_off + idx) * kAvCompactSigDim;
+                        const uint16_t* cs = next_frame_io.patch_compact_fp16.data() + (l_off + idx) * kAvCompactSigDim;
+                        if (!detail::av_compact_sig_match(ps, cs, cfg.av_delta)) {
+                            can_subsume = false;
+                        }
+                    }
+                }
+            }
+
+            if (!can_subsume) {
+                ++kept_anchors;
+                continue;
+            }
+
+            // Backward-subsume Turn t-1's anchor into Turn t's live canonical anchor.
+            const uint32_t m_prev = std::max<uint32_t>(
+                1u, static_cast<uint32_t>(prev_.cell_mult[l_off + group[0]]));
+            const int32_t cur_crel = p_cur_eff - cur_base;
+            const uint32_t m_cur = cur_anchor_mult[static_cast<std::size_t>(cur_crel)];
+            const uint32_t m_new = detail::av_combine_mult(m_cur, m_prev, cfg.m_cap);
+
+            prev_span_bias[prev_rel] = kLogmTombstoneBias;
+            prev_span_canon[prev_rel] = p_cur_eff;
+            // Keep any Turn t-1 intra-frame duplicates pointing directly at Turn t (1-hop).
+            for (std::size_t idx : group) {
+                const int32_t irel = prev_.img_pos[idx] - prev_base;
+                if (irel >= 0 && irel < prev_width && irel != prev_rel &&
+                    prev_span_canon[irel] == p_prev_eff) {
+                    prev_span_canon[irel] = p_cur_eff;
+                }
+            }
+
+            cur_anchor_mult[static_cast<std::size_t>(cur_crel)] = m_new;
+            cur_span_bias[cur_crel] = compute_log_m_bias_f32(m_new);
+            for (std::size_t idx = 0u; idx < n_cells; ++idx) {
+                if (cur_eff_slots[idx] == p_cur_eff) {
+                    next_frame_io.cell_mult[l_off + idx] = static_cast<uint16_t>(std::min<uint32_t>(m_new, 65535u));
+                }
+            }
+            subsumed_pairs.push_back({p_prev_eff, p_cur_eff});
+            ++subsumed_anchors;
+            subsumed_cells += group.size();
+        }
+
+        // Maintain bounded 1-hop alias redirect list across turns (<= kAvMaxTrackedAliases total).
+        if (!subsumed_pairs.empty()) {
+            if (aliases_.size() != static_cast<std::size_t>(next_frame_io.num_layers)) {
+                aliases_.assign(static_cast<std::size_t>(next_frame_io.num_layers), {});
+            }
+            auto& la = aliases_[l];
+            for (const auto& sp : subsumed_pairs) {
+                for (auto& al : la) {
+                    if (al.target_pos == sp.first) {
+                        al.target_pos = sp.second;
+                        out_extra_chain_patches.push_back(
+                            AvRedirectPatch{al.old_pos, kLogmTombstoneBias, sp.second});
+                    }
+                }
+            }
+            const std::size_t per_layer_cap =
+                std::max<std::size_t>(1u, kAvMaxTrackedAliases / static_cast<std::size_t>(next_frame_io.num_layers));
+            for (const auto& sp : subsumed_pairs) {
+                if (la.size() < per_layer_cap) {
+                    la.push_back(AliasLink{sp.first, sp.second});
+                }
+            }
+        }
+
+        total_subsumed_anchors_ += static_cast<uint64_t>(subsumed_anchors);
+        if (out_stats != nullptr) {
+            out_stats->subsumed_prev_anchors = subsumed_anchors;
+            out_stats->subsumed_prev_cells = subsumed_cells;
+            out_stats->kept_prev_anchors = kept_anchors;
+            uint32_t max_m = 1u;
+            for (std::size_t idx = 0u; idx < n_cells; ++idx) {
+                max_m = std::max(max_m, static_cast<uint32_t>(next_frame_io.cell_mult[l_off + idx]));
+            }
+            out_stats->max_multiplicity_seen = max_m;
+        }
+        return MergeStatus::Ok;
+    }
+
+private:
+    AvFrameMeta prev_;
+    std::vector<std::vector<AliasLink>> aliases_;
+    uint64_t total_subsumed_anchors_ = 0u;
+    uint64_t total_turns_processed_ = 0u;
+    uint64_t total_resize_resets_ = 0u;
+};
 
 #endif  // !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
 

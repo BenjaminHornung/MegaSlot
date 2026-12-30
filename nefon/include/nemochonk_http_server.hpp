@@ -19,6 +19,8 @@
 #include "nemochonk_multiplicity_kv.hpp"   // Wave-77B: MultiplicityShadowConfig for the opt-in shadow telemetry
 #include "nemochonk_specdepth_policy.hpp"  // Wave-92 Part A: Entropy-Coupled-SpecDepth (#7)
 #include "nemochonk_dual_knob_allocator.hpp"  // Wave-95 Part B: Dual-Knob Compute Allocator (AB)
+#include "nemochonk_specsplice_k12.hpp"       // Wave-97: SpecSplice-K12 (K in [4..15], default OFF)
+#include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -5479,6 +5481,17 @@ inline bool resolve_content_loop_guard_from_env() noexcept
     return !(equals("0") || equals("off") || equals("false"));
 }
 
+// Wave-97: opt-in SpecSplice-K12 closing the K in [4..15] dead zone (default 0, max_k=12).
+inline bool resolve_specsplice_k12_from_env() noexcept
+{
+    return ::hf::nemochonk::specsplice_k12::parse_bool_env(hf::env::get("NEFON_SPECSPLICE_K12"));
+}
+
+inline int resolve_specsplice_max_k_from_env() noexcept
+{
+    return ::hf::nemochonk::specsplice_k12::parse_max_k_env(hf::env::get("NEFON_SPECSPLICE_MAX_K"));
+}
+
 // Wave-96 T3: opt-in SA-HCB 3-layer 0.00 ms anti-loop + NoPE-DSA duplicate-cycle span mask (default 0).
 inline bool resolve_sa_hcb_antiloop_from_env() noexcept
 {
@@ -5496,6 +5509,26 @@ inline bool resolve_sa_hcb_antiloop_from_env() noexcept
         return i == n && lit[i] == '\0';
     };
     return equals("1") || equals("on") || equals("true") || equals("yes");
+}
+
+// Wave-97 T1: opt-in HSR Horizon-Speculative Retrieval & AK5 Host-RAM GDP3 Excision Ring (both default 0).
+inline bool resolve_hsr_horizon_spec_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_HSR_HORIZON_SPEC");
+    if (!s || !s[0]) return false;
+    return s[0] == '1' && s[1] == '\0';
+}
+
+inline bool resolve_ak5_gdp3_ring_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_AK5_GDP3_EXCISION_RING");
+    if (!s || !s[0]) return false;
+    return s[0] == '1' && s[1] == '\0';
+}
+
+inline bool resolve_hsr_eligible_for_request(bool return_logprobs, int top_logprobs) noexcept
+{
+    return resolve_hsr_horizon_spec_from_env() && !return_logprobs && top_logprobs <= 0;
 }
 
 inline bool parse_persistent_tool_nudges_from_json(
@@ -7954,7 +7987,22 @@ inline bool parse_b4_studio_turbo_env(const char* raw = nullptr) noexcept {
     return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
 }
 
-// Wave-86 T3: pure CPU planning helpers for B=2..4 Studio batch turbo (0% GPU).
+inline bool parse_batch_shared_cow_prefix_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_BATCH_SHARED_COW_PREFIX");
+    if (!v || !v[0]) return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
+}
 namespace b4_studio_turbo {
 
 enum class B4BatchStepMode : uint8_t {
@@ -9309,6 +9357,7 @@ public:
         int mailbox_resume_watermark = 16;
         bool studio_mode = false;
         bool b4_studio_turbo = false; // Wave-86 T3: canonical slot order, all_greedy, Batch-MTP
+        bool batch_shared_cow_prefix = false; // Wave-97 T4: B=2..4 Shared CoW Prefix Tree
         int coalesce_ms_override = -1; // >= 0 overrides NEFON_BATCH_COALESCE_MS
     };
 
@@ -9421,6 +9470,21 @@ public:
 
     bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
     int active_slot_count() const noexcept { return active_slot_count_.load(std::memory_order_relaxed); }
+
+    batch_cow::BatchCowPrefixStats batch_cow_prefix_stats() const noexcept {
+        batch_cow::BatchCowPrefixStats st{};
+        st.enabled                 = opt_.batch_shared_cow_prefix;
+        st.plans_built             = cow_plans_built_.load(std::memory_order_relaxed);
+        st.shared_tokens_saved     = cow_shared_tokens_saved_.load(std::memory_order_relaxed);
+        st.prefill_tokens_executed = cow_prefill_tokens_executed_.load(std::memory_order_relaxed);
+        st.cow_splits              = cow_splits_.load(std::memory_order_relaxed);
+        st.live_blocks             = cow_live_blocks_.load(std::memory_order_relaxed);
+        st.total_refcount          = cow_total_refcount_.load(std::memory_order_relaxed);
+        st.active_slots            = cow_active_slots_.load(std::memory_order_relaxed);
+        st.blocks_allocated        = cow_blocks_allocated_.load(std::memory_order_relaxed);
+        st.blocks_freed            = cow_blocks_freed_.load(std::memory_order_relaxed);
+        return st;
+    }
 
 private:
     static constexpr size_t kMaxPending = 32;
@@ -9552,6 +9616,25 @@ private:
     std::unordered_map<uint64_t, Pending> jobs_;
     std::array<std::unique_ptr<ActiveSlot>, HeteroBatchScheduler::kMaxSlots> active_{};
     double batch_lease_queue_ms_ = 0.0;
+    batch_cow::BatchCowPrefixTree cow_tree_{batch_cow::kDefaultBlockSize};
+    std::atomic<uint64_t> cow_plans_built_{0};
+    std::atomic<uint64_t> cow_shared_tokens_saved_{0};
+    std::atomic<uint64_t> cow_prefill_tokens_executed_{0};
+    std::atomic<uint64_t> cow_splits_{0};
+    std::atomic<size_t>   cow_live_blocks_{0};
+    std::atomic<size_t>   cow_total_refcount_{0};
+    std::atomic<size_t>   cow_active_slots_{0};
+    std::atomic<uint64_t> cow_blocks_allocated_{0};
+    std::atomic<uint64_t> cow_blocks_freed_{0};
+
+    void sync_cow_stats() noexcept {
+        cow_splits_.store(cow_tree_.cow_splits(), std::memory_order_relaxed);
+        cow_live_blocks_.store(cow_tree_.live_blocks(), std::memory_order_relaxed);
+        cow_total_refcount_.store(cow_tree_.total_refcount(), std::memory_order_relaxed);
+        cow_active_slots_.store(cow_tree_.live_slots(), std::memory_order_relaxed);
+        cow_blocks_allocated_.store(cow_tree_.blocks_allocated(), std::memory_order_relaxed);
+        cow_blocks_freed_.store(cow_tree_.blocks_freed(), std::memory_order_relaxed);
+    }
 
     std::mutex stop_mtx_;
     std::thread thread_;
@@ -9670,6 +9753,10 @@ private:
             live_mailboxes_.erase(s.mailbox);
         }
         scheduler_.finish_slot(slot);
+        if (opt_.batch_shared_cow_prefix) {
+            cow_tree_.release_slot(slot);
+            sync_cow_stats();
+        }
         ptr.reset();
         refresh_active_count();
         if (reset_hw && was_prefilled) {
@@ -9960,6 +10047,166 @@ private:
         scheduler_.complete_prefill(slot);
         scheduler_.mark_decoding(slot);
         return true;
+    }
+
+    // Wave-97 T4: shared CoW prefix-tree prefill for B in [2..4] queued Prefilling slots.
+    // Falls back cleanly (returns false) when <2 slots are queued, backend lacks range/copy API,
+    // or prompts share <1 full block (256 tokens).
+    bool process_prefill_batch_cow() {
+        if (!opt_.batch_shared_cow_prefix) return false;
+        if constexpr (!requires(Backend& be, int s, const int64_t* t, int a, int b) {
+                be.prefill_slot_range(s, t, a, b);
+                be.copy_slot_prefix_from(s, s, a);
+            }) {
+            return false;
+        } else {
+            const int cap = backend_.slot_cap();
+            std::vector<int> cand_slots;
+            cand_slots.reserve(batch_cow::kMaxBatchSlots);
+            for (int i = 0; i < opt_.max_slots && cand_slots.size() < batch_cow::kMaxBatchSlots; ++i) {
+                if (scheduler_.slot_phase(i) != HeteroBatchScheduler::Phase::Prefilling) continue;
+                auto& ptr = active_[static_cast<size_t>(i)];
+                if (!ptr) {
+                    scheduler_.finish_slot(i);
+                    refresh_active_count();
+                    continue;
+                }
+                ActiveSlot& s = *ptr;
+                if (s.mailbox->abort_requested() || s.mailbox->stop_requested() ||
+                    stop_.load(std::memory_order_acquire)) {
+                    finalize_slot(i, "stop",
+                                  stop_.load(std::memory_order_acquire) || s.mailbox->abort_requested(),
+                                  false, "cancelled before prefill");
+                    continue;
+                }
+                const int n = static_cast<int>(s.req.prompt.size());
+                if (n < 2 || (cap > 0 && n - 1 > cap)) {
+                    finalize_slot(i, "stop", true, false, "prompt invalid for slot prefill");
+                    continue;
+                }
+                cand_slots.push_back(i);
+            }
+            if (cand_slots.size() < batch_cow::kMinBatchSlots) return false;
+
+            std::vector<const int64_t*> p_ptrs;
+            std::vector<size_t> p_lens;
+            p_ptrs.reserve(cand_slots.size());
+            p_lens.reserve(cand_slots.size());
+            for (int slot : cand_slots) {
+                const auto& pr = active_[static_cast<size_t>(slot)]->req.prompt;
+                p_ptrs.push_back(pr.data());
+                p_lens.push_back(pr.size() - 1u);
+            }
+            const auto plan = cow_tree_.build_and_plan(
+                cand_slots.data(), p_ptrs.data(), p_lens.data(), cand_slots.size());
+            sync_cow_stats();
+            if (!plan.active) {
+                for (int slot : cand_slots) cow_tree_.release_slot(slot);
+                sync_cow_stats();
+                return false;
+            }
+            cow_plans_built_.fetch_add(1, std::memory_order_relaxed);
+            cow_shared_tokens_saved_.fetch_add(plan.shared_tokens_saved, std::memory_order_relaxed);
+            cow_prefill_tokens_executed_.fetch_add(plan.unique_prefill_tokens, std::memory_order_relaxed);
+
+            const auto t0 = Clock::now();
+            for (int slot : cand_slots) {
+                active_[static_cast<size_t>(slot)]->prefill_start_tp = t0;
+            }
+            std::unordered_map<int, std::string> fail_err;
+            auto is_failed = [&](int slot) -> bool {
+                return fail_err.find(slot) != fail_err.end();
+            };
+
+            for (const auto& step : plan.steps) {
+                if (stop_.load(std::memory_order_acquire)) {
+                    for (int slot : cand_slots) {
+                        if (!is_failed(slot)) fail_err[slot] = "cancelled during shared prefill";
+                    }
+                    break;
+                }
+                if (step.kind == batch_cow::BatchCowPrefixStep::Kind::PrefillSharedRoot ||
+                    step.kind == batch_cow::BatchCowPrefixStep::Kind::PrefillSharedBranch) {
+                    if (is_failed(step.slot_id)) {
+                        for (int fs : step.fanout_slots) {
+                            if (!is_failed(fs)) fail_err[fs] = "ancestor shared prefill failed";
+                        }
+                        continue;
+                    }
+                    try {
+                        backend_.prefill_slot_range(
+                            step.slot_id,
+                            active_[static_cast<size_t>(step.slot_id)]->req.prompt.data(),
+                            static_cast<int>(step.start_tok),
+                            static_cast<int>(step.end_tok));
+                    } catch (const std::exception& e) {
+                        backend_.record_batch_failure();
+                        for (int fs : step.fanout_slots) fail_err[fs] = e.what();
+                    } catch (...) {
+                        backend_.record_batch_failure();
+                        for (int fs : step.fanout_slots) fail_err[fs] = "shared prefill failed";
+                    }
+                } else if (step.kind == batch_cow::BatchCowPrefixStep::Kind::ForkSlotAlias) {
+                    if (is_failed(step.slot_id) || is_failed(step.src_slot_id)) {
+                        if (!is_failed(step.slot_id)) fail_err[step.slot_id] = "fork source slot failed";
+                        continue;
+                    }
+                    try {
+                        backend_.copy_slot_prefix_from(
+                            step.src_slot_id, step.slot_id, static_cast<int>(step.end_tok));
+                    } catch (const std::exception& e) {
+                        backend_.record_batch_failure();
+                        fail_err[step.slot_id] = e.what();
+                    } catch (...) {
+                        backend_.record_batch_failure();
+                        fail_err[step.slot_id] = "copy_slot_prefix_from failed";
+                    }
+                } else {
+                    if (is_failed(step.slot_id)) continue;
+                    try {
+                        backend_.prefill_slot_range(
+                            step.slot_id,
+                            active_[static_cast<size_t>(step.slot_id)]->req.prompt.data(),
+                            static_cast<int>(step.start_tok),
+                            static_cast<int>(step.end_tok));
+                    } catch (const std::exception& e) {
+                        backend_.record_batch_failure();
+                        fail_err[step.slot_id] = e.what();
+                    } catch (...) {
+                        backend_.record_batch_failure();
+                        fail_err[step.slot_id] = "suffix prefill failed";
+                    }
+                }
+            }
+
+            const auto now = Clock::now();
+            for (int slot : cand_slots) {
+                auto it = fail_err.find(slot);
+                if (it != fail_err.end()) {
+                    finalize_slot(slot, "stop", true, false, it->second.c_str());
+                    continue;
+                }
+                ActiveSlot& s = *active_[static_cast<size_t>(slot)];
+                const int n = static_cast<int>(s.req.prompt.size());
+                s.prefill_ms = ms_between(s.prefill_start_tp, now);
+                s.prefill_done = true;
+                s.decode_start_tp = now;
+                s.suffix_len = n - 1;
+                s.mtp_suffix_len = 0;
+                s.bmtp_live = opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
+                s.pending_input = s.req.prompt.back();
+                if (s.think_enabled && s.in_think && s.think_limit == 0 && !s.think_close_toks.empty()) {
+                    s.force_toks = s.think_close_toks;
+                    s.force_pos = 0;
+                }
+                backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
+                notify_slot_decensor_think(slot, s.in_think);
+                notify_slot_v4_skip(slot, s.req.effort_plan.effective_effort == "none");
+                scheduler_.complete_prefill(slot);
+                scheduler_.mark_decoding(slot);
+            }
+            return true;
+        }
     }
 
     void notify_slot_decensor_think(int slot, bool in_think) noexcept {
@@ -10462,6 +10709,10 @@ private:
         }
         jobs_.clear();
         scheduler_.reset();
+        if (opt_.batch_shared_cow_prefix) {
+            cow_tree_.clear();
+            sync_cow_stats();
+        }
         refresh_active_count();
         if (!requeue.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
@@ -10480,6 +10731,10 @@ private:
         }
         jobs_.clear();
         scheduler_.reset();
+        if (opt_.batch_shared_cow_prefix) {
+            cow_tree_.clear();
+            sync_cow_stats();
+        }
         refresh_active_count();
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& mb : live_mailboxes_) {
@@ -10551,6 +10806,11 @@ private:
                 bool progress = admit_slots();
                 if (service_slots()) progress = true;
                 if (stop_.load(std::memory_order_acquire)) break;
+                if (opt_.batch_shared_cow_prefix) {
+                    while (!stop_.load(std::memory_order_acquire) && process_prefill_batch_cow()) {
+                        progress = true;
+                    }
+                }
                 if (opt_.b4_studio_turbo && backend_bmtp_max_k() > 0) {
                     // Drain all admitted prefills before step 1 so slots {0..B-1} enter
                     // Batch-MTP together instead of poisoning slot 0 with a B=1 non-MTP step.
@@ -10965,6 +11225,12 @@ private:
     std::atomic<uint64_t> sa_hcb_sam_triggers_{0};
     std::atomic<uint64_t> sa_hcb_simhash_triggers_{0};
     std::atomic<uint64_t> sa_hcb_jl_triggers_{0};
+    std::atomic<uint64_t> specsplice_steps_{0};
+    std::atomic<uint64_t> specsplice_drafted_{0};
+    std::atomic<uint64_t> specsplice_accepted_{0};
+    std::atomic<uint64_t> specsplice_mtp_splices_{0};
+    std::atomic<uint64_t> specsplice_anchor_hits_{0};
+    std::atomic<uint64_t> specsplice_clamped_{0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<size_t> cached_vram_free_bytes_{0};
@@ -10990,6 +11256,7 @@ private:
     // Wave-48B / Wave-82 Track B2 opt-in heterogeneous continuous batching.
     // Declared after other members so constructor initializer order stays warning-free.
     bool b4_studio_turbo_enabled_ = false;
+    bool batch_shared_cow_prefix_enabled_ = false;
     bool hetero_studio_batch_enabled_ = false;
     bool hetero_runner_enabled_ = false;
     std::shared_ptr<HeteroBatchRunner> hetero_runner_;

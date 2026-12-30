@@ -138,6 +138,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_mflashkv_gpu.cu
     csrc/nemochonk/nemochonk_exemplar_draft.cu
     csrc/nemochonk/nemochonk_opticpak_runtime.cu
+    csrc/nemochonk/nemochonk_opticpak_au_int8.cu
     csrc/nemochonk/nemochonk_w81_gdp_router.cu
 )
 
@@ -200,6 +201,7 @@ if(NEFON_USE_HIP)
     )
     set_source_files_properties(
         csrc/nemochonk/nemochonk_opticpak_runtime.cu
+        csrc/nemochonk/nemochonk_opticpak_au_int8.cu
         csrc/nemochonk/nemochonk_w81_gdp_router.cu
         PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
     )
@@ -2313,6 +2315,24 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w95_opticpak_logm_kv_merge_cpu COMMAND test_w95_opticpak_logm_kv_merge_cpu)
 
+    # CPU-only: Wave-97 SpecSplice-K12 + Invention AV (AV-BackSub) Multi-Turn Playwright Visual-Diff.
+    add_executable(test_w97_specsplice_av_backsub_cpu tests/test_w97_specsplice_av_backsub_cpu.cpp)
+    target_include_directories(test_w97_specsplice_av_backsub_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_definitions(test_w97_specsplice_av_backsub_cpu PRIVATE
+        HTTP_SERVER_CPP_PATH="${CMAKE_CURRENT_SOURCE_DIR}/csrc/nemochonk/nemochonk_http_server.cpp"
+        ENGINE_CU_PATH="${CMAKE_CURRENT_SOURCE_DIR}/csrc/nemochonk/nemochonk_engine.cu")
+    add_test(NAME test_w97_specsplice_av_backsub_cpu COMMAND test_w97_specsplice_av_backsub_cpu)
+
+    # CPU-only: Wave-97 Track 3 (Invention AU) OpticPak Group-128 INT8 v2_quant loader & Mode-A/B GEMM parity.
+    add_executable(test_w97_opticpak_au_int8_cpu tests/test_w97_opticpak_au_int8_cpu.cpp)
+    target_include_directories(test_w97_opticpak_au_int8_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_w97_opticpak_au_int8_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w97_opticpak_au_int8_cpu COMMAND test_w97_opticpak_au_int8_cpu)
+
     # CPU-only: Wave-96 T2 Zero-New-VRAM In-Place RqBalsa18 2.0M VRAM Index Morph (0-FN + byte budget + boundaries).
     add_executable(test_w96_rqbalsa18_inplace_2m_cpu tests/test_w96_rqbalsa18_inplace_2m_cpu.cpp)
     target_include_directories(test_w96_rqbalsa18_inplace_2m_cpu PRIVATE
@@ -2327,6 +2347,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w96_tkm_mtp_sahcb_gumbel_cpu COMMAND test_w96_tkm_mtp_sahcb_gumbel_cpu)
 
+    # CPU-only: Wave-97 T1 HSR Horizon-Speculative Retrieval + AK5 Host-RAM GDP3 Excision Ring.
+    add_executable(test_w97_hsr_ak5_gdp3_cpu tests/test_w97_hsr_ak5_gdp3_cpu.cpp)
+    target_include_directories(test_w97_hsr_ak5_gdp3_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w97_hsr_ak5_gdp3_cpu COMMAND test_w97_hsr_ak5_gdp3_cpu)
+
     # CPU-only: Wave-96 T4 CoW spilled-prefix reuse + Super4096-VRAM 8M + 16T parallel Tekken.
     add_executable(test_w96_cow_prefix_super4096_8m_cpu tests/test_w96_cow_prefix_super4096_8m_cpu.cpp)
     target_link_libraries(test_w96_cow_prefix_super4096_8m_cpu PRIVATE nefon_core Threads::Threads)
@@ -2335,6 +2362,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     target_compile_definitions(test_w96_cow_prefix_super4096_8m_cpu PRIVATE W85_BOX64_STANDALONE_CPU_TEST=1)
     add_test(NAME test_w96_cow_prefix_super4096_8m_cpu COMMAND test_w96_cow_prefix_super4096_8m_cpu)
+
+    # CPU-only: Wave-97 T4 Invention AG (AG-Hybrid-Transport) + B=4 Shared CoW Prefix Tree.
+    add_executable(test_w97_ag_transport_b4_cow_cpu tests/test_w97_ag_transport_b4_cow_cpu.cpp)
+    target_include_directories(test_w97_ag_transport_b4_cow_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w97_ag_transport_b4_cow_cpu COMMAND test_w97_ag_transport_b4_cow_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

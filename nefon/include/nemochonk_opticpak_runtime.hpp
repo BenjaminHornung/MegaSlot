@@ -3228,6 +3228,11 @@ struct OpticPakActivationLayout {
     uint64_t off_coords       = 0;  // [N, 2]    uint32 (row, col)
     uint64_t off_reentry_w    = 0;  // down + up + mu BF16 (528,384 B when reentry enabled)
     uint64_t off_reentry_z    = 0;  // [N, 64]   BF16
+    bool     enable_au_i8_quant_act = false;  // Wave-97 (Invention AU) Mode-B dynamic X_i8 + sx_f32
+    uint64_t off_au_x_i8      = 0;  // max(N*2048, ffn_tile*6144) INT8 (0 B when Mode-B OFF)
+    uint64_t off_au_x_scale   = 0;  // max(N*16, ffn_tile*48) FP32 (0 B when Mode-B OFF)
+    uint64_t au_x_i8_bytes    = 0;
+    uint64_t au_x_scale_bytes = 0;
     uint64_t total_bytes      = 0;
 
     // Aliased sub-phase sizes (checked against aliased region capacities).
@@ -3263,7 +3268,8 @@ inline OpticPakActivationLayout plan_activation_layout(
     uint32_t num_patches,
     uint32_t num_merged,
     bool enable_reentry,
-    uint32_t ffn_tile_rows = 512u) noexcept {
+    uint32_t ffn_tile_rows = 512u,
+    bool enable_au_i8_quant_act = false) noexcept {
     OpticPakActivationLayout lay{};
     if (num_patches == 0u || num_merged == 0u) return lay;
     lay.num_patches = num_patches;
@@ -3323,6 +3329,20 @@ inline OpticPakActivationLayout plan_activation_layout(
         cursor += align_up_256(static_cast<uint64_t>(num_patches) * kRank * sizeof(uint16_t));
     }
 
+    lay.enable_au_i8_quant_act = enable_au_i8_quant_act;
+    lay.off_au_x_i8 = cursor;
+    lay.off_au_x_scale = cursor;
+    if (enable_au_i8_quant_act) {
+        const uint64_t attn_q_elems = static_cast<uint64_t>(num_patches) * kHiddenDim;
+        const uint64_t ffn_q_elems  = static_cast<uint64_t>(lay.ffn_tile_rows) * kVitIntermediateDim;
+        const uint64_t max_q_elems  = std::max(attn_q_elems, ffn_q_elems);
+        lay.au_x_i8_bytes    = align_up_256(max_q_elems * sizeof(int8_t));
+        lay.au_x_scale_bytes = align_up_256((max_q_elems / kAuGroupSize) * sizeof(float));
+        cursor += lay.au_x_i8_bytes;
+        lay.off_au_x_scale = cursor;
+        cursor += lay.au_x_scale_bytes;
+    }
+
     lay.total_bytes = cursor;
     lay.qkv_region_bytes = qkv_region;
     lay.ffn_tile_bytes = ffn_pair_bytes;
@@ -3347,9 +3367,11 @@ inline OpticPakActivationLayout plan_activation_layout_for_budget(
     bool enable_reentry,
     uint64_t available_act_vram_bytes,
     bool allow_grow_ffn_tile,
-    uint32_t base_ffn_tile_rows = 512u) noexcept {
+    uint32_t base_ffn_tile_rows = 512u,
+    bool enable_au_i8_quant_act = false) noexcept {
     OpticPakActivationLayout base =
-        plan_activation_layout(num_patches, num_merged, enable_reentry, base_ffn_tile_rows);
+        plan_activation_layout(num_patches, num_merged, enable_reentry,
+                               base_ffn_tile_rows, enable_au_i8_quant_act);
     if (!base.valid || !allow_grow_ffn_tile || available_act_vram_bytes == 0ULL) {
         return base;
     }
@@ -3358,7 +3380,8 @@ inline OpticPakActivationLayout plan_activation_layout_for_budget(
     }
     // Check if full single-pass FFN (ffn_tile_rows == num_patches) fits with +256 B flag headroom.
     const OpticPakActivationLayout full =
-        plan_activation_layout(num_patches, num_merged, enable_reentry, num_patches);
+        plan_activation_layout(num_patches, num_merged, enable_reentry,
+                               num_patches, enable_au_i8_quant_act);
     if (full.valid && align_up_256(full.total_bytes) + 256ULL <= available_act_vram_bytes) {
         return full;
     }
@@ -3370,7 +3393,8 @@ inline OpticPakActivationLayout plan_activation_layout_for_budget(
         const uint32_t mid = ((lo + hi) / 2u + 63u) & ~63u;
         if (mid <= base.ffn_tile_rows || mid > num_patches) break;
         const OpticPakActivationLayout cand =
-            plan_activation_layout(num_patches, num_merged, enable_reentry, mid);
+            plan_activation_layout(num_patches, num_merged, enable_reentry,
+                                   mid, enable_au_i8_quant_act);
         if (cand.valid && align_up_256(cand.total_bytes) + 256ULL <= available_act_vram_bytes) {
             best = cand;
             lo = mid;
@@ -3392,17 +3416,23 @@ inline OpticPakStagingBudget plan_opticpak_staging(
     uint64_t available_act_vram_bytes = 0ULL,
     double pcie_gbps = 22.0,
     double gemm_tflops = 70.0,
-    double attn_tflops = 25.0) noexcept {
+    double attn_tflops = 25.0,
+    uint64_t max_layer_bytes = kVitLayerBytesBf16,
+    uint64_t max_sublayer_slot_bytes = kVitSubLayerSlotBytes,
+    bool enable_au_i8_quant_act = false) noexcept {
     OpticPakStagingBudget b{};
     b.permanent_vram_bytes = 0ULL;
-    b.act = plan_activation_layout(num_patches, num_merged, enable_reentry);
+    b.act = plan_activation_layout(num_patches, num_merged, enable_reentry,
+                                   512u, enable_au_i8_quant_act);
     if (!b.act.valid) return b;
 
+    const uint64_t full_ping_pong = 2ULL * max_layer_bytes;
+    const uint64_t sub_ping_pong  = 2ULL * max_sublayer_slot_bytes;
     StreamStagingMode chosen = requested_mode;
     if (chosen == StreamStagingMode::Auto) {
-        if (available_weight_vram_bytes == 0ULL || available_weight_vram_bytes >= kStreamPingPongBytes) {
+        if (available_weight_vram_bytes == 0ULL || available_weight_vram_bytes >= full_ping_pong) {
             chosen = StreamStagingMode::FullLayerPingPong;
-        } else if (available_weight_vram_bytes >= kVitSubLayerPingPong) {
+        } else if (available_weight_vram_bytes >= sub_ping_pong) {
             chosen = StreamStagingMode::SubLayerPingPong;
         } else {
             chosen = StreamStagingMode::SingleSlotSync;
@@ -3411,16 +3441,16 @@ inline OpticPakStagingBudget plan_opticpak_staging(
     b.mode = chosen;
     if (chosen == StreamStagingMode::FullLayerPingPong) {
         b.num_weight_slots = 2u;
-        b.weight_slot_bytes = kVitLayerBytesBf16;
-        b.weight_pool_bytes = kStreamPingPongBytes;
+        b.weight_slot_bytes = max_layer_bytes;
+        b.weight_pool_bytes = full_ping_pong;
     } else if (chosen == StreamStagingMode::SubLayerPingPong) {
         b.num_weight_slots = 2u;
-        b.weight_slot_bytes = kVitSubLayerSlotBytes;
-        b.weight_pool_bytes = kVitSubLayerPingPong;
+        b.weight_slot_bytes = max_sublayer_slot_bytes;
+        b.weight_pool_bytes = sub_ping_pong;
     } else {
         b.num_weight_slots = 1u;
-        b.weight_slot_bytes = kVitLayerBytesBf16;
-        b.weight_pool_bytes = kVitLayerBytesBf16;
+        b.weight_slot_bytes = max_layer_bytes;
+        b.weight_pool_bytes = max_layer_bytes;
     }
     b.total_transient_vram_bytes = b.weight_pool_bytes + b.act.total_bytes;
     b.fits_borrowed_arena =
@@ -3444,11 +3474,11 @@ inline OpticPakStagingBudget plan_opticpak_staging(
                                2.0 * M * A * A) * 1e-9;
     b.est_flops_gflop = static_cast<double>(b.total_layer_passes) * (layer_gemm_gflop + layer_attn_gflop) + proj_gflop;
 
-    b.total_h2d_bytes = static_cast<uint64_t>(b.total_layer_passes) * kVitLayerBytesBf16 +
+    b.total_h2d_bytes = static_cast<uint64_t>(b.total_layer_passes) * max_layer_bytes +
                         kVitNonLayerBytesBf16 +
                         static_cast<uint64_t>(num_patches) * kPatchConvInFeatures * sizeof(uint16_t);
     const double bw_bytes_per_ms = pcie_gbps * 1e6;  // GB/s -> B/ms
-    const double layer_h2d_ms = static_cast<double>(kVitLayerBytesBf16) / bw_bytes_per_ms;
+    const double layer_h2d_ms = static_cast<double>(max_layer_bytes) / bw_bytes_per_ms;
     const double nonlayer_h2d_ms = static_cast<double>(kVitNonLayerBytesBf16) / bw_bytes_per_ms;
     const double layer_compute_ms =
         (layer_gemm_gflop / gemm_tflops) + (layer_attn_gflop / attn_tflops) + 0.08;  // +0.08 ms norm/rope/silu
@@ -3483,7 +3513,8 @@ public:
         const std::string& reentry_path = "",
         const std::string& twin_heads_path = "",
         bool require_exact_filesize = false,
-        bool enable_async_prefetch = false) {
+        bool enable_async_prefetch = false,
+        bool allow_au_int8 = false) {
         close();
 
         VitManifestOptions vopts;
@@ -3491,6 +3522,7 @@ public:
         vopts.require_contiguous = true;
         vopts.require_exact_filesize = require_exact_filesize;
         vopts.enable_reentry_plan = !reentry_path.empty();
+        vopts.allow_au_int8 = allow_au_int8;
 
         LoadResult res = validate_vit_safetensors_header(mmproj_path, manifest_, vopts);
         if (!res.ok) {
@@ -3498,18 +3530,21 @@ public:
             return res;
         }
 
-        // Verify canonical intra-layer tensor offsets match our zero-copy streaming table.
-        for (uint32_t l = 0; l < kNumVitLayers; ++l) {
-            const auto& sl = manifest_.layers[l];
-            const uint64_t base = sl.file_offset_begin;
-            static constexpr std::array<uint64_t, kVitTensorsPerLayer> kExpectedRel = {{
-                kLayerOffWk, kLayerOffWo, kLayerOffWq, kLayerOffWv, kLayerOffAttnNorm,
-                kLayerOffW1, kLayerOffW2, kLayerOffW3, kLayerOffFfnNorm
-            }};
-            for (size_t s = 0; s < kVitTensorsPerLayer; ++s) {
-                if (sl.tensors[s].file_offset_begin - base != kExpectedRel[s]) {
-                    close();
-                    return {false, "unexpected intra-layer tensor offset at layer " + std::to_string(l)};
+        // Verify canonical intra-layer tensor offsets for v1 BF16 checkpoints.
+        // (v2_quant checkpoints already passed strict per-layer/per-matrix alignment & contiguity checks.)
+        if (!manifest_.is_au_int8()) {
+            for (uint32_t l = 0; l < kNumVitLayers; ++l) {
+                const auto& sl = manifest_.layers[l];
+                const uint64_t base = sl.file_offset_begin;
+                static constexpr std::array<uint64_t, kVitTensorsPerLayer> kExpectedRel = {{
+                    kLayerOffWk, kLayerOffWo, kLayerOffWq, kLayerOffWv, kLayerOffAttnNorm,
+                    kLayerOffW1, kLayerOffW2, kLayerOffW3, kLayerOffFfnNorm
+                }};
+                for (size_t s = 0; s < kVitTensorsPerLayer; ++s) {
+                    if (sl.tensors[s].file_offset_begin - base != kExpectedRel[s]) {
+                        close();
+                        return {false, "unexpected intra-layer tensor offset at layer " + std::to_string(l)};
+                    }
                 }
             }
         }
@@ -3562,6 +3597,15 @@ public:
         close();
         return {false, "mmap host weight store requires POSIX"};
 #endif
+
+        // Fail-closed scale validation for Wave-97 AU v2_quant checkpoints (finite, non-negative F16).
+        if (manifest_.is_au_int8()) {
+            LoadResult rs = validate_au_v2_quant_scales(mapped_, mapped_bytes_, manifest_.au_quant);
+            if (!rs.ok) {
+                close();
+                return rs;
+            }
+        }
 
         // Optional C-2b Anchored Re-Entry (528 KB in host RAM, 0 B VRAM).
         if (!reentry_path.empty()) {
@@ -3643,12 +3687,32 @@ public:
         if (sl.file_offset_end > mapped_bytes_) return nullptr;
         return mapped_ + sl.file_offset_begin;
     }
+    bool is_au_int8() const noexcept { return manifest_.is_au_int8(); }
+    uint64_t layer_bytes(uint32_t layer_idx) const noexcept {
+        return manifest_.layer_bytes(layer_idx);
+    }
+    uint64_t layer_attn_bytes(uint32_t layer_idx) const noexcept {
+        if (manifest_.is_au_int8() && layer_idx < kNumVitLayers) {
+            return manifest_.au_quant.layers[layer_idx].attn_chunk_bytes;
+        }
+        return kVitLayerAttnChunkBytes;
+    }
+    uint64_t layer_ffn_bytes(uint32_t layer_idx) const noexcept {
+        if (manifest_.is_au_int8() && layer_idx < kNumVitLayers) {
+            return manifest_.au_quant.layers[layer_idx].ffn_chunk_bytes;
+        }
+        return kVitLayerFfnChunkBytes;
+    }
     const uint8_t* layer_attn_ptr(uint32_t layer_idx) const noexcept {
         return layer_ptr(layer_idx);
     }
     const uint8_t* layer_ffn_ptr(uint32_t layer_idx) const noexcept {
         const uint8_t* p = layer_ptr(layer_idx);
-        return p ? (p + kLayerOffW1) : nullptr;
+        if (!p) return nullptr;
+        const uint64_t ffn_off = (manifest_.is_au_int8() && layer_idx < kNumVitLayers)
+                                     ? manifest_.au_quant.layers[layer_idx].ffn_chunk_offset
+                                     : kLayerOffW1;
+        return p + ffn_off;
     }
 
 private:
@@ -4164,6 +4228,8 @@ struct OpticPakRuntimeConfig {
     bool wmma_attn = false;                 // Wave-81/82: NEFON_OPTICPAK_WMMA_ATTN ONLY (WMMA FlashAttention + vec4/beta=1 compute kernels)
     bool w90_turbo = false;                 // Wave-90: NEFON_OPTICPAK_W90_TURBO (direct gfx1100 BF16 WMMA GEMM + fused W1W3SwiGLU + swizzled FlashAttn v2)
     bool boot_prefetch = false;             // Wave-82: NEFON_OPTICPAK_PREFETCH (decoupled MADV_SEQUENTIAL touch thread, default 0)
+    bool au_int8 = false;                   // Wave-97 (Invention AU): NEFON_OPTICPAK_AU_INT8 (default 0)
+    bool au_int8_native_wmma = false;       // Wave-97 (Invention AU): NEFON_OPTICPAK_AU_INT8_NATIVE_WMMA (Mode B, default 0)
     size_t lru_cap = kEncodedImageLruDefaultCapacity;  // Wave-82: NEFON_OPTICPAK_LRU_CAP (default 256)
 };
 
@@ -4173,6 +4239,8 @@ struct OpticPakExecFlags {
     bool use_wmma_attn = false;             // wmma_attn ONLY (build guard checked at launch site)
     bool use_w90_turbo = false;             // w90_turbo ONLY (direct WMMA GEMM + fused W1W3SwiGLU + swizzled FlashAttn v2)
     bool use_fast_compute_kernels = false;  // wmma_attn OR w90_turbo (vec4 rmsnorm/swiglu/gelu + fused attn wo beta=1.0f)
+    bool use_au_int8 = false;               // Wave-97 (Invention AU): v2_quant INT8-G128 enabled
+    bool use_au_int8_native_wmma = false;   // Wave-97 (Invention AU): Mode-B native iu8 WMMA (requires use_au_int8)
     bool borrow_nonfinite_flag = false;     // independent of async_pipeline/wmma_attn; requires >= 256 B borrowed tail
     uint64_t nonfinite_flag_offset = 0ULL;
 };
@@ -4187,6 +4255,8 @@ inline OpticPakExecFlags resolve_opticpak_exec_flags(
     f.use_wmma_attn = cfg.wmma_attn || cfg.w90_turbo;
     f.use_w90_turbo = cfg.w90_turbo;
     f.use_fast_compute_kernels = cfg.wmma_attn || cfg.w90_turbo;
+    f.use_au_int8 = cfg.au_int8;
+    f.use_au_int8_native_wmma = cfg.au_int8 && cfg.au_int8_native_wmma;
     const uint64_t flag_off = align_up_256(act_layout_total_bytes);
     if (used_borrowed_act_pool &&
         flag_off >= act_layout_total_bytes &&
@@ -4388,11 +4458,17 @@ struct OpticPakStatusSnapshot {
     bool reentry_loaded = false;
     bool reentry_enabled = false;
     bool twin_heads_loaded = false;
+    bool au_int8_active = false;
+    bool au_int8_native_wmma = false;
+    uint32_t au_quant_matrices = 0;
+    uint32_t au_bf16_matrices = 0;
     uint32_t max_image_size = kOpticPakDefaultMaxSide;
     uint32_t num_layers = kNumVitLayers;
     uint64_t host_mapped_bytes = 0;
+    uint64_t max_layer_bytes = kVitLayerBytesBf16;
     uint64_t permanent_vram_bytes = 0;
     uint64_t trained_steps = 0;
+    double au_byte_savings_pct = 0.0;
     std::string format;
     std::string mmproj_path;
     Fingerprint128 projector_hash{};
@@ -4430,7 +4506,7 @@ public:
         }
         return weights_.open(
             cfg_.mmproj_path, cfg_.reentry_path, cfg_.twin_heads_path,
-            cfg_.require_exact_filesize, cfg_.boot_prefetch);
+            cfg_.require_exact_filesize, cfg_.boot_prefetch, cfg_.au_int8);
     }
 
     void shutdown() noexcept {
@@ -4538,6 +4614,8 @@ public:
         std::memcpy(buf + 0u, &base.hi, 8u);
         std::memcpy(buf + 8u, &base.lo, 8u);
         buf[16u] = reentry_active ? 1u : 0u;
+        buf[17u] = (weights_.is_au_int8() && cfg_.au_int8) ? 1u : 0u;
+        buf[18u] = (weights_.is_au_int8() && cfg_.au_int8 && cfg_.au_int8_native_wmma) ? 1u : 0u;
         const float eff_alpha = reentry_active ? cfg_.reentry_alpha : 0.0f;
         std::memcpy(buf + 20u, &eff_alpha, 4u);
         return detail::sha256_fingerprint_128(buf, sizeof(buf));
@@ -4551,9 +4629,18 @@ public:
         s.reentry_loaded = weights_.reentry().is_active();
         s.reentry_enabled = s.reentry_loaded && cfg_.enable_reentry;
         s.twin_heads_loaded = weights_.twin_heads().is_active();
+        s.au_int8_active = weights_.is_au_int8();
+        s.au_int8_native_wmma = weights_.is_au_int8() && cfg_.au_int8 && cfg_.au_int8_native_wmma;
+        if (weights_.is_au_int8()) {
+            const auto& au = weights_.manifest().au_quant;
+            s.au_quant_matrices = au.quant_matrix_count;
+            s.au_bf16_matrices = au.bf16_matrix_count;
+            s.au_byte_savings_pct = au.byte_savings_pct;
+        }
         s.max_image_size = cfg_.max_image_size;
         s.num_layers = kNumVitLayers;
         s.host_mapped_bytes = weights_.host_mapped_bytes();
+        s.max_layer_bytes = weights_.manifest().max_layer_bytes();
         s.permanent_vram_bytes = 0ULL;
         s.trained_steps = weights_.manifest().trained_steps;
         s.format = weights_.manifest().format;

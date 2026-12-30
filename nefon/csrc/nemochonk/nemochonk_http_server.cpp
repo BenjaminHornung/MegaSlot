@@ -2856,6 +2856,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       gpu_telemetry_(cfg_.gpu_telemetry_file, cfg_.living_core_dir,
                      engine_.is_initialized() ? engine_.pci_bus_id() : std::string{}),
       b4_studio_turbo_enabled_(parse_b4_studio_turbo_env()),
+      batch_shared_cow_prefix_enabled_(parse_batch_shared_cow_prefix_env()),
       hetero_studio_batch_enabled_(parse_hetero_studio_batch_env() || b4_studio_turbo_enabled_),
       hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_)
 {
@@ -3852,6 +3853,14 @@ struct ServerHeteroBackend {
         owner_engine().prefill_into_slot(slot, tokens, count);
     }
 
+    void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok) {
+        owner_engine().prefill_slot_range(slot, tokens, start_tok, end_tok);
+    }
+
+    void copy_slot_prefix_from(int src_slot, int dst_slot, int prefix_len) {
+        owner_engine().copy_slot_prefix_from(src_slot, dst_slot, prefix_len);
+    }
+
     void set_batch_slot_phase(int slot, uint8_t phase) noexcept {
         engine_set_batch_slot_phase(owner_engine(), slot, phase);
     }
@@ -3966,6 +3975,9 @@ public:
     }
     bool stopping() const noexcept { return runner_.stopping(); }
     int active_slot_count() const noexcept { return runner_.active_slot_count(); }
+    batch_cow::BatchCowPrefixStats batch_cow_prefix_stats() const noexcept {
+        return runner_.batch_cow_prefix_stats();
+    }
 
 private:
     ServerHeteroBackend backend_;
@@ -3991,6 +4003,7 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.mailbox_resume_watermark = 16;
         opt.studio_mode = hetero_studio_batch_enabled_;
         opt.b4_studio_turbo = b4_studio_turbo_enabled_;
+        opt.batch_shared_cow_prefix = batch_shared_cow_prefix_enabled_;
         if (opt.slot_cap < 2) return nullptr;
         hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
         hetero_runner_->start();
@@ -5755,6 +5768,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         engine_.set_dsa_cycle_span_mask(
                             sa_act.dsa_cycle_mask_lo, sa_act.dsa_cycle_mask_hi, sa_act.mask_steps);
                     }
+                    // Wave-97 T1: AK5 bit-exact pre-loop GDP3 rollback alongside SA-HCB duplicate-cycle span mask.
+                    if (sa_act.t_loop_start >= 0 && engine_.ak5_gdp3_ring_enabled()) {
+                        (void)engine_.ak5_rollback_gdp3_to_pre_loop(sa_act.t_loop_start);
+                    }
                     if (live_turn_seq > 0) {
                         live_monitor_.record_loop_guard(
                             live_turn_seq,
@@ -6075,6 +6092,22 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     // Wave-95 (Invention AD): opt-in M=4 zero-graph grammar-forced speculative packing (default OFF).
     const bool grammar_spec_pack_req =
         hf::nemochonk::spec_grammar::grammar_spec_pack_env_enabled(hf::env::get("NEFON_GRAMMAR_SPEC_PACK"));
+    // Wave-97: opt-in SpecSplice-K12 closing the K in [4..15] dead zone (default OFF, 0 alloc when OFF).
+    const bool specsplice_k12_req = resolve_specsplice_k12_from_env();
+    const int specsplice_max_k_req = specsplice_k12_req
+        ? resolve_specsplice_max_k_from_env()
+        : specsplice_k12::kDefaultMaxK;
+    std::unique_ptr<specsplice_k12::BoundedSuffixAnchorTable> specsplice_table;
+    if (specsplice_k12_req) {
+        specsplice_table = std::make_unique<specsplice_k12::BoundedSuffixAnchorTable>();
+        specsplice_table->sync(history);
+    }
+    uint64_t req_ss12_steps = 0;
+    uint64_t req_ss12_drafted = 0;
+    uint64_t req_ss12_accepted = 0;
+    uint64_t req_ss12_mtp_splices = 0;
+    uint64_t req_ss12_anchor_hits = 0;
+    uint64_t req_ss12_clamped = 0;
     float gsp_alpha_ema = 0.55f;
     std::vector<uint32_t> gsp_mask_scratch;
     uint64_t req_gsp_steps = 0;
@@ -6427,6 +6460,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             bool gsp_used_this_step = false;
             int gsp_n_forced = 0;
             int gsp_n_free = 0;
+            bool specsplice_used_this_step = false;
+            bool specsplice_clamped_step = false;
+            specsplice_k12::SpecSplicePlan specsplice_plan_step{};
             int32_t clm_last_suffix[kClmSpecMaxSuffixLen] = {};
             size_t clm_last_suffix_len = 0;
             uint8_t clm_last_scope = params.clm_scope_id;
@@ -7139,6 +7175,71 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 }
                 schnellspur_ctrl.tick_non_burst_step();
 
+                // Wave-97: SpecSplice-K12 fills K in [4..max_k] dead zone after Schnellspur declines.
+                auto try_specsplice_k12 = [&]() -> bool {
+                    if (!specsplice_k12_req || !specsplice_table || engine_.hsr_vram_only_dsa_mode()) return false;
+                    specsplice_k12::SpecSpliceGateInput sg{};
+                    sg.enabled = true;
+                    sg.grammar_or_spec_pack_active =
+                        step_grammar || step_spec_grammar || step_grammar_spec_pack_base || step_ch_dsg;
+                    sg.return_logprobs = params.return_logprobs;
+                    sg.batch_slab_mode = engine_.batch_slab_mode();
+                    sg.deepconf_active = deepconf_active;
+                    sg.in_guest_mode = engine_.in_guest_mode();
+                    sg.persistent_enabled = persistent_enabled || sd_persistent;
+                    sg.force_tool_active = force_tool.active();
+                    sg.max_verify_m = eng_vcap + 1;
+                    sg.headroom_k = std::min({eng_chunk_cap, ctx_cap - pos - 1, rem_toks - 1, think_headroom - 1});
+                    sg.max_k = specsplice_max_k_req;
+                    sg.min_k = specsplice_k12::kMinSpliceK;
+                    const auto sgr = specsplice_k12::evaluate_specsplice_gate(sg);
+                    if (!sgr.allowed) return false;
+
+                    specsplice_table->sync(history);
+                    int32_t ss12_suf[specsplice_k12::kMaxMaxKEnv] = {};
+                    int ss12_anchor = 0;
+                    int ss12_suf_k = specsplice_table->query_longest_continuation(
+                        history.data(), history.size(),
+                        specsplice_k12::kAnchorMinN, specsplice_k12::kAnchorMaxN,
+                        sgr.eff_max_k, ss12_suf, &ss12_anchor);
+                    ss12_suf_k = trim_draft_barrier(ss12_suf, ss12_suf_k);
+                    if (ss12_suf_k < specsplice_k12::kMinSpliceK) return false;
+
+                    specsplice_k12::SpecSplicePlan plan{};
+                    if (ss12_anchor >= 5 || !can_mtp || (adaptive_mtp_k_active && step_mtp_k_cap < 1)) {
+                        // Exact 5/6-gram anchor hit bypasses MTP draft GPU cost (TVD=0 verified).
+                        plan = specsplice_k12::splice_mtp_and_suffix(
+                            nullptr, 0, ss12_suf, ss12_suf_k, ss12_anchor,
+                            specsplice_k12::kMinSpliceK, sgr.eff_max_k, specsplice_k12::kAnchorMinN);
+                    } else {
+                        // Weak 4-gram anchor: require MTP prefix agreement before splicing.
+                        int32_t ss12_mtp[specsplice_k12::kDefaultMtpPrefixCap] = {};
+                        const int mtp_req = std::min({
+                            specsplice_k12::kDefaultMtpPrefixCap, sgr.eff_max_k, step_mtp_k_cap});
+                        const int mtp_n = draft_mtp_coupled(next_tok, pos, mtp_req, ss12_mtp);
+                        const int mtp_trim = trim_draft_barrier(ss12_mtp, mtp_n);
+                        plan = specsplice_k12::splice_mtp_and_suffix(
+                            ss12_mtp, mtp_trim, ss12_suf, ss12_suf_k, ss12_anchor,
+                            specsplice_k12::kMinSpliceK, sgr.eff_max_k, specsplice_k12::kAnchorMinN);
+                    }
+                    if (!plan.applied || plan.draft_k > eng_vcap) return false;
+                    for (int i = 0; i < plan.draft_k; ++i) {
+                        draft_buf[i] = plan.tokens[static_cast<size_t>(i)];
+                    }
+                    dk = trim_draft_barrier(draft_buf, plan.draft_k);
+                    if (dk < specsplice_k12::kMinSpliceK) {
+                        dk = 0;
+                        return false;
+                    }
+                    plan.draft_k = dk;
+                    specsplice_used_this_step = true;
+                    specsplice_clamped_step = sgr.clamped_by_verify_m;
+                    specsplice_plan_step = plan;
+                    chosen_src = DraftSource::None;  // Keep EVICT MTP EMA isolated.
+                    return true;
+                };
+
+                if (!try_specsplice_k12()) {
                 int32_t clm_buf[kMaxSpecDraft] = {};
                 int clm_dk = 0;
                 bool clm_buf_from_infgram = false;
@@ -7363,6 +7464,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         }
                     }
                 }
+                }  // if (!try_specsplice_k12())
             } else {
                 // Legacy path (NEFON_NEMOCHONK_EVICT_PLANNER=0) for A/B comparison.
                 if (ngram_before_mtp && max_dk >= 2 && tail_n >= 4) {
@@ -7532,7 +7634,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
 
             const bool sd_bypass_now = sd_req_bypass || step_spec_grammar || deepconf_rows_wanted ||
-                                       step_ch_dsg || (engine_.mtp_rwf_w() != 0.0f);
+                                       step_ch_dsg || (engine_.mtp_rwf_w() != 0.0f) ||
+                                       specsplice_used_this_step;
             if (!sd_bypass_now) {
                 specdepth::SpecDepthInput sd_in{};
                 sd_in.dk = dk;
@@ -7683,6 +7786,26 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     req_gsp_forced_toks += static_cast<uint64_t>(std::min(vr.n_accepted, gsp_n_forced));
                     gsp_alpha_ema = hf::nemochonk::spec_grammar::update_free_alpha_ema(
                         gsp_alpha_ema, gsp_n_forced, gsp_n_free, vr.n_accepted);
+                }
+                if (specsplice_used_this_step) {
+                    const int ss12_acc = std::min(vr.n_accepted, dk);
+                    ++req_ss12_steps;
+                    req_ss12_drafted += static_cast<uint64_t>(dk);
+                    req_ss12_accepted += static_cast<uint64_t>(ss12_acc);
+                    specsplice_steps_.fetch_add(1, std::memory_order_relaxed);
+                    specsplice_drafted_.fetch_add(static_cast<uint64_t>(dk), std::memory_order_relaxed);
+                    specsplice_accepted_.fetch_add(static_cast<uint64_t>(ss12_acc), std::memory_order_relaxed);
+                    if (specsplice_plan_step.used_exact_anchor) {
+                        ++req_ss12_anchor_hits;
+                        specsplice_anchor_hits_.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        ++req_ss12_mtp_splices;
+                        specsplice_mtp_splices_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (specsplice_clamped_step) {
+                        ++req_ss12_clamped;
+                        specsplice_clamped_.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 // C3: Record EVERY (drafted, accepted) outcome including 0-accepted rounds!
                 if (use_evict_planner && chosen_src != DraftSource::None) {
@@ -8361,6 +8484,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 static_cast<unsigned long long>(req_gsp_forced_toks),
                 static_cast<unsigned long long>(req_gsp_skipped_mtp_steps),
                 static_cast<unsigned long long>(req_gsp_early_flushes));
+        }
+        if (specsplice_k12_req && req_ss12_steps > 0) {
+            std::fprintf(
+                stderr,
+                "[specsplice_k12] steps=%llu drafted=%llu accepted=%llu mtp_splices=%llu anchor_hits=%llu clamped=%llu\n",
+                static_cast<unsigned long long>(req_ss12_steps),
+                static_cast<unsigned long long>(req_ss12_drafted),
+                static_cast<unsigned long long>(req_ss12_accepted),
+                static_cast<unsigned long long>(req_ss12_mtp_splices),
+                static_cast<unsigned long long>(req_ss12_anchor_hits),
+                static_cast<unsigned long long>(req_ss12_clamped));
         }
         engine_.dump_mtp_profile();
         const std::string l_client = client_name.empty() ? (is_anthropic ? "anthropic-api" : "openai-api") : client_name;
@@ -10327,6 +10461,43 @@ void NemoChonkHttpServer::run() {
             {"zero_qkv_hotswap_hits", engine_.zero_qkv_hotswap_hits()},
             {"zero_qkv_hotswap_rejects", engine_.zero_qkv_hotswap_rejects()},
             {"zero_qkv_last_preserved_tokens", engine_.last_lora_swap_preserved_tokens()},
+            {"ag_hybrid_transport", [&]() -> nlohmann::json {
+                const auto ag = engine_.ag_hybrid_stats();
+                return {
+                    {"enabled", ag.enabled},
+                    {"heal_window_tokens", ag.heal_window_tokens},
+                    {"max_edit_ratio", ag.max_edit_ratio},
+                    {"hits", ag.hits},
+                    {"rejects", ag.rejects},
+                    {"saved_tokens", ag.saved_tokens},
+                    {"transported_tokens", ag.transported_tokens},
+                    {"last_saved_tokens", ag.last_saved_tokens},
+                    {"last_recompute_tokens", ag.last_recompute_tokens},
+                    {"last_reason", ag.last_reason ? ag.last_reason : "disabled"}
+                };
+            }()},
+            {"batch_cow_prefix", [&]() -> nlohmann::json {
+                batch_cow::BatchCowPrefixStats bc{};
+                bc.enabled = batch_shared_cow_prefix_enabled_;
+                std::shared_ptr<HeteroBatchRunner> r;
+                {
+                    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                    r = hetero_runner_;
+                }
+                if (r) bc = r->batch_cow_prefix_stats();
+                return {
+                    {"enabled", bc.enabled},
+                    {"plans_built", bc.plans_built},
+                    {"shared_tokens_saved", bc.shared_tokens_saved},
+                    {"prefill_tokens_executed", bc.prefill_tokens_executed},
+                    {"cow_splits", bc.cow_splits},
+                    {"live_blocks", bc.live_blocks},
+                    {"total_refcount", bc.total_refcount},
+                    {"active_slots", bc.active_slots},
+                    {"blocks_allocated", bc.blocks_allocated},
+                    {"blocks_freed", bc.blocks_freed}
+                };
+            }()},
             {"sa_hcb", {
                 {"enabled", resolve_sa_hcb_antiloop_from_env()},
                 {"triggers", sa_hcb_triggers_.load(std::memory_order_relaxed)},
@@ -10336,6 +10507,42 @@ void NemoChonkHttpServer::run() {
                 {"cycle_mask_armed", engine_.dsa_cycle_span_mask_armed()},
                 {"cycle_mask_lo", engine_.dsa_cycle_mask_lo()},
                 {"cycle_mask_hi", engine_.dsa_cycle_mask_hi()}
+            }},
+            {"hsr", [&]() -> nlohmann::json {
+                const auto hs = engine_.hsr_stats();
+                return nlohmann::json{
+                    {"enabled", engine_.hsr_enabled()},
+                    {"eligible", engine_.hsr_eligible()},
+                    {"vram_only_active", engine_.hsr_vram_only_dsa_mode()},
+                    {"hsr_rounds", hs.hsr_rounds},
+                    {"hsr_drafted", hs.hsr_drafted},
+                    {"hsr_accepted", hs.hsr_accepted},
+                    {"hsr_early_flushes", hs.hsr_early_flushes},
+                    {"hsr_nan_flushes", hs.hsr_nan_flushes},
+                    {"hsr_k1_star", hs.hsr_k1_star},
+                    {"alpha_ema", hs.alpha_ema},
+                    {"t_scan_ema_ms", hs.t_scan_ema_ms},
+                    {"t_fast_ema_ms", hs.t_fast_ema_ms},
+                    {"t_verify_per_tok_ema_ms", hs.t_verify_per_tok_ema_ms}
+                };
+            }()},
+            {"ak5_gdp3_ring", {
+                {"enabled", engine_.ak5_gdp3_ring_enabled()},
+                {"interval", engine_.ak5_ring_interval()},
+                {"generation", engine_.ak5_generation()},
+                {"host_bytes", engine_.ak5_allocated_host_bytes()},
+                {"captures", engine_.ak5_captures()},
+                {"rollbacks", engine_.ak5_rollbacks()}
+            }},
+            {"specsplice", {
+                {"enabled", resolve_specsplice_k12_from_env()},
+                {"max_k", resolve_specsplice_max_k_from_env()},
+                {"steps", specsplice_steps_.load(std::memory_order_relaxed)},
+                {"drafted", specsplice_drafted_.load(std::memory_order_relaxed)},
+                {"accepted", specsplice_accepted_.load(std::memory_order_relaxed)},
+                {"mtp_splices", specsplice_mtp_splices_.load(std::memory_order_relaxed)},
+                {"anchor_hits", specsplice_anchor_hits_.load(std::memory_order_relaxed)},
+                {"clamped", specsplice_clamped_.load(std::memory_order_relaxed)}
             }},
             {"slot0", slots["slot0"]},
             {"slot1", slots["slot1"]},

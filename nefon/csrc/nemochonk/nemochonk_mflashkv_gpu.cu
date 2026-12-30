@@ -1501,6 +1501,129 @@ void launch_mflashkv_gpu_dequant_k4v2_to_bf16(
     }
 }
 
+// ----------------------------------------------------------------------------
+// Kernel 7 (Wave-97 T1): HSR VRAM-resident current-epoch top-K selector
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256)
+void mflashkv_gpu_build_hsr_resident_topk_kernel(
+    const uint32_t* __restrict__ tags_l,
+    const uint32_t* __restrict__ meta_l,
+    const uint8_t* __restrict__ ctrl_raw,
+    uint32_t total_lines,
+    uint32_t layer_id,
+    int32_t* __restrict__ d_topk_idx,
+    int32_t* __restrict__ d_topk_counts,
+    const int32_t* __restrict__ d_past_len,
+    int host_past_len,
+    int M,
+    int topk_cap,
+    int local_window,
+    int32_t mask_lo,
+    int32_t mask_hi,
+    const int32_t* __restrict__ d_early_stop)
+{
+    if (mf_should_early_exit(d_early_stop)) return;
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M || d_topk_idx == nullptr || d_topk_counts == nullptr || topk_cap <= 0) return;
+
+    __shared__ uint32_t s_epoch;
+    __shared__ uint32_t s_force_miss;
+    __shared__ int32_t  s_cnt;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        const auto* ctrl = reinterpret_cast<const MFlashKvLayerCtrl*>(ctrl_raw);
+        s_epoch = mf_load_u32_acq(&ctrl->epoch) & kMetaEpochMask;
+        s_force_miss = mf_load_u32_acq(&ctrl->force_miss);
+        s_cnt = 0;
+    }
+    __syncthreads();
+
+    const int cur_past = (d_past_len != nullptr) ? mf_load_i32_acq(d_past_len) : host_past_len;
+    const int seq_len = cur_past + m + 1;
+    if (s_epoch == 0u || s_force_miss != 0u || seq_len <= 0) {
+        if (tid == 0) d_topk_counts[m] = 0;
+        return;
+    }
+
+    int32_t* row_out = d_topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap);
+    const uint32_t cur_epoch = s_epoch;
+    const int32_t eff_local = (local_window > 0) ? local_window : 512;
+    const int32_t recent_lo = (seq_len > eff_local)
+        ? ((seq_len - eff_local > 256) ? (seq_len - eff_local) : 256)
+        : 256;
+    const bool has_mask = (mask_lo >= 0 && mask_hi > mask_lo);
+    const uint32_t expected_layer = (layer_id & kTagLayerMask);
+
+    auto scan_band = [&](int32_t band_lo, int32_t band_hi) {
+        if (band_lo >= band_hi || *reinterpret_cast<const volatile int32_t*>(&s_cnt) >= topk_cap) return;
+        for (uint32_t line = static_cast<uint32_t>(tid); line < total_lines; line += 256u) {
+            if (*reinterpret_cast<const volatile int32_t*>(&s_cnt) >= topk_cap) break;
+            const uint32_t t = mf_load_u32_rlx(tags_l + line);
+            if ((t & kTagValidBit) == 0u) continue;
+            if (((t >> kTagLayerShift) & kTagLayerMask) != expected_layer) continue;
+            const int32_t row = static_cast<int32_t>(t & kTagRowMask);
+            if (row < band_lo || row >= band_hi) continue;
+            if (has_mask && row >= mask_lo && row < mask_hi) continue;
+            const uint32_t mt = mf_load_u32_rlx(meta_l + line);
+            if (meta_epoch(mt) != cur_epoch) continue;
+            const int32_t pos = atomicAdd(&s_cnt, 1);
+            if (pos < topk_cap) {
+                row_out[pos] = row;
+            } else {
+                break;
+            }
+        }
+        __syncthreads();
+    };
+
+    // Priority order: sinks [0..256), recent local tail, then cached long-range needles.
+    scan_band(0, (seq_len < 256) ? seq_len : 256);
+    scan_band(recent_lo, seq_len);
+    scan_band(256, (recent_lo < seq_len) ? recent_lo : seq_len);
+
+    if (tid == 0) {
+        d_topk_counts[m] = (s_cnt < topk_cap) ? s_cnt : topk_cap;
+    }
+}
+
+void launch_mflashkv_gpu_build_hsr_resident_topk(
+    const MFlashKvGpuSlab& slab,
+    uint32_t layer_id,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_past_len,
+    int host_past_len,
+    int M,
+    int topk_cap,
+    int local_window,
+    int32_t mask_lo,
+    int32_t mask_hi,
+    cudaStream_t stream,
+    const int32_t* d_early_stop)
+{
+    if (!slab.base || !slab.lay.valid || layer_id >= slab.lay.num_layers) return;
+    if (!d_topk_idx || !d_topk_counts || M <= 0 || topk_cap <= 0) return;
+    const uint32_t total_lines = static_cast<uint32_t>(slab.lay.lines_per_layer);
+    if (total_lines == 0u) return;
+    mflashkv_gpu_build_hsr_resident_topk_kernel<<<M, 256, 0, stream>>>(
+        slab.tags_ptr(layer_id),
+        slab.meta_ptr(layer_id),
+        reinterpret_cast<const uint8_t*>(slab.ctrl_ptr(layer_id)),
+        total_lines,
+        layer_id,
+        d_topk_idx,
+        d_topk_counts,
+        d_past_len,
+        host_past_len,
+        M,
+        topk_cap,
+        local_window,
+        mask_lo,
+        mask_hi,
+        d_early_stop);
+}
+
 } // namespace mflashkv_gpu
 } // namespace nemochonk
 } // namespace hf

@@ -37,6 +37,7 @@
 // Pure C++20 header-only, zero GPU/CUDA dependency (host-safe).
 // ============================================================================
 
+#include "nemochonk_opticpak_au_int8.hpp"
 #include "nemochonk_opticpak_reentry.hpp"
 
 #include <algorithm>
@@ -124,6 +125,7 @@ struct VitManifestOptions {
     bool require_contiguous     = true;
     bool require_exact_filesize = false;  // optional pin to kVitExpectedFileSize
     bool enable_reentry_plan    = false;
+    bool allow_au_int8          = false;  // Wave-97 (Invention AU): opt-in v2_quant INT8-G128 loader
     uint64_t vram_cap_bytes     = kStreamVramCapBytes;
 };
 
@@ -149,6 +151,28 @@ struct OpticPakVitManifest {
     std::vector<VitTensorSpan> all_tensors;  // sorted by payload offset
 
     OpticPakStreamPlan stream_plan;
+    AuQuantManifestMeta au_quant;  // Wave-97 (Invention AU): populated iff format == v2_quant
+
+    bool is_au_int8() const noexcept { return au_quant.active; }
+
+    uint64_t layer_bytes(uint32_t layer_idx) const noexcept {
+        if (au_quant.active && layer_idx < kNumVitLayers) {
+            return au_quant.layers[layer_idx].byte_size;
+        }
+        return kVitLayerBytesBf16;
+    }
+
+    uint64_t max_layer_bytes() const noexcept {
+        return au_quant.active ? au_quant.max_layer_bytes : kVitLayerBytesBf16;
+    }
+
+    uint64_t max_attn_chunk_bytes() const noexcept {
+        return au_quant.active ? au_quant.max_attn_chunk_bytes : 33558528ULL;
+    }
+
+    uint64_t max_ffn_chunk_bytes() const noexcept {
+        return au_quant.active ? au_quant.max_ffn_chunk_bytes : 75501568ULL;
+    }
 
     uint64_t total_tensor_count() const noexcept {
         return static_cast<uint64_t>(all_tensors.size());
@@ -180,6 +204,7 @@ struct OpticPakVitManifest {
         adapter_w_out = {};
         all_tensors.clear();
         stream_plan = {};
+        au_quant.clear();
     }
 };
 
@@ -292,6 +317,458 @@ inline bool validate_and_build_span(
     return true;
 }
 
+inline LoadResult parse_au_v2_quant_from_json_header(
+    const detail::JsonHeader& hdr,
+    uint64_t header_len,
+    uint64_t total_file_size,
+    uint64_t payload_offset,
+    uint64_t payload_size,
+    OpticPakVitManifest& out,
+    const VitManifestOptions& opts,
+    std::string_view source_label) {
+    LoadResult res;
+    if (!opts.allow_au_int8) {
+        res.error = "v2_quant checkpoint ('" + std::string(kVitV2QuantFormat) +
+                    "') requires NEFON_OPTICPAK_AU_INT8=1";
+        return res;
+    }
+    if (opts.require_exact_filesize &&
+        payload_size != kVitV2FlagshipPayloadBytes &&
+        payload_size != kVitV2PinL19L29PayloadBytes) {
+        res.error = "unexpected payload size for nemochonk_vision_mmproj_v2_quant";
+        return res;
+    }
+
+    // Strict check of all required / optional AU v2_quant metadata tags.
+    auto qs_it = hdr.metadata.find("quant_scheme");
+    if (qs_it == hdr.metadata.end() || qs_it->second != kAuQuantScheme) {
+        res.error = "missing or invalid __metadata__.quant_scheme (expected '" +
+                    std::string(kAuQuantScheme) + "')";
+        return res;
+    }
+    auto gs_it = hdr.metadata.find("group_size");
+    if (gs_it == hdr.metadata.end() || gs_it->second != "128") {
+        res.error = "missing or invalid __metadata__.group_size (expected '128')";
+        return res;
+    }
+    auto sd_it = hdr.metadata.find("scale_dtype");
+    if (sd_it == hdr.metadata.end() || sd_it->second != kAuScaleDtype) {
+        res.error = "missing or invalid __metadata__.scale_dtype (expected '" +
+                    std::string(kAuScaleDtype) + "')";
+        return res;
+    }
+    std::string nonlayer_dtype = std::string(kAuNonLayerDtype);
+    if (auto nl_it = hdr.metadata.find("nonlayer_dtype"); nl_it != hdr.metadata.end()) {
+        if (nl_it->second != kAuNonLayerDtype) {
+            res.error = "invalid __metadata__.nonlayer_dtype: '" + nl_it->second +
+                        "' (expected 'BF16')";
+            return res;
+        }
+        nonlayer_dtype = nl_it->second;
+    }
+    std::string pinned_raw;
+    uint32_t pinned_mask = 0u;
+    if (auto pin_it = hdr.metadata.find("bf16_pinned_layers"); pin_it != hdr.metadata.end()) {
+        pinned_raw = pin_it->second;
+        if (!au_detail::parse_bf16_pinned_layers(pinned_raw, pinned_mask, res.error)) {
+            return res;
+        }
+    }
+    if (auto tt_it = hdr.metadata.find("total_tensors"); tt_it != hdr.metadata.end()) {
+        uint32_t declared_total = 0u;
+        if (!au_detail::parse_u32_strict(tt_it->second, declared_total) ||
+            static_cast<size_t>(declared_total) != hdr.tensors.size()) {
+            res.error = "__metadata__.total_tensors mismatch: declared='" + tt_it->second +
+                        "', actual=" + std::to_string(hdr.tensors.size());
+            return res;
+        }
+    }
+
+    // Fail-closed early scan rejecting any FP8 tensor anywhere in the file.
+    for (const auto& kv : hdr.tensors) {
+        if (au_detail::is_fp8_dtype(kv.second.dtype)) {
+            res.error = "FP8 dtype '" + kv.second.dtype + "' rejected for tensor '" + kv.first +
+                        "' (unsupported on gfx1100; AU requires I8 + F16 group-128 scales or BF16)";
+            return res;
+        }
+    }
+
+    OpticPakVitManifest tmp;
+    tmp.file_size = total_file_size;
+    tmp.header_len = header_len;
+    tmp.payload_offset = payload_offset;
+    tmp.payload_size = payload_size;
+    tmp.format = std::string(kVitV2QuantFormat);
+    tmp.source_path = std::string(source_label);
+
+    if (auto it = hdr.metadata.find("mode"); it != hdr.metadata.end()) tmp.mode = it->second;
+    if (auto it = hdr.metadata.find("trained_steps"); it != hdr.metadata.end()) {
+        char* endp = nullptr;
+        unsigned long long v = std::strtoull(it->second.c_str(), &endp, 10);
+        if (endp && *endp == '\0') tmp.trained_steps = static_cast<uint64_t>(v);
+    }
+    if (auto it = hdr.metadata.find("ema_decay"); it != hdr.metadata.end()) {
+        char* endp = nullptr;
+        double v = std::strtod(it->second.c_str(), &endp);
+        if (endp && *endp == '\0' && std::isfinite(v)) tmp.ema_decay = v;
+    }
+
+    AuQuantManifestMeta au;
+    au.active = true;
+    au.group_size = kAuGroupSize;
+    au.bf16_pinned_mask = pinned_mask;
+    au.payload_bytes = payload_size;
+    au.payload_256b_aligned = ((payload_offset % kAuLayerAlignBytes) == 0ULL);
+    au.all_tensors_64b_aligned = true;
+    au.all_layers_256b_aligned = true;
+    au.quant_scheme = qs_it->second;
+    au.scale_dtype = sd_it->second;
+    au.nonlayer_dtype = nonlayer_dtype;
+    au.bf16_pinned_layers_raw = pinned_raw;
+
+    tmp.all_tensors.reserve(hdr.tensors.size());
+
+    auto push_checked_bf16 = [&](std::string_view name,
+                                 const std::vector<int64_t>& shape,
+                                 VitTensorSpan& dst) -> bool {
+        if (!validate_and_build_span(hdr, name, shape, payload_offset, payload_size, dst, res.error)) {
+            return false;
+        }
+        if ((dst.data_offset_begin % kAuTensorAlignBytes) != 0ULL) {
+            res.error = "v2_quant BF16 tensor offset not 64-B aligned: " + std::string(name) +
+                        " (off=" + std::to_string(dst.data_offset_begin) + ")";
+            return false;
+        }
+        tmp.all_tensors.push_back(dst);
+        return true;
+    };
+
+    if (!push_checked_bf16(kNamePatchMerger,
+                           {static_cast<int64_t>(kHiddenDim), static_cast<int64_t>(kVitMergedInputDim)},
+                           tmp.patch_merger) ||
+        !push_checked_bf16(kNamePreProjNorm,
+                           {static_cast<int64_t>(kHiddenDim)},
+                           tmp.pre_mm_projector_norm) ||
+        !push_checked_bf16(kNameLnPre,
+                           {static_cast<int64_t>(kHiddenDim)},
+                           tmp.ln_pre) ||
+        !push_checked_bf16(kNamePatchConv,
+                           {static_cast<int64_t>(kHiddenDim), static_cast<int64_t>(kVitNumChannels),
+                            static_cast<int64_t>(kVitPatchSize), static_cast<int64_t>(kVitPatchSize)},
+                           tmp.patch_conv) ||
+        !push_checked_bf16(kNameAdapterWIn,
+                           {static_cast<int64_t>(kVitAdapterHiddenDim), static_cast<int64_t>(kHiddenDim)},
+                           tmp.adapter_w_in) ||
+        !push_checked_bf16(kNameAdapterWOut,
+                           {static_cast<int64_t>(kVitAdapterHiddenDim), static_cast<int64_t>(kVitAdapterHiddenDim)},
+                           tmp.adapter_w_out)) {
+        return res;
+    }
+
+    auto make_span = [&](const std::string& name, const JsonTensorEntry& t) -> VitTensorSpan {
+        VitTensorSpan sp;
+        sp.name = name;
+        sp.shape = t.shape;
+        sp.data_offset_begin = t.offset_begin;
+        sp.data_offset_end = t.offset_end;
+        sp.file_offset_begin = payload_offset + t.offset_begin;
+        sp.byte_size = t.offset_end - t.offset_begin;
+        return sp;
+    };
+
+    for (uint32_t l = 0u; l < kNumVitLayers; ++l) {
+        const std::string lprefix = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+        const bool is_pinned_layer = ((pinned_mask & (1u << l)) != 0u);
+        AuLayerLayout& ll = au.layers[l];
+        ll.layer_idx = l;
+        ll.pinned_bf16_meta = is_pinned_layer;
+
+        uint64_t layer_min_data = std::numeric_limits<uint64_t>::max();
+        uint64_t layer_max_data = 0ULL;
+        uint64_t attn_min_data = std::numeric_limits<uint64_t>::max();
+        uint64_t attn_max_data = 0ULL;
+        uint64_t ffn_min_data = std::numeric_limits<uint64_t>::max();
+        uint64_t ffn_max_data = 0ULL;
+        uint64_t attn_bytes_sum = 0ULL;
+        uint64_t ffn_bytes_sum = 0ULL;
+        uint32_t l_quant = 0u;
+        uint32_t l_bf16 = 0u;
+
+        auto track_range = [&](uint64_t db, uint64_t de, bool in_ffn) {
+            layer_min_data = std::min(layer_min_data, db);
+            layer_max_data = std::max(layer_max_data, de);
+            if (in_ffn) {
+                ffn_min_data = std::min(ffn_min_data, db);
+                ffn_max_data = std::max(ffn_max_data, de);
+                ffn_bytes_sum += (de - db);
+            } else {
+                attn_min_data = std::min(attn_min_data, db);
+                attn_max_data = std::max(attn_max_data, de);
+                attn_bytes_sum += (de - db);
+            }
+        };
+
+        auto parse_linear = [&](size_t m_idx, uint64_t chunk_base_cursor, uint64_t& out_next_cursor) -> bool {
+            const AuMatrixSpec& spec = kAuMatrixSpecs[m_idx];
+            const std::string mat_prefix = lprefix + std::string(spec.prefix);
+            const std::string k_qw = mat_prefix + ".qweight";
+            const std::string k_sc = mat_prefix + ".scales";
+            const std::string k_bf = mat_prefix + ".weight";
+            const auto it_qw = hdr.tensors.find(k_qw);
+            const auto it_sc = hdr.tensors.find(k_sc);
+            const auto it_bf = hdr.tensors.find(k_bf);
+            const bool has_qw = (it_qw != hdr.tensors.end());
+            const bool has_sc = (it_sc != hdr.tensors.end());
+            const bool has_bf = (it_bf != hdr.tensors.end());
+
+            if ((has_qw || has_sc) && has_bf) {
+                res.error = "v2_quant conflicting qweight/scales and BF16 weight for: " + mat_prefix;
+                return false;
+            }
+            if (has_qw && !has_sc) {
+                res.error = "v2_quant missing scales tensor for quantized weight: " + k_qw;
+                return false;
+            }
+            if (!has_qw && has_sc) {
+                res.error = "v2_quant orphan scales tensor without qweight: " + k_sc;
+                return false;
+            }
+            if (!has_qw && !has_bf) {
+                res.error = "v2_quant missing required matrix tensor: " + mat_prefix;
+                return false;
+            }
+
+            AuMatrixLayout& ml = ll.matrices[m_idx];
+            ml.rows = spec.rows;
+            ml.cols = spec.cols;
+
+            if (has_qw) {
+                if (is_pinned_layer) {
+                    res.error = "v2_quant layer " + std::to_string(l) +
+                                " is in bf16_pinned_layers but contains quantized matrix: " + k_qw;
+                    return false;
+                }
+                if ((spec.cols % kAuGroupSize) != 0u) {
+                    res.error = "v2_quant matrix K not divisible by 128: " + k_qw;
+                    return false;
+                }
+                const uint32_t ng = spec.cols / kAuGroupSize;
+                if (!au_detail::check_tensor_entry_strict(
+                        it_qw->second, k_qw, "I8",
+                        {static_cast<int64_t>(spec.rows), static_cast<int64_t>(spec.cols)},
+                        sizeof(int8_t), payload_size, true, res.error) ||
+                    !au_detail::check_tensor_entry_strict(
+                        it_sc->second, k_sc, kAuScaleDtype,
+                        {static_cast<int64_t>(spec.rows), static_cast<int64_t>(ng)},
+                        sizeof(uint16_t), payload_size, true, res.error)) {
+                    return false;
+                }
+                const uint64_t qw_b = it_qw->second.offset_begin;
+                const uint64_t qw_e = it_qw->second.offset_end;
+                const uint64_t sc_b = it_sc->second.offset_begin;
+                const uint64_t sc_e = it_sc->second.offset_end;
+                if (opts.require_contiguous && (qw_b != chunk_base_cursor || sc_b != qw_e)) {
+                    res.error = "v2_quant non-canonical offset order for quantized matrix: " + mat_prefix;
+                    return false;
+                }
+                ml.is_quant_int8 = true;
+                ml.num_groups = ng;
+                ml.data_off_weight = qw_b;
+                ml.data_off_scales = sc_b;
+                ml.file_off_weight = payload_offset + qw_b;
+                ml.file_off_scales = payload_offset + sc_b;
+                ml.weight_bytes = qw_e - qw_b;
+                ml.scales_bytes = sc_e - sc_b;
+                au.total_scale_bytes += ml.scales_bytes;
+                track_range(qw_b, qw_e, spec.in_ffn_chunk);
+                track_range(sc_b, sc_e, spec.in_ffn_chunk);
+                tmp.all_tensors.push_back(make_span(k_qw, it_qw->second));
+                tmp.all_tensors.push_back(make_span(k_sc, it_sc->second));
+                out_next_cursor = sc_e;
+                ++l_quant;
+                ++au.quant_matrix_count;
+            } else {
+                if (!au_detail::check_tensor_entry_strict(
+                        it_bf->second, k_bf, "BF16",
+                        {static_cast<int64_t>(spec.rows), static_cast<int64_t>(spec.cols)},
+                        sizeof(uint16_t), payload_size, true, res.error)) {
+                    return false;
+                }
+                const uint64_t bf_b = it_bf->second.offset_begin;
+                const uint64_t bf_e = it_bf->second.offset_end;
+                if (opts.require_contiguous && bf_b != chunk_base_cursor) {
+                    res.error = "v2_quant non-canonical offset order for BF16 matrix: " + mat_prefix;
+                    return false;
+                }
+                ml.is_quant_int8 = false;
+                ml.num_groups = 0u;
+                ml.data_off_weight = bf_b;
+                ml.file_off_weight = payload_offset + bf_b;
+                ml.weight_bytes = bf_e - bf_b;
+                track_range(bf_b, bf_e, spec.in_ffn_chunk);
+                tmp.all_tensors.push_back(make_span(k_bf, it_bf->second));
+                out_next_cursor = bf_e;
+                ++l_bf16;
+                ++au.bf16_matrix_count;
+            }
+            return true;
+        };
+
+        auto parse_norm = [&](const char* suffix, bool in_ffn, uint64_t expected_off,
+                              uint64_t& out_data_off, uint64_t& out_next_cursor) -> bool {
+            const std::string nm = lprefix + suffix;
+            const auto it = hdr.tensors.find(nm);
+            if (it == hdr.tensors.end()) {
+                res.error = "v2_quant missing norm tensor: " + nm;
+                return false;
+            }
+            if (!au_detail::check_tensor_entry_strict(
+                    it->second, nm, "BF16", {static_cast<int64_t>(kHiddenDim)},
+                    sizeof(uint16_t), payload_size, true, res.error)) {
+                return false;
+            }
+            if (opts.require_contiguous && it->second.offset_begin != expected_off) {
+                res.error = "v2_quant non-canonical offset for norm tensor: " + nm;
+                return false;
+            }
+            out_data_off = it->second.offset_begin;
+            out_next_cursor = it->second.offset_end;
+            track_range(it->second.offset_begin, it->second.offset_end, in_ffn);
+            tmp.all_tensors.push_back(make_span(nm, it->second));
+            return true;
+        };
+
+        // Determine layer attn chunk start from wk (qweight or weight).
+        const auto it_wk_q  = hdr.tensors.find(lprefix + "attention.wk.qweight");
+        const auto it_wk_sc = hdr.tensors.find(lprefix + "attention.wk.scales");
+        const auto it_wk_b  = hdr.tensors.find(lprefix + "attention.wk.weight");
+        uint64_t cursor = 0ULL;
+        if (it_wk_q != hdr.tensors.end()) cursor = it_wk_q->second.offset_begin;
+        else if (it_wk_b != hdr.tensors.end()) cursor = it_wk_b->second.offset_begin;
+        else if (it_wk_sc != hdr.tensors.end()) {
+            res.error = "v2_quant orphan scales tensor without qweight: " + lprefix + "attention.wk.scales";
+            return res;
+        } else {
+            res.error = "v2_quant missing layer " + std::to_string(l) + " attention.wk tensor";
+            return res;
+        }
+        const uint64_t layer_base_data = cursor;
+
+        for (size_t m = 0u; m < kAuAttnLinearMatrices; ++m) {
+            if (!parse_linear(m, cursor, cursor)) return res;
+        }
+        uint64_t attn_norm_data = 0ULL;
+        if (!parse_norm("attention_norm.weight", false, cursor, attn_norm_data, cursor)) return res;
+        const uint64_t ffn_base_data = cursor;
+
+        for (size_t m = kAuAttnLinearMatrices; m < kAuLinearMatricesPerLayer; ++m) {
+            if (!parse_linear(m, cursor, cursor)) return res;
+        }
+        uint64_t ffn_norm_data = 0ULL;
+        if (!parse_norm("ffn_norm.weight", true, cursor, ffn_norm_data, cursor)) return res;
+
+        // Compute exact chunk-relative offsets for SubLayer & FullLayer streaming.
+        ll.data_offset_begin = layer_min_data;
+        ll.file_offset_begin = payload_offset + layer_min_data;
+        ll.file_offset_end   = payload_offset + layer_max_data;
+        ll.byte_size         = attn_bytes_sum + ffn_bytes_sum;
+        ll.attn_chunk_bytes  = attn_bytes_sum;
+        ll.ffn_chunk_offset  = ffn_base_data - layer_base_data;
+        ll.ffn_chunk_bytes   = ffn_bytes_sum;
+        ll.attn_norm_rel_off = attn_norm_data - layer_base_data;
+        ll.ffn_norm_rel_off  = ffn_norm_data - ffn_base_data;
+
+        for (size_t m = 0u; m < kAuLinearMatricesPerLayer; ++m) {
+            AuMatrixLayout& ml = ll.matrices[m];
+            const uint64_t chunk_base = kAuMatrixSpecs[m].in_ffn_chunk ? ffn_base_data : layer_base_data;
+            ml.weight_rel_off = ml.data_off_weight - chunk_base;
+            if (ml.is_quant_int8) {
+                ml.scales_rel_off = ml.data_off_scales - chunk_base;
+            }
+        }
+
+        const bool layer_contig =
+            (layer_max_data - layer_min_data == ll.byte_size) &&
+            (attn_max_data - attn_min_data == ll.attn_chunk_bytes) &&
+            (ffn_max_data - ffn_min_data == ll.ffn_chunk_bytes) &&
+            (ffn_min_data == attn_max_data);
+        if (opts.require_contiguous && !layer_contig) {
+            res.error = "v2_quant layer " + std::to_string(l) + " chunks are not contiguous";
+            return res;
+        }
+        if ((ll.data_offset_begin % kAuLayerAlignBytes) != 0ULL ||
+            (ll.attn_chunk_bytes % kAuLayerAlignBytes) != 0ULL ||
+            (ll.ffn_chunk_bytes % kAuLayerAlignBytes) != 0ULL ||
+            (ll.byte_size % kAuLayerAlignBytes) != 0ULL) {
+            res.error = "v2_quant layer " + std::to_string(l) + " slices are not 256-B DMA aligned";
+            return res;
+        }
+
+        ll.all_quant_int8 = (l_quant == kAuLinearMatricesPerLayer);
+        ll.all_bf16 = (l_bf16 == kAuLinearMatricesPerLayer);
+        if (ll.all_quant_int8) ++au.quant_layer_count;
+        else if (ll.all_bf16) ++au.bf16_layer_count;
+        else ++au.mixed_layer_count;
+
+        au.max_layer_bytes = std::max(au.max_layer_bytes, ll.byte_size);
+        au.max_attn_chunk_bytes = std::max(au.max_attn_chunk_bytes, ll.attn_chunk_bytes);
+        au.max_ffn_chunk_bytes = std::max(au.max_ffn_chunk_bytes, ll.ffn_chunk_bytes);
+
+        VitLayerStreamSlice& sl = tmp.layers[l];
+        sl.layer_idx = l;
+        sl.file_offset_begin = ll.file_offset_begin;
+        sl.file_offset_end = ll.file_offset_end;
+        sl.byte_size = ll.byte_size;
+        sl.contiguous = layer_contig;
+    }
+
+    // Reject any unexpected / extra tensor key (e.g. orphan scales or bogus tensors).
+    if (tmp.all_tensors.size() != hdr.tensors.size()) {
+        res.error = "v2_quant contains unexpected extra tensor(s): parsed=" +
+                    std::to_string(tmp.all_tensors.size()) +
+                    ", header=" + std::to_string(hdr.tensors.size());
+        return res;
+    }
+
+    // Global non-overlap and contiguity check across all tensors.
+    std::sort(tmp.all_tensors.begin(), tmp.all_tensors.end(),
+              [](const VitTensorSpan& a, const VitTensorSpan& b) {
+                  return a.data_offset_begin < b.data_offset_begin;
+              });
+    uint64_t expected_cursor = 0ULL;
+    for (const VitTensorSpan& sp : tmp.all_tensors) {
+        if (sp.data_offset_begin < expected_cursor) {
+            res.error = "v2_quant overlapping data_offsets at tensor: " + sp.name;
+            return res;
+        }
+        if (opts.require_contiguous && sp.data_offset_begin != expected_cursor) {
+            res.error = "v2_quant gap in data_offsets before tensor: " + sp.name;
+            return res;
+        }
+        expected_cursor = sp.data_offset_end;
+    }
+    if (opts.require_contiguous && expected_cursor != payload_size) {
+        res.error = "v2_quant trailing unreferenced bytes in safetensors payload";
+        return res;
+    }
+
+    au.byte_savings_pct = 100.0 * (1.0 - static_cast<double>(payload_size) /
+                                             static_cast<double>(kVitV1PayloadBytes));
+    tmp.stream_plan = build_stream_plan(
+        kNumVitLayers,
+        au.max_layer_bytes,
+        kStreamPingPongSlots,
+        opts.vram_cap_bytes,
+        opts.enable_reentry_plan,
+        kReentryTargetLayer);
+    tmp.au_quant = std::move(au);
+    tmp.valid = true;
+
+    out = std::move(tmp);
+    res.ok = true;
+    return res;
+}
+
 }  // namespace detail
 
 // Parses and validates a safetensors header buffer WITHOUT reading the 3.34 GB
@@ -309,10 +786,6 @@ inline LoadResult parse_vit_manifest_from_header_bytes(
 
     if (!header_prefix || prefix_size < 8u) {
         res.error = "safetensors header prefix too small (< 8 bytes)";
-        return res;
-    }
-    if (opts.require_exact_filesize && total_file_size != kVitExpectedFileSize) {
-        res.error = "unexpected file size for vision_mmproj_ema_bf16.safetensors";
         return res;
     }
 
@@ -342,8 +815,17 @@ inline LoadResult parse_vit_manifest_from_header_bytes(
         return res;
     }
 
-    // Format tag check.
+    // Format tag check (supports opt-in Wave-97 v2_quant INT8-G128 alongside default v1 BF16).
     auto fmt_it = hdr.metadata.find("format");
+    if (fmt_it != hdr.metadata.end() && fmt_it->second == kVitV2QuantFormat) {
+        return detail::parse_au_v2_quant_from_json_header(
+            hdr, header_len, total_file_size, payload_offset, payload_size,
+            out, opts, source_label);
+    }
+    if (opts.require_exact_filesize && total_file_size != kVitExpectedFileSize) {
+        res.error = "unexpected file size for vision_mmproj_ema_bf16.safetensors";
+        return res;
+    }
     if (fmt_it != hdr.metadata.end()) {
         if (fmt_it->second != kVitExpectedFormat) {
             res.error = "unexpected format metadata: '" + fmt_it->second +

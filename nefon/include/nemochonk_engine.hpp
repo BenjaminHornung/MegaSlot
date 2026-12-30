@@ -81,7 +81,10 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_sa_hcb_antiloop.hpp"   // Wave-96 T3: opt-in SA-HCB 3-layer anti-loop & DSA cycle-span mask
 #include "nemochonk_dsa_gumbel_scale.hpp"  // Wave-96 T3: opt-in smooth 512K->8M alpha_h(T) Gumbel-tail scaling
 #include "nemochonk_cow_prefix_arena.hpp"    // Wave-96 T4: opt-in CoW spilled-prefix reuse + dead MTP compaction + atomic NVMe spill
+#include "nemochonk_ag_hybrid_transport.hpp" // Wave-97 T4 / Invention AG: opt-in position-free NoPE-DSA suffix transport
 #include "nemochonk_super4096_8m.hpp"        // Wave-96 T4: opt-in Super4096-VRAM (<=16 MiB @ 8M) 2-level coarse indexer
+#include "nemochonk_hsr_controller.hpp"      // Wave-97 T1: opt-in HSR Horizon-Speculative Retrieval (0 B perm VRAM, TVD=0)
+#include "nemochonk_ak5_gdp3_ring.hpp"       // Wave-97 T1: opt-in AK5 4-slot Host-RAM GDP3 loop-excision snapshot ring
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -1550,6 +1553,8 @@ public:
     int pageable_slot_cap() const noexcept { return pageable_slot_cap_; }
     bool batch_exact_suffix_merge() const noexcept { return batch_exact_suffix_merge_; }
     void prefill_into_slot(int slot, const int64_t* tokens, int count);
+    void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok);
+    void copy_slot_prefix_from(int src_slot, int dst_slot, int prefix_len);
     void fork_batch_slots_from_live(const int32_t* slot_ids, int B);
     void set_batch_slot_phase(int slot, uint8_t phase);
     void set_batch_slot_decensor_think(int slot, bool in_think);
@@ -2259,6 +2264,9 @@ public:
     bool prefix_cow_spilled_reuse_enabled() const noexcept { return prefix_cow_spilled_reuse_enabled_; }
     bool dsa_super4096_8m_enabled() const noexcept { return dsa_super4096_8m_enabled_; }
     size_t super4096_8m_vram_bytes() const noexcept { return super4096_8m_vram_bytes_; }
+    // Wave-97 T4 / Invention AG telemetry accessors (0 B overhead when default OFF).
+    bool ag_hybrid_transport_enabled() const noexcept { return ag_hybrid_enabled_; }
+    ag_hybrid::AgHybridStats ag_hybrid_stats() const noexcept { return ag_hybrid_stats_; }
     Hash128 active_adapter_hash() const noexcept {
         std::lock_guard<std::mutex> lk(active_lora_mtx_);
         return active_runtime_lora_hash_;
@@ -2431,6 +2439,31 @@ public:
     uint64_t tkm_mirror_gather_calls() const noexcept { return tkm_mirror_gather_calls_; }
     bool dsa_gumbel_alpha_scale_enabled() const noexcept { return dsa_gumbel_alpha_scale_enabled_; }
     float dsa_gumbel_beta() const noexcept { return dsa_gumbel_beta_; }
+    // Wave-97 T1: Horizon-Speculative Retrieval (HSR) & AK5 Host-RAM GDP3 Excision Ring (both default OFF).
+    bool hsr_enabled() const noexcept { return hsr_enabled_; }
+    bool hsr_eligible() const noexcept {
+        return hsr_enabled_ && hot_vram_tier_spilled_ && !batch_slab_mode_ &&
+               !ag_hybrid_sequence_tainted_ &&
+               mflashkv_gpu_enabled_ && !mflashkv_gpu_dirty_from_prefill_ &&
+               kv_mode_ == NemoChonkKvMode::K4V2 && dsa_kv_row_bytes_ == 256ULL &&
+               d_shared_big_ != nullptr && d_gdp_state_ != nullptr && d_gdp_conv_state_ != nullptr;
+    }
+    bool hsr_vram_only_dsa_mode() const noexcept { return hsr_vram_only_dsa_mode_; }
+    bool hsr_snapshot_valid() const noexcept { return hsr_snapshot_valid_; }
+    bool set_hsr_vram_only_dsa_mode(bool on) noexcept;
+    bool hsr_snapshot_gdp_to_shared_big(int max_draft_m = 0) noexcept;
+    bool hsr_restore_gdp_from_shared_big() noexcept;
+    hf::nemochonk::hsr::HsrStats hsr_stats() const noexcept { return hsr_ctrl_.stats(); }
+    hf::nemochonk::hsr::HsrDinkelbachController& hsr_controller() noexcept { return hsr_ctrl_; }
+    const hf::nemochonk::hsr::HsrDinkelbachController& hsr_controller() const noexcept { return hsr_ctrl_; }
+
+    bool ak5_gdp3_ring_enabled() const noexcept { return ak5_enabled_ && ak5_ring_.allocated(); }
+    int ak5_ring_interval() const noexcept { return ak5_ring_.interval(); }
+    uint64_t ak5_generation() const noexcept { return ak5_generation_; }
+    size_t ak5_allocated_host_bytes() const noexcept { return ak5_ring_.allocated_host_bytes(); }
+    uint64_t ak5_captures() const noexcept { return ak5_ring_.captures(); }
+    uint64_t ak5_rollbacks() const noexcept { return ak5_ring_.rollbacks(); }
+    bool ak5_rollback_gdp3_to_pre_loop(int32_t t_loop_start) noexcept;
     bool statetier_int8() const { return statetier_int8_; }
     bool q4_trunk() const { return use_q4_trunk_; }
     bool is_moe_exl3() const { return moe_pool_.is_exl3_mode(); }
@@ -3469,6 +3502,9 @@ private:
     // Wave-96 T3 helpers (zero allocation when default OFF).
     void init_tkm_mtp_if_enabled(int max_seq_len);
     void release_tkm_mtp() noexcept;
+    void init_hsr_and_ak5_if_enabled();
+    void release_hsr_and_ak5() noexcept;
+    void ak5_maybe_capture_snapshot(int32_t prev_pos, int32_t new_pos) noexcept;
     void consume_dsa_cycle_span_mask_steps(int committed_tokens) noexcept;
     void maybe_update_dsa_gumbel_alpha(int total_pos) noexcept;
     void init_dfly21_if_enabled();
@@ -5297,6 +5333,17 @@ private:
     int cow_current_meta_built_blocks() const noexcept;
     void cow_clamp_meta_built_blocks(int keep_blocks) noexcept;
     void cow_flush_pending_meta_invalidate() noexcept;
+    // Wave-97 T4 / Invention AG: opt-in position-free NoPE-DSA KV+IdxK suffix transport (default OFF).
+    bool ag_hybrid_enabled_ = false;
+    bool ag_hybrid_sequence_tainted_ = false;
+    ag_hybrid::AgHybridConfig ag_hybrid_cfg_{};
+    mutable ag_hybrid::AgHybridStats ag_hybrid_stats_{};
+    bool try_ag_hybrid_transport_in_prefill(
+        const int64_t* tokens,
+        int n_tokens,
+        bool state_matches,
+        bool has_mm,
+        int& out_eval_offset);
 
     // ResidentMap + 4x ParkedSession Guest Isolation
     ResidentMap resident_;
@@ -5361,6 +5408,24 @@ private:
     std::vector<float> h_dsa_gumbel_base_8m_alpha_;
     int                dsa_gumbel_last_pos_ = -1;
     bool               dsa_gumbel_alpha_dirty_ = false;
+
+    // ---- Wave-97 T1: opt-in HSR (0 B extra permanent VRAM) + AK5 Host-RAM GDP3 Excision Ring ----
+    bool                                        hsr_enabled_ = false;
+    bool                                        hsr_vram_only_dsa_mode_ = false;
+    bool                                        hsr_snapshot_valid_ = false;
+    int32_t                                     hsr_snap_pos_ = 0;
+    int                                         hsr_snap_ring_slot_ = 0;
+    int                                         hsr_snap_max_m_ = 0;
+    hf::nemochonk::hsr::HsrConfig               hsr_cfg_{};
+    hf::nemochonk::hsr::HsrSnapshotSlicePlan    hsr_snap_plan_{};
+    hf::nemochonk::hsr::HsrDinkelbachController hsr_ctrl_{};
+
+    bool                                        ak5_enabled_ = false;
+    uint64_t                                    ak5_generation_ = 1;
+    int32_t                                     ak5_last_hashed_pos_ = 0;
+    uint64_t                                    ak5_last_prefix_hash_ = hf::nemochonk::ak5::kPrefixHashBasis;
+    cudaEvent_t                                 ev_ak5_d2h_done_ = nullptr;
+    hf::nemochonk::ak5::Ak5Gdp3SnapshotRing     ak5_ring_{};
 
     // ---- Wave-29 WS-A-2: fused prefill MTP-KV populate (append-only, end of private section) ----
     // [mtp_kv_batch_cap_ + 1, dim] FP32 staging that splices the previous chunk's
@@ -6155,6 +6220,8 @@ private:
     }
     bool opticpak_logm_kv_merge_enabled_ = false;
     double opticpak_logm_delta_ = ::hf::nemochonk::opticpak_logm::kDefaultEnvDelta;
+    bool opticpak_av_backsub_enabled_ = false;
+    double opticpak_av_delta_ = ::hf::nemochonk::opticpak_logm::kAvDefaultEnvDelta;
     bool kv_logm_has_active_merges_ = false;
     bool kv_logm_buffers_clean_ = true;
     bool kv_logm_skip_warned_ = false;
@@ -6166,7 +6233,12 @@ private:
     uint64_t kv_logm_merged_frames_ = 0;
     uint64_t kv_logm_input_img_tokens_ = 0;
     uint64_t kv_logm_kept_img_tokens_ = 0;
+    uint64_t kv_logm_av_subsumed_anchors_ = 0;
+    uint64_t kv_logm_av_resize_resets_ = 0;
     std::vector<int32_t> kv_logm_merged_span_starts_;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+    ::hf::nemochonk::opticpak_logm::AvBackSubSession kv_logm_av_session_;
+#endif
 
     // ---- Wave-87 T3: Lantern-HOLA-FAS state (0 B VRAM when NEFON_MFLASHKV_LANTERN_HOLA_FAS=0) ----
     void init_lantern_hola_fas_if_enabled();
