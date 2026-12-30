@@ -2624,7 +2624,13 @@ bool build_dag_from_exported_plan(const hf::any_order::ExportedGraphPlan& export
         nd.kernarg_size = en.kernarg_size;
         nd.initial_kernarg = en.packed_kernarg;
         nd.serialize = (!en.known_accesses || en.uses_globals);
-        nd.queue_hint = (!nd.serialize && en.queue_hint == hf::any_order::QueueAffinity::RoutedMoE) ? 1u : 0u;
+        if (en.queue_hint == hf::any_order::QueueAffinity::MtpTail) {
+            nd.queue_hint = 2u; // preserved even when serialize=true so coarse_tail_mode fails closed
+        } else if (!nd.serialize && en.queue_hint == hf::any_order::QueueAffinity::RoutedMoE) {
+            nd.queue_hint = 1u;
+        } else {
+            nd.queue_hint = 0u;
+        }
         nd.done_bank = (en.bank_arg_index >= 0) ? en.assigned_bank : -1;
         nd.done_bank_kernarg_offset = en.bank_arg_byte_offset;
         nd.soft_tail_partner = en.soft_partner_exec_idx;
@@ -2992,12 +2998,20 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
         return depth[a] != depth[b] ? depth[a] < depth[b] : a < b;
     });
 
-    // Queue assignment (serializing nodes ALWAYS run on Queue 0).
+    // Queue assignment (serializing nodes ALWAYS run on Queue 0; coarse_tail_mode keeps all trunk/RoutedMoE
+    // nodes on Q0 and offloads ONLY queue_hint==2 MtpTail nodes to Q1 with strictly 1 fork + 1 join).
     std::vector<uint8_t> q_of(n, 0u);
     uint32_t demoted_count = 0u;
+    uint32_t q1_assigned = 0u;
     for (uint32_t i = 0; i < n; ++i) {
         const auto& nd = dag.nodes[i];
-        if (nd.queue_hint == 1u && !nd.serialize) {
+        const bool want_q1 = options.coarse_tail_mode ? (nd.queue_hint == 2u) : (nd.queue_hint == 1u);
+        if (want_q1 && nd.serialize && options.coarse_tail_mode) {
+            set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode MtpTail node " +
+                             std::to_string(i) + " is serialized/unknown (fail closed)");
+            return false;
+        }
+        if (want_q1 && !nd.serialize) {
             // Check bank remapping safety upfront if node uses g_exl3_splitk_done.
             if (nd.done_bank >= 0 && (nd.done_bank < kDualQueueAuxBankMin || nd.done_bank > kDualQueueAuxBankMax)) {
                 const bool can_remap = options.allow_bank_remap &&
@@ -3017,10 +3031,158 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
                 }
             }
             q_of[i] = 1u;
+            ++q1_assigned;
         } else {
             q_of[i] = 0u;
-            if (nd.queue_hint == 1u && nd.serialize) ++demoted_count;
+            if (want_q1 && nd.serialize) ++demoted_count;
         }
+    }
+
+    // Wave-92 T3: Coarse 1-fork / 1-join normalization.
+    // Proves a unique dominating fork_anchor on Q0, forbids Q1->Q0->Q1 bounces, gates every Q1 node
+    // behind fork_anchor (so root Q1 ops never race ahead of trunk serialize walls or spawn a 2nd fork),
+    // and orders every post-join Q0 consumer strictly after all Q1 nodes (so a single Q1 tail BARRIER_AND
+    // satisfies every Q1->Q0 join edge).
+    int64_t coarse_fork_anchor = -1;
+    std::vector<uint8_t> coarse_post_join_q0(n, 0u);
+    std::vector<uint32_t> q1_nodes_list;
+    if (options.coarse_tail_mode) {
+        if (q1_assigned == 0u) {
+            set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode has no MtpTail nodes for Q1");
+            return false;
+        }
+        // Build bitset reachability over base dependency graph (in topo_order reverse).
+        const size_t rwords = (static_cast<size_t>(n) + 63u) / 64u;
+        std::vector<uint64_t> reach(static_cast<size_t>(n) * rwords, 0u);
+        const auto can_reach_base = [&](uint32_t s, uint32_t d) -> bool {
+            return (reach[static_cast<size_t>(s) * rwords + (d >> 6)] & (1ULL << (d & 63u))) != 0u;
+        };
+        for (size_t idx = n; idx-- > 0;) {
+            const uint32_t u = topo_order[idx];
+            uint64_t* ru = reach.data() + static_cast<size_t>(u) * rwords;
+            for (uint32_t v : adj[u]) {
+                ru[v >> 6] |= (1ULL << (v & 63u));
+                const uint64_t* rv = reach.data() + static_cast<size_t>(v) * rwords;
+                for (size_t w = 0; w < rwords; ++w) ru[w] |= rv[w];
+            }
+        }
+        std::vector<uint32_t> fork_preds;
+        std::vector<uint32_t> join_cons;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (q_of[u] == 1u) {
+                q1_nodes_list.push_back(u);
+                continue;
+            }
+            bool feeds_q1 = false;
+            bool consumes_q1 = false;
+            for (uint32_t v : adj[u]) {
+                if (q_of[v] == 1u) { feeds_q1 = true; break; }
+            }
+            for (uint32_t p : preds[u]) {
+                if (q_of[p] == 1u) { consumes_q1 = true; break; }
+            }
+            if (feeds_q1) fork_preds.push_back(u);
+            if (consumes_q1) {
+                join_cons.push_back(u);
+                coarse_post_join_q0[u] = 1u;
+            }
+            if (feeds_q1 && consumes_q1) {
+                set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode Q1->Q0->Q1 bounce at node " +
+                                 std::to_string(u));
+                return false;
+            }
+        }
+        // Also forbid any transitive Q1 -> x (Q0) -> Q1 bounce.
+        for (uint32_t x = 0; x < n; ++x) {
+            if (q_of[x] == 1u) continue;
+            bool from_q1 = false, to_q1 = false;
+            for (uint32_t v : q1_nodes_list) {
+                if (can_reach_base(v, x)) from_q1 = true;
+                if (can_reach_base(x, v)) to_q1 = true;
+                if (from_q1 && to_q1) {
+                    set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode transitive Q1->Q0->Q1 bounce at node " +
+                                     std::to_string(x));
+                    return false;
+                }
+            }
+        }
+        if (fork_preds.empty()) {
+            set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode missing Q0->Q1 fork anchor");
+            return false;
+        }
+        uint32_t best_anchor = fork_preds[0];
+        for (uint32_t u : fork_preds) {
+            if (depth[u] > depth[best_anchor] || (depth[u] == depth[best_anchor] && u > best_anchor)) {
+                best_anchor = u;
+            }
+        }
+        for (uint32_t u : fork_preds) {
+            if (u != best_anchor && !can_reach_base(u, best_anchor)) {
+                set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode requires a single dominating fork anchor (node " +
+                                 std::to_string(u) + " does not reach " + std::to_string(best_anchor) + ")");
+                return false;
+            }
+        }
+        for (uint32_t v : q1_nodes_list) {
+            if (can_reach_base(v, best_anchor)) {
+                set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode Q1 node precedes fork anchor");
+                return false;
+            }
+        }
+        coarse_fork_anchor = static_cast<int64_t>(best_anchor);
+
+        // Add ordering-only normalization edges so:
+        // (1) fork_anchor precedes every Q1 node (single fork signal),
+        // (2) every Q1 node precedes every post-join Q0 consumer (single join signal via q1_tail_meta).
+        std::unordered_set<uint64_t> edge_set;
+        edge_set.reserve(dag.edges.size() * 4u + n * 4u + 1u);
+        for (uint32_t u = 0; u < n; ++u) {
+            for (uint32_t v : adj[u]) edge_set.insert(pack_edge_key(u, v));
+        }
+        const auto add_order_edge = [&](uint32_t u, uint32_t v) {
+            if (u == v) return;
+            if (edge_set.insert(pack_edge_key(u, v)).second) {
+                adj[u].push_back(v);
+                preds[v].push_back(u);
+            }
+        };
+        for (uint32_t v : q1_nodes_list) {
+            if (!can_reach_base(best_anchor, v)) {
+                add_order_edge(best_anchor, v);
+            }
+        }
+        for (uint32_t w : join_cons) {
+            for (uint32_t v : q1_nodes_list) {
+                if (!can_reach_base(v, w)) {
+                    add_order_edge(v, w);
+                }
+            }
+        }
+        // Recompute Kahn topo_order and depth with normalization edges.
+        indeg.assign(n, 0u);
+        for (uint32_t v = 0; v < n; ++v) indeg[v] = static_cast<uint32_t>(preds[v].size());
+        std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>> ready2;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (indeg[i] == 0u) ready2.push(i);
+        }
+        topo_order.clear();
+        depth.assign(n, 0u);
+        while (!ready2.empty()) {
+            const uint32_t u = ready2.top();
+            ready2.pop();
+            topo_order.push_back(u);
+            for (uint32_t v : adj[u]) {
+                depth[v] = std::max(depth[v], depth[u] + 1u);
+                if (--indeg[v] == 0u) ready2.push(v);
+            }
+        }
+        if (topo_order.size() != n) {
+            set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode normalization introduced a cycle");
+            return false;
+        }
+        std::sort(topo_order.begin(), topo_order.end(), [&](uint32_t a, uint32_t b) {
+            return depth[a] != depth[b] ? depth[a] < depth[b] : a < b;
+        });
     }
 
     // Build shared 64-byte aligned kernarg slab layout in global topo_order.
@@ -3074,6 +3236,8 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
     bool has_wave_opener[2] = {false, false};
     uint32_t next_sig = 0u;
     uint32_t fork_signals = 0u, join_signals = 0u, remapped_banks = 0u;
+    bool q1_tail_emitted = false;
+    int32_t sig_q1_done = -1;
     const uint32_t max_banks = std::clamp<uint32_t>(options.max_bank_width_per_queue, 1u, 4u);
     int64_t last_serialize_rank = -1;
     for (uint32_t r = 0; r < n; ++r) {
@@ -3089,6 +3253,33 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
         const uint8_t other = 1u - q;
 
         // 1. Collect unsynced cross-queue predecessors on `other`.
+        bool after_barrier_and = false;
+        if (options.coarse_tail_mode && q == 0u && coarse_post_join_q0[u] != 0u && !q1_tail_emitted) {
+            if (next_sig >= options.max_sync_signals) {
+                set_err(err, "compile_dual_queue_aql_template: exceeded max_sync_signals for coarse Q1 join");
+                return false;
+            }
+            sig_q1_done = static_cast<int32_t>(next_sig++);
+            ++join_signals;
+            AqlDualQueuePacketMeta q1_tail_meta{};
+            q1_tail_meta.is_barrier_and = true;
+            q1_tail_meta.signal_out_id = sig_q1_done;
+            q_pkts[1].push_back(make_barrier_and_template(
+                /*barrier=*/true, AqlFenceScope::None, AqlFenceScope::Agent, nullptr, 0u));
+            q_metas[1].push_back(q1_tail_meta);
+            q1_tail_emitted = true;
+            for (uint32_t x : q1_nodes_list) {
+                synced_from_other[0][x] = 1u;
+            }
+            AqlDualQueuePacketMeta bm{};
+            bm.is_barrier_and = true;
+            bm.signal_out_id = -1;
+            bm.dep_signal_ids[0] = sig_q1_done;
+            q_pkts[0].push_back(make_barrier_and_template(
+                /*barrier=*/true, AqlFenceScope::None, AqlFenceScope::None, nullptr, 0u));
+            q_metas[0].push_back(bm);
+            after_barrier_and = true;
+        }
         std::vector<uint32_t> cross_preds;
         for (uint32_t p : preds[u]) {
             if (q_of[p] == other && synced_from_other[q][p] == 0u) {
@@ -3099,19 +3290,26 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
         // follows a barrier after p1 on `other`, so waiting on p2 guarantees p1 completed!
         std::vector<uint32_t> frontier;
         if (!cross_preds.empty()) {
-            uint32_t max_w = 0u;
-            for (uint32_t p : cross_preds) max_w = std::max(max_w, wave_of[p]);
-            for (uint32_t p : cross_preds) {
-                if (wave_of[p] == max_w) {
-                    if (std::find(frontier.begin(), frontier.end(), p) == frontier.end()) {
-                        frontier.push_back(p);
+            if (options.coarse_tail_mode && q == 1u && coarse_fork_anchor >= 0) {
+                const uint32_t fa = static_cast<uint32_t>(coarse_fork_anchor);
+                if (std::find(cross_preds.begin(), cross_preds.end(), fa) != cross_preds.end()) {
+                    frontier.push_back(fa);
+                }
+            }
+            if (frontier.empty()) {
+                uint32_t max_w = 0u;
+                for (uint32_t p : cross_preds) max_w = std::max(max_w, wave_of[p]);
+                for (uint32_t p : cross_preds) {
+                    if (wave_of[p] == max_w) {
+                        if (std::find(frontier.begin(), frontier.end(), p) == frontier.end()) {
+                            frontier.push_back(p);
+                        }
                     }
                 }
             }
         }
 
         // Allocate/reuse signals for frontier producers on `other` and emit BARRIER_AND on `q`.
-        bool after_barrier_and = false;
         if (!frontier.empty()) {
             std::vector<int32_t> wait_sigs;
             wait_sigs.reserve(frontier.size());
@@ -3285,9 +3483,9 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
         ++kernel_count[q];
     }
 
-    // 6. Append Q1 completion BARRIER_AND (if Q1 non-empty) and Q0 master SYSTEM completion BARRIER_AND.
-    int32_t sig_q1_done = -1;
-    if (!q_pkts[1].empty()) {
+    // 6. Append Q1 completion BARRIER_AND (if Q1 non-empty and not already joined) and Q0 master SYSTEM completion BARRIER_AND.
+    const bool q0_already_joined_q1 = q1_tail_emitted;
+    if (!q_pkts[1].empty() && !q1_tail_emitted) {
         if (next_sig >= options.max_sync_signals) {
             set_err(err, "compile_dual_queue_aql_template: exceeded max_sync_signals for Q1 completion");
             return false;
@@ -3300,17 +3498,32 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
         q_pkts[1].push_back(make_barrier_and_template(
             /*barrier=*/true, AqlFenceScope::None, AqlFenceScope::Agent, nullptr, 0u));
         q_metas[1].push_back(q1_tail_meta);
+        q1_tail_emitted = true;
     }
 
     AqlDualQueuePacketMeta q0_tail_meta{};
     q0_tail_meta.is_barrier_and = true;
     q0_tail_meta.signal_out_id = kMasterCompletionSignalId;
-    if (sig_q1_done >= 0) {
+    if (sig_q1_done >= 0 && !q0_already_joined_q1) {
         q0_tail_meta.dep_signal_ids[0] = sig_q1_done;
     }
     q_pkts[0].push_back(make_barrier_and_template(
         /*barrier=*/true, AqlFenceScope::Agent, AqlFenceScope::System, nullptr, 0u));
     q_metas[0].push_back(q0_tail_meta);
+
+    if (options.coarse_tail_mode) {
+        if (fork_signals != 1u || join_signals != 1u || next_sig != 2u) {
+            set_err(err, "compile_dual_queue_aql_template: coarse_tail_mode expected exactly 1 fork + 1 join (2 signals), got fork=" +
+                             std::to_string(fork_signals) + " join=" + std::to_string(join_signals) +
+                             " total=" + std::to_string(next_sig));
+            return false;
+        }
+    }
+    if (options.max_cross_queue_signals > 0u && next_sig > options.max_cross_queue_signals) {
+        set_err(err, "compile_dual_queue_aql_template: exceeded max_cross_queue_signals (" +
+                         std::to_string(next_sig) + " > " + std::to_string(options.max_cross_queue_signals) + ")");
+        return false;
+    }
 
     const uint32_t cap0 = compute_required_ring_capacity(static_cast<uint32_t>(q_pkts[0].size()));
     const uint32_t cap1 = q_pkts[1].empty()
@@ -3676,6 +3889,117 @@ bool validate_dual_queue_plan(const DependencyDag& dag,
         }
     }
 
+    return true;
+}
+
+bool verify_aql3_tail_plan_disjoint_and_coarse(const DependencyDag& dag,
+                                               const AqlDualQueuePlan& plan,
+                                               std::string* err) {
+    if (!validate_dual_queue_plan(dag, plan, err)) return false;
+    if (plan.stats.q1_kernel_count == 0u) {
+        set_err(err, "verify_aql3_tail_plan_disjoint_and_coarse: Q1 has zero kernels");
+        return false;
+    }
+    if (plan.stats.fork_signal_count != 1u ||
+        plan.stats.join_signal_count != 1u ||
+        plan.stats.total_sync_signals != 2u) {
+        set_err(err, "verify_aql3_tail_plan_disjoint_and_coarse: expected exactly 1 fork + 1 join (2 signals), got fork=" +
+                         std::to_string(plan.stats.fork_signal_count) + " join=" +
+                         std::to_string(plan.stats.join_signal_count) + " total=" +
+                         std::to_string(plan.stats.total_sync_signals));
+        return false;
+    }
+    // Reconstruct exact combined hardware happens-before graph H and verify ZERO RAW/WAW/WAR buffer
+    // hazard overlap between ANY Q1 kernel and ANY Q0 kernel not ordered before/after it.
+    const size_t m0 = plan.q0_packets.size();
+    const size_t m1 = plan.q1_packets.size();
+    const size_t total_v = m0 + m1;
+    const auto vid_of = [&](uint8_t q, size_t idx) -> size_t { return q == 0u ? idx : (m0 + idx); };
+    std::vector<size_t> sig_producer(plan.total_sync_signals, total_v);
+    for (size_t i = 0; i < m0; ++i) {
+        if (plan.q0_meta[i].signal_out_id >= 0) sig_producer[static_cast<size_t>(plan.q0_meta[i].signal_out_id)] = vid_of(0u, i);
+    }
+    for (size_t i = 0; i < m1; ++i) {
+        if (plan.q1_meta[i].signal_out_id >= 0) sig_producer[static_cast<size_t>(plan.q1_meta[i].signal_out_id)] = vid_of(1u, i);
+    }
+    std::vector<std::vector<size_t>> h_adj(total_v);
+    std::vector<uint32_t> h_indeg(total_v, 0u);
+    const auto add_h = [&](size_t a, size_t b) { h_adj[a].push_back(b); ++h_indeg[b]; };
+    const auto add_q = [&](uint8_t q, const std::vector<AqlPacketTemplate>& pkts) {
+        size_t prev_s = 0u, curr_s = 0u;
+        bool has_prev = false;
+        for (size_t i = 0; i < pkts.size(); ++i) {
+            if (i > 0u && header_barrier(pkts[i].header)) {
+                prev_s = curr_s;
+                curr_s = i;
+                has_prev = true;
+            }
+            if (has_prev) {
+                for (size_t j = prev_s; j < curr_s; ++j) add_h(vid_of(q, j), vid_of(q, i));
+            }
+        }
+    };
+    add_q(0u, plan.q0_packets);
+    add_q(1u, plan.q1_packets);
+    for (size_t i = 0; i < m0; ++i) {
+        if (!plan.q0_meta[i].is_barrier_and) continue;
+        for (int s = 0; s < 5; ++s) {
+            const int32_t sid = plan.q0_meta[i].dep_signal_ids[s];
+            if (sid >= 0) add_h(sig_producer[static_cast<size_t>(sid)], vid_of(0u, i));
+        }
+    }
+    for (size_t i = 0; i < m1; ++i) {
+        if (!plan.q1_meta[i].is_barrier_and) continue;
+        for (int s = 0; s < 5; ++s) {
+            const int32_t sid = plan.q1_meta[i].dep_signal_ids[s];
+            if (sid >= 0) add_h(sig_producer[static_cast<size_t>(sid)], vid_of(1u, i));
+        }
+    }
+    std::queue<size_t> q_t;
+    for (size_t v = 0; v < total_v; ++v) if (h_indeg[v] == 0u) q_t.push(v);
+    std::vector<size_t> ord;
+    ord.reserve(total_v);
+    while (!q_t.empty()) {
+        const size_t c = q_t.front(); q_t.pop();
+        ord.push_back(c);
+        for (size_t nx : h_adj[c]) if (--h_indeg[nx] == 0u) q_t.push(nx);
+    }
+    if (ord.size() != total_v) {
+        set_err(err, "verify_aql3_tail_plan_disjoint_and_coarse: cycle in hardware graph");
+        return false;
+    }
+    const size_t words = (total_v + 63u) / 64u;
+    std::vector<uint64_t> reach(total_v * words, 0u);
+    for (size_t idx = total_v; idx-- > 0;) {
+        const size_t u = ord[idx];
+        uint64_t* ru = reach.data() + u * words;
+        for (size_t v : h_adj[u]) {
+            ru[v >> 6] |= (1ULL << (v & 63u));
+            const uint64_t* rv = reach.data() + v * words;
+            for (size_t w = 0; w < words; ++w) ru[w] |= rv[w];
+        }
+    }
+    const auto ordered = [&](size_t a, size_t b) -> bool {
+        return ((reach[a * words + (b >> 6)] & (1ULL << (b & 63u))) != 0u) ||
+               ((reach[b * words + (a >> 6)] & (1ULL << (a & 63u))) != 0u);
+    };
+    for (size_t i0 = 0; i0 < m0; ++i0) {
+        if (plan.q0_meta[i0].is_barrier_and) continue;
+        const uint32_t n0 = plan.q0_meta[i0].node_index;
+        const size_t v0 = vid_of(0u, i0);
+        for (size_t i1 = 0; i1 < m1; ++i1) {
+            if (plan.q1_meta[i1].is_barrier_and) continue;
+            const uint32_t n1 = plan.q1_meta[i1].node_index;
+            const size_t v1 = vid_of(1u, i1);
+            if (ordered(v0, v1)) continue;
+            if (dag.nodes[n0].serialize || dag.nodes[n1].serialize ||
+                nodes_have_buffer_hazard(dag.nodes[n0], dag.nodes[n1])) {
+                set_err(err, "verify_aql3_tail_plan_disjoint_and_coarse: concurrent hazard between Q0 node " +
+                                 std::to_string(n0) + " and Q1 node " + std::to_string(n1));
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -5343,8 +5667,13 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
         opts.fail_closed_on_unremappable_bank = true;
         opts.dedup_post_barrier_system_acquire = (queue_opts.fence_opt_level >= 1u);
         opts.elide_gfx11_intra_agent_release = (queue_opts.fence_opt_level >= 2u);
+        opts.coarse_tail_mode = queue_opts.coarse_tail_mode;
+        if (queue_opts.coarse_tail_mode) {
+            opts.max_cross_queue_signals = 2u;
+        }
         AqlDualQueuePlan plan{};
         if (!compile_dual_queue_aql_template(dag, &plan, err, opts)) return false;
+        if (opts.coarse_tail_mode && !verify_aql3_tail_plan_disjoint_and_coarse(dag, plan, err)) return false;
         if (!dual_queue_.init(plan.required_ring_capacity_q0, plan.required_ring_capacity_q1,
                               plan.slab.total_bytes, plan.total_sync_signals, err, target_pci, queue_opts)) {
             return false;

@@ -294,6 +294,7 @@ public:
         void* d_plan_and_partials = nullptr; // [plan (16 KiB) | partials/x_rot_verify]
         half* d_a1_rot = nullptr;            // [max_pairs, ff_dim]
         uint32_t* d_w2_done = nullptr;       // [done_cap * 32], zero-initialized & self-resetting
+        uint32_t* d_w2_dyn_next_uk = nullptr; // [done_cap * 32], W92-T2 self-resetting {next_uk, exit_cnt}
         float* d_routed_out = nullptr;       // [max_m, latent_dim], disjoint from scratch spans
         size_t ws_bytes = 0;                 // bytes_plan + bytes_partials
 
@@ -968,6 +969,7 @@ private:
     uint32_t* d_super_expert_mask_ = nullptr;
     uint64_t* d_psr_reranks_ = nullptr;
     uint32_t* d_exl3_w2_done_ = nullptr; // [max(1, L>>7) * 32] cache-line padded last-CTA split-K counters
+    uint32_t* d_exl3_w2_dyn_next_uk_ = nullptr; // [max(1, L>>7) * 32] W92-T2 self-resetting {next_uk, exit_cnt}
     int exl3_w2_done_cap_ = 0;           // number of 128-col blocks allocated in d_exl3_w2_done_
     int* h_lru_keys_ = nullptr;
     int* h_lru_slots_ = nullptr;

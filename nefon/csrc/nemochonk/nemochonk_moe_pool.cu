@@ -6357,6 +6357,7 @@ void NemoChonkMoePool::release() {
     if (d_super_expert_mask_) { (void)cudaFree(d_super_expert_mask_); d_super_expert_mask_ = nullptr; }
     if (d_psr_reranks_)      { (void)cudaFree(d_psr_reranks_); d_psr_reranks_ = nullptr; }
     if (d_exl3_w2_done_)     { (void)cudaFree(d_exl3_w2_done_); d_exl3_w2_done_ = nullptr; }
+    if (d_exl3_w2_dyn_next_uk_) { (void)cudaFree(d_exl3_w2_dyn_next_uk_); d_exl3_w2_dyn_next_uk_ = nullptr; }
     exl3_w2_done_cap_ = 0;
 
     for (uint8_t* slab : pinned_host_slabs_) {
@@ -8661,6 +8662,8 @@ void NemoChonkMoePool::init_exl3(
         const size_t done_bytes = size_t(exl3_w2_done_cap_) * size_t(EXL3_W2_DONE_STRIDE) * sizeof(uint32_t);
         HF_CUDA_CHECK(cudaMalloc(&d_exl3_w2_done_, done_bytes));
         HF_CUDA_CHECK(cudaMemset(d_exl3_w2_done_, 0, done_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_exl3_w2_dyn_next_uk_, done_bytes));
+        HF_CUDA_CHECK(cudaMemset(d_exl3_w2_dyn_next_uk_, 0, done_bytes));
     }
 
     exl3_mode_ = true;
@@ -9260,6 +9263,8 @@ bool NemoChonkMoePool::init_exl3_from_mslot(
         const size_t done_bytes = size_t(exl3_w2_done_cap_) * size_t(EXL3_W2_DONE_STRIDE) * sizeof(uint32_t);
         HF_CUDA_CHECK(cudaMalloc(&d_exl3_w2_done_, done_bytes));
         HF_CUDA_CHECK(cudaMemset(d_exl3_w2_done_, 0, done_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_exl3_w2_dyn_next_uk_, done_bytes));
+        HF_CUDA_CHECK(cudaMemset(d_exl3_w2_dyn_next_uk_, 0, done_bytes));
     }
 
     full_vram_exl3_ = strict_full;
@@ -10436,6 +10441,8 @@ void NemoChonkMoePool::init_exl3_synthetic_heterogeneous(
         const size_t done_bytes = size_t(exl3_w2_done_cap_) * size_t(EXL3_W2_DONE_STRIDE) * sizeof(uint32_t);
         HF_CUDA_CHECK(cudaMalloc(&d_exl3_w2_done_, done_bytes));
         HF_CUDA_CHECK(cudaMemset(d_exl3_w2_done_, 0, done_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&d_exl3_w2_dyn_next_uk_, done_bytes));
+        HF_CUDA_CHECK(cudaMemset(d_exl3_w2_dyn_next_uk_, 0, done_bytes));
     }
 
     exl3_counts_.assign(size_t(max_num_experts_), 0);
@@ -10730,6 +10737,9 @@ void NemoChonkMoePool::free_verify_overlap_workspace() noexcept {
         (void)cudaEventDestroy(ev_verify_moe_done_);
         ev_verify_moe_done_ = nullptr;
     }
+    if (verify_overlap_ws_.d_w2_dyn_next_uk) {
+        (void)cudaFree(verify_overlap_ws_.d_w2_dyn_next_uk);
+    }
     if (verify_overlap_ws_.base) {
         (void)cudaFree(verify_overlap_ws_.base);
     }
@@ -10784,6 +10794,9 @@ bool NemoChonkMoePool::alloc_verify_overlap_workspace(
         (d_exl3_w2_done_ != nullptr && exl3_w2_done_cap_ > 0 &&
          ws.overlaps_range(reinterpret_cast<uintptr_t>(d_exl3_w2_done_),
                            size_t(exl3_w2_done_cap_) * size_t(EXL3_W2_DONE_STRIDE) * sizeof(uint32_t))) ||
+        (d_exl3_w2_dyn_next_uk_ != nullptr && exl3_w2_done_cap_ > 0 &&
+         ws.overlaps_range(reinterpret_cast<uintptr_t>(d_exl3_w2_dyn_next_uk_),
+                           size_t(exl3_w2_done_cap_) * size_t(EXL3_W2_DONE_STRIDE) * sizeof(uint32_t))) ||
         (alias_guard_base != nullptr && alias_guard_bytes > 0 &&
          ws.overlaps_range(reinterpret_cast<uintptr_t>(alias_guard_base), alias_guard_bytes));
     if (bad_alias) {
@@ -10792,6 +10805,11 @@ bool NemoChonkMoePool::alloc_verify_overlap_workspace(
     }
 
     HF_CUDA_CHECK(cudaMemset(ws.d_w2_done, 0, lay.bytes_done));
+    {
+        const size_t dyn_bytes = size_t(lay.done_cap) * size_t(EXL3_W2_DONE_STRIDE) * sizeof(uint32_t);
+        HF_CUDA_CHECK(cudaMalloc(&ws.d_w2_dyn_next_uk, dyn_bytes));
+        HF_CUDA_CHECK(cudaMemset(ws.d_w2_dyn_next_uk, 0, dyn_bytes));
+    }
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_verify_router_done_, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_verify_moe_done_, cudaEventDisableTiming));
     verify_overlap_ws_ = ws;
@@ -11189,7 +11207,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             .eff_twobucket = eff_twobucket, .use_2n_w2_u1 = use_2n_w2_u1, .use_2n_w2_mb = use_2n_w2_mb,
             .use_bf_w1_uniq1 = use_bf_w1_uniq1, .use_bf_w2_uniq1 = use_bf_w2_uniq1,
             .use_persist_w1 = use_persist_w1, .use_persist_w2 = use_persist_w2, .use_a1_lds = use_a1_lds,
-            .xpref = exl3_moe_w2_xpref_};
+            .xpref = exl3_moe_w2_xpref_,
+            .dyn_counters = override_ws ? override_ws->d_w2_dyn_next_uk : d_exl3_w2_dyn_next_uk_};
         if (use_w2_fused_sk) {
             if (use_nt) pool_detail::launch_grp<true, true, true>(args);
             else        pool_detail::launch_grp<false, true, true>(args);

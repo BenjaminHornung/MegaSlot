@@ -4468,9 +4468,36 @@ __device__ __forceinline__ void bt32_w89_fill_e_rows(
     }
 }
 
+// W92-P1: Typed QKV loaders for FP32 and packed FP16 (coalesced b64 load -> exact v_cvt_f32_f16).
+__device__ __forceinline__ float4 bt32_ld_qkv4(const float* __restrict__ p) {
+    return *reinterpret_cast<const float4*>(p);
+}
+
+__device__ __forceinline__ float4 bt32_ld_qkv4(const _Float16* __restrict__ p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const uint16_t h0 = static_cast<uint16_t>(u.x & 0xFFFFu);
+    const uint16_t h1 = static_cast<uint16_t>(u.x >> 16);
+    const uint16_t h2 = static_cast<uint16_t>(u.y & 0xFFFFu);
+    const uint16_t h3 = static_cast<uint16_t>(u.y >> 16);
+    return make_float4(
+        static_cast<float>(__builtin_bit_cast(_Float16, h0)),
+        static_cast<float>(__builtin_bit_cast(_Float16, h1)),
+        static_cast<float>(__builtin_bit_cast(_Float16, h2)),
+        static_cast<float>(__builtin_bit_cast(_Float16, h3)));
+}
+
+__device__ __forceinline__ float bt32_ld_qkv1(const float* __restrict__ p) {
+    return *p;
+}
+
+__device__ __forceinline__ float bt32_ld_qkv1(const _Float16* __restrict__ p) {
+    return static_cast<float>(*p);
+}
+
+template <typename QkvT = float>
 __global__ __launch_bounds__(256, 6)
 void gdp_wy_bt32_w89_stage1_kernel(
-    const float* __restrict__ qkv,
+    const QkvT* __restrict__ qkv,
     const float* __restrict__ g_f32,
     const float* __restrict__ beta_f32,
     _Float16* __restrict__ q_p,
@@ -4564,7 +4591,7 @@ void gdp_wy_bt32_w89_stage1_kernel(
         const int j = warp * 12 + r;
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (k_tok < L) {
-            v = *reinterpret_cast<const float4*>(
+            v = bt32_ld_qkv4(
                 qkv + size_t(m0 + k_tok) * qkv_dim + k_base_ch + size_t(k_u) * kDK);
         }
         const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
@@ -4586,7 +4613,7 @@ void gdp_wy_bt32_w89_stage1_kernel(
         const int t = warp * 4 + r;
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (t < L) {
-            v = *reinterpret_cast<const float4*>(qkv + size_t(m0 + t) * qkv_dim + q_base_ch);
+            v = bt32_ld_qkv4(qkv + size_t(m0 + t) * qkv_dim + q_base_ch);
         }
         const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
         const float inv = (t < L) ? (rsqrtf(sq + kNormEps) * kInvSqrtDk) : 0.0f;
@@ -4932,9 +4959,10 @@ void gdp_wy_bt32_w89_stage1_kernel(
     }
 }
 
+template <typename QkvT = float>
 __global__ __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 12)))
 void gdp_wy_bt32_w89_stage23_kernel(
-    const float* __restrict__ qkv,
+    const QkvT* __restrict__ qkv,
     const _Float16* __restrict__ q_p,
     const _Float16* __restrict__ k_p,
     const _Float16* __restrict__ k_t,
@@ -5087,13 +5115,13 @@ void gdp_wy_bt32_w89_stage23_kernel(
             const int n_rows = n_tiles << 4;
             int tok, u;
             w89::div3_init_0_to_7(j_init, tok, u);
-            const float* qkv_v_base = qkv + size_t(m0) * qkv_dim + v_off + size_t(d_col);
+            const QkvT* qkv_v_base = qkv + size_t(m0) * qkv_dim + v_off + size_t(d_col);
             float rmax_l = 0.0f;
 #pragma unroll 1
             for (int j = j_init; j < n_rows; j += 8) {
                 float vval = 0.0f;
                 if (tok < L) {
-                    vval = qkv_v_base[size_t(tok) * qkv_dim + size_t(u) * kDV];
+                    vval = bt32_ld_qkv1(&qkv_v_base[size_t(tok) * qkv_dim + size_t(u) * kDV]);
                 }
                 const int idx = (j << 4) + d_col;
                 const float e_val = fmaf(-smem.s_gm[96 + j], smem.s_ed_f32[idx], smem.s_gm[j] * vval);
@@ -5265,9 +5293,10 @@ void gdp_wy_bt32_w89_stage23_kernel(
 //   Threads: 256 (8 Wave32)
 //   Static LDS: 20,736 B (20.25 KiB -> 6 CTAs/WGP = 12 waves/SIMD on gfx1100!)
 // ============================================================================
+template <typename QkvT = float>
 __global__ __launch_bounds__(256, 6)
 void gdp_wy_bt32_stage1_kernel(
-    const float* __restrict__ qkv,
+    const QkvT* __restrict__ qkv,
     const float* __restrict__ g_f32,
     const float* __restrict__ beta_f32,
     _Float16* __restrict__ q_p,
@@ -5367,7 +5396,7 @@ void gdp_wy_bt32_stage1_kernel(
         const int u   = j - tok * kRV;
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (tok < L) {
-            v = *reinterpret_cast<const float4*>(
+            v = bt32_ld_qkv4(
                 qkv + size_t(m0 + tok) * qkv_dim + k_base_ch + size_t(u) * kDK);
         }
         const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
@@ -5384,7 +5413,7 @@ void gdp_wy_bt32_stage1_kernel(
         const int t = warp * 4 + r;
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (t < L) {
-            v = *reinterpret_cast<const float4*>(qkv + size_t(m0 + t) * qkv_dim + q_base_ch);
+            v = bt32_ld_qkv4(qkv + size_t(m0 + t) * qkv_dim + q_base_ch);
         }
         const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
         const float inv = (t < L) ? (rsqrtf(sq + kNormEps) * kInvSqrtDk) : 0.0f;
@@ -5745,9 +5774,10 @@ void gdp_wy_bt32_stage1_kernel(
 //   ALL 3 recurrence GEMMs (Y/QS, Delta=T*E, O=GP*Delta, S+=Delta_dec^T*K) use WMMA
 //   with 2 interleaved accumulators/wave and power-of-2 ldexpf FP16 overflow guards.
 // ============================================================================
+template <typename QkvT = float>
 __global__ __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 12)))
 void gdp_wy_bt32_stage23_kernel(
-    const float* __restrict__ qkv,
+    const QkvT* __restrict__ qkv,
     const _Float16* __restrict__ q_p,
     const _Float16* __restrict__ k_p,
     const _Float16* __restrict__ k_t,
@@ -5921,7 +5951,7 @@ void gdp_wy_bt32_stage23_kernel(
                 const int u   = j - tok * kRV;
                 float vval = 0.0f;
                 if (tok < L) {
-                    vval = qkv[size_t(m0 + tok) * qkv_dim + v_off + size_t(u) * kDV + size_t(d_col)];
+                    vval = bt32_ld_qkv1(&qkv[size_t(m0 + tok) * qkv_dim + v_off + size_t(u) * kDV + size_t(d_col)]);
                 }
                 const int idx = (j << 4) + d_col;
                 const float e_val = fmaf(-smem.s_gm[96 + j], smem.s_ed_f32[idx], smem.s_gm[j] * vval);
@@ -6114,11 +6144,11 @@ void gdp_wy_bt32_stage23_kernel(
     }
 }
 
-}  // namespace
-
-bool launch_gdp_wy_wmma_bt32(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
+template <typename QkvT>
+bool launch_gdp_wy_wmma_bt32_typed(
+    const GdpWyWmmaArgs& args, const QkvT* qkv_ptr, GdpWyWmmaStream_t stream) noexcept {
 #if HF_GDP_WY_WMMA_HAS_HIP
-    if (!args.qkv_convolved || !args.g_f32 || !args.beta_f32 ||
+    if (!qkv_ptr || !args.g_f32 || !args.beta_f32 ||
         !args.T_scratch || !args.state_f32 || !args.out_f32) {
         return false;
     }
@@ -6128,7 +6158,7 @@ bool launch_gdp_wy_wmma_bt32(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream
         return false;
     }
     const uintptr_t algn =
-        reinterpret_cast<uintptr_t>(args.qkv_convolved) |
+        reinterpret_cast<uintptr_t>(qkv_ptr) |
         reinterpret_cast<uintptr_t>(args.T_scratch) |
         reinterpret_cast<uintptr_t>(args.state_f32) |
         reinterpret_cast<uintptr_t>(args.out_f32);
@@ -6156,15 +6186,15 @@ bool launch_gdp_wy_wmma_bt32(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream
                 const auto pl  = make_bt32_w89_layout(args.T_scratch, hs, nc_s);
 
                 const dim3 grid1(static_cast<unsigned>(hs), static_cast<unsigned>(nc_s), 1u);
-                gdp_wy_bt32_w89_stage1_kernel<<<grid1, 256, 0, stream>>>(
-                    args.qkv_convolved, args.g_f32, args.beta_f32,
+                gdp_wy_bt32_w89_stage1_kernel<QkvT><<<grid1, 256, 0, stream>>>(
+                    qkv_ptr, args.g_f32, args.beta_f32,
                     pl.q_p, pl.k_p, pl.k_t, pl.t_f16, pl.gp_f16, pl.g_meta,
                     slice_m0, sm, args.H_QK, args.H_V, h_base, hs, nc_s);
                 if (hipGetLastError() != hipSuccess) return false;
 
                 const dim3 grid2(static_cast<unsigned>(hs) * static_cast<unsigned>(kDvTiles), 1u, 1u);
-                gdp_wy_bt32_w89_stage23_kernel<<<grid2, 128, 0, stream>>>(
-                    args.qkv_convolved, pl.q_p, pl.k_p, pl.k_t, pl.t_f16, pl.gp_f16, pl.g_meta,
+                gdp_wy_bt32_w89_stage23_kernel<QkvT><<<grid2, 128, 0, stream>>>(
+                    qkv_ptr, pl.q_p, pl.k_p, pl.k_t, pl.t_f16, pl.gp_f16, pl.g_meta,
                     args.state_f32, args.out_f32,
                     slice_m0, sm, args.H_QK, args.H_V, h_base, hs, nc_s);
                 if (hipGetLastError() != hipSuccess) return false;
@@ -6198,15 +6228,15 @@ bool launch_gdp_wy_wmma_bt32(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream
             const auto pl  = make_bt32_layout(args.T_scratch, hs, nc_s);
 
             const dim3 grid1(static_cast<unsigned>(hs), static_cast<unsigned>(nc_s), 1u);
-            gdp_wy_bt32_stage1_kernel<<<grid1, 256, 0, stream>>>(
-                args.qkv_convolved, args.g_f32, args.beta_f32,
+            gdp_wy_bt32_stage1_kernel<QkvT><<<grid1, 256, 0, stream>>>(
+                qkv_ptr, args.g_f32, args.beta_f32,
                 pl.q_p, pl.k_p, pl.k_t, pl.t_f32, pl.gp_f32, pl.g_meta,
                 slice_m0, sm, args.H_QK, args.H_V, h_base, hs, nc_s);
             if (hipGetLastError() != hipSuccess) return false;
 
             const dim3 grid2(static_cast<unsigned>(hs) * static_cast<unsigned>(kDvTiles), 1u, 1u);
-            gdp_wy_bt32_stage23_kernel<<<grid2, 128, 0, stream>>>(
-                args.qkv_convolved, pl.q_p, pl.k_p, pl.k_t, pl.t_f32, pl.gp_f32, pl.g_meta,
+            gdp_wy_bt32_stage23_kernel<QkvT><<<grid2, 128, 0, stream>>>(
+                qkv_ptr, pl.q_p, pl.k_p, pl.k_t, pl.t_f32, pl.gp_f32, pl.g_meta,
                 args.state_f32, args.out_f32,
                 slice_m0, sm, args.H_QK, args.H_V, h_base, hs, nc_s);
             if (hipGetLastError() != hipSuccess) return false;
@@ -6214,9 +6244,49 @@ bool launch_gdp_wy_wmma_bt32(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream
     }
     return true;
 #else
-    (void)args; (void)stream;
+    (void)args; (void)qkv_ptr; (void)stream;
     return false;
 #endif
+}
+
+}  // namespace
+
+bool launch_gdp_wy_wmma_bt32(const GdpWyWmmaArgs& args, GdpWyWmmaStream_t stream) noexcept {
+    return launch_gdp_wy_wmma_bt32_typed<float>(args, args.qkv_convolved, stream);
+}
+
+bool launch_gdp_wy_wmma_bt32_fp16(
+    const GdpWyWmmaArgs& args, const void* qkv_fp16, GdpWyWmmaStream_t stream) noexcept {
+    return launch_gdp_wy_wmma_bt32_typed<_Float16>(
+        args, reinterpret_cast<const _Float16*>(qkv_fp16), stream);
+}
+
+bool launch_gdp_wy_wmma_bt32_fp16(
+    const void* qkv_fp16,
+    const float* g_f32,
+    const float* beta_f32,
+    float* T_scratch,
+    size_t scratch_bytes,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    GdpWyWmmaStream_t stream) noexcept
+{
+    if (num_householder != kRV) return false;
+    GdpWyWmmaArgs args{};
+    args.qkv_convolved = nullptr;
+    args.g_f32         = g_f32;
+    args.beta_f32      = beta_f32;
+    args.T_scratch     = T_scratch;
+    args.scratch_bytes = scratch_bytes;
+    args.state_f32     = state_f32;
+    args.out_f32       = out_f32;
+    args.M             = M;
+    args.H_QK          = H_QK;
+    args.H_V           = H_V;
+    args.DK            = DK;
+    args.DV            = DV;
+    return launch_gdp_wy_wmma_bt32_fp16(args, qkv_fp16, stream);
 }
 
 bool launch_gdp_wy_wmma_bt32(

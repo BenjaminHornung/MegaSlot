@@ -1304,6 +1304,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-48B: AVX-512 host indexer superblock tiling (default 1, 0 = per-block scan)"),
         // ---- W51: bulk DSA-MQA VRAM stage + bounded prefix pin leases + boilerplate-hit gate ----
         detail::mk_bool("NEFON_DSA_OPUS_K2_V2_INLINE", "0", "Inline Opus K2 V2 selection"),
+        detail::mk_bool("NEFON_DSA_OPUS_K2_V2_INLINE_Q8R", "0",
+                        "W92-P2: Q8 upper-bound screen (57.01 KiB LDS, 2 CTAs/WGP) + lazy L1 0-ULP Q12 rescore inside Opus K2 V2_INLINE (0-FN, 0-ULP; requires V2_INLINE=1, QBITS=12; default 0)"),
         detail::mk_bool("NEFON_DSA_OPUS_K2_PIGEONHOLE_TAU", "0", "W53C: deterministic 0-FN pigeonhole tau_exact seeding (|S_0|=3072, rank_z=0)"),
         // ---- W54B: L7b GDP wo fusion, L8b step 2-4 graphs, Astra-Med routed-MoE W1 IU8 / 2-stream ----
         detail::mk_bool("NEFON_GDP_WO_FUSED_I8", "0",
@@ -1616,6 +1618,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-85: opt-in AQL fence scope optimization under NEFON_AQL_REPLAY>=2 (0=conservative [default], 1=HSA post-barrier root SYSTEM acquire dedup, 2=gfx1100 GL2-coherent intra-graph AGENT release elision)"),
         detail::mk_bool("NEFON_AQL_FAST_PRESET", "0",
                         "Wave-85: opt-in umbrella preset enabling NEFON_AQL_ZEROSYNC_BRIDGE + NEFON_AQL_ADAPTIVE_WAIT + NEFON_AQL_SHARED_QUEUE_POOL + NEFON_AQL_FENCE_OPT>=1 unless individually overridden (default 0)"),
+        detail::mk_bool("NEFON_AQL3_LMHEAD_MTP_OVERLAP", "0",
+                        "Wave-92 T3: opt-in coarse 1-fork/1-join AQL-3 tail overlap (lm_head on Q0 || data-independent MTP Step-0 prep on Q1) + batched dig_mtp 2M->2 KV store in verify_whole (requires NEFON_AQL_REPLAY>=2; default 0)"),
         detail::mk_bool("NEFON_MULT_KV_SHADOW", "0",
                         "Wave-77B Track 2 (Opus #19 5B): opt-in zero-mutation Multiplicity KV shadow-log telemetry for repeated >=16-tok spans (default 0)"),
         // ---- Wave-78 & Wave-79B registered runtime flags ----
@@ -1627,6 +1631,12 @@ inline const std::vector<Spec>& registry() {
                         "Wave-82 P07b: opt-in 1-warp NoPE-DSA pointer-copy OOV rescue & contiguous continuation in MTP drafting (0 B VRAM, TVD=0, default 0)"),
         detail::mk_bool("NEFON_DSA_SID64_DECODE", "0",
                         "Wave-78 Track 3B: opt-in 0-FN GpuSid64 + AnchorDelta-Sub15 GPU block pruner inside idle 72 MiB VRAM slab for post-spill decode (default 0)"),
+        detail::mk_bool("NEFON_DSA_SID64_PREFILL_EAGER", "0",
+                        "Wave-92: opt-in gate for use_sid64_eager on prefill tail chunks (M<=8, !dsa_use_dpos); default 0 falls back to proven dz_eager while keeping use_sid64_dpos decode active"),
+        detail::mk_bool("NEFON_DSA_SID64_DIAG", "0",
+                        "Wave-92: opt-in diagnostic dump for Sid64/Box64 decode (s_tau, s_ctrl, active_count, overflow_flag, d_idx_topk_ min/max/oob/fnv64); default 0 has zero overhead"),
+        detail::mk_bool("NEFON_DSA_SID64_BOX64_DECODE", "0",
+                        "Wave-92: opt-in exact 0-FN Box64 (136 B/block outward per-channel [min, max]) bounding in SID64_DECODE instead of loose Sid64Meta8 L2-ball; default 0"),
         detail::mk_int("NEFON_DSA_PREFILL_SID64_SPARSE", "0", 0, 1,
                        "Wave-80 Pillar 3: opt-in 1M 0-FN prefill GpuSid64 screener + CompactActiveSlabPlan -> OpusK2 V2_INLINE SPARSE=true (0=off, 1=Mode-A hot<=512K + Mode-B spilled 512K-2M+; default 0)"),
         detail::mk_int("NEFON_EXL3_MULTI_BF4B", "-1", -1, 2,
@@ -1642,6 +1652,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-80 Pillar 1-B: opt-in single-pass unified K_BITS=215 W2 IU8 WMMA (BM=256/128/64 5 CTA/WGP, zero inner FOLD drains, W1 FP16 epilogue; default 0)"),
         detail::mk_bool("NEFON_GDP_WY_BT32_FUSED_BF16", "0",
                         "Wave-80 Pillar 1-D: opt-in fused conv1d+SiLU+gates+BF16 QKV GDP-WY BT=32 prefill (lifts !gdp_qkv_is_bf16 & !pageable_8m_runtime_active(), compact BF16 QKV buffer; default 0)"),
+        detail::mk_bool("NEFON_GDP_WY_FP16_QKV", "0",
+                        "W92-P1: Standalone clamped FP16 QKV (66 MiB < 96 MiB MALL) for GDP 4-out -> conv1d_2d_fp16 -> BT=32 W89 (clamped +/-65504, NaN->0, no bt32_fused_bf16 recompute; requires NEFON_GDP_WY_WMMA_BT32=1, mutex with NEFON_GDP_WY_BT32_FUSED_BF16=1; default 0)"),
         detail::mk_int("NEFON_V4_M2_REUSE_M1_TOPK_MAX_M", "256", 8, 256,
                        "Wave-80 P2-A: max rows M eligible for NEFON_V4_M2_REUSE_M1_TOPK reuse in V4 prefill tail (8=legacy decode-only, 256=full tail; default 256)"),
         detail::mk_bool("NEFON_P1C_VRAM_SINGLE_CACHE", "1",
@@ -1669,6 +1681,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-81: opt-in unified-215 W2 2n L0-I$ shrink (<32 KB, 2-SGPR shift cascade) + isolated cnt==1 DEPTH=4 global-pipelined loop without ALL_LDS (default 0)"),
         detail::mk_bool("NEFON_EXL3_MOE_W2_2N_PIPE", "0",
                         "Wave-83 Track 4B: opt-in software-pipelined unified-215 MoE-W2 2n kernel eliminating inner-loop and drain s_waitcnt vmcnt(0) stalls via clamped raw_buffer_load_b32 4-deep ring and overlapped uint4 staging (bit-exact; default 0)"),
+        detail::mk_int("NEFON_EXL3_MOE_W2_W92_DYN_LDS", "0", 0, 3,
+                       "Wave-92 T2: opt-in MoE-W2 2n optimization bitmask (0=off legacy baseline, 1=isolated cnt==1 do_a1_lds=true at DEPTH=2 with 0 extra LDS, 2=graph-safe self-resetting atomic dynamic next_uk work-stealing across persistent CTAs, 3=both; default 0)"),
         detail::mk_bool("NEFON_EXL3_SPLITK_OPT1", "0",
                         "Wave-81 OPT-1: opt-in M=2..4 exl3_splitk/multi_splitk 4-tile b4 s_clause 0x3 + 4-deep b5/b8 u2_double_pp + 8-warp (m, k_half) parallel split-K epilogue (default 0; keeps BIASFREE_4B=false)"),
         // ---- Wave-86 Track 1 registered runtime flag (opt-in, default 0) ----
@@ -1682,6 +1696,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-85 T4: opt-in pipelined raw_buffer_load_b32 4-deep clamped-soffset ring W1 2n kernel with in-loop FIFO prefetch, hoisted ds_bpermute addresses, single-slot refill, and linear s_x staging (M=2..6, BM in {2,15,215}; default 0)"),
         detail::mk_bool("NEFON_EXL3_SPLITK_PIPE", "0",
                         "Wave-85 T4: opt-in bit-exact 0-ULP Exl3HipLoopsW85 clamped-soffset raw_buffer_load ring (decode-before-refill u2, no sched_barrier, no extra s_barrier, no s_x epilogue round-trip) + 2-quad pipelined raw_buffer_load_b128 split-K epilogue for exl3_splitk/multi_splitk (M=2..6, B in {4,5,8}; default 0)"),
+        detail::mk_bool("NEFON_EXL3_SPLITK_PIPE_W92", "0",
+                        "Wave-92 T1: opt-in bit-exact extension of W85_PIPE (raw_buffer_load ring + pipelined b128 epilogue) to NT=false (W90-T2 V4 pair 96 MiB MALL cache reuse), HAS_TAIL=true / HAS_LORA=true (Patch J/L for shexp_w2/routed_up), and inline RMSNorm+WHT-128 prologue for routed_up eliminating exl3_rmsnorm_prerot (M=2..6, B in {4,5,8}; default 0)"),
         // ---- Wave-84 Track A registered runtime flag (opt-in, default 0) ----
         detail::mk_bool("NEFON_V4_W84_FUSED_M4", "0",
                         "Wave-84 Track A: opt-in single-launch BF16 fused reentry/combine/c2_r3 with native d_row_mask + fold_m2_wr(u1+u2) + fused wr_dual_read + fused-reduce routed_up for V4 3x1 M=4..6 (0 = 100% bit-identical 1862bc2)"),
@@ -1740,6 +1756,13 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-91 Track 3 (W91-P1) registered runtime flag (opt-in, default 0) ----
         detail::mk_bool("NEFON_PREFILL_W91_W2_IU8", "0",
                         "Wave-91 Track 3 (W91-P1): opt-in routed-MoE W2 IU8 (BM=256/128, 512T, PER_KB=false, FOLD=false, BM=128 32 KiB LDS; pure K15, K2, and 2-pass non-branching 215; bucket 0 <=64 rows falls back to FP16 db_w2<64>; W1 stays fast FP16 a1) + W89 zero-copy bank-colored A[3]/B[2][4] ring on W2 and W1 BM=128 (0 = bit-identical legacy)"),
+        // ---- Wave-92: Core v7.5-S companion parity 9/9 (SpecDepth #7 + Surprise-KV #8, all default OFF) ----
+        detail::mk_str("NEFON_SPECDEPTH_POLICY_PATH", "", nullptr,
+                       "Wave-92 Part A: path to Entropy-Coupled-SpecDepth policy JSON (specdepth_policy_v1.json; empty = OFF, 0 B VRAM, bit-identical legacy)"),
+        detail::mk_bool("NEFON_SPECDEPTH_ALLOW_PERSISTENT", "0",
+                        "Wave-92 Part A: allow SpecDepth dynamic depth overrides during persistent_mode (default 0 keeps persistent requests at full V4 depth)"),
+        detail::mk_str("NEFON_SURPRISE_KV_POLICY_PATH", "", nullptr,
+                       "Wave-92 Part B: path to Surprise-Escalated-KV policy JSON (surprise_kv_policy_p02_v1.json / p05; empty = OFF, 0 B base metadata delta, bit-identical W87-T3)"),
     };
     return reg;
 }

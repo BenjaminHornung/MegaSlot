@@ -675,6 +675,34 @@ void launch_gdp_conv1d_silu_2d(
     const int32_t* d_ring_slot = nullptr,
     int ring_slots = 1);
 
+// Required halo elements (halfs) for launch_gdp_conv1d_silu_2d_fp16:
+//   gy <= 1 (M <= 64): 0 (single tile reads/writes exact FP32 conv_state directly, race-free).
+//   gy >= 2 (M >  64): (gy + 1) * 3 * C halfs (tile 0 stores exact FP32 conv_state in slots [0..1],
+//                      tiles 1..gy-1 store 3 raw FP16 rows each in slot ty+1).
+constexpr size_t gdp_conv1d_k4_halo_fp16_elems(int M, int C) noexcept {
+    if (M <= 64 || C <= 0) return 0;
+    const size_t gy = static_cast<size_t>((M + 63) / 64);
+    return (gy + 1ULL) * static_cast<size_t>(3) * static_cast<size_t>(C);
+}
+
+// W92-P1: FP16 QKV variant of conv1d_silu_k4 (conv_k must be 4).
+// Reads/writes packed half QKV [M, C] with exact FP32 conv_w and FP32 conv_state (zero cross-chunk drift),
+// clamping packed outputs to [-65504.0f, +65504.0f] with NaN -> 0.0f.
+// Optional caller-supplied halo scratch (16 B aligned) uses gdp_conv1d_k4_halo_fp16_elems(M, C) halfs;
+// falls back to the 1D kernel (0 extra VRAM) when M <= 8, state_hist != nullptr, unaligned, or halo is unavailable.
+void launch_gdp_conv1d_silu_2d_fp16(
+    half* qkv_f16,
+    const float* conv_w_f32,
+    float* conv_state_f32,
+    int M, int C, int conv_k,
+    half* d_halo_scratch,
+    size_t halo_scratch_elems,
+    cudaStream_t stream,
+    float* state_hist = nullptr,
+    size_t hist_stride = 0,
+    const int32_t* d_ring_slot = nullptr,
+    int ring_slots = 1);
+
 // Compact per-slot speculative draft-delta output for B=2..4, K=1..2 Batch-MTP.
 // Committed row (d_row_draft_idx[m] < 0, i.e. row_k == 0) flushes updated state in-place to slot_b;
 // draft rows (d_row_draft_idx[m] >= 0) emit exact FP32 (Kn, DV, g_exp, qkv_raw) without overwriting slot_b.
@@ -2232,6 +2260,56 @@ void launch_dsa_sid64_seed_anchor_from_prefill(
     int hot_tokens = 0,
     int hot_sink_len = 0,
     int hot_ring_cap = 0);
+
+// Wave-92 Box64 0-FN decode upgrade (136 B/block binary-compatible w/ w85_prefill_box64).
+// Pure-kernel, 0 Arg::Opaque, 0 Memset/Memcpy, 0 host sync inside graph capture.
+void launch_dsa_box64_build_range(
+    const uint8_t* idx_k_cold,
+    uint8_t* d_box_minmax,
+    void* d_box_meta8,
+    Sid64LayerCtrl* d_ctrl,
+    int first_block,
+    int num_blocks,
+    int total_tokens,
+    cudaStream_t stream,
+    const int32_t* d_past_len = nullptr,
+    int M = 1,
+    const uint8_t* idx_k_hot = nullptr,
+    int hot_prefix_end = 0,
+    int hot_sink_len = 0,
+    int hot_ring_cap = 0,
+    const uint8_t* d_block_vaulted_flags = nullptr,
+    const int32_t* d_early_stop = nullptr);
+
+void launch_dsa_box64_prune_blocks(
+    const float* iq,
+    const float* iw_scaled,
+    const uint8_t* d_box_minmax,
+    const void* d_box_meta8,
+    const float* d_warm_tau,
+    Sid64LayerCtrl* d_ctrl,
+    int32_t* d_active_blocks,
+    int max_active_blocks,
+    int max_blocks,
+    int host_past_len,
+    const int32_t* d_past_len,
+    int M,
+    int topk,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr,
+    bool reset_ctrl = false,
+    int hot_prefix_end = 0,
+    void* d_keep_bits_scratch = nullptr,
+    size_t keep_bits_scratch_bytes = 0ULL);
+
+void launch_dsa_box64_seed_prev_from_prefill(
+    const int32_t* d_topk_last,
+    int32_t* d_prev_topk_out,
+    Sid64LayerCtrl* d_ctrl,
+    int total_tokens,
+    int topk,
+    int max_blocks,
+    cudaStream_t stream);
 
 // 256-thread (8 warps, 2 rows/warp = 32/32 active lanes, 2-way ILP) NT gather for 256 B K4V2 rows.
 void launch_dsa_eu_gather_rows_k4v2_256_nt(

@@ -1532,6 +1532,31 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
             const size_t part_bytes =
                 static_cast<size_t>(k_grid) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
             dim3 grid(n_blocks128, k_grid);
+#if defined(__HIP_PLATFORM_AMD__)
+            if (hf::exl3_pipe_w92::use_inline_rmsnorm_pipe(
+                    exl3_splitk_pipe_w92_enabled(),
+                    exl3_splitk_opt1_enabled(),
+                    M, use_hip_dot2, exl3_exact_mcap567_enabled(),
+                    w.bits, suh_aligned, (part_bytes <= sb_cap))) {
+                // Wave-92 T1 Part B: inline RMSNorm + suh * WHT-128 inside W85_PIPE
+                // exl3_splitk_f32_lds_kernel (eliminates exl3_rmsnorm_prerot_f32_kernel
+                // and x_norm_rot scratch allocation while preserving Patch J/L).
+                ScratchBumpAllocator sb(scratch, sb_cap);
+                auto* partials = sb.alloc_typed<float>(
+                    static_cast<size_t>(k_grid) * static_cast<size_t>(M) * static_cast<size_t>(N));
+                const Exl3VerifyRmsnormW85Args args_rn{
+                    w, x_in_f32, norm_w_f32, eps, partials, y_f32, K, N,
+                    grid, smem_x, k_grid, M, nt, use_hip_dot2, d_early_stop, done_bank, stream};
+                switch (w.bits) {
+                    case 4: submit_exl3_rmsnorm_w85<4>(args_rn); break;
+                    case 5: submit_exl3_rmsnorm_w85<5>(args_rn); break;
+                    case 8: submit_exl3_rmsnorm_w85<8>(args_rn); break;
+                    default: break;
+                }
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                return true;
+            }
+#endif
             if (exl3_routed_up_prenorm_enabled() && suh_aligned && (x_rot_bytes + part_bytes <= sb_cap)) {
                 ScratchBumpAllocator sb(scratch, sb_cap);
                 auto* x_norm_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * static_cast<size_t>(K));

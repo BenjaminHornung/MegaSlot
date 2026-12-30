@@ -1649,6 +1649,292 @@ void w83_exl3_moe_w2_splitk_2n_pipe_kernel(
     }
 }
 
+// ============================================================================
+// Wave-92 Track 2: Isolated W2 cnt==1 do_a1_lds=true at DEPTH=2 (0 extra LDS)
+//   + Graph-safe per-nb self-resetting atomic dynamic next_uk work-stealing.
+//   Gated behind NEFON_EXL3_MOE_W2_W92_DYN_LDS (0=off, 1=cnt1_lds, 2=dyn_steal, 3=both).
+//   Leaves W75 ALL_LDS, W81 UNIFIED, W83 W2_2N_PIPE, and default =0 100% untouched.
+// ============================================================================
+static __device__ __forceinline__ uint32_t w92_dyn_fetch_add_relaxed(uint32_t* p, uint32_t val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __scoped_atomic_fetch_add(p, val, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#else
+    return atomicAdd(p, val);
+#endif
+}
+
+static __device__ __forceinline__ uint32_t w92_dyn_fetch_add_acq_rel(uint32_t* p, uint32_t val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __scoped_atomic_fetch_add(p, val, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+#else
+    __threadfence();
+    return atomicAdd(p, val);
+#endif
+}
+
+static __device__ __forceinline__ void w92_dyn_store_relaxed(uint32_t* p, uint32_t val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __scoped_atomic_store_n(p, val, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#else
+    *p = val;
+#endif
+}
+
+template <int BITS_MODE, int MAX_M, bool NT = true, bool FUSED_REDUCE = true, bool VARA2 = true,
+          bool BIAS_FREE = true, bool CNT1_LDS = false, bool DYN_STEAL = false>
+__global__ __launch_bounds__(128, (MAX_M <= 4) ? 16 : 1)
+void w92_exl3_moe_w2_splitk_2n_grouped_kernel(
+    const half* __restrict__ a1_rot,                 // [total_pairs, FF]
+    Exl3GroupPlanView plan,
+    const Exl3MoeExpertDev* __restrict__ experts,    // [E]
+    float* __restrict__ partials,                    // [k_grid, total_pairs, L]
+    int FF, int L, int total_pairs, int E, int k_grid,
+    const int32_t* __restrict__ topk_ids_out = nullptr,
+    const float* __restrict__ topk_w_out = nullptr,
+    float* __restrict__ y_out_f32 = nullptr,
+    uint32_t* __restrict__ done_counters = nullptr,
+    uint32_t* __restrict__ dyn_counters = nullptr,
+    int M_out = 1,
+    int K_out = 1,
+    bool add_to_y = false,
+    bool use_a1_lds = false,
+    const int32_t* __restrict__ other_num_uniq = nullptr,
+    int other_arr_mult = 0,
+    bool persistent = true)
+{
+    static_assert(BITS_MODE == 2 || BITS_MODE == 15 || BITS_MODE == 215,
+                  "w92 W2 2n kernel requires uniform/mixed bits mode {2, 15, 215}");
+    static_assert(MAX_M >= 2 && MAX_M <= 4,
+                  "w92 W2 2n kernel targets decode MAX_M in {2, 3, 4}");
+    static_assert(CNT1_LDS || DYN_STEAL,
+                  "w92 W2 2n kernel expects at least one W92 sub-lever enabled");
+    extern __shared__ uint4 s_w2_smem_u4[];
+    __shared__ uint32_t s_dyn_uk[DYN_STEAL ? 2 : 1];
+
+    const int num_u = *plan.num_uniq;
+    const int total_arr_fused = FUSED_REDUCE
+        ? ((num_u + (other_num_uniq ? *other_num_uniq : 0) * other_arr_mult) * k_grid)
+        : 0;
+    if (num_u <= 0) {
+        if constexpr (FUSED_REDUCE) {
+            // Preserve !add_to_y zero-output contract when every slot is sentinel -1 (e.g. CG-ASS all-dead step).
+            if (!add_to_y && total_arr_fused <= 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+                const int col = (blockIdx.x << 7) + threadIdx.x;
+                if (col < L) {
+                    for (int m = 0; m < M_out; ++m) {
+                        y_out_f32[static_cast<size_t>(m) * static_cast<size_t>(L) + col] = 0.0f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const int warp     = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    const int nb       = blockIdx.x;
+    const int nt0      = (nb << 3) + (warp << 1);
+    const int n_tiles  = L >> 4;
+    const int total_kt = FF >> 4;
+    const int kt_per   = (total_kt + k_grid - 1) / k_grid;
+
+    const int total_uk = (DYN_STEAL || persistent) ? (num_u * k_grid) : 1;
+    const int step_uk  = (!DYN_STEAL && persistent) ? static_cast<int>(gridDim.y) : 1;
+
+    int uk = persistent ? static_cast<int>(blockIdx.y) : 0;
+    if constexpr (DYN_STEAL) {
+        if (threadIdx.x == 0) {
+            const uint32_t doff = static_cast<uint32_t>(nb) * static_cast<uint32_t>(w92::kW92W2DynCounterStride);
+            s_dyn_uk[0] = w92_dyn_fetch_add_relaxed(dyn_counters + doff + w92::kW92W2DynOffNextUk, 1u);
+        }
+        __syncthreads();
+        uk = static_cast<int>(s_dyn_uk[0]);
+    }
+
+    int my_arr = 0;
+    while (static_cast<uint32_t>(uk) < static_cast<uint32_t>(total_uk)) {
+        int uk_eff = uk;
+        if constexpr (!DYN_STEAL) {
+            if (persistent && plan.uniq_idx != nullptr) {
+                const int pass_idx = uk / step_uk;
+                if (pass_idx & 1) {
+                    const int base_pass = pass_idx * step_uk;
+                    const int pass_end  = min(base_pass + step_uk, total_uk);
+                    uk_eff = (pass_end - 1) - (uk - base_pass);
+                }
+            }
+        }
+        const int kp    = (DYN_STEAL || persistent) ? (uk_eff % k_grid) : static_cast<int>(blockIdx.y);
+        const int u_raw = (DYN_STEAL || persistent) ? (uk_eff / k_grid) : static_cast<int>(blockIdx.z);
+        if (!DYN_STEAL && !persistent && u_raw >= num_u) return;
+        ++my_arr;
+        const int u = plan.uniq_idx ? plan.uniq_idx[u_raw] : u_raw;
+
+        const int e   = plan.uniq_e[u];
+        const int cnt = plan.uniq_cnt[u];
+        const bool valid_exp = (e >= 0 && e < E && cnt > 0 && experts[e].w2_trellis != nullptr);
+        const int k_start    = kp * kt_per;
+        const int k_end      = min(total_kt, k_start + kt_per);
+        bool did_a1_lds      = false;
+
+        if (valid_exp && k_start < k_end) {
+            const Exl3MoeExpertDev& ex = experts[e];
+            const int32_t* pids = plan.uniq_pairs + u * EXL3_GRP_MAX_M;
+            const uint32_t* a1_u32 = reinterpret_cast<const uint32_t*>(a1_rot);
+            uint32_t* s_a1_u32     = reinterpret_cast<uint32_t*>(s_w2_smem_u4);
+            const int slice_u32    = (k_end - k_start) << 3;
+            const bool do_a1_lds   = CNT1_LDS ? true : (use_a1_lds && (cnt > 1));
+            did_a1_lds = do_a1_lds;
+
+            const uint32_t* trellis_u32 = (nt0 + 1 < n_tiles)
+                ? nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis))
+                : nullptr;
+            uint32_t pre0 = 0u, pre1 = 0u;
+            if constexpr (CNT1_LDS) {
+                // Stage L2-hot a1_rot BEFORE trellis prefetch so ds_store_b128 never waits on GDDR6 vmcnt!
+                nc_exl3_stage_a1_lds_tuned(s_a1_u32, a1_u32, pids, cnt, FF >> 1, k_start << 3, slice_u32);
+            }
+            if (trellis_u32 != nullptr) {
+                const int n_kt_p = k_end - k_start;
+                if (BITS_MODE == 2 || ex.w2_bits == 2) {
+                    constexpr size_t T2 = static_cast<size_t>(hf::exl3_tile_u32(2));
+                    const uint32_t* wp0 = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) * T2;
+                    nc_exl3_prefetch2_pair_2n<2, NT>(wp0, static_cast<size_t>(n_tiles) * T2, n_kt_p, lane, pre0, pre1);
+                } else if (BITS_MODE == 15 || ex.w2_bits == 15) {
+                    constexpr size_t T15 = static_cast<size_t>(hf::exl3_tile_u32(15));
+                    const uint32_t* wp0 = trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) * T15;
+                    nc_exl3_prefetch2_pair_2n<15, NT>(wp0, static_cast<size_t>(n_tiles) * T15, n_kt_p, lane, pre0, pre1);
+                }
+            }
+            if constexpr (CNT1_LDS) {
+                __syncthreads();
+            } else if (do_a1_lds) {
+                nc_exl3_stage_a1_lds(s_a1_u32, a1_u32, pids, cnt, FF >> 1, k_start << 3, slice_u32);
+                __syncthreads();
+            }
+
+            if (nt0 + 1 < n_tiles) {
+                float acc0_0[MAX_M], acc1_0[MAX_M], acc0_1[MAX_M], acc1_1[MAX_M];
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    acc0_0[m] = 0.0f; acc1_0[m] = 0.0f;
+                    acc0_1[m] = 0.0f; acc1_1[m] = 0.0f;
+                }
+
+                auto run_w92_b = [&]<int B, bool LDS>() {
+                    constexpr bool BF = BIAS_FREE && (B == 2 || B == 15);
+                    const uint32_t* src_u32 = LDS ? s_a1_u32 : a1_u32;
+                    if (cnt == 1) {
+                        // Preserve Wave-64 / T-A13 containment: cnt==1 W2 stays BIAS_FREE=false.
+                        // When CNT1_LDS=true, reads staged 1-row a1_rot from existing LDS at DEPTH=2 (0 extra LDS).
+                        nc_exl3_splitk_tile_loop_2n_tuned<B, 1, NT, CNT1_LDS, false, true, 2>(
+                            trellis_u32, CNT1_LDS ? s_a1_u32 : a1_u32, pids, 1, FF, n_tiles, nt0, k_start, k_end, lane,
+                            acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                    } else if (cnt == 2) {
+                        nc_exl3_splitk_tile_loop_2n_tuned<B, 2, NT, LDS, BF, true, 2>(
+                            trellis_u32, src_u32, pids, 2, FF, n_tiles, nt0, k_start, k_end, lane,
+                            acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                    } else if constexpr (MAX_M >= 3) {
+                        if (cnt == 3) {
+                            nc_exl3_splitk_tile_loop_2n_tuned<B, 3, NT, LDS, BF, true, 2>(
+                                trellis_u32, src_u32, pids, 3, FF, n_tiles, nt0, k_start, k_end, lane,
+                                acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                        } else if constexpr (MAX_M >= 4) {
+                            if (cnt == 4) {
+                                nc_exl3_splitk_tile_loop_2n_tuned<B, 4, NT, LDS, BF, true, 2>(
+                                    trellis_u32, src_u32, pids, 4, FF, n_tiles, nt0, k_start, k_end, lane,
+                                    acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                            }
+                        }
+                    }
+                };
+                auto dispatch_w92_lds = [&]<bool LDS>() {
+                    if constexpr (BITS_MODE == 2)       run_w92_b.template operator()<2, LDS>();
+                    else if constexpr (BITS_MODE == 15) run_w92_b.template operator()<15, LDS>();
+                    else {
+                        if (ex.w2_bits == 2)       run_w92_b.template operator()<2, LDS>();
+                        else if (ex.w2_bits == 15) run_w92_b.template operator()<15, LDS>();
+                    }
+                };
+                if constexpr (CNT1_LDS) dispatch_w92_lds.template operator()<true>();
+                else if (do_a1_lds)     dispatch_w92_lds.template operator()<true>();
+                else                    dispatch_w92_lds.template operator()<false>();
+
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < cnt) {
+                        acc0_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_0[m], 1);
+                        acc0_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_0[m], 2);
+                        acc1_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_0[m], 1);
+                        acc1_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_0[m], 2);
+                        acc0_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_1[m], 1);
+                        acc0_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_1[m], 2);
+                        acc1_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_1[m], 1);
+                        acc1_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_1[m], 2);
+                        const int32_t pid_m = pids[m];
+                        if constexpr (BIAS_FREE) {
+                            if (cnt > 1) {
+                                const float xsum_m = do_a1_lds
+                                    ? nc_exl3_sum_x_u32_f16<true>(s_a1_u32 + m * slice_u32, slice_u32, lane)
+                                    : nc_exl3_sum_x_u32_f16<false>(
+                                          a1_u32 + static_cast<size_t>(pid_m) * static_cast<size_t>(FF >> 1) + (k_start << 3),
+                                          slice_u32, lane);
+                                acc0_0[m] = fmaf(xsum_m, hf::EXL3_MUL1_KBIAS_F32, acc0_0[m] * hf::EXL3_MUL1_KINV_F32);
+                                acc1_0[m] = fmaf(xsum_m, hf::EXL3_MUL1_KBIAS_F32, acc1_0[m] * hf::EXL3_MUL1_KINV_F32);
+                                acc0_1[m] = fmaf(xsum_m, hf::EXL3_MUL1_KBIAS_F32, acc0_1[m] * hf::EXL3_MUL1_KINV_F32);
+                                acc1_1[m] = fmaf(xsum_m, hf::EXL3_MUL1_KBIAS_F32, acc1_1[m] * hf::EXL3_MUL1_KINV_F32);
+                            }
+                        }
+                        if ((lane & 3) == 0) {
+                            const int r = lane >> 2;
+                            float* dst = partials + (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pid_m)) * static_cast<size_t>(L) + (nt0 << 4);
+                            dst[r]      = acc0_0[m];
+                            dst[r + 8]  = acc1_0[m];
+                            dst[r + 16] = acc0_1[m];
+                            dst[r + 24] = acc1_1[m];
+                        }
+                    }
+                }
+            }
+        }
+
+        if constexpr (DYN_STEAL) {
+            (void)did_a1_lds;
+            const int slot_w = my_arr & 1;
+            if (threadIdx.x == 0) {
+                const uint32_t doff = static_cast<uint32_t>(nb) * static_cast<uint32_t>(w92::kW92W2DynCounterStride);
+                s_dyn_uk[slot_w] = w92_dyn_fetch_add_relaxed(dyn_counters + doff + w92::kW92W2DynOffNextUk, 1u);
+            }
+            __syncthreads();
+            uk = static_cast<int>(s_dyn_uk[slot_w]);
+        } else {
+            uk += step_uk;
+            if (persistent && did_a1_lds && uk < total_uk) {
+                __syncthreads();
+            }
+        }
+    }
+
+    if constexpr (DYN_STEAL) {
+        if (threadIdx.x == 0) {
+            uint32_t* const db = dyn_counters + static_cast<uint32_t>(nb) * static_cast<uint32_t>(w92::kW92W2DynCounterStride);
+            w92::w92_w2_dyn_exit_and_reset(
+                db + w92::kW92W2DynOffNextUk, db + w92::kW92W2DynOffExitCnt, gridDim.y,
+                [](uint32_t* p, uint32_t v) { return w92_dyn_fetch_add_acq_rel(p, v); },
+                [](uint32_t* p, uint32_t v) { w92_dyn_store_relaxed(p, v); });
+        }
+    }
+
+    if constexpr (FUSED_REDUCE) {
+        if (my_arr > 0) {
+            auto* s_acc = reinterpret_cast<float (*)[128]>(s_w2_smem_u4);
+            nc_exl3_w2_fused_epilogue_sacc_n(
+                s_acc, partials, topk_ids_out, topk_w_out, experts, y_out_f32,
+                done_counters, nb, total_arr_fused, my_arr, L, M_out, K_out, E, k_grid, add_to_y);
+        }
+    }
+}
+
 } // namespace
 
 namespace pool_detail {
@@ -1662,6 +1948,7 @@ void launch_w2_group_2n(const DecodeGroup& args)
     const bool env_w2_all_lds = nc_exl3_env_moe_w2_2n_all_lds();
     const bool env_w2_unified = nc_exl3_env_moe_w2_2n_unified();
     const bool env_w2_pipe    = nc_exl3_env_moe_w2_2n_pipe();
+    const int  env_w2_w92     = nc_exl3_env_moe_w2_w92_dyn_lds();
     dispatch_mm(args.grp_max_m, [&](auto max_m_tag) {
         constexpr int MM = decltype(max_m_tag)::value;
         constexpr int MM_EXOTIC = (MM == 5 || MM == 6) ? EXL3_GRP_MAX_M : MM;
@@ -1706,6 +1993,33 @@ void launch_w2_group_2n(const DecodeGroup& args)
                         return;
                     }
                     if constexpr (MM <= 4) {
+                        if constexpr (MM >= 2) {
+                            if (env_2n_tuned && env_w2_w92 != 0 && !env_w2_all_lds && !env_w2_pipe && !env_w2_unified && args.use_bf_decode) {
+                                const bool w92_c1 = w92::w92_w2_use_cnt1_lds(env_w2_w92, args.use_a1_lds);
+                                const bool w92_ds = w92::w92_w2_use_dyn_steal(env_w2_w92, args.use_persist_w2, args.dyn_counters != nullptr);
+                                if (w92_c1 && w92_ds) {
+                                    w92_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, true, true, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
+                                        args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
+                                        args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.dyn_counters, args.M, args.K, args.add_to_y,
+                                        args.use_a1_lds, args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
+                                    return;
+                                }
+                                if (w92_c1) {
+                                    w92_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, true, true, false><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
+                                        args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
+                                        args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.dyn_counters, args.M, args.K, args.add_to_y,
+                                        args.use_a1_lds, args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
+                                    return;
+                                }
+                                if (w92_ds) {
+                                    w92_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, true, false, true><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
+                                        args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,
+                                        args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32, args.done, args.dyn_counters, args.M, args.K, args.add_to_y,
+                                        args.use_a1_lds, args.w2_grp_other_n, args.w2_grp_other_m, args.use_persist_w2);
+                                    return;
+                                }
+                            }
+                        }
                         if (env_2n_tuned && args.use_bf_decode) {
                             nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel<BM, MM, NT, FUSED, VARA2, true, false, true, false><<<g_w2_2n, 128, args.w2_grp_smem, args.compute_stream>>>(
                                 args.a1_rot, pv, args.d_experts, args.d_partials, args.FF, args.L, args.total_pairs, args.E, args.k_grid2,

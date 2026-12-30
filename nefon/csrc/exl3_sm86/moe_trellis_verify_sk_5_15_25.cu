@@ -24,6 +24,9 @@ template<> void submit_exl3_ffn_w1<25>(const Exl3VerifyFfnW1Args& args) {
 template<> void submit_exl3_ffn_w2<5>(const Exl3VerifyFfnW2Args& args) {
     submit_exl3_ffn_w2_impl<5>(args);
 }
+template<> void submit_exl3_rmsnorm_w85<5>(const Exl3VerifyRmsnormW85Args& args) {
+    submit_exl3_rmsnorm_w85_impl<5>(args);
+}
 template<> void submit_exl3_ffn_w2<15>(const Exl3VerifyFfnW2Args& args) {
     submit_exl3_ffn_w2_impl<15>(args);
 }

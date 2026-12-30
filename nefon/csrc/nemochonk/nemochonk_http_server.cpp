@@ -2933,6 +2933,40 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     if (cfg_.nowait_bias > 0.0f) {
         engine_register_nowait_tokens(engine_, ensure_nowait_tokens());
     }
+    if (const char* sd_env = hf::env::get("NEFON_SPECDEPTH_POLICY_PATH"); sd_env && sd_env[0] != '\0') {
+        std::string sd_err;
+        if (!specdepth::load_specdepth_policy_json(sd_env, specdepth_policy_, sd_err)) {
+            std::fprintf(stderr,
+                "[NemoChonkServer][WARN] NEFON_SPECDEPTH_POLICY_PATH rejected (fail-closed, 0 B delta): '%s' (%s)\n",
+                sd_env, sd_err.c_str());
+            std::fflush(stderr);
+        } else {
+            const char* ap_env = hf::env::get("NEFON_SPECDEPTH_ALLOW_PERSISTENT");
+            specdepth_policy_.allow_persistent =
+                (ap_env && ap_env[0] != '\0' && std::strcmp(ap_env, "0") != 0 &&
+                 std::strcmp(ap_env, "false") != 0 && std::strcmp(ap_env, "off") != 0);
+            specdepth_policy_.macro_r2_available = engine_.v4_macro_rtr_ro_active();
+            specdepth_policy_.max_k_micro_available = engine_.v4_micro_m3_available() ? 3 : 2;
+            if (!engine_.v4_loop_enabled()) {
+                specdepth_policy_.enabled = false;
+                std::fprintf(stderr,
+                    "[NemoChonkServer][WARN] Wave-92 SpecDepth disabled: engine v4_loop_enabled=false\n");
+                std::fflush(stderr);
+            } else {
+                engine_.set_specdepth_prefix_isolation(true, specdepth_policy_.prefix_isolation_salt());
+                std::fprintf(stderr,
+                    "[NemoChonkServer] Wave-92 SpecDepth ON: mode=%s easy=%s allowed_M=[1,4] "
+                    "hard_r_macro=%d (macro_avail=%d) max_k_micro=%d allow_persistent=%d signal=h_min_p1 extra_vram=0 B\n",
+                    specdepth_policy_.effective_mode.c_str(),
+                    specdepth_policy_.easy_depth.c_str(),
+                    specdepth_policy_.effective_hard_r_macro(),
+                    specdepth_policy_.macro_r2_available ? 1 : 0,
+                    specdepth_policy_.max_k_micro_available,
+                    specdepth_policy_.allow_persistent ? 1 : 0);
+                std::fflush(stderr);
+            }
+        }
+    }
     if (!cfg_.clm_path.empty() || !cfg_.clm_cold_path.empty()) {
         ClmConfig ccfg;
         ccfg.vocab_size = static_cast<uint32_t>(std::max(0, tok_.vocab_size()));
@@ -5867,6 +5901,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     const bool evict_lora_active =
         engine_.has_lora() || engine_.has_any_runtime_lora() ||
         !params.lora_adapter.empty() || !engine_.active_runtime_lora_name().empty();
+    const bool sd_effort_none = (v4_eff_tier == hf::nemochonk::v4_nested::V4EffortTier::None);
+    const bool sd_persistent = params.persistent_mode || (v4_eff_tier == hf::nemochonk::v4_nested::V4EffortTier::Persistent);
+    const bool sd_req_bypass = !specdepth_policy_.enabled || sd_effort_none ||
+                               (sd_persistent && !specdepth_policy_.allow_persistent) ||
+                               engine_.batch_slab_mode() || engine_.in_guest_mode();
     evict_planner_.set_hot_tier_max_tokens(query_engine_hot_tier_cap(engine_, evict_hot_tier_cap));
     evict_planner_.set_cost_class(
         static_cast<int64_t>(history.size()), evict_v4_tier, evict_lora_active);
@@ -6123,6 +6162,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             !params.return_logprobs && !deepconf_active;
         const bool step_nowait = nowait.active_now(think_budget.in_think, think_budget.used, think_budget.limit);
         const bool step_greedy_fast = base_greedy_fast_path && !step_nowait && !step_grammar;
+        specdepth::SpecDepthDecision sd_dec{};
+        auto count_specdepth_route = [&](specdepth::SpecDepthRoute r) noexcept {
+            switch (r) {
+                case specdepth::SpecDepthRoute::Easy_1x1_M4: specdepth_easy_rounds_.fetch_add(1, std::memory_order_relaxed); break;
+                case specdepth::SpecDepthRoute::Med_3x1_M4:  specdepth_med_rounds_.fetch_add(1, std::memory_order_relaxed); break;
+                case specdepth::SpecDepthRoute::Hard_3x2_M4: specdepth_hard_m4_rounds_.fetch_add(1, std::memory_order_relaxed); break;
+                case specdepth::SpecDepthRoute::Hard_3x2_M1: specdepth_hard_m1_rounds_.fetch_add(1, std::memory_order_relaxed); break;
+            }
+        };
 
         const int pos = engine_.current_seq_len();
         const int rem_toks = max_new - emitted;
@@ -6982,7 +7030,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     used_gaad = true;
                 } else if (dec.source == DraftSource::Mtp && can_mtp && dec.k >= 1) {
                     ran_mtp_this_step = true;
-                    const int mtp_req_k = (dec.is_probe && dec.k <= 1) ? 1 : std::min({max_dk, step_mtp_k_cap, dec.k});
+                    int mtp_req_k = (dec.is_probe && dec.k <= 1) ? 1 : std::min({max_dk, step_mtp_k_cap, dec.k});
+                    if (!sd_req_bypass && mtp_req_k > 0 && mtp_req_k != 3 && max_dk >= 3 && step_mtp_k_cap >= 3) {
+                        mtp_req_k = 3; // SpecDepth allowed_M={1,4}: keep MTP proposals off M=2/3/5/6
+                    }
                     const auto dm0 = std::chrono::steady_clock::now();
                     dk = draft_mtp_coupled(next_tok, pos, mtp_req_k, draft_buf);
                     const auto dm1 = std::chrono::steady_clock::now();
@@ -7223,6 +7274,29 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 dk = engine_.can_verify_masked(dk) ? rag.legal_draft_prefix(draft_buf, dk) : 0;
             }
 
+            const bool sd_bypass_now = sd_req_bypass || step_spec_grammar || deepconf_rows_wanted ||
+                                       step_ch_dsg || (engine_.mtp_rwf_w() != 0.0f);
+            if (!sd_bypass_now) {
+                specdepth::SpecDepthInput sd_in{};
+                sd_in.dk = dk;
+                sd_in.p1 = engine_.v4_prev_draft_probs();
+                sd_in.p1_count = engine_.v4_prev_draft_prob_count();
+                sd_in.effort_is_none = sd_effort_none;
+                sd_in.persistent_mode = sd_persistent;
+                sd_in.bypass_active = false;
+                sd_in.mtp_draft_source = ran_mtp_this_step && !used_hybrid_ext && !agspec_draft_used && !clm_draft_used;
+                sd_dec = specdepth::decide_specdepth_round(specdepth_policy_, sd_in);
+                if (sd_dec.applied) {
+                    dk = sd_dec.eff_dk;
+                    if (use_evict_planner && sd_dec.evict_v4_tier_override >= 0) {
+                        evict_planner.set_cost_class(
+                            static_cast<int64_t>(pos) + sd_dec.eff_dk + 1,
+                            sd_dec.evict_v4_tier_override,
+                            evict_lora_active);
+                    }
+                }
+            }
+
             if (dk >= 1) {
                 VerifyOut vr{};
                 const auto vt0 = std::chrono::steady_clock::now();
@@ -7245,6 +7319,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             trim_draft_barrier, verify_return_logits, verify_topk_lp, used_tree2);
                     }
                     if (!used_tree2) {
+                        std::optional<NemoChonkEngine::ScopedSpecDepthOverride> sd_ov;
+                        if (sd_dec.applied) {
+                            count_specdepth_route(sd_dec.route);
+                            sd_ov.emplace(engine_, sd_dec.k_micro_override, sd_dec.r_macro_override);
+                        }
                         vr = engine_verify_draft(
                             engine_, next_tok, draft_buf, dk, pos,
                             /*return_logits=*/verify_return_logits,
@@ -7274,6 +7353,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         engine_set_next_round_dice_seed(engine_, next_round_seed, true);
                     } else {
                         invalidate_next_round_seed();
+                    }
+                    std::optional<NemoChonkEngine::ScopedSpecDepthOverride> sd_ov;
+                    if (sd_dec.applied) {
+                        count_specdepth_route(sd_dec.route);
+                        sd_ov.emplace(engine_, sd_dec.k_micro_override, sd_dec.r_macro_override);
                     }
                     const NemoChonkVerifyResult svr = engine_verify_draft_sampled(
                         engine_, next_tok, draft64, dk,
@@ -7596,6 +7680,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
 
         // Standard M=1 step (zero-D2H greedy argmax fast-path, GPU sampler, OR grammar-masked host sample)
+        std::optional<NemoChonkEngine::ScopedSpecDepthOverride> m1_sd_ov;
+        if (sd_dec.applied) {
+            count_specdepth_route(sd_dec.route);
+            m1_sd_ov.emplace(engine_, sd_dec.k_micro_override, sd_dec.r_macro_override);
+        }
         if (adaptive_mtp_k_active && can_mtp && adaptive_mtp_ctrl.current_k() == 0) {
             (void)adaptive_mtp_ctrl.observe_verify_step(0, 0);
         }

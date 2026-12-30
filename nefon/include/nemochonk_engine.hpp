@@ -68,6 +68,8 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_omni_shm.hpp"         // Wave-80: Omni EmbedOverrideTable + OmniPrefillRequest + block digests
 #include "nemochonk_mflashkv_gpu.cuh"     // Wave-79/80: opt-in 4-way CLOCK pure-GPU VRAM KV cache inside d_vram_idx_slab_
 #include "nemochonk_lantern_hola_fas.hpp" // Wave-87 T3: opt-in Lantern-HOLA-FAS (GDP-H3 surprise + M18-2 u_l + Lantern)
+#include "nemochonk_specdepth_policy.hpp" // Wave-92 Part A: opt-in Entropy-Coupled-SpecDepth (#7)
+#include "nemochonk_surprise_kv_pool.hpp" // Wave-92 Part B: opt-in Surprise-Escalated-KV (#8)
 #include "nemochonk_batch_mtp_slots.hpp"  // Wave-82 B3: pure-C++ per-slot Batch-MTP/DIG-MTP isolation state machine
 #include "nemochonk_w81_gdp_router.cuh"   // Wave-81: opt-in 48-CTA GDP-H3 HalfDV & fused Router+MoE-Plan kernels
 #include "nemochonk_wss_moe.hpp"         // Wave-87 T1: WSS-MoE Wiener-Sphere 28 KiB loader & singleton-prune config
@@ -1354,6 +1356,14 @@ inline constexpr bool sid64_decode_step_eligible(
            kv_row_offset == 0ULL && !audit_enabled;
 }
 
+inline constexpr bool sid64_prefill_eager_eligible(
+    bool prefill_eager_enabled,
+    bool eager_i4_fast_fits,
+    bool base_eligible) noexcept
+{
+    return prefill_eager_enabled && eager_i4_fast_fits && base_eligible;
+}
+
 inline constexpr int sid64_built_blocks_on_truncate(int cur_built, int new_len) noexcept {
     if (cur_built <= 0 || new_len <= 0) return 0;
     const int full = new_len >> 6;
@@ -1776,7 +1786,41 @@ public:
     // Second, independent greedy ban ([THINK] at reasoning_effort=none); -1 = off.
     void set_greedy_banned_token2(int32_t tok) noexcept { greedy_banned_tok2_ = tok; }
     void set_v4_skip_request(bool skip) noexcept { v4_skip_request_ = skip; }
+    bool v4_skip_request() const noexcept { return v4_skip_request_; }
     bool v4_loop_enabled() const noexcept { return v4_loop_enabled_; }
+    bool v4_micro_m3_available() const noexcept { return v4_bank_micro_.erase0_b_m3 != nullptr; }
+    int v4_prev_draft_prob_count() const noexcept { return v4_prev_draft_prob_count_; }
+    const float* v4_prev_draft_probs() const noexcept { return v4_prev_draft_probs_; }
+    int v4_specdepth_k_micro_override() const noexcept { return v4_specdepth_k_micro_override_; }
+    int v4_specdepth_r_macro_override() const noexcept { return v4_specdepth_r_macro_override_; }
+    void set_specdepth_prefix_isolation(bool enabled, uint64_t salt) noexcept {
+        specdepth_prefix_isolate_ = enabled;
+        specdepth_prefix_salt_ = enabled ? salt : 0ULL;
+    }
+    bool surprise_kv_active() const noexcept { return surprise_kv_active_; }
+    const hf::nemochonk::surprise_kv::SurpriseKVConfig& surprise_kv_config() const noexcept {
+        return surprise_kv_cfg_;
+    }
+    // Wave-92 Part A: transient RAII per-verify override — NEVER mutates v4_skip_request_
+    // or v4_request_effort_tier_ (preserves prefix-cache seed hashes & schnellspur eligibility!).
+    struct ScopedSpecDepthOverride {
+        NemoChonkEngine& eng;
+        int prev_k;
+        int prev_r;
+        ScopedSpecDepthOverride(NemoChonkEngine& e, int k_mic, int r_mac) noexcept
+            : eng(e),
+              prev_k(e.v4_specdepth_k_micro_override_),
+              prev_r(e.v4_specdepth_r_macro_override_) {
+            eng.v4_specdepth_k_micro_override_ = std::clamp(k_mic, 0, 3);
+            eng.v4_specdepth_r_macro_override_ = std::clamp(r_mac, 0, 2);
+        }
+        ~ScopedSpecDepthOverride() noexcept {
+            eng.v4_specdepth_k_micro_override_ = prev_k;
+            eng.v4_specdepth_r_macro_override_ = prev_r;
+        }
+        ScopedSpecDepthOverride(const ScopedSpecDepthOverride&) = delete;
+        ScopedSpecDepthOverride& operator=(const ScopedSpecDepthOverride&) = delete;
+    };
     bool can_verify_schnellspur() const noexcept {
         return initialized_ && !in_guest_mode_ && !batch_slab_mode_ &&
                !has_any_runtime_lora() && !dola_active_ &&
@@ -3963,7 +4007,18 @@ private:
     bool resolve_p1c_vram_slab_target(
         uint8_t*& out_ptr, size_t& out_bytes, int& out_single_rows, bool& out_is_hot_alias) const noexcept;
     bool dsa_sid64_decode_ = false;             // NEFON_DSA_SID64_DECODE (default 0 opt-in)
+    bool dsa_sid64_prefill_eager_ = false;      // NEFON_DSA_SID64_PREFILL_EAGER (default 0: fall back to dz_eager on prefill tail)
+    bool dsa_sid64_diag_ = false;               // NEFON_DSA_SID64_DIAG (default 0: zero-overhead opt-in diag dump)
+    bool dsa_sid64_box64_decode_ = false;       // NEFON_DSA_SID64_BOX64_DECODE (default 0: exact Box64 136 B/blk decode bounds)
     bool sid64_active_ = false;
+    bool sid64_box64_active() const noexcept {
+        return sid64_active_ && dsa_sid64_box64_decode_;
+    }
+    void sid64_resolve_box64_targets(
+        int idx_o, uint8_t*& out_mm, void*& out_meta8, bool& out_using_prefill_buf) const noexcept;
+    void diag_dump_sid64_step(
+        const char* tag, int idx_o, int past_len, int M, int topk, int hpe,
+        const float* d_tau, const Sid64LayerCtrl* d_ctrl) const noexcept;
     bool sid64_rollback_pending_ = false;
     uint32_t sid64_rollback_pending_mask_ = 0u; // Wave-83 S1: per-layer rollback reset bits
     bool sid64_prefill_is_final_chunk_ = false;
@@ -4647,6 +4702,7 @@ private:
     hf::nemochonk::aql2_w81::NefonAqlBridgePage* d_aql_bridge_ = nullptr;
     hf::nemochonk::aql2_w81::BridgeStreamTracker aql_stream_tracker_{};
     bool aql_bridge_bound_ = false;
+    bool aql3_lmhead_mtp_overlap_ = false;
     bool aql_state_poisoned_ = false;
     bool aql_bridge_quarantined_ = false;
     std::vector<AqlSessionPtr> aql_quarantined_sessions_;
@@ -4667,7 +4723,7 @@ private:
                                      hf::any_order::KernargSnapshotFn* snapshot_fn);
     // After cudaGraphInstantiate: compiles the exported plan, or logs once and keeps cudaGraphLaunch for this kind.
     void aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr sess, const hf::any_order::ExportedGraphPlan& plan,
-                         aql_wire::Slot<AqlSession>& slot);
+                         aql_wire::Slot<AqlSession>& slot, bool coarse_tail_overlap = false);
     // replay_sync() when the entry has a session (stream_ drained only when dirty/non-bridge), else cudaGraphLaunch.
     // Returns true iff AQL replay executed; a failed replay drops the session and falls back to cudaGraphLaunch.
     bool launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGraphExec_t exec, const char* kind,
@@ -4761,6 +4817,8 @@ private:
     bool gdp_wy_wmma_bt32_ = false;
     bool gdp_wy_bt32_fused_bf16_ = false;
     bool gdp_qkv_bf16_compact_ = false;
+    bool gdp_wy_fp16_qkv_ = false;
+    bool gdp_qkv_fp16_compact_ = false;
     size_t gdp_qkv_buf_bytes_ = 0;
     bool dsa_idx_bf16_fused_ = true;
     bool dsa_kv_cross_prefetch_ = true;
@@ -4949,9 +5007,13 @@ private:
         v4_nested::V4EffortTier tier, bool policy_set, bool skip_req) const noexcept
     {
         const Hash128 ah = active_prefix_state_hash_for(tier, policy_set, skip_req);
+        const uint64_t sd_hi = specdepth_prefix_isolate_ ? specdepth_prefix_salt_ : 0ULL;
+        const uint64_t sd_lo = specdepth_prefix_isolate_
+            ? v4_prefix::splitmix64(specdepth_prefix_salt_ ^ 0x9E3779B97F4A7C15ULL)
+            : 0ULL;
         return Hash128{
-            model_fp_hash_.hi ^ ah.hi,
-            model_fp_hash_.lo ^ ah.lo
+            model_fp_hash_.hi ^ ah.hi ^ sd_hi,
+            model_fp_hash_.lo ^ ah.lo ^ sd_lo
         };
     }
     Hash128 active_prefix_seed_hash() const noexcept {
@@ -5216,6 +5278,10 @@ private:
     float* d_v4_dc_base_ = nullptr;
     bool v4_skip_on_effort_none_ = false;
     bool v4_skip_request_ = false;
+    int v4_specdepth_k_micro_override_ = 0; // Wave-92 Part A: 0 = legacy, else {1,2,3}
+    int v4_specdepth_r_macro_override_ = 0; // Wave-92 Part A: 0 = legacy, else {1,2}
+    bool specdepth_prefix_isolate_ = false;
+    uint64_t specdepth_prefix_salt_ = 0;
     float v4_proxy_early_exit_tau_ = 0.0f;
     bool v4_proxy_warned_ = false;
     int32_t* d_v4_early_stop_ = nullptr;
@@ -5803,6 +5869,9 @@ private:
     size_t lhf_layer_stats_bytes_ = 0;
     hf::nemochonk::lantern_hola_fas::LanternHolaGpuCtx lhf_ctx_{};
     std::vector<int32_t> lhf_dsa_ord_for_gdp_;
+    // ---- Wave-92 Part B: Surprise-KV Tier-0 state (0 B VRAM delta over W87-T3) ----
+    hf::nemochonk::surprise_kv::SurpriseKVConfig surprise_kv_cfg_{};
+    bool surprise_kv_active_ = false;
 };
 
 // Test entry point forwarding directly to the engine's internal two-stage argmax launcher.

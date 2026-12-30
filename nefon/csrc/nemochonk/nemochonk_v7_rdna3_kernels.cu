@@ -24,6 +24,7 @@
 #include "nemochonk_v7_rdna3_kernels.cuh"
 #include "nemochonk_draft_head_16k.hpp"
 #include "m56_fast_path.hpp"
+#include "graph_any_order.hpp"
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 
@@ -33,6 +34,7 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace hf {
 namespace nemochonk {
@@ -1599,6 +1601,15 @@ lm_head_tiered_654_batched_kernel(
 // ============================================================================
 __device__ float g_lm654_argmax_vals[kLmHeadArgmaxMaxM * kLmHeadTotalWgs];
 __device__ int32_t g_lm654_argmax_idx[kLmHeadArgmaxMaxM * kLmHeadTotalWgs];
+
+static void register_default_lm654_argmax_scratch(float* vals, int32_t* idx) noexcept {
+    static std::once_flag once;
+    std::call_once(once, [vals, idx]() {
+        auto& regions = hf::any_order::RegionTable::arena();
+        regions.add(vals, sizeof(g_lm654_argmax_vals));
+        regions.add(idx, sizeof(g_lm654_argmax_idx));
+    });
+}
 
 #if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
     __has_builtin(__builtin_amdgcn_raw_buffer_load_b32) && \
@@ -7222,6 +7233,7 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
         err = hipGetSymbolAddress(
             reinterpret_cast<void**>(&stage_idx), HIP_SYMBOL(g_lm654_argmax_idx));
         if (err != hipSuccess) return err;
+        register_default_lm654_argmax_scratch(stage_vals, stage_idx);
     }
 
     const uint32_t uMaskRes = mask_reserved_992_995 ? 1u : 0u;
@@ -7667,6 +7679,7 @@ hipError_t launch_lm_head_tiered_854_1dispatch_argmax(
         if (err != hipSuccess) return err;
         err = hipGetSymbolAddress(reinterpret_cast<void**>(&stage_idx), HIP_SYMBOL(g_lm654_argmax_idx));
         if (err != hipSuccess) return err;
+        register_default_lm654_argmax_scratch(stage_vals, stage_idx);
     }
 
     const uint32_t uMaskRes = mask_reserved_992_995 ? 1u : 0u;
@@ -10379,6 +10392,7 @@ hipError_t launch_lm_head_tiered_854_int8sym_1dispatch_argmax(
         err = hipGetSymbolAddress(
             reinterpret_cast<void**>(&stage_idx), HIP_SYMBOL(g_lm654_argmax_idx));
         if (err != hipSuccess) return err;
+        register_default_lm654_argmax_scratch(stage_vals, stage_idx);
     }
 
     const uint32_t uMaskRes = mask_reserved_992_995 ? 1u : 0u;

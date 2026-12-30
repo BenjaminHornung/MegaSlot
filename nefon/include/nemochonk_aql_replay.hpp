@@ -326,7 +326,7 @@ struct AqlNodeSpec {
     bool reads_host_updated_inputs = false; // Forces SYSTEM acquire even in Tier-2 (root wave defaults SYSTEM)
     bool serialize = false;                 // Buffers unknown: ordered against every other node (fail closed)
     // Frontier-1 2-Queue DAG metadata (defaults preserve 100% single-queue compatibility).
-    uint8_t queue_hint = 0;                                             // 0 = Main (Q0), 1 = RoutedMoE (Q1)
+    uint8_t queue_hint = 0;                                             // 0 = Main (Q0), 1 = RoutedMoE (Q1), 2 = MtpTail (Q1 in coarse_tail_mode only)
     int32_t done_bank = -1;                                             // >= 0 if node uses g_exl3_splitk_done[done_bank]
     uint32_t done_bank_kernarg_offset = std::numeric_limits<uint32_t>::max(); // byte offset of int32 done_bank in kernarg
     int32_t soft_tail_partner = -1;                                     // node index of Patch-J atomic partner (-1 = none)
@@ -730,7 +730,63 @@ struct AqlDualQueueCompileOptions {
     uint32_t max_bank_width_per_queue = 4u; // strictly <= 4 banks per queue
     bool dedup_post_barrier_system_acquire = false;
     bool elide_gfx11_intra_agent_release = false;
+    // Wave-92 T3: coarse 1-fork / 1-join tail overlap (keeps ALL trunk/RoutedMoE nodes on Q0;
+    // offloads ONLY queue_hint==2 MtpTail nodes to Q1 with strictly 1 fork + 1 join signal).
+    bool coarse_tail_mode = false;
+    uint32_t max_cross_queue_signals = 0u; // 0 = unrestricted; coarse tail sets 2u
 };
+
+// Wave-92 T3: Pure-C++ eligibility gate shared by nemochonk_engine.cu and CPU/ASan tests.
+// Fails closed to single-queue AQL-2 / hipGraph whenever replay_mode < 2 or any aliasing/incompatible
+// mode (return_logits, dola, dfly21, rwf, audit, non-M654/non-disjoint scratch) is active.
+struct Aql3TailOverlapInput {
+    bool flag_enabled = false;
+    AqlReplayMode replay_mode = AqlReplayMode::Off;
+    bool level_order_enabled = false;
+    bool v_mtp_spec = false;
+    bool skip_p1_lmhead = false;
+    bool defer_p1_mtp = false;
+    bool skip_p1_commit_for_macro = false;
+    bool has_verify_hiddens = false;
+    bool return_logits = false;
+    bool caller_needs_logits = false;
+    bool dola_active = false;
+    bool dfly21_active = false;
+    bool rwf_verify_active = false;
+    bool audit_enabled = false;
+    bool lm_head_supported = false;        // M654/M854/M854_int8sym OR (w_output_.is_exl3 && M <= 8)
+    bool has_disjoint_mtp_scratch = false; // d_moe_branch_scratch_ != nullptr && M <= 8 && EXL3 MTP linears
+    int M = 0;
+};
+
+struct Aql3TailOverlapDecision {
+    bool enable_overlap = false;
+    const char* reason = "disabled";
+};
+
+constexpr Aql3TailOverlapDecision evaluate_aql3_tail_overlap_eligibility(
+    const Aql3TailOverlapInput& in) noexcept {
+    if (!in.flag_enabled) return {false, "NEFON_AQL3_LMHEAD_MTP_OVERLAP=0"};
+    if (in.replay_mode != AqlReplayMode::Tier2Coalesced &&
+        in.replay_mode != AqlReplayMode::Tier3DualQueue) {
+        return {false, "requires NEFON_AQL_REPLAY >= 2"};
+    }
+    if (!in.level_order_enabled) return {false, "requires NEFON_GRAPH_LEVEL_ORDER=1"};
+    if (!in.v_mtp_spec) return {false, "no speculative MTP tail in verify_whole"};
+    if (in.skip_p1_lmhead || in.defer_p1_mtp || in.skip_p1_commit_for_macro) {
+        return {false, "macro r2 skipped lm_head or MTP tail"};
+    }
+    if (!in.has_verify_hiddens) return {false, "d_verify_hiddens_ unavailable for fork copy"};
+    if (in.return_logits || in.caller_needs_logits) return {false, "return_logits/caller_needs_logits active"};
+    if (in.dola_active) return {false, "dola_active incompatible"};
+    if (in.dfly21_active) return {false, "dfly21_active incompatible"};
+    if (in.rwf_verify_active) return {false, "rwf_verify_active incompatible"};
+    if (in.audit_enabled) return {false, "audit dumper enabled"};
+    if (!in.lm_head_supported) return {false, "lm_head backend not supported for disjoint overlap"};
+    if (!in.has_disjoint_mtp_scratch) return {false, "disjoint MTP scratch (d_moe_branch_scratch_) unavailable"};
+    if (in.M < 1 || in.M > 8) return {false, "M out of [1,8] overlap range"};
+    return {true, "ok"};
+}
 
 struct AqlDualQueueStats {
     uint32_t total_nodes = 0;
@@ -820,6 +876,13 @@ bool validate_dual_queue_plan(const DependencyDag& dag,
                               const AqlDualQueuePlan& plan,
                               std::string* err = nullptr);
 
+// Wave-92 T3 auditor: verifies validate_dual_queue_plan() PLUS strictly 1 fork + 1 join
+// (total_sync_signals == 2), non-empty Q1, and ZERO RAW/WAW/WAR buffer hazard overlap
+// between ANY Q1 kernel and ANY Q0 kernel that can execute concurrently with Q1.
+bool verify_aql3_tail_plan_disjoint_and_coarse(const DependencyDag& dag,
+                                               const AqlDualQueuePlan& plan,
+                                               std::string* err = nullptr);
+
 struct DualEmitResult {
     bool ok = false;
     EmitResult q0{};
@@ -850,6 +913,7 @@ struct ReplayQueueOptions {
     bool skip_clean_kernarg_flush = true;  // Dirty-flagged VRAM PCIe BAR flush skip on immutable replays
     bool use_adaptive_wait = false;        // NEFON_AQL_ADAPTIVE_WAIT=1
     uint8_t fence_opt_level = 0u;          // NEFON_AQL_FENCE_OPT (0=conservative, 1=sys-acq dedup, 2=gfx11 GL2 rel elide)
+    bool coarse_tail_mode = false;         // Wave-92 T3: NEFON_AQL3_LMHEAD_MTP_OVERLAP coarse 1-fork/1-join tail overlap
 
     static constexpr ReplayQueueOptions recommended_rdna3() noexcept {
         ReplayQueueOptions o{};

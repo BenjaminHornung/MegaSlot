@@ -474,6 +474,13 @@ if(BUILD_TESTING)
         SETTINGS_REGISTRY_PATH="${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp")
     add_test(NAME w91_prefill_w2_iu8_cpu COMMAND test_w91_prefill_w2_iu8_cpu)
 
+    # Wave-92 Track 5 (W92-P2): OpusK2 V2_INLINE Q8R upper-bound screen + lazy 0-ULP Q12 rescore CPU checks.
+    add_executable(test_w92_prefill_dsa_inline_q8r_cpu tests/test_w92_prefill_dsa_inline_q8r_cpu.cpp)
+    target_include_directories(test_w92_prefill_dsa_inline_q8r_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(test_w92_prefill_dsa_inline_q8r_cpu PRIVATE
+        SETTINGS_REGISTRY_PATH="${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp")
+    add_test(NAME w92_prefill_dsa_inline_q8r_cpu COMMAND test_w92_prefill_dsa_inline_q8r_cpu)
+
     # Strata/PolyStrata agent serving: exact-prefix reasoning restoration, message-boundary
     # checkpoints, Anthropic cache_control breakpoints, non-evicting warm-up guard (CPU).
     add_executable(test_poly_serving_prefix tests/test_poly_serving_prefix.cpp)
@@ -1773,6 +1780,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_w85_longctx_prefill_box64_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w85_longctx_prefill_box64_cpu COMMAND test_w85_longctx_prefill_box64_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
+    add_executable(test_w92_sid64_box64_decode_cpu tests/test_w92_sid64_box64_decode_cpu.cpp)
+    target_include_directories(test_w92_sid64_box64_decode_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w92_sid64_box64_decode_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w92_sid64_box64_decode_cpu COMMAND test_w92_sid64_box64_decode_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
     # CPU-only: Wave-81 GDP-H3 48-CTA SplitHalfDV/FusedHalfDV48 & Router+MoE-Plan(+PreRot) parity (54.26M checks).
     add_executable(test_w81_gdp_router_fuse_cpu tests/test_w81_gdp_router_fuse_cpu.cpp)
     target_include_directories(test_w81_gdp_router_fuse_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1817,6 +1829,14 @@ if(BUILD_TESTING)
     target_include_directories(test_w85_aql2_beat_hipgraph_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(test_w85_aql2_beat_hipgraph_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w85_aql2_beat_hipgraph_cpu COMMAND test_w85_aql2_beat_hipgraph_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # CPU-only: Wave-92 T3 coarse 1-fork/1-join AQL-3 tail overlap (lm_head || MTP Step-0) & batched dig_mtp 2M->2.
+    add_executable(test_w92_aql3_lmhead_mtp_overlap_cpu
+        tests/test_w92_aql3_lmhead_mtp_overlap_cpu.cpp
+        csrc/nemochonk/nemochonk_aql_replay.cpp)
+    target_include_directories(test_w92_aql3_lmhead_mtp_overlap_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w92_aql3_lmhead_mtp_overlap_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w92_aql3_lmhead_mtp_overlap_cpu COMMAND test_w92_aql3_lmhead_mtp_overlap_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
     # CPU-only: Astra 6.3 W81 P0/P1 fixes (mFlashKV CTA-flush race, AQL-2 pool quiesce + 3-state, graph_any_order basename).
     add_executable(test_w81_astra_p0_mflash_aql_cpu
@@ -2101,6 +2121,20 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w88_gdp_spectral_anchor_cpu COMMAND test_w88_gdp_spectral_anchor_cpu)
 
+    # CPU-only: Wave-92 Part A Entropy-Coupled-SpecDepth policy & state-machine suite.
+    add_executable(test_w92_specdepth_policy_cpu tests/test_w92_specdepth_policy_cpu.cpp)
+    target_include_directories(test_w92_specdepth_policy_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w92_specdepth_policy_cpu COMMAND test_w92_specdepth_policy_cpu)
+
+    # CPU-only: Wave-92 Part B Surprise-Escalated-KV policy, HBM2 proof & RM quantile suite.
+    add_executable(test_w92_surprise_kv_policy_cpu tests/test_w92_surprise_kv_policy_cpu.cpp)
+    target_include_directories(test_w92_surprise_kv_policy_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w92_surprise_kv_policy_cpu COMMAND test_w92_surprise_kv_policy_cpu)
+
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
     target_include_directories(test_w87_b4_hang_sid64_none_cpu PRIVATE
@@ -2138,6 +2172,15 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w89_prefill_nonmoe_cpu COMMAND test_w89_prefill_nonmoe_cpu)
+
+    # CPU-only: W92-P1 standalone clamped FP16 QKV GDP-WY prefill (NEFON_GDP_WY_FP16_QKV).
+    add_executable(test_w92_prefill_gdp_wy_fp16_qkv_cpu tests/test_w92_prefill_gdp_wy_fp16_qkv_cpu.cpp)
+    target_include_directories(test_w92_prefill_gdp_wy_fp16_qkv_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w92_prefill_gdp_wy_fp16_qkv_cpu COMMAND test_w92_prefill_gdp_wy_fp16_qkv_cpu)
+    set_tests_properties(test_w92_prefill_gdp_wy_fp16_qkv_cpu PROPERTIES
+        ENVIRONMENT "W92_SRC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/..")
 
     # CPU-only: Wave-89 Track 3 Schnellspur V4 (2x1/3x1) & TVD=0 sampled burst verify.
     add_executable(test_w89_schnellspur_v4_sampled_cpu tests/test_w89_schnellspur_v4_sampled_cpu.cpp)
@@ -2178,6 +2221,21 @@ if(BUILD_TESTING)
         target_link_libraries(test_w90_opticpak_emb_mmap_cpu PRIVATE hip::host)
     endif()
     add_test(NAME test_w90_opticpak_emb_mmap_cpu COMMAND test_w90_opticpak_emb_mmap_cpu)
+
+    # CPU-only: Wave-92 Track 1 W85_PIPE extension (NT=false, HAS_TAIL/HAS_LORA, inline RMSNorm+WHT-128).
+    add_executable(test_w92_splitk_pipe_v4_tail_cpu tests/test_w92_splitk_pipe_v4_tail_cpu.cpp)
+    target_include_directories(test_w92_splitk_pipe_v4_tail_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w92_splitk_pipe_v4_tail_cpu COMMAND test_w92_splitk_pipe_v4_tail_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # CPU-only: Wave-92 Track 2 W2 2n cnt==1 a1_lds DEPTH=2 + self-resetting dynamic next_uk work-stealing.
+    add_executable(test_w92_moe_w2_dyn_lds_cpu tests/test_w92_moe_w2_dyn_lds_cpu.cpp)
+    target_include_directories(test_w92_moe_w2_dyn_lds_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_w92_moe_w2_dyn_lds_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w92_moe_w2_dyn_lds_cpu COMMAND test_w92_moe_w2_dyn_lds_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

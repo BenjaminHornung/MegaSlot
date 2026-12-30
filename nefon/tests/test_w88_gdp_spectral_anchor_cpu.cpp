@@ -745,20 +745,21 @@ static void test_graph_any_order_signatures() {
         "float const*, float const*, float*, float const*, float const*, float const*, float const*, "
         "bool, float, float, float*, float*, int, int, int, float*, unsigned long, float*, unsigned long, "
         "int const*, int, float const*, float const*, float, float, int const*, float*, float*, "
-        "float*, float*, int, int, unsigned int const*, unsigned int const*, int, int, float)";
+        "float*, float*, int, int, unsigned int const*, unsigned int const*, int, int, float, float*)";
     const char* sig_ghost =
         "void hf::nemochonk::(anonymous namespace)::gdp_decode_fused_h3_spectral_anchor_kernel<true>("
         "float const*, float const*, float*, float const*, float const*, float const*, float const*, "
         "bool, float, float, float*, float*, int, int, int, float*, unsigned long, float*, unsigned long, "
         "int const*, int, float const*, float const*, float, float, int const*, float*, float*, "
-        "float*, float*, int, int, unsigned int const*, unsigned int const*, int, int, float)";
+        "float*, float*, int, int, unsigned int const*, unsigned int const*, int, int, float, float*)";
 
     for (const char* s : {sig_fwd, sig_ghost}) {
         const Signature sig = parse_signature(s);
         CHECK(!sig.opaque, "signature must not be opaque");
         CHECK(!sig.uses_globals, "signature must not use mutable globals");
-        CHECK(sig.args.size() == 37, "expected 37 args (got %zu)", sig.args.size());
+        CHECK(sig.args.size() == 38, "expected 38 args (got %zu)", sig.args.size());
         CHECK(sig.args[32] == Arg::Read && sig.args[33] == Arg::Read, "flag/mask are Arg::Read");
+        CHECK(sig.args[37] == Arg::Write, "d_hola_psi_partials is Arg::Write");
         for (Arg a : sig.args) CHECK(a != Arg::Opaque, "no Arg::Opaque arg");
     }
 

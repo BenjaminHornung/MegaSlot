@@ -722,6 +722,20 @@ bool launch_gdp_wy_wmma_bt32(
     float* out_f32,
     int M, int H_QK, int H_V, int DK, int DV, int num_householder,
     GdpWyWmmaStream_t stream) noexcept;
+// W92-P1: Standalone FP16 QKV BT=32 Block-WY prefill (zero bt32_fused_bf16 recompute).
+// Consumes packed FP16 [M][C] QKV (16 B aligned; q_dim/k_dim/C multiples of 4) and accumulates in FP32/WMMA.
+bool launch_gdp_wy_wmma_bt32_fp16(
+    const GdpWyWmmaArgs& args, const void* qkv_fp16, GdpWyWmmaStream_t stream) noexcept;
+bool launch_gdp_wy_wmma_bt32_fp16(
+    const void* qkv_fp16,
+    const float* g_f32,
+    const float* beta_f32,
+    float* T_scratch,
+    size_t scratch_bytes,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    GdpWyWmmaStream_t stream) noexcept;
 // Wave-80 Pillar 1-D (implemented in nemochonk_gdp_wy_bt32_bf16.cu): fused conv1d+SiLU+gates
 // + BF16/FP32 QKV BT=32 (N=96) Block-WY GDP-H3 prefill (M>=32, M%16==0).
 bool launch_gdp_wy_wmma_bt32_fused(
@@ -773,6 +787,41 @@ inline bool launch_gdp_wy_wmma_bt32(
     int M, int H_QK, int H_V, int DK, int DV, int num_householder,
     GdpWyWmmaStream_t stream) noexcept {
     (void)qkv_convolved;
+    (void)g_f32;
+    (void)beta_f32;
+    (void)T_scratch;
+    (void)scratch_bytes;
+    (void)state_f32;
+    (void)out_f32;
+    (void)M;
+    (void)H_QK;
+    (void)H_V;
+    (void)DK;
+    (void)DV;
+    (void)num_householder;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_gdp_wy_wmma_bt32_fp16(
+    const GdpWyWmmaArgs& args, const void* qkv_fp16, GdpWyWmmaStream_t stream) noexcept {
+    (void)args;
+    (void)qkv_fp16;
+    (void)stream;
+    return false;
+}
+
+inline bool launch_gdp_wy_wmma_bt32_fp16(
+    const void* qkv_fp16,
+    const float* g_f32,
+    const float* beta_f32,
+    float* T_scratch,
+    size_t scratch_bytes,
+    float* state_f32,
+    float* out_f32,
+    int M, int H_QK, int H_V, int DK, int DV, int num_householder,
+    GdpWyWmmaStream_t stream) noexcept {
+    (void)qkv_fp16;
     (void)g_f32;
     (void)beta_f32;
     (void)T_scratch;

@@ -2,6 +2,7 @@
 
 #include "kernel_contract.cuh"
 #include "env_compat.hpp"
+#include "exl3_splitk_pipe_policy.hpp"
 #include "m56_fast_path.hpp"
 #include "graph_any_order.hpp"
 #include "lora_rows.cuh"
@@ -1805,6 +1806,16 @@ static inline bool exl3_splitk_pipe_enabled() noexcept {
     return on;
 }
 
+static inline bool exl3_splitk_pipe_w92_enabled() noexcept {
+    static const bool on = []() {
+        const char* s = hf::env::get("NEFON_EXL3_SPLITK_PIPE_W92");
+        if (!s || !s[0]) return false;
+        return !(s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F' ||
+                 std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0);
+    }();
+    return on;
+}
+
 static inline size_t exl3_opt1_smem_x(int M, int slice_K, int nw_cta, bool fused_reduce, int k_grid) noexcept {
     size_t bytes = static_cast<size_t>(M) * static_cast<size_t>(slice_K) * sizeof(half);
     if (exl3_splitk_opt1_enabled() && nw_cta == 8 && fused_reduce &&
@@ -2020,6 +2031,30 @@ template<> void submit_exl3_ffn_w2<6>(const Exl3VerifyFfnW2Args&);
 template<> void submit_exl3_ffn_w2<8>(const Exl3VerifyFfnW2Args&);
 template<> void submit_exl3_ffn_w2<35>(const Exl3VerifyFfnW2Args&);
 
+struct Exl3VerifyRmsnormW85Args {
+    const Exl3Linear& w;
+    const float* x_in_f32;
+    const float* norm_w_f32;
+    float eps;
+    float* partials;
+    float* y_f32;
+    int K;
+    int N;
+    dim3 grid;
+    size_t smem_x;
+    int k_grid;
+    int M;
+    bool nt;
+    bool use_hip_dot2;
+    const int32_t* d_early_stop;
+    int done_bank;
+    cudaStream_t stream;
+};
+template<int B> void submit_exl3_rmsnorm_w85(const Exl3VerifyRmsnormW85Args&);
+template<> void submit_exl3_rmsnorm_w85<4>(const Exl3VerifyRmsnormW85Args&);
+template<> void submit_exl3_rmsnorm_w85<5>(const Exl3VerifyRmsnormW85Args&);
+template<> void submit_exl3_rmsnorm_w85<8>(const Exl3VerifyRmsnormW85Args&);
+
 #ifdef HF_EXL3_VERIFY_SPLITK_OWNER
 // ============================================================================
 // 2a. HIGH-OCCUPANCY SPLIT-K WITH PER-SPLIT LDS-WHT-IN (+ OPTIONAL LAST-CTA EPILOGUE)
@@ -2045,7 +2080,8 @@ template <int K_BITS, int NW_CTA, bool OUT_FP32, bool M_EQ_1, bool NT, bool FUSE
           bool HAS_LORA = (NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !FFN_RELU2_ROT),
           bool OPT1 = false,
           bool HAS_DECENSOR = false,
-          bool W85_PIPE = false>
+          bool W85_PIPE = false,
+          bool RMSNORM_IN = false>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_splitk_f32_lds_kernel(
     const float* __restrict__ x_f32,      // [M, K] fp32 (if !PREROT_IN)
@@ -2083,7 +2119,72 @@ void exl3_splitk_f32_lds_kernel(
     const int k_end    = k_start + (kb_per << 3);
 
     const int total_in_blks = (M_EQ_1 ? 1 : M) * kb_per;
-    if constexpr (!PREROT_IN) {
+    if constexpr (RMSNORM_IN) {
+        static_assert(!PREROT_IN && !FFN_RELU2_ROT && W85_PIPE && !OPT1 && !HAS_DECENSOR &&
+                      NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !M_EQ_1 &&
+                      (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) &&
+                      HIP_M_CAP >= 2 && HIP_M_CAP <= 6,
+                      "RMSNORM_IN requires !PREROT_IN, !FFN_RELU2_ROT, W85_PIPE, NW_CTA=8, OUT_FP32, FUSED_REDUCE, !M_EQ_1, K_BITS in {4,5,8}, HIP_M_CAP in 2..6");
+        // Reuse unused !FFN_RELU2_ROT args (w2_suh -> norm_w_f32, clamp_scale -> eps) so
+        // Exl3SplitkKernelArgs ABI (done_bank@104, tail@112, lora@240, sizeof==360) and
+        // graph_tail_fusion kProducerKinds ("RRRRRWWWRVVVVVRVTT") stay 100% unchanged.
+        const float* __restrict__ norm_w_f32 = reinterpret_cast<const float*>(w2_suh);
+        const float eps = clamp_scale;
+        const int tid = threadIdx.x;
+        __shared__ float s_red[HIP_M_CAP][NW_CTA];
+        float sq[HIP_M_CAP];
+        #pragma unroll
+        for (int r = 0; r < HIP_M_CAP; ++r) sq[r] = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < HIP_M_CAP; ++r) {
+            if (r < M) {
+                const float* src = x_f32 + static_cast<size_t>(r) * K;
+                float acc = 0.0f;
+                for (int d = tid; d < K; d += 256) {
+                    const float v = src[d];
+                    acc = fmaf(v, v, acc);
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+                }
+                sq[r] = acc;
+            }
+        }
+        if (lane_id == 0) {
+            #pragma unroll
+            for (int r = 0; r < HIP_M_CAP; ++r) {
+                if (r < M) s_red[r][warp_id] = sq[r];
+            }
+        }
+        exl3_lds_sync();
+        for (int idx = warp_id; idx < total_in_blks; idx += NW_CTA) {
+            const int m     = idx / kb_per;
+            const int lkb   = idx - m * kb_per;
+            const int g_col = ((kb_start + lkb) << 7) + (lane_id << 2);
+            const int l_col = (lkb << 7) + (lane_id << 2);
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < NW_CTA; ++w) tot += s_red[m][w];
+            const float inv = rsqrtf(tot / static_cast<float>(K) + eps);
+            const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + g_col);
+            const float4 nw = __ldg(reinterpret_cast<const float4*>(norm_w_f32 + g_col));
+            const uint2  sv = __ldg(reinterpret_cast<const uint2*>(suh + g_col));
+            const half2  s0 = *reinterpret_cast<const half2*>(&sv.x);
+            const half2  s1 = *reinterpret_cast<const half2*>(&sv.y);
+            float v0 = (xf.x * inv * nw.x) * __low2float(s0);
+            float v1 = (xf.y * inv * nw.y) * __high2float(s0);
+            float v2 = (xf.z * inv * nw.z) * __low2float(s1);
+            float v3 = (xf.w * inv * nw.w) * __high2float(s1);
+            wht128_warp_f32(v0, v1, v2, v3, lane_id);
+            uint2 ov;
+            const half2 o0 = __floats2half2_rn(v0, v1);
+            const half2 o1 = __floats2half2_rn(v2, v3);
+            ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+            ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+            *reinterpret_cast<uint2*>(s_x + static_cast<size_t>(m) * slice_K + l_col) = ov;
+        }
+    } else if constexpr (!PREROT_IN) {
         for (int idx = warp_id; idx < total_in_blks; idx += NW_CTA) {
             const int m      = M_EQ_1 ? 0 : (idx / kb_per);
             const int lkb    = M_EQ_1 ? idx : (idx - m * kb_per);
@@ -2476,13 +2577,14 @@ static inline void register_decensor_tail_pair() noexcept {
     (void)reg;
 }
 
-template <int K_BITS, bool M_EQ_1, bool NT, bool PREROT_IN, int HIP_M_CAP>
+template <int K_BITS, bool M_EQ_1, bool NT, bool PREROT_IN, int HIP_M_CAP, bool RMSNORM_IN = false>
 static inline void launch_exl3_splitk_nw8_f32(
     dim3 grid, size_t smem_x, cudaStream_t stream,
     const float* x_f32, const half* x_rot_in, const uint16_t* trellis,
     const half* suh, const half* svh, float* partials, float* y_f32,
     int M, int K, int N, int k_grid,
-    const int32_t* d_early_stop, int done_bank, LoraTail order = {}
+    const int32_t* d_early_stop, int done_bank, LoraTail order = {},
+    const float* norm_w_f32 = nullptr, float rms_eps = 0.0f
 ) {
     // W80A P0-1: Patch 01 rolled wide_res_rows.cuh (SgprUniDefer1) fits HAS_TAIL=true, HAS_LORA=false
     // well below gfx1100's 32 KiB L0 I-cache and fuses all 32 V4 early-stop residual updates, so
@@ -2493,7 +2595,28 @@ static inline void launch_exl3_splitk_nw8_f32(
     const bool need_lora = any_order::lora_tail_enabled() &&
                            (d_early_stop == nullptr) &&
                            (N > 0 && (N & 127) == 0 && (N >> 7) <= kLoraTailMaxBlocks);
+    const half* const extra_ptr = RMSNORM_IN ? reinterpret_cast<const half*>(norm_w_f32) : nullptr;
+    const float extra_f = RMSNORM_IN ? rms_eps : 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (RMSNORM_IN) {
+        static_assert(!M_EQ_1 && !PREROT_IN && (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) &&
+                      HIP_M_CAP >= 2 && HIP_M_CAP <= 6,
+                      "launch_exl3_splitk_nw8_f32 RMSNORM_IN requires HIP dot2 W85_PIPE shape");
+        if (!need_tail && !need_lora) {
+            exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, false, HIP_M_CAP, false, false, false, false, true, true><<<grid, 256, smem_x, stream>>>(
+                x_f32, nullptr, trellis, suh, svh, partials, y_f32, nullptr, extra_ptr, extra_f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+        } else if (need_tail && !need_lora) {
+            exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, false, HIP_M_CAP, true, false, false, false, true, true><<<grid, 256, smem_x, stream>>>(
+                x_f32, nullptr, trellis, suh, svh, partials, y_f32, nullptr, extra_ptr, extra_f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+        } else if (!need_tail && need_lora) {
+            exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, false, HIP_M_CAP, false, true, false, false, true, true><<<grid, 256, smem_x, stream>>>(
+                x_f32, nullptr, trellis, suh, svh, partials, y_f32, nullptr, extra_ptr, extra_f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+        } else {
+            exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, false, HIP_M_CAP, true, true, false, false, true, true><<<grid, 256, smem_x, stream>>>(
+                x_f32, nullptr, trellis, suh, svh, partials, y_f32, nullptr, extra_ptr, extra_f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+        }
+        return;
+    } else
     if constexpr (!M_EQ_1 && (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) && HIP_M_CAP >= 2 && HIP_M_CAP <= 6) {
         if (exl3_splitk_opt1_enabled() &&
             hf::m56::exl3_opt1_m_eligible(HIP_M_CAP, hf::m56::m56_fast_path_enabled()) && (N & 127) == 0) {
@@ -2514,29 +2637,52 @@ static inline void launch_exl3_splitk_nw8_f32(
             }
             return;
         }
-        if constexpr (!M_EQ_1 && NT && (K_BITS == 4 || K_BITS == 5 || K_BITS == 8) && HIP_M_CAP >= 2 && HIP_M_CAP <= 6) {
-            if (!need_tail && !need_lora && exl3_splitk_pipe_enabled() && (N & 127) == 0) {
+        const hf::exl3_pipe_w92::SplitkPipeQuery pq{
+            /*opt1=*/false,
+            /*pipe_w85=*/exl3_splitk_pipe_enabled(),
+            /*pipe_w92=*/exl3_splitk_pipe_w92_enabled(),
+            /*nt=*/NT,
+            /*need_tail=*/need_tail,
+            /*need_lora=*/need_lora,
+            /*exact_n128=*/((N & 127) == 0),
+            /*bits=*/K_BITS,
+            /*m_cap=*/HIP_M_CAP,
+            /*m_eq_1=*/false
+        };
+        if (hf::exl3_pipe_w92::use_w85_pipe_kernel(pq)) {
+            if (!need_tail && !need_lora) {
                 exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, false, false, false, false, true><<<grid, 256, smem_x, stream>>>(
                     x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
-                return;
+            } else if (need_tail && !need_lora) {
+                exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, true, false, false, false, true><<<grid, 256, smem_x, stream>>>(
+                    x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+            } else if (!need_tail && need_lora) {
+                exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, false, true, false, false, true><<<grid, 256, smem_x, stream>>>(
+                    x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+            } else {
+                exl3_splitk_f32_lds_kernel<K_BITS, 8, true, false, NT, true, false, PREROT_IN, HIP_M_CAP, true, true, false, false, true><<<grid, 256, smem_x, stream>>>(
+                    x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
             }
+            return;
         }
     }
 #endif
-    if (!need_tail && !need_lora) {
-        exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, false, false><<<grid, 256, smem_x, stream>>>(
-            x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
-    } else if (need_tail && !need_lora) {
-        if (exl3_splitk_decensor_tail_enabled()) register_decensor_tail_pair<K_BITS, M_EQ_1, NT, PREROT_IN, HIP_M_CAP, false, false>();
-        exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, true, false><<<grid, 256, smem_x, stream>>>(
-            x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
-    } else if (!need_tail && need_lora) {
-        exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, false, true><<<grid, 256, smem_x, stream>>>(
-            x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
-    } else {
-        if (exl3_splitk_decensor_tail_enabled()) register_decensor_tail_pair<K_BITS, M_EQ_1, NT, PREROT_IN, HIP_M_CAP, true, false>();
-        exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, true, true><<<grid, 256, smem_x, stream>>>(
-            x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+    if constexpr (!RMSNORM_IN) {
+        if (!need_tail && !need_lora) {
+            exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, false, false><<<grid, 256, smem_x, stream>>>(
+                x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+        } else if (need_tail && !need_lora) {
+            if (exl3_splitk_decensor_tail_enabled()) register_decensor_tail_pair<K_BITS, M_EQ_1, NT, PREROT_IN, HIP_M_CAP, false, false>();
+            exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, true, false><<<grid, 256, smem_x, stream>>>(
+                x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+        } else if (!need_tail && need_lora) {
+            exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, false, true><<<grid, 256, smem_x, stream>>>(
+                x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+        } else {
+            if (exl3_splitk_decensor_tail_enabled()) register_decensor_tail_pair<K_BITS, M_EQ_1, NT, PREROT_IN, HIP_M_CAP, true, false>();
+            exl3_splitk_f32_lds_kernel<K_BITS, 8, true, M_EQ_1, NT, true, false, PREROT_IN, HIP_M_CAP, true, true><<<grid, 256, smem_x, stream>>>(
+                x_f32, x_rot_in, trellis, suh, svh, partials, y_f32, nullptr, nullptr, 0.0f, M, K, N, k_grid, d_early_stop, done_bank, WideResTail{}, order);
+        }
     }
 }
 
@@ -2588,12 +2734,22 @@ static void submit_exl3_linear_impl(const Exl3VerifyLinearArgs& args) {
                                         x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
                                     return;
                                 }
-                                if constexpr (NT) {
-                                    if (exl3_splitk_pipe_enabled() && (w.out_features & 127) == 0) {
-                                        exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, false, false, MCAP, false, false, false, false, true><<<grid, 256, smem_x, stream>>>(
-                                            x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
-                                        return;
-                                    }
+                                const hf::exl3_pipe_w92::SplitkPipeQuery pq{
+                                    /*opt1=*/false,
+                                    /*pipe_w85=*/exl3_splitk_pipe_enabled(),
+                                    /*pipe_w92=*/exl3_splitk_pipe_w92_enabled(),
+                                    /*nt=*/NT,
+                                    /*need_tail=*/false,
+                                    /*need_lora=*/false,
+                                    /*exact_n128=*/((w.out_features & 127) == 0),
+                                    /*bits=*/B,
+                                    /*m_cap=*/MCAP,
+                                    /*m_eq_1=*/false
+                                };
+                                if (hf::exl3_pipe_w92::use_w85_pipe_kernel(pq)) {
+                                    exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, false, false, MCAP, false, false, false, false, true><<<grid, 256, smem_x, stream>>>(
+                                        x_f32, nullptr, w.trellis, w.suh, w.svh, partials, y_f32, y_f16, nullptr, 0.0f, M, w.in_features, w.out_features, k_grid, d_early_stop, done_bank);
+                                    return;
                                 }
                             }
 #endif
@@ -2645,12 +2801,22 @@ static void submit_exl3_ffn_w1_impl(const Exl3VerifyFfnW1Args& args) {
                                     x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop, done_bank);
                                 return;
                             }
-                            if constexpr (NT) {
-                                if (exl3_splitk_pipe_enabled() && (FF & 127) == 0) {
-                                    exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, true, false, MCAP, false, false, false, false, true><<<g1, 256, smem1, stream>>>(
-                                        x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop, done_bank);
-                                    return;
-                                }
+                            const hf::exl3_pipe_w92::SplitkPipeQuery pq{
+                                /*opt1=*/false,
+                                /*pipe_w85=*/exl3_splitk_pipe_enabled(),
+                                /*pipe_w92=*/exl3_splitk_pipe_w92_enabled(),
+                                /*nt=*/NT,
+                                /*need_tail=*/false,
+                                /*need_lora=*/false,
+                                /*exact_n128=*/((FF & 127) == 0),
+                                /*bits=*/B,
+                                /*m_cap=*/MCAP,
+                                /*m_eq_1=*/false
+                            };
+                            if (hf::exl3_pipe_w92::use_w85_pipe_kernel(pq)) {
+                                exl3_splitk_f32_lds_kernel<B, 8, false, false, NT, true, true, false, MCAP, false, false, false, false, true><<<g1, 256, smem1, stream>>>(
+                                    x_f32, nullptr, w1.trellis, w1.suh, w1.svh, partials, nullptr, a1_rot, w2.suh, clamp_scale, M, K1, FF, kg1, d_early_stop, done_bank);
+                                return;
                             }
                         }
 #endif
@@ -2713,6 +2879,27 @@ static void submit_exl3_ffn_w2_impl(const Exl3VerifyFfnW2Args& args) {
     };
     if (nt) launch_w2.template operator()<true>();
     else    launch_w2.template operator()<false>();
+}
+
+template<int B>
+static void submit_exl3_rmsnorm_w85_impl(const Exl3VerifyRmsnormW85Args& args) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const auto& [w, x_in_f32, norm_w_f32, eps, partials, y_f32, K, N, grid, smem_x, k_grid, M, nt, use_hip_dot2, d_early_stop, done_bank, stream] = args;
+    auto launch_rn = [&]<bool NT>() {
+        exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+            if constexpr ((B == 4 || B == 5 || B == 8) && MCAP >= 2 && MCAP <= 6) {
+                launch_exl3_splitk_nw8_f32<B, false, NT, false, MCAP, true>(
+                    grid, smem_x, stream, x_in_f32, nullptr, w.trellis, w.suh, w.svh,
+                    partials, y_f32, M, K, N, k_grid, d_early_stop, done_bank,
+                    LoraTail{}, norm_w_f32, eps);
+            }
+        });
+    };
+    if (nt) launch_rn.template operator()<true>();
+    else    launch_rn.template operator()<false>();
+#else
+    (void)args;
+#endif
 }
 #endif
 

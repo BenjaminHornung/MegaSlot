@@ -30,5 +30,8 @@ template<> void submit_exl3_ffn_w2<3>(const Exl3VerifyFfnW2Args& args) {
 template<> void submit_exl3_ffn_w2<4>(const Exl3VerifyFfnW2Args& args) {
     submit_exl3_ffn_w2_impl<4>(args);
 }
+template<> void submit_exl3_rmsnorm_w85<4>(const Exl3VerifyRmsnormW85Args& args) {
+    submit_exl3_rmsnorm_w85_impl<4>(args);
+}
 
 } // namespace hf

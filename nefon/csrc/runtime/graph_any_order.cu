@@ -86,6 +86,7 @@ struct Recorded {
     bool has_mode_stride = false;
     ProducerCaps caps{};            // W80A P0-1: compiled HAS_TAIL / HAS_LORA flags
     const LoraLayout* lora = nullptr;
+    uint8_t queue_tag = 0u;         // Wave-92 T3: thread-local ScopedQueueTag captured at launch time
 };
 // What a kernel gets instead of its own arguments. nullptr = no change.
 struct Change {
@@ -157,6 +158,7 @@ WideResDecensorDesc g_dec_slot_host[64] = {};
 size_t g_dec_slot_count = 0;
 Stats g_stats;
 thread_local bool t_bypass = false;
+thread_local uint8_t t_queue_tag = 0u;
 
 bool env_on(const char* name) {
     const char* e = hf::env::get(name);
@@ -543,7 +545,10 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
                                               ? final_to_exec[static_cast<size_t>(pi.soft_lora)]
                                               : -1;
                 node.accesses = pi.acc;
-                node.queue_hint = pi.known ? classify_queue_affinity(kn.demangled, pi.acc, moe_regions) : QueueAffinity::Main;
+                node.queue_hint = (r.queue_tag == static_cast<uint8_t>(QueueAffinity::MtpTail))
+                                      ? QueueAffinity::MtpTail
+                                      : (pi.known ? classify_queue_affinity(kn.demangled, pi.acc, moe_regions)
+                                                  : QueueAffinity::Main);
                 if (!pi.known) exported_tmp.has_unknown_kernels = true;
                 if (c.snapshot_fn) {
                     node.kernarg_packed = c.snapshot_fn(node, live_args);
@@ -648,6 +653,15 @@ Scope::~Scope() {
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_caps.erase(static_cast<hipStream_t>(stream_)) != 0) g_active.fetch_sub(1, std::memory_order_release);
 }
+ScopedQueueTag::ScopedQueueTag(QueueAffinity tag) noexcept {
+    if (tag == QueueAffinity::Main) return;
+    prev_ = t_queue_tag;
+    t_queue_tag = static_cast<uint8_t>(tag);
+    active_ = true;
+}
+ScopedQueueTag::~ScopedQueueTag() noexcept {
+    if (active_) t_queue_tag = prev_;
+}
 Stats stats() noexcept {
     std::lock_guard<std::mutex> lk(g_mu);
     return g_stats;
@@ -709,7 +723,7 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             if (c.sortable) {
                 c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, chosen_bank,
                                          kernel.role, kernel.update_kind, kernel.has_out1, kernel.has_out2,
-                                         kernel.has_mode_stride, kernel.caps, kernel.lora});
+                                         kernel.has_mode_stride, kernel.caps, kernel.lora, t_queue_tag});
                 c.items.push_back(PlanItem{known ? c.acc : std::vector<Access>{}, known,
                                            uint64_t(grid.x) * grid.y * grid.z * block.x * block.y * block.z});
             }
@@ -790,6 +804,8 @@ Scope::Scope(void*, ExportedGraphPlan* export_out, KernargSnapshotFn) {
     }
 }
 Scope::~Scope() = default;
+ScopedQueueTag::ScopedQueueTag(QueueAffinity) noexcept {}
+ScopedQueueTag::~ScopedQueueTag() noexcept {}
 Stats stats() noexcept { return {}; }
 bool level_order_enabled() noexcept { return false; }
 bool lora_tail_enabled() noexcept { return false; }

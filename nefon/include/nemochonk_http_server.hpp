@@ -17,6 +17,7 @@
 #include "nemochonk_engine.hpp"
 #include "nemochonk_omni_shm.hpp"
 #include "nemochonk_multiplicity_kv.hpp"   // Wave-77B: MultiplicityShadowConfig for the opt-in shadow telemetry
+#include "nemochonk_specdepth_policy.hpp"  // Wave-92 Part A: Entropy-Coupled-SpecDepth (#7)
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -10897,6 +10898,12 @@ private:
     std::vector<int32_t> nowait_tokens_;
     // Wave-77B: NEFON_MULT_KV_SHADOW=1 opt-in token-repeat shadow telemetry (default OFF = zero overhead).
     MultKvShadowTelemetry mult_kv_shadow_{false};
+    // Wave-92 Part A: Entropy-Coupled-SpecDepth policy & route counters (default OFF, 0 B VRAM).
+    specdepth::SpecDepthPolicy specdepth_policy_{};
+    std::atomic<uint64_t> specdepth_easy_rounds_{0};
+    std::atomic<uint64_t> specdepth_med_rounds_{0};
+    std::atomic<uint64_t> specdepth_hard_m4_rounds_{0};
+    std::atomic<uint64_t> specdepth_hard_m1_rounds_{0};
 
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};

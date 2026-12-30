@@ -1517,6 +1517,7 @@ void launch_mflashkv_gpu_dequant_k4v2_to_bf16(
 //   - Separate lhf_flush_cta_misses (preserves W81 source guard count == 2)
 // ============================================================================
 #include "nemochonk_lantern_hola_fas.hpp"
+#include "nemochonk_surprise_kv_pool.hpp"
 
 namespace hf {
 namespace nemochonk {
@@ -1866,6 +1867,7 @@ void lhf_bump_epoch_kernel(
         st->evict_cnt = 0u;
         st->pin_demote_cnt = 0u;
         st->last_psi_max = 0.0f;
+        surprise_kv::rm_reset_epoch_state(*st);
     }
 }
 
@@ -1943,8 +1945,10 @@ void lhf_write_through_kernel(
                     const float p = row_p[i];
                     if (isfinite(p)) psi_m += p;
                 }
-                const bool is_needle = lhf_welford_observe_and_classify(
-                    *st, psi_m, warmup_min, k_sigma, sigma_clip, tau_floor, static_tau);
+                const bool is_needle = (static_tau <= 0.0f && surprise_kv::rm_quantile_enabled(*st))
+                    ? surprise_kv::rm_quantile_observe_and_classify(*st, psi_m, warmup_min, tau_floor)
+                    : lhf_welford_observe_and_classify(
+                          *st, psi_m, warmup_min, k_sigma, sigma_clip, tau_floor, static_tau);
                 st->alpha_q8 = alpha_q8;
                 new_pin = is_needle ? 1u : 0u;
             }

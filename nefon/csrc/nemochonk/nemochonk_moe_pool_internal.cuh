@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nemochonk_moe_pool.cuh"
+#include "nemochonk_w92_w2_dyn_lds.hpp"
 #include "env_compat.hpp"
 #include "m56_fast_path.hpp"
 #include "arena_allocator.cuh"
@@ -232,6 +233,8 @@ static __device__ __forceinline__ uint32_t nc_warp_ballot32(bool pred) {
 // (Mirrors proven pattern in exl3_sm86/moe_trellis_verify.cu; zero atomics on y_out!)
 // ============================================================================
 static constexpr int EXL3_W2_DONE_STRIDE = 32; // 128 B/counter -> zero L2 false sharing
+static_assert(w92::kW92W2DynCounterStride == EXL3_W2_DONE_STRIDE,
+              "W92 dyn counter stride must match EXL3_W2_DONE_STRIDE");
 
 static __device__ __forceinline__ void nc_exl3_epilogue_acquire_fence() {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -2633,6 +2636,10 @@ inline bool nc_exl3_env_moe_w2_2n_unified() {
 }
 inline bool nc_exl3_env_moe_w2_2n_pipe() {
     static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W2_2N_PIPE");
+    return v;
+}
+inline int nc_exl3_env_moe_w2_w92_dyn_lds() {
+    static const int v = w92::parse_w92_w2_dyn_lds_str(hf::env::get(w92::kW92W2DynLdsEnvName));
     return v;
 }
 inline bool nc_exl3_env_moe_sort_cnt_desc() {
@@ -5568,6 +5575,7 @@ struct DecodeGroup {
     bool use_persist_w2;
     bool use_a1_lds;
     bool xpref;
+    uint32_t* dyn_counters = nullptr;
 };
 
 template<bool NT, bool FUSED, bool VARA2>

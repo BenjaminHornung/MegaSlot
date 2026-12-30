@@ -6271,7 +6271,8 @@ static_assert(sizeof(Exl3MrWhtIu8Bm256Bk32Smem) == 32768,
 // W43-1: 512-thread BM=256, BN=128, BK=32 MR-WHT-I8 v2 body targeting __launch_bounds__(512, 3)
 // (VG <= 128, LDS == 32,768 B, 0 spills -> 12 w/S = 3 CTAs/WGP = +50% occupancy vs BK=64!).
 // Barrier density: 16 WMMA/barrier (identical to proven FP16 db_bm256).
-template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false>
+template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false,
+          bool CLAMP_F16 = false>
 __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_bk32_body(
     const int8_t* __restrict__ x_q_i8,
     const float* __restrict__ s_x,
@@ -6524,8 +6525,15 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_bk32_body(
                                 *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
                             }
                             if (y_f16 != nullptr) {
-                                const half2 h0 = __floats2half2_rn(v0, v1);
-                                const half2 h1 = __floats2half2_rn(v2, v3);
+                                float c0 = v0, c1 = v1, c2 = v2, c3 = v3;
+                                if constexpr (CLAMP_F16) {
+                                    c0 = (c0 == c0) ? fminf(fmaxf(c0, -65504.0f), 65504.0f) : 0.0f;
+                                    c1 = (c1 == c1) ? fminf(fmaxf(c1, -65504.0f), 65504.0f) : 0.0f;
+                                    c2 = (c2 == c2) ? fminf(fmaxf(c2, -65504.0f), 65504.0f) : 0.0f;
+                                    c3 = (c3 == c3) ? fminf(fmaxf(c3, -65504.0f), 65504.0f) : 0.0f;
+                                }
+                                const half2 h0 = __floats2half2_rn(c0, c1);
+                                const half2 h1 = __floats2half2_rn(c2, c3);
                                 *reinterpret_cast<uint2*>(y_f16 + dst_off) = make_uint2(
                                     *reinterpret_cast<const uint32_t*>(&h0),
                                     *reinterpret_cast<const uint32_t*>(&h1));
@@ -6577,7 +6585,7 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_bk32_kernel(
         tile_m * 256, tile_n * 128, M, K, N, y_row_stride, smem);
 }
 
-template <int K_BITS, bool OUT_BF16>
+template <int K_BITS, bool OUT_BF16, bool CLAMP_F16 = false>
 __global__ __launch_bounds__(512, 3)
 void exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel(
     Exl3MrWhtMultiArgs args, int M, int K
@@ -6602,13 +6610,13 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel(
     }
     __shared__ Exl3MrWhtIu8Bm256Bk32Smem smem;
     const int bn = (tile_n - args.blk128_off[p]) * 128;
-    exl3_mr_wht_iu8_bm256_bk32_body<K_BITS, true, false, OUT_BF16>(
+    exl3_mr_wht_iu8_bm256_bk32_body<K_BITS, true, false, OUT_BF16, CLAMP_F16>(
         args.x_q[p], args.s_x[p], args.row_sum[p], args.trellis[p], args.svh[p],
         args.y_f32[p], args.y_f16[p], tile_m_eff * 256, bn, M, K, args.out_n[p],
         args.y_row_stride[p], smem);
 }
 
-template <bool OUT_BF16>
+template <bool OUT_BF16, bool CLAMP_F16 = false>
 __global__ __launch_bounds__(512, 3)
 void exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_bk32_kernel(
     Exl3MrWhtMultiArgs args, int M, int K
@@ -6634,7 +6642,7 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_bk32_kernel(
     __shared__ Exl3MrWhtIu8Bm256Bk32Smem smem;
     const int bn = (tile_n - args.blk128_off[p]) * 128;
     auto run = [&]<int B>() {
-        exl3_mr_wht_iu8_bm256_bk32_body<B, true, false, OUT_BF16>(
+        exl3_mr_wht_iu8_bm256_bk32_body<B, true, false, OUT_BF16, CLAMP_F16>(
             args.x_q[p], args.s_x[p], args.row_sum[p], args.trellis[p], args.svh[p],
             args.y_f32[p], args.y_f16[p], tile_m_eff * 256, bn, M, K, args.out_n[p],
             args.y_row_stride[p], smem);
@@ -6715,7 +6723,8 @@ template <int K_BITS, bool MULTI_OUT, bool OUT_FP32, bool OUT_BF16 = false,
           bool FUSE_RELU2_WHT = false,
           typename SmemT = Exl3MrWhtIu8Bm256Smem,
           bool I8_OUT = false,
-          bool W89_OPT = false>
+          bool W89_OPT = false,
+          bool CLAMP_F16 = false>
 __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
     const int8_t* __restrict__ x_q_i8,
     const float* __restrict__ s_x,
@@ -7146,8 +7155,15 @@ __device__ __forceinline__ void exl3_mr_wht_iu8_bm256_body(
                         *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
                     }
                     if (y_f16 != nullptr) {
-                        const half2 h0 = __floats2half2_rn(v0, v1);
-                        const half2 h1 = __floats2half2_rn(v2, v3);
+                        float c0 = v0, c1 = v1, c2 = v2, c3 = v3;
+                        if constexpr (CLAMP_F16) {
+                            c0 = (c0 == c0) ? fminf(fmaxf(c0, -65504.0f), 65504.0f) : 0.0f;
+                            c1 = (c1 == c1) ? fminf(fmaxf(c1, -65504.0f), 65504.0f) : 0.0f;
+                            c2 = (c2 == c2) ? fminf(fmaxf(c2, -65504.0f), 65504.0f) : 0.0f;
+                            c3 = (c3 == c3) ? fminf(fmaxf(c3, -65504.0f), 65504.0f) : 0.0f;
+                        }
+                        const half2 h0 = __floats2half2_rn(c0, c1);
+                        const half2 h1 = __floats2half2_rn(c2, c3);
                         *reinterpret_cast<uint2*>(y_f16 + dst_off) = make_uint2(
                             *reinterpret_cast<const uint32_t*>(&h0),
                             *reinterpret_cast<const uint32_t*>(&h1));
@@ -7630,7 +7646,7 @@ void exl3_mr_wht_iu8_bm256_clamped_relu2_wht128(
         tile_m * 256, tile_n * 128, M, K, N, 0, smem, w2_suh, clamp_scale);
 }
 
-template <int K_BITS, bool OUT_BF16, bool INTERLEAVE = false, bool EPI2 = false, bool W89_OPT = false>
+template <int K_BITS, bool OUT_BF16, bool INTERLEAVE = false, bool EPI2 = false, bool W89_OPT = false, bool CLAMP_F16 = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel(
     Exl3MrWhtMultiArgs args, int M, int K
@@ -7657,13 +7673,13 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel(
     __shared__ SmemT smem;
     const int bn = (tile_n - args.blk128_off[p]) * 128;
     exl3_mr_wht_iu8_bm256_body<K_BITS, true, false, OUT_BF16, INTERLEAVE, EPI2,
-                               false, SmemT, false, W89_OPT>(
+                               false, SmemT, false, W89_OPT, CLAMP_F16>(
         args.x_q[p], args.s_x[p], args.row_sum[p], args.trellis[p], args.svh[p],
         args.y_f32[p], args.y_f16[p], tile_m_eff * 256, bn, M, K, args.out_n[p],
         args.y_row_stride[p], smem);
 }
 
-template <bool OUT_BF16, bool INTERLEAVE = false, bool EPI2 = false, bool W89_OPT = false>
+template <bool OUT_BF16, bool INTERLEAVE = false, bool EPI2 = false, bool W89_OPT = false, bool CLAMP_F16 = false>
 __global__ __launch_bounds__(512, 2)
 void exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel(
     Exl3MrWhtMultiArgs args, int M, int K
@@ -7691,7 +7707,7 @@ void exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel(
     const int bn = (tile_n - args.blk128_off[p]) * 128;
     auto run = [&]<int B>() {
         exl3_mr_wht_iu8_bm256_body<B, true, false, OUT_BF16, INTERLEAVE, EPI2,
-                                   false, SmemT, false, W89_OPT>(
+                                   false, SmemT, false, W89_OPT, CLAMP_F16>(
             args.x_q[p], args.s_x[p], args.row_sum[p], args.trellis[p], args.svh[p],
             args.y_f32[p], args.y_f16[p], tile_m_eff * 256, bn, M, K, args.out_n[p],
             args.y_row_stride[p], smem);
@@ -12599,7 +12615,7 @@ bool launch_exl3_prefill_multi_4out_bf16(
 // W37-1 (Fusion B): Pre-quantized INT8 multi-output prefill super-GEMM (count in 2..4, uniform K).
 // Skips exl3_mr_wht_quant_i8_multi_kernel & exl3_mr_wht_multi_ws so fused WHT-128 -> INT8
 // producers (e.g. W37-3's wht128_in_multi_f32_shared_x_i8_kernel) feed BM=256 IU8 WMMA directly.
-template <bool OUT_BF16>
+template <bool OUT_BF16, bool CLAMP_F16 = false>
 static bool launch_exl3_prefill_multi_4out_prequant_i8_impl(
     const int8_t* const* x_q_ptrs,
     const float* const* s_x_ptrs,
@@ -12698,41 +12714,42 @@ static bool launch_exl3_prefill_multi_4out_prequant_i8_impl(
         : (ctas256 * 2 >= hip_wgp_count * 3);
     if (!enough_ctas) return false;
 
+    static_assert(!CLAMP_F16 || !OUT_BF16, "CLAMP_F16 applies only to FP16 output (!OUT_BF16)");
     dim3 grid(cum_blk128, m_blks256);
     if (exl3_mr_wht_i8_bk32_enabled()) {
         if (has_mixed_bits) {
-            exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_bk32_kernel<OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
+            exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_bk32_kernel<OUT_BF16, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
         } else if (base_bits == 4) {
-            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<4, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
+            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<4, OUT_BF16, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
         } else if (base_bits == 5) {
-            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<5, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
+            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<5, OUT_BF16, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
         } else {
-            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<8, OUT_BF16><<<grid, 512, 0, stream>>>(margs, M, K);
+            exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_bk32_kernel<8, OUT_BF16, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
         }
     } else {
         auto launch_bk64_pq = [&]<bool IL, bool E2>() {
             if constexpr (IL && E2) {
                 if (exl3_prefill_w89_nonmoe_opt_enabled()) {
                     if (has_mixed_bits) {
-                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, true, true, true><<<grid, 512, 0, stream>>>(margs, M, K);
+                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, true, true, true, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
                     } else if (base_bits == 4) {
-                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, true, true, true><<<grid, 512, 0, stream>>>(margs, M, K);
+                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, true, true, true, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
                     } else if (base_bits == 5) {
-                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, true, true, true><<<grid, 512, 0, stream>>>(margs, M, K);
+                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, true, true, true, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
                     } else {
-                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, true, true, true><<<grid, 512, 0, stream>>>(margs, M, K);
+                        exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, true, true, true, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
                     }
                     return;
                 }
             }
             if (has_mixed_bits) {
-                exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+                exl3_prefill_gemm_hip_mr_wht_iu8_multi_mixed_bm256_kernel<OUT_BF16, IL, E2, false, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
             } else if (base_bits == 4) {
-                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<4, OUT_BF16, IL, E2, false, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
             } else if (base_bits == 5) {
-                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<5, OUT_BF16, IL, E2, false, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
             } else {
-                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, IL, E2><<<grid, 512, 0, stream>>>(margs, M, K);
+                exl3_prefill_gemm_hip_mr_wht_iu8_multi_bm256_kernel<8, OUT_BF16, IL, E2, false, CLAMP_F16><<<grid, 512, 0, stream>>>(margs, M, K);
             }
         };
         const bool il = exl3_mr_wht_i8_interleave_enabled();
@@ -12764,6 +12781,23 @@ bool launch_exl3_prefill_multi_4out_prequant_i8(
     cudaStream_t stream
 ) {
     return launch_exl3_prefill_multi_4out_prequant_i8_impl<false>(
+        x_q_ptrs, s_x_ptrs, row_sum_ptrs, weights,
+        y_f32_ptrs, y_f16_ptrs, y_row_strides, count, M, stream);
+}
+
+bool launch_exl3_prefill_multi_4out_f16_clamped_prequant_i8(
+    const int8_t* const* x_q_ptrs,
+    const float* const* s_x_ptrs,
+    const int32_t* const* row_sum_ptrs,
+    const Exl3Linear* const* weights,
+    float* const* y_f32_ptrs,
+    half* const* y_f16_ptrs,
+    const int* y_row_strides,
+    int count,
+    int M,
+    cudaStream_t stream
+) {
+    return launch_exl3_prefill_multi_4out_prequant_i8_impl<false, true>(
         x_q_ptrs, s_x_ptrs, row_sum_ptrs, weights,
         y_f32_ptrs, y_f16_ptrs, y_row_strides, count, M, stream);
 }

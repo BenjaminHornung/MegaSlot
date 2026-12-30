@@ -2859,12 +2859,22 @@ void launch_exl3_multi_linear_f32(
                                                 x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
                                             return;
                                         }
-                                        if constexpr (NT) {
-                                            if (exl3_splitk_pipe_enabled() && all_n_128) {
-                                                exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
-                                                    x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
-                                                return;
-                                            }
+                                        const hf::exl3_pipe_w92::SplitkPipeQuery pq{
+                                            /*opt1=*/false,
+                                            /*pipe_w85=*/exl3_splitk_pipe_enabled(),
+                                            /*pipe_w92=*/exl3_splitk_pipe_w92_enabled(),
+                                            /*nt=*/NT,
+                                            /*need_tail=*/false,
+                                            /*need_lora=*/false,
+                                            /*exact_n128=*/all_n_128,
+                                            /*bits=*/B,
+                                            /*m_cap=*/MCAP,
+                                            /*m_eq_1=*/false
+                                        };
+                                        if (hf::exl3_pipe_w92::use_w85_pipe_kernel(pq)) {
+                                            exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, true, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
+                                                x_rot_arg, args, partials, M, k_grid, d_early_stop, done_bank);
+                                            return;
                                         }
                                     }
 #endif
@@ -2884,12 +2894,22 @@ void launch_exl3_multi_linear_f32(
                                             x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
                                         return;
                                     }
-                                    if constexpr (NT) {
-                                        if (exl3_splitk_pipe_enabled() && all_n_128) {
-                                            exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
-                                                x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
-                                            return;
-                                        }
+                                    const hf::exl3_pipe_w92::SplitkPipeQuery pq{
+                                        /*opt1=*/false,
+                                        /*pipe_w85=*/exl3_splitk_pipe_enabled(),
+                                        /*pipe_w92=*/exl3_splitk_pipe_w92_enabled(),
+                                        /*nt=*/NT,
+                                        /*need_tail=*/false,
+                                        /*need_lora=*/false,
+                                        /*exact_n128=*/all_n_128,
+                                        /*bits=*/B,
+                                        /*m_cap=*/MCAP,
+                                        /*m_eq_1=*/false
+                                    };
+                                    if (hf::exl3_pipe_w92::use_w85_pipe_kernel(pq)) {
+                                        exl3_multi_splitk_f32_lds_kernel<8, false, B, NT, true, MCAP, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(
+                                            x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
+                                        return;
                                     }
                                 }
 #endif

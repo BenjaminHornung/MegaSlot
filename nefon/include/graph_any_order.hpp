@@ -38,7 +38,8 @@ namespace hf::any_order {
 // Optional 2-queue affinity hint used by Frontier-1 2-Queue HSA AQL DAG compilation.
 // Main (Queue 0): Mixer (GDP/DSA) + Shared Expert + Wide-Res + Dense + LMHead.
 // RoutedMoE (Queue 1): Routed MoE / LC-DMoE branch (routed_down, router, group_experts, moe_w1/w2, routed_up, lc_kernel).
-enum class QueueAffinity : uint8_t { Main = 0, RoutedMoE = 1 };
+// MtpTail (Queue 1 in coarse_tail_mode only): data-independent post-Layer-39 MTP Step-0 prep overlapped with lm_head.
+enum class QueueAffinity : uint8_t { Main = 0, RoutedMoE = 1, MtpTail = 2 };
 
 struct Region { uintptr_t lo = 0, hi = 0; };
 struct Access {
@@ -866,6 +867,19 @@ public:
     Scope& operator=(const Scope&) = delete;
 private:
     void* stream_ = nullptr;
+};
+
+// Wave-92 T3: RAII thread-local tag marking launches inside a capture scope (e.g. QueueAffinity::MtpTail)
+// without kernel-name false positives on trunk ops. Zero-cost when QueueAffinity::Main.
+class ScopedQueueTag {
+public:
+    explicit ScopedQueueTag(QueueAffinity tag) noexcept;
+    ~ScopedQueueTag() noexcept;
+    ScopedQueueTag(const ScopedQueueTag&) = delete;
+    ScopedQueueTag& operator=(const ScopedQueueTag&) = delete;
+private:
+    uint8_t prev_ = 0u;
+    bool active_ = false;
 };
 
 struct Stats { uint64_t kernels = 0, elided = 0, fences = 0, unknown = 0, reordered_graphs = 0, kept_graphs = 0, fused_tails = 0, fused_loras = 0; };

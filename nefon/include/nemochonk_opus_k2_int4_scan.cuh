@@ -332,6 +332,20 @@ inline bool opus_k2_v2_inline_env_enabled() noexcept {
 }
 
 // ============================================================================
+// W92-P2: Q8 Upper-Bound Screen + Lazy L1 0-ULP Q12 Rescore inside V2_INLINE
+// ============================================================================
+// Default OFF (0). Opt-in via NEFON_DSA_OPUS_K2_V2_INLINE_Q8R=1 (active only on
+// the V2_INLINE Q12 path; 0 behavior change when 0).
+// Cuts s_q LDS (29,184 -> 21,504 B) so total static LDS drops 64,012 -> 58,380 B
+// (57.01 KiB, fitting 2 CTAs/WGP on gfx1100 128 KiB/WGP), cuts iu4 WMMAs
+// 96 -> 64/tile, removes all 16 inner sched_barrier(0), halves gp=1 sc loads,
+// and lazily rescores only UB >= tau survivors (exact 0-ULP Q12, fail-closed
+// on Inf/NaN).
+inline bool opus_k2_v2_inline_q8r_env_enabled() noexcept {
+    return opus_k2_parse_bool_str(std::getenv("NEFON_DSA_OPUS_K2_V2_INLINE_Q8R"), false);
+}
+
+// ============================================================================
 // W53C Lever L6(a): Pigeonhole-certified deterministic 0-FN tau_exact seeding
 // ============================================================================
 // Default OFF (0). Opt-in via NEFON_DSA_OPUS_K2_PIGEONHOLE_TAU=1.
@@ -511,6 +525,74 @@ NEFON_OPUS_K2_HD float opus_k2_twostage_group_l2_coeff(uint32_t sum_sq_r, float 
     if (q_half_sc12 < 1e-28f || q_half_sc12 > 1e18f) return -1.0f;
     if (!std::isfinite(qhs8) || !std::isfinite(e_hg)) return -1.0f;
     return e_hg;
+}
+
+// Rounds a non-negative float strictly toward +inf to IEEE BF16 bits (fail-closed +inf on NaN/Inf).
+NEFON_OPUS_K2_HD uint16_t opus_k2_q8r_f32_nonneg_to_bf16_up(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t u = __float_as_uint(x);
+#else
+    const uint32_t u = std::bit_cast<uint32_t>(x);
+#endif
+    if ((u & 0x7F800000u) == 0x7F800000u) return 0x7F80u;
+    if ((u & 0x7FFFFFFFu) == 0u) return 0u;
+    return static_cast<uint16_t>((u + 0xFFFFu) >> 16);
+}
+
+// Exact certified Q8 upper bound for W92-P2:
+//   score_q12 <= score_q8 + sum_{g=0..3} E_g * kl_h[g] + (|score_q8| + et) * 2^-23
+// Including (|score_q8| + et) * 2^-23 closes both FP32 addition rounding and
+// cancellation around score_q8 + et == 0, while leaving exact (0, 0) at 0.0f.
+// Any Inf/NaN key scale yields kl_h == 0x7F80 (+inf), forcing et/ub non-finite
+// (including 0.0f * +inf == NaN) so the caller fails closed into Q12 rescore.
+NEFON_OPUS_K2_HD float opus_k2_q8r_screen_ub(
+    float    sum_q8,
+    float    eg0,
+    float    eg1,
+    float    eg2,
+    float    eg3,
+    uint32_t kl01,
+    uint32_t kl23) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float kl0 = __uint_as_float(kl01 << 16);
+    const float kl1 = __uint_as_float(kl01 & 0xFFFF0000u);
+    const float kl2 = __uint_as_float(kl23 << 16);
+    const float kl3 = __uint_as_float(kl23 & 0xFFFF0000u);
+    float et = fmaf(eg0, kl0, 0.0f);
+    et = fmaf(eg1, kl1, et);
+    et = fmaf(eg2, kl2, et);
+    et = fmaf(eg3, kl3, et);
+    const float ub_raw = sum_q8 + et;
+    const float pad = (fabsf(sum_q8) + et) * 1.1920929e-7f;
+    return ub_raw + pad;
+#else
+    const float kl0 = std::bit_cast<float>(kl01 << 16);
+    const float kl1 = std::bit_cast<float>(kl01 & 0xFFFF0000u);
+    const float kl2 = std::bit_cast<float>(kl23 << 16);
+    const float kl3 = std::bit_cast<float>(kl23 & 0xFFFF0000u);
+    float et = std::fmaf(eg0, kl0, 0.0f);
+    et = std::fmaf(eg1, kl1, et);
+    et = std::fmaf(eg2, kl2, et);
+    et = std::fmaf(eg3, kl3, et);
+    const float ub_raw = sum_q8 + et;
+    const float pad = (std::fabs(sum_q8) + et) * 1.1920929e-7f;
+    return ub_raw + pad;
+#endif
+}
+
+NEFON_OPUS_K2_HD bool opus_k2_q8r_should_rescore(
+    float    ub,
+    float    tq,
+    uint32_t orig_key,
+    uint32_t tie_win_end) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    const bool finite_ub = isfinite(ub);
+#else
+    const bool finite_ub = std::isfinite(ub);
+#endif
+    return !finite_ub || ub > tq || (orig_key < tie_win_end && ub == tq);
 }
 
 // i-th stratified sample offset in [0, span): one key per stratum, strictly increasing (=> distinct).
