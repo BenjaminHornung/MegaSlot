@@ -5678,6 +5678,7 @@ void NemoChonkEngine::release() {
     wait_clear_kv_prefetch();
     if (stream_) { (void)cudaStreamSynchronize(stream_); }
     opticpak_.shutdown();
+    release_opticpak_logm();
     active_mm_overrides_ = nullptr;
     history_omni_digests_.clear();
     history_media_spans_.clear();
@@ -6167,6 +6168,23 @@ void NemoChonkEngine::release() {
     active_prefix_adapter_hash_ = {};
     last_prefix_adapter_hash_ = {};
     runtime_lora_vram_bytes_ = 0;
+    zero_qkv_certs_ready_ = false;
+    slot0_qkv_leak_free_ = true;
+    slot1_qkv_leak_free_ = true;
+    runtime_lora_zero_qkv_certs_.clear();
+    runtime_lora_pair_diff_norms_.clear();
+    zero_qkv_hotswap_pending_ = false;
+    zero_qkv_trunk_owner_valid_ = false;
+    zero_qkv_owner_lora_idx_ = 0;
+    zero_qkv_owner_phase_ = LoRAPhaseGate::All;
+    zero_qkv_owner_prefix_seed_ = {};
+    zero_qkv_owner_prefix_state_ = {};
+    zero_qkv_owner_v4_class_id_u64_ = 0ULL;
+    zero_qkv_owner_v4_depth_ = 1;
+    zero_qkv_last_swap_preserved_kv_ = false;
+    zero_qkv_last_swap_preserved_tokens_ = 0;
+    zero_qkv_hotswap_hits_ = 0;
+    zero_qkv_hotswap_rejects_ = 0;
     has_slot0_ = false;
     slot0_name_.clear();
     slot0_alpha_ = 0.0f;
@@ -11661,6 +11679,15 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         }
         rt_lora_arena_start = arena_.used();
         const auto rt_t0 = std::chrono::steady_clock::now();
+        // Wave-95 (Invention AH): read policy once before loading adapters (strict default OFF = 0.0 ms).
+        zero_qkv_policy_ = zero_qkv::parse_zero_qkv_policy_from_env();
+        zero_qkv_certs_ready_ = false;
+        slot0_qkv_leak_free_ = true;
+        slot1_qkv_leak_free_ = true;
+        runtime_lora_zero_qkv_certs_.clear();
+        runtime_lora_pair_diff_norms_.clear();
+        zero_qkv_hotswap_pending_ = false;
+        zero_qkv_trunk_owner_valid_ = false;
         const std::vector<NamedLoRASpec> rt_specs = opt_.runtime_lora_spec.empty()
             ? std::vector<NamedLoRASpec>{}
             : parse_named_lora_specs(opt_.runtime_lora_spec, opt_.runtime_lora_scale);
@@ -11776,6 +11803,14 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 loaded_s0.spec.dir = s0_specs[0].dir;
                 loaded_s0.spec.scale = clamp_slot0_alpha(s0_specs[0].scale);
                 loaded_s0.adapter.load(s0_specs[0].dir, cfg_, /*user_lora_scale=*/1.0f, /*allow_gdp=*/true);
+                if (zero_qkv_policy_.enabled) {
+                    const auto s0_cert = zero_qkv::certify_swift_lora_adapter(
+                        loaded_s0.adapter, /*v4_depth=*/1,
+                        zero_qkv_policy_.born_scale_w_s, zero_qkv_policy_.max_norm_threshold);
+                    slot0_qkv_leak_free_ = s0_cert.qkv_scan_complete &&
+                                           !s0_cert.has_non_finite &&
+                                           (s0_cert.qkv_leak_count == 0);
+                }
                 loaded_s0.content_hash = hash_lora_adapter_content(loaded_s0.adapter);
                 max_rank = std::max(max_rank, loaded_s0.adapter.r);
                 loaded_s0.weight_elems = register_adapter_targets("--lora-slot0", loaded_s0.adapter);
@@ -11790,6 +11825,14 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 loaded_s1.spec.dir = s1_specs[0].dir;
                 loaded_s1.spec.scale = s1_specs[0].scale;
                 loaded_s1.adapter.load(s1_specs[0].dir, cfg_, s1_specs[0].scale, /*allow_gdp=*/true);
+                if (zero_qkv_policy_.enabled) {
+                    const auto s1_cert = zero_qkv::certify_swift_lora_adapter(
+                        loaded_s1.adapter, /*v4_depth=*/1,
+                        zero_qkv_policy_.born_scale_w_s, zero_qkv_policy_.max_norm_threshold);
+                    slot1_qkv_leak_free_ = s1_cert.qkv_scan_complete &&
+                                           !s1_cert.has_non_finite &&
+                                           (s1_cert.qkv_leak_count == 0);
+                }
                 loaded_s1.content_hash = hash_lora_adapter_content(loaded_s1.adapter);
                 loaded_s1.hash = derive_runtime_lora_hash(
                     loaded_s1.content_hash, s1_specs[0].scale, LoRAPhaseGate::All);
@@ -11803,10 +11846,23 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             loaded.reserve(rt_specs.size());
             std::vector<size_t> s2_weight_bytes;
             s2_weight_bytes.reserve(rt_specs.size());
+            if (zero_qkv_policy_.enabled) {
+                runtime_lora_zero_qkv_certs_.push_back(
+                    zero_qkv::make_base_zero_qkv_cert(
+                        /*v4_depth=*/1, zero_qkv_policy_.born_scale_w_s,
+                        zero_qkv_policy_.max_norm_threshold));
+            }
             for (const auto& sp : rt_specs) {
                 LoadedRtAdapter la;
                 la.spec = sp;
                 la.adapter.load(sp.dir, cfg_, sp.scale, /*allow_gdp=*/true);
+                if (zero_qkv_policy_.enabled) {
+                    runtime_lora_zero_qkv_certs_.push_back(
+                        zero_qkv::certify_swift_lora_adapter(
+                            la.adapter, /*v4_depth=*/1,
+                            zero_qkv_policy_.born_scale_w_s,
+                            zero_qkv_policy_.max_norm_threshold));
+                }
                 la.content_hash = hash_lora_adapter_content(la.adapter);
                 la.hash = derive_runtime_lora_hash(
                     la.content_hash, sp.scale, static_cast<LoRAPhaseGate>(sp.phase_gate));
@@ -11814,6 +11870,45 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 la.weight_elems = register_adapter_targets("--lora-runtime '" + sp.name + "'", la.adapter);
                 s2_weight_bytes.push_back(la.weight_elems * sizeof(__nv_bfloat16));
                 loaded.push_back(std::move(la));
+            }
+            if (zero_qkv_policy_.enabled) {
+                int certified_s2 = 0;
+                for (size_t ai = 0; ai < loaded.size(); ++ai) {
+                    const size_t ci = ai + 1u;
+                    if (ci < runtime_lora_zero_qkv_certs_.size() &&
+                        runtime_lora_zero_qkv_certs_[ci].certified) {
+                        ++certified_s2;
+                    }
+                }
+                for (size_t i = 0; i < loaded.size(); ++i) {
+                    const size_t ci = i + 1u;
+                    if (ci >= runtime_lora_zero_qkv_certs_.size() ||
+                        !runtime_lora_zero_qkv_certs_[ci].certified) {
+                        continue;
+                    }
+                    for (size_t j = i + 1u; j < loaded.size(); ++j) {
+                        const size_t cj = j + 1u;
+                        if (cj >= runtime_lora_zero_qkv_certs_.size() ||
+                            !runtime_lora_zero_qkv_certs_[cj].certified) {
+                            continue;
+                        }
+                        double diff_norm = -1.0;
+                        if (zero_qkv::compute_swift_lora_pair_diff_max_norm(
+                                loaded[i].adapter, loaded[j].adapter, diff_norm, nullptr)) {
+                            const uint64_t key =
+                                (static_cast<uint64_t>(static_cast<uint32_t>(ci)) << 32) |
+                                static_cast<uint64_t>(static_cast<uint32_t>(cj));
+                            runtime_lora_pair_diff_norms_[key] = diff_norm;
+                        }
+                    }
+                }
+                zero_qkv_certs_ready_ = true;
+                std::fprintf(stderr,
+                    "[nemochonk] Wave-95 Zero-QKV hot-swap ready: tail_W=%d max_norm=%.3f "
+                    "slot0_qkv_free=%d slot1_qkv_free=%d certified_s2=%d/%zu\n",
+                    zero_qkv_policy_.tail_tokens, zero_qkv_policy_.max_norm_threshold,
+                    slot0_qkv_leak_free_ ? 1 : 0, slot1_qkv_leak_free_ ? 1 : 0,
+                    certified_s2, loaded.size());
             }
 
             const HotPoolPlan hp = plan_slot2_hotpool(s2_weight_bytes, lora_hotpool_cap_mib_);
@@ -14254,8 +14349,322 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     }
 
     init_opticpak_if_enabled();
+    init_opticpak_logm_if_enabled();
     reset_sequence();
     initialized_ = true;
+}
+
+void NemoChonkEngine::release_opticpak_logm() noexcept {
+    if (d_kv_logm_bias_) {
+        (void)cudaFree(d_kv_logm_bias_);
+        d_kv_logm_bias_ = nullptr;
+    }
+    if (d_kv_logm_canon_) {
+        (void)cudaFree(d_kv_logm_canon_);
+        d_kv_logm_canon_ = nullptr;
+    }
+    kv_logm_bias_bytes_ = 0;
+    kv_logm_canon_bytes_ = 0;
+    kv_logm_bias_row_cap_ = 0;
+    kv_logm_has_active_merges_ = false;
+    kv_logm_buffers_clean_ = true;
+    kv_logm_skip_warned_ = false;
+    opticpak_logm_kv_merge_enabled_ = false;
+    kv_logm_merged_frames_ = 0;
+    kv_logm_input_img_tokens_ = 0;
+    kv_logm_kept_img_tokens_ = 0;
+    kv_logm_merged_span_starts_.clear();
+}
+
+void NemoChonkEngine::clear_opticpak_logm_state_async() noexcept {
+    kv_logm_merged_span_starts_.clear();
+    if (!d_kv_logm_bias_ && !d_kv_logm_canon_) {
+        kv_logm_has_active_merges_ = false;
+        kv_logm_buffers_clean_ = true;
+        return;
+    }
+    if (kv_logm_has_active_merges_ || !kv_logm_buffers_clean_) {
+        if (d_kv_logm_bias_ && kv_logm_bias_bytes_ > 0) {
+            aql_stream_tracker_.mark_hip_stream_dirty();
+            (void)cudaMemsetAsync(d_kv_logm_bias_, 0, kv_logm_bias_bytes_, stream_);
+        }
+        if (d_kv_logm_canon_ && kv_logm_canon_bytes_ > 0) {
+            aql_stream_tracker_.mark_hip_stream_dirty();
+            (void)cudaMemsetAsync(d_kv_logm_canon_, 0xFF, kv_logm_canon_bytes_, stream_);
+        }
+        kv_logm_buffers_clean_ = true;
+    }
+    kv_logm_has_active_merges_ = false;
+}
+
+void NemoChonkEngine::init_opticpak_logm_if_enabled() {
+    release_opticpak_logm();
+    if (!resolve_bool_env("NEFON_OPTICPAK_LOGM_KV_MERGE", false)) {
+        return; // Default OFF: 0 B VRAM, 0% overhead, 100% untouched kernels.
+    }
+
+    namespace logm = ::hf::nemochonk::opticpak_logm;
+    double raw_delta = logm::kDefaultEnvDelta;
+    bool parse_invalid = false;
+    if (const char* ds = hf::env::get("NEFON_OPTICPAK_LOGM_DELTA"); ds && ds[0] != '\0') {
+        char* endp = nullptr;
+        const double parsed = std::strtod(ds, &endp);
+        if (endp == ds || (endp && *endp != '\0') || !logm::is_finite_double(parsed)) {
+            parse_invalid = true;
+            raw_delta = logm::kDefaultEnvDelta;
+        } else {
+            raw_delta = parsed;
+        }
+    }
+    bool clamped = false;
+    opticpak_logm_delta_ = logm::clamp_env_delta_to_safe(raw_delta, &clamped);
+    if (parse_invalid || clamped) {
+        std::fprintf(stderr,
+            "[opticpak-logm] NEFON_OPTICPAK_LOGM_DELTA clamped to proven safe ceiling %.4f (raw=%.4f, invalid=%d)\n",
+            opticpak_logm_delta_, raw_delta, parse_invalid ? 1 : 0);
+        std::fflush(stderr);
+    }
+
+    const char* reject_reason = nullptr;
+    if (cfg_.num_dsa_layers <= 0 || kv_row_cap_ <= 0) {
+        reject_reason = "no_dsa_layers_or_zero_cap";
+    } else if (kv_mode_ != NemoChonkKvMode::K4V2 || cfg_.head_dim != static_cast<int>(logm::kNoPeDsaHeadDim) ||
+               dsa_kv_row_bytes_ != static_cast<size_t>(logm::kK4V2RowStrideBytes)) {
+        reject_reason = "requires_k4v2_d256_stride256";
+    } else if (dsa_kv_is_host_ || longctx_pageable_8m_active_ || d_dsa_kv_cache_ == nullptr) {
+        reject_reason = "requires_vram_resident_dsa_kv";
+    } else if (batch_slab_mode_ || max_batch_slots_ > 1) {
+        reject_reason = "single_stream_only";
+    } else if (v4_loop_enabled_) {
+        reject_reason = "incompatible_with_v4_nested";
+    } else if (dsa_stride_kv_ != 0 || page_balsa64_active_ || dsa_index_cache_mask_ != 0) {
+        reject_reason = "incompatible_with_stride_pb64_or_idxcache";
+    } else if (cfg_.dsa_topk <= 0 || cfg_.dsa_topk > 2048) {
+        reject_reason = "requires_dsa_topk_le_2048";
+    }
+    if (reject_reason != nullptr) {
+        std::fprintf(stderr,
+            "[opticpak-logm] NEFON_OPTICPAK_LOGM_KV_MERGE=1 inactive (%s); 0 B allocated\n",
+            reject_reason);
+        std::fflush(stderr);
+        return;
+    }
+
+    const size_t layers = static_cast<size_t>(cfg_.num_dsa_layers);
+    const size_t cap = static_cast<size_t>(kv_row_cap_);
+    if (cap > 0u && (layers > std::numeric_limits<size_t>::max() / cap ||
+                     layers * cap > std::numeric_limits<size_t>::max() / sizeof(float) ||
+                     layers * cap > std::numeric_limits<size_t>::max() / sizeof(int32_t))) {
+        std::fprintf(stderr,
+            "[opticpak-logm] NEFON_OPTICPAK_LOGM_KV_MERGE=1 inactive (size overflow); 0 B allocated\n");
+        std::fflush(stderr);
+        return;
+    }
+    const size_t total_elems = layers * cap;
+    const size_t bias_bytes = total_elems * sizeof(float);
+    const size_t canon_bytes = total_elems * sizeof(int32_t);
+
+    if (cudaMalloc(&d_kv_logm_bias_, bias_bytes) != cudaSuccess || !d_kv_logm_bias_) {
+        d_kv_logm_bias_ = nullptr;
+        std::fprintf(stderr,
+            "[opticpak-logm] cudaMalloc failed for d_kv_logm_bias_ (%zu B); feature disabled\n",
+            bias_bytes);
+        std::fflush(stderr);
+        return;
+    }
+    if (cudaMalloc(&d_kv_logm_canon_, canon_bytes) != cudaSuccess || !d_kv_logm_canon_) {
+        (void)cudaFree(d_kv_logm_bias_);
+        d_kv_logm_bias_ = nullptr;
+        d_kv_logm_canon_ = nullptr;
+        std::fprintf(stderr,
+            "[opticpak-logm] cudaMalloc failed for d_kv_logm_canon_ (%zu B); feature disabled\n",
+            canon_bytes);
+        std::fflush(stderr);
+        return;
+    }
+    kv_logm_bias_bytes_ = bias_bytes;
+    kv_logm_canon_bytes_ = canon_bytes;
+    kv_logm_bias_row_cap_ = kv_row_cap_;
+    if (cudaMemsetAsync(d_kv_logm_bias_, 0, kv_logm_bias_bytes_, stream_) != cudaSuccess ||
+        cudaMemsetAsync(d_kv_logm_canon_, 0xFF, kv_logm_canon_bytes_, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess) {
+        release_opticpak_logm();
+        std::fprintf(stderr, "[opticpak-logm] initial memset/sync failed; feature disabled\n");
+        std::fflush(stderr);
+        return;
+    }
+    aql_stream_tracker_.mark_hip_stream_clean();
+    kv_logm_has_active_merges_ = false;
+    kv_logm_buffers_clean_ = true;
+    opticpak_logm_kv_merge_enabled_ = true;
+    std::fprintf(stderr,
+        "[opticpak-logm] ACTIVE: delta=%.4f eden=%d layers=%d cap=%d side_vram=%.2f MiB (bias=%.2f + canon=%.2f MiB; 0 B KV row ABI change)\n",
+        opticpak_logm_delta_, kv_eden_unbiased_ ? 1 : 0, cfg_.num_dsa_layers, kv_row_cap_,
+        double(bias_bytes + canon_bytes) / (1024.0 * 1024.0),
+        double(bias_bytes) / (1024.0 * 1024.0),
+        double(canon_bytes) / (1024.0 * 1024.0));
+    std::fflush(stderr);
+}
+
+void NemoChonkEngine::apply_opticpak_logm_kv_merge_post_prefill(
+    const int64_t* tokens,
+    int n_tokens,
+    const omni::EmbedOverrideTable* mm_overrides,
+    int prefill_start_pos,
+    int prefill_end_pos)
+{
+    if (!opticpak_logm_kv_merge_enabled_ || d_kv_logm_bias_ == nullptr || d_kv_logm_canon_ == nullptr) {
+        return;
+    }
+    if (mm_overrides == nullptr || mm_overrides->empty() || tokens == nullptr || n_tokens <= 0) {
+        return;
+    }
+    if (in_guest_mode_ || kv_mirror_.active() || kv_row_offset_ != 0ULL ||
+        active_tree_meta_.active != 0 || d_dsa_kv_cache_ == nullptr ||
+        prefill_end_pos <= prefill_start_pos || prefill_end_pos > kv_logm_bias_row_cap_ ||
+        prefill_end_pos > n_tokens) {
+        if (!kv_logm_skip_warned_) {
+            kv_logm_skip_warned_ = true;
+            std::fprintf(stderr,
+                "[opticpak-logm] skipping merge on incompatible call state (guest=%d mirror=%d off=%llu tree=%d end=%d cap=%d)\n",
+                in_guest_mode_ ? 1 : 0, kv_mirror_.active() ? 1 : 0,
+                static_cast<unsigned long long>(kv_row_offset_), active_tree_meta_.active,
+                prefill_end_pos, kv_logm_bias_row_cap_);
+            std::fflush(stderr);
+        }
+        return;
+    }
+
+    namespace logm = ::hf::nemochonk::opticpak_logm;
+    logm::LogMMergeConfig mcfg{};
+    mcfg.delta_max = opticpak_logm_delta_;
+    mcfg.max_merge_run = logm::kDefaultMaxMergeRun;
+    mcfg.enable_row_rle = false;
+    mcfg.mode = logm::MergeMode::PostPrefillNoPeLogM;
+    if (mcfg.fail_closed_validate() != logm::MergeStatus::Ok) {
+        return;
+    }
+
+    const int n_layers = cfg_.num_dsa_layers;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+    std::vector<int32_t> img_pos;
+    for (const auto& sp : mm_overrides->spans) {
+        if (sp.modality == omni::OmniModality::AudioSpeech) continue;
+        if (sp.seq_len <= 0 || sp.seq_start < prefill_start_pos ||
+            sp.seq_start + sp.seq_len > prefill_end_pos) {
+            continue;
+        }
+        if (std::find(kv_logm_merged_span_starts_.begin(), kv_logm_merged_span_starts_.end(), sp.seq_start) !=
+            kv_logm_merged_span_starts_.end()) {
+            continue;
+        }
+        if (!logm::extract_frame_img_positions(
+                tokens, n_tokens, sp.seq_start, sp.seq_len, &mm_overrides->override_seq_pos, img_pos)) {
+            continue;
+        }
+        if (img_pos.size() < 2u) {
+            kv_logm_merged_span_starts_.push_back(sp.seq_start);
+            continue;
+        }
+
+        const int32_t span_base = img_pos.front();
+        const int32_t span_end = img_pos.back() + 1;
+        const int32_t span_width = span_end - span_base;
+        const size_t kv_span_bytes = static_cast<size_t>(span_width) * logm::kK4V2RowStrideBytes;
+        const size_t bias_span_bytes = static_cast<size_t>(span_width) * sizeof(float);
+        const size_t canon_span_bytes = static_cast<size_t>(span_width) * sizeof(int32_t);
+
+        std::vector<std::vector<uint8_t>> layer_kv(static_cast<size_t>(n_layers));
+        std::vector<std::vector<float>> layer_bias(static_cast<size_t>(n_layers));
+        std::vector<std::vector<int32_t>> layer_canon(static_cast<size_t>(n_layers));
+        for (int qo = 0; qo < n_layers; ++qo) {
+            const size_t l = static_cast<size_t>(qo);
+            layer_kv[l].resize(kv_span_bytes);
+            layer_bias[l].assign(static_cast<size_t>(span_width), 0.0f);
+            layer_canon[l].assign(static_cast<size_t>(span_width), logm::kLogmCanonKeep);
+            const uint8_t* d_src = d_dsa_kv_cache_ + l * dsa_kv_layer_bytes_ +
+                                   static_cast<size_t>(span_base) * dsa_kv_row_bytes_;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                layer_kv[l].data(), d_src, kv_span_bytes, cudaMemcpyDeviceToHost, stream_));
+        }
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        aql_stream_tracker_.mark_hip_stream_clean();
+
+        std::vector<uint8_t> layer_modified(static_cast<size_t>(n_layers), 0u);
+        size_t sum_in_toks = 0u;
+        size_t sum_kept_toks = 0u;
+        size_t sum_in_bytes = 0u;
+        size_t sum_out_bytes = 0u;
+        bool any_modified = false;
+
+        for (int qo = 0; qo < n_layers; ++qo) {
+            const size_t l = static_cast<size_t>(qo);
+            logm::LogmSpanMergeStats st{};
+            const logm::MergeStatus mst = logm::merge_span_kv_k4v2_host(
+                layer_kv[l].data(), layer_bias[l].data(), layer_canon[l].data(),
+                span_base, span_width, img_pos, kv_eden_unbiased_, mcfg, &st);
+            if (mst != logm::MergeStatus::Ok) {
+                sum_in_toks += img_pos.size();
+                sum_kept_toks += img_pos.size();
+                sum_in_bytes += img_pos.size() * logm::kK4V2BytesPerTokLayer;
+                sum_out_bytes += img_pos.size() * logm::kK4V2BytesPerTokLayer;
+                continue;
+            }
+            sum_in_toks += st.input_img_tokens;
+            sum_kept_toks += st.merged_img_tokens;
+            sum_in_bytes += st.input_kv_bytes;
+            sum_out_bytes += st.merged_kv_bytes;
+            if (st.dropped_img_tokens > 0u) {
+                layer_modified[l] = 1u;
+                any_modified = true;
+            }
+        }
+
+        if (any_modified) {
+            aql_stream_tracker_.mark_hip_stream_dirty();
+            for (int qo = 0; qo < n_layers; ++qo) {
+                const size_t l = static_cast<size_t>(qo);
+                if (!layer_modified[l]) continue;
+                uint8_t* d_dst_kv = d_dsa_kv_cache_ + l * dsa_kv_layer_bytes_ +
+                                    static_cast<size_t>(span_base) * dsa_kv_row_bytes_;
+                float* d_dst_bias = d_kv_logm_bias_ + l * static_cast<size_t>(kv_logm_bias_row_cap_) +
+                                    static_cast<size_t>(span_base);
+                int32_t* d_dst_canon = d_kv_logm_canon_ + l * static_cast<size_t>(kv_logm_bias_row_cap_) +
+                                       static_cast<size_t>(span_base);
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_dst_kv, layer_kv[l].data(), kv_span_bytes, cudaMemcpyHostToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_dst_bias, layer_bias[l].data(), bias_span_bytes, cudaMemcpyHostToDevice, stream_));
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    d_dst_canon, layer_canon[l].data(), canon_span_bytes, cudaMemcpyHostToDevice, stream_));
+            }
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            aql_stream_tracker_.mark_hip_stream_clean();
+            resident_.dirty(span_base, span_width);
+            kv_logm_has_active_merges_ = true;
+            kv_logm_buffers_clean_ = false;
+        }
+
+        kv_logm_merged_span_starts_.push_back(sp.seq_start);
+        ++kv_logm_merged_frames_;
+        kv_logm_input_img_tokens_ += static_cast<uint64_t>(sum_in_toks);
+        kv_logm_kept_img_tokens_ += static_cast<uint64_t>(sum_kept_toks);
+        const double tok_red_pct = (sum_in_toks > 0u)
+            ? (100.0 * double(sum_in_toks - sum_kept_toks) / double(sum_in_toks))
+            : 0.0;
+        const double kv_red_pct = (sum_in_bytes > 0u && sum_out_bytes < sum_in_bytes)
+            ? (100.0 * double(sum_in_bytes - sum_out_bytes) / double(sum_in_bytes))
+            : 0.0;
+        std::fprintf(stderr,
+            "[opticpak-logm] frame span=[%d..%d) img=%zu avg_kept=%.1f/%zu (-%.1f%% tok, -%.1f%% net visual KV, delta=%.4f)\n",
+            sp.seq_start, sp.seq_start + sp.seq_len, img_pos.size(),
+            double(sum_kept_toks) / double(n_layers), img_pos.size(),
+            tok_red_pct, kv_red_pct, opticpak_logm_delta_);
+        std::fflush(stderr);
+    }
+#else
+    (void)n_layers;
+#endif
 }
 
 void NemoChonkEngine::init_opticpak_if_enabled() {
@@ -15555,6 +15964,10 @@ bool NemoChonkEngine::set_slot0_alpha(float alpha) {
                 cudaMemcpyHostToDevice, stream_));
         }
         recompute_combined_lora_hash_locked();
+        zero_qkv_hotswap_pending_ = false;
+        zero_qkv_trunk_owner_valid_ = false;
+        zero_qkv_last_swap_preserved_kv_ = false;
+        zero_qkv_last_swap_preserved_tokens_ = 0;
     }
     // Live KV/GDP states belong to the previous alpha0; clear sequence so eval_prefill
     // restores the newly selected (slot0, alpha0, slot1, slot2) isolated cached prefix.
@@ -15586,6 +15999,25 @@ bool NemoChonkEngine::set_active_runtime_lora(const std::string& name, int phase
     }
     if (target_idx == active_runtime_lora_idx_ && eff_phase == active_runtime_lora_phase_gate_) {
         return true;
+    }
+    // Wave-95 (Invention AH): snapshot previous trunk-owner state BEFORE mutating active LoRA hash.
+    int zq_prev_idx = 0;
+    LoRAPhaseGate zq_prev_phase = LoRAPhaseGate::All;
+    Hash128 zq_prev_seed{};
+    Hash128 zq_prev_state{};
+    uint64_t zq_prev_v4_cid = 0ULL;
+    int zq_prev_v4_depth = 1;
+    const bool zq_check = zero_qkv_policy_.enabled && zero_qkv_certs_ready_;
+    if (zq_check) {
+        if (!zero_qkv_trunk_owner_valid_ && cur_pos_ >= PREFIX_BLOCK_TOKENS && prefix_ring_enabled_) {
+            capture_prefix_snapshot();
+        }
+        zq_prev_idx = active_runtime_lora_idx_;
+        zq_prev_phase = active_runtime_lora_phase_gate_;
+        zq_prev_seed = active_prefix_seed_hash();
+        zq_prev_state = active_prefix_state_hash();
+        zq_prev_v4_cid = active_v4_prefix_class_id_u64();
+        zq_prev_v4_depth = active_v4_eff_k_micro();
     }
     const auto& base_table = host_lora_slot_tables_[size_t(target_idx)];
     Hash128 new_s2_hash = runtime_lora_hashes_[size_t(target_idx)];
@@ -15686,9 +16118,45 @@ bool NemoChonkEngine::set_active_runtime_lora(const std::string& name, int phase
         active_runtime_lora_name_ = (target_idx == 0) ? std::string{} : runtime_lora_names_[size_t(target_idx - 1)];
         slot2_active_hash_ = new_s2_hash;
         recompute_combined_lora_hash_locked();
+        if (zq_check) {
+            const int owner_idx = zero_qkv_trunk_owner_valid_ ? zero_qkv_owner_lora_idx_ : zq_prev_idx;
+            const LoRAPhaseGate owner_phase = zero_qkv_trunk_owner_valid_ ? zero_qkv_owner_phase_ : zq_prev_phase;
+            const Hash128 owner_seed = zero_qkv_trunk_owner_valid_ ? zero_qkv_owner_prefix_seed_ : zq_prev_seed;
+            const Hash128 owner_state = zero_qkv_trunk_owner_valid_ ? zero_qkv_owner_prefix_state_ : zq_prev_state;
+            const uint64_t owner_v4_cid = zero_qkv_trunk_owner_valid_ ? zero_qkv_owner_v4_class_id_u64_ : zq_prev_v4_cid;
+            const int owner_v4_depth = zero_qkv_trunk_owner_valid_ ? zero_qkv_owner_v4_depth_ : zq_prev_v4_depth;
+            const int cur_v4_depth = active_v4_eff_k_micro();
+            const uint64_t cur_v4_cid = active_v4_prefix_class_id_u64();
+            double pair_diff = -1.0;
+            const char* zq_reason = "disabled";
+            if (zero_qkv_pair_allowed(
+                    owner_idx, target_idx, owner_v4_depth, cur_v4_depth,
+                    owner_v4_cid, cur_v4_cid, pair_diff, &zq_reason)) {
+                zero_qkv_trunk_owner_valid_ = true;
+                zero_qkv_owner_lora_idx_ = owner_idx;
+                zero_qkv_owner_phase_ = owner_phase;
+                zero_qkv_owner_prefix_seed_ = owner_seed;
+                zero_qkv_owner_prefix_state_ = owner_state;
+                zero_qkv_owner_v4_class_id_u64_ = owner_v4_cid;
+                zero_qkv_owner_v4_depth_ = owner_v4_depth;
+                zero_qkv_hotswap_pending_ = true;
+                zero_qkv_last_swap_preserved_kv_ = false;
+                zero_qkv_last_swap_preserved_tokens_ = 0;
+            } else {
+                zero_qkv_hotswap_pending_ = false;
+                zero_qkv_trunk_owner_valid_ = false;
+                zero_qkv_last_swap_preserved_kv_ = false;
+                zero_qkv_last_swap_preserved_tokens_ = 0;
+                ++zero_qkv_hotswap_rejects_;
+                std::fprintf(stderr,
+                    "[nemochonk] Wave-95 Zero-QKV hot-swap rejected (%d -> %d): reason=%s -> full invalidation\n",
+                    owner_idx, target_idx, zq_reason ? zq_reason : "unknown");
+            }
+        }
     }
     // Live KV/GDP states belong to the previous adapter/phase; clear sequence so eval_prefill
-    // restores the newly selected adapter+phase's isolated cached prefix from the RAM ring.
+    // restores either the newly selected adapter+phase's isolated cached prefix OR (when
+    // NEFON_LORA_ZERO_QKV_KV_PRESERVE=1 and certified) preserves trunk KV up to common - W.
     reset_sequence();
     return true;
 }
@@ -29715,6 +30183,7 @@ void NemoChonkEngine::reset_sequence() {
     history_ids_.clear();
     history_omni_digests_.clear();
     history_media_spans_.clear();
+    clear_opticpak_logm_state_async();
     agspec_reset_session();
     if (dh16_recycler_) {
         dh16_recycler_->reset_session();
@@ -35888,12 +36357,22 @@ void NemoChonkEngine::run_mixer(
                     dsa_scale, dsa_head_alpha, active_tree_meta_, stream_);
             }
         } else if (kv_mode_ == NemoChonkKvMode::K4V2) {
+            const float* logm_bias_l = kv_logm_bias_layer(qo);
+            const int32_t* logm_canon_l = kv_logm_canon_layer(qo);
+            if (logm_bias_l != nullptr && logm_canon_l != nullptr &&
+                mqa_use_topk && !v4_m2_reuse_topk_here && mqa_topk_ptr == d_idx_topk_) {
+                launch_dsa_logm_canon_dedup_topk(
+                    d_idx_topk_, mqa_counts_ptr, logm_canon_l,
+                    0, d_dsa_pos_, M, cfg_.dsa_topk, kv_logm_bias_row_cap_, stream_, active_v4_early_stop_);
+            }
             launch_dsa_sparse_mqa_k4v2_dpos(
                 d_dsa_q_, mqa_kv_ptr,
                 mqa_topk_ptr,
                 mqa_counts_ptr,
                 d_dsa_attn_out_, d_dsa_pos_, dsa_mqa_splits, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_, M, active_v4_early_stop_, dsa_head_alpha,
-                kv_eden_unbiased_, static_cast<uint32_t>(qo));
+                kv_eden_unbiased_, static_cast<uint32_t>(qo),
+                nullptr, nullptr, nullptr, 0, false, 0,
+                logm_bias_l, logm_canon_l, kv_logm_bias_row_cap_);
         } else {
             launch_dsa_sparse_mqa_fp8_dpos(
                 d_dsa_q_, mqa_kv_ptr,
@@ -36272,12 +36751,22 @@ void NemoChonkEngine::run_mixer(
                         dsa_scale, dsa_head_alpha, active_tree_meta_, stream_);
                 }
             } else if (kv_mode_ == NemoChonkKvMode::K4V2) {
+                const float* logm_bias_l = kv_logm_bias_layer(qo);
+                const int32_t* logm_canon_l = kv_logm_canon_layer(qo);
+                if (logm_bias_l != nullptr && logm_canon_l != nullptr &&
+                    spec.use_sparse && total_pos > cfg_.dsa_topk &&
+                    !v4_m2_reuse_topk_here && mqa_topk_ptr == d_idx_topk_) {
+                    launch_dsa_logm_canon_dedup_topk(
+                        d_idx_topk_, mqa_counts_ptr, logm_canon_l,
+                        past_len, nullptr, M, cfg_.dsa_topk, kv_logm_bias_row_cap_, stream_, active_v4_early_stop_);
+                }
                 launch_dsa_sparse_mqa_k4v2(
                     d_dsa_q_, mqa_kv_ptr,
                     mqa_topk_ptr,
                     mqa_counts_ptr,
                     d_dsa_attn_out_, past_len, M, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_, dsa_head_alpha,
-                    kv_eden_unbiased_, static_cast<uint32_t>(qo), active_v4_early_stop_);
+                    kv_eden_unbiased_, static_cast<uint32_t>(qo), active_v4_early_stop_,
+                    logm_bias_l, logm_canon_l, kv_logm_bias_row_cap_);
             } else {
                 launch_dsa_sparse_mqa_fp8(
                     d_dsa_q_, mqa_kv_ptr,
@@ -43154,9 +43643,97 @@ void NemoChonkEngine::eval_prefill_impl(
             if (restored == 0 && can_restore) {
                 restored = restore_longest_prefix(tokens, n_tokens - 1, has_mm ? &req_omni_digests : nullptr);
             }
+            // Wave-95 (Invention AH): Zero-QKV cartridge hot-swap KV preservation with tail refresh W.
+            // Strictly inactive when NEFON_LORA_ZERO_QKV_KV_PRESERVE=0 (default).
+            bool zq_preserved = false;
+            if (zero_qkv_hotswap_pending_) {
+                zero_qkv_hotswap_pending_ = false;
+                if (can_restore && zero_qkv_policy_.enabled && zero_qkv_certs_ready_ &&
+                    zero_qkv_trunk_owner_valid_ && prefix_ring_enabled_ &&
+                    !in_guest_mode_ && !batch_slab_mode_ && mtp_window_tokens_ == 0 &&
+                    n_tokens - 1 >= PREFIX_BLOCK_TOKENS) {
+                    const int cur_v4_depth = active_v4_eff_k_micro();
+                    const uint64_t cur_v4_cid = active_v4_prefix_class_id_u64();
+                    double pair_diff = -1.0;
+                    const char* zq_reason = "disabled";
+                    if (zero_qkv_pair_allowed(
+                            zero_qkv_owner_lora_idx_, active_runtime_lora_idx_,
+                            zero_qkv_owner_v4_depth_, cur_v4_depth,
+                            zero_qkv_owner_v4_class_id_u64_, cur_v4_cid,
+                            pair_diff, &zq_reason)) {
+                        const int max_blks = std::min(n_tokens - 1, max_seq_len_) / PREFIX_BLOCK_TOKENS;
+                        int owner_matched_blks = 0;
+                        if (max_blks > 0) {
+                            std::lock_guard<std::mutex> lk(prefix_mtx_);
+                            std::vector<Hash128> ohashes;
+                            resolve_prefix_hashes_locked(
+                                tokens, max_blks, ohashes,
+                                has_mm ? &req_omni_digests : nullptr,
+                                &zero_qkv_owner_prefix_seed_,
+                                &zero_qkv_owner_prefix_state_);
+                            for (int b = 0; b < max_blks; ++b) {
+                                const Hash128 bh = ohashes[size_t(b)];
+                                const bool res_ok = !hot_vram_tier_spilled_ && resident_.matches(b, bh);
+                                const bool kv_ok = res_ok ||
+                                                   (prefix_kv_ring_.find(bh) != prefix_kv_ring_.end()) ||
+                                                   (disk_spill_.enabled() && disk_spill_.has_kv(bh));
+                                if (!kv_ok) break;
+                                if (prefix_state_ring_.find(bh) != prefix_state_ring_.end() ||
+                                    (disk_spill_.enabled() && disk_spill_.has_state(bh))) {
+                                    owner_matched_blks = b + 1;
+                                }
+                            }
+                        }
+                        const size_t owner_common =
+                            static_cast<size_t>(owner_matched_blks) * static_cast<size_t>(PREFIX_BLOCK_TOKENS);
+                        const auto zq_plan = zero_qkv::plan_zero_qkv_hotswap(
+                            runtime_lora_zero_qkv_certs_[size_t(zero_qkv_owner_lora_idx_)],
+                            runtime_lora_zero_qkv_certs_[size_t(active_runtime_lora_idx_)],
+                            zero_qkv_owner_v4_depth_, cur_v4_depth,
+                            owner_common, zero_qkv_policy_,
+                            static_cast<size_t>(PREFIX_BLOCK_TOKENS),
+                            pair_diff, slot0_qkv_leak_free_ && slot1_qkv_leak_free_);
+                        if (zq_plan.preserve_kv &&
+                            zq_plan.aligned_preserve_len > static_cast<size_t>(restored)) {
+                            const int zq_res = restore_longest_prefix_impl(
+                                tokens,
+                                static_cast<int>(zq_plan.aligned_preserve_len),
+                                has_mm ? &req_omni_digests : nullptr,
+                                &zero_qkv_owner_prefix_seed_,
+                                &zero_qkv_owner_prefix_state_,
+                                zero_qkv_owner_v4_class_id_u64_,
+                                /*use_v4_cid_override=*/true,
+                                /*is_zero_qkv_override=*/true);
+                            if (zq_res > restored) {
+                                restored = zq_res;
+                                zq_preserved = true;
+                                std::lock_guard<std::mutex> lk(active_lora_mtx_);
+                                zero_qkv_last_swap_preserved_kv_ = true;
+                                zero_qkv_last_swap_preserved_tokens_ = static_cast<size_t>(zq_res);
+                                ++zero_qkv_hotswap_hits_;
+                            }
+                        }
+                    } else {
+                        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+                        ++zero_qkv_hotswap_rejects_;
+                    }
+                }
+                if (!zq_preserved) {
+                    zero_qkv_trunk_owner_valid_ = false;
+                    std::lock_guard<std::mutex> lk(active_lora_mtx_);
+                    zero_qkv_last_swap_preserved_kv_ = false;
+                    zero_qkv_last_swap_preserved_tokens_ = 0;
+                    if (restored == 0) ++zero_qkv_hotswap_rejects_;
+                }
+            } else {
+                // Normal non-hotswap miss/restore transfers trunk ownership back to active adapter.
+                zero_qkv_trunk_owner_valid_ = false;
+            }
             eval_offset = restored;
             last_prefill_restored_ = restored;
-            if (restored == 0) {
+            if (zq_preserved) {
+                last_prefix_miss_reason_ = "zero_qkv_hotswap";
+            } else if (restored == 0) {
                 if (!can_restore) {
                     last_prefix_miss_reason_ = "v4_prefix_cache_off";
                 } else if (mtp_window_tokens_ > 0) {
@@ -43225,7 +43802,9 @@ void NemoChonkEngine::eval_prefill_impl(
         reset_dsa_stride_state(-1);
     }
     const bool want_prefix_snap =
-        !in_guest_mode_ && (!v4_loop_enabled_ || v4_prefix_cache_enabled_) &&
+        !in_guest_mode_ && !kv_logm_has_active_merges_ &&
+        !(opticpak_logm_kv_merge_enabled_ && has_mm) &&
+        (!v4_loop_enabled_ || v4_prefix_cache_enabled_) &&
         (prefix_kv_bytes_budget_ > 0 || prefix_state_bytes_budget_ > 0);
     const int prefill_start_pos = cur_pos_;
     const int final_target_pos = cur_pos_ + rem;
@@ -43496,6 +44075,12 @@ void NemoChonkEngine::eval_prefill_impl(
 
     // Wave-80 P2-D: logits are already computed; offload deferred ladder KV/idx capture off critical path.
     w51_flush_deferred_ladder(/*allow_async=*/true);
+    // Wave-95 (Invention X): post-prefill NoPE-DSA +ln(m) KV merge on newly prefilled [IMG] spans.
+    // Runs strictly after Token 0 logits are computed so trunk prefill retains 100% 2D (x,y) grounding.
+    if (opticpak_logm_kv_merge_enabled_ && has_mm && rem > 0) {
+        apply_opticpak_logm_kv_merge_post_prefill(
+            tokens, n_tokens, mm_overrides, prefill_start_pos, cur_pos_);
+    }
     // Wave-86 T4: if mid-turn split was skipped for TTFT, persist completed KV blocks asynchronously
     // after Token 0 logits are ready (pure-CPU worker; fails closed to request-end sync capture on MM).
     if (skip_mid_turn_split && want_prefix_snap && !has_mm && w51_ladder_async_ &&
@@ -47873,7 +48458,7 @@ SessionDecision NemoChonkEngine::classify_session_request(
 }
 
 int NemoChonkEngine::park_current_session(int exclude_slot) {
-    if (!initialized_ || !session_parking_enabled_ || cur_pos_ <= 0 || in_guest_mode_) return -1;
+    if (!initialized_ || !session_parking_enabled_ || cur_pos_ <= 0 || in_guest_mode_ || kv_logm_has_active_merges_) return -1;
     kv_mirror_release(/*scratch_lost=*/false);
     if (pageable_8m_runtime_active()) {
         mflashkv_drain_all_lookahead();
@@ -48075,6 +48660,7 @@ bool NemoChonkEngine::resume_parked_session(
             return false;
         }
     }
+    clear_opticpak_logm_state_async();
     kv_mirror_release(/*scratch_lost=*/true); // host rows change below
 
     const int n_full = static_cast<int>(ps.chain.size());
@@ -48573,15 +49159,59 @@ size_t NemoChonkEngine::prefix_match_len(
     const size_t aligned_hit = apply_prefix_min_hit_tokens(
         size_t(matched_blocks) * size_t(PREFIX_BLOCK_TOKENS),
         resolve_prefix_min_hit_tokens(hf::env::get("NEFON_PREFIX_MIN_HIT_TOKENS")));
+    size_t best_hit = aligned_hit;
     if (allow_hot_tail) {
         const size_t hot_hit = hot_tail_match_len_locked(
             tokens, n_tokens,
             omni_digests.empty() ? nullptr : &omni_digests,
             req_spans.empty() ? nullptr : &req_spans,
             aligned_hit);
-        if (hot_hit > aligned_hit) return hot_hit;
+        if (hot_hit > best_hit) best_hit = hot_hit;
     }
-    return aligned_hit;
+    // Wave-95 (Invention AH): probe certified trunk-owner prefix for tail-refreshed hot-swap.
+    if (zero_qkv_policy_.enabled && zero_qkv_hotswap_pending_ && zero_qkv_trunk_owner_valid_ &&
+        zero_qkv_certs_ready_ && n_blocks > 0 &&
+        !in_guest_mode_ && !batch_slab_mode_ && mtp_window_tokens_ == 0 &&
+        (!v4_loop_enabled_ || v4_prefix_cache_enabled_)) {
+        const int cur_v4_depth = active_v4_eff_k_micro();
+        const uint64_t cur_v4_cid = active_v4_prefix_class_id_u64();
+        double pair_diff = -1.0;
+        if (zero_qkv_pair_allowed(
+                zero_qkv_owner_lora_idx_, active_runtime_lora_idx_,
+                zero_qkv_owner_v4_depth_, cur_v4_depth,
+                zero_qkv_owner_v4_class_id_u64_, cur_v4_cid, pair_diff, nullptr)) {
+            std::vector<Hash128> owner_hashes;
+            resolve_prefix_hashes_locked(
+                tokens, n_blocks, owner_hashes,
+                omni_digests.empty() ? nullptr : &omni_digests,
+                &zero_qkv_owner_prefix_seed_,
+                &zero_qkv_owner_prefix_state_);
+            int owner_matched_blocks = 0;
+            for (int b = 0; b < n_blocks; ++b) {
+                const Hash128 h = owner_hashes[size_t(b)];
+                const bool in_ram = (prefix_kv_ring_.find(h) != prefix_kv_ring_.end());
+                const bool on_disk = !in_ram && disk_spill_.enabled() && disk_spill_.has_kv(h);
+                if (!in_ram && !on_disk) break;
+                if (prefix_state_ring_.find(h) != prefix_state_ring_.end() ||
+                    (disk_spill_.enabled() && disk_spill_.has_state(h))) {
+                    owner_matched_blocks = b + 1;
+                }
+            }
+            const size_t owner_common =
+                static_cast<size_t>(owner_matched_blocks) * static_cast<size_t>(PREFIX_BLOCK_TOKENS);
+            const auto zq_plan = zero_qkv::plan_zero_qkv_hotswap(
+                runtime_lora_zero_qkv_certs_[size_t(zero_qkv_owner_lora_idx_)],
+                runtime_lora_zero_qkv_certs_[size_t(active_runtime_lora_idx_)],
+                zero_qkv_owner_v4_depth_, cur_v4_depth,
+                owner_common, zero_qkv_policy_,
+                static_cast<size_t>(PREFIX_BLOCK_TOKENS),
+                pair_diff, slot0_qkv_leak_free_ && slot1_qkv_leak_free_);
+            if (zq_plan.preserve_kv && zq_plan.aligned_preserve_len > best_hit) {
+                best_hit = zq_plan.aligned_preserve_len;
+            }
+        }
+    }
+    return best_hit;
 }
 
 size_t NemoChonkEngine::prefix_match_len_for_effort(
@@ -48847,7 +49477,7 @@ bool NemoChonkEngine::save_prefix_boundaries_deferred_async(int old_pos, int new
     if (!w51_ladder_async_ || in_guest_mode_) return false;
     // W80B P0-5: fail-close to sync save_prefix_boundaries when multimodal media digests are present
     // so Screenshot-A vs Screenshot-B never collide in prefix_kv_ring_.
-    if (!history_omni_digests_.empty() || !history_media_spans_.empty() || active_mm_overrides_ != nullptr) {
+    if (!history_omni_digests_.empty() || !history_media_spans_.empty() || active_mm_overrides_ != nullptr || kv_logm_has_active_merges_) {
         return false;
     }
     if (prefix_kv_bytes_budget_ == 0 && prefix_state_bytes_budget_ == 0) return true;
@@ -49184,7 +49814,7 @@ bool NemoChonkEngine::save_prefix_boundaries_deferred_async(int old_pos, int new
 void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_base_slot, CkptKind kind,
                                              bool capture_state) {
     join_deferred_ladder();
-    if (in_guest_mode_) return;
+    if (in_guest_mode_ || kv_logm_has_active_merges_) return;
     if (prefix_kv_bytes_budget_ == 0 && prefix_state_bytes_budget_ == 0) return;
     if (new_pos < PREFIX_BLOCK_TOKENS || int(history_ids_.size()) < new_pos) return;
 
@@ -49662,7 +50292,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
 }
 
 void NemoChonkEngine::capture_prefix_snapshot() {
-    if (!initialized_ || in_guest_mode_ || cur_pos_ < PREFIX_BLOCK_TOKENS) return;
+    if (!initialized_ || in_guest_mode_ || kv_logm_has_active_merges_ || cur_pos_ < PREFIX_BLOCK_TOKENS) return;
     if (prefix_kv_bytes_budget_ == 0 && prefix_state_bytes_budget_ == 0) return;
     const int start_pos = std::min(cur_pos_, prefix_hashed_blocks_ * PREFIX_BLOCK_TOKENS);
     save_prefix_boundaries(start_pos, cur_pos_, -1, CkptKind::Prompt);
@@ -49689,10 +50319,27 @@ int NemoChonkEngine::restore_longest_prefix(
     const int64_t* tokens,
     int max_restore_tokens,
     const std::vector<Hash128>* omni_digests) {
+    return restore_longest_prefix_impl(
+        tokens, max_restore_tokens, omni_digests,
+        /*seed_override=*/nullptr, /*state_override=*/nullptr,
+        /*v4_cid_override=*/0ULL, /*use_v4_cid_override=*/false,
+        /*is_zero_qkv_override=*/false);
+}
+
+int NemoChonkEngine::restore_longest_prefix_impl(
+    const int64_t* tokens,
+    int max_restore_tokens,
+    const std::vector<Hash128>* omni_digests,
+    const Hash128* seed_override,
+    const Hash128* state_override,
+    uint64_t v4_cid_override,
+    bool use_v4_cid_override,
+    bool is_zero_qkv_override) {
     join_deferred_ladder();
     invalidate_p1c_vram_slab_tag(/*wait_inflight=*/true);
     last_restore_had_evicted_ = false;
     if (mtp_window_tokens_ > 0 || batch_slab_mode_) return 0;
+    clear_opticpak_logm_state_async();
     kv_mirror_release(/*scratch_lost=*/true); // host rows change below
     if (!initialized_ || !tokens || max_restore_tokens < PREFIX_BLOCK_TOKENS) {
         if (prefix_kv_bytes_budget_ > 0 || prefix_state_bytes_budget_ > 0) {
@@ -49712,7 +50359,8 @@ int NemoChonkEngine::restore_longest_prefix(
     std::vector<int> candidate_state_blocks;
     {
         std::lock_guard<std::mutex> lk(prefix_mtx_);
-        resolve_prefix_hashes_locked(tokens, max_blocks, hashes, omni_digests);
+        resolve_prefix_hashes_locked(
+            tokens, max_blocks, hashes, omni_digests, seed_override, state_override);
         for (int b = 0; b < max_blocks; ++b) {
             const Hash128 h = hashes[size_t(b)];
             const bool res_ok = resident_match(b, h);
@@ -49842,6 +50490,7 @@ int NemoChonkEngine::restore_longest_prefix(
         ++prefix_misses_;
         return 0;
     }
+    const uint64_t exp_v4_cid = use_v4_cid_override ? v4_cid_override : active_v4_prefix_class_id_u64();
     if (v4_loop_enabled_ && v4_prefix_cache_enabled_) {
         const bool v4_valid =
             state_buf->size() > base_state_payload_bytes_ &&
@@ -49849,7 +50498,7 @@ int NemoChonkEngine::restore_longest_prefix(
                 state_buf->data() + base_state_payload_bytes_,
                 state_buf->size() - base_state_payload_bytes_,
                 /*v4_enabled=*/true,
-                active_v4_prefix_class_id_u64(),
+                exp_v4_cid,
                 v4_gdp_state_stride_,
                 v4_gdp_conv_stride_);
         if (!v4_valid) {
@@ -49989,7 +50638,7 @@ int NemoChonkEngine::restore_longest_prefix(
             const bool v4_ok = v4_prefix::restore_v4_wire_h2d_async(
                 st_ptr + st_off, state_payload_bytes_ - st_off,
                 /*v4_enabled=*/true,
-                active_v4_prefix_class_id_u64(),
+                exp_v4_cid,
                 d_v4_gdp_state_, d_v4_gdp_conv_state_,
                 /*target_slot=*/0, gdp_ring_slots_,
                 v4_gdp_state_stride_, v4_gdp_conv_stride_,
@@ -50060,9 +50709,17 @@ int NemoChonkEngine::restore_longest_prefix(
     mtp_row0_valid_pos_ = -1;
     mtp_row0_valid_tok_ = -1;
     last_verify_valid_ = false;
-    prefix_hashed_blocks_ = n_blocks_restore;
-    prefix_rolling_hash_ = target_hash;
-    active_prefix_adapter_hash_ = active_prefix_state_hash();
+    if (is_zero_qkv_override) {
+        // Preserved blocks belong to owner's hash chain; keep active rolling hash bound to the
+        // new cartridge so save_prefix_boundaries never aliases owner blocks under the new key.
+        prefix_hashed_blocks_ = 0;
+        prefix_rolling_hash_ = active_prefix_seed_hash();
+        active_prefix_adapter_hash_ = active_prefix_state_hash();
+    } else {
+        prefix_hashed_blocks_ = n_blocks_restore;
+        prefix_rolling_hash_ = target_hash;
+        active_prefix_adapter_hash_ = active_prefix_state_hash();
+    }
     history_omni_digests_.clear();
     if (omni_digests != nullptr && !omni_digests->empty()) {
         const size_t copy_n = std::min(static_cast<size_t>(n_blocks_restore), omni_digests->size());
@@ -50076,8 +50733,14 @@ int NemoChonkEngine::restore_longest_prefix(
     std::vector<EvictedKvVictim> kv_victims;
     std::vector<EvictedStateVictim> st_victims;
     {
-        const Hash128 seed_h = active_prefix_seed_hash();
+        const Hash128 seed_h = seed_override ? *seed_override : active_prefix_seed_hash();
         std::lock_guard<std::mutex> lk(prefix_mtx_);
+        if (is_zero_qkv_override) {
+            last_prefix_hashes_.clear();
+            last_prefix_tokens_.clear();
+            last_prefix_omni_digests_.clear();
+            last_prefix_adapter_hash_ = {};
+        }
         if (disk_kv_hits_local > 0 || state_from_disk) {
             prefix_disk_hits_ += disk_kv_hits_local + (state_from_disk ? 1u : 0u);
         }
@@ -50117,7 +50780,9 @@ int NemoChonkEngine::restore_longest_prefix(
         }
         // Design B: touch restored chain in REVERSE order (n-1 down to 0) so root block 0 is newest!
         touch_chain_root_last_locked(hashes, n_blocks_restore);
-        set_current_leaf(target_hash);
+        if (!is_zero_qkv_override) {
+            set_current_leaf(target_hash);
+        }
         ++prefix_hits_;
         prefix_saved_tokens_ += size_t(restored_tokens);
     }
@@ -50191,7 +50856,7 @@ size_t NemoChonkEngine::hot_tail_match_len_locked(
 
 void NemoChonkEngine::capture_hot_tail_snapshot() {
     if (!agentic_ttft_turbo_ || !hot_tail_ring_.enabled()) return;
-    if (!initialized_ || in_guest_mode_ || batch_slab_mode_ || mtp_window_tokens_ > 0) return;
+    if (!initialized_ || in_guest_mode_ || batch_slab_mode_ || mtp_window_tokens_ > 0 || kv_logm_has_active_merges_) return;
     if (cur_pos_ <= 0 || int(history_ids_.size()) < cur_pos_ || state_payload_bytes_ == 0) return;
     if (v4_loop_enabled_ && !v4_prefix_cache_enabled_) return;
 
@@ -50395,6 +51060,7 @@ int NemoChonkEngine::restore_hot_tail_snapshot(
     if (mtp_window_tokens_ > 0 || batch_slab_mode_ || in_guest_mode_) return 0;
     if (!initialized_ || !tokens || max_restore_tokens <= 0) return 0;
     join_deferred_ladder();
+    clear_opticpak_logm_state_async();
 
     std::vector<agentic_ttft::HotMediaSpan> req_spans;
     if (media_spans && !media_spans->empty()) {
@@ -51109,6 +51775,7 @@ void NemoChonkEngine::save_session(const std::string& path) {
 bool NemoChonkEngine::load_session(const std::string& path) {
     if (hot_vram_tier_tokens_ > 0) return false;
     if (!initialized_ || path.empty()) return false;
+    clear_opticpak_logm_state_async();
     kv_mirror_release(/*scratch_lost=*/true); // host rows change below
     std::ifstream is(path, std::ios::binary);
     if (!is) return false;

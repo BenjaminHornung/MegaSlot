@@ -4494,7 +4494,16 @@ __device__ __forceinline__ float bt32_ld_qkv1(const _Float16* __restrict__ p) {
     return static_cast<float>(*p);
 }
 
-template <typename QkvT = float>
+inline bool gdp_wy_w94_opt_enabled() noexcept {
+    static const bool on = []() noexcept {
+        const char* s = hf::env::get("NEFON_PREFILL_W94_OPT");
+        return (s && s[0] && s[0] != '0' && s[0] != 'n' && s[0] != 'N' &&
+                s[0] != 'f' && s[0] != 'F');
+    }();
+    return on;
+}
+
+template <typename QkvT = float, bool W94_OPT = false>
 __global__ __launch_bounds__(256, 6)
 void gdp_wy_bt32_w89_stage1_kernel(
     const QkvT* __restrict__ qkv,
@@ -4797,10 +4806,27 @@ void gdp_wy_bt32_w89_stage1_kernel(
             }
         }
     };
-    commit_tile(rb0, cb0, c0);
-    commit_tile(rb1, cb1, c1);
-    commit_tile(rb2, cb2, c2);
-    if (has_t3) commit_tile(rb3, cb3, c3);
+    // Wave-95 Part C (W94-T3 follow-up): behind NEFON_PREFILL_W94_OPT=1, run commit_tile
+    // inside a single non-unrolled loop so L0-I$ sees 1 copy instead of 4x unrolled bloat
+    // while preserving 0-ULP arithmetic parity, 0 spills, 0 live VOPD, and 0 s_swappc.
+    if constexpr (W94_OPT) {
+        const int n_tiles = has_t3 ? 4 : 3;
+#pragma unroll 1
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            int rb = rb0;
+            int cb = cb0;
+            wmma_fv8_t acc = c0;
+            if (ti == 1)      { rb = rb1; cb = cb1; acc = c1; }
+            else if (ti == 2) { rb = rb2; cb = cb2; acc = c2; }
+            else if (ti == 3) { rb = rb3; cb = cb3; acc = c3; }
+            commit_tile(rb, cb, acc);
+        }
+    } else {
+        commit_tile(rb0, cb0, c0);
+        commit_tile(rb1, cb1, c1);
+        commit_tile(rb2, cb2, c2);
+        if (has_t3) commit_tile(rb3, cb3, c3);
+    }
     bt32_sched_fence();
     wg_lds_barrier();   // 5
 
@@ -6186,10 +6212,17 @@ bool launch_gdp_wy_wmma_bt32_typed(
                 const auto pl  = make_bt32_w89_layout(args.T_scratch, hs, nc_s);
 
                 const dim3 grid1(static_cast<unsigned>(hs), static_cast<unsigned>(nc_s), 1u);
-                gdp_wy_bt32_w89_stage1_kernel<QkvT><<<grid1, 256, 0, stream>>>(
-                    qkv_ptr, args.g_f32, args.beta_f32,
-                    pl.q_p, pl.k_p, pl.k_t, pl.t_f16, pl.gp_f16, pl.g_meta,
-                    slice_m0, sm, args.H_QK, args.H_V, h_base, hs, nc_s);
+                if (gdp_wy_w94_opt_enabled()) {
+                    gdp_wy_bt32_w89_stage1_kernel<QkvT, true><<<grid1, 256, 0, stream>>>(
+                        qkv_ptr, args.g_f32, args.beta_f32,
+                        pl.q_p, pl.k_p, pl.k_t, pl.t_f16, pl.gp_f16, pl.g_meta,
+                        slice_m0, sm, args.H_QK, args.H_V, h_base, hs, nc_s);
+                } else {
+                    gdp_wy_bt32_w89_stage1_kernel<QkvT><<<grid1, 256, 0, stream>>>(
+                        qkv_ptr, args.g_f32, args.beta_f32,
+                        pl.q_p, pl.k_p, pl.k_t, pl.t_f16, pl.gp_f16, pl.g_meta,
+                        slice_m0, sm, args.H_QK, args.H_V, h_base, hs, nc_s);
+                }
                 if (hipGetLastError() != hipSuccess) return false;
 
                 const dim3 grid2(static_cast<unsigned>(hs) * static_cast<unsigned>(kDvTiles), 1u, 1u);

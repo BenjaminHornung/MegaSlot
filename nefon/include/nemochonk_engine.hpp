@@ -16,6 +16,7 @@
 #include "nemochonk_runtime_lora.cuh"
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
+#include "nemochonk_lora_zero_qkv_hotswap.hpp"
 #include "nemochonk_gdp_wy_shadow.cuh"
 #include "nemochonk_lm_head_654_runtime.hpp"
 #include "nemochonk_dp_mtp_tree.hpp"
@@ -66,6 +67,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_aql_replay.hpp" // Wave-77B: AqlReplaySession facade (HSA parts guarded by NEFON_HAS_HSA_RUNTIME)
 #include "nemochonk_hugepage_pin.hpp" // Wave-79: opt-in 2-MiB THP/HugeTLB + MTYPE_NC pinned 8M KV/IdxK pools
 #include "nemochonk_opticpak_runtime.hpp" // Wave-79/80: On-demand OpticPak 756x756 vision runtime (0 B permanent VRAM)
+#include "nemochonk_opticpak_logm_merge.hpp" // Wave-95: Invention X post-prefill NoPE-DSA +ln(m) KV merge (0 B when OFF)
 #include "nemochonk_omni_shm.hpp"         // Wave-80: Omni EmbedOverrideTable + OmniPrefillRequest + block digests
 #include "nemochonk_mflashkv_gpu.cuh"     // Wave-79/80: opt-in 4-way CLOCK pure-GPU VRAM KV cache inside d_vram_idx_slab_
 #include "nemochonk_lantern_hola_fas.hpp" // Wave-87 T3: opt-in Lantern-HOLA-FAS (GDP-H3 surprise + M18-2 u_l + Lantern)
@@ -1730,6 +1732,40 @@ public:
     const std::vector<LoRAPhaseGate>& runtime_lora_phase_gates() const noexcept { return runtime_lora_phase_gates_; }
     LoRAPhaseGate runtime_lora_phase_gate(const std::string& name) const noexcept;
     size_t runtime_lora_vram_bytes() const noexcept { return runtime_lora_vram_bytes_; }
+    // Wave-95 (Invention AH): Zero-QKV cartridge hot-swap KV preservation (default OFF).
+    bool zero_qkv_kv_preserve_enabled() const noexcept { return zero_qkv_policy_.enabled; }
+    int lora_hotswap_tail_tokens() const noexcept { return zero_qkv_policy_.tail_tokens; }
+    float lora_hotswap_max_norm() const noexcept { return static_cast<float>(zero_qkv_policy_.max_norm_threshold); }
+    bool last_lora_swap_preserved_kv() const noexcept {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return zero_qkv_last_swap_preserved_kv_;
+    }
+    size_t last_lora_swap_preserved_tokens() const noexcept {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return zero_qkv_last_swap_preserved_tokens_;
+    }
+    uint64_t zero_qkv_hotswap_hits() const noexcept {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return zero_qkv_hotswap_hits_;
+    }
+    uint64_t zero_qkv_hotswap_rejects() const noexcept {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return zero_qkv_hotswap_rejects_;
+    }
+    bool runtime_lora_zero_qkv_certified(const std::string& name) const noexcept {
+        if (!zero_qkv_certs_ready_) return false;
+        if (name.empty()) {
+            return !runtime_lora_zero_qkv_certs_.empty() &&
+                   runtime_lora_zero_qkv_certs_[0].certified &&
+                   slot0_qkv_leak_free_ && slot1_qkv_leak_free_;
+        }
+        auto it = runtime_lora_index_.find(name);
+        if (it == runtime_lora_index_.end()) return false;
+        const size_t idx = static_cast<size_t>(it->second);
+        return idx < runtime_lora_zero_qkv_certs_.size() &&
+               runtime_lora_zero_qkv_certs_[idx].certified &&
+               slot0_qkv_leak_free_ && slot1_qkv_leak_free_;
+    }
     bool has_decensor_loaded() const noexcept { return decensor_gpu_.is_uploaded(); }
     bool has_decensor() const noexcept { return decensor_gpu_.is_uploaded() && decensor_cfg_.is_enabled(); }
     // Wave-79/80: On-demand OpticPak 756x756 Vision Runtime (0 B permanent VRAM).
@@ -3553,6 +3589,70 @@ private:
         const int64_t* tokens,
         int max_restore_tokens,
         const std::vector<Hash128>* omni_digests = nullptr);
+    int restore_longest_prefix_impl(
+        const int64_t* tokens,
+        int max_restore_tokens,
+        const std::vector<Hash128>* omni_digests,
+        const Hash128* seed_override,
+        const Hash128* state_override,
+        uint64_t v4_cid_override,
+        bool use_v4_cid_override,
+        bool is_zero_qkv_override);
+    double lookup_zero_qkv_pair_diff_norm(int idx_a, int idx_b) const noexcept {
+        if (idx_a == idx_b) return 0.0;
+        if (idx_a == 0 && idx_b > 0 && size_t(idx_b) < runtime_lora_zero_qkv_certs_.size()) {
+            return runtime_lora_zero_qkv_certs_[size_t(idx_b)].max_norm;
+        }
+        if (idx_b == 0 && idx_a > 0 && size_t(idx_a) < runtime_lora_zero_qkv_certs_.size()) {
+            return runtime_lora_zero_qkv_certs_[size_t(idx_a)].max_norm;
+        }
+        const int lo = std::min(idx_a, idx_b);
+        const int hi = std::max(idx_a, idx_b);
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(lo)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(hi));
+        auto it = runtime_lora_pair_diff_norms_.find(key);
+        return (it != runtime_lora_pair_diff_norms_.end()) ? it->second : -1.0;
+    }
+    bool zero_qkv_pair_allowed(
+        int owner_idx,
+        int target_idx,
+        int owner_v4_depth,
+        int cur_v4_depth,
+        uint64_t owner_v4_cid,
+        uint64_t cur_v4_cid,
+        double& out_pair_diff,
+        const char** out_reason = nullptr) const noexcept
+    {
+        out_pair_diff = -1.0;
+        if (!zero_qkv_policy_.enabled || !zero_qkv_certs_ready_) {
+            if (out_reason) *out_reason = zero_qkv_policy_.enabled ? "missing_qkv_scan" : "disabled";
+            return false;
+        }
+        if (owner_idx < 0 || target_idx < 0 ||
+            size_t(owner_idx) >= runtime_lora_zero_qkv_certs_.size() ||
+            size_t(target_idx) >= runtime_lora_zero_qkv_certs_.size()) {
+            if (out_reason) *out_reason = "missing_qkv_scan";
+            return false;
+        }
+        if (v4_loop_enabled_ && v4_prefix_cache_enabled_ && owner_v4_cid != cur_v4_cid) {
+            if (out_reason) *out_reason = "v4_depth_changed";
+            return false;
+        }
+        const double pair_diff = lookup_zero_qkv_pair_diff_norm(owner_idx, target_idx);
+        if (pair_diff < 0.0) {
+            if (out_reason) *out_reason = "pair_diff_unavailable";
+            return false;
+        }
+        out_pair_diff = pair_diff;
+        const bool fixed_ok = slot0_qkv_leak_free_ && slot1_qkv_leak_free_;
+        const auto dec = zero_qkv::evaluate_hotswap_pair(
+            runtime_lora_zero_qkv_certs_[size_t(owner_idx)],
+            runtime_lora_zero_qkv_certs_[size_t(target_idx)],
+            owner_v4_depth, cur_v4_depth,
+            zero_qkv_policy_, pair_diff, fixed_ok);
+        if (out_reason) *out_reason = dec.reason;
+        return dec.eligible;
+    }
     struct CommittedMediaSpan;
     int restore_hot_tail_snapshot(
         const int64_t* tokens,
@@ -3635,6 +3735,26 @@ private:
     Hash128 active_prefix_adapter_hash_{};
     Hash128 last_prefix_adapter_hash_{};
     size_t runtime_lora_vram_bytes_ = 0;
+
+    // Wave-95 (Invention AH): Zero-QKV cartridge hot-swap KV preservation state.
+    zero_qkv::ZeroQkvHotswapPolicy zero_qkv_policy_{};
+    bool zero_qkv_certs_ready_ = false;
+    bool slot0_qkv_leak_free_ = true;
+    bool slot1_qkv_leak_free_ = true;
+    std::vector<zero_qkv::ZeroQkvHotswapCert> runtime_lora_zero_qkv_certs_;
+    std::unordered_map<uint64_t, double> runtime_lora_pair_diff_norms_;
+    bool zero_qkv_hotswap_pending_ = false;
+    bool zero_qkv_trunk_owner_valid_ = false;
+    int zero_qkv_owner_lora_idx_ = 0;
+    LoRAPhaseGate zero_qkv_owner_phase_ = LoRAPhaseGate::All;
+    Hash128 zero_qkv_owner_prefix_seed_{};
+    Hash128 zero_qkv_owner_prefix_state_{};
+    uint64_t zero_qkv_owner_v4_class_id_u64_ = 0ULL;
+    int zero_qkv_owner_v4_depth_ = 1;
+    bool zero_qkv_last_swap_preserved_kv_ = false;
+    size_t zero_qkv_last_swap_preserved_tokens_ = 0;
+    uint64_t zero_qkv_hotswap_hits_ = 0;
+    uint64_t zero_qkv_hotswap_rejects_ = 0;
 
     // 3-Slot Stacking: Slot 0 (OPSDC reversible) + Slot 1 (Living Core delta_t) + Slot 2 (Hot-Pool)
     bool has_slot0_ = false;
@@ -5865,6 +5985,41 @@ private:
     std::vector<Hash128> history_omni_digests_;
     std::vector<CommittedMediaSpan> history_media_spans_;
     std::vector<Hash128> last_prefix_omni_digests_;
+
+    // ---- Wave-95 (Invention X): OpticPak Post-Prefill NoPE-DSA +ln(m) KV Merge (0 B when OFF) ----
+    void init_opticpak_logm_if_enabled();
+    void release_opticpak_logm() noexcept;
+    void clear_opticpak_logm_state_async() noexcept;
+    void apply_opticpak_logm_kv_merge_post_prefill(
+        const int64_t* tokens,
+        int n_tokens,
+        const omni::EmbedOverrideTable* mm_overrides,
+        int prefill_start_pos,
+        int prefill_end_pos);
+    const float* kv_logm_bias_layer(int qo) const noexcept {
+        return (kv_logm_has_active_merges_ && d_kv_logm_bias_ != nullptr && qo >= 0 && qo < cfg_.num_dsa_layers)
+            ? (d_kv_logm_bias_ + size_t(qo) * size_t(kv_logm_bias_row_cap_))
+            : nullptr;
+    }
+    const int32_t* kv_logm_canon_layer(int qo) const noexcept {
+        return (kv_logm_has_active_merges_ && d_kv_logm_canon_ != nullptr && qo >= 0 && qo < cfg_.num_dsa_layers)
+            ? (d_kv_logm_canon_ + size_t(qo) * size_t(kv_logm_bias_row_cap_))
+            : nullptr;
+    }
+    bool opticpak_logm_kv_merge_enabled_ = false;
+    double opticpak_logm_delta_ = ::hf::nemochonk::opticpak_logm::kDefaultEnvDelta;
+    bool kv_logm_has_active_merges_ = false;
+    bool kv_logm_buffers_clean_ = true;
+    bool kv_logm_skip_warned_ = false;
+    int kv_logm_bias_row_cap_ = 0;
+    float* d_kv_logm_bias_ = nullptr;
+    int32_t* d_kv_logm_canon_ = nullptr;
+    size_t kv_logm_bias_bytes_ = 0;
+    size_t kv_logm_canon_bytes_ = 0;
+    uint64_t kv_logm_merged_frames_ = 0;
+    uint64_t kv_logm_input_img_tokens_ = 0;
+    uint64_t kv_logm_kept_img_tokens_ = 0;
+    std::vector<int32_t> kv_logm_merged_span_starts_;
 
     // ---- Wave-87 T3: Lantern-HOLA-FAS state (0 B VRAM when NEFON_MFLASHKV_LANTERN_HOLA_FAS=0) ----
     void init_lantern_hola_fas_if_enabled();

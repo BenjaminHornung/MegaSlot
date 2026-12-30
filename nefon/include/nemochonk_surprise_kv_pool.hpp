@@ -49,17 +49,158 @@ namespace nemochonk {
 namespace surprise_kv {
 
 // Compile-time pin to W87-T3 Lantern-HOLA-FAS Theorem 15 meta_l contract (0 B delta).
-inline constexpr uint32_t kMetaHolaPinBit      = 10u;
-inline constexpr uint32_t kMetaHolaPinWordMask = 0x00000400u;
+//   [31:14] epoch         (18 bits: 0..262,143)
+//   [13:12] fas_q3_hi     ( 2 bits: bit 13 preserves Lantern clock_tier_2bit fas_hi >= 4)
+//   [11]    k8v8_resident ( 1 bit : K8V8 side-pool residency; borrows fas_q3 LSB
+//                           so hola_pin [10] is NEVER cleared on ring eviction!)
+//   [10]    hola_pin      ( 1 bit : Lantern-HOLA-FAS Tier-1 BOS/needle anchor pin)
+//   [9:1]   step_stamp    ( 9 bits: 0..511)
+//   [0]     ref           ( 1 bit : CLOCK reference bit)
+inline constexpr uint32_t kMetaRefBitShift       = 0u;
+inline constexpr uint32_t kMetaStepShift         = 1u;
+inline constexpr uint32_t kMetaHolaPinBit        = 10u;
+inline constexpr uint32_t kMetaHolaPinWordMask   = 0x00000400u;
+inline constexpr uint32_t kMetaK8V8ResidentBit   = 11u;
+inline constexpr uint32_t kMetaK8V8ResidentMask  = 1u << kMetaK8V8ResidentBit; // 0x00000800u
+inline constexpr uint32_t kMetaFasQ3HiShift      = 12u;
+inline constexpr uint32_t kMetaFasQ3HiMask       = 0x00000003u;
+inline constexpr uint32_t kMetaFasQ3Shift        = 11u;
+inline constexpr uint32_t kMetaFasQ3Mask         = 0x00000007u;
+inline constexpr uint32_t kMetaEpochShift        = 14u;
+inline constexpr uint32_t kMetaEpochMask         = 0x0003FFFFu;
 static_assert(kMetaHolaPinBit == hf::nemochonk::lantern_hola_fas::kMetaPinShift,
               "kMetaHolaPinBit must match W87-T3 kMetaPinShift (10)");
 static_assert(kMetaHolaPinWordMask == hf::nemochonk::lantern_hola_fas::kMetaPinBit,
               "kMetaHolaPinWordMask must match W87-T3 kMetaPinBit (0x00000400u)");
+static_assert(kMetaK8V8ResidentBit != kMetaHolaPinBit,
+              "kMetaK8V8ResidentBit (11) must stay disjoint from kMetaHolaPinBit (10)");
+static_assert((kMetaK8V8ResidentMask & kMetaHolaPinWordMask) == 0u,
+              "k8v8_resident mask must never overlap hola_pin mask");
+static_assert(kMetaFasQ3HiShift == kMetaK8V8ResidentBit + 1u,
+              "fas_q3_hi must occupy [13:12] immediately above k8v8_resident [11]");
 
-inline constexpr uint32_t kNoSideSlot        = 0xFFFFFFFFu;
-inline constexpr uint64_t kProViiHbm2CapBytes = 16106127360ULL; // 15.0 GiB exact
-inline constexpr float    kDefaultQuantileLr = 0.05f;
-inline constexpr float    kDefaultTauFloor   = 1e-4f;
+inline constexpr uint32_t kNoSideSlot                       = 0xFFFFFFFFu;
+inline constexpr uint32_t kInvalidSlot                      = kNoSideSlot;
+inline constexpr uint32_t kEmptyRowKey                      = kNoSideSlot;
+inline constexpr uint32_t kMaxRowIdx                        = 0x07FFFFFFu; // matches mFlashKV 27-bit row tag
+inline constexpr uint32_t kBaseK4V2Bytes                    = 240u;
+inline constexpr uint32_t kUniformK4V4Bytes                 = 304u;
+inline constexpr uint32_t kPromotedK8V8Bytes                = 576u;
+inline constexpr uint32_t kIndexerInt4Bytes                 = 72u;
+inline constexpr uint32_t kDeltaK8V8Bytes                   = kPromotedK8V8Bytes - kBaseK4V2Bytes; // 336u
+inline constexpr uint32_t kDefaultSidePoolIndexBytesPerSlot = 20u; // 2x4B keys + 2x4B slots + 4B slot_to_row
+inline constexpr uint64_t kProViiHbm2CapBytes               = 16106127360ULL; // 15.0 GiB exact
+inline constexpr float    kDefaultQuantileLr                = 0.05f;
+inline constexpr float    kDefaultTauFloor                  = 1e-4f;
+
+enum class SidePoolStorageMode : uint8_t {
+    DualAdditive576B  = 0, // Untouched 240 B base + additive 576 B K8V8 side-pool + hash table overhead
+    ResidualDelta336B = 1, // 240 B base + 336 B high-bit residual delta side-pool (Lean Y1 replacement law)
+};
+
+// meta_l[10] hola_pin & meta_l[11] k8v8_resident helpers (host + device)
+SKV_HD constexpr bool meta_is_hola_pinned(uint32_t meta_word) noexcept {
+    return (meta_word & kMetaHolaPinWordMask) != 0u;
+}
+SKV_HD constexpr uint32_t meta_set_hola_pin(uint32_t meta_word, bool pinned) noexcept {
+    return pinned ? (meta_word | kMetaHolaPinWordMask) : (meta_word & ~kMetaHolaPinWordMask);
+}
+SKV_HD constexpr bool meta_is_k8v8_resident(uint32_t meta_word) noexcept {
+    return (meta_word & kMetaK8V8ResidentMask) != 0u;
+}
+SKV_HD constexpr uint32_t meta_set_k8v8_resident(uint32_t meta_word, bool resident) noexcept {
+    return resident ? (meta_word | kMetaK8V8ResidentMask) : (meta_word & ~kMetaK8V8ResidentMask);
+}
+
+// Device-safe hash helper (splitmix32 finalizer) & POD SidePoolDeviceView (e8fda8a P1-8)
+SKV_HD constexpr uint32_t hash_row_idx(uint32_t x) noexcept {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+struct SidePoolDeviceView {
+    const uint32_t* keys       = nullptr;
+    const uint32_t* slots      = nullptr;
+    uint32_t        table_mask = 0u;
+};
+
+SKV_HD bool device_lookup(
+    const SidePoolDeviceView& view,
+    uint32_t row_idx,
+    uint32_t* slot_out = nullptr) noexcept
+{
+    if (view.keys == nullptr || view.slots == nullptr || view.table_mask == 0u ||
+        row_idx > kMaxRowIdx) {
+        return false;
+    }
+    uint32_t idx = hash_row_idx(row_idx) & view.table_mask;
+    for (uint32_t probe = 0u; ; ++probe) {
+        const uint32_t k = view.keys[idx];
+        if (k == kEmptyRowKey) {
+            return false;
+        }
+        if (k == row_idx) {
+            if (slot_out != nullptr) {
+                *slot_out = view.slots[idx];
+            }
+            return true;
+        }
+        if (probe == view.table_mask) {
+            return false;
+        }
+        idx = (idx + 1u) & view.table_mask;
+    }
+}
+
+// Fast path for Top-2048 GPU gather: rejects non-K8V8-resident rows via dedicated
+// meta_l[11] k8v8_resident bit without conflating Lantern-HOLA-FAS Tier-1 anchor bit [10].
+SKV_HD bool device_lookup_with_meta(
+    const SidePoolDeviceView& view,
+    uint32_t row_idx,
+    uint32_t meta_word,
+    uint32_t* slot_out = nullptr) noexcept
+{
+    if (!meta_is_k8v8_resident(meta_word)) {
+        return false;
+    }
+    return device_lookup(view, row_idx, slot_out);
+}
+
+// Scalar Y4 GDP-H3 Frobenius innovation helpers (e8fda8a parity)
+SKV_HD constexpr float gdp_h3_frobenius_innovation_sq(
+    float beta,
+    float resid_norm_sq) noexcept
+{
+    return (beta * beta) * resid_norm_sq;
+}
+SKV_HD constexpr double gdp_h3_frobenius_innovation_sq_f64(
+    double beta,
+    double resid_norm_sq) noexcept
+{
+    return (beta * beta) * resid_norm_sq;
+}
+SKV_HD constexpr float gdp_h3_frobenius_innovation_sq_general(
+    float beta,
+    float resid_norm_sq,
+    float k_norm_sq) noexcept
+{
+    return (beta * beta) * resid_norm_sq * k_norm_sq;
+}
+SKV_HD constexpr uint64_t side_pool_bytes_per_slot(
+    SidePoolStorageMode mode,
+    uint64_t b_lo_bytes = kBaseK4V2Bytes,
+    uint64_t b_hi_bytes = kPromotedK8V8Bytes,
+    uint64_t index_overhead_bytes_per_slot = kDefaultSidePoolIndexBytesPerSlot) noexcept
+{
+    if (mode == SidePoolStorageMode::ResidualDelta336B) {
+        return (b_hi_bytes > b_lo_bytes) ? (b_hi_bytes - b_lo_bytes) : 0u;
+    }
+    return b_hi_bytes + index_overhead_bytes_per_slot;
+}
 
 // ----------------------------------------------------------------------------
 // Host + Device: exact GDP-H3 Frobenius innovation identity from
@@ -255,22 +396,36 @@ struct SurpriseKVConfig {
     std::vector<int> preceding_gdp_block_indices;
     bool             loaded = false;
     bool             enabled = false;
+
+    SidePoolStorageMode storage_mode() const noexcept {
+        return residual_replacement_mode
+            ? SidePoolStorageMode::ResidualDelta336B
+            : SidePoolStorageMode::DualAdditive576B;
+    }
+    void set_storage_mode(SidePoolStorageMode mode) noexcept {
+        residual_replacement_mode = (mode == SidePoolStorageMode::ResidualDelta336B);
+    }
+    uint64_t promoted_bytes_per_slot(
+        uint64_t index_overhead_bytes_per_slot = kDefaultSidePoolIndexBytesPerSlot) const noexcept {
+        return side_pool_bytes_per_slot(storage_mode(), b_lo_bytes, b_hi_bytes, index_overhead_bytes_per_slot);
+    }
 };
 
 struct Hbm2BudgetReport {
-    uint64_t slots_per_layer = 0;
-    uint64_t base_k4v2_bytes = 0;
-    uint64_t upgrade_bytes = 0;
-    uint64_t total_bytes = 0;
-    int64_t  headroom_bytes = 0;
-    uint64_t uniform_k4v4_bytes = 0;
-    uint64_t all_k8v8_bytes = 0;
-    uint64_t dual_storage_total_bytes = 0;
-    uint64_t side_pool_index_table_total_bytes = 0;
-    bool     fits_hbm2 = false;
-    bool     dual_storage_fits_hbm2 = false;
-    bool     uniform_k4v4_rejected = false;
-    bool     all_k8v8_rejected = false;
+    uint64_t            slots_per_layer = 0;
+    uint64_t            base_k4v2_bytes = 0;
+    uint64_t            upgrade_bytes = 0;
+    uint64_t            total_bytes = 0;
+    int64_t             headroom_bytes = 0;
+    uint64_t            uniform_k4v4_bytes = 0;
+    uint64_t            all_k8v8_bytes = 0;
+    uint64_t            dual_storage_total_bytes = 0;
+    uint64_t            side_pool_index_table_total_bytes = 0;
+    SidePoolStorageMode storage_mode = SidePoolStorageMode::ResidualDelta336B;
+    bool                fits_hbm2 = false;
+    bool                dual_storage_fits_hbm2 = false;
+    bool                uniform_k4v4_rejected = false;
+    bool                all_k8v8_rejected = false;
 };
 
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
@@ -349,6 +504,7 @@ inline bool validate_hbm2_budget_fail_closed(
 {
     err.clear();
     Hbm2BudgetReport rep{};
+    rep.storage_mode = cfg.storage_mode();
     auto finish = [&](bool ok) {
         if (out_report != nullptr) *out_report = rep;
         return ok;
@@ -787,11 +943,61 @@ public:
             e.row_idx = kNoSideSlot;
             e.side_slot = kNoSideSlot;
         }
+        std::fill(keys_pod_.begin(), keys_pod_.end(), kEmptyRowKey);
+        std::fill(slots_pod_.begin(), slots_pod_.end(), kInvalidSlot);
+        std::fill(slot_to_row_.begin(), slot_to_row_.end(), kEmptyRowKey);
         size_ = 0u;
+        ring_count_ = 0u;
+        ring_cursor_ = 0u;
+        evictions_ = 0u;
     }
 
     static bool has_hola_pin(uint32_t meta_l) noexcept {
-        return (meta_l & kMetaHolaPinWordMask) != 0u;
+        return meta_is_hola_pinned(meta_l);
+    }
+
+    static bool has_k8v8_resident(uint32_t meta_l) noexcept {
+        return meta_is_k8v8_resident(meta_l);
+    }
+
+    // Configures optional tombstone-free FIFO ring eviction over `pool_capacity` slots.
+    // Eviction clears ONLY meta_l[11] (k8v8_resident) — NEVER meta_l[10] (Lantern hola_pin).
+    void configure_ring(
+        uint32_t pool_capacity,
+        uint32_t base_row_bytes = kBaseK4V2Bytes,
+        uint32_t side_row_bytes = kPromotedK8V8Bytes)
+    {
+        init(pool_capacity);
+        pool_capacity_ = pool_capacity;
+        base_row_bytes_ = base_row_bytes;
+        side_row_bytes_ = side_row_bytes;
+        ring_count_ = 0u;
+        ring_cursor_ = 0u;
+        evictions_ = 0u;
+        if (pool_capacity_ == 0u) {
+            keys_pod_.clear();
+            slots_pod_.clear();
+            slot_to_row_.clear();
+        } else {
+            keys_pod_.assign(table_.size(), kEmptyRowKey);
+            slots_pod_.assign(table_.size(), kInvalidSlot);
+            slot_to_row_.assign(pool_capacity_, kEmptyRowKey);
+        }
+    }
+
+    uint32_t ring_capacity() const noexcept { return pool_capacity_; }
+    uint64_t eviction_count() const noexcept { return evictions_; }
+    uint64_t side_pool_byte_offset(uint32_t slot) const noexcept {
+        return static_cast<uint64_t>(slot) * static_cast<uint64_t>(side_row_bytes_);
+    }
+    uint32_t row_at_slot(uint32_t slot) const noexcept {
+        return (slot < ring_count_) ? slot_to_row_[slot] : kEmptyRowKey;
+    }
+    SidePoolDeviceView device_view() const noexcept {
+        if (keys_pod_.empty() || slots_pod_.empty()) {
+            return SidePoolDeviceView{};
+        }
+        return SidePoolDeviceView{keys_pod_.data(), slots_pod_.data(), static_cast<uint32_t>(mask_)};
     }
 
     bool insert(uint32_t row_idx, uint32_t side_slot) noexcept {
@@ -801,12 +1007,17 @@ public:
             auto& e = table_[idx];
             if (e.row_idx == row_idx) {
                 e.side_slot = side_slot;
+                if (!keys_pod_.empty()) slots_pod_[idx] = side_slot;
                 return true;
             }
             if (e.row_idx == kNoSideSlot) {
                 if ((size_ + 1u) * 2u > table_.size()) return false; // keep load <= 0.5
                 e.row_idx = row_idx;
                 e.side_slot = side_slot;
+                if (!keys_pod_.empty()) {
+                    keys_pod_[idx] = row_idx;
+                    slots_pod_[idx] = side_slot;
+                }
                 ++size_;
                 return true;
             }
@@ -832,6 +1043,65 @@ public:
         return lookup(row_idx);
     }
 
+    // Dedicated meta_l[11] k8v8_resident guarded fast-path (e8fda8a P1-8):
+    // rejects non-K8V8-resident rows without conflating meta_l[10] hola_pin.
+    uint32_t lookup_k8v8_guarded(uint32_t row_idx, uint32_t meta_l) const noexcept {
+        if (!has_k8v8_resident(meta_l) || row_idx > kMaxRowIdx) return kNoSideSlot;
+        return lookup(row_idx);
+    }
+
+    // Inserts or promotes `row_idx` into a contiguous K8V8 pool slot.
+    // On ring eviction, deletes the victim via tombstone-free backward shift,
+    // writes `evicted_row_out`, and clears ONLY bit 11 (k8v8_resident) on
+    // `evicted_meta_word_opt` — NEVER clearing bit 10 (Lantern hola_pin).
+    uint32_t insert_or_promote(
+        uint32_t row_idx,
+        uint32_t* meta_word_opt = nullptr,
+        uint32_t* evicted_row_out = nullptr,
+        uint32_t* evicted_meta_word_opt = nullptr) noexcept
+    {
+        if (pool_capacity_ == 0u || row_idx == kEmptyRowKey || row_idx > kMaxRowIdx) {
+            return kInvalidSlot;
+        }
+        if (evicted_row_out != nullptr) {
+            *evicted_row_out = kEmptyRowKey;
+        }
+
+        const uint32_t existing = lookup(row_idx);
+        if (existing != kNoSideSlot) {
+            if (meta_word_opt != nullptr) {
+                *meta_word_opt = meta_set_k8v8_resident(*meta_word_opt, true);
+            }
+            return existing;
+        }
+
+        uint32_t slot = kInvalidSlot;
+        if (ring_count_ < pool_capacity_) {
+            slot = ring_count_++;
+        } else {
+            slot = ring_cursor_;
+            ring_cursor_ = (ring_cursor_ + 1u) % pool_capacity_;
+            const uint32_t victim_row = slot_to_row_[slot];
+            (void)erase(victim_row);
+            ++evictions_;
+            if (evicted_row_out != nullptr) {
+                *evicted_row_out = victim_row;
+            }
+            if (evicted_meta_word_opt != nullptr) {
+                *evicted_meta_word_opt = meta_set_k8v8_resident(*evicted_meta_word_opt, false);
+            }
+        }
+
+        slot_to_row_[slot] = row_idx;
+        if (!insert(row_idx, slot)) {
+            return kInvalidSlot;
+        }
+        if (meta_word_opt != nullptr) {
+            *meta_word_opt = meta_set_k8v8_resident(*meta_word_opt, true);
+        }
+        return slot;
+    }
+
     // Backward-shift deletion avoids tombstones so probe chains stay short indefinitely.
     bool erase(uint32_t row_idx) noexcept {
         if (table_.empty() || row_idx == kNoSideSlot) return false;
@@ -851,12 +1121,20 @@ public:
                 : (home > hole || home <= cur);
             if (!cur_between) {
                 table_[hole] = table_[cur];
+                if (!keys_pod_.empty()) {
+                    keys_pod_[hole] = table_[cur].row_idx;
+                    slots_pod_[hole] = table_[cur].side_slot;
+                }
                 hole = cur;
             }
             cur = (cur + 1u) & mask_;
         }
         table_[hole].row_idx = kNoSideSlot;
         table_[hole].side_slot = kNoSideSlot;
+        if (!keys_pod_.empty()) {
+            keys_pod_[hole] = kEmptyRowKey;
+            slots_pod_[hole] = kInvalidSlot;
+        }
         --size_;
         return true;
     }
@@ -867,17 +1145,21 @@ public:
 
 private:
     static uint32_t hash_row(uint32_t x) noexcept {
-        x ^= x >> 16;
-        x *= 0x7FEB352Du;
-        x ^= x >> 15;
-        x *= 0x846CA68Bu;
-        x ^= x >> 16;
-        return x;
+        return hash_row_idx(x);
     }
 
-    std::vector<Entry> table_;
-    size_t mask_ = 0u;
-    size_t size_ = 0u;
+    std::vector<Entry>    table_;
+    std::vector<uint32_t> keys_pod_;
+    std::vector<uint32_t> slots_pod_;
+    std::vector<uint32_t> slot_to_row_;
+    size_t                mask_ = 0u;
+    size_t                size_ = 0u;
+    uint32_t              pool_capacity_ = 0u;
+    uint32_t              base_row_bytes_ = kBaseK4V2Bytes;
+    uint32_t              side_row_bytes_ = kPromotedK8V8Bytes;
+    uint32_t              ring_count_ = 0u;
+    uint32_t              ring_cursor_ = 0u;
+    uint64_t              evictions_ = 0u;
 };
 
 #endif // CPU-only policy / SidePoolIndex

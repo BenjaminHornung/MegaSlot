@@ -784,7 +784,10 @@ int main(int argc, char** argv) {
                     std::memcpy(shm_qo_ptr + rsp.payload_offset,
                                 qo_rsp_host + rsp.payload_offset, rsp.payload_bytes);
                 }
-                while (!rsp_ring->try_push(rsp)) cpu_pause();
+                while (!rsp_ring->try_push(rsp)) {
+                    if (g_stop_requested.load(std::memory_order_acquire)) return;
+                    cpu_pause();
+                }
                 ++gpu_rsp_head;
             }
         };
@@ -804,7 +807,10 @@ int main(int argc, char** argv) {
                     bad.layer = cmd.layer;
                     bad.status = static_cast<uint32_t>(Pro7Status::BadDesc);
                     sign_rsp(bad);
-                    while (!rsp_ring->try_push(bad)) cpu_pause();
+                    while (!rsp_ring->try_push(bad)) {
+                        if (g_stop_requested.load(std::memory_order_acquire)) break;
+                        cpu_pause();
+                    }
                     continue;
                 }
                 // W94-T1 P1-3: enforce gpu_cmd_head backpressure so we never overwrite unread mailbox slots.
@@ -828,7 +834,10 @@ int main(int argc, char** argv) {
                         err_rsp.layer = cmd.layer;
                         err_rsp.status = static_cast<uint32_t>(Pro7Status::InternalErr);
                         sign_rsp(err_rsp);
-                        while (!rsp_ring->try_push(err_rsp)) cpu_pause();
+                        while (!rsp_ring->try_push(err_rsp)) {
+                            if (g_stop_requested.load(std::memory_order_acquire)) break;
+                            cpu_pause();
+                        }
                         continue;
                     }
                 } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk ||

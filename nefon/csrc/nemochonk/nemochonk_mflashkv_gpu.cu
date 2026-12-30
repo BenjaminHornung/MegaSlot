@@ -1963,11 +1963,27 @@ void lhf_write_through_kernel(
             uint32_t eff_fas = fas_q3;
             uint32_t eff_pin = new_pin;
             uint32_t old_pin = 0u;
+            // Wave-95 Part A (e8fda8a): when Surprise-KV RM quantile mode is active, reserve
+            // meta_l[11] exclusively for k8v8_resident while keeping fas_q3_hi [13:12] and
+            // hola_pin [10] untouched (default legacy W87-T3 path stays 100% bit-identical).
+            uint32_t skv_fas_q3 = fas_q3;
+            uint32_t old_res_bit = 0u;
+            const bool skv_reserve_bit11 = (st != nullptr && surprise_kv::rm_quantile_enabled(*st));
+            if (skv_reserve_bit11) {
+                skv_fas_q3 = fas_q3 & ~1u;
+                if (t0 == expected_tag && meta_epoch18(m0) == cur_epoch) old_res_bit = meta_fas_q3(m0) & 1u;
+                else if (t1 == expected_tag && meta_epoch18(m1) == cur_epoch) old_res_bit = meta_fas_q3(m1) & 1u;
+                else if (t2 == expected_tag && meta_epoch18(m2) == cur_epoch) old_res_bit = meta_fas_q3(m2) & 1u;
+                else if (t3 == expected_tag && meta_epoch18(m3) == cur_epoch) old_res_bit = meta_fas_q3(m3) & 1u;
+            }
             const uint32_t victim = lhf_select_victim_regs(
                 t0, t1, t2, t3, m0, m1, m2, m3, hand,
                 expected_tag, cur_epoch, cur_step,
-                fas_q3, new_pin, alpha_q8, pin_cap_per_set,
+                skv_fas_q3, new_pin, alpha_q8, pin_cap_per_set,
                 already, eff_fas, eff_pin, demoted, old_pin);
+            if (skv_reserve_bit11) {
+                eff_fas = (eff_fas & ~1u) | (already ? old_res_bit : 0u);
+            }
             meta_l[line_base + 0] = m0; meta_l[line_base + 1] = m1;
             meta_l[line_base + 2] = m2; meta_l[line_base + 3] = m3;
             clock_l[set_idx] = hand;

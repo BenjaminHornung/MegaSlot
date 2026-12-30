@@ -18,6 +18,7 @@
 #include "nemochonk_omni_shm.hpp"
 #include "nemochonk_multiplicity_kv.hpp"   // Wave-77B: MultiplicityShadowConfig for the opt-in shadow telemetry
 #include "nemochonk_specdepth_policy.hpp"  // Wave-92 Part A: Entropy-Coupled-SpecDepth (#7)
+#include "nemochonk_dual_knob_allocator.hpp"  // Wave-95 Part B: Dual-Knob Compute Allocator (AB)
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -1920,6 +1921,23 @@ public:
     }
     void fill_row_masks(const int32_t* drafts, int K, uint32_t* masks, int stride_words) {
         (void)spec_grammar::plan_rows(*grammar_, drafts, K, masks, stride_words);
+    }
+    // Wave-95 (Invention AD): inspect up to `budget` consecutive H=0 forced tokens while
+    // leaving the automaton state untouched (guaranteed Checkpoint restore).
+    template <typename BarrierPred>
+    spec_grammar::ForcedRunResult collect_forced_run(
+        int budget,
+        int vocab_limit,
+        int32_t banned_tok,
+        int32_t banned_tok2,
+        bool mask_reserved_992_995,
+        BarrierPred&& is_barrier,
+        std::vector<uint32_t>& scratch_mask)
+    {
+        if (!can_speculate()) return {};
+        return spec_grammar::collect_forced_run(
+            *grammar_, budget, vocab_limit, banned_tok, banned_tok2, mask_reserved_992_995,
+            std::forward<BarrierPred>(is_barrier), scratch_mask);
     }
 
 private:
@@ -10900,6 +10918,8 @@ private:
     MultKvShadowTelemetry mult_kv_shadow_{false};
     // Wave-92 Part A: Entropy-Coupled-SpecDepth policy & route counters (default OFF, 0 B VRAM).
     specdepth::SpecDepthPolicy specdepth_policy_{};
+    // Wave-95 Part B: Invention AB Dual-Knob Compute Allocator (default OFF, 0 B VRAM).
+    dual_knob::DualKnobLoadedPolicy dual_knob_policy_{};
     std::atomic<uint64_t> specdepth_easy_rounds_{0};
     std::atomic<uint64_t> specdepth_med_rounds_{0};
     std::atomic<uint64_t> specdepth_hard_m4_rounds_{0};

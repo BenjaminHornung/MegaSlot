@@ -1462,7 +1462,10 @@ void launch_dsa_sparse_mqa_k4v2(
     const float* d_head_alpha = nullptr,
     bool eden_unbiased = false,
     uint32_t layer_idx = 0,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const float* d_kv_logm_bias = nullptr,
+    const int32_t* d_kv_logm_canon = nullptr,
+    int kv_logm_cap = 0);
 
 // WP#12 Track 2: merge two partial MQA outputs still in rotated WHT-256 space, then apply one
 // inverse WHT-256 (1/16) into o_out. Inputs/outputs: O [B, n_heads, 256], m/l [B, n_heads].
@@ -1611,6 +1614,16 @@ void launch_dsa_sparse_mqa_fp8_dpos(
     const int32_t* d_slot_phys_base = nullptr,
     int kv_row_cap = 0);
 
+void launch_dsa_logm_canon_dedup_topk(
+    int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    const int32_t* d_kv_logm_canon,
+    int past_len,
+    const int32_t* d_past_len,
+    int M, int topk_cap, int kv_logm_cap,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
     const uint8_t* kv_cache_bytes,
@@ -1630,7 +1643,10 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     const int32_t* d_slot_phys_base = nullptr,
     int kv_row_cap = 0,
     bool m1_fused_w89 = false,
-    int dig_cap_clamp = 0);
+    int dig_cap_clamp = 0,
+    const float* d_kv_logm_bias = nullptr,
+    const int32_t* d_kv_logm_canon = nullptr,
+    int kv_logm_cap = 0);
 
 // Wave-82 P07b: 1-warp NoPE-DSA Pointer-Copy Top-8 extractor (M=1, n_heads<=16, D=256, EDEN K4V2).
 void launch_dsa_sparse_mqa_k4v2_eden_str_dpos(

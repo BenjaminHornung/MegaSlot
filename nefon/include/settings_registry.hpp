@@ -1183,6 +1183,10 @@ inline const std::vector<Spec>& registry() {
                        "Wave-82: comma-separated WxH synthetic 24-bit BMP sizes for NEFON_OPTICPAK_BOOT_WARMUP=1 (default 1280x720)"),
         detail::mk_bool("NEFON_OPTICPAK_W90_TURBO", "0",
                         "Wave-90: opt-in direct gfx1100 BF16 WMMA GEMM (bypasses hipBLASLt/rocRoller 1.82s per-shape JIT & MT64x96 regression), fused W1+W3+SwiGLU, XOR-swizzled WMMA FlashAttn v2 (-2 KiB LDS, occ 5->6, 4x fewer write bank conflicts 16->4), and multi-viewport default warmup 640x360,1280x720,1280x800 (default 0, 0 B perm VRAM)"),
+        detail::mk_bool("NEFON_OPTICPAK_LOGM_KV_MERGE", "0",
+                        "Wave-95 (Invention X): opt-in post-prefill NoPE-DSA weighted-LogM +ln(m) KV merge on per-frame [IMG] spans (0 B extra VRAM and 0% change when 0; preserves 100% 2D grounding during trunk prefill)"),
+        detail::mk_float("NEFON_OPTICPAK_LOGM_DELTA", "0.05", 0.0, 0.25,
+                         "Wave-95 (Invention X): L2 merge tolerance delta for NEFON_OPTICPAK_LOGM_KV_MERGE=1 (0.0 = exact duplicate-patch lossless merge; registry range [0.0, 0.25], clamped to proven safe ceiling 0.05 at runtime)"),
         detail::mk_bool("NEFON_GDP_WY_SPLIT3_LEGACY", "0",
                         "Sprint-1A: revert GDP-WY prefill from single-plane FP16 WMMA + FP32 state back to legacy Split-FP16-3 (default 0)"),
         // ---- Wave-58 Phase A/B: Multi-CTA MoE plan, W2 IU8 fold, GDP-WY BT16, LoRA auto-INT8, V4 speed bridges, CH-DSG ----
@@ -1758,6 +1762,13 @@ inline const std::vector<Spec>& registry() {
                          "Wave-93 T1 (W93-R2-A): calibrated upper bound on ||h^(r=2) - h^(r=1)||_2 at post-Block-39 readout in [0.0, 20.0] (fail-closed 0.0 = never skips)"),
         detail::mk_bool("NEFON_LORA_BORN_USER_SCALE_NORM", "0",
                         "Wave-87 T2 (D3): opt-in user_scale-normalized Born-Rule gating when NEFON_LORA_BORN_RULE=1 so mixed r=32/r=40 rsLoRA cassettes receive exact requested user_scale mass (33.3%/33.3%/33.3% on :1/:1/:1; default 0 = legacy base*user)"),
+        // ---- Wave-95 (Invention AH): Zero-QKV LoRA Cartridge Hot-Swap KV Preservation ----
+        detail::mk_bool("NEFON_LORA_ZERO_QKV_KV_PRESERVE", "0",
+                        "Wave-95 (Invention AH): opt-in Zero-QKV LoRA cartridge hot-swap KV preservation (default 0 = full prefix invalidation)"),
+        detail::mk_int("NEFON_LORA_HOTSWAP_TAIL_TOKENS", "512", 64, 4096,
+                       "Wave-95 (Invention AH): trailing token window W re-prefilled under the new LoRA cartridge to refresh fast GDP-H3 heads (default 512, range 64..4096)"),
+        detail::mk_float("NEFON_LORA_HOTSWAP_MAX_NORM", "0.18", 0.01, 1.0,
+                         "Wave-95 (Invention AH): AH4 fail-closed spectral norm bound on w_s * max ||DeltaW||_2 (default 0.18, range 0.01..1.0)"),
         // ---- Wave-87 T3 registered runtime flag (opt-in, default 0) ----
         detail::mk_bool("NEFON_MFLASHKV_LANTERN_HOLA_FAS", "0",
                         "Wave-87 T3: opt-in Lantern-HOLA-FAS (GDP-H3 surprise Tier-1 needle pin + M18-2 u_l 3-bit FAS Priority-CLOCK in existing 32-bit meta_l [18+3+1+9+1, 0 B row delta]; default 0 = bit-identical legacy)"),
@@ -1774,6 +1785,14 @@ inline const std::vector<Spec>& registry() {
                         "Wave-92 Part A: allow SpecDepth dynamic depth overrides during persistent_mode (default 0 keeps persistent requests at full V4 depth)"),
         detail::mk_str("NEFON_SURPRISE_KV_POLICY_PATH", "", nullptr,
                        "Wave-92 Part B: path to Surprise-Escalated-KV policy JSON (surprise_kv_policy_p02_v1.json / p05; empty = OFF, 0 B base metadata delta, bit-identical W87-T3)"),
+        // ---- Wave-95 (Invention AD): Grammar-Forced Zero-Verify Speculative Packing ----
+        detail::mk_bool("NEFON_GRAMMAR_SPEC_PACK", "0",
+                        "Wave-95 (Invention AD): opt-in Mode-1 M=4 zero-graph grammar-forced speculative packing "
+                        "(skips MTP draft steps on H=0 forced grammar tokens, preserves TVD=0 exact grammar-masked "
+                        "DICE/greedy verify and rollback, 0 B VRAM, 0 new HIP graphs; default 0 = OFF)"),
+        // ---- Wave-95 Part B: Invention AB Dual-Knob Compute Allocator (default OFF, 0 B VRAM) ----
+        detail::mk_str("NEFON_DUAL_KNOB_POLICY_PATH", "", nullptr,
+                       "Wave-95 Part B: path to Dual-Knob Compute Allocator policy JSON (dual_knob_policy_v1.json; empty = OFF, 0 B VRAM, bit-identical legacy; alpha_wsp forced 0.0f until Schur-WSP cassette resident)"),
     };
     return reg;
 }

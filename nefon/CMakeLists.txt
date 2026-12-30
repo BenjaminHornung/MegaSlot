@@ -498,6 +498,14 @@ if(BUILD_TESTING)
     target_link_libraries(test_spec_grammar_cpu PRIVATE nefon_core)
     add_test(NAME spec_grammar_cpu COMMAND test_spec_grammar_cpu)
 
+    # Wave-95 (Invention AD): Grammar-Forced Zero-Verify Speculative Packing (CPU).
+    add_executable(test_w95_grammar_spec_pack_cpu tests/test_w95_grammar_spec_pack_cpu.cpp)
+    target_link_libraries(test_w95_grammar_spec_pack_cpu PRIVATE nefon_core)
+    target_compile_definitions(test_w95_grammar_spec_pack_cpu PRIVATE
+        SETTINGS_REGISTRY_PATH="${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp"
+        HTTP_SERVER_CPP_PATH="${CMAKE_CURRENT_SOURCE_DIR}/csrc/nemochonk/nemochonk_http_server.cpp")
+    add_test(NAME w95_grammar_spec_pack_cpu COMMAND test_w95_grammar_spec_pack_cpu)
+
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)
@@ -2135,6 +2143,16 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w92_surprise_kv_policy_cpu COMMAND test_w92_surprise_kv_policy_cpu)
 
+    # CPU-only: Wave-95 e8fda8a Surprise-KV bit-11, Dual-Knob AB, WY I$ & LoRA C=4 numeric golden suite.
+    add_executable(test_w95_e8fda8a_dualknob_lora_golden_cpu tests/test_w95_e8fda8a_dualknob_lora_golden_cpu.cpp)
+    target_include_directories(test_w95_e8fda8a_dualknob_lora_golden_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_options(test_w95_e8fda8a_dualknob_lora_golden_cpu PRIVATE
+        -Wno-unknown-pragmas -fno-strict-aliasing -ffp-contract=off)
+    add_test(NAME test_w95_e8fda8a_dualknob_lora_golden_cpu
+             COMMAND test_w95_e8fda8a_dualknob_lora_golden_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
     target_include_directories(test_w87_b4_hang_sid64_none_cpu PRIVATE
@@ -2266,6 +2284,20 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w94_lora_l0i_mtp_compose_cpu COMMAND test_w94_lora_l0i_mtp_compose_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # CPU-only: Wave-95 Track 2 (Invention AH) Zero-QKV LoRA cartridge hot-swap KV preservation.
+    add_executable(test_w95_lora_zero_qkv_hotswap_cpu tests/test_w95_lora_zero_qkv_hotswap_cpu.cpp)
+    target_include_directories(test_w95_lora_zero_qkv_hotswap_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w95_lora_zero_qkv_hotswap_cpu COMMAND test_w95_lora_zero_qkv_hotswap_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # CPU-only: Wave-95 (Invention X) OpticPak post-prefill NoPE-DSA +ln(m) KV merge.
+    add_executable(test_w95_opticpak_logm_kv_merge_cpu tests/test_w95_opticpak_logm_kv_merge_cpu.cpp)
+    target_include_directories(test_w95_opticpak_logm_kv_merge_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w95_opticpak_logm_kv_merge_cpu COMMAND test_w95_opticpak_logm_kv_merge_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
