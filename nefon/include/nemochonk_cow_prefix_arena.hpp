@@ -1446,12 +1446,30 @@ private:
         }
         if (victims.empty()) return 0u;
 
-        // Resolve surviving ancestor for any node whose effective parent is being removed.
+        // [W101-Audit P1-5] Remove victim files FIRST and only mutate/persist reparent_
+        // for victims whose filesystem unlink actually succeeded (!ec).
+        std::vector<Hash128> removed_victims;
+        std::unordered_set<Hash128, Hash128Hasher> removed_set;
+        removed_victims.reserve(victims.size());
+        removed_set.reserve(victims.size());
+        for (const Hash128& vh : victims) {
+            if (index_.count(vh) == 0u) continue;
+            const std::string p = make_block_path(dir_, vh);
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+            if (!ec) {
+                removed_victims.push_back(vh);
+                removed_set.insert(vh);
+            }
+        }
+        if (removed_victims.empty()) return 0u;
+
+        // Resolve surviving ancestor skipping only actually-removed victims.
         auto find_surviving_parent = [&](Hash128 start) -> Hash128 {
             Hash128 cur = start;
             for (size_t step = 0u; step <= index_.size(); ++step) {
                 if (cur.is_zero() || index_.count(cur) == 0u) return Hash128{};
-                if (victim_set.count(cur) == 0u) return cur;
+                if (removed_set.count(cur) == 0u) return cur;
                 const auto it = index_.find(cur);
                 if (it == index_.end()) return Hash128{};
                 cur = effective_parent_locked(cur, it->second.parent_hash);
@@ -1460,35 +1478,32 @@ private:
         };
 
         bool reparent_dirty = false;
-        for (const Hash128& vh : victims) {
+        for (const Hash128& vh : removed_victims) {
             const auto scit = single_child.find(vh);
             if (scit == single_child.end()) continue;
             const Hash128 child = scit->second;
-            if (victim_set.count(child) != 0u) continue;
+            if (removed_set.count(child) != 0u) continue;
             const auto vit = index_.find(vh);
             if (vit == index_.end()) continue;
             const Hash128 surv = find_surviving_parent(effective_parent_locked(vh, vit->second.parent_hash));
             if (!surv.is_zero()) {
                 reparent_[child] = surv;
                 reparent_dirty = true;
+            } else if (reparent_.erase(child) > 0u) {
+                reparent_dirty = true;
             }
         }
 
         size_t removed = 0u;
-        for (const Hash128& vh : victims) {
+        for (const Hash128& vh : removed_victims) {
             auto it = index_.find(vh);
             if (it == index_.end()) continue;
             const uint64_t sz = sizeof(CowNvmeBlockHeader) + it->second.payload_bytes;
-            const std::string p = make_block_path(dir_, vh);
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-            if (!ec) {
-                if (reparent_.erase(vh) > 0u) reparent_dirty = true;
-                index_.erase(it);
-                ++unlinked_ancestors_;
-                reclaimed_bytes_ += sz;
-                ++removed;
-            }
+            if (reparent_.erase(vh) > 0u) reparent_dirty = true;
+            index_.erase(it);
+            ++unlinked_ancestors_;
+            reclaimed_bytes_ += sz;
+            ++removed;
         }
         if (reparent_dirty) {
             save_reparent_map_locked();

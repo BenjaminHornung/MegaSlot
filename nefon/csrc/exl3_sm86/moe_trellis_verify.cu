@@ -1,5 +1,6 @@
 #define HF_EXL3_VERIFY_SPLITK_OWNER
 #include "moe_trellis_verify_internal.cuh"
+#include "exl3_dot2_m16_bounds.hpp"
 #include "mtp_norm_tail.hpp"
 
 namespace hf {
@@ -553,6 +554,36 @@ bool exl3_exact_mcap567_enabled() {
 #endif
 }
 
+// Wave-102 D6 BN: opt-in unblock for use_hip_dot2 up to M <= 16 in exl3_transposed_mma_fast_kernel
+// (default OFF = exact legacy M <= 8 behavior; single minimal MCAP=16 instantiation, 0 SK bloat).
+static inline bool exl3_trellis_verify_dot2_m16_enabled() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_TRELLIS_VERIFY_DOT2_M16");
+        if (!s || s[0] == '\0') return false;
+        return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y';
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
+template <typename F>
+static inline void exl3_dispatch_hip_mcap_fast_m16(int M, bool use_hip_dot2, bool dot2_m16, F&& fn) {
+    switch (hf::exl3_dot2_m16::select_fast_kernel_mcap(M, use_hip_dot2, exl3_exact_mcap567_enabled(), dot2_m16)) {
+        case 2:  fn.template operator()<2>(); break;
+        case 3:  fn.template operator()<3>(); break;
+        case 4:  fn.template operator()<4>(); break;
+        case 5:  fn.template operator()<5>(); break;
+        case 6:  fn.template operator()<6>(); break;
+        case 7:  fn.template operator()<7>(); break;
+        case 8:  fn.template operator()<8>(); break;
+        case 16: fn.template operator()<16>(); break;
+        default: fn.template operator()<0>(); break;
+    }
+}
+
 
 void launch_exl3_linear_decode_with_partials(
     const half* x_rot,
@@ -569,7 +600,8 @@ void launch_exl3_linear_decode_with_partials(
     const int n_blocks128 = w.out_features >> 7;
     const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
 
-    const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+    const bool dot2_m16 = exl3_trellis_verify_dot2_m16_enabled();
+    const bool use_hip_dot2 = hf::exl3_dot2_m16::use_hip_dot2_for_m(exl3_hip_mmode(), M, dot2_m16);
 
     auto launch_fused_k1 = [&]<bool NT>() {
         auto dispatch_b = [&]<int B>() {
@@ -579,7 +611,7 @@ void launch_exl3_linear_decode_with_partials(
                 else          exl3_transposed_mma_fast_kernel<B, 8, false, false, true, NT><<<n_blocks128, 256, 0, stream>>>(
                     x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1, d_early_stop);
             } else {
-                exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                exl3_dispatch_hip_mcap_fast_m16(M, use_hip_dot2, dot2_m16, [&]<int MCAP>() {
                     if (out_fp32) exl3_transposed_mma_fast_kernel<B, 8, false, true, false, NT, MCAP><<<n_blocks128, 256, 0, stream>>>(
                         x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1, d_early_stop);
                     else          exl3_transposed_mma_fast_kernel<B, 8, false, false, false, NT, MCAP><<<n_blocks128, 256, 0, stream>>>(
@@ -652,7 +684,7 @@ void launch_exl3_linear_decode_with_partials(
                         exl3_transposed_mma_fast_kernel<B, 4, true, true, true, NT><<<grid, 128, 0, stream>>>(
                             x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid, d_early_stop);
                     } else {
-                        exl3_dispatch_hip_mcap(M, use_hip_dot2, [&]<int MCAP>() {
+                        exl3_dispatch_hip_mcap_fast_m16(M, use_hip_dot2, dot2_m16, [&]<int MCAP>() {
                             exl3_transposed_mma_fast_kernel<B, 4, true, true, false, NT, MCAP><<<grid, 128, 0, stream>>>(
                                 x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid, d_early_stop);
                         });

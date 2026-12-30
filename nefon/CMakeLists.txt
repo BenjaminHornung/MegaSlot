@@ -2408,6 +2408,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w100_ag_monoid_teleport_cpu COMMAND test_w100_ag_monoid_teleport_cpu)
 
+    # CPU-only: Wave-102 Patch 01 — Invention BP (BP-1S deferred audit + BP-3 Tekken-v15 288 KiB safety LUT)
+    # + D6 BN moe_trellis_verify.cu use_hip_dot2 M<=16 bounds check.
+    add_executable(test_w102_bp1s_bp3_dot2m16_cpu tests/test_w102_bp1s_bp3_dot2m16_cpu.cpp)
+    target_include_directories(test_w102_bp1s_bp3_dot2m16_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w102_bp1s_bp3_dot2m16_cpu COMMAND test_w102_bp1s_bp3_dot2m16_cpu)
+
     # CPU-only: Wave-98 T2 Pro VII (16 GiB HBM2) Phase-B POSIX SHM IPC Client & LSE Merge.
     add_executable(test_w98_pro7_phase_b_ipc_cpu tests/test_w98_pro7_phase_b_ipc_cpu.cpp)
     target_include_directories(test_w98_pro7_phase_b_ipc_cpu PRIVATE

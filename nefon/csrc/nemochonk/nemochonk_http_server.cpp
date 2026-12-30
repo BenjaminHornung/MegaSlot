@@ -3189,6 +3189,20 @@ NemoChonkHttpServer::NemoChonkHttpServer(
             bp_ctc_probe_stride_);
         std::fflush(stderr);
     }
+    bp1s_enabled_ = resolve_bp1s_deferred_audit_from_env();
+    bp1s_min_skip_ = resolve_bp1s_min_skip_from_env();
+    bp3_lut_path_ = resolve_bp3_tekken_lut_path_from_env();
+    if (bp1s_enabled_ || !bp3_lut_path_.empty()) {
+        const auto lut = ensure_bp3_lut();
+        std::fprintf(stderr,
+            "[NemoChonkServer] Wave-102 BP-1S/BP-3 %s (0 B GPU VRAM): enabled=%d min_skip=%d lut=%s source=%s\n",
+            lut ? "READY" : "FAIL-CLOSED",
+            bp1s_enabled_ ? 1 : 0,
+            bp1s_min_skip_,
+            lut ? "loaded" : "missing",
+            bp3_lut_path_.empty() ? "in-memory-tekken" : bp3_lut_path_.c_str());
+        std::fflush(stderr);
+    }
     if (const char* sd_env = hf::env::get("NEFON_SPECDEPTH_POLICY_PATH"); sd_env && sd_env[0] != '\0') {
         std::string sd_err;
         if (!specdepth::load_specdepth_policy_json(sd_env, specdepth_policy_, sd_err)) {
@@ -3704,6 +3718,31 @@ std::shared_ptr<const GrammarVocabIndex> NemoChonkHttpServer::ensure_grammar_voc
         grammar_vocab_ = build_tekken_grammar_vocab(tok_);
     });
     return grammar_vocab_;
+}
+
+std::shared_ptr<const std::array<std::uint16_t, ::nefon::bp3::kVocabSize>>
+NemoChonkHttpServer::ensure_bp3_lut() {
+    std::call_once(bp3_lut_once_, [this]() {
+        auto lut = std::make_shared<std::array<std::uint16_t, ::nefon::bp3::kVocabSize>>();
+        ::nefon::bp3::LutStatus st = ::nefon::bp3::LutStatus::WrongSize;
+        bool ok = false;
+        if (!bp3_lut_path_.empty()) {
+            ok = ::nefon::bp3::load_lut_file(bp3_lut_path_.c_str(), *lut, &st);
+        } else {
+            st = ::nefon::bp3::build_lut_from_tekken(tok_, *lut);
+            ok = (st == ::nefon::bp3::LutStatus::Ok);
+        }
+        if (ok) {
+            bp3_lut_ = std::move(lut);
+        } else {
+            std::fprintf(stderr,
+                "[NemoChonkServer][WARN] BP-3 Tekken safety LUT validation failed (status=%u, fail-closed): '%s'\n",
+                static_cast<unsigned>(st),
+                bp3_lut_path_.empty() ? "<in-memory>" : bp3_lut_path_.c_str());
+            std::fflush(stderr);
+        }
+    });
+    return bp3_lut_;
 }
 
 const std::vector<int32_t>& NemoChonkHttpServer::ensure_nowait_tokens() {
@@ -6629,6 +6668,24 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     uint64_t req_gsp_forced_toks = 0;
     uint64_t req_gsp_skipped_mtp_steps = 0;
     uint64_t req_gsp_early_flushes = 0;
+    // Wave-102 Patch 01: opt-in BP-1S deferred audit controller (default OFF, zero alloc when OFF).
+    std::shared_ptr<const std::array<std::uint16_t, ::nefon::bp3::kVocabSize>> bp1s_lut_ref;
+    const bool bp1s_req_enabled =
+        bp1s_enabled_ && !engine_.batch_slab_mode() && !engine_.in_guest_mode();
+    if (bp1s_req_enabled) {
+        bp1s_lut_ref = ensure_bp3_lut();
+    }
+    hf::nemochonk::bp1s::Bp1sConfig bp1s_cfg{};
+    bp1s_cfg.enabled = bp1s_req_enabled && static_cast<bool>(bp1s_lut_ref);
+    bp1s_cfg.min_skip = bp1s_min_skip_;
+    bp1s_cfg.think_open_id = tok_.think_open_id();
+    bp1s_cfg.think_close_id = tok_.think_close_id();
+    hf::nemochonk::bp1s::Bp1sDeferredAuditController bp1s_ctrl(bp1s_cfg);
+    bp1s_ctrl.set_in_think(think_budget.in_think);
+    std::optional<::nefon::bp3::TekkenGuard> bp1s_guard;
+    if (bp1s_cfg.enabled && bp1s_lut_ref) {
+        bp1s_guard.emplace(std::span<const std::uint16_t>{*bp1s_lut_ref});
+    }
 
     auto is_barrier_stop = [&](int64_t tid) noexcept {
         return tok_.is_stop_token(tid) ||
@@ -8492,6 +8549,58 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
 
             if (dk >= 1) {
+                hf::nemochonk::bp1s::Bp1sPlan bp1s_plan_step{};
+                if (bp1s_cfg.enabled && bp1s_guard.has_value() && !think_budget.in_think &&
+                    (step_grammar || specsplice_used_this_step || gsp_used_this_step) &&
+                    dk >= bp1s_min_skip_) {
+                    const int bp1s_cand_n = std::min(dk, kMaxSpecDraft);
+                    std::array<int32_t, kMaxSpecDraft> bp1s_ids{};
+                    std::array<std::string, kMaxSpecDraft> bp1s_strs{};
+                    std::array<std::string_view, kMaxSpecDraft> bp1s_views{};
+                    std::array<bool, kMaxSpecDraft> bp1s_copied{};
+                    const size_t copy_win = std::min<size_t>(history.size(), 512u);
+                    const size_t copy_base = history.size() - copy_win;
+                    for (int bi = 0; bi < bp1s_cand_n; ++bi) {
+                        const int32_t tid = draft_buf[bi];
+                        bp1s_ids[static_cast<size_t>(bi)] = tid;
+                        bp1s_strs[static_cast<size_t>(bi)] = tok_.decode_one(tid, false);
+                        bp1s_views[static_cast<size_t>(bi)] = bp1s_strs[static_cast<size_t>(bi)];
+                        bool seen_in_ctx = false;
+                        const int32_t prev_t = (bi > 0) ? draft_buf[bi - 1]
+                            : (history.empty() ? -1 : static_cast<int32_t>(history.back()));
+                        const int32_t next_t = (bi + 1 < bp1s_cand_n) ? draft_buf[bi + 1] : -1;
+                        for (size_t hi = copy_base; hi < history.size(); ++hi) {
+                            if (history[hi] != static_cast<int64_t>(tid)) continue;
+                            if ((hi > 0 && prev_t >= 0 && history[hi - 1] == static_cast<int64_t>(prev_t)) ||
+                                (hi + 1 < history.size() && next_t >= 0 && history[hi + 1] == static_cast<int64_t>(next_t))) {
+                                seen_in_ctx = true;
+                                break;
+                            }
+                        }
+                        bp1s_copied[static_cast<size_t>(bi)] = seen_in_ctx;
+                    }
+                    bp1s_guard->reset();
+                    bp1s_ctrl.set_in_think(think_budget.in_think);
+                    const int bp1s_m_unc = (bp1s_cand_n > bp1s_min_skip_)
+                        ? std::clamp(bp1s_cand_n - bp1s_min_skip_, 1, 4)
+                        : 1;
+                    const int bp1s_skip_cap = (bp1s_cand_n > bp1s_min_skip_)
+                        ? (bp1s_cand_n - bp1s_m_unc)
+                        : bp1s_cand_n;
+                    hf::nemochonk::bp1s::Bp1sCandidateSpan bp1s_span{};
+                    bp1s_span.in_think = think_budget.in_think;
+                    bp1s_span.structured_post_think = !think_budget.in_think;
+                    bp1s_span.has_grammar_or_specsplice =
+                        step_grammar || specsplice_used_this_step || gsp_used_this_step;
+                    bp1s_span.m_unc = bp1s_m_unc;
+                    bp1s_span.token_ids = std::span<const int32_t>(bp1s_ids.data(), static_cast<size_t>(bp1s_skip_cap));
+                    bp1s_span.token_bytes = std::span<const std::string_view>(bp1s_views.data(), static_cast<size_t>(bp1s_skip_cap));
+                    bp1s_span.ident_copied_flags = std::span<const bool>(bp1s_copied.data(), static_cast<size_t>(bp1s_skip_cap));
+                    bp1s_plan_step = bp1s_ctrl.plan_piggybacked_sync(bp1s_span, &(*bp1s_guard));
+                    if (bp1s_plan_step.bp3_vetoes > 0u) {
+                        bp1s_bp3_bpe_vetoes_.fetch_add(bp1s_plan_step.bp3_vetoes, std::memory_order_relaxed);
+                    }
+                }
                 VerifyOut vr{};
                 const auto vt0 = std::chrono::steady_clock::now();
                 const int requested_topk = params.return_logprobs
@@ -8641,6 +8750,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     req_gsp_forced_toks += static_cast<uint64_t>(std::min(vr.n_accepted, gsp_n_forced));
                     gsp_alpha_ema = hf::nemochonk::spec_grammar::update_free_alpha_ema(
                         gsp_alpha_ema, gsp_n_forced, gsp_n_free, vr.n_accepted);
+                }
+                if (bp1s_plan_step.active) {
+                    const auto bp1s_out = bp1s_ctrl.record_engine_verify_outcome(
+                        pos, bp1s_plan_step.l_skip, vr.n_accepted, static_cast<int32_t>(vr.next_tok));
+                    bp1s_sync_rounds_.fetch_add(1, std::memory_order_relaxed);
+                    bp1s_skipped_tokens_.fetch_add(static_cast<uint64_t>(bp1s_plan_step.l_skip), std::memory_order_relaxed);
+                    bp1s_verified_ok_.fetch_add(static_cast<uint64_t>(bp1s_out.verified_ok_count), std::memory_order_relaxed);
+                    if (!bp1s_out.all_ok && bp1s_out.first_mismatch_idx >= 0 &&
+                        bp1s_out.first_mismatch_idx < bp1s_plan_step.l_skip) {
+                        bp1s_rollbacks_.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 if (specsplice_used_this_step) {
                     const int ss12_acc = std::min(vr.n_accepted, dk);
@@ -11559,6 +11679,17 @@ void NemoChonkHttpServer::run() {
                 {"early_thinks_triggered", bp_ctc_early_thinks_triggered_.load(std::memory_order_relaxed)},
                 {"vetoes_contradiction", bp_ctc_vetoes_contradiction_.load(std::memory_order_relaxed)},
                 {"tokens_saved_est", bp_ctc_tokens_saved_est_.load(std::memory_order_relaxed)}
+            }},
+            {"bp1s_deferred_audit", {
+                {"enabled", bp1s_enabled_},
+                {"min_skip", bp1s_min_skip_},
+                {"lut_loaded", static_cast<bool>(bp3_lut_)},
+                {"lut_path", bp3_lut_path_},
+                {"sync_rounds", bp1s_sync_rounds_.load(std::memory_order_relaxed)},
+                {"skipped_tokens", bp1s_skipped_tokens_.load(std::memory_order_relaxed)},
+                {"verified_ok", bp1s_verified_ok_.load(std::memory_order_relaxed)},
+                {"rollbacks", bp1s_rollbacks_.load(std::memory_order_relaxed)},
+                {"bp3_bpe_vetoes", bp1s_bp3_bpe_vetoes_.load(std::memory_order_relaxed)}
             }},
             {"ak5_gdp3_ring", {
                 {"enabled", engine_.ak5_gdp3_ring_enabled()},

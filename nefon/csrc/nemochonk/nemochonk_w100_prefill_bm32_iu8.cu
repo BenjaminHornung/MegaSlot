@@ -651,6 +651,7 @@ void nemochonk_w100_pwss_prefill_prune_kernel(
     if (m >= M) return;
     const int abs_pos = base_abs_pos + m;
     if (abs_pos < sink_guard || abs_pos >= total_prompt_tokens - query_tail_guard) return;
+    if (top_k <= 0 || top_k > 16 || k_pf <= 0) return;
 
     int32_t* row_ids = topk_ids + static_cast<size_t>(m) * static_cast<size_t>(top_k);
     float*   row_w   = topk_weights + static_cast<size_t>(m) * static_cast<size_t>(top_k);
@@ -675,13 +676,18 @@ void nemochonk_w100_pwss_prefill_prune_kernel(
         ws[j] = w;
         if (eid >= 0 && eid < num_experts) {
             const float phi = wss_phi_row ? __half2float(__ldg(wss_phi_row + eid)) : 1.0f;
-            scores[j] = fabsf(w) * phi;
+            // [W101-Audit P1-6] Bail out unpruned if any weight/phi/score is non-finite.
+            if (!isfinite(w) || !isfinite(phi)) return;
+            const float sc = fabsf(w) * phi;
+            if (!isfinite(sc)) return;
+            scores[j] = sc;
             sum_orig += w;
             ++valid_cnt;
         }
     }
-    if (valid_cnt <= k_pf) return;
+    if (valid_cnt <= k_pf || !isfinite(sum_orig)) return;
 
+    int picked = 0;
     for (int pick = 0; pick < k_pf; ++pick) {
         int best_j = -1;
         float best_s = -1.0f;
@@ -697,7 +703,9 @@ void nemochonk_w100_pwss_prefill_prune_kernel(
         }
         if (best_j < 0) break;
         kept[best_j] = true;
+        ++picked;
     }
+    if (picked < k_pf) return;
 
     float sum_kept = 0.0f;
     for (int j = 0; j < top_k; ++j) {

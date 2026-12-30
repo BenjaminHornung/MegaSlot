@@ -29,6 +29,7 @@
 #include "nemochonk_batch_unlock_policy.hpp"  // Wave-99: opt-in B=4 HugePage + slot cap + shared-LoRA/grammar unlock
 #include "nemochonk_tool_tombstone.hpp"       // Wave-100: Invention BC/BD Quad-Aligned 512 B Tool-Span-Tombstone
 #include "nemochonk_apsc_hsr_blp.hpp"         // Wave-100 T2: opt-in APSC-HSR + BLP-Cert 0-FN async co-indexing
+#include "nemochonk_bp1s_deferred_audit.hpp"
 #include "nemochonk_bp_ctc.hpp"               // Wave-100 T2: opt-in Tri-Stage BP-CTC counterfactual </think> probe
 #include "nemochonk_turn_anchor_rewind.hpp"   // Wave-101 [S2]: opt-in ReasoningRestoreCache + 8-slot pre_gen_pos rewind
 #include "nemochonk_persist_early_exit.hpp"
@@ -5597,6 +5598,23 @@ inline int resolve_bp_ctc_probe_stride_from_env() noexcept
         static_cast<int>(v),
         hf::nemochonk::bp_ctc::kMinProbeStride,
         hf::nemochonk::bp_ctc::kMaxProbeStride);
+}
+
+// Wave-102 Patch 01: opt-in BP-1S deferred logit audit + BP-3 Tekken-v15 safety LUT (all default OFF).
+inline bool resolve_bp1s_deferred_audit_from_env() noexcept
+{
+    return hf::nemochonk::bp1s::parse_bool_env(hf::env::get("NEFON_BP1S_DEFERRED_AUDIT"));
+}
+
+inline int resolve_bp1s_min_skip_from_env() noexcept
+{
+    return hf::nemochonk::bp1s::parse_min_skip_env(hf::env::get("NEFON_BP1S_MIN_SKIP"));
+}
+
+inline std::string resolve_bp3_tekken_lut_path_from_env()
+{
+    const char* s = hf::env::get("NEFON_BP3_TEKKEN_LUT_PATH");
+    return (s && s[0] != '\0') ? std::string(s) : std::string();
 }
 
 inline bool resolve_hsr_eligible_for_request(bool return_logprobs, int top_logprobs) noexcept
@@ -11294,6 +11312,7 @@ private:
         const std::vector<opticpak::OpticPakEncodedImage>* vision_enc_imgs = nullptr,
         bool persistent_mode = false);
     std::shared_ptr<const GrammarVocabIndex> ensure_grammar_vocab();
+    std::shared_ptr<const std::array<std::uint16_t, ::nefon::bp3::kVocabSize>> ensure_bp3_lut();
     const std::vector<int32_t>& ensure_nowait_tokens();
     void log_mult_kv_shadow(uint64_t rid, const int64_t* ids, size_t n, size_t prefix_hit);
 
@@ -11473,6 +11492,8 @@ private:
 
     std::once_flag grammar_vocab_once_;
     std::shared_ptr<const GrammarVocabIndex> grammar_vocab_;
+    std::once_flag bp3_lut_once_;
+    std::shared_ptr<const std::array<std::uint16_t, ::nefon::bp3::kVocabSize>> bp3_lut_;
     std::once_flag nowait_tokens_once_;
     std::vector<int32_t> nowait_tokens_;
     // Wave-77B: NEFON_MULT_KV_SHADOW=1 opt-in token-repeat shadow telemetry (default OFF = zero overhead).
@@ -11534,6 +11555,15 @@ private:
     std::atomic<uint64_t> bp_ctc_early_thinks_triggered_{0};
     std::atomic<uint64_t> bp_ctc_vetoes_contradiction_{0};
     std::atomic<uint64_t> bp_ctc_tokens_saved_est_{0};
+    // Wave-102 Patch 01: Invention BP (BP-1S deferred audit + BP-3 Tekken safety LUT, default OFF).
+    bool                  bp1s_enabled_ = false;
+    int                   bp1s_min_skip_ = hf::nemochonk::bp1s::kMinSkipDefault;
+    std::string           bp3_lut_path_;
+    std::atomic<uint64_t> bp1s_sync_rounds_{0};
+    std::atomic<uint64_t> bp1s_skipped_tokens_{0};
+    std::atomic<uint64_t> bp1s_verified_ok_{0};
+    std::atomic<uint64_t> bp1s_rollbacks_{0};
+    std::atomic<uint64_t> bp1s_bp3_bpe_vetoes_{0};
     // Wave-100 T3: MSWF-XUC water-filling telemetry counters (default OFF).
     std::atomic<uint64_t> mswf_steps_{0};
     std::atomic<uint64_t> mswf_het_steps_{0};

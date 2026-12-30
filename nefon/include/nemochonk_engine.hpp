@@ -5639,6 +5639,7 @@ private:
     std::vector<int32_t>                        h_apsc_ver_counts_;
     std::vector<float>                          h_bp_ctc_h39_;
     std::vector<float>                          h_bp_ctc_snap_hid_;
+    std::vector<float>                          h_bp_ctc_snap_dfly_h1_;
 
     bool                                        ak5_enabled_ = false;
     uint64_t                                    ak5_generation_ = 1;

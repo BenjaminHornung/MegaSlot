@@ -772,6 +772,20 @@ void w100_cold_w2_splitk_2n_kernel(
                     }
                 }
             }
+        } else if (valid_exp && nt0 + 1 < n_tiles && (lane & 3) == 0) {
+            // [W101-Audit P0-1] Zero empty tail split-K partials so w100_w2_reduce_body_slc
+            // never sums stale/uninitialized memory when k_start >= k_end.
+            const int r = lane >> 2;
+            for (int m = 0; m < cnt; ++m) {
+                const int32_t pid_m = plan->cold_pairs[u][m];
+                float* dst = partials +
+                    (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pid_m)) *
+                    static_cast<size_t>(L) + (nt0 << 4);
+                dst[r]      = 0.0f;
+                dst[r + 8]  = 0.0f;
+                dst[r + 16] = 0.0f;
+                dst[r + 24] = 0.0f;
+            }
         }
         if (uk + step_uk < total_uk) {
             __syncthreads();
@@ -851,11 +865,25 @@ void w100_moe_hot16_iu8_wmma_kernel(
         const int cnt = plan->hot_cnt[h];
         const int k_start = kp * kt_per;
         const int k_end = min(total_kt, k_start + kt_per);
-        if (e < 0 || e >= E || cnt <= 0 || cnt > kW100HotMaxM || k_start >= k_end) continue;
+        if (e < 0 || e >= E || cnt <= 0 || cnt > kW100HotMaxM) continue;
         const Exl3MoeExpertDev& ex = experts[e];
         const uint16_t* trellis_ptr = (STAGE == 1) ? ex.w1_trellis : ex.w2_trellis;
         const int ex_bits = (STAGE == 1) ? ex.w1_bits : ex.w2_bits;
         if (!trellis_ptr) continue;
+        if (k_start >= k_end) {
+            // [W101-Audit P0-1] Zero empty tail split-K partials before my_arr arrival.
+            if constexpr (STAGE == 2) {
+                for (int m = hi; m < cnt; m += 2) {
+                    const int pid_m = plan->hot_pairs[h][m];
+                    float* dst = partials +
+                        (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pid_m)) *
+                        static_cast<size_t>(N_DIM) + (nt0 << 4);
+                    dst[row16] = 0.0f;
+                    dst[16 + row16] = 0.0f;
+                }
+            }
+            continue;
+        }
         if constexpr (STAGE == 1) {
             if (!ex.w1_svh || !ex.w2_suh) continue;
         }
@@ -958,6 +986,8 @@ void w100_moe_hot16_iu8_wmma_kernel(
                 const uint4 b1 = *reinterpret_cast<const uint4*>(&smem.comp.s_w_u8[warp][row16][0]);
                 v4i fb1 = {static_cast<int>(b1.x), static_cast<int>(b1.y), static_cast<int>(b1.z), static_cast<int>(b1.w)};
                 iacc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa, false, fb1, iacc1, false);
+                // [W101-Audit P1-1] Intra-wave LDS WAR barrier before next k_tile overwrites s_w_u8[warp].
+                if (k_tile + 1 < kt_chunk_end) w100_wave_lds_barrier();
             }
 
 #pragma unroll
@@ -1219,6 +1249,19 @@ bool w100_launch_b4_hybrid_moe(const W100HybridMoeArgs& args) {
         return false;
     }
     if (static_cast<size_t>(kW100ColdMaxM) * static_cast<size_t>(args.L) * sizeof(half) > 32768ULL) {
+        return false;
+    }
+    // [W101-Audit P0-1 & P1-2] Reject empty tail split-K slices and >64 KiB dynamic LDS configs.
+    const int total_kt_w2 = args.FF >> 4;
+    const int kt_per_cold_w2 = (total_kt_w2 + args.k_grid2 - 1) / args.k_grid2;
+    const int kt_per_hot_w2 = (((total_kt_w2 + args.k_grid2 - 1) / args.k_grid2 + 3) & ~3);
+    if (static_cast<int64_t>(args.k_grid2 - 1) * static_cast<int64_t>(kt_per_cold_w2) >= static_cast<int64_t>(total_kt_w2) ||
+        static_cast<int64_t>(args.k_grid2 - 1) * static_cast<int64_t>(kt_per_hot_w2) >= static_cast<int64_t>(total_kt_w2)) {
+        return false;
+    }
+    const size_t w2_u12_smem = std::max<size_t>(4096ULL, static_cast<size_t>(kW100ColdFastMaxM) * static_cast<size_t>(kt_per_cold_w2) * 16ULL * sizeof(half));
+    const size_t w2_36_smem  = std::max<size_t>(4096ULL, static_cast<size_t>(kW100ColdMaxM) * static_cast<size_t>(kt_per_cold_w2) * 16ULL * sizeof(half));
+    if (w2_u12_smem > 65536ULL || w2_36_smem > 65536ULL) {
         return false;
     }
     if (args.use_nt) dispatch_w100_impl<true>(args);

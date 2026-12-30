@@ -1148,6 +1148,9 @@ public:
             if (out_count) *out_count = 0;
             return done_gen_.load(std::memory_order_acquire);
         }
+        // [W101-Audit P0-3] Serialize mailbox submission with score_batch_g8_blp_sync()
+        // and rescan_violating_blocks_0fn() (released on return while workers run async).
+        std::lock_guard<std::mutex> submit_lk(submit_mtx_);
         // Wait for any previous query on this single-slot mailbox.
         const uint64_t prev_q = query_gen_.load(std::memory_order_acquire);
         while (done_gen_.load(std::memory_order_acquire) != prev_q) {

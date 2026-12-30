@@ -7517,10 +7517,12 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             "[nemochonk] NEFON_PREFILL_W100_WALLS=1 (opt-in: SB=8192 budget-safe + dynamic BM=32/64 W2-IU8 b0 + GDP-WY from_prep M>=1024)\n");
         std::fflush(stderr);
     }
+    // [W101-Audit P1-3] Keep NEFON_PREFILL_SDMA_KEY_OUTER=0 fail-closed/default OFF until
+    // d_sdma_pf_buf_[2] is wired into p1c_vram_single.
     prefill_sdma_key_outer_ = resolve_bool_env("NEFON_PREFILL_SDMA_KEY_OUTER", false);
     if (prefill_sdma_key_outer_) {
         std::fprintf(stderr,
-            "[nemochonk] NEFON_PREFILL_SDMA_KEY_OUTER=1 (opt-in: lazy non-blocking SDMA0 double-buffer Box64 Key-Outer prefetch)\n");
+            "[nemochonk] NEFON_PREFILL_SDMA_KEY_OUTER=1 (WARNING [W101-Audit P1-3]: d_sdma_pf_buf_[2] not yet wired to p1c_vram_single; keep =0 in production)\n");
         std::fflush(stderr);
     }
     {
@@ -24204,6 +24206,10 @@ void NemoChonkEngine::schedule_sdma_key_outer_prefetch(
     const bool have_kv_d2d  = (!dsa_kv_is_host_ && d_dsa_kv_cache_ != nullptr && dsa_kv_row_bytes_ > 0);
     if (!have_idx_h2d && !have_kv_h2d && !have_kv_d2d) return;
 
+    if (have_idx_h2d) {
+        // [W101-Audit P1-3] Drain pending GPU->host idx_k writes before sdma_prefetch_stream_ reads h_dsa_idx_k_pageable_.
+        idx_native_wait();
+    }
     ensure_sdma_prefetch_stream();
     if (!sdma_prefetch_stream_ || w51_stream_is_capturing(sdma_prefetch_stream_)) return;
 
@@ -24310,10 +24316,16 @@ void NemoChonkEngine::wait_consume_sdma_key_outer_prefetch(int idx_o, int qo) {
 
 void NemoChonkEngine::release_sdma_prefetch_slot(int slot) {
     if (!prefill_sdma_key_outer_ || slot < 0 || slot >= 2) return;
+    if (sdma_pf_inflight_[slot] && ev_sdma_pf_done_[slot] && stream_ && !w51_stream_is_capturing(stream_)) {
+        HF_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_sdma_pf_done_[slot], 0));
+        sdma_pf_inflight_[slot] = false;
+    }
     if (ev_sdma_pf_start_[slot] && stream_ && !w51_stream_is_capturing(stream_)) {
         HF_CUDA_CHECK(cudaEventRecord(ev_sdma_pf_start_[slot], stream_));
         sdma_pf_start_recorded_[slot] = true;
     }
+    sdma_pf_owner_dsa_qo_[slot] = -1;
+    sdma_pf_owner_idx_o_[slot] = -1;
 }
 
 void NemoChonkEngine::release_w85_prefill_box64_buffers() noexcept {
@@ -29657,6 +29669,8 @@ bool NemoChonkEngine::probe_think_close_counterfactual(
     out_probe = {};
     if (!initialized_ || think_close_id < 0 || batch_slab_mode_ || in_guest_mode_ ||
         !stream_ || aql_state_poisoned_ || w51_stream_is_capturing(stream_) ||
+        hsr_snapshot_valid_ ||
+        (hot_vram_tier_active_ && cur_pos_ + 1 > hot_vram_tier_tokens_) ||
         cur_pos_ <= 0 || cur_pos_ + 1 >= max_seq_len_ || !d_shared_big_ ||
         !d_gdp_state_ || !d_gdp_conv_state_ || cfg_.vocab_size <= 0 || cfg_.dim <= 0) {
         return false;
@@ -29698,12 +29712,25 @@ bool NemoChonkEngine::probe_think_close_counterfactual(
             (void)cudaGetLastError();
         }
     }
+    // [W101-Audit P1-4] Back up d_dfly21_last_h1_ when Dragonfly-2.1 is active.
+    bool backed_up_dfly_h1 = false;
+    if (dfly21_active_ && d_dfly21_last_h1_ != nullptr) {
+        h_bp_ctc_snap_dfly_h1_.resize(static_cast<size_t>(cfg_.dim));
+        if (cudaMemcpyAsync(h_bp_ctc_snap_dfly_h1_.data(), d_dfly21_last_h1_,
+                            h_bp_ctc_snap_dfly_h1_.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream_) == cudaSuccess) {
+            backed_up_dfly_h1 = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
 
     struct BpCtcRestoreGuard {
         NemoChonkEngine& eng;
         size_t           saved_scores_bytes;
         bool             saved_use_m1_graphs;
         bool             backed_up_local_hid;
+        bool             backed_up_dfly_h1;
         ~BpCtcRestoreGuard() noexcept {
             eng.stream_idx_state_.scores_buf_bytes = saved_scores_bytes;
             eng.use_m1_graphs_ = saved_use_m1_graphs;
@@ -29714,8 +29741,14 @@ bool NemoChonkEngine::probe_think_close_counterfactual(
                                       eng.h_bp_ctc_snap_hid_.size() * sizeof(float),
                                       cudaMemcpyHostToDevice, eng.stream_);
             }
+            if (backed_up_dfly_h1 && eng.d_dfly21_last_h1_ != nullptr &&
+                eng.h_bp_ctc_snap_dfly_h1_.size() == static_cast<size_t>(eng.cfg_.dim)) {
+                (void)cudaMemcpyAsync(eng.d_dfly21_last_h1_, eng.h_bp_ctc_snap_dfly_h1_.data(),
+                                      eng.h_bp_ctc_snap_dfly_h1_.size() * sizeof(float),
+                                      cudaMemcpyHostToDevice, eng.stream_);
+            }
         }
-    } guard{*this, saved_scores_bytes, saved_use_m1_graphs, backed_up_local_hid};
+    } guard{*this, saved_scores_bytes, saved_use_m1_graphs, backed_up_local_hid, backed_up_dfly_h1};
 
     // Disable cached M=1 graph replay during probe so clamped scores_buf_bytes is strictly honored,
     // and force Base 1x1 via ScopedSpecDepthOverride (5.2 ms probe cost).
@@ -31870,10 +31903,12 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         key.dice_dh16_fix = dice_16k_graph_ok && dice_dh16_fix_enabled_;
         key.slab_mode = b4_studio_turbo_enabled_ ? disjoint_slot_mode : batch_slab_mode_;
         key.exact_suffix_merge = batch_exact_suffix_merge_;
+        // [W101-Audit P0-2] Always key disjoint-slot graphs on slot_ids/row_lens, even when
+        // b4_studio_turbo_enabled_==0 && batch_slab_mode_==1.
+        key.slot_perm_key = disjoint_slot_mode
+            ? w78_t3a::pack_disjoint_slot_perm_key(hc.slot_ids, hc.row_lens, B)
+            : 0ULL;
         if (b4_studio_turbo_enabled_) {
-            key.slot_perm_key = disjoint_slot_mode
-                ? w78_t3a::pack_disjoint_slot_perm_key(hc.slot_ids, hc.row_lens, B)
-                : 0ULL;
             key.v4_loop_enabled = v4_loop_enabled_;
             key.nowait_dh16 = draft_nw_dh16;
         }
@@ -35451,6 +35486,26 @@ void NemoChonkEngine::run_mixer(
 
     // DSA Sparse MQA
     const int qo = spec.dsa_ordinal;
+    // [W101-Audit P1-3] RAII guard ensures any SDMA0 prefetch slot owned by this DSA layer
+    // is released on ALL exit paths (early return, next_dsa_qo < 0, M <= 8, exception).
+    struct SdmaPrefetchReleaseGuard {
+        NemoChonkEngine& eng;
+        int slot = -1;
+        int owner_qo = -1;
+        ~SdmaPrefetchReleaseGuard() noexcept {
+            if (slot >= 0 && eng.sdma_pf_owner_dsa_qo_[slot] == owner_qo) {
+                eng.release_sdma_prefetch_slot(slot);
+            }
+        }
+    } sdma_pf_guard{*this, -1, qo};
+    if (prefill_sdma_key_outer_ && !dsa_read_only) {
+        for (int s = 0; s < 2; ++s) {
+            if (sdma_pf_owner_dsa_qo_[s] == qo) {
+                sdma_pf_guard.slot = s;
+                break;
+            }
+        }
+    }
     auto emit_dsa_wo_with_p0b = [&]() {
         launch_linear(bw.dsa_wo, d_dsa_attn_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_, active_v4_pair_mall_nt_.dense, active_v4_early_stop_);
         if (in_v4_macro_r2_ && v4_macro_p0b_.has_dsa_qo_p2) {
@@ -44463,6 +44518,9 @@ void NemoChonkEngine::forward_prefill_superbatch(
             if (sdma_pf_inflight_[s] && ev_sdma_pf_done_[s] && stream_) {
                 HF_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_sdma_pf_done_[s], 0));
                 sdma_pf_inflight_[s] = false;
+            }
+            if (sdma_pf_owner_dsa_qo_[s] >= 0) {
+                release_sdma_prefetch_slot(s);
             }
         }
     }

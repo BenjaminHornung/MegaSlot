@@ -16,10 +16,11 @@
 // Stdlib-only C++20, hipcc-safe, zero external dependencies.
 // Accepted tensor keys (priority order; >1 distinct key in one file fails closed):
 //   1. "mtp_linear.diag_h"       (primary: matches mtp_linear.{weight,trellis,suh,svh})
-//   2. "mtp.mtp_linear.diag_h"   (nested alias)
-//   3. "diag_h"                  (standalone sidecar tensor)
-//   4. "mtp_linear.d_h"          (short alias)
-//   5. "d_h"                     (short standalone alias)
+//   2. "mtp_linear.diag_h_fp16"  (Session-2 safetensors exporter key alias)
+//   3. "mtp.mtp_linear.diag_h"   (nested alias)
+//   4. "diag_h"                  (standalone sidecar tensor)
+//   5. "mtp_linear.d_h"          (short alias)
+//   6. "d_h"                     (short standalone alias)
 //
 // Accepted dtypes: F16 (6,144 B at H=3072), BF16 (6,144 B), F32 (12,288 B).
 // Losslessly promoted to FP32 host/device vector (12 KiB at H=3072) so all three
@@ -46,8 +47,9 @@ inline constexpr const char* kEnvEnable = "NEFON_MTP_DIAGSPLIT_ENABLE";
 inline constexpr const char* kEnvPath = "NEFON_MTP_DIAGSPLIT_PATH";
 inline constexpr const char* kPrimaryTensorKey = "mtp_linear.diag_h";
 
-inline constexpr std::array<std::string_view, 5> kAcceptedTensorKeys = {{
+inline constexpr std::array<std::string_view, 6> kAcceptedTensorKeys = {{
     "mtp_linear.diag_h",
+    "mtp_linear.diag_h_fp16",
     "mtp.mtp_linear.diag_h",
     "diag_h",
     "mtp_linear.d_h",
