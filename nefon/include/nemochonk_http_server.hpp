@@ -21,6 +21,8 @@
 #include "nemochonk_dual_knob_allocator.hpp"  // Wave-95 Part B: Dual-Knob Compute Allocator (AB)
 #include "nemochonk_specsplice_k12.hpp"       // Wave-97: SpecSplice-K12 (K in [4..15], default OFF)
 #include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree
+#include "nemochonk_idle_gap_scheduler.hpp"   // Wave-98 T3: opt-in preemptible tool-call idle-gap scheduler
+#include "nemochonk_perf_audit.hpp"           // Wave-98 T3: silent-fallback conflict checker & audit header
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -5531,6 +5533,42 @@ inline bool resolve_hsr_eligible_for_request(bool return_logprobs, int top_logpr
     return resolve_hsr_horizon_spec_from_env() && !return_logprobs && top_logprobs <= 0;
 }
 
+#include "nemochonk_hsr_outer_loop.hpp"
+
+inline bool resolve_hsr_round_eligible(
+    bool engine_hsr_eligible,
+    bool return_logprobs,
+    int  top_logprobs,
+    bool specsplice_k12_enabled,
+    bool grammar_spec_pack_enabled,
+    bool batch_slab_mode,
+    bool in_guest_mode,
+    bool step_grammar_or_constrained,
+    bool deepconf_active,
+    bool force_tool_active,
+    bool clm_residual_here,
+    bool has_penalties_or_bias,
+    bool persistent_or_nowait,
+    bool think_loop_or_due) noexcept
+{
+    return hf::nemochonk::hsr::resolve_hsr_round_eligible_gate(
+        resolve_hsr_horizon_spec_from_env(),
+        engine_hsr_eligible,
+        return_logprobs,
+        top_logprobs,
+        specsplice_k12_enabled,
+        grammar_spec_pack_enabled,
+        batch_slab_mode,
+        in_guest_mode,
+        step_grammar_or_constrained,
+        deepconf_active,
+        force_tool_active,
+        clm_residual_here,
+        has_penalties_or_bias,
+        persistent_or_nowait,
+        think_loop_or_due);
+}
+
 inline bool parse_persistent_tool_nudges_from_json(
     const nlohmann::json& body,
     int& out_val,
@@ -10999,6 +11037,9 @@ public:
         int cap_think_budget = 0; // > 0 forces immediate ThinkBudget cap (e.g. 768 for "low")
     };
 
+    idle_gap::IdleGapScheduler& idle_gap_scheduler() noexcept { return idle_gap_scheduler_; }
+    perf_audit::AuditReport build_perf_audit_report() const;
+
 private:
     EffortResolution resolve_effort_for_request(
         const nlohmann::json& messages,
@@ -11263,6 +11304,10 @@ private:
     mutable std::mutex hetero_runner_mtx_;
     std::atomic<void*> svr_ptr_{nullptr};
     opticpak::OpticPakBootWarmupRunner opticpak_warmup_;
+    // Wave-98 T3: opt-in idle-gap scheduler (0 threads when OFF) & perf-audit header state.
+    idle_gap::IdleGapScheduler idle_gap_scheduler_;
+    bool perf_audit_header_enabled_ = false;
+    perf_audit::AuditReport perf_audit_report_{};
 };
 
 } // namespace nemochonk

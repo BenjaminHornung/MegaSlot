@@ -194,6 +194,39 @@ static __device__ __forceinline__ const T* nc_exl3_as_global(const T* p) {
 #endif
 }
 
+// Wave-98: Opt-in RDNA3 gfx1100 slc+dlc (aux=6) 64-bit load for 1-touch 512E MoE
+// w1_svh / w2_suh / w1_suh scale vectors (~11.6 MiB/step).
+// uniform_base must be wave-uniform (same expert e across the wave); elem_off_half is per-lane.
+// Placed outside #if NC_EXL3_HAS_RAW_BUF_LOAD so Clang's HIP host pass sees the declaration!
+template <bool W96_MALL_COLOR_OPT = false>
+static __device__ __forceinline__ uint2 nc_exl3_ld_scale_u2(
+    const half* uniform_base, uint32_t elem_off_half)
+{
+    if constexpr (W96_MALL_COLOR_OPT) {
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b64) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+        const uint64_t a = reinterpret_cast<uint64_t>(uniform_base);
+        const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a));
+        const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32));
+        using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+        const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+            static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+        const __amdgpu_buffer_rsrc_t rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+        using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+        const u32x2_t v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, elem_off_half << 1, 0, 6);
+        return make_uint2(v.x, v.y);
+#else
+        return *nc_exl3_as_global(reinterpret_cast<const uint2*>(uniform_base + elem_off_half));
+#endif
+    } else {
+        return *nc_exl3_as_global(reinterpret_cast<const uint2*>(uniform_base + elem_off_half));
+    }
+}
+
 // hf::ld_weight for 32-bit trellis words that performs the access itself through a global pointer,
 // so the load cannot degrade to flat_load even if the caller's pointer lost its address space.
 template <bool NT>
@@ -2652,6 +2685,10 @@ inline bool nc_exl3_env_moe_w1_2n_v2() {
 }
 inline bool nc_exl3_env_moe_w1_2n_pipe() {
     static const bool v = nc_exl3_env_bool_default0("NEFON_EXL3_MOE_W1_2N_PIPE");
+    return v;
+}
+inline bool nc_exl3_env_w96_mall_color_opt() {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_W96_MALL_COLOR_OPT");
     return v;
 }
 

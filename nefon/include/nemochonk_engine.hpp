@@ -84,7 +84,10 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_ag_hybrid_transport.hpp" // Wave-97 T4 / Invention AG: opt-in position-free NoPE-DSA suffix transport
 #include "nemochonk_super4096_8m.hpp"        // Wave-96 T4: opt-in Super4096-VRAM (<=16 MiB @ 8M) 2-level coarse indexer
 #include "nemochonk_hsr_controller.hpp"      // Wave-97 T1: opt-in HSR Horizon-Speculative Retrieval (0 B perm VRAM, TVD=0)
+#include "nemochonk_hsr_outer_loop.hpp"      // Wave-98 T1: live outer HSR macro-draft/verify orchestration loop
+#include "nemochonk_dualccd_vcache_coindex.hpp" // Wave-98 T1: opt-in Dual-CCD 96 MiB 3D V-Cache 2M-8M CPU co-indexer
 #include "nemochonk_ak5_gdp3_ring.hpp"       // Wave-97 T1: opt-in AK5 4-slot Host-RAM GDP3 loop-excision snapshot ring
+#include "nemochonk_pro7_ipc_client.hpp"   // Wave-98 T2: opt-in Pro VII 16 GiB HBM2 Phase-B POSIX shm IPC client
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -1984,6 +1987,19 @@ public:
     int effective_hot_vram_tokens() const noexcept { return hot_vram_tier_tokens_; }
     bool hot_vram_tier_active() const noexcept { return hot_vram_tier_active_; }
     bool aql_state_poisoned() const noexcept { return aql_state_poisoned_; }
+    // Wave-98 T3: read-only state getters for perf_audit silent-fallback checker.
+    int vram_idx_slab_mib() const noexcept { return vram_idx_slab_mib_; }
+    bool hot_plus_mflash_slab_enabled() const noexcept { return hot_plus_mflash_slab_; }
+    bool mflashkv_gpu_requested() const noexcept { return mflashkv_gpu_requested_; }
+    bool mflashkv_gpu_enabled() const noexcept { return mflashkv_gpu_enabled_; }
+    bool box64_decode_requested() const noexcept { return dsa_sid64_box64_decode_; }
+    bool prefill_box64_requested() const noexcept { return dsa_prefill_box64_ != 0; }
+    int v4_pair_mall_cache() const noexcept { return v4_pair_mall_cache_; }
+    bool v4_halt_tap_parity() const noexcept { return v4_halt_tap_parity_; }
+    bool aql_replay_requested() const noexcept { return aql_.mode != aql_replay::AqlReplayMode::Off; }
+    bool aql_replay_active() const noexcept {
+        return aql_.mode != aql_replay::AqlReplayMode::Off && !aql_.disabled && !aql_state_poisoned_;
+    }
     const v4_nested::V4EffortLoopPolicy& active_v4_effort_policy() const noexcept { return v4_request_policy_; }
     // Wave-81 Astra §5.1: pure canonical V4 prefix-cache class derivation (Max == Persistent).
     static uint64_t compute_v4_prefix_class_id_u64(
@@ -2441,6 +2457,7 @@ public:
     float dsa_gumbel_beta() const noexcept { return dsa_gumbel_beta_; }
     // Wave-97 T1: Horizon-Speculative Retrieval (HSR) & AK5 Host-RAM GDP3 Excision Ring (both default OFF).
     bool hsr_enabled() const noexcept { return hsr_enabled_; }
+    bool hot_vram_tier_spilled() const noexcept { return hot_vram_tier_spilled_; }
     bool hsr_eligible() const noexcept {
         return hsr_enabled_ && hot_vram_tier_spilled_ && !batch_slab_mode_ &&
                !ag_hybrid_sequence_tainted_ &&
@@ -2453,9 +2470,31 @@ public:
     bool set_hsr_vram_only_dsa_mode(bool on) noexcept;
     bool hsr_snapshot_gdp_to_shared_big(int max_draft_m = 0) noexcept;
     bool hsr_restore_gdp_from_shared_big() noexcept;
+    bool hsr_last_draft_query(const float*& out_q, int& out_dim) const noexcept {
+        if (!hsr_last_q_valid_ || !h_hsr_last_q_ || hsr_last_q_dim_ <= 0) return false;
+        out_q = h_hsr_last_q_;
+        out_dim = hsr_last_q_dim_;
+        return true;
+    }
+    double hsr_estimated_t_scan_ms() const noexcept;
     hf::nemochonk::hsr::HsrStats hsr_stats() const noexcept { return hsr_ctrl_.stats(); }
     hf::nemochonk::hsr::HsrDinkelbachController& hsr_controller() noexcept { return hsr_ctrl_; }
     const hf::nemochonk::hsr::HsrDinkelbachController& hsr_controller() const noexcept { return hsr_ctrl_; }
+
+    // Wave-98 T1: opt-in Dual-CCD 96 MiB 3D V-Cache Temporal-Lookahead 2M-8M CPU Co-Indexer (default OFF).
+    bool dsa_dualccd_vcache_coindex_enabled() const noexcept {
+        return dsa_dualccd_vcache_coindex_enabled_ && dualccd_coindexer_ != nullptr;
+    }
+    hf::nemochonk::dualccd_coindex::DualCcdVcacheCoIndexer* dualccd_coindexer() noexcept {
+        return dualccd_coindexer_.get();
+    }
+    const hf::nemochonk::dualccd_coindex::DualCcdVcacheCoIndexer* dualccd_coindexer() const noexcept {
+        return dualccd_coindexer_.get();
+    }
+    hf::nemochonk::dualccd_coindex::DualCcdCoIndexStats dualccd_vcache_coindex_stats() const noexcept {
+        return dualccd_coindexer_ ? dualccd_coindexer_->stats()
+                                  : hf::nemochonk::dualccd_coindex::DualCcdCoIndexStats{};
+    }
 
     bool ak5_gdp3_ring_enabled() const noexcept { return ak5_enabled_ && ak5_ring_.allocated(); }
     int ak5_ring_interval() const noexcept { return ak5_ring_.interval(); }
@@ -2464,6 +2503,13 @@ public:
     uint64_t ak5_captures() const noexcept { return ak5_ring_.captures(); }
     uint64_t ak5_rollbacks() const noexcept { return ak5_ring_.rollbacks(); }
     bool ak5_rollback_gdp3_to_pre_loop(int32_t t_loop_start) noexcept;
+    // Wave-98 T2: Radeon Pro VII (16 GiB HBM2) Phase-B IPC client status (0 B VRAM when OFF).
+    bool pro7_ipc_connected() const noexcept {
+        return pro7_dual_gpu_enabled_ && pro7_client_.connected();
+    }
+    hf::nemochonk::pro7_ipc::Pro7Stats pro7_dual_gpu_stats() const noexcept {
+        return pro7_client_.stats(pro7_dual_gpu_enabled_);
+    }
     bool statetier_int8() const { return statetier_int8_; }
     bool q4_trunk() const { return use_q4_trunk_; }
     bool is_moe_exl3() const { return moe_pool_.is_exl3_mode(); }
@@ -3504,6 +3550,20 @@ private:
     void release_tkm_mtp() noexcept;
     void init_hsr_and_ak5_if_enabled();
     void release_hsr_and_ak5() noexcept;
+    void init_dualccd_vcache_coindex_if_enabled();
+    void release_dualccd_vcache_coindex() noexcept;
+    // Wave-98 T2 helpers (0 B VRAM, zero overhead when NEFON_PRO7_DUAL_GPU=0).
+    void init_pro7_dual_gpu_if_enabled() noexcept;
+    void release_pro7_dual_gpu() noexcept;
+    void pro7_sync_truncate_if_needed(int target_pos) noexcept;
+    bool pro7_sync_append_layer_rows(
+        int qo, uint32_t start_pos, uint32_t count,
+        const uint8_t* h_kv_layer, const uint8_t* h_idx_layer) noexcept;
+    bool pro7_try_attend_and_merge_decode_layer(
+        int qo, int M, int past_len, int remote_end, bool dsa_read_only,
+        const uint8_t* h_kv_layer, const uint8_t* h_idx_layer,
+        const float* o_local_f32, const float* lse_local_f32,
+        float* out_o_f32, float* out_lse_f32) noexcept;
     void ak5_maybe_capture_snapshot(int32_t prev_pos, int32_t new_pos) noexcept;
     void consume_dsa_cycle_span_mask_steps(int committed_tokens) noexcept;
     void maybe_update_dsa_gumbel_alpha(int total_pos) noexcept;
@@ -4294,6 +4354,7 @@ private:
     bool mflashkv_gpu_requested_ = false;       // NEFON_MFLASHKV_GPU (default 0 opt-in)
     bool hot_plus_mflash_slab_ = false;         // Wave-96: NEFON_HOT_PLUS_MFLASH_SLAB (default 0 opt-in)
     bool w96_mall_color_opt_ = false;           // Wave-96: NEFON_W96_MALL_COLOR_OPT (default 0 opt-in)
+    bool prefill_wideres_mall_tile_ = false;    // Wave-98: NEFON_PREFILL_WIDERES_MALL_TILE (default 0 opt-in)
     bool mflashkv_gpu_enabled_ = false;
     bool mflashkv_gpu_dirty_from_prefill_ = false;
     bool mflashkv_nope_fas_gpu_requested_ = false; // NEFON_MFLASHKV_NOPE_FAS_GPU (default 0 opt-in)
@@ -5416,9 +5477,25 @@ private:
     int32_t                                     hsr_snap_pos_ = 0;
     int                                         hsr_snap_ring_slot_ = 0;
     int                                         hsr_snap_max_m_ = 0;
+    int                                         hsr_snap_mtp_kv_pos_ = 0;
+    int                                         hsr_snap_mtp_kv_logical_pos_ = 0;
+    int                                         hsr_snap_hashed_blocks_ = 0;
+    Hash128                                     hsr_snap_rolling_hash_{};
+    size_t                                      hsr_snap_history_omni_len_ = 0;
+    std::vector<CommittedMediaSpan>             hsr_snap_media_spans_;
+    float*                                      h_hsr_snap_trunk_hid_ = nullptr;
+    size_t                                      hsr_snap_trunk_hid_elems_ = 0;
+    bool                                        hsr_snap_trunk_hid_valid_ = false;
+    float*                                      h_hsr_last_q_ = nullptr;
+    int                                         hsr_last_q_dim_ = 0;
+    bool                                        hsr_last_q_valid_ = false;
     hf::nemochonk::hsr::HsrConfig               hsr_cfg_{};
     hf::nemochonk::hsr::HsrSnapshotSlicePlan    hsr_snap_plan_{};
     hf::nemochonk::hsr::HsrDinkelbachController hsr_ctrl_{};
+
+    // ---- Wave-98 T1: opt-in Dual-CCD 96 MiB 3D V-Cache 2M-8M CPU Co-Indexer (0 threads when OFF) ----
+    bool                                        dsa_dualccd_vcache_coindex_enabled_ = false;
+    std::unique_ptr<hf::nemochonk::dualccd_coindex::DualCcdVcacheCoIndexer> dualccd_coindexer_;
 
     bool                                        ak5_enabled_ = false;
     uint64_t                                    ak5_generation_ = 1;
@@ -5426,6 +5503,20 @@ private:
     uint64_t                                    ak5_last_prefix_hash_ = hf::nemochonk::ak5::kPrefixHashBasis;
     cudaEvent_t                                 ev_ak5_d2h_done_ = nullptr;
     hf::nemochonk::ak5::Ak5Gdp3SnapshotRing     ak5_ring_{};
+
+    // ---- Wave-98 T2: opt-in Pro VII Phase-B POSIX shm IPC client (default OFF) ----
+    bool                                                  pro7_dual_gpu_enabled_ = false;
+    std::string                                           pro7_shm_name_;
+    uint32_t                                              pro7_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultTimeoutMs;
+    hf::nemochonk::pro7_ipc::Pro7IpcClient                pro7_client_{};
+    std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>    pro7_synced_rows_{};
+    std::vector<float>                                    pro7_h_q_attn_;
+    std::vector<float>                                    pro7_h_q_idx_;
+    std::vector<float>                                    pro7_h_w_proj_;
+    std::vector<float>                                    pro7_h_o_rem_;
+    std::vector<float>                                    pro7_h_o_out_;
+    std::vector<float>                                    pro7_h_lse_rem_;
+    std::vector<float>                                    pro7_h_lse_out_;
 
     // ---- Wave-29 WS-A-2: fused prefill MTP-KV populate (append-only, end of private section) ----
     // [mtp_kv_batch_cap_ + 1, dim] FP32 staging that splices the previous chunk's

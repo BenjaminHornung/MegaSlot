@@ -8,6 +8,7 @@
 #include "nemochonk_agspec_sam.hpp"
 #include "nemochonk_dh16_tree2.hpp"
 #include "nemochonk_grammar_spec_pack.hpp"
+#include "nemochonk_hsr_outer_loop.hpp"
 #include "m56_fast_path.hpp"
 #include "nemochonk_ch_dsg_sam.hpp"
 #include "nemochonk_schnellspur.hpp"
@@ -3118,6 +3119,86 @@ NemoChonkHttpServer::NemoChonkHttpServer(
                      infgram_adapter_.config().max_file_slots);
         std::fflush(stdout);
     }
+    {
+        const bool ig_on = idle_gap::parse_bool_env(hf::env::get("NEFON_IDLE_GAP_SCHEDULER"));
+        const int ig_delay_ms = idle_gap::parse_delay_ms_env(hf::env::get("NEFON_IDLE_GAP_DELAY_MS"));
+        idle_gap_scheduler_.configure(ig_on, ig_delay_ms);
+        if (ig_on) {
+            std::fprintf(stderr,
+                         "[NemoChonkServer] Wave-98 idle-gap scheduler ON (delay_ms=%d, lazy single SCHED_IDLE thread)\n",
+                         ig_delay_ms);
+            std::fflush(stderr);
+        }
+    }
+    perf_audit_header_enabled_ = perf_audit::parse_bool_env(hf::env::get("NEFON_PERF_AUDIT_HEADER"));
+    perf_audit_report_ = build_perf_audit_report();
+    if (perf_audit_header_enabled_) {
+        perf_audit::log_report_to_stderr(perf_audit_report_);
+    }
+}
+
+perf_audit::AuditReport NemoChonkHttpServer::build_perf_audit_report() const {
+    perf_audit::AuditInputs in;
+    in.edm_draft = (perf_audit::parse_int_env(hf::env::get("NEFON_EDM_DRAFT"), 0) != 0);
+    in.mtp_ingraph_step0 = engine_.is_initialized()
+        ? engine_.mtp_ingraph_step0_enabled()
+        : perf_audit::parse_bool_env(hf::env::get("NEFON_MTP_INGRAPH_STEP0"));
+    in.hot_vram_tokens = engine_.is_initialized()
+        ? engine_.effective_hot_vram_tokens()
+        : perf_audit::parse_int_env(hf::env::get("NEFON_HOT_VRAM_TOKENS"), 0);
+    in.hot_plus_mflash_slab = engine_.is_initialized()
+        ? engine_.hot_plus_mflash_slab_enabled()
+        : perf_audit::parse_bool_env(hf::env::get("NEFON_HOT_PLUS_MFLASH_SLAB"));
+    in.mflashkv_requested = engine_.is_initialized()
+        ? engine_.mflashkv_gpu_requested()
+        : perf_audit::parse_bool_env(hf::env::get("NEFON_MFLASHKV_GPU"));
+    in.box64_requested = engine_.is_initialized()
+        ? (engine_.box64_decode_requested() || engine_.prefill_box64_requested())
+        : (perf_audit::parse_bool_env(hf::env::get("NEFON_DSA_SID64_BOX64_DECODE")) ||
+           perf_audit::parse_bool_env(hf::env::get("NEFON_DSA_PREFILL_BOX64")));
+    in.idx_vram_slab_mib = engine_.is_initialized()
+        ? engine_.vram_idx_slab_mib()
+        : w78_t3b::resolve_vram_idx_slab_mib_with_sid64(
+              in.hot_vram_tokens,
+              hf::env::get("NEFON_IDX_VRAM_SLAB_MIB"),
+              hf::env::get("NEFON_8M_VRAM_IDX_SLAB_MIB"),
+              perf_audit::parse_bool_env(hf::env::get("NEFON_DSA_SID64_DECODE")),
+              in.hot_plus_mflash_slab);
+    in.v4_active = engine_.is_initialized()
+        ? engine_.v4_loop_enabled()
+        : false;
+    in.v4_pair_mall_cache = engine_.is_initialized()
+        ? engine_.v4_pair_mall_cache()
+        : perf_audit::parse_int_env(hf::env::get("NEFON_V4_PAIR_MALL_CACHE"), 0);
+    in.specdepth_active = specdepth_policy_.enabled;
+    in.specdepth_exact_entropy = engine_.is_initialized()
+        ? engine_.specdepth_exact_entropy_enabled()
+        : perf_audit::parse_bool_env(hf::env::get("NEFON_SPECDEPTH_EXACT_ENTROPY"));
+    in.multi_lora_active = (engine_.runtime_lora_names().size() > 1u);
+    in.born_user_scale_norm = perf_audit::parse_bool_env(hf::env::get("NEFON_LORA_BORN_USER_SCALE_NORM"));
+    in.v4_macro_tau = engine_.is_initialized()
+        ? engine_.v4_macro_tau()
+        : perf_audit::parse_float_env(hf::env::get("NEFON_V4_MACRO_TAU"), 0.0f);
+    in.v4_halt_tap_parity = engine_.is_initialized()
+        ? engine_.v4_halt_tap_parity()
+        : perf_audit::parse_bool_env(hf::env::get("NEFON_V4_HALT_TAP_PARITY"));
+    in.aql_requested = engine_.is_initialized()
+        ? engine_.aql_replay_requested()
+        : (perf_audit::parse_int_env(hf::env::get("NEFON_AQL_REPLAY"), 0) > 0);
+    in.aql_actually_active = engine_.is_initialized()
+        ? engine_.aql_replay_active()
+        : false;
+    const bool env_au_int8 = perf_audit::parse_bool_env(hf::env::get("NEFON_OPTICPAK_AU_INT8"));
+    const bool env_au_wmma = perf_audit::parse_bool_env(hf::env::get("NEFON_OPTICPAK_AU_INT8_NATIVE_WMMA"));
+    if (engine_.is_initialized() && engine_.has_vision()) {
+        const auto vst = engine_.vision_status();
+        in.opticpak_au_int8 = vst.au_int8_active || env_au_int8;
+        in.opticpak_au_int8_native_wmma = vst.au_int8_native_wmma || env_au_wmma;
+    } else {
+        in.opticpak_au_int8 = env_au_int8;
+        in.opticpak_au_int8_native_wmma = env_au_wmma;
+    }
+    return perf_audit::evaluate(in);
 }
 
 NemoChonkHttpServer::~NemoChonkHttpServer() {
@@ -3365,6 +3446,7 @@ void NemoChonkHttpServer::stop_opticpak_warmup() {
 
 void NemoChonkHttpServer::stop() {
     stop_requested_.store(true);
+    idle_gap_scheduler_.stop();
     opticpak_warmup_.request_cancel();
     turn_gate_.notify_stop();
     batch_cohorts_.notify_all();
@@ -4594,6 +4676,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
         ~RealRequestWaitGuard() noexcept { done(); }
     } real_wait_guard(waiting_real_requests_);
+    idle_gap::IdleGapScheduler::RequestGuard idle_gap_guard(idle_gap_scheduler_);
 
     // Wave-48B / Wave-82 Track B2: opt-in heterogeneous continuous streaming batching.
     std::string hetero_reject_reason;
@@ -6443,6 +6526,245 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
             return engine_draft_mtp(engine_, lt, p, mk, buf);
         };
+        // Wave-98 T1: Live outer HSR macro-draft/verify loop (100% TVD=0, fail-closed on any
+        // ineligible mode, pre-spill, SpecSplice-K12, Grammar Spec-Pack, batch_slab_mode,
+        // return_logprobs, ag_hybrid_sequence_tainted, or K_1* < 4).
+        if (resolve_hsr_round_eligible(
+                engine_.hsr_eligible(),
+                params.return_logprobs,
+                params.top_logprobs,
+                specsplice_k12_req,
+                grammar_spec_pack_req,
+                engine_.batch_slab_mode(),
+                engine_.in_guest_mode(),
+                step_grammar || step_spec_grammar || step_grammar_spec_pack_base || step_ch_dsg,
+                deepconf_active,
+                force_tool.active(),
+                clm_residual_here,
+                has_penalties || !params.logit_bias.empty(),
+                persistent_enabled || sd_persistent || step_nowait,
+                think_loop_force_close || think_budget.due()) &&
+            early_exit.entropy_think_exit <= 0.0f &&
+            eng_vcap >= hf::nemochonk::hsr::kMinK1 &&
+            eng_chunk_cap >= hf::nemochonk::hsr::kMinK1 &&
+            rem_toks > hf::nemochonk::hsr::kMinK1 &&
+            (ctx_cap - pos) > hf::nemochonk::hsr::kMinK1) {
+            auto& hsr_ctrl = engine_.hsr_controller();
+            if (hsr_ctrl.t_scan_ema_ms() <= 0.0) {
+                hsr_ctrl.seed_timings(engine_.hsr_estimated_t_scan_ms());
+            }
+            struct EngineHsrOps {
+                std::decay_t<decltype(engine_)>& eng;
+                bool greedy;
+                NemoChonkSampleParams base_sp;
+                bool snapshot_gdp(int max_draft_m) noexcept {
+                    return eng.hsr_snapshot_gdp_to_shared_big(max_draft_m);
+                }
+                bool set_vram_only(bool on) noexcept {
+                    return eng.set_hsr_vram_only_dsa_mode(on);
+                }
+                int64_t draft_step(
+                    int64_t in_tok, int32_t p, float /*temp*/, uint64_t step_seed,
+                    int /*step_idx*/, float& out_prob, const float*& out_q, int& out_q_dim)
+                {
+                    int64_t d_tok = 0;
+                    if (greedy) {
+                        d_tok = static_cast<int64_t>(eng.eval_step(in_tok, p, /*return_logits=*/false));
+                    } else {
+                        NemoChonkSampleParams sp_j = base_sp;
+                        sp_j.rng_seed = step_seed;
+                        d_tok = static_cast<int64_t>(eng.eval_step_sampled(in_tok, p, sp_j, /*top_logprobs=*/0));
+                    }
+                    out_prob = eng.last_logits_top1_prob();
+                    if (!eng.hsr_last_draft_query(out_q, out_q_dim)) {
+                        out_q = nullptr;
+                        out_q_dim = 0;
+                    }
+                    return d_tok;
+                }
+                bool restore_gdp_and_rewind(int32_t /*pos_start*/) noexcept {
+                    return eng.hsr_restore_gdp_from_shared_big();
+                }
+                bool verify_chunk(
+                    int64_t pending_tok, const int64_t* drafts, int chunk_k,
+                    float /*temp*/, uint64_t verify_round_seed, const uint64_t* /*step_seeds*/,
+                    int /*step_offset*/, int& out_accepted, int64_t& out_next_tok)
+                {
+                    if (chunk_k <= 0 || drafts == nullptr) {
+                        if (greedy) {
+                            out_next_tok = static_cast<int64_t>(
+                                eng.eval_step(pending_tok, eng.current_seq_len(), /*return_logits=*/false));
+                        } else {
+                            NemoChonkSampleParams sp_v = base_sp;
+                            sp_v.rng_seed = verify_round_seed;
+                            out_next_tok = static_cast<int64_t>(
+                                eng.eval_step_sampled(pending_tok, eng.current_seq_len(), sp_v, /*top_logprobs=*/0));
+                        }
+                        out_accepted = 0;
+                        return true;
+                    }
+                    if (greedy) {
+                        const auto vr = eng.verify_draft_tokens(
+                            pending_tok, drafts, chunk_k, /*return_logits=*/false, /*top_logprobs=*/0);
+                        out_accepted = vr.accepted;
+                        out_next_tok = vr.next_token;
+                    } else {
+                        NemoChonkSampleParams sp_v = base_sp;
+                        sp_v.rng_seed = verify_round_seed;
+                        const auto vr = eng.verify_draft_tokens_sampled(
+                            pending_tok, drafts, chunk_k, sp_v, /*return_logits=*/false, /*top_logprobs=*/0);
+                        out_accepted = vr.accepted;
+                        out_next_tok = vr.next_token;
+                    }
+                    return true;
+                }
+                double now_ms() const noexcept {
+                    using clock = std::chrono::steady_clock;
+                    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+                }
+            } hsr_ops{engine_, step_greedy_fast, step_greedy_fast ? NemoChonkSampleParams{} : ensure_round_sp()};
+
+            invalidate_next_round_seed();
+            hf::nemochonk::hsr::HsrRoundRequest hreq{};
+            hreq.pending_token = next_tok;
+            hreq.pos_start = pos;
+            hreq.post_spill = engine_.hot_vram_tier_spilled();
+            hreq.max_emit = std::min(rem_toks, ctx_cap - pos);
+            hreq.think_headroom = (think_budget.in_think && think_budget.limit > 0)
+                ? std::max(0, think_budget.limit - think_budget.used)
+                : -1;
+            hreq.max_verify_k = std::min(eng_vcap, eng_chunk_cap);
+            hreq.single_pass_only = true;
+            hreq.temperature = step_greedy_fast ? 0.0f : params.temperature;
+            hreq.drift_tau = hsr_ctrl.config().drift_tau;
+            hreq.rng_state = &rng_state;
+            hreq.is_stop_or_eos = [&](int64_t t) noexcept -> bool {
+                return is_barrier_stop(t) ||
+                       (tok_.eos_token_id() >= 0 && t == tok_.eos_token_id()) ||
+                       (tok_.think_open_id() >= 0 && t == tok_.think_open_id()) ||
+                       (tok_.think_close_id() >= 0 && t == tok_.think_close_id());
+            };
+            hreq.cancel_check = check_persistent_cancel;
+
+            const auto hres = hf::nemochonk::hsr::run_hsr_macro_round(hsr_ctrl, hsr_ops, hreq);
+            if (hres.cancelled) {
+                break;
+            }
+            if (hres.restore_failed || hres.verify_failed) {
+                res.aborted = true;
+                res.finish_reason = "stop";
+                break;
+            }
+            if (hres.engaged) {
+                auto rollback_hsr_to = [&](int keep_drafts) {
+                    if (!engine_.rollback_last_verify(keep_drafts)) {
+                        engine_.truncate_to(pos + 1 + keep_drafts);
+                    }
+                };
+                bool done = false;
+                bool mid_burst_stop = false;
+                bool think_loop_mid_close = false;
+                bool reeval_boundary_m1 = false;
+                int consumed = 0;
+                for (int i = 0; i < hres.accepted_count; ++i) {
+                    const int64_t acc_tok = hres.accepted_tokens[static_cast<size_t>(i)];
+                    const bool was_grammar_off = !rag.should_mask();
+                    if (!emit_one(acc_tok)) {
+                        done = true;
+                        break;
+                    }
+                    ++consumed;
+                    if (think_loop_force_close && think_budget.in_think) {
+                        rollback_hsr_to(std::max(0, consumed - 1));
+                        next_tok = acc_tok;
+                        think_loop_mid_close = true;
+                        mid_burst_stop = true;
+                        break;
+                    }
+                    const bool grammar_just_turned_on = (was_grammar_off && rag.should_mask());
+                    if (think_budget.due() || force_tool.due() || grammar_just_turned_on) {
+                        rollback_hsr_to(std::max(0, consumed - 1));
+                        next_tok = acc_tok;
+                        reeval_boundary_m1 = (!think_budget.due() && !force_tool.due());
+                        mid_burst_stop = true;
+                        break;
+                    }
+                }
+                ++req_spec_steps;
+                req_spec_verified += static_cast<uint64_t>(hres.drafted_count);
+                req_spec_accepted += static_cast<uint64_t>(hres.accepted_count);
+                req_spec_consumed += static_cast<uint64_t>(consumed);
+                total_spec_steps_.fetch_add(1, std::memory_order_relaxed);
+                total_spec_verified_.fetch_add(static_cast<uint64_t>(hres.drafted_count), std::memory_order_relaxed);
+                total_spec_accepted_.fetch_add(static_cast<uint64_t>(consumed), std::memory_order_relaxed);
+                if (live_turn_seq > 0) {
+                    live_batch.push_spec(static_cast<size_t>(hres.drafted_count), static_cast<size_t>(consumed));
+                }
+                if (agspec_live && consumed > 0) {
+                    engine_.agspec_ingest_tokens(hres.accepted_tokens.data(), consumed);
+                }
+                if (done) {
+                    const int target_len = pos + 1 + consumed;
+                    if (engine_.current_seq_len() > target_len) {
+                        rollback_hsr_to(consumed);
+                    }
+                    break;
+                }
+                if (mid_burst_stop) {
+                    if (think_loop_mid_close) {
+                        think_loop_force_close = false;
+                        res.recovered_loop = true;
+                        think_budget.ensure_early_close_tokens(tok_);
+                        const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                        const size_t gen_before = res.gen_ids.size();
+                        persistent_ctrl.in_cue_injection = true;
+                        const bool fc_ok = think_budget.force_close_think_loop(
+                            engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra);
+                        persistent_ctrl.in_cue_injection = false;
+                        record_synthetic_span(gen_before);
+                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                        if (!fc_ok) {
+                            if (!res.aborted && !res.console_aborted && !res.preempted && !res.deepconf_pruned) {
+                                res.finish_reason = "length";
+                                res.loop_stop_reason = think_loop_reason;
+                            }
+                            break;
+                        }
+                    } else if (think_budget.due()) {
+                        const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
+                        const size_t gen_before = res.gen_ids.size();
+                        const bool fc_ok = think_budget.force_close(
+                            engine_, next_tok, ctx_cap, eval_next_fn, emit_one, extra);
+                        record_synthetic_span(gen_before);
+                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                        if (!fc_ok) break;
+                    } else if (force_tool.due()) {
+                        const size_t gen_before = res.gen_ids.size();
+                        const bool inj_ok = force_tool.inject(
+                            engine_, next_tok, ctx_cap, eval_next_fn, emit_one);
+                        record_synthetic_span(gen_before);
+                        req_injected_tokens += static_cast<uint64_t>(res.gen_ids.size() - gen_before);
+                        if (!inj_ok) break;
+                    } else if (reeval_boundary_m1) {
+                        const int bpos = engine_.current_seq_len();
+                        ++req_m1_steps;
+                        if (rag.should_mask()) {
+                            (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, /*return_logits=*/true);
+                            next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
+                        } else if (step_greedy_fast) {
+                            next_tok = static_cast<int64_t>(engine_.eval_step(static_cast<int32_t>(next_tok), bpos, false));
+                        } else {
+                            next_tok = static_cast<int64_t>(engine_.eval_step_sampled(
+                                next_tok, bpos, ensure_round_sp(), 0));
+                        }
+                    }
+                    continue;
+                }
+                next_tok = hres.next_token;
+                continue;
+            }
+        }
+
         if (!force_tool.active() && (!step_grammar || step_spec_grammar) && !clm_residual_here &&
             spec_logprobs_ok &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
@@ -9861,6 +10183,7 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
 {
     NemoChonkWarmResult wres;
     wres.prompt_tokens = prompt_ids.size();
+    idle_gap::IdleGapScheduler::RequestGuard idle_gap_guard(idle_gap_scheduler_);
     // `bg_preempted` MUST be declared before `lease` so `lease` releases (and clears
     // PriorityTurnGate::holder_preempt_flag_) before `bg_preempted` goes out of scope.
     std::atomic<bool> bg_preempted{false};
@@ -10534,6 +10857,18 @@ void NemoChonkHttpServer::run() {
                 {"captures", engine_.ak5_captures()},
                 {"rollbacks", engine_.ak5_rollbacks()}
             }},
+            {"pro7_dual_gpu", [&]() -> nlohmann::json {
+                const auto p7 = engine_.pro7_dual_gpu_stats();
+                return nlohmann::json{
+                    {"enabled", p7.enabled},
+                    {"connected", p7.connected},
+                    {"remote_tokens", p7.remote_tokens},
+                    {"remote_calls", p7.remote_calls},
+                    {"remote_timeouts", p7.remote_timeouts},
+                    {"fallback_count", p7.fallback_count},
+                    {"avg_rtt_us", p7.avg_rtt_us}
+                };
+            }()},
             {"specsplice", {
                 {"enabled", resolve_specsplice_k12_from_env()},
                 {"max_k", resolve_specsplice_max_k_from_env()},
@@ -10544,6 +10879,42 @@ void NemoChonkHttpServer::run() {
                 {"anchor_hits", specsplice_anchor_hits_.load(std::memory_order_relaxed)},
                 {"clamped", specsplice_clamped_.load(std::memory_order_relaxed)}
             }},
+            {"idle_gap_scheduler", [&]() -> nlohmann::json {
+                const auto ig = idle_gap_scheduler_.stats();
+                return nlohmann::json{
+                    {"enabled", ig.enabled},
+                    {"delay_ms", ig.delay_ms},
+                    {"tasks_completed", ig.tasks_completed},
+                    {"tasks_preempted", ig.tasks_preempted},
+                    {"idle_windows_harvested", ig.idle_windows_harvested},
+                    {"avg_preempt_us", std::round(ig.avg_preempt_us * 100.0) / 100.0},
+                    {"max_preempt_us", std::round(ig.max_preempt_us * 100.0) / 100.0},
+                    {"queued_tasks", ig.queued_tasks},
+                    {"thread_started", ig.thread_started}
+                };
+            }()},
+            {"perf_audit", [&]() -> nlohmann::json {
+                const auto rep = build_perf_audit_report();
+                nlohmann::json findings = nlohmann::json::array();
+                for (const auto& f : rep.findings) {
+                    findings.push_back({
+                        {"code", f.code},
+                        {"severity", f.severity},
+                        {"message", f.message},
+                        {"recommendation", f.recommendation}
+                    });
+                }
+                return nlohmann::json{
+                    {"header_enabled", perf_audit_header_enabled_},
+                    {"ok", rep.ok},
+                    {"checks_run", rep.checks_run},
+                    {"conflict_count", rep.conflict_count},
+                    {"warn_count", rep.warn_count},
+                    {"total_findings", rep.findings.size()},
+                    {"header_value", rep.header_value},
+                    {"findings", std::move(findings)}
+                };
+            }()},
             {"slot0", slots["slot0"]},
             {"slot1", slots["slot1"]},
             {"slot2", slots["slot2"]},
@@ -11895,6 +12266,9 @@ void NemoChonkHttpServer::run() {
         // Wave-56 Phase-A: media summary of the render that just succeeded (pure text -> 0 parts, identity {0,0}).
         const omni::OmniRenderMediaSummary omni_mm = omni::omni_last_render_media();
         res.set_header("X-MegaSlot-Effort", eff_res.header_value);
+        if (perf_audit_header_enabled_) {
+            res.set_header("X-MegaSlot-Perf-Audit", build_perf_audit_report().header_value);
+        }
 
         // W9-2 (PF-9 D1): Opt-in 2-pass coarse-to-fine prompt compression BEFORE run_generation.
         // Zero overhead & zero behavior change when NEFON_2PASS_PREFILL=0 (default).
@@ -12790,6 +13164,9 @@ void NemoChonkHttpServer::run() {
         }
         const omni::OmniRenderMediaSummary omni_mm = omni::omni_last_render_media();   // Wave-56 Phase-A
         res.set_header("X-MegaSlot-Effort", eff_res.header_value);
+        if (perf_audit_header_enabled_) {
+            res.set_header("X-MegaSlot-Perf-Audit", build_perf_audit_report().header_value);
+        }
 
         if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
             err_count_.fetch_add(1);

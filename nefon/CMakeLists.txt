@@ -2354,6 +2354,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w97_hsr_ak5_gdp3_cpu COMMAND test_w97_hsr_ak5_gdp3_cpu)
 
+    # CPU-only: Wave-98 T1 Outer HSR Macro-Draft/Verify Loop + Dual-CCD 96 MiB 3D V-Cache Co-Indexer.
+    add_executable(test_w98_hsr_outer_loop_dualccd_coindex_cpu tests/test_w98_hsr_outer_loop_dualccd_coindex_cpu.cpp)
+    target_link_libraries(test_w98_hsr_outer_loop_dualccd_coindex_cpu PRIVATE Threads::Threads)
+    target_include_directories(test_w98_hsr_outer_loop_dualccd_coindex_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w98_hsr_outer_loop_dualccd_coindex_cpu COMMAND test_w98_hsr_outer_loop_dualccd_coindex_cpu)
+
     # CPU-only: Wave-96 T4 CoW spilled-prefix reuse + Super4096-VRAM 8M + 16T parallel Tekken.
     add_executable(test_w96_cow_prefix_super4096_8m_cpu tests/test_w96_cow_prefix_super4096_8m_cpu.cpp)
     target_link_libraries(test_w96_cow_prefix_super4096_8m_cpu PRIVATE nefon_core Threads::Threads)
@@ -2369,6 +2377,29 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w97_ag_transport_b4_cow_cpu COMMAND test_w97_ag_transport_b4_cow_cpu)
+
+    # CPU-only: Wave-98 T2 Pro VII (16 GiB HBM2) Phase-B POSIX SHM IPC Client & LSE Merge.
+    add_executable(test_w98_pro7_phase_b_ipc_cpu tests/test_w98_pro7_phase_b_ipc_cpu.cpp)
+    target_include_directories(test_w98_pro7_phase_b_ipc_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
+    target_link_libraries(test_w98_pro7_phase_b_ipc_cpu PRIVATE Threads::Threads rt)
+    add_test(NAME test_w98_pro7_phase_b_ipc_cpu COMMAND test_w98_pro7_phase_b_ipc_cpu)
+
+    # CPU-only: Wave-98 T3 binary .tekken.bin cache + idle-gap scheduler + perf-audit header.
+    add_executable(test_w98_fastboot_idlegap_perfaudit_cpu tests/test_w98_fastboot_idlegap_perfaudit_cpu.cpp)
+    target_link_libraries(test_w98_fastboot_idlegap_perfaudit_cpu PRIVATE nefon_core Threads::Threads)
+    target_include_directories(test_w98_fastboot_idlegap_perfaudit_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w98_fastboot_idlegap_perfaudit_cpu COMMAND test_w98_fastboot_idlegap_perfaudit_cpu)
+
+    # CPU-only: Wave-98 T4 WideRes <=2048 MALL tiling (0-ULP parity, <=54 MiB budget, registry) + W96/host-pass guards.
+    add_executable(test_w98_mall_wideres_tile_and_hostpass_cpu tests/test_w98_mall_wideres_tile_and_hostpass_cpu.cpp)
+    target_include_directories(test_w98_mall_wideres_tile_and_hostpass_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w98_mall_wideres_tile_and_hostpass_cpu COMMAND test_w98_mall_wideres_tile_and_hostpass_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

@@ -57,6 +57,29 @@ public:
     }
     bool parallel_encode_enabled() const noexcept;
 
+    // Wave-98 T3: opt-in mmap-friendly binary .tekken.bin cache (NEFON_TEKKEN_BIN_CACHE=1).
+    void set_bin_cache_enabled(bool enabled) const noexcept {
+        bin_cache_override_.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    }
+    void set_bin_cache_dir(std::string dir) const {
+        std::lock_guard<std::mutex> lk(bin_cache_mu_);
+        bin_cache_dir_ = std::move(dir);
+    }
+    bool bin_cache_enabled() const noexcept;
+    bool last_load_used_bin_cache() const noexcept {
+        return last_load_used_bin_cache_.load(std::memory_order_relaxed);
+    }
+    bool last_load_rebuilt_bin_cache() const noexcept {
+        return last_load_rebuilt_bin_cache_.load(std::memory_order_relaxed);
+    }
+    std::string last_bin_cache_path() const {
+        std::lock_guard<std::mutex> lk(bin_cache_mu_);
+        return last_bin_cache_path_;
+    }
+    double last_load_ms() const noexcept {
+        return last_load_ms_.load(std::memory_order_relaxed);
+    }
+
     std::string decode(const std::vector<int64_t>& ids, bool skip_special_tokens = false) const;
     std::string decode_one(int64_t id, bool skip_special_tokens = false) const;
 
@@ -109,7 +132,15 @@ private:
     mutable std::shared_ptr<const ParallelIndex> parallel_index_;
     mutable std::atomic<int> parallel_override_{-1}; // -1 = read NEFON_TEKKEN_PARALLEL_ENCODE env, 0 = off, 1 = on
     mutable std::atomic<size_t> parallel_max_threads_{16};
+    mutable std::mutex bin_cache_mu_;
+    mutable std::string bin_cache_dir_;
+    mutable std::string last_bin_cache_path_;
+    mutable std::atomic<int> bin_cache_override_{-1}; // -1 = read NEFON_TEKKEN_BIN_CACHE env, 0 = off, 1 = on
+    mutable std::atomic<bool> last_load_used_bin_cache_{false};
+    mutable std::atomic<bool> last_load_rebuilt_bin_cache_{false};
+    mutable std::atomic<double> last_load_ms_{0.0};
     bool regex_pattern_verified_ = false;
+    void load_from_json_string_impl(const std::string& json_text, void* out_cache_payload);
     void reset();
     void compile_regex(const std::string& pattern);
     void rebuild_special_index();

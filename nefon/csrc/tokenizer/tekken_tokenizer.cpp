@@ -2,11 +2,13 @@
 #include <pcre2.h>
 
 #include "tekken_tokenizer.hpp"
+#include "nemochonk_tekken_bincache.hpp"
 #include "nemochonk_tekken_parallel.hpp"
 #include "env_compat.hpp"
 #include "json.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -114,6 +116,14 @@ bool TekkenTokenizer::parallel_encode_enabled() const noexcept {
     return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y';
 }
 
+bool TekkenTokenizer::bin_cache_enabled() const noexcept {
+    const int ovr = bin_cache_override_.load(std::memory_order_relaxed);
+    if (ovr >= 0) return ovr != 0;
+    const char* s = hf::env::get("NEFON_TEKKEN_BIN_CACHE");
+    if (!s || s[0] == '\0') return false;
+    return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y';
+}
+
 std::shared_ptr<const TekkenTokenizer::ParallelIndex> TekkenTokenizer::ensure_parallel_index() const {
     std::lock_guard<std::mutex> lk(parallel_mu_);
     if (!parallel_index_) {
@@ -210,21 +220,193 @@ void TekkenTokenizer::rebuild_special_index() {
 }
 
 void TekkenTokenizer::load(const std::string& model_dir) {
+    const auto t0 = std::chrono::steady_clock::now();
+    last_load_used_bin_cache_.store(false, std::memory_order_relaxed);
+    last_load_rebuilt_bin_cache_.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(bin_cache_mu_);
+        last_bin_cache_path_.clear();
+    }
+
     std::string tk_path = model_dir;
     std::error_code ec;
     if (std::filesystem::is_directory(model_dir, ec)) {
         tk_path = model_dir + "/tekken.json";
     }
+
+    const bool use_cache = bin_cache_enabled();
+    tekken_bincache::SourceProvenance prov{};
+    bool have_prov = false;
+    std::vector<std::string> candidates;
+
+    if (use_cache) {
+        std::string explicit_dir;
+        {
+            std::lock_guard<std::mutex> lk(bin_cache_mu_);
+            explicit_dir = bin_cache_dir_;
+        }
+        if (explicit_dir.empty()) {
+            if (const char* env_dir = hf::env::get("NEFON_TEKKEN_BIN_CACHE_DIR");
+                env_dir && env_dir[0] != '\0') {
+                explicit_dir = env_dir;
+            }
+        }
+        std::string prov_err;
+        if (tekken_bincache::compute_source_provenance(tk_path, prov, prov_err)) {
+            have_prov = true;
+            candidates = tekken_bincache::candidate_cache_paths(tk_path, explicit_dir);
+            for (const auto& cand : candidates) {
+                std::error_code eec;
+                if (!std::filesystem::exists(cand, eec) || eec) continue;
+                std::string cache_err;
+                std::string loaded_pattern;
+                uint32_t loaded_base_count = 0u;
+                bool ok = tekken_bincache::load_and_verify_mmap(
+                    cand,
+                    prov,
+                    [&](const tekken_bincache::CacheHeader& h,
+                        const std::array<int64_t, tekken_bincache::kNumNamedSpecial>& sp_ids,
+                        std::string_view pattern,
+                        std::string_view default_effort,
+                        const std::vector<std::string_view>& reasoning_vals) {
+                        reset();
+                        vocab_size_ = h.vocab_size;
+                        default_num_special_tokens_ = h.default_num_special_tokens;
+                        loaded_base_count = h.base_count;
+                        loaded_pattern.assign(pattern.data(), pattern.size());
+                        decoder_.resize(static_cast<size_t>(vocab_size_));
+                        is_special_.assign(static_cast<size_t>(vocab_size_), false);
+                        encoder_.reserve(static_cast<size_t>(vocab_size_) * 2u);
+                        specials_.reserve(h.num_special_tokens);
+
+                        bos_id_                   = sp_ids[0];
+                        eos_id_                   = sp_ids[1];
+                        inst_open_id_             = sp_ids[2];
+                        inst_close_id_            = sp_ids[3];
+                        available_tools_open_id_  = sp_ids[4];
+                        available_tools_close_id_ = sp_ids[5];
+                        tool_results_open_id_     = sp_ids[6];
+                        tool_results_close_id_    = sp_ids[7];
+                        tool_calls_id_            = sp_ids[8];
+                        system_prompt_open_id_    = sp_ids[9];
+                        system_prompt_close_id_   = sp_ids[10];
+                        args_id_                  = sp_ids[11];
+                        think_open_id_            = sp_ids[12];
+                        think_close_id_           = sp_ids[13];
+                        model_settings_open_id_   = sp_ids[14];
+                        model_settings_close_id_  = sp_ids[15];
+
+                        reasoning_values_.clear();
+                        reasoning_values_.reserve(reasoning_vals.size());
+                        for (std::string_view rv : reasoning_vals) {
+                            reasoning_values_.emplace_back(rv.data(), rv.size());
+                        }
+                        default_reasoning_effort_.assign(default_effort.data(), default_effort.size());
+                    },
+                    [&](int32_t id, std::string_view raw_sv) {
+                        if (id >= static_cast<int32_t>(decoder_.size())) {
+                            decoder_.resize(static_cast<size_t>(id) + 1u);
+                            is_special_.resize(static_cast<size_t>(id) + 1u, false);
+                        }
+                        std::string raw(raw_sv.data(), raw_sv.size());
+                        encoder_.emplace(raw, static_cast<int64_t>(id));
+                        decoder_[static_cast<size_t>(id)] = std::move(raw);
+                    },
+                    [&](int32_t id, std::string_view tok_sv) {
+                        if (id >= static_cast<int32_t>(decoder_.size())) {
+                            decoder_.resize(static_cast<size_t>(id) + 1u);
+                            is_special_.resize(static_cast<size_t>(id) + 1u, false);
+                        }
+                        std::string tok_str(tok_sv.data(), tok_sv.size());
+                        decoder_[static_cast<size_t>(id)] = tok_str;
+                        is_special_[static_cast<size_t>(id)] = true;
+                        specials_.emplace_back(tok_str, id);
+                        special_map_[tok_str] = static_cast<int64_t>(id);
+                    },
+                    cache_err);
+                if (ok) {
+                    compile_regex(loaded_pattern);
+                    rebuild_special_index();
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    last_load_used_bin_cache_.store(true, std::memory_order_relaxed);
+                    last_load_ms_.store(ms, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> lk(bin_cache_mu_);
+                        last_bin_cache_path_ = cand;
+                    }
+                    std::fprintf(stderr,
+                                 "[TekkenTokenizer] Loaded binary cache %s (%u base + %zu special, vocab=%d, eos=%lld, %.2f ms)\n",
+                                 cand.c_str(), loaded_base_count, specials_.size(), vocab_size_,
+                                 static_cast<long long>(eos_id_), ms);
+                    return;
+                }
+                std::fprintf(stderr,
+                             "[TekkenBinCache] Fallback to JSON (rejected %s: %s)\n",
+                             cand.c_str(), cache_err.c_str());
+            }
+        } else {
+            std::fprintf(stderr,
+                         "[TekkenBinCache] Fallback to JSON (provenance failed for %s: %s)\n",
+                         tk_path.c_str(), prov_err.c_str());
+        }
+    }
+
     std::ifstream tf(tk_path);
     if (!tf.is_open()) {
         throw std::runtime_error("TekkenTokenizer: cannot open " + tk_path);
     }
     std::ostringstream ss;
     ss << tf.rdbuf();
-    load_from_json_string(ss.str());
+
+    if (use_cache && have_prov && !candidates.empty()) {
+        tekken_bincache::CachePayloadData payload;
+        load_from_json_string_impl(ss.str(), &payload);
+        std::vector<uint8_t> payload_bytes;
+        tekken_bincache::CacheHeader header{};
+        std::string ser_err;
+        if (tekken_bincache::build_serialized_image(prov, payload, payload_bytes, header, ser_err)) {
+            for (const auto& cand : candidates) {
+                std::string werr;
+                if (tekken_bincache::write_cache_atomic(cand, header, payload_bytes, werr)) {
+                    last_load_rebuilt_bin_cache_.store(true, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> lk(bin_cache_mu_);
+                        last_bin_cache_path_ = cand;
+                    }
+                    std::fprintf(stderr,
+                                 "[TekkenBinCache] Wrote atomic cache %s (%zu bytes)\n",
+                                 cand.c_str(), sizeof(header) + payload_bytes.size());
+                    break;
+                }
+                std::fprintf(stderr,
+                             "[TekkenBinCache] Cannot write %s: %s\n",
+                             cand.c_str(), werr.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[TekkenBinCache] Serialize skipped: %s\n", ser_err.c_str());
+        }
+    } else {
+        load_from_json_string_impl(ss.str(), nullptr);
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    last_load_ms_.store(ms, std::memory_order_relaxed);
 }
 
 void TekkenTokenizer::load_from_json_string(const std::string& json_text) {
+    const auto t0 = std::chrono::steady_clock::now();
+    last_load_used_bin_cache_.store(false, std::memory_order_relaxed);
+    last_load_rebuilt_bin_cache_.store(false, std::memory_order_relaxed);
+    load_from_json_string_impl(json_text, nullptr);
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    last_load_ms_.store(ms, std::memory_order_relaxed);
+}
+
+void TekkenTokenizer::load_from_json_string_impl(const std::string& json_text, void* out_cache_payload) {
+    auto* cache_out = static_cast<tekken_bincache::CachePayloadData*>(out_cache_payload);
     reset();
 
     nlohmann::json root = nlohmann::json::parse(json_text);
@@ -261,6 +443,7 @@ void TekkenTokenizer::load_from_json_string(const std::string& json_text) {
 
     if (root.contains("vocab") && root["vocab"].is_array()) {
         const auto& vocab = root["vocab"];
+        if (cache_out) cache_out->base_tokens.reserve(vocab.size());
         for (size_t i = 0; i < vocab.size(); ++i) {
             const auto& entry = vocab[i];
             if (!entry.is_object()) continue;
@@ -281,6 +464,9 @@ void TekkenTokenizer::load_from_json_string(const std::string& json_text) {
                 decoder_.resize(static_cast<size_t>(id) + 1);
                 is_special_.resize(static_cast<size_t>(id) + 1, false);
             }
+            if (cache_out) {
+                cache_out->base_tokens.push_back(tekken_bincache::TokenEntry{id, raw});
+            }
             // id = rank + default_num_special_tokens_ preserves strict rank order for BPE merges
             encoder_.emplace(raw, static_cast<int64_t>(id));
             decoder_[static_cast<size_t>(id)] = std::move(raw);
@@ -290,6 +476,7 @@ void TekkenTokenizer::load_from_json_string(const std::string& json_text) {
     }
 
     if (root.contains("special_tokens") && root["special_tokens"].is_array()) {
+        if (cache_out) cache_out->special_tokens.reserve(root["special_tokens"].size());
         for (const auto& sp : root["special_tokens"]) {
             if (!sp.is_object()) continue;
             if (!sp.contains("rank") || !sp.contains("token_str")) continue;
@@ -300,6 +487,9 @@ void TekkenTokenizer::load_from_json_string(const std::string& json_text) {
             if (id >= static_cast<int32_t>(decoder_.size())) {
                 decoder_.resize(static_cast<size_t>(id) + 1);
                 is_special_.resize(static_cast<size_t>(id) + 1, false);
+            }
+            if (cache_out) {
+                cache_out->special_tokens.push_back(tekken_bincache::TokenEntry{id, tok_str});
             }
             decoder_[static_cast<size_t>(id)] = tok_str;
             is_special_[static_cast<size_t>(id)] = true;
@@ -362,6 +552,23 @@ void TekkenTokenizer::load_from_json_string(const std::string& json_text) {
                 }
             }
         }
+    }
+
+    if (cache_out) {
+        cache_out->vocab_size = static_cast<int32_t>(vocab_size_);
+        cache_out->default_num_special_tokens = static_cast<int32_t>(default_num_special_tokens_);
+        cache_out->base_count = static_cast<uint32_t>(base_count);
+        cache_out->pattern = pattern;
+        cache_out->default_reasoning_effort = default_reasoning_effort_;
+        cache_out->reasoning_values = reasoning_values_;
+        cache_out->special_ids = {
+            bos_id_, eos_id_, inst_open_id_, inst_close_id_,
+            available_tools_open_id_, available_tools_close_id_,
+            tool_results_open_id_, tool_results_close_id_,
+            tool_calls_id_, system_prompt_open_id_, system_prompt_close_id_,
+            args_id_, think_open_id_, think_close_id_,
+            model_settings_open_id_, model_settings_close_id_
+        };
     }
 
     std::fprintf(stderr, "[TekkenTokenizer] Loaded %d base BPE tokens + %zu special tokens (vocab=%d, eos=%lld)\n",

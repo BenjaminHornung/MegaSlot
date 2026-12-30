@@ -488,7 +488,8 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_m1_2n(
     }
 }
 
-template <int BITS_MODE, bool NT, bool VARA2 = true, bool BIAS_FREE = false, bool NB_OUTER = false>
+template <int BITS_MODE, bool NT, bool VARA2 = true, bool BIAS_FREE = false, bool NB_OUTER = false,
+          bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w1_fused_m1_2n_kernel(
     const float* __restrict__ x_f32,                 // [1, L]
@@ -558,7 +559,7 @@ void nemochonk_exl3_moe_w1_fused_m1_2n_kernel(
     for (int kb = warp; kb < k_blks; kb += 4) {
         const int col = (kb << 7) + (lane << 2);
         const float4 xf = *reinterpret_cast<const float4*>(x_f32 + col);
-        const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
+        const uint2 sv  = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_suh, static_cast<uint32_t>(col));
         const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
         float v0 = xf.x * __low2float(s0);
@@ -637,8 +638,8 @@ void nemochonk_exl3_moe_w1_fused_m1_2n_kernel(
             nc_exl3_bf_w1_post_wht(v0, v1, v2, v3, xsum, lane);
         }
 
-        const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
-        const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
+        const uint2 sv = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_svh, static_cast<uint32_t>(col));
+        const uint2 du = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w2_suh, static_cast<uint32_t>(col));
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
         const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -658,7 +659,7 @@ void nemochonk_exl3_moe_w1_fused_m1_2n_kernel(
 }
 
 template <int BITS_MODE, bool NT, bool VARA2 = true, bool USE_PREROT = false,
-          bool BIAS_FREE = false, bool NB_OUTER = false>
+          bool BIAS_FREE = false, bool NB_OUTER = false, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(128)
 void nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel(
     const float* __restrict__ x_f32,                 // [M, L]
@@ -753,7 +754,7 @@ void nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel(
             for (int kb = warp; kb < k_blks; kb += 4) {
                 const int col = (kb << 7) + (lane << 2);
                 const float4 xf = *reinterpret_cast<const float4*>(x_row + col);
-                const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
+                const uint2 sv  = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_suh, static_cast<uint32_t>(col));
                 const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
                 const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
                 float v0 = xf.x * __low2float(s0);
@@ -833,8 +834,8 @@ void nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel(
                 nc_exl3_bf_w1_post_wht(v0, v1, v2, v3, xsum, lane);
             }
 
-            const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
-            const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
+            const uint2 sv = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_svh, static_cast<uint32_t>(col));
+            const uint2 du = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w2_suh, static_cast<uint32_t>(col));
             const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
             const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -1551,7 +1552,8 @@ __device__ __forceinline__ void nc_exl3_lds_tile_loop_exact_2n(
 // W42-1: 128-thread (4 warps x 2 tiles = 128 cols/CTA) 2n grouped W1 kernel for M=2..4 verify/batch.
 // Keeps full grid (FF >> 7, num_uniq_m), 128 B full cache lines per warp, and <= 96 VGPRs (16 w/S).
 template <int BITS_MODE, int MAX_M, bool NT = false, bool VARA2 = true, bool USE_PREROT = false,
-          bool BIAS_FREE = false, bool NB_OUTER = false, bool TUNED = false, bool V2 = false>
+          bool BIAS_FREE = false, bool NB_OUTER = false, bool TUNED = false, bool V2 = false,
+          bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(128, (TUNED && MAX_M <= 4) ? 16 : 1)
 void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
     const float* __restrict__ x_f32,                 // [M, L]
@@ -1635,7 +1637,7 @@ void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
                     const int tok = u_pairs[m] / K;
                     const int col = (kb << 7) + (lane << 2);
                     const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
-                    const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
+                    const uint2 sv  = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_suh, static_cast<uint32_t>(col));
                     const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
                     const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
                     float v0 = xf.x * __low2float(s0);
@@ -1884,8 +1886,8 @@ void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
                 nc_exl3_bf_w1_post_wht(v0, v1, v2, v3, xsum, lane);
             }
 
-            const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
-            const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
+            const uint2 sv = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_svh, static_cast<uint32_t>(col));
+            const uint2 du = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w2_suh, static_cast<uint32_t>(col));
             const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
             const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -1913,7 +1915,7 @@ void nemochonk_exl3_moe_w1_fused_grouped_2n_kernel(
 // Keeps prefetch4_pair_2n_v2 BEFORE stage_sx() + nc_exl3_lds_sync() (full cold-start DRAM overlap),
 // linear s_x staging (no shfl_xor), hoisted ds_bpermute addresses, and single-slot refill.
 template <int BITS_MODE, int MAX_M, bool NT = true, bool VARA2 = true, bool USE_PREROT = true,
-          bool BIAS_FREE = false>
+          bool BIAS_FREE = false, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(128, (MAX_M <= 6) ? 16 : 1)
 void w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel(
     const float* __restrict__ x_f32,                 // [M, L]
@@ -1981,7 +1983,7 @@ void w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel(
                     const int tok = u_pairs[m] / K;
                     const int col = (kb << 7) + (lane << 2);
                     const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
-                    const uint2 sv  = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_suh + col));
+                    const uint2 sv  = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_suh, static_cast<uint32_t>(col));
                     const half2 s0  = *reinterpret_cast<const half2*>(&sv.x);
                     const half2 s1  = *reinterpret_cast<const half2*>(&sv.y);
                     float v0 = xf.x * __low2float(s0);
@@ -2076,8 +2078,8 @@ void w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel(
                 nc_exl3_bf_w1_post_wht(v0, v1, v2, v3, xsum, lane);
             }
 
-            const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w1_svh + col));
-            const uint2 du = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_suh + col));
+            const uint2 sv = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w1_svh, static_cast<uint32_t>(col));
+            const uint2 du = nc_exl3_ld_scale_u2<W96_MALL_COLOR_OPT>(ex.w2_suh, static_cast<uint32_t>(col));
             const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
             const half2 u0 = *reinterpret_cast<const half2*>(&du.x), u1 = *reinterpret_cast<const half2*>(&du.y);
 
@@ -2574,8 +2576,19 @@ void launch_m1(const DecodeM1& args)
             return;
         }
         if constexpr (NT && VARA2 && (BM == 2 || BM == 15 || BM == 215)) {
+            const bool w96_mc = nc_exl3_env_w96_mall_color_opt();
             if (args.use_bf_decode) {
-                nemochonk_exl3_moe_w1_fused_m1_2n_kernel<BM, NT, VARA2, true><<<args.g_w1, 128, args.smem_bytes, args.compute_stream>>>(
+                if (w96_mc) {
+                    nemochonk_exl3_moe_w1_fused_m1_2n_kernel<BM, NT, VARA2, true, false, true><<<args.g_w1, 128, args.smem_bytes, args.compute_stream>>>(
+                        args.d_x_f32, args.d_topk_ids, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_early_stop);
+                } else {
+                    nemochonk_exl3_moe_w1_fused_m1_2n_kernel<BM, NT, VARA2, true><<<args.g_w1, 128, args.smem_bytes, args.compute_stream>>>(
+                        args.d_x_f32, args.d_topk_ids, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_early_stop);
+                }
+                return;
+            }
+            if (w96_mc) {
+                nemochonk_exl3_moe_w1_fused_m1_2n_kernel<BM, NT, VARA2, false, false, true><<<args.g_w1, 128, args.smem_bytes, args.compute_stream>>>(
                     args.d_x_f32, args.d_topk_ids, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_early_stop);
                 return;
             }
@@ -2750,6 +2763,7 @@ void launch_grp(const DecodeGroup& args)
     const bool env_2n_tuned = nc_exl3_env_moe_2n_tuned();
     const bool env_w1_2n_v2 = nc_exl3_env_moe_w1_2n_v2();
     const bool env_w1_2n_pipe = nc_exl3_env_moe_w1_2n_pipe();
+    const bool env_w96_mc = nc_exl3_env_w96_mall_color_opt();
     const int n_nb_w1 = args.FF >> 7;
     const dim3 g_w1_eff = (args.use_persist_w1 && env_2n_grid > 0 && n_nb_w1 > 0)
         ? dim3(nc_exl3_resolve_2n_w1_grid(args.grp_u_cap, n_nb_w1, args.persist_target_ctas, env_2n_grid), 1, 1)
@@ -2774,11 +2788,23 @@ void launch_grp(const DecodeGroup& args)
             switch (args.w1_mode) {
                 case 2:
                     // T-A13 (W1 counterpart of the Part 1 W2 uniq1 fix) + Sprint-2A Part 2.
-                    if constexpr (NT && VARA2) {
+                    if constexpr (NT && VARA2 && PREROT) {
                         if (args.use_bf_w1_uniq1) {
-                            nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, false><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
-                        args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
-                        args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                            if (env_w96_mc) {
+                                nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, false, true><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                                    args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
+                                    args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                            } else {
+                                nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, true, false><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                                    args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
+                                    args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                            }
+                            break;
+                        }
+                        if (env_w96_mc) {
+                            nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<2, NT, VARA2, PREROT, false, false, true><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                                args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
+                                args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                             break;
                         }
                     }
@@ -2792,6 +2818,14 @@ void launch_grp(const DecodeGroup& args)
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
                 case 15:
+                    if constexpr (NT && VARA2 && PREROT) {
+                        if (env_w96_mc) {
+                            nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<15, NT, true, PREROT, false, false, true><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                                args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
+                                args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                            break;
+                        }
+                    }
                     nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<15, NT, true, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
@@ -2802,6 +2836,14 @@ void launch_grp(const DecodeGroup& args)
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
                     break;
                 case 215:
+                    if constexpr (NT && VARA2 && PREROT) {
+                        if (env_w96_mc) {
+                            nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<215, NT, VARA2, PREROT, false, false, true><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
+                                args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
+                                args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                            break;
+                        }
+                    }
                     nemochonk_exl3_moe_w1_fused_uniq1_2n_kernel<215, NT, VARA2, PREROT><<<g_w1_1_eff, 128, args.u1_smem_bytes, args.compute_stream>>>(
                         args.d_x_f32, args.num_uniq1, args.uniq1_e, args.uniq1_pair, args.d_experts,
                         args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
@@ -2874,25 +2916,58 @@ void launch_grp(const DecodeGroup& args)
                             if constexpr (!NB) {
                                 if constexpr (MM <= 6) {
                                     if (env_w1_2n_pipe && args.use_bf_decode) {
-                                        w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel<BM, MM, NT, VARA2, PREROT, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
-                                            args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        if (env_w96_mc) {
+                                            w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel<BM, MM, NT, VARA2, PREROT, true, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                                args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        } else {
+                                            w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel<BM, MM, NT, VARA2, PREROT, true, false><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                                args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        }
                                         return;
                                     }
                                     if (env_w1_2n_pipe) {
-                                        w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel<BM, MM, NT, VARA2, PREROT, false><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
-                                            args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        if (env_w96_mc) {
+                                            w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel<BM, MM, NT, VARA2, PREROT, false, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                                args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        } else {
+                                            w85_exl3_moe_w1_fused_grouped_2n_pipe_kernel<BM, MM, NT, VARA2, PREROT, false, false><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                                args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        }
                                         return;
                                     }
                                 }
-                                if (env_2n_tuned && env_w1_2n_v2 && args.use_bf_decode) {
-                                    nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, true, false, true, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
-                                        args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
-                                    return;
-                                }
-                                if (env_2n_tuned && env_w1_2n_v2) {
-                                    nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, false, false, true, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
-                                        args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
-                                    return;
+                                if constexpr (MM <= 4) {
+                                    if (env_2n_tuned && env_w1_2n_v2 && args.use_bf_decode) {
+                                        if (env_w96_mc) {
+                                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, true, false, true, true, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                                args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        } else {
+                                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, true, false, true, true, false><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                                args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        }
+                                        return;
+                                    }
+                                    if (env_2n_tuned && env_w1_2n_v2) {
+                                        if (env_w96_mc) {
+                                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, false, false, true, true, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                                args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        } else {
+                                            nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, false, false, true, true, false><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                                args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        }
+                                        return;
+                                    }
+                                } else {
+                                    if (env_2n_tuned && env_w1_2n_v2 && args.use_bf_decode) {
+                                        nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, true, false, true, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                            args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        return;
+                                    }
+                                    if (env_2n_tuned && env_w1_2n_v2) {
+                                        nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, false, false, true, true><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(
+                                            args.d_x_f32, pv, args.d_experts, args.a1_rot, args.L, args.FF, args.K, args.E, args.clamp_scale, args.d_x_rot_verify, args.use_persist_w1);
+                                        return;
+                                    }
                                 }
                                 if (env_2n_tuned && args.use_bf_decode) {
                                     nemochonk_exl3_moe_w1_fused_grouped_2n_kernel<BM, MM, NT, VARA2, PREROT, true, false, true, false><<<g_w1_eff, 128, args.grp_smem_bytes, args.compute_stream>>>(

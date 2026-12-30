@@ -134,17 +134,20 @@ __device__ __forceinline__ K2BufRsrc k2_make_buf_rsrc(const uint8_t* p) {
     return out;
 }
 
+template <bool SLC_DLC = false>
 __device__ __forceinline__ uint32_t k2_buf_ld_b32(K2BufRsrc r, uint32_t byte_off) {
-    return __builtin_amdgcn_raw_buffer_load_b32(r.rsrc, byte_off, 0, 0);
+    return __builtin_amdgcn_raw_buffer_load_b32(r.rsrc, byte_off, 0, SLC_DLC ? 6 : 0);
 }
 
+template <bool SLC_DLC = false>
 __device__ __forceinline__ uint2 k2_buf_ld_b64(K2BufRsrc r, uint32_t byte_off) {
-    const k2_u32x2 v = __builtin_amdgcn_raw_buffer_load_b64(r.rsrc, byte_off, 0, 0);
+    const k2_u32x2 v = __builtin_amdgcn_raw_buffer_load_b64(r.rsrc, byte_off, 0, SLC_DLC ? 6 : 0);
     return make_uint2(v.x, v.y);
 }
 
+template <bool SLC_DLC = false>
 __device__ __forceinline__ uint4 k2_buf_ld_b128(K2BufRsrc r, uint32_t byte_off) {
-    const k2_u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(r.rsrc, byte_off, 0, 0);
+    const k2_u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(r.rsrc, byte_off, 0, SLC_DLC ? 6 : 0);
     return make_uint4(v.x, v.y, v.z, v.w);
 }
 #else
@@ -156,14 +159,17 @@ __device__ __forceinline__ K2BufRsrc k2_make_buf_rsrc(const uint8_t* p) {
     return K2BufRsrc{p};
 }
 
+template <bool SLC_DLC = false>
 __device__ __forceinline__ uint32_t k2_buf_ld_b32(K2BufRsrc r, uint32_t byte_off) {
     return *reinterpret_cast<const uint32_t*>(r.ptr + byte_off);
 }
 
+template <bool SLC_DLC = false>
 __device__ __forceinline__ uint2 k2_buf_ld_b64(K2BufRsrc r, uint32_t byte_off) {
     return k2_ld_u2(r.ptr + byte_off);
 }
 
+template <bool SLC_DLC = false>
 __device__ __forceinline__ uint4 k2_buf_ld_b128(K2BufRsrc r, uint32_t byte_off) {
     const K2U4A8 v = k2_ld_u4_a8(r.ptr + byte_off);
     return make_uint4(v.x, v.y, v.z, v.w);
@@ -630,6 +636,7 @@ struct K2KeyTile {
     uint2 k_u2[kIdxKTiles];
 };
 
+template <bool W96_MALL_COLOR_OPT = false>
 __device__ __forceinline__ void k2_load_key_tile_rsrc(
     K2KeyTile& kt,
     K2BufRsrc  k_rsrc,
@@ -637,11 +644,11 @@ __device__ __forceinline__ void k2_load_key_tile_rsrc(
     bool       k_valid)
 {
     if (k_valid) {
-        const uint2 sc = k2_buf_ld_b64(k_rsrc, k_byte_off + static_cast<uint32_t>(kIdxKNibbleBytes));
-        const uint4 q0 = k2_buf_ld_b128(k_rsrc, k_byte_off + 0u);
-        const uint4 q1 = k2_buf_ld_b128(k_rsrc, k_byte_off + 16u);
-        const uint4 q2 = k2_buf_ld_b128(k_rsrc, k_byte_off + 32u);
-        const uint4 q3 = k2_buf_ld_b128(k_rsrc, k_byte_off + 48u);
+        const uint2 sc = k2_buf_ld_b64<W96_MALL_COLOR_OPT>(k_rsrc, k_byte_off + static_cast<uint32_t>(kIdxKNibbleBytes));
+        const uint4 q0 = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_byte_off + 0u);
+        const uint4 q1 = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_byte_off + 16u);
+        const uint4 q2 = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_byte_off + 32u);
+        const uint4 q3 = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_byte_off + 48u);
         kt.sc_u2   = sc;
         kt.k_u2[0] = make_uint2(q0.x, q0.y);
         kt.k_u2[1] = make_uint2(q0.z, q0.w);
@@ -2611,6 +2618,14 @@ bool opus_k2_lpt_desc_env_cached() noexcept {
     return enabled;
 }
 
+// Wave-98: Opt-in RDNA3 gfx1100 slc+dlc (aux=6) MALL bypass on 1-touch IdxK loads.
+// Strictly default OFF (NEFON_W96_MALL_COLOR_OPT=0) so default kernels stay bit-identical.
+bool opus_k2_w96_mall_color_opt_enabled() noexcept {
+    static const bool enabled =
+        opus_k2_parse_bool_str(std::getenv("NEFON_W96_MALL_COLOR_OPT"), false);
+    return enabled;
+}
+
 __host__ __device__ __forceinline__ uint32_t opus_k2_map_lpt_idx(
     uint32_t idx, uint32_t count, bool lpt_desc) noexcept
 {
@@ -2622,7 +2637,7 @@ constexpr int k2_lds_bytes() {
     return kQBlockLds<Q_BITS>;
 }
 
-template <int Q_BITS, bool CAUSAL, bool EMIT_DENSE>
+template <int Q_BITS, bool CAUSAL, bool EMIT_DENSE, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(128, EMIT_DENSE ? 8 : ((Q_BITS == 8) ? 8 : 6))
 void opus_k2_int4_wmma_scan_kernel(
     const uint8_t*  __restrict__ qn_base,
@@ -2783,7 +2798,7 @@ void opus_k2_int4_wmma_scan_kernel(
     }
     K2KeyTile kt0;
     if (tile_any) {
-        k2_load_key_tile_rsrc(kt0, k_rsrc, k_off, k_abs < key_end_abs);
+        k2_load_key_tile_rsrc<W96_MALL_COLOR_OPT>(kt0, k_rsrc, k_off, k_abs < key_end_abs);
     }
     for (uint32_t t = t0; t < t1 && tile_any; t += 2u) {
         const uint32_t t_b = t + 1u;
@@ -2794,7 +2809,7 @@ void opus_k2_int4_wmma_scan_kernel(
         }
         K2KeyTile kt1;
         if (any_b) {
-            k2_load_key_tile_rsrc(kt1, k_rsrc, k_off + kTileBytes, (k_abs + 16u) < key_end_abs);
+            k2_load_key_tile_rsrc<W96_MALL_COLOR_OPT>(kt1, k_rsrc, k_off + kTileBytes, (k_abs + 16u) < key_end_abs);
         }
 
         float sum[8];
@@ -2809,7 +2824,7 @@ void opus_k2_int4_wmma_scan_kernel(
             if (any_c) any_c = (__builtin_amdgcn_ballot_w32(abs_c < vq) != 0u);
         }
         if (any_c) {
-            k2_load_key_tile_rsrc(kt0, k_rsrc, k_off + k2TileBytes, (k_abs + 32u) < key_end_abs);
+            k2_load_key_tile_rsrc<W96_MALL_COLOR_OPT>(kt0, k_rsrc, k_off + k2TileBytes, (k_abs + 32u) < key_end_abs);
         }
 
         k2_wmma_score_tile_loaded<Q_BITS>(s_q, kt1, row, hi16, sum);
@@ -5687,18 +5702,30 @@ int launch_scan_impl(
 
     const uint32_t total_waves_per_qb = wgs_per_qb * static_cast<uint32_t>(kWavesPerWg);
     const uint32_t tiles_per_wave = (n_tiles + total_waves_per_qb - 1u) / total_waves_per_qb;
-
-    hipLaunchKernelGGL(
-        (opus_k2_int4_wmma_scan_kernel<Q_BITS, CAUSAL, EMIT_DENSE>),
-        dim3(n_qblocks * wgs_per_qb),
-        dim3(static_cast<unsigned int>(kBlockThreads)),
-        0,
-        stream,
-        d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau, d_vis, d_idx_k_i4,
-        M, past_len, key_base, n_keys, tiles_per_wave, wgs_per_qb, tau_margin,
-        d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-        d_dense_scores, score_stride,
-        CAUSAL && opus_k2_lpt_desc_env_cached());
+    const bool lpt_desc = CAUSAL && opus_k2_lpt_desc_env_cached();
+    if (opus_k2_w96_mall_color_opt_enabled()) {
+        hipLaunchKernelGGL(
+            (opus_k2_int4_wmma_scan_kernel<Q_BITS, CAUSAL, EMIT_DENSE, true>),
+            dim3(n_qblocks * wgs_per_qb),
+            dim3(static_cast<unsigned int>(kBlockThreads)),
+            0,
+            stream,
+            d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, tiles_per_wave, wgs_per_qb, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+            d_dense_scores, score_stride, lpt_desc);
+    } else {
+        hipLaunchKernelGGL(
+            (opus_k2_int4_wmma_scan_kernel<Q_BITS, CAUSAL, EMIT_DENSE, false>),
+            dim3(n_qblocks * wgs_per_qb),
+            dim3(static_cast<unsigned int>(kBlockThreads)),
+            0,
+            stream,
+            d_qn, d_q_half_sc, d_q_bias, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+            M, past_len, key_base, n_keys, tiles_per_wave, wgs_per_qb, tau_margin,
+            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+            d_dense_scores, score_stride, lpt_desc);
+    }
     return static_cast<int>(hipGetLastError());
 }
 
@@ -5956,6 +5983,7 @@ __device__ __forceinline__ void k2_v2_load_mq64_to_lds_512(
     __syncthreads();
 }
 
+template <bool W96_MALL_COLOR_OPT = false>
 __device__ __forceinline__ void k2_v2_issue_key_strip(
     K2V2PrefetchRegs& regs,
     K2BufRsrc         k_rsrc,
@@ -5973,8 +6001,8 @@ __device__ __forceinline__ void k2_v2_issue_key_strip(
     regs.k_valid = k_valid;
     if (k_valid) {
         const uint32_t k_off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
-        regs.kv = k2_buf_ld_b128(k_rsrc, k_off + static_cast<uint32_t>(g * 16));
-        regs.sc = k2_buf_ld_b64 (k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
+        regs.kv = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(g * 16));
+        regs.sc = k2_buf_ld_b64<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
     } else {
         regs.kv = make_uint4(0u, 0u, 0u, 0u);
         regs.sc = make_uint2(0u, 0u);
@@ -6135,7 +6163,7 @@ __device__ __forceinline__ void k2_wmma_score_tile_shared_q8_err(
 // added branch is `if constexpr` or folds on a constexpr condition, and the
 // five extra kernel arguments are never loaded -- so a nullptr block list is
 // bit-identical at zero cost.
-template <bool CAUSAL, bool SPARSE>
+template <bool CAUSAL, bool SPARSE, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(kV2BlockThreads, 1)
 void opus_k2_v2_mq64_stage1_kernel(
     const uint8_t*  __restrict__ qn12_base,
@@ -6356,7 +6384,7 @@ void opus_k2_v2_mq64_stage1_kernel(
 
     // Prologue: load strip s0 into s_kbuf[0].
     K2V2PrefetchRegs pf;
-    k2_v2_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_g, lane);
+    k2_v2_issue_key_strip<W96_MALL_COLOR_OPT>(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_g, lane);
     k2_v2_commit_key_strip(s_kbuf[0], pf, sub, ld_g, lane);
     __syncthreads();
 
@@ -6371,7 +6399,7 @@ void opus_k2_v2_mq64_stage1_kernel(
         const int      buf_nxt  = buf_cur ^ 1;
         const bool     has_nxt  = (st + 1u < s1);
         if (has_nxt) {
-            k2_v2_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(st + 1u), n_tiles, sub, ld_g, lane);
+            k2_v2_issue_key_strip<W96_MALL_COLOR_OPT>(pf, k_rsrc, key_base, key_end_abs, phys_step(st + 1u), n_tiles, sub, ld_g, lane);
         }
 
         const uint32_t tile_idx     = pst * static_cast<uint32_t>(kV2KeySubtiles) + static_cast<uint32_t>(sub);
@@ -6405,6 +6433,7 @@ void opus_k2_v2_mq64_stage1_kernel(
 // into LDS, then reads Stage-1 survivor keys coalesced at 100% lane utilization,
 // computes exact 0-ULP Q12 scores matching k2_wmma_score_tile_loaded<12>, and
 // compacts keepers in-place into out_cands (dst <= base, strictly hazard-free).
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(kBlockThreads, 4)
 void opus_k2_v2_stage2_q12_rescore_kernel(
     const uint8_t*  __restrict__ qn12_base,
@@ -6489,12 +6518,12 @@ void opus_k2_v2_stage2_q12_rescore_kernel(
         if (valid) {
             k_abs = q_cands[idx].key;
             const uint32_t k_off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
-            const uint2 sc_u2 = k2_buf_ld_b64(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
+            const uint2 sc_u2 = k2_buf_ld_b64<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
             const uint4 k_vecs[4] = {
-                k2_buf_ld_b128(k_rsrc, k_off + 0u),
-                k2_buf_ld_b128(k_rsrc, k_off + 16u),
-                k2_buf_ld_b128(k_rsrc, k_off + 32u),
-                k2_buf_ld_b128(k_rsrc, k_off + 48u),
+                k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + 0u),
+                k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + 16u),
+                k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + 32u),
+                k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + 48u),
             };
 
             float sum = 0.0f;
@@ -6612,6 +6641,7 @@ struct K2V2iPrefetchRegs {
     bool  k_valid;
 };
 
+template <bool W96_MALL_COLOR_OPT = false>
 __device__ __forceinline__ void k2_v2i_issue_key_strip(
     K2V2iPrefetchRegs& regs,
     K2BufRsrc          k_rsrc,
@@ -6629,9 +6659,9 @@ __device__ __forceinline__ void k2_v2i_issue_key_strip(
     regs.k_valid = k_valid;
     if (k_valid) {
         const uint32_t k_off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
-        regs.kv0 = k2_buf_ld_b128(k_rsrc, k_off + static_cast<uint32_t>(gp * 32));
-        regs.kv1 = k2_buf_ld_b128(k_rsrc, k_off + static_cast<uint32_t>(gp * 32 + 16));
-        regs.sc  = k2_buf_ld_b64 (k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
+        regs.kv0 = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(gp * 32));
+        regs.kv1 = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(gp * 32 + 16));
+        regs.sc  = k2_buf_ld_b64<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
     } else {
         regs.kv0 = make_uint4(0u, 0u, 0u, 0u);
         regs.kv1 = make_uint4(0u, 0u, 0u, 0u);
@@ -6798,7 +6828,7 @@ __device__ __forceinline__ void k2_v2i_load_mq32_q12_to_lds_512(
 // flow (same slicing, same double-buffered prefetch, same SPARSE contract) but
 // scores exactly and applies Stage 2's keeper rule inline, so out_cands /
 // cand_cnt are final on return.
-template <bool CAUSAL, bool SPARSE, bool LDS_BAR = false>
+template <bool CAUSAL, bool SPARSE, bool LDS_BAR = false, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(kV2iBlockThreads, 1)
 void opus_k2_v2_inline_mq32_q12_kernel(
     const uint8_t*  __restrict__ qn12_base,
@@ -7009,7 +7039,7 @@ void opus_k2_v2_inline_mq32_q12_kernel(
     };
 
     K2V2iPrefetchRegs pf;
-    k2_v2i_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_gp, lane);
+    k2_v2i_issue_key_strip<W96_MALL_COLOR_OPT>(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_gp, lane);
     k2_v2i_commit_key_strip(s_kbuf[0], pf, sub, ld_gp, lane);
     k2_cta_lds_barrier<LDS_BAR>();
 
@@ -7027,7 +7057,7 @@ void opus_k2_v2_inline_mq32_q12_kernel(
         const int  buf_nxt = buf_cur ^ 1;
         const bool has_nxt = (st + 1u < s1);
         if (has_nxt) {
-            k2_v2i_issue_key_strip(
+            k2_v2i_issue_key_strip<W96_MALL_COLOR_OPT>(
                 pf, k_rsrc, key_base, key_end_abs, phys_step(st + 1u), n_tiles, sub, ld_gp, lane);
         }
 
@@ -7240,6 +7270,7 @@ __device__ __forceinline__ void k2_v2i_q8r_load_mq32_to_lds_512(
 }
 
 // gp==0 loads full 8 B sc (+64); gp==1 loads only 4 B sc.y (+68), cutting gp=1 sc bytes in half.
+template <bool W96_MALL_COLOR_OPT = false>
 __device__ __forceinline__ void k2_v2i_q8r_issue_key_strip(
     K2V2iQ8rPrefetchRegs& regs,
     K2BufRsrc             k_rsrc,
@@ -7257,12 +7288,12 @@ __device__ __forceinline__ void k2_v2i_q8r_issue_key_strip(
     regs.k_valid = k_valid;
     if (k_valid) {
         const uint32_t k_off = k_abs * static_cast<uint32_t>(kIdxKRowBytesI4);
-        regs.kv0 = k2_buf_ld_b128(k_rsrc, k_off + static_cast<uint32_t>(gp * 32));
-        regs.kv1 = k2_buf_ld_b128(k_rsrc, k_off + static_cast<uint32_t>(gp * 32 + 16));
+        regs.kv0 = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(gp * 32));
+        regs.kv1 = k2_buf_ld_b128<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(gp * 32 + 16));
         if (gp == 0) {
-            regs.sc = k2_buf_ld_b64(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
+            regs.sc = k2_buf_ld_b64<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes));
         } else {
-            regs.sc = make_uint2(0u, k2_buf_ld_b32(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes + 4)));
+            regs.sc = make_uint2(0u, k2_buf_ld_b32<W96_MALL_COLOR_OPT>(k_rsrc, k_off + static_cast<uint32_t>(kIdxKNibbleBytes + 4)));
         }
     } else {
         regs.kv0 = make_uint4(0u, 0u, 0u, 0u);
@@ -7457,7 +7488,7 @@ __device__ __forceinline__ float k2_v2i_q8r_rescore_one_q12_l1(
     return sum;
 }
 
-template <bool CAUSAL, bool SPARSE, bool LDS_BAR = false>
+template <bool CAUSAL, bool SPARSE, bool LDS_BAR = false, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(kV2iBlockThreads, 1)
 void opus_k2_v2_inline_mq32_q8r_kernel(
     const uint8_t*  __restrict__ qn12_base,
@@ -7676,7 +7707,7 @@ void opus_k2_v2_inline_mq32_q8r_kernel(
     };
 
     K2V2iQ8rPrefetchRegs pf;
-    k2_v2i_q8r_issue_key_strip(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_gp, lane);
+    k2_v2i_q8r_issue_key_strip<W96_MALL_COLOR_OPT>(pf, k_rsrc, key_base, key_end_abs, phys_step(s0), n_tiles, sub, ld_gp, lane);
     k2_v2i_q8r_commit_key_strip(s_kbuf[0], pf, sub, ld_gp, lane);
     k2_cta_lds_barrier<LDS_BAR>();
 
@@ -7694,7 +7725,7 @@ void opus_k2_v2_inline_mq32_q8r_kernel(
         const int  buf_nxt = buf_cur ^ 1;
         const bool has_nxt = (st + 1u < s1);
         if (has_nxt) {
-            k2_v2i_q8r_issue_key_strip(
+            k2_v2i_q8r_issue_key_strip<W96_MALL_COLOR_OPT>(
                 pf, k_rsrc, key_base, key_end_abs, phys_step(st + 1u), n_tiles, sub, ld_gp, lane);
         }
 
@@ -7787,14 +7818,15 @@ int launch_opus_k2_v2_inline_impl(
 
     const bool lpt_desc = CAUSAL && opus_k2_lpt_desc_env_cached();
     const bool w94_lds_bar = opus_k2_prefill_w94_opt_enabled();
+    const bool w96_mall_color = opus_k2_w96_mall_color_opt_enabled();
     const bool use_q8r =
         opus_k2_v2_inline_q8r_env_enabled() &&
         (d_qn12 != nullptr) && (d_q_half_sc12 != nullptr) && (d_q_bias12 != nullptr) &&
         (d_w_copy != nullptr) && (d_tau != nullptr) && (d_idx_k_i4 != nullptr) &&
         (d_out_cands != nullptr) && (d_cand_cnt != nullptr) && (d_overflow != nullptr);
-    auto launch_q8r = [&]<bool SP, bool LB>() {
+    auto launch_q8r = [&]<bool SP, bool LB, bool MC>() {
         hipLaunchKernelGGL(
-            (opus_k2_v2_inline_mq32_q8r_kernel<CAUSAL, SP, LB>),
+            (opus_k2_v2_inline_mq32_q8r_kernel<CAUSAL, SP, LB, MC>),
             dim3(n_groups * wgs_per_grp),
             dim3(static_cast<unsigned int>(kV2iBlockThreads)),
             0,
@@ -7809,17 +7841,27 @@ int launch_opus_k2_v2_inline_impl(
     };
     if (use_q8r) {
         if (sparse) {
-            if (w94_lds_bar) launch_q8r.template operator()<true, true>();
-            else             launch_q8r.template operator()<true, false>();
+            if (w94_lds_bar) {
+                if (w96_mall_color) launch_q8r.template operator()<true, true, true>();
+                else                launch_q8r.template operator()<true, true, false>();
+            } else {
+                if (w96_mall_color) launch_q8r.template operator()<true, false, true>();
+                else                launch_q8r.template operator()<true, false, false>();
+            }
         } else {
-            if (w94_lds_bar) launch_q8r.template operator()<false, true>();
-            else             launch_q8r.template operator()<false, false>();
+            if (w94_lds_bar) {
+                if (w96_mall_color) launch_q8r.template operator()<false, true, true>();
+                else                launch_q8r.template operator()<false, true, false>();
+            } else {
+                if (w96_mall_color) launch_q8r.template operator()<false, false, true>();
+                else                launch_q8r.template operator()<false, false, false>();
+            }
         }
         return static_cast<int>(hipGetLastError());
     }
-    auto launch_q12 = [&]<bool SP, bool LB>() {
+    auto launch_q12 = [&]<bool SP, bool LB, bool MC>() {
         hipLaunchKernelGGL(
-            (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, SP, LB>),
+            (opus_k2_v2_inline_mq32_q12_kernel<CAUSAL, SP, LB, MC>),
             dim3(n_groups * wgs_per_grp),
             dim3(static_cast<unsigned int>(kV2iBlockThreads)),
             0,
@@ -7833,11 +7875,21 @@ int launch_opus_k2_v2_inline_impl(
             SP ? nullptr : d_slab_orig_base, SP ? 0u : num_compact_slabs, lpt_desc);
     };
     if (sparse) {
-        if (w94_lds_bar) launch_q12.template operator()<true, true>();
-        else             launch_q12.template operator()<true, false>();
+        if (w94_lds_bar) {
+            if (w96_mall_color) launch_q12.template operator()<true, true, true>();
+            else                launch_q12.template operator()<true, true, false>();
+        } else {
+            if (w96_mall_color) launch_q12.template operator()<true, false, true>();
+            else                launch_q12.template operator()<true, false, false>();
+        }
     } else {
-        if (w94_lds_bar) launch_q12.template operator()<false, true>();
-        else             launch_q12.template operator()<false, false>();
+        if (w94_lds_bar) {
+            if (w96_mall_color) launch_q12.template operator()<false, true, true>();
+            else                launch_q12.template operator()<false, true, false>();
+        } else {
+            if (w96_mall_color) launch_q12.template operator()<false, false, true>();
+            else                launch_q12.template operator()<false, false, false>();
+        }
     }
     // No Stage 2: cand_cnt / out_cands are already exact and compacted.
     return static_cast<int>(hipGetLastError());
@@ -7915,43 +7967,82 @@ int launch_opus_k2_v2_impl(
     const uint32_t steps_per_wg = (n_steps + wgs_per_grp - 1u) / wgs_per_grp;
 
     const bool lpt_desc = CAUSAL && opus_k2_lpt_desc_env_cached();
+    const bool w96_mall_color = opus_k2_w96_mall_color_opt_enabled();
     if (sparse) {
-        hipLaunchKernelGGL(
-            (opus_k2_v2_mq64_stage1_kernel<CAUSAL, true>),
-            dim3(n_groups * wgs_per_grp),
-            dim3(static_cast<unsigned int>(kV2BlockThreads)),
-            0,
-            stream,
-            d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
-            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
-            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-            d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
-            static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask, lpt_desc);
+        if (w96_mall_color) {
+            hipLaunchKernelGGL(
+                (opus_k2_v2_mq64_stage1_kernel<CAUSAL, true, true>),
+                dim3(n_groups * wgs_per_grp),
+                dim3(static_cast<unsigned int>(kV2BlockThreads)),
+                0,
+                stream,
+                d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+                M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+                d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+                d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
+                static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask, lpt_desc);
+        } else {
+            hipLaunchKernelGGL(
+                (opus_k2_v2_mq64_stage1_kernel<CAUSAL, true, false>),
+                dim3(n_groups * wgs_per_grp),
+                dim3(static_cast<unsigned int>(kV2BlockThreads)),
+                0,
+                stream,
+                d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+                M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+                d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+                d_active_blocks, static_cast<uint32_t>(n_active_blocks), d_active_count,
+                static_cast<uint32_t>(sid_block_size), spb_shift, spb_mask, lpt_desc);
+        }
     } else {
-        hipLaunchKernelGGL(
-            (opus_k2_v2_mq64_stage1_kernel<CAUSAL, false>),
-            dim3(n_groups * wgs_per_grp),
-            dim3(static_cast<unsigned int>(kV2BlockThreads)),
-            0,
-            stream,
-            d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
-            M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
-            d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
-            nullptr, 0u, nullptr, 0u, 0u, 0u, lpt_desc);
+        if (w96_mall_color) {
+            hipLaunchKernelGGL(
+                (opus_k2_v2_mq64_stage1_kernel<CAUSAL, false, true>),
+                dim3(n_groups * wgs_per_grp),
+                dim3(static_cast<unsigned int>(kV2BlockThreads)),
+                0,
+                stream,
+                d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+                M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+                d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+                nullptr, 0u, nullptr, 0u, 0u, 0u, lpt_desc);
+        } else {
+            hipLaunchKernelGGL(
+                (opus_k2_v2_mq64_stage1_kernel<CAUSAL, false, false>),
+                dim3(n_groups * wgs_per_grp),
+                dim3(static_cast<unsigned int>(kV2BlockThreads)),
+                0,
+                stream,
+                d_qn12, d_q_half_sc12, d_w_copy, d_tau, d_vis, d_idx_k_i4,
+                M, past_len, key_base, n_keys, steps_per_wg, wgs_per_grp, tau_margin,
+                d_out_cands, d_cand_cnt, d_overflow, cand_cap, topk_u,
+                nullptr, 0u, nullptr, 0u, 0u, 0u, lpt_desc);
+        }
     }
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) return static_cast<int>(e);
 
     const uint32_t s2_blocks = (static_cast<uint32_t>(M) + static_cast<uint32_t>(kWavesPerWg) - 1u) /
                                static_cast<uint32_t>(kWavesPerWg);
-    hipLaunchKernelGGL(
-        opus_k2_v2_stage2_q12_rescore_kernel,
-        dim3(s2_blocks),
-        dim3(static_cast<unsigned int>(kBlockThreads)),
-        0,
-        stream,
-        d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_idx_k_i4,
-        M, key_base, tau_margin, d_out_cands, d_cand_cnt, cand_cap, topk_u, lpt_desc);
+    if (w96_mall_color) {
+        hipLaunchKernelGGL(
+            (opus_k2_v2_stage2_q12_rescore_kernel<true>),
+            dim3(s2_blocks),
+            dim3(static_cast<unsigned int>(kBlockThreads)),
+            0,
+            stream,
+            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_idx_k_i4,
+            M, key_base, tau_margin, d_out_cands, d_cand_cnt, cand_cap, topk_u, lpt_desc);
+    } else {
+        hipLaunchKernelGGL(
+            (opus_k2_v2_stage2_q12_rescore_kernel<false>),
+            dim3(s2_blocks),
+            dim3(static_cast<unsigned int>(kBlockThreads)),
+            0,
+            stream,
+            d_qn12, d_q_half_sc12, d_q_bias12, d_w_copy, d_tau, d_idx_k_i4,
+            M, key_base, tau_margin, d_out_cands, d_cand_cnt, cand_cap, topk_u, lpt_desc);
+    }
     return static_cast<int>(hipGetLastError());
 }
 
