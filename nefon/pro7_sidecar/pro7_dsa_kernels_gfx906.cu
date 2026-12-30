@@ -62,6 +62,7 @@ __device__ __forceinline__ void pro7_sys_store_u64_rel(uint64_t* p, uint64_t v) 
 #if defined(__HIP_DEVICE_COMPILE__)
     __threadfence_system();
     __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __threadfence_system();
 #else
     *reinterpret_cast<volatile uint64_t*>(p) = v;
 #endif
@@ -69,7 +70,10 @@ __device__ __forceinline__ void pro7_sys_store_u64_rel(uint64_t* p, uint64_t v) 
 
 __device__ __forceinline__ uint64_t pro7_agent_load_u64_acq(const uint64_t* p) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
-    return __scoped_atomic_load_n(const_cast<uint64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    // gfx906 (Vega20) fix: ROCm 10.3 lowers AGENT-scope flat_load without glc/buffer_wbinvl1_vol,
+    // causing WGs 1..59 to spin forever in per-CU L1 TCP cache! SYSTEM-scope forces glc +
+    // s_waitcnt + buffer_wbinvl1_vol (hits HBM2 L2 for device addresses -> zero PCIe traffic).
+    return __scoped_atomic_load_n(const_cast<uint64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
     return *reinterpret_cast<const volatile uint64_t*>(p);
 #endif
@@ -77,7 +81,9 @@ __device__ __forceinline__ uint64_t pro7_agent_load_u64_acq(const uint64_t* p) n
 
 __device__ __forceinline__ void pro7_agent_store_u64_rel(uint64_t* p, uint64_t v) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
-    __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __threadfence();
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __threadfence();
 #else
     *reinterpret_cast<volatile uint64_t*>(p) = v;
 #endif
@@ -85,7 +91,8 @@ __device__ __forceinline__ void pro7_agent_store_u64_rel(uint64_t* p, uint64_t v
 
 __device__ __forceinline__ uint32_t pro7_agent_load_u32_acq(const uint32_t* p) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
-    return __scoped_atomic_load_n(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    // gfx906 (Vega20) fix: force glc + buffer_wbinvl1_vol so grid barrier reads fresh L2 d_bar_cnt.
+    return __scoped_atomic_load_n(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
     return *reinterpret_cast<const volatile uint32_t*>(p);
 #endif
@@ -93,7 +100,7 @@ __device__ __forceinline__ uint32_t pro7_agent_load_u32_acq(const uint32_t* p) n
 
 __device__ __forceinline__ uint32_t pro7_agent_add_u32_acq_rel(uint32_t* p, uint32_t v) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
-    return __scoped_atomic_fetch_add(p, v, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    return __scoped_atomic_fetch_add(p, v, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
     return atomicAdd(p, v);
 #endif
@@ -531,6 +538,7 @@ __device__ __forceinline__ void pro7_load_kv4_lane(
 // Zero counter clearing -> zero late-wakeup overwrite race; signed delta handles 2^32 wrap.
 __device__ __forceinline__ void pro7_grid_barrier(uint32_t* d_bar_cnt, uint32_t& local_gen) noexcept {
     __syncthreads();
+    __threadfence_system();
     ++local_gen;
     if (threadIdx.x == 0) {
         const uint32_t target = local_gen * gridDim.x;

@@ -148,7 +148,7 @@ void print_pci_amd_devices() {
         trim(dev); trim(width); trim(speed);
         const char* tag = "unknown";
         if (dev == "0x744c") tag = "RX 7900 XTX (gfx1100)";
-        else if (dev == "0x66af") tag = "Radeon Pro VII (gfx906)";
+        else if (dev == "0x66af" || dev == "0x66a1") tag = "Radeon Pro VII (gfx906)";
         else if (dev == "0x164e") tag = "Ryzen 7950X3D iGPU (gfx1036)";
         std::printf("  %s dev=%s [%s] width=x%s speed=%s\n",
                     ent->d_name, dev.c_str(), tag, width.c_str(), speed.c_str());
@@ -481,6 +481,15 @@ int run_rtt_bench(
             std::atomic_ref<uint64_t>(mailbox->gpu_cmd_tail).store(tail + 1ull, std::memory_order_release);
 
             while (std::atomic_ref<uint64_t>(mailbox->gpu_rsp_tail).load(std::memory_order_acquire) <= tail) {
+                if (g_stop_requested.load(std::memory_order_acquire)) {
+                    std::fprintf(stderr, "Interrupted while waiting for gpu_rsp_tail (iter=%u, tail=%llu)\n",
+                                 i, static_cast<unsigned long long>(tail));
+                    if (bg_stress) {
+                        stress_stop.store(true, std::memory_order_release);
+                        stress_thr.join();
+                    }
+                    return {};
+                }
                 cpu_pause();
             }
             const Pro7RspDesc rsp = mailbox->rsp_slots[tail & 63ull];
@@ -573,6 +582,7 @@ int run_rtt_bench(
         cpu_sfence();
         std::atomic_ref<uint64_t>(mailbox->gpu_cmd_tail).store(tail + 1ull, std::memory_order_release);
         while (std::atomic_ref<uint64_t>(mailbox->gpu_rsp_tail).load(std::memory_order_acquire) <= tail) {
+            if (g_stop_requested.load(std::memory_order_acquire)) break;
             cpu_pause();
         }
         PRO7_HIP_CHECK(hipStreamSynchronize(stream));
