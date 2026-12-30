@@ -491,6 +491,11 @@ int main(int argc, char** argv) {
         CHECK(eng.find("diag_dump_sid64_step(\"dpos\"") != std::string::npos, "DIAG hook on dpos");
         CHECK(eng.find("diag_dump_sid64_step(\"sid64_eager\"") != std::string::npos, "DIAG hook on sid64_eager");
         CHECK(eng.find("diag_dump_sid64_step(\"dz_eager\"") != std::string::npos, "DIAG hook on dz_eager");
+        // W93 P1-3: ensure_w85_box64_built() syncs GPU s_ctrl->built_blocks via 0-block path when !will_seed_prev.
+        CHECK(eng.find("if (!will_seed_prev && b64_built > 0 && total_pos >= 64)") != std::string::npos,
+              "W93 P1-3: 0-block s_ctrl->built_blocks sync when !will_seed_prev");
+        CHECK(eng.find("/*first_block=*/b64_built, /*num_blocks=*/0, total_pos") != std::string::npos,
+              "W93 P1-3: calls launch_dsa_box64_build_range with num_blocks=0");
 
         const std::string kern = read_file_str(repo_root + "/csrc/nemochonk/nemochonk_kernels.cu");
         CHECK(!kern.empty(), "nemochonk_kernels.cu readable");
@@ -508,6 +513,9 @@ int main(int argc, char** argv) {
             CHECK(w92_sec.find("cudaMemcpyAsync") == std::string::npos, "0 memcpy in Box64 decode");
             CHECK(w92_sec.find("cudaStreamSynchronize") == std::string::npos, "0 host sync in Box64 decode");
             CHECK(w92_sec.find("asm volatile(\"global_load_b128") == std::string::npos, "no raw global_load_b128 inline asm");
+            // W93 P1-4: launch_dsa_box64_prune_blocks zeroes d_keep_bits whenever seed_tau fell back to non-par mode.
+            CHECK(w92_sec.find("if (reset_ctrl || keep_bits_scratch_bytes < keep_bytes + hist_bytes)") != std::string::npos,
+                  "W93 P1-4: prune_blocks zeroes d_keep_bits on non-par seed_tau fallback");
             // Confirm only comments mention Arg::Opaque across the whole file.
             size_t non_comment_opaque = 0;
             std::istringstream iss(kern);

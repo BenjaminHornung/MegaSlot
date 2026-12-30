@@ -7060,8 +7060,8 @@ static_assert(kV2iQBlocksPerGroup * kV2iQ8rQBlockLdsBytes +
               kV2iBlockThreads * kV2iStagePerThread * static_cast<int>(sizeof(OpusK2Cand)) +
               (kV2iQBlocksPerGroup + 1) * static_cast<int>(sizeof(uint32_t)) == 58380,
               "W92-P2 Q8R static LDS budget must be exactly 58,380 B (57.01 KiB)");
-static_assert(sizeof(K2V2iQ8rSharedKeyStrip) >= kV2iQBlocksPerGroup * 128 * sizeof(float),
-              "s_kbuf[0] must hold s_err_tmp during Q8R query load");
+static_assert(sizeof(K2V2iQ8rSharedKeyStrip) >= kV2iQBlocksPerGroup * 256 * sizeof(float),
+              "s_kbuf[0] must hold s_err_tmp during Q8R query load (2 * 256 floats = 2,048 B)");
 
 struct K2V2iQ8rPrefetchRegs {
     uint4 kv0;
@@ -7085,7 +7085,7 @@ __device__ __forceinline__ uint16_t k2_v2i_q8r_calc_k_l2_bf16_up(
 
 // Cooperative 512-thread loader (256 thr/qblock): unpacks Q12 -> balanced Q8 +
 // exact per-(query,group) L2 Cauchy-Schwarz coeff E_g into s_q (21,504 B).
-// Reuses s_kbuf[0] as temporary err_pair scratch (1,024 B) before key prefetch.
+// Reuses s_kbuf[0] as temporary err_pair scratch (2,048 B) before key prefetch.
 __device__ __forceinline__ void k2_v2i_q8r_load_mq32_to_lds_512(
     const uint8_t* __restrict__ qn12_base,
     const float*   __restrict__ q_half_sc12_base,

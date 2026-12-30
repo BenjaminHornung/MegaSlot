@@ -1672,10 +1672,11 @@ static __device__ __forceinline__ uint32_t w92_dyn_fetch_add_acq_rel(uint32_t* p
 #endif
 }
 
-static __device__ __forceinline__ void w92_dyn_store_relaxed(uint32_t* p, uint32_t val) {
+static __device__ __forceinline__ void w92_dyn_store_release(uint32_t* p, uint32_t val) {
 #if defined(__HIP_PLATFORM_AMD__)
-    __scoped_atomic_store_n(p, val, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    __scoped_atomic_store_n(p, val, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
 #else
+    __threadfence();
     *p = val;
 #endif
 }
@@ -1921,7 +1922,7 @@ void w92_exl3_moe_w2_splitk_2n_grouped_kernel(
             w92::w92_w2_dyn_exit_and_reset(
                 db + w92::kW92W2DynOffNextUk, db + w92::kW92W2DynOffExitCnt, gridDim.y,
                 [](uint32_t* p, uint32_t v) { return w92_dyn_fetch_add_acq_rel(p, v); },
-                [](uint32_t* p, uint32_t v) { w92_dyn_store_relaxed(p, v); });
+                [](uint32_t* p, uint32_t v) { w92_dyn_store_release(p, v); });
         }
     }
 

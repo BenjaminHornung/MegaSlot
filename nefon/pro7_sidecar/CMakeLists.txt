@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.24)
+
+# Standalone Radeon Pro VII (gfx906) sidecar project.
+# Strictly isolated from megaslot-serve (gfx1100): ZERO rocBLAS / hipBLAS / hipBLASLt / nefon_core!
+set(CMAKE_HIP_ARCHITECTURES "gfx906" CACHE STRING "Radeon Pro VII gfx906 target only")
+project(megaslot_pro7_sidecar VERSION 0.1.0 LANGUAGES CXX HIP)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_STANDARD 20)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+
+find_package(hip CONFIG REQUIRED)
+find_package(Threads REQUIRED)
+
+add_executable(megaslot-pro7-sidecar
+    pro7_sidecar_main.cpp
+    pro7_dsa_kernels_gfx906.cu
+)
+set_source_files_properties(pro7_dsa_kernels_gfx906.cu PROPERTIES LANGUAGE HIP)
+target_include_directories(megaslot-pro7-sidecar PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(megaslot-pro7-sidecar PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:-O3;-Wall;-Wextra;-Werror>"
+    "$<$<COMPILE_LANGUAGE:HIP>:-O3;-Wall;-Wextra;-Werror;--offload-arch=gfx906>"
+)
+target_link_libraries(megaslot-pro7-sidecar PRIVATE hip::host Threads::Threads rt)
+
+option(PRO7_BUILD_CPU_TESTS "Build standalone C++20 CPU unit tests (0% GPU)" OFF)
+if(PRO7_BUILD_CPU_TESTS)
+    add_executable(test_pro7_sidecar_cpu test_pro7_sidecar_cpu.cpp)
+    target_include_directories(test_pro7_sidecar_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    )
+    target_compile_options(test_pro7_sidecar_cpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(test_pro7_sidecar_cpu PRIVATE Threads::Threads)
+endif()

@@ -34,6 +34,7 @@
 #include "nemochonk_router_int8.hpp"
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_v4_nested_adapter.cuh"
+#include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
 #include "v4_pair_mall_policy.hpp"
 #if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
@@ -5345,6 +5346,16 @@ private:
     float v4_zero_lmhead_banach_l_ = 0.6f;
     uint8_t* d_v4_cert_mask_ = nullptr;       // [8, 8] bytes (64 B, allocated only when cert_skip active)
     int32_t* d_v4_p3_skip_all_ = nullptr;     // [8] int32 (32 B, pair-local Pass-3 early-exit flag)
+    // Wave-93 T1 (W93-R2-A): Sound post-Block-39 V4 3x2 Zero-LMHead macro-halt cert (strictly default-off).
+    bool v4_macro_zero_lmhead_halt_ = false;
+    bool v4_macro_zero_lmhead_halt_active_ = false;
+    float v4_macro_zero_lmhead_delta_h_ = 0.0f;
+    std::string v4_zero_lmhead_norms_path_;
+    float v4_macro_zlh_r_max_ = hf::nemochonk::v4_macro_zlh::kDefaultScalarRMax;
+    float v4_macro_zlh_r_max2_ = hf::nemochonk::v4_macro_zlh::kDefaultScalarRMax;
+    int32_t v4_macro_zlh_r_max_id_ = -1;
+    float* d_v4_macro_zlh_row_l2_ = nullptr;  // [vocab_size] FP32 (+576 KiB for V=147456 when norms file loaded)
+    size_t v4_macro_zlh_row_l2_bytes_ = 0;
     bool v4_macro_rtr_ro_step_active(int M) const noexcept;
     void destroy_v4_macro_r2_graphs() noexcept;
     void emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig);

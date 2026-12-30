@@ -488,6 +488,12 @@ void test_source_guards(const std::string& nefon_root) {
           "MtpTail scope must precede and exclude verify_commit*");
     CHECK(eng.find("coarse_tail_overlap && kind == aql_wire::Kind::Verify") != std::string::npos,
           "aql_end_capture must wire coarse_tail_overlap fallback");
+    // W93 P1-5: NEFON_AQL_REPLAY=3 + NEFON_AQL3_LMHEAD_MTP_OVERLAP=1 must downgrade ALL non-coarse kinds
+    // (M1, MacroR2, MtpDraft, BatchDecode, and non-overlap Verify) to fast AQL-2, not just Kind::Verify.
+    CHECK(eng.find("if (aql3_lmhead_mtp_overlap_ && !coarse_tail_overlap &&\n        mode == aql_wire::AqlReplayMode::Tier3DualQueue)") != std::string::npos,
+          "W93 P1-5: AQL-3 downgrade guard applies to all non-coarse graph kinds");
+    CHECK(eng.find("aql3_lmhead_mtp_overlap_ && !coarse_tail_overlap && kind == aql_wire::Kind::Verify") == std::string::npos,
+          "W93 P1-5: stale Kind::Verify-only downgrade restriction removed");
     // All 3 1dispatch_argmax launchers must register g_lm654_argmax_{vals,idx} in RegionTable.
     size_t reg_calls = 0, pos = 0;
     while ((pos = v7.find("register_default_lm654_argmax_scratch(stage_vals, stage_idx);", pos)) != std::string::npos) {

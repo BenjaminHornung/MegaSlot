@@ -548,12 +548,29 @@ inline SpecDepthDecision decide_specdepth_round(
     const int eff_hard_r = policy.effective_hard_r_macro();
     const int eff_med_k  = policy.effective_med_k_micro();
 
-    if (in.dk <= 0 || (p_hard_0 >= policy.p_hard_threshold && h0 >= policy.h_hard_nats)) {
+    const bool pos0_hard = (p_hard_0 >= policy.p_hard_threshold && h0 >= policy.h_hard_nats);
+    if (in.dk <= 0) {
+        if (!pos0_hard) {
+            // Wave-93 P1-1: never blindly escalate trivial M=1 rounds (e.g. rem_toks==1 or !can_mtp)
+            // when pos-0 is not hard; preserve the request's base M=1 V4 depth.
+            dec.applied = false;
+            return dec;
+        }
+        dec.route = SpecDepthRoute::Hard_3x2_M1;
+        dec.eff_dk = 0;
+        dec.k_micro_override = eff_hard_k;
+        // Wave-93 P0-2: M=1 eval_step has no emit_v4_macro_r2_body (new_hip_graphs_required==0);
+        // honestly cap r_macro=1 and EvictPlanner tier=1 instead of polluting tier-2 3x2 timings.
+        dec.r_macro_override = 1;
+        dec.evict_v4_tier_override = 1;
+    } else if (pos0_hard) {
         dec.route = SpecDepthRoute::Hard_3x2_M1;
         dec.eff_dk = 0; // isolate pos-0 hard token (Z1 0% rejected-tail waste)
         dec.k_micro_override = eff_hard_k;
-        dec.r_macro_override = eff_hard_r;
-        dec.evict_v4_tier_override = (eff_hard_r >= 2) ? 2 : 1;
+        // Wave-93 P0-2: M=1 eval_step has no emit_v4_macro_r2_body (new_hip_graphs_required==0);
+        // honestly cap r_macro=1 and EvictPlanner tier=1 instead of polluting tier-2 3x2 timings.
+        dec.r_macro_override = 1;
+        dec.evict_v4_tier_override = 1;
     } else if (h_round >= policy.h_hard_nats || p_hard_r >= policy.p_hard_threshold) {
         dec.route = SpecDepthRoute::Hard_3x2_M4;
         dec.eff_dk = in.dk; // pass through non-MTP dk in {1,2} without new M=4 padding graph

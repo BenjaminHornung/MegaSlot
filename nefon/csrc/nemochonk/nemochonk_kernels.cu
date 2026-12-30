@@ -18360,6 +18360,17 @@ static bool nefon_dsa_mqa_wmma_fast_k4_i8qk() noexcept {
     }();
     return on;
 }
+
+// W92-P3: opt-in 0-ULP gfx1100 DSA sparse prefill MQA kernel (default 0 = legacy untouched).
+static bool nefon_dsa_prefill_mqa_w93_wmma() noexcept {
+    static const bool on = []() {
+        const char* s = hf::env::get("NEFON_DSA_PREFILL_MQA_W93_WMMA");
+        if (!s || !s[0]) return false;
+        if (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T') return true;
+        return (s[0] == 'o' || s[0] == 'O') && (s[1] == 'n' || s[1] == 'N');
+    }();
+    return on;
+}
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && \
     !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
 // W38-3: warp-cooperative K4V2 row prefetch. A warp owns 16 key rows (warp * 16 + r). Instead of one
@@ -19931,6 +19942,417 @@ void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_fast_k4_i8qk_kernel(
         }
         if (hw == 0) {
             __syncthreads();
+        }
+    }
+}
+
+// ============================================================================
+// W92-P3 (W93_PAD34): 0-ULP gfx1100 DSA Sparse Prefill MQA Kernel
+//   Opt-in via NEFON_DSA_PREFILL_MQA_W93_WMMA=1 (default 0 leaves legacy
+//   fast_k4_i8qk_kernel 100% untouched).
+//   1. Pure-LDS CTA barrier (s_waitcnt lgkmcnt(0); s_barrier): ZERO
+//      buffer_gl0_inv and ZERO false vmcnt(0) before Barrier #3. All global
+//      inputs are strictly read-only; out_f32 is disjoint write-only in the
+//      epilogue and never read back.
+//   2. Pure-VALU v_permlanex16_b32 replacing 32x ds_swizzle(SWAP,16) in Phase A
+//      plus ks broadcast.
+//   3. Branchless 1-cycle DPP quad_perm:[1,0,3,2] (0xB1) replacing 64x
+//      ds_swizzle(SWAP,1) + 64x lgkmcnt(0) + 64x s_and_saveexec in Phase C.
+//      Invalid keys load vw=0u -> finite -1.5104176f * guaranteed +0.0f s_p.
+//   4. 8-subtile upfront V2 global_load_b32 burst (branchless row-0 fallback
+//      matching Phase A contract) overlapping gathers behind o_acc rescale.
+//   5. Conflict-free 0-way u_buf.s_vt[8][34][16] (hi=1 shifted 16 -> 18,
+//      17,920 B total LDS, 7 * 17,920 = 125,440 B <= 131,072 B).
+//   6. Unpinned native WMMA + amdgpu_waves_per_eu(14, 16) -> V <= 96,
+//      0/0 spills, 7 CTAs/WGP (+40% occupancy vs 5 CTAs/WGP).
+// ============================================================================
+__device__ __attribute__((always_inline)) void dsa_mqa_cta_lds_barrier() noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ uint32_t w93_xor16(uint32_t v) noexcept {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, false, false));
+}
+
+__device__ __forceinline__ dsa_fast_k4_i8x16_t w93_xor16_i8(const dsa_fast_k4_i8x16_t& v) noexcept {
+    dsa_fast_k4_i8x16_t out;
+    out[0] = static_cast<int32_t>(w93_xor16(static_cast<uint32_t>(v[0])));
+    out[1] = static_cast<int32_t>(w93_xor16(static_cast<uint32_t>(v[1])));
+    out[2] = static_cast<int32_t>(w93_xor16(static_cast<uint32_t>(v[2])));
+    out[3] = static_cast<int32_t>(w93_xor16(static_cast<uint32_t>(v[3])));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t w93_dpp_xor1(uint32_t v) noexcept {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_mov_dpp(static_cast<int>(v), 0xB1, 0xF, 0xF, false));
+}
+
+__device__ __forceinline__ uint32_t w93_v2_nibble_to_h2(uint32_t n) noexcept {
+    const uint32_t sel = ((n | (n << 14)) & 0x00030003u) * 0x0202u + 0x01000100u;
+    return __builtin_amdgcn_perm(0x3E0B373Fu, 0xB73FBE0Bu, sel);
+}
+
+__device__ __forceinline__ dsa_fast_k4_i32x8_t w93_wmma_iu8(
+    dsa_fast_k4_i8x16_t a, dsa_fast_k4_i8x16_t b, dsa_fast_k4_i32x8_t c) noexcept
+{
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+
+__device__ __forceinline__ hf::wmma_fv8_t w93_wmma_f16(
+    hf::wmma_hv_t a, hf::wmma_hv_t b, hf::wmma_fv8_t c) noexcept
+{
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+template <bool CAUSAL = true>
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(14, 16)))
+void dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_fast_k4_i8qk_w93_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    int past_len, int M, int n_heads, int topk_cap, float scale,
+    uint32_t layer_idx,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 256;
+    constexpr int TK = 128;
+    constexpr size_t ROW_BYTES = 256;
+    constexpr float kLog2E  = 1.44269504088896340736f;
+    constexpr float kInvSK4 = 1.0f / 41.39f;
+
+    const int m = static_cast<int>(blockIdx.x);
+    const int q_grp = static_cast<int>(blockIdx.y);
+    if (m >= M) return;
+    const int q_base_h = q_grp * 16;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+
+    __shared__ alignas(16) int8_t s_q[16][D];     //  4,096 B
+    __shared__ alignas(16) half   s_p[16][TK];    //  4,096 B
+    __shared__ alignas(16) union {
+        float s_scores[16][TK];                   //  8,192 B
+        half  s_vt[8][34][16];                    //  8,704 B (hi=1 at row 18 -> 0-way conflict)
+    } u_buf;
+    __shared__ int32_t  s_pos[TK];                //    512 B
+    __shared__ uint16_t s_vs[TK];                 //    256 B
+    __shared__ float    s_m[16];                  //     64 B
+    __shared__ float    s_l[16];                  //     64 B
+    __shared__ float    s_alpha[16];              //     64 B
+    __shared__ float    s_qscale[16];             //     64 B (total = 17,920 B = 17.50 KiB)
+
+    // Phase 0: Rotate Q via WHT-256*S_K and quantize symmetrically to int8_t in [0,2,4,6,1,3,5,7] order.
+    {
+        auto quant_q_i8 = [](float x) noexcept -> uint32_t {
+            int32_t v = __float2int_rn(x);
+            v = (v < -127) ? -127 : ((v > 127) ? 127 : v);
+            return static_cast<uint32_t>(v) & 0xFFu;
+        };
+        const uint8_t k_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
+        for (int h_loc = warp; h_loc < 16; h_loc += 8) {
+            const int qh = q_base_h + h_loc;
+            if (qh < n_heads) {
+                const float* qp = q_in + (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh)) * D;
+                const float4 q0 = *reinterpret_cast<const float4*>(qp + (lane << 3));
+                const float4 q1 = *reinterpret_cast<const float4*>(qp + (lane << 3) + 4);
+                float qr[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+                eden_apply_signs_8(qr, k_sign_byte);
+                wht256_warp_inplace(qr, lane);
+                float am = fmaxf(
+                    fmaxf(fmaxf(fabsf(qr[0]), fabsf(qr[1])), fmaxf(fabsf(qr[2]), fabsf(qr[3]))),
+                    fmaxf(fmaxf(fabsf(qr[4]), fabsf(qr[5])), fmaxf(fabsf(qr[6]), fabsf(qr[7]))));
+                am = warp_allreduce_max(am);
+                const float q_sc = (am > 1e-6f) ? (am * (1.0f / 127.0f)) : 1.0f;
+                const float inv_q = 1.0f / q_sc;
+                const uint32_t qe = quant_q_i8(qr[0] * inv_q)
+                                  | (quant_q_i8(qr[2] * inv_q) << 8)
+                                  | (quant_q_i8(qr[4] * inv_q) << 16)
+                                  | (quant_q_i8(qr[6] * inv_q) << 24);
+                const uint32_t qo = quant_q_i8(qr[1] * inv_q)
+                                  | (quant_q_i8(qr[3] * inv_q) << 8)
+                                  | (quant_q_i8(qr[5] * inv_q) << 16)
+                                  | (quant_q_i8(qr[7] * inv_q) << 24);
+                *reinterpret_cast<uint2*>(&s_q[h_loc][lane << 3]) = make_uint2(qe, qo);
+                if (lane == 0) {
+                    const float eff_scale = (d_head_alpha != nullptr) ? (scale * d_head_alpha[qh]) : scale;
+                    s_qscale[h_loc] = (q_sc * kInvSK4 * eff_scale) * kLog2E;
+                    s_m[h_loc] = -FLT_MAX;
+                    s_l[h_loc] = 0.0f;
+                }
+            } else {
+                *reinterpret_cast<uint2*>(&s_q[h_loc][lane << 3]) = make_uint2(0u, 0u);
+                if (lane == 0) {
+                    s_qscale[h_loc] = 0.0f;
+                    s_m[h_loc] = -FLT_MAX;
+                    s_l[h_loc] = 0.0f;
+                }
+            }
+        }
+    }
+    dsa_mqa_cta_lds_barrier(); // Pure-LDS: s_q, s_qscale, s_m, s_l ready
+
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+    const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
+    const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+
+    hf::wmma_fv8_t o_acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    hf::wmma_fv8_t o_acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    auto resolve_key_pos = [&](int k_idx) -> int32_t {
+        if (k_idx >= n_sel) return -1;
+        const int32_t raw_p = use_sparse ? idx_row[k_idx] : k_idx;
+        if (raw_p < 0) return -1;
+        if constexpr (CAUSAL) {
+            if (raw_p >= seq_len) return -1;
+        }
+        const int32_t phys_p = use_remap ? batch_logical_to_phys(raw_p, prefix_len_m, slot_base_m) : raw_p;
+        return (phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap)) ? phys_p : -1;
+    };
+
+    const int k_half_off = hi << 6;
+    uint4 pf_k[4];
+    int32_t pf_p = -1;
+    float pf_ks = 0.0f;
+    uint16_t pf_vs = 0u;
+    if (n_sel > 0) {
+        const int t_loc0 = (warp << 4) + l16;
+        const int32_t p0 = resolve_key_pos(t_loc0);
+        pf_p = p0;
+        const size_t off0 = (p0 >= 0) ? (static_cast<size_t>(p0) * ROW_BYTES) : 0ULL;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            pf_k[j] = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + off0 + k_half_off + (j << 4)));
+        }
+        if (hi == 0 && p0 >= 0) {
+            uint16_t ks_bits = 0u;
+            dev_memcpy(&ks_bits, kv_cache_bytes + off0 + 192, sizeof(uint16_t));
+            dev_memcpy(&pf_vs,  kv_cache_bytes + off0 + 208, sizeof(uint16_t));
+            pf_ks = nc_fp16_bits_to_f32(ks_bits);
+            if (!isfinite(pf_ks)) pf_ks = 0.0f;
+            if ((pf_vs & 0x7C00u) == 0x7C00u) pf_vs = 0u;
+        }
+    }
+
+    for (int kb = 0; kb < n_sel; kb += TK) {
+        const int t_loc = (warp << 4) + l16;
+        const int32_t p = pf_p;
+        const bool k_valid = (p >= 0);
+        // Broadcast ks from hi=0 to hi=1 via pure-VALU v_permlanex16_b32 (no LDS).
+        const uint32_t peer_ks_bits = w93_xor16(__builtin_bit_cast(uint32_t, pf_ks));
+        const float ks_eff = hi ? __builtin_bit_cast(float, peer_ks_bits) : pf_ks;
+        if (hi == 0) {
+            s_pos[t_loc] = p;
+            s_vs[t_loc]  = pf_vs;
+        }
+
+        // Phase A: Hybrid INT8-QK WMMA with pure-VALU XOR-16 exchange and unpinned native WMMA.
+        dsa_fast_k4_i32x8_t s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int32_t ke0, ko0, ke1, ko1;
+            dsa_fast_k4_unpack8_i8_eo(pf_k[j].x, ke0, ko0);
+            dsa_fast_k4_unpack8_i8_eo(pf_k[j].y, ke1, ko1);
+            const dsa_fast_k4_i8x16_t k_i8_0 = {ke0, ko0, ke1, ko1};
+            dsa_fast_k4_unpack8_i8_eo(pf_k[j].z, ke0, ko0);
+            dsa_fast_k4_unpack8_i8_eo(pf_k[j].w, ke1, ko1);
+            const dsa_fast_k4_i8x16_t k_i8_1 = {ke0, ko0, ke1, ko1};
+
+            const int my_ks0   = (j << 5) + (hi << 7);
+            const int peer_ks0 = (j << 5) + ((hi ^ 1) << 7);
+
+            s_acc = w93_wmma_iu8(dsa_fast_k4_ld_i8x16(&s_q[l16][my_ks0]),        k_i8_0, s_acc);
+            s_acc = w93_wmma_iu8(dsa_fast_k4_ld_i8x16(&s_q[l16][my_ks0 + 16]),   k_i8_1, s_acc);
+
+            const dsa_fast_k4_i8x16_t peer_i8_0 = w93_xor16_i8(k_i8_0);
+            const dsa_fast_k4_i8x16_t peer_i8_1 = w93_xor16_i8(k_i8_1);
+            s_acc = w93_wmma_iu8(dsa_fast_k4_ld_i8x16(&s_q[l16][peer_ks0]),      peer_i8_0, s_acc);
+            s_acc = w93_wmma_iu8(dsa_fast_k4_ld_i8x16(&s_q[l16][peer_ks0 + 16]), peer_i8_1, s_acc);
+        }
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h_loc = hf::wmma_acc_row(i, hi);
+            const float sc = (static_cast<float>(s_acc[i]) * ks_eff) * s_qscale[h_loc];
+            u_buf.s_scores[h_loc][t_loc] = k_valid ? sc : -1e30f;
+        }
+        dsa_mqa_cta_lds_barrier(); // Barrier #1: pure-LDS (s_scores, s_pos, s_vs ready)
+
+        // Phase B: Online softmax once per TK=128 tile.
+        const float vs0 = nc_fp16_bits_to_f32(s_vs[lane]);
+        const float vs1 = nc_fp16_bits_to_f32(s_vs[lane + 32]);
+        const float vs2 = nc_fp16_bits_to_f32(s_vs[lane + 64]);
+        const float vs3 = nc_fp16_bits_to_f32(s_vs[lane + 96]);
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            const int r = warp * 2 + ri;
+            const float x0 = u_buf.s_scores[r][lane];
+            const float x1 = u_buf.s_scores[r][lane + 32];
+            const float x2 = u_buf.s_scores[r][lane + 64];
+            const float x3 = u_buf.s_scores[r][lane + 96];
+            float m_tile = warp_allreduce_max(fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)));
+            if (m_tile <= -1e29f) {
+                s_p[r][lane]      = __float2half_rn(0.0f);
+                s_p[r][lane + 32] = __float2half_rn(0.0f);
+                s_p[r][lane + 64] = __float2half_rn(0.0f);
+                s_p[r][lane + 96] = __float2half_rn(0.0f);
+                if (lane == 0) s_alpha[r] = 1.0f;
+            } else {
+                const float m_prev = s_m[r];
+                const float l_prev = s_l[r];
+                const float m_new  = fmaxf(m_prev, m_tile);
+                const float alpha  = (l_prev > 0.0f) ? dsa_mqa_exp2f(m_prev - m_new) : 0.0f;
+                const float p0 = (x0 > -1e29f) ? dsa_mqa_exp2f(x0 - m_new) : 0.0f;
+                const float p1 = (x1 > -1e29f) ? dsa_mqa_exp2f(x1 - m_new) : 0.0f;
+                const float p2 = (x2 > -1e29f) ? dsa_mqa_exp2f(x2 - m_new) : 0.0f;
+                const float p3 = (x3 > -1e29f) ? dsa_mqa_exp2f(x3 - m_new) : 0.0f;
+                const float l_tile = warp_allreduce_sum(p0 + p1 + p2 + p3);
+                s_p[r][lane]      = __float2half_rn(p0 * vs0);
+                s_p[r][lane + 32] = __float2half_rn(p1 * vs1);
+                s_p[r][lane + 64] = __float2half_rn(p2 * vs2);
+                s_p[r][lane + 96] = __float2half_rn(p3 * vs3);
+                if (lane == 0) {
+                    s_m[r] = m_new;
+                    s_l[r] = l_prev * alpha + l_tile;
+                    s_alpha[r] = alpha;
+                }
+            }
+        }
+        dsa_mqa_cta_lds_barrier(); // Barrier #2: pure-LDS (s_p & s_alpha ready; preserves CU L0 KV rows!)
+
+        // Phase C upfront burst: issue all 8 V2 global_load_b32 requests immediately while KV rows are hot in L0.
+        const uint8_t* const v_base = kv_cache_bytes + 128 + warp * 8 + hi * 4;
+        uint32_t vw[8];
+#pragma unroll
+        for (int sub = 0; sub < 8; ++sub) {
+            const int32_t vp = s_pos[sub * 16 + l16];
+            const size_t v_off = (vp >= 0) ? (static_cast<size_t>(vp) * ROW_BYTES) : 0ULL;
+            const uint32_t v_raw = __ldg(reinterpret_cast<const uint32_t*>(v_base + v_off));
+            vw[sub] = (vp >= 0) ? v_raw : 0u;
+        }
+
+        // Prefetch next tile's half-split K4 row (4x uint4/lane) + hi=0 ks/vs metadata.
+        if (kb + TK < n_sel) {
+            const int32_t pn = resolve_key_pos(kb + TK + t_loc);
+            const size_t offn = (pn >= 0) ? (static_cast<size_t>(pn) * ROW_BYTES) : 0ULL;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                pf_k[j] = __ldg(reinterpret_cast<const uint4*>(kv_cache_bytes + offn + k_half_off + (j << 4)));
+            }
+            pf_p = pn;
+            pf_ks = 0.0f;
+            pf_vs = 0u;
+            if (hi == 0 && pn >= 0) {
+                uint16_t ks_bits = 0u;
+                dev_memcpy(&ks_bits, kv_cache_bytes + offn + 192, sizeof(uint16_t));
+                dev_memcpy(&pf_vs,  kv_cache_bytes + offn + 208, sizeof(uint16_t));
+                pf_ks = nc_fp16_bits_to_f32(ks_bits);
+                if (!isfinite(pf_ks)) pf_ks = 0.0f;
+                if ((pf_vs & 0x7C00u) == 0x7C00u) pf_vs = 0u;
+            }
+        }
+
+        // Rescale O_acc once per 128 keys (overlaps V2 + next-tile K4 loads).
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float al = s_alpha[hf::wmma_acc_row(i, hi)];
+            o_acc0[i] *= al;
+            o_acc1[i] *= al;
+        }
+
+        // Phase C: Branchless DPP quad_perm:[1,0,3,2] transpose into 0-way conflict s_vt[8][34][16] + FP16-PV WMMA.
+        const int v_row_base = hi ? 18 : 0;
+        const int row_par    = l16 & 1;
+        const int col_pair   = l16 & ~1;
+#pragma unroll
+        for (int sub = 0; sub < 8; ++sub) {
+            const int t0 = sub * 16;
+            const uint32_t v_word = vw[sub];
+            uint32_t pv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                pv[i] = w93_v2_nibble_to_h2((v_word >> (i * 4)) & 0xFu);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t peer_pv = w93_dpp_xor1(pv[i]);
+                const uint32_t packed = row_par
+                    ? __builtin_amdgcn_perm(pv[i], peer_pv, 0x07060302u)
+                    : __builtin_amdgcn_perm(peer_pv, pv[i], 0x05040100u);
+                *reinterpret_cast<uint32_t*>(&u_buf.s_vt[warp][v_row_base + 2 * i + row_par][col_pair]) = packed;
+            }
+            dsa_mqa_wave_lds_barrier();
+
+            const hf::wmma_hv_t p_hv = hf::ld_wmma_hv(&s_p[l16][t0], hi);
+            o_acc0 = w93_wmma_f16(p_hv, hf::ld_wmma_hv(&u_buf.s_vt[warp][l16][0], hi), o_acc0);
+            o_acc1 = w93_wmma_f16(p_hv, hf::ld_wmma_hv(&u_buf.s_vt[warp][18 + l16][0], hi), o_acc1);
+            if (sub < 7) {
+                dsa_mqa_wave_lds_barrier();
+            }
+        }
+
+        if (kb + TK < n_sel) {
+            dsa_mqa_cta_lds_barrier(); // Barrier #3: pure-LDS (no vmcnt(0) so pf_k stays in flight!)
+        }
+    }
+
+    // Epilogue: unrotate once per head in 2 waves of 8 heads reusing u_buf.s_scores.
+    dsa_mqa_cta_lds_barrier();
+    const uint8_t v_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleValue, lane);
+    float* s_out = &u_buf.s_scores[0][0];
+#pragma unroll
+    for (int hw = 0; hw < 2; ++hw) {
+        const int h_base = hw * 8;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h_loc = hf::wmma_acc_row(i, hi);
+            if (h_loc >= h_base && h_loc < h_base + 8) {
+                const int d_base = (h_loc - h_base) * D + warp * 32 + l16;
+                s_out[d_base]      = o_acc0[i];
+                s_out[d_base + 16] = o_acc1[i];
+            }
+        }
+        dsa_mqa_cta_lds_barrier();
+
+        const int h_loc = h_base + warp;
+        const int qh = q_base_h + h_loc;
+        if (qh < n_heads) {
+            const int d0 = lane << 3;
+            const float4 oa = *reinterpret_cast<const float4*>(s_out + warp * D + d0);
+            const float4 ob = *reinterpret_cast<const float4*>(s_out + warp * D + d0 + 4);
+            float ov[8] = {oa.x, oa.y, oa.z, oa.w, ob.x, ob.y, ob.z, ob.w};
+            wht256_warp_inplace(ov, lane);
+            eden_apply_signs_8(ov, v_sign_byte);
+            const float inv = (s_l[h_loc] > 0.0f) ? (1.0f / s_l[h_loc]) : 0.0f;
+            float* dst = out_f32 + (static_cast<size_t>(m) * n_heads + qh) * D + d0;
+            *reinterpret_cast<float4*>(dst)     = make_float4(ov[0] * inv, ov[1] * inv, ov[2] * inv, ov[3] * inv);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(ov[4] * inv, ov[5] * inv, ov[6] * inv, ov[7] * inv);
+        }
+        if (hw == 0) {
+            dsa_mqa_cta_lds_barrier();
         }
     }
 }
@@ -28017,6 +28439,10 @@ void launch_dsa_sparse_mqa_k4v2(
                                 past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && \
     !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
+                        } else if (nefon_dsa_prefill_mqa_w93_wmma()) {
+                            dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_fast_k4_i8qk_w93_kernel<true><<<dim3(M, q_groups), 256, 0, stream>>>(
+                                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                                past_len, M, n_heads, topk_cap, scale, layer_idx, nullptr, d_early_stop, d_head_alpha);
                         } else if (nefon_dsa_mqa_wmma_fast_k4()) {
                             if (nefon_dsa_mqa_wmma_fast_k4_i8qk()) {
                                 if (nefon_dsa_mqa_fast_k4_vlookahead()) {
@@ -33114,7 +33540,13 @@ void launch_dsa_box64_prune_blocks(
         return;
     }
     uint32_t* d_keep_bits = reinterpret_cast<uint32_t*>(d_keep_bits_scratch);
-    if (reset_ctrl) {
+    // Wave-93 P1-4: launch_dsa_sid64_seed_tau only zeroes d_keep_bits on its par path
+    // (seed_scratch_bytes >= keep_bytes + hist_bytes). Zero d_keep_bits here too whenever
+    // the non-par fallback ran, preventing OR-ing into stale d_idx_scores_ garbage.
+    const size_t keep_bytes = static_cast<size_t>(kSid64KeepBitsWords) * sizeof(uint32_t);
+    const size_t hist_bytes = static_cast<size_t>(M) * 2ULL *
+                              static_cast<size_t>(kSid64SeedSplits * kSid64SeedHistBins) * sizeof(uint32_t);
+    if (reset_ctrl || keep_bits_scratch_bytes < keep_bytes + hist_bytes) {
         dsa_sid64_seed_tau_reduce_kernel<<<1, 256, 0, stream>>>(
             nullptr, nullptr, 0, 0, nullptr, 0, 0, d_ctrl, d_keep_bits, need_words, d_early_stop);
     }
@@ -34622,6 +35054,11 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                                 d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA && \
     !(defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__))
+                        } else if (nefon_dsa_prefill_mqa_w93_wmma()) {
+                            dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_fast_k4_i8qk_w93_kernel<true><<<dim3(M, q_groups), 256, 0, stream>>>(
+                                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                                0, M, n_heads, topk_cap, scale, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                                d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
                         } else if (nefon_dsa_mqa_wmma_fast_k4()) {
                             if (nefon_dsa_mqa_wmma_fast_k4_i8qk()) {
                                 if (nefon_dsa_mqa_fast_k4_vlookahead()) {

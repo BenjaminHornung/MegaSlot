@@ -1273,6 +1273,8 @@ inline const std::vector<Spec>& registry() {
                         "W45-1: opt-in Phase-3 interleaving inside iu8 BK=64 prefill GEMM K-loop (default 0 = legacy)"),
         detail::mk_bool("NEFON_DSA_MQA_FAST_K4_VLOOKAHEAD", "1",
                         "W45-2: 1-subtile V2 gather lookahead inside FAST_K4 WMMA FA2 prefill kernel (default 1; 0=non-lookahead; legacy alias: NEFON_DSA_MQA_WMMA_FAST_K4_VLOOKAHEAD)"),
+        detail::mk_bool("NEFON_DSA_PREFILL_MQA_W93_WMMA", "0",
+                        "W92-P3: opt-in 0-ULP gfx1100 MQA prefill kernel (V<=96 7 CTAs/WGP, 0 buffer_gl0_inv, 0 ds_swizzle, DPP xor1, permlanex16 xor16, 8-sub V2 burst, 0-way s_vt[8][34][16]; default 0 = legacy)"),
         detail::mk_int("NEFON_MTP_DENSE_FP8", "0", 0, 2,
                        "W45-3: opt-in MXFP8 conversion for BF16 MTP dense weights (0=BF16 legacy, 1=routed_down+up, 2=+gate+idx_wk)"),
         // ---- Wave-46C: Opus-K2 0-ULP sample-4K / wave-packed rescore + iu8 BM256 2-pass epilogue ----
@@ -1745,6 +1747,13 @@ inline const std::vector<Spec>& registry() {
                          "Wave-87 T2 (Invention G): Banach contraction constant L in [0, 0.95] yielding infinite-horizon tail factor L/(1-L) (default 0.6 => 1.5x)"),
         detail::mk_bool("NEFON_V4_HALT_TAP_PARITY", "0",
                         "Wave-87 T2 (D2): opt-in Stage-1.5 halt_head tap-parity fix moving v4_macro_halt_gate_kernel from Block-37 output / Block-38 input (pre-coda) to post-Block-39 readout hidden h39_p1 matching training/calibration (default 0 = legacy B37)"),
+        // ---- Wave-93 Track 1 (W93-R2-A): Sound post-Block-39 V4 3x2 Zero-LMHead macro-halt cert (strictly default-off) ----
+        detail::mk_bool("NEFON_V4_MACRO_ZERO_LMHEAD_HALT", "0",
+                        "Wave-93 T1 (W93-R2-A): opt-in mathematically sound post-Block-39 V4 3x2 r=2 macro-loop skip certificate reusing Pass-1 full-vocab logits (0 extra matmuls; fail-closed if delta_h<=0 or TAU==0.0; default 0)"),
+        detail::mk_str("NEFON_V4_ZERO_LMHEAD_NORMS_PATH", "", nullptr,
+                       "Wave-93 T1 (W93-R2-A): optional path to zero_lmhead_v4_norms.safetensors for exact per-row row_l2_fp32 (+576 KiB VRAM; empty = scalar R_max=1.69701612 fallback)"),
+        detail::mk_float("NEFON_V4_MACRO_ZERO_LMHEAD_DELTA_H", "0.0", 0.0, 20.0,
+                         "Wave-93 T1 (W93-R2-A): calibrated upper bound on ||h^(r=2) - h^(r=1)||_2 at post-Block-39 readout in [0.0, 20.0] (fail-closed 0.0 = never skips)"),
         detail::mk_bool("NEFON_LORA_BORN_USER_SCALE_NORM", "0",
                         "Wave-87 T2 (D3): opt-in user_scale-normalized Born-Rule gating when NEFON_LORA_BORN_RULE=1 so mixed r=32/r=40 rsLoRA cassettes receive exact requested user_scale mass (33.3%/33.3%/33.3% on :1/:1/:1; default 0 = legacy base*user)"),
         // ---- Wave-87 T3 registered runtime flag (opt-in, default 0) ----

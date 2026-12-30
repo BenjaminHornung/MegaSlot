@@ -1,0 +1,1512 @@
+// ============================================================================
+// Pure-HIP gfx906 (Radeon Pro VII, Vega20, 60 CUs, Wave64, 16 GiB HBM2)
+// Standalone Day-1 DSA-KV Remote-Attention Sidecar Kernels.
+//
+// ZERO rocBLAS / hipBLAS / hipBLASLt / gfx1100 dependencies.
+// ZERO buffer_wbl2 / buffer_invl2 (not supported on gfx906!).
+// Verified Vega20 coherency: global_load_* ... glc + s_waitcnt + buffer_wbinvl1_vol
+// over hipHostMallocCoherent (fine-grain PCIe).
+// ============================================================================
+
+#include "pro7_dsa_kernels_gfx906.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+
+namespace hf {
+namespace pro7_sidecar {
+namespace {
+
+// ---------------------------------------------------------------------------
+// gfx906 Vega20 Device Primitives (No CDNA2/3-only instructions!)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint64_t pro7_memrealtime() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint64_t>(__builtin_amdgcn_s_memrealtime());
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ void pro7_sleep_2() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_sleep 2" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pro7_sleep_1() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_sleep 1" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ uint64_t pro7_sys_load_u64_acq(const uint64_t* p) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_load_n(const_cast<uint64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *reinterpret_cast<const volatile uint64_t*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pro7_sys_load_u32_acq(const uint32_t* p) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_load_n(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *reinterpret_cast<const volatile uint32_t*>(p);
+#endif
+}
+
+__device__ __forceinline__ void pro7_sys_store_u64_rel(uint64_t* p, uint64_t v) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __threadfence_system();
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *reinterpret_cast<volatile uint64_t*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ uint64_t pro7_agent_load_u64_acq(const uint64_t* p) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_load_n(const_cast<uint64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *reinterpret_cast<const volatile uint64_t*>(p);
+#endif
+}
+
+__device__ __forceinline__ void pro7_agent_store_u64_rel(uint64_t* p, uint64_t v) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    *reinterpret_cast<volatile uint64_t*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t pro7_agent_load_u32_acq(const uint32_t* p) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_load_n(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *reinterpret_cast<const volatile uint32_t*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pro7_agent_add_u32_acq_rel(uint32_t* p, uint32_t v) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_fetch_add(p, v, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return atomicAdd(p, v);
+#endif
+}
+
+// Signed 4xINT8 dot product -> v_dot4_i32_i8 on gfx906
+__device__ __forceinline__ int32_t pro7_sdot4(int32_t a, int32_t b, int32_t c) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    int32_t acc = c;
+    for (int i = 0; i < 4; ++i) {
+        const int8_t sa = static_cast<int8_t>((a >> (i * 8)) & 0xFF);
+        const int8_t sb = static_cast<int8_t>((b >> (i * 8)) & 0xFF);
+        acc += static_cast<int32_t>(sa) * static_cast<int32_t>(sb);
+    }
+    return acc;
+#endif
+}
+
+// Unsigned 8xUINT4 dot product -> v_dot8_u32_u4 on gfx906
+__device__ __forceinline__ uint32_t pro7_udot8(uint32_t a, uint32_t b, uint32_t c) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_udot8(static_cast<int>(a), static_cast<int>(b), static_cast<int>(c), false);
+#else
+    uint32_t acc = c;
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t ua = (a >> (i * 4)) & 0xFu;
+        const uint32_t ub = (b >> (i * 4)) & 0xFu;
+        acc += ua * ub;
+    }
+    return acc;
+#endif
+}
+
+// Pack 4 raw unsigned nibbles (from uint16_t = 2 bytes) into 4 signed int8 values (2*u - 15).
+__device__ __forceinline__ int32_t pro7_unpack_4nib_to_i8x4(uint32_t u16) noexcept {
+    const int32_t b0 = static_cast<int32_t>((u16 & 0x000Fu) * 2u) - 15;
+    const int32_t b1 = static_cast<int32_t>(((u16 >> 4) & 0x000Fu) * 2u) - 15;
+    const int32_t b2 = static_cast<int32_t>(((u16 >> 8) & 0x000Fu) * 2u) - 15;
+    const int32_t b3 = static_cast<int32_t>(((u16 >> 12) & 0x000Fu) * 2u) - 15;
+    return (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24);
+}
+
+__device__ __forceinline__ uint32_t pro7_pack_i8x4(int8_t b0, int8_t b1, int8_t b2, int8_t b3) noexcept {
+    return static_cast<uint32_t>(static_cast<uint8_t>(b0))
+         | (static_cast<uint32_t>(static_cast<uint8_t>(b1)) << 8)
+         | (static_cast<uint32_t>(static_cast<uint8_t>(b2)) << 16)
+         | (static_cast<uint32_t>(static_cast<uint8_t>(b3)) << 24);
+}
+
+// Wave64 XOR butterfly reduction helper.
+__device__ __forceinline__ float pro7_wave64_sum(float v) noexcept {
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        v += __shfl_xor(v, off, 64);
+    }
+    return v;
+}
+
+// In-register normalized Wave64 FWHT_256 (64 lanes x 4 dims/lane, zero LDS!).
+// Dim index for lane `l`, slot `i in [0..3]` is `d = l * 4 + i`.
+__device__ __forceinline__ void pro7_wave64_fwht256_inplace(float v[4], int lane) noexcept {
+    // Stage 1: stride 1 (intra-lane pairs: (0,1), (2,3))
+    {
+        const float a0 = v[0], b0 = v[1];
+        const float a1 = v[2], b1 = v[3];
+        v[0] = a0 + b0; v[1] = a0 - b0;
+        v[2] = a1 + b1; v[3] = a1 - b1;
+    }
+    // Stage 2: stride 2 (intra-lane pairs: (0,2), (1,3))
+    {
+        const float a0 = v[0], b0 = v[2];
+        const float a1 = v[1], b1 = v[3];
+        v[0] = a0 + b0; v[2] = a0 - b0;
+        v[1] = a1 + b1; v[3] = a1 - b1;
+    }
+    // Stages 3..8: cross-lane butterfly via Wave64 __shfl_xor (strides 4,8,16,32,64,128 -> lane off 1,2,4,8,16,32)
+#pragma unroll
+    for (int off = 1; off <= 32; off <<= 1) {
+        const bool upper = (lane & off) != 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float partner = __shfl_xor(v[i], off, 64);
+            v[i] = upper ? (partner - v[i]) : (v[i] + partner);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] *= (1.0f / 16.0f);
+    }
+}
+
+__device__ __forceinline__ float pro7_step_f32_ulps_up2(float x) noexcept {
+    if (!isfinite(x)) return x;
+    uint32_t u = __float_as_uint(x);
+    const bool neg = (u & 0x80000000u) != 0u;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        if ((u & 0x7FFFFFFFu) == 0u) u = 1u;
+        else if (!neg) {
+            ++u;
+            if ((u & 0x7FFFFFFFu) == 0x7F800000u) break;
+        } else {
+            --u;
+        }
+    }
+    return __uint_as_float(u);
+}
+
+// Fail-closed Box64 cold-block 0-FN upper bound (matches nemochonk_prefill_box64.cuh 1:1).
+__device__ __forceinline__ bool pro7_box64_is_valid_full(const Box64Meta8& m) noexcept {
+    if ((m.g_scale_flags[3] & kBoxFlagBuilt) == 0u) return false;
+    if ((m.g_scale_flags[0] & kBoxFlagVaultedInf) != 0u) return false;
+    if ((m.g_scale_flags[1] & kBoxFlagMutable) != 0u) return false;
+    if ((m.g_scale_flags[2] & kBoxFlagSinkPin) != 0u) return false;
+    return true;
+}
+
+__device__ __forceinline__ float pro7_box64_block_ub_0fn(
+    const uint16_t* q_idx_row_fp16, // [4, 128]
+    const float*    w_row,          // [4]
+    const Box64Meta8& meta,
+    const uint8_t*  minmax_128,
+    float           extra_q_rel_err) noexcept
+{
+    constexpr float kInf = __builtin_huge_valf();
+    constexpr float kMinNormal = 1.17549435e-38f;
+    constexpr float kUnitRtz   = 1.19209290e-7f;
+    constexpr float kGamma128  = (128.0f * kUnitRtz) / (1.0f - 128.0f * kUnitRtz);
+    constexpr float kRelGuard  = 1.6e-5f;
+    constexpr float kMaxDot    = 1.0e35f;
+    constexpr float kMaxScore  = 3.0e38f;
+
+    if (!pro7_box64_is_valid_full(meta)) return kInf;
+    float mg[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        mg[g] = pro7_fp16_to_f32(static_cast<uint16_t>(meta.g_scale_flags[g] & kBoxScaleMask));
+        if (!isfinite(mg[g]) || mg[g] < 0.0f) return kInf;
+    }
+
+    float kn2 = 0.0f;
+    for (uint32_t d = 0; d < kIdxDim; ++d) {
+        const uint8_t p = minmax_128[d];
+        const uint32_t lo_n = p & 0xFu;
+        const uint32_t hi_n = (p >> 4) & 0xFu;
+        if (lo_n > hi_n) return kInf;
+        const float sc = mg[d >> 5];
+        const float kl = (static_cast<float>(lo_n) - 7.5f) * sc;
+        const float kh = (static_cast<float>(hi_n) - 7.5f) * sc;
+        const float mx = fmaxf(fabsf(kl), fabsf(kh));
+        kn2 = fmaf(mx, mx, kn2);
+    }
+    if (!isfinite(kn2)) return kInf;
+    const float k_norm = sqrtf(kn2) * (1.0f + kRelGuard);
+    const float k_ne = k_norm * (1.0f + 1.0e-5f);
+
+    float ub = 0.0f;
+    float sum_abs_w = 0.0f;
+    float extra_err = 0.0f;
+    float awqn_sum = 0.0f;
+
+    for (uint32_t h = 0; h < kIdxHeads; ++h) {
+        const float wh = w_row[h];
+        if (!isfinite(wh)) return kInf;
+        if (wh == 0.0f) continue;
+        const float aw = fabsf(wh);
+        const uint32_t base = h * kIdxDim;
+
+        float dot_ub = 0.0f, dot_lb = 0.0f, sum_abs = 0.0f, qn2 = 0.0f;
+        for (uint32_t d = 0; d < kIdxDim; ++d) {
+            const float qv = pro7_fp16_to_f32(q_idx_row_fp16[base + d]);
+            if (!isfinite(qv)) return kInf;
+            const uint8_t p = minmax_128[d];
+            const float sc = mg[d >> 5];
+            const float kl = (static_cast<float>(p & 0xFu) - 7.5f) * sc;
+            const float kh = (static_cast<float>((p >> 4) & 0xFu) - 7.5f) * sc;
+            const float t0 = qv * kl;
+            const float t1 = qv * kh;
+            dot_ub += fmaxf(t0, t1);
+            dot_lb += fminf(t0, t1);
+            sum_abs += fmaxf(fabsf(t0), fabsf(t1));
+            qn2 = fmaf(qv, qv, qn2);
+        }
+        const float q_norm = sqrtf(qn2) * (1.0f + kRelGuard);
+        const float s1 = q_norm * k_ne;
+        const float s1_e = s1 * (1.0f + extra_q_rel_err);
+        if (!isfinite(dot_ub) || !isfinite(dot_lb) || !isfinite(sum_abs) ||
+            !isfinite(s1_e) || s1_e > kMaxDot || aw * s1_e > kMaxDot) {
+            return kInf;
+        }
+        const float dot_e = fmaf(kGamma128, sum_abs, 128.0f * kMinNormal);
+        const float vh = (wh > 0.0f) ? fmaxf(0.0f, dot_ub + dot_e)
+                                     : fmaxf(0.0f, dot_lb - dot_e);
+        ub = fmaf(wh, vh, ub);
+        sum_abs_w = fmaf(aw, vh, sum_abs_w);
+        awqn_sum = fmaf(aw, q_norm, awqn_sum);
+        extra_err += aw * (extra_q_rel_err * s1 + fmaf(kGamma128, s1_e, 128.0f * kMinNormal));
+    }
+
+    ub += kRelGuard * (sum_abs_w + awqn_sum * k_norm) + extra_err * (1.0f + 1.0e-5f) + 16.0f * kMinNormal + 1.0e-6f;
+    if (!isfinite(ub) || fabsf(ub) > kMaxScore) return kInf;
+    return pro7_step_f32_ulps_up2(ub);
+}
+
+// Compute one token's INT4 DSA score using streaming single-head Q8 sdot4 (keeps VGPR <= 64!).
+__device__ __forceinline__ float pro7_score_tok_i4_sdot4_fp16q(
+    const uint8_t*  row72,
+    const uint16_t* q_idx_fp16, // [4, 128]
+    const float*    w_row) noexcept
+{
+    const uint32_t s01 = *reinterpret_cast<const uint32_t*>(row72 + 64);
+    const uint32_t s23 = *reinterpret_cast<const uint32_t*>(row72 + 68);
+    const float g_sc[4] = {
+        pro7_fp16_to_f32(static_cast<uint16_t>(s01 & 0xFFFFu)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s01 >> 16)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s23 & 0xFFFFu)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s23 >> 16)),
+    };
+
+    float total = 0.0f;
+    for (uint32_t h = 0; h < kIdxHeads; ++h) {
+        const uint16_t* qh = q_idx_fp16 + h * kIdxDim;
+        float hdot = 0.0f;
+        for (int g = 0; g < 4; ++g) {
+            const int gbase = g * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                amax = fmaxf(amax, fabsf(pro7_fp16_to_f32(qh[gbase + i])));
+            }
+            const float q_sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+            const float inv_sc = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
+            int32_t acc = 0;
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t k_u16 = *reinterpret_cast<const uint16_t*>(row72 + g * 16 + j * 2);
+                const int32_t k4 = pro7_unpack_4nib_to_i8x4(k_u16);
+                const int d = gbase + j * 4;
+                const int8_t q0 = static_cast<int8_t>(rintf(pro7_fp16_to_f32(qh[d + 0]) * inv_sc));
+                const int8_t q1 = static_cast<int8_t>(rintf(pro7_fp16_to_f32(qh[d + 1]) * inv_sc));
+                const int8_t q2 = static_cast<int8_t>(rintf(pro7_fp16_to_f32(qh[d + 2]) * inv_sc));
+                const int8_t q3 = static_cast<int8_t>(rintf(pro7_fp16_to_f32(qh[d + 3]) * inv_sc));
+                acc = pro7_sdot4(static_cast<int32_t>(pro7_pack_i8x4(q0, q1, q2, q3)), k4, acc);
+            }
+            hdot = fmaf(static_cast<float>(acc), g_sc[g] * (0.5f * q_sc), hdot);
+        }
+        total = fmaf(w_row[h], fmaxf(0.0f, hdot), total);
+    }
+    return total;
+}
+
+// Compute one token's INT4 DSA score using Q12 3-slice Horner v_dot8_u32_u4 (zero K unpacking!).
+// q_i12 in [-2047..2047] -> q_u12 = q_i12 + 2048 = 256*q_hi + 16*q_mid + q_lo.
+// sum q_i12*(u - 7.5) = (256*I_hi + 16*I_mid + I_lo) - 2048*sum(u) - 7.5*sum(q_i12).
+__device__ __forceinline__ float pro7_score_tok_i4_q12_udot8_fp16q(
+    const uint8_t*  row72,
+    const uint16_t* q_idx_fp16,
+    const float*    w_row) noexcept
+{
+    const uint32_t s01 = *reinterpret_cast<const uint32_t*>(row72 + 64);
+    const uint32_t s23 = *reinterpret_cast<const uint32_t*>(row72 + 68);
+    const float g_sc[4] = {
+        pro7_fp16_to_f32(static_cast<uint16_t>(s01 & 0xFFFFu)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s01 >> 16)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s23 & 0xFFFFu)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(s23 >> 16)),
+    };
+
+    // Precompute unsigned key nibble sums per group once across all 4 heads!
+    uint32_t k_sum[4] = {0u, 0u, 0u, 0u};
+    for (int g = 0; g < 4; ++g) {
+        const uint2 k0 = *reinterpret_cast<const uint2*>(row72 + g * 16 + 0);
+        const uint2 k1 = *reinterpret_cast<const uint2*>(row72 + g * 16 + 8);
+        uint32_t us = 0u;
+        us = pro7_udot8(0x11111111u, k0.x, us);
+        us = pro7_udot8(0x11111111u, k0.y, us);
+        us = pro7_udot8(0x11111111u, k1.x, us);
+        us = pro7_udot8(0x11111111u, k1.y, us);
+        k_sum[g] = us;
+    }
+
+    float total = 0.0f;
+    for (uint32_t h = 0; h < kIdxHeads; ++h) {
+        const uint16_t* qh = q_idx_fp16 + h * kIdxDim;
+        float hdot = 0.0f;
+        for (int g = 0; g < 4; ++g) {
+            const int gbase = g * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                amax = fmaxf(amax, fabsf(pro7_fp16_to_f32(qh[gbase + i])));
+            }
+            const float q_sc = (amax > 0.0f) ? (amax * (1.0f / 2047.0f)) : 0.0f;
+            const float inv_sc = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
+            uint32_t i_hi = 0u, i_mid = 0u, i_lo = 0u;
+            int32_t q_sum = 0;
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t k_u4 = *reinterpret_cast<const uint32_t*>(row72 + g * 16 + w * 4);
+                uint32_t q_hi = 0u, q_mid = 0u, q_lo = 0u;
+                for (int n = 0; n < 8; ++n) {
+                    int32_t qi = static_cast<int32_t>(rintf(pro7_fp16_to_f32(qh[gbase + w * 8 + n]) * inv_sc));
+                    qi = (qi > 2047) ? 2047 : ((qi < -2047) ? -2047 : qi);
+                    q_sum += qi;
+                    const uint32_t qu = static_cast<uint32_t>(qi + 2048);
+                    q_lo  |= (qu & 0xFu) << (n * 4);
+                    q_mid |= ((qu >> 4) & 0xFu) << (n * 4);
+                    q_hi  |= ((qu >> 8) & 0xFu) << (n * 4);
+                }
+                i_hi  = pro7_udot8(q_hi,  k_u4, i_hi);
+                i_mid = pro7_udot8(q_mid, k_u4, i_mid);
+                i_lo  = pro7_udot8(q_lo,  k_u4, i_lo);
+            }
+            const int32_t raw = static_cast<int32_t>((i_hi << 8) + (i_mid << 4) + i_lo)
+                              - static_cast<int32_t>(k_sum[g] << 11);
+            const int32_t exact2 = (raw << 1) - 15 * q_sum;
+            hdot = fmaf(static_cast<float>(exact2), g_sc[g] * (0.5f * q_sc), hdot);
+        }
+        total = fmaf(w_row[h], fmaxf(0.0f, hdot), total);
+    }
+    return total;
+}
+
+// Fast-path Surprise-KV lookup (0 extra reads when pin_bitmap == 0).
+__device__ __forceinline__ int32_t pro7_skv_lookup_slot(
+    uint32_t        tok,
+    const uint32_t* pin_bitmap,
+    const uint32_t* sp_index,
+    const uint8_t*  skv_pool,
+    uint32_t        sp_table_cap,
+    uint32_t        skv_slots,
+    bool            dual_k8v8) noexcept
+{
+    if (!pin_bitmap || !sp_index || !skv_pool || sp_table_cap == 0u || skv_slots == 0u) return -1;
+    if (((pin_bitmap[tok >> 5] >> (tok & 31u)) & 1u) == 0u) return -1;
+    const uint32_t start = side_pool_bucket(tok, sp_table_cap);
+    for (uint32_t p = 0; p < 8u; ++p) {
+        uint32_t idx = start + p;
+        if (idx >= sp_table_cap) idx -= sp_table_cap;
+        const uint32_t slot = sp_index[idx];
+        if (slot == kSidePoolEmptySlot) return -1;
+        if (slot >= skv_slots) continue;
+        if (dual_k8v8) {
+            const auto* rec = reinterpret_cast<const SkvDualK8v8*>(skv_pool + static_cast<uint64_t>(slot) * kSkvDualRowBytes);
+            if ((rec->flags & kSkvFlagValid) != 0u && rec->tok_id == tok) return static_cast<int32_t>(slot);
+        } else {
+            const auto* rec = reinterpret_cast<const SkvResidualY1*>(skv_pool + static_cast<uint64_t>(slot) * kSkvResY1RowBytes);
+            if ((rec->flags & kSkvFlagValid) != 0u && rec->tok_id == tok) return static_cast<int32_t>(slot);
+        }
+    }
+    return -1;
+}
+
+// Per-lane (4 contiguous dims = lane*4 + [0..3]) KV dequant from EDEN-K4V2 or Surprise-KV K8V8.
+__device__ __forceinline__ void pro7_load_kv4_lane(
+    uint32_t        tok,
+    int             lane,
+    const uint8_t*  k4v2,
+    const uint32_t* pin_bitmap,
+    const uint32_t* sp_index,
+    const uint8_t*  skv_pool,
+    uint32_t        sp_table_cap,
+    uint32_t        skv_slots,
+    uint32_t        flags,
+    float           k_out[4],
+    float           v_out[4],
+    uint32_t&       hit_inc) noexcept
+{
+    const bool use_skv = (flags & kPro7FlagSurpriseKv) != 0u;
+    const bool dual_k8v8 = (flags & kPro7FlagDualK8v8) != 0u;
+    const bool use_eden = (flags & kPro7FlagEden) != 0u;
+    const uint8_t* base = k4v2 + uint64_t{tok} * kK4V2RowBytes;
+
+    const int32_t slot = use_skv
+        ? pro7_skv_lookup_slot(tok, pin_bitmap, sp_index, skv_pool, sp_table_cap, skv_slots, dual_k8v8)
+        : -1;
+
+    if (slot >= 0) {
+        if (lane == 0) ++hit_inc;
+        if (dual_k8v8) {
+            const auto* rec = reinterpret_cast<const SkvDualK8v8*>(skv_pool + static_cast<uint64_t>(slot) * kSkvDualRowBytes);
+            const float ks = pro7_fp16_to_f32(rec->k8_scale_eff_fp16);
+            const float vs = pro7_fp16_to_f32(rec->v8_scale_eff_fp16);
+            const int d0 = lane * 4;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                k_out[i] = static_cast<float>(rec->k8[d0 + i]) * ks;
+                v_out[i] = static_cast<float>(rec->v8[d0 + i]) * vs;
+            }
+        } else {
+            const auto* rec = reinterpret_cast<const SkvResidualY1*>(skv_pool + static_cast<uint64_t>(slot) * kSkvResY1RowBytes);
+            const float ks = pro7_fp16_to_f32(rec->k8_scale_eff_fp16);
+            const float vs = pro7_fp16_to_f32(rec->v8_scale_eff_fp16);
+            const uint16_t k_hi_w = *reinterpret_cast<const uint16_t*>(base + lane * 2);
+            const uint16_t k_lo_w = *reinterpret_cast<const uint16_t*>(rec->k4_lo + lane * 2);
+            const uint8_t  v_hi_b = base[128 + lane];
+            const int d0 = lane * 4;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint8_t khi = static_cast<uint8_t>((k_hi_w >> (i * 4)) & 0xFu);
+                const uint8_t klo = static_cast<uint8_t>((k_lo_w >> (i * 4)) & 0xFu);
+                k_out[i] = static_cast<float>(y1_merge_k8(khi, klo)) * ks;
+                const uint8_t vhi = static_cast<uint8_t>((v_hi_b >> (i * 2)) & 0x3u);
+                const uint8_t vlo = unpack_u6(rec->v6_lo, static_cast<uint32_t>(d0 + i));
+                v_out[i] = static_cast<float>(y1_merge_v8(vhi, vlo)) * vs;
+            }
+        }
+        return;
+    }
+
+    // Fast path (98% of reads): direct EDEN-K4V2 (or uniform K4V2) load.
+    const uint16_t k_word = *reinterpret_cast<const uint16_t*>(base + lane * 2);
+    const uint8_t  v_byte = base[128 + lane];
+    if (use_eden) {
+        const float ks = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 192));
+        const float vs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 208));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            k_out[i] = pro7_lloyd4((k_word >> (i * 4)) & 0xFu) * ks;
+            v_out[i] = pro7_lloyd2((v_byte >> (i * 2)) & 0x3u) * vs;
+        }
+    } else {
+        const int g = lane >> 3; // 8 groups of 32 dims -> 8 lanes per group
+        const float ks = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 192 + g * 2));
+        const float vs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 208 + g * 2));
+        const float vz = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(base + 224 + g * 2));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            k_out[i] = (static_cast<float>((k_word >> (i * 4)) & 0xFu) - 8.0f) * ks;
+            v_out[i] = fmaf(static_cast<float>((v_byte >> (i * 2)) & 0x3u), vs, vz);
+        }
+    }
+}
+
+// Deadlock-free monotonic sense-counting cooperative grid barrier (gridDim.x <= 60).
+// Zero counter clearing -> zero late-wakeup overwrite race; signed delta handles 2^32 wrap.
+__device__ __forceinline__ void pro7_grid_barrier(uint32_t* d_bar_cnt, uint32_t& local_gen) noexcept {
+    __syncthreads();
+    ++local_gen;
+    if (threadIdx.x == 0) {
+        const uint32_t target = local_gen * gridDim.x;
+        pro7_agent_add_u32_acq_rel(d_bar_cnt, 1u);
+        uint32_t spins = 0u;
+        while (static_cast<int32_t>(pro7_agent_load_u32_acq(d_bar_cnt) - target) < 0) {
+            if (++spins > 16u) pro7_sleep_1();
+        }
+    }
+    __syncthreads();
+}
+
+// Cooperative sparse MQA + online-softmax combine (shared by persistent & standalone paths).
+__device__ __forceinline__ void pro7_sparse_mqa_split_work(
+    uint32_t        m_row,
+    uint32_t        split_id,
+    uint32_t        n_splits,
+    uint32_t        topk,
+    const uint16_t* q_row_fp16,     // [16, 256]
+    const int32_t*  topk_ids_row,   // [topk]
+    const uint8_t*  k4v2,
+    const uint32_t* pin_bitmap,
+    const uint32_t* sp_index,
+    const uint8_t*  skv_pool,
+    uint32_t        sp_table_cap,
+    uint32_t        skv_slots,
+    uint32_t        flags,
+    float*          split_m,        // [kPro7GridCtas, 16]
+    float*          split_l,        // [kPro7GridCtas, 16]
+    float*          split_o,        // [kPro7GridCtas, 16, 256]
+    uint32_t*       skv_hits_out,
+    uint32_t        global_split_idx) noexcept
+{
+    const int wave = static_cast<int>(threadIdx.x >> 6); // 0..3
+    const int lane = static_cast<int>(threadIdx.x & 63); // 0..63
+    const uint32_t chunk = (topk + n_splits - 1u) / n_splits;
+    const uint32_t beg = split_id * chunk;
+    const uint32_t end = (beg + chunk < topk) ? (beg + chunk) : topk;
+
+    constexpr float kInvSqrtD = 1.0f / 16.0f;
+    uint32_t local_hits = 0u;
+
+    for (uint32_t h_off = 0u; h_off < 4u; ++h_off) {
+        const uint32_t h = static_cast<uint32_t>(wave) + h_off * 4u;
+        const uint16_t* qh = q_row_fp16 + h * kHeadDim;
+        float qv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            qv[i] = pro7_fp16_to_f32(qh[lane * 4 + i]);
+        }
+
+        float m_loc = -3.402823466e+38f;
+        float l_loc = 0.0f;
+        float o_loc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (uint32_t idx = beg; idx < end; ++idx) {
+            const int32_t tok_i = topk_ids_row[idx];
+            if (tok_i < 0) continue;
+            float kv[4], vv[4];
+            uint32_t hinc = 0u;
+            pro7_load_kv4_lane(
+                static_cast<uint32_t>(tok_i), lane, k4v2, pin_bitmap, sp_index,
+                skv_pool, sp_table_cap, skv_slots, flags, kv, vv, hinc);
+            if (h_off == 0u) local_hits += hinc;
+
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dot = fmaf(qv[i], kv[i], dot);
+            dot = pro7_wave64_sum(dot) * kInvSqrtD;
+
+            const float mn = fmaxf(m_loc, dot);
+            const float corr = (l_loc > 0.0f) ? expf(m_loc - mn) : 0.0f;
+            const float pw = expf(dot - mn);
+            l_loc = fmaf(l_loc, corr, pw);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o_loc[i] = fmaf(pw, vv[i], o_loc[i] * corr);
+            }
+            m_loc = mn;
+        }
+
+        const uint32_t out_slot = global_split_idx * kQHeads + h;
+        if (lane == 0) {
+            split_m[out_slot] = m_loc;
+            split_l[out_slot] = l_loc;
+        }
+        float* od = split_o + static_cast<uint64_t>(out_slot) * kHeadDim + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) od[i] = o_loc[i];
+    }
+
+    (void)m_row;
+    if (skv_hits_out && lane == 0 && wave == 0 && local_hits > 0u) {
+        atomicAdd(skv_hits_out, local_hits);
+    }
+}
+
+__device__ __forceinline__ void pro7_sparse_mqa_combine_row(
+    uint32_t        global_split_base,
+    uint32_t        n_splits,
+    uint32_t        layer_idx,
+    uint32_t        flags,
+    const float*    split_m,
+    const float*    split_l,
+    const float*    split_o,
+    uint16_t*       attn_out_fp16, // [16, 256]
+    float*          lse_out) noexcept // [16]
+{
+    const int wave = static_cast<int>(threadIdx.x >> 6);
+    const int lane = static_cast<int>(threadIdx.x & 63);
+    const bool use_eden = (flags & kPro7FlagEden) != 0u;
+
+    for (uint32_t h_off = 0u; h_off < 4u; ++h_off) {
+        const uint32_t h = static_cast<uint32_t>(wave) + h_off * 4u;
+        float gm = -3.402823466e+38f;
+        for (uint32_t s = 0; s < n_splits; ++s) {
+            const uint32_t slot = (global_split_base + s) * kQHeads + h;
+            if (split_l[slot] > 0.0f) gm = fmaxf(gm, split_m[slot]);
+        }
+        float gl = 0.0f;
+        float go[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t s = 0; s < n_splits; ++s) {
+            const uint32_t slot = (global_split_base + s) * kQHeads + h;
+            const float sl = split_l[slot];
+            if (sl <= 0.0f) continue;
+            const float w = expf(split_m[slot] - gm);
+            gl = fmaf(sl, w, gl);
+            const float* so = split_o + static_cast<uint64_t>(slot) * kHeadDim + lane * 4;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) go[i] = fmaf(so[i], w, go[i]);
+        }
+        const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) go[i] *= inv_l;
+
+        if (use_eden) {
+            pro7_wave64_fwht256_inplace(go, lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                go[i] *= pro7_rademacher_sign(layer_idx, kEdenRoleValue, static_cast<uint32_t>(lane * 4 + i));
+            }
+        }
+
+        uint16_t* dst = attn_out_fp16 + h * kHeadDim + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst[i] = pro7_f32_to_fp16(go[i]);
+        if (lane == 0) lse_out[h] = (gl > 0.0f) ? (gm + logf(gl)) : -3.402823466e+38f;
+    }
+}
+
+// Persistent-kernel helper: run full DSA decode step for M in [1..8] cooperatively across 60 CTAs.
+__device__ __forceinline__ void pro7_exec_dsa_decode_coop(
+    uint32_t               L,
+    uint32_t               M,
+    uint32_t               past_len,
+    uint32_t               req_topk,
+    uint32_t               cmd_flags,
+    uint32_t               cmd_aux,
+    const uint8_t*         req_ptr,
+    uint8_t*               rsp_ptr,
+    const Pro7DeviceState* st,
+    uint32_t&              local_gen,
+    uint32_t               dual_k8v8,
+    uint32_t&              out_status,
+    uint32_t&              out_aux) noexcept
+{
+    const uint32_t topk = (req_topk < past_len) ? req_topk : past_len;
+    const uint32_t hot_end = ((cmd_flags & kPro7FlagHotPrefix) != 0u) ? cmd_aux : 0u;
+    const uint32_t eff_flags = dual_k8v8 ? (cmd_flags | kPro7FlagDualK8v8) : (cmd_flags & ~kPro7FlagDualK8v8);
+    const Pro7LayerDevicePtrs* lp = &st->layers[L];
+
+    const uint16_t* q_attn = reinterpret_cast<const uint16_t*>(req_ptr);
+    const uint16_t* q_idx  = reinterpret_cast<const uint16_t*>(req_ptr + decode_q_attn_bytes(M));
+    const float*    w_proj = reinterpret_cast<const float*>(req_ptr + decode_q_attn_bytes(M) + decode_q_idx_bytes(M));
+    uint16_t*       a_out  = reinterpret_cast<uint16_t*>(rsp_ptr);
+    float*          l_out  = reinterpret_cast<float*>(rsp_ptr + decode_attn_out_bytes(M));
+
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *st->d_active_count = 0u;
+        *st->d_overflow_flag = 0u;
+        *st->d_skv_hits = 0u;
+        for (uint32_t m = 0; m < M; ++m) st->d_cand_cnt[m] = 0u;
+    }
+    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+
+    // Phase 1: Box64 cold-block pruning (0-FN fail-closed).
+    const uint32_t n_blocks = (past_len + kBoxBlockSize - 1u) / kBoxBlockSize;
+    const bool use_box64 = ((eff_flags & kPro7FlagBox64) != 0u) && lp->box64_meta && lp->box64_minmax && (n_blocks > 0u);
+    const bool use_q12 = (eff_flags & kPro7FlagQ12Udot8) != 0u;
+    const float extra_q_rel = use_q12 ? (1.0f / 2047.0f) : (1.0f / 127.0f);
+    const uint32_t tid_g = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride_g = gridDim.x * blockDim.x;
+    const uint32_t start_blk = hot_end >> 6;
+
+    if (use_box64) {
+        for (uint32_t b = start_blk + tid_g; b < n_blocks; b += stride_g) {
+            bool keep = false;
+            const Box64Meta8 meta = lp->box64_meta[b];
+            const uint8_t* mm = lp->box64_minmax + uint64_t{b} * kBox64MinMaxBytes;
+            if (!pro7_box64_is_valid_full(meta)) {
+                keep = true;
+            } else {
+                for (uint32_t m = 0; m < M; ++m) {
+                    const float ub = pro7_box64_block_ub_0fn(
+                        q_idx + uint64_t{m} * kIdxHeads * kIdxDim,
+                        w_proj + uint64_t{m} * kIdxHeads,
+                        meta, mm, extra_q_rel);
+                    if (ub >= -3.0e38f) { keep = true; break; }
+                }
+            }
+            if (keep) {
+                const uint32_t pos = atomicAdd(st->d_active_count, 1u);
+                if (pos < kPro7MaxActiveBlocks) st->d_active_blocks[pos] = b;
+                else atomicOr(st->d_overflow_flag, 1u);
+            }
+        }
+    } else if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *st->d_overflow_flag = 1u;
+    }
+    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+
+    // Phase 2: Candidate scoring via INT4 scan (1 Wave64 = 1 block = 64 contiguous tokens).
+    const bool dense_fb = (*st->d_overflow_flag != 0u);
+    const uint32_t act_blks = dense_fb ? (n_blocks - start_blk) : *st->d_active_count;
+    const uint32_t wave_g = tid_g >> 6;
+    const uint32_t n_waves = stride_g >> 6;
+    const uint32_t lane = threadIdx.x & 63u;
+
+    for (uint32_t bi = wave_g; bi < act_blks; bi += n_waves) {
+        const uint32_t phys_blk = dense_fb ? (start_blk + bi) : st->d_active_blocks[bi];
+        const uint32_t tok = phys_blk * kBoxBlockSize + lane;
+        if (tok >= hot_end && tok < past_len) {
+            const uint8_t* row72 = lp->idx_i4 + uint64_t{tok} * kIdxI4RowBytes;
+            for (uint32_t m = 0; m < M; ++m) {
+                const float sc = use_q12
+                    ? pro7_score_tok_i4_q12_udot8_fp16q(
+                          row72, q_idx + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads)
+                    : pro7_score_tok_i4_sdot4_fp16q(
+                          row72, q_idx + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads);
+                const uint32_t slot = atomicAdd(&st->d_cand_cnt[m], 1u);
+                if (slot < kPro7MaxCandPerRow) {
+                    const uint32_t off = m * kPro7MaxCandPerRow + slot;
+                    st->d_cand_keys[off] = tok;
+                    st->d_cand_scores[off] = sc;
+                } else {
+                    atomicOr(st->d_overflow_flag, 2u);
+                }
+            }
+        }
+    }
+    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+
+    // Phase 3: Exact top-k selection per row (CTAs 0..M-1).
+    if (blockIdx.x < M && threadIdx.x == 0) {
+        const uint32_t m = blockIdx.x;
+        const uint32_t cnt_raw = st->d_cand_cnt[m];
+        const uint32_t cnt = (cnt_raw < kPro7MaxCandPerRow) ? cnt_raw : kPro7MaxCandPerRow;
+        const uint32_t base_c = m * kPro7MaxCandPerRow;
+        int32_t* out_ids = st->d_topk_ids + m * kMaxTopK;
+        float*   out_sc  = st->d_topk_scores + m * kMaxTopK;
+
+        if (cnt <= topk) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                out_ids[i] = static_cast<int32_t>(st->d_cand_keys[base_c + i]);
+                out_sc[i] = st->d_cand_scores[base_c + i];
+            }
+            for (uint32_t i = cnt; i < topk; ++i) {
+                out_ids[i] = -1;
+                out_sc[i] = -3.402823466e+38f;
+            }
+        } else {
+            for (uint32_t i = 0; i < topk; ++i) {
+                out_ids[i] = static_cast<int32_t>(st->d_cand_keys[base_c + i]);
+                out_sc[i] = st->d_cand_scores[base_c + i];
+            }
+            auto sift_down = [&](uint32_t idx) {
+                while (true) {
+                    const uint32_t l = idx * 2u + 1u;
+                    const uint32_t r = l + 1u;
+                    uint32_t sm = idx;
+                    if (l < topk && out_sc[l] < out_sc[sm]) sm = l;
+                    if (r < topk && out_sc[r] < out_sc[sm]) sm = r;
+                    if (sm == idx) break;
+                    const float ts = out_sc[idx]; out_sc[idx] = out_sc[sm]; out_sc[sm] = ts;
+                    const int32_t ti = out_ids[idx]; out_ids[idx] = out_ids[sm]; out_ids[sm] = ti;
+                    idx = sm;
+                }
+            };
+            for (int32_t i = static_cast<int32_t>(topk / 2u) - 1; i >= 0; --i) {
+                sift_down(static_cast<uint32_t>(i));
+            }
+            for (uint32_t i = topk; i < cnt; ++i) {
+                const float s = st->d_cand_scores[base_c + i];
+                if (s > out_sc[0]) {
+                    out_sc[0] = s;
+                    out_ids[0] = static_cast<int32_t>(st->d_cand_keys[base_c + i]);
+                    sift_down(0u);
+                }
+            }
+        }
+    }
+    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+
+    // Phase 4: Split-KV sparse MQA gather.
+    const uint32_t n_splits = gridDim.x / M;
+    const uint32_t active_ctas = n_splits * M;
+    if (blockIdx.x < active_ctas && topk > 0u) {
+        const uint32_t m = blockIdx.x / n_splits;
+        const uint32_t s = blockIdx.x % n_splits;
+        pro7_sparse_mqa_split_work(
+            m, s, n_splits, topk,
+            q_attn + uint64_t{m} * kQHeads * kHeadDim,
+            st->d_topk_ids + m * kMaxTopK,
+            lp->k4v2, lp->pin_bitmap, lp->sp_index, lp->skv_pool,
+            lp->sp_table_cap, lp->skv_slots, eff_flags,
+            st->d_split_m, st->d_split_l, st->d_split_o, st->d_skv_hits, blockIdx.x);
+    }
+    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+
+    // Phase 5: Online-softmax combine + Wave64 inverse FWHT_256.
+    if (blockIdx.x < M) {
+        const uint32_t m = blockIdx.x;
+        pro7_sparse_mqa_combine_row(
+            m * n_splits, n_splits, L, eff_flags,
+            st->d_split_m, st->d_split_l, st->d_split_o,
+            a_out + uint64_t{m} * kQHeads * kHeadDim,
+            l_out + uint64_t{m} * kQHeads);
+    }
+    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+
+    out_status = ((*st->d_overflow_flag & 2u) != 0u)
+        ? static_cast<uint32_t>(Pro7Status::OverflowFallback)
+        : static_cast<uint32_t>(Pro7Status::Ok);
+    out_aux = (act_blks << 16) | (*st->d_skv_hits & 0xFFFFu);
+}
+
+} // namespace
+
+// ============================================================================
+// Kernel 1: Vega20 (gfx906) Wave64 Cooperative Persistent Poller
+//   60 CTAs x 256 threads (1 CTA/CU -> deadlock-free L2 barrier).
+//   WG 0 lane 0 polls hipHostMallocCoherent mailbox (glc + buffer_wbinvl1_vol).
+//   WGs 1..59 poll HBM2 d_epoch (AGENT scope -> zero PCIe read storm).
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256, 1) void pro7_persistent_poll_kernel(
+    Pro7GpuMailbox*        d_mailbox,
+    uint8_t*               d_qo_cmd_slab,
+    uint8_t*               d_qo_rsp_slab,
+    uint8_t*               d_append_slab,
+    const Pro7DeviceState* st,
+    uint64_t               qo_slab_bytes,
+    uint64_t               append_slab_bytes,
+    uint32_t               dual_k8v8)
+{
+    uint64_t my_epoch = 0ull;
+    uint32_t local_gen = 0u;
+    uint64_t cmd_head = 0ull;
+    uint64_t rsp_tail = 0ull;
+
+    while (true) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            uint32_t spins = 0u;
+            while (pro7_sys_load_u64_acq(&d_mailbox->gpu_cmd_tail) == cmd_head) {
+                if (pro7_sys_load_u32_acq(&d_mailbox->stop_flag) != 0u) {
+                    st->d_cur_cmd->opcode = static_cast<uint16_t>(Pro7Opcode::Shutdown);
+                    st->d_cur_cmd->seq = 0ull;
+                    pro7_agent_store_u64_rel(st->d_epoch, my_epoch + 1ull);
+                    break;
+                }
+                if (++spins >= 64u) {
+                    pro7_sleep_2();
+                    spins = 0u;
+                }
+            }
+            if (pro7_sys_load_u64_acq(&d_mailbox->gpu_cmd_tail) != cmd_head) {
+                const uint64_t slot = cmd_head & 63ull;
+                const Pro7CmdDesc* src = &d_mailbox->cmd_slots[slot];
+                uint64_t* dst64 = reinterpret_cast<uint64_t*>(st->d_cur_cmd);
+                const uint64_t* src64 = reinterpret_cast<const uint64_t*>(src);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dst64[i] = src64[i];
+                pro7_agent_store_u64_rel(st->d_epoch, my_epoch + 1ull);
+            }
+        } else if (threadIdx.x == 0) {
+            uint32_t spins = 0u;
+            while (pro7_agent_load_u64_acq(st->d_epoch) == my_epoch) {
+                if (++spins >= 64u) {
+                    pro7_sleep_1();
+                    spins = 0u;
+                }
+            }
+        }
+        __syncthreads();
+        ++my_epoch;
+
+        const Pro7CmdDesc* cptr = st->d_cur_cmd;
+        const auto op = static_cast<Pro7Opcode>(cptr->opcode);
+        const uint64_t t_start = (blockIdx.x == 0 && threadIdx.x == 0) ? pro7_memrealtime() : 0ull;
+
+        uint32_t status = static_cast<uint32_t>(Pro7Status::Ok);
+        uint32_t rsp_bytes = 0u;
+        uint32_t rsp_aux = 0u;
+
+        if (op == Pro7Opcode::Shutdown) {
+            if (blockIdx.x == 0 && threadIdx.x == 0 && cptr->seq != 0ull) {
+                Pro7RspDesc rsp{};
+                rsp.seq = cptr->seq;
+                rsp.layer = cptr->layer;
+                rsp.status = static_cast<uint32_t>(Pro7Status::Ok);
+                rsp.t_gpu_start = t_start;
+                rsp.t_gpu_end = pro7_memrealtime();
+                sign_rsp(rsp);
+                d_mailbox->rsp_slots[rsp_tail & 63ull] = rsp;
+                pro7_sys_store_u64_rel(&d_mailbox->gpu_rsp_tail, rsp_tail + 1ull);
+                pro7_sys_store_u64_rel(&d_mailbox->gpu_cmd_head, cmd_head + 1ull);
+            }
+            break;
+        }
+
+        const uint32_t tid_g = blockIdx.x * blockDim.x + threadIdx.x;
+        const uint32_t stride_g = gridDim.x * blockDim.x;
+
+        if (op == Pro7Opcode::PingRttBench) {
+            const uint64_t cmd_off = cptr->payload_offset;
+            const uint32_t cmd_bytes = cptr->payload_bytes;
+            if ((cptr->flags & kPro7FlagEchoBytes) != 0u && cmd_bytes > 0u &&
+                cmd_off <= qo_slab_bytes && cmd_bytes <= qo_slab_bytes - cmd_off) {
+                const uint4* src = reinterpret_cast<const uint4*>(d_qo_cmd_slab + cmd_off);
+                uint4* dst = reinterpret_cast<uint4*>(d_qo_rsp_slab + cmd_off);
+                const uint32_t n_u4 = cmd_bytes >> 4;
+                for (uint32_t i = tid_g; i < n_u4; i += stride_g) dst[i] = src[i];
+                const uint32_t tail_off = n_u4 << 4;
+                for (uint32_t i = tail_off + tid_g; i < cmd_bytes; i += stride_g) {
+                    d_qo_rsp_slab[cmd_off + i] = d_qo_cmd_slab[cmd_off + i];
+                }
+                rsp_bytes = cmd_bytes;
+            }
+            rsp_aux = cptr->aux;
+            pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        } else if (op == Pro7Opcode::ResetSeq) {
+            const uint32_t cmd_layer = cptr->layer;
+            const uint32_t cmd_past = cptr->past_len;
+            if (blockIdx.x == 0 && threadIdx.x == 0) {
+                const uint32_t l_beg = (cmd_layer == kLayerAll) ? 0u : cmd_layer;
+                const uint32_t l_end = (cmd_layer == kLayerAll) ? kDsaLayers : (cmd_layer + 1u);
+                for (uint32_t l = l_beg; l < l_end; ++l) {
+                    st->d_layer_past_len[l] = cmd_past;
+                    if (cmd_past == 0u) st->d_skv_alloc[l] = 0u;
+                }
+                rsp_aux = cmd_past;
+            }
+            if (cmd_past == 0u) {
+                const uint32_t l_beg = (cmd_layer == kLayerAll) ? 0u : cmd_layer;
+                const uint32_t l_end = (cmd_layer == kLayerAll) ? kDsaLayers : (cmd_layer + 1u);
+                for (uint32_t l = l_beg; l < l_end; ++l) {
+                    const Pro7LayerDevicePtrs* lp = &st->layers[l];
+                    const uint32_t pw = (lp->max_tokens + 31u) / 32u;
+                    if (lp->pin_bitmap) {
+                        for (uint32_t i = tid_g; i < pw; i += stride_g) lp->pin_bitmap[i] = 0u;
+                    }
+                    if (lp->sp_index) {
+                        for (uint32_t i = tid_g; i < lp->sp_table_cap; i += stride_g) lp->sp_index[i] = kSidePoolEmptySlot;
+                    }
+                }
+            }
+            pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        } else if (op == Pro7Opcode::AppendKvChunk && cptr->layer < kDsaLayers &&
+                   cptr->payload_offset <= append_slab_bytes && cptr->payload_bytes <= append_slab_bytes - cptr->payload_offset) {
+            const uint32_t cmd_layer = cptr->layer;
+            const uint32_t cmd_past = cptr->past_len;
+            const uint32_t cmd_flags = cptr->flags;
+            const uint8_t* pay = d_append_slab + cptr->payload_offset;
+            const auto* hdr = reinterpret_cast<const AppendChunkHdr*>(pay);
+            const Pro7LayerDevicePtrs* lp = &st->layers[cmd_layer];
+            const uint32_t n_tok = hdr->n_tok;
+            const uint32_t n_skv = hdr->n_skv;
+            if (uint64_t{cmd_past} + n_tok > lp->max_tokens) {
+                status = static_cast<uint32_t>(Pro7Status::OobSeq);
+            } else {
+                const uint64_t k4v2_sz = align_up_u64(uint64_t{n_tok} * kK4V2RowBytes, 64ull);
+                const uint64_t idx_sz  = align_up_u64(uint64_t{n_tok} * kIdxI4RowBytes, 64ull);
+                const uint64_t pin_sz  = align_up_u64((uint64_t{n_tok} + 7ull) / 8ull, 64ull);
+                const uint8_t* src_k4v2 = pay + sizeof(AppendChunkHdr);
+                const uint8_t* src_idx  = src_k4v2 + k4v2_sz;
+                const uint8_t* src_pin  = src_idx + idx_sz;
+                const uint8_t* src_skv  = src_pin + pin_sz;
+
+                const uint64_t total_k4v2_u4 = (uint64_t{n_tok} * kK4V2RowBytes) >> 4;
+                const uint4* sk_u4 = reinterpret_cast<const uint4*>(src_k4v2);
+                uint4* dk_u4 = reinterpret_cast<uint4*>(lp->k4v2 + uint64_t{cmd_past} * kK4V2RowBytes);
+                for (uint64_t i = tid_g; i < total_k4v2_u4; i += stride_g) dk_u4[i] = sk_u4[i];
+
+                const uint64_t total_idx_u2 = (uint64_t{n_tok} * kIdxI4RowBytes) >> 3;
+                const uint2* si_u2 = reinterpret_cast<const uint2*>(src_idx);
+                uint2* di_u2 = reinterpret_cast<uint2*>(lp->idx_i4 + uint64_t{cmd_past} * kIdxI4RowBytes);
+                for (uint64_t i = tid_g; i < total_idx_u2; i += stride_g) di_u2[i] = si_u2[i];
+
+                if (lp->box64_meta && n_tok > 0u) {
+                    const uint32_t b0 = cmd_past >> 6;
+                    const uint32_t b1 = (cmd_past + n_tok - 1u) >> 6;
+                    for (uint32_t b = b0 + tid_g; b <= b1; b += stride_g) {
+                        lp->box64_meta[b].g_scale_flags[1] |= kBoxFlagMutable;
+                    }
+                }
+
+                if (blockIdx.x == 0 && threadIdx.x == 0 && n_skv > 0u && lp->skv_pool && lp->sp_index && lp->pin_bitmap) {
+                    const bool is_dual = (cmd_flags & kPro7FlagDualK8v8) != 0u || dual_k8v8 != 0u;
+                    const uint64_t rec_pay = is_dual ? kSkvDualRowBytes : kSkvResY1RowBytes;
+                    const uint64_t rec_stride = sizeof(SkvRecordHdr) + rec_pay;
+                    for (uint32_t r = 0; r < n_skv; ++r) {
+                        const auto* rh = reinterpret_cast<const SkvRecordHdr*>(src_skv + uint64_t{r} * rec_stride);
+                        const uint32_t slot = st->d_skv_alloc[cmd_layer];
+                        if (slot >= lp->skv_slots) {
+                            status = static_cast<uint32_t>(Pro7Status::SkvFull);
+                            break;
+                        }
+                        const uint8_t* rp = src_skv + uint64_t{r} * rec_stride + sizeof(SkvRecordHdr);
+                        uint8_t* dp = lp->skv_pool + uint64_t{slot} * rec_pay;
+                        for (uint64_t b = 0; b < rec_pay; ++b) dp[b] = rp[b];
+                        const uint32_t start_b = side_pool_bucket(rh->tok, lp->sp_table_cap);
+                        bool inserted = false;
+                        for (uint32_t p = 0; p < 8u; ++p) {
+                            uint32_t idx = start_b + p;
+                            if (idx >= lp->sp_table_cap) idx -= lp->sp_table_cap;
+                            if (lp->sp_index[idx] == kSidePoolEmptySlot) {
+                                lp->sp_index[idx] = slot;
+                                lp->pin_bitmap[rh->tok >> 5] |= (1u << (rh->tok & 31u));
+                                st->d_skv_alloc[cmd_layer] = slot + 1u;
+                                inserted = true;
+                                break;
+                            }
+                        }
+                        if (!inserted) status = static_cast<uint32_t>(Pro7Status::SkvFull);
+                    }
+                }
+                if (blockIdx.x == 0 && threadIdx.x == 0) {
+                    const uint32_t end_pos = cmd_past + n_tok;
+                    if (end_pos > st->d_layer_past_len[cmd_layer]) st->d_layer_past_len[cmd_layer] = end_pos;
+                    rsp_aux = st->d_layer_past_len[cmd_layer];
+                }
+            }
+            pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk) &&
+                   cptr->layer < kDsaLayers && cptr->n_tokens >= 1u &&
+                   (op == Pro7Opcode::DsaPrefillChunk || cptr->n_tokens <= kMaxDecodeM)) {
+            uint32_t q_off = 0u;
+            uint32_t last_aux = 0u;
+            const uint32_t total_m = cptr->n_tokens;
+            const bool is_prefill = (op == Pro7Opcode::DsaPrefillChunk);
+            const bool causal = is_prefill && ((cptr->flags & kPro7FlagCausal) != 0u);
+            while (q_off < total_m) {
+                const uint32_t sub_m = ((total_m - q_off) > kMaxDecodeM) ? kMaxDecodeM : (total_m - q_off);
+                const uint32_t sub_past = cptr->past_len + (causal ? (q_off + sub_m) : 0u);
+                pro7_exec_dsa_decode_coop(
+                    cptr->layer, sub_m, sub_past, cptr->topk, cptr->flags, cptr->aux,
+                    d_qo_cmd_slab + cptr->payload_offset + decode_req_bytes(q_off),
+                    d_qo_rsp_slab + cptr->payload_offset + decode_rsp_bytes(q_off),
+                    st, local_gen, dual_k8v8, status, last_aux);
+                q_off += sub_m;
+            }
+            rsp_bytes = static_cast<uint32_t>(decode_rsp_bytes(total_m));
+            rsp_aux = last_aux;
+        } else if (op == Pro7Opcode::Noop) {
+            pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        } else {
+            status = static_cast<uint32_t>(Pro7Status::BadDesc);
+            pro7_grid_barrier(st->d_bar_cnt, local_gen);
+        }
+
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            Pro7RspDesc rsp{};
+            rsp.seq = cptr->seq;
+            rsp.payload_offset = cptr->payload_offset;
+            rsp.payload_bytes = rsp_bytes;
+            rsp.layer = cptr->layer;
+            rsp.status = status;
+            rsp.aux = rsp_aux;
+            rsp.t_gpu_start = t_start;
+            rsp.t_gpu_end = pro7_memrealtime();
+            sign_rsp(rsp);
+            d_mailbox->rsp_slots[rsp_tail & 63ull] = rsp;
+            pro7_sys_store_u64_rel(&d_mailbox->gpu_rsp_tail, rsp_tail + 1ull);
+            pro7_sys_store_u64_rel(&d_mailbox->gpu_cmd_head, cmd_head + 1ull);
+        }
+        ++cmd_head;
+        ++rsp_tail;
+    }
+}
+
+// ============================================================================
+// Kernel 2a: Standalone INT4 DSA Indexer Scan (v_dot4_i32_i8 + Box64 0-FN)
+//   1 Wave64 = 1 64-token block = 1 token/lane (4,608 B coalesced burst!).
+// ============================================================================
+extern "C" __global__ void pro7_dsa_idx_i4_scan_gfx906(
+    const uint16_t*   q_idx_fp16,        // [M, 4, 128]
+    const float*      w_proj,            // [M, 4]
+    const uint8_t*    idx_i4,            // [past_len, 72]
+    const Box64Meta8* box64_meta,        // [n_blocks] (optional)
+    const uint8_t*    box64_minmax,      // [n_blocks, 128] (optional)
+    float*            scores_out,        // [M, past_len]
+    uint32_t*         active_block_count,// optional [1]
+    uint32_t          m_rows,
+    uint32_t          past_len,
+    uint32_t          hot_prefix_end,
+    uint32_t          use_box64,
+    uint32_t          use_q12_udot8)
+{
+    const uint32_t wave_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 6;
+    const uint32_t lane    = threadIdx.x & 63u;
+    const uint32_t n_blocks = (past_len + kBoxBlockSize - 1u) / kBoxBlockSize;
+    const uint32_t start_blk = hot_prefix_end >> 6;
+    const uint32_t blk = start_blk + wave_id;
+    if (blk >= n_blocks) return;
+
+    // Optional Box64 0-FN pruning (lane 0 checks outward box, broadcasts via __shfl).
+    int keep_blk = 1;
+    if (use_box64 && box64_meta && box64_minmax) {
+        if (lane == 0u) {
+            const Box64Meta8 meta = box64_meta[blk];
+            if (!pro7_box64_is_valid_full(meta)) {
+                keep_blk = 1;
+            } else {
+                const uint8_t* mm = box64_minmax + uint64_t{blk} * kBox64MinMaxBytes;
+                const float extra_rel = use_q12_udot8 ? (1.0f / 2047.0f) : (1.0f / 127.0f);
+                keep_blk = 0;
+                for (uint32_t m = 0; m < m_rows; ++m) {
+                    const float ub = pro7_box64_block_ub_0fn(
+                        q_idx_fp16 + uint64_t{m} * kIdxHeads * kIdxDim,
+                        w_proj + uint64_t{m} * kIdxHeads,
+                        meta, mm, extra_rel);
+                    if (ub >= -3.0e38f) { keep_blk = 1; break; }
+                }
+            }
+            if (keep_blk && active_block_count) atomicAdd(active_block_count, 1u);
+        }
+        keep_blk = __shfl(keep_blk, 0, 64);
+    } else if (lane == 0u && active_block_count) {
+        atomicAdd(active_block_count, 1u);
+    }
+
+    if (!keep_blk) return;
+
+    const uint32_t tok = blk * kBoxBlockSize + lane;
+    if (tok >= past_len || tok < hot_prefix_end) return;
+
+    const uint8_t* row72 = idx_i4 + uint64_t{tok} * kIdxI4RowBytes;
+    for (uint32_t m = 0; m < m_rows; ++m) {
+        const float sc = use_q12_udot8
+            ? pro7_score_tok_i4_q12_udot8_fp16q(
+                  row72, q_idx_fp16 + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads)
+            : pro7_score_tok_i4_sdot4_fp16q(
+                  row72, q_idx_fp16 + uint64_t{m} * kIdxHeads * kIdxDim, w_proj + uint64_t{m} * kIdxHeads);
+        scores_out[uint64_t{m} * past_len + tok] = sc;
+    }
+}
+
+// ============================================================================
+// Kernel 2b: Dedicated Q12 v_dot8_u32_u4 Helper Scan (exposes exact udot8 ISA)
+// ============================================================================
+extern "C" __global__ void pro7_dsa_idx_i4_udot8_q12_gfx906(
+    const uint16_t* q_idx_fp16,
+    const float*    w_proj,
+    const uint8_t*  idx_i4,
+    float*          scores_out,
+    uint32_t        past_len)
+{
+    const uint32_t tok = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tok >= past_len) return;
+    scores_out[tok] = pro7_score_tok_i4_q12_udot8_fp16q(
+        idx_i4 + uint64_t{tok} * kIdxI4RowBytes, q_idx_fp16, w_proj);
+}
+
+// ============================================================================
+// Kernel 3a: Standalone Sparse MQA Gather (EDEN-K4V2 + Surprise-KV K8V8)
+//   16 Q heads x 256 head_dim x top-2048 split-KV across 60 CUs.
+// ============================================================================
+extern "C" __global__ void pro7_dsa_sparse_mqa_eden_k4v2_gfx906(
+    const uint16_t* q_attn_fp16,
+    const int32_t*  topk_ids,
+    const uint8_t*  k4v2,
+    const uint32_t* pin_bitmap,
+    const uint32_t* sp_index,
+    const uint8_t*  skv_pool,
+    float*          split_m,
+    float*          split_l,
+    float*          split_o,
+    uint32_t        m_rows,
+    uint32_t        n_splits,
+    uint32_t        topk,
+    uint32_t        sp_table_cap,
+    uint32_t        skv_slots,
+    uint32_t        flags,
+    uint32_t*       skv_hits_out)
+{
+    const uint32_t m = blockIdx.x / n_splits;
+    const uint32_t s = blockIdx.x % n_splits;
+    if (m >= m_rows) return;
+    pro7_sparse_mqa_split_work(
+        m, s, n_splits, topk,
+        q_attn_fp16 + uint64_t{m} * kQHeads * kHeadDim,
+        topk_ids + uint64_t{m} * topk,
+        k4v2, pin_bitmap, sp_index, skv_pool,
+        sp_table_cap, skv_slots, flags,
+        split_m, split_l, split_o, skv_hits_out, blockIdx.x);
+}
+
+// ============================================================================
+// Kernel 3b: Split-KV Online-Softmax Combine + Wave64 Inverse FWHT_256
+// ============================================================================
+extern "C" __global__ void pro7_dsa_sparse_mqa_combine_gfx906(
+    const float* split_m,
+    const float* split_l,
+    const float* split_o,
+    uint16_t*    attn_out_fp16,
+    float*       lse_out,
+    uint32_t     m_rows,
+    uint32_t     n_splits,
+    uint32_t     layer_idx,
+    uint32_t     flags)
+{
+    const uint32_t m = blockIdx.x;
+    if (m >= m_rows) return;
+    pro7_sparse_mqa_combine_row(
+        m * n_splits, n_splits, layer_idx, flags,
+        split_m, split_l, split_o,
+        attn_out_fp16 + uint64_t{m} * kQHeads * kHeadDim,
+        lse_out + uint64_t{m} * kQHeads);
+}
+
+// ============================================================================
+// Kernel 4: Box64 Cold-Block Metadata Builder (136 B/64-tok block)
+//   1 CTA = 1 block, 128 threads = 1 dim/thread.
+// ============================================================================
+extern "C" __global__ void pro7_box64_build_kernel_gfx906(
+    const uint8_t* idx_i4,
+    Box64Meta8*    box64_meta,
+    uint8_t*       box64_minmax,
+    uint32_t       total_tokens,
+    uint32_t       blk_start)
+{
+    const uint32_t blk = blk_start + blockIdx.x;
+    const uint32_t d = threadIdx.x; // 0..127
+    if (d >= kIdxDim) return;
+
+    const uint32_t tok_lo = blk * kBoxBlockSize;
+    const uint32_t tok_hi = (tok_lo + kBoxBlockSize < total_tokens) ? (tok_lo + kBoxBlockSize) : total_tokens;
+    const uint16_t sfl = (blk == 0u) ? kBoxFlagSinkPin : 0u;
+    if (tok_hi <= tok_lo || (tok_hi - tok_lo) < kBoxBlockSize) {
+        box64_minmax[uint64_t{blk} * kBox64MinMaxBytes + d] = 0xF0u;
+        if (d == 0u) box64_meta[blk] = Box64Meta8{{0u, kBoxFlagMutable, sfl, 0u}};
+        return;
+    }
+
+    __shared__ uint32_t s_bad;
+    __shared__ float s_gm[4];
+    if (d == 0u) s_bad = 0u;
+    if (d < 4u) s_gm[d] = 0.0f;
+    __syncthreads();
+
+    float lo = 3.402823466e+38f;
+    float hi = -3.402823466e+38f;
+    const uint32_t g = d >> 5;
+    float gm_loc = 0.0f;
+    uint32_t bad_loc = 0u;
+
+    for (uint32_t t = tok_lo; t < tok_hi; ++t) {
+        const uint8_t* kr = idx_i4 + uint64_t{t} * kIdxI4RowBytes;
+        const uint16_t hs = *reinterpret_cast<const uint16_t*>(kr + 64 + g * 2);
+        const float gs = pro7_fp16_to_f32(hs);
+        if (!isfinite(gs) || gs < 0.0f || gs > 65504.0f) {
+            bad_loc = 1u;
+            break;
+        }
+        gm_loc = fmaxf(gm_loc, gs);
+        const uint8_t byte = kr[d >> 1];
+        const uint32_t nib = (d & 1u) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+        const float kv = (static_cast<float>(nib) - 7.5f) * gs;
+        lo = fminf(lo, kv);
+        hi = fmaxf(hi, kv);
+    }
+
+    if (bad_loc) atomicOr(&s_bad, 1u);
+    if ((d & 31u) == 0u) s_gm[g] = gm_loc;
+    __syncthreads();
+
+    if (s_bad) {
+        box64_minmax[uint64_t{blk} * kBox64MinMaxBytes + d] = 0xF0u;
+        if (d == 0u) {
+            box64_meta[blk] = Box64Meta8{{kBoxFlagVaultedInf, 0u, sfl, kBoxFlagBuilt}};
+        }
+        return;
+    }
+
+    // Round group max scale UP to binary16 (ceil).
+    uint16_t mg_bits = pro7_f32_to_fp16(s_gm[g]);
+    if (pro7_fp16_to_f32(mg_bits) < s_gm[g]) mg_bits = static_cast<uint16_t>(mg_bits + 1u);
+    const float mg = pro7_fp16_to_f32(mg_bits);
+
+    uint8_t pk = 0xF0u;
+    if (mg == 0.0f) {
+        pk = (lo == 0.0f && hi == 0.0f) ? 0x77u : 0xF0u;
+        if (pk == 0xF0u) atomicOr(&s_bad, 1u);
+    } else if (isfinite(mg) && mg > 0.0f) {
+        const float inv = 1.0f / mg;
+        int l_n = static_cast<int>(floorf(lo * inv + 7.5f));
+        int h_n = static_cast<int>(ceilf(hi * inv + 7.5f));
+        l_n = (l_n < 0) ? 0 : ((l_n > 15) ? 15 : l_n);
+        h_n = (h_n < 0) ? 0 : ((h_n > 15) ? 15 : h_n);
+        while (l_n > 0 && (static_cast<float>(l_n) - 7.5f) * mg > lo) --l_n;
+        while (h_n < 15 && (static_cast<float>(h_n) - 7.5f) * mg < hi) ++h_n;
+        if (l_n <= h_n && (static_cast<float>(l_n) - 7.5f) * mg <= lo &&
+            (static_cast<float>(h_n) - 7.5f) * mg >= hi) {
+            pk = static_cast<uint8_t>((l_n & 0xFu) | ((h_n & 0xFu) << 4));
+        } else {
+            atomicOr(&s_bad, 1u);
+        }
+    } else {
+        atomicOr(&s_bad, 1u);
+    }
+    box64_minmax[uint64_t{blk} * kBox64MinMaxBytes + d] = pk;
+    __syncthreads();
+
+    if (d == 0u) {
+        uint16_t mb[4];
+        for (int i = 0; i < 4; ++i) {
+            uint16_t h = pro7_f32_to_fp16(s_gm[i]);
+            if (pro7_fp16_to_f32(h) < s_gm[i]) h = static_cast<uint16_t>(h + 1u);
+            mb[i] = static_cast<uint16_t>(h & kBoxScaleMask);
+        }
+        box64_meta[blk] = Box64Meta8{{
+            static_cast<uint16_t>(mb[0] | (s_bad ? kBoxFlagVaultedInf : 0u)),
+            mb[1],
+            static_cast<uint16_t>(mb[2] | sfl),
+            static_cast<uint16_t>(mb[3] | kBoxFlagBuilt)
+        }};
+    }
+}
+
+// ============================================================================
+// Kernel 5: Standalone Ping Echo (used by S4 non-persistent RTT comparison)
+// ============================================================================
+extern "C" __global__ void pro7_ping_echo_kernel_gfx906(
+    const uint8_t* src,
+    uint8_t*       dst,
+    uint32_t       nbytes,
+    uint64_t*      t_start_out,
+    uint64_t*      t_end_out)
+{
+    if (blockIdx.x == 0 && threadIdx.x == 0 && t_start_out) *t_start_out = pro7_memrealtime();
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t n_u4 = nbytes >> 4;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    for (uint32_t i = tid; i < n_u4; i += stride) d4[i] = s4[i];
+    const uint32_t tail = n_u4 << 4;
+    for (uint32_t i = tail + tid; i < nbytes; i += stride) dst[i] = src[i];
+    __threadfence_system();
+    if (blockIdx.x == 0 && threadIdx.x == 0 && t_end_out) *t_end_out = pro7_memrealtime();
+}
+
+// ============================================================================
+// Host Launchers
+// ============================================================================
+
+hipError_t launch_pro7_persistent_poll(
+    Pro7GpuMailbox*        d_mailbox,
+    uint8_t*               d_qo_cmd_slab,
+    uint8_t*               d_qo_rsp_slab,
+    uint8_t*               d_append_slab,
+    const Pro7DeviceState* d_state,
+    uint64_t               qo_slab_bytes,
+    uint64_t               append_slab_bytes,
+    uint32_t               dual_k8v8,
+    hipStream_t            stream)
+{
+    void* args[] = {
+        &d_mailbox, &d_qo_cmd_slab, &d_qo_rsp_slab, &d_append_slab,
+        &d_state, &qo_slab_bytes, &append_slab_bytes, &dual_k8v8
+    };
+    return hipLaunchCooperativeKernel(
+        reinterpret_cast<void*>(&pro7_persistent_poll_kernel),
+        dim3(kPro7GridCtas),
+        dim3(kPro7BlockThreads),
+        args,
+        0u,
+        stream);
+}
+
+hipError_t launch_pro7_ping_echo(
+    const uint8_t* src,
+    uint8_t*       dst,
+    uint32_t       nbytes,
+    uint64_t*      t_start_out,
+    uint64_t*      t_end_out,
+    hipStream_t    stream)
+{
+    pro7_ping_echo_kernel_gfx906<<<dim3(4), dim3(256), 0, stream>>>(
+        src, dst, nbytes, t_start_out, t_end_out);
+    return hipGetLastError();
+}
+
+hipError_t launch_pro7_idx_i4_scan(
+    const uint16_t*   q_idx_fp16,
+    const float*      w_proj,
+    const uint8_t*    idx_i4,
+    const Box64Meta8* box64_meta,
+    const uint8_t*    box64_minmax,
+    float*            scores_out,
+    uint32_t*         active_block_count,
+    uint32_t          m_rows,
+    uint32_t          past_len,
+    uint32_t          hot_prefix_end,
+    uint32_t          use_box64,
+    uint32_t          use_q12_udot8,
+    hipStream_t       stream)
+{
+    const uint32_t n_blocks = (past_len + kBoxBlockSize - 1u) / kBoxBlockSize;
+    const uint32_t start_blk = hot_prefix_end >> 6;
+    if (n_blocks <= start_blk) return hipSuccess;
+    const uint32_t todo = n_blocks - start_blk;
+    const uint32_t waves_per_cta = kPro7BlockThreads / 64u;
+    const uint32_t grid = (todo + waves_per_cta - 1u) / waves_per_cta;
+    pro7_dsa_idx_i4_scan_gfx906<<<dim3(grid), dim3(kPro7BlockThreads), 0, stream>>>(
+        q_idx_fp16, w_proj, idx_i4, box64_meta, box64_minmax, scores_out,
+        active_block_count, m_rows, past_len, hot_prefix_end, use_box64, use_q12_udot8);
+    return hipGetLastError();
+}
+
+hipError_t launch_pro7_sparse_mqa_eden_k4v2(
+    const uint16_t* q_attn_fp16,
+    const int32_t*  topk_ids,
+    const uint8_t*  k4v2,
+    const uint32_t* pin_bitmap,
+    const uint32_t* sp_index,
+    const uint8_t*  skv_pool,
+    float*          split_m,
+    float*          split_l,
+    float*          split_o,
+    uint16_t*       attn_out_fp16,
+    float*          lse_out,
+    uint32_t        m_rows,
+    uint32_t        topk,
+    uint32_t        layer_idx,
+    uint32_t        sp_table_cap,
+    uint32_t        skv_slots,
+    uint32_t        flags,
+    uint32_t*       skv_hits_out,
+    hipStream_t     stream)
+{
+    if (m_rows == 0u || topk == 0u) return hipSuccess;
+    const uint32_t n_splits = kPro7GridCtas / m_rows;
+    const uint32_t eff_splits = (n_splits == 0u) ? 1u : n_splits;
+    pro7_dsa_sparse_mqa_eden_k4v2_gfx906<<<dim3(m_rows * eff_splits), dim3(kPro7BlockThreads), 0, stream>>>(
+        q_attn_fp16, topk_ids, k4v2, pin_bitmap, sp_index, skv_pool,
+        split_m, split_l, split_o, m_rows, eff_splits, topk,
+        sp_table_cap, skv_slots, flags, skv_hits_out);
+    pro7_dsa_sparse_mqa_combine_gfx906<<<dim3(m_rows), dim3(kPro7BlockThreads), 0, stream>>>(
+        split_m, split_l, split_o, attn_out_fp16, lse_out,
+        m_rows, eff_splits, layer_idx, flags);
+    return hipGetLastError();
+}
+
+hipError_t launch_pro7_box64_build(
+    const uint8_t* idx_i4,
+    Box64Meta8*    box64_meta,
+    uint8_t*       box64_minmax,
+    uint32_t       total_tokens,
+    uint32_t       blk_start,
+    uint32_t       blk_count,
+    hipStream_t    stream)
+{
+    if (blk_count == 0u) return hipSuccess;
+    pro7_box64_build_kernel_gfx906<<<dim3(blk_count), dim3(128), 0, stream>>>(
+        idx_i4, box64_meta, box64_minmax, total_tokens, blk_start);
+    return hipGetLastError();
+}
+
+} // namespace pro7_sidecar
+} // namespace hf

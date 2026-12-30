@@ -1,0 +1,128 @@
+#pragma once
+
+// ============================================================================
+// Host-facing declarations for pure-HIP gfx906 kernels.
+// Zero rocBLAS / hipBLAS / hipBLASLt / gfx1100 dependencies.
+// ============================================================================
+
+#include "pro7_ipc_protocol.hpp"
+#include <hip/hip_runtime.h>
+
+namespace hf {
+namespace pro7_sidecar {
+
+inline constexpr uint32_t kPro7GridCtas          = 60u;  // 1 CTA/CU on Vega20 (60 CUs)
+inline constexpr uint32_t kPro7BlockThreads       = 256u; // 4 x Wave64
+inline constexpr uint32_t kPro7MaxCandPerRow      = 16384u;
+inline constexpr uint32_t kPro7HistBins           = 2048u;
+inline constexpr uint32_t kPro7MaxActiveBlocks    = 131072u; // covers up to 8M tokens / 64
+
+struct Pro7LayerDevicePtrs {
+    uint8_t*    k4v2         = nullptr; // [max_tokens, 240]
+    uint8_t*    idx_i4       = nullptr; // [max_tokens, 72]
+    Box64Meta8* box64_meta   = nullptr; // [n_blocks]
+    uint8_t*    box64_minmax = nullptr; // [n_blocks, 128]
+    uint8_t*    skv_pool     = nullptr; // [skv_slots, 336 or 576]
+    uint32_t*   pin_bitmap   = nullptr; // [ceil(max_tokens / 32)]
+    uint32_t*   sp_index     = nullptr; // [2 * skv_slots]
+    uint32_t    max_tokens   = 0;
+    uint32_t    skv_slots    = 0;
+    uint32_t    sp_table_cap = 0;
+    uint32_t    n_blocks     = 0;
+    uint32_t    cur_past_len = 0;
+};
+
+struct Pro7DeviceState {
+    // Persistent-kernel mailbox & L2 generation barrier (in HBM2)
+    Pro7CmdDesc* d_cur_cmd        = nullptr; // 1 x 64 B
+    uint64_t*    d_epoch          = nullptr; // 1 x u64 (AGENT scope)
+    uint32_t*    d_bar_cnt        = nullptr; // 2 x u32
+    uint32_t*    d_bar_gen        = nullptr; // 1 x u32
+    uint32_t*    d_layer_past_len = nullptr; // [8]
+    uint32_t*    d_active_blocks  = nullptr; // [kPro7MaxActiveBlocks]
+    uint32_t*    d_active_count   = nullptr; // [1]
+    uint32_t*    d_overflow_flag  = nullptr; // [1]
+    uint32_t*    d_hist           = nullptr; // [kMaxDecodeM * kPro7HistBins]
+    uint32_t*    d_cand_keys      = nullptr; // [kMaxDecodeM * kPro7MaxCandPerRow]
+    float*       d_cand_scores    = nullptr; // [kMaxDecodeM * kPro7MaxCandPerRow]
+    uint32_t*    d_cand_cnt       = nullptr; // [kMaxDecodeM]
+    int32_t*     d_topk_ids       = nullptr; // [kMaxDecodeM * kMaxTopK]
+    float*       d_topk_scores    = nullptr; // [kMaxDecodeM * kMaxTopK]
+    float*       d_split_m        = nullptr; // [kPro7GridCtas * kQHeads]
+    float*       d_split_l        = nullptr; // [kPro7GridCtas * kQHeads]
+    float*       d_split_o        = nullptr; // [kPro7GridCtas * kQHeads * kHeadDim]
+    float*       d_q_rot_scratch  = nullptr; // [kMaxDecodeM * kQHeads * kHeadDim]
+    uint8_t*     d_append_stage   = nullptr; // 16 MiB HBM2 scratch if needed
+    uint32_t*    d_skv_alloc      = nullptr; // [8] monotonic side-pool bump allocator
+    uint32_t*    d_skv_hits       = nullptr; // [1] hit counter per decode step
+    Pro7LayerDevicePtrs layers[kDsaLayers]{};
+};
+
+// Launches the 60-CTA cooperative persistent Wave64 poller kernel on `stream`.
+hipError_t launch_pro7_persistent_poll(
+    Pro7GpuMailbox*        d_mailbox,
+    uint8_t*               d_qo_cmd_slab,
+    uint8_t*               d_qo_rsp_slab,
+    uint8_t*               d_append_slab,
+    const Pro7DeviceState* d_state,
+    uint64_t               qo_slab_bytes,
+    uint64_t               append_slab_bytes,
+    uint32_t               dual_k8v8,
+    hipStream_t            stream);
+
+// Standalone non-persistent kernel launchers (used by S4 RTT comparison & unit dispatch).
+hipError_t launch_pro7_ping_echo(
+    const uint8_t* src,
+    uint8_t*       dst,
+    uint32_t       nbytes,
+    uint64_t*      t_start_out,
+    uint64_t*      t_end_out,
+    hipStream_t    stream);
+
+hipError_t launch_pro7_idx_i4_scan(
+    const uint16_t* q_idx_fp16,
+    const float*    w_proj,
+    const uint8_t*  idx_i4,
+    const Box64Meta8* box64_meta,
+    const uint8_t*  box64_minmax,
+    float*          scores_out,
+    uint32_t*       active_block_count,
+    uint32_t        m_rows,
+    uint32_t        past_len,
+    uint32_t        hot_prefix_end,
+    uint32_t        use_box64,
+    uint32_t        use_q12_udot8,
+    hipStream_t     stream);
+
+hipError_t launch_pro7_sparse_mqa_eden_k4v2(
+    const uint16_t* q_attn_fp16,
+    const int32_t*  topk_ids,
+    const uint8_t*  k4v2,
+    const uint32_t* pin_bitmap,
+    const uint32_t* sp_index,
+    const uint8_t*  skv_pool,
+    float*          split_m,
+    float*          split_l,
+    float*          split_o,
+    uint16_t*       attn_out_fp16,
+    float*          lse_out,
+    uint32_t        m_rows,
+    uint32_t        topk,
+    uint32_t        layer_idx,
+    uint32_t        sp_table_cap,
+    uint32_t        skv_slots,
+    uint32_t        flags,
+    uint32_t*       skv_hits_out,
+    hipStream_t     stream);
+
+hipError_t launch_pro7_box64_build(
+    const uint8_t* idx_i4,
+    Box64Meta8*    box64_meta,
+    uint8_t*       box64_minmax,
+    uint32_t       total_tokens,
+    uint32_t       blk_start,
+    uint32_t       blk_count,
+    hipStream_t    stream);
+
+} // namespace pro7_sidecar
+} // namespace hf

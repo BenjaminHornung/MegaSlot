@@ -196,16 +196,34 @@ void test_h_min_and_routing() {
               "Med H routes to Med_3x1_M4");
     }
 
-    // 4. Hard pos-0 -> Hard_3x2_M1 (dk clamped to 0!)
+    // 4. Hard pos-0 -> Hard_3x2_M1 (dk clamped to 0; W93 P0-2: M=1 caps r_macro=1, tier=1)
     {
         float p1[3] = {0.10f, 0.90f, 0.90f};
         sd::SpecDepthInput in{3, p1, 3};
         in.mtp_draft_source = true;
         const auto d = sd::decide_specdepth_round(pol, in);
         check(d.applied && d.route == sd::SpecDepthRoute::Hard_3x2_M1 &&
-                  d.eff_dk == 0 && d.k_micro_override == 3 && d.r_macro_override == 2 &&
-                  d.evict_v4_tier_override == 2,
-              "Hard pos-0 isolates to Hard_3x2_M1 (eff_dk=0)");
+                  d.eff_dk == 0 && d.k_micro_override == 3 && d.r_macro_override == 1 &&
+                  d.evict_v4_tier_override == 1,
+              "Hard pos-0 isolates to Hard_3x2_M1 (eff_dk=0, honest M=1 r_macro=1, tier=1)");
+    }
+
+    // 4b. W93 P1-1c: trivial dk==0 (rem_toks==1 / !can_mtp) when pos-0 is NOT hard must NOT escalate
+    {
+        sd::SpecDepthInput in{0, nullptr, 0};
+        in.mtp_draft_source = false;
+        const auto d = sd::decide_specdepth_round(pol, in);
+        check(!d.applied && d.eff_dk == 0 && d.k_micro_override == 0 && d.r_macro_override == 0 &&
+                  d.evict_v4_tier_override == -1,
+              "W93 P1-1c: trivial dk==0 with non-hard pos-0 leaves applied=false (no blind Hard_3x2_M1)");
+
+        in.h_prev_exact = 2.2f;
+        in.h_prev_exact_fresh = true;
+        const auto d_hard = sd::decide_specdepth_round(pol, in);
+        check(d_hard.applied && d_hard.route == sd::SpecDepthRoute::Hard_3x2_M1 &&
+                  d_hard.eff_dk == 0 && d_hard.k_micro_override == 3 &&
+                  d_hard.r_macro_override == 1 && d_hard.evict_v4_tier_override == 1,
+              "W93 P0-2/P1-1c: dk==0 with hard h_prev_exact routes to Hard_3x2_M1 (r_macro=1, tier=1)");
     }
 
     // 5. Hard tail -> Hard_3x2_M4 (keeps dk=3!)
@@ -325,7 +343,7 @@ void test_evict_planner_cost_class_routing() {
     check(std::fabs(c2 - 19.47f) < 0.25f, "EvictPlanner tier 2 isolates V4 3x2 ~19.47 ms");
 }
 
-void test_raii_non_mutation_contract() {
+void test_raii_non_mutation_contract(const std::string& nefon_root) {
     struct MockEngineState {
         bool v4_skip_request_ = false;
         int  v4_request_effort_tier_ = 2;
@@ -367,8 +385,9 @@ void test_raii_non_mutation_contract() {
     check(eng.v4_specdepth_k_micro_override_ == 0 && eng.v4_specdepth_r_macro_override_ == 0,
           "RAII exit restores (0, 0)");
 
-    // Source audit of actual engine header: verify ScopedSpecDepthOverride never touches v4_skip_request_.
-    const std::string hdr = read_file_text("nefon/include/nemochonk_engine.hpp");
+    // Source audit of actual engine header/sources: verify ScopedSpecDepthOverride & W93 P0/P1 fixes.
+    const std::string base = nefon_root.empty() ? std::string("nefon") : nefon_root;
+    const std::string hdr = read_file_text(base + "/include/nemochonk_engine.hpp");
     if (!hdr.empty()) {
         const size_t pos = hdr.find("struct ScopedSpecDepthOverride");
         check(pos != std::string::npos, "nemochonk_engine.hpp defines ScopedSpecDepthOverride");
@@ -380,16 +399,49 @@ void test_raii_non_mutation_contract() {
                   "ScopedSpecDepthOverride never assigns v4_request_effort_tier_");
         }
     }
+    const std::string eng_cu = read_file_text(base + "/csrc/nemochonk/nemochonk_engine.cu");
+    if (!eng_cu.empty()) {
+        // W93 P0-1: run_v4_pair_micro_loop must honor v4_specdepth_k_micro_override_.
+        const size_t ml = eng_cu.find("void NemoChonkEngine::run_v4_pair_micro_loop(");
+        check(ml != std::string::npos, "nemochonk_engine.cu defines run_v4_pair_micro_loop");
+        if (ml != std::string::npos) {
+            const std::string ml_blk = eng_cu.substr(ml, 2500);
+            check(ml_blk.find("const int eff_k_micro_raw = (v4_specdepth_k_micro_override_ > 0)") != std::string::npos,
+                  "W93 P0-1: run_v4_pair_micro_loop honors v4_specdepth_k_micro_override_");
+        }
+        // W93 P1-2: release_v4_nested resets all 4 SpecDepth engine fields.
+        const size_t rel = eng_cu.find("void NemoChonkEngine::release_v4_nested()");
+        check(rel != std::string::npos, "nemochonk_engine.cu defines release_v4_nested");
+        if (rel != std::string::npos) {
+            const size_t rel_end = eng_cu.find("void NemoChonkEngine::mirror_v4_m2_gdp_from_m1", rel);
+            const std::string rel_blk = eng_cu.substr(rel, (rel_end != std::string::npos) ? (rel_end - rel) : 8000);
+            check(rel_blk.find("v4_specdepth_k_micro_override_ = 0;") != std::string::npos &&
+                      rel_blk.find("v4_specdepth_r_macro_override_ = 0;") != std::string::npos &&
+                      rel_blk.find("specdepth_prefix_isolate_ = false;") != std::string::npos &&
+                      rel_blk.find("specdepth_prefix_salt_ = 0;") != std::string::npos,
+                  "W93 P1-2: release_v4_nested resets all 4 SpecDepth fields");
+        }
+    }
+    const std::string srv_cpp = read_file_text(base + "/csrc/nemochonk/nemochonk_http_server.cpp");
+    if (!srv_cpp.empty()) {
+        check(srv_cpp.find("if (use_evict_planner && (sd_bypass_now || !sd_dec.applied))") != std::string::npos,
+              "W93 P1-1b: http_server restores base evict_v4_tier on bypassed/unapplied rounds");
+        check(srv_cpp.find("tree2 bypasses ScopedSpecDepthOverride -> keep base evict_v4_tier") != std::string::npos,
+              "W93 P1-1a: http_server keeps base evict_v4_tier when used_tree2");
+        check(srv_cpp.find("const int m1_r_macro = std::min(sd_dec.r_macro_override, 1);") != std::string::npos,
+              "W93 P0-2: http_server caps M=1 r_macro override to <= 1");
+    }
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string nefon_root = (argc > 1) ? std::string(argv[1]) : std::string();
     test_registry_defaults();
     test_real_policy_and_fail_closed();
     test_h_min_and_routing();
     test_evict_planner_cost_class_routing();
-    test_raii_non_mutation_contract();
+    test_raii_non_mutation_contract(nefon_root);
     std::printf("test_w92_specdepth_policy_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

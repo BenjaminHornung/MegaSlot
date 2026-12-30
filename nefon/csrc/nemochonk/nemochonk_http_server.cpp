@@ -7288,13 +7288,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 sd_dec = specdepth::decide_specdepth_round(specdepth_policy_, sd_in);
                 if (sd_dec.applied) {
                     dk = sd_dec.eff_dk;
-                    if (use_evict_planner && sd_dec.evict_v4_tier_override >= 0) {
-                        evict_planner.set_cost_class(
-                            static_cast<int64_t>(pos) + sd_dec.eff_dk + 1,
-                            sd_dec.evict_v4_tier_override,
-                            evict_lora_active);
-                    }
                 }
+            }
+            if (use_evict_planner && (sd_bypass_now || !sd_dec.applied)) {
+                // Wave-93 P1-1: explicitly restore base evict_v4_tier on bypassed / unapplied rounds.
+                evict_planner.set_cost_class(
+                    static_cast<int64_t>(pos) + dk + 1, evict_v4_tier, evict_lora_active);
             }
 
             if (dk >= 1) {
@@ -7321,6 +7320,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     if (!used_tree2) {
                         std::optional<NemoChonkEngine::ScopedSpecDepthOverride> sd_ov;
                         if (sd_dec.applied) {
+                            if (use_evict_planner && sd_dec.evict_v4_tier_override >= 0) {
+                                evict_planner.set_cost_class(
+                                    static_cast<int64_t>(pos) + dk + 1,
+                                    sd_dec.evict_v4_tier_override,
+                                    evict_lora_active);
+                            }
                             count_specdepth_route(sd_dec.route);
                             sd_ov.emplace(engine_, sd_dec.k_micro_override, sd_dec.r_macro_override);
                         }
@@ -7328,6 +7333,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             engine_, next_tok, draft_buf, dk, pos,
                             /*return_logits=*/verify_return_logits,
                             verify_topk_lp);
+                    } else if (use_evict_planner) {
+                        // Wave-93 P1-1: tree2 bypasses ScopedSpecDepthOverride -> keep base evict_v4_tier.
+                        evict_planner.set_cost_class(
+                            static_cast<int64_t>(pos) + dk + 1, evict_v4_tier, evict_lora_active);
                     }
                 } else {
                     int64_t draft64[kMaxSpecDraft] = {};
@@ -7356,6 +7365,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     }
                     std::optional<NemoChonkEngine::ScopedSpecDepthOverride> sd_ov;
                     if (sd_dec.applied) {
+                        if (use_evict_planner && sd_dec.evict_v4_tier_override >= 0) {
+                            evict_planner.set_cost_class(
+                                static_cast<int64_t>(pos) + dk + 1,
+                                sd_dec.evict_v4_tier_override,
+                                evict_lora_active);
+                        }
                         count_specdepth_route(sd_dec.route);
                         sd_ov.emplace(engine_, sd_dec.k_micro_override, sd_dec.r_macro_override);
                     }
@@ -7682,8 +7697,15 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         // Standard M=1 step (zero-D2H greedy argmax fast-path, GPU sampler, OR grammar-masked host sample)
         std::optional<NemoChonkEngine::ScopedSpecDepthOverride> m1_sd_ov;
         if (sd_dec.applied) {
+            // Wave-93 P0-2: M=1 eval_step has no emit_v4_macro_r2_body; cap r_macro & tier to <= 1.
+            const int m1_r_macro = std::min(sd_dec.r_macro_override, 1);
+            const int m1_evict_tier = std::min(sd_dec.evict_v4_tier_override, 1);
+            if (use_evict_planner && m1_evict_tier >= 0) {
+                evict_planner.set_cost_class(
+                    static_cast<int64_t>(pos) + 1, m1_evict_tier, evict_lora_active);
+            }
             count_specdepth_route(sd_dec.route);
-            m1_sd_ov.emplace(engine_, sd_dec.k_micro_override, sd_dec.r_macro_override);
+            m1_sd_ov.emplace(engine_, sd_dec.k_micro_override, m1_r_macro);
         }
         if (adaptive_mtp_k_active && can_mtp && adaptive_mtp_ctrl.current_k() == 0) {
             (void)adaptive_mtp_ctrl.observe_verify_step(0, 0);

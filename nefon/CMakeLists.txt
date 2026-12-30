@@ -2126,7 +2126,7 @@ if(BUILD_TESTING)
     target_include_directories(test_w92_specdepth_policy_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-    add_test(NAME test_w92_specdepth_policy_cpu COMMAND test_w92_specdepth_policy_cpu)
+    add_test(NAME test_w92_specdepth_policy_cpu COMMAND test_w92_specdepth_policy_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
     # CPU-only: Wave-92 Part B Surprise-Escalated-KV policy, HBM2 proof & RM quantile suite.
     add_executable(test_w92_surprise_kv_policy_cpu tests/test_w92_surprise_kv_policy_cpu.cpp)
@@ -2202,6 +2202,20 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w91_draft20k_and_companions_cpu COMMAND test_w91_draft20k_and_companions_cpu)
+
+    # CPU-only: Wave-93 Track 1 (W93-R2-A) Sound Post-Block-39 V4 3x2 Zero-LMHead Macro-Halt Cert.
+    add_executable(test_w93_v4_macro_zero_lmhead_halt_cpu tests/test_w93_v4_macro_zero_lmhead_halt_cpu.cpp)
+    target_include_directories(test_w93_v4_macro_zero_lmhead_halt_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w93_v4_macro_zero_lmhead_halt_cpu COMMAND test_w93_v4_macro_zero_lmhead_halt_cpu)
+
+    # CPU-only: W92-P3 (W93_PAD34) DSA sparse prefill MQA 0-ULP parity, DPP/permlanex16, 0-way s_vt[8][34][16].
+    add_executable(test_w93_mqa_wmma_cpu tests/test_w93_mqa_wmma_cpu.cpp)
+    target_include_directories(test_w93_mqa_wmma_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w93_mqa_wmma_cpu COMMAND test_w93_mqa_wmma_cpu)
 
     # CPU-only: Wave-90 Track 1 Hot-VRAM 335K-501K DSA indexer/MQA rocket (NEFON_DSA_HOT_DECODE_W90_OPT).
     add_executable(test_w90_hot_vram_dsa_idx_mqa_cpu tests/test_w90_hot_vram_dsa_idx_mqa_cpu.cpp)
