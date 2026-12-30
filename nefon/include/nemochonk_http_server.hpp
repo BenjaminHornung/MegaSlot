@@ -23,6 +23,10 @@
 #include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree
 #include "nemochonk_idle_gap_scheduler.hpp"   // Wave-98 T3: opt-in preemptible tool-call idle-gap scheduler
 #include "nemochonk_perf_audit.hpp"           // Wave-98 T3: silent-fallback conflict checker & audit header
+#include "nemochonk_sprt_backtrack.hpp"       // Wave-99 Patch 01 (Invention AW): SPRT-Latent-Backtrack (default OFF)
+#include "nemochonk_uam_tree_a3b2.hpp"        // Wave-99 Patch 01: UAM-Tree x WSS-MoE Balanced M=6 A3B2 (default OFF)
+#include "nemochonk_pro7_async_vision.hpp"    // Wave-99 (Invention AX): opt-in async Pro VII W8A16 vision overlap queue
+#include "nemochonk_batch_unlock_policy.hpp"  // Wave-99: opt-in B=4 HugePage + slot cap + shared-LoRA/grammar unlock
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -5528,6 +5532,39 @@ inline bool resolve_ak5_gdp3_ring_from_env() noexcept
     return s[0] == '1' && s[1] == '\0';
 }
 
+// Wave-99 Patch 01: Invention AW (SPRT-Latent-Backtrack) + UAM-Tree x WSS-MoE A3B2 (all default OFF).
+inline bool resolve_sprt_latent_backtrack_from_env() noexcept
+{
+    return ::hf::nemochonk::sprt_backtrack::parse_bool_env(
+        hf::env::get("NEFON_SPRT_LATENT_BACKTRACK"));
+}
+
+inline int resolve_sprt_checkpoint_stride_from_env() noexcept
+{
+    return ::hf::nemochonk::sprt_backtrack::parse_stride_env(
+        hf::env::get("NEFON_SPRT_CHECKPOINT_STRIDE"));
+}
+
+inline bool resolve_uam_tree_a3b2_from_env() noexcept
+{
+    return ::hf::nemochonk::uam_tree::parse_bool_env(
+        hf::env::get("NEFON_UAM_TREE_A3B2"));
+}
+
+inline void resolve_wss_moe_singleton_from_env(bool& out_enabled, float& out_eps) noexcept
+{
+    out_enabled = ::hf::nemochonk::uam_tree::parse_bool_env(
+        hf::env::get("NEFON_WSS_MOE_SINGLETON_PRUNE"));
+    out_eps = ::hf::nemochonk::wss_moe::kWssMoeDefaultSingletonEps;
+    if (const char* s = hf::env::get("NEFON_WSS_MOE_SINGLETON_EPS"); s && s[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end != s && std::isfinite(v)) {
+            out_eps = ::hf::nemochonk::wss_moe::clamp_singleton_eps(v);
+        }
+    }
+}
+
 inline bool resolve_hsr_eligible_for_request(bool return_logprobs, int top_logprobs) noexcept
 {
     return resolve_hsr_horizon_spec_from_env() && !return_logprobs && top_logprobs <= 0;
@@ -8041,6 +8078,16 @@ inline bool parse_batch_shared_cow_prefix_env(const char* raw = nullptr) noexcep
     };
     return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
 }
+
+inline bool parse_pro7_async_opticpak_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_PRO7_ASYNC_OPTICPAK");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+
+inline bool parse_batch_hugepage_and_unlock_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_BATCH_HUGEPAGE_AND_UNLOCK");
+    return batch_unlock::parse_bool_flag(v, false);
+}
 namespace b4_studio_turbo {
 
 enum class B4BatchStepMode : uint8_t {
@@ -8301,19 +8348,32 @@ inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
                                                bool has_decensor,
                                                bool clm_residual_active,
                                                bool decensor_batch_per_row_supported = false,
-                                               bool allow_advisory_cache_breakpoints = false) noexcept {
-    if (prompt_tokens < 2) return "prompt_too_short";
-    if (params.max_tokens <= 0) return "invalid_max_tokens";
-    if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return "media";
-    if (params.persistent_mode || params.persistent_verify_passes > 0) return "persistent";
-    if (params.response_format.active()) return "grammar";
-    if (forced_tool || !params.forced_after_think.empty()) return "forced_tool";
-    if (params.deepconf || params.deepconf_prune) return "deepconf";
-    if (!allow_advisory_cache_breakpoints && !params.cache_breakpoints.empty()) return "cache_breakpoints";
-    if (has_runtime_lora || !params.lora_adapter.empty()) return "runtime_lora";
-    if (has_decensor && !decensor_batch_per_row_supported) return "decensor";
-    if (clm_residual_active) return "clm_residual";
-    return "";
+                                               bool allow_advisory_cache_breakpoints = false,
+                                               bool batch_unlock_enabled = false,
+                                               std::string_view req_lora_stack_id = {},
+                                               bool cohort_lora_locked = false,
+                                               std::string_view cohort_lora_stack_id = {}) noexcept {
+    batch_unlock::BatchAdmissionPolicyInput in{};
+    in.unlock_enabled                   = batch_unlock_enabled;
+    in.prompt_tokens                    = prompt_tokens;
+    in.max_tokens                       = params.max_tokens;
+    in.has_media                        = params.has_media || (params.mm_overrides && !params.mm_overrides->empty());
+    in.persistent_mode                  = params.persistent_mode || params.persistent_verify_passes > 0;
+    in.has_grammar                      = params.response_format.active();
+    in.forced_tool                      = forced_tool || !params.forced_after_think.empty();
+    in.deepconf                         = params.deepconf || params.deepconf_prune;
+    in.has_cache_breakpoints            = !params.cache_breakpoints.empty();
+    in.allow_advisory_cache_breakpoints = allow_advisory_cache_breakpoints;
+    in.has_runtime_lora                 = has_runtime_lora || !params.lora_adapter.empty();
+    in.req_lora_stack_id                = req_lora_stack_id.empty()
+        ? std::string_view(params.lora_adapter)
+        : req_lora_stack_id;
+    in.cohort_lora_locked               = cohort_lora_locked;
+    in.cohort_lora_stack_id             = cohort_lora_stack_id;
+    in.has_decensor                     = has_decensor;
+    in.decensor_batch_per_row_supported = decensor_batch_per_row_supported;
+    in.clm_residual_active              = clm_residual_active;
+    return batch_unlock::evaluate_studio_unlock_admission(in);
 }
 
 template <typename Eng>
@@ -8382,8 +8442,15 @@ inline int engine_hetero_slot_cap(const Eng& eng, int effective_max_ctx) noexcep
         }
     }
     if constexpr (requires { eng.non_slab_batch_ready(); eng.slot_hot_vram_cap(); }) {
-        if (eng.non_slab_batch_ready() && eng.slot_hot_vram_cap() > 0) {
-            return static_cast<int>(eng.slot_hot_vram_cap());
+        if (eng.non_slab_batch_ready()) {
+            if constexpr (requires { eng.batch_hugepage_and_unlock(); eng.batch_unlocked_slot_cap(); }) {
+                if (eng.batch_hugepage_and_unlock() && eng.batch_unlocked_slot_cap() > 0) {
+                    return std::min(effective_max_ctx, static_cast<int>(eng.batch_unlocked_slot_cap()));
+                }
+            }
+            if (eng.slot_hot_vram_cap() > 0) {
+                return static_cast<int>(eng.slot_hot_vram_cap());
+            }
         }
     }
     return effective_max_ctx;
@@ -9396,7 +9463,16 @@ public:
         bool studio_mode = false;
         bool b4_studio_turbo = false; // Wave-86 T3: canonical slot order, all_greedy, Batch-MTP
         bool batch_shared_cow_prefix = false; // Wave-97 T4: B=2..4 Shared CoW Prefix Tree
+        bool batch_hugepage_and_unlock = false; // Wave-99: shared-LoRA, per-slot grammar, spill guard
         int coalesce_ms_override = -1; // >= 0 overrides NEFON_BATCH_COALESCE_MS
+    };
+
+    struct BatchUnlockRuntimeStats {
+        bool     enabled                   = false;
+        uint64_t shared_lora_admits        = 0;
+        uint64_t divergent_lora_rejects    = 0;
+        uint64_t grammar_masked_steps      = 0;
+        uint64_t spill_backpressure_rejects = 0;
     };
 
     struct Request {
@@ -9411,6 +9487,10 @@ public:
         std::string session_key;
         RequestEffortPlan effort_plan;
         int32_t banned_tok = -1;
+        int32_t banned_tok2 = -1;
+        int32_t eos_id = 2;
+        std::string lora_stack_id;
+        batch_unlock::SlotGrammarHooks grammar_hooks;
         std::vector<int32_t> bias_ids;
         std::vector<float> bias_vals;
         // Per-slot thinking / nowait / early-exit state (isolated per slot).
@@ -9487,8 +9567,47 @@ public:
             if (stop_.load(std::memory_order_acquire) || pending_.size() >= kMaxPending) {
                 return false;
             }
+            bool cohort_admitted = false;
+            if (opt_.batch_hugepage_and_unlock) {
+                if (!lora_cohort_guard_.can_admit(req.lora_stack_id)) {
+                    unlock_divergent_lora_rejects_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                if constexpr (requires {
+                        backend_.slot_hot_vram_cap();
+                        backend_.batch_host_2mib_spill_ready();
+                    }) {
+                    const int cur_active = active_slot_count_.load(std::memory_order_relaxed) +
+                                           static_cast<int>(pending_.size());
+                    if (cur_active >= 1) {
+                        batch_unlock::MultiSlotSpillInput sin{};
+                        sin.unlock_enabled         = true;
+                        sin.hot_vram_tier_active   = true;
+                        sin.w49a_batch_decode      = true;
+                        sin.max_batch_slots        = opt_.max_slots;
+                        sin.active_slot_count      = cur_active;
+                        sin.needed_slot_end        = static_cast<int>(req.prompt.size()) + std::max(1, req.max_new);
+                        sin.hot_vram_tier_tokens   = backend_.slot_hot_vram_cap() * opt_.max_slots;
+                        sin.slot_hot_vram_cap      = backend_.slot_hot_vram_cap();
+                        sin.unlocked_host_slot_cap = opt_.slot_cap;
+                        sin.host_2mib_spill_ready  = backend_.batch_host_2mib_spill_ready();
+                        sin.is_admission_check     = true;
+                        if (batch_unlock::evaluate_multislot_spill(sin) ==
+                            batch_unlock::MultiSlotSpillAction::BackpressureRejectAdmission) {
+                            unlock_spill_backpressure_rejects_.fetch_add(1u, std::memory_order_relaxed);
+                            return false;
+                        }
+                    }
+                }
+                (void)lora_cohort_guard_.try_admit(req.lora_stack_id);
+                cohort_admitted = true;
+                if (!req.lora_stack_id.empty()) {
+                    unlock_shared_lora_admits_.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
             if (backend_lora_guard_needed()) {
                 if (lora_phase_locked_ && lora_expect_think_ != req.start_in_think) {
+                    if (cohort_admitted) lora_cohort_guard_.release_one();
                     return false;
                 }
                 lora_phase_locked_ = true;
@@ -9498,6 +9617,7 @@ public:
             p.req = std::move(req);
             p.mailbox = mb;
             p.enq_tp = Clock::now();
+            p.lora_cohort_counted = cohort_admitted;
             pending_.push_back(std::move(p));
             live_mailboxes_.insert(mb);
         }
@@ -9508,6 +9628,22 @@ public:
 
     bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
     int active_slot_count() const noexcept { return active_slot_count_.load(std::memory_order_relaxed); }
+
+    void active_lora_cohort_snapshot(bool& out_locked, std::string& out_stack_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        out_locked = lora_cohort_guard_.locked();
+        out_stack_id = lora_cohort_guard_.active_stack_id();
+    }
+
+    BatchUnlockRuntimeStats batch_unlock_stats() const noexcept {
+        BatchUnlockRuntimeStats st{};
+        st.enabled                    = opt_.batch_hugepage_and_unlock;
+        st.shared_lora_admits         = unlock_shared_lora_admits_.load(std::memory_order_relaxed);
+        st.divergent_lora_rejects     = unlock_divergent_lora_rejects_.load(std::memory_order_relaxed);
+        st.grammar_masked_steps       = unlock_grammar_masked_steps_.load(std::memory_order_relaxed);
+        st.spill_backpressure_rejects = unlock_spill_backpressure_rejects_.load(std::memory_order_relaxed);
+        return st;
+    }
 
     batch_cow::BatchCowPrefixStats batch_cow_prefix_stats() const noexcept {
         batch_cow::BatchCowPrefixStats st{};
@@ -9572,6 +9708,7 @@ private:
         std::shared_ptr<SlotMailbox> mailbox;
         Clock::time_point enq_tp{};
         double coalesce_wait_ms = 0.0;
+        bool lora_cohort_counted = false;
     };
 
     struct PendingOut {
@@ -9616,6 +9753,10 @@ private:
         bool finish_after_deferred = false;
         std::deque<PendingOut> pending_out_q;
         int32_t banned_tok = -1;
+        int32_t banned_tok2 = -1;
+        int32_t eos_id = 2;
+        bool lora_cohort_counted = false;
+        batch_unlock::SlotGrammarHooks grammar_hooks;
         std::vector<int32_t> bias_ids;
         std::vector<float> bias_vals;
         std::unordered_map<int32_t, int32_t> pen_counts;
@@ -9641,7 +9782,7 @@ private:
     Options opt_;
     HeteroBatchScheduler scheduler_;
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<bool> stop_{false};
     std::atomic<int> active_slot_count_{0};
@@ -9649,6 +9790,11 @@ private:
     std::unordered_set<std::shared_ptr<SlotMailbox>> live_mailboxes_;
     bool lora_phase_locked_ = false;
     bool lora_expect_think_ = false;
+    batch_unlock::SharedLoraCohortGuard lora_cohort_guard_{};
+    std::atomic<uint64_t> unlock_shared_lora_admits_{0};
+    std::atomic<uint64_t> unlock_divergent_lora_rejects_{0};
+    std::atomic<uint64_t> unlock_grammar_masked_steps_{0};
+    std::atomic<uint64_t> unlock_spill_backpressure_rejects_{0};
 
     // Runner-thread-only state.
     std::unordered_map<uint64_t, Pending> jobs_;
@@ -9691,7 +9837,8 @@ private:
                                    bool aborted,
                                    bool preempted = false,
                                    const char* err = nullptr,
-                                   double coalesce_wait_ms = 0.0) {
+                                   double coalesce_wait_ms = 0.0,
+                                   bool release_lora_cohort = false) {
         if (!mb) return;
         HeteroFinishInfo fi;
         fi.finish_reason = "stop";
@@ -9702,6 +9849,7 @@ private:
         mb->set_finished(std::move(fi));
         std::lock_guard<std::mutex> lk(mu_);
         live_mailboxes_.erase(mb);
+        if (release_lora_cohort) lora_cohort_guard_.release_one();
     }
 
     bool backend_lora_guard_needed() const noexcept {
@@ -9789,6 +9937,10 @@ private:
         {
             std::lock_guard<std::mutex> lk(mu_);
             live_mailboxes_.erase(s.mailbox);
+            if (s.lora_cohort_counted) {
+                lora_cohort_guard_.release_one();
+                s.lora_cohort_counted = false;
+            }
         }
         scheduler_.finish_slot(slot);
         if (opt_.batch_shared_cow_prefix) {
@@ -9832,7 +9984,11 @@ private:
                         false,
                         (stop_.load(std::memory_order_acquire) || p.mailbox->abort_requested())
                             ? "cancelled before admission" : nullptr,
-                        p.coalesce_wait_ms);
+                        p.coalesce_wait_ms,
+                        p.lora_cohort_counted);
+                } else if (p.lora_cohort_counted) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    lora_cohort_guard_.release_one();
                 }
                 continue;
             }
@@ -9845,7 +10001,8 @@ private:
             const Clock::time_point enq_tp = p.enq_tp;
             std::string sk = p.req.session_key;
             if (jobs_.find(rid) != jobs_.end()) {
-                finish_unadmitted_mailbox(p.mailbox, true, false, "duplicate request id", p.coalesce_wait_ms);
+                finish_unadmitted_mailbox(p.mailbox, true, false, "duplicate request id",
+                                          p.coalesce_wait_ms, p.lora_cohort_counted);
                 continue;
             }
             jobs_.emplace(rid, std::move(p));
@@ -9886,7 +10043,11 @@ private:
                         stop_.load(std::memory_order_acquire) || job.mailbox->abort_requested(),
                         false,
                         "cancelled before admission",
-                        job.coalesce_wait_ms);
+                        job.coalesce_wait_ms,
+                        job.lora_cohort_counted);
+                } else if (job.lora_cohort_counted) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    lora_cohort_guard_.release_one();
                 }
                 scheduler_.finish_slot(slot);
                 progress = true;
@@ -9903,6 +10064,12 @@ private:
             s->max_new = std::max(1, job.req.max_new);
             s->rng = job.req.rng_state;
             s->banned_tok = job.req.banned_tok;
+            s->banned_tok2 = job.req.banned_tok2;
+            s->eos_id = job.req.eos_id;
+            s->lora_cohort_counted = job.lora_cohort_counted;
+            if (opt_.batch_hugepage_and_unlock && job.req.grammar_hooks.active()) {
+                s->grammar_hooks = std::move(job.req.grammar_hooks);
+            }
             s->bias_ids = std::move(job.req.bias_ids);
             s->bias_vals = std::move(job.req.bias_vals);
             s->think_enabled = job.req.think_enabled;
@@ -10377,7 +10544,9 @@ private:
             const bool need_early_logits =
                 s.early_exit.entropy_think_exit > 0.0f &&
                 s.early_exit.eligible(s.in_think, s.think_used);
-            any_lp = any_lp || p.return_logprobs || need_early_logits;
+            const bool need_grammar_logits =
+                opt_.batch_hugepage_and_unlock && s.grammar_hooks.active() && s.grammar_hooks.should_mask();
+            any_lp = any_lp || p.return_logprobs || need_early_logits || need_grammar_logits;
             if (opt_.b4_studio_turbo && b < 8) {
                 const auto base_split = b4_studio_turbo::split_hard_bans_and_nowait_bias(
                     s.bias_ids.empty() ? nullptr : s.bias_ids.data(),
@@ -10393,7 +10562,7 @@ private:
                 pi.nowait_neg_strength = (nw_now && s.nowait.think_close_ramp <= 0.0f && s.nowait.nowait_bias > 0.0f)
                     ? -std::fabs(s.nowait.nowait_bias)
                     : 0.0f;
-                pi.want_logprobs = p.return_logprobs;
+                pi.want_logprobs = p.return_logprobs || need_grammar_logits;
                 pi.early_exit_eligible = need_early_logits;
                 pi.bmtp_live = s.bmtp_live;
                 pi.has_forced_toks = !s.force_toks.empty();
@@ -10685,9 +10854,43 @@ private:
                 }
             }
 
+            if (!is_forced_tok && opt_.batch_hugepage_and_unlock &&
+                s.grammar_hooks.active() && s.grammar_hooks.should_mask()) {
+                const uint32_t* gmask = s.grammar_hooks.current_mask();
+                const float* row = backend_.host_verify_logits_row(b);
+                if (gmask && row) {
+                    const auto& gp = s.req.params;
+                    batch_unlock::SlotGrammarSampleConfig gcfg{};
+                    gcfg.temperature        = s.greedy ? 0.0f : gp.temperature;
+                    gcfg.top_p              = s.greedy ? 1.0f : gp.top_p;
+                    gcfg.min_p              = s.greedy ? 0.0f : gp.min_p;
+                    gcfg.top_k              = s.greedy ? 0 : gp.top_k;
+                    gcfg.repetition_penalty = gp.repetition_penalty;
+                    gcfg.presence_penalty   = gp.presence_penalty;
+                    gcfg.frequency_penalty  = gp.frequency_penalty;
+                    gcfg.banned_tok         = s.banned_tok;
+                    gcfg.banned_tok2        = s.banned_tok2;
+                    gcfg.eos_id             = s.eos_id;
+                    const auto& b_ids = step_bias_ids[static_cast<size_t>(b)].empty()
+                        ? s.bias_ids : step_bias_ids[static_cast<size_t>(b)];
+                    const auto& b_vals = step_bias_vals[static_cast<size_t>(b)].empty()
+                        ? s.bias_vals : step_bias_vals[static_cast<size_t>(b)];
+                    tok = static_cast<int64_t>(batch_unlock::apply_slot_grammar_mask_and_sample(
+                        row, V, gmask, gcfg,
+                        b_ids.empty() ? nullptr : b_ids.data(),
+                        b_vals.empty() ? nullptr : b_vals.data(),
+                        static_cast<int>(b_ids.size()),
+                        &s.pen_counts, s.rng));
+                    unlock_grammar_masked_steps_.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+
             if (!is_forced_tok && backend_.is_stop_token(tok)) {
                 finalize_slot(slot, "stop", false, false, {});
                 continue;
+            }
+            if (opt_.batch_hugepage_and_unlock && s.grammar_hooks.active() && s.grammar_hooks.observe) {
+                s.grammar_hooks.observe(tok);
             }
             if (!is_forced_tok && s.req.params.return_logprobs) {
                 const float* row = backend_.host_verify_logits_row(b);
@@ -10785,6 +10988,7 @@ private:
         }
         live_mailboxes_.clear();
         pending_.clear();
+        lora_cohort_guard_.reset();
     }
 
     void run_loop() {
@@ -11266,6 +11470,20 @@ private:
     std::atomic<uint64_t> sa_hcb_sam_triggers_{0};
     std::atomic<uint64_t> sa_hcb_simhash_triggers_{0};
     std::atomic<uint64_t> sa_hcb_jl_triggers_{0};
+    // Wave-99 Patch 01: Invention AW (SPRT-Latent-Backtrack) telemetry counters.
+    std::atomic<uint64_t> sprt_checkpoints_{0};
+    std::atomic<uint64_t> sprt_triggers_{0};
+    std::atomic<uint64_t> sprt_ak5_rollbacks_{0};
+    std::atomic<uint64_t> sprt_progress_vetoes_{0};
+    std::atomic<uint64_t> sprt_livelock_caps_{0};
+    std::atomic<uint64_t> sprt_junction_bans_{0};
+    // Wave-99 Patch 01: UAM-Tree x WSS-MoE A3B2 telemetry counters.
+    std::atomic<uint64_t> uam_tree_a3b2_attempts_{0};
+    std::atomic<uint64_t> uam_tree_a3b2_used_{0};
+    std::atomic<uint64_t> uam_tree_a3b2_branch_a_wins_{0};
+    std::atomic<uint64_t> uam_tree_a3b2_branch_b_wins_{0};
+    std::atomic<uint64_t> uam_tree_a3b2_accepted_tokens_{0};
+    std::atomic<uint64_t> uam_tree_a3b2_gate_rejects_{0};
     std::atomic<uint64_t> specsplice_steps_{0};
     std::atomic<uint64_t> specsplice_drafted_{0};
     std::atomic<uint64_t> specsplice_accepted_{0};
@@ -11298,6 +11516,8 @@ private:
     // Declared after other members so constructor initializer order stays warning-free.
     bool b4_studio_turbo_enabled_ = false;
     bool batch_shared_cow_prefix_enabled_ = false;
+    bool batch_hugepage_and_unlock_enabled_ = false;
+    bool pro7_async_opticpak_enabled_ = false;
     bool hetero_studio_batch_enabled_ = false;
     bool hetero_runner_enabled_ = false;
     std::shared_ptr<HeteroBatchRunner> hetero_runner_;
@@ -11308,6 +11528,7 @@ private:
     idle_gap::IdleGapScheduler idle_gap_scheduler_;
     bool perf_audit_header_enabled_ = false;
     perf_audit::AuditReport perf_audit_report_{};
+    std::unique_ptr<pro7_async_vision::Pro7AsyncVisionQueue> pro7_async_vision_;
 };
 
 } // namespace nemochonk

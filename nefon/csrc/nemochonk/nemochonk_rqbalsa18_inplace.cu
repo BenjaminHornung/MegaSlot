@@ -209,18 +209,27 @@ void rqbalsa18_morph_copy_chunk_kernel(
     uint8_t* __restrict__       d_dst_18,
     size_t                      n_bytes)
 {
-    const size_t n_u4 = n_bytes >> 4;
     const size_t tid = static_cast<size_t>(blockIdx.x) * 256ULL + static_cast<size_t>(threadIdx.x);
     const size_t stride = static_cast<size_t>(gridDim.x) * 256ULL;
-    const uint4* src_u4 = reinterpret_cast<const uint4*>(d_stage_18);
-    uint4* dst_u4 = reinterpret_cast<uint4*>(d_dst_18);
-    for (size_t i = tid; i < n_u4; i += stride) {
-        dst_u4[i] = src_u4[i];
-    }
-    const size_t tail_start = n_u4 << 4;
-    const size_t tail_idx = tail_start + tid;
-    if (tail_idx < n_bytes) {
-        d_dst_18[tail_idx] = d_stage_18[tail_idx];
+    // W99-Carbon-2 P2-1: guard 16-B alignment before uint4 vectorized copy (byte fallback if unaligned).
+    const bool aligned16 =
+        (((reinterpret_cast<uintptr_t>(d_stage_18) | reinterpret_cast<uintptr_t>(d_dst_18)) & 15ULL) == 0ULL);
+    if (aligned16) {
+        const size_t n_u4 = n_bytes >> 4;
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(d_stage_18);
+        uint4* dst_u4 = reinterpret_cast<uint4*>(d_dst_18);
+        for (size_t i = tid; i < n_u4; i += stride) {
+            dst_u4[i] = src_u4[i];
+        }
+        const size_t tail_start = n_u4 << 4;
+        const size_t tail_idx = tail_start + tid;
+        if (tail_idx < n_bytes) {
+            d_dst_18[tail_idx] = d_stage_18[tail_idx];
+        }
+    } else {
+        for (size_t i = tid; i < n_bytes; i += stride) {
+            d_dst_18[i] = d_stage_18[i];
+        }
     }
 }
 
@@ -1084,9 +1093,12 @@ void launch_rqbalsa18_morph_hot_to_2m_layer(
     if (d_layer_buf == nullptr || d_stage == nullptr || n_rows <= 0 || chunk_rows <= 0) return;
     if (static_cast<size_t>(chunk_rows) * kRq18RowBytes > stage_bytes) return;
     if (static_cast<size_t>(n_rows) * kIdxKRowBytesI4 > layer_bytes) return;
+    // W99-Carbon-2 P2-1: enforce chunk_rows % 8 == 0 on multi-chunk morph so dst_off = r0 * 18 is 16-B aligned.
+    const int eff_chunk = (n_rows > chunk_rows) ? (chunk_rows & ~7) : chunk_rows;
+    if (eff_chunk <= 0) return;
 
-    for (int r0 = 0; r0 < n_rows; r0 += chunk_rows) {
-        const int rc = (n_rows - r0 < chunk_rows) ? (n_rows - r0) : chunk_rows;
+    for (int r0 = 0; r0 < n_rows; r0 += eff_chunk) {
+        const int rc = (n_rows - r0 < eff_chunk) ? (n_rows - r0) : eff_chunk;
         if (!rqbalsa18_chunk_write_is_race_free(r0, rc, n_rows, layer_bytes)) return;
         const size_t src_off = static_cast<size_t>(r0) * kIdxKRowBytesI4;
         const size_t dst_off = static_cast<size_t>(r0) * kRq18RowBytes;

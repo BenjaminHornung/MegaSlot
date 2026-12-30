@@ -33,9 +33,15 @@ inline constexpr size_t   kSharedBigMinBytesForHsr    = 144ULL << 20; // 144 MiB
 inline constexpr size_t   kCoreV75sSsmBytes           = 25165824ULL;  // 32 * 24 * 64 * 128 * 4
 inline constexpr size_t   kCoreV75sConvBytes          = 6488064ULL;   // 32 * 16896 * 3 * 4
 inline constexpr size_t   kCoreV75sTotalGdpStateBytes = kCoreV75sSsmBytes + kCoreV75sConvBytes;
+inline constexpr size_t   kCoreV75sV4SsmBytes         = 6291456ULL;   // 8 * 24 * 64 * 128 * 4 (6.00 MiB)
+inline constexpr size_t   kCoreV75sV4ConvBytes        = 1622016ULL;   // 8 * 16896 * 3 * 4 (~1.55 MiB)
+inline constexpr size_t   kCoreV75sTotalV4GdpBytes    = kCoreV75sV4SsmBytes + kCoreV75sV4ConvBytes;
+inline constexpr size_t   kCoreV75sTotalWithV4Bytes   = kCoreV75sTotalGdpStateBytes + kCoreV75sTotalV4GdpBytes;
 
 static_assert(kSharedBigMinBytesForHsr >= (144ULL << 20), "HSR requires >= 144 MiB d_shared_big_");
 static_assert(kCoreV75sTotalGdpStateBytes == 31653888ULL, "Core v7.5-S GDP3 state size mismatch");
+static_assert(kCoreV75sTotalV4GdpBytes == 7913472ULL, "Core v7.5-S V4 m=2 GDP3 state size mismatch");
+static_assert(kCoreV75sTotalWithV4Bytes == 39567360ULL, "Core v7.5-S Base+V4 GDP3 state size mismatch");
 static_assert(kMinK1 >= 1 && kDefaultMaxK1 >= kMinK1 && kDefaultMaxK1 <= kMaxK1, "Invalid HSR K1 bounds");
 
 // Grounded Core v7.5-S Base M=4 / Box64-30% defaults (ZOOMOUT_NEON2 §5.2).
@@ -69,33 +75,49 @@ inline constexpr size_t align_down_256(size_t n) noexcept {
 // Zero-New-VRAM GDP Snapshot Slice Planner inside idle d_shared_big_ tail
 // ---------------------------------------------------------------------------
 struct HsrSnapshotSlicePlan {
-    bool   valid            = false;
-    size_t slice_offset     = 0;
-    size_t ssm_offset       = 0;
-    size_t ssm_bytes        = 0;
-    size_t conv_offset      = 0;
-    size_t conv_bytes       = 0;
+    bool   valid             = false;
+    size_t slice_offset      = 0;
+    size_t ssm_offset        = 0;
+    size_t ssm_bytes         = 0;
+    size_t conv_offset       = 0;
+    size_t conv_bytes        = 0;
+    size_t v4_ssm_offset     = 0;
+    size_t v4_ssm_bytes      = 0;
+    size_t v4_conv_offset    = 0;
+    size_t v4_conv_bytes     = 0;
     size_t total_slice_bytes = 0;
 };
 
-// Places [ssm | conv] (each 256-B aligned) at the top tail of d_shared_big_, strictly
-// verifying capacity >= 144 MiB and zero overlap with any active alias [0, max_active_alias_end_bytes).
-// Fail-closed: returns valid=false on any overflow, undersized pool, or overlap.
+// Places [ssm | conv | optional v4_ssm | optional v4_conv] (each 256-B aligned) at the top tail
+// of d_shared_big_, strictly verifying capacity >= 144 MiB and zero overlap with any active alias
+// [0, max_active_alias_end_bytes). Fail-closed on overflow, undersized pool, partial V4 pair, or overlap.
 inline constexpr HsrSnapshotSlicePlan plan_shared_big_gdp_snapshot_slice(
     size_t shared_big_bytes,
     size_t max_active_alias_end_bytes,
     size_t ssm_bytes,
-    size_t conv_bytes) noexcept
+    size_t conv_bytes,
+    size_t v4_ssm_bytes = 0,
+    size_t v4_conv_bytes = 0) noexcept
 {
     HsrSnapshotSlicePlan p{};
     if (shared_big_bytes < kSharedBigMinBytesForHsr) return p;
     if (ssm_bytes == 0 || conv_bytes == 0) return p;
+    if ((v4_ssm_bytes == 0) != (v4_conv_bytes == 0)) return p;
     constexpr size_t kMaxSz = ~size_t(0);
-    if (ssm_bytes > kMaxSz - 255ULL || conv_bytes > kMaxSz - 255ULL) return p;
+    if (ssm_bytes > kMaxSz - 255ULL || conv_bytes > kMaxSz - 255ULL ||
+        v4_ssm_bytes > kMaxSz - 255ULL || v4_conv_bytes > kMaxSz - 255ULL) {
+        return p;
+    }
     const size_t ssm_aligned = align_up_256(ssm_bytes);
     const size_t conv_aligned = align_up_256(conv_bytes);
+    const size_t v4_ssm_aligned = (v4_ssm_bytes > 0) ? align_up_256(v4_ssm_bytes) : 0ULL;
+    const size_t v4_conv_aligned = (v4_conv_bytes > 0) ? align_up_256(v4_conv_bytes) : 0ULL;
     if (ssm_aligned > kMaxSz - conv_aligned) return p;
-    const size_t total = ssm_aligned + conv_aligned;
+    size_t total = ssm_aligned + conv_aligned;
+    if (v4_ssm_aligned > kMaxSz - total) return p;
+    total += v4_ssm_aligned;
+    if (v4_conv_aligned > kMaxSz - total) return p;
+    total += v4_conv_aligned;
     const size_t end_aligned = align_down_256(shared_big_bytes);
     if (total > end_aligned) return p;
     const size_t slice_off = end_aligned - total;
@@ -106,6 +128,12 @@ inline constexpr HsrSnapshotSlicePlan plan_shared_big_gdp_snapshot_slice(
     p.ssm_bytes = ssm_bytes;
     p.conv_offset = slice_off + ssm_aligned;
     p.conv_bytes = conv_bytes;
+    if (v4_ssm_bytes > 0) {
+        p.v4_ssm_offset = p.conv_offset + conv_aligned;
+        p.v4_ssm_bytes = v4_ssm_bytes;
+        p.v4_conv_offset = p.v4_ssm_offset + v4_ssm_aligned;
+        p.v4_conv_bytes = v4_conv_bytes;
+    }
     p.total_slice_bytes = total;
     return p;
 }

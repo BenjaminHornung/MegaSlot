@@ -1522,6 +1522,86 @@ struct CostBasedDraftPlanner {
         out.chain2 = s2;
         return out;
     }
+
+    // Wave-99 Patch 01: UAM-Tree x WSS-MoE Balanced M=6 Sibling Tree (`A3B2`) planner gate.
+    // Compares M=4 linear chain utility vs A3B2 sibling tree utility using live learned
+    // verify_cost_ms / effective_verify_cost and MTP continuation survival EMA.
+    // Strictly opt-in (enabled == false -> immediate no-op returning recommend_a3b2 = false).
+    struct UamTreeA3B2PlannerAdvice {
+        bool  recommend_a3b2       = false;
+        bool  wss_gate_hit         = false;
+        bool  fork_gate_hit        = false;
+        float expected_m4_tokens   = 1.0f;
+        float expected_a3b2_tokens = 1.0f;
+        float t_m4_ms              = 0.0f;
+        float t_a3b2_ms            = 0.0f;
+        float m4_utility           = 0.0f;
+        float a3b2_utility         = 0.0f;
+    };
+
+    UamTreeA3B2PlannerAdvice evaluate_uam_tree_a3b2(
+        bool enabled,
+        bool wss_moe_active,
+        float wss_moe_eps,
+        float p_top1,
+        float p_top2,
+        float embed_cos = 0.0f,
+        float b_cont_override = -1.0f) const noexcept
+    {
+        UamTreeA3B2PlannerAdvice adv{};
+        if (!enabled) return adv;
+        if (!std::isfinite(wss_moe_eps) || !std::isfinite(p_top1) || !std::isfinite(p_top2) ||
+            !std::isfinite(embed_cos) || !std::isfinite(b_cont_override)) {
+            return adv;
+        }
+        if (p_top1 <= 0.0f || p_top2 <= 0.0f || p_top2 > p_top1 + 1e-5f ||
+            p_top1 + p_top2 > 1.0002f) {
+            return adv;
+        }
+        adv.wss_gate_hit = wss_moe_active && (wss_moe_eps >= 0.25f) && (p_top2 >= 0.05f);
+        adv.fork_gate_hit = (p_top1 >= 0.30f && p_top1 <= 0.72f && p_top2 >= 0.15f);
+        if (!adv.wss_gate_hit && !adv.fork_gate_hit) return adv;
+
+        const float a_cont = std::clamp(eff_survival(DraftSource::Mtp, 1), 0.10f, 0.95f);
+        const float b_cont = (b_cont_override >= 0.0f)
+            ? std::clamp(b_cont_override, 0.0f, 0.98f)
+            : a_cont;
+
+        const float e_m4 = 1.0f + p_top1 * (1.0f + a_cont + a_cont * a_cont);
+        const float e_a3b2 = e_m4 + p_top2 * (1.0f + b_cont);
+
+        const float c_m4 = effective_verify_cost(3);
+        const float d_m4 = effective_draft_cost(DraftSource::Mtp, 3);
+        const float t_m4 = c_m4 + d_m4;
+
+        // Sibling overlap (-16% MoE union vs M=6 chain) + WSS-MoE singleton pruning (U ~ 31.2 < 33.5).
+        const float cos_c = std::clamp(embed_cos, 0.0f, 1.0f);
+        const float u_m4 = wss_moe_active && wss_moe_eps > 0.0f
+            ? 33.5f * (1.0f - 0.20f * (std::clamp(wss_moe_eps, 0.0f, 0.35f) / 0.35f))
+            : 33.5f;
+        const float u_a3b2_raw = 39.0f - 4.0f * cos_c;
+        const float u_a3b2 = wss_moe_active && wss_moe_eps > 0.0f
+            ? u_a3b2_raw * (1.0f - 0.20f * (std::clamp(wss_moe_eps, 0.0f, 0.35f) / 0.35f))
+            : u_a3b2_raw;
+        const float delta_u = std::max(0.0f, u_a3b2 - u_m4);
+        const float modeled_a3b2_verify = c_m4 + 0.28f + 0.062f * delta_u;
+        const float c_a3b2 = (tree_width_obs[5] >= 4u && std::isfinite(tree_width_ms[5]) && tree_width_ms[5] > 0.05f)
+            ? tree_width_ms[5]
+            : modeled_a3b2_verify;
+        const float t_a3b2 = c_a3b2 + d_m4;
+
+        if (!(std::isfinite(t_m4) && t_m4 > 0.05f && std::isfinite(t_a3b2) && t_a3b2 > 0.05f)) {
+            return adv;
+        }
+        adv.expected_m4_tokens = e_m4;
+        adv.expected_a3b2_tokens = e_a3b2;
+        adv.t_m4_ms = t_m4;
+        adv.t_a3b2_ms = t_a3b2;
+        adv.m4_utility = e_m4 / t_m4;
+        adv.a3b2_utility = e_a3b2 / t_a3b2;
+        adv.recommend_a3b2 = (adv.a3b2_utility > adv.m4_utility + 1e-6f);
+        return adv;
+    }
 };
 
 } // namespace hf

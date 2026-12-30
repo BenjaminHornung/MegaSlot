@@ -2401,6 +2401,29 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w98_mall_wideres_tile_and_hostpass_cpu COMMAND test_w98_mall_wideres_tile_and_hostpass_cpu)
 
+    # CPU-only: Wave-99 Patch 01 Invention AW (SPRT-Latent-Backtrack) + UAM-Tree x WSS-MoE (A3B2).
+    add_executable(test_w99_sprt_backtrack_uam_tree_cpu tests/test_w99_sprt_backtrack_uam_tree_cpu.cpp)
+    target_include_directories(test_w99_sprt_backtrack_uam_tree_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w99_sprt_backtrack_uam_tree_cpu COMMAND test_w99_sprt_backtrack_uam_tree_cpu)
+
+    # CPU-only: Wave-99 Patch 02 Invention AX (Async Pro VII W8A16 Vision) + B=4 Multi-Agent Studio Unlocks.
+    add_executable(test_w99_pro7_async_ax_b4_unlock_cpu tests/test_w99_pro7_async_ax_b4_unlock_cpu.cpp)
+    target_link_libraries(test_w99_pro7_async_ax_b4_unlock_cpu PRIVATE Threads::Threads)
+    target_include_directories(test_w99_pro7_async_ax_b4_unlock_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w99_pro7_async_ax_b4_unlock_cpu COMMAND test_w99_pro7_async_ax_b4_unlock_cpu)
+
+    # CPU-only: Wave-99 W99-Carbon-2 7 P0/P1 audit fixes + P2-1 regression suite.
+    add_executable(test_w99_carbon2_p0_fixes_cpu tests/test_w99_carbon2_p0_fixes_cpu.cpp)
+    target_link_libraries(test_w99_carbon2_p0_fixes_cpu PRIVATE Threads::Threads)
+    target_include_directories(test_w99_carbon2_p0_fixes_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w99_carbon2_p0_fixes_cpu COMMAND test_w99_carbon2_p0_fixes_cpu)
+
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
     target_link_libraries(test_http_listen_burst_cpu PRIVATE nefon_core Threads::Threads)

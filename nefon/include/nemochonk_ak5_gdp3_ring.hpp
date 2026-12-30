@@ -222,6 +222,21 @@ public:
         next_seq_ = 0;
     }
 
+    // W99-Carbon-2 P0-4: invalidates ONLY checkpoints strictly newer than max_valid_pos
+    // (preserving all valid historical pre-HSR checkpoints with token_pos <= max_valid_pos).
+    void invalidate_after(int32_t max_valid_pos) noexcept {
+        for (auto& s : slots_) {
+            if (s.valid && s.token_pos > max_valid_pos) {
+                s.generation = 0;
+                s.token_pos = -1;
+                s.token_prefix_hash = 0;
+                s.valid = false;
+                s.capture_pending = false;
+                s.seq_order = 0;
+            }
+        }
+    }
+
     // True when advancing from prev_pos -> new_pos crosses an interval boundary (e.g. 1024).
     bool should_capture(int32_t prev_pos, int32_t new_pos) const noexcept {
         if (!allocated() || interval_ <= 0) return false;

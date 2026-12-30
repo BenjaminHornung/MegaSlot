@@ -221,6 +221,10 @@ inline RqBalsa18MorphPlan make_rqbalsa18_morph_plan(
     size_t chunk = std::min<size_t>(max_chunk_by_stage, static_cast<size_t>(pref));
     if (chunk >= 256ULL) {
         chunk &= ~static_cast<size_t>(255ULL);
+    } else if (n_rows > 0 && chunk < static_cast<size_t>(n_rows)) {
+        // W99-Carbon-2 P2-1: multi-chunk morph requires chunk_rows % 8 == 0 so r0 * 18 B is 16-B aligned for uint4*.
+        chunk &= ~static_cast<size_t>(7ULL);
+        if (chunk == 0ULL) return p;
     }
     if (n_rows > 0 && chunk > static_cast<size_t>(n_rows)) {
         chunk = static_cast<size_t>(n_rows);

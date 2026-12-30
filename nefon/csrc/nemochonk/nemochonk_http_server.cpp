@@ -417,7 +417,10 @@ static bool encode_vision_images_lru_first(
     size_t& out_cache_hits,
     double& out_total_ms,
     std::string& out_err,
-    bool& out_cancelled)
+    bool& out_cancelled,
+    pro7_async_vision::Pro7AsyncVisionQueue* pro7_async_q = nullptr,
+    pro7_async_vision::OverlapContext pro7_overlap_ctx =
+        pro7_async_vision::OverlapContext::SyncSingleFrameBlocking)
 {
     out_imgs.assign(raw_images.size(), opticpak::OpticPakEncodedImage{});
     out_gpu_encodes = 0;
@@ -437,6 +440,73 @@ static bool encode_vision_images_lru_first(
             ++out_cache_hits;
         } else {
             ++missing;
+        }
+    }
+    // Wave-99 (Invention AX): optional async Pro VII W8A16 overlap path (0 overhead when OFF/nullptr).
+    // Hard-kills SyncSingleFrameBlocking and fails closed to local XTX OpticPakRuntime on timeout/disconnect.
+    if (missing > 0 && pro7_async_q != nullptr && pro7_async_q->is_enabled() &&
+        pro7_async_q->is_connected() && !pro7_async_q->is_canary_tripped()) {
+        struct PendingPro7Ticket {
+            size_t idx = 0;
+            opticpak::AspectResizePlan plan{};
+            pro7_async_vision::VisionEmbedTicket ticket{};
+        };
+        std::vector<PendingPro7Ticket> submitted;
+        submitted.reserve(missing);
+        const auto vstat = engine.vision_status();
+        const uint32_t max_side = (vstat.max_image_size >= opticpak::kVitMergeUnit)
+            ? vstat.max_image_size
+            : opticpak::kOpticPakDefaultMaxSide;
+        for (size_t i = 0; i < raw_images.size(); ++i) {
+            if (cached_mask[i]) continue;
+            opticpak::RgbImage rgb;
+            std::string derr;
+            if (!opticpak::decode_image_bytes_to_rgb24(
+                    raw_images[i].data(), raw_images[i].size(), rgb, derr)) {
+                continue;
+            }
+            opticpak::AspectResizePlan plan{};
+            if (!opticpak::compute_aspect_preserving_plan(rgb.height, rgb.width, max_side, plan)) {
+                continue;
+            }
+            pro7_async_vision::Pro7VisionJobRequest jreq{};
+            jreq.width            = plan.dst_width;
+            jreq.height           = plan.dst_height;
+            jreq.overlap_ctx      = pro7_overlap_ctx;
+            jreq.precision        = pro7_async_vision::VisionPrecisionMode::W8A16_VDot2F32F16;
+            jreq.overlap_slack_ms = -1.0;
+            jreq.rgb_data         = rgb.rgb.data();
+            jreq.rgb_bytes        = rgb.rgb.size();
+            auto tk = pro7_async_q->submit(jreq);
+            if (tk.valid()) {
+                submitted.push_back(PendingPro7Ticket{i, plan, std::move(tk)});
+            }
+        }
+        for (auto& pt : submitted) {
+            if (cancel_fn && cancel_fn()) {
+                pt.ticket.cancel();
+                out_cancelled = true;
+                return false;
+            }
+            if (pt.ticket.wait_with_timeout(2000u) == pro7_async_vision::TicketWaitStatus::Ready) {
+                std::vector<uint16_t> fp16;
+                pro7_async_vision::VisionEmbedMeta meta{};
+                if (pt.ticket.consume_fp16_embeddings(fp16, meta) &&
+                    meta.num_merged_tokens == pt.plan.num_img_tokens()) {
+                    auto& dst = out_imgs[pt.idx];
+                    dst.plan               = pt.plan;
+                    dst.embeds_fp16        = std::move(fp16);
+                    dst.placeholder_tokens = opticpak::build_pixtral_image_tokens(pt.plan.merged_h, pt.plan.merged_w);
+                    dst.content_hash       = opticpak::detail::sha256_fingerprint_128(
+                        raw_images[pt.idx].data(), raw_images[pt.idx].size());
+                    dst.projector_hash     = engine.vision_status().projector_hash;
+                    cached_mask[pt.idx]    = 1u;
+                    --missing;
+                    ++out_gpu_encodes;
+                }
+            } else {
+                pt.ticket.cancel();
+            }
         }
     }
     if (missing > 0) {
@@ -1356,6 +1426,115 @@ VerifyOut engine_try_verify_dh16_tree2(
     } else {
         (void)eng; (void)pending; (void)draft_buf; (void)dk; (void)max_m;
         (void)sam; (void)history; (void)trim_barrier; (void)return_logits; (void)top_logprobs;
+    }
+    return out;
+}
+
+// Wave-99 Patch 01: UAM-Tree x WSS-MoE Balanced M=6 Sibling Tree (`A3B2`) dispatch helper.
+// Strictly opt-in behind NEFON_UAM_TREE_A3B2=1; fail-closed when OFF, when cost-benefit gate
+// rejects, or when engine tree-verify path is unavailable (e.g. can_verify_tree(6) == false).
+template <typename Eng>
+VerifyOut engine_try_verify_uam_tree_a3b2(
+    Eng& eng,
+    bool uam_enabled,
+    bool wss_moe_enabled,
+    float wss_moe_eps,
+    const CostBasedDraftPlanner* evict_planner,
+    int64_t pending,
+    const int32_t* draft_buf,
+    int dk,
+    const hf::nemochonk::ch_dsg::LiveTokenSAM* sam,
+    const std::vector<int64_t>& history,
+    const std::function<int(const int32_t*, int)>& trim_barrier,
+    bool return_logits,
+    int top_logprobs,
+    bool& out_used_tree,
+    bool& out_gate_rejected,
+    int& out_win_branch)
+{
+    out_used_tree = false;
+    out_gate_rejected = false;
+    out_win_branch = 0;
+    VerifyOut out;
+    if (!uam_enabled) return out;
+
+    if constexpr (requires {
+        eng.last_draft_top2();
+        eng.can_verify_tree(hf::nemochonk::uam_tree::kNumNodes);
+        eng.verify_draft_tree(std::declval<const hf::nemochonk::dh16_tree2::TwoBranchTree&>(),
+                              static_cast<int64_t*>(nullptr), static_cast<int*>(nullptr),
+                              return_logits, top_logprobs);
+    }) {
+        if (!eng.can_verify_tree(hf::nemochonk::uam_tree::kNumNodes)) return out;
+        const auto& top2 = eng.last_draft_top2();
+        if (!top2.finite_valid() || dk < hf::nemochonk::uam_tree::kBranchALen ||
+            draft_buf[0] != top2.tok1) {
+            return out;
+        }
+        int32_t b_tok2[1] = {top2.tok2};
+        if (trim_barrier(b_tok2, 1) != 1) return out;
+
+        int32_t b_cont[2] = {};
+        int b_cont_len = 0;
+        float b_cont_prob = hf::nemochonk::uam_tree::kDefaultContProb;
+        if (sam != nullptr && !sam->empty()) {
+            int32_t tail[16] = {};
+            const size_t n_h = std::min<size_t>(history.size(), 15u);
+            const size_t h_off = history.size() - n_h;
+            for (size_t i = 0; i < n_h; ++i) tail[i] = static_cast<int32_t>(history[h_off + i]);
+            tail[n_h] = top2.tok2;
+            int b_ml = 0;
+            b_cont_len = sam->query_continuation(tail, n_h + 1, /*min_match_len=*/2, /*max_draft_k=*/1, b_cont, &b_ml);
+            b_cont_len = trim_barrier(b_cont, b_cont_len);
+            if (b_cont_len > 0) b_cont_prob = 0.78f;
+        }
+        // Fail-closed: A3B2 requires a valid second-level sibling token b2 (never invent dummy tokens).
+        if (b_cont_len < 1 || b_cont[0] < 0) return out;
+
+        hf::nemochonk::uam_tree::UamTreeGateInput gin{};
+        gin.enabled = true;
+        gin.wss_moe_enabled = wss_moe_enabled;
+        gin.wss_moe_eps = wss_moe_eps;
+        gin.p_top1 = top2.p1;
+        gin.p_top2 = top2.p2;
+        gin.b_cont = b_cont_prob;
+        bool gate_ok = hf::nemochonk::uam_tree::should_use_uam_tree_a3b2(gin);
+        if (gate_ok && evict_planner != nullptr) {
+            const auto adv = evict_planner->evaluate_uam_tree_a3b2(
+                /*enabled=*/true, wss_moe_enabled, wss_moe_eps,
+                top2.p1, top2.p2, /*embed_cos=*/0.0f, b_cont_prob);
+            gate_ok = adv.recommend_a3b2;
+        }
+        if (!gate_ok) {
+            out_gate_rejected = true;
+            return out;
+        }
+
+        const auto a3b2 = hf::nemochonk::uam_tree::UamTreeA3B2::build(
+            pending,
+            draft_buf[0], draft_buf[1], draft_buf[2],
+            top2.tok2, b_cont[0]);
+        if (!a3b2.valid()) return out;
+        const auto tree = a3b2.to_dh16_two_branch_tree();
+        if (!tree.valid() || !eng.can_verify_tree(tree.M)) return out;
+
+        int64_t acc64[hf::nemochonk::dh16_tree2::kMaxTreeM] = {};
+        int n_acc = 0;
+        const NemoChonkVerifyResult vr = eng.verify_draft_tree(
+            tree, acc64, &n_acc, return_logits, top_logprobs);
+        out.n_accepted = std::clamp(n_acc, 0, static_cast<int>(hf::nemochonk::dh16_tree2::kMaxTreeM));
+        for (int i = 0; i < out.n_accepted; ++i) {
+            out.accepted[static_cast<size_t>(i)] = static_cast<int32_t>(acc64[i]);
+        }
+        out.next_tok = vr.next_token;
+        out_used_tree = true;
+        if (out.n_accepted > 0) {
+            out_win_branch = (out.accepted[0] == top2.tok2) ? 2 : 1;
+        }
+    } else {
+        (void)eng; (void)wss_moe_enabled; (void)wss_moe_eps; (void)evict_planner;
+        (void)pending; (void)draft_buf; (void)dk; (void)sam; (void)history;
+        (void)trim_barrier; (void)return_logits; (void)top_logprobs;
     }
     return out;
 }
@@ -2858,9 +3037,15 @@ NemoChonkHttpServer::NemoChonkHttpServer(
                      engine_.is_initialized() ? engine_.pci_bus_id() : std::string{}),
       b4_studio_turbo_enabled_(parse_b4_studio_turbo_env()),
       batch_shared_cow_prefix_enabled_(parse_batch_shared_cow_prefix_env()),
+      batch_hugepage_and_unlock_enabled_(parse_batch_hugepage_and_unlock_env()),
+      pro7_async_opticpak_enabled_(parse_pro7_async_opticpak_env()),
       hetero_studio_batch_enabled_(parse_hetero_studio_batch_env() || b4_studio_turbo_enabled_),
       hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_)
 {
+    if (pro7_async_opticpak_enabled_) {
+        pro7_async_vision_ = std::make_unique<pro7_async_vision::Pro7AsyncVisionQueue>();
+        pro7_async_vision_->start(/*enabled=*/true, /*initially_connected=*/false);
+    }
     if (const int mib = SuffixIndexLease::prompt_cpu_cache_mib(); mib > 0) {
         const char* ms = hf::env::get("NEFON_SEGMENT_CACHE_MAX_MSG_MIB");
         const bool has_msg_ovr = (ms && ms[0] != '\0');
@@ -3452,6 +3637,9 @@ void NemoChonkHttpServer::stop() {
     batch_cohorts_.notify_all();
     stop_hetero_batch_runner();
     stop_opticpak_warmup();
+    if (pro7_async_vision_) {
+        pro7_async_vision_->stop();
+    }
     live_monitor_.notify_stop();
     gpu_telemetry_.stop();
     if (void* p = svr_ptr_.load(std::memory_order_acquire)) {
@@ -3850,6 +4038,14 @@ struct ServerHeteroBackend {
         return engine_hetero_slot_cap(owner_engine(), owner_effective_max_ctx());
     }
 
+    int slot_hot_vram_cap() const noexcept {
+        return owner_engine().slot_hot_vram_cap();
+    }
+
+    bool batch_host_2mib_spill_ready() const noexcept {
+        return owner_engine().batch_host_2mib_spill_ready();
+    }
+
     int vocab_size() const noexcept {
         return owner_engine().config().vocab_size;
     }
@@ -4060,6 +4256,12 @@ public:
     batch_cow::BatchCowPrefixStats batch_cow_prefix_stats() const noexcept {
         return runner_.batch_cow_prefix_stats();
     }
+    void active_lora_cohort_snapshot(bool& out_locked, std::string& out_stack_id) const {
+        runner_.active_lora_cohort_snapshot(out_locked, out_stack_id);
+    }
+    Base::BatchUnlockRuntimeStats batch_unlock_stats() const noexcept {
+        return runner_.batch_unlock_stats();
+    }
 
 private:
     ServerHeteroBackend backend_;
@@ -4086,6 +4288,7 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.studio_mode = hetero_studio_batch_enabled_;
         opt.b4_studio_turbo = b4_studio_turbo_enabled_;
         opt.batch_shared_cow_prefix = batch_shared_cow_prefix_enabled_;
+        opt.batch_hugepage_and_unlock = batch_hugepage_and_unlock_enabled_;
         if (opt.slot_cap < 2) return nullptr;
         hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
         hetero_runner_->start();
@@ -4134,7 +4337,38 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     const bool has_tools = (tools.is_array() && !tools.empty());
     const bool forced_tool = !forced_tool_name.empty();
     const bool clm_res_active = (clm_ && cfg_.clm_residual_enabled);
+    std::string req_lora_stack_id;
     if (hetero_studio_batch_enabled_) {
+        const auto cur_lora = engine_.active_runtime_lora_snapshot();
+        const std::string eff_adapter = params.lora_adapter.empty() ? cur_lora.name : params.lora_adapter;
+        const int eff_phase = (params.lora_phase_override >= 0)
+            ? params.lora_phase_override
+            : static_cast<int>(eff_adapter.empty()
+                                   ? LoRAPhaseGate::All
+                                   : (eff_adapter == cur_lora.name
+                                          ? cur_lora.phase
+                                          : engine_.runtime_lora_phase_gate(eff_adapter)));
+        req_lora_stack_id = batch_unlock::make_canonical_lora_stack_id(eff_adapter, eff_phase);
+        bool cohort_locked = false;
+        std::string cohort_stack_id;
+        if (batch_hugepage_and_unlock_enabled_) {
+            // Fail closed to solo if the request needs a different LoRA adapter than what is
+            // currently loaded on the GPU (never swap GPU LoRA weights mid-batch!).
+            if (!params.lora_adapter.empty() &&
+                (params.lora_adapter != cur_lora.name ||
+                 (params.lora_phase_override >= 0 &&
+                  params.lora_phase_override != static_cast<int>(cur_lora.phase)))) {
+                return reject("divergent_lora_stack");
+            }
+            std::shared_ptr<HeteroBatchRunner> cur_r;
+            {
+                std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                cur_r = hetero_runner_;
+            }
+            if (cur_r) {
+                cur_r->active_lora_cohort_snapshot(cohort_locked, cohort_stack_id);
+            }
+        }
         const bool lora_blocks = b4_studio_turbo_enabled_
             ? engine_.has_active_runtime_lora()
             : engine_.has_any_runtime_lora();
@@ -4142,7 +4376,11 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             params, prompt_ids.size(), forced_tool,
             lora_blocks, engine_.has_decensor_loaded(), clm_res_active,
             engine_batch_decensor_per_row_supported(engine_),
-            /*allow_advisory_cache_breakpoints=*/b4_studio_turbo_enabled_);
+            /*allow_advisory_cache_breakpoints=*/b4_studio_turbo_enabled_,
+            /*batch_unlock_enabled=*/batch_hugepage_and_unlock_enabled_,
+            req_lora_stack_id,
+            cohort_locked,
+            cohort_stack_id);
         if (studio_rej[0] != '\0') return reject(studio_rej);
     } else {
         if (!engine_.batch_slab_mode() || engine_.max_batch_slots() < 2 ||
@@ -4212,6 +4450,25 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         client_name, is_anthropic, prompt_ids, params.session_id);
     req.effort_plan = hetero_plan;
     req.banned_tok = banned_tok;
+    req.banned_tok2 = banned_tok2;
+    req.eos_id = static_cast<int32_t>(tok_.eos_token_id());
+    if (batch_hugepage_and_unlock_enabled_) {
+        req.lora_stack_id = req_lora_stack_id;
+        if (params.response_format.active() && constrained_grammar_enabled()) {
+            auto rag = std::make_shared<ReasoningAwareGrammar>();
+            rag->configure(
+                params.response_format,
+                ensure_grammar_vocab(),
+                params.start_in_think,
+                tok_.think_open_id(),
+                tok_.think_close_id());
+            if (rag->has_grammar()) {
+                req.grammar_hooks.should_mask  = [rag]() noexcept { return rag->should_mask(); };
+                req.grammar_hooks.current_mask = [rag]() { return rag->current_mask(); };
+                req.grammar_hooks.observe      = [rag](int64_t tid) { rag->observe(tid); };
+            }
+        }
+    }
     req.bias_ids = std::move(bias_ids);
     req.bias_vals = std::move(bias_vals);
     req.think_enabled = tb.enabled;
@@ -5323,6 +5580,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     build_base_logit_bias(params.logit_bias, V, banned_tok, banned_tok2, base_bias_ids, base_bias_vals);
     std::vector<int32_t> step_bias_ids;
     std::vector<float>   step_bias_vals;
+    // Wave-99 Patch 01 (Invention AW / AK5b): optional 1-step junction token ban (-1 = inactive).
+    int32_t sprt_junction_ban_tok = -1;
+    float   sprt_last_accept_rate = -1.0f;
 
     std::unordered_map<int32_t, int32_t> pen_idx_map;
     std::vector<int32_t> pen_ids;
@@ -5388,11 +5648,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         sp.num_penalty_tokens = static_cast<int>(pen_ids.size());
 
         const bool add_nowait = nowait.active_now(in_think_now, think_used_now, think_limit_now);
-        if (add_nowait) {
+        const bool add_sprt_jban = (sprt_junction_ban_tok >= 0 && sprt_junction_ban_tok < V);
+        if (add_nowait || add_sprt_jban) {
             step_bias_ids = base_bias_ids;
             step_bias_vals = base_bias_vals;
-            nowait.append_active_biases(in_think_now, think_used_now, think_limit_now, V, banned_tok,
-                                        step_bias_ids, step_bias_vals);
+            if (add_nowait) {
+                nowait.append_active_biases(in_think_now, think_used_now, think_limit_now, V, banned_tok,
+                                            step_bias_ids, step_bias_vals);
+            }
+            if (add_sprt_jban &&
+                sprt_junction_ban_tok != banned_tok &&
+                sprt_junction_ban_tok != banned_tok2) {
+                step_bias_ids.push_back(sprt_junction_ban_tok);
+                step_bias_vals.push_back(-1.0e9f);
+            }
             sp.logit_bias_ids = step_bias_ids.empty() ? nullptr : step_bias_ids.data();
             sp.logit_bias_vals = step_bias_vals.empty() ? nullptr : step_bias_vals.data();
             sp.num_logit_bias = static_cast<int>(step_bias_ids.size());
@@ -5620,6 +5889,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     std::string think_loop_reason;
     const bool sa_hcb_enabled = !rag.has_grammar() && resolve_sa_hcb_antiloop_from_env();
     hf::nemochonk::sa_hcb::SaHcbDetector sa_hcb_detector;
+    const bool sprt_bt_enabled = !rag.has_grammar() && resolve_sprt_latent_backtrack_from_env();
+    hf::nemochonk::sprt_backtrack::SprtLatentBacktrackDetector sprt_bt_detector;
+    if (sprt_bt_enabled) {
+        hf::nemochonk::sprt_backtrack::SprtBacktrackConfig scfg{};
+        scfg.enabled = true;
+        scfg.checkpoint_stride = resolve_sprt_checkpoint_stride_from_env();
+        sprt_bt_detector.configure(scfg);
+    }
+    const bool uam_tree_a3b2_enabled = resolve_uam_tree_a3b2_from_env();
+    bool uam_wss_moe_enabled = false;
+    float uam_wss_moe_eps = 0.0f;
+    if (uam_tree_a3b2_enabled) {
+        resolve_wss_moe_singleton_from_env(uam_wss_moe_enabled, uam_wss_moe_eps);
+    }
     if (content_loop_guard_enabled && think_budget.enabled) {
         think_budget.ensure_early_close_tokens(tok_);
     }
@@ -5796,7 +6079,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             think_loop_anchor_tried = false;
             think_loop_reason.clear();
             if (sa_hcb_enabled) sa_hcb_detector.reset();
+            if (sprt_bt_enabled) {
+                sprt_bt_detector.reset(static_cast<int32_t>(engine_.current_seq_len()));
+                sprt_junction_ban_tok = -1;
+            }
         } else if (was_in_think_before_obs && !think_budget.in_think) {
+            sprt_junction_ban_tok = -1;
             if (engine_.gdp_spectral_anchor_armed()) {
                 engine_.disarm_gdp_spectral_anchor();
             }
@@ -5860,6 +6148,66 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             live_turn_seq,
                             std::string("sa_hcb:") + hf::nemochonk::sa_hcb::trigger_layer_name(sa_act.layer),
                             {}, /*alert=*/false);
+                    }
+                }
+            }
+            if (sprt_bt_enabled && !persistent_ctrl.in_cue_injection &&
+                !think_loop_recovered &&
+                tok_id != tok_.think_open_id() && tok_id != tok_.think_close_id()) {
+                const int32_t cur_seq_pos = static_cast<int32_t>(engine_.current_seq_len());
+                const float d0_p = std::clamp(engine_.last_draft_d0_prob(), 0.0f, 1.0f);
+                const float aq_risk_est = (d0_p > 0.0f) ? (1.0f - d0_p) : 0.35f;
+                const float mtp_ent_est = (engine_.v4_prev_draft_entropy_count() > 0 &&
+                                           engine_.v4_prev_draft_entropies() != nullptr)
+                    ? engine_.v4_prev_draft_entropies()[0]
+                    : ((d0_p > 1e-4f) ? -std::log(d0_p) : 1.5f);
+                const auto& t2 = engine_.last_draft_top2();
+                const float mtp_mar_est = (t2.finite_valid() && t2.p2 > 1e-6f)
+                    ? std::max(0.0f, std::log(std::max(t2.p1, 1e-6f) / t2.p2))
+                    : ((d0_p > 0.0f) ? (3.0f * d0_p) : 1.5f);
+                const auto sprt_act = sprt_bt_detector.observe_token(
+                    static_cast<int32_t>(tok_id),
+                    piece,
+                    cur_seq_pos,
+                    aq_risk_est,
+                    mtp_ent_est,
+                    mtp_mar_est,
+                    sprt_last_accept_rate);
+                if (sprt_act.checkpoint_evaluated && !sprt_act.nan_rejected) {
+                    sprt_checkpoints_.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (sprt_act.progress_vetoed) {
+                    sprt_progress_vetoes_.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (sprt_act.livelock_capped) {
+                    sprt_livelock_caps_.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (sprt_act.trigger) {
+                    sprt_triggers_.fetch_add(1, std::memory_order_relaxed);
+                    if (engine_.gdp_spectral_anchor_enabled()) {
+                        (void)engine_.arm_gdp_spectral_anchor(engine_.gdp_spectral_anchor_pulse_steps());
+                    }
+                    int32_t mask_lo = -1, mask_hi = -1;
+                    const int32_t span = std::max<int32_t>(1, cur_seq_pos - sprt_act.rollback_target_pos);
+                    if (sprt_act.rollback_target_pos >= 0 &&
+                        hf::nemochonk::sa_hcb::compute_dsa_cycle_span_mask(
+                            sprt_act.rollback_target_pos, std::min<int32_t>(span, 32), cur_seq_pos,
+                            mask_lo, mask_hi)) {
+                        engine_.set_dsa_cycle_span_mask(
+                            mask_lo, mask_hi, hf::nemochonk::sa_hcb::kDefaultMaskSteps);
+                    }
+                    if (sprt_act.rollback_target_pos >= 0 && engine_.ak5_gdp3_ring_enabled()) {
+                        if (engine_.ak5_rollback_gdp3_to_pre_loop(sprt_act.rollback_target_pos)) {
+                            sprt_ak5_rollbacks_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    if (sprt_act.junction_banned_token >= 0 && sprt_act.junction_banned_token < V) {
+                        sprt_junction_ban_tok = sprt_act.junction_banned_token;
+                        sprt_junction_bans_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (live_turn_seq > 0) {
+                        live_monitor_.record_loop_guard(
+                            live_turn_seq, "sprt_latent_backtrack", {}, /*alert=*/false);
                     }
                 }
             }
@@ -6435,7 +6783,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             rag.can_speculate() &&
             !params.return_logprobs && !deepconf_active;
         const bool step_nowait = nowait.active_now(think_budget.in_think, think_budget.used, think_budget.limit);
-        const bool step_greedy_fast = base_greedy_fast_path && !step_nowait && !step_grammar;
+        const bool step_sprt_junction_ban = (sprt_junction_ban_tok >= 0 && sprt_junction_ban_tok < V);
+        const bool step_greedy_fast = base_greedy_fast_path && !step_nowait && !step_grammar && !step_sprt_junction_ban;
         specdepth::SpecDepthDecision sd_dec{};
         auto count_specdepth_route = [&](specdepth::SpecDepthRoute r) noexcept {
             switch (r) {
@@ -6462,7 +6811,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             think_headroom - 1});
 
         bool clm_residual_here = false;
-        if (can_clm_residual && history.size() >= kClmMinSuffixLen) {
+        if (can_clm_residual && !step_sprt_junction_ban && history.size() >= kClmMinSuffixLen) {
             int32_t rctx[kClmMaxSuffixLen] = {};
             const size_t rlen = std::min<size_t>(kClmMaxSuffixLen, history.size());
             const size_t rbase = history.size() - rlen;
@@ -6542,7 +6891,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 force_tool.active(),
                 clm_residual_here,
                 has_penalties || !params.logit_bias.empty(),
-                persistent_enabled || sd_persistent || step_nowait,
+                persistent_enabled || sd_persistent || step_nowait || step_sprt_junction_ban,
                 think_loop_force_close || think_budget.due()) &&
             early_exit.entropy_think_exit <= 0.0f &&
             eng_vcap >= hf::nemochonk::hsr::kMinK1 &&
@@ -6588,15 +6937,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 bool verify_chunk(
                     int64_t pending_tok, const int64_t* drafts, int chunk_k,
                     float /*temp*/, uint64_t verify_round_seed, const uint64_t* /*step_seeds*/,
-                    int /*step_offset*/, int& out_accepted, int64_t& out_next_tok)
+                    int step_offset, int& out_accepted, int64_t& out_next_tok)
                 {
+                    // W99-Carbon-2 P1-2: mix step_offset into sp_v.rng_seed via chunk-aligned seed
+                    // derivation so draft_step(j, m=0) and verify_chunk(step_offset, r = j - step_offset)
+                    // evaluate bit-identical sampler_hash_gumbel keys with zero cross-chunk seed reuse.
+                    const uint64_t chunk_seed =
+                        hf::nemochonk::hsr::hsr_derive_chunk_round_seed(verify_round_seed, step_offset);
                     if (chunk_k <= 0 || drafts == nullptr) {
                         if (greedy) {
                             out_next_tok = static_cast<int64_t>(
                                 eng.eval_step(pending_tok, eng.current_seq_len(), /*return_logits=*/false));
                         } else {
                             NemoChonkSampleParams sp_v = base_sp;
-                            sp_v.rng_seed = verify_round_seed;
+                            sp_v.rng_seed = chunk_seed;
                             out_next_tok = static_cast<int64_t>(
                                 eng.eval_step_sampled(pending_tok, eng.current_seq_len(), sp_v, /*top_logprobs=*/0));
                         }
@@ -6610,7 +6964,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         out_next_tok = vr.next_token;
                     } else {
                         NemoChonkSampleParams sp_v = base_sp;
-                        sp_v.rng_seed = verify_round_seed;
+                        sp_v.rng_seed = chunk_seed;
                         const auto vr = eng.verify_draft_tokens_sampled(
                             pending_tok, drafts, chunk_k, sp_v, /*return_logits=*/false, /*top_logprobs=*/0);
                         out_accepted = vr.accepted;
@@ -6765,7 +7119,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
         }
 
-        if (!force_tool.active() && (!step_grammar || step_spec_grammar) && !clm_residual_here &&
+        if (!force_tool.active() && !step_sprt_junction_ban && (!step_grammar || step_spec_grammar) && !clm_residual_here &&
             spec_logprobs_ok &&
             max_dk >= 1 && (can_mtp || can_ngram || can_gaad || can_clm_spec)) {
             int32_t draft_buf[kMaxSpecDraft] = {};
@@ -8000,11 +8354,38 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (step_greedy_fast) {
                     bool used_tree2 = false;
                     if (ran_mtp_this_step && !step_spec_grammar && !deepconf_rows_wanted) {
-                        const int tree_cap_m = std::min(eff_verify_k + 1, hf::m56::m56_fast_path_enabled() ? 6 : 5);
-                        vr = engine_try_verify_dh16_tree2(
-                            engine_, next_tok, draft_buf, dk, tree_cap_m,
-                            sam_branch_enabled ? &token_sam : nullptr, history,
-                            trim_draft_barrier, verify_return_logits, verify_topk_lp, used_tree2);
+                        if (uam_tree_a3b2_enabled) {
+                            uam_tree_a3b2_attempts_.fetch_add(1, std::memory_order_relaxed);
+                            bool uam_gate_rej = false;
+                            int uam_win_br = 0;
+                            vr = engine_try_verify_uam_tree_a3b2(
+                                engine_, uam_tree_a3b2_enabled, uam_wss_moe_enabled, uam_wss_moe_eps,
+                                use_evict_planner ? &evict_planner : nullptr,
+                                next_tok, draft_buf, dk,
+                                sam_branch_enabled ? &token_sam : nullptr, history,
+                                trim_draft_barrier, verify_return_logits, verify_topk_lp,
+                                used_tree2, uam_gate_rej, uam_win_br);
+                            if (used_tree2) {
+                                uam_tree_a3b2_used_.fetch_add(1, std::memory_order_relaxed);
+                                uam_tree_a3b2_accepted_tokens_.fetch_add(
+                                    static_cast<uint64_t>(std::max(0, vr.n_accepted)),
+                                    std::memory_order_relaxed);
+                                if (uam_win_br == 1) {
+                                    uam_tree_a3b2_branch_a_wins_.fetch_add(1, std::memory_order_relaxed);
+                                } else if (uam_win_br == 2) {
+                                    uam_tree_a3b2_branch_b_wins_.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            } else if (uam_gate_rej) {
+                                uam_tree_a3b2_gate_rejects_.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                        if (!used_tree2) {
+                            const int tree_cap_m = std::min(eff_verify_k + 1, hf::m56::m56_fast_path_enabled() ? 6 : 5);
+                            vr = engine_try_verify_dh16_tree2(
+                                engine_, next_tok, draft_buf, dk, tree_cap_m,
+                                sam_branch_enabled ? &token_sam : nullptr, history,
+                                trim_draft_barrier, verify_return_logits, verify_topk_lp, used_tree2);
+                        }
                     }
                     if (!used_tree2) {
                         std::optional<NemoChonkEngine::ScopedSpecDepthOverride> sd_ov;
@@ -8169,6 +8550,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (ran_mtp_this_step) {
                     const int obs_dk = (used_hybrid_ext && mtp_pre_ext_dk > 0) ? mtp_pre_ext_dk : dk;
                     const int obs_acc = std::min(vr.n_accepted, obs_dk);
+                    if (sprt_bt_enabled && obs_dk > 0) {
+                        sprt_last_accept_rate = static_cast<float>(obs_acc) / static_cast<float>(obs_dk);
+                    }
                     if (adaptive_mtp_k_active) {
                         (void)adaptive_mtp_ctrl.observe_verify_step(obs_dk, obs_acc);
                     }
@@ -8444,7 +8828,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         bool clm_override_fired = false;
         int32_t clm_target_tok = -1;
         float clm_delta = 0.0f;
-        if (can_clm_residual && history.size() >= kClmMinSuffixLen) {
+        if (can_clm_residual && !step_sprt_junction_ban && history.size() >= kClmMinSuffixLen) {
             int32_t clm_ctx[kClmMaxSuffixLen] = {};
             const size_t clm_ctx_len = std::min<size_t>(kClmMaxSuffixLen, history.size());
             const size_t clm_base = history.size() - clm_ctx_len;
@@ -8569,15 +8953,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         } else if (params.return_logprobs) {
             (void)engine_.eval_step(static_cast<int32_t>(next_tok), pos, /*return_logits=*/true);
             observe_think_brake_from_host_logits(engine_.host_logits());
-            if (step_nowait) {
+            if (step_nowait || step_sprt_junction_ban) {
                 NemoChonkGenParams tmp_params = params;
-                std::vector<int32_t> nw_ids;
-                std::vector<float> nw_vals;
-                nowait.append_active_biases(
-                    think_budget.in_think, think_budget.used, think_budget.limit,
-                    V, banned_tok, nw_ids, nw_vals);
-                for (size_t i = 0; i < nw_ids.size(); ++i) {
-                    tmp_params.logit_bias[nw_ids[i]] += nw_vals[i];
+                if (step_nowait) {
+                    std::vector<int32_t> nw_ids;
+                    std::vector<float> nw_vals;
+                    nowait.append_active_biases(
+                        think_budget.in_think, think_budget.used, think_budget.limit,
+                        V, banned_tok, nw_ids, nw_vals);
+                    for (size_t i = 0; i < nw_ids.size(); ++i) {
+                        tmp_params.logit_bias[nw_ids[i]] += nw_vals[i];
+                    }
+                }
+                if (step_sprt_junction_ban) {
+                    tmp_params.logit_bias[sprt_junction_ban_tok] = -1.0e9f;
                 }
                 next_tok = static_cast<int64_t>(
                     sample_logits(engine_.host_logits(), V, tmp_params, res.gen_ids, rng_state, banned_tok, banned_tok2));
@@ -8609,6 +8998,10 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     has_pending_dc_lp = false;
                 }
             }
+        }
+        if (step_sprt_junction_ban) {
+            // AK5b 1-step junction ban consumed on this pivot step.
+            sprt_junction_ban_tok = -1;
         }
         if (use_evict_planner && !clm_eval_ran && !step_grammar) {
             // P2-4: Skip host-sampling grammar/CLM-residual steps so they don't skew T_m1.
@@ -10821,6 +11214,77 @@ void NemoChonkHttpServer::run() {
                     {"blocks_freed", bc.blocks_freed}
                 };
             }()},
+            {"pro7_async_vision", [&]() -> nlohmann::json {
+                const pro7_async_vision::Pro7AsyncVisionStats st = pro7_async_vision_
+                    ? pro7_async_vision_->stats()
+                    : pro7_async_vision::Pro7AsyncVisionStats{};
+                return {
+                    {"enabled", st.enabled},
+                    {"connected", st.connected},
+                    {"canary_tripped", st.canary_tripped},
+                    {"submitted", st.submitted},
+                    {"completed", st.completed},
+                    {"consumed", st.consumed},
+                    {"fallback_xtx", st.fallback_xtx},
+                    {"rejected_sync_hard_kill", st.rejected_sync_hard_kill},
+                    {"rejected_w8a8_hard_kill", st.rejected_w8a8_hard_kill},
+                    {"rejected_queue_full", st.rejected_queue_full},
+                    {"rejected_disconnected", st.rejected_disconnected},
+                    {"timeouts", st.timeouts},
+                    {"in_flight", st.in_flight},
+                    {"permanent_xtx_vram_bytes", st.permanent_xtx_vram_bytes},
+                    {"avg_pro7_exec_ms", st.avg_pro7_exec_ms},
+                    {"avg_xtx_wait_stall_ms", st.avg_xtx_wait_stall_ms},
+                    {"est_return_dma_756_ms", st.est_return_dma_756_ms},
+                    {"est_return_dma_644_ms", st.est_return_dma_644_ms},
+                    {"hbm2_partition", {
+                        {"ok", st.hbm2_plan.ok},
+                        {"total_mib", st.hbm2_plan.total_hbm2_bytes / pro7_async_vision::kMiB},
+                        {"vit_weights_exact_bytes", st.hbm2_plan.vit_weights_exact_bytes},
+                        {"vit_weights_budget_mib", st.hbm2_plan.vit_weights_budget_bytes / pro7_async_vision::kMiB},
+                        {"vit_scratch_mib", st.hbm2_plan.vit_scratch_bytes / pro7_async_vision::kMiB},
+                        {"rocm_driver_reserve_mib", st.hbm2_plan.rocm_driver_reserve_bytes / pro7_async_vision::kMiB},
+                        {"post_vit_available_mib", st.hbm2_plan.post_vit_available_bytes / pro7_async_vision::kMiB},
+                        {"max_dsa_kv_tokens_full", st.hbm2_plan.max_dsa_kv_tokens_full},
+                        {"max_dsa_kv_tokens_pure", st.hbm2_plan.max_dsa_kv_tokens_pure}
+                    }},
+                    {"shadow_kl_canary", {
+                        {"samples", st.canary.samples},
+                        {"passes", st.canary.passes},
+                        {"failures", st.canary.failures},
+                        {"nan_inf_events", st.canary.nan_inf_events},
+                        {"last_mean_cos", st.canary.last_mean_cos},
+                        {"min_observed_cos", st.canary.min_observed_cos},
+                        {"last_kl_div", st.canary.last_kl_div},
+                        {"max_observed_kl_div", st.canary.max_observed_kl_div},
+                        {"auto_disabled_by_canary", st.canary.auto_disabled_by_canary}
+                    }}
+                };
+            }()},
+            {"batch_unlock", [&]() -> nlohmann::json {
+                HeteroBatchRunner::Base::BatchUnlockRuntimeStats rs{};
+                rs.enabled = batch_hugepage_and_unlock_enabled_;
+                std::shared_ptr<HeteroBatchRunner> r;
+                {
+                    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                    r = hetero_runner_;
+                }
+                if (r) rs = r->batch_unlock_stats();
+                return {
+                    {"enabled", engine_.batch_hugepage_and_unlock() || batch_hugepage_and_unlock_enabled_},
+                    {"max_slot_tokens_cfg", engine_.batch_max_slot_tokens()},
+                    {"effective_slot_cap", engine_hetero_slot_cap(engine_, effective_max_ctx())},
+                    {"slot_hot_vram_cap", engine_.slot_hot_vram_cap()},
+                    {"hugepage_partition_ok", engine_.batch_hugepage_partition_ok()},
+                    {"host_2mib_spill_ready", engine_.batch_host_2mib_spill_ready()},
+                    {"multislot_host_spills", engine_.batch_multislot_host_spills()},
+                    {"engine_spill_backpressure", engine_.batch_spill_backpressure_count()},
+                    {"shared_lora_admits", rs.shared_lora_admits},
+                    {"divergent_lora_rejects", rs.divergent_lora_rejects},
+                    {"grammar_masked_steps", rs.grammar_masked_steps},
+                    {"admission_spill_backpressure_rejects", rs.spill_backpressure_rejects}
+                };
+            }()},
             {"sa_hcb", {
                 {"enabled", resolve_sa_hcb_antiloop_from_env()},
                 {"triggers", sa_hcb_triggers_.load(std::memory_order_relaxed)},
@@ -10867,6 +11331,32 @@ void NemoChonkHttpServer::run() {
                     {"remote_timeouts", p7.remote_timeouts},
                     {"fallback_count", p7.fallback_count},
                     {"avg_rtt_us", p7.avg_rtt_us}
+                };
+            }()},
+            {"sprt_backtrack", {
+                {"enabled", resolve_sprt_latent_backtrack_from_env()},
+                {"checkpoint_stride", resolve_sprt_checkpoint_stride_from_env()},
+                {"checkpoints", sprt_checkpoints_.load(std::memory_order_relaxed)},
+                {"triggers", sprt_triggers_.load(std::memory_order_relaxed)},
+                {"ak5_rollbacks", sprt_ak5_rollbacks_.load(std::memory_order_relaxed)},
+                {"progress_vetoes", sprt_progress_vetoes_.load(std::memory_order_relaxed)},
+                {"livelock_caps", sprt_livelock_caps_.load(std::memory_order_relaxed)},
+                {"junction_bans", sprt_junction_bans_.load(std::memory_order_relaxed)}
+            }},
+            {"uam_tree_a3b2", [&]() -> nlohmann::json {
+                bool wss_on = false;
+                float wss_eps = 0.0f;
+                resolve_wss_moe_singleton_from_env(wss_on, wss_eps);
+                return nlohmann::json{
+                    {"enabled", resolve_uam_tree_a3b2_from_env()},
+                    {"wss_moe_active", wss_on},
+                    {"wss_moe_eps", wss_eps},
+                    {"attempts", uam_tree_a3b2_attempts_.load(std::memory_order_relaxed)},
+                    {"used", uam_tree_a3b2_used_.load(std::memory_order_relaxed)},
+                    {"branch_a_wins", uam_tree_a3b2_branch_a_wins_.load(std::memory_order_relaxed)},
+                    {"branch_b_wins", uam_tree_a3b2_branch_b_wins_.load(std::memory_order_relaxed)},
+                    {"accepted_tokens", uam_tree_a3b2_accepted_tokens_.load(std::memory_order_relaxed)},
+                    {"gate_rejects", uam_tree_a3b2_gate_rejects_.load(std::memory_order_relaxed)}
                 };
             }()},
             {"specsplice", {
@@ -11867,7 +12357,9 @@ void NemoChonkHttpServer::run() {
                     bool enc_cancelled = false;
                     if (!encode_vision_images_lru_first(
                             engine_, turn_gate_, warm_vis.raw_images, prio, warm_cancel,
-                            enc_imgs, gpu_enc, cache_hits, enc_ms, eerr, enc_cancelled)) {
+                            enc_imgs, gpu_enc, cache_hits, enc_ms, eerr, enc_cancelled,
+                            pro7_async_vision_.get(),
+                            pro7_async_vision::OverlapContext::PlaywrightPrefetch)) {
                         if (enc_cancelled) {
                             cancelled_.fetch_add(1);
                             res.status = 409;
@@ -11942,7 +12434,9 @@ void NemoChonkHttpServer::run() {
                     bool enc_cancelled = false;
                     if (!encode_vision_images_lru_first(
                             engine_, turn_gate_, warm_vis.raw_images, prio, warm_cancel,
-                            enc_imgs, gpu_enc, cache_hits, enc_ms, eerr, enc_cancelled)) {
+                            enc_imgs, gpu_enc, cache_hits, enc_ms, eerr, enc_cancelled,
+                            pro7_async_vision_.get(),
+                            pro7_async_vision::OverlapContext::PlaywrightPrefetch)) {
                         if (enc_cancelled) {
                             cancelled_.fetch_add(1);
                             res.status = 409;
@@ -12169,9 +12663,24 @@ void NemoChonkHttpServer::run() {
             double total_enc_ms = 0.0;
             std::string eerr;
             bool enc_cancelled = false;
+            const auto pro7_ctx_chat = [&]() {
+                std::shared_ptr<HeteroBatchRunner> r;
+                {
+                    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                    r = hetero_runner_;
+                }
+                if (r && r->active_slot_count() > 0) {
+                    return pro7_async_vision::OverlapContext::BatchB4Concurrent;
+                }
+                if (busy_.load(std::memory_order_relaxed)) {
+                    return pro7_async_vision::OverlapContext::ActiveXtxTextDecode;
+                }
+                return pro7_async_vision::OverlapContext::SyncSingleFrameBlocking;
+            }();
             if (!encode_vision_images_lru_first(
                     engine_, turn_gate_, vision_ext.raw_images, enc_prio, enc_cancel,
-                    enc_imgs, gpu_enc, cache_hits, total_enc_ms, eerr, enc_cancelled)) {
+                    enc_imgs, gpu_enc, cache_hits, total_enc_ms, eerr, enc_cancelled,
+                    pro7_async_vision_.get(), pro7_ctx_chat)) {
                 if (enc_cancelled) {
                     cancelled_.fetch_add(1);
                     res.status = 503;
@@ -13068,9 +13577,24 @@ void NemoChonkHttpServer::run() {
             double total_enc_ms = 0.0;
             std::string eerr;
             bool enc_cancelled = false;
+            const auto pro7_ctx_anth = [&]() {
+                std::shared_ptr<HeteroBatchRunner> r;
+                {
+                    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                    r = hetero_runner_;
+                }
+                if (r && r->active_slot_count() > 0) {
+                    return pro7_async_vision::OverlapContext::BatchB4Concurrent;
+                }
+                if (busy_.load(std::memory_order_relaxed)) {
+                    return pro7_async_vision::OverlapContext::ActiveXtxTextDecode;
+                }
+                return pro7_async_vision::OverlapContext::SyncSingleFrameBlocking;
+            }();
             if (!encode_vision_images_lru_first(
                     engine_, turn_gate_, anth_vis.raw_images, enc_prio, enc_cancel,
-                    enc_imgs, gpu_enc, cache_hits, total_enc_ms, eerr, enc_cancelled)) {
+                    enc_imgs, gpu_enc, cache_hits, total_enc_ms, eerr, enc_cancelled,
+                    pro7_async_vision_.get(), pro7_ctx_anth)) {
                 if (enc_cancelled) {
                     cancelled_.fetch_add(1);
                     res.status = 503;

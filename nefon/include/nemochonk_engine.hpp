@@ -58,6 +58,7 @@ void launch_w80_cd_dab_fused(
 } // namespace hf::nemochonk::v4_speed
 #endif
 #include "nemochonk_v4_prefix_cache.hpp"
+#include "nemochonk_batch_unlock_policy.hpp"
 #include "nemochonk_agentic_ttft.hpp"
 #include "nemochonk_schnellspur.hpp"
 #include "nemochonk_dh16_token_recycling.hpp"
@@ -1421,17 +1422,24 @@ struct HugePagePinDecision {
     bool request_noncoherent = false;
 };
 
+inline constexpr int kHugePageBatchUnlockMaxSlots = 4;
+
 inline constexpr HugePagePinDecision resolve_hugepage_pin_policy(
     bool env_hugepage_pin,
     bool native_pin_active,
     bool is_native_linux,
     bool batch_slab_mode,
     int  max_batch_slots,
-    bool env_noncoherent) noexcept
+    bool env_noncoherent,
+    bool batch_hugepage_unlock = false) noexcept
 {
-    if (!env_hugepage_pin || !native_pin_active || !is_native_linux ||
-        batch_slab_mode || max_batch_slots > 1) {
+    if (!env_hugepage_pin || !native_pin_active || !is_native_linux || batch_slab_mode) {
         return HugePagePinDecision{false, false};
+    }
+    if (max_batch_slots > 1) {
+        if (!batch_hugepage_unlock || max_batch_slots > kHugePageBatchUnlockMaxSlots) {
+            return HugePagePinDecision{false, false};
+        }
     }
     return HugePagePinDecision{true, env_noncoherent};
 }
@@ -1554,6 +1562,17 @@ public:
     int slot_slab_cap() const noexcept { return slot_slab_cap_; }
     int slot_hot_vram_cap() const noexcept { return slot_hot_vram_cap_; }
     int pageable_slot_cap() const noexcept { return pageable_slot_cap_; }
+    bool batch_hugepage_and_unlock() const noexcept { return batch_hugepage_and_unlock_; }
+    int batch_max_slot_tokens() const noexcept { return batch_max_slot_tokens_; }
+    int batch_unlocked_slot_cap() const noexcept { return batch_unlocked_slot_cap_; }
+    bool batch_hugepage_partition_ok() const noexcept { return batch_hugepage_partition_ok_; }
+    bool batch_host_2mib_spill_ready() const noexcept {
+        return batch_hugepage_and_unlock_ && batch_hugepage_partition_ok_ &&
+               d_dsa_kv_pageable_ != nullptr && d_dsa_idx_k_pageable_ != nullptr &&
+               pageable_slot_cap_ > 0;
+    }
+    uint64_t batch_multislot_host_spills() const noexcept { return batch_multislot_host_spills_; }
+    uint64_t batch_spill_backpressure_count() const noexcept { return batch_spill_backpressure_count_; }
     bool batch_exact_suffix_merge() const noexcept { return batch_exact_suffix_merge_; }
     void prefill_into_slot(int slot, const int64_t* tokens, int count);
     void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok);
@@ -2458,12 +2477,28 @@ public:
     // Wave-97 T1: Horizon-Speculative Retrieval (HSR) & AK5 Host-RAM GDP3 Excision Ring (both default OFF).
     bool hsr_enabled() const noexcept { return hsr_enabled_; }
     bool hot_vram_tier_spilled() const noexcept { return hot_vram_tier_spilled_; }
+    bool hsr_needs_v4_gdp_banks() const noexcept {
+        return v4_loop_enabled_ && !v4_readonly_ghost_;
+    }
     bool hsr_eligible() const noexcept {
-        return hsr_enabled_ && hot_vram_tier_spilled_ && !batch_slab_mode_ &&
-               !ag_hybrid_sequence_tainted_ &&
-               mflashkv_gpu_enabled_ && !mflashkv_gpu_dirty_from_prefill_ &&
-               kv_mode_ == NemoChonkKvMode::K4V2 && dsa_kv_row_bytes_ == 256ULL &&
-               d_shared_big_ != nullptr && d_gdp_state_ != nullptr && d_gdp_conv_state_ != nullptr;
+        if (!hsr_enabled_ || !hot_vram_tier_spilled_ || batch_slab_mode_ ||
+            ag_hybrid_sequence_tainted_ ||
+            !mflashkv_gpu_enabled_ || mflashkv_gpu_dirty_from_prefill_ ||
+            kv_mode_ != NemoChonkKvMode::K4V2 || dsa_kv_row_bytes_ != 256ULL ||
+            d_shared_big_ == nullptr || d_gdp_state_ == nullptr || d_gdp_conv_state_ == nullptr) {
+            return false;
+        }
+        const bool need_v4 = hsr_needs_v4_gdp_banks();
+        if (need_v4 && (d_v4_gdp_state_ == nullptr || d_v4_gdp_conv_state_ == nullptr ||
+                        v4_gdp_state_stride_ == 0 || v4_gdp_conv_stride_ == 0)) {
+            return false;
+        }
+        const size_t v4_ssm_bytes = need_v4 ? (v4_gdp_state_stride_ * sizeof(float)) : 0ULL;
+        const size_t v4_conv_bytes = need_v4 ? (v4_gdp_conv_stride_ * sizeof(float)) : 0ULL;
+        return hf::nemochonk::hsr::plan_shared_big_gdp_snapshot_slice(
+            shared_big_elems_ * sizeof(float), 0ULL,
+            gdp_state_elems_ * sizeof(float), gdp_conv_elems_ * sizeof(float),
+            v4_ssm_bytes, v4_conv_bytes).valid;
     }
     bool hsr_vram_only_dsa_mode() const noexcept { return hsr_vram_only_dsa_mode_; }
     bool hsr_snapshot_valid() const noexcept { return hsr_snapshot_valid_; }
@@ -4026,6 +4061,12 @@ private:
     int slot_slab_cap_ = 0;
     int slot_hot_vram_cap_ = 0;
     int pageable_slot_cap_ = 0;
+    bool batch_hugepage_and_unlock_ = false;
+    int batch_max_slot_tokens_ = batch_unlock::kLegacySlotCapTokens;
+    int batch_unlocked_slot_cap_ = 0;
+    bool batch_hugepage_partition_ok_ = false;
+    uint64_t batch_multislot_host_spills_ = 0;
+    uint64_t batch_spill_backpressure_count_ = 0;
     uint64_t w49a_last_batch_reserve_bytes_ = 0;
     uint64_t w49a_last_arena_slack_bytes_ = 0;
     bool batch_exact_suffix_merge_ = false;
@@ -4589,6 +4630,7 @@ private:
     void rearm_hot_vram_tier_from_spilled();
     void maybe_spill_hot_tier_to_pageable(int needed_end);
     void spill_hot_tier_to_pageable(int valid_rows);
+    void spill_hot_tier_multislot_to_pageable();
     int psr_cap_ = 0;
     int psr_protect_ = 2;
     bool psr_strict_zero_ = false;

@@ -70,13 +70,41 @@ inline constexpr bool resolve_hsr_round_eligible_gate(
 // Exact bit-for-bit mirror of nemochonk_kernels.cuh::kSamplerRowMix.
 inline constexpr uint64_t kHsrSamplerRowMix = 0x517cc1b727220a95ULL;
 
+// Derives an independent per-chunk base seed for multi-chunk verify_chunk(step_offset).
+// For step_offset == 0 (single-pass or chunk 0), returns round_seed unchanged; for step_offset > 0,
+// mixes step_offset via splitmix64 so subsequent chunks never reuse Chunk 0's Gumbel noise (W99-Carbon-2 P1-2).
+inline constexpr uint64_t hsr_derive_chunk_round_seed(
+    uint64_t round_seed, int step_offset) noexcept
+{
+    return (step_offset <= 0)
+        ? round_seed
+        : splitmix64(round_seed ^
+                     (static_cast<uint64_t>(step_offset) * 0x9E3779B97F4A7C15ULL) ^
+                     0xA5A5A5A55A5A5A5AULL);
+}
+
 // Derives draft-step seed S_j so that a 1-row eval_step_sampled (local m=0) evaluates the
-// exact same Gumbel-Max field as row j of verify_draft_tokens_sampled(sp.rng_seed = round_seed):
-//   S_j ^ ((0 + 1) * kHsrSamplerRowMix) == round_seed ^ ((j + 1) * kHsrSamplerRowMix).
+// exact same Gumbel-Max field as row local_row of verify_draft_tokens_sampled(sp.rng_seed = chunk_seed):
+//   S_j ^ ((0 + 1) * kHsrSamplerRowMix) == chunk_seed ^ ((local_row + 1) * kHsrSamplerRowMix).
 inline constexpr uint64_t hsr_derive_step_seed(uint64_t round_seed, int step_idx) noexcept {
     return round_seed ^
            kHsrSamplerRowMix ^
            (static_cast<uint64_t>(step_idx + 1) * kHsrSamplerRowMix);
+}
+
+// Chunk-aligned coupled step seed for multi-chunk HSR verification (stride = max_verify_k + 1):
+// every step j is verified in chunk c = j / (max_verify_k + 1) at chunk_base = c * (max_verify_k + 1)
+// and local row r = j % (max_verify_k + 1). Both draft_step(m=0, seed=S_j) and verify_chunk(m=r,
+// seed=hsr_derive_chunk_round_seed(round_seed, chunk_base)) evaluate the exact same
+// sampler_hash_gumbel key with zero seed reuse across chunks.
+inline constexpr uint64_t hsr_derive_step_seed_chunked(
+    uint64_t round_seed, int step_idx, int max_verify_k) noexcept
+{
+    const int stride = (max_verify_k >= 1) ? (max_verify_k + 1) : 1;
+    const int chunk_base = (step_idx / stride) * stride;
+    const int local_row = step_idx % stride;
+    const uint64_t chunk_seed = hsr_derive_chunk_round_seed(round_seed, chunk_base);
+    return hsr_derive_step_seed(chunk_seed, local_row);
 }
 
 // Physical Box64/linear T_scan seed estimate (ms) used ONLY until the first real HSR round
@@ -178,13 +206,15 @@ inline HsrRoundResult run_hsr_macro_round(
     }
     res.k1_target = k1_eff;
 
-    // 1. Pre-draw deterministic per-step seeds S_0 .. S_{K_1^*} BEFORE drafting (zero DICE seed lag).
+    // 1. Pre-draw deterministic chunk-aligned per-step seeds S_0 .. S_{K_1^*} BEFORE drafting
+    //    (exact mirror of verify_chunk's per-chunk seed + row mix -> 100% coupled DICE across all chunks).
     const uint64_t seed_in = req.rng_state ? *req.rng_state : 0x9E3779B97F4A7C15ULL;
     const uint64_t round_seed = splitmix64(seed_in);
     if (req.rng_state) *req.rng_state = round_seed;
     res.round_seed = round_seed;
     for (int j = 0; j <= k1_eff; ++j) {
-        res.step_seeds[static_cast<size_t>(j)] = hsr_derive_step_seed(round_seed, j);
+        res.step_seeds[static_cast<size_t>(j)] =
+            hsr_derive_step_seed_chunked(round_seed, j, req.max_verify_k);
     }
 
     // 2. Snapshot exact GDP3 SSM+conv state into idle d_shared_big_ tail (~36 us, fail-closed).

@@ -873,7 +873,7 @@ public:
     // Stops and joins all worker threads cleanly (0 leaked threads/memory; idempotent).
     void stop() noexcept {
         if (!started_.exchange(false, std::memory_order_acq_rel)) return;
-        prefetch_abort_.store(true, std::memory_order_release);
+        prefetch_abort_.exchange(true, std::memory_order_seq_cst);
         stop_.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(wait_mtx_);
@@ -907,8 +907,9 @@ public:
             return false;
         }
         // Abort any prior in-flight prefetch and wait for CCD0 readers to release the buffer.
-        prefetch_abort_.store(true, std::memory_order_release);
-        while (active_prefetch_readers_.load(std::memory_order_acquire) != 0u) {
+        // Strict seq_cst Dekker handshake prevents x86-64 cross-CCD store-buffer reordering (W99-Carbon-2 P0-2).
+        prefetch_abort_.exchange(true, std::memory_order_seq_cst);
+        while (active_prefetch_readers_.load(std::memory_order_seq_cst) != 0u) {
             detail::cpu_pause_hint();
         }
 
@@ -923,7 +924,8 @@ public:
             }
         }
         if (prefetch_block_list_.empty()) {
-            prefetch_abort_.store(false, std::memory_order_release);
+            prefetch_payload_.count = 0;
+            // Keep prefetch_abort_ == true so no CCD0 worker enters execute_prefetch on an empty list.
             return false;
         }
 
@@ -943,8 +945,8 @@ public:
 
     // Cancels any active CCD0 temporal-lookahead prefetch and waits for release.
     void cancel_prefetch() noexcept {
-        prefetch_abort_.store(true, std::memory_order_release);
-        while (active_prefetch_readers_.load(std::memory_order_acquire) != 0u) {
+        prefetch_abort_.exchange(true, std::memory_order_seq_cst);
+        while (active_prefetch_readers_.load(std::memory_order_seq_cst) != 0u) {
             detail::cpu_pause_hint();
         }
     }
@@ -975,7 +977,7 @@ public:
             detail::cpu_pause_hint();
         }
         // Preempt any CCD0 lookahead prefetch immediately so all 14 cores join exact scoring.
-        prefetch_abort_.store(true, std::memory_order_release);
+        prefetch_abort_.exchange(true, std::memory_order_seq_cst);
 
         query_payload_.idx_k_base = idx_k_base;
         query_payload_.seq_len = seq_len;
@@ -1288,9 +1290,9 @@ private:
             if (is_ccd0 && !prefetch_abort_.load(std::memory_order_acquire)) {
                 const uint64_t cur_p = prefetch_gen_.load(std::memory_order_acquire);
                 if (cur_p != last_p) {
-                    active_prefetch_readers_.fetch_add(1, std::memory_order_acq_rel);
-                    // Re-check abort/gen after registering as a reader (race-free handshake).
-                    if (!prefetch_abort_.load(std::memory_order_acquire) &&
+                    active_prefetch_readers_.fetch_add(1, std::memory_order_seq_cst);
+                    // Re-check abort/gen after registering as a reader (strict seq_cst Dekker handshake).
+                    if (!prefetch_abort_.load(std::memory_order_seq_cst) &&
                         !stop_.load(std::memory_order_acquire) &&
                         prefetch_gen_.load(std::memory_order_acquire) == cur_p) {
                         last_p = cur_p;
