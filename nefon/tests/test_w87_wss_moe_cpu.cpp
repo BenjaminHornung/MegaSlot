@@ -98,8 +98,8 @@ void test_settings_registry() {
     check(s_prn != nullptr && std::string(s_prn->default_value) == "0",
           "NEFON_WSS_MOE_SINGLETON_PRUNE registered with default '0'");
     check(s_eps != nullptr && std::string(s_eps->default_value) == "0.05" &&
-              s_eps->has_range && s_eps->min_value == 0.0 && s_eps->max_value == 0.25,
-          "NEFON_WSS_MOE_SINGLETON_EPS registered default 0.05 clamped [0.0, 0.25]");
+              s_eps->has_range && s_eps->min_value == 0.0 && s_eps->max_value == 0.35,
+          "NEFON_WSS_MOE_SINGLETON_EPS registered default 0.05 clamped [0.0, 0.35]");
 }
 
 void test_fp16_bf16_conversions() {
@@ -343,12 +343,14 @@ void test_part2_adversarial_invariants() {
         check(st.pruned_slots == 0 && ids[1] == 1 && w[1] == 0.001f, "M=1 strictly untouched");
     }
 
-    // 3. eps <= 0 / NaN / clamp > 0.25 checks.
+    // 3. eps <= 0 / NaN / clamp > 0.35 checks.
     {
         check(clamp_singleton_eps(0.0f) == 0.0f, "clamp eps 0");
         check(clamp_singleton_eps(-0.1f) == 0.0f, "clamp eps negative -> 0");
         check(clamp_singleton_eps(std::numeric_limits<float>::quiet_NaN()) == 0.0f, "clamp eps NaN -> 0");
-        check(clamp_singleton_eps(0.50f) == 0.25f, "clamp eps 0.50 -> 0.25");
+        check(clamp_singleton_eps(0.30f) == 0.30f, "clamp eps 0.30 -> 0.30");
+        check(clamp_singleton_eps(0.35f) == 0.35f, "clamp eps 0.35 -> 0.35");
+        check(clamp_singleton_eps(0.50f) == 0.35f, "clamp eps 0.50 -> 0.35");
 
         int32_t ids[20] = {0,1,2,3,4,5,6,7,8,9, 10,11,12,13,14,15,16,17,18,19};
         float w[20];

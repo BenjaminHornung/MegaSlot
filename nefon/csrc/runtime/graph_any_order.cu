@@ -488,7 +488,7 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
 
     if (hipStreamBeginCapture(c.stream, hipStreamCaptureModeRelaxed) != hipSuccess) { (void)hipGetLastError(); return nullptr; }
     bool ok = true, open = false; // open: the last kernel had no barrier
-    int banks = 0;                // kernels since the last barrier that may use a counter bank
+    uint32_t bank_mask = 0u;      // bitset of counter banks live in the current open wave
     BankArgs ba;
     const auto fence = [&]() {
         if (!open) return;
@@ -505,13 +505,14 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
         const Recorded& r = *it.r;
         if (r.kind == Recorded::Kernel) {
             open = plan.barrier[k] == 0;
-            if (!open) banks = 0;
+            if (!open) bank_mask = 0u;
             const auto launch = [&](const void* fn, const dim3& grid, const dim3& block, void** args, size_t lds) {
                 return (open ? hipExtLaunchKernel(fn, grid, block, args, lds, c.stream, nullptr, nullptr, hipExtAnyOrderLaunch)
                              : __real_hipLaunchKernel(fn, grid, block, args, lds, c.stream)) == hipSuccess;
             };
             const auto export_kernel = [&](const void* fn, const dim3& grid, const dim3& block,
-                                           void* const* live_args, size_t lds, int bank_used, bool is_s1) {
+                                           void* const* live_args, size_t lds, int bank_used, bool is_s1,
+                                           uint8_t eff_barrier) {
                 if (c.export_out == nullptr) return;
                 const Known& kn = known_kernel(fn, c.stream);
                 const PlanItem& pi = final_items[fi];
@@ -525,7 +526,7 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
                 node.dynamic_lds_bytes = static_cast<uint32_t>(lds);
                 node.original_index = static_cast<uint32_t>(i);
                 node.level_order_index = static_cast<uint32_t>(k);
-                node.level_barrier = plan.barrier[k];
+                node.level_barrier = eff_barrier;
                 node.known_accesses = pi.known;
                 node.uses_globals = kn.sig.uses_globals;
                 node.is_lora_stage1 = is_s1;
@@ -556,15 +557,25 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
                 const void* s1_fn = stage1_kernel(lora);
                 const dim3 s1_grid(static_cast<unsigned>(lora.groups));
                 const dim3 s1_block(256);
-                export_kernel(s1_fn, s1_grid, s1_block, args, 0, 0, true);
+                export_kernel(s1_fn, s1_grid, s1_block, args, 0, 0, true, open ? 0u : 1u);
                 ok = launch(s1_fn, s1_grid, s1_block, args, 0);
             } else {
-                const int chosen_bank = banks > 0 ? bank_for(banks) : r.arg;
+                const Signature& sig = signature_of(r.fn, c.stream);
+                int chosen_bank = r.arg;
+                uint8_t eff_barrier = open ? 0u : 1u;
+                if (sig.bank_arg >= 0) {
+                    chosen_bank = assign_wave_bank(bank_mask, r.arg);
+                    if (chosen_bank < 0) {
+                        fence();
+                        bank_mask = 0u;
+                        eff_barrier = 1u;
+                        chosen_bank = assign_wave_bank(bank_mask, r.arg);
+                    }
+                }
                 const void* eff_fn = change[i].fn ? change[i].fn : r.fn;
-                void** args = ba.with(signature_of(r.fn, c.stream), it.p.kernelParams, chosen_bank, change[i]);
-                export_kernel(eff_fn, r.grid, r.block, args, r.bytes, chosen_bank, false);
+                void** args = ba.with(sig, it.p.kernelParams, chosen_bank, change[i]);
+                export_kernel(eff_fn, r.grid, r.block, args, r.bytes, chosen_bank, false, eff_barrier);
                 ok = launch(eff_fn, r.grid, r.block, args, r.bytes);
-                ++banks;
             }
         } else {
             if (c.export_out != nullptr) {
@@ -676,14 +687,24 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             const bool known = collect_accesses(sig, args, resolve, c.acc, w363_known(), kernel.demangled, mtp_known());
             const int own_bank = sig.bank_arg >= 0 ? *static_cast<const int*>(args[sig.bank_arg]) : 0;
             elide = c.group.admit(c.acc, known);
-            if (elide) args = ba.with(sig, args, bank_for(c.group.size() - 1));
+            int chosen_bank = own_bank;
+            if (sig.bank_arg >= 0) {
+                chosen_bank = c.group.claim_bank(own_bank);
+                if (chosen_bank < 0) {
+                    c.group.close();
+                    (void)c.group.admit(c.acc, known);
+                    elide = false;
+                    chosen_bank = c.group.claim_bank(own_bank);
+                }
+                if (elide || chosen_bank != own_bank) args = ba.with(sig, args, chosen_bank);
+            }
             c.last_elided = elide;
             ++g_stats.kernels;
             g_stats.elided += elide ? 1 : 0;
             g_stats.unknown += known ? 0 : 1;
             if (!known) { ++c.unknown; c.unknown_fn = fn; }
             if (c.sortable) {
-                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, own_bank,
+                c.rec.push_back(Recorded{Recorded::Kernel, fn, grid, block, sh, nullptr, nullptr, chosen_bank,
                                          kernel.role, kernel.update_kind, kernel.has_out1, kernel.has_out2,
                                          kernel.has_mode_stride, kernel.caps, kernel.lora});
                 c.items.push_back(PlanItem{known ? c.acc : std::vector<Access>{}, known,

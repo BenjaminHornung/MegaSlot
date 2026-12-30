@@ -3107,7 +3107,7 @@ void qsa_build_union8_kernel(
 
     auto insert_blk = [&](uint32_t blk, uint32_t qbit) {
         uint32_t slot = (blk * 2654435761u) & HT_MASK;
-        while (true) {
+        for (uint32_t probe = 0u; probe < HT_SIZE; ++probe) {
             uint32_t prev = atomicCAS(&s_ht_key[slot], EMPTY, blk);
             if (prev == EMPTY || prev == blk) {
                 atomicOr(&s_ht_mask[slot >> 2], qbit << ((slot & 3u) * 8u));
@@ -3120,7 +3120,7 @@ void qsa_build_union8_kernel(
     const int m = m_base + warp;
     if (m < M) {
         const uint32_t qbit = 1u << warp;
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = lane; i < n_sel; i += 32) {
             insert_blk(static_cast<uint32_t>(blks[i]), qbit);
@@ -5134,7 +5134,7 @@ void qsa_tier2_clock_resolve_kernel(
             const int step_idx = off + tid;
             if (step_idx < max_off) {
                 int s = hand0 + step_idx;
-                while (s >= cache_slots) s -= cache_slots;
+                if (s >= cache_slots) s %= cache_slots;
                 if (d_slot_gen[s] != cur_gen) {
                     const uint8_t r = d_slot_ref[s];
                     if (r == 0u) {

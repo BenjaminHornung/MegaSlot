@@ -64,7 +64,7 @@ inline constexpr size_t kWssMoeCombinedMetaBytes = 2u * kWssMoePhiFp16Bytes;    
 inline constexpr size_t kWssMoeMaxHeaderBytes    = 16ULL << 20;
 
 inline constexpr float kWssMoeDefaultSingletonEps = 0.05f;
-inline constexpr float kWssMoeMaxSingletonEps     = 0.25f;
+inline constexpr float kWssMoeMaxSingletonEps     = 0.35f;
 inline constexpr int   kWssMoeDefaultKMin         = 4;
 inline constexpr int   kWssMoeDefaultLatentDim    = 768;
 inline constexpr float kWssMoeDefaultZSigma       = 3.5f;

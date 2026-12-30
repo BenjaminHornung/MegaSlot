@@ -461,6 +461,7 @@ namespace w80_detail {
 constexpr float kW80Wht128R = 0.08838834764831844f; // 1 / sqrt(128)
 
 __device__ __forceinline__ int w80_arrive_last(int32_t* slot, int expected) noexcept {
+    if (slot == nullptr || expected <= 0) return 0;
 #if defined(__HIP_PLATFORM_AMD__)
     const int old = __scoped_atomic_fetch_add(slot, 1, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
     const int is_last = (old == expected - 1) ? 1 : 0;

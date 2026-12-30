@@ -10898,7 +10898,8 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     const VerifyOverlapWorkspace* override_ws,
     bool plan_already_built,
     bool prerot_already_built,
-    int top_k_override)
+    int top_k_override,
+    bool mtp_w89_turbo)
 {
     if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || M <= 0 || M > EXL3_GPU_BATCH_MAX_M) {
         return;
@@ -10965,7 +10966,11 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
     int k_grid2 = std::min({(M == 1) ? env_kg2_m1 : env_kg2_mb, std::max(1, FF >> 4), max_kg2});
     if (use_nblock_outer) k_grid2 = nc_exl3_nblock_grid(FF >> 7, k_grid2);
 
-    const bool use_nt = hf::nefon_nontemporal_weight_loads(M);
+    // Wave-89 Track 1: MTP experts fit inside free 96 MiB MALL headroom, so disable streaming
+    // slc/dlc bypass (NT=false) when mtp_w89_turbo is active.
+    const bool use_nt = (mtp_w89_turbo && M == 1)
+        ? false
+        : hf::nefon_nontemporal_weight_loads(M);
 
     const bool use_2n_w2_m1 = exl3_moe_w2_2n_m1_ && ((L & 127) == 0);
     static const bool env_w1_2n = parse_bool_env("NEFON_EXL3_MOE_W1_2N", false);
@@ -11005,6 +11010,13 @@ void NemoChonkMoePool::launch_exl3_gpu_routed(
             .use_nblock_outer = use_nblock_outer, .use_2n_w1 = use_2n_w1, .use_bf_decode = use_bf_decode,
             .compute_stream = compute_stream, .d_early_stop = d_early_stop, .smem_bytes = smem_bytes,
             .g_w1 = g_w1, .use_2n_w2_m1 = use_2n_w2_m1};
+        if (mtp_w89_turbo && !use_nblock_outer && w1_mode == 2 && w2_mode == 2 &&
+            ((FF & 127) == 0) && ((L & 127) == 0) && K >= 1 && K <= 16 &&
+            w2_done_buf != nullptr && ((L >> 7) <= w2_done_cap) &&
+            partials_cap_floats >= static_cast<size_t>(FF >> 7) * static_cast<size_t>(K) * static_cast<size_t>(L)) {
+            pool_detail::launch_m1_w1w2_fused_2b(args);
+            return;
+        }
         if (use_w2_fused_sk) {
             if (use_nt) pool_detail::launch_m1<true, true, true>(args);
             else        pool_detail::launch_m1<false, true, true>(args);
@@ -12473,14 +12485,15 @@ void NemoChonkMoePool::launch_m1_exl3_full_vram_direct(
     float* d_y_out_f32,
     cudaStream_t compute_stream,
     const int32_t* d_early_stop,
-    int top_k_override)
+    int top_k_override,
+    bool mtp_w89_turbo)
 {
     if (!is_layer_gpu_direct_exl3(layer_idx)) return;
     launch_exl3_gpu_routed(
         layer_idx, d_x_f32, d_y_out_f32,
         d_topk_ids, d_topk_weights,
         1, /*add_to_y=*/false, compute_stream, d_early_stop,
-        nullptr, false, false, top_k_override);
+        nullptr, false, false, top_k_override, mtp_w89_turbo);
 }
 
 void NemoChonkMoePool::record_m1_exl3_full_vram_stats() noexcept {

@@ -2063,12 +2063,95 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w88_mtp_diagsplit_lmhead854_cpu COMMAND test_w88_mtp_diagsplit_lmhead854_cpu)
 
+    # CPU-only: Wave-90 Track 2 V4 pair-local 96 MiB MALL cache-reuse policy & weight byte census.
+    add_executable(test_w90_v4_pair_mall_reuse_cpu tests/test_w90_v4_pair_mall_reuse_cpu.cpp)
+    target_include_directories(test_w90_v4_pair_mall_reuse_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w90_v4_pair_mall_reuse_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w90_v4_pair_mall_reuse_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w90_v4_pair_mall_reuse_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w90_v4_pair_mall_reuse_cpu COMMAND test_w90_v4_pair_mall_reuse_cpu)
+
     # CPU-only: Wave-88 Track 2 GDP-Spectral-Anchor breaker-gated loop-killer.
     add_executable(test_w88_gdp_spectral_anchor_cpu tests/test_w88_gdp_spectral_anchor_cpu.cpp)
     target_include_directories(test_w88_gdp_spectral_anchor_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w88_gdp_spectral_anchor_cpu COMMAND test_w88_gdp_spectral_anchor_cpu)
+
+    # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
+    add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
+    target_include_directories(test_w87_b4_hang_sid64_none_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w87_b4_hang_sid64_none_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w87_b4_hang_sid64_none_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w87_b4_hang_sid64_none_cpu PRIVATE hip::host Threads::Threads)
+    else()
+        target_link_libraries(test_w87_b4_hang_sid64_none_cpu PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME test_w87_b4_hang_sid64_none_cpu COMMAND test_w87_b4_hang_sid64_none_cpu)
+
+    # CPU-only: Wave-89 Track 4 MES-hang / segfault / CPC zero-defect guards.
+    add_executable(test_w89_mes_hang_guards_cpu tests/test_w89_mes_hang_guards_cpu.cpp)
+    target_include_directories(test_w89_mes_hang_guards_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_w89_mes_hang_guards_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w89_mes_hang_guards_cpu COMMAND test_w89_mes_hang_guards_cpu)
+
+    # CPU-only: Wave-89 Track 1 MTP-4b sub-180us draft rocket (NEFON_MTP_W89_TURBO).
+    add_executable(test_w89_mtp_sub180us_cpu tests/test_w89_mtp_sub180us_cpu.cpp)
+    target_include_directories(test_w89_mtp_sub180us_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w89_mtp_sub180us_cpu COMMAND test_w89_mtp_sub180us_cpu)
+    set_tests_properties(test_w89_mtp_sub180us_cpu PROPERTIES
+        ENVIRONMENT "W89_SRC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+    # CPU-only: Wave-89 Track 2 Prefill non-MoE 5500 tok/s opt (NEFON_PREFILL_W89_NONMOE_OPT).
+    add_executable(test_w89_prefill_nonmoe_cpu tests/test_w89_prefill_nonmoe_cpu.cpp)
+    target_include_directories(test_w89_prefill_nonmoe_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w89_prefill_nonmoe_cpu COMMAND test_w89_prefill_nonmoe_cpu)
+
+    # CPU-only: Wave-89 Track 3 Schnellspur V4 (2x1/3x1) & TVD=0 sampled burst verify.
+    add_executable(test_w89_schnellspur_v4_sampled_cpu tests/test_w89_schnellspur_v4_sampled_cpu.cpp)
+    target_include_directories(test_w89_schnellspur_v4_sampled_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w89_schnellspur_v4_sampled_cpu COMMAND test_w89_schnellspur_v4_sampled_cpu)
+
+    # CPU-only: Wave-89 Track 5 M854 int8_sym zero-LDS LM-Head & Router-PhantomFold INT8.
+    add_executable(test_w89_m854_int8sym_router_int8_cpu tests/test_w89_m854_int8sym_router_int8_cpu.cpp)
+    target_include_directories(test_w89_m854_int8sym_router_int8_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w89_m854_int8sym_router_int8_cpu COMMAND test_w89_m854_int8sym_router_int8_cpu)
+
+    # CPU-only: Wave-90 Track 1 Hot-VRAM 335K-501K DSA indexer/MQA rocket (NEFON_DSA_HOT_DECODE_W90_OPT).
+    add_executable(test_w90_hot_vram_dsa_idx_mqa_cpu tests/test_w90_hot_vram_dsa_idx_mqa_cpu.cpp)
+    target_include_directories(test_w90_hot_vram_dsa_idx_mqa_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w90_hot_vram_dsa_idx_mqa_cpu COMMAND test_w90_hot_vram_dsa_idx_mqa_cpu)
+
+    # CPU-only: Wave-90 Track 3 OpticPak sub-150ms turbo & tok_embeddings 4-KiB zero-copy mmap auto-detect.
+    add_executable(test_w90_opticpak_emb_mmap_cpu tests/test_w90_opticpak_emb_mmap_cpu.cpp)
+    target_include_directories(test_w90_opticpak_emb_mmap_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w90_opticpak_emb_mmap_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w90_opticpak_emb_mmap_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w90_opticpak_emb_mmap_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w90_opticpak_emb_mmap_cpu COMMAND test_w90_opticpak_emb_mmap_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

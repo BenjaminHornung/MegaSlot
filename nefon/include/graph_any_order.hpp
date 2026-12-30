@@ -20,6 +20,7 @@
 // ============================================================================
 #include "mtp_norm_tail.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -64,6 +65,8 @@ inline constexpr std::string_view kGlobalUsers[] = {
     "draft_head_16k_",                         // g_dh16_part_*     (nemochonk_v7_rdna3_kernels.cu)
     "pb64_score_active_pages_",                // launch counter    (nemochonk_page_balsa64.cu)
     "moe_router_top8_m1_hip_fused",            // g_moe_router_m1_done
+    "dsa_idx_m1_dig16k_fused_",                // g_dig16k_hist / g_dig16k_arr (nemochonk_kernels.cu)
+    "dsa_sparse_mqa_k4v2_eden_d256_m1_fused_", // g_mqa_m1_arr (nemochonk_kernels.cu)
     "gdn_conv1d_silu_register_sweep", "qsa_",  // Qwen4 path
 };
 
@@ -72,10 +75,28 @@ inline constexpr std::string_view kGlobalUsers[] = {
 // of its own. The first keeps the bank the engine chose: 0, or 1 on the aux stream.
 inline constexpr std::string_view kBankUsers[] = {
     "exl3_splitk_f32_lds_kernel", "exl3_rmsnorm_splitk_f32_lds_kernel", "exl3_multi_splitk_f32_lds_kernel",
-    "exl3_splitk_m1_mtp_tail_kernel"};
+    "exl3_splitk_m1_mtp_tail_kernel", "exl3_splitk_m1_mtp_pairnorm_tail_kernel"};
 inline constexpr int kCounterBanks = 8;                 // moe_trellis_verify_internal.cuh checks the array against it
 inline constexpr int kMaxGroup = kCounterBanks - 1;
 inline constexpr int bank_for(int position) noexcept { return position + 1; } // position 1, 2, ... inside the group
+inline constexpr uint32_t kAllCounterBanksMask = (1u << kCounterBanks) - 1u;
+
+// Claims a unique counter bank in [0, kCounterBanks) from `mask`.
+// Returns -1 when all banks are already occupied in the current open wave (caller must emit a barrier and reset `mask`).
+inline constexpr int assign_wave_bank(uint32_t& mask, int preferred) noexcept {
+    if (preferred >= 0 && preferred < kCounterBanks) {
+        const uint32_t bit = 1u << static_cast<uint32_t>(preferred);
+        if ((mask & bit) == 0u) {
+            mask |= bit;
+            return preferred;
+        }
+    }
+    const uint32_t free_bits = (~mask) & kAllCounterBanksMask;
+    if (free_bits == 0u) return -1;
+    const int chosen = std::countr_zero(free_bits);
+    mask |= (1u << static_cast<uint32_t>(chosen));
+    return chosen;
+}
 
 inline bool is_scalar_type(std::string_view t) noexcept {
     static constexpr std::string_view k[] = {
@@ -241,16 +262,20 @@ inline constexpr std::string_view kMtpKnownKernels[] = {
     "add_rmsnorm_f32_kernel", "add2_rmsnorm_f32_kernel", "layernorm_f32_kernel",
     "exl3_splitk_f32_lds_kernel", "exl3_multi_splitk_f32_lds_kernel",
     "exl3_rmsnorm_splitk_f32_lds_kernel", "exl3_splitk_m1_mtp_tail_kernel",
+    "exl3_splitk_m1_mtp_pairnorm_tail_kernel",
     "wht128_in_multi_f32_kernel", "wht128_reduce_out_svh_kernel", "exl3_transposed_mma_fast_kernel",
     "nemochonk_router_topk_w32_e512_fast_kernel", "nemochonk_router_topk_w32_e512_kernel",
     "nemochonk_psr_rerank_kernel", "nemochonk_set_mtp_dig_pos_kernel", "nemochonk_remap_mtp_dig_topk_kernel",
     "dsa_kv_quant_store_k4v2_eden_d256_kernel", "dsa_idx_q_prepare_kernel",
     "dsa_idx_k_quant_store_i4_d128_kernel", "dsa_idx_stream_decode_i4_fast_kernel",
+    "dsa_idx_m1_dig16k_fused_kernel",
     "dsa_idx_stream_decode_merge_par_stage1_kernel", "dsa_idx_stream_decode_merge_par_stage2_kernel",
     "dsa_idx_stream_decode_merge_fast_kernel", "dsa_idx_dense_counts_kernel",
     "dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel", "dsa_mqa_split_reduce_d256_kernel",
+    "dsa_sparse_mqa_k4v2_eden_d256_m1_fused_kernel",
     "dsa_str_reduce_top8_w32_kernel", "nemochonk_exl3_moe_w1_fused_m1_2n_kernel",
-    "nemochonk_exl3_moe_w2_splitk_2n_kernel", "draft_head_16k_stage1_kernel",
+    "nemochonk_exl3_moe_w2_splitk_2n_kernel", "nemochonk_exl3_moe_w1w2_fused_m1_kernel",
+    "draft_head_16k_stage1_kernel",
     "draft_head_16k_stage2_kernel", "draft_head_16k_dice_stage2_kernel",
     "draft_head_16k_m1_fused_stage12_kernel", "nemochonk_turbo_v3_gate_kernel",
 };
@@ -471,6 +496,12 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                 narrow_arg(5, size_t(kg) * size_t(N) * sizeof(float));
                 if (have_pre && prerot) narrow_arg(1, size_t(K) * sizeof(uint16_t));
             }
+        } else if (demangled.find("exl3_splitk_m1_mtp_pairnorm_tail_kernel<") != std::string_view::npos &&
+                   s.args.size() == 16 && s.args[13] == Arg::MtpTail) {
+            const int H = read_i(9), N = read_i(10), kg = read_i(11);
+            if (H > 0 && H <= 4096 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+                narrow_arg(7, size_t(kg) * size_t(N) * sizeof(float));
+            }
         }
     }
     if (s.uses_globals) out.push_back({Region{1, 2}, true}); // pseudo region shared by all of them
@@ -490,9 +521,11 @@ public:
         }
         acc_ = a;
         size_ = known ? 1 : 0; // an unknown kernel runs alone: the next one needs a barrier as well
+        bank_mask_ = 0u;
         return false;
     }
-    void close() { acc_.clear(); size_ = 0; }
+    int claim_bank(int preferred) noexcept { return assign_wave_bank(bank_mask_, preferred); }
+    void close() { acc_.clear(); size_ = 0; bank_mask_ = 0u; }
     int size() const noexcept { return size_; }
 private:
     bool conflicts(const std::vector<Access>& a) const noexcept {
@@ -503,6 +536,7 @@ private:
     }
     std::vector<Access> acc_;
     int size_ = 0, max_;
+    uint32_t bank_mask_ = 0u;
 };
 
 // ---------------------------------------------------------------- level order (NEFON_GRAPH_LEVEL_ORDER=1)

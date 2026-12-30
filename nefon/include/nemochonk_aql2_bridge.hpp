@@ -842,6 +842,10 @@ inline std::vector<int64_t> last_acquiring_barrier(const std::vector<AqlPacketTe
 }
 
 inline bool validate_node_input(const AqlNodeInput& nd, uint32_t idx, std::string* err) {
+    if (nd.kernel_object == 0u) {
+        set_err(err, "node " + std::to_string(idx) + ": kernel_object must be non-zero");
+        return false;
+    }
     if (nd.dimensions < 1u || nd.dimensions > 3u) {
         set_err(err, "node " + std::to_string(idx) + ": dimensions must be in [1, 3]");
         return false;

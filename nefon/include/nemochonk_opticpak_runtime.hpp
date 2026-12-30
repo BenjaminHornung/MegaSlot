@@ -4162,6 +4162,7 @@ struct OpticPakRuntimeConfig {
     bool async_pipeline = false;            // Wave-81/82: NEFON_OPTICPAK_ASYNC_PIPELINE ONLY (4T L3 ring + async H2D overlap + dynamic ffn_tile_rows)
     bool ring_16m = true;                   // Wave-83: NEFON_OPTICPAK_RING_16M (when async_pipeline=1, use 3x16 MiB ring inside CCD0 V-Cache)
     bool wmma_attn = false;                 // Wave-81/82: NEFON_OPTICPAK_WMMA_ATTN ONLY (WMMA FlashAttention + vec4/beta=1 compute kernels)
+    bool w90_turbo = false;                 // Wave-90: NEFON_OPTICPAK_W90_TURBO (direct gfx1100 BF16 WMMA GEMM + fused W1W3SwiGLU + swizzled FlashAttn v2)
     bool boot_prefetch = false;             // Wave-82: NEFON_OPTICPAK_PREFETCH (decoupled MADV_SEQUENTIAL touch thread, default 0)
     size_t lru_cap = kEncodedImageLruDefaultCapacity;  // Wave-82: NEFON_OPTICPAK_LRU_CAP (default 256)
 };
@@ -4170,7 +4171,8 @@ struct OpticPakRuntimeConfig {
 struct OpticPakExecFlags {
     bool use_async_ring_pipeline = false;   // async_pipeline ONLY
     bool use_wmma_attn = false;             // wmma_attn ONLY (build guard checked at launch site)
-    bool use_fast_compute_kernels = false;  // wmma_attn ONLY (vec4 rmsnorm/swiglu/gelu + fused attn wo beta=1.0f)
+    bool use_w90_turbo = false;             // w90_turbo ONLY (direct WMMA GEMM + fused W1W3SwiGLU + swizzled FlashAttn v2)
+    bool use_fast_compute_kernels = false;  // wmma_attn OR w90_turbo (vec4 rmsnorm/swiglu/gelu + fused attn wo beta=1.0f)
     bool borrow_nonfinite_flag = false;     // independent of async_pipeline/wmma_attn; requires >= 256 B borrowed tail
     uint64_t nonfinite_flag_offset = 0ULL;
 };
@@ -4182,8 +4184,9 @@ inline OpticPakExecFlags resolve_opticpak_exec_flags(
     uint64_t act_layout_total_bytes) noexcept {
     OpticPakExecFlags f{};
     f.use_async_ring_pipeline = cfg.async_pipeline;
-    f.use_wmma_attn = cfg.wmma_attn;
-    f.use_fast_compute_kernels = cfg.wmma_attn;
+    f.use_wmma_attn = cfg.wmma_attn || cfg.w90_turbo;
+    f.use_w90_turbo = cfg.w90_turbo;
+    f.use_fast_compute_kernels = cfg.wmma_attn || cfg.w90_turbo;
     const uint64_t flag_off = align_up_256(act_layout_total_bytes);
     if (used_borrowed_act_pool &&
         flag_off >= act_layout_total_bytes &&
@@ -4245,7 +4248,11 @@ inline std::vector<uint8_t> build_synthetic_bmp_rgb24(uint32_t width, uint32_t h
 }
 
 // Parses comma-separated "WxH" entries for NEFON_OPTICPAK_WARMUP_SIZES (max 8 entries).
-inline std::vector<std::pair<uint32_t, uint32_t>> parse_opticpak_warmup_sizes(std::string_view spec) {
+inline constexpr const char* kOpticPakW90DefaultWarmupSizes = "640x360,1280x720,1280x800";
+
+inline std::vector<std::pair<uint32_t, uint32_t>> parse_opticpak_warmup_sizes(
+    std::string_view spec,
+    const char* default_spec = "1280x720") {
     constexpr size_t kMaxWarmupSizes = 8u;
     std::vector<std::pair<uint32_t, uint32_t>> out;
     auto trim = [](std::string_view s) {
@@ -4266,8 +4273,11 @@ inline std::vector<std::pair<uint32_t, uint32_t>> parse_opticpak_warmup_sizes(st
     };
     spec = trim(spec);
     if (spec.empty()) {
-        out.emplace_back(1280u, 720u);
-        return out;
+        spec = trim(default_spec ? std::string_view(default_spec) : std::string_view("1280x720"));
+        if (spec.empty()) {
+            out.emplace_back(1280u, 720u);
+            return out;
+        }
     }
     size_t pos = 0u;
     while (pos < spec.size() && out.size() < kMaxWarmupSizes) {

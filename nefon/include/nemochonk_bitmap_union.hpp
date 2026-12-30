@@ -153,6 +153,13 @@ BMU_FN void phase_rank(Lds& s, int t) {
             s.rank[w] = static_cast<uint16_t>(s.rank[w] + base);
 }
 
+// Wave-90 T1: 2-barrier warp-shuffle rank helper (100% bit-exact to Hillis-Steele + phase_rank).
+BMU_FN void phase_rank_from_base(Lds& s, int t, uint32_t base) {
+    if (base)
+        for (int w = t * kWordsPerLane; w < (t + 1) * kWordsPerLane; ++w)
+            s.rank[w] = static_cast<uint16_t>(s.rank[w] + base);
+}
+
 BMU_FN void phase_emit(const Lds& s, const Args& a, int tile, int n_tiles, int t) {
     const uint32_t uniq = s.scan[kLanes - 1];
     const int base = static_cast<int>(s.below);

@@ -31,6 +31,8 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace hf {
@@ -40,8 +42,14 @@ namespace schnellspur {
 inline constexpr int kMinBurstK = 16;
 inline constexpr int kMidBurstK = 32;
 inline constexpr int kMaxBurstK = 64;
+inline constexpr int kV4MinBurstK = 8;
+inline constexpr int kV4MidBurstK = 16;
+inline constexpr int kV4MaxBurstK = 32;
+inline constexpr int kV4GhostSliceRows = 8;
+inline constexpr int kV4GhostMaxSlices = (kV4MaxBurstK + 1 + kV4GhostSliceRows - 1) / kV4GhostSliceRows;  // 5
 inline constexpr int kDefaultMinMatchLen = 32;
 inline constexpr std::array<int, 3> kBurstKCandidates = {kMinBurstK, kMidBurstK, kMaxBurstK};
+inline constexpr std::array<int, 3> kV4BurstKCandidates = {kV4MinBurstK, kV4MidBurstK, kV4MaxBurstK};
 
 // Default Opus #20 midpoint latencies (ms): T(16)=27, T(32)=41, T(64)=57 (GO threshold: T(64) <= 85 ms).
 inline constexpr double kDefaultBurstMs16 = 27.0;
@@ -50,6 +58,13 @@ inline constexpr double kDefaultBurstMs64 = 57.0;
 // Opus #20 baseline: 16 rounds of K<=6 at 11.6 ms = 185.6 ms (~64 tokens, ~345 tok/s).
 inline constexpr double kDefaultBaselineMsPerTok = 185.6 / 64.0;
 inline constexpr double kDefaultBaselineTokPerMs = 64.0 / 185.6;
+
+// Modeled V4 2x1/3x1 single-pass burst priors (ms); EMA-adapted on first live bursts.
+inline constexpr double kDefaultV4BurstMs8  = 38.0;
+inline constexpr double kDefaultV4BurstMs16 = 56.0;
+inline constexpr double kDefaultV4BurstMs32 = 82.0;
+// Conservative V4 baseline throughput prior (~180 tok/s) for break-even gating.
+inline constexpr double kDefaultV4BaselineTokPerMs = 0.18;
 
 enum class CommitStateSource : uint8_t {
     BurstEndState = 0,   // Theorem 4: full match (a == K), zero replay needed.
@@ -131,12 +146,460 @@ inline GreedyVerifyOutcome verify_burst_greedy(
     return out;
 }
 
-// Optional exact lossless speculative sampling verification (Leviathan/Chen rule).
-// For row i in [0..draft_k-1]:
-//   - accept d_i if u_i <= min(1, p_target(d_i) / p_draft(d_i))
-//   - on first rejection at i=a, caller resamples bonus token from norm(max(0, p_target - p_draft)).
-// When p_draft is one-hot on draft[i] and p_target is one-hot on target_argmax[i], this reduces
-// identically to verify_burst_greedy().
+// ============================================================================
+// Wave-89 Track 3: Exact Lossless TVD=0 Point-Mass Rejection Sampling
+// ============================================================================
+//
+// For a SAM/suffix burst draft [d_0, ..., d_{K-1}], the proposal at row i is the
+// point mass q(x) = 1_{x == d_i}. Under Leviathan/Chen speculative verification:
+//   - Accept d_i with exact probability min(1, p_i(d_i) / 1) = p_i(d_i), using
+//     strict test u_i < p_i(d_i) where u_i ~ U[0, 1) from SplitMix64 (guarantees
+//     P(accept | p_i(d_i)=0) == 0 and P(accept | p_i(d_i)=1) == 1 identically).
+//   - On first rejection at i* (guaranteed p_{i*}(d_{i*}) < 1), sample the bonus
+//     token from exact residual p_res(x) = p_{i*}(x) * 1_{x != d_{i*}} / (1 - p_{i*}(d_{i*})),
+//     using an independent u_res ~ U[0, 1) to avoid IEEE-754 mantissa loss when
+//     p(d_i) is close to 1.
+//   - Marginal emission proof:
+//       P(emit d_i) = p(d_i) + (1 - p(d_i)) * 0 = p(d_i)
+//       P(emit x != d_i) = (1 - p(d_i)) * p(x) / (1 - p(d_i)) = p(x)
+//     Hence TVD(P_emit, p_i) == 0 identically for every distribution p_i.
+
+inline uint64_t splitmix64_next(uint64_t& x) noexcept {
+    uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+inline double uniform01_splitmix64(uint64_t& rng) noexcept {
+    return static_cast<double>(splitmix64_next(rng) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+inline constexpr int kReservedMaskLo = 992;
+inline constexpr int kReservedMaskHi = 995;
+
+struct PointMassSampleConfig {
+    float temperature = 0.0f;
+    float top_p = 0.0f;
+    float min_p = 0.0f;
+    int top_k = 0;
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    int32_t banned_tok = -1;
+    int32_t banned_tok2 = -1;
+    bool mask_reserved_992_995 = false;
+    int32_t eos_id = 0;
+};
+
+struct PointMassRowResult {
+    bool accepted = false;
+    int32_t token = 0;
+    double target_prob_of_draft = 0.0;
+    double residual_mass = 0.0;
+    int support_size = 0;
+};
+
+struct PointMassScratch {
+    std::vector<float> logits_buf;
+    std::vector<std::pair<float, int32_t>> top;
+    std::vector<double> probs;
+    std::vector<int32_t> bias_ids;
+    std::vector<float> bias_vals;
+    std::unordered_map<int32_t, int> pen_counts;
+};
+
+inline void apply_penalties_and_bias_row(
+    const float* raw_logits,
+    int vocab_size,
+    const PointMassSampleConfig& cfg,
+    const std::unordered_map<int32_t, int>* pen_counts,
+    const int32_t* bias_ids,
+    const float* bias_vals,
+    int num_bias,
+    std::vector<float>& out_buf)
+{
+    out_buf.assign(raw_logits, raw_logits + vocab_size);
+    const bool has_pen =
+        pen_counts && !pen_counts->empty() &&
+        (std::fabs(cfg.repetition_penalty - 1.0f) > 1e-5f ||
+         std::fabs(cfg.presence_penalty) > 1e-5f ||
+         std::fabs(cfg.frequency_penalty) > 1e-5f);
+    // Exact order parity with sample_logits() and launch_sampler_apply_penalties_bias():
+    // penalties FIRST, logit_bias / hard-ban sentinels (<= -1e29f -> -1e30f) SECOND.
+    if (has_pen) {
+        const bool use_rep = std::fabs(cfg.repetition_penalty - 1.0f) > 1e-5f;
+        for (const auto& [tok, cnt] : *pen_counts) {
+            if (tok < 0 || tok >= vocab_size || cnt <= 0) continue;
+            float v = out_buf[static_cast<size_t>(tok)];
+            if (use_rep) {
+                v = (v > 0.0f) ? (v / cfg.repetition_penalty) : (v * cfg.repetition_penalty);
+            }
+            v -= cfg.presence_penalty;
+            v -= cfg.frequency_penalty * static_cast<float>(cnt);
+            out_buf[static_cast<size_t>(tok)] = v;
+        }
+    }
+    if (bias_ids && bias_vals && num_bias > 0) {
+        for (int i = 0; i < num_bias; ++i) {
+            const int32_t tok = bias_ids[i];
+            if (tok >= 0 && tok < vocab_size) {
+                const float b = bias_vals[i];
+                out_buf[static_cast<size_t>(tok)] = (b <= -1e29f)
+                    ? -1e30f
+                    : (out_buf[static_cast<size_t>(tok)] + b);
+            }
+        }
+    }
+}
+
+// Verifies one row against exact target distribution p (matching sample_logits() semantics
+// including penalties, logit_bias/nowait_bias/think_close_ramp, bans, reserved 992..995,
+// grammar mask, temperature, top_k, min_p, top_p) in IEEE-754 double precision.
+inline PointMassRowResult verify_point_mass_sampled_row(
+    const float* raw_logits,
+    int vocab_size,
+    bool has_draft,
+    int32_t draft_token,
+    const PointMassSampleConfig& cfg,
+    const std::unordered_map<int32_t, int>* pen_counts,
+    const int32_t* bias_ids,
+    const float* bias_vals,
+    int num_bias,
+    const uint32_t* grammar_mask,
+    uint64_t& rng_state,
+    PointMassScratch& scratch)
+{
+    PointMassRowResult res{};
+    res.token = cfg.eos_id;
+    if (!raw_logits || vocab_size <= 0) {
+        return res;
+    }
+
+    const bool mask_res = cfg.mask_reserved_992_995 && (vocab_size > kReservedMaskHi);
+    auto mask_allows = [grammar_mask, mask_res](int i) noexcept -> bool {
+        if (mask_res && i >= kReservedMaskLo && i <= kReservedMaskHi) return false;
+        return !grammar_mask || (((grammar_mask[i >> 5] >> (i & 31)) & 1u) != 0u);
+    };
+
+    const bool has_pen =
+        pen_counts && !pen_counts->empty() &&
+        (std::fabs(cfg.repetition_penalty - 1.0f) > 1e-5f ||
+         std::fabs(cfg.presence_penalty) > 1e-5f ||
+         std::fabs(cfg.frequency_penalty) > 1e-5f);
+    const bool has_bias = (bias_ids && bias_vals && num_bias > 0);
+    const float* lptr = raw_logits;
+    if (has_pen || has_bias) {
+        apply_penalties_and_bias_row(
+            raw_logits, vocab_size, cfg, pen_counts, bias_ids, bias_vals, num_bias,
+            scratch.logits_buf);
+        lptr = scratch.logits_buf.data();
+    }
+
+    // Greedy path (also exact for top_k == 1): point-mass target on argmax.
+    if (cfg.temperature <= 1e-6f || cfg.top_k == 1) {
+        int32_t best = -1;
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < vocab_size; ++i) {
+            if (i == cfg.banned_tok || i == cfg.banned_tok2) continue;
+            if (!mask_allows(i)) continue;
+            const float v = lptr[i];
+            if (best < 0 || v > best_v) {
+                best_v = v;
+                best = i;
+            }
+        }
+        res.token = (best >= 0) ? best : cfg.eos_id;
+        res.support_size = (best >= 0) ? 1 : 0;
+        if (has_draft) {
+            res.accepted = (best >= 0 && res.token == draft_token);
+            res.target_prob_of_draft = res.accepted ? 1.0 : 0.0;
+            res.residual_mass = res.accepted ? 0.0 : 1.0;
+        }
+        return res;
+    }
+
+    const double inv_t = 1.0 / static_cast<double>(cfg.temperature);
+    auto& top = scratch.top;
+    top.clear();
+
+    if (cfg.top_k > 1 && cfg.top_k <= 256) {
+        const size_t target_k = static_cast<size_t>(cfg.top_k);
+        top.reserve(std::min(target_k, static_cast<size_t>(vocab_size)));
+        auto worse = [](const auto& a, const auto& b) noexcept { return a.first > b.first; };
+        for (int i = 0; i < vocab_size; ++i) {
+            if (i == cfg.banned_tok || i == cfg.banned_tok2) continue;
+            if (!mask_allows(i)) continue;
+            const float v = lptr[i];
+            if (top.size() < target_k) {
+                top.emplace_back(v, i);
+                if (top.size() == target_k) {
+                    std::make_heap(top.begin(), top.end(), worse);
+                }
+            } else if (v > top[0].first) {
+                std::pop_heap(top.begin(), top.end(), worse);
+                top.back() = {v, i};
+                std::push_heap(top.begin(), top.end(), worse);
+            }
+        }
+        if (top.empty()) return res;
+        std::sort(top.begin(), top.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    } else {
+        float max_scan = -std::numeric_limits<float>::infinity();
+        bool any_allowed = false;
+        bool all_finite = true;
+        for (int i = 0; i < vocab_size; ++i) {
+            if (i == cfg.banned_tok || i == cfg.banned_tok2) continue;
+            if (!mask_allows(i)) continue;
+            const float v = lptr[i];
+            if (!std::isfinite(v)) all_finite = false;
+            if (!any_allowed || v > max_scan) {
+                max_scan = v;
+                any_allowed = true;
+            }
+        }
+        if (!any_allowed) return res;
+
+        const bool can_prune = all_finite && std::isfinite(max_scan);
+        if (can_prune) {
+            // Margin exp(-37) < 2^-53 ensures exact double-precision tail when min_p == 0;
+            // when min_p > 0, +1e-2 guarantees no token surviving min_p is ever pruned.
+            double neg_cut = 37.0;
+            if (cfg.min_p > 0.0f && cfg.min_p < 1.0f) {
+                const double min_p_neg = -std::log(static_cast<double>(cfg.min_p)) + 1e-2;
+                if (min_p_neg >= 0.0 && min_p_neg < neg_cut) {
+                    neg_cut = min_p_neg;
+                }
+            }
+            top.reserve(grammar_mask ? 256u : 1024u);
+            for (int i = 0; i < vocab_size; ++i) {
+                if (i == cfg.banned_tok || i == cfg.banned_tok2) continue;
+                if (!mask_allows(i)) continue;
+                const float v = lptr[i];
+                if ((static_cast<double>(v) - static_cast<double>(max_scan)) * inv_t >= -neg_cut) {
+                    top.emplace_back(v, i);
+                }
+            }
+        } else {
+            top.reserve(grammar_mask ? 1024u : static_cast<size_t>(vocab_size));
+            for (int i = 0; i < vocab_size; ++i) {
+                if (i == cfg.banned_tok || i == cfg.banned_tok2) continue;
+                if (!mask_allows(i)) continue;
+                top.emplace_back(lptr[i], i);
+            }
+        }
+        if (top.empty()) return res;
+
+        const int avail = static_cast<int>(top.size());
+        const bool use_topk = (cfg.top_k > 0 && cfg.top_k < avail);
+        const int k_sel = use_topk ? cfg.top_k : avail;
+        if (use_topk) {
+            std::nth_element(top.begin(), top.begin() + k_sel, top.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            top.resize(static_cast<size_t>(k_sel));
+        }
+        std::sort(top.begin(), top.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+
+    const int k = static_cast<int>(top.size());
+    const double max_l = static_cast<double>(top[0].first);
+    auto& probs = scratch.probs;
+    probs.resize(static_cast<size_t>(k));
+    double sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+        const double p = std::exp((static_cast<double>(top[i].first) - max_l) * inv_t);
+        probs[static_cast<size_t>(i)] = p;
+        sum += p;
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        res.token = top[0].second;
+        res.support_size = 1;
+        if (has_draft) {
+            res.accepted = (res.token == draft_token);
+            res.target_prob_of_draft = res.accepted ? 1.0 : 0.0;
+            res.residual_mass = res.accepted ? 0.0 : 1.0;
+        }
+        return res;
+    }
+
+    int keep = k;
+    if (cfg.min_p > 0.0f && cfg.min_p < 1.0f) {
+        const double thresh = probs[0] * static_cast<double>(cfg.min_p);
+        for (int i = 1; i < keep; ++i) {
+            if (probs[static_cast<size_t>(i)] < thresh) {
+                keep = i;
+                break;
+            }
+        }
+    }
+    if (cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
+        const double inv_sum = 1.0 / sum;
+        double cum = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            cum += probs[static_cast<size_t>(i)] * inv_sum;
+            if (cum >= static_cast<double>(cfg.top_p)) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    keep = std::max(1, keep);
+    res.support_size = keep;
+
+    double draft_w = 0.0;
+    double rem_sum = 0.0;
+    int draft_idx = -1;
+    int last_non_draft_idx = -1;
+    for (int i = 0; i < keep; ++i) {
+        const double w = probs[static_cast<size_t>(i)];
+        if (has_draft && top[static_cast<size_t>(i)].second == draft_token) {
+            draft_w = w;
+            draft_idx = i;
+        } else {
+            rem_sum += w;
+            last_non_draft_idx = i;
+        }
+    }
+    const double total_w = draft_w + rem_sum;
+    if (!(total_w > 0.0) || !std::isfinite(total_w)) {
+        res.token = top[0].second;
+        if (has_draft) {
+            res.accepted = (res.token == draft_token);
+            res.target_prob_of_draft = res.accepted ? 1.0 : 0.0;
+            res.residual_mass = res.accepted ? 0.0 : 1.0;
+        }
+        return res;
+    }
+
+    if (!has_draft) {
+        const double r = uniform01_splitmix64(rng_state) * total_w;
+        double acc = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            acc += probs[static_cast<size_t>(i)];
+            if (acc >= r) {
+                res.token = top[static_cast<size_t>(i)].second;
+                return res;
+            }
+        }
+        res.token = top[static_cast<size_t>(keep - 1)].second;
+        return res;
+    }
+
+    // Exact point-mass acceptance test: u < p(d), with u in [0, 1).
+    const double p_d = (draft_idx >= 0) ? (draft_w / total_w) : 0.0;
+    res.target_prob_of_draft = p_d;
+    res.residual_mass = (total_w > 0.0) ? (rem_sum / total_w) : 0.0;
+    const double u = uniform01_splitmix64(rng_state);
+    if (draft_idx >= 0 && (rem_sum <= 0.0 || u < p_d)) {
+        res.accepted = true;
+        res.token = draft_token;
+        return res;
+    }
+
+    // Reject: sample exact residual p_res(x) = p(x) * 1_{x != d} / (1 - p(d)) with fresh u_res.
+    res.accepted = false;
+    if (last_non_draft_idx < 0 || !(rem_sum > 0.0)) {
+        // Defensive unreachable guard (if rem_sum == 0 and draft_idx >= 0, accepted above).
+        res.token = top[0].second;
+        return res;
+    }
+    const double r = uniform01_splitmix64(rng_state) * rem_sum;
+    double acc = 0.0;
+    for (int i = 0; i < keep; ++i) {
+        if (i == draft_idx) continue;
+        acc += probs[static_cast<size_t>(i)];
+        if (acc >= r) {
+            res.token = top[static_cast<size_t>(i)].second;
+            return res;
+        }
+    }
+    res.token = top[static_cast<size_t>(last_non_draft_idx)].second;
+    return res;
+}
+
+struct SampledBurstParams {
+    float temperature = 0.0f;
+    float top_p = 0.0f;
+    float min_p = 0.0f;
+    int top_k = 0;
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    uint64_t rng_seed = 0;
+    const int64_t* history_ids = nullptr;  // generated tokens so far (includes pending_token)
+    size_t history_len = 0;
+    const int32_t* base_bias_ids = nullptr;
+    const float* base_bias_vals = nullptr;
+    int num_base_bias = 0;
+    // Dynamic per-row bias callback (e.g. NoWaitBiasController at think_used + row_idx).
+    void (*append_row_bias)(int row_idx, std::vector<int32_t>& ids, std::vector<float>& vals, void* ctx) = nullptr;
+    void* row_bias_ctx = nullptr;
+    // Optional grammar bitmask rows: [draft_k + 1, grammar_stride_words].
+    const uint32_t* grammar_row_masks = nullptr;
+    int grammar_stride_words = 0;
+    int32_t eos_id = 0;
+    bool mask_reserved_992_995 = false;
+    int32_t banned_tok = -1;
+    int32_t banned_tok2 = -1;
+    bool allow_v4_burst = false;
+};
+
+inline void init_point_mass_penalty_counts(
+    const SampledBurstParams& sp,
+    int vocab_size,
+    std::unordered_map<int32_t, int>& out_counts)
+{
+    out_counts.clear();
+    const bool need_pen =
+        sp.history_ids && sp.history_len > 0 &&
+        (std::fabs(sp.repetition_penalty - 1.0f) > 1e-5f ||
+         std::fabs(sp.presence_penalty) > 1e-5f ||
+         std::fabs(sp.frequency_penalty) > 1e-5f);
+    if (!need_pen) return;
+    out_counts.reserve(sp.history_len + 64u);
+    for (size_t i = 0; i < sp.history_len; ++i) {
+        const int64_t tid = sp.history_ids[i];
+        if (tid >= 0 && tid < vocab_size) {
+            ++out_counts[static_cast<int32_t>(tid)];
+        }
+    }
+}
+
+inline PointMassSampleConfig to_point_mass_config(const SampledBurstParams& sp) noexcept {
+    PointMassSampleConfig c{};
+    c.temperature = sp.temperature;
+    c.top_p = sp.top_p;
+    c.min_p = sp.min_p;
+    c.top_k = sp.top_k;
+    c.repetition_penalty = sp.repetition_penalty;
+    c.presence_penalty = sp.presence_penalty;
+    c.frequency_penalty = sp.frequency_penalty;
+    c.banned_tok = sp.banned_tok;
+    c.banned_tok2 = sp.banned_tok2;
+    c.mask_reserved_992_995 = sp.mask_reserved_992_995;
+    c.eos_id = sp.eos_id;
+    return c;
+}
+
+inline void prepare_row_biases(
+    const SampledBurstParams& sp,
+    int row_idx,
+    std::vector<int32_t>& ids,
+    std::vector<float>& vals)
+{
+    ids.clear();
+    vals.clear();
+    if (sp.base_bias_ids && sp.base_bias_vals && sp.num_base_bias > 0) {
+        ids.assign(sp.base_bias_ids, sp.base_bias_ids + sp.num_base_bias);
+        vals.assign(sp.base_bias_vals, sp.base_bias_vals + sp.num_base_bias);
+    }
+    if (sp.append_row_bias) {
+        sp.append_row_bias(row_idx, ids, vals, sp.row_bias_ctx);
+    }
+}
+
 struct SampledVerifyOutcome {
     int accepted_len = 0;
     int32_t bonus_token = 0;
@@ -145,6 +608,74 @@ struct SampledVerifyOutcome {
     bool needs_replay = true;
 };
 
+// Pure C++20 full-burst TVD=0 verifier over contiguous row logits [draft_k + 1, vocab_size].
+// Matches NemoChonkEngine::verify_schnellspur_burst_sampled() row-for-row.
+template <typename DraftInt>
+inline SampledVerifyOutcome verify_burst_point_mass_sampled(
+    const float* row_logits,
+    int vocab_size,
+    const DraftInt* draft,
+    int draft_k,
+    const SampledBurstParams& sp,
+    uint64_t& rng_state,
+    PointMassScratch* ext_scratch = nullptr)
+{
+    PointMassScratch local_scratch;
+    PointMassScratch& scratch = ext_scratch ? *ext_scratch : local_scratch;
+    const PointMassSampleConfig pcfg = to_point_mass_config(sp);
+    init_point_mass_penalty_counts(sp, vocab_size, scratch.pen_counts);
+    const bool track_pen =
+        (std::fabs(sp.repetition_penalty - 1.0f) > 1e-5f ||
+         std::fabs(sp.presence_penalty) > 1e-5f ||
+         std::fabs(sp.frequency_penalty) > 1e-5f);
+
+    SampledVerifyOutcome out{};
+    const int k = std::max(0, draft_k);
+    for (int row = 0; row <= k; ++row) {
+        const bool has_draft = (row < k && draft != nullptr);
+        const int32_t d_tok = has_draft ? static_cast<int32_t>(draft[row]) : 0;
+        prepare_row_biases(sp, row, scratch.bias_ids, scratch.bias_vals);
+        const uint32_t* gmask =
+            (sp.grammar_row_masks && sp.grammar_stride_words > 0)
+                ? (sp.grammar_row_masks + static_cast<size_t>(row) * static_cast<size_t>(sp.grammar_stride_words))
+                : nullptr;
+        const PointMassRowResult rr = verify_point_mass_sampled_row(
+            row_logits + static_cast<size_t>(row) * static_cast<size_t>(vocab_size),
+            vocab_size, has_draft, d_tok, pcfg,
+            track_pen ? &scratch.pen_counts : nullptr,
+            scratch.bias_ids.empty() ? nullptr : scratch.bias_ids.data(),
+            scratch.bias_vals.empty() ? nullptr : scratch.bias_vals.data(),
+            static_cast<int>(scratch.bias_ids.size()),
+            gmask, rng_state, scratch);
+        if (!has_draft) {
+            out.accepted_len = k;
+            out.bonus_token = rr.token;
+            out.emitted_len = k + 1;
+            out.full_match = true;
+            out.needs_replay = false;
+            return out;
+        }
+        if (!rr.accepted) {
+            out.accepted_len = row;
+            out.bonus_token = rr.token;
+            out.emitted_len = row + 1;
+            out.full_match = false;
+            out.needs_replay = true;
+            return out;
+        }
+        if (track_pen && d_tok >= 0 && d_tok < vocab_size) {
+            ++scratch.pen_counts[d_tok];
+        }
+    }
+    return out;
+}
+
+// Optional exact lossless speculative sampling verification (Leviathan/Chen rule).
+// For row i in [0..draft_k-1]:
+//   - accept d_i if u_i <= min(1, p_target(d_i) / p_draft(d_i))
+//   - on first rejection at i=a, caller resamples bonus token from norm(max(0, p_target - p_draft)).
+// When p_draft is one-hot on draft[i] and p_target is one-hot on target_argmax[i], this reduces
+// identically to verify_burst_greedy().
 inline SampledVerifyOutcome verify_burst_sampled(
     const int64_t* draft,
     int draft_k,
@@ -371,6 +902,64 @@ inline bool v4_effort_allowed(
     return active_v4_rows <= 0;
 }
 
+// Wave-89 Track 3: Single authoritative V4 single-pass burst eligibility contract.
+// Fail-closed on: macro r=2 (3x2), v4_scratch_rows < M, M > max_chunk,
+// readonly_ghost without DeltaLog-GDP3, unaligned H3/DeltaLog strides,
+// and non-ghost 3x1 (which shares d_v4_gdp_state_ across m=2 and m=3 per token).
+struct V4BurstPolicyInput {
+    bool initialized = false;
+    bool in_guest_mode = false;
+    bool batch_slab_mode = false;
+    bool has_runtime_lora = false;
+    bool dola_active = false;
+    bool v4_loop_enabled = false;
+    bool v4_skip_request_active = false;
+    bool v4_macro_active_for_request = false;
+    int draft_k = kV4MinBurstK;
+    int v4_scratch_rows = 0;
+    int max_chunk = 0;
+    int eff_k_micro = 1;
+    bool v4_readonly_ghost = false;
+    bool gdp_decode_fused = false;
+    bool gdp_deltalog_active = false;
+    int gdp_ring_slot = 0;
+    bool h3_shape_ok = false;
+    bool deltalog_ptrs_ready = false;
+    bool strides_aligned16 = false;
+};
+
+inline constexpr bool v4_single_pass_burst_eligible(const V4BurstPolicyInput& in) noexcept {
+    if (!in.initialized || in.in_guest_mode || in.batch_slab_mode ||
+        in.has_runtime_lora || in.dola_active || !in.v4_loop_enabled) {
+        return false;
+    }
+    if (in.v4_skip_request_active) return false;
+    if (in.v4_macro_active_for_request) return false;
+    if (in.draft_k < kV4MinBurstK || in.draft_k > kV4MaxBurstK) return false;
+    const int M = in.draft_k + 1;
+    if (in.v4_scratch_rows < M || M > in.max_chunk) return false;
+    if (in.eff_k_micro < 1 || in.eff_k_micro > 3) return false;
+    if (in.v4_readonly_ghost) {
+        return in.gdp_decode_fused && in.gdp_deltalog_active &&
+               in.gdp_ring_slot == 0 && in.h3_shape_ok &&
+               in.deltalog_ptrs_ready && in.strides_aligned16;
+    }
+    return in.eff_k_micro <= 2;
+}
+
+inline constexpr size_t estimate_v4_burst_ghost_scratch_bytes(
+    bool v4_burst_enabled,
+    size_t ssm_layer_elems,
+    size_t conv_layer_elems,
+    size_t dl_row_elems) noexcept
+{
+    if (!v4_burst_enabled) return 0ULL;
+    const size_t slices = static_cast<size_t>(kV4GhostMaxSlices);
+    const size_t drafts_per_slice = static_cast<size_t>(kV4GhostSliceRows - 1);
+    return slices * (ssm_layer_elems + conv_layer_elems +
+                     (1ULL + drafts_per_slice) * dl_row_elems) * sizeof(float);
+}
+
 // Empirical 8-token hit probability from Opus #20 (hebel_bericht.md §1.3, Suchen/Ersetzen):
 //   match 4 -> 14%, 6-7 -> 16%, 8-11 -> 23%, 16-31 -> 44%, >= 32 -> 81%.
 // Converts to per-token conditional survival probability q = p_8^(1/8).
@@ -416,14 +1005,17 @@ inline double expected_replay_len_given_miss(int burst_k, double q) noexcept {
 struct EngineBurstOut {
     int draft_k = 0;
     int accepted_len = 0;        // a in [0..draft_k]
-    int32_t bonus_token = 0;     // argmax[a]
+    int32_t bonus_token = 0;     // argmax[a] or exact TVD=0 residual/target sample at row a
     bool replayed = false;       // true iff a < draft_k required pre_burst replay
+    bool v4_burst = false;       // true iff executed on V4 2x1/3x1 single-pass burst path
+    bool sampled = false;        // true iff verified via TVD=0 point-mass rejection sampling
+    uint64_t rng_state_out = 0;  // updated SplitMix64 state after burst (when sampled==true)
     double burst_ms = 0.0;       // wall ms for M = draft_k + 1 burst pass
     double replay_ms = 0.0;      // wall ms for replay pass (0.0 when full match)
 };
 
 // ============================================================================
-// Dynamic Schnellspur Controller (K in {16, 32, 64})
+// Dynamic Schnellspur Controller (Base K in {16, 32, 64}; V4 K in {8, 16, 32})
 // ============================================================================
 
 struct Config {
@@ -431,21 +1023,30 @@ struct Config {
     int min_match_len = kDefaultMinMatchLen;
     int min_burst_k = kMinBurstK;
     int max_burst_k = kMaxBurstK;
+    int v4_min_burst_k = kV4MinBurstK;
+    int v4_max_burst_k = kV4MaxBurstK;
     int miss_cooldown_steps = 4;
     int max_cooldown_steps = 16;
     double min_accept_ratio_to_continue = 0.50;
     double accept_ema_alpha = 0.25;
     double timing_ema_alpha = 0.20;
     double baseline_tok_per_ms = kDefaultBaselineTokPerMs;
+    double v4_baseline_tok_per_ms = kDefaultV4BaselineTokPerMs;
     double burst_ms_16 = kDefaultBurstMs16;
     double burst_ms_32 = kDefaultBurstMs32;
     double burst_ms_64 = kDefaultBurstMs64;
+    double v4_burst_ms_8 = kDefaultV4BurstMs8;
+    double v4_burst_ms_16 = kDefaultV4BurstMs16;
+    double v4_burst_ms_32 = kDefaultV4BurstMs32;
     double replay_base_ms = 3.8;            // D2D restore + fixed launch overhead
     double replay_scale_ms = 5.1;           // Opus #20 T(L) ≈ 3.6 + 5.1 * L^0.545
     double replay_exponent = 0.545;
+    double v4_replay_base_ms = 5.5;         // V4 D2D restore (base + V4 lanes) + fixed launch overhead
+    double v4_replay_scale_ms = 7.2;
     bool allow_v4_only_when_inactive = true;
     bool allow_v4_two_stage = false;        // NEFON_SCHNELLSPUR_V4_ROUTE_A (default 0 for clean A/B)
-    bool allow_sampled_verify = false;      // Greedy temp==0 first
+    bool allow_v4_burst = false;            // NEFON_SCHNELLSPUR_V4 (default 0)
+    bool allow_sampled_verify = false;      // NEFON_SCHNELLSPUR_SAMPLED (default 0)
 };
 
 inline bool parse_env_bool_default_false(const char* s) noexcept {
@@ -462,6 +1063,8 @@ inline Config config_from_env() noexcept {
     Config cfg{};
     cfg.enabled = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR"));
     cfg.allow_v4_two_stage = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR_V4_ROUTE_A"));
+    cfg.allow_v4_burst = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR_V4"));
+    cfg.allow_sampled_verify = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR_SAMPLED"));
     if (const char* mm = hf::env::get("NEFON_SCHNELLSPUR_MIN_MATCH"); mm && mm[0]) {
         cfg.min_match_len = std::clamp(std::atoi(mm), 4, 256);
     }
@@ -470,6 +1073,12 @@ inline Config config_from_env() noexcept {
         if (v >= kMaxBurstK)      cfg.max_burst_k = kMaxBurstK;
         else if (v >= kMidBurstK) cfg.max_burst_k = kMidBurstK;
         else                      cfg.max_burst_k = kMinBurstK;
+    }
+    if (const char* vmk = hf::env::get("NEFON_SCHNELLSPUR_V4_MAX_K"); vmk && vmk[0]) {
+        const int v = std::atoi(vmk);
+        if (v >= kV4MaxBurstK)      cfg.v4_max_burst_k = kV4MaxBurstK;
+        else if (v >= kV4MidBurstK) cfg.v4_max_burst_k = kV4MidBurstK;
+        else                        cfg.v4_max_burst_k = kV4MinBurstK;
     }
     return cfg;
 }
@@ -489,19 +1098,23 @@ struct GateInput {
     bool is_sticky_source = false;  // Came from PromptSuffixIndex::query_source continuity
     float temperature = 0.0f;
     bool has_grammar = false;
+    bool grammar_speculative_ok = false; // True iff grammar supports speculative per-row masks (!ch_dsg && can_speculate)
     bool has_penalties = false;
     bool has_logit_bias = false;
     bool force_tool_active = false;
     bool v4_enabled = false;
+    bool v4_burst_engine_ok = false; // Engine passed can_verify_schnellspur_v4()
     std::string_view effort = "none";
     int active_v4_rows = 0;
-    double baseline_tok_per_ms = 0.0; // <= 0 uses cfg.baseline_tok_per_ms
+    double baseline_tok_per_ms = 0.0; // <= 0 uses cfg.baseline_tok_per_ms (or v4_baseline_tok_per_ms)
 };
 
 struct Decision {
     bool trigger = false;
     bool two_stage_v4 = false;      // Route A: verify draft tokens via M<=7 V4 decode graphs (100% exact)
-    int burst_k = 0;                // 0, 16, 32, or 64
+    bool v4_burst = false;          // Wave-89: single-pass V4 2x1/3x1 burst (K in {8, 16, 32})
+    bool sampled = false;           // Wave-89: TVD=0 point-mass rejection sampler path
+    int burst_k = 0;                // Base: 16/32/64; V4: 8/16/32
     double expected_tokens = 0.0;
     double expected_tok_per_ms = 0.0;
     double est_burst_ms = 0.0;
@@ -574,20 +1187,28 @@ public:
     int consecutive_full_matches() const noexcept { return consecutive_full_matches_; }
     double ema_accept_ratio() const noexcept { return has_ema_ ? ema_accept_ratio_ : 0.0; }
 
-    double estimate_burst_ms(int burst_k) const noexcept {
-        return burst_ms_[idx_for_k(burst_k)];
+    double estimate_burst_ms(int burst_k, bool v4_burst = false) const noexcept {
+        return v4_burst ? v4_burst_ms_[idx_for_v4_k(burst_k)] : burst_ms_[idx_for_k(burst_k)];
     }
 
-    double estimate_replay_ms(double replay_len) const noexcept {
+    double estimate_replay_ms(double replay_len, bool v4_burst = false) const noexcept {
         const double l = std::max(1.0, replay_len);
-        return cfg_.replay_base_ms + cfg_.replay_scale_ms * std::pow(l, cfg_.replay_exponent);
+        const double base = v4_burst ? cfg_.v4_replay_base_ms : cfg_.replay_base_ms;
+        const double scale = v4_burst ? cfg_.v4_replay_scale_ms : cfg_.replay_scale_ms;
+        return base + scale * std::pow(l, cfg_.replay_exponent);
     }
 
-    // Current Lean-4 doubling ceiling: 16 -> 32 -> 64 (bounded by cfg_.max_burst_k).
-    int current_doubling_cap() const noexcept {
-        const uint64_t dk = doubling_draft_len(cfg_.min_burst_k, std::min(consecutive_full_matches_, 8));
-        const uint64_t cap = static_cast<uint64_t>(std::max(cfg_.min_burst_k, cfg_.max_burst_k));
-        return static_cast<int>(std::min(dk, cap));
+    // Current Lean-4 doubling ceiling: Base 16 -> 32 -> 64; V4 8 -> 16 -> 32.
+    int current_doubling_cap(bool v4_burst = false) const noexcept {
+        const int min_k = v4_burst ? cfg_.v4_min_burst_k : cfg_.min_burst_k;
+        const int max_k = v4_burst ? cfg_.v4_max_burst_k : cfg_.max_burst_k;
+        const uint64_t dk = doubling_draft_len(min_k, std::min(consecutive_full_matches_, 8));
+        const uint64_t cap = static_cast<uint64_t>(std::max(min_k, max_k));
+        int eff = static_cast<int>(std::min(dk, cap));
+        if (v4_burst && has_ema_ && stats_.bursts_attempted >= 2 && ema_accept_ratio_ < 0.70) {
+            eff = std::max(min_k, eff / 2);
+        }
+        return eff;
     }
 
     Decision evaluate(const GateInput& in) noexcept {
@@ -596,22 +1217,23 @@ public:
             d.reason = SkipReason::Disabled;
             return d;
         }
-        if (in.temperature > 0.0f && !cfg_.allow_sampled_verify) {
+        const bool is_sampled = (in.temperature > 0.0f);
+        if (is_sampled && !cfg_.allow_sampled_verify) {
             ++stats_.bursts_skipped_gate;
             d.reason = SkipReason::NonGreedyUnsupported;
             return d;
         }
-        if (in.has_grammar) {
+        if (in.has_grammar && !(cfg_.allow_sampled_verify && in.grammar_speculative_ok)) {
             ++stats_.bursts_skipped_gate;
             d.reason = SkipReason::GrammarActive;
             return d;
         }
-        if (in.has_penalties) {
+        if (in.has_penalties && !cfg_.allow_sampled_verify) {
             ++stats_.bursts_skipped_gate;
             d.reason = SkipReason::PenaltiesActive;
             return d;
         }
-        if (in.has_logit_bias) {
+        if (in.has_logit_bias && !cfg_.allow_sampled_verify) {
             ++stats_.bursts_skipped_gate;
             d.reason = SkipReason::LogitBiasActive;
             return d;
@@ -623,9 +1245,13 @@ public:
         }
         const bool v4_active_for_req = in.v4_enabled && in.effort != "none" && in.active_v4_rows > 0;
         bool use_two_stage_v4 = false;
+        bool use_v4_burst = false;
         if (!v4_effort_allowed(in.v4_enabled, in.effort, in.active_v4_rows,
                                cfg_.allow_v4_only_when_inactive)) {
-            if (cfg_.allow_v4_two_stage && v4_active_for_req) {
+            if (cfg_.allow_v4_burst && in.v4_burst_engine_ok && v4_active_for_req) {
+                use_v4_burst = true;
+            } else if (cfg_.allow_v4_two_stage && v4_active_for_req &&
+                       !is_sampled && !in.has_grammar && !in.has_penalties && !in.has_logit_bias) {
                 use_two_stage_v4 = true;
             } else {
                 ++stats_.bursts_skipped_v4;
@@ -643,24 +1269,29 @@ public:
             d.reason = SkipReason::MatchTooShort;
             return d;
         }
-        if (in.available_draft_len < cfg_.min_burst_k) {
+        const int eff_min_k = use_v4_burst ? cfg_.v4_min_burst_k : cfg_.min_burst_k;
+        const int eff_max_k = use_v4_burst ? cfg_.v4_max_burst_k : cfg_.max_burst_k;
+        if (in.available_draft_len < eff_min_k) {
             ++stats_.bursts_skipped_gate;
             d.reason = SkipReason::DraftTooShort;
             return d;
         }
-        if (in.headroom < cfg_.min_burst_k) {
+        if (in.headroom < eff_min_k) {
             ++stats_.bursts_skipped_gate;
             d.reason = SkipReason::InsufficientHeadroom;
             return d;
         }
 
-        const int hard_cap = std::min({cfg_.max_burst_k, in.available_draft_len, in.headroom});
+        const int hard_cap = std::min({eff_max_k, in.available_draft_len, in.headroom});
         const int dbl_cap = in.is_sticky_source
-            ? current_doubling_cap()
+            ? current_doubling_cap(use_v4_burst)
             : ((has_ema_ && ema_accept_ratio_ >= 0.90 && stats_.bursts_attempted >= 2)
-                   ? std::max(cfg_.min_burst_k, current_doubling_cap())
-                   : cfg_.min_burst_k);
+                   ? std::max(eff_min_k, current_doubling_cap(use_v4_burst))
+                   : eff_min_k);
         const int eff_cap = std::min(hard_cap, dbl_cap);
+        const bool use_sampled_path =
+            cfg_.allow_sampled_verify &&
+            (is_sampled || in.has_grammar || in.has_penalties || in.has_logit_bias);
 
         if (use_two_stage_v4) {
             int chosen_k = 0;
@@ -682,15 +1313,15 @@ public:
             return best;
         }
 
+        const double default_base = use_v4_burst ? cfg_.v4_baseline_tok_per_ms : cfg_.baseline_tok_per_ms;
         const double base_tpm = (in.baseline_tok_per_ms > 0.0 && std::isfinite(in.baseline_tok_per_ms))
             ? in.baseline_tok_per_ms
-            : cfg_.baseline_tok_per_ms;
+            : default_base;
 
         // Per-token survival estimate blends Opus #20 empirical prior with observed Schnellspur EMA.
         const double prior_q = prior_token_survival_for_match_len(in.matched_len);
         double q = prior_q;
         if (has_ema_) {
-            // Convert acceptance ratio EMA on bursts to a smooth per-token survival estimate.
             const double ema_q = std::clamp(ema_accept_ratio_, 0.50, 0.999);
             const double w = std::min(0.75, 0.25 * static_cast<double>(stats_.bursts_attempted));
             q = (1.0 - w) * prior_q + w * ema_q;
@@ -703,14 +1334,15 @@ public:
         best.reason = SkipReason::BelowBreakEven;
         double best_tpm = base_tpm;
 
-        for (int cand_k : kBurstKCandidates) {
-            if (cand_k < cfg_.min_burst_k || cand_k > eff_cap) continue;
+        const auto& cands = use_v4_burst ? kV4BurstKCandidates : kBurstKCandidates;
+        for (int cand_k : cands) {
+            if (cand_k < eff_min_k || cand_k > eff_cap) continue;
             const double exp_tok = expected_burst_emitted_tokens(cand_k, q);
             const double p_full = std::pow(std::clamp(q, 0.0, 1.0), static_cast<double>(cand_k));
             const double p_miss = 1.0 - p_full;
-            const double est_b_ms = estimate_burst_ms(cand_k);
+            const double est_b_ms = estimate_burst_ms(cand_k, use_v4_burst);
             const double est_r_ms = (p_miss > 1e-6)
-                ? (p_miss * estimate_replay_ms(expected_replay_len_given_miss(cand_k, q)))
+                ? (p_miss * estimate_replay_ms(expected_replay_len_given_miss(cand_k, q), use_v4_burst))
                 : 0.0;
             const double est_total_ms = est_b_ms + est_r_ms;
             if (!(est_total_ms > 0.0)) continue;
@@ -718,6 +1350,8 @@ public:
             if (tpm > best_tpm) {
                 best_tpm = tpm;
                 best.trigger = true;
+                best.v4_burst = use_v4_burst;
+                best.sampled = use_sampled_path;
                 best.burst_k = cand_k;
                 best.expected_tokens = exp_tok;
                 best.expected_tok_per_ms = tpm;
@@ -741,7 +1375,8 @@ public:
         int accepted_len,
         double burst_ms,
         double replay_ms,
-        bool truncated_early = false) noexcept
+        bool truncated_early = false,
+        bool v4_burst = false) noexcept
     {
         if (draft_k <= 0) return;
         const int a = std::clamp(accepted_len, 0, draft_k);
@@ -751,9 +1386,14 @@ public:
         stats_.bursts_emitted_tokens += static_cast<uint64_t>(a + 1);
         if (burst_ms > 0.0 && std::isfinite(burst_ms)) {
             stats_.total_burst_ms += burst_ms;
-            const size_t idx = idx_for_k(draft_k);
             const double alpha = std::clamp(cfg_.timing_ema_alpha, 0.01, 1.0);
-            burst_ms_[idx] = (1.0 - alpha) * burst_ms_[idx] + alpha * burst_ms;
+            if (v4_burst) {
+                const size_t idx = idx_for_v4_k(draft_k);
+                v4_burst_ms_[idx] = (1.0 - alpha) * v4_burst_ms_[idx] + alpha * burst_ms;
+            } else {
+                const size_t idx = idx_for_k(draft_k);
+                burst_ms_[idx] = (1.0 - alpha) * burst_ms_[idx] + alpha * burst_ms;
+            }
         }
         if (replay_ms > 0.0 && std::isfinite(replay_ms)) {
             stats_.total_replay_ms += replay_ms;
@@ -810,15 +1450,25 @@ private:
         return 0u;
     }
 
+    static constexpr size_t idx_for_v4_k(int burst_k) noexcept {
+        if (burst_k >= kV4MaxBurstK) return 2u;
+        if (burst_k >= kV4MidBurstK) return 1u;
+        return 0u;
+    }
+
     void init_costs() noexcept {
         burst_ms_[0] = cfg_.burst_ms_16;
         burst_ms_[1] = cfg_.burst_ms_32;
         burst_ms_[2] = cfg_.burst_ms_64;
+        v4_burst_ms_[0] = cfg_.v4_burst_ms_8;
+        v4_burst_ms_[1] = cfg_.v4_burst_ms_16;
+        v4_burst_ms_[2] = cfg_.v4_burst_ms_32;
     }
 
     Config cfg_{};
     Stats stats_{};
     std::array<double, 3> burst_ms_ = {kDefaultBurstMs16, kDefaultBurstMs32, kDefaultBurstMs64};
+    std::array<double, 3> v4_burst_ms_ = {kDefaultV4BurstMs8, kDefaultV4BurstMs16, kDefaultV4BurstMs32};
     double ema_accept_ratio_ = 0.0;
     bool has_ema_ = false;
     int cooldown_remaining_ = 0;

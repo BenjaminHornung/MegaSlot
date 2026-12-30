@@ -58,6 +58,7 @@ namespace v7 = hf::nemochonk::v7_rdna3;
 // ----------------------------------------------------------------------------
 inline constexpr const char* kEnvTiered654 = "NEFON_LM_HEAD_TIERED_654";
 inline constexpr const char* kEnvTiered854 = "NEFON_LM_HEAD_TIERED_854";
+inline constexpr const char* kEnvLmHead854Int8Sym = "NEFON_LM_HEAD_854_INT8_SYM";
 
 // Pure parser: only "1" / "true" / "yes" / "on" (case-insensitive, whitespace
 // ignored) enable the gate. Everything else (unset, empty, "0", "false",
@@ -84,6 +85,11 @@ inline bool parse_lm_head_tiered_654_env() {
 // Reads NEFON_LM_HEAD_TIERED_854 via hf::env::get (MEGASLOT_* takes priority).
 inline bool parse_lm_head_tiered_854_env() {
     return parse_lm_head_tiered_654_flag(hf::env::get(kEnvTiered854));
+}
+
+// Reads NEFON_LM_HEAD_854_INT8_SYM via hf::env::get (MEGASLOT_* takes priority).
+inline bool parse_lm_head_854_int8_sym_env() {
+    return parse_lm_head_tiered_654_flag(hf::env::get(kEnvLmHead854Int8Sym));
 }
 
 // ----------------------------------------------------------------------------
@@ -516,6 +522,12 @@ struct StHeaderParsed {
     uint64_t meta_g5_end_wg = 0u;
     bool has_tier0_bits = false;
     uint64_t meta_tier0_bits = 0u;
+    bool has_hi_bpw = false;
+    uint64_t meta_hi_bpw = 0u;
+    bool has_mid_bpw = false;
+    uint64_t meta_mid_bpw = 0u;
+    bool has_lo_bpw = false;
+    uint64_t meta_lo_bpw = 0u;
     bool has_pin_special_count = false;
     uint64_t meta_pin_special_count = 0u;
     bool has_total_slab_bytes = false;
@@ -524,10 +536,16 @@ struct StHeaderParsed {
     uint64_t meta_magic = 0u;
     bool has_engine_compat = false;
     std::string meta_engine_compat;
+    bool has_engine_m854_compat = false;
+    std::string meta_engine_m854_compat;
     bool has_mean_cone_centered = false;
     std::string meta_mean_cone_centered;
     bool has_format = false;
     std::string meta_format;
+    bool has_tier8_encoding = false;
+    std::string meta_tier8_encoding;
+    bool has_jensen_bias = false;
+    std::string meta_jensen_bias;
 };
 
 class SafetensorsJsonParser {
@@ -822,6 +840,12 @@ private:
                 if (!parse_meta_u64(k, v, out.has_g5_end_wg, out.meta_g5_end_wg)) return false;
             } else if (k == "tier0_bits") {
                 if (!parse_meta_u64(k, v, out.has_tier0_bits, out.meta_tier0_bits)) return false;
+            } else if (k == "hi_bpw") {
+                if (!parse_meta_u64(k, v, out.has_hi_bpw, out.meta_hi_bpw)) return false;
+            } else if (k == "mid_bpw") {
+                if (!parse_meta_u64(k, v, out.has_mid_bpw, out.meta_mid_bpw)) return false;
+            } else if (k == "lo_bpw") {
+                if (!parse_meta_u64(k, v, out.has_lo_bpw, out.meta_lo_bpw)) return false;
             } else if (k == "pin_special_count") {
                 if (!parse_meta_u64(k, v, out.has_pin_special_count, out.meta_pin_special_count)) return false;
             } else if (k == "total_slab_bytes") {
@@ -831,12 +855,21 @@ private:
             } else if (k == "engine_m654_compatible") {
                 out.has_engine_compat = true;
                 out.meta_engine_compat = v;
+            } else if (k == "engine_m854_compatible") {
+                out.has_engine_m854_compat = true;
+                out.meta_engine_m854_compat = v;
             } else if (k == "mean_cone_centered") {
                 out.has_mean_cone_centered = true;
                 out.meta_mean_cone_centered = v;
             } else if (k == "format") {
                 out.has_format = true;
                 out.meta_format = v;
+            } else if (k == "tier8_encoding") {
+                out.has_tier8_encoding = true;
+                out.meta_tier8_encoding = v;
+            } else if (k == "jensen_bias_applied") {
+                out.has_jensen_bias = true;
+                out.meta_jensen_bias = v;
             }
             skip_ws();
             if (consume(',')) {
@@ -1080,10 +1113,21 @@ inline bool load_m654_safetensors_file(const std::string& path,
             total_tensor_bytes += plan[i].bytes;
         }
 
-        // Validate optional metadata flags if present.
+        // Enforce Theorem T12: standalone Jensen row-bias must never be applied.
+        if (parsed.has_jensen_bias) {
+            const std::string jb = m654_detail::ascii_lower(parsed.meta_jensen_bias);
+            if (jb != "false" && jb != "0" && jb != "no" && jb != "none") {
+                m654_detail::set_err(err, "M654/M854 safetensors: REFUSED jensen_bias_applied='" +
+                                              parsed.meta_jensen_bias + "' (Theorem T12)");
+                return false;
+            }
+        }
+
+        // Validate optional metadata flags and disambiguate M654 vs M854 (W88 mul1 vs W89 int8_sym).
+        bool is_tier8_int8_sym = false;
         const uint32_t expected_magic = is_854 ? kFormatMagic854 : kFormatMagic;
         if (parsed.has_magic && parsed.meta_magic != expected_magic) {
-            m654_detail::set_err(err, "M654 safetensors: __metadata__.magic mismatch");
+            m654_detail::set_err(err, "M654/M854 safetensors: __metadata__.magic mismatch");
             return false;
         }
         if (parsed.has_format && !parsed.meta_format.empty()) {
@@ -1091,17 +1135,80 @@ inline bool load_m654_safetensors_file(const std::string& path,
                 ? (parsed.meta_format == "nemochonk_lm_head_tiered_854_v1")
                 : (parsed.meta_format == "nemochonk_lm_head_tiered_654_v1");
             if (!fmt_ok) {
-                m654_detail::set_err(err, "M654 safetensors: unsupported __metadata__.format '" +
+                m654_detail::set_err(err, "M654/M854 safetensors: unsupported __metadata__.format '" +
                                               parsed.meta_format + "'");
                 return false;
             }
         }
-        if (parsed.has_engine_compat) {
-            const std::string lc = m654_detail::ascii_lower(parsed.meta_engine_compat);
-            if (lc != "true" && lc != "1") {
-                m654_detail::set_err(err, "M654 safetensors: __metadata__.engine_m654_compatible is not true");
+        if (is_854) {
+            if (parsed.has_g6_end_wg) {
+                m654_detail::set_err(err, "M854 safetensors: unexpected __metadata__.g6_end_wg with w8_buf");
                 return false;
             }
+            if (parsed.has_hi_bpw && parsed.meta_hi_bpw != kTier8Bpw) {
+                m654_detail::set_err(err, "M854 safetensors: __metadata__.hi_bpw must be 8");
+                return false;
+            }
+            if (parsed.has_engine_m854_compat) {
+                const std::string lc = m654_detail::ascii_lower(parsed.meta_engine_m854_compat);
+                if (lc != "true" && lc != "1") {
+                    m654_detail::set_err(err, "M854 safetensors: __metadata__.engine_m854_compatible is not true");
+                    return false;
+                }
+            }
+            if (parsed.has_tier8_encoding) {
+                const std::string enc = m654_detail::ascii_lower(parsed.meta_tier8_encoding);
+                if (enc == "int8_sym") {
+                    is_tier8_int8_sym = true;
+                } else if (enc == "mul1" || enc == "exl3_mul1") {
+                    is_tier8_int8_sym = false;
+                } else {
+                    m654_detail::set_err(
+                        err, "M854 safetensors: unsupported __metadata__.tier8_encoding '" +
+                                 parsed.meta_tier8_encoding + "'");
+                    return false;
+                }
+            } else if (parsed.has_tier0_bits && parsed.meta_tier0_bits == kTier8Bpw &&
+                       !parsed.has_engine_m854_compat) {
+                // Wave-88 T1 EXL3 mul1 M854 safetensors (tagged with tier0_bits=8, no tier8_encoding).
+                is_tier8_int8_sym = false;
+            } else {
+                m654_detail::set_err(
+                    err, "M854 safetensors: w8_buf requires __metadata__.tier8_encoding ('int8_sym' or 'exl3_mul1') or tier0_bits='8'");
+                return false;
+            }
+        } else {
+            if (parsed.has_engine_compat) {
+                const std::string lc = m654_detail::ascii_lower(parsed.meta_engine_compat);
+                if (lc != "true" && lc != "1") {
+                    m654_detail::set_err(err, "M654 safetensors: __metadata__.engine_m654_compatible is not true");
+                    return false;
+                }
+            }
+            if (parsed.has_g8_end_wg) {
+                m654_detail::set_err(err, "M654 safetensors: unexpected __metadata__.g8_end_wg with w6_buf");
+                return false;
+            }
+            if (parsed.has_hi_bpw && parsed.meta_hi_bpw != kTier6Bpw) {
+                m654_detail::set_err(err, "M654 safetensors: __metadata__.hi_bpw must be 6");
+                return false;
+            }
+            if (parsed.has_tier8_encoding) {
+                const std::string t8 = m654_detail::ascii_lower(parsed.meta_tier8_encoding);
+                if (!t8.empty() && t8 != "none") {
+                    m654_detail::set_err(err, "M654 safetensors: unexpected tier8_encoding='" +
+                                                  parsed.meta_tier8_encoding + "' with w6_buf");
+                    return false;
+                }
+            }
+        }
+        if (parsed.has_mid_bpw && parsed.meta_mid_bpw != kTier5Bpw) {
+            m654_detail::set_err(err, "M654/M854 safetensors: __metadata__.mid_bpw must be 5");
+            return false;
+        }
+        if (parsed.has_lo_bpw && parsed.meta_lo_bpw != kTier4Bpw) {
+            m654_detail::set_err(err, "M654/M854 safetensors: __metadata__.lo_bpw must be 4");
+            return false;
         }
         if (parsed.has_weights_per_ring && parsed.meta_weights_per_ring != kWeightsPerRing) {
             m654_detail::set_err(err, "M654 safetensors: __metadata__.weights_per_ring mismatch");
@@ -1200,7 +1307,8 @@ inline bool load_m654_safetensors_file(const std::string& path,
             static_cast<uint32_t>(g5_end_wg),
             static_cast<uint32_t>(pin_special_count),
             static_cast<uint32_t>(rows_per_wg),
-            tier0_bpw);
+            tier0_bpw,
+            is_tier8_int8_sym);
         if (!header.is_valid() ||
             header.w6_bytes != w6_sz ||
             header.w5_bytes != w5_sz ||
@@ -1344,10 +1452,17 @@ inline bool eval_logits_cpu(const Tiered654LmHeadHostImage& img,
     const uint32_t tier6_rows = h.g6_end_wg * rpw;
     const uint32_t tier5_rows = (h.g5_end_wg - h.g6_end_wg) * rpw;
     const uint32_t tier0_bpw = h.tier0_bits();
+    const bool is_i8_sym = h.is_tier8_int8_sym();
     for (uint32_t srow = 0u; srow < h.vocab_size; ++srow) {
         const uint32_t wg = srow / rpw;
         const Tier tier = tier_for_wg(wg, h.g6_end_wg, h.g5_end_wg, tier0_bpw);
         const uint32_t wpr = words_per_ring(tier);
+        if (tier == Tier::Tier8 && is_i8_sym) {
+            const uint32_t* row = img.w6_buf.data() + static_cast<size_t>(srow) * rings * wpr;
+            logits_out[img.inv_perm[srow]] =
+                dequant_dot_row_int8_sym(row, img.row_sc[srow], h_in_f16, rings);
+            continue;
+        }
         uint32_t lrow = 0u;
         const uint32_t* slab = nullptr;
         if (tier == Tier::Tier8 || tier == Tier::Tier6) {
@@ -1363,6 +1478,48 @@ inline bool eval_logits_cpu(const Tiered654LmHeadHostImage& img,
         const uint32_t* row = slab + static_cast<size_t>(lrow) * rings * wpr;
         logits_out[img.inv_perm[srow]] =
             dequant_dot_row(row, img.row_sc[srow], h_in_f16, tier, rings);
+    }
+    return true;
+}
+
+// Direct FP32-hidden-state CPU evaluator for M854 int8_sym (matches Python
+// build_lm_head_tiered_854_centered.py dequantize_band_rows_int8_sym @ h_f32).
+inline bool eval_logits_int8_sym_f32_cpu(const Tiered654LmHeadHostImage& img,
+                                         const float* h_in_f32,
+                                         float* logits_out) noexcept {
+    const Tiered654Header& h = img.header;
+    if (!h_in_f32 || !logits_out || !img.validate_buffers() || !h.is_tier8_int8_sym()) {
+        return false;
+    }
+    const uint32_t rpw = h.rows_per_wg;
+    const uint32_t rings = h.rings_per_row;
+    const uint32_t tier0_rows = h.g6_end_wg * rpw;
+    const uint32_t tier5_rows = (h.g5_end_wg - h.g6_end_wg) * rpw;
+    std::vector<uint16_t> h_f16;
+    for (uint32_t srow = 0u; srow < h.vocab_size; ++srow) {
+        const uint32_t wg = srow / rpw;
+        const Tier tier = tier_for_wg(wg, h.g6_end_wg, h.g5_end_wg, true);
+        if (tier == Tier::Tier8) {
+            const uint32_t* row =
+                img.w6_buf.data() + static_cast<size_t>(srow) * rings * kTier8WordsPerRing;
+            logits_out[img.inv_perm[srow]] =
+                dequant_dot_row_int8_sym_f32(row, img.row_sc[srow], h_in_f32, h.hidden_dim);
+        } else {
+            if (h_f16.empty()) {
+                h_f16.resize(h.hidden_dim);
+                for (uint32_t i = 0u; i < h.hidden_dim; ++i) {
+                    h_f16[i] = f32_to_f16_bits(h_in_f32[i]);
+                }
+            }
+            const uint32_t wpr = words_per_ring(tier);
+            const uint32_t lrow = (tier == Tier::Tier5)
+                                      ? (srow - tier0_rows)
+                                      : (srow - tier0_rows - tier5_rows);
+            const uint32_t* slab = (tier == Tier::Tier5) ? img.w5_buf.data() : img.w4_buf.data();
+            const uint32_t* row = slab + static_cast<size_t>(lrow) * rings * wpr;
+            logits_out[img.inv_perm[srow]] =
+                dequant_dot_row(row, img.row_sc[srow], h_f16.data(), tier, rings);
+        }
     }
     return true;
 }
@@ -1507,6 +1664,9 @@ inline bool Tiered654LmHeadRuntime::eval_logits_gpu(const uint16_t* h_in_f16,
     p.logits = static_cast<float*>(d_logits_);
     p.g6_end_wg = header_.g6_end_wg;
     p.g5_end_wg = header_.g5_end_wg;
+    if (header_.is_tier8_int8_sym()) {
+        return v7::launch_lm_head_tiered_854_int8sym_1dispatch(p, stream);
+    }
     if (header_.is_tier0_8bit()) {
         return v7::launch_lm_head_tiered_854_1dispatch(p, stream);
     }

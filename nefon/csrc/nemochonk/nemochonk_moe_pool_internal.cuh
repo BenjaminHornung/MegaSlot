@@ -276,32 +276,30 @@ static __device__ __forceinline__ void nc_exl3_lds_sync() {
 static __device__ __forceinline__ int nc_exl3_splitk_arrive_last_n(
     uint32_t* done_slot, int total_arrivals, int n_arr)
 {
-    if (n_arr <= 0) return 0;
-    if (total_arrivals <= n_arr) {
+    if (done_slot == nullptr || n_arr <= 0 || total_arrivals <= 0) return 0;
+    int is_last = 1;
+    if (total_arrivals > n_arr) {
+        const unsigned int n_u = static_cast<unsigned int>(n_arr);
+        const unsigned int t_u = static_cast<unsigned int>(total_arrivals);
+#if defined(__HIP_PLATFORM_AMD__)
+        const unsigned int old = __scoped_atomic_fetch_add(
+            done_slot, n_u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+#else
+        __threadfence();
+        const unsigned int old = atomicAdd(done_slot, n_u);
+#endif
+        // Overflow-proof single-crossing guard (0 < n_u < t_u <= INT_MAX):
+        // (old - (t_u - n_u)) < n_u holds iff (t_u - n_u) <= old < t_u.
+        is_last = (static_cast<unsigned int>(old - (t_u - n_u)) < n_u) ? 1 : 0;
+    }
+    if (is_last) {
 #if defined(__HIP_PLATFORM_AMD__)
         __scoped_atomic_store_n(done_slot, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
 #else
         *done_slot = 0u;
 #endif
-        return 1;
-    }
-#if defined(__HIP_PLATFORM_AMD__)
-    const unsigned int old = __scoped_atomic_fetch_add(
-        done_slot, static_cast<unsigned int>(n_arr), __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-    const int is_last = (old + static_cast<unsigned int>(n_arr) == static_cast<unsigned int>(total_arrivals)) ? 1 : 0;
-    if (is_last) {
-        __scoped_atomic_store_n(done_slot, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
     return is_last;
-#else
-    __threadfence();
-    const unsigned int old = atomicAdd(done_slot, static_cast<unsigned int>(n_arr));
-    const int is_last = (old + static_cast<unsigned int>(n_arr) == static_cast<unsigned int>(total_arrivals)) ? 1 : 0;
-    if (is_last) {
-        *done_slot = 0u;
-    }
-    return is_last;
-#endif
 }
 
 static __device__ __forceinline__ int nc_exl3_splitk_arrive_last(
@@ -442,9 +440,11 @@ static __device__ __forceinline__ void nc_exl3_w2_fused_epilogue_sacc_n(
     __syncthreads();
     __shared__ int s_is_last;
     if (threadIdx.x == 0) {
-        s_is_last = nc_exl3_splitk_arrive_last_n(
-            done_counters + static_cast<size_t>(nb) * static_cast<size_t>(EXL3_W2_DONE_STRIDE),
-            total_arrivals, n_arr);
+        s_is_last = (total_arrivals > 0 && n_arr > 0 && done_counters != nullptr)
+            ? nc_exl3_splitk_arrive_last_n(
+                  done_counters + static_cast<uint32_t>(nb) * static_cast<uint32_t>(EXL3_W2_DONE_STRIDE),
+                  total_arrivals, n_arr)
+            : 0;
     }
     nc_exl3_lds_sync();
     if (!s_is_last) return;
@@ -5784,6 +5784,8 @@ struct PrefillW2 {
 
 template<bool NT, bool VARA2, bool BF, int MNM, int TM>
 void launch_prefill_w2(const PrefillW2& args);
+
+void launch_m1_w1w2_fused_2b(const DecodeM1& args);
 
 } // namespace pool_detail
 } // namespace hf::nemochonk

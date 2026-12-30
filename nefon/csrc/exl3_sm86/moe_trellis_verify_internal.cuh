@@ -72,6 +72,7 @@ static __device__ __forceinline__ void exl3_lds_sync() {
 }
 
 static __device__ __forceinline__ int exl3_splitk_arrive_last(int blk, int k_grid, int done_bank = 0) {
+    if (blk < 0 || blk >= EXL3_SPLITK_MAX_BLK128 || k_grid <= 0) return 0;
     unsigned int* slot = &g_exl3_splitk_done[done_bank & 7][blk];
 #if defined(__HIP_PLATFORM_AMD__)
     // __ATOMIC_ACQ_REL at __MEMORY_SCOPE_DEVICE already ensures prior stores in this CTA are

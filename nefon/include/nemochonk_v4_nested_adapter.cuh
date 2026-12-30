@@ -5681,6 +5681,7 @@ static __global__ __launch_bounds__(256) void v4_micro_combine_single_fp24_fused
 // ============================================================================
 
 __device__ __forceinline__ int d_v4_arrive_last(int* slot, int expected) noexcept {
+    if (slot == nullptr || expected <= 0) return 0;
 #if defined(__HIP_PLATFORM_AMD__)
     const int old = __scoped_atomic_fetch_add(slot, 1, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
     const int is_last = (old == expected - 1) ? 1 : 0;
@@ -11294,10 +11295,11 @@ inline void launch_v4_macro_marlin_bridge(
     float* s_out,
     cudaStream_t stream)
 {
-    if (!p.has_marlin_bridge || M <= 0 || !s_cur || !x_entry || !s_out) return;
+    if (!p.has_marlin_bridge || M <= 0 || p.marlin_rank <= 0 || p.marlin_rank > kMaxMarlinRank ||
+        !s_cur || !x_entry || !s_out) return;
     const bool use_soft = (d_logits != nullptr && d_emb != nullptr && d_part_v != nullptr &&
                            d_part_i != nullptr && V > 0 && p.marlin_shortlist_k > 0);
-    const int K = use_soft ? std::min(p.marlin_shortlist_k, V) : 0;
+    const int K = use_soft ? std::min(std::min(p.marlin_shortlist_k, V), kMaxMarlinShortlist) : 0;
     if (use_soft) {
         dev_detail::v4_macro_marlin_topk_stage1_kernel<<<dim3(kMarlinTopkSplits, unsigned(M), 1u), 256, 0, stream>>>(
             d_logits, V, K, d_part_v, d_part_i, M);
@@ -11330,9 +11332,11 @@ inline void launch_v4_macro_dsa_q_p0b(
     const bool has_gr = p.has_good_readers;
     if (!has_qo && !has_gr) return;
     const int qr = has_qo ? (use_ref ? p.dsa_qo_ref_rank : p.dsa_qo_p2_rank) : 0;
+    if (has_qo && (qr <= 0 || qr > kMaxDsaQoRank)) return;
     const float* qa = has_qo ? ((use_ref ? p.dsa_qo_ref_qa : p.dsa_qo_p2_qa) + size_t(qo) * size_t(qr) * kDim) : nullptr;
     const float* qb = has_qo ? ((use_ref ? p.dsa_qo_ref_qb : p.dsa_qo_p2_qb) + size_t(qo) * kDsaQDim * size_t(qr)) : nullptr;
     const int gr = has_gr ? p.gr_rank : 0;
+    if (has_gr && (gr <= 0 || gr > kMaxGrRank)) return;
     const float* gw0 = has_gr ? (p.gr_r_w0 + size_t(qo) * size_t(gr) * kDim) : nullptr;
     const float* gb0 = has_gr ? (p.gr_r_b0 + size_t(qo) * size_t(gr)) : nullptr;
     const float* gw2 = has_gr ? (p.gr_r_w2 + size_t(qo) * size_t(gr)) : nullptr;
@@ -11349,6 +11353,7 @@ inline void launch_v4_macro_dsa_o_delta(
     const bool has_qo = use_ref ? p.has_dsa_qo_ref : p.has_dsa_qo_p2;
     if (!has_qo) return;
     const int qr = use_ref ? p.dsa_qo_ref_rank : p.dsa_qo_p2_rank;
+    if (qr <= 0 || qr > kMaxDsaQoRank) return;
     const float* oa = (use_ref ? p.dsa_qo_ref_oa : p.dsa_qo_p2_oa) + size_t(qo) * size_t(qr) * kDsaQDim;
     const float* ob = (use_ref ? p.dsa_qo_ref_ob : p.dsa_qo_p2_ob) + size_t(qo) * kDim * size_t(qr);
     dev_detail::v4_macro_dsa_o_delta_kernel<<<unsigned(M), 256, 0, stream>>>(
@@ -11361,6 +11366,7 @@ inline void launch_v4_macro_good_readers_write(
 {
     if (!p.has_good_readers || qo < 0 || qo >= kNumL3Pairs || M <= 0 || kv_dim <= 0 || !x_mix || !k_io || !v_io) return;
     const int gr = p.gr_rank;
+    if (gr <= 0 || gr > kMaxGrRank) return;
     dev_detail::v4_macro_good_readers_write_kernel<<<unsigned(M), 256, 0, stream>>>(
         x_mix, k_io, v_io, kv_dim,
         p.gr_w_w0 + size_t(qo) * size_t(gr) * kDim,

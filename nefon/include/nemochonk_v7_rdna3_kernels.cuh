@@ -191,6 +191,33 @@ struct LmHeadTiered654Params {
     uint32_t g5_end_wg = 0u;                // Cumulative Tier-5 boundary (g6_end_wg <= g5_end_wg <= 1152)
 };
 
+struct RouterInt8GemvParams {
+    const uint32_t* q_packed = nullptr;      // [E, H / 4] packed 4x int8 LE (16-B aligned for fast path)
+    const float* row_sc = nullptr;           // [E] F32 per-row scale
+    const uint16_t* mean_cone_f16 = nullptr; // [H] F16 optional Rank-1 mean-cone g_bar
+    const float* x_in = nullptr;             // [M, x_stride_elems] FP32 input (d_sc_in_)
+    float* y_out = nullptr;                  // [M, y_stride_elems] FP32 output (router logits)
+    uint32_t E = 0u;                         // num_experts (e.g. 512)
+    uint32_t H = 0u;                         // hidden_dim (e.g. 3072; divisible by 4)
+    uint32_t M = 0u;                         // batch rows (>= 1)
+    uint32_t x_stride_elems = 0u;            // >= H
+    uint32_t y_stride_elems = 0u;            // >= E
+    const int32_t* d_early_stop = nullptr;   // optional graph early-stop device flag
+};
+
+inline bool validate_router_int8_gemv_params(const RouterInt8GemvParams& p) noexcept {
+    if (!p.q_packed || !p.row_sc || !p.x_in || !p.y_out) {
+        return false;
+    }
+    if (p.E == 0u || p.H == 0u || (p.H % 4u) != 0u || p.M == 0u) {
+        return false;
+    }
+    if (p.x_stride_elems < p.H || p.y_stride_elems < p.E) {
+        return false;
+    }
+    return true;
+}
+
 struct FusedDlcGemvLoraParams {
     const float* W_stream = nullptr;        // [M, k_stride_f4 * 4] (16B-aligned float4 rows, DLC=1)
     const float* x_in = nullptr;            // [k_f4 * 4] (16B-aligned float4, HOT MALL-cached)
@@ -390,6 +417,38 @@ inline bool fused_dlc_gemv_lora_f16_cpu_ref(const FusedDlcGemvLoraF16Params& p) 
             }
         }
         p.y_out[row] = acc + e;
+    }
+    return true;
+}
+
+inline bool router_int8_gemv_cpu_ref(const RouterInt8GemvParams& p) noexcept {
+    if (!validate_router_int8_gemv_params(p)) {
+        return false;
+    }
+    const uint32_t wpr = p.H >> 2;
+    for (uint32_t m = 0u; m < p.M; ++m) {
+        const float* xm = p.x_in + static_cast<size_t>(m) * p.x_stride_elems;
+        float* ym = p.y_out + static_cast<size_t>(m) * p.y_stride_elems;
+        double mc = 0.0;
+        if (p.mean_cone_f16 != nullptr) {
+            for (uint32_t d = 0u; d < p.H; ++d) {
+                mc += static_cast<double>(f16_bits_to_f32_host(p.mean_cone_f16[d])) *
+                      static_cast<double>(xm[d]);
+            }
+        }
+        for (uint32_t e = 0u; e < p.E; ++e) {
+            const uint32_t* row = p.q_packed + static_cast<size_t>(e) * wpr;
+            double acc = 0.0;
+            for (uint32_t w = 0u; w < wpr; ++w) {
+                const uint32_t pk = row[w];
+                const uint32_t d0 = w << 2;
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const int8_t qi = static_cast<int8_t>((pk >> (k * 8u)) & 0xFFu);
+                    acc += static_cast<double>(qi) * static_cast<double>(xm[d0 + k]);
+                }
+            }
+            ym[e] = static_cast<float>(acc * static_cast<double>(p.row_sc[e]) + mc);
+        }
     }
     return true;
 }
@@ -942,6 +1001,103 @@ hipError_t launch_dola_apc_m854_kernel(
     float alpha, float beta, int32_t* d_argmax_out, hipStream_t stream,
     bool mask_reserved_992_995 = false, int32_t banned_tok = -1, int32_t banned_tok2 = -1);
 #endif
+
+// Wave-89 T5: M854 int8_sym zero-LDS Tier-0 LM-Head + Router-PhantomFold INT8 GEMV
+bool launch_lm_head_tiered_854_int8sym_1dispatch(const LmHeadTiered654Params& params,
+                                                 StreamHandle stream = nullptr);
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_854_int8sym_batched(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    cudaStream_t stream);
+cudaError_t launch_lm_head_tiered_854_int8sym_top8_only(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+cudaError_t launch_lm_head_tiered_854_int8sym_1dispatch_argmax(
+    const LmHeadTiered654Params& params,
+    const float* x_f32,
+    int M,
+    int h_stride_elems,
+    int32_t* d_argmax_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    float* d_logits_out = nullptr,
+    int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr,
+    int32_t* d_stage_idx = nullptr);
+cudaError_t launch_dola_apc_m854_int8sym_kernel(
+    const LmHeadTiered654Params& params,
+    const int32_t* d_fwd_perm,
+    const float* d_h1_normed_f32,
+    float* d_logits_final,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    float alpha,
+    float beta,
+    int32_t* d_argmax_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1);
+cudaError_t launch_router_int8_gemv(
+    const RouterInt8GemvParams& params,
+    cudaStream_t stream);
+#else
+hipError_t launch_lm_head_tiered_854_int8sym_batched(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    hipStream_t stream);
+hipError_t launch_lm_head_tiered_854_int8sym_top8_only(
+    const LmHeadTiered654Params& params,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    hipStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+hipError_t launch_lm_head_tiered_854_int8sym_1dispatch_argmax(
+    const LmHeadTiered654Params& params,
+    const float* x_f32,
+    int M,
+    int h_stride_elems,
+    int32_t* d_argmax_out,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1,
+    float* d_logits_out = nullptr,
+    int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr,
+    int32_t* d_stage_idx = nullptr);
+hipError_t launch_dola_apc_m854_int8sym_kernel(
+    const LmHeadTiered654Params& params,
+    const int32_t* d_fwd_perm,
+    const float* d_h1_normed_f32,
+    float* d_logits_final,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    float alpha,
+    float beta,
+    int32_t* d_argmax_out,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1);
+hipError_t launch_router_int8_gemv(
+    const RouterInt8GemvParams& params,
+    hipStream_t stream);
+#endif
 #else
 inline bool launch_k1s_int8_sudot4(const K1sSudot4Params& params,
                                    StreamHandle stream = nullptr) noexcept {
@@ -1228,6 +1384,55 @@ inline int launch_dola_apc_m854_kernel(
     (void)M; (void)h_stride_elems; (void)logits_stride_elems; (void)alpha; (void)beta;
     (void)d_argmax_out; (void)stream; (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2;
     return -1;
+}
+#endif
+
+inline bool launch_lm_head_tiered_854_int8sym_1dispatch(const LmHeadTiered654Params& params,
+                                                        StreamHandle stream = nullptr) noexcept {
+    (void)params; (void)stream; return false;
+}
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__CUDACC__)
+inline int launch_lm_head_tiered_854_int8sym_batched(
+    const LmHeadTiered654Params& params, int M, int h_stride_elems, int logits_stride_elems,
+    StreamHandle stream = nullptr) noexcept {
+    (void)params; (void)M; (void)h_stride_elems; (void)logits_stride_elems; (void)stream; return -1;
+}
+
+inline int launch_lm_head_tiered_854_int8sym_top8_only(
+    const LmHeadTiered654Params& params, int M, int h_stride_elems, int logits_stride_elems,
+    StreamHandle stream = nullptr, const int32_t* d_early_stop = nullptr) noexcept {
+    (void)params; (void)M; (void)h_stride_elems; (void)logits_stride_elems;
+    (void)stream; (void)d_early_stop; return -1;
+}
+
+inline int launch_lm_head_tiered_854_int8sym_1dispatch_argmax(
+    const LmHeadTiered654Params& params, const float* x_f32, int M, int h_stride_elems,
+    int32_t* d_argmax_out, StreamHandle stream = nullptr, bool mask_reserved_992_995 = false,
+    int32_t banned_tok = -1, int32_t banned_tok2 = -1, float* d_logits_out = nullptr,
+    int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr, int32_t* d_stage_idx = nullptr) noexcept {
+    (void)params; (void)x_f32; (void)M; (void)h_stride_elems; (void)d_argmax_out;
+    (void)stream; (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2;
+    (void)d_logits_out; (void)logits_stride_elems; (void)d_stage_vals; (void)d_stage_idx;
+    return -1;
+}
+
+inline int launch_dola_apc_m854_int8sym_kernel(
+    const LmHeadTiered654Params& params, const int32_t* d_fwd_perm, const float* d_h1_normed_f32,
+    float* d_logits_final, int M, int h_stride_elems, int logits_stride_elems, float alpha,
+    float beta = 0.1f, int32_t* d_argmax_out = nullptr, StreamHandle stream = nullptr,
+    bool mask_reserved_992_995 = false, int32_t banned_tok = -1,
+    int32_t banned_tok2 = -1) noexcept {
+    (void)params; (void)d_fwd_perm; (void)d_h1_normed_f32; (void)d_logits_final;
+    (void)M; (void)h_stride_elems; (void)logits_stride_elems; (void)alpha; (void)beta;
+    (void)d_argmax_out; (void)stream; (void)mask_reserved_992_995; (void)banned_tok;
+    (void)banned_tok2; return -1;
+}
+
+inline int launch_router_int8_gemv(const RouterInt8GemvParams& params,
+                                   StreamHandle stream = nullptr) noexcept {
+    (void)params; (void)stream; return -1;
 }
 #endif
 #endif

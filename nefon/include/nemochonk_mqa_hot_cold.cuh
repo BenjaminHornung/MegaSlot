@@ -459,16 +459,36 @@ void hc_hot_panel_kernel(View a,
                 // Base-2 logit, matching the consumer's dsa_mqa_exp2f convention.
                 const float x = acc * scale * head_alpha * 1.4426950408889634f;
                 // Serialise the per-(query, head) online update.
+                int abort_i = 0;
+                int got_lock_i = 0;
                 if (lane == 0) {
                     int spin = 0;
                     while (atomicCAS(a.lock + q, 0u, 1u) != 0u) {
                         if (++spin > kLockSpinMax) { atomicExch(a.ctl + kCtlLockFail, 1u); break; }
                     }
+                    got_lock_i = (spin <= kLockSpinMax) ? 1 : 0;
                 }
                 // Wave32 runs in lockstep, so every lane is past the acquire here; the fence
                 // orders the mh/lh/o_hot loads below against lane 0's successful CAS.
                 __threadfence();
-                if (a.ctl[kCtlLockFail]) { if (lane == 0) atomicExch(a.lock + q, 0u); return; }
+                if (lane == 0) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+                    const uint32_t lf = __scoped_atomic_load_n(a.ctl + kCtlLockFail, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+#else
+                    const uint32_t lf = atomicAdd(a.ctl + kCtlLockFail, 0u);
+#endif
+                    abort_i = (lf != 0u || got_lock_i == 0) ? 1 : 0;
+                }
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+                abort_i = __shfl(abort_i, 0, 32);
+#else
+                abort_i = __shfl_sync(0xFFFFFFFFu, abort_i, 0);
+#endif
+                if (abort_i != 0) {
+                    // Only the wave that actually acquired a.lock[q] may release it.
+                    if (lane == 0 && got_lock_i != 0) atomicExch(a.lock + q, 0u);
+                    return;
+                }
                 float* op = o_hot + slot * kDim;
                 const float m_old = a.mh[slot];
                 const float l_old = a.lh[slot];

@@ -31,9 +31,11 @@
 #include "nemochonk_audit_dump.hpp"
 #include "nemochonk_avx512_indexer.hpp"
 #include "nemochonk_router_thermo.hpp"
+#include "nemochonk_router_int8.hpp"
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_v4_nested_adapter.cuh"
 #include "nemochonk_v4_speed_bridges.cuh"
+#include "v4_pair_mall_policy.hpp"
 #if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
 namespace hf::nemochonk::v4_speed {
 void launch_w80_lc_rmsnorm_wht128(
@@ -1503,6 +1505,7 @@ public:
     void fork_batch_slots_from_live(const int32_t* slot_ids, int B);
     void set_batch_slot_phase(int slot, uint8_t phase);
     void set_batch_slot_decensor_think(int slot, bool in_think);
+    void set_batch_slot_v4_skip(int slot, bool skip);
     void forward_batch_decode(
         const int32_t* slot_ids,
         const int64_t* tokens,
@@ -1779,6 +1782,48 @@ public:
                !has_any_runtime_lora() && !dola_active_ &&
                (!v4_loop_enabled_ || (v4_skip_on_effort_none_ && v4_skip_request_));
     }
+    bool can_verify_schnellspur_v4(int draft_k = hf::nemochonk::schnellspur::kV4MinBurstK) const noexcept {
+        const bool v4_macro_active =
+            in_v4_macro_r2_ ||
+            (v4_macro_rtr_ro_active_ &&
+             (!v4_request_policy_set_ || v4_macro_effort_tier_allows(v4_request_effort_tier_)));
+        const int eff_k_micro_raw = v4_request_policy_set_
+            ? std::min(v4_k_micro_, v4_request_policy_.k_micro)
+            : v4_k_micro_;
+        const int eff_k_micro = std::clamp(
+            (eff_k_micro_raw >= 3 && v4_bank_micro_.erase0_b_m3 == nullptr) ? 2 : eff_k_micro_raw,
+            1, 3);
+        const int c_dim = cfg_.gdp_n_qk_heads * cfg_.gdp_qk_head_dim +
+                          cfg_.gdp_n_qk_heads * cfg_.gdp_num_householder * cfg_.gdp_qk_head_dim +
+                          cfg_.gdp_n_v_heads * cfg_.gdp_num_householder * cfg_.gdp_v_head_dim;
+        hf::nemochonk::schnellspur::V4BurstPolicyInput vin{};
+        vin.initialized = initialized_;
+        vin.in_guest_mode = in_guest_mode_;
+        vin.batch_slab_mode = batch_slab_mode_;
+        vin.has_runtime_lora = has_any_runtime_lora();
+        vin.dola_active = dola_active_;
+        vin.v4_loop_enabled = v4_loop_enabled_;
+        vin.v4_skip_request_active = (v4_skip_on_effort_none_ && v4_skip_request_);
+        vin.v4_macro_active_for_request = v4_macro_active;
+        vin.draft_k = draft_k;
+        vin.v4_scratch_rows = v4_scratch_rows_;
+        vin.max_chunk = max_chunk_;
+        vin.eff_k_micro = eff_k_micro;
+        vin.v4_readonly_ghost = v4_readonly_ghost_;
+        vin.gdp_decode_fused = gdp_decode_fused_;
+        vin.gdp_deltalog_active = gdp_deltalog_active_;
+        vin.gdp_ring_slot = gdp_ring_slot_;
+        vin.h3_shape_ok = (cfg_.gdp_conv_kernel_size == 4 &&
+                           cfg_.gdp_n_qk_heads > 0 && cfg_.gdp_n_qk_heads == cfg_.gdp_n_v_heads &&
+                           cfg_.gdp_qk_head_dim == 128 && cfg_.gdp_v_head_dim == 64 &&
+                           cfg_.gdp_num_householder > 0 && cfg_.gdp_num_householder <= 8 &&
+                           c_dim > 0);
+        vin.deltalog_ptrs_ready = (d_gdp_deltalog_ != nullptr && d_v4_gdp_deltalog_m0_ != nullptr &&
+                                   gdp_deltalog_row_elems_ > 0);
+        vin.strides_aligned16 = ((v4_ssm_layer_elems_ | v4_conv_layer_elems_ |
+                                  gdp_deltalog_row_elems_ | static_cast<size_t>(std::max(0, c_dim))) & 3u) == 0u;
+        return hf::nemochonk::schnellspur::v4_single_pass_burst_eligible(vin);
+    }
     bool can_verify_schnellspur_v4_two_stage() const noexcept {
         return initialized_ && !in_guest_mode_ && !batch_slab_mode_ &&
                !has_any_runtime_lora() && !dola_active_ &&
@@ -1789,6 +1834,12 @@ public:
         int64_t pending_token,
         const int64_t* draft_ids,
         int draft_k,
+        hf::nemochonk::schnellspur::EngineBurstOut& out);
+    bool verify_schnellspur_burst_sampled(
+        int64_t pending_token,
+        const int64_t* draft_ids,
+        int draft_k,
+        const hf::nemochonk::schnellspur::SampledBurstParams& sp,
         hf::nemochonk::schnellspur::EngineBurstOut& out);
     // Wave-64 P0 #2: pass request reasoning_effort scalar [0..1] and calibrated auto tau
     // (honored whenever NEFON_V4_PRE_BLOCK2_TAU is unset/auto).
@@ -2338,6 +2389,7 @@ private:
         float* shortcut_norm_w = nullptr;     // [dim] F32
         int num_experts = 0;                  // per-layer routed expert count E_l (layer-adaptive REAM)
         MatrixWeight gate{};                  // [num_experts, dim] BF16
+        router_int8::RouterInt8Weight gate_int8{}; // Wave-89 T5: optional PhTr+MC INT8 gate (0 B when OFF)
         float* router_biases = nullptr;       // [num_experts] F32 (optional)
         MatrixWeight routed_down{};           // [latent_dim, dim] BF16
         float* routed_norm = nullptr;         // [latent_dim] F32
@@ -2866,6 +2918,9 @@ private:
         int32_t banned_tok, int32_t banned_tok2) const;
     // M=1 draft head on the Tier-6 rows only; writes d_mtp_draft_logits_ (all other rows stay -inf).
     void dispatch_lm_head_m654_draft_top6(const float* x_f32, const int32_t* d_early_stop = nullptr) const;
+    void dispatch_router_gate(const BlockWeights& bw, const float* x_in, float* y_out, int M,
+                              __nv_bfloat16* scratch, const int32_t* d_early_stop = nullptr,
+                              int nt_override = -1) const;
     void release_m654_slabs() noexcept;
     // Finds, validates and uploads the tiered lm_head next to (not inside) arena_. Returns false, with nothing
     // left allocated, if it is missing or unusable. out_hash identifies the head for the .mslot fingerprint.
@@ -4316,6 +4371,12 @@ private:
     size_t router_thermo_layers_folded_ = 0;
     size_t router_thermo_experts_folded_ = 0;
 
+    // Wave-89 T5: Opt-in Router-PhantomFold INT8 (NEFON_ROUTER_PHANTOMFOLD_INT8 / NEFON_ROUTER_INT8_PATH)
+    bool router_int8_active_ = false;
+    size_t router_int8_layers_ = 0;
+    size_t router_int8_bytes_ = 0;
+    size_t router_int8_saved_bytes_ = 0;
+
     // Wire D: Opt-in .mslot v3 3-LoRA identity-fingerprinted fast boot (NEFON_MSLOT_V3_LORA=1)
     bool mslot_v3_lora_ = false;
 
@@ -4552,6 +4613,7 @@ private:
     Hash128 active_decensor_hash_{};
     bool decensor_in_think_ = false;
     bool batch_slot_decensor_think_[MAX_BATCH_SLOTS] = {};
+    bool batch_slot_v4_skip_[MAX_BATCH_SLOTS] = {};
     const float* active_decensor_row_mode_s_ = nullptr;
     int active_decensor_row_mode_stride_ = 0;
     int64_t think_open_id_ = 34;
@@ -5170,6 +5232,8 @@ private:
     bool v4_adapter_fuse_ = true;
     bool v4_readonly_ghost_ = false;
     bool v4_dsa_ro_skip_kv_ = true;
+    int v4_pair_mall_cache_ = 0;  // Wave-90 T2: NEFON_V4_PAIR_MALL_CACHE in {0, 1, 2} (default 0)
+    hf::v4_pair_mall::V4PairMallNtPolicy active_v4_pair_mall_nt_{};
     // Wave-77 F4C: opt-in V4 3x2 rtr_ro macro-ready pass (0 B VRAM & 0 graph nodes when OFF).
     bool v4_macro_rtr_ro_enabled_ = false;
     bool v4_macro_rtr_ro_active_ = false;
@@ -5229,18 +5293,43 @@ private:
         float*   d_pre_trunk_hid = nullptr;
         float*   d_pre_v4_gdp    = nullptr;
         float*   d_pre_v4_conv   = nullptr;
+        // Wave-89 Track 3: lazily allocated ONLY when NEFON_SCHNELLSPUR_V4=1 &&
+        // v4_readonly_ghost_ && gdp_deltalog_active_ (0 B when flags are 0).
+        // Single-pair sliced DeltaLog-Ghost scratch for K<=32 (M<=33, 5 slices x <=8 rows).
+        float*   d_v4_burst_pre_ssm  = nullptr;
+        float*   d_v4_burst_pre_conv = nullptr;
+        float*   d_v4_burst_dl_m0    = nullptr;
+        float*   d_v4_burst_dl_rows  = nullptr;
         int32_t* d_argmax        = nullptr;
         size_t   pre_gdp_elems       = 0;
         size_t   pre_conv_elems      = 0;
         size_t   pre_trunk_hid_elems = 0;
         size_t   pre_v4_gdp_elems    = 0;
         size_t   pre_v4_conv_elems   = 0;
+        size_t   v4_burst_pre_ssm_elems  = 0;
+        size_t   v4_burst_pre_conv_elems = 0;
+        size_t   v4_burst_dl_m0_elems    = 0;
+        size_t   v4_burst_dl_rows_elems  = 0;
         bool     allocated           = false;
     };
     SchnellspurBuffers ss_{};
-    bool ensure_schnellspur_buffers() noexcept;
+    bool in_schnellspur_v4_burst_ = false;
+    bool ensure_schnellspur_buffers(bool need_v4_burst_ghost = false) noexcept;
     void release_schnellspur_buffers() noexcept;
     void compute_schnellspur_argmax(int M, int32_t* h_argmax_out);
+    bool compute_schnellspur_sampled_verify(
+        const int64_t* draft_ids,
+        int draft_k,
+        const hf::nemochonk::schnellspur::SampledBurstParams& sp,
+        int& out_accepted_len,
+        int32_t& out_bonus_token,
+        uint64_t& out_rng_state);
+    bool verify_schnellspur_burst_impl(
+        int64_t pending_token,
+        const int64_t* draft_ids,
+        int draft_k,
+        const hf::nemochonk::schnellspur::SampledBurstParams* sampled_params,
+        hf::nemochonk::schnellspur::EngineBurstOut& out);
     double vram_tail_gbps_ = 0.0;
     bool wddm_eviction_detected_ = false;
     std::atomic<int> prefill_done_toks_{0};

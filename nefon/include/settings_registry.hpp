@@ -480,6 +480,8 @@ inline const std::vector<Spec>& registry() {
                         "Zero-copy mapped host token embeddings for device-side lookup"),
         detail::mk_bool("NEFON_NEMOCHONK_MAPPED_EMB_MMAP", "0",
                         "Allow cudaHostRegister directly on mmap-backed tok_embeddings.weight (default 0 on HIP/Linux <= 2.5 GiB to avoid amdkfd 4-KiB cross-tensor overlap; uses pinned-mapped copy instead)"),
+        detail::mk_bool("NEFON_MAPPED_EMB_MMAP_ALIGNED_AUTO", "0",
+                        "Wave-90: when NEFON_NEMOCHONK_MAPPED_EMB_MMAP is unset, auto-enable zero-copy cudaHostRegister on tok_embeddings.weight ONLY when file_offset % 4096 == 0 and no neighbor tensor in the shard shares any 4-KiB page (fail-closed to pinned-mapped; default 0)"),
         detail::mk_int("NEFON_NEMOCHONK_PREFILL_CHUNK", "0", 0, 65536,
                        "NemoChonk prefill chunk size override (0 = auto; clamped [128, 2048] with arena headroom guard)"),
         detail::mk_bool("NEFON_NEMOCHONK_PREFILL_PROFILE", "0",
@@ -1179,6 +1181,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-82: opt-in joinable Background dry-run encode_vision_bytes warmup launched before svr.listen() (warms page cache, PTEs, ring, module, Tensile .co & plan cache; default 0, 0 B perm VRAM)"),
         detail::mk_str("NEFON_OPTICPAK_WARMUP_SIZES", "1280x720", nullptr,
                        "Wave-82: comma-separated WxH synthetic 24-bit BMP sizes for NEFON_OPTICPAK_BOOT_WARMUP=1 (default 1280x720)"),
+        detail::mk_bool("NEFON_OPTICPAK_W90_TURBO", "0",
+                        "Wave-90: opt-in direct gfx1100 BF16 WMMA GEMM (bypasses hipBLASLt/rocRoller 1.82s per-shape JIT & MT64x96 regression), fused W1+W3+SwiGLU, XOR-swizzled WMMA FlashAttn v2 (-2 KiB LDS, occ 5->6, 4x fewer write bank conflicts 16->4), and multi-viewport default warmup 640x360,1280x720,1280x800 (default 0, 0 B perm VRAM)"),
         detail::mk_bool("NEFON_GDP_WY_SPLIT3_LEGACY", "0",
                         "Sprint-1A: revert GDP-WY prefill from single-plane FP16 WMMA + FP32 state back to legacy Split-FP16-3 (default 0)"),
         // ---- Wave-58 Phase A/B: Multi-CTA MoE plan, W2 IU8 fold, GDP-WY BT16, LoRA auto-INT8, V4 speed bridges, CH-DSG ----
@@ -1395,6 +1399,8 @@ inline const std::vector<Spec>& registry() {
                        "Native-Linux pack / B: VRAM added to the mirror, allocated outside the arena (448 = all KV rows of a 262,144-token context in VRAM during decode; default 0)"),
         detail::mk_bool("NEFON_DSA_UNION_BITMAP", "0",
                         "Native-Linux pack / C: exact union of the DSA top-k rows in one bitmap kernel instead of 13 radix-sort kernels (host KV only; same rows; default 0)"),
+        detail::mk_bool("NEFON_DSA_HOT_DECODE_W90_OPT", "0",
+                        "Wave-90 T1: 32K-524K Hot-VRAM DSA decode rocket (SUBWARP=1 0-barrier hist11 + MALL uint4 select + 2-barrier bitmap union; 0 B extra VRAM; default 0)"),
         detail::mk_bool("NEFON_PREFIX_SNAP_INLINE", "0",
                         "Native-Linux pack / D: take the prefix snapshot out of the running prefill pass instead of splitting the pass at the last 256-token boundary (one trunk pass less per turn; default 0)"),
         detail::mk_int("NEFON_DSA_STREAM_KEY_BLOCK", "65536", 65536, 262144,
@@ -1510,6 +1516,13 @@ inline const std::vector<Spec>& registry() {
                        "Wave-74 Track B: GDP 4-out full-wave split-K + bias-free 4b decode + swizzled s_x ds_load_b128 (0=legacy k_grid=4, 1=k_grid=2/288 CTAs, 2=k_grid=1/144 CTAs)"),
         detail::mk_bool("NEFON_LM_HEAD_654_DOT2", "0",
                         "Wave-74 Track B: opt-in lm_head_tiered_654_fast_argmax dot2 + 16-bit hash + 256-thread (10 w/S at BM=4; default 0)"),
+        // ---- Wave-89 T5: M854 int8_sym zero-LDS Tier-0 + Router-PhantomFold INT8 (all default 0) ----
+        detail::mk_bool("NEFON_LM_HEAD_854_INT8_SYM", "0",
+                        "Wave-89 T5: opt-in M854 Tier-0 per-row symmetric INT8 zero-LDS lm_head path (267.56 MiB iso_854 / 253.13 MiB safe_pareto_854; default 0)"),
+        detail::mk_bool("NEFON_ROUTER_PHANTOMFOLD_INT8", "0",
+                        "Wave-89 T5: opt-in Router-PhantomFold PhTr+MC per-row symmetric INT8 across all 28 MoE routers (+41.78 MiB VRAM freed, 2x less router HBM; default 0)"),
+        detail::mk_str("NEFON_ROUTER_INT8_PATH", "", nullptr,
+                       "Wave-89 T5: optional pre-folded PhTr+MC INT8 router safetensors sidecar; empty = boot-time per-row INT8 quantization from BF16 gate.weight"),
         detail::mk_int("NEFON_LM_HEAD_654_DOT2_W86_OPT", "0", 0, 2,
                        "Wave-86 T2: opt-in lm_head_654_dot2 gfx1100 kernel (0=legacy 1152x256, 1=576x512 16w/SIMD + cross-pair prefetch + stage2_576, 2=1152x256 + cross-pair prefetch; default 0)"),
         detail::mk_int("NEFON_W363_FP8_W86_OPT", "0", 0, 3,
@@ -1537,6 +1550,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-83 Track 5: disjoint 4 MiB MTP scratch slices + exact EXL3 partials/MtpNormTail spans in graph_any_order (0 B extra VRAM; default 0)"),
         detail::mk_bool("NEFON_MTP_GRAPH_OPT", "0",
                         "Wave-83 Track 5: bit-exact M=1 MTP fusions (DH16 stage1+stage2+turbo_v3_gate, routed_norm+up, EXL3+dual/add/add2 RMSNorm tails; default 0)"),
+        detail::mk_bool("NEFON_MTP_W89_TURBO", "0",
+                        "Wave-89 Track 1: lossless M=1 MTP sub-0.18ms rocket (PairNorm+mtp_linear+DualNorm, MoE NT=0 + fused W1+ReLU2+W2, 1-launch DIG-16K idx+qprep+remap, 1-launch MQA+reduce, inline DIG phys_slot, DH16 fused w/ EDM; 0 B extra VRAM; default 0)"),
         detail::mk_bool("NEFON_DSA_MQA_FAST_PAR", "0",
                         "Wave-75 Track 1: opt-in head-group parallel + exp2f DSA sparse MQA k4v2 decode kernel (default 0)"),
         detail::mk_int("NEFON_DSA_MQA_QGROUPS", "0", 0, 16,
@@ -1547,6 +1562,10 @@ inline const std::vector<Spec>& registry() {
                        "Wave-75 Track 2: outside-arena VRAM indexer slab in MiB for post-spill K2-warm prefill (default 72 = 1M single-shot when idx native pin active, 0=off)"),
         detail::mk_bool("NEFON_SCHNELLSPUR_V4_ROUTE_A", "0",
                         "Wave-75 Track 2: opt-in lossless two-stage Schnellspur draft-then-V4-verify across effort=low/high/max (default 0)"),
+        detail::mk_bool("NEFON_SCHNELLSPUR_SAMPLED", "0",
+                        "Wave-89 Track 3: opt-in lossless TVD=0 point-mass speculative rejection sampling for Schnellspur (T>0, min_p, top_p, top_k, nowait_bias, penalties, grammar; default 0)"),
+        detail::mk_bool("NEFON_SCHNELLSPUR_V4", "0",
+                        "Wave-89 Track 3: opt-in single-pass V4 2x1/3x1 Schnellspur burst verification (K=8..32, sliced DeltaLog-Ghost, fail-closed on macro r=2 / v4_scratch_rows<M; default 0)"),
         // ---- Wave-76A registered runtime flags ----
         detail::mk_bool("NEFON_V4_BANK_BF16", "0",
                         "Wave-76A Track 2 (F4B): opt-in BF16 V4 bank_micro with 48-CTA tiled kernels + fused combine(m=2)+reentry(m=3) (default 0)"),
@@ -1664,6 +1683,9 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-84 Track A registered runtime flag (opt-in, default 0) ----
         detail::mk_bool("NEFON_V4_W84_FUSED_M4", "0",
                         "Wave-84 Track A: opt-in single-launch BF16 fused reentry/combine/c2_r3 with native d_row_mask + fold_m2_wr(u1+u2) + fused wr_dual_read + fused-reduce routed_up for V4 3x1 M=4..6 (0 = 100% bit-identical 1862bc2)"),
+        // ---- Wave-90 Track 2 registered runtime flag (opt-in, default 0) ----
+        detail::mk_int("NEFON_V4_PAIR_MALL_CACHE", "0", 0, 2,
+                       "Wave-90 T2: opt-in 0-ULP pair-local 96 MiB MALL cache-reuse policy inside run_v4_pair_micro_loop (0=legacy NT=1 bit-identical to 47b90ed, 1=NT=0 across m=1..k_micro keeping 512E routed MoE & non-reused weights NT=1, 2=NT=0 on m<k_micro + NT=1 on m==k_micro for 0/0/1 silicon A/B)"),
         // ---- Wave-85 Track 6 registered runtime flags (opt-in, default 0) ----
         detail::mk_bool("NEFON_DSA_PREFILL_BOX64", "0",
                         "Wave-85 Track 6: opt-in 0-FN Box64 (136 B/blk outward per-channel min/max, W83-T3 binary-compatible) pruning for post-spill prefill indexer (p1c K2-warm Mode-A, Mode-B compaction, p1c_vram_ring Key-Outer; bypasses if <15% skippable; default 0)"),
@@ -1692,7 +1714,7 @@ inline const std::vector<Spec>& registry() {
                        "Wave-87 T1: optional path to wss_moe_phi.safetensors ([28, 512] FP16 = 28 KiB Wiener-Sphere shrinkage table phi* = 1/(1+delta), optional nu_fp16 = 28 KiB; allocated outside StaticGpuArena; default empty = off)"),
         detail::mk_bool("NEFON_WSS_MOE_SINGLETON_PRUNE", "0",
                         "Wave-87 T1: opt-in batch-aware singleton-only L1/tangent-sphere MoE pruner for M>=2 verify waves (keeps all shared multi-row experts and each row top-1 untouched; default 0 = off)"),
-        detail::mk_float("NEFON_WSS_MOE_SINGLETON_EPS", "0.05", 0.0, 0.25,
+        detail::mk_float("NEFON_WSS_MOE_SINGLETON_EPS", "0.05", 0.0, 0.35,
                          "Wave-87 T1: certified tangent-sphere epsilon budget (cos >= sqrt(1 - eps^2)) for NEFON_WSS_MOE_SINGLETON_PRUNE, clamped to [0.0, 0.25] (default 0.05)"),
         // ---- Wave-87 Track 2 registered runtime flags (strictly default-off) ----
         detail::mk_bool("NEFON_V4_ZERO_LMHEAD_CERT_SKIP", "0",
@@ -1710,6 +1732,9 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-87 T3 registered runtime flag (opt-in, default 0) ----
         detail::mk_bool("NEFON_MFLASHKV_LANTERN_HOLA_FAS", "0",
                         "Wave-87 T3: opt-in Lantern-HOLA-FAS (GDP-H3 surprise Tier-1 needle pin + M18-2 u_l 3-bit FAS Priority-CLOCK in existing 32-bit meta_l [18+3+1+9+1, 0 B row delta]; default 0 = bit-identical legacy)"),
+        // ---- Wave-89 Track 2 registered runtime flag (opt-in, default 0) ----
+        detail::mk_bool("NEFON_PREFILL_W89_NONMOE_OPT", "0",
+                        "Wave-89 Track 2: opt-in non-MoE prefill optimization (dense MR-WHT-I8 BM=256 BK=64 zero-copy ping-pong + compact EPI2 epilogue + GDP-WY BT=32 FP16 T/GP, 7-barrier scale reduction, div-free V loads, un-fenced Stage-1 WMMA; 0 = 100% bit-identical legacy)"),
     };
     return reg;
 }

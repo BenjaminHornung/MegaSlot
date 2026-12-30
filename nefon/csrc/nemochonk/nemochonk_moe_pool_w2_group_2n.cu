@@ -30,7 +30,25 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
     extern __shared__ uint4 s_w2_smem_u4[];
 
     const int num_u = *plan.num_uniq;
-    if (num_u <= 0) {
+    int total_arr_fused = 0;
+    if constexpr (FUSED_REDUCE && BITS_MODE == 0) {
+        const int n_other = other_num_uniq ? *other_num_uniq : 0;
+        if (num_u <= 0) {
+            // Preserve !add_to_y zero-output contract when every slot is sentinel -1 (e.g. CG-ASS all-dead step).
+            if (!add_to_y && n_other <= 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+                const int col = (blockIdx.x << 7) + threadIdx.x;
+                if (col < L) {
+                    for (int m = 0; m < M_out; ++m) {
+                        y_out_f32[static_cast<size_t>(m) * static_cast<size_t>(L) + col] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        // Hoist total_arr_fused above the main loop for generic BITS_MODE=0 so other_num_uniq (2 SGPRs)
+        // and other_arr_mult (1 SGPR) die before the 10-way switch, eliminating SGPR spills.
+        total_arr_fused = (num_u + n_other * other_arr_mult) * k_grid;
+    } else if (num_u <= 0) {
         if constexpr (FUSED_REDUCE) {
             const int n_other = other_num_uniq ? *other_num_uniq : 0;
             // Preserve !add_to_y zero-output contract when every slot is sentinel -1 (e.g. CG-ASS all-dead step).
@@ -379,8 +397,11 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
 
     if constexpr (FUSED_REDUCE) {
         if (my_arr > 0) {
-            const int n_other = other_num_uniq ? *other_num_uniq : 0;
-            const int total_arr = (num_u + n_other * other_arr_mult) * k_grid;
+            int total_arr = total_arr_fused;
+            if constexpr (BITS_MODE != 0) {
+                const int n_other = other_num_uniq ? *other_num_uniq : 0;
+                total_arr = (num_u + n_other * other_arr_mult) * k_grid;
+            }
             auto* s_acc = reinterpret_cast<float (*)[128]>(s_w2_smem_u4);
             nc_exl3_w2_fused_epilogue_sacc_n(
                 s_acc, partials, topk_ids_out, topk_w_out, experts, y_out_f32,

@@ -50,6 +50,7 @@ inline constexpr uint32_t kFormatVersion = 1u;
 inline constexpr uint32_t kFlagHasPerm = 0x1u;
 inline constexpr uint32_t kFlagTier6M36Fixed = 0x2u;
 inline constexpr uint32_t kFlagTier0Bits8 = 0x4u;
+inline constexpr uint32_t kFlagTier8Int8Sym = 0x8u;  // Wave-89 T5: Tier-0 packed 4x int8 LE/u32
 
 inline constexpr uint32_t kVocabSize = 147456u;
 inline constexpr uint32_t kHiddenDim = 3072u;
@@ -115,6 +116,11 @@ constexpr Tier tier_for_wg(uint32_t wg_id, uint32_t g0_end_wg, uint32_t g5_end_w
     if (wg_id < g0_end_wg) return (tier0_bpw == 8u) ? Tier::Tier8 : Tier::Tier6;
     if (wg_id < g5_end_wg) return Tier::Tier5;
     return Tier::Tier4;
+}
+
+constexpr Tier tier_for_wg(uint32_t wg_id, uint32_t g6_end_wg, uint32_t g5_end_wg,
+                           bool tier0_8bit) noexcept {
+    return tier_for_wg(wg_id, g6_end_wg, g5_end_wg, tier0_8bit ? kTier8Bpw : kTier6Bpw);
 }
 
 // ----------------------------------------------------------------------------
@@ -380,7 +386,7 @@ struct Tiered654Header {
     uint32_t g5_end_wg = kDefaultG5EndWg;
     uint32_t pin_special_count = kDefaultPinSpecialCount;
     uint32_t mul1_const = kExl3Mul1Const;
-    uint32_t flags = 0u;  // bit 0: has_perm, bit 1: tier6_m36_fixed, bit 2: tier0_bits_8
+    uint32_t flags = 0u;  // bit 0: has_perm, bit 1: tier6_m36_fixed, bit 2: tier0_bits_8, bit 3: tier8_int8_sym
 
     uint64_t w6_bytes = 0u;
     uint64_t w5_bytes = 0u;
@@ -389,13 +395,16 @@ struct Tiered654Header {
     uint64_t inv_perm_bytes = 0u;
 
     constexpr bool is_tier0_8bit() const noexcept { return (flags & kFlagTier0Bits8) != 0u; }
+    constexpr bool is_tier8_int8_sym() const noexcept { return (flags & kFlagTier8Int8Sym) != 0u; }
     constexpr uint32_t tier0_bits() const noexcept { return is_tier0_8bit() ? kTier8Bpw : kTier6Bpw; }
+    constexpr uint32_t tier0_bpw() const noexcept { return tier0_bits(); }
 
     bool is_valid() const noexcept {
         const bool is_8 = (magic == kFormatMagic854);
         const bool is_6 = (magic == kFormatMagic);
         if ((!is_6 && !is_8) || version != kFormatVersion) return false;
         if (is_8 != is_tier0_8bit()) return false;
+        if (is_tier8_int8_sym() && !is_tier0_8bit()) return false;
         if (vocab_size == 0u || hidden_dim == 0u || rows_per_wg == 0u) return false;
         if (weights_per_ring != kWeightsPerRing) return false;
         if ((vocab_size % rows_per_wg) != 0u || (hidden_dim % kWeightsPerRing) != 0u) return false;
@@ -422,7 +431,11 @@ struct Tiered654Header {
         uint32_t g5_end_wg = kDefaultG5EndWg,
         uint32_t pin_special_count = kDefaultPinSpecialCount,
         uint32_t rows_per_wg = kRowsPerWg,
-        uint32_t tier0_bpw = kTier6Bpw) {
+        uint32_t tier0_bpw = kTier6Bpw,
+        bool tier8_int8_sym = false) {
+        if (tier8_int8_sym && tier0_bpw != kTier8Bpw) {
+            throw std::invalid_argument("Tiered654Header: tier8_int8_sym requires tier0_bpw == 8");
+        }
         const auto fp = compute_footprint(vocab_size, hidden_dim, g6_end_wg, g5_end_wg, rows_per_wg, tier0_bpw);
         if (pin_special_count > fp.tier6_rows) {
             throw std::invalid_argument("Tiered654Header: pin_special_count exceeds Tier-0 rows");
@@ -438,9 +451,9 @@ struct Tiered654Header {
         h.g5_end_wg = g5_end_wg;
         h.pin_special_count = pin_special_count;
         h.mul1_const = kExl3Mul1Const;
-        h.flags = (tier0_bpw == kTier8Bpw)
-            ? (kFlagHasPerm | kFlagTier6M36Fixed | kFlagTier0Bits8)
-            : (kFlagHasPerm | kFlagTier6M36Fixed);
+        h.flags = kFlagHasPerm | kFlagTier6M36Fixed |
+                  ((tier0_bpw == kTier8Bpw) ? kFlagTier0Bits8 : 0u) |
+                  (tier8_int8_sym ? kFlagTier8Int8Sym : 0u);
         h.w6_bytes = fp.w6_bytes;
         h.w5_bytes = fp.w5_bytes;
         h.w4_bytes = fp.w4_bytes;
@@ -1110,6 +1123,129 @@ inline double dequant_dot_row_fp64(const uint32_t* packed_words,
         }
     }
     return acc * static_cast<double>(row_scale);
+}
+
+// ----------------------------------------------------------------------------
+// Wave-89 T5: Per-Row Symmetric INT8 (int8_sym) for M854 Tier-0 (3,072 B/row)
+//   Exact match to nemochonk-lab/scripts/build_lm_head_tiered_854_centered.py:
+//     quantize_band_rows_int8_sym / dequantize_band_rows_int8_sym
+//   Zero ring_lds, zero wave barrier, zero decode_mul1_f32!
+// ----------------------------------------------------------------------------
+inline void i8x4_to_h2_pair_bits(uint32_t pk, uint32_t& h01, uint32_t& h23) noexcept {
+    // Exact host mirror of GPU v_perm_b32 + v_pk_add_f16 trick (0 rounding error
+    // for all 256 signed int8 values [-128, 127]).
+    const uint32_t u = pk ^ 0x80808080u;
+    const uint32_t raw01 = ((u & 0xFFu) | 0x6400u) | ((((u >> 8) & 0xFFu) | 0x6400u) << 16);
+    const uint32_t raw23 = (((u >> 16) & 0xFFu) | 0x6400u) | ((((u >> 24) & 0xFFu) | 0x6400u) << 16);
+    const auto sub1152 = [](uint32_t raw_h2) noexcept -> uint32_t {
+        const uint16_t lo = f32_to_f16_bits(f16_bits_to_f32(static_cast<uint16_t>(raw_h2 & 0xFFFFu)) - 1152.0f);
+        const uint16_t hi = f32_to_f16_bits(f16_bits_to_f32(static_cast<uint16_t>(raw_h2 >> 16)) - 1152.0f);
+        return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    };
+    h01 = sub1152(raw01);
+    h23 = sub1152(raw23);
+}
+
+inline float quantize_row_int8_sym(const float* weights,
+                                   uint32_t dim,
+                                   uint32_t* dst_words) {
+    if (!weights || !dst_words || dim == 0u || (dim % 4u) != 0u) {
+        throw std::invalid_argument("quantize_row_int8_sym: invalid arguments");
+    }
+    const uint32_t n_words = dim / 4u;
+    float amax = 0.0f;
+    for (uint32_t i = 0u; i < dim; ++i) {
+        const float av = std::fabs(weights[i]);
+        if (av > amax) amax = av;
+    }
+    if (amax == 0.0f) {
+        std::fill(dst_words, dst_words + n_words, 0u);
+        return 0.0f;
+    }
+    const double sc_init = static_cast<double>(amax) / 127.0;
+    double dot_wq = 0.0;
+    double dot_qq = 0.0;
+    std::vector<int8_t> q(dim, 0);
+    for (uint32_t i = 0u; i < dim; ++i) {
+        const double wd = static_cast<double>(weights[i]);
+        const double qd = std::clamp(std::nearbyint(wd / sc_init), -127.0, 127.0);
+        const int8_t qi = static_cast<int8_t>(static_cast<int32_t>(qd));
+        q[i] = qi;
+        const double qf = static_cast<double>(qi);
+        dot_wq += wd * qf;
+        dot_qq += qf * qf;
+    }
+    for (uint32_t w = 0u; w < n_words; ++w) {
+        const uint32_t b0 = static_cast<uint8_t>(q[w * 4u + 0u]);
+        const uint32_t b1 = static_cast<uint8_t>(q[w * 4u + 1u]);
+        const uint32_t b2 = static_cast<uint8_t>(q[w * 4u + 2u]);
+        const uint32_t b3 = static_cast<uint8_t>(q[w * 4u + 3u]);
+        dst_words[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    return (dot_qq > 0.0) ? static_cast<float>(dot_wq / dot_qq) : 0.0f;
+}
+
+inline void dequant_row_int8_sym(const uint32_t* packed_words,
+                                 float row_scale,
+                                 uint32_t dim,
+                                 float* out_f32) noexcept {
+    const uint32_t n_words = dim / 4u;
+    for (uint32_t w = 0u; w < n_words; ++w) {
+        const uint32_t pk = packed_words[w];
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const int8_t qi = static_cast<int8_t>((pk >> (k * 8u)) & 0xFFu);
+            out_f32[w * 4u + k] = static_cast<float>(qi) * row_scale;
+        }
+    }
+}
+
+// Kernel-order dot product for M854 int8_sym Tier-0 matching 16B coalesced uint4 loads
+// with FP16 h_in_f16 (exact q_i8 * h_f16 in FP32 accumulation + Wave32 butterfly).
+inline float dequant_dot_row_int8_sym(const uint32_t* packed_words,
+                                      float row_scale,
+                                      const uint16_t* h_in_f16,
+                                      uint32_t rings_per_row = kRingsPerRow) noexcept {
+    const uint32_t dim = rings_per_row * kWeightsPerRing;
+    std::array<float, 32> lane_acc{};
+    for (uint32_t base = 0u; base < dim; base += 512u) {
+        const uint32_t chunk_end = std::min(dim, base + 512u);
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            const uint32_t d0 = base + lane * 16u;
+            if (d0 >= chunk_end) break;
+            const uint32_t w0 = d0 >> 2;
+            const uint32_t n_words = std::min(4u, (chunk_end - d0) >> 2);
+            float acc = lane_acc[lane];
+            for (uint32_t wi = 0u; wi < n_words; ++wi) {
+                const uint32_t pk = packed_words[w0 + wi];
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const float wv = static_cast<float>(static_cast<int8_t>((pk >> (k * 8u)) & 0xFFu));
+                    const float hv = f16_bits_to_f32(h_in_f16[d0 + wi * 4u + k]);
+                    acc = std::fma(wv, hv, acc);
+                }
+            }
+            lane_acc[lane] = acc;
+        }
+    }
+    return wave32_sum_reduce(lane_acc) * row_scale;
+}
+
+// Exact FP32 dot product matching Python dequantize_band_rows_int8_sym @ h_f32 (<= 1e-5).
+inline float dequant_dot_row_int8_sym_f32(const uint32_t* packed_words,
+                                          float row_scale,
+                                          const float* h_in_f32,
+                                          uint32_t dim = kHiddenDim) noexcept {
+    const uint32_t n_words = dim / 4u;
+    double acc = 0.0;
+    for (uint32_t w = 0u; w < n_words; ++w) {
+        const uint32_t pk = packed_words[w];
+        const uint32_t d0 = w * 4u;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const double wv = static_cast<double>(static_cast<int8_t>((pk >> (k * 8u)) & 0xFFu)) *
+                              static_cast<double>(row_scale);
+            acc += wv * static_cast<double>(h_in_f32[d0 + k]);
+        }
+    }
+    return static_cast<float>(acc);
 }
 
 // Convenience container matching LmHeadTiered654Params slab layout.

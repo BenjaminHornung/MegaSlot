@@ -530,6 +530,46 @@ const TensorInfo& SafetensorsLoader::get_info(const std::string& name) const {
     return it->second;
 }
 
+PageIsolationResult SafetensorsLoader::check_tensor_4kib_page_isolated(
+    const std::string& name,
+    std::string* conflict_tensor,
+    size_t page_size) const {
+    if (conflict_tensor) conflict_tensor->clear();
+    PageIsolationResult res{};
+    res.page_size = page_size;
+    auto it = tensors_.find(name);
+    if (it == tensors_.end()) {
+        res.reason = "missing_tensor";
+        return res;
+    }
+    const TensorInfo& te = it->second;
+    if (te.file_idx < 0 || static_cast<size_t>(te.file_idx) >= files_.size()) {
+        res.reason = "invalid_file_idx";
+        return res;
+    }
+    const size_t fsize = files_[static_cast<size_t>(te.file_idx)].size;
+    std::vector<TensorPageRange> others;
+    std::vector<const std::string*> other_names;
+    others.reserve(tensors_.size());
+    other_names.reserve(tensors_.size());
+    for (const auto& kv : tensors_) {
+        if (kv.first == name) continue;
+        if (kv.second.file_idx != te.file_idx) continue;
+        others.push_back(TensorPageRange{kv.second.data_offset, kv.second.nbytes});
+        other_names.push_back(&kv.first);
+    }
+    res = check_tensor_page_isolated(
+        TensorPageRange{te.data_offset, te.nbytes},
+        others.data(), others.size(), fsize, page_size);
+    if (!res.isolated && conflict_tensor &&
+        (std::strcmp(res.reason, "shared_page") == 0 ||
+         std::strcmp(res.reason, "neighbor_overflow") == 0) &&
+        res.conflict_idx < other_names.size()) {
+        *conflict_tensor = *other_names[res.conflict_idx];
+    }
+    return res;
+}
+
 const void* SafetensorsLoader::raw_ptr(const std::string& name) const {
     const auto& info = get_info(name);
     const auto& f = files_[static_cast<size_t>(info.file_idx)];

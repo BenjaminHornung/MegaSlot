@@ -1485,12 +1485,41 @@ constexpr bool engine_has_schnellspur_burst() noexcept {
 }
 
 template <typename Eng>
+constexpr bool engine_has_schnellspur_sampled_burst() noexcept {
+    return requires(Eng& e, int64_t pending_tok, const int64_t* draft_ids, int draft_k,
+                    const schnellspur::SampledBurstParams& sp, schnellspur::EngineBurstOut& out) {
+        { e.verify_schnellspur_burst_sampled(pending_tok, draft_ids, draft_k, sp, out) } -> std::convertible_to<bool>;
+    };
+}
+
+template <typename Eng>
 bool engine_schnellspur_can_verify(const Eng& eng) noexcept {
     if constexpr (requires(const Eng& ce) { { ce.can_verify_schnellspur() } -> std::convertible_to<bool>; }) {
         return eng.can_verify_schnellspur();
     } else {
         (void)eng;
         return true;
+    }
+}
+
+template <typename Eng>
+bool engine_schnellspur_can_verify_v4(const Eng& eng, int draft_k) noexcept {
+    if constexpr (requires(const Eng& ce, int k) { { ce.can_verify_schnellspur_v4(k) } -> std::convertible_to<bool>; }) {
+        return eng.can_verify_schnellspur_v4(draft_k);
+    } else {
+        (void)eng;
+        (void)draft_k;
+        return false;
+    }
+}
+
+template <typename Eng>
+bool engine_schnellspur_mask_reserved_992_995(const Eng& eng) noexcept {
+    if constexpr (requires(const Eng& ce) { { ce.mask_reserved_992_995() } -> std::convertible_to<bool>; }) {
+        return eng.mask_reserved_992_995();
+    } else {
+        (void)eng;
+        return false;
     }
 }
 
@@ -1677,6 +1706,17 @@ void engine_set_batch_slot_decensor_think(Eng& eng, int slot, bool in_think) noe
         (void)eng;
         (void)slot;
         (void)in_think;
+    }
+}
+
+template <typename Eng>
+void engine_set_batch_slot_v4_skip(Eng& eng, int slot, bool skip) noexcept {
+    if constexpr (requires { eng.set_batch_slot_v4_skip(slot, skip); }) {
+        eng.set_batch_slot_v4_skip(slot, skip);
+    } else {
+        (void)eng;
+        (void)slot;
+        (void)skip;
     }
 }
 
@@ -3183,7 +3223,9 @@ void NemoChonkHttpServer::start_opticpak_warmup() {
         return;
     }
     const char* sz_env = hf::env::get("NEFON_OPTICPAK_WARMUP_SIZES");
-    const auto sizes = opticpak::parse_opticpak_warmup_sizes(sz_env ? sz_env : "1280x720");
+    const bool w90_turbo = mult_kv_shadow_env_enabled(hf::env::get("NEFON_OPTICPAK_W90_TURBO"));
+    const char* default_sizes = w90_turbo ? opticpak::kOpticPakW90DefaultWarmupSizes : "1280x720";
+    const auto sizes = opticpak::parse_opticpak_warmup_sizes(sz_env ? sz_env : "", default_sizes);
     if (sizes.empty()) return;
     (void)opticpak_warmup_.start([this, sizes](const std::atomic<bool>& stop_flag) {
         std::atomic<bool> preempted{false};
@@ -3723,6 +3765,10 @@ struct ServerHeteroBackend {
 
     void set_batch_slot_decensor_think(int slot, bool in_think) noexcept {
         engine_set_batch_slot_decensor_think(owner_engine(), slot, in_think);
+    }
+
+    void set_batch_slot_v4_skip(int slot, bool skip) noexcept {
+        engine_set_batch_slot_v4_skip(owner_engine(), slot, skip);
     }
 
     void forward_batch_decode(
@@ -6221,23 +6267,44 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     suf_src = suffix_source_for_match_len(suf_matched_len);
                 }
 
-                // Wave-70 Track A: Opus #20 Schnellspur long-copy burst hook (K in {16, 32, 64}).
-                // Opt-in via NEFON_SCHNELLSPUR=1 (default 0) and active only when the engine exposes
-                // verify_schnellspur_burst(). Falls through seamlessly to EVICT if gated or aborted.
+                // Wave-70 Track A + Wave-89 Track 3: Opus #20 Schnellspur long-copy burst hook.
+                //   - Base greedy (NEFON_SCHNELLSPUR=1, K in {16, 32, 64})
+                //   - Sampled TVD=0 (NEFON_SCHNELLSPUR_SAMPLED=1: T>0, min_p, top_p, top_k,
+                //     nowait_bias, penalties, logit_bias, speculative grammar)
+                //   - V4 2x1/3x1 single-pass (NEFON_SCHNELLSPUR_V4=1, K in {8, 16, 32})
+                // Falls through seamlessly to EVICT if gated or aborted.
                 if constexpr (engine_has_schnellspur_burst<EngT>()) {
+                    const auto& ss_cfg = schnellspur_ctrl.config();
                     const bool ss_can_single = engine_schnellspur_can_verify(engine_);
                     const bool ss_can_v4_rt_a = engine_schnellspur_can_v4_two_stage(engine_);
+                    const bool ss_v4_on = engine_schnellspur_v4_enabled(engine_);
+                    const int ss_v4_rows = (ss_v4_on && params.reasoning_effort != "none") ? 1 : 0;
+                    const bool ss_v4_active = (ss_v4_rows > 0);
+                    const bool ss_can_v4_burst =
+                        ss_cfg.allow_v4_burst && ss_v4_active &&
+                        engine_has_schnellspur_sampled_burst<EngT>() &&
+                        engine_schnellspur_can_verify_v4(engine_, ss_cfg.v4_min_burst_k);
+                    const bool ss_grammar_ok =
+                        !step_grammar ||
+                        (ss_cfg.allow_sampled_verify && !step_ch_dsg && rag.can_speculate() &&
+                         engine_has_schnellspur_sampled_burst<EngT>());
+                    const bool ss_mode_ok =
+                        (step_greedy_fast && !step_grammar && !step_nowait &&
+                         !has_penalties && params.logit_bias.empty() && params.temperature == 0.0f) ||
+                        (ss_cfg.allow_sampled_verify && ss_grammar_ok &&
+                         engine_has_schnellspur_sampled_burst<EngT>());
+                    const int ss_min_req_k = ss_can_v4_burst ? ss_cfg.v4_min_burst_k : ss_cfg.min_burst_k;
+                    const int ss_max_req_k = ss_can_v4_burst ? ss_cfg.v4_max_burst_k : schnellspur::kMaxBurstK;
                     if (schnellspur_ctrl.enabled() && suf_dk > 0 &&
-                        suf_matched_len >= schnellspur_ctrl.config().min_match_len &&
-                        step_greedy_fast && !step_grammar && !step_nowait && !deepconf_rows_wanted &&
-                        !has_penalties && params.logit_bias.empty() && params.temperature == 0.0f &&
-                        (ss_can_single || ss_can_v4_rt_a)) {
+                        suf_matched_len >= ss_cfg.min_match_len &&
+                        ss_mode_ok && !deepconf_rows_wanted &&
+                        (ss_can_single || ss_can_v4_burst || ss_can_v4_rt_a)) {
                         const int ss_headroom = std::min({
-                            schnellspur::kMaxBurstK,
+                            ss_max_req_k,
                             ctx_cap - pos - 1,
                             rem_toks - 1,
                             think_headroom - 1});
-                        if (ss_headroom >= schnellspur_ctrl.config().min_burst_k) {
+                        if (ss_headroom >= ss_min_req_k) {
                             int32_t ss_buf[schnellspur::kMaxBurstK] = {};
                             int ss_ml = 0;
                             int ss_avail = suf_from_sam
@@ -6249,8 +6316,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                     : suffix_idx.query_tail(history, tail_ptr, tail_n, n_hist - 1,
                                                             ss_headroom, ss_buf, /*min_ng=*/4, &ss_ml));
                             ss_avail = trim_draft_barrier(ss_buf, ss_avail);
-                            const bool ss_v4_on = engine_schnellspur_v4_enabled(engine_);
-                            const int ss_v4_rows = (ss_v4_on && params.reasoning_effort != "none") ? 1 : 0;
+                            if (step_grammar && ss_grammar_ok && ss_avail > 0) {
+                                ss_avail = rag.legal_draft_prefix(ss_buf, ss_avail);
+                            }
                             schnellspur::GateInput ss_in{};
                             ss_in.matched_len = std::max(suf_matched_len, ss_ml);
                             ss_in.available_draft_len = ss_avail;
@@ -6258,20 +6326,27 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                             ss_in.is_sticky_source = suf_from_sticky;
                             ss_in.temperature = params.temperature;
                             ss_in.has_grammar = step_grammar;
+                            ss_in.grammar_speculative_ok = ss_grammar_ok;
                             ss_in.has_penalties = has_penalties;
-                            ss_in.has_logit_bias = !params.logit_bias.empty();
+                            ss_in.has_logit_bias = !params.logit_bias.empty() || step_nowait;
                             ss_in.force_tool_active = force_tool.active();
                             ss_in.v4_enabled = ss_v4_on;
+                            ss_in.v4_burst_engine_ok = ss_can_v4_burst;
                             ss_in.effort = params.reasoning_effort;
                             ss_in.active_v4_rows = ss_v4_rows;
                             if (evict_planner.t_m1_ms > 0.0f && std::isfinite(evict_planner.t_m1_ms)) {
-                                // Leave default baseline unless caller supplies a verified K<=6 baseline.
                                 ss_in.baseline_tok_per_ms = 0.0;
                             }
                             const auto ss_dec = schnellspur_ctrl.evaluate(ss_in);
-                            if (ss_dec.trigger && ss_dec.burst_k >= schnellspur::kMinBurstK &&
-                                ss_dec.burst_k <= ss_avail &&
-                                (ss_dec.two_stage_v4 ? ss_can_v4_rt_a : ss_can_single)) {
+                            const bool ss_k_ok = ss_dec.trigger &&
+                                ss_dec.burst_k >= ss_min_req_k &&
+                                ss_dec.burst_k <= ss_avail;
+                            const bool ss_eng_ok = ss_dec.two_stage_v4
+                                ? ss_can_v4_rt_a
+                                : (ss_dec.v4_burst
+                                       ? engine_schnellspur_can_verify_v4(engine_, ss_dec.burst_k)
+                                       : ss_can_single);
+                            if (ss_k_ok && ss_eng_ok) {
                                 int64_t ss_draft64[schnellspur::kMaxBurstK] = {};
                                 for (int i = 0; i < ss_dec.burst_k; ++i) {
                                     ss_draft64[i] = static_cast<int64_t>(ss_buf[i]);
@@ -6517,8 +6592,81 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                     continue;
                                 }
                                 schnellspur::EngineBurstOut ss_out{};
-                                if (engine_.verify_schnellspur_burst(
-                                        next_tok, ss_draft64, ss_dec.burst_k, ss_out)) {
+                                bool ss_ok = false;
+                                if constexpr (engine_has_schnellspur_sampled_burst<EngT>()) {
+                                    if (ss_dec.sampled || ss_dec.v4_burst) {
+                                        struct SsNowaitCtx {
+                                            const NoWaitBiasController* ctrl = nullptr;
+                                            bool in_think = false;
+                                            int think_used = 0;
+                                            int think_limit = 0;
+                                            int vocab_size = 0;
+                                            int32_t banned_tok = -1;
+                                        } nw_ctx{
+                                            step_nowait ? &nowait : nullptr,
+                                            think_budget.in_think,
+                                            think_budget.used,
+                                            think_budget.limit,
+                                            V,
+                                            banned_tok
+                                        };
+                                        auto append_nw = [](int row_idx, std::vector<int32_t>& ids,
+                                                            std::vector<float>& vals, void* raw) {
+                                            const auto* c = static_cast<const SsNowaitCtx*>(raw);
+                                            if (!c || !c->ctrl) return;
+                                            c->ctrl->append_active_biases(
+                                                c->in_think, c->think_used + row_idx, c->think_limit,
+                                                c->vocab_size, c->banned_tok, ids, vals);
+                                        };
+                                        std::vector<uint32_t> ss_row_masks;
+                                        int ss_stride_words = 0;
+                                        if (step_grammar && ss_grammar_ok) {
+                                            const int mask_bits = std::max(V, rag.grammar()->vocab().vocab_size);
+                                            ss_stride_words = (mask_bits + 31) / 32;
+                                            ss_row_masks.assign(
+                                                static_cast<size_t>(ss_dec.burst_k + 1) *
+                                                    static_cast<size_t>(ss_stride_words),
+                                                0u);
+                                            rag.fill_row_masks(
+                                                ss_buf, ss_dec.burst_k, ss_row_masks.data(), ss_stride_words);
+                                        }
+                                        schnellspur::SampledBurstParams ss_sp{};
+                                        ss_sp.temperature = params.temperature;
+                                        ss_sp.top_p = params.top_p;
+                                        ss_sp.min_p = params.min_p;
+                                        ss_sp.top_k = params.top_k;
+                                        ss_sp.repetition_penalty = params.repetition_penalty;
+                                        ss_sp.presence_penalty = params.presence_penalty;
+                                        ss_sp.frequency_penalty = params.frequency_penalty;
+                                        ss_sp.rng_seed = splitmix64(rng_state);
+                                        ss_sp.history_ids = res.gen_ids.empty() ? nullptr : res.gen_ids.data();
+                                        ss_sp.history_len = res.gen_ids.size();
+                                        ss_sp.base_bias_ids = base_bias_ids.empty() ? nullptr : base_bias_ids.data();
+                                        ss_sp.base_bias_vals = base_bias_vals.empty() ? nullptr : base_bias_vals.data();
+                                        ss_sp.num_base_bias = static_cast<int>(base_bias_ids.size());
+                                        ss_sp.append_row_bias = step_nowait ? +append_nw : nullptr;
+                                        ss_sp.row_bias_ctx = step_nowait ? &nw_ctx : nullptr;
+                                        ss_sp.grammar_row_masks = ss_row_masks.empty() ? nullptr : ss_row_masks.data();
+                                        ss_sp.grammar_stride_words = ss_stride_words;
+                                        ss_sp.eos_id = static_cast<int32_t>(tok_.eos_token_id());
+                                        ss_sp.mask_reserved_992_995 = engine_schnellspur_mask_reserved_992_995(engine_);
+                                        ss_sp.banned_tok = banned_tok;
+                                        ss_sp.banned_tok2 = banned_tok2;
+                                        ss_sp.allow_v4_burst = ss_dec.v4_burst;
+                                        ss_ok = engine_.verify_schnellspur_burst_sampled(
+                                            next_tok, ss_draft64, ss_dec.burst_k, ss_sp, ss_out);
+                                        if (ss_ok && ss_out.sampled) {
+                                            rng_state = ss_out.rng_state_out;
+                                        }
+                                    } else {
+                                        ss_ok = engine_.verify_schnellspur_burst(
+                                            next_tok, ss_draft64, ss_dec.burst_k, ss_out);
+                                    }
+                                } else {
+                                    ss_ok = engine_.verify_schnellspur_burst(
+                                        next_tok, ss_draft64, ss_dec.burst_k, ss_out);
+                                }
+                                if (ss_ok) {
                                     const int ss_acc = std::clamp(ss_out.accepted_len, 0, ss_dec.burst_k);
                                     suffix_idx.note_accepted(ss_acc);
                                     bool ss_done = false;
@@ -6563,7 +6711,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                     }
                                     schnellspur_ctrl.record_outcome(
                                         ss_dec.burst_k, ss_acc, ss_out.burst_ms, ss_out.replay_ms,
-                                        ss_done || ss_mid_stop);
+                                        ss_done || ss_mid_stop, ss_dec.v4_burst);
                                     ++req_spec_steps;
                                     req_spec_verified += static_cast<uint64_t>(ss_dec.burst_k);
                                     req_spec_accepted += static_cast<uint64_t>(ss_acc);

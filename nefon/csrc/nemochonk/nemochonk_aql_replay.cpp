@@ -107,6 +107,10 @@ bool can_patch_single_queue_done_bank(const AqlNodeSpec& node) noexcept {
 }
 
 bool validate_node_spec(const AqlNodeSpec& node, uint32_t index, std::string* err) {
+    if (node.kernel_object == 0u) {
+        set_err(err, "node " + std::to_string(index) + ": kernel_object must be non-zero");
+        return false;
+    }
     if (node.dimensions < 1 || node.dimensions > 3) {
         set_err(err, "node " + std::to_string(index) + ": dimensions must be in [1, 3]");
         return false;

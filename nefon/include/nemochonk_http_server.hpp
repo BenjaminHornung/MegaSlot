@@ -9918,6 +9918,7 @@ private:
         }
         backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
         notify_slot_decensor_think(slot, s.in_think);
+        notify_slot_v4_skip(slot, s.req.effort_plan.effective_effort == "none");
         scheduler_.complete_prefill(slot);
         scheduler_.mark_decoding(slot);
         return true;
@@ -9929,6 +9930,15 @@ private:
         } else {
             (void)slot;
             (void)in_think;
+        }
+    }
+
+    void notify_slot_v4_skip(int slot, bool skip) noexcept {
+        if constexpr (requires { backend_.set_batch_slot_v4_skip(slot, skip); }) {
+            backend_.set_batch_slot_v4_skip(slot, skip);
+        } else {
+            (void)slot;
+            (void)skip;
         }
     }
 
@@ -10100,10 +10110,26 @@ private:
                 step_plan.mode == b4_studio_turbo::B4BatchStepMode::BatchMtpSpeculative) {
                 std::vector<int32_t> slot_max_k(static_cast<size_t>(B), 0);
                 for (int b = 0; b < B; ++b) slot_max_k[static_cast<size_t>(b)] = step_plan.slot_max_k[b];
-                if constexpr (requires(Backend& be, float ns) { be.prepare_nowait_batch_uniform(ns); }) {
-                    backend_.prepare_nowait_batch_uniform(
-                        step_plan.shared_nowait_ok ? step_plan.shared_nowait_neg : 0.0f);
-                }
+                struct ScopedBatchUniformNowait {
+                    Backend& be;
+                    bool armed = false;
+                    ScopedBatchUniformNowait(Backend& b, bool shared_ok, float neg) noexcept : be(b) {
+                        if constexpr (requires(Backend& x, float ns) { x.prepare_nowait_batch_uniform(ns); }) {
+                            be.prepare_nowait_batch_uniform(shared_ok ? neg : 0.0f);
+                            armed = shared_ok && (neg < 0.0f);
+                        } else {
+                            (void)shared_ok;
+                            (void)neg;
+                        }
+                    }
+                    ~ScopedBatchUniformNowait() noexcept {
+                        if (armed) {
+                            if constexpr (requires(Backend& x, float ns) { x.prepare_nowait_batch_uniform(ns); }) {
+                                be.prepare_nowait_batch_uniform(0.0f);
+                            }
+                        }
+                    }
+                } nowait_scope(backend_, step_plan.shared_nowait_ok, step_plan.shared_nowait_neg);
                 if (!step_plan.all_greedy) {
                     if constexpr (requires(Backend& be, const int32_t* sids, const NemoChonkSampleParams* sp) {
                                       be.prepare_dice_batch_slots(sids, sp, int{}, bool{});

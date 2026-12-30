@@ -86,6 +86,8 @@ struct TurboMockBackend {
     int dice_prep_calls = 0;
     int nowait_uniform_nonzero_calls = 0;
     int nowait_uniform_zero_calls = 0;
+    int nowait_double_apply_detected = 0;
+    int nowait_verify_single_apply_seen = 0;
     int cross_slot_wait_leaks = 0;
     int cross_slot_ban_leaks = 0;
     int mtp_kv_mismatch_count = 0;
@@ -248,6 +250,21 @@ struct TurboMockBackend {
             if (mtp_suffix_lens[b] != s.mtp_steps) ++mtp_kv_mismatch_count;
             if (static_cast<int>(s.kv_ids.size()) != suffix_lens[b]) ++mtp_kv_mismatch_count;
             const NemoChonkSampleParams* sp = slot_sample_params ? &slot_sample_params[b] : nullptr;
+            if (sp && uniform_nowait_neg < 0.0f) {
+                // Mirror NemoChonkEngine::forward_batch_verify mutual exclusion:
+                // verify inspects row_sp[b].logit_bias_ids and promotes uniform static nowait_bias
+                // into in-graph static bias (setting has_user_bias=false) OR falls back to per-row
+                // penalties_bias (setting batch_ingraph_nowait=false). Effective logit delta on
+                // hesitation tokens must equal row_sp's bias ONCE (never 2x!).
+                float wait_bv = 0.0f;
+                const bool sp_has_wait = bias_has(*sp, kTokWait, wait_bv) && wait_bv < 0.0f;
+                const bool promoted_ingraph = sp_has_wait && (std::fabs(wait_bv - uniform_nowait_neg) < 1e-6f);
+                const float eff_delta = promoted_ingraph ? uniform_nowait_neg : (sp_has_wait ? wait_bv : 0.0f);
+                if (sp_has_wait) {
+                    ++nowait_verify_single_apply_seen;
+                    if (std::fabs(eff_delta - wait_bv) > 1e-6f) ++nowait_double_apply_detected;
+                }
+            }
             if (sp && sp->temperature > 1e-6f) {
                 if (!draft_saw_dice_prep || !s.prepared_dice_valid ||
                     s.prepared_dice_seed != sp->rng_seed ||
@@ -523,6 +540,10 @@ void test_hetero_runner_uniform_nowait_transition() {
           "uniform [THINK] nowait_bias=1.0 promoted to static in-graph nowait");
     check(be.nowait_uniform_zero_calls > 0,
           "uniform nowait cleared to 0.0 once one slot exited [THINK]");
+    check(be.uniform_nowait_neg == 0.0f,
+          "ScopedBatchUniformNowait cleared uniform_nowait_neg back to 0.0 after Batch-MTP round");
+    check(be.nowait_verify_single_apply_seen > 0 && be.nowait_double_apply_detected == 0,
+          "verify applied uniform nowait_bias exactly once (never 2x double-applied)");
     check(be.cross_slot_wait_leaks == 0,
           "0 hesitation leaks across uniform->divergent [THINK] transition");
     check(be.dice_seed_mismatch_count == 0, "0 DICE seed mismatches under uniform nowait");

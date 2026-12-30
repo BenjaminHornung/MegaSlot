@@ -1451,7 +1451,9 @@ void launch_dsa_kv_quant_store_k4v2_dpos(
     const int32_t* d_early_stop = nullptr,
     bool eden_unbiased = false,
     uint32_t layer_idx = 0,
-    const int32_t* d_write_pos = nullptr);
+    const int32_t* d_write_pos = nullptr,
+    int dig_cap = 0,
+    int dig_sink = 0);
 
 void launch_dsa_idx_k_quant_store_fp8_dpos(
     const float* ik_in,
@@ -1475,7 +1477,26 @@ void launch_dsa_idx_k_quant_store_i4_dpos(
     cudaStream_t stream,
     int M = 1,
     const int32_t* d_early_stop = nullptr,
-    const int32_t* d_write_pos = nullptr);
+    const int32_t* d_write_pos = nullptr,
+    int dig_cap = 0,
+    int dig_sink = 0);
+
+// Wave-89 Track 1 (NEFON_MTP_W89_TURBO=1): single-launch M=1 DIG-16K INT4 indexer
+// (fuses idx_q_prepare_wht128 + score + 4-pass 8-bit MSB radix Top-K + inline DIG-MTP v2 remap).
+bool launch_dsa_idx_m1_dig16k_fused(
+    const float* iq_in,
+    const float* iw_in,
+    const uint8_t* idx_k_cache_bytes,
+    float* d_scores_scratch,
+    size_t scores_buf_bytes,
+    int32_t* d_topk_idx,
+    int32_t* d_topk_counts,
+    const int32_t* d_pos_ptr,
+    int cap, int idx_h, int idx_d, int topk,
+    bool kv_is_ring, int sink_slots, int guard_slots,
+    const int32_t* d_valid_floor_pos,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
 
 void launch_dsa_append_batch_suffix_topk(
     int32_t* d_topk_idx,
@@ -1557,7 +1578,9 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     const int32_t* d_row_lens = nullptr,
     const int32_t* d_prefix_lens = nullptr,
     const int32_t* d_slot_phys_base = nullptr,
-    int kv_row_cap = 0);
+    int kv_row_cap = 0,
+    bool m1_fused_w89 = false,
+    int dig_cap_clamp = 0);
 
 // Wave-82 P07b: 1-warp NoPE-DSA Pointer-Copy Top-8 extractor (M=1, n_heads<=16, D=256, EDEN K4V2).
 void launch_dsa_sparse_mqa_k4v2_eden_str_dpos(
