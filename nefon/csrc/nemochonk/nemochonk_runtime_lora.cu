@@ -39,7 +39,9 @@ namespace nemochonk {
 template <typename A, typename B>
 constexpr bool same_slot_layout = sizeof(A) == sizeof(B) && offsetof(A, scale) == offsetof(B, scale) && offsetof(A, rank) == offsetof(B, rank) &&
                                   offsetof(A, in_dim) == offsetof(B, in_dim) && offsetof(A, out_dim) == offsetof(B, out_dim) && offsetof(A, phase_gate) == offsetof(B, phase_gate);
-static_assert(same_slot_layout<RuntimeLoRASlotDesc, LoraSlotBf16> && offsetof(RuntimeLoRASlotDesc, b) == offsetof(LoraSlotBf16, b));
+static_assert(same_slot_layout<RuntimeLoRASlotDesc, LoraSlotBf16> && offsetof(RuntimeLoRASlotDesc, b) == offsetof(LoraSlotBf16, b) &&
+              offsetof(RuntimeLoRASlotDesc, user_scale) == offsetof(LoraSlotBf16, user_scale) &&
+              sizeof(RuntimeLoRASlotDesc) == 40 && sizeof(LoraSlotBf16) == 40);
 static_assert(sizeof(RuntimeLoRAInt8SlotDesc) == sizeof(LoraSlotInt8) && offsetof(RuntimeLoRAInt8SlotDesc, b_i8) == offsetof(LoraSlotInt8, b) &&
               offsetof(RuntimeLoRAInt8SlotDesc, a_sc) == offsetof(LoraSlotInt8, a_scale) && offsetof(RuntimeLoRAInt8SlotDesc, b_sc_eff) == offsetof(LoraSlotInt8, b_scale) &&
               offsetof(RuntimeLoRAInt8SlotDesc, rank) == offsetof(LoraSlotInt8, rank) && offsetof(RuntimeLoRAInt8SlotDesc, phase_gate) == offsetof(LoraSlotInt8, phase_gate) &&
@@ -111,32 +113,20 @@ inline bool lora_born_rule_enabled() noexcept {
     return cached;
 }
 
+// Wave-87 T2 (D3): Opt-in user_scale-normalized Born-Rule mass computation (default 0).
+// Only active when NEFON_LORA_BORN_RULE=1. Eliminates rsLoRA base-scale starvation on mixed r=32/r=40 stacks.
+inline bool lora_born_rule_user_scale_norm_enabled() noexcept {
+    static const bool cached = parse_lora_env_flag("NEFON_LORA_BORN_USER_SCALE_NORM", false);
+    return cached;
+}
+
 __host__ __device__ __forceinline__ float lora_born_rule_scale_3(
     int target_s,
     float s0,
     float s1,
     float s2) noexcept
 {
-    const float sc[3] = {s0, s1, s2};
-    const float si = sc[target_s];
-    if (si == 0.0f) return 0.0f;
-    int n_act = 0;
-    float sum_abs = 0.0f;
-    float max_abs = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const float aj = fabsf(sc[j]);
-        if (aj > 0.0f) {
-            ++n_act;
-            sum_abs += aj;
-            if (aj > max_abs) max_abs = aj;
-        }
-    }
-    if (n_act <= 1 || !(sum_abs > 0.0f)) {
-        return si;
-    }
-    const float p = fabsf(si) / sum_abs;
-    return copysignf(sqrtf(p) * max_abs, si);
+    return lora_born_rule_scale_3_fn(target_s, s0, s1, s2);
 }
 
 // Unpack 4 little-endian BF16 values stored in an 8-byte aligned uint2 into float4.
@@ -743,7 +733,7 @@ __global__ void runtime_lora_stage2_mtiled_bt_kernel(
 //     allowing BlockThreads=256 (2 waves/SIMD on 64 active CUs) when in_dim >= 2048.
 //   - Strictly width-32 __shfl_down (ROCm #6384 safe); 1 __syncthreads() total.
 //   - Writes slot-major d_tmp planes: [3, M, tmp_stride_per_slot].
-template <int BlockThreads, int MTile, bool EnableVec4, bool BornRule = false>
+template <int BlockThreads, int MTile, bool EnableVec4, bool BornRule = false, bool BornUserNorm = false>
 __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
     const RuntimeLoRASlotDesc* __restrict__ d_slot1_table,
@@ -777,6 +767,7 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     float sc[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
     uint32_t active_mask[kNumLoraSlots] = {0u, 0u, 0u};
     float born_raw_sc[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
+    float born_raw_u[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
     uint32_t born_target_mask[kNumLoraSlots] = {0u, 0u, 0u};
     uint32_t union_mask = 0u;
 
@@ -796,6 +787,9 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
                 if constexpr (BornRule) {
                     if (mk != 0u) {
                         born_raw_sc[s] = desc.scale;
+                        if constexpr (BornUserNorm) {
+                            born_raw_u[s] = desc.user_scale;
+                        }
                         born_target_mask[s] = mk;
                     }
                 }
@@ -933,7 +927,14 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
                         const float b0 = ((born_target_mask[0] & (1u << ml)) != 0u) ? born_raw_sc[0] : 0.0f;
                         const float b1 = ((born_target_mask[1] & (1u << ml)) != 0u) ? born_raw_sc[1] : 0.0f;
                         const float b2 = ((born_target_mask[2] & (1u << ml)) != 0u) ? born_raw_sc[2] : 0.0f;
-                        sv = lora_born_rule_scale_3(s, b0, b1, b2);
+                        if constexpr (BornUserNorm) {
+                            const float u0 = ((born_target_mask[0] & (1u << ml)) != 0u) ? born_raw_u[0] : 0.0f;
+                            const float u1 = ((born_target_mask[1] & (1u << ml)) != 0u) ? born_raw_u[1] : 0.0f;
+                            const float u2 = ((born_target_mask[2] & (1u << ml)) != 0u) ? born_raw_u[2] : 0.0f;
+                            sv = lora_born_rule_scale_3_user_norm(s, b0, b1, b2, u0, u1, u2);
+                        } else {
+                            sv = lora_born_rule_scale_3(s, b0, b1, b2);
+                        }
                     }
                     t_s[static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(r0)] =
                         sv * sum;
@@ -1305,7 +1306,7 @@ __device__ __forceinline__ uint32_t lora_load_a_row_bf16x16_u4(
     return 1u;
 }
 
-template <bool SingleSlot, bool BornRule = false>
+template <bool SingleSlot, bool BornRule = false, bool BornUserNorm = false>
 __global__ __launch_bounds__(kLoraWmmaS1Threads, 6)
 void runtime_lora_wmma_stage1_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
@@ -1351,6 +1352,7 @@ void runtime_lora_wmma_stage1_kernel(
     const __nv_bfloat16* a_row[kSlots];
     float sc[kSlots];
     float born_raw_sc[kSlots];
+    float born_raw_u[kSlots];
     int rank_s[kSlots];
     uint32_t active_mask[kSlots];
     uint32_t born_target_mask[kSlots];
@@ -1362,6 +1364,7 @@ void runtime_lora_wmma_stage1_kernel(
         a_row[s] = nullptr;
         sc[s] = 0.0f;
         born_raw_sc[s] = 0.0f;
+        born_raw_u[s] = 0.0f;
         rank_s[s] = 0;
         active_mask[s] = 0u;
         born_target_mask[s] = 0u;
@@ -1384,6 +1387,9 @@ void runtime_lora_wmma_stage1_kernel(
                 if constexpr (BornRule && !SingleSlot) {
                     if (mk != 0u) {
                         born_raw_sc[s] = d.scale;
+                        if constexpr (BornUserNorm) {
+                            born_raw_u[s] = d.user_scale;
+                        }
                         born_target_mask[s] = mk;
                     }
                 }
@@ -1550,7 +1556,14 @@ void runtime_lora_wmma_stage1_kernel(
                     const float b0 = ((born_target_mask[0] & (1u << e_ml0)) != 0u) ? born_raw_sc[0] : 0.0f;
                     const float b1 = ((born_target_mask[1] & (1u << e_ml0)) != 0u) ? born_raw_sc[1] : 0.0f;
                     const float b2 = ((born_target_mask[2] & (1u << e_ml0)) != 0u) ? born_raw_sc[2] : 0.0f;
-                    sv0 = lora_born_rule_scale_3(s, b0, b1, b2);
+                    if constexpr (BornUserNorm) {
+                        const float u0 = ((born_target_mask[0] & (1u << e_ml0)) != 0u) ? born_raw_u[0] : 0.0f;
+                        const float u1 = ((born_target_mask[1] & (1u << e_ml0)) != 0u) ? born_raw_u[1] : 0.0f;
+                        const float u2 = ((born_target_mask[2] & (1u << e_ml0)) != 0u) ? born_raw_u[2] : 0.0f;
+                        sv0 = lora_born_rule_scale_3_user_norm(s, b0, b1, b2, u0, u1, u2);
+                    } else {
+                        sv0 = lora_born_rule_scale_3(s, b0, b1, b2);
+                    }
                 }
                 const float sum0 = smem.s_red[0][e_ml0][e_rl] + smem.s_red[1][e_ml0][e_rl] +
                                    smem.s_red[2][e_ml0][e_rl] + smem.s_red[3][e_ml0][e_rl];
@@ -1563,7 +1576,14 @@ void runtime_lora_wmma_stage1_kernel(
                     const float b0 = ((born_target_mask[0] & (1u << e_ml1)) != 0u) ? born_raw_sc[0] : 0.0f;
                     const float b1 = ((born_target_mask[1] & (1u << e_ml1)) != 0u) ? born_raw_sc[1] : 0.0f;
                     const float b2 = ((born_target_mask[2] & (1u << e_ml1)) != 0u) ? born_raw_sc[2] : 0.0f;
-                    sv1 = lora_born_rule_scale_3(s, b0, b1, b2);
+                    if constexpr (BornUserNorm) {
+                        const float u0 = ((born_target_mask[0] & (1u << e_ml1)) != 0u) ? born_raw_u[0] : 0.0f;
+                        const float u1 = ((born_target_mask[1] & (1u << e_ml1)) != 0u) ? born_raw_u[1] : 0.0f;
+                        const float u2 = ((born_target_mask[2] & (1u << e_ml1)) != 0u) ? born_raw_u[2] : 0.0f;
+                        sv1 = lora_born_rule_scale_3_user_norm(s, b0, b1, b2, u0, u1, u2);
+                    } else {
+                        sv1 = lora_born_rule_scale_3(s, b0, b1, b2);
+                    }
                 }
                 const float sum1 = smem.s_red[0][e_ml1][e_rl] + smem.s_red[1][e_ml1][e_rl] +
                                    smem.s_red[2][e_ml1][e_rl] + smem.s_red[3][e_ml1][e_rl];
@@ -1585,7 +1605,7 @@ void runtime_lora_wmma_stage1_kernel(
 //   in CU L0/L1 (2x fewer L2/HBM reads of A).
 // - Supports MultiTarget=true (grid.z = target index 0..3) for horizontal {Q, K, V, wo_gate/idx_wk}
 //   fusion in ONE launch (4x fewer Stage-1 launches!).
-template <bool SingleSlot, bool MultiTarget, bool BornRule = false>
+template <bool SingleSlot, bool MultiTarget, bool BornRule = false, bool BornUserNorm = false>
 __global__ __launch_bounds__(kLoraWmmaS1B32Thr, 3)
 void runtime_lora_wmma_stage1_bm32_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
@@ -1649,6 +1669,7 @@ void runtime_lora_wmma_stage1_bm32_kernel(
     const __nv_bfloat16* a_row[kSlots];
     float sc[kSlots];
     float born_raw_sc[kSlots];
+    float born_raw_u[kSlots];
     int rank_s[kSlots];
     uint32_t active_mask[kSlots];
     uint32_t born_target_mask[kSlots];
@@ -1660,6 +1681,7 @@ void runtime_lora_wmma_stage1_bm32_kernel(
         a_row[s] = nullptr;
         sc[s] = 0.0f;
         born_raw_sc[s] = 0.0f;
+        born_raw_u[s] = 0.0f;
         rank_s[s] = 0;
         active_mask[s] = 0u;
         born_target_mask[s] = 0u;
@@ -1681,6 +1703,9 @@ void runtime_lora_wmma_stage1_bm32_kernel(
                 if constexpr (BornRule && !SingleSlot) {
                     if (mk != 0u) {
                         born_raw_sc[s] = d.scale;
+                        if constexpr (BornUserNorm) {
+                            born_raw_u[s] = d.user_scale;
+                        }
                         born_target_mask[s] = mk;
                     }
                 }
@@ -1848,7 +1873,14 @@ void runtime_lora_wmma_stage1_bm32_kernel(
                     const float b0 = ((born_target_mask[0] & (1u << e_ml0)) != 0u) ? born_raw_sc[0] : 0.0f;
                     const float b1 = ((born_target_mask[1] & (1u << e_ml0)) != 0u) ? born_raw_sc[1] : 0.0f;
                     const float b2 = ((born_target_mask[2] & (1u << e_ml0)) != 0u) ? born_raw_sc[2] : 0.0f;
-                    sv0 = lora_born_rule_scale_3(s, b0, b1, b2);
+                    if constexpr (BornUserNorm) {
+                        const float u0 = ((born_target_mask[0] & (1u << e_ml0)) != 0u) ? born_raw_u[0] : 0.0f;
+                        const float u1 = ((born_target_mask[1] & (1u << e_ml0)) != 0u) ? born_raw_u[1] : 0.0f;
+                        const float u2 = ((born_target_mask[2] & (1u << e_ml0)) != 0u) ? born_raw_u[2] : 0.0f;
+                        sv0 = lora_born_rule_scale_3_user_norm(s, b0, b1, b2, u0, u1, u2);
+                    } else {
+                        sv0 = lora_born_rule_scale_3(s, b0, b1, b2);
+                    }
                 }
                 const float sum0 = smem.s_red[0][e_ml0][e_rl] + smem.s_red[1][e_ml0][e_rl] +
                                    smem.s_red[2][e_ml0][e_rl] + smem.s_red[3][e_ml0][e_rl];
@@ -1861,7 +1893,14 @@ void runtime_lora_wmma_stage1_bm32_kernel(
                     const float b0 = ((born_target_mask[0] & (1u << e_ml1)) != 0u) ? born_raw_sc[0] : 0.0f;
                     const float b1 = ((born_target_mask[1] & (1u << e_ml1)) != 0u) ? born_raw_sc[1] : 0.0f;
                     const float b2 = ((born_target_mask[2] & (1u << e_ml1)) != 0u) ? born_raw_sc[2] : 0.0f;
-                    sv1 = lora_born_rule_scale_3(s, b0, b1, b2);
+                    if constexpr (BornUserNorm) {
+                        const float u0 = ((born_target_mask[0] & (1u << e_ml1)) != 0u) ? born_raw_u[0] : 0.0f;
+                        const float u1 = ((born_target_mask[1] & (1u << e_ml1)) != 0u) ? born_raw_u[1] : 0.0f;
+                        const float u2 = ((born_target_mask[2] & (1u << e_ml1)) != 0u) ? born_raw_u[2] : 0.0f;
+                        sv1 = lora_born_rule_scale_3_user_norm(s, b0, b1, b2, u0, u1, u2);
+                    } else {
+                        sv1 = lora_born_rule_scale_3(s, b0, b1, b2);
+                    }
                 }
                 const float sum1 = smem.s_red[0][e_ml1][e_rl] + smem.s_red[1][e_ml1][e_rl] +
                                    smem.s_red[2][e_ml1][e_rl] + smem.s_red[3][e_ml1][e_rl];
@@ -2691,17 +2730,24 @@ inline void launch_wmma_stage1_single_target(
     const int r_blks1 = (tmp_stride_per_slot + kLoraWmmaS1BR - 1) / kLoraWmmaS1BR;
     const int m_blks_bm32 = (M + kLoraWmmaS1BM32 - 1) / kLoraWmmaS1BM32;
     const bool use_born = !SingleSlot && lora_born_rule_enabled();
+    const bool use_born_u = use_born && lora_born_rule_user_scale_norm_enabled();
     if (m_blks_bm32 * r_blks1 >= 96) {
         const dim3 grid1(static_cast<unsigned int>(m_blks_bm32), static_cast<unsigned int>(r_blks1));
         if constexpr (!SingleSlot) {
             if (use_born) {
-                runtime_lora_wmma_stage1_bm32_kernel<false, false, true><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
-                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, empty_pack, x, d_tmp,
-                    M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                if (use_born_u) {
+                    runtime_lora_wmma_stage1_bm32_kernel<false, false, true, true><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, empty_pack, x, d_tmp,
+                        M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                } else {
+                    runtime_lora_wmma_stage1_bm32_kernel<false, false, true, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, empty_pack, x, d_tmp,
+                        M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                }
                 return;
             }
         }
-        runtime_lora_wmma_stage1_bm32_kernel<SingleSlot, false, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+        runtime_lora_wmma_stage1_bm32_kernel<SingleSlot, false, false, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
             d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, empty_pack, x, d_tmp,
             M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
     } else {
@@ -2709,13 +2755,19 @@ inline void launch_wmma_stage1_single_target(
         const dim3 grid1(static_cast<unsigned int>(m_blks1), static_cast<unsigned int>(r_blks1));
         if constexpr (!SingleSlot) {
             if (use_born) {
-                runtime_lora_wmma_stage1_kernel<false, true><<<grid1, kLoraWmmaS1Threads, 0, stream>>>(
-                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
-                    M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                if (use_born_u) {
+                    runtime_lora_wmma_stage1_kernel<false, true, true><<<grid1, kLoraWmmaS1Threads, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                        M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                } else {
+                    runtime_lora_wmma_stage1_kernel<false, true, false><<<grid1, kLoraWmmaS1Threads, 0, stream>>>(
+                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                        M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                }
                 return;
             }
         }
-        runtime_lora_wmma_stage1_kernel<SingleSlot, false><<<grid1, kLoraWmmaS1Threads, 0, stream>>>(
+        runtime_lora_wmma_stage1_kernel<SingleSlot, false, false><<<grid1, kLoraWmmaS1Threads, 0, stream>>>(
             d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
             M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
     }
@@ -2772,15 +2824,23 @@ inline void launch_3slot_stage1_for_tile(
     const int m_blocks1 = (M + MTile - 1) / MTile;
     const dim3 grid1(static_cast<unsigned int>(m_blocks1), static_cast<unsigned int>(tmp_stride_per_slot));
     const bool use_born = lora_born_rule_enabled();
+    const bool use_born_u = use_born && lora_born_rule_user_scale_norm_enabled();
     if constexpr (MTile == 1) {
         if (in_dim >= 2048) {
             if (use_born) {
-                runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, true>
-                    <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
-                        d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
-                        M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                if (use_born_u) {
+                    runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, true, true>
+                        <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
+                            d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                            M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                } else {
+                    runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, true, false>
+                        <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
+                            d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                            M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+                }
             } else {
-                runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, false>
+                runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, false, false>
                     <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
                         d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
                         M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
@@ -2789,12 +2849,19 @@ inline void launch_3slot_stage1_for_tile(
         }
     }
     if (use_born) {
-        runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, true>
-            <<<grid1, kStage1ShflThreads, 0, stream>>>(
-                d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
-                M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+        if (use_born_u) {
+            runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, true, true>
+                <<<grid1, kStage1ShflThreads, 0, stream>>>(
+                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                    M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+        } else {
+            runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, true, false>
+                <<<grid1, kStage1ShflThreads, 0, stream>>>(
+                    d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
+                    M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+        }
     } else {
-        runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, false>
+        runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, false, false>
             <<<grid1, kStage1ShflThreads, 0, stream>>>(
                 d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
                 M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
@@ -4105,11 +4172,17 @@ bool launch_nemochonk_runtime_lora_qkvz_wmma_3slot(
                      static_cast<unsigned int>(r_blks1),
                      static_cast<unsigned int>(pack.count));
     if (lora_born_rule_enabled()) {
-        runtime_lora_wmma_stage1_bm32_kernel<false, true, true><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
-            d_slot0_table, d_slot1_table, d_slot2_ptr, -1, pack, x, d_tmp,
-            M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+        if (lora_born_rule_user_scale_norm_enabled()) {
+            runtime_lora_wmma_stage1_bm32_kernel<false, true, true, true><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+                d_slot0_table, d_slot1_table, d_slot2_ptr, -1, pack, x, d_tmp,
+                M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+        } else {
+            runtime_lora_wmma_stage1_bm32_kernel<false, true, true, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+                d_slot0_table, d_slot1_table, d_slot2_ptr, -1, pack, x, d_tmp,
+                M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
+        }
     } else {
-        runtime_lora_wmma_stage1_bm32_kernel<false, true, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
+        runtime_lora_wmma_stage1_bm32_kernel<false, true, false, false><<<grid1, kLoraWmmaS1B32Thr, 0, stream>>>(
             d_slot0_table, d_slot1_table, d_slot2_ptr, -1, pack, x, d_tmp,
             M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
     }

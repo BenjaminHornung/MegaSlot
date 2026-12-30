@@ -44,8 +44,12 @@ namespace hf::nemochonk::lm_head_654 {
 // ----------------------------------------------------------------------------
 // Core-v6 Tiered 6/5/4 lm_head Architectural Constants
 // ----------------------------------------------------------------------------
-inline constexpr uint32_t kFormatMagic = 0x3435364Du;  // "M654" LE
+inline constexpr uint32_t kFormatMagic = 0x3435364Du;     // "M654" LE
+inline constexpr uint32_t kFormatMagic854 = 0x3435384Du;  // "M854" LE (Wave-88 T1: tier0_bits=8)
 inline constexpr uint32_t kFormatVersion = 1u;
+inline constexpr uint32_t kFlagHasPerm = 0x1u;
+inline constexpr uint32_t kFlagTier6M36Fixed = 0x2u;
+inline constexpr uint32_t kFlagTier0Bits8 = 0x4u;
 
 inline constexpr uint32_t kVocabSize = 147456u;
 inline constexpr uint32_t kHiddenDim = 3072u;
@@ -57,10 +61,12 @@ inline constexpr uint32_t kRowsPerWave = kRowsPerWg / kWavesPerWg;  // 32
 inline constexpr uint32_t kWeightsPerRing = 256u;
 inline constexpr uint32_t kRingsPerRow = kHiddenDim / kWeightsPerRing;  // 12
 
+inline constexpr uint32_t kTier8Bpw = 8u;
 inline constexpr uint32_t kTier6Bpw = 6u;
 inline constexpr uint32_t kTier5Bpw = 5u;
 inline constexpr uint32_t kTier4Bpw = 4u;
 
+inline constexpr uint32_t kTier8WordsPerRing = (kWeightsPerRing * kTier8Bpw) / 32u;  // 64
 inline constexpr uint32_t kTier6WordsPerRing = (kWeightsPerRing * kTier6Bpw) / 32u;  // 48
 inline constexpr uint32_t kTier5WordsPerRing = (kWeightsPerRing * kTier5Bpw) / 32u;  // 40
 inline constexpr uint32_t kTier4WordsPerRing = (kWeightsPerRing * kTier4Bpw) / 32u;  // 32
@@ -78,19 +84,22 @@ inline constexpr uint16_t kExl3Mul1KBiasF16Bits = 0xc931u;
 static_assert(kTotalWgs == 1152u, "Expected 1,152 WGs for V=147,456");
 static_assert(kTotalWgs * kRowsPerWg == kVocabSize, "Vocab must divide by WG size");
 static_assert(kRingsPerRow == 12u, "D=3,072 must equal 12 x 256-weight rings");
-static_assert(kTier6WordsPerRing == 48u && kTier5WordsPerRing == 40u && kTier4WordsPerRing == 32u,
-              "Ring word counts must match launch_lm_head_tiered_654_1dispatch");
+static_assert(kTier8WordsPerRing == 64u && kTier6WordsPerRing == 48u &&
+              kTier5WordsPerRing == 40u && kTier4WordsPerRing == 32u,
+              "Ring word counts must match launch_lm_head_tiered_{654,854}_1dispatch");
 
 // ----------------------------------------------------------------------------
 // Tier Enum & Uniform Lookup
 // ----------------------------------------------------------------------------
 enum class Tier : uint8_t {
+    Tier8 = 8,
     Tier6 = 6,
     Tier5 = 5,
     Tier4 = 4,
 };
 
 constexpr uint32_t words_per_ring(uint32_t bpw) noexcept {
+    if (bpw == 8u) return kTier8WordsPerRing;
     if (bpw == 6u) return kTier6WordsPerRing;
     if (bpw == 5u) return kTier5WordsPerRing;
     if (bpw == 4u) return kTier4WordsPerRing;
@@ -101,8 +110,9 @@ constexpr uint32_t words_per_ring(Tier tier) noexcept {
     return words_per_ring(static_cast<uint32_t>(tier));
 }
 
-constexpr Tier tier_for_wg(uint32_t wg_id, uint32_t g6_end_wg, uint32_t g5_end_wg) noexcept {
-    if (wg_id < g6_end_wg) return Tier::Tier6;
+constexpr Tier tier_for_wg(uint32_t wg_id, uint32_t g0_end_wg, uint32_t g5_end_wg,
+                           uint32_t tier0_bpw = 6u) noexcept {
+    if (wg_id < g0_end_wg) return (tier0_bpw == 8u) ? Tier::Tier8 : Tier::Tier6;
     if (wg_id < g5_end_wg) return Tier::Tier5;
     return Tier::Tier4;
 }
@@ -275,9 +285,13 @@ inline Tiered654Footprint compute_footprint(
     uint32_t hidden_dim = kHiddenDim,
     uint32_t g6_end_wg = kDefaultG6EndWg,
     uint32_t g5_end_wg = kDefaultG5EndWg,
-    uint32_t rows_per_wg = kRowsPerWg) {
+    uint32_t rows_per_wg = kRowsPerWg,
+    uint32_t tier0_bpw = kTier6Bpw) {
     if (vocab_size == 0u || hidden_dim == 0u || rows_per_wg == 0u) {
         throw std::invalid_argument("compute_footprint: dimensions must be non-zero");
+    }
+    if (tier0_bpw != kTier6Bpw && tier0_bpw != kTier8Bpw) {
+        throw std::invalid_argument("compute_footprint: tier0_bpw must be 6 or 8");
     }
     if ((vocab_size % rows_per_wg) != 0u || (hidden_dim % kWeightsPerRing) != 0u) {
         throw std::invalid_argument(
@@ -305,7 +319,7 @@ inline Tiered654Footprint compute_footprint(
     fp.tier5_rows = static_cast<uint32_t>(r5);
     fp.tier4_rows = static_cast<uint32_t>(r4);
 
-    fp.w6_bytes = r6 * rings_per_row * kTier6WordsPerRing * sizeof(uint32_t);
+    fp.w6_bytes = r6 * rings_per_row * words_per_ring(tier0_bpw) * sizeof(uint32_t);
     fp.w5_bytes = r5 * rings_per_row * kTier5WordsPerRing * sizeof(uint32_t);
     fp.w4_bytes = r4 * rings_per_row * kTier4WordsPerRing * sizeof(uint32_t);
     fp.weights_bytes = fp.w6_bytes + fp.w5_bytes + fp.w4_bytes;
@@ -328,7 +342,7 @@ inline Tiered654Footprint compute_footprint(
     constexpr double kMiB = 1024.0 * 1024.0;
 
     fp.average_bpw =
-        (static_cast<double>(g6_end_wg) * 6.0 +
+        (static_cast<double>(g6_end_wg) * static_cast<double>(tier0_bpw) +
          static_cast<double>(g5_end_wg - g6_end_wg) * 5.0 +
          static_cast<double>(total_wgs - g5_end_wg) * 4.0) /
         static_cast<double>(total_wgs);
@@ -366,7 +380,7 @@ struct Tiered654Header {
     uint32_t g5_end_wg = kDefaultG5EndWg;
     uint32_t pin_special_count = kDefaultPinSpecialCount;
     uint32_t mul1_const = kExl3Mul1Const;
-    uint32_t flags = 0u;  // bit 0: has_perm, bit 1: tier6_m36_fixed
+    uint32_t flags = 0u;  // bit 0: has_perm, bit 1: tier6_m36_fixed, bit 2: tier0_bits_8
 
     uint64_t w6_bytes = 0u;
     uint64_t w5_bytes = 0u;
@@ -374,8 +388,14 @@ struct Tiered654Header {
     uint64_t row_sc_bytes = 0u;
     uint64_t inv_perm_bytes = 0u;
 
+    constexpr bool is_tier0_8bit() const noexcept { return (flags & kFlagTier0Bits8) != 0u; }
+    constexpr uint32_t tier0_bits() const noexcept { return is_tier0_8bit() ? kTier8Bpw : kTier6Bpw; }
+
     bool is_valid() const noexcept {
-        if (magic != kFormatMagic || version != kFormatVersion) return false;
+        const bool is_8 = (magic == kFormatMagic854);
+        const bool is_6 = (magic == kFormatMagic);
+        if ((!is_6 && !is_8) || version != kFormatVersion) return false;
+        if (is_8 != is_tier0_8bit()) return false;
         if (vocab_size == 0u || hidden_dim == 0u || rows_per_wg == 0u) return false;
         if (weights_per_ring != kWeightsPerRing) return false;
         if ((vocab_size % rows_per_wg) != 0u || (hidden_dim % kWeightsPerRing) != 0u) return false;
@@ -387,7 +407,7 @@ struct Tiered654Header {
         const uint64_t r6 = static_cast<uint64_t>(g6_end_wg) * rows_per_wg;
         const uint64_t r5 = static_cast<uint64_t>(g5_end_wg - g6_end_wg) * rows_per_wg;
         const uint64_t r4 = static_cast<uint64_t>(total_wgs - g5_end_wg) * rows_per_wg;
-        if (w6_bytes != r6 * rings_per_row * kTier6WordsPerRing * sizeof(uint32_t)) return false;
+        if (w6_bytes != r6 * rings_per_row * words_per_ring(tier0_bits()) * sizeof(uint32_t)) return false;
         if (w5_bytes != r5 * rings_per_row * kTier5WordsPerRing * sizeof(uint32_t)) return false;
         if (w4_bytes != r4 * rings_per_row * kTier4WordsPerRing * sizeof(uint32_t)) return false;
         if (row_sc_bytes != static_cast<uint64_t>(vocab_size) * sizeof(float)) return false;
@@ -401,12 +421,14 @@ struct Tiered654Header {
         uint32_t g6_end_wg = kDefaultG6EndWg,
         uint32_t g5_end_wg = kDefaultG5EndWg,
         uint32_t pin_special_count = kDefaultPinSpecialCount,
-        uint32_t rows_per_wg = kRowsPerWg) {
-        const auto fp = compute_footprint(vocab_size, hidden_dim, g6_end_wg, g5_end_wg, rows_per_wg);
+        uint32_t rows_per_wg = kRowsPerWg,
+        uint32_t tier0_bpw = kTier6Bpw) {
+        const auto fp = compute_footprint(vocab_size, hidden_dim, g6_end_wg, g5_end_wg, rows_per_wg, tier0_bpw);
         if (pin_special_count > fp.tier6_rows) {
-            throw std::invalid_argument("Tiered654Header: pin_special_count exceeds Tier-6 rows");
+            throw std::invalid_argument("Tiered654Header: pin_special_count exceeds Tier-0 rows");
         }
         Tiered654Header h{};
+        h.magic = (tier0_bpw == kTier8Bpw) ? kFormatMagic854 : kFormatMagic;
         h.vocab_size = vocab_size;
         h.hidden_dim = hidden_dim;
         h.rows_per_wg = rows_per_wg;
@@ -416,7 +438,9 @@ struct Tiered654Header {
         h.g5_end_wg = g5_end_wg;
         h.pin_special_count = pin_special_count;
         h.mul1_const = kExl3Mul1Const;
-        h.flags = 0x3u;  // has_perm | tier6_m36_fixed
+        h.flags = (tier0_bpw == kTier8Bpw)
+            ? (kFlagHasPerm | kFlagTier6M36Fixed | kFlagTier0Bits8)
+            : (kFlagHasPerm | kFlagTier6M36Fixed);
         h.w6_bytes = fp.w6_bytes;
         h.w5_bytes = fp.w5_bytes;
         h.w4_bytes = fp.w4_bytes;
@@ -598,7 +622,23 @@ inline void unpack_lane8_kernel(const uint32_t* ring,
                                 uint32_t bpw,
                                 uint32_t lane,
                                 uint32_t s[8]) noexcept {
-    if (bpw == 6u) {
+    if (bpw == 8u) {
+        uint32_t my_ring[kTier8WordsPerRing + 1u];
+        std::copy(ring, ring + kTier8WordsPerRing, my_ring);
+        my_ring[kTier8WordsPerRing] = ring[0];
+        const uint32_t idx0 = lane << 1;
+        const uint32_t u0 = my_ring[idx0];
+        const uint32_t u1 = my_ring[idx0 + 1u];
+        const uint32_t u2 = my_ring[idx0 + 2u];
+        s[0] = u0 & 0xFFFFu;
+        s[1] = ubfe(u0, 8u, 16u);
+        s[2] = ubfe(u0, 16u, 16u);
+        s[3] = alignbit(u1, u0, 24u) & 0xFFFFu;
+        s[4] = u1 & 0xFFFFu;
+        s[5] = ubfe(u1, 8u, 16u);
+        s[6] = ubfe(u1, 16u, 16u);
+        s[7] = alignbit(u2, u1, 24u) & 0xFFFFu;
+    } else if (bpw == 6u) {
         uint32_t my_ring[kTier6WordsPerRing + 1u];
         std::copy(ring, ring + kTier6WordsPerRing, my_ring);
         my_ring[kTier6WordsPerRing] = ring[0];
@@ -676,6 +716,15 @@ inline void unpack_ring_words(const uint32_t* ring,
 }
 
 // Row-level bit-exact packers & unpackers (default rings_per_row = 12 for D=3,072)
+inline void pack_tier8_row(const uint16_t* codes,
+                           uint32_t* dst_words,
+                           uint32_t rings_per_row = kRingsPerRow) {
+    for (uint32_t r = 0u; r < rings_per_row; ++r) {
+        pack_ring_words(codes + r * kWeightsPerRing, kTier8Bpw,
+                        dst_words + r * kTier8WordsPerRing);
+    }
+}
+
 inline void pack_tier6_row(const uint16_t* codes,
                            uint32_t* dst_words,
                            uint32_t rings_per_row = kRingsPerRow) {
@@ -700,6 +749,15 @@ inline void pack_tier4_row(const uint16_t* codes,
     for (uint32_t r = 0u; r < rings_per_row; ++r) {
         pack_ring_words(codes + r * kWeightsPerRing, kTier4Bpw,
                         dst_words + r * kTier4WordsPerRing);
+    }
+}
+
+inline void unpack_tier8_row(const uint32_t* src_words,
+                             uint16_t* out_states,
+                             uint32_t rings_per_row = kRingsPerRow) {
+    for (uint32_t r = 0u; r < rings_per_row; ++r) {
+        unpack_ring_words(src_words + r * kTier8WordsPerRing, kTier8Bpw,
+                          out_states + r * kWeightsPerRing);
     }
 }
 
@@ -970,6 +1028,14 @@ inline float quantize_tier_row_mul1(const float* weights,
         row_scale = static_cast<float>(dot_wd / dot_dd);
     }
     return row_scale;
+}
+
+inline float pack_tier8_row_f32(const float* weights,
+                                uint32_t* dst_words,
+                                uint32_t rings_per_row = kRingsPerRow,
+                                uint32_t beam_width = 16u) {
+    return quantize_tier_row_mul1(weights, rings_per_row * kWeightsPerRing,
+                                  kTier8Bpw, dst_words, beam_width);
 }
 
 inline float pack_tier6_row_f32(const float* weights,

@@ -57,6 +57,7 @@ namespace v7 = hf::nemochonk::v7_rdna3;
 // Opt-in Environment Gate (default OFF)
 // ----------------------------------------------------------------------------
 inline constexpr const char* kEnvTiered654 = "NEFON_LM_HEAD_TIERED_654";
+inline constexpr const char* kEnvTiered854 = "NEFON_LM_HEAD_TIERED_854";
 
 // Pure parser: only "1" / "true" / "yes" / "on" (case-insensitive, whitespace
 // ignored) enable the gate. Everything else (unset, empty, "0", "false",
@@ -78,6 +79,11 @@ inline bool parse_lm_head_tiered_654_flag(const char* raw) noexcept {
 // Reads NEFON_LM_HEAD_TIERED_654 via hf::env::get (MEGASLOT_* takes priority).
 inline bool parse_lm_head_tiered_654_env() {
     return parse_lm_head_tiered_654_flag(hf::env::get(kEnvTiered654));
+}
+
+// Reads NEFON_LM_HEAD_TIERED_854 via hf::env::get (MEGASLOT_* takes priority).
+inline bool parse_lm_head_tiered_854_env() {
+    return parse_lm_head_tiered_654_flag(hf::env::get(kEnvTiered854));
 }
 
 // ----------------------------------------------------------------------------
@@ -235,7 +241,9 @@ inline M654FileMeta decode_m654_header(const M654HeaderBytes& b) {
     m.payload_crc32 = get_u32(p + kM654PayloadCrcOffset);
     m.payload_fnv1a64 = get_u64(p + kM654PayloadFnvOffset);
 
-    if (h.magic != kFormatMagic) throw std::runtime_error("M654: bad magic");
+    if (h.magic != kFormatMagic && h.magic != kFormatMagic854) {
+        throw std::runtime_error("M654: bad magic");
+    }
     if (h.version != kFormatVersion) {
         throw std::runtime_error("M654: unsupported version " + std::to_string(h.version));
     }
@@ -289,16 +297,16 @@ struct Tiered654LmHeadHostImage {
     uint64_t total_vram_bytes() const noexcept {
         return weights_bytes() + header.inv_perm_bytes + header.row_sc_bytes;
     }
-    // (uniform 6 bpw weights) - (weights + inv_perm) in MiB: 53.4375 at Core-v6.
+    // (uniform 6 bpw weights) - (weights + inv_perm) in MiB: 53.4375 at Core-v6 6/5/4.
     double savings_vs_6bpw_mib() const {
         return compute_footprint(header.vocab_size, header.hidden_dim, header.g6_end_wg,
-                                 header.g5_end_wg, header.rows_per_wg)
+                                 header.g5_end_wg, header.rows_per_wg, header.tier0_bits())
             .net_savings_vs_6bpw_mib;
     }
-    // (uniform 6 bpw weights) - total_vram_bytes() in MiB: 52.875 at Core-v6.
+    // (uniform 6 bpw weights) - total_vram_bytes() in MiB: 52.875 at Core-v6 6/5/4.
     double savings_vs_6bpw_incl_sc_mib() const {
         return compute_footprint(header.vocab_size, header.hidden_dim, header.g6_end_wg,
-                                 header.g5_end_wg, header.rows_per_wg)
+                                 header.g5_end_wg, header.rows_per_wg, header.tier0_bits())
             .net_savings_vs_6bpw_incl_sc_mib;
     }
 };
@@ -483,6 +491,7 @@ struct StTensorInfo {
 
 struct StHeaderParsed {
     StTensorInfo w6{"w6_buf", {}, {}, 0u, 0u, false};
+    StTensorInfo w8{"w8_buf", {}, {}, 0u, 0u, false};
     StTensorInfo w5{"w5_buf", {}, {}, 0u, 0u, false};
     StTensorInfo w4{"w4_buf", {}, {}, 0u, 0u, false};
     StTensorInfo row_sc{"row_sc", {}, {}, 0u, 0u, false};
@@ -501,8 +510,12 @@ struct StHeaderParsed {
     uint64_t meta_rings_per_row = 0u;
     bool has_g6_end_wg = false;
     uint64_t meta_g6_end_wg = 0u;
+    bool has_g8_end_wg = false;
+    uint64_t meta_g8_end_wg = 0u;
     bool has_g5_end_wg = false;
     uint64_t meta_g5_end_wg = 0u;
+    bool has_tier0_bits = false;
+    uint64_t meta_tier0_bits = 0u;
     bool has_pin_special_count = false;
     uint64_t meta_pin_special_count = 0u;
     bool has_total_slab_bytes = false;
@@ -511,6 +524,8 @@ struct StHeaderParsed {
     uint64_t meta_magic = 0u;
     bool has_engine_compat = false;
     std::string meta_engine_compat;
+    bool has_mean_cone_centered = false;
+    std::string meta_mean_cone_centered;
     bool has_format = false;
     std::string meta_format;
 };
@@ -580,6 +595,7 @@ public:
 private:
     static StTensorInfo* find_tensor_slot(StHeaderParsed& out, std::string_view key) noexcept {
         if (key == "w6_buf") return &out.w6;
+        if (key == "w8_buf") return &out.w8;
         if (key == "w5_buf") return &out.w5;
         if (key == "w4_buf") return &out.w4;
         if (key == "row_sc") return &out.row_sc;
@@ -800,8 +816,12 @@ private:
                 if (!parse_meta_u64(k, v, out.has_rings_per_row, out.meta_rings_per_row)) return false;
             } else if (k == "g6_end_wg") {
                 if (!parse_meta_u64(k, v, out.has_g6_end_wg, out.meta_g6_end_wg)) return false;
+            } else if (k == "g8_end_wg") {
+                if (!parse_meta_u64(k, v, out.has_g8_end_wg, out.meta_g8_end_wg)) return false;
             } else if (k == "g5_end_wg") {
                 if (!parse_meta_u64(k, v, out.has_g5_end_wg, out.meta_g5_end_wg)) return false;
+            } else if (k == "tier0_bits") {
+                if (!parse_meta_u64(k, v, out.has_tier0_bits, out.meta_tier0_bits)) return false;
             } else if (k == "pin_special_count") {
                 if (!parse_meta_u64(k, v, out.has_pin_special_count, out.meta_pin_special_count)) return false;
             } else if (k == "total_slab_bytes") {
@@ -811,6 +831,9 @@ private:
             } else if (k == "engine_m654_compatible") {
                 out.has_engine_compat = true;
                 out.meta_engine_compat = v;
+            } else if (k == "mean_cone_centered") {
+                out.has_mean_cone_centered = true;
+                out.meta_mean_cone_centered = v;
             } else if (k == "format") {
                 out.has_format = true;
                 out.meta_format = v;
@@ -996,8 +1019,30 @@ inline bool load_m654_safetensors_file(const std::string& path,
             return false;
         }
 
+        if (parsed.w6.seen && parsed.w8.seen) {
+            m654_detail::set_err(err, "M654 safetensors: cannot contain both 'w6_buf' and 'w8_buf'");
+            return false;
+        }
+        if (!parsed.w6.seen && !parsed.w8.seen) {
+            m654_detail::set_err(err, "M654 safetensors: missing required tier-0 tensor ('w6_buf' or 'w8_buf')");
+            return false;
+        }
+        const bool is_854 = parsed.w8.seen;
+        const uint32_t tier0_bpw = is_854 ? kTier8Bpw : kTier6Bpw;
+        const uint32_t tier0_wpr = words_per_ring(tier0_bpw);
+        const m654_detail::StTensorInfo& t0 = is_854 ? parsed.w8 : parsed.w6;
+
+        if (parsed.has_tier0_bits && parsed.meta_tier0_bits != static_cast<uint64_t>(tier0_bpw)) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.tier0_bits mismatch vs tier-0 tensor");
+            return false;
+        }
+        if (parsed.has_g6_end_wg && parsed.has_g8_end_wg && parsed.meta_g6_end_wg != parsed.meta_g8_end_wg) {
+            m654_detail::set_err(err, "M654 safetensors: conflicting g6_end_wg and g8_end_wg metadata");
+            return false;
+        }
+
         uint64_t w6_sz = 0u, w5_sz = 0u, w4_sz = 0u, rs_sz = 0u, ip_sz = 0u;
-        if (!m654_detail::validate_st_tensor(parsed.w6, "U32", 2u, data_size, w6_sz, perr) ||
+        if (!m654_detail::validate_st_tensor(t0, "U32", 2u, data_size, w6_sz, perr) ||
             !m654_detail::validate_st_tensor(parsed.w5, "U32", 2u, data_size, w5_sz, perr) ||
             !m654_detail::validate_st_tensor(parsed.w4, "U32", 2u, data_size, w4_sz, perr) ||
             !m654_detail::validate_st_tensor(parsed.row_sc, "F32", 1u, data_size, rs_sz, perr) ||
@@ -1013,7 +1058,7 @@ inline bool load_m654_safetensors_file(const std::string& path,
             uint64_t bytes;
         };
         std::array<ReadPlan, 5> plan{{
-            {&parsed.w6, nullptr, w6_sz},
+            {&t0, nullptr, w6_sz},
             {&parsed.w5, nullptr, w5_sz},
             {&parsed.w4, nullptr, w4_sz},
             {&parsed.row_sc, nullptr, rs_sz},
@@ -1036,15 +1081,20 @@ inline bool load_m654_safetensors_file(const std::string& path,
         }
 
         // Validate optional metadata flags if present.
-        if (parsed.has_magic && parsed.meta_magic != kFormatMagic) {
+        const uint32_t expected_magic = is_854 ? kFormatMagic854 : kFormatMagic;
+        if (parsed.has_magic && parsed.meta_magic != expected_magic) {
             m654_detail::set_err(err, "M654 safetensors: __metadata__.magic mismatch");
             return false;
         }
-        if (parsed.has_format && !parsed.meta_format.empty() &&
-            parsed.meta_format != "nemochonk_lm_head_tiered_654_v1") {
-            m654_detail::set_err(err, "M654 safetensors: unsupported __metadata__.format '" +
-                                          parsed.meta_format + "'");
-            return false;
+        if (parsed.has_format && !parsed.meta_format.empty()) {
+            const bool fmt_ok = is_854
+                ? (parsed.meta_format == "nemochonk_lm_head_tiered_854_v1")
+                : (parsed.meta_format == "nemochonk_lm_head_tiered_654_v1");
+            if (!fmt_ok) {
+                m654_detail::set_err(err, "M654 safetensors: unsupported __metadata__.format '" +
+                                              parsed.meta_format + "'");
+                return false;
+            }
         }
         if (parsed.has_engine_compat) {
             const std::string lc = m654_detail::ascii_lower(parsed.meta_engine_compat);
@@ -1063,8 +1113,8 @@ inline bool load_m654_safetensors_file(const std::string& path,
         }
 
         // Derive and validate geometry from tensor shapes.
-        const uint64_t t6_rows = parsed.w6.shape[0];
-        const uint64_t t6_cols = parsed.w6.shape[1];
+        const uint64_t t6_rows = t0.shape[0];
+        const uint64_t t6_cols = t0.shape[1];
         const uint64_t t5_rows = parsed.w5.shape[0];
         const uint64_t t5_cols = parsed.w5.shape[1];
         const uint64_t t4_rows = parsed.w4.shape[0];
@@ -1082,16 +1132,16 @@ inline bool load_m654_safetensors_file(const std::string& path,
             m654_detail::set_err(err, "M654 safetensors: tier rows do not sum to vocab_size");
             return false;
         }
-        if (t6_cols == 0u || (t6_cols % kTier6WordsPerRing) != 0u ||
+        if (t6_cols == 0u || (t6_cols % tier0_wpr) != 0u ||
             t5_cols == 0u || (t5_cols % kTier5WordsPerRing) != 0u ||
             t4_cols == 0u || (t4_cols % kTier4WordsPerRing) != 0u) {
             m654_detail::set_err(err, "M654 safetensors: weight row width not divisible by ring words");
             return false;
         }
-        const uint64_t rings_per_row = t6_cols / kTier6WordsPerRing;
+        const uint64_t rings_per_row = t6_cols / tier0_wpr;
         if (rings_per_row != (t5_cols / kTier5WordsPerRing) ||
             rings_per_row != (t4_cols / kTier4WordsPerRing)) {
-            m654_detail::set_err(err, "M654 safetensors: inconsistent rings_per_row across w6/w5/w4");
+            m654_detail::set_err(err, "M654 safetensors: inconsistent rings_per_row across tier0/w5/w4");
             return false;
         }
         uint64_t hidden_dim = 0u;
@@ -1114,7 +1164,7 @@ inline bool load_m654_safetensors_file(const std::string& path,
         const uint64_t g5_end_wg = (t6_rows + t5_rows) / rows_per_wg;
         const uint64_t pin_special_count = parsed.has_pin_special_count ? parsed.meta_pin_special_count : 0u;
         if (pin_special_count > t6_rows || pin_special_count > std::numeric_limits<uint32_t>::max()) {
-            m654_detail::set_err(err, "M654 safetensors: pin_special_count exceeds Tier-6 rows");
+            m654_detail::set_err(err, "M654 safetensors: pin_special_count exceeds Tier-0 rows");
             return false;
         }
 
@@ -1134,6 +1184,10 @@ inline bool load_m654_safetensors_file(const std::string& path,
             m654_detail::set_err(err, "M654 safetensors: __metadata__.g6_end_wg mismatch");
             return false;
         }
+        if (parsed.has_g8_end_wg && parsed.meta_g8_end_wg != g6_end_wg) {
+            m654_detail::set_err(err, "M654 safetensors: __metadata__.g8_end_wg mismatch");
+            return false;
+        }
         if (parsed.has_g5_end_wg && parsed.meta_g5_end_wg != g5_end_wg) {
             m654_detail::set_err(err, "M654 safetensors: __metadata__.g5_end_wg mismatch");
             return false;
@@ -1145,7 +1199,8 @@ inline bool load_m654_safetensors_file(const std::string& path,
             static_cast<uint32_t>(g6_end_wg),
             static_cast<uint32_t>(g5_end_wg),
             static_cast<uint32_t>(pin_special_count),
-            static_cast<uint32_t>(rows_per_wg));
+            static_cast<uint32_t>(rows_per_wg),
+            tier0_bpw);
         if (!header.is_valid() ||
             header.w6_bytes != w6_sz ||
             header.w5_bytes != w5_sz ||
@@ -1158,7 +1213,7 @@ inline bool load_m654_safetensors_file(const std::string& path,
 
         Tiered654LmHeadHostImage tmp = Tiered654LmHeadHostImage::allocate(header);
         for (auto& rp : plan) {
-            if (rp.info == &parsed.w6) rp.dst = tmp.w6_buf.data();
+            if (rp.info == &t0) rp.dst = tmp.w6_buf.data();
             else if (rp.info == &parsed.w5) rp.dst = tmp.w5_buf.data();
             else if (rp.info == &parsed.w4) rp.dst = tmp.w4_buf.data();
             else if (rp.info == &parsed.row_sc) rp.dst = tmp.row_sc.data();
@@ -1245,7 +1300,7 @@ inline bool load_m654_auto(const std::string& path,
         f.close();
 
         const uint32_t magic = m654_detail::get_u32(prefix);
-        if (magic == kFormatMagic) {
+        if (magic == kFormatMagic || magic == kFormatMagic854) {
             out = load_m654_file(std::filesystem::path(path));
             return true;
         }
@@ -1253,7 +1308,7 @@ inline bool load_m654_auto(const std::string& path,
         if (ext == ".safetensors") {
             return load_m654_safetensors_file(path, out, err);
         }
-        if (ext == ".m654") {
+        if (ext == ".m654" || ext == ".m854") {
             out = load_m654_file(std::filesystem::path(path));
             return true;
         }
@@ -1288,13 +1343,14 @@ inline bool eval_logits_cpu(const Tiered654LmHeadHostImage& img,
     const uint32_t rings = h.rings_per_row;
     const uint32_t tier6_rows = h.g6_end_wg * rpw;
     const uint32_t tier5_rows = (h.g5_end_wg - h.g6_end_wg) * rpw;
+    const uint32_t tier0_bpw = h.tier0_bits();
     for (uint32_t srow = 0u; srow < h.vocab_size; ++srow) {
         const uint32_t wg = srow / rpw;
-        const Tier tier = tier_for_wg(wg, h.g6_end_wg, h.g5_end_wg);
+        const Tier tier = tier_for_wg(wg, h.g6_end_wg, h.g5_end_wg, tier0_bpw);
         const uint32_t wpr = words_per_ring(tier);
         uint32_t lrow = 0u;
         const uint32_t* slab = nullptr;
-        if (tier == Tier::Tier6) {
+        if (tier == Tier::Tier8 || tier == Tier::Tier6) {
             lrow = srow;
             slab = img.w6_buf.data();
         } else if (tier == Tier::Tier5) {
@@ -1451,6 +1507,9 @@ inline bool Tiered654LmHeadRuntime::eval_logits_gpu(const uint16_t* h_in_f16,
     p.logits = static_cast<float*>(d_logits_);
     p.g6_end_wg = header_.g6_end_wg;
     p.g5_end_wg = header_.g5_end_wg;
+    if (header_.is_tier0_8bit()) {
+        return v7::launch_lm_head_tiered_854_1dispatch(p, stream);
+    }
     return v7::launch_lm_head_tiered_654_1dispatch(p, stream);
 #else
     (void)h_in_f16;

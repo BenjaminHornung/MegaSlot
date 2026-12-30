@@ -237,6 +237,7 @@ inline constexpr std::string_view kMtpKnownKernels[] = {
     "nemochonk_embed_lookup_rows_kernel", "nemochonk_inc_i32_pred_kernel",
     "w80_v4_cd_dab_fused_kernel", "dh_stage1_kernel", "dh_stage2_kernel",
     "rmsnorm_concat_pair_f32_kernel", "dual_rmsnorm_f32_kernel", "rmsnorm_f32_f4_kernel",
+    "nemochonk_mtp_diagsplit_add_kernel",
     "add_rmsnorm_f32_kernel", "add2_rmsnorm_f32_kernel", "layernorm_f32_kernel",
     "exl3_splitk_f32_lds_kernel", "exl3_multi_splitk_f32_lds_kernel",
     "exl3_rmsnorm_splitk_f32_lds_kernel", "exl3_splitk_m1_mtp_tail_kernel",
@@ -683,7 +684,7 @@ inline QueueAffinity classify_queue_affinity(std::string_view demangled_name,
     // Fallback name match for unambiguous Routed-MoE / LC-DMoE kernels.
     static constexpr std::string_view kMoeTokens[] = {
         "router_topk", "moe_router", "group_experts", "moe_w1_", "moe_w2_",
-        "exl3_moe_", "lc_dmoe", "lc_kernel", "w80_v4_lc_", "v4_speed_f32_to_f16",
+        "exl3_moe_", "wss_moe_", "lc_dmoe", "lc_kernel", "w80_v4_lc_", "v4_speed_f32_to_f16",
         "routed_down", "routed_up",
     };
     for (std::string_view tok : kMoeTokens) {

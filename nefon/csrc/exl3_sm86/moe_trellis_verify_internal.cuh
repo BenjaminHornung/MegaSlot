@@ -94,6 +94,27 @@ static __device__ __forceinline__ int exl3_splitk_arrive_last(int blk, int k_gri
 #endif
 }
 
+// Wave-86 T1: Release-only split-K arrival for callers that execute
+// exl3_epilogue_acquire_fence() on ALL waves strictly after `if (!s_is_last) return;`.
+// By C++20 [atomics.fences] §3, the winning CTA's release-RMW participates in the
+// atomic release sequence and synchronizes-with the post-barrier acquire fence on
+// every wave of the winning CTA, while non-winning CTAs (75% @ k_grid=4, 87.5% @ k_grid=8)
+// skip device-scope GL1/GL0 cache invalidations completely.
+static __device__ __forceinline__ int exl3_splitk_arrive_last_rel(int blk, int k_grid, int done_bank = 0) {
+    unsigned int* slot = &g_exl3_splitk_done[done_bank & 7][blk];
+#if defined(__HIP_PLATFORM_AMD__)
+    const unsigned int old = __scoped_atomic_fetch_add(
+        slot, 1u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    const int is_last = (old == static_cast<unsigned int>(k_grid - 1)) ? 1 : 0;
+    if (is_last) {
+        __scoped_atomic_store_n(slot, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    }
+    return is_last;
+#else
+    return exl3_splitk_arrive_last(blk, k_grid, done_bank);
+#endif
+}
+
 static __device__ __forceinline__ float exl3_clamped_relu2_f32(float v, float clamp_scale) {
     if (v <= 0.0f) return 0.0f;
     if (clamp_scale > 0.0f) {

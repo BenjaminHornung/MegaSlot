@@ -54,6 +54,7 @@ void launch_w80_cd_dab_fused(
 } // namespace hf::nemochonk::v4_speed
 #endif
 #include "nemochonk_v4_prefix_cache.hpp"
+#include "nemochonk_agentic_ttft.hpp"
 #include "nemochonk_schnellspur.hpp"
 #include "nemochonk_dh16_token_recycling.hpp"
 #include "nemochonk_online_draft_ttt.hpp"
@@ -64,8 +65,11 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_opticpak_runtime.hpp" // Wave-79/80: On-demand OpticPak 756x756 vision runtime (0 B permanent VRAM)
 #include "nemochonk_omni_shm.hpp"         // Wave-80: Omni EmbedOverrideTable + OmniPrefillRequest + block digests
 #include "nemochonk_mflashkv_gpu.cuh"     // Wave-79/80: opt-in 4-way CLOCK pure-GPU VRAM KV cache inside d_vram_idx_slab_
+#include "nemochonk_lantern_hola_fas.hpp" // Wave-87 T3: opt-in Lantern-HOLA-FAS (GDP-H3 surprise + M18-2 u_l + Lantern)
 #include "nemochonk_batch_mtp_slots.hpp"  // Wave-82 B3: pure-C++ per-slot Batch-MTP/DIG-MTP isolation state machine
 #include "nemochonk_w81_gdp_router.cuh"   // Wave-81: opt-in 48-CTA GDP-H3 HalfDV & fused Router+MoE-Plan kernels
+#include "nemochonk_wss_moe.hpp"         // Wave-87 T1: WSS-MoE Wiener-Sphere 28 KiB loader & singleton-prune config
+#include "nemochonk_gdp_spectral_anchor.hpp" // Wave-88 T2: opt-in breaker-gated GDP-Spectral-Anchor loop-killer
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -713,6 +717,37 @@ inline constexpr bool w49a_batch_graph_allowed(
     }
     // B=2, K=1, WY=0 verify graph unlocked on W49A hot tier.
     return (B == 2) && (batch_mtp_max_k <= 1) && !wy_shadow_active;
+}
+
+// Wave-86 T3: opt-in W49A B=2..4, K=1..3 verify/draft graph gate (WY-shadow buffers are
+// device-allocated and static, so graphs remain safe). Legacy =0 delegates untouched.
+inline constexpr bool w49a_batch_graph_allowed_turbo(
+    bool w49a_hot_ok, int B, int batch_mtp_max_k, bool wy_shadow_active,
+    bool is_verify, bool b4_studio_turbo) noexcept
+{
+    if (!b4_studio_turbo) {
+        return w49a_batch_graph_allowed(w49a_hot_ok, B, batch_mtp_max_k, wy_shadow_active, is_verify);
+    }
+    return w49a_hot_ok && B >= 2 && B <= kW49aBatchMaxSlots && batch_mtp_max_k >= 0 && batch_mtp_max_k <= 3;
+}
+
+// Wave-86 T3: canonical ascending slot_id order collapses B! permutations into 1 graph key.
+inline constexpr int canonicalize_batch_slot_order(
+    const int32_t* slot_ids, int B, int* out_perm) noexcept
+{
+    if (!slot_ids || !out_perm || B <= 0) return 0;
+    for (int i = 0; i < B; ++i) out_perm[i] = i;
+    for (int i = 1; i < B; ++i) {
+        const int key_idx = out_perm[i];
+        const int32_t key_slot = slot_ids[key_idx];
+        int j = i - 1;
+        while (j >= 0 && slot_ids[out_perm[j]] > key_slot) {
+            out_perm[j + 1] = out_perm[j];
+            --j;
+        }
+        out_perm[j + 1] = key_idx;
+    }
+    return B;
 }
 
 inline int resolve_vram_idx_slab_mib(
@@ -1643,6 +1678,7 @@ public:
     bool has_lora() const { return has_lora_; }
     bool has_runtime_lora() const noexcept { return has_runtime_lora_; }
     bool has_any_runtime_lora() const noexcept { return has_runtime_lora_ || has_slot0_ || has_slot1_; }
+    bool has_active_runtime_lora() const noexcept { return active_runtime_lora_idx_ != 0; }
     // Slot 0 (OPSDC Always-On Reversible Adapter, alpha0 in [0.0, 1.15])
     bool has_slot0() const noexcept { return has_slot0_; }
     bool set_slot0_alpha(float alpha);
@@ -2001,6 +2037,9 @@ public:
         return visible_end_rows <= stage_cap_bytes / row_bytes;
     }
     void capture_prefix_snapshot();
+    void capture_hot_tail_snapshot();
+    bool agentic_ttft_turbo_enabled() const noexcept { return agentic_ttft_turbo_; }
+    agentic_ttft::HotTailRingStats hot_tail_ring_stats() const;
     void commit_decode_checkpoint();
     void reset_sequence();
     void reset_sequence(int slot);
@@ -2099,8 +2138,9 @@ public:
     using VerifyRowMaskFill = std::function<void(uint32_t* masks, int stride_words, int K)>;
     void set_next_verify_row_masks(int stride_words, VerifyRowMaskFill fill);
     bool can_verify_masked(int draft_k) const noexcept {
-        return initialized_ && opt_.enable_spec_verify && (gdp_ring_slots_ > 1 || gdp_deltalog_active_) && draft_k > 0 &&
-               draft_k <= verify_capacity() && cur_pos_ + draft_k + 1 <= max_seq_len_;
+        return initialized_ && opt_.enable_spec_verify && (gdp_ring_slots_ > 1 || gdp_deltalog_active_) &&
+               (!gdp_deltalog_active_ || gdp_ring_slot_ == 0) &&
+               draft_k > 0 && draft_k <= verify_capacity() && cur_pos_ + draft_k + 1 <= max_seq_len_;
     }
 
     // Wave-84 Track D: Hybrid 2-Branch DH16/SAM Speculative Tree Verification on M56_FAST_PATH.
@@ -2111,6 +2151,7 @@ public:
         return initialized_ && dh16_tree2_enabled_ && opt_.enable_spec_verify &&
                !v4_loop_enabled_ && !gdp_wy_shadow_active_ &&
                !pageable_8m_runtime_active() && !cpu_mqa_runtime_active() &&
+               d_dsa_kv_cache_ != nullptr && kv_row_offset_ == 0ULL && !batch_slab_mode_ &&
                (gdp_deltalog_active_ ? (gdp_ring_slot_ == 0) : (gdp_ring_slots_ >= M)) &&
                M >= 3 && M <= dh16_tree2::kMaxTreeM &&
                M <= verify_capacity() + 1 && cur_pos_ + M <= max_seq_len_;
@@ -2151,6 +2192,8 @@ public:
         const NemoChonkSampleParams* row_sp,
         int B,
         bool allow_dice) noexcept;
+    void prepare_nowait_batch_uniform(float neg_strength) noexcept;
+    bool b4_studio_turbo_enabled() const noexcept { return b4_studio_turbo_enabled_; }
     // Wave-83 Track 2: V4 ring/DeltaLog in-graph sampled DICE commit + static in-graph nowait_bias.
     bool v4_sampled_ingraph_commit_enabled() const noexcept { return v4_sampled_ingraph_commit_; }
     bool dh16_nowait_bias_enabled() const noexcept { return dh16_nowait_bias_enabled_; }
@@ -2177,6 +2220,21 @@ public:
 
     void set_gdp_decay_shift(float shift);
     float gdp_decay_shift() const { return gdp_decay_shift_; }
+    // Wave-88 T2: breaker-gated GDP-Spectral-Anchor (default OFF = 0 B VRAM, 0 overhead)
+    bool gdp_spectral_anchor_enabled() const noexcept {
+        return gdp_spectral_anchor_cfg_.enabled &&
+               d_gdp_spectral_anchor_flag_ != nullptr &&
+               d_gdp_spectral_anchor_mask_ != nullptr &&
+               gdp_spectral_anchor_mask_.valid();
+    }
+    bool gdp_spectral_anchor_armed() const noexcept {
+        return gdp_spectral_anchor_enabled() && gdp_spectral_anchor_pulse_.armed();
+    }
+    int gdp_spectral_anchor_pulse_steps() const noexcept {
+        return gdp_spectral_anchor_cfg_.pulse_steps;
+    }
+    bool arm_gdp_spectral_anchor(int steps = 0) noexcept;
+    void disarm_gdp_spectral_anchor() noexcept;
     bool statetier_int8() const { return statetier_int8_; }
     bool q4_trunk() const { return use_q4_trunk_; }
     bool is_moe_exl3() const { return moe_pool_.is_exl3_mode(); }
@@ -2608,6 +2666,9 @@ private:
         bool dice_dh16_fix = false;
         bool slab_mode = false;
         bool exact_suffix_merge = false;
+        uint64_t slot_perm_key = 0; // Wave-86 T3: disjoint per-slot ptr/hist11 isolation
+        bool v4_loop_enabled = false;
+        bool nowait_dh16 = false;
         float spec_min = 0.0f;
         float spec_chain1 = 0.0f;
         float spec_chain2 = 0.0f;
@@ -2647,6 +2708,12 @@ private:
         int eff_lp_k = 0;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
+        bool has_decensor = false;
+        bool wide_res_fp24 = false;
+        int v4_k_micro = 0;
+        bool dice_active = false;
+        bool cg_ass_active = false;
+        bool nowait_in_graph = false;
         BatchVerifySampleKey sample[MAX_BATCH_SLOTS] = {};
         bool operator==(const BatchVerifyGraphKey&) const = default;
     };
@@ -2803,6 +2870,10 @@ private:
     // Finds, validates and uploads the tiered lm_head next to (not inside) arena_. Returns false, with nothing
     // left allocated, if it is missing or unusable. out_hash identifies the head for the .mslot fingerprint.
     bool try_load_m654_head(const std::string& model_dir, uint64_t& out_hash);
+    void release_mtp_diagsplit() noexcept;
+    bool try_load_mtp_diagsplit(const std::string& model_dir);
+    void maybe_launch_mtp_diagsplit_add(
+        const float* d_cat_in, float* d_y, int M, const int32_t* d_early_stop = nullptr) const;
     void release_draft_head_16k() noexcept;
     bool apply_k1s_int8_stage2_if_active(
         int slot,
@@ -3179,6 +3250,19 @@ private:
     void init_gdp_4out_bf16_flag() noexcept;
     void init_w81_gdp_router_if_enabled();
     void release_w81_gdp_router() noexcept;
+    void init_wss_moe_if_enabled();
+    void release_wss_moe() noexcept;
+    const half* wss_phi_row_for_layer(int moe_ord) const noexcept {
+        if (!d_wss_moe_phi_fp16_ || moe_ord < 0 || moe_ord >= wss_moe_num_layers_) return nullptr;
+        return d_wss_moe_phi_fp16_ + static_cast<size_t>(moe_ord) * static_cast<size_t>(wss_moe_num_experts_);
+    }
+    const half* wss_nu_row_for_layer(int moe_ord) const noexcept {
+        if (!d_wss_moe_nu_fp16_ || moe_ord < 0 || moe_ord >= wss_moe_num_layers_) return nullptr;
+        return d_wss_moe_nu_fp16_ + static_cast<size_t>(moe_ord) * static_cast<size_t>(wss_moe_num_experts_);
+    }
+    void init_gdp_spectral_anchor_if_enabled();
+    void release_gdp_spectral_anchor() noexcept;
+    void consume_gdp_spectral_anchor_steps(int committed_tokens) noexcept;
     void init_dfly21_if_enabled();
     void release_dfly21() noexcept;
     void init_dola_apc_if_enabled();
@@ -3369,6 +3453,21 @@ private:
         const int64_t* tokens,
         int max_restore_tokens,
         const std::vector<Hash128>* omni_digests = nullptr);
+    struct CommittedMediaSpan;
+    int restore_hot_tail_snapshot(
+        const int64_t* tokens,
+        int max_restore_tokens,
+        const std::vector<Hash128>* omni_digests,
+        const std::vector<CommittedMediaSpan>* media_spans);
+    size_t hot_tail_match_len_locked(
+        const int64_t* tokens,
+        size_t n_tokens,
+        const std::vector<Hash128>* omni_digests,
+        const std::vector<agentic_ttft::HotMediaSpan>* media_spans,
+        size_t aligned_hit_tokens,
+        const Hash128* seed_override = nullptr,
+        uint64_t v4_cid_override = 0,
+        bool use_v4_cid_override = false) const;
     struct EvictedKvVictim {
         Hash128 hash{};
         std::shared_ptr<std::vector<uint8_t>> data;
@@ -3643,7 +3742,11 @@ private:
     float*    d_m654_row_sc_ = nullptr;
     uint32_t* d_m654_inv_perm_ = nullptr;
     uint64_t  m654_device_bytes_ = 0u;
-    float*    d_mtp_draft_logits_ = nullptr; // [vocab] -inf outside Tier-6 (NEFON_LM_HEAD_654_DRAFT_TOP6)
+    float*    d_mtp_draft_logits_ = nullptr; // [vocab] -inf outside Tier-0 (NEFON_LM_HEAD_654_DRAFT_TOP6)
+    // Wave-88 T1: MTP-DiagSplit (+6 KiB F16 on disk -> 12 KiB F32 outside StaticGpuArena, .mslot-safe)
+    bool      mtp_diagsplit_active_ = false;
+    float*    d_mtp_diag_h_ = nullptr;
+    uint64_t  mtp_diagsplit_device_bytes_ = 0u;
     // Core v7 W19-C07 L3-resident 16K draft head (cudaMalloc outside arena; fail-closed opt-in)
     bool      draft_head_16k_active_ = false;
     void*     d_dh16_weights_ = nullptr;
@@ -4366,6 +4469,8 @@ private:
     bool sampled_ingraph_wy_ = false;         // NEFON_SAMPLED_INGRAPH_WY
     bool v4_sampled_ingraph_commit_ = false;  // NEFON_V4_SAMPLED_INGRAPH_COMMIT (Wave-83 Track 2)
     bool dh16_nowait_bias_enabled_ = false;   // NEFON_DH16_NOWAIT_BIAS (Wave-83 Track 2)
+    bool b4_studio_turbo_enabled_ = false;    // NEFON_B4_STUDIO_TURBO (Wave-86 T3)
+    float batch_nowait_strength_uniform_ = 0.0f; // <0 only when all active batch slots share static nowait_bias
     bool sampler_scratch_warm_ = false;       // sampler scratch must exist before graph capture
     uint64_t* d_sample_row_seeds_ = nullptr;  // [verify_buf_rows_] (the sampler reads one seed per row)
     uint64_t* h_sample_row_seeds_ = nullptr;  // [verify_buf_rows_] pinned
@@ -4832,6 +4937,11 @@ private:
     mutable PrefixDiskSpill disk_spill_;
     std::unique_ptr<CacheScout> cache_scout_;
     std::vector<int> pending_prefix_breakpoints_;
+    // Wave-86 T4: opt-in agentic TTFT turbo (0 B RAM/VRAM when NEFON_AGENTIC_TTFT_TURBO=0).
+    bool agentic_ttft_turbo_ = false;
+    int agentic_single_pass_tail_max_ = 0;
+    mutable agentic_ttft::HotTailSnapshotRing hot_tail_ring_{};
+    mutable agentic_ttft::MultiChainFastHashCache multi_fast_hash_cache_{};
 
     // ResidentMap + 4x ParkedSession Guest Isolation
     ResidentMap resident_;
@@ -4850,6 +4960,25 @@ private:
     size_t gdp_gate_sq_bytes_ = 0;
     size_t gdp_gate_done_bytes_ = 0;
     int router_moe_plan_fuse_mode_ = 0; // 0=off, 1=router+plan, 2=router+plan+WHT128 prerot
+
+    // ---- Wave-87 T1 (WSS-MoE): outside-arena 28 KiB phi (+ optional 28 KiB nu) & singleton prune cfg ----
+    half* d_wss_moe_phi_fp16_ = nullptr;
+    half* d_wss_moe_nu_fp16_ = nullptr;
+    size_t wss_moe_phi_bytes_ = 0;
+    size_t wss_moe_nu_bytes_ = 0;
+    int wss_moe_num_layers_ = 0;
+    int wss_moe_num_experts_ = 0;
+    bool wss_moe_singleton_prune_enabled_ = false;
+    float wss_moe_singleton_eps_ = wss_moe::kWssMoeDefaultSingletonEps;
+
+    // ---- Wave-88 T2: opt-in GDP-Spectral-Anchor (0 B when off; 100 B outside arena_ when on) ----
+    gdp_spectral_anchor::Config gdp_spectral_anchor_cfg_{};
+    gdp_spectral_anchor::HeadMask gdp_spectral_anchor_mask_{};
+    gdp_spectral_anchor::PulseController gdp_spectral_anchor_pulse_{};
+    uint32_t* d_gdp_spectral_anchor_flag_ = nullptr; // 4 B device trigger
+    uint32_t* d_gdp_spectral_anchor_mask_ = nullptr; // 96 B device bitmask (32x24)
+    size_t gdp_spectral_anchor_mask_bytes_ = 0;
+    uint32_t h_gdp_spectral_anchor_flag_val_ = 0u;
 
     // ---- Wave-29 WS-A-2: fused prefill MTP-KV populate (append-only, end of private section) ----
     // [mtp_kv_batch_cap_ + 1, dim] FP32 staging that splices the previous chunk's
@@ -5073,6 +5202,15 @@ private:
     uint8_t* d_v4_macro_row_mask_ = nullptr;
     int32_t* d_v4_macro_escalate_flag_ = nullptr;
     int32_t* h_v4_macro_escalate_flag_ = nullptr;
+    // Wave-87 T2: Stage-1.5 halt_head tap-parity (D2) & Zero-LMHead certified Pass-3 skip (D1).
+    bool v4_halt_tap_parity_ = false;
+    bool v4_zero_lmhead_cert_skip_ = false;
+    bool v4_zero_lmhead_cert_skip_active_ = false;
+    float v4_zero_lmhead_eps_ = 0.05f;
+    float v4_zero_lmhead_rmax_ = 0.0f;
+    float v4_zero_lmhead_banach_l_ = 0.6f;
+    uint8_t* d_v4_cert_mask_ = nullptr;       // [8, 8] bytes (64 B, allocated only when cert_skip active)
+    int32_t* d_v4_p3_skip_all_ = nullptr;     // [8] int32 (32 B, pair-local Pass-3 early-exit flag)
     bool v4_macro_rtr_ro_step_active(int M) const noexcept;
     void destroy_v4_macro_r2_graphs() noexcept;
     void emit_v4_macro_r2_body(
@@ -5555,6 +5693,21 @@ private:
     std::vector<Hash128> history_omni_digests_;
     std::vector<CommittedMediaSpan> history_media_spans_;
     std::vector<Hash128> last_prefix_omni_digests_;
+
+    // ---- Wave-87 T3: Lantern-HOLA-FAS state (0 B VRAM when NEFON_MFLASHKV_LANTERN_HOLA_FAS=0) ----
+    void init_lantern_hola_fas_if_enabled();
+    void release_lantern_hola_fas() noexcept;
+    void invalidate_mflashkv_gpu_all_dispatch() noexcept;
+    bool lantern_hola_fas_requested_ = false;
+    bool lantern_hola_fas_active_ = false;
+    float* d_lhf_u_rot_ = nullptr;
+    size_t lhf_u_rot_bytes_ = 0;
+    float* d_lhf_psi_partials_ = nullptr;
+    size_t lhf_psi_partials_bytes_ = 0;
+    hf::nemochonk::lantern_hola_fas::LanternHolaLayerStats* d_lhf_layer_stats_ = nullptr;
+    size_t lhf_layer_stats_bytes_ = 0;
+    hf::nemochonk::lantern_hola_fas::LanternHolaGpuCtx lhf_ctx_{};
+    std::vector<int32_t> lhf_dsa_ord_for_gdp_;
 };
 
 // Test entry point forwarding directly to the engine's internal two-stage argmax launcher.

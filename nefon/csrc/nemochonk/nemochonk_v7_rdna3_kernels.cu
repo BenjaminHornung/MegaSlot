@@ -2968,6 +2968,475 @@ lm_head_tiered_654_fast_argmax_dot2_kernel(
     }
 }
 
+// ============================================================================
+// Wave-86 T2: Opt-in Cross-Pair Prefetched + 16-Wave/SIMD lm_head_654_dot2
+//   Gated by NEFON_LM_HEAD_654_DOT2_W86_OPT (default 0 = legacy dot2 untouched):
+//     1: 576 WGs x 512 thr (16 waves/WG, 256 rows/WG, 16 waves/SIMD = 100% occ
+//        at BM=1..5, 3x4 exact WGPs = 0% tail, 2x fewer x_f32 L2 loads) + cross-pair
+//        ring prefetch (falls back to mode 2 if g6_end_wg or g5_end_wg is odd).
+//     2: 1,152 WGs x 256 thr (8 waves/WG, 128 rows/WG) + cross-pair ring prefetch.
+//   Note: Exact Cauchy-Schwarz / centroid / PCA-64 / 1-bit residual BnB pruning was
+//   measured on real core_v7pp_final_exl3/lm_head_tiered_654.safetensors (0.00% skip
+//   at cos <= 0.75; 0.00% plain/centroid at cos=0.85) and intentionally NOT shipped.
+// ============================================================================
+template <int BM, bool WRITE_LOGITS, uint32_t WAVES_PER_WG>
+__global__ void __launch_bounds__(WAVES_PER_WG * 32u)
+lm_head_tiered_654_fast_argmax_dot2_w86_kernel(
+    const float* __restrict__ x_f32,       // [BM, h_stride_elems] FP32 hidden states
+    const uint32_t* __restrict__ w6_buf,   // Tier-6 slab (8-B aligned)
+    const uint32_t* __restrict__ w5_buf,   // Tier-5 slab (8-B aligned)
+    const uint32_t* __restrict__ w4_buf,   // Tier-4 slab (8-B aligned)
+    const float* __restrict__ row_sc,      // [147456] per-row scale (sorted order)
+    const uint32_t* __restrict__ inv_perm, // [147456] sorted_row -> original_vocab_id
+    uint32_t g6_end_wg,
+    uint32_t g5_end_wg,
+    uint32_t h_stride_elems,
+    uint32_t mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    float* __restrict__ d_logits_out,      // unused when !WRITE_LOGITS
+    uint32_t logits_stride_elems,
+    float* __restrict__ d_stage_vals,      // [BM, 1152] (uses [0..total_wgs-1])
+    int32_t* __restrict__ d_stage_idx)     // [BM, 1152] (uses [0..total_wgs-1])
+{
+    static_assert(BM >= 1 && BM <= 6, "BM must be in [1, 6]");
+    static_assert(WAVES_PER_WG == 8u || WAVES_PER_WG == 16u, "WAVES_PER_WG must be 8 or 16");
+    constexpr uint32_t kBlockSize = WAVES_PER_WG * 32u; // 256 or 512
+    constexpr uint32_t kRowsPerWg = (WAVES_PER_WG == 16u) ? (kLmHeadRowsPerWg * 2u) : kLmHeadRowsPerWg;
+    constexpr uint32_t kRowsPerWave = kRowsPerWg / WAVES_PER_WG; // 16 in both modes
+    static_assert(kRowsPerWave == 16u, "Expected 16 rows/wave");
+    static_assert((kLmHeadRingsPerRow & 1u) == 0u, "kLmHeadRingsPerRow must be even");
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = lm654_readfirstlane_u32(blockIdx.x);
+    const uint32_t wave = lm654_readfirstlane_u32(tid >> 5);
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = lane << 3;
+    const size_t h_stride = static_cast<size_t>(h_stride_elems);
+    const size_t l_stride = static_cast<size_t>(logits_stride_elems);
+
+    // LDS: BM=4, WAVES=16 -> 24,576 + 512 = 25,088 B (4 CTAs/WGP = 64 w/WGP = 16 w/SIMD!).
+    __shared__ alignas(16) uint16_t h_lds[BM][kLmHeadHiddenDim];
+    __shared__ float s_wmax[BM][WAVES_PER_WG];
+    __shared__ int32_t s_widx[BM][WAVES_PER_WG];
+
+    const uint32_t tid_u = tid & (kBlockSize - 1u);
+    if constexpr (WAVES_PER_WG == 8u) {
+        constexpr uint32_t kF4PerThread = (kLmHeadHiddenDim / 4u) / kBlockSize; // 3
+        static_assert((kLmHeadHiddenDim % (4u * kBlockSize)) == 0u, "D % (4 * block) == 0");
+        if constexpr (BM > 4) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                float4 vm[kF4PerThread];
+                const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kBlockSize + tid_u;
+                    __builtin_memcpy(&vm[k], xm + (idx << 2), sizeof(float4));
+                }
+                uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kBlockSize + tid_u;
+                    h4[idx] = make_uint2(
+                        lm654_f32x2_to_f16x2_bits(vm[k].x, vm[k].y),
+                        lm654_f32x2_to_f16x2_bits(vm[k].z, vm[k].w));
+                }
+            }
+        } else {
+            float4 v[BM][kF4PerThread];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kBlockSize + tid_u;
+                    __builtin_memcpy(&v[m][k], xm + (idx << 2), sizeof(float4));
+                }
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kBlockSize + tid_u;
+                    h4[idx] = make_uint2(
+                        lm654_f32x2_to_f16x2_bits(v[m][k].x, v[m][k].y),
+                        lm654_f32x2_to_f16x2_bits(v[m][k].z, v[m][k].w));
+                }
+            }
+        }
+    } else {
+        // WAVES_PER_WG == 16 (512 thr): D=3072 -> 1536 float2s / 512 thr = 3 float2s/thread exact!
+        constexpr uint32_t kF2PerThread = (kLmHeadHiddenDim / 2u) / kBlockSize; // 3
+        static_assert((kLmHeadHiddenDim % (2u * kBlockSize)) == 0u, "D % (2 * block) == 0");
+        if constexpr (BM > 4) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                float2 vm[kF2PerThread];
+                const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF2PerThread; ++k) {
+                    const uint32_t idx = k * kBlockSize + tid_u;
+                    __builtin_memcpy(&vm[k], xm + (idx << 1), sizeof(float2));
+                }
+                uint32_t* h2 = reinterpret_cast<uint32_t*>(h_lds[m]);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF2PerThread; ++k) {
+                    const uint32_t idx = k * kBlockSize + tid_u;
+                    h2[idx] = lm654_f32x2_to_f16x2_bits(vm[k].x, vm[k].y);
+                }
+            }
+        } else {
+            float2 v[BM][kF2PerThread];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF2PerThread; ++k) {
+                    const uint32_t idx = k * kBlockSize + tid_u;
+                    __builtin_memcpy(&v[m][k], xm + (idx << 1), sizeof(float2));
+                }
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                uint32_t* h2 = reinterpret_cast<uint32_t*>(h_lds[m]);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF2PerThread; ++k) {
+                    const uint32_t idx = k * kBlockSize + tid_u;
+                    h2[idx] = lm654_f32x2_to_f16x2_bits(v[m][k].x, v[m][k].y);
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            s_wmax[m][wave] = -FLT_MAX;
+            s_widx[m][wave] = 0x7FFFFFFF;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t row_base = lm654_readfirstlane_u32(wg_id * kRowsPerWg + wave * kRowsPerWave);
+
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+    const lm654_buf_rsrc_t inv_rsrc = lm654_make_buf_rsrc(inv_perm);
+    const lm654_buf_rsrc_t sc_rsrc = lm654_make_buf_rsrc(row_sc);
+#endif
+
+    auto finish_pair = [&](uint32_t srow0, uint32_t srow1,
+                           const float acc0[BM], const float acc1[BM]) {
+        uint32_t orig0 = 0u, orig1 = 0u;
+        float sc0 = 0.0f, sc1 = 0.0f;
+        if (lane == 0u) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+            const uint32_t off0 = srow0 << 2;
+            const uint32_t off1 = srow1 << 2;
+            orig0 = lm654_buf_load_u32_cached(inv_rsrc, 0u, off0);
+            sc0 = __builtin_bit_cast(float, lm654_buf_load_u32_cached(sc_rsrc, 0u, off0));
+            orig1 = lm654_buf_load_u32_cached(inv_rsrc, 0u, off1);
+            sc1 = __builtin_bit_cast(float, lm654_buf_load_u32_cached(sc_rsrc, 0u, off1));
+#else
+            orig0 = inv_perm[srow0];
+            sc0 = row_sc[srow0];
+            orig1 = inv_perm[srow1];
+            sc1 = row_sc[srow1];
+#endif
+        }
+        float s0[BM], s1[BM];
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            s0[m] = acc0[m];
+            s1[m] = acc1[m];
+        }
+        auto swiz_step = [&]<uint32_t PAT>() {
+            float p0[BM], p1[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                p0[m] = wave32_xor_f32<PAT>(s0[m]);
+                p1[m] = wave32_xor_f32<PAT>(s1[m]);
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                s0[m] += p0[m];
+                s1[m] += p1[m];
+            }
+        };
+        swiz_step.template operator()<0x041Fu>();
+        swiz_step.template operator()<0x081Fu>();
+        swiz_step.template operator()<0x101Fu>();
+        swiz_step.template operator()<0x201Fu>();
+        swiz_step.template operator()<0x401Fu>();
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                const float v0 = s0[m] * sc0;
+                const float v1 = s1[m] * sc1;
+                if constexpr (WRITE_LOGITS) {
+                    const bool r0 = (mask_reserved_992_995 != 0u && orig0 >= 992u && orig0 <= 995u);
+                    const bool r1 = (mask_reserved_992_995 != 0u && orig1 >= 992u && orig1 <= 995u);
+                    d_logits_out[static_cast<size_t>(m) * l_stride + orig0] = r0 ? -INFINITY : v0;
+                    d_logits_out[static_cast<size_t>(m) * l_stride + orig1] = r1 ? -INFINITY : v1;
+                }
+                float bv = s_wmax[m][wave];
+                int32_t bi = s_widx[m][wave];
+                lm654_argmax_update(v0, orig0, mask_reserved_992_995, banned_tok, banned_tok2, bv, bi);
+                lm654_argmax_update(v1, orig1, mask_reserved_992_995, banned_tok, banned_tok2, bv, bi);
+                s_wmax[m][wave] = bv;
+                s_widx[m][wave] = bi;
+            }
+        }
+    };
+
+    auto run_tier = [&]<uint32_t BPW>(const uint32_t* w_buf, uint32_t tier_base) {
+        constexpr uint32_t kWords = (kLmHeadWeightsPerRing * BPW) / 32u;
+        constexpr uint32_t kRingBytes = kWords << 2;
+        constexpr uint32_t kRowBytes = kLmHeadRingsPerRow * kRingBytes;
+        const Dh16RingPerm<BPW> perm = dh16_make_ring_perm<BPW>(lane);
+        const uint32_t voff = (BPW == 4u) ? (perm.load_lane << 2) : (perm.load_lane << 3);
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        const lm654_buf_rsrc_t w_src = lm654_make_buf_rsrc(w_buf);
+#else
+        const uint32_t* w_src = w_buf;
+#endif
+
+        auto consume_pair = [&](uint2 p0, uint2 p1, uint32_t r,
+                                float acc0[BM], float acc1[BM]) {
+            uint32_t s0[8], s1[8];
+            dh16_extract_ring_states<BPW>(p0, perm, s0);
+            dh16_extract_ring_states<BPW>(p1, perm, s1);
+            const uint32_t w0_0 = dh16_decode_mul1_pair_h2(s0[0], s0[1]);
+            const uint32_t w0_1 = dh16_decode_mul1_pair_h2(s0[2], s0[3]);
+            const uint32_t w0_2 = dh16_decode_mul1_pair_h2(s0[4], s0[5]);
+            const uint32_t w0_3 = dh16_decode_mul1_pair_h2(s0[6], s0[7]);
+            const uint32_t w1_0 = dh16_decode_mul1_pair_h2(s1[0], s1[1]);
+            const uint32_t w1_1 = dh16_decode_mul1_pair_h2(s1[2], s1[3]);
+            const uint32_t w1_2 = dh16_decode_mul1_pair_h2(s1[4], s1[5]);
+            const uint32_t w1_3 = dh16_decode_mul1_pair_h2(s1[6], s1[7]);
+            const uint32_t h_off = r * kLmHeadWeightsPerRing + col8;
+            auto dot_m = [&](uint32_t m, uint4 hv) {
+                acc0[m] = lm654_dot2_f16_acc(w0_0, hv.x, acc0[m]);
+                acc0[m] = lm654_dot2_f16_acc(w0_1, hv.y, acc0[m]);
+                acc0[m] = lm654_dot2_f16_acc(w0_2, hv.z, acc0[m]);
+                acc0[m] = lm654_dot2_f16_acc(w0_3, hv.w, acc0[m]);
+                acc1[m] = lm654_dot2_f16_acc(w1_0, hv.x, acc1[m]);
+                acc1[m] = lm654_dot2_f16_acc(w1_1, hv.y, acc1[m]);
+                acc1[m] = lm654_dot2_f16_acc(w1_2, hv.z, acc1[m]);
+                acc1[m] = lm654_dot2_f16_acc(w1_3, hv.w, acc1[m]);
+            };
+            if constexpr (BM > 4) {
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    const uint4 hvm = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
+                    dot_m(m, hvm);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                }
+            } else {
+                uint4 hv[BM];
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    hv[m] = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
+                }
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    dot_m(m, hv[m]);
+                }
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+            }
+        };
+
+        // Prime ring 0 of pair j=0 once outside the outer j loop so the HBM pipeline
+        // never drains to vmcnt(0) between row pairs (0 of 7 inter-pair bubbles!).
+        // Guarded to BM <= 4 so BM=5 stays <= 96 VGPR (16 waves/SIMD = 4 CTAs/WGP!).
+        // Note: Peeling the final pair j=kRowsPerWave-2 keeps the j=0..12 CFG unconditional
+        // so LLVM SIInsertWaitcnts emits vmcnt(3)/vmcnt(2) instead of merging with vmcnt(1)/vmcnt(0).
+        constexpr bool kCrossPairPrefetch = (BM <= 4);
+        uint32_t srow0 = lm654_readfirstlane_u32(row_base);
+        uint32_t srow1 = lm654_readfirstlane_u32(srow0 + 1u);
+        uint32_t lrow0 = lm654_readfirstlane_u32(srow0 - tier_base);
+        uint32_t soff0 = lm654_readfirstlane_u32(lrow0 * kRowBytes);
+        uint32_t soff1 = lm654_readfirstlane_u32(soff0 + kRowBytes);
+        uint2 a0{}, a1{};
+        if constexpr (kCrossPairPrefetch) {
+            a0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+            a1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+        }
+
+        auto run_one_pair = [&](bool do_prefetch_next) {
+            soff0 += kRingBytes;
+            soff1 += kRingBytes;
+
+            float acc0[BM], acc1[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                acc0[m] = 0.0f;
+                acc1[m] = 0.0f;
+            }
+
+            uint32_t r = 0u;
+            #pragma clang loop unroll(disable)
+            for (; r + 2u < kLmHeadRingsPerRow; r += 2u) {
+                const uint2 b0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+                const uint2 b1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+                soff0 += kRingBytes;
+                soff1 += kRingBytes;
+                consume_pair(a0, a1, r, acc0, acc1);
+                a0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+                a1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+                soff0 += kRingBytes;
+                soff1 += kRingBytes;
+                consume_pair(b0, b1, r + 1u, acc0, acc1);
+            }
+            const uint2 b0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+            const uint2 b1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+            consume_pair(a0, a1, r, acc0, acc1);
+
+            const uint32_t cur_srow0 = srow0;
+            const uint32_t cur_srow1 = srow1;
+            if (do_prefetch_next) {
+                srow0 = lm654_readfirstlane_u32(cur_srow0 + 2u);
+                srow1 = lm654_readfirstlane_u32(cur_srow0 + 3u);
+                lrow0 = lm654_readfirstlane_u32(srow0 - tier_base);
+                soff0 = lm654_readfirstlane_u32(lrow0 * kRowBytes);
+                soff1 = lm654_readfirstlane_u32(soff0 + kRowBytes);
+                a0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+                a1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+            }
+            consume_pair(b0, b1, r + 1u, acc0, acc1);
+            finish_pair(cur_srow0, cur_srow1, acc0, acc1);
+        };
+
+        if constexpr (kCrossPairPrefetch) {
+            #pragma clang loop unroll(disable)
+            for (uint32_t j = 0u; j + 2u < kRowsPerWave; j += 2u) {
+                run_one_pair(true);
+            }
+            run_one_pair(false);
+        } else {
+            for (uint32_t j = 0u; j < kRowsPerWave; j += 2u) {
+                srow0 = lm654_readfirstlane_u32(row_base + j);
+                srow1 = lm654_readfirstlane_u32(srow0 + 1u);
+                lrow0 = lm654_readfirstlane_u32(srow0 - tier_base);
+                soff0 = lm654_readfirstlane_u32(lrow0 * kRowBytes);
+                soff1 = lm654_readfirstlane_u32(soff0 + kRowBytes);
+                a0 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+                a1 = lm654_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+                run_one_pair(false);
+            }
+        }
+    };
+
+    const uint32_t wg_scale = (WAVES_PER_WG == 16u) ? 2u : 1u;
+    const uint32_t wg_orig_lo = wg_id * wg_scale;
+    if (wg_orig_lo < g6_end_wg) {
+        run_tier.template operator()<6u>(w6_buf, 0u);
+    } else if (wg_orig_lo < g5_end_wg) {
+        run_tier.template operator()<5u>(w5_buf, g6_end_wg * kLmHeadRowsPerWg);
+    } else {
+        run_tier.template operator()<4u>(w4_buf, g5_end_wg * kLmHeadRowsPerWg);
+    }
+
+    __syncthreads();
+    if (tid < static_cast<uint32_t>(BM)) {
+        const uint32_t m = tid;
+        float fv = s_wmax[m][0];
+        int32_t fi = s_widx[m][0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < WAVES_PER_WG; ++w) {
+            const float ov = s_wmax[m][w];
+            const int32_t oi = s_widx[m][w];
+            if (ov > fv || (ov == fv && oi < fi)) {
+                fv = ov;
+                fi = oi;
+            }
+        }
+        const size_t o = static_cast<size_t>(m) * kLmHeadTotalWgs + wg_id;
+        d_stage_vals[o] = fv;
+        d_stage_idx[o] = fi;
+    }
+}
+
+// Stage 2 for 576-WG W86 kernel: 64 threads x 9 iterations = 576 exact (0 tail branches).
+__global__ void __launch_bounds__(64)
+lm_head_tiered_654_argmax_stage2_w86_kernel(
+    const float* __restrict__ d_stage_vals,  // [M, 1152] (valid [0..575])
+    const int32_t* __restrict__ d_stage_idx, // [M, 1152] (valid [0..575])
+    int32_t* __restrict__ d_argmax_out,      // [M]
+    int32_t banned_tok,
+    int32_t banned_tok2)
+{
+    constexpr uint32_t kWgs576 = kLmHeadTotalWgs / 2u; // 576
+    const uint32_t m = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const size_t base = static_cast<size_t>(m) * kLmHeadTotalWgs;
+
+    float bv = -FLT_MAX;
+    int32_t bi = 0x7FFFFFFF;
+    #pragma unroll
+    for (uint32_t k = 0u; k < kWgs576 / 64u; ++k) {
+        const size_t idx = base + tid + k * 64u;
+        const float v = d_stage_vals[idx];
+        const int32_t i = d_stage_idx[idx];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+
+    auto xor_argmax = [&]<uint32_t PAT>() {
+        const float ov = wave32_xor_f32<PAT>(bv);
+        const int32_t oi = static_cast<int32_t>(wave32_xor_u32<PAT>(static_cast<uint32_t>(bi)));
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    };
+    xor_argmax.template operator()<0x041Fu>();
+    xor_argmax.template operator()<0x081Fu>();
+    xor_argmax.template operator()<0x101Fu>();
+    xor_argmax.template operator()<0x201Fu>();
+    xor_argmax.template operator()<0x401Fu>();
+
+    __shared__ float sv[2];
+    __shared__ int32_t si[2];
+    if (lane == 0u) {
+        sv[wave] = bv;
+        si[wave] = bi;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float fv = sv[0];
+        int32_t fi = si[0];
+        if (sv[1] > fv || (sv[1] == fv && si[1] < fi)) {
+            fv = sv[1];
+            fi = si[1];
+        }
+        if (fi == 0x7FFFFFFF) {
+            fi = lm654_first_unbanned_token(static_cast<int32_t>(kLmHeadVocabSize), banned_tok, banned_tok2);
+        }
+        d_argmax_out[m] = fi;
+    }
+}
+
+static inline int lm_head_654_dot2_w86_opt_mode() noexcept {
+    static const int mode = []() {
+        const char* s = std::getenv("NEFON_LM_HEAD_654_DOT2_W86_OPT");
+        if (s && s[0] != '\0') {
+            const int v = std::atoi(s);
+            if (v >= 1 && v <= 2) return v;
+        }
+        return 0;
+    }();
+    return mode;
+}
+
 static inline bool lm_head_654_dot2_enabled() noexcept {
     static const bool en = []() {
         const char* s = std::getenv("NEFON_LM_HEAD_654_DOT2");
@@ -3367,6 +3836,1135 @@ dola_apc_m654_kernel(
     }
 
     // Optional greedy argmax directly in the same launch (lower original vocab ID breaks ties).
+    if (d_argmax_out != nullptr && tid == 0u) {
+        float best_v = -FLT_MAX;
+        int32_t best_i = 0x7FFFFFFF;
+        for (uint32_t c = 0u; c < n_cand; ++c) {
+            const float v = s_cand_val[c];
+            const int32_t id = static_cast<int32_t>(s_cand_id[c]);
+            if (v > best_v || (v == best_v && id < best_i)) {
+                best_v = v;
+                best_i = id;
+            }
+        }
+        if (best_i == 0x7FFFFFFF) {
+            best_i = lm654_first_unbanned_token(static_cast<int32_t>(kLmHeadVocabSize), banned_tok, banned_tok2);
+        }
+        d_argmax_out[m] = best_i;
+    }
+}
+
+// ============================================================================
+// Wave-88 T1: MTP-DiagSplit (+6 KiB Diagonal Skip) & Tiered-LMHead-854 Kernels
+//   Strictly additive: leaves all existing lm_head_tiered_654_* kernels untouched
+//   (bit-identical symbols, LDS, VGPRs, zero conflict with W86-T2 dot2_w86 hunks).
+// ============================================================================
+
+// Pure elementwise diagonal-skip epilogue for mtp_linear [H, 2H]:
+//   y[m, i] += diag_h[i] * cat_in[m, H + i]
+// Grid: (M, 1, 1), Block: (256, 1, 1). Zero LDS, zero host sync, zero Arg::Opaque.
+__global__ void __launch_bounds__(256)
+nemochonk_mtp_diagsplit_add_kernel(
+    float* __restrict__ y,                    // [M, H] read-write
+    const float* __restrict__ cat_in,         // [M, 2 * H] read (h_norm in [H..2H))
+    const float* __restrict__ diag_h,         // [H] read (lossless FP32 copy of F16/BF16/F32 d_h)
+    int H,
+    const int32_t* __restrict__ d_early_stop) // optional guard (skip if != 0)
+{
+    if (d_early_stop != nullptr && *d_early_stop != 0) {
+        return;
+    }
+    const size_t m = static_cast<size_t>(blockIdx.x);
+    const size_t h_sz = static_cast<size_t>(H);
+    float* ym = y + m * h_sz;
+    const float* hm = cat_in + m * (2u * h_sz) + h_sz;
+
+    const bool vec_ok =
+        ((H & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(ym) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(hm) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(diag_h) & 15u) == 0u);
+    if (vec_ok) {
+        const int H4 = H >> 2;
+        float4* y4 = reinterpret_cast<float4*>(ym);
+        const float4* h4 = reinterpret_cast<const float4*>(hm);
+        const float4* d4 = reinterpret_cast<const float4*>(diag_h);
+        for (int idx = static_cast<int>(threadIdx.x); idx < H4; idx += 256) {
+            float4 yv = y4[idx];
+            const float4 hv = h4[idx];
+            const float4 dv = d4[idx];
+            yv.x = __fmaf_rn(dv.x, hv.x, yv.x);
+            yv.y = __fmaf_rn(dv.y, hv.y, yv.y);
+            yv.z = __fmaf_rn(dv.z, hv.z, yv.z);
+            yv.w = __fmaf_rn(dv.w, hv.w, yv.w);
+            y4[idx] = yv;
+        }
+    } else {
+        for (int i = static_cast<int>(threadIdx.x); i < H; i += 256) {
+            ym[i] = __fmaf_rn(diag_h[i], hm[i], ym[i]);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Tier-8 (8 bpw, 64 u32 / 256-wt ring = 256 B/ring, 3,072 B/row) Ring Helpers
+//   Every lane l in [0..31] owns (u0 = ring[2*l], u1 = ring[2*l+1]) with 0 shift
+//   and 0 idle lanes; u2 = ring[(2*l+2) & 63] via ONE ds_bpermute from lane (l+1)&31.
+// ----------------------------------------------------------------------------
+__device__ __forceinline__ void lm854_extract_ring8_from_words(
+    uint32_t u0, uint32_t u1, uint32_t u2, uint32_t s[8]) noexcept
+{
+    s[0] = u0 & 0xFFFFu;
+    s[1] = __builtin_amdgcn_ubfe(u0, 8u, 16u);
+    s[2] = __builtin_amdgcn_ubfe(u0, 16u, 16u);
+    s[3] = __builtin_amdgcn_alignbit(u1, u0, 24u) & 0xFFFFu;
+    s[4] = u1 & 0xFFFFu;
+    s[5] = __builtin_amdgcn_ubfe(u1, 8u, 16u);
+    s[6] = __builtin_amdgcn_ubfe(u1, 16u, 16u);
+    s[7] = __builtin_amdgcn_alignbit(u2, u1, 24u) & 0xFFFFu;
+}
+
+template <int BPW>
+__device__ __forceinline__ void lm854_load_decode_ring(
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+    lm654_buf_rsrc_t w_rsrc,
+#else
+    const uint32_t* w_buf,
+#endif
+    uint32_t lrow,
+    uint32_t r,
+    uint32_t lane,
+    uint32_t* my_ring,
+    uint32_t s[8]) noexcept
+{
+    if constexpr (BPW == 8) {
+        const uint32_t base_u32 = (lrow * kLmHeadRingsPerRow + r) * kTier8WordsPerRing;
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        const uint32_t soff = base_u32 << 2;
+        const uint32_t voff = lane << 2;
+        const uint32_t w0 = lm654_buf_load_u32_nt(w_rsrc, voff, soff);
+        const uint32_t w1 = lm654_buf_load_u32_nt(w_rsrc, voff, soff + 128u);
+#else
+        const uint32_t* rp = w_buf + static_cast<size_t>(base_u32);
+        const uint32_t w0 = nt_load_u32(rp + lane);
+        const uint32_t w1 = nt_load_u32(rp + 32u + lane);
+#endif
+        my_ring[lane] = w0;
+        my_ring[32u + lane] = w1;
+        if (lane == 0u) {
+            my_ring[kTier8WordsPerRing] = w0;
+        }
+        __builtin_amdgcn_wave_barrier();
+        const uint32_t idx0 = lane << 1;
+        lm854_extract_ring8_from_words(my_ring[idx0], my_ring[idx0 + 1u], my_ring[idx0 + 2u], s);
+        __builtin_amdgcn_wave_barrier();
+    } else {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        lm654_load_decode_ring<BPW>(w_rsrc, lrow, r, lane, my_ring, s);
+#else
+        lm654_load_decode_ring<BPW>(w_buf, lrow, r, lane, my_ring, s);
+#endif
+    }
+}
+
+template <uint32_t BPW>
+__device__ __forceinline__ uint2 lm854_fast_load_ring_u2_nt(
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+    lm654_buf_rsrc_t w_rsrc,
+#else
+    const uint32_t* w_buf,
+#endif
+    uint32_t soff_bytes,
+    uint32_t voff_bytes) noexcept
+{
+    if constexpr (BPW == 8u) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        return lm654_buf_load_u64_nt(w_rsrc, voff_bytes, soff_bytes);
+#else
+        const uint32_t* rp = w_buf + (soff_bytes >> 2);
+        const uint32_t widx = voff_bytes >> 2;
+        return make_uint2(nt_load_u32(rp + widx), nt_load_u32(rp + widx + 1u));
+#endif
+    } else {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        return lm654_fast_load_ring_u2_nt<BPW>(w_rsrc, soff_bytes, voff_bytes);
+#else
+        return lm654_fast_load_ring_u2_nt<BPW>(w_buf, soff_bytes, voff_bytes);
+#endif
+    }
+}
+
+template <uint32_t BPW>
+__device__ __forceinline__ int lm854_make_next_u0_idx(uint32_t lane) noexcept {
+    return static_cast<int>(((lane + 1u) & 31u) << 2);
+}
+
+// Single-dispatch 8/5/4 full-logits kernel (1,152 WGs x 128 thr).
+__global__ void __launch_bounds__(128)
+lm_head_tiered_854_1dispatch_kernel(
+    const uint16_t* __restrict__ h_in_f16,
+    const uint32_t* __restrict__ w8_buf,
+    const uint32_t* __restrict__ w5_buf,
+    const uint32_t* __restrict__ w4_buf,
+    const float* __restrict__ row_sc,
+    const uint32_t* __restrict__ inv_perm,
+    float* __restrict__ logits,
+    uint32_t g8_end_wg,
+    uint32_t g5_end_wg)
+{
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = blockIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ uint16_t h_lds[kLmHeadHiddenDim];
+    __shared__ uint32_t ring_lds[kLmHeadWavesPerWg * (kTier8WordsPerRing + 1u)];
+
+    for (uint32_t i = tid; i < kLmHeadHiddenDim; i += kLmHeadRowsPerWg) {
+        h_lds[i] = h_in_f16[i];
+    }
+    __syncthreads();
+
+    uint32_t* my_ring = ring_lds + wave * (kTier8WordsPerRing + 1u);
+    const uint32_t row_base = wg_id * kLmHeadRowsPerWg + wave * kLmHeadRowsPerWave;
+
+    auto run_tier = [&]<int BPW>(const uint32_t* w_buf, uint32_t tier_base) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        const lm654_buf_rsrc_t w_rsrc = lm654_make_buf_rsrc(w_buf);
+#endif
+        for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
+            const uint32_t srow = row_base + j;
+            const uint32_t lrow = srow - tier_base;
+            float acc = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+                uint32_t s[8];
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                lm854_load_decode_ring<BPW>(w_rsrc, lrow, r, lane, my_ring, s);
+#else
+                lm854_load_decode_ring<BPW>(w_buf, lrow, r, lane, my_ring, s);
+#endif
+                const uint16_t* hr = h_lds + r * kLmHeadWeightsPerRing + lane * 8u;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    acc = __fmaf_rn(decode_mul1_f32(s[k]), f16_bits_to_f32_dev(hr[k]), acc);
+                }
+            }
+            acc = wave32_sum_reduce(acc);
+            if (lane == 0u) {
+                const uint32_t orig_id = nt_load_u32(inv_perm + srow);
+                logits[orig_id] = acc * nt_load_f32(row_sc + srow);
+            }
+        }
+    };
+
+    if (wg_id < g8_end_wg) {
+        run_tier.template operator()<8>(w8_buf, 0u);
+    } else if (wg_id < g5_end_wg) {
+        run_tier.template operator()<5>(w5_buf, g8_end_wg * kLmHeadRowsPerWg);
+    } else {
+        run_tier.template operator()<4>(w4_buf, g5_end_wg * kLmHeadRowsPerWg);
+    }
+}
+
+// M = 1 Tier-8 hot-vocab draft head (128 WGs x 128 thr for top-16,384 vocab).
+__global__ void __launch_bounds__(128)
+lm_head_tiered_854_top8_m1_kernel(
+    const uint16_t* __restrict__ h_in_f16,
+    const uint32_t* __restrict__ w8_buf,
+    const float* __restrict__ row_sc,
+    const uint32_t* __restrict__ inv_perm,
+    float* __restrict__ logits,
+    const int32_t* __restrict__ d_early_stop)
+{
+    if (d_early_stop != nullptr && *d_early_stop != 0) {
+        return;
+    }
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = blockIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ uint16_t h_lds[kLmHeadHiddenDim];
+    __shared__ uint32_t ring_lds[kLmHeadWavesPerWg * (kTier8WordsPerRing + 1u)];
+
+    for (uint32_t i = tid; i < kLmHeadHiddenDim; i += kLmHeadRowsPerWg) {
+        h_lds[i] = h_in_f16[i];
+    }
+    __syncthreads();
+
+    uint32_t* my_ring = ring_lds + wave * (kTier8WordsPerRing + 1u);
+    const uint32_t row_base = wg_id * kLmHeadRowsPerWg + wave * kLmHeadRowsPerWave;
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+    const lm654_buf_rsrc_t w_rsrc = lm654_make_buf_rsrc(w8_buf);
+#endif
+    for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
+        const uint32_t srow = row_base + j;
+        float acc = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+            uint32_t s[8];
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+            lm854_load_decode_ring<8>(w_rsrc, srow, r, lane, my_ring, s);
+#else
+            lm854_load_decode_ring<8>(w8_buf, srow, r, lane, my_ring, s);
+#endif
+            const uint16_t* hr = h_lds + r * kLmHeadWeightsPerRing + lane * 8u;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc = __fmaf_rn(decode_mul1_f32(s[k]), f16_bits_to_f32_dev(hr[k]), acc);
+            }
+        }
+        acc = wave32_sum_reduce(acc);
+        if (lane == 0u) {
+            const uint32_t orig_id = nt_load_u32(inv_perm + srow);
+            logits[orig_id] = acc * nt_load_f32(row_sc + srow);
+        }
+    }
+}
+
+// Batched 8/5/4 full-logits (and top-8-only) kernel (M = 2..17).
+template <int BM>
+__global__ void __launch_bounds__(128)
+lm_head_tiered_854_batched_kernel(
+    const uint16_t* __restrict__ h_in_f16,
+    const uint32_t* __restrict__ w8_buf,
+    const uint32_t* __restrict__ w5_buf,
+    const uint32_t* __restrict__ w4_buf,
+    const float* __restrict__ row_sc,
+    const uint32_t* __restrict__ inv_perm,
+    float* __restrict__ logits,
+    uint32_t g8_end_wg,
+    uint32_t g5_end_wg,
+    uint32_t uM,
+    uint32_t h_stride_elems,
+    uint32_t logits_stride_elems,
+    const int32_t* __restrict__ d_early_stop)
+{
+    static_assert(BM > 0 && BM <= static_cast<int>(kLmHeadMaxBatchM),
+                  "lm_head_tiered_854_batched_kernel: BM must be in [1, kLmHeadMaxBatchM]");
+    if (d_early_stop != nullptr && *d_early_stop != 0) {
+        return;
+    }
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = blockIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = lane * 8u;
+    const size_t h_stride = static_cast<size_t>(h_stride_elems);
+    const size_t l_stride = static_cast<size_t>(logits_stride_elems);
+
+    __shared__ uint16_t h_lds[BM][kLmHeadWeightsPerRing];
+    __shared__ uint32_t ring_lds[kLmHeadWavesPerWg * (kTier8WordsPerRing + 1u)];
+    uint32_t* my_ring = ring_lds + wave * (kTier8WordsPerRing + 1u);
+    const uint32_t row_base = wg_id * kLmHeadRowsPerWg + wave * kLmHeadRowsPerWave;
+
+    auto stage_ring = [&](uint32_t r) {
+        const uint32_t h_off = r * kLmHeadWeightsPerRing;
+        for (uint32_t m = 0u; m < uM; ++m) {
+            const uint16_t* hm = h_in_f16 + static_cast<size_t>(m) * h_stride + h_off;
+            h_lds[m][tid] = hm[tid];
+            h_lds[m][tid + 128u] = hm[tid + 128u];
+        }
+        __syncthreads();
+    };
+    auto store_row = [&](uint32_t srow, const float acc[BM]) {
+        uint32_t orig_id = 0u;
+        float sc = 0.0f;
+        if (lane == 0u) {
+            orig_id = nt_load_u32(inv_perm + srow);
+            sc = nt_load_f32(row_sc + srow);
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            if (m < uM) {
+                const float s_m = wave32_sum_reduce(acc[m]);
+                if (lane == 0u) {
+                    logits[static_cast<size_t>(m) * l_stride + orig_id] = s_m * sc;
+                }
+            }
+        }
+    };
+    auto run_tier = [&]<int BPW>(const uint32_t* w_buf, uint32_t tier_base) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        const lm654_buf_rsrc_t w_rsrc = lm654_make_buf_rsrc(w_buf);
+#endif
+        for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
+            const uint32_t srow = row_base + j;
+            const uint32_t lrow = srow - tier_base;
+            float acc[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) acc[m] = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+                stage_ring(r);
+                uint32_t s[8];
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                lm854_load_decode_ring<BPW>(w_rsrc, lrow, r, lane, my_ring, s);
+#else
+                lm854_load_decode_ring<BPW>(w_buf, lrow, r, lane, my_ring, s);
+#endif
+                lm_head_654_batched_accum_ring<BM>(s, h_lds, col8, uM, acc);
+                if (r + 1u < kLmHeadRingsPerRow || j + 1u < kLmHeadRowsPerWave) {
+                    __syncthreads();
+                }
+            }
+            store_row(srow, acc);
+        }
+    };
+
+    if (wg_id < g8_end_wg) {
+        run_tier.template operator()<8>(w8_buf, 0u);
+    } else if (wg_id < g5_end_wg) {
+        run_tier.template operator()<5>(w5_buf, g8_end_wg * kLmHeadRowsPerWg);
+    } else {
+        run_tier.template operator()<4>(w4_buf, g5_end_wg * kLmHeadRowsPerWg);
+    }
+}
+
+// Non-dot2 / M=7..8 fallback 8/5/4 fused argmax (reuses lm_head_tiered_654_argmax_stage2_kernel).
+template <int BM, bool WRITE_LOGITS>
+__global__ void __launch_bounds__(128)
+lm_head_tiered_854_1dispatch_argmax_batched_kernel(
+    const float* __restrict__ x_f32,
+    const uint32_t* __restrict__ w8_buf,
+    const uint32_t* __restrict__ w5_buf,
+    const uint32_t* __restrict__ w4_buf,
+    const float* __restrict__ row_sc,
+    const uint32_t* __restrict__ inv_perm,
+    uint32_t g8_end_wg,
+    uint32_t g5_end_wg,
+    uint32_t uM,
+    uint32_t h_stride_elems,
+    uint32_t mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    float* __restrict__ d_logits_out,
+    uint32_t logits_stride_elems,
+    float* __restrict__ d_stage_vals,
+    int32_t* __restrict__ d_stage_idx)
+{
+    static_assert(BM >= 1 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [1, 8]");
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = lm654_readfirstlane_u32(blockIdx.x);
+    const uint32_t wave = lm654_readfirstlane_u32(tid >> 5);
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = lane * 8u;
+    const size_t h_stride = static_cast<size_t>(h_stride_elems);
+    const size_t l_stride = static_cast<size_t>(logits_stride_elems);
+
+    __shared__ alignas(16) uint16_t h_lds[BM][kLmHeadWeightsPerRing];
+    __shared__ uint32_t ring_lds[kLmHeadWavesPerWg * (kTier8WordsPerRing + 1u)];
+    __shared__ float s_wmax[BM][kLmHeadWavesPerWg];
+    __shared__ int32_t s_widx[BM][kLmHeadWavesPerWg];
+
+    uint32_t* my_ring = ring_lds + wave * (kTier8WordsPerRing + 1u);
+    const uint32_t row_base = lm654_readfirstlane_u32(wg_id * kLmHeadRowsPerWg + wave * kLmHeadRowsPerWave);
+
+    float best_v[BM];
+    int32_t best_i[BM];
+    #pragma unroll
+    for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+        best_v[m] = -FLT_MAX;
+        best_i[m] = 0x7FFFFFFF;
+    }
+
+    auto stage_ring = [&](uint32_t r) {
+        const uint32_t h_off = r * kLmHeadWeightsPerRing;
+        for (uint32_t m = 0u; m < uM; ++m) {
+            const float* xm = x_f32 + static_cast<size_t>(m) * h_stride + h_off;
+            if ((reinterpret_cast<uintptr_t>(xm) & 7u) == 0u) {
+                const float2 v = *reinterpret_cast<const float2*>(xm + tid * 2u);
+                *reinterpret_cast<uint32_t*>(&h_lds[m][tid * 2u]) = lm654_f32x2_to_f16x2_bits(v.x, v.y);
+            } else {
+                h_lds[m][tid] = __builtin_bit_cast(uint16_t, __float2half_rn(xm[tid]));
+                h_lds[m][tid + 128u] = __builtin_bit_cast(uint16_t, __float2half_rn(xm[tid + 128u]));
+            }
+        }
+        __syncthreads();
+    };
+
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+    const lm654_buf_rsrc_t inv_rsrc = lm654_make_buf_rsrc(inv_perm);
+    const lm654_buf_rsrc_t sc_rsrc = lm654_make_buf_rsrc(row_sc);
+#endif
+    auto finish_row = [&](uint32_t srow, const float acc[BM]) {
+        uint32_t orig_id = 0u;
+        float sc = 0.0f;
+        if (lane == 0u) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+            const uint32_t soff_meta = srow << 2;
+            orig_id = lm654_buf_load_u32_nt(inv_rsrc, 0u, soff_meta);
+            sc = __builtin_bit_cast(float, lm654_buf_load_u32_nt(sc_rsrc, 0u, soff_meta));
+#else
+            orig_id = nt_load_u32(inv_perm + srow);
+            sc = nt_load_f32(row_sc + srow);
+#endif
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            if (m < uM) {
+                const float s_m = wave32_sum_reduce(acc[m]);
+                if (lane == 0u) {
+                    const float val = s_m * sc;
+                    if constexpr (WRITE_LOGITS) {
+                        const bool is_res = (mask_reserved_992_995 != 0u && orig_id >= 992u && orig_id <= 995u);
+                        d_logits_out[static_cast<size_t>(m) * l_stride + orig_id] = is_res ? -INFINITY : val;
+                    }
+                    lm654_argmax_update(val, orig_id, mask_reserved_992_995, banned_tok, banned_tok2,
+                                        best_v[m], best_i[m]);
+                }
+            }
+        }
+    };
+    auto run_tier = [&]<int BPW>(const uint32_t* w_buf, uint32_t tier_base) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        const lm654_buf_rsrc_t w_rsrc = lm654_make_buf_rsrc(w_buf);
+#endif
+        for (uint32_t j = 0u; j < kLmHeadRowsPerWave; ++j) {
+            const uint32_t srow = lm654_readfirstlane_u32(row_base + j);
+            const uint32_t lrow = lm654_readfirstlane_u32(srow - tier_base);
+            float acc[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) acc[m] = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+                stage_ring(r);
+                uint32_t s[8];
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                lm854_load_decode_ring<BPW>(w_rsrc, lrow, r, lane, my_ring, s);
+#else
+                lm854_load_decode_ring<BPW>(w_buf, lrow, r, lane, my_ring, s);
+#endif
+                float w[8];
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) w[k] = decode_mul1_f32(s[k]);
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    if (m < uM) {
+                        const uint16_t* hr = &h_lds[m][col8];
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            acc[m] = __fmaf_rn(w[k], f16_bits_to_f32_dev(hr[k]), acc[m]);
+                        }
+                    }
+                }
+                if (r + 1u < kLmHeadRingsPerRow || j + 1u < kLmHeadRowsPerWave) {
+                    __syncthreads();
+                }
+            }
+            finish_row(srow, acc);
+        }
+    };
+
+    if (wg_id < g8_end_wg) {
+        run_tier.template operator()<8>(w8_buf, 0u);
+    } else if (wg_id < g5_end_wg) {
+        run_tier.template operator()<5>(w5_buf, g8_end_wg * kLmHeadRowsPerWg);
+    } else {
+        run_tier.template operator()<4>(w4_buf, g5_end_wg * kLmHeadRowsPerWg);
+    }
+
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            if (m < uM) {
+                s_wmax[m][wave] = best_v[m];
+                s_widx[m][wave] = best_i[m];
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < uM) {
+        const uint32_t m = tid;
+        float fv = s_wmax[m][0];
+        int32_t fi = s_widx[m][0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < kLmHeadWavesPerWg; ++w) {
+            const float ov = s_wmax[m][w];
+            const int32_t oi = s_widx[m][w];
+            if (ov > fv || (ov == fv && oi < fi)) {
+                fv = ov;
+                fi = oi;
+            }
+        }
+        const size_t o = static_cast<size_t>(m) * kLmHeadTotalWgs + wg_id;
+        d_stage_vals[o] = fv;
+        d_stage_idx[o] = fi;
+    }
+}
+
+// Fast dot2 + 16-bit hash + zero-LDS 256-thread tiered 8/5/4 argmax kernel (M = 1..6).
+// Tier-8 uses ONE coalesced uint2 load + ONE ds_bpermute (faster than Tier-6's 4 bpermutes).
+template <int BM, bool WRITE_LOGITS>
+__global__ void __launch_bounds__(256)
+lm_head_tiered_854_fast_argmax_dot2_kernel(
+    const float* __restrict__ x_f32,
+    const uint32_t* __restrict__ w8_buf,
+    const uint32_t* __restrict__ w5_buf,
+    const uint32_t* __restrict__ w4_buf,
+    const float* __restrict__ row_sc,
+    const uint32_t* __restrict__ inv_perm,
+    uint32_t g8_end_wg,
+    uint32_t g5_end_wg,
+    uint32_t h_stride_elems,
+    uint32_t mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    float* __restrict__ d_logits_out,
+    uint32_t logits_stride_elems,
+    float* __restrict__ d_stage_vals,
+    int32_t* __restrict__ d_stage_idx)
+{
+    static_assert(BM >= 1 && BM <= 6, "BM must be in [1, 6]");
+    constexpr uint32_t kDot2WavesPerWg = 8u;
+    constexpr uint32_t kDot2BlockSize = kDot2WavesPerWg * 32u; // 256
+    constexpr uint32_t kDot2RowsPerWave = kLmHeadRowsPerWg / kDot2WavesPerWg; // 16
+    constexpr uint32_t kF4PerThread = (kLmHeadHiddenDim / 4u) / kDot2BlockSize; // 3
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wg_id = lm654_readfirstlane_u32(blockIdx.x);
+    const uint32_t wave = lm654_readfirstlane_u32(tid >> 5);
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = lane << 3;
+    const size_t h_stride = static_cast<size_t>(h_stride_elems);
+    const size_t l_stride = static_cast<size_t>(logits_stride_elems);
+
+    __shared__ alignas(16) uint16_t h_lds[BM][kLmHeadHiddenDim];
+    __shared__ float s_wmax[BM][kDot2WavesPerWg];
+    __shared__ int32_t s_widx[BM][kDot2WavesPerWg];
+
+    const uint32_t tid_u = tid & (kDot2BlockSize - 1u);
+    {
+        if constexpr (BM > 4) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                float4 vm[kF4PerThread];
+                const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kDot2BlockSize + tid_u;
+                    __builtin_memcpy(&vm[k], xm + (idx << 2), sizeof(float4));
+                }
+                uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kDot2BlockSize + tid_u;
+                    h4[idx] = make_uint2(
+                        lm654_f32x2_to_f16x2_bits(vm[k].x, vm[k].y),
+                        lm654_f32x2_to_f16x2_bits(vm[k].z, vm[k].w));
+                }
+            }
+        } else {
+            float4 v[BM][kF4PerThread];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                const float* xm = x_f32 + static_cast<size_t>(m) * h_stride;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kDot2BlockSize + tid_u;
+                    __builtin_memcpy(&v[m][k], xm + (idx << 2), sizeof(float4));
+                }
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                uint2* h4 = reinterpret_cast<uint2*>(h_lds[m]);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kF4PerThread; ++k) {
+                    const uint32_t idx = k * kDot2BlockSize + tid_u;
+                    h4[idx] = make_uint2(
+                        lm654_f32x2_to_f16x2_bits(v[m][k].x, v[m][k].y),
+                        lm654_f32x2_to_f16x2_bits(v[m][k].z, v[m][k].w));
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            s_wmax[m][wave] = -FLT_MAX;
+            s_widx[m][wave] = 0x7FFFFFFF;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t row_base = lm654_readfirstlane_u32(wg_id * kLmHeadRowsPerWg + wave * kDot2RowsPerWave);
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+    const lm654_buf_rsrc_t inv_rsrc = lm654_make_buf_rsrc(inv_perm);
+    const lm654_buf_rsrc_t sc_rsrc = lm654_make_buf_rsrc(row_sc);
+#endif
+    auto finish_pair = [&](uint32_t srow0, uint32_t srow1,
+                           const float acc0[BM], const float acc1[BM]) {
+        uint32_t orig0 = 0u, orig1 = 0u;
+        float sc0 = 0.0f, sc1 = 0.0f;
+        if (lane == 0u) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+            const uint32_t off0 = srow0 << 2;
+            const uint32_t off1 = srow1 << 2;
+            orig0 = lm654_buf_load_u32_cached(inv_rsrc, 0u, off0);
+            sc0 = __builtin_bit_cast(float, lm654_buf_load_u32_cached(sc_rsrc, 0u, off0));
+            orig1 = lm654_buf_load_u32_cached(inv_rsrc, 0u, off1);
+            sc1 = __builtin_bit_cast(float, lm654_buf_load_u32_cached(sc_rsrc, 0u, off1));
+#else
+            orig0 = inv_perm[srow0];
+            sc0 = row_sc[srow0];
+            orig1 = inv_perm[srow1];
+            sc1 = row_sc[srow1];
+#endif
+        }
+        float s0[BM], s1[BM];
+        #pragma unroll
+        for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+            s0[m] = acc0[m];
+            s1[m] = acc1[m];
+        }
+        auto swiz_step = [&]<uint32_t PAT>() {
+            float p0[BM], p1[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                p0[m] = wave32_xor_f32<PAT>(s0[m]);
+                p1[m] = wave32_xor_f32<PAT>(s1[m]);
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                s0[m] += p0[m];
+                s1[m] += p1[m];
+            }
+        };
+        swiz_step.template operator()<0x041Fu>();
+        swiz_step.template operator()<0x081Fu>();
+        swiz_step.template operator()<0x101Fu>();
+        swiz_step.template operator()<0x201Fu>();
+        swiz_step.template operator()<0x401Fu>();
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                const float v0 = s0[m] * sc0;
+                const float v1 = s1[m] * sc1;
+                if constexpr (WRITE_LOGITS) {
+                    const bool r0 = (mask_reserved_992_995 != 0u && orig0 >= 992u && orig0 <= 995u);
+                    const bool r1 = (mask_reserved_992_995 != 0u && orig1 >= 992u && orig1 <= 995u);
+                    d_logits_out[static_cast<size_t>(m) * l_stride + orig0] = r0 ? -INFINITY : v0;
+                    d_logits_out[static_cast<size_t>(m) * l_stride + orig1] = r1 ? -INFINITY : v1;
+                }
+                float bv = s_wmax[m][wave];
+                int32_t bi = s_widx[m][wave];
+                lm654_argmax_update(v0, orig0, mask_reserved_992_995, banned_tok, banned_tok2, bv, bi);
+                lm654_argmax_update(v1, orig1, mask_reserved_992_995, banned_tok, banned_tok2, bv, bi);
+                s_wmax[m][wave] = bv;
+                s_widx[m][wave] = bi;
+            }
+        }
+    };
+
+    auto run_tier = [&]<uint32_t BPW>(const uint32_t* w_buf, uint32_t tier_base) {
+        constexpr uint32_t kWords = (kLmHeadWeightsPerRing * BPW) / 32u;
+        constexpr uint32_t kRingBytes = kWords << 2;
+        constexpr uint32_t kRowBytes = kLmHeadRingsPerRow * kRingBytes;
+        const int next_u0_idx = lm854_make_next_u0_idx<BPW>(lane);
+        const uint32_t voff = (BPW == 8u)
+            ? (lane << 3)
+            : ((BPW == 4u) ? (dh16_make_ring_perm<4u>(lane).load_lane << 2)
+                           : (dh16_make_ring_perm<5u>(lane).load_lane << 3));
+        const Dh16RingPerm<(BPW == 8u) ? 4u : BPW> perm = dh16_make_ring_perm<(BPW == 8u) ? 4u : BPW>(lane);
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        const lm654_buf_rsrc_t w_src = lm654_make_buf_rsrc(w_buf);
+#else
+        const uint32_t* w_src = w_buf;
+#endif
+        auto consume_pair = [&](uint2 p0, uint2 p1, uint32_t r,
+                                float acc0[BM], float acc1[BM]) {
+            uint32_t s0[8], s1[8];
+            if constexpr (BPW == 8u) {
+                const uint32_t u2_0 = static_cast<uint32_t>(
+                    __builtin_amdgcn_ds_bpermute(next_u0_idx, static_cast<int>(p0.x)));
+                const uint32_t u2_1 = static_cast<uint32_t>(
+                    __builtin_amdgcn_ds_bpermute(next_u0_idx, static_cast<int>(p1.x)));
+                lm854_extract_ring8_from_words(p0.x, p0.y, u2_0, s0);
+                lm854_extract_ring8_from_words(p1.x, p1.y, u2_1, s1);
+            } else {
+                dh16_extract_ring_states<BPW>(p0, perm, s0);
+                dh16_extract_ring_states<BPW>(p1, perm, s1);
+            }
+            const uint32_t w0_0 = dh16_decode_mul1_pair_h2(s0[0], s0[1]);
+            const uint32_t w0_1 = dh16_decode_mul1_pair_h2(s0[2], s0[3]);
+            const uint32_t w0_2 = dh16_decode_mul1_pair_h2(s0[4], s0[5]);
+            const uint32_t w0_3 = dh16_decode_mul1_pair_h2(s0[6], s0[7]);
+            const uint32_t w1_0 = dh16_decode_mul1_pair_h2(s1[0], s1[1]);
+            const uint32_t w1_1 = dh16_decode_mul1_pair_h2(s1[2], s1[3]);
+            const uint32_t w1_2 = dh16_decode_mul1_pair_h2(s1[4], s1[5]);
+            const uint32_t w1_3 = dh16_decode_mul1_pair_h2(s1[6], s1[7]);
+            const uint32_t h_off = r * kLmHeadWeightsPerRing + col8;
+            auto dot_m = [&](uint32_t m, uint4 hv) {
+                acc0[m] = lm654_dot2_f16_acc(w0_0, hv.x, acc0[m]);
+                acc0[m] = lm654_dot2_f16_acc(w0_1, hv.y, acc0[m]);
+                acc0[m] = lm654_dot2_f16_acc(w0_2, hv.z, acc0[m]);
+                acc0[m] = lm654_dot2_f16_acc(w0_3, hv.w, acc0[m]);
+                acc1[m] = lm654_dot2_f16_acc(w1_0, hv.x, acc1[m]);
+                acc1[m] = lm654_dot2_f16_acc(w1_1, hv.y, acc1[m]);
+                acc1[m] = lm654_dot2_f16_acc(w1_2, hv.z, acc1[m]);
+                acc1[m] = lm654_dot2_f16_acc(w1_3, hv.w, acc1[m]);
+            };
+            if constexpr (BM > 4) {
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    const uint4 hvm = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
+                    dot_m(m, hvm);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                }
+            } else {
+                uint4 hv[BM];
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    hv[m] = *reinterpret_cast<const uint4*>(&h_lds[m][h_off]);
+                }
+                #pragma unroll
+                for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                    dot_m(m, hv[m]);
+                }
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+            }
+        };
+
+        for (uint32_t j = 0u; j < kDot2RowsPerWave; j += 2u) {
+            const uint32_t srow0 = lm654_readfirstlane_u32(row_base + j);
+            const uint32_t srow1 = lm654_readfirstlane_u32(srow0 + 1u);
+            const uint32_t lrow0 = lm654_readfirstlane_u32(srow0 - tier_base);
+            uint32_t soff0 = lm654_readfirstlane_u32(lrow0 * kRowBytes);
+            uint32_t soff1 = lm654_readfirstlane_u32(soff0 + kRowBytes);
+
+            float acc0[BM], acc1[BM];
+            #pragma unroll
+            for (uint32_t m = 0u; m < static_cast<uint32_t>(BM); ++m) {
+                acc0[m] = 0.0f;
+                acc1[m] = 0.0f;
+            }
+            uint2 a0 = lm854_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+            uint2 a1 = lm854_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+            soff0 += kRingBytes;
+            soff1 += kRingBytes;
+            uint32_t r = 0u;
+            #pragma clang loop unroll(disable)
+            for (; r + 2u < kLmHeadRingsPerRow; r += 2u) {
+                const uint2 b0 = lm854_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+                const uint2 b1 = lm854_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+                soff0 += kRingBytes;
+                soff1 += kRingBytes;
+                consume_pair(a0, a1, r, acc0, acc1);
+                a0 = lm854_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+                a1 = lm854_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+                soff0 += kRingBytes;
+                soff1 += kRingBytes;
+                consume_pair(b0, b1, r + 1u, acc0, acc1);
+            }
+            const uint2 b0 = lm854_fast_load_ring_u2_nt<BPW>(w_src, soff0, voff);
+            const uint2 b1 = lm854_fast_load_ring_u2_nt<BPW>(w_src, soff1, voff);
+            consume_pair(a0, a1, r, acc0, acc1);
+            consume_pair(b0, b1, r + 1u, acc0, acc1);
+            finish_pair(srow0, srow1, acc0, acc1);
+        }
+    };
+
+    if (wg_id < g8_end_wg) {
+        run_tier.template operator()<8u>(w8_buf, 0u);
+    } else if (wg_id < g5_end_wg) {
+        run_tier.template operator()<5u>(w5_buf, g8_end_wg * kLmHeadRowsPerWg);
+    } else {
+        run_tier.template operator()<4u>(w4_buf, g5_end_wg * kLmHeadRowsPerWg);
+    }
+
+    __syncthreads();
+    if (tid < static_cast<uint32_t>(BM)) {
+        const uint32_t m = tid;
+        float fv = s_wmax[m][0];
+        int32_t fi = s_widx[m][0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < kDot2WavesPerWg; ++w) {
+            const float ov = s_wmax[m][w];
+            const int32_t oi = s_widx[m][w];
+            if (ov > fv || (ov == fv && oi < fi)) {
+                fv = ov;
+                fi = oi;
+            }
+        }
+        const size_t o = static_cast<size_t>(m) * kLmHeadTotalWgs + wg_id;
+        d_stage_vals[o] = fv;
+        d_stage_idx[o] = fi;
+    }
+}
+
+// DoLa-APC Layer-Contrastive Decoding on Tiered 8/5/4 Head (<<<M, 256>>>).
+__global__ void __launch_bounds__(256)
+dola_apc_m854_kernel(
+    const float* __restrict__ d_h1_normed_f32,
+    const uint32_t* __restrict__ w8_buf,
+    const uint32_t* __restrict__ w5_buf,
+    const uint32_t* __restrict__ w4_buf,
+    const float* __restrict__ row_sc,
+    const int32_t* __restrict__ d_fwd_perm,
+    float* __restrict__ d_logits_final,
+    uint32_t g8_end_wg,
+    uint32_t g5_end_wg,
+    uint32_t h_stride_elems,
+    uint32_t logits_stride_elems,
+    float alpha,
+    float log_beta,
+    int32_t* __restrict__ d_argmax_out,
+    uint32_t mask_reserved_992_995,
+    int32_t banned_tok,
+    int32_t banned_tok2)
+{
+    constexpr uint32_t kCap = kDolaApcMaxCandidates;
+    constexpr uint32_t kWaves = 8u;
+    const uint32_t m = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = lm654_readfirstlane_u32(tid >> 5);
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = lane * 8u;
+
+    __shared__ alignas(16) uint16_t h_lds[kLmHeadHiddenDim];
+    __shared__ uint32_t ring_lds[kWaves * (kTier8WordsPerRing + 1u)];
+    __shared__ uint32_t s_cand_id[kCap];
+    __shared__ float s_cand_val[kCap];
+    __shared__ float s_wmax[kWaves];
+    __shared__ uint32_t s_cnt;
+    __shared__ uint32_t s_cnt_eq;
+    __shared__ float s_thresh;
+    __shared__ float s_lo;
+    __shared__ float s_hi;
+
+    const float* hm = d_h1_normed_f32 + static_cast<size_t>(m) * h_stride_elems;
+    if ((reinterpret_cast<uintptr_t>(hm) & 15u) == 0u) {
+        const float4* h4 = reinterpret_cast<const float4*>(hm);
+        uint2* dst4 = reinterpret_cast<uint2*>(h_lds);
+        #pragma unroll
+        for (uint32_t i = tid; i < kLmHeadHiddenDim / 4u; i += 256u) {
+            const float4 v = h4[i];
+            dst4[i] = make_uint2(
+                lm654_f32x2_to_f16x2_bits(v.x, v.y),
+                lm654_f32x2_to_f16x2_bits(v.z, v.w));
+        }
+    } else {
+        for (uint32_t i = tid; i < kLmHeadHiddenDim; i += 256u) {
+            h_lds[i] = __builtin_bit_cast(uint16_t, __float2half_rn(hm[i]));
+        }
+    }
+
+    float* row_m = d_logits_final + static_cast<size_t>(m) * logits_stride_elems;
+    const bool row_aligned16 = ((reinterpret_cast<uintptr_t>(row_m) & 15u) == 0u);
+
+    float max_v = -FLT_MAX;
+    if (row_aligned16) {
+        const float4* r4 = reinterpret_cast<const float4*>(row_m);
+        for (uint32_t i = tid; i < kLmHeadVocabSize / 4u; i += 256u) {
+            const float4 v4 = r4[i];
+            const uint32_t b = i << 2;
+            if (!dola_is_masked(b + 0u, mask_reserved_992_995, banned_tok, banned_tok2) && v4.x > max_v) max_v = v4.x;
+            if (!dola_is_masked(b + 1u, mask_reserved_992_995, banned_tok, banned_tok2) && v4.y > max_v) max_v = v4.y;
+            if (!dola_is_masked(b + 2u, mask_reserved_992_995, banned_tok, banned_tok2) && v4.z > max_v) max_v = v4.z;
+            if (!dola_is_masked(b + 3u, mask_reserved_992_995, banned_tok, banned_tok2) && v4.w > max_v) max_v = v4.w;
+        }
+    } else {
+        for (uint32_t i = tid; i < kLmHeadVocabSize; i += 256u) {
+            if (!dola_is_masked(i, mask_reserved_992_995, banned_tok, banned_tok2)) {
+                const float v = row_m[i];
+                if (v > max_v) max_v = v;
+            }
+        }
+    }
+    max_v = dola_wave32_max(max_v);
+    if (lane == 0u) s_wmax[wave] = max_v;
+    __syncthreads();
+    if (tid == 0u) {
+        float gm = s_wmax[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < kWaves; ++w) {
+            if (s_wmax[w] > gm) gm = s_wmax[w];
+        }
+        const float th = (gm > -FLT_MAX) ? (gm + log_beta) : -FLT_MAX;
+        s_thresh = th;
+        s_lo = th;
+        s_hi = gm;
+        s_cnt = 0u;
+    }
+    __syncthreads();
+
+    const float thresh0 = s_thresh;
+    if (thresh0 > -FLT_MAX) {
+        for (uint32_t i = tid; i < kLmHeadVocabSize; i += 256u) {
+            if (dola_is_masked(i, mask_reserved_992_995, banned_tok, banned_tok2)) continue;
+            const float v = row_m[i];
+            if (v >= thresh0) {
+                const uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < kCap) {
+                    s_cand_id[pos] = i;
+                    s_cand_val[pos] = v;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t n_cand = s_cnt;
+    if (n_cand > kCap) {
+        for (int it = 0; it < 16; ++it) {
+            const float lo = s_lo;
+            const float hi = s_hi;
+            const float mid = 0.5f * (lo + hi);
+            if (tid == 0u) s_cnt = 0u;
+            __syncthreads();
+            uint32_t loc = 0u;
+            for (uint32_t i = tid; i < kLmHeadVocabSize; i += 256u) {
+                if (dola_is_masked(i, mask_reserved_992_995, banned_tok, banned_tok2)) continue;
+                if (row_m[i] >= mid) ++loc;
+            }
+            if (loc > 0u) atomicAdd(&s_cnt, loc);
+            __syncthreads();
+            const uint32_t cnt_mid = s_cnt;
+            if (tid == 0u) {
+                if (cnt_mid > kCap) s_lo = mid;
+                else s_hi = mid;
+            }
+            __syncthreads();
+            if (cnt_mid == kCap || (s_hi - s_lo) <= 1e-6f * fmaxf(1.0f, fabsf(s_hi))) break;
+        }
+        const float cut = s_lo;
+        if (tid == 0u) {
+            s_cnt = 0u;
+            s_cnt_eq = 0u;
+        }
+        __syncthreads();
+        for (uint32_t i = tid; i < kLmHeadVocabSize; i += 256u) {
+            if (dola_is_masked(i, mask_reserved_992_995, banned_tok, banned_tok2)) continue;
+            const float v = row_m[i];
+            if (v > cut) {
+                const uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < kCap) {
+                    s_cand_id[pos] = i;
+                    s_cand_val[pos] = v;
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t n_gt = (s_cnt < kCap) ? s_cnt : kCap;
+        if (n_gt < kCap) {
+            for (uint32_t i = tid; i < kLmHeadVocabSize; i += 256u) {
+                if (dola_is_masked(i, mask_reserved_992_995, banned_tok, banned_tok2)) continue;
+                const float v = row_m[i];
+                if (v == cut) {
+                    const uint32_t ep = atomicAdd(&s_cnt_eq, 1u);
+                    if (n_gt + ep < kCap) {
+                        s_cand_id[n_gt + ep] = i;
+                        s_cand_val[n_gt + ep] = v;
+                    }
+                }
+            }
+            __syncthreads();
+            n_cand = n_gt + s_cnt_eq;
+            if (n_cand > kCap) n_cand = kCap;
+        } else {
+            n_cand = kCap;
+        }
+    }
+
+    if (row_aligned16) {
+        const float4 neg_inf4 = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        float4* r4 = reinterpret_cast<float4*>(row_m);
+        for (uint32_t i = tid; i < kLmHeadVocabSize / 4u; i += 256u) {
+            r4[i] = neg_inf4;
+        }
+    } else {
+        for (uint32_t i = tid; i < kLmHeadVocabSize; i += 256u) {
+            row_m[i] = -INFINITY;
+        }
+    }
+
+    uint32_t* my_ring = ring_lds + wave * (kTier8WordsPerRing + 1u);
+    const uint32_t g8_rows = g8_end_wg * kLmHeadRowsPerWg;
+    const uint32_t g5_rows = g5_end_wg * kLmHeadRowsPerWg;
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+    const lm654_buf_rsrc_t w8_rsrc = lm654_make_buf_rsrc(w8_buf);
+    const lm654_buf_rsrc_t w5_rsrc = lm654_make_buf_rsrc(w5_buf);
+    const lm654_buf_rsrc_t w4_rsrc = lm654_make_buf_rsrc(w4_buf);
+    const lm654_buf_rsrc_t sc_rsrc = lm654_make_buf_rsrc(row_sc);
+    const lm654_buf_rsrc_t fp_rsrc = lm654_make_buf_rsrc(d_fwd_perm);
+#endif
+    for (uint32_t c = wave; c < n_cand; c += kWaves) {
+        const uint32_t gid = lm654_readfirstlane_u32(s_cand_id[c]);
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+        const uint32_t srow_u = lm654_readfirstlane_u32(lm654_buf_load_u32_nt(fp_rsrc, 0u, gid << 2));
+#else
+        const uint32_t srow_u = lm654_readfirstlane_u32(static_cast<uint32_t>(d_fwd_perm[gid]));
+#endif
+        float l_early = 0.0f;
+        if (srow_u < kLmHeadVocabSize) {
+            float acc = 0.0f;
+            auto eval_row = [&]<int BPW>(
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                lm654_buf_rsrc_t wr,
+#else
+                const uint32_t* wb,
+#endif
+                uint32_t lrow) {
+                #pragma clang loop unroll(disable)
+                for (uint32_t r = 0u; r < kLmHeadRingsPerRow; ++r) {
+                    uint32_t s[8];
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                    lm854_load_decode_ring<BPW>(wr, lrow, r, lane, my_ring, s);
+#else
+                    lm854_load_decode_ring<BPW>(wb, lrow, r, lane, my_ring, s);
+#endif
+                    const uint16_t* hr = h_lds + r * kLmHeadWeightsPerRing + col8;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        acc = __fmaf_rn(decode_mul1_f32(s[k]), f16_bits_to_f32_dev(hr[k]), acc);
+                    }
+                }
+            };
+            if (srow_u < g8_rows) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                eval_row.template operator()<8>(w8_rsrc, srow_u);
+#else
+                eval_row.template operator()<8>(w8_buf, srow_u);
+#endif
+            } else if (srow_u < g5_rows) {
+                const uint32_t lrow = lm654_readfirstlane_u32(srow_u - g8_rows);
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                eval_row.template operator()<5>(w5_rsrc, lrow);
+#else
+                eval_row.template operator()<5>(w5_buf, lrow);
+#endif
+            } else {
+                const uint32_t lrow = lm654_readfirstlane_u32(srow_u - g5_rows);
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                eval_row.template operator()<4>(w4_rsrc, lrow);
+#else
+                eval_row.template operator()<4>(w4_buf, lrow);
+#endif
+            }
+            acc = wave32_sum_reduce(acc);
+            if (lane == 0u) {
+#if NEFON_LM654_HAS_RAW_BUF_LOAD
+                const float sc = __builtin_bit_cast(float, lm654_buf_load_u32_nt(sc_rsrc, 0u, srow_u << 2));
+#else
+                const float sc = nt_load_f32(row_sc + srow_u);
+#endif
+                l_early = acc * sc;
+            }
+        }
+        if (lane == 0u) {
+            s_cand_val[c] = s_cand_val[c] - alpha * l_early;
+        }
+    }
+    __syncthreads();
+
+    if (tid < n_cand) {
+        row_m[s_cand_id[tid]] = s_cand_val[tid];
+    }
     if (d_argmax_out != nullptr && tid == 0u) {
         float best_v = -FLT_MAX;
         int32_t best_i = 0x7FFFFFFF;
@@ -5629,11 +7227,58 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
     const bool use_fast = lm_head_654_fast_batch_enabled() && w_aligned8;
     const uint32_t hs = static_cast<uint32_t>(h_stride_elems);
     const uint32_t ls = (d_logits_out != nullptr) ? static_cast<uint32_t>(logits_stride_elems) : 0u;
+    bool used_w86_576 = false;
     if (use_fast) {
         const bool use_dot2 = lm_head_654_dot2_enabled();
+        const int w86_opt = use_dot2 ? lm_head_654_dot2_w86_opt_mode() : 0;
+        const bool can_w86_576 = (w86_opt == 1) &&
+            ((p.g6_end_wg & 1u) == 0u) && ((p.g5_end_wg & 1u) == 0u) &&
+            ((kLmHeadTotalWgs & 1u) == 0u);
         const dim3 block_dot2(256u, 1u, 1u);
+        const dim3 grid_576(kLmHeadTotalWgs / 2u, 1u, 1u);
+        const dim3 block_512(512u, 1u, 1u);
+        auto launch_dot2_w86 = [&]<int BM>() {
+            if (can_w86_576) {
+                used_w86_576 = true;
+                if (d_logits_out != nullptr) {
+                    hipLaunchKernelGGL(
+                        (lm_head_tiered_654_fast_argmax_dot2_w86_kernel<BM, true, 16u>),
+                        grid_576, block_512, 0, stream,
+                        x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                        p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                        d_logits_out, ls, stage_vals, stage_idx);
+                } else {
+                    hipLaunchKernelGGL(
+                        (lm_head_tiered_654_fast_argmax_dot2_w86_kernel<BM, false, 16u>),
+                        grid_576, block_512, 0, stream,
+                        x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                        p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                        nullptr, ls, stage_vals, stage_idx);
+                }
+            } else {
+                if (d_logits_out != nullptr) {
+                    hipLaunchKernelGGL(
+                        (lm_head_tiered_654_fast_argmax_dot2_w86_kernel<BM, true, 8u>),
+                        grid1, block_dot2, 0, stream,
+                        x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                        p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                        d_logits_out, ls, stage_vals, stage_idx);
+                } else {
+                    hipLaunchKernelGGL(
+                        (lm_head_tiered_654_fast_argmax_dot2_w86_kernel<BM, false, 8u>),
+                        grid1, block_dot2, 0, stream,
+                        x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                        p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                        nullptr, ls, stage_vals, stage_idx);
+                }
+            }
+        };
         auto launch_fast = [&]<int BM>() {
             if (use_dot2) {
+                if (w86_opt > 0) {
+                    launch_dot2_w86.template operator()<BM>();
+                    return;
+                }
                 if (d_logits_out != nullptr) {
                     hipLaunchKernelGGL(
                         (lm_head_tiered_654_fast_argmax_dot2_kernel<BM, true>),
@@ -5685,6 +7330,10 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
             }
         };
         auto launch_dot2_m56 = [&]<int BM>() {
+            if (w86_opt > 0) {
+                launch_dot2_w86.template operator()<BM>();
+                return;
+            }
             if (d_logits_out != nullptr) {
                 hipLaunchKernelGGL(
                     (lm_head_tiered_654_fast_argmax_dot2_kernel<BM, true>),
@@ -5773,11 +7422,19 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
     if (err != hipSuccess) return err;
 
     const dim3 grid2(static_cast<uint32_t>(M), 1u, 1u);
-    const dim3 block2(128u, 1u, 1u);
-    hipLaunchKernelGGL(
-        lm_head_tiered_654_argmax_stage2_kernel,
-        grid2, block2, 0, stream,
-        stage_vals, stage_idx, d_argmax_out, banned_tok, banned_tok2);
+    if (used_w86_576) {
+        const dim3 block2_w86(64u, 1u, 1u);
+        hipLaunchKernelGGL(
+            lm_head_tiered_654_argmax_stage2_w86_kernel,
+            grid2, block2_w86, 0, stream,
+            stage_vals, stage_idx, d_argmax_out, banned_tok, banned_tok2);
+    } else {
+        const dim3 block2(128u, 1u, 1u);
+        hipLaunchKernelGGL(
+            lm_head_tiered_654_argmax_stage2_kernel,
+            grid2, block2, 0, stream,
+            stage_vals, stage_idx, d_argmax_out, banned_tok, banned_tok2);
+    }
     return hipGetLastError();
 }
 
@@ -5834,6 +7491,288 @@ hipError_t launch_dola_apc_m654_kernel(
     const float log_beta = std::log(std::max(beta, 1e-6f));
     hipLaunchKernelGGL(
         dola_apc_m654_kernel,
+        dim3(static_cast<uint32_t>(M), 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0, stream,
+        d_h1_normed_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, d_fwd_perm, d_logits_final,
+        p.g6_end_wg, p.g5_end_wg,
+        static_cast<uint32_t>(h_stride_elems),
+        static_cast<uint32_t>(logits_stride_elems),
+        alpha, log_beta, d_argmax_out,
+        mask_reserved_992_995 ? 1u : 0u,
+        banned_tok, banned_tok2);
+    return hipGetLastError();
+}
+
+// ============================================================================
+// Wave-88 T1 Host Launchers: MTP-DiagSplit & Tiered-LMHead-854
+// ============================================================================
+bool launch_nemochonk_mtp_diagsplit_add(
+    float* y,
+    const float* cat_in,
+    const float* diag_h,
+    int M,
+    int H,
+    StreamHandle stream,
+    const int32_t* d_early_stop)
+{
+    if (!y || !cat_in || !diag_h || M <= 0 || H <= 0) {
+        return false;
+    }
+    const dim3 grid(static_cast<uint32_t>(M), 1u, 1u);
+    const dim3 block(256u, 1u, 1u);
+    hipLaunchKernelGGL(
+        nemochonk_mtp_diagsplit_add_kernel, grid, block, 0, stream,
+        y, cat_in, diag_h, H, d_early_stop);
+    return hipGetLastError() == hipSuccess;
+}
+
+namespace {
+
+template <int BM>
+inline hipError_t launch_lm_head_854_batched_bm(
+    const LmHeadTiered654Params& p,
+    uint32_t grid_wgs,
+    uint32_t uM,
+    uint32_t h_stride_elems,
+    uint32_t logits_stride_elems,
+    hipStream_t stream,
+    const int32_t* d_early_stop) noexcept
+{
+    const dim3 grid(grid_wgs, 1u, 1u);
+    const dim3 block(kLmHeadRowsPerWg, 1u, 1u);
+    hipLaunchKernelGGL(
+        lm_head_tiered_854_batched_kernel<BM>, grid, block, 0, stream,
+        p.h_in_f16, p.w6_buf, p.w5_buf, p.w4_buf,
+        p.row_sc, p.inv_perm, p.logits, p.g6_end_wg, p.g5_end_wg,
+        uM, h_stride_elems, logits_stride_elems, d_early_stop);
+    return hipGetLastError();
+}
+
+inline hipError_t launch_lm_head_854_batched_dispatch(
+    const LmHeadTiered654Params& p,
+    uint32_t grid_wgs,
+    int M,
+    int h_stride_elems,
+    int logits_stride_elems,
+    hipStream_t stream,
+    const int32_t* d_early_stop = nullptr) noexcept
+{
+    const uint32_t uM = static_cast<uint32_t>(M);
+    const uint32_t hs = static_cast<uint32_t>(h_stride_elems);
+    const uint32_t ls = static_cast<uint32_t>(logits_stride_elems);
+    if (M <= 4) return launch_lm_head_854_batched_bm<4>(p, grid_wgs, uM, hs, ls, stream, d_early_stop);
+    if (M <= 8) return launch_lm_head_854_batched_bm<8>(p, grid_wgs, uM, hs, ls, stream, d_early_stop);
+    return launch_lm_head_854_batched_bm<static_cast<int>(kLmHeadMaxBatchM)>(
+        p, grid_wgs, uM, hs, ls, stream, d_early_stop);
+}
+
+}  // namespace
+
+bool launch_lm_head_tiered_854_1dispatch(const LmHeadTiered654Params& p, StreamHandle stream) {
+    if (!validate_lm_head_tiered_654_params(p)) {
+        return false;
+    }
+    const dim3 grid(kLmHeadTotalWgs, 1u, 1u);
+    const dim3 block(kLmHeadRowsPerWg, 1u, 1u);
+    hipLaunchKernelGGL(
+        lm_head_tiered_854_1dispatch_kernel, grid, block, 0, stream,
+        p.h_in_f16, p.w6_buf, p.w5_buf, p.w4_buf,
+        p.row_sc, p.inv_perm, p.logits, p.g6_end_wg, p.g5_end_wg);
+    return hipGetLastError() == hipSuccess;
+}
+
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_854_batched(
+    const LmHeadTiered654Params& p, int M, int h_stride_elems, int logits_stride_elems, cudaStream_t stream)
+#else
+hipError_t launch_lm_head_tiered_854_batched(
+    const LmHeadTiered654Params& p, int M, int h_stride_elems, int logits_stride_elems, hipStream_t stream)
+#endif
+{
+    if (!validate_lm_head_tiered_654_params(p) || M < 1 || M > static_cast<int>(kLmHeadMaxBatchM)) {
+        return hipErrorInvalidValue;
+    }
+    if (M == 1) {
+        return launch_lm_head_tiered_854_1dispatch(p, stream) ? hipSuccess : hipErrorLaunchFailure;
+    }
+    if (h_stride_elems < static_cast<int>(kLmHeadHiddenDim) ||
+        logits_stride_elems < static_cast<int>(kLmHeadVocabSize)) {
+        return hipErrorInvalidValue;
+    }
+    return launch_lm_head_854_batched_dispatch(p, kLmHeadTotalWgs, M, h_stride_elems, logits_stride_elems, stream);
+}
+
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_854_top8_only(
+    const LmHeadTiered654Params& p, int M, int h_stride_elems, int logits_stride_elems,
+    cudaStream_t stream, const int32_t* d_early_stop)
+#else
+hipError_t launch_lm_head_tiered_854_top8_only(
+    const LmHeadTiered654Params& p, int M, int h_stride_elems, int logits_stride_elems,
+    hipStream_t stream, const int32_t* d_early_stop)
+#endif
+{
+    if (!validate_lm_head_tiered_654_params(p) || M < 1 || M > static_cast<int>(kLmHeadMaxBatchM) || p.g6_end_wg == 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (h_stride_elems < static_cast<int>(kLmHeadHiddenDim) ||
+        logits_stride_elems < static_cast<int>(kLmHeadVocabSize)) {
+        return hipErrorInvalidValue;
+    }
+    if (M == 1) {
+        const dim3 grid(p.g6_end_wg, 1u, 1u);
+        const dim3 block(kLmHeadRowsPerWg, 1u, 1u);
+        hipLaunchKernelGGL(
+            lm_head_tiered_854_top8_m1_kernel, grid, block, 0, stream,
+            p.h_in_f16, p.w6_buf, p.row_sc, p.inv_perm, p.logits, d_early_stop);
+        return hipGetLastError();
+    }
+    return launch_lm_head_854_batched_dispatch(p, p.g6_end_wg, M, h_stride_elems, logits_stride_elems, stream, d_early_stop);
+}
+
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_854_1dispatch_argmax(
+    const LmHeadTiered654Params& p, const float* x_f32, int M, int h_stride_elems, int32_t* d_argmax_out,
+    cudaStream_t stream, bool mask_reserved_992_995, int32_t banned_tok, int32_t banned_tok2,
+    float* d_logits_out, int logits_stride_elems, float* d_stage_vals, int32_t* d_stage_idx)
+#else
+hipError_t launch_lm_head_tiered_854_1dispatch_argmax(
+    const LmHeadTiered654Params& p, const float* x_f32, int M, int h_stride_elems, int32_t* d_argmax_out,
+    hipStream_t stream, bool mask_reserved_992_995, int32_t banned_tok, int32_t banned_tok2,
+    float* d_logits_out, int logits_stride_elems, float* d_stage_vals, int32_t* d_stage_idx)
+#endif
+{
+    if (!x_f32 || !d_argmax_out || !p.row_sc || !p.inv_perm) return hipErrorInvalidValue;
+    if (p.g6_end_wg > p.g5_end_wg || p.g5_end_wg > kLmHeadTotalWgs) return hipErrorInvalidValue;
+    if (p.g6_end_wg > 0u && !p.w6_buf) return hipErrorInvalidValue;
+    if ((p.g5_end_wg - p.g6_end_wg) > 0u && !p.w5_buf) return hipErrorInvalidValue;
+    if ((kLmHeadTotalWgs - p.g5_end_wg) > 0u && !p.w4_buf) return hipErrorInvalidValue;
+    if (M < 1 || M > static_cast<int>(kLmHeadArgmaxMaxM)) return hipErrorInvalidValue;
+    if (h_stride_elems < static_cast<int>(kLmHeadHiddenDim)) return hipErrorInvalidValue;
+    if (d_logits_out != nullptr && logits_stride_elems < static_cast<int>(kLmHeadVocabSize)) return hipErrorInvalidValue;
+    if ((d_stage_vals == nullptr) != (d_stage_idx == nullptr)) return hipErrorInvalidValue;
+
+    float* stage_vals = d_stage_vals;
+    int32_t* stage_idx = d_stage_idx;
+    if (stage_vals == nullptr) {
+        hipError_t err = hipGetSymbolAddress(reinterpret_cast<void**>(&stage_vals), HIP_SYMBOL(g_lm654_argmax_vals));
+        if (err != hipSuccess) return err;
+        err = hipGetSymbolAddress(reinterpret_cast<void**>(&stage_idx), HIP_SYMBOL(g_lm654_argmax_idx));
+        if (err != hipSuccess) return err;
+    }
+
+    const uint32_t uMaskRes = mask_reserved_992_995 ? 1u : 0u;
+    const dim3 grid1(kLmHeadTotalWgs, 1u, 1u);
+    const dim3 block1(kLmHeadRowsPerWg, 1u, 1u);
+    const uint32_t hs = static_cast<uint32_t>(h_stride_elems);
+    const uint32_t ls = (d_logits_out != nullptr) ? static_cast<uint32_t>(logits_stride_elems) : 0u;
+    const bool w_aligned8 =
+        (p.g6_end_wg == 0u || (reinterpret_cast<uintptr_t>(p.w6_buf) & 7u) == 0u) &&
+        ((p.g5_end_wg - p.g6_end_wg) == 0u || (reinterpret_cast<uintptr_t>(p.w5_buf) & 7u) == 0u) &&
+        ((kLmHeadTotalWgs - p.g5_end_wg) == 0u || (reinterpret_cast<uintptr_t>(p.w4_buf) & 7u) == 0u);
+    const bool use_dot2 = lm_head_654_dot2_enabled() && w_aligned8 && (M <= 6);
+
+    if (use_dot2) {
+        const dim3 block_dot2(256u, 1u, 1u);
+        auto launch_dot2 = [&]<int BM>() {
+            if (d_logits_out != nullptr) {
+                hipLaunchKernelGGL(
+                    (lm_head_tiered_854_fast_argmax_dot2_kernel<BM, true>),
+                    grid1, block_dot2, 0, stream,
+                    x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                    p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                    d_logits_out, ls, stage_vals, stage_idx);
+            } else {
+                hipLaunchKernelGGL(
+                    (lm_head_tiered_854_fast_argmax_dot2_kernel<BM, false>),
+                    grid1, block_dot2, 0, stream,
+                    x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                    p.g6_end_wg, p.g5_end_wg, hs, uMaskRes, banned_tok, banned_tok2,
+                    nullptr, ls, stage_vals, stage_idx);
+            }
+        };
+        switch (M) {
+            case 1: launch_dot2.template operator()<1>(); break;
+            case 2: launch_dot2.template operator()<2>(); break;
+            case 3: launch_dot2.template operator()<3>(); break;
+            case 4: launch_dot2.template operator()<4>(); break;
+            case 5: launch_dot2.template operator()<5>(); break;
+            default: launch_dot2.template operator()<6>(); break;
+        }
+    } else if (M <= 4) {
+        const uint32_t uM = static_cast<uint32_t>(M);
+        if (d_logits_out != nullptr) {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_854_1dispatch_argmax_batched_kernel<4, true>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                d_logits_out, ls, stage_vals, stage_idx);
+        } else {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_854_1dispatch_argmax_batched_kernel<4, false>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                nullptr, ls, stage_vals, stage_idx);
+        }
+    } else {
+        const uint32_t uM = static_cast<uint32_t>(M);
+        if (d_logits_out != nullptr) {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_854_1dispatch_argmax_batched_kernel<static_cast<int>(kLmHeadArgmaxMaxM), true>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                d_logits_out, ls, stage_vals, stage_idx);
+        } else {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_854_1dispatch_argmax_batched_kernel<static_cast<int>(kLmHeadArgmaxMaxM), false>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                nullptr, ls, stage_vals, stage_idx);
+        }
+    }
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
+
+    const dim3 grid2(static_cast<uint32_t>(M), 1u, 1u);
+    const dim3 block2(128u, 1u, 1u);
+    hipLaunchKernelGGL(
+        lm_head_tiered_654_argmax_stage2_kernel,
+        grid2, block2, 0, stream,
+        stage_vals, stage_idx, d_argmax_out, banned_tok, banned_tok2);
+    return hipGetLastError();
+}
+
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_dola_apc_m854_kernel(
+    const LmHeadTiered654Params& p, const int32_t* d_fwd_perm, const float* d_h1_normed_f32,
+    float* d_logits_final, int M, int h_stride_elems, int logits_stride_elems,
+    float alpha, float beta, int32_t* d_argmax_out, cudaStream_t stream,
+    bool mask_reserved_992_995, int32_t banned_tok, int32_t banned_tok2)
+#else
+hipError_t launch_dola_apc_m854_kernel(
+    const LmHeadTiered654Params& p, const int32_t* d_fwd_perm, const float* d_h1_normed_f32,
+    float* d_logits_final, int M, int h_stride_elems, int logits_stride_elems,
+    float alpha, float beta, int32_t* d_argmax_out, hipStream_t stream,
+    bool mask_reserved_992_995, int32_t banned_tok, int32_t banned_tok2)
+#endif
+{
+    if (!d_fwd_perm || !d_h1_normed_f32 || !d_logits_final || !p.row_sc) return hipErrorInvalidValue;
+    if (p.g6_end_wg > p.g5_end_wg || p.g5_end_wg > kLmHeadTotalWgs) return hipErrorInvalidValue;
+    if (p.g6_end_wg > 0u && !p.w6_buf) return hipErrorInvalidValue;
+    if ((p.g5_end_wg - p.g6_end_wg) > 0u && !p.w5_buf) return hipErrorInvalidValue;
+    if ((kLmHeadTotalWgs - p.g5_end_wg) > 0u && !p.w4_buf) return hipErrorInvalidValue;
+    if (M < 1 || h_stride_elems < static_cast<int>(kLmHeadHiddenDim) ||
+        logits_stride_elems < static_cast<int>(kLmHeadVocabSize)) return hipErrorInvalidValue;
+    if (!std::isfinite(alpha) || !std::isfinite(beta) || beta <= 0.0f) return hipErrorInvalidValue;
+
+    const float log_beta = std::log(std::max(beta, 1e-6f));
+    hipLaunchKernelGGL(
+        dola_apc_m854_kernel,
         dim3(static_cast<uint32_t>(M), 1u, 1u),
         dim3(256u, 1u, 1u),
         0, stream,

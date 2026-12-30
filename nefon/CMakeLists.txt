@@ -2003,6 +2003,73 @@ if(BUILD_TESTING)
     add_test(NAME test_w85_eagle3_wideres_tap_cpu COMMAND test_w85_eagle3_wideres_tap_cpu)
     set_tests_properties(test_w85_eagle3_wideres_tap_cpu PROPERTIES ENVIRONMENT "W85_SRC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/..")
 
+    # CPU-only: Wave-86 Track 1 EXL3 multi split-K gfx1100 ISA opt parity & contract.
+    add_executable(test_w86_exl3_multi_cpu tests/test_w86_exl3_multi_cpu.cpp)
+    target_include_directories(test_w86_exl3_multi_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w86_exl3_multi_cpu COMMAND test_w86_exl3_multi_cpu)
+
+    # CPU-only: Wave-86 Track 2 LM-head 654 dot2 W86 opt + W363 FP8 GEMV ISA opt parity.
+    add_executable(test_w86_lmhead_bnb_w363_cpu tests/test_w86_lmhead_bnb_w363_cpu.cpp)
+    target_include_directories(test_w86_lmhead_bnb_w363_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w86_lmhead_bnb_w363_cpu COMMAND test_w86_lmhead_bnb_w363_cpu)
+
+    # CPU-only: Wave-86 Track 3 B=4 Studio Turbo continuous batching & W49A route parity.
+    add_executable(test_w86_b4_batch_turbo_cpu tests/test_w86_b4_batch_turbo_cpu.cpp)
+    target_include_directories(test_w86_b4_batch_turbo_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w86_b4_batch_turbo_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w86_b4_batch_turbo_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w86_b4_batch_turbo_cpu PRIVATE hip::host Threads::Threads)
+    else()
+        target_link_libraries(test_w86_b4_batch_turbo_cpu PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME test_w86_b4_batch_turbo_cpu COMMAND test_w86_b4_batch_turbo_cpu)
+
+    # CPU-only: Wave-86 Track 4 Agentic multi-turn warm-prefix TTFT turbo & HotTailSnapshotRing.
+    add_executable(test_w86_agentic_ttft_prefix_cpu tests/test_w86_agentic_ttft_prefix_cpu.cpp)
+    target_include_directories(test_w86_agentic_ttft_prefix_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_w86_agentic_ttft_prefix_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w86_agentic_ttft_prefix_cpu COMMAND test_w86_agentic_ttft_prefix_cpu)
+
+    # CPU-only: Wave-87 Track 1 WSS-MoE Wiener-Sphere shrinkage & batch-aware singleton pruning.
+    add_executable(test_w87_wss_moe_cpu tests/test_w87_wss_moe_cpu.cpp)
+    target_include_directories(test_w87_wss_moe_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w87_wss_moe_cpu COMMAND test_w87_wss_moe_cpu)
+
+    # CPU-only: Wave-87 Track 2 V4 Zero-LMHead cert skip + halt-tap parity + Born-Rule user-scale norm.
+    add_executable(test_w87_v4_zero_lmhead_halt_born_cpu tests/test_w87_v4_zero_lmhead_halt_born_cpu.cpp)
+    target_include_directories(test_w87_v4_zero_lmhead_halt_born_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w87_v4_zero_lmhead_halt_born_cpu COMMAND test_w87_v4_zero_lmhead_halt_born_cpu)
+
+    # CPU-only: Wave-87 Track 3 Lantern-HOLA-FAS mFlashKV surprise pin & 3-bit FAS Priority-CLOCK.
+    add_executable(test_w87_lantern_hola_fas_cpu tests/test_w87_lantern_hola_fas_cpu.cpp)
+    target_include_directories(test_w87_lantern_hola_fas_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w87_lantern_hola_fas_cpu COMMAND test_w87_lantern_hola_fas_cpu)
+
+    # CPU-only: Wave-88 Track 1 MTP-DiagSplit additive corrector & LM-Head Tiered 854.
+    add_executable(test_w88_mtp_diagsplit_lmhead854_cpu tests/test_w88_mtp_diagsplit_lmhead854_cpu.cpp)
+    target_include_directories(test_w88_mtp_diagsplit_lmhead854_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w88_mtp_diagsplit_lmhead854_cpu COMMAND test_w88_mtp_diagsplit_lmhead854_cpu)
+
+    # CPU-only: Wave-88 Track 2 GDP-Spectral-Anchor breaker-gated loop-killer.
+    add_executable(test_w88_gdp_spectral_anchor_cpu tests/test_w88_gdp_spectral_anchor_cpu.cpp)
+    target_include_directories(test_w88_gdp_spectral_anchor_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w88_gdp_spectral_anchor_cpu COMMAND test_w88_gdp_spectral_anchor_cpu)
+
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
     target_link_libraries(test_http_listen_burst_cpu PRIVATE nefon_core Threads::Threads)

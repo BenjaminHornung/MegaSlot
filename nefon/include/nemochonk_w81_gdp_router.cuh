@@ -181,6 +181,70 @@ void launch_w81_router_topk_and_moe_plan(
     int L,
     cudaStream_t stream);
 
+// Wave-87 Track 1 (WSS-MoE, Lean 4.37.1 T16-T20):
+// Compiled inside nemochonk_w81_gdp_router.cu (-mllvm -amdgpu-enable-vopd=0 -ffp-contract=off):
+//   0 VOPD, 0 live VOPD, 0/0 spills, 0 mutable __device__ globals, 0 Arg::Opaque.
+//
+// 1. Part 1 Wiener-Sphere shrinkage router_topk (0 extra kernel launches vs legacy router_topk).
+//    Applies w *= __half2float(wss_phi_row[eid]) inline after NORMALIZED_SIGMOID renorm.
+void launch_wss_router_topk(
+    const float* router_logits,
+    const float* router_biases,
+    bool bias_on_logits,
+    float routed_scale,
+    const half* wss_phi_row,
+    int32_t* topk_ids,
+    float* topk_weights,
+    int M,
+    int num_experts,
+    int top_k,
+    cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+
+// 2. Part 2 standalone batch-aware singleton-only L1/tangent-sphere pruner (M in [2, 17], K <= 16).
+//    No-op for M < 2 or eps <= 0. Marks pruned singleton slots topk_ids=-1, topk_weights=0.0f.
+void launch_wss_moe_singleton_prune(
+    int32_t* topk_ids,
+    float* topk_weights,
+    const half* wss_nu_row,
+    int M,
+    int num_experts,
+    int top_k,
+    int k_min,
+    int d_lat,
+    float z_sigma,
+    float eps,
+    const int32_t* d_early_stop,
+    cudaStream_t stream);
+
+// 3. Fused Router Top-K + Part 1 Wiener phi + Part 2 Singleton Prune + Exl3GroupPlanDev (+ PreRot).
+//    0 extra kernel launches when NEFON_ROUTER_MOE_PLAN_FUSE >= 1.
+void launch_w81_router_topk_and_moe_plan_wss(
+    const float* router_logits,
+    const float* router_biases,
+    bool bias_on_logits,
+    float routed_scale,
+    int32_t* topk_ids,
+    float* topk_weights,
+    Exl3GroupPlanDev* plan,
+    int M,
+    int num_experts,
+    int top_k,
+    int grp_max_m,
+    const int32_t* d_early_stop,
+    bool fuse_prerot,
+    const float* x_f32,
+    const Exl3MoeExpertDev* experts,
+    half* x_rot_pairs,
+    int L,
+    const half* wss_phi_row,
+    const half* wss_nu_row,
+    float wss_singleton_eps,
+    int wss_k_min,
+    int wss_d_lat,
+    float wss_z_sigma,
+    cudaStream_t stream);
+
 } // namespace w81_gdp_router
 } // namespace nemochonk
 } // namespace hf

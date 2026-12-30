@@ -117,9 +117,11 @@ inline constexpr uint32_t kLmHeadMaxBatchM = 17u;
 inline constexpr uint32_t kLmHeadArgmaxMaxM = 8u;
 inline constexpr uint32_t kDolaApcMaxCandidates = 64u;
 
+inline constexpr uint32_t kTier8Bpw = 8u;
 inline constexpr uint32_t kTier6Bpw = 6u;
 inline constexpr uint32_t kTier5Bpw = 5u;
 inline constexpr uint32_t kTier4Bpw = 4u;
+inline constexpr uint32_t kTier8WordsPerRing = 64u; // 256 * 8 / 32
 inline constexpr uint32_t kTier6WordsPerRing = 48u; // 256 * 6 / 32
 inline constexpr uint32_t kTier5WordsPerRing = 40u; // 256 * 5 / 32
 inline constexpr uint32_t kTier4WordsPerRing = 32u; // 256 * 4 / 32
@@ -883,6 +885,63 @@ bool launch_fused_dlc_gemv_lora_w32(const FusedDlcGemvLoraParams& params,
                                     StreamHandle stream = nullptr);
 bool launch_fused_dlc_gemv_lora_f16_w32(const FusedDlcGemvLoraF16Params& params,
                                         StreamHandle stream = nullptr);
+
+// Wave-88 T1: MTP-DiagSplit (+6 KiB diagonal skip y[m, i] += diag_h[i] * cat_in[m, H + i])
+bool launch_nemochonk_mtp_diagsplit_add(
+    float* y,
+    const float* cat_in,
+    const float* diag_h,
+    int M,
+    int H,
+    StreamHandle stream = nullptr,
+    const int32_t* d_early_stop = nullptr);
+
+// Wave-88 T1: Tiered 8/5/4 lm_head launchers (reuses LmHeadTiered654Params: w6_buf/g6_end_wg hold Tier-8).
+bool launch_lm_head_tiered_854_1dispatch(const LmHeadTiered654Params& params,
+                                         StreamHandle stream = nullptr);
+#if defined(cudaError_t) || defined(__CUDACC__)
+cudaError_t launch_lm_head_tiered_854_batched(
+    const LmHeadTiered654Params& params,
+    int M, int h_stride_elems, int logits_stride_elems, cudaStream_t stream);
+cudaError_t launch_lm_head_tiered_854_top8_only(
+    const LmHeadTiered654Params& params,
+    int M, int h_stride_elems, int logits_stride_elems, cudaStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+cudaError_t launch_lm_head_tiered_854_1dispatch_argmax(
+    const LmHeadTiered654Params& params,
+    const float* x_f32, int M, int h_stride_elems, int32_t* d_argmax_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false, int32_t banned_tok = -1, int32_t banned_tok2 = -1,
+    float* d_logits_out = nullptr, int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr, int32_t* d_stage_idx = nullptr);
+cudaError_t launch_dola_apc_m854_kernel(
+    const LmHeadTiered654Params& params,
+    const int32_t* d_fwd_perm, const float* d_h1_normed_f32, float* d_logits_final,
+    int M, int h_stride_elems, int logits_stride_elems,
+    float alpha, float beta, int32_t* d_argmax_out, cudaStream_t stream,
+    bool mask_reserved_992_995 = false, int32_t banned_tok = -1, int32_t banned_tok2 = -1);
+#else
+hipError_t launch_lm_head_tiered_854_batched(
+    const LmHeadTiered654Params& params,
+    int M, int h_stride_elems, int logits_stride_elems, hipStream_t stream);
+hipError_t launch_lm_head_tiered_854_top8_only(
+    const LmHeadTiered654Params& params,
+    int M, int h_stride_elems, int logits_stride_elems, hipStream_t stream,
+    const int32_t* d_early_stop = nullptr);
+hipError_t launch_lm_head_tiered_854_1dispatch_argmax(
+    const LmHeadTiered654Params& params,
+    const float* x_f32, int M, int h_stride_elems, int32_t* d_argmax_out,
+    hipStream_t stream,
+    bool mask_reserved_992_995 = false, int32_t banned_tok = -1, int32_t banned_tok2 = -1,
+    float* d_logits_out = nullptr, int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr, int32_t* d_stage_idx = nullptr);
+hipError_t launch_dola_apc_m854_kernel(
+    const LmHeadTiered654Params& params,
+    const int32_t* d_fwd_perm, const float* d_h1_normed_f32, float* d_logits_final,
+    int M, int h_stride_elems, int logits_stride_elems,
+    float alpha, float beta, int32_t* d_argmax_out, hipStream_t stream,
+    bool mask_reserved_992_995 = false, int32_t banned_tok = -1, int32_t banned_tok2 = -1);
+#endif
 #else
 inline bool launch_k1s_int8_sudot4(const K1sSudot4Params& params,
                                    StreamHandle stream = nullptr) noexcept {
@@ -1117,6 +1176,60 @@ inline bool launch_fused_dlc_gemv_lora_f16_w32(const FusedDlcGemvLoraF16Params& 
     (void)stream;
     return false;
 }
+
+inline bool launch_nemochonk_mtp_diagsplit_add(
+    float* y,
+    const float* cat_in,
+    const float* diag_h,
+    int M,
+    int H,
+    StreamHandle stream = nullptr,
+    const int32_t* d_early_stop = nullptr) noexcept {
+    (void)y; (void)cat_in; (void)diag_h; (void)M; (void)H; (void)stream; (void)d_early_stop;
+    return false;
+}
+
+inline bool launch_lm_head_tiered_854_1dispatch(const LmHeadTiered654Params& params,
+                                                StreamHandle stream = nullptr) noexcept {
+    (void)params; (void)stream; return false;
+}
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__CUDACC__)
+inline int launch_lm_head_tiered_854_batched(
+    const LmHeadTiered654Params& params, int M, int h_stride_elems, int logits_stride_elems,
+    StreamHandle stream = nullptr) noexcept {
+    (void)params; (void)M; (void)h_stride_elems; (void)logits_stride_elems; (void)stream; return -1;
+}
+
+inline int launch_lm_head_tiered_854_top8_only(
+    const LmHeadTiered654Params& params, int M, int h_stride_elems, int logits_stride_elems,
+    StreamHandle stream = nullptr, const int32_t* d_early_stop = nullptr) noexcept {
+    (void)params; (void)M; (void)h_stride_elems; (void)logits_stride_elems;
+    (void)stream; (void)d_early_stop; return -1;
+}
+
+inline int launch_lm_head_tiered_854_1dispatch_argmax(
+    const LmHeadTiered654Params& params, const float* x_f32, int M, int h_stride_elems,
+    int32_t* d_argmax_out, StreamHandle stream = nullptr,
+    bool mask_reserved_992_995 = false, int32_t banned_tok = -1, int32_t banned_tok2 = -1,
+    float* d_logits_out = nullptr, int logits_stride_elems = static_cast<int>(kLmHeadVocabSize),
+    float* d_stage_vals = nullptr, int32_t* d_stage_idx = nullptr) noexcept {
+    (void)params; (void)x_f32; (void)M; (void)h_stride_elems; (void)d_argmax_out; (void)stream;
+    (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2; (void)d_logits_out;
+    (void)logits_stride_elems; (void)d_stage_vals; (void)d_stage_idx; return -1;
+}
+
+inline int launch_dola_apc_m854_kernel(
+    const LmHeadTiered654Params& params, const int32_t* d_fwd_perm, const float* d_h1_normed_f32,
+    float* d_logits_final, int M, int h_stride_elems, int logits_stride_elems,
+    float alpha, float beta = 0.1f, int32_t* d_argmax_out = nullptr, StreamHandle stream = nullptr,
+    bool mask_reserved_992_995 = false, int32_t banned_tok = -1, int32_t banned_tok2 = -1) noexcept {
+    (void)params; (void)d_fwd_perm; (void)d_h1_normed_f32; (void)d_logits_final;
+    (void)M; (void)h_stride_elems; (void)logits_stride_elems; (void)alpha; (void)beta;
+    (void)d_argmax_out; (void)stream; (void)mask_reserved_992_995; (void)banned_tok; (void)banned_tok2;
+    return -1;
+}
+#endif
 #endif
 
 }  // namespace v7_rdna3

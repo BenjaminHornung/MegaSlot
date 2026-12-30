@@ -45,6 +45,14 @@ __host__ __device__ __forceinline__ float lora_born_rule_scale_3(
     return copysignf(sqrtf(p) * max_abs, si);
 }
 
+__host__ __device__ __forceinline__ float lora_born_rule_scale_3_user_norm(
+    int target_s,
+    float b0, float b1, float b2,
+    float /*u0*/, float /*u1*/, float /*u2*/) noexcept
+{
+    return lora_born_rule_scale_3(target_s, b0, b1, b2);
+}
+
 //@ include/nemochonk_runtime_lora.cuh
 struct RuntimeLoRASlotDesc {
     const __nv_bfloat16* a = nullptr; // [rank, in_dim] row-major BF16
@@ -54,6 +62,7 @@ struct RuntimeLoRASlotDesc {
     int in_dim = 0;
     int out_dim = 0;
     uint32_t phase_gate = 0u;         // LoRAPhaseGate: 0=All, 1=ThinkOnly, 2=AnswerOnly
+    float user_scale = 0.0f;          // Wave-87 T2: occupies existing 4B trailing padding (sizeof stays 40B; 0=unset fallback)
 };
 //@ include/nemochonk_runtime_lora.cuh
 struct RuntimeLoRAInt8SlotDesc {
@@ -226,7 +235,7 @@ __device__ __forceinline__ int i8_group_count(int dim, int group) noexcept {
     return (dim + group - 1) / group;
 }
 //@ csrc/nemochonk/nemochonk_runtime_lora.cu
-template <int BlockThreads, int MTile, bool EnableVec4, bool BornRule = false>
+template <int BlockThreads, int MTile, bool EnableVec4, bool BornRule = false, bool BornUserNorm = false>
 __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
     const RuntimeLoRASlotDesc* __restrict__ d_slot1_table,
@@ -260,6 +269,7 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     float sc[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
     uint32_t active_mask[kNumLoraSlots] = {0u, 0u, 0u};
     float born_raw_sc[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
+    float born_raw_u[kNumLoraSlots] = {0.0f, 0.0f, 0.0f};
     uint32_t born_target_mask[kNumLoraSlots] = {0u, 0u, 0u};
     uint32_t union_mask = 0u;
 
@@ -279,6 +289,9 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
                 if constexpr (BornRule) {
                     if (mk != 0u) {
                         born_raw_sc[s] = desc.scale;
+                        if constexpr (BornUserNorm) {
+                            born_raw_u[s] = desc.user_scale;
+                        }
                         born_target_mask[s] = mk;
                     }
                 }
@@ -416,7 +429,14 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
                         const float b0 = ((born_target_mask[0] & (1u << ml)) != 0u) ? born_raw_sc[0] : 0.0f;
                         const float b1 = ((born_target_mask[1] & (1u << ml)) != 0u) ? born_raw_sc[1] : 0.0f;
                         const float b2 = ((born_target_mask[2] & (1u << ml)) != 0u) ? born_raw_sc[2] : 0.0f;
-                        sv = lora_born_rule_scale_3(s, b0, b1, b2);
+                        if constexpr (BornUserNorm) {
+                            const float u0 = ((born_target_mask[0] & (1u << ml)) != 0u) ? born_raw_u[0] : 0.0f;
+                            const float u1 = ((born_target_mask[1] & (1u << ml)) != 0u) ? born_raw_u[1] : 0.0f;
+                            const float u2 = ((born_target_mask[2] & (1u << ml)) != 0u) ? born_raw_u[2] : 0.0f;
+                            sv = lora_born_rule_scale_3_user_norm(s, b0, b1, b2, u0, u1, u2);
+                        } else {
+                            sv = lora_born_rule_scale_3(s, b0, b1, b2);
+                        }
                     }
                     t_s[static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(r0)] =
                         sv * sum;

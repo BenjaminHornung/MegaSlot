@@ -13366,6 +13366,18 @@ bool NemoChonkMoePool::begin_route_and_plan_async(
         launch_now && moe_verify_overlap_enabled_ && verify_overlap_ws_.ready() &&
         moe_stream != nullptr && moe_stream != compute_stream;
 
+    const bool wss_valid_layer =
+        (layer_idx >= 0 && layer_idx < wss_moe_num_layers_ && num_experts == wss_moe_num_experts_);
+    const half* wss_phi_row = (wss_valid_layer && d_wss_moe_phi_fp16_ != nullptr)
+        ? (d_wss_moe_phi_fp16_ + static_cast<size_t>(layer_idx) * static_cast<size_t>(wss_moe_num_experts_))
+        : nullptr;
+    const half* wss_nu_row = (wss_valid_layer && d_wss_moe_nu_fp16_ != nullptr)
+        ? (d_wss_moe_nu_fp16_ + static_cast<size_t>(layer_idx) * static_cast<size_t>(wss_moe_num_experts_))
+        : nullptr;
+    const float wss_eps = (wss_moe_singleton_prune_ && M >= 2 && wss_moe_singleton_eps_ > 0.0f)
+        ? wss_moe_singleton_eps_ : 0.0f;
+    const bool use_wss_fused = (wss_phi_row != nullptr) || (wss_eps > 0.0f);
+
     if (use_overlap) {
         cudaEvent_t ev_rd = ev_router_done ? ev_router_done : ev_verify_router_done_;
         cudaEvent_t ev_md = ev_moe_done ? ev_moe_done : ev_verify_moe_done_;
@@ -13379,10 +13391,19 @@ bool NemoChonkMoePool::begin_route_and_plan_async(
 
         HF_CUDA_CHECK(cudaEventRecord(ev_rd, compute_stream));
         HF_CUDA_CHECK(cudaStreamWaitEvent(moe_stream, ev_rd, 0));
-        w81_gdp_router::launch_w81_router_topk_and_moe_plan(
-            d_router_logits, d_router_biases, bias_on_logits, routed_scale,
-            d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
-            d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, moe_stream);
+        if (use_wss_fused) {
+            w81_gdp_router::launch_w81_router_topk_and_moe_plan_wss(
+                d_router_logits, d_router_biases, bias_on_logits, routed_scale,
+                d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
+                d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L,
+                wss_phi_row, wss_nu_row, wss_eps, wss_moe_k_min_, wss_moe_latent_dim_, wss_moe_z_sigma_,
+                moe_stream);
+        } else {
+            w81_gdp_router::launch_w81_router_topk_and_moe_plan(
+                d_router_logits, d_router_biases, bias_on_logits, routed_scale,
+                d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
+                d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, moe_stream);
+        }
         HF_CUDA_CHECK(cudaPeekAtLastError());
         launch_exl3_gpu_routed(
             layer_idx, d_x_f32, eff_out, d_topk_ids, d_topk_weights,
@@ -13408,10 +13429,19 @@ bool NemoChonkMoePool::begin_route_and_plan_async(
     const bool do_prerot = fuse_prerot && ((L & 127) == 0) && (partials_bytes >= x_rot_verify_bytes);
     half* d_x_rot = do_prerot ? reinterpret_cast<half*>(ws_base + EXL3_GRP_PLAN_BYTES) : nullptr;
 
-    w81_gdp_router::launch_w81_router_topk_and_moe_plan(
-        d_router_logits, d_router_biases, bias_on_logits, routed_scale,
-        d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
-        d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, compute_stream);
+    if (use_wss_fused) {
+        w81_gdp_router::launch_w81_router_topk_and_moe_plan_wss(
+            d_router_logits, d_router_biases, bias_on_logits, routed_scale,
+            d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
+            d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L,
+            wss_phi_row, wss_nu_row, wss_eps, wss_moe_k_min_, wss_moe_latent_dim_, wss_moe_z_sigma_,
+            compute_stream);
+    } else {
+        w81_gdp_router::launch_w81_router_topk_and_moe_plan(
+            d_router_logits, d_router_biases, bias_on_logits, routed_scale,
+            d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
+            d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, compute_stream);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     exl3_batch_topk_ids_ptr_ = d_topk_ids;

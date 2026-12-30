@@ -930,9 +930,327 @@ static __device__ __forceinline__ void exl3_multi_k4_bf_pp(
 }
 #endif
 
+// ============================================================================
+// Wave-86 Track 1: Bit-exact gfx1100 exl3_multi_splitk_f32_lds<8,*,4> optimizer
+//   1. 16B-aligned padded swizzled s_x ([kt][tid_in_g][SWIZ_M][2], +4 u32 pad -> 0 mod 16):
+//      fixes BF4B's 0x84/0x64/0x44 ds_load_b128 misalignment AND 8-way store conflict (8->2 way),
+//      halving K-loop LDS ops (16 ds_load_2addr_b32 -> 8 ds_load_b128 @ M=4) with 1 v_add_nc_u32/iter.
+//   2. Zero-sched_barrier 4-tile raw_buffer_load_b32 ping-pong (s_clause 0x3, vmcnt(7..4), 2x MLP)
+//      for M=2..4 (auto-falls back to 2-tile if needed for M=5..6 to stay <= 96 VGPR = 16 w/SIMD).
+//   3. Division-free pipelined WHT-in (0 v_rcp_f32/v_mul_hi_u32) + 4-tile prologue prefetch BEFORE
+//      last WHT-in butterfly/ds_store/s_barrier (hides cold DRAM latency behind WHT-in + barrier).
+//   4. Bit-exact SGPR-constant mul1 4b decode (v_sad_u8 / v_pk_fma_f16: 12B -> 8B encoding on gfx11).
+//   5. Release-only split-K arrive (skips GL1/GL0 invalidations on 75%/87.5% non-last CTAs!) +
+//      raw_buffer_load_b128 epilogue with hoisted svh load (no extra epilogue s_barrier).
+//   6. Mode 2 additionally routes GDP 4-out (cum_blk128==144, k_blocks==24, 4b) to k_grid=8
+//      (1,152 CTAs = 3.00 exact waves on 48 WGPs / 96 CUs, 0% tail, s_x=3.5 KiB @ M=4).
+// ============================================================================
+static inline int exl3_multi_w86_opt_mode() noexcept {
+    static const int mode = []() {
+        const char* s = hf::env::get("NEFON_EXL3_MULTI_W86_OPT");
+        if (!s || !s[0]) return 0;
+        const int v = std::atoi(s);
+        return (v < 0) ? 0 : ((v > 2) ? 2 : v);
+    }();
+    return mode;
+}
+
+static inline constexpr int exl3_w86_swiz_m(int M) noexcept {
+    return (M == 3) ? 4 : ((M == 5) ? 6 : M);
+}
+
+static inline constexpr int exl3_w86_swiz_stride_u32(int M) noexcept {
+    // +4 u32 (+16 B) padding keeps every kt_loc 16-byte aligned and cuts WHT-in store bank conflicts 8 -> 2.
+    return 4 * exl3_w86_swiz_m(M) * 2 + 4;
+}
+
+static inline constexpr size_t exl3_w86_smem_bytes(int M, int slice_K) noexcept {
+    return static_cast<size_t>(slice_K >> 4) *
+           static_cast<size_t>(exl3_w86_swiz_stride_u32(M)) * sizeof(uint32_t);
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Bit-exact (0-ULP) gfx1100 4-bit EXL3 mul1 decode keeping ACC (0x64006400) and
+// K_BIAS2 (0xc931c931) in SGPRs so v_sad_u8 and v_pk_fma_f16 encode in 8 B instead of 12 B.
+template <bool H0, bool H1>
+static __device__ __forceinline__ uint32_t dq_w86_pair_u32(
+    uint32_t w0, uint32_t w1,
+    uint32_t s_c_hi, uint32_t s_c_lo, uint32_t s_acc, uint32_t s_ki, uint32_t s_kb
+) {
+#if NEFON_EXL3_OPUS_BIASFREE_GFX11
+    uint32_t r0, r1, x0, x1, h01, out;
+    if constexpr (H0) {
+        asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(r0) : "v"(w0), "s"(s_c_hi));
+        asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(x0) : "v"(w0), "s"(s_c_lo), "v"(r0));
+    } else {
+        asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(r0) : "v"(w0), "s"(s_c_hi));
+        asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(x0) : "v"(w0), "s"(s_c_lo), "v"(r0));
+    }
+    if constexpr (H1) {
+        asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(r1) : "v"(w1), "s"(s_c_hi));
+        asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(x1) : "v"(w1), "s"(s_c_lo), "v"(r1));
+    } else {
+        asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(r1) : "v"(w1), "s"(s_c_hi));
+        asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(x1) : "v"(w1), "s"(s_c_lo), "v"(r1));
+    }
+    asm("v_sad_u8 %0, %1, 0, %2" : "=v"(h01) : "v"(x0), "s"(s_acc));
+    asm("v_sad_hi_u8 %0, %1, 0, %2" : "=v"(h01) : "v"(x1), "v"(h01));
+    asm("v_pk_fma_f16 %0, %1, %2, %3" : "=v"(out) : "v"(h01), "s"(s_ki), "s"(s_kb));
+    return out;
+#else
+    (void)s_c_hi; (void)s_c_lo; (void)s_acc; (void)s_ki; (void)s_kb;
+    const half2 h = decode_mul1_2_u16_hi<H0, H1>(w0, w1);
+    return *reinterpret_cast<const uint32_t*>(&h);
+#endif
+}
+
+static __device__ __forceinline__ uint32_t dq8_w86_bp(uint32_t b, uint32_t bperm_idx) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_ds_bpermute(static_cast<int>(bperm_idx), static_cast<int>(b));
+#else
+    (void)bperm_idx;
+    return b;
+#endif
+}
+
+static __device__ __forceinline__ void dq8_w86_hi_a13(
+    uint32_t b,
+    uint32_t s_c_hi, uint32_t s_c_lo, uint32_t s_acc, uint32_t s_ki, uint32_t s_kb,
+    uint32_t& a1, uint32_t& a3
+) {
+    a1 = dq_w86_pair_u32<false, false>(b >> 12, b >> 8, s_c_hi, s_c_lo, s_acc, s_ki, s_kb);
+    a3 = dq_w86_pair_u32<false, false>(b >> 4, b, s_c_hi, s_c_lo, s_acc, s_ki, s_kb);
+}
+
+static __device__ __forceinline__ void dq8_w86_lo_a02(
+    uint32_t bp, uint32_t b,
+    uint32_t s_c_hi, uint32_t s_c_lo, uint32_t s_acc, uint32_t s_ki, uint32_t s_kb,
+    uint32_t& a0, uint32_t& a2
+) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t s = __builtin_amdgcn_alignbit(bp, b, 20u);
+#else
+    (void)bp;
+    const uint32_t s = b;
+#endif
+    a0 = dq_w86_pair_u32<false, false>(s >> 8, s >> 4, s_c_hi, s_c_lo, s_acc, s_ki, s_kb);
+    a2 = dq_w86_pair_u32<false, true>(s, b, s_c_hi, s_c_lo, s_acc, s_ki, s_kb);
+}
+
+static __device__ __forceinline__ void dq8_mul1_4bit_reg_mma_a_w86(
+    uint32_t b, uint32_t bperm_idx,
+    uint32_t s_c_hi, uint32_t s_c_lo, uint32_t s_acc, uint32_t s_ki, uint32_t s_kb,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t bp = dq8_w86_bp(b, bperm_idx);
+    dq8_w86_hi_a13(b, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a1, a3);
+    dq8_w86_lo_a02(bp, b, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a0, a2);
+}
+
+// Zero-sched_barrier 4-tile / 2-tile raw_buffer_load_b32 ping-pong accepting preloaded tile(s).
+// Uses parallel SGPR offset base (b0..b3 = base + {0, s1, s2, s3}; base += s4) to eliminate
+// serial s_add_i32 chains and preserve s_clause 0x3, plus explicit SoA batch4 ds_bpermute +
+// ds_load_b128 overlap so M=3/4 stay <= 96 VGPR (16 w/SIMD) without collapsing to serial stalls.
+template <bool NT, int BATCH_TILES, typename LoadXFn, typename AccXFn, typename AdvanceXFn>
+static __device__ __forceinline__ void exl3_multi_k4_w86_pp(
+#if EXL3_DEC_HAS_RAW_BUF
+    exl3_dec_buf_rsrc_t rsrc,
+    uint32_t voff_b,
+    uint32_t step_b,
+#else
+    const uint32_t* __restrict__ tile_ptr,
+    size_t kt_stride_u32,
+#endif
+    int n_kt,
+    int lane_id,
+    uint32_t pre0, uint32_t pre1, uint32_t pre2, uint32_t pre3, int n_pre,
+    LoadXFn&& load_x_at,
+    AccXFn&& acc_x,
+    AdvanceXFn&& adv_x
+) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int s_n_kt  = __builtin_amdgcn_readfirstlane(n_kt);
+    const int s_n_pre = __builtin_amdgcn_readfirstlane(n_pre);
+#else
+    const int s_n_kt  = n_kt;
+    const int s_n_pre = n_pre;
+#endif
+#if EXL3_DEC_HAS_RAW_BUF
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t s_step_b = __builtin_amdgcn_readfirstlane(step_b);
+#else
+    const uint32_t s_step_b = step_b;
+#endif
+    const uint32_t s_step_b2 = s_step_b + s_step_b;
+    const uint32_t s_step_b3 = s_step_b2 + s_step_b;
+    const uint32_t s_step_b4 = s_step_b2 + s_step_b2;
+    uint32_t s_soff_base = static_cast<uint32_t>(s_n_pre) * s_step_b;
+    auto load_one = [&]() __attribute__((always_inline)) -> uint32_t {
+        const uint32_t off = s_soff_base;
+        s_soff_base += s_step_b;
+        return exl3_dec_buf_load_u32<NT>(rsrc, voff_b, off);
+    };
+    auto load_pair = [&](uint32_t& out0, uint32_t& out1) __attribute__((always_inline)) {
+        const uint32_t b0 = s_soff_base;
+        const uint32_t b1 = b0 + s_step_b;
+        s_soff_base = b0 + s_step_b2;
+        out0 = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, b0);
+        out1 = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, b1);
+    };
+    auto load_quad = [&](uint32_t& out0, uint32_t& out1, uint32_t& out2, uint32_t& out3) __attribute__((always_inline)) {
+        const uint32_t b0 = s_soff_base;
+        const uint32_t b1 = b0 + s_step_b;
+        const uint32_t b2 = b0 + s_step_b2;
+        const uint32_t b3 = b0 + s_step_b3;
+        s_soff_base = b0 + s_step_b4;
+        out0 = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, b0);
+        out1 = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, b1);
+        out2 = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, b2);
+        out3 = exl3_dec_buf_load_u32<NT>(rsrc, voff_b, b3);
+    };
+#else
+    exl3_dec_sgpr_u32 tpg = exl3_dec_to_sgpr_u32(tile_ptr) + static_cast<size_t>(s_n_pre) * kt_stride_u32;
+    const uint32_t lane_off = static_cast<uint32_t>(lane_id);
+    auto load_one = [&]() __attribute__((always_inline)) -> uint32_t {
+        const uint32_t v = ld_weight<NT>(tpg + lane_off);
+        tpg += kt_stride_u32;
+        return v;
+    };
+    auto load_pair = [&](uint32_t& out0, uint32_t& out1) __attribute__((always_inline)) {
+        out0 = load_one(); out1 = load_one();
+    };
+    auto load_quad = [&](uint32_t& out0, uint32_t& out1, uint32_t& out2, uint32_t& out3) __attribute__((always_inline)) {
+        out0 = load_one(); out1 = load_one(); out2 = load_one(); out3 = load_one();
+    };
+#endif
+    const uint32_t bperm_idx = static_cast<uint32_t>((lane_id + 31) & 31) << 2;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t s_c_hi = __builtin_amdgcn_readfirstlane(0x83DC0000u);
+    const uint32_t s_c_lo = __builtin_amdgcn_readfirstlane(0xD12Du);
+    const uint32_t s_acc  = __builtin_amdgcn_readfirstlane(EXL3_MUL1_ACC_PACKED);
+    const uint32_t s_ki   = __builtin_amdgcn_readfirstlane(EXL3_MUL1_KINV2);
+    const uint32_t s_kb   = __builtin_amdgcn_readfirstlane(EXL3_MUL1_KBIAS2);
+#else
+    const uint32_t s_c_hi = 0x83DC0000u, s_c_lo = 0xD12Du, s_acc = EXL3_MUL1_ACC_PACKED;
+    const uint32_t s_ki = EXL3_MUL1_KINV2, s_kb = EXL3_MUL1_KBIAS2;
+#endif
+    auto dec_and_step_one = [&](uint32_t w) __attribute__((always_inline)) {
+        uint32_t a0, a1, a2, a3;
+        const auto xv = load_x_at(0);
+        dq8_mul1_4bit_reg_mma_a_w86(w, bperm_idx, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a0, a1, a2, a3);
+        acc_x(xv, a0, a1, a2, a3);
+        adv_x(1);
+    };
+    auto dec_and_step_quad = [&](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) __attribute__((always_inline)) {
+        const uint32_t bp0 = dq8_w86_bp(w0, bperm_idx);
+        const uint32_t bp1 = dq8_w86_bp(w1, bperm_idx);
+        const uint32_t bp2 = dq8_w86_bp(w2, bperm_idx);
+        const uint32_t bp3 = dq8_w86_bp(w3, bperm_idx);
+        const auto x0 = load_x_at(0);
+        const auto x1 = load_x_at(1);
+        uint32_t a1_0, a3_0, a1_1, a3_1, a0_0, a2_0, a0_1, a2_1;
+        dq8_w86_hi_a13(w0, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a1_0, a3_0);
+        dq8_w86_hi_a13(w1, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a1_1, a3_1);
+        dq8_w86_lo_a02(bp0, w0, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a0_0, a2_0);
+        dq8_w86_lo_a02(bp1, w1, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a0_1, a2_1);
+        acc_x(x0, a0_0, a1_0, a2_0, a3_0);
+        const auto x2 = load_x_at(2);
+        const auto x3 = load_x_at(3);
+        uint32_t a1_2, a3_2, a1_3, a3_3, a0_2, a2_2, a0_3, a2_3;
+        dq8_w86_hi_a13(w2, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a1_2, a3_2);
+        dq8_w86_hi_a13(w3, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a1_3, a3_3);
+        acc_x(x1, a0_1, a1_1, a2_1, a3_1);
+        dq8_w86_lo_a02(bp2, w2, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a0_2, a2_2);
+        dq8_w86_lo_a02(bp3, w3, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a0_3, a2_3);
+        acc_x(x2, a0_2, a1_2, a2_2, a3_2);
+        acc_x(x3, a0_3, a1_3, a2_3, a3_3);
+        adv_x(4);
+    };
+    auto dec_and_step_pair = [&](uint32_t w0, uint32_t w1) __attribute__((always_inline)) {
+        const uint32_t bp0 = dq8_w86_bp(w0, bperm_idx);
+        const uint32_t bp1 = dq8_w86_bp(w1, bperm_idx);
+        const auto x0 = load_x_at(0);
+        const auto x1 = load_x_at(1);
+        uint32_t a1_0, a3_0, a1_1, a3_1, a0_0, a2_0, a0_1, a2_1;
+        dq8_w86_hi_a13(w0, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a1_0, a3_0);
+        dq8_w86_hi_a13(w1, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a1_1, a3_1);
+        dq8_w86_lo_a02(bp0, w0, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a0_0, a2_0);
+        dq8_w86_lo_a02(bp1, w1, s_c_hi, s_c_lo, s_acc, s_ki, s_kb, a0_1, a2_1);
+        acc_x(x0, a0_0, a1_0, a2_0, a3_0);
+        acc_x(x1, a0_1, a1_1, a2_1, a3_1);
+        adv_x(2);
+    };
+    if constexpr (BATCH_TILES == 4) {
+        if (s_n_kt >= 8) {
+            uint32_t w0 = pre0;
+            uint32_t w1 = (s_n_pre >= 4) ? pre1 : load_one();
+            uint32_t w2 = (s_n_pre >= 4) ? pre2 : load_one();
+            uint32_t w3 = (s_n_pre >= 4) ? pre3 : load_one();
+            int kt = 0;
+            for (; kt + 11 < s_n_kt; kt += 8) {
+                uint32_t v0, v1, v2, v3;
+                load_quad(v0, v1, v2, v3);
+                dec_and_step_quad(w0, w1, w2, w3);
+                load_quad(w0, w1, w2, w3);
+                dec_and_step_quad(v0, v1, v2, v3);
+            }
+            if (kt + 7 < s_n_kt) {
+                uint32_t v0, v1, v2, v3;
+                load_quad(v0, v1, v2, v3);
+                dec_and_step_quad(w0, w1, w2, w3);
+                dec_and_step_quad(v0, v1, v2, v3);
+                kt += 8;
+            } else {
+                dec_and_step_quad(w0, w1, w2, w3);
+                kt += 4;
+            }
+            #pragma unroll 1
+            for (; kt < s_n_kt; ++kt) dec_and_step_one(load_one());
+            return;
+        }
+    } else if constexpr (BATCH_TILES == 2) {
+        if (s_n_kt >= 4) {
+            uint32_t w0 = pre0;
+            uint32_t w1 = (s_n_pre >= 2) ? pre1 : load_one();
+            int kt = 0;
+            for (; kt + 5 < s_n_kt; kt += 4) {
+                uint32_t v0, v1;
+                load_pair(v0, v1);
+                dec_and_step_pair(w0, w1);
+                load_pair(w0, w1);
+                dec_and_step_pair(v0, v1);
+            }
+            if (kt + 3 < s_n_kt) {
+                uint32_t v0, v1;
+                load_pair(v0, v1);
+                dec_and_step_pair(w0, w1);
+                dec_and_step_pair(v0, v1);
+                kt += 4;
+            } else {
+                dec_and_step_pair(w0, w1);
+                kt += 2;
+            }
+            #pragma unroll 1
+            for (; kt < s_n_kt; ++kt) dec_and_step_one(load_one());
+            return;
+        }
+    }
+    #pragma unroll 1
+    for (int kt = 0; kt < s_n_kt; ++kt) {
+        uint32_t w;
+        if (kt == 0) w = pre0;
+        else if (kt == 1 && s_n_pre >= 2) w = pre1;
+        else if (kt == 2 && s_n_pre >= 4) w = pre2;
+        else if (kt == 3 && s_n_pre >= 4) w = pre3;
+        else w = load_one();
+        dec_and_step_one(w);
+    }
+}
+#endif
+
 // Multi-Output Split-K with Per-Split LDS-WHT-in (or PREROT_IN shared-x pre-rotated input)
-// (+ optional Deterministic Last-CTA Epilogue, y_row_stride, and W74 bias-free 4b swizzled s_x!)
-template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false, bool BIASFREE_4B = false, bool OPT1 = false, bool W85_PIPE = false>
+// (+ optional Deterministic Last-CTA Epilogue, y_row_stride, W74 bias-free 4b swizzled s_x, W85 split-K pipe, and W86 opt!)
+template <int NW_CTA, bool M_EQ_1, int BITS, bool NT, bool FUSED_REDUCE, int HIP_M_CAP = 0, bool PREROT_IN = false, bool BIASFREE_4B = false, bool OPT1 = false, bool W85_PIPE = false, bool W86_OPT = false>
 __global__ __launch_bounds__(NW_CTA * 32)
 void exl3_multi_splitk_f32_lds_kernel(
     const float* __restrict__ x_f32, // [M, K] (when !PREROT_IN) or half [count, M, K] (when PREROT_IN)
@@ -949,12 +1267,18 @@ void exl3_multi_splitk_f32_lds_kernel(
     static_assert(!OPT1 || (!BIASFREE_4B && NW_CTA == 8 && !M_EQ_1 && (BITS == 4 || BITS == 5 || BITS == 8) &&
                             FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
                   "OPT1 requires !BIASFREE_4B (W79B regression guard), NW_CTA=8, BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
+    static_assert(!(W85_PIPE && W86_OPT),
+                  "W85_PIPE and W86_OPT are mutually exclusive");
     static_assert(!W85_PIPE || (!OPT1 && !BIASFREE_4B && NW_CTA == 8 && !M_EQ_1 && (BITS == 4 || BITS == 5 || BITS == 8) &&
                                 FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
                   "W85_PIPE requires !OPT1, !BIASFREE_4B, NW_CTA=8, BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
+    static_assert(!W86_OPT || (!W85_PIPE && !BIASFREE_4B && !OPT1 && NW_CTA == 8 && !M_EQ_1 && !PREROT_IN && BITS == 4 &&
+                               FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
+                  "W86_OPT requires !W85_PIPE, !BIASFREE_4B, !OPT1, NW_CTA=8, !PREROT_IN, BITS=4, FUSED_REDUCE, HIP_M_CAP in 2..6");
     constexpr int BF_M = BIASFREE_4B ? HIP_M_CAP : 1;
     constexpr int SWIZ_M = (HIP_M_CAP == 3) ? 4 : ((HIP_M_CAP == 5) ? 6 : HIP_M_CAP);
-    extern __shared__ half s_x[]; // [M * slice_K] (or swizzled [n_kt_slice][4][SWIZ_M][2] u32 when BIASFREE_4B)
+    constexpr int W86_STRIDE_U32 = 4 * SWIZ_M * 2 + 4;
+    extern __shared__ __align__(16) half s_x[]; // 16B-aligned for W86_OPT ds_load_b128!
     __shared__ float s_xsum_w[BF_M][NW_CTA];
     constexpr int TILE_U32 = exl3_tile_u32(BITS);
     const int g_cta = blockIdx.x;
@@ -981,7 +1305,136 @@ void exl3_multi_splitk_f32_lds_kernel(
     const int n_kt_slice     = kb_per << 3;
 
     const int total_in_blks = (M_EQ_1 ? 1 : M) * kb_per;
-    if constexpr (BIASFREE_4B) {
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(exl3_as_global(args.trellis[p]));
+    const size_t kt_stride_u32  = static_cast<size_t>(n_tiles_p) * TILE_U32;
+    const uint32_t* tile_ptr    = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_p + n_tile) * TILE_U32;
+
+#if defined(__HIP_PLATFORM_AMD__)
+    Exl3HipPrefetch0<BITS> pre0{};
+    uint32_t w86_p0 = 0u, w86_p1 = 0u, w86_p2 = 0u, w86_p3 = 0u;
+    int w86_npre = 0;
+#if EXL3_DEC_HAS_RAW_BUF
+    uint32_t w86_voff_b = 0u, w86_step_b = 0u;
+#endif
+#endif
+
+    if constexpr (W86_OPT) {
+        // Division-free incremental (m, lkb) stepper + 1-deep pipelined (x, suh) loads +
+        // W86_BT-tile raw_buffer_load_b32 prologue prefetch overlapped with final WHT-in butterfly & barrier.
+        // Force warp-uniform SGPR scalars so LLVM emits s_cbranch_scc* (zero exec_lo save/restore).
+        // Avoid [&]-capturing lambdas across branches so all values stay in SSA registers (0 B scratch).
+        constexpr int W86_BT = (HIP_M_CAP <= 4) ? 4 : 2;
+        uint32_t* s_swiz = reinterpret_cast<uint32_t*>(s_x);
+        const half* suh_p = exl3_as_global(args.suh[p]);
+        const int j  = lane_id & 3;
+        const int t0 = (j & 1) << 1;
+        const int h  = j >> 1;
+        const int kt_in_kb = lane_id >> 2;
+        const int col_off  = lane_id << 2;
+#if defined(__HIP_DEVICE_COMPILE__)
+        const int w86_wid    = __builtin_amdgcn_readfirstlane(warp_id);
+        const int w86_kb_per = __builtin_amdgcn_readfirstlane(kb_per);
+        const int w86_n_kt   = __builtin_amdgcn_readfirstlane(n_kt_slice);
+#else
+        const int w86_wid = warp_id, w86_kb_per = kb_per, w86_n_kt = n_kt_slice;
+#endif
+        int m = 0, lkb = w86_wid;
+        while (m < M && lkb >= w86_kb_per) { lkb -= w86_kb_per; ++m; }
+
+#if defined(__HIP_PLATFORM_AMD__) && EXL3_DEC_HAS_RAW_BUF
+        const exl3_dec_buf_rsrc_t w86_rsrc = exl3_dec_make_rsrc(tile_ptr);
+        w86_voff_b = static_cast<uint32_t>(lane_id) << 2;
+        w86_step_b = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t)));
+        w86_npre = (w86_n_kt >= W86_BT) ? W86_BT : ((w86_n_kt > 0) ? 1 : 0);
+#endif
+        if (m < M) {
+            int g_col = ((kb_start + lkb) << 7) + col_off;
+            float4 cur_xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + g_col);
+            uint2  cur_sv = __ldg(reinterpret_cast<const uint2*>(suh_p + g_col));
+            for (;;) {
+                int nlkb = lkb + NW_CTA, nm = m;
+                while (nm < M && nlkb >= w86_kb_per) { nlkb -= w86_kb_per; ++nm; }
+                const bool has_next = (nm < M);
+                float4 nxt_xf{};
+                uint2  nxt_sv{};
+                if (has_next) {
+                    const int ng_col = ((kb_start + nlkb) << 7) + col_off;
+                    nxt_xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(nm) * K + ng_col);
+                    nxt_sv = __ldg(reinterpret_cast<const uint2*>(suh_p + ng_col));
+                } else {
+#if defined(__HIP_PLATFORM_AMD__) && EXL3_DEC_HAS_RAW_BUF
+                    // Issue cold DRAM weight tile burst AFTER final (x, suh) loads (FIFO vmcnt safety)
+                    // and BEFORE final WHT-in butterfly + ds_store + s_barrier!
+                    if constexpr (W86_BT == 4) {
+                        if (w86_n_kt >= 4) {
+                            const uint32_t s1 = w86_step_b;
+                            const uint32_t s2 = s1 + w86_step_b;
+                            const uint32_t s3 = s2 + w86_step_b;
+                            w86_p0 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, 0u);
+                            w86_p1 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, s1);
+                            w86_p2 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, s2);
+                            w86_p3 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, s3);
+                        } else if (w86_n_kt > 0) {
+                            w86_p0 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, 0u);
+                        }
+                    } else {
+                        if (w86_n_kt >= 2) {
+                            w86_p0 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, 0u);
+                            w86_p1 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, w86_step_b);
+                        } else if (w86_n_kt > 0) {
+                            w86_p0 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, 0u);
+                        }
+                    }
+#endif
+                }
+                const half2 s0 = *reinterpret_cast<const half2*>(&cur_sv.x);
+                const half2 s1 = *reinterpret_cast<const half2*>(&cur_sv.y);
+                float v0 = cur_xf.x * __low2float(s0);
+                float v1 = cur_xf.y * __high2float(s0);
+                float v2 = cur_xf.z * __low2float(s1);
+                float v3 = cur_xf.w * __high2float(s1);
+                wht128_warp_f32(v0, v1, v2, v3, lane_id);
+                const half2 o0 = __floats2half2_rn(v0, v1);
+                const half2 o1 = __floats2half2_rn(v2, v3);
+                const int kt_loc = (lkb << 3) + kt_in_kb;
+                const size_t base0 = static_cast<size_t>(kt_loc) * W86_STRIDE_U32 +
+                                     static_cast<size_t>(t0 * SWIZ_M + m) * 2u + static_cast<size_t>(h);
+                s_swiz[base0] = *reinterpret_cast<const uint32_t*>(&o0);
+                s_swiz[base0 + static_cast<size_t>(SWIZ_M) * 2u] = *reinterpret_cast<const uint32_t*>(&o1);
+                if (!has_next) break;
+                m = nm; lkb = nlkb; cur_xf = nxt_xf; cur_sv = nxt_sv;
+            }
+        } else {
+#if defined(__HIP_PLATFORM_AMD__) && EXL3_DEC_HAS_RAW_BUF
+            if constexpr (W86_BT == 4) {
+                if (w86_n_kt >= 4) {
+                    const uint32_t s1 = w86_step_b;
+                    const uint32_t s2 = s1 + w86_step_b;
+                    const uint32_t s3 = s2 + w86_step_b;
+                    w86_p0 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, 0u);
+                    w86_p1 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, s1);
+                    w86_p2 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, s2);
+                    w86_p3 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, s3);
+                } else if (w86_n_kt > 0) {
+                    w86_p0 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, 0u);
+                }
+            } else {
+                if (w86_n_kt >= 2) {
+                    w86_p0 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, 0u);
+                    w86_p1 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, w86_step_b);
+                } else if (w86_n_kt > 0) {
+                    w86_p0 = exl3_dec_buf_load_u32<NT>(w86_rsrc, w86_voff_b, 0u);
+                }
+            }
+#endif
+        }
+#if defined(__HIP_PLATFORM_AMD__) && !EXL3_DEC_HAS_RAW_BUF
+        if (w86_n_kt > 0) {
+            w86_p0 = ld_weight<NT>(exl3_dec_to_sgpr_u32(tile_ptr) + static_cast<uint32_t>(lane_id));
+            w86_npre = 1;
+        }
+#endif
+    } else if constexpr (BIASFREE_4B) {
         float xsum_acc[BF_M];
         #pragma unroll
         for (int mm = 0; mm < BF_M; ++mm) xsum_acc[mm] = 0.0f;
@@ -1061,15 +1514,11 @@ void exl3_multi_splitk_f32_lds_kernel(
                 __ldg(reinterpret_cast<const uint2*>(x_rot_p + static_cast<size_t>(m) * K + g_col));
         }
     }
-    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(exl3_as_global(args.trellis[p]));
-    const size_t kt_stride_u32  = static_cast<size_t>(n_tiles_p) * TILE_U32;
-    const uint32_t* tile_ptr    = trellis_u32 + (static_cast<size_t>(k_start) * n_tiles_p + n_tile) * TILE_U32;
 
     Dq5LaneMeta m5(lane_id);
     Dq6LaneMeta m6(lane_id);
 #if defined(__HIP_PLATFORM_AMD__)
-    Exl3HipPrefetch0<BITS> pre0{};
-    if constexpr (M_EQ_1 || HIP_M_CAP > 0) {
+    if constexpr (!W86_OPT && (M_EQ_1 || HIP_M_CAP > 0)) {
         if (n_kt_slice > 0) pre0 = exl3_hip_prefetch_tile0<BITS, NT>(tile_ptr, lane_id, m5, m6);
     }
 #endif
@@ -1113,7 +1562,76 @@ void exl3_multi_splitk_f32_lds_kernel(
             float rd0[HIP_M_CAP], rd2[HIP_M_CAP];
             #pragma unroll
             for (int r = 0; r < HIP_M_CAP; ++r) { rd0[r] = 0.0f; rd2[r] = 0.0f; }
-            if constexpr (BIASFREE_4B) {
+            if constexpr (W86_OPT) {
+                if (n_kt_slice > 0) {
+                    const uint32_t* x_swiz_cur =
+                        reinterpret_cast<const uint32_t*>(s_x) + static_cast<size_t>(tid_in_g) * (SWIZ_M * 2);
+                    struct W86XTile { uint4 a; uint4 b; uint4 c; };
+                    auto load_x_w86 = [&](int dt) __attribute__((always_inline)) -> W86XTile {
+                        const uint32_t* p = x_swiz_cur + static_cast<size_t>(dt) * W86_STRIDE_U32;
+                        W86XTile x{};
+                        x.a = *reinterpret_cast<const uint4*>(p);
+                        if constexpr (HIP_M_CAP == 3) {
+                            const uint2 v2 = *reinterpret_cast<const uint2*>(p + 4);
+                            x.b = make_uint4(v2.x, v2.y, 0u, 0u);
+                        } else if constexpr (HIP_M_CAP == 4) {
+                            x.b = *reinterpret_cast<const uint4*>(p + 4);
+                        } else if constexpr (HIP_M_CAP == 5) {
+                            x.b = *reinterpret_cast<const uint4*>(p + 4);
+                            const uint2 v4 = *reinterpret_cast<const uint2*>(p + 8);
+                            x.c = make_uint4(v4.x, v4.y, 0u, 0u);
+                        } else if constexpr (HIP_M_CAP == 6) {
+                            x.b = *reinterpret_cast<const uint4*>(p + 4);
+                            x.c = *reinterpret_cast<const uint4*>(p + 8);
+                        }
+                        return x;
+                    };
+                    auto acc_x_w86 = [&](const W86XTile& xv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) __attribute__((always_inline)) {
+                        rd0[0] = dot2_f16_acc(a0, xv.a.x, dot2_f16_acc(a2, xv.a.y, rd0[0]));
+                        rd2[0] = dot2_f16_acc(a1, xv.a.x, dot2_f16_acc(a3, xv.a.y, rd2[0]));
+                        rd0[1] = dot2_f16_acc(a0, xv.a.z, dot2_f16_acc(a2, xv.a.w, rd0[1]));
+                        rd2[1] = dot2_f16_acc(a1, xv.a.z, dot2_f16_acc(a3, xv.a.w, rd2[1]));
+                        if constexpr (HIP_M_CAP >= 3) {
+                            rd0[2] = dot2_f16_acc(a0, xv.b.x, dot2_f16_acc(a2, xv.b.y, rd0[2]));
+                            rd2[2] = dot2_f16_acc(a1, xv.b.x, dot2_f16_acc(a3, xv.b.y, rd2[2]));
+                        }
+                        if constexpr (HIP_M_CAP >= 4) {
+                            rd0[3] = dot2_f16_acc(a0, xv.b.z, dot2_f16_acc(a2, xv.b.w, rd0[3]));
+                            rd2[3] = dot2_f16_acc(a1, xv.b.z, dot2_f16_acc(a3, xv.b.w, rd2[3]));
+                        }
+                        if constexpr (HIP_M_CAP >= 5) {
+                            rd0[4] = dot2_f16_acc(a0, xv.c.x, dot2_f16_acc(a2, xv.c.y, rd0[4]));
+                            rd2[4] = dot2_f16_acc(a1, xv.c.x, dot2_f16_acc(a3, xv.c.y, rd2[4]));
+                        }
+                        if constexpr (HIP_M_CAP >= 6) {
+                            rd0[5] = dot2_f16_acc(a0, xv.c.z, dot2_f16_acc(a2, xv.c.w, rd0[5]));
+                            rd2[5] = dot2_f16_acc(a1, xv.c.z, dot2_f16_acc(a3, xv.c.w, rd2[5]));
+                        }
+                    };
+                    auto adv_x_w86 = [&](int dt) __attribute__((always_inline)) {
+                        x_swiz_cur += static_cast<size_t>(dt) * W86_STRIDE_U32;
+                    };
+                    // 4-tile zero-sched_barrier ping-pong for M=2..4; 2-tile for M=5..6 (holds <= 96 VGPR = 16 w/SIMD).
+#if EXL3_DEC_HAS_RAW_BUF
+                    const exl3_dec_buf_rsrc_t w86_rsrc_k = exl3_dec_make_rsrc(tile_ptr);
+#endif
+                    exl3_multi_k4_w86_pp<NT, (HIP_M_CAP <= 4) ? 4 : 2>(
+#if EXL3_DEC_HAS_RAW_BUF
+                        w86_rsrc_k, w86_voff_b, w86_step_b,
+#else
+                        tile_ptr, kt_stride_u32,
+#endif
+                        n_kt_slice, lane_id, w86_p0, w86_p1, w86_p2, w86_p3, w86_npre,
+                        load_x_w86, acc_x_w86, adv_x_w86);
+                    #pragma unroll
+                    for (int r = 0; r < HIP_M_CAP; ++r) {
+                        if (r < M) {
+                            rd0[r] += __shfl_xor(rd0[r], 1, 32); rd0[r] += __shfl_xor(rd0[r], 2, 32);
+                            rd2[r] += __shfl_xor(rd2[r], 1, 32); rd2[r] += __shfl_xor(rd2[r], 2, 32);
+                        }
+                    }
+                }
+            } else if constexpr (BIASFREE_4B) {
                 if (n_kt_slice > 0) {
                     const uint32_t* x_swiz_cur =
                         reinterpret_cast<const uint32_t*>(s_x) + static_cast<size_t>(tid_in_g) * (SWIZ_M * 2);
@@ -1303,7 +1821,18 @@ void exl3_multi_splitk_f32_lds_kernel(
     if constexpr (!FUSED_REDUCE) {
         return;
     } else {
-        __syncthreads();
+        if constexpr (W86_OPT) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+            // Drain all waves' global partial stores to GL2 (vscnt==0) and synchronize LDS
+            // without emitting buffer_gl0_inv on non-winning CTAs (75% @ k_grid=4, 87.5% @ k_grid=8).
+            // Winning CTA executes exl3_epilogue_acquire_fence() (GL1+GL0 inv) after `if (!s_is_last) return;`.
+            asm volatile("s_waitcnt_vscnt null, 0x0\n\ts_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+            __syncthreads();
+#endif
+        } else {
+            __syncthreads();
+        }
         __shared__ int s_is_last;
         if (k_grid == 1) {
             if (threadIdx.x == 0) s_is_last = 1;
@@ -1321,7 +1850,11 @@ void exl3_multi_splitk_f32_lds_kernel(
                     }
                 }
             }
-            s_is_last = exl3_splitk_arrive_last(g_cta, k_grid, done_bank);
+            if constexpr (W86_OPT) {
+                s_is_last = exl3_splitk_arrive_last_rel(g_cta, k_grid, done_bank);
+            } else {
+                s_is_last = exl3_splitk_arrive_last(g_cta, k_grid, done_bank);
+            }
         }
         exl3_lds_sync();
         if (!s_is_last) return;
@@ -1332,6 +1865,39 @@ void exl3_multi_splitk_f32_lds_kernel(
         const size_t ks_stride = static_cast<size_t>(M) * args.total_N;
         const int row_stride = (args.y_row_stride[p] > 0) ? args.y_row_stride[p] : args.out_n[p];
         const uint2 sv = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.svh[p]) + local_col));
+
+#if defined(__HIP_PLATFORM_AMD__)
+        if constexpr (W86_OPT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            const int w86_epi_wid = __builtin_amdgcn_readfirstlane(warp_id);
+#else
+            const int w86_epi_wid = warp_id;
+#endif
+            for (int m = w86_epi_wid; m < M; m += NW_CTA) {
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                const float* pp_row = partials + static_cast<size_t>(m) * args.total_N + (args.n_off[p] + (local_cta << 7));
+                // in_order=true keeps exact sequential 0..k_grid-1 accumulation (0-ULP vs baseline).
+                exl3_accum_partials_range<true>(pp_row, static_cast<uint32_t>(lane_id) << 4, ks_stride, 0, k_grid, true, v0, v1, v2, v3);
+                wht128_warp_f32(v0, v1, v2, v3, lane_id);
+                const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+                const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+                v0 *= __low2float(s0); v1 *= __high2float(s0); v2 *= __low2float(s1); v3 *= __high2float(s1);
+                const size_t out_base = static_cast<size_t>(m) * row_stride + local_col;
+                if (args.y_f32[p] != nullptr) {
+                    *reinterpret_cast<float4*>(args.y_f32[p] + out_base) = make_float4(v0, v1, v2, v3);
+                }
+                if (args.y_f16[p] != nullptr) {
+                    uint2 o;
+                    const half2 h0 = __floats2half2_rn(v0, v1);
+                    const half2 h1 = __floats2half2_rn(v2, v3);
+                    o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                    o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                    *reinterpret_cast<uint2*>(args.y_f16[p] + out_base) = o;
+                }
+            }
+            return;
+        }
+#endif
         const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
         const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
         const float sf0 = __low2float(s0), sf1 = __high2float(s0), sf2 = __low2float(s1), sf3 = __high2float(s1);
@@ -2123,10 +2689,18 @@ void launch_exl3_multi_linear_f32(
         const bool gdp_kg_eligible =
             fused_reduce && env_multi_target <= 0 && env_multi_kg2 > 0 &&
             cum_blk128 == 144 && all_n_128 && (k_blocks % 2) == 0;
+        const int w86_mode = exl3_multi_w86_opt_mode();
+        const bool gdp_w86_kg8_eligible =
+            fused_reduce && env_multi_target <= 0 && env_multi_kg2 <= 0 &&
+            w86_mode >= 2 && base_bits == 4 && cum_blk128 == 144 && all_n_128 &&
+            k_blocks == 24 && use_hip_dot2 && M >= 2 && M <= 6 && (8 <= max_kg_mem);
         int k_grid              = pick_exl3_kblk_divisor(
             base_ctas, k_blocks, target_ctas, std::min({32, max_kg_mem, wave_kg_cap}), no_overshoot);
         k_grid                  = exl3_bump_kgrid_for_smem(
             k_grid, k_blocks, M, std::min(32, max_kg_mem), smem_cap);
+        if (gdp_w86_kg8_eligible) {
+            k_grid = 8; // 144 * 8 = 1,152 CTAs = 24 CTAs/WGP = 3.00 exact waves on gfx1100 (0% tail)!
+        }
         const bool m56_fast = hf::m56::m56_fast_path_enabled();
         bool force_gdp_kg1 = false;
         size_t eff_smem_cap = smem_cap;
@@ -2191,7 +2765,19 @@ void launch_exl3_multi_linear_f32(
                 use_hip_dot2 && hf::m56::exl3_multi_bf4b_m_eligible(M, m56_fast) &&
                 (k_blocks % k_grid) == 0 &&
                 smem_x_bf <= eff_smem_cap;
-            const size_t smem_x_launch = use_biasfree_4b ? smem_x_bf : smem_x;
+#if defined(__HIP_PLATFORM_AMD__)
+            const size_t smem_x_w86 = exl3_w86_smem_bytes(M, slice_K);
+            const bool use_w86_opt =
+                (w86_mode > 0) && !use_biasfree_4b && !exl3_splitk_opt1_enabled() &&
+                fused_reduce && !launch_prerot && base_bits == 4 &&
+                use_hip_dot2 && M >= 2 && M <= 6 &&
+                (k_blocks % k_grid) == 0 &&
+                smem_x_w86 <= eff_smem_cap;
+#else
+            const size_t smem_x_w86 = 0ULL;
+            const bool use_w86_opt = false;
+#endif
+            const size_t smem_x_launch = use_biasfree_4b ? smem_x_bf : (use_w86_opt ? smem_x_w86 : smem_x);
             const size_t xsum_tail_floats = use_biasfree_4b
                 ? (static_cast<size_t>(base_ctas) * static_cast<size_t>(k_grid) * static_cast<size_t>(M))
                 : 0ULL;
@@ -2234,6 +2820,27 @@ void launch_exl3_multi_linear_f32(
                 HF_CUDA_CHECK(cudaPeekAtLastError());
                 return;
             }
+#if defined(__HIP_PLATFORM_AMD__)
+            if (use_w86_opt) {
+                auto launch_w86 = [&]<bool NT>() {
+                    if (M == 2) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 2, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 2, k_grid, d_early_stop, done_bank);
+                    } else if (M == 3) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 3, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 3, k_grid, d_early_stop, done_bank);
+                    } else if (M == 4) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 4, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 4, k_grid, d_early_stop, done_bank);
+                    } else if (M == 5) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 5, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 5, k_grid, d_early_stop, done_bank);
+                    } else {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 6, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 6, k_grid, d_early_stop, done_bank);
+                    }
+                };
+                if (nt) launch_w86.template operator()<true>();
+                else    launch_w86.template operator()<false>();
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+                return;
+            }
+#endif
             auto launch_m = [&]<bool NT>() {
                 exl3_dispatch_bits_verify(base_bits, [&]<int B>() {
                     if (fused_reduce) {

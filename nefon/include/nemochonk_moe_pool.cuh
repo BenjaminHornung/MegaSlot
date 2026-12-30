@@ -223,6 +223,30 @@ public:
         cudaEvent_t ev_moe_done = nullptr,
         const int32_t* d_early_stop = nullptr);
 
+    // Wave-87 Track 1 (WSS-MoE): non-owning device table pointers (allocated outside StaticGpuArena).
+    // Passing nullptr / false restores 100% legacy dispatch with zero overhead.
+    void set_wss_moe_config(
+        const half* d_phi_fp16,
+        const half* d_nu_fp16,
+        int num_layers,
+        int num_experts,
+        bool singleton_prune,
+        float singleton_eps,
+        int k_min,
+        int latent_dim,
+        float z_sigma) noexcept
+    {
+        d_wss_moe_phi_fp16_ = d_phi_fp16;
+        d_wss_moe_nu_fp16_ = d_nu_fp16;
+        wss_moe_num_layers_ = num_layers;
+        wss_moe_num_experts_ = num_experts;
+        wss_moe_singleton_prune_ = singleton_prune;
+        wss_moe_singleton_eps_ = singleton_eps;
+        wss_moe_k_min_ = k_min;
+        wss_moe_latent_dim_ = latent_dim;
+        wss_moe_z_sigma_ = z_sigma;
+    }
+
     // Zero-alias concurrent verify-only MoE workspace (disjoint from d_exl3_ws_ / d_shared_big_ / d_scratch_bf16_).
     // All sub-regions are 256-byte aligned and packed inside one out-of-arena device allocation.
     static constexpr size_t kVerifyOverlapPlanBytes = 16384ULL;
@@ -874,6 +898,17 @@ private:
     bool exl3_batch_prerot_prebuilt_ = false;
     int exl3_batch_plan_layer_ = -1;
     int exl3_batch_plan_m_ = 0;
+
+    // Wave-87 Track 1 (WSS-MoE): non-owning device config (0 B owned VRAM, 0 overhead when off).
+    const half* d_wss_moe_phi_fp16_ = nullptr;
+    const half* d_wss_moe_nu_fp16_ = nullptr;
+    int wss_moe_num_layers_ = 0;
+    int wss_moe_num_experts_ = 0;
+    bool wss_moe_singleton_prune_ = false;
+    float wss_moe_singleton_eps_ = 0.0f;
+    int wss_moe_k_min_ = 4;
+    int wss_moe_latent_dim_ = 768;
+    float wss_moe_z_sigma_ = 3.5f;
     int32_t* d_exl3_tok_idx_ = nullptr;
     float* d_exl3_tok_w_ = nullptr;
     uint8_t* d_exl3_stage_ = nullptr;

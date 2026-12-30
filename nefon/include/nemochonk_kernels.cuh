@@ -694,6 +694,15 @@ inline constexpr GdpDeltaLogLayout compute_gdp_deltalog_layout(int H_V, int DK, 
     return l;
 }
 
+// Wave-88 T2: optional breaker-gated GDP-Spectral-Anchor arguments (nullptr = 0-ULP legacy path).
+struct GdpSpectralAnchorArgs {
+    const uint32_t* d_flag = nullptr; // 4 B device trigger (0 = disarmed, !=0 = active pulse)
+    const uint32_t* d_mask = nullptr; // packed bitmask (24 uint32_t = 96 B for Core v7 32x24)
+    int mask_words = 0;               // bounds guard for d_mask
+    int layer_idx = -1;               // GDP ordinal [0..num_gdp_layers-1]
+    float alpha_damp = 0.95f;         // clamped [0.5, 1.0]
+};
+
 // Fused GDP decode chain (conv1d_silu_k4 + compute_gates + recurrence_h3 [+ optional z_gate*silu + o_norm])
 // for M <= 8, conv_k == 4, H_QK == H_V, DK == 128, DV == 64, num_householder <= 8.
 // Uses 1 CTA per head (zero inter-CTA conv_state ring races; collapses 3-4 launches -> 1 launch!).
@@ -735,7 +744,9 @@ void launch_gdp_decode_fused_h3(
     int dl_max_draft_rows = 0,
     int dl_commit_m0_only = 0,
     float* gate_sq_tmp = nullptr,
-    uint32_t* gate_done_tmp = nullptr);
+    uint32_t* gate_done_tmp = nullptr,
+    float* d_hola_psi_partials = nullptr,
+    const GdpSpectralAnchorArgs* spectral_anchor = nullptr);
 
 // Wave-58 / Opus #16/#17/#18 / W59D / W65B: strictly read-only R=3..8 Householder ghost readout (M = 1..8).
 // W65B P0 fix (true base_state_ghost):
@@ -776,7 +787,8 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     const float* dl_v4_m0_in = nullptr,
     int dl_max_draft_rows = 0,
     float* gate_sq_tmp = nullptr,
-    uint32_t* gate_done_tmp = nullptr);
+    uint32_t* gate_done_tmp = nullptr,
+    const GdpSpectralAnchorArgs* spectral_anchor = nullptr);
 
 // Wave-76B Frontier 3: single 32-layer mega-kernel committing accepted DeltaLog rows j=0..n_acc-1
 // (corresponding to verify rows m=1..n_acc) in-place onto single-slot SSM and conv state.
@@ -2461,7 +2473,8 @@ void launch_nemochonk_router_topk(
     float* topk_weights,
     int M, int num_experts, int top_k,
     cudaStream_t stream,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const half* wss_phi_row = nullptr);
 
 // PSR Training-Free Cache-Prior Reranking (arXiv:2610.34721) over Tier-0 VRAM residency:
 //   - Always keeps top `psr_protect` (default 2) experts unchanged.

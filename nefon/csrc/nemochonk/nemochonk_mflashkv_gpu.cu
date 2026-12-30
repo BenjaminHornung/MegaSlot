@@ -1504,3 +1504,1005 @@ void launch_mflashkv_gpu_dequant_k4v2_to_bf16(
 } // namespace mflashkv_gpu
 } // namespace nemochonk
 } // namespace hf
+
+// ============================================================================
+// Wave-87 Track 3: Lantern-HOLA-FAS Pure-GPU Kernels (appended at EOF for zero
+// merge conflict with W84-C and zero impact on legacy mFlashKV-GPU / W81 tests).
+//
+// Strict compliance:
+//   - 0 CPU syncs, 0 cudaMemcpyAsync, 0 cudaMemsetAsync
+//   - 0 mutable __device__ globals
+//   - 0 Arg::Opaque parameters (all primitives or single-level pointers)
+//   - Exact __builtin_nontemporal_load for DDR5 misses (never raw inline asm!)
+//   - Separate lhf_flush_cta_misses (preserves W81 source guard count == 2)
+// ============================================================================
+#include "nemochonk_lantern_hola_fas.hpp"
+
+namespace hf {
+namespace nemochonk {
+namespace lantern_hola_fas {
+namespace {
+
+__device__ __forceinline__ bool lhf_should_early_exit(const int32_t* d_early_stop) noexcept {
+    if (d_early_stop == nullptr) return false;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    const int st = __builtin_amdgcn_readfirstlane(
+        __scoped_atomic_load_n(const_cast<int32_t*>(d_early_stop), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+    return st != 0;
+#else
+    return *reinterpret_cast<const volatile int32_t*>(d_early_stop) != 0;
+#endif
+}
+
+__device__ __forceinline__ uint32_t lhf_ld_u32_acq(const uint32_t* p) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_load_n(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *reinterpret_cast<const volatile uint32_t*>(p);
+#endif
+}
+
+__device__ __forceinline__ int32_t lhf_ld_i32_acq(const int32_t* p) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_load_n(const_cast<int32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *reinterpret_cast<const volatile int32_t*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t lhf_ld_u32_rlx(const uint32_t* p) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_load_n(const_cast<uint32_t*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *reinterpret_cast<const volatile uint32_t*>(p);
+#endif
+}
+
+__device__ __forceinline__ void lhf_st_u32_rel(uint32_t* p, uint32_t v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#elif defined(__CUDA_ARCH__)
+    __threadfence();
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#else
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void lhf_st_u32_rlx(uint32_t* p, uint32_t v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void lhf_st_i32_rlx(int32_t* p, int32_t v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    *reinterpret_cast<volatile int32_t*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t lhf_atomic_add_u32_acq_rel(uint32_t* p, uint32_t v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_fetch_add(p, v, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return atomicAdd(p, v);
+#endif
+}
+
+__device__ __forceinline__ int32_t lhf_atomic_add_i32_rlx(int32_t* p, int32_t v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return __scoped_atomic_fetch_add(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return atomicAdd(p, v);
+#endif
+}
+
+__device__ __forceinline__ uint32_t lhf_atomic_cas_u32(uint32_t* p, uint32_t expected, uint32_t desired) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    uint32_t exp = expected;
+    __scoped_atomic_compare_exchange_n(
+        p, &exp, desired, /*weak=*/false,
+        __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    return exp;
+#else
+    return atomicCAS(p, expected, desired);
+#endif
+}
+
+__device__ __forceinline__ uint32_t lhf_ballot(uint32_t pred) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint32_t>(__ballot(pred));
+#else
+    return __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+}
+
+__device__ __forceinline__ uint32_t lhf_shfl_u32(uint32_t v, int src_lane) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return __shfl(v, src_lane, 32);
+#else
+    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
+#endif
+}
+
+__device__ __forceinline__ float lhf_shfl_xor_f32(float v, int mask) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    return __shfl_xor(v, mask, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+#endif
+}
+
+__device__ __forceinline__ uint4 lhf_ld_u4_nt(const uint4* ptr) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    using u32x4_gp = const __attribute__((address_space(1))) u32x4_t*;
+    const u32x4_t v = __builtin_nontemporal_load(
+        reinterpret_cast<u32x4_gp>(reinterpret_cast<uintptr_t>(ptr)));
+    return make_uint4(v.x, v.y, v.z, v.w);
+#elif defined(__CUDA_ARCH__)
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint4 lhf_ld_u4_ca(const uint4* ptr) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+    using u32x4_gp = const __attribute__((address_space(1))) uint4*;
+    return *reinterpret_cast<u32x4_gp>(reinterpret_cast<uintptr_t>(ptr));
+#else
+    return *ptr;
+#endif
+}
+
+// Computes 3-bit fas_q3 [0..7] directly on the 15 uint4 K4V2 words held in lanes 0..14.
+// Because (FWHT_256 * D_l) is orthogonal, <k_raw, u_l> == <k_rot, FWHT_256(D_l * u_l)>,
+// requiring 0 inverse WHT, 0 extra global KV loads, and 0 B LDS.
+template <bool EDEN_MODE>
+__device__ __forceinline__ uint32_t lhf_compute_k4v2_fas_q3(
+    uint4 u,
+    const float* __restrict__ u_l_rot,
+    uint32_t layer_id,
+    int lane) noexcept
+{
+    const int k_src = lane >> 2;
+    const uint32_t kx = lhf_shfl_u32(u.x, k_src);
+    const uint32_t ky = lhf_shfl_u32(u.y, k_src);
+    const uint32_t kz = lhf_shfl_u32(u.z, k_src);
+    const uint32_t kw = lhf_shfl_u32(u.w, k_src);
+    const uint32_t k_raw = (lane & 2) ? ((lane & 1) ? kw : kz) : ((lane & 1) ? ky : kx);
+
+    uint16_t ks_bits = 0u;
+    if constexpr (EDEN_MODE) {
+        ks_bits = static_cast<uint16_t>(lhf_shfl_u32(u.x, 12) & 0xFFFFu);
+    } else {
+        const uint32_t s0 = lhf_shfl_u32(u.x, 12);
+        const uint32_t s1 = lhf_shfl_u32(u.y, 12);
+        const uint32_t s2 = lhf_shfl_u32(u.z, 12);
+        const uint32_t s3 = lhf_shfl_u32(u.w, 12);
+        const int g = lane >> 2;
+        const uint32_t sp = (g & 4) ? ((g & 2) ? s3 : s2) : ((g & 2) ? s1 : s0);
+        ks_bits = static_cast<uint16_t>((g & 1) ? (sp >> 16) : (sp & 0xFFFFu));
+    }
+
+    float ks = mflashkv_gpu::fp16_bits_to_f32(ks_bits);
+    if constexpr (EDEN_MODE) {
+        if (!isfinite(ks)) ks = 0.0f;
+    }
+
+    const float4* u_row4 = reinterpret_cast<const float4*>(
+        u_l_rot + static_cast<size_t>(layer_id) * static_cast<size_t>(kHeadDim) + static_cast<size_t>(lane << 3));
+    const float4 u0 = u_row4[0];
+    const float4 u1 = u_row4[1];
+
+    float acc = 0.0f;
+    if constexpr (EDEN_MODE) {
+        acc = fmaf(mflashkv_gpu::kEdenLloydMax4b[(k_raw >> 0) & 0xFu] * ks, u0.x, acc);
+        acc = fmaf(mflashkv_gpu::kEdenLloydMax4b[(k_raw >> 4) & 0xFu] * ks, u0.y, acc);
+        acc = fmaf(mflashkv_gpu::kEdenLloydMax4b[(k_raw >> 8) & 0xFu] * ks, u0.z, acc);
+        acc = fmaf(mflashkv_gpu::kEdenLloydMax4b[(k_raw >> 12) & 0xFu] * ks, u0.w, acc);
+        acc = fmaf(mflashkv_gpu::kEdenLloydMax4b[(k_raw >> 16) & 0xFu] * ks, u1.x, acc);
+        acc = fmaf(mflashkv_gpu::kEdenLloydMax4b[(k_raw >> 20) & 0xFu] * ks, u1.y, acc);
+        acc = fmaf(mflashkv_gpu::kEdenLloydMax4b[(k_raw >> 24) & 0xFu] * ks, u1.z, acc);
+        acc = fmaf(mflashkv_gpu::kEdenLloydMax4b[(k_raw >> 28) & 0xFu] * ks, u1.w, acc);
+    } else {
+        acc = fmaf((static_cast<float>((k_raw >> 0) & 0xFu) - 8.0f) * ks, u0.x, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 4) & 0xFu) - 8.0f) * ks, u0.y, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 8) & 0xFu) - 8.0f) * ks, u0.z, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 12) & 0xFu) - 8.0f) * ks, u0.w, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 16) & 0xFu) - 8.0f) * ks, u1.x, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 20) & 0xFu) - 8.0f) * ks, u1.y, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 24) & 0xFu) - 8.0f) * ks, u1.z, acc);
+        acc = fmaf((static_cast<float>((k_raw >> 28) & 0xFu) - 8.0f) * ks, u1.w, acc);
+    }
+
+    acc += lhf_shfl_xor_f32(acc, 16);
+    acc += lhf_shfl_xor_f32(acc, 8);
+    acc += lhf_shfl_xor_f32(acc, 4);
+    acc += lhf_shfl_xor_f32(acc, 2);
+    acc += lhf_shfl_xor_f32(acc, 1);
+    return score_to_fas_q3(fabsf(acc));
+}
+
+// Hit lookup preserving both hola_pin (bit 10) and fas_q3 (bits 13:11) on hits.
+__device__ __forceinline__ int lhf_probe_4way_hit(
+    const uint32_t* __restrict__ tags_l,
+    uint32_t* __restrict__ meta_l,
+    uint32_t set_idx,
+    uint32_t expected_tag,
+    uint32_t cur_epoch18,
+    uint32_t cur_step9,
+    bool update_meta,
+    int lane) noexcept
+{
+    const size_t base = static_cast<size_t>(set_idx) << 2;
+    bool hit = false;
+    uint32_t old_meta = 0u;
+    if (lane < 4) {
+        const uint32_t t = lhf_ld_u32_rlx(tags_l + base + lane);
+        if (t == expected_tag) {
+            old_meta = lhf_ld_u32_rlx(meta_l + base + lane);
+            if (meta_epoch18(old_meta) == cur_epoch18) {
+                hit = true;
+            }
+        }
+    }
+    const uint32_t mask = lhf_ballot(hit ? 1u : 0u);
+    if (mask == 0u) return -1;
+    const int way = __ffs(static_cast<int>(mask)) - 1;
+    if (update_meta && lane == way) {
+        const uint32_t desired = pack_meta_lhf(
+            cur_epoch18, cur_step9, meta_fas_q3(old_meta), meta_hola_pin(old_meta), 1u);
+        if (old_meta != desired) {
+            (void)lhf_atomic_cas_u32(meta_l + base + way, old_meta, desired);
+        }
+    }
+    return way;
+}
+
+template <int MISS_BATCH_CAP>
+__device__ __forceinline__ void lhf_flush_cta_misses(
+    uint2* s_miss_buf,
+    int32_t* s_miss_cnt,
+    int32_t* s_flush_cnt,
+    int32_t* s_global_base,
+    int32_t* global_miss_cnt,
+    uint2* miss_list_l,
+    int max_misses) noexcept
+{
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        const int32_t raw_cnt = *s_miss_cnt;
+        const int32_t n_snap = (raw_cnt <= 0)
+            ? 0
+            : ((raw_cnt > MISS_BATCH_CAP) ? MISS_BATCH_CAP : raw_cnt);
+        *s_flush_cnt = n_snap;
+        *s_global_base = (n_snap > 0)
+            ? lhf_atomic_add_i32_rlx(global_miss_cnt, n_snap)
+            : 0;
+        *s_miss_cnt = 0;
+    }
+    __syncthreads();
+    const int32_t n_local = *s_flush_cnt;
+    const int32_t g_base = *s_global_base;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (tid < n_local) {
+        const int64_t m_idx = static_cast<int64_t>(g_base) + static_cast<int64_t>(tid);
+        if (m_idx >= 0 && m_idx < static_cast<int64_t>(max_misses)) {
+            miss_list_l[static_cast<size_t>(m_idx)] = s_miss_buf[tid];
+        }
+    }
+    __syncthreads();
+}
+
+__global__ __launch_bounds__(32)
+void lhf_init_stats_kernel(
+    float* __restrict__ psi_partials,
+    uint8_t* __restrict__ stats_raw,
+    uint32_t num_layers)
+{
+    if (blockIdx.x != 0u) return;
+    const uint32_t tid = threadIdx.x;
+    if (stats_raw != nullptr) {
+        LanternHolaLayerStats* st = reinterpret_cast<LanternHolaLayerStats*>(stats_raw);
+        for (uint32_t l = tid; l < num_layers; l += 32u) {
+            st[l].mean = 0.0f;
+            st[l].m2 = 0.0f;
+            st[l].count = 0u;
+            st[l].tau_pin = 0.0f;
+            st[l].alpha_q8 = 0u;
+            st[l].pinned_cnt = 0u;
+            st[l].evict_cnt = 0u;
+            st[l].pin_demote_cnt = 0u;
+            st[l].last_psi_max = 0.0f;
+            for (int p = 0; p < 7; ++p) st[l].pad[p] = 0u;
+        }
+    }
+    if (psi_partials != nullptr) {
+        const uint32_t total = num_layers * kPsiLayerStrideElems;
+        for (uint32_t i = tid; i < total; i += 32u) {
+            psi_partials[i] = 0.0f;
+        }
+    }
+}
+
+__global__ __launch_bounds__(32)
+void lhf_bump_epoch_kernel(
+    uint8_t* __restrict__ ctrl_raw,
+    uint8_t* __restrict__ stats_raw,
+    uint32_t first_layer,
+    uint32_t count)
+{
+    const uint32_t i = threadIdx.x;
+    if (blockIdx.x != 0u || i >= count) return;
+    const uint32_t lid = first_layer + i;
+    mflashkv_gpu::MFlashKvLayerCtrl* c =
+        reinterpret_cast<mflashkv_gpu::MFlashKvLayerCtrl*>(ctrl_raw) + lid;
+    const uint32_t cur = c->epoch;
+    if (cur == 0u || cur >= kMetaEpoch18Mask) {
+        c->epoch = 1u;
+        c->force_miss = 1u;
+        c->force_miss_skipped = 0u;
+    } else {
+        c->epoch = cur + 1u;
+    }
+    c->step_seq = 0u;
+    c->miss_cnt[0] = 0;
+    c->miss_cnt[1] = 0;
+    c->admit_done_cnt = 0u;
+    c->epoch_bumps += 1u;
+    if (stats_raw != nullptr) {
+        LanternHolaLayerStats* st = reinterpret_cast<LanternHolaLayerStats*>(stats_raw) + lid;
+        st->mean = 0.0f;
+        st->m2 = 0.0f;
+        st->count = 0u;
+        st->tau_pin = 0.0f;
+        st->pinned_cnt = 0u;
+        st->evict_cnt = 0u;
+        st->pin_demote_cnt = 0u;
+        st->last_psi_max = 0.0f;
+    }
+}
+
+template <uint32_t SLOT_U4, bool HAS_FAS, bool EDEN_MODE>
+__global__ __launch_bounds__(32)
+void lhf_write_through_kernel(
+    const uint4* __restrict__ kv_src_u4,
+    uint4* __restrict__ pool_l_u4,
+    uint32_t* __restrict__ tags_l,
+    uint32_t* __restrict__ meta_l,
+    uint32_t* __restrict__ clock_l,
+    uint8_t* __restrict__ ctrl_l_raw,
+    const float* __restrict__ psi_layer,
+    uint8_t* __restrict__ stats_l_raw,
+    const float* __restrict__ u_l_rot,
+    uint32_t layer_id,
+    uint32_t sets_mask,
+    uint32_t sets_shift,
+    int host_past_len,
+    const int32_t* __restrict__ d_past_len,
+    int M,
+    int max_seq_cap,
+    uint32_t gdp_v_heads,
+    uint32_t alpha_q8,
+    uint32_t pin_cap_per_set,
+    uint32_t warmup_min,
+    float k_sigma,
+    float sigma_clip,
+    float tau_floor,
+    float static_tau,
+    const int32_t* __restrict__ d_early_stop,
+    const int32_t* __restrict__ d_write_pos)
+{
+    if (blockIdx.x != 0u || lhf_should_early_exit(d_early_stop)) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    mflashkv_gpu::MFlashKvLayerCtrl* ctrl =
+        reinterpret_cast<mflashkv_gpu::MFlashKvLayerCtrl*>(ctrl_l_raw);
+    const uint32_t cur_epoch = lhf_ld_u32_acq(&ctrl->epoch) & kMetaEpoch18Mask;
+    const uint32_t cur_step = lhf_ld_u32_acq(&ctrl->step_seq) & kMetaStepMask;
+    if (cur_epoch == 0u || lhf_ld_u32_acq(&ctrl->force_miss) != 0u) return;
+
+    LanternHolaLayerStats* st = reinterpret_cast<LanternHolaLayerStats*>(stats_l_raw);
+    const int base_pos = (d_past_len != nullptr) ? lhf_ld_i32_acq(d_past_len) : host_past_len;
+    const uint32_t eff_hv = (gdp_v_heads <= kMaxGdpVHeads) ? gdp_v_heads : kMaxGdpVHeads;
+    const uint32_t n_partials = eff_hv * kPsiHalfSlots;
+
+    for (int m = 0; m < M; ++m) {
+        const int64_t pos64 = (d_write_pos != nullptr)
+            ? static_cast<int64_t>(d_write_pos[m])
+            : (static_cast<int64_t>(base_pos) + static_cast<int64_t>(m));
+        if (pos64 < 0LL || pos64 > static_cast<int64_t>(mflashkv_gpu::kMaxCacheableRowIdx)) continue;
+        const int32_t pos = static_cast<int32_t>(pos64);
+        if (max_seq_cap > 0 && pos >= max_seq_cap) continue;
+
+        const uint32_t set_idx = mflashkv_gpu::hash_set(pos, sets_mask, sets_shift);
+        const uint32_t expected_tag = mflashkv_gpu::pack_tag(layer_id, pos);
+        const size_t line_base = static_cast<size_t>(set_idx) << 2;
+
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (lane < static_cast<int>(SLOT_U4)) {
+            v = lhf_ld_u4_ca(kv_src_u4 + (static_cast<size_t>(pos) << 4) + lane);
+        }
+        uint32_t fas_q3 = 0u;
+        if constexpr (HAS_FAS) {
+            fas_q3 = lhf_compute_k4v2_fas_q3<EDEN_MODE>(v, u_l_rot, layer_id, lane);
+        }
+
+        uint32_t decision_packed = 0u;
+        if (lane == 0) {
+            uint32_t new_pin = 0u;
+            if (psi_layer != nullptr && st != nullptr && m < static_cast<int>(kMaxVerifyM)) {
+                float psi_m = 0.0f;
+                const float* row_p = psi_layer + static_cast<size_t>(m) * eff_hv * kPsiHalfSlots;
+                for (uint32_t i = 0u; i < n_partials; ++i) {
+                    const float p = row_p[i];
+                    if (isfinite(p)) psi_m += p;
+                }
+                const bool is_needle = lhf_welford_observe_and_classify(
+                    *st, psi_m, warmup_min, k_sigma, sigma_clip, tau_floor, static_tau);
+                st->alpha_q8 = alpha_q8;
+                new_pin = is_needle ? 1u : 0u;
+            }
+
+            const uint32_t t0 = tags_l[line_base + 0], t1 = tags_l[line_base + 1];
+            const uint32_t t2 = tags_l[line_base + 2], t3 = tags_l[line_base + 3];
+            uint32_t m0 = meta_l[line_base + 0], m1 = meta_l[line_base + 1];
+            uint32_t m2 = meta_l[line_base + 2], m3 = meta_l[line_base + 3];
+            uint32_t hand = clock_l[set_idx];
+            bool already = false;
+            bool demoted = false;
+            uint32_t eff_fas = fas_q3;
+            uint32_t eff_pin = new_pin;
+            uint32_t old_pin = 0u;
+            const uint32_t victim = lhf_select_victim_regs(
+                t0, t1, t2, t3, m0, m1, m2, m3, hand,
+                expected_tag, cur_epoch, cur_step,
+                fas_q3, new_pin, alpha_q8, pin_cap_per_set,
+                already, eff_fas, eff_pin, demoted, old_pin);
+            meta_l[line_base + 0] = m0; meta_l[line_base + 1] = m1;
+            meta_l[line_base + 2] = m2; meta_l[line_base + 3] = m3;
+            clock_l[set_idx] = hand;
+            if (st != nullptr) {
+                if (demoted) st->pin_demote_cnt += 1u;
+                if (old_pin == 0u && eff_pin != 0u) st->pinned_cnt += 1u;
+                if (!already && lhf_get4(t0, t1, t2, t3, victim) != 0u &&
+                    meta_epoch18(lhf_get4(m0, m1, m2, m3, victim)) == cur_epoch) {
+                    st->evict_cnt += 1u;
+                }
+            }
+            decision_packed = (victim & 3u) | ((eff_pin & 1u) << 2) | ((eff_fas & 7u) << 3);
+        }
+        const uint32_t dp = lhf_shfl_u32(decision_packed, 0);
+        const uint32_t victim = dp & 3u;
+        const uint32_t eff_pin = (dp >> 2) & 1u;
+        const uint32_t eff_fas = (dp >> 3) & 7u;
+
+        if (lane < static_cast<int>(SLOT_U4)) {
+            pool_l_u4[(line_base + victim) * SLOT_U4 + lane] = v;
+        }
+        __syncwarp();
+        if (lane == 0) {
+            tags_l[line_base + victim] = expected_tag;
+            meta_l[line_base + victim] = pack_meta_lhf(cur_epoch, cur_step, eff_fas, eff_pin, 1u);
+        }
+        __syncwarp();
+    }
+}
+
+template <uint32_t SLOT_U4>
+__global__ __launch_bounds__(256)
+void lhf_probe_gather_kernel(
+    const uint4* __restrict__ kv_src_u4,
+    const uint4* __restrict__ pool_l_u4,
+    const uint32_t* __restrict__ tags_l,
+    uint32_t* __restrict__ meta_l,
+    uint2* __restrict__ miss_list_l,
+    uint8_t* __restrict__ ctrl_l_raw,
+    const int32_t* __restrict__ d_unique_pos,
+    const int32_t* __restrict__ d_union_count,
+    uint4* __restrict__ d_compact_u4,
+    int32_t* __restrict__ d_out_id_topk,
+    uint32_t layer_id,
+    uint32_t sets_mask,
+    uint32_t sets_shift,
+    int max_union_slots,
+    int max_seq_cap,
+    int max_misses,
+    int record_misses_flag,
+    int fixed_count,
+    const int32_t* __restrict__ d_past_len,
+    int host_past_len_plus_m,
+    const int32_t* __restrict__ d_early_stop)
+{
+    if (lhf_should_early_exit(d_early_stop)) return;
+    const int raw_n = (d_union_count != nullptr)
+        ? lhf_ld_i32_acq(d_union_count)
+        : ((fixed_count >= 0) ? fixed_count : max_union_slots);
+    const int n_sel = (raw_n <= 0) ? 0 : ((raw_n > max_union_slots) ? max_union_slots : raw_n);
+    if (n_sel <= 0 && d_out_id_topk == nullptr) return;
+
+    const bool has_d_past = (d_past_len != nullptr);
+    const int32_t past_len_val = has_d_past ? lhf_ld_i32_acq(d_past_len) : 0;
+    const bool has_host_seq = (!has_d_past) && (host_past_len_plus_m > 0);
+    const bool record_misses = (record_misses_flag != 0);
+
+    mflashkv_gpu::MFlashKvLayerCtrl* ctrl =
+        reinterpret_cast<mflashkv_gpu::MFlashKvLayerCtrl*>(ctrl_l_raw);
+    const uint32_t cur_epoch  = lhf_ld_u32_acq(&ctrl->epoch) & kMetaEpoch18Mask;
+    const uint32_t cur_step   = lhf_ld_u32_acq(&ctrl->step_seq);
+    const uint32_t parity     = cur_step & 1u;
+    const uint32_t step_stamp = cur_step & kMetaStepMask;
+    const bool force_miss     = (cur_epoch == 0u) || (lhf_ld_u32_acq(&ctrl->force_miss) != 0u);
+
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int slot_stride = static_cast<int>(gridDim.x) * 8;
+    const int loop_limit = (d_out_id_topk != nullptr) ? max_union_slots : n_sel;
+
+    constexpr int kMissBatchCap = 64;
+    __shared__ uint2   s_miss_buf[kMissBatchCap];
+    __shared__ int32_t s_miss_cnt;
+    __shared__ int32_t s_flush_cnt;
+    __shared__ int32_t s_global_base;
+    if (record_misses) {
+        if (threadIdx.x == 0u) {
+            s_miss_cnt = 0;
+            s_flush_cnt = 0;
+            s_global_base = 0;
+        }
+        __syncthreads();
+    }
+
+    int iter = 0;
+    for (int cta_base = static_cast<int>(blockIdx.x) * 8; cta_base < loop_limit; cta_base += slot_stride, ++iter) {
+        const int slot = cta_base + warp;
+        if (slot < loop_limit) {
+            const bool in_range = (slot < n_sel);
+            const int32_t src_p = in_range ? d_unique_pos[slot] : -1;
+            const bool in_seq = has_d_past
+                ? (past_len_val >= 0 && src_p <= past_len_val)
+                : (!has_host_seq || src_p < host_past_len_plus_m);
+            const bool valid = in_range &&
+                               (src_p >= 0) &&
+                               (max_seq_cap <= 0 || src_p < max_seq_cap) &&
+                               in_seq;
+            if (d_out_id_topk != nullptr && lane == 0) {
+                d_out_id_topk[slot] = valid ? slot : -1;
+            }
+            if (valid) {
+                const bool cacheable = mflashkv_gpu::row_idx_cacheable(src_p);
+                int hit_way = -1;
+                uint32_t set_idx = 0u;
+                if (cacheable && !force_miss) {
+                    set_idx = mflashkv_gpu::hash_set(src_p, sets_mask, sets_shift);
+                    const uint32_t expected_tag = mflashkv_gpu::pack_tag(layer_id, src_p);
+                    hit_way = lhf_probe_4way_hit(tags_l, meta_l, set_idx, expected_tag, cur_epoch, step_stamp, record_misses, lane);
+                }
+
+                const size_t dst_row = static_cast<size_t>(slot) << 4;
+                if (hit_way >= 0) {
+                    if (lane < 16) {
+                        uint4 v;
+                        if (lane < static_cast<int>(SLOT_U4)) {
+                            const size_t src_idx = ((static_cast<size_t>(set_idx) << 2) + hit_way) * SLOT_U4 + lane;
+                            v = lhf_ld_u4_ca(pool_l_u4 + src_idx);
+                        } else {
+                            v = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                        d_compact_u4[dst_row + lane] = v;
+                    }
+                } else {
+                    if (lane < 16) {
+                        const uint4 v = lhf_ld_u4_nt(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                        d_compact_u4[dst_row + lane] = v;
+                    }
+                    if (record_misses && cacheable && lane == 0) {
+                        const int l_idx = atomicAdd(&s_miss_cnt, 1);
+                        if (l_idx >= 0 && l_idx < kMissBatchCap) {
+                            s_miss_buf[l_idx] = make_uint2(static_cast<uint32_t>(slot), static_cast<uint32_t>(src_p));
+                        } else {
+                            const int m_idx = lhf_atomic_add_i32_rlx(&ctrl->miss_cnt[parity], 1);
+                            if (m_idx >= 0 && m_idx < max_misses) {
+                                miss_list_l[m_idx] = make_uint2(static_cast<uint32_t>(slot), static_cast<uint32_t>(src_p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (record_misses && ((iter & 7) == 7)) {
+            lhf_flush_cta_misses<kMissBatchCap>(
+                s_miss_buf, &s_miss_cnt, &s_flush_cnt, &s_global_base,
+                &ctrl->miss_cnt[parity], miss_list_l, max_misses);
+        }
+    }
+    if (record_misses) {
+        lhf_flush_cta_misses<kMissBatchCap>(
+            s_miss_buf, &s_miss_cnt, &s_flush_cnt, &s_global_base,
+            &ctrl->miss_cnt[parity], miss_list_l, max_misses);
+    }
+}
+
+template <uint32_t SLOT_U4, bool HAS_FAS, bool EDEN_MODE>
+__global__ __launch_bounds__(32)
+void lhf_admit_misses_kernel(
+    const uint4* __restrict__ d_compact_u4,
+    const uint4* __restrict__ kv_src_u4,
+    uint4* __restrict__ pool_l_u4,
+    uint32_t* __restrict__ tags_l,
+    uint32_t* __restrict__ meta_l,
+    uint32_t* __restrict__ clock_l,
+    const uint2* __restrict__ miss_list_l,
+    uint8_t* __restrict__ ctrl_l_raw,
+    const float* __restrict__ u_l_rot,
+    uint32_t layer_id,
+    uint32_t sets_per_layer,
+    uint32_t sets_mask,
+    uint32_t sets_shift,
+    int max_union_slots,
+    int max_seq_cap,
+    int max_misses,
+    uint32_t alpha_q8,
+    uint32_t pin_cap_per_set,
+    const int32_t* __restrict__ d_early_stop)
+{
+    const bool early_stop = lhf_should_early_exit(d_early_stop);
+    const int lane = static_cast<int>(threadIdx.x);
+    const uint32_t owner_id = blockIdx.x;
+    const uint32_t owner_cnt = gridDim.x;
+    const uint32_t owner_mask = owner_cnt - 1u;
+
+    mflashkv_gpu::MFlashKvLayerCtrl* ctrl =
+        reinterpret_cast<mflashkv_gpu::MFlashKvLayerCtrl*>(ctrl_l_raw);
+    const uint32_t cur_epoch      = lhf_ld_u32_acq(&ctrl->epoch) & kMetaEpoch18Mask;
+    const uint32_t cur_step       = lhf_ld_u32_acq(&ctrl->step_seq);
+    const uint32_t parity         = cur_step & 1u;
+    const uint32_t cur_step_stamp = cur_step & kMetaStepMask;
+    const bool force_miss         = (lhf_ld_u32_acq(&ctrl->force_miss) != 0u);
+    const int32_t raw_miss        = lhf_ld_i32_acq(&ctrl->miss_cnt[parity]);
+    const int n_miss = (raw_miss <= 0) ? 0 : ((raw_miss > max_misses) ? max_misses : raw_miss);
+
+    if (force_miss) {
+        if (!early_stop) {
+            for (uint32_t s = owner_id; s < sets_per_layer; s += owner_cnt) {
+                if (lane < 4) {
+                    tags_l[(static_cast<size_t>(s) << 2) + lane] = 0u;
+                    meta_l[(static_cast<size_t>(s) << 2) + lane] = 0u;
+                }
+                if (lane == 0) {
+                    clock_l[s] = 0u;
+                }
+            }
+            __syncwarp();
+        } else if (lane == 0) {
+            lhf_st_u32_rlx(&ctrl->force_miss_skipped, 1u);
+        }
+    }
+
+    if (!early_stop && cur_epoch != 0u && n_miss > 0) {
+        for (int base_i = 0; base_i < n_miss; base_i += 32) {
+            const int idx = base_i + lane;
+            uint32_t lane_slot = 0u;
+            int32_t  lane_src_p = -1;
+            uint32_t lane_set = 0u;
+            bool lane_mine = false;
+            if (idx < n_miss) {
+                const uint2 entry = miss_list_l[idx];
+                lane_slot  = entry.x;
+                lane_src_p = static_cast<int32_t>(entry.y);
+                if (mflashkv_gpu::row_idx_cacheable(lane_src_p) && (max_seq_cap <= 0 || lane_src_p < max_seq_cap)) {
+                    lane_set = mflashkv_gpu::hash_set(lane_src_p, sets_mask, sets_shift);
+                    lane_mine = ((lane_set & owner_mask) == owner_id);
+                }
+            }
+            uint32_t match_mask = lhf_ballot(lane_mine ? 1u : 0u);
+            while (match_mask != 0u) {
+                const int b = __ffs(static_cast<int>(match_mask)) - 1;
+                match_mask &= (match_mask - 1u);
+                const int32_t  slot    = static_cast<int32_t>(lhf_shfl_u32(lane_slot, b));
+                const int32_t  src_p   = static_cast<int32_t>(lhf_shfl_u32(static_cast<uint32_t>(lane_src_p), b));
+                const uint32_t set_idx = lhf_shfl_u32(lane_set, b);
+
+                const uint32_t expected_tag = mflashkv_gpu::pack_tag(layer_id, src_p);
+                const size_t line_base = static_cast<size_t>(set_idx) << 2;
+
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                uint32_t fas_q3 = 0u;
+                if constexpr (HAS_FAS) {
+                    if (lane < static_cast<int>(SLOT_U4)) {
+                        if (d_compact_u4 != nullptr && slot >= 0 && slot < max_union_slots) {
+                            v = lhf_ld_u4_ca(d_compact_u4 + (static_cast<size_t>(slot) << 4) + lane);
+                        } else {
+                            v = lhf_ld_u4_nt(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                        }
+                    }
+                    fas_q3 = lhf_compute_k4v2_fas_q3<EDEN_MODE>(v, u_l_rot, layer_id, lane);
+                }
+
+                uint32_t decision = 0u; // bit 2 = skip_copy, bits [1:0] = victim, bits [5:3] = eff_fas, bit 6 = eff_pin
+                if (lane == 0) {
+                    const uint32_t t0 = tags_l[line_base + 0], t1 = tags_l[line_base + 1];
+                    const uint32_t t2 = tags_l[line_base + 2], t3 = tags_l[line_base + 3];
+                    uint32_t m0 = meta_l[line_base + 0], m1 = meta_l[line_base + 1];
+                    uint32_t m2 = meta_l[line_base + 2], m3 = meta_l[line_base + 3];
+                    uint32_t hand = clock_l[set_idx];
+                    bool already = false;
+                    bool demoted = false;
+                    uint32_t eff_fas = fas_q3;
+                    uint32_t eff_pin = 0u;
+                    uint32_t old_pin = 0u;
+                    const uint32_t victim = lhf_select_victim_regs(
+                        t0, t1, t2, t3, m0, m1, m2, m3, hand,
+                        expected_tag, cur_epoch, cur_step_stamp,
+                        fas_q3, /*new_pin=*/0u, alpha_q8, pin_cap_per_set,
+                        already, eff_fas, eff_pin, demoted, old_pin);
+                    meta_l[line_base + 0] = m0; meta_l[line_base + 1] = m1;
+                    meta_l[line_base + 2] = m2; meta_l[line_base + 3] = m3;
+                    clock_l[set_idx] = hand;
+                    decision = (already ? 4u : 0u) | (victim & 3u) | ((eff_fas & 7u) << 3) | ((eff_pin & 1u) << 6);
+                }
+                decision = lhf_shfl_u32(decision, 0);
+                if ((decision & 4u) != 0u) continue;
+                const uint32_t victim  = decision & 3u;
+                const uint32_t eff_fas = (decision >> 3) & 7u;
+                const uint32_t eff_pin = (decision >> 6) & 1u;
+
+                if (lane < static_cast<int>(SLOT_U4)) {
+                    if constexpr (!HAS_FAS) {
+                        if (d_compact_u4 != nullptr && slot >= 0 && slot < max_union_slots) {
+                            v = lhf_ld_u4_ca(d_compact_u4 + (static_cast<size_t>(slot) << 4) + lane);
+                        } else {
+                            v = lhf_ld_u4_nt(kv_src_u4 + (static_cast<size_t>(src_p) << 4) + lane);
+                        }
+                    }
+                    pool_l_u4[(line_base + victim) * SLOT_U4 + lane] = v;
+                }
+                __syncwarp();
+                if (lane == 0) {
+                    tags_l[line_base + victim] = expected_tag;
+                    meta_l[line_base + victim] = pack_meta_lhf(cur_epoch, cur_step_stamp, eff_fas, eff_pin, 1u);
+                }
+                __syncwarp();
+            }
+        }
+    }
+
+    if (lane == 0) {
+        const uint32_t done = lhf_atomic_add_u32_acq_rel(&ctrl->admit_done_cnt, 1u) + 1u;
+        if (done == owner_cnt) {
+            if (!early_stop) {
+                ctrl->last_misses = static_cast<uint32_t>(n_miss);
+                if (raw_miss > max_misses) {
+                    ctrl->miss_overflow_cnt += 1u;
+                }
+            } else {
+                ctrl->last_misses = 0u;
+            }
+            lhf_st_i32_rlx(&ctrl->miss_cnt[parity], 0);
+            lhf_st_u32_rlx(&ctrl->admit_done_cnt, 0u);
+            if (force_miss) {
+                const uint32_t skipped = lhf_ld_u32_rlx(&ctrl->force_miss_skipped);
+                lhf_st_u32_rlx(&ctrl->force_miss_skipped, 0u);
+                if (skipped == 0u) {
+                    lhf_st_u32_rlx(&ctrl->force_miss, 0u);
+                }
+            }
+            lhf_st_u32_rel(&ctrl->step_seq, cur_step + 1u);
+        }
+    }
+}
+
+inline int lhf_gather_grid_blocks(int max_union_slots) noexcept {
+    return std::min(192, std::max(32, (max_union_slots + 7) / 8));
+}
+
+} // namespace
+
+void launch_lhf_init_stats(const LanternHolaGpuCtx& ctx, uint32_t num_layers, cudaStream_t stream) {
+    if (num_layers == 0u || (!ctx.layer_stats && !ctx.psi_partials)) return;
+    lhf_init_stats_kernel<<<1, 32, 0, stream>>>(
+        ctx.psi_partials, reinterpret_cast<uint8_t*>(ctx.layer_stats), num_layers);
+}
+
+void launch_lhf_invalidate_all(
+    const mflashkv_gpu::MFlashKvGpuSlab& slab,
+    const LanternHolaGpuCtx& ctx,
+    cudaStream_t stream)
+{
+    if (!slab.base || !slab.lay.valid) return;
+    lhf_bump_epoch_kernel<<<1, 32, 0, stream>>>(
+        slab.base + slab.lay.ctrl_off,
+        reinterpret_cast<uint8_t*>(ctx.layer_stats),
+        0u, slab.lay.num_layers);
+}
+
+void launch_lhf_invalidate_layer(
+    const mflashkv_gpu::MFlashKvGpuSlab& slab,
+    const LanternHolaGpuCtx& ctx,
+    uint32_t layer_id,
+    cudaStream_t stream)
+{
+    if (!slab.base || !slab.lay.valid || layer_id >= slab.lay.num_layers) return;
+    lhf_bump_epoch_kernel<<<1, 32, 0, stream>>>(
+        slab.base + slab.lay.ctrl_off,
+        reinterpret_cast<uint8_t*>(ctx.layer_stats),
+        layer_id, 1u);
+}
+
+void launch_lhf_write_through(
+    const mflashkv_gpu::MFlashKvGpuSlab& slab,
+    const LanternHolaGpuCtx& ctx,
+    uint32_t layer_id,
+    const uint8_t* kv_cache_host_dev,
+    int host_past_len,
+    const int32_t* d_past_len,
+    int M,
+    int max_seq_cap,
+    cudaStream_t stream,
+    const int32_t* d_early_stop,
+    const int32_t* d_write_pos)
+{
+    if (!slab.base || !slab.lay.valid || !kv_cache_host_dev || layer_id >= slab.lay.num_layers || M <= 0) return;
+    const auto* kv_u4 = reinterpret_cast<const uint4*>(kv_cache_host_dev);
+    auto* pool_u4     = reinterpret_cast<uint4*>(slab.pool_ptr(layer_id));
+    uint32_t* tags_l  = slab.tags_ptr(layer_id);
+    uint32_t* meta_l  = slab.meta_ptr(layer_id);
+    uint32_t* clock_l = slab.clock_ptr(layer_id);
+    uint8_t* ctrl_raw = reinterpret_cast<uint8_t*>(slab.ctrl_ptr(layer_id));
+    const float* psi_l = ctx.psi_layer_ptr(layer_id);
+    uint8_t* stats_raw = reinterpret_cast<uint8_t*>(ctx.stats_layer_ptr(layer_id));
+    const float* u_rot = ctx.u_l_rot;
+    const uint32_t a_q8 = ctx.layer_alpha_q8(layer_id);
+    const bool has_fas = (u_rot != nullptr);
+
+    auto dispatch = [&]<uint32_t SLOT_U4>() {
+        if (!has_fas) {
+            lhf_write_through_kernel<SLOT_U4, false, false><<<1, 32, 0, stream>>>(
+                kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw, psi_l, stats_raw, nullptr,
+                layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                host_past_len, d_past_len, M, max_seq_cap,
+                ctx.gdp_v_heads, 0u, ctx.pin_cap_per_set, ctx.warmup_min,
+                ctx.k_sigma, ctx.sigma_clip, ctx.tau_floor, ctx.static_tau,
+                d_early_stop, d_write_pos);
+        } else if (ctx.eden_mode) {
+            lhf_write_through_kernel<SLOT_U4, true, true><<<1, 32, 0, stream>>>(
+                kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw, psi_l, stats_raw, u_rot,
+                layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                host_past_len, d_past_len, M, max_seq_cap,
+                ctx.gdp_v_heads, a_q8, ctx.pin_cap_per_set, ctx.warmup_min,
+                ctx.k_sigma, ctx.sigma_clip, ctx.tau_floor, ctx.static_tau,
+                d_early_stop, d_write_pos);
+        } else {
+            lhf_write_through_kernel<SLOT_U4, true, false><<<1, 32, 0, stream>>>(
+                kv_u4, pool_u4, tags_l, meta_l, clock_l, ctrl_raw, psi_l, stats_raw, u_rot,
+                layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+                host_past_len, d_past_len, M, max_seq_cap,
+                ctx.gdp_v_heads, a_q8, ctx.pin_cap_per_set, ctx.warmup_min,
+                ctx.k_sigma, ctx.sigma_clip, ctx.tau_floor, ctx.static_tau,
+                d_early_stop, d_write_pos);
+        }
+    };
+    if (slab.lay.slot_bytes == 240u) dispatch.template operator()<15u>();
+    else if (slab.lay.slot_bytes == 224u) dispatch.template operator()<14u>();
+    else dispatch.template operator()<16u>();
+}
+
+void launch_lhf_probe_gather(
+    const mflashkv_gpu::MFlashKvGpuSlab& slab,
+    uint32_t layer_id,
+    const uint8_t* kv_cache_host_dev,
+    const int32_t* d_unique_pos,
+    const int32_t* d_union_count,
+    uint8_t* d_compact_kv,
+    int max_union_slots,
+    int max_seq_cap,
+    cudaStream_t stream,
+    const int32_t* d_early_stop,
+    bool record_misses,
+    const int32_t* d_past_len,
+    int host_past_len_plus_m,
+    int32_t* d_out_id_topk,
+    int fixed_count)
+{
+    if (!slab.base || !slab.lay.valid || !kv_cache_host_dev || !d_unique_pos ||
+        !d_compact_kv || layer_id >= slab.lay.num_layers || max_union_slots <= 0) {
+        return;
+    }
+    if (d_union_count == nullptr && fixed_count == 0 && d_out_id_topk == nullptr) return;
+    const int grid = lhf_gather_grid_blocks(max_union_slots);
+    const auto* kv_u4    = reinterpret_cast<const uint4*>(kv_cache_host_dev);
+    const auto* pool_u4  = reinterpret_cast<const uint4*>(slab.pool_ptr(layer_id));
+    const uint32_t* tags = slab.tags_ptr(layer_id);
+    uint32_t* meta       = slab.meta_ptr(layer_id);
+    auto* miss_l         = reinterpret_cast<uint2*>(slab.miss_raw_ptr(layer_id));
+    uint8_t* ctrl_raw    = reinterpret_cast<uint8_t*>(slab.ctrl_ptr(layer_id));
+    auto* cmp_u4         = reinterpret_cast<uint4*>(d_compact_kv);
+    const int max_m      = static_cast<int>(slab.lay.max_misses_per_layer);
+    const int rec_flag   = record_misses ? 1 : 0;
+
+    if (slab.lay.slot_bytes == 240u) {
+        lhf_probe_gather_kernel<15u><<<grid, 256, 0, stream>>>(
+            kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw,
+            d_unique_pos, d_union_count, cmp_u4, d_out_id_topk,
+            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+            max_union_slots, max_seq_cap, max_m, rec_flag, fixed_count,
+            d_past_len, host_past_len_plus_m, d_early_stop);
+    } else if (slab.lay.slot_bytes == 224u) {
+        lhf_probe_gather_kernel<14u><<<grid, 256, 0, stream>>>(
+            kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw,
+            d_unique_pos, d_union_count, cmp_u4, d_out_id_topk,
+            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+            max_union_slots, max_seq_cap, max_m, rec_flag, fixed_count,
+            d_past_len, host_past_len_plus_m, d_early_stop);
+    } else {
+        lhf_probe_gather_kernel<16u><<<grid, 256, 0, stream>>>(
+            kv_u4, pool_u4, tags, meta, miss_l, ctrl_raw,
+            d_unique_pos, d_union_count, cmp_u4, d_out_id_topk,
+            layer_id, slab.lay.sets_mask, slab.lay.sets_shift,
+            max_union_slots, max_seq_cap, max_m, rec_flag, fixed_count,
+            d_past_len, host_past_len_plus_m, d_early_stop);
+    }
+}
+
+void launch_lhf_admit_misses(
+    const mflashkv_gpu::MFlashKvGpuSlab& slab,
+    const LanternHolaGpuCtx& ctx,
+    uint32_t layer_id,
+    const uint8_t* d_compact_kv,
+    const uint8_t* kv_cache_host_dev,
+    int max_union_slots,
+    int max_seq_cap,
+    cudaStream_t stream,
+    const int32_t* d_early_stop,
+    uint32_t owner_blocks)
+{
+    if (!slab.base || !slab.lay.valid || layer_id >= slab.lay.num_layers) return;
+    if (!d_compact_kv && !kv_cache_host_dev) return;
+    uint32_t g = mflashkv_gpu::is_pow2_u32(owner_blocks) ? owner_blocks : mflashkv_gpu::kDefaultOwnerBlocks;
+    if (g > slab.lay.sets_per_layer) g = slab.lay.sets_per_layer;
+    if (g == 0u) g = 1u;
+
+    const auto* cmp_u4   = reinterpret_cast<const uint4*>(d_compact_kv);
+    const auto* kv_u4    = reinterpret_cast<const uint4*>(kv_cache_host_dev);
+    auto* pool_u4        = reinterpret_cast<uint4*>(slab.pool_ptr(layer_id));
+    uint32_t* tags       = slab.tags_ptr(layer_id);
+    uint32_t* meta       = slab.meta_ptr(layer_id);
+    uint32_t* clock_l    = slab.clock_ptr(layer_id);
+    const auto* miss_l   = reinterpret_cast<const uint2*>(slab.miss_raw_ptr(layer_id));
+    uint8_t* ctrl_raw    = reinterpret_cast<uint8_t*>(slab.ctrl_ptr(layer_id));
+    const int max_m      = static_cast<int>(slab.lay.max_misses_per_layer);
+    const float* u_rot   = ctx.u_l_rot;
+    const uint32_t a_q8  = ctx.layer_alpha_q8(layer_id);
+    const bool has_fas   = (u_rot != nullptr);
+
+    auto dispatch = [&]<uint32_t SLOT_U4>() {
+        if (!has_fas) {
+            lhf_admit_misses_kernel<SLOT_U4, false, false><<<g, 32, 0, stream>>>(
+                cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw, nullptr,
+                layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, 0u, ctx.pin_cap_per_set, d_early_stop);
+        } else if (ctx.eden_mode) {
+            lhf_admit_misses_kernel<SLOT_U4, true, true><<<g, 32, 0, stream>>>(
+                cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw, u_rot,
+                layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, a_q8, ctx.pin_cap_per_set, d_early_stop);
+        } else {
+            lhf_admit_misses_kernel<SLOT_U4, true, false><<<g, 32, 0, stream>>>(
+                cmp_u4, kv_u4, pool_u4, tags, meta, clock_l, miss_l, ctrl_raw, u_rot,
+                layer_id, slab.lay.sets_per_layer, slab.lay.sets_mask, slab.lay.sets_shift,
+                max_union_slots, max_seq_cap, max_m, a_q8, ctx.pin_cap_per_set, d_early_stop);
+        }
+    };
+    if (slab.lay.slot_bytes == 240u) dispatch.template operator()<15u>();
+    else if (slab.lay.slot_bytes == 224u) dispatch.template operator()<14u>();
+    else dispatch.template operator()<16u>();
+}
+
+} // namespace lantern_hola_fas
+} // namespace nemochonk
+} // namespace hf

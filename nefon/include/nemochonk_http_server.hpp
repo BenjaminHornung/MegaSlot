@@ -7899,16 +7899,285 @@ inline bool parse_hetero_studio_batch_env(const char* raw = nullptr) noexcept {
     return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
 }
 
+inline bool parse_b4_studio_turbo_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_B4_STUDIO_TURBO");
+    if (!v || !v[0]) return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
+}
+
+// Wave-86 T3: pure CPU planning helpers for B=2..4 Studio batch turbo (0% GPU).
+namespace b4_studio_turbo {
+
+enum class B4BatchStepMode : uint8_t {
+    PureDecodeSampled = 0,
+    PureDecodeAllGreedy = 1,
+    BatchMtpSpeculative = 2,
+};
+
+struct B4SlotStepInput {
+    int32_t slot_id = -1;
+    bool greedy = false;
+    bool has_penalties = false;
+    bool has_non_ban_user_bias = false;
+    bool nowait_active = false;
+    float nowait_neg_strength = 0.0f;
+    bool want_logprobs = false;
+    bool early_exit_eligible = false;
+    bool bmtp_live = false;
+    bool has_forced_toks = false;
+    bool has_deferred_out = false;
+    int max_new_rem = 0;
+    int suffix_len = 0;
+    int slot_cap = 0;
+    int think_rem = -1; // -1 = unlimited or outside [THINK]
+    int32_t hard_bans[2] = {-1, -1};
+    int num_hard_bans = 0;
+    float temperature = 0.0f;
+    float min_p = 0.0f;
+    uint64_t rng_seed = 0;
+};
+
+struct B4HardBanSplit {
+    bool ok = false;
+    int32_t bans[2] = {-1, -1};
+    int num_non_ban = 0;
+    bool uniform_neg_non_ban = false;
+    float neg_strength = 0.0f;
+};
+
+inline B4HardBanSplit split_hard_bans_and_nowait_bias(
+    const int32_t* bias_ids,
+    const float* bias_vals,
+    int n_bias,
+    bool has_penalties) noexcept
+{
+    B4HardBanSplit out{};
+    if (has_penalties || n_bias < 0) return out;
+    if (n_bias > 0 && (!bias_ids || !bias_vals)) return out;
+    int nb = 0;
+    bool have_neg = false;
+    uint32_t neg_bits = 0u;
+    for (int i = 0; i < n_bias; ++i) {
+        const float v = bias_vals[i];
+        if (!std::isfinite(v)) return out;
+        if (v <= -1e29f) {
+            if (nb >= 2) return out;
+            out.bans[nb++] = bias_ids[i];
+        } else if (v < 0.0f) {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &v, sizeof(uint32_t));
+            if (!have_neg) {
+                out.neg_strength = v;
+                neg_bits = bits;
+                have_neg = true;
+                out.uniform_neg_non_ban = true;
+            } else if (bits != neg_bits) {
+                out.uniform_neg_non_ban = false;
+            }
+            ++out.num_non_ban;
+        } else {
+            return out;
+        }
+    }
+    if (out.bans[0] > out.bans[1]) std::swap(out.bans[0], out.bans[1]);
+    out.ok = true;
+    return out;
+}
+
+inline bool check_shared_hard_bans(
+    const int32_t* const* slot_bias_ids,
+    const float* const* slot_bias_vals,
+    const int* slot_n_bias,
+    int B,
+    int32_t (&out_bans)[2]) noexcept
+{
+    out_bans[0] = out_bans[1] = -1;
+    if (B <= 0 || !slot_bias_ids || !slot_bias_vals || !slot_n_bias) return false;
+    for (int b = 0; b < B; ++b) {
+        const auto sp = split_hard_bans_and_nowait_bias(
+            slot_bias_ids[b], slot_bias_vals[b], slot_n_bias[b], /*has_penalties=*/false);
+        if (!sp.ok || sp.num_non_ban != 0) return false;
+        if (b == 0) {
+            out_bans[0] = sp.bans[0];
+            out_bans[1] = sp.bans[1];
+        } else if (sp.bans[0] != out_bans[0] || sp.bans[1] != out_bans[1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool check_shared_nowait_bias(
+    const B4SlotStepInput* slots, int B, float& out_neg_strength) noexcept
+{
+    out_neg_strength = 0.0f;
+    if (!slots || B <= 0) return false;
+    uint32_t bits0 = 0u;
+    for (int b = 0; b < B; ++b) {
+        if (!slots[b].nowait_active || slots[b].has_penalties ||
+            slots[b].has_non_ban_user_bias ||
+            !std::isfinite(slots[b].nowait_neg_strength) ||
+            !(slots[b].nowait_neg_strength < 0.0f)) {
+            return false;
+        }
+        uint32_t bi = 0u;
+        std::memcpy(&bi, &slots[b].nowait_neg_strength, sizeof(uint32_t));
+        if (b == 0) {
+            out_neg_strength = slots[b].nowait_neg_strength;
+            bits0 = bi;
+        } else if (bi != bits0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct B4BatchStepPlan {
+    B4BatchStepMode mode = B4BatchStepMode::PureDecodeSampled;
+    bool all_greedy = false;
+    bool shared_bans_ok = false;
+    int32_t ban_a = -1;
+    int32_t ban_b = -1;
+    bool shared_nowait_ok = false;
+    float shared_nowait_neg = 0.0f;
+    int slot_max_k[8] = {};
+    int order[8] = {};
+};
+
+inline B4BatchStepPlan choose_b4_batch_step_mode(
+    const B4SlotStepInput* slots, int B, int bmtp_max_k, bool turbo_enabled) noexcept
+{
+    B4BatchStepPlan plan{};
+    if (!slots || B <= 0 || B > 8) return plan;
+    for (int i = 0; i < B; ++i) plan.order[i] = i;
+    if (turbo_enabled) {
+        for (int i = 1; i < B; ++i) {
+            const int ki = plan.order[i];
+            const int32_t ks = slots[ki].slot_id;
+            int j = i - 1;
+            while (j >= 0 && slots[plan.order[j]].slot_id > ks) {
+                plan.order[j + 1] = plan.order[j];
+                --j;
+            }
+            plan.order[j + 1] = ki;
+        }
+    }
+    if (!turbo_enabled) {
+        plan.mode = B4BatchStepMode::PureDecodeSampled;
+        return plan;
+    }
+
+    bool all_greedy = true;
+    bool shared_bans_ok = true;
+    bool any_pen = false;
+    bool any_lp_or_ee = false;
+    bool all_bmtp_live = (B >= 2 && bmtp_max_k > 0);
+    int32_t b0[2] = {-1, -1};
+    for (int i = 0; i < B; ++i) {
+        const auto& s = slots[plan.order[i]];
+        int32_t cb[2] = {-1, -1};
+        if (s.num_hard_bans > 2) {
+            shared_bans_ok = false;
+        } else {
+            for (int k = 0; k < s.num_hard_bans; ++k) cb[k] = s.hard_bans[k];
+            if (cb[0] > cb[1]) std::swap(cb[0], cb[1]);
+            if (i == 0) {
+                b0[0] = cb[0];
+                b0[1] = cb[1];
+            } else if (cb[0] != b0[0] || cb[1] != b0[1]) {
+                shared_bans_ok = false;
+            }
+        }
+        if (s.has_penalties) any_pen = true;
+        if (s.want_logprobs || s.early_exit_eligible) any_lp_or_ee = true;
+        if (!s.greedy || s.has_penalties || s.has_non_ban_user_bias || s.nowait_active ||
+            s.want_logprobs || s.early_exit_eligible) {
+            all_greedy = false;
+        }
+        if (!s.bmtp_live || s.has_deferred_out) all_bmtp_live = false;
+    }
+    plan.shared_bans_ok = shared_bans_ok;
+    if (shared_bans_ok) {
+        plan.ban_a = b0[0];
+        plan.ban_b = b0[1];
+    }
+    plan.shared_nowait_ok = check_shared_nowait_bias(slots, B, plan.shared_nowait_neg);
+
+    if (all_bmtp_live && !any_pen && !any_lp_or_ee) {
+        plan.mode = B4BatchStepMode::BatchMtpSpeculative;
+        plan.all_greedy = all_greedy;
+        for (int i = 0; i < B; ++i) {
+            const auto& s = slots[plan.order[i]];
+            int wk = s.has_forced_toks ? 0 : bmtp_max_k;
+            if (wk > 0 && s.max_new_rem > 0) wk = std::min(wk, std::max(0, s.max_new_rem - 1));
+            if (wk > 0 && s.think_rem >= 0) wk = std::min(wk, std::max(0, s.think_rem - 1));
+            if (wk > 0 && s.slot_cap > 0) wk = std::min(wk, std::max(0, s.slot_cap - s.suffix_len - 2));
+            plan.slot_max_k[i] = std::max(0, wk);
+        }
+        return plan;
+    }
+    if (all_greedy && shared_bans_ok) {
+        plan.mode = B4BatchStepMode::PureDecodeAllGreedy;
+        plan.all_greedy = true;
+        return plan;
+    }
+    plan.mode = B4BatchStepMode::PureDecodeSampled;
+    plan.all_greedy = false;
+    return plan;
+}
+
+inline bool check_dice_slot_coupling(
+    const B4SlotStepInput* slots, int B, bool& out_uniform_temp) noexcept
+{
+    out_uniform_temp = false;
+    if (!slots || B <= 0) return false;
+    bool have_sampled = false;
+    float t0 = 0.0f;
+    bool uniform = true;
+    for (int i = 0; i < B; ++i) {
+        if (slots[i].greedy || slots[i].temperature <= 1e-6f) {
+            if (have_sampled) uniform = false;
+            continue;
+        }
+        if (slots[i].rng_seed == 0ULL) return false;
+        if (!have_sampled) {
+            t0 = slots[i].temperature;
+            have_sampled = true;
+            if (i > 0) uniform = false;
+        } else if (std::fabs(slots[i].temperature - t0) > 1e-6f) {
+            uniform = false;
+        }
+    }
+    out_uniform_temp = have_sampled && uniform;
+    return have_sampled;
+}
+
+} // namespace b4_studio_turbo
+
 // Wave-82 Track B2: Studio continuous-batch eligibility (empty == eligible).
 // Lifts artificial exclusions on stream, tools, mixed prompts/lengths, nowait_bias,
 // think_budget, think_early_exit, and RequestEffortPlan; keeps genuinely solo ops solo.
+// Wave-86 T3: when allow_advisory_cache_breakpoints=true (NEFON_B4_STUDIO_TURBO=1),
+// Anthropic/OpenAI ephemeral cache_control hints no longer force Studio agents solo.
 inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
                                                size_t prompt_tokens,
                                                bool forced_tool,
                                                bool has_runtime_lora,
                                                bool has_decensor,
                                                bool clm_residual_active,
-                                               bool decensor_batch_per_row_supported = false) noexcept {
+                                               bool decensor_batch_per_row_supported = false,
+                                               bool allow_advisory_cache_breakpoints = false) noexcept {
     if (prompt_tokens < 2) return "prompt_too_short";
     if (params.max_tokens <= 0) return "invalid_max_tokens";
     if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return "media";
@@ -7916,7 +8185,7 @@ inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
     if (params.response_format.active()) return "grammar";
     if (forced_tool || !params.forced_after_think.empty()) return "forced_tool";
     if (params.deepconf || params.deepconf_prune) return "deepconf";
-    if (!params.cache_breakpoints.empty()) return "cache_breakpoints";
+    if (!allow_advisory_cache_breakpoints && !params.cache_breakpoints.empty()) return "cache_breakpoints";
     if (has_runtime_lora || !params.lora_adapter.empty()) return "runtime_lora";
     if (has_decensor && !decensor_batch_per_row_supported) return "decensor";
     if (clm_residual_active) return "clm_residual";
@@ -8006,7 +8275,9 @@ inline const char* batch_coalesce_reject_reason(const NemoChonkGenParams& params
                                                 bool has_on_token,
                                                 bool clm_residual_active,
                                                 bool batch_logprobs_supported = false,
-                                                bool hetero_studio_mode = false) noexcept {
+                                                bool hetero_studio_mode = false,
+                                                bool decensor_batch_per_row_supported = false,
+                                                bool allow_advisory_cache_breakpoints = false) noexcept {
     if (hetero_studio_mode) {
         (void)has_tools;
         (void)is_stream;
@@ -8014,7 +8285,8 @@ inline const char* batch_coalesce_reject_reason(const NemoChonkGenParams& params
         (void)batch_logprobs_supported;
         return hetero_studio_reject_reason(
             params, prompt_tokens, forced_generation,
-            /*has_runtime_lora=*/false, /*has_decensor=*/false, clm_residual_active);
+            /*has_runtime_lora=*/false, /*has_decensor=*/false, clm_residual_active,
+            decensor_batch_per_row_supported, allow_advisory_cache_breakpoints);
     }
     if (prompt_tokens == 0) return "empty_prompt";
     if (is_stream || has_on_token) return "stream";
@@ -8332,6 +8604,9 @@ struct HeteroFinishInfo {
     int think_tokens = 0;
     bool think_forced = false;
     uint64_t batch_steps = 0;
+    uint64_t spec_steps = 0;
+    uint64_t spec_verified = 0;
+    uint64_t spec_accepted = 0;
     size_t batch_shared_prefix_len = 0;
     size_t prefix_hit = 0;
     uint64_t final_rng = 0;
@@ -8995,6 +9270,7 @@ public:
         int mailbox_capacity = 64;
         int mailbox_resume_watermark = 16;
         bool studio_mode = false;
+        bool b4_studio_turbo = false; // Wave-86 T3: canonical slot order, all_greedy, Batch-MTP
         int coalesce_ms_override = -1; // >= 0 overrides NEFON_BATCH_COALESCE_MS
     };
 
@@ -9086,7 +9362,7 @@ public:
             if (stop_.load(std::memory_order_acquire) || pending_.size() >= kMaxPending) {
                 return false;
             }
-            if (backend_.has_any_runtime_lora()) {
+            if (backend_lora_guard_needed()) {
                 if (lora_phase_locked_ && lora_expect_think_ != req.start_in_think) {
                     return false;
                 }
@@ -9158,11 +9434,19 @@ private:
         double coalesce_wait_ms = 0.0;
     };
 
+    struct PendingOut {
+        int64_t token_id = -1;
+        std::shared_ptr<const TokenLogprobEntry> logprob;
+        bool finish_after = false;
+    };
+
     struct ActiveSlot {
         Request req;
         std::shared_ptr<SlotMailbox> mailbox;
         int slot = -1;
         int suffix_len = 0;
+        int mtp_suffix_len = 0;
+        bool bmtp_live = false;
         int64_t pending_input = 0;
         int emitted = 0;
         int max_new = 0;
@@ -9179,6 +9463,9 @@ private:
         Clock::time_point stalled_since{};
         size_t stalled_depth = 0;
         uint64_t steps = 0;
+        uint64_t spec_steps = 0;
+        uint64_t spec_verified = 0;
+        uint64_t spec_accepted = 0;
         int observed_batch = 1;
         uint64_t batch_size_sum = 0;
         uint64_t batch_tok_sum = 0;
@@ -9187,6 +9474,7 @@ private:
         int64_t deferred_tok = -1;
         std::shared_ptr<const TokenLogprobEntry> deferred_lp;
         bool finish_after_deferred = false;
+        std::deque<PendingOut> pending_out_q;
         int32_t banned_tok = -1;
         std::vector<int32_t> bias_ids;
         std::vector<float> bias_vals;
@@ -9257,6 +9545,46 @@ private:
         live_mailboxes_.erase(mb);
     }
 
+    bool backend_lora_guard_needed() const noexcept {
+        if (opt_.b4_studio_turbo) {
+            if constexpr (requires { backend_.has_active_runtime_lora(); }) {
+                return static_cast<bool>(backend_.has_active_runtime_lora());
+            }
+        }
+        return static_cast<bool>(backend_.has_any_runtime_lora());
+    }
+
+    int backend_bmtp_max_k() const noexcept {
+        if constexpr (requires { backend_.batch_mtp_max_k(); }) {
+            return std::max(0, static_cast<int>(backend_.batch_mtp_max_k()));
+        }
+        return 0;
+    }
+
+    struct ScopedGreedyBans {
+        Backend& be;
+        bool active = false;
+        int32_t prev_a = -1;
+        int32_t prev_b = -1;
+        ScopedGreedyBans(Backend& b, bool apply, int32_t ba, int32_t bb) noexcept : be(b) {
+            if (!apply) return;
+            if constexpr (requires { b.get_greedy_bans(prev_a, prev_b); b.set_greedy_bans(ba, bb); }) {
+                b.get_greedy_bans(prev_a, prev_b);
+                b.set_greedy_bans(ba, bb);
+                active = true;
+            } else {
+                (void)ba;
+                (void)bb;
+            }
+        }
+        ~ScopedGreedyBans() noexcept {
+            if (!active) return;
+            if constexpr (requires { be.set_greedy_bans(prev_a, prev_b); }) {
+                be.set_greedy_bans(prev_a, prev_b);
+            }
+        }
+    };
+
     void finalize_slot(int slot, const char* reason, bool aborted, bool preempted = false,
                        const std::string& error = {}, bool reset_hw = true) {
         if (slot < 0 || slot >= HeteroBatchScheduler::kMaxSlots) return;
@@ -9288,6 +9616,9 @@ private:
             : 0.0;
         fi.batch_mode = format_batch_mode(true, fi.batch_size);
         fi.batch_steps = s.steps;
+        fi.spec_steps = s.spec_steps;
+        fi.spec_verified = s.spec_verified;
+        fi.spec_accepted = s.spec_accepted;
         fi.batch_shared_prefix_len = 0;
         fi.prefix_hit = 0;
         fi.think_tokens = s.think_used;
@@ -9489,7 +9820,37 @@ private:
                         finalize_slot(slot, "length", false, false, {});
                         continue;
                     }
-                    scheduler_.resume_slot(slot);
+                    while (!s.pending_out_q.empty() && !s.mailbox->full()) {
+                        PendingOut& po = s.pending_out_q.front();
+                        if (!s.mailbox->try_push(po.token_id, po.logprob)) break;
+                        const bool fin_now = po.finish_after;
+                        s.pending_out_q.pop_front();
+                        s.emitted += 1;
+                        if (fin_now) {
+                            finalize_slot(slot, "length", false, false, {});
+                            break;
+                        }
+                    }
+                    if (!active_[static_cast<size_t>(slot)]) continue;
+                    if (s.pending_out_q.empty()) scheduler_.resume_slot(slot);
+                    if (s.mailbox->full()) scheduler_.pause_slot(slot);
+                }
+            } else if (!s.pending_out_q.empty()) {
+                if (s.mailbox->can_resume()) {
+                    while (!s.pending_out_q.empty() && !s.mailbox->full()) {
+                        PendingOut& po = s.pending_out_q.front();
+                        if (!s.mailbox->try_push(po.token_id, po.logprob)) break;
+                        const bool fin_now = po.finish_after;
+                        s.pending_out_q.pop_front();
+                        s.emitted += 1;
+                        progress = true;
+                        if (fin_now) {
+                            finalize_slot(slot, "length", false, false, {});
+                            break;
+                        }
+                    }
+                    if (!active_[static_cast<size_t>(slot)]) continue;
+                    if (s.pending_out_q.empty()) scheduler_.resume_slot(slot);
                     if (s.mailbox->full()) scheduler_.pause_slot(slot);
                 }
             } else if (scheduler_.slot_phase(slot) == HeteroBatchScheduler::Phase::Decoding) {
@@ -9547,6 +9908,8 @@ private:
         s.prefill_done = true;
         s.decode_start_tp = now;
         s.suffix_len = n - 1;
+        s.mtp_suffix_len = 0;
+        s.bmtp_live = opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
         s.pending_input = s.req.prompt.back();
         // Zero-think request that entered in [THINK]: immediately queue close sequence.
         if (s.think_enabled && s.in_think && s.think_limit == 0 && !s.think_close_toks.empty()) {
@@ -9593,29 +9956,38 @@ private:
                 continue;
             }
             ActiveSlot& s = *ptr;
-            if (!s.prefill_done || s.has_deferred || s.mailbox->full() ||
+            if (!s.prefill_done || s.has_deferred || !s.pending_out_q.empty() || s.mailbox->full() ||
                 s.mailbox->abort_requested() || s.mailbox->stop_requested()) {
-                if (s.mailbox->full() && !s.has_deferred) scheduler_.pause_slot(slot);
+                if (s.mailbox->full() && !s.has_deferred && s.pending_out_q.empty()) {
+                    scheduler_.pause_slot(slot);
+                }
                 continue;
             }
             dec[keep++] = slot;
         }
         dec.resize(keep);
         if (dec.empty()) return false;
+        // Wave-86 T3: canonical ascending slot_id order collapses B! graph keys to 1.
+        if (opt_.b4_studio_turbo && dec.size() > 1) {
+            std::sort(dec.begin(), dec.end());
+        }
 
         const int B = static_cast<int>(dec.size());
         const int V = backend_.vocab_size();
         std::vector<int32_t> slot_ids(static_cast<size_t>(B));
         std::vector<int64_t> step_toks(static_cast<size_t>(B));
         std::vector<int32_t> suffix_lens(static_cast<size_t>(B));
+        std::vector<int32_t> mtp_suffix_lens(static_cast<size_t>(B));
         std::vector<NemoChonkSampleParams> row_sp(static_cast<size_t>(B));
         std::vector<std::vector<int32_t>> pen_ids(static_cast<size_t>(B));
         std::vector<std::vector<int32_t>> pen_counts(static_cast<size_t>(B));
         std::vector<std::vector<int32_t>> step_bias_ids(static_cast<size_t>(B));
         std::vector<std::vector<float>> step_bias_vals(static_cast<size_t>(B));
         std::vector<int32_t> out_tokens(static_cast<size_t>(B), 0);
+        std::array<b4_studio_turbo::B4SlotStepInput, 8> plan_in{};
         bool any_lp = false;
-        const bool any_runtime_lora = backend_.has_any_runtime_lora();
+        const bool any_active_lora = backend_lora_guard_needed();
+        const int slot_cap = backend_.slot_cap();
         for (int b = 0; b < B; ++b) {
             const int slot = dec[static_cast<size_t>(b)];
             ActiveSlot& s = *active_[static_cast<size_t>(slot)];
@@ -9623,9 +9995,14 @@ private:
             slot_ids[static_cast<size_t>(b)] = slot;
             step_toks[static_cast<size_t>(b)] = s.pending_input;
             suffix_lens[static_cast<size_t>(b)] = s.suffix_len;
-            if (any_runtime_lora && b == 0) {
+            mtp_suffix_lens[static_cast<size_t>(b)] = s.mtp_suffix_len;
+            if (any_active_lora && b == 0) {
                 backend_.set_lora_expect_think(s.req.start_in_think);
             }
+            const bool has_pen_coeff =
+                (std::fabs(p.repetition_penalty - 1.0f) > 1e-5f) ||
+                (std::fabs(p.presence_penalty) > 1e-5f) ||
+                (std::fabs(p.frequency_penalty) > 1e-5f);
             NemoChonkSampleParams sp{};
             sp.temperature = s.greedy ? 0.0f : p.temperature;
             sp.top_p = s.greedy ? 1.0f : p.top_p;
@@ -9646,8 +10023,9 @@ private:
                 sp.penalty_token_counts = pen_counts[static_cast<size_t>(b)].data();
                 sp.num_penalty_tokens = static_cast<int>(pen_ids[static_cast<size_t>(b)].size());
             }
+            const bool nw_now = s.nowait.active_now(s.in_think, s.think_used, s.think_limit);
             // Per-slot NoWait hesitation bias & [/THINK] ramp (no-op outside [THINK]).
-            if (s.nowait.active_now(s.in_think, s.think_used, s.think_limit)) {
+            if (nw_now) {
                 step_bias_ids[static_cast<size_t>(b)] = s.bias_ids;
                 step_bias_vals[static_cast<size_t>(b)] = s.bias_vals;
                 s.nowait.append_active_biases(
@@ -9667,14 +10045,220 @@ private:
                 s.early_exit.entropy_think_exit > 0.0f &&
                 s.early_exit.eligible(s.in_think, s.think_used);
             any_lp = any_lp || p.return_logprobs || need_early_logits;
+            if (opt_.b4_studio_turbo && b < 8) {
+                const auto base_split = b4_studio_turbo::split_hard_bans_and_nowait_bias(
+                    s.bias_ids.empty() ? nullptr : s.bias_ids.data(),
+                    s.bias_vals.empty() ? nullptr : s.bias_vals.data(),
+                    static_cast<int>(s.bias_ids.size()),
+                    has_pen_coeff);
+                auto& pi = plan_in[static_cast<size_t>(b)];
+                pi.slot_id = slot;
+                pi.greedy = s.greedy;
+                pi.has_penalties = has_pen_coeff;
+                pi.has_non_ban_user_bias = (!base_split.ok || base_split.num_non_ban > 0);
+                pi.nowait_active = nw_now;
+                pi.nowait_neg_strength = (nw_now && s.nowait.think_close_ramp <= 0.0f && s.nowait.nowait_bias > 0.0f)
+                    ? -std::fabs(s.nowait.nowait_bias)
+                    : 0.0f;
+                pi.want_logprobs = p.return_logprobs;
+                pi.early_exit_eligible = need_early_logits;
+                pi.bmtp_live = s.bmtp_live;
+                pi.has_forced_toks = !s.force_toks.empty();
+                pi.has_deferred_out = s.has_deferred || !s.pending_out_q.empty();
+                pi.max_new_rem = std::max(0, s.max_new - s.emitted);
+                pi.suffix_len = s.suffix_len;
+                pi.slot_cap = slot_cap;
+                pi.think_rem = (s.think_enabled && s.in_think && s.think_limit >= 0)
+                    ? std::max(0, s.think_limit - s.think_used)
+                    : -1;
+                pi.hard_bans[0] = base_split.bans[0];
+                pi.hard_bans[1] = base_split.bans[1];
+                pi.num_hard_bans = (base_split.bans[0] >= 0 ? 1 : 0) + (base_split.bans[1] >= 0 ? 1 : 0);
+                pi.temperature = sp.temperature;
+                pi.min_p = sp.min_p;
+                pi.rng_seed = sp.rng_seed;
+            }
         }
 
+        const int bmtp_k = opt_.b4_studio_turbo ? backend_bmtp_max_k() : 0;
+        const b4_studio_turbo::B4BatchStepPlan step_plan = opt_.b4_studio_turbo
+            ? b4_studio_turbo::choose_b4_batch_step_mode(plan_in.data(), B, bmtp_k, /*turbo_enabled=*/true)
+            : b4_studio_turbo::B4BatchStepPlan{};
+
+        // Wave-86 T3: continuous streaming Batch-MTP round path (strictly per-slot isolated).
+        if constexpr (requires(Backend& be,
+                               const int32_t* sids,
+                               const int64_t* toks,
+                               const int32_t* i32p,
+                               const int64_t dids[][4],
+                               const NemoChonkSampleParams* sp) {
+                          be.batch_mtp_max_k();
+                          be.draft_mtp_batch(sids, toks, i32p, int{}, int{}, int{}, i32p);
+                          be.forward_batch_verify(sids, toks, dids, i32p, i32p, i32p, int{}, int{}, sp, bool{}, int{});
+                      }) {
+            if (opt_.b4_studio_turbo &&
+                step_plan.mode == b4_studio_turbo::B4BatchStepMode::BatchMtpSpeculative) {
+                std::vector<int32_t> slot_max_k(static_cast<size_t>(B), 0);
+                for (int b = 0; b < B; ++b) slot_max_k[static_cast<size_t>(b)] = step_plan.slot_max_k[b];
+                if constexpr (requires(Backend& be, float ns) { be.prepare_nowait_batch_uniform(ns); }) {
+                    backend_.prepare_nowait_batch_uniform(
+                        step_plan.shared_nowait_ok ? step_plan.shared_nowait_neg : 0.0f);
+                }
+                if (!step_plan.all_greedy) {
+                    if constexpr (requires(Backend& be, const int32_t* sids, const NemoChonkSampleParams* sp) {
+                                      be.prepare_dice_batch_slots(sids, sp, int{}, bool{});
+                                  }) {
+                        backend_.prepare_dice_batch_slots(slot_ids.data(), row_sp.data(), B, /*allow_dice=*/true);
+                    }
+                }
+                const auto step_t0 = Clock::now();
+                NemoChonkEngine::BatchMtpDraftResult draft_res{};
+                NemoChonkEngine::BatchMtpVerifyResult v_res{};
+                try {
+                    draft_res = backend_.draft_mtp_batch(
+                        slot_ids.data(), step_toks.data(), mtp_suffix_lens.data(),
+                        /*shared_prefix_len=*/0, B, bmtp_k, slot_max_k.data());
+                    const bool pass_null_sp = step_plan.all_greedy && step_plan.shared_bans_ok;
+                    ScopedGreedyBans ban_scope(backend_, pass_null_sp, step_plan.ban_a, step_plan.ban_b);
+                    v_res = backend_.forward_batch_verify(
+                        slot_ids.data(), step_toks.data(), draft_res.draft_ids, draft_res.draft_k,
+                        suffix_lens.data(), mtp_suffix_lens.data(),
+                        /*shared_prefix_len=*/0, B,
+                        pass_null_sp ? nullptr : row_sp.data(),
+                        /*want_topk_logprobs=*/false, /*top_logprobs_k=*/0);
+                } catch (const std::exception& e) {
+                    backend_.record_batch_failure();
+                    for (int b = 0; b < B; ++b) {
+                        finalize_slot(dec[static_cast<size_t>(b)], "stop", true, false, e.what());
+                    }
+                    return true;
+                } catch (...) {
+                    backend_.record_batch_failure();
+                    for (int b = 0; b < B; ++b) {
+                        finalize_slot(dec[static_cast<size_t>(b)], "stop", true, false,
+                                      "hetero batch-mtp verify failed");
+                    }
+                    return true;
+                }
+                const double step_us = us_between(step_t0, Clock::now());
+                int total_emitted = 0;
+                for (int b = 0; b < B; ++b) total_emitted += std::max(1, std::min(4, v_res.n_emitted[b]));
+                backend_.record_batch_success();
+                backend_.record_batch_step(total_emitted, step_us);
+                backend_.set_last_batch_mode(true, B);
+                for (int b = 0; b < B; ++b) {
+                    const int slot = dec[static_cast<size_t>(b)];
+                    auto& ptr = active_[static_cast<size_t>(slot)];
+                    if (!ptr) continue;
+                    ActiveSlot& s = *ptr;
+                    const int n_em = std::max(1, std::min(4, v_res.n_emitted[b]));
+                    const int dk_r = std::max(0, draft_res.draft_k[b]);
+                    if (slot_max_k[static_cast<size_t>(b)] > 0) {
+                        s.spec_steps += 1;
+                        s.spec_verified += static_cast<uint64_t>(dk_r);
+                        s.spec_accepted += static_cast<uint64_t>(std::clamp(v_res.n_accepted[b], 0, dk_r));
+                    }
+                    s.suffix_len += n_em;
+                    if (v_res.mtp_ok) {
+                        s.mtp_suffix_len += n_em;
+                    } else {
+                        s.bmtp_live = false;
+                    }
+                    s.steps += 1;
+                    s.observed_batch = std::max(s.observed_batch, B);
+                    s.batch_size_sum += static_cast<uint64_t>(B);
+                    s.batch_tok_sum += static_cast<uint64_t>(n_em);
+                    s.batch_decode_us_sum += step_us;
+                    if (!s.force_toks.empty()) {
+                        int64_t tok = static_cast<int64_t>(v_res.emitted[b][0]);
+                        bool is_forced = false;
+                        if (s.force_pos < s.force_toks.size()) {
+                            tok = s.force_toks[s.force_pos++];
+                            is_forced = true;
+                        }
+                        if (s.force_pos >= s.force_toks.size()) {
+                            s.force_toks.clear();
+                            s.force_pos = 0;
+                            s.in_think = false;
+                            s.think_fired = true;
+                            backend_.set_batch_slot_phase(slot, 2u);
+                            notify_slot_decensor_think(slot, false);
+                        }
+                        s.pending_input = tok;
+                        if (!is_forced && tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
+                        if (s.mailbox->try_push(tok, {})) {
+                            s.emitted += 1;
+                            if (s.emitted >= s.max_new) {
+                                finalize_slot(slot, "length", false, false, {});
+                                continue;
+                            }
+                            if (s.mailbox->full()) scheduler_.pause_slot(slot);
+                        } else {
+                            s.has_deferred = true;
+                            s.deferred_tok = tok;
+                            s.deferred_lp.reset();
+                            s.finish_after_deferred = (s.emitted + 1 >= s.max_new);
+                            scheduler_.pause_slot(slot);
+                        }
+                        continue;
+                    }
+                    bool slot_done_now = false;
+                    int queued_now = 0;
+                    for (int j = 0; j < n_em && !slot_done_now; ++j) {
+                        const int64_t tok = v_res.emitted[b][j];
+                        if (backend_.is_stop_token(tok)) {
+                            finalize_slot(slot, "stop", false, false, {});
+                            slot_done_now = true;
+                            break;
+                        }
+                        s.pending_input = tok;
+                        if (tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
+                        const bool prev_in_think = s.in_think;
+                        observe_slot_think_token(s, tok, /*is_forced=*/false);
+                        if (s.in_think != prev_in_think) {
+                            backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
+                            notify_slot_decensor_think(slot, s.in_think);
+                        }
+                        if (j + 1 == n_em && s.force_toks.empty() &&
+                            s.think_enabled && s.in_think && s.think_limit >= 0 &&
+                            s.think_used >= s.think_limit && !s.think_close_toks.empty()) {
+                            s.force_toks = s.think_close_toks;
+                            s.force_pos = 0;
+                        }
+                        const bool fin_after = (s.emitted + queued_now + 1 >= s.max_new);
+                        if (s.pending_out_q.empty() && !s.has_deferred && s.mailbox->try_push(tok, {})) {
+                            s.emitted += 1;
+                            if (s.emitted >= s.max_new) {
+                                finalize_slot(slot, "length", false, false, {});
+                                slot_done_now = true;
+                                break;
+                            }
+                            if (s.mailbox->full()) scheduler_.pause_slot(slot);
+                        } else {
+                            s.pending_out_q.push_back(PendingOut{tok, {}, fin_after});
+                            ++queued_now;
+                            scheduler_.pause_slot(slot);
+                            if (fin_after) break;
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+
+        const bool use_all_greedy =
+            opt_.b4_studio_turbo &&
+            (step_plan.mode == b4_studio_turbo::B4BatchStepMode::PureDecodeAllGreedy) &&
+            !any_lp;
         const auto step_t0 = Clock::now();
         try {
+            ScopedGreedyBans ban_scope(backend_, use_all_greedy && step_plan.shared_bans_ok,
+                                       step_plan.ban_a, step_plan.ban_b);
             backend_.forward_batch_decode(
                 slot_ids.data(), step_toks.data(), suffix_lens.data(),
                 /*shared_prefix_len=*/0, B,
-                /*all_greedy=*/false, row_sp.data(), out_tokens.data(), any_lp);
+                use_all_greedy, use_all_greedy ? nullptr : row_sp.data(),
+                out_tokens.data(), any_lp);
         } catch (const std::exception& e) {
             backend_.record_batch_failure();
             for (int b = 0; b < B; ++b) {
@@ -9700,6 +10284,7 @@ private:
             if (!ptr) continue;
             ActiveSlot& s = *ptr;
             s.suffix_len += 1;
+            s.bmtp_live = false; // forward_batch_decode does not advance MTP KV rows
             s.steps += 1;
             s.observed_batch = std::max(s.observed_batch, B);
             s.batch_size_sum += static_cast<uint64_t>(B);
@@ -9902,7 +10487,15 @@ private:
                 bool progress = admit_slots();
                 if (service_slots()) progress = true;
                 if (stop_.load(std::memory_order_acquire)) break;
-                if (process_one_prefill()) progress = true;
+                if (opt_.b4_studio_turbo && backend_bmtp_max_k() > 0) {
+                    // Drain all admitted prefills before step 1 so slots {0..B-1} enter
+                    // Batch-MTP together instead of poisoning slot 0 with a B=1 non-MTP step.
+                    while (!stop_.load(std::memory_order_acquire) && process_one_prefill()) {
+                        progress = true;
+                    }
+                } else {
+                    if (process_one_prefill()) progress = true;
+                }
                 if (process_decode_step()) progress = true;
                 if (service_slots()) progress = true;
                 if (opt_.studio_mode) {
@@ -10320,6 +10913,7 @@ private:
     GpuTelemetryMonitor gpu_telemetry_;
     // Wave-48B / Wave-82 Track B2 opt-in heterogeneous continuous batching.
     // Declared after other members so constructor initializer order stays warning-free.
+    bool b4_studio_turbo_enabled_ = false;
     bool hetero_studio_batch_enabled_ = false;
     bool hetero_runner_enabled_ = false;
     std::shared_ptr<HeteroBatchRunner> hetero_runner_;

@@ -2804,7 +2804,8 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       living_core_(cfg_.living_core_dir, cfg_.living_core_readonly),
       gpu_telemetry_(cfg_.gpu_telemetry_file, cfg_.living_core_dir,
                      engine_.is_initialized() ? engine_.pci_bus_id() : std::string{}),
-      hetero_studio_batch_enabled_(parse_hetero_studio_batch_env()),
+      b4_studio_turbo_enabled_(parse_b4_studio_turbo_env()),
+      hetero_studio_batch_enabled_(parse_hetero_studio_batch_env() || b4_studio_turbo_enabled_),
       hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_)
 {
     if (const int mib = SuffixIndexLease::prompt_cpu_cache_mib(); mib > 0) {
@@ -3639,6 +3640,75 @@ struct ServerHeteroBackend {
         return owner_engine().has_any_runtime_lora();
     }
 
+    bool has_active_runtime_lora() const noexcept {
+        if constexpr (requires { owner_engine().has_active_runtime_lora(); }) {
+            return owner_engine().has_active_runtime_lora();
+        }
+        return owner_engine().has_any_runtime_lora();
+    }
+
+    void get_greedy_bans(int32_t& out_a, int32_t& out_b) const noexcept {
+        out_a = owner_engine().greedy_banned_token();
+        out_b = owner_engine().greedy_banned_token2();
+    }
+
+    void set_greedy_bans(int32_t ba, int32_t bb) noexcept {
+        owner_engine().set_greedy_banned_token(ba);
+        owner_engine().set_greedy_banned_token2(bb);
+    }
+
+    int batch_mtp_max_k() const noexcept {
+        return engine_batch_mtp_max_k(owner_engine());
+    }
+
+    void prepare_dice_batch_slots(const int32_t* slot_ids,
+                                  const NemoChonkSampleParams* row_sp,
+                                  int B,
+                                  bool allow_dice) noexcept {
+        engine_prepare_dice_batch_slots(owner_engine(), slot_ids, row_sp, B, allow_dice);
+    }
+
+    void prepare_nowait_batch_uniform(float neg_strength) noexcept {
+        if constexpr (requires { owner_engine().prepare_nowait_batch_uniform(neg_strength); }) {
+            owner_engine().prepare_nowait_batch_uniform(neg_strength);
+        } else {
+            (void)neg_strength;
+        }
+    }
+
+    NemoChonkEngine::BatchMtpDraftResult draft_mtp_batch(
+        const int32_t* slot_ids,
+        const int64_t* last_tokens,
+        const int32_t* mtp_suffix_lens,
+        int shared_prefix_len,
+        int B,
+        int max_k,
+        const int32_t* slot_max_k_override)
+    {
+        return engine_draft_mtp_batch(
+            owner_engine(), slot_ids, last_tokens, mtp_suffix_lens,
+            shared_prefix_len, B, max_k, slot_max_k_override);
+    }
+
+    NemoChonkEngine::BatchMtpVerifyResult forward_batch_verify(
+        const int32_t* slot_ids,
+        const int64_t* pending_tokens,
+        const int64_t draft_ids[][4],
+        const int32_t* draft_k,
+        const int32_t* suffix_lens,
+        const int32_t* mtp_suffix_lens,
+        int shared_prefix_len,
+        int B,
+        const NemoChonkSampleParams* slot_sample_params,
+        bool want_topk_logprobs,
+        int top_logprobs_k)
+    {
+        return engine_forward_batch_verify(
+            owner_engine(), slot_ids, pending_tokens, draft_ids, draft_k,
+            suffix_lens, mtp_suffix_lens, shared_prefix_len, B,
+            slot_sample_params, want_topk_logprobs, top_logprobs_k);
+    }
+
     void set_lora_expect_think(bool v) noexcept {
         owner_engine().set_lora_expect_think(v);
     }
@@ -3781,6 +3851,7 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.mailbox_capacity = 64;
         opt.mailbox_resume_watermark = 16;
         opt.studio_mode = hetero_studio_batch_enabled_;
+        opt.b4_studio_turbo = b4_studio_turbo_enabled_;
         if (opt.slot_cap < 2) return nullptr;
         hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
         hetero_runner_->start();
@@ -3830,10 +3901,14 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     const bool forced_tool = !forced_tool_name.empty();
     const bool clm_res_active = (clm_ && cfg_.clm_residual_enabled);
     if (hetero_studio_batch_enabled_) {
+        const bool lora_blocks = b4_studio_turbo_enabled_
+            ? engine_.has_active_runtime_lora()
+            : engine_.has_any_runtime_lora();
         const char* studio_rej = hetero_studio_reject_reason(
             params, prompt_ids.size(), forced_tool,
-            engine_.has_any_runtime_lora(), engine_.has_decensor_loaded(), clm_res_active,
-            engine_batch_decensor_per_row_supported(engine_));
+            lora_blocks, engine_.has_decensor_loaded(), clm_res_active,
+            engine_batch_decensor_per_row_supported(engine_),
+            /*allow_advisory_cache_breakpoints=*/b4_studio_turbo_enabled_);
         if (studio_rej[0] != '\0') return reject(studio_rej);
     } else {
         if (!engine_.batch_slab_mode() || engine_.max_batch_slots() < 2 ||
@@ -4198,6 +4273,17 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     res.batch_agg_tok_s = fin.batch_agg_tok_s;
     res.batch_mode = !fin.batch_mode.empty() ? fin.batch_mode : format_batch_mode(true, res.batch_size);
     res.batch_steps = fin.batch_steps;
+    res.spec_steps = fin.spec_steps;
+    res.spec_verified = fin.spec_verified;
+    res.spec_accepted = fin.spec_accepted;
+    if (res.spec_steps > 0) {
+        res.mean_draft_k =
+            static_cast<double>(res.spec_verified) / static_cast<double>(res.spec_steps);
+        res.draft_accept_rate = (res.spec_verified > 0)
+            ? static_cast<float>(static_cast<double>(res.spec_accepted) /
+                                 static_cast<double>(res.spec_verified))
+            : 0.0f;
+    }
     res.batch_shared_prefix_len = fin.batch_shared_prefix_len;
     res.non_batch_reason = (res.batch_size <= 1) ? "solo_hetero" : "";
     res.prefix_hit = 0;
@@ -5295,6 +5381,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     std::string think_tail;
     bool think_loop_force_close = false;
     bool think_loop_recovered = false;
+    bool think_loop_anchor_tried = false;
     std::string think_loop_reason;
     if (content_loop_guard_enabled && think_budget.enabled) {
         think_budget.ensure_early_close_tokens(tok_);
@@ -5469,7 +5556,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             think_tail.clear();
             think_loop_force_close = false;
             think_loop_recovered = false;
+            think_loop_anchor_tried = false;
             think_loop_reason.clear();
+        } else if (was_in_think_before_obs && !think_budget.in_think &&
+                   engine_.gdp_spectral_anchor_armed()) {
+            engine_.disarm_gdp_spectral_anchor();
         }
         // W5-PersistV3: track think-phase transitions + think tokens for the exit tracker.
         if (persist_v3_tracker.persist_v3_enabled || params.persist_exit_lambda > 0.0f) {
@@ -5508,11 +5599,25 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     if (think_loop_guard.check(think_tail)) {
                         const char* suf = content_loop_trigger_suffix(think_loop_guard.last_trigger);
                         think_loop_reason = std::string("think_loop:") + (suf && suf[0] ? suf : "exact");
-                        think_loop_force_close = true;
-                        think_loop_recovered = true;
-                        res.recovered_loop = true;
-                        if (live_turn_seq > 0) {
-                            live_monitor_.record_loop_guard(live_turn_seq, think_loop_reason, {}, /*alert=*/true);
+                        if (engine_.gdp_spectral_anchor_enabled() && !think_loop_anchor_tried &&
+                            engine_.arm_gdp_spectral_anchor(engine_.gdp_spectral_anchor_pulse_steps())) {
+                            think_loop_anchor_tried = true;
+                            think_loop_guard.reset();
+                            think_loop_guard.allow_tool_call_latch = false;
+                            think_loop_guard.inline_ordinal_enabled = true;
+                            think_loop_guard.fast_short_loop_enabled = true;
+                            think_tail.clear();
+                            if (live_turn_seq > 0) {
+                                live_monitor_.record_loop_guard(
+                                    live_turn_seq, think_loop_reason + ":spectral_anchor", {}, /*alert=*/false);
+                            }
+                        } else {
+                            think_loop_force_close = true;
+                            think_loop_recovered = true;
+                            res.recovered_loop = true;
+                            if (live_turn_seq > 0) {
+                                live_monitor_.record_loop_guard(live_turn_seq, think_loop_reason, {}, /*alert=*/true);
+                            }
                         }
                     }
                 }
@@ -5846,6 +5951,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
         if (!emit_one(next_tok)) break;
         live_exact_clear();
+        // Wave-86 T4: Token 0 is already flushed on SSE; capture exact prompt-end DDR5 snapshot
+        // (before [THINK] decode mutates cur_pos_) so next turn hits exact unaligned length.
+        if (engine_.agentic_ttft_turbo_enabled() && !live_exact_reuse && !is_guest_run &&
+            params.max_tokens > 1 && engine_.current_seq_len() > 0) {
+            engine_.capture_hot_tail_snapshot();
+        }
 
         if (think_loop_force_close && think_budget.in_think) {
             think_loop_force_close = false;

@@ -55,6 +55,7 @@ struct LoraSlotBf16 {
     float scale;
     int rank, in_dim, out_dim;
     uint32_t phase_gate;    // 0 always, 1 think rows, 2 answer rows
+    float user_scale;       // Wave-87 T2: occupies existing 4B trailing padding (sizeof stays 40B)
 };
 struct LoraSlotInt8 {
     const int8_t* a;        // [rank, in_dim]

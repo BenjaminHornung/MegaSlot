@@ -324,24 +324,25 @@ constexpr V4EffortLoopPolicy resolve_v4_effort_policy(
         case V4EffortTier::Low:
             p.k_micro = 2;
             p.k_macro = 1;
-            p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 2) : 1;
+            // Wave-87 T2 (D2): low/medium NEVER run macro replay (matches v4_macro_effort_tier_allows & calibrate_v4_adaptive_effort_v2.py).
+            p.max_macro_cap = 1;
             p.pre_block2_tau = resolve_v4_policy_auto_tau(V4EffortTier::Low);
-            p.adaptive_macro_tau = opts.allow_macro ? 0.35f : 0.0f;
+            p.adaptive_macro_tau = 0.0f;
             p.effort_scalar = 0.25f;
             p.selective_gate = true;
             p.use_lc_dmoe = true;
-            p.allow_sparse_idx_reuse = opts.allow_macro;
+            p.allow_sparse_idx_reuse = false;
             break;
         case V4EffortTier::Medium:
             p.k_micro = 2;
             p.k_macro = 1;
-            p.max_macro_cap = opts.allow_macro ? (req_macro ? req_macro : 4) : 1;
+            p.max_macro_cap = 1;
             p.pre_block2_tau = 0.35f;
-            p.adaptive_macro_tau = opts.allow_macro ? 0.42f : 0.0f;
+            p.adaptive_macro_tau = 0.0f;
             p.effort_scalar = 0.50f;
             p.selective_gate = true;
             p.use_lc_dmoe = true;
-            p.allow_sparse_idx_reuse = opts.allow_macro;
+            p.allow_sparse_idx_reuse = false;
             break;
         case V4EffortTier::High:
             // Opus #18: 3x1 default (k_micro=3, k_macro=1); opt-in allow_macro enables 3x2.
@@ -11393,6 +11394,373 @@ inline void launch_v4_macro_halt_gate(
     if (M <= 0 || !row_mask || !escalate_flag) return;
     dev_detail::v4_macro_halt_gate_kernel<<<1, 256, 0, stream>>>(
         halt.w0, halt.b0, halt.w2, halt.b2, h_d, row_mask, escalate_flag, macro_tau, M);
+}
+
+#endif // __HIPCC__ || __CUDACC__
+
+// ============================================================================
+// Wave-87 T2 (Invention G): Zero-LMHead V4 Self-Verification & Certified Pass-3 Skip
+// Grounded 1:1 in n2_6_neon_wave2_4_inventions.md & CoreV8Wave2InventionsProofs.lean (T11-T15):
+//   - T11: Row-ball logit oscillation M <= 2 * R_max * ||delta||_2 (0 lm_head passes)
+//   - T12: Popoviciu KL <= (R_max^2/2)||d||^2, JS <= (R_max^2/4)||d||^2, TV <= (R_max/2)||d||
+//   - T13: Global / Local / Top-K+Tail exact argmax-margin Pass-3 skip certificate
+//   - T14: Banach infinite-horizon geometric tail multiplier L / (1 - L) for L in [0, 1)
+//   - T15: WideRes 3-stream readout contraction ||dh||_2 <= ||alpha||_2 * ||ds||_F, ||alpha||_2 <= 1
+// Strictly default-off (NEFON_V4_ZERO_LMHEAD_CERT_SKIP=0), fail-closed when uncalibrated.
+// ============================================================================
+namespace zero_lmhead {
+
+struct ZeroLmHeadBounds {
+    float kl_ub = 0.0f;
+    float js_ub = 0.0f;
+    float tv_ub = 0.0f;
+    float delta_h_norm = 0.0f;
+    float delta_s_norm = 0.0f;
+    float alpha_l2 = 1.0f;
+    float eff_step_norm = 0.0f;
+    bool finite = false;
+};
+
+NEFON_V4_HD inline bool zlh_isfinite(float v) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    return isfinite(v);
+#else
+    return std::isfinite(v);
+#endif
+}
+
+NEFON_V4_HD inline float zlh_banach_mult(float banach_l) noexcept {
+    // T14: sum_{k>=1} L^k = L / (1 - L) for L in [0, 1). Default 0.6 => 1.5x safety factor.
+    // Fail-conservative to 1.0 if out of range / non-finite.
+    if (!zlh_isfinite(banach_l) || banach_l < 0.0f || banach_l >= 1.0f) return 1.0f;
+    return banach_l / (1.0f - banach_l);
+}
+
+NEFON_V4_HD inline void compute_wideres_softmax_alpha(
+    const float* read_logit,
+    float alpha_out[kNumStreams],
+    float& alpha_l2_out) noexcept
+{
+    if (read_logit == nullptr) {
+        alpha_out[0] = 0.0f;
+        alpha_out[1] = 0.0f;
+        alpha_out[2] = 0.0f;
+        alpha_l2_out = 1.0f;
+        return;
+    }
+    float mx = read_logit[0];
+    for (int s = 1; s < kNumStreams; ++s) {
+        if (read_logit[s] > mx) mx = read_logit[s];
+    }
+    float es[kNumStreams];
+    float sum_e = 0.0f;
+    for (int s = 0; s < kNumStreams; ++s) {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        es[s] = expf(read_logit[s] - mx);
+#else
+        es[s] = std::exp(read_logit[s] - mx);
+#endif
+        sum_e += es[s];
+    }
+    const float inv = (sum_e > 0.0f && zlh_isfinite(sum_e)) ? (1.0f / sum_e) : 0.0f;
+    float norm_sq = 0.0f;
+    for (int s = 0; s < kNumStreams; ++s) {
+        alpha_out[s] = es[s] * inv;
+        norm_sq += alpha_out[s] * alpha_out[s];
+    }
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    alpha_l2_out = sqrtf(fminf(1.0f, fmaxf(0.0f, norm_sq)));
+#else
+    alpha_l2_out = std::sqrt(std::min(1.0f, std::max(0.0f, norm_sq)));
+#endif
+}
+
+NEFON_V4_HD inline ZeroLmHeadBounds eval_bounds(
+    float delta_h_norm,
+    float delta_s_norm,
+    float alpha_l2,
+    float r_max,
+    float banach_l) noexcept
+{
+    ZeroLmHeadBounds out{};
+    out.delta_h_norm = delta_h_norm;
+    out.delta_s_norm = delta_s_norm;
+    out.alpha_l2 = alpha_l2;
+    if (!zlh_isfinite(delta_h_norm) || !zlh_isfinite(delta_s_norm) ||
+        !zlh_isfinite(r_max) || !zlh_isfinite(alpha_l2) ||
+        delta_h_norm < 0.0f || r_max <= 0.0f) {
+        out.finite = false;
+        return out;
+    }
+    const float mult = zlh_banach_mult(banach_l);
+    const float d_eff = mult * delta_h_norm;
+    const float rd = r_max * d_eff;
+    const float rd2 = rd * rd;
+    out.eff_step_norm = d_eff;
+    out.tv_ub = 0.5f * rd;
+    out.kl_ub = 0.5f * rd2;
+    out.js_ub = 0.25f * rd2;
+    out.finite = zlh_isfinite(out.tv_ub) && zlh_isfinite(out.kl_ub) && zlh_isfinite(out.js_ub);
+    return out;
+}
+
+// Fail-closed TV ceiling check (T12): TV <= eps => JS <= eps^2, KL <= 2*eps^2.
+NEFON_V4_HD inline bool certify_pass3_skip_tv(
+    const ZeroLmHeadBounds& b,
+    float r_max,
+    float eps_tv) noexcept
+{
+    if (!b.finite || !zlh_isfinite(r_max) || !zlh_isfinite(eps_tv) ||
+        r_max <= 0.0f || eps_tv <= 0.0f) {
+        return false;
+    }
+    return b.tv_ub <= eps_tv;
+}
+
+// Exact Theorem 11/13 Global (0 B) or Local (+576 KiB row-norm) argmax-margin Pass-3 skip certificate.
+NEFON_V4_HD inline bool certify_pass3_skip_margin(
+    float delta_h_norm,
+    float r_max,
+    float banach_l,
+    float margin_12,
+    bool has_local_w1,
+    float w1_row_norm) noexcept
+{
+    if (!zlh_isfinite(delta_h_norm) || !zlh_isfinite(r_max) || !zlh_isfinite(margin_12) ||
+        delta_h_norm < 0.0f || r_max <= 0.0f || margin_12 <= 0.0f) {
+        return false;
+    }
+    float radius = 2.0f * r_max;
+    if (has_local_w1) {
+        if (!zlh_isfinite(w1_row_norm) || w1_row_norm < 0.0f) return false;
+        radius = w1_row_norm + r_max;
+    }
+    const float d_eff = zlh_banach_mult(banach_l) * delta_h_norm;
+    const float rhs = radius * d_eff;
+    return zlh_isfinite(rhs) && (rhs < margin_12);
+}
+
+// Exact Theorem 13 Top-K + Tail certificate:
+//   - For k = 0..num_competitors-1: w_diff_norms[k] * d_eff < competitor_margins[k]
+//   - Tail (all remaining vocab tokens): (w1_row_norm + r_max) * d_eff < tail_margin
+NEFON_V4_HD inline bool certify_pass3_skip_topk(
+    float delta_h_norm,
+    float r_max,
+    float banach_l,
+    float w1_row_norm,
+    int num_competitors,
+    const float* w_diff_norms,
+    const float* competitor_margins,
+    float tail_margin) noexcept
+{
+    if (!zlh_isfinite(delta_h_norm) || !zlh_isfinite(r_max) || !zlh_isfinite(w1_row_norm) ||
+        !zlh_isfinite(tail_margin) || delta_h_norm < 0.0f || r_max <= 0.0f ||
+        w1_row_norm < 0.0f || tail_margin <= 0.0f) {
+        return false;
+    }
+    const float d_eff = zlh_banach_mult(banach_l) * delta_h_norm;
+    if (!zlh_isfinite(d_eff)) return false;
+    if (num_competitors > 0 && (!w_diff_norms || !competitor_margins)) return false;
+    for (int k = 0; k < num_competitors; ++k) {
+        const float wd = w_diff_norms[k];
+        const float mg = competitor_margins[k];
+        if (!zlh_isfinite(wd) || !zlh_isfinite(mg) || wd < 0.0f || mg <= 0.0f) return false;
+        if (!(wd * d_eff < mg)) return false;
+    }
+    return ((w1_row_norm + r_max) * d_eff) < tail_margin;
+}
+
+// Host boot-time exact FP64-accumulated origin row-norm upper bound max_r ||w_r||_2.
+inline float compute_f32_row_norm_max(const float* w, int rows, int cols, float* out_row_norms = nullptr) noexcept {
+    if (!w || rows <= 0 || cols <= 0) return 0.0f;
+    double rmax = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        const float* row = w + static_cast<size_t>(r) * static_cast<size_t>(cols);
+        double ss = 0.0;
+        for (int c = 0; c < cols; ++c) {
+            const double v = static_cast<double>(row[c]);
+            if (!std::isfinite(v)) return 0.0f;
+            ss += v * v;
+        }
+        const double rn = std::sqrt(ss);
+        if (out_row_norms) out_row_norms[r] = static_cast<float>(rn);
+        if (rn > rmax) rmax = rn;
+    }
+    return (rmax > 0.0 && std::isfinite(rmax)) ? static_cast<float>(rmax) : 0.0f;
+}
+
+inline float compute_bf16_row_norm_max(const uint16_t* w, int rows, int cols, float* out_row_norms = nullptr) noexcept {
+    if (!w || rows <= 0 || cols <= 0) return 0.0f;
+    double rmax = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t* row = w + static_cast<size_t>(r) * static_cast<size_t>(cols);
+        double ss = 0.0;
+        for (int c = 0; c < cols; ++c) {
+            const uint32_t bits = static_cast<uint32_t>(row[c]) << 16;
+            float vf = 0.0f;
+            std::memcpy(&vf, &bits, sizeof(vf));
+            const double v = static_cast<double>(vf);
+            if (!std::isfinite(v)) return 0.0f;
+            ss += v * v;
+        }
+        const double rn = std::sqrt(ss);
+        if (out_row_norms) out_row_norms[r] = static_cast<float>(rn);
+        if (rn > rmax) rmax = rn;
+    }
+    return (rmax > 0.0 && std::isfinite(rmax)) ? static_cast<float>(rmax) : 0.0f;
+}
+
+} // namespace zero_lmhead
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+namespace dev_detail {
+
+// Single-CTA deterministic Zero-LMHead certified Pass-3 skip gate (0 host syncs, 0 extra lm_head, 0 Arg::Opaque).
+// Reads Pass-1 FP32 snapshot `s_prev` (d_v4_pair_p_) and Pass-2 FP24 streams `hi_cur/lo_cur`.
+// Applies exact WideRes 3-stream readout softmax + optional RMSNorm (final_norm_w) in registers (12 elems/thread).
+// Writes pair-local `cert_mask[0..M-1]` (1=run Pass 3, 0=keep Pass 2) and `p3_skip_all[0]` (1 iff all rows skipped).
+static __global__ __launch_bounds__(256) void v4_zero_lmhead_cert_skip_gate_kernel(
+    const float* __restrict__ s_prev,
+    const uint16_t* __restrict__ hi_cur,
+    const uint8_t* __restrict__ lo_cur,
+    const float* __restrict__ read_logit,
+    const float* __restrict__ norm_w,
+    float norm_eps,
+    const uint8_t* __restrict__ pre_mask,
+    const int32_t* __restrict__ pair_es,
+    uint8_t* __restrict__ cert_mask,
+    int32_t* __restrict__ p3_skip_all,
+    float r_max,
+    float eps_tv,
+    float banach_l,
+    int M)
+{
+    static_assert(kDim == 12 * 256, "v4_zero_lmhead_cert_skip_gate_kernel expects kDim==3072");
+    const int tid = static_cast<int>(threadIdx.x);
+    if (M <= 0 || cert_mask == nullptr || p3_skip_all == nullptr) return;
+    if (pair_es != nullptr && pair_es[0] != 0) {
+        if (tid < M) cert_mask[tid] = 0u;
+        if (tid == 0) *p3_skip_all = 1;
+        return;
+    }
+
+    __shared__ float s_wsum[8];
+    __shared__ float s_alpha[kNumStreams];
+    __shared__ float s_alpha_l2;
+    if (tid == 0) {
+        zero_lmhead::compute_wideres_softmax_alpha(read_logit, s_alpha, s_alpha_l2);
+    }
+    __syncthreads();
+
+    const bool use_read = (read_logit != nullptr);
+    const bool use_norm = use_read && (norm_w != nullptr);
+    const float inv_dim = 1.0f / static_cast<float>(kDim);
+    int any_active = 0;
+
+    for (int m = 0; m < M; ++m) {
+        const uint8_t pre_a = (pre_mask != nullptr) ? pre_mask[m] : 1u;
+        if (pre_a == 0u) {
+            if (tid == 0) cert_mask[m] = 0u;
+            __syncthreads();
+            continue;
+        }
+        const size_t row = static_cast<size_t>(m) * static_cast<size_t>(kFlatDim);
+        float ds_sq = 0.0f;
+        float r1_reg[12];
+        float r2_reg[12];
+        float ss1 = 0.0f;
+        float ss2 = 0.0f;
+        float dh_sq = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 12; ++k) {
+            const int col = tid + k * 256;
+            float r1 = 0.0f;
+            float r2 = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < kNumStreams; ++s) {
+                const size_t idx = row + static_cast<size_t>(s) * static_cast<size_t>(kDim) + static_cast<size_t>(col);
+                const float v1 = s_prev[idx];
+                const float v2 = unpack24(hi_cur[idx], lo_cur[idx]);
+                const float dv = v2 - v1;
+                ds_sq += dv * dv;
+                if (use_read) {
+                    const float a = s_alpha[s];
+                    r1 += a * v1;
+                    r2 += a * v2;
+                }
+            }
+            if (use_read) {
+                r1_reg[k] = r1;
+                r2_reg[k] = r2;
+                if (use_norm) {
+                    ss1 += r1 * r1;
+                    ss2 += r2 * r2;
+                } else {
+                    const float dr = r2 - r1;
+                    dh_sq += dr * dr;
+                }
+            }
+        }
+        const float ds_tot = macro_cta_sum_256(ds_sq, s_wsum);
+        float dh_tot = ds_tot;
+        if (use_read) {
+            if (use_norm) {
+                const float sum1 = macro_cta_sum_256(ss1, s_wsum);
+                const float sum2 = macro_cta_sum_256(ss2, s_wsum);
+                const float inv1 = rsqrtf(fmaxf(sum1 * inv_dim + norm_eps, 1.0e-12f));
+                const float inv2 = rsqrtf(fmaxf(sum2 * inv_dim + norm_eps, 1.0e-12f));
+                float n_sq = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 12; ++k) {
+                    const int col = tid + k * 256;
+                    const float drn = (r2_reg[k] * inv2 - r1_reg[k] * inv1) * norm_w[col];
+                    n_sq += drn * drn;
+                }
+                dh_tot = macro_cta_sum_256(n_sq, s_wsum);
+            } else {
+                dh_tot = macro_cta_sum_256(dh_sq, s_wsum);
+            }
+        }
+        if (tid == 0) {
+            const float ds_norm = (ds_tot >= 0.0f && isfinite(ds_tot)) ? sqrtf(ds_tot) : NAN;
+            const float dh_norm = (dh_tot >= 0.0f && isfinite(dh_tot)) ? sqrtf(dh_tot) : NAN;
+            const zero_lmhead::ZeroLmHeadBounds bd =
+                zero_lmhead::eval_bounds(dh_norm, ds_norm, s_alpha_l2, r_max, banach_l);
+            const bool skip = zero_lmhead::certify_pass3_skip_tv(bd, r_max, eps_tv);
+            const uint8_t keep_p3 = skip ? 0u : 1u;
+            cert_mask[m] = keep_p3;
+            if (keep_p3 != 0u) any_active = 1;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *p3_skip_all = (any_active == 0) ? 1 : 0;
+    }
+}
+
+} // namespace dev_detail
+
+inline void launch_v4_zero_lmhead_cert_skip_gate(
+    const float* s_prev,
+    const uint16_t* hi_cur,
+    const uint8_t* lo_cur,
+    const float* read_logit,
+    const float* norm_w,
+    float norm_eps,
+    const uint8_t* pre_mask,
+    const int32_t* pair_es,
+    uint8_t* cert_mask,
+    int32_t* p3_skip_all,
+    float r_max,
+    float eps_tv,
+    float banach_l,
+    int M,
+    cudaStream_t stream)
+{
+    if (!s_prev || !hi_cur || !lo_cur || !cert_mask || !p3_skip_all || M <= 0) return;
+    dev_detail::v4_zero_lmhead_cert_skip_gate_kernel<<<1, 256, 0, stream>>>(
+        s_prev, hi_cur, lo_cur, read_logit, norm_w, norm_eps,
+        pre_mask, pair_es, cert_mask, p3_skip_all, r_max, eps_tv, banach_l, M);
 }
 
 #endif // __HIPCC__ || __CUDACC__

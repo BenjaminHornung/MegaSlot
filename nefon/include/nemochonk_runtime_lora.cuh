@@ -456,6 +456,108 @@ inline void apply_3slot_lora_clamped_relu2_cpu_ref(
     }
 }
 
+// Wave-87 T2 (D3): Shared pure host/device Born-Rule scale helpers (CPU-only safe).
+// Legacy (`user_scale_norm = false`): operates on `b_i = mod_base_scale_i * user_scale_i`,
+//   p_i = |b_i| / sum|b_j|, g_i = copysign(sqrt(p_i) * max|b_j|, b_i).
+// Normalized (`NEFON_LORA_BORN_USER_SCALE_NORM=1`): computes Born-Rule mass over `user_scale_i`
+//   so mixed rsLoRA ranks (e.g. r=32 base=2.8284 vs r=40 base=1.0) receive exact requested
+//   unit-delta mass (33.3%/33.3%/33.3% on :1/:1/:1 instead of 42.5%/15.0%/42.5%):
+//     p_i = |u_i| / sum|u_j|, u_eff_i = sqrt(p_i) * max|u_j|,
+//     g_i = copysign((|b_i| / |u_i|) * u_eff_i, b_i).
+//   Falls back cleanly to legacy if any active slot lacks a finite nonzero `user_scale`.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define NEFON_LORA_BORN_HD __host__ __device__
+#else
+#define NEFON_LORA_BORN_HD
+#endif
+
+NEFON_LORA_BORN_HD inline float lora_born_rule_scale_3_fn(
+    int target_s,
+    float s0,
+    float s1,
+    float s2) noexcept
+{
+    const float sc[3] = {s0, s1, s2};
+    const float si = sc[target_s];
+    if (si == 0.0f) return 0.0f;
+    int n_act = 0;
+    float sum_abs = 0.0f;
+    float max_abs = 0.0f;
+    for (int j = 0; j < 3; ++j) {
+        const float aj = (sc[j] < 0.0f) ? -sc[j] : sc[j];
+        if (aj > 0.0f) {
+            ++n_act;
+            sum_abs += aj;
+            if (aj > max_abs) max_abs = aj;
+        }
+    }
+    if (n_act <= 1 || !(sum_abs > 0.0f)) {
+        return si;
+    }
+    const float ai = (si < 0.0f) ? -si : si;
+    const float p = ai / sum_abs;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    return copysignf(sqrtf(p) * max_abs, si);
+#else
+    return std::copysign(std::sqrt(p) * max_abs, si);
+#endif
+}
+
+NEFON_LORA_BORN_HD inline float lora_born_rule_scale_3_user_norm(
+    int target_s,
+    float b0, float b1, float b2,
+    float u0, float u1, float u2) noexcept
+{
+    const float bc[3] = {b0, b1, b2};
+    const float uc[3] = {u0, u1, u2};
+    const float bi = bc[target_s];
+    if (bi == 0.0f) return 0.0f;
+    int n_act = 0;
+    float sum_u = 0.0f;
+    float max_u = 0.0f;
+    bool all_u_ok = true;
+    for (int j = 0; j < 3; ++j) {
+        const float ab = (bc[j] < 0.0f) ? -bc[j] : bc[j];
+        if (ab > 0.0f) {
+            const float uj = uc[j];
+            const bool fin_u =
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+                isfinite(uj);
+#else
+                std::isfinite(uj);
+#endif
+            const float au = (uj < 0.0f) ? -uj : uj;
+            if (!fin_u || !(au > 0.0f)) {
+                all_u_ok = false;
+            } else {
+                ++n_act;
+                sum_u += au;
+                if (au > max_u) max_u = au;
+            }
+        }
+    }
+    if (!all_u_ok) {
+        return lora_born_rule_scale_3_fn(target_s, b0, b1, b2);
+    }
+    if (n_act <= 1 || !(sum_u > 0.0f)) {
+        return bi;
+    }
+    const float ui = (uc[target_s] < 0.0f) ? -uc[target_s] : uc[target_s];
+    const float abi = (bi < 0.0f) ? -bi : bi;
+    const float p = ui / sum_u;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    const float u_eff = sqrtf(p) * max_u;
+    const float base_mag = abi / ui;
+    return copysignf(base_mag * u_eff, bi);
+#else
+    const float u_eff = std::sqrt(p) * max_u;
+    const float base_mag = abi / ui;
+    return std::copysign(base_mag * u_eff, bi);
+#endif
+}
+
+#undef NEFON_LORA_BORN_HD
+
 #if NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 // Device-side descriptor for a single target matrix slot in Runtime Multi-LoRA.
 // Stored in a pre-allocated table `d_active_slots_[num_target_slots]`.
@@ -474,6 +576,7 @@ struct RuntimeLoRASlotDesc {
     int in_dim = 0;
     int out_dim = 0;
     uint32_t phase_gate = 0u;         // LoRAPhaseGate: 0=All, 1=ThinkOnly, 2=AnswerOnly
+    float user_scale = 0.0f;          // Wave-87 T2: occupies existing 4B trailing padding (sizeof stays 40B; 0=unset fallback)
 };
 
 // Graph-safe 2-stage BF16 Runtime LoRA epilogue (CUDA + ROCm/HIP portable):
