@@ -20,6 +20,7 @@
 #include "env_compat.hpp"
 #include "json.hpp"
 #include "reasoning_restore_cache.hpp"
+#include "nemochonk_chat.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace hf {
@@ -193,7 +195,7 @@ inline std::string extract_reasoning_text(const nlohmann::json& m) {
 inline bool extract_tool_call_pair(
     const nlohmann::json& tc,
     std::string& out_name,
-    nlohmann::json& out_args) noexcept
+    nlohmann::json& out_args)
 {
     if (!tc.is_object()) return false;
     const nlohmann::json* fn = nullptr;
@@ -342,17 +344,62 @@ inline PrefixDiffDetail compare_messages_prefix(
     return diff;
 }
 
+// Compare the exact renderer inputs. Trimming content, ignoring tool IDs
+// (result ordering), or tolerating missing thinking is unsafe for token reuse.
+inline nlohmann::json render_keys(const nlohmann::json& messages) {
+    using json = nlohmann::json;
+    json keys = json::array();
+    for (const auto& m : messages) {
+        json fields = json::array({m.contains("reasoning_content")});
+        for (const auto* name : {"id", "tool_call_id", "reasoning", "reasoning_content"})
+            fields.push_back(m.contains(name) ? m[name] : json());
+        if (m.contains("content")) {
+            const auto& c = m["content"];
+            if (c.is_array()) {
+                for (const auto& p : c) {
+                    const auto type = rrc_detail::string_field(p, "type");
+                    if (type == "image" || type == "image_url" || type == "input_image")
+                        fields.push_back({"image", rrc_detail::image_digest(p)});
+                    else
+                        fields.push_back({"part", p});
+                }
+            } else if (c.is_string()) {
+                fields.push_back({"text", rrc_detail::sha256_hex(c.get_ref<const std::string&>())});
+            } else fields.push_back({"value", c});
+        }
+        json key = {{"role", m.value("role", "")}};
+        if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+            key["tool_calls"] = m["tool_calls"];
+            for (const auto& tc : m["tool_calls"])
+                fields.push_back({tc.contains("id") ? tc["id"] : json(),
+                                  tc.contains("call_id") ? tc["call_id"] : json()});
+        }
+        key["content"] = rrc_detail::sha256_hex(fields.dump());
+        keys.push_back(std::move(key));
+    }
+    return keys;
+}
+
+struct ImageSlot {
+    size_t pos, index, length;
+};
+
 struct TurnAnchor {
     uint64_t session_key = 0ULL;
     size_t msg_count = 0u;
     size_t pre_gen_pos = 0u;
     std::string effort;
     uint64_t tools_hash = 0ULL;
-    nlohmann::json msgs;
+    std::string msgs;
+    std::vector<int32_t> ids;
+    std::vector<ImageSlot> images;
+    std::vector<uint8_t> layout;
     uint64_t seq = 0ULL;
 };
 
 struct RewindLookupResult {
+    std::vector<int64_t> ids;
+    std::vector<ImageSlot> images;
     bool matched = false;
     bool exact_continue = false;
     bool rewound = false;
@@ -367,9 +414,12 @@ struct RewindLookupResult {
 class TurnAnchorRewindRing {
 public:
     static constexpr size_t kCapacity = kMaxTurnAnchors;
+    static constexpr size_t kMaxTokens = 1000000;
+    static constexpr size_t kMaxMetadata = 4000000;
 
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
+        ring_ = {};
         count_ = 0u;
         head_ = 0u;
         seq_ = 0u;
@@ -387,17 +437,40 @@ public:
         const nlohmann::json& msgs,
         size_t pre_gen_pos,
         const std::string& effort,
-        uint64_t tools_hash)
+        uint64_t tools_hash,
+        const std::vector<int64_t>& ids = {},
+        const std::vector<uint8_t>& layout = {},
+        const std::vector<ImageSlot>& images = {})
     {
-        if (!msgs.is_array()) return;
+        if (!msgs.is_array() || ids.size() > kMaxTokens ||
+            (!ids.empty() && ids.size() != pre_gen_pos) ||
+            std::any_of(ids.begin(), ids.end(), [](int64_t id) { return id < 0 || id > INT32_MAX; })) return;
+        const auto serialized = msgs.dump();
+        const size_t bytes = serialized.size() + effort.size() + layout.size() + images.size() * sizeof(ImageSlot);
+        if (bytes > kMaxMetadata) return;
         std::lock_guard<std::mutex> lk(mu_);
+        size_t tokens = ids.size(), metadata = bytes;
+        for (const auto& a : ring_) {
+            tokens += a.ids.size();
+            metadata += a.msgs.size() + a.effort.size() + a.layout.size() + a.images.size() * sizeof(ImageSlot);
+        }
+        while (count_ && (count_ == kCapacity || tokens > kMaxTokens || metadata > kMaxMetadata)) {
+            auto& old = ring_[(head_ + kCapacity - count_) % kCapacity];
+            tokens -= old.ids.size();
+            metadata -= old.msgs.size() + old.effort.size() + old.layout.size() + old.images.size() * sizeof(ImageSlot);
+            old = {};
+            --count_;
+        }
         TurnAnchor& slot = ring_[head_];
         slot.session_key = session_key;
         slot.msg_count = msgs.size();
         slot.pre_gen_pos = pre_gen_pos;
         slot.effort = effort;
         slot.tools_hash = tools_hash;
-        slot.msgs = msgs;
+        slot.msgs = serialized;
+        slot.ids.assign(ids.begin(), ids.end());
+        slot.layout = layout;
+        slot.images = images;
         slot.seq = ++seq_;
         head_ = (head_ + 1u) % kCapacity;
         if (count_ < kCapacity) ++count_;
@@ -409,12 +482,15 @@ public:
         reasoning_restored_turns_ += static_cast<uint64_t>(count);
     }
 
+    template<class Tokenizer = void>
     RewindLookupResult lookup(
         uint64_t session_key,
         const nlohmann::json& cur_msgs,
         const std::string& cur_effort,
         uint64_t cur_tools_hash,
-        bool tolerate_missing_reasoning = true)
+        bool tolerate_missing_reasoning = true,
+        const ChatEncodeOptions* opts = nullptr,
+        const Tokenizer* tok = nullptr)
     {
         RewindLookupResult res{};
         std::lock_guard<std::mutex> lk(mu_);
@@ -444,9 +520,27 @@ public:
             const size_t cur_session_rank = session_idx++;
 
             size_t matched_msgs = 0u;
+            const auto previous = nlohmann::json::parse(a.msgs);
             PrefixDiffDetail diff = compare_messages_prefix(
-                a.msgs, cur_msgs, a.effort, cur_effort, a.tools_hash, cur_tools_hash,
+                previous, cur_msgs, a.effort, cur_effort, a.tools_hash, cur_tools_hash,
                 tolerate_missing_reasoning, &matched_msgs);
+            if constexpr (!std::is_void_v<Tokenizer>) {
+                if (opts && diff.reason == PrefixMissReason::None) {
+                    if (a.ids.empty() || !tok || !safe_cut(a, cur_msgs, *opts)) {
+                        diff.reason = PrefixMissReason::Unknown;
+                    } else {
+                        res.ids.assign(a.ids.begin(), a.ids.end());
+                        res.images = a.images;
+                        if (!refresh_arguments(previous, cur_msgs, *tok, res) ||
+                            (cur_session_rank && !std::equal(a.ids.begin(), a.ids.end(),
+                                                             res.ids.begin(), res.ids.end()))) {
+                            diff.reason = PrefixMissReason::ToolCallArgsMismatch;
+                            res.ids.clear();
+                            res.images.clear();
+                        }
+                    }
+                }
+            }
             if (diff.reason == PrefixMissReason::None) {
                 res.matched = true;
                 res.anchor_msg_count = a.msg_count;
@@ -458,8 +552,6 @@ public:
                     ++exact_continue_hits_;
                 } else {
                     res.rewound = true;
-                    ++rewind_hits_;
-                    rewound_tokens_total_ += static_cast<uint64_t>(a.pre_gen_pos);
                 }
                 return res;
             }
@@ -481,6 +573,16 @@ public:
         last_miss_ = res.miss_reason;
         ++misses_;
         return res;
+    }
+
+    // Called after prefill, when the engine has actually kept or restored
+    // this many matching tokens. A lookup alone is only a candidate.
+    bool confirm_rewind(const RewindLookupResult& rw, size_t reused) {
+        if (!rw.rewound || !rw.rewind_pre_gen_pos || reused < rw.rewind_pre_gen_pos) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        ++rewind_hits_;
+        rewound_tokens_total_ += rw.rewind_pre_gen_pos;
+        return true;
     }
 
     size_t size() const noexcept {
@@ -519,6 +621,51 @@ public:
     }
 
 private:
+    static bool safe_cut(const TurnAnchor& a, const nlohmann::json& cur,
+                         const ChatEncodeOptions& opts) {
+        if (!opts.preserve_thinking || a.msg_count >= cur.size() ||
+            a.layout.empty() != opts.effort_layout.empty() ||
+            a.layout.size() > opts.effort_layout.size() ||
+            !std::equal(a.layout.begin(), a.layout.end(), opts.effort_layout.begin())) return false;
+        size_t users = 0;
+        for (size_t i = 0; i < a.msg_count; ++i) users += cur[i]["role"] == "user";
+        if (!users || (!a.layout.empty() && users > a.layout.size())) return false;
+        // A new result could reorder the preceding run across the cut.
+        return cur[a.msg_count - 1]["role"] != "tool" || cur[a.msg_count]["role"] != "tool";
+    }
+
+    // The full renderer preserves argument spelling. Semantic equivalence
+    // permits reuse of all other segments, never stale argument bytes.
+    static bool refresh_arguments(const nlohmann::json& prev, const nlohmann::json& cur,
+                                  const TekkenTokenizer& tok, RewindLookupResult& rw) {
+        size_t pos = 0;
+        for (size_t i = 0; i < prev.size(); ++i) {
+            if (prev[i]["role"] != "assistant" || !prev[i].contains("tool_calls")) continue;
+            const auto& calls = prev[i]["tool_calls"];
+            for (size_t j = 0; j < calls.size(); ++j) {
+                while (pos < rw.ids.size() && rw.ids[pos] != tok.args_id()) ++pos;
+                if (pos == rw.ids.size()) return false;
+                const size_t begin = ++pos;
+                while (pos < rw.ids.size() && !tok.is_special_token(rw.ids[pos])) ++pos;
+                const auto& next = cur[i]["tool_calls"][j];
+                if (calls[j].dump() == next.dump()) continue;
+                if (pos == rw.ids.size()) return false;
+                std::string name;
+                nlohmann::json args;
+                if (!extract_tool_call_pair(next, name, args)) return false;
+                std::string raw = args.is_string() ? args.get<std::string>() : args.dump();
+                if (args.is_null() || raw.empty()) raw = "{}";
+                const auto piece = tok.tokenize_segment(raw, false);
+                for (auto& image : rw.images)
+                    if (image.pos >= pos) image.pos = image.pos - (pos - begin) + piece.size();
+                rw.ids.erase(rw.ids.begin() + begin, rw.ids.begin() + pos);
+                rw.ids.insert(rw.ids.begin() + begin, piece.begin(), piece.end());
+                pos = begin + piece.size();
+            }
+        }
+        return true;
+    }
+
     mutable std::mutex mu_;
     std::array<TurnAnchor, kCapacity> ring_{};
     size_t head_ = 0u;
@@ -532,6 +679,113 @@ private:
     uint64_t reasoning_restored_turns_ = 0u;
     PrefixDiffDetail last_miss_{};
 };
+
+// Per-request state shared by streaming and non-streaming handlers.
+struct TurnRender {
+    uint64_t session = 0, tools_hash = 0;
+    std::string options;
+    nlohmann::json keys;
+    std::vector<uint8_t> layout;
+    RewindLookupResult hit;
+    bool eligible = false;
+
+    void prepare(TurnAnchorRewindRing& ring, const TekkenTokenizer& tok,
+                 const nlohmann::json& messages, const nlohmann::json& tools,
+                 const ChatEncodeOptions& opts, std::string_view session_id,
+                 bool vision) {
+        eligible = opts.preserve_thinking;
+        if (!eligible) return;
+        session = session_id.empty() ? ReasoningRestoreCache::fallback_session_hash(messages)
+                                     : compute_session_key(session_id);
+        tools_hash = compute_canonical_tools_hash(tools);
+        options = nlohmann::json::array({opts.reasoning_effort, opts.enable_thinking.value_or(true),
+                                         opts.enable_thinking.has_value(), opts.add_generation_prompt,
+                                         opts.preserve_thinking, vision}).dump();
+        layout = opts.effort_layout;
+        keys = render_keys(messages);
+        hit = ring.lookup(session, keys, options, tools_hash, false, &opts, &tok);
+    }
+
+    std::vector<int64_t> render(const Mistral5ChatEncoder& chat, const nlohmann::json& messages,
+                                const nlohmann::json& tools, const ChatEncodeOptions& opts) {
+        auto tail = chat.render_tokens(messages, tools, opts, hit.anchor_msg_count);
+        if (!hit.matched) return tail;
+        auto ids = std::move(hit.ids);
+        ids.insert(ids.end(), tail.begin(), tail.end());
+        return ids;
+    }
+
+    void record(TurnAnchorRewindRing& ring, const std::vector<int64_t>& ids) const {
+        if (eligible) ring.record_anchor(session, keys, ids.size(), options, tools_hash, ids, layout, hit.images);
+    }
+};
+
+template<class ImageLength, class AppendImage, class Special>
+void render_vision_tokens(const Mistral5ChatEncoder& chat, const TekkenTokenizer& tok,
+                          const nlohmann::json& sanitized_msgs, const nlohmann::json& prompt_tools,
+                          const ChatEncodeOptions& copts, const std::string& sentinel_prefix,
+                          TurnRender* turn, std::vector<int64_t>& out_prompt_ids,
+                          ImageLength image_length, AppendImage append_image, Special on_special) {
+    // Rebuild every embedding override from this request. Only text token
+    // ranges are copied. A new resize plan invalidates the cached cut.
+    if (turn && turn->hit.matched) {
+        auto& hit = turn->hit;
+        bool valid = true;
+        size_t end = 0;
+        for (const auto& slot : hit.images) {
+            if (!slot.length || slot.pos < end || slot.pos > hit.ids.size() ||
+                slot.length > hit.ids.size() - slot.pos || image_length(slot.index) != slot.length) {
+                valid = false;
+                break;
+            }
+            end = slot.pos + slot.length;
+        }
+        if (!valid) hit = {};
+        auto slots = std::move(hit.images);
+        hit.images.clear();
+        size_t pos = 0;
+        for (const auto& slot : slots) {
+            out_prompt_ids.insert(out_prompt_ids.end(), hit.ids.begin() + pos, hit.ids.begin() + slot.pos);
+            append_image(slot.index);
+            pos = slot.pos + slot.length;
+        }
+        out_prompt_ids.insert(out_prompt_ids.end(), hit.ids.begin() + pos, hit.ids.end());
+        hit.ids = {};
+    }
+    const auto segs = chat.encode_segments(sanitized_msgs, prompt_tools, copts,
+                                           turn ? turn->hit.anchor_msg_count : 0);
+    for (const auto& seg : segs) {
+        if (seg.allow_special) {
+            auto piece = tok.tokenize_segment(seg.text, true);
+            out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
+            on_special(seg.text);
+            continue;
+        }
+        size_t pos = 0;
+        while (pos < seg.text.size()) {
+            const size_t hit = seg.text.find(sentinel_prefix, pos);
+            if (hit == std::string::npos) {
+                auto piece = tok.tokenize_segment(std::string_view(seg.text).substr(pos), false);
+                out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
+                break;
+            }
+            if (hit > pos) {
+                auto piece = tok.tokenize_segment(
+                    std::string_view(seg.text).substr(pos, hit - pos), false);
+                out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
+            }
+            const size_t num_start = hit + sentinel_prefix.size();
+            const size_t end_delim = seg.text.find('\x1e', num_start);
+            if (end_delim == std::string::npos) {
+                throw std::runtime_error("opticpak: malformed internal image sentinel");
+            }
+            const size_t img_idx = static_cast<size_t>(
+                std::stoull(seg.text.substr(num_start, end_delim - num_start)));
+            append_image(img_idx);
+            pos = end_delim + 1u;
+        }
+    }
+}
 
 } // namespace turn_anchor
 } // namespace nemochonk

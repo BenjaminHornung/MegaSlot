@@ -15,8 +15,9 @@
 //       2) CLIP/Pixtral normalize: mean=(0.48145466, 0.4578275, 0.40821073),
 //                                  std =(0.26862954, 0.26130258, 0.27577711)
 //       3) patch_conv [2048, 3, 14, 14] (stride 14, no bias) -> ln_pre RMSNorm
-//       4) 30-layer Pixtral ViT: pre-RMSNorm, interleaved 2D axial RoPE
-//          (even freqs->row, odd freqs->col, NeoX split-half rotation),
+//       4) 30-layer Pixtral ViT: pre-RMSNorm, Mistral-native 2D axial RoPE
+//          (first half freqs[0::2]->row, second half freqs[1::2]->col,
+//           complex adjacent-pair rotation (2k, 2k+1)),
 //          bidirectional SDPA, SwiGLU FFN (2048 -> 6144 -> 2048)
 //       5) Optional C-2b AnchoredReEntry (train_vision_mmproj_nemochonk.py):
 //          capture h_22 (input of 0-indexed layer 22); after layer 29:
@@ -861,10 +862,12 @@ inline bool apply_anchored_reentry_c2b(
     return true;
 }
 
-// Exact Pixtral interleaved 2D RoPE tables matching vision_mmproj.py:254-276:
-//   freqs[k] = theta^(-2*k / head_dim) for k = 0 .. head_dim/2 - 1
-//   even k (0,2,4,...): angle = row * freqs[k]
-//   odd  k (1,3,5,...): angle = col * freqs[k]
+// Exact Mistral-native Pixtral 2D axial RoPE tables matching
+// mistral_inference.rope.precompute_freqs_cis_2d:
+//   freqs[m] = theta^(-2*m / head_dim) for m = 0 .. head_dim/2 - 1
+//   row_half = ceil(half / 2) (= 32 for head_dim=128)
+//   k in [0, row_half):    angle = row * freqs[2*k]                 (freqs[0::2])
+//   k in [row_half, half): angle = col * freqs[2*(k-row_half) + 1]  (freqs[1::2])
 // Outputs cos_half[n_tokens * (head_dim/2)] and sin_half[n_tokens * (head_dim/2)].
 inline bool compute_pixtral_2d_rope_tables(
     const PatchCoord* coords,
@@ -879,9 +882,10 @@ inline bool compute_pixtral_2d_rope_tables(
         return false;
     }
     const uint32_t half = head_dim / 2u;
+    const uint32_t row_half = (half + 1u) / 2u;
     std::vector<float> freqs(half, 0.0f);
-    for (uint32_t k = 0; k < half; ++k) {
-        freqs[k] = std::pow(rope_theta, -static_cast<float>(2u * k) / static_cast<float>(head_dim));
+    for (uint32_t m = 0; m < half; ++m) {
+        freqs[m] = std::pow(rope_theta, -static_cast<float>(2u * m) / static_cast<float>(head_dim));
     }
     cos_half.resize(n_tokens * half);
     sin_half.resize(n_tokens * half);
@@ -891,7 +895,9 @@ inline bool compute_pixtral_2d_rope_tables(
         float* ct = cos_half.data() + t * half;
         float* st = sin_half.data() + t * half;
         for (uint32_t k = 0; k < half; ++k) {
-            const float angle = ((k & 1u) == 0u ? r : c) * freqs[k];
+            const bool is_col = (k >= row_half);
+            const uint32_t freq_idx = is_col ? (2u * (k - row_half) + 1u) : (2u * k);
+            const float angle = (is_col ? c : r) * freqs[freq_idx];
             ct[k] = std::cos(angle);
             st[k] = std::sin(angle);
         }
@@ -899,7 +905,9 @@ inline bool compute_pixtral_2d_rope_tables(
     return true;
 }
 
-// NeoX split-half 2D RoPE on one head vector [head_dim] (vision_mmproj.py:279-288).
+// Complex adjacent-pair 2D RoPE on one head vector [head_dim], matching
+// mistral_inference.rope.apply_rotary_emb:
+//   (vec[2k] + i*vec[2k+1]) * (cos[k] + i*sin[k])
 inline void apply_pixtral_2d_rope_head_f32(
     float* vec,
     uint32_t head_dim,
@@ -907,16 +915,17 @@ inline void apply_pixtral_2d_rope_head_f32(
     const float* sin_half_tok) noexcept {
     const uint32_t half = head_dim / 2u;
     for (uint32_t k = 0; k < half; ++k) {
-        const float x0 = vec[k];
-        const float x1 = vec[k + half];
+        const uint32_t pair = k * 2u;
+        const float x0 = vec[pair];
+        const float x1 = vec[pair + 1u];
         const float c = cos_half_tok[k];
         const float s = sin_half_tok[k];
-        vec[k]        = x0 * c - x1 * s;
-        vec[k + half] = x1 * c + x0 * s;
+        vec[pair]      = x0 * c - x1 * s;
+        vec[pair + 1u] = x0 * s + x1 * c;
     }
 }
 
-// Exact Pixtral ViT block reference (interleaved NeoX 2D RoPE + bidirectional SDPA + SwiGLU).
+// Exact Mistral-native Pixtral ViT block reference (complex adjacent-pair 2D RoPE + bidirectional SDPA + SwiGLU).
 inline bool run_pixtral_vit_block_cpu_ref(
     const VitRefConfig& cfg,
     const VitBlockWeightsF32& w,

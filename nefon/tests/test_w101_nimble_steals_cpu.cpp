@@ -239,6 +239,8 @@ void test_s2_reasoning_restore_and_turn_anchor() {
     const auto rw_rewind = ring.lookup(sess, t3_mutated, "high", th2, true);
     CHECK(rw_rewind.matched && rw_rewind.rewound && !rw_rewind.exact_continue);
     CHECK(rw_rewind.rewind_pre_gen_pos == 131072u);
+    CHECK(ring.stats_json(true, rrc)["rewind_hits"] == 0u);
+    CHECK(ring.confirm_rewind(rw_rewind, 131072u));
 
     // Empty tool args "" == "{}" across anchor lookup.
     const json t4_req = json::array({

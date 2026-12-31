@@ -928,6 +928,17 @@ struct V4BurstPolicyInput {
     bool strides_aligned16 = false;
 };
 
+inline constexpr bool can_verify_schnellspur(const V4BurstPolicyInput& in) noexcept {
+    return in.initialized && !in.in_guest_mode && !in.batch_slab_mode &&
+           !in.has_runtime_lora && !in.dola_active && (!in.v4_loop_enabled || in.v4_skip_request_active);
+}
+
+inline constexpr bool can_verify_schnellspur_v4_two_stage(
+    const V4BurstPolicyInput& in, int verify_rows) noexcept {
+    return in.initialized && !in.in_guest_mode && !in.batch_slab_mode &&
+           !in.has_runtime_lora && !in.dola_active && in.v4_loop_enabled && verify_rows >= 5;
+}
+
 inline constexpr bool v4_single_pass_burst_eligible(const V4BurstPolicyInput& in) noexcept {
     if (!in.initialized || in.in_guest_mode || in.batch_slab_mode ||
         in.has_runtime_lora || in.dola_active || !in.v4_loop_enabled) {

@@ -552,7 +552,8 @@ static void render_vision_prompt_and_overrides(
     std::vector<int64_t>& out_prompt_ids,
     std::shared_ptr<omni::EmbedOverrideTable>& out_mm_table,
     std::vector<int>* out_msg_ends = nullptr,
-    int* out_tools_end = nullptr)
+    int* out_tools_end = nullptr,
+    turn_anchor::TurnRender* turn = nullptr)
 {
     out_prompt_ids.clear();
     if (out_msg_ends) out_msg_ends->clear();
@@ -575,17 +576,70 @@ static void render_vision_prompt_and_overrides(
     mm->spans.reserve(enc_imgs.size());
     mm->vision_spans.reserve(enc_imgs.size());
 
-    const auto segs = chat.encode_segments(sanitized_msgs, prompt_tools, copts);
-    for (const auto& seg : segs) {
-        if (seg.allow_special) {
-            auto piece = tok.tokenize_segment(seg.text, true);
-            out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
-            if (out_tools_end && seg.text == "[/AVAILABLE_TOOLS]") {
+    auto append_image = [&](size_t img_idx) {
+        if (img_idx >= enc_imgs.size()) {
+            throw std::runtime_error("opticpak: image sentinel index out of range");
+        }
+        const auto& ei = enc_imgs[img_idx];
+        const int32_t seq_start = static_cast<int32_t>(out_prompt_ids.size());
+        const int32_t seq_len = static_cast<int32_t>(ei.placeholder_tokens.size());
+        const int32_t embed_offset = mm->n_overrides;
+        int32_t embed_count = 0;
+        for (int32_t j = 0; j < seq_len; ++j) {
+            const int64_t tid = ei.placeholder_tokens[static_cast<size_t>(j)];
+            out_prompt_ids.push_back(tid);
+            if (tid == omni::kOmniTokImg) {
+                mm->override_seq_pos.push_back(seq_start + j);
+                mm->override_phase.push_back(omni::kOmniPhaseVision);
+                ++embed_count;
+            }
+        }
+        if (embed_count != static_cast<int32_t>(ei.plan.num_img_tokens()) ||
+            ei.embeds_fp16.size() != static_cast<size_t>(embed_count) * omni::kOmniHiddenDim) {
+            throw std::runtime_error("opticpak: placeholder/embedding row count mismatch");
+        }
+        mm->owned_embeds_fp16.insert(
+            mm->owned_embeds_fp16.end(), ei.embeds_fp16.begin(), ei.embeds_fp16.end());
+
+        omni::VisionSpanMeta vm;
+        vm.seq_start = seq_start;
+        vm.seq_len = seq_len;
+        vm.embed_count = embed_count;
+        vm.grid_t = 1;
+        vm.grid_h = static_cast<int32_t>(ei.plan.merged_h);
+        vm.grid_w = static_cast<int32_t>(ei.plan.merged_w);
+        vm.encoder_id = omni::kOmniEncoderPixtralFp16;
+        vm.mode_flags = ei.stats.reentry_applied ? 0x1u : 0x0u;
+        vm.frame_ts_ms = -1;
+        vm.mrope_position_delta = 0;
+        vm.content_hash = Hash128{ei.content_hash.hi, ei.content_hash.lo};
+        vm.projector_hash = Hash128{ei.projector_hash.hi, ei.projector_hash.lo};
+
+        omni::MultimodalSpan sp;
+        sp.modality = omni::OmniModality::VisionImage;
+        sp.seq_start = seq_start;
+        sp.seq_len = seq_len;
+        sp.embed_offset = embed_offset;
+        sp.embed_count = embed_count;
+        sp.meta_index = static_cast<int32_t>(mm->vision_spans.size());
+        sp.lora_phase_id = omni::kOmniPhaseVision;
+
+        mm->vision_spans.push_back(vm);
+        mm->spans.push_back(sp);
+        mm->n_overrides += embed_count;
+        if (turn) turn->hit.images.push_back({static_cast<size_t>(seq_start), img_idx, static_cast<size_t>(seq_len)});
+    };
+
+    turn_anchor::render_vision_tokens(chat, tok, sanitized_msgs, prompt_tools, copts,
+        sentinel_prefix, turn, out_prompt_ids,
+        [&](size_t i) { return i < enc_imgs.size() ? enc_imgs[i].placeholder_tokens.size() : 0u; },
+        append_image, [&](const std::string& tag) {
+            if (out_tools_end && tag == "[/AVAILABLE_TOOLS]") {
                 *out_tools_end = static_cast<int>(out_prompt_ids.size());
             }
             if (out_msg_ends &&
-                (seg.text == "[/SYSTEM_PROMPT]" || seg.text == "[/INST]" ||
-                 seg.text == "</s>" || seg.text == "[/TOOL_RESULTS]")) {
+                (tag == "[/SYSTEM_PROMPT]" || tag == "[/INST]" ||
+                 tag == "</s>" || tag == "[/TOOL_RESULTS]")) {
                 if (rendered_msg_idx < orig_indices.size() &&
                     orig_indices[rendered_msg_idx] < out_msg_ends->size()) {
                     (*out_msg_ends)[orig_indices[rendered_msg_idx]] = static_cast<int>(out_prompt_ids.size());
@@ -594,81 +648,7 @@ static void render_vision_prompt_and_overrides(
                 }
                 ++rendered_msg_idx;
             }
-            continue;
-        }
-        size_t pos = 0;
-        while (pos < seg.text.size()) {
-            const size_t hit = seg.text.find(sentinel_prefix, pos);
-            if (hit == std::string::npos) {
-                auto piece = tok.tokenize_segment(std::string_view(seg.text).substr(pos), false);
-                out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
-                break;
-            }
-            if (hit > pos) {
-                auto piece = tok.tokenize_segment(
-                    std::string_view(seg.text).substr(pos, hit - pos), false);
-                out_prompt_ids.insert(out_prompt_ids.end(), piece.begin(), piece.end());
-            }
-            const size_t num_start = hit + sentinel_prefix.size();
-            const size_t end_delim = seg.text.find('\x1e', num_start);
-            if (end_delim == std::string::npos) {
-                throw std::runtime_error("opticpak: malformed internal image sentinel");
-            }
-            const size_t img_idx = static_cast<size_t>(
-                std::stoull(seg.text.substr(num_start, end_delim - num_start)));
-            if (img_idx >= enc_imgs.size()) {
-                throw std::runtime_error("opticpak: image sentinel index out of range");
-            }
-            const auto& ei = enc_imgs[img_idx];
-            const int32_t seq_start = static_cast<int32_t>(out_prompt_ids.size());
-            const int32_t seq_len = static_cast<int32_t>(ei.placeholder_tokens.size());
-            const int32_t embed_offset = mm->n_overrides;
-            int32_t embed_count = 0;
-            for (int32_t j = 0; j < seq_len; ++j) {
-                const int64_t tid = ei.placeholder_tokens[static_cast<size_t>(j)];
-                out_prompt_ids.push_back(tid);
-                if (tid == omni::kOmniTokImg) {
-                    mm->override_seq_pos.push_back(seq_start + j);
-                    mm->override_phase.push_back(omni::kOmniPhaseVision);
-                    ++embed_count;
-                }
-            }
-            if (embed_count != static_cast<int32_t>(ei.plan.num_img_tokens()) ||
-                ei.embeds_fp16.size() != static_cast<size_t>(embed_count) * omni::kOmniHiddenDim) {
-                throw std::runtime_error("opticpak: placeholder/embedding row count mismatch");
-            }
-            mm->owned_embeds_fp16.insert(
-                mm->owned_embeds_fp16.end(), ei.embeds_fp16.begin(), ei.embeds_fp16.end());
-
-            omni::VisionSpanMeta vm;
-            vm.seq_start = seq_start;
-            vm.seq_len = seq_len;
-            vm.embed_count = embed_count;
-            vm.grid_t = 1;
-            vm.grid_h = static_cast<int32_t>(ei.plan.merged_h);
-            vm.grid_w = static_cast<int32_t>(ei.plan.merged_w);
-            vm.encoder_id = omni::kOmniEncoderPixtralFp16;
-            vm.mode_flags = ei.stats.reentry_applied ? 0x1u : 0x0u;
-            vm.frame_ts_ms = -1;
-            vm.mrope_position_delta = 0;
-            vm.content_hash = Hash128{ei.content_hash.hi, ei.content_hash.lo};
-            vm.projector_hash = Hash128{ei.projector_hash.hi, ei.projector_hash.lo};
-
-            omni::MultimodalSpan sp;
-            sp.modality = omni::OmniModality::VisionImage;
-            sp.seq_start = seq_start;
-            sp.seq_len = seq_len;
-            sp.embed_offset = embed_offset;
-            sp.embed_count = embed_count;
-            sp.meta_index = static_cast<int32_t>(mm->vision_spans.size());
-            sp.lora_phase_id = omni::kOmniPhaseVision;
-
-            mm->vision_spans.push_back(vm);
-            mm->spans.push_back(sp);
-            mm->n_overrides += embed_count;
-            pos = end_delim + 1u;
-        }
-    }
+        });
 
     std::string val_err;
     if (!mm->validate(out_prompt_ids.data(), static_cast<int>(out_prompt_ids.size()),
@@ -677,6 +657,44 @@ static void render_vision_prompt_and_overrides(
     }
     out_mm_table = std::move(mm);
 }
+
+struct RestoreTurn {
+    nlohmann::json messages;
+    turn_anchor::TurnRender render;
+
+    void restore(ReasoningRestoreCache& cache, turn_anchor::TurnAnchorRewindRing& ring,
+                 const nlohmann::json& input, const ChatEncodeOptions& opts, OpticPakExtractedImages& vision) {
+        messages = input;
+        if (!opts.preserve_thinking) {
+            cache.note_opt_out();
+            return;
+        }
+        const auto count = cache.restore_messages(messages);
+        ring.note_reasoning_restored(count);
+        if (count && vision.has_images) {
+            for (size_t i = 0; i < messages.size(); ++i)
+                if (messages[i].contains("reasoning_content"))
+                    vision.sanitized_json[i]["reasoning_content"] = messages[i]["reasoning_content"];
+        }
+    }
+
+    void finish(ReasoningRestoreCache& cache, turn_anchor::TurnAnchorRewindRing& ring,
+                const std::string& path, const std::vector<int64_t>& ids, size_t reused,
+                const std::string& content, const nlohmann::json& calls,
+                const std::string& reasoning, httplib::Response* response) const {
+        if (cache.record_turn(messages, content, calls, reasoning) &&
+            !path.empty() && !cache.save_to_file(path))
+            std::fprintf(stderr, "[NemoChonkServer] reasoning cache snapshot write failed\n");
+        if (!render.eligible) return;
+        const auto& hit = render.hit;
+        const bool verified = ring.confirm_rewind(hit, reused);
+        // SSE headers have already gone out by the time prefill is verified.
+        if (response && hit.rewound)
+            response->set_header("X-MegaSlot-Prefix-Rescue", verified
+                ? "rewind:" + std::to_string(hit.rewind_pre_gen_pos) : "miss:not_resident");
+        render.record(ring, ids);
+    }
+};
 
 struct AtomicToolPinLeaseGuard {
     NemoChonkEngine& eng;
@@ -3071,10 +3089,16 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       pro7_async_opticpak_enabled_(parse_pro7_async_opticpak_env()),
       hetero_studio_batch_enabled_(parse_hetero_studio_batch_env() || b4_studio_turbo_enabled_),
       hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_),
+      hetero_solo_bypass_enabled_(perf_audit::parse_bool_env(hf::env::get("NEFON_HETERO_SOLO_BYPASS"))),
       reasoning_restore_cache_enabled_(turn_anchor::reasoning_restore_cache_env_enabled())
 {
     reasoning_restore_cache_.set_enabled(reasoning_restore_cache_enabled_);
     if (reasoning_restore_cache_enabled_) {
+        if (const char* path = hf::env::get("NEFON_REASONING_RESTORE_PATH"); path && *path) {
+            reasoning_restore_path_ = path;
+            if (!reasoning_restore_cache_.load_from_file(reasoning_restore_path_))
+                std::fprintf(stderr, "[NemoChonkServer] reasoning snapshot absent or invalid, starting empty\n");
+        }
         std::fprintf(stderr,
                      "[NemoChonkServer] Wave-101 [S2] NEFON_REASONING_RESTORE_CACHE=1 armed (cap=%zu, turn_anchor_ring=%zu)\n",
                      reasoning_restore_cache_.capacity(), turn_anchor::TurnAnchorRewindRing::kCapacity);
@@ -4144,15 +4168,13 @@ struct ServerHeteroBackend {
         return owner_engine().config().vocab_size;
     }
 
-    bool has_any_runtime_lora() const noexcept {
-        return owner_engine().has_any_runtime_lora();
+    bool has_effective_runtime_lora() const noexcept {
+        return owner_engine().has_effective_runtime_lora_snapshot();
     }
 
-    bool has_active_runtime_lora() const noexcept {
-        if constexpr (requires { owner_engine().has_active_runtime_lora(); }) {
-            return owner_engine().has_active_runtime_lora();
-        }
-        return owner_engine().has_any_runtime_lora();
+    bool matches_lora_stack(std::string_view expected) const {
+        const auto cur = owner_engine().active_runtime_lora_snapshot();
+        return expected == batch_unlock::make_canonical_lora_stack_id(cur.name, static_cast<int>(cur.phase));
     }
 
     void get_greedy_bans(int32_t& out_a, int32_t& out_b) const noexcept {
@@ -4347,6 +4369,9 @@ public:
     }
     bool stopping() const noexcept { return runner_.stopping(); }
     int active_slot_count() const noexcept { return runner_.active_slot_count(); }
+    bool can_bypass_for_solo(const std::atomic<size_t>& in_flight) const {
+        return runner_.can_bypass_for_solo(in_flight);
+    }
     std::vector<LiveSessionMonitor::QueuedRequestInfo> queued_snapshot() const {
         return runner_.queued_snapshot();
     }
@@ -4422,6 +4447,17 @@ NemoChonkHttpServer::collect_queued_snapshot() const {
     return out;
 }
 
+bool NemoChonkHttpServer::can_bypass_hetero_for_solo() const {
+    if (!hetero_solo_bypass_enabled_) return false;
+    std::shared_ptr<HeteroBatchRunner> runner;
+    {
+        std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+        runner = hetero_runner_;
+        if (!runner) return should_bypass_hetero_for_solo(true, 0, 0, in_flight_generation_requests_.load());
+    }
+    return runner->can_bypass_for_solo(in_flight_generation_requests_);
+}
+
 bool NemoChonkHttpServer::try_run_hetero_generation(
     uint64_t rid,
     const std::vector<int64_t>& prompt_ids,
@@ -4486,9 +4522,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
                 cur_r->active_lora_cohort_snapshot(cohort_locked, cohort_stack_id);
             }
         }
-        const bool lora_blocks = b4_studio_turbo_enabled_
-            ? engine_.has_active_runtime_lora()
-            : engine_.has_any_runtime_lora();
+        const bool lora_blocks = engine_.has_slot0() || engine_.has_slot1() || !cur_lora.name.empty();
         const char* studio_rej = hetero_studio_reject_reason(
             params, prompt_ids.size(), forced_tool,
             lora_blocks, engine_.has_decensor_loaded(), clm_res_active,
@@ -4505,7 +4539,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         if (prompt_ids.size() < 2) return reject("prompt_too_short");
         if (params.has_media || (params.mm_overrides && !params.mm_overrides->empty())) return reject("media");
         if (forced_tool || !params.forced_after_think.empty()) return reject("forced_tool");
-        if (!params.lora_adapter.empty() || engine_.has_any_runtime_lora() ||
+        if (!params.lora_adapter.empty() || engine_.has_effective_runtime_lora_snapshot() ||
             engine_.has_decensor_loaded()) return reject("runtime_lora");
         if (params.response_format.active()) return reject("grammar");
         if (params.persistent_mode || params.persistent_verify_passes > 0) return reject("persistent");
@@ -4877,6 +4911,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     fin = mailbox->finish_info();
+    if (fin.retry_solo && !aborted_by_consumer) return reject("divergent_lora_stack");
     if (!consumer_forced_reason && !fin.finish_reason.empty()) {
         res.finish_reason = fin.finish_reason;
     }
@@ -5071,7 +5106,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
     // Wave-48B / Wave-82 Track B2: opt-in heterogeneous continuous streaming batching.
     std::string hetero_reject_reason;
-    if (allow_coalesce && hetero_runner_enabled_) {
+    const bool solo_bypass = allow_coalesce && hetero_runner_enabled_ && can_bypass_hetero_for_solo();
+    if (allow_coalesce && hetero_runner_enabled_ && !solo_bypass) {
         if (try_run_hetero_generation(
                 rid, prompt_ids, params, tools, forced_tool_name, rng_state,
                 on_token, is_anthropic, is_stream, cancel_check, on_prefill_done,
@@ -5085,10 +5121,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
     const char* route_rej_now = engine_batch_route_reject_reason(engine_);
     const bool cb_open_now = !batch_circuit_breaker_.allow(scheduler_now_ms());
-    if (!allow_coalesce) {
+    if (solo_bypass) {
+        res.non_batch_reason = "solo_bypass";
+    } else if (!allow_coalesce) {
         res.non_batch_reason = "coalesce_disallowed";
     } else if (!hetero_reject_reason.empty() && hetero_studio_batch_enabled_) {
-        res.non_batch_reason = std::move(hetero_reject_reason);
+        res.non_batch_reason = hetero_reject_reason;
     } else if (route_rej_now[0] != '\0') {
         res.non_batch_reason = route_rej_now;
     } else if (cb_open_now) {
@@ -5098,7 +5136,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     } else if (is_stream || on_token) {
         res.non_batch_reason = "stream";
     }
-    if (allow_coalesce && batch_coalesce_active() && !is_stream && !on_token) {
+    if (allow_coalesce && !solo_bypass && hetero_reject_reason != "divergent_lora_stack" &&
+        batch_coalesce_active() && !is_stream && !on_token) {
         const bool cohort_has_tools = (tools.is_array() && !tools.empty()) || !forced_tool_name.empty();
         const bool batch_lp_supported = engine_supports_batch_logprobs(engine_) && !on_logprob;
         const bool deepconf_wants_batch_lp =
@@ -6623,8 +6662,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     };
     const int evict_v4_tier = CostBasedDraftPlanner::v4_tier_bucket(static_cast<int>(v4_eff_tier));
     const bool evict_lora_active =
-        engine_.has_lora() || engine_.has_any_runtime_lora() ||
-        !params.lora_adapter.empty() || !engine_.active_runtime_lora_name().empty();
+        engine_.has_lora() || engine_.has_effective_runtime_lora();
     const bool sd_effort_none = (v4_eff_tier == hf::nemochonk::v4_nested::V4EffortTier::None);
     const bool sd_persistent = params.persistent_mode || (v4_eff_tier == hf::nemochonk::v4_nested::V4EffortTier::Persistent);
     const bool sd_allow_persistent = specdepth_policy_.enabled
@@ -9674,7 +9712,8 @@ bool NemoChonkHttpServer::live_exact_reusable(const std::vector<int64_t>& prompt
     if (live_exact_lora_name_ != lora_now.name || live_exact_lora_phase_ != lora_now.phase) return false;
     if (live_exact_ring_slot_ != ring_slot_now) return false;
     if (!live_exact_v4_key_matches(live_exact_v4_tier_, live_exact_v4_skip_, req_v4_tier, req_v4_skip)) return false;
-    const bool phase_sensitive = engine_.has_any_runtime_lora() || engine_.has_decensor();
+    const bool phase_sensitive = engine_.has_slot0() || engine_.has_slot1() ||
+                                 !lora_now.name.empty() || engine_.has_decensor();
     if (phase_sensitive && live_exact_expect_think_ != params.start_in_think) return false;
     // Wave-56 Phase-A: token-only exact-logit reuse must never cross a media change. Media on
     // either side without a matching media identity disables reuse (plan W55 §3 "Live logits").
@@ -13053,6 +13092,7 @@ void NemoChonkHttpServer::run() {
     // POST /v1/chat/completions (OpenAI-Compatible Streaming & Non-Streaming)
     // =========================================================================
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        auto generation_guard = std::make_shared<GenerationRequestGuard>(in_flight_generation_requests_);
         const uint64_t rid = ++req_count_;
         nlohmann::json body;
         try {
@@ -13166,9 +13206,11 @@ void NemoChonkHttpServer::run() {
             return;
         }
         std::shared_ptr<omni::EmbedOverrideTable> vision_mm_table;
-        std::shared_ptr<nlohmann::json> rrc_msgs_ptr;
-        uint64_t rrc_session_key = 0ULL;
-        uint64_t rrc_tools_hash = 0ULL;
+        std::shared_ptr<RestoreTurn> rrc_msgs_ptr;
+        if (reasoning_restore_cache_enabled_) {
+            rrc_msgs_ptr = std::make_shared<RestoreTurn>();
+            rrc_msgs_ptr->restore(reasoning_restore_cache_, turn_anchor_ring_, messages, copts, vision_ext);
+        }
         if (vision_ext.has_images) {
             const RequestPriority enc_prio = parse_request_priority_headers(
                 req.get_header_value("X-MegaSlot-Priority"),
@@ -13233,6 +13275,9 @@ void NemoChonkHttpServer::run() {
                 eff_res = resolve_effort_for_request(
                     render_messages, prompt_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(),
                     effort_mode_override, &vision_ext.sentinel_prefix, &enc_imgs, req_persistent);
+                if (rrc_msgs_ptr && !cc_info.has_any && !tc_spec.forces_tool())
+                    rrc_msgs_ptr->render.prepare(turn_anchor_ring_, tok_, rrc_msgs_ptr->messages,
+                        prompt_tools, copts, req.get_header_value("X-MegaSlot-Session"), true);
                 if (cc_info.has_any) {
                     std::vector<int> msg_ends;
                     int tools_end = 0;
@@ -13246,7 +13291,7 @@ void NemoChonkHttpServer::run() {
                     render_vision_prompt_and_overrides(
                         chat_, tok_, render_messages, prompt_tools, copts,
                         vision_ext.sentinel_prefix, enc_imgs,
-                        prompt_ids, vision_mm_table);
+                        prompt_ids, vision_mm_table, nullptr, nullptr, rrc_msgs_ptr ? &rrc_msgs_ptr->render : nullptr);
                 }
                 if (tc_spec.forces_tool()) {
                     forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
@@ -13265,31 +13310,13 @@ void NemoChonkHttpServer::run() {
             try {
                 eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                     copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
-                const nlohmann::json* chat_msgs_in = &messages;
-                if (reasoning_restore_cache_enabled_) {
-                    rrc_msgs_ptr = std::make_shared<nlohmann::json>(messages);
-                    rrc_session_key = turn_anchor::compute_session_key(req.get_header_value("X-MegaSlot-Session"));
-                    rrc_tools_hash = turn_anchor::compute_canonical_tools_hash(prompt_tools);
-                    if (copts.preserve_thinking) {
-                        const size_t n_rest = reasoning_restore_cache_.restore_messages(*rrc_msgs_ptr);
-                        turn_anchor_ring_.note_reasoning_restored(n_rest);
-                    } else {
-                        reasoning_restore_cache_.note_opt_out();
-                    }
-                    const auto rw = turn_anchor_ring_.lookup(
-                        rrc_session_key, *rrc_msgs_ptr, eff_norm, rrc_tools_hash, true);
-                    if (rw.exact_continue) {
-                        res.set_header("X-MegaSlot-Prefix-Rescue", "continue");
-                    } else if (rw.rewound) {
-                        res.set_header("X-MegaSlot-Prefix-Rescue", "rewind:" + std::to_string(rw.rewind_pre_gen_pos));
-                    } else {
-                        res.set_header("X-MegaSlot-Prefix-Rescue", "miss:" + rw.miss_reason.format_compact());
-                    }
-                    chat_msgs_in = rrc_msgs_ptr.get();
-                }
+                const auto* chat_msgs_in = rrc_msgs_ptr ? &rrc_msgs_ptr->messages : &messages;
                 eff_res = resolve_effort_for_request(
                     *chat_msgs_in, prompt_tools, copts, eff_max_tokens, eff_norm, rc_snap.get(),
                     effort_mode_override, nullptr, nullptr, req_persistent);
+                if (rrc_msgs_ptr && !cc_info.has_any && !tc_spec.forces_tool())
+                    rrc_msgs_ptr->render.prepare(turn_anchor_ring_, tok_, rrc_msgs_ptr->messages,
+                        prompt_tools, copts, req.get_header_value("X-MegaSlot-Session"), false);
                 if (cc_info.has_any) {
                     std::vector<int> msg_ends;
                     int tools_end = 0;
@@ -13297,7 +13324,9 @@ void NemoChonkHttpServer::run() {
                     cache_break_offsets = resolve_cache_control_offsets(
                         cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
                 } else {
-                    prompt_ids = chat_.render_tokens(*chat_msgs_in, prompt_tools, copts);
+                    prompt_ids = rrc_msgs_ptr
+                        ? rrc_msgs_ptr->render.render(chat_, *chat_msgs_in, prompt_tools, copts)
+                        : chat_.render_tokens(*chat_msgs_in, prompt_tools, copts);
                 }
                 if (tc_spec.forces_tool()) {
                     forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
@@ -13337,6 +13366,7 @@ void NemoChonkHttpServer::run() {
                         }
                         if (comp_ids.size() < prompt_ids.size()) {
                             prompt_ids = std::move(comp_ids);
+                            if (rrc_msgs_ptr) rrc_msgs_ptr->render.eligible = false;
                             cache_break_offsets.clear();
                         }
                     } catch (const std::exception& e) {
@@ -13347,6 +13377,11 @@ void NemoChonkHttpServer::run() {
             }
         }
 
+        if (rrc_msgs_ptr && rrc_msgs_ptr->render.eligible) {
+            const auto& hit = rrc_msgs_ptr->render.hit;
+            if (!hit.rewound) res.set_header("X-MegaSlot-Prefix-Rescue",
+                hit.exact_continue ? "msg-continue" : "miss:" + hit.miss_reason.format_compact());
+        }
         if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
             err_count_.fetch_add(1);
             res.status = 400;
@@ -13661,9 +13696,9 @@ void NemoChonkHttpServer::run() {
                 gres.infgram_ood_skips, gres.infgram_hit_rate);
             append_batch_timing_json(resp["timings"], gres);
             append_deepconf_timings_json(resp["timings"], gres);
-            if (rrc_msgs_ptr && !gres.console_aborted) {
-                reasoning_restore_cache_.record_turn(*rrc_msgs_ptr, clean_content, parsed_calls, reasoning);
-                turn_anchor_ring_.record_anchor(rrc_session_key, *rrc_msgs_ptr, prompt_ids.size(), eff_norm, rrc_tools_hash);
+            if (rrc_msgs_ptr && !gres.console_aborted && !gres.aborted) {
+                rrc_msgs_ptr->finish(reasoning_restore_cache_, turn_anchor_ring_, reasoning_restore_path_,
+                    prompt_ids, gres.actual_reused_tokens, clean_content, parsed_calls, reasoning, &res);
             }
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
             set_cache_breakpoint_header(res, cache_break_offsets);
@@ -13678,6 +13713,7 @@ void NemoChonkHttpServer::run() {
         res.set_chunked_content_provider(
             "text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) mutable -> bool {
+                (void)generation_guard; // Retain through deferred SSE delivery and disconnect.
                 try {
                     auto send_chunk = [&](const nlohmann::json& delta, const nlohmann::json& finish_reason,
                                           const nlohmann::json* usage = nullptr,
@@ -13861,9 +13897,9 @@ void NemoChonkHttpServer::run() {
 
                     const std::string finish = gres.console_aborted ? "stop" : (any_tool ? "tool_calls" : gres.finish_reason);
                     record_tool_wait_finish(rid, finish);
-                    if (rrc_msgs_ptr && !gres.console_aborted) {
-                        reasoning_restore_cache_.record_turn(*rrc_msgs_ptr, rrc_acc_content, rrc_acc_tools, rrc_acc_reasoning);
-                        turn_anchor_ring_.record_anchor(rrc_session_key, *rrc_msgs_ptr, prompt_ids.size(), eff_norm, rrc_tools_hash);
+                    if (rrc_msgs_ptr && !gres.console_aborted && !gres.aborted) {
+                        rrc_msgs_ptr->finish(reasoning_restore_cache_, turn_anchor_ring_, reasoning_restore_path_,
+                            prompt_ids, gres.actual_reused_tokens, rrc_acc_content, rrc_acc_tools, rrc_acc_reasoning, nullptr);
                     }
                     if (params.return_logprobs && !pending_lps.empty()) {
                         const nlohmann::json lp = take_pending_lps_json();
@@ -14027,6 +14063,7 @@ void NemoChonkHttpServer::run() {
     });
 
     svr.Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
+        auto generation_guard = std::make_shared<GenerationRequestGuard>(in_flight_generation_requests_);
         const uint64_t rid = ++req_count_;
         nlohmann::json body;
         try {
@@ -14123,9 +14160,11 @@ void NemoChonkHttpServer::run() {
             return;
         }
         std::shared_ptr<omni::EmbedOverrideTable> anth_mm_table;
-        std::shared_ptr<nlohmann::json> anth_rrc_msgs;
-        uint64_t anth_rrc_sess = 0ULL;
-        uint64_t anth_rrc_tools = 0ULL;
+        std::shared_ptr<RestoreTurn> anth_rrc_msgs;
+        if (reasoning_restore_cache_enabled_) {
+            anth_rrc_msgs = std::make_shared<RestoreTurn>();
+            anth_rrc_msgs->restore(reasoning_restore_cache_, turn_anchor_ring_, o_msgs, copts, anth_vis);
+        }
         if (anth_vis.has_images) {
             const RequestPriority enc_prio = parse_request_priority_headers(
                 req.get_header_value("X-MegaSlot-Priority"),
@@ -14190,6 +14229,9 @@ void NemoChonkHttpServer::run() {
                 eff_res = resolve_effort_for_request(
                     render_o_msgs, prompt_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(),
                     effort_mode_override, &anth_vis.sentinel_prefix, &enc_imgs, anth_persistent);
+                if (anth_rrc_msgs && !cc_info.has_any && !tc_spec.forces_tool())
+                    anth_rrc_msgs->render.prepare(turn_anchor_ring_, tok_, anth_rrc_msgs->messages,
+                        prompt_tools, copts, req.get_header_value("X-MegaSlot-Session"), true);
                 if (cc_info.has_any) {
                     std::vector<int> msg_ends;
                     int tools_end = 0;
@@ -14203,7 +14245,7 @@ void NemoChonkHttpServer::run() {
                     render_vision_prompt_and_overrides(
                         chat_, tok_, render_o_msgs, prompt_tools, copts,
                         anth_vis.sentinel_prefix, enc_imgs,
-                        prompt_ids, anth_mm_table);
+                        prompt_ids, anth_mm_table, nullptr, nullptr, anth_rrc_msgs ? &anth_rrc_msgs->render : nullptr);
                 }
                 if (tc_spec.forces_tool()) {
                     forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
@@ -14222,31 +14264,13 @@ void NemoChonkHttpServer::run() {
             try {
                 eff_norm = Mistral5ChatEncoder::normalize_reasoning_effort(
                     copts.enable_thinking, copts.reasoning_effort, rc_snap->default_effort);
-                const nlohmann::json* anth_msgs_in = &o_msgs;
-                if (reasoning_restore_cache_enabled_) {
-                    anth_rrc_msgs = std::make_shared<nlohmann::json>(o_msgs);
-                    anth_rrc_sess = turn_anchor::compute_session_key(req.get_header_value("X-MegaSlot-Session"));
-                    anth_rrc_tools = turn_anchor::compute_canonical_tools_hash(prompt_tools);
-                    if (copts.preserve_thinking) {
-                        const size_t n_rest = reasoning_restore_cache_.restore_messages(*anth_rrc_msgs);
-                        turn_anchor_ring_.note_reasoning_restored(n_rest);
-                    } else {
-                        reasoning_restore_cache_.note_opt_out();
-                    }
-                    const auto rw = turn_anchor_ring_.lookup(
-                        anth_rrc_sess, *anth_rrc_msgs, eff_norm, anth_rrc_tools, true);
-                    if (rw.exact_continue) {
-                        res.set_header("X-MegaSlot-Prefix-Rescue", "continue");
-                    } else if (rw.rewound) {
-                        res.set_header("X-MegaSlot-Prefix-Rescue", "rewind:" + std::to_string(rw.rewind_pre_gen_pos));
-                    } else {
-                        res.set_header("X-MegaSlot-Prefix-Rescue", "miss:" + rw.miss_reason.format_compact());
-                    }
-                    anth_msgs_in = anth_rrc_msgs.get();
-                }
+                const auto* anth_msgs_in = anth_rrc_msgs ? &anth_rrc_msgs->messages : &o_msgs;
                 eff_res = resolve_effort_for_request(
                     *anth_msgs_in, prompt_tools, copts, anth_max_tokens, eff_norm, rc_snap.get(),
                     effort_mode_override, nullptr, nullptr, anth_persistent);
+                if (anth_rrc_msgs && !cc_info.has_any && !tc_spec.forces_tool())
+                    anth_rrc_msgs->render.prepare(turn_anchor_ring_, tok_, anth_rrc_msgs->messages,
+                        prompt_tools, copts, req.get_header_value("X-MegaSlot-Session"), false);
                 if (cc_info.has_any) {
                     std::vector<int> msg_ends;
                     int tools_end = 0;
@@ -14254,7 +14278,9 @@ void NemoChonkHttpServer::run() {
                     cache_break_offsets = resolve_cache_control_offsets(
                         cc_info, msg_ends, tools_end, static_cast<int>(prompt_ids.size()));
                 } else {
-                    prompt_ids = chat_.render_tokens(*anth_msgs_in, prompt_tools, copts);
+                    prompt_ids = anth_rrc_msgs
+                        ? anth_rrc_msgs->render.render(chat_, *anth_msgs_in, prompt_tools, copts)
+                        : chat_.render_tokens(*anth_msgs_in, prompt_tools, copts);
                 }
                 if (tc_spec.forces_tool()) {
                     forced_prefix = build_mistral5_forced_prefix(tc_spec, tok_, forced_ids);
@@ -14276,6 +14302,11 @@ void NemoChonkHttpServer::run() {
             res.set_header("X-MegaSlot-Perf-Audit", build_perf_audit_report().header_value);
         }
 
+        if (anth_rrc_msgs && anth_rrc_msgs->render.eligible) {
+            const auto& hit = anth_rrc_msgs->render.hit;
+            if (!hit.rewound) res.set_header("X-MegaSlot-Prefix-Rescue",
+                hit.exact_continue ? "msg-continue" : "miss:" + hit.miss_reason.format_compact());
+        }
         if (static_cast<int>(prompt_ids.size()) >= effective_max_ctx() - 2) {
             err_count_.fetch_add(1);
             res.status = 400;
@@ -14498,9 +14529,9 @@ void NemoChonkHttpServer::run() {
                 {"stop_sequence", gres.matched_stop_sequence.empty() ? nlohmann::json(nullptr) : nlohmann::json(gres.matched_stop_sequence)},
                 {"usage", usage.to_json()}
             };
-            if (anth_rrc_msgs && !gres.console_aborted) {
-                reasoning_restore_cache_.record_turn(*anth_rrc_msgs, clean_content, parsed_calls, reasoning);
-                turn_anchor_ring_.record_anchor(anth_rrc_sess, *anth_rrc_msgs, prompt_ids.size(), eff_norm, anth_rrc_tools);
+            if (anth_rrc_msgs && !gres.console_aborted && !gres.aborted) {
+                anth_rrc_msgs->finish(reasoning_restore_cache_, turn_anchor_ring_, reasoning_restore_path_,
+                    prompt_ids, gres.actual_reused_tokens, clean_content, parsed_calls, reasoning, &res);
             }
             set_prefix_hit_headers(res, prompt_ids.size(), gres.prefix_hit);
             set_cache_breakpoint_header(res, cache_break_offsets);
@@ -14519,6 +14550,7 @@ void NemoChonkHttpServer::run() {
         res.set_chunked_content_provider(
             "text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) mutable -> bool {
+                (void)generation_guard; // Retain through deferred SSE delivery and disconnect.
                 try {
                     auto send_ev = [&](const char* ev, const nlohmann::json& data) -> bool {
                         std::string s = std::string("event: ") + ev + "\ndata: " + safe_json_dump(data) + "\n\n";
@@ -14556,8 +14588,11 @@ void NemoChonkHttpServer::run() {
                             open_type = 0;
                         }
                     };
+                    std::string restored_thinking, restored_text;
+                    nlohmann::json restored_calls = nlohmann::json::array();
                     auto emit_thinking = [&](const std::string& s) {
                         if (s.empty()) return;
+                        if (anth_rrc_msgs) restored_thinking += s;
                         if (open_type != 1) {
                             close_open();
                             (void)send_ev("content_block_start", {
@@ -14574,6 +14609,7 @@ void NemoChonkHttpServer::run() {
                     };
                     auto emit_text = [&](const std::string& s) {
                         if (s.empty()) return;
+                        if (anth_rrc_msgs) restored_text += s;
                         if (open_type != 2) {
                             close_open();
                             (void)send_ev("content_block_start", {
@@ -14591,6 +14627,7 @@ void NemoChonkHttpServer::run() {
                     bool any_tool = false;
                     auto emit_tool = [&](const nlohmann::json& tc) {
                         any_tool = true;
+                        if (anth_rrc_msgs) restored_calls.push_back(tc);
                         close_open();
                         const int idx = block_idx++;
                         const std::string args = tc["function"].value("arguments", "{}");
@@ -14724,6 +14761,10 @@ void NemoChonkHttpServer::run() {
                         ? "end_turn"
                         : (any_tool ? "tool_use" : (gres.finish_reason == "length" ? "max_tokens" : "end_turn"));
                     record_tool_wait_finish(rid, stop_reason);
+                    if (anth_rrc_msgs && !gres.console_aborted && !gres.aborted) {
+                        anth_rrc_msgs->finish(reasoning_restore_cache_, turn_anchor_ring_, reasoning_restore_path_,
+                            prompt_ids, gres.actual_reused_tokens, restored_text, restored_calls, restored_thinking, nullptr);
+                    }
                     const AnthropicUsage final_usage = compute_anthropic_usage(
                         prompt_ids.size(), gres.prefix_hit, gres.gen_ids.size(),
                         cc_info.has_any, max_cc_bp, prefix_cache_on);

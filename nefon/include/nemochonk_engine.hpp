@@ -64,6 +64,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_batch_unlock_policy.hpp"
 #include "nemochonk_agentic_ttft.hpp"
 #include "nemochonk_schnellspur.hpp"
+#include "nemochonk_generation_policy.hpp"
 #include "nemochonk_dh16_token_recycling.hpp"
 #include "nemochonk_online_draft_ttt.hpp"
 #include "safetensors_loader.hpp"
@@ -1763,6 +1764,15 @@ public:
     bool has_runtime_lora() const noexcept { return has_runtime_lora_; }
     bool has_any_runtime_lora() const noexcept { return has_runtime_lora_ || has_slot0_ || has_slot1_; }
     bool has_active_runtime_lora() const noexcept { return active_runtime_lora_idx_ != 0; }
+    // Engine owner only. HTTP admission must use the locked adapter snapshot.
+    bool has_effective_runtime_lora() const noexcept {
+        return RuntimeLoRAState{has_runtime_lora_, active_runtime_lora_idx_, has_slot0_, has_slot1_}
+            .has_effective_runtime_lora();
+    }
+    bool has_effective_runtime_lora_snapshot() const noexcept {
+        std::lock_guard<std::mutex> lk(active_lora_mtx_);
+        return has_effective_runtime_lora();
+    }
     // Slot 0 (OPSDC Always-On Reversible Adapter, alpha0 in [0.0, 1.15])
     bool has_slot0() const noexcept { return has_slot0_; }
     bool set_slot0_alpha(float alpha);
@@ -1930,10 +1940,19 @@ public:
         ScopedSpecDepthOverride(const ScopedSpecDepthOverride&) = delete;
         ScopedSpecDepthOverride& operator=(const ScopedSpecDepthOverride&) = delete;
     };
+    schnellspur::V4BurstPolicyInput schnellspur_policy_input() const noexcept {
+        schnellspur::V4BurstPolicyInput vin{};
+        vin.initialized = initialized_;
+        vin.in_guest_mode = in_guest_mode_;
+        vin.batch_slab_mode = batch_slab_mode_;
+        vin.has_runtime_lora = has_effective_runtime_lora();
+        vin.dola_active = dola_active_;
+        vin.v4_loop_enabled = v4_loop_enabled_;
+        vin.v4_skip_request_active = (v4_skip_on_effort_none_ && v4_skip_request_);
+        return vin;
+    }
     bool can_verify_schnellspur() const noexcept {
-        return initialized_ && !in_guest_mode_ && !batch_slab_mode_ &&
-               !has_any_runtime_lora() && !dola_active_ &&
-               (!v4_loop_enabled_ || (v4_skip_on_effort_none_ && v4_skip_request_));
+        return schnellspur::can_verify_schnellspur(schnellspur_policy_input());
     }
     bool can_verify_schnellspur_v4(int draft_k = hf::nemochonk::schnellspur::kV4MinBurstK) const noexcept {
         const bool v4_macro_active =
@@ -1948,14 +1967,7 @@ public:
         const int c_dim = cfg_.gdp_n_qk_heads * cfg_.gdp_qk_head_dim +
                           cfg_.gdp_n_qk_heads * cfg_.gdp_num_householder * cfg_.gdp_qk_head_dim +
                           cfg_.gdp_n_v_heads * cfg_.gdp_num_householder * cfg_.gdp_v_head_dim;
-        hf::nemochonk::schnellspur::V4BurstPolicyInput vin{};
-        vin.initialized = initialized_;
-        vin.in_guest_mode = in_guest_mode_;
-        vin.batch_slab_mode = batch_slab_mode_;
-        vin.has_runtime_lora = has_any_runtime_lora();
-        vin.dola_active = dola_active_;
-        vin.v4_loop_enabled = v4_loop_enabled_;
-        vin.v4_skip_request_active = (v4_skip_on_effort_none_ && v4_skip_request_);
+        auto vin = schnellspur_policy_input();
         vin.v4_macro_active_for_request = v4_macro_active;
         vin.draft_k = draft_k;
         vin.v4_scratch_rows = v4_scratch_rows_;
@@ -1977,9 +1989,7 @@ public:
         return hf::nemochonk::schnellspur::v4_single_pass_burst_eligible(vin);
     }
     bool can_verify_schnellspur_v4_two_stage() const noexcept {
-        return initialized_ && !in_guest_mode_ && !batch_slab_mode_ &&
-               !has_any_runtime_lora() && !dola_active_ &&
-               v4_loop_enabled_ && (verify_buf_rows_ >= 5);
+        return schnellspur::can_verify_schnellspur_v4_two_stage(schnellspur_policy_input(), verify_buf_rows_);
     }
     int verify_buf_rows() const noexcept { return verify_buf_rows_; }
     bool verify_schnellspur_burst(
@@ -3842,7 +3852,8 @@ private:
     bool save_prefix_boundaries_deferred_async(int old_pos, int new_pos);
     void join_deferred_ladder() noexcept;
     void save_prefix_state_at_slot(
-        const Hash128& h, int prefix_len, int ring_slot, CkptKind kind = CkptKind::Prompt);
+        const Hash128& h, int prefix_len, int ring_slot, CkptKind kind = CkptKind::Prompt,
+        Hash128 parent_hash = {});
     void touch_chain_root_last_locked(const std::vector<Hash128>& hashes, int n_blocks);
     void set_current_leaf(Hash128 n) noexcept;
     void record_session_manifest(
@@ -5493,6 +5504,7 @@ private:
     size_t prefix_kv_bytes_budget_ = 0;
     size_t prefix_state_bytes_used_ = 0;
     size_t prefix_state_bytes_budget_ = 0;
+    size_t prefix_protect_recent_ = 0;
     size_t kv_block_payload_bytes_ = 0;
     size_t state_payload_bytes_ = 0;
     size_t base_state_payload_bytes_ = 0;

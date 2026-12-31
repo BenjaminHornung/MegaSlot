@@ -133,6 +133,8 @@ struct MockHeteroBackend {
     int slot_cap() const noexcept { return max_ctx; }
     int vocab_size() const noexcept { return kTokVocab; }
     bool has_any_runtime_lora() const noexcept { return false; }
+    std::string bound_stack;
+    bool matches_lora_stack(std::string_view expected) const { return expected == bound_stack; }
     void set_lora_expect_think(bool) noexcept {}
     bool is_stop_token(int64_t tok) const noexcept { return tok == kTokEos; }
 
@@ -493,6 +495,24 @@ void test_four_concurrent_streaming_agents_staggered() {
     opt.coalesce_ms_override = 10;
     MockRunner runner(backend, opt);
     runner.start();
+
+    std::atomic<size_t> in_flight{1};
+    check(runner.can_bypass_for_solo(in_flight), "idle runner permits immediate solo");
+    std::shared_ptr<hf::nemochonk::SlotMailbox> pending;
+    {
+        auto lease = backend.turn_gate.acquire(hf::nemochonk::RequestPriority::Normal, nullptr, 10);
+        auto base = make_req(100, 1, 8, 4, 0, 4);
+        check(runner.submit(std::move(base), pending), "enqueue base behind solo lease");
+        check(!runner.can_bypass_for_solo(in_flight), "pending mailbox prevents bypass before admission");
+        backend.bound_stack = "slot2#p=0";
+    }
+    const auto stale = consume_sse(pending);
+    check(stale.tokens.empty() && stale.fin.retry_solo, "changed cartridge retries before output");
+    {
+        auto lease = backend.turn_gate.acquire(hf::nemochonk::RequestPriority::Normal, nullptr, 10);
+        backend.bound_stack.clear();
+        check(runner.can_bypass_for_solo(in_flight), "unadmitted mailbox released");
+    }
 
     // Agent 1 (tag=1): high effort, nowait_bias=1.0, hesitation suppressed ONLY inside [THINK]!
     // Agent 2 (tag=2): tools=true, effort=none, short prompt, staggered EOS after 6 tokens.

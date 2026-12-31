@@ -1348,9 +1348,10 @@ inline void apply_2d_rope_head_f32(
         vec[2u * i]      = x0 * c - x1 * s;
         vec[2u * i + 1u] = x0 * s + x1 * c;
     }
-    // Col rotation on [half .. head_dim)
+    // Col rotation on [half .. head_dim) using freqs[1::2] = theta^(-(4*i + 2) / head_dim).
     for (uint32_t i = 0; i < quarter; ++i) {
-        const float freq = std::pow(rope_theta, -static_cast<float>(2u * i) / static_cast<float>(half));
+        const float freq = std::pow(
+            rope_theta, -static_cast<float>(4u * i + 2u) / static_cast<float>(head_dim));
         const float angle = static_cast<float>(col) * freq;
         const float c = std::cos(angle);
         const float s = std::sin(angle);

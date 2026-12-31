@@ -14,6 +14,7 @@
 #include "env_compat.hpp"
 #include "m56_fast_path.hpp"
 #include "nemochonk_1m_safety.hpp"
+#include "nemochonk_turn_anchor_rewind.hpp"
 #include "exl3_format.hpp"
 #include "mslot_arena_cache.hpp"
 #include "nemochonk_kernels.cuh"
@@ -6457,6 +6458,7 @@ void NemoChonkEngine::release() {
     shared_big_elems_ = 0;
     dsa_host_stage_opt_ = 0;
     prefix_fast_lookup_ = true;
+    prefix_protect_recent_ = 0;
     agentic_ttft_turbo_ = false;
     agentic_single_pass_tail_max_ = 0;
     m1_dsa_graph_regime_ = -1;
@@ -7661,6 +7663,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     }
     dsa_host_stage_opt_ = std::clamp(resolve_int_env("NEFON_DSA_HOST_STAGE_OPT", 0), 0, 2);
     prefix_fast_lookup_ = resolve_bool_env("NEFON_PREFIX_FAST_LOOKUP", true);
+    prefix_protect_recent_ = turn_anchor::reasoning_restore_cache_env_enabled()
+        ? static_cast<size_t>(parse_env_int(hf::env::get("NEFON_PREFIX_PROTECT_RECENT"), 3, 0, 100000000))
+        : 0u;
     prefix_disk_writethrough_ = resolve_bool_env("NEFON_PREFIX_DISK_WRITETHROUGH", true);
     session_parking_enabled_ = !resolve_bool_env("NEFON_DISABLE_SESSION_PARKING", false);
     shexp_hoist_ = resolve_bool_env("NEFON_SHEXP_HOIST", true);
@@ -15588,7 +15593,7 @@ void NemoChonkEngine::set_decensor_think_mode(bool in_think_mode) {
 }
 
 void NemoChonkEngine::sync_decensor_think_mode_from_history() {
-    if (!has_decensor_loaded() && !has_any_runtime_lora()) return;
+    if (!has_decensor_loaded() && !has_effective_runtime_lora()) return;
     bool in_think = false;
     const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
     uint8_t ph = has_chat_markers ? 0u : 2u;
@@ -15622,14 +15627,14 @@ void NemoChonkEngine::sync_decensor_think_mode_from_history() {
 }
 
 void NemoChonkEngine::restore_committed_verify_phase(int n_acc, const int64_t* toks) {
-    if (!has_decensor_loaded() && !has_any_runtime_lora()) {
+    if (!has_decensor_loaded() && !has_effective_runtime_lora()) {
         verify_row_phases_count_ = 0;
         verify_row_decensor_count_ = 0;
         return;
     }
     const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
     bool need_full_rescan = false;
-    if (has_any_runtime_lora()) {
+    if (has_effective_runtime_lora()) {
         // Rare [/INST] boundary with a rejected draft lookahead token: rescan history for exact semantics.
         const bool inst_close_lookahead_ambig =
             has_chat_markers && toks && n_acc >= 0 &&
@@ -15658,7 +15663,7 @@ void NemoChonkEngine::restore_committed_verify_phase(int n_acc, const int64_t* t
 void NemoChonkEngine::stage_runtime_lora_think_flags(
     const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok)
 {
-    if (!has_any_runtime_lora() || !d_lora_row_think_flags_ || !h_lora_row_think_flags_ || M <= 0) {
+    if (!has_effective_runtime_lora() || !d_lora_row_think_flags_ || !h_lora_row_think_flags_ || M <= 0) {
         lora_batch_phase_mask_ = 0u;
         lora_batch_active_ = false;
         active_lora_row_phase_host_ = nullptr;
@@ -17767,7 +17772,7 @@ void NemoChonkEngine::forward_batch_decode(
         active_decensor_row_mode_s_ = nullptr;
         active_decensor_row_mode_stride_ = 0;
     }
-    if (has_any_runtime_lora() && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
+    if (has_effective_runtime_lora() && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
         uint8_t* h_dst = h_batch_pkt_->lora_phase;
         const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
         uint8_t batch_mask = 0u;
@@ -32610,7 +32615,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         active_decensor_row_mode_stride_ = 0;
     }
 
-    if (has_any_runtime_lora() && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
+    if (has_effective_runtime_lora() && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
         const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
         uint8_t batch_mask = 0u;
         for (int b = 0; b < B; ++b) {
@@ -33826,6 +33831,7 @@ void NemoChonkEngine::reset_sequence() {
     lora_phase_state_ = (inst_open_id_ >= 0 && inst_close_id_ >= 0) ? 0u : 2u;
     lora_batch_phase_mask_ = 0u;
     lora_batch_active_ = false;
+    active_lora_row_think_flags_ = has_effective_runtime_lora() ? d_lora_row_think_flags_ : nullptr;
     active_lora_row_phase_host_ = nullptr;
     verify_row_phases_count_ = 0;
     verify_row_decensor_count_ = 0;
@@ -34160,7 +34166,7 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
             if (s.seq_start + s.seq_len > cur_pos_) s.seq_len = cur_pos_ - s.seq_start;
         }
     }
-    if (has_decensor_loaded() || has_runtime_lora_) {
+    if (has_decensor_loaded() || has_effective_runtime_lora()) {
         std::memcpy(verify_row_phases_, last_verify_row_phases_, size_t(MAX_SPEC_K + 1));
         verify_row_phases_count_ = last_verify_row_phases_count_;
         std::memcpy(verify_row_decensor_think_, last_verify_row_decensor_, size_t(MAX_SPEC_K + 1) * sizeof(bool));
@@ -38627,7 +38633,7 @@ void NemoChonkEngine::run_mixer(
             !d_batch_pkt && dsa_host_stage_opt_ == 0 && kv_mode_ == NemoChonkKvMode::K4V2 &&
             idx_cache_mask == 0 && dsa_stride_kv_ == 0 &&
             !(block3_state_.mtp_trunk_seeded_enabled && qo == cfg_.num_dsa_layers - 1) &&
-            !has_any_runtime_lora() && engine_exl3_cublas_mode() == 0 &&
+            !has_effective_runtime_lora() && engine_exl3_cublas_mode() == 0 &&
             kv_stage_stream_ && ev_kv_stage_start_ && ev_kv_stage_done_ &&
             mqa_vram_stage_eligible(1, dsa_kv_is_host_, pageable_8m_runtime_active(), M, spec.use_sparse,
                 d_scratch_bf16_ && h_kv_stage_src, kv_prefetch_active_, w51_stream_is_capturing(stream_),
@@ -44359,7 +44365,7 @@ void NemoChonkEngine::forward_prefill_superbatch(
     dirty_kv_write(past_len, M_wide);
 
     for (int m = 0; m < M_wide; ++m) history_ids_.push_back(tokens[m]);
-    if (has_any_runtime_lora()) {
+    if (has_effective_runtime_lora()) {
         stage_runtime_lora_think_flags(tokens, M_wide, /*save_spec_hist=*/false, peek_next_tok);
     }
     if (has_decensor_loaded()) {
@@ -44878,7 +44884,7 @@ void NemoChonkEngine::forward_chunk(
     if (agspec_sam_enabled_ && agspec_ && M == 1 && !save_spec_hist) {
         agspec_ingest_tokens(tokens, 1);
     }
-    if (has_any_runtime_lora()) {
+    if (has_effective_runtime_lora()) {
         stage_runtime_lora_think_flags(tokens, M, save_spec_hist, peek_next_tok);
     }
     if (has_decensor_loaded()) {
@@ -52374,16 +52380,41 @@ void NemoChonkEngine::evict_prefix_state_if_needed(
     while (!prefix_state_ring_.empty() &&
            prefix_state_bytes_used_ + incoming_bytes > prefix_state_bytes_budget_) {
         auto victim = prefix_state_ring_.end();
-        for (auto it = prefix_state_ring_.begin(); it != prefix_state_ring_.end(); ++it) {
-            if (it->second.pinned) continue;
-            if (victim == prefix_state_ring_.end() || it->second.last_use < victim->second.last_use) {
-                victim = it;
+        if (prefix_protect_recent_ > 0) {
+            std::unordered_map<Hash128, uint32_t, Hash128Hasher> child_counts;
+            for (const auto& [hash, entry] : prefix_state_ring_) {
+                if (!entry.parent_hash.is_zero()) ++child_counts[entry.parent_hash];
             }
-        }
-        if (victim == prefix_state_ring_.end()) {
-            victim = prefix_state_ring_.begin();
+            std::vector<decltype(victim)> entries;
+            std::vector<cow_prefix::EvictionCandidate> candidates;
+            entries.reserve(prefix_state_ring_.size());
+            candidates.reserve(prefix_state_ring_.size());
             for (auto it = prefix_state_ring_.begin(); it != prefix_state_ring_.end(); ++it) {
-                if (it->second.last_use < victim->second.last_use) victim = it;
+                const auto& entry = it->second;
+                const auto child_count = child_counts.find(it->first);
+                candidates.push_back({static_cast<uint64_t>(entries.size()), entry.last_use,
+                    child_count == child_counts.end() ? 0u : child_count->second,
+                    entry.prefix_len == PREFIX_BLOCK_TOKENS,
+                    entry.state_bytes ? entry.state_bytes->size() : 0u});
+                entries.push_back(it);
+            }
+            const auto order = cow_prefix::plan_eviction_order(candidates, prefix_protect_recent_);
+            const auto unpinned = std::find_if(order.begin(), order.end(), [&](const auto& decision) {
+                return !entries[decision.node_id]->second.pinned;
+            });
+            victim = entries[(unpinned == order.end() ? order.front() : *unpinned).node_id];
+        } else {
+            for (auto it = prefix_state_ring_.begin(); it != prefix_state_ring_.end(); ++it) {
+                if (it->second.pinned) continue;
+                if (victim == prefix_state_ring_.end() || it->second.last_use < victim->second.last_use) {
+                    victim = it;
+                }
+            }
+            if (victim == prefix_state_ring_.end()) {
+                victim = prefix_state_ring_.begin();
+                for (auto it = prefix_state_ring_.begin(); it != prefix_state_ring_.end(); ++it) {
+                    if (it->second.last_use < victim->second.last_use) victim = it;
+                }
             }
         }
         if (disk_spill_.enabled() && victim->second.dirty_spill && victim->second.state_bytes) {
@@ -53754,7 +53785,7 @@ size_t NemoChonkEngine::prefix_match_len_for_effort(
 }
 
 void NemoChonkEngine::save_prefix_state_at_slot(
-    const Hash128& h, int prefix_len, int ring_slot, CkptKind kind)
+    const Hash128& h, int prefix_len, int ring_slot, CkptKind kind, Hash128 parent_hash)
 {
     if (in_guest_mode_ || state_payload_bytes_ == 0 || prefix_state_bytes_budget_ < state_payload_bytes_) return;
     {
@@ -53852,6 +53883,11 @@ void NemoChonkEngine::save_prefix_state_at_slot(
             if (prefix_state_bytes_used_ + st_shared->size() <= prefix_state_bytes_budget_) {
                 PrefixStateEntry entry;
                 entry.state_bytes = std::move(st_shared);
+                if (prefix_protect_recent_ > 0 && parent_hash.is_zero()) {
+                    const auto kv = prefix_kv_ring_.find(h);
+                    if (kv != prefix_kv_ring_.end()) parent_hash = kv->second.parent_hash;
+                }
+                entry.parent_hash = parent_hash;
                 entry.prefix_len = prefix_len;
                 entry.kind = kind;
                 entry.last_use = ++prefix_clock_;
@@ -54582,7 +54618,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         if (!capture_state) break;
         const int boundary_pos = (be.b + 1) * PREFIX_BLOCK_TOKENS;
         if (boundary_pos == new_pos) {
-            save_prefix_state_at_slot(be.h, boundary_pos, snap_saving_ ? snap_slot() : gdp_ring_slot_, kind);
+            save_prefix_state_at_slot(be.h, boundary_pos, snap_saving_ ? snap_slot() : gdp_ring_slot_, kind, be.parent_h);
         } else if (!gdp_deltalog_active_ && !(gdp_wy_shadow_active_ && !gdp_wy_shadow_batch_only_) && ring_base_slot >= 0 && boundary_pos > old_pos && boundary_pos < new_pos) {
             const int step_idx = boundary_pos - old_pos - 1;
             if (step_idx >= 0 && step_idx < gdp_ring_slots_) {
@@ -54677,7 +54713,7 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
                     }
                     flush_evicted_state_victims(st_victims);
                 } else {
-                    save_prefix_state_at_slot(be.h, boundary_pos, exact_slot, kind);
+                    save_prefix_state_at_slot(be.h, boundary_pos, exact_slot, kind, be.parent_h);
                 }
             }
         }

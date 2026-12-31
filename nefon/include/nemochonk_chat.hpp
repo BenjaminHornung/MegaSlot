@@ -44,12 +44,14 @@ public:
     std::vector<EncodeSegment> encode_segments(
         const nlohmann::json& messages,
         const nlohmann::json& tools = nlohmann::json::array(),
-        const ChatEncodeOptions& opts = {}) const;
+        const ChatEncodeOptions& opts = {},
+        size_t first_message = 0) const;
 
     std::vector<int64_t> render_tokens(
         const nlohmann::json& messages,
         const nlohmann::json& tools = nlohmann::json::array(),
-        const ChatEncodeOptions& opts = {}) const;
+        const ChatEncodeOptions& opts = {},
+        size_t first_message = 0) const;
 
     // Render tokens while recording exact token end-offsets for each message
     // (`out_msg_end_tokens[i]`) and for the `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]`

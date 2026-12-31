@@ -78,7 +78,8 @@ std::string content_to_text(const nlohmann::json& v, size_t msg_index, omni::Omn
 // Reorder each consecutive run of `tool` messages to match the preceding assistant's
 // `tool_calls` order by `tool_call_id == tool_calls[].id` when all IDs resolve.
 nlohmann::json reorder_tool_results(
-    const nlohmann::json& messages, std::vector<size_t>* original_indices = nullptr) {
+    const nlohmann::json& messages, std::vector<size_t>* original_indices = nullptr,
+    const nlohmann::json* prior_assistant = nullptr) {
     nlohmann::json out = nlohmann::json::array();
     if (!messages.is_array()) return out;
 
@@ -98,23 +99,24 @@ nlohmann::json reorder_tool_results(
         return v->dump();
     };
 
+    auto index_calls = [&](const nlohmann::json& m) {
+        id_index.clear();
+        if (!m.contains("tool_calls") || !m["tool_calls"].is_array()) return;
+        const auto& tcs = m["tool_calls"];
+        for (size_t pos = 0; pos < tcs.size(); ++pos) {
+            if (!tcs[pos].is_object()) continue;
+            std::string cid = extract_id(tcs[pos], "id", "call_id");
+            if (!cid.empty()) id_index.emplace(std::move(cid), pos);
+        }
+    };
+    if (prior_assistant) index_calls(*prior_assistant);
     const size_t n = messages.size();
     size_t i = 0;
     while (i < n) {
         const auto& m = messages[i];
         const std::string role = m.value("role", "");
         if (role == "assistant") {
-            id_index.clear();
-            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
-                const auto& tcs = m["tool_calls"];
-                for (size_t pos = 0; pos < tcs.size(); ++pos) {
-                    if (!tcs[pos].is_object()) continue;
-                    std::string cid = extract_id(tcs[pos], "id", "call_id");
-                    if (!cid.empty() && !id_index.count(cid)) {
-                        id_index.emplace(std::move(cid), pos);
-                    }
-                }
-            }
+            index_calls(m);
             append(m, i);
             ++i;
             continue;
@@ -334,14 +336,25 @@ std::string Mistral5ChatEncoder::normalize_reasoning_effort(
 std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
     const nlohmann::json& messages,
     const nlohmann::json& tools,
-    const ChatEncodeOptions& opts
+    const ChatEncodeOptions& opts,
+    size_t first_message
 ) const {
     const std::string eff = normalize_reasoning_effort(
         opts.enable_thinking, opts.reasoning_effort, tok_.default_reasoning_effort());
 
+    // The anchor has already emitted BOS and settings. Only an independent
+    // suffix (no tool-result run across the cut) can be rendered this way.
+    size_t user_idx = 0;
+    const nlohmann::json* prior_assistant = nullptr;
+    for (size_t i = 0; i < first_message; ++i) {
+        const auto& m = messages.at(i);
+        if (m.value("role", "") == "user") ++user_idx;
+        else if (m.value("role", "") == "assistant") prior_assistant = &m;
+    }
     nlohmann::json msgs = nlohmann::json::array();
     if (messages.is_array()) {
-        for (const auto& m : messages) {
+        for (size_t i = first_message; i < messages.size(); ++i) {
+            const auto& m = messages[i];
             nlohmann::json mc = m;
             if (!mc.contains("reasoning_content") && mc.contains("reasoning")) {
                 mc["reasoning_content"] = mc["reasoning"];
@@ -349,7 +362,7 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
             msgs.push_back(std::move(mc));
         }
     }
-    msgs = reorder_tool_results(msgs);
+    msgs = reorder_tool_results(msgs, nullptr, prior_assistant);
 
     if (!opts.preserve_thinking) {
         int last_user = -1;
@@ -379,11 +392,11 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
     };
 
     // Mistral-5 v15 begins with <s>.
-    sp(kTagBos);
+    if (!first_message) sp(kTagBos);
 
     const bool has_tools = tools.is_array() && !tools.empty();
     const bool use_effort_layout = !opts.effort_layout.empty();
-    bool tools_and_settings_emitted = false;
+    bool tools_and_settings_emitted = first_message != 0;
     auto emit_settings_block = [&](const std::string& effort_str) {
         sp(kTagSettingsOpen);
         dt("{\"reasoning_effort\": \"" + effort_str + "\"}");
@@ -403,11 +416,10 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
         emit_settings_block(hdr_eff);
     };
 
-    size_t user_idx = 0;
     for (size_t msg_i = 0; msg_i < msgs.size(); ++msg_i) {
         const auto& m = msgs[msg_i];
         const std::string role = m.value("role", "");
-        const std::string content = m.contains("content") ? content_to_text(m["content"], msg_i, omni_scope) : "";
+        const std::string content = m.contains("content") ? content_to_text(m["content"], first_message + msg_i, omni_scope) : "";
 
         if (role == "system" || role == "developer") {
             sp(kTagSysOpen);
@@ -488,9 +500,10 @@ std::vector<EncodeSegment> Mistral5ChatEncoder::encode_segments(
 std::vector<int64_t> Mistral5ChatEncoder::render_tokens(
     const nlohmann::json& messages,
     const nlohmann::json& tools,
-    const ChatEncodeOptions& opts
+    const ChatEncodeOptions& opts,
+    size_t first_message
 ) const {
-    const auto segs = encode_segments(messages, tools, opts);
+    const auto segs = encode_segments(messages, tools, opts, first_message);
     std::vector<int64_t> ids;
     for (const auto& seg : segs) {
         auto piece = tok_.tokenize_segment(seg.text, seg.allow_special);

@@ -9,9 +9,9 @@
 //     SingleSlotSync 104.01 MiB), supporting zero-alloc borrowed arena scratch
 //     OR transient hipMalloc/hipFree (0 B permanent VRAM on every exit path!)
 //   - Wave32-tuned, 0-spill, 0-live-VOPD gfx1100 kernels:
-//       * opticpak_build_rope_table_kernel     (Pixtral interleaved 2D axial RoPE)
+//       * opticpak_build_rope_table_kernel     (Mistral-native Pixtral 2D axial RoPE)
 //       * opticpak_rmsnorm_bf16_kernel         (ln_pre, attn_norm, ffn_norm, pre_mm_norm)
-//       * opticpak_2d_rope_qk_bf16_kernel      (NeoX split-half Q/K rotation)
+//       * opticpak_2d_rope_qk_bf16_kernel      (complex adjacent-pair Q/K rotation)
 //       * opticpak_flash_attn_bidir_bf16_kernel(online-softmax O(N) FlashAttention, 16 KiB LDS)
 //       * opticpak_swiglu_bf16_kernel          (fused SiLU(gate) * up)
 //       * opticpak_residual_add_bf16_kernel    (in-place residual add)
@@ -402,8 +402,12 @@ __device__ __forceinline__ void op_wave_lds_barrier() noexcept {
 #endif
 
 // ----------------------------------------------------------------------------
-// Kernel 1: Build Pixtral Interleaved 2D Axial RoPE Tables [N, 64] FP32
-//   freqs[k] = rope_theta^(-2k / head_dim), even k -> row, odd k -> col.
+// Kernel 1: Build Mistral-Native Pixtral 2D Axial RoPE Tables [N, 64] FP32
+//   Matches mistral_inference.rope.precompute_freqs_cis_2d:
+//     freqs[m] = rope_theta^(-2m / head_dim), m in [0, head_dim/2)
+//     row_half = ceil(half_dim / 2) (= 32 for head_dim=128)
+//     k in [0, row_half):        axis = row, m = 2*k             (freqs[0::2])
+//     k in [row_half, half_dim): axis = col, m = 2*(k-row_half)+1 (freqs[1::2])
 // ----------------------------------------------------------------------------
 __global__ void __launch_bounds__(64) opticpak_build_rope_table_kernel(
     const uint32_t* __restrict__ coords_rc,  // [N, 2]: (row, col)
@@ -416,8 +420,11 @@ __global__ void __launch_bounds__(64) opticpak_build_rope_table_kernel(
     const uint32_t tok = blockIdx.x;
     const uint32_t k = threadIdx.x;
     if (tok >= n_tokens || k >= half_dim) return;
-    const uint32_t pos = coords_rc[tok * 2u + (k & 1u)];
-    const float freq = expf(-static_cast<float>(2u * k) * inv_head_dim * log_rope_theta);
+    const uint32_t row_half = (half_dim + 1u) >> 1;
+    const bool is_col = (k >= row_half);
+    const uint32_t pos = coords_rc[tok * 2u + (is_col ? 1u : 0u)];
+    const uint32_t freq_idx = is_col ? (2u * (k - row_half) + 1u) : (2u * k);
+    const float freq = expf(-static_cast<float>(2u * freq_idx) * inv_head_dim * log_rope_theta);
     const float angle = static_cast<float>(pos) * freq;
     float s = 0.0f, c = 0.0f;
     __sincosf(angle, &s, &c);
@@ -528,7 +535,9 @@ __global__ void __launch_bounds__(256) opticpak_rmsnorm_bf16_vec4_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 3: In-place NeoX Split-Half 2D RoPE on Q and K [N, 16, 128] BF16
+// Kernel 3: In-place Mistral-Native Complex Adjacent-Pair 2D RoPE on Q and K
+//   Matches mistral_inference.rope.apply_rotary_emb:
+//     (x[2k] + i*x[2k+1]) * (cos[k] + i*sin[k])
 //   Grid: (N, num_heads), Block: 64 threads (1 thread per k in [0..63]).
 // ----------------------------------------------------------------------------
 __global__ void __launch_bounds__(64) opticpak_2d_rope_qk_bf16_kernel(
@@ -550,15 +559,16 @@ __global__ void __launch_bounds__(64) opticpak_2d_rope_qk_bf16_kernel(
     const float s = sin_half[cs_idx];
 
     const size_t base = (static_cast<size_t>(tok) * num_heads + head) * head_dim;
-    const float q0 = d_bf16_to_f32(q[base + i]);
-    const float q1 = d_bf16_to_f32(q[base + i + half]);
-    q[base + i]        = d_f32_to_bf16(q0 * c - q1 * s);
-    q[base + i + half] = d_f32_to_bf16(q1 * c + q0 * s);
+    const uint32_t pair = i << 1;
+    const float q0 = d_bf16_to_f32(q[base + pair]);
+    const float q1 = d_bf16_to_f32(q[base + pair + 1u]);
+    q[base + pair]      = d_f32_to_bf16(q0 * c - q1 * s);
+    q[base + pair + 1u] = d_f32_to_bf16(q0 * s + q1 * c);
 
-    const float k0 = d_bf16_to_f32(k_mat[base + i]);
-    const float k1 = d_bf16_to_f32(k_mat[base + i + half]);
-    k_mat[base + i]        = d_f32_to_bf16(k0 * c - k1 * s);
-    k_mat[base + i + half] = d_f32_to_bf16(k1 * c + k0 * s);
+    const float k0 = d_bf16_to_f32(k_mat[base + pair]);
+    const float k1 = d_bf16_to_f32(k_mat[base + pair + 1u]);
+    k_mat[base + pair]      = d_f32_to_bf16(k0 * c - k1 * s);
+    k_mat[base + pair + 1u] = d_f32_to_bf16(k0 * s + k1 * c);
 }
 
 // ----------------------------------------------------------------------------
@@ -2091,7 +2101,7 @@ bool opticpak_gpu_encode_patches(
         if (de != kDevOk) return fail_dev("record slot1 early init", de);
     }
 
-    // Build Pixtral 2D axial RoPE table on GPU.
+    // Build Mistral-native Pixtral 2D axial RoPE table on GPU.
     opticpak_build_rope_table_kernel<<<N, 64, 0, compute_s>>>(
         d_coords, N, kVitHeadDim / 2u, 1.0f / static_cast<float>(kVitHeadDim),
         std::log(kVitDefaultRopeTheta), d_rope_cos, d_rope_sin);

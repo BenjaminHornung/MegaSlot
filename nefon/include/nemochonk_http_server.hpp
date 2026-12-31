@@ -8894,6 +8894,7 @@ struct HeteroTokenEvent {
 };
 
 struct HeteroFinishInfo {
+    bool retry_solo = false;
     std::string finish_reason = "stop";
     std::string matched_stop_sequence;
     std::string error;
@@ -9750,6 +9751,11 @@ public:
 
     bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
     int active_slot_count() const noexcept { return active_slot_count_.load(std::memory_order_relaxed); }
+    bool can_bypass_for_solo(const std::atomic<size_t>& in_flight) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        // Mailboxes cover pending_, scheduler jobs and admission between those queues.
+        return should_bypass_hetero_for_solo(true, active_slot_count(), live_mailboxes_.size(), in_flight.load());
+    }
 
     std::vector<LiveSessionMonitor::QueuedRequestInfo> queued_snapshot() const {
         const auto now = Clock::now();
@@ -10002,9 +10008,11 @@ private:
                                    bool preempted = false,
                                    const char* err = nullptr,
                                    double coalesce_wait_ms = 0.0,
-                                   bool release_lora_cohort = false) {
+                                   bool release_lora_cohort = false,
+                                   bool retry_solo = false) {
         if (!mb) return;
         HeteroFinishInfo fi;
+        fi.retry_solo = retry_solo;
         fi.finish_reason = "stop";
         fi.aborted = aborted;
         fi.preempted = preempted;
@@ -10017,12 +10025,16 @@ private:
     }
 
     bool backend_lora_guard_needed() const noexcept {
-        if (opt_.b4_studio_turbo) {
-            if constexpr (requires { backend_.has_active_runtime_lora(); }) {
-                return static_cast<bool>(backend_.has_active_runtime_lora());
+        if constexpr (requires { backend_.has_effective_runtime_lora(); }) {
+            return backend_.has_effective_runtime_lora();
+        } else {
+            if (opt_.b4_studio_turbo) {
+                if constexpr (requires { backend_.has_active_runtime_lora(); }) {
+                    return static_cast<bool>(backend_.has_active_runtime_lora());
+                }
             }
+            return static_cast<bool>(backend_.has_any_runtime_lora());
         }
-        return static_cast<bool>(backend_.has_any_runtime_lora());
     }
 
     int backend_bmtp_max_k() const noexcept {
@@ -10239,6 +10251,16 @@ private:
                 scheduler_.finish_slot(slot);
                 progress = true;
                 continue;
+            }
+            // A solo turn may have rebound the cartridge while we waited for the lease.
+            if constexpr (requires { backend_.matches_lora_stack(job.req.lora_stack_id); }) {
+                if (!backend_.matches_lora_stack(job.req.lora_stack_id)) {
+                    finish_unadmitted_mailbox(job.mailbox, false, false, nullptr,
+                                              job.coalesce_wait_ms, job.lora_cohort_counted, true);
+                    scheduler_.finish_slot(slot);
+                    progress = true;
+                    continue;
+                }
             }
             auto s = std::make_unique<ActiveSlot>();
             s->slot = slot;
@@ -11777,6 +11799,9 @@ private:
     bool pro7_async_opticpak_enabled_ = false;
     bool hetero_studio_batch_enabled_ = false;
     bool hetero_runner_enabled_ = false;
+    bool hetero_solo_bypass_enabled_ = false;
+    std::atomic<size_t> in_flight_generation_requests_{0};
+    bool can_bypass_hetero_for_solo() const;
     std::shared_ptr<HeteroBatchRunner> hetero_runner_;
     mutable std::mutex hetero_runner_mtx_;
     std::atomic<void*> svr_ptr_{nullptr};
@@ -11788,6 +11813,7 @@ private:
     std::unique_ptr<pro7_async_vision::Pro7AsyncVisionQueue> pro7_async_vision_;
     // Wave-101 [S2]: opt-in ReasoningRestoreCache + 8-slot rolling pre_gen_pos rewind ring (default OFF).
     bool reasoning_restore_cache_enabled_ = false;
+    std::string reasoning_restore_path_;
     ReasoningRestoreCache reasoning_restore_cache_;
     turn_anchor::TurnAnchorRewindRing turn_anchor_ring_;
 };

@@ -801,6 +801,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)
     add_test(NAME inkling2_chat COMMAND test_inkling2_chat)
 
+    add_executable(test_w105_lora_standby_b4_solo_cpu tests/test_w105_lora_standby_b4_solo_cpu.cpp)
+    target_include_directories(test_w105_lora_standby_b4_solo_cpu PRIVATE ${NEFON_INCLUDE_DIRS})
+    target_link_libraries(test_w105_lora_standby_b4_solo_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w105_lora_standby_b4_solo_cpu COMMAND test_w105_lora_standby_b4_solo_cpu)
+
     add_executable(test_nemochonk_cpu tests/test_nemochonk_cpu.cpp)
     target_link_libraries(test_nemochonk_cpu PRIVATE nefon_core)
     add_test(NAME nemochonk_cpu COMMAND test_nemochonk_cpu)
@@ -2404,6 +2409,12 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w101_nimble_steals_cpu COMMAND test_w101_nimble_steals_cpu)
+
+    add_executable(test_w105_s2_s5_completion_cpu tests/test_w105_s2_s5_completion_cpu.cpp
+        csrc/nemochonk/nemochonk_chat.cpp csrc/tokenizer/tekken_tokenizer.cpp)
+    target_include_directories(test_w105_s2_s5_completion_cpu PRIVATE include third_party ${PCRE2_INCLUDE_DIRS})
+    target_link_libraries(test_w105_s2_s5_completion_cpu PRIVATE Threads::Threads ${PCRE2_LIBRARIES})
+    add_test(NAME test_w105_s2_s5_completion_cpu COMMAND test_w105_s2_s5_completion_cpu)
 
     # CPU-only: Wave-97 T4 Invention AG (AG-Hybrid-Transport) + B=4 Shared CoW Prefix Tree.
     add_executable(test_w97_ag_transport_b4_cow_cpu tests/test_w97_ag_transport_b4_cow_cpu.cpp)

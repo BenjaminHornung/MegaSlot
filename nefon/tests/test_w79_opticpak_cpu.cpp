@@ -14,8 +14,9 @@
 //      tested against REAL PNG/RGBA/Gray/JPEG/BMP fixtures in nefon/tests/vision/media/
 //   7. Aspect-preserving resize, bicubic + CLIP normalization, 14x14 patchify,
 //      and exact [IMG]=10 / [IMG_BREAK]=12 / [IMG_END]=13 Tekken v15 tokens
-//   8. End-to-end training-exact Pixtral forward (interleaved NeoX 2D RoPE,
-//      pre_mm_projector_norm BEFORE channel-major F.unfold PatchMerger, GELU tanh)
+//   8. End-to-end training-exact Pixtral forward (Mistral-native 2D axial RoPE,
+//      complex adjacent-pair rotation, pre_mm_projector_norm BEFORE channel-major
+//      F.unfold PatchMerger, GELU tanh)
 //      and full compatibility with hf::nemochonk::omni::EmbedOverrideTable::validate()!
 //
 // Compile & run (pure CPU, ASan+UBSan):
@@ -691,9 +692,10 @@ void test_preprocess_and_tokens() {
 // Suite 7: Training-Exact Pixtral Forward & EmbedOverrideTable Contract Parity
 // ============================================================================
 void test_training_exact_pixtral_and_omni_contract() {
-    // 1. Interleaved NeoX 2D RoPE invariants:
-    //    - Even k depends ONLY on row; odd k depends ONLY on col
-    //    - Exact L2 norm preservation (orthogonality)
+    // 1. Mistral-native Pixtral 2D axial RoPE invariants:
+    //    - First half k in [0, 32) depends ONLY on row with freqs[0::2] = theta^(-4k/128)
+    //    - Second half k in [32, 64) depends ONLY on col with freqs[1::2] = theta^(-(4*(k-32)+2)/128)
+    //    - Complex adjacent-pair rotation (2k, 2k+1) preserves L2 norm & relative dot products
     std::vector<op::PatchCoord> coords = {
         {0u, 0u, 0u, 0.0f, false},
         {3u, 0u, 1u, 0.0f, false},
@@ -703,25 +705,97 @@ void test_training_exact_pixtral_and_omni_contract() {
     std::vector<float> cos_h, sin_h;
     CHECK(op::compute_pixtral_2d_rope_tables(coords.data(), coords.size(), 128u, 10000.0f, cos_h, sin_h),
           "2D RoPE table build must succeed");
-    // Token 0 (0,0) and Token 2 (0,5) share row=0 -> even k cos/sin must match identically.
-    // Token 1 (3,0) and Token 3 (3,5) share row=3 -> even k must match.
-    // Token 2 (0,5) and Token 3 (3,5) share col=5 -> odd k must match.
+    // Token 0 (0,0) and Token 2 (0,5) share row=0 -> k in [0,32) cos/sin must match identically.
+    // Token 1 (3,0) and Token 3 (3,5) share row=3 -> k in [0,32) must match.
+    // Token 2 (0,5) and Token 3 (3,5) share col=5 -> k in [32,64) must match.
     bool rope_axis_ok = true;
     for (uint32_t k = 0; k < 64u; ++k) {
-        if ((k & 1u) == 0u) {
-            if (cos_h[0 * 64 + k] != cos_h[2 * 64 + k] || cos_h[1 * 64 + k] != cos_h[3 * 64 + k]) rope_axis_ok = false;
+        if (k < 32u) {
+            if (cos_h[0 * 64 + k] != cos_h[2 * 64 + k] || cos_h[1 * 64 + k] != cos_h[3 * 64 + k] ||
+                sin_h[0 * 64 + k] != sin_h[2 * 64 + k] || sin_h[1 * 64 + k] != sin_h[3 * 64 + k]) {
+                rope_axis_ok = false;
+            }
+            const float expected_ang = 3.0f * std::pow(10000.0f, -static_cast<float>(4u * k) / 128.0f);
+            if (std::fabs(cos_h[3 * 64 + k] - std::cos(expected_ang)) > 1e-6f ||
+                std::fabs(sin_h[3 * 64 + k] - std::sin(expected_ang)) > 1e-6f) {
+                rope_axis_ok = false;
+            }
         } else {
-            if (cos_h[2 * 64 + k] != cos_h[3 * 64 + k] || cos_h[0 * 64 + k] != cos_h[1 * 64 + k]) rope_axis_ok = false;
+            if (cos_h[2 * 64 + k] != cos_h[3 * 64 + k] || cos_h[0 * 64 + k] != cos_h[1 * 64 + k] ||
+                sin_h[2 * 64 + k] != sin_h[3 * 64 + k] || sin_h[0 * 64 + k] != sin_h[1 * 64 + k]) {
+                rope_axis_ok = false;
+            }
+            const uint32_t j = k - 32u;
+            const float expected_ang = 5.0f * std::pow(10000.0f, -static_cast<float>(4u * j + 2u) / 128.0f);
+            if (std::fabs(cos_h[3 * 64 + k] - std::cos(expected_ang)) > 1e-6f ||
+                std::fabs(sin_h[3 * 64 + k] - std::sin(expected_ang)) > 1e-6f) {
+                rope_axis_ok = false;
+            }
         }
     }
-    CHECK(rope_axis_ok, "interleaved 2D RoPE even k=row, odd k=col separation");
+    CHECK(rope_axis_ok, "Mistral-native 2D RoPE [0..31]=row freqs[0::2], [32..63]=col freqs[1::2]");
 
-    std::vector<float> vec = det_vec(128u, 1.5f, 404u);
+    // Odd half_dim edge case (head_dim=6, half=3, row_half=2): k=0,1 -> row (m=0,2), k=2 -> col (m=1).
+    {
+        std::vector<float> c6, s6;
+        CHECK(op::compute_pixtral_2d_rope_tables(coords.data(), coords.size(), 6u, 10000.0f, c6, s6),
+              "head_dim=6 RoPE table build must succeed");
+        const float exp_r0 = 3.0f * std::pow(10000.0f, 0.0f);
+        const float exp_r1 = 3.0f * std::pow(10000.0f, -4.0f / 6.0f);
+        const float exp_c0 = 5.0f * std::pow(10000.0f, -2.0f / 6.0f);
+        CHECK(std::fabs(c6[3 * 3 + 0] - std::cos(exp_r0)) < 1e-6f &&
+              std::fabs(c6[3 * 3 + 1] - std::cos(exp_r1)) < 1e-6f &&
+              std::fabs(c6[3 * 3 + 2] - std::cos(exp_c0)) < 1e-6f &&
+              std::fabs(s6[3 * 3 + 2] - std::sin(exp_c0)) < 1e-6f,
+              "head_dim=6 odd half_dim axis/freq split mismatch");
+    }
+
+    const std::vector<float> vec_orig = det_vec(128u, 1.5f, 404u);
+    std::vector<float> vec = vec_orig;
+    std::vector<float> vec_vit = vec_orig;
     double n0 = 0.0, n1 = 0.0;
     for (float v : vec) n0 += static_cast<double>(v) * v;
     op::apply_pixtral_2d_rope_head_f32(vec.data(), 128u, cos_h.data() + 3 * 64, sin_h.data() + 3 * 64);
+    op::detail::apply_2d_rope_head_f32(vec_vit.data(), 128u, 3u, 5u, 10000.0f);
     for (float v : vec) n1 += static_cast<double>(v) * v;
-    CHECK(std::fabs(n0 - n1) < 1e-4, "NeoX 2D RoPE must preserve vector L2 norm");
+    CHECK(std::fabs(n0 - n1) < 1e-4, "Mistral-native 2D RoPE must preserve vector L2 norm");
+    float max_pair_err = 0.0f, max_vit_err = 0.0f;
+    for (uint32_t k = 0; k < 64u; ++k) {
+        const float x0 = vec_orig[2u * k];
+        const float x1 = vec_orig[2u * k + 1u];
+        const float c = cos_h[3 * 64 + k];
+        const float s = sin_h[3 * 64 + k];
+        max_pair_err = std::max(max_pair_err, std::fabs(vec[2u * k] - (x0 * c - x1 * s)));
+        max_pair_err = std::max(max_pair_err, std::fabs(vec[2u * k + 1u] - (x0 * s + x1 * c)));
+        max_vit_err = std::max(max_vit_err, std::fabs(vec[2u * k] - vec_vit[2u * k]));
+        max_vit_err = std::max(max_vit_err, std::fabs(vec[2u * k + 1u] - vec_vit[2u * k + 1u]));
+    }
+    CHECK(max_pair_err < 1e-6f, "complex adjacent-pair rotation must match (x0+i*x1)*(c+i*s)");
+    CHECK(max_vit_err < 1e-6f, "vit.hpp apply_2d_rope_head_f32 must match runtime.hpp 2D RoPE");
+
+    // Relative-position dot-product invariance under 2D translation (dr=7, dc=11).
+    {
+        std::vector<op::PatchCoord> tcoords = {
+            {2u, 3u, 0u, 0.0f, false}, {6u, 1u, 1u, 0.0f, false},
+            {9u, 14u, 2u, 0.0f, false}, {13u, 12u, 3u, 0.0f, false},
+        };
+        std::vector<float> tc, ts;
+        CHECK(op::compute_pixtral_2d_rope_tables(tcoords.data(), tcoords.size(), 128u, 10000.0f, tc, ts),
+              "translation RoPE tables must succeed");
+        const std::vector<float> q_base = det_vec(128u, 1.0f, 405u);
+        const std::vector<float> k_base = det_vec(128u, 1.0f, 406u);
+        auto q0 = q_base, k0 = k_base, q1 = q_base, k1 = k_base;
+        op::apply_pixtral_2d_rope_head_f32(q0.data(), 128u, tc.data() + 0 * 64, ts.data() + 0 * 64);
+        op::apply_pixtral_2d_rope_head_f32(k0.data(), 128u, tc.data() + 1 * 64, ts.data() + 1 * 64);
+        op::apply_pixtral_2d_rope_head_f32(q1.data(), 128u, tc.data() + 2 * 64, ts.data() + 2 * 64);
+        op::apply_pixtral_2d_rope_head_f32(k1.data(), 128u, tc.data() + 3 * 64, ts.data() + 3 * 64);
+        double d0 = 0.0, d1 = 0.0;
+        for (uint32_t i = 0; i < 128u; ++i) {
+            d0 += static_cast<double>(q0[i]) * k0[i];
+            d1 += static_cast<double>(q1[i]) * k1[i];
+        }
+        CHECK(std::fabs(d0 - d1) < 1e-4, "2D RoPE dot product must be translation-invariant");
+    }
 
     // 2. PatchConv GEMM equivalence vs direct 2D Conv (stride=14, no bias) on tiny synthetic image!
     {

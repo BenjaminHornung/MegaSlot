@@ -37,14 +37,23 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "json.hpp"
 
@@ -120,6 +129,7 @@ public:
     }
 
     void update(const void* data, size_t len) {
+        if (len == 0) return;
         const uint8_t* p = static_cast<const uint8_t*>(data);
         total_ += len;
         if (buflen_ != 0) {
@@ -170,6 +180,16 @@ private:
     uint64_t total_ = 0;
 };
 
+inline std::string hex_digest(const uint8_t d[32]) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+        out[i * 2] = kHex[d[i] >> 4];
+        out[i * 2 + 1] = kHex[d[i] & 0x0f];
+    }
+    return out;
+}
+
 inline void sha256_bytes(const void* data, size_t len, uint8_t out[32]) {
     Sha256 ctx;
     ctx.update(data, len);
@@ -179,15 +199,122 @@ inline void sha256_bytes(const void* data, size_t len, uint8_t out[32]) {
 inline std::string sha256_hex(std::string_view s) {
     uint8_t d[32];
     sha256_bytes(s.data(), s.size(), d);
-    static const char* kHex = "0123456789abcdef";
-    std::string out;
-    out.resize(64);
-    for (int i = 0; i < 32; ++i) {
-        out[static_cast<size_t>(i) * 2] = kHex[d[i] >> 4];
-        out[static_cast<size_t>(i) * 2 + 1] = kHex[d[i] & 0x0f];
-    }
-    return out;
+    return hex_digest(d);
 }
+
+inline std::string_view string_field(const nlohmann::json& object, const char* key) {
+    const auto it = object.find(key);
+    if (it != object.end() && it->is_string()) {
+        return it->get_ref<const std::string&>();
+    }
+    return {};
+}
+
+inline std::string image_digest(const nlohmann::json& part) {
+    Sha256 ctx;
+    const auto source = part.find("source");
+    if (source != part.end() && string_field(*source, "type") == "base64") {
+        const auto mime = string_field(*source, "media_type");
+        ctx.update("data:");
+        ctx.update(mime.empty() ? std::string_view("image/png") : mime);
+        ctx.update(";base64,");
+        ctx.update(string_field(*source, "data"));
+    } else {
+        auto url = string_field(part, "image_url");
+        const auto image_url = part.find("image_url");
+        if (image_url != part.end() && image_url->is_object()) {
+            url = string_field(*image_url, "url");
+        }
+        if (url.empty() && source != part.end()) url = string_field(*source, "url");
+        if (url.empty() && source != part.end()) url = string_field(*source, "data");
+        if (url.empty()) url = string_field(part, "url");
+        if (url.empty()) url = string_field(part, "data");
+        ctx.update(url);
+    }
+    uint8_t digest[32];
+    ctx.finish(digest);
+    return hex_digest(digest);
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+// V1 snapshot: magic, LE32 version/count/CRC32C, MRU-first (key, LE32 size, text).
+inline constexpr char kSnapshotMagic[] = "NEFONRRC";
+inline constexpr uint32_t kSnapshotVersion = 1;
+inline constexpr size_t kSnapshotMaxBytes = 512u * 1024u * 1024u;
+inline constexpr size_t kSnapshotMaxEntries = 65536;
+inline constexpr size_t kSnapshotMaxEntryBytes = 1024u * 1024u;
+inline constexpr size_t kSnapshotOverhead = sizeof(kSnapshotMagic) - 1 + 3 * sizeof(uint32_t);
+inline constexpr size_t kSnapshotEntryOverhead = 32 + sizeof(uint32_t);
+
+inline uint32_t crc32c_update(uint32_t crc, const void* data, size_t size) {
+    static constexpr auto table = [] {
+        std::array<uint32_t, 256> values{};
+        for (uint32_t i = 0; i < values.size(); ++i) {
+            uint32_t c = i;
+            for (int bit = 0; bit < 8; ++bit) c = (c >> 1) ^ ((c & 1u) ? 0x82f63b78u : 0u);
+            values[i] = c;
+        }
+        return values;
+    }();
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) crc = table[(crc ^ bytes[i]) & 0xffu] ^ (crc >> 8);
+    return crc;
+}
+
+class SnapshotFile {
+public:
+    explicit SnapshotFile(std::FILE* file) : file_(file) {}
+    ~SnapshotFile() { if (file_) std::fclose(file_); }
+    SnapshotFile(const SnapshotFile&) = delete;
+    SnapshotFile& operator=(const SnapshotFile&) = delete;
+
+    bool write(const void* data, size_t size) {
+        if (std::fwrite(data, 1, size, file_) != size) return false;
+        crc_ = crc32c_update(crc_, data, size);
+        return true;
+    }
+    bool read(void* data, size_t size) {
+        if (std::fread(data, 1, size, file_) != size) return false;
+        crc_ = crc32c_update(crc_, data, size);
+        return true;
+    }
+    bool write_u32(uint32_t value) {
+        uint8_t bytes[4];
+        for (int i = 0; i < 4; ++i) bytes[i] = static_cast<uint8_t>(value >> (8 * i));
+        return write(bytes, sizeof(bytes));
+    }
+    bool read_u32(uint32_t& value) {
+        uint8_t bytes[4];
+        if (!read(bytes, sizeof(bytes))) return false;
+        value = 0;
+        for (int i = 0; i < 4; ++i) value |= static_cast<uint32_t>(bytes[i]) << (8 * i);
+        return true;
+    }
+    bool reserve_checksum() { return std::fseek(file_, sizeof(uint32_t), SEEK_CUR) == 0; }
+    bool write_checksum() {
+        const uint32_t checksum = ~crc_;
+        return std::fseek(file_, kSnapshotOverhead - sizeof(uint32_t), SEEK_SET) == 0 && write_u32(checksum);
+    }
+    bool read_checksum(uint32_t& checksum) {
+        const uint32_t crc = crc_;
+        const bool ok = read_u32(checksum);
+        crc_ = crc;
+        return ok;
+    }
+    bool matches_checksum(uint32_t checksum) const { return ~crc_ == checksum; }
+    bool sync_and_close() {
+        const bool synced = std::fflush(file_) == 0 && ::fsync(::fileno(file_)) == 0;
+        const bool closed = std::fclose(file_) == 0;
+        file_ = nullptr;
+        return synced && closed;
+    }
+    bool at_end() const { return std::fgetc(file_) == EOF && std::feof(file_) && !std::ferror(file_); }
+
+private:
+    std::FILE* file_;
+    uint32_t crc_ = 0xffffffffu;
+};
+#endif
 
 } // namespace rrc_detail
 
@@ -321,6 +448,136 @@ public:
         counters_ = ReasoningRestoreCounters{};
     }
 
+    // The destination is replaced only after a complete, flushed snapshot is written.
+    bool save_to_file(const std::string& path) const {
+#if defined(__unix__) || defined(__APPLE__)
+        using namespace rrc_detail;
+        if (path.empty() || path.find('\0') != std::string::npos) return false;
+        std::lock_guard<std::mutex> io_lock(persistence_mtx_);
+        std::vector<std::pair<ReasoningKey, std::string>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (!cfg_.enabled || lru_.size() > kSnapshotMaxEntries) return false;
+            size_t bytes = kSnapshotOverhead;
+            snapshot.reserve(lru_.size());
+            for (const auto& key : lru_) {
+                const auto& text = map_.at(key).text;
+                if (text.empty() || text.size() > kSnapshotMaxEntryBytes ||
+                    kSnapshotEntryOverhead + text.size() > kSnapshotMaxBytes - bytes) return false;
+                bytes += kSnapshotEntryOverhead + text.size();
+                snapshot.emplace_back(key, text);
+            }
+        }
+
+        const auto slash = path.rfind('/');
+        const auto directory = slash == std::string::npos ? std::string(".") : path.substr(0, slash + 1);
+        std::string tmp = path + ".tmp.XXXXXX";
+        const int fd = ::mkstemp(tmp.data());
+        if (fd < 0) return false;
+        std::FILE* stream = ::fdopen(fd, "wb");
+        if (!stream) {
+            ::close(fd);
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        SnapshotFile file(stream);
+        bool ok = file.write(kSnapshotMagic, sizeof(kSnapshotMagic) - 1) &&
+                  file.write_u32(kSnapshotVersion) && file.write_u32(static_cast<uint32_t>(snapshot.size())) &&
+                  file.reserve_checksum();
+        for (const auto& [key, text] : snapshot) {
+            if (!ok) break;
+            const auto bytes = key.bytes();
+            ok = file.write(bytes.data(), bytes.size()) &&
+                 file.write_u32(static_cast<uint32_t>(text.size())) && file.write(text.data(), text.size());
+        }
+        ok = ok && file.write_checksum();
+        const bool synced = file.sync_and_close();
+        if (!ok || !synced || std::rename(tmp.c_str(), path.c_str()) != 0) {
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        const int directory_fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (directory_fd >= 0) {
+            (void)::fsync(directory_fd);
+            ::close(directory_fd);
+        }
+        return true;
+#else
+        (void)path;
+        return false;
+#endif
+    }
+
+    // Validate the entire bounded snapshot before replacing any live entries.
+    bool load_from_file(const std::string& path) {
+#if defined(__unix__) || defined(__APPLE__)
+        using namespace rrc_detail;
+        if (path.empty() || path.find('\0') != std::string::npos) return false;
+        std::lock_guard<std::mutex> io_lock(persistence_mtx_);
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size < static_cast<off_t>(kSnapshotOverhead) ||
+            st.st_size > static_cast<off_t>(kSnapshotMaxBytes)) {
+            ::close(fd);
+            return false;
+        }
+        std::FILE* stream = ::fdopen(fd, "rb");
+        if (!stream) {
+            ::close(fd);
+            return false;
+        }
+        SnapshotFile file(stream);
+        char magic[sizeof(kSnapshotMagic) - 1];
+        uint32_t version = 0, count = 0, checksum = 0;
+        size_t remaining = static_cast<size_t>(st.st_size) - kSnapshotOverhead;
+        if (!file.read(magic, sizeof(magic)) || std::memcmp(magic, kSnapshotMagic, sizeof(magic)) != 0 ||
+            !file.read_u32(version) || version != kSnapshotVersion || !file.read_u32(count) || !file.read_checksum(checksum) ||
+            count > kSnapshotMaxEntries || count > remaining / (kSnapshotEntryOverhead + 1)) return false;
+
+        decltype(lru_) lru;
+        decltype(map_) map;
+        map.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint8_t bytes[32];
+            uint32_t size = 0;
+            if (remaining < kSnapshotEntryOverhead || !file.read(bytes, sizeof(bytes)) ||
+                !file.read_u32(size) || size == 0 || size > kSnapshotMaxEntryBytes ||
+                size > remaining - kSnapshotEntryOverhead) return false;
+            remaining -= kSnapshotEntryOverhead + size;
+            std::string text(size, '\0');
+            if (!file.read(text.data(), text.size())) return false;
+            const auto key = ReasoningKey::from_bytes(bytes);
+            lru.push_back(key);
+            if (!map.emplace(key, Entry{std::move(text), std::prev(lru.end())}).second) return false;
+        }
+        if (remaining != 0 || !file.matches_checksum(checksum) || !file.at_end()) return false;
+
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!cfg_.enabled) return false;
+        for (auto it = lru.begin(); it != lru.end();) {
+            const auto entry = map.find(*it);
+            if (entry->second.text.size() > cfg_.max_entry_bytes) {
+                map.erase(entry);
+                it = lru.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (lru.size() > cfg_.max_entries) {
+            map.erase(lru.back());
+            lru.pop_back();
+        }
+        lru_.swap(lru);
+        map_.swap(map);
+        return true;
+#else
+        (void)path;
+        return false;
+#endif
+    }
+
     // Re-attach cached reasoning to every prior assistant turn that lost it. Returns the
     // number of turns restored. `messages` is an OpenAI-style message array; assistant
     // turns may already carry `reasoning_content` (then they are left untouched).
@@ -389,6 +646,25 @@ public:
         std::string acc;
         append_content(acc, content);
         return normalize_text(acc);
+    }
+
+    // Keep anonymous conversation anchors stable as later turns are appended.
+    static uint64_t fallback_session_hash(const nlohmann::json& messages) {
+        rrc_detail::Sha256 ctx;
+        ctx.update("nefon.rrc.session.v1");
+        if (messages.is_array()) {
+            for (const auto& m : messages) {
+                const auto role = rrc_detail::string_field(m, "role");
+                if (role != "system" && role != "developer" && role != "user") continue;
+                const auto digest = message_digest(m).bytes();
+                ctx.update(digest.data(), digest.size());
+                if (role == "user") break;
+            }
+        }
+        uint8_t digest[32];
+        ctx.finish(digest);
+        const uint64_t hash = ReasoningKey::from_bytes(digest).w[0];
+        return hash == 0 ? 1 : hash;
     }
 
     // Canonical tool_calls: ids/index/type dropped, arguments key-sorted at every level.
@@ -484,14 +760,7 @@ public:
 
     static std::string key_hex(const ReasoningKey& k) {
         const auto b = k.bytes();
-        static const char* kHex = "0123456789abcdef";
-        std::string out;
-        out.resize(64);
-        for (int i = 0; i < 32; ++i) {
-            out[static_cast<size_t>(i) * 2] = kHex[b[static_cast<size_t>(i)] >> 4];
-            out[static_cast<size_t>(i) * 2 + 1] = kHex[b[static_cast<size_t>(i)] & 0x0f];
-        }
-        return out;
+        return rrc_detail::hex_digest(b.data());
     }
 
     static std::string normalize_text(const std::string& s) {
@@ -528,22 +797,32 @@ private:
         return s.substr(b, e - b);
     }
 
+    static void append_text(std::string& acc, std::string_view text) {
+        // Escape the image marker introducer so literal text cannot mimic an image.
+        for (const char c : text) {
+            if (c == '\x1e') acc += c;
+            acc += c;
+        }
+    }
+
     static void append_content(std::string& acc, const nlohmann::json& v) {
         if (v.is_null()) return;
         if (v.is_string()) {
-            acc += v.get<std::string>();
+            append_text(acc, v.get_ref<const std::string&>());
             return;
         }
         if (v.is_array()) {
             for (const auto& part : v) {
                 if (part.is_string()) {
-                    acc += part.get<std::string>();
+                    append_text(acc, part.get_ref<const std::string&>());
                 } else if (part.is_object()) {
-                    const std::string t = part.value("type", "");
-                    if (part.contains("text") && part["text"].is_string()) {
-                        acc += part["text"].get<std::string>();
-                    } else if (t == "image" || t == "image_url") {
-                        acc += "<image>";
+                    const auto t = rrc_detail::string_field(part, "type");
+                    if (t == "image" || t == "image_url" || t == "input_image") {
+                        acc += "\x1e<image:";
+                        acc += rrc_detail::image_digest(part);
+                        acc += '>';
+                    } else if (part.contains("text") && part["text"].is_string()) {
+                        append_text(acc, part["text"].get_ref<const std::string&>());
                     } else if (t == "video" || t == "video_url") {
                         acc += "<video>";
                     } else if (t == "audio" || t == "audio_url") {
@@ -552,13 +831,15 @@ private:
                         // tool_result block: canonical from its inner content only.
                         append_content(acc, part["content"]);
                     } else {
-                        acc += "<block:" + t + ">";
+                        acc += "<block:";
+                        append_text(acc, t);
+                        acc += '>';
                     }
                 }
             }
             return;
         }
-        acc += v.dump();
+        append_text(acc, v.dump());
     }
 
     static bool has_reasoning(const nlohmann::json& m) {
@@ -597,6 +878,7 @@ private:
     }
 
     mutable std::mutex mtx_;
+    mutable std::mutex persistence_mtx_;
     mutable ReasoningRestoreConfig cfg_;
     mutable ReasoningRestoreCounters counters_{};
     mutable std::list<ReasoningKey> lru_;
