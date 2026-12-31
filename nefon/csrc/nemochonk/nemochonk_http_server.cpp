@@ -5214,8 +5214,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     rec.out_tokens = res.gen_ids.size();
     rec.prefill_ms = res.prefill_ms;
     rec.decode_ms = res.decode_ms;
-    rec.spec_steps = 0;
-    rec.spec_accepted = 0;
+    rec.spec_steps = static_cast<int>(res.spec_steps);
+    rec.spec_accepted = static_cast<int>(res.spec_accepted);
     rec.finish_reason = res.finish_reason;
     rec.stream = is_stream;
     log_ring_.push("request", {
