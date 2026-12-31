@@ -105,9 +105,122 @@ static void test_protocol() {
     std::printf("protocol: %ld passes, %ld enters, %ld leaves\n", reads, enters, leaves);
 }
 
+static void test_solo_b4_eligibility_and_handoff() {
+    // 1. eligible_for_init truth table
+    CHECK(KvScratchMirror::eligible_for_init(
+              /*host=*/true, /*slab=*/false, /*B=*/1, /*w49a=*/false, /*hot=*/false,
+              /*solo_b4=*/false, /*audit=*/false, /*cpu_mqa=*/false, /*L=*/8, /*m_wide=*/8192, /*keep=*/2048),
+          "solo B=1 init eligible");
+    CHECK(KvScratchMirror::eligible_for_init(
+              true, false, 4, true, true, true, false, false, 8, 8192, 2048),
+          "W49A B=4 hot-tier solo mirror eligible");
+    CHECK(!KvScratchMirror::eligible_for_init(
+              true, false, 4, true, true, false, false, false, 8, 8192, 2048),
+          "W49A B=4 rejected when SOLO_B4=0");
+    CHECK(!KvScratchMirror::eligible_for_init(
+              true, false, 4, true, false, true, false, false, 8, 8192, 2048),
+          "W49A B=4 rejected without hot tier");
+    CHECK(!KvScratchMirror::eligible_for_init(
+              true, false, 4, false, true, true, false, false, 8, 8192, 2048),
+          "B=4 rejected without w49a_batch_decode");
+    CHECK(!KvScratchMirror::eligible_for_init(
+              true, true, 4, true, true, true, false, false, 8, 8192, 2048),
+          "B=4 slab mode rejected");
+    CHECK(!KvScratchMirror::eligible_for_init(
+              false, false, 4, true, true, true, false, false, 8, 8192, 2048),
+          "non-host KV rejected");
+    CHECK(!KvScratchMirror::eligible_for_init(
+              true, false, 4, true, true, true, false, false, 8, 2048, 2048),
+          "no tail when m_wide <= keep");
+    CHECK(!KvScratchMirror::eligible_for_init(
+              true, false, 4, true, true, true, true, false, 8, 8192, 2048),
+          "audit mode rejected");
+    CHECK(!KvScratchMirror::eligible_for_init(
+              true, false, 4, true, true, true, false, true, 8, 8192, 2048),
+          "explicit cpu_mqa rejected");
+
+    // 2. eligible_for_step truth table
+    CHECK(KvScratchMirror::eligible_for_step(
+              /*en=*/true, /*fits=*/true, /*m=*/4, /*keep=*/2048, /*h=*/true, /*d=*/true,
+              /*off0=*/true, /*guest=*/false, /*p8m=*/false, /*cmqa=*/false,
+              /*slab=*/false, /*other=*/false, /*ring=*/0, /*pkt_null=*/true),
+          "solo step eligible");
+    CHECK(!KvScratchMirror::eligible_for_step(
+              true, true, 4, 2048, true, true, true, false, false, false, false, true, 0, true),
+          "other batch slot blocks mirror");
+    CHECK(!KvScratchMirror::eligible_for_step(
+              true, true, 4, 2048, true, true, false, false, false, false, false, false, 0, true),
+          "nonzero kv_row_offset blocks mirror");
+    CHECK(!KvScratchMirror::eligible_for_step(
+              true, true, 4, 2048, true, true, true, false, false, false, false, false, 1, true),
+          "nonzero gdp_ring_slot blocks mirror");
+    CHECK(!KvScratchMirror::eligible_for_step(
+              true, true, 4, 2048, true, true, true, false, false, false, false, false, 0, false),
+          "non-null d_batch_pkt blocks mirror");
+    CHECK(!KvScratchMirror::eligible_for_step(
+              true, true, 2049, 2048, true, true, true, false, false, false, false, false, 0, true),
+          "M > keep blocks mirror");
+    CHECK(!KvScratchMirror::eligible_for_step(
+              true, true, 4, 2048, true, true, true, false, true, false, false, false, 0, true),
+          "pageable_8m_active blocks mirror");
+
+    // 3. Real Core-v7 FP24 geometry check: M_wide=8192, keep=2048, 8 DSA layers, 256 B/row -> 73,728 >= 65,536
+    const std::vector<KvScratchMirror::Span> fp24_tail = {
+        {reinterpret_cast<uint8_t*>(uintptr_t(1) << 30), 108ull << 20},
+        {reinterpret_cast<uint8_t*>(uintptr_t(2) << 30), 54ull << 20},
+    };
+    const int cap = KvScratchMirror::plan_rows(fp24_tail, 8, 256);
+    CHECK(cap == 73728 && cap >= 65536, "FP24 tail covers entire 65536-row hot tier at 0 B extra VRAM (got %d)", cap);
+
+    // 4. Solo -> B=4 batch -> Solo handoff on real byte arrays
+    constexpr int L = 8, CAP = 1024, SLOT_STRIDE = 1024;
+    std::vector<uint32_t> host(L * 2 * SLOT_STRIDE, 0), vram(L * CAP, 0);
+    KvScratchMirror m;
+    CHECK(m.init({{reinterpret_cast<uint8_t*>(vram.data()), vram.size() * 4}}, L, 4, 256), "handoff init");
+    auto v = [&](int q) { return reinterpret_cast<uint32_t*>(m.layer(q)); };
+    // Solo prefill 300 rows at pos 0 + decode 10 verify steps (all in VRAM mirror, 0 D2H)
+    auto up = m.enter(0);
+    CHECK(up.empty(), "fresh solo prefill needs 0 H2D");
+    m.note_write(0, 300);
+    for (int r = 0; r < 300; ++r)
+        for (int q = 0; q < L; ++q) v(q)[r] = uint32_t(1000 + r * 17 + q);
+    for (int step = 0; step < 10; ++step) {
+        const int pos = 300 + step;
+        CHECK(m.enter(pos).empty(), "warm solo decode needs 0 H2D");
+        m.note_write(pos, 4);
+        for (int r = pos; r < pos + 4; ++r)
+            for (int q = 0; q < L; ++q) v(q)[r] = uint32_t(1000 + r * 17 + q);
+    }
+    // B=4 batch arrives: release(scratch_lost=true) flushes slot 0 dirty rows back to host
+    auto down = m.leave();
+    CHECK(down.lo == 0 && down.hi == 313, "flush dirty range [0, 313), got [%d, %d)", down.lo, down.hi);
+    for (int q = 0; q < L; ++q)
+        for (int r = down.lo; r < down.hi; ++r)
+            host[size_t(q * 2 * SLOT_STRIDE + r)] = v(q)[r];
+    m.invalidate();
+    std::fill(vram.begin(), vram.end(), 0xBEEFu); // batch overwrites idle prefill scratch
+    // Batch modifies slot 0 row 310..315 and slot 1 row 0..63
+    for (int q = 0; q < L; ++q) {
+        for (int r = 310; r < 316; ++r) host[size_t(q * 2 * SLOT_STRIDE + r)] = uint32_t(5000 + r * 19 + q);
+        for (int r = 0; r < 64; ++r) host[size_t(q * 2 * SLOT_STRIDE + SLOT_STRIDE + r)] = uint32_t(9000 + r + q);
+    }
+    // Solo resumes at pos 316: pulls fresh [0, 316) from host into VRAM mirror
+    up = m.enter(316);
+    CHECK(up.lo == 0 && up.hi == 316, "resume solo pulls [0, 316), got [%d, %d)", up.lo, up.hi);
+    for (int q = 0; q < L; ++q)
+        for (int r = up.lo; r < up.hi; ++r) v(q)[r] = host[size_t(q * 2 * SLOT_STRIDE + r)];
+    for (int q = 0; q < L; ++q) {
+        CHECK(v(q)[0] == uint32_t(1000 + q), "row 0 preserved");
+        CHECK(v(q)[312] == uint32_t(5000 + 312 * 19 + q), "batch-updated row 312 visible");
+        CHECK(host[size_t(q * 2 * SLOT_STRIDE + SLOT_STRIDE + 42)] == uint32_t(9000 + 42 + q), "slot 1 untouched");
+    }
+    std::printf("solo_b4_handoff: OK (cap=%d)\n", cap);
+}
+
 int main() {
     test_layout();
     test_protocol();
+    test_solo_b4_eligibility_and_handoff();
     std::printf("%s: %ld checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

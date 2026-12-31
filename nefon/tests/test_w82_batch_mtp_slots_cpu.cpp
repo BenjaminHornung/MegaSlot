@@ -277,6 +277,27 @@ void test_b2_k1_all_4_outcomes_and_b4_k0() {
             check(m4.slot(s).dsa_logical_pos == 10 + s * 7 + 500, "B=4 K=0 exact pos advance");
             check(m4.slot(s).mtp_logical_pos == 9 + s * 7 + 500, "B=4 K=0 exact MTP pos advance");
         }
+        c4.max_draft_k = 3;
+        c4.dig_sink = 256;
+        m4.configure(c4);
+        check(m4.validate_config(&err), "B=4 K=3 isolated DIG validates");
+        const int32_t order[] = {3, 0, 2, 1}, dk[] = {3, 3, 3, 3}, accepted[] = {0, 1, 2, 3};
+        int32_t ds[4], ms[4];
+        for (int b = 0; b < 4; ++b) {
+            m4.reset_slot_for_fresh_prompt(order[b], 2048, 0);
+            ds[b] = m4.slot(order[b]).dsa_suffix_len;
+            ms[b] = m4.slot(order[b]).mtp_suffix_len;
+        }
+        BatchMtpSlotStateManager::VerifyPlan vp{};
+        check(m4.plan_verify_step(order, dk, ds, ms, 0, 4, vp) &&
+              vp.total_m == 16 && vp.total_drafts == 12 && vp.all_mtp_fit, "B=4 K=3 full packet at wrap");
+        BatchMtpSlotStateManager::CommitResult cr{};
+        check(m4.commit_verify_step(order, dk, accepted, nullptr, vp.slot_mtp_fit, nullptr, 4, cr),
+              "B=4 K=3 mixed acceptance commit");
+        for (int b = 0; b < 4; ++b) {
+            check(m4.slot(order[b]).mtp_logical_pos == 2048 + b && cr.gdp_commit_deltas[b] == b,
+                  "B=4 K=3 only accepted deltas committed per slot");
+        }
     }
 }
 

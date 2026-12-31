@@ -63,7 +63,6 @@ struct TempShm {
 
     TempShm() {
         fs_path = "/dev/shm/megaslot_w108a_test_" + std::to_string(::getpid()) + ".shm";
-        ::unlink(fs_path.c_str());
         fd = ::open(fs_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
         if (fd < 0) std::abort();
         if (::ftruncate(fd, static_cast<off_t>(bytes)) != 0) std::abort();
@@ -633,7 +632,17 @@ void test_ipc_loopback_all_breakthroughs() {
 
         const uint64_t scans_before = sidecar.indexer_scans.load();
         std::vector<float> o_r2(kQRow, 0.0f), lse_r2(kQHeads, 0.0f);
-        CHECK(client.attend_remote_dsa_rolm_r2(0u, 7u, 1u, q_all.data(), o_r2.data(), lse_r2.data(), stash_gen, 64u));
+        const auto before = client.stats(true);
+        CHECK(before.decode_calls > 0 && before.decode_rtt_us > 0);
+        // Two micro replays and a macro replay share the same generation.
+        for (int pass = 0; pass < 3; ++pass) {
+            CHECK(client.attend_remote_dsa_rolm_r2(
+                0u, 7u, 1u, q_all.data(), o_r2.data(), lse_r2.data(), stash_gen, 64u));
+        }
+        const auto after = client.stats(true);
+        CHECK(after.rolm_calls == before.rolm_calls + 3 && after.rolm_rtt_us > 0);
+        CHECK(after.decode_calls == before.decode_calls && after.decode_rtt_us == before.decode_rtt_us);
+        CHECK(after.query_calls == before.query_calls + 3 && after.remote_calls == before.remote_calls + 3);
         CHECK(sidecar.indexer_scans.load() == scans_before); // ZERO indexer scans!
         float r2_err = 0.0f;
         for (size_t i = 0; i < kQRow; ++i) r2_err = std::max(r2_err, std::fabs(o_p1[i] - o_r2[i]));
@@ -664,6 +673,7 @@ void test_ipc_loopback_all_breakthroughs() {
         CHECK(client.connected()); // DID NOT DISCONNECT despite 120ms > 80ms decode timeout!
         const auto st = client.stats(true);
         CHECK(st.avg_append_rtt_us > 10000.0);
+        CHECK(st.append_calls == sidecar.append_rpcs.load() && st.append_rtt_us == st.avg_append_rtt_us);
         CHECK(st.avg_query_rtt_us < 10000.0); // unpolluted by slow appends!
         CHECK(std::fabs(st.avg_rtt_us - st.avg_query_rtt_us) < 1e-6);
     }

@@ -3453,6 +3453,7 @@ enum class ContentLoopTrigger : uint8_t {
     InlineOrdinal,
     PromptEcho,
     WsNormalized,
+    MutatedSuffix,
 };
 
 inline const char* content_loop_trigger_suffix(ContentLoopTrigger t) noexcept {
@@ -3463,6 +3464,7 @@ inline const char* content_loop_trigger_suffix(ContentLoopTrigger t) noexcept {
         case ContentLoopTrigger::InlineOrdinal:  return "inline_ordinal";
         case ContentLoopTrigger::PromptEcho:     return "prompt_echo";
         case ContentLoopTrigger::WsNormalized:   return "ws_norm";
+        case ContentLoopTrigger::MutatedSuffix:  return "mutated_suffix";
         case ContentLoopTrigger::None:
         default:                                 return "";
     }
@@ -3476,6 +3478,7 @@ inline const char* content_loop_trigger_reason(ContentLoopTrigger t) noexcept {
         case ContentLoopTrigger::InlineOrdinal:  return "content_loop:inline_ordinal";
         case ContentLoopTrigger::PromptEcho:     return "content_loop:prompt_echo";
         case ContentLoopTrigger::WsNormalized:   return "content_loop:ws_norm";
+        case ContentLoopTrigger::MutatedSuffix:  return "content_loop:mutated_suffix";
         case ContentLoopTrigger::None:
         default:                                 return "";
     }
@@ -3672,6 +3675,20 @@ struct PersistentContentLoopGuard {
     static constexpr int kWsNormMinCycles = 8;
     static constexpr int kWsNormCheckEvery = 16;
 
+    // Prong 5 (W109 Opus): mutated-suffix runaway breaker (NEFON_CONTENT_LOOP_MUTATED_SUFFIX).
+    //  5a: any 1..3-token lexical motif repeating >= 16 consecutive times (".hip.hip.hip...").
+    //  5b: over the last <= 1024 content tokens (after >= 512 in this turn), lexical 4-gram
+    //      diversity unique/total < 8% (outer clause mutates, so exact-period prongs miss it).
+    static constexpr int kMsRingCap = 1024;            // power of two
+    static constexpr int kMsMaxPeriod = 3;
+    static constexpr int kMsMinRepeats = 16;
+    static constexpr int kMsDivMinTokens = 512;
+    static constexpr int kMsDivCheckEvery = 32;
+    static constexpr int kMsDivMinCounted = 256;
+    static constexpr int kMsDivMaxUniquePermille = 80; // < 0.08
+    static constexpr uint8_t kMsFlagLetter = 1u << 0;  // piece has an ASCII letter
+    static constexpr uint8_t kMsFlagSep    = 1u << 1;  // piece has ',' ';' '|' or newline
+
     // Prong 3 (prompt echo) constants
     static constexpr size_t kPromptEchoWarnTokens = 256;
     static constexpr size_t kPromptEchoFullMinTokens = 1024;
@@ -3735,6 +3752,7 @@ struct PersistentContentLoopGuard {
     bool inline_ordinal_enabled = false; // opt-in (enabled for think_loop_guard inside [THINK]; keeps content-phase SQL/JSON/counter loops protected)
     bool fast_short_loop_enabled = false; // opt-in (enabled ONLY for think_loop_guard inside [THINK]; keeps content-phase behavior unchanged)
     bool ws_norm_enabled = false; // opt-in on struct (enabled in server answer/tool-call paths via NEFON_CONTENT_LOOP_WS_NORM, default 1)
+    bool mutated_suffix_enabled = false; // opt-in on struct (server: NEFON_CONTENT_LOOP_MUTATED_SUFFIX, default 1)
     bool tool_call_active = false;
     std::string marker_probe;
     std::string cue_notice_tail;
@@ -3749,6 +3767,21 @@ struct PersistentContentLoopGuard {
     bool ws_norm_at_bol_ = true;
     mutable bool ws_norm_hard_stop_ = false;
     mutable int ws_norm_period_ = 0;
+
+    // Prong 5 state (fixed-size rings, zero heap allocation)
+    std::array<int64_t, kMsRingCap> ms_tok_{};
+    std::array<uint8_t, kMsRingCap> ms_flags_{};
+    std::array<char, kMsRingCap> ms_single_ch_{}; // c if piece == c repeated (c != 0), else 0
+    mutable std::array<uint64_t, kMsRingCap> ms_hash_scratch_{};
+    int ms_head_ = 0;
+    int ms_count_ = 0;
+    int64_t ms_seen_ = 0;
+    std::array<int, kMsMaxPeriod + 1> ms_run_{};
+    bool ms_hard_stop_ = false;
+    int ms_kind_ = 0;           // 1 = short-motif streak, 2 = 4-gram diversity
+    int ms_period_ = 0;         // motif period in tokens (kind 1)
+    int ms_repeats_ = 0;        // motif repeats (kind 1)
+    mutable int ms_div_permille_ = -1;  // last diversity sample (unique/total * 1000), -1 = none
 
     // Prong 2 state (separate 4096-entry digit-stripped skeleton ring + numeric runs,
     // lazily sized once to keep stack footprint tiny with zero per-check heap alloc)
@@ -3807,6 +3840,15 @@ struct PersistentContentLoopGuard {
         ws_norm_at_bol_ = true;
         ws_norm_hard_stop_ = false;
         ws_norm_period_ = 0;
+        ms_head_ = 0;
+        ms_count_ = 0;
+        ms_seen_ = 0;
+        ms_run_.fill(0);
+        ms_hard_stop_ = false;
+        ms_kind_ = 0;
+        ms_period_ = 0;
+        ms_repeats_ = 0;
+        ms_div_permille_ = -1;
 
         skel_head_ = 0;
         skel_count_ = 0;
@@ -3944,6 +3986,11 @@ struct PersistentContentLoopGuard {
     bool ws_norm_hard_stop() const noexcept { return ws_norm_enabled && ws_norm_hard_stop_; }
     int ws_norm_period() const noexcept { return ws_norm_period_; }
     int ws_norm_count() const noexcept { return ws_norm_count_; }
+    bool mutated_suffix_hard_stop() const noexcept { return mutated_suffix_enabled && ms_hard_stop_; }
+    int mutated_suffix_kind() const noexcept { return ms_kind_; }
+    int mutated_suffix_period() const noexcept { return ms_period_; }
+    int mutated_suffix_repeats() const noexcept { return ms_repeats_; }
+    int mutated_suffix_diversity_permille() const noexcept { return ms_div_permille_; }
 
     bool due_for_check() const noexcept {
         const int every = fast_short_loop_enabled ? kFastCheckEvery : kCheckEvery;
@@ -4031,6 +4078,9 @@ struct PersistentContentLoopGuard {
             }
             if (ws_norm_enabled) {
                 observe_ws_norm(piece);
+            }
+            if (mutated_suffix_enabled) {
+                observe_mutated_suffix(tok, piece);
             }
         }
         observe_piece(piece);
@@ -4671,6 +4721,11 @@ struct PersistentContentLoopGuard {
             last_trigger = ContentLoopTrigger::WsNormalized;
             return true;
         }
+        // Prong 5 (W109): latched in observe(); like Prong 4 it also fires inside tool calls.
+        if (mutated_suffix_hard_stop()) {
+            last_trigger = ContentLoopTrigger::MutatedSuffix;
+            return true;
+        }
         if (tool_call_active) return false; // never cut inside an active tool call
         // Prong 3: strict prompt-echo hard stop (conditions a/b/c only; 256-tok warn alone never stops)
         if (prompt_echo_hard_stop_) {
@@ -4723,6 +4778,105 @@ struct PersistentContentLoopGuard {
     }
 
 private:
+    // ---- Prong 5 (W109): mutated-suffix runaway breaker ----
+    static uint8_t ms_piece_flags(const std::string& piece) noexcept {
+        uint8_t f = 0;
+        for (unsigned char c : piece) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) f |= kMsFlagLetter;
+            else if (c == ',' || c == ';' || c == '|' || c == '\n' || c == '\r') f |= kMsFlagSep;
+        }
+        return f;
+    }
+    static char ms_piece_single_char(const std::string& piece) noexcept {
+        if (piece.empty()) return 0;
+        const char c0 = piece[0];
+        for (char c : piece) if (c != c0) return 0;
+        return c0;
+    }
+    int ms_idx(int back) const noexcept { // back = 0 -> newest token
+        return (ms_head_ - 1 - back) & (kMsRingCap - 1);
+    }
+    // A motif is lexical when it carries an ASCII letter, no list/table/line separator
+    // (JSON/CSV arrays, markdown tables and repeated lines are excluded) and is not one
+    // repeated character ("AAAA" base64 padding, "xxxx" placeholders, "----" dividers).
+    bool ms_motif_is_lexical(int p) const noexcept {
+        bool letter = false;
+        char single = ms_single_ch_[static_cast<size_t>(ms_idx(0))];
+        for (int k = 0; k < p; ++k) {
+            const size_t i = static_cast<size_t>(ms_idx(k));
+            const uint8_t f = ms_flags_[i];
+            if (f & kMsFlagSep) return false;
+            if (f & kMsFlagLetter) letter = true;
+            if (ms_single_ch_[i] != single) single = 0;
+        }
+        return letter && single == 0;
+    }
+    void observe_mutated_suffix(int64_t tok, const std::string& piece) noexcept {
+        if (ms_hard_stop_) return;
+        const size_t h = static_cast<size_t>(ms_head_);
+        ms_tok_[h] = tok;
+        ms_flags_[h] = ms_piece_flags(piece);
+        ms_single_ch_[h] = ms_piece_single_char(piece);
+        ms_head_ = (ms_head_ + 1) & (kMsRingCap - 1);
+        if (ms_count_ < kMsRingCap) ++ms_count_;
+        ++ms_seen_;
+        // 5a: O(1) per token short-motif streak (run[p] = consecutive tok[i] == tok[i-p]).
+        for (int p = 1; p <= kMsMaxPeriod; ++p) {
+            if (ms_count_ > p && ms_tok_[static_cast<size_t>(ms_idx(0))] ==
+                                     ms_tok_[static_cast<size_t>(ms_idx(p))]) {
+                ++ms_run_[static_cast<size_t>(p)];
+            } else {
+                ms_run_[static_cast<size_t>(p)] = 0;
+            }
+            const int reps = (ms_run_[static_cast<size_t>(p)] + p) / p;
+            if (reps >= kMsMinRepeats && ms_motif_is_lexical(p)) {
+                ms_hard_stop_ = true;
+                ms_kind_ = 1;
+                ms_period_ = p;
+                ms_repeats_ = reps;
+                return;
+            }
+        }
+        // 5b: bounded 4-gram diversity over the last <= 1024 tokens every 32 tokens.
+        if (ms_seen_ >= kMsDivMinTokens && (ms_seen_ % kMsDivCheckEvery) == 0 &&
+            check_mutated_suffix_diversity()) {
+            ms_hard_stop_ = true;
+            ms_kind_ = 2;
+        }
+    }
+    bool check_mutated_suffix_diversity() const noexcept {
+        const int W = ms_count_;
+        if (W < 4) return false;
+        int n = 0;
+        for (int j = W - 1; j >= 3; --j) { // 4-gram ending at back index (W-1-j)
+            const int b0 = W - 1 - j;
+            bool letter = false, sep = false;
+            uint64_t hh = 1469598103934665603ULL;
+            for (int k = 0; k < 4; ++k) {
+                const size_t i = static_cast<size_t>(ms_idx(b0 + k));
+                const uint8_t f = ms_flags_[i];
+                letter |= (f & kMsFlagLetter) != 0;
+                sep |= (f & kMsFlagSep) != 0;
+                hh ^= static_cast<uint64_t>(ms_tok_[i]) + 0x9E3779B97F4A7C15ULL + (hh << 6) + (hh >> 2);
+                hh *= 1099511628211ULL;
+            }
+            // Count only lexical, separator-free 4-grams: whitespace/indent runs, ASCII
+            // tables, JSON/CSV arrays and line-structured repeats never contribute.
+            if (!letter || sep) continue;
+            ms_hash_scratch_[static_cast<size_t>(n++)] = hh;
+        }
+        if (n < kMsDivMinCounted) {
+            ms_div_permille_ = -1;
+            return false;
+        }
+        std::sort(ms_hash_scratch_.begin(), ms_hash_scratch_.begin() + n);
+        const int uniq = static_cast<int>(
+            std::unique(ms_hash_scratch_.begin(), ms_hash_scratch_.begin() + n) - ms_hash_scratch_.begin());
+        const int permille = static_cast<int>((static_cast<int64_t>(uniq) * 1000) / n);
+        ms_div_permille_ = permille;
+        return permille < kMsDivMaxUniquePermille;
+    }
+
     char ws_norm_at(int idx) const noexcept {
         const int start = (ws_norm_count_ < kWsNormRingCap) ? 0 : ws_norm_head_;
         return ws_norm_ring_[static_cast<size_t>((start + idx) & (kWsNormRingCap - 1))];
@@ -6048,6 +6202,25 @@ inline int resolve_sse_queue_keepalive_s_from_env() noexcept
 inline bool resolve_content_loop_ws_norm_from_env() noexcept
 {
     const char* s = hf::env::get("NEFON_CONTENT_LOOP_WS_NORM");
+    if (!s || !s[0]) return true;
+    char buf[8];
+    int n = 0;
+    for (const char* p = s; *p != '\0' && n < 7; ++p) {
+        buf[n++] = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    }
+    buf[n] = '\0';
+    const auto equals = [&](const char* lit) noexcept -> bool {
+        int i = 0;
+        while (i < n && lit[i] != '\0' && buf[i] == lit[i]) ++i;
+        return i == n && lit[i] == '\0';
+    };
+    return !(equals("0") || equals("off") || equals("false"));
+}
+
+// W109 Opus: mutated-suffix / short-motif runaway hard loop-breaker (default 1).
+inline bool resolve_content_loop_mutated_suffix_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_CONTENT_LOOP_MUTATED_SUFFIX");
     if (!s || !s[0]) return true;
     char buf[8];
     int n = 0;
@@ -7424,6 +7597,81 @@ inline std::vector<std::pair<std::string, std::string>> extract_role_text_pairs(
         out.emplace_back(role, std::move(text));
     }
     return out;
+}
+
+inline bool is_memcards_forced_header(std::string_view raw) {
+    const std::string low = auto_route::ascii_lower(auto_route::trim_ascii(raw));
+    return low == "force" || low == "on" || low == "1" || low == "true" || low == "yes";
+}
+
+// Wave-109 Track D: lightweight pre-render check for reasoning_effort == "none"
+// across OpenAI & Anthropic payload shapes (zero heap churn when explicit field matches).
+inline bool peek_request_effort_is_none(
+    const nlohmann::json& body,
+    std::string_view default_effort,
+    bool is_anthropic = false)
+{
+    auto eq_none = [](std::string_view sv) noexcept -> bool {
+        const auto t = auto_route::trim_ascii(sv);
+        if (t.size() != 4) return false;
+        return std::tolower(static_cast<unsigned char>(t[0])) == 'n' &&
+               std::tolower(static_cast<unsigned char>(t[1])) == 'o' &&
+               std::tolower(static_cast<unsigned char>(t[2])) == 'n' &&
+               std::tolower(static_cast<unsigned char>(t[3])) == 'e';
+    };
+    if (is_anthropic && body.contains("thinking") && body["thinking"].is_object()) {
+        const auto& th = body["thinking"];
+        if (th.contains("type") && th["type"].is_string() &&
+            auto_route::ascii_lower(auto_route::trim_ascii(th["type"].get<std::string>())) == "disabled") {
+            return true;
+        }
+    }
+    if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean() &&
+        !body["enable_thinking"].get<bool>()) {
+        return true;
+    }
+    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+        const auto& kw = body["chat_template_kwargs"];
+        if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean() &&
+            !kw["enable_thinking"].get<bool>()) {
+            return true;
+        }
+    }
+    if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+        return eq_none(body["reasoning_effort"].get<std::string>());
+    }
+    if (body.contains("output_config") && body["output_config"].is_object() &&
+        body["output_config"].contains("effort") && body["output_config"]["effort"].is_string()) {
+        return eq_none(body["output_config"]["effort"].get<std::string>());
+    }
+    if (body.contains("reasoning") && body["reasoning"].is_object() &&
+        body["reasoning"].contains("effort") && body["reasoning"]["effort"].is_string()) {
+        return eq_none(body["reasoning"]["effort"].get<std::string>());
+    }
+    return eq_none(default_effort);
+}
+
+inline bool should_skip_memcards_for_effort(
+    bool skip_effort_none_enabled,
+    bool effort_is_none,
+    std::string_view memcards_header)
+{
+    if (!skip_effort_none_enabled || !effort_is_none) return false;
+    return !is_memcards_forced_header(memcards_header);
+}
+
+inline bool should_guard_step0_empty_eos(
+    bool guard_enabled,
+    int64_t next_tok,
+    int64_t eos_tok_id,
+    bool has_tools,
+    bool has_grammar,
+    int max_tokens,
+    const std::vector<std::string>& stop_sequences) noexcept
+{
+    if (!guard_enabled || eos_tok_id < 0 || next_tok != eos_tok_id) return false;
+    if (has_tools || has_grammar || max_tokens <= 0 || !stop_sequences.empty()) return false;
+    return true;
 }
 
 inline bool messages_contain_memcards_tag(const nlohmann::json& messages) noexcept {
@@ -13237,8 +13485,9 @@ private:
     bool hetero_studio_batch_enabled_ = false;
     bool hetero_runner_enabled_ = false;
     bool hetero_solo_bypass_enabled_ = false;
+    SoloBypassCoalescer hetero_solo_bypass_coalescer_;
     std::atomic<size_t> in_flight_generation_requests_{0};
-    bool can_bypass_hetero_for_solo() const;
+    bool can_bypass_hetero_for_solo();
     std::shared_ptr<HeteroBatchRunner> hetero_runner_;
     mutable std::mutex hetero_runner_mtx_;
     std::atomic<void*> svr_ptr_{nullptr};
@@ -13258,6 +13507,8 @@ private:
     std::string memcard_index_path_;
     int memcard_top_k_ = 3;
     int memcard_max_chars_ = 1800;
+    bool memcard_skip_effort_none_ = true;       // Wave-109 Track D: NEFON_MEMCARD_SKIP_EFFORT_NONE
+    bool step0_empty_eos_guard_enabled_ = true;  // Wave-109 Track D: NEFON_STEP0_EMPTY_EOS_GUARD
     auto_route::MemCardIndex memcard_index_;
     bool b4_allow_shared_lora_enabled_ = false; // W108-E (P0-3): NEFON_B4_ALLOW_SHARED_LORA
 };

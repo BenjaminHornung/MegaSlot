@@ -15,6 +15,16 @@ namespace pro7_sidecar {
 
 inline constexpr uint32_t kPro7GridCtas          = 60u;  // 1 CTA/CU on Vega20 (60 CUs)
 inline constexpr uint32_t kPro7BlockThreads       = 256u; // 4 x Wave64
+inline constexpr uint32_t kPro7RadixMaxBins       = 2048u; // 11-bit top-of-float 3-pass radix (11+11+10)
+
+// Expand four nibbles to signed bytes 2*u-15. Biased bytes stay in
+// [113,143], so packed addition never carries into the next byte.
+PRO7_HD int32_t pro7_expand_i4(uint16_t packed) noexcept {
+    uint32_t v = packed;
+    v = (v | (v << 8)) & 0x00ff00ffu;
+    v = (v | (v << 4)) & 0x0f0f0f0fu;
+    return static_cast<int32_t>((2u * v + 0x71717171u) ^ 0x80808080u);
+}
 // Monotonic IEEE-754 key. Collapse signed zero and rank NaNs last.
 PRO7_HD uint32_t pro7_score_key(float score) noexcept {
     const uint32_t bits = pro7_f32_to_u32(score);
@@ -57,8 +67,9 @@ struct Pro7DeviceState {
     float*       d_split_m        = nullptr; // [kPro7GridCtas * kQHeads]
     float*       d_split_l        = nullptr; // [kPro7GridCtas * kQHeads]
     float*       d_split_o        = nullptr; // [kPro7GridCtas * kQHeads * kHeadDim]
-    float*       d_q_rot_scratch  = nullptr; // [kMaxDecodeM * kQHeads * kHeadDim]
-    uint8_t*     d_append_stage   = nullptr; // 16 MiB HBM2 scratch if needed
+    uint16_t*    d_query          = nullptr; // decode_req_bytes(kMaxDecodeM)
+    bool         profile_decode   = false;
+    uint8_t*     d_append_slab_host = nullptr; // coherent mailbox slots or full host fallback
     uint32_t*    d_skv_alloc      = nullptr; // [8] monotonic side-pool bump allocator
     uint32_t*    d_skv_hits       = nullptr; // [1] hit counter per decode step
     // Wave-108A: Multi-slot partition + ROLM/LEND Pass-1 top-K stash (carved from 512 MiB workspace -> 0 tokens lost)
@@ -69,6 +80,16 @@ struct Pro7DeviceState {
     uint32_t*    d_topk_stash_count = nullptr; // [kMaxPro7Slots * kDsaLayers * kMaxDecodeM]
     uint32_t*    d_topk_stash_gen   = nullptr; // [kMaxPro7Slots * kDsaLayers] monotonic non-zero generation
     uint32_t*    d_topk_stash_m     = nullptr; // [kMaxPro7Slots * kDsaLayers] stashed M rows
+    // Wave-109 Track C: Opt-in Pro VII Brain Co-Processor backing (ALL nullptr / 0 B VRAM by default!)
+    const uint16_t* d_shadowhead_fp16     = nullptr; // [sh_vocab_size, sh_hidden_dim] FP16 LM-Head
+    uint32_t        sh_vocab_size         = 0u;
+    uint32_t        sh_hidden_dim         = 0u;
+    const uint16_t* d_livemem_keys_fp16   = nullptr; // [livemem_num_cards, livemem_d_key] FP16 card key index
+    uint32_t        livemem_num_cards     = 0u;
+    uint32_t        livemem_d_key         = 0u;
+    uint32_t        livemem_total_tokens  = 0u;
+    uint32_t        brain_caps_mask       = 0u;      // Enabled capability bits (kPro7CapShadowHead/FouB4/LiveMem/...)
+    const uint8_t*  d_livemem_k4v2[kDsaLayers]{};    // Per-layer K4V2 bank for MemCards 3.0 / 5L Repo-KV Slab
     Pro7LayerDevicePtrs layers[kDsaLayers]{};
 };
 

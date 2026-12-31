@@ -9,9 +9,17 @@
 #include "video_ingest.hpp"
 #include "json.hpp"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <latch>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace hf;
@@ -24,6 +32,68 @@ int g_fail = 0;
 void check(bool cond, const char* what) {
     std::printf("  [%s] %s\n", cond ? "ok  " : "FAIL", what);
     if (!cond) ++g_fail;
+}
+
+void test_solo_bypass_coalescing() {
+    using namespace hf::nemochonk;
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    using Microseconds = std::chrono::microseconds;
+
+    std::atomic<size_t> in_flight{0};
+    SoloBypassCoalescer legacy(0);
+    {
+        GenerationRequestGuard request(in_flight, legacy);
+        check(!legacy.enabled() && legacy.remains_solo(in_flight), "0 us preserves immediate solo bypass");
+    }
+
+    for (const int window_us : {1200, kMaxSoloBypassCoalesceUs}) {
+        SoloBypassCoalescer solo(window_us);
+        GenerationRequestGuard request(in_flight, solo);
+        const auto start = Clock::now();
+        const bool bypass = solo.remains_solo(in_flight);
+        const auto elapsed = Clock::now() - start;
+        check(bypass && elapsed >= Microseconds(window_us), "solo bypass follows its deadline");
+        std::printf("  solo wall time with %d us window: %lld us\n", window_us,
+                    static_cast<long long>(std::chrono::duration_cast<Microseconds>(elapsed).count()));
+    }
+
+    SoloBypassCoalescer coalescer(1200);
+    constexpr size_t burst_size = 4;
+    std::array<Clock::time_point, burst_size> arrivals{};
+    std::array<bool, burst_size> bypassed{};
+    Clock::time_point leader_decision;
+    size_t peak = 0;
+    std::barrier start(static_cast<std::ptrdiff_t>(burst_size));
+    std::latch leader_arrived(1);
+    std::barrier finish(static_cast<std::ptrdiff_t>(burst_size),
+                        [&]() noexcept { peak = in_flight.load(); });
+    {
+        std::vector<std::jthread> requests;
+        for (size_t i = 0; i < burst_size; ++i) {
+            requests.emplace_back([&, i] {
+                start.arrive_and_wait();
+                if (i != 0) {
+                    leader_arrived.wait();
+                    std::this_thread::sleep_until(arrivals[0] + 300us);
+                }
+                GenerationRequestGuard request(in_flight, coalescer);
+                arrivals[i] = Clock::now();
+                if (i == 0) leader_arrived.count_down();
+                bypassed[i] = should_bypass_hetero_for_solo(true, 0, 0, in_flight.load()) &&
+                              coalescer.remains_solo(in_flight);
+                if (i == 0) leader_decision = Clock::now();
+                finish.arrive_and_wait();
+            });
+        }
+    }
+    const auto spread = *std::max_element(arrivals.begin(), arrivals.end()) - arrivals[0];
+    check(peak == burst_size && in_flight.load() == 0, "four request guards overlap and release");
+    check(std::none_of(bypassed.begin(), bypassed.end(), [](bool bypass) { return bypass; }),
+          "four overlapping arrivals all decline solo bypass");
+    std::printf("  burst peak: %zu, arrival spread: %lld us, first decision: %lld us\n", peak,
+                static_cast<long long>(std::chrono::duration_cast<Microseconds>(spread).count()),
+                static_cast<long long>(std::chrono::duration_cast<Microseconds>(leader_decision - arrivals[0]).count()));
 }
 
 json sample_tools() {
@@ -1133,6 +1203,7 @@ void test_web_ui_context_scale() {
 
 int main() {
     std::printf("== server helpers ==\n");
+    test_solo_bypass_coalescing();
     test_p0_2_empty_tools_gating();
     test_mistral_array_tool_arguments();
     test_mistral_reordered_tool_cache_breakpoint();

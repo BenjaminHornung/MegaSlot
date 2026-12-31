@@ -71,7 +71,20 @@ struct alignas(256) BatchMtpDraftCtrl {
     float   cum_prob[kBatchMtpMaxSlots];
     int32_t out_draft_ids[kBatchMtpMaxSlots][4];
     float   out_draft_probs[kBatchMtpMaxSlots][4];
+    int32_t dig_cap, dig_sink;
+    int32_t dig_pos[kBatchMtpMaxSlots]; // absolute position, even after row_lens saturates
+
+    __host__ __device__ void set_dig_row(int b, int pos, bool stopped) noexcept {
+        dig_pos[b] = pos;
+        const int offset = pos < dig_sink ? pos : dig_sink + (pos - dig_sink) % (dig_cap - dig_sink);
+        // KV and index writers ignore negative positions. A stopped row must not rewrite its last KV.
+        write_pos[b] = stopped ? -1 : slot_phys_base[b] + offset;
+        row_last_pos[b] = pos < dig_cap ? pos : dig_cap - 1;
+        row_lens[b] = row_last_pos[b] + 1;
+        suffix_lens[b] = pos + 1;
+    }
 };
+static_assert(sizeof(BatchMtpDraftCtrl) == 768);
 
 // Shared host+device decision logic for TurboChip v3 gate kernel (bellman=false matches
 // legacy host process_draft_pair bit-for-bit; bellman=true applies Gate A/B on S_d).

@@ -159,10 +159,21 @@ enum class Pro7Opcode : uint16_t {
     Ep2LoadExpert       = 7, // separate EP2 channel, never accepted by validate_cmd
     Ep2RunLayer         = 8,
     // --- Wave-108A Append-Only Extensions (zero ABI break, kShmAbiVer == 1) ---
-    DsaDecodeRolmR2     = 9,  // ROLM Pass-2 / LEND donor qo=7 far-query (q_attn only, 0 indexer scan)
-    DsaDecodeBatchSlots = 10, // Batched B=1..4 disjoint multi-slot remote-DSA in 1 OCuLink RPC
-    ConfigureSlots      = 11, // Partition 6.20M HBM2 into B in [1..4] disjoint Box64-aligned slots
+    DsaDecodeRolmR2           = 9,  // ROLM Pass-2 / LEND donor qo=7 far-query (q_attn only, 0 indexer scan)
+    DsaDecodeBatchSlots       = 10, // Batched B=1..4 disjoint multi-slot remote-DSA in 1 OCuLink RPC
+    ConfigureSlots            = 11, // Partition 6.20M HBM2 into B in [1..4] disjoint Box64-aligned slots
+    // --- Wave-109 Track C: Pro VII Asymmetric Brain Co-Processor (12..18, 0 collisions w/ 0..11) ---
+    ShadowHeadSparse512       = 12, // SHADOWHEAD_SPARSE_512: Sparse Top-512 FP16 LM-Head verification (~25 us)
+    ShadowHeadAsyncAlarm      = 13, // SHADOWHEAD_ASYNC_ALARM: Async FP16 entropy/KL alarm & optional sparse Top-K score
+    Ttt20GroundedStep         = 14, // TTT20_GROUNDED_STEP: Grounded rank-16 FastWeights update (fail-closed when disabled)
+    MultimodalDispatch        = 15, // MULTIMODAL_DISPATCH: Audio-Omni / Foveal Vision dispatch (fail-closed when disabled)
+    FouB4BranchScoreAndDecide = 16, // FOU_B4_BRANCH_SCORE_AND_DECIDE: 74,048 B req / 256 B rsp, HARD_SELECT only, +0 B HBM2
+    LiveMemKeyScan            = 17, // LIVEMEM_KEY_SCAN: Top-K card/chunk probe (d_key in {128,256}, BOS-strip enforced)
+    LiveMemSidebandLse        = 18, // LIVEMEM_SIDEBAND_LSE: NoPE-DSA Online-LSE side-band attn (MemCards 3.0 + 5L Repo-KV Slab)
 };
+
+inline constexpr uint16_t kPro7MaxOpcode = static_cast<uint16_t>(Pro7Opcode::LiveMemSidebandLse);
+static_assert(kPro7MaxOpcode == 18u, "Unified Pro7Opcode must cover contiguous 0..18");
 
 enum class Pro7Status : uint32_t {
     Ok               = 0,
@@ -187,11 +198,25 @@ inline constexpr uint32_t kPro7FlagStashTopk      = 1u << 9;  // Stash finalized
 inline constexpr uint32_t kPro7FlagMultiSlot      = 1u << 10; // Slot id encoded in (layer >> 8) & 0xFF
 inline constexpr uint32_t kPro7FlagLendDonor      = 1u << 11; // DsaDecodeRolmR2 LEND far-query (filter tok < base + aux)
 inline constexpr uint32_t kPro7FlagPrefillOffload = 1u << 12; // DsaPrefillChunk spilled-history offload with hot_prefix_end
+inline constexpr uint32_t kPro7FlagCoherentAppend = 1u << 13; // internal mailbox only
+inline constexpr uint32_t kAppendDmaThreshold = 8192u;
+inline constexpr uint64_t kSmallAppendBytes = 64ull * kAppendDmaThreshold;
+
+PRO7_HD uint64_t append_host_offset(uint64_t head, uint64_t offset, bool hybrid) noexcept {
+    // Mailbox backpressure protects each small slot through GPU completion.
+    return hybrid ? (head & 63ull) * kAppendDmaThreshold : offset;
+}
 
 // Sidecar capability bits advertised in Pro7ShmHeader::flags (bits 16..23; 0 on legacy sidecars).
 inline constexpr uint32_t kPro7CapMultiSlot       = 1u << 16;
 inline constexpr uint32_t kPro7CapRolmR2          = 1u << 17;
 inline constexpr uint32_t kPro7CapPrefillOffload  = 1u << 18;
+// --- Wave-109 Track C Capability Bits (ALL default OFF / opt-in; 0 B extra VRAM when disabled) ---
+inline constexpr uint32_t kPro7CapShadowHead      = 1u << 19; // Op 12..13 P7-FP16-ShadowHead
+inline constexpr uint32_t kPro7CapFouB4           = 1u << 20; // Op 16 FoU-B4 Branch Score & Decide (+0 B HBM2)
+inline constexpr uint32_t kPro7CapLiveMem         = 1u << 21; // Op 17..18 P7-LiveMem / MemCards 3.0 / 5L Repo-KV Slab
+inline constexpr uint32_t kPro7CapTtt20           = 1u << 22; // Op 14 P7-TTT-20 Grounded FastWeights
+inline constexpr uint32_t kPro7CapMultimodal      = 1u << 23; // Op 15 P7-Audio-Omni / OpticPak Multimodal Dispatch
 
 // Multi-slot HBM2 partition constants & layer/slot packing helpers (slot 0 == legacy solo).
 inline constexpr uint32_t kMaxPro7Slots           = 4u;
@@ -379,6 +404,12 @@ PRO7_HD void sign_cmd(Pro7CmdDesc& c) noexcept {
 PRO7_HD bool verify_cmd(const Pro7CmdDesc& c) noexcept {
     return c.checksum == splitmix64_hash_56b(&c);
 }
+
+inline void route_append(Pro7CmdDesc& cmd, bool hybrid) noexcept {
+    cmd.flags &= ~kPro7FlagCoherentAppend;
+    if (!hybrid || cmd.payload_bytes < kAppendDmaThreshold) cmd.flags |= kPro7FlagCoherentAppend;
+    sign_cmd(cmd);
+}
 PRO7_HD void sign_rsp(Pro7RspDesc& r) noexcept {
     r.checksum = splitmix64_hash_56b(&r);
 }
@@ -512,6 +543,540 @@ PRO7_HD uint64_t append_payload_bytes(uint32_t n_tok, uint32_t n_skv, bool dual_
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Wave-109 Track C: Pro7Opcode 12..18 Wire ABIs (Zero Collisions, kShmAbiVer == 1)
+//     1:1 aligned with:
+//       - engine_contract_pro7_brain_v1.json
+//       - engine_contract_fou_b4_rewind_v1.json
+//       - engine_contract_memcards3_v1.json
+//       - engine_contract_repo_kv_slab_v1.json
+// ---------------------------------------------------------------------------
+
+PRO7_HD bool pro7_f32_isfinite(float x) noexcept {
+    const uint32_t bits = std::bit_cast<uint32_t>(x);
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+// --- Op 12..13: P7-FP16-ShadowHead (Sparse Top-512 Verify & Async Entropy/KL Alarm) ---
+inline constexpr uint32_t kShadowHeadVocabSize      = 147456u;
+inline constexpr uint32_t kShadowHeadDefaultDim     = 3072u; // Core v7.5-S / v8 hidden dim
+inline constexpr uint32_t kShadowHeadMaxDim         = 4096u; // Supports both d=3072 and d=4096
+inline constexpr uint32_t kShadowHeadMaxK           = 512u;
+inline constexpr uint32_t kShadowHeadMaxRows        = kMaxDecodeM; // 8
+inline constexpr uint32_t kShadowHeadTail4bStart    = 49152u;
+inline constexpr uint32_t kShadowHeadTail4bRows     = 98304u;
+inline constexpr uint64_t kShadowHeadSparse512Bytes = 3145728ull;   // 512 * 3072 * 2 B = 3.0 MiB
+inline constexpr uint64_t kShadowHeadFullFp16Bytes  = 905969664ull; // 147456 * 3072 * 2 B = 864.0 MiB
+inline constexpr float    kShadowHeadDefaultKlW     = 8.0f;
+inline constexpr float    kShadowHeadDefaultMargin  = 1.25f;
+
+static_assert(kShadowHeadTail4bStart + kShadowHeadTail4bRows == kShadowHeadVocabSize);
+static_assert(uint64_t{kShadowHeadVocabSize} * kShadowHeadDefaultDim * 2ull == kShadowHeadFullFp16Bytes);
+
+inline constexpr uint32_t kShFlagReturnLogits   = 1u << 0; // Return exact FP32 logits[n_rows * candidate_k]
+inline constexpr uint32_t kShFlagHasExl3Logits  = 1u << 1; // Request carries exl3_logits_f32[n_rows * candidate_k]
+inline constexpr uint32_t kShFlagAsyncAlarm     = 1u << 2; // Compute FP16 Shannon entropy & KL(p_fp16 || p_exl3)
+inline constexpr uint32_t kShFlagTail4bOnly     = 1u << 3; // Hint: candidate list focuses on tail-4b >= 49152
+
+inline constexpr uint32_t kShAlarmTriggered     = 1u << 0;
+inline constexpr uint32_t kShAlarmLoopCollapse  = 1u << 1;
+inline constexpr uint32_t kShAlarmTop1Flip      = 1u << 2;
+
+struct alignas(64) Pro7ShadowHeadReqHdr {
+    uint32_t n_rows;            // [ 0.. 3] 1..8
+    uint32_t candidate_k;       // [ 4.. 7] 1..512
+    uint32_t hidden_dim;        // [ 8..11] multiple of 64 in [64..4096] (default 3072 or 4096)
+    uint32_t vocab_size;        // [12..15] <= 147456
+    uint32_t flags;             // [16..19] kShFlag*
+    uint32_t reserved0;         // [20..23] 0
+    float    kl_weight;         // [24..27] default 8.0
+    float    margin_threshold;  // [28..31] default 1.25
+    float    entropy_threshold; // [32..35] default 2.0
+    float    kl_threshold;      // [36..39] default 0.05
+    float    combined_threshold;// [40..43] default 2.4
+    float    min_entropy_loop;  // [44..47] default 0.08
+    uint64_t reserved1;         // [48..55] 0
+    uint64_t checksum;          // [56..63] splitmix64_hash_56b
+};
+static_assert(sizeof(Pro7ShadowHeadReqHdr) == 64u && alignof(Pro7ShadowHeadReqHdr) == 64u);
+static_assert(offsetof(Pro7ShadowHeadReqHdr, checksum) == 56u);
+static_assert(std::is_trivially_copyable_v<Pro7ShadowHeadReqHdr>);
+
+struct alignas(64) Pro7ShadowHeadRspHdr {
+    uint64_t seq;               // [ 0.. 7] echoed cmd.seq
+    uint32_t n_rows;            // [ 8..11]
+    uint32_t candidate_k;       // [12..15]
+    uint32_t top1_token_id;     // [16..19] row-0 argmax FP16 vocab token id
+    uint32_t exl3_top1_id;      // [20..23] row-0 EXL3 top1 id (or top1_token_id if no EXL3 logits)
+    uint32_t alarm_flags;       // [24..27] kShAlarm*
+    uint32_t status;            // [28..31] Pro7Status
+    float    margin_diff;       // [32..35] FP16 top1 - top2 logit margin
+    float    entropy_fp16;      // [36..39] Shannon entropy H(p_fp16) in nats
+    float    kl_fp16_exl3;      // [40..43] KL(p_fp16 || p_exl3) in nats
+    float    combined_score;    // [44..47] entropy_fp16 + kl_weight * kl_fp16_exl3
+    uint64_t reserved;          // [48..55] 0
+    uint64_t checksum;          // [56..63] splitmix64_hash_56b
+};
+static_assert(sizeof(Pro7ShadowHeadRspHdr) == 64u && alignof(Pro7ShadowHeadRspHdr) == 64u);
+static_assert(offsetof(Pro7ShadowHeadRspHdr, checksum) == 56u);
+static_assert(std::is_trivially_copyable_v<Pro7ShadowHeadRspHdr>);
+
+PRO7_HD uint64_t shadowhead_req_bytes(uint32_t n_rows, uint32_t hidden_dim, uint32_t candidate_k, uint32_t flags) noexcept {
+    const uint64_t h_bytes = align_up_u64(uint64_t{n_rows} * hidden_dim * sizeof(uint16_t), 64ull);
+    const uint64_t id_bytes = align_up_u64(uint64_t{n_rows} * candidate_k * sizeof(uint32_t), 64ull);
+    const uint64_t exl3_bytes = ((flags & kShFlagHasExl3Logits) != 0u)
+        ? align_up_u64(uint64_t{n_rows} * candidate_k * sizeof(float), 64ull)
+        : 0ull;
+    return sizeof(Pro7ShadowHeadReqHdr) + h_bytes + id_bytes + exl3_bytes;
+}
+
+PRO7_HD uint64_t shadowhead_rsp_bytes(uint32_t n_rows, uint32_t candidate_k, uint32_t flags) noexcept {
+    const uint64_t l_bytes = ((flags & kShFlagReturnLogits) != 0u)
+        ? align_up_u64(uint64_t{n_rows} * candidate_k * sizeof(float), 64ull)
+        : 0ull;
+    return sizeof(Pro7ShadowHeadRspHdr) + l_bytes;
+}
+
+PRO7_HD bool validate_shadowhead_req_hdr(const Pro7ShadowHeadReqHdr& h) noexcept {
+    if (h.checksum != splitmix64_hash_56b(&h)) return false;
+    if (h.n_rows == 0u || h.n_rows > kShadowHeadMaxRows) return false;
+    if (h.candidate_k == 0u || h.candidate_k > kShadowHeadMaxK) return false;
+    if (h.hidden_dim < 64u || h.hidden_dim > kShadowHeadMaxDim || (h.hidden_dim % 64u) != 0u) return false;
+    if (h.vocab_size == 0u || h.vocab_size > kShadowHeadVocabSize) return false;
+    if (h.reserved0 != 0u || h.reserved1 != 0ull) return false;
+    if (!pro7_f32_isfinite(h.kl_weight) || h.kl_weight < 0.0f) return false;
+    if (!pro7_f32_isfinite(h.margin_threshold) || h.margin_threshold < 0.0f) return false;
+    if (!pro7_f32_isfinite(h.entropy_threshold) || h.entropy_threshold < 0.0f) return false;
+    if (!pro7_f32_isfinite(h.kl_threshold) || h.kl_threshold < 0.0f) return false;
+    if (!pro7_f32_isfinite(h.combined_threshold) || h.combined_threshold < 0.0f) return false;
+    if (!pro7_f32_isfinite(h.min_entropy_loop) || h.min_entropy_loop < 0.0f) return false;
+    return true;
+}
+
+// --- Op 14..15: P7-TTT-20 & P7-Multimodal (Fail-Closed Contract Validation) ---
+inline constexpr uint32_t kTtt20ModuleCount       = 20u;
+inline constexpr uint32_t kTtt20AllModulesMask    = (1u << kTtt20ModuleCount) - 1u; // 0xFFFFF
+inline constexpr uint32_t kTtt20Rank              = 16u;
+inline constexpr uint32_t kTtt20RollbackRingSlots = 4u;
+inline constexpr float    kTtt20RhoCap            = 0.08f;
+inline constexpr float    kTtt20Cma32MaxEps       = 0.10f;
+
+enum class Pro7Ttt20SourceClass : uint32_t {
+    Unknown            = 0u,
+    CompilerPass       = 1u,
+    ToolOutputVerified = 2u,
+    UnitTestPass       = 3u,
+    UserCodeFact       = 4u,
+    // Explicitly forbidden ungrounded sources (fail-closed):
+    SelfGenerated      = 100u,
+    UnverifiedDraft    = 101u,
+    UnverifiedThink    = 102u,
+};
+
+PRO7_HD bool is_ttt20_grounded_source(uint32_t s) noexcept {
+    return s >= static_cast<uint32_t>(Pro7Ttt20SourceClass::CompilerPass) &&
+           s <= static_cast<uint32_t>(Pro7Ttt20SourceClass::UserCodeFact);
+}
+
+struct alignas(64) Pro7Ttt20StepReq {
+    uint64_t grad_input_offset; // [ 0.. 7]
+    uint64_t sync_out_offset;   // [ 8..15]
+    uint32_t source_class;      // [16..19] Pro7Ttt20SourceClass (strict grounded whitelist)
+    uint32_t module_mask;       // [20..23] 20-bit subset of kTtt20AllModulesMask
+    uint32_t rank;              // [24..27] must equal kTtt20Rank (16)
+    uint32_t ring_slot;         // [28..31] 0..3
+    float    rho_step;          // [32..35] (0, 0.08]
+    float    cma32_eps_used;    // [36..39] [0, 0.10]
+    uint32_t flags;             // [40..43]
+    uint32_t reserved0;         // [44..47] 0
+    uint64_t rollback_epoch;    // [48..55]
+    uint64_t checksum;          // [56..63] splitmix64_hash_56b
+};
+static_assert(sizeof(Pro7Ttt20StepReq) == 64u && alignof(Pro7Ttt20StepReq) == 64u);
+static_assert(offsetof(Pro7Ttt20StepReq, checksum) == 56u);
+
+PRO7_HD bool validate_ttt20_req(const Pro7Ttt20StepReq& r) noexcept {
+    return r.checksum == splitmix64_hash_56b(&r) &&
+           is_ttt20_grounded_source(r.source_class) &&
+           r.module_mask != 0u && (r.module_mask & ~kTtt20AllModulesMask) == 0u &&
+           r.rank == kTtt20Rank &&
+           r.ring_slot < kTtt20RollbackRingSlots &&
+           pro7_f32_isfinite(r.rho_step) && r.rho_step > 0.0f && r.rho_step <= kTtt20RhoCap &&
+           pro7_f32_isfinite(r.cma32_eps_used) && r.cma32_eps_used >= 0.0f && r.cma32_eps_used <= kTtt20Cma32MaxEps &&
+           r.reserved0 == 0u;
+}
+
+struct alignas(64) Pro7MultimodalReq {
+    uint64_t input_offset;  // [ 0.. 7]
+    uint64_t output_offset; // [ 8..15]
+    uint32_t input_bytes;   // [16..19] > 0
+    uint32_t modality;      // [20..23] 0=AudioOmni, 1=VisionFoveal, 2=VisionFull756, 3=VisionAsyncMultiframe
+    uint32_t resolution_px; // [24..27]
+    uint32_t precision;     // [28..31] 0=Int8, 1=Fp16
+    uint32_t flags;         // [32..35]
+    uint32_t reserved0;     // [36..39] 0
+    uint64_t reserved1[2];  // [40..55] 0
+    uint64_t checksum;      // [56..63] splitmix64_hash_56b
+};
+static_assert(sizeof(Pro7MultimodalReq) == 64u && alignof(Pro7MultimodalReq) == 64u);
+static_assert(offsetof(Pro7MultimodalReq, checksum) == 56u);
+
+PRO7_HD bool validate_multimodal_req(const Pro7MultimodalReq& r) noexcept {
+    return r.checksum == splitmix64_hash_56b(&r) &&
+           r.input_bytes > 0u &&
+           r.modality <= 3u &&
+           r.precision <= 1u &&
+           r.reserved0 == 0u && r.reserved1[0] == 0ull && r.reserved1[1] == 0ull;
+}
+
+// --- Op 16: FoU-B4 Branch Score & Decide (Exact 74,048 B Req / 256 B Rsp, HARD_SELECT Only) ---
+inline constexpr uint32_t kFouB4NumBranches         = 4u;
+inline constexpr uint32_t kFouB4WideResElems        = 3u * kShadowHeadDefaultDim; // 9,216 FP16 ([S0, S1_dark, S2])
+inline constexpr uint32_t kFouB4TelemElems          = 16u;
+inline constexpr uint64_t kFouB4ReqHdrBytes         = 64ull;
+inline constexpr uint64_t kFouB4BranchWideResBytes  = uint64_t{kFouB4WideResElems} * sizeof(uint16_t); // 18,432 B
+inline constexpr uint64_t kFouB4BranchTelemBytes    = uint64_t{kFouB4TelemElems} * sizeof(float);      // 64 B
+inline constexpr uint64_t kFouB4BranchRecordBytes   = kFouB4BranchWideResBytes + kFouB4BranchTelemBytes; // 18,496 B
+inline constexpr uint64_t kFouB4ReqPayloadBytes     = uint64_t{kFouB4NumBranches} * kFouB4BranchRecordBytes; // 73,984 B
+inline constexpr uint64_t kFouB4ReqBytes            = kFouB4ReqHdrBytes + kFouB4ReqPayloadBytes;       // 74,048 B
+inline constexpr uint64_t kFouB4RspBytes            = 256ull;
+inline constexpr uint64_t kFouB4ExtraHbm2Bytes      = 0ull; // +0 B permanent Pro VII HBM2!
+
+inline constexpr float    kFouB4TauEntropy          = 1.65f;
+inline constexpr float    kFouB4DeltaMargin         = 0.75f;
+inline constexpr float    kFouB4TauKl               = 0.15f;
+inline constexpr uint32_t kFouB4CooldownTokens      = 16u;
+inline constexpr uint32_t kFouB4DefaultLFork        = 32u;
+inline constexpr uint32_t kFouB4MaxRewindsPerTurn   = 3u;
+inline constexpr uint32_t kFouB4MinForwardProgress  = 16u;
+inline constexpr uint32_t kFouB4MaxRewindSpan       = 64u;
+inline constexpr float    kFouB4VerbalMaxDup        = 0.70f;
+inline constexpr uint32_t kFouB4VerbalMinLFork      = 48u;
+inline constexpr float    kFouB4VerbalMinRunnerScore = 0.50f;
+
+static_assert(kFouB4BranchRecordBytes == 18496ull);
+static_assert(kFouB4ReqBytes == 74048ull);
+static_assert(kFouB4RspBytes == 256ull);
+
+enum class Pro7FouCollapseMode : uint16_t {
+    HardSelect     = 0u, // ONLY allowed collapse mode
+    CowLatentMerge = 1u, // HARD-KILLED (Kill #7): rejected fail-closed everywhere!
+};
+
+enum class Pro7FouAction : uint32_t {
+    KeepSolo           = 0u,
+    TriggerForkB4      = 1u,
+    ContinueFork       = 2u,
+    CollapseHardSelect = 3u,
+    TriggerRewindAk5   = 4u,
+    RewindAndForkB4    = 5u,
+};
+
+inline constexpr uint32_t kFouFlagVerbalTransfer = 1u << 0; // Allow discrete VerbalTransfer gate on CollapseHardSelect
+inline constexpr uint32_t kFouFlagForceCollapse  = 1u << 1; // Force HARD_SELECT collapse regardless of step_in_fork
+
+// Exact 64 B header matching core_v8_fou_b4_and_alarm_rewind.py `_REQ_HDR_FMT = "<QIIIIIIIHHIIQQ"`.
+struct alignas(64) Pro7FouB4ReqHdr {
+    uint64_t seq;                 // [ 0.. 7] monotonic >= 1
+    uint32_t pos;                 // [ 8..11] current decode position
+    uint32_t l_fork;              // [12..15] fork horizon (default 32, deep math 64)
+    uint32_t step_in_fork;        // [16..19] 0 = solo check, 1..l_fork = inside fork
+    uint32_t alive_mask;          // [20..23] bitmask in [1..15]
+    uint32_t rewinds_used;        // [24..27] 0..3
+    uint32_t tokens_since_rewind; // [28..31] >= 16 required to allow rewind
+    uint32_t flags;               // [32..35] kFouFlag*
+    uint16_t opcode;              // [36..37] must == 16
+    uint16_t collapse_mode;       // [38..39] must == 0 (HardSelect); 1 (CowLatentMerge) is HARD-KILLED!
+    uint32_t anchor_pos;          // [40..43] AK5 anchor pos (<= pos)
+    uint32_t ban_count;           // [44..47] number of banned tokens at anchor_pos
+    uint64_t payload_checksum;    // [48..55] splitmix64_hash_bytes(branches, 73984)
+    uint64_t header_checksum;     // [56..63] splitmix64_hash_56b(this)
+};
+static_assert(sizeof(Pro7FouB4ReqHdr) == 64u && alignof(Pro7FouB4ReqHdr) == 64u);
+static_assert(offsetof(Pro7FouB4ReqHdr, opcode) == 36u);
+static_assert(offsetof(Pro7FouB4ReqHdr, collapse_mode) == 38u);
+static_assert(offsetof(Pro7FouB4ReqHdr, payload_checksum) == 48u);
+static_assert(offsetof(Pro7FouB4ReqHdr, header_checksum) == 56u);
+static_assert(std::is_trivially_copyable_v<Pro7FouB4ReqHdr>);
+
+struct alignas(4) Pro7FouB4BranchRecord {
+    uint16_t wideres_fp16[kFouB4WideResElems]; // [    0..18431] 9,216 FP16 ([S0, S1_dark, S2])
+    float    telemetry_f32[kFouB4TelemElems];  // [18432..18495] [0]=quality, [1]=p_doom, [2]=e_val, [3]=h_fp16, [4]=margin, [5]=kl, [6]=ban_tok
+};
+static_assert(sizeof(Pro7FouB4BranchRecord) == kFouB4BranchRecordBytes);
+static_assert(std::is_trivially_copyable_v<Pro7FouB4BranchRecord>);
+
+struct alignas(64) Pro7FouB4Req {
+    Pro7FouB4ReqHdr       hdr;                         // [   0..   63] 64 B
+    Pro7FouB4BranchRecord branches[kFouB4NumBranches]; // [  64..74047] 4 x 18,496 B = 73,984 B
+};
+static_assert(sizeof(Pro7FouB4Req) == kFouB4ReqBytes && alignof(Pro7FouB4Req) == 64u);
+static_assert(std::is_trivially_copyable_v<Pro7FouB4Req>);
+
+// Exact 256 B response matching core_v8_fou_b4_and_alarm_rewind.py `_RSP_FMT = "<QIIIIiiiI4f4f4f16ffI88sQ"`.
+struct alignas(64) Pro7FouB4Rsp {
+    uint64_t seq;                    // [  0..  7]
+    uint32_t action;                 // [  8.. 11] Pro7FouAction
+    uint32_t winner_branch;          // [ 12.. 15] 0..3
+    uint32_t alive_mask;             // [ 16.. 19] 1..15
+    uint32_t collapse_mode;          // [ 20.. 23] always 0 (HardSelect)
+    int32_t  verbal_transfer_branch; // [ 24.. 27] -1 or 0..3
+    int32_t  rewind_target_pos;      // [ 28.. 31] -1 or >= 0
+    int32_t  ban_token_id;           // [ 32.. 35] -1 or [0..147455]
+    uint32_t status;                 // [ 36.. 39] Pro7Status
+    float    scores[4];              // [ 40.. 55]
+    float    p_doom[4];              // [ 56.. 71]
+    float    e_vals[4];              // [ 72.. 87]
+    float    dup[4][4];              // [ 88..151] pairwise WideRes cosine similarity
+    float    turnaround_us;          // [152..155]
+    uint32_t reserved_u32;           // [156..159]
+    uint8_t  pad[88];                // [160..247] 0
+    uint64_t checksum;               // [248..255] splitmix64_hash_bytes(this, 248)
+};
+static_assert(sizeof(Pro7FouB4Rsp) == kFouB4RspBytes && alignof(Pro7FouB4Rsp) == 64u);
+static_assert(offsetof(Pro7FouB4Rsp, scores) == 40u);
+static_assert(offsetof(Pro7FouB4Rsp, dup) == 88u);
+static_assert(offsetof(Pro7FouB4Rsp, turnaround_us) == 152u);
+static_assert(offsetof(Pro7FouB4Rsp, checksum) == 248u);
+static_assert(std::is_trivially_copyable_v<Pro7FouB4Rsp>);
+
+PRO7_HD uint64_t fou_b4_tiebreak_key(uint64_t seq, uint32_t pos, uint32_t branch) noexcept {
+    const uint64_t seed = 0x464F554234544945ULL ^ seq ^ (static_cast<uint64_t>(pos) << 32) ^ uint64_t{branch};
+    return splitmix64_mix(seed);
+}
+
+PRO7_HD void sign_fou_b4_req(Pro7FouB4Req& req) noexcept {
+    req.hdr.opcode = static_cast<uint16_t>(Pro7Opcode::FouB4BranchScoreAndDecide);
+    req.hdr.payload_checksum = splitmix64_hash_bytes(req.branches, kFouB4ReqPayloadBytes);
+    req.hdr.header_checksum = splitmix64_hash_56b(&req.hdr);
+}
+
+PRO7_HD bool validate_fou_b4_req_hdr(const Pro7FouB4ReqHdr& h) noexcept {
+    if (h.header_checksum != splitmix64_hash_56b(&h)) return false;
+    if (h.seq == 0ull) return false;
+    if (h.opcode != static_cast<uint16_t>(Pro7Opcode::FouB4BranchScoreAndDecide)) return false;
+    // KILL #7: strictly enforce HARD_SELECT only (reject COW_LATENT_MERGE fail-closed!).
+    if (h.collapse_mode != static_cast<uint16_t>(Pro7FouCollapseMode::HardSelect)) return false;
+    if (h.alive_mask == 0u || h.alive_mask > 0xFu) return false;
+    if (h.rewinds_used > kFouB4MaxRewindsPerTurn) return false;
+    if (h.anchor_pos > h.pos) return false;
+    return true;
+}
+
+PRO7_HD bool validate_fou_b4_req(const Pro7FouB4Req& req) noexcept {
+    if (!validate_fou_b4_req_hdr(req.hdr)) return false;
+    return req.hdr.payload_checksum == splitmix64_hash_bytes(req.branches, kFouB4ReqPayloadBytes);
+}
+
+PRO7_HD void sign_fou_b4_rsp(Pro7FouB4Rsp& rsp) noexcept {
+    for (uint32_t i = 0u; i < 88u; ++i) rsp.pad[i] = 0u;
+    rsp.checksum = splitmix64_hash_bytes(&rsp, 248u);
+}
+
+PRO7_HD bool validate_fou_b4_rsp(const Pro7FouB4Rsp& rsp) noexcept {
+    if (rsp.checksum != splitmix64_hash_bytes(&rsp, 248u)) return false;
+    if (rsp.seq == 0ull) return false;
+    if (rsp.collapse_mode != static_cast<uint32_t>(Pro7FouCollapseMode::HardSelect)) return false;
+    if (rsp.action > static_cast<uint32_t>(Pro7FouAction::RewindAndForkB4)) return false;
+    if (rsp.winner_branch >= kFouB4NumBranches) return false;
+    if (rsp.verbal_transfer_branch < -1 || rsp.verbal_transfer_branch >= static_cast<int32_t>(kFouB4NumBranches)) return false;
+    return true;
+}
+
+// --- Op 17..18: P7-LiveMem / MemCards 3.0 (82.95 MiB) & 5L Repo-KV Slab + BC/BD Age-0 Tombstone ---
+inline constexpr uint32_t kLiveMemActiveLayerMask        = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7); // 0xF8 (L30..L64)
+inline constexpr uint32_t kLiveMemAllLayersMask          = 0xFFu; // L05..L64 (ST15 learned gate)
+inline constexpr uint32_t kLiveMemDKey128                = 128u;
+inline constexpr uint32_t kLiveMemDKey256                = 256u;
+inline constexpr uint32_t kLiveMemRejectedNaiveDKey      = 3072u;
+inline constexpr uint32_t kLiveMemMaxCards               = 500000u;
+inline constexpr uint32_t kLiveMemMcard3Count            = 450u;
+inline constexpr uint32_t kLiveMemMcard3TokensBosStripped = 34848u;
+inline constexpr uint64_t kLiveMemMcard3Bytes8L          = uint64_t{kLiveMemMcard3TokensBosStripped} * kDsaLayers * (kK4V2RowBytes + kIdxI4RowBytes); // 86,980,608 B (82.9512 MiB)
+inline constexpr uint32_t kLiveMemMaxTopKCards           = 16u;
+inline constexpr uint32_t kLiveMemD6MaxCards             = 3u;
+inline constexpr uint32_t kLiveMemD6MaxCardTokens        = 768u;
+inline constexpr uint32_t kLiveMemBosTokenId             = 1u;
+
+static_assert(kLiveMemMcard3Bytes8L == 86980608ull, "450 BOS-stripped MemCards 3.0 = 82.9512 MiB exact");
+
+inline constexpr uint32_t kLiveMemFlagBosStripped        = 1u << 0; // MANDATORY: KILL-1 BOS-strip invariant!
+inline constexpr uint32_t kLiveMemFlagCosine             = 1u << 1; // Cosine similarity (else dot product)
+inline constexpr uint32_t kLiveMemFlagRepoKvSlab5L       = 1u << 2; // 5L Repo-KV Slab mode (L30..L64, 37.5% HBM2 savings)
+inline constexpr uint32_t kLiveMemFlagBcbdTombstone      = 1u << 3; // Request includes 512 B BC/BD Age-0 Tombstone overlay
+inline constexpr uint32_t kLiveMemFlagSt15AllLayers      = 1u << 4; // Allow all 8 NoPE-DSA layers (ST15 learned gate)
+
+// BC/BD Age-0 Tombstone Overlay (exact 512 B POD, 64 spans, per engine_contract_repo_kv_slab_v1.json)
+inline constexpr uint32_t kBcbdMaxSpans                  = 64u;
+inline constexpr uint32_t kBcbdCompactSpanThreshold      = 48u;
+inline constexpr float    kBcbdCompactDeadRatio          = 0.30f;
+
+struct alignas(8) Pro7BcbdSpan {
+    uint32_t start_tok; // inclusive
+    uint32_t end_tok;   // exclusive (start_tok >= end_tok => empty/unused)
+};
+static_assert(sizeof(Pro7BcbdSpan) == 8u);
+
+struct alignas(64) Pro7BcbdTombstoneOverlay {
+    Pro7BcbdSpan spans[kBcbdMaxSpans]; // 64 x 8 B = 512 B exact!
+};
+static_assert(sizeof(Pro7BcbdTombstoneOverlay) == 512u && alignof(Pro7BcbdTombstoneOverlay) == 64u);
+static_assert(std::is_trivially_copyable_v<Pro7BcbdTombstoneOverlay>);
+
+PRO7_HD bool bcbd_is_tombstoned(const Pro7BcbdTombstoneOverlay& ov, uint32_t n_spans, uint32_t tok) noexcept {
+    const uint32_t lim = (n_spans < kBcbdMaxSpans) ? n_spans : kBcbdMaxSpans;
+    for (uint32_t i = 0u; i < lim; ++i) {
+        if (tok >= ov.spans[i].start_tok && tok < ov.spans[i].end_tok) return true;
+    }
+    return false;
+}
+
+PRO7_HD bool is_allowed_livemem_d_key(uint32_t d_key) noexcept {
+    return d_key == kLiveMemDKey128 || d_key == kLiveMemDKey256;
+}
+
+// Op 17 (LiveMemKeyScan): 64 B header + query_key_fp16[d_key] (256 B or 512 B)
+struct alignas(64) Pro7LiveMemProbeReqHdr {
+    uint32_t n_cards;           // [ 0.. 3] 1..500,000
+    uint32_t d_key;             // [ 4.. 7] 128 or 256 ONLY (3072 rejected fail-closed!)
+    uint32_t layer_mask;        // [ 8..11] non-zero subset of 0xF8 (or 0xFF with kLiveMemFlagSt15AllLayers)
+    uint32_t topk_cards;        // [12..15] 1..16
+    uint32_t flags;             // [16..19] kLiveMemFlagBosStripped REQUIRED
+    uint32_t n_tombstone_spans; // [20..23] 0..64
+    uint64_t reserved[4];       // [24..55] 0
+    uint64_t checksum;          // [56..63] splitmix64_hash_56b
+};
+static_assert(sizeof(Pro7LiveMemProbeReqHdr) == 64u && alignof(Pro7LiveMemProbeReqHdr) == 64u);
+static_assert(offsetof(Pro7LiveMemProbeReqHdr, checksum) == 56u);
+static_assert(std::is_trivially_copyable_v<Pro7LiveMemProbeReqHdr>);
+
+struct alignas(64) Pro7LiveMemProbeRsp {
+    uint64_t seq;                                 // [  0..  7]
+    uint32_t n_scanned;                           // [  8.. 11]
+    uint32_t topk_returned;                       // [ 12.. 15] <= 16
+    uint32_t d_key;                               // [ 16.. 19]
+    uint32_t status;                              // [ 20.. 23] Pro7Status
+    uint32_t flags;                               // [ 24.. 27]
+    uint32_t reserved0;                           // [ 28.. 31]
+    int32_t  card_ids[kLiveMemMaxTopKCards];      // [ 32.. 95] 64 B
+    float    card_scores[kLiveMemMaxTopKCards];   // [ 96..159] 64 B
+    uint64_t reserved1[3];                        // [160..183] 24 B
+    uint64_t checksum;                            // [184..191] splitmix64_hash_bytes(this, 184)
+};
+static_assert(sizeof(Pro7LiveMemProbeRsp) == 192u && alignof(Pro7LiveMemProbeRsp) == 64u);
+static_assert(offsetof(Pro7LiveMemProbeRsp, checksum) == 184u);
+static_assert(std::is_trivially_copyable_v<Pro7LiveMemProbeRsp>);
+
+PRO7_HD uint64_t livemem_probe_req_bytes(uint32_t d_key) noexcept {
+    return sizeof(Pro7LiveMemProbeReqHdr) + align_up_u64(uint64_t{d_key} * sizeof(uint16_t), 64ull);
+}
+
+PRO7_HD bool validate_livemem_probe_req_hdr(const Pro7LiveMemProbeReqHdr& h) noexcept {
+    if (h.checksum != splitmix64_hash_56b(&h)) return false;
+    if (h.n_cards == 0u || h.n_cards > kLiveMemMaxCards) return false;
+    if (!is_allowed_livemem_d_key(h.d_key)) return false;
+    if ((h.flags & kLiveMemFlagBosStripped) == 0u) return false;
+    const uint32_t allowed_mask = ((h.flags & kLiveMemFlagSt15AllLayers) != 0u)
+        ? kLiveMemAllLayersMask : kLiveMemActiveLayerMask;
+    if (h.layer_mask == 0u || (h.layer_mask & ~allowed_mask) != 0u) return false;
+    if (h.topk_cards == 0u || h.topk_cards > kLiveMemMaxTopKCards) return false;
+    if (h.n_tombstone_spans > kBcbdMaxSpans) return false;
+    if (h.reserved[0] != 0ull || h.reserved[1] != 0ull || h.reserved[2] != 0ull || h.reserved[3] != 0ull) return false;
+    return true;
+}
+
+PRO7_HD void sign_livemem_probe_rsp(Pro7LiveMemProbeRsp& r) noexcept {
+    r.reserved0 = 0u;
+    r.reserved1[0] = r.reserved1[1] = r.reserved1[2] = 0ull;
+    r.checksum = splitmix64_hash_bytes(&r, 184u);
+}
+
+PRO7_HD bool validate_livemem_probe_rsp(const Pro7LiveMemProbeRsp& r) noexcept {
+    return r.checksum == splitmix64_hash_bytes(&r, 184u) &&
+           r.seq != 0ull &&
+           r.topk_returned <= kLiveMemMaxTopKCards &&
+           is_allowed_livemem_d_key(r.d_key);
+}
+
+// Op 18 (LiveMemSidebandLse): 64 B header + 16 x 16 B card spans (256 B) + optional 512 B BC/BD Tombstone + q_attn_fp16[M,16,256]
+struct alignas(16) Pro7LiveMemCardSpan {
+    uint32_t tok_offset;        // [ 0.. 3] token offset inside LiveMem / Repo-KV K4V2 bank
+    uint32_t tok_len;           // [ 4.. 7] BOS-stripped token count
+    uint32_t flags;             // [ 8..11] bit 0 = kLiveMemFlagBosStripped (REQUIRED!)
+    float    beta_bias;         // [12..15] per-card NNLS log-mass prior (default 0.0)
+};
+static_assert(sizeof(Pro7LiveMemCardSpan) == 16u && alignof(Pro7LiveMemCardSpan) == 16u);
+static_assert(std::is_trivially_copyable_v<Pro7LiveMemCardSpan>);
+
+struct alignas(64) Pro7LiveMemAttnReqHdr {
+    uint32_t n_tokens;          // [ 0.. 3] M in [1..8]
+    uint32_t n_cards;           // [ 4.. 7] 1..3 (D6 MemCards) or 1..16 (Repo-KV Slab 5L)
+    uint32_t total_card_tokens; // [ 8..11] <= 768 (D6 MemCards) or <= kMaxTopK (Repo-KV Slab 5L)
+    uint32_t layer_qo;          // [12..15] 3..7 (5L L30..L64) or 0..7 with kLiveMemFlagSt15AllLayers
+    uint32_t flags;             // [16..19] kLiveMemFlagBosStripped REQUIRED; optional kPro7FlagEden in upper bits or always EDEN
+    float    eta;               // [20..23] [0.0, 2.0] D6 damping bias
+    float    beta_bias;         // [24..27] global side-band LSE bias (e.g. -1.2f or 0.0f)
+    uint32_t n_tombstone_spans; // [28..31] 0..64 (if > 0, kLiveMemFlagBcbdTombstone must be set)
+    uint32_t kv_flags;          // [32..35] kPro7FlagEden etc.
+    uint32_t reserved0;         // [36..39] 0
+    uint64_t reserved1[2];      // [40..55] 0
+    uint64_t checksum;          // [56..63] splitmix64_hash_56b
+};
+static_assert(sizeof(Pro7LiveMemAttnReqHdr) == 64u && alignof(Pro7LiveMemAttnReqHdr) == 64u);
+static_assert(offsetof(Pro7LiveMemAttnReqHdr, checksum) == 56u);
+static_assert(std::is_trivially_copyable_v<Pro7LiveMemAttnReqHdr>);
+
+PRO7_HD uint64_t livemem_attn_req_bytes(uint32_t m_rows, bool has_tombstone) noexcept {
+    const uint64_t spans_b = uint64_t{kLiveMemMaxTopKCards} * sizeof(Pro7LiveMemCardSpan); // 256 B
+    const uint64_t tomb_b = has_tombstone ? sizeof(Pro7BcbdTombstoneOverlay) : 0ull;       // 512 B or 0
+    return sizeof(Pro7LiveMemAttnReqHdr) + spans_b + tomb_b + decode_q_attn_bytes(m_rows);
+}
+
+PRO7_HD bool validate_livemem_attn_req_hdr(const Pro7LiveMemAttnReqHdr& h) noexcept {
+    if (h.checksum != splitmix64_hash_56b(&h)) return false;
+    if (h.n_tokens == 0u || h.n_tokens > kMaxDecodeM) return false;
+    if ((h.flags & kLiveMemFlagBosStripped) == 0u) return false;
+    if (h.layer_qo >= kDsaLayers) return false;
+    const uint32_t allowed_mask = ((h.flags & kLiveMemFlagSt15AllLayers) != 0u)
+        ? kLiveMemAllLayersMask : kLiveMemActiveLayerMask;
+    if (((1u << h.layer_qo) & allowed_mask) == 0u) return false;
+    if (!pro7_f32_isfinite(h.eta) || h.eta < 0.0f || h.eta > 2.0f) return false;
+    if (!pro7_f32_isfinite(h.beta_bias)) return false;
+    const bool is_repo_slab = (h.flags & kLiveMemFlagRepoKvSlab5L) != 0u;
+    if (is_repo_slab) {
+        if (h.n_cards == 0u || h.n_cards > kLiveMemMaxTopKCards) return false;
+        if (h.total_card_tokens == 0u || h.total_card_tokens > kMaxTopK) return false;
+    } else {
+        // Strict Defect D6 bounds for MemCards 3.0 isolated side-band
+        if (h.n_cards == 0u || h.n_cards > kLiveMemD6MaxCards) return false;
+        if (h.total_card_tokens == 0u || h.total_card_tokens > kLiveMemD6MaxCardTokens) return false;
+    }
+    if (h.n_tombstone_spans > kBcbdMaxSpans) return false;
+    if (h.n_tombstone_spans > 0u && (h.flags & kLiveMemFlagBcbdTombstone) == 0u) return false;
+    if (h.reserved0 != 0u || h.reserved1[0] != 0ull || h.reserved1[1] != 0ull) return false;
+    return true;
+}
+
+// Required capability bit for each Wave-109 Track C opcode (0 for legacy 0..11).
+PRO7_HD constexpr uint32_t required_cap_for_opcode(Pro7Opcode op) noexcept {
+    switch (op) {
+        case Pro7Opcode::ShadowHeadSparse512:
+        case Pro7Opcode::ShadowHeadAsyncAlarm:
+            return kPro7CapShadowHead;
+        case Pro7Opcode::Ttt20GroundedStep:
+            return kPro7CapTtt20;
+        case Pro7Opcode::MultimodalDispatch:
+            return kPro7CapMultimodal;
+        case Pro7Opcode::FouB4BranchScoreAndDecide:
+            return kPro7CapFouB4;
+        case Pro7Opcode::LiveMemKeyScan:
+        case Pro7Opcode::LiveMemSidebandLse:
+            return kPro7CapLiveMem;
+        default:
+            return 0u;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 4. Fail-Closed Descriptor Validation
 // ---------------------------------------------------------------------------
 
@@ -521,7 +1086,8 @@ inline bool validate_cmd(
     uint64_t append_slab_bytes,
     uint64_t max_tokens,
     uint32_t num_slots = 1u,
-    uint64_t slot_stride = 0ull) noexcept
+    uint64_t slot_stride = 0ull,
+    uint32_t enabled_caps = 0u) noexcept
 {
     if (!verify_cmd(c) || c.seq == 0) return false;
     if (c.payload_offset % kCacheLine != 0) return false;
@@ -536,6 +1102,9 @@ inline bool validate_cmd(
         : max_tokens;
 
     const auto op = static_cast<Pro7Opcode>(c.opcode);
+    const uint32_t req_cap = required_cap_for_opcode(op);
+    if (req_cap != 0u && (enabled_caps & req_cap) == 0u) return false;
+
     switch (op) {
         case Pro7Opcode::Noop:
             return c.payload_bytes == 0;
@@ -616,6 +1185,60 @@ inline bool validate_cmd(
             return c.payload_offset <= qo_slab_bytes && c.payload_bytes <= qo_slab_bytes - c.payload_offset;
         case Pro7Opcode::Shutdown:
             return c.layer == kLayerAll && c.payload_bytes == 0;
+        // --- Wave-109 Track C: Pro7Opcode 12..18 Fail-Closed Bounds Validation ---
+        case Pro7Opcode::ShadowHeadSparse512:
+        case Pro7Opcode::ShadowHeadAsyncAlarm: {
+            if (c.layer != kLayerAll) return false;
+            if (c.n_tokens == 0u || c.n_tokens > kShadowHeadMaxRows) return false;
+            if (c.topk == 0u || c.topk > kShadowHeadMaxK) return false;
+            if (c.payload_bytes < sizeof(Pro7ShadowHeadReqHdr)) return false;
+            if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
+            const uint64_t rsp_need = shadowhead_rsp_bytes(
+                c.n_tokens, c.topk,
+                (op == Pro7Opcode::ShadowHeadSparse512) ? kShFlagReturnLogits : (c.aux & kShFlagReturnLogits));
+            return rsp_need <= qo_slab_bytes - c.payload_offset;
+        }
+        case Pro7Opcode::Ttt20GroundedStep: {
+            if (c.layer != kLayerAll) return false;
+            if (c.payload_bytes < sizeof(Pro7Ttt20StepReq)) return false;
+            return c.payload_offset <= qo_slab_bytes && c.payload_bytes <= qo_slab_bytes - c.payload_offset;
+        }
+        case Pro7Opcode::MultimodalDispatch: {
+            if (c.layer != kLayerAll) return false;
+            if (c.payload_bytes < sizeof(Pro7MultimodalReq)) return false;
+            return c.payload_offset <= qo_slab_bytes && c.payload_bytes <= qo_slab_bytes - c.payload_offset;
+        }
+        case Pro7Opcode::FouB4BranchScoreAndDecide: {
+            if (c.layer != kLayerAll) return false;
+            if (c.n_tokens != kFouB4NumBranches) return false;
+            if (c.payload_bytes != kFouB4ReqBytes) return false;
+            if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
+            return kFouB4RspBytes <= qo_slab_bytes - c.payload_offset;
+        }
+        case Pro7Opcode::LiveMemKeyScan: {
+            if (c.layer != kLayerAll) return false;
+            if (!is_allowed_livemem_d_key(c.aux)) return false;
+            if (c.topk == 0u || c.topk > kLiveMemMaxTopKCards) return false;
+            if ((c.flags & kLiveMemFlagBosStripped) == 0u) return false;
+            const uint64_t req_need = livemem_probe_req_bytes(c.aux);
+            if (c.payload_bytes < req_need) return false;
+            if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
+            return sizeof(Pro7LiveMemProbeRsp) <= qo_slab_bytes - c.payload_offset;
+        }
+        case Pro7Opcode::LiveMemSidebandLse: {
+            if (raw_layer >= kDsaLayers) return false;
+            if ((c.flags & kLiveMemFlagBosStripped) == 0u) return false;
+            const uint32_t allowed_mask = ((c.flags & kLiveMemFlagSt15AllLayers) != 0u)
+                ? kLiveMemAllLayersMask : kLiveMemActiveLayerMask;
+            if (((1u << raw_layer) & allowed_mask) == 0u) return false;
+            if (c.n_tokens == 0u || c.n_tokens > kMaxDecodeM) return false;
+            const bool has_tomb = (c.flags & kLiveMemFlagBcbdTombstone) != 0u;
+            const uint64_t req_need = livemem_attn_req_bytes(c.n_tokens, has_tomb);
+            const uint64_t rsp_need = decode_rsp_bytes(c.n_tokens);
+            if (c.payload_bytes < req_need) return false;
+            if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
+            return rsp_need <= qo_slab_bytes - c.payload_offset;
+        }
         default:
             return false;
     }
@@ -768,6 +1391,12 @@ inline void munlock_region(void* p, size_t n) noexcept {
 #endif
 }
 
+// Private sidecar diagnostics, outside the shared-memory ABI.
+struct Pro7DecodeTicks {
+    uint64_t staged, scanned, selected, split;
+    uint32_t poll_tier; // WG0 backoff reached before this command (0, 5 or 50 ms)
+};
+
 // Host-pinned fine-grain coherent GPU mailbox (Path A default, allocated with
 // hipHostMalloc(..., hipHostMallocMapped | hipHostMallocCoherent)).
 // Keep scalar indices on separate 64 B cache lines to eliminate PCIe false sharing.
@@ -779,6 +1408,7 @@ struct alignas(64) Pro7GpuMailbox {
     uint32_t             pad_stop[15];
     alignas(64) Pro7CmdDesc cmd_slots[64];
     alignas(64) Pro7RspDesc rsp_slots[64];
+    alignas(64) Pro7DecodeTicks decode_ticks[64];
 };
 static_assert(alignof(Pro7GpuMailbox) == 64u);
 static_assert(offsetof(Pro7GpuMailbox, gpu_cmd_head) - offsetof(Pro7GpuMailbox, gpu_cmd_tail) == 64u);
@@ -1076,6 +1706,210 @@ PRO7_HD uint16_t pro7_f32_to_fp16(float value) noexcept {
         }
     }
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | om);
+}
+
+// ---------------------------------------------------------------------------
+// 7b. Deterministic FoU-B4 Decision Core (Shared CPU + gfx906 Exact Parity)
+//     Pairwise WideRes dot-product index mapping for 0 <= i <= j < 4:
+//       (0,0)->0, (0,1)->1, (0,2)->2, (0,3)->3,
+//       (1,1)->4, (1,2)->5, (1,3)->6,
+//       (2,2)->7, (2,3)->8, (3,3)->9.
+// ---------------------------------------------------------------------------
+
+PRO7_HD uint32_t fou_b4_pair_index(uint32_t i, uint32_t j) noexcept {
+    const uint32_t lo = (i <= j) ? i : j;
+    const uint32_t hi = (i <= j) ? j : i;
+    return lo * 4u - (lo * (lo + 1u)) / 2u + hi;
+}
+
+PRO7_HD bool fou_b4_decide_from_dots(
+    const Pro7FouB4Req& req,
+    const float         dots10[10],
+    float               turnaround_us,
+    Pro7FouB4Rsp&       rsp) noexcept
+{
+    rsp = Pro7FouB4Rsp{};
+    if (!validate_fou_b4_req_hdr(req.hdr)) {
+        rsp.seq = req.hdr.seq;
+        rsp.status = static_cast<uint32_t>(Pro7Status::BadDesc);
+        rsp.collapse_mode = static_cast<uint32_t>(Pro7FouCollapseMode::HardSelect);
+        rsp.verbal_transfer_branch = -1;
+        rsp.rewind_target_pos = -1;
+        rsp.ban_token_id = -1;
+        sign_fou_b4_rsp(rsp);
+        return false;
+    }
+
+    // Build exact pairwise WideRes cosine similarity matrix dup[4][4]
+    float norms[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t i = 0u; i < kFouB4NumBranches; ++i) {
+        const float d_ii = dots10[fou_b4_pair_index(i, i)];
+        norms[i] = (pro7_f32_isfinite(d_ii) && d_ii > 0.0f) ? sqrtf(d_ii) : 0.0f;
+    }
+    for (uint32_t i = 0u; i < kFouB4NumBranches; ++i) {
+        for (uint32_t j = 0u; j < kFouB4NumBranches; ++j) {
+            if (i == j) {
+                rsp.dup[i][j] = 1.0f;
+            } else {
+                const float denom = norms[i] * norms[j];
+                float c = (denom > 1.0e-12f) ? (dots10[fou_b4_pair_index(i, j)] / denom) : 0.0f;
+                if (!pro7_f32_isfinite(c)) c = 0.0f;
+                if (c > 1.0f) c = 1.0f;
+                if (c < -1.0f) c = -1.0f;
+                rsp.dup[i][j] = c;
+            }
+        }
+    }
+
+    // Compute per-branch composite score & extract telemetry
+    constexpr float kDeadScore = -3.402823466e+38f;
+    uint32_t alive_cnt = 0u;
+    uint32_t doomed_cnt = 0u;
+    uint32_t out_alive_mask = 0u;
+    for (uint32_t b = 0u; b < kFouB4NumBranches; ++b) {
+        const bool alive = ((req.hdr.alive_mask >> b) & 1u) != 0u;
+        const float q_raw = req.branches[b].telemetry_f32[0];
+        const float pd    = req.branches[b].telemetry_f32[1];
+        const float ev    = req.branches[b].telemetry_f32[2];
+        const float pd_c  = pro7_f32_isfinite(pd) ? ((pd < 0.0f) ? 0.0f : ((pd > 1.0f) ? 1.0f : pd)) : 1.0f;
+        const float ev_c  = pro7_f32_isfinite(ev) ? ev : 0.0f;
+        const float qr_c  = pro7_f32_isfinite(q_raw) ? q_raw : 0.0f;
+        rsp.p_doom[b] = pd_c;
+        rsp.e_vals[b] = ev_c;
+        if (alive) {
+            ++alive_cnt;
+            if (pd_c >= 0.85f) ++doomed_cnt;
+            if (pd_c < 0.90f) out_alive_mask |= (1u << b);
+            rsp.scores[b] = qr_c - 0.5f * pd_c + 0.1f * ev_c;
+        } else {
+            rsp.scores[b] = kDeadScore;
+        }
+    }
+
+    // Deterministic winner & runner-up selection with SplitMix64 tie-break
+    auto better_branch = [&](uint32_t a, uint32_t b) noexcept -> bool {
+        const float sa = rsp.scores[a];
+        const float sb = rsp.scores[b];
+        const float diff = sa - sb;
+        if (diff > 1.0e-6f) return true;
+        if (diff < -1.0e-6f) return false;
+        const uint64_t ka = fou_b4_tiebreak_key(req.hdr.seq, req.hdr.pos, a);
+        const uint64_t kb = fou_b4_tiebreak_key(req.hdr.seq, req.hdr.pos, b);
+        if (ka != kb) return ka > kb;
+        return a < b;
+    };
+
+    uint32_t winner = 0u;
+    bool have_winner = false;
+    for (uint32_t b = 0u; b < kFouB4NumBranches; ++b) {
+        if (((req.hdr.alive_mask >> b) & 1u) == 0u) continue;
+        if (!have_winner || better_branch(b, winner)) {
+            winner = b;
+            have_winner = true;
+        }
+    }
+    int32_t runner_up = -1;
+    for (uint32_t b = 0u; b < kFouB4NumBranches; ++b) {
+        if (b == winner || ((req.hdr.alive_mask >> b) & 1u) == 0u) continue;
+        if (runner_up < 0 || better_branch(b, static_cast<uint32_t>(runner_up))) {
+            runner_up = static_cast<int32_t>(b);
+        }
+    }
+
+    // Decision logic with strict Anti-Livelock Hysteresis + HARD_SELECT enforcement
+    const bool force_collapse = (req.hdr.flags & kFouFlagForceCollapse) != 0u;
+    const bool can_rewind =
+        (req.hdr.rewinds_used < kFouB4MaxRewindsPerTurn) &&
+        (req.hdr.tokens_since_rewind >= kFouB4MinForwardProgress) &&
+        (req.hdr.pos > req.hdr.anchor_pos);
+
+    Pro7FouAction action = Pro7FouAction::KeepSolo;
+    int32_t verbal_branch = -1;
+    int32_t rewind_target = -1;
+    int32_t ban_tok = -1;
+    uint32_t final_mask = (out_alive_mask != 0u) ? out_alive_mask : (1u << winner);
+
+    if (alive_cnt > 0u && doomed_cnt == alive_cnt && can_rewind) {
+        action = Pro7FouAction::TriggerRewindAk5;
+        const uint32_t raw_span = req.hdr.pos - req.hdr.anchor_pos;
+        const uint32_t clamped_span = (raw_span > kFouB4MaxRewindSpan) ? kFouB4MaxRewindSpan : raw_span;
+        rewind_target = static_cast<int32_t>(req.hdr.pos - clamped_span);
+        const float cand_f = req.branches[winner].telemetry_f32[6];
+        if (pro7_f32_isfinite(cand_f) && cand_f >= 0.0f && cand_f < static_cast<float>(kShadowHeadVocabSize)) {
+            ban_tok = static_cast<int32_t>(cand_f);
+        }
+        final_mask = (1u << winner);
+    } else if (force_collapse || (req.hdr.step_in_fork >= req.hdr.l_fork && req.hdr.l_fork > 0u)) {
+        action = Pro7FouAction::CollapseHardSelect;
+        final_mask = (1u << winner);
+        if ((req.hdr.flags & kFouFlagVerbalTransfer) != 0u &&
+            req.hdr.l_fork >= kFouB4VerbalMinLFork &&
+            runner_up >= 0 &&
+            rsp.dup[winner][runner_up] < kFouB4VerbalMaxDup &&
+            rsp.scores[runner_up] >= kFouB4VerbalMinRunnerScore) {
+            verbal_branch = runner_up;
+        }
+    } else if (req.hdr.step_in_fork > 0u) {
+        action = Pro7FouAction::ContinueFork;
+        final_mask |= (1u << winner);
+    } else {
+        const float h_fp16 = req.branches[winner].telemetry_f32[3];
+        const float margin = req.branches[winner].telemetry_f32[4];
+        const float kl     = req.branches[winner].telemetry_f32[5];
+        const bool unc_hit =
+            (pro7_f32_isfinite(h_fp16) && h_fp16 > kFouB4TauEntropy) ||
+            (pro7_f32_isfinite(margin) && margin < kFouB4DeltaMargin) ||
+            (pro7_f32_isfinite(kl) && kl > kFouB4TauKl);
+        if (unc_hit && req.hdr.tokens_since_rewind >= kFouB4CooldownTokens) {
+            action = Pro7FouAction::TriggerForkB4;
+            final_mask = 0xFu;
+        } else {
+            action = Pro7FouAction::KeepSolo;
+            final_mask = (1u << winner);
+        }
+    }
+
+    rsp.seq = req.hdr.seq;
+    rsp.action = static_cast<uint32_t>(action);
+    rsp.winner_branch = winner;
+    rsp.alive_mask = final_mask;
+    rsp.collapse_mode = static_cast<uint32_t>(Pro7FouCollapseMode::HardSelect);
+    rsp.verbal_transfer_branch = verbal_branch;
+    rsp.rewind_target_pos = rewind_target;
+    rsp.ban_token_id = ban_tok;
+    rsp.status = static_cast<uint32_t>(Pro7Status::Ok);
+    rsp.turnaround_us = turnaround_us;
+    rsp.reserved_u32 = 0u;
+    sign_fou_b4_rsp(rsp);
+    return true;
+}
+
+inline bool fou_b4_decide_cpu(const Pro7FouB4Req& req, Pro7FouB4Rsp& rsp, float turnaround_us = 130.3f) noexcept {
+    if (!validate_fou_b4_req(req)) {
+        rsp = Pro7FouB4Rsp{};
+        rsp.seq = req.hdr.seq;
+        rsp.status = static_cast<uint32_t>(Pro7Status::BadDesc);
+        rsp.collapse_mode = static_cast<uint32_t>(Pro7FouCollapseMode::HardSelect);
+        rsp.verbal_transfer_branch = -1;
+        rsp.rewind_target_pos = -1;
+        rsp.ban_token_id = -1;
+        sign_fou_b4_rsp(rsp);
+        return false;
+    }
+    float dots10[10] = {};
+    for (uint32_t i = 0u; i < kFouB4NumBranches; ++i) {
+        for (uint32_t j = i; j < kFouB4NumBranches; ++j) {
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < kFouB4WideResElems; ++k) {
+                acc = std::fma(
+                    pro7_fp16_to_f32(req.branches[i].wideres_fp16[k]),
+                    pro7_fp16_to_f32(req.branches[j].wideres_fp16[k]),
+                    acc);
+            }
+            dots10[fou_b4_pair_index(i, j)] = acc;
+        }
+    }
+    return fou_b4_decide_from_dots(req, dots10, turnaround_us, rsp);
 }
 
 // ---------------------------------------------------------------------------

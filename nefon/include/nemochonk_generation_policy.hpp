@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <mutex>
 
 namespace hf::nemochonk {
 
@@ -43,9 +46,50 @@ inline constexpr bool should_bypass_hetero_for_solo(
     return bypass_enabled && !hetero_active && !hetero_pending && in_flight_reqs <= 1;
 }
 
+inline constexpr int kMaxSoloBypassCoalesceUs = 1500;
+
+class SoloBypassCoalescer {
+public:
+    explicit SoloBypassCoalescer(int window_us) : window_(window_us) {}
+
+    bool enabled() const noexcept { return window_.count() > 0; }
+
+    void request_arrived(std::atomic<size_t>& in_flight) {
+        if (!enabled()) {
+            ++in_flight;
+            return;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            ++in_flight;
+            ++arrivals_;
+        }
+        cv_.notify_one();
+    }
+
+    bool remains_solo(const std::atomic<size_t>& in_flight) {
+        if (!enabled()) return true;
+        const auto deadline = std::chrono::steady_clock::now() + window_;
+        std::unique_lock lock(mutex_);
+        if (in_flight.load() > 1) return false;
+        const size_t arrivals = arrivals_;
+        // An HTTP request can finish validation and leave before the waiter runs.
+        return !cv_.wait_until(lock, deadline, [this, arrivals] { return arrivals_ != arrivals; });
+    }
+
+private:
+    const std::chrono::microseconds window_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t arrivals_ = 0;
+};
+
 struct GenerationRequestGuard {
     std::atomic<size_t>& count;
     explicit GenerationRequestGuard(std::atomic<size_t>& n) noexcept : count(n) { ++count; }
+    GenerationRequestGuard(std::atomic<size_t>& n, SoloBypassCoalescer& coalescer) : count(n) {
+        coalescer.request_arrived(count);
+    }
     ~GenerationRequestGuard() { --count; }
     GenerationRequestGuard(const GenerationRequestGuard&) = delete;
     GenerationRequestGuard& operator=(const GenerationRequestGuard&) = delete;

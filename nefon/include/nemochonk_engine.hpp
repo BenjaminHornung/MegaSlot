@@ -64,6 +64,7 @@ void launch_w80_cd_dab_fused(
 #endif
 #include "nemochonk_v4_prefix_cache.hpp"
 #include "nemochonk_v4_tail_snap_align.hpp"
+#include "nemochonk_linear_kv_stage.hpp" // Wave-109 Track D: double-buffered linear pinned-bounce KV staging
 #include "nemochonk_batch_unlock_policy.hpp"
 #include "nemochonk_agentic_ttft.hpp"
 #include "nemochonk_schnellspur.hpp"
@@ -2765,7 +2766,10 @@ public:
     uint64_t dsa_str_hits() const noexcept { return dsa_str_hits_; }
     uint64_t dsa_str_oov_rescues() const noexcept { return dsa_str_oov_rescues_; }
     uint64_t dsa_str_cont_ext() const noexcept { return dsa_str_cont_ext_; }
+    bool v4_macro_rtr_ro_enabled() const noexcept { return v4_macro_rtr_ro_enabled_; }
     bool v4_macro_rtr_ro_active() const noexcept { return v4_macro_rtr_ro_active_; }
+    bool v4_allow_macro() const noexcept { return v4_allow_macro_; }
+    int v4_macro_scratch_rows() const noexcept { return v4_macro_scratch_rows_; }
     float v4_macro_tau() const noexcept { return v4_macro_tau_; }
     bool v4_macro_enable_high() const noexcept { return v4_macro_enable_high_; }
     float v4_macro_tau_high() const noexcept { return v4_macro_tau_high_; }
@@ -2773,6 +2777,12 @@ public:
     float v4_macro_tau_persistent() const noexcept { return v4_macro_tau_persistent_; }
     uint64_t v4_macro_r2_checked() const noexcept { return verify_macro_r2_checked_.load(std::memory_order_relaxed); }
     uint64_t v4_macro_r2_launches() const noexcept { return verify_macro_r2_graph_launches_.load(std::memory_order_relaxed); }
+    uint64_t v4_macro_r2_skipped_inactive() const noexcept { return verify_macro_r2_skipped_inactive_.load(std::memory_order_relaxed); }
+    uint64_t v4_macro_r2_skipped_effort() const noexcept { return verify_macro_r2_skipped_effort_.load(std::memory_order_relaxed); }
+    uint64_t v4_macro_r2_skipped_m_cap() const noexcept { return verify_macro_r2_skipped_m_cap_.load(std::memory_order_relaxed); }
+    uint64_t v4_macro_r2_skipped_nongraph() const noexcept { return verify_macro_r2_skipped_nongraph_.load(std::memory_order_relaxed); }
+    uint64_t v4_macro_r2_batch_steps() const noexcept { return verify_macro_r2_batch_steps_.load(std::memory_order_relaxed); }
+    int kv_mirror_rows() const noexcept { return kv_mirror_.rows(); }
     float mtp_rwf_w() const noexcept { return mtp_rwf_w_; }
     float wiener_alpha() const noexcept { return wiener_alpha_; }
     int gdp_wy_committed_idx() const noexcept { return gdp_wy_host_committed_idx_; }
@@ -3801,7 +3811,14 @@ private:
             (d_dsa_idx_k_pageable_ != nullptr) &&
             !dsa_mqa_cpu_avx512_explicit_;
         return longctx_w108h::resolve_pro7_effective_min_pos(
-            pro7_min_pos_, hot_vram_tier_tokens_, kv_mirror_.rows(), cfg_.dsa_topk,
+            pro7_min_pos_, hot_vram_tier_tokens_,
+            // W109 Opus P1: the scratch mirror is only eligible while the hot tier is armed; once
+            // pos > HOT the tier spills and the mirror refuses the step, so mirror rows > HOT
+            // (W109-E: 73,728 > 65,536) must not lift the Pro VII floor (would strand (HOT, rows]
+            // on the slow host-DDR5 path).
+            (hot_vram_tier_tokens_ > 0 ? std::min(kv_mirror_.rows(), hot_vram_tier_tokens_)
+                                       : kv_mirror_.rows()),
+            cfg_.dsa_topk,
             native_whole_ready, pro7_native_auto_min_pos_);
     }
     bool pro7_remote(int end) const noexcept {
@@ -3834,7 +3851,8 @@ private:
         float* out_o_f32, float* out_lse_f32,
         bool rolm_stash_topk = false,
         bool rolm_reuse_stash = false,
-        bool reuse_m1_q_idx = false) noexcept;
+        bool reuse_m1_q_idx = false,
+        bool q_already_staged = false) noexcept;
     bool pro7_try_attend_batch_slots_layer(
         int qo, int idx_o, int M, bool dsa_read_only,
         const uint8_t* h_kv_base, const uint8_t* h_idx_base,
@@ -4230,6 +4248,12 @@ private:
     __nv_bfloat16* d_slot0_weights_ = nullptr;
     bool slot0_outside_arena_ = false;
     bool slot1_outside_arena_ = false;
+    bool slot2_outside_arena_ = false;
+    bool slot2_cold_outside_arena_ = false;
+    size_t slot2_weights_outside_bytes_ = 0;
+    size_t slot2_active_slots_outside_bytes_ = 0;
+    size_t slot2_cold_weights_outside_bytes_ = 0;
+    size_t slot2_cold_slots_outside_bytes_ = 0;
 
     bool has_slot1_ = false;
     std::string slot1_name_;
@@ -4620,9 +4644,17 @@ private:
     }
     KvScratchMirror kv_mirror_;
     int kv_mirror_keep_rows_ = 0;
+    bool kv_mirror_solo_b4_ = false;
     uint8_t* d_kv_mirror_extra_ = nullptr;
     uint8_t* dsa_kv_layer_dev(int qo) const noexcept {
         return kv_mirror_.active() ? kv_mirror_.layer(qo) : d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_;
+    }
+    bool kv_mirror_has_other_active_slot() const noexcept {
+        if (!w49a_batch_decode_ || max_batch_slots_ <= 1) return false;
+        for (int s = 1; s < max_batch_slots_ && s < MAX_BATCH_SLOTS; ++s) {
+            if (batch_slot_phase_[s] != 0u) return true;
+        }
+        return false;
     }
     static size_t kv_mirror_extra_bytes();
     void init_kv_scratch_mirror(int m_wide);
@@ -4720,6 +4752,7 @@ private:
     bool w96_mall_color_opt_ = false;           // Wave-96: NEFON_W96_MALL_COLOR_OPT (default 0 opt-in)
     bool prefill_wideres_mall_tile_ = false;    // Wave-98: NEFON_PREFILL_WIDERES_MALL_TILE (default 0 opt-in)
     bool prefill_w100_walls_ = false;           // Wave-100 P04: NEFON_PREFILL_W100_WALLS (default 0 opt-in)
+    size_t last_expert_reserve_bytes_ = 0;      // Wave-109 Track D: exact Step-4B expert reserve subtracted in Step-5 W100 planner
     bool prefill_sdma_key_outer_ = false;       // Wave-100 P04: NEFON_PREFILL_SDMA_KEY_OUTER (default 0 opt-in)
     int  prefill_wss_moe_k_ = 0;                // Wave-100 P04: NEFON_PREFILL_WSS_MOE_K (0=off, 6..9=active)
     int  prefill_prompt_len_for_pwss_ = 0;      // >0 strictly during eval_prefill prompt passes (0 in decode)
@@ -4856,6 +4889,8 @@ private:
     bool                  prefill_gpu_pinned_kv_gather_ = false;
     bool                  prefill_gpu_pinned_kv_gather_logged_ = false;
     bool                  prefill_gpu_pinned_kv_gather_fallback_logged_ = false;
+    bool                  prefill_linear_kv_stage_ = true;       // Wave-109 Track D: NEFON_PREFILL_LINEAR_KV_STAGE (default 1)
+    bool                  prefill_linear_kv_stage_logged_ = false;
     // Wave-108H: Long-Context Zero-Collapse state (0 B extra VRAM).
     bool                  w49a_native_pin_coexist_ = true;
     bool                  p1c_auto_hot_alias_with_remirror_ = true;
@@ -5598,6 +5633,11 @@ private:
     uint64_t verify_graph_launches_ = 0;
     std::atomic<uint64_t> verify_macro_r2_checked_{0};
     std::atomic<uint64_t> verify_macro_r2_graph_launches_{0};
+    std::atomic<uint64_t> verify_macro_r2_skipped_inactive_{0};
+    std::atomic<uint64_t> verify_macro_r2_skipped_effort_{0};
+    std::atomic<uint64_t> verify_macro_r2_skipped_m_cap_{0};
+    std::atomic<uint64_t> verify_macro_r2_skipped_nongraph_{0};
+    std::atomic<uint64_t> verify_macro_r2_batch_steps_{0};
     BatchGraphEntry batch_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_GRAPH_CACHE_SLOTS] = {};
     uint64_t batch_graph_clock_ = 0;
     bool use_batch_mtp_graphs_ = true;            // NEFON_BATCH_MTP_GRAPHS
@@ -5959,7 +5999,40 @@ private:
     bool                                                  pro7_b4_multi_slot_enabled_ = false;
     bool                                                  pro7_prefill_dsa_offload_enabled_ = false;
     bool                                                  pro7_rolm_lend_rpc_enabled_ = false;
+    bool                                                  pro7_box64_enabled_ = false;
     bool                                                  pro7_needs_reconnect_ = false;
+    // Wave-109-F: Reusable ~272 KiB pinned host staging slab (0 B GPU VRAM) eliminating
+    // synchronous unpinned host-bounce staging on every Pro VII decode D2H/H2D transfer.
+    float*                                                pro7_h_stage_pinned_ = nullptr;
+    float*                                                pro7_h_q_attn_pinned_ = nullptr;
+    float*                                                pro7_h_q_idx_pinned_ = nullptr;
+    float*                                                pro7_h_w_proj_pinned_ = nullptr;
+    float*                                                pro7_h_o_out_pinned_ = nullptr;
+    static constexpr size_t kPro7PinnedQAttnElems =
+        static_cast<size_t>(hf::pro7_sidecar::kMaxDecodeM) * hf::pro7_sidecar::kQHeads * hf::pro7_sidecar::kHeadDim;
+    static constexpr size_t kPro7PinnedQIdxElems =
+        static_cast<size_t>(hf::pro7_sidecar::kMaxDecodeM) * hf::pro7_sidecar::kIdxHeads * hf::pro7_sidecar::kIdxDim;
+    static constexpr size_t kPro7PinnedWProjElems = 64u; // >= 8 * 4 = 32 floats, 256 B aligned
+    float* pro7_stage_q_attn_ptr(size_t elems) {
+        if (pro7_h_q_attn_pinned_ && elems <= kPro7PinnedQAttnElems) return pro7_h_q_attn_pinned_;
+        if (pro7_h_q_attn_.size() < elems) pro7_h_q_attn_.resize(elems);
+        return pro7_h_q_attn_.data();
+    }
+    float* pro7_stage_q_idx_ptr(size_t elems) {
+        if (pro7_h_q_idx_pinned_ && elems <= kPro7PinnedQIdxElems) return pro7_h_q_idx_pinned_;
+        if (pro7_h_q_idx_.size() < elems) pro7_h_q_idx_.resize(elems);
+        return pro7_h_q_idx_.data();
+    }
+    float* pro7_stage_w_proj_ptr(size_t elems) {
+        if (pro7_h_w_proj_pinned_ && elems <= kPro7PinnedWProjElems) return pro7_h_w_proj_pinned_;
+        if (pro7_h_w_proj_.size() < elems) pro7_h_w_proj_.resize(elems);
+        return pro7_h_w_proj_.data();
+    }
+    float* pro7_stage_o_out_ptr(size_t elems) {
+        if (pro7_h_o_out_pinned_ && elems <= kPro7PinnedQAttnElems) return pro7_h_o_out_pinned_;
+        if (pro7_h_o_out_.size() < elems) pro7_h_o_out_.resize(elems);
+        return pro7_h_o_out_.data();
+    }
     std::string                                           pro7_shm_name_;
     uint32_t                                              pro7_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultTimeoutMs;
     uint32_t                                              pro7_append_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultAppendTimeoutMs;

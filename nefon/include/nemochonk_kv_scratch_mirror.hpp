@@ -73,6 +73,49 @@ public:
 
     bool fits(int past, int m) const noexcept { return enabled() && past >= 0 && m >= 0 && past + m <= rows_; }
 
+    // Wave-109 E: pure init/step eligibility predicates covering solo B=1 AND W49A B=4 solo hot-tier mode.
+    static constexpr bool eligible_for_init(
+        bool dsa_kv_is_host,
+        bool batch_slab_mode,
+        int max_batch_slots,
+        bool w49a_batch_decode,
+        bool hot_vram_tier_active,
+        bool solo_b4_enabled,
+        bool audit_enabled,
+        bool cpu_mqa_explicit,
+        int num_dsa_layers,
+        int m_wide,
+        int keep) noexcept
+    {
+        const bool batch_ok = (max_batch_slots <= 1) ||
+                              (solo_b4_enabled && w49a_batch_decode && hot_vram_tier_active);
+        return dsa_kv_is_host && !batch_slab_mode && batch_ok && !audit_enabled &&
+               !cpu_mqa_explicit && num_dsa_layers > 0 && num_dsa_layers <= kMaxLayers &&
+               m_wide > keep;
+    }
+
+    static constexpr bool eligible_for_step(
+        bool mirror_enabled,
+        bool fits_past_plus_m,
+        int m,
+        int keep_rows,
+        bool has_host_kv,
+        bool has_dev_kv,
+        bool kv_row_offset_zero,
+        bool in_guest_mode,
+        bool pageable_8m_active,
+        bool cpu_mqa_active,
+        bool batch_slab_mode,
+        bool other_batch_slot_active,
+        int gdp_ring_slot,
+        bool is_batch_pkt_null) noexcept
+    {
+        return mirror_enabled && fits_past_plus_m && m <= keep_rows &&
+               has_host_kv && has_dev_kv && kv_row_offset_zero && !in_guest_mode &&
+               !pageable_8m_active && !cpu_mqa_active && !batch_slab_mode &&
+               !other_batch_slot_active && (gdp_ring_slot == 0) && is_batch_pkt_null;
+    }
+
     // Switch to the mirror. The caller copies the returned rows host -> mirror before any kernel reads them.
     Range enter(int past) noexcept {
         const Range up{std::min(valid_hi_, past), past};

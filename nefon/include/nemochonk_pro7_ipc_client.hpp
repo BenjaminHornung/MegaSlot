@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -65,6 +66,86 @@ inline void pack_kv256(uint8_t* dst, const uint8_t* src, uint32_t rows) noexcept
         std::memcpy(dst + 128, src + 128, 64);
         std::memcpy(dst + 192, src + 192, 48);
     }
+}
+
+// Wave-109-F: Vectorized AVX2+F16C FP32<->FP16 bulk converters (16-32x faster than scalar bit loops;
+// runtime CPUID gated with bit-exact scalar fallback).
+#if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,f16c"))) inline void f32_to_fp16_bulk_avx2_f16c(
+    uint8_t* dst, const float* src, size_t count) noexcept
+{
+    size_t i = 0;
+    for (; i + 8u <= count; i += 8u) {
+        const __m256 vf = _mm256_loadu_ps(src + i);
+        const __m128i vh = _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * sizeof(uint16_t)), vh);
+    }
+    for (; i < count; ++i) {
+        const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(src[i]);
+        std::memcpy(dst + i * sizeof(uint16_t), &h, sizeof(uint16_t));
+    }
+}
+
+__attribute__((target("avx2,f16c"))) inline bool fp16_to_f32_bulk_checked_avx2_f16c(
+    float* dst, const uint8_t* src, size_t count) noexcept
+{
+    const __m128i exp_mask = _mm_set1_epi16(0x7C00);
+    size_t i = 0;
+    for (; i + 8u <= count; i += 8u) {
+        const __m128i vh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * sizeof(uint16_t)));
+        const __m128i nonfin = _mm_cmpeq_epi16(_mm_and_si128(vh, exp_mask), exp_mask);
+        if (_mm_movemask_epi8(nonfin) != 0) {
+            return false;
+        }
+        const __m256 vf = _mm256_cvtph_ps(vh);
+        _mm256_storeu_ps(dst + i, vf);
+    }
+    for (; i < count; ++i) {
+        uint16_t h = 0u;
+        std::memcpy(&h, src + i * sizeof(uint16_t), sizeof(uint16_t));
+        const float f = hf::pro7_sidecar::pro7_fp16_to_f32(h);
+        if (!std::isfinite(f)) return false;
+        dst[i] = f;
+    }
+    return true;
+}
+
+inline bool host_supports_avx2_f16c() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    }();
+    return supported;
+}
+#endif
+
+inline void f32_to_fp16_bulk(uint8_t* dst, const float* src, size_t count) noexcept {
+#if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__) && (defined(__GNUC__) || defined(__clang__))
+    if (host_supports_avx2_f16c()) {
+        f32_to_fp16_bulk_avx2_f16c(dst, src, count);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(src[i]);
+        std::memcpy(dst + i * sizeof(uint16_t), &h, sizeof(uint16_t));
+    }
+}
+
+inline bool fp16_to_f32_bulk_checked(float* dst, const uint8_t* src, size_t count) noexcept {
+#if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__) && (defined(__GNUC__) || defined(__clang__))
+    if (host_supports_avx2_f16c()) {
+        return fp16_to_f32_bulk_checked_avx2_f16c(dst, src, count);
+    }
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t h = 0u;
+        std::memcpy(&h, src + i * sizeof(uint16_t), sizeof(uint16_t));
+        const float f = hf::pro7_sidecar::pro7_fp16_to_f32(h);
+        if (!std::isfinite(f)) return false;
+        dst[i] = f;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -143,7 +224,61 @@ struct Pro7Stats {
     uint32_t last_error_opcode     = 0;
     uint32_t last_error_status     = 0;
     bool     last_error_timed_out  = false;
+    uint64_t decode_calls = 0;
+    uint64_t rolm_calls = 0;
+    double decode_rtt_us = 0.0;
+    double append_rtt_us = 0.0;
+    double rolm_rtt_us = 0.0;
+    // Wave-109 Track C append-only telemetry (trailing defaults preserve exact aggregate init)
+    uint64_t shadow_head_calls     = 0;
+    uint64_t fou_b4_calls          = 0;
+    uint64_t livemem_probe_calls   = 0;
+    uint64_t livemem_attn_calls    = 0;
 };
+
+enum class RttBucket : uint8_t { Handshake, Control, Query, Append, Decode, Rolm };
+
+struct Pro7RttCounters {
+    struct Samples {
+        std::atomic<uint64_t> ns{0}, calls{0};
+        void add(uint64_t dt) noexcept {
+            ns.fetch_add(dt, std::memory_order_relaxed);
+            calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        double average(uint64_t& count) const noexcept {
+            count = calls.load(std::memory_order_relaxed);
+            return count ? ns.load(std::memory_order_relaxed) * 1.e-3 / count : 0.;
+        }
+    };
+    Samples query, append, decode, rolm;
+    void record(RttBucket bucket, uint64_t ns) noexcept {
+        if (bucket == RttBucket::Append) append.add(ns);
+        if (bucket == RttBucket::Decode) decode.add(ns);
+        if (bucket == RttBucket::Rolm) rolm.add(ns);
+        if (bucket == RttBucket::Decode || bucket == RttBucket::Rolm || bucket == RttBucket::Query)
+            query.add(ns);
+    }
+    void snapshot(Pro7Stats& s) const noexcept {
+        s.avg_query_rtt_us = query.average(s.query_calls);
+        s.avg_append_rtt_us = s.append_rtt_us = append.average(s.append_calls);
+        s.decode_rtt_us = decode.average(s.decode_calls);
+        s.rolm_rtt_us = rolm.average(s.rolm_calls);
+        s.avg_rtt_us = s.query_calls ? s.avg_query_rtt_us : s.avg_append_rtt_us;
+    }
+};
+
+inline bool reuse_v4_topk(bool read_only, bool macro_r2, bool micro_replay,
+                          bool reuse_m1, uint32_t generation) noexcept {
+    return generation && read_only && (macro_r2 || (micro_replay && reuse_m1));
+}
+
+// Pure helper for Wave-109C opt-in env gates (all default OFF = false).
+inline bool pro7_optin_env_enabled(const char* env_name) noexcept {
+    if (!env_name) return false;
+    const char* v = std::getenv(env_name);
+    if (!v || v[0] == '\0') return false;
+    return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y';
+}
 
 // ---------------------------------------------------------------------------
 // Wave-108-A Pure-C++ Routing & Capacity Policy Helpers (CPU unit-testable)
@@ -702,17 +837,11 @@ public:
         uint8_t* dst_qi = dst_qa + hf::pro7_sidecar::decode_q_attn_bytes(M);
         uint8_t* dst_wp = dst_qi + hf::pro7_sidecar::decode_q_idx_bytes(M);
 
-        for (size_t i = 0; i < q_attn_elems; ++i) {
-            const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(query_f32[i]);
-            std::memcpy(dst_qa + i * sizeof(uint16_t), &h, sizeof(uint16_t));
-        }
+        f32_to_fp16_bulk(dst_qa, query_f32, q_attn_elems);
 
         const size_t q_idx_elems = static_cast<size_t>(M) * hf::pro7_sidecar::kIdxHeads * hf::pro7_sidecar::kIdxDim;
         if (query_idx_f32) {
-            for (size_t i = 0; i < q_idx_elems; ++i) {
-                const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(query_idx_f32[i]);
-                std::memcpy(dst_qi + i * sizeof(uint16_t), &h, sizeof(uint16_t));
-            }
+            f32_to_fp16_bulk(dst_qi, query_idx_f32, q_idx_elems);
         } else {
             std::memset(dst_qi, 0, q_idx_elems * sizeof(uint16_t));
         }
@@ -742,7 +871,7 @@ public:
         hf::pro7_sidecar::sign_cmd(cmd);
 
         hf::pro7_sidecar::Pro7RspDesc rsp{};
-        if (!send_and_wait_locked(cmd, rsp, RttBucket::Query, timeout_ms_)) {
+        if (!send_and_wait_locked(cmd, rsp, RttBucket::Decode, timeout_ms_)) {
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -818,15 +947,9 @@ public:
         constexpr size_t kWRow = hf::pro7_sidecar::kIdxHeads;
         for (uint32_t qi = 0u; qi < n_queries; ++qi) {
             const auto& q = queries[qi];
-            for (size_t i = 0; i < kQRow; ++i) {
-                const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(q.query_f32[i]);
-                std::memcpy(dst_qa + (qi * kQRow + i) * sizeof(uint16_t), &h, sizeof(uint16_t));
-            }
+            f32_to_fp16_bulk(dst_qa + qi * kQRow * sizeof(uint16_t), q.query_f32, kQRow);
             if (q.query_idx_f32) {
-                for (size_t i = 0; i < kIdxRow; ++i) {
-                    const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(q.query_idx_f32[i]);
-                    std::memcpy(dst_qi + (qi * kIdxRow + i) * sizeof(uint16_t), &h, sizeof(uint16_t));
-                }
+                f32_to_fp16_bulk(dst_qi + qi * kIdxRow * sizeof(uint16_t), q.query_idx_f32, kIdxRow);
             } else {
                 std::memset(dst_qi + qi * kIdxRow * sizeof(uint16_t), 0, kIdxRow * sizeof(uint16_t));
             }
@@ -877,15 +1000,9 @@ public:
             tmp_lse[i] = is_empty_lse(v) ? -std::numeric_limits<float>::infinity() : v;
         }
         std::array<float, hf::pro7_sidecar::kMaxPro7Slots * kQRow> tmp_o{};
-        for (size_t i = 0; i < static_cast<size_t>(n_queries) * kQRow; ++i) {
-            uint16_t h = 0u;
-            std::memcpy(&h, src_o + i * sizeof(uint16_t), sizeof(uint16_t));
-            const float f = hf::pro7_sidecar::pro7_fp16_to_f32(h);
-            if (!std::isfinite(f)) {
-                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
-                return false;
-            }
-            tmp_o[i] = f;
+        if (!fp16_to_f32_bulk_checked(tmp_o.data(), src_o, static_cast<size_t>(n_queries) * kQRow)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
         }
         for (uint32_t qi = 0u; qi < n_queries; ++qi) {
             std::memcpy(queries[qi].out_o_f32, tmp_o.data() + qi * kQRow, kQRow * sizeof(float));
@@ -960,14 +1077,8 @@ public:
             const float* src_qa = query_f32 + static_cast<size_t>(off) * kQRow;
             const float* src_qi = query_idx_f32 + static_cast<size_t>(off) * kIdxRow;
             const float* src_wp = weights_f32 + static_cast<size_t>(off) * kWRow;
-            for (size_t i = 0; i < static_cast<size_t>(tm) * kQRow; ++i) {
-                const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(src_qa[i]);
-                std::memcpy(dst_qa + i * sizeof(uint16_t), &h, sizeof(uint16_t));
-            }
-            for (size_t i = 0; i < static_cast<size_t>(tm) * kIdxRow; ++i) {
-                const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(src_qi[i]);
-                std::memcpy(dst_qi + i * sizeof(uint16_t), &h, sizeof(uint16_t));
-            }
+            f32_to_fp16_bulk(dst_qa, src_qa, static_cast<size_t>(tm) * kQRow);
+            f32_to_fp16_bulk(dst_qi, src_qi, static_cast<size_t>(tm) * kIdxRow);
             std::memcpy(dst_wp, src_wp, static_cast<size_t>(tm) * kWRow * sizeof(float));
 
             hf::pro7_sidecar::Pro7CmdDesc cmd{};
@@ -1171,6 +1282,434 @@ public:
     bool supports_prefill_offload() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapPrefillOffload) != 0u;
     }
+    bool supports_shadow_head() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapShadowHead) != 0u;
+    }
+    bool supports_fou_b4() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapFouB4) != 0u;
+    }
+    bool supports_livemem() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapLiveMem) != 0u;
+    }
+    bool supports_ttt20() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapTtt20) != 0u;
+    }
+    bool supports_multimodal() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapMultimodal) != 0u;
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-109 Track C: Pro VII Asymmetric Brain Co-Processor RPCs (Op 12..18)
+    // All gated by sidecar capability bits AND opt-in env flags (all default 0).
+    // -----------------------------------------------------------------------
+
+    // Op 12/13: P7-FP16-ShadowHead sparse Top-K (K <= 512) FP16 LM-Head verification
+    // & optional async Shannon entropy / KL(p_fp16 || p_exl3) alarm.
+    bool shadow_head_score_topk(
+        uint32_t                             n_rows,
+        uint32_t                             hidden_dim,
+        uint32_t                             candidate_k,
+        const uint16_t*                      hidden_fp16,
+        const uint32_t*                      cand_ids,
+        float*                               out_logits_f32,
+        hf::pro7_sidecar::Pro7ShadowHeadRspHdr& rsp_hdr_out,
+        const float*                         exl3_logits_f32 = nullptr,
+        uint32_t                             vocab_size = hf::pro7_sidecar::kShadowHeadVocabSize,
+        bool                                 async_alarm_opcode = false,
+        float                                kl_weight = hf::pro7_sidecar::kShadowHeadDefaultKlW,
+        float                                margin_threshold = hf::pro7_sidecar::kShadowHeadDefaultMargin,
+        bool                                 check_env_optin = true) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        rsp_hdr_out = hf::pro7_sidecar::Pro7ShadowHeadRspHdr{};
+        if (check_env_optin && !pro7_optin_env_enabled("NEFON_PRO7_SHADOW_HEAD")) {
+            return false;
+        }
+        if (!check_alive_locked() || !supports_shadow_head_locked()) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (!hidden_fp16 || !cand_ids ||
+            n_rows == 0u || n_rows > hf::pro7_sidecar::kShadowHeadMaxRows ||
+            candidate_k == 0u || candidate_k > hf::pro7_sidecar::kShadowHeadMaxK ||
+            hidden_dim < 64u || hidden_dim > hf::pro7_sidecar::kShadowHeadMaxDim || (hidden_dim % 64u) != 0u ||
+            vocab_size == 0u || vocab_size > hf::pro7_sidecar::kShadowHeadVocabSize) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        uint32_t sh_flags = 0u;
+        if (out_logits_f32) sh_flags |= hf::pro7_sidecar::kShFlagReturnLogits;
+        if (exl3_logits_f32) sh_flags |= hf::pro7_sidecar::kShFlagHasExl3Logits;
+        if (async_alarm_opcode) sh_flags |= hf::pro7_sidecar::kShFlagAsyncAlarm;
+
+        hf::pro7_sidecar::Pro7ShadowHeadReqHdr rh{};
+        rh.n_rows = n_rows;
+        rh.candidate_k = candidate_k;
+        rh.hidden_dim = hidden_dim;
+        rh.vocab_size = vocab_size;
+        rh.flags = sh_flags;
+        rh.reserved0 = 0u;
+        rh.kl_weight = kl_weight;
+        rh.margin_threshold = margin_threshold;
+        rh.entropy_threshold = 2.0f;
+        rh.kl_threshold = 0.05f;
+        rh.combined_threshold = 2.4f;
+        rh.min_entropy_loop = 0.08f;
+        rh.reserved1 = 0ull;
+        rh.checksum = hf::pro7_sidecar::splitmix64_hash_56b(&rh);
+        if (!hf::pro7_sidecar::validate_shadowhead_req_hdr(rh)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        const uint64_t req_bytes = hf::pro7_sidecar::shadowhead_req_bytes(n_rows, hidden_dim, candidate_k, sh_flags);
+        const uint32_t rsp_flags = async_alarm_opcode ? sh_flags : (sh_flags | hf::pro7_sidecar::kShFlagReturnLogits);
+        const uint64_t rsp_bytes = hf::pro7_sidecar::shadowhead_rsp_bytes(n_rows, candidate_k, rsp_flags);
+        if (req_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes ||
+            rsp_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        const uint64_t qo_off = alloc_qo_slot_locked();
+        uint8_t* dst = qo_slab_ + qo_off;
+        std::memcpy(dst, &rh, sizeof(rh));
+        const uint64_t h_bytes = hf::pro7_sidecar::align_up_u64(uint64_t{n_rows} * hidden_dim * sizeof(uint16_t), 64ull);
+        const uint64_t id_bytes = hf::pro7_sidecar::align_up_u64(uint64_t{n_rows} * candidate_k * sizeof(uint32_t), 64ull);
+        std::memcpy(dst + sizeof(rh), hidden_fp16, size_t{n_rows} * hidden_dim * sizeof(uint16_t));
+        std::memcpy(dst + sizeof(rh) + h_bytes, cand_ids, size_t{n_rows} * candidate_k * sizeof(uint32_t));
+        if (exl3_logits_f32) {
+            std::memcpy(dst + sizeof(rh) + h_bytes + id_bytes,
+                        exl3_logits_f32, size_t{n_rows} * candidate_k * sizeof(float));
+        }
+
+        hf::pro7_sidecar::Pro7CmdDesc cmd{};
+        cmd.seq = next_seq_++;
+        cmd.payload_offset = qo_off;
+        cmd.payload_bytes = static_cast<uint32_t>(req_bytes);
+        cmd.layer = hf::pro7_sidecar::kLayerAll;
+        cmd.step = ++step_counter_;
+        cmd.n_tokens = n_rows;
+        cmd.past_len = 0u;
+        cmd.flags = 0u;
+        cmd.opcode = static_cast<uint16_t>(async_alarm_opcode
+            ? hf::pro7_sidecar::Pro7Opcode::ShadowHeadAsyncAlarm
+            : hf::pro7_sidecar::Pro7Opcode::ShadowHeadSparse512);
+        cmd.topk = static_cast<uint16_t>(candidate_k);
+        cmd.aux = rsp_flags;
+        cmd.ts_host_ns = now_mono_ns();
+        hf::pro7_sidecar::sign_cmd(cmd);
+
+        hf::pro7_sidecar::Pro7RspDesc rsp{};
+        if (!send_and_wait_locked(cmd, rsp, RttBucket::Query, timeout_ms_)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (rsp.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok) ||
+            rsp.payload_offset != qo_off ||
+            rsp.payload_bytes < sizeof(hf::pro7_sidecar::Pro7ShadowHeadRspHdr)) {
+            record_rpc_error_locked(cmd.opcode, rsp.status, false);
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        hf::pro7_sidecar::Pro7ShadowHeadRspHdr r_hdr{};
+        std::memcpy(&r_hdr, qo_slab_ + qo_off, sizeof(r_hdr));
+        if (r_hdr.checksum != hf::pro7_sidecar::splitmix64_hash_56b(&r_hdr) ||
+            r_hdr.seq != cmd.seq ||
+            r_hdr.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (out_logits_f32 && (rsp_flags & hf::pro7_sidecar::kShFlagReturnLogits) != 0u) {
+            if (rsp.payload_bytes < rsp_bytes) {
+                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            const size_t n_out = size_t{n_rows} * candidate_k;
+            const uint8_t* src_l = qo_slab_ + qo_off + sizeof(r_hdr);
+            for (size_t i = 0; i < n_out; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, src_l + i * sizeof(float), sizeof(float));
+                if (!std::isfinite(v)) {
+                    fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                out_logits_f32[i] = v;
+            }
+        }
+        rsp_hdr_out = r_hdr;
+        shadow_head_calls_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Op 16: FoU-B4 closed-loop branch scoring & HARD_SELECT decision (74,048 B req / 256 B rsp).
+    bool fou_b4_branch_decide(
+        const hf::pro7_sidecar::Pro7FouB4Req& req,
+        hf::pro7_sidecar::Pro7FouB4Rsp&       rsp_out,
+        bool                                  check_env_optin = true) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        rsp_out = hf::pro7_sidecar::Pro7FouB4Rsp{};
+        if (check_env_optin && !pro7_optin_env_enabled("NEFON_PRO7_FOU_B4")) {
+            return false;
+        }
+        if (!check_alive_locked() || !supports_fou_b4_locked()) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        // Fail-closed: verify HARD_SELECT only (KILL #7), SplitMix64 header + payload checksums.
+        if (!hf::pro7_sidecar::validate_fou_b4_req(req)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        static_assert(hf::pro7_sidecar::kFouB4ReqBytes <= hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes);
+
+        const uint64_t qo_off = alloc_qo_slot_locked();
+        std::memcpy(qo_slab_ + qo_off, &req, hf::pro7_sidecar::kFouB4ReqBytes);
+
+        hf::pro7_sidecar::Pro7CmdDesc cmd{};
+        cmd.seq = next_seq_++;
+        cmd.payload_offset = qo_off;
+        cmd.payload_bytes = static_cast<uint32_t>(hf::pro7_sidecar::kFouB4ReqBytes);
+        cmd.layer = hf::pro7_sidecar::kLayerAll;
+        cmd.step = ++step_counter_;
+        cmd.n_tokens = hf::pro7_sidecar::kFouB4NumBranches;
+        cmd.past_len = req.hdr.pos;
+        cmd.flags = 0u;
+        cmd.opcode = static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::FouB4BranchScoreAndDecide);
+        cmd.topk = 0u;
+        cmd.aux = req.hdr.alive_mask;
+        cmd.ts_host_ns = now_mono_ns();
+        hf::pro7_sidecar::sign_cmd(cmd);
+
+        hf::pro7_sidecar::Pro7RspDesc rsp{};
+        if (!send_and_wait_locked(cmd, rsp, RttBucket::Query, timeout_ms_)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (rsp.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok) ||
+            rsp.payload_offset != qo_off ||
+            rsp.payload_bytes != hf::pro7_sidecar::kFouB4RspBytes) {
+            record_rpc_error_locked(cmd.opcode, rsp.status, false);
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        hf::pro7_sidecar::Pro7FouB4Rsp wire_rsp{};
+        std::memcpy(&wire_rsp, qo_slab_ + qo_off, sizeof(wire_rsp));
+        if (!hf::pro7_sidecar::validate_fou_b4_rsp(wire_rsp)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        rsp_out = wire_rsp;
+        fou_b4_calls_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Op 17: P7-LiveMem dense FP16 Top-K card probe (d_key in {128, 256}, BOS-strip enforced).
+    bool livemem_probe(
+        const uint16_t*                        query_key_fp16,
+        uint32_t                               d_key,
+        uint32_t                               n_cards,
+        uint32_t                               topk_cards,
+        hf::pro7_sidecar::Pro7LiveMemProbeRsp& rsp_out,
+        uint32_t                               layer_mask = hf::pro7_sidecar::kLiveMemActiveLayerMask,
+        uint32_t                               flags = hf::pro7_sidecar::kLiveMemFlagBosStripped |
+                                                       hf::pro7_sidecar::kLiveMemFlagCosine,
+        bool                                   check_env_optin = true) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        rsp_out = hf::pro7_sidecar::Pro7LiveMemProbeRsp{};
+        if (check_env_optin && !pro7_optin_env_enabled("NEFON_PRO7_LIVEMEM")) {
+            return false;
+        }
+        if (!check_alive_locked() || !supports_livemem_locked()) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (!query_key_fp16) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        hf::pro7_sidecar::Pro7LiveMemProbeReqHdr rh{};
+        rh.n_cards = n_cards;
+        rh.d_key = d_key;
+        rh.layer_mask = layer_mask;
+        rh.topk_cards = topk_cards;
+        rh.flags = flags;
+        rh.n_tombstone_spans = 0u;
+        rh.checksum = hf::pro7_sidecar::splitmix64_hash_56b(&rh);
+        if (!hf::pro7_sidecar::validate_livemem_probe_req_hdr(rh)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        const uint64_t req_bytes = hf::pro7_sidecar::livemem_probe_req_bytes(d_key);
+        const uint64_t qo_off = alloc_qo_slot_locked();
+        uint8_t* dst = qo_slab_ + qo_off;
+        std::memcpy(dst, &rh, sizeof(rh));
+        std::memcpy(dst + sizeof(rh), query_key_fp16, size_t{d_key} * sizeof(uint16_t));
+
+        hf::pro7_sidecar::Pro7CmdDesc cmd{};
+        cmd.seq = next_seq_++;
+        cmd.payload_offset = qo_off;
+        cmd.payload_bytes = static_cast<uint32_t>(req_bytes);
+        cmd.layer = hf::pro7_sidecar::kLayerAll;
+        cmd.step = ++step_counter_;
+        cmd.n_tokens = 1u;
+        cmd.past_len = n_cards;
+        cmd.flags = flags;
+        cmd.opcode = static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::LiveMemKeyScan);
+        cmd.topk = static_cast<uint16_t>(topk_cards);
+        cmd.aux = d_key;
+        cmd.ts_host_ns = now_mono_ns();
+        hf::pro7_sidecar::sign_cmd(cmd);
+
+        hf::pro7_sidecar::Pro7RspDesc rsp{};
+        if (!send_and_wait_locked(cmd, rsp, RttBucket::Query, timeout_ms_)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (rsp.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok) ||
+            rsp.payload_offset != qo_off ||
+            rsp.payload_bytes != sizeof(hf::pro7_sidecar::Pro7LiveMemProbeRsp)) {
+            record_rpc_error_locked(cmd.opcode, rsp.status, false);
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        hf::pro7_sidecar::Pro7LiveMemProbeRsp wire_rsp{};
+        std::memcpy(&wire_rsp, qo_slab_ + qo_off, sizeof(wire_rsp));
+        if (!hf::pro7_sidecar::validate_livemem_probe_rsp(wire_rsp) || wire_rsp.seq != cmd.seq) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        rsp_out = wire_rsp;
+        livemem_probe_calls_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Op 18: P7-LiveMem / MemCards 3.0 & 5L Repo-KV Slab Online-LSE side-band attention
+    // (0 B XTX CoW prefix-cache mutation, BOS-strip enforced, optional BC/BD Age-0 Tombstone).
+    bool livemem_attn(
+        uint32_t                                        layer_qo,
+        uint32_t                                        M,
+        const float*                                    query_f32,
+        const hf::pro7_sidecar::Pro7LiveMemCardSpan*    spans,
+        uint32_t                                        n_cards,
+        float*                                          out_o_f32,
+        float*                                          out_lse_f32,
+        float                                           eta = 0.0f,
+        float                                           beta_bias = 0.0f,
+        uint32_t                                        flags = hf::pro7_sidecar::kLiveMemFlagBosStripped,
+        const hf::pro7_sidecar::Pro7BcbdTombstoneOverlay* tombstone = nullptr,
+        uint32_t                                        n_tombstone_spans = 0u,
+        uint32_t                                        kv_flags = hf::pro7_sidecar::kPro7FlagEden,
+        bool                                            check_env_optin = true) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (check_env_optin && !pro7_optin_env_enabled("NEFON_PRO7_LIVEMEM")) {
+            return false;
+        }
+        if (!check_alive_locked() || !supports_livemem_locked()) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (!query_f32 || !spans || !out_o_f32 || !out_lse_f32 ||
+            n_cards == 0u || n_cards > hf::pro7_sidecar::kLiveMemMaxTopKCards) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        uint32_t total_tok = 0u;
+        for (uint32_t i = 0u; i < n_cards; ++i) {
+            if ((spans[i].flags & hf::pro7_sidecar::kLiveMemFlagBosStripped) == 0u) {
+                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            total_tok += spans[i].tok_len;
+        }
+        const bool has_tomb = (tombstone != nullptr) && (n_tombstone_spans > 0u);
+        uint32_t eff_flags = flags;
+        if (has_tomb) eff_flags |= hf::pro7_sidecar::kLiveMemFlagBcbdTombstone;
+        else eff_flags &= ~hf::pro7_sidecar::kLiveMemFlagBcbdTombstone;
+
+        hf::pro7_sidecar::Pro7LiveMemAttnReqHdr rh{};
+        rh.n_tokens = M;
+        rh.n_cards = n_cards;
+        rh.total_card_tokens = total_tok;
+        rh.layer_qo = layer_qo;
+        rh.flags = eff_flags;
+        rh.eta = eta;
+        rh.beta_bias = beta_bias;
+        rh.n_tombstone_spans = has_tomb ? n_tombstone_spans : 0u;
+        rh.kv_flags = kv_flags;
+        rh.checksum = hf::pro7_sidecar::splitmix64_hash_56b(&rh);
+        if (!hf::pro7_sidecar::validate_livemem_attn_req_hdr(rh)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        const uint64_t req_bytes = hf::pro7_sidecar::livemem_attn_req_bytes(M, has_tomb);
+        const uint64_t rsp_bytes = hf::pro7_sidecar::decode_rsp_bytes(M);
+        if (req_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes ||
+            rsp_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        const uint64_t qo_off = alloc_qo_slot_locked();
+        uint8_t* dst = qo_slab_ + qo_off;
+        std::memcpy(dst, &rh, sizeof(rh));
+        dst += sizeof(rh);
+        std::array<hf::pro7_sidecar::Pro7LiveMemCardSpan, hf::pro7_sidecar::kLiveMemMaxTopKCards> padded_spans{};
+        for (uint32_t i = 0u; i < n_cards; ++i) padded_spans[i] = spans[i];
+        std::memcpy(dst, padded_spans.data(), sizeof(padded_spans));
+        dst += sizeof(padded_spans);
+        if (has_tomb) {
+            std::memcpy(dst, tombstone, sizeof(*tombstone));
+            dst += sizeof(*tombstone);
+        }
+        const size_t q_elems = size_t{M} * hf::pro7_sidecar::kQHeads * hf::pro7_sidecar::kHeadDim;
+        for (size_t i = 0; i < q_elems; ++i) {
+            const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(query_f32[i]);
+            std::memcpy(dst + i * sizeof(uint16_t), &h, sizeof(uint16_t));
+        }
+
+        hf::pro7_sidecar::Pro7CmdDesc cmd{};
+        cmd.seq = next_seq_++;
+        cmd.payload_offset = qo_off;
+        cmd.payload_bytes = static_cast<uint32_t>(req_bytes);
+        cmd.layer = layer_qo;
+        cmd.step = ++step_counter_;
+        cmd.n_tokens = M;
+        cmd.past_len = total_tok;
+        cmd.flags = eff_flags;
+        cmd.opcode = static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::LiveMemSidebandLse);
+        cmd.topk = static_cast<uint16_t>(std::min<uint32_t>(total_tok, hf::pro7_sidecar::kMaxTopK));
+        cmd.aux = n_cards;
+        cmd.ts_host_ns = now_mono_ns();
+        hf::pro7_sidecar::sign_cmd(cmd);
+
+        hf::pro7_sidecar::Pro7RspDesc rsp{};
+        if (!send_and_wait_locked(cmd, rsp, RttBucket::Query, timeout_ms_)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (rsp.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok) ||
+            rsp.payload_offset != qo_off ||
+            rsp.payload_bytes != static_cast<uint32_t>(rsp_bytes)) {
+            record_rpc_error_locked(cmd.opcode, rsp.status, false);
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (!unpack_qo_response_locked(qo_off, M, out_o_f32, out_lse_f32)) {
+            return false;
+        }
+        livemem_attn_calls_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
     hf::pro7_sidecar::Pro7SlotPartitionPlan slot_plan() const noexcept {
         return hf::pro7_sidecar::Pro7SlotPartitionPlan::build(
             max_tokens_.load(std::memory_order_relaxed),
@@ -1186,16 +1725,8 @@ public:
         s.remote_calls = calls;
         s.remote_timeouts = remote_timeouts_.load(std::memory_order_relaxed);
         s.fallback_count = fallback_count_.load(std::memory_order_relaxed);
-        const uint64_t qcalls = query_calls_.load(std::memory_order_relaxed);
-        const uint64_t sum_q_ns = sum_rtt_ns_.load(std::memory_order_relaxed);
-        const uint64_t acalls = append_calls_.load(std::memory_order_relaxed);
-        const uint64_t sum_a_ns = sum_append_rtt_ns_.load(std::memory_order_relaxed);
-        s.query_calls = qcalls;
-        s.avg_query_rtt_us = (qcalls > 0u) ? (static_cast<double>(sum_q_ns) * 1.0e-3 / static_cast<double>(qcalls)) : 0.0;
-        s.append_calls = acalls;
+        rtt_.snapshot(s);
         s.append_tokens = append_tokens_.load(std::memory_order_relaxed);
-        s.avg_append_rtt_us = (acalls > 0u) ? (static_cast<double>(sum_a_ns) * 1.0e-3 / static_cast<double>(acalls)) : 0.0;
-        s.avg_rtt_us = (qcalls > 0u) ? s.avg_query_rtt_us : s.avg_append_rtt_us;
         s.max_tokens = max_tokens_.load(std::memory_order_relaxed);
         s.k_pro = k_pro_.load(std::memory_order_relaxed);
         s.reconnect_count = reconnect_count_.load(std::memory_order_relaxed);
@@ -1207,6 +1738,10 @@ public:
         s.last_error_opcode = last_error_opcode_.load(std::memory_order_relaxed);
         s.last_error_status = last_error_status_.load(std::memory_order_relaxed);
         s.last_error_timed_out = last_error_timed_out_.load(std::memory_order_relaxed);
+        s.shadow_head_calls = shadow_head_calls_.load(std::memory_order_relaxed);
+        s.fou_b4_calls = fou_b4_calls_.load(std::memory_order_relaxed);
+        s.livemem_probe_calls = livemem_probe_calls_.load(std::memory_order_relaxed);
+        s.livemem_attn_calls = livemem_attn_calls_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -1215,7 +1750,6 @@ public:
     }
 
 private:
-    enum class RttBucket : uint8_t { Handshake = 0, Control = 1, Query = 2, Append = 3 };
 
     bool supports_multi_slot_locked() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapMultiSlot) != 0u;
@@ -1225,6 +1759,15 @@ private:
     }
     bool supports_prefill_offload_locked() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapPrefillOffload) != 0u;
+    }
+    bool supports_shadow_head_locked() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapShadowHead) != 0u;
+    }
+    bool supports_fou_b4_locked() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapFouB4) != 0u;
+    }
+    bool supports_livemem_locked() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapLiveMem) != 0u;
     }
 
     void record_rpc_error_locked(uint32_t opcode, uint32_t status, bool timed_out) noexcept {
@@ -1445,15 +1988,9 @@ private:
             }
             tmp_lse[i] = is_empty_lse(v) ? -std::numeric_limits<float>::infinity() : v;
         }
-        for (size_t i = 0; i < q_attn_elems; ++i) {
-            uint16_t h = 0u;
-            std::memcpy(&h, src_o + i * sizeof(uint16_t), sizeof(uint16_t));
-            const float f = hf::pro7_sidecar::pro7_fp16_to_f32(h);
-            if (!std::isfinite(f)) {
-                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
-                return false;
-            }
-            out_o_f32[i] = f;
+        if (!fp16_to_f32_bulk_checked(out_o_f32, src_o, q_attn_elems)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
         }
         std::memcpy(out_lse_f32, tmp_lse.data(), lse_elems * sizeof(float));
         return true;
@@ -1499,10 +2036,7 @@ private:
         uint8_t* dst_qa = qo_slab_ + qo_off;
         const size_t q_attn_elems =
             static_cast<size_t>(M) * hf::pro7_sidecar::kQHeads * hf::pro7_sidecar::kHeadDim;
-        for (size_t i = 0; i < q_attn_elems; ++i) {
-            const uint16_t h = hf::pro7_sidecar::pro7_f32_to_fp16(query_f32[i]);
-            std::memcpy(dst_qa + i * sizeof(uint16_t), &h, sizeof(uint16_t));
-        }
+        f32_to_fp16_bulk(dst_qa, query_f32, q_attn_elems);
 
         hf::pro7_sidecar::Pro7CmdDesc cmd{};
         cmd.seq = next_seq_++;
@@ -1521,7 +2055,7 @@ private:
         hf::pro7_sidecar::sign_cmd(cmd);
 
         hf::pro7_sidecar::Pro7RspDesc rsp{};
-        if (!send_and_wait_locked(cmd, rsp, RttBucket::Query, timeout_ms_)) {
+        if (!send_and_wait_locked(cmd, rsp, RttBucket::Rolm, timeout_ms_)) {
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -1639,17 +2173,9 @@ private:
                 const auto t1 = std::chrono::steady_clock::now();
                 const uint64_t ns = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-                if (bucket == RttBucket::Query) {
-                    sum_rtt_ns_.fetch_add(ns, std::memory_order_relaxed);
-                    query_calls_.fetch_add(1u, std::memory_order_relaxed);
+                rtt_.record(bucket, ns);
+                if (bucket != RttBucket::Handshake)
                     remote_calls_.fetch_add(1u, std::memory_order_relaxed);
-                } else if (bucket == RttBucket::Append) {
-                    sum_append_rtt_ns_.fetch_add(ns, std::memory_order_relaxed);
-                    append_calls_.fetch_add(1u, std::memory_order_relaxed);
-                    remote_calls_.fetch_add(1u, std::memory_order_relaxed);
-                } else if (bucket == RttBucket::Control) {
-                    remote_calls_.fetch_add(1u, std::memory_order_relaxed);
-                }
                 rsp_out = r;
                 return true;
             }
@@ -1715,11 +2241,8 @@ private:
     std::atomic<uint64_t> remote_calls_{0};
     std::atomic<uint64_t> remote_timeouts_{0};
     std::atomic<uint64_t> fallback_count_{0};
-    std::atomic<uint64_t> sum_rtt_ns_{0};
-    std::atomic<uint64_t> query_calls_{0};
-    std::atomic<uint64_t> append_calls_{0};
+    Pro7RttCounters rtt_;
     std::atomic<uint64_t> append_tokens_{0};
-    std::atomic<uint64_t> sum_append_rtt_ns_{0};
     std::atomic<uint64_t> reconnect_count_{0};
     std::atomic<uint32_t> num_slots_{1};
     std::atomic<uint64_t> slot_stride_{0};
@@ -1730,6 +2253,10 @@ private:
     std::atomic<uint32_t> last_error_opcode_{0};
     std::atomic<uint32_t> last_error_status_{0};
     std::atomic<bool>     last_error_timed_out_{false};
+    std::atomic<uint64_t> shadow_head_calls_{0};
+    std::atomic<uint64_t> fou_b4_calls_{0};
+    std::atomic<uint64_t> livemem_probe_calls_{0};
+    std::atomic<uint64_t> livemem_attn_calls_{0};
 
     int                                         fd_ = -1;
     uint8_t*                                    shm_ptr_ = nullptr;

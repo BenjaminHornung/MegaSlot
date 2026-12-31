@@ -4161,6 +4161,22 @@ void test_exl3_half_bit_format_cpu() {
 }
 
 void test_turbochip_v3_gate_and_registry_cpu() {
+    hf::nemochonk::BatchMtpDraftCtrl ctrl{};
+    ctrl.dig_cap = 2048;
+    ctrl.dig_sink = 256;
+    ctrl.slot_phys_base[0] = 3 * 2048;
+    ctrl.set_dig_row(0, 2047, false);
+    ctrl.set_dig_row(1, 17, true);
+    check(ctrl.write_pos[0] == 8191 && ctrl.write_pos[1] == -1, "DIG suppresses idle writes");
+    ctrl.set_dig_row(0, ctrl.dig_pos[0] + 1, false);
+    check(ctrl.write_pos[0] == 6400 && ctrl.row_lens[0] == 2048 &&
+          ctrl.row_last_pos[0] == 2047 && ctrl.suffix_lens[0] == 2049 &&
+          ctrl.dig_pos[0] == 2048, "DIG wraps after sink while absolute guard cursor advances");
+    ctrl.set_dig_row(0, 2048 + 65 * 1792 + 7, false);
+    check(ctrl.write_pos[0] == 6407 && ctrl.dig_pos[1] == 17, "DIG multi-wrap preserves sibling");
+    ctrl.dig_sink = 0;
+    ctrl.set_dig_row(0, 4096, false);
+    check(ctrl.write_pos[0] == 6144, "DIG zero sink wraps to slot base");
     using hf::nemochonk::TurboV3DraftCtrl;
     using hf::nemochonk::turbo_v3_gate_step_decision;
     static_assert(sizeof(TurboV3DraftCtrl) == 128);

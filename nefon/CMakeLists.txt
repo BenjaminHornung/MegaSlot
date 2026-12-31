@@ -2575,6 +2575,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w106_t12_sse_keepalive_loop_cpu COMMAND test_w106_t12_sse_keepalive_loop_cpu)
 
+    # CPU-only: Wave-109 Opus mutated-suffix / short-motif content loop-breaker (Prong 5).
+    add_executable(test_w109_mutated_suffix_loop_cpu tests/test_w109_mutated_suffix_loop_cpu.cpp)
+    target_link_libraries(test_w109_mutated_suffix_loop_cpu PRIVATE nefon_core Threads::Threads)
+    target_include_directories(test_w109_mutated_suffix_loop_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w109_mutated_suffix_loop_cpu COMMAND test_w109_mutated_suffix_loop_cpu ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
     # CPU-only: Wave-107 Track 1 (B=4 persistent_mode batching + transactional tool peek).
     add_executable(test_w107_t1_b4_persistent_batch_cpu tests/test_w107_t1_b4_persistent_batch_cpu.cpp)
     target_link_libraries(test_w107_t1_b4_persistent_batch_cpu PRIVATE nefon_core Threads::Threads)

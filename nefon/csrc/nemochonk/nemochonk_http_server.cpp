@@ -3115,6 +3115,10 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       hetero_studio_batch_enabled_(parse_hetero_studio_batch_env() || b4_studio_turbo_enabled_),
       hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_),
       hetero_solo_bypass_enabled_(perf_audit::parse_bool_env(hf::env::get("NEFON_HETERO_SOLO_BYPASS"))),
+      hetero_solo_bypass_coalescer_(hetero_runner_enabled_ && hetero_solo_bypass_enabled_
+          ? auto_route::parse_int_clamped(hf::env::get("NEFON_HETERO_SOLO_BYPASS_COALESCE_US"),
+                                         0, 0, kMaxSoloBypassCoalesceUs)
+          : 0),
       reasoning_restore_cache_enabled_(turn_anchor::reasoning_restore_cache_env_enabled())
 {
     reasoning_restore_cache_.set_enabled(reasoning_restore_cache_enabled_);
@@ -3223,6 +3227,8 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     }
     memcard_top_k_ = auto_route::parse_int_clamped(hf::env::get("NEFON_MEMCARD_TOP_K"), 3, 0, 8);
     memcard_max_chars_ = auto_route::parse_int_clamped(hf::env::get("NEFON_MEMCARD_MAX_CHARS"), 1800, 256, 8192);
+    memcard_skip_effort_none_ = auto_route::parse_bool_flag(hf::env::get("NEFON_MEMCARD_SKIP_EFFORT_NONE"), true);
+    step0_empty_eos_guard_enabled_ = auto_route::parse_bool_flag(hf::env::get("NEFON_STEP0_EMPTY_EOS_GUARD"), true);
     if (!memcard_index_path_.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
         std::string mc_err;
@@ -4533,15 +4539,20 @@ NemoChonkHttpServer::collect_queued_snapshot() const {
     return out;
 }
 
-bool NemoChonkHttpServer::can_bypass_hetero_for_solo() const {
+bool NemoChonkHttpServer::can_bypass_hetero_for_solo() {
     if (!hetero_solo_bypass_enabled_) return false;
-    std::shared_ptr<HeteroBatchRunner> runner;
-    {
-        std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
-        runner = hetero_runner_;
-        if (!runner) return should_bypass_hetero_for_solo(true, 0, 0, in_flight_generation_requests_.load());
-    }
-    return runner->can_bypass_for_solo(in_flight_generation_requests_);
+    const auto is_idle = [this] {
+        std::shared_ptr<HeteroBatchRunner> runner;
+        {
+            std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+            runner = hetero_runner_;
+            if (!runner) return should_bypass_hetero_for_solo(true, 0, 0, in_flight_generation_requests_.load());
+        }
+        return runner->can_bypass_for_solo(in_flight_generation_requests_);
+    };
+    if (!is_idle()) return false;
+    auto& coalescer = hetero_solo_bypass_coalescer_;
+    return !coalescer.enabled() || (coalescer.remains_solo(in_flight_generation_requests_) && is_idle());
 }
 
 bool NemoChonkHttpServer::try_run_hetero_generation(
@@ -4828,6 +4839,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         !params.response_format.active() && resolve_content_loop_guard_from_env();
     const bool content_loop_ws_norm_enabled =
         content_loop_guard_enabled && resolve_content_loop_ws_norm_from_env();
+    const bool content_loop_mutated_suffix_enabled =
+        content_loop_guard_enabled && resolve_content_loop_mutated_suffix_from_env();
     PersistentContentLoopGuard content_loop_guard;
     PersistentContentLoopGuard think_loop_guard;
     think_loop_guard.allow_tool_call_latch = false;
@@ -4837,6 +4850,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (content_loop_guard_enabled) {
         content_loop_guard.allow_tool_call_latch = has_tools;
         content_loop_guard.ws_norm_enabled = content_loop_ws_norm_enabled;
+        content_loop_guard.mutated_suffix_enabled = content_loop_mutated_suffix_enabled;
         if (!params.prefill_forced_prefix.empty() || !params.forced_after_think.empty()) {
             content_loop_guard.note_tool_call_started();
         }
@@ -5066,6 +5080,9 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             if (content_loop_guard.ws_norm_hard_stop()) {
                 content_loop_guard.last_trigger = ContentLoopTrigger::WsNormalized;
                 loop_hit = true;
+            } else if (content_loop_guard.mutated_suffix_hard_stop()) {
+                content_loop_guard.last_trigger = ContentLoopTrigger::MutatedSuffix;
+                loop_hit = true;
             } else if (content_loop_guard.prompt_echo_hard_stop() && !content_loop_guard.tool_call_active) {
                 content_loop_guard.last_trigger = ContentLoopTrigger::PromptEcho;
                 loop_hit = true;
@@ -5074,12 +5091,25 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
                 loop_hit = content_loop_guard.check(content_tail);
             }
             if (loop_hit) {
+                const bool is_mutated_suffix =
+                    (content_loop_guard.last_trigger == ContentLoopTrigger::MutatedSuffix);
                 const bool is_ws_norm =
-                    (content_loop_guard.last_trigger == ContentLoopTrigger::WsNormalized);
+                    (content_loop_guard.last_trigger == ContentLoopTrigger::WsNormalized) || is_mutated_suffix;
                 const std::string trig = content_loop_trigger_reason(content_loop_guard.last_trigger);
                 res.loop_stop_reason = trig.empty() ? std::string("content_loop:exact") : trig;
                 res.finish_reason = is_ws_norm ? "stop" : "length";
-                if (is_ws_norm) {
+                if (is_mutated_suffix) {
+                    std::fprintf(stderr,
+                                 "[nemochonk][loop-guard] hard-aborted mutated-suffix loop "
+                                 "(rid=%llu, kind=%s, period=%d, repeats=%d, div_permille=%d, in_tool_call=%d)\n",
+                                 static_cast<unsigned long long>(rid),
+                                 content_loop_guard.mutated_suffix_kind() == 1 ? "motif_streak" : "ngram4_diversity",
+                                 content_loop_guard.mutated_suffix_period(),
+                                 content_loop_guard.mutated_suffix_repeats(),
+                                 content_loop_guard.mutated_suffix_diversity_permille(),
+                                 content_loop_guard.tool_call_active ? 1 : 0);
+                    std::fflush(stderr);
+                } else if (is_ws_norm) {
                     std::fprintf(stderr,
                                  "[nemochonk][loop-guard] hard-aborted normalized answer loop "
                                  "(rid=%llu, period=%d, norm_bytes=%d, in_tool_call=%d)\n",
@@ -5092,7 +5122,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
                 if (live_turn_seq > 0) {
                     live_monitor_.record_loop_guard(
                         live_turn_seq, res.loop_stop_reason,
-                        is_ws_norm ? "hard-aborted normalized answer loop" : "",
+                        is_mutated_suffix ? "hard-aborted mutated-suffix loop"
+                                          : (is_ws_norm ? "hard-aborted normalized answer loop" : ""),
                         /*alert=*/true);
                 }
                 consumer_forced_reason = true;
@@ -6187,6 +6218,58 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         !(params.return_logprobs && has_pending_logprob)) {
         capture_pending_deepconf_logits(next_tok, prefill_host_logits);
     }
+    // Wave-109 Track D: rescue rare step-0 <EOS> misfire (e.g. effort=none + XML notes)
+    // so valid non-tool requests never return completion_tokens=0, content="", finish_reason="stop".
+    // Zero overhead in the normal path where next_tok != eos_token_id.
+    if (should_guard_step0_empty_eos(
+            step0_empty_eos_guard_enabled_,
+            next_tok,
+            tok_.eos_token_id(),
+            has_tools,
+            rag.has_grammar(),
+            params.max_tokens,
+            params.stop_sequences)) {
+        int64_t alt = -1;
+        const int32_t eos32 = static_cast<int32_t>(tok_.eos_token_id());
+        if ((got_prefill_logits || live_exact_reuse) && prefill_host_logits != nullptr) {
+            alt = static_cast<int64_t>(sample_logits(
+                prefill_host_logits, V, params, res.gen_ids, rng_state,
+                eos32, banned_tok));
+            if (alt >= 0 && alt != tok_.eos_token_id() && !tok_.is_stop_token(alt)) {
+                next_tok = alt;
+                capture_pending_logprob(next_tok, prefill_host_logits);
+            }
+        } else if (suf_len > 0 && !live_exact_reuse) {
+            NemoChonkSampleParams sp_eos = make_sample_params(false, 0, 0);
+            std::vector<int32_t> eos_bias_ids;
+            std::vector<float> eos_bias_vals;
+            if (sp_eos.num_logit_bias > 0 && sp_eos.logit_bias_ids && sp_eos.logit_bias_vals) {
+                eos_bias_ids.assign(
+                    sp_eos.logit_bias_ids, sp_eos.logit_bias_ids + sp_eos.num_logit_bias);
+                eos_bias_vals.assign(
+                    sp_eos.logit_bias_vals, sp_eos.logit_bias_vals + sp_eos.num_logit_bias);
+            }
+            eos_bias_ids.push_back(eos32);
+            eos_bias_vals.push_back(-1.0e9f);
+            sp_eos.logit_bias_ids = eos_bias_ids.data();
+            sp_eos.logit_bias_vals = eos_bias_vals.data();
+            sp_eos.num_logit_bias = static_cast<int>(eos_bias_ids.size());
+            alt = static_cast<int64_t>(engine_.sample_last_logits_gpu(sp_eos));
+            if (alt >= 0 && alt != tok_.eos_token_id() && !tok_.is_stop_token(alt)) {
+                next_tok = alt;
+            }
+        }
+        if (next_tok != tok_.eos_token_id()) {
+            std::fprintf(stderr,
+                "[NemoChonkServer] Wave-109 step0-empty-eos guard rescued rid=%llu eos=%lld -> tok=%lld (effort=%s, lora=%s)\n",
+                static_cast<unsigned long long>(rid),
+                static_cast<long long>(tok_.eos_token_id()),
+                static_cast<long long>(next_tok),
+                params.effective_reasoning_effort.c_str(),
+                params.lora_adapter.c_str());
+            std::fflush(stderr);
+        }
+    }
 
     telemetry_.mark_prefill_done(actual_reused, 1);
     if (live_turn_seq > 0) {
@@ -6302,10 +6385,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         !rag.has_grammar() && resolve_content_loop_guard_from_env();
     const bool content_loop_ws_norm_enabled =
         content_loop_guard_enabled && resolve_content_loop_ws_norm_from_env();
+    const bool content_loop_mutated_suffix_enabled =
+        content_loop_guard_enabled && resolve_content_loop_mutated_suffix_from_env();
     PersistentContentLoopGuard content_loop_guard;
     if (content_loop_guard_enabled) {
         content_loop_guard.allow_tool_call_latch = has_tools;
         content_loop_guard.ws_norm_enabled = content_loop_ws_norm_enabled;
+        content_loop_guard.mutated_suffix_enabled = content_loop_mutated_suffix_enabled;
         if (!params.prefill_forced_prefix.empty() || !params.forced_after_think.empty()) {
             content_loop_guard.note_tool_call_started();
         }
@@ -6806,6 +6892,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             if (content_loop_guard.ws_norm_hard_stop()) {
                 content_loop_guard.last_trigger = ContentLoopTrigger::WsNormalized;
                 loop_hit = true;
+            } else if (content_loop_guard.mutated_suffix_hard_stop()) {
+                content_loop_guard.last_trigger = ContentLoopTrigger::MutatedSuffix;
+                loop_hit = true;
             } else if (content_loop_guard.prompt_echo_hard_stop() && !content_loop_guard.tool_call_active) {
                 content_loop_guard.last_trigger = ContentLoopTrigger::PromptEcho;
                 loop_hit = true;
@@ -6814,15 +6903,28 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 loop_hit = content_loop_guard.check(content_tail);
             }
             if (loop_hit) {
+                const bool is_mutated_suffix =
+                    (content_loop_guard.last_trigger == ContentLoopTrigger::MutatedSuffix);
                 const bool is_ws_norm =
-                    (content_loop_guard.last_trigger == ContentLoopTrigger::WsNormalized);
+                    (content_loop_guard.last_trigger == ContentLoopTrigger::WsNormalized) || is_mutated_suffix;
                 const std::string trig = content_loop_trigger_reason(content_loop_guard.last_trigger);
                 res.loop_stop_reason = trig.empty() ? std::string("content_loop:exact") : trig;
                 if (persistent_enabled && persistent_ctrl.stop_reason.empty()) {
                     persistent_ctrl.stop_reason = res.loop_stop_reason;
                 }
                 res.finish_reason = is_ws_norm ? "stop" : "length";
-                if (is_ws_norm) {
+                if (is_mutated_suffix) {
+                    std::fprintf(stderr,
+                                 "[nemochonk][loop-guard] hard-aborted mutated-suffix loop "
+                                 "(rid=%llu, kind=%s, period=%d, repeats=%d, div_permille=%d, in_tool_call=%d)\n",
+                                 static_cast<unsigned long long>(rid),
+                                 content_loop_guard.mutated_suffix_kind() == 1 ? "motif_streak" : "ngram4_diversity",
+                                 content_loop_guard.mutated_suffix_period(),
+                                 content_loop_guard.mutated_suffix_repeats(),
+                                 content_loop_guard.mutated_suffix_diversity_permille(),
+                                 content_loop_guard.tool_call_active ? 1 : 0);
+                    std::fflush(stderr);
+                } else if (is_ws_norm) {
                     std::fprintf(stderr,
                                  "[nemochonk][loop-guard] hard-aborted normalized answer loop "
                                  "(rid=%llu, period=%d, norm_bytes=%d, in_tool_call=%d)\n",
@@ -6835,7 +6937,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (live_turn_seq > 0) {
                     live_monitor_.record_loop_guard(
                         live_turn_seq, res.loop_stop_reason,
-                        is_ws_norm ? "hard-aborted normalized answer loop" : "",
+                        is_mutated_suffix ? "hard-aborted mutated-suffix loop"
+                                          : (is_ws_norm ? "hard-aborted normalized answer loop" : ""),
                         /*alert=*/true);
                 }
                 return false;
@@ -9308,14 +9411,29 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             if (step_spec_grammar) {
                 // Rows behind an illegal draft can never be accepted. dk == 0 falls through to the M=1 grammar step.
                 dk = engine_.can_verify_masked(dk) ? rag.legal_draft_prefix(draft_buf, dk) : 0;
-                if (bp1s_real_exec_used_this_step && dk < bp1s_min_skip_) {
+            }
+            // W109-E: clamp BP-1S real-exec plan (and linked GSP counters) after BOTH barrier and
+            // grammar trimming so non-grammar barrier trims never leave stale l_skip/m_unc/total_m.
+            if (bp1s_real_exec_used_this_step) {
+                if (dk < bp1s_min_skip_) {
                     bp1s_real_exec_used_this_step = false;
                     bp1s_real_exec_plan_step.active = false;
-                } else if (bp1s_real_exec_used_this_step) {
+                    if (gsp_used_this_step &&
+                        bp1s_real_exec_plan_step.source == hf::nemochonk::bp1s::Bp1sSkipSource::GrammarForced) {
+                        gsp_used_this_step = false;
+                        gsp_n_forced = 0;
+                        gsp_n_free = 0;
+                    }
+                } else {
                     bp1s_real_exec_plan_step.l_skip = std::min(bp1s_real_exec_plan_step.l_skip, dk);
                     bp1s_real_exec_plan_step.m_unc = dk - bp1s_real_exec_plan_step.l_skip;
                     bp1s_real_exec_plan_step.total_k = dk;
                     bp1s_real_exec_plan_step.total_m = 1 + dk;
+                    if (gsp_used_this_step &&
+                        bp1s_real_exec_plan_step.source == hf::nemochonk::bp1s::Bp1sSkipSource::GrammarForced) {
+                        gsp_n_forced = bp1s_real_exec_plan_step.l_skip;
+                        gsp_n_free = bp1s_real_exec_plan_step.m_unc;
+                    }
                 }
             }
 
@@ -12294,6 +12412,11 @@ void NemoChonkHttpServer::run() {
                 {"host_mapped_mib", std::round(vs.host_mapped_bytes / 104857.6) / 10.0}
             }},
             {"has_mtp", engine_.has_mtp()},
+            {"kv_mirror_rows", engine_.kv_mirror_rows()},
+            {"v4_allow_macro", engine_.v4_allow_macro()},
+            {"v4_macro_rtr_ro_enabled", engine_.v4_macro_rtr_ro_enabled()},
+            {"v4_macro_rtr_ro_active", engine_.v4_macro_rtr_ro_active()},
+            {"v4_macro_scratch_rows", engine_.v4_macro_scratch_rows()},
             {"v4_macro_enable_high", engine_.v4_macro_enable_high()},
             {"v4_macro_tau", engine_.v4_macro_tau()},
             {"v4_macro_tau_high", engine_.v4_macro_tau_high()},
@@ -12301,6 +12424,11 @@ void NemoChonkHttpServer::run() {
             {"v4_macro_tau_persistent", engine_.v4_macro_tau_persistent()},
             {"v4_macro_r2_checked", engine_.v4_macro_r2_checked()},
             {"v4_macro_r2_launches", engine_.v4_macro_r2_launches()},
+            {"v4_macro_r2_skipped_inactive", engine_.v4_macro_r2_skipped_inactive()},
+            {"v4_macro_r2_skipped_effort", engine_.v4_macro_r2_skipped_effort()},
+            {"v4_macro_r2_skipped_m_cap", engine_.v4_macro_r2_skipped_m_cap()},
+            {"v4_macro_r2_skipped_nongraph", engine_.v4_macro_r2_skipped_nongraph()},
+            {"v4_macro_r2_batch_steps", engine_.v4_macro_r2_batch_steps()},
             {"mtp_draft_k", mtp_draft_k_},
             {"verify_k_max", engine_.verify_k_max()},
             {"verify_capacity", engine_.verify_capacity()},
@@ -12697,7 +12825,13 @@ void NemoChonkHttpServer::run() {
                     {"remote_timeouts", p7.remote_timeouts},
                     {"fallback_count", p7.fallback_count},
                     {"reconnect_count", p7.reconnect_count},
-                    {"avg_rtt_us", p7.avg_rtt_us}
+                    {"avg_rtt_us", p7.avg_rtt_us},
+                    {"decode_rtt_us", p7.decode_rtt_us},
+                    {"decode_calls", p7.decode_calls},
+                    {"append_rtt_us", p7.append_rtt_us},
+                    {"append_calls", p7.append_calls},
+                    {"rolm_rtt_us", p7.rolm_rtt_us},
+                    {"rolm_calls", p7.rolm_calls}
                 };
             }()},
             {"sprt_backtrack", {
@@ -13926,7 +14060,8 @@ void NemoChonkHttpServer::run() {
     // POST /v1/chat/completions (OpenAI-Compatible Streaming & Non-Streaming)
     // =========================================================================
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
-        auto generation_guard = std::make_shared<GenerationRequestGuard>(in_flight_generation_requests_);
+        auto generation_guard = std::make_shared<GenerationRequestGuard>(
+            in_flight_generation_requests_, hetero_solo_bypass_coalescer_);
         const uint64_t rid = ++req_count_;
         nlohmann::json body;
         try {
@@ -13965,10 +14100,15 @@ void NemoChonkHttpServer::run() {
         const nlohmann::json messages = body.value("messages", nlohmann::json::array());
         const nlohmann::json tools = body.value("tools", nlohmann::json::array());
 
-        const bool mc_hdr_off = auto_route::is_memcards_disabled_header(req.get_header_value("X-MegaSlot-MemCards"));
+        const std::string mc_hdr_raw = req.get_header_value("X-MegaSlot-MemCards");
+        const bool mc_hdr_off = auto_route::is_memcards_disabled_header(mc_hdr_raw);
+        const bool mc_effort_none_skip = should_skip_memcards_for_effort(
+            memcard_skip_effort_none_,
+            peek_request_effort_is_none(body, rt_cfg_.load()->default_effort, /*is_anthropic=*/false),
+            mc_hdr_raw);
         const bool want_first_user =
             (lora_auto_route_enabled_ && pinned_lora().empty() && std::strcmp(req_lora_origin, "none") == 0) ||
-            (!memcard_index_.empty() && memcard_top_k_ > 0 && !mc_hdr_off);
+            (!memcard_index_.empty() && memcard_top_k_ > 0 && !mc_hdr_off && !mc_effort_none_skip);
         const std::string first_user_text = want_first_user
             ? auto_route::extract_first_substantive_user_text(extract_role_text_pairs(messages))
             : std::string{};
@@ -13988,6 +14128,8 @@ void NemoChonkHttpServer::run() {
         if (!memcard_index_.empty() && memcard_top_k_ > 0 && !mc_hdr_off) {
             if (messages_contain_memcards_tag(messages)) {
                 memcards_hdr = "client-provided";
+            } else if (mc_effort_none_skip) {
+                memcards_hdr = "0 (effort=none)";
             } else if (!first_user_text.empty()) {
                 const auto mc_res = memcard_index_.query_top_k(first_user_text, memcard_top_k_, memcard_max_chars_);
                 if (!mc_res.block.empty()) {
@@ -14968,7 +15110,8 @@ void NemoChonkHttpServer::run() {
     });
 
     svr.Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
-        auto generation_guard = std::make_shared<GenerationRequestGuard>(in_flight_generation_requests_);
+        auto generation_guard = std::make_shared<GenerationRequestGuard>(
+            in_flight_generation_requests_, hetero_solo_bypass_coalescer_);
         const uint64_t rid = ++req_count_;
         nlohmann::json body;
         try {
@@ -15010,10 +15153,15 @@ void NemoChonkHttpServer::run() {
         preserve_anthropic_tool_input_order(req.body, o_msgs);
         const AnthropicCacheControlInfo cc_info = extract_anthropic_cache_control(body, msg_breaks);
 
-        const bool anth_mc_hdr_off = auto_route::is_memcards_disabled_header(req.get_header_value("X-MegaSlot-MemCards"));
+        const std::string anth_mc_hdr_raw = req.get_header_value("X-MegaSlot-MemCards");
+        const bool anth_mc_hdr_off = auto_route::is_memcards_disabled_header(anth_mc_hdr_raw);
+        const bool anth_mc_effort_none_skip = should_skip_memcards_for_effort(
+            memcard_skip_effort_none_,
+            peek_request_effort_is_none(body, rt_cfg_.load()->default_effort, /*is_anthropic=*/true),
+            anth_mc_hdr_raw);
         const bool anth_want_first_user =
             (lora_auto_route_enabled_ && pinned_lora().empty() && std::strcmp(req_lora_origin, "none") == 0) ||
-            (!memcard_index_.empty() && memcard_top_k_ > 0 && !anth_mc_hdr_off);
+            (!memcard_index_.empty() && memcard_top_k_ > 0 && !anth_mc_hdr_off && !anth_mc_effort_none_skip);
         const std::string anth_first_user_text = anth_want_first_user
             ? auto_route::extract_first_substantive_user_text(extract_role_text_pairs(o_msgs))
             : std::string{};
@@ -15033,6 +15181,8 @@ void NemoChonkHttpServer::run() {
         if (!memcard_index_.empty() && memcard_top_k_ > 0 && !anth_mc_hdr_off) {
             if (messages_contain_memcards_tag(o_msgs)) {
                 anth_memcards_hdr = "client-provided";
+            } else if (anth_mc_effort_none_skip) {
+                anth_memcards_hdr = "0 (effort=none)";
             } else if (!anth_first_user_text.empty()) {
                 const auto mc_res = memcard_index_.query_top_k(anth_first_user_text, memcard_top_k_, memcard_max_chars_);
                 if (!mc_res.block.empty()) {

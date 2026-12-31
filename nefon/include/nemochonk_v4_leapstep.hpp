@@ -21,7 +21,7 @@ namespace hf::nemochonk::v4_leapstep {
 
 inline constexpr const char* kLeapStepSchemaVersion = "leapstep_v4_ridge_v1";
 inline constexpr int kLeapStepDim = 3072;
-inline constexpr int kLeapStepMaxVerifyM = 8;
+inline constexpr int kLeapStepMaxVerifyM = 16;
 inline constexpr size_t kMaxSafetensorsHeaderBytes = 16ULL * 1024ULL * 1024ULL;
 inline constexpr size_t kMaxSafetensorsFileBytes = 256ULL * 1024ULL * 1024ULL;
 

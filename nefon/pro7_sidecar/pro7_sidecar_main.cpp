@@ -157,16 +157,20 @@ void print_pci_amd_devices() {
 }
 
 struct CliArgs {
-    std::string shm_name       = "/dev/shm/megaslot_pro7.shm";
-    uint64_t    max_tokens     = 0;
-    uint32_t    k_pro          = 0;
-    bool        dual_k8v8      = false;
-    bool        zero_copy_shm  = false;
-    bool        no_persistent  = false;
-    bool        rtt_bench      = false;
-    uint32_t    rtt_iters      = 100000u;
-    uint32_t    rtt_warmup     = 10000u;
-    bool        preflight_only = false;
+    std::string shm_name          = "/dev/shm/megaslot_pro7.shm";
+    uint64_t    max_tokens        = 0;
+    uint32_t    k_pro             = 0;
+    bool        dual_k8v8         = false;
+    bool        zero_copy_shm     = false;
+    bool        no_persistent     = false;
+    bool        rtt_bench         = false;
+    uint32_t    rtt_iters         = 100000u;
+    uint32_t    rtt_warmup        = 10000u;
+    bool        preflight_only    = false;
+    // Wave-109 Track C opt-in flags (ALL default OFF -> 0 B extra VRAM when disabled!)
+    bool        enable_shadowhead = false;
+    bool        enable_fou_b4     = false;
+    bool        enable_livemem    = false;
 };
 
 void print_usage(const char* prog) {
@@ -182,6 +186,9 @@ void print_usage(const char* prog) {
         "  --rtt-iters <N>         Measured iterations per RTT sweep (default 100000)\n"
         "  --rtt-warmup <N>        Warmup iterations per RTT sweep (default 10000)\n"
         "  --preflight-only        Passive OS/PCI/env preflight check (0%% GPU, no HIP init)\n"
+        "  --enable-shadowhead     Opt-in Op 12..13 P7-FP16-ShadowHead (default OFF, 0 B VRAM)\n"
+        "  --enable-fou-b4         Opt-in Op 16 FoU-B4 Branch Score & Decide (+0 B HBM2, default OFF)\n"
+        "  --enable-livemem        Opt-in Op 17..18 P7-LiveMem / MemCards 3.0 / 5L Repo-KV Slab (default OFF)\n"
         "  --help                  Show this help\n",
         prog);
 }
@@ -225,6 +232,12 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
             a.rtt_warmup = static_cast<uint32_t>(v);
         } else if (arg == "--preflight-only") {
             a.preflight_only = true;
+        } else if (arg == "--enable-shadowhead") {
+            a.enable_shadowhead = true;
+        } else if (arg == "--enable-fou-b4") {
+            a.enable_fou_b4 = true;
+        } else if (arg == "--enable-livemem") {
+            a.enable_livemem = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             std::exit(0);
@@ -384,11 +397,12 @@ bool alloc_device_state(Pro7DeviceState& st) {
     ok &= alloc(st.d_bar_cnt, 2);
     ok &= alloc(st.d_bar_gen, 1);
     ok &= alloc(st.d_layer_past_len, kDsaLayers);
-    ok &= alloc(st.d_hist, 2u * kPro7GridCtas * kPro7BlockThreads + 1u);
+    ok &= alloc(st.d_hist, 2u * kPro7GridCtas * kPro7RadixMaxBins + 1u);
     ok &= alloc(st.d_topk_ids, kMaxDecodeM * kMaxTopK);
     ok &= alloc(st.d_split_m, kPro7GridCtas * kQHeads);
     ok &= alloc(st.d_split_l, kPro7GridCtas * kQHeads);
     ok &= alloc(st.d_split_o, kPro7GridCtas * kQHeads * kHeadDim);
+    ok &= alloc(st.d_query, decode_req_bytes(kMaxDecodeM) / sizeof(uint16_t));
     ok &= alloc(st.d_skv_alloc, kDsaLayers);
     ok &= alloc(st.d_skv_hits, 1);
     ok &= alloc(st.d_num_slots, 1);
@@ -417,7 +431,7 @@ void free_device_state(Pro7DeviceState& st) noexcept {
     auto f = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     f(st.d_cur_cmd); f(st.d_epoch); f(st.d_bar_cnt); f(st.d_bar_gen);
     f(st.d_layer_past_len); f(st.d_hist); f(st.d_topk_ids);
-    f(st.d_split_m); f(st.d_split_l); f(st.d_split_o);
+    f(st.d_split_m); f(st.d_split_l); f(st.d_split_o); f(st.d_query);
     f(st.d_skv_alloc); f(st.d_skv_hits);
     f(st.d_num_slots); f(st.d_slot_stride); f(st.d_slot_past_len);
     f(st.d_topk_stash_count); f(st.d_topk_stash_gen); f(st.d_topk_stash_m);
@@ -694,11 +708,21 @@ int main(int argc, char** argv) {
     auto* rsp_ring = Pro7RspRing::init_in_place(shm.ptr + Pro7ShmLayout::kRspRingOffset, Pro7ShmLayout::kRspRingRegion);
     uint8_t* shm_qo_ptr = shm.ptr + Pro7ShmLayout::kQoSlabOffset;
     uint8_t* shm_app_ptr = shm.ptr + Pro7ShmLayout::kAppendSlabOffset;
+    auto env_flag_on = [](const char* name) noexcept -> bool {
+        const char* v = std::getenv(name);
+        return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+    };
+    const uint32_t brain_caps =
+        ((args.enable_shadowhead || env_flag_on("NEFON_PRO7_SHADOW_HEAD")) ? kPro7CapShadowHead : 0u) |
+        ((args.enable_fou_b4     || env_flag_on("NEFON_PRO7_FOU_B4"))      ? kPro7CapFouB4      : 0u) |
+        ((args.enable_livemem    || env_flag_on("NEFON_PRO7_LIVEMEM"))     ? kPro7CapLiveMem    : 0u);
+
     hdr->magic0 = kShmMagic0;
     hdr->magic1 = kShmMagic1;
     hdr->abi_ver = kShmAbiVer;
     hdr->flags = (args.dual_k8v8 ? kPro7FlagDualK8v8 : 0u) |
-                 kPro7CapMultiSlot | kPro7CapRolmR2 | kPro7CapPrefillOffload;
+                 kPro7CapMultiSlot | kPro7CapRolmR2 | kPro7CapPrefillOffload |
+                 brain_caps;
     hdr->arena_bytes = layout.aligned_total_bytes;
     hdr->max_ctx = layout.max_tokens;
     hdr->k_pro = args.k_pro;
@@ -723,7 +747,8 @@ int main(int argc, char** argv) {
     Pro7GpuMailbox* mailbox = nullptr;
     uint8_t* qo_cmd_host = nullptr;
     uint8_t* qo_rsp_host = nullptr;
-    uint8_t* d_append_slab = nullptr;
+    uint8_t* d_append_slab_dev = nullptr;
+    uint8_t* d_append_slab_host = nullptr;
     PRO7_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&mailbox), sizeof(Pro7GpuMailbox),
                                  hipHostMallocMapped | hipHostMallocCoherent));
     std::memset(mailbox, 0, sizeof(Pro7GpuMailbox));
@@ -731,21 +756,6 @@ int main(int argc, char** argv) {
                                  hipHostMallocMapped | hipHostMallocCoherent));
     PRO7_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&qo_rsp_host), Pro7ShmLayout::kQoSlabBytes,
                                  hipHostMallocMapped | hipHostMallocCoherent));
-    // W108e P0-DEADLOCK & COHERENCE FIX (gfx906 Vega20):
-    // 1. Plain hipMalloc suffered stale sL1D/vL1D/TCC L2 reads on ring wrap-around.
-    // 2. hipDeviceMallocUncached + hipMemcpyAsync for small (<4 KiB, e.g. 1408 B decode append)
-    //    dispatches a ROCm CLR compute blit kernel that deadlocks forever behind our 60/60-CU
-    //    persistent polling kernel!
-    // Solution: allocate d_append_slab with hipHostMallocMapped | hipHostMallocCoherent (identical
-    // to qo_cmd_host/mailbox) and copy on CPU via std::memcpy + sfence (ZERO hipMemcpyAsync,
-    // ZERO blit kernels, ZERO SDMA/L2 staleness, 0.05 us host staging for 4-token appends!).
-    PRO7_HIP_CHECK(hipHostMalloc(
-        reinterpret_cast<void**>(&d_append_slab),
-        Pro7ShmLayout::kAppendSlabBytes,
-        hipHostMallocMapped | hipHostMallocCoherent));
-    std::printf("AppendSlab coherency: hipHostMallocCoherent (zero hipMemcpyAsync, 64 MiB).\n");
-
-    uint8_t* append_host = nullptr;
 
     Pro7DeviceState d_state{};
     if (!alloc_device_state(d_state)) {
@@ -768,7 +778,7 @@ int main(int argc, char** argv) {
     int rc = 0;
     if (args.rtt_bench) {
         rc = run_rtt_bench(args, mailbox, qo_cmd_host, qo_rsp_host, shm_qo_ptr,
-                           zero_copy_active, d_append_slab, d_state_dev, stream, tick_ns);
+                           zero_copy_active, d_append_slab_dev, d_state_dev, stream, tick_ns);
     } else {
         // Full HBM2 static arena allocation (W94-T1 P0-4/P1-1: zero-init + 0xFF sp_index before READY).
         uint8_t* d_arena = nullptr;
@@ -785,6 +795,7 @@ int main(int argc, char** argv) {
         }
         d_state.d_scores = reinterpret_cast<uint32_t*>(d_arena + layout.off_workspace);
         d_state.d_topk_stash = reinterpret_cast<int32_t*>(d_arena + layout.off_workspace + scores_bytes);
+        d_state.brain_caps_mask = brain_caps;
         const uint32_t init_stride = static_cast<uint32_t>(layout.max_tokens);
         PRO7_HIP_CHECK(hipMemcpy(d_state.d_slot_stride, &init_stride, sizeof(uint32_t), hipMemcpyHostToDevice));
         for (uint32_t l = 0; l < kDsaLayers; ++l) {
@@ -804,12 +815,45 @@ int main(int argc, char** argv) {
                 PRO7_HIP_CHECK(hipMemset(lp.sp_index, 0xFF, uint64_t{lp.sp_table_cap} * sizeof(uint32_t)));
             }
         }
+        // Reserve the arena first. A failed bulk allocation must leave full host capacity.
+        const size_t bulk_bytes = Pro7ShmLayout::kAppendSlabBytes;
+        bool registered_append = false;
+        // W109 Opus P0: hipMemcpyAsync H2D is NOT contractually SDMA on ROCm CLR (HSA_ENABLE_SDMA=0,
+        // GPU_FORCE_BLIT_COPY_SIZE, staging/unaligned paths can select a shader blit). A blit kernel can
+        // never be scheduled behind the 60/60-CU persistent kernel and the relay's untimed
+        // hipStreamSynchronize would hang (the Wave-108e deadlock class). Default = W108e coherent
+        // CPU-memcpy slab for all sizes; the hybrid UC/SDMA slab is opt-in via NEFON_PRO7_HYBRID_APPEND=1.
+        const char* hybrid_env = std::getenv("NEFON_PRO7_HYBRID_APPEND");
+        const char* sdma_env = std::getenv("HSA_ENABLE_SDMA");
+        const bool hybrid_requested = hybrid_env && hybrid_env[0] == '1' && !(sdma_env && sdma_env[0] == '0');
+        if (!hybrid_requested) {
+            d_append_slab_dev = nullptr;
+        } else if (hipExtMallocWithFlags(reinterpret_cast<void**>(&d_append_slab_dev), bulk_bytes,
+                                  hipDeviceMallocUncached) != hipSuccess) {
+            d_append_slab_dev = nullptr;
+            (void)hipGetLastError();
+        } else if (!shm.reg_host) {
+            registered_append = hipHostRegister(shm_app_ptr, bulk_bytes, hipHostRegisterDefault) == hipSuccess;
+            if (!registered_append) {
+                (void)hipGetLastError();
+                PRO7_HIP_CHECK(hipFree(d_append_slab_dev));
+                d_append_slab_dev = nullptr;
+            }
+        }
+        const bool hybrid = d_append_slab_dev != nullptr;
+        PRO7_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&d_append_slab_host),
+                                     hybrid ? kSmallAppendBytes : bulk_bytes,
+                                     hipHostMallocMapped | hipHostMallocCoherent));
+        const char* profile = std::getenv("NEFON_PRO7_STAGE_TIMING");
+        d_state.profile_decode = profile && std::strcmp(profile, "1") == 0;
+        d_state.d_append_slab_host = d_append_slab_host;
+        std::printf("AppendSlab: %s\n", hybrid ? "hybrid UC + coherent" : "coherent fallback");
         PRO7_HIP_CHECK(hipMemcpy(d_state_dev, &d_state, sizeof(Pro7DeviceState), hipMemcpyHostToDevice));
 
         if (!args.no_persistent) {
             const uint64_t idle_ticks_5ms = static_cast<uint64_t>(wall_khz > 0 ? wall_khz : 25000) * 5ull;
             PRO7_HIP_CHECK(launch_pro7_persistent_poll(
-                mailbox, qo_cmd_host, qo_rsp_host, d_append_slab, d_state_dev,
+                mailbox, qo_cmd_host, qo_rsp_host, d_append_slab_dev, d_state_dev,
                 Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes,
                 args.dual_k8v8 ? 1u : 0u, stream, idle_ticks_5ms));
         }
@@ -821,6 +865,10 @@ int main(int argc, char** argv) {
 
         uint64_t gpu_tail = 0;
         uint64_t gpu_rsp_head = 0;
+        uint64_t decode_samples = 0;
+        uint32_t relay_tier = 0;
+        uint32_t prior_tier[64]{};
+        uint64_t submitted_ns[64]{};
         auto drain_gpu_responses = [&]() -> bool {
             bool any = false;
             while (std::atomic_ref<uint64_t>(mailbox->gpu_rsp_tail).load(std::memory_order_acquire) > gpu_rsp_head) {
@@ -835,6 +883,24 @@ int main(int argc, char** argv) {
                 while (!rsp_ring->try_push(rsp)) {
                     if (g_stop_requested.load(std::memory_order_acquire)) return any;
                     cpu_pause();
+                }
+                if (d_state.profile_decode && rsp.status == static_cast<uint32_t>(Pro7Status::Ok)) {
+                    const auto& req = mailbox->cmd_slots[gpu_rsp_head & 63ull];
+                    if (req.seq == rsp.seq && req.opcode == static_cast<uint16_t>(Pro7Opcode::DsaDecodeStep) &&
+                        (++decode_samples <= 8 || decode_samples % 127 == 0)) {
+                        const auto t = mailbox->decode_ticks[gpu_rsp_head & 63ull];
+                        const double us = tick_ns * 1.e-3;
+                        std::fprintf(stderr,
+                            "[pro7] seq=%llu layer=%u M=%u past=%u active_blocks=%u relay_tier_ms=%u gpu_tier_ms=%u"
+                            " relay_us=%.2f GPU us"
+                            " stage=%.2f scan=%.2f select=%.2f split=%.2f combine=%.2f total=%.2f\n",
+                            static_cast<unsigned long long>(req.seq), req.layer, req.n_tokens, req.past_len,
+                            rsp.aux >> 16, prior_tier[gpu_rsp_head & 63ull], t.poll_tier,
+                            (now_mono_raw_ns() - submitted_ns[gpu_rsp_head & 63ull]) * 1.e-3,
+                            (t.staged - rsp.t_gpu_start) * us, (t.scanned - t.staged) * us,
+                            (t.selected - t.scanned) * us, (t.split - t.selected) * us,
+                            (rsp.t_gpu_end - t.split) * us, (rsp.t_gpu_end - rsp.t_gpu_start) * us);
+                    }
                 }
                 ++gpu_rsp_head;
             }
@@ -856,7 +922,7 @@ int main(int argc, char** argv) {
                     (((cmd.flags & kPro7FlagDualK8v8) != 0u) != args.dual_k8v8);
                 if (dual_mismatch ||
                     !validate_cmd(cmd, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes,
-                                  layout.max_tokens, cur_num_slots, cur_slot_stride)) {
+                                  layout.max_tokens, cur_num_slots, cur_slot_stride, brain_caps)) {
                     Pro7RspDesc bad{};
                     bad.seq = cmd.seq;
                     bad.layer = cmd.layer;
@@ -882,16 +948,30 @@ int main(int argc, char** argv) {
                 if (g_stop_requested.load(std::memory_order_acquire)) break;
 
                 if (op == Pro7Opcode::AppendKvChunk && cmd.payload_bytes > 0u) {
-                    // W108e: copy directly into fine-grain coherent d_append_slab on CPU (0.05 us for
-                    // 4-token appends; completely eliminates ROCm CLR blit-kernel deadlocks on 60/60 CUs).
-                    std::memcpy(d_append_slab + cmd.payload_offset,
-                                shm_app_ptr + cmd.payload_offset,
-                                cmd.payload_bytes);
+                    route_append(cmd, hybrid);
+                    const auto* src = shm_app_ptr + cmd.payload_offset;
+                    if (cmd.flags & kPro7FlagCoherentAppend) {
+                        const auto off = append_host_offset(gpu_tail, cmd.payload_offset, hybrid);
+                        std::memcpy(d_append_slab_host + off, src, cmd.payload_bytes);
+                    } else {
+                        PRO7_HIP_CHECK(hipMemcpyAsync(d_append_slab_dev + cmd.payload_offset, src,
+                                                     cmd.payload_bytes, hipMemcpyHostToDevice, copy_stream));
+                        PRO7_HIP_CHECK(hipStreamSynchronize(copy_stream));
+                    }
                 } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk ||
                             op == Pro7Opcode::DsaDecodeRolmR2 || op == Pro7Opcode::DsaDecodeBatchSlots ||
-                            op == Pro7Opcode::PingRttBench) && cmd.payload_bytes > 0u) {
+                            op == Pro7Opcode::PingRttBench ||
+                            op == Pro7Opcode::ShadowHeadSparse512 || op == Pro7Opcode::ShadowHeadAsyncAlarm ||
+                            op == Pro7Opcode::Ttt20GroundedStep || op == Pro7Opcode::MultimodalDispatch ||
+                            op == Pro7Opcode::FouB4BranchScoreAndDecide ||
+                            op == Pro7Opcode::LiveMemKeyScan || op == Pro7Opcode::LiveMemSidebandLse) &&
+                           cmd.payload_bytes > 0u) {
                     std::memcpy(qo_cmd_host + cmd.payload_offset,
                                 shm_qo_ptr + cmd.payload_offset, cmd.payload_bytes);
+                }
+                if (d_state.profile_decode) {
+                    prior_tier[gpu_tail & 63ull] = relay_tier;
+                    submitted_ns[gpu_tail & 63ull] = now_mono_raw_ns();
                 }
                 mailbox->cmd_slots[gpu_tail & 63ull] = cmd;
                 cpu_sfence();
@@ -909,13 +989,16 @@ int main(int argc, char** argv) {
             if (drain_gpu_responses()) active = true;
             if (active) {
                 last_active_ns = now_mono_raw_ns();
+                relay_tier = 0;
             } else {
                 const uint64_t idle_ns = now_mono_raw_ns() - last_active_ns;
                 if (idle_ns >= 50000000ull) {
                     const timespec ts{0, 50000L}; // 50 us deep idle sleep
+                    relay_tier = 50;
                     ::nanosleep(&ts, nullptr);
                 } else if (idle_ns >= 5000000ull) {
                     std::this_thread::yield();
+                    relay_tier = 5;
                 } else {
                     cpu_pause();
                 }
@@ -925,6 +1008,7 @@ int main(int argc, char** argv) {
         hdr->ready_flag.store(0u, std::memory_order_release);
         std::atomic_ref<uint32_t>(mailbox->stop_flag).store(1u, std::memory_order_release);
         (void)hipStreamSynchronize(copy_stream);
+        if (registered_append) (void)hipHostUnregister(shm_app_ptr);
         (void)hipStreamSynchronize(stream);
         drain_gpu_responses();
         (void)hipFree(d_arena);
@@ -934,8 +1018,8 @@ int main(int argc, char** argv) {
     (void)hipStreamDestroy(stream);
     (void)hipFree(d_state_dev);
     free_device_state(d_state);
-    (void)hipHostFree(d_append_slab);
-    if (append_host) (void)hipHostFree(append_host);
+    if (d_append_slab_dev) (void)hipFree(d_append_slab_dev);
+    if (d_append_slab_host) (void)hipHostFree(d_append_slab_host);
     (void)hipHostFree(qo_rsp_host);
     (void)hipHostFree(qo_cmd_host);
     (void)hipHostFree(mailbox);

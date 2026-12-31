@@ -38652,12 +38652,17 @@ void batch_mtp_draft_step_advance_and_gate_kernel(
             stop = (rc <= 0 || step + 1 >= want) ? 1 : 0;
             if (stop != 0) {
                 ctrl->stop_flag[b] = 1;
+                if (ctrl->dig_cap) ctrl->write_pos[b] = -1;
             } else {
                 ctrl->token_ids[b] = tok;
-                ctrl->write_pos[b] += 1;
-                ctrl->row_lens[b] += 1;
-                if (advance_row_last_pos) ctrl->row_last_pos[b] += 1;
-                ctrl->suffix_lens[b] += 1;
+                if (ctrl->dig_cap) {
+                    ctrl->set_dig_row(b, ctrl->dig_pos[b] + 1, false);
+                } else {
+                    ctrl->write_pos[b] += 1;
+                    ctrl->row_lens[b] += 1;
+                    if (advance_row_last_pos) ctrl->row_last_pos[b] += 1;
+                    ctrl->suffix_lens[b] += 1;
+                }
             }
         }
         s_stop[b] = stop;
