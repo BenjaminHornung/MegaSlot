@@ -3505,17 +3505,25 @@ void rmsnorm_f32_kernel(
     const float* src = x + static_cast<size_t>(m) * static_cast<size_t>(H);
     float* dst = out + static_cast<size_t>(m) * static_cast<size_t>(H);
 
+    // Wave-108G: compile-time indexed register cache eliminates 80 B private scratch alloca (0-ULP bit-exact).
     constexpr int MAX_REG = 16;
     float reg[MAX_REG];
     float sq = 0.0f;
-    int reg_idx = 0;
-    for (int d = tid; d < H; d += 256) {
-        const float v = src[d];
-        if (reg_idx < MAX_REG) {
-            reg[reg_idx] = v;
+#pragma unroll
+    for (int r = 0; r < MAX_REG; ++r) {
+        const int d = tid + r * 256;
+        float v = 0.0f;
+        if (d < H) {
+            v = src[d];
+            sq = fmaf(v, v, sq);
         }
-        ++reg_idx;
-        sq = fmaf(v, v, sq);
+        reg[r] = v;
+    }
+    if (H > MAX_REG * 256) {
+        for (int d = tid + MAX_REG * 256; d < H; d += 256) {
+            const float v = src[d];
+            sq = fmaf(v, v, sq);
+        }
     }
 
     sq = warp_reduce_sum(sq);
@@ -3534,11 +3542,17 @@ void rmsnorm_f32_kernel(
     __syncthreads();
 
     const float inv = s_red[0];
-    reg_idx = 0;
-    for (int d = tid; d < H; d += 256) {
-        const float v = (reg_idx < MAX_REG) ? reg[reg_idx] : src[d];
-        ++reg_idx;
-        dst[d] = v * inv * (w ? ld_weight<true>(w + d) : 1.0f);
+#pragma unroll
+    for (int r = 0; r < MAX_REG; ++r) {
+        const int d = tid + r * 256;
+        if (d < H) {
+            dst[d] = reg[r] * inv * (w ? ld_weight<true>(w + d) : 1.0f);
+        }
+    }
+    if (H > MAX_REG * 256) {
+        for (int d = tid + MAX_REG * 256; d < H; d += 256) {
+            dst[d] = src[d] * inv * (w ? ld_weight<true>(w + d) : 1.0f);
+        }
     }
 }
 
@@ -9593,7 +9607,13 @@ void dsa_idx_score_h4_d128_wmma_i4_tm_kernel(
         }
     }
 
-    float w_my[PRENORM_Q ? 1 : MAX_MT][8][H];
+    // Wave-108G: eliminate 272 B / 528 B private scratch alloca (`w_my[MAX_MT][8][H]`) by
+    // distributing row weights across the 32 wave lanes in pure scalar VGPRs (4 VGPR for MT<=2,
+    // 8 VGPR for MT==4; 0 B extra LDS, 0-ULP bit-exact, strictly width-32 __shfl for ROCm #6384):
+    //   w_reg_a{0..3}: lane (hi, l16) holds row ml=l16 of tile mt=(MAX_MT>=2 ? hi : 0), heads 0..3.
+    //   w_reg_b{0..3}: lane (hi, l16) holds row ml=l16 of tile mt=(2 + hi) when MAX_MT>=4, heads 0..3.
+    float w_reg_a0 = 0.0f, w_reg_a1 = 0.0f, w_reg_a2 = 0.0f, w_reg_a3 = 0.0f;
+    float w_reg_b0 = 0.0f, w_reg_b1 = 0.0f, w_reg_b2 = 0.0f, w_reg_b3 = 0.0f;
     if constexpr (PRENORM_Q) {
         // Fast path: cooperatively load pre-normalized FP16 queries once per WG (zero max-reduce / div / f2h!).
         // Weights are loaded on demand via __ldg in the epilogue (saves 32/64/128 VGPRs for MT=1/2/4 -> 0/0 spills!).
@@ -9649,17 +9669,18 @@ void dsa_idx_score_h4_d128_wmma_i4_tm_kernel(
             }
         }
         __syncthreads();
-#pragma unroll
-        for (int mt = 0; mt < MAX_MT; ++mt) {
-            const int mt_base = m_base + mt * 16;
+        auto compute_w_pair = [&](int mt_pair_base,
+                                  float& o0, float& o1, float& o2, float& o3) {
+            const int my_mt = mt_pair_base + ((MAX_MT >= 2) ? hi : 0);
+            const int mt_base = m_base + my_mt * 16;
             const int mt_cnt  = max(0, min(16, M - mt_base));
             const float* iq_mt = iq + static_cast<size_t>(mt_base) * (H * D);
+            for (int ml = 0; ml < 16; ++ml) {
+                if (ml < mt_cnt) {
+                    const float* iw_row = iw_scaled + static_cast<size_t>(mt_base + ml) * H;
+                    float wh[4];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int ml = hf::wmma_acc_row(i, hi);
-#pragma unroll
-                for (int h = 0; h < H; ++h) {
-                    if (ml < mt_cnt) {
+                    for (int h = 0; h < H; ++h) {
                         const int row = ml * H + h;
                         const float4 q0 = *reinterpret_cast<const float4*>(iq_mt + static_cast<size_t>(row) * D + (l16 << 3));
                         const float4 q1 = *reinterpret_cast<const float4*>(iq_mt + static_cast<size_t>(row) * D + (l16 << 3) + 4);
@@ -9671,12 +9692,17 @@ void dsa_idx_score_h4_d128_wmma_i4_tm_kernel(
                         am = fmaxf(am, __shfl_xor(am, 2, 32));
                         am = fmaxf(am, __shfl_xor(am, 1, 32));
                         const float q_sc = (am > 1e-6f) ? (am * (1.0f / 16.0f)) : 1.0f;
-                        w_my[mt][i][h] = __ldg(&iw_scaled[static_cast<size_t>(mt_base + ml) * H + h]) * q_sc;
-                    } else {
-                        w_my[mt][i][h] = 0.0f;
+                        wh[h] = __ldg(&iw_row[h]) * q_sc;
+                    }
+                    if (l16 == ml) {
+                        o0 = wh[0]; o1 = wh[1]; o2 = wh[2]; o3 = wh[3];
                     }
                 }
             }
+        };
+        compute_w_pair(0, w_reg_a0, w_reg_a1, w_reg_a2, w_reg_a3);
+        if constexpr (MAX_MT >= 4) {
+            compute_w_pair(2, w_reg_b0, w_reg_b1, w_reg_b2, w_reg_b3);
         }
     }
 
@@ -9722,20 +9748,24 @@ void dsa_idx_score_h4_d128_wmma_i4_tm_kernel(
                 const int local_len = chunk_hi - k_start;
                 const bool active = j_valid && (ml < mt_cnt) && (my_seq_len > topk) && (j >= k_start) && (j < chunk_hi);
                 const bool want_hist = active && (local_len > topk);
+                float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+                if constexpr (!PRENORM_Q) {
+                    // Wave-convergent width-32 shuffle BEFORE lane-divergent `if (active)` (ROCm #6384 safe).
+                    const int src_lane = (((MAX_MT >= 2) ? (mt & 1) : 0) << 4) | ml;
+                    const bool hi_pair = (MAX_MT >= 4) && (mt >= 2);
+                    w0 = __shfl(hi_pair ? w_reg_b0 : w_reg_a0, src_lane, 32);
+                    w1 = __shfl(hi_pair ? w_reg_b1 : w_reg_a1, src_lane, 32);
+                    w2 = __shfl(hi_pair ? w_reg_b2 : w_reg_a2, src_lane, 32);
+                    w3 = __shfl(hi_pair ? w_reg_b3 : w_reg_a3, src_lane, 32);
+                }
                 uint32_t bin = 0xFFFFFFFFu;
                 if (active) {
-                    float w0, w1, w2, w3;
                     if constexpr (PRENORM_Q) {
                         const float* wp = iw_scaled + static_cast<size_t>(m_global) * H;
                         w0 = __ldg(wp + 0);
                         w1 = __ldg(wp + 1);
                         w2 = __ldg(wp + 2);
                         w3 = __ldg(wp + 3);
-                    } else {
-                        w0 = w_my[mt][i][0];
-                        w1 = w_my[mt][i][1];
-                        w2 = w_my[mt][i][2];
-                        w3 = w_my[mt][i][3];
                     }
                     const float total =
                         fmaf(w0, fmaxf(0.0f, a0[i]),
@@ -9800,27 +9830,31 @@ void dsa_idx_score_h4_d128_wmma_i4_tm_kernel(
                     }
                 }
             }
-        } else if (j_valid) {
+        } else if (__any_sync(0xFFFFFFFFu, j_valid)) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int ml = hf::wmma_acc_row(i, hi);
-                if (ml < mt_cnt) {
+                float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+                if constexpr (!PRENORM_Q) {
+                    // Wave-convergent width-32 shuffle BEFORE lane-divergent `if (j_valid && ml < mt_cnt)`.
+                    const int src_lane = (((MAX_MT >= 2) ? (mt & 1) : 0) << 4) | ml;
+                    const bool hi_pair = (MAX_MT >= 4) && (mt >= 2);
+                    w0 = __shfl(hi_pair ? w_reg_b0 : w_reg_a0, src_lane, 32);
+                    w1 = __shfl(hi_pair ? w_reg_b1 : w_reg_a1, src_lane, 32);
+                    w2 = __shfl(hi_pair ? w_reg_b2 : w_reg_a2, src_lane, 32);
+                    w3 = __shfl(hi_pair ? w_reg_b3 : w_reg_a3, src_lane, 32);
+                }
+                if (j_valid && ml < mt_cnt) {
                     const int m_global = mt_base + ml;
                     const int my_seq_len = past_len + m_global + 1;
                     const int chunk_hi = min(max_seq_tile, my_seq_len);
                     if (my_seq_len > topk && j >= k_start && j < chunk_hi) {
-                        float w0, w1, w2, w3;
                         if constexpr (PRENORM_Q) {
                             const float* wp = iw_scaled + static_cast<size_t>(m_global) * H;
                             w0 = __ldg(wp + 0);
                             w1 = __ldg(wp + 1);
                             w2 = __ldg(wp + 2);
                             w3 = __ldg(wp + 3);
-                        } else {
-                            w0 = w_my[mt][i][0];
-                            w1 = w_my[mt][i][1];
-                            w2 = w_my[mt][i][2];
-                            w3 = w_my[mt][i][3];
                         }
                         const float total =
                             fmaf(w0, fmaxf(0.0f, a0[i]),
@@ -25898,7 +25932,7 @@ void launch_gdp_decode_fused_h3(
     const size_t multi_s_stride = (ssm_hist_stride > 0) ? ssm_hist_stride : (static_cast<size_t>(H_V) * DV * DK);
     const bool multi_ok = (d_gdp_slot_ids != nullptr) &&
         ((multi_c_stride & 3u) == 0u) && ((multi_s_stride & 3u) == 0u) &&
-        (M <= 8 || (conv_state_hist == nullptr && ssm_state_hist == nullptr));
+        (M <= 16 || (conv_state_hist == nullptr && ssm_state_hist == nullptr));
     const bool has_batch_delta = multi_ok && (batch_delta != nullptr) &&
         (batch_delta->d_row_draft_idx != nullptr) &&
         (batch_delta->kn != nullptr) && (batch_delta->dv != nullptr) &&
@@ -25906,7 +25940,7 @@ void launch_gdp_decode_fused_h3(
         ((reinterpret_cast<uintptr_t>(batch_delta->kn) & 15u) == 0u) &&
         (batch_delta->qkv_raw == nullptr || ((reinterpret_cast<uintptr_t>(batch_delta->qkv_raw) & 15u) == 0u));
     if (conv_k == 4 && H_QK == H_V && DK == 128 && DV == 64 &&
-        num_householder <= 8 && aligned16 && (multi_ok || (d_gdp_slot_ids == nullptr && M <= 8))) {
+        num_householder <= 8 && aligned16 && (multi_ok || (d_gdp_slot_ids == nullptr && M <= 16))) {
         // W73-2 / W81: Opt-in single-launch H3Stage::Full (1/2) or 48-CTA FusedHalfDV48 (3)
         // and opt-in 48-CTA SplitHalfDV (NEFON_GDP_H3_SPLIT_W81=1).
         static const int h3_full_verify = []() {
@@ -25948,7 +25982,7 @@ void launch_gdp_decode_fused_h3(
             (spectral_anchor->d_mask != nullptr) &&
             (spectral_anchor->mask_words > 0) &&
             (spectral_anchor->layer_idx >= 0) &&
-            !multi_ok && !has_batch_delta && M <= 8;
+            !multi_ok && !has_batch_delta && M <= 16;
         if (use_spectral_anchor) {
             const float eff_damp =
                 (spectral_anchor->alpha_damp >= 0.5f && spectral_anchor->alpha_damp <= 1.0f)
@@ -26017,7 +26051,7 @@ void launch_gdp_decode_fused_h3(
 
         const bool force_full =
             (h3_full_verify == 1 && M >= 2 && M <= 4) ||
-            (h3_full_verify == 2 && M >= 1 && M <= 8);
+            (h3_full_verify == 2 && M >= 1 && M <= 16);
         const bool split = !force_full && qkv_tmp_f32 && (reinterpret_cast<uintptr_t>(qkv_tmp_f32) & 15u) == 0;
         const bool use_w81_split =
             split && h3_split_w81_env && !multi_ok && !has_batch_delta && !hola_psi_ok && num_householder <= 3;
@@ -26145,7 +26179,7 @@ bool launch_gdp_decode_fused_h3_ghost_readonly(
     uint32_t* gate_done_tmp,
     const GdpSpectralAnchorArgs* spectral_anchor)
 {
-    if (M < 1 || M > 8 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
+    if (M < 1 || M > 16 || H_QK <= 0 || H_V <= 0 || H_QK != H_V ||
         DK != 128 || DV != 64 || conv_k != 4 ||
         num_householder <= 0 || num_householder > 8 ||
         qkv_raw_f32 == nullptr || conv_w_f32 == nullptr || conv_state_f32 == nullptr ||
@@ -38644,16 +38678,22 @@ void batch_compute_accept_counts_kernel(
     const int32_t* __restrict__ row_off,
     const int32_t* __restrict__ slot_dk,
     int32_t* __restrict__ accept_counts,
-    int B)
+    int B,
+    const int32_t* __restrict__ slot_stop_toks)
 {
     const int b = static_cast<int>(threadIdx.x);
     if (b >= B) return;
     const int ro = row_off[b];
     const int dk = slot_dk[b];
+    // Wave-108C: per-slot stop guard (e.g. [/THINK] for persistent slots) stops acceptance before
+    // committing the drafted token past the intercept point into GDP/last_hidden.
+    const int32_t stop_tok = (slot_stop_toks != nullptr) ? slot_stop_toks[b] : -1;
     int acc = 0;
     while (acc < dk) {
         const int r = ro + acc;
-        const bool ok = (argmax != nullptr) ? (argmax[r] == token_ids[r + 1])
+        const int32_t emitted = (argmax != nullptr) ? argmax[r] : sample_out[r].token;
+        if (stop_tok >= 0 && emitted == stop_tok) break;
+        const bool ok = (argmax != nullptr) ? (emitted == token_ids[r + 1])
                                             : (sample_out[r].accepted != 0);
         if (!ok) break;
         ++acc;
@@ -38712,14 +38752,15 @@ void launch_batch_mtp_draft_step_advance_and_gate(
 void launch_batch_compute_accept_counts(
     const int32_t* d_argmax, const GpuSampleRowOut* d_sample_out,
     const int32_t* d_token_ids, const int32_t* d_row_off, const int32_t* d_slot_dk,
-    int32_t* d_accept_counts, int B, cudaStream_t stream)
+    int32_t* d_accept_counts, int B, cudaStream_t stream,
+    const int32_t* d_slot_stop_toks)
 {
     if ((d_argmax == nullptr) == (d_sample_out == nullptr) || !d_token_ids || !d_row_off || !d_slot_dk ||
         !d_accept_counts || B <= 0 || B > kBatchMtpMaxSlots) {
         throw std::invalid_argument("launch_batch_compute_accept_counts: invalid arguments");
     }
     batch_compute_accept_counts_kernel<<<1, 32, 0, stream>>>(
-        d_argmax, d_sample_out, d_token_ids, d_row_off, d_slot_dk, d_accept_counts, B);
+        d_argmax, d_sample_out, d_token_ids, d_row_off, d_slot_dk, d_accept_counts, B, d_slot_stop_toks);
 }
 
 void launch_mask_reserved_logits_992_995(

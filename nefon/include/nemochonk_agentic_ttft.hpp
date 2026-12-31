@@ -132,6 +132,25 @@ inline constexpr bool should_skip_mid_turn_prefix_split(
            !has_explicit_breakpoints;
 }
 
+// Wave-108: defer end-of-prefill prompt boundary sync on short/medium fresh prompts
+// (prefill_start_pos == 0, rem_tokens in (256, max_short_tokens]) until after Token-0
+// logits return so Pass 1 does not stall mid-prompt on cudaStreamSynchronize + D2H state copy.
+// Explicit cache_control breakpoints are always preserved verbatim.
+inline constexpr bool should_skip_short_prompt_prefix_split(
+    bool async_short_on,
+    int prefill_start_pos,
+    int rem_tokens,
+    bool has_explicit_breakpoints,
+    int max_short_tokens) noexcept
+{
+    return async_short_on &&
+           prefill_start_pos == 0 &&
+           rem_tokens > kBlockTokens &&
+           max_short_tokens > 0 &&
+           rem_tokens <= max_short_tokens &&
+           !has_explicit_breakpoints;
+}
+
 // Domain-separated tail hash mixing (when caller supplies a chain_block_fn or fallback).
 constexpr uint64_t tail_splitmix64(uint64_t x) noexcept {
     x += 0x9E3779B97F4A7C15ULL;

@@ -1786,6 +1786,18 @@ int engine_verify_buf_rows(const Eng& eng) noexcept {
 }
 
 template <typename Eng>
+int engine_max_verify_m_cap(const Eng& eng) noexcept {
+    if constexpr (requires(const Eng& ce) { { ce.max_verify_m_cap() } -> std::convertible_to<int>; }) {
+        return eng.max_verify_m_cap();
+    } else {
+        const int vcap = eng.verify_capacity();
+        const int vrows = engine_verify_buf_rows(eng);
+        if (vcap <= 0 || vrows <= 1) return 0;
+        return std::min({kMaxSpecDraft, vrows, vcap + 1});
+    }
+}
+
+template <typename Eng>
 bool engine_schnellspur_v4_enabled(const Eng& eng) noexcept {
     if constexpr (requires(const Eng& ce) { { ce.v4_loop_enabled() } -> std::convertible_to<bool>; }) {
         return eng.v4_loop_enabled();
@@ -1959,6 +1971,17 @@ void engine_set_batch_slot_v4_skip(Eng& eng, int slot, bool skip) noexcept {
         (void)eng;
         (void)slot;
         (void)skip;
+    }
+}
+
+template <typename Eng>
+void engine_set_batch_slot_stop_tok(Eng& eng, int slot, int32_t stop_tok) noexcept {
+    if constexpr (requires { eng.set_batch_slot_stop_tok(slot, stop_tok); }) {
+        eng.set_batch_slot_stop_tok(slot, stop_tok);
+    } else {
+        (void)eng;
+        (void)slot;
+        (void)stop_tok;
     }
 }
 
@@ -3085,6 +3108,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
                      engine_.is_initialized() ? engine_.pci_bus_id() : std::string{}),
       b4_studio_turbo_enabled_(parse_b4_studio_turbo_env()),
       b4_persistent_batch_enabled_(parse_b4_persistent_batch_env()),
+      b4_persistent_bmtp_enabled_(parse_b4_persistent_bmtp_env()),
       batch_shared_cow_prefix_enabled_(parse_batch_shared_cow_prefix_env()),
       batch_hugepage_and_unlock_enabled_(parse_batch_hugepage_and_unlock_env()),
       pro7_async_opticpak_enabled_(parse_pro7_async_opticpak_env()),
@@ -3192,6 +3216,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     engine_.set_think_token_ids(tok_.think_open_id(), tok_.think_close_id());
     engine_.set_chat_phase_token_ids(tok_.inst_open_id(), tok_.inst_close_id(), tok_.eos_token_id());
     engine_.set_lora_tool_calls_id(tok_.tool_calls_id());
+    b4_allow_shared_lora_enabled_ = parse_b4_allow_shared_lora_env();
     lora_auto_route_enabled_ = auto_route::parse_bool_flag(hf::env::get("NEFON_LORA_AUTO_ROUTE"), false);
     if (const char* mc_path = hf::env::get("NEFON_MEMCARD_INDEX_PATH"); mc_path && mc_path[0] != '\0') {
         memcard_index_path_ = mc_path;
@@ -3240,14 +3265,16 @@ NemoChonkHttpServer::NemoChonkHttpServer(
         std::fflush(stderr);
     }
     bp1s_enabled_ = resolve_bp1s_deferred_audit_from_env();
+    bp1s_real_exec_enabled_ = resolve_bp1s_real_exec_from_env();
     bp1s_min_skip_ = resolve_bp1s_min_skip_from_env();
     bp3_lut_path_ = resolve_bp3_tekken_lut_path_from_env();
-    if (bp1s_enabled_ || !bp3_lut_path_.empty()) {
+    if (bp1s_enabled_ || bp1s_real_exec_enabled_ || !bp3_lut_path_.empty()) {
         const auto lut = ensure_bp3_lut();
         std::fprintf(stderr,
-            "[NemoChonkServer] Wave-102 BP-1S/BP-3 %s (0 B GPU VRAM): enabled=%d min_skip=%d lut=%s source=%s\n",
+            "[NemoChonkServer] Wave-102/108 BP-1S/BP-3 %s (0 B GPU VRAM): enabled=%d real_exec=%d min_skip=%d lut=%s source=%s\n",
             lut ? "READY" : "FAIL-CLOSED",
             bp1s_enabled_ ? 1 : 0,
+            (bp1s_enabled_ && bp1s_real_exec_enabled_) ? 1 : 0,
             bp1s_min_skip_,
             lut ? "loaded" : "missing",
             bp3_lut_path_.empty() ? "in-memory-tekken" : bp3_lut_path_.c_str());
@@ -4314,6 +4341,10 @@ struct ServerHeteroBackend {
         engine_set_batch_slot_v4_skip(owner_engine(), slot, skip);
     }
 
+    void set_batch_slot_stop_tok(int slot, int32_t stop_tok) noexcept {
+        engine_set_batch_slot_stop_tok(owner_engine(), slot, stop_tok);
+    }
+
     void forward_batch_decode(
         const int32_t* slot_ids,
         const int64_t* tokens,
@@ -4416,6 +4447,8 @@ public:
     }
     bool stopping() const noexcept { return runner_.stopping(); }
     int active_slot_count() const noexcept { return runner_.active_slot_count(); }
+    // W108-Opus guardrail: forward W108-E P0-2 idle probe (the wrapper previously lacked it -> build break).
+    bool is_idle_for_rearm() const { return runner_.is_idle_for_rearm(); }
     bool can_bypass_for_solo(const std::atomic<size_t>& in_flight) const {
         return runner_.can_bypass_for_solo(in_flight);
     }
@@ -4448,6 +4481,7 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
             return nullptr;
         }
         HeteroBatchRunner::Options opt;
+        opt.b4_allow_shared_lora = b4_allow_shared_lora_enabled_;
         opt.max_slots = std::clamp(engine_.max_batch_slots(), 1,
                                    HeteroBatchScheduler::kMaxSlots);
         opt.slot_cap = engine_hetero_slot_cap(engine_, effective_max_ctx());
@@ -4460,6 +4494,9 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.batch_hugepage_and_unlock = batch_hugepage_and_unlock_enabled_;
         opt.b4_persistent_batch = b4_persistent_batch_gate_active(
             hetero_studio_batch_enabled_, b4_studio_turbo_enabled_, b4_persistent_batch_enabled_);
+        opt.b4_persistent_bmtp = b4_persistent_bmtp_gate_active(
+            hetero_studio_batch_enabled_, b4_studio_turbo_enabled_,
+            b4_persistent_batch_enabled_, b4_persistent_bmtp_enabled_);
         if (opt.slot_cap < 2) return nullptr;
         hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
         hetero_runner_->start();
@@ -4533,7 +4570,10 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (!hetero_runner_enabled_) return reject("batch_disabled_or_b1");
     if (stop_requested_.load(std::memory_order_relaxed)) return reject("server_stopping");
     const char* route_rej = engine_batch_route_reject_reason(engine_, /*require_hetero_slot_prefill=*/true);
-    if (route_rej[0] != '\0') return reject(route_rej);
+    const bool route_spilled_rearmable =
+        (std::strcmp(route_rej, "pageable_8m_no_nonslab_batch") == 0) &&
+        engine_.can_rearm_hot_vram_for_batch(prompt_ids.size() + 1u);
+    if (route_rej[0] != '\0' && !route_spilled_rearmable) return reject(route_rej);
     if (!batch_circuit_breaker_.allow(scheduler_now_ms())) return reject("batch_cooldown");
 
     const bool allow_persistent_b4 = b4_persistent_batch_gate_active(
@@ -4541,6 +4581,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     const bool has_tools = (tools.is_array() && !tools.empty());
     const bool forced_tool = !forced_tool_name.empty();
     const bool clm_res_active = (clm_ && cfg_.clm_residual_enabled);
+    const bool shared_lora_cohort_on =
+        batch_hugepage_and_unlock_enabled_ || b4_allow_shared_lora_enabled_;
     std::string req_lora_stack_id;
     if (hetero_studio_batch_enabled_) {
         const auto cur_lora = engine_.active_runtime_lora_snapshot();
@@ -4555,7 +4597,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         req_lora_stack_id = batch_unlock::make_canonical_lora_stack_id(eff_adapter, eff_phase);
         bool cohort_locked = false;
         std::string cohort_stack_id;
-        if (batch_hugepage_and_unlock_enabled_) {
+        if (shared_lora_cohort_on) {
             // Fail closed to solo if the request needs a different LoRA adapter than what is
             // currently loaded on the GPU (never swap GPU LoRA weights mid-batch!).
             if (!params.lora_adapter.empty() &&
@@ -4583,7 +4625,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             req_lora_stack_id,
             cohort_locked,
             cohort_stack_id,
-            /*b4_persistent_batch=*/allow_persistent_b4);
+            /*b4_persistent_batch=*/allow_persistent_b4,
+            /*allow_shared_lora=*/b4_allow_shared_lora_enabled_);
         if (studio_rej[0] != '\0') return reject(studio_rej);
     } else {
         if (!engine_.batch_slab_mode() || engine_.max_batch_slots() < 2 ||
@@ -4603,6 +4646,27 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         }
         if (clm_res_active) return reject("clm_residual");
         if (params.max_tokens <= 0) return reject("invalid_max_tokens");
+    }
+
+    // W108-E (P0-2): Request passed all batch eligibility gates; if W49A was left spilled
+    // from an earlier >slot_hot_vram_cap solo turn, safely re-arm Hot-VRAM ONLY when idle
+    // (0ms non-blocking turn_gate lease + empty HeteroBatchRunner under hetero_runner_mtx_).
+    if (route_spilled_rearmable) {
+        std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+        const char* recheck = engine_batch_route_reject_reason(engine_, /*require_hetero_slot_prefill=*/true);
+        if (recheck[0] != '\0') {
+            if (std::strcmp(recheck, "pageable_8m_no_nonslab_batch") != 0) return reject(recheck);
+            // W108-Opus guardrail: never run cancel_check() (SSE keepalive socket write) while holding
+            // hetero_runner_mtx_; a 0 ms probe needs no cancellation poll (the generation path polls it).
+            auto rearm_lease = turn_gate_.acquire_for(
+                params.priority, /*cancel_check=*/nullptr, /*timeout_ms=*/0);
+            if (!rearm_lease || (hetero_runner_ && !hetero_runner_->is_idle_for_rearm())) {
+                return reject("pageable_8m_no_nonslab_batch");
+            }
+            if (!engine_.try_rearm_hot_vram_for_batch(prompt_ids.size() + 1u)) {
+                return reject("pageable_8m_no_nonslab_batch");
+            }
+        }
     }
 
     const int V = engine_.config().vocab_size;
@@ -4660,8 +4724,10 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     req.banned_tok = banned_tok;
     req.banned_tok2 = banned_tok2;
     req.eos_id = static_cast<int32_t>(tok_.eos_token_id());
-    if (batch_hugepage_and_unlock_enabled_) {
+    if (shared_lora_cohort_on) {
         req.lora_stack_id = req_lora_stack_id;
+    }
+    if (batch_hugepage_and_unlock_enabled_) {
         if (params.response_format.active() && constrained_grammar_enabled()) {
             auto rag = std::make_shared<ReasoningAwareGrammar>();
             rag->configure(
@@ -4717,7 +4783,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         req.persistent_tools_budget_notice =
             params.persistent_tools_budget_exhausted || params.persistent_tool_choice_none;
         req.persistent_tool_peek_enabled =
-            batch_unlock::parse_bool_flag(hf::env::get("NEFON_PERSISTENT_TOOL_PEEK"), true) &&
+            resolve_persistent_tool_peek_from_env() &&
             !params.response_format.active();
         req.persistent_verify_passes = req_persistent_fixed
             ? std::clamp(params.persistent_verify_passes, 0, 32)
@@ -6159,12 +6225,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
     PersistentVerifyController persistent_ctrl;
     const bool persistent_tool_peek_enabled = resolve_persistent_tool_peek_from_env();
-    int64_t deferred_peek_tok = -1;
-    bool has_deferred_peek_lp = false;
-    TokenLogprobEntry deferred_peek_lp{};
-    bool has_deferred_peek_dc = false;
-    int64_t deferred_peek_dc_token = -1;
-    DeepConfEntryLps deferred_peek_dc_lp{};
+    int64_t deferred_peek_toks[kMaxPersistentToolPeekWsTokens] = {-1, -1, -1};
+    bool deferred_peek_has_lp[kMaxPersistentToolPeekWsTokens] = {};
+    TokenLogprobEntry deferred_peek_lp[kMaxPersistentToolPeekWsTokens]{};
+    bool deferred_peek_has_dc[kMaxPersistentToolPeekWsTokens] = {};
+    int64_t deferred_peek_dc_token[kMaxPersistentToolPeekWsTokens] = {-1, -1, -1};
+    DeepConfEntryLps deferred_peek_dc_lp[kMaxPersistentToolPeekWsTokens]{};
+    int deferred_peek_head = 0;
+    int deferred_peek_count = 0;
     const bool persistent_continuous = params.persistent_mode && params.persistent_verify_passes < 0;
     const bool persistent_fixed = params.persistent_verify_passes > 0;
     const bool persistent_enabled =
@@ -6986,6 +7054,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     }
     hf::nemochonk::bp1s::Bp1sConfig bp1s_cfg{};
     bp1s_cfg.enabled = bp1s_req_enabled && static_cast<bool>(bp1s_lut_ref);
+    bp1s_cfg.real_exec_enabled = bp1s_cfg.enabled && bp1s_real_exec_enabled_;
     bp1s_cfg.min_skip = bp1s_min_skip_;
     bp1s_cfg.think_open_id = tok_.think_open_id();
     bp1s_cfg.think_close_id = tok_.think_close_id();
@@ -7068,21 +7137,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 std::chrono::steady_clock::now(), check_persistent_cancel())) {
             bool bypassed_for_tool_call = false;
             PersistentToolPeekResult peek_res{};
-            bool has_peek_lp1 = false;
-            bool has_peek_lp2 = false;
-            TokenLogprobEntry peek_lp1{};
-            TokenLogprobEntry peek_lp2{};
-            bool has_peek_dc1 = false;
-            bool has_peek_dc2 = false;
-            DeepConfEntryLps peek_dc1{};
-            DeepConfEntryLps peek_dc2{};
+            bool has_peek_lp[kMaxPersistentToolPeekTokens] = {};
+            TokenLogprobEntry peek_lp[kMaxPersistentToolPeekTokens]{};
+            bool has_peek_dc[kMaxPersistentToolPeekTokens] = {};
+            DeepConfEntryLps peek_dc[kMaxPersistentToolPeekTokens]{};
             const int rem_out_now = max_new - emitted;
             const int ctx_rem_now = ctx_cap - engine_.current_seq_len();
             if (persistent_tool_peek_eligible(
                     persistent_tool_peek_enabled, persistent_enabled, persistent_ctrl,
                     tok_.think_close_id(), tok_.tool_calls_id(), next_tok,
                     rem_out_now, ctx_rem_now, force_tool.active(), rag.has_grammar())) {
-                const bool allow_ws_peek = (rem_out_now >= 3 && ctx_rem_now >= 3);
+                const int max_ws_peek = persistent_tool_peek_max_ws(rem_out_now, ctx_rem_now);
                 const bool need_logits =
                     !base_greedy_fast_path || params.return_logprobs || deepconf_active;
                 uint64_t peek_rng = rng_state;
@@ -7111,42 +7176,46 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         out_tok = static_cast<int64_t>(sample_logits(
                             lg, V, params, hist_for_pen, peek_rng, banned_tok, banned_tok2));
                     }
-                    if (params.return_logprobs) {
-                        TokenLogprobEntry e = compute_token_logprob_host(
+                    if (params.return_logprobs && step_idx >= 0 && step_idx < kMaxPersistentToolPeekTokens) {
+                        peek_lp[step_idx] = compute_token_logprob_host(
                             lg, V, out_tok, params.top_logprobs,
                             [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
-                        if (step_idx == 0) {
-                            peek_lp1 = std::move(e);
-                            has_peek_lp1 = true;
-                        } else {
-                            peek_lp2 = std::move(e);
-                            has_peek_lp2 = true;
-                        }
+                        has_peek_lp[step_idx] = true;
                     }
-                    if (deepconf_active &&
+                    if (deepconf_active && step_idx >= 0 && step_idx < kMaxPersistentToolPeekTokens &&
                         (!params.return_logprobs ||
                          params.top_logprobs < static_cast<int>(dc::kDeepConfMaxTopK))) {
                         DeepConfEntryLps dce = deepconf_lps_from_logits(lg, V, out_tok);
                         if (dce.k > 0) {
-                            if (step_idx == 0) {
-                                peek_dc1 = dce;
-                                has_peek_dc1 = true;
-                            } else {
-                                peek_dc2 = dce;
-                                has_peek_dc2 = true;
-                            }
+                            peek_dc[step_idx] = dce;
+                            has_peek_dc[step_idx] = true;
                         }
                     }
                     return true;
                 };
+                ++persistent_ctrl.tool_peek_attempts;
                 peek_res = execute_persistent_tool_peek(
-                    engine_, tok_.think_close_id(), tok_.tool_calls_id(), allow_ws_peek,
+                    engine_, tok_.think_close_id(), tok_.tool_calls_id(), max_ws_peek,
                     peek_step,
                     [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
                 if (peek_res.outcome == PersistentToolPeekOutcome::BypassToolCall) {
                     bypassed_for_tool_call = true;
                     rng_state = peek_rng;
                     persistent_ctrl.cancel_pending_cue_for_tool_call();
+                } else if (peek_res.outcome == PersistentToolPeekOutcome::NotAvailable ||
+                           (peek_res.reason && std::strcmp(peek_res.reason, "ws_limit_exceeded") == 0)) {
+                    ++persistent_ctrl.tool_peek_fallbacks;
+                    std::fprintf(
+                        stderr,
+                        "[nemochonk][tool-peek] fallback rid=%llu reason=%s n_peek=%d tok0=%lld pos=%d ctx_rem=%d rem_out=%d\n",
+                        static_cast<unsigned long long>(rid),
+                        peek_res.reason ? peek_res.reason : "unknown",
+                        peek_res.n_peek_tokens,
+                        static_cast<long long>(peek_res.peek_tokens[0]),
+                        engine_.current_seq_len(),
+                        ctx_rem_now,
+                        rem_out_now);
+                    std::fflush(stderr);
                 }
             }
             if (bypassed_for_tool_call) {
@@ -7156,23 +7225,26 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 has_pending_logprob = false;
                 has_pending_dc_lp = false;
                 next_tok = peek_res.peek_tokens[0];
-                if (has_peek_lp1) {
-                    pending_logprob = std::move(peek_lp1);
+                if (has_peek_lp[0]) {
+                    pending_logprob = std::move(peek_lp[0]);
                     has_pending_logprob = true;
                 }
-                if (has_peek_dc1) {
+                if (has_peek_dc[0]) {
                     pending_dc_token = peek_res.peek_tokens[0];
-                    pending_dc_lp = peek_dc1;
+                    pending_dc_lp = peek_dc[0];
                     has_pending_dc_lp = true;
                 }
-                if (peek_res.n_engine_advanced == 2) {
-                    deferred_peek_tok = peek_res.peek_tokens[1];
-                    has_deferred_peek_lp = has_peek_lp2;
-                    if (has_peek_lp2) deferred_peek_lp = std::move(peek_lp2);
-                    has_deferred_peek_dc = has_peek_dc2;
-                    if (has_peek_dc2) {
-                        deferred_peek_dc_token = peek_res.peek_tokens[1];
-                        deferred_peek_dc_lp = peek_dc2;
+                deferred_peek_head = 0;
+                deferred_peek_count = 0;
+                for (int k = 1; k < peek_res.n_engine_advanced && k < kMaxPersistentToolPeekTokens; ++k) {
+                    const int slot_i = deferred_peek_count++;
+                    deferred_peek_toks[slot_i] = peek_res.peek_tokens[k];
+                    deferred_peek_has_lp[slot_i] = has_peek_lp[k];
+                    if (has_peek_lp[k]) deferred_peek_lp[slot_i] = std::move(peek_lp[k]);
+                    deferred_peek_has_dc[slot_i] = has_peek_dc[k];
+                    if (has_peek_dc[k]) {
+                        deferred_peek_dc_token[slot_i] = peek_res.peek_tokens[k];
+                        deferred_peek_dc_lp[slot_i] = peek_dc[k];
                     }
                 }
                 continue;
@@ -7208,25 +7280,28 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         }
         if (!emit_one(next_tok)) break;
         live_exact_clear();
-        if (deferred_peek_tok >= 0) {
-            next_tok = deferred_peek_tok;
-            deferred_peek_tok = -1;
-            if (has_deferred_peek_lp) {
-                pending_logprob = std::move(deferred_peek_lp);
+        if (deferred_peek_count > 0) {
+            const int slot_i = deferred_peek_head++;
+            --deferred_peek_count;
+            next_tok = deferred_peek_toks[slot_i];
+            deferred_peek_toks[slot_i] = -1;
+            if (deferred_peek_has_lp[slot_i]) {
+                pending_logprob = std::move(deferred_peek_lp[slot_i]);
                 has_pending_logprob = true;
-                has_deferred_peek_lp = false;
+                deferred_peek_has_lp[slot_i] = false;
             } else {
                 has_pending_logprob = false;
             }
-            if (has_deferred_peek_dc) {
-                pending_dc_token = deferred_peek_dc_token;
-                pending_dc_lp = deferred_peek_dc_lp;
+            if (deferred_peek_has_dc[slot_i]) {
+                pending_dc_token = deferred_peek_dc_token[slot_i];
+                pending_dc_lp = deferred_peek_dc_lp[slot_i];
                 has_pending_dc_lp = true;
-                has_deferred_peek_dc = false;
-                deferred_peek_dc_token = -1;
+                deferred_peek_has_dc[slot_i] = false;
+                deferred_peek_dc_token[slot_i] = -1;
             } else {
                 has_pending_dc_lp = false;
             }
+            if (deferred_peek_count == 0) deferred_peek_head = 0;
             continue;
         }
         // Wave-86 T4: Token 0 is already flushed on SSE; capture exact prompt-end DDR5 snapshot
@@ -7775,6 +7850,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             bool specsplice_used_this_step = false;
             bool specsplice_clamped_step = false;
             specsplice_k12::SpecSplicePlan specsplice_plan_step{};
+            bool bp1s_real_exec_used_this_step = false;
+            hf::nemochonk::bp1s::Bp1sRealExecPlan bp1s_real_exec_plan_step{};
             int32_t clm_last_suffix[kClmSpecMaxSuffixLen] = {};
             size_t clm_last_suffix_len = 0;
             uint8_t clm_last_scope = params.clm_scope_id;
@@ -7787,10 +7864,221 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             const int tail_n = std::min(PromptSuffixIndex::kMaxMatchLen, n_hist);
             const int64_t* tail_ptr = (tail_n > 0) ? (history.data() + (n_hist - tail_n)) : nullptr;
 
+            // Wave-108 D: Real piggybacked BP-1S M<=16 TVD=0 execution (opt-in NEFON_BP1S_REAL_EXEC=1).
+            // Collects contiguous BP-3-safe speculative tokens from grammar forced runs or SpecSplice/
+            // SAM/Suffix/CLM copy chains up to N_skip in [bp1s_min_skip, min(max_verify_m_cap-1, 12)],
+            // appends up to M_unc trailing MTP drafts inside max_verify_m_cap() <= 16, and verifies ALL
+            // rows in ONE single forward_verify call (0 B extra VRAM, exact rollback on any mismatch).
+            if (bp1s_cfg.real_exec_enabled && bp1s_guard.has_value() && !think_budget.in_think &&
+                !step_ch_dsg && !params.return_logprobs && !deepconf_active &&
+                !engine_.batch_slab_mode() && !engine_.in_guest_mode() &&
+                !engine_.hsr_vram_only_dsa_mode() &&
+                (!step_grammar || (step_spec_grammar && engine_.can_verify_masked(1)))) {
+                hf::nemochonk::bp1s::Bp1sRealExecBounds re_bounds{};
+                re_bounds.verify_capacity = eng_vcap;
+                re_bounds.verify_buf_rows = engine_max_verify_m_cap(engine_);
+                re_bounds.max_chunk_k = eng_chunk_cap;
+                re_bounds.headroom_k = std::min({ctx_cap - pos - 1, rem_toks - 1, think_headroom - 1});
+                re_bounds.min_skip = bp1s_min_skip_;
+                re_bounds.max_skip_cap = hf::nemochonk::bp1s::kRealExecDefaultMaxSkip;
+                re_bounds.max_m_unc = hf::nemochonk::bp1s::kDefaultMUnc;
+                re_bounds.deltalog_or_rollback_ok =
+                    !engine_.batch_slab_mode() && !engine_.in_guest_mode() &&
+                    (!step_grammar || engine_.can_verify_masked(1));
+                const int re_max_k = re_bounds.max_draft_k_cap();
+                const int re_cand_cap = std::min({
+                    re_max_k, hf::nemochonk::bp1s::kRealExecDefaultMaxSkip, kMaxSpecDraft});
+                if (re_cand_cap >= bp1s_min_skip_) {
+                    std::array<int32_t, kMaxSpecDraft> re_ids{};
+                    int re_cand_n = 0;
+                    auto re_src = hf::nemochonk::bp1s::Bp1sSkipSource::None;
+                    const auto re_is_barrier = [&](int64_t tid) noexcept -> bool {
+                        return is_barrier_stop(tid) ||
+                               (tok_.think_open_id() >= 0 && tid == tok_.think_open_id()) ||
+                               (tok_.think_close_id() >= 0 && tid == tok_.think_close_id()) ||
+                               (tok_.eos_token_id() >= 0 && tid == tok_.eos_token_id());
+                    };
+                    if (step_spec_grammar && engine_.can_verify_masked(1)) {
+                        const auto g_run = rag.collect_forced_run(
+                            re_cand_cap, V, banned_tok, banned_tok2, engine_.mask_reserved_992_995(),
+                            re_is_barrier, gsp_mask_scratch);
+                        if (g_run.n_forced >= bp1s_min_skip_) {
+                            re_cand_n = std::min(g_run.n_forced, re_cand_cap);
+                            for (int i = 0; i < re_cand_n; ++i) {
+                                re_ids[static_cast<size_t>(i)] = g_run.tokens[static_cast<size_t>(i)];
+                            }
+                            re_src = hf::nemochonk::bp1s::Bp1sSkipSource::GrammarForced;
+                        }
+                    }
+                    if (re_cand_n < bp1s_min_skip_ && specsplice_table) {
+                        specsplice_table->sync(history);
+                        int32_t ss_tmp[specsplice_k12::kMaxMaxKEnv] = {};
+                        int ss_anchor = 0;
+                        const int ss_cap = std::min(re_cand_cap, static_cast<int>(specsplice_k12::kMaxMaxKEnv));
+                        int ss_k = specsplice_table->query_longest_continuation(
+                            history.data(), history.size(),
+                            specsplice_k12::kAnchorMinN, specsplice_k12::kAnchorMaxN,
+                            ss_cap, ss_tmp, &ss_anchor);
+                        ss_k = trim_draft_barrier(ss_tmp, ss_k);
+                        if (step_spec_grammar && ss_k > 0) {
+                            ss_k = rag.legal_draft_prefix(ss_tmp, ss_k);
+                        }
+                        if (ss_k >= bp1s_min_skip_) {
+                            re_cand_n = std::min(ss_k, re_cand_cap);
+                            for (int i = 0; i < re_cand_n; ++i) re_ids[static_cast<size_t>(i)] = ss_tmp[i];
+                            re_src = hf::nemochonk::bp1s::Bp1sSkipSource::SpecSplice;
+                        }
+                    }
+                    if (re_cand_n < bp1s_min_skip_ && can_ngram && tail_n >= 3) {
+                        int32_t ng_tmp[kMaxSpecDraft] = {};
+                        int ng_ml = 0;
+                        int ng_k = suffix_idx.query_source(history, re_cand_cap, ng_tmp, &ng_ml);
+                        if (ng_k < bp1s_min_skip_) {
+                            ng_k = suffix_idx.query_tail(
+                                history, tail_ptr, tail_n, n_hist - 1, re_cand_cap, ng_tmp, /*min_ng=*/3, &ng_ml);
+                        }
+                        if (sam_branch_enabled) {
+                            int32_t sam_tmp[kMaxSpecDraft] = {};
+                            int sam_ml = 0;
+                            const int sam_k = token_sam.query_continuation_i64(
+                                history.data(), history.size(), /*min_match_len=*/4,
+                                re_cand_cap, sam_tmp, &sam_ml);
+                            if (sam_k >= bp1s_min_skip_ && sam_ml >= std::max(4, ng_ml)) {
+                                std::memcpy(ng_tmp, sam_tmp, static_cast<size_t>(sam_k) * sizeof(int32_t));
+                                ng_k = sam_k;
+                            }
+                        }
+                        ng_k = trim_draft_barrier(ng_tmp, ng_k);
+                        if (step_spec_grammar && ng_k > 0) {
+                            ng_k = rag.legal_draft_prefix(ng_tmp, ng_k);
+                        }
+                        if (ng_k >= bp1s_min_skip_) {
+                            re_cand_n = std::min(ng_k, re_cand_cap);
+                            for (int i = 0; i < re_cand_n; ++i) re_ids[static_cast<size_t>(i)] = ng_tmp[i];
+                            re_src = hf::nemochonk::bp1s::Bp1sSkipSource::SuffixOrSam;
+                        }
+                    }
+                    if (re_cand_n < bp1s_min_skip_ && can_clm_spec &&
+                        n_hist >= static_cast<int>(kClmSpecMinSuffixLen)) {
+                        int32_t clm_ctx[kClmSpecMaxSuffixLen] = {};
+                        const size_t c_len = std::min<size_t>(kClmSpecMaxSuffixLen, static_cast<size_t>(n_hist));
+                        const size_t c_base = static_cast<size_t>(n_hist) - c_len;
+                        for (size_t i = 0; i < c_len; ++i) {
+                            clm_ctx[i] = static_cast<int32_t>(history[c_base + i]);
+                        }
+                        int32_t clm_tmp[kMaxSpecDraft] = {};
+                        int clm_k = 0;
+                        size_t clm_ml = 0;
+                        uint8_t clm_sc = params.clm_scope_id;
+                        const int clm_cap = std::min(re_cand_cap, static_cast<int>(kClmMaxSpecLen));
+                        if (clm_->query_suffix_draft(
+                                clm_ctx, c_len, params.clm_scope_id, clm_cap,
+                                clm_tmp, clm_k, /*min_accept_rate=*/0.55f, &clm_ml, &clm_sc) &&
+                            clm_k >= bp1s_min_skip_ && clm_ml >= kClmSpecMinSuffixLen && clm_ml <= c_len) {
+                            clm_k = trim_draft_barrier(clm_tmp, clm_k);
+                            if (step_spec_grammar && clm_k > 0) {
+                                clm_k = rag.legal_draft_prefix(clm_tmp, clm_k);
+                            }
+                            if (clm_k >= bp1s_min_skip_) {
+                                re_cand_n = std::min(clm_k, re_cand_cap);
+                                for (int i = 0; i < re_cand_n; ++i) re_ids[static_cast<size_t>(i)] = clm_tmp[i];
+                                re_src = hf::nemochonk::bp1s::Bp1sSkipSource::Clm;
+                            }
+                        }
+                    }
+                    if (re_cand_n >= bp1s_min_skip_ && re_src != hf::nemochonk::bp1s::Bp1sSkipSource::None) {
+                        std::array<std::string, kMaxSpecDraft> re_strs{};
+                        std::array<std::string_view, kMaxSpecDraft> re_views{};
+                        std::array<bool, kMaxSpecDraft> re_copied{};
+                        const size_t copy_win = std::min<size_t>(history.size(), 512u);
+                        const size_t copy_base = history.size() - copy_win;
+                        for (int bi = 0; bi < re_cand_n; ++bi) {
+                            const int32_t tid = re_ids[static_cast<size_t>(bi)];
+                            re_strs[static_cast<size_t>(bi)] = tok_.decode_one(tid, false);
+                            re_views[static_cast<size_t>(bi)] = re_strs[static_cast<size_t>(bi)];
+                            bool seen_in_ctx = false;
+                            const int32_t prev_t = (bi > 0) ? re_ids[static_cast<size_t>(bi - 1)]
+                                : (history.empty() ? -1 : static_cast<int32_t>(history.back()));
+                            const int32_t next_t = (bi + 1 < re_cand_n) ? re_ids[static_cast<size_t>(bi + 1)] : -1;
+                            for (size_t hi = copy_base; hi < history.size(); ++hi) {
+                                if (history[hi] != static_cast<int64_t>(tid)) continue;
+                                if ((hi > 0 && prev_t >= 0 && history[hi - 1] == static_cast<int64_t>(prev_t)) ||
+                                    (hi + 1 < history.size() && next_t >= 0 && history[hi + 1] == static_cast<int64_t>(next_t))) {
+                                    seen_in_ctx = true;
+                                    break;
+                                }
+                            }
+                            re_copied[static_cast<size_t>(bi)] = seen_in_ctx;
+                        }
+                        bp1s_ctrl.set_in_think(think_budget.in_think);
+                        bp1s_real_exec_plan_step = bp1s_ctrl.plan_real_exec_skip(
+                            re_bounds, re_src, think_budget.in_think,
+                            std::span<const int32_t>(re_ids.data(), static_cast<size_t>(re_cand_n)),
+                            std::span<const std::string_view>(re_views.data(), static_cast<size_t>(re_cand_n)),
+                            std::span<const bool>(re_copied.data(), static_cast<size_t>(re_cand_n)),
+                            /*lookahead_after_span=*/std::string_view{},
+                            &(*bp1s_guard));
+                        if (bp1s_real_exec_plan_step.bp3_vetoes > 0u) {
+                            bp1s_bp3_bpe_vetoes_.fetch_add(
+                                bp1s_real_exec_plan_step.bp3_vetoes, std::memory_order_relaxed);
+                        }
+                        if (bp1s_real_exec_plan_step.active) {
+                            const int unc_budget = std::min(
+                                re_bounds.max_m_unc,
+                                std::max(0, re_max_k - bp1s_real_exec_plan_step.l_skip));
+                            if (unc_budget > 0 && can_mtp && (!adaptive_mtp_k_active || step_mtp_k_cap >= 1)) {
+                                int32_t mtp_buf[kMaxSpecDraft] = {};
+                                const int mtp_req = std::min(
+                                    max_dk, bp1s_real_exec_plan_step.l_skip + unc_budget);
+                                const int mtp_n = draft_mtp_coupled(next_tok, pos, mtp_req, mtp_buf);
+                                bool prefix_match = (mtp_n > bp1s_real_exec_plan_step.l_skip);
+                                for (int i = 0; i < bp1s_real_exec_plan_step.l_skip && prefix_match; ++i) {
+                                    prefix_match =
+                                        (mtp_buf[i] == bp1s_real_exec_plan_step.draft_tokens[static_cast<size_t>(i)]);
+                                }
+                                if (prefix_match) {
+                                    int end_k = trim_draft_barrier(mtp_buf, std::min(mtp_n, mtp_req));
+                                    if (step_spec_grammar && end_k > bp1s_real_exec_plan_step.l_skip) {
+                                        end_k = std::max(
+                                            bp1s_real_exec_plan_step.l_skip,
+                                            rag.legal_draft_prefix(mtp_buf, end_k));
+                                    }
+                                    const int tail_n_ok = end_k - bp1s_real_exec_plan_step.l_skip;
+                                    if (tail_n_ok > 0) {
+                                        (void)bp1s_ctrl.append_real_exec_tail(
+                                            bp1s_real_exec_plan_step, re_bounds,
+                                            std::span<const int32_t>(
+                                                mtp_buf + bp1s_real_exec_plan_step.l_skip,
+                                                static_cast<size_t>(tail_n_ok)));
+                                    }
+                                }
+                            }
+                            const int re_dk = bp1s_real_exec_plan_step.total_k;
+                            if (re_dk >= bp1s_min_skip_ && re_dk <= max_dk &&
+                                (!step_spec_grammar || engine_.can_verify_masked(re_dk))) {
+                                for (int i = 0; i < re_dk; ++i) {
+                                    draft_buf[i] = bp1s_real_exec_plan_step.draft_tokens[static_cast<size_t>(i)];
+                                }
+                                dk = re_dk;
+                                bp1s_real_exec_used_this_step = true;
+                                chosen_src = DraftSource::None;  // Keep EVICT MTP EMA isolated.
+                                if (re_src == hf::nemochonk::bp1s::Bp1sSkipSource::GrammarForced) {
+                                    gsp_used_this_step = true;
+                                    gsp_n_forced = bp1s_real_exec_plan_step.l_skip;
+                                    gsp_n_free = bp1s_real_exec_plan_step.m_unc;
+                                }
+                            } else {
+                                bp1s_real_exec_plan_step.active = false;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Wave-95 (Invention AD): inspect grammar state BEFORE draft_mtp / EVICT.
             // Consecutive strictly H=0 forced tokens are packed directly at 0.00 ms, skipping MTP
             // draft calls when the M=4 window is full or Theorem AD4 selects early_flush.
-            if (step_grammar_spec_pack_base && engine_.can_verify_masked(1)) {
+            if (!bp1s_real_exec_used_this_step && step_grammar_spec_pack_base && engine_.can_verify_masked(1)) {
                 const int gsp_budget = std::min({
                     max_dk,
                     eff_verify_k,
@@ -7881,8 +8169,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 }
             }
 
-            if (gsp_used_this_step) {
+            if (gsp_used_this_step || bp1s_real_exec_used_this_step) {
                 // Forced-packed (and optional AD4-spliced) draft is ready; skip EVICT/MTP completely.
+                // W108-Opus guardrail: a BP-1S real-exec SpecSplice/Suffix/SAM/CLM draft is final too --
+                // without this the EVICT planner / legacy path silently overwrote draft_buf/dk while
+                // bp1s_real_exec_used_this_step stayed true (SpecDepth bypassed, double MTP draft, bogus
+                // real_exec_* / rollback telemetry on a draft BP-1S never planned).
             } else if (use_evict_planner) {
                 // C2: Query BOTH suffix AND .clm candidates, then compare all sources (including MTP,
                 // GAAD, and k=0 pure M=1) using CostBasedDraftPlanner before launching GPU draft work.
@@ -8053,7 +8345,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                                         rem_out_now, ctx_rem_now, force_tool.active(), rag.has_grammar())) {
                                                     const auto bpeek = classify_verify_batch_tool_peek(
                                                         ss_draft64 + off, c_acc, i, static_cast<int64_t>(vr.next_tok),
-                                                        tok_.tool_calls_id(), rem_out_now >= 3 && ctx_rem_now >= 3,
+                                                        tok_.tool_calls_id(), persistent_tool_peek_max_ws(rem_out_now, ctx_rem_now),
                                                         [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
                                                     if (bpeek == VerifyBatchToolPeek::BypassToolCall) {
                                                         persistent_ctrl.cancel_pending_cue_for_tool_call();
@@ -8392,7 +8684,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                                     rem_out_now, ctx_rem_now, force_tool.active(), rag.has_grammar())) {
                                                 const auto bpeek = classify_verify_batch_tool_peek(
                                                     ss_draft64, ss_acc, i, static_cast<int64_t>(ss_out.bonus_token),
-                                                    tok_.tool_calls_id(), rem_out_now >= 3 && ctx_rem_now >= 3,
+                                                    tok_.tool_calls_id(), persistent_tool_peek_max_ws(rem_out_now, ctx_rem_now),
                                                     [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
                                                 if (bpeek == VerifyBatchToolPeek::BypassToolCall) {
                                                     persistent_ctrl.cancel_pending_cue_for_tool_call();
@@ -9016,10 +9308,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             if (step_spec_grammar) {
                 // Rows behind an illegal draft can never be accepted. dk == 0 falls through to the M=1 grammar step.
                 dk = engine_.can_verify_masked(dk) ? rag.legal_draft_prefix(draft_buf, dk) : 0;
+                if (bp1s_real_exec_used_this_step && dk < bp1s_min_skip_) {
+                    bp1s_real_exec_used_this_step = false;
+                    bp1s_real_exec_plan_step.active = false;
+                } else if (bp1s_real_exec_used_this_step) {
+                    bp1s_real_exec_plan_step.l_skip = std::min(bp1s_real_exec_plan_step.l_skip, dk);
+                    bp1s_real_exec_plan_step.m_unc = dk - bp1s_real_exec_plan_step.l_skip;
+                    bp1s_real_exec_plan_step.total_k = dk;
+                    bp1s_real_exec_plan_step.total_m = 1 + dk;
+                }
             }
 
             const bool bp_verbatim_span = bp_ctc_enabled_ && (specsplice_used_this_step || gsp_used_this_step);
             const bool sd_bypass_now = sd_req_bypass ||
+                                       bp1s_real_exec_used_this_step ||
                                        (step_spec_grammar && !bp_verbatim_span) ||
                                        deepconf_rows_wanted ||
                                        step_ch_dsg || (engine_.mtp_rwf_w() != 0.0f) ||
@@ -9045,7 +9347,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 if (sd_dec.applied) {
                     dk = sd_dec.eff_dk;
                 }
-            } else if (bp_verbatim_span && !sd_effort_none && dk > 0 &&
+            } else if (!bp1s_real_exec_used_this_step && bp_verbatim_span && !sd_effort_none && dk > 0 &&
                        !engine_.batch_slab_mode() && !engine_.in_guest_mode() &&
                        !deepconf_rows_wanted && !step_ch_dsg && (engine_.mtp_rwf_w() == 0.0f)) {
                 // Wave-100 T2 Stage A: even without a JSON SpecDepth policy file, verbatim
@@ -9065,7 +9367,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
             if (dk >= 1) {
                 hf::nemochonk::bp1s::Bp1sPlan bp1s_plan_step{};
-                if (bp1s_cfg.enabled && bp1s_guard.has_value() && !think_budget.in_think &&
+                if (!bp1s_real_exec_used_this_step && bp1s_cfg.enabled && bp1s_guard.has_value() && !think_budget.in_think &&
                     (step_grammar || specsplice_used_this_step || gsp_used_this_step) &&
                     dk >= bp1s_min_skip_) {
                     const int bp1s_cand_n = std::min(dk, kMaxSpecDraft);
@@ -9129,7 +9431,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 const bool verify_return_logits = deepconf_rows_wanted && !step_gpu_topk_lp;
                 if (step_greedy_fast) {
                     bool used_tree2 = false;
-                    if (ran_mtp_this_step && !step_spec_grammar && !deepconf_rows_wanted) {
+                    if (!bp1s_real_exec_used_this_step && ran_mtp_this_step && !step_spec_grammar && !deepconf_rows_wanted) {
                         if (uam_tree_a3b2_enabled) {
                             uam_tree_a3b2_attempts_.fetch_add(1, std::memory_order_relaxed);
                             bool uam_gate_rej = false;
@@ -9266,7 +9568,24 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     gsp_alpha_ema = hf::nemochonk::spec_grammar::update_free_alpha_ema(
                         gsp_alpha_ema, gsp_n_forced, gsp_n_free, vr.n_accepted);
                 }
-                if (bp1s_plan_step.active) {
+                if (bp1s_real_exec_used_this_step && bp1s_real_exec_plan_step.active) {
+                    const auto bp1s_out = bp1s_ctrl.record_engine_verify_outcome(
+                        pos, bp1s_real_exec_plan_step.l_skip, vr.n_accepted, static_cast<int32_t>(vr.next_tok));
+                    bp1s_sync_rounds_.fetch_add(1, std::memory_order_relaxed);
+                    bp1s_skipped_tokens_.fetch_add(static_cast<uint64_t>(bp1s_real_exec_plan_step.l_skip), std::memory_order_relaxed);
+                    bp1s_verified_ok_.fetch_add(static_cast<uint64_t>(bp1s_out.verified_ok_count), std::memory_order_relaxed);
+                    bp1s_real_exec_rounds_.fetch_add(1, std::memory_order_relaxed);
+                    bp1s_real_exec_skipped_tokens_.fetch_add(static_cast<uint64_t>(bp1s_real_exec_plan_step.l_skip), std::memory_order_relaxed);
+                    bp1s_real_exec_m_sum_.fetch_add(static_cast<uint64_t>(1 + dk), std::memory_order_relaxed);
+                    if (bp1s_real_exec_plan_step.clamped_by_cap) {
+                        bp1s_real_exec_clamped_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (!bp1s_out.all_ok && bp1s_out.first_mismatch_idx >= 0 &&
+                        bp1s_out.first_mismatch_idx < bp1s_real_exec_plan_step.l_skip) {
+                        bp1s_rollbacks_.fetch_add(1, std::memory_order_relaxed);
+                        bp1s_real_exec_rollbacks_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else if (bp1s_plan_step.active) {
                     const auto bp1s_out = bp1s_ctrl.record_engine_verify_outcome(
                         pos, bp1s_plan_step.l_skip, vr.n_accepted, static_cast<int32_t>(vr.next_tok));
                     bp1s_sync_rounds_.fetch_add(1, std::memory_order_relaxed);
@@ -9385,7 +9704,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                 rem_out_now, ctx_rem_now, force_tool.active(), rag.has_grammar())) {
                             const auto bpeek = classify_verify_batch_tool_peek(
                                 vr.accepted, vr.n_accepted, i, static_cast<int64_t>(vr.next_tok),
-                                tok_.tool_calls_id(), rem_out_now >= 3 && ctx_rem_now >= 3,
+                                tok_.tool_calls_id(), persistent_tool_peek_max_ws(rem_out_now, ctx_rem_now),
                                 [this](int64_t tid) { return tok_.decode_one(tid, /*skip_special_tokens=*/false); });
                             if (bpeek == VerifyBatchToolPeek::BypassToolCall) {
                                 persistent_ctrl.cancel_pending_cue_for_tool_call();
@@ -9931,6 +10250,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     res.persistent_cues_started = persistent_ctrl.cues_started;
     res.persistent_cues_completed = persistent_ctrl.cues_completed;
     res.persistent_cues_interrupted = persistent_ctrl.cues_interrupted;
+    res.persistent_tool_peek_bypasses = persistent_ctrl.tool_peek_bypasses;
     if (persistent_enabled) {
         persistent_ctrl.update_elapsed(td1);
         res.persistent_elapsed_s = persistent_ctrl.elapsed_s;
@@ -11952,6 +12272,7 @@ void NemoChonkHttpServer::run() {
         const auto lora_snap = engine_.active_runtime_lora_snapshot();
         const auto tw_st = tool_wait_status();
         const auto vs = engine_.vision_status();
+        const auto pro7_stats = engine_.pro7_dual_gpu_stats();
         return {
             {"status", "ok"},
             {"engine", "nemochonk"},
@@ -11995,6 +12316,9 @@ void NemoChonkHttpServer::run() {
             {"tool_wait_hot", tw_st.tool_wait_hot},
             {"tool_wait_ttl_ms", tw_st.ttl_remaining_ms},
             {"warm_chunk_preempt", warm_chunk_preempt_enabled()},
+            {"pro7_connected", pro7_stats.connected},
+            {"pro7_reconnects", pro7_stats.reconnect_count},
+            {"pro7_fallbacks", pro7_stats.fallback_count},
             {"vram_used_mib", std::round(vram.used_bytes / 104857.6) / 10.0},
             {"vram_total_mib", std::round(vram.total_bytes / 104857.6) / 10.0}
         };
@@ -12340,6 +12664,7 @@ void NemoChonkHttpServer::run() {
             }},
             {"bp1s_deferred_audit", {
                 {"enabled", bp1s_enabled_},
+                {"real_exec_enabled", bp1s_enabled_ && bp1s_real_exec_enabled_},
                 {"min_skip", bp1s_min_skip_},
                 {"lut_loaded", static_cast<bool>(bp3_lut_)},
                 {"lut_path", bp3_lut_path_},
@@ -12347,7 +12672,12 @@ void NemoChonkHttpServer::run() {
                 {"skipped_tokens", bp1s_skipped_tokens_.load(std::memory_order_relaxed)},
                 {"verified_ok", bp1s_verified_ok_.load(std::memory_order_relaxed)},
                 {"rollbacks", bp1s_rollbacks_.load(std::memory_order_relaxed)},
-                {"bp3_bpe_vetoes", bp1s_bp3_bpe_vetoes_.load(std::memory_order_relaxed)}
+                {"bp3_bpe_vetoes", bp1s_bp3_bpe_vetoes_.load(std::memory_order_relaxed)},
+                {"real_exec_rounds", bp1s_real_exec_rounds_.load(std::memory_order_relaxed)},
+                {"real_exec_skipped_tokens", bp1s_real_exec_skipped_tokens_.load(std::memory_order_relaxed)},
+                {"real_exec_m_sum", bp1s_real_exec_m_sum_.load(std::memory_order_relaxed)},
+                {"real_exec_rollbacks", bp1s_real_exec_rollbacks_.load(std::memory_order_relaxed)},
+                {"real_exec_clamped", bp1s_real_exec_clamped_.load(std::memory_order_relaxed)}
             }},
             {"ak5_gdp3_ring", {
                 {"enabled", engine_.ak5_gdp3_ring_enabled()},
@@ -12366,6 +12696,7 @@ void NemoChonkHttpServer::run() {
                     {"remote_calls", p7.remote_calls},
                     {"remote_timeouts", p7.remote_timeouts},
                     {"fallback_count", p7.fallback_count},
+                    {"reconnect_count", p7.reconnect_count},
                     {"avg_rtt_us", p7.avg_rtt_us}
                 };
             }()},

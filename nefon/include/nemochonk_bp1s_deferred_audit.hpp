@@ -21,6 +21,7 @@
 #include "nefon_bp3_tekken_guard.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -32,9 +33,11 @@
 namespace hf::nemochonk::bp1s {
 
 inline constexpr bool kDefaultEnabled = false;
+inline constexpr bool kDefaultRealExecEnabled = false;
 inline constexpr int kMinSkipFloor = 4;
 inline constexpr int kMinSkipCap = 16;
 inline constexpr int kMinSkipDefault = 4;
+inline constexpr int kRealExecDefaultMaxSkip = 12;
 inline constexpr int kMaxSyncRows = 16;
 inline constexpr int kDefaultMUnc = 4;
 inline constexpr int64_t kDefaultThinkOpenId = 34;
@@ -79,6 +82,7 @@ static_assert(kMinSkipFloor == static_cast<int>(nefon::bp3::kMinSkipSpanLen),
 
 struct Bp1sConfig {
     bool enabled = kDefaultEnabled;
+    bool real_exec_enabled = kDefaultRealExecEnabled;
     int min_skip = kMinSkipDefault;
     int max_sync_rows = kMaxSyncRows;
     int default_m_unc = kDefaultMUnc;
@@ -104,6 +108,51 @@ enum class Bp1sRejectReason : uint8_t {
     Bp3BpeVeto = 6,
     UncertainTailMissing = 7,
     MismatchedLengths = 8,
+};
+
+enum class Bp1sSkipSource : uint8_t {
+    None = 0,
+    GrammarForced = 1,
+    SpecSplice = 2,
+    SuffixOrSam = 3,
+    Clm = 4,
+};
+
+struct Bp1sRealExecBounds {
+    int verify_capacity = 0;         // engine.verify_capacity() (bounded by MAX_SPEC_K, verify_buf_rows_-1, GDP ring/DeltaLog/WY)
+    int verify_buf_rows = 0;         // engine.verify_buf_rows()
+    int max_chunk_k = kMaxSyncRows - 1;
+    int headroom_k = 0;              // min(ctx_cap - pos - 1, rem_toks - 1, think_headroom - 1)
+    int min_skip = kMinSkipDefault;
+    int max_skip_cap = kRealExecDefaultMaxSkip;
+    int max_m_unc = kDefaultMUnc;
+    bool deltalog_or_rollback_ok = false;
+
+    [[nodiscard]] constexpr int max_verify_m_cap() const noexcept {
+        if (!deltalog_or_rollback_ok || verify_capacity <= 0 || verify_buf_rows <= 1) return 0;
+        const int cap_from_vcap = verify_capacity + 1;
+        const int cap_from_chunk = (max_chunk_k > 0) ? (max_chunk_k + 1) : kMaxSyncRows;
+        const int cap_from_head = (headroom_k > 0) ? (headroom_k + 1) : 1;
+        return std::min({kMaxSyncRows, verify_buf_rows, cap_from_vcap, cap_from_chunk, cap_from_head});
+    }
+
+    [[nodiscard]] constexpr int max_draft_k_cap() const noexcept {
+        const int m = max_verify_m_cap();
+        return (m > 1) ? (m - 1) : 0;
+    }
+};
+
+struct Bp1sRealExecPlan {
+    bool active = false;
+    Bp1sRejectReason reason = Bp1sRejectReason::Disabled;
+    Bp1sSkipSource source = Bp1sSkipSource::None;
+    int l_skip = 0;
+    int m_unc = 0;
+    int total_k = 0;  // l_skip + m_unc <= max_draft_k_cap() <= 15
+    int total_m = 0;  // 1 + total_k <= max_verify_m_cap() <= 16
+    uint32_t bp3_vetoes = 0;
+    bool clamped_by_cap = false;
+    std::array<int32_t, kMaxSyncRows> draft_tokens{};
 };
 
 struct Bp1sTelemetry {
@@ -488,6 +537,144 @@ public:
             out.accepted_total = clamped_acc;
             out.oracle_token = bonus_or_oracle_tok;
             tel_.verified_ok += static_cast<uint64_t>(l_skip);
+        }
+        return out;
+    }
+
+    // Wave-108 D: Real piggybacked M<=16 speculative skip planner (TVD = 0.000000).
+    // Collects contiguous BP-3-safe prefix from grammar/SpecSplice/SAM/CLM candidate chain
+    // up to N_skip in [min_skip, min(max_verify_m_cap() - 1, 12)], leaving headroom inside
+    // max_verify_m_cap() <= 16 for trailing M_unc MTP drafts.
+    [[nodiscard]] constexpr Bp1sRealExecPlan plan_real_exec_skip(
+        const Bp1sRealExecBounds& bounds,
+        Bp1sSkipSource source,
+        bool in_think_now,
+        std::span<const int32_t> cand_ids,
+        std::span<const std::string_view> cand_bytes,
+        std::span<const bool> cand_copied_flags,
+        std::string_view lookahead_after_span,
+        nefon::bp3::TekkenGuard* guard) noexcept {
+        Bp1sRealExecPlan plan{};
+        plan.source = source;
+        if (!cfg_.enabled || !cfg_.real_exec_enabled || !bounds.deltalog_or_rollback_ok) {
+            plan.reason = Bp1sRejectReason::Disabled;
+            return plan;
+        }
+        if (in_think() || in_think_now) {
+            plan.reason = Bp1sRejectReason::InThinkHardKill;
+            return plan;
+        }
+        if (source == Bp1sSkipSource::None) {
+            plan.reason = Bp1sRejectReason::NotStructuredPostThink;
+            return plan;
+        }
+        const int n_cand = static_cast<int>(cand_ids.size());
+        if (n_cand != static_cast<int>(cand_bytes.size()) ||
+            n_cand != static_cast<int>(cand_copied_flags.size())) {
+            plan.reason = Bp1sRejectReason::MismatchedLengths;
+            return plan;
+        }
+        const int max_k = bounds.max_draft_k_cap();
+        const int eff_min = std::max({kMinSkipFloor, cfg_.min_skip, bounds.min_skip});
+        if (max_k < eff_min || n_cand < eff_min) {
+            plan.reason = Bp1sRejectReason::SpanTooShort;
+            return plan;
+        }
+        if (guard == nullptr || guard->status() != nefon::bp3::LutStatus::Ok) {
+            plan.reason = Bp1sRejectReason::LutMissingOrInvalid;
+            return plan;
+        }
+        const int max_skip_cap = std::clamp(bounds.max_skip_cap, kMinSkipFloor, kRealExecDefaultMaxSkip);
+        const int max_l_skip = std::min({max_skip_cap, kRealExecDefaultMaxSkip, max_k});
+        if (max_l_skip < eff_min) {
+            plan.reason = Bp1sRejectReason::SpanTooShort;
+            return plan;
+        }
+        const int eval_cap = std::min(n_cand, max_l_skip);
+        if (n_cand > max_l_skip) {
+            plan.clamped_by_cap = true;
+        }
+        guard->reset();
+        int safe_prefix = 0;
+        for (int i = 0; i < eval_cap; ++i) {
+            const std::string_view next_b =
+                (i + 1 < n_cand) ? cand_bytes[static_cast<size_t>(i + 1)] : lookahead_after_span;
+            const auto dec = guard->evaluate_token(
+                cand_ids[static_cast<size_t>(i)],
+                cand_bytes[static_cast<size_t>(i)],
+                next_b,
+                cand_copied_flags[static_cast<size_t>(i)]);
+            if (!dec.allow_skip) {
+                ++plan.bp3_vetoes;
+                ++tel_.bp3_bpe_vetoes;
+                break;
+            }
+            plan.draft_tokens[static_cast<size_t>(safe_prefix)] = cand_ids[static_cast<size_t>(i)];
+            ++safe_prefix;
+        }
+        if (!skip_len_allowed(safe_prefix, eff_min)) {
+            plan.reason = (plan.bp3_vetoes > 0u)
+                ? Bp1sRejectReason::Bp3BpeVeto
+                : Bp1sRejectReason::SpanTooShort;
+            return plan;
+        }
+        plan.active = true;
+        plan.reason = Bp1sRejectReason::Ok;
+        plan.l_skip = safe_prefix;
+        plan.m_unc = 0;
+        plan.total_k = safe_prefix;
+        plan.total_m = 1 + safe_prefix;
+        return plan;
+    }
+
+    // Appends trailing uncertain MTP draft tokens strictly within max_verify_m_cap() <= 16.
+    constexpr int append_real_exec_tail(
+        Bp1sRealExecPlan& plan,
+        const Bp1sRealExecBounds& bounds,
+        std::span<const int32_t> tail_tokens) const noexcept {
+        if (!plan.active || plan.l_skip <= 0) return 0;
+        const int max_k = bounds.max_draft_k_cap();
+        const int room = std::max(0, max_k - plan.l_skip);
+        const int unc_cap = std::min({std::max(0, bounds.max_m_unc), room, static_cast<int>(tail_tokens.size())});
+        if (static_cast<int>(tail_tokens.size()) > unc_cap && room < bounds.max_m_unc) {
+            plan.clamped_by_cap = true;
+        }
+        for (int j = 0; j < unc_cap; ++j) {
+            plan.draft_tokens[static_cast<size_t>(plan.l_skip + j)] = tail_tokens[static_cast<size_t>(j)];
+        }
+        plan.m_unc = unc_cap;
+        plan.total_k = plan.l_skip + unc_cap;
+        plan.total_m = 1 + plan.total_k;
+        return unc_cap;
+    }
+
+    // Executes one piggybacked TVD=0 verify round against an engine callback (exact rollback on mismatch).
+    // `verify_fn(pending_tok, draft_span)` must return `{n_accepted, oracle_or_bonus_tok}` after
+    // verifying EVERY row in `draft_span` against exact target logits and rolling back to
+    // `base_pos + 1 + n_accepted` on any mismatch.
+    template <typename VerifyFn>
+    [[nodiscard]] Bp1sAuditOutcome execute_real_exec_round(
+        int base_pos,
+        int32_t pending_tok,
+        const Bp1sRealExecPlan& plan,
+        VerifyFn&& verify_fn) noexcept {
+        if (!plan.active || plan.total_k <= 0 || plan.l_skip <= 0 || plan.total_m != 1 + plan.total_k ||
+            plan.total_m > kMaxSyncRows) {
+            return Bp1sAuditOutcome{.all_ok = false};
+        }
+        const auto [raw_acc, oracle_tok] = verify_fn(
+            pending_tok,
+            std::span<const int32_t>(plan.draft_tokens.data(), static_cast<size_t>(plan.total_k)));
+        const int n_acc = std::clamp(static_cast<int>(raw_acc), 0, plan.total_k);
+        auto out = record_engine_verify_outcome(base_pos, plan.l_skip, n_acc, oracle_tok);
+        if (n_acc < plan.total_k) {
+            out.rollback_invoked = true;
+            if (n_acc >= plan.l_skip) {
+                out.all_ok = false;
+                out.first_mismatch_idx = n_acc;
+                out.rollback_to_pos = base_pos + n_acc;
+                ++tel_.rollbacks;
+            }
         }
         return out;
     }

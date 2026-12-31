@@ -61,6 +61,14 @@ struct Pro7DeviceState {
     uint8_t*     d_append_stage   = nullptr; // 16 MiB HBM2 scratch if needed
     uint32_t*    d_skv_alloc      = nullptr; // [8] monotonic side-pool bump allocator
     uint32_t*    d_skv_hits       = nullptr; // [1] hit counter per decode step
+    // Wave-108A: Multi-slot partition + ROLM/LEND Pass-1 top-K stash (carved from 512 MiB workspace -> 0 tokens lost)
+    uint32_t*    d_num_slots        = nullptr; // [1] active partition count in [1..kMaxPro7Slots]
+    uint32_t*    d_slot_stride      = nullptr; // [1] active slot stride (64-tok aligned when >1 slot)
+    uint32_t*    d_slot_past_len    = nullptr; // [kMaxPro7Slots * kDsaLayers] per-slot per-layer past_len
+    int32_t*     d_topk_stash       = nullptr; // [kMaxPro7Slots * kDsaLayers * kMaxDecodeM * kMaxTopK] (4 MiB in WS)
+    uint32_t*    d_topk_stash_count = nullptr; // [kMaxPro7Slots * kDsaLayers * kMaxDecodeM]
+    uint32_t*    d_topk_stash_gen   = nullptr; // [kMaxPro7Slots * kDsaLayers] monotonic non-zero generation
+    uint32_t*    d_topk_stash_m     = nullptr; // [kMaxPro7Slots * kDsaLayers] stashed M rows
     Pro7LayerDevicePtrs layers[kDsaLayers]{};
 };
 

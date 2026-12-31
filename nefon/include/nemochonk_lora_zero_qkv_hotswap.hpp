@@ -1046,6 +1046,72 @@ inline ZeroQkvHotswapPlan plan_zero_qkv_hotswap(
     return plan;
 }
 
+// W108-E (P0-1): Runtime depth-aware wrapper over evaluate_hotswap_pair().
+// Static cartridge certification at boot runs before V4 initializes v4_k_micro_,
+// so cert.v4_depth is recorded as 1 even when runtime V4 executes at depth 3.
+// The true KV-preservation invariant is owner_v4_depth == cur_v4_depth (> 0),
+// alongside full QKV-leak scan, spectral norm, and pairwise-diff checks.
+inline ZeroQkvPairDecision evaluate_hotswap_pair_for_depths(
+    const ZeroQkvHotswapCert& prev_cert,
+    const ZeroQkvHotswapCert& next_cert,
+    int owner_v4_depth,
+    int cur_v4_depth,
+    const ZeroQkvHotswapPolicy& policy,
+    double pair_diff_norm = -1.0,
+    bool fixed_slots_qkv_free = true) noexcept
+{
+    if (!policy.enabled) {
+        ZeroQkvPairDecision d;
+        d.reason = "disabled";
+        return d;
+    }
+    if (owner_v4_depth <= 0 || cur_v4_depth <= 0 || owner_v4_depth != cur_v4_depth) {
+        ZeroQkvPairDecision d;
+        d.reason = "v4_depth_changed";
+        return d;
+    }
+    ZeroQkvHotswapCert eff_prev = prev_cert;
+    ZeroQkvHotswapCert eff_next = next_cert;
+    eff_prev.v4_depth = owner_v4_depth;
+    eff_next.v4_depth = cur_v4_depth;
+    return evaluate_hotswap_pair(
+        eff_prev, eff_next, owner_v4_depth, cur_v4_depth,
+        policy, pair_diff_norm, fixed_slots_qkv_free);
+}
+
+// W108-E (P0-1): Opt-in NEFON_LORA_ANSWER_DECODE_ONLY (default 0).
+// When enabled, Slot-2 adapters gated to AnswerOnly are suppressed during prefill
+// so multi-turn prompts keep 100% Base fast paths and bit-identical prefill KV/GDP
+// across Base and all :answer cartridges, allowing prefix-hash sharing & zero-wipe swaps.
+inline bool parse_answer_decode_only_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_LORA_ANSWER_DECODE_ONLY");
+    return detail::parse_strict_opt_in_bool(v);
+}
+
+inline constexpr bool should_suppress_answer_lora_in_prefill(
+    bool answer_decode_only_enabled,
+    bool is_prefill,
+    bool is_answer_only_gate) noexcept
+{
+    return answer_decode_only_enabled && is_prefill && is_answer_only_gate;
+}
+
+inline constexpr bool should_exclude_slot2_from_prefix_hash(
+    bool answer_decode_only_enabled,
+    bool is_base_slot2,
+    bool is_answer_only_gate) noexcept
+{
+    return answer_decode_only_enabled && !is_base_slot2 && is_answer_only_gate;
+}
+
+inline constexpr bool can_noop_answer_lora_swap(
+    bool answer_decode_only_enabled,
+    bool prev_is_base_or_answer,
+    bool next_is_base_or_answer) noexcept
+{
+    return answer_decode_only_enabled && prev_is_base_or_answer && next_is_base_or_answer;
+}
+
 } // namespace zero_qkv
 } // namespace nemochonk
 } // namespace hf

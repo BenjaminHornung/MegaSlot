@@ -5818,7 +5818,8 @@ static __global__ __launch_bounds__(256) void v4_bf16_reentry_s2_t12_kernel(
     const float* __restrict__ pending_wl,
     const float* __restrict__ pending_retl,
     float pending_max_forget,
-    const int32_t* __restrict__ d_early_stop)
+    const int32_t* __restrict__ d_early_stop,
+    const uint8_t* __restrict__ d_row_mask = nullptr)
 {
     const bool es = (d_early_stop != nullptr && d_early_stop[0] != 0);
     if (es && !kHasPendingWr) return;
@@ -5855,6 +5856,48 @@ static __global__ __launch_bounds__(256) void v4_bf16_reentry_s2_t12_kernel(
             for (int s = 0; s < kNumStreams; ++s) {
                 const int idx = s * kDim + d;
                 qout.store(idx, fmaf(qin[idx], s_wr_ret[s], u * s_wr_w[s]));
+            }
+        }
+        return;
+    }
+
+    // Wave-108G: native d_row_mask restore for multi-CTA c2_r3 (matches w84_v4_bf16_c2_r3_single_fp24_kernel 0-ULP).
+    if (d_row_mask != nullptr && d_row_mask[m] == 0u) {
+        const float* sp = P_in + row;
+        const FP24Planes qout = s_out + row;
+        if constexpr (kFusedRead) {
+            if (tile != 0) return;
+            if (tid < kNumStreams) s_r[tid] = d_sigmoid(read_logit[tid]);
+            __syncthreads();
+            float r1[kNumStreams];
+            for (int s = 0; s < kNumStreams; ++s) r1[s] = s_r[s];
+            float sq = 0.0f;
+            #pragma unroll 1
+            for (int col = tid; col < kDim; col += 256) {
+                float v3[kNumStreams];
+                for (int s = 0; s < kNumStreams; ++s) {
+                    const int idx = s * kDim + col;
+                    uint16_t h;
+                    uint8_t l;
+                    pack24(sp[idx], h, l);
+                    qout.hi[idx] = h;
+                    qout.lo[idx] = l;
+                    v3[s] = unpack24(h, l);
+                }
+                float mix = 0.0f;
+                for (int s = 0; s < kNumStreams; ++s) mix = fmaf(r1[s], v3[s], mix);
+                sq = fmaf(mix, mix, sq);
+            }
+            __syncthreads();
+            d_fused_read_epilogue(
+                [&](int s, int col) -> float { return qout[static_cast<size_t>(s) * kDim + col]; },
+                tid, m, sq, 0.0f, s_red, r1, nullptr, norm_w, d_mixed_out, nullptr, nullptr,
+                norm_eps, /*seq_reduce=*/true);
+        } else {
+            #pragma unroll
+            for (int s = 0; s < kNumStreams; ++s) {
+                const int idx = s * kDim + d;
+                qout.store(idx, sp[idx]);
             }
         }
         return;
@@ -5989,11 +6032,13 @@ static __global__ __launch_bounds__(256) void v4_bf16_combine_s1_t12_kernel(
     const float* __restrict__ pending_wl,
     const float* __restrict__ pending_retl,
     float pending_max_forget,
-    const int32_t* __restrict__ d_early_stop)
+    const int32_t* __restrict__ d_early_stop,
+    const uint8_t* __restrict__ d_row_mask = nullptr)
 {
     if (d_early_stop != nullptr && d_early_stop[0] != 0) return;
 
     const int m = static_cast<int>(blockIdx.x);
+    if (d_row_mask != nullptr && d_row_mask[m] == 0u) return;
     const int tile = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -6098,7 +6143,8 @@ static __global__ __launch_bounds__(256) void v4_bf16_combine_s2_t12_kernel(
     const float* __restrict__ pending_wl,
     const float* __restrict__ pending_retl,
     float pending_max_forget,
-    const int32_t* __restrict__ d_early_stop)
+    const int32_t* __restrict__ d_early_stop,
+    const uint8_t* __restrict__ d_row_mask = nullptr)
 {
     constexpr bool fused_read = kRunEpi && kFusedRead;
     constexpr bool fused_dual = fused_read && kFusedDual;
@@ -6161,6 +6207,64 @@ static __global__ __launch_bounds__(256) void v4_bf16_combine_s2_t12_kernel(
                 norm_eps, seq_reduce);
         }
         return;
+    }
+
+    // Wave-108G: native d_row_mask restore (eliminates v4_restore_halted_rows_fp24_kernel and
+    // unlocks 12-tile multi-CTA combine for M=4..16; 0-ULP identical to w84_v4_bf16_combine_single_fp24_kernel).
+    if (d_row_mask != nullptr && d_row_mask[m] == 0u) {
+        if constexpr (!kRunEpi) {
+            return;
+        } else {
+            if constexpr (fused_read) {
+                if (tile != 0) return;
+                if (tid == 0 && d_skip_flags != nullptr) d_skip_flags[m] = 0u;
+                if (tid < kNumStreams) s_r[tid] = d_sigmoid(read_logit1[tid]);
+                if constexpr (fused_dual) {
+                    if (tid < kNumStreams) s_r[kNumStreams + tid] = d_sigmoid(read_logit2[tid]);
+                }
+                __syncthreads();
+                float r1[kNumStreams], r2[kNumStreams];
+                for (int s = 0; s < kNumStreams; ++s) {
+                    r1[s] = s_r[s];
+                    r2[s] = fused_dual ? s_r[kNumStreams + s] : 0.0f;
+                }
+                float sq1 = 0.0f, sq2 = 0.0f;
+                #pragma unroll 1
+                for (int col = tid; col < kDim; col += 256) {
+                    float v3[kNumStreams];
+                    for (int s = 0; s < kNumStreams; ++s) {
+                        const int idx = s * kDim + col;
+                        uint16_t h;
+                        uint8_t l;
+                        pack24(sp[idx], h, l);
+                        q.hi[idx] = h;
+                        q.lo[idx] = l;
+                        v3[s] = unpack24(h, l);
+                    }
+                    float m1 = 0.0f, m2 = 0.0f;
+                    for (int s = 0; s < kNumStreams; ++s) {
+                        m1 = fmaf(r1[s], v3[s], m1);
+                        if constexpr (fused_dual) m2 = fmaf(r2[s], v3[s], m2);
+                    }
+                    sq1 = fmaf(m1, m1, sq1);
+                    sq2 = fmaf(m2, m2, sq2);
+                }
+                __syncthreads();
+                d_fused_read_epilogue(
+                    [&](int s, int col) -> float { return q[static_cast<size_t>(s) * kDim + col]; },
+                    tid, m, sq1, sq2, s_red, r1, r2,
+                    norm_w1, out1, fused_dual ? norm_w2 : nullptr, fused_dual ? out2 : nullptr,
+                    norm_eps, seq_reduce);
+            } else {
+                if (tile == 0 && tid == 0 && d_skip_flags != nullptr) d_skip_flags[m] = 0u;
+                #pragma unroll
+                for (int s = 0; s < kNumStreams; ++s) {
+                    const int idx = s * kDim + d;
+                    q.store(idx, sp[idx]);
+                }
+            }
+            return;
+        }
     }
 
     if (tid < kNumStreams * kNumStreams) s_cs[tid] = cross_stream[tid];
@@ -6377,13 +6481,18 @@ static __global__ __launch_bounds__(256) void v4_bf16_combine_epi_reentry_s1_t12
     float micro_skip_tau,
     uint8_t* d_skip_flags,
     float* __restrict__ tmp_part,
-    const int32_t* __restrict__ d_early_stop)
+    const int32_t* __restrict__ d_early_stop,
+    const uint8_t* __restrict__ d_row_mask = nullptr)
 {
     if (d_early_stop != nullptr && d_early_stop[0] != 0) return;
 
     const int m = static_cast<int>(blockIdx.x);
     const int tile = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
+    if (d_row_mask != nullptr && d_row_mask[m] == 0u) {
+        if (tile == 0 && tid == 0 && d_skip_flags != nullptr) d_skip_flags[m] = 0u;
+        return;
+    }
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int d = tile * kBf16TileCols + tid;
@@ -7980,7 +8089,8 @@ inline void launch_v4_micro_combine_bf16_fp24(
     const float* pending_wl = nullptr,
     const float* pending_retl = nullptr,
     float pending_max_forget = 0.0f,
-    const int32_t* d_early_stop = nullptr)
+    const int32_t* d_early_stop = nullptr,
+    const uint8_t* d_row_mask = nullptr)
 {
     if (!bank.loaded() || !bank.bf16_mode || pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0 ||
         !P_in || !hi_inout || !lo_inout || !tmp_buf) return;
@@ -8000,11 +8110,11 @@ inline void launch_v4_micro_combine_bf16_fp24(
     if (has_pwr) {
         dev_detail::v4_bf16_combine_s1_t12_kernel<true><<<grid, 256, 0, stream>>>(
             P_in, q, bank.delta_down_w_bf16, bank.tok0_w_sum_f32, tmp_part,
-            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop, d_row_mask);
     } else {
         dev_detail::v4_bf16_combine_s1_t12_kernel<false><<<grid, 256, 0, stream>>>(
             P_in, q, bank.delta_down_w_bf16, bank.tok0_w_sum_f32, tmp_part,
-            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop, d_row_mask);
     }
     const float* rl2 = fused_dual ? read_logit2 : nullptr;
     const float* nw2 = fused_dual ? norm_w2 : nullptr;
@@ -8016,14 +8126,14 @@ inline void launch_v4_micro_combine_bf16_fp24(
                 bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
                 bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, micro_skip_tau, d_skip_flags,
                 read_logit1, norm_w1, out1, rl2, nw2, o2, norm_eps, seq_reduce,
-                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop, d_row_mask);
         } else {
             dev_detail::v4_bf16_combine_s2_t12_kernel<true, true, false, true><<<grid, 256, 0, stream>>>(
                 P_in, q, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
                 bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
                 bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, micro_skip_tau, d_skip_flags,
                 read_logit1, norm_w1, out1, rl2, nw2, o2, norm_eps, seq_reduce,
-                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop, d_row_mask);
         }
     } else if (fused_read) {
         if (has_pwr) {
@@ -8032,14 +8142,14 @@ inline void launch_v4_micro_combine_bf16_fp24(
                 bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
                 bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, micro_skip_tau, d_skip_flags,
                 read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, norm_eps, seq_reduce,
-                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop, d_row_mask);
         } else {
             dev_detail::v4_bf16_combine_s2_t12_kernel<true, false, false, true><<<grid, 256, 0, stream>>>(
                 P_in, q, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
                 bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
                 bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, micro_skip_tau, d_skip_flags,
                 read_logit1, norm_w1, out1, nullptr, nullptr, nullptr, norm_eps, seq_reduce,
-                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop, d_row_mask);
         }
     } else {
         if (has_pwr) {
@@ -8048,14 +8158,14 @@ inline void launch_v4_micro_combine_bf16_fp24(
                 bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
                 bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, micro_skip_tau, d_skip_flags,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps, seq_reduce,
-                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+                pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop, d_row_mask);
         } else {
             dev_detail::v4_bf16_combine_s2_t12_kernel<false, false, false, true><<<grid, 256, 0, stream>>>(
                 P_in, q, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
                 bank.cross_stream, bank.film_gamma, bank.film_beta, bank.delta_up_w_bf16, bank.tok0_b,
                 bank.tok2_w_bf16, bank.tok2_b, bank.eta, bank.g_tanh, pair_slot, micro_skip_tau, d_skip_flags,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps, seq_reduce,
-                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+                nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop, d_row_mask);
         }
     }
 }
@@ -8083,7 +8193,8 @@ inline void launch_v4_micro_bf16_combine_and_reentry_fp24(
     const float* pending_wl = nullptr,
     const float* pending_retl = nullptr,
     float pending_max_forget = 0.0f,
-    const int32_t* d_early_stop = nullptr)
+    const int32_t* d_early_stop = nullptr,
+    const uint8_t* d_row_mask = nullptr)
 {
     if (!bank_m2.loaded() || !bank_m2.bf16_mode || !bank_m3.loaded() || !bank_m3.bf16_mode ||
         pair_slot < 0 || pair_slot >= kNumL3Pairs || M <= 0 ||
@@ -8103,39 +8214,39 @@ inline void launch_v4_micro_bf16_combine_and_reentry_fp24(
     if (has_pwr) {
         dev_detail::v4_bf16_combine_s1_t12_kernel<true><<<grid, 256, 0, stream>>>(
             P_inout, q, bank_m2.delta_down_w_bf16, bank_m2.tok0_w_sum_f32, tmp_part,
-            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop, d_row_mask);
         dev_detail::v4_bf16_combine_s2_t12_kernel<false, false, true, false><<<grid, 256, 0, stream>>>(
             P_inout, q, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
             bank_m2.cross_stream, bank_m2.film_gamma, bank_m2.film_beta, bank_m2.delta_up_w_bf16, bank_m2.tok0_b,
             bank_m2.tok2_w_bf16, bank_m2.tok2_b, bank_m2.eta, bank_m2.g_tanh, pair_slot, micro_skip_tau, d_skip_flags,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps, true,
-            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop);
+            pending_upd1, pending_upd2, pending_wl, pending_retl, pending_max_forget, d_early_stop, d_row_mask);
     } else {
         dev_detail::v4_bf16_combine_s1_t12_kernel<false><<<grid, 256, 0, stream>>>(
             P_inout, q, bank_m2.delta_down_w_bf16, bank_m2.tok0_w_sum_f32, tmp_part,
-            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop, d_row_mask);
         dev_detail::v4_bf16_combine_s2_t12_kernel<false, false, false, false><<<grid, 256, 0, stream>>>(
             P_inout, q, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
             bank_m2.cross_stream, bank_m2.film_gamma, bank_m2.film_beta, bank_m2.delta_up_w_bf16, bank_m2.tok0_b,
             bank_m2.tok2_w_bf16, bank_m2.tok2_b, bank_m2.eta, bank_m2.g_tanh, pair_slot, micro_skip_tau, d_skip_flags,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, norm_eps, true,
-            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop, d_row_mask);
     }
     dev_detail::v4_bf16_combine_epi_reentry_s1_t12_kernel<<<grid, 256, 0, stream>>>(
         P_inout, tmp_norm, tmp_va, tmp_vb, bank_m3.erase0_w_bf16, bank_m3.reentry_down_w_bf16,
-        bank_m2.eta, bank_m2.g_tanh, pair_slot, micro_skip_tau, d_skip_flags, tmp_part, d_early_stop);
+        bank_m2.eta, bank_m2.g_tanh, pair_slot, micro_skip_tau, d_skip_flags, tmp_part, d_early_stop, d_row_mask);
     if (fused_read) {
         dev_detail::v4_bf16_reentry_s2_t12_kernel<true, false><<<grid, 256, 0, stream>>>(
             q, P_inout, q, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
             bank_m3.erase0_b, bank_m3.reentry_down_b, bank_m3.reentry_up_w_bf16, bank_m3.erase2_w_bf16, bank_m3.erase2_b,
             bank_m3.g_tanh, bank_m3.abs_g_tanh, pair_slot, read_logit, norm_w, d_mixed_out, norm_eps,
-            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop, d_row_mask);
     } else {
         dev_detail::v4_bf16_reentry_s2_t12_kernel<false, false><<<grid, 256, 0, stream>>>(
             q, P_inout, q, tmp_part, tmp_norm, tmp_va, tmp_vb, tmp_done,
             bank_m3.erase0_b, bank_m3.reentry_down_b, bank_m3.reentry_up_w_bf16, bank_m3.erase2_w_bf16, bank_m3.erase2_b,
             bank_m3.g_tanh, bank_m3.abs_g_tanh, pair_slot, nullptr, nullptr, nullptr, norm_eps,
-            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop);
+            nullptr, nullptr, nullptr, nullptr, 0.0f, d_early_stop, d_row_mask);
     }
 }
 

@@ -68,7 +68,10 @@ namespace hf::nemochonk::hugepage_pin {
 
 inline constexpr size_t kBasePage4KiB = 4096ULL;
 inline constexpr size_t kHugePage2MiB = 2ULL << 20;
+inline constexpr size_t kHugePage1GiB = 1ULL << 30;
 inline constexpr size_t kPagesPer2MiB = kHugePage2MiB / kBasePage4KiB; // 512
+inline constexpr size_t kPagesPer1GiB = kHugePage1GiB / kBasePage4KiB; // 262144
+inline constexpr size_t kAuto1GiBMinRequestBytes = 512ULL << 20;       // 512 MiB
 
 // Explicit numeric flag constants matching ROCm 10.4 hip_runtime_api.h (unit-testable on CPU).
 inline constexpr unsigned int kHipHostRegisterPortable         = 0x1u;
@@ -78,10 +81,11 @@ inline constexpr unsigned int kHipExtHostRegisterCoarseGrained = 0x8u;        //
 inline constexpr unsigned int kHipExtHostRegisterUncached      = 0x80000000u; // AMD HIP only!
 
 enum class HugePagePolicy : uint8_t {
-    Auto          = 0, // Try MAP_HUGETLB (2 MiB) -> MADV_HUGEPAGE (THP) -> 2 MiB-aligned base pages
-    HugeTlbOnly   = 1, // Strict static 2 MiB MAP_HUGETLB only; fail cleanly if unavailable
-    ThpOnly       = 2, // Skip MAP_HUGETLB; use MAP_PRIVATE|MAP_ANONYMOUS + MADV_HUGEPAGE (zero-root default)
-    BasePagesOnly = 3, // 2 MiB-aligned MAP_PRIVATE|MAP_ANONYMOUS without MADV_HUGEPAGE (diagnostic/fallback)
+    Auto            = 0, // Try MAP_HUGETLB (1 GiB for >=512 MiB if free -> 2 MiB) -> MADV_HUGEPAGE (THP) -> base pages
+    HugeTlbOnly     = 1, // Strict static 2 MiB MAP_HUGETLB only; fail cleanly if unavailable
+    ThpOnly         = 2, // Skip MAP_HUGETLB; use MAP_PRIVATE|MAP_ANONYMOUS + MADV_HUGEPAGE (zero-root default)
+    BasePagesOnly   = 3, // 2 MiB-aligned MAP_PRIVATE|MAP_ANONYMOUS without MADV_HUGEPAGE (diagnostic/fallback)
+    HugeTlb1GiBOnly = 4, // Strict static 1 GiB MAP_HUGETLB (MAP_HUGE_1GB) only; fail cleanly if unavailable
 };
 
 enum class BackingMode : uint8_t {
@@ -89,6 +93,7 @@ enum class BackingMode : uint8_t {
     HugeTlb2MiB       = 1, // Static hugetlbfs 2 MiB pages (MAP_HUGETLB | MAP_HUGE_2MB)
     ThpMadvise2MiB    = 2, // Anonymous MAP_PRIVATE + madvise(MADV_HUGEPAGE)
     BasePagesFallback = 3, // Anonymous MAP_PRIVATE without THP hint (or non-Linux fallback)
+    HugeTlb1GiB       = 4, // Static hugetlbfs 1 GiB pages (MAP_HUGETLB | MAP_HUGE_1GB)
 };
 
 enum class TouchMode : uint8_t {
@@ -104,8 +109,25 @@ inline const char* backing_mode_name(BackingMode m) noexcept {
         case BackingMode::HugeTlb2MiB:       return "hugetlb_2m";
         case BackingMode::ThpMadvise2MiB:    return "thp_madvise_2m";
         case BackingMode::BasePagesFallback: return "base_4k_fallback";
+        case BackingMode::HugeTlb1GiB:       return "hugetlb_1g";
     }
     return "unknown";
+}
+
+inline constexpr bool is_1gib_aligned(uintptr_t addr) noexcept {
+    return (addr & (kHugePage1GiB - 1ULL)) == 0ULL;
+}
+
+inline bool is_1gib_aligned(const void* ptr) noexcept {
+    return ptr != nullptr && is_1gib_aligned(reinterpret_cast<uintptr_t>(ptr));
+}
+
+inline constexpr size_t align_up_1gib(size_t bytes) noexcept {
+    if (bytes == 0) return 0;
+    if (bytes > std::numeric_limits<size_t>::max() - (kHugePage1GiB - 1ULL)) {
+        return 0; // overflow sentinel
+    }
+    return (bytes + (kHugePage1GiB - 1ULL)) & ~(kHugePage1GiB - 1ULL);
 }
 
 inline constexpr bool is_2mib_aligned(uintptr_t addr) noexcept {
@@ -179,6 +201,8 @@ struct SysfsHugePageStatus {
     std::string thp_shmem_enabled; // e.g. "never"
     uint64_t nr_hugepages_2m = 0;
     uint64_t free_hugepages_2m = 0;
+    uint64_t nr_hugepages_1g = 0;
+    uint64_t free_hugepages_1g = 0;
     uint64_t mem_available_bytes = 0;
     uint64_t anon_huge_bytes = 0;
     uint64_t shmem_huge_bytes = 0;
@@ -260,6 +284,12 @@ inline SysfsHugePageStatus probe_sysfs_hugepage_status() {
     (void)detail::parse_u64_line(
         detail::read_first_line("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages"),
         st.free_hugepages_2m);
+    (void)detail::parse_u64_line(
+        detail::read_first_line("/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages"),
+        st.nr_hugepages_1g);
+    (void)detail::parse_u64_line(
+        detail::read_first_line("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"),
+        st.free_hugepages_1g);
     std::ifstream mi("/proc/meminfo");
     if (mi.is_open()) {
         st.readable = true;
@@ -315,7 +345,12 @@ struct SmapsRegionReport {
         const uint64_t q = query_bytes();
         const uint64_t huge = std::min(q, huge_backed_bytes());
         const uint64_t rem4k = q - huge;
-        return (huge + kHugePage2MiB - 1ULL) / kHugePage2MiB +
+        const uint64_t hugetlb_total = private_hugetlb_bytes + shared_hugetlb_bytes;
+        const uint64_t huge_granularity =
+            (min_kernel_page_size_bytes >= kHugePage1GiB && hugetlb_total >= huge && huge > 0ULL)
+                ? kHugePage1GiB
+                : kHugePage2MiB;
+        return (huge + huge_granularity - 1ULL) / huge_granularity +
                (rem4k + kBasePage4KiB - 1ULL) / kBasePage4KiB;
     }
     uint64_t baseline_4k_pte_count() const noexcept {
@@ -546,10 +581,57 @@ public:
 #if defined(__linux__)
         void* ptr = nullptr;
         BackingMode mode = BackingMode::None;
+        size_t final_mapped_bytes = aligned_bytes;
         int last_err = 0;
 
+        // Tier 0 (Wave-108H): Static 1-GiB hugetlbfs (MAP_HUGETLB | MAP_HUGE_1GB).
+        // Under Auto, only pools >= 512 MiB (e.g. 16 GiB kv_8m + 4.5->5.0 GiB idx_8m = 21 x 1G)
+        // claim 1-GiB pages when enough free_hugepages_1g exist, keeping small pools (128 MiB hot_kv)
+        // on 2-MiB hugepages so they never steal a 1-GiB page from kv_8m/idx_8m.
+        const bool try_1g =
+            (opts.policy == HugePagePolicy::HugeTlb1GiBOnly) ||
+            (opts.policy == HugePagePolicy::Auto && requested_bytes >= kAuto1GiBMinRequestBytes);
+        if (try_1g) {
+            const size_t aligned_1g = align_up_1gib(requested_bytes);
+            bool allow_1g_attempt = (aligned_1g > 0);
+            if (allow_1g_attempt && opts.policy == HugePagePolicy::Auto) {
+                uint64_t free_1g = 0;
+                const bool have_sysfs_1g = detail::parse_u64_line(
+                    detail::read_first_line("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"),
+                    free_1g);
+                const uint64_t needed_1g = static_cast<uint64_t>(aligned_1g / kHugePage1GiB);
+                allow_1g_attempt = have_sysfs_1g && (free_1g >= needed_1g);
+            }
+            if (allow_1g_attempt) {
+                int hflags_1g = MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB;
+#if defined(MAP_HUGE_1GB)
+                hflags_1g |= MAP_HUGE_1GB;
+#elif defined(MAP_HUGE_SHIFT)
+                hflags_1g |= (30 << MAP_HUGE_SHIFT);
+#endif
+                void* hp1g = ::mmap(nullptr, aligned_1g, PROT_READ | PROT_WRITE, hflags_1g, -1, 0);
+                if (hp1g != MAP_FAILED && hp1g != nullptr) {
+                    ptr = hp1g;
+                    mode = BackingMode::HugeTlb1GiB;
+                    final_mapped_bytes = aligned_1g;
+                } else {
+                    last_err = errno;
+                    if (opts.policy == HugePagePolicy::HugeTlb1GiBOnly) {
+                        res.last_errno = last_err;
+                        res.error = "mmap(MAP_HUGETLB|MAP_HUGE_1GB) failed (check hugepages-1048576kB)";
+                        return res;
+                    }
+                }
+            } else if (opts.policy == HugePagePolicy::HugeTlb1GiBOnly) {
+                res.last_errno = EOVERFLOW;
+                res.error = "requested_bytes overflowed 1 GiB alignment";
+                return res;
+            }
+        }
+
         // Tier 1: Static 2-MiB hugetlbfs (MAP_HUGETLB | MAP_HUGE_2MB).
-        if (opts.policy == HugePagePolicy::Auto || opts.policy == HugePagePolicy::HugeTlbOnly) {
+        if (ptr == nullptr &&
+            (opts.policy == HugePagePolicy::Auto || opts.policy == HugePagePolicy::HugeTlbOnly)) {
             int hflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB;
 #if defined(MAP_HUGE_2MB)
             hflags |= MAP_HUGE_2MB;
@@ -615,22 +697,28 @@ public:
         // Guard against COW splitting + KFD MMU-notifier queue eviction if a child process forks.
 #if defined(MADV_DONTFORK)
         if (opts.dontfork) {
-            (void)::madvise(ptr, aligned_bytes, MADV_DONTFORK);
+            (void)::madvise(ptr, final_mapped_bytes, MADV_DONTFORK);
         }
 #endif
 #if defined(MADV_DONTDUMP)
         if (opts.dontdump) {
-            (void)::madvise(ptr, aligned_bytes, MADV_DONTDUMP);
+            (void)::madvise(ptr, final_mapped_bytes, MADV_DONTDUMP);
         }
 #endif
 
         host_ptr_ = ptr;
         requested_bytes_ = requested_bytes;
-        mapped_bytes_ = aligned_bytes;
+        mapped_bytes_ = final_mapped_bytes;
         backing_mode_ = mode;
 
-        // Parallel first-touch faulting populates 2-MiB compound folios BEFORE GPU registration.
-        fault_ms_ = fault_pages_parallel(host_ptr_, mapped_bytes_, opts.touch_mode, opts.touch_threads);
+        // Parallel first-touch faulting populates compound folios / hugetlb PTEs BEFORE GPU registration.
+        // On static 1-GiB hugetlbfs, kernel pages are pre-zeroed 1-GiB compound pages, so Stride2MiB
+        // faults 100% of every 1-GiB page in <10 ms instead of 5.5M 4-KiB writes (~1.1 s).
+        const TouchMode eff_touch_mode =
+            (mode == BackingMode::HugeTlb1GiB && opts.touch_mode == TouchMode::Stride4KiB)
+                ? TouchMode::Stride2MiB
+                : opts.touch_mode;
+        fault_ms_ = fault_pages_parallel(host_ptr_, mapped_bytes_, eff_touch_mode, opts.touch_threads);
 
         // Optional mlock() (never fails allocation if RLIMIT_MEMLOCK refuses it).
         if (opts.try_mlock) {
@@ -842,6 +930,7 @@ public:
     bool is_noncoherent() const noexcept { return noncoherent_active_; }
     bool is_mlocked() const noexcept { return mlocked_; }
     bool is_host_2mib_aligned() const noexcept { return is_2mib_aligned(host_ptr_); }
+    bool is_host_1gib_aligned() const noexcept { return is_1gib_aligned(host_ptr_); }
     bool is_device_2mib_aligned() const noexcept { return is_2mib_aligned(device_ptr_); }
 
     void* host_ptr() const noexcept { return host_ptr_; }

@@ -127,6 +127,16 @@ inline Arg classify_param(std::string_view t) noexcept {
     if (t.size() >= 10 && t.substr(t.size() - 10) == "FP24Planes") return Arg::Fp24Planes; // { uint16_t* hi; uint8_t* lo; }
     if (t.size() >= 11 && t.substr(t.size() - 11) == "W363Fp8Args") return Arg::W363Fp8; // W363Fp8Proj p[8]; int count; float clamp_scale;
     if (t.size() >= 11 && t.substr(t.size() - 11) == "MtpNormTail") return Arg::MtpTail; // Wave-83 Track 5 M=1 MTP norm tail
+    // Wave-108C: zero-pointer trivially copyable by-value POD structs (dh16_tree2.hpp: TreeVerifyMeta=28 B, GdpTreePath=12 B).
+    // Exact qualified/::suffix match prevents accidentally accepting unrelated *TreeVerifyMeta/*GdpTreePath structs.
+    auto has_exact_struct = [&](std::string_view qualified, std::string_view bare) noexcept {
+        if (t == bare || t == qualified) return true;
+        return t.size() > bare.size() + 2 &&
+               t.substr(t.size() - bare.size()) == bare &&
+               t.substr(t.size() - bare.size() - 2, 2) == "::";
+    };
+    if (has_exact_struct("hf::nemochonk::dh16_tree2::TreeVerifyMeta", "TreeVerifyMeta")) return Arg::Value;
+    if (has_exact_struct("hf::nemochonk::dh16_tree2::GdpTreePath", "GdpTreePath")) return Arg::Value;
     return Arg::Opaque;
 }
 

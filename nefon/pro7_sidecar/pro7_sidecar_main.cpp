@@ -391,12 +391,25 @@ bool alloc_device_state(Pro7DeviceState& st) {
     ok &= alloc(st.d_split_o, kPro7GridCtas * kQHeads * kHeadDim);
     ok &= alloc(st.d_skv_alloc, kDsaLayers);
     ok &= alloc(st.d_skv_hits, 1);
+    ok &= alloc(st.d_num_slots, 1);
+    ok &= alloc(st.d_slot_stride, 1);
+    ok &= alloc(st.d_slot_past_len, kMaxPro7Slots * kDsaLayers);
+    ok &= alloc(st.d_topk_stash_count, kMaxPro7Slots * kDsaLayers * kMaxDecodeM);
+    ok &= alloc(st.d_topk_stash_gen, kMaxPro7Slots * kDsaLayers);
+    ok &= alloc(st.d_topk_stash_m, kMaxPro7Slots * kDsaLayers);
     if (!ok) return false;
     (void)hipMemset(st.d_epoch, 0, sizeof(uint64_t));
     (void)hipMemset(st.d_bar_cnt, 0, 2 * sizeof(uint32_t));
     (void)hipMemset(st.d_bar_gen, 0, sizeof(uint32_t));
     (void)hipMemset(st.d_layer_past_len, 0, kDsaLayers * sizeof(uint32_t));
     (void)hipMemset(st.d_skv_alloc, 0, kDsaLayers * sizeof(uint32_t));
+    (void)hipMemset(st.d_slot_past_len, 0, kMaxPro7Slots * kDsaLayers * sizeof(uint32_t));
+    (void)hipMemset(st.d_topk_stash_count, 0, kMaxPro7Slots * kDsaLayers * kMaxDecodeM * sizeof(uint32_t));
+    (void)hipMemset(st.d_topk_stash_gen, 0, kMaxPro7Slots * kDsaLayers * sizeof(uint32_t));
+    (void)hipMemset(st.d_topk_stash_m, 0, kMaxPro7Slots * kDsaLayers * sizeof(uint32_t));
+    const uint32_t one = 1u;
+    (void)hipMemcpy(st.d_num_slots, &one, sizeof(uint32_t), hipMemcpyHostToDevice);
+    (void)hipMemset(st.d_slot_stride, 0, sizeof(uint32_t));
     return true;
 }
 
@@ -406,6 +419,8 @@ void free_device_state(Pro7DeviceState& st) noexcept {
     f(st.d_layer_past_len); f(st.d_hist); f(st.d_topk_ids);
     f(st.d_split_m); f(st.d_split_l); f(st.d_split_o);
     f(st.d_skv_alloc); f(st.d_skv_hits);
+    f(st.d_num_slots); f(st.d_slot_stride); f(st.d_slot_past_len);
+    f(st.d_topk_stash_count); f(st.d_topk_stash_gen); f(st.d_topk_stash_m);
 }
 
 int run_rtt_bench(
@@ -682,7 +697,8 @@ int main(int argc, char** argv) {
     hdr->magic0 = kShmMagic0;
     hdr->magic1 = kShmMagic1;
     hdr->abi_ver = kShmAbiVer;
-    hdr->flags = args.dual_k8v8 ? kPro7FlagDualK8v8 : 0u;
+    hdr->flags = (args.dual_k8v8 ? kPro7FlagDualK8v8 : 0u) |
+                 kPro7CapMultiSlot | kPro7CapRolmR2 | kPro7CapPrefillOffload;
     hdr->arena_bytes = layout.aligned_total_bytes;
     hdr->max_ctx = layout.max_tokens;
     hdr->k_pro = args.k_pro;
@@ -749,12 +765,19 @@ int main(int argc, char** argv) {
         uint8_t* d_arena = nullptr;
         PRO7_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_arena), layout.aligned_total_bytes));
         PRO7_HIP_CHECK(hipMemset(d_arena, 0, layout.aligned_total_bytes));
-        if (layout.max_tokens * uint64_t{kMaxDecodeM} * sizeof(uint32_t) > layout.bytes_workspace) {
-            std::fprintf(stderr, "DSA scores exceed arena workspace.\n");
+        const uint64_t scores_bytes = align_up_u64(
+            layout.max_tokens * uint64_t{kMaxDecodeM} * sizeof(uint32_t), kOffsetAlign);
+        const uint64_t stash_bytes = align_up_u64(
+            uint64_t{kMaxPro7Slots} * kDsaLayers * kMaxDecodeM * kMaxTopK * sizeof(int32_t), kOffsetAlign);
+        if (scores_bytes + stash_bytes > layout.bytes_workspace) {
+            std::fprintf(stderr, "DSA scores + ROLM top-K stash exceed arena workspace.\n");
             (void)hipFree(d_arena);
             return 2;
         }
         d_state.d_scores = reinterpret_cast<uint32_t*>(d_arena + layout.off_workspace);
+        d_state.d_topk_stash = reinterpret_cast<int32_t*>(d_arena + layout.off_workspace + scores_bytes);
+        const uint32_t init_stride = static_cast<uint32_t>(layout.max_tokens);
+        PRO7_HIP_CHECK(hipMemcpy(d_state.d_slot_stride, &init_stride, sizeof(uint32_t), hipMemcpyHostToDevice));
         for (uint32_t l = 0; l < kDsaLayers; ++l) {
             auto& lp = d_state.layers[l];
             lp.k4v2 = d_arena + layout.layer_k4v2_off(l);
@@ -810,6 +833,8 @@ int main(int argc, char** argv) {
         };
 
         uint64_t last_active_ns = now_mono_raw_ns();
+        uint32_t cur_num_slots = 1u;
+        uint64_t cur_slot_stride = layout.max_tokens;
         while (!g_stop_requested.load(std::memory_order_acquire) &&
                hdr->shutdown_flag.load(std::memory_order_acquire) == 0u) {
             bool active = false;
@@ -821,7 +846,8 @@ int main(int argc, char** argv) {
                     (op == Pro7Opcode::AppendKvChunk) &&
                     (((cmd.flags & kPro7FlagDualK8v8) != 0u) != args.dual_k8v8);
                 if (dual_mismatch ||
-                    !validate_cmd(cmd, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes, layout.max_tokens)) {
+                    !validate_cmd(cmd, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes,
+                                  layout.max_tokens, cur_num_slots, cur_slot_stride)) {
                     Pro7RspDesc bad{};
                     bad.seq = cmd.seq;
                     bad.layer = cmd.layer;
@@ -832,6 +858,11 @@ int main(int argc, char** argv) {
                         cpu_pause();
                     }
                     continue;
+                }
+                if (op == Pro7Opcode::ConfigureSlots) {
+                    const auto plan = Pro7SlotPartitionPlan::build(layout.max_tokens, cmd.n_tokens);
+                    cur_num_slots = plan.num_slots;
+                    cur_slot_stride = plan.slot_stride;
                 }
                 // W94-T1 P1-3: enforce gpu_cmd_head backpressure so we never overwrite unread mailbox slots.
                 while ((gpu_tail - std::atomic_ref<uint64_t>(mailbox->gpu_cmd_head).load(std::memory_order_acquire)) >= 64ull) {
@@ -866,6 +897,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk ||
+                            op == Pro7Opcode::DsaDecodeRolmR2 || op == Pro7Opcode::DsaDecodeBatchSlots ||
                             op == Pro7Opcode::PingRttBench) && cmd.payload_bytes > 0u) {
                     std::memcpy(qo_cmd_host + cmd.payload_offset,
                                 shm_qo_ptr + cmd.payload_offset, cmd.payload_bytes);

@@ -188,7 +188,8 @@ void launch_batch_compute_accept_counts(
     const int32_t* d_slot_dk,
     int32_t* d_accept_counts,
     int B,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_slot_stop_toks = nullptr);
 
 // ============================================================================
 // NemoChonk (Mistral-5) Kernel & CPU Reference Declarations

@@ -605,7 +605,10 @@ void dsa_w85_box64_pigeonhole_tau_kernel(
     }
 
     const uint32_t tile_vis_min = s_tile_vis_min;
-    const uint32_t s_cnt = (tile_vis_min <= kPigeonSampleK) ? tile_vis_min : kPigeonSampleK;
+    // W108-F: Mode-A (seed_mode == 0, HBM) samples up to 8,192 distinct visible keys
+    // (128 sink + 2,048 local + 6,016 far) when tile_vis_min >= 16,384 -> lifts 0-FN
+    // pigeonhole tau_k from 33rd pct (2048/3072) to 75th pct (2048/8192) on HBM.
+    const uint32_t s_cnt = b64_pigeonhole_sample_count(tile_vis_min, seed_mode);
     const uint32_t rec_base = (tile_vis_min > s_cnt) ? (tile_vis_min - s_cnt) : 0u;
     uint32_t my_score_bad = 0u;
 
@@ -618,7 +621,7 @@ void dsa_w85_box64_pigeonhole_tau_kernel(
                 const uint32_t idx = i0 + ki;
                 const uint32_t tok = (seed_mode == 1)
                     ? (rec_base + idx)
-                    : b64_pigeonhole_offset(idx, tile_vis_min, s_cnt);
+                    : b64_pigeonhole_offset_mode_a(idx, tile_vis_min, s_cnt);
                 const uint8_t* kr = b64_resolve_i4_row(static_cast<int>(tok), d_idx_k_cold, d_idx_k_hot, hot_prefix_end);
                 const uint16_t packed = b64_load_u16_safe(kr + lane * 2);
                 const uint16_t h_sc = b64_load_u16_safe(kr + g_off);

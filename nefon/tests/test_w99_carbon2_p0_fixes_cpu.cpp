@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -443,7 +444,10 @@ void test_p2_1_rqbalsa18_alignment() {
 // 6. Source-Contract Verification for P0-1, P0-2, P0-4, P1-1, P1-2, P1-3
 // ---------------------------------------------------------------------------
 void test_source_contracts() {
-    const std::string root = "/home/hornung/AI/MegaSlot/nefon";
+    // W108-Opus: NEFON_SRC_ROOT lets the contract run against a patched tree instead of the live repo.
+    const char* root_env = std::getenv("NEFON_SRC_ROOT");
+    const std::string root = (root_env && root_env[0]) ? std::string(root_env)
+                                                       : std::string("/home/hornung/AI/MegaSlot/nefon");
     const std::string eng_cu = read_text_file(root + "/csrc/nemochonk/nemochonk_engine.cu");
     const std::string eng_hpp = read_text_file(root + "/include/nemochonk_engine.hpp");
     const std::string srv_cpp = read_text_file(root + "/csrc/nemochonk/nemochonk_http_server.cpp");
@@ -500,15 +504,28 @@ void test_source_contracts() {
           "[P1-1] load_session resets Pro VII client + pro7_synced_rows_");
     check(eng_cu.find("W99-Carbon-2 P1-1: Native-8M (HugePagePinnedPool) Pro VII Phase-B decode dispatch") != std::string::npos,
           "[P1-1] Native-8M HugePagePinnedPool Pro VII decode dispatch wired above local scan");
-    size_t graph_gate_hits = 0;
-    pos = 0;
-    const std::string gg = "!(pro7_dual_gpu_enabled_ && pro7_client_.connected()) &&";
-    while ((pos = eng_cu.find(gg, pos)) != std::string::npos) {
-        ++graph_gate_hits;
-        pos += gg.size();
+    // W108-Opus: the blanket "!(pro7_dual_gpu_enabled_ && pro7_client_.connected()) &&" gate was
+    // intentionally refined to the position-aware pro7_remote(end) (272bf2c W103 whole-graph unlock,
+    // b282688 W104 append-ring/layer-bounce): graphs/append-ring stay ON for local positions and only
+    // fall back when the step actually issues a Pro VII RPC. pro7_remote() itself still requires
+    // pro7_ipc_connected(), so the safety intent of P1-1 is preserved.
+    auto count_occ = [&](const std::string& needle) {
+        size_t hits = 0, p = 0;
+        while ((p = eng_cu.find(needle, p)) != std::string::npos) { ++hits; p += needle.size(); }
+        return hits;
+    };
+    const size_t legacy_gate_hits = count_occ("!(pro7_dual_gpu_enabled_ && pro7_client_.connected()) &&");
+    const size_t graph_gate_hits = count_occ("!pro7_remote(past_len + M) &&");   // can_m1_whole_graph + can_verify_graph
+    const size_t ring_gate_hits = count_occ("!pro7_remote(total_pos) &&");      // append-ring + idx layer-bounce
+    check(legacy_gate_hits >= 3 || (graph_gate_hits >= 2 && ring_gate_hits >= 2),
+          "[P1-1] can_m1_whole_graph & can_verify_graph (and append-ring/layer-bounce) gated on Pro VII remote RPC (pro7_remote)");
+    {
+        const size_t pr = eng_hpp.find("bool pro7_remote(int end) const noexcept {");
+        const size_t pc = (pr == std::string::npos) ? std::string::npos
+                                                    : eng_hpp.find("return pro7_ipc_connected() &&", pr);
+        check(pr != std::string::npos && pc != std::string::npos && pc - pr < 160,
+              "[P1-1] pro7_remote(end) requires pro7_ipc_connected()");
     }
-    check(graph_gate_hits >= 3,
-          "[P1-1] can_m1_whole_graph & can_verify_graph (and append-ring/layer-bounce) gated on !pro7 connected");
 
     // [P1-2] EngineHsrOps verify_chunk uses hsr_derive_chunk_round_seed
     check(srv_cpp.find("hsr_derive_chunk_round_seed(verify_round_seed, step_offset)") != std::string::npos,

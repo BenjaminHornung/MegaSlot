@@ -108,12 +108,23 @@ inline Sb8192PlanResult plan_sb8192_budget_safe(
     int cand = target;
     while (cand >= 2 * max_chunk && !fits(cand)) {
         out.stepped_down = true;
-        const int next = (cand > 8192) ? 8192
-                       : (cand > 6144) ? 6144
-                       : (cand > 4096) ? 4096
-                       : (cand > 2048) ? 2048
-                       : (cand > 1024) ? 1024 : 0;
-        if (next >= cand) break;
+        int next = (cand > 8192) ? 8192
+                 : (cand > 6144) ? 6144
+                 : (cand > 4096) ? 4096
+                 : (cand > 2048) ? 2048
+                 : (cand > 1024) ? 1024 : 0;
+        // W108-F: keep every step-down candidate an exact multiple of max_chunk
+        // (prevents e.g. max_chunk=4096 stepping 8192->6144 non-multiple).
+        if (next >= max_chunk) {
+            next = (next / max_chunk) * max_chunk;
+        }
+        if (next >= cand) {
+            next = cand - max_chunk;
+        }
+        if (next <= 0) {
+            cand = 0;
+            break;
+        }
         cand = next;
     }
     if (cand < 2 * max_chunk) {
@@ -122,6 +133,115 @@ inline Sb8192PlanResult plan_sb8192_budget_safe(
     }
     out.selected_sb = cand;
     out.used_sb8192 = (cand == kTargetSuperBatch);
+    return out;
+}
+
+// W108-F: Joint budget-safe (chunk, super-batch) planner for B=4 HOT=65536 + W100_WALLS=1.
+// Fixes the step-down trap where requesting (chunk=2048, W100_WALLS=1 -> SB=8192) inside a
+// tight B=4 arena caused plan_sb8192_budget_safe() to zero out SB=0 before chunk stepped down
+// 2048->1024, leaving super-batch & prefill chunk graphs permanently disabled!
+// Priority order:
+//   1. Requested chunk (e.g. 2048) with largest fitting SB multiple (8192->6144->4096).
+//   2. If requested chunk cannot fit any SB >= 2*chunk, gracefully step chunk down
+//      (4096->2048->1024->512) and re-plan SB (preserving super-batch & prefill chunk graphs!).
+//   3. Only disable SB (selected_sb=0) if even (min_chunk, 2*min_chunk) exceeds arena budget.
+struct ChunkSbBudgetPlan {
+    int    selected_chunk     = 0;
+    int    selected_sb        = 0;
+    int    wideres_tile_rows  = 0;
+    size_t wideres_tile_bytes = 0;
+    size_t est_step5_bytes    = 0;
+    bool   used_sb8192        = false;
+    bool   stepped_down_sb    = false;
+    bool   stepped_down_chunk = false;
+};
+
+template <typename EstBytesFn>
+inline ChunkSbBudgetPlan plan_chunk_and_sb_budget_safe(
+    int requested_chunk,
+    int requested_sb,
+    int max_seq_len,
+    size_t arena_free_bytes,
+    size_t min_moe_headroom,
+    bool w100_enabled,
+    int H,
+    int num_res,
+    bool wide_res_fp24,
+    bool wideres_mall_tile_requested,
+    EstBytesFn&& est_step5_bytes,
+    int min_chunk = 512) noexcept {
+    ChunkSbBudgetPlan out{};
+    const bool enable_wr_tile = wideres_mall_tile_requested || w100_enabled;
+    out.wideres_tile_rows = wideres_mall_tile::resolve_wideres_mall_tile_rows(
+        H, num_res, wide_res_fp24, enable_wr_tile, kMaxWideResMallTileRows);
+    out.wideres_tile_bytes = (out.wideres_tile_rows > 0)
+        ? wideres_mall_tile::wideres_working_set_bytes(out.wideres_tile_rows, H, num_res, wide_res_fp24)
+        : 0ULL;
+
+    if (requested_chunk <= 0 || max_seq_len <= 0) {
+        out.selected_chunk = requested_chunk;
+        out.selected_sb = requested_sb;
+        return out;
+    }
+
+    const int eff_min_chunk = std::max(1, std::min(min_chunk, requested_chunk));
+    auto fits = [&](int ms, int mw) -> bool {
+        const size_t need = est_step5_bytes(ms, mw);
+        if (need > std::numeric_limits<size_t>::max() - min_moe_headroom) return false;
+        return (need + min_moe_headroom) <= arena_free_bytes;
+    };
+
+    auto next_smaller_chunk = [&](int c) noexcept -> int {
+        if (c > 4096) return 4096;
+        if (c > 2048) return 2048;
+        if (c > 1024) return 1024;
+        if (c > 512)  return 512;
+        return 0;
+    };
+
+    // Pass 1: Find highest chunk <= requested_chunk that fits a valid super-batch (>= 2*chunk).
+    int chunk = requested_chunk;
+    while (chunk >= eff_min_chunk) {
+        const Sb8192PlanResult sb_plan = plan_sb8192_budget_safe(
+            requested_sb, chunk, max_seq_len, arena_free_bytes, min_moe_headroom,
+            w100_enabled, H, num_res, wide_res_fp24, wideres_mall_tile_requested, est_step5_bytes);
+        if (sb_plan.selected_sb >= 2 * chunk && fits(chunk, sb_plan.selected_sb)) {
+            out.selected_chunk     = chunk;
+            out.selected_sb        = sb_plan.selected_sb;
+            out.est_step5_bytes    = est_step5_bytes(chunk, sb_plan.selected_sb);
+            out.used_sb8192        = sb_plan.used_sb8192;
+            out.stepped_down_sb    = sb_plan.stepped_down || (sb_plan.selected_sb < requested_sb);
+            out.stepped_down_chunk = (chunk < requested_chunk);
+            return out;
+        }
+        const int nxt = next_smaller_chunk(chunk);
+        if (nxt <= 0 || nxt >= chunk || nxt < eff_min_chunk) break;
+        chunk = nxt;
+    }
+
+    // Pass 2: Even (min_chunk, 2*min_chunk) exceeds budget -> pick highest single-chunk without SB.
+    chunk = requested_chunk;
+    while (chunk >= eff_min_chunk) {
+        if (fits(chunk, chunk)) {
+            out.selected_chunk     = chunk;
+            out.selected_sb        = 0;
+            out.est_step5_bytes    = est_step5_bytes(chunk, chunk);
+            out.used_sb8192        = false;
+            out.stepped_down_sb    = (requested_sb > 0 || w100_enabled);
+            out.stepped_down_chunk = (chunk < requested_chunk);
+            return out;
+        }
+        const int nxt = next_smaller_chunk(chunk);
+        if (nxt <= 0 || nxt >= chunk || nxt < eff_min_chunk) break;
+        chunk = nxt;
+    }
+
+    // Last resort: clamp to eff_min_chunk without SB.
+    out.selected_chunk     = eff_min_chunk;
+    out.selected_sb        = 0;
+    out.est_step5_bytes    = est_step5_bytes(eff_min_chunk, eff_min_chunk);
+    out.stepped_down_sb    = true;
+    out.stepped_down_chunk = (eff_min_chunk < requested_chunk);
     return out;
 }
 

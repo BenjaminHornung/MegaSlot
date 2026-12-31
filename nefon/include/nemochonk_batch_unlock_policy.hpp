@@ -498,6 +498,7 @@ struct BatchAdmissionPolicyInput {
     bool             decensor_batch_per_row_supported = false;
     bool             clm_residual_active              = false;
     bool             b4_persistent_batch              = false;
+    bool             allow_shared_lora                = false;
 };
 
 // Returns "" when eligible for B=2..4 batching, or exact solo-fallback reason otherwise.
@@ -513,14 +514,15 @@ inline const char* evaluate_studio_unlock_admission(
     if (in.forced_tool) return "forced_tool";
     if (in.deepconf) return "deepconf";
     if (!in.allow_advisory_cache_breakpoints && in.has_cache_breakpoints) return "cache_breakpoints";
+    const bool lora_batch_allowed = in.unlock_enabled || in.allow_shared_lora;
     if (in.has_runtime_lora || !in.req_lora_stack_id.empty()) {
-        if (!in.unlock_enabled) return "runtime_lora";
+        if (!lora_batch_allowed) return "runtime_lora";
         // Shared-LoRA batch unlock: allow ONLY when all active slots share the identical
         // canonical LoRA cartridge stack ID; divergent-LoRA routes fail-closed to solo!
         if (in.cohort_lora_locked && in.cohort_lora_stack_id != in.req_lora_stack_id) {
             return "divergent_lora_stack";
         }
-    } else if (in.unlock_enabled && in.cohort_lora_locked && !in.cohort_lora_stack_id.empty()) {
+    } else if (lora_batch_allowed && in.cohort_lora_locked && !in.cohort_lora_stack_id.empty()) {
         // Base request (no LoRA) cannot mix into an active LoRA cohort!
         return "divergent_lora_stack";
     }

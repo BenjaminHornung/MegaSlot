@@ -5182,7 +5182,9 @@ struct PersistentVerifyController {
     uint64_t cues_started = 0;
     uint64_t cues_completed = 0;
     uint64_t cues_interrupted = 0;
+    uint64_t tool_peek_attempts = 0;
     uint64_t tool_peek_bypasses = 0;
+    uint64_t tool_peek_fallbacks = 0;
     bool cue_request_pending_ = false;
     int passes_remaining = 0;
     int passes_used = 0;
@@ -5753,8 +5755,23 @@ inline int resolve_persistent_max_nudges_from_env() noexcept {
     return any ? v : PersistentVerifyController::kDefaultMaxContinuousNudges;
 }
 
-// W106 T6: 1-token-peek tool-turn bypass for persistent verification on active-tool turns.
-// Default ON ("1"); "0"/"off"/"false" (case-insensitive) disables. Zero-allocation parse.
+// W106 T6 / W108-I: multi-token whitespace-tolerant tool-turn peek bypass for persistent
+// verification on active-tool turns. Default ON ("1"); "0"/"off"/"false"/"no" (case-insensitive)
+// disables. Zero-allocation parse.
+inline constexpr int kMaxPersistentToolPeekWsTokens = 3;
+inline constexpr int kMaxPersistentToolPeekTokens = 1 + kMaxPersistentToolPeekWsTokens;
+
+inline constexpr int persistent_tool_peek_max_ws(
+    int remaining_output_budget, int ctx_remaining) noexcept
+{
+    const int avail = (remaining_output_budget < ctx_remaining)
+        ? remaining_output_budget
+        : ctx_remaining;
+    const int ws = avail - 2;
+    if (ws <= 0) return 0;
+    return (ws > kMaxPersistentToolPeekWsTokens) ? kMaxPersistentToolPeekWsTokens : ws;
+}
+
 inline bool resolve_persistent_tool_peek_from_env() noexcept {
     const char* s = hf::env::get("NEFON_PERSISTENT_TOOL_PEEK");
     if (!s || !s[0]) return true;
@@ -5769,7 +5786,7 @@ inline bool resolve_persistent_tool_peek_from_env() noexcept {
         while (i < n && lit[i] != '\0' && buf[i] == lit[i]) ++i;
         return i == n && lit[i] == '\0';
     };
-    return !(equals("0") || equals("off") || equals("false"));
+    return !(equals("0") || equals("off") || equals("false") || equals("no"));
 }
 
 inline bool is_pure_ascii_ws_piece(std::string_view piece) noexcept {
@@ -5788,9 +5805,11 @@ enum class PersistentToolPeekOutcome : uint8_t {
 
 struct PersistentToolPeekResult {
     PersistentToolPeekOutcome outcome = PersistentToolPeekOutcome::NotAvailable;
-    int64_t peek_tokens[2] = {-1, -1}; // [0] = tok1 after [/THINK], [1] = tok2 if tok1 was ASCII ws
-    int n_peek_tokens = 0;             // 0, 1, or 2
-    int n_engine_advanced = 0;         // 0 (not committed), 1 ([/THINK]), or 2 ([/THINK] + ws)
+    // [0..n_peek_tokens-1]: tokens predicted after [/THINK] (0..kMaxPersistentToolPeekWsTokens ws + final tok).
+    int64_t peek_tokens[kMaxPersistentToolPeekTokens] = {-1, -1, -1, -1};
+    int n_peek_tokens = 0;             // 0..kMaxPersistentToolPeekTokens
+    int n_engine_advanced = 0;         // 0 (not committed), or 1..kMaxPersistentToolPeekTokens (committed [/THINK] + ws)
+    const char* reason = "";           // diagnostic tag: tool_calls | non_tool_tok | ws_limit_exceeded | begin_failed | step_failed
 };
 
 inline bool persistent_tool_peek_eligible(
@@ -5826,8 +5845,8 @@ enum class VerifyBatchToolPeek : uint8_t {
 };
 
 // Inspect already-verified tokens in a speculative verify batch right after [/THINK] at
-// `think_close_idx` (with ZERO extra forward pass). Checks `accepted[i+1]` (or `bonus_tok` when
-// at the end of `accepted`), allowing at most one pure ASCII whitespace token before [TOOL_CALLS].
+// `think_close_idx` (with ZERO extra forward pass). Allows up to `max_ws_tokens`
+// (clamped [0, kMaxPersistentToolPeekWsTokens]) pure ASCII whitespace tokens before [TOOL_CALLS].
 template <typename TokIdT, typename DecodeOneFn>
 inline VerifyBatchToolPeek classify_verify_batch_tool_peek(
     const TokIdT* accepted,
@@ -5835,7 +5854,7 @@ inline VerifyBatchToolPeek classify_verify_batch_tool_peek(
     int think_close_idx,
     int64_t bonus_tok,
     int64_t tool_calls_id,
-    bool allow_ws_peek,
+    int max_ws_tokens,
     DecodeOneFn&& decode_one)
 {
     auto fetch_at = [&](int idx, int64_t& out_tok) noexcept -> bool {
@@ -5850,28 +5869,110 @@ inline VerifyBatchToolPeek classify_verify_batch_tool_peek(
         return false;
     };
 
-    int64_t tok1 = -1;
-    if (!fetch_at(think_close_idx + 1, tok1)) {
-        return VerifyBatchToolPeek::NeedEnginePeek;
-    }
-    if (tok1 == tool_calls_id) {
-        return VerifyBatchToolPeek::BypassToolCall;
-    }
-    if (allow_ws_peek && is_pure_ascii_ws_piece(decode_one(tok1))) {
-        int64_t tok2 = -1;
-        if (!fetch_at(think_close_idx + 2, tok2)) {
+    const int eff_ws = std::clamp(max_ws_tokens, 0, kMaxPersistentToolPeekWsTokens);
+    for (int step = 0; step <= eff_ws; ++step) {
+        int64_t tok = -1;
+        if (!fetch_at(think_close_idx + 1 + step, tok)) {
             return VerifyBatchToolPeek::NeedEnginePeek;
         }
-        return (tok2 == tool_calls_id)
-            ? VerifyBatchToolPeek::BypassToolCall
-            : VerifyBatchToolPeek::InjectVerify;
+        if (tok == tool_calls_id) {
+            return VerifyBatchToolPeek::BypassToolCall;
+        }
+        if (step < eff_ws && is_pure_ascii_ws_piece(decode_one(tok))) {
+            continue;
+        }
+        return VerifyBatchToolPeek::InjectVerify;
     }
     return VerifyBatchToolPeek::InjectVerify;
 }
 
-// Execute a transactional 1-token (plus optional 1-token ASCII whitespace) peek past [/THINK].
+template <typename TokIdT, typename DecodeOneFn>
+inline VerifyBatchToolPeek classify_verify_batch_tool_peek(
+    const TokIdT* accepted,
+    int n_accepted,
+    int think_close_idx,
+    int64_t bonus_tok,
+    int64_t tool_calls_id,
+    bool allow_ws_peek,
+    DecodeOneFn&& decode_one)
+{
+    return classify_verify_batch_tool_peek(
+        accepted, n_accepted, think_close_idx, bonus_tok, tool_calls_id,
+        allow_ws_peek ? kMaxPersistentToolPeekWsTokens : 0,
+        std::forward<DecodeOneFn>(decode_one));
+}
+
+// Execute a transactional peek past [/THINK], skipping up to `max_ws_tokens`
+// (clamped [0, kMaxPersistentToolPeekWsTokens]) consecutive pure ASCII whitespace tokens.
 // Commits in-place (zero rollback, zero extra forward pass) iff [TOOL_CALLS] follows; otherwise
 // rolls back cleanly to the exact pre-[/THINK] snapshot state.
+// If begin_tool_peek fails with eff_ws > 0 (e.g. tight hot-VRAM / seq_len boundary), retries once
+// with max_peek_tokens=1 so a direct [/THINK]->[TOOL_CALLS] turn is never missed.
+template <typename EngineT, typename PeekStepFn, typename DecodeOneFn>
+inline PersistentToolPeekResult execute_persistent_tool_peek(
+    EngineT& engine,
+    int64_t think_close_id,
+    int64_t tool_calls_id,
+    int max_ws_tokens,
+    PeekStepFn&& peek_step,
+    DecodeOneFn&& decode_one)
+{
+    PersistentToolPeekResult out{};
+    int eff_ws = std::clamp(max_ws_tokens, 0, kMaxPersistentToolPeekWsTokens);
+    typename EngineT::ToolPeekSnapshot snap{};
+    if (!engine.begin_tool_peek(snap, 1 + eff_ws)) {
+        if (eff_ws > 0) {
+            eff_ws = 0;
+            if (!engine.begin_tool_peek(snap, 1)) {
+                out.reason = "begin_failed";
+                return out;
+            }
+        } else {
+            out.reason = "begin_failed";
+            return out;
+        }
+    }
+
+    int64_t committed[kMaxPersistentToolPeekTokens] = {};
+    int64_t in_tok = think_close_id;
+    for (int step = 0; step <= eff_ws; ++step) {
+        committed[step] = in_tok;
+        int64_t tok = -1;
+        if (!peek_step(step, in_tok, tok) || tok < 0) {
+            engine.rollback_tool_peek(snap);
+            out.outcome = PersistentToolPeekOutcome::NotAvailable;
+            out.n_engine_advanced = 0;
+            out.reason = "step_failed";
+            return out;
+        }
+        out.peek_tokens[step] = tok;
+        out.n_peek_tokens = step + 1;
+        if (tok == tool_calls_id) {
+            engine.commit_tool_peek(snap, committed, step + 1);
+            out.outcome = PersistentToolPeekOutcome::BypassToolCall;
+            out.n_engine_advanced = step + 1;
+            out.reason = "tool_calls";
+            return out;
+        }
+        const bool is_ws = is_pure_ascii_ws_piece(decode_one(tok));
+        if (step < eff_ws && is_ws) {
+            in_tok = tok;
+            continue;
+        }
+        engine.rollback_tool_peek(snap);
+        out.outcome = PersistentToolPeekOutcome::InjectVerify;
+        out.n_engine_advanced = 0;
+        out.reason = is_ws ? "ws_limit_exceeded" : "non_tool_tok";
+        return out;
+    }
+
+    engine.rollback_tool_peek(snap);
+    out.outcome = PersistentToolPeekOutcome::InjectVerify;
+    out.n_engine_advanced = 0;
+    out.reason = "ws_limit_exceeded";
+    return out;
+}
+
 template <typename EngineT, typename PeekStepFn, typename DecodeOneFn>
 inline PersistentToolPeekResult execute_persistent_tool_peek(
     EngineT& engine,
@@ -5881,56 +5982,11 @@ inline PersistentToolPeekResult execute_persistent_tool_peek(
     PeekStepFn&& peek_step,
     DecodeOneFn&& decode_one)
 {
-    PersistentToolPeekResult out{};
-    const int max_peek_tokens = allow_ws_peek ? 2 : 1;
-    typename EngineT::ToolPeekSnapshot snap{};
-    if (!engine.begin_tool_peek(snap, max_peek_tokens)) {
-        return out;
-    }
-
-    int64_t tok1 = -1;
-    if (!peek_step(0, think_close_id, tok1) || tok1 < 0) {
-        engine.rollback_tool_peek(snap);
-        return out;
-    }
-    if (tok1 == tool_calls_id) {
-        const int64_t committed[1] = {think_close_id};
-        engine.commit_tool_peek(snap, committed, 1);
-        out.outcome = PersistentToolPeekOutcome::BypassToolCall;
-        out.peek_tokens[0] = tok1;
-        out.n_peek_tokens = 1;
-        out.n_engine_advanced = 1;
-        return out;
-    }
-    if (allow_ws_peek && is_pure_ascii_ws_piece(decode_one(tok1))) {
-        int64_t tok2 = -1;
-        if (!peek_step(1, tok1, tok2) || tok2 < 0) {
-            engine.rollback_tool_peek(snap);
-            return out;
-        }
-        if (tok2 == tool_calls_id) {
-            const int64_t committed[2] = {think_close_id, tok1};
-            engine.commit_tool_peek(snap, committed, 2);
-            out.outcome = PersistentToolPeekOutcome::BypassToolCall;
-            out.peek_tokens[0] = tok1;
-            out.peek_tokens[1] = tok2;
-            out.n_peek_tokens = 2;
-            out.n_engine_advanced = 2;
-            return out;
-        }
-        engine.rollback_tool_peek(snap);
-        out.outcome = PersistentToolPeekOutcome::InjectVerify;
-        out.peek_tokens[0] = tok1;
-        out.peek_tokens[1] = tok2;
-        out.n_peek_tokens = 2;
-        return out;
-    }
-
-    engine.rollback_tool_peek(snap);
-    out.outcome = PersistentToolPeekOutcome::InjectVerify;
-    out.peek_tokens[0] = tok1;
-    out.n_peek_tokens = 1;
-    return out;
+    return execute_persistent_tool_peek(
+        engine, think_close_id, tool_calls_id,
+        allow_ws_peek ? kMaxPersistentToolPeekWsTokens : 0,
+        std::forward<PeekStepFn>(peek_step),
+        std::forward<DecodeOneFn>(decode_one));
 }
 
 // P3 (Opus Packet #8): legacy content-phase anti-loop gate. Default ON;
@@ -6124,6 +6180,11 @@ inline bool resolve_bp1s_deferred_audit_from_env() noexcept
 inline int resolve_bp1s_min_skip_from_env() noexcept
 {
     return hf::nemochonk::bp1s::parse_min_skip_env(hf::env::get("NEFON_BP1S_MIN_SKIP"));
+}
+
+inline bool resolve_bp1s_real_exec_from_env() noexcept
+{
+    return hf::nemochonk::bp1s::parse_bool_env(hf::env::get("NEFON_BP1S_REAL_EXEC"));
 }
 
 inline std::string resolve_bp3_tekken_lut_path_from_env()
@@ -8751,6 +8812,21 @@ inline constexpr bool b4_persistent_batch_gate_active(
     return hetero_studio_batch && b4_studio_turbo && b4_persistent_batch;
 }
 
+inline bool parse_b4_persistent_bmtp_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_B4_PERSISTENT_BMTP");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+
+inline constexpr bool b4_persistent_bmtp_gate_active(
+    bool hetero_studio_batch,
+    bool b4_studio_turbo,
+    bool b4_persistent_batch,
+    bool b4_persistent_bmtp) noexcept
+{
+    return b4_persistent_batch_gate_active(hetero_studio_batch, b4_studio_turbo, b4_persistent_batch) &&
+           b4_persistent_bmtp;
+}
+
 inline bool parse_batch_shared_cow_prefix_env(const char* raw = nullptr) noexcept {
     const char* v = raw ? raw : hf::env::get("NEFON_BATCH_SHARED_COW_PREFIX");
     if (!v || !v[0]) return false;
@@ -8775,6 +8851,11 @@ inline bool parse_pro7_async_opticpak_env(const char* raw = nullptr) noexcept {
 
 inline bool parse_batch_hugepage_and_unlock_env(const char* raw = nullptr) noexcept {
     const char* v = raw ? raw : hf::env::get("NEFON_BATCH_HUGEPAGE_AND_UNLOCK");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+
+inline bool parse_b4_allow_shared_lora_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_B4_ALLOW_SHARED_LORA");
     return batch_unlock::parse_bool_flag(v, false);
 }
 namespace b4_studio_turbo {
@@ -8942,7 +9023,8 @@ inline B4BatchStepPlan choose_b4_batch_step_mode(
     bool shared_bans_ok = true;
     bool any_pen = false;
     bool any_lp_or_ee = false;
-    bool all_bmtp_live = (B >= 2 && bmtp_max_k > 0);
+    bool any_bmtp_live = false;
+    bool any_deferred_out = false;
     int32_t b0[2] = {-1, -1};
     for (int i = 0; i < B; ++i) {
         const auto& s = slots[plan.order[i]];
@@ -8965,7 +9047,8 @@ inline B4BatchStepPlan choose_b4_batch_step_mode(
             s.want_logprobs || s.early_exit_eligible) {
             all_greedy = false;
         }
-        if (!s.bmtp_live || s.has_deferred_out) all_bmtp_live = false;
+        if (s.bmtp_live) any_bmtp_live = true;
+        if (s.has_deferred_out) any_deferred_out = true;
     }
     plan.shared_bans_ok = shared_bans_ok;
     if (shared_bans_ok) {
@@ -8974,12 +9057,14 @@ inline B4BatchStepPlan choose_b4_batch_step_mode(
     }
     plan.shared_nowait_ok = check_shared_nowait_bias(slots, B, plan.shared_nowait_neg);
 
-    if (all_bmtp_live && !any_pen && !any_lp_or_ee) {
+    // Wave-108C: mixed-cohort per-slot Batch-MTP — non-persistent / live slots keep K>0 even when
+    // sharing a B=4 batch with a persistent or non-BMTP slot (which safely runs dk=0).
+    if (B >= 2 && bmtp_max_k > 0 && any_bmtp_live && !any_deferred_out && !any_pen && !any_lp_or_ee) {
         plan.mode = B4BatchStepMode::BatchMtpSpeculative;
         plan.all_greedy = all_greedy;
         for (int i = 0; i < B; ++i) {
             const auto& s = slots[plan.order[i]];
-            int wk = s.has_forced_toks ? 0 : bmtp_max_k;
+            int wk = (!s.bmtp_live || s.has_forced_toks) ? 0 : bmtp_max_k;
             if (wk > 0 && s.max_new_rem > 0) wk = std::min(wk, std::max(0, s.max_new_rem - 1));
             if (wk > 0 && s.think_rem >= 0) wk = std::min(wk, std::max(0, s.think_rem - 1));
             if (wk > 0 && s.slot_cap > 0) wk = std::min(wk, std::max(0, s.slot_cap - s.suffix_len - 2));
@@ -9042,7 +9127,8 @@ inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
                                                std::string_view req_lora_stack_id = {},
                                                bool cohort_lora_locked = false,
                                                std::string_view cohort_lora_stack_id = {},
-                                               bool b4_persistent_batch = false) noexcept {
+                                               bool b4_persistent_batch = false,
+                                               bool allow_shared_lora = false) noexcept {
     batch_unlock::BatchAdmissionPolicyInput in{};
     in.unlock_enabled                   = batch_unlock_enabled;
     in.prompt_tokens                    = prompt_tokens;
@@ -9064,6 +9150,7 @@ inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
     in.decensor_batch_per_row_supported = decensor_batch_per_row_supported;
     in.clm_residual_active              = clm_residual_active;
     in.b4_persistent_batch              = b4_persistent_batch;
+    in.allow_shared_lora                = allow_shared_lora;
     return batch_unlock::evaluate_studio_unlock_admission(in);
 }
 
@@ -9519,77 +9606,125 @@ public:
     SlotMailbox(const SlotMailbox&) = delete;
     SlotMailbox& operator=(const SlotMailbox&) = delete;
 
+    // Lifetime-safe wake hook so draining a backpressured mailbox wakes the batch runner
+    // immediately on the (> resume_watermark -> <= resume_watermark) edge instead of waiting
+    // out a blind 2 ms sleep, with zero UAF even if a consumer outlives the runner.
+    struct ResumeWakeHook {
+        std::mutex mu;
+        std::condition_variable* cv = nullptr;
+        void notify() noexcept {
+            std::lock_guard<std::mutex> lk(mu);
+            if (cv) cv->notify_all();
+        }
+        void detach() noexcept {
+            std::lock_guard<std::mutex> lk(mu);
+            cv = nullptr;
+        }
+    };
+
+    void set_resume_wake(std::shared_ptr<ResumeWakeHook> hook) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        resume_wake_ = std::move(hook);
+    }
+
     // Non-blocking producer push. Returns false when the queue is full (caller
     // must defer the token and pause the slot), or when the mailbox is closed,
     // aborted, or a consumer-requested stop is pending.
     bool try_push(int64_t token_id, std::shared_ptr<const TokenLogprobEntry> logprob = {}) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (q_.size() >= capacity_ || closed_.load(std::memory_order_acquire) ||
-            abort_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire)) {
-            return false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (q_.size() >= capacity_ || closed_.load(std::memory_order_acquire) ||
+                abort_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire)) {
+                return false;
+            }
+            HeteroTokenEvent ev;
+            ev.token_id = token_id;
+            ev.seq = next_seq_++;
+            ev.logprob = std::move(logprob);
+            q_.push_back(std::move(ev));
+            ++pushed_;
         }
-        HeteroTokenEvent ev;
-        ev.token_id = token_id;
-        ev.seq = next_seq_++;
-        ev.logprob = std::move(logprob);
-        q_.push_back(std::move(ev));
-        ++pushed_;
         cv_.notify_all();
         return true;
     }
 
     bool try_pop(HeteroTokenEvent& out) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (q_.empty()) return false;
-        out = std::move(q_.front());
-        q_.pop_front();
+        std::shared_ptr<ResumeWakeHook> wake;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (q_.empty()) return false;
+            const size_t prev = q_.size();
+            out = std::move(q_.front());
+            q_.pop_front();
+            if (prev > resume_watermark_ && q_.size() <= resume_watermark_) {
+                wake = resume_wake_;
+            }
+        }
+        if (wake) wake->notify();
         return true;
     }
 
     WaitStatus wait_pop_for(HeteroTokenEvent& out, std::chrono::milliseconds timeout) {
-        std::unique_lock<std::mutex> lk(mtx_);
-        auto take_front = [&]() {
-            out = std::move(q_.front());
-            q_.pop_front();
-        };
-        if (abort_.load(std::memory_order_acquire)) return WaitStatus::Aborted;
-        if (!q_.empty()) {
-            take_front();
-            return WaitStatus::Event;
+        std::shared_ptr<ResumeWakeHook> wake;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            auto take_front = [&]() {
+                const size_t prev = q_.size();
+                out = std::move(q_.front());
+                q_.pop_front();
+                if (prev > resume_watermark_ && q_.size() <= resume_watermark_) {
+                    wake = resume_wake_;
+                }
+            };
+            if (abort_.load(std::memory_order_acquire)) return WaitStatus::Aborted;
+            if (!q_.empty()) {
+                take_front();
+            } else if (closed_.load(std::memory_order_acquire)) {
+                return WaitStatus::Finished;
+            } else {
+                cv_.wait_for(lk, timeout, [&]() {
+                    return !q_.empty() || abort_.load(std::memory_order_acquire) ||
+                           closed_.load(std::memory_order_acquire);
+                });
+                if (abort_.load(std::memory_order_acquire)) return WaitStatus::Aborted;
+                if (!q_.empty()) {
+                    take_front();
+                } else if (closed_.load(std::memory_order_acquire)) {
+                    return WaitStatus::Finished;
+                } else {
+                    return WaitStatus::Timeout;
+                }
+            }
         }
-        if (closed_.load(std::memory_order_acquire)) return WaitStatus::Finished;
-        cv_.wait_for(lk, timeout, [&]() {
-            return !q_.empty() || abort_.load(std::memory_order_acquire) ||
-                   closed_.load(std::memory_order_acquire);
-        });
-        if (abort_.load(std::memory_order_acquire)) return WaitStatus::Aborted;
-        if (!q_.empty()) {
-            take_front();
-            return WaitStatus::Event;
-        }
-        if (closed_.load(std::memory_order_acquire)) return WaitStatus::Finished;
-        return WaitStatus::Timeout;
+        if (wake) wake->notify();
+        return WaitStatus::Event;
     }
 
     // Consumer-side client disconnect / callback failure: drop this slot only.
     // The flag is stored while holding mtx_ so a consumer that has already
     // evaluated the wait predicate cannot miss the wake-up.
     void request_abort() {
+        std::shared_ptr<ResumeWakeHook> wake;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             abort_.store(true, std::memory_order_release);
+            wake = resume_wake_;
         }
         cv_.notify_all();
+        if (wake) wake->notify();
     }
 
     // Consumer-side early stop (stop sequence / loop guard / tool flood): ask
     // the runner to finalize this slot without marking it as a client abort.
     void request_stop() {
+        std::shared_ptr<ResumeWakeHook> wake;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             stop_.store(true, std::memory_order_release);
+            wake = resume_wake_;
         }
         cv_.notify_all();
+        if (wake) wake->notify();
     }
 
     bool abort_requested() const noexcept { return abort_.load(std::memory_order_acquire); }
@@ -9652,6 +9787,7 @@ private:
     std::atomic<bool> abort_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> force_close_think_{false};
+    std::shared_ptr<ResumeWakeHook> resume_wake_;
     HeteroFinishInfo finish_{};
 };
 
@@ -10154,6 +10290,7 @@ template <typename Backend>
 class HeteroStreamBatchRunner {
 public:
     struct Options {
+        bool b4_allow_shared_lora = false; // W108-E (P0-3): shared-LoRA B=4 without HugePage unlock
         int max_slots = 4;
         int slot_cap = 0;
         int prefill_chunk_tokens = 1024;
@@ -10164,6 +10301,7 @@ public:
         bool batch_shared_cow_prefix = false; // Wave-97 T4: B=2..4 Shared CoW Prefix Tree
         bool batch_hugepage_and_unlock = false; // Wave-99: shared-LoRA, per-slot grammar, spill guard
         bool b4_persistent_batch = false; // Wave-107 T1: per-slot persistent_mode in B=4
+        bool b4_persistent_bmtp = false;  // Wave-108C: Batch-MTP K>=1 on persistent slots with GPU [/THINK] guard
         int coalesce_ms_override = -1; // >= 0 overrides NEFON_BATCH_COALESCE_MS
     };
 
@@ -10238,9 +10376,15 @@ public:
 
     HeteroStreamBatchRunner(Backend& backend, Options opt)
         : backend_(backend), opt_(normalize_options(opt)),
-          scheduler_(make_scheduler_options(opt_)) {}
+          scheduler_(make_scheduler_options(opt_)),
+          resume_wake_(std::make_shared<SlotMailbox::ResumeWakeHook>()) {
+        resume_wake_->cv = &cv_;
+    }
 
-    ~HeteroStreamBatchRunner() { stop(); }
+    ~HeteroStreamBatchRunner() {
+        stop();
+        if (resume_wake_) resume_wake_->detach();
+    }
 
     HeteroStreamBatchRunner(const HeteroStreamBatchRunner&) = delete;
     HeteroStreamBatchRunner& operator=(const HeteroStreamBatchRunner&) = delete;
@@ -10288,17 +10432,21 @@ public:
         auto mb = std::make_shared<SlotMailbox>(
             static_cast<size_t>(opt_.mailbox_capacity),
             static_cast<size_t>(opt_.mailbox_resume_watermark));
+        mb->set_resume_wake(resume_wake_);
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (stop_.load(std::memory_order_acquire) || pending_.size() >= kMaxPending) {
                 return false;
             }
             bool cohort_admitted = false;
-            if (opt_.batch_hugepage_and_unlock) {
+            const bool lora_guard_on = opt_.batch_hugepage_and_unlock || opt_.b4_allow_shared_lora;
+            if (lora_guard_on) {
                 if (!lora_cohort_guard_.can_admit(req.lora_stack_id)) {
                     unlock_divergent_lora_rejects_.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
+            }
+            if (opt_.batch_hugepage_and_unlock) {
                 if constexpr (requires {
                         backend_.slot_hot_vram_cap();
                         backend_.batch_host_2mib_spill_ready();
@@ -10325,6 +10473,8 @@ public:
                         }
                     }
                 }
+            }
+            if (lora_guard_on) {
                 (void)lora_cohort_guard_.try_admit(req.lora_stack_id);
                 cohort_admitted = true;
                 if (!req.lora_stack_id.empty()) {
@@ -10354,6 +10504,11 @@ public:
 
     bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
     int active_slot_count() const noexcept { return active_slot_count_.load(std::memory_order_relaxed); }
+    bool is_idle_for_rearm() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return active_slot_count_.load(std::memory_order_relaxed) == 0 &&
+               pending_.empty() && live_mailboxes_.empty();
+    }
     bool can_bypass_for_solo(const std::atomic<size_t>& in_flight) const {
         std::lock_guard<std::mutex> lk(mu_);
         // Mailboxes cover pending_, scheduler jobs and admission between those queues.
@@ -10565,6 +10720,7 @@ private:
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
+    std::shared_ptr<SlotMailbox::ResumeWakeHook> resume_wake_;
     std::atomic<bool> stop_{false};
     std::atomic<int> active_slot_count_{0};
     std::deque<Pending> pending_;
@@ -10747,6 +10903,7 @@ private:
         ptr.reset();
         refresh_active_count();
         if (reset_hw && was_prefilled) {
+            notify_slot_stop_tok(slot, -1);
             if constexpr (requires { backend_.reset_slot(slot); }) {
                 try {
                     backend_.reset_slot(slot);
@@ -11116,7 +11273,7 @@ private:
         s.decode_start_tp = now;
         s.suffix_len = n - 1;
         s.mtp_suffix_len = 0;
-        s.bmtp_live = opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0) && !s.persistent_enabled;
+        s.bmtp_live = slot_bmtp_allowed(s) && opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
         s.pending_input = s.req.prompt.back();
         // Zero-think request that entered in [THINK]: immediately queue close sequence.
         if (s.think_enabled && s.in_think && s.think_limit == 0 && !s.think_close_toks.empty()) {
@@ -11300,7 +11457,7 @@ private:
                 s.decode_start_tp = now;
                 s.suffix_len = n - 1;
                 s.mtp_suffix_len = 0;
-                s.bmtp_live = opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0) && !s.persistent_enabled;
+                s.bmtp_live = slot_bmtp_allowed(s) && opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
                 s.pending_input = s.req.prompt.back();
                 if (s.think_enabled && s.in_think && s.think_limit == 0 && !s.think_close_toks.empty()) {
                     s.force_toks = s.think_close_toks;
@@ -11339,6 +11496,28 @@ private:
             (void)slot;
             (void)skip;
         }
+    }
+
+    constexpr bool backend_supports_batch_slot_stop_tok() const noexcept {
+        return requires(Backend& be, int sl, int32_t st) { be.set_batch_slot_stop_tok(sl, st); };
+    }
+
+    void notify_slot_stop_tok(int slot, int32_t stop_tok) noexcept {
+        if constexpr (requires { backend_.set_batch_slot_stop_tok(slot, stop_tok); }) {
+            backend_.set_batch_slot_stop_tok(slot, stop_tok);
+        } else {
+            (void)slot;
+            (void)stop_tok;
+        }
+    }
+
+    bool slot_bmtp_allowed(const ActiveSlot& s) const noexcept {
+        if (!s.persistent_enabled) return true;
+        return b4_persistent_bmtp_gate_active(
+                   opt_.studio_mode, opt_.b4_studio_turbo,
+                   opt_.b4_persistent_batch, opt_.b4_persistent_bmtp) &&
+               backend_supports_batch_slot_stop_tok() &&
+               s.think_close_id >= 0;
     }
 
     bool observe_slot_think_token(ActiveSlot& s, int64_t tok, bool is_forced) noexcept {
@@ -11472,12 +11651,30 @@ private:
                 return true;
             }
             typename Backend::BatchSlotToolPeekSnap snap{};
+            ++s.persistent_ctrl.tool_peek_attempts;
             if (!backend_.snapshot_batch_slot_gdp(slot, s.suffix_len, snap)) {
                 // Fail closed: no snapshot means no destructive peek — inject verify cue cleanly.
+                ++s.persistent_ctrl.tool_peek_fallbacks;
                 s.pending_persistent_cue_inject = true;
                 return true;
             }
             const uint64_t saved_rng = s.rng;
+            const int V = backend_.vocab_size();
+            int64_t ws_toks[kMaxPersistentToolPeekWsTokens] = {-1, -1, -1};
+            bool ws_bumped[kMaxPersistentToolPeekWsTokens] = {};
+            int n_ws_bumped = 0;
+            auto undo_ws_pen_counts = [&]() noexcept {
+                for (int j = n_ws_bumped - 1; j >= 0; --j) {
+                    if (!ws_bumped[j]) continue;
+                    auto it = s.pen_counts.find(static_cast<int32_t>(ws_toks[j]));
+                    if (it != s.pen_counts.end()) {
+                        if (it->second <= 1) s.pen_counts.erase(it);
+                        else --it->second;
+                    }
+                    ws_bumped[j] = false;
+                }
+                n_ws_bumped = 0;
+            };
             auto run_one_peek = [&](int64_t input_tok, int suf_len, int32_t& out_tok) -> bool {
                 const int32_t sids[1] = {slot};
                 const int64_t toks[1] = {input_tok};
@@ -11493,7 +11690,7 @@ private:
                 out_tok = sampled;
                 return sampled >= 0;
             };
-            auto commit_tool_bypass = [&](int n_advanced, int64_t ws_tok, int64_t tc_tok) {
+            auto commit_tool_bypass = [&](int n_advanced, int n_ws, int64_t tc_tok) {
                 backend_.discard_batch_slot_gdp(snap);
                 s.suffix_len += n_advanced;
                 s.bmtp_live = false;
@@ -11502,62 +11699,77 @@ private:
                     if (s.persistent_ctrl.cues_requested > 0) --s.persistent_ctrl.cues_requested;
                 }
                 ++s.persistent_tool_peek_bypasses;
+                ++s.persistent_ctrl.tool_peek_bypasses;
                 s.persistent_ctrl.disable_for_turn("tool_call_bypass");
                 s.in_think = false;
                 s.persistent_ctrl.observe_think_phase(false);
                 backend_.set_batch_slot_phase(slot, 2u);
                 notify_slot_decensor_think(slot, false);
-                const int V = backend_.vocab_size();
                 if (push_or_queue_slot_token(slot, s, s.think_close_id)) return;
-                if (n_advanced == 2) {
-                    if (ws_tok >= 0 && ws_tok < V) s.pen_counts[static_cast<int32_t>(ws_tok)] += 1;
-                    if (push_or_queue_slot_token(slot, s, ws_tok)) return;
+                for (int j = 0; j < n_ws; ++j) {
+                    if (push_or_queue_slot_token(slot, s, ws_toks[j])) return;
                 }
                 s.pending_input = tc_tok;
                 if (tc_tok >= 0 && tc_tok < V) s.pen_counts[static_cast<int32_t>(tc_tok)] += 1;
                 (void)push_or_queue_slot_token(slot, s, tc_tok);
             };
-            auto rollback_to_cue = [&]() {
+            auto rollback_to_cue = [&](bool count_fallback) {
+                undo_ws_pen_counts();
                 (void)backend_.restore_batch_slot_gdp(slot, snap);
                 s.rng = saved_rng;
+                if (count_fallback) ++s.persistent_ctrl.tool_peek_fallbacks;
                 s.pending_persistent_cue_inject = true;
             };
 
             try {
-                int32_t tok1 = -1;
-                if (!run_one_peek(s.think_close_id, s.suffix_len, tok1)) {
-                    rollback_to_cue();
-                    return true;
-                }
-                if (static_cast<int64_t>(tok1) == s.tool_calls_id) {
-                    commit_tool_bypass(/*n_advanced=*/1, -1, static_cast<int64_t>(tok1));
-                    return true;
-                }
-                const bool allow_ws_peek =
-                    s.req.decode_one_fn && rem_out >= 3 && (cap <= 0 || s.suffix_len + 2 < cap);
-                if (allow_ws_peek && b4_is_pure_ascii_ws_piece(s.req.decode_one_fn(static_cast<int64_t>(tok1)))) {
-                    int32_t tok2 = -1;
-                    if (!run_one_peek(static_cast<int64_t>(tok1), s.suffix_len + 1, tok2)) {
-                        rollback_to_cue();
+                const int ctx_rem = (cap > 0) ? (cap - s.suffix_len) : (rem_out);
+                const int max_ws = s.req.decode_one_fn
+                    ? persistent_tool_peek_max_ws(rem_out, ctx_rem)
+                    : 0;
+                int64_t in_tok = s.think_close_id;
+                for (int step = 0; step <= max_ws; ++step) {
+                    if (step > 0 && (rem_out < step + 2 || (cap > 0 && s.suffix_len + step + 1 >= cap))) {
+                        break;
+                    }
+                    int32_t tok = -1;
+                    if (!run_one_peek(in_tok, s.suffix_len + step, tok)) {
+                        rollback_to_cue(true);
                         return true;
                     }
-                    if (static_cast<int64_t>(tok2) == s.tool_calls_id) {
-                        commit_tool_bypass(/*n_advanced=*/2, static_cast<int64_t>(tok1),
-                                           static_cast<int64_t>(tok2));
+                    if (static_cast<int64_t>(tok) == s.tool_calls_id) {
+                        commit_tool_bypass(/*n_advanced=*/1 + step, /*n_ws=*/step, static_cast<int64_t>(tok));
                         return true;
                     }
+                    if (step < max_ws &&
+                        rem_out >= step + 3 &&
+                        (cap <= 0 || s.suffix_len + step + 2 < cap) &&
+                        b4_is_pure_ascii_ws_piece(s.req.decode_one_fn(static_cast<int64_t>(tok)))) {
+                        ws_toks[step] = static_cast<int64_t>(tok);
+                        if (tok >= 0 && tok < V) {
+                            s.pen_counts[tok] += 1;
+                            ws_bumped[step] = true;
+                        }
+                        n_ws_bumped = step + 1;
+                        in_tok = static_cast<int64_t>(tok);
+                        continue;
+                    }
+                    break;
                 }
-                rollback_to_cue();
+                rollback_to_cue(false);
                 return true;
             } catch (const std::exception& e) {
+                undo_ws_pen_counts();
                 (void)backend_.restore_batch_slot_gdp(slot, snap);
                 s.rng = saved_rng;
+                ++s.persistent_ctrl.tool_peek_fallbacks;
                 backend_.record_batch_failure();
                 finalize_slot(slot, "stop", true, false, e.what());
                 return true;
             } catch (...) {
+                undo_ws_pen_counts();
                 (void)backend_.restore_batch_slot_gdp(slot, snap);
                 s.rng = saved_rng;
+                ++s.persistent_ctrl.tool_peek_fallbacks;
                 backend_.record_batch_failure();
                 finalize_slot(slot, "stop", true, false, "persistent tool peek failed");
                 return true;
@@ -11867,7 +12079,7 @@ private:
                     : 0.0f;
                 pi.want_logprobs = p.return_logprobs || need_grammar_logits;
                 pi.early_exit_eligible = need_early_logits;
-                pi.bmtp_live = s.bmtp_live && !s.persistent_enabled;
+                pi.bmtp_live = s.bmtp_live && slot_bmtp_allowed(s);
                 pi.has_forced_toks = !s.force_toks.empty();
                 pi.has_deferred_out = s.has_deferred || !s.pending_out_q.empty();
                 pi.max_new_rem = std::max(0, s.max_new - s.emitted);
@@ -11941,6 +12153,15 @@ private:
                         /*shared_prefix_len=*/0, B, bmtp_k, slot_max_k.data());
                     const bool pass_null_sp = step_plan.all_greedy && step_plan.shared_bans_ok;
                     ScopedGreedyBans ban_scope(backend_, pass_null_sp, step_plan.ban_a, step_plan.ban_b);
+                    for (int b = 0; b < B; ++b) {
+                        const int slot = dec[static_cast<size_t>(b)];
+                        const ActiveSlot& s = *active_[static_cast<size_t>(slot)];
+                        const bool arm_stop_tok =
+                            s.persistent_enabled && s.bmtp_live && slot_bmtp_allowed(s) &&
+                            !s.persistent_ctrl.disabled_for_turn &&
+                            s.persistent_ctrl.active() && s.think_close_id >= 0;
+                        notify_slot_stop_tok(slot, arm_stop_tok ? static_cast<int32_t>(s.think_close_id) : -1);
+                    }
                     v_res = backend_.forward_batch_verify(
                         slot_ids.data(), step_toks.data(), draft_res.draft_ids, draft_res.draft_k,
                         suffix_lens.data(), mtp_suffix_lens.data(),
@@ -12034,6 +12255,26 @@ private:
                     int queued_now = 0;
                     for (int j = 0; j < n_em && !slot_done_now; ++j) {
                         const int64_t tok = v_res.emitted[b][j];
+                        const bool is_quoted_think_close_cand =
+                            s.think_enabled && s.in_think && s.think_close_id >= 0 &&
+                            tok == s.think_close_id &&
+                            s.quoted_close_guard.should_suppress_close();
+                        if (s.persistent_enabled && !is_quoted_think_close_cand &&
+                            s.persistent_ctrl.should_intercept(
+                                s.in_think, tok, s.max_new - (s.emitted + queued_now), Clock::now(),
+                                s.mailbox->abort_requested() || s.mailbox->stop_requested())) {
+                            // GPU+host accept_k stop guard guarantees [/THINK] was never committed past j == n_em - 1.
+                            if (s.req.persistent_tool_peek_enabled &&
+                                s.persistent_ctrl.has_active_tools &&
+                                s.tool_calls_id >= 0 &&
+                                (s.max_new - (s.emitted + queued_now)) >= 2 &&
+                                (slot_cap <= 0 || s.suffix_len + 2 <= slot_cap)) {
+                                s.pending_persistent_tool_peek = true;
+                            } else {
+                                s.pending_persistent_cue_inject = true;
+                            }
+                            break;
+                        }
                         if (backend_.is_stop_token(tok)) {
                             finalize_slot(slot, "stop", false, false, {});
                             slot_done_now = true;
@@ -12042,10 +12283,35 @@ private:
                         s.pending_input = tok;
                         if (tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         const bool prev_in_think = s.in_think;
-                        observe_slot_think_token(s, tok, /*is_forced=*/false);
+                        const bool suppressed_close = observe_slot_think_token(s, tok, /*is_forced=*/false);
                         if (s.in_think != prev_in_think) {
                             backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
                             notify_slot_decensor_think(slot, s.in_think);
+                        }
+                        if (s.persistent_enabled) {
+                            const std::string piece = s.req.decode_one_fn
+                                ? s.req.decode_one_fn(tok)
+                                : std::string{};
+                            if (!(suppressed_close && !s.in_think)) {
+                                s.persistent_ctrl.observe_think_phase(s.in_think, piece);
+                            }
+                            if (s.in_think && tok != s.think_open_id && tok != s.think_close_id) {
+                                s.persistent_ctrl.observe_think_token(tok, piece, s.think_open_id);
+                                if (!piece.empty()) s.last_think_piece = piece;
+                            }
+                            if (j + 1 == n_em) {
+                                if (s.force_toks.empty() &&
+                                    s.persistent_ctrl.should_force_close_mid_think(s.in_think, Clock::now())) {
+                                    const auto& seq = !s.early_close_toks.empty() ? s.early_close_toks : s.think_close_toks;
+                                    if (!seq.empty()) {
+                                        s.force_toks = seq;
+                                        s.force_pos = 0;
+                                    }
+                                } else if (s.req.encode_fn &&
+                                           s.persistent_ctrl.clock_reminder_due(s.in_think, s.last_think_piece, Clock::now())) {
+                                    s.pending_persistent_clock_inject = true;
+                                }
+                            }
                         }
                         if (j + 1 == n_em && s.force_toks.empty() &&
                             s.think_enabled && s.in_think && s.think_limit >= 0 &&
@@ -12355,6 +12621,45 @@ private:
         lora_cohort_guard_.reset();
     }
 
+    bool should_drain_all_prefills() const noexcept {
+        if (!opt_.b4_studio_turbo) return false;
+        const bool bmtp_on = (backend_bmtp_max_k() > 0);
+        int ready_dec = 0;
+        for (int slot = 0; slot < opt_.max_slots; ++slot) {
+            if (scheduler_.slot_phase(slot) != HeteroBatchScheduler::Phase::Decoding) continue;
+            const auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr) continue;
+            const ActiveSlot& s = *ptr;
+            if (!s.prefill_done || s.has_deferred || !s.pending_out_q.empty() ||
+                s.pending_persistent_tool_peek || s.pending_persistent_cue_inject ||
+                s.pending_persistent_clock_inject || s.mailbox->full() ||
+                s.mailbox->abort_requested() || s.mailbox->stop_requested()) {
+                continue;
+            }
+            if (bmtp_on) {
+                const auto& p = s.req.params;
+                const bool has_pen =
+                    (std::fabs(p.repetition_penalty - 1.0f) > 1e-5f) ||
+                    (std::fabs(p.presence_penalty) > 1e-5f) ||
+                    (std::fabs(p.frequency_penalty) > 1e-5f);
+                const bool need_ee =
+                    s.early_exit.entropy_think_exit > 0.0f &&
+                    s.early_exit.eligible(s.in_think, s.think_used);
+                const bool need_gram =
+                    opt_.batch_hugepage_and_unlock && s.grammar_hooks.active() && s.grammar_hooks.should_mask();
+                if (!s.bmtp_live || has_pen || p.return_logprobs || need_ee || need_gram) {
+                    return true;
+                }
+            }
+            ++ready_dec;
+        }
+        // Cold start (0 -> B): drain all admitted prefills so the full coalesced cohort enters
+        // step 1 together (no wasted B=1/B=2 ramp-up and no bmtp_live poisoning).
+        // With Batch-MTP active, also drain when ready_dec == 1; once >= 2 live BMTP slots are
+        // streaming, interleave one prefill per decode step so burst arrivals never freeze SSE.
+        return bmtp_on ? (ready_dec < 2) : (ready_dec == 0);
+    }
+
     void run_loop() {
         backend_.on_worker_thread_init();
         for (;;) {
@@ -12370,10 +12675,21 @@ private:
                 const int ms = resolve_coalesce_ms();
                 if (ms > 0 && !pending_.empty() &&
                     pending_.size() < static_cast<size_t>(opt_.max_slots)) {
-                    cv_.wait_until(lk, pending_.front().enq_tp + std::chrono::milliseconds(ms), [this]() {
-                        return stop_.load(std::memory_order_acquire) ||
-                               pending_.size() >= static_cast<size_t>(opt_.max_slots);
-                    });
+                    auto all_dead = [&]() noexcept {
+                        for (const auto& p : pending_) {
+                            if (p.mailbox && !p.mailbox->abort_requested() && !p.mailbox->stop_requested()) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+                    if (!all_dead()) {
+                        cv_.wait_until(lk, pending_.front().enq_tp + std::chrono::milliseconds(ms), [this, &all_dead]() {
+                            return stop_.load(std::memory_order_acquire) ||
+                                   pending_.size() >= static_cast<size_t>(opt_.max_slots) ||
+                                   all_dead();
+                        });
+                    }
                 }
                 if (stop_.load(std::memory_order_acquire)) break;
                 const auto wait_done_tp = Clock::now();
@@ -12409,17 +12725,17 @@ private:
                 if (opt_.studio_mode) {
                     take_pending_snapshot(/*stamp_wait_from_enqueue=*/true);
                 }
-                bool progress = admit_slots();
-                if (service_slots()) progress = true;
+                // Reclaim finished/aborted/backpressure-ready slots before admitting so queued
+                // requests refill freed slots on the SAME tick with zero B=3 dip.
+                bool progress = service_slots();
+                if (admit_slots()) progress = true;
                 if (stop_.load(std::memory_order_acquire)) break;
                 if (opt_.batch_shared_cow_prefix) {
                     while (!stop_.load(std::memory_order_acquire) && process_prefill_batch_cow()) {
                         progress = true;
                     }
                 }
-                if (opt_.b4_studio_turbo && backend_bmtp_max_k() > 0) {
-                    // Drain all admitted prefills before step 1 so slots {0..B-1} enter
-                    // Batch-MTP together instead of poisoning slot 0 with a B=1 non-MTP step.
+                if (should_drain_all_prefills()) {
                     while (!stop_.load(std::memory_order_acquire) && process_one_prefill()) {
                         progress = true;
                     }
@@ -12868,6 +13184,7 @@ private:
     std::atomic<uint64_t> bp_ctc_tokens_saved_est_{0};
     // Wave-102 Patch 01: Invention BP (BP-1S deferred audit + BP-3 Tekken safety LUT, default OFF).
     bool                  bp1s_enabled_ = false;
+    bool                  bp1s_real_exec_enabled_ = false;
     int                   bp1s_min_skip_ = hf::nemochonk::bp1s::kMinSkipDefault;
     std::string           bp3_lut_path_;
     std::atomic<uint64_t> bp1s_sync_rounds_{0};
@@ -12875,6 +13192,11 @@ private:
     std::atomic<uint64_t> bp1s_verified_ok_{0};
     std::atomic<uint64_t> bp1s_rollbacks_{0};
     std::atomic<uint64_t> bp1s_bp3_bpe_vetoes_{0};
+    std::atomic<uint64_t> bp1s_real_exec_rounds_{0};
+    std::atomic<uint64_t> bp1s_real_exec_skipped_tokens_{0};
+    std::atomic<uint64_t> bp1s_real_exec_m_sum_{0};
+    std::atomic<uint64_t> bp1s_real_exec_rollbacks_{0};
+    std::atomic<uint64_t> bp1s_real_exec_clamped_{0};
     // Wave-100 T3: MSWF-XUC water-filling telemetry counters (default OFF).
     std::atomic<uint64_t> mswf_steps_{0};
     std::atomic<uint64_t> mswf_het_steps_{0};
@@ -12908,6 +13230,7 @@ private:
     // Declared after other members so constructor initializer order stays warning-free.
     bool b4_studio_turbo_enabled_ = false;
     bool b4_persistent_batch_enabled_ = false;
+    bool b4_persistent_bmtp_enabled_ = false;
     bool batch_shared_cow_prefix_enabled_ = false;
     bool batch_hugepage_and_unlock_enabled_ = false;
     bool pro7_async_opticpak_enabled_ = false;
@@ -12936,6 +13259,7 @@ private:
     int memcard_top_k_ = 3;
     int memcard_max_chars_ = 1800;
     auto_route::MemCardIndex memcard_index_;
+    bool b4_allow_shared_lora_enabled_ = false; // W108-E (P0-3): NEFON_B4_ALLOW_SHARED_LORA
 };
 
 } // namespace nemochonk

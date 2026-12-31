@@ -2716,31 +2716,39 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
         const size_t x_kb_stride = INPLACE_SX ? 128ULL : 0ULL;
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
-        hf::wmma_fv8_t wacc_w2[3][MAX_NM];
+        // W108-F: Keep each N-tile accumulator pair as a separate array so LLVM SROA
+        // can promote all 3 pairs to VGPRs even when BITS_MODE==0 keeps the ni loop rolled
+        // (eliminating the remaining 8 x 224 B private-stack spills in <BITS_MODE=0, MAX_NM=2>).
+        hf::wmma_fv8_t wacc_w2_0[MAX_NM];
+        hf::wmma_fv8_t wacc_w2_1[MAX_NM];
+        hf::wmma_fv8_t wacc_w2_2[MAX_NM];
         float xsum_w2[MAX_NM];
 #pragma unroll
-        for (int ni = 0; ni < 3; ++ni) {
-#pragma unroll
-            for (int mb = 0; mb < MAX_NM; ++mb) wacc_w2[ni][mb] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int mb = 0; mb < MAX_NM; ++mb) {
+            wacc_w2_0[mb] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            wacc_w2_1[mb] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            wacc_w2_2[mb] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            xsum_w2[mb] = 0.0f;
         }
-#pragma unroll
-        for (int mb = 0; mb < MAX_NM; ++mb) xsum_w2[mb] = 0.0f;
         bool bf_used_w2 = false;
 
+        const int clamped_r0 = (wcol < sub_cnt) ? wcol : 0;
         const int last_row_x = ((n_m16 - 1) << 4) + wcol;
         const int clamped_rx = (last_row_x < sub_cnt) ? last_row_x : 0;
         const half* x_base = INPLACE_SX
-            ? (tile_x_wk + static_cast<size_t>(wcol) * static_cast<size_t>(L))
-            : (tile_x_wk + static_cast<size_t>(wcol) * 128ULL);
+            ? (tile_x_wk + static_cast<size_t>(clamped_r0) * static_cast<size_t>(L))
+            : (tile_x_wk + static_cast<size_t>(clamped_r0) * 128ULL);
         const half* x_last = INPLACE_SX
             ? (tile_x_wk + static_cast<size_t>(clamped_rx) * static_cast<size_t>(L))
             : (tile_x_wk + static_cast<size_t>(clamped_rx) * 128ULL);
 
-        const half* a1_base = &s_a1[wcol][0];
+        const half* a1_base = &s_a1[clamped_r0][0];
         const half* a1_last = &s_a1[clamped_rx][0];
 
-        auto run_w1 = [&](int nt_w1, hf::wmma_fv8_t wacc_w1[MAX_NM], float xsum_w1_out[MAX_NM], bool& bf_w1_out) {
-            auto go = [&]<int B, int NM>() {
+        // W108-F: Force-inline run_w1/run_w2/go/pick_nm so LLVM never outlines the
+        // BITS_MODE==0 10-way switch and never escapes wacc/xsum/bf pointers to private scratch.
+        auto run_w1 = [&](int nt_w1, hf::wmma_fv8_t wacc_w1[MAX_NM], float xsum_w1_out[MAX_NM], bool& bf_w1_out) __attribute__((always_inline)) {
+            auto go = [&]<int B, int NM>() __attribute__((always_inline)) {
                 constexpr bool USE_BF = BIAS_FREE && (B == 15);
                 hf::wmma_fv8_t t[NM];
                 float xs[NM];
@@ -2759,8 +2767,9 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
                 }
                 if constexpr (USE_BF) bf_w1_out = true;
             };
-            auto pick_nm = [&]<int B>() {
+            auto pick_nm = [&]<int B>() __attribute__((always_inline)) {
                 if constexpr (MAX_NM == 1) go.template operator()<B, 1>();
+                else if constexpr (BITS_MODE == 0) go.template operator()<B, 2>();
                 else {
                     if (n_m16 == 1) go.template operator()<B, 1>();
                     else            go.template operator()<B, 2>();
@@ -2795,8 +2804,8 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
             }
         };
 
-        auto run_w2 = [&](int nt_w2, int ks_w2, int ke_w2, hf::wmma_fv8_t wacc_out[MAX_NM], float* xsum_w2_out, bool& bf_w2_out) {
-            auto go = [&]<int B, int NM>() {
+        auto run_w2 = [&](int nt_w2, int ks_w2, int ke_w2, hf::wmma_fv8_t wacc_out[MAX_NM], bool want_xsum, bool& bf_w2_out) __attribute__((always_inline)) {
+            auto go = [&]<int B, int NM>() __attribute__((always_inline)) {
                 constexpr bool USE_BF = BIAS_FREE && (B == 15);
                 hf::wmma_fv8_t t[NM];
                 float xs[NM];
@@ -2807,18 +2816,19 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
 #if defined(NEFON_HIP_WMMA_GFX11)
                     f_smem.s_w[warp],
 #endif
-                    t, 128ULL, (USE_BF && xsum_w2_out != nullptr) ? xs : nullptr, FF >> 4);
+                    t, 128ULL, USE_BF ? xs : nullptr, FF >> 4);
 #pragma unroll
                 for (int mb = 0; mb < NM; ++mb) {
                     wacc_out[mb] = t[mb];
                     if constexpr (USE_BF) {
-                        if (xsum_w2_out != nullptr) xsum_w2_out[mb] += xs[mb];
+                        if (want_xsum) xsum_w2[mb] += xs[mb];
                     }
                 }
                 if constexpr (USE_BF) bf_w2_out = true;
             };
-            auto pick_nm = [&]<int B>() {
+            auto pick_nm = [&]<int B>() __attribute__((always_inline)) {
                 if constexpr (MAX_NM == 1) go.template operator()<B, 1>();
+                else if constexpr (BITS_MODE == 0) go.template operator()<B, 2>();
                 else {
                     if (n_m16 == 1) go.template operator()<B, 1>();
                     else            go.template operator()<B, 2>();
@@ -2892,52 +2902,88 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
             const float uf0 = __low2float(u0), uf1 = __high2float(u0), uf2 = __low2float(u1), uf3 = __high2float(u1);
             const int n_base = w_n << 4;
 
-            for (int mb = 0; mb < n_m16; ++mb) {
-                const int m_off = mb << 4;
-                const int m_cnt = min(16, sub_cnt - m_off);
-                if (w_k == 0 && wcol < m_cnt) {
+            // W108-F: static-bound #pragma unroll over MAX_NM (1 or 2) with CTA-uniform
+            // guard (mb < n_m16) so LLVM SROA promotes wacc_w1[MAX_NM] and xsum_w1[MAX_NM]
+            // to VGPRs (0 B private scratch across all 40 MAX_NM=2 instantiations).
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) s_out[wcol][n_base + hf::wmma_acc_row(j, whi)] = wacc_w1[mb][j];
-                    if (bf_used_w1 && w_n == 0 && whi == 0) s_xsum[wcol] = xsum_w1[mb];
-                }
-                __syncthreads();
-                if (w_k == 1 && wcol < m_cnt) {
+            for (int mb = 0; mb < MAX_NM; ++mb) {
+                if (mb < n_m16) {
+                    const int m_off = mb << 4;
+                    const int m_cnt = min(16, sub_cnt - m_off);
+                    if (w_k == 0 && wcol < m_cnt) {
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) s_out[wcol][n_base + hf::wmma_acc_row(j, whi)] += wacc_w1[mb][j];
-                    if (bf_used_w1 && w_n == 0 && whi == 0) s_xsum[wcol] += xsum_w1[mb];
-                }
-                __syncthreads();
-                if (warp < m_cnt) {
-                    const float4 f = *reinterpret_cast<const float4*>(&s_out[warp][loc]);
-                    float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
-                    hf::wht128_warp_f32(v0, v1, v2, v3, lane);
-                    if (bf_used_w1) {
-                        v0 = fmaf(s_xsum[warp], col0_bias_sv, v0 * sf0);
-                        v1 *= sf1; v2 *= sf2; v3 *= sf3;
-                    } else {
-                        v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
+                        for (int j = 0; j < 8; ++j) s_out[wcol][n_base + hf::wmma_acc_row(j, whi)] = wacc_w1[mb][j];
+                        if (bf_used_w1 && w_n == 0 && whi == 0) s_xsum[wcol] = xsum_w1[mb];
                     }
-                    float d0 = nemochonk_clamped_relu2(v0, clamp_scale) * uf0;
-                    float d1 = nemochonk_clamped_relu2(v1, clamp_scale) * uf1;
-                    float d2 = nemochonk_clamped_relu2(v2, clamp_scale) * uf2;
-                    float d3 = nemochonk_clamped_relu2(v3, clamp_scale) * uf3;
-                    hf::wht128_warp_f32(d0, d1, d2, d3, lane);
-                    uint2 ov;
-                    const half2 o0 = __floats2half2_rn(d0, d1);
-                    const half2 o1 = __floats2half2_rn(d2, d3);
-                    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
-                    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
-                    *reinterpret_cast<uint2*>(&s_a1[m_off + warp][loc]) = ov;
+                    __syncthreads();
+                    if (w_k == 1 && wcol < m_cnt) {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) s_out[wcol][n_base + hf::wmma_acc_row(j, whi)] += wacc_w1[mb][j];
+                        if (bf_used_w1 && w_n == 0 && whi == 0) s_xsum[wcol] += xsum_w1[mb];
+                    }
+                    __syncthreads();
+                    if (warp < m_cnt) {
+                        const float4 f = *reinterpret_cast<const float4*>(&s_out[warp][loc]);
+                        float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+                        hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+                        if (bf_used_w1) {
+                            v0 = fmaf(s_xsum[warp], col0_bias_sv, v0 * sf0);
+                            v1 *= sf1; v2 *= sf2; v3 *= sf3;
+                        } else {
+                            v0 *= sf0; v1 *= sf1; v2 *= sf2; v3 *= sf3;
+                        }
+                        float d0 = nemochonk_clamped_relu2(v0, clamp_scale) * uf0;
+                        float d1 = nemochonk_clamped_relu2(v1, clamp_scale) * uf1;
+                        float d2 = nemochonk_clamped_relu2(v2, clamp_scale) * uf2;
+                        float d3 = nemochonk_clamped_relu2(v3, clamp_scale) * uf3;
+                        hf::wht128_warp_f32(d0, d1, d2, d3, lane);
+                        uint2 ov;
+                        const half2 o0 = __floats2half2_rn(d0, d1);
+                        const half2 o1 = __floats2half2_rn(d2, d3);
+                        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+                        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+                        *reinterpret_cast<uint2*>(&s_a1[m_off + warp][loc]) = ov;
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
 
             // Stage 3: W2 K-slice nb (16 warps x 3 coalesced N-tiles = 48 N-tiles = L=768!)
             const int ks_w2 = nb << 3;
             const int ke_w2 = ks_w2 + 8;
+            if constexpr (BITS_MODE == 0) {
+#pragma unroll 1
+                for (int ni = 0; ni < 3; ++ni) {
+                    hf::wmma_fv8_t cur_wacc[MAX_NM];
+                    // W108-F: Use explicit if/else value copies (never lvalue ternary `?:`)
+                    // so Clang never emits a `select ptr` across wacc_w2_{0,1,2} allocas
+                    // and LLVM SROA keeps all 3 accumulator pairs 100% in VGPRs (0 B scratch).
+                    if (ni == 0) {
 #pragma unroll
-            for (int ni = 0; ni < 3; ++ni) {
-                run_w2(warp + ni * 16, ks_w2, ke_w2, wacc_w2[ni], (ni == 0) ? xsum_w2 : nullptr, bf_used_w2);
+                        for (int mb = 0; mb < MAX_NM; ++mb) cur_wacc[mb] = wacc_w2_0[mb];
+                    } else if (ni == 1) {
+#pragma unroll
+                        for (int mb = 0; mb < MAX_NM; ++mb) cur_wacc[mb] = wacc_w2_1[mb];
+                    } else {
+#pragma unroll
+                        for (int mb = 0; mb < MAX_NM; ++mb) cur_wacc[mb] = wacc_w2_2[mb];
+                    }
+                    run_w2(warp + ni * 16, ks_w2, ke_w2, cur_wacc, (ni == 0), bf_used_w2);
+                    if (ni == 0) {
+#pragma unroll
+                        for (int mb = 0; mb < MAX_NM; ++mb) wacc_w2_0[mb] = cur_wacc[mb];
+                    } else if (ni == 1) {
+#pragma unroll
+                        for (int mb = 0; mb < MAX_NM; ++mb) wacc_w2_1[mb] = cur_wacc[mb];
+                    } else {
+#pragma unroll
+                        for (int mb = 0; mb < MAX_NM; ++mb) wacc_w2_2[mb] = cur_wacc[mb];
+                    }
+                }
+            } else {
+                run_w2(warp +  0, ks_w2, ke_w2, wacc_w2_0, true,  bf_used_w2);
+                run_w2(warp + 16, ks_w2, ke_w2, wacc_w2_1, false, bf_used_w2);
+                run_w2(warp + 32, ks_w2, ke_w2, wacc_w2_2, false, bf_used_w2);
             }
             if (nb + 1 < n_nb) __syncthreads();
         }
@@ -2945,20 +2991,27 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
         if constexpr (!ATOMIC_Y) {
             // Ensure ALL 16 warps finished reading u_x_rot before overwriting y_partial[base..base+cnt, 768]
             __syncthreads();
-            for (int mb = 0; mb < n_m16; ++mb) {
-                const int m = (mb << 4) + wcol;
-                if (m < sub_cnt) {
-                    float* dst_row = y_partial + static_cast<size_t>(base + m) * static_cast<size_t>(L);
 #pragma unroll
-                    for (int ni = 0; ni < 3; ++ni) {
-                        const int nt_w2 = warp + ni * 16;
-                        float* dst = dst_row + (nt_w2 << 4);
+            for (int mb = 0; mb < MAX_NM; ++mb) {
+                if (mb < n_m16) {
+                    const int m = (mb << 4) + wcol;
+                    if (m < sub_cnt) {
+                        float* dst_row = y_partial + static_cast<size_t>(base + m) * static_cast<size_t>(L);
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) {
-                            const float val = bf_used_w2
-                                ? fmaf(xsum_w2[mb], NC_EXL3_CENTERED_BIAS_PRE_WHT, wacc_w2[ni][mb][j] * hf::EXL3_MUL1_KINV_F32)
-                                : wacc_w2[ni][mb][j];
-                            dst[hf::wmma_acc_row(j, whi)] = val;
+                        for (int ni = 0; ni < 3; ++ni) {
+                            hf::wmma_fv8_t acc_ni;
+                            if (ni == 0)      acc_ni = wacc_w2_0[mb];
+                            else if (ni == 1) acc_ni = wacc_w2_1[mb];
+                            else              acc_ni = wacc_w2_2[mb];
+                            const int nt_w2 = warp + ni * 16;
+                            float* dst = dst_row + (nt_w2 << 4);
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const float val = bf_used_w2
+                                    ? fmaf(xsum_w2[mb], NC_EXL3_CENTERED_BIAS_PRE_WHT, acc_ni[j] * hf::EXL3_MUL1_KINV_F32)
+                                    : acc_ni[j];
+                                dst[hf::wmma_acc_row(j, whi)] = val;
+                            }
                         }
                     }
                 }
@@ -2974,34 +3027,41 @@ void nemochonk_exl3_moe_w1w2_fused_wmma_prefill_kernel(
                     const uint2 sv = *nc_exl3_as_global(reinterpret_cast<const uint2*>(ex.w2_svh + col_y));
                     const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
                     const float sf0 = __low2float(s0), sf1 = __high2float(s0), sf2 = __low2float(s1), sf3 = __high2float(s1);
-                    for (int mb = 0; mb < n_m16; ++mb) {
-                        const int m_off = mb << 4;
-                        const int m_cnt = min(16, sub_cnt - m_off);
-                        if (w_k == sub_k && wcol < m_cnt) {
-                            const int nb_col = w_n << 4;
 #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const float val = bf_used_w2
-                                    ? fmaf(xsum_w2[mb], NC_EXL3_CENTERED_BIAS_PRE_WHT, wacc_w2[ni][mb][j] * hf::EXL3_MUL1_KINV_F32)
-                                    : wacc_w2[ni][mb][j];
-                                s_out[wcol][nb_col + hf::wmma_acc_row(j, whi)] = val;
+                    for (int mb = 0; mb < MAX_NM; ++mb) {
+                        if (mb < n_m16) {
+                            hf::wmma_fv8_t acc_ni;
+                            if (ni == 0)      acc_ni = wacc_w2_0[mb];
+                            else if (ni == 1) acc_ni = wacc_w2_1[mb];
+                            else              acc_ni = wacc_w2_2[mb];
+                            const int m_off = mb << 4;
+                            const int m_cnt = min(16, sub_cnt - m_off);
+                            if (w_k == sub_k && wcol < m_cnt) {
+                                const int nb_col = w_n << 4;
+#pragma unroll
+                                for (int j = 0; j < 8; ++j) {
+                                    const float val = bf_used_w2
+                                        ? fmaf(xsum_w2[mb], NC_EXL3_CENTERED_BIAS_PRE_WHT, acc_ni[j] * hf::EXL3_MUL1_KINV_F32)
+                                        : acc_ni[j];
+                                    s_out[wcol][nb_col + hf::wmma_acc_row(j, whi)] = val;
+                                }
                             }
+                            __syncthreads();
+                            if (warp < m_cnt) {
+                                const int pair_w = plan.uniq_pairs[u * EXL3_PF_FUSED_TILE_M + m_sub + m_off + warp];
+                                const int tok = pair_w / K;
+                                const float wt = topk_w[pair_w];
+                                const float4 f = *reinterpret_cast<const float4*>(&s_out[warp][loc]);
+                                float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+                                hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+                                float* dst = y_out_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col_y;
+                                atomicAdd(dst + 0, v0 * sf0 * wt);
+                                atomicAdd(dst + 1, v1 * sf1 * wt);
+                                atomicAdd(dst + 2, v2 * sf2 * wt);
+                                atomicAdd(dst + 3, v3 * sf3 * wt);
+                            }
+                            __syncthreads();
                         }
-                        __syncthreads();
-                        if (warp < m_cnt) {
-                            const int pair_w = plan.uniq_pairs[u * EXL3_PF_FUSED_TILE_M + m_sub + m_off + warp];
-                            const int tok = pair_w / K;
-                            const float wt = topk_w[pair_w];
-                            const float4 f = *reinterpret_cast<const float4*>(&s_out[warp][loc]);
-                            float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
-                            hf::wht128_warp_f32(v0, v1, v2, v3, lane);
-                            float* dst = y_out_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col_y;
-                            atomicAdd(dst + 0, v0 * sf0 * wt);
-                            atomicAdd(dst + 1, v1 * sf1 * wt);
-                            atomicAdd(dst + 2, v2 * sf2 * wt);
-                            atomicAdd(dst + 3, v3 * sf3 * wt);
-                        }
-                        __syncthreads();
                     }
                 }
             }
@@ -11975,8 +12035,12 @@ static inline void nc_exl3_wmma_prefill_body(
                     // for bucket(0) as well.
                     const auto b0_pre = bucket(0);
                     const auto b1_pre = bucket(1);
+                    // W108-F: exl3_moe_w1_iu8_bm128_eligible() already checks env gating
+                    // (w1_iu8_b0 || w1_iu8_bm128) & shape/alignment. Removing the redundant
+                    // nc_exl3_env_moe_pf_w1_iu8_bm128() gate eliminates slow FP16 prerot +
+                    // db_w1<128> fallback on bucket(1) whenever bm256_3bkt is enabled by
+                    // NEFON_PREFILL_W100_WALLS=1 or NEFON_PREFILL_W91_W2_IU8=1.
                     const bool use_w1_iu8_b1 = use_w1_iu8 && bm256_3bkt &&
-                                               nc_exl3_env_moe_pf_w1_iu8_bm128() &&
                                                (bkt_tiles_grid > 0) &&
                                                (b1_pre.num_uniq != nullptr) && (b1_pre.uniq_e != nullptr) &&
                                                (b1_pre.uniq_cnt != nullptr) && (b1_pre.uniq_base != nullptr) &&

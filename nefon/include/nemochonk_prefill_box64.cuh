@@ -93,6 +93,13 @@ inline constexpr uint32_t kPigeonLocalKeys      = 1536u;
 inline constexpr uint32_t kPigeonFarKeys        = 1408u;
 inline constexpr uint32_t kPigeonHeadSpan       = kPigeonSinkKeys + kPigeonLocalKeys; // 1664
 inline constexpr uint32_t kPigeonSampleK        = kPigeonHeadSpan + kPigeonFarKeys;   // 3072
+// W108-F: Tighter 0-FN Mode-A (HBM) pigeonhole sample (8,192 distinct keys: 128 sink + 2,048 local
+// + 6,016 far). Raises tau_k from 33rd pct (2048/3072) to 75th pct (2048/8192) on HBM (~0.64 us).
+inline constexpr uint32_t kPigeonLocalKeysModeA = 2048u;
+inline constexpr uint32_t kPigeonHeadSpanModeA  = kPigeonSinkKeys + kPigeonLocalKeysModeA; // 2176
+inline constexpr uint32_t kPigeonFarKeysModeA   = 6016u;
+inline constexpr uint32_t kPigeonSampleKModeA   = kPigeonHeadSpanModeA + kPigeonFarKeysModeA; // 8192
+inline constexpr uint32_t kPigeonModeAMinSpan   = 16384u;
 inline constexpr int      kHistBins             = 2048;
 
 inline constexpr int kEvalExactF32    = 0;
@@ -164,6 +171,96 @@ inline constexpr int w85_box64_next_probe_pos(int current_total_pos) noexcept {
     return (current_total_pos > (std::numeric_limits<int32_t>::max() / 2))
         ? std::numeric_limits<int32_t>::max()
         : (current_total_pos * 2);
+}
+
+// W108-F: Adaptive backoff for zero-skip regimes (e.g. WHT-128 high-entropy keys where
+// axis-aligned Box64 yields exact 0.00% skip -> 4x backoff 32K->128K->512K->2M instead of
+// repeatedly probing at 2x while keeping 2x when partial skip (0%, 15%) is observed).
+inline constexpr int w85_box64_next_probe_pos_adaptive(
+    int current_total_pos,
+    int64_t active_units,
+    int64_t total_units) noexcept
+{
+    const int p2 = w85_box64_next_probe_pos(current_total_pos);
+    if (total_units > 0 && active_units >= total_units) {
+        return w85_box64_next_probe_pos(p2);
+    }
+    return p2;
+}
+
+// W108-F: Non-blocking async probe slot (eliminates per-layer cudaStreamSynchronize stalls
+// across Mode-A, Mode-B, and Key-Outer slab-mask paths).
+struct Box64AsyncProbeSlot {
+    bool     inflight       = false;
+    uint64_t gen            = 0ULL;
+    int      probe_pos      = 0;
+    int      num_units      = 0;
+    int64_t  total_possible = 0;
+    uint32_t vslab_rows     = 4096u;
+    bool     is_slab_probe  = false;
+    bool     slab_confirmed = false;
+};
+
+enum class Box64AsyncPollOutcome : uint8_t {
+    kNone = 0,
+    kPending,
+    kStaleDiscarded,
+    kKeepActive,
+    kBypassArmed,
+};
+
+struct Box64AsyncPollResult {
+    Box64AsyncPollOutcome outcome        = Box64AsyncPollOutcome::kNone;
+    int                   next_probe_pos = 0;
+    int64_t               active_units   = 0;
+    int64_t               total_units    = 0;
+    double                skip_pct       = 0.0;
+};
+
+// Pure state-machine completion handler invoked strictly AFTER non-blocking event completion
+// (cudaEventQuery == cudaSuccess). Updates bypass/probe horizons and slab confirmation state
+// with zero blocking stream sync.
+inline Box64AsyncPollResult w85_box64_complete_async_probe(
+    Box64AsyncProbeSlot& slot,
+    uint64_t cur_state_gen,
+    int64_t active_units,
+    int64_t total_units,
+    int32_t& bypass_until_pos,
+    int32_t& probe_done_pos,
+    int min_skip_pct = kMinSkipPct) noexcept
+{
+    Box64AsyncPollResult res{};
+    if (!slot.inflight) return res;
+    const uint64_t rec_gen = slot.gen;
+    const int rec_pos = slot.probe_pos;
+    const bool was_slab = slot.is_slab_probe;
+    slot.inflight = false;
+    if (rec_gen != cur_state_gen) {
+        res.outcome = Box64AsyncPollOutcome::kStaleDiscarded;
+        return res;
+    }
+    const int64_t clamped_active =
+        (total_units > 0) ? std::clamp<int64_t>(active_units, 0, total_units) : 0;
+    res.active_units = clamped_active;
+    res.total_units  = total_units;
+    res.skip_pct = (total_units > 0)
+        ? (100.0 * static_cast<double>(total_units - clamped_active) / static_cast<double>(total_units))
+        : 0.0;
+    if (w85_box64_should_keep_active(clamped_active, total_units, min_skip_pct)) {
+        const int next_p = w85_box64_next_probe_pos(rec_pos);
+        if (next_p > probe_done_pos) probe_done_pos = next_p;
+        if (was_slab) slot.slab_confirmed = true;
+        res.outcome = Box64AsyncPollOutcome::kKeepActive;
+        res.next_probe_pos = next_p;
+    } else {
+        const int next_p = w85_box64_next_probe_pos_adaptive(rec_pos, clamped_active, total_units);
+        if (next_p > probe_done_pos) probe_done_pos = next_p;
+        if (next_p > bypass_until_pos) bypass_until_pos = next_p;
+        if (was_slab) slot.slab_confirmed = false;
+        res.outcome = Box64AsyncPollOutcome::kBypassArmed;
+        res.next_probe_pos = next_p;
+    }
+    return res;
 }
 
 // ============================================================================
@@ -325,6 +422,27 @@ W85_BOX64_HD uint32_t b64_pigeonhole_offset(uint32_t i, uint32_t span, uint32_t 
     const uint32_t j = i - kPigeonHeadSpan;
     return kPigeonSinkKeys + static_cast<uint32_t>(
         (static_cast<uint64_t>(j) * static_cast<uint64_t>(far_sz)) / static_cast<uint64_t>(kPigeonFarKeys));
+}
+
+W85_BOX64_HD uint32_t b64_pigeonhole_sample_count(uint32_t span, int seed_mode) noexcept {
+    if (seed_mode == 0 && span >= kPigeonModeAMinSpan) {
+        return (span <= kPigeonSampleKModeA) ? span : kPigeonSampleKModeA;
+    }
+    return (span <= kPigeonSampleK) ? span : kPigeonSampleK;
+}
+
+W85_BOX64_HD uint32_t b64_pigeonhole_offset_mode_a(uint32_t i, uint32_t span, uint32_t s_cnt) noexcept {
+    if (span <= s_cnt) return i;
+    if (s_cnt == kPigeonSampleKModeA && span > kPigeonHeadSpanModeA) {
+        if (i < kPigeonSinkKeys) return i;
+        if (i < kPigeonHeadSpanModeA) return span - kPigeonLocalKeysModeA + (i - kPigeonSinkKeys);
+        const uint32_t far_sz = span - kPigeonHeadSpanModeA;
+        const uint32_t j = i - kPigeonHeadSpanModeA;
+        return kPigeonSinkKeys + static_cast<uint32_t>(
+            (static_cast<uint64_t>(j) * static_cast<uint64_t>(far_sz)) /
+            static_cast<uint64_t>(kPigeonFarKeysModeA));
+    }
+    return b64_pigeonhole_offset(i, span, s_cnt);
 }
 
 W85_BOX64_HD bool b64_is_valid_full(const Box64Meta8& m) noexcept {

@@ -149,15 +149,19 @@ inline constexpr double kRttCritM4Bx550Sync8Us = 142.8;
 // ---------------------------------------------------------------------------
 
 enum class Pro7Opcode : uint16_t {
-    Noop            = 0,
-    AppendKvChunk   = 1, // APPEND_KV_CHUNK
-    DsaDecodeStep   = 2, // DSA_DECODE_STEP (M in [1..8])
-    DsaPrefillChunk = 3, // DSA_PREFILL_CHUNK (M in [1..2048])
-    ResetSeq        = 4, // RESET_SEQ (O(1) reset or truncate to past_len)
-    PingRttBench    = 5, // PING_RTT_BENCH (doorbell + payload echo)
-    Shutdown        = 6, // SHUTDOWN (clean persistent-kernel exit)
-    Ep2LoadExpert   = 7, // separate EP2 channel, never accepted by validate_cmd
-    Ep2RunLayer     = 8,
+    Noop                = 0,
+    AppendKvChunk       = 1, // APPEND_KV_CHUNK
+    DsaDecodeStep       = 2, // DSA_DECODE_STEP (M in [1..8])
+    DsaPrefillChunk     = 3, // DSA_PREFILL_CHUNK (M in [1..2048])
+    ResetSeq            = 4, // RESET_SEQ (O(1) reset or truncate to past_len)
+    PingRttBench        = 5, // PING_RTT_BENCH (doorbell + payload echo)
+    Shutdown            = 6, // SHUTDOWN (clean persistent-kernel exit)
+    Ep2LoadExpert       = 7, // separate EP2 channel, never accepted by validate_cmd
+    Ep2RunLayer         = 8,
+    // --- Wave-108A Append-Only Extensions (zero ABI break, kShmAbiVer == 1) ---
+    DsaDecodeRolmR2     = 9,  // ROLM Pass-2 / LEND donor qo=7 far-query (q_attn only, 0 indexer scan)
+    DsaDecodeBatchSlots = 10, // Batched B=1..4 disjoint multi-slot remote-DSA in 1 OCuLink RPC
+    ConfigureSlots      = 11, // Partition 6.20M HBM2 into B in [1..4] disjoint Box64-aligned slots
 };
 
 enum class Pro7Status : uint32_t {
@@ -169,15 +173,124 @@ enum class Pro7Status : uint32_t {
     InternalErr      = 5,
 };
 
-inline constexpr uint32_t kPro7FlagEden       = 1u << 0;
-inline constexpr uint32_t kPro7FlagSurpriseKv = 1u << 1;
-inline constexpr uint32_t kPro7FlagBox64      = 1u << 2;
-inline constexpr uint32_t kPro7FlagHotPrefix  = 1u << 3;
-inline constexpr uint32_t kPro7FlagEchoBytes  = 1u << 4;
-inline constexpr uint32_t kPro7FlagCausal     = 1u << 5;
-inline constexpr uint32_t kPro7FlagHasSkvRes  = 1u << 6;
-inline constexpr uint32_t kPro7FlagDualK8v8   = 1u << 7;
-inline constexpr uint32_t kPro7FlagQ12Udot8   = 1u << 8; // Optional Q12 v_dot8_u32_u4 scan mode
+inline constexpr uint32_t kPro7FlagEden           = 1u << 0;
+inline constexpr uint32_t kPro7FlagSurpriseKv     = 1u << 1;
+inline constexpr uint32_t kPro7FlagBox64          = 1u << 2;
+inline constexpr uint32_t kPro7FlagHotPrefix      = 1u << 3;
+inline constexpr uint32_t kPro7FlagEchoBytes      = 1u << 4;
+inline constexpr uint32_t kPro7FlagCausal         = 1u << 5;
+inline constexpr uint32_t kPro7FlagHasSkvRes      = 1u << 6;
+inline constexpr uint32_t kPro7FlagDualK8v8       = 1u << 7;
+inline constexpr uint32_t kPro7FlagQ12Udot8       = 1u << 8;  // Optional Q12 v_dot8_u32_u4 scan mode
+// --- Wave-108A Append-Only Flags ---
+inline constexpr uint32_t kPro7FlagStashTopk      = 1u << 9;  // Stash finalized top-K on Pro VII for ROLM/LEND reuse
+inline constexpr uint32_t kPro7FlagMultiSlot      = 1u << 10; // Slot id encoded in (layer >> 8) & 0xFF
+inline constexpr uint32_t kPro7FlagLendDonor      = 1u << 11; // DsaDecodeRolmR2 LEND far-query (filter tok < base + aux)
+inline constexpr uint32_t kPro7FlagPrefillOffload = 1u << 12; // DsaPrefillChunk spilled-history offload with hot_prefix_end
+
+// Sidecar capability bits advertised in Pro7ShmHeader::flags (bits 16..23; 0 on legacy sidecars).
+inline constexpr uint32_t kPro7CapMultiSlot       = 1u << 16;
+inline constexpr uint32_t kPro7CapRolmR2          = 1u << 17;
+inline constexpr uint32_t kPro7CapPrefillOffload  = 1u << 18;
+
+// Multi-slot HBM2 partition constants & layer/slot packing helpers (slot 0 == legacy solo).
+inline constexpr uint32_t kMaxPro7Slots           = 4u;
+inline constexpr uint32_t kSlotAll                = 0xFFu;
+
+PRO7_HD constexpr uint32_t pack_layer_slot(uint32_t layer, uint32_t slot_id) noexcept {
+    return (layer & 0xFFu) | ((slot_id & 0xFFu) << 8);
+}
+PRO7_HD constexpr uint32_t unpack_layer(uint32_t layer_field) noexcept {
+    return layer_field & 0xFFu;
+}
+PRO7_HD constexpr uint32_t unpack_slot(uint32_t layer_field, uint32_t flags) noexcept {
+    return ((flags & kPro7FlagMultiSlot) != 0u) ? ((layer_field >> 8) & 0xFFu) : 0u;
+}
+
+// Disjoint HBM2 multi-slot arena partition planner.
+// Aligns slot_stride down to kBoxBlockSize (64 tokens) when num_slots > 1 so every slot
+// starts on an exact Box64 block (64 tok), pin_bitmap uint32 word (32 tok), K4V2 256B
+// boundary (15,360 B), and IdxI4 256B boundary (4,608 B): 4 x 1,550,208 = 6,200,832 <= 6,201,031.
+// Solo (num_slots == 1) preserves 100% of max_tokens (6,201,031) with slot_base(0) == 0.
+struct Pro7SlotPartitionPlan {
+    bool     ok                 = false;
+    uint32_t num_slots          = 1u;
+    uint64_t total_tokens       = 0ull;
+    uint64_t slot_stride        = 0ull;
+    uint64_t used_tokens        = 0ull;
+    uint64_t blocks_per_slot    = 0ull;
+    uint64_t pin_words_per_slot = 0ull;
+
+    PRO7_HD uint64_t slot_base(uint32_t slot_id) const noexcept {
+        return uint64_t{slot_id} * slot_stride;
+    }
+    PRO7_HD uint64_t slot_end(uint32_t slot_id) const noexcept {
+        return (uint64_t{slot_id} + 1ull) * slot_stride;
+    }
+    PRO7_HD bool contains_rel_range(uint32_t slot_id, uint64_t rel_start, uint64_t count) const noexcept {
+        if (!ok || slot_id >= num_slots) return false;
+        if (rel_start > slot_stride || count > slot_stride - rel_start) return false;
+        return slot_base(slot_id) + rel_start + count <= total_tokens;
+    }
+    PRO7_HD bool verify_disjoint() const noexcept {
+        if (!ok || num_slots == 0u || num_slots > kMaxPro7Slots || slot_stride == 0ull) return false;
+        if (used_tokens != uint64_t{num_slots} * slot_stride || used_tokens > total_tokens) return false;
+        if (num_slots > 1u && (slot_stride % kBoxBlockSize) != 0ull) return false;
+        for (uint32_t s = 1u; s < num_slots; ++s) {
+            if (slot_base(s) < slot_end(s - 1u)) return false;
+        }
+        return true;
+    }
+    PRO7_HD static Pro7SlotPartitionPlan build(uint64_t max_tokens, uint32_t num_slots) noexcept {
+        Pro7SlotPartitionPlan p{};
+        p.total_tokens = max_tokens;
+        if (max_tokens == 0ull || num_slots == 0u || num_slots > kMaxPro7Slots) return p;
+        p.num_slots = num_slots;
+        if (num_slots == 1u) {
+            p.slot_stride = max_tokens;
+            p.used_tokens = max_tokens;
+            p.blocks_per_slot = (max_tokens + kBoxBlockSize - 1ull) / kBoxBlockSize;
+            p.pin_words_per_slot = (max_tokens + 31ull) / 32ull;
+            p.ok = true;
+            return p;
+        }
+        const uint64_t raw = max_tokens / uint64_t{num_slots};
+        const uint64_t aligned = (raw / kBoxBlockSize) * kBoxBlockSize;
+        if (aligned == 0ull) return p;
+        p.slot_stride = aligned;
+        p.used_tokens = aligned * uint64_t{num_slots};
+        p.blocks_per_slot = aligned / kBoxBlockSize;
+        p.pin_words_per_slot = aligned / 32ull;
+        p.ok = (p.used_tokens <= max_tokens);
+        return p;
+    }
+};
+
+// Packed multi-slot remote-DSA request header (128 B = 2 cache lines) placed at qo_slab + payload_offset
+// for Pro7Opcode::DsaDecodeBatchSlots (followed immediately by q_attn[n_slots], q_idx[n_slots], w_proj[n_slots]).
+struct alignas(16) Pro7BatchSlotEntry {
+    uint32_t slot_id;        // [ 0.. 3] partition slot in [0..num_slots-1]
+    uint32_t past_len;       // [ 4.. 7] slot-relative exclusive visible end (<= slot_stride)
+    uint32_t hot_prefix_end; // [ 8..11] slot-relative hot prefix served on XTX (<= past_len)
+    uint32_t topk;           // [12..15] per-slot topk in [1..kMaxTopK]
+};
+static_assert(sizeof(Pro7BatchSlotEntry) == 16u && alignof(Pro7BatchSlotEntry) == 16u);
+
+struct alignas(64) Pro7BatchSlotsHdr {
+    uint32_t           n_slots;                 // [ 0.. 3] 1..kMaxPro7Slots
+    uint32_t           reserved[3];             // [ 4..15] 0
+    Pro7BatchSlotEntry entries[kMaxPro7Slots];  // [16..79] 4 x 16 B = 64 B
+    uint32_t           pad[12];                 // [80..127] pad to 128 B
+};
+static_assert(sizeof(Pro7BatchSlotsHdr) == 128u && alignof(Pro7BatchSlotsHdr) == 64u);
+static_assert(std::is_trivially_copyable_v<Pro7BatchSlotsHdr>);
+
+PRO7_HD constexpr uint64_t batch_slots_req_bytes(uint32_t n_slots) noexcept {
+    return sizeof(Pro7BatchSlotsHdr) + decode_req_bytes(n_slots); // 128 + 9,232 * n_slots
+}
+PRO7_HD constexpr uint64_t batch_slots_rsp_bytes(uint32_t n_slots) noexcept {
+    return decode_rsp_bytes(n_slots); // 8,256 * n_slots
+}
 
 inline constexpr uint32_t kShmMagic0 = 0x5250534Du; // "MSPR"
 inline constexpr uint32_t kShmMagic1 = 0x31563730u; // "07V1"
@@ -406,19 +519,31 @@ inline bool validate_cmd(
     const Pro7CmdDesc& c,
     uint64_t qo_slab_bytes,
     uint64_t append_slab_bytes,
-    uint64_t max_tokens) noexcept
+    uint64_t max_tokens,
+    uint32_t num_slots = 1u,
+    uint64_t slot_stride = 0ull) noexcept
 {
     if (!verify_cmd(c) || c.seq == 0) return false;
     if (c.payload_offset % kCacheLine != 0) return false;
+    if (num_slots == 0u || num_slots > kMaxPro7Slots) return false;
+
+    const bool multi_slot = (c.flags & kPro7FlagMultiSlot) != 0u;
+    const uint32_t raw_layer = multi_slot ? unpack_layer(c.layer) : c.layer;
+    const uint32_t slot_id   = unpack_slot(c.layer, c.flags);
+    if (multi_slot && (c.layer >> 16) != 0u) return false;
+    const uint64_t eff_cap = (num_slots > 1u)
+        ? ((slot_stride > 0ull) ? slot_stride : Pro7SlotPartitionPlan::build(max_tokens, num_slots).slot_stride)
+        : max_tokens;
 
     const auto op = static_cast<Pro7Opcode>(c.opcode);
     switch (op) {
         case Pro7Opcode::Noop:
             return c.payload_bytes == 0;
         case Pro7Opcode::AppendKvChunk: {
-            if (c.layer >= kDsaLayers) return false;
+            if (raw_layer >= kDsaLayers) return false;
+            if (multi_slot && slot_id >= num_slots) return false;
             if (c.n_tokens == 0 && c.aux == 0) return false;
-            if (uint64_t{c.past_len} + uint64_t{c.n_tokens} > max_tokens) return false;
+            if (uint64_t{c.past_len} + uint64_t{c.n_tokens} > eff_cap) return false;
             const bool dual = (c.flags & kPro7FlagDualK8v8) != 0u;
             const bool has_skv = (c.flags & kPro7FlagHasSkvRes) != 0u;
             const uint32_t n_skv = has_skv ? c.aux : 0u;
@@ -428,9 +553,12 @@ inline bool validate_cmd(
             return c.payload_offset <= append_slab_bytes && c.payload_bytes <= append_slab_bytes - c.payload_offset;
         }
         case Pro7Opcode::DsaDecodeStep: {
-            if (c.layer >= kDsaLayers) return false;
+            if (raw_layer >= kDsaLayers) return false;
+            if (multi_slot && slot_id >= num_slots) return false;
             if (c.n_tokens == 0 || c.n_tokens > kMaxDecodeM) return false;
-            if (c.past_len > max_tokens) return false;
+            const bool causal = (c.flags & kPro7FlagCausal) != 0u;
+            if (causal ? (uint64_t{c.past_len} + uint64_t{c.n_tokens} > eff_cap)
+                       : (uint64_t{c.past_len} > eff_cap)) return false;
             if (c.topk == 0 || c.topk > kMaxTopK) return false;
             if ((c.flags & kPro7FlagHotPrefix) != 0u && c.aux > c.past_len) return false;
             const uint64_t need = decode_req_bytes(c.n_tokens);
@@ -440,19 +568,49 @@ inline bool validate_cmd(
             return rsp_need <= qo_slab_bytes - c.payload_offset;
         }
         case Pro7Opcode::DsaPrefillChunk: {
-            if (c.layer >= kDsaLayers) return false;
+            if (raw_layer >= kDsaLayers) return false;
+            if (multi_slot && slot_id >= num_slots) return false;
             if (c.n_tokens == 0 || c.n_tokens > kMaxPrefillChunkM) return false;
-            if (uint64_t{c.past_len} + uint64_t{c.n_tokens} > max_tokens) return false;
+            if (uint64_t{c.past_len} + uint64_t{c.n_tokens} > eff_cap) return false;
             if (c.topk == 0 || c.topk > kMaxTopK) return false;
+            if ((c.flags & kPro7FlagPrefillOffload) != 0u && (c.flags & kPro7FlagHotPrefix) != 0u &&
+                c.aux > c.past_len) return false;
             const uint64_t need = decode_req_bytes(c.n_tokens);
             const uint64_t rsp_need = decode_rsp_bytes(c.n_tokens);
             if (c.payload_bytes < need) return false;
             if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
             return rsp_need <= qo_slab_bytes - c.payload_offset;
         }
+        case Pro7Opcode::DsaDecodeRolmR2: {
+            if (raw_layer >= kDsaLayers) return false;
+            if (multi_slot && slot_id >= num_slots) return false;
+            if (c.n_tokens == 0 || c.n_tokens > kMaxDecodeM) return false;
+            if (c.topk == 0 || c.topk > kMaxTopK) return false;
+            if ((c.flags & kPro7FlagLendDonor) != 0u && uint64_t{c.aux} > eff_cap) return false;
+            const uint64_t need = decode_q_attn_bytes(c.n_tokens);
+            const uint64_t rsp_need = decode_rsp_bytes(c.n_tokens);
+            if (c.payload_bytes < need) return false;
+            if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
+            return rsp_need <= qo_slab_bytes - c.payload_offset;
+        }
+        case Pro7Opcode::DsaDecodeBatchSlots: {
+            if (c.layer >= kDsaLayers) return false;
+            if (c.n_tokens == 0 || c.n_tokens > kMaxPro7Slots || c.n_tokens > num_slots) return false;
+            const uint64_t need = batch_slots_req_bytes(c.n_tokens);
+            const uint64_t rsp_need = batch_slots_rsp_bytes(c.n_tokens);
+            if (c.payload_bytes < need) return false;
+            if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
+            return rsp_need <= qo_slab_bytes - c.payload_offset;
+        }
+        case Pro7Opcode::ConfigureSlots: {
+            if (c.layer != kLayerAll || c.payload_bytes != 0u) return false;
+            if (c.n_tokens == 0u || c.n_tokens > kMaxPro7Slots) return false;
+            return Pro7SlotPartitionPlan::build(max_tokens, c.n_tokens).verify_disjoint();
+        }
         case Pro7Opcode::ResetSeq:
-            if (c.layer >= kDsaLayers && c.layer != kLayerAll) return false;
-            return c.past_len <= max_tokens && c.payload_bytes == 0;
+            if (raw_layer >= kDsaLayers && raw_layer != kLayerAll) return false;
+            if (multi_slot && slot_id >= num_slots && slot_id != kSlotAll) return false;
+            return uint64_t{c.past_len} <= eff_cap && c.payload_bytes == 0;
         case Pro7Opcode::PingRttBench:
             if (c.layer >= kDsaLayers && c.layer != kLayerAll) return false;
             return c.payload_offset <= qo_slab_bytes && c.payload_bytes <= qo_slab_bytes - c.payload_offset;

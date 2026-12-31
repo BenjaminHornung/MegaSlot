@@ -7,8 +7,10 @@
 // `-mllvm -amdgpu-enable-vopd=0 -ffp-contract=off` (0 VOPD, 0 live VOPD, 0/0 spills,
 // 0 mutable __device__ globals, 0 Arg::Opaque under graph_any_order::parse_signature()).
 
+#if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_moe_pool.cuh"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -17,22 +19,31 @@ namespace hf {
 namespace nemochonk {
 namespace w81_gdp_router {
 
-// Per-engine FusedHalfDV48 epilogue scratch sizing (zero per-step memset; auto-reset by 2nd CTA).
-static constexpr int kGdpGateMaxM = 8;
+// Per-engine FusedHalfDV48 / Ghost96 epilogue scratch sizing (zero per-step memset; auto-reset by last CTA).
+// Wave-108G: lifted kGdpGateMaxM from 8 -> 16 for BP-1S M=16. Default max_m=8 preserves 0 B VRAM delta when
+// verify_buf_rows_ <= 8, while verify_buf_rows_ > 8 sizes dynamically up to kGdpGateMaxM (16).
+static constexpr int kGdpGateMaxM = 16;
+static constexpr int kGdpGateDefaultMaxM = 8;
 static constexpr size_t kGdpGateSqFloatsPerHead = 4ULL;
 static constexpr size_t kGdpGateDoneWordsPerHead = 32ULL;
 
-inline constexpr size_t gdp_gate_sq_bytes(int H_V) noexcept {
+inline constexpr int clamp_gdp_gate_max_m(int max_m) noexcept {
+    return (max_m < 1) ? 1 : ((max_m > kGdpGateMaxM) ? kGdpGateMaxM : max_m);
+}
+
+inline constexpr size_t gdp_gate_sq_bytes(int H_V, int max_m = kGdpGateDefaultMaxM) noexcept {
     return (H_V > 0)
-        ? (static_cast<size_t>(kGdpGateMaxM) * static_cast<size_t>(H_V) * kGdpGateSqFloatsPerHead * sizeof(float))
+        ? (static_cast<size_t>(clamp_gdp_gate_max_m(max_m)) * static_cast<size_t>(H_V) * kGdpGateSqFloatsPerHead * sizeof(float))
         : 0ULL;
 }
 
-inline constexpr size_t gdp_gate_done_bytes(int H_V) noexcept {
+inline constexpr size_t gdp_gate_done_bytes(int H_V, int max_m = kGdpGateDefaultMaxM) noexcept {
     return (H_V > 0)
-        ? (static_cast<size_t>(kGdpGateMaxM) * static_cast<size_t>(H_V) * kGdpGateDoneWordsPerHead * sizeof(uint32_t))
+        ? (static_cast<size_t>(clamp_gdp_gate_max_m(max_m)) * static_cast<size_t>(H_V) * kGdpGateDoneWordsPerHead * sizeof(uint32_t))
         : 0ULL;
 }
+
+#if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
 
 // Wave-81 Option A1: 48-CTA x 256t drop-in SplitHalfDV replacement for H3Stage::HalfDV
 // (75/83 VGPR, 16 w/SIMD, 2.6 KiB LDS, 0/0 spills, 0 VOPD).
@@ -244,6 +255,7 @@ void launch_w81_router_topk_and_moe_plan_wss(
     int wss_d_lat,
     float wss_z_sigma,
     cudaStream_t stream);
+#endif
 
 } // namespace w81_gdp_router
 } // namespace nemochonk

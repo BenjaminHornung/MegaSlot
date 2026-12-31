@@ -2438,6 +2438,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w102_bp1s_bp3_dot2m16_cpu COMMAND test_w102_bp1s_bp3_dot2m16_cpu)
 
+    # CPU-only: Wave-108 D — Real GPU BP-1S piggybacked M<=16 TVD=0 execution & rollback tests.
+    add_executable(test_w108_d_bp1s_real_exec_cpu tests/test_w108_d_bp1s_real_exec_cpu.cpp)
+    target_include_directories(test_w108_d_bp1s_real_exec_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w108_d_bp1s_real_exec_cpu COMMAND test_w108_d_bp1s_real_exec_cpu)
+
     # CPU-only: Wave-98 T2 Pro VII (16 GiB HBM2) Phase-B POSIX SHM IPC Client & LSE Merge.
     add_executable(test_w98_pro7_phase_b_ipc_cpu tests/test_w98_pro7_phase_b_ipc_cpu.cpp)
     target_include_directories(test_w98_pro7_phase_b_ipc_cpu PRIVATE
@@ -2583,6 +2590,105 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w107_t2_think_quoted_close_cpu COMMAND test_w107_t2_think_quoted_close_cpu)
+
+    # CPU-only: Wave-108-A Pro VII B=4 4x1.55M HBM2 multi-slot, 4096-row chunking, reconnect, ROLM R2, prefill offload.
+    add_executable(test_w108_a_pro7_b4_longctx_cpu tests/test_w108_a_pro7_b4_longctx_cpu.cpp)
+    target_include_directories(test_w108_a_pro7_b4_longctx_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_w108_a_pro7_b4_longctx_cpu PRIVATE Threads::Threads rt)
+    add_test(NAME test_w108_a_pro7_b4_longctx_cpu COMMAND test_w108_a_pro7_b4_longctx_cpu)
+
+    # CPU-only: Wave-108-B Prefill rocket (async short snap, DIG window clamp, LEND MTP).
+    add_executable(test_w108_rocket_cpu tests/test_w108_rocket_cpu.cpp)
+    target_include_directories(test_w108_rocket_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_w108_rocket_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w108_rocket_cpu COMMAND test_w108_rocket_cpu)
+
+    # CPU-only: Wave-108-C Decode B=4 turbo (per-slot Batch-MTP stop guard, mixed-cohort BMTP, graph any-order).
+    add_executable(test_w108_c_decode_b4_turbo_cpu tests/test_w108_c_decode_b4_turbo_cpu.cpp)
+    target_include_directories(test_w108_c_decode_b4_turbo_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w108_c_decode_b4_turbo_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w108_c_decode_b4_turbo_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w108_c_decode_b4_turbo_cpu PRIVATE hip::host Threads::Threads)
+    else()
+        target_link_libraries(test_w108_c_decode_b4_turbo_cpu PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME test_w108_c_decode_b4_turbo_cpu COMMAND test_w108_c_decode_b4_turbo_cpu)
+
+    # CPU-only: Wave-108-E Live P0 kills (shared LoRA B=4, :answer decode-only, Hot-VRAM re-arm, V4 m=2/3 CPU stash).
+    add_executable(test_w108_e_live_p0_kills_cpu tests/test_w108_e_live_p0_kills_cpu.cpp)
+    target_include_directories(test_w108_e_live_p0_kills_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w108_e_live_p0_kills_cpu COMMAND test_w108_e_live_p0_kills_cpu)
+
+    # CPU-only: Wave-108-F Prefill 6K+ speed & zero-spill gfx1100 kernel contracts.
+    add_executable(test_w108_f_prefill_speed_cpu tests/test_w108_f_prefill_speed_cpu.cpp)
+    target_include_directories(test_w108_f_prefill_speed_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w108_f_prefill_speed_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w108_f_prefill_speed_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w108_f_prefill_speed_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w108_f_prefill_speed_cpu COMMAND test_w108_f_prefill_speed_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # CPU-only: Wave-108-G Decode M=16 verify & V4 speed contracts.
+    add_executable(test_w108_g_decode_m16_and_v4_speed_cpu tests/test_w108_g_decode_m16_and_v4_speed_cpu.cpp)
+    target_include_directories(test_w108_g_decode_m16_and_v4_speed_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w108_g_decode_m16_and_v4_speed_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w108_g_decode_m16_and_v4_speed_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w108_g_decode_m16_and_v4_speed_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w108_g_decode_m16_and_v4_speed_cpu COMMAND test_w108_g_decode_m16_and_v4_speed_cpu)
+
+    # CPU-only: Wave-108-H Long-context zero-collapse (H1..H7, 1G HugePages, W85 PFG, P1-C hot-alias, Pro7 auto crossover).
+    add_executable(test_w108_h_longctx_zero_collapse_cpu tests/test_w108_h_longctx_zero_collapse_cpu.cpp)
+    target_include_directories(test_w108_h_longctx_zero_collapse_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w108_h_longctx_zero_collapse_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w108_h_longctx_zero_collapse_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w108_h_longctx_zero_collapse_cpu PRIVATE hip::host Threads::Threads rt)
+    else()
+        target_link_libraries(test_w108_h_longctx_zero_collapse_cpu PRIVATE Threads::Threads rt)
+    endif()
+    add_test(NAME test_w108_h_longctx_zero_collapse_cpu COMMAND test_w108_h_longctx_zero_collapse_cpu)
+
+    # CPU-only: Wave-108-I Tool-peek & B=4 heterogeneous scheduler hardening.
+    add_executable(test_w108_i_tool_peek_and_b4_scheduler_cpu tests/test_w108_i_tool_peek_and_b4_scheduler_cpu.cpp)
+    target_include_directories(test_w108_i_tool_peek_and_b4_scheduler_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w108_i_tool_peek_and_b4_scheduler_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w108_i_tool_peek_and_b4_scheduler_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w108_i_tool_peek_and_b4_scheduler_cpu PRIVATE hip::host Threads::Threads)
+    else()
+        target_link_libraries(test_w108_i_tool_peek_and_b4_scheduler_cpu PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME test_w108_i_tool_peek_and_b4_scheduler_cpu COMMAND test_w108_i_tool_peek_and_b4_scheduler_cpu)
+
+    # CPU-only: Wave-108-K WSP2 loader & Pro VII Brain Coprocessor protocol headers.
+    add_executable(test_w108_k_wsp2_pro7_brain_cpu tests/test_w108_k_wsp2_pro7_brain_cpu.cpp)
+    target_include_directories(test_w108_k_wsp2_pro7_brain_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w108_k_wsp2_pro7_brain_cpu COMMAND test_w108_k_wsp2_pro7_brain_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

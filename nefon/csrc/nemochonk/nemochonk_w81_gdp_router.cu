@@ -212,44 +212,200 @@ __device__ __forceinline__ void wht128_warp_f32(
     v3 = h3 * WHT128_RSCALE;
 }
 
-__device__ __forceinline__ void st_conv_qk_f4(float* base, float4 h0, float4 h1, float4 h2) noexcept {
-    float4* sp = reinterpret_cast<float4*>(base);
-    sp[0] = make_float4(h0.x, h1.x, h2.x, h0.y);
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_amdgcn_sched_barrier(0);
-#endif
-    sp[1] = make_float4(h1.y, h2.y, h0.z, h1.z);
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_amdgcn_sched_barrier(0);
-#endif
-    sp[2] = make_float4(h2.z, h0.w, h1.w, h2.w);
+static inline bool w96_mall_color_opt_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* s = hf::env::get("NEFON_W96_MALL_COLOR_OPT");
+        return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    return enabled;
 }
 
-__device__ __forceinline__ void ld_conv_qk_f4(
-    const float* base, float4& h0, float4& h1, float4& h2) noexcept {
-    const float4* sp = reinterpret_cast<const float4*>(base);
-    const float4 sa = sp[0], sb = sp[1], sc = sp[2];
+// Wave-108G: gfx1100 raw-buffer slc+dlc (aux=6) non-temporal helpers for 1-touch GDP state /
+// conv / DeltaLog traffic (prevents ~48-104 MiB/step from evicting V4 pair & MTP weights out of
+// the 96 MiB RX 7900 XTX MALL; mirrors nemochonk_kernels.cu::w96_*_slc_dlc_off, 0 VOPD, 0 spills).
+// Precondition: `base` MUST be wave-uniform and `elem_off_f32 * 4` MUST fit in signed int32 (< 2 GiB).
+__device__ __forceinline__ float4 w96_ld_f4_slc_dlc_off(const float* base, size_t elem_off_f32) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b128) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_t v = __builtin_amdgcn_raw_buffer_load_b128(
+        rsrc, static_cast<int32_t>(elem_off_f32 * sizeof(float)), 0, 6);
+    return make_float4(
+        __uint_as_float(v.x), __uint_as_float(v.y),
+        __uint_as_float(v.z), __uint_as_float(v.w));
+#else
+    return *reinterpret_cast<const float4*>(base + elem_off_f32);
+#endif
+}
+
+__device__ __forceinline__ void w96_st_f4_slc_dlc_off(float* base, size_t elem_off_f32, float4 val) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_store_b128) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_t v = {
+        __float_as_uint(val.x), __float_as_uint(val.y),
+        __float_as_uint(val.z), __float_as_uint(val.w)
+    };
+    __builtin_amdgcn_raw_buffer_store_b128(
+        v, rsrc, static_cast<int32_t>(elem_off_f32 * sizeof(float)), 0, 6);
+#else
+    *reinterpret_cast<float4*>(base + elem_off_f32) = val;
+#endif
+}
+
+__device__ __forceinline__ float w96_ld_f32_slc_dlc_off(const float* base, size_t elem_off_f32) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_load_b32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    const uint32_t v = __builtin_amdgcn_raw_buffer_load_b32(
+        rsrc, static_cast<int32_t>(elem_off_f32 * sizeof(float)), 0, 6);
+    return __uint_as_float(v);
+#else
+    return base[elem_off_f32];
+#endif
+}
+
+__device__ __forceinline__ void w96_st_f32_slc_dlc_off(float* base, size_t elem_off_f32, float val) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    __has_builtin(__builtin_amdgcn_make_buffer_rsrc) && \
+    __has_builtin(__builtin_amdgcn_raw_buffer_store_b32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    const uint64_t a = reinterpret_cast<uint64_t>(base);
+    using GlobalMutU32 = uint32_t __attribute__((address_space(1)))*;
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a))));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int32_t>(static_cast<uint32_t>(a >> 32))));
+    const GlobalMutU32 g = reinterpret_cast<GlobalMutU32>(
+        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+    const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(g, 0, 0xFFFFFFFFu, 0x31004000u);
+    __builtin_amdgcn_raw_buffer_store_b32(
+        __float_as_uint(val), rsrc, static_cast<int32_t>(elem_off_f32 * sizeof(float)), 0, 6);
+#else
+    base[elem_off_f32] = val;
+#endif
+}
+
+template <bool NT = false>
+__device__ __forceinline__ void st_conv_qk_f4_off(
+    float* base, size_t elem_off_f32, float4 h0, float4 h1, float4 h2) noexcept {
+    const float4 p0 = make_float4(h0.x, h1.x, h2.x, h0.y);
+    const float4 p1 = make_float4(h1.y, h2.y, h0.z, h1.z);
+    const float4 p2 = make_float4(h2.z, h0.w, h1.w, h2.w);
+    if constexpr (NT) {
+        w96_st_f4_slc_dlc_off(base, elem_off_f32, p0);
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+        w96_st_f4_slc_dlc_off(base, elem_off_f32 + 4, p1);
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+        w96_st_f4_slc_dlc_off(base, elem_off_f32 + 8, p2);
+    } else {
+        float4* sp = reinterpret_cast<float4*>(base + elem_off_f32);
+        sp[0] = p0;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+        sp[1] = p1;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+        sp[2] = p2;
+    }
+}
+
+template <bool NT = false>
+__device__ __forceinline__ void ld_conv_qk_f4_off(
+    const float* base, size_t elem_off_f32, float4& h0, float4& h1, float4& h2) noexcept {
+    float4 sa, sb, sc;
+    if constexpr (NT) {
+        sa = w96_ld_f4_slc_dlc_off(base, elem_off_f32);
+        sb = w96_ld_f4_slc_dlc_off(base, elem_off_f32 + 4);
+        sc = w96_ld_f4_slc_dlc_off(base, elem_off_f32 + 8);
+    } else {
+        const float4* sp = reinterpret_cast<const float4*>(base + elem_off_f32);
+        sa = sp[0]; sb = sp[1]; sc = sp[2];
+    }
     h0 = make_float4(sa.x, sa.w, sb.z, sc.y);
     h1 = make_float4(sa.y, sb.x, sb.w, sc.z);
     h2 = make_float4(sa.z, sb.y, sc.x, sc.w);
 }
 
+__device__ __forceinline__ void st_conv_qk_f4(float* base, float4 h0, float4 h1, float4 h2) noexcept {
+    st_conv_qk_f4_off<false>(base, 0ULL, h0, h1, h2);
+}
+
+__device__ __forceinline__ void ld_conv_qk_f4(
+    const float* base, float4& h0, float4& h1, float4& h2) noexcept {
+    ld_conv_qk_f4_off<false>(base, 0ULL, h0, h1, h2);
+}
+
+template <bool NT = false>
 __device__ __forceinline__ void st_ssm_f4(
     float* dst, size_t off0, size_t off1,
     float4 s0a, float4 s0b, float4 s1a, float4 s1b) noexcept {
-    *reinterpret_cast<float4*>(dst + off0) = s0a;
-    *reinterpret_cast<float4*>(dst + off0 + 4) = s0b;
-    *reinterpret_cast<float4*>(dst + off1) = s1a;
-    *reinterpret_cast<float4*>(dst + off1 + 4) = s1b;
+    if constexpr (NT) {
+        w96_st_f4_slc_dlc_off(dst, off0, s0a);
+        w96_st_f4_slc_dlc_off(dst, off0 + 4, s0b);
+        w96_st_f4_slc_dlc_off(dst, off1, s1a);
+        w96_st_f4_slc_dlc_off(dst, off1 + 4, s1b);
+    } else {
+        *reinterpret_cast<float4*>(dst + off0) = s0a;
+        *reinterpret_cast<float4*>(dst + off0 + 4) = s0b;
+        *reinterpret_cast<float4*>(dst + off1) = s1a;
+        *reinterpret_cast<float4*>(dst + off1 + 4) = s1b;
+    }
 }
 
+template <bool NT = false>
 __device__ __forceinline__ void ld_ssm_f4(
     const float* src, size_t off0, size_t off1,
     float4& s0a, float4& s0b, float4& s1a, float4& s1b) noexcept {
-    s0a = *reinterpret_cast<const float4*>(src + off0);
-    s0b = *reinterpret_cast<const float4*>(src + off0 + 4);
-    s1a = *reinterpret_cast<const float4*>(src + off1);
-    s1b = *reinterpret_cast<const float4*>(src + off1 + 4);
+    if constexpr (NT) {
+        s0a = w96_ld_f4_slc_dlc_off(src, off0);
+        s0b = w96_ld_f4_slc_dlc_off(src, off0 + 4);
+        s1a = w96_ld_f4_slc_dlc_off(src, off1);
+        s1b = w96_ld_f4_slc_dlc_off(src, off1 + 4);
+    } else {
+        s0a = *reinterpret_cast<const float4*>(src + off0);
+        s0b = *reinterpret_cast<const float4*>(src + off0 + 4);
+        s1a = *reinterpret_cast<const float4*>(src + off1);
+        s1b = *reinterpret_cast<const float4*>(src + off1 + 4);
+    }
 }
 
 template <bool FUSED_QK, int MAX_R>
@@ -897,7 +1053,7 @@ void w81_gdp_decode_fused_h3_halfdv_kernel(
 
 // Note: Separate single-slot FusedHalfDV48 signature drops dead qk_tmp / d_gdp_slot_ids /
 // batch_delta args (-16 SGPR -> 0/0 spills even with full DeltaLog+hist!).
-template <int MAX_R = 3, bool HAS_DELTALOG = true, bool HAS_HIST = true>
+template <int MAX_R = 3, bool HAS_DELTALOG = true, bool HAS_HIST = true, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(256, 4)
 __attribute__((amdgpu_waves_per_eu(12, 16)))
 void w81_gdp_decode_fused_h3_halfdv48_kernel(
@@ -985,7 +1141,7 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
     const size_t ssm_off0 = (static_cast<size_t>(h) * DV + r0) * DK + c0;
     const size_t ssm_off1 = (static_cast<size_t>(h) * DV + r1) * DK + c0;
     float4 s0a, s0b, s1a, s1b;
-    ld_ssm_f4(ssm_cur, ssm_off0, ssm_off1, s0a, s0b, s1a, s1b);
+    ld_ssm_f4<W96_MALL_COLOR_OPT>(ssm_cur, ssm_off0, ssm_off1, s0a, s0b, s1a, s1b);
 
     const bool is_qk_warp = (warp <= num_householder);
     const int qk_c_base = is_qk_warp
@@ -995,7 +1151,7 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
         : 0;
     if (is_qk_warp) {
         float4 h0, h1, h2;
-        ld_conv_qk_f4(conv_cur + static_cast<size_t>(qk_c_base) * 3ULL, h0, h1, h2);
+        ld_conv_qk_f4_off<W96_MALL_COLOR_OPT>(conv_cur, static_cast<size_t>(qk_c_base) * 3ULL, h0, h1, h2);
         *reinterpret_cast<float4*>(&s_qk_h[0][warp][lane << 2]) = h0;
         *reinterpret_cast<float4*>(&s_qk_h[1][warp][lane << 2]) = h1;
         *reinterpret_cast<float4*>(&s_qk_h[2][warp][lane << 2]) = h2;
@@ -1014,8 +1170,15 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
         const float4 vw = *reinterpret_cast<const float4*>(
             as_global(conv_w + static_cast<size_t>(v_c) * 4ULL));
         vw0 = vw.x; vw1 = vw.y; vw2 = vw.z; vw3 = vw.w;
-        const float* vs = conv_cur + static_cast<size_t>(v_c) * 3ULL;
-        vh0 = vs[0]; vh1 = vs[1]; vh2 = vs[2];
+        const size_t v_conv_off = static_cast<size_t>(v_c) * 3ULL;
+        if constexpr (W96_MALL_COLOR_OPT) {
+            vh0 = w96_ld_f32_slc_dlc_off(conv_cur, v_conv_off);
+            vh1 = w96_ld_f32_slc_dlc_off(conv_cur, v_conv_off + 1);
+            vh2 = w96_ld_f32_slc_dlc_off(conv_cur, v_conv_off + 2);
+        } else {
+            const float* vs = conv_cur + v_conv_off;
+            vh0 = vs[0]; vh1 = vs[1]; vh2 = vs[2];
+        }
     }
 
     const float a_log_h = (tid == 0) ? a_log[h] : 0.0f;
@@ -1026,7 +1189,7 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
             const float4 h0 = *reinterpret_cast<const float4*>(&s_qk_h[0][warp][lane << 2]);
             const float4 h1 = *reinterpret_cast<const float4*>(&s_qk_h[1][warp][lane << 2]);
             const float4 h2 = *reinterpret_cast<const float4*>(&s_qk_h[2][warp][lane << 2]);
-            st_conv_qk_f4(c_dst + static_cast<size_t>(qk_c_base) * 3ULL, h0, h1, h2);
+            st_conv_qk_f4_off<W96_MALL_COLOR_OPT>(c_dst, static_cast<size_t>(qk_c_base) * 3ULL, h0, h1, h2);
         }
     };
 
@@ -1035,10 +1198,17 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
             flush_qk_conv_to(c_dst);
         }
         if (is_v_thr) {
-            float* vs = c_dst + static_cast<size_t>(v_c) * 3ULL;
-            vs[0] = vh0; vs[1] = vh1; vs[2] = vh2;
+            const size_t v_conv_off = static_cast<size_t>(v_c) * 3ULL;
+            if constexpr (W96_MALL_COLOR_OPT) {
+                w96_st_f32_slc_dlc_off(c_dst, v_conv_off, vh0);
+                w96_st_f32_slc_dlc_off(c_dst, v_conv_off + 1, vh1);
+                w96_st_f32_slc_dlc_off(c_dst, v_conv_off + 2, vh2);
+            } else {
+                float* vs = c_dst + v_conv_off;
+                vs[0] = vh0; vs[1] = vh1; vs[2] = vh2;
+            }
         }
-        st_ssm_f4(s_dst, ssm_off0, ssm_off1, s0a, s0b, s1a, s1b);
+        st_ssm_f4<W96_MALL_COLOR_OPT>(s_dst, ssm_off0, ssm_off1, s0a, s0b, s1a, s1b);
     };
 
     if constexpr (HAS_HIST) {
@@ -1168,26 +1338,24 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
             __builtin_amdgcn_sched_barrier(0);
 
             if (dv_half == 0) {
-                float* qk_sh = nullptr;
+                float* qk_sh_base = nullptr;
                 // Only write non-cur_slot snapshots immediately; m==0 cur_slot (dst_slot==cur_slot)
                 // is deferred to the 2nd arriving CTA (old == 1u) so sibling CTA cannot read
                 // clobbered init Q/K conv_cur!
                 if (conv_ring_save) {
                     if (m > 0) {
-                        qk_sh = conv_state + static_cast<size_t>(dst_slot) * conv_hist_stride +
-                                static_cast<size_t>(qk_c_base) * 3ULL;
+                        qk_sh_base = conv_state + static_cast<size_t>(dst_slot) * conv_hist_stride;
                     }
                 } else if constexpr (HAS_HIST) {
                     if (conv_state_hist != nullptr && m < M - 1) {
-                        qk_sh = conv_state_hist + static_cast<size_t>(m) * conv_hist_stride +
-                                static_cast<size_t>(qk_c_base) * 3ULL;
+                        qk_sh_base = conv_state_hist + static_cast<size_t>(m) * conv_hist_stride;
                     }
                 }
-                if (qk_sh != nullptr) {
+                if (qk_sh_base != nullptr) {
                     const float4 nh0 = *reinterpret_cast<const float4*>(&s_qk_h[0][warp][lane << 2]);
                     const float4 nh1 = *reinterpret_cast<const float4*>(&s_qk_h[1][warp][lane << 2]);
                     const float4 nh2 = *reinterpret_cast<const float4*>(&s_qk_h[2][warp][lane << 2]);
-                    st_conv_qk_f4(qk_sh, nh0, nh1, nh2);
+                    st_conv_qk_f4_off<W96_MALL_COLOR_OPT>(qk_sh_base, static_cast<size_t>(qk_c_base) * 3ULL, nh0, nh1, nh2);
                 }
             }
             __builtin_amdgcn_sched_barrier(0);
@@ -1205,18 +1373,24 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
                 silu_safe(fmaf(vw0, vh0, fmaf(vw1, vh1, fmaf(vw2, vh2, vw3 * x))));
             vh0 = vh1; vh1 = vh2; vh2 = x;
 
-            float* v_sh = nullptr;
+            float* v_sh_base = nullptr;
             if (conv_ring_save) {
-                v_sh = conv_state + static_cast<size_t>(dst_slot) * conv_hist_stride +
-                       static_cast<size_t>(v_c) * 3ULL;
+                v_sh_base = conv_state + static_cast<size_t>(dst_slot) * conv_hist_stride;
             } else if constexpr (HAS_HIST) {
                 if (conv_state_hist != nullptr && m < M - 1) {
-                    v_sh = conv_state_hist + static_cast<size_t>(m) * conv_hist_stride +
-                           static_cast<size_t>(v_c) * 3ULL;
+                    v_sh_base = conv_state_hist + static_cast<size_t>(m) * conv_hist_stride;
                 }
             }
-            if (v_sh != nullptr) {
-                v_sh[0] = vh0; v_sh[1] = vh1; v_sh[2] = vh2;
+            if (v_sh_base != nullptr) {
+                const size_t v_conv_off = static_cast<size_t>(v_c) * 3ULL;
+                if constexpr (W96_MALL_COLOR_OPT) {
+                    w96_st_f32_slc_dlc_off(v_sh_base, v_conv_off, vh0);
+                    w96_st_f32_slc_dlc_off(v_sh_base, v_conv_off + 1, vh1);
+                    w96_st_f32_slc_dlc_off(v_sh_base, v_conv_off + 2, vh2);
+                } else {
+                    float* v_sh = v_sh_base + v_conv_off;
+                    v_sh[0] = vh0; v_sh[1] = vh1; v_sh[2] = vh2;
+                }
             }
         }
 
@@ -1315,7 +1489,7 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
             }
         }
         if (ssm_sh != nullptr) {
-            st_ssm_f4(ssm_sh, ssm_off0, ssm_off1, s0a, s0b, s1a, s1b);
+            st_ssm_f4<W96_MALL_COLOR_OPT>(ssm_sh, ssm_off0, ssm_off1, s0a, s0b, s1a, s1b);
         }
 
         __syncthreads();
@@ -1403,12 +1577,19 @@ void w81_gdp_decode_fused_h3_halfdv48_kernel(
     if (!conv_ring_save && !dl_commit_m0) {
         // conv_cur[Q/K] was already flushed race-free by the 2nd CTA at m == M - 1!
         if (is_v_thr) {
-            float* vs = conv_cur + static_cast<size_t>(v_c) * 3ULL;
-            vs[0] = vh0; vs[1] = vh1; vs[2] = vh2;
+            const size_t v_conv_off = static_cast<size_t>(v_c) * 3ULL;
+            if constexpr (W96_MALL_COLOR_OPT) {
+                w96_st_f32_slc_dlc_off(conv_cur, v_conv_off, vh0);
+                w96_st_f32_slc_dlc_off(conv_cur, v_conv_off + 1, vh1);
+                w96_st_f32_slc_dlc_off(conv_cur, v_conv_off + 2, vh2);
+            } else {
+                float* vs = conv_cur + v_conv_off;
+                vs[0] = vh0; vs[1] = vh1; vs[2] = vh2;
+            }
         }
     }
     if (!ssm_ring_save && !dl_commit_m0) {
-        st_ssm_f4(ssm_cur, ssm_off0, ssm_off1, s0a, s0b, s1a, s1b);
+        st_ssm_f4<W96_MALL_COLOR_OPT>(ssm_cur, ssm_off0, ssm_off1, s0a, s0b, s1a, s1b);
     }
 }
 
@@ -2131,26 +2312,24 @@ void launch_w81_gdp_h3_fused_halfdv48(
         (dl_rows != nullptr || dl_v4_m0 != nullptr || dl_commit_m0_only != 0 ||
          d_pre_conv_out != nullptr || d_pre_ssm_out != nullptr ||
          conv_state_hist != nullptr || ssm_state_hist != nullptr);
+    const bool w96_mall = w96_mall_color_opt_enabled();
+    auto launch_f48 = [&]<bool DL, bool HIST, bool MALL>() {
+        w81_gdp_decode_fused_h3_halfdv48_kernel<3, DL, HIST, MALL><<<2 * H_V, 256, 0, stream>>>(
+            qkv_raw, conv_w, conv_state,
+            decay_raw, beta_raw, a_log, dt_bias,
+            has_lower_bound, lower_bound, decay_shift,
+            ssm_state, out_f32, M, H_V, R,
+            conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
+            d_ring_slot, ring_slots, z_gate, o_norm_w, norm_eps, gdp_cder_ratio,
+            d_early_stop, d_pre_conv_out, d_pre_ssm_out, dl_rows, dl_v4_m0,
+            dl_max_draft_rows, dl_commit_m0_only, gate_sq_tmp, gate_done_tmp);
+    };
     if (!has_dl_or_hist) {
-        w81_gdp_decode_fused_h3_halfdv48_kernel<3, false, false><<<2 * H_V, 256, 0, stream>>>(
-            qkv_raw, conv_w, conv_state,
-            decay_raw, beta_raw, a_log, dt_bias,
-            has_lower_bound, lower_bound, decay_shift,
-            ssm_state, out_f32, M, H_V, R,
-            conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
-            d_ring_slot, ring_slots, z_gate, o_norm_w, norm_eps, gdp_cder_ratio,
-            d_early_stop, d_pre_conv_out, d_pre_ssm_out, dl_rows, dl_v4_m0,
-            dl_max_draft_rows, dl_commit_m0_only, gate_sq_tmp, gate_done_tmp);
+        if (w96_mall) launch_f48.template operator()<false, false, true>();
+        else          launch_f48.template operator()<false, false, false>();
     } else {
-        w81_gdp_decode_fused_h3_halfdv48_kernel<3, true, true><<<2 * H_V, 256, 0, stream>>>(
-            qkv_raw, conv_w, conv_state,
-            decay_raw, beta_raw, a_log, dt_bias,
-            has_lower_bound, lower_bound, decay_shift,
-            ssm_state, out_f32, M, H_V, R,
-            conv_state_hist, conv_hist_stride, ssm_state_hist, ssm_hist_stride,
-            d_ring_slot, ring_slots, z_gate, o_norm_w, norm_eps, gdp_cder_ratio,
-            d_early_stop, d_pre_conv_out, d_pre_ssm_out, dl_rows, dl_v4_m0,
-            dl_max_draft_rows, dl_commit_m0_only, gate_sq_tmp, gate_done_tmp);
+        if (w96_mall) launch_f48.template operator()<true, true, true>();
+        else          launch_f48.template operator()<true, true, false>();
     }
 }
 
@@ -2264,7 +2443,7 @@ void launch_w81_router_topk_and_moe_plan(
 //    - Fused cached z_gate + o_norm_w epilogue (NO slc dlc on o_norm_w, LDS reuse of own quarter,
 //      reuses existing kGdpGateSqFloatsPerHead=4 & gate_done_tmp with 0 B extra VRAM!).
 // ===========================================================================
-template <int MAX_R = 3, bool HAS_Z_GATE = true>
+template <int MAX_R = 3, bool HAS_Z_GATE = true, bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(256, 4)
 void w85_gdp_ghost_readonly_dv96_kernel(
     const float* __restrict__ qkv_raw,
@@ -2327,8 +2506,14 @@ void w85_gdp_ghost_readonly_dv96_kernel(
 
     // 1. Load pre-batch SSM state (1 DV row = 8 floats/thread) ONCE.
     const size_t ssm_off0 = (static_cast<size_t>(h) * DV + r0) * DK + c0;
-    float4 s0a = *reinterpret_cast<const float4*>(d_pre_ssm_in + ssm_off0);
-    float4 s0b = *reinterpret_cast<const float4*>(d_pre_ssm_in + ssm_off0 + 4);
+    float4 s0a, s0b;
+    if constexpr (W96_MALL_COLOR_OPT) {
+        s0a = w96_ld_f4_slc_dlc_off(d_pre_ssm_in, ssm_off0);
+        s0b = w96_ld_f4_slc_dlc_off(d_pre_ssm_in, ssm_off0 + 4);
+    } else {
+        s0a = *reinterpret_cast<const float4*>(d_pre_ssm_in + ssm_off0);
+        s0b = *reinterpret_cast<const float4*>(d_pre_ssm_in + ssm_off0 + 4);
+    }
 
     // 2. Load pre-batch Q/K conv history into LDS (0 VGPR across recurrence!).
     const bool is_qk_warp = (warp <= num_householder);
@@ -2339,7 +2524,7 @@ void w85_gdp_ghost_readonly_dv96_kernel(
         : 0;
     if (is_qk_warp) {
         float4 h0, h1, h2;
-        ld_conv_qk_f4(d_pre_conv_in + static_cast<size_t>(qk_c_base) * 3ULL, h0, h1, h2);
+        ld_conv_qk_f4_off<W96_MALL_COLOR_OPT>(d_pre_conv_in, static_cast<size_t>(qk_c_base) * 3ULL, h0, h1, h2);
         *reinterpret_cast<float4*>(&s_qk_h[0][warp][lane << 2]) = h0;
         *reinterpret_cast<float4*>(&s_qk_h[1][warp][lane << 2]) = h1;
         *reinterpret_cast<float4*>(&s_qk_h[2][warp][lane << 2]) = h2;
@@ -2359,8 +2544,15 @@ void w85_gdp_ghost_readonly_dv96_kernel(
         const float4 vw = *reinterpret_cast<const float4*>(
             as_global(conv_w + static_cast<size_t>(v_c) * 4ULL));
         vw0 = vw.x; vw1 = vw.y; vw2 = vw.z; vw3 = vw.w;
-        const float* vs = d_pre_conv_in + static_cast<size_t>(v_c) * 3ULL;
-        vh0 = vs[0]; vh1 = vs[1]; vh2 = vs[2];
+        const size_t v_conv_off = static_cast<size_t>(v_c) * 3ULL;
+        if constexpr (W96_MALL_COLOR_OPT) {
+            vh0 = w96_ld_f32_slc_dlc_off(d_pre_conv_in, v_conv_off);
+            vh1 = w96_ld_f32_slc_dlc_off(d_pre_conv_in, v_conv_off + 1);
+            vh2 = w96_ld_f32_slc_dlc_off(d_pre_conv_in, v_conv_off + 2);
+        } else {
+            const float* vs = d_pre_conv_in + v_conv_off;
+            vh0 = vs[0]; vh1 = vs[1]; vh2 = vs[2];
+        }
     }
 
     const float a_log_h = (tid == 0) ? a_log[h] : 0.0f;
@@ -2586,6 +2778,7 @@ void w85_gdp_ghost_readonly_dv96_kernel(
 //    - Early-exits conv block for bx >= ((C + 255) >> 8) (31% of CTAs!).
 //    - Compiled with -mllvm -amdgpu-enable-vopd=0 -ffp-contract=off (0 VOPD, 0 spills).
 // ===========================================================================
+template <bool W96_MALL_COLOR_OPT = false>
 __global__ __launch_bounds__(256, 4)
 void w85_gdp_deltalog_commit_all32_kernel(
     float* __restrict__ ssm_state_slot0,
@@ -2626,93 +2819,117 @@ void w85_gdp_deltalog_commit_all32_kernel(
     const int c0 = ln << 3;
     const int dv_row = s * ROWS_PER_CTA + row_local;
 
-    const size_t ssm_off = static_cast<size_t>(g) * static_cast<size_t>(ssm_layer_elems)
-                         + (static_cast<size_t>(h) * DV + dv_row) * DK + c0;
-    float* s_ptr = ssm_state_slot0 + ssm_off;
+    float* s_layer = ssm_state_slot0 + static_cast<size_t>(g) * static_cast<size_t>(ssm_layer_elems);
+    const size_t ssm_in_layer_off = (static_cast<size_t>(h) * DV + dv_row) * DK + c0;
 
-    float4 s0 = *reinterpret_cast<const float4*>(s_ptr);
-    float4 s1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+    float4 s0, s1;
+    if constexpr (W96_MALL_COLOR_OPT) {
+        s0 = w96_ld_f4_slc_dlc_off(s_layer, ssm_in_layer_off);
+        s1 = w96_ld_f4_slc_dlc_off(s_layer, ssm_in_layer_off + 4);
+    } else {
+        float* s_ptr = s_layer + ssm_in_layer_off;
+        s0 = *reinterpret_cast<const float4*>(s_ptr);
+        s1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+    }
     const size_t kn_h_off = dl_lay.kn_off + static_cast<size_t>(h) * R * DK + c0;
     const size_t dv_h_off = dl_lay.dv_off + static_cast<size_t>(h) * R * DV + dv_row;
     const size_t g_h_off = dl_lay.g_off + static_cast<size_t>(h);
 
     for (int j = 0; j < eff_acc; ++j) {
         const float* row_p = dl_layer + static_cast<size_t>(j) * static_cast<size_t>(dl_row_elems);
-        const float ge = row_p[g_h_off];
+        const float ge = W96_MALL_COLOR_OPT ? w96_ld_f32_slc_dlc_off(row_p, g_h_off) : row_p[g_h_off];
         s0.x *= ge; s0.y *= ge; s0.z *= ge; s0.w *= ge;
         s1.x *= ge; s1.y *= ge; s1.z *= ge; s1.w *= ge;
-        const float* kn_base = row_p + kn_h_off;
-        const float* dv_base = row_p + dv_h_off;
 #pragma unroll
         for (int u = 0; u < R; ++u) {
-            const float4 k0 = *reinterpret_cast<const float4*>(kn_base + u * DK);
-            const float4 k1 = *reinterpret_cast<const float4*>(kn_base + u * DK + 4);
-            const float dvu = dv_base[u * DV];
+            float4 k0, k1;
+            float dvu;
+            if constexpr (W96_MALL_COLOR_OPT) {
+                k0 = w96_ld_f4_slc_dlc_off(row_p, kn_h_off + static_cast<size_t>(u) * DK);
+                k1 = w96_ld_f4_slc_dlc_off(row_p, kn_h_off + static_cast<size_t>(u) * DK + 4);
+                dvu = w96_ld_f32_slc_dlc_off(row_p, dv_h_off + static_cast<size_t>(u) * DV);
+            } else {
+                const float* kn_base = row_p + kn_h_off;
+                const float* dv_base = row_p + dv_h_off;
+                k0 = *reinterpret_cast<const float4*>(kn_base + u * DK);
+                k1 = *reinterpret_cast<const float4*>(kn_base + u * DK + 4);
+                dvu = dv_base[u * DV];
+            }
             s0.x = fmaf(dvu, k0.x, s0.x); s0.y = fmaf(dvu, k0.y, s0.y);
             s0.z = fmaf(dvu, k0.z, s0.z); s0.w = fmaf(dvu, k0.w, s0.w);
             s1.x = fmaf(dvu, k1.x, s1.x); s1.y = fmaf(dvu, k1.y, s1.y);
             s1.z = fmaf(dvu, k1.z, s1.z); s1.w = fmaf(dvu, k1.w, s1.w);
         }
     }
-    *reinterpret_cast<float4*>(s_ptr)     = s0;
-    *reinterpret_cast<float4*>(s_ptr + 4) = s1;
+    if constexpr (W96_MALL_COLOR_OPT) {
+        w96_st_f4_slc_dlc_off(s_layer, ssm_in_layer_off, s0);
+        w96_st_f4_slc_dlc_off(s_layer, ssm_in_layer_off + 4, s1);
+    } else {
+        float* s_ptr = s_layer + ssm_in_layer_off;
+        *reinterpret_cast<float4*>(s_ptr)     = s0;
+        *reinterpret_cast<float4*>(s_ptr + 4) = s1;
+    }
 
     if (conv_state_slot0 != nullptr) {
-        const int c = bx * 256 + tid;
-        if (c < C) {
-            float* c_layer = conv_state_slot0 + static_cast<size_t>(g) * static_cast<size_t>(conv_layer_elems);
-            float* st = c_layer + static_cast<size_t>(c) * 3ULL;
+        float* c_layer = conv_state_slot0 + static_cast<size_t>(g) * static_cast<size_t>(conv_layer_elems);
+        auto commit_conv_ch = [&](int ch) {
+            const size_t st_off = static_cast<size_t>(ch) * 3ULL;
             if (eff_acc >= 3) {
                 // Full 3-tap overwrite: zero dead reads from conv_state_slot0!
                 const float* p0 = dl_layer + static_cast<size_t>(eff_acc - 3) * static_cast<size_t>(dl_row_elems) + dl_lay.qkv_off;
                 const float* p1 = p0 + static_cast<size_t>(dl_row_elems);
                 const float* p2 = p1 + static_cast<size_t>(dl_row_elems);
-                st[0] = p0[c];
-                st[1] = p1[c];
-                st[2] = p2[c];
+                if constexpr (W96_MALL_COLOR_OPT) {
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 0, w96_ld_f32_slc_dlc_off(p0, static_cast<size_t>(ch)));
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 1, w96_ld_f32_slc_dlc_off(p1, static_cast<size_t>(ch)));
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 2, w96_ld_f32_slc_dlc_off(p2, static_cast<size_t>(ch)));
+                } else {
+                    float* st = c_layer + st_off;
+                    st[0] = p0[ch];
+                    st[1] = p1[ch];
+                    st[2] = p2[ch];
+                }
             } else if (eff_acc == 2) {
-                const float h2_old = st[2];
                 const float* p0 = dl_layer + dl_lay.qkv_off;
                 const float* p1 = p0 + static_cast<size_t>(dl_row_elems);
-                st[0] = h2_old;
-                st[1] = p0[c];
-                st[2] = p1[c];
+                if constexpr (W96_MALL_COLOR_OPT) {
+                    const float h2_old = w96_ld_f32_slc_dlc_off(c_layer, st_off + 2);
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 0, h2_old);
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 1, w96_ld_f32_slc_dlc_off(p0, static_cast<size_t>(ch)));
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 2, w96_ld_f32_slc_dlc_off(p1, static_cast<size_t>(ch)));
+                } else {
+                    float* st = c_layer + st_off;
+                    const float h2_old = st[2];
+                    st[0] = h2_old;
+                    st[1] = p0[ch];
+                    st[2] = p1[ch];
+                }
             } else {
-                const float h1_old = st[1];
-                const float h2_old = st[2];
                 const float* p0 = dl_layer + dl_lay.qkv_off;
-                st[0] = h1_old;
-                st[1] = h2_old;
-                st[2] = p0[c];
+                if constexpr (W96_MALL_COLOR_OPT) {
+                    const float h1_old = w96_ld_f32_slc_dlc_off(c_layer, st_off + 1);
+                    const float h2_old = w96_ld_f32_slc_dlc_off(c_layer, st_off + 2);
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 0, h1_old);
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 1, h2_old);
+                    w96_st_f32_slc_dlc_off(c_layer, st_off + 2, w96_ld_f32_slc_dlc_off(p0, static_cast<size_t>(ch)));
+                } else {
+                    float* st = c_layer + st_off;
+                    const float h1_old = st[1];
+                    const float h2_old = st[2];
+                    st[0] = h1_old;
+                    st[1] = h2_old;
+                    st[2] = p0[ch];
+                }
             }
+        };
+        const int c = bx * 256 + tid;
+        if (c < C) {
+            commit_conv_ch(c);
         }
         // Handle hypothetical C > n_ssm_blocks * 256 (Core v7 has C=16896 <= 24576).
         const int c_stride = n_ssm_blocks * 256;
         for (int c2 = bx * 256 + tid + c_stride; c2 < C; c2 += c_stride) {
-            float* c_layer = conv_state_slot0 + static_cast<size_t>(g) * static_cast<size_t>(conv_layer_elems);
-            float* st = c_layer + static_cast<size_t>(c2) * 3ULL;
-            if (eff_acc >= 3) {
-                const float* p0 = dl_layer + static_cast<size_t>(eff_acc - 3) * static_cast<size_t>(dl_row_elems) + dl_lay.qkv_off;
-                const float* p1 = p0 + static_cast<size_t>(dl_row_elems);
-                const float* p2 = p1 + static_cast<size_t>(dl_row_elems);
-                st[0] = p0[c2];
-                st[1] = p1[c2];
-                st[2] = p2[c2];
-            } else if (eff_acc == 2) {
-                const float h2_old = st[2];
-                const float* p0 = dl_layer + dl_lay.qkv_off;
-                const float* p1 = p0 + static_cast<size_t>(dl_row_elems);
-                st[0] = h2_old;
-                st[1] = p0[c2];
-                st[2] = p1[c2];
-            } else {
-                const float h1_old = st[1];
-                const float h2_old = st[2];
-                const float* p0 = dl_layer + dl_lay.qkv_off;
-                st[0] = h1_old;
-                st[1] = h2_old;
-                st[2] = p0[c2];
-            }
+            commit_conv_ch(c2);
         }
     }
 }
@@ -2757,22 +2974,22 @@ bool launch_w85_gdp_h3_ghost_readonly(
     if (z_gate != nullptr && (gate_sq_tmp == nullptr || gate_done_tmp == nullptr)) {
         return false;
     }
+    const bool w96_mall = w96_mall_color_opt_enabled();
+    auto launch_g96 = [&]<bool ZG, bool MALL>() {
+        w85_gdp_ghost_readonly_dv96_kernel<3, ZG, MALL><<<4 * H_V, 256, 0, stream>>>(
+            qkv_raw, conv_w, decay_raw, beta_raw, a_log, dt_bias,
+            has_lower_bound, lower_bound, decay_shift, out_f32,
+            M, H_V, R, z_gate, o_norm_w, norm_eps, gdp_cder_ratio,
+            d_early_stop, d_pre_conv_in, d_pre_ssm_in,
+            dl_rows_in, dl_v4_m0_in, dl_max_draft_rows,
+            gate_sq_tmp, gate_done_tmp);
+    };
     if (z_gate != nullptr) {
-        w85_gdp_ghost_readonly_dv96_kernel<3, true><<<4 * H_V, 256, 0, stream>>>(
-            qkv_raw, conv_w, decay_raw, beta_raw, a_log, dt_bias,
-            has_lower_bound, lower_bound, decay_shift, out_f32,
-            M, H_V, R, z_gate, o_norm_w, norm_eps, gdp_cder_ratio,
-            d_early_stop, d_pre_conv_in, d_pre_ssm_in,
-            dl_rows_in, dl_v4_m0_in, dl_max_draft_rows,
-            gate_sq_tmp, gate_done_tmp);
+        if (w96_mall) launch_g96.template operator()<true, true>();
+        else          launch_g96.template operator()<true, false>();
     } else {
-        w85_gdp_ghost_readonly_dv96_kernel<3, false><<<4 * H_V, 256, 0, stream>>>(
-            qkv_raw, conv_w, decay_raw, beta_raw, a_log, dt_bias,
-            has_lower_bound, lower_bound, decay_shift, out_f32,
-            M, H_V, R, z_gate, o_norm_w, norm_eps, gdp_cder_ratio,
-            d_early_stop, d_pre_conv_in, d_pre_ssm_in,
-            dl_rows_in, dl_v4_m0_in, dl_max_draft_rows,
-            gate_sq_tmp, gate_done_tmp);
+        if (w96_mall) launch_g96.template operator()<false, true>();
+        else          launch_g96.template operator()<false, false>();
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -2808,11 +3025,19 @@ bool launch_w85_gdp_deltalog_commit_all32(
         ((dl_lay.row_elems & 3u) == 0u);
     if (!aligned16) return false;
     const dim3 grid(static_cast<unsigned int>(H_V * 4), static_cast<unsigned int>(num_layers));
-    w85_gdp_deltalog_commit_all32_kernel<<<grid, 256, 0, stream>>>(
-        ssm_state_slot0, conv_state_slot0, dl_base,
-        num_layers, n_acc, max_draft_rows, H_V, C,
-        static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
-        static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems));
+    if (w96_mall_color_opt_enabled()) {
+        w85_gdp_deltalog_commit_all32_kernel<true><<<grid, 256, 0, stream>>>(
+            ssm_state_slot0, conv_state_slot0, dl_base,
+            num_layers, n_acc, max_draft_rows, H_V, C,
+            static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+            static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems));
+    } else {
+        w85_gdp_deltalog_commit_all32_kernel<false><<<grid, 256, 0, stream>>>(
+            ssm_state_slot0, conv_state_slot0, dl_base,
+            num_layers, n_acc, max_draft_rows, H_V, C,
+            static_cast<int>(ssm_layer_elems), static_cast<int>(conv_layer_elems),
+            static_cast<int>(dl_lay.row_elems), static_cast<int>(dl_layer_elems));
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -1035,7 +1035,7 @@ __device__ __forceinline__ void load_chunk_meta(
     const int tk0  = 2 * warp;
     if (load_q) {
         if constexpr (FUSED) {
-#pragma unroll 1
+#pragma unroll
             for (int r = 0; r < 2; ++r) {
                 const int tq = imin(tk0 + r, last);
                 const size_t ch = a.q_off + size_t(4 * lane);
@@ -1083,7 +1083,7 @@ __device__ __forceinline__ void load_chunk_k(const ChunkSrc<FUSED>& a, int c, in
     const int last = imin(kC, a.M - m0) - 1;
     const int tk0  = 2 * warp;
     if constexpr (FUSED) {
-#pragma unroll 1
+#pragma unroll
         for (int r = 0; r < 6; ++r) {
             const int u  = (r < 3) ? r : (r - 3);
             const int tj = imin((r < 3) ? tk0 : (tk0 + 1), last);
@@ -1240,8 +1240,10 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
         ? (B_buf + (size_t(g_id - 1) * size_t(H_V) * kDV * kDK) + st_off)
         : (state_f32 + st_off);
 
-    ChunkIn in;
-    load_chunk<FUSED>(src, c_begin, tid, in, write_out);
+    std::conditional_t<FUSED, EmptyConvParams, ChunkIn> in{};
+    if constexpr (!FUSED) {
+        load_chunk<false>(src, c_begin, tid, in, write_out);
+    }
 
     wmma_fv8_t S0T = fv8_zero();
     if (read_init_s0) {
@@ -1256,83 +1258,105 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
         const int m0    = c_idx * kC;
         const int L     = imin(kC, M - m0);
         const int n_cur = L * kRV;
+        const int last  = L - 1;
 
-        // (A) Prefetched registers -> LDS operands + register-packed c_j * k_n (zero s_k re-read in (F2)!).
+        // (A) Load/prefetched registers -> LDS operands + register-packed c_j * k_n (zero s_k re-read in (F2)!).
+        // W108-F: for FUSED=true, stream conv+SiLU directly into LDS/kc_h/kc_l without holding a
+        // 46-VGPR ChunkIn prefetch struct across the chunk loop -> eliminates 208 B scratch completely
+        // while keeping <FUSED=false> byte-identical with its 2-stage prefetch.
         const int jv = tid >> 2;
         float Gj, Gt0, Gt1, Gt_out;
         const int tk0 = 2 * warp;
-        const float gend = scan_g4(l16 < L ? in.g * kLog2E : 0.0f, jv / kRV, tk0, tk0 + 1, l16, Gj, Gt0, Gt1, Gt_out);
+        const float g_val = [&]() __attribute__((always_inline)) -> float {
+            if constexpr (FUSED) {
+                return compute_g_fused(fp, m0 + imin(l16, last), h, H_V);
+            } else {
+                return in.g;
+            }
+        }();
+        const float gend = scan_g4(l16 < L ? g_val * kLog2E : 0.0f, jv / kRV, tk0, tk0 + 1, l16, Gj, Gt0, Gt1, Gt_out);
         const float ge   = gdp_exp2f(fminf(gend, 0.0f));
         const float c_t0 = gdp_exp2f(fminf(gend - Gt0, 0.0f));
         const float c_t1 = gdp_exp2f(fminf(gend - Gt1, 0.0f));
         const float egp  = gdp_exp2f(fminf(Gt_out, 0.0f));
 
-        if (jv < kN) {
-            const float bj = (jv < n_cur) ? in.b : 0.0f;
-            *reinterpret_cast<float4*>(&s_v[jv][4 * (tid & 3)]) =
-                make_float4(in.v.x * bj, in.v.y * bj, in.v.z * bj, in.v.w * bj);
-            if ((tid & 3) == 0) {
-                s_bg[jv] = bj * gdp_exp2f(fminf(Gj, 0.0f));
+        if constexpr (FUSED) {
+            if (jv < kN) {
+                const int tb = jv / kRV;
+                const int uj = jv - tb * kRV;
+                const int tj = imin(tb, last);
+                const size_t v_ch = src.v_off + size_t(uj) * kDV + size_t(4 * (tid & 3));
+                const float4 vv = ld_conv_silu_f4(qkv, fp, m0 + tj, src.qkv_dim, v_ch);
+                const float bj = (jv < n_cur) ? compute_beta_fused(fp, m0 + tj, h, uj, H_V) : 0.0f;
+                *reinterpret_cast<float4*>(&s_v[jv][4 * (tid & 3)]) =
+                    make_float4(vv.x * bj, vv.y * bj, vv.z * bj, vv.w * bj);
+                if ((tid & 3) == 0) {
+                    s_bg[jv] = bj * gdp_exp2f(fminf(Gj, 0.0f));
+                }
+            }
+            const uint4* slot = reinterpret_cast<const uint4*>(
+                T_scratch_f16 + (size_t(c_idx) * size_t(H_V) + size_t(h)) * size_t(kN * kN));
+            reinterpret_cast<uint4*>(s_t)[tid] = slot[tid];
+            if (tid < 32) reinterpret_cast<uint4*>(s_t)[256 + tid] = slot[256 + tid];
+        } else {
+            if (jv < kN) {
+                const float bj = (jv < n_cur) ? in.b : 0.0f;
+                *reinterpret_cast<float4*>(&s_v[jv][4 * (tid & 3)]) =
+                    make_float4(in.v.x * bj, in.v.y * bj, in.v.z * bj, in.v.w * bj);
+                if ((tid & 3) == 0) {
+                    s_bg[jv] = bj * gdp_exp2f(fminf(Gj, 0.0f));
+                }
             }
         }
 
         uint2 kc_h[6], kc_l[6];
-        if constexpr (FUSED) {
-#pragma unroll 1
-            for (int r = 0; r < 6; ++r) {
-                const int j = warp * 6 + r;
-                const float4 v = in.k[r];
-                const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
-                const float inv = (j < n_cur) ? rsqrtf(sq + kNormEps) : 0.0f;
-                const int off = j * kDK + k_block(4 * lane, j) + 4 * (lane & 3);
-                st_split4_unit(s_k0 + off, s_k1 + off, v, inv);
-                const float c_j = (r < 3) ? c_t0 : c_t1;
-                pack_split4_unit(v, inv * c_j, kc_h[r], kc_l[r]);
-            }
-        } else {
 #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                const int j = warp * 6 + r;
-                const float4 v = in.k[r];
-                const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
-                const float inv = (j < n_cur) ? rsqrtf(sq + kNormEps) : 0.0f;
-                const int off = j * kDK + k_block(4 * lane, j) + 4 * (lane & 3);
-                st_split4_unit(s_k0 + off, s_k1 + off, v, inv);
-                const float c_j = (r < 3) ? c_t0 : c_t1;
-                pack_split4_unit(v, inv * c_j, kc_h[r], kc_l[r]);
+        for (int r = 0; r < 6; ++r) {
+            const int j = warp * 6 + r;
+            float4 v;
+            if constexpr (FUSED) {
+                const int u  = (r < 3) ? r : (r - 3);
+                const int tj = imin((r < 3) ? tk0 : (tk0 + 1), last);
+                const size_t ch = src.k_off + size_t(u) * kDK + size_t(4 * lane);
+                v = ld_conv_silu_f4(qkv, fp, m0 + tj, src.qkv_dim, ch);
+            } else {
+                v = in.k[r];
             }
+            const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
+            const float inv = (j < n_cur) ? rsqrtf(sq + kNormEps) : 0.0f;
+            const int off = j * kDK + k_block(4 * lane, j) + 4 * (lane & 3);
+            st_split4_unit(s_k0 + off, s_k1 + off, v, inv);
+            const float c_j = (r < 3) ? c_t0 : c_t1;
+            pack_split4_unit(v, inv * c_j, kc_h[r], kc_l[r]);
         }
         if (write_out) {
-            if constexpr (FUSED) {
-#pragma unroll 1
-                for (int r = 0; r < 2; ++r) {
-                    const int t = tk0 + r;
-                    const float4 v = in.q[r];
-                    const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
-                    const float inv = (t < L) ? rsqrtf(sq + kNormEps) * kInvSqrtDk : 0.0f;
-                    const int off = t * kDK + k_block(4 * lane, t) + 4 * (lane & 3);
-                    st_split4_unit(s_q0 + off, s_q1 + off, v, inv);
-                }
-            } else {
 #pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    const int t = tk0 + r;
-                    const float4 v = in.q[r];
-                    const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
-                    const float inv = (t < L) ? rsqrtf(sq + kNormEps) * kInvSqrtDk : 0.0f;
-                    const int off = t * kDK + k_block(4 * lane, t) + 4 * (lane & 3);
-                    st_split4_unit(s_q0 + off, s_q1 + off, v, inv);
+            for (int r = 0; r < 2; ++r) {
+                const int t = tk0 + r;
+                float4 v;
+                if constexpr (FUSED) {
+                    const int tq = imin(t, last);
+                    const size_t ch = src.q_off + size_t(4 * lane);
+                    v = ld_conv_silu_f4(qkv, fp, m0 + tq, src.qkv_dim, ch);
+                } else {
+                    v = in.q[r];
                 }
+                const float sq  = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
+                const float inv = (t < L) ? rsqrtf(sq + kNormEps) * kInvSqrtDk : 0.0f;
+                const int off = t * kDK + k_block(4 * lane, t) + 4 * (lane & 3);
+                st_split4_unit(s_q0 + off, s_q1 + off, v, inv);
             }
         }
-        reinterpret_cast<uint4*>(s_t)[tid] = in.t0;
-        if (tid < 32) reinterpret_cast<uint4*>(s_t)[256 + tid] = in.t1;
+        if constexpr (!FUSED) {
+            reinterpret_cast<uint4*>(s_t)[tid] = in.t0;
+            if (tid < 32) reinterpret_cast<uint4*>(s_t)[256 + tid] = in.t1;
 
-        comp_fence();
-        // Split prefetch: issue Q/T/V/beta/g now (22 VGPRs) while K (24 VGPRs) waits until (F1)/(E)
-        // after kc_h/kc_l are consumed — keeps peak live VGPRs <= 192 with 0 spills.
-        load_chunk_meta<FUSED>(src, imin(c_idx + 1, c_end - 1), tid, in, write_out);
-        comp_fence();
+            comp_fence();
+            // Split prefetch: issue Q/T/V/beta/g now (22 VGPRs) while K (24 VGPRs) waits until (F1)/(E)
+            // after kc_h/kc_l are consumed — keeps peak live VGPRs <= 192 with 0 spills.
+            load_chunk_meta<false>(src, imin(c_idx + 1, c_end - 1), tid, in, write_out);
+            comp_fence();
+        }
         wg_lds_barrier();   // 1: operands ready
 
         // (B) X0..X2 = diag(bg) K S0^T, X3 = Q S0^T (only when write_out).
@@ -1400,10 +1424,12 @@ void gdp_wy_stage23_fused_wmma_c16_kernel(
             st_tile_t(s_d + warp * 512, delta, l16, hi);
         }
         store_kc_transposed(s_kc, warp, lane, kc_h, kc_l);
-        comp_fence();
-        // kc_h/kc_l (24 VGPRs) are dead now; issue next chunk's K[6] load to overlap (F1)+(F2)!
-        load_chunk_k<FUSED>(src, imin(c_idx + 1, c_end - 1), tid, in.k);
-        comp_fence();
+        if constexpr (!FUSED) {
+            comp_fence();
+            // kc_h/kc_l (24 VGPRs) are dead now; issue next chunk's K[6] load to overlap (F1)+(F2)!
+            load_chunk_k<false>(src, imin(c_idx + 1, c_end - 1), tid, in.k);
+            comp_fence();
+        }
         wg_lds_barrier();   // 7: Delta and s_kc ready
 
         // (F1) Warp 6: O = e^{G_{3t+2}} (Q S0^T) + GP_f16 Delta (2 WMMAs/tile!).

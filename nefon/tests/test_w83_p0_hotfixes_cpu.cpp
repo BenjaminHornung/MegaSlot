@@ -295,14 +295,17 @@ void test_bug4c_verify_k_max_registry() {
     if (spec) {
         check(spec->type == st::Type::Int, "NEFON_VERIFY_K_MAX is Int");
         check(std::strcmp(spec->default_value, "0") == 0, "NEFON_VERIFY_K_MAX default is '0'");
-        check(spec->has_range && spec->min_value == 0.0 && spec->max_value == 7.0,
-              "NEFON_VERIFY_K_MAX range is [0, 7]");
+        check(spec->has_range && spec->min_value == 0.0 && spec->max_value == 15.0,
+              "NEFON_VERIFY_K_MAX range is [0, 15]");
     }
     const auto rep_ok = st::validate({"NEFON_VERIFY_K_MAX=5"});
     check(rep_ok.ok() && rep_ok.unknown.empty() && rep_ok.warnings.empty() && rep_ok.is_active("NEFON_VERIFY_K_MAX"),
           "NEFON_VERIFY_K_MAX=5 validates with zero unknown/warnings/errors");
-    const auto rep_oor = st::validate({"NEFON_VERIFY_K_MAX=9"});
-    check(rep_oor.ok() && rep_oor.warnings.size() == 1u, "NEFON_VERIFY_K_MAX=9 warns out-of-range");
+    const auto rep_m16 = st::validate({"NEFON_VERIFY_K_MAX=15"});
+    check(rep_m16.ok() && rep_m16.unknown.empty() && rep_m16.warnings.empty() && rep_m16.is_active("NEFON_VERIFY_K_MAX"),
+          "NEFON_VERIFY_K_MAX=15 validates with zero unknown/warnings/errors");
+    const auto rep_oor = st::validate({"NEFON_VERIFY_K_MAX=17"});
+    check(rep_oor.ok() && rep_oor.warnings.size() == 1u, "NEFON_VERIFY_K_MAX=17 warns out-of-range");
     const auto rep_bad = st::validate({"NEFON_VERIFY_K_MAX=abc"});
     check(!rep_bad.ok() && rep_bad.errors.size() == 1u, "NEFON_VERIFY_K_MAX=abc errors");
     check(st::find_spec("NEFON_MTP_VERIFY_K_MAX") != nullptr, "NEFON_MTP_VERIFY_K_MAX preserved");

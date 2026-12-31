@@ -41,6 +41,7 @@
 #include "nemochonk_v4_leapstep.hpp"
 #include "nemochonk_tool_tombstone.hpp"
 #include "v4_pair_mall_policy.hpp"
+#include "nemochonk_longctx_zero_collapse.hpp"
 #if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
 namespace hf::nemochonk::v4_speed {
 void launch_w80_lc_rmsnorm_wht128(
@@ -85,6 +86,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_wss_moe.hpp"         // Wave-87 T1: WSS-MoE Wiener-Sphere 28 KiB loader & singleton-prune config
 #include "nemochonk_gdp_spectral_anchor.hpp" // Wave-88 T2: opt-in breaker-gated GDP-Spectral-Anchor loop-killer
 #include "nemochonk_tkm_mtp.hpp"           // Wave-96 T3: opt-in TKM-MTP (-0.625 MiB net VRAM, 512K-8M mirror)
+#include "nemochonk_lend_mtp.hpp"          // Wave-108: opt-in LEND-DSA-MTP real-file loader & prefill skip
 #include "nemochonk_sa_hcb_antiloop.hpp"   // Wave-96 T3: opt-in SA-HCB 3-layer anti-loop & DSA cycle-span mask
 #include "nemochonk_dsa_gumbel_scale.hpp"  // Wave-96 T3: opt-in smooth 512K->8M alpha_h(T) Gumbel-tail scaling
 #include "nemochonk_cow_prefix_arena.hpp"    // Wave-96 T4: opt-in CoW spilled-prefix reuse + dead MTP compaction + atomic NVMe spill
@@ -434,6 +436,16 @@ inline constexpr size_t kW49aBatchSlackFloorMtpBytes = 48ULL << 20;
 
 inline constexpr size_t w49a_batch_slack_floor_bytes(int batch_mtp_max_k) noexcept {
     return (batch_mtp_max_k >= 1) ? kW49aBatchSlackFloorMtpBytes : kW49aBatchSlackFloorBytes;
+}
+
+// Wave-108C: optional override via NEFON_W49A_BATCH_SLACK_FLOOR_MIB (0/unset = auto 32/48 MiB; nonzero clamped [12, 256] MiB).
+inline size_t resolve_w49a_batch_slack_floor_bytes(int batch_mtp_max_k, const char* raw_mib) noexcept {
+    if (!raw_mib || !raw_mib[0]) return w49a_batch_slack_floor_bytes(batch_mtp_max_k);
+    char* end = nullptr;
+    const long v = std::strtol(raw_mib, &end, 10);
+    if (end == raw_mib || v <= 0) return w49a_batch_slack_floor_bytes(batch_mtp_max_k);
+    const size_t clamped_mib = static_cast<size_t>(std::clamp<long>(v, 12L, 256L));
+    return clamped_mib << 20;
 }
 
 inline constexpr int resolve_mtp_topk_override(int override_env, int model_top_k) noexcept {
@@ -1560,13 +1572,26 @@ public:
     bool w49a_batch_decode_enabled() const noexcept { return w49a_batch_decode_; }
     bool non_slab_batch_ready() const noexcept {
         return w78_t3a::w49a_non_slab_batch_ready_check(
-            initialized_, w49a_batch_decode_, batch_slab_mode_, max_batch_slots_,
-            longctx_pageable_8m_active_, hot_vram_tier_active_, hot_vram_tier_tokens_,
-            slot_hot_vram_cap_, pageable_slot_cap_,
-            d_dsa_idx_k_hot_ != nullptr, d_dsa_kv_hot_ != nullptr,
-            d_dsa_idx_k_cache_ == d_dsa_idx_k_hot_, d_dsa_kv_cache_ == d_dsa_kv_hot_,
-            dsa_idx_is_host_, h_batch_pkt_ != nullptr && d_batch_pkt_ != nullptr);
+                   initialized_, w49a_batch_decode_, batch_slab_mode_, max_batch_slots_,
+                   longctx_pageable_8m_active_, hot_vram_tier_active_, hot_vram_tier_tokens_,
+                   slot_hot_vram_cap_, pageable_slot_cap_,
+                   d_dsa_idx_k_hot_ != nullptr, d_dsa_kv_hot_ != nullptr,
+                   d_dsa_idx_k_cache_ == d_dsa_idx_k_hot_, d_dsa_kv_cache_ == d_dsa_kv_hot_,
+                   dsa_idx_is_host_, h_batch_pkt_ != nullptr && d_batch_pkt_ != nullptr) ||
+               (initialized_ && w49a_batch_spilled_host_active());
     }
+    // W108-E (P0-2): true when a spilled W49A 2-tier engine can safely re-arm Hot-VRAM
+    // for an idle <slot_hot_vram_cap batch request instead of staying stuck solo forever.
+    bool can_rearm_hot_vram_for_batch(size_t needed_tokens) const noexcept {
+        return initialized_ && w49a_batch_decode_ && !batch_slab_mode_ &&
+               max_batch_slots_ >= 2 && max_batch_slots_ <= w78_t3a::kW49aBatchMaxSlots &&
+               longctx_pageable_8m_active_ && !hot_vram_tier_active_ && hot_vram_tier_spilled_ &&
+               hot_vram_tier_tokens_ > 0 && slot_hot_vram_cap_ > 0 && pageable_slot_cap_ > 0 &&
+               d_dsa_idx_k_hot_ != nullptr && h_dsa_kv_hot_ != nullptr && d_dsa_kv_hot_ != nullptr &&
+               h_batch_pkt_ != nullptr && d_batch_pkt_ != nullptr &&
+               needed_tokens >= 2u && needed_tokens <= static_cast<size_t>(slot_hot_vram_cap_);
+    }
+    bool try_rearm_hot_vram_for_batch(size_t needed_tokens);
     bool batch_decensor_per_row_supported() const noexcept { return true; }
     int slot_slab_cap() const noexcept { return slot_slab_cap_; }
     int slot_hot_vram_cap() const noexcept { return slot_hot_vram_cap_; }
@@ -1576,9 +1601,36 @@ public:
     int batch_unlocked_slot_cap() const noexcept { return batch_unlocked_slot_cap_; }
     bool batch_hugepage_partition_ok() const noexcept { return batch_hugepage_partition_ok_; }
     bool batch_host_2mib_spill_ready() const noexcept {
-        return batch_hugepage_and_unlock_ && batch_hugepage_partition_ok_ &&
+        return (batch_hugepage_and_unlock_ || pro7_b4_multi_slot_enabled_) &&
+               batch_hugepage_partition_ok_ &&
                d_dsa_kv_pageable_ != nullptr && d_dsa_idx_k_pageable_ != nullptr &&
                pageable_slot_cap_ > 0;
+    }
+    bool pro7_b4_multi_slot_enabled() const noexcept { return pro7_b4_multi_slot_enabled_; }
+    bool pro7_b4_multi_slot_active() const noexcept {
+        return pro7_b4_multi_slot_enabled_ && pro7_ipc_connected() &&
+               pro7_client_.supports_multi_slot() &&
+               pro7_client_.num_slots() >= static_cast<uint32_t>(std::max(1, max_batch_slots_)) &&
+               pro7_client_.slot_stride() > 0ull;
+    }
+    bool pro7_prefill_dsa_offload_enabled() const noexcept { return pro7_prefill_dsa_offload_enabled_; }
+    bool pro7_rolm_lend_rpc_enabled() const noexcept { return pro7_rolm_lend_rpc_enabled_; }
+    int batch_effective_max_slot_cap() const noexcept {
+        pro7_ipc::BatchSlotEffectiveCapInput in{};
+        in.batch_slab_mode = batch_slab_mode_;
+        in.w49a_batch_hot_active = w49a_batch_hot_active();
+        in.w49a_batch_spilled_active = w49a_batch_spilled_host_active();
+        in.batch_host_2mib_spill_ready = batch_host_2mib_spill_ready();
+        in.batch_hugepage_and_unlock = batch_hugepage_and_unlock_;
+        in.pro7_b4_multi_slot_active = pro7_b4_multi_slot_active();
+        in.slot_slab_cap = slot_slab_cap_;
+        in.slot_hot_vram_cap = slot_hot_vram_cap_;
+        in.slot_suffix_cap = slot_suffix_cap_;
+        in.pageable_slot_cap = pageable_slot_cap_;
+        in.batch_unlocked_slot_cap = batch_unlocked_slot_cap_;
+        in.pro7_slot_stride = pro7_client_.slot_stride();
+        in.needed_end = 0;
+        return pro7_ipc::resolve_batch_effective_slot_cap(in).max_admissible_cap;
     }
     uint64_t batch_multislot_host_spills() const noexcept { return batch_multislot_host_spills_; }
     uint64_t batch_spill_backpressure_count() const noexcept { return batch_spill_backpressure_count_; }
@@ -1590,6 +1642,7 @@ public:
     void set_batch_slot_phase(int slot, uint8_t phase);
     void set_batch_slot_decensor_think(int slot, bool in_think);
     void set_batch_slot_v4_skip(int slot, bool skip);
+    void set_batch_slot_stop_tok(int slot, int32_t stop_tok);
     // Wave-107 T1: per-slot mid-generation cue/clock append & transactional GDP3 tool-peek snapshot.
     struct BatchSlotToolPeekSnap {
         bool active = false;
@@ -1709,6 +1762,11 @@ public:
         return (gdp_ring_slots_ > 1)
             ? std::min({verify_k_max_, MAX_SPEC_K, gdp_ring_slots_ - 1, buf_k})
             : 0;
+    }
+    int max_verify_m_cap() const noexcept {
+        const int cap_k = verify_capacity();
+        if (cap_k <= 0 || verify_buf_rows_ <= 1) return 0;
+        return std::min({MAX_SPEC_K + 1, verify_buf_rows_, cap_k + 1});
     }
     int max_chunk() const noexcept { return max_chunk_; }
     static int resolve_runtime_max_spec_k(const char* max_spec_env = nullptr,
@@ -2548,6 +2606,11 @@ public:
                d_mtp_mirror_pos_ != nullptr &&
                d_mtp_kv_pageable_ != nullptr;
     }
+    bool lend_mtp_active() const noexcept {
+        return lend_mtp_near_window_ > 0 && !batch_slab_mode_ && !in_guest_mode_;
+    }
+    int lend_mtp_near_window() const noexcept { return lend_mtp_near_window_; }
+    const lend_mtp::LendMtpOverlay& lend_mtp_overlay() const noexcept { return lend_mtp_overlay_; }
     uint64_t tkm_mirror_gather_calls() const noexcept { return tkm_mirror_gather_calls_; }
     bool dsa_gumbel_alpha_scale_enabled() const noexcept { return dsa_gumbel_alpha_scale_enabled_; }
     float dsa_gumbel_beta() const noexcept { return dsa_gumbel_beta_; }
@@ -3267,6 +3330,7 @@ private:
     void populate_mtp_kv_batch(const int64_t* tokens, const float* d_h_prev, int count, int start_kv_pos);
     void mtp_advance_cursor(int delta) noexcept;
     int mtp_prefill_sink_end() const noexcept {
+        if (lend_mtp_active()) return 0;
         if (mtp_window_tokens_ > 0 || batch_slab_mode_ || in_guest_mode_) return 0;
         if (mtp_kv_is_ring() && dig_mtp_active() && mtp_dig_sink_ > 0 && mtp_dig_sink_ < mtp_dig_window_) {
             return mtp_dig_sink_;
@@ -3276,6 +3340,9 @@ private:
     int mtp_prefill_skip_before(int end) const noexcept {
         if (end < 0) return 0;
         if (tkm_mtp_active()) return 0;
+        if (lend_mtp_active()) {
+            return lend_mtp::lend_prefill_skip_before(end, lend_mtp_near_window_);
+        }
         if (mtp_window_tokens_ > 0) {
             return std::max(0, end - 1 - mtp_window_tokens_);
         }
@@ -3294,7 +3361,8 @@ private:
     void sync_decensor_think_mode_from_history();
     void restore_committed_verify_phase(int n_acc, const int64_t* toks);
     void stage_runtime_lora_think_flags(
-        const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok = -1);
+        const int64_t* tokens, int M, bool save_spec_hist, int64_t peek_next_tok = -1,
+        bool is_prefill = false);
     void sync_gdp_ring_slot_to_device();
     void commit_gdp_wy_shadow_verify(int old_slot, int M, int accept_count);
     void commit_gdp_deltalog_verify(int M, int n_acc);
@@ -3660,8 +3728,15 @@ private:
         apply_runtime_lora_if_targeted(slot_v, x, y_v, M, in_dim, out_v, stride_v);
     }
     void recompute_combined_lora_hash_locked() noexcept {
+        const Hash128 eff_slot2_hash =
+            zero_qkv::should_exclude_slot2_from_prefix_hash(
+                lora_answer_decode_only_enabled_,
+                active_runtime_lora_idx_ == 0,
+                active_runtime_lora_phase_gate_ == LoRAPhaseGate::AnswerOnly)
+                ? Hash128{}
+                : slot2_active_hash_;
         active_runtime_lora_hash_ = combine_3slot_adapter_hash(
-            slot0_content_hash_, slot0_alpha_, slot1_hash_, slot2_active_hash_);
+            slot0_content_hash_, slot0_alpha_, slot1_hash_, eff_slot2_hash);
     }
     float* current_gdp_state() const noexcept {
         return d_gdp_state_ ? (d_gdp_state_ + size_t(gdp_ring_slot_) * gdp_state_elems_) : nullptr;
@@ -3709,6 +3784,7 @@ private:
     void consume_gdp_spectral_anchor_steps(int committed_tokens) noexcept;
     // Wave-96 T3 helpers (zero allocation when default OFF).
     void init_tkm_mtp_if_enabled(int max_seq_len);
+    void init_lend_mtp_if_enabled();
     void release_tkm_mtp() noexcept;
     void init_hsr_and_ak5_if_enabled();
     void release_hsr_and_ak5() noexcept;
@@ -3719,7 +3795,14 @@ private:
     bool pro7_stream_prefill_ = false;
     int pro7_stream_min_tokens_ = -1;  // NEFON_PRO7_STREAM_MIN_TOKENS (-1: follow pro7_effective_min_pos())
     int pro7_effective_min_pos() const noexcept {
-        return pro7_ipc::effective_min_pos(pro7_min_pos_, hot_vram_tier_tokens_, kv_mirror_.rows(), cfg_.dsa_topk);
+        const bool native_whole_ready =
+            !batch_slab_mode_ &&
+            (d_dsa_kv_pageable_ != nullptr) &&
+            (d_dsa_idx_k_pageable_ != nullptr) &&
+            !dsa_mqa_cpu_avx512_explicit_;
+        return longctx_w108h::resolve_pro7_effective_min_pos(
+            pro7_min_pos_, hot_vram_tier_tokens_, kv_mirror_.rows(), cfg_.dsa_topk,
+            native_whole_ready, pro7_native_auto_min_pos_);
     }
     bool pro7_remote(int end) const noexcept {
         return pro7_ipc_connected() && end > pro7_effective_min_pos() &&
@@ -3737,15 +3820,35 @@ private:
     void pro7_join_upload() noexcept;
     void init_pro7_dual_gpu_if_enabled() noexcept;
     void release_pro7_dual_gpu() noexcept;
+    bool pro7_maybe_reconnect_on_reset() noexcept;
     void pro7_sync_truncate_if_needed(int target_pos) noexcept;
+    void pro7_sync_truncate_slot_if_needed(int slot, int target_pos) noexcept;
     bool pro7_sync_append_layer_rows(
         int qo, uint32_t start_pos, uint32_t count,
-        const uint8_t* h_kv_layer, const uint8_t* h_idx_layer) noexcept;
+        const uint8_t* h_kv_layer, const uint8_t* h_idx_layer,
+        uint32_t slot_id = 0u) noexcept;
     bool pro7_try_attend_and_merge_decode_layer(
         int qo, int M, int past_len, int remote_end, bool dsa_read_only,
         const uint8_t* h_kv_layer, const uint8_t* h_idx_layer,
         int hot_prefix_end,
+        float* out_o_f32, float* out_lse_f32,
+        bool rolm_stash_topk = false,
+        bool rolm_reuse_stash = false,
+        bool reuse_m1_q_idx = false) noexcept;
+    bool pro7_try_attend_batch_slots_layer(
+        int qo, int idx_o, int M, bool dsa_read_only,
+        const uint8_t* h_kv_base, const uint8_t* h_idx_base,
+        size_t slot_phys_stride,
+        bool use_native_2mib) noexcept;
+    bool pro7_try_attend_prefill_chunk_layer(
+        int qo, int M, int past_len, int total_pos, bool dsa_read_only,
+        const uint8_t* h_kv_layer, const uint8_t* h_idx_layer,
+        int hot_prefix_end,
         float* out_o_f32, float* out_lse_f32) noexcept;
+    bool pro7_try_attend_lend_donor_far(
+        int slot_id, int donor_qo, int M, uint32_t far_end_excl,
+        const float* d_q_ptr, float* out_o_f32, float* out_lse_f32) noexcept;
+    int ensure_w49a_batch_slot_capacity(int needed_end);
     void ak5_maybe_capture_snapshot(int32_t prev_pos, int32_t new_pos) noexcept;
     void consume_dsa_cycle_span_mask_steps(int committed_tokens) noexcept;
     void maybe_update_dsa_gumbel_alpha(int total_pos) noexcept;
@@ -3913,7 +4016,10 @@ private:
     void save_prefix_boundaries(
         int old_pos, int new_pos, int ring_base_slot = -1, CkptKind kind = CkptKind::Prompt,
         bool capture_state = true);
-    bool save_prefix_boundaries_deferred_async(int old_pos, int new_pos);
+    bool save_prefix_boundaries_deferred_async(
+        int old_pos, int new_pos,
+        std::shared_ptr<std::vector<uint8_t>> extra_state = nullptr);
+    bool queue_async_prefix_state_stage(int ring_slot);
     void join_deferred_ladder() noexcept;
     void save_prefix_state_at_slot(
         const Hash128& h, int prefix_len, int ring_slot, CkptKind kind = CkptKind::Prompt,
@@ -3996,7 +4102,7 @@ private:
         }
         out_pair_diff = pair_diff;
         const bool fixed_ok = slot0_qkv_leak_free_ && slot1_qkv_leak_free_;
-        const auto dec = zero_qkv::evaluate_hotswap_pair(
+        const auto dec = zero_qkv::evaluate_hotswap_pair_for_depths(
             runtime_lora_zero_qkv_certs_[size_t(owner_idx)],
             runtime_lora_zero_qkv_certs_[size_t(target_idx)],
             owner_v4_depth, cur_v4_depth,
@@ -4104,6 +4210,8 @@ private:
     Hash128 zero_qkv_owner_prefix_state_{};
     uint64_t zero_qkv_owner_v4_class_id_u64_ = 0ULL;
     int zero_qkv_owner_v4_depth_ = 1;
+    bool lora_answer_decode_only_enabled_ = false; // NEFON_LORA_ANSWER_DECODE_ONLY (W108-E P0-1)
+    bool in_prefill_eval_ = false;                // true inside eval_prefill_impl()
     bool zero_qkv_last_swap_preserved_kv_ = false;
     size_t zero_qkv_last_swap_preserved_tokens_ = 0;
     uint64_t zero_qkv_hotswap_hits_ = 0;
@@ -4247,6 +4355,25 @@ private:
                d_dsa_idx_k_hot_ != nullptr && d_dsa_kv_hot_ != nullptr &&
                d_dsa_idx_k_cache_ == d_dsa_idx_k_hot_ && d_dsa_kv_cache_ == d_dsa_kv_hot_ &&
                !dsa_idx_is_host_;
+    }
+    // Wave-108-A live P0 fix: once W49A multi-slot hot tier spills into disjoint 2-MiB host partitions,
+    // keep B=4 batching active (eliminates non_batch_reason=pageable_8m_no_nonslab_batch after >16K/65K spill!).
+    inline bool w49a_batch_spilled_host_active() const noexcept {
+        return w49a_batch_decode_ && !batch_slab_mode_ &&
+               max_batch_slots_ >= 2 && max_batch_slots_ <= w78_t3a::kW49aBatchMaxSlots &&
+               longctx_pageable_8m_active_ && !hot_vram_tier_active_ && hot_vram_tier_spilled_ &&
+               batch_host_2mib_spill_ready() &&
+               h_dsa_kv_pageable_ != nullptr && h_dsa_idx_k_pageable_ != nullptr &&
+               h_batch_pkt_ != nullptr && d_batch_pkt_ != nullptr;
+    }
+    inline bool w49a_batch_disjoint_active() const noexcept {
+        return w49a_batch_hot_active() || w49a_batch_spilled_host_active();
+    }
+    inline int batch_active_slot_phys_stride() const noexcept {
+        if (batch_slab_mode_) return slot_slab_cap_;
+        if (w49a_batch_hot_active()) return slot_hot_vram_cap_;
+        if (w49a_batch_spilled_host_active()) return pageable_slot_cap_;
+        return slot_suffix_cap_;
     }
     BatchDecodePacket* h_batch_pkt_ = nullptr;
     BatchDecodePacket* d_batch_pkt_ = nullptr;
@@ -4445,6 +4572,14 @@ private:
     size_t   dsa_idx_k_pageable_layer_bytes_ = 0;
     uint64_t hot_tier_spill_count_ = 0;
     double   hot_tier_last_spill_ms_ = 0.0;
+    // W108-E (P0-4): Host-side V4 m=1 -> m=2/m=3 top-K reuse stash for unpinned pageable_8m CPU path.
+    bool                 v4_m2_cpu_topk_valid_ = false;
+    int                  v4_m2_cpu_stash_qo_ = -1;
+    int                  v4_m2_cpu_stash_m_ = 0;
+    int                  v4_m2_cpu_stash_past_len_ = -1;
+    int                  v4_m2_cpu_stash_topk_cap_ = 0;
+    std::vector<int32_t> h_v4_m2_cpu_topk_;
+    std::vector<int32_t> h_v4_m2_cpu_counts_;
 
     inline bool pageable_8m_runtime_active() const noexcept {
         return longctx_pageable_8m_active_ && !hot_vram_tier_active_;
@@ -4521,6 +4656,8 @@ private:
     bool p1c_idx_slab_hot_alias_enabled_ = false;     // NEFON_IDX_VRAM_SLAB_HOT_ALIAS (default 0)
     bool dsa_auto_unique_stage_ = true;               // NEFON_DSA_AUTO_UNIQUE_STAGE (default 1)
     bool w51_ladder_async_ = true;                    // NEFON_PREFIX_LADDER_ASYNC (default 1)
+    bool prefix_snap_async_short_ = false;            // Wave-108: NEFON_PREFIX_SNAP_ASYNC_SHORT (default 0)
+    int  prefix_snap_async_short_max_ = 1024;         // Wave-108: NEFON_PREFIX_SNAP_ASYNC_SHORT_MAX (default 1024)
     int p1c_slab_owner_idx_o_ = -1;
     int p1c_slab_owner_rows_ = 0;
     uint64_t p1c_slab_owner_row_offset_ = 0;
@@ -4719,6 +4856,22 @@ private:
     bool                  prefill_gpu_pinned_kv_gather_ = false;
     bool                  prefill_gpu_pinned_kv_gather_logged_ = false;
     bool                  prefill_gpu_pinned_kv_gather_fallback_logged_ = false;
+    // Wave-108H: Long-Context Zero-Collapse state (0 B extra VRAM).
+    bool                  w49a_native_pin_coexist_ = true;
+    bool                  p1c_auto_hot_alias_with_remirror_ = true;
+    bool                  p1c_hot_alias_env_forced_off_ = false;
+    bool                  p1c_hot_alias_dirtied_dual_zone_ = false;
+    int                   pro7_native_auto_min_pos_ = longctx_w108h::kDefaultPro7NativeWholeGraphFloor;
+    uint64_t              forward_chunk_seq_id_ = 0;
+    struct Pro7V4M1QueryStash {
+        uint64_t seq_id = 0;
+        int past_len = -1;
+        int m = 0;
+        std::vector<float> q_idx;
+        std::vector<float> w_proj;
+    };
+    std::array<Pro7V4M1QueryStash, 8> pro7_v4_m1_q_stash_{};
+    void maybe_remirror_dual_zone_before_decode(int M);
     int                   w85_box64_num_layers_ = 0;
     int                   w85_box64_max_blocks_ = 0;
     int                   w85_box64_max_slabs_ = 0;
@@ -4738,9 +4891,28 @@ private:
     std::vector<int32_t>  h_w85_box64_tile_active_count_;
     std::vector<int32_t>  w85_box64_bypass_until_pos_;
     std::vector<int32_t>  w85_box64_probe_done_pos_;
+    // W108-F: Pinned host probe buffers + per-layer events (0 blocking cudaStreamSynchronize).
+    int32_t*              h_w85_box64_pinned_tile_active_count_ = nullptr;
+    uint8_t*              h_w85_box64_pinned_slab_mask_ = nullptr;
+    std::vector<int32_t>  h_w85_box64_probe_tile_cap_;
+    std::vector<cudaEvent_t> ev_w85_box64_mode_a_;
+    std::vector<cudaEvent_t> ev_w85_box64_slab_;
+    std::vector<uint8_t>  w85_box64_mode_a_inflight_;
+    std::vector<uint64_t> w85_box64_mode_a_probe_gen_;
+    std::vector<int32_t>  w85_box64_mode_a_probe_pos_;
+    std::vector<int32_t>  w85_box64_mode_a_probe_tiles_;
+    std::vector<int64_t>  w85_box64_mode_a_probe_possible_;
+    std::vector<uint8_t>  w85_box64_slab_inflight_;
+    std::vector<uint64_t> w85_box64_slab_probe_gen_;
+    std::vector<int32_t>  w85_box64_slab_probe_pos_;
+    std::vector<int32_t>  w85_box64_slab_probe_slabs_;
+    std::vector<uint32_t> w85_box64_slab_probe_vslab_rows_;
+    std::vector<uint8_t>  w85_box64_slab_confirmed_;
+    uint64_t              w85_box64_state_gen_ = 1ULL;
     bool                  w85_box64_mode_a_logged_ = false;
     bool                  w85_box64_mode_a_bypass_logged_ = false;
     bool                  w85_box64_mode_b_logged_ = false;
+    bool                  w85_box64_mode_b_bypass_logged_ = false;
     bool                  w85_box64_ring_logged_ = false;
     // Wave-96 T4: opt-in Super4096-VRAM (<= 16 MiB @ 8M) 2-level coarse indexer (default OFF).
     bool                  dsa_super4096_8m_enabled_ = false;
@@ -4751,6 +4923,8 @@ private:
     void init_w85_prefill_box64_buffers();
     void release_w85_prefill_box64_buffers() noexcept;
     void reset_w85_prefill_box64_state() noexcept;
+    void poll_w85_box64_mode_a_probe(int idx_o) noexcept;
+    void poll_w85_box64_slab_probe(int idx_o) noexcept;
     bool ensure_w85_box64_built(
         const uint8_t* idx_k_cache,
         const uint8_t* dz_hot_ptr,
@@ -5213,6 +5387,10 @@ private:
     bool decensor_in_think_ = false;
     bool batch_slot_decensor_think_[MAX_BATCH_SLOTS] = {};
     bool batch_slot_v4_skip_[MAX_BATCH_SLOTS] = {};
+    int32_t batch_slot_stop_tok_[MAX_BATCH_SLOTS];
+    int32_t* d_batch_slot_stop_toks_ = nullptr; // [MAX_BATCH_SLOTS] outside arena_ (Wave-108C)
+    int32_t* h_batch_slot_stop_toks_ = nullptr; // [MAX_BATCH_SLOTS] pinned
+    bool batch_slot_stop_toks_dirty_ = false;
     const float* active_decensor_row_mode_s_ = nullptr;
     int active_decensor_row_mode_stride_ = 0;
     int64_t think_open_id_ = 34;
@@ -5661,6 +5839,7 @@ private:
     uint32_t* d_gdp_gate_done_tmp_ = nullptr;
     size_t gdp_gate_sq_bytes_ = 0;
     size_t gdp_gate_done_bytes_ = 0;
+    int gdp_gate_max_m_ = 0; // W108-G: allocated row capacity (8 at default K_MAX=3, up to 16 at K_MAX=15)
     int router_moe_plan_fuse_mode_ = 0; // 0=off, 1=router+plan, 2=router+plan+WHT128 prerot
 
     // ---- Wave-87 T1 (WSS-MoE): outside-arena 28 KiB phi (+ optional 28 KiB nu) & singleton prune cfg ----
@@ -5684,6 +5863,9 @@ private:
 
     // ---- Wave-96 T3: opt-in TKM-MTP (-0.625 MiB net VRAM), SA-HCB cycle mask, Gumbel alpha_h(T) ----
     bool tkm_mtp_enabled_ = false;
+    int lend_mtp_near_window_ = 0;
+    bool lend_mtp_loaded_ = false;
+    lend_mtp::LendMtpOverlay lend_mtp_overlay_{};
     hf::nemochonk::hugepage_pin::HugePagePinnedPool mtp_tkm_hugepage_pool_;
     uint8_t* h_mtp_kv_pageable_ = nullptr;
     uint8_t* d_mtp_kv_pageable_ = nullptr;
@@ -5772,12 +5954,21 @@ private:
     cudaEvent_t                                 ev_ak5_d2h_done_ = nullptr;
     hf::nemochonk::ak5::Ak5Gdp3SnapshotRing     ak5_ring_{};
 
-    // ---- Wave-98 T2: opt-in Pro VII Phase-B POSIX shm IPC client (default OFF) ----
+    // ---- Wave-98 T2 + Wave-108-A: opt-in Pro VII Phase-B POSIX shm IPC client (default OFF) ----
     bool                                                  pro7_dual_gpu_enabled_ = false;
+    bool                                                  pro7_b4_multi_slot_enabled_ = false;
+    bool                                                  pro7_prefill_dsa_offload_enabled_ = false;
+    bool                                                  pro7_rolm_lend_rpc_enabled_ = false;
+    bool                                                  pro7_needs_reconnect_ = false;
     std::string                                           pro7_shm_name_;
     uint32_t                                              pro7_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultTimeoutMs;
+    uint32_t                                              pro7_append_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultAppendTimeoutMs;
     hf::nemochonk::pro7_ipc::Pro7IpcClient                pro7_client_{};
     std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>    pro7_synced_rows_{};
+    std::array<std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>, hf::pro7_sidecar::kMaxPro7Slots>
+                                                          pro7_slot_synced_rows_{};
+    std::array<std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>, hf::pro7_sidecar::kMaxPro7Slots>
+                                                          pro7_slot_stash_gen_{};
     std::vector<float>                                    pro7_h_q_attn_;
     std::vector<float>                                    pro7_h_q_idx_;
     std::vector<float>                                    pro7_h_w_proj_;
@@ -6232,8 +6423,9 @@ private:
     void* d_v4_lc_mcta_scratch_ = nullptr;   // W106-T10: ~27 KiB LC-DMoE multi-CTA scratch (only when NEFON_V4_BRIDGES_MULTICTA=1)
     size_t v4_lc_mcta_scratch_bytes_ = 0;
     int32_t* d_v4_gate_done_ = nullptr;      // [1] lock-free last-CTA arrival counter for W80 M-shared gate
-    float* d_v4_gate_scalars_ = nullptr;     // [8, 4] FP32 (128 B outside arena_)
-    float* h_v4_gate_scalars_pinned_ = nullptr; // [8, 4] FP32 pinned host staging
+    float* d_v4_gate_scalars_ = nullptr;     // [v4_gate_scalars_cap_rows_, 4] FP32 (128 B @ M<=8, 256 B @ M<=16 outside arena_)
+    float* h_v4_gate_scalars_pinned_ = nullptr; // [v4_gate_scalars_cap_rows_, 4] FP32 pinned host staging
+    int v4_gate_scalars_cap_rows_ = 0;       // W108-G: allocated row cap (max(8, verify_buf_rows_))
     float v4_prev_draft_probs_[8] = {};      // causal per-draft-step top-1 probs from previous draft
     int v4_prev_draft_prob_count_ = 0;
     float v4_prev_draft_entropies_[8] = {};  // Wave-96: exact Shannon entropy H_DH20K per draft step
