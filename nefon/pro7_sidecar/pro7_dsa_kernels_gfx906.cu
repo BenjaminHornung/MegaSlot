@@ -590,6 +590,15 @@ __device__ __forceinline__ void pro7_load_kv4_lane(
 
 // Deadlock-free monotonic sense-counting cooperative grid barrier (gridDim.x <= 60).
 // Zero counter clearing -> zero late-wakeup overwrite race; signed delta handles 2^32 wrap.
+__device__ __forceinline__ void pro7_inv_l1_and_scache() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Vega20 (gfx906): buffer_wbinvl1 invalidates ALL vector L1 (TCP) lines;
+    // s_dcache_inv invalidates ALL scalar L1 (sL1D / SMEM K$) lines so uniform
+    // scalar loads of d_cur_cmd, cmd_slots, d_num_slots, d_slot_stride never go stale!
+    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n\tbuffer_wbinvl1\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ void pro7_grid_barrier(uint32_t* d_bar_cnt, uint32_t& local_gen) noexcept {
     __syncthreads();
     __threadfence_system();
@@ -602,11 +611,8 @@ __device__ __forceinline__ void pro7_grid_barrier(uint32_t* d_bar_cnt, uint32_t&
             if (++spins > 16u) pro7_sleep_1();
         }
     }
-#if defined(__HIP_DEVICE_COMPILE__)
-    // Vega20 (gfx906) fix: invalidate ALL L1 TCP lines (including non-volatile global reads of
-    // d_scores, d_hist, d_topk_*, d_split_*, k4v2, idx_i4), not just volatile/glc lines.
-    asm volatile("s_waitcnt vmcnt(0)\n\tbuffer_wbinvl1" ::: "memory");
-#endif
+    __syncthreads();
+    pro7_inv_l1_and_scache();
     __syncthreads();
 }
 
@@ -1788,6 +1794,7 @@ __device__ __attribute__((noinline)) uint32_t pro7_poll_one_step(Pro7SharedScrat
                 if (++spins >= 64u) { pro7_sleep_2(); spins = 0u; }
             }
             if (!stopped && pro7_sys_load_u64_acq(&mb->gpu_cmd_tail) != cmd_head) {
+                pro7_inv_l1_and_scache();
                 const uint64_t slot = cmd_head & 63ull;
                 const Pro7CmdDesc* src = &mb->cmd_slots[slot];
                 uint64_t* dst64 = reinterpret_cast<uint64_t*>(vst->d_cur_cmd);
@@ -1808,6 +1815,9 @@ __device__ __attribute__((noinline)) uint32_t pro7_poll_one_step(Pro7SharedScrat
                 if (++spins >= 64u) { pro7_sleep_1(); spins = 0u; }
             }
         }
+        // Ensure waves 1..3 wait for wave 0's d_epoch wake-up BEFORE invalidating vL1D + sL1D!
+        __syncthreads();
+        pro7_inv_l1_and_scache();
         if (threadIdx.x == 0u) {
             sh.ctx.my_epoch = my_epoch + 1ull;
             sh.ctx.status = static_cast<uint32_t>(Pro7Status::Ok);
