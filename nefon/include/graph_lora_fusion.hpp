@@ -145,7 +145,8 @@ inline bool still_needed(const std::vector<PlanItem>& items, size_t p, const Reg
     for (size_t j = p + 1; j < items.size(); ++j) {
         if (!items[j].known && items[j].acc.empty()) return true;
         for (const Access& x : items[j].acc) {
-            if (x.write || x.r.lo != r.lo || x.at >= hi) continue;
+            // Wave-106 Track 9: match by pointer address in [r.lo, hi) so narrowed non-base reads are never skipped.
+            if (x.write || x.at < r.lo || x.at >= hi) continue;
             bool newer = false;
             for (size_t k = j; k-- > p && !newer;)
                 for (const Access& w : items[k].acc) newer = newer || (w.write && w.at == x.at);

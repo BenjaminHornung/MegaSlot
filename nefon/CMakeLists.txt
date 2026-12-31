@@ -2511,6 +2511,63 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w100_prefill_walls_sdma_cpu COMMAND test_w100_prefill_walls_sdma_cpu)
 
+    # CPU-only: Wave-106 prefill fixes (Pro VII async stream upload, v4 tail snap align, 72 MiB MoE scratch).
+    add_executable(test_w106_prefill_fixes_cpu tests/test_w106_prefill_fixes_cpu.cpp)
+    target_include_directories(test_w106_prefill_fixes_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
+    target_link_libraries(test_w106_prefill_fixes_cpu PRIVATE Threads::Threads rt)
+    add_test(NAME test_w106_prefill_fixes_cpu COMMAND test_w106_prefill_fixes_cpu)
+
+    # CPU-only: Wave-106 Track 4 (:answer LoRA MQA_VRAM_STAGE gate, trailing [/INST] split, pageable-8M unlocks).
+    add_executable(test_w106_t4_lora_pageable_cpu tests/test_w106_t4_lora_pageable_cpu.cpp)
+    target_include_directories(test_w106_t4_lora_pageable_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w106_t4_lora_pageable_cpu COMMAND test_w106_t4_lora_pageable_cpu)
+
+    # CPU-only: Wave-106 Track 6 (persistent-mode [TOOL_CALLS] 1-token peek).
+    add_executable(test_w106_t6_persistent_tool_peek_cpu tests/test_w106_t6_persistent_tool_peek_cpu.cpp)
+    target_link_libraries(test_w106_t6_persistent_tool_peek_cpu PRIVATE nefon_core Threads::Threads)
+    target_include_directories(test_w106_t6_persistent_tool_peek_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w106_t6_persistent_tool_peek_cpu COMMAND test_w106_t6_persistent_tool_peek_cpu)
+
+    # CPU-only: Wave-106 Track 9 (graph trunk scratch narrow + graph_lora_fusion bugfix).
+    add_executable(test_w106_t9_barrier_compress_cpu tests/test_w106_t9_barrier_compress_cpu.cpp)
+    target_include_directories(test_w106_t9_barrier_compress_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w106_t9_barrier_compress_cpu COMMAND test_w106_t9_barrier_compress_cpu)
+
+    # CPU-only: Wave-106 Track 10 (V4 multi-CTA bridges + MALL shexp reuse).
+    add_executable(test_w106_t10_v4_multicta_mall_cpu tests/test_w106_t10_v4_multicta_mall_cpu.cpp)
+    target_include_directories(test_w106_t10_v4_multicta_mall_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w106_t10_v4_multicta_mall_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w106_t10_v4_multicta_mall_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w106_t10_v4_multicta_mall_cpu PRIVATE hip::host)
+    endif()
+    add_test(NAME test_w106_t10_v4_multicta_mall_cpu COMMAND test_w106_t10_v4_multicta_mall_cpu)
+
+    # CPU-only: Wave-106 Track 11 (sticky auto-LoRA router, tool-safe :answer phase, 450-MemCards BM25 injector).
+    add_executable(test_w106_t11_auto_lora_memcards_cpu tests/test_w106_t11_auto_lora_memcards_cpu.cpp)
+    target_include_directories(test_w106_t11_auto_lora_memcards_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w106_t11_auto_lora_memcards_cpu COMMAND test_w106_t11_auto_lora_memcards_cpu)
+
+    # CPU-only: Wave-106 Track 12 (SSE queue keepalive + WS-normalized content loop breaker).
+    add_executable(test_w106_t12_sse_keepalive_loop_cpu tests/test_w106_t12_sse_keepalive_loop_cpu.cpp)
+    target_link_libraries(test_w106_t12_sse_keepalive_loop_cpu PRIVATE nefon_core Threads::Threads)
+    target_include_directories(test_w106_t12_sse_keepalive_loop_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w106_t12_sse_keepalive_loop_cpu COMMAND test_w106_t12_sse_keepalive_loop_cpu)
+
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
     target_link_libraries(test_http_listen_burst_cpu PRIVATE nefon_core Threads::Threads)

@@ -16,7 +16,27 @@ struct RuntimeLoRAState {
     constexpr bool has_effective_runtime_lora() const noexcept {
         return slot0 || slot1 || has_active_runtime_lora();
     }
+    constexpr bool is_effective_for_batch(bool lora_batch_active, bool in_v4_micro_m2 = false) const noexcept {
+        return !in_v4_micro_m2 && (slot0 || slot1 || (loaded && lora_batch_active));
+    }
 };
+
+// Bulk VRAM stage eligibility shared by NemoChonkEngine::mqa_vram_stage_eligible()
+// and standalone CPU tests (0 B extra VRAM: stages visible K4V2 rows into idle d_scratch_bf16_).
+inline constexpr bool mqa_vram_stage_eligible_policy(
+    int env_val, bool kv_is_host, bool pageable_8m, int m_rows, bool sparse,
+    bool have_stage, bool prefetch_active, bool capturing,
+    size_t visible_end_rows, size_t row_bytes, size_t stage_cap_bytes,
+    bool kv_native_pool = false, bool runtime_lora_active = false) noexcept {
+    const bool pool_ok = !pageable_8m || kv_native_pool;
+    const bool on = (env_val == 1) || (env_val < 0 && kv_is_host && pool_ok);
+    if (!on || !kv_is_host || !pool_ok || m_rows < 16 || !sparse ||
+        !have_stage || prefetch_active || capturing || runtime_lora_active) {
+        return false;
+    }
+    if (row_bytes == 0 || visible_end_rows == 0) return false;
+    return visible_end_rows <= stage_cap_bytes / row_bytes;
+}
 
 inline constexpr bool should_bypass_hetero_for_solo(
     bool bypass_enabled, size_t hetero_active, size_t hetero_pending, size_t in_flight_reqs) noexcept {

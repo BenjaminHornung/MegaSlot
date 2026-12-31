@@ -477,7 +477,7 @@ constexpr WoHoistPlan plan_wo_hoist(const WoHoistInput& in) noexcept {
         p.stash_bytes > kMaxWoStashBytes || p.stash_off < min_stash_off ||
         p.y_wo_bytes > p.stash_off || sc_plus_log > p.stash_off ||
         in.has_wo_lora_wide || in.audit_enabled || in.kv_prefetch_active ||
-        in.pageable_8m_active || in.cpu_mqa_active || in.dsa_idx_cpu_avx512 ||
+        (!in.is_gdp && in.pageable_8m_active) || in.cpu_mqa_active || in.dsa_idx_cpu_avx512 ||
         in.dsa_stride_kv != 0 ||
         !in.wo_is_exl3 || !in.wo_has_suh_svh ||
         (in.wo_in_dim & 127) != 0 || (in.h & 127) != 0 ||

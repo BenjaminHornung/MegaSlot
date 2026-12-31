@@ -34,8 +34,16 @@ static void test_names() {
     CHECK(role(p + "<4, 8, true, false, true, true, false, true, 4>" + other) == TailRole::None, "another parameter list");
     CHECK(role("void hf::exl3_multi_splitk_f32_lds_kernel<8, false, 4, true, true, 4>" + kProj) == TailRole::None, "another kernel");
     CHECK(role(u + "rmsnorm_f4_fp24_kernel<3, false>" + kUpd) == TailRole::Update, "update");
+    CHECK(role(u + "rmsnorm_f4_fp24_kernel<3, false, false>" + kUpd) == TailRole::Update, "update w94 3-arg LDS_BAR=false");
+    CHECK(role(u + "rmsnorm_f4_fp24_kernel<3, false, true>" + kUpd) == TailRole::Update, "update w94 3-arg LDS_BAR=true");
     CHECK(role(u + "h3072_r3_fp24_kernel" + kUpd) == TailRole::Update, "fast update");
+    CHECK(role(u + "h3072_r3_fp24_w94_kernel" + kUpd) == TailRole::Update, "fast update w94");
+    CHECK(role(u + "rmsnorm_f4_fp24_kernel<3, true, true>" + kUpd) == TailRole::None, "CHECK_BOUNDS=true rejected");
+    CHECK(role(u + "rmsnorm_f4_fp24_kernel<4, false, true>" + kUpd) == TailRole::None, "H = 4096 w94 rejected");
     CHECK(role(u + "rmsnorm_f4_fp24_kernel<4, false>" + kUpd) == TailRole::None, "H = 4096");
+    std::string bad_upd = kUpd;
+    bad_upd.replace(bad_upd.find("int, int, int,"), 14, "int, int, int, int,");
+    CHECK(role(u + "h3072_r3_fp24_w94_kernel" + bad_upd) == TailRole::None, "w94 altered param list rejected");
     CHECK(role(u + "split_h_k1_fp24_kernel<true>" + kUpd) == TailRole::None, "split update");
     const Signature s = parse_signature(p + "<4, 8, true, false, true, true, false, true, 4>" + kProj);
     CHECK(s.bank_arg == 15 && !s.uses_globals && !s.opaque, "bank argument in front of the tails");

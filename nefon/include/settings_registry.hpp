@@ -778,6 +778,8 @@ inline const std::vector<Spec>& registry() {
                        "Maximum continuous persistent-reasoning verification nudges per turn (tool turns capped at 3; default 6)"),
         detail::mk_bool("NEFON_PERSISTENT_CONTENT_ANTI_LOOP", "1",
                         "Legacy alias for NEFON_CONTENT_LOOP_GUARD (default 1; honored when NEFON_CONTENT_LOOP_GUARD is unset)"),
+        detail::mk_bool("NEFON_PERSISTENT_TOOL_PEEK", "1",
+                        "W106 T6: 1-token peek after [/THINK] on active-tool persistent turns; bypasses verify cue injection when Token +1 is [TOOL_CALLS] (optional 1-token ASCII whitespace allowed; default 1)"),
         // ---- W5-LoopFix: universal content loop guard & tool-call stream flood guard ----
         detail::mk_bool("NEFON_CONTENT_LOOP_GUARD", "1",
                         "Universal content-phase anti-loop guard across all effort tiers (none/low/high/max/persist; default 1)"),
@@ -785,6 +787,11 @@ inline const std::vector<Spec>& registry() {
                        "Maximum completed [TOOL_CALLS] blocks allowed in a single generation turn (default 16, clamped [1, 64])"),
         detail::mk_int("NEFON_MAX_IDENTICAL_TOOL_CALLS", "3", 2, 16,
                        "Stop cleanly at the balanced close of the N-th identical [TOOL_CALLS] block in one turn (default 3, clamped [2, 16])"),
+        // ---- W106 T12: multi-agent SSE queue keepalive & whitespace-normalized loop breaker ----
+        detail::mk_int("NEFON_SSE_QUEUE_KEEPALIVE_S", "15", 0, 300,
+                       "W106 T12: interval in seconds for SSE ': queued\\n\\n' heartbeats while a streaming request waits in queue or prefill (0 disables; default 15, clamped [0, 300])"),
+        detail::mk_bool("NEFON_CONTENT_LOOP_WS_NORM", "1",
+                        "W106 T12: whitespace-normalized repeating-cycle hard loop-breaker for answer and tool-call phases (catches growing-indent loops; default 1)"),
         // ---- W5-PersistV3: cue-free persistent mode + think-exit telemetry ----
         detail::mk_bool("NEFON_PERSIST_V3", "0",
                         "W5-PersistV3: cue-free persistent mode (zero verification cue tokens injected; deadline, loop guard, flood guard and telemetry stay active; default 0)"),
@@ -1138,6 +1145,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-56B: override block b+1 FFN mode on m=2 during prefill chunks (same = match NEFON_V4_M2_FFN_MODE)"),
         detail::mk_int("NEFON_V4_PREFILL_TAIL_TOKENS", "0", 0, 16384,
                        "Wave-56B: V4 tail-only prefill window in tokens (0 = full-prompt V4 K=2; >0 runs pure K=1 SuperBatch before final tail, mirror-seeds S_m2/conv_m2 from m1, then runs V4 K=2 on tail + decode)"),
+        detail::mk_int("NEFON_V4_TAIL_SNAP_ALIGN", "0", 0, 16384,
+                       "Wave-106: snap V4 prefill tail start up to the final 256-token snapshot boundary when the remaining tail is >= N tokens and fits one V4 pass (0 = off)"),
         detail::mk_int("NEFON_V4_PREFILL_SLICE_ROWS", "256", 256, 2048,
                        "Wave-56B: requested V4 pair-slicing scratch width in rows (clamped to max_chunk and guarded by free VRAM; widening reduces MoE calls during V4 prefill)"),
         detail::mk_bool("NEFON_V4_PREFIX_CACHE", "1",
@@ -1393,6 +1402,8 @@ inline const std::vector<Spec>& registry() {
                        "Last local token count (0 uses larger of hot tier and KV mirror, else DSA top-k)"),
         detail::mk_bool("NEFON_PRO7_STREAM_PREFILL", "0",
                         "Mirror completed host KV chunks to Pro VII during long prefill"),
+        detail::mk_int("NEFON_PRO7_STREAM_MIN_TOKENS", "-1", -1, 8388608,
+                       "Wave-106: prefill stream-upload threshold in tokens (-1 follows NEFON_PRO7_MIN_POS / hot tier / KV mirror; the last chunk uploads after Token 0)"),
         detail::mk_str("NEFON_PRO7_SHM_NAME", "", nullptr,
                        "Wave-98: POSIX shm path/name created by megaslot-pro7-sidecar (default empty = /dev/shm/megaslot_pro7.shm when NEFON_PRO7_DUAL_GPU=1)"),
         detail::mk_int("NEFON_PRO7_TIMEOUT_MS", "250", 10, 5000,
@@ -1633,6 +1644,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-75 Track 1: classify W363Fp8Args as known in Patch H graph_any_order eliminating 13 opaque serialization walls (default 1)"),
         detail::mk_bool("NEFON_GRAPH_MTP_KNOWN", "0",
                         "Wave-83 Track 5: disjoint 4 MiB MTP scratch slices + exact EXL3 partials/MtpNormTail spans in graph_any_order (0 B extra VRAM; default 0)"),
+        detail::mk_bool("NEFON_GRAPH_TRUNK_SCRATCH_NARROW", "0",
+                        "Wave-106 Track 9: opt-in trunk decode (M<=8) EXL3 partials/rotation byte-span narrowing in graph_any_order, disjoint mixer scratch slots inside d_scratch_bf16_[0..36 MiB), and routed_scratch(M) for rd_gate_fused_exl3/launch_gate/lc_sc (0 B extra VRAM; default 0)"),
         detail::mk_bool("NEFON_MTP_GRAPH_OPT", "0",
                         "Wave-83 Track 5: bit-exact M=1 MTP fusions (DH16 stage1+stage2+turbo_v3_gate, routed_norm+up, EXL3+dual/add/add2 RMSNorm tails; default 0)"),
         detail::mk_bool("NEFON_MTP_W89_TURBO", "0",
@@ -1848,6 +1861,11 @@ inline const std::vector<Spec>& registry() {
                         "Wave-96: detect Linux physical core + dual-CCD L3 topology for GatherThreadPool pinning (0 SMT sibling collisions across CCD0+CCD1; default 0 = legacy)"),
         detail::mk_bool("NEFON_W96_MALL_COLOR_OPT", "0",
                         "Wave-96/Wave-100: RDNA3 gfx1100 slc+dlc (aux=6) MALL bypass on 1-touch IdxK loads (hot_w90, OpusK2, RqBalsa18 stage2), 1-touch 32L GDP ssm_state/conv_state/DeltaLog R/W (incl. spectral_anchor), v4_speed_bridges, 512E MoE scales/prerot/w2_reduce, and V4_PAIR_MALL_CACHE=2 b1_shexp + MTP 19E experts (default 0)"),
+        // ---- W106-Track-10: V4 MALL b1_shexp reuse & multi-CTA V4 micro-loop bridges (both default 0) ----
+        detail::mk_bool("NEFON_V4_MALL_SHEXP_REUSE", "0",
+                        "W106-T10: override NEFON_W96_MALL_COLOR_OPT=1 b1_shexp NT=1 bypass inside NEFON_V4_PAIR_MALL_CACHE=2 so b1_shexp (15.03 MiB) is MALL-cached (NT=0) on m<k_micro and streamed (NT=1) only on final pass m==k_micro, keeping all other W96 bypasses and MTP 19E NT=1 intact (default 0)"),
+        detail::mk_bool("NEFON_V4_BRIDGES_MULTICTA", "0",
+                        "W106-T10: opt-in multi-CTA split for 4-CTA V4 micro-loop kernels: LC-DMoE+RMSNorm+WHT128 (4->80/48 CTAs @ M=4, ~27 KiB scratch), CD-DAB (1..4->16..64/24..96 CTAs), W84 BF16 reentry (4->48 CTAs via existing t12), and LeapStep stage1 split-D=4 (r256: 32->128 CTAs, 12 KiB LDS) (default 0)"),
         // ---- Wave-100 Patch 01: Real-File V4 LeapStep macro_r1_to_r2 & Invention BC/BD Tool-Span-Tombstone (all default OFF) ----
         detail::mk_str("NEFON_V4_LEAPSTEP_PATH", "", nullptr,
                        "Wave-100: optional path to leapstep_v4_ridge.safetensors (schema_version=leapstep_v4_ridge_v1) for readout-space macro_r1_to_r2 BF16 LeapStep on V4 3x1 (0 B VRAM & no-op when empty; with rtr_ro, requires an explicit effort override)"),
@@ -1924,6 +1942,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-95 (Invention AH): trailing token window W re-prefilled under the new LoRA cartridge to refresh fast GDP-H3 heads (default 512, range 64..4096)"),
         detail::mk_float("NEFON_LORA_HOTSWAP_MAX_NORM", "0.18", 0.01, 1.0,
                          "Wave-95 (Invention AH): AH4 fail-closed spectral norm bound on w_s * max ||DeltaW||_2 (default 0.18, range 0.01..1.0)"),
+        detail::mk_bool("NEFON_LORA_SPLIT_TRAILING_INST_CLOSE", "0",
+                        "Wave-106 Track 4: isolate a trailing [/INST] token on :answer cassettes (effort=none) at a 16-row boundary so it does not activate LoRA for the whole preceding prefill chunk (default 0)"),
         // ---- Wave-87 T3 registered runtime flag (opt-in, default 0) ----
         detail::mk_bool("NEFON_MFLASHKV_LANTERN_HOLA_FAS", "0",
                         "Wave-87 T3: opt-in Lantern-HOLA-FAS (GDP-H3 surprise Tier-1 needle pin + M18-2 u_l 3-bit FAS Priority-CLOCK in existing 32-bit meta_l [18+3+1+9+1, 0 B row delta]; default 0 = bit-identical legacy)"),
@@ -1955,6 +1975,17 @@ inline const std::vector<Spec>& registry() {
                         "Wave-100 P04: opt-in dedicated non-blocking SDMA0 side-stream double-buffered async Box64-filtered Key-Outer (IdxK+K4V2) prefetch hiding PCIe stalls across the 9-block non-DSA compute window (lazy-created only when 1; default 0 = off)"),
         detail::mk_int("NEFON_PREFILL_WSS_MOE_K", "0", 0, 10,
                        "Wave-100 P04 Tier-2: opt-in prefill WSS-MoE Wiener tail pruning (0 = off, 6..9 = prune interior prompt tokens [sink_guard..T-query_tail_guard) from k=10 to k_pf with exact weight renormalization while strictly pinning k=10 on [0..256), [T-512..T), and 100% of decode steps; recommended 7 for 10,300+ tok/s)"),
+        // ---- Wave-106 Track 11: Tool-safe :answer LoRA + sticky auto-cassette router + 450-MemCards auto-injector ----
+        detail::mk_bool("NEFON_LORA_ANSWER_SKIP_TOOL_CALLS", "1",
+                        "Wave-106 T11: when 1 (default), transition LoRA phase state to ph=0u immediately upon [TOOL_CALLS] during prefill and decode so :answer cassettes turn OFF for tool-call JSON syntax (100% Base model) and re-enable cleanly after [/THINK] on prose/code answers"),
+        detail::mk_bool("NEFON_LORA_AUTO_ROUTE", "0",
+                        "Wave-106 T11: opt-in sticky first-user-message auto-cassette router (routes Lean/Math -> slot3b, HIP/CUDA/MLSys -> slot3a when loaded and no explicit lora_adapter/:slot or pinned_lora is active; emits X-MegaSlot-LoRA header; default 0 = off)"),
+        detail::mk_str("NEFON_MEMCARD_INDEX_PATH", "", nullptr,
+                       "Wave-106 T11: optional path to unified MemCards JSON index (e.g. /mnt/models/companions/memcards/memcards_450_index.json; empty = off, 0 B VRAM, fails closed if missing/invalid)"),
+        detail::mk_int("NEFON_MEMCARD_TOP_K", "3", 0, 8,
+                       "Wave-106 T11: maximum MemCards auto-injected from NEFON_MEMCARD_INDEX_PATH into the first substantive user message (0 = off, default 3, range [0, 8])"),
+        detail::mk_int("NEFON_MEMCARD_MAX_CHARS", "1800", 256, 8192,
+                       "Wave-106 T11: maximum formatted <memcards> block length in bytes/chars for engine auto-injection (default 1800, range [256, 8192])"),
     };
     return reg;
 }

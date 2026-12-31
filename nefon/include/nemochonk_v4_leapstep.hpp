@@ -689,14 +689,26 @@ inline bool apply_leapstep_lm_head_only_cpu_f32(
 }
 
 #if defined(__HIPCC__) || defined(__CUDACC__) || defined(NEFON_USE_HIP)
+// Wave-106 Track-10 (NEFON_V4_BRIDGES_MULTICTA=1): split-D=4 for LeapStep Stage 1
+//   r256: dim3(32, 4) = 128 CTAs (100% CU fill vs 32 CTAs = 33.3%), 12 KiB LDS (vs 48 KiB)
+//   r128: dim3(16, 4) =  64 CTAs (66.7% CU fill vs 16 CTAs = 16.7%), 12 KiB LDS (vs 48 KiB)
+//   0 extra launches, 0 atomics (stage2 sums 4 deterministic partials while staging s_z).
+inline constexpr int kLeapStepSplitD = 4;
+inline constexpr int kLeapStepSplitColWidth = kLeapStepDim / kLeapStepSplitD;
+static_assert(kLeapStepSplitD * kLeapStepSplitColWidth == kLeapStepDim,
+              "kLeapStepDim must be divisible by kLeapStepSplitD");
+static_assert((kLeapStepSplitColWidth & 3) == 0,
+              "kLeapStepSplitColWidth must be float4-aligned");
+
 struct LeapStepDeviceView {
     LeapStepRank rank = LeapStepRank::Invalid;
     int dim = 0;
     int rank_dim = 0;
     const uint16_t* d_u_or_c_bf16 = nullptr; // U [rank, 3072] for r128/r256, or C [3072, 3072] for full
     const uint16_t* d_v_bf16 = nullptr;      // V [3072, rank] for r128/r256, nullptr for full
-    float* d_z_scratch = nullptr;            // [max_m, rank] for r128/r256 (<= 8 KiB)
+    float* d_z_scratch = nullptr;            // [max_m, rank] (or [4, max_m, rank] when multicta_split_d=true)
     int max_m = 0;
+    bool multicta_split_d = false;           // Opt-in split-D=4 stage1 (default false = exact legacy)
 
     bool valid() const noexcept {
         if (dim != kLeapStepDim || max_m <= 0 || d_u_or_c_bf16 == nullptr) return false;

@@ -260,6 +260,151 @@ void v4_leapstep_full_kernel(
     }
 }
 
+// Wave-106 Track-10: Split-D=4 low-rank Stage 1/2 kernels (default OFF; NEFON_V4_BRIDGES_MULTICTA=1).
+// Cuts LDS from 48 KiB -> 12 KiB and multiplies CTAs 4x (r256: 32 -> 128, r128: 16 -> 64)
+// with zero extra launches, zero atomics, and zero redundant reads of U or (f_src - h_prev).
+template <int R>
+__global__ __launch_bounds__(kThreads)
+void v4_leapstep_lowrank_stage1_splitd_kernel(
+    const uint16_t* __restrict__ d_u,
+    const float*    __restrict__ d_h_prev,
+    const float*    __restrict__ d_f_src,
+    float*          __restrict__ d_z_part,
+    int                          M)
+{
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int j     = static_cast<int>(blockIdx.x) * kWaves + warp;
+    const int split = static_cast<int>(blockIdx.y);
+    if (j >= R || split >= kLeapStepSplitD) return;
+
+    const int col_off = split * kLeapStepSplitColWidth;
+    __shared__ alignas(16) float s_r[kChunkM][kLeapStepSplitColWidth]; // 12 KiB <= 64 KiB
+    const uint2* __restrict__ u4 = reinterpret_cast<const uint2*>(
+        d_u + static_cast<size_t>(j) * static_cast<size_t>(kLeapStepDim) + static_cast<size_t>(col_off));
+
+    for (int m_base = 0; m_base < M; m_base += kChunkM) {
+        const int chunk = ((M - m_base) < kChunkM) ? (M - m_base) : kChunkM;
+        for (int c = 0; c < chunk; ++c) {
+            const size_t row_off = static_cast<size_t>(m_base + c) * static_cast<size_t>(kLeapStepDim) +
+                                   static_cast<size_t>(col_off);
+            const float4* __restrict__ hp4 = reinterpret_cast<const float4*>(d_h_prev + row_off);
+            const float4* __restrict__ fs4 = reinterpret_cast<const float4*>(d_f_src  + row_off);
+            float4*       __restrict__ sr4 = reinterpret_cast<float4*>(&s_r[c][0]);
+            for (int k = tid; k < (kLeapStepSplitColWidth / 4); k += kThreads) {
+                const float4 fv = fs4[k];
+                const float4 pv = hp4[k];
+                sr4[k] = make_float4(fv.x - pv.x, fv.y - pv.y, fv.z - pv.z, fv.w - pv.w);
+            }
+        }
+        __syncthreads();
+
+        float acc[kChunkM];
+#pragma unroll
+        for (int c = 0; c < kChunkM; ++c) acc[c] = 0.0f;
+
+        for (int k = lane; k < (kLeapStepSplitColWidth / 4); k += 32) {
+            const uint2 wv = u4[k];
+            const float w0 = ls_bf16_lo(wv.x);
+            const float w1 = ls_bf16_hi(wv.x);
+            const float w2 = ls_bf16_lo(wv.y);
+            const float w3 = ls_bf16_hi(wv.y);
+            const int d = k << 2;
+#pragma unroll
+            for (int c = 0; c < kChunkM; ++c) {
+                if (c < chunk) {
+                    const float4 rv = *reinterpret_cast<const float4*>(&s_r[c][d]);
+                    acc[c] = fmaf(w0, rv.x, fmaf(w1, rv.y, fmaf(w2, rv.z, fmaf(w3, rv.w, acc[c]))));
+                }
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < kChunkM; ++c) {
+            if (c < chunk) {
+                const float sum = ls_warp_sum_w32(acc[c]);
+                if (lane == 0) {
+                    const size_t z_off = (static_cast<size_t>(split) * static_cast<size_t>(M) +
+                                          static_cast<size_t>(m_base + c)) * static_cast<size_t>(R) +
+                                         static_cast<size_t>(j);
+                    d_z_part[z_off] = sum;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int R>
+__global__ __launch_bounds__(kThreads)
+void v4_leapstep_lowrank_stage2_splitd_kernel(
+    const uint16_t* __restrict__ d_v,
+    const float*    __restrict__ d_z_part,
+    const float*    __restrict__ d_f_src,
+    float*          __restrict__ d_h_out,
+    int                          M)
+{
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int i    = static_cast<int>(blockIdx.x) * kWaves + warp;
+    if (i >= kLeapStepDim) return;
+
+    __shared__ alignas(16) float s_z[kLeapStepMaxVerifyM][R]; // <= 8 KiB
+    const int total_z = M * R;
+    const size_t stride_z = static_cast<size_t>(total_z);
+    for (int idx = tid; idx < total_z; idx += kThreads) {
+        const int m = idx / R;
+        const int j = idx - m * R;
+        const float p0 = d_z_part[static_cast<size_t>(idx)];
+        const float p1 = d_z_part[stride_z + static_cast<size_t>(idx)];
+        const float p2 = d_z_part[2u * stride_z + static_cast<size_t>(idx)];
+        const float p3 = d_z_part[3u * stride_z + static_cast<size_t>(idx)];
+        s_z[m][j] = (p0 + p1) + (p2 + p3);
+    }
+    __syncthreads();
+
+    const uint2* __restrict__ v4 = reinterpret_cast<const uint2*>(
+        d_v + static_cast<size_t>(i) * static_cast<size_t>(R));
+
+    for (int m_base = 0; m_base < M; m_base += kChunkM) {
+        const int chunk = ((M - m_base) < kChunkM) ? (M - m_base) : kChunkM;
+        float acc[kChunkM];
+#pragma unroll
+        for (int c = 0; c < kChunkM; ++c) acc[c] = 0.0f;
+
+#pragma unroll
+        for (int k = lane; k < (R / 4); k += 32) {
+            const uint2 wv = v4[k];
+            const float w0 = ls_bf16_lo(wv.x);
+            const float w1 = ls_bf16_hi(wv.x);
+            const float w2 = ls_bf16_lo(wv.y);
+            const float w3 = ls_bf16_hi(wv.y);
+            const int j = k << 2;
+#pragma unroll
+            for (int c = 0; c < kChunkM; ++c) {
+                if (c < chunk) {
+                    const float4 zv = *reinterpret_cast<const float4*>(&s_z[m_base + c][j]);
+                    acc[c] = fmaf(w0, zv.x, fmaf(w1, zv.y, fmaf(w2, zv.z, fmaf(w3, zv.w, acc[c]))));
+                }
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < kChunkM; ++c) {
+            if (c < chunk) {
+                const float delta = ls_warp_sum_w32(acc[c]);
+                if (lane == 0) {
+                    const size_t off = static_cast<size_t>(m_base + c) * static_cast<size_t>(kLeapStepDim) +
+                                       static_cast<size_t>(i);
+                    d_h_out[off] = d_f_src[off] + delta;
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 bool launch_v4_leapstep_apply(
@@ -276,17 +421,33 @@ bool launch_v4_leapstep_apply(
         return false;
     }
     if (dev.rank == LeapStepRank::R128) {
-        v4_leapstep_lowrank_stage1_kernel<128><<<128 / kWaves, kThreads, 0, stream>>>(
-            dev.d_u_or_c_bf16, d_h_prev_scratch, d_f_src, dev.d_z_scratch, M);
-        v4_leapstep_lowrank_stage2_kernel<128><<<kLeapStepDim / kWaves, kThreads, 0, stream>>>(
-            dev.d_v_bf16, dev.d_z_scratch, d_f_src, d_h_out, M);
+        if (dev.multicta_split_d) {
+            const dim3 grid1(128 / kWaves, kLeapStepSplitD);
+            v4_leapstep_lowrank_stage1_splitd_kernel<128><<<grid1, kThreads, 0, stream>>>(
+                dev.d_u_or_c_bf16, d_h_prev_scratch, d_f_src, dev.d_z_scratch, M);
+            v4_leapstep_lowrank_stage2_splitd_kernel<128><<<kLeapStepDim / kWaves, kThreads, 0, stream>>>(
+                dev.d_v_bf16, dev.d_z_scratch, d_f_src, d_h_out, M);
+        } else {
+            v4_leapstep_lowrank_stage1_kernel<128><<<128 / kWaves, kThreads, 0, stream>>>(
+                dev.d_u_or_c_bf16, d_h_prev_scratch, d_f_src, dev.d_z_scratch, M);
+            v4_leapstep_lowrank_stage2_kernel<128><<<kLeapStepDim / kWaves, kThreads, 0, stream>>>(
+                dev.d_v_bf16, dev.d_z_scratch, d_f_src, d_h_out, M);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
     if (dev.rank == LeapStepRank::R256) {
-        v4_leapstep_lowrank_stage1_kernel<256><<<256 / kWaves, kThreads, 0, stream>>>(
-            dev.d_u_or_c_bf16, d_h_prev_scratch, d_f_src, dev.d_z_scratch, M);
-        v4_leapstep_lowrank_stage2_kernel<256><<<kLeapStepDim / kWaves, kThreads, 0, stream>>>(
-            dev.d_v_bf16, dev.d_z_scratch, d_f_src, d_h_out, M);
+        if (dev.multicta_split_d) {
+            const dim3 grid1(256 / kWaves, kLeapStepSplitD);
+            v4_leapstep_lowrank_stage1_splitd_kernel<256><<<grid1, kThreads, 0, stream>>>(
+                dev.d_u_or_c_bf16, d_h_prev_scratch, d_f_src, dev.d_z_scratch, M);
+            v4_leapstep_lowrank_stage2_splitd_kernel<256><<<kLeapStepDim / kWaves, kThreads, 0, stream>>>(
+                dev.d_v_bf16, dev.d_z_scratch, d_f_src, d_h_out, M);
+        } else {
+            v4_leapstep_lowrank_stage1_kernel<256><<<256 / kWaves, kThreads, 0, stream>>>(
+                dev.d_u_or_c_bf16, d_h_prev_scratch, d_f_src, dev.d_z_scratch, M);
+            v4_leapstep_lowrank_stage2_kernel<256><<<kLeapStepDim / kWaves, kThreads, 0, stream>>>(
+                dev.d_v_bf16, dev.d_z_scratch, d_f_src, d_h_out, M);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
     if (dev.rank == LeapStepRank::Full) {

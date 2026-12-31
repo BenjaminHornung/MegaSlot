@@ -50,6 +50,12 @@ inline constexpr int effective_min_pos(int setting, int hot, int mirror, int top
     return setting > 0 ? setting : (hot || mirror ? std::max(hot, mirror) : topk);
 }
 
+// Wave-106: prefill stream-upload threshold. An explicit setting wins; -1 (default) follows the decode
+// gate, so existing deployments keep uploading from the hot tier / KV mirror boundary.
+inline constexpr int effective_stream_min_tokens(int setting, int decode_min_pos) noexcept {
+    return setting >= 0 ? setting : decode_min_pos;
+}
+
 // Four input cache lines per row. Never copy the 16 padding bytes.
 inline void pack_kv256(uint8_t* dst, const uint8_t* src, uint32_t rows) noexcept {
     static_assert(hf::pro7_sidecar::kK4V2RowBytes == 240);

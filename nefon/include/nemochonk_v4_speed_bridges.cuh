@@ -35,6 +35,52 @@ inline constexpr int halt_size = halt_b2 + 1;
 inline constexpr size_t halt_bytes = size_t(halt_size) * sizeof(float);
 static_assert(halt_size == 393473 && halt_bytes == 1573892);
 
+// Wave-106 Track-10 (NEFON_V4_BRIDGES_MULTICTA=1): multi-CTA split geometry & scratch layout.
+//   - LC-DMoE + RMSNorm + WHT-128:
+//       s1: dim3(20, M), 128T (4 warps/CTA -> 80 hidden units exact; 80 CTAs @ M=4 = 83.3% XTX CU fill)
+//       s2: dim3(12, M),  64T (2 warps/CTA -> 768 cols exact;     48 CTAs @ M=4 = 50.0% XTX CU fill)
+//   - CD-DAB:
+//       s1: dim3(16, M), 128T (4 warps/CTA -> 64 rank units exact; 16 CTAs @ M=1, 64 CTAs @ M=4 = 66.7% CU fill)
+//       s2: dim3(24, M), 128T (128 cols/CTA -> 3072 cols exact;    24 CTAs @ M=1, 96 CTAs @ M=4 = 100.0% CU fill)
+inline constexpr int lc_mcta_s1_threads = 128;
+inline constexpr int lc_mcta_s1_waves = lc_mcta_s1_threads / 32;
+inline constexpr int lc_mcta_s1_ctas_per_row = 80 / lc_mcta_s1_waves;
+inline constexpr int lc_mcta_s2_threads = 64;
+inline constexpr int lc_mcta_s2_waves = lc_mcta_s2_threads / 32;
+inline constexpr int lc_mcta_s2_cols_per_cta = lc_mcta_s2_threads;
+inline constexpr int lc_mcta_s2_ctas_per_row = 768 / lc_mcta_s2_cols_per_cta;
+inline constexpr int cd_mcta_s1_threads = 128;
+inline constexpr int cd_mcta_s1_waves = cd_mcta_s1_threads / 32;
+inline constexpr int cd_mcta_s1_ctas_per_row = 64 / cd_mcta_s1_waves;
+inline constexpr int cd_mcta_s2_threads = 128;
+inline constexpr int cd_mcta_s2_ctas_per_row = 3072 / cd_mcta_s2_threads;
+static_assert(lc_mcta_s1_ctas_per_row == 20 && lc_mcta_s1_ctas_per_row * lc_mcta_s1_waves == 80);
+static_assert(lc_mcta_s2_ctas_per_row == 12 && lc_mcta_s2_ctas_per_row * lc_mcta_s2_cols_per_cta == 768);
+static_assert(cd_mcta_s1_ctas_per_row == 16 && cd_mcta_s1_ctas_per_row * cd_mcta_s1_waves == 64);
+static_assert(cd_mcta_s2_ctas_per_row == 24 && cd_mcta_s2_ctas_per_row * cd_mcta_s2_threads == 3072);
+
+struct LcMctaScratchLayout {
+    size_t off_mid = 0;
+    size_t off_y = 0;
+    size_t off_sq = 0;
+    size_t off_done = 0;
+    size_t total_bytes = 0;
+};
+
+constexpr LcMctaScratchLayout compute_lc_mcta_scratch_layout(int max_rows) noexcept {
+    auto al256 = [](size_t n) constexpr noexcept -> size_t {
+        return (n + 255ULL) & ~255ULL;
+    };
+    const size_t mr = static_cast<size_t>(max_rows > 0 ? max_rows : 1);
+    LcMctaScratchLayout lay{};
+    lay.off_mid = 0ULL;
+    lay.off_y = al256(lay.off_mid + mr * 80ULL * sizeof(float));
+    lay.off_sq = al256(lay.off_y + mr * 768ULL * sizeof(float));
+    lay.off_done = al256(lay.off_sq + mr * static_cast<size_t>(lc_mcta_s2_ctas_per_row) * sizeof(float));
+    lay.total_bytes = al256(lay.off_done + mr * sizeof(int32_t));
+    return lay;
+}
+
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define V4S_HD __host__ __device__
 #else

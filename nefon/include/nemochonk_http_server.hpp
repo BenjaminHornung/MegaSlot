@@ -32,6 +32,7 @@
 #include "nemochonk_bp1s_deferred_audit.hpp"
 #include "nemochonk_bp_ctc.hpp"               // Wave-100 T2: opt-in Tri-Stage BP-CTC counterfactual </think> probe
 #include "nemochonk_turn_anchor_rewind.hpp"   // Wave-101 [S2]: opt-in ReasoningRestoreCache + 8-slot pre_gen_pos rewind
+#include "nemochonk_auto_route_and_memcards.hpp" // Wave-106 T11: sticky auto-LoRA router + 450-MemCards BM25 injector
 #include "nemochonk_persist_early_exit.hpp"
 #include "prefix_telemetry.hpp"
 #include "server_helpers.hpp"
@@ -1170,11 +1171,23 @@ private:
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         std::unique_lock<std::mutex> lk(mtx_);
-        auto is_cancelled = [&]() -> bool {
+        // W106 T12: invoke cancel_check() WITHOUT holding mtx_ so SSE queue keepalive
+        // writes (": queued\n\n") never stall release_slot() or queue introspection.
+        auto poll_cancel_unlocked = [&]() -> bool {
             if (!allow_after_stop && stop_requested_) return true;
-            return cancel_check && cancel_check();
+            if (!cancel_check) return false;
+            lk.unlock();
+            bool cancelled = false;
+            try {
+                cancelled = cancel_check();
+            } catch (...) {
+                lk.lock();
+                throw;
+            }
+            lk.lock();
+            return cancelled || (!allow_after_stop && stop_requested_);
         };
-        if (is_cancelled()) return Lease{};
+        if (poll_cancel_unlocked()) return Lease{};
 
         if (!occupied_ && waiters_.empty()) {
             occupied_ = true;
@@ -1205,15 +1218,29 @@ private:
         w.granted = false;
         waiters_.push_back(&w);
 
+        struct WaiterCleanup {
+            PriorityTurnGate* self;
+            std::unique_lock<std::mutex>& lk;
+            Waiter& w;
+            bool active = true;
+            ~WaiterCleanup() noexcept {
+                if (!active) return;
+                if (!lk.owns_lock()) lk.lock();
+                if (w.granted) self->release_slot_locked();
+                else self->erase_waiter_locked(&w);
+            }
+        } waiter_cleanup{this, lk, w, true};
+
         while (!w.granted) {
-            if (is_cancelled()) {
-                erase_waiter_locked(&w);
+            if (poll_cancel_unlocked()) {
                 return Lease{};
+            }
+            if (w.granted) {
+                break;
             }
             if (has_timeout) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= deadline) {
-                    erase_waiter_locked(&w);
                     return Lease{};
                 }
                 const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
@@ -1225,7 +1252,6 @@ private:
                     return w.granted || (!allow_after_stop && stop_requested_);
                 });
                 if (!w.granted && std::chrono::steady_clock::now() >= deadline) {
-                    erase_waiter_locked(&w);
                     return Lease{};
                 }
             } else if (cancel_check) {
@@ -1239,10 +1265,10 @@ private:
             }
         }
 
-        if (is_cancelled()) {
-            release_slot_locked();
+        if (poll_cancel_unlocked()) {
             return Lease{};
         }
+        waiter_cleanup.active = false;
         return Lease(this);
     }
 
@@ -1390,6 +1416,41 @@ private:
     bool srpt_enabled_ = true;
     std::chrono::milliseconds srpt_aging_ms_{2000};
     std::vector<Waiter*> waiters_;
+};
+
+// W106 T12: Emits ": queued\n\n" SSE comments while a stream=true request waits for the
+// active turn lock/slot or prefill completion, preventing Node/Undici UND_ERR_BODY_TIMEOUT
+// (300s). Also aborts immediately when the client disconnects (is_writable()==false or write fails).
+struct SseQueueKeepAlive {
+    static constexpr const char kFrame[] = ": queued\n\n";
+    static constexpr size_t kFrameLen = sizeof(kFrame) - 1;
+
+    int64_t interval_ms = 15000;
+    int64_t last_emit_ms = 0;
+    uint64_t sent_count = 0;
+    bool enabled = true;
+    bool active = true;
+
+    SseQueueKeepAlive(int64_t now_ms, int64_t interval_ms_in = 15000, bool enabled_in = true) noexcept
+        : interval_ms(interval_ms_in),
+          last_emit_ms(now_ms),
+          enabled(enabled_in && interval_ms_in > 0) {}
+
+    void mark_started() noexcept { active = false; }
+    void mark_emitted(int64_t now_ms) noexcept { last_emit_ms = now_ms; }
+
+    // Returns true if the waiting client is still writable (even if no keepalive was due);
+    // returns false if disconnected or the keepalive write failed.
+    template <typename WritableFn, typename WriteFn>
+    bool poll(int64_t now_ms, WritableFn&& is_writable, WriteFn&& write_fn) {
+        if (!is_writable()) return false;
+        if (!enabled || !active || interval_ms <= 0) return true;
+        if (now_ms - last_emit_ms < interval_ms) return true;
+        if (!write_fn(kFrame, kFrameLen)) return false;
+        last_emit_ms = now_ms;
+        ++sent_count;
+        return true;
+    }
 };
 
 enum class WarmRequestFormat : uint8_t {
@@ -3391,6 +3452,7 @@ enum class ContentLoopTrigger : uint8_t {
     HeadingOrdinal,
     InlineOrdinal,
     PromptEcho,
+    WsNormalized,
 };
 
 inline const char* content_loop_trigger_suffix(ContentLoopTrigger t) noexcept {
@@ -3400,6 +3462,7 @@ inline const char* content_loop_trigger_suffix(ContentLoopTrigger t) noexcept {
         case ContentLoopTrigger::HeadingOrdinal: return "heading_ordinal";
         case ContentLoopTrigger::InlineOrdinal:  return "inline_ordinal";
         case ContentLoopTrigger::PromptEcho:     return "prompt_echo";
+        case ContentLoopTrigger::WsNormalized:   return "ws_norm";
         case ContentLoopTrigger::None:
         default:                                 return "";
     }
@@ -3412,6 +3475,7 @@ inline const char* content_loop_trigger_reason(ContentLoopTrigger t) noexcept {
         case ContentLoopTrigger::HeadingOrdinal: return "content_loop:heading_ordinal";
         case ContentLoopTrigger::InlineOrdinal:  return "content_loop:inline_ordinal";
         case ContentLoopTrigger::PromptEcho:     return "content_loop:prompt_echo";
+        case ContentLoopTrigger::WsNormalized:   return "content_loop:ws_norm";
         case ContentLoopTrigger::None:
         default:                                 return "";
     }
@@ -3601,6 +3665,13 @@ struct PersistentContentLoopGuard {
     static constexpr int kInlineOrdinalMaxPeriod = 32;
     static constexpr int kInlineOrdinalMinCycles = 8;
 
+    // Prong 4 (W106 T12): zero-alloc whitespace-normalized repeating-cycle detector
+    static constexpr int kWsNormRingCap = 4096;
+    static constexpr int kWsNormMinPeriod = 24;
+    static constexpr int kWsNormMaxPeriod = 512;
+    static constexpr int kWsNormMinCycles = 8;
+    static constexpr int kWsNormCheckEvery = 16;
+
     // Prong 3 (prompt echo) constants
     static constexpr size_t kPromptEchoWarnTokens = 256;
     static constexpr size_t kPromptEchoFullMinTokens = 1024;
@@ -3663,10 +3734,21 @@ struct PersistentContentLoopGuard {
     bool allow_tool_call_latch = true; // set to `has_tools` in run_generation
     bool inline_ordinal_enabled = false; // opt-in (enabled for think_loop_guard inside [THINK]; keeps content-phase SQL/JSON/counter loops protected)
     bool fast_short_loop_enabled = false; // opt-in (enabled ONLY for think_loop_guard inside [THINK]; keeps content-phase behavior unchanged)
+    bool ws_norm_enabled = false; // opt-in on struct (enabled in server answer/tool-call paths via NEFON_CONTENT_LOOP_WS_NORM, default 1)
     bool tool_call_active = false;
     std::string marker_probe;
     std::string cue_notice_tail;
     ContentLoopTrigger last_trigger = ContentLoopTrigger::None;
+
+    // Prong 4 state (zero-alloc bounded 4096-byte whitespace-normalized ring)
+    std::array<char, kWsNormRingCap> ws_norm_ring_{};
+    int ws_norm_head_ = 0;
+    int ws_norm_count_ = 0;
+    int ws_norm_since_check_ = 0;
+    bool ws_norm_pending_space_ = false;
+    bool ws_norm_at_bol_ = true;
+    mutable bool ws_norm_hard_stop_ = false;
+    mutable int ws_norm_period_ = 0;
 
     // Prong 2 state (separate 4096-entry digit-stripped skeleton ring + numeric runs,
     // lazily sized once to keep stack footprint tiny with zero per-check heap alloc)
@@ -3718,6 +3800,13 @@ struct PersistentContentLoopGuard {
         fence_or_table_ring_.fill(0);
         cue_notice_tail.clear();
         last_trigger = ContentLoopTrigger::None;
+        ws_norm_head_ = 0;
+        ws_norm_count_ = 0;
+        ws_norm_since_check_ = 0;
+        ws_norm_pending_space_ = false;
+        ws_norm_at_bol_ = true;
+        ws_norm_hard_stop_ = false;
+        ws_norm_period_ = 0;
 
         skel_head_ = 0;
         skel_count_ = 0;
@@ -3852,6 +3941,9 @@ struct PersistentContentLoopGuard {
 
     bool prompt_echo_warn() const noexcept { return prompt_echo_warn_; }
     bool prompt_echo_hard_stop() const noexcept { return prompt_echo_hard_stop_; }
+    bool ws_norm_hard_stop() const noexcept { return ws_norm_enabled && ws_norm_hard_stop_; }
+    int ws_norm_period() const noexcept { return ws_norm_period_; }
+    int ws_norm_count() const noexcept { return ws_norm_count_; }
 
     bool due_for_check() const noexcept {
         const int every = fast_short_loop_enabled ? kFastCheckEvery : kCheckEvery;
@@ -3936,6 +4028,9 @@ struct PersistentContentLoopGuard {
             cue_notice_tail += piece;
             if (cue_notice_tail.size() > kCueNoticeTailCap) {
                 cue_notice_tail.erase(0, cue_notice_tail.size() - kCueNoticeTailCap);
+            }
+            if (ws_norm_enabled) {
+                observe_ws_norm(piece);
             }
         }
         observe_piece(piece);
@@ -4529,9 +4624,53 @@ struct PersistentContentLoopGuard {
         return false;
     }
 
+    // Prong 4 (W106 T12): zero-alloc whitespace-normalized repeating-cycle detector.
+    // Detects any normalized pattern of length L in [24, 512] repeating >= 8 consecutive
+    // times (including growing-indent Lean/code loops) while requiring >= 2 distinct
+    // alphanumeric words per period so punctuation dividers never trigger.
+    bool check_ws_norm_loop() const noexcept {
+        if (!ws_norm_enabled) return false;
+        if (ws_norm_hard_stop_) return true;
+        const int N = ws_norm_count_;
+        if (N < kWsNormMinPeriod * kWsNormMinCycles) return false;
+        const int last = N - 1;
+        const int max_p = std::min(kWsNormMaxPeriod, N / kWsNormMinCycles);
+        for (int P = kWsNormMinPeriod; P <= max_p; ++P) {
+            const char c0 = ws_norm_at(last);
+            if (c0 != ws_norm_at(last - P) ||
+                c0 != ws_norm_at(last - 2 * P) ||
+                c0 != ws_norm_at(last - 3 * P) ||
+                ws_norm_at(last - P / 2) != ws_norm_at(last - P / 2 - P) ||
+                ws_norm_at(last - P + 1) != ws_norm_at(last - 2 * P + 1)) {
+                continue;
+            }
+            const int start = N - kWsNormMinCycles * P;
+            const int cmp_len = (kWsNormMinCycles - 1) * P;
+            bool eq = true;
+            for (int i = 0; i < cmp_len; ++i) {
+                if (ws_norm_at(start + i) != ws_norm_at(start + i + P)) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (!eq) continue;
+            if (!ws_norm_has_two_distinct_words(N - P, P)) continue;
+            ws_norm_hard_stop_ = true;
+            ws_norm_period_ = P;
+            return true;
+        }
+        return false;
+    }
+
     // Check point (callers gate the every-kCheckEvery cadence). Returns true
     // when any prong demands a stop and records `last_trigger`.
     bool check(const std::string& recent_content_text) noexcept {
+        // Prong 4 (W106 T12): runs for BOTH answer and tool-call phases and before
+        // the 1024-token warmup gate so growing-indent loops abort at cycle 8.
+        if (ws_norm_enabled && (ws_norm_hard_stop_ || check_ws_norm_loop())) {
+            last_trigger = ContentLoopTrigger::WsNormalized;
+            return true;
+        }
         if (tool_call_active) return false; // never cut inside an active tool call
         // Prong 3: strict prompt-echo hard stop (conditions a/b/c only; 256-tok warn alone never stops)
         if (prompt_echo_hard_stop_) {
@@ -4584,6 +4723,96 @@ struct PersistentContentLoopGuard {
     }
 
 private:
+    char ws_norm_at(int idx) const noexcept {
+        const int start = (ws_norm_count_ < kWsNormRingCap) ? 0 : ws_norm_head_;
+        return ws_norm_ring_[static_cast<size_t>((start + idx) & (kWsNormRingCap - 1))];
+    }
+
+    void ws_norm_push_char(char ch) noexcept {
+        ws_norm_ring_[static_cast<size_t>(ws_norm_head_)] = ch;
+        ws_norm_head_ = (ws_norm_head_ + 1) & (kWsNormRingCap - 1);
+        if (ws_norm_count_ < kWsNormRingCap) ++ws_norm_count_;
+        ++ws_norm_since_check_;
+    }
+
+    static bool ws_norm_is_word_char(unsigned char c) noexcept {
+        return std::isalnum(c) != 0 || c == '_';
+    }
+
+    bool ws_norm_has_two_distinct_words(int start, int len) const noexcept {
+        if (len <= 0) return false;
+        // Start scanning at a non-word delimiter so a cycle boundary mid-word
+        // (e.g. "alpha alpha" shifted to "lpha ... a") never splits one word into two.
+        int sep = -1;
+        for (int k = 0; k < len; ++k) {
+            if (!ws_norm_is_word_char(static_cast<unsigned char>(ws_norm_at(start + k)))) {
+                sep = k;
+                break;
+            }
+        }
+        if (sep < 0) return false; // Entire period is one contiguous word token.
+
+        bool has_first = false;
+        uint64_t first_h = 0;
+        int k = 0;
+        while (k < len) {
+            unsigned char c = static_cast<unsigned char>(ws_norm_at(start + ((sep + k) % len)));
+            if (!ws_norm_is_word_char(c)) {
+                ++k;
+                continue;
+            }
+            uint64_t h = 14695981039346656037ULL;
+            while (k < len) {
+                c = static_cast<unsigned char>(ws_norm_at(start + ((sep + k) % len)));
+                if (!ws_norm_is_word_char(c)) break;
+                h ^= static_cast<uint64_t>(c);
+                h *= 1099511628211ULL;
+                ++k;
+            }
+            if (!has_first) {
+                has_first = true;
+                first_h = h;
+            } else if (h != first_h) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void observe_ws_norm(const std::string& piece) noexcept {
+        if (ws_norm_hard_stop_) return;
+        for (unsigned char uc : piece) {
+            const char ch = static_cast<char>(uc);
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                // Strip trailing spaces/tabs before '\n' and preserve line structure.
+                ws_norm_pending_space_ = false;
+                ws_norm_push_char('\n');
+                ws_norm_at_bol_ = true;
+                ws_norm_since_check_ = 0;
+                if (check_ws_norm_loop()) return;
+                continue;
+            }
+            if (ch == ' ' || ch == '\t') {
+                // Strip leading indentation at BOL; collapse interior runs to one space.
+                if (!ws_norm_at_bol_) {
+                    ws_norm_pending_space_ = true;
+                }
+                continue;
+            }
+            if (ws_norm_pending_space_) {
+                ws_norm_push_char(' ');
+                ws_norm_pending_space_ = false;
+            }
+            ws_norm_push_char(ch);
+            ws_norm_at_bol_ = false;
+            if (ws_norm_since_check_ >= kWsNormCheckEvery) {
+                ws_norm_since_check_ = 0;
+                if (check_ws_norm_loop()) return;
+            }
+        }
+    }
+
     static bool piece_contains_digit(const std::string& piece) noexcept {
         for (unsigned char c : piece) {
             if (c >= '0' && c <= '9') return true;
@@ -4953,6 +5182,7 @@ struct PersistentVerifyController {
     uint64_t cues_started = 0;
     uint64_t cues_completed = 0;
     uint64_t cues_interrupted = 0;
+    uint64_t tool_peek_bypasses = 0;
     bool cue_request_pending_ = false;
     int passes_remaining = 0;
     int passes_used = 0;
@@ -5049,6 +5279,18 @@ struct PersistentVerifyController {
         if (stop_reason.empty() && reason && reason[0]) {
             stop_reason = reason;
         }
+    }
+
+    // W106 T6: unwind a pending cue request created by should_intercept() when a 1-token
+    // peek (or speculative verify batch lookahead) proves [/THINK] leads straight into
+    // [TOOL_CALLS] on an active-tool turn.
+    void cancel_pending_cue_for_tool_call() noexcept {
+        if (cue_request_pending_) {
+            cue_request_pending_ = false;
+            if (cues_requested > 0) --cues_requested;
+        }
+        ++tool_peek_bypasses;
+        disable_for_turn("tool_call_bypass");
     }
 
     // Explicit 3-state machine: AwaitOpen -> Thinking -> Closed.
@@ -5511,6 +5753,186 @@ inline int resolve_persistent_max_nudges_from_env() noexcept {
     return any ? v : PersistentVerifyController::kDefaultMaxContinuousNudges;
 }
 
+// W106 T6: 1-token-peek tool-turn bypass for persistent verification on active-tool turns.
+// Default ON ("1"); "0"/"off"/"false" (case-insensitive) disables. Zero-allocation parse.
+inline bool resolve_persistent_tool_peek_from_env() noexcept {
+    const char* s = hf::env::get("NEFON_PERSISTENT_TOOL_PEEK");
+    if (!s || !s[0]) return true;
+    char buf[8];
+    int n = 0;
+    for (const char* p = s; *p != '\0' && n < 7; ++p) {
+        buf[n++] = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    }
+    buf[n] = '\0';
+    const auto equals = [&](const char* lit) noexcept -> bool {
+        int i = 0;
+        while (i < n && lit[i] != '\0' && buf[i] == lit[i]) ++i;
+        return i == n && lit[i] == '\0';
+    };
+    return !(equals("0") || equals("off") || equals("false"));
+}
+
+inline bool is_pure_ascii_ws_piece(std::string_view piece) noexcept {
+    if (piece.empty()) return false;
+    for (char ch : piece) {
+        if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') return false;
+    }
+    return true;
+}
+
+enum class PersistentToolPeekOutcome : uint8_t {
+    BypassToolCall = 0,
+    InjectVerify   = 1,
+    NotAvailable   = 2,
+};
+
+struct PersistentToolPeekResult {
+    PersistentToolPeekOutcome outcome = PersistentToolPeekOutcome::NotAvailable;
+    int64_t peek_tokens[2] = {-1, -1}; // [0] = tok1 after [/THINK], [1] = tok2 if tok1 was ASCII ws
+    int n_peek_tokens = 0;             // 0, 1, or 2
+    int n_engine_advanced = 0;         // 0 (not committed), 1 ([/THINK]), or 2 ([/THINK] + ws)
+};
+
+inline bool persistent_tool_peek_eligible(
+    bool tool_peek_enabled,
+    bool persistent_enabled,
+    const PersistentVerifyController& ctrl,
+    int64_t think_close_id,
+    int64_t tool_calls_id,
+    int64_t candidate_tok,
+    int remaining_output_budget,
+    int ctx_remaining,
+    bool force_tool_active = false,
+    bool has_grammar = false) noexcept
+{
+    return tool_peek_enabled &&
+           persistent_enabled &&
+           ctrl.has_active_tools &&
+           !ctrl.disabled_for_turn &&
+           !ctrl.cues_suppressed &&
+           !force_tool_active &&
+           !has_grammar &&
+           think_close_id >= 0 &&
+           tool_calls_id >= 0 &&
+           candidate_tok == think_close_id &&
+           remaining_output_budget >= 2 &&
+           ctx_remaining >= 2;
+}
+
+enum class VerifyBatchToolPeek : uint8_t {
+    InjectVerify   = 0,
+    BypassToolCall = 1,
+    NeedEnginePeek = 2,
+};
+
+// Inspect already-verified tokens in a speculative verify batch right after [/THINK] at
+// `think_close_idx` (with ZERO extra forward pass). Checks `accepted[i+1]` (or `bonus_tok` when
+// at the end of `accepted`), allowing at most one pure ASCII whitespace token before [TOOL_CALLS].
+template <typename TokIdT, typename DecodeOneFn>
+inline VerifyBatchToolPeek classify_verify_batch_tool_peek(
+    const TokIdT* accepted,
+    int n_accepted,
+    int think_close_idx,
+    int64_t bonus_tok,
+    int64_t tool_calls_id,
+    bool allow_ws_peek,
+    DecodeOneFn&& decode_one)
+{
+    auto fetch_at = [&](int idx, int64_t& out_tok) noexcept -> bool {
+        if (accepted && idx >= 0 && idx < n_accepted) {
+            out_tok = static_cast<int64_t>(accepted[idx]);
+            return out_tok >= 0;
+        }
+        if (idx == n_accepted && bonus_tok >= 0) {
+            out_tok = bonus_tok;
+            return true;
+        }
+        return false;
+    };
+
+    int64_t tok1 = -1;
+    if (!fetch_at(think_close_idx + 1, tok1)) {
+        return VerifyBatchToolPeek::NeedEnginePeek;
+    }
+    if (tok1 == tool_calls_id) {
+        return VerifyBatchToolPeek::BypassToolCall;
+    }
+    if (allow_ws_peek && is_pure_ascii_ws_piece(decode_one(tok1))) {
+        int64_t tok2 = -1;
+        if (!fetch_at(think_close_idx + 2, tok2)) {
+            return VerifyBatchToolPeek::NeedEnginePeek;
+        }
+        return (tok2 == tool_calls_id)
+            ? VerifyBatchToolPeek::BypassToolCall
+            : VerifyBatchToolPeek::InjectVerify;
+    }
+    return VerifyBatchToolPeek::InjectVerify;
+}
+
+// Execute a transactional 1-token (plus optional 1-token ASCII whitespace) peek past [/THINK].
+// Commits in-place (zero rollback, zero extra forward pass) iff [TOOL_CALLS] follows; otherwise
+// rolls back cleanly to the exact pre-[/THINK] snapshot state.
+template <typename EngineT, typename PeekStepFn, typename DecodeOneFn>
+inline PersistentToolPeekResult execute_persistent_tool_peek(
+    EngineT& engine,
+    int64_t think_close_id,
+    int64_t tool_calls_id,
+    bool allow_ws_peek,
+    PeekStepFn&& peek_step,
+    DecodeOneFn&& decode_one)
+{
+    PersistentToolPeekResult out{};
+    const int max_peek_tokens = allow_ws_peek ? 2 : 1;
+    typename EngineT::ToolPeekSnapshot snap{};
+    if (!engine.begin_tool_peek(snap, max_peek_tokens)) {
+        return out;
+    }
+
+    int64_t tok1 = -1;
+    if (!peek_step(0, think_close_id, tok1) || tok1 < 0) {
+        engine.rollback_tool_peek(snap);
+        return out;
+    }
+    if (tok1 == tool_calls_id) {
+        const int64_t committed[1] = {think_close_id};
+        engine.commit_tool_peek(snap, committed, 1);
+        out.outcome = PersistentToolPeekOutcome::BypassToolCall;
+        out.peek_tokens[0] = tok1;
+        out.n_peek_tokens = 1;
+        out.n_engine_advanced = 1;
+        return out;
+    }
+    if (allow_ws_peek && is_pure_ascii_ws_piece(decode_one(tok1))) {
+        int64_t tok2 = -1;
+        if (!peek_step(1, tok1, tok2) || tok2 < 0) {
+            engine.rollback_tool_peek(snap);
+            return out;
+        }
+        if (tok2 == tool_calls_id) {
+            const int64_t committed[2] = {think_close_id, tok1};
+            engine.commit_tool_peek(snap, committed, 2);
+            out.outcome = PersistentToolPeekOutcome::BypassToolCall;
+            out.peek_tokens[0] = tok1;
+            out.peek_tokens[1] = tok2;
+            out.n_peek_tokens = 2;
+            out.n_engine_advanced = 2;
+            return out;
+        }
+        engine.rollback_tool_peek(snap);
+        out.outcome = PersistentToolPeekOutcome::InjectVerify;
+        out.peek_tokens[0] = tok1;
+        out.peek_tokens[1] = tok2;
+        out.n_peek_tokens = 2;
+        return out;
+    }
+
+    engine.rollback_tool_peek(snap);
+    out.outcome = PersistentToolPeekOutcome::InjectVerify;
+    out.peek_tokens[0] = tok1;
+    out.n_peek_tokens = 1;
+    return out;
+}
+
 // P3 (Opus Packet #8): legacy content-phase anti-loop gate. Default ON;
 // "0"/"off"/"false" (case-insensitive) disables. Zero-allocation parse.
 inline bool resolve_persistent_content_anti_loop_from_env() noexcept
@@ -5540,6 +5962,37 @@ inline bool resolve_content_loop_guard_from_env() noexcept
     if (!s || !s[0]) {
         return resolve_persistent_content_anti_loop_from_env();
     }
+    char buf[8];
+    int n = 0;
+    for (const char* p = s; *p != '\0' && n < 7; ++p) {
+        buf[n++] = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    }
+    buf[n] = '\0';
+    const auto equals = [&](const char* lit) noexcept -> bool {
+        int i = 0;
+        while (i < n && lit[i] != '\0' && buf[i] == lit[i]) ++i;
+        return i == n && lit[i] == '\0';
+    };
+    return !(equals("0") || equals("off") || equals("false"));
+}
+
+// W106 T12: SSE queue-wait heartbeat interval in seconds (0 disables; default 15, clamped [0, 300]).
+inline int resolve_sse_queue_keepalive_s_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_SSE_QUEUE_KEEPALIVE_S");
+    if (!s || s[0] == '\0') return 15;
+    char* end = nullptr;
+    const long parsed = std::strtol(s, &end, 10);
+    if (end == s) return 15;
+    if (parsed <= 0) return 0;
+    return static_cast<int>(std::min<long>(parsed, 300));
+}
+
+// W106 T12: Whitespace-normalized repeating-cycle hard loop-breaker (default 1).
+inline bool resolve_content_loop_ws_norm_from_env() noexcept
+{
+    const char* s = hf::env::get("NEFON_CONTENT_LOOP_WS_NORM");
+    if (!s || !s[0]) return true;
     char buf[8];
     int n = 0;
     for (const char* p = s; *p != '\0' && n < 7; ++p) {
@@ -6879,16 +7332,114 @@ inline bool resolve_requested_lora_phase(
     return true;
 }
 
+inline std::vector<std::pair<std::string, std::string>> extract_role_text_pairs(
+    const nlohmann::json& messages)
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!messages.is_array()) return out;
+    out.reserve(messages.size());
+    for (const auto& m : messages) {
+        if (!m.is_object()) continue;
+        const std::string role = m.value("role", "");
+        const auto cit = m.find("content");
+        std::string text;
+        if (cit != m.end() && !cit->is_null()) {
+            if (cit->is_string()) {
+                text = cit->get<std::string>();
+            } else if (cit->is_array()) {
+                for (const auto& part : *cit) {
+                    if (part.is_string()) {
+                        if (!text.empty()) text.push_back('\n');
+                        text += part.get<std::string>();
+                    } else if (part.is_object() && part.value("type", "") == "text" &&
+                               part.contains("text") && part["text"].is_string()) {
+                        if (!text.empty()) text.push_back('\n');
+                        text += part["text"].get<std::string>();
+                    }
+                }
+            }
+        }
+        out.emplace_back(role, std::move(text));
+    }
+    return out;
+}
+
+inline bool messages_contain_memcards_tag(const nlohmann::json& messages) noexcept {
+    if (!messages.is_array()) return false;
+    for (const auto& m : messages) {
+        if (!m.is_object()) continue;
+        const auto cit = m.find("content");
+        if (cit == m.end() || cit->is_null()) continue;
+        if (cit->is_string()) {
+            if (auto_route::contains_memcards_tag(cit->get_ref<const std::string&>())) return true;
+        } else if (cit->is_array()) {
+            for (const auto& part : *cit) {
+                if (part.is_string()) {
+                    if (auto_route::contains_memcards_tag(part.get_ref<const std::string&>())) return true;
+                } else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                    if (auto_route::contains_memcards_tag(part["text"].get_ref<const std::string&>())) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+inline bool prepend_memcards_to_first_substantive_user(
+    nlohmann::json& messages,
+    const std::string& block)
+{
+    if (!messages.is_array() || block.empty()) return false;
+    for (auto& m : messages) {
+        if (!m.is_object() || m.value("role", "") != "user") continue;
+        auto cit = m.find("content");
+        if (cit == m.end() || cit->is_null()) continue;
+        if (cit->is_string()) {
+            const std::string& cur = cit->get_ref<const std::string&>();
+            if (!auto_route::is_substantive_user_text(cur)) continue;
+            *cit = block + cur;
+            return true;
+        }
+        if (cit->is_array()) {
+            std::string acc;
+            int first_text_idx = -1;
+            for (size_t i = 0; i < cit->size(); ++i) {
+                const auto& part = (*cit)[i];
+                if (part.is_string()) {
+                    if (first_text_idx < 0) first_text_idx = static_cast<int>(i);
+                    acc += part.get_ref<const std::string&>();
+                } else if (part.is_object() && part.value("type", "") == "text" &&
+                           part.contains("text") && part["text"].is_string()) {
+                    if (first_text_idx < 0) first_text_idx = static_cast<int>(i);
+                    acc += part["text"].get_ref<const std::string&>();
+                }
+            }
+            if (first_text_idx >= 0 && auto_route::is_substantive_user_text(acc)) {
+                auto& target = (*cit)[static_cast<size_t>(first_text_idx)];
+                if (target.is_string()) {
+                    target = block + target.get_ref<const std::string&>();
+                } else {
+                    target["text"] = block + target["text"].get_ref<const std::string&>();
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline bool resolve_requested_lora_adapter(
     const nlohmann::json& body,
     const std::string& base_model_id,
     const std::vector<std::string>& loaded_names,
     std::string& out_adapter,
     std::string& out_err,
-    const std::string& pinned_adapter = {})
+    const std::string& pinned_adapter = {},
+    const char** out_origin = nullptr)
 {
     out_adapter.clear();
     out_err.clear();
+    if (out_origin) *out_origin = "none";
 
     auto is_loaded = [&](const std::string& n) -> bool {
         return std::find(loaded_names.begin(), loaded_names.end(), n) != loaded_names.end();
@@ -6907,6 +7458,7 @@ inline bool resolve_requested_lora_adapter(
     if (body.is_object() && body.contains("lora_adapter")) {
         const auto& v = body["lora_adapter"];
         if (v.is_null()) {
+            if (out_origin) *out_origin = "explicit_base";
             return true;
         }
         if (!v.is_string()) {
@@ -6915,6 +7467,7 @@ inline bool resolve_requested_lora_adapter(
         }
         const std::string req = v.get<std::string>();
         if (req.empty()) {
+            if (out_origin) *out_origin = "explicit_base";
             return true;
         }
         if (!is_loaded(req)) {
@@ -6922,6 +7475,7 @@ inline bool resolve_requested_lora_adapter(
             return false;
         }
         out_adapter = req;
+        if (out_origin) *out_origin = "explicit";
         return true;
     }
 
@@ -6932,12 +7486,14 @@ inline bool resolve_requested_lora_adapter(
             // Base/default model name without explicit lora_adapter inherits pinned adapter if set.
             if (!pinned_adapter.empty() && is_loaded(pinned_adapter)) {
                 out_adapter = pinned_adapter;
+                if (out_origin) *out_origin = "pinned";
             }
             return true;
         }
         if (!req_model.empty()) {
             if (is_loaded(req_model)) {
                 out_adapter = req_model;
+                if (out_origin) *out_origin = "explicit";
                 return true;
             }
             const size_t colon = req_model.rfind(':');
@@ -6945,6 +7501,7 @@ inline bool resolve_requested_lora_adapter(
                 const std::string suffix = req_model.substr(colon + 1);
                 if (!suffix.empty() && is_loaded(suffix)) {
                     out_adapter = suffix;
+                    if (out_origin) *out_origin = "explicit";
                     return true;
                 }
                 if (!loaded_names.empty()) {
@@ -6959,6 +7516,7 @@ inline bool resolve_requested_lora_adapter(
     // Priority 3: untagged request inherits server-level pinned adapter (--lora-pinned).
     if (!pinned_adapter.empty() && is_loaded(pinned_adapter)) {
         out_adapter = pinned_adapter;
+        if (out_origin) *out_origin = "pinned";
     }
     return true;
 }
@@ -11816,6 +12374,12 @@ private:
     std::string reasoning_restore_path_;
     ReasoningRestoreCache reasoning_restore_cache_;
     turn_anchor::TurnAnchorRewindRing turn_anchor_ring_;
+    // Wave-106 Track 11: sticky auto-cassette router + 450-MemCards BM25 auto-injector (0 B VRAM).
+    bool lora_auto_route_enabled_ = false;
+    std::string memcard_index_path_;
+    int memcard_top_k_ = 3;
+    int memcard_max_chars_ = 1800;
+    auto_route::MemCardIndex memcard_index_;
 };
 
 } // namespace nemochonk

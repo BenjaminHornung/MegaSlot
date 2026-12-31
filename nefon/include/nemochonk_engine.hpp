@@ -48,7 +48,8 @@ void launch_w80_lc_rmsnorm_wht128(
     const float* z1, const float* z2, const float* r1, const float* r2,
     const uint16_t* keep_f16, const float* routed_norm, const half* routed_suh,
     half* x_rot_out, float eps, const int32_t* d_early_stop,
-    cudaStream_t stream, bool use_silu = false);
+    cudaStream_t stream, bool use_silu = false,
+    void* multicta_scratch = nullptr, int multicta_cap_rows = 0);
 void launch_w80_gate_early_stop_mshared(
     const uint16_t* blob, int m, const float* h, const float* scalars, float tau,
     float* scratch_mid, int32_t* scratch_done,
@@ -57,10 +58,11 @@ void launch_w80_gate_early_stop_mshared(
 void launch_w80_cd_dab_fused(
     const uint16_t* blob, int m, const uint8_t* mask,
     const float* base, const float* v4, float* out,
-    cudaStream_t stream);
+    cudaStream_t stream, float* scratch_mid = nullptr);
 } // namespace hf::nemochonk::v4_speed
 #endif
 #include "nemochonk_v4_prefix_cache.hpp"
+#include "nemochonk_v4_tail_snap_align.hpp"
 #include "nemochonk_batch_unlock_policy.hpp"
 #include "nemochonk_agentic_ttft.hpp"
 #include "nemochonk_schnellspur.hpp"
@@ -1893,6 +1895,10 @@ public:
             lora_phase_state_ = (inst_open_id_ >= 0 && inst_close_id_ >= 0) ? 0u : 2u;
         }
     }
+    void set_lora_tool_calls_id(int64_t tool_calls_id) noexcept { tool_calls_id_ = tool_calls_id; }
+    int64_t lora_tool_calls_id() const noexcept { return tool_calls_id_; }
+    void set_lora_answer_skip_tool_calls(bool skip) noexcept { lora_answer_skip_tool_calls_ = skip; }
+    bool lora_answer_skip_tool_calls() const noexcept { return lora_answer_skip_tool_calls_; }
     void set_lora_expect_think(bool expect_think) noexcept { lora_expect_think_ = expect_think; }
     int64_t think_open_id() const noexcept { return think_open_id_; }
     int64_t think_close_id() const noexcept { return think_close_id_; }
@@ -2261,15 +2267,12 @@ public:
         int env_val, bool kv_is_host, bool pageable_8m, int m_rows, bool sparse,
         bool have_stage, bool prefetch_active, bool capturing,
         size_t visible_end_rows, size_t row_bytes, size_t stage_cap_bytes,
-        bool kv_native_pool = false) noexcept {
-        const bool pool_ok = !pageable_8m || kv_native_pool;
-        const bool on = (env_val == 1) || (env_val < 0 && kv_is_host && pool_ok);
-        if (!on || !kv_is_host || !pool_ok || m_rows < 16 || !sparse ||
-            !have_stage || prefetch_active || capturing) {
-            return false;
-        }
-        if (row_bytes == 0 || visible_end_rows == 0) return false;
-        return visible_end_rows <= stage_cap_bytes / row_bytes;
+        bool kv_native_pool = false, bool runtime_lora_active = false) noexcept {
+        return mqa_vram_stage_eligible_policy(
+            env_val, kv_is_host, pageable_8m, m_rows, sparse,
+            have_stage, prefetch_active, capturing,
+            visible_end_rows, row_bytes, stage_cap_bytes,
+            kv_native_pool, runtime_lora_active);
     }
     void capture_prefix_snapshot();
     void capture_hot_tail_snapshot();
@@ -2594,6 +2597,26 @@ public:
     bool probe_think_close_counterfactual(
         int64_t think_close_id,
         hf::nemochonk::bp_ctc::BpCtcProbeInput& out_probe) noexcept;
+
+    // W106 T6: 0-byte-extra-VRAM persistent-mode tool-turn peek transaction reusing
+    // W97-T1's d_shared_big_ GDP3 snapshot. Commits in-place on [TOOL_CALLS] (0 extra forward
+    // pass, 0 rollback) or restores exact pre-[/THINK] state in ~36 us on final-answer prose.
+    struct ToolPeekSnapshot {
+        bool active = false;
+        size_t saved_scores_bytes = 0;
+        bool saved_use_m1_graphs = false;
+        bool saved_has_dfly21_h = false;
+        bool saved_dfly21_topk_valid[2] = {false, false};
+        int saved_last_logits_rows = 0;
+        int saved_last_logits_selected_row = 0;
+        bool saved_cls_v2_pending_valid = false;
+        bool backed_up_local_hid = false;
+        bool backed_up_dfly_h1 = false;
+    };
+    bool begin_tool_peek(ToolPeekSnapshot& snap, int max_peek_tokens = 1) noexcept;
+    bool step_tool_peek(int64_t tok_id, int32_t* h_argmax_out, bool return_logits) noexcept;
+    void commit_tool_peek(ToolPeekSnapshot& snap, const int64_t* peeked_toks, int n_peeked) noexcept;
+    void rollback_tool_peek(ToolPeekSnapshot& snap) noexcept;
 
     bool ak5_gdp3_ring_enabled() const noexcept { return ak5_enabled_ && ak5_ring_.allocated(); }
     int ak5_ring_interval() const noexcept { return ak5_ring_.interval(); }
@@ -3308,9 +3331,9 @@ private:
         return desc.rank > 0 && desc.scale != 0.0f;
     }
     inline bool runtime_lora_effective_active() const noexcept {
-        return !in_v4_micro_m2_ &&
-               ((has_slot0_ && slot0_alpha_ > 0.0f) || has_slot1_ ||
-                (has_runtime_lora_ && lora_batch_active_));
+        return RuntimeLoRAState{
+            has_runtime_lora_, active_runtime_lora_idx_, has_slot0_ && slot0_alpha_ > 0.0f, has_slot1_}
+            .is_effective_for_batch(lora_batch_active_, in_v4_micro_m2_);
     }
     inline int current_lora_graph_variant() const noexcept {
         const int s0 = (has_slot0_ && slot0_alpha_ > 0.0f) ? 1 : 0;
@@ -3664,6 +3687,7 @@ private:
     // Wave-98 T2 helpers (0 B VRAM, zero overhead when NEFON_PRO7_DUAL_GPU=0).
     int pro7_min_pos_ = 0;
     bool pro7_stream_prefill_ = false;
+    int pro7_stream_min_tokens_ = -1;  // NEFON_PRO7_STREAM_MIN_TOKENS (-1: follow pro7_effective_min_pos())
     int pro7_effective_min_pos() const noexcept {
         return pro7_ipc::effective_min_pos(pro7_min_pos_, hot_vram_tier_tokens_, kv_mirror_.rows(), cfg_.dsa_topk);
     }
@@ -3671,6 +3695,16 @@ private:
         return pro7_ipc_connected() && end > pro7_effective_min_pos() &&
                static_cast<uint64_t>(end) <= pro7_client_.max_tokens();
     }
+    // Wave-106: prefill-time stream upload gate. The last local token count may differ from the decode
+    // gate (NEFON_PRO7_STREAM_MIN_TOKENS), so an upload never fires for prompts that fit the XTX mirror.
+    bool pro7_stream_remote(int end) const noexcept {
+        return pro7_ipc_connected() && end > pro7_ipc::effective_stream_min_tokens(
+                                               pro7_stream_min_tokens_, pro7_effective_min_pos()) &&
+               static_cast<uint64_t>(end) <= pro7_client_.max_tokens();
+    }
+    // Wave-106: at most one immutable-prefix upload in flight; the final chunk uploads after Token-0
+    // logits are on the host. Every reader of pro7_synced_rows_ / issuer of a Pro VII RPC joins first.
+    void pro7_join_upload() noexcept;
     void init_pro7_dual_gpu_if_enabled() noexcept;
     void release_pro7_dual_gpu() noexcept;
     void pro7_sync_truncate_if_needed(int target_pos) noexcept;
@@ -4011,6 +4045,8 @@ private:
     int64_t inst_open_id_ = -1;
     int64_t inst_close_id_ = -1;
     int64_t phase_eos_id_ = -1;
+    int64_t tool_calls_id_ = -1;
+    bool lora_answer_skip_tool_calls_ = true;
     int runtime_lora_num_slots_ = 0;
     int runtime_lora_max_rank_ = 0;
     mutable std::mutex active_lora_mtx_;
@@ -4400,6 +4436,23 @@ private:
     __nv_bfloat16* routed_scratch(int M) const noexcept {
         return (d_moe_branch_scratch_ != nullptr && M <= 8) ? d_moe_branch_scratch_ : d_scratch_bf16_;
     }
+    // Wave-106 Track 9: disjoint small-pass (M<=8) scratch slice inside d_scratch_bf16_[0..36 MiB),
+    // strictly below pool_ws ([end - 32 MiB, end - 16 MiB)). Falls back to d_scratch_bf16_ when flag is off.
+    __nv_bfloat16* trunk_scratch(hf::any_order::TrunkScratchSlot slot, int M) const noexcept {
+        if (!hf::any_order::trunk_scratch_narrow_enabled() ||
+            d_moe_branch_scratch_ == nullptr || d_scratch_bf16_ == nullptr ||
+            kv_prefetch_active_ || M < 1 || M > 8) {
+            return d_scratch_bf16_;
+        }
+        const size_t off = hf::any_order::trunk_scratch_slot_offset(slot);
+        const size_t need = off + hf::any_order::trunk_scratch_slot_bytes(slot);
+        if (need > scratch_bf16_elems_ * sizeof(__nv_bfloat16)) return d_scratch_bf16_;
+        const uintptr_t sc_addr = reinterpret_cast<uintptr_t>(d_scratch_bf16_);
+        const uintptr_t moe_addr = reinterpret_cast<uintptr_t>(d_moe_branch_scratch_);
+        constexpr size_t kPoolPart = 16ULL << 20;
+        if (moe_addr < sc_addr + kPoolPart || need > (moe_addr - kPoolPart) - sc_addr) return d_scratch_bf16_;
+        return reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(d_scratch_bf16_) + off);
+    }
     KvScratchMirror kv_mirror_;
     int kv_mirror_keep_rows_ = 0;
     uint8_t* d_kv_mirror_extra_ = nullptr;
@@ -4449,6 +4502,8 @@ private:
     std::thread deferred_ladder_thread_;
     std::atomic<bool> deferred_ladder_active_{false};
     int deferred_ladder_end_pos_ = 0;
+    std::thread pro7_upload_thread_;  // Wave-106: Pro VII stream-prefill upload worker (joined by pro7_join_upload)
+    double prefix_save_drain_ms_ = 0.0;  // Wave-106: GPU drain time inside save_prefix_boundaries (telemetry split)
     void invalidate_p1c_vram_slab_tag(bool wait_inflight = true) noexcept;
     bool resolve_p1c_vram_slab_target(
         uint8_t*& out_ptr, size_t& out_bytes, int& out_single_rows, bool& out_is_hot_alias) const noexcept;
@@ -5899,6 +5954,7 @@ private:
     bool v4_prefix_cache_enabled_ = true;
     int v4_k_micro_ = 1;
     int v4_prefill_tail_tokens_ = 0;
+    int v4_tail_snap_align_ = 0;  // Wave-106: NEFON_V4_TAIL_SNAP_ALIGN (0 = off)
     bool v4_prefill_k1_bypass_ = false;
     bool in_v4_micro_m2_ = false;
     bool v4_m2_reuse_m1_topk_ = false;
@@ -5906,6 +5962,7 @@ private:
     bool v4_readonly_ghost_ = false;
     bool v4_dsa_ro_skip_kv_ = true;
     int v4_pair_mall_cache_ = 0;  // Wave-90 T2: NEFON_V4_PAIR_MALL_CACHE in {0, 1, 2} (default 0)
+    bool v4_mall_shexp_reuse_ = false;  // W106-T10: NEFON_V4_MALL_SHEXP_REUSE (default 0)
     hf::v4_pair_mall::V4PairMallNtPolicy active_v4_pair_mall_nt_{};
     // Wave-100 (Deliverable 2): Real-File LeapStep macro_r1_to_r2 (0 B VRAM when OFF).
     // Modell Safety Addendum: `d_v4_leapstep_h_out_` is strictly separate from `d_mixed_`
@@ -6087,6 +6144,7 @@ private:
     bool v4_bank_bf16_ = false;
     bool v4_w80_fused_ = false;              // Wave-80 V4 Sub-11ms fused M-shared + Q1 LC-DMoE (NEFON_V4_W80_FUSED=1)
     bool v4_w84_fused_m4_ = false;           // Wave-84 Track A fused single-launch BF16 M=4..6 (NEFON_V4_W84_FUSED_M4=1)
+    bool v4_bridges_multicta_ = false;       // W106-T10: NEFON_V4_BRIDGES_MULTICTA (default 0)
     float* d_v4_routed_out_ = nullptr;       // [8, 3072] FP32 (96 KiB, RegionTable + QueueAffinity::RoutedMoE)
     size_t v4_routed_out_bytes_ = 0;
     v4_nested::V4MicroBankDevice v4_bank_micro_{};
@@ -6141,6 +6199,8 @@ private:
     float* d_v4_dh_delta_ = nullptr;         // [v4_speed_row_cap_, 16384] FP32
     float* d_v4_speed_mid_ = nullptr;        // [v4_speed_row_cap_, 64] FP32 (2-stage CD/DH + W80 gate scratch)
     size_t v4_speed_mid_bytes_ = 0;
+    void* d_v4_lc_mcta_scratch_ = nullptr;   // W106-T10: ~27 KiB LC-DMoE multi-CTA scratch (only when NEFON_V4_BRIDGES_MULTICTA=1)
+    size_t v4_lc_mcta_scratch_bytes_ = 0;
     int32_t* d_v4_gate_done_ = nullptr;      // [1] lock-free last-CTA arrival counter for W80 M-shared gate
     float* d_v4_gate_scalars_ = nullptr;     // [8, 4] FP32 (128 B outside arena_)
     float* h_v4_gate_scalars_pinned_ = nullptr; // [8, 4] FP32 pinned host staging

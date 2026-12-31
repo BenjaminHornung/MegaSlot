@@ -86,8 +86,14 @@ inline ProducerCaps tail_producer_caps(std::string_view dem, const Signature& s)
 }
 
 inline TailMatch tail_match_ex(std::string_view dem, const Signature& s, bool w82_gaps, bool tail_decensor) {
+    // Wave-106 Track 7: include W94 3-arg LDS_BAR siblings (<3, false, false>, <3, false, true>)
+    // and wide_res_write_and_dual_read_h3072_r3_fp24_w94_kernel (all share identical 18-arg UpdateArgs
+    // ABI and 0-ULP arithmetic with wide_res_rows::run). Pre-W94 2-arg form kept for compat.
     if (dem.find("wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false>(") != std::string_view::npos ||
-        dem.find("wide_res_write_and_dual_read_h3072_r3_fp24_kernel(") != std::string_view::npos) {
+        dem.find("wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false, false>(") != std::string_view::npos ||
+        dem.find("wide_res_write_and_dual_read_rmsnorm_f4_fp24_kernel<3, false, true>(") != std::string_view::npos ||
+        dem.find("wide_res_write_and_dual_read_h3072_r3_fp24_kernel(") != std::string_view::npos ||
+        dem.find("wide_res_write_and_dual_read_h3072_r3_fp24_w94_kernel(") != std::string_view::npos) {
         return has_kinds(s, kUpdateKinds) ? TailMatch{TailRole::Update, TailUpdateKind::DualRead, true, true} : TailMatch{};
     }
     if (w82_gaps) {

@@ -236,6 +236,10 @@ bool mtp_known() {
     static const bool on = env_on("NEFON_GRAPH_MTP_KNOWN");
     return on;
 }
+bool trunk_scratch_narrow() {
+    static const bool on = env_on("NEFON_GRAPH_TRUNK_SCRATCH_NARROW");
+    return on;
+}
 
 const Known& known_kernel(const void* fn, hipStream_t s) {
     auto it = g_sigs.find(fn);
@@ -668,6 +672,7 @@ Stats stats() noexcept {
 }
 bool level_order_enabled() noexcept { return level_order(); }
 bool lora_tail_enabled() noexcept { return lora_tail(); }
+bool trunk_scratch_narrow_enabled() noexcept { return trunk_scratch_narrow(); }
 void register_decensor_tail_kernel(const void* base_fn, const void* dec_fn) noexcept {
     if (!base_fn || !dec_fn) return;
     std::lock_guard<std::mutex> lk(g_mu);
@@ -701,7 +706,7 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             Capture& c = *it->second;
             const Known& kernel = known_kernel(fn, s);
             const Signature& sig = kernel.sig;
-            const bool known = collect_accesses(sig, args, resolve, c.acc, w363_known(), kernel.demangled, mtp_known());
+            const bool known = collect_accesses(sig, args, resolve, c.acc, w363_known(), kernel.demangled, mtp_known(), trunk_scratch_narrow());
             const int own_bank = sig.bank_arg >= 0 ? *static_cast<const int*>(args[sig.bank_arg]) : 0;
             elide = c.group.admit(c.acc, known);
             int chosen_bank = own_bank;
@@ -809,6 +814,7 @@ ScopedQueueTag::~ScopedQueueTag() noexcept {}
 Stats stats() noexcept { return {}; }
 bool level_order_enabled() noexcept { return false; }
 bool lora_tail_enabled() noexcept { return false; }
+bool trunk_scratch_narrow_enabled() noexcept { return false; }
 } // namespace hf::any_order
 
 #endif

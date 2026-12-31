@@ -101,8 +101,11 @@ struct V4PairMallNtPolicy {
 //   0: Legacy (-1 everywhere; 100% bit-identical to 47b90ed).
 //   1: Temporal MALL-cached (nt_override = 0) across all micro-passes m=1..k_micro (0/0/0 for 3x1, 0/0 for 2x1).
 //   2: Same as 1 for m < k_micro, plus nt_override = 1 (slc=1 dlc=1) on final pass m == k_micro (0/0/1 for 3x1, 0/1 for 2x1).
-//      When w96_mall_color_opt=true (NEFON_W96_MALL_COLOR_OPT=1), mode 2 also forces b1_shexp (15.03 MiB) to
-//      nt_override = 1 (slc dlc) across all micro-passes so cached pair weights + MTP/DH20K stay <= 96 MiB MALL.
+//      When w96_mall_color_opt=true (NEFON_W96_MALL_COLOR_OPT=1) and mall_shexp_reuse=false, mode 2 also forces
+//      b1_shexp (15.03 MiB) to nt_override = 1 (slc dlc) across all micro-passes so cached pair weights + MTP/DH20K
+//      fit <= 96 MiB MALL. When mall_shexp_reuse=true (NEFON_V4_MALL_SHEXP_REUSE=1), b1_shexp follows target_nt
+//      (NT=0 / MALL-cached on m < k_micro where it IS reused, NT=1 on final pass m == k_micro), avoiding
+//      126-252 MB/step of unnecessary DRAM traffic under 8-pair LRU eviction while keeping all other W96 bypasses ON.
 // Only activates when eff_k_micro >= 2 and 1 <= M <= 17 (nefon_nontemporal_weight_loads range).
 // Non-reused projections (indexer under reuse_m1_topk, shexp under Skip, routed_bridge/gate when skipped in m>=2,
 // unfused dsa_kv under ro_skip_kv) stay -1 so they never pollute the 96 MiB MALL.
@@ -116,7 +119,8 @@ constexpr V4PairMallNtPolicy resolve_v4_pair_mall_policy(
     bool v4_speed_lc_active,
     bool reuse_m1_topk_active,
     bool dsa_ro_skip_kv_active,
-    bool w96_mall_color_opt = false) noexcept
+    bool w96_mall_color_opt = false,
+    bool mall_shexp_reuse = false) noexcept
 {
     if (mode <= 0 || mode > 2 || eff_k_micro < 2 || M < 1 || M > 17 ||
         micro_pass < 1 || micro_pass > eff_k_micro) {
@@ -124,6 +128,7 @@ constexpr V4PairMallNtPolicy resolve_v4_pair_mall_policy(
     }
     const int target_nt = (mode == 2 && micro_pass == eff_k_micro) ? 1 : 0;
     const bool reuse_shexp = (ffn_mode != V4PairFfnMode::Skip);
+    const bool force_shexp_nt = (mode == 2 && w96_mall_color_opt && !mall_shexp_reuse);
     const bool reuse_routed_bridge =
         (ffn_mode == V4PairFfnMode::Full) ||
         (ffn_mode == V4PairFfnMode::ReuseRoutes) ||
@@ -136,7 +141,7 @@ constexpr V4PairMallNtPolicy resolve_v4_pair_mall_policy(
     p.dense = target_nt;
     p.dsa_kv = dsa_ro_skip_kv_active ? -1 : target_nt;
     p.indexer = reuse_m1_topk_active ? -1 : target_nt;
-    p.shexp = reuse_shexp ? ((mode == 2 && w96_mall_color_opt) ? 1 : target_nt) : -1;
+    p.shexp = reuse_shexp ? (force_shexp_nt ? 1 : target_nt) : -1;
     p.routed_bridge = reuse_routed_bridge ? target_nt : -1;
     p.gate = reuse_gate ? target_nt : -1;
     p.routed_moe_experts = -1;  // Strictly invariant: never cache 512E routed MoE in MALL.
@@ -158,9 +163,10 @@ constexpr V4PairMallFootprint compute_v4_pair_mall_footprint(
     bool reuse_m1_topk_active,
     bool dsa_ro_skip_kv_active,
     const V4PairWeightBytes& w = kCoreV7PairWeights,
-    bool w96_mall_color_opt = false) noexcept
+    bool w96_mall_color_opt = false,
+    bool mall_shexp_reuse = false) noexcept
 {
-    const bool reuse_shexp = (ffn_mode != V4PairFfnMode::Skip) && !w96_mall_color_opt;
+    const bool reuse_shexp = (ffn_mode != V4PairFfnMode::Skip) && (!w96_mall_color_opt || mall_shexp_reuse);
     const bool reuse_routed_bridge =
         (ffn_mode == V4PairFfnMode::Full) ||
         (ffn_mode == V4PairFfnMode::ReuseRoutes) ||
@@ -209,11 +215,37 @@ constexpr int resolve_mtp_19e_nt_override(
     return (v4_loop_enabled && v4_pair_mall_cache == 2 && w96_mall_color_opt) ? 1 : -1;
 }
 
+constexpr size_t compute_v4_pair_pass_mall_bytes(
+    int mode,
+    int micro_pass,
+    int eff_k_micro,
+    V4PairFfnMode ffn_mode,
+    bool v4_speed_lc_active,
+    bool reuse_m1_topk_active,
+    bool dsa_ro_skip_kv_active,
+    bool w96_mall_color_opt = false,
+    bool mall_shexp_reuse = false,
+    const V4PairWeightBytes& w = kCoreV7PairWeights) noexcept
+{
+    if (mode <= 0 || mode > 2 || eff_k_micro < 2 || micro_pass < 1 || micro_pass > eff_k_micro) {
+        return 0ULL;
+    }
+    if (mode == 2 && micro_pass == eff_k_micro) {
+        return 0ULL;
+    }
+    const bool effective_bypass_shexp = (mode == 2 && w96_mall_color_opt && !mall_shexp_reuse);
+    const auto fp = compute_v4_pair_mall_footprint(
+        ffn_mode, v4_speed_lc_active, reuse_m1_topk_active, dsa_ro_skip_kv_active,
+        w, effective_bypass_shexp, false);
+    return (micro_pass == 1) ? fp.m1_cached_bytes : fp.reused_total_bytes;
+}
+
 constexpr size_t compute_v4_mode2_mall_resident_bytes(
     bool w96_mall_color_opt,
     bool v4_speed_lc_active = false,
     bool reuse_m1_topk_active = true,
-    bool dsa_ro_skip_kv_active = true) noexcept
+    bool dsa_ro_skip_kv_active = true,
+    bool mall_shexp_reuse = false) noexcept
 {
     const auto fp = compute_v4_pair_mall_footprint(
         V4PairFfnMode::SharedOnly,
@@ -221,7 +253,8 @@ constexpr size_t compute_v4_mode2_mall_resident_bytes(
         reuse_m1_topk_active,
         dsa_ro_skip_kv_active,
         kCoreV7PairWeights,
-        w96_mall_color_opt);
+        w96_mall_color_opt,
+        mall_shexp_reuse);
     const size_t mtp_bytes = w96_mall_color_opt
         ? kMtpDenseBytes
         : (kMtpDenseBytes + kMtp19ExpertsBytes);

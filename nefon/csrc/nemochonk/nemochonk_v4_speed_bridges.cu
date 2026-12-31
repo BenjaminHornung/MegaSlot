@@ -1086,6 +1086,258 @@ __global__ __launch_bounds__(threads) void w80_v4_cd_dab_fused_kernel(
         out[i] = (d == 0.f) ? src : (src + d);
     }
 }
+// Wave-106 Track-10 (NEFON_V4_BRIDGES_MULTICTA=1): multi-CTA split kernels for
+// w80_v4_lc_rmsnorm_wht128 (4 -> 80 / 48 CTAs @ M=4) and w80_v4_cd_dab (1..4 -> 16..64 / 24..96 CTAs).
+// Wait-free self-resetting arrival counter (no spin-waits, graph-capturable, 0-ULP matmul parity).
+template <bool USE_SILU, bool W96_MALL_COLOR_OPT = false>
+__global__ __launch_bounds__(lc_mcta_s1_threads) void w80_v4_lc_rmsnorm_wht128_s1_kernel(
+    const uint16_t* __restrict__ pair_w,
+    const uint8_t*  __restrict__ mask,
+    const float*    __restrict__ z1,
+    const float*    __restrict__ z2,
+    const float*    __restrict__ r1,
+    const float*    __restrict__ r2,
+    float*          __restrict__ lc_mid,
+    const int32_t*  __restrict__ d_early_stop)
+{
+    if (d_early_stop != nullptr && d_early_stop[0] != 0) return;
+
+    const int row  = static_cast<int>(blockIdx.y);
+    if (mask != nullptr && mask[row] == 0u) return;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h    = static_cast<int>(blockIdx.x) * lc_mcta_s1_waves + warp;
+
+    __shared__ alignas(16) float s_x[2048];
+    __shared__ float s_sums[3][lc_mcta_s1_waves];
+    __shared__ float s_inv[3];
+
+    const size_t z_off = static_cast<size_t>(row) * 768u;
+    const size_t r_off = static_cast<size_t>(row) * 512u;
+    float sq_dz = 0.f, sq_z2 = 0.f, sq_dr = 0.f;
+    for (int i = tid; i < 768; i += lc_mcta_s1_threads) {
+        const float v2 = z2[z_off + static_cast<size_t>(i)];
+        const float vd = v2 - z1[z_off + static_cast<size_t>(i)];
+        s_x[i]       = vd;
+        s_x[768 + i] = v2;
+        sq_dz = fmaf(vd, vd, sq_dz);
+        sq_z2 = fmaf(v2, v2, sq_z2);
+    }
+    for (int i = tid; i < 512; i += lc_mcta_s1_threads) {
+        const float vr = r2[r_off + static_cast<size_t>(i)] - r1[r_off + static_cast<size_t>(i)];
+        s_x[1536 + i] = vr;
+        sq_dr = fmaf(vr, vr, sq_dr);
+    }
+    sq_dz = reduce32(sq_dz);
+    sq_z2 = reduce32(sq_z2);
+    sq_dr = reduce32(sq_dr);
+    if (lane == 0) {
+        s_sums[0][warp] = sq_dz;
+        s_sums[1][warp] = sq_z2;
+        s_sums[2][warp] = sq_dr;
+    }
+    __syncthreads();
+    if (tid < 3) {
+        const float n_inv = (tid < 2) ? (1.f / 768.f) : (1.f / 512.f);
+        float tot = 0.f;
+#pragma unroll
+        for (int w = 0; w < lc_mcta_s1_waves; ++w) tot += s_sums[tid][w];
+        s_inv[tid] = rsqrtf(tot * n_inv + 1e-6f);
+    }
+    __syncthreads();
+
+    const float inv0 = s_inv[0], inv1 = s_inv[1], inv2 = s_inv[2];
+    for (int i = tid; i < 768; i += lc_mcta_s1_threads) {
+        s_x[i]       = s_x[i]       * inv0 * fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(pair_w, static_cast<size_t>(i)));
+        s_x[768 + i] = s_x[768 + i] * inv1 * fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(pair_w, 768u + static_cast<size_t>(i)));
+    }
+    for (int i = tid; i < 512; i += lc_mcta_s1_threads) {
+        s_x[1536 + i] = s_x[1536 + i] * inv2 * fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(pair_w, 1536u + static_cast<size_t>(i)));
+    }
+    __syncthreads();
+
+    const float a =
+        w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(pair_w, size_t(dz)  + static_cast<size_t>(h) * 768u, s_x,        768, lane) +
+        w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(pair_w, size_t(z2w) + static_cast<size_t>(h) * 768u, s_x + 768,  768, lane) +
+        w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(pair_w, size_t(rw)  + static_cast<size_t>(h) * 512u, s_x + 1536, 512, lane);
+    if (lane == 0) {
+        lc_mid[static_cast<size_t>(row) * 80u + static_cast<size_t>(h)] =
+            USE_SILU ? silu(a) : clamped_relu2_limit(a);
+    }
+}
+
+template <bool W96_MALL_COLOR_OPT = false>
+__global__ __launch_bounds__(lc_mcta_s2_threads) void w80_v4_lc_rmsnorm_wht128_s2_kernel(
+    const uint16_t* __restrict__ pair_w,
+    const uint8_t*  __restrict__ mask,
+    const uint16_t* __restrict__ keep_f16,
+    const float*    __restrict__ routed_norm,
+    const half*     __restrict__ routed_suh,
+    half*           __restrict__ x_rot_out,
+    const float*    __restrict__ lc_mid,
+    float*          __restrict__ lc_y,
+    float*          __restrict__ lc_sq,
+    int32_t*        __restrict__ lc_done,
+    float           eps,
+    const int32_t*  __restrict__ d_early_stop)
+{
+    if (d_early_stop != nullptr && d_early_stop[0] != 0) return;
+
+    const int blk  = static_cast<int>(blockIdx.x);
+    const int row  = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int i    = blk * lc_mcta_s2_cols_per_cta + tid;
+    const size_t z_off = static_cast<size_t>(row) * 768u;
+    const bool inactive = (mask != nullptr) && (mask[row] == 0u);
+
+    __shared__ float s_mid[80];
+    __shared__ float s_red[lc_mcta_s2_waves];
+    __shared__ float s_inv;
+    __shared__ int   s_is_last;
+
+    if (!inactive) {
+        s_mid[tid] = lc_mid[static_cast<size_t>(row) * 80u + static_cast<size_t>(tid)];
+        if (tid + lc_mcta_s2_threads < 80) {
+            s_mid[tid + lc_mcta_s2_threads] =
+                lc_mid[static_cast<size_t>(row) * 80u + static_cast<size_t>(tid + lc_mcta_s2_threads)];
+        }
+        __syncthreads();
+    }
+
+    float y = 0.f;
+    if (inactive) {
+        y = __half2float(__ushort_as_half(keep_f16[z_off + static_cast<size_t>(i)]));
+    } else {
+        const float a = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(pair_w, size_t(alpha + i)));
+        const float h = __half2float(__ushort_as_half(keep_f16[z_off + static_cast<size_t>(i)]));
+        y = (a == 0.f) ? h : (h + a * dot_bf16_lds<80, W96_MALL_COLOR_OPT>(pair_w, size_t(up) + static_cast<size_t>(i) * 80u, s_mid));
+    }
+    lc_y[z_off + static_cast<size_t>(i)] = y;
+
+    const float sq = reduce32(y * y);
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float btot = 0.f;
+#pragma unroll
+        for (int w = 0; w < lc_mcta_s2_waves; ++w) btot += s_red[w];
+        lc_sq[static_cast<size_t>(row) * static_cast<size_t>(lc_mcta_s2_ctas_per_row) + static_cast<size_t>(blk)] = btot;
+    }
+    __syncthreads();
+
+    if (tid == 0) s_is_last = w80_arrive_last(&lc_done[row], lc_mcta_s2_ctas_per_row);
+    __syncthreads();
+    if (!s_is_last) return;
+    w80_acquire_fence();
+
+    if (tid == 0) {
+        const float* sq_row = lc_sq + static_cast<size_t>(row) * static_cast<size_t>(lc_mcta_s2_ctas_per_row);
+        float tot = 0.f;
+#pragma unroll
+        for (int b = 0; b < lc_mcta_s2_ctas_per_row; ++b) tot += sq_row[b];
+        s_inv = rsqrtf(tot / 768.f + eps);
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    for (int wb = warp; wb < 6; wb += lc_mcta_s2_waves) {
+        const int col = (wb << 7) + (lane << 2);
+        const float4 xf = *reinterpret_cast<const float4*>(lc_y + z_off + static_cast<size_t>(col));
+        const float4 nw = __ldg(reinterpret_cast<const float4*>(routed_norm + col));
+        const uint2  sv = __ldg(reinterpret_cast<const uint2*>(routed_suh + col));
+        const half2  s0 = *reinterpret_cast<const half2*>(&sv.x);
+        const half2  s1 = *reinterpret_cast<const half2*>(&sv.y);
+        float v0 = (xf.x * inv * nw.x) * __low2float(s0);
+        float v1 = (xf.y * inv * nw.y) * __high2float(s0);
+        float v2 = (xf.z * inv * nw.z) * __low2float(s1);
+        float v3 = (xf.w * inv * nw.w) * __high2float(s1);
+        w80_wht128_warp_f32(v0, v1, v2, v3, lane);
+        uint2 ov;
+        const half2 o0 = __floats2half2_rn(v0, v1);
+        const half2 o1 = __floats2half2_rn(v2, v3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(x_rot_out + z_off + static_cast<size_t>(col)) = ov;
+    }
+}
+
+template <bool HAS_BASE, bool W96_MALL_COLOR_OPT = false>
+__global__ __launch_bounds__(cd_mcta_s1_threads) void w80_v4_cd_dab_s1_kernel(
+    const uint16_t* __restrict__ cd_w,
+    const uint8_t*  __restrict__ mask,
+    const float*    __restrict__ base,
+    const float*    __restrict__ v4,
+    float*          __restrict__ scratch_mid)
+{
+    const int row  = static_cast<int>(blockIdx.y);
+    if (mask != nullptr && mask[row] == 0u) return;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r    = static_cast<int>(blockIdx.x) * cd_mcta_s1_waves + warp;
+
+    if constexpr (HAS_BASE) base += static_cast<size_t>(row) * 3072u;
+    v4 += static_cast<size_t>(row) * 3072u;
+
+    __shared__ alignas(16) float s_x[3072];
+    __shared__ float s_sums[cd_mcta_s1_waves];
+
+    float sq = 0.f;
+    for (int i = tid; i < 3072; i += cd_mcta_s1_threads) {
+        const float d = HAS_BASE ? (v4[i] - base[i]) : v4[i];
+        s_x[i] = d;
+        sq = fmaf(d, d, sq);
+    }
+    sq = reduce32(sq);
+    if (lane == 0) s_sums[warp] = sq;
+    __syncthreads();
+    const float tot = reduce32((lane < cd_mcta_s1_waves) ? s_sums[lane] : 0.f);
+    const float inv = rsqrtf(tot / 3072.f + 1e-6f);
+    for (int i = tid; i < 3072; i += cd_mcta_s1_threads) s_x[i] *= inv;
+    __syncthreads();
+
+    const float a = w80_linear_bf16_vec4<W96_MALL_COLOR_OPT>(cd_w, static_cast<size_t>(r) * 3072u, s_x, 3072, lane);
+    if (lane == 0) scratch_mid[static_cast<size_t>(row) * 64u + static_cast<size_t>(r)] = silu(a);
+}
+
+template <bool HAS_BASE, bool W96_MALL_COLOR_OPT = false>
+__global__ __launch_bounds__(cd_mcta_s2_threads) void w80_v4_cd_dab_s2_kernel(
+    const uint16_t* __restrict__ cd_w,
+    const uint8_t*  __restrict__ mask,
+    const float*    __restrict__ base,
+    const float*    __restrict__ v4,
+    const float*    __restrict__ scratch_mid,
+    float*          __restrict__ out)
+{
+    const int row = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int i   = static_cast<int>(blockIdx.x) * cd_mcta_s2_threads + tid;
+
+    if constexpr (HAS_BASE) base += static_cast<size_t>(row) * 3072u;
+    v4  += static_cast<size_t>(row) * 3072u;
+    out += static_cast<size_t>(row) * 3072u;
+
+    if (mask != nullptr && mask[row] == 0u) {
+        out[i] = HAS_BASE ? base[i] : v4[i];
+        return;
+    }
+
+    __shared__ float s_mid[64];
+    if (tid < 64) s_mid[tid] = scratch_mid[static_cast<size_t>(row) * 64u + static_cast<size_t>(tid)];
+    __syncthreads();
+
+    const float y = dot_bf16_lds<64, W96_MALL_COLOR_OPT>(cd_w, size_t(cd_b) + static_cast<size_t>(i) * 64u, s_mid);
+    const float src = HAS_BASE ? base[i] : v4[i];
+    const float diff = HAS_BASE ? (v4[i] - base[i]) : v4[i];
+    const float d = fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(cd_w, size_t(gamma_cd + i))) * y +
+                    fp32(v4s_ld_u16<W96_MALL_COLOR_OPT>(cd_w, size_t(beta_cd + i))) * diff;
+    out[i] = (d == 0.f) ? src : (src + d);
+}
 } // namespace w80_detail
 
 void launch_gate(const uint16_t* blob, int m, const float* h, const float* scalars, float tau, uint8_t* mask,
@@ -1221,12 +1473,50 @@ void launch_w80_lc_rmsnorm_wht128(
     const float* z1, const float* z2, const float* r1, const float* r2,
     const uint16_t* keep_f16, const float* routed_norm, const half* routed_suh,
     half* x_rot_out, float eps, const int32_t* d_early_stop,
-    cudaStream_t stream, bool use_silu)
+    cudaStream_t stream, bool use_silu,
+    void* multicta_scratch, int multicta_cap_rows)
 {
     if (m <= 0 || unsigned(pair) >= 8u || !blob || !z1 || !z2 || !r1 || !r2 ||
         !keep_f16 || !routed_norm || !routed_suh || !x_rot_out) return;
     const uint16_t* pair_w = blob + lc_offset + static_cast<size_t>(pair) * pair_size;
     const bool w96 = v4s_w96_mall_color_opt_enabled();
+    if (multicta_scratch != nullptr && multicta_cap_rows >= m && m <= 65535) {
+        const LcMctaScratchLayout lay = compute_lc_mcta_scratch_layout(multicta_cap_rows);
+        uint8_t* sb = static_cast<uint8_t*>(multicta_scratch);
+        float* lc_mid = reinterpret_cast<float*>(sb + lay.off_mid);
+        float* lc_y = reinterpret_cast<float*>(sb + lay.off_y);
+        float* lc_sq = reinterpret_cast<float*>(sb + lay.off_sq);
+        int32_t* lc_done = reinterpret_cast<int32_t*>(sb + lay.off_done);
+        const dim3 grid1(static_cast<unsigned>(lc_mcta_s1_ctas_per_row), static_cast<unsigned>(m));
+        const dim3 grid2(static_cast<unsigned>(lc_mcta_s2_ctas_per_row), static_cast<unsigned>(m));
+        if (use_silu) {
+            if (w96) {
+                w80_detail::w80_v4_lc_rmsnorm_wht128_s1_kernel<true, true><<<grid1, lc_mcta_s1_threads, 0, stream>>>(
+                    pair_w, mask, z1, z2, r1, r2, lc_mid, d_early_stop);
+            } else {
+                w80_detail::w80_v4_lc_rmsnorm_wht128_s1_kernel<true, false><<<grid1, lc_mcta_s1_threads, 0, stream>>>(
+                    pair_w, mask, z1, z2, r1, r2, lc_mid, d_early_stop);
+            }
+        } else {
+            if (w96) {
+                w80_detail::w80_v4_lc_rmsnorm_wht128_s1_kernel<false, true><<<grid1, lc_mcta_s1_threads, 0, stream>>>(
+                    pair_w, mask, z1, z2, r1, r2, lc_mid, d_early_stop);
+            } else {
+                w80_detail::w80_v4_lc_rmsnorm_wht128_s1_kernel<false, false><<<grid1, lc_mcta_s1_threads, 0, stream>>>(
+                    pair_w, mask, z1, z2, r1, r2, lc_mid, d_early_stop);
+            }
+        }
+        if (w96) {
+            w80_detail::w80_v4_lc_rmsnorm_wht128_s2_kernel<true><<<grid2, lc_mcta_s2_threads, 0, stream>>>(
+                pair_w, mask, keep_f16, routed_norm, routed_suh, x_rot_out,
+                lc_mid, lc_y, lc_sq, lc_done, eps, d_early_stop);
+        } else {
+            w80_detail::w80_v4_lc_rmsnorm_wht128_s2_kernel<false><<<grid2, lc_mcta_s2_threads, 0, stream>>>(
+                pair_w, mask, keep_f16, routed_norm, routed_suh, x_rot_out,
+                lc_mid, lc_y, lc_sq, lc_done, eps, d_early_stop);
+        }
+        return;
+    }
     if (use_silu) {
         if (w96) {
             w80_detail::w80_v4_lc_rmsnorm_wht128_kernel<true, true><<<m, threads, 0, stream>>>(
@@ -1281,11 +1571,33 @@ void launch_w80_gate_early_stop_mshared(
 void launch_w80_cd_dab_fused(
     const uint16_t* blob, int m, const uint8_t* mask,
     const float* base, const float* v4, float* out,
-    cudaStream_t stream)
+    cudaStream_t stream, float* scratch_mid)
 {
     if (m <= 0 || !blob || !v4 || !out) return;
     const uint16_t* cd_w = blob + cd_offset;
     const bool w96 = v4s_w96_mall_color_opt_enabled();
+    if (scratch_mid != nullptr && m <= 65535) {
+        const dim3 grid1(static_cast<unsigned>(cd_mcta_s1_ctas_per_row), static_cast<unsigned>(m));
+        const dim3 grid2(static_cast<unsigned>(cd_mcta_s2_ctas_per_row), static_cast<unsigned>(m));
+        if (base != nullptr) {
+            if (w96) {
+                w80_detail::w80_v4_cd_dab_s1_kernel<true, true><<<grid1, cd_mcta_s1_threads, 0, stream>>>(cd_w, mask, base, v4, scratch_mid);
+                w80_detail::w80_v4_cd_dab_s2_kernel<true, true><<<grid2, cd_mcta_s2_threads, 0, stream>>>(cd_w, mask, base, v4, scratch_mid, out);
+            } else {
+                w80_detail::w80_v4_cd_dab_s1_kernel<true, false><<<grid1, cd_mcta_s1_threads, 0, stream>>>(cd_w, mask, base, v4, scratch_mid);
+                w80_detail::w80_v4_cd_dab_s2_kernel<true, false><<<grid2, cd_mcta_s2_threads, 0, stream>>>(cd_w, mask, base, v4, scratch_mid, out);
+            }
+        } else {
+            if (w96) {
+                w80_detail::w80_v4_cd_dab_s1_kernel<false, true><<<grid1, cd_mcta_s1_threads, 0, stream>>>(cd_w, mask, nullptr, v4, scratch_mid);
+                w80_detail::w80_v4_cd_dab_s2_kernel<false, true><<<grid2, cd_mcta_s2_threads, 0, stream>>>(cd_w, mask, nullptr, v4, scratch_mid, out);
+            } else {
+                w80_detail::w80_v4_cd_dab_s1_kernel<false, false><<<grid1, cd_mcta_s1_threads, 0, stream>>>(cd_w, mask, nullptr, v4, scratch_mid);
+                w80_detail::w80_v4_cd_dab_s2_kernel<false, false><<<grid2, cd_mcta_s2_threads, 0, stream>>>(cd_w, mask, nullptr, v4, scratch_mid, out);
+            }
+        }
+        return;
+    }
     if (base != nullptr) {
         if (w96) w80_detail::w80_v4_cd_dab_fused_kernel<true, true><<<m, threads, 0, stream>>>(cd_w, mask, base, v4, out);
         else     w80_detail::w80_v4_cd_dab_fused_kernel<true, false><<<m, threads, 0, stream>>>(cd_w, mask, base, v4, out);

@@ -254,10 +254,21 @@ inline constexpr size_t kExl3MultiGdnOff = 264, kExl3MultiGdnReads = 2, kExl3Mul
 // Wave-83 Track 5: 10 disjoint 4 MiB MTP scratch slices carved inside d_scratch_bf16_ (>= 64 MiB, 0 B extra VRAM).
 inline constexpr size_t kMtpScratchSlotBytes = 4ULL << 20;
 inline constexpr size_t kMtpScratchSlots = 10;
+// Wave-106: bytes a pass of up to 8 rows may use at the start of d_scratch_bf16_: the MTP scratch slices
+// above, or the <= 32 MiB pageable KV stage; every mixer / LM-head scratch is smaller. The MoE-branch
+// scratch (init_moe_branch_scratch) is carved behind them, so the smallest d_scratch_bf16_ that keeps
+// NEFON_GRAPH_LEVEL_ORDER alive is this start region + 16 MiB expert pool + 16 MiB routed projections
+// + 4 KiB alignment (72 MiB). The old 96 MiB floor silently dropped level order at PREFILL_CHUNK=1024
+// (scratch_bf16 92.5 MiB), costing 162 tok/s.
+inline constexpr size_t kSmallPassScratchStartBytes = kMtpScratchSlots * kMtpScratchSlotBytes;
+inline constexpr size_t kMoeBranchPartBytes = 16ULL << 20;
+inline constexpr size_t kMoeBranchScratchMinCapBytes =
+    kSmallPassScratchStartBytes + 2 * kMoeBranchPartBytes + 4096;
 // Audited draft_mtp kernel basenames (all verified opaque=0 against megaslot-serve __device_stub__ symbols).
 inline constexpr std::string_view kMtpKnownKernels[] = {
     "nemochonk_embed_lookup_rows_kernel", "nemochonk_inc_i32_pred_kernel",
-    "w80_v4_cd_dab_fused_kernel", "dh_stage1_kernel", "dh_stage2_kernel",
+    "w80_v4_cd_dab_fused_kernel", "w80_v4_cd_dab_s1_kernel", "w80_v4_cd_dab_s2_kernel",
+    "dh_stage1_kernel", "dh_stage2_kernel",
     "rmsnorm_concat_pair_f32_kernel", "dual_rmsnorm_f32_kernel", "rmsnorm_f32_f4_kernel",
     "nemochonk_mtp_diagsplit_add_kernel",
     "add_rmsnorm_f32_kernel", "add2_rmsnorm_f32_kernel", "layernorm_f32_kernel",
@@ -288,8 +299,8 @@ inline bool is_known_mtp_kernel(std::string_view dem) noexcept {
     }
     return false;
 }
-inline bool parse_template_bool_arg(std::string_view dem, std::string_view kernel_tok,
-                                    size_t arg_idx, bool& out) noexcept {
+inline bool parse_template_arg_token(std::string_view dem, std::string_view kernel_tok,
+                                      size_t arg_idx, std::string_view& out) noexcept {
     const size_t at = dem.find(kernel_tok);
     if (at == std::string_view::npos) return false;
     size_t b = at + kernel_tok.size();
@@ -304,9 +315,8 @@ inline bool parse_template_bool_arg(std::string_view dem, std::string_view kerne
                 std::string_view tok = dem.substr(b, i - b);
                 while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
                 while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
-                if (tok == "true") { out = true; return true; }
-                if (tok == "false") { out = false; return true; }
-                return false;
+                out = tok;
+                return !tok.empty();
             }
             if (ch == '>') return false;
             ++cur;
@@ -314,6 +324,65 @@ inline bool parse_template_bool_arg(std::string_view dem, std::string_view kerne
         }
     }
     return false;
+}
+inline bool parse_template_bool_arg(std::string_view dem, std::string_view kernel_tok,
+                                    size_t arg_idx, bool& out) noexcept {
+    std::string_view tok;
+    if (!parse_template_arg_token(dem, kernel_tok, arg_idx, tok)) return false;
+    if (tok == "true") { out = true; return true; }
+    if (tok == "false") { out = false; return true; }
+    return false;
+}
+
+// Wave-106 Track 9: opt-in trunk decode (M<=8) scratch narrowing & disjoint sub-slice coloring
+// (NEFON_GRAPH_TRUNK_SCRATCH_NARROW=0 default). Every slice lives strictly inside the first 36 MiB
+// of d_scratch_bf16_ (<= kMtpScratchSlots * kMtpScratchSlotBytes = 40 MiB), strictly below
+// init_moe_branch_scratch()'s [end - 32 MiB, end) pool_ws + d_moe_branch_scratch_ partition.
+inline constexpr size_t kTrunkScratchMaxNarrowBytes = 16ULL << 20;
+enum class TrunkScratchSlot : uint8_t {
+    Primary  = 0, // [ 0,  8 MiB): gdp_4out (<=4.73 MiB@M=8), dsa_wq (<=3 MiB), shexp/dense/lm_head
+    DsaKv    = 1, // [ 8, 12 MiB): dsa_wk+wv fused / dsa_wk / gdp_wk (<=0.5 MiB@M=8)
+    DsaV     = 2, // [12, 16 MiB): dsa_wv / gdp_wv
+    AuxGate  = 3, // [16, 20 MiB): gdp_wo_gate / idx_wq_b
+    IdxWk    = 4, // [20, 24 MiB): idx_wk
+    IdxWProj = 5, // [24, 28 MiB): idx_weights_proj
+    GdpDecay = 6, // [28, 32 MiB): gdp_w_decay
+    GdpBeta  = 7, // [32, 36 MiB): gdp_w_beta
+};
+inline constexpr size_t trunk_scratch_slot_offset(TrunkScratchSlot s) noexcept {
+    switch (s) {
+        case TrunkScratchSlot::Primary:  return 0ULL;
+        case TrunkScratchSlot::DsaKv:    return 8ULL  << 20;
+        case TrunkScratchSlot::DsaV:     return 12ULL << 20;
+        case TrunkScratchSlot::AuxGate:  return 16ULL << 20;
+        case TrunkScratchSlot::IdxWk:    return 20ULL << 20;
+        case TrunkScratchSlot::IdxWProj: return 24ULL << 20;
+        case TrunkScratchSlot::GdpDecay: return 28ULL << 20;
+        case TrunkScratchSlot::GdpBeta:  return 32ULL << 20;
+    }
+    return 0ULL;
+}
+inline constexpr size_t trunk_scratch_slot_bytes(TrunkScratchSlot s) noexcept {
+    return (s == TrunkScratchSlot::Primary) ? (8ULL << 20) : (4ULL << 20);
+}
+inline constexpr size_t kTrunkScratchTotalBytes = 36ULL << 20;
+static_assert(kTrunkScratchTotalBytes <= kMtpScratchSlots * kMtpScratchSlotBytes);
+static_assert(trunk_scratch_slot_offset(TrunkScratchSlot::DsaKv) ==
+              trunk_scratch_slot_offset(TrunkScratchSlot::Primary) + trunk_scratch_slot_bytes(TrunkScratchSlot::Primary));
+static_assert(trunk_scratch_slot_offset(TrunkScratchSlot::GdpBeta) + trunk_scratch_slot_bytes(TrunkScratchSlot::GdpBeta) ==
+              kTrunkScratchTotalBytes);
+// Bounds-checked proof that a small-pass (M<=8) routed_down / gate / routed_down+gate EXL3 call
+// fits strictly inside d_moe_branch_scratch_ (16 MiB) across every ScratchBumpAllocator branch.
+inline constexpr bool routed_multi_fits_moe_ws(int M, int K, int total_N) noexcept {
+    if (M < 1 || M > 8 || K < 1 || K > 8192 || total_N < 1 || total_N > 4096) return false;
+    const size_t k_blocks = static_cast<size_t>((K + 127) / 128);
+    const size_t n_blocks = static_cast<size_t>((total_N + 127) / 128);
+    const size_t x_rot = ((2ULL * static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t)) + 255ULL) & ~255ULL;
+    const size_t max_kg = std::min<size_t>(32ULL, std::max<size_t>(k_blocks, 16ULL));
+    const size_t part_cap = std::min<size_t>(
+        16ULL << 20, max_kg * static_cast<size_t>(M) * static_cast<size_t>(total_N) * sizeof(float));
+    const size_t xsum = n_blocks * max_kg * static_cast<size_t>(M) * sizeof(float);
+    return (x_rot + 256ULL + part_cap + xsum) <= (16ULL << 20);
 }
 inline constexpr size_t kGdpDeltaWrites = 4, kGdpDeltaReads = 1;
 inline constexpr size_t kGroupPlanReads = 7; // Exl3GroupPlanView: nothing but const pointers
@@ -328,7 +397,8 @@ inline constexpr size_t kW363Fp8ArgsBytes = kW363Fp8CountOff + 8;               
 // Resolve = bool(const void* ptr, Region& out). Returns false if some buffer cannot be placed.
 template <typename Resolve>
 bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, std::vector<Access>& out,
-                      bool allow_w363 = true, std::string_view demangled = {}, bool allow_mtp_known = false) {
+                      bool allow_w363 = true, std::string_view demangled = {}, bool allow_mtp_known = false,
+                      bool allow_trunk_narrow = false) {
     out.clear();
     if (s.opaque) return false;
     auto add = [&](const void* p, bool w) {
@@ -430,11 +500,13 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
         }
         if (!ok) return false;
     }
-    // Wave-83 Track 5: exact byte-span narrowing for disjoint 4 MiB MTP scratch slices (d_scratch_bf16_).
+    // Wave-83 Track 5 + Wave-106 Track 9: exact byte-span narrowing for disjoint 4 MiB MTP scratch slices
+    // and (opt-in NEFON_GRAPH_TRUNK_SCRATCH_NARROW=1) trunk decode scratch slices inside d_scratch_bf16_.
     // Never narrows outside the enclosing RegionTable/HIP allocation; any unexpected layout keeps full region.
-    if (allow_mtp_known && !demangled.empty()) {
+    if ((allow_mtp_known || allow_trunk_narrow) && !demangled.empty()) {
+        const size_t max_narrow_bytes = allow_trunk_narrow ? kTrunkScratchMaxNarrowBytes : kMtpScratchSlotBytes;
         auto narrow_arg = [&](size_t arg_i, size_t bytes) {
-            if (bytes == 0 || bytes > kMtpScratchSlotBytes || arg_i >= arg_acc_idx.size()) return;
+            if (bytes == 0 || bytes > max_narrow_bytes || arg_i >= arg_acc_idx.size()) return;
             const int ai = arg_acc_idx[arg_i];
             if (ai < 0) return;
             Access& a = out[static_cast<size_t>(ai)];
@@ -447,13 +519,21 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             std::memcpy(&v, args[arg_i], sizeof(int));
             return v;
         };
+        auto parse_bool_or_default = [&](std::string_view tok, size_t idx, bool& val) -> bool {
+            std::string_view raw;
+            if (!parse_template_arg_token(demangled, tok, idx, raw)) { val = false; return true; }
+            if (raw == "true") { val = true; return true; }
+            if (raw == "false") { val = false; return true; }
+            return false;
+        };
         if (demangled.find("exl3_splitk_f32_lds_kernel<") != std::string_view::npos && s.args.size() >= 16) {
             bool opt1 = false, ffn_rot = false, prerot = false;
-            (void)parse_template_bool_arg(demangled, "exl3_splitk_f32_lds_kernel<", 11, opt1);
+            const bool ok_opt1 = parse_bool_or_default("exl3_splitk_f32_lds_kernel<", 11, opt1);
             const bool have_ffn = parse_template_bool_arg(demangled, "exl3_splitk_f32_lds_kernel<", 6, ffn_rot);
             const bool have_pre = parse_template_bool_arg(demangled, "exl3_splitk_f32_lds_kernel<", 7, prerot);
             const int M = read_i(10), K = read_i(11), N = read_i(12), kg = read_i(13);
-            if (!opt1 && M >= 1 && M <= 8 && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+            const bool opt1_ok = ok_opt1 && (!opt1 || allow_trunk_narrow);
+            if (opt1_ok && M >= 1 && M <= 8 && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
                 narrow_arg(5, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
                 if (have_ffn && ffn_rot) narrow_arg(7, size_t(M) * size_t(N) * sizeof(uint16_t));
                 if (have_pre && prerot) narrow_arg(1, size_t(M) * size_t(K) * sizeof(uint16_t));
@@ -466,17 +546,22 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
         } else if (demangled.find("exl3_multi_splitk_f32_lds_kernel<") != std::string_view::npos &&
                    s.args.size() == 7 && s.args[1] == Arg::Exl3Multi) {
             bool prerot = false, bf4b = false, opt1 = false;
+            std::string_view nw_tok;
+            const bool have_nw = parse_template_arg_token(demangled, "exl3_multi_splitk_f32_lds_kernel<", 0, nw_tok);
             const bool have_pre = parse_template_bool_arg(demangled, "exl3_multi_splitk_f32_lds_kernel<", 6, prerot);
-            (void)parse_template_bool_arg(demangled, "exl3_multi_splitk_f32_lds_kernel<", 7, bf4b);
-            (void)parse_template_bool_arg(demangled, "exl3_multi_splitk_f32_lds_kernel<", 8, opt1);
+            const bool ok_bf4b = parse_bool_or_default("exl3_multi_splitk_f32_lds_kernel<", 7, bf4b);
+            const bool ok_opt1 = parse_bool_or_default("exl3_multi_splitk_f32_lds_kernel<", 8, opt1);
             int count = 0, K = 0, total_N = 0;
             std::memcpy(&count, static_cast<const char*>(args[1]) + kExl3MultiCountOff, sizeof(int));
             std::memcpy(&K, static_cast<const char*>(args[1]) + kExl3MultiKOff, sizeof(int));
             std::memcpy(&total_N, static_cast<const char*>(args[1]) + kExl3MultiTotalNOff, sizeof(int));
             const int M = read_i(3), kg = read_i(4);
-            if (!bf4b && !opt1 && M >= 1 && M <= 8 && count >= 1 && count <= 4 &&
+            const bool bf_ok = ok_bf4b && (!bf4b || (allow_trunk_narrow && have_nw && nw_tok == "8" && (total_N & 127) == 0));
+            const bool opt1_ok = ok_opt1 && (!opt1 || allow_trunk_narrow);
+            if (bf_ok && opt1_ok && M >= 1 && M <= 8 && count >= 1 && count <= 4 &&
                 K > 0 && K <= 65536 && total_N > 0 && total_N <= 65536 && kg >= 1 && kg <= 64) {
-                narrow_arg(2, size_t(kg) * size_t(M) * size_t(total_N) * sizeof(float));
+                const size_t xsum_floats = bf4b ? (size_t(total_N >> 7) * size_t(kg) * size_t(M)) : 0ULL;
+                narrow_arg(2, (size_t(kg) * size_t(M) * size_t(total_N) + xsum_floats) * sizeof(float));
                 if (have_pre && prerot) narrow_arg(0, size_t(count) * size_t(M) * size_t(K) * sizeof(uint16_t));
             }
         } else if (demangled.find("wht128_in_multi_f32_kernel(") != std::string_view::npos &&
@@ -488,7 +573,58 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             if (M >= 1 && M <= 8 && count >= 1 && count <= 4 && K > 0 && K <= 65536) {
                 narrow_arg(2, size_t(count) * size_t(M) * size_t(K) * sizeof(uint16_t));
             }
-        } else if (demangled.find("exl3_splitk_m1_mtp_tail_kernel<") != std::string_view::npos &&
+        } else if (allow_trunk_narrow &&
+                   demangled.find("wht128_in_multi_f32_shared_x_kernel(") != std::string_view::npos &&
+                   s.args.size() == 5 && s.args[1] == Arg::Exl3Multi) {
+            int count = 0, K = 0;
+            std::memcpy(&count, static_cast<const char*>(args[1]) + kExl3MultiCountOff, sizeof(int));
+            std::memcpy(&K, static_cast<const char*>(args[1]) + kExl3MultiKOff, sizeof(int));
+            const int M = read_i(3);
+            if (M >= 1 && M <= 8 && count >= 1 && count <= 4 && K > 0 && K <= 65536) {
+                narrow_arg(2, size_t(count) * size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (allow_trunk_narrow &&
+                   demangled.find("exl3_transposed_mma_fast_kernel<") != std::string_view::npos &&
+                   s.args.size() == 10) {
+            bool split_k_partial = false;
+            const bool have_sk = parse_template_bool_arg(demangled, "exl3_transposed_mma_fast_kernel<", 2, split_k_partial);
+            const int M = read_i(5), K = read_i(6), N = read_i(7), kg = read_i(8);
+            if (M >= 1 && M <= 8 && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+                narrow_arg(0, size_t(M) * size_t(K) * sizeof(uint16_t));
+                if (have_sk && split_k_partial) narrow_arg(3, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
+            }
+        } else if (allow_trunk_narrow &&
+                   demangled.find("wht128_reduce_out_svh_kernel<") != std::string_view::npos &&
+                   s.args.size() == 8) {
+            const int M = read_i(4), N = read_i(5), kg = read_i(6);
+            if (M >= 1 && M <= 8 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+                narrow_arg(0, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
+            }
+        } else if (allow_trunk_narrow &&
+                   demangled.find("wht128_reduce_multi_svh_kernel(") != std::string_view::npos &&
+                   s.args.size() == 5 && s.args[1] == Arg::Exl3Multi) {
+            int total_N = 0;
+            std::memcpy(&total_N, static_cast<const char*>(args[1]) + kExl3MultiTotalNOff, sizeof(int));
+            const int M = read_i(2), kg = read_i(3);
+            if (M >= 1 && M <= 8 && total_N > 0 && total_N <= 65536 && kg >= 1 && kg <= 64) {
+                narrow_arg(0, size_t(kg) * size_t(M) * size_t(total_N) * sizeof(float));
+            }
+        } else if (allow_trunk_narrow &&
+                   demangled.find("wht128_in_single_f32_kernel(") != std::string_view::npos &&
+                   s.args.size() == 6) {
+            const int M = read_i(3), K = read_i(4);
+            if (M >= 1 && M <= 8 && K > 0 && K <= 65536) {
+                narrow_arg(2, size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (allow_trunk_narrow &&
+                   demangled.find("exl3_rmsnorm_prerot_f32_kernel(") != std::string_view::npos &&
+                   s.args.size() == 8) {
+            const int M = read_i(5), K = read_i(6);
+            if (M >= 1 && M <= 8 && K > 0 && K <= 65536) {
+                narrow_arg(4, size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (allow_mtp_known &&
+                   demangled.find("exl3_splitk_m1_mtp_tail_kernel<") != std::string_view::npos &&
                    s.args.size() == 13 && s.args[10] == Arg::MtpTail) {
             bool prerot = false;
             const bool have_pre = parse_template_bool_arg(demangled, "exl3_splitk_m1_mtp_tail_kernel<", 1, prerot);
@@ -497,7 +633,8 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                 narrow_arg(5, size_t(kg) * size_t(N) * sizeof(float));
                 if (have_pre && prerot) narrow_arg(1, size_t(K) * sizeof(uint16_t));
             }
-        } else if (demangled.find("exl3_splitk_m1_mtp_pairnorm_tail_kernel<") != std::string_view::npos &&
+        } else if (allow_mtp_known &&
+                   demangled.find("exl3_splitk_m1_mtp_pairnorm_tail_kernel<") != std::string_view::npos &&
                    s.args.size() == 16 && s.args[13] == Arg::MtpTail) {
             const int H = read_i(9), N = read_i(10), kg = read_i(11);
             if (H > 0 && H <= 4096 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
@@ -886,6 +1023,7 @@ struct Stats { uint64_t kernels = 0, elided = 0, fences = 0, unknown = 0, reorde
 Stats stats() noexcept;
 bool level_order_enabled() noexcept; // NEFON_GRAPH_LEVEL_ORDER=1 and the wrappers are linked in
 bool lora_tail_enabled() noexcept;   // NEFON_GRAPH_LORA_TAIL=1 on top of NEFON_GRAPH_TAIL_FUSION=1
+bool trunk_scratch_narrow_enabled() noexcept; // NEFON_GRAPH_TRUNK_SCRATCH_NARROW=1 (Wave-106 Track 9)
 
 // Loads this TU's code object into the HSA executable table before a HsaCodeObjectCatalog scan runs, so the
 // synthesized nefon_lora_stage1_kernel variants are indexed even on the very first LoRA-Tail capture. No-op
