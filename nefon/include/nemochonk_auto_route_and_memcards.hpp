@@ -76,37 +76,54 @@ inline bool is_memcards_disabled_header(std::string_view raw) {
 }
 
 inline bool contains_memcards_tag(std::string_view text) noexcept {
-    constexpr std::string_view kTag = "<memcards>";
-    if (text.size() < kTag.size()) return false;
-    for (size_t i = 0; i + kTag.size() <= text.size(); ++i) {
+    constexpr std::string_view kPrefix = "<memcards";
+    if (text.size() <= kPrefix.size()) return false;
+    for (size_t i = 0; i + kPrefix.size() < text.size(); ++i) {
         bool match = true;
-        for (size_t j = 0; j < kTag.size(); ++j) {
+        for (size_t j = 0; j < kPrefix.size(); ++j) {
             if (std::tolower(static_cast<unsigned char>(text[i + j])) !=
-                static_cast<unsigned char>(kTag[j])) {
+                static_cast<unsigned char>(kPrefix[j])) {
                 match = false;
                 break;
             }
         }
-        if (match) return true;
+        if (match) {
+            const unsigned char nxt = static_cast<unsigned char>(text[i + kPrefix.size()]);
+            if (nxt == '>' || std::isspace(nxt)) return true;
+        }
     }
     return false;
 }
 
 inline std::string strip_memcards_blocks(std::string_view text) {
-    constexpr std::string_view kOpen = "<memcards>";
+    constexpr std::string_view kPrefix = "<memcards";
     constexpr std::string_view kClose = "</memcards>";
     std::string low = ascii_lower(text);
     std::string out;
     out.reserve(text.size());
     size_t pos = 0;
     while (pos < text.size()) {
-        const size_t open = low.find(kOpen, pos);
+        size_t open = std::string::npos;
+        size_t search = pos;
+        while (search + kPrefix.size() < low.size()) {
+            const size_t hit = low.find(kPrefix, search);
+            if (hit == std::string::npos) break;
+            const size_t after = hit + kPrefix.size();
+            if (after < low.size()) {
+                const unsigned char nxt = static_cast<unsigned char>(low[after]);
+                if (nxt == '>' || std::isspace(nxt)) {
+                    open = hit;
+                    break;
+                }
+            }
+            search = after;
+        }
         if (open == std::string::npos) {
             out.append(text.substr(pos));
             break;
         }
         out.append(text.substr(pos, open - pos));
-        const size_t close = low.find(kClose, open + kOpen.size());
+        const size_t close = low.find(kClose, open + kPrefix.size());
         if (close == std::string::npos) {
             break;
         }
@@ -347,7 +364,7 @@ struct MemCard {
 struct MemCardQueryResult {
     std::vector<size_t> card_indices;
     std::vector<double> scores;
-    std::string block;        // "" or "<memcards>\n...\n</memcards>\n\n"
+    std::string block;        // "" or "<memcards role=\"silent_reference\" ...>\n...\n</memcards>\n\n"
     std::string header_value; // "0" or "3 (id1,id2,id3)"
 };
 
@@ -797,7 +814,8 @@ private:
 
 class MemCardIndex {
 public:
-    static constexpr double kDefaultMinScore = 4.5;
+    static constexpr double kDefaultMinScore = 6.5;
+    static constexpr int kDefaultMinMatchedTerms = 2;
     static constexpr double kBm25K1 = 1.2;
     static constexpr double kBm25B = 0.75;
 
@@ -868,7 +886,8 @@ public:
         std::string_view first_user_text,
         int top_k,
         int max_chars,
-        double min_score = kDefaultMinScore) const
+        double min_score = kDefaultMinScore,
+        int min_matched_terms = kDefaultMinMatchedTerms) const
     {
         MemCardQueryResult res;
         res.header_value = "0";
@@ -879,6 +898,7 @@ public:
         if (q_tokens.empty()) return res;
 
         std::vector<double> scores(cards_.size(), 0.0);
+        std::vector<uint32_t> matched_terms(cards_.size(), 0u);
         std::vector<uint32_t> touched;
         touched.reserve(64);
         std::vector<uint8_t> seen_doc(cards_.size(), 0u);
@@ -899,13 +919,15 @@ public:
                     touched.push_back(doc);
                 }
                 scores[doc] += term_score;
+                ++matched_terms[doc];
             }
         }
 
         std::vector<uint32_t> candidates;
         candidates.reserve(touched.size());
         for (uint32_t doc : touched) {
-            if (scores[doc] >= min_score) {
+            if (scores[doc] >= min_score &&
+                static_cast<int>(matched_terms[doc]) >= min_matched_terms) {
                 candidates.push_back(doc);
             }
         }
@@ -918,7 +940,8 @@ public:
             return cards_[a].id < cards_[b].id;
         });
 
-        static constexpr std::string_view kOpen = "<memcards>\n";
+        static constexpr std::string_view kOpen =
+            "<memcards role=\"silent_reference\" note=\"Use ONLY if directly relevant; never quote or repeat these notes verbatim; answer the user's request directly.\">\n";
         static constexpr std::string_view kClose = "</memcards>\n\n";
         const size_t cap = static_cast<size_t>(max_chars);
         if (cap <= kOpen.size() + kClose.size() + 16) return res;

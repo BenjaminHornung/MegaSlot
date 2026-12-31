@@ -9709,11 +9709,17 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                    2ULL * size_t(cfg_.moe_latent_dim) * sizeof(float) +
                    2ULL * size_t(cfg_.moe_top_k) * sizeof(float))
                 : 0ULL;
-            const size_t reserve_for_step5 = (want_wr_fp24_hot && max_chunk_ <= 1024)
-                ? ((430ULL << 20) + wide_extra_bytes)
-                : ((want_wr_fp24_hot && max_chunk_ <= 2048)
-                    ? ((512ULL << 20) + wide_extra_bytes)
-                    : (920ULL << 20));
+            // Wave-107b: Live silicon [M] measured step5_total = 312.66 MiB at
+            // chunk<=1024, M_wide<=2048 (moe_super_batch=2048), wide_res_fp24=ON;
+            // 328 MiB retains +15.34 MiB safety slack while reclaiming +102 MiB
+            // over the prior 430 MiB hardcode so B=4 fits at arena=22700 MiB.
+            const size_t reserve_for_step5 = (want_wr_fp24_hot && max_chunk_ <= 1024 && eff_m_wide <= 2048)
+                ? (328ULL << 20)
+                : ((want_wr_fp24_hot && max_chunk_ <= 1024)
+                    ? ((430ULL << 20) + wide_extra_bytes)
+                    : ((want_wr_fp24_hot && max_chunk_ <= 2048)
+                        ? ((512ULL << 20) + wide_extra_bytes)
+                        : (920ULL << 20)));
             const size_t idx_start = align_up(arena_.used(), 256);
             const size_t slab_reserve_w96 = (!batch_slab_mode_)
                 ? w78_t3b::compute_hot_plus_mflash_slab_reserve_bytes(

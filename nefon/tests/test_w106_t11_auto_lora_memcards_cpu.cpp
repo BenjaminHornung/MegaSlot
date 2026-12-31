@@ -218,6 +218,16 @@ static void test_real_450_index_and_routing() {
         "Please write a simple string parser during breakfast with fields in a moment",
         both_slots).empty());
 
+    // Generic 1-word Python prompt must NOT pull in unrelated asyncio card.
+    const std::string py_sort_prompt =
+        "Write a fast Python function quicksort(arr) and mergesort(arr)";
+    const auto [py_mc, py_qms] = timed_query(py_sort_prompt);
+    max_qms = std::max(max_qms, py_qms);
+    for (size_t ci : py_mc.card_indices) {
+        const std::string cid_low = ar::ascii_lower(idx.cards()[ci].id + " " + idx.cards()[ci].title);
+        CHECK(cid_low.find("asyncio") == std::string::npos);
+    }
+
     // Lean 4 prompt -> slot3b + Lean 4 MemCards.
     const std::string lean_prompt =
         "Prove this Lean 4.37.1 theorem about Finset symmetry using grind only and omega without mathlib.";
@@ -229,7 +239,8 @@ static void test_real_450_index_and_routing() {
     CHECK(lean_mc.card_indices.size() == 3);
     CHECK(lean_mc.block.size() <= 1800);
     CHECK(is_valid_utf8(lean_mc.block));
-    CHECK(lean_mc.block.rfind("<memcards>\n", 0) == 0);
+    CHECK(lean_mc.block.rfind("<memcards role=\"silent_reference\"", 0) == 0);
+    CHECK(lean_mc.block.find("role=\"silent_reference\"") != std::string::npos);
     CHECK(lean_mc.block.find("</memcards>\n\n") != std::string::npos);
     bool lean_hit_pack = false;
     for (size_t ci : lean_mc.card_indices) {
@@ -284,10 +295,15 @@ static void test_real_450_index_and_routing() {
     max_qms = std::max(max_qms, qms_0);
     CHECK(zero_k.block.empty() && zero_k.header_value == "0");
 
-    const auto [tight_mc, qms_tight] = timed_query(lean_prompt, 3, 256);
+    const auto [tight_256, qms_256] = timed_query(lean_prompt, 3, 256);
+    max_qms = std::max(max_qms, qms_256);
+    CHECK(tight_256.block.size() <= 256);
+
+    const auto [tight_mc, qms_tight] = timed_query(lean_prompt, 3, 320);
     max_qms = std::max(max_qms, qms_tight);
-    CHECK(tight_mc.block.size() <= 256);
+    CHECK(tight_mc.block.size() <= 320);
     CHECK(!tight_mc.card_indices.empty());
+    CHECK(tight_mc.block.find("role=\"silent_reference\"") != std::string::npos);
     CHECK(is_valid_utf8(tight_mc.block));
 
     // Average query latency over 100 iterations.
@@ -300,7 +316,8 @@ static void test_real_450_index_and_routing() {
         std::chrono::steady_clock::now() - q_bulk_0).count() / 100.0;
     CHECK(avg_qms < 1.0);
     std::printf(
-        "[T4] Routing & BM25 OK | casual->0 cards | lean->%s %s | hip->%s %s | avg_q=%.4f ms max_q=%.4f ms\n",
+        "[T4] Routing & BM25 OK | casual->0 cards | py_sort->%s | lean->%s %s | hip->%s %s | avg_q=%.4f ms max_q=%.4f ms\n",
+        py_mc.header_value.c_str(),
         lean_slot.c_str(), lean_mc.header_value.c_str(),
         hip_slot.c_str(), hip_mc.header_value.c_str(),
         avg_qms, max_qms);
@@ -350,7 +367,10 @@ static void test_sticky_invariant_and_double_inject_guards() {
     CHECK(!ar::is_memcards_disabled_header(""));
     CHECK(!ar::is_memcards_disabled_header("on"));
     CHECK(ar::contains_memcards_tag("prefix <memcards>\n- foo\n</memcards>\nuser text"));
+    CHECK(ar::contains_memcards_tag("prefix <memcards role=\"silent_reference\" note=\"x\">\n- foo\n</memcards>\nuser text"));
     CHECK(ar::contains_memcards_tag("<MEMCARDS>x</MEMCARDS>"));
+    CHECK(ar::contains_memcards_tag("<MEMCARDS role=\"silent_reference\">x</MEMCARDS>"));
+    CHECK(!ar::contains_memcards_tag("<memcards_other>x</memcards_other>"));
     CHECK(!ar::contains_memcards_tag("normal prompt without tags"));
 
     // strip_memcards_blocks ensures injected Lean MemCards don't hijack HIP auto-route.
@@ -358,6 +378,11 @@ static void test_sticky_invariant_and_double_inject_guards() {
         "<memcards>\n- [lean4_grind/x] lean4 mathlib theorem lemma\n</memcards>\n\n"
         "Tune gfx1100 hipcc WMMA kernel.";
     CHECK(ar::classify_auto_lora_slot(pre_injected, both_slots) == "slot3a");
+    const std::string pre_injected_attr =
+        "<memcards role=\"silent_reference\" note=\"Use ONLY if directly relevant\">\n"
+        "- [lean4_grind/x] lean4 mathlib theorem lemma\n</memcards>\n\n"
+        "Tune gfx1100 hipcc WMMA kernel.";
+    CHECK(ar::classify_auto_lora_slot(pre_injected_attr, both_slots) == "slot3a");
     std::printf("[T5] Sticky 1+10 turn invariant & double-inject guards OK\n");
 }
 
