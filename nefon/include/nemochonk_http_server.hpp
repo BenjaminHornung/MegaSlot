@@ -11067,10 +11067,13 @@ private:
         fi.preempted = preempted;
         fi.coalesce_wait_ms = coalesce_wait_ms;
         if (err && err[0]) fi.error = err;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            live_mailboxes_.erase(mb);
+            if (release_lora_cohort) lora_cohort_guard_.release_one();
+            if (live_mailboxes_.empty() && pending_.empty()) lora_phase_locked_ = false;
+        }
         mb->set_finished(std::move(fi));
-        std::lock_guard<std::mutex> lk(mu_);
-        live_mailboxes_.erase(mb);
-        if (release_lora_cohort) lora_cohort_guard_.release_one();
     }
 
     bool backend_lora_guard_needed() const noexcept {
@@ -11167,7 +11170,6 @@ private:
             fi.persistent_stop_reason = s.persistent_ctrl.stop_reason;
         }
         if (preempted) backend_.record_preemption();
-        s.mailbox->set_finished(std::move(fi));
         {
             std::lock_guard<std::mutex> lk(mu_);
             live_mailboxes_.erase(s.mailbox);
@@ -11175,7 +11177,9 @@ private:
                 lora_cohort_guard_.release_one();
                 s.lora_cohort_counted = false;
             }
+            if (live_mailboxes_.empty() && pending_.empty()) lora_phase_locked_ = false;
         }
+        s.mailbox->set_finished(std::move(fi));
         scheduler_.finish_slot(slot);
         if (opt_.batch_shared_cow_prefix) {
             cow_tree_.release_slot(slot);

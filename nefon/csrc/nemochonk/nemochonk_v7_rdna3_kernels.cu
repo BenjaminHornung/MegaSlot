@@ -7639,21 +7639,40 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
                 nullptr, ls, stage_vals, stage_idx);
         }
     } else {
-        const uint32_t uM = static_cast<uint32_t>(M);
+        // W112-A: keep legacy 654 1-dispatch argmax at 0/0 SGPR spills by splitting M in (12..16]
+        // into <12> + <4> chunks (M854/M854_int8sym use native single-launch <16> at 0/0 spills).
+        const uint32_t uM0 = 12u;
+        const uint32_t uM1 = static_cast<uint32_t>(M - 12);
+        const float* x1 = x_f32 + size_t(12) * size_t(hs);
+        float* logits1 = (d_logits_out != nullptr) ? (d_logits_out + size_t(12) * size_t(ls)) : nullptr;
+        float* sv1 = stage_vals + size_t(12) * size_t(kLmHeadTotalWgs);
+        int32_t* si1 = stage_idx + size_t(12) * size_t(kLmHeadTotalWgs);
         if (d_logits_out != nullptr) {
             hipLaunchKernelGGL(
-                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<static_cast<int>(kLmHeadArgmaxMaxM), true>),
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<12, true>),
                 grid1, block1, 0, stream,
                 x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
-                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                p.g6_end_wg, p.g5_end_wg, uM0, hs, uMaskRes, banned_tok, banned_tok2,
                 d_logits_out, ls, stage_vals, stage_idx);
+            hipLaunchKernelGGL(
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<4, true>),
+                grid1, block1, 0, stream,
+                x1, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM1, hs, uMaskRes, banned_tok, banned_tok2,
+                logits1, ls, sv1, si1);
         } else {
             hipLaunchKernelGGL(
-                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<static_cast<int>(kLmHeadArgmaxMaxM), false>),
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<12, false>),
                 grid1, block1, 0, stream,
                 x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
-                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                p.g6_end_wg, p.g5_end_wg, uM0, hs, uMaskRes, banned_tok, banned_tok2,
                 nullptr, ls, stage_vals, stage_idx);
+            hipLaunchKernelGGL(
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<4, false>),
+                grid1, block1, 0, stream,
+                x1, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM1, hs, uMaskRes, banned_tok, banned_tok2,
+                nullptr, ls, sv1, si1);
         }
     }
     hipError_t err = hipGetLastError();
