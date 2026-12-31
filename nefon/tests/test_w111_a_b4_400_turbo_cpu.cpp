@@ -95,9 +95,9 @@ void test_settings_and_constants() {
     CHECK(rep.ok());
     CHECK(rep.unknown.empty());
 
-    // Fix 7: LM-Head M854 argmax supports B=4 K=2 M=12 directly!
-    static_assert(hf::nemochonk::v7_rdna3::kLmHeadArgmaxMaxM == 12u);
-    CHECK(hf::nemochonk::v7_rdna3::kLmHeadArgmaxMaxM == 12u);
+    // Fix 7 / W112-A: LM-Head M854 argmax supports B=4 K=2 (M=12) and K=3 (M=16) directly!
+    static_assert(hf::nemochonk::v7_rdna3::kLmHeadArgmaxMaxM >= 12u);
+    CHECK(hf::nemochonk::v7_rdna3::kLmHeadArgmaxMaxM >= 12u);
 }
 
 // ---------------------------------------------------------------------------

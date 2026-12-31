@@ -764,17 +764,36 @@ void dsa_w85_box64_prefill_tile_screen_kernel(
                 M, past_len, topk, q_tile_base + q_sub, eval_format, tid);
             __syncthreads();
 
-            // Determine max visible block for this 16-query sub-tile.
+            // Determine max visible block and fail-closed dense/bad prefix via 1-warp parallel scan
+            // (W112-C: 1 ds_load/lane + 4 shuffles instead of 16 serial unrolled ds_loads!).
             uint32_t sub_max_vis = 0u;
-#pragma unroll
-            for (int qi = 0; qi < kSubQueries; ++qi) {
-                if (s_qsub.q_active[qi] != 0u && s_qsub.vis[qi] > sub_max_vis) {
-                    sub_max_vis = s_qsub.vis[qi];
+            uint32_t sub_force_keep_vis = 0u;
+            if (lane < kSubQueries && s_qsub.q_active[lane] != 0u) {
+                sub_max_vis = s_qsub.vis[lane];
+                if (s_qsub.q_bad[lane] != 0u || s_qsub.q_dense[lane] != 0u) {
+                    sub_force_keep_vis = sub_max_vis;
                 }
             }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                sub_max_vis = max(sub_max_vis, __shfl_xor_sync(0xFFFFFFFFu, sub_max_vis, off));
+                sub_force_keep_vis = max(sub_force_keep_vis, __shfl_xor_sync(0xFFFFFFFFu, sub_force_keep_vis, off));
+            }
+            sub_max_vis = __shfl_sync(0xFFFFFFFFu, sub_max_vis, 0);
+            sub_force_keep_vis = __shfl_sync(0xFFFFFFFFu, sub_force_keep_vis, 0);
             const int sub_blk_lim = min(chunk_blks, max(0, static_cast<int>((sub_max_vis + 63u) >> 6) - chunk_b0));
+            const int sub_force_blks = min(sub_blk_lim, max(0, static_cast<int>((sub_force_keep_vis + 63u) >> 6) - chunk_b0));
+            if (sub_force_blks > 0) {
+                const int full_words = sub_force_blks >> 5;
+                for (int wi = tid; wi < full_words; wi += 128) s_keep_bits[wi] = 0xFFFFFFFFu;
+                const int rem_bits = sub_force_blks & 31;
+                if (rem_bits > 0 && tid == 0) {
+                    s_keep_bits[full_words] |= (1u << rem_bits) - 1u;
+                }
+                __syncthreads();
+            }
 
-            for (int bl_loc = warp; bl_loc < sub_blk_lim; bl_loc += 4) {
+            for (int bl_loc = sub_force_blks + warp; bl_loc < sub_blk_lim; bl_loc += 4) {
                 const uint32_t w_idx = static_cast<uint32_t>(bl_loc >> 5);
                 const uint32_t bit = 1u << (bl_loc & 31);
                 if ((s_keep_bits[w_idx] & bit) != 0u) continue; // already kept by earlier sub-tile!
@@ -962,7 +981,18 @@ void dsa_w85_box64_prefill_slab_mask_kernel(
             M, past_len, topk, q_base, eval_format, tid);
         __syncthreads();
 
+        // W112-C: instant 1-ballot early-out when any active query in s_qsub is fail-closed/dense on this slab.
         uint32_t hit = 0u;
+        {
+            const bool bad_or_dense =
+                (lane < kSubQueries) && (s_qsub.q_active[lane] != 0u) &&
+                (s_qsub.q_bad[lane] != 0u || s_qsub.q_dense[lane] != 0u) &&
+                (s_qsub.vis[lane] > static_cast<uint32_t>(tok_lo));
+            if (__ballot_sync(0xFFFFFFFFu, bad_or_dense) != 0u) {
+                hit = 1u;
+            }
+        }
+        if (hit == 0u) {
         for (int bl = warp; bl < kChildrenPerSuper && hit == 0u; bl += 4) {
             const int b = blk_lo + bl;
             const Box64Meta8 meta = d_box_meta8[b];
@@ -1010,6 +1040,7 @@ void dsa_w85_box64_prefill_slab_mask_kernel(
                     break;
                 }
             }
+        }
         }
         if (lane == 0 && hit != 0u) atomicOr(&s_keep_slab, 1u);
         __syncthreads();

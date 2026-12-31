@@ -1584,6 +1584,13 @@ public:
                    dsa_idx_is_host_, h_batch_pkt_ != nullptr && d_batch_pkt_ != nullptr) ||
                (initialized_ && w49a_batch_spilled_host_active());
     }
+    bool hot_vram_tier_configured() const noexcept {
+        return hot_vram_tier_tokens_ > 0 && d_dsa_idx_k_hot_ != nullptr &&
+               h_dsa_kv_hot_ != nullptr && d_dsa_kv_hot_ != nullptr;
+    }
+    bool batch_disjoint_ready() const noexcept {
+        return w49a_batch_disjoint_active();
+    }
     // W108-E (P0-2): true when a spilled W49A 2-tier engine can safely re-arm Hot-VRAM
     // for an idle <slot_hot_vram_cap batch request instead of staying stuck solo forever.
     bool can_rearm_hot_vram_for_batch(size_t needed_tokens) const noexcept {
@@ -5618,6 +5625,8 @@ private:
     int64_t ingraph_step0_tok_in_ = -1;
     int32_t ingraph_step0_tok_out_ = -1;
     float ingraph_step0_prob_ = 0.0f;
+    float ingraph_step0_entropy_ = -1.0f;       // Wave-112 Track A: exact DH16 entropy captured with step0
+    bool ingraph_step0_entropy_valid_ = false;
     int ingraph_step0_lora_variant_ = -1;
     bool ingraph_step0_use_sl_ = false;
     int ingraph_step0_sl_refreshes_ = -1;
@@ -5639,6 +5648,8 @@ private:
         last_verify_ingraph_step0_dice_next_seed_ = false;
         last_verify_ingraph_step0_next_seed_ = 0ULL;
         ingraph_step0_valid_ = false;
+        ingraph_step0_entropy_ = -1.0f;
+        ingraph_step0_entropy_valid_ = false;
     }
     void emit_ingraph_step0_mtp_tail(
         bool sp0, bool h11_0, int spl0, bool use_sl,

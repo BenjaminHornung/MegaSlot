@@ -9824,6 +9824,7 @@ struct HeteroTokenEvent {
 
 struct HeteroFinishInfo {
     bool retry_solo = false;
+    std::string retry_solo_reason;
     std::string finish_reason = "stop";
     std::string matched_stop_sequence;
     std::string error;
@@ -11053,10 +11054,14 @@ private:
                                    const char* err = nullptr,
                                    double coalesce_wait_ms = 0.0,
                                    bool release_lora_cohort = false,
-                                   bool retry_solo = false) {
+                                   bool retry_solo = false,
+                                   const char* retry_solo_reason = nullptr) {
         if (!mb) return;
         HeteroFinishInfo fi;
         fi.retry_solo = retry_solo;
+        if (retry_solo && retry_solo_reason && retry_solo_reason[0]) {
+            fi.retry_solo_reason = retry_solo_reason;
+        }
         fi.finish_reason = "stop";
         fi.aborted = aborted;
         fi.preempted = preempted;
@@ -11275,6 +11280,13 @@ private:
     }
 
     bool admit_slots() {
+        // Wave-112 Track A (P0 #4): before admitting a fresh cohort under engine lease,
+        // auto-rearm Hot-VRAM if a prior solo >131K turn left it spilled (never HTTP 500!).
+        if (!any_active() && !jobs_.empty()) {
+            if (!ensure_hot_vram_ready_for_fresh_cohort()) {
+                return true;
+            }
+        }
         bool progress = false;
         for (;;) {
             (void)maybe_preempt_for_pending();
@@ -11311,11 +11323,38 @@ private:
                 // W110-C: mixed resident cohorts swap the cartridge per decode step.
                 if (!opt_.mixed_resident_lora &&
                     !backend_.matches_lora_stack(job.req.lora_stack_id)) {
-                    finish_unadmitted_mailbox(job.mailbox, false, false, nullptr,
-                                              job.coalesce_wait_ms, job.lora_cohort_counted, true);
-                    scheduler_.finish_slot(slot);
-                    progress = true;
-                    continue;
+                    // Wave-112 Track A (P0 #2): when the batch runner is IDLE (!any_active())
+                    // under engine lease, perform the 0 us hot-pool pointer swap / unload to ""
+                    // BEFORE checking matches_lora_stack() so idle transitions (slot3b -> "",
+                    // slot3b -> slot3a, "" -> slot3a) admit cleanly instead of bouncing all 4
+                    // concurrent arrivals back to serial solo!
+                    const bool idle_swap_allowed =
+                        !any_active() &&
+                        (opt_.b4_allow_shared_lora || opt_.batch_hugepage_and_unlock) &&
+                        (job.req.params.lora_phase_override < 0);
+                    if (idle_swap_allowed) {
+                        if constexpr (requires { backend_.set_active_lora(std::string_view{}); }) {
+                            bool can_bind = job.req.lora_adapter.empty();
+                            if (!can_bind) {
+                                if constexpr (requires { backend_.lora_hot_resident(std::string_view{}); }) {
+                                    can_bind = backend_.lora_hot_resident(job.req.lora_adapter);
+                                } else {
+                                    can_bind = true;
+                                }
+                            }
+                            if (can_bind) {
+                                backend_.set_active_lora(job.req.lora_adapter);
+                            }
+                        }
+                    }
+                    if (!backend_.matches_lora_stack(job.req.lora_stack_id)) {
+                        finish_unadmitted_mailbox(job.mailbox, false, false, nullptr,
+                                                  job.coalesce_wait_ms, job.lora_cohort_counted, true,
+                                                  "divergent_lora_stack");
+                        scheduler_.finish_slot(slot);
+                        progress = true;
+                        continue;
+                    }
                 }
             }
             auto s = std::make_unique<ActiveSlot>();
@@ -11650,6 +11689,9 @@ private:
                     cs.req.live_monitor->mark_prefill_base(cs.req.live_turn_seq, 0);
                 }
             }
+            if (!cand_slots.empty()) {
+                select_prefill_lora(*active_[static_cast<size_t>(cand_slots.front())]);
+            }
             std::unordered_map<int, std::string> fail_err;
             auto is_failed = [&](int slot) -> bool {
                 return fail_err.find(slot) != fail_err.end();
@@ -11817,19 +11859,21 @@ private:
             return false;
         }
     }
-    // W110-C / W111-A: mixed resident cohorts prefill each slot under its own cartridge (0 us pointer swap);
-    // shared-LoRA cohorts also perform the 0 us hot-pool swap on cold-start idle "" -> adapter admission!
+    // W110-C / W111-A / W112-A (P0 #2): mixed resident cohorts prefill each slot under its own
+    // cartridge (0 us pointer swap); shared-LoRA cohorts also perform 0 us hot-pool swap OR unload
+    // to Base "" on idle transitions (slot3b -> "", slot3b -> slot3a, "" -> slot3a)!
     void select_prefill_lora(const ActiveSlot& s) {
-        const bool shared_swap =
-            (opt_.b4_allow_shared_lora || opt_.batch_hugepage_and_unlock) && !s.lora_adapter.empty();
+        const bool shared_swap = (opt_.b4_allow_shared_lora || opt_.batch_hugepage_and_unlock);
         if (!opt_.mixed_resident_lora && !shared_swap) return;
         if constexpr (requires { backend_.set_active_lora(std::string_view{}); }) {
             backend_.set_active_lora(s.lora_adapter);
         }
     }
-    // W110-C: per-step resident-LoRA selection. Parks (for this tick) every slot whose rows would
-    // receive a foreign adapter, then makes the single remaining applying adapter active.
-    // Returns the filtered decode set.
+    // W110-C / W112-A (P0 #1): per-step resident-LoRA selection.
+    // Homogeneous cohorts (all active slots share identical lora_adapter) NEVER toggle to "" during
+    // [THINK] because GPU per-row lora_phase gating already zeros [THINK] deltas without a stream
+    // sync or HIP graph variant thrash (fixes Run 2 b4_2x_max_2x_pers_slot3a 274.9 -> 250.9 drop).
+    // Mixed cohorts park any slot whose rows would receive a foreign adapter, then activate the kept one.
     std::vector<int> apply_step_lora_policy(const std::vector<int>& dec) {
         if (!opt_.mixed_resident_lora || dec.empty()) return dec;
         if constexpr (!requires { backend_.lora_phase_applies(std::string_view{}, int{}); } ||
@@ -11837,6 +11881,16 @@ private:
                       !requires { backend_.set_active_lora(std::string_view{}); }) {
             return dec;
         } else {
+            std::array<std::string_view, HeteroBatchScheduler::kMaxSlots> adapters{};
+            const int n_dec = static_cast<int>(std::min(dec.size(), adapters.size()));
+            for (int b = 0; b < n_dec; ++b) {
+                adapters[static_cast<size_t>(b)] = active_[static_cast<size_t>(dec[static_cast<size_t>(b)])]->lora_adapter;
+            }
+            if (static_cast<size_t>(n_dec) == dec.size() &&
+                hf::nemochonk::w111::b4_cohort_is_homogeneous_adapter(adapters.data(), n_dec)) {
+                backend_.set_active_lora(adapters[0]);
+                return dec;
+            }
             std::vector<hf::nemochonk::w110c::SlotLoraStep> step(dec.size());
             std::vector<uint8_t> park(dec.size(), 0u);
             for (size_t b = 0; b < dec.size(); ++b) {
@@ -11868,6 +11922,54 @@ private:
             }
             return kept;
         }
+    }
+    // Wave-112 Track A (P0 #4): under engine lease with 0 active slots, ensure Hot-VRAM is armed
+    // BEFORE admitting/prefilling any batch cohort (prevents HTTP 500 when a preceding solo >131K
+    // turn spilled Hot-VRAM while short B=4 requests were waiting for the engine lease).
+    bool ensure_hot_vram_ready_for_fresh_cohort() {
+        if constexpr (!requires(Backend& be, size_t n) {
+                { be.ensure_hot_vram_ready_for_batch_cohort(n) } -> std::convertible_to<bool>;
+            }) {
+            return true;
+        } else {
+            size_t max_needed = 2u;
+            for (const auto& kv : jobs_) {
+                max_needed = std::max(max_needed, kv.second.req.prompt.size() + 1u);
+            }
+            bool ready = false;
+            try {
+                ready = backend_.ensure_hot_vram_ready_for_batch_cohort(max_needed);
+            } catch (...) {
+                ready = false;
+            }
+            if (ready) return true;
+            // Fail closed to solo (NEVER throw HTTP 500 out of prefill_into_slot!).
+            for (auto& kv : jobs_) {
+                Pending& job = kv.second;
+                if (job.mailbox) {
+                    finish_unadmitted_mailbox(job.mailbox, false, false, nullptr,
+                                              job.coalesce_wait_ms, job.lora_cohort_counted, true,
+                                              "hot_vram_not_ready");
+                } else if (job.lora_cohort_counted) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    lora_cohort_guard_.release_one();
+                }
+            }
+            jobs_.clear();
+            scheduler_.reset();
+            publish_waiting_jobs();
+            return false;
+        }
+    }
+    bool prefilling_slots_homogeneous_lora() const noexcept {
+        std::array<std::string_view, HeteroBatchScheduler::kMaxSlots> adapters{};
+        int n = 0;
+        for (int i = 0; i < opt_.max_slots && n < static_cast<int>(adapters.size()); ++i) {
+            if (scheduler_.slot_phase(i) != HeteroBatchScheduler::Phase::Prefilling) continue;
+            if (!active_[static_cast<size_t>(i)]) continue;
+            adapters[static_cast<size_t>(n++)] = active_[static_cast<size_t>(i)]->lora_adapter;
+        }
+        return hf::nemochonk::w111::b4_cohort_is_homogeneous_adapter(adapters.data(), n);
     }
     // W110-C: a spilled hot tier is re-armed once the runner drains (lease held, 0 active slots).
     void rearm_hot_vram_on_drain() {
@@ -13092,9 +13194,10 @@ private:
                 bool progress = service_slots();
                 if (admit_slots()) progress = true;
                 if (stop_.load(std::memory_order_acquire)) break;
-                // W110-C: mixed resident cohorts disable shared-prefix CoW (a root prefilled
-                // under one cartridge's answer rows must not be reused under another).
-                if (opt_.batch_shared_cow_prefix && !opt_.mixed_resident_lora) {
+                // W110-C / W112-A: mixed resident cohorts disable shared-prefix CoW ONLY when
+                // prefilling slots actually use divergent adapters (homogeneous cohorts keep CoW!).
+                if (opt_.batch_shared_cow_prefix &&
+                    (!opt_.mixed_resident_lora || prefilling_slots_homogeneous_lora())) {
                     while (!stop_.load(std::memory_order_acquire) && process_prefill_batch_cow()) {
                         progress = true;
                     }

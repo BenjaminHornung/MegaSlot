@@ -114,7 +114,7 @@ inline constexpr uint32_t kLmHeadTotalWgs = kLmHeadVocabSize / kLmHeadRowsPerWg;
 inline constexpr uint32_t kLmHeadWavesPerWg = 4u;
 inline constexpr uint32_t kLmHeadRowsPerWave = kLmHeadRowsPerWg / kLmHeadWavesPerWg; // 32
 inline constexpr uint32_t kLmHeadMaxBatchM = 17u;
-inline constexpr uint32_t kLmHeadArgmaxMaxM = 12u;
+inline constexpr uint32_t kLmHeadArgmaxMaxM = 16u;
 inline constexpr uint32_t kDolaApcMaxCandidates = 64u;
 
 inline constexpr uint32_t kTier8Bpw = 8u;

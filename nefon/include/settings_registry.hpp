@@ -2079,6 +2079,13 @@ inline const std::vector<Spec>& registry() {
                         "Wave-111 Track A: when 1 (opt-in), route B=4 V4 verify steps to the Base 1x1 graph (0 B extra VRAM, 0 new graphs) whenever all active non-persistent slots have unanimous easy draft entropy H_min(p0) <= NEFON_B4_SPECDEPTH_H_EASY"),
         detail::mk_float("NEFON_B4_SPECDEPTH_H_EASY", "0.15", 0.0, 2.0,
                          "Wave-111 Track A: maximum per-slot draft min-entropy (nats, -ln(p0)) for NEFON_B4_SPECDEPTH=1 to route a B=4 V4 verify step to Base 1x1 (default 0.15 nats ~= p0 >= 0.86)"),
+        // ---- Wave-112 Track A: B=4 450+ agg tok/s + 100K HOT decode fix + Hot-VRAM spill auto-rearm ----
+        detail::mk_bool("NEFON_CG_ASS_FORCE_FULL_VRAM", "0",
+                        "Wave-112 Track A: when 0 (default), bypass NEFON_CG_ASS_ENABLE on full-VRAM EXL3 B=4 batches where est_round_save==0.00ms (prevents discarding ~21% of drafts and restores fused_router_plan_dispatched across all 28 MoE layers); set 1 to force legacy full-VRAM cg_ass masking"),
+        detail::mk_int("NEFON_V4_MACRO_R2_TOPK_REUSE_MIN_POS", "8192", 0, 8388608,
+                       "Wave-112 Track A: minimum context position for Pass-2 Macro-r=2 DSA top-K reuse on XTX HOT VRAM (default 8192; 0 disables HOT reuse while preserving spilled >hot_vram reuse)"),
+        detail::mk_int("NEFON_SPECDEPTH_LONGCTX_NO_M1_POS", "32768", 0, 8388608,
+                       "Wave-112 Track A: minimum context position above which SpecDepth upgrades Hard_3x2_M1 (eff_dk=0) to Hard_3x2_M4 (keeping speculative drafts so DSA indexer bandwidth is amortized over M=4; 0 disables upgrade)"),
     };
     return reg;
 }

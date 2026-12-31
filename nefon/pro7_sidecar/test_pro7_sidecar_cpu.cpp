@@ -2537,6 +2537,226 @@ void test_w111b_411k_p1_3_parity() {
                 max_o_diff, max_l_diff);
 }
 
+void test_w112b_416k_m4_parity() {
+    // 1. Exact bit-for-bit parity of pro7_lloyd2_fast 4-VALU constants vs pro7_lloyd2
+    static constexpr float kLloyd2Ref[4] = {-1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f};
+    for (uint32_t code = 0u; code < 4u; ++code) {
+        const uint32_t mag = (((code ^ (code >> 1)) & 1u) != 0u) ? 0x3ee7d2c8u : 0x3fc1555du;
+        const uint32_t sgn = ((code & 2u) ^ 2u) << 30;
+        const float got = pro7_u32_to_f32(mag | sgn);
+        CHECK(pro7_f32_to_u32(got) == pro7_f32_to_u32(kLloyd2Ref[code]));
+        CHECK(pro7_f32_to_u32(got) == pro7_f32_to_u32(pro7_lloyd2(code)));
+    }
+
+    // 2. cap=960 LDS invariant (no bins[2048] inside tile.sel!)
+    constexpr size_t kSelBytes = sizeof(uint32_t) * 4u * 960u * 2u + sizeof(uint32_t) * 7u;
+    static_assert(kSelBytes <= 32768u - 1024u, "cap=960 tile.sel must fit comfortably under 32 KiB LDS");
+    CHECK(kSelBytes == 30748u);
+
+    // 3. Odd-stride (stride % 4 == 3, congruent to live max_tokens=6,201,031!) 416,186-tok M=4
+    //    exact select parity: fused ghist[0] Pass 0, early unique_cut (p=0/1/2), cap=960 cache,
+    //    dense >960 fallback, and 100% exact ascending tie order across ALL 4 rows!
+    constexpr uint32_t kHot = 0u;
+    constexpr uint32_t kPast = 416186u;
+    constexpr uint32_t kM = 4u;
+    constexpr uint32_t kTopK = 2048u;
+    constexpr uint32_t kWaves = 60u;
+    constexpr uint32_t kCap = 960u;
+    // Stride % 4 == 3 forces rows m=1,2,3 to be 12/8/4-byte offset from 16B boundary!
+    constexpr uint32_t kStride = kPast + 5u; // 416,191 % 4 == 3 (matches live max_tokens=6,201,031)
+    static_assert((kStride & 3u) == 3u, "test stride must match live odd max_tokens mod 4");
+    std::vector<uint32_t> arena(size_t{kM} * kStride, 0u);
+    std::mt19937 krng(0x112B4161u);
+    // Test 4 regimes:
+    //   m=0: sparse needles + 70% ReLU zeros (bin=1024 in Pass 0!) -> unique_cut or cached
+    //   m=1: 45,000 tokens in winning 11-bit bin -> kept in (704, 960] -> cap=960 cache HIT!
+    //   m=2: 120,000 identical ties at cutoff -> dense >960 fallback + exact ascending tie order!
+    //   m=3: unique single high cutoff score in Pass 0/1 -> unique_cut 1-pass scatter!
+    for (uint32_t i = 0u; i < kPast + kM; ++i) {
+        // m=0: ReLU zeros + positive tail
+        if (i < kPast + 1u) {
+            const uint32_t r = krng();
+            float s = ((r % 10u) < 7u) ? 0.0f : (0.1f + float(r & 0xFFFFu) * 1.0e-3f);
+            arena[0u * kStride + i] = pro7_score_key(s);
+        }
+        // m=1: ~46,240 tokens spread uniformly across ALL 60 waves (~770/wave in (704,960]!) sharing top-11 bits
+        if (i < kPast + 2u) {
+            float s = ((i % 9u) == 0u) ? (4.0f + float(krng() & 0x3FFFFu) * 1.0e-6f) : 0.0f;
+            if ((i % 5000u) == 17u) s = 20.0f + float(i);
+            arena[1u * kStride + i] = pro7_score_key(s);
+        }
+        // m=2: 120,000 exact ties at 2.5f + 500 higher + rest 0.0f -> dense >960 + ascending tie order!
+        if (i < kPast + 3u) {
+            float s = (i < 500u) ? (10.0f + float(i)) : ((i < 120500u) ? 2.5f : 0.0f);
+            arena[2u * kStride + i] = pro7_score_key(s);
+        }
+        // m=3: 2047 tokens > 100.0f, 1 unique token at 50.0f, rest in [0..1) -> Pass-0 unique_cut!
+        if (i < kPast + 4u) {
+            float s = (i < 2047u) ? (100.0f + float(i) * 0.01f)
+                    : ((i == 2047u) ? 50.0f : (float(krng() & 0xFFFu) * 1.0e-4f));
+            arena[3u * kStride + i] = pro7_score_key(s);
+        }
+    }
+    // Check alignment peel + fused ghist[0] + early unique_cut + exact ascending tie order
+    for (uint32_t m = 0u; m < kM; ++m) {
+        const uint32_t n = pro7_visible(kPast, kHot, m, true);
+        const uint32_t k_eff = std::min(n, kTopK);
+        const uint32_t* keys = arena.data() + size_t{m} * kStride;
+        const uint32_t span = (n + kWaves - 1u) / kWaves;
+        // Verify odd-stride peel_n aligns (keys + begin + peel_n) to 16B for EVERY wave!
+        for (uint32_t w = 0u; w < kWaves; ++w) {
+            const uint32_t begin = std::min(n, w * span);
+            const uint32_t len = std::min(span, n - begin);
+            const uint32_t ptr_mis = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(keys + begin) & 15u) >> 2);
+            const uint32_t peel_n = std::min(len, (4u - ptr_mis) & 3u);
+            if (len > peel_n) {
+                CHECK((reinterpret_cast<uintptr_t>(keys + begin + peel_n) & 15u) == 0u);
+            }
+        }
+        // Fused Pass-0 ghist[0]
+        std::array<uint32_t, 2048> g0{};
+        for (uint32_t i = 0u; i < n; ++i) ++g0[keys[i] >> 21];
+        uint32_t prefix = 0u, mask = 0u, rank = k_eff;
+        bool unique_cut = false, ran_p1 = false;
+        {
+            uint32_t run = 0u;
+            for (int b = 2047; b >= 0; --b) {
+                if (run + g0[b] >= rank) {
+                    prefix = uint32_t(b) << 21;
+                    rank -= run;
+                    mask = 0xFFE00000u;
+                    unique_cut = (g0[b] == 1u);
+                    break;
+                }
+                run += g0[b];
+            }
+        }
+        if (m == 3u) CHECK(unique_cut);
+        std::vector<uint32_t> kept(kWaves, 0u);
+        std::vector<std::vector<uint32_t>> ic(kWaves), kc(kWaves);
+        if (!unique_cut) {
+            ran_p1 = true;
+            std::array<uint32_t, 2048> g1{};
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                const uint32_t begin = std::min(n, w * span), len = std::min(span, n - begin);
+                for (uint32_t i = 0u; i < len; ++i) {
+                    const uint32_t key = keys[begin + i];
+                    if (key >= prefix) {
+                        if (kept[w] < kCap) { ic[w].push_back(begin + i); kc[w].push_back(key); }
+                        ++kept[w];
+                    }
+                    if ((key & mask) == prefix) ++g1[(key >> 10) & 2047u];
+                }
+            }
+            if (m == 1u) {
+                bool saw_704_960 = false;
+                for (uint32_t w = 0u; w < kWaves; ++w) if (kept[w] > 704u && kept[w] <= kCap) saw_704_960 = true;
+                CHECK(saw_704_960);
+            }
+            if (m == 2u) {
+                bool saw_overflow = false;
+                for (uint32_t w = 0u; w < kWaves; ++w) if (kept[w] > kCap) saw_overflow = true;
+                CHECK(saw_overflow);
+            }
+            uint32_t run = 0u;
+            for (int b = 2047; b >= 0; --b) {
+                if (run + g1[b] >= rank) {
+                    prefix |= uint32_t(b) << 10;
+                    rank -= run;
+                    mask |= 2047u << 10;
+                    unique_cut = (g1[b] == 1u);
+                    break;
+                }
+                run += g1[b];
+            }
+        }
+        if (!unique_cut) {
+            std::array<uint32_t, 1024> g2{};
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                const bool uc = kept[w] <= kCap;
+                const uint32_t cnt = uc ? kept[w] : std::min(span, n - std::min(n, w * span));
+                const uint32_t begin = std::min(n, w * span);
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const uint32_t key = uc ? kc[w][i] : keys[begin + i];
+                    if ((key & mask) == prefix) ++g2[key & 1023u];
+                }
+            }
+            uint32_t run = 0u;
+            for (int b = 1023; b >= 0; --b) {
+                if (run + g2[b] >= rank) {
+                    prefix |= uint32_t(b);
+                    rank -= run;
+                    mask = 0xFFFFFFFFu;
+                    unique_cut = (g2[b] == 1u);
+                    break;
+                }
+                run += g2[b];
+            }
+        }
+        std::vector<int32_t> ids(k_eff, -1);
+        if (unique_cut) {
+            uint32_t fast_cnt = 0u;
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                const bool uc = ran_p1 && (kept[w] <= kCap);
+                const uint32_t begin = std::min(n, w * span);
+                const uint32_t cnt = uc ? kept[w] : std::min(span, n - begin);
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const uint32_t j = uc ? ic[w][i] : (begin + i);
+                    const uint32_t km = (uc ? kc[w][i] : keys[j]) & mask;
+                    if (km > prefix) ids[fast_cnt++] = int32_t(j);
+                    else if (km == prefix) ids[k_eff - 1u] = int32_t(j);
+                }
+            }
+            CHECK(fast_cnt == k_eff - 1u);
+        } else {
+            std::vector<uint32_t> wa(kWaves, 0u), ws(kWaves, 0u);
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                const bool uc = ran_p1 && (kept[w] <= kCap);
+                const uint32_t begin = std::min(n, w * span);
+                const uint32_t cnt = uc ? kept[w] : std::min(span, n - begin);
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const uint32_t key = uc ? kc[w][i] : keys[begin + i];
+                    if (key > prefix) ++wa[w];
+                    else if (key == prefix) ++ws[w];
+                }
+            }
+            uint32_t ab = 0u, sm = 0u;
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                const bool uc = ran_p1 && (kept[w] <= kCap);
+                const uint32_t begin = std::min(n, w * span);
+                const uint32_t cnt = uc ? kept[w] : std::min(span, n - begin);
+                uint32_t a = ab, s = sm;
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const uint32_t j = uc ? ic[w][i] : (begin + i);
+                    const uint32_t key = uc ? kc[w][i] : keys[j];
+                    if (key > prefix) ids[a++] = int32_t(j);
+                    else if (key == prefix && s < rank) ids[k_eff - rank + s++] = int32_t(j);
+                }
+                ab += wa[w]; sm += ws[w];
+            }
+        }
+        // Verify exact Top-K set + ascending tie order against full reference!
+        uint32_t gt = 0u;
+        for (uint32_t t = 0u; t < n; ++t) if ((keys[t] & mask) > prefix) ++gt;
+        if (unique_cut) {
+            for (uint32_t i = 0u; i < gt; ++i) CHECK((keys[ids[i]] & mask) > prefix);
+            CHECK((keys[ids[k_eff - 1u]] & mask) == prefix);
+        } else {
+            const uint32_t need_ties = k_eff - gt;
+            uint32_t ti = 0u;
+            for (uint32_t t = 0u; t < n && ti < need_ties; ++t) {
+                if (keys[t] == prefix) {
+                    CHECK(ids[gt + ti] == int32_t(t));
+                    ++ti;
+                }
+            }
+            CHECK(ti == need_ties);
+        }
+    }
+
+    std::printf("  w112b 416,186-tok M=4 odd-stride parity (lloyd2 bits, cap=960, fused ghist0, unique_cut, tie-order): PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -2550,6 +2770,7 @@ int main() {
     test_w110a_box64_wave64_0fn();
     test_w110a_radix_select_203k_exact();
     test_w111b_411k_p1_3_parity();
+    test_w112b_416k_m4_parity();
     test_abi_and_validation();
     test_spsc_ring_mt();
     test_arena_and_rtt_crit();

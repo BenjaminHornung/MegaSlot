@@ -174,28 +174,32 @@ __device__ __forceinline__ void sum_bf16(const uint16_t* const (&a)[SLOTS], cons
     }
 }
 // BF16. h[s][m][r] = scale * sum_i A[r][i] * x[m][i].
-// WIDE: T = 256, one rank per workgroup. Else T = 128, two ranks per workgroup. ROWS >= M.
+// WIDE: T = 256, one rank per workgroup. Else T = 128, two ranks per workgroup. ROWS >= min(M - m_base, ROWS).
 template <bool WIDE, int ROWS, int CH>
-__device__ __forceinline__ void stage1_bf16(const LoraTail& t, int group) {
+__device__ __forceinline__ void stage1_bf16(const LoraTail& t, int group, int m_base = 0) {
     constexpr int T = WIDE ? 256 : 128, WAVES = T >> 5, HALVES = WIDE ? 1 : 2;
     const int wave_id = static_cast<int>(same(static_cast<uint32_t>(threadIdx.x >> 5)));
     const int half_id = WIDE ? 0 : (wave_id >> 2), tid = threadIdx.x & (T - 1), lane = tid & 31, wave = wave_id & (WAVES - 1);
     const int r = WIDE ? group : 2 * group + half_id;
-    const int n = t.in_dim, last_row = t.M - 1;
+    const int n = t.in_dim;
+    const int rem_m = t.M - m_base;
+    if (rem_m <= 0) return;
+    const int last_row = rem_m - 1;
+    const float* const x_base = t.x + static_cast<size_t>(m_base) * static_cast<size_t>(n);
     const uint16_t* a[3] = {nullptr, nullptr, nullptr};
     float scale[3] = {0.0f, 0.0f, 0.0f};
     uint32_t rows[3] = {0u, 0u, 0u}, phase[ROWS];
-    bool wide_loads = (n & 3) == 0 && (reinterpret_cast<uintptr_t>(t.x) & 15u) == 0u;
+    bool wide_loads = (n & 3) == 0 && (reinterpret_cast<uintptr_t>(x_base) & 15u) == 0u;
     int only = -1, slots = 0; // slots that have this rank
 #pragma unroll
-    for (int m = 0; m < ROWS; ++m) phase[m] = m < t.M ? phase_of(t, m) : 0u;
+    for (int m = 0; m < ROWS; ++m) phase[m] = (m < rem_m) ? phase_of(t, m_base + m) : 0u;
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
         LoraSlotBf16 d;
         if (!slot_row(t, s, d) || r >= d.rank || (d.in_dim > 0 && d.in_dim != n)) continue;
 #pragma unroll
         for (int m = 0; m < ROWS; ++m)
-            if (m < t.M && phase_on(d.phase_gate, phase[m])) rows[s] |= 1u << m;
+            if (m < rem_m && phase_on(d.phase_gate, phase[m])) rows[s] |= 1u << m;
         if (rows[s] == 0u) continue;
         a[s] = d.a + static_cast<size_t>(r) * static_cast<size_t>(n);
         scale[s] = d.scale;
@@ -214,7 +218,7 @@ __device__ __forceinline__ void stage1_bf16(const LoraTail& t, int group) {
             float sum[1][ROWS];
 #pragma unroll
             for (int m = 0; m < ROWS; ++m) sum[0][m] = 0.0f;
-            sum_bf16<1, T, ROWS, CH>(one, t.x, n, last_row, tid, sum);
+            sum_bf16<1, T, ROWS, CH>(one, x_base, n, last_row, tid, sum);
 #pragma unroll
             for (int s = 0; s < 3; ++s)
 #pragma unroll
@@ -222,7 +226,7 @@ __device__ __forceinline__ void stage1_bf16(const LoraTail& t, int group) {
         } else {
             const uint16_t* const some = a[0] ? a[0] : a[1]; // two slots at least, so one of them is there
             const uint16_t* const all[3] = {a[0] ? a[0] : some, a[1] ? a[1] : some, a[2] ? a[2] : some};
-            sum_bf16<3, T, ROWS, (CH > 1 ? CH / 2 : 1)>(all, t.x, n, last_row, tid, acc);
+            sum_bf16<3, T, ROWS, (CH > 1 ? CH / 2 : 1)>(all, x_base, n, last_row, tid, acc);
         }
     } else if (slots > 0) {
         for (int i = tid; i < n; i += T) {
@@ -230,7 +234,7 @@ __device__ __forceinline__ void stage1_bf16(const LoraTail& t, int group) {
             for (int s = 0; s < 3; ++s) {
                 const float av = (a[s] != nullptr) ? bf16_lo(load<uint16_t>(a[s] + i)) : 0.0f;
 #pragma unroll
-                for (int m = 0; m < ROWS; ++m) acc[s][m] += av * load<float>(t.x + static_cast<size_t>(min(m, last_row)) * n + i);
+                for (int m = 0; m < ROWS; ++m) acc[s][m] += av * load<float>(x_base + static_cast<size_t>(min(m, last_row)) * n + i);
             }
         }
     }
@@ -245,17 +249,18 @@ __device__ __forceinline__ void stage1_bf16(const LoraTail& t, int group) {
         }
     }
     __syncthreads();
-    if (tid != 0) return;
+    if (tid == 0) {
 #pragma unroll
-    for (int s = 0; s < 3; ++s)
+        for (int s = 0; s < 3; ++s)
 #pragma unroll
-        for (int m = 0; m < ROWS; ++m) {
-            if ((rows[s] & (1u << m)) == 0u) continue;
-            float sum = 0.0f;
+            for (int m = 0; m < ROWS; ++m) {
+                if ((rows[s] & (1u << m)) == 0u) continue;
+                float sum = 0.0f;
 #pragma unroll
-            for (int w = 0; w < WAVES; ++w) sum += s_red[half_id][s][m][w];
-            t.h[(static_cast<size_t>(s) * t.M + m) * t.stride + r] = scale[s] * sum;
-        }
+                for (int w = 0; w < WAVES; ++w) sum += s_red[half_id][s][m][w];
+                t.h[(static_cast<size_t>(s) * t.M + static_cast<size_t>(m_base + m)) * t.stride + r] = scale[s] * sum;
+            }
+    }
 }
 
 // INT8, one slot. h[m][r] = a_scale[r] * sum_i A[r][i] * x[m][i], or with the scales of the input groups inside the sum.
@@ -318,16 +323,19 @@ __device__ __forceinline__ void sum_int8(const LoraSlotInt8& d, const float* x, 
 }
 
 template <int ROWS, int CH>
-__device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
+__device__ __forceinline__ void stage1_int8(const LoraTail& t, int group, int m_base = 0) {
     constexpr int Q = kLoraTailRanksI8;
     // Cap chunking on multi-row INT8 (ROWS >= 4) so the grouped branch never bloats VGPRs and ungrouped stays at high occupancy.
     constexpr int kEffChNoGrp = (ROWS >= 4) ? ((CH > 3) ? 3 : CH) : CH;
     constexpr int kEffChGrp   = (ROWS >= 4) ? 1 : CH;
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n = t.in_dim, last_row = t.M - 1, r0 = group * Q;
-    if (t.table[0] == nullptr) return;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n = t.in_dim, r0 = group * Q;
+    const int rem_m = t.M - m_base;
+    if (rem_m <= 0 || t.table[0] == nullptr) return;
+    const int last_row = rem_m - 1;
+    const float* const x_base = t.x + static_cast<size_t>(m_base) * static_cast<size_t>(n);
     const LoraSlotInt8 d = load_row(static_cast<const LoraSlotInt8*>(t.table[0]) + t.slot);
     if (r0 >= d.rank || d.a == nullptr || d.a_scale == nullptr || (d.in_dim > 0 && d.in_dim != n)) return;
-    const bool wide_loads = (n & 3) == 0 && (reinterpret_cast<uintptr_t>(t.x) & 15u) == 0u && (reinterpret_cast<uintptr_t>(d.a) & 3u) == 0u;
+    const bool wide_loads = (n & 3) == 0 && (reinterpret_cast<uintptr_t>(x_base) & 15u) == 0u && (reinterpret_cast<uintptr_t>(d.a) & 3u) == 0u;
     const bool groups = d.a_groups != nullptr && d.a_group > 0;
     const int n_groups = groups ? (n + d.a_group - 1) / d.a_group : 0;
     const int grp_shift = (groups && (d.a_group & (d.a_group - 1)) == 0) ? __builtin_ctz(static_cast<unsigned>(d.a_group)) : -1;
@@ -337,8 +345,8 @@ __device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
 #pragma unroll
         for (int m = 0; m < ROWS; ++m) acc[q][m] = 0.0f;
     if (wide_loads) {
-        if (groups) sum_int8<true, ROWS, kEffChGrp>(d, t.x, n, last_row, r0, tid, n_groups, grp_shift, acc);
-        else sum_int8<false, ROWS, kEffChNoGrp>(d, t.x, n, last_row, r0, tid, 0, -1, acc);
+        if (groups) sum_int8<true, ROWS, kEffChGrp>(d, x_base, n, last_row, r0, tid, n_groups, grp_shift, acc);
+        else sum_int8<false, ROWS, kEffChNoGrp>(d, x_base, n, last_row, r0, tid, 0, -1, acc);
     } else if (groups) {
         for (int i = tid; i < n; i += 256)
 #pragma unroll
@@ -348,7 +356,7 @@ __device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
                 const int gi = (grp_shift >= 0) ? (i >> grp_shift) : (i / d.a_group);
                 const float g = load<float>(d.a_groups + r * n_groups + gi);
 #pragma unroll
-                for (int m = 0; m < ROWS; ++m) acc[q][m] = fmaf(av, load<float>(t.x + static_cast<size_t>(min(m, last_row)) * n + i) * g, acc[q][m]);
+                for (int m = 0; m < ROWS; ++m) acc[q][m] = fmaf(av, load<float>(x_base + static_cast<size_t>(min(m, last_row)) * n + i) * g, acc[q][m]);
             }
     } else {
         for (int i = tid; i < n; i += 256)
@@ -357,7 +365,7 @@ __device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
                 const size_t r = static_cast<size_t>(min(r0 + q, d.rank - 1));
                 const float av = static_cast<float>(load<int8_t>(d.a + r * n + i));
 #pragma unroll
-                for (int m = 0; m < ROWS; ++m) acc[q][m] = fmaf(av, load<float>(t.x + static_cast<size_t>(min(m, last_row)) * n + i), acc[q][m]);
+                for (int m = 0; m < ROWS; ++m) acc[q][m] = fmaf(av, load<float>(x_base + static_cast<size_t>(min(m, last_row)) * n + i), acc[q][m]);
             }
     }
     __shared__ float s_red[Q][ROWS][8];
@@ -388,11 +396,13 @@ __device__ __forceinline__ void stage1_int8(const LoraTail& t, int group) {
     }
     __syncthreads();
     const int q = tid >> 4, m = tid & 15; // one lane per result
-    if (q >= Q || m >= t.M || r0 + q >= d.rank || !phase_on(d.phase_gate, t.phase ? load<uint8_t>(t.phase + m) : 255u)) return;
-    float sum = 0.0f;
+    if (q < Q && m < ROWS && m < rem_m && r0 + q < d.rank &&
+        phase_on(d.phase_gate, t.phase ? load<uint8_t>(t.phase + m_base + m) : 255u)) {
+        float sum = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) sum += s_red[q][m][w];
-    t.h[static_cast<size_t>(m) * t.stride + r0 + q] = groups ? sum : sum * load<float>(d.a_scale + r0 + q);
+        for (int w = 0; w < 8; ++w) sum += s_red[q][m][w];
+        t.h[static_cast<size_t>(m_base + m) * t.stride + r0 + q] = groups ? sum : sum * load<float>(d.a_scale + r0 + q);
+    }
 }
 
 // ---------------------------------------------------------------- stage 2: one 128-column block, one row per wave
@@ -695,8 +705,8 @@ __device__ __forceinline__ bool arrive_and_run(const LoraTail& t, int blk) {
     __syncthreads();
     if (!s_mine) return false;
     acquire();
-    const int m = static_cast<int>(same(static_cast<uint32_t>(threadIdx.x >> 5)));
-    if (m < t.M) run_row(t, blk, m);
+    const int m0 = static_cast<int>(same(static_cast<uint32_t>(threadIdx.x >> 5)));
+    for (int m = m0; m < t.M; m += 8) run_row(t, blk, m);
     return true;
 }
 // End of the stage-1 kernel. The last workgroup reports to all blocks at once. Blocks whose projection was faster are left to it,

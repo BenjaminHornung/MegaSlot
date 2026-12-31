@@ -38,13 +38,16 @@ __device__ uint32_t g_tail_arrivals[64] = {};
 __device__ hf::WideResTailSlot g_tail_dec_slots[64] = {};
 
 // Native-Linux pack / L: one window per LoRA target, used in turn. Counters are zero between uses, [kLoraTailMaxBlocks] counts the
-// workgroups of stage 1.
+// workgroups of stage 1. Sized for B=4 M<=16 (384 KiB static BSS).
 __device__ uint32_t g_lora_counters[hf::any_order::kLoraWindows][128] = {};
-__device__ float g_lora_h[hf::any_order::kLoraWindows][hf::any_order::kLoraWindowFloats];
+__device__ float g_lora_h[hf::any_order::kLoraWindows][hf::any_order::kLoraWindowFloatsB4];
 static_assert(hf::kLoraTailMaxBlocks < 128);
 
 // Stage 1 with all its loads issued at once, and the part of stage 2 that is left when the projection was faster.
-enum : int { kS1Bf16Wide, kS1Bf16Rows1, kS1Bf16Rows4, kS1Bf16Rows8, kS1Int8Rows1, kS1Int8Rows4, kS1Int8Rows8 };
+enum : int {
+    kS1Bf16Wide, kS1Bf16Rows1, kS1Bf16Rows4, kS1Bf16Rows8, kS1Bf16Rows16,
+    kS1Int8Rows1, kS1Int8Rows4, kS1Int8Rows8, kS1Int8Rows16
+};
 template <int V>
 __global__ __launch_bounds__(256) void nefon_lora_stage1_kernel(hf::LoraTail lora, hf::WideResTail next) {
     const int group = blockIdx.x;
@@ -52,9 +55,20 @@ __global__ __launch_bounds__(256) void nefon_lora_stage1_kernel(hf::LoraTail lor
     else if constexpr (V == kS1Bf16Rows1) hf::lora_rows::stage1_bf16<false, 1, 4>(lora, group);
     else if constexpr (V == kS1Bf16Rows4) hf::lora_rows::stage1_bf16<false, 4, 2>(lora, group);
     else if constexpr (V == kS1Bf16Rows8) hf::lora_rows::stage1_bf16<false, 8, 1>(lora, group);
-    else if constexpr (V == kS1Int8Rows1) hf::lora_rows::stage1_int8<1, 3>(lora, group);
+    else if constexpr (V == kS1Bf16Rows16) {
+        for (int mb = 0; mb < lora.M; mb += 8) {
+            hf::lora_rows::stage1_bf16<false, 8, 1>(lora, group, mb);
+            if (mb + 8 < lora.M) __syncthreads();
+        }
+    } else if constexpr (V == kS1Int8Rows1) hf::lora_rows::stage1_int8<1, 3>(lora, group);
     else if constexpr (V == kS1Int8Rows4) hf::lora_rows::stage1_int8<4, 3>(lora, group);
-    else hf::lora_rows::stage1_int8<8, 1>(lora, group);
+    else if constexpr (V == kS1Int8Rows8) hf::lora_rows::stage1_int8<8, 1>(lora, group);
+    else {
+        for (int mb = 0; mb < lora.M; mb += 8) {
+            hf::lora_rows::stage1_int8<8, 1>(lora, group, mb);
+            if (mb + 8 < lora.M) __syncthreads();
+        }
+    }
     hf::lora_rows::finish_stage1<(V >= kS1Int8Rows1) ? 1 : 0>(lora, 0, next, sizeof(hf::LoraTail));
 }
 
@@ -119,9 +133,17 @@ struct BankArgs {
 };
 const void* stage1_kernel(const LoraTail& t) {
 #define NEFON_S1(V) reinterpret_cast<const void*>(&nefon_lora_stage1_kernel<V>)
-    if (t.kind & LoraTail::Int8) return t.M == 1 ? NEFON_S1(kS1Int8Rows1) : t.M <= 4 ? NEFON_S1(kS1Int8Rows4) : NEFON_S1(kS1Int8Rows8);
+    if (t.kind & LoraTail::Int8) {
+        return t.M == 1 ? NEFON_S1(kS1Int8Rows1)
+             : t.M <= 4 ? NEFON_S1(kS1Int8Rows4)
+             : t.M <= 8 ? NEFON_S1(kS1Int8Rows8)
+                        : NEFON_S1(kS1Int8Rows16);
+    }
     if (t.kind & LoraTail::Wide) return NEFON_S1(kS1Bf16Wide);
-    return t.M == 1 ? NEFON_S1(kS1Bf16Rows1) : t.M <= 4 ? NEFON_S1(kS1Bf16Rows4) : NEFON_S1(kS1Bf16Rows8);
+    return t.M == 1 ? NEFON_S1(kS1Bf16Rows1)
+         : t.M <= 4 ? NEFON_S1(kS1Bf16Rows4)
+         : t.M <= 8 ? NEFON_S1(kS1Bf16Rows8)
+                    : NEFON_S1(kS1Bf16Rows16);
 #undef NEFON_S1
 }
 struct Capture {
@@ -369,12 +391,15 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
     float* lora_h = nullptr;
     if (lora_tail() && hipGetSymbolAddress(reinterpret_cast<void**>(&lora_counters), HIP_SYMBOL(g_lora_counters)) == hipSuccess && lora_counters &&
         hipGetSymbolAddress(reinterpret_cast<void**>(&lora_h), HIP_SYMBOL(g_lora_h)) == hipSuccess && lora_h) {
+        const bool b4_lora_m16 = hf::nemochonk::w111::b4_m16_splitk_enabled();
+        const int lora_max_rows = b4_lora_m16 ? hf::kLoraTailB4MaxRows : hf::kLoraTailMaxRows;
+        const size_t lora_win_floats = b4_lora_m16 ? kLoraWindowFloatsB4 : kLoraWindowFloats;
         std::vector<LoraPart> part(list.size());
         for (size_t i = 0; i < list.size(); ++i)
-            if (list[i].r->lora) part[i] = lora_part(list[i].r->lora, list[i].p.kernelParams);
+            if (list[i].r->lora) part[i] = lora_part(list[i].r->lora, list[i].p.kernelParams, lora_max_rows);
         const auto args_of = [&](int i) -> void* const* { return list[static_cast<size_t>(i)].p.kernelParams; };
         const std::vector<LoraFusion> fusions = find_lora(work, info, part, args_of, resolve);
-        const auto h_of = [&](int w) { return lora_h + static_cast<size_t>(w) * kLoraWindowFloats; };
+        const auto h_of = [&](int w) { return lora_h + static_cast<size_t>(w) * lora_win_floats; };
         loras.reserve(fusions.size());
         for (const LoraFusion& f : fusions) {
             const size_t a = static_cast<size_t>(f.stage1), b = static_cast<size_t>(f.stage2);
@@ -399,7 +424,7 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
         loras_fused = loras.size();
         const auto window = [&](int w) {
             const uintptr_t lo = reinterpret_cast<uintptr_t>(h_of(w));
-            return Region{lo, lo + kLoraWindowFloats * sizeof(float)};
+            return Region{lo, lo + lora_win_floats * sizeof(float)};
         };
         work = apply_lora(work, part, fusions, at, window);
     }
@@ -685,11 +710,11 @@ void register_decensor_tail_kernel(const void* base_fn, const void* dec_fn) noex
 
 void preload_synthesized_kernels() noexcept {
     // hipFuncGetAttributes makes HIP load this TU's code object into the HSA executable table; the attribute values
-    // are discarded. Every stage-1 variant <0..6> is touched so the call stays complete if the fatbin is ever split.
+    // are discarded. Every stage-1 variant <0..8> is touched so the call stays complete if the fatbin is ever split.
     hipFuncAttributes attr{};
     [&]<int... V>(std::integer_sequence<int, V...>) {
         (..., static_cast<void>(hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(&nefon_lora_stage1_kernel<V>))));
-    }(std::make_integer_sequence<int, 7>{});
+    }(std::make_integer_sequence<int, 9>{});
 }
 
 } // namespace hf::any_order

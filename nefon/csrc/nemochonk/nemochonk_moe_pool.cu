@@ -7,6 +7,7 @@
 #include "nemochonk_w100_b4_hybrid_moe.cuh"
 #include "nemochonk_w100_prefill_bm32_iu8.cuh"
 #include "nemochonk_prefill_w100_plan.hpp"
+#include "nemochonk_w112_prefill_turbo.hpp"
 
 
 namespace hf {
@@ -1751,7 +1752,7 @@ void nemochonk_exl3_moe_group_experts_and_prerot_kernel(
 // tile_cnt, so each group end is a 32-ary search (2 rounds @ 672 tiles) instead of a serial
 // one-load-per-tile scan. Group-local base offsets stay in [0, max_group_pairs) so prerot_x and
 // W1 share compact scratch while W2 scatters into the global partials by global pair ID.
-__global__ __launch_bounds__(32)
+__global__ __launch_bounds__(256)
 void nemochonk_exl3_moe_build_tile_groups_kernel(
     const int32_t* __restrict__ num_tiles_ptr, // [1]
     const int32_t* __restrict__ tile_cnt,      // [mt]
@@ -1773,64 +1774,199 @@ void nemochonk_exl3_moe_build_tile_groups_kernel(
     bool combine_non_hot = false,
     bool lpt_bkt_sort = false)
 {
-    const int lane = threadIdx.x;
-    const int nt = *num_tiles_ptr;
-    int t = 0;
-    for (int g = 0; g < max_groups; ++g) {
-        const int start_t = t;
-        if (start_t < nt) {
-            const int base0 = tile_base[start_t];
-            // Largest end in [start_t + 1, nt] whose pairs fit (first tile is always accepted).
-            int lo = start_t + 1;
-            int hi = nt;
-            while (lo < hi) {
-                const int step = (hi - lo + 31) >> 5;
-                const int cand = min(lo + (lane + 1) * step, hi);
-                const bool fits = (tile_base[cand - 1] + tile_cnt[cand - 1] - base0) <= max_group_pairs;
-                const int n_ok = __popc(nc_warp_ballot32(fits)); // monotonic in lane
-                const int next_hi = (n_ok == 32) ? hi : (min(lo + (n_ok + 1) * step, hi) - 1);
-                lo = min(lo + n_ok * step, hi);
-                hi = max(lo, next_hi);
+    // W112-C: 8-warp (256T) parallel group builder + single-pass LDS bucket classifier.
+    // Preserves 100% bit-identical grp_start/grp_cnt/grp_local_base/bkt_cnt/bkt_idx order
+    // vs the legacy <<<1, 32>>> kernel while eliminating 3-11x redundant global reads per tile.
+    constexpr int kGrpBatch = 32;
+    constexpr int kClsCap   = 1024;
+    __shared__ int32_t s_gs[kGrpBatch];
+    __shared__ int32_t s_ge[kGrpBatch];
+    __shared__ int32_t s_b0[kGrpBatch];
+    __shared__ int32_t s_cur_t;
+    __shared__ uint8_t s_cls[8][kClsCap]; // (band << 2) | bucket, or 0xFF if skipped
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nt   = *num_tiles_ptr;
+    const int hot_tail_min = hot_min_pairs - EXL3_PF_TILE_M_128;
+
+    if (tid == 0) s_cur_t = 0;
+    __syncthreads();
+
+    for (int g_base = 0; g_base < max_groups; g_base += kGrpBatch) {
+        const int g_batch = min(kGrpBatch, max_groups - g_base);
+        if (warp == 0) {
+            int t = s_cur_t;
+            for (int gl = 0; gl < g_batch; ++gl) {
+                const int start_t = t;
+                int base0 = 0;
+                if (start_t < nt) {
+                    base0 = tile_base[start_t];
+                    int lo = start_t + 1;
+                    int hi = nt;
+                    while (lo < hi) {
+                        const int step = (hi - lo + 31) >> 5;
+                        const int cand = min(lo + (lane + 1) * step, hi);
+                        const bool fits = (tile_base[cand - 1] + tile_cnt[cand - 1] - base0) <= max_group_pairs;
+                        const int n_ok = __popc(nc_warp_ballot32(fits));
+                        const int next_hi = (n_ok == 32) ? hi : (min(lo + (n_ok + 1) * step, hi) - 1);
+                        lo = min(lo + n_ok * step, hi);
+                        hi = max(lo, next_hi);
+                    }
+                    t = lo;
+                }
+                if (lane == 0) {
+                    s_gs[gl] = start_t;
+                    s_ge[gl] = t;
+                    s_b0[gl] = base0;
+                    const int g = g_base + gl;
+                    out_grp_start[g] = (start_t < nt) ? start_t : 0;
+                    out_grp_cnt[g]   = t - start_t;
+                }
             }
-            t = lo;
+            if (lane == 0) s_cur_t = t;
+        }
+        __syncthreads();
+
+        for (int gl = warp; gl < g_batch; gl += 8) {
+            const int g       = g_base + gl;
+            const int start_t = s_gs[gl];
+            const int t       = s_ge[gl];
+            const int base0   = s_b0[gl];
+            const int len     = t - start_t;
             for (int i = start_t + lane; i < t; i += 32) {
                 out_grp_local_base[i] = tile_base[i] - base0;
             }
-        }
-        if (out_bkt_idx) {
+            if (!out_bkt_idx) continue;
+
             const int e0   = (start_t < t) ? tile_e[start_t] : -1;
             const int ord0 = (start_t < t) ? tile_ord[start_t] : 0;
-            // Tiles (i, i + 1) of one expert run as a single BM=256 tile when both lie in this group
-            // and hold >= hot_min_pairs pairs (tile i is full, since it has a successor). Pairs start
-            // at even ordinals counted from the expert's first tile in the group.
-            auto pair_first = [&](int i) -> bool {
-                if (!pair_hot || i < start_t || i + 1 >= t) return false;
-                const int e = tile_e[i];
-                if (tile_e[i + 1] != e || tile_cnt[i + 1] < hot_min_pairs - EXL3_PF_TILE_M_128) return false;
-                return ((tile_ord[i] - (e == e0 ? ord0 : 0)) & 1) == 0;
-            };
             int n_bkt[EXL3_PF_BUCKETS] = {0, 0, 0};
-            if (lpt_bkt_sort) {
-                const int n_bands = combine_non_hot ? 4 : 2;
+
+            if (len <= 0) {
+                if (lane == 0) {
+                    for (int k = 0; k < EXL3_PF_BUCKETS; ++k) out_bkt_cnt[g * EXL3_PF_BUCKETS + k] = 0;
+                }
+                continue;
+            }
+
+            if (len <= kClsCap) {
+                // Single global read pass per tile: use warp shuffles for neighbors (i-1, i+1).
+                int prev_edge_e = -1, prev_edge_c = 0, prev_edge_ord = 0;
+                for (int off0 = 0; off0 < len; off0 += 32) {
+                    const int off = off0 + lane;
+                    const int i   = start_t + off;
+                    const bool valid = (off < len);
+                    const int cur_e   = valid ? tile_e[i] : -1;
+                    const int cur_c   = valid ? tile_cnt[i] : 0;
+                    const int cur_ord = valid ? tile_ord[i] : 0;
+
+                    int next_e   = __shfl_down_sync(0xFFFFFFFFu, cur_e, 1);
+                    int next_c   = __shfl_down_sync(0xFFFFFFFFu, cur_c, 1);
+                    int prev_e   = __shfl_up_sync(0xFFFFFFFFu, cur_e, 1);
+                    int prev_c   = __shfl_up_sync(0xFFFFFFFFu, cur_c, 1);
+                    int prev_ord = __shfl_up_sync(0xFFFFFFFFu, cur_ord, 1);
+                    if (lane == 31) {
+                        const bool hn = (i + 1 < t);
+                        next_e = hn ? tile_e[i + 1] : -1;
+                        next_c = hn ? tile_cnt[i + 1] : 0;
+                    }
+                    if (lane == 0) {
+                        prev_e   = prev_edge_e;
+                        prev_c   = prev_edge_c;
+                        prev_ord = prev_edge_ord;
+                    }
+                    prev_edge_e   = __shfl_sync(0xFFFFFFFFu, cur_e, 31);
+                    prev_edge_c   = __shfl_sync(0xFFFFFFFFu, cur_c, 31);
+                    prev_edge_ord = __shfl_sync(0xFFFFFFFFu, cur_ord, 31);
+
+                    int b = -1;
+                    int band = 0;
+                    if (valid) {
+                        const bool pf_cur = pair_hot && (i + 1 < t) && (next_e == cur_e) &&
+                                            (next_c >= hot_tail_min) &&
+                                            (((cur_ord - ((cur_e == e0) ? ord0 : 0)) & 1) == 0);
+                        const bool pf_prev = pair_hot && (i > start_t) && (prev_e == cur_e) &&
+                                             (cur_c >= hot_tail_min) &&
+                                             (((prev_ord - ((prev_e == e0) ? ord0 : 0)) & 1) == 0);
+                        if (pf_cur) {
+                            b = 2;
+                            band = lpt_bkt_sort ? w84::w84_lpt_band_bm256(next_c) : 0;
+                        } else if (!pf_prev) {
+                            if (combine_non_hot) {
+                                b = 0;
+                                band = lpt_bkt_sort ? w84::w84_lpt_band_nonhot(cur_c, true) : 0;
+                            } else {
+                                b = (cur_c > 64) ? 1 : 0;
+                                band = lpt_bkt_sort ? w84::w84_lpt_band_nonhot(cur_c, false) : 0;
+                            }
+                        }
+                    }
+                    if (!lpt_bkt_sort) {
+                        for (int k = 0; k < EXL3_PF_BUCKETS; ++k) {
+                            const uint32_t mask = nc_warp_ballot32(b == k);
+                            if (b == k) {
+                                out_bkt_idx[(g * EXL3_PF_BUCKETS + k) * mt + n_bkt[k] + __popc(mask & ((1u << lane) - 1u))] = i;
+                            }
+                            n_bkt[k] += __popc(mask);
+                        }
+                    } else if (valid) {
+                        s_cls[warp][off] = (b >= 0) ? static_cast<uint8_t>((band << 2) | b) : 0xFFu;
+                    }
+                }
+                if (lpt_bkt_sort) {
+                    const int n_bands = combine_non_hot ? 4 : 2;
+                    for (int band = 0; band < n_bands; ++band) {
+                        for (int off0 = 0; off0 < len; off0 += 32) {
+                            const int off = off0 + lane;
+                            int b = -1;
+                            if (off < len) {
+                                const uint8_t tag = s_cls[warp][off];
+                                if (tag != 0xFFu && (tag >> 2) == band) {
+                                    const int bk = tag & 3;
+                                    if (!(bk == 2 && band >= 2)) b = bk;
+                                }
+                            }
+                            for (int k = 0; k < EXL3_PF_BUCKETS; ++k) {
+                                if (k == 2 && band >= 2) continue;
+                                const uint32_t mask = nc_warp_ballot32(b == k);
+                                if (b == k) {
+                                    out_bkt_idx[(g * EXL3_PF_BUCKETS + k) * mt + n_bkt[k] + __popc(mask & ((1u << lane) - 1u))] = start_t + off;
+                                }
+                                n_bkt[k] += __popc(mask);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Unbounded fallback for groups with > 1024 tiles (bit-exact legacy loop).
+                auto pair_first = [&](int i) -> bool {
+                    if (!pair_hot || i < start_t || i + 1 >= t) return false;
+                    const int e = tile_e[i];
+                    if (tile_e[i + 1] != e || tile_cnt[i + 1] < hot_tail_min) return false;
+                    return ((tile_ord[i] - (e == e0 ? ord0 : 0)) & 1) == 0;
+                };
+                const int n_bands = lpt_bkt_sort ? (combine_non_hot ? 4 : 2) : 1;
                 for (int band = 0; band < n_bands; ++band) {
                     for (int i0 = start_t; i0 < t; i0 += 32) {
                         const int i = i0 + lane;
                         int b = -1;
                         if (i < t) {
                             if (pair_first(i)) {
-                                if (band < 2 && w84::w84_lpt_band_bm256(tile_cnt[i + 1]) == band) b = 2;
+                                if (!lpt_bkt_sort || (band < 2 && w84::w84_lpt_band_bm256(tile_cnt[i + 1]) == band)) b = 2;
                             } else if (!pair_first(i - 1)) {
                                 const int c0 = tile_cnt[i];
                                 if (combine_non_hot) {
-                                    if (w84::w84_lpt_band_nonhot(c0, true) == band) b = 0;
+                                    if (!lpt_bkt_sort || w84::w84_lpt_band_nonhot(c0, true) == band) b = 0;
                                 } else {
                                     const int bk = (c0 > 64) ? 1 : 0;
-                                    if (band < 2 && w84::w84_lpt_band_nonhot(c0, false) == band) b = bk;
+                                    if (!lpt_bkt_sort || (band < 2 && w84::w84_lpt_band_nonhot(c0, false) == band)) b = bk;
                                 }
                             }
                         }
                         for (int k = 0; k < EXL3_PF_BUCKETS; ++k) {
-                            if (k == 2 && band >= 2) continue;
+                            if (lpt_bkt_sort && k == 2 && band >= 2) continue;
                             const uint32_t mask = nc_warp_ballot32(b == k);
                             if (b == k) {
                                 out_bkt_idx[(g * EXL3_PF_BUCKETS + k) * mt + n_bkt[k] + __popc(mask & ((1u << lane) - 1u))] = i;
@@ -1839,31 +1975,12 @@ void nemochonk_exl3_moe_build_tile_groups_kernel(
                         }
                     }
                 }
-            } else {
-                for (int i0 = start_t; i0 < t; i0 += 32) {
-                    const int i = i0 + lane;
-                    int b = -1;
-                    if (i < t) {
-                        if (pair_first(i))           b = 2;
-                        else if (!pair_first(i - 1)) b = combine_non_hot ? 0 : ((tile_cnt[i] > 64) ? 1 : 0);
-                    }
-                    for (int k = 0; k < EXL3_PF_BUCKETS; ++k) {
-                        const uint32_t mask = nc_warp_ballot32(b == k);
-                        if (b == k) {
-                            out_bkt_idx[(g * EXL3_PF_BUCKETS + k) * mt + n_bkt[k] + __popc(mask & ((1u << lane) - 1u))] = i;
-                        }
-                        n_bkt[k] += __popc(mask);
-                    }
-                }
             }
             if (lane == 0) {
                 for (int k = 0; k < EXL3_PF_BUCKETS; ++k) out_bkt_cnt[g * EXL3_PF_BUCKETS + k] = n_bkt[k];
             }
         }
-        if (lane == 0) {
-            out_grp_start[g] = (start_t < nt) ? start_t : 0;
-            out_grp_cnt[g]   = t - start_t;
-        }
+        __syncthreads();
     }
 }
 
@@ -1891,14 +2008,38 @@ __global__ __launch_bounds__(256)
 void nemochonk_exl3_moe_plan_p1_hist_kernel(
     const int32_t* __restrict__ ids, int32_t* __restrict__ hist, int pairs, int E) {
     __shared__ int counts[kPlanExperts];
-    const int tid = threadIdx.x, group = blockIdx.x;
+    const int tid = threadIdx.x, group = blockIdx.x, lane = tid & 31;
     const auto range = nc_plan_range(pairs, group, tid >> 5);
+    const bool ids_a16 = ((reinterpret_cast<uintptr_t>(ids) & 15u) == 0u);
     counts[tid] = counts[tid + 256] = 0;
     __syncthreads();
-    for (int j = range.first; j < range.last; ++j) {
-        const int p = range.pair(j, tid & 31);
-        const int e = p < pairs ? ids[p] : -1;
-        if (unsigned(e) < unsigned(E)) atomicAdd(&counts[e], 1);
+    // W112-C: int4 (16 B) burst loads whenever 4 consecutive W58 columns stay inside the same
+    // 16-column lane block, preserving 100% bit-identical hist[group * 512 + e].
+    int j = range.first;
+    while (j < range.last) {
+        if (ids_a16 && j + 4 <= range.last && (j & 3) == 0) {
+            const int p0 = range.pair(j, lane);
+            if (p0 + 4 <= pairs) {
+                const int4 q = *reinterpret_cast<const int4*>(ids + p0);
+                if (unsigned(q.x) < unsigned(E)) atomicAdd(&counts[q.x], 1);
+                if (unsigned(q.y) < unsigned(E)) atomicAdd(&counts[q.y], 1);
+                if (unsigned(q.z) < unsigned(E)) atomicAdd(&counts[q.z], 1);
+                if (unsigned(q.w) < unsigned(E)) atomicAdd(&counts[q.w], 1);
+            } else {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int p = p0 + k;
+                    const int e = (p < pairs) ? ids[p] : -1;
+                    if (unsigned(e) < unsigned(E)) atomicAdd(&counts[e], 1);
+                }
+            }
+            j += 4;
+        } else {
+            const int p = range.pair(j, lane);
+            const int e = p < pairs ? ids[p] : -1;
+            if (unsigned(e) < unsigned(E)) atomicAdd(&counts[e], 1);
+            ++j;
+        }
     }
     __syncthreads();
     for (int e = tid; e < kPlanExperts; e += 256)
@@ -1920,13 +2061,51 @@ void nemochonk_exl3_moe_plan_p2_scan_scatter_kernel(
     __shared__ int wave_tiles[8], wave_pairs[8], nm[4];
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, group = blockIdx.x;
     const auto range = nc_plan_range(pairs, group, wave);
+    const bool ids_a16 = ((reinterpret_cast<uintptr_t>(ids) & 15u) == 0u);
+    const int span_cols = range.last - range.first;
+    // W112-C: for tp <= 49,152 (span_cols <= 4, covering 100% of M=1024..4096 @ K=10),
+    // cache all per-thread ids in 4 registers and completely eliminate the 2nd global read pass!
+    const bool use_reg_cache = (span_cols <= w112_prefill::kW58RegCacheMaxPairsPerThread);
+    int32_t cached_p[w112_prefill::kW58RegCacheMaxPairsPerThread];
+    int32_t cached_e[w112_prefill::kW58RegCacheMaxPairsPerThread];
+    int n_cached = 0;
+
     for (int e = lane; e < kPlanExperts; e += 32) cursor[wave][e] = 0;
     if (tid < 4) nm[tid] = 0;
     __syncthreads();
-    for (int j = range.first; j < range.last; ++j) {
-        const int p = range.pair(j, lane);
-        const int e = p < pairs ? ids[p] : -1;
-        if (unsigned(e) < unsigned(E)) atomicAdd(&cursor[wave][e], 1);
+
+    for (int j = range.first; j < range.last; ) {
+        if (ids_a16 && j + 4 <= range.last && (j & 3) == 0) {
+            const int p0 = range.pair(j, lane);
+            int32_t ev[4];
+            if (p0 + 4 <= pairs) {
+                const int4 q = *reinterpret_cast<const int4*>(ids + p0);
+                ev[0] = q.x; ev[1] = q.y; ev[2] = q.z; ev[3] = q.w;
+            } else {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) ev[k] = (p0 + k < pairs) ? ids[p0 + k] : -1;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (unsigned(ev[k]) < unsigned(E)) atomicAdd(&cursor[wave][ev[k]], 1);
+                if (use_reg_cache && n_cached < w112_prefill::kW58RegCacheMaxPairsPerThread) {
+                    cached_p[n_cached] = p0 + k;
+                    cached_e[n_cached] = ev[k];
+                    ++n_cached;
+                }
+            }
+            j += 4;
+        } else {
+            const int p = range.pair(j, lane);
+            const int e = p < pairs ? ids[p] : -1;
+            if (unsigned(e) < unsigned(E)) atomicAdd(&cursor[wave][e], 1);
+            if (use_reg_cache && n_cached < w112_prefill::kW58RegCacheMaxPairsPerThread) {
+                cached_p[n_cached] = p;
+                cached_e[n_cached] = e;
+                ++n_cached;
+            }
+            ++j;
+        }
     }
     __syncthreads();
 
@@ -1936,7 +2115,7 @@ void nemochonk_exl3_moe_plan_p2_scan_scatter_kernel(
     for (int i = 0; i < 2; ++i) {
         const int e = 2 * tid + i;
         int prior = 0;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int g = 0; g < kPlanBlocks; ++g) {
             const int c = hist[g * kPlanExperts + e];
             count[i] += c;
@@ -1990,13 +2169,13 @@ void nemochonk_exl3_moe_plan_p2_scan_scatter_kernel(
     }
     __syncthreads();
     if (group == 0 && out.nm && tid < (out.buckets[3] ? 4 : 3)) out.nm[tid] = nm[tid];
-    for (int j = range.first; j < range.last; ++j) {
-        const int p = range.pair(j, lane);
-        const int e = p < pairs ? ids[p] : -1;
+
+    auto scatter_one = [&](int p, int e) {
         const bool valid = unsigned(e) < unsigned(E);
+        unsigned peers = nc_warp_ballot32(valid);
+        if (peers == 0u) return;
         // Same-wave collisions get ascending lane ranks without relying on
         // the hardware ordering of competing LDS atomics.
-        unsigned peers = nc_warp_ballot32(valid);
         #pragma unroll
         for (int bit = 1; bit < kPlanExperts; bit <<= 1) {
             const unsigned ones = nc_warp_ballot32(e & bit);
@@ -2012,6 +2191,18 @@ void nemochonk_exl3_moe_plan_p2_scan_scatter_kernel(
                 out.pairs[u * tile_m + (rank & (tile_m - 1))] = p;
                 if (out.reverse) out.reverse[p] = pair_off[e] + rank;
             }
+        }
+    };
+
+    if (use_reg_cache) {
+        for (int k = 0; k < n_cached; ++k) {
+            scatter_one(cached_p[k], cached_e[k]);
+        }
+    } else {
+        for (int j = range.first; j < range.last; ++j) {
+            const int p = range.pair(j, lane);
+            const int e = p < pairs ? ids[p] : -1;
+            scatter_one(p, e);
         }
     }
 }
@@ -2070,10 +2261,21 @@ void nemochonk_exl3_moe_tile_prefill_kernel(
     // serial load->use round trips). Pass 1 and Pass 3 MUST share this mapping: the per-warp slot
     // offsets are only valid when each warp revisits exactly the pairs it counted.
     constexpr int PB = 16;
+    const bool ids_a16 = ((reinterpret_cast<uintptr_t>(topk_ids) & 15u) == 0u);
     auto for_each_batch = [&](auto&& fn) {
         for (int b = tid * PB; b < total_pairs; b += 256 * PB) {
             int32_t ids[PB];
-            if (b + PB <= total_pairs) {
+            if (ids_a16 && b + PB <= total_pairs) {
+                // W112-C: 4x int4 (global_load_b128) instead of 16x scalar loads (bit-identical order).
+#pragma unroll
+                for (int q = 0; q < (PB / 4); ++q) {
+                    const int4 v = *reinterpret_cast<const int4*>(topk_ids + b + q * 4);
+                    ids[q * 4 + 0] = v.x;
+                    ids[q * 4 + 1] = v.y;
+                    ids[q * 4 + 2] = v.z;
+                    ids[q * 4 + 3] = v.w;
+                }
+            } else if (b + PB <= total_pairs) {
 #pragma unroll
                 for (int j = 0; j < PB; ++j) ids[j] = topk_ids[b + j];
             } else {
@@ -3715,24 +3917,29 @@ void nemochonk_exl3_moe_w2_reduce_f16_kernel(
             int32_t e[KB];
             float wt[KB];
             uint2 pv[KB];
+            bool in_r[KB];
 #pragma unroll
             for (int j = 0; j < KB; ++j) {
-                e[j]  = topk_ids[pair0 + j];
+                const int32_t ej = topk_ids[pair0 + j];
+                e[j] = ej;
                 wt[j] = topk_w[pair0 + j];
-                pv[j] = *reinterpret_cast<const uint2*>(pp + static_cast<size_t>(j) * static_cast<size_t>(L));
+                in_r[j] = (ej >= 0 && ej < E);
+                // W112-C: skip HBM partial & expert reads on pruned (-1) WSS_MOE_K slots.
+                pv[j] = in_r[j]
+                    ? *reinterpret_cast<const uint2*>(pp + static_cast<size_t>(j) * static_cast<size_t>(L))
+                    : make_uint2(0u, 0u);
             }
 #pragma unroll
             for (int j = 0; j < KB; ++j) {
-                // Skipped pairs were never written by W2: replace their stale bytes with zero.
-                const bool in_range = (e[j] >= 0 && e[j] < E);
-                const Exl3MoeExpertDev& ex = experts[in_range ? e[j] : 0];
-                const bool have_t = (ex.w2_trellis != nullptr);
-                const bool have_s = (ex.w2_svh != nullptr);
-                const bool ok = in_range & have_t & have_s;
-                pv[j].x = ok ? pv[j].x : 0u;
-                pv[j].y = ok ? pv[j].y : 0u;
-                const half2 p0 = *reinterpret_cast<const half2*>(&pv[j].x);
-                const half2 p1 = *reinterpret_cast<const half2*>(&pv[j].y);
+                bool ok = in_r[j];
+                if (ok) {
+                    const Exl3MoeExpertDev& ex = experts[e[j]];
+                    ok = (ex.w2_trellis != nullptr) & (ex.w2_svh != nullptr);
+                }
+                const uint32_t px = ok ? pv[j].x : 0u;
+                const uint32_t py = ok ? pv[j].y : 0u;
+                const half2 p0 = *reinterpret_cast<const half2*>(&px);
+                const half2 p1 = *reinterpret_cast<const half2*>(&py);
                 t0 = fmaf(__low2float(p0),  wt[j], t0);
                 t1 = fmaf(__high2float(p0), wt[j], t1);
                 t2 = fmaf(__low2float(p1),  wt[j], t2);
@@ -4722,6 +4929,16 @@ static bool nc_exl3_env_pf_partials_f16() noexcept {
     return v;
 }
 
+static bool nc_exl3_env_pf_atomic_y() noexcept {
+    static const bool v = parse_bool_env("NEFON_EXL3_MOE_PF_ATOMIC_Y", false);
+    return v;
+}
+
+static bool nc_exl3_env_w112_moe_grid_cap() noexcept {
+    static const bool v = parse_bool_env("NEFON_W112_MOE_GRID_CAP", true);
+    return v;
+}
+
 // Groups close only on the pair cap, and tiles hold <= tile_m pairs, so every group but the last
 // holds > cap - tile_m pairs. Shrink the cap to the smallest one with the same group count:
 // equal-sized groups and a smaller x_rot/a1_rot footprint.
@@ -4734,7 +4951,8 @@ static void nc_exl3_tiled_grp_plan(size_t tp, size_t gp_cap, int tile_m, size_t&
 }
 
 static size_t nc_exl3_tiled_ws_bytes(
-    size_t tp, int E, int L, int FF, int tile_m, int kg2, size_t gp_cap, size_t partial_bytes) noexcept
+    size_t tp, int E, int L, int FF, int tile_m, int kg2, size_t gp_cap, size_t partial_bytes,
+    bool omit_partials = false) noexcept
 {
     auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
     const size_t mt = std::min(tp, size_t(E) + tp / size_t(tile_m));
@@ -4750,7 +4968,7 @@ static size_t nc_exl3_tiled_ws_bytes(
          + align256(n_bkt * mt * sizeof(int32_t))                  // bkt_idx (40 KiB @ 5 groups, 672 tiles)
          + align256(gp * size_t(L) * sizeof(half))                 // d_x_rot_grp (12 MiB @ 8319, L=768)
          + align256(gp * size_t(FF) * sizeof(half))                // d_a1_rot_grp (65 MiB @ 8319, FF=4096)
-         + align256(size_t(kg2) * tp * size_t(L) * partial_bytes); // global d_partials (60 MiB FP16 / 120 MiB FP32 @ 40960)
+         + w112_prefill::compute_w112_tiled_partials_bytes(tp, L, kg2, partial_bytes, omit_partials);
 }
 
 // Workspace of the untiled (all pairs at once) prefill layout; the fused W1->W2 path has its own.
@@ -11624,8 +11842,10 @@ static inline void nc_exl3_wmma_prefill_body(
         }
         return nc_exl3_untiled_ws_bytes(tp, E, L, FF, tile_m, kg2, use_wmma, use_tm128);
     };
+    const bool omit_tiled_partials = nc_exl3_env_pf_atomic_y() && use_tm128;
     auto chunk_ws_bytes_tiled = [&](int mc, int kg2, size_t gp_cap) noexcept -> size_t {
-        return nc_exl3_tiled_ws_bytes(size_t(mc) * size_t(K), E, L, FF, tile_m, kg2, gp_cap, tiled_partial_bytes);
+        return nc_exl3_tiled_ws_bytes(
+            size_t(mc) * size_t(K), E, L, FF, tile_m, kg2, gp_cap, tiled_partial_bytes, omit_tiled_partials);
     };
 
     // If k_grid2 > 1 prevents fitting M in a single chunk, drop k_grid2 to 1 first.
@@ -11952,7 +12172,7 @@ static inline void nc_exl3_wmma_prefill_body(
                 return (e && e[0]) ? std::clamp(std::atoi(e), 0, 3) : 0;
             }();
             static const bool env_bm256       = parse_bool_env("NEFON_EXL3_MOE_PF_BM256", false);
-            static const bool env_pf_atomic_y = parse_bool_env("NEFON_EXL3_MOE_PF_ATOMIC_Y", false);
+            const bool env_pf_atomic_y        = nc_exl3_env_pf_atomic_y();
             static const bool env_nt_partials = parse_bool_env("NEFON_EXL3_MOE_PF_NT_PARTIALS", true);
             // W29-10: when NEFON_EXL3_MOE_MALL_CAP=1 and NEFON_EXL3_MOE_PF_NT is unset, stream
             // EXL3 W1/W2 weights with NT slc|dlc (policy=6) while keeping a1_rot/x_rot in MALL LRU (policy=0).
@@ -12002,6 +12222,10 @@ static inline void nc_exl3_wmma_prefill_body(
             static const bool env_strip_bal = parse_bool_env("NEFON_EXL3_MOE_PF_STRIP_BAL", false);
             const bool use_strip_bal = env_strip_bal && use_tm128 && use_bf;
 
+            const auto w112_grids = w112_prefill::compute_w112_moe_bucket_grids(
+                bm256_tiles_grid, bkt_tiles_grid, grp_tiles_grid, w2_tiles_grid,
+                combine_non_hot, nc_exl3_env_w112_moe_grid_cap(), FF, L);
+
             int32_t* d_grp_local_base = reinterpret_cast<int32_t*>(carve_ws(size_t(mt) * sizeof(int32_t)));
             int32_t* d_grp_cnt        = reinterpret_cast<int32_t*>(carve_ws(size_t(max_groups) * sizeof(int32_t)));
             int32_t* d_grp_start      = reinterpret_cast<int32_t*>(carve_ws(size_t(max_groups) * sizeof(int32_t)));
@@ -12010,7 +12234,9 @@ static inline void nc_exl3_wmma_prefill_body(
             int32_t* d_bkt_idx        = reinterpret_cast<int32_t*>(carve_ws(size_t(max_groups) * size_t(EXL3_PF_BUCKETS) * size_t(mt) * sizeof(int32_t)));
             half*    d_x_rot_grp      = reinterpret_cast<half*>(carve_ws(gp * size_t(L) * sizeof(half)));
             half*    d_a1_rot_grp     = reinterpret_cast<half*>(carve_ws(gp * size_t(FF) * sizeof(half)));
-            float*   d_partials       = reinterpret_cast<float*>(carve_ws(size_t(k_grid2) * size_t(tp) * size_t(L) * tiled_partial_bytes));
+            float*   d_partials       = use_pf_atomic_y
+                ? nullptr
+                : reinterpret_cast<float*>(carve_ws(size_t(k_grid2) * size_t(tp) * size_t(L) * tiled_partial_bytes));
 
             sp_groups += max_groups;
             sp_gp_cap = static_cast<int>(gp);
@@ -12026,7 +12252,7 @@ static inline void nc_exl3_wmma_prefill_body(
                         d_x_rot_grp, gp * L * sizeof(half), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
                 }
 
-                nemochonk_exl3_moe_build_tile_groups_kernel<<<1, 32, 0, compute_stream>>>(
+                nemochonk_exl3_moe_build_tile_groups_kernel<<<1, 256, 0, compute_stream>>>(
                     d_num_tiles, d_tile_cnt, d_tile_base, d_grp_cnt, d_grp_start, d_grp_local_base,
                     max_groups, static_cast<int>(gp),
                     split_bm ? d_tile_e : nullptr, split_bm ? d_tile_ord : nullptr,
@@ -12251,7 +12477,7 @@ static inline void nc_exl3_wmma_prefill_body(
                                         offsetof(Exl3MoeExpertDev, w1_svh),
                                         offsetof(Exl3MoeExpertDev, w1_suh),
                                         offsetof(Exl3MoeExpertDev, w2_suh),
-                                        d_a1_rot_grp, FF, L, K, E, bm256_tiles_grid,
+                                        d_a1_rot_grp, FF, L, K, E, w112_grids.w1_b2,
                                         /*a1_int8_out=*/use_w2_iu8, clamp_scale_pf, compute_stream);
                                     // 2 = Direct-IU8 W1 ran; 1 = FP16 W1 with the fused INT8
                                     // epilogue; 0 = plain FP16 W1 (see the subprof block above).
@@ -12273,9 +12499,9 @@ static inline void nc_exl3_wmma_prefill_body(
                                     // format tied to use_w2_iu8.
                                     if (use_w2_iu8) {
                                         w1_db.template operator()<true>(
-                                            bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
+                                            bucket(2), w112_grids.w1_b2, std::integral_constant<int, 256>{});
                                     } else {
-                                        w1_db(bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
+                                        w1_db(bucket(2), w112_grids.w1_b2, std::integral_constant<int, 256>{});
                                     }
                                 }
                                 bool b1_done = false;
@@ -12291,7 +12517,7 @@ static inline void nc_exl3_wmma_prefill_body(
                                             offsetof(Exl3MoeExpertDev, w1_svh),
                                             offsetof(Exl3MoeExpertDev, w1_suh),
                                             offsetof(Exl3MoeExpertDev, w2_suh),
-                                            d_a1_rot_grp, FF, L, K, E, bkt_tiles_grid,
+                                            d_a1_rot_grp, FF, L, K, E, w112_grids.w1_b1,
                                             /*a1_int8_out=*/false, clamp_scale_pf, compute_stream);
                                     }
                                     if (!b1_done) {
@@ -12300,7 +12526,7 @@ static inline void nc_exl3_wmma_prefill_body(
                                                 x_slice, b1_pre, d_experts, d_x_rot_grp, L, K, E);
                                             HF_CUDA_CHECK(cudaPeekAtLastError());
                                         }
-                                        w1_db(b1_pre, bkt_tiles_grid, std::integral_constant<int, 128>{});
+                                        w1_db(b1_pre, w112_grids.w1_b1, std::integral_constant<int, 128>{});
                                     }
                                 }
                                 // bucket(0) keeps FP16 a1 either way: only bucket(2) feeds the IU8
@@ -12319,7 +12545,7 @@ static inline void nc_exl3_wmma_prefill_body(
                                             offsetof(Exl3MoeExpertDev, w1_svh),
                                             offsetof(Exl3MoeExpertDev, w1_suh),
                                             offsetof(Exl3MoeExpertDev, w2_suh),
-                                            d_a1_rot_grp, FF, L, K, E, b0_grid,
+                                            d_a1_rot_grp, FF, L, K, E, w112_grids.w1_b0,
                                             clamp_scale_pf, compute_stream)
                                         : hf::launch_exl3_moe_w1_iu8_bm128(
                                             x_slice, d_x_rot_grp, b0_pre.num_uniq, b0_pre.uniq_idx,
@@ -12331,7 +12557,7 @@ static inline void nc_exl3_wmma_prefill_body(
                                             offsetof(Exl3MoeExpertDev, w1_svh),
                                             offsetof(Exl3MoeExpertDev, w1_suh),
                                             offsetof(Exl3MoeExpertDev, w2_suh),
-                                            d_a1_rot_grp, FF, L, K, E, b0_grid,
+                                            d_a1_rot_grp, FF, L, K, E, w112_grids.w1_b0,
                                             /*a1_int8_out=*/false, clamp_scale_pf, compute_stream);
                                     if (subprof_on && b0_done) {
                                         sp_w1_i8_b0 = (b1_done && w1_b0_is_bm64) ? 2 : 1;
@@ -12347,9 +12573,9 @@ static inline void nc_exl3_wmma_prefill_body(
                                         HF_CUDA_CHECK(cudaPeekAtLastError());
                                     }
                                     if (bm256_3bkt) {
-                                        w1_db(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
+                                        w1_db(bucket(0), w112_grids.w1_b0, std::integral_constant<int, 64>{});
                                     } else {
-                                        w1_db(bucket(0), grp_tiles_grid, std::integral_constant<int, 0>{});
+                                        w1_db(bucket(0), w112_grids.w1_b0, std::integral_constant<int, 0>{});
                                     }
                                 }
                                 return;
@@ -12399,12 +12625,12 @@ static inline void nc_exl3_wmma_prefill_body(
                                     }
                                 }
                             };
-                            run_w91_w2(bucket(2), bm256_tiles_grid, std::integral_constant<int, 256>{});
+                            run_w91_w2(bucket(2), w112_grids.w2_b2, std::integral_constant<int, 256>{});
                             if (bm256_3bkt) {
-                                run_w91_w2(bucket(1), bkt_tiles_grid, std::integral_constant<int, 128>{});
-                                run_w91_w2(bucket(0), bkt_tiles_grid, std::integral_constant<int, 64>{});
+                                run_w91_w2(bucket(1), w112_grids.w2_b1, std::integral_constant<int, 128>{});
+                                run_w91_w2(bucket(0), w112_grids.w2_b0, std::integral_constant<int, 64>{});
                             } else {
-                                w2_db(bucket(0), w2_tiles_grid, std::integral_constant<int, 0>{});
+                                w2_db(bucket(0), w112_grids.w2_b0, std::integral_constant<int, 0>{});
                             }
                             return;
                         }
@@ -12576,6 +12802,9 @@ static inline void nc_exl3_wmma_prefill_body(
                     const int grid_red = (mc * (L >> 7) + 7) >> 3;
                     if (K == 10) {
                         nemochonk_exl3_moe_w2_reduce_f16_kernel<10><<<grid_red, 256, 0, compute_stream>>>(
+                            d_partials_f16, ids_slice, w_slice, d_experts, y_slice, L, mc, K, E, k_grid2, add_to_y);
+                    } else if (K == 8) {
+                        nemochonk_exl3_moe_w2_reduce_f16_kernel<8><<<grid_red, 256, 0, compute_stream>>>(
                             d_partials_f16, ids_slice, w_slice, d_experts, y_slice, L, mc, K, E, k_grid2, add_to_y);
                     } else {
                         nemochonk_exl3_moe_w2_reduce_f16_kernel<0><<<grid_red, 256, 0, compute_stream>>>(

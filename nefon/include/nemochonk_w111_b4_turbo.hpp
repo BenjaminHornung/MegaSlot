@@ -204,20 +204,37 @@ struct IdleLoraCohortDecision {
 [[nodiscard]] constexpr IdleLoraCohortDecision resolve_idle_lora_cohort_admission(
     const IdleLoraCohortAdmissionInput& in) noexcept
 {
-    if (in.req_adapter.empty() || in.mixed_resident_lora) {
+    if (in.mixed_resident_lora) {
+        return {true, false, ""};
+    }
+    if (in.req_adapter.empty()) {
+        // Wave-112 Track A (P0 #2): request explicitly wants Base "".
+        // Never allow Base "" into a live cohort locked to a non-empty LoRA stack!
+        if (in.cohort_locked && !in.cohort_stack_id.empty()) {
+            return {false, false, "divergent_lora_stack"};
+        }
+        // When runner is idle (!cohort_locked) or locked to Base "" (arrivals 2..4 coalescing
+        // while arrival 1 hasn't run prefill yet), permit a 0 us unload from any stale solo GPU
+        // adapter (e.g., slot3b -> "") under engine lease!
+        if (!in.cur_gpu_adapter.empty()) {
+            if (in.shared_lora_cohort_on && in.req_phase_override < 0) {
+                return {true, true, ""};
+            }
+            return {false, false, "divergent_lora_stack"};
+        }
         return {true, false, ""};
     }
     const bool matches_gpu =
         (in.req_adapter == in.cur_gpu_adapter) &&
         (in.req_phase_override < 0 || in.req_phase_override == in.cur_gpu_phase);
     if (matches_gpu) {
-        if (in.cohort_locked && !in.cohort_stack_id.empty() && in.cohort_stack_id != in.req_stack_id) {
+        if (in.cohort_locked && in.cohort_stack_id != in.req_stack_id) {
             return {false, false, "divergent_lora_stack"};
         }
         return {true, false, ""};
     }
-    // Request wants a different adapter than what is currently active on GPU.
-    // Permit a 0 us hot-pool pointer swap ONLY when:
+    // Request wants a different adapter than what is currently active on GPU (e.g. "" -> slot3a
+    // or slot3b -> slot3a). Permit a 0 us hot-pool pointer swap ONLY when:
     //   (a) shared_lora_cohort_on && req_hot_resident && req_phase_override < 0, AND
     //   (b) runner is idle (!cohort_locked), OR already locked to this exact req_stack_id
     //       (concurrent arrivals 2..4 while arrival 1 is coalescing before prefill).
@@ -371,6 +388,209 @@ struct B4GdpParallelPlan {
         p.save_v4_m0_delta = has_batch_delta && has_v4_m0_delta_buf && (v4_m0_delta_max_drafts >= B);
     }
     return p;
+}
+
+// ============================================================================
+// 6. Wave-112 Track A: B=4 450+ agg tok/s & 100K HOT decode regression fixes
+// ============================================================================
+inline constexpr int kDefaultMacroR2TopkReuseMinPos = 8192;
+inline constexpr int kDefaultSpecDepthLongCtxNoM1Pos = 32768;
+
+inline int parse_env_int_clamped(const char* name, int default_val, int lo, int hi) noexcept {
+    const char* s = hf::env::get(name);
+    if (!s || s[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s) return default_val;
+    if (v < static_cast<long>(lo)) return lo;
+    if (v > static_cast<long>(hi)) return hi;
+    return static_cast<int>(v);
+}
+
+inline bool cg_ass_force_full_vram_enabled() noexcept {
+    static const bool enabled = parse_env_bool_default("NEFON_CG_ASS_FORCE_FULL_VRAM", false);
+    return enabled;
+}
+
+inline int v4_macro_r2_topk_reuse_min_pos() noexcept {
+    static const int val = parse_env_int_clamped(
+        "NEFON_V4_MACRO_R2_TOPK_REUSE_MIN_POS", kDefaultMacroR2TopkReuseMinPos, 0, 8388608);
+    return val;
+}
+
+inline int specdepth_longctx_no_m1_pos() noexcept {
+    static const int val = parse_env_int_clamped(
+        "NEFON_SPECDEPTH_LONGCTX_NO_M1_POS", kDefaultSpecDepthLongCtxNoM1Pos, 0, 8388608);
+    return val;
+}
+
+// P0 #1 (cg_ass full-VRAM bypass): on full-VRAM EXL3 B=4 batches, PCIe miss savings are 0.00 ms
+// while cg_ass still executes all M rows, discards ~21% of valid drafts, and blocks
+// fused_router_plan_dispatched across all 28 MoE layers. Bypass unless explicitly forced.
+[[nodiscard]] constexpr bool resolve_cg_ass_full_vram_active(
+    bool cg_ass_enable,
+    bool has_buffers,
+    int total_drafts,
+    bool b4_studio_turbo,
+    bool full_vram_exl3,
+    bool force_full_vram) noexcept
+{
+    if (!cg_ass_enable || !has_buffers || total_drafts <= 0) return false;
+    if (b4_studio_turbo && full_vram_exl3 && !force_full_vram) return false;
+    return true;
+}
+
+// P0 #1 (homogeneous B=4 LoRA cohort guard): when all slots in a decode or CoW prefill batch
+// share the exact same adapter name, keep that adapter bound across [THINK]/answer phases
+// (GPU per-row lora_phase already zeros [THINK] deltas without stream sync or graph recapture!).
+[[nodiscard]] inline bool b4_cohort_is_homogeneous_adapter(
+    const std::string_view* adapters, int n) noexcept
+{
+    if (!adapters || n <= 0) return true;
+    const std::string_view first = adapters[0];
+    for (int i = 1; i < n; ++i) {
+        if (adapters[i] != first) return false;
+    }
+    return true;
+}
+
+// P0 #1 (slab_mode B=4 DSA indexer slot run coalescing):
+// Groups contiguous rows belonging to the SAME disjoint slot with identical hist11 regime and
+// strictly sequential row_last_pos[r] == row_last_pos[r0] + (r - r0) into multi-row runs
+// (collapsing 12..16 serial M=1 scans -> 4 M_slot=3/4 fast-VRAM scans per DSA layer).
+struct B4SlabIdxRun {
+    int start = 0;
+    int count = 0;
+    int slot_phys_base = 0;
+    bool hist11 = false;
+};
+
+[[nodiscard]] inline int plan_b4_slab_indexer_runs(
+    const int32_t* slot_phys_base,
+    const int32_t* row_lens,
+    const int32_t* row_last_pos,
+    int M,
+    int max_run_len,
+    B4SlabIdxRun* out_runs,
+    int out_cap) noexcept
+{
+    if (!slot_phys_base || !row_lens || !row_last_pos || !out_runs || M <= 0 || out_cap <= 0) {
+        return 0;
+    }
+    const int run_cap = std::clamp(max_run_len, 1, 8);
+    int n_runs = 0;
+    for (int r = 0; r < M && n_runs < out_cap; ) {
+        const int base = slot_phys_base[r];
+        const bool h11 = (row_lens[r] >= 2048);
+        const int p0 = row_last_pos[r];
+        int len = 1;
+        while (r + len < M && len < run_cap) {
+            if (slot_phys_base[r + len] != base) break;
+            if ((row_lens[r + len] >= 2048) != h11) break;
+            if (row_last_pos[r + len] != p0 + len) break;
+            ++len;
+        }
+        out_runs[n_runs++] = B4SlabIdxRun{r, len, base, h11};
+        r += len;
+    }
+    return n_runs;
+}
+
+// P0 #3 (Bug 3-B): Pass-1 verify graph skips nemochonk_verify_commit_kernel when
+// (step_v4_macro_r2 && v_greedy_commit) so commit runs once on halt or in Pass 2.
+// Therefore emit_ingraph_step0_mtp_tail MUST NOT run in Pass 1 for greedy Macro-r=2
+// (otherwise it reads stale d_last_trunk_hidden_ from the prior round AND blocks defer_p1_mtp).
+[[nodiscard]] constexpr bool should_disable_ingraph_step0_for_macro_greedy(
+    bool skip_p1_commit_for_macro,
+    bool step_v4_macro_r2,
+    bool v_greedy_commit,
+    bool v_greedy_commit_wy,
+    bool v_sampled_commit_any) noexcept
+{
+    return skip_p1_commit_for_macro ||
+           (step_v4_macro_r2 && v_greedy_commit && !v_greedy_commit_wy && !v_sampled_commit_any);
+}
+
+// P0 #3 (Bug 3-C): Extend Pass-2 Macro-r=2 DSA top-K reuse to XTX HOT VRAM contexts
+// (cur_pos >= min_pos, default 8192) while preserving exact legacy spilled >hot_vram reuse.
+[[nodiscard]] constexpr bool resolve_macro_r2_topk_reuse_hot(
+    bool env_topk_reuse,
+    bool macro_rtr_ro_active,
+    bool has_topk_bufs,
+    int cur_pos,
+    int hot_vram_tokens,
+    bool hot_vram_spilled,
+    int M,
+    int cap_m,
+    int min_hot_pos) noexcept
+{
+    if (!env_topk_reuse || !macro_rtr_ro_active || !has_topk_bufs || M < 1 || M > cap_m) {
+        return false;
+    }
+    const bool spilled_reuse =
+        hot_vram_spilled || (hot_vram_tokens > 0 && cur_pos > hot_vram_tokens);
+    if (spilled_reuse) return true;
+    return (min_hot_pos > 0) && (cur_pos >= min_hot_pos);
+}
+
+// P0 #3 (Bug 3-D): At long context (pos >= min_pos, default 32768), scanning 8x 100K INT4
+// indexer keys costs nearly identical bandwidth at M=1 vs M=4, so collapsing Hard_3x2_M1
+// (eff_dk = 0) destroys tok/round by ~3x and forces cold M=1 graph captures. Upgrade
+// Hard_3x2_M1 -> Hard_3x2_M4 cleanly while keeping full 3x2 V4 verification depth!
+template <typename DecisionT>
+[[nodiscard]] inline DecisionT adjust_specdepth_for_longctx(
+    DecisionT dec,
+    int pos,
+    int orig_dk,
+    int hard_r_macro,
+    int min_pos) noexcept
+{
+    using RouteT = decltype(dec.route);
+    if (!dec.applied || min_pos <= 0 || pos < min_pos || orig_dk <= 0) {
+        return dec;
+    }
+    if (dec.route == RouteT::Hard_3x2_M1) {
+        dec.route = RouteT::Hard_3x2_M4;
+        dec.eff_dk = orig_dk;
+        dec.r_macro_override = (hard_r_macro >= 2) ? 2 : 1;
+        dec.evict_v4_tier_override = (dec.r_macro_override >= 2) ? 2 : 1;
+    }
+    return dec;
+}
+
+// P0 #4 + NEFON_BATCH_HUGEPAGE_AND_UNLOCK=1 bonus safety:
+// Decides whether an idle B=4 cohort under engine lease should re-arm Hot-VRAM, stay on
+// disjoint 2-MiB spilled host partitions (32K..262K Pi agents), or fail closed to retry_solo.
+enum class B4CohortHotVramAction : uint8_t {
+    ReadyAsIs = 0,          // slab_mode OR Hot-VRAM already active OR 32K..262K spilled host partition ready
+    RearmHotVram = 1,       // Hot-VRAM spilled, all cohort prompts <= slot_hot_vram_cap -> re-arm for fast graphs
+    FailClosedRetrySolo = 2 // Neither Hot-VRAM nor 2-MiB spilled host partition can serve cohort (NEVER throw 500!)
+};
+
+[[nodiscard]] constexpr B4CohortHotVramAction resolve_b4_cohort_hot_vram_action(
+    bool batch_slab_mode,
+    bool hot_vram_configured,
+    bool hot_vram_active,
+    bool batch_disjoint_ready,
+    size_t max_needed_tokens,
+    int slot_hot_vram_cap) noexcept
+{
+    if (batch_slab_mode) return B4CohortHotVramAction::ReadyAsIs;
+    if (hot_vram_configured && !hot_vram_active && slot_hot_vram_cap >= 2 &&
+        max_needed_tokens <= static_cast<size_t>(slot_hot_vram_cap)) {
+        return B4CohortHotVramAction::RearmHotVram;
+    }
+    if (batch_disjoint_ready) return B4CohortHotVramAction::ReadyAsIs;
+    return B4CohortHotVramAction::FailClosedRetrySolo;
+}
+
+// P0 #4 + Unlock bonus safety: forward_batch_verify MUST NOT capture/replay Hot-VRAM HIP
+// graphs while spilled to host 2-MiB partitions or offloading DSA to Pro VII B=4 multi-slot.
+[[nodiscard]] constexpr bool resolve_b4_verify_graph_tier_safe(
+    bool w49a_spilled_host_active,
+    bool pro7_b4_step_wants_remote) noexcept
+{
+    return !w49a_spilled_host_active && !pro7_b4_step_wants_remote;
 }
 
 }  // namespace hf::nemochonk::w111

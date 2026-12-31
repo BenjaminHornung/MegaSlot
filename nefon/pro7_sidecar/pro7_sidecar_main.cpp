@@ -865,6 +865,7 @@ int main(int argc, char** argv) {
 
         uint64_t gpu_tail = 0;
         uint64_t gpu_rsp_head = 0;
+        uint64_t cached_gpu_cmd_head = 0;
         uint64_t decode_samples = 0;
         uint32_t relay_tier = 0;
         uint32_t prior_tier[64]{};
@@ -939,9 +940,11 @@ int main(int argc, char** argv) {
                     cur_num_slots = plan.num_slots;
                     cur_slot_stride = plan.slot_stride;
                 }
-                // W94-T1 P1-3: enforce gpu_cmd_head backpressure so we never overwrite unread mailbox slots.
-                while ((gpu_tail - std::atomic_ref<uint64_t>(mailbox->gpu_cmd_head).load(std::memory_order_acquire)) >= 64ull) {
+                // W94-T1 P1-3: enforce gpu_cmd_head backpressure with cached head (avoids 1 PCIe read/RPC).
+                while ((gpu_tail - cached_gpu_cmd_head) >= 64ull) {
                     drain_gpu_responses();
+                    cached_gpu_cmd_head = std::atomic_ref<uint64_t>(mailbox->gpu_cmd_head).load(std::memory_order_acquire);
+                    if ((gpu_tail - cached_gpu_cmd_head) < 64ull) break;
                     if (g_stop_requested.load(std::memory_order_acquire)) break;
                     cpu_pause();
                 }

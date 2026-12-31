@@ -51,9 +51,13 @@ inline constexpr LoraLayout kLoraLayouts[] = {
      3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
     {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "128,*,true,false", "RRRVRWVVVRR", LoraRole::Stage1, 0,
      3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
+    {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "128,*,true,false,false", "RRRVRWVVVRR", LoraRole::Stage1, 0,
+     3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
     {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "256,1,true", "RRRVRWVVVRR", LoraRole::Stage1, LoraTail::Wide,
      3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
     {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "256,1,true,false", "RRRVRWVVVRR", LoraRole::Stage1, LoraTail::Wide,
+     3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
+    {"runtime_lora_3slot_stage1_mtiled_shfl_kernel", "256,1,true,false,false", "RRRVRWVVVRR", LoraRole::Stage1, LoraTail::Wide,
      3, 4, 5, -1, -1, -1, 6, 7, 8, -1, -1, 9, 10},
     {"runtime_lora_3slot_stage2_mtiled_bt_kernel", "*,64,false", "RRRVRWVVVVVRR", LoraRole::Stage2, 0,
      3, -1, 4, 5, -1, -1, 6, 7, 8, 9, -1, 11, 12},
@@ -63,7 +67,13 @@ inline constexpr LoraLayout kLoraLayouts[] = {
      3, -1, 4, 5, 6, 7, 8, 9, 10, -1, 11, 12, -1},
     {"runtime_lora_i8_stage1_kernel", "", "RVRWVVVR", LoraRole::Stage1, LoraTail::Int8,
      1, 2, 3, -1, -1, -1, 4, 5, 6, -1, -1, 7, -1},
+    {"runtime_lora_i8_stage1_tiled_kernel", "", "RVRWVVVR", LoraRole::Stage1, LoraTail::Int8,
+     1, 2, 3, -1, -1, -1, 4, 5, 6, -1, -1, 7, -1},
     {"runtime_lora_i8_stage2_kernel", "64", "RVRWVVVVR", LoraRole::Stage2, LoraTail::Int8,
+     1, -1, 2, 3, -1, -1, 4, 5, 6, 7, -1, 8, -1},
+    {"runtime_lora_i8_stage2_tiled_vec4_kernel", "", "RVRWVVVVR", LoraRole::Stage2, LoraTail::Int8,
+     1, -1, 2, 3, -1, -1, 4, 5, 6, 7, -1, 8, -1},
+    {"runtime_lora_i8_stage2_tiled_kernel", "", "RVRWVVVVR", LoraRole::Stage2, LoraTail::Int8,
      1, -1, 2, 3, -1, -1, 4, 5, 6, 7, -1, 8, -1},
     {"runtime_lora_i8_stage2_relu2_wht128_kernel", "", "RVRWRWVVVVR", LoraRole::Stage2, LoraTail::Int8 | LoraTail::Relu2Wht | LoraTail::KeepAct,
      1, -1, 2, 3, 4, 5, 6, 7, 8, -1, 9, 10, -1},
@@ -96,7 +106,7 @@ inline const LoraLayout* lora_layout(std::string_view dem, const Signature& s) {
         if (lora_name_fits(dem, l) && has_kinds(s, l.kinds)) return &l;
     return nullptr;
 }
-inline LoraPart lora_part(const LoraLayout* l, void* const* args) {
+inline LoraPart lora_part(const LoraLayout* l, void* const* args, int max_rows = kLoraTailMaxRows) {
     LoraPart p;
     if (l == nullptr) return p;
     const auto ptr = [&](int i) { return i < 0 ? nullptr : *static_cast<void* const*>(args[i]); };
@@ -118,7 +128,8 @@ inline LoraPart lora_part(const LoraLayout* l, void* const* args) {
     if (l->clamp >= 0) std::memcpy(&p.clamp, args[l->clamp], sizeof(float));
     p.h_arg = l->h;
     const int y_stride = num(l->y_stride);
-    const bool ok = p.slot >= 0 && p.M >= 1 && p.M <= kLoraTailMaxRows && p.stride >= 1 && p.stride <= kLoraTailMaxStride && p.dim >= 1 && p.h &&
+    const int row_cap = std::clamp(max_rows, 1, kLoraTailB4MaxRows);
+    const bool ok = p.slot >= 0 && p.M >= 1 && p.M <= row_cap && p.stride >= 1 && p.stride <= kLoraTailMaxStride && p.dim >= 1 && p.h &&
                     (p.table[0] || p.table[1] || p.table[2]) && (y_stride == 0 || y_stride == p.dim) && ((p.kind & LoraTail::Wide) == 0 || p.M == 1);
     if (ok) p.role = l->role;
     return p;
@@ -131,6 +142,7 @@ struct LoraFusion {
 };
 inline constexpr int kLoraWindows = 32;
 inline constexpr size_t kLoraWindowFloats = size_t(3) * kLoraTailMaxRows * kLoraTailMaxStride;
+inline constexpr size_t kLoraWindowFloatsB4 = size_t(3) * kLoraTailB4MaxRows * kLoraTailMaxStride;
 
 inline bool touches(const PlanItem& a, const PlanItem& b, uintptr_t except_lo, uintptr_t except_hi) noexcept { // conflict outside [except)
     for (const Access& x : a.acc)

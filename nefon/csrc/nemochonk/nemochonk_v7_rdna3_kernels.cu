@@ -7621,6 +7621,23 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
                 p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
                 nullptr, ls, stage_vals, stage_idx);
         }
+    } else if (M <= 12) {
+        const uint32_t uM = static_cast<uint32_t>(M);
+        if (d_logits_out != nullptr) {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<12, true>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                d_logits_out, ls, stage_vals, stage_idx);
+        } else {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<12, false>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                nullptr, ls, stage_vals, stage_idx);
+        }
     } else {
         const uint32_t uM = static_cast<uint32_t>(M);
         if (d_logits_out != nullptr) {
@@ -7951,6 +7968,23 @@ hipError_t launch_lm_head_tiered_854_1dispatch_argmax(
         } else {
             hipLaunchKernelGGL(
                 (lm_head_tiered_854_1dispatch_argmax_batched_kernel<8, false>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                nullptr, ls, stage_vals, stage_idx);
+        }
+    } else if (M <= 12) {
+        const uint32_t uM = static_cast<uint32_t>(M);
+        if (d_logits_out != nullptr) {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_854_1dispatch_argmax_batched_kernel<12, true>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                d_logits_out, ls, stage_vals, stage_idx);
+        } else {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_854_1dispatch_argmax_batched_kernel<12, false>),
                 grid1, block1, 0, stream,
                 x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
                 p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
@@ -10700,6 +10734,7 @@ hipError_t launch_lm_head_tiered_854_int8sym_1dispatch_argmax(
         if (M == 1) launch_fb.template operator()<1>();
         else if (M <= 4) launch_fb.template operator()<4>();
         else if (M <= 8) launch_fb.template operator()<8>();
+        else if (M <= 12) launch_fb.template operator()<12>();
         else launch_fb.template operator()<static_cast<int>(kLmHeadArgmaxMaxM)>();
     }
     hipError_t err = hipGetLastError();

@@ -4258,6 +4258,29 @@ struct ServerHeteroBackend {
         const int cap = e.slot_hot_vram_cap();
         if (cap >= 2) (void)e.try_rearm_hot_vram_for_batch(static_cast<size_t>(cap));
     }
+    // Wave-112 Track A (P0 #4): called under engine lease right before starting a fresh B=4 cohort
+    // when active_slots == 0. If a preceding solo >131K turn spilled Hot-VRAM while short requests
+    // were waiting for the engine lease, immediately re-arm Hot-VRAM before prefill_into_slot().
+    bool ensure_hot_vram_ready_for_batch_cohort(size_t max_needed_tokens) {
+        auto& e = owner_engine();
+        const size_t needed = std::max<size_t>(2u, max_needed_tokens);
+        const auto act = hf::nemochonk::w111::resolve_b4_cohort_hot_vram_action(
+            e.batch_slab_mode(),
+            e.hot_vram_tier_configured(),
+            e.hot_vram_tier_active(),
+            e.batch_disjoint_ready(),
+            needed,
+            e.slot_hot_vram_cap());
+        if (act == hf::nemochonk::w111::B4CohortHotVramAction::ReadyAsIs) {
+            return true;
+        }
+        if (act == hf::nemochonk::w111::B4CohortHotVramAction::RearmHotVram) {
+            invalidate_live_exact();
+            (void)e.try_rearm_hot_vram_for_batch(needed);
+            return e.batch_slab_mode() || e.batch_disjoint_ready();
+        }
+        return false;
+    }
     bool lora_hot_resident(std::string_view name) const {
         const std::string n(name);
         return owner_engine().runtime_lora_hot_resident(n);
@@ -4643,7 +4666,10 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     std::string req_lora_stack_id;
     if (hetero_studio_batch_enabled_) {
         const auto cur_lora = engine_.active_runtime_lora_snapshot();
-        const std::string eff_adapter = params.lora_adapter.empty() ? cur_lora.name : params.lora_adapter;
+        // Wave-112 Track A (P0 #2): params.lora_adapter has already been resolved against
+        // pinned_adapter & auto_route. Empty params.lora_adapter explicitly requests Base "",
+        // NOT whatever stale solo adapter (e.g., slot3b) remained on GPU from the previous turn!
+        const std::string eff_adapter = params.lora_adapter;
         const int eff_phase = (params.lora_phase_override >= 0)
             ? params.lora_phase_override
             : static_cast<int>(eff_adapter.empty()
@@ -4671,9 +4697,10 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             if (cur_r) {
                 cur_r->active_lora_cohort_snapshot(cohort_locked, cohort_stack_id);
             }
-            // Wave-111 Track A: allow idle "" -> hot-resident adapter cohort admission (0 us hot-pool
-            // pointer swap on first prefill under engine lease) while remaining strictly fail-closed
-            // ("divergent_lora_stack") whenever a live cohort is locked to a different stack_id!
+            // Wave-111 / Wave-112 Track A: allow any idle LoRA transition ("" -> slot3a,
+            // slot3b -> "", slot3b -> slot3a) via 0 us hot-pool pointer swap / unload under
+            // engine lease while remaining strictly fail-closed ("divergent_lora_stack")
+            // whenever a live cohort is locked to a different stack_id!
             hf::nemochonk::w111::IdleLoraCohortAdmissionInput adm_in{};
             adm_in.req_adapter = params.lora_adapter;
             adm_in.cur_gpu_adapter = cur_lora.name;
@@ -4691,7 +4718,9 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
                 return reject(adm.reject_reason);
             }
         }
-        const bool lora_blocks = engine_.has_slot0() || engine_.has_slot1() || !cur_lora.name.empty();
+        const bool lora_blocks = engine_.has_slot0() || engine_.has_slot1() ||
+                                 !eff_adapter.empty() ||
+                                 (!shared_lora_cohort_on && !cur_lora.name.empty());
         const char* studio_rej = hetero_studio_reject_reason(
             params, prompt_ids.size(), forced_tool,
             lora_blocks, engine_.has_decensor_loaded(), clm_res_active,
@@ -4803,9 +4832,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (shared_lora_cohort_on) {
         req.lora_stack_id = req_lora_stack_id;
     }
-    // Wave-110 C: effective cassette for per-step resident-LoRA selection ("" = Base).
-    req.lora_adapter = params.lora_adapter.empty() ? engine_.active_runtime_lora_snapshot().name
-                                                    : params.lora_adapter;
+    // Wave-110 C / Wave-112 A (P0 #2): effective cassette for per-step/idle selection ("" = Base).
+    req.lora_adapter = params.lora_adapter;
     if (batch_hugepage_and_unlock_enabled_) {
         if (params.response_format.active() && constrained_grammar_enabled()) {
             auto rag = std::make_shared<ReasoningAwareGrammar>();
@@ -5225,7 +5253,10 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     fin = mailbox->finish_info();
-    if (fin.retry_solo && !aborted_by_consumer) return reject("divergent_lora_stack");
+    if (fin.retry_solo && !aborted_by_consumer) {
+        return reject(fin.retry_solo_reason.empty() ? "divergent_lora_stack"
+                                                    : fin.retry_solo_reason.c_str());
+    }
     if (!consumer_forced_reason && !fin.finish_reason.empty()) {
         res.finish_reason = fin.finish_reason;
     }
@@ -9576,6 +9607,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 sd_dec = specdepth_policy_.enabled
                     ? specdepth::decide_specdepth_round(specdepth_policy_, sd_in)
                     : dual_knob::decide_dual_knob_round(dual_knob_policy_, sd_in);
+                // Wave-112 Track A (P0 #3): at long context (>= 32K, e.g., 100K XTX HOT),
+                // keep M=4 speculation on Hard rounds instead of dropping to Hard_3x2_M1 (dk=0).
+                if (specdepth_policy_.enabled) {
+                    sd_dec = hf::nemochonk::w111::adjust_specdepth_for_longctx(
+                        sd_dec, pos, dk,
+                        specdepth_policy_.effective_hard_r_macro(),
+                        hf::nemochonk::w111::specdepth_longctx_no_m1_pos());
+                }
                 if (sd_dec.applied) {
                     dk = sd_dec.eff_dk;
                 }

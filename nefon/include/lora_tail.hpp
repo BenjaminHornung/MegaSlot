@@ -42,7 +42,8 @@ struct LoraTail {
 };
 static_assert(offsetof(LoraTail, arrivals) == 0 && offsetof(LoraTail, clamp) == 88 && sizeof(LoraTail) == 120);
 
-inline constexpr int kLoraTailMaxRows = 8;       // one wave of the epilogue per row
+inline constexpr int kLoraTailMaxRows = 8;       // one wave of the epilogue per row (legacy M<=8 default)
+inline constexpr int kLoraTailB4MaxRows = 16;    // Wave-112 Track A: B=4 M=9..16 Patch-L LoRA tail fusion
 inline constexpr int kLoraTailMaxStride = 64;    // ranks per slot
 inline constexpr int kLoraTailMaxBlocks = 96;    // 12,288 columns, dense FFN
 inline constexpr int kLoraTailRanksI8 = 4;       // ranks per stage-1 workgroup, INT8

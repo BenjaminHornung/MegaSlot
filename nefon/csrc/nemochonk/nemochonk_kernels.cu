@@ -32815,7 +32815,7 @@ void launch_dsa_idx_score_topk_dpos(
             dsa_idx_score_h4_d128_tiled8_i4_kernel<float><<<dim3(k_tiles, 1), 256, 0, stream>>>(
                 iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride,
                 d_past_len, d_early_stop, uniform_prefix_len);
-        } else if (idx_h == 4 && (M <= 8 || M == 12)) {
+        } else if (idx_h == 4 && (M <= 8 || M == 12 || M == 16)) {
             switch (M) {
                 case 1:
                     dsa_idx_score_h4_d128_mt_i4_kernel<1><<<mt_grid, 256, 0, stream>>>(
@@ -32847,6 +32847,10 @@ void launch_dsa_idx_score_topk_dpos(
                     break;
                 case 12:
                     dsa_idx_score_h4_d128_mt_i4_kernel<12><<<mt_grid, 256, 0, stream>>>(
+                        iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
+                    break;
+                case 16:
+                    dsa_idx_score_h4_d128_mt_i4_kernel<16><<<mt_grid, 256, 0, stream>>>(
                         iq, iw_scaled, idx_k_cache_bytes, d_scores_scratch, 0, M, topk, score_stride, d_past_len, d_early_stop, uniform_prefix_len);
                     break;
                 default:
@@ -33922,7 +33926,7 @@ void launch_dsa_idx_stream_decode_impl(
     const dim3 grid_p(static_cast<unsigned int>(P), 1u);
 
 #if defined(__HIP_PLATFORM_AMD__)
-    const bool stream_fast_m = (M <= 8) || (idx_int4 && M == 12);
+    const bool stream_fast_m = (M <= 8) || (idx_int4 && (M == 12 || M == 16));
 #else
     const bool stream_fast_m = (M <= 8);
 #endif
@@ -33949,7 +33953,11 @@ void launch_dsa_idx_stream_decode_impl(
                 default: dsa_idx_stream_decode_i4_fast_kernel<8, 256, false><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, cold_ptr, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len, hot_ptr, hot_end, 0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0); break;
             }
         } else if (idx_int4) {
-            dsa_idx_stream_decode_i4_kernel<12, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len);
+            if (M == 16) {
+                dsa_idx_stream_decode_i4_kernel<16, 128><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len);
+            } else {
+                dsa_idx_stream_decode_i4_kernel<12, 320><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len);
+            }
         } else {
             switch (M) {
                 case 1: dsa_idx_stream_decode_fp8_kernel<1, 4096><<<grid_p, 256, 0, stream>>>(iq, iw_scaled, idx_k_cache_bytes, all_k, all_j, host_past_len, M, topk, d_past_len, d_early_stop, uniform_prefix_len); break;
@@ -40813,6 +40821,151 @@ void w363_fp8_linear_multi_decode_w86_kernel(
     }
 }
 
+// Wave-112 Track A: B=4 M in [9..16] fused multi-projection decode (gate + decay + beta across all 32 GDP layers,
+// 64 fewer launches/step, 1x weight read across all M rows, 2 rows/WG for 0/0 VGPR/SGPR spills, Arg::W363Fp8 graph-known).
+template <bool NT>
+__global__ __launch_bounds__(128)
+void w363_fp8_linear_multi_decode_w112_b4_kernel(
+    const W363Fp8Args args,
+    int M_runtime,
+    const int32_t* __restrict__ d_early_stop)
+{
+    constexpr int BLOCK_THREADS = 128;
+    constexpr int N_WARPS = BLOCK_THREADS >> 5; // 4
+    constexpr int R = 2;
+    constexpr int MAX_M = 16;
+
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    if (M_runtime < 1 || M_runtime > MAX_M) return;
+    const int blk = static_cast<int>(blockIdx.x);
+    int i = 0;
+    while (i + 1 < args.count && blk >= args.p[i + 1].block0) ++i;
+    const W363Fp8Proj d = args.p[i];
+    const int row0 = (blk - d.block0) * kW363Fp8Rows + static_cast<int>(blockIdx.y) * R;
+    if (row0 >= d.N) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool is_fp8 = (d.flags & kW363FlagIsFp8) != 0u;
+
+    const size_t row_bytes = is_fp8 ? size_t(d.K) : size_t(d.K) * 2;
+    const uint8_t* w_row[R];
+    const uint8_t* s_row[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(row0 + r, d.N - 1);
+        w_row[r] = d.W + size_t(row) * row_bytes;
+        s_row[r] = is_fp8 ? (d.ue8m0 + size_t(row) * size_t(d.K >> 5)) : nullptr;
+    }
+
+    float acc[MAX_M][R];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        acc[m][0] = 0.0f;
+        acc[m][1] = 0.0f;
+    }
+
+    if (!is_fp8) {
+        const int n_grp = d.K >> 3;
+#pragma unroll 1
+        for (int g = tid; g < n_grp; g += BLOCK_THREADS) {
+            const uint4 w0 = w363_w86_ld_u4_align16<NT>(w_row[0] + (size_t(g) << 4));
+            const uint4 w1 = w363_w86_ld_u4_align16<NT>(w_row[1] + (size_t(g) << 4));
+            const size_t x_off = size_t(g) << 3;
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M_runtime) {
+                    const float* xp = d.x + size_t(m) * size_t(d.K) + x_off;
+                    const float4 x0 = w363_ld_global_f4(xp);
+                    const float4 x1 = w363_ld_global_f4(xp + 4);
+                    acc[m][0] += w363_w86_bf16_u4_dot(w0, x0, x1);
+                    acc[m][1] += w363_w86_bf16_u4_dot(w1, x0, x1);
+                }
+            }
+        }
+    } else {
+        const int n_grp = d.K >> 4;
+        const float qnan = __uint_as_float(0x7FC00000u);
+#pragma unroll 1
+        for (int g = tid; g < n_grp; g += BLOCK_THREADS) {
+            uint4 wv[R];
+            uint32_t nan_mask[R];
+            float sc_f[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                wv[r] = w363_w86_ld_u4_align16<NT>(w_row[r] + (size_t(g) << 4));
+                const uint8_t sv = ld_weight<NT>(as_global_ptr(s_row[r] + (g >> 1)));
+                nan_mask[r] = w363_mxfp8_word4_nan_bits(wv[r].x) |
+                              w363_mxfp8_word4_nan_bits(wv[r].y) |
+                              w363_mxfp8_word4_nan_bits(wv[r].z) |
+                              w363_mxfp8_word4_nan_bits(wv[r].w);
+                sc_f[r] = nemochonk_ue8m0_to_f32(sv);
+            }
+            const size_t x_off = size_t(g) << 4;
+#pragma unroll
+            for (int m0 = 0; m0 < MAX_M; m0 += 2) {
+                if (m0 < M_runtime) {
+                    float s_m[2][R] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+#pragma unroll
+                    for (int wi = 0; wi < 4; ++wi) {
+                        const uint32_t pw0 = (wi == 0) ? wv[0].x : (wi == 1) ? wv[0].y : (wi == 2) ? wv[0].z : wv[0].w;
+                        const uint32_t pw1 = (wi == 0) ? wv[1].x : (wi == 1) ? wv[1].y : (wi == 2) ? wv[1].z : wv[1].w;
+                        const float w00 = w363_mxfp8_top_byte_to_f32(pw0 << 24);
+                        const float w01 = w363_mxfp8_top_byte_to_f32(pw0 << 16);
+                        const float w02 = w363_mxfp8_top_byte_to_f32(pw0 << 8);
+                        const float w03 = w363_mxfp8_top_byte_to_f32(pw0);
+                        const float w10 = w363_mxfp8_top_byte_to_f32(pw1 << 24);
+                        const float w11 = w363_mxfp8_top_byte_to_f32(pw1 << 16);
+                        const float w12 = w363_mxfp8_top_byte_to_f32(pw1 << 8);
+                        const float w13 = w363_mxfp8_top_byte_to_f32(pw1);
+                        const size_t xw_off = x_off + (size_t(wi) << 2);
+                        const float4 xv0 = w363_ld_global_f4(d.x + size_t(m0) * size_t(d.K) + xw_off);
+                        s_m[0][0] += w363_f4_dot_seq(w00, w01, w02, w03, xv0);
+                        s_m[0][1] += w363_f4_dot_seq(w10, w11, w12, w13, xv0);
+                        if (m0 + 1 < M_runtime) {
+                            const float4 xv1 = w363_ld_global_f4(d.x + size_t(m0 + 1) * size_t(d.K) + xw_off);
+                            s_m[1][0] += w363_f4_dot_seq(w00, w01, w02, w03, xv1);
+                            s_m[1][1] += w363_f4_dot_seq(w10, w11, w12, w13, xv1);
+                        }
+                    }
+                    acc[m0][0] = fmaf((nan_mask[0] != 0u) ? qnan : s_m[0][0], sc_f[0], acc[m0][0]);
+                    acc[m0][1] = fmaf((nan_mask[1] != 0u) ? qnan : s_m[0][1], sc_f[1], acc[m0][1]);
+                    if (m0 + 1 < M_runtime) {
+                        acc[m0 + 1][0] = fmaf((nan_mask[0] != 0u) ? qnan : s_m[1][0], sc_f[0], acc[m0 + 1][0]);
+                        acc[m0 + 1][1] = fmaf((nan_mask[1] != 0u) ? qnan : s_m[1][1], sc_f[1], acc[m0 + 1][1]);
+                    }
+                }
+            }
+        }
+    }
+
+    __shared__ float s_part[N_WARPS][MAX_M][R];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M_runtime) {
+            const float p0 = warp_reduce_sum(acc[m][0]);
+            const float p1 = warp_reduce_sum(acc[m][1]);
+            if (lane == 0) {
+                s_part[warp][m][0] = p0;
+                s_part[warp][m][1] = p1;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < M_runtime * R) {
+        const int r = tid / M_runtime;
+        const int m = tid - r * M_runtime;
+        const int row = row0 + r;
+        if (row < d.N) {
+            float v = s_part[0][m][r] + s_part[1][m][r] + s_part[2][m][r] + s_part[3][m][r];
+            if ((d.flags & kW363FlagRelu2) != 0u) v = nemochonk_clamped_relu2(v, args.clamp_scale);
+            d.y[size_t(m) * size_t(d.N) + size_t(row)] = v;
+        }
+    }
+}
+
 bool try_launch_fp8_linear_multi_decode(
     const MatrixWeight* const* weights,
     const float* const* x_f32,
@@ -40823,7 +40976,7 @@ bool try_launch_fp8_linear_multi_decode(
     int nt_override,
     const int32_t* d_early_stop)
 {
-    if (M < 1 || M > kW363Fp8MultiMax) return false;
+    if (M < 1 || M > 16) return false;
     if (M == 1) {
         return launch_fp8_linear_multi_m1(weights, x_f32, y_f32, count, stream, nt_override, d_early_stop);
     }
@@ -40861,8 +41014,16 @@ bool try_launch_fp8_linear_multi_decode(
         }
     }
 
-    const int w86_mode = w363_fp8_w86_opt_mode();
     const bool use_nt = nefon_nontemporal_weight_loads(M, nt_override);
+    if (M > kW363Fp8MultiMax) {
+        const dim3 grid_b4(static_cast<unsigned int>(blocks), 2u, 1u);
+        if (use_nt) w363_fp8_linear_multi_decode_w112_b4_kernel<true><<<grid_b4, 128, 0, stream>>>(args, M, d_early_stop);
+        else        w363_fp8_linear_multi_decode_w112_b4_kernel<false><<<grid_b4, 128, 0, stream>>>(args, M, d_early_stop);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return true;
+    }
+
+    const int w86_mode = w363_fp8_w86_opt_mode();
     if (w86_mode > 0) {
         bool all_bf16 = true;
         bool all_fp8 = true;
