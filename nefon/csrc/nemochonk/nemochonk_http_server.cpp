@@ -3084,6 +3084,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       gpu_telemetry_(cfg_.gpu_telemetry_file, cfg_.living_core_dir,
                      engine_.is_initialized() ? engine_.pci_bus_id() : std::string{}),
       b4_studio_turbo_enabled_(parse_b4_studio_turbo_env()),
+      b4_persistent_batch_enabled_(parse_b4_persistent_batch_env()),
       batch_shared_cow_prefix_enabled_(parse_batch_shared_cow_prefix_env()),
       batch_hugepage_and_unlock_enabled_(parse_batch_hugepage_and_unlock_env()),
       pro7_async_opticpak_enabled_(parse_pro7_async_opticpak_env()),
@@ -4279,6 +4280,24 @@ struct ServerHeteroBackend {
         owner_engine().prefill_slot_range(slot, tokens, start_tok, end_tok);
     }
 
+    using BatchSlotToolPeekSnap = NemoChonkEngine::BatchSlotToolPeekSnap;
+
+    void append_tokens_to_slot(int slot, int start_pos, const int64_t* tokens, int count) {
+        owner_engine().append_tokens_to_slot(slot, start_pos, tokens, count);
+    }
+
+    bool snapshot_batch_slot_gdp(int slot, int pos, BatchSlotToolPeekSnap& out) noexcept {
+        return owner_engine().snapshot_batch_slot_gdp(slot, pos, out);
+    }
+
+    bool restore_batch_slot_gdp(int slot, BatchSlotToolPeekSnap& snap) noexcept {
+        return owner_engine().restore_batch_slot_gdp(slot, snap);
+    }
+
+    void discard_batch_slot_gdp(BatchSlotToolPeekSnap& snap) noexcept {
+        owner_engine().discard_batch_slot_gdp(snap);
+    }
+
     void copy_slot_prefix_from(int src_slot, int dst_slot, int prefix_len) {
         owner_engine().copy_slot_prefix_from(src_slot, dst_slot, prefix_len);
     }
@@ -4439,6 +4458,8 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.b4_studio_turbo = b4_studio_turbo_enabled_;
         opt.batch_shared_cow_prefix = batch_shared_cow_prefix_enabled_;
         opt.batch_hugepage_and_unlock = batch_hugepage_and_unlock_enabled_;
+        opt.b4_persistent_batch = b4_persistent_batch_gate_active(
+            hetero_studio_batch_enabled_, b4_studio_turbo_enabled_, b4_persistent_batch_enabled_);
         if (opt.slot_cap < 2) return nullptr;
         hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
         hetero_runner_->start();
@@ -4515,6 +4536,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (route_rej[0] != '\0') return reject(route_rej);
     if (!batch_circuit_breaker_.allow(scheduler_now_ms())) return reject("batch_cooldown");
 
+    const bool allow_persistent_b4 = b4_persistent_batch_gate_active(
+        hetero_studio_batch_enabled_, b4_studio_turbo_enabled_, b4_persistent_batch_enabled_);
     const bool has_tools = (tools.is_array() && !tools.empty());
     const bool forced_tool = !forced_tool_name.empty();
     const bool clm_res_active = (clm_ && cfg_.clm_residual_enabled);
@@ -4559,7 +4582,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             /*batch_unlock_enabled=*/batch_hugepage_and_unlock_enabled_,
             req_lora_stack_id,
             cohort_locked,
-            cohort_stack_id);
+            cohort_stack_id,
+            /*b4_persistent_batch=*/allow_persistent_b4);
         if (studio_rej[0] != '\0') return reject(studio_rej);
     } else {
         if (!engine_.batch_slab_mode() || engine_.max_batch_slots() < 2 ||
@@ -4671,6 +4695,57 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     req.entropy_think_exit = params.entropy_think_exit;
     req.think_exit_min_tokens = params.think_exit_min_tokens;
     req.think_exit_steps = params.entropy_think_exit_steps;
+    req.think_quoted_close_guard_enabled = think_quoted_close_guard_enabled();
+    if (req.think_quoted_close_guard_enabled) {
+        req.decode_tok_fn = [this](int64_t tid) {
+            return tok_.decode_one(tid, /*skip_special_tokens=*/false);
+        };
+    }
+    const bool req_persistent_continuous = params.persistent_mode && params.persistent_verify_passes < 0;
+    const bool req_persistent_fixed = params.persistent_verify_passes > 0;
+    const bool req_persistent_enabled =
+        allow_persistent_b4 && params.start_in_think && tok_.think_close_id() >= 0 &&
+        (params.persistent_mode || req_persistent_fixed);
+    if (req_persistent_enabled) {
+        const bool persist_tools_active =
+            has_tools && !params.persistent_tools_budget_exhausted && !params.persistent_tool_choice_none;
+        const std::string cue_str = select_persistent_verify_cue(
+            persist_tools_active, req_persistent_continuous, params.persistent_verify_cue);
+        req.persistent_enabled = true;
+        req.persistent_continuous = req_persistent_continuous;
+        req.persistent_tools_active = persist_tools_active;
+        req.persistent_tools_budget_notice =
+            params.persistent_tools_budget_exhausted || params.persistent_tool_choice_none;
+        req.persistent_tool_peek_enabled =
+            batch_unlock::parse_bool_flag(hf::env::get("NEFON_PERSISTENT_TOOL_PEEK"), true) &&
+            !params.response_format.active();
+        req.persistent_verify_passes = req_persistent_fixed
+            ? std::clamp(params.persistent_verify_passes, 0, 32)
+            : 0;
+        req.persistent_max_checks = std::clamp(params.persistent_max_checks, 0, 32);
+        req.persistent_max_continuous_nudges = resolve_persistent_max_nudges_from_env();
+        req.persistent_max_tool_nudges = std::clamp(
+            params.persistent_tool_nudges, 0, PersistentVerifyController::kMaxToolNudgesCap);
+        req.persistent_min_headroom = std::max(64, params.persistent_min_headroom);
+        req.persistent_timeout_s = std::clamp(params.persistent_timeout_s, 0.0, 86400.0);
+        req.persistent_clock_interval_s = params.persistent_clock_interval_s;
+        req.persistent_cue_text = cue_str;
+        req.persistent_cue_ids = tok_.encode(cue_str, /*add_bos=*/false, /*add_eos=*/false);
+        req.persistent_start_time = std::chrono::steady_clock::now();
+        req.persistent_has_start_time = true;
+        req.decode_one_fn = [this](int64_t tid) {
+            return tok_.decode_one(tid, /*skip_special_tokens=*/false);
+        };
+        req.encode_fn = [this](const std::string& txt) {
+            return tok_.encode(txt, /*add_bos=*/false, /*add_eos=*/false);
+        };
+        // Enforce persistent safety invariants matching configure_persistent_params().
+        req.think_limit = -1;
+        req.nowait_bias = 0.0f;
+        req.think_close_ramp = 0.0f;
+        req.mtp_think_exit_prob = 0.0f;
+        req.entropy_think_exit = 0.0f;
+    }
 
     std::shared_ptr<SlotMailbox> mailbox;
     if (!runner->submit(std::move(req), mailbox) || !mailbox) {
@@ -4729,6 +4804,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     bool consumer_forced_reason = false;
     const int64_t think_open = tok_.think_open_id();
     const int64_t think_close = tok_.think_close_id();
+    ThinkQuotedCloseGuard think_quoted_close_guard(think_quoted_close_guard_enabled());
     LiveSessionMonitor::StreamBatch live_batch(live_turn_seq > 0 ? &live_monitor_ : nullptr, live_turn_seq);
 
     auto mark_prefill_notified = [&]() {
@@ -4810,7 +4886,28 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         }
 
         const bool was_in_think_before_obs = tb.in_think;
-        tb.observe(tok_id);
+        const std::string piece = tok_.decode_one(tok_id, /*skip_special_tokens=*/false);
+        const bool is_think_open_tok = (think_open >= 0 && tok_id == think_open);
+        const bool is_think_close_tok = (think_close >= 0 && tok_id == think_close);
+        const bool suppressed_quoted_close =
+            was_in_think_before_obs && is_think_close_tok &&
+            think_quoted_close_guard.should_suppress_close();
+        const bool suppressed_stray_close =
+            !was_in_think_before_obs && is_think_close_tok &&
+            think_quoted_close_guard.should_suppress_stray_close();
+        if (suppressed_quoted_close) {
+            think_quoted_close_guard.record_suppressed_close(piece);
+            if (tb.enabled) ++tb.used;
+        } else if (suppressed_stray_close) {
+            // Suppress stray special [/THINK] token outside [THINK].
+        } else {
+            tb.observe(tok_id);
+        }
+        if (!was_in_think_before_obs && tb.in_think) {
+            think_quoted_close_guard.reset_context();
+        } else if (tb.in_think && !suppressed_quoted_close) {
+            think_quoted_close_guard.observe_text(is_think_open_tok ? std::string_view("[THINK]") : std::string_view(piece));
+        }
         if (content_loop_guard_enabled && !was_in_think_before_obs && tb.in_think) {
             think_loop_guard.reset();
             think_loop_guard.allow_tool_call_latch = false;
@@ -4822,10 +4919,9 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             think_loop_reason.clear();
         }
 
-        const std::string piece = tok_.decode_one(tok_id, /*skip_special_tokens=*/false);
-        raw_text += piece;
+        if (!suppressed_stray_close) raw_text += piece;
         const bool is_content_token =
-            !tb.in_think && tok_id != think_open && tok_id != think_close;
+            !tb.in_think && !is_think_open_tok && !is_think_close_tok;
         bool force_stop = false;
         if (tb.in_think) {
             if (content_loop_guard_enabled && !think_loop_recovered &&
@@ -4858,7 +4954,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         }
         telemetry_.add_output_tokens(1, tb.in_think ? 1 : 0);
         if (live_turn_seq > 0) {
-            if (tb.in_think && tok_id != think_open && tok_id != think_close) {
+            if (tb.in_think && (suppressed_quoted_close || (!is_think_open_tok && !is_think_close_tok))) {
                 live_batch.push(piece, {}, 1, 0);
             } else if (is_content_token) {
                 live_batch.push({}, piece, 0, 1);
@@ -4995,6 +5091,15 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             : 0.0f;
     }
     res.batch_shared_prefix_len = fin.batch_shared_prefix_len;
+    res.persistent_verify_passes_used = fin.persistent_verify_passes_used;
+    res.persistent_cues_requested = fin.persistent_cues_requested;
+    res.persistent_cues_started = fin.persistent_cues_started;
+    res.persistent_cues_completed = fin.persistent_cues_completed;
+    res.persistent_cues_interrupted = fin.persistent_cues_interrupted;
+    res.persistent_tool_peek_bypasses = fin.persistent_tool_peek_bypasses;
+    if (!fin.persistent_stop_reason.empty()) {
+        res.persistent_stop_reason = fin.persistent_stop_reason;
+    }
     res.non_batch_reason = (res.batch_size <= 1) ? "solo_hetero" : "";
     res.prefix_hit = 0;
     res.reasoning_tokens = tb.used;
@@ -6036,6 +6141,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
     ThinkBudget think_budget = ThinkBudget::make(
         params.start_in_think, params.think_budget, params.client_think_budget, max_new, tok_, has_tools);
+    ThinkQuotedCloseGuard think_quoted_close_guard(think_quoted_close_guard_enabled());
+    auto is_quoted_think_close_cand = [&](int64_t cand_tok) noexcept -> bool {
+        return think_budget.in_think && tok_.think_close_id() >= 0 &&
+               cand_tok == tok_.think_close_id() &&
+               think_quoted_close_guard.should_suppress_close();
+    };
     ThinkEarlyExitController early_exit;
     early_exit.mtp_think_exit_prob = params.persistent_mode ? 0.0f : std::clamp(params.mtp_think_exit_prob, 0.0f, 1.0f);
     early_exit.entropy_think_exit = params.persistent_mode ? 0.0f : std::clamp(params.entropy_think_exit, 0.0f, 2.0f);
@@ -6340,7 +6451,28 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         ++emitted;
 
         const bool was_in_think_before_obs = think_budget.in_think;
-        think_budget.observe(tok_id);
+        const std::string piece = tok_.decode_one(tok_id, /*skip_special_tokens=*/false);
+        const bool is_think_open_tok = (tok_.think_open_id() >= 0 && tok_id == tok_.think_open_id());
+        const bool is_think_close_tok = (tok_.think_close_id() >= 0 && tok_id == tok_.think_close_id());
+        const bool suppressed_quoted_close =
+            was_in_think_before_obs && is_think_close_tok &&
+            think_quoted_close_guard.should_suppress_close();
+        const bool suppressed_stray_close =
+            !was_in_think_before_obs && is_think_close_tok &&
+            think_quoted_close_guard.should_suppress_stray_close();
+        if (suppressed_quoted_close) {
+            think_quoted_close_guard.record_suppressed_close(piece);
+            if (think_budget.enabled) ++think_budget.used;
+        } else if (suppressed_stray_close) {
+            // Suppress stray special [/THINK] token outside [THINK].
+        } else {
+            think_budget.observe(tok_id);
+        }
+        if (!was_in_think_before_obs && think_budget.in_think) {
+            think_quoted_close_guard.reset_context();
+        } else if (think_budget.in_think && !suppressed_quoted_close) {
+            think_quoted_close_guard.observe_text(is_think_open_tok ? std::string_view("[THINK]") : std::string_view(piece));
+        }
         if (content_loop_guard_enabled && !was_in_think_before_obs && think_budget.in_think) {
             think_loop_guard.reset();
             think_loop_guard.allow_tool_call_latch = false;
@@ -6369,18 +6501,19 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         if (persist_v3_tracker.persist_v3_enabled || params.persist_exit_lambda > 0.0f) {
             persist_v3_tracker.set_in_think(think_budget.in_think);
         }
-        force_tool.observe(tok_id, emitted);
-        rag.observe(tok_id);
+        if (!suppressed_quoted_close && !suppressed_stray_close) {
+            force_tool.observe(tok_id, emitted);
+            rag.observe(tok_id);
+        }
 
-        const std::string piece = tok_.decode_one(tok_id, /*skip_special_tokens=*/false);
-        if (persistent_enabled) {
+        if (persistent_enabled && !suppressed_stray_close) {
             persistent_ctrl.observe_think_phase(think_budget.in_think, piece);
         }
-        raw_text += piece;
+        if (!suppressed_stray_close) raw_text += piece;
         const bool is_content_token =
             !think_budget.in_think &&
-            tok_id != tok_.think_open_id() &&
-            tok_id != tok_.think_close_id();
+            !is_think_open_tok &&
+            !is_think_close_tok;
         if (think_budget.in_think) {
             last_think_piece = piece;
             // W5-PersistV3: feed think tokens + text to the exit tracker (shadow-safe).
@@ -6929,6 +7062,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
         }
         if (persistent_enabled &&
+            !is_quoted_think_close_cand(next_tok) &&
             persistent_ctrl.should_intercept(
                 think_budget.in_think, next_tok, max_new - emitted,
                 std::chrono::steady_clock::now(), check_persistent_cancel())) {
@@ -7907,6 +8041,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                                 persistent_ctrl.disable_for_turn("close_think");
                                             }
                                             if (persistent_enabled &&
+                                                !is_quoted_think_close_cand(acc_tok) &&
                                                 persistent_ctrl.should_intercept(
                                                     think_budget.in_think, acc_tok, max_new - emitted,
                                                     std::chrono::steady_clock::now(), check_persistent_cancel())) {
@@ -7991,6 +8126,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                             persistent_ctrl.disable_for_turn("close_think");
                                         }
                                         if (persistent_enabled &&
+                                            !is_quoted_think_close_cand(ss_bonus) &&
                                             persistent_ctrl.should_intercept(
                                                 think_budget.in_think, ss_bonus, max_new - emitted,
                                                 std::chrono::steady_clock::now(), check_persistent_cancel())) {
@@ -8244,6 +8380,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                             persistent_ctrl.disable_for_turn("close_think");
                                         }
                                         if (persistent_enabled &&
+                                            !is_quoted_think_close_cand(acc_tok) &&
                                             persistent_ctrl.should_intercept(
                                                 think_budget.in_think, acc_tok, max_new - emitted,
                                                 std::chrono::steady_clock::now(), check_persistent_cancel())) {
@@ -9234,6 +9371,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         persistent_ctrl.disable_for_turn("close_think");
                     }
                     if (persistent_enabled &&
+                        !is_quoted_think_close_cand(acc_tok) &&
                         persistent_ctrl.should_intercept(
                             think_budget.in_think, acc_tok, max_new - emitted,
                             std::chrono::steady_clock::now(), check_persistent_cancel())) {
@@ -10205,6 +10343,7 @@ void NemoChonkHttpServer::run_cohort_batch(
         std::string think_tail;
         std::string think_loop_reason;
         ThinkBudget tb;
+        ThinkQuotedCloseGuard quoted_close_guard{false};
         PersistentContentLoopGuard loop_guard;
         PersistentContentLoopGuard think_loop_guard;
         std::vector<int64_t> force_toks;
@@ -10630,6 +10769,7 @@ void NemoChonkHttpServer::run_cohort_batch(
                 r.max_new = std::max(1, cap_new);
                 r.tb = ThinkBudget::make(
                     lp.start_in_think, r.p->think_budget, r.p->client_think_budget, r.max_new, tok_, false);
+                r.quoted_close_guard.reset(think_quoted_close_guard_enabled());
                 r.think_loop_guard.allow_tool_call_latch = false;
                 r.think_loop_guard.inline_ordinal_enabled = true;
                 r.think_loop_guard.fast_short_loop_enabled = true;
@@ -10766,7 +10906,28 @@ void NemoChonkHttpServer::run_cohort_batch(
                     r.has_pending_dc_lp = false;
                 }
                 const bool was_in_think_before_obs = r.tb.in_think;
-                r.tb.observe(tok);
+                const std::string piece = tok_.decode_one(tok, /*skip_special_tokens=*/false);
+                const bool is_think_open_tok = (think_open >= 0 && tok == think_open);
+                const bool is_think_close_tok = (think_close >= 0 && tok == think_close);
+                const bool suppressed_quoted_close =
+                    was_in_think_before_obs && is_think_close_tok &&
+                    r.quoted_close_guard.should_suppress_close();
+                const bool suppressed_stray_close =
+                    !was_in_think_before_obs && is_think_close_tok &&
+                    r.quoted_close_guard.should_suppress_stray_close();
+                if (suppressed_quoted_close) {
+                    r.quoted_close_guard.record_suppressed_close(piece);
+                    if (r.tb.enabled) ++r.tb.used;
+                } else if (suppressed_stray_close) {
+                    // Suppress stray special [/THINK] token outside [THINK].
+                } else {
+                    r.tb.observe(tok);
+                }
+                if (!was_in_think_before_obs && r.tb.in_think) {
+                    r.quoted_close_guard.reset_context();
+                } else if (r.tb.in_think && !suppressed_quoted_close) {
+                    r.quoted_close_guard.observe_text(is_think_open_tok ? std::string_view("[THINK]") : std::string_view(piece));
+                }
                 if (loop_guard_enabled && !was_in_think_before_obs && r.tb.in_think) {
                     r.think_loop_guard.reset();
                     r.think_loop_guard.allow_tool_call_latch = false;
@@ -10778,10 +10939,9 @@ void NemoChonkHttpServer::run_cohort_batch(
                     r.think_loop_reason.clear();
                 }
 
-                const std::string piece = tok_.decode_one(tok, /*skip_special_tokens=*/false);
-                r.raw_text += piece;
+                if (!suppressed_stray_close) r.raw_text += piece;
                 const bool is_content_token =
-                    !r.tb.in_think && tok != think_open && tok != think_close;
+                    !r.tb.in_think && !is_think_open_tok && !is_think_close_tok;
                 if (r.tb.in_think) {
                     if (loop_guard_enabled && !r.think_loop_recovered &&
                         tok != think_open && tok != think_close) {
@@ -10825,7 +10985,7 @@ void NemoChonkHttpServer::run_cohort_batch(
 
                 telemetry_.add_output_tokens(1, r.tb.in_think ? 1 : 0);
                 if (idx >= 0 && static_cast<size_t>(idx) < row_batches.size() && r.job->live_turn_seq > 0) {
-                    if (r.tb.in_think && tok != think_open && tok != think_close) {
+                    if (r.tb.in_think && (suppressed_quoted_close || (!is_think_open_tok && !is_think_close_tok))) {
                         row_batches[static_cast<size_t>(idx)].push(piece, {}, 1, 0);
                     } else if (is_content_token) {
                         row_batches[static_cast<size_t>(idx)].push({}, piece, 0, 1);
@@ -13955,7 +14115,8 @@ void NemoChonkHttpServer::run() {
                                 "application/json");
                 return;
             }
-            std::string full_raw = prefill_forced_prefix + tok_.decode(gres.gen_ids, /*skip_special_tokens=*/false);
+            std::string full_raw = Mistral5StreamParser::decode_tokens_with_think_guard(
+                tok_, gres.gen_ids, prefill_forced_prefix);
             if (!gres.matched_stop_sequence.empty()) {
                 const size_t p = full_raw.find(gres.matched_stop_sequence);
                 if (p != std::string::npos) full_raw.resize(p);
@@ -14177,9 +14338,7 @@ void NemoChonkHttpServer::run() {
                         }
                         keepalive.mark_emitted(LiveTelemetry::now_ms());
                     };
-                    auto handle_piece = [&](const std::string& piece) -> bool {
-                        if (piece.empty() || stop_cut) return true;
-                        auto [rd, cd] = sp.feed(piece);
+                    auto emit_parser_deltas = [&](const std::string& rd, const std::string& cd) -> bool {
                         if (!rd.empty()) {
                             if (rrc_msgs_ptr) rrc_acc_reasoning += rd;
                             if (params.return_logprobs && !pending_lps.empty()) {
@@ -14204,6 +14363,11 @@ void NemoChonkHttpServer::run() {
                         }
                         return true;
                     };
+                    auto handle_piece = [&](const std::string& piece) -> bool {
+                        if (piece.empty() || stop_cut) return true;
+                        auto [rd, cd] = sp.feed(piece);
+                        return emit_parser_deltas(rd, cd);
+                    };
 
                     if (!prefill_forced_prefix.empty()) {
                         (void)handle_piece(prefill_forced_prefix);
@@ -14215,6 +14379,15 @@ void NemoChonkHttpServer::run() {
                         [&](int64_t tok_id) -> bool {
                             queue_ka.mark_started();
                             if (!sink.is_writable()) return false;
+                            if (tok_.think_close_id() >= 0 && tok_id == tok_.think_close_id()) {
+                                const std::string rem = utf8.flush();
+                                if (!rem.empty() && !handle_piece(rem)) return false;
+                                if (!stop_cut) {
+                                    auto [rd, cd] = sp.feed_token(tok_id, tok_);
+                                    if (!emit_parser_deltas(rd, cd)) return false;
+                                }
+                                return sink.is_writable();
+                            }
                             const std::string piece = utf8.push(tok_.decode_one(tok_id, /*skip_special_tokens=*/false));
                             if (!handle_piece(piece)) return false;
                             return sink.is_writable();
@@ -14896,7 +15069,8 @@ void NemoChonkHttpServer::run() {
                                 "application/json");
                 return;
             }
-            std::string full_raw = prefill_forced_prefix + tok_.decode(gres.gen_ids, /*skip_special_tokens=*/false);
+            std::string full_raw = Mistral5StreamParser::decode_tokens_with_think_guard(
+                tok_, gres.gen_ids, prefill_forced_prefix);
             if (!gres.matched_stop_sequence.empty()) {
                 const size_t p = full_raw.find(gres.matched_stop_sequence);
                 if (p != std::string::npos) full_raw.resize(p);
@@ -15098,9 +15272,7 @@ void NemoChonkHttpServer::run() {
                     StreamingStopWindow stop_win(params.stop_sequences);
                     bool stop_cut = false;
 
-                    auto handle_piece = [&](const std::string& piece) -> bool {
-                        if (piece.empty() || stop_cut) return true;
-                        auto [rd, cd] = sp.feed(piece);
+                    auto emit_parser_deltas = [&](const std::string& rd, const std::string& cd) -> bool {
                         emit_thinking(rd);
                         if (!cd.empty()) {
                             std::string safe_cd;
@@ -15114,6 +15286,11 @@ void NemoChonkHttpServer::run() {
                         }
                         return true;
                     };
+                    auto handle_piece = [&](const std::string& piece) -> bool {
+                        if (piece.empty() || stop_cut) return true;
+                        auto [rd, cd] = sp.feed(piece);
+                        return emit_parser_deltas(rd, cd);
+                    };
 
                     Utf8StreamDecoder utf8;
                     auto gres = run_generation(
@@ -15121,6 +15298,15 @@ void NemoChonkHttpServer::run() {
                         [&](int64_t tok_id) -> bool {
                             queue_ka.mark_started();
                             if (!sink.is_writable()) return false;
+                            if (tok_.think_close_id() >= 0 && tok_id == tok_.think_close_id()) {
+                                const std::string rem = utf8.flush();
+                                if (!rem.empty() && !handle_piece(rem)) return false;
+                                if (!stop_cut) {
+                                    auto [rd, cd] = sp.feed_token(tok_id, tok_);
+                                    if (!emit_parser_deltas(rd, cd)) return false;
+                                }
+                                return sink.is_writable();
+                            }
                             const std::string piece = utf8.push(tok_.decode_one(tok_id, /*skip_special_tokens=*/false));
                             if (!handle_piece(piece)) return false;
                             return sink.is_writable();

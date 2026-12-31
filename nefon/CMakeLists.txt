@@ -2568,6 +2568,22 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w106_t12_sse_keepalive_loop_cpu COMMAND test_w106_t12_sse_keepalive_loop_cpu)
 
+    # CPU-only: Wave-107 Track 1 (B=4 persistent_mode batching + transactional tool peek).
+    add_executable(test_w107_t1_b4_persistent_batch_cpu tests/test_w107_t1_b4_persistent_batch_cpu.cpp)
+    target_link_libraries(test_w107_t1_b4_persistent_batch_cpu PRIVATE nefon_core Threads::Threads)
+    target_include_directories(test_w107_t1_b4_persistent_batch_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w107_t1_b4_persistent_batch_cpu COMMAND test_w107_t1_b4_persistent_batch_cpu)
+
+    # CPU-only: Wave-107 Track 2 (quoted [/THINK] leak guard + stray special [/THINK] suppression).
+    add_executable(test_w107_t2_think_quoted_close_cpu tests/test_w107_t2_think_quoted_close_cpu.cpp)
+    target_link_libraries(test_w107_t2_think_quoted_close_cpu PRIVATE nefon_core Threads::Threads)
+    target_include_directories(test_w107_t2_think_quoted_close_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w107_t2_think_quoted_close_cpu COMMAND test_w107_t2_think_quoted_close_cpu)
+
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
     target_link_libraries(test_http_listen_burst_cpu PRIVATE nefon_core Threads::Threads)

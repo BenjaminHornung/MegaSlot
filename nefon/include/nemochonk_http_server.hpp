@@ -6980,6 +6980,7 @@ struct NemoChonkGenResult {
     uint64_t persistent_cues_started = 0;
     uint64_t persistent_cues_completed = 0;
     uint64_t persistent_cues_interrupted = 0;
+    uint64_t persistent_tool_peek_bypasses = 0;
     // W5-PersistV3 think-exit telemetry.
     float think_exit_score = 0.0f;
     bool think_exit_triggered = false;
@@ -8737,6 +8738,19 @@ inline bool parse_b4_studio_turbo_env(const char* raw = nullptr) noexcept {
     return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
 }
 
+inline bool parse_b4_persistent_batch_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_B4_PERSISTENT_BATCH");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+
+inline constexpr bool b4_persistent_batch_gate_active(
+    bool hetero_studio_batch,
+    bool b4_studio_turbo,
+    bool b4_persistent_batch) noexcept
+{
+    return hetero_studio_batch && b4_studio_turbo && b4_persistent_batch;
+}
+
 inline bool parse_batch_shared_cow_prefix_env(const char* raw = nullptr) noexcept {
     const char* v = raw ? raw : hf::env::get("NEFON_BATCH_SHARED_COW_PREFIX");
     if (!v || !v[0]) return false;
@@ -9027,7 +9041,8 @@ inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
                                                bool batch_unlock_enabled = false,
                                                std::string_view req_lora_stack_id = {},
                                                bool cohort_lora_locked = false,
-                                               std::string_view cohort_lora_stack_id = {}) noexcept {
+                                               std::string_view cohort_lora_stack_id = {},
+                                               bool b4_persistent_batch = false) noexcept {
     batch_unlock::BatchAdmissionPolicyInput in{};
     in.unlock_enabled                   = batch_unlock_enabled;
     in.prompt_tokens                    = prompt_tokens;
@@ -9048,6 +9063,7 @@ inline const char* hetero_studio_reject_reason(const NemoChonkGenParams& params,
     in.has_decensor                     = has_decensor;
     in.decensor_batch_per_row_supported = decensor_batch_per_row_supported;
     in.clm_residual_active              = clm_residual_active;
+    in.b4_persistent_batch              = b4_persistent_batch;
     return batch_unlock::evaluate_studio_unlock_admission(in);
 }
 
@@ -9478,6 +9494,13 @@ struct HeteroFinishInfo {
     size_t prefix_hit = 0;
     uint64_t final_rng = 0;
     bool has_final_rng = false;
+    int persistent_verify_passes_used = 0;
+    uint64_t persistent_cues_requested = 0;
+    uint64_t persistent_cues_started = 0;
+    uint64_t persistent_cues_completed = 0;
+    uint64_t persistent_cues_interrupted = 0;
+    uint64_t persistent_tool_peek_bypasses = 0;
+    std::string persistent_stop_reason;
 };
 
 class SlotMailbox {
@@ -10140,6 +10163,7 @@ public:
         bool b4_studio_turbo = false; // Wave-86 T3: canonical slot order, all_greedy, Batch-MTP
         bool batch_shared_cow_prefix = false; // Wave-97 T4: B=2..4 Shared CoW Prefix Tree
         bool batch_hugepage_and_unlock = false; // Wave-99: shared-LoRA, per-slot grammar, spill guard
+        bool b4_persistent_batch = false; // Wave-107 T1: per-slot persistent_mode in B=4
         int coalesce_ms_override = -1; // >= 0 overrides NEFON_BATCH_COALESCE_MS
     };
 
@@ -10189,6 +10213,27 @@ public:
         float entropy_think_exit = 0.0f;
         int think_exit_min_tokens = 32;
         int think_exit_steps = 8;
+        bool think_quoted_close_guard_enabled = true;
+        std::function<std::string(int64_t)> decode_tok_fn;
+        // Wave-107 T1: per-slot persistent verify / clock / tool-peek config (isolated per slot).
+        bool persistent_enabled = false;
+        bool persistent_continuous = false;
+        bool persistent_tools_active = false;
+        bool persistent_tools_budget_notice = false;
+        bool persistent_tool_peek_enabled = true;
+        int persistent_verify_passes = 0;
+        int persistent_max_checks = PersistentVerifyController::kDefaultMaxContinuousNudges;
+        int persistent_max_continuous_nudges = PersistentVerifyController::kDefaultMaxContinuousNudges;
+        int persistent_max_tool_nudges = PersistentVerifyController::kDefaultMaxToolNudges;
+        int persistent_min_headroom = 256;
+        double persistent_timeout_s = 0.0;
+        double persistent_clock_interval_s = 0.0;
+        std::string persistent_cue_text;
+        std::vector<int64_t> persistent_cue_ids;
+        std::chrono::steady_clock::time_point persistent_start_time{};
+        bool persistent_has_start_time = false;
+        std::function<std::string(int64_t)> decode_one_fn;
+        std::function<std::vector<int64_t>(const std::string&)> encode_fn;
     };
 
     HeteroStreamBatchRunner(Backend& backend, Options opt)
@@ -10494,6 +10539,15 @@ private:
         std::vector<int32_t> hesitation_ids;
         NoWaitBiasController nowait{};
         ThinkEarlyExitController early_exit{};
+        ThinkQuotedCloseGuard quoted_close_guard{false};
+        // Wave-107 T1: strictly per-slot persistent verify / clock / tool-peek state.
+        bool persistent_enabled = false;
+        PersistentVerifyController persistent_ctrl{};
+        uint64_t persistent_tool_peek_bypasses = 0;
+        bool pending_persistent_tool_peek = false;
+        bool pending_persistent_cue_inject = false;
+        bool pending_persistent_clock_inject = false;
+        std::string last_think_piece;
     };
 
     Backend& backend_;
@@ -10666,6 +10720,15 @@ private:
         fi.think_forced = s.think_fired;
         fi.final_rng = s.rng;
         fi.has_final_rng = true;
+        if (s.persistent_enabled) {
+            fi.persistent_verify_passes_used = s.persistent_ctrl.passes_used;
+            fi.persistent_cues_requested = s.persistent_ctrl.cues_requested;
+            fi.persistent_cues_started = s.persistent_ctrl.cues_started;
+            fi.persistent_cues_completed = s.persistent_ctrl.cues_completed;
+            fi.persistent_cues_interrupted = s.persistent_ctrl.cues_interrupted;
+            fi.persistent_tool_peek_bypasses = s.persistent_tool_peek_bypasses;
+            fi.persistent_stop_reason = s.persistent_ctrl.stop_reason;
+        }
         if (preempted) backend_.record_preemption();
         s.mailbox->set_finished(std::move(fi));
         {
@@ -10857,6 +10920,45 @@ private:
             s->early_exit.min_think_tokens = job.req.think_exit_min_tokens;
             s->early_exit.entropy_steps = job.req.think_exit_steps;
             s->early_exit.think_close_id = s->think_close_id;
+            s->quoted_close_guard.reset(
+                job.req.think_quoted_close_guard_enabled && static_cast<bool>(job.req.decode_tok_fn));
+            const bool allow_persistent_slot =
+                b4_persistent_batch_gate_active(
+                    opt_.studio_mode, opt_.b4_studio_turbo, opt_.b4_persistent_batch);
+            if (allow_persistent_slot && job.req.persistent_enabled &&
+                s->think_enabled && s->think_close_id >= 0) {
+                s->persistent_enabled = true;
+                auto& pc = s->persistent_ctrl;
+                pc.continuous = job.req.persistent_continuous;
+                pc.has_active_tools = job.req.persistent_tools_active;
+                pc.tools_budget_notice = job.req.persistent_tools_budget_notice;
+                pc.anti_loop_enabled = job.req.params.persistent_mode;
+                if (pc.anti_loop_enabled && !job.req.prompt.empty()) {
+                    pc.loop_detector.seed_prompt_tokens(job.req.prompt.data(), job.req.prompt.size());
+                }
+                pc.max_continuous_nudges = std::clamp(job.req.persistent_max_continuous_nudges, 0, 32);
+                pc.max_checks = std::clamp(job.req.persistent_max_checks, 0, 32);
+                pc.max_tool_nudges = std::clamp(
+                    job.req.persistent_max_tool_nudges, 0, PersistentVerifyController::kMaxToolNudgesCap);
+                pc.cues_suppressed = (pc.max_continuous_nudges == 0);
+                pc.passes_remaining = job.req.persistent_continuous
+                    ? 0
+                    : std::clamp(job.req.persistent_verify_passes, 0, 32);
+                pc.min_headroom = std::max(64, job.req.persistent_min_headroom);
+                pc.think_close_id = s->think_close_id;
+                pc.timeout_s = std::clamp(job.req.persistent_timeout_s, 0.0, 86400.0);
+                if (job.req.persistent_clock_interval_s > 0.0) {
+                    pc.clock_interval_s = std::clamp(job.req.persistent_clock_interval_s, 1.0, 86400.0);
+                } else if (pc.timeout_s >= 60.0) {
+                    pc.clock_interval_s = std::max(30.0, pc.timeout_s / 4.0);
+                }
+                pc.cue_text = job.req.persistent_cue_text;
+                pc.cue_ids = job.req.persistent_cue_ids;
+                pc.think_phase = s->in_think
+                    ? PersistentVerifyController::ThinkPhase::Thinking
+                    : PersistentVerifyController::ThinkPhase::AwaitOpen;
+                pc.start_clock(job.req.persistent_has_start_time ? job.req.persistent_start_time : Clock::now());
+            }
             s->req = std::move(job.req);
             if (s->req.live_monitor && s->req.live_turn_seq > 0) {
                 s->req.live_monitor->assign_slot(s->req.live_turn_seq, slot, /*mark_prefill=*/false);
@@ -10888,6 +10990,7 @@ private:
             if (s.mailbox->consume_force_close_think() && s.in_think && s.force_toks.empty()) {
                 const auto& seq = !s.early_close_toks.empty() ? s.early_close_toks : s.think_close_toks;
                 if (!seq.empty()) {
+                    if (s.persistent_enabled) s.persistent_ctrl.disable_for_turn("anti_loop");
                     s.force_toks = seq;
                     s.force_pos = 0;
                     progress = true;
@@ -11013,7 +11116,7 @@ private:
         s.decode_start_tp = now;
         s.suffix_len = n - 1;
         s.mtp_suffix_len = 0;
-        s.bmtp_live = opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
+        s.bmtp_live = opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0) && !s.persistent_enabled;
         s.pending_input = s.req.prompt.back();
         // Zero-think request that entered in [THINK]: immediately queue close sequence.
         if (s.think_enabled && s.in_think && s.think_limit == 0 && !s.think_close_toks.empty()) {
@@ -11022,7 +11125,10 @@ private:
         }
         backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
         notify_slot_decensor_think(slot, s.in_think);
-        notify_slot_v4_skip(slot, s.req.effort_plan.effective_effort == "none");
+        notify_slot_v4_skip(
+            slot,
+            !s.persistent_enabled && !s.req.params.persistent_mode &&
+                (s.req.effort_plan.effective_effort == "none"));
         if (s.req.live_monitor && s.req.live_turn_seq > 0) {
             s.req.live_monitor->mark_prefill_done(s.req.live_turn_seq, 0, s.prefill_ms, s.in_think);
         }
@@ -11194,7 +11300,7 @@ private:
                 s.decode_start_tp = now;
                 s.suffix_len = n - 1;
                 s.mtp_suffix_len = 0;
-                s.bmtp_live = opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
+                s.bmtp_live = opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0) && !s.persistent_enabled;
                 s.pending_input = s.req.prompt.back();
                 if (s.think_enabled && s.in_think && s.think_limit == 0 && !s.think_close_toks.empty()) {
                     s.force_toks = s.think_close_toks;
@@ -11202,7 +11308,10 @@ private:
                 }
                 backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
                 notify_slot_decensor_think(slot, s.in_think);
-                notify_slot_v4_skip(slot, s.req.effort_plan.effective_effort == "none");
+                notify_slot_v4_skip(
+                    slot,
+                    !s.persistent_enabled && !s.req.params.persistent_mode &&
+                        (s.req.effort_plan.effective_effort == "none"));
                 if (s.req.live_monitor && s.req.live_turn_seq > 0) {
                     s.req.live_monitor->mark_prefill_done(
                         s.req.live_turn_seq, s.cow_prefix_hit, s.prefill_ms, s.in_think);
@@ -11232,15 +11341,408 @@ private:
         }
     }
 
-    void observe_slot_think_token(ActiveSlot& s, int64_t tok, bool is_forced) noexcept {
-        if (!s.think_enabled) return;
-        if (tok == s.think_open_id) {
+    bool observe_slot_think_token(ActiveSlot& s, int64_t tok, bool is_forced) noexcept {
+        if (!s.think_enabled) return false;
+        if (s.think_open_id >= 0 && tok == s.think_open_id) {
+            if (!s.in_think) {
+                s.quoted_close_guard.reset_context();
+            } else if (s.quoted_close_guard.enabled()) {
+                s.quoted_close_guard.observe_text("[THINK]");
+            }
             s.in_think = true;
-        } else if (tok == s.think_close_id) {
-            s.in_think = false;
-        } else if (s.in_think && !is_forced) {
-            ++s.think_used;
+            return false;
         }
+        if (s.think_close_id >= 0 && tok == s.think_close_id) {
+            if (!is_forced && s.in_think && s.quoted_close_guard.should_suppress_close()) {
+                s.quoted_close_guard.record_suppressed_close("[/THINK]");
+                ++s.think_used;
+                return true;
+            }
+            if (!is_forced && !s.in_think && s.quoted_close_guard.should_suppress_stray_close()) {
+                return true;
+            }
+            s.in_think = false;
+            return false;
+        }
+        if (s.in_think) {
+            if (!is_forced) ++s.think_used;
+            if (s.quoted_close_guard.enabled() && s.req.decode_tok_fn) {
+                try {
+                    s.quoted_close_guard.observe_text(s.req.decode_tok_fn(tok));
+                } catch (...) {
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool b4_is_pure_ascii_ws_piece(std::string_view piece) noexcept {
+        if (piece.empty()) return false;
+        for (char ch : piece) {
+            if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') return false;
+        }
+        return true;
+    }
+
+    bool push_or_queue_slot_token(int slot, ActiveSlot& s, int64_t tok,
+                                  std::shared_ptr<const TokenLogprobEntry> lp = {}) {
+        const int queued_now = static_cast<int>(s.pending_out_q.size()) + (s.has_deferred ? 1 : 0);
+        const bool fin_after = (s.emitted + queued_now + 1 >= s.max_new);
+        if (s.pending_out_q.empty() && !s.has_deferred && s.mailbox->try_push(tok, lp)) {
+            s.emitted += 1;
+            if (s.emitted >= s.max_new) {
+                finalize_slot(slot, "length", false, false, {});
+                return true;
+            }
+            if (s.mailbox->full()) scheduler_.pause_slot(slot);
+            return false;
+        }
+        s.pending_out_q.push_back(PendingOut{tok, std::move(lp), fin_after});
+        scheduler_.pause_slot(slot);
+        return false;
+    }
+
+    bool emit_held_think_close_for_slot(int slot, ActiveSlot& s, const char* disable_reason) {
+        if (s.persistent_ctrl.cue_request_pending_) {
+            s.persistent_ctrl.cue_request_pending_ = false;
+            if (s.persistent_ctrl.cues_requested > 0) --s.persistent_ctrl.cues_requested;
+        }
+        if (disable_reason && disable_reason[0]) {
+            s.persistent_ctrl.disable_for_turn(disable_reason);
+        }
+        const int64_t tc = s.think_close_id;
+        s.pending_input = tc;
+        s.in_think = false;
+        s.persistent_ctrl.observe_think_phase(false);
+        backend_.set_batch_slot_phase(slot, 2u);
+        notify_slot_decensor_think(slot, false);
+        return push_or_queue_slot_token(slot, s, tc);
+    }
+
+    void build_slot_sample_params(const ActiveSlot& s,
+                                  std::vector<int32_t>& pen_ids,
+                                  std::vector<int32_t>& pen_counts,
+                                  NemoChonkSampleParams& out_sp,
+                                  bool consume_rng) noexcept {
+        const NemoChonkGenParams& p = s.req.params;
+        out_sp = NemoChonkSampleParams{};
+        out_sp.temperature = s.greedy ? 0.0f : p.temperature;
+        out_sp.top_p = s.greedy ? 1.0f : p.top_p;
+        out_sp.min_p = s.greedy ? 0.0f : p.min_p;
+        out_sp.top_k = s.greedy ? 0 : p.top_k;
+        out_sp.repetition_penalty = p.repetition_penalty;
+        out_sp.presence_penalty = p.presence_penalty;
+        out_sp.frequency_penalty = p.frequency_penalty;
+        uint64_t rng_copy = s.rng;
+        out_sp.rng_seed = s.greedy ? 0ULL : (consume_rng ? hetero_splitmix64(const_cast<ActiveSlot&>(s).rng)
+                                                         : hetero_splitmix64(rng_copy));
+        pen_ids.clear();
+        pen_counts.clear();
+        if (!s.pen_counts.empty()) {
+            pen_ids.reserve(s.pen_counts.size());
+            pen_counts.reserve(s.pen_counts.size());
+            for (const auto& kv : s.pen_counts) {
+                pen_ids.push_back(kv.first);
+                pen_counts.push_back(kv.second);
+            }
+            out_sp.penalty_token_ids = pen_ids.data();
+            out_sp.penalty_token_counts = pen_counts.data();
+            out_sp.num_penalty_tokens = static_cast<int>(pen_ids.size());
+        }
+        out_sp.logit_bias_ids = s.bias_ids.empty() ? nullptr : s.bias_ids.data();
+        out_sp.logit_bias_vals = s.bias_vals.empty() ? nullptr : s.bias_vals.data();
+        out_sp.num_logit_bias = static_cast<int>(s.bias_ids.size());
+    }
+
+    bool execute_slot_tool_peek_action(int slot, ActiveSlot& s) {
+        if constexpr (!requires(Backend& be, int sl, int pos) {
+                typename Backend::BatchSlotToolPeekSnap;
+                be.snapshot_batch_slot_gdp(sl, pos, std::declval<typename Backend::BatchSlotToolPeekSnap&>());
+                be.restore_batch_slot_gdp(sl, std::declval<typename Backend::BatchSlotToolPeekSnap&>());
+                be.discard_batch_slot_gdp(std::declval<typename Backend::BatchSlotToolPeekSnap&>());
+            }) {
+            (void)slot;
+            s.pending_persistent_cue_inject = true;
+            return true;
+        } else {
+            const int cap = backend_.slot_cap();
+            const int rem_out = s.max_new - s.emitted;
+            if (s.tool_calls_id < 0 || rem_out < 2 || (cap > 0 && s.suffix_len + 2 > cap)) {
+                s.pending_persistent_cue_inject = true;
+                return true;
+            }
+            typename Backend::BatchSlotToolPeekSnap snap{};
+            if (!backend_.snapshot_batch_slot_gdp(slot, s.suffix_len, snap)) {
+                // Fail closed: no snapshot means no destructive peek — inject verify cue cleanly.
+                s.pending_persistent_cue_inject = true;
+                return true;
+            }
+            const uint64_t saved_rng = s.rng;
+            auto run_one_peek = [&](int64_t input_tok, int suf_len, int32_t& out_tok) -> bool {
+                const int32_t sids[1] = {slot};
+                const int64_t toks[1] = {input_tok};
+                const int32_t slens[1] = {suf_len};
+                std::vector<int32_t> pen_ids, pen_cnts;
+                NemoChonkSampleParams sp{};
+                build_slot_sample_params(s, pen_ids, pen_cnts, sp, /*consume_rng=*/true);
+                int32_t sampled = 0;
+                // Always pass &sp so per-slot logit_bias and penalties are honored identically on peek.
+                backend_.forward_batch_decode(
+                    sids, toks, slens, /*shared_prefix_len=*/0, /*B=*/1,
+                    /*all_greedy=*/false, &sp, &sampled, /*return_logits=*/false);
+                out_tok = sampled;
+                return sampled >= 0;
+            };
+            auto commit_tool_bypass = [&](int n_advanced, int64_t ws_tok, int64_t tc_tok) {
+                backend_.discard_batch_slot_gdp(snap);
+                s.suffix_len += n_advanced;
+                s.bmtp_live = false;
+                if (s.persistent_ctrl.cue_request_pending_) {
+                    s.persistent_ctrl.cue_request_pending_ = false;
+                    if (s.persistent_ctrl.cues_requested > 0) --s.persistent_ctrl.cues_requested;
+                }
+                ++s.persistent_tool_peek_bypasses;
+                s.persistent_ctrl.disable_for_turn("tool_call_bypass");
+                s.in_think = false;
+                s.persistent_ctrl.observe_think_phase(false);
+                backend_.set_batch_slot_phase(slot, 2u);
+                notify_slot_decensor_think(slot, false);
+                const int V = backend_.vocab_size();
+                if (push_or_queue_slot_token(slot, s, s.think_close_id)) return;
+                if (n_advanced == 2) {
+                    if (ws_tok >= 0 && ws_tok < V) s.pen_counts[static_cast<int32_t>(ws_tok)] += 1;
+                    if (push_or_queue_slot_token(slot, s, ws_tok)) return;
+                }
+                s.pending_input = tc_tok;
+                if (tc_tok >= 0 && tc_tok < V) s.pen_counts[static_cast<int32_t>(tc_tok)] += 1;
+                (void)push_or_queue_slot_token(slot, s, tc_tok);
+            };
+            auto rollback_to_cue = [&]() {
+                (void)backend_.restore_batch_slot_gdp(slot, snap);
+                s.rng = saved_rng;
+                s.pending_persistent_cue_inject = true;
+            };
+
+            try {
+                int32_t tok1 = -1;
+                if (!run_one_peek(s.think_close_id, s.suffix_len, tok1)) {
+                    rollback_to_cue();
+                    return true;
+                }
+                if (static_cast<int64_t>(tok1) == s.tool_calls_id) {
+                    commit_tool_bypass(/*n_advanced=*/1, -1, static_cast<int64_t>(tok1));
+                    return true;
+                }
+                const bool allow_ws_peek =
+                    s.req.decode_one_fn && rem_out >= 3 && (cap <= 0 || s.suffix_len + 2 < cap);
+                if (allow_ws_peek && b4_is_pure_ascii_ws_piece(s.req.decode_one_fn(static_cast<int64_t>(tok1)))) {
+                    int32_t tok2 = -1;
+                    if (!run_one_peek(static_cast<int64_t>(tok1), s.suffix_len + 1, tok2)) {
+                        rollback_to_cue();
+                        return true;
+                    }
+                    if (static_cast<int64_t>(tok2) == s.tool_calls_id) {
+                        commit_tool_bypass(/*n_advanced=*/2, static_cast<int64_t>(tok1),
+                                           static_cast<int64_t>(tok2));
+                        return true;
+                    }
+                }
+                rollback_to_cue();
+                return true;
+            } catch (const std::exception& e) {
+                (void)backend_.restore_batch_slot_gdp(slot, snap);
+                s.rng = saved_rng;
+                backend_.record_batch_failure();
+                finalize_slot(slot, "stop", true, false, e.what());
+                return true;
+            } catch (...) {
+                (void)backend_.restore_batch_slot_gdp(slot, snap);
+                s.rng = saved_rng;
+                backend_.record_batch_failure();
+                finalize_slot(slot, "stop", true, false, "persistent tool peek failed");
+                return true;
+            }
+        }
+    }
+
+    bool execute_slot_cue_inject_action(int slot, ActiveSlot& s) {
+        auto& pc = s.persistent_ctrl;
+        if (s.mailbox->abort_requested() || s.mailbox->stop_requested()) {
+            if (pc.cue_request_pending_) {
+                pc.cue_request_pending_ = false;
+                if (pc.cues_requested > 0) --pc.cues_requested;
+            }
+            return false;
+        }
+        if (!pc.active()) {
+            (void)emit_held_think_close_for_slot(slot, s, nullptr);
+            return true;
+        }
+        if (pc.deadline_exceeded(Clock::now())) {
+            (void)emit_held_think_close_for_slot(slot, s, "deadline_exceeded");
+            return true;
+        }
+        const int cue_len = static_cast<int>(pc.cue_ids.size());
+        const int rem_out = s.max_new - s.emitted;
+        const int emit_n = std::min(cue_len, rem_out);
+        const int cap = backend_.slot_cap();
+        if (emit_n <= 0 || (cap > 0 && s.suffix_len + emit_n > cap)) {
+            (void)emit_held_think_close_for_slot(slot, s, "headroom");
+            return true;
+        }
+        if constexpr (!requires(Backend& be, int sl, int pos, const int64_t* t, int c) {
+                be.append_tokens_to_slot(sl, pos, t, c);
+            }) {
+            if (emit_n >= 2) {
+                (void)emit_held_think_close_for_slot(slot, s, "no_slot_append");
+                return true;
+            }
+        }
+        if (!pc.cue_request_pending_) ++pc.cues_requested;
+        pc.cue_request_pending_ = false;
+        ++pc.cues_started;
+        if (!pc.continuous) --pc.passes_remaining;
+        ++pc.passes_used;
+        pc.record_current_segment_digest();
+        pc.think_tail.clear();
+        pc.since_last_cue_chars = 0;
+        s.last_think_piece.clear();
+        if (s.quoted_close_guard.enabled()) {
+            s.quoted_close_guard.observe_text(pc.cue_text);
+        }
+
+        struct CueFlagGuard {
+            bool& flag;
+            ~CueFlagGuard() noexcept { flag = false; }
+        } guard{pc.in_cue_injection};
+        pc.in_cue_injection = true;
+
+        if (emit_n >= 2) {
+            if constexpr (requires(Backend& be, int sl, int pos, const int64_t* t, int c) {
+                    be.append_tokens_to_slot(sl, pos, t, c);
+                }) {
+                try {
+                    backend_.append_tokens_to_slot(
+                        slot, s.suffix_len, pc.cue_ids.data(), emit_n - 1);
+                } catch (const std::exception& e) {
+                    ++pc.cues_interrupted;
+                    backend_.record_batch_failure();
+                    finalize_slot(slot, "stop", true, false, e.what());
+                    return true;
+                } catch (...) {
+                    ++pc.cues_interrupted;
+                    backend_.record_batch_failure();
+                    finalize_slot(slot, "stop", true, false, "append_tokens_to_slot failed");
+                    return true;
+                }
+                s.suffix_len += (emit_n - 1);
+                s.bmtp_live = false;
+            }
+        }
+        for (int i = 0; i < emit_n; ++i) {
+            if (push_or_queue_slot_token(slot, s, pc.cue_ids[static_cast<size_t>(i)])) {
+                if (i + 1 < cue_len) ++pc.cues_interrupted;
+                else ++pc.cues_completed;
+                return true;
+            }
+        }
+        s.pending_input = pc.cue_ids[static_cast<size_t>(emit_n - 1)];
+        if (emit_n < cue_len) {
+            ++pc.cues_interrupted;
+        } else {
+            ++pc.cues_completed;
+        }
+        return true;
+    }
+
+    bool execute_slot_clock_inject_action(int slot, ActiveSlot& s) {
+        if (!s.in_think || !s.req.encode_fn || s.persistent_ctrl.disabled_for_turn) return false;
+        if constexpr (!requires(Backend& be, int sl, int pos, const int64_t* t, int c) {
+                be.append_tokens_to_slot(sl, pos, t, c);
+            }) {
+            (void)slot;
+            return false;
+        } else {
+            const std::string rem_text = s.persistent_ctrl.consume_clock_reminder_text();
+            std::vector<int64_t> rem_ids = s.req.encode_fn(rem_text);
+            if (rem_ids.empty()) return false;
+            const int r = static_cast<int>(rem_ids.size());
+            const int cap = backend_.slot_cap();
+            if (s.emitted + r > s.max_new || (cap > 0 && s.suffix_len + r + 1 >= cap)) {
+                return false;
+            }
+            // Keep KV_IDs == Prompt + ConfirmedEmittedIDs: append [pending_input, rem_ids[0..r-2]]
+            // and leave rem_ids[r-1] as pending_input for the next B=4 decode step.
+            std::vector<int64_t> chunk;
+            chunk.reserve(static_cast<size_t>(r));
+            chunk.push_back(s.pending_input);
+            for (int i = 0; i < r - 1; ++i) {
+                chunk.push_back(rem_ids[static_cast<size_t>(i)]);
+            }
+            struct CueFlagGuard {
+                bool& flag;
+                ~CueFlagGuard() noexcept { flag = false; }
+            } guard{s.persistent_ctrl.in_cue_injection};
+            s.persistent_ctrl.in_cue_injection = true;
+            try {
+                backend_.append_tokens_to_slot(slot, s.suffix_len, chunk.data(), r);
+            } catch (const std::exception& e) {
+                backend_.record_batch_failure();
+                finalize_slot(slot, "stop", true, false, e.what());
+                return true;
+            } catch (...) {
+                backend_.record_batch_failure();
+                finalize_slot(slot, "stop", true, false, "clock append_tokens_to_slot failed");
+                return true;
+            }
+            s.suffix_len += r;
+            s.bmtp_live = false;
+            s.last_think_piece.clear();
+            if (s.quoted_close_guard.enabled()) {
+                s.quoted_close_guard.observe_text(rem_text);
+            }
+            for (int i = 0; i < r; ++i) {
+                if (push_or_queue_slot_token(slot, s, rem_ids[static_cast<size_t>(i)])) return true;
+            }
+            s.pending_input = rem_ids.back();
+            return true;
+        }
+    }
+
+    bool process_persistent_slot_actions() {
+        if (!b4_persistent_batch_gate_active(
+                opt_.studio_mode, opt_.b4_studio_turbo, opt_.b4_persistent_batch)) {
+            return false;
+        }
+        bool progress = false;
+        for (int slot = 0; slot < HeteroBatchScheduler::kMaxSlots; ++slot) {
+            auto& ptr = active_[static_cast<size_t>(slot)];
+            if (!ptr || !ptr->persistent_enabled || !ptr->prefill_done) continue;
+            if (ptr->has_deferred || !ptr->pending_out_q.empty() ||
+                ptr->mailbox->abort_requested() || ptr->mailbox->stop_requested()) {
+                continue;
+            }
+            if (ptr->pending_persistent_tool_peek) {
+                ptr->pending_persistent_tool_peek = false;
+                if (execute_slot_tool_peek_action(slot, *ptr)) progress = true;
+                if (!active_[static_cast<size_t>(slot)]) continue;
+                if (active_[static_cast<size_t>(slot)]->has_deferred ||
+                    !active_[static_cast<size_t>(slot)]->pending_out_q.empty()) {
+                    continue;
+                }
+            }
+            if (ptr->pending_persistent_cue_inject) {
+                ptr->pending_persistent_cue_inject = false;
+                if (execute_slot_cue_inject_action(slot, *ptr)) progress = true;
+                continue;
+            }
+            if (ptr->pending_persistent_clock_inject) {
+                ptr->pending_persistent_clock_inject = false;
+                if (execute_slot_clock_inject_action(slot, *ptr)) progress = true;
+                continue;
+            }
+        }
+        return progress;
     }
 
     bool process_decode_step() {
@@ -11255,7 +11757,9 @@ private:
                 continue;
             }
             ActiveSlot& s = *ptr;
-            if (!s.prefill_done || s.has_deferred || !s.pending_out_q.empty() || s.mailbox->full() ||
+            if (!s.prefill_done || s.has_deferred || !s.pending_out_q.empty() ||
+                s.pending_persistent_tool_peek || s.pending_persistent_cue_inject ||
+                s.pending_persistent_clock_inject || s.mailbox->full() ||
                 s.mailbox->abort_requested() || s.mailbox->stop_requested()) {
                 if (s.mailbox->full() && !s.has_deferred && s.pending_out_q.empty()) {
                     scheduler_.pause_slot(slot);
@@ -11363,7 +11867,7 @@ private:
                     : 0.0f;
                 pi.want_logprobs = p.return_logprobs || need_grammar_logits;
                 pi.early_exit_eligible = need_early_logits;
-                pi.bmtp_live = s.bmtp_live;
+                pi.bmtp_live = s.bmtp_live && !s.persistent_enabled;
                 pi.has_forced_toks = !s.force_toks.empty();
                 pi.has_deferred_out = s.has_deferred || !s.pending_out_q.empty();
                 pi.max_new_rem = std::max(0, s.max_new - s.emitted);
@@ -11691,11 +12195,38 @@ private:
                 }
             }
 
+            const bool is_quoted_think_close_cand =
+                s.think_enabled && s.in_think && s.think_close_id >= 0 &&
+                tok == s.think_close_id &&
+                s.quoted_close_guard.should_suppress_close();
+            if (!is_forced_tok && s.persistent_enabled &&
+                !is_quoted_think_close_cand &&
+                s.persistent_ctrl.should_intercept(
+                    s.in_think, tok, s.max_new - s.emitted, Clock::now(),
+                    s.mailbox->abort_requested() || s.mailbox->stop_requested())) {
+                // Hold [/THINK] cleanly BEFORE feeding it into KV/GDP3 or emitting to SSE.
+                if (s.req.persistent_tool_peek_enabled &&
+                    s.persistent_ctrl.has_active_tools &&
+                    s.tool_calls_id >= 0 &&
+                    (s.max_new - s.emitted) >= 2 &&
+                    (slot_cap <= 0 || s.suffix_len + 2 <= slot_cap)) {
+                    s.pending_persistent_tool_peek = true;
+                } else {
+                    s.pending_persistent_cue_inject = true;
+                }
+                continue;
+            }
             if (!is_forced_tok && backend_.is_stop_token(tok)) {
                 finalize_slot(slot, "stop", false, false, {});
                 continue;
             }
-            if (opt_.batch_hugepage_and_unlock && s.grammar_hooks.active() && s.grammar_hooks.observe) {
+            const bool suppress_close_for_grammar =
+                !is_forced_tok && s.think_enabled && s.think_close_id >= 0 &&
+                tok == s.think_close_id &&
+                ((s.in_think && s.quoted_close_guard.should_suppress_close()) ||
+                 (!s.in_think && s.quoted_close_guard.should_suppress_stray_close()));
+            if (!suppress_close_for_grammar && opt_.batch_hugepage_and_unlock &&
+                s.grammar_hooks.active() && s.grammar_hooks.observe) {
                 s.grammar_hooks.observe(tok);
             }
             if (!is_forced_tok && s.req.params.return_logprobs) {
@@ -11712,10 +12243,33 @@ private:
                 s.pen_counts[static_cast<int32_t>(tok)] += 1;
             }
             const bool prev_in_think = s.in_think;
-            observe_slot_think_token(s, tok, is_forced_tok);
+            const bool suppressed_close = observe_slot_think_token(s, tok, is_forced_tok);
             if (!is_forced_tok && s.in_think != prev_in_think) {
                 backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
                 notify_slot_decensor_think(slot, s.in_think);
+            }
+            if (!is_forced_tok && s.persistent_enabled) {
+                const std::string piece = s.req.decode_one_fn
+                    ? s.req.decode_one_fn(tok)
+                    : std::string{};
+                if (!(suppressed_close && !s.in_think)) {
+                    s.persistent_ctrl.observe_think_phase(s.in_think, piece);
+                }
+                if (s.in_think && tok != s.think_open_id && tok != s.think_close_id) {
+                    s.persistent_ctrl.observe_think_token(tok, piece, s.think_open_id);
+                    if (!piece.empty()) s.last_think_piece = piece;
+                }
+                if (s.force_toks.empty() &&
+                    s.persistent_ctrl.should_force_close_mid_think(s.in_think, Clock::now())) {
+                    const auto& seq = !s.early_close_toks.empty() ? s.early_close_toks : s.think_close_toks;
+                    if (!seq.empty()) {
+                        s.force_toks = seq;
+                        s.force_pos = 0;
+                    }
+                } else if (s.req.encode_fn &&
+                           s.persistent_ctrl.clock_reminder_due(s.in_think, s.last_think_piece, Clock::now())) {
+                    s.pending_persistent_clock_inject = true;
+                }
             }
             if (!is_forced_tok && s.force_toks.empty() &&
                 s.think_enabled && s.in_think && s.think_limit >= 0 &&
@@ -11872,6 +12426,7 @@ private:
                 } else {
                     if (process_one_prefill()) progress = true;
                 }
+                if (process_persistent_slot_actions()) progress = true;
                 if (process_decode_step()) progress = true;
                 if (service_slots()) progress = true;
                 if (opt_.studio_mode) {
@@ -12352,6 +12907,7 @@ private:
     // Wave-48B / Wave-82 Track B2 opt-in heterogeneous continuous batching.
     // Declared after other members so constructor initializer order stays warning-free.
     bool b4_studio_turbo_enabled_ = false;
+    bool b4_persistent_batch_enabled_ = false;
     bool batch_shared_cow_prefix_enabled_ = false;
     bool batch_hugepage_and_unlock_enabled_ = false;
     bool pro7_async_opticpak_enabled_ = false;

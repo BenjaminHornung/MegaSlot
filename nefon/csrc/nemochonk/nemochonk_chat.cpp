@@ -264,6 +264,7 @@ void strip_think_and_eos(std::string_view raw, std::string* out_reasoning, std::
         raw.remove_suffix(kTagEos.size());
     }
 
+    ThinkQuotedCloseGuard guard(think_quoted_close_guard_enabled());
     size_t pos = 0;
     while (pos < raw.size()) {
         size_t o = raw.find(kTagThinkOpen, pos);
@@ -273,7 +274,23 @@ void strip_think_and_eos(std::string_view raw, std::string* out_reasoning, std::
         }
         out_without_think.append(raw.substr(pos, o - pos));
         const size_t body_start = o + kTagThinkOpen.size();
-        size_t c = raw.find(kTagThinkClose, body_start);
+        guard.reset_context();
+        size_t scan = body_start;
+        size_t c = std::string_view::npos;
+        while (scan < raw.size()) {
+            const size_t cand = raw.find(kTagThinkClose, scan);
+            if (cand == std::string_view::npos) break;
+            const std::string_view seg = raw.substr(scan, cand - scan);
+            if (guard.should_suppress_close_with_pending(seg)) {
+                guard.observe_text(seg);
+                guard.record_suppressed_close(kTagThinkClose);
+                scan = cand + kTagThinkClose.size();
+                continue;
+            }
+            guard.observe_text(seg);
+            c = cand;
+            break;
+        }
         if (c == std::string_view::npos) {
             // Unclosed [THINK]: if [TOOL_CALLS] appeared without [/THINK], keep prose before
             // [TOOL_CALLS] in reasoning and preserve [TOOL_CALLS]... in body for tool parsing.
@@ -715,11 +732,25 @@ size_t Mistral5ChatEncoder::system_prefix_len(
 // ============================================================================
 
 Mistral5StreamParser::Mistral5StreamParser(bool start_in_think)
-    : state_(start_in_think ? State::InThink : State::Init) {}
+    : state_(start_in_think ? State::InThink : State::Init),
+      quoted_close_guard_(think_quoted_close_guard_enabled()) {}
 
 void Mistral5StreamParser::reset(bool start_in_think) {
     state_ = start_in_think ? State::InThink : State::Init;
     buf_.clear();
+    quoted_close_guard_.reset(think_quoted_close_guard_enabled());
+}
+
+void Mistral5StreamParser::set_quoted_close_guard_enabled(bool enabled) noexcept {
+    quoted_close_guard_.reset(enabled);
+}
+
+bool Mistral5StreamParser::quoted_close_guard_enabled() const noexcept {
+    return quoted_close_guard_.enabled();
+}
+
+int Mistral5StreamParser::suppressed_quoted_close_count() const noexcept {
+    return quoted_close_guard_.suppressed_count();
 }
 
 size_t Mistral5StreamParser::safe_close_prefix_len(std::string_view s) {
@@ -759,6 +790,7 @@ std::pair<std::string, std::string> Mistral5StreamParser::feed(std::string_view 
                 if (tail.compare(0, kTagThinkOpen.size(), kTagThinkOpen) == 0) {
                     buf_.erase(0, ws + kTagThinkOpen.size());
                     state_ = State::InThink;
+                    quoted_close_guard_.reset_context();
                     continue;
                 }
                 state_ = State::InContent;
@@ -775,7 +807,16 @@ std::pair<std::string, std::string> Mistral5StreamParser::feed(std::string_view 
         if (state_ == State::InThink) {
             size_t close_pos = buf_.find(kTagThinkClose);
             if (close_pos != std::string::npos) {
+                const std::string_view prefix(buf_.data(), close_pos);
+                if (quoted_close_guard_.should_suppress_close_with_pending(prefix)) {
+                    out_reasoning.append(buf_, 0, close_pos + kTagThinkClose.size());
+                    quoted_close_guard_.observe_text(prefix);
+                    quoted_close_guard_.record_suppressed_close(kTagThinkClose);
+                    buf_.erase(0, close_pos + kTagThinkClose.size());
+                    continue;
+                }
                 out_reasoning.append(buf_, 0, close_pos);
+                quoted_close_guard_.observe_text(prefix);
                 buf_.erase(0, close_pos + kTagThinkClose.size());
                 state_ = State::InContent;
                 continue;
@@ -794,6 +835,7 @@ std::pair<std::string, std::string> Mistral5StreamParser::feed(std::string_view 
                 }
             }
             if (safe > 0) {
+                quoted_close_guard_.observe_text(std::string_view(buf_.data(), safe));
                 out_reasoning.append(buf_, 0, safe);
                 buf_.erase(0, safe);
             }
@@ -820,9 +862,96 @@ std::pair<std::string, std::string> Mistral5StreamParser::feed_token(
         return feed(kTagThinkOpen);
     }
     if (token_id == tok.think_close_id()) {
+        if (state_ != State::InThink && quoted_close_guard_.should_suppress_stray_close()) {
+            return {};
+        }
         return feed(kTagThinkClose);
     }
     return feed(tok.decode_one(token_id, /*skip_special_tokens=*/false));
+}
+
+std::string Mistral5StreamParser::decode_tokens_with_think_guard(
+    const TekkenTokenizer& tok,
+    const std::vector<int64_t>& gen_ids,
+    std::string_view prefill_forced_prefix
+) {
+    if (!think_quoted_close_guard_enabled()) {
+        return std::string(prefill_forced_prefix) + tok.decode(gen_ids, /*skip_special_tokens=*/false);
+    }
+    enum class DecodeState : uint8_t { Init = 0, InThink = 1, InContent = 2 };
+    DecodeState st = DecodeState::Init;
+    ThinkQuotedCloseGuard guard(true);
+    std::string out(prefill_forced_prefix);
+    {
+        size_t ws = 0;
+        while (ws < prefill_forced_prefix.size() &&
+               (prefill_forced_prefix[ws] == ' ' || prefill_forced_prefix[ws] == '\t' ||
+                prefill_forced_prefix[ws] == '\r' || prefill_forced_prefix[ws] == '\n')) {
+            ++ws;
+        }
+        const std::string_view tail = prefill_forced_prefix.substr(ws);
+        if (tail.starts_with(kTagThinkOpen)) {
+            st = DecodeState::InThink;
+            guard.reset_context();
+            const std::string_view after_open = tail.substr(kTagThinkOpen.size());
+            size_t scan = 0;
+            while (scan < after_open.size()) {
+                const size_t cand = after_open.find(kTagThinkClose, scan);
+                if (cand == std::string_view::npos) {
+                    guard.observe_text(after_open.substr(scan));
+                    break;
+                }
+                const std::string_view seg = after_open.substr(scan, cand - scan);
+                if (guard.should_suppress_close_with_pending(seg)) {
+                    guard.observe_text(seg);
+                    guard.record_suppressed_close(kTagThinkClose);
+                    scan = cand + kTagThinkClose.size();
+                    continue;
+                }
+                guard.observe_text(seg);
+                st = DecodeState::InContent;
+                break;
+            }
+        } else if (!tail.empty()) {
+            st = DecodeState::InContent;
+        }
+    }
+    const int64_t open_id = tok.think_open_id();
+    const int64_t close_id = tok.think_close_id();
+    for (int64_t tid : gen_ids) {
+        if (close_id >= 0 && tid == close_id) {
+            if (st != DecodeState::InThink) {
+                continue;
+            }
+            const std::string piece = tok.decode_one(tid, /*skip_special_tokens=*/false);
+            if (guard.should_suppress_close()) {
+                guard.record_suppressed_close(piece);
+            } else {
+                st = DecodeState::InContent;
+            }
+            out += piece;
+            continue;
+        }
+        const std::string piece = tok.decode_one(tid, /*skip_special_tokens=*/false);
+        if (open_id >= 0 && tid == open_id && st != DecodeState::InThink) {
+            st = DecodeState::InThink;
+            guard.reset_context();
+            out += piece;
+            continue;
+        }
+        if (st == DecodeState::Init) {
+            for (char c : piece) {
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                    st = DecodeState::InContent;
+                    break;
+                }
+            }
+        } else if (st == DecodeState::InThink) {
+            guard.observe_text(piece);
+        }
+        out += piece;
+    }
+    return out;
 }
 
 std::pair<std::string, std::string> Mistral5StreamParser::finish() {

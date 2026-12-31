@@ -1590,6 +1590,36 @@ public:
     void set_batch_slot_phase(int slot, uint8_t phase);
     void set_batch_slot_decensor_think(int slot, bool in_think);
     void set_batch_slot_v4_skip(int slot, bool skip);
+    // Wave-107 T1: per-slot mid-generation cue/clock append & transactional GDP3 tool-peek snapshot.
+    struct BatchSlotToolPeekSnap {
+        bool active = false;
+        bool used_shared_big = false;
+        int slot = -1;
+        int pos = 0;
+        uint8_t phase = 0;
+        bool decensor_think = false;
+        bool v4_skip = false;
+        int32_t batch_mtp_suffix_valid = 0;
+        int32_t saved_cur_pos = 0;
+        bool trunk_hid_valid = false;
+        std::vector<float> h_trunk_hid;
+        std::vector<float> h_ssm;
+        std::vector<float> h_conv;
+        std::vector<float> h_v4_ssm;
+        std::vector<float> h_v4_conv;
+        size_t sb_ssm_off = 0;
+        size_t sb_conv_off = 0;
+        size_t sb_v4_ssm_off = 0;
+        size_t sb_v4_conv_off = 0;
+        size_t ssm_bytes = 0;
+        size_t conv_bytes = 0;
+        size_t v4_ssm_bytes = 0;
+        size_t v4_conv_bytes = 0;
+    };
+    void append_tokens_to_slot(int slot, int start_pos, const int64_t* tokens, int count);
+    bool snapshot_batch_slot_gdp(int slot, int pos, BatchSlotToolPeekSnap& out) noexcept;
+    bool restore_batch_slot_gdp(int slot, BatchSlotToolPeekSnap& snap) noexcept;
+    void discard_batch_slot_gdp(BatchSlotToolPeekSnap& snap) noexcept;
     void forward_batch_decode(
         const int32_t* slot_ids,
         const int64_t* tokens,

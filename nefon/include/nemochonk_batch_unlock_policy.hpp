@@ -497,6 +497,7 @@ struct BatchAdmissionPolicyInput {
     bool             has_decensor                     = false;
     bool             decensor_batch_per_row_supported = false;
     bool             clm_residual_active              = false;
+    bool             b4_persistent_batch              = false;
 };
 
 // Returns "" when eligible for B=2..4 batching, or exact solo-fallback reason otherwise.
@@ -507,7 +508,7 @@ inline const char* evaluate_studio_unlock_admission(
     if (in.max_tokens <= 0) return "invalid_max_tokens";
     // Multimodal / media frames ALWAYS stay solo-gated (zero cross-slot vision splice hazard).
     if (in.has_media) return "media";
-    if (in.persistent_mode) return "persistent";
+    if (in.persistent_mode && !in.b4_persistent_batch) return "persistent";
     if (in.has_grammar && !in.unlock_enabled) return "grammar";
     if (in.forced_tool) return "forced_tool";
     if (in.deepconf) return "deepconf";
