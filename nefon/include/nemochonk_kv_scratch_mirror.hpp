@@ -94,6 +94,65 @@ public:
                m_wide > keep;
     }
 
+    // Wave-110 Track D: why a pass did not use the mirror (same inputs / evaluation order as
+    // eligible_for_step, so the live /health telemetry and the unit tests pin one truth table).
+    enum class StepBlocker : uint8_t {
+        None = 0, Disabled, DoesNotFit, MOverKeep, NoHostKv, NoDevKv, RowOffset, GuestMode,
+        Pageable8m, CpuMqa, BatchSlab, OtherSlotActive, RingSlot, BatchPacket
+    };
+
+    static constexpr const char* step_blocker_name(StepBlocker b) noexcept {
+        switch (b) {
+            case StepBlocker::None: return "none";
+            case StepBlocker::Disabled: return "disabled";
+            case StepBlocker::DoesNotFit: return "does_not_fit";
+            case StepBlocker::MOverKeep: return "m_over_keep";
+            case StepBlocker::NoHostKv: return "no_host_kv";
+            case StepBlocker::NoDevKv: return "no_dev_kv";
+            case StepBlocker::RowOffset: return "row_offset";
+            case StepBlocker::GuestMode: return "guest_mode";
+            case StepBlocker::Pageable8m: return "pageable_8m_spilled";
+            case StepBlocker::CpuMqa: return "cpu_mqa";
+            case StepBlocker::BatchSlab: return "batch_slab";
+            case StepBlocker::OtherSlotActive: return "other_batch_slot_active";
+            case StepBlocker::RingSlot: return "gdp_ring_slot";
+            case StepBlocker::BatchPacket: return "batch_packet";
+        }
+        return "unknown";
+    }
+
+    static constexpr StepBlocker step_blocker(
+        bool mirror_enabled,
+        bool fits_past_plus_m,
+        int m,
+        int keep_rows,
+        bool has_host_kv,
+        bool has_dev_kv,
+        bool kv_row_offset_zero,
+        bool in_guest_mode,
+        bool pageable_8m_active,
+        bool cpu_mqa_active,
+        bool batch_slab_mode,
+        bool other_batch_slot_active,
+        int gdp_ring_slot,
+        bool is_batch_pkt_null) noexcept
+    {
+        if (!mirror_enabled) return StepBlocker::Disabled;
+        if (!fits_past_plus_m) return StepBlocker::DoesNotFit;
+        if (m > keep_rows) return StepBlocker::MOverKeep;
+        if (!has_host_kv) return StepBlocker::NoHostKv;
+        if (!has_dev_kv) return StepBlocker::NoDevKv;
+        if (!kv_row_offset_zero) return StepBlocker::RowOffset;
+        if (in_guest_mode) return StepBlocker::GuestMode;
+        if (pageable_8m_active) return StepBlocker::Pageable8m;
+        if (cpu_mqa_active) return StepBlocker::CpuMqa;
+        if (batch_slab_mode) return StepBlocker::BatchSlab;
+        if (other_batch_slot_active) return StepBlocker::OtherSlotActive;
+        if (gdp_ring_slot != 0) return StepBlocker::RingSlot;
+        if (!is_batch_pkt_null) return StepBlocker::BatchPacket;
+        return StepBlocker::None;
+    }
+
     static constexpr bool eligible_for_step(
         bool mirror_enabled,
         bool fits_past_plus_m,
@@ -110,12 +169,11 @@ public:
         int gdp_ring_slot,
         bool is_batch_pkt_null) noexcept
     {
-        return mirror_enabled && fits_past_plus_m && m <= keep_rows &&
-               has_host_kv && has_dev_kv && kv_row_offset_zero && !in_guest_mode &&
-               !pageable_8m_active && !cpu_mqa_active && !batch_slab_mode &&
-               !other_batch_slot_active && (gdp_ring_slot == 0) && is_batch_pkt_null;
+        return step_blocker(mirror_enabled, fits_past_plus_m, m, keep_rows, has_host_kv, has_dev_kv,
+                            kv_row_offset_zero, in_guest_mode, pageable_8m_active, cpu_mqa_active,
+                            batch_slab_mode, other_batch_slot_active, gdp_ring_slot,
+                            is_batch_pkt_null) == StepBlocker::None;
     }
-
     // Switch to the mirror. The caller copies the returned rows host -> mirror before any kernel reads them.
     Range enter(int past) noexcept {
         const Range up{std::min(valid_hi_, past), past};

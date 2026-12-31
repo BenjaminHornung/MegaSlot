@@ -25,6 +25,18 @@ PRO7_HD int32_t pro7_expand_i4(uint16_t packed) noexcept {
     v = (v | (v << 4)) & 0x0f0f0f0fu;
     return static_cast<int32_t>((2u * v + 0x71717171u) ^ 0x80808080u);
 }
+
+// W110-A: Even/odd nibble split of 8 packed nibbles (uint32_t = 4 bytes) into two
+// signed int8x4 words (2*u - 15) in 4 VALU insns each (8 vs 18 VALU insns per 8 nibbles!).
+// Paired with even/odd de-interleaved Q8 weights -> 100% bit-exact int32 sdot4 sum.
+PRO7_HD int32_t pro7_expand_i4_even(uint32_t w) noexcept {
+    const uint32_t lo2 = (w << 1) & 0x1e1e1e1eu;
+    return static_cast<int32_t>((lo2 + 0x71717171u) ^ 0x80808080u);
+}
+PRO7_HD int32_t pro7_expand_i4_odd(uint32_t w) noexcept {
+    const uint32_t hi2 = (w >> 3) & 0x1e1e1e1eu;
+    return static_cast<int32_t>((hi2 + 0x71717171u) ^ 0x80808080u);
+}
 // Monotonic IEEE-754 key. Collapse signed zero and rank NaNs last.
 PRO7_HD uint32_t pro7_score_key(float score) noexcept {
     const uint32_t bits = pro7_f32_to_u32(score);

@@ -7674,6 +7674,26 @@ inline bool should_guard_step0_empty_eos(
     return true;
 }
 
+// Wave-110B: when reasoning effort == "none", the step0-empty-eos rescue guard must also
+// suppress [THINK] / [/THINK] so rescuing an empty step-0 <EOS> never opens a hidden think block.
+inline bool step0_empty_eos_suppresses_think(std::string_view effective_reasoning_effort) noexcept {
+    return hf::nemochonk::w110b_v4_seg::step0_empty_eos_suppresses_think(effective_reasoning_effort);
+}
+
+inline void append_step0_empty_eos_biases(
+    int32_t eos_tok_id,
+    std::string_view effective_reasoning_effort,
+    int64_t think_open_id,
+    int64_t think_close_id,
+    int vocab_size,
+    std::vector<int32_t>& bias_ids,
+    std::vector<float>& bias_vals)
+{
+    hf::nemochonk::w110b_v4_seg::append_step0_empty_eos_biases(
+        eos_tok_id, effective_reasoning_effort, think_open_id, think_close_id,
+        vocab_size, bias_ids, bias_vals);
+}
+
 inline bool messages_contain_memcards_tag(const nlohmann::json& messages) noexcept {
     if (!messages.is_array()) return false;
     for (const auto& m : messages) {
@@ -10551,6 +10571,8 @@ public:
         bool b4_persistent_batch = false; // Wave-107 T1: per-slot persistent_mode in B=4
         bool b4_persistent_bmtp = false;  // Wave-108C: Batch-MTP K>=1 on persistent slots with GPU [/THINK] guard
         int coalesce_ms_override = -1; // >= 0 overrides NEFON_BATCH_COALESCE_MS
+        bool mixed_resident_lora = false; // W110-C: per-step resident-LoRA selection for mixed cohorts
+        bool rearm_hot_vram_on_drain = false; // W110-C: re-arm a spilled hot tier when the runner drains
     };
 
     struct BatchUnlockRuntimeStats {
@@ -10581,6 +10603,7 @@ public:
         int32_t banned_tok2 = -1;
         int32_t eos_id = 2;
         std::string lora_stack_id;
+        std::string lora_adapter; // W110-C: effective cassette for per-step selection ("" = Base)
         batch_unlock::SlotGrammarHooks grammar_hooks;
         std::vector<int32_t> bias_ids;
         std::vector<float> bias_vals;
@@ -10687,7 +10710,10 @@ public:
                 return false;
             }
             bool cohort_admitted = false;
-            const bool lora_guard_on = opt_.batch_hugepage_and_unlock || opt_.b4_allow_shared_lora;
+            // W110-C: mixed resident cohorts select the adapter per decode step; the single
+            // stack-id cohort lock does not apply.
+            const bool lora_guard_on = (opt_.batch_hugepage_and_unlock || opt_.b4_allow_shared_lora) &&
+                                       !opt_.mixed_resident_lora;
             if (lora_guard_on) {
                 if (!lora_cohort_guard_.can_admit(req.lora_stack_id)) {
                     unlock_divergent_lora_rejects_.fetch_add(1u, std::memory_order_relaxed);
@@ -10888,6 +10914,8 @@ private:
         int slot = -1;
         int suffix_len = 0;
         int mtp_suffix_len = 0;
+        std::string lora_adapter; // W110-C: per-step resident-LoRA selection ("" = Base)
+        int lora_idx = 0;         // W110-C: engine runtime_lora_index_of(lora_adapter)
         bool bmtp_live = false;
         int64_t pending_input = 0;
         int emitted = 0;
@@ -11280,7 +11308,9 @@ private:
             }
             // A solo turn may have rebound the cartridge while we waited for the lease.
             if constexpr (requires { backend_.matches_lora_stack(job.req.lora_stack_id); }) {
-                if (!backend_.matches_lora_stack(job.req.lora_stack_id)) {
+                // W110-C: mixed resident cohorts swap the cartridge per decode step.
+                if (!opt_.mixed_resident_lora &&
+                    !backend_.matches_lora_stack(job.req.lora_stack_id)) {
                     finish_unadmitted_mailbox(job.mailbox, false, false, nullptr,
                                               job.coalesce_wait_ms, job.lora_cohort_counted, true);
                     scheduler_.finish_slot(slot);
@@ -11302,6 +11332,13 @@ private:
             s->banned_tok2 = job.req.banned_tok2;
             s->eos_id = job.req.eos_id;
             s->lora_cohort_counted = job.lora_cohort_counted;
+            // W110-C: effective cassette for per-step resident-LoRA selection.
+            s->lora_adapter = job.req.lora_adapter;
+            if (opt_.mixed_resident_lora) {
+                if constexpr (requires { backend_.runtime_lora_index(job.req.lora_adapter); }) {
+                    s->lora_idx = std::max(0, backend_.runtime_lora_index(job.req.lora_adapter));
+                }
+            }
             if (opt_.batch_hugepage_and_unlock && job.req.grammar_hooks.active()) {
                 s->grammar_hooks = std::move(job.req.grammar_hooks);
             }
@@ -11504,6 +11541,7 @@ private:
         if (s.req.live_monitor && s.req.live_turn_seq > 0) {
             s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, 0);
         }
+        select_prefill_lora(s); // W110-C: prefill this slot under its own cartridge
         try {
             backend_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
         } catch (const std::exception& e) {
@@ -11520,7 +11558,9 @@ private:
         s.prefill_done = true;
         s.decode_start_tp = now;
         s.suffix_len = n - 1;
-        s.mtp_suffix_len = 0;
+        // W110-C: isolated-DIG slots keep the prefill-populated MTP ring -> cursor = count - 1
+        // (draft_mtp_batch then attends the prompt's MTP rows; 0 made every draft context-free).
+        s.mtp_suffix_len = hf::nemochonk::w110c::post_prefill_mtp_suffix_len(slot_mtp_ring_active(), n);
         s.bmtp_live = slot_bmtp_allowed(s) && opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
         s.pending_input = s.req.prompt.back();
         // Zero-think request that entered in [THINK]: immediately queue close sequence.
@@ -11704,7 +11744,7 @@ private:
                 s.prefill_done = true;
                 s.decode_start_tp = now;
                 s.suffix_len = n - 1;
-                s.mtp_suffix_len = 0;
+                s.mtp_suffix_len = hf::nemochonk::w110c::post_prefill_mtp_suffix_len(slot_mtp_ring_active(), n);
                 s.bmtp_live = slot_bmtp_allowed(s) && opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
                 s.pending_input = s.req.prompt.back();
                 if (s.think_enabled && s.in_think && s.think_limit == 0 && !s.think_close_toks.empty()) {
@@ -11766,6 +11806,72 @@ private:
                    opt_.b4_persistent_batch, opt_.b4_persistent_bmtp) &&
                backend_supports_batch_slot_stop_tok() &&
                s.think_close_id >= 0;
+    }
+
+    // W110-C: isolated-DIG per-slot MTP ring mode (engine routes the prefill populate into the
+    // slot slice; the runner seeds mtp_suffix_len at the prompt tail instead of 0).
+    bool slot_mtp_ring_active() const noexcept {
+        if constexpr (requires { backend_.batch_mtp_slot_ring_active(); }) {
+            return backend_.batch_mtp_slot_ring_active();
+        } else {
+            return false;
+        }
+    }
+    // W110-C: mixed resident cohorts prefill each slot under its own cartridge (0 us pointer swap).
+    void select_prefill_lora(const ActiveSlot& s) {
+        if (!opt_.mixed_resident_lora) return;
+        if constexpr (requires { backend_.set_active_lora(std::string_view{}); }) {
+            backend_.set_active_lora(s.lora_adapter);
+        }
+    }
+    // W110-C: per-step resident-LoRA selection. Parks (for this tick) every slot whose rows would
+    // receive a foreign adapter, then makes the single remaining applying adapter active.
+    // Returns the filtered decode set.
+    std::vector<int> apply_step_lora_policy(const std::vector<int>& dec) {
+        if (!opt_.mixed_resident_lora || dec.empty()) return dec;
+        if constexpr (!requires { backend_.lora_phase_applies(std::string_view{}, int{}); } ||
+                      !requires { backend_.lora_gate_mask(std::string_view{}); } ||
+                      !requires { backend_.set_active_lora(std::string_view{}); }) {
+            return dec;
+        } else {
+            std::vector<hf::nemochonk::w110c::SlotLoraStep> step(dec.size());
+            std::vector<uint8_t> park(dec.size(), 0u);
+            for (size_t b = 0; b < dec.size(); ++b) {
+                const ActiveSlot& s = *active_[static_cast<size_t>(dec[b])];
+                const int phase = s.in_think ? 1 : (s.prefill_done ? 2 : 0);
+                step[b].slot = dec[b];
+                step[b].phase = phase;
+                step[b].lora_idx = s.lora_idx;
+                step[b].gate_mask = backend_.lora_gate_mask(s.lora_adapter);
+                step[b].applies = backend_.lora_phase_applies(s.lora_adapter, phase);
+            }
+            const auto choice = hf::nemochonk::w110c::choose_step_lora_adapter(
+                step.data(), static_cast<int>(dec.size()), park.data());
+            // Adapter to activate: the kept applying slot's cassette, else Base.
+            std::string chosen;
+            if (choice.distinct > 0) {
+                for (size_t b = 0; b < dec.size() && chosen.empty(); ++b) {
+                    if (step[b].applies && step[b].lora_idx == choice.chosen_idx) {
+                        chosen = active_[static_cast<size_t>(dec[b])]->lora_adapter;
+                    }
+                }
+            }
+            backend_.set_active_lora(chosen);
+            if (!choice.park_any) return dec;
+            std::vector<int> kept;
+            kept.reserve(dec.size());
+            for (size_t b = 0; b < dec.size(); ++b) {
+                if (!park[b]) kept.push_back(dec[b]);
+            }
+            return kept;
+        }
+    }
+    // W110-C: a spilled hot tier is re-armed once the runner drains (lease held, 0 active slots).
+    void rearm_hot_vram_on_drain() {
+        if (!opt_.rearm_hot_vram_on_drain) return;
+        if constexpr (requires { backend_.rearm_hot_vram_for_idle_batch(); }) {
+            backend_.rearm_hot_vram_for_idle_batch();
+        }
     }
 
     bool observe_slot_think_token(ActiveSlot& s, int64_t tok, bool is_forced) noexcept {
@@ -12234,6 +12340,11 @@ private:
         if (opt_.b4_studio_turbo && dec.size() > 1) {
             std::sort(dec.begin(), dec.end());
         }
+
+        // W110-C: per-step resident-LoRA selection for mixed :answer cohorts (may park slots
+        // whose rows would receive a foreign adapter for this tick).
+        dec = apply_step_lora_policy(dec);
+        if (dec.empty()) return false;
 
         const int B = static_cast<int>(dec.size());
         const int V = backend_.vocab_size();
@@ -12978,7 +13089,9 @@ private:
                 bool progress = service_slots();
                 if (admit_slots()) progress = true;
                 if (stop_.load(std::memory_order_acquire)) break;
-                if (opt_.batch_shared_cow_prefix) {
+                // W110-C: mixed resident cohorts disable shared-prefix CoW (a root prefilled
+                // under one cartridge's answer rows must not be reused under another).
+                if (opt_.batch_shared_cow_prefix && !opt_.mixed_resident_lora) {
                     while (!stop_.load(std::memory_order_acquire) && process_prefill_batch_cow()) {
                         progress = true;
                     }
@@ -13007,6 +13120,7 @@ private:
             backend_.invalidate_live_exact();
             try {
                 backend_.reset_sequence();
+                rearm_hot_vram_on_drain(); // W110-C: sticky hot-VRAM re-arm once the runner drains
             } catch (const std::exception&) {
                 // Record transient failure via circuit breaker; NEVER permanently kill the runner.
                 backend_.record_batch_failure();
@@ -13511,6 +13625,7 @@ private:
     bool step0_empty_eos_guard_enabled_ = true;  // Wave-109 Track D: NEFON_STEP0_EMPTY_EOS_GUARD
     auto_route::MemCardIndex memcard_index_;
     bool b4_allow_shared_lora_enabled_ = false; // W108-E (P0-3): NEFON_B4_ALLOW_SHARED_LORA
+    bool b4_mixed_resident_lora_enabled_ = false; // W110-C: NEFON_B4_MIXED_RESIDENT_LORA (per-step adapter)
 };
 
 } // namespace nemochonk

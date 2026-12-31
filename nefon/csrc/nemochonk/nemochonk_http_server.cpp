@@ -3117,7 +3117,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       hetero_solo_bypass_enabled_(perf_audit::parse_bool_env(hf::env::get("NEFON_HETERO_SOLO_BYPASS"))),
       hetero_solo_bypass_coalescer_(hetero_runner_enabled_ && hetero_solo_bypass_enabled_
           ? auto_route::parse_int_clamped(hf::env::get("NEFON_HETERO_SOLO_BYPASS_COALESCE_US"),
-                                         0, 0, kMaxSoloBypassCoalesceUs)
+                                         kDefaultSoloBypassCoalesceUs, 0, kMaxSoloBypassCoalesceUs)
           : 0),
       reasoning_restore_cache_enabled_(turn_anchor::reasoning_restore_cache_env_enabled())
 {
@@ -3221,6 +3221,12 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     engine_.set_chat_phase_token_ids(tok_.inst_open_id(), tok_.inst_close_id(), tok_.eos_token_id());
     engine_.set_lora_tool_calls_id(tok_.tool_calls_id());
     b4_allow_shared_lora_enabled_ = parse_b4_allow_shared_lora_env();
+    if (const char* w110_mixed = hf::env::get("NEFON_B4_MIXED_RESIDENT_LORA");
+        w110_mixed && w110_mixed[0] != '\0') {
+        b4_mixed_resident_lora_enabled_ = perf_audit::parse_bool_env(w110_mixed);
+    } else {
+        b4_mixed_resident_lora_enabled_ = hf::nemochonk::w110c::kDefaultB4MixedResidentLora;
+    }
     lora_auto_route_enabled_ = auto_route::parse_bool_flag(hf::env::get("NEFON_LORA_AUTO_ROUTE"), false);
     if (const char* mc_path = hf::env::get("NEFON_MEMCARD_INDEX_PATH"); mc_path && mc_path[0] != '\0') {
         memcard_index_path_ = mc_path;
@@ -4239,6 +4245,37 @@ struct ServerHeteroBackend {
         return expected == batch_unlock::make_canonical_lora_stack_id(cur.name, static_cast<int>(cur.phase));
     }
 
+    // Wave-110 C: isolated-DIG per-slot MTP ring (post-prefill cursor != 0), sticky re-arm on
+    // runner drain, and per-step resident-LoRA selection for mixed :answer cohorts.
+    bool batch_mtp_slot_ring_active() const noexcept { return owner_engine().batch_mtp_slot_ring_active(); }
+    void rearm_hot_vram_for_idle_batch() {
+        auto& e = owner_engine();
+        if (!hf::nemochonk::w110c::should_rearm_on_runner_drain(
+                e.hot_vram_rearm_pending(), false, /*env_enabled=*/true)) {
+            return;
+        }
+        const int cap = e.slot_hot_vram_cap();
+        if (cap >= 2) (void)e.try_rearm_hot_vram_for_batch(static_cast<size_t>(cap));
+    }
+    bool lora_hot_resident(std::string_view name) const {
+        const std::string n(name);
+        return owner_engine().runtime_lora_hot_resident(n);
+    }
+    int runtime_lora_index(std::string_view name) const {
+        return owner_engine().runtime_lora_index_of(std::string(name));
+    }
+    bool lora_phase_applies(std::string_view name, int phase) const noexcept {
+        return owner_engine().runtime_lora_phase_applies(std::string(name), phase);
+    }
+    int lora_gate_mask(std::string_view name) const noexcept {
+        return owner_engine().runtime_lora_gate_mask(std::string(name));
+    }
+    void set_active_lora(std::string_view name) {
+        if (!owner_engine().set_active_runtime_lora(std::string(name), -1)) {
+            throw std::runtime_error("NemoChonkHttpServer: set_active_runtime_lora failed for '" +
+                                     std::string(name) + "'");
+        }
+    }
     void get_greedy_bans(int32_t& out_a, int32_t& out_b) const noexcept {
         out_a = owner_engine().greedy_banned_token();
         out_b = owner_engine().greedy_banned_token2();
@@ -4503,6 +4540,14 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.b4_persistent_bmtp = b4_persistent_bmtp_gate_active(
             hetero_studio_batch_enabled_, b4_studio_turbo_enabled_,
             b4_persistent_batch_enabled_, b4_persistent_bmtp_enabled_);
+        // W110-C: mixed hot-pool-resident :answer cohorts + sticky hot-VRAM re-arm on drain.
+        opt.mixed_resident_lora = b4_mixed_resident_lora_enabled_;
+        if (const char* w110_rearm = hf::env::get("NEFON_W49A_REARM_ON_DRAIN");
+            w110_rearm && w110_rearm[0] != '\0') {
+            opt.rearm_hot_vram_on_drain = perf_audit::parse_bool_env(w110_rearm);
+        } else {
+            opt.rearm_hot_vram_on_drain = hf::nemochonk::w110c::kDefaultRearmOnDrain;
+        }
         if (opt.slot_cap < 2) return nullptr;
         hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
         hetero_runner_->start();
@@ -4608,10 +4653,18 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         req_lora_stack_id = batch_unlock::make_canonical_lora_stack_id(eff_adapter, eff_phase);
         bool cohort_locked = false;
         std::string cohort_stack_id;
+        // Wave-110 C: NEFON_B4_MIXED_RESIDENT_LORA=1 admits a divergent cassette when both it
+        // and the currently active one are hot-pool resident (0 us pointer swap); the runner
+        // then selects the adapter per decode step from the rows that actually apply LoRA.
+        const bool mixed_resident_lora =
+            b4_mixed_resident_lora_enabled_ && params.lora_phase_override < 0 &&
+            engine_.runtime_lora_index_of(params.lora_adapter) > 0 &&
+            engine_.runtime_lora_hot_resident(params.lora_adapter) &&
+            engine_.runtime_lora_hot_resident(cur_lora.name);
         if (shared_lora_cohort_on) {
             // Fail closed to solo if the request needs a different LoRA adapter than what is
             // currently loaded on the GPU (never swap GPU LoRA weights mid-batch!).
-            if (!params.lora_adapter.empty() &&
+            if (!params.lora_adapter.empty() && !mixed_resident_lora &&
                 (params.lora_adapter != cur_lora.name ||
                  (params.lora_phase_override >= 0 &&
                   params.lora_phase_override != static_cast<int>(cur_lora.phase)))) {
@@ -4634,7 +4687,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             /*allow_advisory_cache_breakpoints=*/b4_studio_turbo_enabled_,
             /*batch_unlock_enabled=*/batch_hugepage_and_unlock_enabled_,
             req_lora_stack_id,
-            cohort_locked,
+            cohort_locked && !mixed_resident_lora,
             cohort_stack_id,
             /*b4_persistent_batch=*/allow_persistent_b4,
             /*allow_shared_lora=*/b4_allow_shared_lora_enabled_);
@@ -4738,6 +4791,9 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (shared_lora_cohort_on) {
         req.lora_stack_id = req_lora_stack_id;
     }
+    // Wave-110 C: effective cassette for per-step resident-LoRA selection ("" = Base).
+    req.lora_adapter = params.lora_adapter.empty() ? engine_.active_runtime_lora_snapshot().name
+                                                    : params.lora_adapter;
     if (batch_hugepage_and_unlock_enabled_) {
         if (params.response_format.active() && constrained_grammar_enabled()) {
             auto rag = std::make_shared<ReasoningAwareGrammar>();
@@ -6231,11 +6287,31 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             params.stop_sequences)) {
         int64_t alt = -1;
         const int32_t eos32 = static_cast<int32_t>(tok_.eos_token_id());
+        const bool suppress_think =
+            step0_empty_eos_suppresses_think(params.effective_reasoning_effort);
+        const int64_t think_open_tok = tok_.think_open_id();
+        const int64_t think_close_tok = tok_.think_close_id();
+        auto is_suppressed_think = [&](int64_t t) noexcept -> bool {
+            if (!suppress_think) return false;
+            return (think_open_tok >= 0 && t == think_open_tok) ||
+                   (think_close_tok >= 0 && t == think_close_tok);
+        };
         if ((got_prefill_logits || live_exact_reuse) && prefill_host_logits != nullptr) {
+            auto eos_params = params;
+            if (eos32 >= 0 && eos32 < V) eos_params.logit_bias[eos32] = -1.0e9f;
+            if (suppress_think) {
+                if (think_open_tok >= 0 && think_open_tok < V) {
+                    eos_params.logit_bias[static_cast<int32_t>(think_open_tok)] = -1.0e9f;
+                }
+                if (think_close_tok >= 0 && think_close_tok < V) {
+                    eos_params.logit_bias[static_cast<int32_t>(think_close_tok)] = -1.0e9f;
+                }
+            }
             alt = static_cast<int64_t>(sample_logits(
-                prefill_host_logits, V, params, res.gen_ids, rng_state,
-                eos32, banned_tok));
-            if (alt >= 0 && alt != tok_.eos_token_id() && !tok_.is_stop_token(alt)) {
+                prefill_host_logits, V, eos_params, res.gen_ids, rng_state,
+                banned_tok, banned_tok2));
+            if (alt >= 0 && alt != tok_.eos_token_id() && !tok_.is_stop_token(alt) &&
+                !is_suppressed_think(alt)) {
                 next_tok = alt;
                 capture_pending_logprob(next_tok, prefill_host_logits);
             }
@@ -6249,13 +6325,16 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 eos_bias_vals.assign(
                     sp_eos.logit_bias_vals, sp_eos.logit_bias_vals + sp_eos.num_logit_bias);
             }
-            eos_bias_ids.push_back(eos32);
-            eos_bias_vals.push_back(-1.0e9f);
+            append_step0_empty_eos_biases(
+                eos32, params.effective_reasoning_effort,
+                think_open_tok, think_close_tok, V,
+                eos_bias_ids, eos_bias_vals);
             sp_eos.logit_bias_ids = eos_bias_ids.data();
             sp_eos.logit_bias_vals = eos_bias_vals.data();
             sp_eos.num_logit_bias = static_cast<int>(eos_bias_ids.size());
             alt = static_cast<int64_t>(engine_.sample_last_logits_gpu(sp_eos));
-            if (alt >= 0 && alt != tok_.eos_token_id() && !tok_.is_stop_token(alt)) {
+            if (alt >= 0 && alt != tok_.eos_token_id() && !tok_.is_stop_token(alt) &&
+                !is_suppressed_think(alt)) {
                 next_tok = alt;
             }
         }
@@ -6793,7 +6872,27 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     if (think_loop_guard.check(think_tail)) {
                         const char* suf = content_loop_trigger_suffix(think_loop_guard.last_trigger);
                         think_loop_reason = std::string("think_loop:") + (suf && suf[0] ? suf : "exact");
-                        if (engine_.gdp_spectral_anchor_enabled() && !think_loop_anchor_tried &&
+                        // Wave-110 live catch (Local-Pi #6/#3b): pure 1-token direct streaks
+                        // ("will will...", "relevant relevant...") ignore spectral_anchor damping;
+                        // skip the futile retry and force-close [THINK] immediately.
+                        bool pure_1tok_streak = false;
+                        if (think_tail.size() >= 24) {
+                            const size_t n = think_tail.size();
+                            for (size_t p = 2; p <= 16 && p * 8 <= n; ++p) {
+                                bool all_eq = true;
+                                for (size_t k = 1; k < 8; ++k) {
+                                    if (think_tail.compare(n - p, p, think_tail, n - (k + 1) * p, p) != 0) {
+                                        all_eq = false;
+                                        break;
+                                    }
+                                }
+                                if (all_eq) {
+                                    pure_1tok_streak = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!pure_1tok_streak && engine_.gdp_spectral_anchor_enabled() && !think_loop_anchor_tried &&
                             engine_.arm_gdp_spectral_anchor(engine_.gdp_spectral_anchor_pulse_steps())) {
                             think_loop_anchor_tried = true;
                             think_loop_guard.reset();
@@ -7417,6 +7516,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         if (think_loop_force_close && think_budget.in_think) {
             think_loop_force_close = false;
             res.recovered_loop = true;
+            if (persistent_enabled) {
+                persistent_ctrl.disable_for_turn("think_loop_recovered");
+            }
             think_budget.ensure_early_close_tokens(tok_);
             const std::vector<int64_t>* extra = force_tool.consume_for_think_close();
             const size_t gen_before = res.gen_ids.size();
@@ -12413,6 +12515,9 @@ void NemoChonkHttpServer::run() {
             }},
             {"has_mtp", engine_.has_mtp()},
             {"kv_mirror_rows", engine_.kv_mirror_rows()},
+            // Wave-110 Track D: live proof whether solo decode inside B=4 actually runs on the VRAM KV mirror.
+            {"kv_mirror_active", engine_.kv_mirror_active()},
+            {"kv_mirror_step_blocker", engine_.kv_mirror_step_blocker()},
             {"v4_allow_macro", engine_.v4_allow_macro()},
             {"v4_macro_rtr_ro_enabled", engine_.v4_macro_rtr_ro_enabled()},
             {"v4_macro_rtr_ro_active", engine_.v4_macro_rtr_ro_active()},

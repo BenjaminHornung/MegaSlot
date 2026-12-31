@@ -76,6 +76,9 @@ inline constexpr size_t align_down_256(size_t n) noexcept {
 // ---------------------------------------------------------------------------
 struct HsrSnapshotSlicePlan {
     bool   valid             = false;
+    // Wave-110: true when the slice lives in caller-owned host memory (plan_host_gdp_snapshot) because
+    // d_shared_big_ is too small for the VRAM tail slice. Offsets then index the host buffer.
+    bool   host_backed       = false;
     size_t slice_offset      = 0;
     size_t ssm_offset        = 0;
     size_t ssm_bytes         = 0;
@@ -133,6 +136,52 @@ inline constexpr HsrSnapshotSlicePlan plan_shared_big_gdp_snapshot_slice(
         p.v4_ssm_bytes = v4_ssm_bytes;
         p.v4_conv_offset = p.v4_ssm_offset + v4_ssm_aligned;
         p.v4_conv_bytes = v4_conv_bytes;
+    }
+    p.total_slice_bytes = total;
+    return p;
+}
+
+// Wave-110 Track D: host-memory fallback for the same [ssm | conv | optional v4_ssm | optional v4_conv]
+// snapshot when d_shared_big_ cannot host the VRAM tail slice. With NEFON_DSA_STREAM_KEY_BLOCK=65536 and
+// chunk=1024 the pool is only 56 MiB (16 MiB above d_idx_scores_), i.e. below the 144 MiB floor, and
+// d_scratch_bf16_ is the live EXL3/MoE workspace of the peek's own forward passes, so no VRAM alias is
+// safe. Offsets index a caller-owned host buffer: 0 B VRAM and disjoint from every GPU scratch alias.
+inline constexpr HsrSnapshotSlicePlan plan_host_gdp_snapshot(
+    size_t ssm_bytes,
+    size_t conv_bytes,
+    size_t v4_ssm_bytes = 0,
+    size_t v4_conv_bytes = 0) noexcept
+{
+    HsrSnapshotSlicePlan p{};
+    if (ssm_bytes == 0 || conv_bytes == 0) return p;
+    if ((v4_ssm_bytes == 0) != (v4_conv_bytes == 0)) return p;
+    constexpr size_t kMaxSz = ~size_t(0);
+    if (ssm_bytes > kMaxSz - 255ULL || conv_bytes > kMaxSz - 255ULL ||
+        v4_ssm_bytes > kMaxSz - 255ULL || v4_conv_bytes > kMaxSz - 255ULL) {
+        return p;
+    }
+    const size_t ssm_aligned = align_up_256(ssm_bytes);
+    const size_t conv_aligned = align_up_256(conv_bytes);
+    const size_t v4_ssm_aligned = (v4_ssm_bytes > 0) ? align_up_256(v4_ssm_bytes) : 0ULL;
+    const size_t v4_conv_aligned = (v4_conv_bytes > 0) ? align_up_256(v4_conv_bytes) : 0ULL;
+    if (ssm_aligned > kMaxSz - conv_aligned) return p;
+    size_t total = ssm_aligned + conv_aligned;
+    if (v4_ssm_aligned > kMaxSz - total) return p;
+    total += v4_ssm_aligned;
+    if (v4_conv_aligned > kMaxSz - total) return p;
+    total += v4_conv_aligned;
+    p.valid        = true;
+    p.host_backed  = true;
+    p.slice_offset = 0;
+    p.ssm_offset   = 0;
+    p.ssm_bytes    = ssm_bytes;
+    p.conv_offset  = ssm_aligned;
+    p.conv_bytes   = conv_bytes;
+    if (v4_ssm_bytes > 0) {
+        p.v4_ssm_offset = p.conv_offset + conv_aligned;
+        p.v4_ssm_bytes  = v4_ssm_bytes;
+        p.v4_conv_offset = p.v4_ssm_offset + v4_ssm_aligned;
+        p.v4_conv_bytes  = v4_conv_bytes;
     }
     p.total_slice_bytes = total;
     return p;

@@ -65,6 +65,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_v4_prefix_cache.hpp"
 #include "nemochonk_v4_tail_snap_align.hpp"
 #include "nemochonk_linear_kv_stage.hpp" // Wave-109 Track D: double-buffered linear pinned-bounce KV staging
+#include "nemochonk_linear_idx_stage.hpp" // Wave-110 Track D: double-buffered linear pinned-bounce INT4 idx staging
 #include "nemochonk_batch_unlock_policy.hpp"
 #include "nemochonk_agentic_ttft.hpp"
 #include "nemochonk_schnellspur.hpp"
@@ -101,6 +102,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_bp_ctc.hpp"              // Wave-100 T2: opt-in Tri-Stage BP-CTC counterfactual </think> probe
 #include "nemochonk_ak5_gdp3_ring.hpp"       // Wave-97 T1: opt-in AK5 4-slot Host-RAM GDP3 loop-excision snapshot ring
 #include "nemochonk_pro7_ipc_client.hpp"   // Wave-98 T2: opt-in Pro VII 16 GiB HBM2 Phase-B POSIX shm IPC client
+#include "nemochonk_w110b_v4_seg_graphs.hpp" // Wave-110B: V4 Segmented XTX HIP Graphs planner, eligibility, & keys
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -1900,6 +1902,20 @@ public:
     const std::vector<std::string>& runtime_lora_names() const noexcept { return runtime_lora_names_; }
     const std::vector<LoRAPhaseGate>& runtime_lora_phase_gates() const noexcept { return runtime_lora_phase_gates_; }
     LoRAPhaseGate runtime_lora_phase_gate(const std::string& name) const noexcept;
+    // Wave-110 C: per-step resident-LoRA selection for mixed :answer B=4 cohorts.
+    // runtime_lora_index_of("") == 0 (Base); unknown names -> -1.
+    int runtime_lora_index_of(const std::string& name) const;
+    bool runtime_lora_hot_resident(const std::string& name) const;
+    // True when rows of a slot using `name` would carry LoRA at `phase` (0/1/2).
+    bool runtime_lora_phase_applies(const std::string& name, int phase) const noexcept;
+    // lora_phase_gate_bitmask() of `name`'s gate (0 for Base): bit p set = LoRA applies at phase p.
+    int runtime_lora_gate_mask(const std::string& name) const noexcept;
+    // Wave-110 C: isolated-DIG per-slot MTP ring mode (post-prefill cursor != 0) and sticky re-arm.
+    bool batch_mtp_slot_ring_active() const noexcept {
+        return batch_mtp_isolated_ && dig_mtp_active() && batch_mtp_slots_.mtp_slice_cap() > 0;
+    }
+    int batch_mtp_slice_cap() const noexcept { return batch_mtp_slots_.mtp_slice_cap(); }
+    bool hot_vram_rearm_pending() const noexcept { return hot_vram_rearm_pending_; }
     size_t runtime_lora_vram_bytes() const noexcept { return runtime_lora_vram_bytes_; }
     // Wave-95 (Invention AH): Zero-QKV cartridge hot-swap KV preservation (default OFF).
     bool zero_qkv_kv_preserve_enabled() const noexcept { return zero_qkv_policy_.enabled; }
@@ -2783,6 +2799,11 @@ public:
     uint64_t v4_macro_r2_skipped_nongraph() const noexcept { return verify_macro_r2_skipped_nongraph_.load(std::memory_order_relaxed); }
     uint64_t v4_macro_r2_batch_steps() const noexcept { return verify_macro_r2_batch_steps_.load(std::memory_order_relaxed); }
     int kv_mirror_rows() const noexcept { return kv_mirror_.rows(); }
+    // Wave-110 Track D: live proof whether solo decode actually runs on the VRAM KV mirror.
+    bool kv_mirror_active() const noexcept { return kv_mirror_.active(); }
+    const char* kv_mirror_step_blocker() const noexcept {
+        return KvScratchMirror::step_blocker_name(kv_mirror_last_step_blocker_);
+    }
     float mtp_rwf_w() const noexcept { return mtp_rwf_w_; }
     float wiener_alpha() const noexcept { return wiener_alpha_; }
     int gdp_wy_committed_idx() const noexcept { return gdp_wy_host_committed_idx_; }
@@ -3928,6 +3949,15 @@ private:
     void commit_dfly21_verify_row(int row) noexcept;
     int draft_dfly21(int64_t last_token, int max_k, std::vector<int64_t>& out_draft_ids);
     void run_seg8m_graphed(int seg_idx, int M, int past_len, bool save_spec_hist);
+    void run_seg8m_single_gdp_graphed(int b, int M, int past_len, bool save_spec_hist);
+    bool try_run_dsa_block_pro7_segmented_graphed(
+        int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
+        const float* next_r1, const float* next_nw1, float* next_out1,
+        const float* next_r2, const float* next_nw2, float* next_out2,
+        bool dsa_use_dpos, bool dsa_read_only,
+        v4_nested::M2FfnMode v4_ffn_override,
+        int v4_capture_routes_slot, int v4_reuse_routes_slot,
+        int v4_speed_pair_slot, int v4_speed_role);
     uint32_t compute_superbatch_lora_mask(int M_wide, int S) const noexcept;
     void run_prefill_gdp_segment_graphed(
         int start_b, int end_b, int batch_m, int S, int past_len, bool is_superbatch);
@@ -4452,6 +4482,10 @@ private:
         cur_pos_atomic_.store(p, std::memory_order_relaxed);
     }
     int mtp_kv_pos_ = 0;
+    // Wave-110 C: when >0, populate_mtp_kv_batch() writes the prefill's MTP KV/IdxK rows into
+    // the isolated-DIG slot ring [base, base + cap) instead of the solo ring layout (pos % mtp_kv_cap_).
+    int mtp_populate_slice_base_ = 0;
+    int mtp_populate_slice_cap_ = 0;
     int mtp_dig_window_ = 0;
     int mtp_dig_sink_ = 0;
     int mtp_idx_cap_ = 0;
@@ -4645,6 +4679,8 @@ private:
     KvScratchMirror kv_mirror_;
     int kv_mirror_keep_rows_ = 0;
     bool kv_mirror_solo_b4_ = false;
+    // Wave-110 Track D: last reason the VRAM KV mirror was refused for a pass (/health telemetry).
+    KvScratchMirror::StepBlocker kv_mirror_last_step_blocker_ = KvScratchMirror::StepBlocker::Disabled;
     uint8_t* d_kv_mirror_extra_ = nullptr;
     uint8_t* dsa_kv_layer_dev(int qo) const noexcept {
         return kv_mirror_.active() ? kv_mirror_.layer(qo) : d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_;
@@ -4891,6 +4927,8 @@ private:
     bool                  prefill_gpu_pinned_kv_gather_fallback_logged_ = false;
     bool                  prefill_linear_kv_stage_ = true;       // Wave-109 Track D: NEFON_PREFILL_LINEAR_KV_STAGE (default 1)
     bool                  prefill_linear_kv_stage_logged_ = false;
+    bool                  prefill_linear_idx_stage_ = true;       // Wave-110 Track D: NEFON_PREFILL_LINEAR_IDX_STAGE (default 1)
+    bool                  prefill_linear_idx_stage_logged_ = false;
     // Wave-108H: Long-Context Zero-Collapse state (0 B extra VRAM).
     bool                  w49a_native_pin_coexist_ = true;
     bool                  p1c_auto_hot_alias_with_remirror_ = true;
@@ -5952,6 +5990,14 @@ private:
     float*                                      h_hsr_snap_trunk_hid_ = nullptr;
     size_t                                      hsr_snap_trunk_hid_elems_ = 0;
     bool                                        hsr_snap_trunk_hid_valid_ = false;
+    // Wave-110 Track D: host-memory GDP3 snapshot vectors (0 B VRAM, reused across peeks) for the
+    // tool-peek / BP-CTC fallback when d_shared_big_ is too small for the VRAM tail slice.
+    std::vector<float>                         h_hsr_snap_ssm_;
+    std::vector<float>                         h_hsr_snap_conv_;
+    std::vector<float>                         h_hsr_snap_v4_ssm_;
+    std::vector<float>                         h_hsr_snap_v4_conv_;
+    bool hsr_snapshot_gdp_to_host(const hf::nemochonk::hsr::HsrSnapshotSlicePlan& plan, int slot) noexcept;
+    bool hsr_restore_gdp_from_host(const hf::nemochonk::hsr::HsrSnapshotSlicePlan& plan, int slot) noexcept;
     float*                                      h_hsr_last_q_ = nullptr;
     int                                         hsr_last_q_dim_ = 0;
     bool                                        hsr_last_q_valid_ = false;
@@ -6000,6 +6046,7 @@ private:
     bool                                                  pro7_prefill_dsa_offload_enabled_ = false;
     bool                                                  pro7_rolm_lend_rpc_enabled_ = false;
     bool                                                  pro7_box64_enabled_ = false;
+    bool                                                  pro7_pipeline_append_query_ = true;
     bool                                                  pro7_needs_reconnect_ = false;
     // Wave-109-F: Reusable ~272 KiB pinned host staging slab (0 B GPU VRAM) eliminating
     // synchronous unpinned host-bounce staging on every Pro VII decode D2H/H2D transfer.
@@ -6700,6 +6747,8 @@ private:
         bool has_decensor = false;
         bool decensor_in_think = false;
         bool v4_enabled = false;
+        bool v4_active_here = false;
+        bool in_v4_macro_r2 = false;
         uint64_t decensor_hi = 0;
         uint64_t decensor_lo = 0;
         uint64_t v4_class_hi = 0;
@@ -6715,7 +6764,7 @@ private:
     };
     struct Seg8mV4PairGraphKey {
         int pair_slot = -1;   // 0..7
-        int stage = -1;       // 0=Gdp1, 1=Mid(P+K1+Gdp2), 2=Post(K2+NextRead)
+        int stage = -1;       // 0=Gdp1, 1=Mid(P+K1+Gdp2), 2=Post(K2+NextRead), 13=Fused c2_r3+Gdp3
         int M = 0;
         bool save_spec_hist = false;
         int m2_ffn_mode = 0;
@@ -6736,16 +6785,48 @@ private:
         int eff_k_micro = 2;
         bool restore_rows = false;
         bool v4_lc_use_silu = false;
+        // Wave-110B: complete V4 dynamic state in pair graph key (zero cross-request poisoning)
+        float v4_gate_tau = -1.0f;
+        float v4_halt_tau = 0.0f;
+        float v4_micro_skip_tau = 0.0f;
+        bool v4_speed_pair_ok = false;
+        bool v4_tau0_fast = false;
+        int v4_pair_mall_cache = 0;
+        bool c2_r3_fused = false;
+        bool ps0_gate_folded = false;
+        bool v4_w80_fused = false;
+        bool v4_w84_fused_m4 = false;
+        bool v4_bank_bf16 = false;
         bool operator==(const Seg8mV4PairGraphKey&) const = default;
     };
     struct Seg8mV4PairGraphEntry {
         Seg8mV4PairGraphKey key{};
         cudaGraphExec_t exec = nullptr;
     };
+    struct Seg8mDsaPreGraphEntry {
+        w110b_v4_seg::V4SegDsaPreGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+    };
+    struct Seg8mDsaPostGraphEntry {
+        w110b_v4_seg::V4SegDsaPostGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+    };
+    struct Seg8mTailGraphEntry {
+        w110b_v4_seg::V4SegTailGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+    };
     bool seg8m_graphs_enabled_ = false;
+    bool v4_seg_graphs_enabled_ = false;
+    bool seg8m_dsa_pro7_graph_active_ = false;
+    bool seg8m_v4_active_here_ = false;
     std::vector<Seg8mBlockRange> seg8m_ranges_;
     std::vector<Seg8mGraphEntry> seg8m_graph_cache_;
+    std::vector<Seg8mGraphEntry> seg8m_single_gdp_graph_cache_;
     std::vector<Seg8mV4PairGraphEntry> seg8m_v4_pair_graph_cache_;
+    std::vector<Seg8mDsaPreGraphEntry> seg8m_dsa_pre_graph_cache_;
+    std::vector<Seg8mDsaPostGraphEntry> seg8m_dsa_post_graph_cache_;
+    std::vector<Seg8mTailGraphEntry> seg8m_tail_graph_cache_;
+    w110b_v4_seg::V4SegInvalidationSnapshot seg8m_inval_snap_{};
     int seg8m_lora_variant_ = -1;
     bool seg8m_has_think_ptr_ = false;
     Hash128 seg8m_v4_class_hash_{};
@@ -6753,6 +6834,14 @@ private:
     uint64_t seg8m_launches_ = 0;
     int seg8m_v4_pair_captured_ = 0;
     uint64_t seg8m_v4_pair_launches_ = 0;
+    int seg8m_single_gdp_captured_ = 0;
+    uint64_t seg8m_single_gdp_launches_ = 0;
+    int seg8m_dsa_pre_captured_ = 0;
+    uint64_t seg8m_dsa_pre_launches_ = 0;
+    int seg8m_dsa_post_captured_ = 0;
+    uint64_t seg8m_dsa_post_launches_ = 0;
+    int seg8m_tail_captured_ = 0;
+    uint64_t seg8m_tail_launches_ = 0;
     bool sb_second_chunk_ready_ = false;
 
     // ---- W31B-3C: Opt-in BF16 QKV output from gdp_4out -> gdp_wy_fused_conv_gates_c16_bf16 (default OFF) ----

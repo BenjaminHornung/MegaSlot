@@ -1011,6 +1011,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-23: speculative MTP draft steps per slot inside B=2..4 continuous batching (default 0, clamped [0, 3])"),
         detail::mk_bool("NEFON_BATCH_MTP_ISOLATED", "0",
                         "Wave-82 B3: fail-closed per-slot Batch-MTP/DIG-MTP state isolation, wrap-safe ring cursors, staggered EOS reset, and no silent K reduction (default 0)"),
+        detail::mk_bool("NEFON_B4_MTP_SLOT_RING_PREFILL", "1",
+                        "W110-C: route the isolated-DIG slot prefill MTP KV/IdxK populate into the slot's ring slice and seed the post-prefill MTP cursor at the prompt tail so Batch-MTP drafts attend the prompt context (default 1; 0 restores context-free drafting)"),
         detail::mk_bool("NEFON_PAGEABLE_TILED_GATHER", "1",
                         "Wave-23: zero-VRAM tiled union sparse-gather for 8M 128K+ prefill (default 1)"),
         // ---- Wave-29: StrideKV / StrideMTP-ZeroPCIe, CG-ASS, DeepConf-CB4, decode graph & gdp_4out ----
@@ -1067,6 +1069,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-30C: keep fast 32-kernel fused GDP ring for single-stream decode while using WY shadow alias only for Batch-MTP (default 0)"),
         detail::mk_bool("NEFON_8M_SEGMENT_GRAPHS", "1",
                         "Wave-31/49A: per-segment HIP graph capture/replay for contiguous GDP+MoE blocks between DSA layers on 8M pageable (default 1; 0=rollback)"),
+        detail::mk_bool("NEFON_V4_SEGMENT_GRAPHS", "1",
+                        "Wave-110B: per-segment XTX HIP graphs for V4 decode (M=1) and verify (M=2..8) across Pro VII >HOT and 8M pageable (non-pair GDP segments, V4 pair stages w/ fused c2_r3, Pre/Post-Pro7 DSA graphs, and LM-head tail; default 1 when NEFON_8M_SEGMENT_GRAPHS=1, 0=rollback)"),
         detail::mk_int("NEFON_8M_CPU_SPIN_US", "200", 0, 2000,
                        "Wave-49A: spin-wait window in microseconds for persistent 8M CPU MQA/gather worker pool before CV sleep (default 200, clamp [0, 2000])"),
         detail::mk_int("NEFON_8M_HOT_VRAM_TIER_TOKENS", "0", 0, 2097152,
@@ -1237,6 +1241,10 @@ inline const std::vector<Spec>& registry() {
                         "W108-E (P0-1): suppress Slot-2 :answer LoRAs during prefill so Base and all :answer cartridges keep 100% Base prefill fast paths, bit-identical prefill KV/GDP, shared prefix cache hashes, and zero-wipe hot-swaps while still applying :answer LoRA on generated ph=2 decode tokens (default 0)"),
         detail::mk_bool("NEFON_B4_ALLOW_SHARED_LORA", "0",
                         "W108-E (P0-3): allow B=2..4 HeteroStreamBatchRunner cohorts sharing an identical canonical runtime LoRA stack ID without requiring NEFON_BATCH_HUGEPAGE_AND_UNLOCK=1; divergent LoRA/Base mixes fail closed to solo (default 0)"),
+        detail::mk_bool("NEFON_B4_MIXED_RESIDENT_LORA", "0",
+                        "W110-C: admit B=2..4 cohorts whose hot-pool-resident :answer cassettes differ and select the active slot-2 table per decode step from the rows that apply LoRA (parking conflicting slots for that tick; default 0 = fail closed to solo on divergent_lora_stack)"),
+        detail::mk_bool("NEFON_W49A_REARM_ON_DRAIN", "1",
+                        "W110-C: re-arm a spilled W49A Hot-VRAM tier when the heterogeneous runner drains idle (the deferred re-arm stays pending across non-fitting requests; default 1, 0 = admission-time only)"),
         detail::mk_bool("NEFON_V4_SPEED_BRIDGES", "0",
                         "Wave-58: opt-in V4 same-step Commit/Ghost speed bridges (PreBlock2Gate + LC-DMoE + CD-DAB; default 0)"),
         detail::mk_str("NEFON_V4_PRE_BLOCK2_GATE_PATH", "", nullptr,
@@ -1341,8 +1349,8 @@ inline const std::vector<Spec>& registry() {
                         "Sprint-1B Part 3: fuse Opus-K3 fused_norm_wht straight to prequantized INT8 and feed exl3_linear_clamped_relu2_wht128_prequant_i8 at shexp_w1/dense_w1 prefill (0 B extra VRAM, exact fallback when ineligible; default 0)"),
         detail::mk_bool("NEFON_HETERO_BATCH_RUNNER", "0",
                         "Wave-48B: opt-in heterogeneous batch runner (mixed prefill/decode slots in one step; default 0)"),
-        detail::mk_int("NEFON_HETERO_SOLO_BYPASS_COALESCE_US", "0", 0, 1500,
-                       "Wait for another generation before solo bypass (microseconds, zero disables)"),
+        detail::mk_int("NEFON_HETERO_SOLO_BYPASS_COALESCE_US", "6000", 0, 8000,
+                       "Wait for another generation before solo bypass (microseconds; W110-C default 6000 so four staggered arrivals coalesce, zero disables)"),
         detail::mk_bool("NEFON_HETERO_SOLO_BYPASS", "0",
                         "Skip both batching queues for a lone generation request when the heterogeneous runner is idle"),
         detail::mk_bool("NEFON_HETERO_STUDIO_BATCH", "0",
@@ -1440,6 +1448,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-108-A: opt-in long-context Prefill NoPE-DSA offload (past_len >= 32768) to Radeon Pro VII HBM2 via sub_m=8 tiled DsaPrefillChunk (default 0)"),
         detail::mk_bool("NEFON_PRO7_ROLM_LEND_RPC", "0",
                         "Wave-108-A: opt-in zero-indexer-scan ROLM V4 Pass-2 (DsaDecodeRolmR2=9 + kPro7FlagStashTopk) and LEND donor qo=7 far-query fast-path on Pro VII HBM2 (default 0)"),
+        detail::mk_bool("NEFON_PRO7_PIPELINE_APPEND_QUERY", "1",
+                        "Wave-110B: pipeline Pro VII AppendKvChunk + DsaDecodeStep back-to-back on the FIFO SPSC command ring (2 in-flight, eliminates 8 OCuLink RTTs/round; default 1, 0=sync rollback)"),
         detail::mk_bool("NEFON_PRO7_BOX64", "0",
                         "Wave-109-F: enable Box64 cold-block pruning on Pro VII HBM2 decode/batch/prefill (default 0: WHT-128 isotropic keys have ~0% 0-FN skip rate, so disabling saves +2 grid barriers & 640-byte/block uncoalesced UB scans per RPC)"),
         detail::mk_bool("NEFON_PRO7_ASYNC_OPTICPAK", "0",
@@ -2049,6 +2059,9 @@ inline const std::vector<Spec>& registry() {
                         "Wave-109 Track D: when 1 (default), skip engine MemCard auto-injection when reasoning_effort==none (prevents 0-token <EOS> misfires and unprompted context pollution when no [THINK] block is present; explicit X-MegaSlot-MemCards: force or =0 restores legacy behavior)"),
         detail::mk_bool("NEFON_STEP0_EMPTY_EOS_GUARD", "1",
                         "Wave-109 Track D: when 1 (default), if step-0 decode emits raw <EOS> on a non-tool, non-grammar turn with max_tokens>0 and no stop sequences, mask <EOS> for step 0 only and resample top-1 non-EOS token (0 overhead when step 0 != EOS)"),
+        // ---- Wave-110 Track D: linear INT4 idx staging (328K prefill fix) + host GDP snapshot fallback for tool-peek / BP-CTC ----
+        detail::mk_bool("NEFON_PREFILL_LINEAR_IDX_STAGE", "1",
+                        "Wave-110 Track D: when 1 (default), above pageable_idx_bounce_rows_ (16 MiB / 72 B = 233,016 rows) stream the whole INT4 idx-K layer of each DSA indexer pass linearly via the existing 2 x 8 MiB pinned bounce ping-pong into d_scratch_bf16_ when full_bytes <= scratch (233K..1.3M rows, 0 B extra VRAM/pinned RAM), so the exact GPU scan (Opus K2 / WMMA) reads VRAM-resident keys instead of CPU AVX-512 brute-force top-K (950 q x 328K keys x 8 layers = 5.9 s) or the GSK PCIe slab Key-Outer scan; takes priority over NEFON_8M_GPU_SLAB_KO while the layer fits, GSK stays for larger layers"),
     };
     return reg;
 }

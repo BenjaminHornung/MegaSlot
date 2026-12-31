@@ -1146,6 +1146,29 @@ __global__ void nemochonk_moe_update_slot_map_1_kernel(
     if (new_e >= 0 && new_e < E) expert_to_slot[new_e] = slot;
 }
 
+namespace {
+
+// W110-E: elementwise decode-path kernels are float4-vectorised. Per-element math is unchanged
+// (same scalar fmaf / __float2half_rn), so results are bit-exact; only the memory ops are widened.
+// Packs 4 already-computed floats with the scalar round-to-nearest-even conversion (no packed cvt).
+__device__ __forceinline__ uint2 nc_pack_h4_rn(float a, float b, float c, float d) noexcept {
+    return make_uint2(
+        static_cast<uint32_t>(__half_as_ushort(__float2half_rn(a))) |
+            (static_cast<uint32_t>(__half_as_ushort(__float2half_rn(b))) << 16),
+        static_cast<uint32_t>(__half_as_ushort(__float2half_rn(c))) |
+            (static_cast<uint32_t>(__half_as_ushort(__float2half_rn(d))) << 16));
+}
+
+// Grid helper: 1/4 the threads when the kernel will take its vector path, else the scalar grid.
+inline int nc_vec4_grid(size_t n, const void* a, const void* b) noexcept {
+    const bool vec4 = ((n & 3ULL) == 0ULL) &&
+        (((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b)) & 15ULL) == 0ULL);
+    const size_t work = vec4 ? (n >> 2) : n;
+    return static_cast<int>((work + 255) / 256);
+}
+
+} // namespace
+
 __global__ __launch_bounds__(256)
 void clamped_relu2_f32_to_f16_kernel(
     const float* __restrict__ src,
@@ -1153,9 +1176,22 @@ void clamped_relu2_f32_to_f16_kernel(
     size_t n,
     float clamp_scale)
 {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    dst[i] = __float2half_rn(nemochonk_clamped_relu2(src[i], clamp_scale));
+    const size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    if (((n & 3ULL) == 0ULL) &&
+        (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15ULL) == 0ULL)) {
+        // float4 -> 4x f16 (uint2 store). Scalar __float2half_rn per element keeps the rounding identical.
+        for (size_t i4 = g; i4 < (n >> 2); i4 += stride) {
+            const float4 v = reinterpret_cast<const float4*>(src)[i4];
+            *reinterpret_cast<uint2*>(dst + (i4 << 2)) = nc_pack_h4_rn(
+                nemochonk_clamped_relu2(v.x, clamp_scale), nemochonk_clamped_relu2(v.y, clamp_scale),
+                nemochonk_clamped_relu2(v.z, clamp_scale), nemochonk_clamped_relu2(v.w, clamp_scale));
+        }
+        return;
+    }
+    for (size_t i = g; i < n; i += stride) {
+        dst[i] = __float2half_rn(nemochonk_clamped_relu2(src[i], clamp_scale));
+    }
 }
 
 __global__ __launch_bounds__(256)
@@ -1165,8 +1201,20 @@ void weighted_add_f32_kernel(
     float weight,
     int n)
 {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    if (((n & 3) == 0) &&
+        (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15ULL) == 0ULL)) {
+        for (int i4 = g; i4 < (n >> 2); i4 += stride) {
+            const float4 s = reinterpret_cast<const float4*>(src)[i4];
+            float4* d4 = reinterpret_cast<float4*>(dst) + i4;
+            const float4 d = *d4;
+            *d4 = make_float4(fmaf(weight, s.x, d.x), fmaf(weight, s.y, d.y),
+                              fmaf(weight, s.z, d.z), fmaf(weight, s.w, d.w));
+        }
+        return;
+    }
+    for (int i = g; i < n; i += stride) {
         dst[i] = fmaf(weight, src[i], dst[i]);
     }
 }
@@ -1204,13 +1252,29 @@ void gather_f32_to_f16_rows_kernel(
     int cnt,
     int L)
 {
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
     const size_t total = size_t(cnt) * size_t(L);
-    if (idx >= total) return;
-    const int r = static_cast<int>(idx / size_t(L));
-    const int d = static_cast<int>(idx - size_t(r) * size_t(L));
-    const int m = tok_idx[r];
-    dst_f16[idx] = __float2half_rn(x_f32[size_t(m) * size_t(L) + size_t(d)]);
+    if (((L & 3) == 0) &&
+        (((reinterpret_cast<uintptr_t>(x_f32) | reinterpret_cast<uintptr_t>(dst_f16)) & 15ULL) == 0ULL)) {
+        // W110-E: 4 consecutive columns per thread; a chunk never straddles a token row.
+        const int L4 = L >> 2;
+        const size_t total4 = size_t(cnt) * size_t(L4);
+        for (size_t i4 = g; i4 < total4; i4 += stride) {
+            const int r = static_cast<int>(i4 / size_t(L4));
+            const int c4 = static_cast<int>(i4 - size_t(r) * size_t(L4));
+            const int m = tok_idx[r];
+            const float4 x = reinterpret_cast<const float4*>(x_f32 + size_t(m) * size_t(L))[c4];
+            *reinterpret_cast<uint2*>(dst_f16 + size_t(r) * size_t(L) + size_t(c4) * 4) = nc_pack_h4_rn(x.x, x.y, x.z, x.w);
+        }
+        return;
+    }
+    for (size_t idx = g; idx < total; idx += stride) {
+        const int r = static_cast<int>(idx / size_t(L));
+        const int d = static_cast<int>(idx - size_t(r) * size_t(L));
+        const int m = tok_idx[r];
+        dst_f16[idx] = __float2half_rn(x_f32[size_t(m) * size_t(L) + size_t(d)]);
+    }
 }
 
 __global__ __launch_bounds__(256)
@@ -12875,11 +12939,11 @@ void NemoChonkMoePool::finish_exl3_m1(
         stage_cold_exl3_expert_async(ex, FF, w1, w2, compute_stream, layer_idx, e);
 
         hf::launch_exl3_linear(d_exl3_x_f16_, d_exl3_ws_, w1, d_exl3_h1_f32_, nullptr, 1, compute_stream);
-        clamped_relu2_f32_to_f16_kernel<<<(FF + 255) / 256, 256, 0, compute_stream>>>(
+        clamped_relu2_f32_to_f16_kernel<<<nc_vec4_grid(size_t(FF), d_exl3_h1_f32_, d_exl3_a1_f16_), 256, 0, compute_stream>>>(
             d_exl3_h1_f32_, d_exl3_a1_f16_, size_t(FF), cfg_.squared_relu_tanh_clamp_scale);
         HF_CUDA_CHECK(cudaPeekAtLastError());
         hf::launch_exl3_linear(d_exl3_a1_f16_, d_exl3_ws_, w2, d_exl3_y_f32_, nullptr, 1, compute_stream);
-        weighted_add_f32_kernel<<<(L + 255) / 256, 256, 0, compute_stream>>>(
+        weighted_add_f32_kernel<<<nc_vec4_grid(size_t(L), d_y_out_f32, d_exl3_y_f32_), 256, 0, compute_stream>>>(
             d_y_out_f32, d_exl3_y_f32_, wt, L);
         HF_CUDA_CHECK(cudaPeekAtLastError());
 
@@ -13059,7 +13123,7 @@ void NemoChonkMoePool::finish_exl3_batch(
                 const float* d_w_slice = d_exl3_tok_w_ + off + p0;
 
                 const size_t x_elems = size_t(c) * size_t(L);
-                gather_f32_to_f16_rows_kernel<<<int((x_elems + 255) / 256), 256, 0, compute_stream>>>(
+                gather_f32_to_f16_rows_kernel<<<nc_vec4_grid(x_elems, d_x_f32, x_f16_buf), 256, 0, compute_stream>>>(
                     d_x_f32, d_idx_slice, x_f16_buf, c, L);
                 HF_CUDA_CHECK(cudaPeekAtLastError());
 
@@ -13067,7 +13131,7 @@ void NemoChonkMoePool::finish_exl3_batch(
                     x_f16_buf, d_exl3_ws_, w1, h1_f32_buf, nullptr, c, compute_stream);
 
                 const size_t h_elems = size_t(c) * size_t(FF);
-                clamped_relu2_f32_to_f16_kernel<<<int((h_elems + 255) / 256), 256, 0, compute_stream>>>(
+                clamped_relu2_f32_to_f16_kernel<<<nc_vec4_grid(h_elems, h1_f32_buf, a1_f16_buf), 256, 0, compute_stream>>>(
                     h1_f32_buf, a1_f16_buf, h_elems, cfg_.squared_relu_tanh_clamp_scale);
                 HF_CUDA_CHECK(cudaPeekAtLastError());
 

@@ -164,13 +164,67 @@ __device__ __forceinline__ uint32_t pro7_pack_i8x4(int8_t b0, int8_t b1, int8_t 
          | (static_cast<uint32_t>(static_cast<uint8_t>(b3)) << 24);
 }
 
-// Wave64 XOR butterfly reduction helper.
+// Single-instruction hardware 2^x (v_exp_f32 on gfx906, ~1 ULP accuracy, 0 branch!).
+__device__ __forceinline__ float pro7_exp2_fast(float x) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+}
+
+// Wave64 XOR butterfly reduction helpers.
 __device__ __forceinline__ float pro7_wave64_sum(float v) noexcept {
 #pragma unroll
     for (int off = 32; off >= 1; off >>= 1) {
         v += __shfl_xor(v, off, 64);
     }
     return v;
+}
+
+__device__ __forceinline__ float pro7_wave64_max(float v) noexcept {
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        v = fmaxf(v, __shfl_xor(v, off, 64));
+    }
+    return v;
+}
+
+// Interleaved 4-way Wave64 sum: batches 4 ds_bpermute / ds_swizzle per wait (3 waits vs 12)
+// and interleaves DPP stages to eliminate s_nop stalls on gfx906!
+__device__ __forceinline__ void pro7_wave64_sum4(float& a, float& b, float& c, float& d) noexcept {
+    float pa = __shfl_xor(a, 32, 64);
+    float pb = __shfl_xor(b, 32, 64);
+    float pc = __shfl_xor(c, 32, 64);
+    float pd = __shfl_xor(d, 32, 64);
+    a += pa; b += pb; c += pc; d += pd;
+
+    pa = __shfl_xor(a, 16, 64);
+    pb = __shfl_xor(b, 16, 64);
+    pc = __shfl_xor(c, 16, 64);
+    pd = __shfl_xor(d, 16, 64);
+    a += pa; b += pb; c += pc; d += pd;
+
+    a += __shfl_xor(a, 8, 64);
+    b += __shfl_xor(b, 8, 64);
+    c += __shfl_xor(c, 8, 64);
+    d += __shfl_xor(d, 8, 64);
+
+    pa = __shfl_xor(a, 4, 64);
+    pb = __shfl_xor(b, 4, 64);
+    pc = __shfl_xor(c, 4, 64);
+    pd = __shfl_xor(d, 4, 64);
+    a += pa; b += pb; c += pc; d += pd;
+
+    a += __shfl_xor(a, 2, 64);
+    b += __shfl_xor(b, 2, 64);
+    c += __shfl_xor(c, 2, 64);
+    d += __shfl_xor(d, 2, 64);
+
+    a += __shfl_xor(a, 1, 64);
+    b += __shfl_xor(b, 1, 64);
+    c += __shfl_xor(c, 1, 64);
+    d += __shfl_xor(d, 1, 64);
 }
 
 // In-register normalized Wave64 FWHT_256 (64 lanes x 4 dims/lane, zero LDS!).
@@ -319,6 +373,124 @@ __device__ __forceinline__ float pro7_box64_block_ub_0fn(
     return pro7_step_f32_ulps_up2(ub);
 }
 
+// W110-A: Cooperative Wave64 Box64 0-FN block pruner.
+// All 64 lanes load 2 bytes each (1 single 128 B coalesced cache line!) of box64_minmax[blk],
+// share k_norm across all M rows, reuse precomputed q_norm[m, h] from LDS, and use batched
+// pro7_wave64_sum4. Returns true ONLY when EVERY row m in [0..M-1] is provably < thresh[m].
+__device__ __forceinline__ bool pro7_box64_can_prune_wave64(
+    uint32_t           M,
+    const uint16_t*    q_idx_lds,     // [M, 4, 128] in LDS
+    const float*       w_lds,         // [M, 4] in LDS
+    const float*       q_norm_lds,    // [M, 4] precomputed ||q||_2 * (1 + kRelGuard), or +inf if non-finite
+    const uint32_t*    thresh_m,      // [M] ordered score keys
+    const Box64Meta8&  meta,
+    const uint8_t*     minmax_128,
+    float              extra_q_rel_err,
+    uint32_t           lane) noexcept
+{
+    constexpr float kMinNormal = 1.17549435e-38f;
+    constexpr float kUnitRtz   = 1.19209290e-7f;
+    constexpr float kGamma128  = (128.0f * kUnitRtz) / (1.0f - 128.0f * kUnitRtz);
+    constexpr float kRelGuard  = 1.6e-5f;
+    constexpr float kMaxDot    = 1.0e35f;
+    constexpr float kMaxScore  = 3.0e38f;
+
+    if (!pro7_box64_is_valid_full(meta)) return false;
+    float mg[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        mg[g] = pro7_fp16_to_f32(static_cast<uint16_t>(meta.g_scale_flags[g] & kBoxScaleMask));
+        if (!isfinite(mg[g]) || mg[g] < 0.0f) return false;
+    }
+
+    // 1 single 128 B coalesced load across 64 lanes (2 dims/lane: d0 = 2*lane, d1 = 2*lane + 1).
+    const uint16_t mm2 = reinterpret_cast<const uint16_t*>(minmax_128)[lane];
+    const uint32_t p0 = mm2 & 0xFFu;
+    const uint32_t p1 = (mm2 >> 8) & 0xFFu;
+    const uint32_t lo0 = p0 & 0xFu, hi0 = (p0 >> 4) & 0xFu;
+    const uint32_t lo1 = p1 & 0xFu, hi1 = (p1 >> 4) & 0xFu;
+    if (__any(lo0 > hi0 || lo1 > hi1)) return false;
+
+    const float sc = mg[lane >> 4]; // (2*lane) >> 5 == lane >> 4
+    const float kl0 = (static_cast<float>(lo0) - 7.5f) * sc;
+    const float kh0 = (static_cast<float>(hi0) - 7.5f) * sc;
+    const float kl1 = (static_cast<float>(lo1) - 7.5f) * sc;
+    const float kh1 = (static_cast<float>(hi1) - 7.5f) * sc;
+    const float mx0 = fmaxf(fabsf(kl0), fabsf(kh0));
+    const float mx1 = fmaxf(fabsf(kl1), fabsf(kh1));
+    const float kn2 = pro7_wave64_sum(fmaf(mx0, mx0, mx1 * mx1));
+    if (!isfinite(kn2)) return false;
+    const float k_norm = sqrtf(kn2) * (1.0f + kRelGuard);
+    const float k_ne = k_norm * (1.0f + 1.0e-5f);
+
+    const uint32_t d0 = lane * 2u;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* wm = w_lds + m * kIdxHeads;
+        const float* qnm = q_norm_lds + m * kIdxHeads;
+        const uint16_t* qm = q_idx_lds + m * kIdxHeads * kIdxDim;
+
+        float dub0 = 0.0f, dub1 = 0.0f, dub2 = 0.0f, dub3 = 0.0f;
+        float dlb0 = 0.0f, dlb1 = 0.0f, dlb2 = 0.0f, dlb3 = 0.0f;
+        float sab0 = 0.0f, sab1 = 0.0f, sab2 = 0.0f, sab3 = 0.0f;
+
+        auto accum_head = [&](uint32_t h, float& dub, float& dlb, float& sab) {
+            const uint32_t qpair = *reinterpret_cast<const uint32_t*>(qm + h * kIdxDim + d0);
+            const float q0 = pro7_fp16_to_f32(static_cast<uint16_t>(qpair & 0xFFFFu));
+            const float q1 = pro7_fp16_to_f32(static_cast<uint16_t>(qpair >> 16));
+            const float a0 = q0 * kl0, b0 = q0 * kh0;
+            const float a1 = q1 * kl1, b1 = q1 * kh1;
+            dub = fmaxf(a0, b0) + fmaxf(a1, b1);
+            dlb = fminf(a0, b0) + fminf(a1, b1);
+            sab = fmaxf(fabsf(a0), fabsf(b0)) + fmaxf(fabsf(a1), fabsf(b1));
+        };
+        accum_head(0u, dub0, dlb0, sab0);
+        accum_head(1u, dub1, dlb1, sab1);
+        accum_head(2u, dub2, dlb2, sab2);
+        accum_head(3u, dub3, dlb3, sab3);
+
+        pro7_wave64_sum4(dub0, dub1, dub2, dub3);
+        pro7_wave64_sum4(dlb0, dlb1, dlb2, dlb3);
+        pro7_wave64_sum4(sab0, sab1, sab2, sab3);
+
+        const float dubs[4] = {dub0, dub1, dub2, dub3};
+        const float dlbs[4] = {dlb0, dlb1, dlb2, dlb3};
+        const float sabs[4] = {sab0, sab1, sab2, sab3};
+
+        float ub = 0.0f, sum_abs_w = 0.0f, extra_err = 0.0f, awqn_sum = 0.0f;
+        bool bad = false;
+#pragma unroll
+        for (uint32_t h = 0u; h < kIdxHeads; ++h) {
+            const float wh = wm[h];
+            if (!isfinite(wh)) { bad = true; break; }
+            if (wh == 0.0f) continue;
+            const float q_norm = qnm[h];
+            if (!isfinite(q_norm)) { bad = true; break; }
+            const float aw = fabsf(wh);
+            const float s1 = q_norm * k_ne;
+            const float s1_e = s1 * (1.0f + extra_q_rel_err);
+            if (!isfinite(dubs[h]) || !isfinite(dlbs[h]) || !isfinite(sabs[h]) ||
+                !isfinite(s1_e) || s1_e > kMaxDot || aw * s1_e > kMaxDot) {
+                bad = true;
+                break;
+            }
+            const float dot_e = fmaf(kGamma128, sabs[h], 128.0f * kMinNormal);
+            const float vh = (wh > 0.0f) ? fmaxf(0.0f, dubs[h] + dot_e)
+                                         : fmaxf(0.0f, dlbs[h] - dot_e);
+            ub = fmaf(wh, vh, ub);
+            sum_abs_w = fmaf(aw, vh, sum_abs_w);
+            awqn_sum = fmaf(aw, q_norm, awqn_sum);
+            extra_err += aw * (extra_q_rel_err * s1 + fmaf(kGamma128, s1_e, 128.0f * kMinNormal));
+        }
+        if (bad) return false;
+        ub += kRelGuard * (sum_abs_w + awqn_sum * k_norm) + extra_err * (1.0f + 1.0e-5f)
+            + 16.0f * kMinNormal + 1.0e-6f;
+        if (!isfinite(ub) || fabsf(ub) > kMaxScore) return false;
+        const float ub_up = pro7_step_f32_ulps_up2(ub);
+        if (!isfinite(ub_up) || pro7_score_key(ub_up) >= thresh_m[m]) return false;
+    }
+    return true;
+}
+
 // Compute one token's INT4 DSA score using streaming single-head Q8 sdot4 (keeps VGPR <= 64!).
 __device__ __forceinline__ float pro7_score_tok_i4_sdot4_fp16q(
     const uint8_t*  row72,
@@ -360,43 +532,6 @@ __device__ __forceinline__ float pro7_score_tok_i4_sdot4_fp16q(
             hdot = fmaf(static_cast<float>(acc), g_sc[g] * (0.5f * q_sc), hdot);
         }
         total = fmaf(w_row[h], fmaxf(0.0f, hdot), total);
-    }
-    return total;
-}
-
-// Fast LDS-staged Q8 sdot4 scorer (zero PCIe coherent reads, 8-VGPR per-group nibble expand).
-__device__ __forceinline__ float pro7_score_tok_i4_sdot4_q8_lds(
-    const uint16_t* row_u16,  // 32 packed nibble words in LDS
-    const float*    g_sc,     // [4] scales
-    const int8_t*   q_idx_i8, // [4, 128] in LDS (16B aligned)
-    const float*    q_sc_16,  // [4, 4] in LDS
-    const float*    w_row) noexcept // [4] in LDS
-{
-    float hdot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 1
-    for (int g = 0; g < 4; ++g) {
-        int32_t kg[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            kg[j] = pro7_expand_i4(row_u16[g * 8 + j]);
-        }
-        const float g_half = g_sc[g] * 0.5f;
-        const int gbase = g * 32;
-#pragma unroll
-        for (uint32_t h = 0; h < kIdxHeads; ++h) {
-            const int32_t* qh4 = reinterpret_cast<const int32_t*>(q_idx_i8 + h * kIdxDim + gbase);
-            int32_t acc = 0;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                acc = pro7_sdot4(qh4[j], kg[j], acc);
-            }
-            hdot[h] = fmaf(static_cast<float>(acc), g_half * q_sc_16[h * 4u + g], hdot[h]);
-        }
-    }
-    float total = 0.0f;
-#pragma unroll
-    for (uint32_t h = 0; h < kIdxHeads; ++h) {
-        total = fmaf(w_row[h], fmaxf(0.0f, hdot[h]), total);
     }
     return total;
 }
@@ -650,37 +785,55 @@ __device__ __forceinline__ void pro7_grid_barrier_l2(uint32_t* d_bar_cnt, uint32
     __syncthreads();
 }
 
+// W110-A: Phase-disjoint LDS scratch for cooperative 16-token uint4 MQA split loader (5,120 B).
+struct Pro7MqaTileScratch {
+    alignas(16) uint4 kv[16][15]; // 3,840 B: 16 tokens x 240 B (15 x uint4/tok)
+    int32_t           toks[256];  // 1,024 B: 256-token window (-1 if invalid/filtered)
+    uint8_t           pinned[256];//   256 B: pre-checked Surprise-KV pin_bitmap flag
+};
+
 // Cooperative sparse MQA + online-softmax combine (shared by persistent & standalone paths).
+// W110-A: Exploits WHT orthogonality (forward-WHT on Q ONCE before loop, dot & V-accum directly
+// in WHT domain, inverse-WHT on O ONCE in combine), eliminates 4x redundant wave loads & 4x
+// serialized HBM2 stalls via cooperative 240-thread 16-token uint4 software-pipelined LDS tiles,
+// batches 4-head Wave64 reductions (pro7_wave64_sum4), and uses branchless 1-insn v_exp_f32!
 __device__ __forceinline__ void pro7_sparse_mqa_split_work(
     uint32_t        m_row,
     uint32_t        split_id,
     uint32_t        n_splits,
     uint32_t        layer_idx,
     uint32_t        topk,
-    const uint16_t* q_row_fp16,     // [16, 256]
-    const int32_t*  topk_ids_row,   // [topk]
-    const uint8_t*  k4v2,
-    const uint32_t* pin_bitmap,
-    const uint32_t* sp_index,
-    const uint8_t*  skv_pool,
+    const uint16_t* __restrict__ q_row_fp16,     // [16, 256]
+    const int32_t*  __restrict__ topk_ids_row,   // [topk]
+    const uint8_t*  __restrict__ k4v2,
+    const uint32_t* __restrict__ pin_bitmap,
+    const uint32_t* __restrict__ sp_index,
+    const uint8_t*  __restrict__ skv_pool,
     uint32_t        sp_table_cap,
     uint32_t        skv_slots,
     uint32_t        flags,
-    float*          split_m,        // [kPro7GridCtas, 16]
-    float*          split_l,        // [kPro7GridCtas, 16]
-    float*          split_o,        // [kPro7GridCtas, 16, 256]
-    uint32_t*       skv_hits_out,
+    float*          __restrict__ split_m,        // [kPro7GridCtas, 16]
+    float*          __restrict__ split_l,        // [kPro7GridCtas, 16]
+    float*          __restrict__ split_o,        // [kPro7GridCtas, 16, 256]
+    uint32_t*       __restrict__ skv_hits_out,
     uint32_t        global_split_idx,
+    Pro7MqaTileScratch& mqa_sh,
     uint32_t        max_tok_excl = 0xFFFFFFFFu) noexcept
 {
-    const int wave = static_cast<int>(threadIdx.x >> 6); // 0..3
-    const int lane = static_cast<int>(threadIdx.x & 63); // 0..63
+    const uint32_t tid = threadIdx.x;
+    const int wave = static_cast<int>(tid >> 6); // 0..3
+    const int lane = static_cast<int>(tid & 63); // 0..63
     const uint32_t chunk = (topk + n_splits - 1u) / n_splits;
     const uint32_t beg = split_id * chunk;
     const uint32_t end = (beg + chunk < topk) ? (beg + chunk) : topk;
     const bool use_eden = (flags & kPro7FlagEden) != 0u;
+    const bool use_skv = (flags & kPro7FlagSurpriseKv) != 0u;
+    const bool skv_ready = use_skv && pin_bitmap && sp_index && skv_pool &&
+                           sp_table_cap > 0u && skv_slots > 0u;
 
-    constexpr float kInvSqrtD = 1.0f / 16.0f;
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2   = 0.6931471805599453f;
+    constexpr float kInvSqrtDLog2E = (1.0f / 16.0f) * kLog2E;
     uint32_t local_hits = 0u;
 
     // All four heads of a wave share the selected KV and token order.
@@ -692,7 +845,7 @@ __device__ __forceinline__ void pro7_sparse_mqa_split_work(
         auto& qv = queries[h_off];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            qv[i] = pro7_fp16_to_f32(qh[lane * 4 + i]) * kInvSqrtD;
+            qv[i] = pro7_fp16_to_f32(qh[lane * 4 + i]) * kInvSqrtDLog2E;
         }
         // P0 EDEN parity: q . (D_k * H_norm * k_hat_rot) == (H_norm * D_k * q) . k_hat_rot
         // (matches XTX dsa_sparse_mqa_k4v2_eden_d256_* kernels 1:1).
@@ -708,51 +861,148 @@ __device__ __forceinline__ void pro7_sparse_mqa_split_work(
     }
 
     const float lloyd4_lane = (use_eden && lane < 16) ? pro7_lloyd4(static_cast<uint32_t>(lane)) : 0.0f;
+    const uint4* __restrict__ k4v2_u4 = reinterpret_cast<const uint4*>(k4v2);
+    const uint32_t load_s = tid / 15u;
+    const uint32_t load_v = tid - load_s * 15u;
+    const bool is_loader = (tid < 240u);
 
-    for (uint32_t idx = beg; idx < end; ++idx) {
-        const int32_t tok_i = topk_ids_row[idx];
-        if (tok_i < 0 || static_cast<uint32_t>(tok_i) >= max_tok_excl) continue;
-        float kv[4], vv[4];
-        uint32_t hinc = 0u;
-        pro7_load_kv4_lane(
-            static_cast<uint32_t>(tok_i), lane, lloyd4_lane, k4v2, pin_bitmap, sp_index,
-            skv_pool, sp_table_cap, skv_slots, flags, kv, vv, hinc);
-        local_hits += hinc;
-
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const auto& qv = queries[j];
-            auto& m_loc = maxima[j];
-            auto& l_loc = sums[j];
-            auto& o_loc = outputs[j];
-
-            float dot = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) dot = fmaf(qv[i], kv[i], dot);
-            dot = pro7_wave64_sum(dot);
-
-            const float mn = fmaxf(m_loc, dot);
-            const float corr = (l_loc > 0.0f) ? expf(m_loc - mn) : 0.0f;
-            const float pw = expf(dot - mn);
-            l_loc = fmaf(l_loc, corr, pw);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                o_loc[i] = fmaf(pw, vv[i], o_loc[i] * corr);
+    // Process split in 256-token windows so all 256 threads load topk_ids & pin_bitmap in parallel!
+    for (uint32_t w_beg = beg; w_beg < end; w_beg += 256u) {
+        const uint32_t w_len = (w_beg + 256u < end) ? 256u : (end - w_beg);
+        if (tid < w_len) {
+            const int32_t tok_i = topk_ids_row[w_beg + tid];
+            const bool ok = (tok_i >= 0) && (static_cast<uint32_t>(tok_i) < max_tok_excl);
+            mqa_sh.toks[tid] = ok ? tok_i : -1;
+            uint8_t pin = 0u;
+            if (ok && skv_ready) {
+                const uint32_t utok = static_cast<uint32_t>(tok_i);
+                pin = static_cast<uint8_t>((pin_bitmap[utok >> 5] >> (utok & 31u)) & 1u);
             }
-            m_loc = mn;
+            mqa_sh.pinned[tid] = pin;
+        } else {
+            mqa_sh.toks[tid] = -1;
+            mqa_sh.pinned[tid] = 0u;
+        }
+        __syncthreads();
+
+        // Prologue: issue tile 0 (16 tokens x 15 uint4 = 240 threads) into reg_kv!
+        uint4 reg_kv = make_uint4(0u, 0u, 0u, 0u);
+        if (is_loader && load_s < w_len) {
+            const int32_t t0_tok = mqa_sh.toks[load_s];
+            if (t0_tok >= 0) {
+                reg_kv = k4v2_u4[static_cast<uint64_t>(t0_tok) * 15ull + load_v];
+            }
+        }
+
+        for (uint32_t t0 = 0u; t0 < w_len; t0 += 16u) {
+            if (is_loader) mqa_sh.kv[load_s][load_v] = reg_kv;
+            __syncthreads();
+
+            // Software pipeline: immediately launch next tile's 3,840 B coalesced burst into reg_kv
+            // overlapped with all 4 waves computing the current 16 tokens from LDS!
+            const uint32_t t_next = t0 + 16u;
+            if (is_loader && t_next + load_s < w_len) {
+                const int32_t nt = mqa_sh.toks[t_next + load_s];
+                if (nt >= 0) {
+                    reg_kv = k4v2_u4[static_cast<uint64_t>(nt) * 15ull + load_v];
+                }
+            }
+
+            const uint32_t tile_n = (t0 + 16u < w_len) ? 16u : (w_len - t0);
+            for (uint32_t s = 0u; s < tile_n; ++s) {
+                const int32_t tok_i = mqa_sh.toks[t0 + s];
+                if (tok_i < 0) continue;
+
+                float kv[4], vv[4];
+                if (skv_ready && mqa_sh.pinned[t0 + s] != 0u) {
+                    uint32_t hinc = 0u;
+                    pro7_load_kv4_lane(
+                        static_cast<uint32_t>(tok_i), lane, lloyd4_lane, k4v2, pin_bitmap, sp_index,
+                        skv_pool, sp_table_cap, skv_slots, flags, kv, vv, hinc);
+                    local_hits += hinc;
+                } else {
+                    // 98%-100% fast path: 100% from LDS mqa_sh.kv[s] (0 global loads, 0 bank conflicts!)
+                    const uint8_t* lds_row = reinterpret_cast<const uint8_t*>(mqa_sh.kv[s]);
+                    const uint16_t k_word = *reinterpret_cast<const uint16_t*>(lds_row + lane * 2);
+                    const uint8_t  v_byte = lds_row[128 + lane];
+                    if (use_eden) {
+                        float ks = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(lds_row + 192));
+                        float vs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(lds_row + 208));
+                        if (!isfinite(ks)) ks = 0.0f;
+                        if (!isfinite(vs)) vs = 0.0f;
+                        // Batch all 4 ds_bpermute lookups together so latency overlaps with lloyd2!
+                        const float k0 = __shfl(lloyd4_lane, static_cast<int>(k_word & 0xFu), 64);
+                        const float k1 = __shfl(lloyd4_lane, static_cast<int>((k_word >> 4) & 0xFu), 64);
+                        const float k2 = __shfl(lloyd4_lane, static_cast<int>((k_word >> 8) & 0xFu), 64);
+                        const float k3 = __shfl(lloyd4_lane, static_cast<int>((k_word >> 12) & 0xFu), 64);
+                        vv[0] = pro7_lloyd2_fast(v_byte & 0x3u) * vs;
+                        vv[1] = pro7_lloyd2_fast((v_byte >> 2) & 0x3u) * vs;
+                        vv[2] = pro7_lloyd2_fast((v_byte >> 4) & 0x3u) * vs;
+                        vv[3] = pro7_lloyd2_fast((v_byte >> 6) & 0x3u) * vs;
+                        kv[0] = k0 * ks;
+                        kv[1] = k1 * ks;
+                        kv[2] = k2 * ks;
+                        kv[3] = k3 * ks;
+                    } else {
+                        const int g = lane >> 3;
+                        float ks = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(lds_row + 192 + g * 2));
+                        float vs = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(lds_row + 208 + g * 2));
+                        float vz = pro7_fp16_to_f32(*reinterpret_cast<const uint16_t*>(lds_row + 224 + g * 2));
+                        if (!isfinite(ks)) ks = 0.0f;
+                        if (!isfinite(vs)) vs = 0.0f;
+                        if (!isfinite(vz)) vz = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            kv[i] = (static_cast<float>((k_word >> (i * 4)) & 0xFu) - 8.0f) * ks;
+                            vv[i] = fmaf(static_cast<float>((v_byte >> (i * 2)) & 0x3u), vs, vz);
+                        }
+                    }
+                }
+
+                // Batched 4-head dot product + interleaved Wave64 reduction + branchless v_exp_f32!
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    d0 = fmaf(queries[0][i], kv[i], d0);
+                    d1 = fmaf(queries[1][i], kv[i], d1);
+                    d2 = fmaf(queries[2][i], kv[i], d2);
+                    d3 = fmaf(queries[3][i], kv[i], d3);
+                }
+                pro7_wave64_sum4(d0, d1, d2, d3);
+
+                const float dots[4] = {d0, d1, d2, d3};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    auto& m_loc = maxima[j];
+                    auto& l_loc = sums[j];
+                    auto& o_loc = outputs[j];
+                    const float dot = dots[j];
+                    const float mn = fmaxf(m_loc, dot);
+                    const float raw_corr = pro7_exp2_fast(m_loc - mn);
+                    const float corr = (l_loc > 0.0f) ? raw_corr : 0.0f;
+                    const float pw = pro7_exp2_fast(dot - mn);
+                    l_loc = fmaf(l_loc, corr, pw);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        o_loc[i] = fmaf(pw, vv[i], o_loc[i] * corr);
+                    }
+                    m_loc = mn;
+                }
+            }
+            __syncthreads();
         }
     }
+
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
         const uint32_t h = static_cast<uint32_t>(wave) + j * 4u;
         const uint32_t out_slot = global_split_idx * kQHeads + h;
         if (lane == 0) {
-            split_m[out_slot] = maxima[j];
+            split_m[out_slot] = (sums[j] > 0.0f) ? (maxima[j] * kLn2) : -3.402823466e+38f;
             split_l[out_slot] = sums[j];
         }
-        float* od = split_o + static_cast<uint64_t>(out_slot) * kHeadDim + lane * 4;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) od[i] = outputs[j][i];
+        *reinterpret_cast<float4*>(split_o + static_cast<uint64_t>(out_slot) * kHeadDim + lane * 4) =
+            make_float4(outputs[j][0], outputs[j][1], outputs[j][2], outputs[j][3]);
     }
 
     (void)m_row;
@@ -766,36 +1016,90 @@ __device__ __forceinline__ void pro7_sparse_mqa_combine_row(
     uint32_t        n_splits,
     uint32_t        layer_idx,
     uint32_t        flags,
-    const float*    split_m,
-    const float*    split_l,
-    const float*    split_o,
-    uint16_t*       attn_out_fp16, // [16, 256]
-    float*          lse_out, // [16]
+    const float*    __restrict__ split_m,
+    const float*    __restrict__ split_l,
+    const float*    __restrict__ split_o,
+    uint16_t*       __restrict__ attn_out_fp16, // [16, 256]
+    float*          __restrict__ lse_out, // [16]
     uint32_t        first_head_group = 0u,
     uint32_t        head_groups = 4u) noexcept
 {
     const int wave = static_cast<int>(threadIdx.x >> 6);
     const int lane = static_cast<int>(threadIdx.x & 63);
+    const uint32_t ulane = static_cast<uint32_t>(lane);
     const bool use_eden = (flags & kPro7FlagEden) != 0u;
+    constexpr float kLog2E = 1.4426950408889634f;
 
     for (uint32_t h_off = first_head_group; h_off < first_head_group + head_groups; ++h_off) {
         const uint32_t h = static_cast<uint32_t>(wave) + h_off * 4u;
-        float gm = -3.402823466e+38f;
-        for (uint32_t s = 0; s < n_splits; ++s) {
-            const uint32_t slot = (global_split_base + s) * kQHeads + h;
-            if (split_l[slot] > 0.0f) gm = fmaxf(gm, split_m[slot]);
-        }
-        float gl = 0.0f;
         float go[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint32_t s = 0; s < n_splits; ++s) {
-            const uint32_t slot = (global_split_base + s) * kQHeads + h;
-            const float sl = split_l[slot];
-            if (sl <= 0.0f) continue;
-            const float w = expf(split_m[slot] - gm);
-            gl = fmaf(sl, w, gl);
-            const float* so = split_o + static_cast<uint64_t>(slot) * kHeadDim + lane * 4;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) go[i] = fmaf(so[i], w, go[i]);
+        float gm = -3.402823466e+38f;
+        float gl = 0.0f;
+
+        if (n_splits <= 64u) {
+            // W110-A fast path (100% of persistent & standalone calls, n_splits <= 60):
+            // Parallel Wave64 load of split_m/l + 1-cycle parallel v_exp_f32 + float4 split_o loads!
+            float my_sm = -3.402823466e+38f;
+            float my_sl = 0.0f;
+            if (ulane < n_splits) {
+                const uint32_t slot = (global_split_base + ulane) * kQHeads + h;
+                const float sl = split_l[slot];
+                const float sm = split_m[slot];
+                my_sl = sl;
+                my_sm = (sl > 0.0f) ? sm : -3.402823466e+38f;
+            }
+            gm = pro7_wave64_max(my_sm);
+            const float my_w = (my_sl > 0.0f) ? pro7_exp2_fast((my_sm - gm) * kLog2E) : 0.0f;
+            gl = pro7_wave64_sum(my_sl * my_w);
+
+            uint32_t s = 0u;
+            for (; s + 4u <= n_splits; s += 4u) {
+                const float w0 = __shfl(my_w, static_cast<int>(s + 0u), 64);
+                const float w1 = __shfl(my_w, static_cast<int>(s + 1u), 64);
+                const float w2 = __shfl(my_w, static_cast<int>(s + 2u), 64);
+                const float w3 = __shfl(my_w, static_cast<int>(s + 3u), 64);
+                const uint64_t b0 = static_cast<uint64_t>((global_split_base + s + 0u) * kQHeads + h) * kHeadDim + lane * 4;
+                const uint64_t b1 = static_cast<uint64_t>((global_split_base + s + 1u) * kQHeads + h) * kHeadDim + lane * 4;
+                const uint64_t b2 = static_cast<uint64_t>((global_split_base + s + 2u) * kQHeads + h) * kHeadDim + lane * 4;
+                const uint64_t b3 = static_cast<uint64_t>((global_split_base + s + 3u) * kQHeads + h) * kHeadDim + lane * 4;
+                const float4 o0 = *reinterpret_cast<const float4*>(split_o + b0);
+                const float4 o1 = *reinterpret_cast<const float4*>(split_o + b1);
+                const float4 o2 = *reinterpret_cast<const float4*>(split_o + b2);
+                const float4 o3 = *reinterpret_cast<const float4*>(split_o + b3);
+                go[0] = fmaf(o0.x, w0, fmaf(o1.x, w1, fmaf(o2.x, w2, fmaf(o3.x, w3, go[0]))));
+                go[1] = fmaf(o0.y, w0, fmaf(o1.y, w1, fmaf(o2.y, w2, fmaf(o3.y, w3, go[1]))));
+                go[2] = fmaf(o0.z, w0, fmaf(o1.z, w1, fmaf(o2.z, w2, fmaf(o3.z, w3, go[2]))));
+                go[3] = fmaf(o0.w, w0, fmaf(o1.w, w1, fmaf(o2.w, w2, fmaf(o3.w, w3, go[3]))));
+            }
+            for (; s < n_splits; ++s) {
+                const float ws = __shfl(my_w, static_cast<int>(s), 64);
+                if (ws == 0.0f) continue;
+                const uint64_t bs = static_cast<uint64_t>((global_split_base + s) * kQHeads + h) * kHeadDim + lane * 4;
+                const float4 os = *reinterpret_cast<const float4*>(split_o + bs);
+                go[0] = fmaf(os.x, ws, go[0]);
+                go[1] = fmaf(os.y, ws, go[1]);
+                go[2] = fmaf(os.z, ws, go[2]);
+                go[3] = fmaf(os.w, ws, go[3]);
+            }
+        } else {
+            for (uint32_t s = ulane; s < n_splits; s += 64u) {
+                const uint32_t slot = (global_split_base + s) * kQHeads + h;
+                if (split_l[slot] > 0.0f) gm = fmaxf(gm, split_m[slot]);
+            }
+            gm = pro7_wave64_max(gm);
+            for (uint32_t s = 0u; s < n_splits; ++s) {
+                const uint32_t slot = (global_split_base + s) * kQHeads + h;
+                const float sl = split_l[slot];
+                if (sl <= 0.0f) continue;
+                const float w = pro7_exp2_fast((split_m[slot] - gm) * kLog2E);
+                gl = fmaf(sl, w, gl);
+                const float4 os = *reinterpret_cast<const float4*>(
+                    split_o + static_cast<uint64_t>(slot) * kHeadDim + lane * 4);
+                go[0] = fmaf(os.x, w, go[0]);
+                go[1] = fmaf(os.y, w, go[1]);
+                go[2] = fmaf(os.z, w, go[2]);
+                go[3] = fmaf(os.w, w, go[3]);
+            }
         }
         const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
 #pragma unroll
@@ -830,25 +1134,30 @@ __device__ __forceinline__ uint32_t pro7_wave_prefix(uint32_t x, uint32_t lane) 
     return x;
 }
 
-// Phase-disjoint LDS arena: scan/Q8 and 11-bit 3-pass radix selection never overlap in time,
-// keeping total Pro7SharedScratch strictly < 32 KiB on Vega20!
+// Phase-disjoint LDS arena: scan/Q8, radix selection, and MQA split tiles never overlap in time,
+// keeping total Pro7SharedScratch strictly <= 32 KiB on Vega20!
 union Pro7PhaseScratch {
     struct {
         alignas(16) uint16_t q_idx_fp16[kMaxDecodeM * kIdxHeads * kIdxDim];
         alignas(16) int8_t   q8[kMaxDecodeM * kIdxHeads * kIdxDim];
         float                q_sc[kMaxDecodeM * kIdxHeads * 4u];
         float                w[kMaxDecodeM * kIdxHeads];
+        float                q_norm[kMaxDecodeM * kIdxHeads];
+        uint32_t             thresh[kMaxDecodeM];
         union {
-            uint2    rows[4][64 * 9];
-            uint32_t sample[256];
+            alignas(16) uint4 rows4[4][288]; // 18,432 B: 4 waves x 64 tok x 72 B
+            uint2             rows[4][64 * 9];
+            uint32_t          sample[256];
         };
     } scan;
     struct {
-        uint32_t indices[4][1024];
-        uint32_t bins[kPro7RadixMaxBins];
+        uint32_t indices[4][512];     // 8,192 B: Pass-1 surviving token indices
+        uint32_t keys_cache[4][512];  // 8,192 B: Pass-1 surviving keys (0 HBM2 reads in Pass 2 & Scatter!)
+        alignas(16) uint32_t bins[kPro7RadixMaxBins];
         uint32_t sums[4];
         uint32_t chosen[2];
     } sel;
+    Pro7MqaTileScratch mqa;           // 5,120 B: cooperative 16-token uint4 MQA split loader
     struct {
         uint32_t bad;
         float    gm[4];
@@ -934,10 +1243,34 @@ struct Pro7SharedScratch {
 };
 static_assert(sizeof(Pro7SharedScratch) <= 32768u, "gfx906 LDS must remain <= 32,768 B");
 
+// W110-A: 2-peel Wave64 ballot-aggregated LDS histogram increment.
+// Collapses 64-way ds_add_u32 bank conflicts (e.g. ReLU 0.0f scores / flat plateaus /
+// concentrated exponents) into 1-2 scalar LDS atomics while staying 100% exact!
+__device__ __forceinline__ void pro7_hist_add_wave64(
+    uint32_t* bins, bool active, uint32_t bin, uint32_t lane) noexcept
+{
+    uint64_t rem = __ballot(active);
+    if (!rem) return;
+    const uint32_t l0 = static_cast<uint32_t>(__ffsll(static_cast<long long>(rem)) - 1);
+    const uint32_t b0 = __shfl(bin, static_cast<int>(l0), 64);
+    const uint64_t m0 = __ballot(active && bin == b0);
+    if (lane == l0) atomicAdd(&bins[b0], static_cast<uint32_t>(__popcll(m0)));
+    rem &= ~m0;
+    if (!rem) return;
+    const uint32_t l1 = static_cast<uint32_t>(__ffsll(static_cast<long long>(rem)) - 1);
+    const uint32_t b1 = __shfl(bin, static_cast<int>(l1), 64);
+    const uint64_t m1 = __ballot(active && bin != b0 && bin == b1);
+    if (lane == l1) atomicAdd(&bins[b1], static_cast<uint32_t>(__popcll(m1)));
+    if (active && bin != b0 && bin != b1) atomicAdd(&bins[bin], 1u);
+}
+
 // 3-pass high-radix selection: 11-bit [31:21] -> 11-bit [20:10] -> 10-bit [9:0].
-// Resolves sign + full 8-bit IEEE-754 exponent + top 2 mantissa bits in Pass 0
-// (cutting 1 full-grid barrier, -25% HBM2 score reads, and 8x less Pass-0 LDS atomic contention).
-// Pass 1 compacts surviving indices into LDS (with lossless dense replay if > 1024/wave).
+// W110-A upgrades (100.0% bit-identical Top-K on every distribution):
+//   1. 4-way unrolled coalesced HBM2 loads (1,024 B/wave in flight) in Pass 0 & Pass 1.
+//   2. 2-peel Wave64 ballot-aggregated LDS histogram updates (kills 64-way ReLU-zero conflicts).
+//   3. Global L2 atomicAdd into 3 disjoint ghist[p][m][2048] buffers + 1-stride coalesced L2 readback
+//      (replaces 120 x 3 = 360 serialized strided HBM2 loads with 2048-dword coalesced read!).
+//   4. Pass 1 caches BOTH surviving (idx, key) in LDS (512/wave) -> 0 HBM2 reads in Pass 2 & Scatter!
 __device__ __forceinline__ void pro7_select(
     const Pro7DeviceState* st, uint32_t M, uint32_t past, uint32_t hot, bool causal,
     uint32_t stride, uint32_t k, Pro7PhaseScratch& tile, uint32_t& gen) {
@@ -949,15 +1282,17 @@ __device__ __forceinline__ void pro7_select(
     const uint32_t span = (n + waves - 1u) / waves;
     const uint32_t begin = min(n, wave * span);
     const uint32_t len = min(span, n - begin);
-    const uint32_t* keys = st->d_scores + m * stride;
-    int32_t* ids = st->d_topk_ids + m * kMaxTopK;
-    constexpr uint32_t cap = 1024;
-    auto& indices = tile.sel.indices;
-    auto& bins    = tile.sel.bins;
-    auto& sums    = tile.sel.sums;
-    auto& chosen  = tile.sel.chosen;
-    uint32_t rank = min(n, k), prefix = 0, mask = 0;
-    uint32_t kept = 0;
+    const uint32_t* __restrict__ keys = st->d_scores + uint64_t{m} * stride;
+    int32_t* __restrict__ ids = st->d_topk_ids + uint64_t{m} * kMaxTopK;
+    uint32_t* __restrict__ d_hist_base = st->d_hist;
+    constexpr uint32_t cap = 512u;
+    auto& indices    = tile.sel.indices;
+    auto& keys_cache = tile.sel.keys_cache;
+    auto& bins       = tile.sel.bins;
+    auto& sums       = tile.sel.sums;
+    auto& chosen     = tile.sel.chosen;
+    uint32_t rank = min(n, k), prefix = 0u, mask = 0u;
+    uint32_t kept = 0u;
     const uint64_t lower = (1ull << lane) - 1ull;
 
     constexpr uint32_t kShifts[3] = {21u, 10u, 0u};
@@ -968,43 +1303,116 @@ __device__ __forceinline__ void pro7_select(
         const uint32_t nbins = kBins[p];
         const uint32_t bmask = nbins - 1u;
         const uint32_t chunk = nbins >> 8; // 8 bins/thread (11-bit) or 4 bins/thread (10-bit)
-        for (uint32_t idx = t; idx < nbins; idx += 256u) bins[idx] = 0u;
+        const uint32_t nbins_u4 = nbins >> 2;
+        uint4* bins4 = reinterpret_cast<uint4*>(bins);
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (uint32_t idx = t; idx < nbins_u4; idx += 256u) bins4[idx] = z4;
         __syncthreads();
-        const bool compact = (p == 2u) && (kept <= cap);
-        const uint32_t count = compact ? kept : len;
-        for (uint32_t i = 0; i < count; i += 64) {
-            const bool valid = i + lane < count;
-            const uint32_t j = compact && valid ? indices[w][i + lane] : begin + i + lane;
-            const uint32_t key = valid ? keys[j] : 0u;
-            if (p == 1u) {
-                const uint64_t votes = __ballot(valid && key >= prefix);
-                const uint32_t pos = kept + __popcll(votes & lower);
-                if (valid && key >= prefix && pos < cap) indices[w][pos] = j;
-                kept += __popcll(votes);
+
+        if (p == 2u && kept <= cap) {
+            // Fast path: 100% from LDS keys_cache (0 HBM2 reads!)
+            for (uint32_t i = 0u; i < kept; i += 64u) {
+                const bool valid = (i + lane) < kept;
+                const uint32_t key = valid ? keys_cache[w][i + lane] : 0u;
+                pro7_hist_add_wave64(bins, valid && ((key & mask) == prefix), (key >> shift) & bmask, lane);
             }
-            if (valid && (key & mask) == prefix) atomicAdd(&bins[(key >> shift) & bmask], 1u);
+        } else {
+            // 4-way unrolled coalesced HBM2 scan (1,024 B/wave in flight, 0 alignment assumptions!)
+            uint32_t i = 0u;
+            for (; i + 256u <= len; i += 256u) {
+                const uint32_t j0 = begin + i + lane;
+                const uint32_t j1 = j0 + 64u;
+                const uint32_t j2 = j0 + 128u;
+                const uint32_t j3 = j0 + 192u;
+                const uint32_t k0 = keys[j0];
+                const uint32_t k1 = keys[j1];
+                const uint32_t k2 = keys[j2];
+                const uint32_t k3 = keys[j3];
+                if (p == 1u) {
+                    const uint32_t js[4] = {j0, j1, j2, j3};
+                    const uint32_t ks[4] = {k0, k1, k2, k3};
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t ku = ks[u];
+                        const bool surv = (ku >= prefix);
+                        const uint64_t votes = __ballot(surv);
+                        if (votes) {
+                            const uint32_t pos = kept + static_cast<uint32_t>(__popcll(votes & lower));
+                            if (surv && pos < cap) {
+                                indices[w][pos] = js[u];
+                                keys_cache[w][pos] = ku;
+                            }
+                            kept += static_cast<uint32_t>(__popcll(votes));
+                        }
+                        pro7_hist_add_wave64(bins, (ku & mask) == prefix, (ku >> shift) & bmask, lane);
+                    }
+                } else if (p == 0u) {
+                    pro7_hist_add_wave64(bins, true, (k0 >> shift) & bmask, lane);
+                    pro7_hist_add_wave64(bins, true, (k1 >> shift) & bmask, lane);
+                    pro7_hist_add_wave64(bins, true, (k2 >> shift) & bmask, lane);
+                    pro7_hist_add_wave64(bins, true, (k3 >> shift) & bmask, lane);
+                } else {
+                    pro7_hist_add_wave64(bins, (k0 & mask) == prefix, (k0 >> shift) & bmask, lane);
+                    pro7_hist_add_wave64(bins, (k1 & mask) == prefix, (k1 >> shift) & bmask, lane);
+                    pro7_hist_add_wave64(bins, (k2 & mask) == prefix, (k2 >> shift) & bmask, lane);
+                    pro7_hist_add_wave64(bins, (k3 & mask) == prefix, (k3 >> shift) & bmask, lane);
+                }
+            }
+            for (; i < len; i += 64u) {
+                const bool valid = (i + lane) < len;
+                const uint32_t j = begin + i + lane;
+                const uint32_t key = valid ? keys[j] : 0u;
+                if (p == 1u) {
+                    const bool surv = valid && (key >= prefix);
+                    const uint64_t votes = __ballot(surv);
+                    if (votes) {
+                        const uint32_t pos = kept + static_cast<uint32_t>(__popcll(votes & lower));
+                        if (surv && pos < cap) {
+                            indices[w][pos] = j;
+                            keys_cache[w][pos] = key;
+                        }
+                        kept += static_cast<uint32_t>(__popcll(votes));
+                    }
+                }
+                pro7_hist_add_wave64(bins, valid && ((key & mask) == prefix), (key >> shift) & bmask, lane);
+            }
         }
         __syncthreads();
-        // Alternate buffers so a fast CTA cannot overwrite a peer's input.
-        uint32_t* hist = st->d_hist + (p & 1u) * gridDim.x * kPro7RadixMaxBins;
+
+        // L2 atomicAdd into pass-disjoint global histogram ghist[p][m][0..nbins-1]
+        // (zeroed by scan before scan->select barrier -> 0 extra barriers, 0 hazards!).
+        uint32_t* __restrict__ ghist = d_hist_base + p * kMaxDecodeM * kPro7RadixMaxBins
+                                     + m * kPro7RadixMaxBins;
         for (uint32_t idx = t; idx < nbins; idx += 256u) {
-            hist[blockIdx.x * kPro7RadixMaxBins + idx] = bins[idx];
+            const uint32_t v = bins[idx];
+            if (v) atomicAdd(&ghist[idx], v);
         }
         pro7_grid_barrier_l2(st->d_bar_cnt, gen);
+
+        // Coalesced 128-bit L2 readback into LDS bins (1-2 uint4 loads/thread vs 120 strided loads!).
+        const uint4* __restrict__ ghist4 = reinterpret_cast<const uint4*>(ghist);
+        if (nbins_u4 == 512u) {
+            const uint4 g0 = ghist4[t];
+            const uint4 g1 = ghist4[t + 256u];
+            bins4[t]        = g0;
+            bins4[t + 256u] = g1;
+        } else {
+            for (uint32_t idx = t; idx < nbins_u4; idx += 256u) bins4[idx] = ghist4[idx];
+        }
+        __syncthreads();
 
         uint32_t local_f[8];
         uint32_t thr_sum = 0u;
         for (uint32_t c = 0u; c < chunk; ++c) {
             const uint32_t bin = (nbins - 1u) - (t * chunk + c);
-            uint32_t freq = 0u;
-            for (uint32_t b = m; b < gridDim.x; b += M) freq += hist[b * kPro7RadixMaxBins + bin];
+            const uint32_t freq = bins[bin];
             local_f[c] = freq;
             thr_sum += freq;
         }
         uint32_t thr_end = pro7_wave_prefix(thr_sum, lane);
         if (lane == 63u) sums[w] = thr_end;
         __syncthreads();
-        for (uint32_t a = 0; a < w; ++a) thr_end += sums[a];
+        for (uint32_t a = 0u; a < w; ++a) thr_end += sums[a];
         const uint32_t thr_beg = thr_end - thr_sum;
         if (thr_end >= rank && thr_beg < rank) {
             uint32_t running = thr_beg;
@@ -1026,24 +1434,67 @@ __device__ __forceinline__ void pro7_select(
     }
 
     // Count then scatter in token order, taking exactly rank cutoff ties.
-    // Pass 2 wrote buffer 0 (p=2, p&1==0), so buffer 1 (offset gridDim.x * kPro7RadixMaxBins) is hazard-free.
-    uint32_t* counts = st->d_hist + gridDim.x * kPro7RadixMaxBins + m * 2u;
-    const uint32_t count = kept <= cap ? kept : len;
-    uint32_t above = 0, same = 0;
+    // Disjoint counts region starts at 3 * kMaxDecodeM * kPro7RadixMaxBins (49,152).
+    uint32_t* __restrict__ counts = d_hist_base + 3u * kMaxDecodeM * kPro7RadixMaxBins + m * 2u;
+    const bool use_cache = (kept <= cap);
+    const uint32_t count = use_cache ? kept : len;
+    const uint32_t k_eff = min(k, n);
+    uint32_t above = 0u, same = 0u;
     for (int pass = 0; pass < 2; ++pass) {
-        for (uint32_t i = 0; i < count; i += 64) {
-            const bool valid = i + lane < count;
-            const uint32_t j = kept <= cap && valid ? indices[w][i + lane] : begin + i + lane;
-            const uint32_t key = valid ? keys[j] : 0u;
-            const uint64_t gt = __ballot(valid && key > prefix);
-            const uint64_t eq = __ballot(valid && key == prefix);
-            if (pass && valid) {
-                if (key > prefix) ids[above + __popcll(gt & lower)] = hot + j;
-                const uint32_t tie = same + __popcll(eq & lower);
-                if (key == prefix && tie < rank) ids[min(k, n) - rank + tie] = hot + j;
+        if (use_cache) {
+            // Fast path: 100% from LDS indices & keys_cache (0 HBM2 reads!)
+            for (uint32_t i = 0u; i < count; i += 64u) {
+                const bool valid = (i + lane) < count;
+                const uint32_t key = valid ? keys_cache[w][i + lane] : 0u;
+                const uint64_t gt = __ballot(valid && key > prefix);
+                const uint64_t eq = __ballot(valid && key == prefix);
+                if (pass && valid) {
+                    const uint32_t j = indices[w][i + lane];
+                    if (key > prefix) ids[above + __popcll(gt & lower)] = static_cast<int32_t>(hot + j);
+                    const uint32_t tie = same + static_cast<uint32_t>(__popcll(eq & lower));
+                    if (key == prefix && tie < rank) ids[k_eff - rank + tie] = static_cast<int32_t>(hot + j);
+                }
+                above += static_cast<uint32_t>(__popcll(gt));
+                same += static_cast<uint32_t>(__popcll(eq));
             }
-            above += __popcll(gt);
-            same += __popcll(eq);
+        } else {
+            // Lossless dense fallback (4-way unrolled coalesced loads when > 512 survivors/wave)
+            uint32_t i = 0u;
+            for (; i + 256u <= count; i += 256u) {
+                const uint32_t j0 = begin + i + lane;
+                const uint32_t j1 = j0 + 64u;
+                const uint32_t j2 = j0 + 128u;
+                const uint32_t j3 = j0 + 192u;
+                const uint32_t ks[4] = {keys[j0], keys[j1], keys[j2], keys[j3]};
+                const uint32_t js[4] = {j0, j1, j2, j3};
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const uint32_t ku = ks[u];
+                    const uint64_t gt = __ballot(ku > prefix);
+                    const uint64_t eq = __ballot(ku == prefix);
+                    if (pass) {
+                        if (ku > prefix) ids[above + __popcll(gt & lower)] = static_cast<int32_t>(hot + js[u]);
+                        const uint32_t tie = same + static_cast<uint32_t>(__popcll(eq & lower));
+                        if (ku == prefix && tie < rank) ids[k_eff - rank + tie] = static_cast<int32_t>(hot + js[u]);
+                    }
+                    above += static_cast<uint32_t>(__popcll(gt));
+                    same += static_cast<uint32_t>(__popcll(eq));
+                }
+            }
+            for (; i < count; i += 64u) {
+                const bool valid = (i + lane) < count;
+                const uint32_t j = begin + i + lane;
+                const uint32_t key = valid ? keys[j] : 0u;
+                const uint64_t gt = __ballot(valid && key > prefix);
+                const uint64_t eq = __ballot(valid && key == prefix);
+                if (pass && valid) {
+                    if (key > prefix) ids[above + __popcll(gt & lower)] = static_cast<int32_t>(hot + j);
+                    const uint32_t tie = same + static_cast<uint32_t>(__popcll(eq & lower));
+                    if (key == prefix && tie < rank) ids[k_eff - rank + tie] = static_cast<int32_t>(hot + j);
+                }
+                above += static_cast<uint32_t>(__popcll(gt));
+                same += static_cast<uint32_t>(__popcll(eq));
+            }
         }
         if (!pass) {
             if (!lane) {
@@ -1051,8 +1502,8 @@ __device__ __forceinline__ void pro7_select(
                 counts[wave * 2u * M + 1u] = same;
             }
             pro7_grid_barrier_l2(st->d_bar_cnt, gen);
-            above = same = 0;
-            for (uint32_t a = lane; a < wave; a += 64) {
+            above = same = 0u;
+            for (uint32_t a = lane; a < wave; a += 64u) {
                 above += counts[a * 2u * M];
                 same += counts[a * 2u * M + 1u];
             }
@@ -1065,8 +1516,98 @@ __device__ __forceinline__ void pro7_select(
     pro7_grid_barrier_l2(st->d_bar_cnt, gen);
 }
 
-// __noinline__ 1-arg phase helpers keep peak live SGPRs well under Vega20's 100-SGPR limit -> 0 spills!
-__device__ __attribute__((noinline)) void pro7_op_dsa_scan_select(Pro7SharedScratch& sh) noexcept {
+// W110-A: Score a 64-token block from LDS tile across up to 4 query rows (m_base..m_base+m_cnt-1)
+// with g-outer loop so row_u32 LDS reads & even/odd nibble expansions happen ONCE instead of M times!
+// Uses explicit scalar accumulators (hdot0..3) -> 100% VGPR-resident, ZERO stack scratch alloca!
+__device__ __forceinline__ void pro7_scan_score_block_q8_m4(
+    const uint8_t*  row72,
+    const int8_t*   q8_lds,
+    const float*    q_sc_lds,   // pre-multiplied by 0.5f!
+    const float*    w_lds,
+    uint32_t        m_base,
+    uint32_t        m_cnt,      // 1..4
+    uint32_t        tok,
+    uint32_t        phys_hot_end,
+    uint32_t        phys_past_len,
+    bool            causal,
+    uint32_t*       __restrict__ d_scores,
+    uint32_t        score_stride) noexcept
+{
+    const uint2* row_u2 = reinterpret_cast<const uint2*>(row72);
+    const uint2 sc_u2 = row_u2[8]; // bytes 64..71: 4 x FP16 scales in 1 ds_read_b64!
+    const float gs0 = pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.x & 0xFFFFu));
+    const float gs1 = pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.x >> 16));
+    const float gs2 = pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.y & 0xFFFFu));
+    const float gs3 = pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.y >> 16));
+
+    float h0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float h1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float h2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float h3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    auto accum_m = [&](uint32_t m, uint32_t g, float gs,
+                       int32_t ke0, int32_t ko0, int32_t ke1, int32_t ko1,
+                       int32_t ke2, int32_t ko2, int32_t ke3, int32_t ko3,
+                       float hd[4]) {
+        const int8_t* qm = q8_lds + m * (kIdxHeads * kIdxDim) + g * 32u;
+        const float* qscm = q_sc_lds + m * (kIdxHeads * 4u) + g;
+#pragma unroll
+        for (uint32_t h = 0u; h < kIdxHeads; ++h) {
+            const int4* qh4 = reinterpret_cast<const int4*>(qm + h * kIdxDim);
+            const int4 qa = qh4[0];
+            const int4 qb = qh4[1];
+            int32_t acc = pro7_sdot4(qa.x, ke0, 0);
+            acc = pro7_sdot4(qa.y, ko0, acc);
+            acc = pro7_sdot4(qa.z, ke1, acc);
+            acc = pro7_sdot4(qa.w, ko1, acc);
+            acc = pro7_sdot4(qb.x, ke2, acc);
+            acc = pro7_sdot4(qb.y, ko2, acc);
+            acc = pro7_sdot4(qb.z, ke3, acc);
+            acc = pro7_sdot4(qb.w, ko3, acc);
+            hd[h] = fmaf(static_cast<float>(acc), gs * qscm[h * 4u], hd[h]);
+        }
+    };
+
+#pragma unroll 1
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        const uint2 k01 = row_u2[g * 2u + 0u];
+        const uint2 k23 = row_u2[g * 2u + 1u];
+        const int32_t ke0 = pro7_expand_i4_even(k01.x);
+        const int32_t ko0 = pro7_expand_i4_odd(k01.x);
+        const int32_t ke1 = pro7_expand_i4_even(k01.y);
+        const int32_t ko1 = pro7_expand_i4_odd(k01.y);
+        const int32_t ke2 = pro7_expand_i4_even(k23.x);
+        const int32_t ko2 = pro7_expand_i4_odd(k23.x);
+        const int32_t ke3 = pro7_expand_i4_even(k23.y);
+        const int32_t ko3 = pro7_expand_i4_odd(k23.y);
+        const float gs = (g == 0u) ? gs0 : ((g == 1u) ? gs1 : ((g == 2u) ? gs2 : gs3));
+
+        accum_m(m_base + 0u, g, gs, ke0, ko0, ke1, ko1, ke2, ko2, ke3, ko3, h0);
+        if (m_cnt > 1u) accum_m(m_base + 1u, g, gs, ke0, ko0, ke1, ko1, ke2, ko2, ke3, ko3, h1);
+        if (m_cnt > 2u) accum_m(m_base + 2u, g, gs, ke0, ko0, ke1, ko1, ke2, ko2, ke3, ko3, h2);
+        if (m_cnt > 3u) accum_m(m_base + 3u, g, gs, ke0, ko0, ke1, ko1, ke2, ko2, ke3, ko3, h3);
+    }
+
+    const uint32_t col = tok - phys_hot_end;
+    auto emit_m = [&](uint32_t m, const float hd[4]) {
+        if (causal && tok > phys_past_len + m) return;
+        const float* wm = w_lds + m * kIdxHeads;
+        float total = 0.0f;
+#pragma unroll
+        for (uint32_t h = 0u; h < kIdxHeads; ++h) {
+            total = fmaf(wm[h], fmaxf(0.0f, hd[h]), total);
+        }
+        d_scores[uint64_t{m} * score_stride + col] = pro7_score_key(total);
+    };
+    emit_m(m_base + 0u, h0);
+    if (m_cnt > 1u) emit_m(m_base + 1u, h1);
+    if (m_cnt > 2u) emit_m(m_base + 2u, h2);
+    if (m_cnt > 3u) emit_m(m_base + 3u, h3);
+}
+
+// __noinline__ 1-arg phase helpers keep peak live SGPRs & VGPRs well under Vega20 limits -> 0 spills!
+// W110-A: Split scan & select into two __noinline__ 1-arg helpers.
+__device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh) noexcept {
     const volatile Pro7PollCtx& vctx = sh.ctx;
     const Pro7DeviceState* st = vctx.st;
     const uint32_t L = vctx.dsa_layer;
@@ -1137,36 +1678,74 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan_select(Pro7SharedScra
     __syncthreads();
 
     const bool use_q12 = (eff_flags & kPro7FlagQ12Udot8) != 0u;
+    const bool box = (eff_flags & kPro7FlagBox64) && lp->box64_meta && lp->box64_minmax &&
+                     (past_len > hot_end) && (past_len - hot_end >= 16384u);
+
     if (!use_q12) {
         const uint32_t total_groups = M * kIdxHeads * 4u;
         for (uint32_t grp = threadIdx.x; grp < total_groups; grp += blockDim.x) {
             const uint32_t base = grp * 32u;
             float amax = 0.0f;
-            for (uint32_t i = 0; i < 32u; ++i) {
+            for (uint32_t i = 0u; i < 32u; ++i) {
                 amax = fmaxf(amax, fabsf(pro7_fp16_to_f32(sh.tile.scan.q_idx_fp16[base + i])));
             }
             const float q_sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_sc = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
-            sh.tile.scan.q_sc[grp] = q_sc;
-            for (uint32_t i = 0; i < 32u; ++i) {
-                int32_t qi = static_cast<int32_t>(rintf(pro7_fp16_to_f32(sh.tile.scan.q_idx_fp16[base + i]) * inv_sc));
-                qi = (qi > 127) ? 127 : ((qi < -127) ? -127 : qi);
-                sh.tile.scan.q8[base + i] = static_cast<int8_t>(qi);
+            // Pre-multiply by 0.5f once here instead of per-token per-group!
+            sh.tile.scan.q_sc[grp] = q_sc * 0.5f;
+            // Store Q8 in even/odd de-interleaved order ([q0,q2,q4,q6], [q1,q3,q5,q7]) to pair
+            // with pro7_expand_i4_even/odd (bit-exact int32 sdot4 sum, 2.25x fewer unpack VALUs!).
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                const uint32_t d0 = base + p * 8u;
+                int8_t qe[4], qo[4];
+#pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    int32_t qi0 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(sh.tile.scan.q_idx_fp16[d0 + j * 2u + 0u]) * inv_sc));
+                    int32_t qi1 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(sh.tile.scan.q_idx_fp16[d0 + j * 2u + 1u]) * inv_sc));
+                    qi0 = (qi0 > 127) ? 127 : ((qi0 < -127) ? -127 : qi0);
+                    qi1 = (qi1 > 127) ? 127 : ((qi1 < -127) ? -127 : qi1);
+                    qe[j] = static_cast<int8_t>(qi0);
+                    qo[j] = static_cast<int8_t>(qi1);
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    sh.tile.scan.q8[d0 + j]      = qe[j];
+                    sh.tile.scan.q8[d0 + 4u + j] = qo[j];
+                }
             }
         }
-        __syncthreads();
     }
+    if (box) {
+        // Precompute ||q_{m,h}||_2 * (1 + kRelGuard) ONCE for cooperative Wave64 Box64!
+        const uint32_t total_heads = M * kIdxHeads;
+        if (threadIdx.x < total_heads) {
+            const uint16_t* qh = sh.tile.scan.q_idx_fp16 + threadIdx.x * kIdxDim;
+            float qn2 = 0.0f;
+            bool nonfin = false;
+            for (uint32_t d = 0u; d < kIdxDim; ++d) {
+                const float qv = pro7_fp16_to_f32(qh[d]);
+                if (!isfinite(qv)) { nonfin = true; break; }
+                qn2 = fmaf(qv, qv, qn2);
+            }
+            sh.tile.scan.q_norm[threadIdx.x] = nonfin ? __builtin_huge_valf() : (sqrtf(qn2) * (1.0f + 1.6e-5f));
+        }
+    }
+    __syncthreads();
 
-    const bool box = (eff_flags & kPro7FlagBox64) && lp->box64_meta && lp->box64_minmax &&
-                     (past_len > hot_end) && (past_len - hot_end >= 16384u);
     const uint32_t first = phys_hot_end >> 6;
     const uint32_t last = (phys_eff_past + 63u) >> 6;
-    uint32_t* active_blocks = st->d_hist + 2u * gridDim.x * kPro7RadixMaxBins;
+    uint32_t* __restrict__ active_blocks = st->d_hist + 2u * gridDim.x * kPro7RadixMaxBins;
+    uint32_t* __restrict__ thresh_buf    = active_blocks - kMaxDecodeM;
     if (!tid) *active_blocks = last - first;
     const uint32_t seed = box ? first + 256u : last;
 
     // Publish the hit reset with the first scan barrier, before any split adds.
     if (!tid) *st->d_skv_hits = 0u;
+
+    const uint8_t* __restrict__ idx_i4_ptr = lp->idx_i4;
+    uint32_t* __restrict__ d_scores_ptr = st->d_scores;
+    const uint32_t score_stride = lp->max_tokens;
+
     if (avail <= topk) {
         for (uint32_t i = tid; i < M * avail; i += step) {
             st->d_topk_ids[(i / avail) * kMaxTopK + i % avail] =
@@ -1174,108 +1753,211 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan_select(Pro7SharedScra
         }
         pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
     } else {
-        for (uint32_t phase = 0; phase <= uint32_t(box); ++phase) {
+        const uint32_t lane = threadIdx.x & 63u;
+        const uint32_t wave_local = threadIdx.x >> 6;
+        const uint32_t waves = step >> 6;
+        uint4* tile4 = sh.tile.scan.rows4[wave_local];
+        uint2* tile2 = sh.tile.scan.rows[wave_local];
+        const uint8_t* row72 = reinterpret_cast<const uint8_t*>(tile2 + lane * 9u);
+
+        auto score_loaded_block = [&](uint32_t blk) {
+            const uint32_t tok = blk * 64u + lane;
+            if (tok < phys_hot_end || tok >= phys_eff_past) return;
+            if (!use_q12) {
+                for (uint32_t mb = 0u; mb < M; mb += 4u) {
+                    const uint32_t mc = (mb + 4u < M) ? 4u : (M - mb);
+                    pro7_scan_score_block_q8_m4(
+                        row72, sh.tile.scan.q8, sh.tile.scan.q_sc, sh.tile.scan.w,
+                        mb, mc, tok, phys_hot_end, phys_past_len, causal,
+                        d_scores_ptr, score_stride);
+                }
+            } else {
+                const uint32_t col = tok - phys_hot_end;
+                for (uint32_t m = 0u; m < M; ++m) {
+                    if (causal && tok > phys_past_len + m) continue;
+                    const float sc = pro7_score_tok_i4_q12_udot8_fp16q(
+                        row72, sh.tile.scan.q_idx_fp16 + m * kIdxHeads * kIdxDim,
+                        sh.tile.scan.w + m * kIdxHeads);
+                    d_scores_ptr[uint64_t{m} * score_stride + col] = pro7_score_key(sc);
+                }
+            }
+        };
+
+        auto load_partial_block = [&](uint32_t blk) {
+            const uint2* __restrict__ src2 = reinterpret_cast<const uint2*>(
+                idx_i4_ptr + uint64_t{blk * 64u} * kIdxI4RowBytes);
+            const uint32_t limit = min(64u, phys_eff_past - blk * 64u) * 9u;
+            for (uint32_t i = lane; i < limit; i += 64u) tile2[i] = src2[i];
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        };
+
+        for (uint32_t phase = 0u; phase <= uint32_t(box); ++phase) {
             const uint32_t lo = phase ? seed : first;
             const uint32_t hi = phase ? last : seed;
+
             if (phase) {
                 if (blockIdx.x < M) {
                     const uint32_t m = blockIdx.x;
                     auto& sample = sh.tile.scan.sample;
-                    sample[threadIdx.x] = 0;
+                    sample[threadIdx.x] = 0u;
                     __syncthreads();
-                    for (uint32_t i = threadIdx.x; i < seed * 64u - phys_hot_end; i += 256u)
-                        atomicAdd(&sample[st->d_scores[m * lp->max_tokens + i] >> 24], 1u);
+                    const uint32_t sample_n = seed * 64u - phys_hot_end;
+                    for (uint32_t i = threadIdx.x; i < sample_n; i += 256u) {
+                        atomicAdd(&sample[d_scores_ptr[uint64_t{m} * score_stride + i] >> 24], 1u);
+                    }
                     __syncthreads();
                     if (!threadIdx.x) {
                         uint32_t r = topk;
-                        uint32_t bin = 255;
+                        uint32_t bin = 255u;
                         while (bin && sample[bin] < r) r -= sample[bin--];
-                        st->d_hist[m] = bin << 24;
+                        thresh_buf[m] = bin << 24;
                     }
                 }
                 pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
+                if (threadIdx.x < M) sh.tile.scan.thresh[threadIdx.x] = thresh_buf[threadIdx.x];
+                __syncthreads();
             }
-            const uint32_t lane = threadIdx.x & 63u;
-            const uint32_t waves = step >> 6;
-            uint64_t active = ~0ull;
-            uint32_t bit = 0;
-            for (uint32_t b = lo + (tid >> 6); b < hi; b += waves, bit = (bit + 1u) & 63u) {
-                if (phase && !bit) {
-                    const uint32_t probe = b + lane * waves;
-                    bool skip = false;
-                    if (probe < hi) {
-                        const Box64Meta8 meta = lp->box64_meta[probe];
-                        if (pro7_box64_is_valid_full(meta)) {
-                            skip = true;
-                            for (uint32_t m = 0; m < M; ++m) {
-                                const float ub = pro7_box64_block_ub_0fn(
-                                    sh.tile.scan.q_idx_fp16 + m * kIdxHeads * kIdxDim, sh.tile.scan.w + m * kIdxHeads,
-                                    meta, lp->box64_minmax + uint64_t{probe} * kBox64MinMaxBytes,
-                                    use_q12 ? (1.0f / 2047.0f) : (1.0f / 127.0f));
-                                if (!isfinite(ub) || pro7_score_key(ub) >= st->d_hist[m]) {
-                                    skip = false;
-                                    break;
-                                }
+
+            if (phase == 0u) {
+                // Software-pipelined 5 x uint4 (4,608 B) unbranched coalesced block loader!
+                const uint32_t full_hi = phys_eff_past >> 6;
+                const uint32_t pipe_hi = (hi < full_hi) ? hi : full_hi;
+                uint32_t b = lo + (tid >> 6);
+                if (b < pipe_hi) {
+                    const uint4* __restrict__ s0 = reinterpret_cast<const uint4*>(
+                        idx_i4_ptr + uint64_t{b * 64u} * kIdxI4RowBytes);
+                    uint4 r0 = s0[lane + 0u];
+                    uint4 r1 = s0[lane + 64u];
+                    uint4 r2 = s0[lane + 128u];
+                    uint4 r3 = s0[lane + 192u];
+                    uint4 r4 = (lane < 32u) ? s0[lane + 256u] : make_uint4(0u, 0u, 0u, 0u);
+
+                    for (; b < pipe_hi; b += waves) {
+                        tile4[lane + 0u]   = r0;
+                        tile4[lane + 64u]  = r1;
+                        tile4[lane + 128u] = r2;
+                        tile4[lane + 192u] = r3;
+                        if (lane < 32u) tile4[lane + 256u] = r4;
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+                        const uint32_t bn = b + waves;
+                        if (bn < pipe_hi) {
+                            const uint4* __restrict__ sn = reinterpret_cast<const uint4*>(
+                                idx_i4_ptr + uint64_t{bn * 64u} * kIdxI4RowBytes);
+                            r0 = sn[lane + 0u];
+                            r1 = sn[lane + 64u];
+                            r2 = sn[lane + 128u];
+                            r3 = sn[lane + 192u];
+                            if (lane < 32u) r4 = sn[lane + 256u];
+                        }
+                        score_loaded_block(b);
+                    }
+                }
+                // Handle single final partial block (if any)
+                for (; b < hi; b += waves) {
+                    load_partial_block(b);
+                    score_loaded_block(b);
+                }
+            } else {
+                // Phase 1 (Box64 enabled): cooperative Wave64 128B coalesced block pruner!
+                const float extra_rel = use_q12 ? (1.0f / 2047.0f) : (1.0f / 127.0f);
+                const uint32_t full_hi = phys_eff_past >> 6;
+                uint32_t skipped_cnt = 0u;
+                for (uint32_t b = lo + (tid >> 6); b < hi; b += waves) {
+                    const Box64Meta8 meta = lp->box64_meta[b];
+                    const bool skip = pro7_box64_can_prune_wave64(
+                        M, sh.tile.scan.q_idx_fp16, sh.tile.scan.w, sh.tile.scan.q_norm,
+                        sh.tile.scan.thresh, meta, lp->box64_minmax + uint64_t{b} * kBox64MinMaxBytes,
+                        extra_rel, lane);
+                    if (skip) {
+                        ++skipped_cnt;
+                        const uint32_t tok = b * 64u + lane;
+                        if (tok >= phys_hot_end && tok < phys_eff_past) {
+                            const uint32_t col = tok - phys_hot_end;
+                            for (uint32_t m = 0u; m < M; ++m) {
+                                if (causal && tok > phys_past_len + m) continue;
+                                d_scores_ptr[uint64_t{m} * score_stride + col] = 0u;
                             }
                         }
+                        continue;
                     }
-                    active = __ballot(!skip);
-                    if (!lane && active != ~0ull) atomicSub(active_blocks, uint32_t(__popcll(~active)));
-                }
-                const bool keep = (active >> bit) & 1u;
-                const uint32_t tok = b * 64u + lane;
-                auto* tile = sh.tile.scan.rows[threadIdx.x >> 6];
-                if (keep) {
-                    // One wave owns a 64-row block. Load contiguous 512-byte
-                    // stripes, including a bounded final partial block.
-                    const auto* src = reinterpret_cast<const uint2*>(
-                        lp->idx_i4 + uint64_t{b * 64u} * kIdxI4RowBytes);
-                    const uint32_t limit = min(64u, phys_eff_past - b * 64u) * 9u;
-#pragma unroll
-                    for (uint32_t i = lane; i < 576u; i += 64u)
-                        if (i < limit) tile[i] = src[i];
-                    // Wave64 lockstep, no cross-wave LDS readers.
-                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-                }
-                if (tok < phys_hot_end || tok >= phys_eff_past) continue;
-                const auto* row72 = reinterpret_cast<const uint8_t*>(tile + lane * 9u);
-                const auto* row_u16 = reinterpret_cast<const uint16_t*>(row72);
-                float scales[4];
-                if (keep && !use_q12) {
-#pragma unroll
-                    for (int g = 0; g < 4; ++g) scales[g] = pro7_fp16_to_f32(row_u16[32 + g]);
-                }
-                for (uint32_t m = 0; m < M; ++m) {
-                    if (causal && tok > phys_past_len + m) continue;
-                    uint32_t key = 0;
-                    if (keep) {
-                        const float sc = use_q12
-                            ? pro7_score_tok_i4_q12_udot8_fp16q(
-                                  row72, sh.tile.scan.q_idx_fp16 + m * kIdxHeads * kIdxDim, sh.tile.scan.w + m * kIdxHeads)
-                            : pro7_score_tok_i4_sdot4_q8_lds(
-                                  row_u16, scales, sh.tile.scan.q8 + m * kIdxHeads * kIdxDim,
-                                  sh.tile.scan.q_sc + m * kIdxHeads * 4u, sh.tile.scan.w + m * kIdxHeads);
-                        key = pro7_score_key(sc);
+                    if (b < full_hi) {
+                        const uint4* __restrict__ s0 = reinterpret_cast<const uint4*>(
+                            idx_i4_ptr + uint64_t{b * 64u} * kIdxI4RowBytes);
+                        const uint4 r0 = s0[lane + 0u];
+                        const uint4 r1 = s0[lane + 64u];
+                        const uint4 r2 = s0[lane + 128u];
+                        const uint4 r3 = s0[lane + 192u];
+                        const uint4 r4 = (lane < 32u) ? s0[lane + 256u] : make_uint4(0u, 0u, 0u, 0u);
+                        tile4[lane + 0u]   = r0;
+                        tile4[lane + 64u]  = r1;
+                        tile4[lane + 128u] = r2;
+                        tile4[lane + 192u] = r3;
+                        if (lane < 32u) tile4[lane + 256u] = r4;
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    } else {
+                        load_partial_block(b);
                     }
-                    st->d_scores[m * lp->max_tokens + tok - phys_hot_end] = key;
+                    score_loaded_block(b);
                 }
+                if (lane == 0u && skipped_cnt > 0u) atomicSub(active_blocks, skipped_cnt);
+            }
+
+            // Before the final scan->select barrier, cooperatively zero the 3 global radix
+            // histogram buffers d_hist[0 .. 3*kMaxDecodeM*2048 - 1] at zero extra barrier cost!
+            if (phase == uint32_t(box)) {
+                uint4* __restrict__ h4 = reinterpret_cast<uint4*>(st->d_hist);
+                const uint32_t zero_u4 = (3u * kMaxDecodeM * kPro7RadixMaxBins) >> 2;
+                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                for (uint32_t i = tid; i < zero_u4; i += step) h4[i] = z4;
             }
             pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
         }
-        if (!tid && st->profile_decode) sh.ctx.ticks.scanned = pro7_memrealtime();
+    }
+
+    if (threadIdx.x == 0u) {
+        sh.ctx.it_act_blks = *active_blocks;
+        sh.ctx.local_gen = local_gen;
+    }
+    if (!tid && st->profile_decode) sh.ctx.ticks.scanned = pro7_memrealtime();
+    __syncthreads();
+}
+
+__device__ __attribute__((noinline)) void pro7_op_dsa_select(Pro7SharedScratch& sh) noexcept {
+    const volatile Pro7PollCtx& vctx = sh.ctx;
+    const Pro7DeviceState* st = vctx.st;
+    const uint32_t L = vctx.dsa_layer;
+    const uint32_t slot_id = vctx.it_slot;
+    const uint32_t tok_base = vctx.it_tok_base;
+    const uint32_t M = vctx.it_m;
+    const uint32_t past_len = vctx.it_past;
+    const uint32_t topk = vctx.it_eff_topk;
+    const uint32_t cmd_flags = vctx.it_flags;
+    const uint32_t cmd_aux = vctx.it_aux;
+    uint32_t local_gen = vctx.local_gen;
+
+    const Pro7LayerDevicePtrs* lp = &st->layers[L];
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t step = gridDim.x * blockDim.x;
+    const uint32_t sl_idx = slot_id * kDsaLayers + L;
+    const bool causal = (cmd_flags & kPro7FlagCausal) != 0u;
+    const uint32_t eff_past = past_len + (causal ? M : 0u);
+    const uint32_t hot_end_raw = ((cmd_flags & kPro7FlagHotPrefix) != 0u) ? cmd_aux : 0u;
+    const uint32_t hot_end = (hot_end_raw < eff_past) ? hot_end_raw : eff_past;
+    const uint32_t phys_hot_end = tok_base + hot_end;
+    const uint32_t phys_past_len = tok_base + past_len;
+    const uint32_t avail = eff_past - hot_end;
+
+    if (avail > topk) {
         pro7_select(st, M, phys_past_len, phys_hot_end, causal, lp->max_tokens, topk, sh.tile, local_gen);
     }
 
-    if (threadIdx.x == 0u) sh.ctx.it_act_blks = *active_blocks;
-    if (!tid && st->profile_decode) {
-        if (avail <= topk) sh.ctx.ticks.scanned = pro7_memrealtime();
-        sh.ctx.ticks.selected = pro7_memrealtime();
-    }
+    if (!tid && st->profile_decode) sh.ctx.ticks.selected = pro7_memrealtime();
 
     if ((cmd_flags & kPro7FlagStashTopk) != 0u && st->d_topk_stash &&
         st->d_topk_stash_count && st->d_topk_stash_gen && st->d_topk_stash_m) {
         int32_t* stash_dst = st->d_topk_stash + uint64_t{sl_idx} * kMaxDecodeM * kMaxTopK;
-        for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t m = 0u; m < M; ++m) {
             const uint32_t vis_k = min(topk, pro7_visible(phys_past_len, phys_hot_end, m, causal));
             const int32_t* src_row = st->d_topk_ids + uint64_t{m} * kMaxTopK;
             int32_t* dst_row = stash_dst + uint64_t{m} * kMaxTopK;
@@ -1367,7 +2049,7 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_mqa_combine(Pro7SharedScra
             lp->k4v2, lp->pin_bitmap, lp->sp_index, lp->skv_pool,
             lp->sp_table_cap, lp->skv_slots, eff_flags,
             st->d_split_m, st->d_split_l, st->d_split_o, st->d_skv_hits, blockIdx.x,
-            max_tok_excl);
+            sh.tile.mqa, max_tok_excl);
     }
     pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
     if (!tid && st->profile_decode) sh.ctx.ticks.split = pro7_memrealtime();
@@ -1859,10 +2541,11 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_dispatch(Pro7SharedScratch
             __syncthreads();
         }
         if (!is_rolm) {
-            pro7_op_dsa_scan_select(sh);
+            pro7_op_dsa_scan(sh);
             if (sh.ctx.it_eff_topk == 0u) {
                 continue;
             }
+            pro7_op_dsa_select(sh);
         }
         pro7_op_dsa_mqa_combine(sh);
         if (sh.ctx.status != static_cast<uint32_t>(Pro7Status::Ok)) break;
@@ -2469,7 +3152,8 @@ __device__ __attribute__((noinline)) void pro7_op_livemem_attn(Pro7SharedScratch
                 st->d_topk_ids,
                 k4v2_bank, nullptr, nullptr, nullptr,
                 0u, 0u, mqa_flags,
-                st->d_split_m, st->d_split_l, st->d_split_o, nullptr, blockIdx.x);
+                st->d_split_m, st->d_split_l, st->d_split_o, nullptr, blockIdx.x,
+                sh.tile.mqa);
         }
         pro7_grid_barrier(st->d_bar_cnt, local_gen);
         if (blockIdx.x < M) {
@@ -2851,6 +3535,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_dsa_sparse_mqa_eden_k4
     uint32_t        flags,
     uint32_t*       skv_hits_out)
 {
+    __shared__ Pro7MqaTileScratch s_mqa;
     const uint32_t m = blockIdx.x / n_splits;
     const uint32_t s = blockIdx.x % n_splits;
     if (m >= m_rows) return;
@@ -2860,7 +3545,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void pro7_dsa_sparse_mqa_eden_k4
         topk_ids + uint64_t{m} * topk,
         k4v2, pin_bitmap, sp_index, skv_pool,
         sp_table_cap, skv_slots, flags,
-        split_m, split_l, split_o, skv_hits_out, blockIdx.x);
+        split_m, split_l, split_o, skv_hits_out, blockIdx.x, s_mqa);
 }
 
 // ============================================================================

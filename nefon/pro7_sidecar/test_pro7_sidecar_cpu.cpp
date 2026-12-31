@@ -1806,6 +1806,501 @@ void test_w109c_client_ipc_roundtrip() {
     ::unlink(shm_path.c_str());
 }
 
+// ============================================================================
+// Wave-110 Track A: Exact Numerical Parity & 203K Top-K CPU Verification Suite
+// ============================================================================
+
+void test_w110a_expand_i4_even_odd_and_q8_parity() {
+    // 1. Exhaustive 65,536-word nibble parity of pro7_expand_i4_even / pro7_expand_i4_odd
+    for (uint32_t lo = 0u; lo <= 0xFFFFu; ++lo) {
+        const uint32_t hi = (lo * 2654435761u) >> 16;
+        const uint32_t w = lo | (hi << 16);
+        const int32_t ke = pro7_expand_i4_even(w);
+        const int32_t ko = pro7_expand_i4_odd(w);
+        for (int b = 0; b < 4; ++b) {
+            const uint32_t byte = (w >> (b * 8)) & 0xFFu;
+            const int8_t exp_e = static_cast<int8_t>(static_cast<int>(byte & 0xFu) * 2 - 15);
+            const int8_t exp_o = static_cast<int8_t>(static_cast<int>((byte >> 4) & 0xFu) * 2 - 15);
+            const int8_t got_e = static_cast<int8_t>((static_cast<uint32_t>(ke) >> (b * 8)) & 0xFFu);
+            const int8_t got_o = static_cast<int8_t>((static_cast<uint32_t>(ko) >> (b * 8)) & 0xFFu);
+            CHECK(got_e == exp_e);
+            CHECK(got_o == exp_o);
+        }
+    }
+
+    // 2. Bit-exact sdot4 parity of even/odd de-interleaved Q8 + g-outer M=4 scan vs baseline cpu_score_i4_q8_sdot4
+    std::mt19937 rng(11001);
+    std::uniform_int_distribution<int> unib(0, 15);
+    std::uniform_real_distribution<float> scd(0.005f, 0.75f);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    constexpr uint32_t M = 4u;
+    std::vector<uint16_t> q_fp16(M * kIdxHeads * kIdxDim);
+    std::vector<int8_t> q8_eo(M * kIdxHeads * kIdxDim);
+    std::vector<float> q_sc_half(M * kIdxHeads * 4u);
+    std::vector<float> w(M * kIdxHeads);
+    for (auto& q : q_fp16) q = pro7_f32_to_fp16(nd(rng));
+    for (auto& x : w) x = nd(rng);
+
+    for (uint32_t grp = 0u; grp < M * kIdxHeads * 4u; ++grp) {
+        const uint32_t base = grp * 32u;
+        float amax = 0.0f;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            amax = std::max(amax, std::fabs(pro7_fp16_to_f32(q_fp16[base + i])));
+        }
+        const float q_sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        const float inv = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
+        q_sc_half[grp] = q_sc * 0.5f;
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const uint32_t d0 = base + p * 8u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                int32_t q0 = std::clamp(static_cast<int32_t>(std::nearbyint(pro7_fp16_to_f32(q_fp16[d0 + j * 2u + 0u]) * inv)), -127, 127);
+                int32_t q1 = std::clamp(static_cast<int32_t>(std::nearbyint(pro7_fp16_to_f32(q_fp16[d0 + j * 2u + 1u]) * inv)), -127, 127);
+                q8_eo[d0 + j]      = static_cast<int8_t>(q0);
+                q8_eo[d0 + 4u + j] = static_cast<int8_t>(q1);
+            }
+        }
+    }
+
+    int32_t max_int_err = 0;
+    float max_diff = 0.0f;
+    for (int tok = 0; tok < 512; ++tok) {
+        uint8_t row[72]{};
+        for (int b = 0; b < 64; ++b) row[b] = static_cast<uint8_t>(unib(rng) | (unib(rng) << 4));
+        uint16_t sc16[4];
+        for (int g = 0; g < 4; ++g) sc16[g] = pro7_f32_to_fp16(scd(rng));
+        std::memcpy(row + 64, sc16, 8);
+
+        float hdot[M][4]{};
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            uint32_t kw[4];
+            std::memcpy(kw, row + g * 16u, 16);
+            int32_t ke[4], ko[4];
+            for (int p = 0; p < 4; ++p) {
+                ke[p] = pro7_expand_i4_even(kw[p]);
+                ko[p] = pro7_expand_i4_odd(kw[p]);
+            }
+            const float gs = pro7_fp16_to_f32(sc16[g]);
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t h = 0u; h < kIdxHeads; ++h) {
+                    const int8_t* qp = q8_eo.data() + (m * kIdxHeads + h) * kIdxDim + g * 32u;
+                    int32_t acc = 0;
+                    int32_t ref_acc = 0;
+                    for (int p = 0; p < 4; ++p) {
+                        int32_t qe_w = 0, qo_w = 0;
+                        std::memcpy(&qe_w, qp + p * 8 + 0, 4);
+                        std::memcpy(&qo_w, qp + p * 8 + 4, 4);
+                        acc = cpu_sdot4(qe_w, ke[p], acc);
+                        acc = cpu_sdot4(qo_w, ko[p], acc);
+                        // Compare exact int32 dot against standard pro7_expand_i4 on consecutive pairs
+                        const uint16_t u16_lo = static_cast<uint16_t>(kw[p] & 0xFFFFu);
+                        const uint16_t u16_hi = static_cast<uint16_t>(kw[p] >> 16);
+                        const int32_t k_lo = pro7_expand_i4(u16_lo);
+                        const int32_t k_hi = pro7_expand_i4(u16_hi);
+                        const int32_t q_lo = static_cast<int32_t>(cpu_pack_i8x4(qp[p*8+0], qp[p*8+4], qp[p*8+1], qp[p*8+5]));
+                        const int32_t q_hi = static_cast<int32_t>(cpu_pack_i8x4(qp[p*8+2], qp[p*8+6], qp[p*8+3], qp[p*8+7]));
+                        ref_acc = cpu_sdot4(q_lo, k_lo, ref_acc);
+                        ref_acc = cpu_sdot4(q_hi, k_hi, ref_acc);
+                    }
+                    max_int_err = std::max(max_int_err, std::abs(acc - ref_acc));
+                    hdot[m][h] = std::fma(static_cast<float>(acc), gs * q_sc_half[(m * kIdxHeads + h) * 4u + g], hdot[m][h]);
+                }
+            }
+        }
+        for (uint32_t m = 0u; m < M; ++m) {
+            float got = 0.0f;
+            for (uint32_t h = 0u; h < kIdxHeads; ++h) got = std::fma(w[m * kIdxHeads + h], std::max(0.0f, hdot[m][h]), got);
+            const float ref = cpu_score_i4_q8_sdot4(row, q_fp16.data() + m * kIdxHeads * kIdxDim, w.data() + m * kIdxHeads);
+            max_diff = std::max(max_diff, std::fabs(got - ref));
+        }
+    }
+    std::printf("  w110a even/odd i4 sdot4 parity (512 tok x M=4): max_int_err=%d max_f32_diff=%.3e\n",
+                max_int_err, static_cast<double>(max_diff));
+    CHECK(max_int_err == 0);
+    CHECK(max_diff < 1.0e-4f);
+}
+
+void test_w110a_wht_domain_mqa_and_exp2_parity() {
+    // Full CPU parity proof: WHT-domain EDEN K4V2 MQA (forward-WHT Q once * log2(e)/16,
+    // 15-split online-softmax with exp2 in WHT domain, combine + inverse-WHT O once)
+    // vs naive FP64 per-key unrotated reference (unpack_k4 + unpack_v2 per key!).
+    namespace ekv = hf::nemochonk::eden_kv;
+    std::mt19937 rng(11002);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2   = 0.6931471805599453f;
+    constexpr float kInvSqrtD = 1.0f / 16.0f;
+    constexpr uint32_t kN = 2048u;
+    constexpr uint32_t kSplits = 15u;
+
+    auto fwht256 = [](std::array<float, 256>& v) {
+        for (size_t len = 1; len < 256; len <<= 1) {
+            for (size_t i = 0; i < 256; i += (len << 1)) {
+                for (size_t j = 0; j < len; ++j) {
+                    const float a = v[i + j], b = v[i + j + len];
+                    v[i + j] = a + b;
+                    v[i + j + len] = a - b;
+                }
+            }
+        }
+        for (float& x : v) x *= (1.0f / 16.0f);
+    };
+
+    double worst_o_err = 0.0;
+    double worst_lse_err = 0.0;
+
+    // Test 5 regimes: 0=random, 1=large logits (±40), 2=all-negative, 3=single spike, 4=empty-tail splits (N=7)
+    for (int regime = 0; regime < 5; ++regime) {
+        const uint32_t N = (regime == 4) ? 7u : kN;
+        const uint32_t layer = static_cast<uint32_t>(regime & 7);
+        const auto rk = ekv::make_rademacher_signs(layer, ekv::kRoleKey);
+        const auto rv = ekv::make_rademacher_signs(layer, ekv::kRoleValue);
+
+        std::vector<uint8_t> k4v2(N * kK4V2RowBytes, 0u);
+        std::vector<std::array<float, 256>> k_unrot(N), v_unrot(N);
+        std::array<float, 256> q_base{};
+        for (size_t d = 0; d < 256; ++d) {
+            const float qf = pro7_fp16_to_f32(pro7_f32_to_fp16(nd(rng) * (regime == 1 ? 6.0f : 1.0f)));
+            q_base[d] = qf;
+        }
+
+        for (uint32_t t = 0u; t < N; ++t) {
+            std::array<float, 256> kf{}, vf{};
+            for (size_t d = 0; d < 256; ++d) {
+                if (regime == 2) kf[d] = -std::fabs(q_base[d]) * 0.5f - 0.1f;
+                else if (regime == 3 && t == N / 2u) kf[d] = q_base[d] * 3.0f;
+                else kf[d] = nd(rng);
+                vf[d] = nd(rng);
+            }
+            uint8_t* row = k4v2.data() + uint64_t{t} * kK4V2RowBytes;
+            uint16_t ks_fp16 = 0u, vs_fp16 = 0u;
+            ekv::pack_k4(kf.data(), row, &ks_fp16, rk);
+            ekv::pack_v2(vf.data(), row + 128, &vs_fp16, rv);
+            std::memcpy(row + 192, &ks_fp16, 2);
+            std::memcpy(row + 208, &vs_fp16, 2);
+            ekv::unpack_k4(row, ks_fp16, rk, k_unrot[t].data());
+            ekv::unpack_v2(row + 128, vs_fp16, rv, v_unrot[t].data());
+        }
+
+        // Naive FP64 per-key unrotated reference
+        std::vector<double> ref_logits(N);
+        double ref_max = -1e300;
+        for (uint32_t t = 0u; t < N; ++t) {
+            double dot = 0.0;
+            for (size_t d = 0; d < 256; ++d) dot += double(q_base[d]) * double(k_unrot[t][d]);
+            ref_logits[t] = dot * double(kInvSqrtD);
+            ref_max = std::max(ref_max, ref_logits[t]);
+        }
+        double ref_sum = 0.0;
+        std::array<double, 256> ref_o{};
+        for (uint32_t t = 0u; t < N; ++t) {
+            const double w = std::exp(ref_logits[t] - ref_max);
+            ref_sum += w;
+            for (size_t d = 0; d < 256; ++d) ref_o[d] += w * double(v_unrot[t][d]);
+        }
+        for (size_t d = 0; d < 256; ++d) ref_o[d] /= ref_sum;
+        const double ref_lse = ref_max + std::log(ref_sum);
+
+        // W110-A WHT-domain split + exp2 + combine mirror
+        std::array<float, 256> q_rot{};
+        for (size_t d = 0; d < 256; ++d) {
+            q_rot[d] = q_base[d] * (kInvSqrtD * kLog2E) * pro7_rademacher_sign(layer, kEdenRoleKey, static_cast<uint32_t>(d));
+        }
+        fwht256(q_rot);
+
+        std::array<float, kSplits> sm{}, sl{};
+        std::array<std::array<float, 256>, kSplits> so{};
+        const uint32_t chunk = (N + kSplits - 1u) / kSplits;
+        for (uint32_t s = 0u; s < kSplits; ++s) {
+            const uint32_t beg = s * chunk;
+            const uint32_t end = std::min(N, beg + chunk);
+            float m_loc = -3.402823466e+38f;
+            float l_loc = 0.0f;
+            std::array<float, 256> o_loc{};
+            for (uint32_t t = beg; t < end; ++t) {
+                const uint8_t* row = k4v2.data() + uint64_t{t} * kK4V2RowBytes;
+                uint16_t ks_h = 0u, vs_h = 0u;
+                std::memcpy(&ks_h, row + 192, 2);
+                std::memcpy(&vs_h, row + 208, 2);
+                const float ks = pro7_fp16_to_f32(ks_h);
+                const float vs = pro7_fp16_to_f32(vs_h);
+                float dot = 0.0f;
+                for (size_t d = 0; d < 256; ++d) {
+                    const uint8_t nib = (d & 1u) ? (row[d >> 1] >> 4) : (row[d >> 1] & 0xFu);
+                    dot = std::fma(q_rot[d], pro7_lloyd4(nib) * ks, dot);
+                }
+                const float mn = std::max(m_loc, dot);
+                const float corr = (l_loc > 0.0f) ? std::exp2(m_loc - mn) : 0.0f;
+                const float pw = std::exp2(dot - mn);
+                l_loc = std::fma(l_loc, corr, pw);
+                for (size_t d = 0; d < 256; ++d) {
+                    const uint32_t c2 = (row[128 + (d >> 2)] >> ((d & 3u) * 2u)) & 0x3u;
+                    const float vv = pro7_lloyd2(c2) * vs;
+                    o_loc[d] = std::fma(pw, vv, o_loc[d] * corr);
+                }
+                m_loc = mn;
+            }
+            sm[s] = (l_loc > 0.0f) ? (m_loc * kLn2) : -3.402823466e+38f;
+            sl[s] = l_loc;
+            so[s] = o_loc;
+        }
+
+        // Combine
+        float gm = -3.402823466e+38f;
+        for (uint32_t s = 0u; s < kSplits; ++s) if (sl[s] > 0.0f) gm = std::max(gm, sm[s]);
+        float gl = 0.0f;
+        std::array<float, 256> go{};
+        for (uint32_t s = 0u; s < kSplits; ++s) {
+            if (sl[s] <= 0.0f) continue;
+            const float w = std::exp2((sm[s] - gm) * kLog2E);
+            gl = std::fma(sl[s], w, gl);
+            for (size_t d = 0; d < 256; ++d) go[d] = std::fma(so[s][d], w, go[d]);
+        }
+        const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        for (float& x : go) x *= inv_l;
+        fwht256(go);
+        for (size_t d = 0; d < 256; ++d) go[d] *= pro7_rademacher_sign(layer, kEdenRoleValue, static_cast<uint32_t>(d));
+        const float got_lse = gm + std::log(gl);
+
+        for (size_t d = 0; d < 256; ++d) {
+            worst_o_err = std::max(worst_o_err, std::fabs(double(go[d]) - ref_o[d]));
+        }
+        worst_lse_err = std::max(worst_lse_err, std::fabs(double(got_lse) - ref_lse));
+    }
+    std::printf("  w110a WHT-domain MQA parity (5 regimes, N=2048, 15 splits): max_o_err=%.3e max_lse_err=%.3e\n",
+                worst_o_err, worst_lse_err);
+    CHECK(worst_o_err < 1.0e-5);
+    CHECK(worst_lse_err < 1.0e-4);
+}
+
+void test_w110a_box64_wave64_0fn() {
+    // 50,000 adversarial trials for cooperative Wave64 binary-tree Box64 0-FN pruner
+    std::mt19937 rng(11003);
+    std::uniform_int_distribution<int> unib(0, 15);
+    std::uniform_real_distribution<float> scd(0.01f, 0.5f);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    constexpr uint32_t kBlocks = 10u;
+    constexpr uint32_t kTokens = kBlocks * 64u;
+    std::vector<uint8_t> idx_i4(kTokens * 72ull, 0u);
+    for (uint32_t t = 0u; t < kTokens; ++t) {
+        uint8_t* row = idx_i4.data() + uint64_t{t} * 72ull;
+        for (int b = 0; b < 64; ++b) row[b] = static_cast<uint8_t>(unib(rng) | (unib(rng) << 4));
+        uint16_t sc16[4];
+        for (int g = 0; g < 4; ++g) sc16[g] = pro7_f32_to_fp16(scd(rng));
+        std::memcpy(row + 64, sc16, 8);
+    }
+    std::vector<Box64Meta8> metas(kBlocks);
+    std::vector<uint8_t> mms(kBlocks * 128u);
+    for (uint32_t b = 0u; b < kBlocks; ++b) {
+        cpu_build_box64_block(idx_i4.data(), kTokens, b, metas[b], mms.data() + b * 128u);
+    }
+
+    auto wave64_sum_arr = [](std::array<float, 64> lanes) -> float {
+        for (int off = 32; off >= 1; off >>= 1) {
+            for (int l = 0; l < off; ++l) lanes[l] += lanes[l + off];
+        }
+        return lanes[0];
+    };
+
+    int64_t fn_w64 = 0;
+    uint16_t q_fp16[kIdxHeads * kIdxDim];
+    float w[kIdxHeads], q_norm[kIdxHeads];
+    constexpr float kMinNormal = 1.17549435e-38f;
+    constexpr float kUnitRtz   = 1.19209290e-7f;
+    constexpr float kGamma128  = (128.0f * kUnitRtz) / (1.0f - 128.0f * kUnitRtz);
+    constexpr float kRelGuard  = 1.6e-5f;
+
+    for (int trial = 0; trial < 50000; ++trial) {
+        const uint32_t b = static_cast<uint32_t>(trial % kBlocks);
+        const uint32_t tok = b * 64u + static_cast<uint32_t>((trial / kBlocks) % 64u);
+        for (uint32_t i = 0u; i < kIdxHeads * kIdxDim; ++i) q_fp16[i] = pro7_f32_to_fp16(nd(rng));
+        for (uint32_t h = 0u; h < kIdxHeads; ++h) {
+            w[h] = nd(rng);
+            float qn2 = 0.0f;
+            for (uint32_t d = 0u; d < kIdxDim; ++d) {
+                const float qv = pro7_fp16_to_f32(q_fp16[h * kIdxDim + d]);
+                qn2 = std::fma(qv, qv, qn2);
+            }
+            q_norm[h] = std::sqrt(qn2) * (1.0f + kRelGuard);
+        }
+
+        const Box64Meta8& meta = metas[b];
+        const uint8_t* mm = mms.data() + b * 128u;
+        float mg[4];
+        for (int g = 0; g < 4; ++g) mg[g] = pro7_fp16_to_f32(static_cast<uint16_t>(meta.g_scale_flags[g] & kBoxScaleMask));
+        std::array<float, 64> kn_lanes{};
+        for (uint32_t l = 0u; l < 64u; ++l) {
+            const float sc = mg[l >> 4];
+            const uint8_t p0 = mm[l * 2u], p1 = mm[l * 2u + 1u];
+            const float mx0 = std::max(std::fabs((float(p0 & 0xFu) - 7.5f) * sc), std::fabs((float(p0 >> 4) - 7.5f) * sc));
+            const float mx1 = std::max(std::fabs((float(p1 & 0xFu) - 7.5f) * sc), std::fabs((float(p1 >> 4) - 7.5f) * sc));
+            kn_lanes[l] = std::fma(mx0, mx0, mx1 * mx1);
+        }
+        const float k_norm = std::sqrt(wave64_sum_arr(kn_lanes)) * (1.0f + kRelGuard);
+        const float k_ne = k_norm * (1.0f + 1.0e-5f);
+
+        float ub = 0.0f, sum_aw = 0.0f, extra_err = 0.0f, awqn = 0.0f;
+        const float extra_rel = 1.0f / 127.0f;
+        for (uint32_t h = 0u; h < kIdxHeads; ++h) {
+            const float wh = w[h];
+            if (wh == 0.0f) continue;
+            const float aw = std::fabs(wh);
+            std::array<float, 64> dub_l{}, dlb_l{}, sab_l{};
+            for (uint32_t l = 0u; l < 64u; ++l) {
+                const float sc = mg[l >> 4];
+                const uint8_t p0 = mm[l * 2u], p1 = mm[l * 2u + 1u];
+                const float q0 = pro7_fp16_to_f32(q_fp16[h * kIdxDim + l * 2u]);
+                const float q1 = pro7_fp16_to_f32(q_fp16[h * kIdxDim + l * 2u + 1u]);
+                const float a0 = q0 * (float(p0 & 0xFu) - 7.5f) * sc, b0 = q0 * (float(p0 >> 4) - 7.5f) * sc;
+                const float a1 = q1 * (float(p1 & 0xFu) - 7.5f) * sc, b1 = q1 * (float(p1 >> 4) - 7.5f) * sc;
+                dub_l[l] = std::max(a0, b0) + std::max(a1, b1);
+                dlb_l[l] = std::min(a0, b0) + std::min(a1, b1);
+                sab_l[l] = std::max(std::fabs(a0), std::fabs(b0)) + std::max(std::fabs(a1), std::fabs(b1));
+            }
+            const float dub = wave64_sum_arr(dub_l);
+            const float dlb = wave64_sum_arr(dlb_l);
+            const float sab = wave64_sum_arr(sab_l);
+            const float s1 = q_norm[h] * k_ne;
+            const float s1_e = s1 * (1.0f + extra_rel);
+            const float dot_e = std::fma(kGamma128, sab, 128.0f * kMinNormal);
+            const float vh = (wh > 0.0f) ? std::max(0.0f, dub + dot_e) : std::max(0.0f, dlb - dot_e);
+            ub = std::fma(wh, vh, ub);
+            sum_aw = std::fma(aw, vh, sum_aw);
+            awqn = std::fma(aw, q_norm[h], awqn);
+            extra_err += aw * (extra_rel * s1 + std::fma(kGamma128, s1_e, 128.0f * kMinNormal));
+        }
+        ub += kRelGuard * (sum_aw + awqn * k_norm) + extra_err * (1.0f + 1.0e-5f) + 16.0f * kMinNormal + 1.0e-6f;
+        const float sc_q8 = cpu_score_i4_q8_sdot4(idx_i4.data() + uint64_t{tok} * 72ull, q_fp16, w);
+        if (sc_q8 > ub) ++fn_w64;
+    }
+    CHECK(fn_w64 == 0);
+}
+
+void test_w110a_radix_select_203k_exact() {
+    // 203,217-token exact bit-identical Top-K parity of W110-A 3-pass radix + 2-peel ballot-dedup
+    // + (idx, key) cap=512 LDS cache + lossless dense fallback vs std::partial_sort!
+    std::mt19937 rng(11004);
+    constexpr uint32_t kPast = 203217u;
+    std::vector<float> scores(kPast);
+
+    auto run_w110a_select_and_verify = [&](uint32_t hot, uint32_t n, uint32_t k, uint32_t m, uint32_t rows) {
+        const uint32_t k_eff = std::min(n, k);
+        const uint32_t waves = 4u * ((kPro7GridCtas + rows - 1u - m) / rows);
+        const uint32_t span = (n + waves - 1u) / waves;
+        constexpr uint32_t cap = 512u;
+
+        std::vector<uint32_t> expected(n);
+        for (uint32_t i = 0u; i < n; ++i) expected[i] = hot + i;
+        std::partial_sort(expected.begin(), expected.begin() + k_eff, expected.end(),
+            [&](uint32_t a, uint32_t b) {
+                const uint32_t ka = pro7_score_key(scores[a]);
+                const uint32_t kb = pro7_score_key(scores[b]);
+                return (ka == kb) ? (a < b) : (ka > kb);
+            });
+        expected.resize(k_eff);
+
+        // Mirror W110-A pro7_select with 2-peel wave64 histogram + (idx, key) cap=512 LDS cache!
+        std::vector<std::vector<uint32_t>> idx_cache(waves), key_cache(waves);
+        std::vector<uint32_t> kept(waves, 0u);
+        uint32_t prefix = 0u, mask = 0u, rank = k_eff;
+        constexpr uint32_t kShifts[3] = {21u, 10u, 0u};
+        constexpr uint32_t kBins[3]   = {2048u, 2048u, 1024u};
+
+        for (uint32_t p = 0u; p < 3u; ++p) {
+            const uint32_t shift = kShifts[p];
+            const uint32_t nbins = kBins[p];
+            const uint32_t bmask = nbins - 1u;
+            std::vector<uint32_t> ghist(nbins, 0u);
+            for (uint32_t w = 0u; w < waves; ++w) {
+                const uint32_t beg = std::min(n, w * span);
+                const uint32_t len = std::min(span, n - beg);
+                const bool use_cache = (p == 2u) && (kept[w] <= cap);
+                const uint32_t cnt = use_cache ? kept[w] : len;
+                // Process in 64-lane waves to mirror 2-peel ballot-dedup exactly
+                for (uint32_t i = 0u; i < cnt; i += 64u) {
+                    uint32_t b0 = UINT32_MAX, b1 = UINT32_MAX;
+                    uint32_t c0 = 0u, c1 = 0u;
+                    for (uint32_t l = 0u; l < 64u && (i + l) < cnt; ++l) {
+                        const uint32_t j = use_cache ? idx_cache[w][i + l] : (beg + i + l);
+                        const uint32_t key = use_cache ? key_cache[w][i + l] : pro7_score_key(scores[hot + j]);
+                        if (p == 1u && key >= prefix) {
+                            if (kept[w] < cap) {
+                                idx_cache[w].push_back(j);
+                                key_cache[w].push_back(key);
+                            }
+                            ++kept[w];
+                        }
+                        if ((key & mask) == prefix) {
+                            const uint32_t bin = (key >> shift) & bmask;
+                            if (b0 == UINT32_MAX || bin == b0) { b0 = bin; ++c0; }
+                            else if (b1 == UINT32_MAX || bin == b1) { b1 = bin; ++c1; }
+                            else ++ghist[bin];
+                        }
+                    }
+                    if (c0) ghist[b0] += c0;
+                    if (c1) ghist[b1] += c1;
+                }
+            }
+            for (int bin = static_cast<int>(nbins) - 1; bin >= 0; --bin) {
+                if (rank <= ghist[static_cast<size_t>(bin)]) {
+                    prefix |= static_cast<uint32_t>(bin) << shift;
+                    break;
+                }
+                rank -= ghist[static_cast<size_t>(bin)];
+            }
+            mask |= bmask << shift;
+        }
+
+        std::vector<uint32_t> actual(k_eff, UINT32_MAX);
+        uint32_t above = 0u, same = 0u;
+        for (uint32_t w = 0u; w < waves; ++w) {
+            const uint32_t beg = std::min(n, w * span);
+            const uint32_t len = std::min(span, n - beg);
+            const bool use_cache = (kept[w] <= cap);
+            const uint32_t cnt = use_cache ? kept[w] : len;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint32_t j = use_cache ? idx_cache[w][i] : (beg + i);
+                const uint32_t key = use_cache ? key_cache[w][i] : pro7_score_key(scores[hot + j]);
+                if (key > prefix) actual.at(above++) = hot + j;
+                else if (key == prefix && same < rank) actual.at(k_eff - rank + same++) = hot + j;
+            }
+        }
+        std::sort(expected.begin(), expected.end());
+        std::sort(actual.begin(), actual.end());
+        CHECK(above + same == k_eff);
+        CHECK(actual == expected);
+    };
+
+    // 6 adversarial 203,217-token distributions:
+    // 0: normal, 1: 70% ReLU zeros, 2: all negative, 3: heavy ties at cutoff, 4: flat plateau (kept > 512!), 5: NaN/-0/+0/skewed
+    std::normal_distribution<float> nd(0.0f, 5.0f);
+    for (int dist_kind = 0; dist_kind < 6; ++dist_kind) {
+        for (uint32_t i = 0u; i < kPast; ++i) {
+            if (dist_kind == 0) scores[i] = nd(rng);
+            else if (dist_kind == 1) scores[i] = ((rng() % 10u) < 7u) ? 0.0f : std::fabs(nd(rng));
+            else if (dist_kind == 2) scores[i] = -std::fabs(nd(rng)) - 0.001f;
+            else if (dist_kind == 3) scores[i] = (i % 4u == 0u) ? 3.5f : ((i % 7u == 0u) ? 4.0f : 1.0f);
+            else if (dist_kind == 4) scores[i] = 1.0f;
+            else {
+                const uint32_t r = rng() % 100u;
+                if (r == 0u) scores[i] = std::numeric_limits<float>::quiet_NaN();
+                else if (r < 25u) scores[i] = -0.0f;
+                else if (r < 50u) scores[i] = +0.0f;
+                else scores[i] = std::exp(static_cast<float>(r % 12u) - 4.0f) * ((r & 1u) ? 1.0f : -1.0f);
+            }
+        }
+        run_w110a_select_and_verify(0u, kPast, 2048u, 0u, 4u);
+        run_w110a_select_and_verify(16384u, kPast - 16384u, 2048u, 3u, 4u);
+        if (dist_kind == 1 || dist_kind == 4) {
+            run_w110a_select_and_verify(0u, kPast, 1u, 0u, 1u);
+            run_w110a_select_and_verify(0u, kPast, 4096u, 0u, 1u);
+        }
+    }
+    std::printf("  w110a 203,217-tok exact radix top-K (6 adversarial dists, cap=512 + dense fallback): PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -1814,6 +2309,10 @@ int main() {
     for (uint32_t word = 0; word <= 0xffffu; ++word)
         CHECK(pro7_expand_i4(static_cast<uint16_t>(word)) == cpu_unpack_4nib_i8x4(word));
     test_radix_selection();
+    test_w110a_expand_i4_even_odd_and_q8_parity();
+    test_w110a_wht_domain_mqa_and_exp2_parity();
+    test_w110a_box64_wave64_0fn();
+    test_w110a_radix_select_203k_exact();
     test_abi_and_validation();
     test_spsc_ring_mt();
     test_arena_and_rtt_crit();

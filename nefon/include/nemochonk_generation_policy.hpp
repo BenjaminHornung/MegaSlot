@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <mutex>
 
+#include "nemochonk_w110_b4_spec_revive.hpp"
+
 namespace hf::nemochonk {
 
 struct RuntimeLoRAState {
@@ -46,7 +48,11 @@ inline constexpr bool should_bypass_hetero_for_solo(
     return bypass_enabled && !hetero_active && !hetero_pending && in_flight_reqs <= 1;
 }
 
-inline constexpr int kMaxSoloBypassCoalesceUs = 1500;
+// Wave-110 C: 1200..1500 us let the first of 4 staggered arrivals (~2-6 ms across parse +
+// tokenization) time out into solo_bypass (live peak=3). Default 6000 us, cap 8000 us; an
+// explicit NEFON_HETERO_SOLO_BYPASS_COALESCE_US=0 still disables the window.
+inline constexpr int kMaxSoloBypassCoalesceUs = hf::nemochonk::w110c::kMaxSoloBypassCoalesceUs;
+inline constexpr int kDefaultSoloBypassCoalesceUs = hf::nemochonk::w110c::kDefaultSoloBypassCoalesceUs;
 
 class SoloBypassCoalescer {
 public:

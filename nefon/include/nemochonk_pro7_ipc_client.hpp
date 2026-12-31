@@ -888,6 +888,276 @@ public:
         return unpack_qo_response_locked(qo_off, M, out_o_f32, out_lse_f32);
     }
 
+    // Wave-110B: Pipelined AppendKvChunk + DsaDecodeStep (2-in-flight FIFO on the 64-deep SPSC ring).
+    // Eliminates 1 full OCuLink host-side round-trip per DSA layer (~199 us x 8 = -1.6 ms/round) while
+    // preserving exact FIFO execution order on Pro VII, clean ring drain on append error, exact
+    // out_append_ok visibility, and unpolluted append_rtt_us / decode_rtt_us accounting.
+    bool append_and_attend_remote_dsa(
+        uint32_t       layer,
+        uint32_t       append_start_pos,
+        uint32_t       append_count,
+        const uint8_t* kv_k4v2_bytes,
+        const uint8_t* idx_k_bytes,
+        size_t         kv_row_stride,
+        uint32_t       M,
+        const float*   query_f32,
+        const float*   weights_f32,
+        uint32_t       max_pos,
+        float*         out_o_f32,
+        float*         out_lse_f32,
+        const float*   query_idx_f32 = nullptr,
+        uint32_t       topk = hf::pro7_sidecar::kDefaultTopK,
+        uint32_t       hot_prefix_end = 0u,
+        uint32_t       flags = hf::pro7_sidecar::kPro7FlagEden | hf::pro7_sidecar::kPro7FlagBox64,
+        int32_t        cycle_mask_lo = -1,
+        int32_t        cycle_mask_hi = -1,
+        uint32_t*      out_stash_gen = nullptr,
+        bool*          out_append_ok = nullptr) noexcept
+    {
+        return append_and_attend_remote_dsa_slot(
+            0u, layer, append_start_pos, append_count, kv_k4v2_bytes, idx_k_bytes, kv_row_stride,
+            M, query_f32, weights_f32, max_pos, out_o_f32, out_lse_f32, query_idx_f32,
+            topk, hot_prefix_end, flags, cycle_mask_lo, cycle_mask_hi, out_stash_gen, out_append_ok);
+    }
+
+    bool append_and_attend_remote_dsa_slot(
+        uint32_t       slot_id,
+        uint32_t       layer,
+        uint32_t       append_start_pos,
+        uint32_t       append_count,
+        const uint8_t* kv_k4v2_bytes,
+        const uint8_t* idx_k_bytes,
+        size_t         kv_row_stride,
+        uint32_t       M,
+        const float*   query_f32,
+        const float*   weights_f32,
+        uint32_t       max_pos,
+        float*         out_o_f32,
+        float*         out_lse_f32,
+        const float*   query_idx_f32 = nullptr,
+        uint32_t       topk = hf::pro7_sidecar::kDefaultTopK,
+        uint32_t       hot_prefix_end = 0u,
+        uint32_t       flags = hf::pro7_sidecar::kPro7FlagEden | hf::pro7_sidecar::kPro7FlagBox64,
+        int32_t        cycle_mask_lo = -1,
+        int32_t        cycle_mask_hi = -1,
+        uint32_t*      out_stash_gen = nullptr,
+        bool*          out_append_ok = nullptr) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (out_stash_gen) *out_stash_gen = 0u;
+        if (out_append_ok) *out_append_ok = false;
+        if (!check_alive_locked()) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint32_t n_slots = num_slots_.load(std::memory_order_relaxed);
+        const uint64_t stride = slot_stride_.load(std::memory_order_relaxed);
+        if (slot_id >= n_slots ||
+            layer >= hf::pro7_sidecar::kDsaLayers ||
+            append_count == 0u ||
+            !kv_k4v2_bytes || !idx_k_bytes ||
+            kv_row_stride < hf::pro7_sidecar::kK4V2RowBytes ||
+            static_cast<uint64_t>(append_start_pos) + static_cast<uint64_t>(append_count) > stride ||
+            M == 0u || M > hf::pro7_sidecar::kMaxDecodeM ||
+            !query_f32 || !weights_f32 || !out_o_f32 || !out_lse_f32 ||
+            max_pos > stride || hot_prefix_end > max_pos ||
+            ((flags & hf::pro7_sidecar::kPro7FlagCausal) &&
+             (max_pos < M || hot_prefix_end > max_pos - M)) ||
+            topk == 0u || topk > hf::pro7_sidecar::kMaxTopK) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const bool use_multi = (n_slots > 1u || slot_id > 0u);
+        if (use_multi && !supports_multi_slot_locked()) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if ((flags & hf::pro7_sidecar::kPro7FlagStashTopk) != 0u && !supports_rolm_r2_locked()) {
+            flags &= ~hf::pro7_sidecar::kPro7FlagStashTopk;
+        }
+
+        // Preserve SA-HCB cycle-span mask strictly BEFORE pushing any command.
+        if (cycle_mask_lo >= 0 && cycle_mask_hi > cycle_mask_lo) {
+            const uint64_t m_lo = static_cast<uint64_t>(cycle_mask_lo);
+            const uint64_t m_hi = static_cast<uint64_t>(cycle_mask_hi);
+            if (m_lo < static_cast<uint64_t>(max_pos) && m_hi > static_cast<uint64_t>(hot_prefix_end)) {
+                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+        }
+
+        const uint64_t req_bytes = hf::pro7_sidecar::decode_req_bytes(M);
+        const uint64_t rsp_bytes = hf::pro7_sidecar::decode_rsp_bytes(M);
+        if (req_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes ||
+            rsp_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        auto record_append_committed = [&](uint32_t chunk_start, uint32_t chunk_tok) noexcept {
+            append_tokens_.fetch_add(chunk_tok, std::memory_order_relaxed);
+            const uint32_t end_pos = chunk_start + chunk_tok;
+            auto& slp = slot_layer_past_len_[slot_id][layer];
+            if (end_pos > slp) slp = end_pos;
+            if (slot_id == 0u && end_pos > layer_past_len_[layer]) {
+                layer_past_len_[layer] = end_pos;
+            }
+            update_remote_tokens_locked();
+        };
+
+        // If empty remote partition (max_pos <= hot_prefix_end), only append synchronously.
+        if (max_pos <= hot_prefix_end) {
+            uint32_t off = 0u;
+            while (off < append_count) {
+                const uint32_t n_tok = std::min<uint32_t>(append_count - off, kMaxAppendChunkTokens);
+                hf::pro7_sidecar::Pro7CmdDesc cmd_app{};
+                if (!stage_append_chunk_locked(
+                        slot_id, layer, append_start_pos + off, n_tok,
+                        kv_k4v2_bytes + static_cast<size_t>(off) * kv_row_stride,
+                        idx_k_bytes + static_cast<size_t>(off) * hf::pro7_sidecar::kIdxI4RowBytes,
+                        kv_row_stride, use_multi, cmd_app)) {
+                    fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                hf::pro7_sidecar::Pro7RspDesc rsp_app{};
+                if (!send_and_wait_locked(cmd_app, rsp_app, RttBucket::Append, append_timeout_ms_)) {
+                    fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                if (rsp_app.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok)) {
+                    record_rpc_error_locked(cmd_app.opcode, rsp_app.status, false);
+                    fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                record_append_committed(append_start_pos + off, n_tok);
+                off += n_tok;
+            }
+            if (out_append_ok) *out_append_ok = true;
+            const size_t q_attn_elems =
+                static_cast<size_t>(M) * hf::pro7_sidecar::kQHeads * hf::pro7_sidecar::kHeadDim;
+            const size_t lse_elems = static_cast<size_t>(M) * hf::pro7_sidecar::kQHeads;
+            std::fill_n(out_o_f32, q_attn_elems, 0.0f);
+            std::fill_n(out_lse_f32, lse_elems, -std::numeric_limits<float>::infinity());
+            return true;
+        }
+
+        // Flush any bulk prefix chunks (> kMaxAppendChunkTokens) synchronously, then pipeline
+        // the final <= kMaxAppendChunkTokens chunk back-to-back with DsaDecodeStep!
+        uint32_t off = 0u;
+        while (append_count - off > kMaxAppendChunkTokens) {
+            const uint32_t n_tok = kMaxAppendChunkTokens;
+            hf::pro7_sidecar::Pro7CmdDesc cmd_app{};
+            if (!stage_append_chunk_locked(
+                    slot_id, layer, append_start_pos + off, n_tok,
+                    kv_k4v2_bytes + static_cast<size_t>(off) * kv_row_stride,
+                    idx_k_bytes + static_cast<size_t>(off) * hf::pro7_sidecar::kIdxI4RowBytes,
+                    kv_row_stride, use_multi, cmd_app)) {
+                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            hf::pro7_sidecar::Pro7RspDesc rsp_app{};
+            if (!send_and_wait_locked(cmd_app, rsp_app, RttBucket::Append, append_timeout_ms_)) {
+                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            if (rsp_app.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok)) {
+                record_rpc_error_locked(cmd_app.opcode, rsp_app.status, false);
+                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            record_append_committed(append_start_pos + off, n_tok);
+            off += n_tok;
+        }
+
+        // Stage the final AppendKvChunk payload + descriptor.
+        const uint32_t tail_tok = append_count - off;
+        hf::pro7_sidecar::Pro7CmdDesc cmd_app{};
+        if (!stage_append_chunk_locked(
+                slot_id, layer, append_start_pos + off, tail_tok,
+                kv_k4v2_bytes + static_cast<size_t>(off) * kv_row_stride,
+                idx_k_bytes + static_cast<size_t>(off) * hf::pro7_sidecar::kIdxI4RowBytes,
+                kv_row_stride, use_multi, cmd_app)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        // Stage the DsaDecodeStep payload + descriptor into a disjoint qo_slab slot.
+        const uint64_t qo_off = alloc_qo_slot_locked();
+        uint8_t* req_ptr = qo_slab_ + qo_off;
+        uint8_t* dst_qa = req_ptr;
+        uint8_t* dst_qi = dst_qa + hf::pro7_sidecar::decode_q_attn_bytes(M);
+        uint8_t* dst_wp = dst_qi + hf::pro7_sidecar::decode_q_idx_bytes(M);
+
+        const size_t q_attn_elems =
+            static_cast<size_t>(M) * hf::pro7_sidecar::kQHeads * hf::pro7_sidecar::kHeadDim;
+        f32_to_fp16_bulk(dst_qa, query_f32, q_attn_elems);
+
+        const size_t q_idx_elems =
+            static_cast<size_t>(M) * hf::pro7_sidecar::kIdxHeads * hf::pro7_sidecar::kIdxDim;
+        if (query_idx_f32) {
+            f32_to_fp16_bulk(dst_qi, query_idx_f32, q_idx_elems);
+        } else {
+            std::memset(dst_qi, 0, q_idx_elems * sizeof(uint16_t));
+        }
+        std::memcpy(dst_wp, weights_f32, static_cast<size_t>(M) * hf::pro7_sidecar::kIdxHeads * sizeof(float));
+
+        uint32_t eff_flags = (flags & ~hf::pro7_sidecar::kPro7FlagDualK8v8) |
+                             (use_multi ? hf::pro7_sidecar::kPro7FlagMultiSlot : 0u);
+        if (hot_prefix_end > 0u) {
+            eff_flags |= hf::pro7_sidecar::kPro7FlagHotPrefix;
+        } else {
+            eff_flags &= ~hf::pro7_sidecar::kPro7FlagHotPrefix;
+        }
+
+        hf::pro7_sidecar::Pro7CmdDesc cmd_dec{};
+        cmd_dec.seq = next_seq_++;
+        cmd_dec.payload_offset = qo_off;
+        cmd_dec.payload_bytes = static_cast<uint32_t>(req_bytes);
+        cmd_dec.layer = use_multi ? hf::pro7_sidecar::pack_layer_slot(layer, slot_id) : layer;
+        cmd_dec.step = ++step_counter_;
+        cmd_dec.n_tokens = M;
+        cmd_dec.past_len = (eff_flags & hf::pro7_sidecar::kPro7FlagCausal) ? max_pos - M : max_pos;
+        cmd_dec.flags = eff_flags;
+        cmd_dec.opcode = static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::DsaDecodeStep);
+        cmd_dec.topk = static_cast<uint16_t>(topk);
+        cmd_dec.aux = hot_prefix_end;
+        cmd_dec.ts_host_ns = now_mono_ns();
+        hf::pro7_sidecar::sign_cmd(cmd_dec);
+
+        hf::pro7_sidecar::Pro7RspDesc rsp_app{};
+        hf::pro7_sidecar::Pro7RspDesc rsp_dec{};
+        bool got_rsp_app = false;
+        bool got_rsp_dec = false;
+        const bool pair_ok = send_pipelined_pair_locked(
+            cmd_app, rsp_app, RttBucket::Append, append_timeout_ms_,
+            cmd_dec, rsp_dec, RttBucket::Decode, timeout_ms_,
+            got_rsp_app, got_rsp_dec);
+        if (got_rsp_app && rsp_app.status == static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok)) {
+            record_append_committed(append_start_pos + off, tail_tok);
+            if (out_append_ok) *out_append_ok = true;
+        }
+        if (!pair_ok) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (rsp_app.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok)) {
+            record_rpc_error_locked(cmd_app.opcode, rsp_app.status, false);
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (rsp_dec.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok) ||
+            rsp_dec.payload_bytes != static_cast<uint32_t>(rsp_bytes) ||
+            rsp_dec.payload_offset != qo_off) {
+            record_rpc_error_locked(cmd_dec.opcode, rsp_dec.status, false);
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (out_stash_gen && (eff_flags & hf::pro7_sidecar::kPro7FlagStashTopk) != 0u) {
+            *out_stash_gen = static_cast<uint32_t>(rsp_dec.reserved & 0xFFFFFFFFull);
+        }
+        return unpack_qo_response_locked(qo_off, M, out_o_f32, out_lse_f32);
+    }
+
     // Breakthrough 1: Single-RPC batched multi-slot remote DSA across 1..4 disjoint slots!
     // Packs all active spilled slots into ONE OCuLink round-trip (DsaDecodeBatchSlots).
     bool attend_remote_dsa_batch_slots(
@@ -2193,6 +2463,190 @@ private:
             }
             cpu_pause();
         }
+    }
+
+    bool stage_append_chunk_locked(
+        uint32_t                       slot_id,
+        uint32_t                       layer,
+        uint32_t                       start_pos,
+        uint32_t                       n_tok,
+        const uint8_t*                 src_kv,
+        const uint8_t*                 src_idx,
+        size_t                         kv_row_stride,
+        bool                           use_multi,
+        hf::pro7_sidecar::Pro7CmdDesc& cmd_out) noexcept
+    {
+        const uint64_t payload_bytes =
+            hf::pro7_sidecar::append_payload_bytes(n_tok, 0u, dual_k8v8_);
+        if (payload_bytes > hf::pro7_sidecar::Pro7ShmLayout::kAppendSlotBytes) {
+            return false;
+        }
+        const uint64_t slot_off = alloc_append_slot_locked();
+        uint8_t* pay = append_slab_ + slot_off;
+        hf::pro7_sidecar::AppendChunkHdr hdr{};
+        hdr.n_tok = n_tok;
+        hdr.n_skv = 0u;
+        std::memcpy(pay, &hdr, sizeof(hdr));
+
+        const uint64_t k4v2_sz =
+            hf::pro7_sidecar::align_up_u64(uint64_t{n_tok} * hf::pro7_sidecar::kK4V2RowBytes, 64ull);
+        const uint64_t idx_sz =
+            hf::pro7_sidecar::align_up_u64(uint64_t{n_tok} * hf::pro7_sidecar::kIdxI4RowBytes, 64ull);
+        const uint64_t pin_sz =
+            hf::pro7_sidecar::align_up_u64((uint64_t{n_tok} + 7ull) / 8ull, 64ull);
+
+        uint8_t* dst_kv = pay + sizeof(hdr);
+        uint8_t* dst_idx = dst_kv + k4v2_sz;
+        uint8_t* dst_pin = dst_idx + idx_sz;
+
+        if (kv_row_stride == hf::pro7_sidecar::kK4V2RowBytes) {
+            std::memcpy(dst_kv, src_kv, static_cast<size_t>(n_tok) * hf::pro7_sidecar::kK4V2RowBytes);
+        } else if (kv_row_stride == 256) {
+            pack_kv256(dst_kv, src_kv, n_tok);
+        } else {
+            for (uint32_t i = 0; i < n_tok; ++i) {
+                std::memcpy(dst_kv + static_cast<size_t>(i) * hf::pro7_sidecar::kK4V2RowBytes,
+                            src_kv + static_cast<size_t>(i) * kv_row_stride,
+                            hf::pro7_sidecar::kK4V2RowBytes);
+            }
+        }
+        if (k4v2_sz > uint64_t{n_tok} * hf::pro7_sidecar::kK4V2RowBytes) {
+            std::memset(dst_kv + uint64_t{n_tok} * hf::pro7_sidecar::kK4V2RowBytes, 0,
+                        static_cast<size_t>(k4v2_sz - uint64_t{n_tok} * hf::pro7_sidecar::kK4V2RowBytes));
+        }
+
+        std::memcpy(dst_idx, src_idx, static_cast<size_t>(n_tok) * hf::pro7_sidecar::kIdxI4RowBytes);
+        if (idx_sz > uint64_t{n_tok} * hf::pro7_sidecar::kIdxI4RowBytes) {
+            std::memset(dst_idx + uint64_t{n_tok} * hf::pro7_sidecar::kIdxI4RowBytes, 0,
+                        static_cast<size_t>(idx_sz - uint64_t{n_tok} * hf::pro7_sidecar::kIdxI4RowBytes));
+        }
+        std::memset(dst_pin, 0, static_cast<size_t>(pin_sz));
+
+        cmd_out = hf::pro7_sidecar::Pro7CmdDesc{};
+        cmd_out.seq = next_seq_++;
+        cmd_out.payload_offset = slot_off;
+        cmd_out.payload_bytes = static_cast<uint32_t>(payload_bytes);
+        cmd_out.layer = use_multi ? hf::pro7_sidecar::pack_layer_slot(layer, slot_id) : layer;
+        cmd_out.step = ++step_counter_;
+        cmd_out.n_tokens = n_tok;
+        cmd_out.past_len = start_pos;
+        cmd_out.flags = (dual_k8v8_ ? hf::pro7_sidecar::kPro7FlagDualK8v8 : 0u) |
+                        (use_multi ? hf::pro7_sidecar::kPro7FlagMultiSlot : 0u);
+        cmd_out.opcode = static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::AppendKvChunk);
+        cmd_out.aux = 0u;
+        cmd_out.ts_host_ns = now_mono_ns();
+        hf::pro7_sidecar::sign_cmd(cmd_out);
+        return true;
+    }
+
+    // Wave-110B: Push cmd1 + cmd2 back-to-back onto the 64-deep FIFO SPSC command ring, then
+    // await rsp1 followed by rsp2 (always draining rsp2 even if rsp1.status != Ok so the ring
+    // never retains an orphaned response).
+    bool send_pipelined_pair_locked(
+        const hf::pro7_sidecar::Pro7CmdDesc& cmd1,
+        hf::pro7_sidecar::Pro7RspDesc&       rsp1_out,
+        RttBucket                            bucket1,
+        uint32_t                             timeout1_ms,
+        const hf::pro7_sidecar::Pro7CmdDesc& cmd2,
+        hf::pro7_sidecar::Pro7RspDesc&       rsp2_out,
+        RttBucket                            bucket2,
+        uint32_t                             timeout2_ms,
+        bool&                                got_rsp1_out,
+        bool&                                got_rsp2_out) noexcept
+    {
+        got_rsp1_out = false;
+        got_rsp2_out = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto deadline1 = t0 + std::chrono::milliseconds(timeout1_ms);
+
+        auto push_cmd = [&](const hf::pro7_sidecar::Pro7CmdDesc& c,
+                            std::chrono::steady_clock::time_point dl) noexcept -> bool {
+            while (!cmd_ring_->try_push(c)) {
+                if (hdr_->shutdown_flag.load(std::memory_order_acquire) != 0u ||
+                    hdr_->ready_flag.load(std::memory_order_acquire) == 0u) {
+                    record_rpc_error_locked(c.opcode, static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::InternalErr), false);
+                    disconnect_locked(false);
+                    return false;
+                }
+                if (std::chrono::steady_clock::now() >= dl) {
+                    remote_timeouts_.fetch_add(1u, std::memory_order_relaxed);
+                    record_rpc_error_locked(c.opcode, static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::InternalErr), true);
+                    disconnect_locked(false);
+                    return false;
+                }
+                cpu_pause();
+            }
+            return true;
+        };
+
+        auto wait_rsp = [&](const hf::pro7_sidecar::Pro7CmdDesc& c,
+                            hf::pro7_sidecar::Pro7RspDesc& out_r,
+                            RttBucket bkt,
+                            std::chrono::steady_clock::time_point t_start,
+                            std::chrono::steady_clock::time_point dl,
+                            std::chrono::steady_clock::time_point& t_done_out) noexcept -> bool {
+            const bool is_append =
+                (c.opcode == static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::AppendKvChunk));
+            const uint64_t rsp_slab_bytes = is_append
+                ? hf::pro7_sidecar::Pro7ShmLayout::kAppendSlabBytes
+                : hf::pro7_sidecar::Pro7ShmLayout::kQoSlabBytes;
+            while (true) {
+                hf::pro7_sidecar::Pro7RspDesc r{};
+                if (rsp_ring_->try_pop(r)) {
+                    if (!hf::pro7_sidecar::validate_rsp(r, rsp_slab_bytes) ||
+                        (is_append && r.payload_bytes != 0u)) {
+                        record_rpc_error_locked(c.opcode, r.status, false);
+                        disconnect_locked(false);
+                        return false;
+                    }
+                    if (r.seq < c.seq) {
+                        continue; // discard stale response from earlier timed-out op
+                    }
+                    if (r.seq != c.seq) {
+                        record_rpc_error_locked(c.opcode, r.status, false);
+                        disconnect_locked(false);
+                        return false;
+                    }
+                    t_done_out = std::chrono::steady_clock::now();
+                    const uint64_t ns = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_done_out - t_start).count());
+                    rtt_.record(bkt, ns);
+                    if (bkt != RttBucket::Handshake) {
+                        remote_calls_.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    out_r = r;
+                    return true;
+                }
+                if (hdr_->shutdown_flag.load(std::memory_order_acquire) != 0u ||
+                    hdr_->ready_flag.load(std::memory_order_acquire) == 0u) {
+                    record_rpc_error_locked(c.opcode, static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::InternalErr), false);
+                    disconnect_locked(false);
+                    return false;
+                }
+                if (std::chrono::steady_clock::now() >= dl) {
+                    remote_timeouts_.fetch_add(1u, std::memory_order_relaxed);
+                    record_rpc_error_locked(c.opcode, static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::InternalErr), true);
+                    disconnect_locked(false);
+                    return false;
+                }
+                cpu_pause();
+            }
+        };
+
+        // 1. Push BOTH commands back-to-back (0 wait between cmd1 and cmd2).
+        if (!push_cmd(cmd1, deadline1)) return false;
+        if (!push_cmd(cmd2, deadline1)) return false;
+
+        // 2. Wait for rsp1 (AppendKvChunk), then ALWAYS wait/drain rsp2 (DsaDecodeStep).
+        std::chrono::steady_clock::time_point t1{};
+        if (!wait_rsp(cmd1, rsp1_out, bucket1, t0, deadline1, t1)) return false;
+        got_rsp1_out = true;
+
+        std::chrono::steady_clock::time_point t2{};
+        const auto deadline2 = t1 + std::chrono::milliseconds(timeout2_ms);
+        if (!wait_rsp(cmd2, rsp2_out, bucket2, t1, deadline2, t2)) return false;
+        got_rsp2_out = true;
+        return true;
     }
 
     void disconnect_locked(bool send_shutdown) noexcept {

@@ -460,6 +460,15 @@ if(BUILD_TESTING)
     target_include_directories(test_v4_seg8m_sb_plan_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME v4_seg8m_sb_plan_cpu COMMAND test_v4_seg8m_sb_plan_cpu)
 
+    add_executable(test_w110b_v4_seg_graphs_and_pipeline_cpu tests/test_w110b_v4_seg_graphs_and_pipeline_cpu.cpp)
+    target_include_directories(test_w110b_v4_seg_graphs_and_pipeline_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_w110b_v4_seg_graphs_and_pipeline_cpu PRIVATE pthread)
+    endif()
+    add_test(NAME w110b_v4_seg_graphs_and_pipeline_cpu COMMAND test_w110b_v4_seg_graphs_and_pipeline_cpu)
+
     add_executable(test_v4_batch_gdp_plan_cpu tests/test_v4_batch_gdp_plan_cpu.cpp)
     target_include_directories(test_v4_batch_gdp_plan_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME v4_batch_gdp_plan_cpu COMMAND test_v4_batch_gdp_plan_cpu)
@@ -1950,6 +1959,20 @@ if(BUILD_TESTING)
     target_include_directories(test_w82_batch_mtp_slots_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_w82_batch_mtp_slots_cpu COMMAND test_w82_batch_mtp_slots_cpu)
 
+    # CPU-only: Wave-110 Track C B=4 Batch-MTP spec-collapse root cause, sticky Hot-VRAM re-arm,
+    # solo-bypass coalescer window, per-step resident-LoRA policy, and NEFON_* registry entries.
+    add_executable(test_w110_b4_spec_collapse_cpu tests/test_w110_b4_spec_collapse_cpu.cpp)
+    target_include_directories(test_w110_b4_spec_collapse_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w110_b4_spec_collapse_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w110_b4_spec_collapse_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w110_b4_spec_collapse_cpu PRIVATE hip::host)
+    else()
+        target_link_libraries(test_w110_b4_spec_collapse_cpu PRIVATE CUDA::cudart)
+    endif()
+    add_test(NAME test_w110_b4_spec_collapse_cpu COMMAND test_w110_b4_spec_collapse_cpu)
     # CPU-only: Wave-82 Track B1 W49A 8M + Hot-VRAM + B=2..4 non-slab multi-slot engine route & VRAM reserve.
     add_executable(test_w82_b24_w49a_engine_cpu tests/test_w82_b24_w49a_engine_cpu.cpp)
     target_include_directories(test_w82_b24_w49a_engine_cpu PRIVATE
@@ -2582,6 +2605,15 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w109_mutated_suffix_loop_cpu COMMAND test_w109_mutated_suffix_loop_cpu ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
+    # CPU-only: Wave-110 Track D linear INT4 idx stage planner (233K..1.3M rows), GDP snapshot host
+    # fallback planner, solo-B4 KV mirror step eligibility truth table, settings registry.
+    add_executable(test_w110_d_linear_idx_stage_cpu tests/test_w110_d_linear_idx_stage_cpu.cpp)
+    target_link_libraries(test_w110_d_linear_idx_stage_cpu PRIVATE Threads::Threads)
+    target_include_directories(test_w110_d_linear_idx_stage_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w110_d_linear_idx_stage_cpu COMMAND test_w110_d_linear_idx_stage_cpu)
 
     # CPU-only: Wave-107 Track 1 (B=4 persistent_mode batching + transactional tool peek).
     add_executable(test_w107_t1_b4_persistent_batch_cpu tests/test_w107_t1_b4_persistent_batch_cpu.cpp)
