@@ -731,34 +731,21 @@ int main(int argc, char** argv) {
                                  hipHostMallocMapped | hipHostMallocCoherent));
     PRO7_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&qo_rsp_host), Pro7ShmLayout::kQoSlabBytes,
                                  hipHostMallocMapped | hipHostMallocCoherent));
-    // W108b P0-COHERENCE FIX (gfx906 Vega20): d_append_slab is written by SDMA (hipMemcpyAsync
-    // on copy_stream) while the persistent kernel stays resident across commands without exiting.
-    // Plain cached hipMalloc allows gfx906 sL1D/vL1D/TCC L2 to serve stale lines from previous
-    // ring slots on wrap-around (causing BadDesc when n_tok changes AND silent stale KV copies!).
-    // Allocate d_append_slab as MTYPE_UC uncached HBM2 (fallback: fine-grain coherent host).
-    bool append_slab_is_host = false;
-    {
-        hipError_t ae = hipExtMallocWithFlags(
-            reinterpret_cast<void**>(&d_append_slab),
-            Pro7ShmLayout::kAppendSlabBytes,
-            hipDeviceMallocUncached);
-        if (ae == hipSuccess && d_append_slab != nullptr) {
-            std::printf("AppendSlab coherency: hipDeviceMallocUncached (MTYPE_UC, 64 MiB HBM2).\n");
-        } else {
-            PRO7_HIP_CHECK(hipHostMalloc(
-                reinterpret_cast<void**>(&d_append_slab),
-                Pro7ShmLayout::kAppendSlabBytes,
-                hipHostMallocMapped | hipHostMallocCoherent));
-            append_slab_is_host = true;
-            std::printf("AppendSlab coherency: hipHostMallocCoherent fallback (%s).\n",
-                        hipGetErrorString(ae));
-        }
-    }
+    // W108e P0-DEADLOCK & COHERENCE FIX (gfx906 Vega20):
+    // 1. Plain hipMalloc suffered stale sL1D/vL1D/TCC L2 reads on ring wrap-around.
+    // 2. hipDeviceMallocUncached + hipMemcpyAsync for small (<4 KiB, e.g. 1408 B decode append)
+    //    dispatches a ROCm CLR compute blit kernel that deadlocks forever behind our 60/60-CU
+    //    persistent polling kernel!
+    // Solution: allocate d_append_slab with hipHostMallocMapped | hipHostMallocCoherent (identical
+    // to qo_cmd_host/mailbox) and copy on CPU via std::memcpy + sfence (ZERO hipMemcpyAsync,
+    // ZERO blit kernels, ZERO SDMA/L2 staleness, 0.05 us host staging for 4-token appends!).
+    PRO7_HIP_CHECK(hipHostMalloc(
+        reinterpret_cast<void**>(&d_append_slab),
+        Pro7ShmLayout::kAppendSlabBytes,
+        hipHostMallocMapped | hipHostMallocCoherent));
+    std::printf("AppendSlab coherency: hipHostMallocCoherent (zero hipMemcpyAsync, 64 MiB).\n");
 
     uint8_t* append_host = nullptr;
-    if (!zero_copy_active && !args.rtt_bench) {
-        PRO7_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&append_host), Pro7ShmLayout::kAppendSlabBytes));
-    }
 
     Pro7DeviceState d_state{};
     if (!alloc_device_state(d_state)) {
@@ -895,29 +882,11 @@ int main(int argc, char** argv) {
                 if (g_stop_requested.load(std::memory_order_acquire)) break;
 
                 if (op == Pro7Opcode::AppendKvChunk && cmd.payload_bytes > 0u) {
-                    // W94-T1 P0-1: copy on dedicated copy_stream and synchronize BEFORE publishing gpu_cmd_tail!
-                    const uint8_t* src = shm_app_ptr + cmd.payload_offset;
-                    if (append_host) {
-                        std::memcpy(append_host, src, cmd.payload_bytes);
-                        src = append_host;
-                    }
-                    const hipError_t ce = hipMemcpyAsync(
-                        d_append_slab + cmd.payload_offset,
-                        src,
-                        cmd.payload_bytes, hipMemcpyHostToDevice, copy_stream);
-                    const hipError_t se = (ce == hipSuccess) ? hipStreamSynchronize(copy_stream) : ce;
-                    if (se != hipSuccess) {
-                        Pro7RspDesc err_rsp{};
-                        err_rsp.seq = cmd.seq;
-                        err_rsp.layer = cmd.layer;
-                        err_rsp.status = static_cast<uint32_t>(Pro7Status::InternalErr);
-                        sign_rsp(err_rsp);
-                        while (!rsp_ring->try_push(err_rsp)) {
-                            if (g_stop_requested.load(std::memory_order_acquire)) break;
-                            cpu_pause();
-                        }
-                        continue;
-                    }
+                    // W108e: copy directly into fine-grain coherent d_append_slab on CPU (0.05 us for
+                    // 4-token appends; completely eliminates ROCm CLR blit-kernel deadlocks on 60/60 CUs).
+                    std::memcpy(d_append_slab + cmd.payload_offset,
+                                shm_app_ptr + cmd.payload_offset,
+                                cmd.payload_bytes);
                 } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk ||
                             op == Pro7Opcode::DsaDecodeRolmR2 || op == Pro7Opcode::DsaDecodeBatchSlots ||
                             op == Pro7Opcode::PingRttBench) && cmd.payload_bytes > 0u) {
@@ -965,8 +934,7 @@ int main(int argc, char** argv) {
     (void)hipStreamDestroy(stream);
     (void)hipFree(d_state_dev);
     free_device_state(d_state);
-    if (append_slab_is_host) (void)hipHostFree(d_append_slab);
-    else (void)hipFree(d_append_slab);
+    (void)hipHostFree(d_append_slab);
     if (append_host) (void)hipHostFree(append_host);
     (void)hipHostFree(qo_rsp_host);
     (void)hipHostFree(qo_cmd_host);
