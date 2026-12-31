@@ -60,6 +60,7 @@
 #include "nemochonk_w100_prefill_bm32_iu8.cuh"
 #include "nemochonk_w109g_arena_b4.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
+#include "nemochonk_w114_prefill_pack.hpp" // Wave-114 C: NEFON_PREFILL_2048_PACK planner (pure C++20)
 #include <optional>
 #include "nemochonk_w110_b4_spec_revive.hpp"
 
@@ -6051,6 +6052,7 @@ void NemoChonkEngine::release() {
     release_vram_idx_slab();
     release_w80_prefill_sid64_buffers();
     release_w85_prefill_box64_buffers();
+    release_prefill_pack(); // Wave-114 C: cudaFree the NEFON_PREFILL_2048_PACK block (no-op when never engaged)
     if (h_dsa_kv_pageable_) {
         if (d_dsa_kv_pageable_) {
             hf::any_order::RegionTable::arena().drop(d_dsa_kv_pageable_, dsa_kv_pageable_bytes_);
@@ -7980,6 +7982,15 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     routed_down_hoist_ = resolve_bool_env("NEFON_PREFILL_HOIST_ROUTED_DOWN", true);
     sb_hoist_dense_ffn_ = resolve_bool_env("NEFON_SB_HOIST_DENSE_FFN", false);
     sb_hoist_wo_ = resolve_bool_env("NEFON_SB_HOIST_WO", false);
+    // Wave-114 C (opt-in, default 0): exact pack-aware Step-5 reserve + outside-arena activation pack.
+    prefill_pack_enabled_ = resolve_bool_env("NEFON_PREFILL_2048_PACK", false);
+    prefill_pack_hint_ = false;
+    prefill_pack_engaged_ = false;
+    prefill_pack_bytes_ = 0;
+    prefill_pack_base_ = nullptr;
+    prefill_pack_free_at_alloc_ = 0;
+    prefill_pack_min_free_bytes_ = static_cast<size_t>(
+        std::clamp(resolve_int_env("NEFON_PREFILL_2048_PACK_MIN_FREE_MIB", 1150), 0, 8192)) << 20;
     p1c_vram_single_cache_enabled_ = resolve_bool_env("NEFON_P1C_VRAM_SINGLE_CACHE", true);
     p1c_idx_slab_async_prefetch_enabled_ = resolve_bool_env("NEFON_P1C_IDX_ASYNC_PREFETCH", true);
     p1c_idx_slab_hot_alias_enabled_ = resolve_bool_env("NEFON_IDX_VRAM_SLAB_HOT_ALIAS", false);
@@ -10034,7 +10045,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             //   - chunk<=1024, M_wide<=4096: real step5_total=330.83 MiB -> 340 MiB (SB=4096 w/ B=4!)
             // At B_K>65536 (e.g. 262144), keep legacy 328/430 MiB reserves unchanged.
             const bool bk_compact_64k = (stream_index_key_block() <= kStreamIndexKeyBlock);
-            const size_t reserve_for_step5 = (want_wr_fp24_hot && max_chunk_ <= 1024 && eff_m_wide <= 2048)
+            const size_t reserve_for_step5_legacy = (want_wr_fp24_hot && max_chunk_ <= 1024 && eff_m_wide <= 2048)
                 ? (bk_compact_64k ? (280ULL << 20) : (328ULL << 20))
                 : ((want_wr_fp24_hot && max_chunk_ <= 1024 && eff_m_wide <= 4096 && bk_compact_64k)
                     ? (340ULL << 20)
@@ -10043,6 +10054,38 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                         : ((want_wr_fp24_hot && max_chunk_ <= 2048)
                             ? ((512ULL << 20) + wide_extra_bytes)
                             : (920ULL << 20))));
+            // Wave-114 C: with NEFON_PREFILL_2048_PACK=1 the Step-5 reserve is the EXACT pack-aware
+            // in-arena footprint (max(planner estimate, real bytes)) instead of the static table, but
+            // only when the outside-arena cudaMalloc provably leaves >= NEFON_PREFILL_2048_PACK_MIN_FREE_MIB
+            // free at this point (same cudaMemGetInfo the Step-5 allocator re-checks). Otherwise the
+            // legacy table is kept byte-for-byte (fail-closed SHORTFALL path below is unchanged).
+            size_t reserve_for_step5 = reserve_for_step5_legacy;
+            prefill_pack_hint_ = false;
+            if (prefill_pack_enabled_) {
+                const hf::nemochonk::w114::Step5Dims w114d = w114_step5_dims();
+                const size_t w114_arena_free = (arena_.capacity() > arena_.used()) ? (arena_.capacity() - arena_.used()) : 0ULL;
+                const hf::nemochonk::w114::Step5Bytes w114rb =
+                    hf::nemochonk::w114::real_step5_bytes(max_chunk_, eff_m_wide, w114d, w114_arena_free, 0ULL);
+                const size_t w114_pack = w114rb.pack_bytes();
+                size_t w114_free = 0, w114_total = 0;
+                const bool w114_have_free = (cudaMemGetInfo(&w114_free, &w114_total) == cudaSuccess);
+                prefill_pack_hint_ = w114_have_free && w114_pack > 0 &&
+                    w114_free >= w114_pack + prefill_pack_min_free_bytes_;
+                if (prefill_pack_hint_) {
+                    reserve_for_step5 = hf::nemochonk::w114::exact_reserve_for_step5(
+                        max_chunk_, eff_m_wide, w114d, /*pack_engaged=*/true, w114_arena_free);
+                }
+                std::fprintf(stderr,
+                    "[nemochonk] W114-C prefill-pack (hot-arming): req=(chunk=%d, M_wide=%d) pack=%.2f MiB "
+                    "free_vram=%.1f MiB min_free_after=%.1f MiB -> hint=%d reserve_for_step5=%.1f MiB (legacy=%.1f MiB)\n",
+                    max_chunk_, eff_m_wide, double(w114_pack) / (1024.0 * 1024.0),
+                    w114_have_free ? double(w114_free) / (1024.0 * 1024.0) : -1.0,
+                    double(prefill_pack_min_free_bytes_) / (1024.0 * 1024.0),
+                    prefill_pack_hint_ ? 1 : 0,
+                    double(reserve_for_step5) / (1024.0 * 1024.0),
+                    double(reserve_for_step5_legacy) / (1024.0 * 1024.0));
+                std::fflush(stderr);
+            }
             const size_t idx_start = align_up(arena_.used(), 256);
             const size_t slab_reserve_w96 = (!batch_slab_mode_)
                 ? w78_t3b::compute_hot_plus_mflash_slab_reserve_bytes(
@@ -11228,9 +11271,75 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     const size_t min_moe_headroom = (expert_reserve_step5 > 0ULL)
         ? 0ULL
         : ((cfg_.num_moe_layers > 0) ? (64ULL << 20) : (16ULL << 20));
-    auto fits_arena = [&](int ms, int mw) -> bool {
-        return estimate_step5_bytes(ms, mw) + min_moe_headroom <= step5_budget_bytes;
+    // Wave-114 C: NEFON_PREFILL_2048_PACK=1 (opt-in). The pack relocates {d_streams_hi/lo, d_mixed,
+    // d_sc_in, d_ffn_in, d_sublayer_y, d_moe_in, d_moe_out} into ONE outside-arena cudaMalloc so the
+    // arena only carries the rest of Step 5. It engages ONLY when (a) the hot-arming hint saw enough
+    // free VRAM, (b) the requested pair itself does not fit in-arena, and (c) the real pack for the
+    // requested pair still leaves >= NEFON_PREFILL_2048_PACK_MIN_FREE_MIB free right now. Any other
+    // configuration is byte-identical to d89a409 (same static table, same planner, same allocs).
+    const hf::nemochonk::w114::Step5Dims w114d = w114_step5_dims();
+    size_t w114_external_free = 0;
+    {
+        size_t w114_total_vram = 0;
+        if (cudaMemGetInfo(&w114_external_free, &w114_total_vram) != cudaSuccess) w114_external_free = 0;
+    }
+    auto w114_pack_bytes = [&](int ms, int mw) -> size_t {
+        return hf::nemochonk::w114::real_step5_bytes(ms, mw, w114d, arena_free_before_step5, min_moe_headroom).pack_bytes();
     };
+    auto w114_pack_ok = [&](int ms, int mw) -> bool {
+        if (!prefill_pack_hint_) return false;
+        const size_t pk = w114_pack_bytes(ms, mw);
+        return pk > 0 && w114_external_free >= pk + prefill_pack_min_free_bytes_;
+    };
+    // Estimate-view of the pack (what estimate_step5_bytes charges for those buffers): wide_b + the 4H term of chunk_b.
+    auto w114_pack_estimate = [&](int ms, int mw) -> size_t {
+        const size_t stream_b = wide_res_fp24_
+            ? size_t(mw) * size_t(cfg_.residual_dim()) * 3ULL
+            : size_t(mw) * size_t(cfg_.residual_dim()) * 4ULL;
+        return stream_b +
+            size_t(mw) * (2ULL * size_t(cfg_.moe_latent_dim) + 2ULL * size_t(cfg_.moe_top_k) + 1ULL) * 4ULL +
+            size_t(ms) * 4ULL * size_t(H) * 4ULL;
+    };
+    prefill_pack_engaged_ = false;
+    prefill_pack_bytes_ = 0;
+    {
+        const int req_mw = (moe_super_batch_ >= 2 * max_chunk_) ? moe_super_batch_ : max_chunk_;
+        const bool req_fits_plain = estimate_step5_bytes(max_chunk_, req_mw) + min_moe_headroom <= step5_budget_bytes;
+        if (!req_fits_plain && w114_pack_ok(max_chunk_, req_mw)) {
+            prefill_pack_engaged_ = true;
+            prefill_pack_bytes_ = w114_pack_bytes(max_chunk_, req_mw);
+        }
+    }
+    // Planner view: in-arena Step-5 estimate (real in-arena bytes as the floor so the shexp_hoist
+    // sb_extra, which estimate_step5_bytes omits, is never under-counted). SIZE_MAX when the pack cannot be hosted.
+    auto estimate_step5_in_arena = [&](int ms, int mw) -> size_t {
+        const size_t plain = estimate_step5_bytes(ms, mw);
+        if (!prefill_pack_engaged_) return plain;
+        // Zero-change invariant: a pair that already fits in-arena is never charged the pack.
+        if (plain + min_moe_headroom <= step5_budget_bytes) return plain;
+        if (!w114_pack_ok(ms, mw)) return std::numeric_limits<size_t>::max();
+        const size_t pk = w114_pack_estimate(ms, mw);
+        const size_t est = (plain > pk) ? plain - pk : 0ULL;
+        const hf::nemochonk::w114::Step5Bytes rb =
+            hf::nemochonk::w114::real_step5_bytes(ms, mw, w114d, arena_free_before_step5, min_moe_headroom);
+        return std::max(est, rb.in_arena_total());
+    };
+    auto fits_arena = [&](int ms, int mw) -> bool {
+        const size_t est = estimate_step5_in_arena(ms, mw);
+        return est != std::numeric_limits<size_t>::max() && est + min_moe_headroom <= step5_budget_bytes;
+    };
+    if (prefill_pack_enabled_) {
+        std::fprintf(stderr,
+            "[nemochonk] W114-C prefill-pack (step5): req=(chunk=%d, M_wide=%d) in_arena_budget=%.1f MiB "
+            "plain_est=%.1f MiB external_free=%.1f MiB min_free_after=%.1f MiB -> engaged=%d pack=%.1f MiB\n",
+            max_chunk_, (moe_super_batch_ >= 2 * max_chunk_) ? moe_super_batch_ : max_chunk_,
+            double(step5_budget_bytes) / (1024.0 * 1024.0),
+            double(estimate_step5_bytes(max_chunk_, (moe_super_batch_ >= 2 * max_chunk_) ? moe_super_batch_ : max_chunk_)) / (1024.0 * 1024.0),
+            double(w114_external_free) / (1024.0 * 1024.0),
+            double(prefill_pack_min_free_bytes_) / (1024.0 * 1024.0),
+            prefill_pack_engaged_ ? 1 : 0, double(prefill_pack_bytes_) / (1024.0 * 1024.0));
+        std::fflush(stderr);
+    }
     if (prefill_w100_walls_) {
         // W108-F / W109-D: Use joint (chunk, SB) budget-safe planner against step5_budget_bytes
         // (post-expert-reserve!) so W100_WALLS=1 cleanly selects SB=2048/4096 inside B=4 arena=22700
@@ -11238,7 +11347,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         const auto w100_plan = prefill_w100::plan_chunk_and_sb_budget_safe(
             max_chunk_, moe_super_batch_, max_seq_len_, step5_budget_bytes,
             min_moe_headroom, /*w100_enabled=*/true, H, R_RES, wide_res_fp24_,
-            prefill_wideres_mall_tile_, estimate_step5_bytes);
+            prefill_wideres_mall_tile_, estimate_step5_in_arena); // W114-C: pack-aware (== estimate_step5_bytes when pack off)
         if (w100_plan.selected_chunk != max_chunk_ || w100_plan.selected_sb != moe_super_batch_) {
             std::fprintf(stderr,
                 "[nemochonk] Wave-100 P04/W108-F planner: chunk %d -> %d, moe_super_batch %d -> %d (sb8192=%d stepped_chunk=%d stepped_sb=%d wideres_tile=%d)\n",
@@ -11302,27 +11411,101 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     }
 
     const size_t stream_elems = size_t(M_wide) * size_t(cfg_.residual_dim());
+    // Wave-114 C: when NEFON_PREFILL_2048_PACK engaged, the 8 (chunk, SB)-scaled activation I/O buffers
+    // below are carved from ONE outside-arena cudaMalloc (in this exact order, 256-B aligned), so
+    // d_shared_big_ + d_scratch_bf16_ (MoE workspace, moe_branch_scratch, KV scratch mirror) stay
+    // contiguous inside the arena and the .mslot fingerprint only shifts by the pack size.
+    // Release any stale pack first (re-init path).
+    release_prefill_pack();
+    uint8_t* w114_cursor = nullptr;
+    size_t w114_cursor_left = 0;
+    if (prefill_pack_engaged_) {
+        // The planner may have stepped down to a pair that fits in-arena without the pack: disengage so
+        // the layout is byte-identical to legacy (the hot-arming reserve was then optimistic by the
+        // pack-aware delta; the planner's own budget check still guarantees pool >= expert_reserve).
+        const bool w114_final_fits_plain = estimate_step5_bytes(MS, M_wide) + min_moe_headroom <= step5_budget_bytes;
+        if (w114_final_fits_plain) {
+            std::fprintf(stderr,
+                "[nemochonk] W114-C prefill-pack: planner stepped (chunk=%d, M_wide=%d) down to a pair that fits "
+                "in-arena without the pack -> pack NOT engaged (legacy layout; post_batch_arena_slack was reserved optimistically)\n",
+                max_chunk_, (moe_super_batch_ >= 2 * max_chunk_) ? moe_super_batch_ : max_chunk_);
+            std::fflush(stderr);
+            prefill_pack_engaged_ = false;
+            prefill_pack_bytes_ = 0;
+        }
+    }
+    if (prefill_pack_engaged_) {
+        prefill_pack_bytes_ = w114_pack_bytes(MS, M_wide);
+        const size_t w114_alloc_bytes = prefill_pack_bytes_ + 4096ULL;
+        size_t w114_free_before = 0, w114_total_before = 0;
+        const bool w114_have_before = (cudaMemGetInfo(&w114_free_before, &w114_total_before) == cudaSuccess);
+        prefill_pack_free_at_alloc_ = w114_have_before ? w114_free_before : 0;
+        if (!w114_have_before || w114_free_before < w114_alloc_bytes + prefill_pack_min_free_bytes_) {
+            // Free VRAM moved under us between the planner and here (unreachable at init: no allocation in
+            // between). Fail closed: the planner committed to a pack-sized (chunk, M_wide) and silently
+            // falling back to the arena layout could shrink the expert pool below 14,848/14,848.
+            prefill_pack_engaged_ = false;
+            prefill_pack_bytes_ = 0;
+            std::fprintf(stderr,
+                "[nemochonk] W114-C prefill-pack: NOT engaged at alloc (free=%.1f MiB < pack %.1f MiB + floor %.1f MiB) for (chunk=%d, M_wide=%d)\n",
+                w114_have_before ? double(w114_free_before) / (1024.0 * 1024.0) : -1.0,
+                double(w114_alloc_bytes) / (1024.0 * 1024.0),
+                double(prefill_pack_min_free_bytes_) / (1024.0 * 1024.0), MS, M_wide);
+            std::fflush(stderr);
+            throw std::runtime_error(
+                "NemoChonkEngine: NEFON_PREFILL_2048_PACK=1 could not host the Step-5 pack outside the arena "
+                "(free VRAM changed after planning); lower MEGASLOT_PREFILL_CHUNK/MEGASLOT_MOE_SUPER_BATCH or set NEFON_PREFILL_2048_PACK=0");
+        } else {
+            void* w114_raw = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&w114_raw, w114_alloc_bytes));
+            prefill_pack_base_ = w114_raw;
+            w114_cursor = static_cast<uint8_t*>(w114_raw);
+            w114_cursor_left = w114_alloc_bytes;
+            std::fprintf(stderr,
+                "[nemochonk] W114-C prefill-pack ENGAGED: (chunk=%d, M_wide=%d) pack=%.2f MiB outside arena "
+                "(free_before_alloc=%.1f MiB) -> in-arena Step-5 shrinks by the same amount; experts stay 14,848/14,848\n",
+                MS, M_wide, double(prefill_pack_bytes_) / (1024.0 * 1024.0),
+                double(prefill_pack_free_at_alloc_) / (1024.0 * 1024.0));
+            std::fflush(stderr);
+        }
+    }
+    auto w114_alloc = [&]<typename T>(size_t elems, const char* name) -> T* {
+        if (prefill_pack_engaged_ && w114_cursor != nullptr) {
+            const size_t bytes = ((elems * sizeof(T)) + 255ULL) & ~255ULL;
+            if (bytes <= w114_cursor_left) {
+                T* p = reinterpret_cast<T*>(w114_cursor);
+                w114_cursor += bytes;
+                w114_cursor_left -= bytes;
+                return p;
+            }
+            // Unreachable (pack sized from the same formula for the planner-selected (MS, M_wide)).
+            // A silent arena fallback would overshoot the committed in-arena budget, so fail closed.
+            throw std::runtime_error(
+                std::string("NemoChonkEngine: NEFON_PREFILL_2048_PACK cursor exhausted for '") + name + "'");
+        }
+        return arena_.alloc_typed<T>(elems, name);
+    };
     size_t fp24_saved_bytes = 0ULL;
     if (wide_res_fp24_) {
         d_streams_    = nullptr;
-        d_streams_hi_ = arena_.alloc_typed<uint16_t>(stream_elems, "streams_fp24_hi");
-        d_streams_lo_ = arena_.alloc_typed<uint8_t>(stream_elems, "streams_fp24_lo");
+        d_streams_hi_ = w114_alloc.template operator()<uint16_t>(stream_elems, "streams_fp24_hi");
+        d_streams_lo_ = w114_alloc.template operator()<uint8_t>(stream_elems, "streams_fp24_lo");
         fp24_saved_bytes = stream_elems; // 4 B -> 3 B saves 1 B/elem (72.00 MiB @ M_wide=8192, R=3, H=3072).
     } else {
         d_streams_    = arena_.alloc_typed<float>(stream_elems, "streams");
         d_streams_hi_ = nullptr;
         d_streams_lo_ = nullptr;
     }
-    d_mixed_         = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "mixed");
-    d_sc_in_         = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "sc_in");
-    d_ffn_in_        = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "ffn_in");
-    d_sublayer_y_    = arena_.alloc_typed<float>(size_t(MS) * size_t(H), "sublayer_y");
+    d_mixed_         = w114_alloc.template operator()<float>(size_t(MS) * size_t(H), "mixed");
+    d_sc_in_         = w114_alloc.template operator()<float>(size_t(MS) * size_t(H), "sc_in");
+    d_ffn_in_        = w114_alloc.template operator()<float>(size_t(MS) * size_t(H), "ffn_in");
+    d_sublayer_y_    = w114_alloc.template operator()<float>(size_t(MS) * size_t(H), "sublayer_y");
     const size_t ffn_inter_elems = size_t(MS) * size_t(cfg_.hidden_dim);
     // Alias d_shexp_out_ = d_sublayer_y_ (shexp runs after mixer sublayer_y is consumed)
     // and d_routed_out_ = d_ffn_in_ (routed_up runs after shexp finishes reading d_ffn_in_) -> saves 12 MiB at MS=512!
     d_shexp_out_     = d_sublayer_y_;
-    d_moe_in_        = arena_.alloc_typed<float>(size_t(M_wide) * size_t(cfg_.moe_latent_dim), "moe_in");
-    d_moe_out_       = arena_.alloc_typed<float>(size_t(M_wide) * size_t(cfg_.moe_latent_dim), "moe_out");
+    d_moe_in_        = w114_alloc.template operator()<float>(size_t(M_wide) * size_t(cfg_.moe_latent_dim), "moe_in");
+    d_moe_out_       = w114_alloc.template operator()<float>(size_t(M_wide) * size_t(cfg_.moe_latent_dim), "moe_out");
     d_routed_out_    = d_ffn_in_;
     if (moe_shexp_parallel_dag_ || sb_shexp_parallel_) {
         for (auto& ev : ev_shexp_fork_) { if (ev) (void)cudaEventDestroy(ev); }
@@ -11435,7 +11618,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 const size_t want_extra = need_tight_b - base_sb_bytes;
                 const size_t cur_free = (arena_.capacity() > arena_.used()) ? (arena_.capacity() - arena_.used()) : 0ULL;
                 if (want_extra <= fp24_saved_bytes &&
-                    estimate_step5_bytes(MS, M_wide) + want_extra + min_moe_headroom <= arena_free_before_step5 &&
+                    estimate_step5_in_arena(MS, M_wide) + want_extra + min_moe_headroom <= arena_free_before_step5 &&
                     want_extra + min_moe_headroom <= cur_free) {
                     shared_big_elems_ = (need_tight_b + sizeof(float) - 1ULL) / sizeof(float);
                     sb_extra_bytes = shared_big_elems_ * sizeof(float) - base_sb_bytes;
@@ -11664,11 +11847,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             ? (arena_.capacity() - arena_.used()) : 0ULL;
         const size_t step5_used = (arena_.used() > arena_used_before_step5)
             ? (arena_.used() - arena_used_before_step5) : 0ULL;
-        const size_t step5_est = estimate_step5_bytes(MS, M_wide);
+        const size_t step5_est = estimate_step5_in_arena(MS, M_wide); // W114-C: in-arena view (== estimate_step5_bytes when pack off)
         const size_t step5_rem = (step5_est > step5_used) ? (step5_est - step5_used) : 0ULL;
         const bool fits = cache_rows > 0 && cfg_.dsa_topk > 0 && cfg_.num_dsa_layers == 8 &&
             need_bytes <= cur_free && step5_rem + need_bytes + min_moe_headroom <= cur_free &&
-            estimate_step5_bytes(MS, M_wide) + need_bytes + min_moe_headroom <= arena_free_before_step5;
+            estimate_step5_in_arena(MS, M_wide) + need_bytes + min_moe_headroom <= arena_free_before_step5;
         if (fits) {
             d_idx_topk_cache_ = arena_.alloc_typed<int32_t>(size_t(cache_rows) * size_t(cache_topk), "idx_topk_cache");
             d_idx_counts_cache_ = arena_.alloc_typed<int32_t>(size_t(cache_rows), "idx_counts_cache");
@@ -17962,9 +18145,14 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
             cudaMemcpyDeviceToDevice, stream_));
     }
     // Wave-108-A Breakthrough 1: mirror completed spilled slot rows to this slot's disjoint Pro VII HBM2 partition.
+    // Wave-114 P0 #1: only mirror slots the batch router can actually send to Pro VII
+    // (count > pro7_effective_min_pos()). Below the crossover the eager 32-layer append is a
+    // synchronous multi-GiB shm copy (W112: append_calls frozen mid-cohort) for rows nobody reads;
+    // pro7_try_attend_batch_slots_layer() lazily appends any missing rows if the slot crosses later.
     if (pro7_b4_multi_slot_active() && w49a_batch_spilled_host_active() &&
         slot >= 0 && slot < static_cast<int>(hf::pro7_sidecar::kMaxPro7Slots) &&
         count > slot_hot_vram_cap_ &&
+        count > pro7_effective_min_pos() &&
         static_cast<uint64_t>(count) <= pro7_client_.slot_stride() &&
         kv_mode_ == NemoChonkKvMode::K4V2 && idx_int4_ &&
         h_dsa_kv_pageable_ && h_dsa_idx_k_pageable_ &&
@@ -21037,6 +21225,52 @@ bool NemoChonkEngine::v4_macro_rtr_ro_step_active(int M) const noexcept {
     return active_v4_macro_policy().allow_macro;
 }
 
+// Wave-114-B: FastLoop (arXiv:2612.43564) Mixed-Depth M=8 wavefront control plane.
+// READ-ONLY observer: builds the live eligibility input, runs the +0 B VRAM proof on the
+// real buffers and lets the controller mirror the exact 2-slot prefix commit/rollback
+// (a = n_acc + 1). It never launches, commits, rolls back or mutates anything itself, so
+// the sequential r=1 + r=2 passes and the emitted token stream are bit-identical to OFF.
+void NemoChonkEngine::fastloop_m8_observe_verify_step(
+    int M, int K, int n_acc, int64_t base_pos, const int64_t* toks,
+    bool grammar_row_mask, float temperature) noexcept {
+    if (!fastloop_m8_enabled_) return; // default OFF: one branch, zero effect
+    namespace fl = hf::nemochonk::fastloop;
+    namespace fm8 = hf::nemochonk::fastloop_m8_wiring;
+    // +0 B permanent VRAM proof on the LIVE buffers (never constants alone).
+    fl::WavefrontVramProofInput vp{};
+    vp.v4_macro_scratch_rows = v4_macro_scratch_rows_;
+    vp.v4_macro_x_entry_bytes = v4_macro_x_bytes_;
+    vp.v4_macro_s_cur_bytes = v4_macro_x_bytes_; // x_entry and s_cur are both sized v4_macro_x_bytes_
+    vp.w111_splitk_max_m = hf::nemochonk::w111::b4_m16_splitk_enabled()
+                               ? hf::nemochonk::w111::kB4TurboMaxM : 8;
+    vp.wy_shadow_enabled = gdp_wy_shadow_active_;
+    vp.wy_shadow_slots = fl::kWyShadowSlots;
+    vp.wy_shadow_max_m = gdp_wy_max_m_;
+    vp.deltalog_enabled = gdp_deltalog_active_;
+    vp.deltalog_max_drafts = gdp_deltalog_max_drafts_;
+    vp.gdp_ring_slots = gdp_deltalog_active_ ? 1 : gdp_ring_slots_;
+    vp.kv_ro_for_r2 = v4_macro_rtr_ro_active_; // r=2 runs dsa_read_only=true + DeltaLog-Ghost only under rtr_ro
+    const fl::WavefrontVramProof proof = fl::verify_zero_extra_vram_budget(vp);
+
+    fm8::StepInput in{};
+    in.elig.flag_enabled = true;
+    in.elig.batch_slots = max_batch_slots_;   // FastLoop M=8 is strictly B=1 solo
+    in.elig.M = M;
+    in.elig.pro7_remote = pro7_remote(static_cast<int>(base_pos + M));
+    in.elig.effort_tier = static_cast<int>(v4_request_effort_tier_);
+    in.elig.grammar_row_mask = grammar_row_mask;
+    in.elig.temperature = temperature;
+    in.elig.zero_vram_budget_ok = proof.eligible && proof.extra_permanent_bytes == 0ULL;
+    in.n_acc = n_acc;
+    in.K = K;
+    in.base_pos = base_pos;
+    in.toks = toks;
+    in.backend = (gdp_wy_shadow_active_ && !gdp_wy_shadow_batch_only_)
+                     ? fl::RollbackBackend::kWyShadow
+                     : fl::RollbackBackend::kDeltaLog;
+    (void)fastloop_m8_.observe_verify_step(in);
+}
+
 void NemoChonkEngine::emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig) {
     const int H = cfg_.dim;
     nemochonk_set_dec_i32_kernel<<<1, 1, 0, stream_>>>(d_dsa_pos_, d_mtp_pos_);
@@ -22702,6 +22936,10 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
     active_v4_pair_mall_nt_ = hf::v4_pair_mall::V4PairMallNtPolicy::legacy();
     // Wave-77 F4C: opt-in V4 3x2 rtr_ro macro pass (0 B extra VRAM & 0 graph changes when OFF).
     v4_macro_rtr_ro_enabled_ = resolve_bool_env("NEFON_V4_MACRO_RTR_RO", false);
+    // Wave-114-B: opt-in FastLoop M=8 control plane (read-only observer; 0 kernel / VRAM change; default OFF).
+    fastloop_m8_enabled_ = resolve_bool_env("NEFON_V4_FASTLOOP_M8", false);
+    fastloop_m8_.reanchor(hf::nemochonk::fastloop::RollbackBackend::kDeltaLog, /*pos=*/0);
+    fastloop_m8_.set_enabled(fastloop_m8_enabled_);
     v4_halt_tap_parity_ = resolve_bool_env("NEFON_V4_HALT_TAP_PARITY", false);
     v4_macro_r2_w91_opt_ = resolve_bool_env("NEFON_V4_MACRO_R2_W91_OPT", false);
     v4_macro_r2_topk_reuse_ = resolve_bool_env("NEFON_V4_MACRO_R2_TOPK_REUSE", false);
@@ -26577,6 +26815,82 @@ void NemoChonkEngine::native_pools_sync_for_cpu(bool need_kv, bool need_idx) {
 // (kSmallPassScratchStartBytes), and the only other user of its end, stage_kv_prefix(), never runs for them.
 // Wave-106: the size floor is that requirement (kMoeBranchScratchMinCapBytes, 72 MiB), so PREFILL_CHUNK=1024
 // (scratch_bf16 92.5 MiB) keeps level order, and a smaller buffer says so instead of failing silently.
+
+// ---------------------------------------------------------------------------
+// Wave-114 C: NEFON_PREFILL_2048_PACK helpers (see nemochonk_w114_prefill_pack.hpp).
+// ---------------------------------------------------------------------------
+hf::nemochonk::w114::Step5Dims NemoChonkEngine::w114_step5_dims() const noexcept {
+    hf::nemochonk::w114::Step5Dims d{};
+    const int H = cfg_.dim;
+    const int QK_H = cfg_.gdp_n_qk_heads;
+    const int V_H  = cfg_.gdp_n_v_heads;
+    const int DK   = cfg_.gdp_qk_head_dim;
+    const int DV   = cfg_.gdp_v_head_dim;
+    const int R_HH = cfg_.gdp_num_householder;
+    const int gdp_q_dim = QK_H * DK;
+    const int gdp_k_dim = QK_H * R_HH * DK;
+    const int gdp_v_dim = V_H * R_HH * DV;
+    const int gdp_c_dim = gdp_q_dim + gdp_k_dim + gdp_v_dim;
+    // Mirror of the Step-5 need_gdp_qkv_tmp scan (all-EXL3 GDP backbone -> false).
+    bool need_gdp_qkv_tmp = false;
+    for (const auto& bw : blocks_) {
+        const bool gdp_4_exl3 =
+            bw.gdp_wq.is_exl3 && bw.gdp_wk.is_exl3 && bw.gdp_wv.is_exl3 && bw.gdp_wo_gate.is_exl3;
+        if (bw.spec.is_gdp && bw.gdp_wq.ptr != nullptr && !gdp_4_exl3) { need_gdp_qkv_tmp = true; break; }
+    }
+    const bool bf16_compact =
+        gdp_wy_bt32_fused_bf16_ && !need_gdp_qkv_tmp && (cfg_.num_gdp_layers > 0) &&
+        (cfg_.gdp_conv_kernel_size == 4) && (cfg_.gdp_n_qk_heads > 0) && (cfg_.gdp_n_v_heads > 0) &&
+        ((cfg_.gdp_n_v_heads % cfg_.gdp_n_qk_heads) == 0) &&
+        (cfg_.gdp_qk_head_dim == 128) && (cfg_.gdp_v_head_dim == 64) && (cfg_.gdp_num_householder == 3) &&
+        ((gdp_c_dim & 3) == 0) && ((H & 127) == 0);
+    const bool fp16_compact =
+        gdp_wy_fp16_qkv_ && gdp_wy_wmma_bt32_ && !gdp_wy_bt32_fused_bf16_ && !need_gdp_qkv_tmp &&
+        (cfg_.num_gdp_layers > 0) && (cfg_.gdp_conv_kernel_size == 4) &&
+        (cfg_.gdp_n_qk_heads > 0) && (cfg_.gdp_n_v_heads > 0) &&
+        (cfg_.gdp_n_qk_heads == cfg_.gdp_n_v_heads) &&
+        (cfg_.gdp_qk_head_dim == 128) && (cfg_.gdp_v_head_dim == 64) && (cfg_.gdp_num_householder == 3) &&
+        (((gdp_q_dim | gdp_k_dim | gdp_c_dim) & 7) == 0) && ((H & 127) == 0);
+    d.H                = H;
+    d.hidden_dim       = cfg_.hidden_dim;
+    d.gdp_vo_dim       = V_H * DV;
+    d.gdp_c_dim        = gdp_c_dim;
+    d.dsa_q_dim        = cfg_.q_dim();
+    d.dsa_kv_dim       = cfg_.kv_dim();
+    d.V_H              = V_H;
+    d.R_HH             = R_HH;
+    d.sh_ff            = cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim;
+    d.max_moe_e        = std::max(cfg_.max_moe_num_experts(), mtp_.num_experts);
+    d.max_idx_h        = std::max(cfg_.dsa_n_heads, cfg_.mtp_dsa_n_heads);
+    d.max_idx_d        = std::max(cfg_.dsa_head_dim, cfg_.mtp_dsa_head_dim);
+    d.max_idx_k        = std::max(cfg_.dsa_topk, cfg_.mtp_dsa_topk);
+    d.residual_dim     = cfg_.residual_dim();
+    d.moe_latent_dim   = cfg_.moe_latent_dim;
+    d.moe_top_k        = cfg_.moe_top_k;
+    d.vocab_size       = cfg_.vocab_size;
+    d.max_moe_ff       = cfg_.max_moe_expert_hidden_dim();
+    d.verify_buf_rows  = verify_buf_rows_;
+    d.mtp_loaded       = mtp_.loaded;
+    d.wide_res_fp24    = resolve_bool_env("NEFON_WIDE_RES_FP24", false) && !tok_emb_wide_;
+    d.has_exl3         = has_exl3_backbone_ || w_output_.is_exl3;
+    d.compact_qkv_2b   = bf16_compact || fp16_compact;
+    d.shexp_hoist      = shexp_hoist_;
+    {
+        const int max_idx_k_est = std::max(cfg_.dsa_topk, cfg_.mtp_dsa_topk);
+        const bool use_stream_index = resolve_bool_env("NEFON_DSA_STREAM_INDEX", true) && (max_idx_k_est <= kStreamIndexMaxTopK); // == init_impl dsa_stream_index_env
+        const auto idx_sz = compute_idx_score_sizing(
+            static_cast<size_t>(max_seq_len_), 1, verify_buf_rows_ - 1, dsa_idx_bf16_fused_, use_stream_index, 0ULL, false);
+        d.idx_score_alloc_floats = idx_sz.alloc_floats;
+    }
+    return d;
+}
+
+void NemoChonkEngine::release_prefill_pack() noexcept {
+    if (prefill_pack_base_ != nullptr) { (void)cudaFree(prefill_pack_base_); }
+    prefill_pack_base_ = nullptr;
+    prefill_pack_engaged_ = false;
+    prefill_pack_bytes_ = 0;
+}
 void NemoChonkEngine::init_moe_branch_scratch() {
     d_moe_branch_scratch_ = nullptr;
     moe_pool_.set_small_pass_workspace(nullptr, 0);
@@ -30714,6 +31028,7 @@ int NemoChonkEngine::ensure_w49a_batch_slot_capacity(int needed_end) {
     in.batch_unlocked_slot_cap = batch_unlocked_slot_cap_;
     in.pro7_slot_stride = pro7_client_.slot_stride();
     in.needed_end = needed_end;
+    in.operator_slot_cap = batch_operator_slot_cap();
     const auto plan = pro7_ipc::resolve_batch_effective_slot_cap(in);
     if (!plan.admissible) {
         throw std::invalid_argument(
@@ -30777,8 +31092,9 @@ void NemoChonkEngine::init_pro7_dual_gpu_if_enabled() noexcept {
                         "[nemochonk] WARNING: NEFON_PRO7_B4_MULTI_SLOT=1 configure_slots(%u) failed -> solo Pro7 only\n",
                         req_slots);
                 } else if (batch_host_2mib_spill_ready() && pageable_slot_cap_ > 0) {
-                    const int pro7_slot_cap = static_cast<int>(
-                        std::min<uint64_t>(pro7_client_.slot_stride(), static_cast<uint64_t>(pageable_slot_cap_)));
+                    // Wave-114 P0 #1: never lift past NEFON_BATCH_MAX_SLOT_TOKENS (admission + CoW limit).
+                    const int pro7_slot_cap = pro7_ipc::pro7_lifted_slot_cap(
+                        pro7_client_.slot_stride(), pageable_slot_cap_, batch_operator_slot_cap());
                     if (pro7_slot_cap > batch_unlocked_slot_cap_) {
                         batch_unlocked_slot_cap_ = pro7_slot_cap;
                     }
@@ -31447,7 +31763,11 @@ bool NemoChonkEngine::pro7_try_attend_batch_slots_layer(
         ri.row_len = row_len;
         ri.dsa_topk = topk_cap;
         ri.slot_hot_vram_cap = slot_hot_vram_cap_;
-        ri.pro7_min_pos = pro7_min_pos_;
+        // Wave-114 P0 #1/#2: use the same smart crossover as solo decode (pro7_remote()):
+        // NEFON_PRO7_MIN_POS=0 resolves to NEFON_PRO7_NATIVE_AUTO_MIN_POS (393,216) instead of
+        // max(slot_hot_vram_cap, topk)=32,768, so 32K..393K slots stay on the XTX+DDR5 path and
+        // never enter the multi-row (M=B) Pro VII select (the W113-B gfx906 grid-barrier path).
+        ri.pro7_min_pos = pro7_effective_min_pos();
         ri.pro7_num_slots = pro7_n_slots;
         ri.pro7_slot_stride = pro7_stride;
         ri.hot_vram_tier_active = hot_vram_tier_active_;
@@ -36276,6 +36596,7 @@ void NemoChonkEngine::set_mtp_dig_valid_floor(int floor_pos) noexcept {
 void NemoChonkEngine::reset_sequence() {
     pro7_join_upload();  // Wave-106: a ResetSeq under an in-flight append would corrupt the sidecar sequence
     join_deferred_ladder();
+    decode_ckpt_pending_from_ = -1;
     if (kv_mirror_.active()) dsa_kv_is_host_ = true;
     kv_mirror_.invalidate(); // the sequence is gone, nothing to write back
     reset_mflashkv_state();
@@ -54318,6 +54639,8 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
     }
     res.accepted = n_acc;
     res.next_token = argmax[n_acc];
+    // Wave-114-B: FastLoop M=8 control-plane observer (greedy T=0 path; no-op unless NEFON_V4_FASTLOOP_M8=1).
+    fastloop_m8_observe_verify_step(M, K, n_acc, base_pos, toks, /*grammar_row_mask=*/false, /*temperature=*/0.0f);
     if (last_logits_rows_ > n_acc) {
         last_logits_selected_row_ = n_acc;
     }
@@ -54788,6 +55111,10 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens_sampled(
     }
     res.accepted = n_acc;
     res.next_token = row_out[n_acc].token;
+    // Wave-114-B: FastLoop M=8 control-plane observer (sampled path; no-op unless NEFON_V4_FASTLOOP_M8=1).
+    // row_mask_fill != nullptr => grammar / response_format constraint => controller falls back.
+    fastloop_m8_observe_verify_step(M, K, n_acc, base_pos, toks, /*grammar_row_mask=*/row_mask_fill != nullptr,
+                                    /*temperature=*/sp.temperature);
     if (last_logits_rows_ > n_acc) {
         last_logits_selected_row_ = n_acc;
     }
@@ -59584,6 +59911,33 @@ void NemoChonkEngine::save_prefix_boundaries(int old_pos, int new_pos, int ring_
         active_runtime_lora_phase_gate_ == LoRAPhaseGate::AnswerOnly &&
         active_runtime_lora_idx_ != 0) {
         return;
+    }
+    // Wave-114 P0 #2: the first decode step used to block here until the whole deferred prefill
+    // ladder (prefix KV save + NVMe write-through, ladder_deferred=8..36 live) had finished, even
+    // though a step that crosses no 256-token block saves nothing. That wait landed inside the
+    // timed decode loop (74K: ~0.3 s of 0.74 s). Skip / postpone instead; the postponed range is
+    // kept in decode_ckpt_pending_from_ and saved by the first crossing call after the ladder ends.
+    if (kind == CkptKind::Decode) {
+        static const bool w114_defer_env = resolve_bool_env("NEFON_DECODE_CKPT_DEFER_LADDER", true);
+        const int eff_old = w114::decode_ckpt_effective_old(old_pos, decode_ckpt_pending_from_);
+        const auto act = w114::decode_ckpt_action(
+            w114_defer_env, /*is_decode=*/true, eff_old, new_pos, PREFIX_BLOCK_TOKENS,
+            deferred_ladder_active_.load(std::memory_order_acquire));
+        if (act == w114::DecodeCkptAction::SkipNoBlock) return;
+        if (act == w114::DecodeCkptAction::Postpone) {
+            decode_ckpt_pending_from_ = eff_old;
+            return;
+        }
+        if (eff_old < old_pos) {
+            // Flushing a postponed span: ring_base_slot indexes the *current* step's GDP ring,
+            // so an exact-slot snapshot for a boundary before the original old_pos would attach
+            // the wrong recurrent state to that block hash. Keep KV/idx blocks (append-only,
+            // exact) and the boundary_pos == new_pos snapshot; skip mid-span ring snapshots
+            // (same trade-off as the W51 deferred ladder span below).
+            ring_base_slot = -1;
+        }
+        old_pos = eff_old;
+        decode_ckpt_pending_from_ = -1;
     }
     join_deferred_ladder();
     if (in_guest_mode_ || kv_logm_has_active_merges_ || ag_hybrid_sequence_tainted_) return;

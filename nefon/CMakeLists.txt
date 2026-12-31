@@ -2258,6 +2258,22 @@ if(BUILD_TESTING)
     target_link_libraries(test_w113_c_prefix_cache_and_100k_cpu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_test(NAME test_w113_c_prefix_cache_and_100k_cpu COMMAND test_w113_c_prefix_cache_and_100k_cpu)
 
+    # CPU-only: Wave-114-B FastLoop (arXiv:2612.43564) Mixed-Depth M=8 wavefront host-side control plane.
+    # Pure C++20 (no HIP): strict <= 31.162 MiB WY-Shadow proof, 2-slot commit/rollback over all 9/9 cutoffs
+    # (digest state machine + 0-ULP float parity), TVD=0 Gumbel-Max parity vs the W112-Pi1 contract fixture,
+    # exhaustive eligibility/fallback matrix, controller shadow tracking. ASan+UBSan.
+    add_executable(test_w114_b_fastloop_m8_cpu tests/test_w114_b_fastloop_m8_cpu.cpp)
+    target_include_directories(test_w114_b_fastloop_m8_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
+    target_compile_features(test_w114_b_fastloop_m8_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w114_b_fastloop_m8_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w114_b_fastloop_m8_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w114_b_fastloop_m8_cpu COMMAND test_w114_b_fastloop_m8_cpu)
+
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
     target_include_directories(test_w87_b4_hang_sid64_none_cpu PRIVATE
@@ -2684,6 +2700,21 @@ if(BUILD_TESTING)
     target_link_libraries(test_w108_a_pro7_b4_longctx_cpu PRIVATE Threads::Threads rt)
     add_test(NAME test_w108_a_pro7_b4_longctx_cpu COMMAND test_w108_a_pro7_b4_longctx_cpu)
 
+    # CPU-only: Wave-114 P0 (Opus audit) B=4 unlock cap clamp + Pro VII batch crossover.
+    set(_w114_inc "${CMAKE_CURRENT_BINARY_DIR}/w114_policy.inc")
+    add_custom_command(OUTPUT "${_w114_inc}"
+        COMMAND python3 -c "import pathlib, sys; txt = pathlib.Path(sys.argv[1]).read_text(); pathlib.Path(sys.argv[2]).write_text(txt.split('// [W114_POLICY_BEGIN]')[1].split('// [W114_POLICY_END]')[0])"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp" "${_w114_inc}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp" VERBATIM)
+    add_executable(test_w114_opus_p0_cpu tests/test_w114_opus_p0_cpu.cpp "${_w114_inc}")
+    target_include_directories(test_w114_opus_p0_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+        ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(test_w114_opus_p0_cpu PRIVATE Threads::Threads rt)
+    add_test(NAME test_w114_opus_p0_cpu COMMAND test_w114_opus_p0_cpu)
+
     # CPU-only: Wave-108-B Prefill rocket (async short snap, DIG window clamp, LEND MTP).
     add_executable(test_w108_rocket_cpu tests/test_w108_rocket_cpu.cpp)
     target_include_directories(test_w108_rocket_cpu PRIVATE
@@ -2691,6 +2722,21 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     target_link_libraries(test_w108_rocket_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w108_rocket_cpu COMMAND test_w108_rocket_cpu)
+
+    # CPU-only: Wave-114-C NEFON_PREFILL_2048_PACK planner: exact Step-5 (chunk, SB) arena byte math
+    # vs the live W113 d89a409 silicon line, hot-tier reserve table, pack engage/fail-closed matrix,
+    # NEFON_SB_HOIST_* audit, B=4 SpecDepth per-row-mask bound. Pure C++20, ASan+UBSan.
+    add_executable(test_w114_c_prefill2048_pack_cpu tests/test_w114_c_prefill2048_pack_cpu.cpp)
+    target_include_directories(test_w114_c_prefill2048_pack_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w114_c_prefill2048_pack_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w114_c_prefill2048_pack_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w114_c_prefill2048_pack_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w114_c_prefill2048_pack_cpu COMMAND test_w114_c_prefill2048_pack_cpu)
 
     # CPU-only: Wave-108-C Decode B=4 turbo (per-slot Batch-MTP stop guard, mixed-cohort BMTP, graph any-order).
     add_executable(test_w108_c_decode_b4_turbo_cpu tests/test_w108_c_decode_b4_turbo_cpu.cpp)

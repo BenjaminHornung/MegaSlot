@@ -36,6 +36,7 @@
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_v4_nested_adapter.cuh"
 #include "nemochonk_w111_b4_turbo.hpp"
+#include "nemochonk_w114_prefill_pack.hpp" // Wave-114 C: Step-5 exact byte math + NEFON_PREFILL_2048_PACK planner (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -68,6 +69,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_linear_kv_stage.hpp" // Wave-109 Track D: double-buffered linear pinned-bounce KV staging
 #include "nemochonk_linear_idx_stage.hpp" // Wave-110 Track D: double-buffered linear pinned-bounce INT4 idx staging
 #include "nemochonk_batch_unlock_policy.hpp"
+#include "nemochonk_fastloop_m8_wiring.hpp" // Wave-114-B: FastLoop M=8 host-side control plane (opt-in, read-only)
 #include "nemochonk_agentic_ttft.hpp"
 #include "nemochonk_schnellspur.hpp"
 #include "nemochonk_generation_policy.hpp"
@@ -161,6 +163,27 @@ bool collect_checkpoints(int blocks, HasKv has_kv, HasState has_state, std::vect
 }
 } // namespace w113c
 // [W113_C_POLICY_END]
+
+// [W114_POLICY_BEGIN]
+// Wave-114 P0 #2: decode checkpoints must not join the deferred prefill ladder (background
+// prefix save + NVMe write-through) when there is nothing to save yet, or while it still runs.
+namespace w114 {
+enum class DecodeCkptAction : uint8_t { Proceed = 0, SkipNoBlock = 1, Postpone = 2 };
+constexpr bool decode_ckpt_crosses_block(int old_pos, int new_pos, int blk) noexcept {
+    return blk > 0 && (new_pos / blk) > ((old_pos > 0 ? old_pos : 0) / blk);
+}
+constexpr DecodeCkptAction decode_ckpt_action(bool enabled, bool is_decode, int old_pos, int new_pos,
+                                              int blk, bool ladder_active) noexcept {
+    if (!enabled || !is_decode || blk <= 0) return DecodeCkptAction::Proceed;
+    if (!decode_ckpt_crosses_block(old_pos, new_pos, blk)) return DecodeCkptAction::SkipNoBlock;
+    return ladder_active ? DecodeCkptAction::Postpone : DecodeCkptAction::Proceed;
+}
+// Lowest still-unsaved decode start position (-1 = none pending).
+constexpr int decode_ckpt_effective_old(int old_pos, int pending_from) noexcept {
+    return (pending_from >= 0 && pending_from < old_pos) ? pending_from : old_pos;
+}
+} // namespace w114
+// [W114_POLICY_END]
 
 namespace gdp_strider { template <std::size_t NumDsaLayers> class GdpGateStrider; }
 namespace online_ttt {
@@ -1645,6 +1668,10 @@ public:
     bool batch_hugepage_and_unlock() const noexcept { return batch_hugepage_and_unlock_; }
     int batch_max_slot_tokens() const noexcept { return batch_max_slot_tokens_; }
     int batch_unlocked_slot_cap() const noexcept { return batch_unlocked_slot_cap_; }
+    // Wave-114 P0 #1: operator per-slot ceiling honoured by every B=2..4 capacity decision.
+    int batch_operator_slot_cap() const noexcept {
+        return batch_hugepage_and_unlock_ ? batch_max_slot_tokens_ : 0;
+    }
     bool batch_hugepage_partition_ok() const noexcept { return batch_hugepage_partition_ok_; }
     bool batch_host_2mib_spill_ready() const noexcept {
         return (batch_hugepage_and_unlock_ || pro7_b4_multi_slot_enabled_) &&
@@ -1676,6 +1703,7 @@ public:
         in.batch_unlocked_slot_cap = batch_unlocked_slot_cap_;
         in.pro7_slot_stride = pro7_client_.slot_stride();
         in.needed_end = 0;
+        in.operator_slot_cap = batch_operator_slot_cap();
         return pro7_ipc::resolve_batch_effective_slot_cap(in).max_admissible_cap;
     }
     uint64_t batch_multislot_host_spills() const noexcept { return batch_multislot_host_spills_; }
@@ -1858,6 +1886,11 @@ public:
     uint64_t turbo_v3_launches() const noexcept { return turbo_v3_launches_; }
     uint64_t turbo_v3_steps_run() const noexcept { return turbo_v3_steps_run_; }
     uint64_t turbo_v3_steps_skipped() const noexcept { return turbo_v3_steps_skipped_; }
+    // Wave-114 P0 #3: export the B=4 SpecDepth route split (Base 1x1 vs full V4) so
+    // b4_4x_max vs b4_4x_base_none can be attributed live without a rebuild.
+    bool     b4_specdepth_enabled() const noexcept { return b4_specdepth_enabled_; }
+    uint64_t b4_specdepth_steps_base() const noexcept { return b4_specdepth_steps_base_; }
+    uint64_t b4_specdepth_steps_v4() const noexcept { return b4_specdepth_steps_v4_; }
     struct MtpProfileStats {
         uint64_t draft_calls = 0;
         uint64_t draft_steps_run = 0;
@@ -2885,6 +2918,11 @@ public:
             s.dsa_pre_launches + s.dsa_mid_moe_launches + s.dsa_post_launches + s.tail_launches;
         return s;
     }
+    // Wave-114-B: live /health + /api/stats telemetry for the opt-in FastLoop (arXiv:2612.43564)
+    // Mixed-Depth M=8 wavefront control plane (NEFON_V4_FASTLOOP_M8, default 0). Read-only
+    // observer: with the flag OFF every counter stays 0 and the token stream is unchanged.
+    bool fastloop_m8_enabled() const noexcept { return fastloop_m8_enabled_; }
+    fastloop_m8_wiring::TelemetrySnapshot fastloop_m8_telemetry() const noexcept { return fastloop_m8_.telemetry(); }
     int kv_mirror_rows() const noexcept { return kv_mirror_.rows(); }
     // Wave-110 Track D: live proof whether solo decode actually runs on the VRAM KV mirror.
     bool kv_mirror_active() const noexcept { return kv_mirror_.active(); }
@@ -4417,6 +4455,17 @@ private:
     bool routed_down_hoist_ = true;  // NEFON_PREFILL_HOIST_ROUTED_DOWN
     bool sb_hoist_dense_ffn_ = false; // NEFON_SB_HOIST_DENSE_FFN (default 0)
     bool sb_hoist_wo_ = false;        // NEFON_SB_HOIST_WO (default 0)
+    // Wave-114 C: NEFON_PREFILL_2048_PACK=1 (default 0) relocates the (chunk, SB)-scaled Step-5
+    // activation I/O {d_streams_hi/lo, d_mixed, d_sc_in, d_ffn_in, d_sublayer_y, d_moe_in/out} into
+    // ONE outside-arena cudaMalloc when the requested (chunk, SB) does not fit in-arena, so
+    // chunk=2048/SB=4096 coexists with 14,848/14,848 resident experts at arena<=22,700 MiB.
+    bool   prefill_pack_enabled_ = false;        // NEFON_PREFILL_2048_PACK
+    bool   prefill_pack_hint_ = false;           // hot-tier arming: cudaMemGetInfo says the pack fits
+    bool   prefill_pack_engaged_ = false;        // Step 5: pack allocated and buffers carved from it
+    size_t prefill_pack_min_free_bytes_ = 1150ULL << 20; // NEFON_PREFILL_2048_PACK_MIN_FREE_MIB
+    size_t prefill_pack_bytes_ = 0;              // real bytes outside the arena (0 when not engaged)
+    void*  prefill_pack_base_ = nullptr;         // cudaMalloc base (released in release_prefill_pack())
+    size_t prefill_pack_free_at_alloc_ = 0;      // cudaMemGetInfo free measured right before the pack
     bool decode_fp8_multi_ = true;   // NEFON_DECODE_FP8_MULTI
     bool decode_f23_fusion_ = false; // NEFON_DECODE_F23_FUSION (default 0)
     bool moe_w2_epilogue_ = false;   // NEFON_MOE_W2_EPILOGUE (default 0)
@@ -4747,6 +4796,9 @@ private:
     // Native-Linux pack / H: scratch of the routed projections in passes of up to 8 rows, see init_moe_branch_scratch().
     __nv_bfloat16* d_moe_branch_scratch_ = nullptr;
     void init_moe_branch_scratch();
+    void release_prefill_pack() noexcept; // Wave-114 C: cudaFree the NEFON_PREFILL_2048_PACK block
+    // Wave-114 C: Step-5 dims snapshot from cfg_ (pure; callable at hot-tier arming and Step 5).
+    hf::nemochonk::w114::Step5Dims w114_step5_dims() const noexcept;
     __nv_bfloat16* routed_scratch(int M) const noexcept {
         const int cap_m = hf::nemochonk::w111::b4_m16_splitk_enabled() ? hf::nemochonk::w111::kB4TurboMaxM : 8;
         return (d_moe_branch_scratch_ != nullptr && M <= cap_m) ? d_moe_branch_scratch_ : d_scratch_bf16_;
@@ -4831,6 +4883,7 @@ private:
     std::thread deferred_ladder_thread_;
     std::atomic<bool> deferred_ladder_active_{false};
     int deferred_ladder_end_pos_ = 0;
+    int decode_ckpt_pending_from_ = -1;  // Wave-114 P0 #2: postponed Decode checkpoint start (-1 = none)
     std::thread pro7_upload_thread_;  // Wave-106: Pro VII stream-prefill upload worker (joined by pro7_join_upload)
     double prefix_save_drain_ms_ = 0.0;  // Wave-106: GPU drain time inside save_prefix_boundaries (telemetry split)
     void invalidate_p1c_vram_slab_tag(bool wait_inflight = true) noexcept;
@@ -6501,6 +6554,11 @@ private:
     float* d_v4_macro_zlh_row_l2_ = nullptr;  // [vocab_size] FP32 (+576 KiB for V=147456 when norms file loaded)
     size_t v4_macro_zlh_row_l2_bytes_ = 0;
     bool v4_macro_rtr_ro_step_active(int M) const noexcept;
+    // Wave-114-B: read-only FastLoop M=8 control-plane hook (no-op unless NEFON_V4_FASTLOOP_M8=1).
+    // Called after the sampler decided n_acc; never touches GPU state, tokens, commits or launches.
+    void fastloop_m8_observe_verify_step(
+        int M, int K, int n_acc, int64_t base_pos, const int64_t* toks,
+        bool grammar_row_mask, float temperature) noexcept;
     void destroy_v4_macro_r2_graphs() noexcept;
     void emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig);
     void emit_v4_macro_r2_body(
@@ -6972,6 +7030,9 @@ private:
     std::atomic<const char*> v4_seg_graph_last_reject_reason_{"none"};
     std::atomic<uint64_t> v4_seg_dsa_hits_{0};
     std::atomic<uint64_t> v4_seg_dsa_misses_{0};
+    // Wave-114-B: FastLoop M=8 control plane (opt-in; host-only; zero kernel / VRAM change).
+    bool fastloop_m8_enabled_ = false;
+    fastloop_m8_wiring::Controller fastloop_m8_{};
     std::atomic<const char*> v4_seg_dsa_last_reject_reason_{"none"};
     std::atomic<uint64_t> v4_seg_moe_overlap_launches_{0};
     std::atomic<uint64_t> v4_seg_tail_ingraph_commits_{0};

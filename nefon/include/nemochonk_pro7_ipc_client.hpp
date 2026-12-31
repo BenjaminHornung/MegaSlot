@@ -357,6 +357,10 @@ struct BatchSlotEffectiveCapInput {
     int      batch_unlocked_slot_cap     = 0;
     uint64_t pro7_slot_stride            = 0;
     int      needed_end                  = 0;
+    // Wave-114 P0 #1: operator per-slot ceiling (NEFON_BATCH_MAX_SLOT_TOKENS when
+    // NEFON_BATCH_HUGEPAGE_AND_UNLOCK=1). 0 keeps the legacy W108-A behaviour where the Pro VII
+    // slot stride (1,550,208) may lift the cap above the configured limit.
+    int      operator_slot_cap           = 0;
 };
 
 struct BatchSlotEffectiveCapPlan {
@@ -365,6 +369,17 @@ struct BatchSlotEffectiveCapPlan {
     bool needs_multislot_spill = false;
     bool admissible            = false;
 };
+
+// Wave-114 P0 #1: per-slot cap the Pro VII B=4 multi-slot handshake may lift
+// batch_unlocked_slot_cap_ to: min(slot_stride, pageable_slot_cap, operator_slot_cap>0).
+inline int pro7_lifted_slot_cap(uint64_t pro7_slot_stride, int pageable_slot_cap,
+                                int operator_slot_cap) noexcept {
+    if (pageable_slot_cap <= 0) return 0;
+    int cap = static_cast<int>(
+        std::min<uint64_t>(pro7_slot_stride, static_cast<uint64_t>(pageable_slot_cap)));
+    if (operator_slot_cap > 0) cap = std::min(cap, operator_slot_cap);
+    return cap;
+}
 
 inline BatchSlotEffectiveCapPlan resolve_batch_effective_slot_cap(
     const BatchSlotEffectiveCapInput& in) noexcept
@@ -390,6 +405,12 @@ inline BatchSlotEffectiveCapPlan resolve_batch_effective_slot_cap(
             const int pro7_cap = static_cast<int>(
                 std::min<uint64_t>(in.pro7_slot_stride, static_cast<uint64_t>(in.pageable_slot_cap)));
             spill_cap = std::max(spill_cap, pro7_cap);
+        }
+        // Wave-114 P0 #1: the Pro VII stride is a physical bound, never a licence to exceed the
+        // operator's configured per-slot ceiling (W112 live: 369,964-token slot admitted into a
+        // B=4 cohort with max_slot_tokens_cfg=262,144 because effective_slot_cap=1,550,208).
+        if (in.operator_slot_cap > 0) {
+            spill_cap = std::min(spill_cap, in.operator_slot_cap);
         }
     }
 

@@ -51,7 +51,8 @@ PRO7_HD uint32_t pro7_visible(uint32_t past, uint32_t hot, uint32_t m, bool caus
     return end > hot ? end - hot : 0u;
 }
 
-#ifndef PRO7_CPU_TEST
+// Plain POD device-state layout: also visible to the CPU kernel emulator
+// (test_pro7_sidecar_cpu.cpp compiles the real pro7_dsa_kernels_gfx906.cu for the host).
 struct Pro7LayerDevicePtrs {
     uint8_t*    k4v2         = nullptr; // [max_tokens, 240]
     uint8_t*    idx_i4       = nullptr; // [max_tokens, 72]
@@ -106,6 +107,7 @@ struct Pro7DeviceState {
     Pro7LayerDevicePtrs layers[kDsaLayers]{};
 };
 
+#ifndef PRO7_CPU_TEST
 // Launches the 60-CTA cooperative persistent Wave64 poller kernel on `stream`.
 hipError_t launch_pro7_persistent_poll(
     Pro7GpuMailbox*        d_mailbox,

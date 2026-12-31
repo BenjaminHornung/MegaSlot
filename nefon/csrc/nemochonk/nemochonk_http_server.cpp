@@ -12636,6 +12636,26 @@ void NemoChonkHttpServer::run() {
             {"v4_macro_r2_skipped_m_cap", engine_.v4_macro_r2_skipped_m_cap()},
             {"v4_macro_r2_skipped_nongraph", engine_.v4_macro_r2_skipped_nongraph()},
             {"v4_macro_r2_batch_steps", engine_.v4_macro_r2_batch_steps()},
+            // Wave-114-B: opt-in FastLoop (arXiv:2612.43564) Mixed-Depth M=8 control-plane telemetry.
+            {"fastloop_m8", [&]() -> nlohmann::json {
+                const fastloop_m8_wiring::TelemetrySnapshot t = engine_.fastloop_m8_telemetry();
+                return nlohmann::json{
+                    {"enabled", t.enabled},
+                    {"steps", t.steps},
+                    {"fallbacks", t.fallbacks},
+                    {"lookahead_hits", t.lookahead_hits},
+                    {"rollbacks", t.rollbacks},
+                    {"pos_mismatches", t.pos_mismatches},
+                    {"greedy_steps", t.greedy_steps},
+                    {"sampled_steps", t.sampled_steps},
+                    {"last_cutoff_a", t.last_cutoff_a},
+                    {"reject_reason", t.reject_reason ? t.reject_reason : "none"},
+                    {"wy_shadow_m8_bytes", t.wy_shadow_m8_bytes},
+                    {"xtx_reserve_bytes", t.xtx_reserve_bytes},
+                    {"shadow_committed_pos", t.shadow_committed_pos},
+                    {"shadow_valid", t.shadow_valid}
+                };
+            }()},
             {"mtp_draft_k", mtp_draft_k_},
             {"verify_k_max", engine_.verify_k_max()},
             {"verify_capacity", engine_.verify_capacity()},
@@ -12926,6 +12946,30 @@ void NemoChonkHttpServer::run() {
                     }}
                 };
             }()},
+            // Wave-114-B: live A/B instrument for the opt-in FastLoop M=8 wavefront (NEFON_V4_FASTLOOP_M8).
+            // steps = eligible steps, lookahead_hits / steps = promotion rate (the data-plane gate).
+            {"fastloop_m8", [&]() -> nlohmann::json {
+                const fastloop_m8_wiring::TelemetrySnapshot t = engine_.fastloop_m8_telemetry();
+                return nlohmann::json{
+                    {"enabled", t.enabled},
+                    {"steps", t.steps},
+                    {"fallbacks", t.fallbacks},
+                    {"lookahead_hits", t.lookahead_hits},
+                    {"rollbacks", t.rollbacks},
+                    {"lookahead_hit_rate", t.steps > 0 ? static_cast<double>(t.lookahead_hits) / static_cast<double>(t.steps) : 0.0},
+                    {"pos_mismatches", t.pos_mismatches},
+                    {"greedy_steps", t.greedy_steps},
+                    {"sampled_steps", t.sampled_steps},
+                    {"last_cutoff_a", t.last_cutoff_a},
+                    {"reject_reason", t.reject_reason ? t.reject_reason : "none"},
+                    {"wy_shadow_m8_bytes", t.wy_shadow_m8_bytes},
+                    {"xtx_reserve_bytes", t.xtx_reserve_bytes},
+                    {"wy_shadow_m8_mib", 31.05322265625},
+                    {"xtx_reserve_mib", 31.162},
+                    {"shadow_committed_pos", t.shadow_committed_pos},
+                    {"shadow_valid", t.shadow_valid}
+                };
+            }()},
             {"batch_unlock", [&]() -> nlohmann::json {
                 HeteroBatchRunner::Base::BatchUnlockRuntimeStats rs{};
                 rs.enabled = batch_hugepage_and_unlock_enabled_;
@@ -12947,7 +12991,11 @@ void NemoChonkHttpServer::run() {
                     {"shared_lora_admits", rs.shared_lora_admits},
                     {"divergent_lora_rejects", rs.divergent_lora_rejects},
                     {"grammar_masked_steps", rs.grammar_masked_steps},
-                    {"admission_spill_backpressure_rejects", rs.spill_backpressure_rejects}
+                    {"admission_spill_backpressure_rejects", rs.spill_backpressure_rejects},
+                    {"operator_slot_cap", engine_.batch_operator_slot_cap()},
+                    {"b4_specdepth_enabled", engine_.b4_specdepth_enabled()},
+                    {"b4_specdepth_steps_base", engine_.b4_specdepth_steps_base()},
+                    {"b4_specdepth_steps_v4", engine_.b4_specdepth_steps_v4()}
                 };
             }()},
             {"sa_hcb", {

@@ -2761,6 +2761,838 @@ void test_w112b_416k_m4_parity() {
 
 } // namespace
 
+
+
+
+
+
+
+// ============================================================================
+// W114-A: 60-CTA x 4 x Wave64 CPU fiber emulator for the REAL gfx906 kernel.
+//
+// WHY: every earlier "parity" test in this file is a pure C++ re-implementation of the
+// select algorithm. None compiled pro7_dsa_kernels_gfx906.cu, so none could see LDS union
+// layouts, grid-barrier generation asymmetry, scatter ORDER, fast_cnt lifetimes or the actual
+// scan/split bit patterns of the kernel (which is exactly how W112/W113 shipped). This
+// emulator compiles the real kernel file for the host (PRO7_CPU_TEST) and executes it with
+// 60 CTAs x 256 lane-fibers (ucontext) in deterministic lockstep: every wave intrinsic is a
+// 64-lane rendezvous, __syncthreads a 256-lane rendezvous, the d_bar_cnt atomicAdd a 60-CTA
+// rendezvous; an unreachable rendezvous is reported as a DEADLOCK with per-CTA state.
+// Scope: sequentially consistent (L1/L2/K$ cache-coherence effects are out of scope by design).
+// ============================================================================
+#include <cstdlib>
+#include <functional>
+#include <string>
+#include <csignal>
+#include <execinfo.h>
+#include <sanitizer/asan_interface.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+
+#ifndef PRO7_KERNEL_CU
+#define PRO7_KERNEL_CU "pro7_dsa_kernels_gfx906.cu"
+#endif
+// PRO7_EMU_EXPECT: 0 = clean kernel (W114-A / 6d0bb2f), 1 = W113 (d89a409) Bug #2 signature,
+//                  2 = W112 (0f405b5) barrier-asymmetry deadlock.
+#ifndef PRO7_EMU_EXPECT
+#define PRO7_EMU_EXPECT 0
+#endif
+// W112/W113 kernels expect ghist[0] pre-filled by their fused scan + a zeroed fast_cnt.
+#if PRO7_EMU_EXPECT != 0
+#define PRO7_EMU_FUSED_PASS0 1
+#endif
+
+// ------------------------------------------------------------------ HIP shim
+#ifndef PRO7_CPU_TEST
+#define PRO7_CPU_TEST 1
+#endif
+#define __device__
+#define __host__
+#define __forceinline__ inline
+#define __global__
+#define __shared__ static
+#define __constant__ static const
+#define __launch_bounds__(...)
+
+void pro7_emu_wave_sync();   // LDS tile write -> read rendezvous (64 lanes)
+void pro7_emu_yield();       // cooperative barrier spin
+
+struct dim3 { uint32_t x, y, z; };
+extern dim3 threadIdx, blockIdx, blockDim, gridDim;
+struct __attribute__((aligned(16))) uint4 { uint32_t x, y, z, w; };
+struct __attribute__((aligned(16))) int4 { int32_t x, y, z, w; };
+struct __attribute__((aligned(16))) float4 { float x, y, z, w; };
+struct __attribute__((aligned(8))) uint2 { uint32_t x, y; };
+struct __attribute__((aligned(8))) int2 { int32_t x, y; };
+struct __attribute__((aligned(8))) float2 { float x, y; };
+inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return {x, y, z, w}; }
+inline int4 make_int4(int32_t x, int32_t y, int32_t z, int32_t w) { return {x, y, z, w}; }
+inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
+inline uint2 make_uint2(uint32_t x, uint32_t y) { return {x, y}; }
+inline int2 make_int2(int32_t x, int32_t y) { return {x, y}; }
+inline float2 make_float2(float x, float y) { return {x, y}; }
+template <class T> constexpr T min(T a, T b) { return a < b ? a : b; }
+template <class T> constexpr T max(T a, T b) { return a > b ? a : b; }
+inline uint32_t __popc(uint32_t x) { return static_cast<uint32_t>(__builtin_popcount(x)); }
+inline uint32_t __popcll(unsigned long long x) { return static_cast<uint32_t>(__builtin_popcountll(x)); }
+inline int __ffs(int x) { return __builtin_ffs(x); }
+inline int __ffsll(long long x) { return __builtin_ffsll(x); }
+inline int __clz(uint32_t x) { return x ? __builtin_clz(x) : 32; }
+inline uint32_t __brev(uint32_t x) { return static_cast<uint32_t>(__builtin_bswap32(x)); }
+inline uint32_t __float_as_uint(float f) { uint32_t u; std::memcpy(&u, &f, 4u); return u; }
+inline float __uint_as_float(uint32_t u) { float f; std::memcpy(&f, &u, 4u); return f; }
+inline long long __double_as_longlong(double d) { long long v; std::memcpy(&v, &d, 8u); return v; }
+inline double __longlong_as_double(long long v) { double d; std::memcpy(&d, &v, 8u); return d; }
+inline void __threadfence() {}
+inline bool isfinite(float f) { return std::isfinite(f); }
+inline bool isinf(float f) { return std::isinf(f); }
+inline bool isnan(float f) { return std::isnan(f); }
+inline void __threadfence_system() {}
+inline void __syncwarp() {}
+
+enum class EmuPark { kRun = 0, kIntrinsic, kSync, kWaveSync, kBarrier, kYield, kDone };
+struct EmuWave { uint64_t exch[64]; uint64_t res[64]; int src[64]; int parked; int kind; };
+extern EmuWave* g_emu_waves;   // [cta * 4 + wave]
+extern int g_emu_cta, g_emu_tid;
+void pro7_emu_park_intrinsic();
+void pro7_emu_park_sync();
+inline void __syncthreads() { pro7_emu_park_sync(); }
+
+template <class T> inline uint64_t emu_bits(T v) { uint64_t u = 0; std::memcpy(&u, &v, sizeof(T)); return u; }
+template <class T> inline T emu_val(uint64_t u) { T v{}; std::memcpy(&v, &u, sizeof(T)); return v; }
+template <class T> __attribute__((noinline)) T __shfl(T var, int src, int) {
+    EmuWave& w = g_emu_waves[g_emu_cta * 4 + (g_emu_tid >> 6)];
+    const int lane = g_emu_tid & 63;
+    w.exch[lane] = emu_bits(var); w.src[lane] = src; w.kind = 1; pro7_emu_park_intrinsic();
+    return emu_val<T>(w.res[lane]);
+}
+template <class T> __attribute__((noinline)) T __shfl_xor(T var, int lanemask, int) {
+    EmuWave& w = g_emu_waves[g_emu_cta * 4 + (g_emu_tid >> 6)];
+    const int lane = g_emu_tid & 63;
+    w.exch[lane] = emu_bits(var); w.src[lane] = (lane ^ lanemask) & 63; w.kind = 1; pro7_emu_park_intrinsic();
+    return emu_val<T>(w.res[lane]);
+}
+template <class T> __attribute__((noinline)) T __shfl_up(T var, unsigned delta, int) {
+    EmuWave& w = g_emu_waves[g_emu_cta * 4 + (g_emu_tid >> 6)];
+    const int lane = g_emu_tid & 63;
+    w.exch[lane] = emu_bits(var); w.src[lane] = static_cast<int>(lane) - static_cast<int>(delta); w.kind = 2;
+    pro7_emu_park_intrinsic();
+    return emu_val<T>(w.res[lane]);
+}
+template <class T> __attribute__((noinline)) T __shfl_down(T var, unsigned delta, int) {
+    EmuWave& w = g_emu_waves[g_emu_cta * 4 + (g_emu_tid >> 6)];
+    const int lane = g_emu_tid & 63;
+    w.exch[lane] = emu_bits(var); w.src[lane] = static_cast<int>(lane) + static_cast<int>(delta); w.kind = 3;
+    pro7_emu_park_intrinsic();
+    return emu_val<T>(w.res[lane]);
+}
+__attribute__((noinline)) inline unsigned long long __ballot(bool pred) {
+    EmuWave& w = g_emu_waves[g_emu_cta * 4 + (g_emu_tid >> 6)];
+    const int lane = g_emu_tid & 63;
+    w.exch[lane] = pred ? 1u : 0u; w.kind = 4; pro7_emu_park_intrinsic();
+    return w.res[lane];
+}
+__attribute__((noinline)) inline int __any(bool pred) {
+    EmuWave& w = g_emu_waves[g_emu_cta * 4 + (g_emu_tid >> 6)];
+    const int lane = g_emu_tid & 63;
+    w.exch[lane] = pred ? 1u : 0u; w.kind = 5; pro7_emu_park_intrinsic();
+    return static_cast<int>(w.res[lane]);
+}
+__attribute__((noinline)) inline int __all(bool pred) {
+    EmuWave& w = g_emu_waves[g_emu_cta * 4 + (g_emu_tid >> 6)];
+    const int lane = g_emu_tid & 63;
+    w.exch[lane] = pred ? 1u : 0u; w.kind = 6; pro7_emu_park_intrinsic();
+    return static_cast<int>(w.res[lane]);
+}
+
+extern uint32_t* g_emu_bar_cnt;
+void pro7_emu_park_barrier();
+template <class T> inline T atomicAdd(T* p, T v) {
+    if constexpr (sizeof(T) == 4u && std::is_unsigned_v<T>) {
+        if (p == g_emu_bar_cnt) { const T r = __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); pro7_emu_park_barrier(); return r; }
+    }
+    return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+}
+template <class T> inline T atomicSub(T* p, T v) { return __atomic_fetch_sub(p, v, __ATOMIC_SEQ_CST); }
+template <class T> inline T atomicMax(T* p, T v) { return __atomic_fetch_max(p, v, __ATOMIC_SEQ_CST); }
+template <class T> inline T atomicMin(T* p, T v) { return __atomic_fetch_min(p, v, __ATOMIC_SEQ_CST); }
+template <class T> inline T atomicAnd(T* p, T v) { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
+template <class T> inline T atomicOr(T* p, T v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
+template <class T> inline T atomicXor(T* p, T v) { return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); }
+inline float atomicAdd(float* p, float v) {
+    uint32_t old = __atomic_load_n(reinterpret_cast<uint32_t*>(p), __ATOMIC_SEQ_CST);
+    for (;;) {
+        const uint32_t nv = __float_as_uint(__uint_as_float(old) + v);
+        uint32_t exp = old;
+        if (__atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(p), &exp, nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+        old = exp;
+    }
+    return __uint_as_float(old);
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#include PRO7_KERNEL_CU
+#pragma GCC diagnostic pop
+
+dim3 threadIdx{0, 0, 0}, blockIdx{0, 0, 0}, blockDim{256, 1, 1}, gridDim{60, 1, 1};   // file scope (one object with the extern decls)
+EmuWave g_wave_storage[60 * 4];
+int g_emu_cta = 0, g_emu_tid = 0;              // file scope: shared with the shim intrinsics
+EmuWave* g_emu_waves = g_wave_storage;
+uint32_t* g_emu_bar_cnt = nullptr;
+
+// ---------------------------------------------------------------- emulator
+namespace pro7emu {
+using hf::pro7_sidecar::Pro7SharedScratch;
+constexpr int kCtas = 60, kTpC = 256, kStackBytes = 256 * 1024;
+void* g_sched_stack = nullptr;
+void* g_sched_fake = nullptr;
+const void* g_old_bottom = nullptr; size_t g_old_size = 0;
+uint64_t g_barrier_events = 0;
+
+struct Fiber { void* sp; ucontext_t ctx; int cta, tid; EmuPark state; const void* site; void* stack; void* fake; bool entered; };
+std::vector<Fiber> g_fibers;
+Fiber* g_cur = nullptr;
+int g_cta_sync_parked[kCtas];
+int g_wave_sync_parked[kCtas * 4];
+int g_barrier_parked;
+std::atomic<bool> g_failed{false};
+std::string g_fail_msg;
+std::function<void(int)> g_body;       // per-CTA op sequence
+void fiber_entry();
+
+#if defined(__x86_64__) && defined(__linux__)
+// Register-only SysV context switch (~20 ns): no signal mask, no ucontext syscall overhead.
+alignas(16) void* g_sched_sp = nullptr;
+// Register-only SysV context switch (~20 ns), defined in top-level asm so the compiler adds NO
+// prologue/epilogue (an in-function `ret` would otherwise pop a prologue-saved rbp as return address).
+extern "C" void emu_swap(void* save_sp, void* new_sp);
+__asm__(
+    ".text\n"
+    ".globl emu_swap\n"
+    ".type emu_swap, @function\n"
+    "emu_swap:\n"
+    "   push %rbp\n   push %rbx\n   push %r12\n   push %r13\n   push %r14\n   push %r15\n"
+    "   mov  %rsp, (%rdi)\n"
+    "   mov  %rsi, %rsp\n"
+    "   pop  %r15\n   pop  %r14\n   pop  %r13\n   pop  %r12\n   pop  %rbx\n   pop  %rbp\n"
+    "   ret\n"
+    ".size emu_swap, .-emu_swap\n");
+void fiber_init(Fiber& f) {
+    // Stack grows down. From f.sp upward: [pad][r15][r14][r13][r12][rbx][rbp][ret=fiber_entry].
+    // Return slot at top-16 (16-aligned) => after `ret` rsp == top-8 == 8 (mod 16), exactly the SysV
+    // callee-entry alignment (as if `call` had pushed the return address); first push stays in the map.
+    std::uintptr_t top = (reinterpret_cast<std::uintptr_t>(f.stack) + kStackBytes) & ~std::uintptr_t{15};
+    std::uint64_t* fr = reinterpret_cast<std::uint64_t*>(top) - 10;   // fr[8] = top-16 = return slot
+    for (int i = 0; i <= 7; ++i) fr[i] = 0ull;
+    fr[8] = reinterpret_cast<std::uint64_t>(&fiber_entry);
+    f.sp = fr + 2;   // emu_swap pops 6 regs then ret
+}
+void emu_to_fiber(Fiber& f) { emu_swap(&g_sched_sp, f.sp); }
+void emu_to_sched() { emu_swap(&g_cur->sp, g_sched_sp); }
+#else
+ucontext_t g_sched;
+void emu_swap_ctx(ucontext_t* a, ucontext_t* b) { swapcontext(a, b); }
+void fiber_trampoline() { fiber_entry(); }
+void fiber_init(Fiber& f) { getcontext(&f.ctx); f.ctx.uc_stack.ss_sp = f.stack; f.ctx.uc_stack.ss_size = kStackBytes; f.ctx.uc_link = &g_sched; makecontext(&f.ctx, fiber_trampoline, 0); }
+void emu_to_fiber(Fiber& f) { emu_swap_ctx(&g_sched, &f.ctx); }
+void emu_to_sched() { emu_swap_ctx(&g_cur->ctx, &g_sched); }
+#endif
+
+void asan_start(void** save, const void* bottom, size_t size) {
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    __sanitizer_start_switch_fiber(save, bottom, size);
+#else
+    (void)save; (void)bottom; (void)size;
+#endif
+#else
+    (void)save; (void)bottom; (void)size;
+#endif
+}
+void asan_finish(void* fake) {
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    __sanitizer_finish_switch_fiber(fake, &g_old_bottom, &g_old_size);
+#else
+    (void)fake;
+#endif
+#else
+    (void)fake;
+#endif
+}
+} // namespace pro7emu
+
+namespace pro7emu {
+void segv_handler(int sig, siginfo_t* si, void* ucv) {
+    // Diagnostics only: report whether the fault is on a fiber stack or the scheduler stack.
+    void* bt[48]; int n = backtrace(bt, 48);
+    ucontext_t* uc = (ucontext_t*)ucv; void* rsp = (void*)uc->uc_mcontext.gregs[REG_RSP]; void* rip = (void*)uc->uc_mcontext.gregs[REG_RIP];
+    const Fiber* inf = nullptr;
+    for (const auto& f : g_fibers) if ((char*)rsp >= (char*)f.stack && (char*)rsp < (char*)f.stack + kStackBytes) inf = &f;
+    std::fprintf(stderr, "SIGNAL %d addr=%p rip=%p rsp=%p on=%s cta=%d tid=%d | g_cur cta=%d tid=%d state=%d sp=%p stack=[%p,%p)\n", sig, si->si_addr, rip, rsp,
+                 inf ? "FIBER" : "SCHED", inf ? inf->cta : -1, inf ? inf->tid : -1, g_cur ? g_cur->cta : -1, g_cur ? g_cur->tid : -1, g_cur ? (int)g_cur->state : -1,
+                 g_cur ? g_cur->sp : nullptr, g_cur ? g_cur->stack : nullptr, g_cur ? (char*)g_cur->stack + kStackBytes : nullptr);
+    backtrace_symbols_fd(bt, n, 2);
+    _exit(99);
+}
+void fiber_entry() {
+    if (!g_cur->entered) {
+        g_cur->entered = true;
+        struct sigaction sa{}; sa.sa_sigaction = segv_handler; sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr);
+    }
+    asan_finish(g_cur->fake);
+    const int cta = g_cur->cta;
+    g_body(cta);
+    g_cur->state = EmuPark::kDone;
+    // switch back to the scheduler; this fiber is never resumed
+    asan_start(&g_cur->fake, g_sched_stack, static_cast<size_t>(kStackBytes));
+    emu_to_sched();
+    std::abort();
+}
+void release_cta_sync(int cta) {
+    for (int t = 0; t < kTpC; ++t) {
+        Fiber& f = g_fibers[cta * kTpC + t];
+        if (f.state == EmuPark::kSync) f.state = EmuPark::kRun;
+    }
+    g_cta_sync_parked[cta] = 0;
+}
+void release_barrier() {
+    for (auto& f : g_fibers) if (f.state == EmuPark::kBarrier) f.state = EmuPark::kRun;
+    g_barrier_parked = 0;
+}
+bool all_done() {
+    for (const auto& f : g_fibers) if (f.state != EmuPark::kDone) return false;
+    return true;
+}
+// Scheduler -> fiber (saves scheduler sp, resumes fiber). Returns once the fiber yielded.
+void resume(Fiber& f) {
+    threadIdx = {static_cast<uint32_t>(f.tid), 0, 0};
+    blockIdx = {static_cast<uint32_t>(f.cta), 0, 0};
+    g_emu_cta = f.cta; g_emu_tid = f.tid; g_cur = &f;
+    asan_start(&g_sched_fake, f.stack, static_cast<size_t>(kStackBytes));
+    emu_to_fiber(f);
+    asan_finish(g_sched_fake);
+}
+// Fiber -> scheduler (any park kind).
+void yield_to_sched() {
+    asan_start(&g_cur->fake, g_sched_stack, static_cast<size_t>(kStackBytes));
+    emu_to_sched();
+    asan_finish(g_cur->fake);
+}
+bool emu_run() {
+    for (int c = 0; c < kCtas; ++c) g_cta_sync_parked[c] = 0;
+    for (int c = 0; c < kCtas * 4; ++c) g_wave_sync_parked[c] = 0;
+    g_barrier_parked = 0; g_barrier_events = 0;
+    for (auto& w : g_wave_storage) { w.parked = 0; w.kind = 0; }
+    g_fibers.clear(); g_fibers.resize(kCtas * kTpC);
+    for (auto& f : g_fibers) {
+        f.cta = static_cast<int>(&f - g_fibers.data()) / kTpC;
+        f.tid = static_cast<int>(&f - g_fibers.data()) % kTpC;
+        f.stack = mmap(nullptr, kStackBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (f.stack == MAP_FAILED) { g_fail_msg = "mmap failed"; return false; }
+        f.state = EmuPark::kRun; f.site = nullptr; f.fake = nullptr; f.sp = nullptr; f.entered = false;
+        fiber_init(f);
+    }
+    uint64_t last_events = 0;
+    while (!all_done()) {
+        uint64_t events = g_barrier_events;
+        for (auto& f : g_fibers) {
+            if (f.state != EmuPark::kRun) continue;
+            resume(f);
+            events = g_barrier_events;
+        }
+        // Yielded fibers (barrier spin) become runnable again for the next round.
+        for (auto& f : g_fibers) if (f.state == EmuPark::kYield) f.state = EmuPark::kRun;
+        if (g_failed) break;
+        if (events == last_events && !all_done()) {
+            // No rendezvous was satisfied in a whole scheduler round -> deadlock.
+            std::string msg = "DEADLOCK: no rendezvous satisfied in a full scheduler round (d_bar_cnt=" +
+                              std::to_string(g_emu_bar_cnt ? *g_emu_bar_cnt : 0u) + "). Per-CTA parked lanes [sync/intrinsic/barrier/yield/done]:";
+            for (int c = 0; c < kCtas && c < 16; ++c) {
+                int s = 0, i = 0, b = 0, y = 0, d = 0;
+                for (int t = 0; t < kTpC; ++t) {
+                    switch (g_fibers[c * kTpC + t].state) {
+                        case EmuPark::kSync: ++s; break;
+                        case EmuPark::kIntrinsic: ++i; break;
+                        case EmuPark::kBarrier: ++b; break;
+                        case EmuPark::kYield: ++y; break;
+                        case EmuPark::kDone: ++d; break;
+                        default: break;
+                    }
+                }
+                msg += " cta" + std::to_string(c) + "=" + std::to_string(s) + "/" + std::to_string(i) + "/" + std::to_string(b) + "/" + std::to_string(y) + "/" + std::to_string(d);
+            }
+            g_fail_msg = msg; g_failed = true; break;
+        }
+        last_events = events;
+    }
+    for (auto& f : g_fibers) if (f.stack && f.stack != MAP_FAILED) munmap(f.stack, kStackBytes);
+    if (g_failed && g_fail_msg.empty()) g_fail_msg = "emulator failed";
+    return !g_failed;
+}
+} // namespace pro7emu
+
+void pro7_emu_park_intrinsic() {
+    using namespace pro7emu;
+    const int wi = g_emu_cta * 4 + (g_emu_tid >> 6);
+    EmuWave& w = g_emu_waves[wi];
+    g_cur->state = EmuPark::kIntrinsic;
+    const void* site = __builtin_return_address(0);
+    g_cur->site = site;
+    w.parked++;
+    if (w.parked == 64) {
+        for (int l = 0; l < 64; ++l) {
+            const Fiber& f = g_fibers[g_emu_cta * kTpC + (g_emu_tid >> 6) * 64 + l];
+            if (f.state != EmuPark::kIntrinsic || f.site != site) {
+                g_failed = true; g_fail_msg = "DIVERGENT wave intrinsic: lanes of one wave parked at different sites";
+            }
+        }
+        switch (w.kind) {
+            case 1:   // shfl / shfl_xor
+                for (int l = 0; l < 64; ++l) w.res[l] = w.exch[w.src[l] & 63];
+                break;
+            case 2:   // shfl_up (out of range -> own value)
+                for (int l = 0; l < 64; ++l) w.res[l] = (w.src[l] >= 0) ? w.exch[w.src[l]] : w.exch[l];
+                break;
+            case 3:   // shfl_down (out of range -> own value)
+                for (int l = 0; l < 64; ++l) w.res[l] = (w.src[l] < 64) ? w.exch[w.src[l]] : w.exch[l];
+                break;
+            case 4: {   // ballot
+                uint64_t m = 0;
+                for (int l = 0; l < 64; ++l) m |= (w.exch[l] ? 1ull : 0ull) << l;
+                for (int l = 0; l < 64; ++l) w.res[l] = m;
+                break;
+            }
+            case 5: {   // any
+                uint64_t o = 0;
+                for (int l = 0; l < 64; ++l) o |= w.exch[l];
+                for (int l = 0; l < 64; ++l) w.res[l] = (o != 0u) ? 1u : 0u;
+                break;
+            }
+            case 6: {   // all
+                uint64_t a = 1;
+                for (int l = 0; l < 64; ++l) a &= w.exch[l];
+                for (int l = 0; l < 64; ++l) w.res[l] = (a != 0u) ? 1u : 0u;
+                break;
+            }
+            default:
+                g_failed = true; g_fail_msg = "unknown intrinsic kind";
+                break;
+        }
+        w.parked = 0; ++g_barrier_events;
+        for (int l = 0; l < 64; ++l) {
+            Fiber& f = g_fibers[g_emu_cta * kTpC + (g_emu_tid >> 6) * 64 + l];
+            if (f.state == EmuPark::kIntrinsic) f.state = EmuPark::kRun;
+        }
+    }
+    yield_to_sched();
+}
+void pro7_emu_park_sync() {
+    using namespace pro7emu;
+    g_cur->state = EmuPark::kSync;
+    if (++g_cta_sync_parked[g_emu_cta] == kTpC) { release_cta_sync(g_emu_cta); ++g_barrier_events; }
+    yield_to_sched();
+}
+void pro7_emu_wave_sync() {
+    using namespace pro7emu;   // s_waitcnt lgkmcnt(0): per-WAVE LDS counter -> 64-lane rendezvous
+    const int wi = g_emu_cta * 4 + (g_emu_tid >> 6);
+    g_cur->state = EmuPark::kWaveSync;
+    if (++g_wave_sync_parked[wi] == 64) {
+        g_wave_sync_parked[wi] = 0; ++g_barrier_events;
+        for (int l = 0; l < 64; ++l) {
+            Fiber& f = g_fibers[g_emu_cta * kTpC + (g_emu_tid >> 6) * 64 + l];
+            if (f.state == EmuPark::kWaveSync) f.state = EmuPark::kRun;
+        }
+    }
+    yield_to_sched();
+}
+void pro7_emu_park_barrier() {
+    using namespace pro7emu;
+    g_cur->state = EmuPark::kBarrier;
+    if (++g_barrier_parked == kCtas) { release_barrier(); ++g_barrier_events; }
+    yield_to_sched();
+}
+void pro7_emu_yield() {
+    using namespace pro7emu;
+    g_cur->state = EmuPark::kYield;
+    yield_to_sched();
+}
+
+// ------------------------------------------------------------------ test rig
+namespace {
+using namespace hf::pro7_sidecar;
+
+struct EmuRig {
+    Pro7DeviceState st{};
+    uint32_t stride = 0;           // max_tokens (score stride)
+    std::vector<uint32_t> bar_cnt, hist, scores, skv_hits, split_m_dummy;
+    std::vector<float> split_m, split_l, split_o;
+    std::vector<uint16_t> query;   // [M][16][256] Q  + [M][4][128] q_idx
+    std::vector<float> wproj;      // [M][4]
+    std::vector<uint8_t> idx_i4;   // [max_tokens][72]
+    std::vector<uint8_t> k4v2;     // [max_tokens][240]
+    std::vector<int32_t> ids;      // [kMaxDecodeM][kMaxTopK]
+    std::vector<uint16_t> a_out;   // [M][16][256]
+    std::vector<float> l_out;      // [M][16]
+    std::vector<uint8_t> sh_raw;   // 60 x Pro7SharedScratch
+    bool run_scan = true, run_select = true, run_mqa = true;
+    uint32_t M = 1, past = 0, hot = 0, topk = 2048, flags = kPro7FlagEden | kPro7FlagCausal, layer = 0;
+    bool causal = true;
+
+    EmuRig(uint32_t max_tokens) : stride(max_tokens) {
+        bar_cnt.assign(2, 0u); hist.assign(2u * kPro7GridCtas * kPro7RadixMaxBins + 1u, 0u);
+        scores.assign(size_t{kMaxDecodeM} * stride, 0u); skv_hits.assign(1, 0u);
+        split_m.assign(kPro7GridCtas * kQHeads, 0.f); split_l.assign(kPro7GridCtas * kQHeads, 0.f);
+        split_o.assign(size_t{kPro7GridCtas} * kQHeads * kHeadDim, 0.f);
+        query.assign(size_t{kMaxDecodeM} * (kQHeads * kHeadDim + kIdxHeads * kIdxDim), 0);
+        wproj.assign(size_t{kMaxDecodeM} * kIdxHeads, 0.f);
+        idx_i4.assign(size_t{stride} * 72u, 0u); k4v2.assign(size_t{stride} * 240u, 0u);
+        ids.assign(size_t{kMaxDecodeM} * kMaxTopK, -1); a_out.assign(size_t{kMaxDecodeM} * kQHeads * kHeadDim, 0);
+        l_out.assign(size_t{kMaxDecodeM} * kQHeads, 0.f);
+        sh_raw.resize(size_t{kPro7GridCtas} * sizeof(Pro7SharedScratch) + 64u);
+        st.d_bar_cnt = bar_cnt.data(); st.d_hist = hist.data(); st.d_scores = scores.data();
+        st.d_topk_ids = ids.data(); st.d_split_m = split_m.data(); st.d_split_l = split_l.data();
+        st.d_split_o = split_o.data(); st.d_query = query.data(); st.d_skv_hits = skv_hits.data();
+        st.profile_decode = false;
+        for (auto& lp : st.layers) { lp.k4v2 = k4v2.data(); lp.idx_i4 = idx_i4.data(); lp.max_tokens = stride; }
+    }
+    Pro7SharedScratch& sh(int cta) { return *reinterpret_cast<Pro7SharedScratch*>(sh_raw.data() + static_cast<size_t>(cta) * sizeof(Pro7SharedScratch)); }
+    void fill_ctx() {
+        std::fill(sh_raw.begin(), sh_raw.end(), 0u);
+        for (int c = 0; c < 60; ++c) {
+            Pro7SharedScratch& s = sh(c);
+            s.ctx.st = &st; s.ctx.dual_k8v8 = 0u; s.ctx.local_gen = 0u; s.ctx.cur_num_slots = 1u; s.ctx.cur_slot_stride = stride;
+            s.ctx.dsa_layer = layer; s.ctx.it_slot = 0u; s.ctx.it_tok_base = 0u; s.ctx.it_m = M; s.ctx.it_past = past;
+            s.ctx.it_topk = topk; s.ctx.it_eff_topk = topk; s.ctx.it_flags = flags; s.ctx.it_aux = hot; s.ctx.it_use_stash = 0u;
+            s.ctx.it_q_idx = query.data() + size_t{M} * kQHeads * kHeadDim;
+            s.ctx.it_w_proj = wproj.data();
+            s.ctx.it_a_out = a_out.data(); s.ctx.it_l_out = l_out.data();
+#if defined(PRO7_EMU_FUSED_PASS0)
+            s.ctx.it_hist_zeroed = 1u;  // W112/W113: emulate "dispatch zeroed d_hist" (rig zeroes below)
+#endif
+        }
+        std::fill(bar_cnt.begin(), bar_cnt.end(), 0u);
+        std::fill(hist.begin(), hist.end(), 0u);
+        std::fill(skv_hits.begin(), skv_hits.end(), 0u);
+        g_emu_bar_cnt = bar_cnt.data();
+    }
+    bool run(const char* tag) {
+        pro7emu::g_sched_stack = mmap(nullptr, pro7emu::kStackBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        pro7emu::g_sched_fake = nullptr;
+        pro7emu::g_body = [&](int cta) {
+            Pro7SharedScratch& s = sh(cta);
+            if (run_scan) hf::pro7_sidecar::pro7_op_dsa_scan(s);
+            if (run_select) hf::pro7_sidecar::pro7_op_dsa_select(s);
+            if (run_mqa) hf::pro7_sidecar::pro7_op_dsa_mqa_combine(s);
+        };
+        pro7emu::g_failed = false; pro7emu::g_fail_msg.clear();
+        const bool ok = pro7emu::emu_run();
+        munmap(pro7emu::g_sched_stack, pro7emu::kStackBytes);
+        if (!ok) std::printf("    [emu:%s] %s\n", tag, pro7emu::g_fail_msg.c_str());
+        return ok;
+    }
+};
+
+// --------------------------------------------------------------- references
+// 6d0bb2f scan math, re-derived independently on the host from the Q8/even-odd layouts.
+void ref_scan_keys(const EmuRig& r, std::vector<std::vector<uint32_t>>& keys) {
+    const uint32_t M = r.M, past = r.past, hot = r.hot; const bool causal = r.causal;
+    const uint16_t* qi = r.query.data() + size_t{M} * kQHeads * kHeadDim;   // q_idx fp16 [M][4][128]
+    std::vector<int8_t> q8(size_t{M} * kIdxHeads * kIdxDim);
+    std::vector<float> qsc(size_t{M} * kIdxHeads * 4u);
+    for (uint32_t grp = 0; grp < M * kIdxHeads * 4u; ++grp) {
+        const uint32_t base = grp * 32u;
+        float amax = 0.0f;
+        for (uint32_t i = 0; i < 32u; ++i) amax = fmaxf(amax, fabsf(pro7_fp16_to_f32(qi[base + i])));
+        const float q_sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv_sc = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
+        qsc[grp] = q_sc * 0.5f;
+        for (uint32_t p = 0; p < 4u; ++p) {
+            const uint32_t d0 = base + p * 8u;
+            for (uint32_t j = 0; j < 4u; ++j) {
+                int32_t q0 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(qi[d0 + j * 2u + 0u]) * inv_sc));
+                int32_t q1 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(qi[d0 + j * 2u + 1u]) * inv_sc));
+                q0 = (q0 > 127) ? 127 : ((q0 < -127) ? -127 : q0);
+                q1 = (q1 > 127) ? 127 : ((q1 < -127) ? -127 : q1);
+                q8[d0 + j] = static_cast<int8_t>(q0);       // even dims of chunk p
+                q8[d0 + 4u + j] = static_cast<int8_t>(q1);   // odd dims of chunk p
+            }
+        }
+    }
+    keys.assign(M, {});
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t n = pro7_visible(past, hot, m, causal);
+        keys[m].assign(n, 0u);
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint8_t* row72 = r.idx_i4.data() + size_t{hot + j} * 72u;
+            const uint2* row_u2 = reinterpret_cast<const uint2*>(row72);
+            const uint2 sc_u2 = row_u2[8];
+            const float gs[4] = {pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.x & 0xFFFFu)),
+                                 pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.x >> 16)),
+                                 pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.y & 0xFFFFu)),
+                                 pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.y >> 16))};
+            float total = 0.0f;
+            for (uint32_t h = 0; h < kIdxHeads; ++h) {
+                float hd = 0.0f;
+                for (uint32_t g = 0; g < 4u; ++g) {
+                    const int32_t ke[4] = {pro7_expand_i4_even(row_u2[g * 2u + 0u].x), pro7_expand_i4_odd(row_u2[g * 2u + 0u].x),
+                                           pro7_expand_i4_even(row_u2[g * 2u + 0u].y), pro7_expand_i4_odd(row_u2[g * 2u + 0u].y)};
+                    const int32_t k2e = pro7_expand_i4_even(row_u2[g * 2u + 1u].x), k2o = pro7_expand_i4_odd(row_u2[g * 2u + 1u].x);
+                    const int32_t k3e = pro7_expand_i4_even(row_u2[g * 2u + 1u].y), k3o = pro7_expand_i4_odd(row_u2[g * 2u + 1u].y);
+                    const int8_t* qm = q8.data() + (m * kIdxHeads + h) * kIdxDim + g * 32u;
+                    const int32_t* qh = reinterpret_cast<const int32_t*>(qm);
+                    int32_t acc = pro7_sdot4(qh[0], ke[0], 0);
+                    acc = pro7_sdot4(qh[1], ke[1], acc);
+                    acc = pro7_sdot4(qh[2], ke[2], acc);
+                    acc = pro7_sdot4(qh[3], ke[3], acc);
+                    acc = pro7_sdot4(qh[4], k2e, acc);
+                    acc = pro7_sdot4(qh[5], k2o, acc);
+                    acc = pro7_sdot4(qh[6], k3e, acc);
+                    acc = pro7_sdot4(qh[7], k3o, acc);
+                    hd = fmaf(static_cast<float>(acc), gs[g] * qsc[(m * kIdxHeads + h) * 4u + g], hd);
+                }
+                total = fmaf(r.wproj[m * kIdxHeads + h], fmaxf(0.0f, hd), total);
+            }
+            keys[m][j] = pro7_score_key(total);
+        }
+    }
+}
+
+// 6d0bb2f Top-K semantics: ids = [all keys > cutoff key, ascending token index] ++
+// [keys == cutoff key, first (k_eff - #greater) in ascending index]. Deterministic, no atomics.
+std::vector<int32_t> ref_topk(const std::vector<uint32_t>& keys, uint32_t k, uint32_t hot) {
+    const uint32_t n = static_cast<uint32_t>(keys.size());
+    const uint32_t k_eff = std::min(n, k);
+    std::vector<uint32_t> sorted(keys);
+    std::sort(sorted.begin(), sorted.end(), std::greater<uint32_t>());
+    if (!k_eff) return {};
+    const uint32_t cutoff = sorted[k_eff - 1u];
+    std::vector<int32_t> out; out.reserve(k_eff);
+    uint32_t greater = 0u;
+    for (uint32_t i = 0; i < n && out.size() < k_eff; ++i) if (keys[i] > cutoff) { out.push_back(static_cast<int32_t>(hot + i)); ++greater; }
+    const uint32_t need_ties = k_eff - greater;
+    uint32_t ties = 0u;
+    for (uint32_t i = 0; i < n && ties < need_ties; ++i) if (keys[i] == cutoff) { out.push_back(static_cast<int32_t>(hot + i)); ++ties; }
+    return out;
+}
+
+struct IdCompare { uint32_t set_mismatch = 0u, order_violations = 0u; };
+IdCompare compare_ids(const int32_t* got, const std::vector<int32_t>& ref) {
+    IdCompare c;
+    std::vector<int32_t> a(got, got + ref.size()), b = ref;
+    std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+    c.set_mismatch = static_cast<uint32_t>(a != b);
+    uint32_t asc = 0u;   // descending steps in the kernel's "greater" prefix = ascending-order violations
+    for (size_t i = 1; i < ref.size(); ++i) if (got[i] < got[i - 1]) ++asc;
+    c.order_violations = static_cast<uint32_t>(memcmp(got, ref.data(), ref.size() * sizeof(int32_t)) != 0) ? (asc ? asc : 1u) : 0u;
+    return c;
+}
+
+uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+void fill_random(EmuRig& r, uint32_t n_tok, std::mt19937& rng) {
+    std::uniform_real_distribution<float> scales(1.0e-3f, 2.0e-2f), w(-1.5f, 1.5f);
+    auto rnd_fp16 = [&](float lo, float hi) { std::uniform_real_distribution<float> d(lo, hi); return pro7_f32_to_fp16(d(rng)); };
+    for (uint32_t t = 0; t < std::min(n_tok + 16u, r.stride); ++t) {
+        uint8_t* row = r.idx_i4.data() + size_t{t} * 72u;
+        for (uint32_t g = 0; g < 4u; ++g) {
+            for (uint32_t b = 0; b < 16u; ++b) row[g * 16u + b] = static_cast<uint8_t>(rng() & 0xFFu);
+            const uint16_t h = pro7_f32_to_fp16(scales(rng));
+            row[64 + g * 2u] = static_cast<uint8_t>(h & 0xFFu); row[65 + g * 2u] = static_cast<uint8_t>(h >> 8);
+        }
+        uint8_t* kv = r.k4v2.data() + size_t{t} * 240u;
+        for (uint32_t b = 0; b < 192u; ++b) kv[b] = static_cast<uint8_t>(rng() & 0xFFu);
+        const uint16_t ks = pro7_f32_to_fp16(scales(rng)), vs = pro7_f32_to_fp16(scales(rng));
+        kv[192] = static_cast<uint8_t>(ks & 0xFFu); kv[193] = static_cast<uint8_t>(ks >> 8);
+        kv[208] = static_cast<uint8_t>(vs & 0xFFu); kv[209] = static_cast<uint8_t>(vs >> 8);
+        for (uint32_t b = 210; b < 240u; ++b) kv[b] = 0u;
+    }
+    const uint32_t M = r.M;
+    for (size_t i = 0; i < r.query.size(); ++i) r.query[i] = rnd_fp16(-1.0f, 1.0f);
+    for (uint32_t m = 0; m < M; ++m) for (uint32_t h = 0; h < kIdxHeads; ++h) r.wproj[m * kIdxHeads + h] = w(rng);
+}
+
+uint32_t env_u32(const char* name, uint32_t dflt) { const char* v = std::getenv(name); return (v && *v) ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : dflt; }
+
+// ------------------------------------------------- (A) crafted-key select: order + symmetry
+// Drives pro7_op_dsa_select on the REAL kernel with adversarial key distributions for M = 1..4
+// (unique cutoff at pass 0/1/2, 120K exact ties -> dense fallback, cap 960/961 boundary, ReLU-zero
+// plateau, all-equal, k_eff == n, descending ramp) at odd stride = n + 5 (rows 1..3 misaligned).
+void test_w114a_fiber_select_symmetry() {
+    constexpr uint32_t kPast = 150'003u, kTopK = 2048u, kHot = 0u;
+    uint32_t total_set = 0u, total_order = 0u, runs = 0u, deadlocks = 0u;
+    for (uint32_t M = 1u; M <= 4u; ++M) {
+        const uint32_t stride = kPast + 5u;
+        EmuRig r(stride);
+        r.M = M; r.past = kPast; r.hot = kHot; r.topk = kTopK; r.causal = true; r.flags = kPro7FlagEden | kPro7FlagCausal;
+        r.run_scan = false; r.run_mqa = false;
+        std::mt19937 rng(0x57114Au + M);
+        std::vector<std::vector<uint32_t>> keys(M);
+        for (uint32_t m = 0; m < M; ++m) {
+            const uint32_t n = pro7_visible(kPast, kHot, m, true);
+            keys[m].resize(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                float s = 0.0f;
+                switch ((m + 0u) % 4u) {
+                    case 0u:   // ReLU zeros + tail
+                        s = ((rng() % 10u) < 7u) ? 0.0f : (0.1f + float(rng() & 0xFFFFu) * 1.0e-3f);
+                        break;
+                    case 1u:   // ~17K tokens in the winning 11-bit bin (cap region)
+                        s = ((i % 9u) == 0u) ? (4.0f + float(rng() & 0x3FFFFu) * 1.0e-6f) : 0.0f;
+                        if ((i % 5000u) == 17u) s = 20.0f + float(i);
+                        break;
+                    case 2u:   // 120K exact ties at 2.5 -> dense fallback
+                        s = (i < 500u) ? (10.0f + float(i)) : ((i < 120500u) ? 2.5f : 0.0f);
+                        break;
+                    case 3u:   // unique cutoff (bucket_freq == 1 at pass 0)
+                        s = (i < 2047u) ? (100.0f + float(i) * 0.01f)
+                                        : ((i == 2047u) ? 50.0f : float(rng() & 0xFFFu) * 1.0e-4f);
+                        break;
+                    default: break;
+                }
+                keys[m][i] = pro7_score_key(s);
+            }
+            // Extra regimes layered on every row at disjoint token ranges (k_eff < 2047 keeps them out of the top):
+            if (n > 20000u) {
+                for (uint32_t i = 10000u; i < 11000u; ++i) keys[m][i] = pro7_score_key(3.0f);   // 1,000 ties at 3.0
+            }
+            if (m == 0u) {  // descending ramp of 961 (> cap) distinct keys in the top bucket
+                for (uint32_t i = 0; i < 961u && i < n; ++i) keys[m][i] = pro7_score_key(500.0f + float(2000u - i));
+            }
+        }
+        r.fill_ctx();
+        std::fill(r.scores.begin(), r.scores.end(), 0u);
+        for (uint32_t m = 0; m < M; ++m) for (uint32_t j = 0; j < keys[m].size(); ++j) r.scores[size_t{m} * stride + j] = keys[m][j];
+        std::fill(r.ids.begin(), r.ids.end(), -1);
+#if defined(PRO7_EMU_FUSED_PASS0)
+        for (uint32_t m = 0; m < M; ++m) for (uint32_t j = 0; j < keys[m].size(); ++j) ++r.hist[m * kPro7RadixMaxBins + (keys[m][j] >> 21)];
+#endif
+        const bool ok = r.run("select-crafted");
+        ++runs; if (!ok) ++deadlocks;
+        for (uint32_t m = 0; m < M; ++m) {
+            const auto ref = ref_topk(keys[m], kTopK, kHot);
+            const IdCompare c = compare_ids(r.ids.data() + size_t{m} * kMaxTopK, ref);
+            total_set += c.set_mismatch; total_order += c.order_violations;
+            if ((c.set_mismatch || c.order_violations) && std::getenv("PRO7_EMU_DEBUG")) {
+                for (size_t i = 0; i < ref.size(); ++i) if (r.ids[size_t{m} * kMaxTopK + i] != ref[i]) {
+                    std::printf("    [dbg M=%u m=%u] first diff at %zu: got=%d ref=%d\n", M, m, i, r.ids[size_t{m} * kMaxTopK + i], ref[i]);
+                    break;
+                }
+            }
+        }
+    }
+    // All-equal and k_eff == n edge regimes (M = 3, past = 777, topk = 4096 -> avail <= topk handled by scan; here topk < avail)
+    {
+        constexpr uint32_t kP = 4094u;   // avail = 4097 > topk = 4096 -> select runs; rows 0,1 have k_eff == n
+        const uint32_t stride = kP + 5u; EmuRig r(stride);
+        r.M = 3u; r.past = kP; r.hot = 0u; r.topk = 4096u; r.run_scan = false; r.run_mqa = false;
+        r.fill_ctx(); std::fill(r.scores.begin(), r.scores.end(), pro7_score_key(1.25f));
+        std::vector<std::vector<uint32_t>> keys(3u);
+        for (uint32_t m = 0; m < 3u; ++m) { keys[m].assign(pro7_visible(kP, 0u, m, true), pro7_score_key(1.25f));
+            if (m == 1u) for (uint32_t i = 0; i < keys[m].size(); ++i) keys[m][i] = pro7_score_key(float(static_cast<int>(i % 7u) - 3)); }
+        std::fill(r.ids.begin(), r.ids.end(), -1);
+        for (uint32_t m = 0; m < 3u; ++m) for (uint32_t j = 0; j < keys[m].size(); ++j) r.scores[size_t{m} * stride + j] = keys[m][j];
+#if defined(PRO7_EMU_FUSED_PASS0)
+        for (uint32_t m = 0; m < 3u; ++m) for (auto k : keys[m]) ++r.hist[m * kPro7RadixMaxBins + (k >> 21)];
+#endif
+        const bool ok = r.run("select-k==n"); ++runs; if (!ok) ++deadlocks;
+        for (uint32_t m = 0; m < 3u; ++m) {
+            const auto ref = ref_topk(keys[m], 4096u, 0u);
+            const IdCompare c = compare_ids(r.ids.data() + size_t{m} * kMaxTopK, ref);
+            total_set += c.set_mismatch; total_order += c.order_violations;
+        }
+    }
+    std::printf("  w114a fiber select (60 CTA, crafted keys, M=1..4 + k_eff==n): runs=%u deadlocks=%u set_mismatch=%u order_violations=%u\n",
+                runs, deadlocks, total_set, total_order);
+#if PRO7_EMU_EXPECT == 0
+    CHECK(deadlocks == 0u); CHECK(total_set == 0u); CHECK(total_order == 0u);
+#elif PRO7_EMU_EXPECT == 1
+    CHECK(deadlocks == 0u);                 // W113-B catch-up loop is symmetric (no deadlock) ...
+    CHECK(total_set == 0u);                 // ... and the Top-K SET is exact ...
+    CHECK(total_order > 0u);                // ... but unique_cut's atomicAdd scatter breaks ascending order (Bug #2)
+    std::printf("  [W113 d89a409 Bug #2 REPRODUCED] unique_cut scatter: %u ascending-order violations vs 6d0bb2f reference\n", total_order);
+#elif PRO7_EMU_EXPECT == 2
+    CHECK(deadlocks > 0u);
+    std::printf("  [W112 0f405b5 Bug #2 REPRODUCED] grid-barrier asymmetry deadlock: %u/%u runs deadlocked\n", deadlocks, runs);
+#endif
+}
+
+// ---------------------------------------------- (B) full pipeline parity: scan -> select -> MQA
+void test_w114a_fiber_pipeline_parity() {
+    const uint32_t past_default = env_u32("PRO7_EMU_PAST", 48'643u);
+    const bool full = env_u32("PRO7_EMU_FULL", 0u) != 0u;
+    uint32_t score_bits_bad = 0u, set_bad = 0u, order_bad = 0u, nan_out = 0u, deadlocks = 0u, runs = 0u, n_keys = 0u;
+    const char* dump_path = std::getenv("PRO7_EMU_DUMP");
+    FILE* dump = dump_path ? std::fopen(dump_path, "a") : nullptr;
+    struct Case { uint32_t M, past, layer; };
+    std::vector<Case> cases;
+    std::vector<bool> mqa;   // MQA split+combine emulation costs ~1,000x more wave intrinsics per key than select
+    // Default matrix: scan+select on every layer x M at `past`; MQA on layers {0,7} x M {1,4}.
+    for (uint32_t layer = 0; layer < kDsaLayers; ++layer)
+        for (uint32_t M = 1u; M <= 4u; ++M) { cases.push_back({M, past_default, layer}); mqa.push_back((layer == 0u || layer == 7u) && (M == 1u || M == 4u)); }
+    if (full) {   // live sizes past = 419,403..419,556 with the 64-aligned HOT=131,072 prefix
+        for (uint32_t M = 1u; M <= 4u; ++M) { cases.push_back({M, 419'403u + M, (M * 2u + 1u) % kDsaLayers}); mqa.push_back(M == 4u || M == 2u); }
+        cases.push_back({4u, 419'556u, 7u}); mqa.push_back(true);
+    }
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const Case& c = cases[ci];
+        const uint32_t hot = (c.past > 300'000u) ? 131'072u : 0u;   // 64-aligned HOT prefix like the live engine
+        const uint32_t stride = c.past + 5u;                        // odd max_tokens congruent to 6,201,031 mod 4
+        EmuRig r(stride);
+        r.M = c.M; r.past = c.past; r.hot = hot; r.topk = 2048u; r.causal = true; r.layer = c.layer;
+        r.flags = kPro7FlagEden | kPro7FlagCausal | (hot ? kPro7FlagHotPrefix : 0u);
+        r.run_mqa = mqa[ci];
+        std::mt19937 rng(0xBEEF ^ (c.M * 131u) ^ c.past ^ (c.layer * 7919u));
+        fill_random(r, c.past + c.M, rng);
+        r.fill_ctx();
+        const bool ok = r.run("pipeline"); ++runs; if (!ok) ++deadlocks;
+        std::vector<std::vector<uint32_t>> keys;
+        ref_scan_keys(r, keys);
+        for (uint32_t m = 0; m < c.M; ++m) {
+            const uint32_t n = pro7_visible(c.past, hot, m, true);
+            for (uint32_t j = 0; j < n; ++j) {
+                ++n_keys;
+                if (r.scores[size_t{m} * stride + j] != keys[m][j]) ++score_bits_bad;
+            }
+            const auto ref = ref_topk(keys[m], 2048u, hot);
+            if (ref.size() == static_cast<size_t>(std::min(n, 2048u))) {
+                const IdCompare cmp = compare_ids(r.ids.data() + size_t{m} * kMaxTopK, ref);
+                set_bad += cmp.set_mismatch; order_bad += cmp.order_violations;
+            }
+            for (uint32_t h = 0; h < kQHeads; ++h) {
+                if (!std::isfinite(r.l_out[size_t{m} * kQHeads + h])) ++nan_out;
+                for (uint32_t d = 0; d < kHeadDim; ++d) { const uint16_t v = r.a_out[(size_t{m} * kQHeads + h) * kHeadDim + d]; if ((v & 0x7C00u) == 0x7C00u) ++nan_out; }
+            }
+        }
+        if (dump) {
+            uint64_t hs = fnv1a(r.scores.data(), size_t{c.M} * stride * 4u);
+            uint64_t hi = fnv1a(r.ids.data(), size_t{c.M} * kMaxTopK * 4u);
+            uint64_t ha = fnv1a(r.a_out.data(), r.a_out.size() * 2u), hl = fnv1a(r.l_out.data(), r.l_out.size() * 4u);
+            std::fprintf(dump, "layer=%u M=%u past=%u hot=%u mqa=%u scores=%016llx ids=%016llx attn=%016llx lse=%016llx\n",
+                         c.layer, c.M, c.past, hot, r.run_mqa ? 1u : 0u, (unsigned long long)hs, (unsigned long long)hi, (unsigned long long)ha, (unsigned long long)hl);
+        }
+    }
+    if (dump) std::fclose(dump);
+    std::printf("  w114a fiber pipeline (scan->select->MQA, 60 CTA): runs=%u deadlocks=%u keys=%u score_bit_mismatch=%u set_mismatch=%u order_violations=%u nonfinite_out=%u%s\n",
+                runs, deadlocks, n_keys, score_bits_bad, set_bad, order_bad, nan_out, full ? " [FULL 419K]" : "");
+#if PRO7_EMU_EXPECT == 0
+    CHECK(deadlocks == 0u); CHECK(score_bits_bad == 0u); CHECK(set_bad == 0u); CHECK(order_bad == 0u); CHECK(nan_out == 0u);
+#elif PRO7_EMU_EXPECT == 1
+    CHECK(deadlocks == 0u); CHECK(score_bits_bad == 0u);   // W112 scan IS bit-exact vs 6d0bb2f (forensics: the scan math was never the bug)
+    CHECK(set_bad == 0u);
+    std::printf("  [W113 d89a409] pipeline order_violations=%u (attn digest differs vs 6d0bb2f via split ks-factoring: see dump diff)\n", order_bad);
+#elif PRO7_EMU_EXPECT == 2
+    CHECK(deadlocks > 0u);
+#endif
+}
+} // namespace
+
 int main() {
     test_hybrid_and_replay();
     test_w109_f_f16c_and_lloyd2();
@@ -2773,6 +3605,8 @@ int main() {
     test_w110a_radix_select_203k_exact();
     test_w111b_411k_p1_3_parity();
     test_w112b_416k_m4_parity();
+    test_w114a_fiber_select_symmetry();
+    test_w114a_fiber_pipeline_parity();
     test_abi_and_validation();
     test_spsc_ring_mt();
     test_arena_and_rtt_crit();
