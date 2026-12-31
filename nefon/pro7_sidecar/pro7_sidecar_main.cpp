@@ -731,7 +731,29 @@ int main(int argc, char** argv) {
                                  hipHostMallocMapped | hipHostMallocCoherent));
     PRO7_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&qo_rsp_host), Pro7ShmLayout::kQoSlabBytes,
                                  hipHostMallocMapped | hipHostMallocCoherent));
-    PRO7_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_append_slab), Pro7ShmLayout::kAppendSlabBytes));
+    // W108b P0-COHERENCE FIX (gfx906 Vega20): d_append_slab is written by SDMA (hipMemcpyAsync
+    // on copy_stream) while the persistent kernel stays resident across commands without exiting.
+    // Plain cached hipMalloc allows gfx906 sL1D/vL1D/TCC L2 to serve stale lines from previous
+    // ring slots on wrap-around (causing BadDesc when n_tok changes AND silent stale KV copies!).
+    // Allocate d_append_slab as MTYPE_UC uncached HBM2 (fallback: fine-grain coherent host).
+    bool append_slab_is_host = false;
+    {
+        hipError_t ae = hipExtMallocWithFlags(
+            reinterpret_cast<void**>(&d_append_slab),
+            Pro7ShmLayout::kAppendSlabBytes,
+            hipDeviceMallocUncached);
+        if (ae == hipSuccess && d_append_slab != nullptr) {
+            std::printf("AppendSlab coherency: hipDeviceMallocUncached (MTYPE_UC, 64 MiB HBM2).\n");
+        } else {
+            PRO7_HIP_CHECK(hipHostMalloc(
+                reinterpret_cast<void**>(&d_append_slab),
+                Pro7ShmLayout::kAppendSlabBytes,
+                hipHostMallocMapped | hipHostMallocCoherent));
+            append_slab_is_host = true;
+            std::printf("AppendSlab coherency: hipHostMallocCoherent fallback (%s).\n",
+                        hipGetErrorString(ae));
+        }
+    }
 
     uint8_t* append_host = nullptr;
     if (!zero_copy_active && !args.rtt_bench) {
@@ -943,7 +965,8 @@ int main(int argc, char** argv) {
     (void)hipStreamDestroy(stream);
     (void)hipFree(d_state_dev);
     free_device_state(d_state);
-    (void)hipFree(d_append_slab);
+    if (append_slab_is_host) (void)hipHostFree(d_append_slab);
+    else (void)hipFree(d_append_slab);
     if (append_host) (void)hipHostFree(append_host);
     (void)hipHostFree(qo_rsp_host);
     (void)hipHostFree(qo_cmd_host);

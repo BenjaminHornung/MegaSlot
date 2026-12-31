@@ -1278,8 +1278,8 @@ __device__ __attribute__((noinline)) void pro7_op_append_kv(Pro7SharedScratch& s
     }
     const uint8_t* pay = sh.ctx.d_append_slab + cptr->payload_offset;
     const auto* hdr = reinterpret_cast<const AppendChunkHdr*>(pay);
-    const uint32_t n_tok = hdr->n_tok;
-    const uint32_t n_skv = hdr->n_skv;
+    const uint32_t n_tok = pro7_sys_load_u32_acq(&hdr->n_tok);
+    const uint32_t n_skv = pro7_sys_load_u32_acq(&hdr->n_skv);
     if (n_tok != cptr->n_tokens || n_skv != expect_skv ||
         append_payload_bytes(n_tok, n_skv, sidecar_dual) > cptr->payload_bytes) {
         status = static_cast<uint32_t>(Pro7Status::BadDesc);
