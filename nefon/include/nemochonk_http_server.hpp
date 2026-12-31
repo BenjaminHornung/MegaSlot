@@ -4686,6 +4686,11 @@ struct PersistentContentLoopGuard {
         const int last = N - 1;
         const int max_p = std::min(kWsNormMaxPeriod, N / kWsNormMinCycles);
         for (int P = kWsNormMinPeriod; P <= max_p; ++P) {
+            // Longer tool payloads often contain repeated JSON records. Keep short
+            // source-code runaway detection prompt while requiring a longer streak.
+            const int cycles = tool_call_active && P >= 64
+                ? std::min(16, kWsNormRingCap / P) : kWsNormMinCycles;
+            if (N < cycles * P) continue;
             const char c0 = ws_norm_at(last);
             if (c0 != ws_norm_at(last - P) ||
                 c0 != ws_norm_at(last - 2 * P) ||
@@ -4694,8 +4699,8 @@ struct PersistentContentLoopGuard {
                 ws_norm_at(last - P + 1) != ws_norm_at(last - 2 * P + 1)) {
                 continue;
             }
-            const int start = N - kWsNormMinCycles * P;
-            const int cmp_len = (kWsNormMinCycles - 1) * P;
+            const int start = N - cycles * P;
+            const int cmp_len = (cycles - 1) * P;
             bool eq = true;
             for (int i = 0; i < cmp_len; ++i) {
                 if (ws_norm_at(start + i) != ws_norm_at(start + i + P)) {
@@ -10574,6 +10579,8 @@ public:
         int coalesce_ms_override = -1; // >= 0 overrides NEFON_BATCH_COALESCE_MS
         bool mixed_resident_lora = false; // W110-C: per-step resident-LoRA selection for mixed cohorts
         bool rearm_hot_vram_on_drain = false; // W110-C: re-arm a spilled hot tier when the runner drains
+        int cow_prefill_limit = 0;
+        bool empty_eos_guard = true;
     };
 
     struct BatchUnlockRuntimeStats {
@@ -10934,6 +10941,8 @@ private:
         Clock::time_point stalled_since{};
         size_t stalled_depth = 0;
         size_t cow_prefix_hit = 0;
+        bool answer_started = false;
+        bool just_closed_think = false;
         uint64_t steps = 0;
         uint64_t spec_steps = 0;
         uint64_t spec_verified = 0;
@@ -11660,6 +11669,10 @@ private:
                     finalize_slot(i, "stop", true, false, "prompt invalid for slot prefill");
                     continue;
                 }
+                // Above the configured partition, keep the extended admission cap
+                // but start from fresh slot state in process_one_prefill().
+                if (opt_.batch_hugepage_and_unlock && opt_.cow_prefill_limit > 0 &&
+                    n - 1 > opt_.cow_prefill_limit) continue;
                 cand_slots.push_back(i);
             }
             if (cand_slots.size() < batch_cow::kMinBatchSlots) return false;
@@ -11765,7 +11778,8 @@ private:
                         ActiveSlot& fs = *active_[static_cast<size_t>(step.slot_id)];
                         if (fs.req.live_monitor && fs.req.live_turn_seq > 0) {
                             fs.req.live_monitor->update_prefill_progress(
-                                fs.req.live_turn_seq, static_cast<size_t>(step.end_tok));
+                                fs.req.live_turn_seq, step.end_tok - fs.cow_prefix_hit,
+                                fs.req.prompt.size() - 1u - fs.cow_prefix_hit);
                         }
                     } catch (const std::exception& e) {
                         backend_.record_batch_failure();
@@ -11984,6 +11998,9 @@ private:
     }
 
     bool observe_slot_think_token(ActiveSlot& s, int64_t tok, bool is_forced) noexcept {
+        s.just_closed_think = false;
+        if (!s.in_think && tok != s.think_open_id && tok != s.think_close_id)
+            s.answer_started = true;
         if (!s.think_enabled) return false;
         if (s.think_open_id >= 0 && tok == s.think_open_id) {
             if (!s.in_think) {
@@ -12003,6 +12020,7 @@ private:
             if (!is_forced && !s.in_think && s.quoted_close_guard.should_suppress_stray_close()) {
                 return true;
             }
+            s.just_closed_think = s.in_think || is_forced;
             s.in_think = false;
             return false;
         }
@@ -12054,6 +12072,7 @@ private:
         }
         const int64_t tc = s.think_close_id;
         s.pending_input = tc;
+        s.just_closed_think = true;
         s.in_think = false;
         s.persistent_ctrl.observe_think_phase(false);
         backend_.set_batch_slot_phase(slot, 2u);
@@ -12173,6 +12192,7 @@ private:
                     if (push_or_queue_slot_token(slot, s, ws_toks[j])) return;
                 }
                 s.pending_input = tc_tok;
+                s.answer_started = true;
                 if (tc_tok >= 0 && tc_tok < V) s.pen_counts[static_cast<int32_t>(tc_tok)] += 1;
                 (void)push_or_queue_slot_token(slot, s, tc_tok);
             };
@@ -12507,11 +12527,19 @@ private:
                 sp.num_penalty_tokens = static_cast<int>(pen_ids[static_cast<size_t>(b)].size());
             }
             const bool nw_now = s.nowait.active_now(s.in_think, s.think_used, s.think_limit);
-            // Per-slot NoWait hesitation bias & [/THINK] ramp (no-op outside [THINK]).
-            if (nw_now) {
+            // Temporary biases must not leak into later steps or sibling slots.
+            const bool guard_first = s.steps == 0 && s.greedy && !s.req.has_tools &&
+                p.stop_sequences.empty() && step0_empty_eos_suppresses_think(s.req.effort_plan.effective_effort);
+            const bool guard_close = s.req.has_tools && s.just_closed_think && !s.answer_started;
+            const bool guard_eos = opt_.empty_eos_guard && (guard_first || guard_close) &&
+                !s.grammar_hooks.active() && s.eos_id >= 0 && s.eos_id < V;
+            if (nw_now || guard_eos) {
                 step_bias_ids[static_cast<size_t>(b)] = s.bias_ids;
                 step_bias_vals[static_cast<size_t>(b)] = s.bias_vals;
-                s.nowait.append_active_biases(
+                if (guard_eos) append_step0_empty_eos_biases(
+                    s.eos_id, s.req.effort_plan.effective_effort, s.think_open_id, s.think_close_id,
+                    V, step_bias_ids[b], step_bias_vals[b]);
+                if (nw_now) s.nowait.append_active_biases(
                     s.in_think, s.think_used, s.think_limit, V, s.banned_tok,
                     step_bias_ids[static_cast<size_t>(b)],
                     step_bias_vals[static_cast<size_t>(b)]);
@@ -12540,7 +12568,8 @@ private:
                 pi.slot_id = slot;
                 pi.greedy = s.greedy;
                 pi.has_penalties = has_pen_coeff;
-                pi.has_non_ban_user_bias = (!base_split.ok || base_split.num_non_ban > 0);
+                // A guarded row needs its own sampler and exactly one verification row.
+                pi.has_non_ban_user_bias = guard_eos || !base_split.ok || base_split.num_non_ban > 0;
                 pi.nowait_active = nw_now;
                 pi.nowait_neg_strength = (nw_now && s.nowait.think_close_ramp <= 0.0f && s.nowait.nowait_bias > 0.0f)
                     ? -std::fabs(s.nowait.nowait_bias)
@@ -12550,7 +12579,7 @@ private:
                 pi.bmtp_live = s.bmtp_live && slot_bmtp_allowed(s);
                 pi.has_forced_toks = !s.force_toks.empty();
                 pi.has_deferred_out = s.has_deferred || !s.pending_out_q.empty();
-                pi.max_new_rem = std::max(0, s.max_new - s.emitted);
+                pi.max_new_rem = guard_eos ? 1 : std::max(0, s.max_new - s.emitted);
                 pi.suffix_len = s.suffix_len;
                 pi.slot_cap = slot_cap;
                 pi.think_rem = (s.think_enabled && s.in_think && s.think_limit >= 0)
@@ -12628,7 +12657,10 @@ private:
                             s.persistent_enabled && s.bmtp_live && slot_bmtp_allowed(s) &&
                             !s.persistent_ctrl.disabled_for_turn &&
                             s.persistent_ctrl.active() && s.think_close_id >= 0;
-                        notify_slot_stop_tok(slot, arm_stop_tok ? static_cast<int32_t>(s.think_close_id) : -1);
+                        const bool stop_at_close = opt_.empty_eos_guard && s.req.has_tools &&
+                            s.in_think && !s.answer_started && !s.grammar_hooks.active();
+                        notify_slot_stop_tok(slot, (arm_stop_tok || stop_at_close)
+                            ? static_cast<int32_t>(s.think_close_id) : -1);
                     }
                     v_res = backend_.forward_batch_verify(
                         slot_ids.data(), step_toks.data(), draft_res.draft_ids, draft_res.draft_k,
@@ -12702,6 +12734,7 @@ private:
                             notify_slot_decensor_think(slot, false);
                         }
                         s.pending_input = tok;
+                        s.just_closed_think = is_forced && tok == s.think_close_id;
                         if (!is_forced && tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         if (s.mailbox->try_push(tok, {})) {
                             s.emitted += 1;

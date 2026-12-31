@@ -627,6 +627,7 @@ int run_rtt_bench(
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     CliArgs args;
     if (!parse_args(argc, argv, args)) {
         print_usage(argv[0]);

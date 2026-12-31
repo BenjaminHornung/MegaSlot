@@ -1419,7 +1419,7 @@ struct Pro7SharedScratch {
 static_assert(sizeof(Pro7SharedScratch) <= 32768u, "gfx906 LDS must remain <= 32,768 B");
 
 inline constexpr uint32_t kPro7CountsOff  = 3u * kMaxDecodeM * kPro7RadixMaxBins; // 49,152
-inline constexpr uint32_t kPro7FastCntOff = kPro7CountsOff + 512u;                // 49,664 (4 dwords, 16B aligned)
+inline constexpr uint32_t kPro7FastCntOff = kPro7CountsOff + 512u;                // one dword per row
 
 // Return-less fire-and-forget global L2 atomicAdd on gfx906 (no glc, no v_mbcnt optimizer bloat!).
 __device__ __forceinline__ void pro7_l2_add_nortn(uint32_t* p, uint32_t v) noexcept {
@@ -1538,6 +1538,7 @@ __device__ __forceinline__ void pro7_select(
     uint32_t kept = 0u;
     bool ran_p1 = false;
     bool unique_cut = false;
+    if (!k_eff) return; // No rank to resolve. Caller still joins all row barriers.
     const uint64_t lower = (1ull << lane) - 1ull;
     // CRITICAL W112-B fix: check alignment of (keys + begin), NOT keys!
     // On live Pro VII (max_tokens = 6,201,031), rows m=1,2,3 are 4/8/12-byte offset from 16B boundary.
@@ -2781,7 +2782,7 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
         const uint32_t zero_u4 = (3u * kMaxDecodeM * kPro7RadixMaxBins) >> 2;
         const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
         for (uint32_t i = tid; i < zero_u4; i += step) h4[i] = z4;
-        if (tid == 0u) *reinterpret_cast<uint4*>(st->d_hist + kPro7FastCntOff) = z4;
+        if (tid < M) st->d_hist[kPro7FastCntOff + tid] = 0u;
         pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
         if (threadIdx.x == 0u) sh.ctx.local_gen = local_gen;
     }
@@ -2797,7 +2798,8 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
         const bool use_q12 = (eff_flags & kPro7FlagQ12Udot8) != 0u;
         const bool box = (eff_flags & kPro7FlagBox64) && lp->box64_meta && lp->box64_minmax &&
                          (past_len > hot_end) && (past_len - hot_end >= 16384u);
-        if (use_q12 || box || M > kMaxDecodeM) {
+        // The SGPR scanner has four accumulators and four rows of Q8 scratch.
+        if (use_q12 || box || M > 4u) {
             pro7_op_dsa_scan_fallback(sh);
             local_gen = sh.ctx.local_gen;
         } else {
@@ -2909,7 +2911,14 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_select(Pro7SharedScratch& 
     const uint32_t avail = eff_past - hot_end;
 
     if (avail > topk) {
+        const uint32_t start_gen = local_gen;
         pro7_select(st, M, phys_past_len, phys_hot_end, causal, lp->max_tokens, topk, sh.tile, local_gen);
+        // Rows have disjoint histograms and IDs, so early scatter can overlap
+        // other rows' radix passes. Join all four generations (P1, P2, count,
+        // scatter) before any CTA reads another row's IDs or starts MQA.
+        if (M > 1u) {
+            while (local_gen - start_gen < 4u) pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
+        }
     }
 
     if (!tid && st->profile_decode) sh.ctx.ticks.selected = pro7_memrealtime();
@@ -3502,10 +3511,10 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_dispatch(Pro7SharedScratch
             if (step_g > vectors && tid_g >= vectors) {
                 const uint32_t zstep = step_g - vectors;
                 for (uint32_t zi = tid_g - vectors; zi < zero_u4; zi += zstep) h4[zi] = z4;
-                if (tid_g == vectors) *reinterpret_cast<uint4*>(st->d_hist + kPro7FastCntOff) = z4;
+                if (tid_g - vectors < total_m) st->d_hist[kPro7FastCntOff + tid_g - vectors] = 0u;
             } else if (step_g <= vectors) {
                 for (uint32_t zi = tid_g; zi < zero_u4; zi += step_g) h4[zi] = z4;
-                if (tid_g == 0u) *reinterpret_cast<uint4*>(st->d_hist + kPro7FastCntOff) = z4;
+                if (tid_g < total_m) st->d_hist[kPro7FastCntOff + tid_g] = 0u;
             }
             uint32_t gen = sh.ctx.local_gen;
             pro7_grid_barrier_l2(st->d_bar_cnt, gen);

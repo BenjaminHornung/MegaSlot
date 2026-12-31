@@ -2245,6 +2245,19 @@ if(BUILD_TESTING)
     target_link_libraries(test_w96_p0_mall_topology_specdepth_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w96_p0_mall_topology_specdepth_cpu COMMAND test_w96_p0_mall_topology_specdepth_cpu)
 
+    # Extract the production policy without pulling HIP headers into the CPU test.
+    set(_w113c_inc "${CMAKE_CURRENT_BINARY_DIR}/w113_c_policy.inc")
+    add_custom_command(OUTPUT "${_w113c_inc}"
+        COMMAND python3 -c "import pathlib, sys; txt = pathlib.Path(sys.argv[1]).read_text(); pathlib.Path(sys.argv[2]).write_text(txt.split('// [W113_C_POLICY_BEGIN]')[1].split('// [W113_C_POLICY_END]')[0])"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp" "${_w113c_inc}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/nemochonk_engine.hpp" VERBATIM)
+    add_executable(test_w113_c_prefix_cache_and_100k_cpu
+        tests/test_w113_c_prefix_cache_and_100k_cpu.cpp csrc/runtime/prefix_disk_spill.cpp "${_w113c_inc}")
+    target_include_directories(test_w113_c_prefix_cache_and_100k_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(test_w113_c_prefix_cache_and_100k_cpu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_test(NAME test_w113_c_prefix_cache_and_100k_cpu COMMAND test_w113_c_prefix_cache_and_100k_cpu)
+
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
     target_include_directories(test_w87_b4_hang_sid64_none_cpu PRIVATE

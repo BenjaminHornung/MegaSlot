@@ -366,16 +366,15 @@ int main(int argc, char** argv) {
                     host_ram_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
                 }
 #endif
-                if (const char* env_st = hf::env::get("NEFON_DEFAULT_PREFIX_STATE_MIB"); env_st && env_st[0] != '\0') {
+                nopt.prefix_ring_ram_mib = host_ram_bytes >= (48ULL << 30) ? 8192 :
+                                           host_ram_bytes >= (32ULL << 30) ? 3072 : 512;
+                if (const char* env_st = hf::env::get("NEFON_DEFAULT_PREFIX_STATE_MIB"); env_st && *env_st) {
                     char* end = nullptr;
                     const long mib = std::strtol(env_st, &end, 10);
-                    if (end != env_st && mib >= 0) {
-                        nopt.prefix_ring_ram_mib = static_cast<size_t>(mib);
+                    if (*end || mib < -1 || mib > 1048576) {
+                        throw std::invalid_argument("Invalid NEFON_DEFAULT_PREFIX_STATE_MIB");
                     }
-                } else if (host_ram_bytes >= (32ULL << 30)) {
-                    nopt.prefix_ring_ram_mib = 3072; // 3 GiB (~240 checkpoints) when host RAM >= 32 GiB
-                } else {
-                    nopt.prefix_ring_ram_mib = 512;
+                    if (mib >= 0) nopt.prefix_ring_ram_mib = static_cast<size_t>(mib);
                 }
                 std::fprintf(stderr,
                     "[nemochonk] Default prefix state budget: %zu MiB (host RAM: %.1f GiB)\n",

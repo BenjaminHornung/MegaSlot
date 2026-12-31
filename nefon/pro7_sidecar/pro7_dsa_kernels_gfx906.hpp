@@ -47,7 +47,8 @@ PRO7_HD uint32_t pro7_score_key(float score) noexcept {
 }
 
 PRO7_HD uint32_t pro7_visible(uint32_t past, uint32_t hot, uint32_t m, bool causal) noexcept {
-    return past - hot + (causal ? m + 1u : 0u);
+    const uint32_t end = past + (causal ? m + 1u : 0u);
+    return end > hot ? end - hot : 0u;
 }
 
 #ifndef PRO7_CPU_TEST

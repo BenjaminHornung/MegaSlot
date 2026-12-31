@@ -127,6 +127,41 @@ void launch_w80_cd_dab_fused(
 namespace hf {
 namespace nemochonk {
 
+// [W113_C_POLICY_BEGIN]
+namespace w113c {
+constexpr int root_tokens = 8192;
+constexpr bool capture_root(int pos, int target) noexcept {
+    return pos == root_tokens && target >= 2 * root_tokens;
+}
+constexpr bool small_prefix(int tokens) noexcept {
+    return tokens > 0 && tokens <= 16384;
+}
+constexpr bool older_kv(bool shared, uint64_t stamp, bool other_shared, uint64_t other_stamp) noexcept {
+    return shared != other_shared ? !shared : stamp < other_stamp;
+}
+constexpr bool entropy_copy(bool requested, bool mapped) noexcept {
+    return requested && !mapped;
+}
+template<class Disk, class Cow, class Hash>
+bool has_spilled_kv(const Disk& disk, const Cow& cow, const Hash& hash) {
+    return disk.enabled() ? disk.has_kv(hash) : cow.enabled() && cow.has_block(hash);
+}
+// A checkpoint is usable only if every preceding KV block is recoverable.
+// Later states can diagnose a gap, never bridge one.
+template<class HasKv, class HasState>
+bool collect_checkpoints(int blocks, HasKv has_kv, HasState has_state, std::vector<int>& out) {
+    for (int b = 0; b < blocks; ++b) {
+        if (!has_kv(b)) {
+            for (; b < blocks; ++b) if (has_state(b)) return true;
+            break;
+        }
+        if (has_state(b)) out.push_back(b);
+    }
+    return false;
+}
+} // namespace w113c
+// [W113_C_POLICY_END]
+
 namespace gdp_strider { template <std::size_t NumDsaLayers> class GdpGateStrider; }
 namespace online_ttt {
 template <std::size_t Rank, std::size_t RingCapacity, std::size_t HiddenDim, std::size_t MaxTopK, typename HiddenT>
@@ -2988,6 +3023,7 @@ private:
         std::vector<int64_t> tokens;
         uint64_t last_use = 0;
         bool dirty_spill = true;
+        bool reused_root = false;
         bool pinned = false;
         uint64_t pin_turn = 0; // W51: pin-turn clock stamp of the bounded lease (0 = never pinned)
     };
@@ -2999,6 +3035,7 @@ private:
         int prefix_len = 0;
         CkptKind kind = CkptKind::Prompt;
         uint64_t last_use = 0;
+        bool reused_root = false;
         bool dirty_spill = true;
         bool pinned = false;
         uint64_t pin_turn = 0; // W51: pin-turn clock stamp of the bounded lease (0 = never pinned)
@@ -4605,6 +4642,7 @@ private:
     bool     specdepth_exact_entropy_ = false;
     float*   d_dh16_entropy_out_ = nullptr;
     float*   h_dh16_entropy_out_ = nullptr;
+    bool     dh16_entropy_mapped_ = false;
     dp_tree::DpMtpTreePolicy dp_mtp_tree_policy_{};
     // R12-2 / W14-4 Pre-Flight 4M/8M Unpinned DDR5 Router (NEFON_LONGCTX_PAGEABLE_8M=1)
     bool longctx_pageable_8m_active_ = false;

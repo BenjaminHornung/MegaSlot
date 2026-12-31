@@ -1055,6 +1055,8 @@ void test_radix_selection() {
     }
     // A hotter prefix and higher-scoring future tokens must both be excluded.
     constexpr uint32_t past = 5000, hot = 2871;
+    CHECK(pro7_visible(past, past + 2u, 0u, true) == 0u);
+    CHECK(pro7_visible(past, past + 2u, 2u, true) == 1u);
     for (uint32_t i = 0; i < scores.size(); ++i) scores[i] = i < hot ? 1e6f : float(i);
     for (uint32_t m = 0; m < 4; ++m) {
         const uint32_t n = pro7_visible(past, hot, m, true);

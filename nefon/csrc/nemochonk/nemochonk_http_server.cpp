@@ -4552,6 +4552,8 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.max_slots = std::clamp(engine_.max_batch_slots(), 1,
                                    HeteroBatchScheduler::kMaxSlots);
         opt.slot_cap = engine_hetero_slot_cap(engine_, effective_max_ctx());
+        opt.cow_prefill_limit = engine_.batch_max_slot_tokens();
+        opt.empty_eos_guard = step0_empty_eos_guard_enabled_;
         opt.prefill_chunk_tokens = 1024;
         opt.mailbox_capacity = 64;
         opt.mailbox_resume_watermark = 16;
@@ -6636,7 +6638,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     int emitted = 0;
     InfGramRequestShadow infgram_shadow;
 
+    bool answer_started = false;
+    bool rescue_after_think = false;
     auto eval_next_fn = [&](int64_t tok_in, int pos_in, bool is_last) -> int64_t {
+        if (is_last && rescue_after_think && tok_in == tok_.think_close_id()) {
+            rescue_after_think = false;
+            invalidate_next_round_seed();
+            (void)engine_.eval_step(static_cast<int32_t>(tok_in), pos_in, /*return_logits=*/true);
+            auto guarded = params;
+            guarded.logit_bias[static_cast<int32_t>(tok_.eos_token_id())] = -1.0e9f;
+            const auto picked = sample_logits(engine_.host_logits(), V, guarded, res.gen_ids,
+                                              rng_state, banned_tok, banned_tok2);
+            capture_pending_logprob(picked, engine_.host_logits());
+            return picked;
+        }
         if (is_last && rag.has_grammar()) {
             const bool closing_think_to_body =
                 (rag.phase() == ReasoningAwareGrammar::Phase::InThink && tok_in == tok_.think_close_id());
@@ -6790,6 +6805,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             !think_budget.in_think &&
             !is_think_open_tok &&
             !is_think_close_tok;
+        answer_started |= is_content_token;
+        rescue_after_think = step0_empty_eos_guard_enabled_ && !tools.empty() &&
+            !answer_started && was_in_think_before_obs && is_think_close_tok &&
+            !think_budget.in_think && !rag.has_grammar() &&
+            tok_.eos_token_id() >= 0 && tok_.eos_token_id() < V;
         if (think_budget.in_think) {
             last_think_piece = piece;
             // W5-PersistV3: feed think tokens + text to the exit tracker (shadow-safe).
@@ -7705,6 +7725,11 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             continue;
         }
 
+        if (rescue_after_think) {
+            ++req_m1_steps;
+            next_tok = eval_next_fn(next_tok, engine_.current_seq_len(), true);
+            continue;
+        }
         const bool step_ch_dsg = ch_dsg_enabled && !think_budget.in_think &&
             ch_dsg_eng.tracker().active_grounding_kind() != hf::nemochonk::ch_dsg::FieldGroundingKind::None;
         const bool step_grammar = rag.should_mask() || step_ch_dsg;
@@ -7995,7 +8020,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         break;
                     }
                     const bool grammar_just_turned_on = (was_grammar_off && rag.should_mask());
-                    if (think_budget.due() || force_tool.due() || grammar_just_turned_on) {
+                    if (think_budget.due() || force_tool.due() || grammar_just_turned_on || rescue_after_think) {
                         rollback_hsr_to(std::max(0, consumed - 1));
                         next_tok = acc_tok;
                         reeval_boundary_m1 = (!think_budget.due() && !force_tool.due());
@@ -8061,7 +8086,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     } else if (reeval_boundary_m1) {
                         const int bpos = engine_.current_seq_len();
                         ++req_m1_steps;
-                        if (rag.should_mask()) {
+                        if (rescue_after_think) {
+                            next_tok = eval_next_fn(next_tok, bpos, true);
+                        } else if (rag.should_mask()) {
                             (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, /*return_logits=*/true);
                             next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
                         } else if (step_greedy_fast) {
@@ -8624,7 +8651,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                                 think_loop_force_close, think_budget.in_think,
                                                 persistent_enabled, persistent_ctrl,
                                                 think_budget.due(), force_tool.due(),
-                                                (was_grammar_off && rag.should_mask()), false);
+                                                (was_grammar_off && rag.should_mask()), rescue_after_think);
                                             if (sr != InnerBurstStopReason::None) {
                                                 ss_think_loop_close = (sr == InnerBurstStopReason::ThinkLoopClose);
                                                 ss_persistent_mid_close = (sr == InnerBurstStopReason::PersistentMidClose);
@@ -8698,7 +8725,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                             think_loop_force_close, think_budget.in_think,
                                             persistent_enabled, persistent_ctrl,
                                             think_budget.due(), force_tool.due(),
-                                            (was_grammar_off && rag.should_mask()), false);
+                                            (was_grammar_off && rag.should_mask()), rescue_after_think);
                                         if (bsr != InnerBurstStopReason::None) {
                                             ss_think_loop_close = (bsr == InnerBurstStopReason::ThinkLoopClose);
                                             ss_persistent_mid_close = (bsr == InnerBurstStopReason::PersistentMidClose);
@@ -8814,7 +8841,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                         } else {
                                             const int bpos = engine_.current_seq_len();
                                             ++req_m1_steps;
-                                            if (rag.should_mask()) {
+                                            if (rescue_after_think) {
+                                                next_tok = eval_next_fn(next_tok, bpos, true);
+                                            } else if (rag.should_mask()) {
                                                 (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, true);
                                                 next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
                                             } else {
@@ -8962,7 +8991,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                             think_loop_force_close, think_budget.in_think,
                                             persistent_enabled, persistent_ctrl,
                                             think_budget.due(), force_tool.due(),
-                                            (was_grammar_off && rag.should_mask()), false);
+                                            (was_grammar_off && rag.should_mask()), rescue_after_think);
                                         if (sr != InnerBurstStopReason::None) {
                                             ss_think_loop_close = (sr == InnerBurstStopReason::ThinkLoopClose);
                                             ss_persistent_mid_close = (sr == InnerBurstStopReason::PersistentMidClose);
@@ -9076,7 +9105,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                         } else {
                                             const int bpos = engine_.current_seq_len();
                                             ++req_m1_steps;
-                                            if (rag.should_mask()) {
+                                            if (rescue_after_think) {
+                                                next_tok = eval_next_fn(next_tok, bpos, true);
+                                            } else if (rag.should_mask()) {
                                                 (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, true);
                                                 next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
                                             } else {
@@ -10036,7 +10067,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     }
                     const bool grammar_just_turned_on = (was_grammar_off && rag.should_mask());
                     const bool nowait_just_turned_off = (step_nowait && was_in_think && !think_budget.in_think);
-                    if (think_budget.due() || force_tool.due() || grammar_just_turned_on || nowait_just_turned_off) {
+                    if (think_budget.due() || force_tool.due() || grammar_just_turned_on ||
+                        nowait_just_turned_off || rescue_after_think) {
                         // Roll back so vr.accepted[i] (just emitted) is pending evaluation,
                         // guaranteeing exact post-[/THINK] grammar masking / zero-bias re-sampling.
                         rollback_verify_to(std::max(0, consumed - 1));
@@ -10142,7 +10174,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         // the first answer token is sampled with grammar mask ON and NoWait bias OFF.
                         const int bpos = engine_.current_seq_len();
                         ++req_m1_steps;
-                        if (rag.should_mask()) {
+                        if (rescue_after_think) {
+                            next_tok = eval_next_fn(next_tok, bpos, true);
+                        } else if (rag.should_mask()) {
                             (void)engine_.eval_step(static_cast<int32_t>(next_tok), bpos, /*return_logits=*/true);
                             next_tok = sample_grammar_step(rag.current_mask(), /*allow_forced=*/true);
                             capture_pending_logprob(next_tok, engine_.host_logits());
