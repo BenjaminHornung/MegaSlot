@@ -1,4 +1,5 @@
 #include "nemochonk_quant.cuh"
+#include "nemochonk_w111_b4_turbo.hpp"
 #include "env_compat.hpp"
 #include "graph_any_order.hpp"
 #include "nemochonk_q4_trunk.cuh"
@@ -2886,7 +2887,25 @@ void launch_exl3_ffn_clamped_relu2(
     if (d_scratch == nullptr) {
         throw std::invalid_argument("launch_exl3_ffn_clamped_relu2: d_scratch must not be null");
     }
-    if (M <= 8) {
+    const int ffn_decode_max_m =
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+        hf::nemochonk::w111::b4_exl3_splitk_max_m(16, hf::nemochonk::w111::b4_m16_splitk_enabled());
+#else
+        8;
+#endif
+    auto ffn_k_fits_16k = [](int K_dim, int rows) noexcept -> bool {
+        if (rows <= 8) return true;
+        if (K_dim <= 0 || (K_dim & 127) != 0) return false;
+        const int kb = K_dim >> 7;
+        const int cap = std::min(kb, 32);
+        for (int d = 1; d <= cap; ++d) {
+            if ((kb % d) == 0 && static_cast<size_t>(rows) * static_cast<size_t>((kb / d) << 7) * sizeof(half) <= 16384ULL) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (M <= ffn_decode_max_m && ffn_k_fits_16k(w1.in_features, M) && ffn_k_fits_16k(w2.in_features, M)) {
         hf::launch_exl3_ffn_clamped_relu2_f32(
             x_f32, d_scratch, w1, w2, clamp_scale, y_f32, M, stream, nt_override, d_early_stop);
         return;

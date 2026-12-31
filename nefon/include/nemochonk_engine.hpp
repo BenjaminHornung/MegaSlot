@@ -35,6 +35,7 @@
 #include "nemochonk_router_int8.hpp"
 #include "nemochonk_tool_schema_index.hpp"
 #include "nemochonk_v4_nested_adapter.cuh"
+#include "nemochonk_w111_b4_turbo.hpp"
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -2798,6 +2799,50 @@ public:
     uint64_t v4_macro_r2_skipped_m_cap() const noexcept { return verify_macro_r2_skipped_m_cap_.load(std::memory_order_relaxed); }
     uint64_t v4_macro_r2_skipped_nongraph() const noexcept { return verify_macro_r2_skipped_nongraph_.load(std::memory_order_relaxed); }
     uint64_t v4_macro_r2_batch_steps() const noexcept { return verify_macro_r2_batch_steps_.load(std::memory_order_relaxed); }
+    // Wave-111C: live /health telemetry for V4 Segmented XTX HIP Graphs + Mid-MoE || Pro7 overlap.
+    w110b_v4_seg::V4SegTelemetrySnapshot v4_seg_graph_telemetry() const noexcept {
+        w110b_v4_seg::V4SegTelemetrySnapshot s{};
+        s.seg8m_enabled = seg8m_graphs_enabled_;
+        s.v4_seg_enabled = v4_seg_graphs_enabled_;
+        s.moe_overlap_enabled = v4_seg_moe_pro7_overlap_;
+        s.tail_ingraph_enabled = v4_seg_tail_ingraph_commit_;
+        s.in_graph_staging_enabled = v4_seg_in_graph_staging_;
+        s.hits = v4_seg_graph_hits_.load(std::memory_order_relaxed);
+        s.misses = v4_seg_graph_misses_.load(std::memory_order_relaxed);
+        s.last_reject_reason = v4_seg_graph_last_reject_reason_.load(std::memory_order_relaxed);
+        s.dsa_hits = v4_seg_dsa_hits_.load(std::memory_order_relaxed);
+        s.dsa_misses = v4_seg_dsa_misses_.load(std::memory_order_relaxed);
+        s.dsa_last_reject_reason = v4_seg_dsa_last_reject_reason_.load(std::memory_order_relaxed);
+        s.moe_overlap_launches = v4_seg_moe_overlap_launches_.load(std::memory_order_relaxed);
+        s.tail_ingraph_commits = v4_seg_tail_ingraph_commits_.load(std::memory_order_relaxed);
+        s.tail_ingraph_step0 = v4_seg_tail_ingraph_step0_.load(std::memory_order_relaxed);
+        s.seg8m_captured = seg8m_captured_atomic_.load(std::memory_order_relaxed);
+        s.seg8m_launches = seg8m_launches_atomic_.load(std::memory_order_relaxed);
+        s.single_gdp_captured = seg8m_single_gdp_captured_atomic_.load(std::memory_order_relaxed);
+        s.single_gdp_launches = seg8m_single_gdp_launches_atomic_.load(std::memory_order_relaxed);
+        s.v4_pair_captured = seg8m_v4_pair_captured_atomic_.load(std::memory_order_relaxed);
+        s.v4_pair_launches = seg8m_v4_pair_launches_atomic_.load(std::memory_order_relaxed);
+        s.dsa_pre_captured = seg8m_dsa_pre_captured_atomic_.load(std::memory_order_relaxed);
+        s.dsa_pre_launches = seg8m_dsa_pre_launches_atomic_.load(std::memory_order_relaxed);
+        s.dsa_mid_moe_captured = seg8m_dsa_mid_moe_captured_atomic_.load(std::memory_order_relaxed);
+        s.dsa_mid_moe_launches = seg8m_dsa_mid_moe_launches_atomic_.load(std::memory_order_relaxed);
+        s.dsa_post_captured = seg8m_dsa_post_captured_atomic_.load(std::memory_order_relaxed);
+        s.dsa_post_launches = seg8m_dsa_post_launches_atomic_.load(std::memory_order_relaxed);
+        s.tail_captured = seg8m_tail_captured_atomic_.load(std::memory_order_relaxed);
+        s.tail_launches = seg8m_tail_launches_atomic_.load(std::memory_order_relaxed);
+        s.captures_total =
+            static_cast<uint64_t>(s.seg8m_captured) +
+            static_cast<uint64_t>(s.single_gdp_captured) +
+            static_cast<uint64_t>(s.v4_pair_captured) +
+            static_cast<uint64_t>(s.dsa_pre_captured) +
+            static_cast<uint64_t>(s.dsa_mid_moe_captured) +
+            static_cast<uint64_t>(s.dsa_post_captured) +
+            static_cast<uint64_t>(s.tail_captured);
+        s.launches_total =
+            s.seg8m_launches + s.single_gdp_launches + s.v4_pair_launches +
+            s.dsa_pre_launches + s.dsa_mid_moe_launches + s.dsa_post_launches + s.tail_launches;
+        return s;
+    }
     int kv_mirror_rows() const noexcept { return kv_mirror_.rows(); }
     // Wave-110 Track D: live proof whether solo decode actually runs on the VRAM KV mirror.
     bool kv_mirror_active() const noexcept { return kv_mirror_.active(); }
@@ -3246,6 +3291,7 @@ private:
         bool dice_active = false;
         bool cg_ass_active = false;
         bool nowait_in_graph = false;
+        bool nowait_per_row = false;
         BatchVerifySampleKey sample[MAX_BATCH_SLOTS] = {};
         bool operator==(const BatchVerifyGraphKey&) const = default;
     };
@@ -3948,7 +3994,7 @@ private:
     void capture_dfly21_dsa_topk(int qo, int M, bool is_verify) noexcept;
     void commit_dfly21_verify_row(int row) noexcept;
     int draft_dfly21(int64_t last_token, int max_k, std::vector<int64_t>& out_draft_ids);
-    void run_seg8m_graphed(int seg_idx, int M, int past_len, bool save_spec_hist);
+    void run_seg8m_graphed(int seg_idx, int M, int past_len, bool save_spec_hist, bool with_dev_emb_preamble = false);
     void run_seg8m_single_gdp_graphed(int b, int M, int past_len, bool save_spec_hist);
     bool try_run_dsa_block_pro7_segmented_graphed(
         int b, int M, int past_len, bool save_spec_hist, bool read_already_done,
@@ -4657,14 +4703,17 @@ private:
     __nv_bfloat16* d_moe_branch_scratch_ = nullptr;
     void init_moe_branch_scratch();
     __nv_bfloat16* routed_scratch(int M) const noexcept {
-        return (d_moe_branch_scratch_ != nullptr && M <= 8) ? d_moe_branch_scratch_ : d_scratch_bf16_;
+        const int cap_m = hf::nemochonk::w111::b4_m16_splitk_enabled() ? hf::nemochonk::w111::kB4TurboMaxM : 8;
+        return (d_moe_branch_scratch_ != nullptr && M <= cap_m) ? d_moe_branch_scratch_ : d_scratch_bf16_;
     }
-    // Wave-106 Track 9: disjoint small-pass (M<=8) scratch slice inside d_scratch_bf16_[0..36 MiB),
-    // strictly below pool_ws ([end - 32 MiB, end - 16 MiB)). Falls back to d_scratch_bf16_ when flag is off.
+    // Wave-106 Track 9 / Wave-111 Track A: disjoint small-pass (M<=8, or M<=16 under NEFON_B4_M16_SPLITK=1)
+    // scratch slice inside d_scratch_bf16_[0..36 MiB), strictly below pool_ws ([end - 32 MiB, end - 16 MiB)).
+    // Falls back to d_scratch_bf16_ when flag is off.
     __nv_bfloat16* trunk_scratch(hf::any_order::TrunkScratchSlot slot, int M) const noexcept {
+        const int cap_m = hf::nemochonk::w111::b4_m16_splitk_enabled() ? hf::nemochonk::w111::kB4TurboMaxM : 8;
         if (!hf::any_order::trunk_scratch_narrow_enabled() ||
             d_moe_branch_scratch_ == nullptr || d_scratch_bf16_ == nullptr ||
-            kv_prefetch_active_ || M < 1 || M > 8) {
+            kv_prefetch_active_ || M < 1 || M > cap_m) {
             return d_scratch_bf16_;
         }
         const size_t off = hf::any_order::trunk_scratch_slot_offset(slot);
@@ -5390,12 +5439,21 @@ private:
     int32_t*  d_nowait_bias_dh16_count_ = nullptr;
     float*    d_nowait_bias_strength_ = nullptr;
     float*    h_nowait_bias_strength_pinned_ = nullptr;
+    float*    d_nowait_bias_row_strength_ = nullptr;         // [MAX_BATCH_SPEC_M], alias of d_nowait_bias_strength_ + 1
+    float*    h_nowait_bias_row_strength_pinned_ = nullptr;  // [MAX_BATCH_SPEC_M], alias of h_nowait_bias_strength_pinned_ + 1
     float     nowait_bias_uploaded_strength_ = 0.0f;
     float     nowait_bias_cur_strength_ = 0.0f;
     bool      nowait_bias_buffers_ready_ = false;
+    int       active_batch_num_slots_ = 0;
+    bool      active_batch_v4_ro_ghost_ = false;
+    bool      b4_specdepth_enabled_ = false;
+    float     b4_specdepth_h_easy_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
+    uint64_t  b4_specdepth_steps_base_ = 0;
+    uint64_t  b4_specdepth_steps_v4_ = 0;
     void init_nowait_bias_buffers();
     void release_nowait_bias_buffers() noexcept;
     void upload_nowait_bias_strength(float strength) noexcept;
+    void upload_nowait_bias_row_strengths(const float* row_vals, int M) noexcept;
     void rebuild_dh16_nowait_local_ids_locked();
     int32_t* d_pen_ids_ = nullptr;
     int32_t* d_pen_counts_ = nullptr;
@@ -6055,6 +6113,9 @@ private:
     float*                                                pro7_h_q_idx_pinned_ = nullptr;
     float*                                                pro7_h_w_proj_pinned_ = nullptr;
     float*                                                pro7_h_o_out_pinned_ = nullptr;
+    // Wave-111C: zero-timing event recorded right after Pre-Pro7 + pinned D2H so XTX Mid-MoE
+    // executes in 100% hardware parallel with Pro VII Op 2 / Op 9 RPCs.
+    cudaEvent_t                                           ev_pro7_q_ready_ = nullptr;
     static constexpr size_t kPro7PinnedQAttnElems =
         static_cast<size_t>(hf::pro7_sidecar::kMaxDecodeM) * hf::pro7_sidecar::kQHeads * hf::pro7_sidecar::kHeadDim;
     static constexpr size_t kPro7PinnedQIdxElems =
@@ -6756,6 +6817,9 @@ private:
         const void* streams_ptr = nullptr;
         const void* streams_hi_ptr = nullptr;
         const void* streams_lo_ptr = nullptr;
+        // Wave-111C: support spectral-anchor pulse & fused embed+wr_init preamble in seg8m[0].
+        bool gdp_spectral_anchor_armed = false;
+        bool has_dev_emb_preamble = false;
         bool operator==(const Seg8mGraphKey&) const = default;
     };
     struct Seg8mGraphEntry {
@@ -6797,6 +6861,7 @@ private:
         bool v4_w80_fused = false;
         bool v4_w84_fused_m4 = false;
         bool v4_bank_bf16 = false;
+        bool gdp_spectral_anchor_armed = false;
         bool operator==(const Seg8mV4PairGraphKey&) const = default;
     };
     struct Seg8mV4PairGraphEntry {
@@ -6805,6 +6870,10 @@ private:
     };
     struct Seg8mDsaPreGraphEntry {
         w110b_v4_seg::V4SegDsaPreGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+    };
+    struct Seg8mDsaMidMoeGraphEntry {
+        w110b_v4_seg::V4SegDsaMidMoeGraphKey key{};
         cudaGraphExec_t exec = nullptr;
     };
     struct Seg8mDsaPostGraphEntry {
@@ -6817,6 +6886,9 @@ private:
     };
     bool seg8m_graphs_enabled_ = false;
     bool v4_seg_graphs_enabled_ = false;
+    bool v4_seg_moe_pro7_overlap_ = false;
+    bool v4_seg_tail_ingraph_commit_ = false;
+    bool v4_seg_in_graph_staging_ = false;
     bool seg8m_dsa_pro7_graph_active_ = false;
     bool seg8m_v4_active_here_ = false;
     std::vector<Seg8mBlockRange> seg8m_ranges_;
@@ -6824,6 +6896,7 @@ private:
     std::vector<Seg8mGraphEntry> seg8m_single_gdp_graph_cache_;
     std::vector<Seg8mV4PairGraphEntry> seg8m_v4_pair_graph_cache_;
     std::vector<Seg8mDsaPreGraphEntry> seg8m_dsa_pre_graph_cache_;
+    std::vector<Seg8mDsaMidMoeGraphEntry> seg8m_dsa_mid_moe_graph_cache_;
     std::vector<Seg8mDsaPostGraphEntry> seg8m_dsa_post_graph_cache_;
     std::vector<Seg8mTailGraphEntry> seg8m_tail_graph_cache_;
     w110b_v4_seg::V4SegInvalidationSnapshot seg8m_inval_snap_{};
@@ -6838,10 +6911,36 @@ private:
     uint64_t seg8m_single_gdp_launches_ = 0;
     int seg8m_dsa_pre_captured_ = 0;
     uint64_t seg8m_dsa_pre_launches_ = 0;
+    int seg8m_dsa_mid_moe_captured_ = 0;
+    uint64_t seg8m_dsa_mid_moe_launches_ = 0;
     int seg8m_dsa_post_captured_ = 0;
     uint64_t seg8m_dsa_post_launches_ = 0;
     int seg8m_tail_captured_ = 0;
     uint64_t seg8m_tail_launches_ = 0;
+    // Wave-111C: lock-free telemetry counters for /health (zero overhead on hot path).
+    std::atomic<uint64_t> v4_seg_graph_hits_{0};
+    std::atomic<uint64_t> v4_seg_graph_misses_{0};
+    std::atomic<const char*> v4_seg_graph_last_reject_reason_{"none"};
+    std::atomic<uint64_t> v4_seg_dsa_hits_{0};
+    std::atomic<uint64_t> v4_seg_dsa_misses_{0};
+    std::atomic<const char*> v4_seg_dsa_last_reject_reason_{"none"};
+    std::atomic<uint64_t> v4_seg_moe_overlap_launches_{0};
+    std::atomic<uint64_t> v4_seg_tail_ingraph_commits_{0};
+    std::atomic<uint64_t> v4_seg_tail_ingraph_step0_{0};
+    std::atomic<int> seg8m_captured_atomic_{0};
+    std::atomic<uint64_t> seg8m_launches_atomic_{0};
+    std::atomic<int> seg8m_single_gdp_captured_atomic_{0};
+    std::atomic<uint64_t> seg8m_single_gdp_launches_atomic_{0};
+    std::atomic<int> seg8m_v4_pair_captured_atomic_{0};
+    std::atomic<uint64_t> seg8m_v4_pair_launches_atomic_{0};
+    std::atomic<int> seg8m_dsa_pre_captured_atomic_{0};
+    std::atomic<uint64_t> seg8m_dsa_pre_launches_atomic_{0};
+    std::atomic<int> seg8m_dsa_mid_moe_captured_atomic_{0};
+    std::atomic<uint64_t> seg8m_dsa_mid_moe_launches_atomic_{0};
+    std::atomic<int> seg8m_dsa_post_captured_atomic_{0};
+    std::atomic<uint64_t> seg8m_dsa_post_launches_atomic_{0};
+    std::atomic<int> seg8m_tail_captured_atomic_{0};
+    std::atomic<uint64_t> seg8m_tail_launches_atomic_{0};
     bool sb_second_chunk_ready_ = false;
 
     // ---- W31B-3C: Opt-in BF16 QKV output from gdp_4out -> gdp_wy_fused_conv_gates_c16_bf16 (default OFF) ----

@@ -383,8 +383,8 @@ static_assert(trunk_scratch_slot_offset(TrunkScratchSlot::GdpBeta) + trunk_scrat
               kTrunkScratchTotalBytes);
 // Bounds-checked proof that a small-pass (M<=8) routed_down / gate / routed_down+gate EXL3 call
 // fits strictly inside d_moe_branch_scratch_ (16 MiB) across every ScratchBumpAllocator branch.
-inline constexpr bool routed_multi_fits_moe_ws(int M, int K, int total_N) noexcept {
-    if (M < 1 || M > 8 || K < 1 || K > 8192 || total_N < 1 || total_N > 4096) return false;
+inline constexpr bool routed_multi_fits_moe_ws_for_cap(int M, int K, int total_N, int max_m) noexcept {
+    if (M < 1 || M > max_m || K < 1 || K > 8192 || total_N < 1 || total_N > 4096) return false;
     const size_t k_blocks = static_cast<size_t>((K + 127) / 128);
     const size_t n_blocks = static_cast<size_t>((total_N + 127) / 128);
     const size_t x_rot = ((2ULL * static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t)) + 255ULL) & ~255ULL;
@@ -393,6 +393,14 @@ inline constexpr bool routed_multi_fits_moe_ws(int M, int K, int total_N) noexce
         16ULL << 20, max_kg * static_cast<size_t>(M) * static_cast<size_t>(total_N) * sizeof(float));
     const size_t xsum = n_blocks * max_kg * static_cast<size_t>(M) * sizeof(float);
     return (x_rot + 256ULL + part_cap + xsum) <= (16ULL << 20);
+}
+inline constexpr bool routed_multi_fits_moe_ws(int M, int K, int total_N) noexcept {
+    return routed_multi_fits_moe_ws_for_cap(M, K, total_N, 8);
+}
+// Wave-111 Track A: B=4 M<=16 routed_down+gate fits cleanly inside 16 MiB d_moe_branch_scratch_
+// (at M=12..16, K=3072, total_N=1280: <= 2.08 MiB << 16 MiB).
+inline constexpr bool routed_multi_fits_moe_ws_b4(int M, int K, int total_N) noexcept {
+    return routed_multi_fits_moe_ws_for_cap(M, K, total_N, 16);
 }
 inline constexpr size_t kGdpDeltaWrites = 4, kGdpDeltaReads = 1;
 inline constexpr size_t kGroupPlanReads = 7; // Exl3GroupPlanView: nothing but const pointers
@@ -408,7 +416,7 @@ inline constexpr size_t kW363Fp8ArgsBytes = kW363Fp8CountOff + 8;               
 template <typename Resolve>
 bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, std::vector<Access>& out,
                       bool allow_w363 = true, std::string_view demangled = {}, bool allow_mtp_known = false,
-                      bool allow_trunk_narrow = false) {
+                      bool allow_trunk_narrow = false, int max_narrow_m = 8) {
     out.clear();
     if (s.opaque) return false;
     auto add = [&](const void* p, bool w) {
@@ -536,6 +544,7 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             if (raw == "false") { val = false; return true; }
             return false;
         };
+        const int eff_max_m = (max_narrow_m >= 1 && max_narrow_m <= 16) ? max_narrow_m : 8;
         if (demangled.find("exl3_splitk_f32_lds_kernel<") != std::string_view::npos && s.args.size() >= 16) {
             bool opt1 = false, ffn_rot = false, prerot = false;
             const bool ok_opt1 = parse_bool_or_default("exl3_splitk_f32_lds_kernel<", 11, opt1);
@@ -543,14 +552,14 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             const bool have_pre = parse_template_bool_arg(demangled, "exl3_splitk_f32_lds_kernel<", 7, prerot);
             const int M = read_i(10), K = read_i(11), N = read_i(12), kg = read_i(13);
             const bool opt1_ok = ok_opt1 && (!opt1 || allow_trunk_narrow);
-            if (opt1_ok && M >= 1 && M <= 8 && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+            if (opt1_ok && M >= 1 && M <= eff_max_m && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
                 narrow_arg(5, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
                 if (have_ffn && ffn_rot) narrow_arg(7, size_t(M) * size_t(N) * sizeof(uint16_t));
                 if (have_pre && prerot) narrow_arg(1, size_t(M) * size_t(K) * sizeof(uint16_t));
             }
         } else if (demangled.find("exl3_rmsnorm_splitk_f32_lds_kernel<") != std::string_view::npos && s.args.size() == 14) {
             const int M = read_i(8), K = read_i(9), N = read_i(10), kg = read_i(11);
-            if (M >= 1 && M <= 8 && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+            if (M >= 1 && M <= eff_max_m && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
                 narrow_arg(6, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
             }
         } else if (demangled.find("exl3_multi_splitk_f32_lds_kernel<") != std::string_view::npos &&
@@ -568,7 +577,7 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             const int M = read_i(3), kg = read_i(4);
             const bool bf_ok = ok_bf4b && (!bf4b || (allow_trunk_narrow && have_nw && nw_tok == "8" && (total_N & 127) == 0));
             const bool opt1_ok = ok_opt1 && (!opt1 || allow_trunk_narrow);
-            if (bf_ok && opt1_ok && M >= 1 && M <= 8 && count >= 1 && count <= 4 &&
+            if (bf_ok && opt1_ok && M >= 1 && M <= eff_max_m && count >= 1 && count <= 4 &&
                 K > 0 && K <= 65536 && total_N > 0 && total_N <= 65536 && kg >= 1 && kg <= 64) {
                 const size_t xsum_floats = bf4b ? (size_t(total_N >> 7) * size_t(kg) * size_t(M)) : 0ULL;
                 narrow_arg(2, (size_t(kg) * size_t(M) * size_t(total_N) + xsum_floats) * sizeof(float));
@@ -580,7 +589,7 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             std::memcpy(&count, static_cast<const char*>(args[1]) + kExl3MultiCountOff, sizeof(int));
             std::memcpy(&K, static_cast<const char*>(args[1]) + kExl3MultiKOff, sizeof(int));
             const int M = read_i(3);
-            if (M >= 1 && M <= 8 && count >= 1 && count <= 4 && K > 0 && K <= 65536) {
+            if (M >= 1 && M <= eff_max_m && count >= 1 && count <= 4 && K > 0 && K <= 65536) {
                 narrow_arg(2, size_t(count) * size_t(M) * size_t(K) * sizeof(uint16_t));
             }
         } else if (allow_trunk_narrow &&
@@ -590,7 +599,7 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             std::memcpy(&count, static_cast<const char*>(args[1]) + kExl3MultiCountOff, sizeof(int));
             std::memcpy(&K, static_cast<const char*>(args[1]) + kExl3MultiKOff, sizeof(int));
             const int M = read_i(3);
-            if (M >= 1 && M <= 8 && count >= 1 && count <= 4 && K > 0 && K <= 65536) {
+            if (M >= 1 && M <= eff_max_m && count >= 1 && count <= 4 && K > 0 && K <= 65536) {
                 narrow_arg(2, size_t(count) * size_t(M) * size_t(K) * sizeof(uint16_t));
             }
         } else if (allow_trunk_narrow &&
@@ -599,7 +608,7 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             bool split_k_partial = false;
             const bool have_sk = parse_template_bool_arg(demangled, "exl3_transposed_mma_fast_kernel<", 2, split_k_partial);
             const int M = read_i(5), K = read_i(6), N = read_i(7), kg = read_i(8);
-            if (M >= 1 && M <= 8 && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+            if (M >= 1 && M <= eff_max_m && K > 0 && K <= 65536 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
                 narrow_arg(0, size_t(M) * size_t(K) * sizeof(uint16_t));
                 if (have_sk && split_k_partial) narrow_arg(3, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
             }
@@ -607,7 +616,7 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                    demangled.find("wht128_reduce_out_svh_kernel<") != std::string_view::npos &&
                    s.args.size() == 8) {
             const int M = read_i(4), N = read_i(5), kg = read_i(6);
-            if (M >= 1 && M <= 8 && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
+            if (M >= 1 && M <= eff_max_m && N > 0 && N <= 65536 && kg >= 1 && kg <= 64) {
                 narrow_arg(0, size_t(kg) * size_t(M) * size_t(N) * sizeof(float));
             }
         } else if (allow_trunk_narrow &&
@@ -616,21 +625,21 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             int total_N = 0;
             std::memcpy(&total_N, static_cast<const char*>(args[1]) + kExl3MultiTotalNOff, sizeof(int));
             const int M = read_i(2), kg = read_i(3);
-            if (M >= 1 && M <= 8 && total_N > 0 && total_N <= 65536 && kg >= 1 && kg <= 64) {
+            if (M >= 1 && M <= eff_max_m && total_N > 0 && total_N <= 65536 && kg >= 1 && kg <= 64) {
                 narrow_arg(0, size_t(kg) * size_t(M) * size_t(total_N) * sizeof(float));
             }
         } else if (allow_trunk_narrow &&
                    demangled.find("wht128_in_single_f32_kernel(") != std::string_view::npos &&
                    s.args.size() == 6) {
             const int M = read_i(3), K = read_i(4);
-            if (M >= 1 && M <= 8 && K > 0 && K <= 65536) {
+            if (M >= 1 && M <= eff_max_m && K > 0 && K <= 65536) {
                 narrow_arg(2, size_t(M) * size_t(K) * sizeof(uint16_t));
             }
         } else if (allow_trunk_narrow &&
                    demangled.find("exl3_rmsnorm_prerot_f32_kernel(") != std::string_view::npos &&
                    s.args.size() == 8) {
             const int M = read_i(5), K = read_i(6);
-            if (M >= 1 && M <= 8 && K > 0 && K <= 65536) {
+            if (M >= 1 && M <= eff_max_m && K > 0 && K <= 65536) {
                 narrow_arg(4, size_t(M) * size_t(K) * sizeof(uint16_t));
             }
         } else if (allow_mtp_known &&
@@ -866,7 +875,7 @@ inline QueueAffinity classify_queue_affinity(std::string_view demangled_name,
     // Fallback name match for unambiguous Routed-MoE / LC-DMoE kernels.
     static constexpr std::string_view kMoeTokens[] = {
         "router_topk", "moe_router", "group_experts", "moe_w1_", "moe_w2_",
-        "exl3_moe_", "wss_moe_", "lc_dmoe", "lc_kernel", "w80_v4_lc_", "v4_speed_f32_to_f16",
+        "exl3_moe_", "wss_moe_", "w100_", "lc_dmoe", "lc_kernel", "w80_v4_lc_", "v4_speed_f32_to_f16",
         "routed_down", "routed_up",
     };
     for (std::string_view tok : kMoeTokens) {

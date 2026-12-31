@@ -2301,6 +2301,242 @@ void test_w110a_radix_select_203k_exact() {
     std::printf("  w110a 203,217-tok exact radix top-K (6 adversarial dists, cap=512 + dense fallback): PASS\n");
 }
 
+// ============================================================================
+// Wave-111 Track B: 411,203-tok M=4 P1 #3 Parity & Exact Tie-Order Suite
+// ============================================================================
+void test_w111b_411k_p1_3_parity() {
+    // 1. Exact 4-lane Lloyd-Max 2-bit ds_bpermute LUT parity
+    const float lloyd2_lut[4] = {-1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f};
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        const float mag = (((c ^ (c >> 1)) & 1u) != 0u) ? 0.4527800f : 1.5104176f;
+        const float exp_v = (c & 2u) ? mag : -mag;
+        CHECK(lloyd2_lut[c] == exp_v);
+    }
+
+    // 2. cap=704 fits inside existing Pro7PhaseScratch::scan (0 B LDS growth!)
+    constexpr size_t kScanBytes =
+        size_t{kMaxDecodeM} * kIdxHeads * kIdxDim * sizeof(uint16_t) +
+        size_t{kMaxDecodeM} * kIdxHeads * kIdxDim * sizeof(int8_t) +
+        size_t{kMaxDecodeM} * kIdxHeads * 4u * sizeof(float) +
+        size_t{kMaxDecodeM} * kIdxHeads * sizeof(float) +
+        size_t{kMaxDecodeM} * kIdxHeads * sizeof(float) +
+        size_t{kMaxDecodeM} * sizeof(uint32_t) +
+        4u * 288u * 16u;
+    constexpr size_t kSel704Bytes =
+        4u * 704u * sizeof(uint32_t) * 2u +
+        size_t{kPro7RadixMaxBins} * sizeof(uint32_t) +
+        4u * sizeof(uint32_t) + 2u * sizeof(uint32_t);
+    CHECK(kSel704Bytes <= kScanBytes);
+
+    // 3. Wave64 bin-0 collapse + 1-peel histogram exactness across 6 adversarial waves
+    for (int mode = 0; mode < 6; ++mode) {
+        uint32_t bins_got[2048]{}, bins_ref[2048]{};
+        bool active[64];
+        uint32_t lane_bin[64];
+        for (uint32_t l = 0u; l < 64u; ++l) {
+            active[l] = (mode == 5) ? ((l % 3u) != 0u) : true;
+            if (mode == 0) lane_bin[l] = 0u;
+            else if (mode == 1) lane_bin[l] = (l & 1u) ? 0u : 777u;
+            else if (mode == 2) lane_bin[l] = (l < 32u) ? 0u : (100u + l);
+            else if (mode == 3) lane_bin[l] = (l < 40u) ? 1234u : (200u + l);
+            else if (mode == 4) lane_bin[l] = (l * 29u + 1u) & 2047u;
+            else lane_bin[l] = (l % 4u == 0u) ? 0u : ((l % 5u == 0u) ? 511u : (l * 17u) & 2047u);
+            if (active[l]) ++bins_ref[lane_bin[l]];
+        }
+        uint64_t rem = 0ull, m0z = 0ull;
+        for (uint32_t l = 0u; l < 64u; ++l) {
+            if (active[l]) rem |= (1ull << l);
+            if (active[l] && lane_bin[l] == 0u) m0z |= (1ull << l);
+        }
+        if (rem) {
+            if (m0z) {
+                bins_got[0] += static_cast<uint32_t>(__builtin_popcountll(m0z));
+                rem &= ~m0z;
+            }
+            if (rem) {
+                const uint32_t l0 = static_cast<uint32_t>(__builtin_ctzll(rem));
+                const uint32_t b0 = lane_bin[l0];
+                uint64_t m0 = 0ull;
+                for (uint32_t l = 0u; l < 64u; ++l) {
+                    if (active[l] && lane_bin[l] != 0u && lane_bin[l] == b0) m0 |= (1ull << l);
+                }
+                bins_got[b0] += static_cast<uint32_t>(__builtin_popcountll(m0));
+                for (uint32_t l = 0u; l < 64u; ++l) {
+                    if (active[l] && lane_bin[l] != 0u && lane_bin[l] != b0) ++bins_got[lane_bin[l]];
+                }
+            }
+        }
+        CHECK(std::memcmp(bins_got, bins_ref, sizeof(bins_got)) == 0);
+    }
+
+    // 4. 411,203-tok M=4 causal uint4 coalesced select (cap=704 & dense >704) exact ascending tie order
+    constexpr uint32_t kPast = 411203u;
+    constexpr uint32_t kM = 4u;
+    constexpr uint32_t kTopK = 2048u;
+    constexpr uint32_t kCap = 704u;
+    constexpr uint32_t kWaves = 60u; // 60 CTAs / M=4 = 15 CTAs * 4 waves
+    std::vector<uint32_t> keys(kPast + kM, 0u);
+    for (int dist = 0; dist < 3; ++dist) {
+        // dist=0: kept in (512, 704] (~583/wave); dist=1: dense >704 (~1140/wave); dist=2: unaligned + odd tail
+        for (uint32_t t = 0u; t < kPast + kM; ++t) {
+            if (dist == 0) {
+                // 60 waves @ 411,203 tok => ~6,854 tok/wave; ~1/11 => ~623 survivors/wave in (512, 704]!
+                keys[t] = (t % 1024u == 0u) ? pro7_score_key(4.0f)
+                        : ((t % 11u == 0u) ? pro7_score_key(1.5f) : pro7_score_key(0.0f));
+            } else if (dist == 1) {
+                keys[t] = (t % 2048u == 0u) ? pro7_score_key(4.0f)
+                        : ((t % 3u != 0u) ? pro7_score_key(1.5f) : pro7_score_key(0.0f));
+            } else {
+                keys[t] = (t == 411206u || t == 411203u || t == 0u) ? pro7_score_key(9.0f)
+                        : ((t % 7u == 0u) ? pro7_score_key(2.0f) : pro7_score_key(-0.0f));
+            }
+        }
+        const uint32_t hot = (dist == 2) ? 1u : 0u;
+        for (uint32_t m = 0u; m < kM; ++m) {
+            const uint32_t n = (kPast - hot) + m + 1u;
+            const uint32_t span = (n + kWaves - 1u) / kWaves;
+            const uint32_t k_eff = std::min(kTopK, n);
+            uint32_t rank = k_eff, prefix = 0u, mask = 0u;
+            std::vector<uint32_t> kept(kWaves, 0u);
+            std::vector<std::vector<uint32_t>> ic(kWaves), kc(kWaves);
+            constexpr uint32_t kShifts[3] = {21u, 10u, 0u};
+            constexpr uint32_t kBins[3] = {2048u, 2048u, 1024u};
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                std::vector<uint32_t> ghist(kBins[p], 0u);
+                const uint32_t shift = kShifts[p], bmask = kBins[p] - 1u;
+                for (uint32_t w = 0u; w < kWaves; ++w) {
+                    const uint32_t beg = std::min(n, w * span);
+                    const uint32_t len = std::min(span, n - beg);
+                    if (p == 2u && kept[w] <= kCap) {
+                        for (uint32_t i = 0u; i < kept[w]; ++i) {
+                            const uint32_t key = kc[w][i];
+                            if ((key & mask) == prefix) ++ghist[(key >> shift) & bmask];
+                        }
+                    } else {
+                        for (uint32_t i = 0u; i < len; ++i) {
+                            const uint32_t j = beg + i;
+                            const uint32_t key = keys[hot + j];
+                            if (p == 1u && key >= prefix) {
+                                if (kept[w] < kCap) { ic[w].push_back(j); kc[w].push_back(key); }
+                                ++kept[w];
+                            }
+                            if ((key & mask) == prefix) ++ghist[(key >> shift) & bmask];
+                        }
+                    }
+                }
+                for (int bin = int(kBins[p]) - 1; bin >= 0; --bin) {
+                    if (ghist[size_t(bin)] >= rank) { prefix |= uint32_t(bin) << shift; break; }
+                    rank -= ghist[size_t(bin)];
+                }
+                mask |= bmask << shift;
+            }
+            if (dist == 0 && m == 0u) CHECK(kept[0] > 512u && kept[0] <= kCap);
+            if (dist == 1 && m == 0u) CHECK(kept[0] > kCap);
+
+            std::vector<int32_t> ids(k_eff, -1);
+            std::vector<uint32_t> w_above(kWaves, 0u), w_same(kWaves, 0u);
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                const uint32_t beg = std::min(n, w * span), len = std::min(span, n - beg);
+                const bool uc = kept[w] <= kCap;
+                const uint32_t cnt = uc ? kept[w] : len;
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const uint32_t key = uc ? kc[w][i] : keys[hot + beg + i];
+                    if (key > prefix) ++w_above[w];
+                    else if (key == prefix) ++w_same[w];
+                }
+            }
+            uint32_t ab = 0u, sm = 0u;
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                const uint32_t beg = std::min(n, w * span), len = std::min(span, n - beg);
+                const bool uc = kept[w] <= kCap;
+                const uint32_t cnt = uc ? kept[w] : len;
+                uint32_t a = ab, s = sm;
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const uint32_t j = uc ? ic[w][i] : (beg + i);
+                    const uint32_t key = uc ? kc[w][i] : keys[hot + j];
+                    if (key > prefix) ids[a++] = int32_t(hot + j);
+                    else if (key == prefix && s < rank) ids[k_eff - rank + s++] = int32_t(hot + j);
+                }
+                ab += w_above[w];
+                sm += w_same[w];
+            }
+            uint32_t gt = 0u;
+            for (uint32_t t = hot; t < hot + n; ++t) if (keys[t] > prefix) ++gt;
+            const uint32_t need_ties = k_eff - gt;
+            uint32_t ti = 0u;
+            for (uint32_t t = hot; t < hot + n && ti < need_ties; ++t) {
+                if (keys[t] == prefix) {
+                    CHECK(ids[gt + ti] == int32_t(t));
+                    ++ti;
+                }
+            }
+            CHECK(ti == need_ties);
+        }
+    }
+
+    // 5. 4-token FlashAttention-2 tile online softmax vs 1-token scalar reference (137 tok/split = n_splits=15)
+    std::mt19937 rng(0x111B4112u);
+    std::uniform_real_distribution<float> sd(-8.0f, 8.0f);
+    std::uniform_real_distribution<float> vd(-1.5f, 1.5f);
+    double max_o_diff = 0.0, max_l_diff = 0.0;
+    for (uint32_t trial = 0u; trial < 4u; ++trial) {
+        const uint32_t len = (trial == 0u) ? 137u : ((trial == 1u) ? 136u : ((trial == 2u) ? 16u : 5u));
+        std::vector<float> scores(len), vals(len * 4u);
+        for (uint32_t i = 0u; i < len; ++i) {
+            scores[i] = sd(rng) * 1.4426950408889634f;
+            for (int d = 0; d < 4; ++d) vals[i * 4u + d] = vd(rng);
+        }
+        // Reference 1-token online softmax
+        float m1 = -3.402823466e+38f, l1 = 0.0f, o1[4] = {};
+        for (uint32_t i = 0u; i < len; ++i) {
+            const float mn = std::fmax(m1, scores[i]);
+            const float c = (l1 > 0.0f) ? std::exp2(m1 - mn) : 0.0f;
+            const float p = std::exp2(scores[i] - mn);
+            l1 = l1 * c + p;
+            for (int d = 0; d < 4; ++d) o1[d] = o1[d] * c + p * vals[i * 4u + d];
+            m1 = mn;
+        }
+        // 4-token FlashAttention-2 tile online softmax
+        float m4 = -3.402823466e+38f, l4 = 0.0f, o4[4] = {};
+        uint32_t i = 0u;
+        for (; i + 4u <= len; i += 4u) {
+            const float mn = std::fmax(m4, std::fmax(std::fmax(scores[i], scores[i + 1u]),
+                                                     std::fmax(scores[i + 2u], scores[i + 3u])));
+            const float c = (l4 > 0.0f) ? std::exp2(m4 - mn) : 0.0f;
+            const float p0 = std::exp2(scores[i + 0u] - mn);
+            const float p1 = std::exp2(scores[i + 1u] - mn);
+            const float p2 = std::exp2(scores[i + 2u] - mn);
+            const float p3 = std::exp2(scores[i + 3u] - mn);
+            l4 = std::fma(l4, c, (p0 + p1) + (p2 + p3));
+            for (int d = 0; d < 4; ++d) {
+                o4[d] = std::fma(p3, vals[(i + 3u) * 4u + d],
+                        std::fma(p2, vals[(i + 2u) * 4u + d],
+                        std::fma(p1, vals[(i + 1u) * 4u + d],
+                        std::fma(p0, vals[(i + 0u) * 4u + d], o4[d] * c))));
+            }
+            m4 = mn;
+        }
+        for (; i < len; ++i) {
+            const float mn = std::fmax(m4, scores[i]);
+            const float c = (l4 > 0.0f) ? std::exp2(m4 - mn) : 0.0f;
+            const float p = std::exp2(scores[i] - mn);
+            l4 = std::fma(l4, c, p);
+            for (int d = 0; d < 4; ++d) o4[d] = std::fma(p, vals[i * 4u + d], o4[d] * c);
+            m4 = mn;
+        }
+        for (int d = 0; d < 4; ++d) {
+            max_o_diff = std::max(max_o_diff, std::fabs(double(o4[d] / l4) - double(o1[d] / l1)));
+        }
+        const double lse1 = double(m1) * 0.6931471805599453 + std::log(double(l1));
+        const double lse4 = double(m4) * 0.6931471805599453 + std::log(double(l4));
+        max_l_diff = std::max(max_l_diff, std::fabs(lse4 - lse1));
+    }
+    CHECK(max_o_diff < 1e-5);
+    CHECK(max_l_diff < 1e-5);
+    std::printf("  w111b 411,203-tok M=4 P1 #3 parity (lloyd2 LUT, cap=704, uint4 tie-order, 4-tok softmax): PASS (max_o=%.2e max_l=%.2e)\n",
+                max_o_diff, max_l_diff);
+}
+
 } // namespace
 
 int main() {
@@ -2313,6 +2549,7 @@ int main() {
     test_w110a_wht_domain_mqa_and_exp2_parity();
     test_w110a_box64_wave64_0fn();
     test_w110a_radix_select_203k_exact();
+    test_w111b_411k_p1_3_parity();
     test_abi_and_validation();
     test_spsc_ring_mt();
     test_arena_and_rtt_crit();

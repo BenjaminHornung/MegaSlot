@@ -123,15 +123,90 @@ inline constexpr V4SegGraphEligibilityResult evaluate_v4_seg_graphs_eligible(
     if (in.prof_this_chunk) return {false, "prof_chunk"};
     if (in.mflashkv_enabled && !in.mflashkv_async_lookahead) return {false, "mflashkv_sync"};
     if (in.eg_looper_enabled) return {false, "eg_looper"};
-    if (in.gdp_spectral_anchor_armed) return {false, "spectral_anchor"};
+    // Wave-111C: when v4_seg_graphs_enabled==true, gdp_spectral_anchor uses fixed boot-allocated
+    // device pointers (keyed in Seg8mGraphKey/Seg8mV4PairGraphKey) and cancel_check is polled at
+    // every segment/pair boundary in forward_chunk, so neither needs to force eager collapse!
+    if (in.gdp_spectral_anchor_armed && !in.v4_seg_graphs_enabled) return {false, "spectral_anchor"};
     if (in.dsa_cycle_span_mask_armed) return {false, "cycle_span_mask"};
     if (in.dsa_tool_tombstone_armed) return {false, "tool_tombstone"};
-    if (in.has_cancel_check) return {false, "cancel_check"};
+    if (in.has_cancel_check && !in.v4_seg_graphs_enabled) return {false, "cancel_check"};
     if (in.active_tree_verify) return {false, "tree_verify"};
     if (in.has_mm_overrides) return {false, "mm_overrides"};
     if (in.in_v4_macro_r2) return {false, "macro_r2_dynamic"};
     return {true, "ok"};
 }
+
+// ---------------------------------------------------------------------------
+// 1b. Dual-GPU XTX Mid-MoE || Pro VII Op 2 / Op 9 Async Overlap Eligibility
+// ---------------------------------------------------------------------------
+// On all 8 DSA blocks (3,7,12,17,22,27,32,36), Shortcut-MoE reads d_sc_in_
+// (already computed before DSA) and writes d_routed_out_ / d_v4_routed_out_
+// with ZERO data dependency on Pro VII's d_dsa_attn_out_. Enqueuing Mid-MoE
+// right after cudaEventRecord(ev_pro7_q_ready_) and syncing only the event
+// hides ~350-450 us (m=1 512E MoE) and ~150-180 us (m=2,3 LC-dMoE) behind
+// Pro VII's 592 us Op 2 / 199 us Op 9 RPCs (~6.0-7.0 ms/round saved).
+struct V4SegMoeOverlapEligibilityInput {
+    bool overlap_enabled         = false;
+    bool is_moe                  = false;
+    bool v4_skip_ffn             = false;
+    bool need_routed_finish      = false; // m=1 full 512E MoE + routed_up
+    bool v4_speed_lc_m2          = false; // m=2,3 LC-dMoE + routed_up
+    int  pro7_hot_end            = 0;     // must be 0 so no local XTX prefix merge aliases d_scratch_bf16_
+    bool has_ev_q_ready          = false;
+    bool stream_capturing        = false;
+    bool moe_trunk_gpu_direct    = true;
+    bool has_d_moe_branch_scratch = false;
+};
+
+inline constexpr V4SegGraphEligibilityResult evaluate_v4_seg_moe_overlap_eligible(
+    const V4SegMoeOverlapEligibilityInput& in) noexcept
+{
+    if (!in.overlap_enabled) return {false, "overlap_disabled"};
+    if (!in.is_moe) return {false, "not_moe"};
+    if (in.v4_skip_ffn) return {false, "skip_ffn"};
+    if (!in.need_routed_finish && !in.v4_speed_lc_m2) return {false, "no_routed_work"};
+    if (in.pro7_hot_end != 0) return {false, "hot_prefix_merge_active"};
+    if (!in.has_ev_q_ready) return {false, "no_event"};
+    if (in.stream_capturing) return {false, "stream_capturing"};
+    if (!in.moe_trunk_gpu_direct) return {false, "moe_not_gpu_direct"};
+    return {true, "ok"};
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Live /health & /api/stats Telemetry Snapshot (Zero-Blind-Flight Proof)
+// ---------------------------------------------------------------------------
+struct V4SegTelemetrySnapshot {
+    bool        seg8m_enabled             = false;
+    bool        v4_seg_enabled            = false;
+    bool        moe_overlap_enabled       = false;
+    bool        tail_ingraph_enabled      = false;
+    bool        in_graph_staging_enabled  = false;
+    uint64_t    hits                      = 0;
+    uint64_t    misses                    = 0;
+    const char* last_reject_reason        = "none";
+    uint64_t    dsa_hits                  = 0;
+    uint64_t    dsa_misses                = 0;
+    const char* dsa_last_reject_reason    = "none";
+    uint64_t    moe_overlap_launches      = 0;
+    uint64_t    tail_ingraph_commits      = 0;
+    uint64_t    tail_ingraph_step0        = 0;
+    uint64_t    captures_total            = 0;
+    uint64_t    launches_total            = 0;
+    int         seg8m_captured            = 0;
+    uint64_t    seg8m_launches            = 0;
+    int         single_gdp_captured       = 0;
+    uint64_t    single_gdp_launches       = 0;
+    int         v4_pair_captured          = 0;
+    uint64_t    v4_pair_launches          = 0;
+    int         dsa_pre_captured          = 0;
+    uint64_t    dsa_pre_launches          = 0;
+    int         dsa_mid_moe_captured      = 0;
+    uint64_t    dsa_mid_moe_launches      = 0;
+    int         dsa_post_captured         = 0;
+    uint64_t    dsa_post_launches         = 0;
+    int         tail_captured             = 0;
+    uint64_t    tail_launches             = 0;
+};
 
 // ---------------------------------------------------------------------------
 // 2. Per-DSA-Block Pre-Pro7 / Post-Pro7 Segmented Graph Eligibility
@@ -303,8 +378,36 @@ struct V4SegDsaPreGraphKey {
     const void* streams_ptr           = nullptr;
     const void* streams_hi_ptr        = nullptr;
     const void* streams_lo_ptr        = nullptr;
+    // Wave-111C: in-graph pinned D2H staging of Q / IdxQ / W
+    bool        in_graph_d2h          = false;
+    const void* pro7_q_dst            = nullptr;
+    const void* pro7_qi_dst           = nullptr;
+    const void* pro7_w_dst            = nullptr;
 
     bool operator==(const V4SegDsaPreGraphKey&) const = default;
+};
+
+struct V4SegDsaMidMoeGraphKey {
+    int         block_idx             = -1;
+    int         M                     = 0;
+    bool        save_spec_hist        = false;
+    bool        in_v4_micro_m2        = false;
+    int         v4_ffn_override       = 0;
+    int         v4_speed_pair_slot    = -1;
+    int         v4_speed_role         = 0;
+    bool        v4_zero_copy_z1r1     = false;
+    bool        v4_lc_use_silu        = false;
+    bool        v4_w80_fused          = false;
+    bool        v4_w84_fused_m4       = false;
+    bool        v4_bridges_multicta   = false;
+    int         v4_pair_mall_cache    = 0;
+    bool        moe_w2_epilogue       = false;
+    int         lora_variant          = 0;
+    bool        has_think_ptr         = false;
+    uint64_t    v4_class_hi           = 0;
+    uint64_t    v4_class_lo           = 0;
+
+    bool operator==(const V4SegDsaMidMoeGraphKey&) const = default;
 };
 
 struct V4SegDsaPostGraphKey {
@@ -338,6 +441,10 @@ struct V4SegDsaPostGraphKey {
     const void* streams_ptr           = nullptr;
     const void* streams_hi_ptr        = nullptr;
     const void* streams_lo_ptr        = nullptr;
+    // Wave-111C: Post-Pro7-Light (Mid-MoE overlapped) + in-graph pinned H2D of O
+    bool        moe_overlapped        = false;
+    bool        in_graph_h2d          = false;
+    const void* pro7_o_src            = nullptr;
 
     bool operator==(const V4SegDsaPostGraphKey&) const = default;
 };
@@ -361,6 +468,27 @@ struct V4SegTailGraphKey {
     bool        has_vocab_ema         = false;
     uint64_t    v4_class_hi           = 0;
     uint64_t    v4_class_lo           = 0;
+    // Wave-111C: full in-graph sampled/greedy commit + MTP KV + DeltaLog + Step-0 MTP draft
+    int         mtp_mode              = 0; // 0=plain, 1=mtp_kv, 2=greedy_commit, 5=sampled_commit_ring
+    bool        deltalog_active       = false;
+    bool        ingraph_nowait        = false;
+    bool        dice_quota            = false;
+    float       sample_temp           = 0.0f;
+    int         sample_top_k          = 0;
+    float       sample_top_p          = 0.0f;
+    float       sample_min_p          = 0.0f;
+    bool        ingraph_step0         = false;
+    bool        step0_use_sl          = false;
+    bool        step0_dice_16k        = false;
+    bool        step0_dice_dh16_fix   = false;
+    bool        step0_dice_next_seed  = false;
+    bool        step0_mask_reserved   = false;
+    bool        step0_nowait_dh16     = false;
+    int32_t     step0_banned_tok      = -1;
+    int32_t     step0_banned_tok2     = -1;
+    int         step0_regime          = -1;
+    int         lora_variant          = 0;
+    bool        has_think_ptr         = false;
 
     bool operator==(const V4SegTailGraphKey&) const = default;
 };

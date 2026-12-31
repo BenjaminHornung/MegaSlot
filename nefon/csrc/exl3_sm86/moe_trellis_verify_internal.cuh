@@ -4,6 +4,7 @@
 #include "env_compat.hpp"
 #include "exl3_splitk_pipe_policy.hpp"
 #include "m56_fast_path.hpp"
+#include "nemochonk_w111_b4_turbo.hpp"
 #include "graph_any_order.hpp"
 #include "lora_rows.cuh"
 #include "wide_res_rows.cuh"
@@ -1902,6 +1903,11 @@ static constexpr int EXL3_MAX_DECODE_M = 16;
 static constexpr int EXL3_MAX_DECODE_M = 8;
 #endif
 
+static inline int exl3_b4_splitk_max_m() noexcept {
+    return hf::nemochonk::w111::b4_exl3_splitk_max_m(
+        EXL3_MAX_DECODE_M, hf::nemochonk::w111::b4_m16_splitk_enabled());
+}
+
 // Pick largest divisor of k_blocks (= K/128) <= max_kg that reaches target_ctas (for exact 128-aligned LDS slices!)
 static inline int pick_exl3_kblk_divisor(
     int base_ctas, int k_blocks, int target_ctas, int max_kg, bool no_overshoot = false
@@ -1919,14 +1925,17 @@ static inline int pick_exl3_kblk_divisor(
     return best_le;
 }
 
-// W64-CliffB: For M >= 5, if k_grid leaves slice_K > smem_cap (e.g. K=8192, k_grid=2 -> 40..64 KiB),
-// bump k_grid to the smallest exact divisor of k_blocks within max_kg that fits smem_cap.
+// W64-CliffB / W111-A: For M >= 5, if k_grid leaves slice_K > smem_cap (e.g. K=8192, k_grid=2 -> 40..64 KiB,
+// or M=12 Dense FFN w1 with k_grid=1 -> 72 KiB), bump k_grid to the smallest exact divisor of k_blocks
+// within max_kg that fits smem_cap.
 static inline int exl3_bump_kgrid_for_smem(
     int k_grid, int k_blocks, int M, int max_kg, size_t smem_cap
 ) {
-    if (M < 5 || k_grid <= 1 || k_blocks <= 1) return k_grid;
+    if (M < 5 || k_blocks <= 1) return k_grid;
+    if (k_grid <= 1 && M <= 8) return k_grid;
+    const int start_d = (k_grid < 1) ? 1 : k_grid;
     const int cap = std::min(k_blocks, max_kg);
-    for (int d = k_grid; d <= cap; ++d) {
+    for (int d = start_d; d <= cap; ++d) {
         if (k_blocks % d != 0) continue;
         const size_t sx = static_cast<size_t>(M) * static_cast<size_t>((k_blocks / d) << 7) * sizeof(half);
         if (sx <= smem_cap) return d;

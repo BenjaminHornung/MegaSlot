@@ -1,4 +1,5 @@
 #include "nemochonk_http_server.hpp"
+#include "nemochonk_w111_b4_turbo.hpp"
 #include "env_compat.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
@@ -4662,14 +4663,6 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             engine_.runtime_lora_hot_resident(params.lora_adapter) &&
             engine_.runtime_lora_hot_resident(cur_lora.name);
         if (shared_lora_cohort_on) {
-            // Fail closed to solo if the request needs a different LoRA adapter than what is
-            // currently loaded on the GPU (never swap GPU LoRA weights mid-batch!).
-            if (!params.lora_adapter.empty() && !mixed_resident_lora &&
-                (params.lora_adapter != cur_lora.name ||
-                 (params.lora_phase_override >= 0 &&
-                  params.lora_phase_override != static_cast<int>(cur_lora.phase)))) {
-                return reject("divergent_lora_stack");
-            }
             std::shared_ptr<HeteroBatchRunner> cur_r;
             {
                 std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
@@ -4677,6 +4670,25 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
             }
             if (cur_r) {
                 cur_r->active_lora_cohort_snapshot(cohort_locked, cohort_stack_id);
+            }
+            // Wave-111 Track A: allow idle "" -> hot-resident adapter cohort admission (0 us hot-pool
+            // pointer swap on first prefill under engine lease) while remaining strictly fail-closed
+            // ("divergent_lora_stack") whenever a live cohort is locked to a different stack_id!
+            hf::nemochonk::w111::IdleLoraCohortAdmissionInput adm_in{};
+            adm_in.req_adapter = params.lora_adapter;
+            adm_in.cur_gpu_adapter = cur_lora.name;
+            adm_in.req_phase_override = params.lora_phase_override;
+            adm_in.cur_gpu_phase = static_cast<int>(cur_lora.phase);
+            adm_in.req_stack_id = req_lora_stack_id;
+            adm_in.cohort_locked = cohort_locked;
+            adm_in.cohort_stack_id = cohort_stack_id;
+            adm_in.req_hot_resident = !params.lora_adapter.empty() &&
+                                      engine_.runtime_lora_hot_resident(params.lora_adapter);
+            adm_in.shared_lora_cohort_on = shared_lora_cohort_on;
+            adm_in.mixed_resident_lora = mixed_resident_lora;
+            const auto adm = hf::nemochonk::w111::resolve_idle_lora_cohort_admission(adm_in);
+            if (!adm.allow) {
+                return reject(adm.reject_reason);
             }
         }
         const bool lora_blocks = engine_.has_slot0() || engine_.has_slot1() || !cur_lora.name.empty();
@@ -12493,6 +12505,7 @@ void NemoChonkHttpServer::run() {
         const auto tw_st = tool_wait_status();
         const auto vs = engine_.vision_status();
         const auto pro7_stats = engine_.pro7_dual_gpu_stats();
+        const auto v4_seg_tel = engine_.v4_seg_graph_telemetry();
         return {
             {"status", "ok"},
             {"engine", "nemochonk"},
@@ -12518,6 +12531,22 @@ void NemoChonkHttpServer::run() {
             // Wave-110 Track D: live proof whether solo decode inside B=4 actually runs on the VRAM KV mirror.
             {"kv_mirror_active", engine_.kv_mirror_active()},
             {"kv_mirror_step_blocker", engine_.kv_mirror_step_blocker()},
+            // Wave-111C: live proof of V4 Segmented XTX HIP Graphs + Mid-MoE || Pro VII overlap + In-Graph Tail.
+            {"v4_seg_graphs_enabled", v4_seg_tel.v4_seg_enabled},
+            {"v4_seg_moe_overlap_enabled", v4_seg_tel.moe_overlap_enabled},
+            {"v4_seg_tail_ingraph_enabled", v4_seg_tel.tail_ingraph_enabled},
+            {"v4_seg_in_graph_staging_enabled", v4_seg_tel.in_graph_staging_enabled},
+            {"v4_seg_graph_hits", v4_seg_tel.hits},
+            {"v4_seg_graph_misses", v4_seg_tel.misses},
+            {"v4_seg_graph_last_reject_reason", v4_seg_tel.last_reject_reason ? v4_seg_tel.last_reject_reason : "none"},
+            {"v4_seg_dsa_hits", v4_seg_tel.dsa_hits},
+            {"v4_seg_dsa_misses", v4_seg_tel.dsa_misses},
+            {"v4_seg_dsa_last_reject_reason", v4_seg_tel.dsa_last_reject_reason ? v4_seg_tel.dsa_last_reject_reason : "none"},
+            {"v4_seg_moe_overlap_launches", v4_seg_tel.moe_overlap_launches},
+            {"v4_seg_tail_ingraph_commits", v4_seg_tel.tail_ingraph_commits},
+            {"v4_seg_tail_ingraph_step0", v4_seg_tel.tail_ingraph_step0},
+            {"v4_seg_graph_captures_total", v4_seg_tel.captures_total},
+            {"v4_seg_graph_launches_total", v4_seg_tel.launches_total},
             {"v4_allow_macro", engine_.v4_allow_macro()},
             {"v4_macro_rtr_ro_enabled", engine_.v4_macro_rtr_ro_enabled()},
             {"v4_macro_rtr_ro_active", engine_.v4_macro_rtr_ro_active()},

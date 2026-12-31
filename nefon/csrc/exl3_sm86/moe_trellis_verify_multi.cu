@@ -2363,7 +2363,7 @@ void launch_exl3_multi_linear_f32(
 ) {
     if (spec.count <= 0 || M <= 0) return;
     auto align256 = [](size_t n) noexcept -> size_t { return (n + 255ULL) & ~255ULL; };
-    if (M > 8) {
+    if (M > exl3_b4_splitk_max_m()) {
         const int K = spec.w[0]->in_features;
         bool same_k = (spec.count <= 4);
         for (int i = 1; i < spec.count; ++i) {
@@ -2687,7 +2687,7 @@ void launch_exl3_multi_linear_f32(
             if ((args.out_n[i] & 127) != 0) { all_n_128 = false; break; }
         }
         const bool gdp_kg_eligible =
-            fused_reduce && env_multi_target <= 0 && env_multi_kg2 > 0 &&
+            fused_reduce && env_multi_target <= 0 && env_multi_kg2 > 0 && M <= 8 &&
             cum_blk128 == 144 && all_n_128 && (k_blocks % 2) == 0;
         const int w86_mode = exl3_multi_w86_opt_mode();
         const bool gdp_w86_kg8_eligible =

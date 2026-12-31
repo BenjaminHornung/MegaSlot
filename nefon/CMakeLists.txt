@@ -1973,6 +1973,22 @@ if(BUILD_TESTING)
         target_link_libraries(test_w110_b4_spec_collapse_cpu PRIVATE CUDA::cudart)
     endif()
     add_test(NAME test_w110_b4_spec_collapse_cpu COMMAND test_w110_b4_spec_collapse_cpu)
+
+    # CPU-only: Wave-111 Track A B=4 54.2ms -> <20ms Turbo Suite (M<=16 Split-K, graph narrowing,
+    # per-row in-graph nowait_bias, parallel GDP-H3 + V4 READ_ONLY_GHOST parity oracle, DIG MQA
+    # parallel dispatch, idle ""->slot3a cohort admission, B=4 SpecDepth, LM-Head BM=12 argmax).
+    add_executable(test_w111_a_b4_400_turbo_cpu tests/test_w111_a_b4_400_turbo_cpu.cpp)
+    target_include_directories(test_w111_a_b4_400_turbo_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w111_a_b4_400_turbo_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w111_a_b4_400_turbo_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w111_a_b4_400_turbo_cpu PRIVATE hip::host pthread)
+    else()
+        target_link_libraries(test_w111_a_b4_400_turbo_cpu PRIVATE CUDA::cudart pthread)
+    endif()
+    add_test(NAME test_w111_a_b4_400_turbo_cpu COMMAND test_w111_a_b4_400_turbo_cpu)
     # CPU-only: Wave-82 Track B1 W49A 8M + Hot-VRAM + B=2..4 non-slab multi-slot engine route & VRAM reserve.
     add_executable(test_w82_b24_w49a_engine_cpu tests/test_w82_b24_w49a_engine_cpu.cpp)
     target_include_directories(test_w82_b24_w49a_engine_cpu PRIVATE

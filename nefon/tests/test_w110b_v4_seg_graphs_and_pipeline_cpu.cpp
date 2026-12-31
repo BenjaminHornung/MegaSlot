@@ -141,10 +141,13 @@ void test_v4_seg_graphs_planner() {
         check_reject([](auto& i) { i.prof_this_chunk = true; });
         check_reject([](auto& i) { i.mflashkv_enabled = true; i.mflashkv_async_lookahead = false; });
         check_reject([](auto& i) { i.eg_looper_enabled = true; });
-        check_reject([](auto& i) { i.gdp_spectral_anchor_armed = true; });
+        // Wave-111C: under v4_seg_graphs_enabled=true, spectral_anchor (fixed device ptrs) and
+        // cancel_check (polled between every segment/pair boundary) stay eligible; legacy rollback
+        // (v4_seg_graphs_enabled=false, v4_loop_enabled=false) still rejects both.
+        check_reject([](auto& i) { i.v4_loop_enabled = false; i.v4_seg_graphs_enabled = false; i.gdp_spectral_anchor_armed = true; });
         check_reject([](auto& i) { i.dsa_cycle_span_mask_armed = true; });
         check_reject([](auto& i) { i.dsa_tool_tombstone_armed = true; });
-        check_reject([](auto& i) { i.has_cancel_check = true; });
+        check_reject([](auto& i) { i.v4_loop_enabled = false; i.v4_seg_graphs_enabled = false; i.has_cancel_check = true; });
         check_reject([](auto& i) { i.active_tree_verify = true; });
         check_reject([](auto& i) { i.has_mm_overrides = true; });
         check_reject([](auto& i) { i.in_v4_macro_r2 = true; }); // macro r=2 dynamic escape -> fail closed!
@@ -787,18 +790,166 @@ void test_step0_empty_eos_effort_none_think_suppression() {
 }
 
 // ============================================================================
-// (d) Settings Registry Registration Parity
+// (d) Settings Registry Registration Parity (W110-B + W111-C)
 // ============================================================================
 void test_settings_registry_w110b() {
-    const auto* seg = hf::settings::find_spec("NEFON_V4_SEGMENT_GRAPHS");
-    CHECK(seg != nullptr);
-    if (seg) {
-        CHECK(std::string_view(seg->default_value) == "1");
+    for (const char* name : {
+             "NEFON_V4_SEGMENT_GRAPHS",
+             "NEFON_PRO7_PIPELINE_APPEND_QUERY",
+             "NEFON_V4_SEG_MOE_PRO7_OVERLAP",
+             "NEFON_V4_SEG_TAIL_INGRAPH_COMMIT",
+             "NEFON_V4_SEG_IN_GRAPH_STAGING"}) {
+        const auto* sp = hf::settings::find_spec(name);
+        CHECK(sp != nullptr);
+        if (sp) {
+            CHECK(std::string_view(sp->default_value) == "1");
+        }
     }
-    const auto* pipe = hf::settings::find_spec("NEFON_PRO7_PIPELINE_APPEND_QUERY");
-    CHECK(pipe != nullptr);
-    if (pipe) {
-        CHECK(std::string_view(pipe->default_value) == "1");
+}
+
+// ============================================================================
+// (e) Wave-111C: 411K Real-HTTP Eligibility, Mid-MoE || Pro VII Overlap,
+//     In-Graph Tail Keys, SpecDepth Coexistence, & /health Telemetry Snapshot
+// ============================================================================
+void test_w111c_411k_pro7_xtx_seg_graph_fixes() {
+    using namespace hf::nemochonk::w110b_v4_seg;
+
+    // 1. Real-HTTP 411,199-token effort=max decode/verify eligibility (even with cancel lambda
+    //    or 64-step spectral-anchor pulse armed!)
+    {
+        V4SegGraphEligibilityInput in{};
+        in.seg8m_graphs_enabled = true;
+        in.v4_seg_graphs_enabled = true;
+        in.pageable_8m_runtime_active = true;
+        in.pro7_remote = true;
+        in.v4_loop_enabled = true;
+        in.save_spec_hist = true;
+        in.moe_trunk_gpu_direct = true;
+        in.has_cancel_check = true;
+        in.gdp_spectral_anchor_armed = true;
+        in.M = 4;
+        in.verify_buf_rows = 4;
+        in.v4_scratch_rows = 256;
+        const auto r = evaluate_v4_seg_graphs_eligible(in);
+        CHECK(r.eligible);
+        CHECK(std::string_view(r.reason) == "ok");
+
+        // SpecDepth Easy_1x1_M4 vs Med_3x1_M4 schedule parity (40/40 blocks graphed, 0 eager!)
+        const auto easy_plan = build_v4_seg_block_plan(in, /*v4_active_here=*/false, 1, /*dsa_pro7_graphed=*/true);
+        const auto med_plan  = build_v4_seg_block_plan(in, /*v4_active_here=*/true,  3, /*dsa_pro7_graphed=*/true);
+        CHECK(easy_plan.total_blocks_covered == 40 && easy_plan.eager_blocks == 0);
+        CHECK(easy_plan.gdp_blocks_graphed == 32 && easy_plan.dsa_passes_graphed == 8);
+        CHECK(med_plan.total_blocks_covered == 40 && med_plan.eager_blocks == 0);
+        CHECK(med_plan.gdp_blocks_graphed == 48 && med_plan.dsa_passes_graphed == 24);
+
+        // Switching between Easy_1x1_M4 and Med_3x1_M4 does NOT invalidate seg8m caches
+        V4SegInvalidationSnapshot s_easy{};
+        s_easy.lora_variant = 0; s_easy.v4_class_hi = 0x1234; s_easy.hot_vram_tier_active = false;
+        V4SegInvalidationSnapshot s_med = s_easy;
+        CHECK(!v4_seg_graphs_need_invalidation(s_easy, s_med));
+    }
+
+    // 2. Dual-GPU Mid-MoE || Pro VII Async Hardware Overlap eligibility (fail-closed)
+    {
+        auto make_ov = []() {
+            V4SegMoeOverlapEligibilityInput in{};
+            in.overlap_enabled = true;
+            in.is_moe = true;
+            in.v4_skip_ffn = false;
+            in.need_routed_finish = true;
+            in.v4_speed_lc_m2 = false;
+            in.pro7_hot_end = 0;
+            in.has_ev_q_ready = true;
+            in.stream_capturing = false;
+            in.moe_trunk_gpu_direct = true;
+            return in;
+        };
+        // m=1 full 512E MoE overlap eligible
+        CHECK(evaluate_v4_seg_moe_overlap_eligible(make_ov()).eligible);
+        // m=2,3 LC-dMoE overlap eligible
+        {
+            auto in = make_ov();
+            in.need_routed_finish = false;
+            in.v4_speed_lc_m2 = true;
+            CHECK(evaluate_v4_seg_moe_overlap_eligible(in).eligible);
+        }
+        // Fail-closed rejection cases
+        auto check_ov_reject = [&](auto mutate, std::string_view expected_reason) {
+            auto in = make_ov();
+            mutate(in);
+            const auto r = evaluate_v4_seg_moe_overlap_eligible(in);
+            CHECK(!r.eligible);
+            CHECK(std::string_view(r.reason) == expected_reason);
+        };
+        check_ov_reject([](auto& i) { i.overlap_enabled = false; }, "overlap_disabled");
+        check_ov_reject([](auto& i) { i.is_moe = false; }, "not_moe");
+        check_ov_reject([](auto& i) { i.v4_skip_ffn = true; }, "skip_ffn");
+        check_ov_reject([](auto& i) { i.need_routed_finish = false; i.v4_speed_lc_m2 = false; }, "no_routed_work");
+        check_ov_reject([](auto& i) { i.pro7_hot_end = 131072; }, "hot_prefix_merge_active");
+        check_ov_reject([](auto& i) { i.has_ev_q_ready = false; }, "no_event");
+        check_ov_reject([](auto& i) { i.stream_capturing = true; }, "stream_capturing");
+        check_ov_reject([](auto& i) { i.moe_trunk_gpu_direct = false; }, "moe_not_gpu_direct");
+    }
+
+    // 3. Structural key differentiation for W111-C Pre/Mid-MoE/Post/Tail caches
+    {
+        V4SegDsaPreGraphKey pre1{};
+        pre1.block_idx = 3; pre1.M = 4; pre1.in_graph_d2h = true;
+        pre1.pro7_q_dst = reinterpret_cast<const void*>(0x1000);
+        V4SegDsaPreGraphKey pre2 = pre1;
+        CHECK(pre1 == pre2);
+        pre2.in_graph_d2h = false;
+        CHECK(!(pre1 == pre2));
+        pre2 = pre1; pre2.pro7_q_dst = reinterpret_cast<const void*>(0x2000);
+        CHECK(!(pre1 == pre2));
+
+        V4SegDsaMidMoeGraphKey mid1{};
+        mid1.block_idx = 3; mid1.M = 4; mid1.v4_speed_role = 1; mid1.v4_w80_fused = true;
+        V4SegDsaMidMoeGraphKey mid2 = mid1;
+        CHECK(mid1 == mid2);
+        mid2.v4_speed_role = 2;
+        CHECK(!(mid1 == mid2));
+        mid2 = mid1; mid2.lora_variant = 1;
+        CHECK(!(mid1 == mid2));
+
+        V4SegDsaPostGraphKey post1{};
+        post1.block_idx = 3; post1.M = 4; post1.moe_overlapped = true; post1.in_graph_h2d = true;
+        post1.pro7_o_src = reinterpret_cast<const void*>(0x3000);
+        V4SegDsaPostGraphKey post2 = post1;
+        CHECK(post1 == post2);
+        post2.moe_overlapped = false;
+        CHECK(!(post1 == post2));
+        post2 = post1; post2.in_graph_h2d = false;
+        CHECK(!(post1 == post2));
+
+        V4SegTailGraphKey tail1{};
+        tail1.M = 4; tail1.n_out = 4; tail1.mtp_mode = 5; tail1.deltalog_active = true;
+        tail1.ingraph_nowait = true; tail1.ingraph_step0 = true; tail1.step0_regime = 0x13;
+        tail1.sample_temp = 0.6f; tail1.lora_variant = 1;
+        V4SegTailGraphKey tail2 = tail1;
+        CHECK(tail1 == tail2);
+        tail2.mtp_mode = 2;
+        CHECK(!(tail1 == tail2));
+        tail2 = tail1; tail2.ingraph_step0 = false;
+        CHECK(!(tail1 == tail2));
+        tail2 = tail1; tail2.step0_regime = 0x23;
+        CHECK(!(tail1 == tail2));
+        tail2 = tail1; tail2.sample_temp = 0.8f;
+        CHECK(!(tail1 == tail2));
+        tail2 = tail1; tail2.ingraph_nowait = false;
+        CHECK(!(tail1 == tail2));
+    }
+
+    // 4. /health Telemetry Snapshot invariants
+    {
+        V4SegTelemetrySnapshot tel{};
+        CHECK(!tel.v4_seg_enabled);
+        CHECK(tel.hits == 0 && tel.misses == 0);
+        CHECK(std::string_view(tel.last_reject_reason) == "none");
+        CHECK(std::string_view(tel.dsa_last_reject_reason) == "none");
+        CHECK(tel.moe_overlap_launches == 0);
+        CHECK(tel.tail_ingraph_commits == 0 && tel.tail_ingraph_step0 == 0);
+        CHECK(tel.captures_total == 0 && tel.launches_total == 0);
     }
 }
 
@@ -809,6 +960,7 @@ int main() {
     test_pipelined_append_query_loopback();
     test_step0_empty_eos_effort_none_think_suppression();
     test_settings_registry_w110b();
-    std::printf("[W110-B CPU ASan+UBSan] passed=%d failed=%d\n", g_pass, g_fail);
+    test_w111c_411k_pro7_xtx_seg_graph_fixes();
+    std::printf("[W110-B + W111-C CPU ASan+UBSan] passed=%d failed=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

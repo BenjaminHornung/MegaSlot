@@ -650,17 +650,21 @@ void launch_exl3_linear_decode_with_partials(
         const char* s = hf::env::get("NEFON_V4_W84_FUSED_M4");
         return s && s[0] && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
     }();
+    const int b4_sk_max_m = exl3_b4_splitk_max_m();
     const bool w84_routed_up_fuse =
-        w84_fused_m4 && M >= 4 && M <= 6 && w.in_features == 768 && w.out_features == 3072;
-    if (k_grid > 1 && out_fp32 && M <= 8 && (any_order::lora_tail_enabled() || w84_routed_up_fuse) && (w.in_features & 127) == 0 && (w.out_features & 127) == 0 &&
+        w84_fused_m4 && M >= 4 && M <= b4_sk_max_m && w.in_features == 768 && w.out_features == 3072;
+    if (k_grid > 1 && out_fp32 && M <= b4_sk_max_m && (any_order::lora_tail_enabled() || w84_routed_up_fuse) && (w.in_features & 127) == 0 && (w.out_features & 127) == 0 &&
         ((w.in_features >> 7) % k_grid) == 0 && n_blocks128 <= EXL3_SPLITK_MAX_BLK128) {
         const size_t smem = exl3_opt1_smem_x(M, w.in_features / k_grid, 8, true, k_grid);
-        const Exl3VerifyFfnW2Args a{w, const_cast<half*>(x_rot), partials_buf, y_f32, w.in_features, w.out_features, dim3(n_blocks128, k_grid), smem,
-                                    k_grid, 8, M, nt, /*fused_reduce=*/true, use_hip_dot2, d_early_stop, exl3_splitk_bank_for_stream(stream), stream,
-                                    /*sum_in_order=*/true};
-        exl3_dispatch_bits_verify(w.bits, [&]<int B>() { submit_exl3_ffn_w2<B>(a); });
-        HF_CUDA_CHECK(cudaPeekAtLastError());
-        return;
+        const size_t smem_cap_sk = exl3_splitk_lds_smem_cap(M, use_hip_dot2 && M <= 8);
+        if (smem <= smem_cap_sk) {
+            const Exl3VerifyFfnW2Args a{w, const_cast<half*>(x_rot), partials_buf, y_f32, w.in_features, w.out_features, dim3(n_blocks128, k_grid), smem,
+                                        k_grid, 8, M, nt, /*fused_reduce=*/true, (use_hip_dot2 && M <= 8), d_early_stop, exl3_splitk_bank_for_stream(stream), stream,
+                                        /*sum_in_order=*/true};
+            exl3_dispatch_bits_verify(w.bits, [&]<int B>() { submit_exl3_ffn_w2<B>(a); });
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            return;
+        }
     }
 
     if (k_grid == 1) {
@@ -1148,7 +1152,7 @@ void exl3_rmsnorm_splitk_f32_lds_kernel(
     if (n_tile >= n_tiles_total) return;
 
     __shared__ float s_red[NW_CTA];
-    __shared__ float s_inv_rms[8];
+    __shared__ float s_inv_rms[EXL3_MAX_DECODE_M];
     const int m_cnt = M_EQ_1 ? 1 : M;
     for (int m = 0; m < m_cnt; ++m) {
         const float* src = x_in_f32 + static_cast<size_t>(m) * K;
@@ -1498,7 +1502,7 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
     const int32_t* d_early_stop = nullptr
 ) {
     if (!x_in_f32 || !norm_w_f32 || !w.trellis || !w.suh || !w.svh || !y_f32) return false;
-    if (M <= 0 || M > 8 || M > EXL3_MAX_DECODE_M) return false;
+    if (M <= 0 || M > exl3_b4_splitk_max_m() || M > EXL3_MAX_DECODE_M) return false;
     const int K = w.in_features;
     const int N = w.out_features;
     if (K <= 0 || (K & 127) != 0 || K > 4096) return false;
@@ -1555,6 +1559,8 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
             env_routed_up_kg <= max_kg_mem && (k_blocks % env_routed_up_kg) == 0) {
             k_grid = env_routed_up_kg;
         }
+        k_grid = exl3_bump_kgrid_for_smem(
+            k_grid, k_blocks, M, std::min(32, max_kg_mem), smem_cap);
         const int slice_K = (k_blocks / k_grid) << 7;
         const size_t smem_x = exl3_opt1_smem_x(M, slice_K, 8, true, k_grid);
         if (k_grid > 1 && smem_x <= smem_cap) {
@@ -1667,7 +1673,7 @@ void exl3_verify_prerotated_budget(
     int y_row_stride,
     const int32_t* d_early_stop
 ) {
-    if (M > 8) {
+    if (M > exl3_b4_splitk_max_m() || (y_row_stride != 0 && y_row_stride != w.out_features)) {
         launch_exl3_linear_prefill_budget(
             x_rot, scratch, explicit_scratch_bytes, w, y_f32, y_f16, M, stream, true, y_row_stride);
         return;
@@ -1781,7 +1787,8 @@ void launch_exl3_ffn_clamped_relu2_f32(
     const int max_kg1 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * FF)));
     const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
     const size_t ffn_smem_cap = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
-    const int kg1 = exl3_pick_fused_sk_kgrid(base1, kb1, M, fused_reduce, max_kg1, env_ffn_target, nw1, ffn_smem_cap, w1.bits);
+    int kg1 = exl3_pick_fused_sk_kgrid(base1, kb1, M, fused_reduce, max_kg1, env_ffn_target, nw1, ffn_smem_cap, w1.bits);
+    kg1 = exl3_bump_kgrid_for_smem(kg1, kb1, M, std::min(32, max_kg1), ffn_smem_cap);
     const size_t smem1 = exl3_opt1_smem_x(M, (kb1 / kg1) << 7, nw1, fused_reduce, kg1);
     dim3 g1(base1, kg1);
     const int done_bank = exl3_splitk_bank_for_stream(stream);
@@ -1802,7 +1809,8 @@ void launch_exl3_ffn_clamped_relu2_f32(
     const int nw2 = fused_reduce ? ((M >= 2 && M <= 8 && exl3_m4_nw4_enabled() && blk2 <= 36) ? 4 : 8) : 4;
     const int base2 = (N2 >> 4) / nw2;
     const int max_kg2 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * N2)));
-    const int kg2 = exl3_pick_fused_sk_kgrid(base2, kb2, M, fused_reduce, max_kg2, env_ffn_target, nw2, ffn_smem_cap, w2.bits);
+    int kg2 = exl3_pick_fused_sk_kgrid(base2, kb2, M, fused_reduce, max_kg2, env_ffn_target, nw2, ffn_smem_cap, w2.bits);
+    kg2 = exl3_bump_kgrid_for_smem(kg2, kb2, M, std::min(32, max_kg2), ffn_smem_cap);
     const size_t smem2 = exl3_opt1_smem_x(M, (kb2 / kg2) << 7, nw2, fused_reduce, kg2);
     dim3 g2(base2, kg2);
     const Exl3VerifyFfnW2Args args_ffn_w2{w2, a1_rot, partials, y_f32, FF, N2, g2, smem2, kg2, nw2, M, nt, fused_reduce, use_hip_dot2, d_early_stop, done_bank, stream};

@@ -11,6 +11,7 @@
 // levels (plan_levels) and captured a second time in that order. The arguments come from the first graph's nodes, which
 // own a copy of them. Anything unusual (event, host function, unknown node) keeps the first graph.
 #include "graph_any_order.hpp"
+#include "nemochonk_w111_b4_turbo.hpp"
 
 #if defined(NEFON_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
 
@@ -313,7 +314,10 @@ void before_other_command(hipStream_t s, const Recorded* what = nullptr) {
 // Captures the kernels of `g` again in level order. Returns nullptr if anything does not fit: the caller keeps `g`.
 hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& plan, size_t& fused, size_t& loras_fused) {
     size_t n = 0;
-    if (c.items.size() < 4 || hipGraphGetNodes(g, nullptr, &n) != hipSuccess || n != c.rec.size()) return nullptr;
+    // Wave-111C: lower threshold from 4 -> 2 so 2- and 3-kernel segmented V4/Pro7 graphs
+    // (e.g. 16x m=2,3 Pre-Pro7 routed_down + router_gate + dsa_wq, Mid-MoE, Post-Pro7-Light)
+    // still get NEFON_GRAPH_LEVEL_ORDER parallel scheduling & NEFON_GRAPH_TAIL_FUSION.
+    if (c.items.size() < 2 || hipGraphGetNodes(g, nullptr, &n) != hipSuccess || n != c.rec.size()) return nullptr;
     std::vector<hipGraphNode_t> nodes(n);
     if (hipGraphGetNodes(g, nodes.data(), &n) != hipSuccess || n != c.rec.size()) return nullptr;
     struct Item { const Recorded* r; hipKernelNodeParams p; };
@@ -706,7 +710,8 @@ hipError_t __wrap_hipLaunchKernel(const void* fn, dim3 grid, dim3 block, void** 
             Capture& c = *it->second;
             const Known& kernel = known_kernel(fn, s);
             const Signature& sig = kernel.sig;
-            const bool known = collect_accesses(sig, args, resolve, c.acc, w363_known(), kernel.demangled, mtp_known(), trunk_scratch_narrow());
+            const int max_narrow_m = hf::nemochonk::w111::b4_m16_splitk_enabled() ? hf::nemochonk::w111::kB4TurboMaxM : 8;
+            const bool known = collect_accesses(sig, args, resolve, c.acc, w363_known(), kernel.demangled, mtp_known(), trunk_scratch_narrow(), max_narrow_m);
             const int own_bank = sig.bank_arg >= 0 ? *static_cast<const int*>(args[sig.bank_arg]) : 0;
             elide = c.group.admit(c.acc, known);
             int chosen_bank = own_bank;

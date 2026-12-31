@@ -814,6 +814,43 @@ void launch_gdp_decode_fused_h3(
     float* d_hola_psi_partials = nullptr,
     const GdpSpectralAnchorArgs* spectral_anchor = nullptr);
 
+// Wave-111 Track A: Parallel dim3(H_V, B) single-launch Full GDP-H3 kernel for B=1..4 multi-slot
+// decode/verify (96 CTAs @ B=4 = 1 CTA/CU, fuses PrepareQK + Recurrence + z_gate/RMSNorm) AND
+// exact B=4 V4 READ_ONLY_GHOST reusing canonical m=1 pre-state + deltas (0 B extra VRAM).
+bool launch_gdp_decode_fused_h3_batch_parallel(
+    const float* qkv_raw_f32,
+    const float* conv_w_f32,
+    float* conv_state_f32,
+    const float* decay_raw,
+    const float* beta_raw,
+    const float* a_log,
+    const float* dt_bias,
+    bool has_lower_bound,
+    float lower_bound,
+    float decay_shift,
+    float* ssm_state_f32,
+    float* out_f32,
+    int B, int M, int H_QK, int H_V, int DK, int DV, int num_householder, int conv_k,
+    size_t conv_slot_stride,
+    size_t ssm_slot_stride,
+    const int32_t* d_slot_ids,
+    const int32_t* d_row_off,
+    cudaStream_t stream,
+    const float* z_gate_f32 = nullptr,
+    const float* o_norm_w = nullptr,
+    float norm_eps = 1e-5f,
+    float gdp_cder_ratio = 1.0f,
+    const BatchGdpDeltaOut* batch_delta = nullptr,
+    bool read_only_ghost = false,
+    float* pre_conv_dst = nullptr,
+    float* pre_ssm_dst = nullptr,
+    const float* pre_conv_src = nullptr,
+    const float* pre_ssm_src = nullptr,
+    size_t pre_conv_slot_stride = 0,
+    size_t pre_ssm_slot_stride = 0,
+    const BatchGdpDeltaOut* v4_m0_delta = nullptr,
+    const int32_t* d_early_stop = nullptr);
+
 // Wave-58 / Opus #16/#17/#18 / W59D / W65B: strictly read-only R=3..8 Householder ghost readout (M = 1..8).
 // W65B P0 fix (true base_state_ghost):
 //   - Row m == 0 loads Pass-1's exact pre-batch snapshot (C_before(0), S_before(0)) from (d_pre_conv_in, d_pre_ssm_in).
@@ -2616,6 +2653,18 @@ void launch_nemochonk_apply_static_bias(
     const int32_t* d_bias_ids,
     const int32_t* d_bias_count,
     const float* d_bias_strength,
+    int32_t banned_tok,
+    int32_t banned_tok2,
+    cudaStream_t stream);
+
+// Wave-111 Track A: HIP-Graph-capturable per-row static logit-bias kernel for mixed-slot
+// nowait_bias (e.g. 2x max [-1.0] + 2x persistent [0.0], or mixed [THINK]/Answer slots).
+void launch_nemochonk_apply_static_bias_per_row(
+    float* d_logits,
+    int M, int V,
+    const int32_t* d_bias_ids,
+    const int32_t* d_bias_count,
+    const float* d_row_strengths,
     int32_t banned_tok,
     int32_t banned_tok2,
     cudaStream_t stream);

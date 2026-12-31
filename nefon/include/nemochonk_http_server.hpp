@@ -10755,7 +10755,7 @@ public:
                     unlock_shared_lora_admits_.fetch_add(1u, std::memory_order_relaxed);
                 }
             }
-            if (backend_lora_guard_needed()) {
+            if (backend_lora_guard_needed() || (lora_guard_on && !req.lora_adapter.empty())) {
                 if (lora_phase_locked_ && lora_expect_think_ != req.start_in_think) {
                     if (cohort_admitted) lora_cohort_guard_.release_one();
                     return false;
@@ -11817,9 +11817,12 @@ private:
             return false;
         }
     }
-    // W110-C: mixed resident cohorts prefill each slot under its own cartridge (0 us pointer swap).
+    // W110-C / W111-A: mixed resident cohorts prefill each slot under its own cartridge (0 us pointer swap);
+    // shared-LoRA cohorts also perform the 0 us hot-pool swap on cold-start idle "" -> adapter admission!
     void select_prefill_lora(const ActiveSlot& s) {
-        if (!opt_.mixed_resident_lora) return;
+        const bool shared_swap =
+            (opt_.b4_allow_shared_lora || opt_.batch_hugepage_and_unlock) && !s.lora_adapter.empty();
+        if (!opt_.mixed_resident_lora && !shared_swap) return;
         if constexpr (requires { backend_.set_active_lora(std::string_view{}); }) {
             backend_.set_active_lora(s.lora_adapter);
         }

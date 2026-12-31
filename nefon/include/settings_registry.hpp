@@ -1071,6 +1071,12 @@ inline const std::vector<Spec>& registry() {
                         "Wave-31/49A: per-segment HIP graph capture/replay for contiguous GDP+MoE blocks between DSA layers on 8M pageable (default 1; 0=rollback)"),
         detail::mk_bool("NEFON_V4_SEGMENT_GRAPHS", "1",
                         "Wave-110B: per-segment XTX HIP graphs for V4 decode (M=1) and verify (M=2..8) across Pro VII >HOT and 8M pageable (non-pair GDP segments, V4 pair stages w/ fused c2_r3, Pre/Post-Pro7 DSA graphs, and LM-head tail; default 1 when NEFON_8M_SEGMENT_GRAPHS=1, 0=rollback)"),
+        detail::mk_bool("NEFON_V4_SEG_MOE_PRO7_OVERLAP", "1",
+                        "Wave-111C: async dual-GPU hardware overlap of Shortcut-MoE (512E MoE on m=1, LC-dMoE on m=2..3) on XTX while Pro VII executes Op 2 / Op 9 RPCs using cudaEventSynchronize on ev_pro7_q_ready_ instead of full stream drain (0 B VRAM, bit-exact; default 1 when NEFON_V4_SEGMENT_GRAPHS=1, 0=rollback)"),
+        detail::mk_bool("NEFON_V4_SEG_TAIL_INGRAPH_COMMIT", "1",
+                        "Wave-111C: fuse nowait_bias + GPU DICE/greedy sampler + batched DIG-MTP KV populate + DeltaLog-GDP3 commit + In-Graph Step-0 MTP draft directly into seg8m_tail_graph_cache_ for M=2..8 segmented verify (0 B VRAM; default 1 when NEFON_V4_SEGMENT_GRAPHS=1, 0=rollback)"),
+        detail::mk_bool("NEFON_V4_SEG_IN_GRAPH_STAGING", "1",
+                        "Wave-111C: capture pinned Q/IdxQ/W D2H inside Pre-Pro7, pinned O H2D inside Post-Pro7, and embed_lookup+wide_res_init_and_read inside seg8m[0] (eliminates 64 eager hipMemcpyAsync + 3 preamble launches/round; default 1 when NEFON_V4_SEGMENT_GRAPHS=1, 0=rollback)"),
         detail::mk_int("NEFON_8M_CPU_SPIN_US", "200", 0, 2000,
                        "Wave-49A: spin-wait window in microseconds for persistent 8M CPU MQA/gather worker pool before CV sleep (default 200, clamp [0, 2000])"),
         detail::mk_int("NEFON_8M_HOT_VRAM_TIER_TOKENS", "0", 0, 2097152,
@@ -2062,6 +2068,17 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-110 Track D: linear INT4 idx staging (328K prefill fix) + host GDP snapshot fallback for tool-peek / BP-CTC ----
         detail::mk_bool("NEFON_PREFILL_LINEAR_IDX_STAGE", "1",
                         "Wave-110 Track D: when 1 (default), above pageable_idx_bounce_rows_ (16 MiB / 72 B = 233,016 rows) stream the whole INT4 idx-K layer of each DSA indexer pass linearly via the existing 2 x 8 MiB pinned bounce ping-pong into d_scratch_bf16_ when full_bytes <= scratch (233K..1.3M rows, 0 B extra VRAM/pinned RAM), so the exact GPU scan (Opus K2 / WMMA) reads VRAM-resident keys instead of CPU AVX-512 brute-force top-K (950 q x 328K keys x 8 layers = 5.9 s) or the GSK PCIe slab Key-Outer scan; takes priority over NEFON_8M_GPU_SLAB_KO while the layer fits, GSK stays for larger layers"),
+        // ---- Wave-111 Track A: B=4 54.2ms -> <20ms (350-450+ agg tok/s) Turbo Suite ----
+        detail::mk_bool("NEFON_B4_M16_SPLITK", "1",
+                        "Wave-111 Track A: when 1 (default), unblock EXL3 Split-K decode/multi-linear/FFN/RMSNorm-linear and NEFON_GRAPH_TRUNK_SCRATCH_NARROW up to M<=16 (eliminating the M=9..16 BM=64/256 prefill fallback cliff on B=4 K=2 M=12 verify)"),
+        detail::mk_bool("NEFON_B4_GDP_PARALLEL", "1",
+                        "Wave-111 Track A: when 1 (default), dispatch B=2..4 multi-slot GDP-H3 across dim3(H_V, B) single-launch Full CTAs (96 CTAs @ B=4, 1 CTA/CU) instead of 3 serial kernels reloading 4 slot states inside 24-48 CTAs"),
+        detail::mk_bool("NEFON_B4_V4_RO_GHOST", "1",
+                        "Wave-111 Track A: when 1 (default), run B=4 V4 m=2,3 GDP passes in exact READ_ONLY_GHOST mode reusing canonical m=1 pre-state and deltas (0 B extra VRAM, kills double-advancing d_v4_gdp_state_ corruption at k_micro=3)"),
+        detail::mk_bool("NEFON_B4_SPECDEPTH", "0",
+                        "Wave-111 Track A: when 1 (opt-in), route B=4 V4 verify steps to the Base 1x1 graph (0 B extra VRAM, 0 new graphs) whenever all active non-persistent slots have unanimous easy draft entropy H_min(p0) <= NEFON_B4_SPECDEPTH_H_EASY"),
+        detail::mk_float("NEFON_B4_SPECDEPTH_H_EASY", "0.15", 0.0, 2.0,
+                         "Wave-111 Track A: maximum per-slot draft min-entropy (nats, -ln(p0)) for NEFON_B4_SPECDEPTH=1 to route a B=4 V4 verify step to Base 1x1 (default 0.15 nats ~= p0 >= 0.86)"),
     };
     return reg;
 }

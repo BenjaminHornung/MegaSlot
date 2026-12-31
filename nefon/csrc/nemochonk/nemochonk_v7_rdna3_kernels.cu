@@ -2014,7 +2014,7 @@ lm_head_tiered_654_1dispatch_argmax_batched_kernel(
     float* __restrict__ d_stage_vals,      // [M, 1152]
     int32_t* __restrict__ d_stage_idx)     // [M, 1152]
 {
-    static_assert(BM >= 2 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [2, 8]");
+    static_assert(BM >= 2 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [2, kLmHeadArgmaxMaxM]");
     constexpr uint32_t kTileJ = (BM <= 4) ? 4u : 2u; // 4 rows (BM<=4) or 2 rows (BM=5..8) share 1 ring load & 1 __syncthreads()
     static_assert((kLmHeadRowsPerWave % kTileJ) == 0u, "kTileJ must divide rows per wave");
 
@@ -2504,7 +2504,7 @@ lm_head_tiered_654_fast_argmax_wide_kernel(
     float* __restrict__ d_stage_vals,      // [BM, 1152]
     int32_t* __restrict__ d_stage_idx)     // [BM, 1152]
 {
-    static_assert(BM >= 5 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [5, 8]");
+    static_assert(BM >= 5 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [5, kLmHeadArgmaxMaxM]");
     static_assert((kLmHeadRowsPerWave & 1u) == 0u, "kLmHeadRowsPerWave must be even");
     static_assert((kLmHeadRingsPerRow & 1u) == 0u, "kLmHeadRingsPerRow must be even");
 
@@ -4319,7 +4319,7 @@ lm_head_tiered_854_1dispatch_argmax_batched_kernel(
     float* __restrict__ d_stage_vals,
     int32_t* __restrict__ d_stage_idx)
 {
-    static_assert(BM >= 1 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [1, 8]");
+    static_assert(BM >= 1 && BM <= static_cast<int>(kLmHeadArgmaxMaxM), "BM must be in [1, kLmHeadArgmaxMaxM]");
     const uint32_t tid = threadIdx.x;
     const uint32_t wg_id = lm654_readfirstlane_u32(blockIdx.x);
     const uint32_t wave = lm654_readfirstlane_u32(tid >> 5);
@@ -7604,6 +7604,23 @@ hipError_t launch_lm_head_tiered_654_1dispatch_argmax(
                 p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
                 nullptr, ls, stage_vals, stage_idx);
         }
+    } else if (M <= 8) {
+        const uint32_t uM = static_cast<uint32_t>(M);
+        if (d_logits_out != nullptr) {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<8, true>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                d_logits_out, ls, stage_vals, stage_idx);
+        } else {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_654_1dispatch_argmax_batched_kernel<8, false>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                nullptr, ls, stage_vals, stage_idx);
+        }
     } else {
         const uint32_t uM = static_cast<uint32_t>(M);
         if (d_logits_out != nullptr) {
@@ -7917,6 +7934,23 @@ hipError_t launch_lm_head_tiered_854_1dispatch_argmax(
         } else {
             hipLaunchKernelGGL(
                 (lm_head_tiered_854_1dispatch_argmax_batched_kernel<4, false>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                nullptr, ls, stage_vals, stage_idx);
+        }
+    } else if (M <= 8) {
+        const uint32_t uM = static_cast<uint32_t>(M);
+        if (d_logits_out != nullptr) {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_854_1dispatch_argmax_batched_kernel<8, true>),
+                grid1, block1, 0, stream,
+                x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
+                p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
+                d_logits_out, ls, stage_vals, stage_idx);
+        } else {
+            hipLaunchKernelGGL(
+                (lm_head_tiered_854_1dispatch_argmax_batched_kernel<8, false>),
                 grid1, block1, 0, stream,
                 x_f32, p.w6_buf, p.w5_buf, p.w4_buf, p.row_sc, p.inv_perm,
                 p.g6_end_wg, p.g5_end_wg, uM, hs, uMaskRes, banned_tok, banned_tok2,
@@ -10497,6 +10531,7 @@ inline hipError_t launch_lm_head_854_int8sym_batched_dispatch(
     const uint32_t ls = static_cast<uint32_t>(logits_stride_elems);
     if (M <= 4) return launch_lm_head_854_int8sym_batched_bm<4>(p, grid_wgs, uM, hs, ls, stream, d_early_stop);
     if (M <= 8) return launch_lm_head_854_int8sym_batched_bm<8>(p, grid_wgs, uM, hs, ls, stream, d_early_stop);
+    if (M <= 12) return launch_lm_head_854_int8sym_batched_bm<12>(p, grid_wgs, uM, hs, ls, stream, d_early_stop);
     return launch_lm_head_854_int8sym_batched_bm<static_cast<int>(kLmHeadMaxBatchM)>(
         p, grid_wgs, uM, hs, ls, stream, d_early_stop);
 }
@@ -10664,6 +10699,7 @@ hipError_t launch_lm_head_tiered_854_int8sym_1dispatch_argmax(
         };
         if (M == 1) launch_fb.template operator()<1>();
         else if (M <= 4) launch_fb.template operator()<4>();
+        else if (M <= 8) launch_fb.template operator()<8>();
         else launch_fb.template operator()<static_cast<int>(kLmHeadArgmaxMaxM)>();
     }
     hipError_t err = hipGetLastError();
