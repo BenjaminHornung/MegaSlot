@@ -45566,7 +45566,7 @@ void NemoChonkEngine::forward_chunk(
         const bool sd_allow_macro = (v4_specdepth_r_macro_override_ == 0 || v4_specdepth_r_macro_override_ >= 2);
         const bool step_v4_macro_r2 =
             step_v4_active_pre && sd_allow_macro && v4_macro_rtr_ro_step_active(M) &&
-            !pageable_8m_runtime_active() && wide_res_fp24_ && (blocks_.size() == 40);
+            (!pageable_8m_runtime_active() || native_8m_verify_graph_ok) && wide_res_fp24_ && (blocks_.size() == 40);
         const float step_v4_macro_tau = active_v4_macro_tau();
         const float macro_tau_key = step_v4_macro_r2 ? step_v4_macro_tau : -1.0f;
         const bool v_skip_p1_commit_for_macro = step_v4_macro_r2 && (step_v4_macro_tau == 0.0f);
