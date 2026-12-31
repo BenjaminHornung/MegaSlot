@@ -2274,6 +2274,19 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w114_b_fastloop_m8_cpu COMMAND test_w114_b_fastloop_m8_cpu)
 
+    # CPU-only: Wave-115 Opus-2 FastLoop M=8 active-batch observer + B=4 SpecDepth persistent gate/telemetry.
+    add_executable(test_w115_opus2_fastloop_b4sd_cpu tests/test_w115_opus2_fastloop_b4sd_cpu.cpp)
+    target_include_directories(test_w115_opus2_fastloop_b4sd_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
+    target_compile_features(test_w115_opus2_fastloop_b4sd_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w115_opus2_fastloop_b4sd_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w115_opus2_fastloop_b4sd_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w115_opus2_fastloop_b4sd_cpu COMMAND test_w115_opus2_fastloop_b4sd_cpu)
+
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
     target_include_directories(test_w87_b4_hang_sid64_none_cpu PRIVATE
@@ -2714,6 +2727,19 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(test_w114_opus_p0_cpu PRIVATE Threads::Threads rt)
     add_test(NAME test_w114_opus_p0_cpu COMMAND test_w114_opus_p0_cpu)
+
+    # CPU-only: Wave-115 P0 (Opus-1) W49A spilled B=4 host-idx stride (real AVX-512 indexer, 4 slots x
+    # pos 68,285, legacy corruption repro vs fixed vs brute-force top-k) + per-slot decode clock. ASan+UBSan.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w115_opus1_b4_spill_cpu tests/test_w115_opus1_b4_spill_cpu.cpp)
+        target_include_directories(test_w115_opus1_b4_spill_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w115_opus1_b4_spill_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w115_opus1_b4_spill_cpu PRIVATE -march=native -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w115_opus1_b4_spill_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w115_opus1_b4_spill_cpu PRIVATE Threads::Threads)
+        add_test(NAME test_w115_opus1_b4_spill_cpu COMMAND test_w115_opus1_b4_spill_cpu)
+    endif()
 
     # CPU-only: Wave-108-B Prefill rocket (async short snap, DIG window clamp, LEND MTP).
     add_executable(test_w108_rocket_cpu tests/test_w108_rocket_cpu.cpp)

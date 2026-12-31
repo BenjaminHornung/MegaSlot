@@ -37,6 +37,7 @@
 #include "nemochonk_v4_nested_adapter.cuh"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w114_prefill_pack.hpp" // Wave-114 C: Step-5 exact byte math + NEFON_PREFILL_2048_PACK planner (pure C++20)
+#include "nemochonk_w115_b4_spill_idx.hpp" // Wave-115 P0: W49A spilled B=4 host-idx stride + decode clock (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -1891,6 +1892,17 @@ public:
     bool     b4_specdepth_enabled() const noexcept { return b4_specdepth_enabled_; }
     uint64_t b4_specdepth_steps_base() const noexcept { return b4_specdepth_steps_base_; }
     uint64_t b4_specdepth_steps_v4() const noexcept { return b4_specdepth_steps_v4_; }
+    // Wave-115 P1 telemetry accessors.
+    float    b4_specdepth_h_easy_nats() const noexcept { return b4_specdepth_h_easy_nats_; }
+    float    b4_specdepth_h_easy_persistent_nats() const noexcept { return b4_specdepth_h_easy_persistent_nats_; }
+    bool     b4_specdepth_allow_persistent() const noexcept { return b4_specdepth_allow_persistent_; }
+    uint64_t b4_specdepth_persistent_steps() const noexcept { return b4_specdepth_persistent_steps_; }
+    uint64_t b4_specdepth_reject_count(int i) const noexcept {
+        return (i >= 0 && i < hf::nemochonk::w111::kB4SpecDepthRejectCount) ? b4_specdepth_reject_counts_[i] : 0u;
+    }
+    uint64_t b4_specdepth_h_hist(int i) const noexcept {
+        return (i >= 0 && i < hf::nemochonk::w111::kB4SpecDepthHistBuckets) ? b4_specdepth_h_hist_[i] : 0u;
+    }
     struct MtpProfileStats {
         uint64_t draft_calls = 0;
         uint64_t draft_steps_run = 0;
@@ -5321,6 +5333,16 @@ private:
     std::unique_ptr<avx512_idx::Avx512SidIndexer> avx512_indexer_;
     std::vector<std::vector<avx512_idx::Avx512BlockSummary>> cpu_idx_summaries_;
     std::vector<int32_t> cpu_idx_built_blocks_;
+    // Wave-115 P0 (BUG 1): W49A spilled B=4 per-(indexer layer, slot) AVX-512 block summaries and
+    // built counters for run_avx512_slab_batch_idx() when batch_slab_mode_ = 0. Own storage (capacity
+    // reserved once => stable base for the superblock registry); never aliases cpu_idx_summaries_,
+    // which the solo/prefill path rebuilds at [0..) for whichever slot it is prefilling.
+    std::vector<std::vector<avx512_idx::Avx512BlockSummary>> w115_b4_idx_sums_;
+    std::vector<int32_t> w115_b4_idx_built_;
+    int32_t w115_b4_idx_blks_per_slot_ = 0;
+    void w115_b4_idx_ensure_storage(int32_t blks_per_slot);
+    void w115_b4_idx_invalidate_slot(int slot, int32_t keep_rows) noexcept;
+    void w115_b4_idx_invalidate_all() noexcept;
     float* h_cpu_idx_q_ = nullptr;
     float* h_cpu_idx_w_ = nullptr;
     int32_t* h_cpu_idx_topk_ = nullptr;
@@ -5548,6 +5570,12 @@ private:
     float     b4_specdepth_h_easy_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
     uint64_t  b4_specdepth_steps_base_ = 0;
     uint64_t  b4_specdepth_steps_v4_ = 0;
+    // Wave-115 P1: persistent participation gate + exact reject-reason / worst-H_min telemetry.
+    bool      b4_specdepth_allow_persistent_ = false;
+    float     b4_specdepth_h_easy_persistent_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
+    uint64_t  b4_specdepth_reject_counts_[hf::nemochonk::w111::kB4SpecDepthRejectCount] = {};
+    uint64_t  b4_specdepth_h_hist_[hf::nemochonk::w111::kB4SpecDepthHistBuckets] = {};
+    uint64_t  b4_specdepth_persistent_steps_ = 0;
     void init_nowait_bias_buffers();
     void release_nowait_bias_buffers() noexcept;
     void upload_nowait_bias_strength(float strength) noexcept;

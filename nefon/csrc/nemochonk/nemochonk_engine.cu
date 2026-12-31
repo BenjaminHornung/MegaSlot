@@ -6329,6 +6329,11 @@ void NemoChonkEngine::release() {
     b4_specdepth_h_easy_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
     b4_specdepth_steps_base_ = 0;
     b4_specdepth_steps_v4_ = 0;
+    b4_specdepth_allow_persistent_ = false;
+    b4_specdepth_h_easy_persistent_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
+    std::fill(std::begin(b4_specdepth_reject_counts_), std::end(b4_specdepth_reject_counts_), uint64_t{0});
+    std::fill(std::begin(b4_specdepth_h_hist_), std::end(b4_specdepth_h_hist_), uint64_t{0});
+    b4_specdepth_persistent_steps_ = 0;
     active_batch_num_slots_ = 0;
     active_batch_v4_ro_ghost_ = false;
     batch_nowait_strength_uniform_ = 0.0f;
@@ -11918,6 +11923,20 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     b4_specdepth_h_easy_nats_ = hf::nemochonk::w111::b4_specdepth_h_easy_nats();
     b4_specdepth_steps_base_ = 0;
     b4_specdepth_steps_v4_ = 0;
+    b4_specdepth_allow_persistent_ = hf::nemochonk::w111::b4_specdepth_allow_persistent_enabled();
+    b4_specdepth_h_easy_persistent_nats_ =
+        hf::nemochonk::w111::b4_specdepth_h_easy_persistent_nats(b4_specdepth_h_easy_nats_);
+    std::fill(std::begin(b4_specdepth_reject_counts_), std::end(b4_specdepth_reject_counts_), uint64_t{0});
+    std::fill(std::begin(b4_specdepth_h_hist_), std::end(b4_specdepth_h_hist_), uint64_t{0});
+    b4_specdepth_persistent_steps_ = 0;
+    if (b4_specdepth_enabled_) {
+        std::fprintf(stderr,
+            "[nemochonk] Wave-115 P1: B=4 SpecDepth h_easy=%.3f allow_persistent=%d h_easy_persistent=%.3f\n",
+            static_cast<double>(b4_specdepth_h_easy_nats_),
+            b4_specdepth_allow_persistent_ ? 1 : 0,
+            static_cast<double>(b4_specdepth_h_easy_persistent_nats_));
+        std::fflush(stderr);
+    }
     if (b4_studio_turbo_enabled_) {
         std::fprintf(stderr,
             "[nemochonk] Wave-86 T3 / Wave-111 A: NEFON_B4_STUDIO_TURBO=1 enabled (W49A B=2..4 K=1..3 verify+draft graphs, static in-graph per-row nowait_bias, DH16 nowait draft, mixed DICE fix, any_order scope, m16_splitk=%d, gdp_par=%d, v4_ro_ghost=%d, b4_specdepth=%d(h=%.3f))\n",
@@ -17572,6 +17591,7 @@ void NemoChonkEngine::append_tokens_to_slot(int slot, int start_pos, const int64
     gdp_ring_slot_ = slot;
     sync_gdp_ring_slot_to_device();
     reset_dsa_stride_state(slot);
+    w115_b4_idx_invalidate_slot(slot, start_pos); // Wave-115 P0: rows [start_pos..) change
     if (batch_mtp_isolated_) {
         batch_mtp_suffix_valid_[slot] = 0;
     }
@@ -17830,6 +17850,7 @@ bool NemoChonkEngine::restore_batch_slot_gdp(int slot, BatchSlotToolPeekSnap& sn
             built = std::min<int32_t>(built, max_blk);
         }
     }
+    w115_b4_idx_invalidate_slot(slot, snap.pos); // Wave-115 P0
     if (mflashkv_enabled_) {
         const int32_t max_pg = snap.pos / static_cast<int32_t>(mflashkv::kTokensPerPage);
         for (int qo = 0; qo < cfg_.num_dsa_layers; ++qo) {
@@ -18013,6 +18034,7 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
     gdp_ring_slot_ = slot;
     sync_gdp_ring_slot_to_device();
     reset_dsa_stride_state(slot);
+    w115_b4_idx_invalidate_slot(slot, start_tok); // Wave-115 P0: rows [start_tok..) change
     if (slot < MAX_BATCH_SLOTS) {
         batch_slot_v4_skip_[slot] = false;
         batch_slot_stop_tok_[slot] = -1;
@@ -18308,6 +18330,7 @@ void NemoChonkEngine::copy_slot_prefix_from(int src_slot, int dst_slot, int pref
             cpu_idx_built_blocks_at(io, dst_slot) = 0;
         }
     }
+    w115_b4_idx_invalidate_slot(dst_slot, 0); // Wave-115 P0
     if (mflashkv_enabled_ && mflashkv_cache_) {
         mflashkv_cache_->evict_request(static_cast<uint32_t>(dst_slot));
         for (int qo = 0; qo < cfg_.num_dsa_layers; ++qo) {
@@ -21254,7 +21277,9 @@ void NemoChonkEngine::fastloop_m8_observe_verify_step(
 
     fm8::StepInput in{};
     in.elig.flag_enabled = true;
-    in.elig.batch_slots = max_batch_slots_;   // FastLoop M=8 is strictly B=1 solo
+    // Wave-115 P0 #2: active decode cohort (1 on this solo verify entry), NOT boot-time
+    // max_batch_slots_ (=4 on :4481 -> every solo step was rejected as batch_gt_1).
+    in.elig.batch_slots = fm8::resolve_active_batch_slots(active_batch_num_slots_);
     in.elig.M = M;
     in.elig.pro7_remote = pro7_remote(static_cast<int>(base_pos + M));
     in.elig.effort_tier = static_cast<int>(v4_request_effort_tier_);
@@ -27703,6 +27728,7 @@ void NemoChonkEngine::spill_hot_tier_multislot_to_pageable() {
         kv_native_cpu_write_fence(idx_native_noncoherent_);
     }
     activate_pageable_8m_pointers();
+    w115_b4_idx_invalidate_all(); // Wave-115 P0: host partitions were just rewritten from Hot-VRAM
     ++batch_multislot_host_spills_;
     std::fprintf(stderr,
         "[nemochonk] W108-A Multi-Slot Spill Hot-VRAM -> 2MiB Pageable: slots=%d hot_cap=%d -> pageable_slot_cap=%d pro7_b4=%d\n",
@@ -28806,6 +28832,41 @@ bool NemoChonkEngine::mflashkv_try_consume_layer(
     return true;
 }
 
+// Wave-115 P0 (BUG 1): W49A spilled B=4 per-slot AVX-512 summary storage. Capacity is reserved once
+// (blks_per_slot * 576 B per (layer, slot); pages are only committed as blocks get built), so the
+// vector bases never move and the W49 superblock registry keeps one stable entry per array.
+void NemoChonkEngine::w115_b4_idx_ensure_storage(int32_t blks_per_slot) {
+    const int S = std::max(1, max_batch_slots_);
+    const size_t n = static_cast<size_t>(std::max(0, num_indexer_layers_)) * static_cast<size_t>(S);
+    if (blks_per_slot <= 0 || n == 0) {
+        throw std::runtime_error("NemoChonkEngine::w115_b4_idx_ensure_storage: invalid layout");
+    }
+    if (w115_b4_idx_blks_per_slot_ == blks_per_slot && w115_b4_idx_sums_.size() == n &&
+        w115_b4_idx_built_.size() == n) {
+        return;
+    }
+    w115_b4_idx_sums_.clear();
+    w115_b4_idx_sums_.resize(n);
+    for (auto& v : w115_b4_idx_sums_) v.reserve(static_cast<size_t>(blks_per_slot));
+    w115_b4_idx_built_.assign(n, 0);
+    w115_b4_idx_blks_per_slot_ = blks_per_slot;
+}
+
+void NemoChonkEngine::w115_b4_idx_invalidate_slot(int slot, int32_t keep_rows) noexcept {
+    const int S = std::max(1, max_batch_slots_);
+    if (slot < 0 || slot >= S || w115_b4_idx_built_.empty()) return;
+    for (int io = 0; io < num_indexer_layers_; ++io) {
+        const size_t ls = hf::nemochonk::w115::b4_layer_slot_index(io, slot, S);
+        if (ls >= w115_b4_idx_built_.size()) break;
+        w115_b4_idx_built_[ls] = hf::nemochonk::w115::b4_invalidate_built(
+            w115_b4_idx_built_[ls], keep_rows, avx512_idx::kBlockSize);
+    }
+}
+
+void NemoChonkEngine::w115_b4_idx_invalidate_all() noexcept {
+    std::fill(w115_b4_idx_built_.begin(), w115_b4_idx_built_.end(), 0);
+}
+
 void NemoChonkEngine::run_avx512_slab_batch_idx(
     int qo, int idx_o, int M, int idx_h, int idx_d, int topk_cap,
     bool idx_pageable, bool allow_mflashkv,
@@ -28816,7 +28877,20 @@ void NemoChonkEngine::run_avx512_slab_batch_idx(
         ? (h_dsa_idx_k_pageable_ + size_t(idx_o) * dsa_idx_k_layer_bytes_)
         : (h_dsa_idx_k_cache_    + size_t(idx_o) * dsa_idx_k_layer_bytes_);
     const int32_t blk_sz = avx512_idx::kBlockSize;
-    const int32_t blks_per_slot = std::max(1, slot_slab_cap_ / blk_sz);
+    // Wave-115 P0 (BUG 1): this routine also serves W49A spilled B=4 (batch_slab_mode_ = 0, idx in
+    // disjoint 2-MiB host partitions) where slot_slab_cap_ == 0 -> slab_base 0 + 1 block per slot made
+    // every slot's top-k come from slot 0's first 256 rows. Resolve the real partition stride.
+    namespace w115 = hf::nemochonk::w115;
+    const bool w115_w49a = !batch_slab_mode_;
+    const int slot_stride = w115::b4_host_idx_slot_stride(
+        batch_slab_mode_, slot_slab_cap_, w49a_batch_spilled_host_active(), pageable_slot_cap_);
+    if (slot_stride <= 0) {
+        throw std::runtime_error(
+            "NemoChonkEngine::run_avx512_slab_batch_idx: no disjoint per-slot host idx layout "
+            "(slab_mode=0 and W49A 2-MiB spill inactive)");
+    }
+    const int32_t blks_per_slot = w115::b4_blocks_per_slot(slot_stride, blk_sz);
+    if (w115_w49a) w115_b4_idx_ensure_storage(blks_per_slot);
 
     const size_t iq_elems = size_t(M) * size_t(idx_h * idx_d);
     const size_t iw_elems = size_t(M) * size_t(idx_h);
@@ -28854,20 +28928,35 @@ void NemoChonkEngine::run_avx512_slab_batch_idx(
         int r1 = r0 + 1;
         while (r1 < M && h_batch_pkt_->gdp_slots[r1] == slot) ++r1;
         const int mg = r1 - r0;
-        const int slab_base = slot * slot_slab_cap_;
+        if (slot < 0 || slot >= max_batch_slots_ || slot >= MAX_BATCH_SLOTS) {
+            throw std::runtime_error("NemoChonkEngine::run_avx512_slab_batch_idx: slot out of range");
+        }
+        const size_t slab_base_rows = w115::b4_slot_row_base(slot, slot_stride);
+        const int slab_base = static_cast<int>(slab_base_rows);
         const int row_len0 = h_batch_pkt_->row_lens[r0];
         const int max_rlen = h_batch_pkt_->row_lens[r1 - 1];
-        const uint8_t* slot_idx_ptr = h_idx_layer + size_t(slab_base) * dsa_idx_k_row_bytes_;
-        auto* slot_sums = cpu_idx_summaries_[size_t(idx_o)].data() + size_t(slot) * size_t(blks_per_slot);
-        int32_t& built = cpu_idx_built_blocks_at(idx_o, slot);
+        const uint8_t* slot_idx_ptr = h_idx_layer + slab_base_rows * dsa_idx_k_row_bytes_;
+        const int32_t n_full = w115::b4_full_blocks(max_rlen, blk_sz, blks_per_slot);
+        const int32_t exp_blks = w115::b4_expected_blocks(max_rlen, blk_sz, blks_per_slot);
+        avx512_idx::Avx512BlockSummary* slot_sums = nullptr;
+        int32_t* built_ptr = nullptr;
+        if (w115_w49a) {
+            const size_t ls = w115::b4_layer_slot_index(idx_o, slot, max_batch_slots_);
+            auto& v = w115_b4_idx_sums_[ls];
+            if (v.size() < static_cast<size_t>(exp_blks)) v.resize(static_cast<size_t>(exp_blks)); // within reserve
+            slot_sums = v.data();
+            built_ptr = &w115_b4_idx_built_[ls];
+        } else {
+            slot_sums = cpu_idx_summaries_[size_t(idx_o)].data() + size_t(slot) * size_t(blks_per_slot);
+            built_ptr = &cpu_idx_built_blocks_at(idx_o, slot);
+        }
+        int32_t& built = *built_ptr;
 
-        const int32_t n_full = std::min(blks_per_slot, max_rlen / blk_sz);
-        built = std::min(built, std::max(0, row_len0 - 1) / blk_sz);
+        built = w115::b4_clamp_built(built, row_len0, blk_sz);
         for (int32_t blk = built; blk < n_full; ++blk) {
             avx512_idx::build_block_summary_i4(slot_idx_ptr, max_rlen, blk, blk_sz, slot_sums[blk], false);
         }
         built = n_full;
-        const int32_t exp_blks = std::min(blks_per_slot, (max_rlen + blk_sz - 1) / blk_sz);
         if (exp_blks > n_full) {
             slot_sums[n_full].valid_count = static_cast<uint32_t>(max_rlen - n_full * blk_sz);
             slot_sums[n_full].flags = avx512_idx::kFlagMutableTail;
@@ -35389,7 +35478,14 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         sd_in.last_draft_prob_valid = last_batch_draft_prob_valid_;
         sd_in.max_slots = MAX_BATCH_SLOTS;
         sd_in.h_easy_nats = b4_specdepth_h_easy_nats_;
+        sd_in.allow_with_persistent = b4_specdepth_allow_persistent_;       // W115 P1 (default 0)
+        sd_in.h_easy_persistent_nats = b4_specdepth_h_easy_persistent_nats_;
         const auto sd = hf::nemochonk::w111::resolve_b4_specdepth_step(sd_in);
+        ++b4_specdepth_reject_counts_[static_cast<int>(sd.reject)];
+        if (sd.persistent_slots > 0) ++b4_specdepth_persistent_steps_;
+        if (sd.evaluated_slots > 0) {
+            ++b4_specdepth_h_hist_[hf::nemochonk::w111::b4_specdepth_h_bucket(sd.max_slot_h_min)];
+        }
         if (sd.route_base_1x1) {
             step_v4_active = false;
             ++b4_specdepth_steps_base_;
@@ -36896,6 +36992,7 @@ void NemoChonkEngine::reset_sequence(int slot) {
             cpu_idx_built_blocks_at(io, slot) = 0;
         }
     }
+    w115_b4_idx_invalidate_slot(slot, 0); // Wave-115 P0
     if (mflashkv_enabled_ && mflashkv_cache_) {
         mflashkv_cache_->evict_request(static_cast<uint32_t>(slot));
         for (int qo = 0; qo < cfg_.num_dsa_layers; ++qo) {

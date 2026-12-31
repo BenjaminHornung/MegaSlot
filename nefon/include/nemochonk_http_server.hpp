@@ -15,6 +15,7 @@
 #include "nemochonk_clm_sidecar.hpp"
 #include "nemochonk_deltaseam_service.hpp"
 #include "nemochonk_engine.hpp"
+#include "nemochonk_w115_b4_spill_idx.hpp" // Wave-115 P0 (BUG 2): per-slot decode clock
 #include "nemochonk_omni_shm.hpp"
 #include "nemochonk_multiplicity_kv.hpp"   // Wave-77B: MultiplicityShadowConfig for the opt-in shadow telemetry
 #include "nemochonk_specdepth_policy.hpp"  // Wave-92 Part A: Entropy-Coupled-SpecDepth (#7)
@@ -10938,6 +10939,7 @@ private:
         Clock::time_point admit_tp{};
         Clock::time_point prefill_start_tp{};
         Clock::time_point decode_start_tp{};
+        bool decode_clock_started = false; // Wave-115 P0 (BUG 2): set by the first decode step of this slot
         Clock::time_point stalled_since{};
         size_t stalled_depth = 0;
         size_t cow_prefix_hit = 0;
@@ -11149,7 +11151,8 @@ private:
         fi.queue_ms = s.queue_ms + ms_between(s.enq_tp, s.admit_tp);
         if (s.prefill_done) {
             fi.prefill_ms = s.prefill_ms;
-            fi.decode_ms = ms_between(s.decode_start_tp, Clock::now());
+            fi.decode_ms = hf::nemochonk::w115::decode_ms_since_start(
+                s.decode_clock_started, s.decode_start_tp, Clock::now());
         }
         fi.batch_size = std::max(1, s.observed_batch);
         fi.batch_size_avg = (s.steps > 0)
@@ -11609,6 +11612,7 @@ private:
         s.prefill_ms = ms_between(s.prefill_start_tp, now);
         s.prefill_done = true;
         s.decode_start_tp = now;
+        s.decode_clock_started = false; // Wave-115 P0: clock starts at this slot's first decode step
         s.suffix_len = n - 1;
         // W110-C: isolated-DIG slots keep the prefill-populated MTP ring -> cursor = count - 1
         // (draft_mtp_batch then attends the prompt's MTP rows; 0 made every draft context-free).
@@ -11803,6 +11807,7 @@ private:
                 s.prefill_ms = ms_between(s.prefill_start_tp, now);
                 s.prefill_done = true;
                 s.decode_start_tp = now;
+                s.decode_clock_started = false; // Wave-115 P0: clock starts at this slot's first decode step
                 s.suffix_len = n - 1;
                 s.mtp_suffix_len = hf::nemochonk::w110c::post_prefill_mtp_suffix_len(slot_mtp_ring_active(), n);
                 s.bmtp_live = slot_bmtp_allowed(s) && opt_.b4_studio_turbo && (backend_bmtp_max_k() > 0);
@@ -12474,6 +12479,16 @@ private:
         // whose rows would receive a foreign adapter for this tick).
         dec = apply_step_lora_policy(dec);
         if (dec.empty()) return false;
+
+        // Wave-115 P0 (BUG 2): a slot's decode clock starts with the first decode step it is part of,
+        // never at the end of its own prefill (drained B=4 cohorts prefill all slots back-to-back first).
+        {
+            const auto step_wall_tp = Clock::now();
+            for (const int slot : dec) {
+                ActiveSlot& s = *active_[static_cast<size_t>(slot)];
+                hf::nemochonk::w115::stamp_decode_start(s.decode_clock_started, s.decode_start_tp, step_wall_tp);
+            }
+        }
 
         const int B = static_cast<int>(dec.size());
         const int V = backend_.vocab_size();

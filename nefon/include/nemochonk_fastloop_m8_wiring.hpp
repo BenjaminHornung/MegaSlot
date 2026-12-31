@@ -229,6 +229,24 @@ static_assert(!evaluate_fastloop_m8_eligible({.flag_enabled = true, .M = 4, .eff
 static_assert(!evaluate_fastloop_m8_eligible({.flag_enabled = true, .M = 4, .effort_tier = kEffortMax,
                                               .zero_vram_budget_ok = false}).eligible, "live VRAM proof fails => fallback");
 
+// Wave-115 (P0 #2): eligibility must see the ACTIVE decode cohort, not the boot-time
+// max_batch_slots_ (always 4 on the B=4 :4481 server). The observer is only called from
+// the solo verify entries (verify_draft_tokens / _sampled); batched decode goes through
+// forward_batch_verify, which sets active_batch_num_slots_ = B for its scope only and
+// restores it (0) on exit. A solo step therefore resolves to 1 and a hypothetical
+// observer call inside a batched step resolves to B (still rejected as batch_gt_1).
+[[nodiscard]] constexpr int resolve_active_batch_slots(int active_batch_num_slots) noexcept {
+    return active_batch_num_slots > 1 ? active_batch_num_slots : 1;
+}
+
+static_assert(resolve_active_batch_slots(0) == 1, "solo verify on a max_batch=4 server => B=1");
+static_assert(resolve_active_batch_slots(1) == 1);
+static_assert(resolve_active_batch_slots(-3) == 1);
+static_assert(resolve_active_batch_slots(4) == 4, "active B=4 cohort => batch_gt_1");
+static_assert(evaluate_fastloop_m8_eligible({.flag_enabled = true, .batch_slots = resolve_active_batch_slots(0),
+                                             .M = 4, .effort_tier = kEffortMax}).eligible,
+              "W115: solo max request on a B=4 server is eligible");
+
 // ============================================================================
 // 3. Telemetry snapshot (POD; safe to read from any thread)
 // ============================================================================
@@ -249,6 +267,11 @@ struct TelemetrySnapshot {
     int64_t  shadow_committed_pos = 0;
     bool     shadow_valid       = false;
 };
+
+// Wave-115 (P0 #2): lookahead hit rate over ELIGIBLE steps (0 when none observed).
+[[nodiscard]] constexpr double lookahead_hit_rate(const TelemetrySnapshot& t) noexcept {
+    return t.steps > 0 ? static_cast<double>(t.lookahead_hits) / static_cast<double>(t.steps) : 0.0;
+}
 
 // ============================================================================
 // 4. Controller: shadow-tracks the exact 2-slot prefix commit / rollback of

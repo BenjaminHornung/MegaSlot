@@ -19,6 +19,7 @@
 #include "nemochonk_v4_ingraph_dice_nowait.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -73,6 +74,31 @@ inline float b4_specdepth_h_easy_nats(float policy_h_easy_nats = -1.0f) noexcept
         return std::clamp(policy_h_easy_nats, 0.0f, 2.0f);
     }
     return kB4SpecDepthDefaultHEasyNats;
+}
+
+// Wave-115 P1: opt-in persistent-slot participation in the unanimous B=4 SpecDepth vote.
+// Default OFF (bit-identical to W111..W114: any persistent stop-guarded slot keeps the whole
+// cohort at full V4). When ON, persistent slots are NOT skipped -- they must pass their own
+// (by default equal or stricter) H_min threshold NEFON_B4_SPECDEPTH_H_EASY_PERSISTENT.
+inline bool b4_specdepth_allow_persistent_enabled() noexcept {
+    static const bool enabled = parse_env_bool_default("NEFON_B4_SPECDEPTH_ALLOW_PERSISTENT", false);
+    return enabled;
+}
+
+// Resolves the persistent-slot threshold. Unset/invalid => same as h_easy. Never looser than
+// h_easy (clamped to [0, h_easy]) so enabling persistent participation can only be stricter.
+[[nodiscard]] inline float resolve_b4_specdepth_h_easy_persistent(const char* s, float h_easy) noexcept {
+    const float base = (std::isfinite(h_easy) && h_easy >= 0.0f) ? h_easy : kB4SpecDepthDefaultHEasyNats;
+    if (!s || s[0] == '\0') return base;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    if (end == s || !std::isfinite(v)) return base;
+    return std::clamp(v, 0.0f, base);
+}
+
+inline float b4_specdepth_h_easy_persistent_nats(float h_easy) noexcept {
+    return resolve_b4_specdepth_h_easy_persistent(
+        hf::env::get("NEFON_B4_SPECDEPTH_H_EASY_PERSISTENT"), h_easy);
 }
 
 [[nodiscard]] constexpr int b4_exl3_splitk_max_m(int exl3_max_decode_m, bool m16_enabled) noexcept {
@@ -266,12 +292,46 @@ struct B4SpecDepthStepInput {
     int max_slots = kB4TurboMaxSlots;
     float h_easy_nats = kB4SpecDepthDefaultHEasyNats;
     bool allow_with_persistent = false;
+    // Wave-115 P1: threshold for persistent slots when allow_with_persistent (< 0 => h_easy_nats).
+    float h_easy_persistent_nats = -1.0f;
 };
+
+// Wave-115 P1: exact fail-closed reason of a B=4 SpecDepth step (telemetry precedence order).
+enum class B4SpecDepthReject : uint8_t {
+    None = 0,          // routed to Base 1x1 (all evaluated slots easy)
+    Inactive = 1,      // disabled / V4 inactive / invalid input
+    PersistentSlot = 2,// persistent stop-guarded slot present and NEFON_B4_SPECDEPTH_ALLOW_PERSISTENT=0
+    NoDraft = 3,       // slot with dk<=0 or no fresh draft probability
+    InvalidProb = 4,   // non-finite or <=0 draft probability
+    HardSlot = 5,      // some slot's H_min above its threshold
+    AllSkipped = 6,    // every slot is effort=none (V4 already skipped per-slot)
+};
+inline constexpr int kB4SpecDepthRejectCount = 7;
+inline constexpr const char* kB4SpecDepthRejectStr[kB4SpecDepthRejectCount] = {
+    "none", "inactive", "persistent_slot", "no_draft", "invalid_prob", "hard_slot", "all_skipped",
+};
+
+// Wave-115 P1: worst-slot H_min histogram (nats) for calibrating NEFON_B4_SPECDEPTH_H_EASY.
+// Bucket i counts steps whose worst evaluated slot H_min <= kB4SpecDepthHistEdges[i]
+// (and > edge[i-1]); the last bucket is > 1.0 nats. p0 >= exp(-edge).
+inline constexpr int kB4SpecDepthHistBuckets = 8;
+inline constexpr float kB4SpecDepthHistEdges[kB4SpecDepthHistBuckets - 1] = {
+    0.05f, 0.10f, 0.15f, 0.20f, 0.30f, 0.50f, 1.00f,
+};
+[[nodiscard]] constexpr int b4_specdepth_h_bucket(float h) noexcept {
+    if (!(h >= 0.0f)) return 0;
+    for (int i = 0; i < kB4SpecDepthHistBuckets - 1; ++i) {
+        if (h <= kB4SpecDepthHistEdges[i]) return i;
+    }
+    return kB4SpecDepthHistBuckets - 1;
+}
 
 struct B4SpecDepthDecision {
     bool route_base_1x1 = false;  // true => skip V4 m=2,3 on this verify step (reuses Base graph!)
     float max_slot_h_min = 0.0f;
     int evaluated_slots = 0;
+    B4SpecDepthReject reject = B4SpecDepthReject::Inactive;  // Wave-115 P1
+    int persistent_slots = 0;     // Wave-115 P1: persistent slots seen before the decision
 };
 
 inline B4SpecDepthDecision resolve_b4_specdepth_step(const B4SpecDepthStepInput& in) noexcept {
@@ -279,8 +339,12 @@ inline B4SpecDepthDecision resolve_b4_specdepth_step(const B4SpecDepthStepInput&
     if (!in.enabled || !in.step_v4_active || in.B <= 0 || in.B > in.max_slots ||
         !in.slot_ids || !in.slot_dk || !in.last_draft_prob || !in.last_draft_prob_valid ||
         !(in.h_easy_nats >= 0.0f) || !std::isfinite(in.h_easy_nats)) {
-        return out;
+        return out;  // reject = Inactive
     }
+    // Persistent threshold: never looser than h_easy (fail-closed on garbage).
+    const float h_pers = (std::isfinite(in.h_easy_persistent_nats) && in.h_easy_persistent_nats >= 0.0f)
+        ? std::min(in.h_easy_persistent_nats, in.h_easy_nats)
+        : in.h_easy_nats;
 
     float worst_h = 0.0f;
     int eval_cnt = 0;
@@ -290,28 +354,46 @@ inline B4SpecDepthDecision resolve_b4_specdepth_step(const B4SpecDepthStepInput&
         if (in.slot_v4_skip && in.slot_v4_skip[slot]) {
             continue;  // effort=none slot does not require V4
         }
-        if (!in.allow_with_persistent && in.slot_stop_tok && in.slot_stop_tok[b] >= 0) {
-            return out;  // keep persistent verification slots at full V4 precision
+        const bool persistent = in.slot_stop_tok && in.slot_stop_tok[b] >= 0;
+        if (persistent) {
+            ++out.persistent_slots;
+            if (!in.allow_with_persistent) {
+                out.reject = B4SpecDepthReject::PersistentSlot;
+                out.max_slot_h_min = worst_h;
+                out.evaluated_slots = eval_cnt;
+                return out;  // keep persistent verification slots at full V4 precision
+            }
         }
         if (in.slot_dk[b] <= 0 || !in.last_draft_prob_valid[slot]) {
+            out.reject = B4SpecDepthReject::NoDraft;
+            out.max_slot_h_min = worst_h;
+            out.evaluated_slots = eval_cnt;
             return out;  // no fresh draft probability -> fail closed to full V4
         }
         const float p0 = in.last_draft_prob[slot];
         if (!std::isfinite(p0) || p0 <= 0.0f) {
+            out.reject = B4SpecDepthReject::InvalidProb;
+            out.max_slot_h_min = worst_h;
+            out.evaluated_slots = eval_cnt;
             return out;
         }
         const float clamped = std::clamp(p0, 1e-7f, 1.0f);
         const float h_min = -std::log(clamped);
         if (h_min > worst_h) worst_h = h_min;
         ++eval_cnt;
-        if (h_min > in.h_easy_nats) {
+        if (h_min > (persistent ? h_pers : in.h_easy_nats)) {
+            out.reject = B4SpecDepthReject::HardSlot;
             out.max_slot_h_min = worst_h;
             out.evaluated_slots = eval_cnt;
             return out;
         }
     }
-    if (eval_cnt <= 0) return out;
+    if (eval_cnt <= 0) {
+        out.reject = B4SpecDepthReject::AllSkipped;
+        return out;
+    }
     out.route_base_1x1 = true;
+    out.reject = B4SpecDepthReject::None;
     out.max_slot_h_min = worst_h;
     out.evaluated_slots = eval_cnt;
     return out;
@@ -556,6 +638,26 @@ template <typename DecisionT>
         dec.evict_v4_tier_override = (dec.r_macro_override >= 2) ? 2 : 1;
     }
     return dec;
+}
+
+// Wave-115 P0 #1: optional long-context SpecDepth bypass. W109 (162.7 tok/s @ 114K-125K HOT)
+// ran with NO SpecDepth policy; W114 enables the short-context-calibrated policy at every pos.
+// NEFON_SPECDEPTH_LONGCTX_BYPASS_POS > 0 restores the exact W109 routing (sd_dec.applied=false,
+// base V4 depth, unclamped dk) for rounds at pos >= threshold while keeping SpecDepth below it.
+// Default 0 = OFF (bit-identical to W114).
+inline int specdepth_longctx_bypass_pos() noexcept {
+    static const int val = parse_env_int_clamped("NEFON_SPECDEPTH_LONGCTX_BYPASS_POS", 0, 0, 8388608);
+    return val;
+}
+[[nodiscard]] constexpr bool specdepth_longctx_bypass(int pos, int bypass_pos) noexcept {
+    return bypass_pos > 0 && pos >= bypass_pos;
+}
+static_assert(!specdepth_longctx_bypass(200000, 0), "default OFF");
+static_assert(!specdepth_longctx_bypass(65535, 65536));
+static_assert(specdepth_longctx_bypass(104206, 65536), "104K HOT round bypasses SpecDepth");
+inline std::atomic<uint64_t>& specdepth_longctx_bypass_rounds() noexcept {
+    static std::atomic<uint64_t> n{0};
+    return n;
 }
 
 // P0 #4 + NEFON_BATCH_HUGEPAGE_AND_UNLOCK=1 bonus safety:

@@ -9645,6 +9645,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                         sd_dec, pos, dk,
                         specdepth_policy_.effective_hard_r_macro(),
                         hf::nemochonk::w111::specdepth_longctx_no_m1_pos());
+                    // Wave-115 P0 #1: opt-in W109-exact routing at long context (default OFF).
+                    if (sd_dec.applied && hf::nemochonk::w111::specdepth_longctx_bypass(
+                            static_cast<int>(pos), hf::nemochonk::w111::specdepth_longctx_bypass_pos())) {
+                        sd_dec = specdepth::SpecDepthDecision{};
+                        sd_dec.eff_dk = dk;
+                        hf::nemochonk::w111::specdepth_longctx_bypass_rounds().fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 if (sd_dec.applied) {
                     dk = sd_dec.eff_dk;
@@ -12644,6 +12651,7 @@ void NemoChonkHttpServer::run() {
                     {"steps", t.steps},
                     {"fallbacks", t.fallbacks},
                     {"lookahead_hits", t.lookahead_hits},
+                    {"lookahead_hit_rate", fastloop_m8_wiring::lookahead_hit_rate(t)},
                     {"rollbacks", t.rollbacks},
                     {"pos_mismatches", t.pos_mismatches},
                     {"greedy_steps", t.greedy_steps},
@@ -12955,6 +12963,7 @@ void NemoChonkHttpServer::run() {
                     {"steps", t.steps},
                     {"fallbacks", t.fallbacks},
                     {"lookahead_hits", t.lookahead_hits},
+                    {"lookahead_hit_rate", fastloop_m8_wiring::lookahead_hit_rate(t)},
                     {"rollbacks", t.rollbacks},
                     {"lookahead_hit_rate", t.steps > 0 ? static_cast<double>(t.lookahead_hits) / static_cast<double>(t.steps) : 0.0},
                     {"pos_mismatches", t.pos_mismatches},
@@ -12995,7 +13004,30 @@ void NemoChonkHttpServer::run() {
                     {"operator_slot_cap", engine_.batch_operator_slot_cap()},
                     {"b4_specdepth_enabled", engine_.b4_specdepth_enabled()},
                     {"b4_specdepth_steps_base", engine_.b4_specdepth_steps_base()},
-                    {"b4_specdepth_steps_v4", engine_.b4_specdepth_steps_v4()}
+                    {"b4_specdepth_steps_v4", engine_.b4_specdepth_steps_v4()},
+                    {"specdepth_longctx_bypass_pos", hf::nemochonk::w111::specdepth_longctx_bypass_pos()},
+                    {"specdepth_longctx_bypass_rounds", hf::nemochonk::w111::specdepth_longctx_bypass_rounds().load(std::memory_order_relaxed)},
+                    // Wave-115 P1: calibration telemetry (reject precedence + worst-slot H_min histogram).
+                    {"b4_specdepth_h_easy", engine_.b4_specdepth_h_easy_nats()},
+                    {"b4_specdepth_allow_persistent", engine_.b4_specdepth_allow_persistent()},
+                    {"b4_specdepth_h_easy_persistent", engine_.b4_specdepth_h_easy_persistent_nats()},
+                    {"b4_specdepth_persistent_steps", engine_.b4_specdepth_persistent_steps()},
+                    {"b4_specdepth_reject", [&]() -> nlohmann::json {
+                        nlohmann::json j = nlohmann::json::object();
+                        for (int i = 0; i < hf::nemochonk::w111::kB4SpecDepthRejectCount; ++i) {
+                            j[hf::nemochonk::w111::kB4SpecDepthRejectStr[i]] = engine_.b4_specdepth_reject_count(i);
+                        }
+                        return j;
+                    }()},
+                    {"b4_specdepth_worst_h_hist", [&]() -> nlohmann::json {
+                        static constexpr const char* kLbl[hf::nemochonk::w111::kB4SpecDepthHistBuckets] = {
+                            "le_0.05", "le_0.10", "le_0.15", "le_0.20", "le_0.30", "le_0.50", "le_1.00", "gt_1.00"};
+                        nlohmann::json j = nlohmann::json::object();
+                        for (int i = 0; i < hf::nemochonk::w111::kB4SpecDepthHistBuckets; ++i) {
+                            j[kLbl[i]] = engine_.b4_specdepth_h_hist(i);
+                        }
+                        return j;
+                    }()}
                 };
             }()},
             {"sa_hcb", {
