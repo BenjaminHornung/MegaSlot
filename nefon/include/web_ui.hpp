@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <json.hpp>
+#include "nemochonk_w120_sigusr1_backtrace.hpp" // Wave-120 B: lock-free request-telemetry mirror for the SIGUSR1 deadlock dump (pure C++20)
 
 namespace hf {
 
@@ -221,6 +222,7 @@ public:
         active_start_ms_.store(now_ms(), std::memory_order_relaxed);
         active_first_token_ms_.store(0, std::memory_order_relaxed);
         active_phase_.store(1, std::memory_order_release);
+        w120_mirror(1, 0, static_cast<uint32_t>(prompt_tokens)); // Wave-120 B: SIGUSR1 snapshot mirror
     }
 
     void set_prefill_base(size_t prefix_hit, size_t prompt_tokens, int64_t start_ms_override = 0) {
@@ -236,6 +238,7 @@ public:
         active_output_tokens_.store(initial_out_tokens, std::memory_order_relaxed);
         active_first_token_ms_.store(now_ms(), std::memory_order_relaxed);
         active_phase_.store(2, std::memory_order_release);
+        w120_mirror(2, static_cast<uint32_t>(initial_out_tokens), 0xffffffffu); // Wave-120 B
     }
 
     void add_output_tokens(size_t n_tokens, size_t n_reasoning = 0) {
@@ -245,15 +248,23 @@ public:
         if (n_reasoning > 0) {
             active_reasoning_tokens_.fetch_add(n_reasoning, std::memory_order_relaxed);
         }
+        if (n_tokens > 0) { // Wave-120 B: mirror the absolute output-token count
+            w120_mirror(-1, static_cast<uint32_t>(active_output_tokens_.load(std::memory_order_relaxed)), 0xffffffffu);
+        }
     }
 
     void end_request() {
         active_phase_.store(0, std::memory_order_release);
+        w120_mirror(0, 0xffffffffu, 0xffffffffu); // Wave-120 B
     }
 
     int active_phase() const noexcept {
         return active_phase_.load(std::memory_order_acquire);
     }
+
+    // Wave-120 B: link the LiveTelemetry atomics to the SIGUSR1 compute-worker slot
+    // (registered by run_generation_impl). -1 (default) => one relaxed load, nothing else.
+    void set_w120_worker_slot(int slot) noexcept { w120_slot_.store(slot, std::memory_order_relaxed); }
 
     void record_history(RequestRecord rec) {
         if (rec.ts_ms == 0) rec.ts_ms = now_ms();
@@ -366,6 +377,12 @@ public:
 private:
     int64_t server_start_ms_ = 0;
     std::atomic<int> active_phase_{0}; // 0=idle, 1=prefill, 2=decode
+    // Wave-120 B: SIGUSR1 deadlock-dump mirror (lock-free; no-op unless a worker slot is linked).
+    std::atomic<int> w120_slot_{-1};
+    void w120_mirror(int phase, uint32_t out_tokens, uint32_t prompt_tokens) const noexcept {
+        const int s = w120_slot_.load(std::memory_order_relaxed);
+        if (s >= 0) hf::nemochonk::w120sig::update_compute_worker(s, phase, prompt_tokens, out_tokens);
+    }
     std::atomic<uint64_t> active_req_id_{0};
     std::atomic<int> active_api_{0};
     std::atomic<size_t> active_prompt_tokens_{0};

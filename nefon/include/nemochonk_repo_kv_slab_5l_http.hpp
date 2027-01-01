@@ -146,6 +146,36 @@ public:
 
     bool enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
 
+    // Wave-120 C: concise read-only counters for /health and /api/stats (one mutex acquisition).
+    // Callers that may be disabled must check enabled() first so no mutex is taken when OFF.
+    struct Summary {
+        uint64_t default_repo_tokens = 0u;
+        uint64_t live_slabs = 0u;
+        uint64_t shared_bytes_in_use = 0u;
+        uint64_t overlay_bytes_in_use = 0u;
+        uint64_t total_refs = 0u;
+        uint64_t mounts = 0u;
+        uint64_t rejects = 0u;
+        uint64_t budget_rejects = 0u;
+        uint64_t tombstones = 0u;
+        uint64_t compactions = 0u;
+    };
+    Summary summary() {
+        std::lock_guard<std::mutex> lk(mu_);
+        Summary s{};
+        s.default_repo_tokens = default_repo_tokens_;
+        s.live_slabs = registry_.live_slabs();
+        s.shared_bytes_in_use = registry_.shared_bytes_in_use();
+        s.overlay_bytes_in_use = registry_.overlay_bytes_in_use();
+        s.total_refs = registry_.total_refs();
+        s.mounts = mounts_;
+        s.rejects = rejects_;
+        s.budget_rejects = budget_rejects_;
+        s.tombstones = tombstones_;
+        s.compactions = compactions_;
+        return s;
+    }
+
     // Returns std::nullopt for unknown paths (caller 404s).
     std::optional<HttpResponse> route_dispatch(const HttpRequest& req) {
         if (req.path.size() < kRoutePrefix.size() || req.path.compare(0u, kRoutePrefix.size(), kRoutePrefix) != 0) {

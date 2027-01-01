@@ -16,6 +16,7 @@
 // ============================================================================
 
 #include "../pro7_sidecar/pro7_ipc_protocol.hpp"
+#include "nemochonk_w120_sigusr1_backtrace.hpp" // Wave-120 B: in-flight RPC opcode probe for the SIGUSR1 dump (pure C++20, 1 relaxed load when not installed)
 
 #include <algorithm>
 #include <array>
@@ -243,6 +244,10 @@ struct Pro7Stats {
     uint64_t prefix_skip_hits = 0;
     uint64_t prefix_skip_rows_saved = 0;
     uint64_t prefix_skip_fallbacks = 0;
+    // Wave-120 B append-only telemetry (trailing defaults preserve exact aggregate init)
+    uint64_t prefix_skip_http_defers    = 0; // HTTP reset_before_prefill deferred into eval_prefill_impl
+    uint64_t prefix_skip_http_fallbacks = 0; // deferred, yet eval_prefill_impl still reset eagerly
+    bool     stage_d2h_opt              = false; // NEFON_PRO7_STAGE_D2H_OPT: stage_sync_wait/stage_copy split
 };
 
 enum class RttBucket : uint8_t { Handshake, Control, Query, Append, Decode, Rolm };
@@ -2596,6 +2601,8 @@ private:
     {
         const auto t0 = std::chrono::steady_clock::now();
         const auto deadline = t0 + std::chrono::milliseconds(wait_timeout_ms);
+        // Wave-120 B: publish the in-flight opcode for the SIGUSR1 deadlock dump.
+        const hf::nemochonk::w120sig::Pro7InflightGuard w120_inflight{cmd.opcode};
 
         while (!cmd_ring_->try_push(cmd)) {
             if (hdr_->shutdown_flag.load(std::memory_order_acquire) != 0u ||
@@ -2755,6 +2762,8 @@ private:
         got_rsp2_out = false;
         const auto t0 = std::chrono::steady_clock::now();
         const auto deadline1 = t0 + std::chrono::milliseconds(timeout1_ms);
+        // Wave-120 B: publish the Append opcode of the pipelined pair (Decode follows on the ring).
+        const hf::nemochonk::w120sig::Pro7InflightGuard w120_inflight{cmd1.opcode};
 
         auto push_cmd = [&](const hf::pro7_sidecar::Pro7CmdDesc& c,
                             std::chrono::steady_clock::time_point dl) noexcept -> bool {

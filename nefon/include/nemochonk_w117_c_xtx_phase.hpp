@@ -15,7 +15,19 @@
 //
 // Phases (host wall time on the engine thread):
 //   stage_d2h    wait for Pre-Pro7 graph + Q/IdxQ/W D2H (event or stream sync),
-//                or the eager memcpy+sync inside pro7_try_attend_and_merge_decode_layer
+//                or the eager memcpy+sync inside pro7_try_attend_and_merge_decode_layer.
+//                Wave-120 B audit [C] of the 1,038 us live average (424 calls): in the
+//                segmented path this is ONE cudaEventSynchronize(ev_pro7_q_ready_) on a
+//                cudaEventDisableTiming event recorded right after the Pre-Pro7 graph and
+//                the pinned/in-graph D2H. The in-order stream makes it drain the previous DSA
+//                layer's Post graph + the Pre-Pro7 graph (MoE pre-dispatch, DSA QKV/Idx GEMMs,
+//                KV/IdxK stores): an unavoidable XTX compute wait (the host cannot issue the
+//                Pro VII RPC before Q is resident), not an unpinned copy and not a redundant
+//                sync (Mid-MoE is already enqueued before the wait).
+//   stage_sync_wait  (W120 B) the blocking sync itself: XTX compute drain
+//   stage_copy       (W120 B) explicit pinned D2H enqueue cost (0 calls when staged in-graph);
+//                with NEFON_PRO7_STAGE_D2H_OPT=1 in explicit-copy mode it is the GPU D2H
+//                completion window between ev_pro7_pre_done_ and ev_pro7_q_ready_ instead
 //   join_upload  pro7_join_upload() inside the decode layer
 //   append_rpc   synchronous (non-pipelined) AppendKvChunk RPCs
 //   decode_rpc   DsaDecodeStep / ROLM-r2 / pipelined Append+Decode pair RPC
@@ -45,6 +57,11 @@ enum class XtxPhase : int {
     DecodeRpc,
     GraphLaunch,
     TailCommit,
+    // Wave-120 B: honest split of stage_d2h (both appended AFTER the original six so the
+    // /api/stats ordinals of every existing phase are unchanged). stage_d2h remains the
+    // backward-compatible total. See the audit block below for what each one measures.
+    StageSyncWait,
+    StageCopy,
     kCount
 };
 
@@ -58,6 +75,8 @@ inline constexpr const char* xtx_phase_name(XtxPhase p) noexcept {
         case XtxPhase::DecodeRpc:   return "decode_rpc";
         case XtxPhase::GraphLaunch: return "graph_launch";
         case XtxPhase::TailCommit:  return "tail_commit";
+        case XtxPhase::StageSyncWait: return "stage_sync_wait"; // Wave-120 B
+        case XtxPhase::StageCopy:    return "stage_copy";       // Wave-120 B
         default:                    return "unknown";
     }
 }

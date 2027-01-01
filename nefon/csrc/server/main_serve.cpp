@@ -450,6 +450,23 @@ int main(int argc, char** argv) {
 #endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
+            // Wave-120 B: zero-overhead SIGUSR1 live-deadlock stack dump. Default ON; disable with
+            // NEFON_SIGUSR1_BACKTRACE=0, log path override NEFON_SIGUSR1_LOG (default
+            // /tmp/megaslot_4481_sigusr1.log). "kill -USR1 <pid>" dumps the interrupted thread,
+            // the main thread and every registered inference thread (see the header).
+            {
+                const char* en = hf::env::get("NEFON_SIGUSR1_BACKTRACE");
+                const bool off = en && (std::strcmp(en, "0") == 0 || std::strcmp(en, "false") == 0 ||
+                                        std::strcmp(en, "FALSE") == 0 || std::strcmp(en, "off") == 0);
+                if (!off) {
+                    const char* log_override = hf::env::get("NEFON_SIGUSR1_LOG");
+                    if (log_override && log_override[0] == '\0') log_override = nullptr;
+                    const int rc = hf::nemochonk::w120sig::install_sigusr1_handler(log_override, nullptr);
+                    std::fprintf(stderr, "[megaslot-serve] SIGUSR1 backtrace handler %s (log=%s)\n",
+                                 rc == 0 ? "installed" : "NOT installed",
+                                 rc == 0 ? hf::nemochonk::w120sig::g_cfg.log_path : "-");
+                }
+            }
             server.run();
             g_nemochonk_server.store(nullptr, std::memory_order_release);
             return 0;

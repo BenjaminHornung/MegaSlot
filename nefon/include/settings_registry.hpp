@@ -178,6 +178,15 @@ inline const std::vector<Spec>& registry() {
                        "valid positive [64, 1024], recommended 128; sink=0, skips prefill middle slices)"),
         detail::mk_str("NEFON_LASTKV_ADAPTER_PATH", "", nullptr,
                        "LastKV v1 step-0 safetensors for host validation and capacity planning only (empty = off)"),
+        detail::mk_bool("NEFON_LASTKV_DEVICE_ENABLE", "0",
+                        "Wave-120 Track A: opt-in LastKV device adapter upload + gfx1100 projection kernel "
+                        "self-check at init (default 0 = zero device allocation, zero kernel launch, zero "
+                        "hot-VRAM change). Requires NEFON_LASTKV_ADAPTER_PATH; donor-KV routing stays gated "
+                        "(see /health.lastkv.supported_paths)"),
+        detail::mk_bool("NEFON_LASTKV_RECLAIM", "0",
+                        "Wave-120 Track A: opt-in XTX hot-VRAM capacity reclaim (32,768 -> 115,112/224,905 "
+                        "slot_hot_cap). Refused until the compact per-layer hot layout is wired across every "
+                        "hot-tier reader/writer (Wave-121); default 0"),
         detail::mk_str("NEFON_MTP_LEND_PATH", "", nullptr,
                        "Wave-108: optional path to lend_dsa_mtp_v1 safetensors overlay (default empty = off; "
                        "zero-copy verified against donor qo in Core v7.5-S/v8)"),
@@ -1479,6 +1488,20 @@ inline const std::vector<Spec>& registry() {
                         "Cap MoE W1 and W2 grid dimensions"),
         detail::mk_bool("NEFON_PRO7_LAZY_TRUNCATE", "0",
                         "Wave-118-A: fold Pro VII rollback truncate_sequence/truncate_slot into the next contiguous AppendKvChunk instead of a blocking RPC (default 0 = eager truncate)"),
+        detail::mk_bool("NEFON_PRO7_STAGE_D2H_OPT", "0",
+                        "Wave-120 B: split xtx_phase stage_d2h into stage_sync_wait (XTX Pre-Pro7 graph drain) + stage_copy (explicit pinned D2H window) with a second zero-timing event; audit proved the 1,038 us is unavoidable compute wait, so this is telemetry only (default 0)"),
+        detail::mk_bool("NEFON_SIGUSR1_BACKTRACE", "1",
+                        "Wave-120 B: install the zero-overhead SIGUSR1/SIGUSR2 live-deadlock stack-dump handler at startup (kill -USR1 <pid>; default 1, 0 = not installed)"),
+        detail::mk_str("NEFON_SIGUSR1_LOG", "/tmp/megaslot_4481_sigusr1.log", nullptr,
+                       "Wave-120 B: log file for the SIGUSR1 backtrace dumps (default /tmp/megaslot_4481_sigusr1.log)"),
+        detail::mk_bool("NEFON_PRO7_REPO_KV_SLAB_5L", "0",
+                        "Wave-116-B/120-C: opt-in 5L Late-Mount Repo-KV Slab (sidecar control plane + megaslot-serve /api/repo_kv_slab_5l/* routes; default 0 = routes answer 200 {\"enabled\":false})"),
+        detail::mk_int("NEFON_PRO7_REPO_KV_SLAB_5L_TOKENS", "0", 0, 16777216,
+                        "Wave-116-B: default repo tokens of a 5L slab mount (0 = 2M)"),
+        detail::mk_bool("NEFON_W120_SLOT_PARTITION_PROBE", "0",
+                        "Wave-120-C: opt-in CPU checksum of each prefilled slot's pageable rows on both sides of slot_hot_vram_cap_ (diagnostic for the solo-432K -> B=4 slot0 needle; default 0 = zero cost)"),
+        detail::mk_int("NEFON_W120_SLOT_PARTITION_PROBE_SPAN", "65536", 0, 8388608,
+                        "Wave-120-C: end row of the probe's upper region [slot_hot_vram_cap_, span) (default 65536)"),
         detail::mk_bool("NEFON_PRO7_PIPELINE_APPEND_QUERY", "1",
                         "Wave-110B: pipeline Pro VII AppendKvChunk + DsaDecodeStep back-to-back on the FIFO SPSC command ring (2 in-flight, eliminates 8 OCuLink RTTs/round; default 1, 0=sync rollback)"),
         detail::mk_bool("NEFON_PRO7_BOX64", "0",

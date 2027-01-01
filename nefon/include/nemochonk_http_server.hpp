@@ -7540,6 +7540,20 @@ inline NemoChonkPrefillPlan plan_nemochonk_prefill(
     return plan;
 }
 
+/// Wave-120 B: executes the HTTP `reset_before_prefill` pre-reset UNLESS the engine defers it into
+/// eval_prefill_impl (NEFON_PRO7_PREFIX_SKIP_REUPLOAD=1 + a live W119b-A candidate + a diverging
+/// live history). With the flag OFF the engine answers false on its first branch, so this is
+/// exactly `eng.reset_sequence()`. Mock engines without the hook always reset eagerly.
+template <typename Eng>
+inline void engine_reset_before_prefill(Eng& eng, const int64_t* tokens, int n_tokens,
+                                        const omni::EmbedOverrideTable* mm_overrides) {
+    bool deferred = false;
+    if constexpr (requires { eng.pro7_prefix_skip_defers_http_reset(tokens, n_tokens, mm_overrides); }) {
+        deferred = eng.pro7_prefix_skip_defers_http_reset(tokens, n_tokens, mm_overrides);
+    }
+    if (!deferred) eng.reset_sequence();
+}
+
 /// Serialize JSON safely, replacing truncated or invalid UTF-8 sequences with U+FFFD
 /// instead of throwing nlohmann::json::type_error.
 inline bool resolve_requested_lora_phase(

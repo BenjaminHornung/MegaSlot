@@ -1,5 +1,7 @@
 #include "nemochonk_engine.hpp"
 #include "nemochonk_lastkv_adapter.hpp"
+#include "nemochonk_lastkv_device.hpp"
+#include "nemochonk_lastkv_device.cuh"
 #include "v4_macro_r2_w91_policy.hpp"
 #include "mtp_diagsplit.hpp"
 #include "mtp_compose_policy.hpp"
@@ -5854,6 +5856,7 @@ void NemoChonkEngine::prof_print_summary() const {
 }
 
 void NemoChonkEngine::release() {
+    release_lastkv_device();
     lastkv_.reset();
     if (cache_scout_) {
         cache_scout_->stop();
@@ -9857,6 +9860,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     w117_b4_spill_gpu_idx_ = resolve_bool_env("NEFON_B4_SPILL_GPU_IDX", false);
     w117_b4_spill_gpu_idx_steps_ = 0;
     w117_b4_spill_gpu_idx_fallbacks_ = 0;
+    // Wave-120 C: opt-in slot partition probe (default OFF, zero cost when off).
+    w120_slot_partition_probe_ = resolve_bool_env("NEFON_W120_SLOT_PARTITION_PROBE", false);
+    w120_slot_partition_probe_span_ = std::max(0, resolve_int_env("NEFON_W120_SLOT_PARTITION_PROBE_SPAN", 65536));
     p1c_auto_hot_alias_with_remirror_ = resolve_bool_env("NEFON_P1C_AUTO_HOT_ALIAS_WITH_REMIRROR", true);
     {
         const char* raw_ha = hf::env::get("NEFON_IDX_VRAM_SLAB_HOT_ALIAS");
@@ -14265,6 +14271,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         }
     }
 
+    // ---- Wave-120 Track A: LastKV device adapter (outside arena, fail-closed, opt-in) ----
+    // After .mslot load/save, arena_.freeze() and the expert pool: the single cudaMalloc below
+    // cannot change the arena layout or evict an expert by construction. Default OFF = no-op.
+    init_lastkv_device();
+
     // ---- W19-C07 / W21-5: Core-v7 16K L3-Resident Draft-Head (outside arena, fail-closed) ----
     // Loaded after .mslot load/save & arena_.freeze() so arena layout and .mslot stay untouched.
     release_draft_head_16k();
@@ -16921,6 +16932,151 @@ void NemoChonkEngine::release_draft_head_16k() noexcept {
     release_dh16_tree2();
 }
 
+// ---------------------------------------------------------------------------
+// Wave-120 Track A: LastKV device adapter. Opt-in via NEFON_LASTKV_DEVICE_ENABLE=1 (default OFF
+// = zero device allocation, zero kernel launch, zero hot-VRAM change). One outside-arena
+// cudaMalloc after arena_.freeze() and the expert pool holds [m_k^T | m_v] per consumer layer
+// (<= 1.75 MiB) plus two fixed graph-capture-safe scratch buffers. The adapter is declared
+// device_active only after the gfx1100 projection kernel reproduces cpu_project_rows bit-exactly
+// for every consumer matrix at init; any mismatch frees the buffer and fails closed.
+// Donor-KV routing and capacity reclaim stay gated in W120-A (lastkv::routing_paths()).
+// ---------------------------------------------------------------------------
+void NemoChonkEngine::release_lastkv_device() noexcept {
+    if (d_lastkv_dev_buf_ != nullptr) {
+        (void)cudaFree(d_lastkv_dev_buf_);
+        d_lastkv_dev_buf_ = nullptr;
+    }
+    lastkv_dev_buf_bytes_ = 0;
+    d_lastkv_q_proj_ = nullptr;
+    d_lastkv_o_proj_ = nullptr;
+    lastkv_dev_.reset();
+}
+
+lastkv::Route NemoChonkEngine::lastkv_route(int qo) const noexcept {
+    if (!lastkv_dev_ || !lastkv_) return {};
+    return lastkv::route_for_layer(*lastkv_dev_, lastkv_->mode, qo);
+}
+
+void NemoChonkEngine::init_lastkv_device() {
+    release_lastkv_device();
+    lastkv_dev_ = std::make_unique<lastkv::DeviceState>();
+    lastkv::DeviceState& s = *lastkv_dev_;
+    const bool flag_enable = resolve_bool_env("NEFON_LASTKV_DEVICE_ENABLE", false);
+    const bool flag_reclaim = resolve_bool_env("NEFON_LASTKV_RECLAIM", false);
+    const lastkv::EngineFacts facts{cfg_.n_heads, cfg_.head_dim, cfg_.num_dsa_layers,
+                                    kv_mode_ == NemoChonkKvMode::K4V2};
+    const auto gate = lastkv::can_enable_lastkv_device(flag_enable, flag_reclaim, lastkv_.get(), facts);
+    if (lastkv_) {
+        // Plan values (contract projection); live caps are unchanged while reclaim is gated.
+        const auto p = lastkv::plan(lastkv_->mode);
+        s.slot_hot_cap = static_cast<uint32_t>(p.slot_hot_cap);
+        s.hot_tokens_cap = static_cast<uint32_t>(p.hot_tokens_cap);
+        s.donor_hot_rows = static_cast<uint32_t>(p.hot_tokens_cap);
+    }
+    s.routing_active = gate.routing_ok;   // false in W120-A
+    s.reclaim_enabled = gate.reclaim_ok;  // false in W120-A
+    if (!gate.device_upload_ok) {
+        std::fprintf(stderr,
+            "[nemochonk] LastKV device: OFF (enable=%d adapter=%s geometry_ok=%d kv_k4v2=%d); "
+            "0 B device, 0 kernels, hot-VRAM unchanged\n",
+            flag_enable ? 1 : 0, lastkv_ ? "loaded" : "none", gate.geometry_ok ? 1 : 0,
+            facts.kv_is_k4v2 ? 1 : 0);
+        std::fflush(stderr);
+        return;
+    }
+
+    std::vector<uint16_t> host;
+    try {
+        host = lastkv::pack_device_matrices(*lastkv_);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[nemochonk] LastKV device: FAIL CLOSED (%s)\n", e.what());
+        std::fflush(stderr);
+        return;
+    }
+    const auto mb = lastkv::matrix_buffer(lastkv_->mode);
+    const uint64_t bytes = lastkv::device_buffer_bytes(lastkv_->mode);
+    void* raw = nullptr;
+    if (cudaMalloc(&raw, bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        std::fprintf(stderr,
+            "[nemochonk] LastKV device: FAIL CLOSED (cudaMalloc %llu B outside arena failed); "
+            "hot-VRAM unchanged\n", static_cast<unsigned long long>(bytes));
+        std::fflush(stderr);
+        return;
+    }
+    d_lastkv_dev_buf_ = static_cast<uint8_t*>(raw);
+    lastkv_dev_buf_bytes_ = bytes;
+    d_lastkv_q_proj_ = reinterpret_cast<float*>(d_lastkv_dev_buf_ + mb.matrix_bytes);
+    d_lastkv_o_proj_ = reinterpret_cast<float*>(d_lastkv_dev_buf_ + mb.matrix_bytes + lastkv::kScratchBytes);
+
+    auto fail_closed = [&](const char* why) {
+        std::fprintf(stderr, "[nemochonk] LastKV device: FAIL CLOSED (%s); buffer released, hot-VRAM unchanged\n", why);
+        std::fflush(stderr);
+        (void)cudaFree(d_lastkv_dev_buf_);
+        d_lastkv_dev_buf_ = nullptr;
+        d_lastkv_q_proj_ = nullptr;
+        d_lastkv_o_proj_ = nullptr;
+        lastkv_dev_buf_bytes_ = 0;
+        (void)cudaGetLastError();
+    };
+
+    // Init-time on-device parity gate. X is staged in the tail of the o_proj scratch (self-check
+    // only, before any graph capture); Y lands in the q_proj scratch. Bit-exact is required:
+    // both sides are the same sequential IEEE-FMA chain in rising k.
+    const int rows = 32;  // 2 tokens x 16 heads
+    const size_t row_bytes = size_t(rows) * lastkv::kHeadDim * sizeof(float);
+    std::vector<float> x, y_dev(size_t(rows) * lastkv::kHeadDim, 0.f), y_ref(size_t(rows) * lastkv::kHeadDim, 0.f);
+    int checked = 0;
+    try {
+        HF_CUDA_CHECK(cudaMemcpy(d_lastkv_dev_buf_, host.data(), host.size() * sizeof(uint16_t),
+                                 cudaMemcpyHostToDevice));
+        lastkv::self_check_rows(rows, 0x57313130u /* "W120" */, x);
+        float* const d_x = d_lastkv_o_proj_ + (lastkv::kScratchBytes - row_bytes) / sizeof(float);
+        HF_CUDA_CHECK(cudaMemcpy(d_x, x.data(), row_bytes, cudaMemcpyHostToDevice));
+        s.self_check_run = true;
+        for (int q = 0; q < 8; ++q) {
+            if (mb.donor_of[q] == q) continue;
+            for (int mat = 0; mat < 2; ++mat) {
+                const uint64_t off = mat == 0 ? mb.m_k_t_offset[q] : mb.m_v_offset[q];
+                const uint16_t* d_b = reinterpret_cast<const uint16_t*>(d_lastkv_dev_buf_ + off);
+                if (!lastkv::launch_lastkv_project(d_x, d_b, d_lastkv_q_proj_, rows, stream_)) {
+                    fail_closed("launcher rejected self-check arguments");
+                    return;
+                }
+                HF_CUDA_CHECK(cudaMemcpyAsync(y_dev.data(), d_lastkv_q_proj_, row_bytes,
+                                              cudaMemcpyDeviceToHost, stream_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                lastkv::cpu_project_rows(x.data(), rows, host.data() + off / 2, y_ref.data());
+                if (std::memcmp(y_dev.data(), y_ref.data(), row_bytes) != 0) {
+                    char msg[96];
+                    std::snprintf(msg, sizeof(msg), "self-check mismatch at qo=%d %s", q, mat == 0 ? "m_k^T" : "m_v");
+                    fail_closed(msg);
+                    return;
+                }
+                ++checked;
+            }
+        }
+        // Clear the test rows; the scratch starts life zeroed for any future graph capture.
+        HF_CUDA_CHECK(cudaMemsetAsync(d_lastkv_q_proj_, 0, 2 * lastkv::kScratchBytes, stream_));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    } catch (const std::exception& e) {
+        fail_closed(e.what());
+        return;
+    }
+    s.device_active = true;
+    s.self_check_pass = true;
+    s.device_bytes = bytes;
+    std::fprintf(stderr,
+        "[nemochonk] LastKV device: ON mode=%s matrices=%llu B + scratch 2x%llu B = %llu B (outside arena, "
+        "post-freeze; expert pool untouched); self-check PASS %d matrices bit-exact on gfx1100; "
+        "routing=OFF (all %zu paths gated) reclaim=OFF\n",
+        lastkv_->mode == lastkv::Mode::two ? "8to2l" : "8to1l",
+        static_cast<unsigned long long>(mb.matrix_bytes),
+        static_cast<unsigned long long>(lastkv::kScratchBytes),
+        static_cast<unsigned long long>(bytes), checked, lastkv::routing_paths().size());
+    std::fflush(stderr);
+}
+
 bool NemoChonkEngine::can_use_m654_fused_argmax(int M) const noexcept {
 #if defined(NEFON_HAS_V7_RDNA3_KERNELS) && (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__))
     return lm_head_654_fused_argmax_ &&
@@ -17560,6 +17716,8 @@ void NemoChonkEngine::append_tokens_to_slot(int slot, int start_pos, const int64
     const int saved_slot = gdp_ring_slot_;
     const size_t saved_off = kv_row_offset_;
     const int saved_cur_pos = cur_pos_;
+    // Wave-120 C: mark every forward_chunk() below as a W49A batch slot prefill.
+    BatchSlotPrefillScope w120_slot_prefill_scope(batch_slot_prefill_depth_);
     const bool saved_decensor_think = decensor_in_think_;
     const uint8_t saved_lora_phase = lora_phase_state_;
     const bool saved_v4_pol_set = v4_request_policy_set_;
@@ -18007,6 +18165,8 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
     invalidate_ingraph_step0();
     wait_clear_kv_prefetch();
     kv_mirror_release(/*scratch_lost=*/true);
+    // Wave-120 C: mark every forward_chunk() below as a W49A batch slot prefill.
+    BatchSlotPrefillScope w120_slot_prefill_scope(batch_slot_prefill_depth_);
     const int saved_slot = gdp_ring_slot_;
     const size_t saved_off = kv_row_offset_;
     const bool saved_decensor_think = decensor_in_think_;
@@ -18189,6 +18349,7 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
             static_cast<size_t>(cfg_.dim) * sizeof(float),
             cudaMemcpyDeviceToDevice, stream_));
     }
+    if (w120_slot_partition_probe_) w120_slot_partition_probe(slot, start_tok, end_tok);
     // Wave-108-A Breakthrough 1: mirror completed spilled slot rows to this slot's disjoint Pro VII HBM2 partition.
     // Wave-114 P0 #1: only mirror slots the batch router can actually send to Pro VII
     // (count > pro7_effective_min_pos()). Below the crossover the eager 32-layer append is a
@@ -24173,6 +24334,62 @@ void NemoChonkEngine::scrub_solo_spill_state_for_rearm() noexcept {
         }
     }
     ++w119_rearm_scrubs_;
+}
+
+void NemoChonkEngine::w120_slot_partition_probe(int slot, int start_tok, int end_tok) noexcept {
+    // Wave-120 C opt-in diagnostic (NEFON_W120_SLOT_PARTITION_PROBE=1). After a slot prefill landed, the
+    // CPU checksums this slot's pageable rows of idx layer 0 and KV layer 0 in two regions:
+    //   A = [0, slot_hot_vram_cap_)      rows the W108-A multi-slot spill CPU-copies for every slot
+    //   B = [slot_hot_vram_cap_, span)   rows only this slot's own prefill ever writes
+    // A root call (start_tok == 0) therefore captures the PRE-suffix state of B (what a previous solo
+    // left in slot 0), the suffix call the POST-suffix state: identical B sums => rows never rewritten.
+    if (!w120_slot_partition_probe_ || !initialized_ || slot < 0) return;
+    if (!h_dsa_idx_k_pageable_ || dsa_idx_k_pageable_layer_bytes_ == 0u || dsa_idx_k_row_bytes_ == 0u) return;
+    if (aql_state_poisoned_ || !stream_) return;
+    const int hot_cap = std::max(1, slot_hot_vram_cap_);
+    if (pageable_slot_cap_ <= hot_cap) return;
+    int span = std::max(w120_slot_partition_probe_span_, hot_cap);
+    if (span > pageable_slot_cap_) span = pageable_slot_cap_;
+    if (span <= hot_cap) return;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    native_pools_sync_for_cpu(true, true);
+    const bool has_kv = h_dsa_kv_pageable_ != nullptr && dsa_kv_pageable_layer_bytes_ != 0u && dsa_kv_row_bytes_ != 0u;
+    auto region = [&](const uint8_t* layer_base, size_t row_bytes, int r0, int r1, uint64_t& nonzero,
+                      uint64_t& sum) noexcept {
+        nonzero = 0u;
+        sum = 0xcbf29ce484222325ull; // FNV-1a 64
+        if (!layer_base) return;
+        const uint8_t* p = layer_base + static_cast<size_t>(r0) * row_bytes;
+        const size_t n = static_cast<size_t>(r1 - r0) * row_bytes;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t b = p[i];
+            nonzero += (b != 0u) ? 1u : 0u;
+            sum ^= static_cast<uint64_t>(b);
+            sum *= 0x100000001b3ull;
+        }
+    };
+    const size_t base = static_cast<size_t>(slot) * static_cast<size_t>(pageable_slot_cap_);
+    const uint8_t* idx_l0 = h_dsa_idx_k_pageable_ + base * dsa_idx_k_row_bytes_;
+    const uint8_t* kv_l0 = has_kv ? (h_dsa_kv_pageable_ + base * dsa_kv_row_bytes_) : nullptr;
+    uint64_t a_nz = 0u, a_sum = 0u, b_nz = 0u, b_sum = 0u, kva_sum = 0u, kvb_sum = 0u;
+    region(idx_l0, dsa_idx_k_row_bytes_, 0, hot_cap, a_nz, a_sum);
+    region(idx_l0, dsa_idx_k_row_bytes_, hot_cap, span, b_nz, b_sum);
+    uint64_t kv_a_nz = 0u, kv_b_nz = 0u; // KV: checksum only (nonzero counts discarded)
+    region(kv_l0, dsa_kv_row_bytes_, 0, hot_cap, kv_a_nz, kva_sum);
+    region(kv_l0, dsa_kv_row_bytes_, hot_cap, span, kv_b_nz, kvb_sum);
+    std::fprintf(stderr,
+        "[nemochonk][w120-probe] slot=%d prefill=[%d,%d) tier=%s stride=%d hot_cap=%d "
+        "A=[0,%d) idx_nonzero=%llu idx_sum=%016llx kv_sum=%016llx | B=[%d,%d) idx_nonzero=%llu idx_sum=%016llx kv_sum=%016llx | "
+        "scrubs=%llu suppressed=%llu spilled=%d\n",
+        slot, start_tok, end_tok, hot_vram_tier_active_ ? "hot" : "spilled", batch_active_slot_phys_stride(), hot_cap,
+        hot_cap, static_cast<unsigned long long>(a_nz), static_cast<unsigned long long>(a_sum),
+        static_cast<unsigned long long>(kva_sum),
+        hot_cap, span, static_cast<unsigned long long>(b_nz), static_cast<unsigned long long>(b_sum),
+        static_cast<unsigned long long>(kvb_sum),
+        static_cast<unsigned long long>(w119_rearm_scrubs_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(w120_rearm_hook_suppressed_.load(std::memory_order_relaxed)),
+        hot_vram_tier_spilled_ ? 1 : 0);
+    std::fflush(stderr);
 }
 
 bool NemoChonkEngine::try_rearm_hot_vram_for_batch(size_t needed_tokens) {
@@ -31303,6 +31520,11 @@ void NemoChonkEngine::init_pro7_dual_gpu_if_enabled() noexcept {
     // Wave-117C: zero-copy remote O/LSE unpack (hot_prefix_end == 0) + opt-in per-phase profiler.
     pro7_direct_out_ = resolve_bool_env("NEFON_PRO7_DIRECT_OUT", true);
     pro7_xtx_phase_.configure(resolve_bool_env("NEFON_PRO7_XTX_PHASE_TIMING", false));
+    // Wave-120 B: opt-in honest stage_d2h split (stage_sync_wait = XTX Pre-Pro7 graph drain,
+    // stage_copy = explicit pinned D2H). Default 0 keeps the single ev_pro7_q_ready_ sync.
+    pro7_stage_d2h_opt_ = resolve_bool_env("NEFON_PRO7_STAGE_D2H_OPT", false);
+    pro7_http_defer_.reset();
+    pro7_http_deferred_ = false;
     pro7_needs_reconnect_ = false;
     pro7_min_pos_ = std::clamp(resolve_int_env("NEFON_PRO7_MIN_POS", 0), 0, 8388608);
     pro7_native_auto_min_pos_ = std::clamp(
@@ -31398,6 +31620,13 @@ void NemoChonkEngine::init_pro7_dual_gpu_if_enabled() noexcept {
                 (void)cudaGetLastError();
                 ev_pro7_q_ready_ = nullptr;
             }
+            // Wave-120 B: second zero-timing event for the NEFON_PRO7_STAGE_D2H_OPT=1 split only.
+            if (pro7_stage_d2h_opt_ && ev_pro7_q_ready_ &&
+                cudaEventCreateWithFlags(&ev_pro7_pre_done_, cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ev_pro7_pre_done_ = nullptr;
+                pro7_stage_d2h_opt_ = false; // fail closed to the single-sync path
+            }
             std::fprintf(stderr,
                 "[nemochonk] NEFON_PRO7_DUAL_GPU=1 CONNECTED: shm=%s max_ctx=%llu slots=%u slot_stride=%llu k_pro=%u "
                 "dual_k8v8=%d timeout_ms=%u append_timeout_ms=%u b4_multi=%d prefill_offload=%d rolm_lend=%d "
@@ -31482,6 +31711,10 @@ void NemoChonkEngine::release_pro7_dual_gpu() noexcept {
         (void)cudaEventDestroy(ev_pro7_q_ready_);
         ev_pro7_q_ready_ = nullptr;
     }
+    if (ev_pro7_pre_done_) { // Wave-120 B
+        (void)cudaEventDestroy(ev_pro7_pre_done_);
+        ev_pro7_pre_done_ = nullptr;
+    }
     if (pro7_h_stage_pinned_) {
         (void)cudaFreeHost(pro7_h_stage_pinned_);
         pro7_h_stage_pinned_ = nullptr;
@@ -31512,6 +31745,31 @@ void NemoChonkEngine::release_pro7_dual_gpu() noexcept {
     }
 }
 
+// Wave-120 B: HTTP `reset_before_prefill` gate for W119b-A. See nemochonk_w120_pro7_prefix_skip_http.hpp.
+// Flag OFF => two relaxed loads and `false` (bit-identical eager reset, zero overhead). Only the
+// engine's own state is consulted; eval_prefill_impl stays the authority and fail-closes.
+bool NemoChonkEngine::pro7_prefix_skip_defers_http_reset(
+    const int64_t* tokens, int n_tokens, const omni::EmbedOverrideTable* mm_overrides) noexcept
+{
+    namespace w120b = hf::nemochonk::w120b;
+    if (!pro7_prefix_.enabled.load(std::memory_order_relaxed)) return false;
+    w120b::HttpResetDeferQuery q;
+    q.flag_enabled = true;
+    q.candidate_available = pro7_prefix_.available();
+    if (!q.candidate_available || !tokens || n_tokens <= 0 || cur_pos_ <= 0) return false;
+    q.has_mm = (mm_overrides != nullptr && !mm_overrides->empty());
+    q.ag_hybrid_enabled = ag_hybrid_enabled_;
+    q.mtp_window_active = mtp_window_tokens_ > 0;
+    q.cur_pos = cur_pos_;
+    q.n_tokens = n_tokens;
+    q.common_toks = w120b::common_prefix_len(
+        std::span<const int64_t>(history_ids_.data(), history_ids_.size()),
+        std::span<const int64_t>(tokens, static_cast<size_t>(n_tokens)), cur_pos_);
+    if (w120b::decide_http_reset(q) != w120b::HttpResetDecision::kDeferToEvalPrefill) return false;
+    pro7_http_defer_.defers.fetch_add(1, std::memory_order_relaxed);
+    pro7_http_deferred_ = true; // consumed at eval_prefill_impl entry (engine thread only)
+    return true;
+}
 void NemoChonkEngine::pro7_sync_truncate_if_needed(int target_pos) noexcept {
     pro7_join_upload();  // Wave-106: never truncate under an in-flight append
     if (!pro7_dual_gpu_enabled_) {
@@ -31784,9 +32042,18 @@ bool NemoChonkEngine::pro7_try_attend_and_merge_decode_layer(
         if (!q_already_staged) {
             const hf::nemochonk::w117c::ScopedXtxPhase ph_stage(
                 pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageD2h);
-            if (cudaMemcpyAsync(q_attn_host_ptr, d_dsa_q_, total_q * sizeof(float),
-                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-                cudaStreamSynchronize(stream_) != cudaSuccess) {
+            // Wave-120 B: eager path = pinned D2H enqueue (stage_copy) + full-stream sync
+            // (stage_sync_wait: drains every kernel enqueued so far, not only the Q projection).
+            bool q_copied = false;
+            {
+                const hf::nemochonk::w117c::ScopedXtxPhase ph_copy(
+                    pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageCopy);
+                q_copied = cudaMemcpyAsync(q_attn_host_ptr, d_dsa_q_, total_q * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream_) == cudaSuccess;
+            }
+            const hf::nemochonk::w117c::ScopedXtxPhase ph_wait(
+                pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageSyncWait);
+            if (!q_copied || cudaStreamSynchronize(stream_) != cudaSuccess) {
                 (void)cudaGetLastError();
                 pro7_client_.record_fallback();
                 return false;
@@ -31800,13 +32067,22 @@ bool NemoChonkEngine::pro7_try_attend_and_merge_decode_layer(
         if (!q_already_staged) {
             const hf::nemochonk::w117c::ScopedXtxPhase ph_stage(
                 pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageD2h);
-            if (cudaMemcpyAsync(q_attn_host_ptr, d_dsa_q_, total_q * sizeof(float),
-                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-                cudaMemcpyAsync(q_idx_buf, d_idx_q_, total_qi * sizeof(float),
-                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-                cudaMemcpyAsync(w_proj_buf, d_idx_w_scaled_, total_w * sizeof(float),
-                                cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-                cudaStreamSynchronize(stream_) != cudaSuccess) {
+            // Wave-120 B: eager path = 3 pinned D2H enqueues (stage_copy) + full-stream sync
+            // (stage_sync_wait: drains every kernel enqueued so far, not only the projections).
+            bool q_copied = false;
+            {
+                const hf::nemochonk::w117c::ScopedXtxPhase ph_copy(
+                    pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageCopy);
+                q_copied = cudaMemcpyAsync(q_attn_host_ptr, d_dsa_q_, total_q * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream_) == cudaSuccess &&
+                           cudaMemcpyAsync(q_idx_buf, d_idx_q_, total_qi * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream_) == cudaSuccess &&
+                           cudaMemcpyAsync(w_proj_buf, d_idx_w_scaled_, total_w * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream_) == cudaSuccess;
+            }
+            const hf::nemochonk::w117c::ScopedXtxPhase ph_wait(
+                pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageSyncWait);
+            if (!q_copied || cudaStreamSynchronize(stream_) != cudaSuccess) {
                 (void)cudaGetLastError();
                 pro7_client_.record_fallback();
                 return false;
@@ -45371,7 +45647,16 @@ bool NemoChonkEngine::try_run_dsa_block_pro7_segmented_graphed(
     // PHASE 2: Unified Pinned D2H + Optional XTX Mid-MoE || Pro VII Overlap
     //          (hides 512E MoE on m=1 and LC-dMoE on m=2,3 behind Pro VII!)
     // -----------------------------------------------------------------------
+    // Wave-120 B (NEFON_PRO7_STAGE_D2H_OPT=1, explicit-copy mode only): fence the Pre-Pro7 graph
+    // BEFORE the pinned D2H so the wait site can report stage_sync_wait (XTX compute drain) and
+    // stage_copy (D2H completion window) separately. Default OFF records nothing extra.
+    if (pro7_stage_d2h_opt_ && ev_pro7_pre_done_ && !in_graph_d2h) {
+        HF_CUDA_CHECK(cudaEventRecord(ev_pro7_pre_done_, stream_));
+    }
     if (!in_graph_d2h) {
+        // Wave-120 B: host enqueue cost of the explicit pinned D2H (0 calls when staged in-graph).
+        const hf::nemochonk::w117c::ScopedXtxPhase ph_copy_enqueue(
+            pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageCopy);
         HF_CUDA_CHECK(cudaMemcpyAsync(q_dst, d_dsa_q_, out_elems * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         if (need_idx_query) {
             HF_CUDA_CHECK(cudaMemcpyAsync(qi_dst, d_idx_q_, qi_elems * sizeof(float), cudaMemcpyDeviceToHost, stream_));
@@ -45536,9 +45821,27 @@ bool NemoChonkEngine::try_run_dsa_block_pro7_segmented_graphed(
         // Wait ONLY for Pre-Pro7 + pinned D2H (not Mid-MoE!); seq_cst orders CPU reads of
         // MTYPE_NC KV/Idx pools & coherent pinned Q/IdxQ/W after GFX11 GL2 writeback.
         {
+            // Wave-120 B audit [C]: this single cudaEventDisableTiming sync IS the stage_d2h metric.
+            // It waits for the in-order stream to drain [previous DSA layer's Post graph] + the
+            // Pre-Pro7 graph (MoE pre-dispatch + DSA QKV/Idx GEMMs + KV/IdxK quant stores + the
+            // in-graph pinned D2H in production) => an unavoidable XTX compute wait, not a copy
+            // or a redundant sync (Mid-MoE was already enqueued above). stage_d2h stays the total.
             const hf::nemochonk::w117c::ScopedXtxPhase ph_stage(
                 pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageD2h);
-            HF_CUDA_CHECK(cudaEventSynchronize(ev_pro7_q_ready_));
+            if (pro7_stage_d2h_opt_ && ev_pro7_pre_done_ && !in_graph_d2h) {
+                // Explicit-copy mode: split compute drain vs D2H completion window.
+                hf::nemochonk::w117c::ScopedXtxPhase ph_wait( // non-const: stop() below fences the compute-drain window
+                    pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageSyncWait);
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_pro7_pre_done_));
+                ph_wait.stop();
+                const hf::nemochonk::w117c::ScopedXtxPhase ph_copy(
+                    pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageCopy);
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_pro7_q_ready_));
+            } else {
+                const hf::nemochonk::w117c::ScopedXtxPhase ph_wait(
+                    pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageSyncWait);
+                HF_CUDA_CHECK(cudaEventSynchronize(ev_pro7_q_ready_));
+            }
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         kv_native_writes_pending_ = false;
@@ -45550,6 +45853,9 @@ bool NemoChonkEngine::try_run_dsa_block_pro7_segmented_graphed(
             (kv_native_noncoherent_ || kv_native_writes_pending_) ||
             (idx_native_noncoherent_ || idx_native_writes_pending_) ||
             (hot_vram_tier_active_ && hot_kv_noncoherent_);
+        // Wave-120 B: non-overlap fallback = full-stream sync (XTX compute drain), no copy split.
+        const hf::nemochonk::w117c::ScopedXtxPhase ph_wait(
+            pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::StageSyncWait);
         native_pools_sync_for_cpu(/*need_kv=*/true, /*need_idx=*/true);
         if (!pool_will_sync) {
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -49283,9 +49589,8 @@ void NemoChonkEngine::forward_prefill_superbatch(
     }
     // Wave-110 C (Opus 2.4): a deferred Hot-VRAM re-arm stays pending across non-fitting
     // requests instead of being cleared by the first one; only a successful re-arm clears it.
-    if (past_len == 0 && hf::nemochonk::w110c::should_rearm_hot_vram_now(
-            hot_vram_rearm_pending_, hot_vram_tier_active_, std::max(M_wide, prefill_abs_end),
-            hot_vram_tier_tokens_)) {
+    // Wave-120 C: never inside a W49A batch slot prefill (stride was fixed on entry; admission chose the tier).
+    if (past_len == 0 && deferred_rearm_hook_now(std::max(M_wide, prefill_abs_end))) {
         rearm_hot_vram_tier_from_spilled();
     }
     maybe_spill_hot_tier_to_pageable(past_len + M_wide);
@@ -49830,9 +50135,8 @@ void NemoChonkEngine::forward_chunk(
             std::to_string(past_len + M) + " > " + std::to_string(max_seq_len_) + ")");
     }
     // Wave-110 C (Opus 2.4): sticky deferred re-arm (see forward_prefill_superbatch).
-    if (past_len == 0 && hf::nemochonk::w110c::should_rearm_hot_vram_now(
-            hot_vram_rearm_pending_, hot_vram_tier_active_, std::max(M, prefill_abs_end),
-            hot_vram_tier_tokens_)) {
+    // Wave-120 C: never inside a W49A batch slot prefill (stride was fixed on entry; admission chose the tier).
+    if (past_len == 0 && deferred_rearm_hook_now(std::max(M, prefill_abs_end))) {
         rearm_hot_vram_tier_from_spilled();
     }
     maybe_spill_hot_tier_to_pageable(past_len + M);
@@ -53439,6 +53743,9 @@ void NemoChonkEngine::eval_prefill_impl(
     const std::function<bool()>& cancel_check,
     bool cancel_at_chunk_boundary_only)
 {
+    // Wave-120 B: consume the HTTP reset deferral flag on every entry (incl. throw paths) so a
+    // request that never reaches the solo restore branch can never pollute the next one.
+    const bool pro7_http_deferred = std::exchange(pro7_http_deferred_, false);
     if (!initialized_) {
         throw std::runtime_error("NemoChonkEngine::eval_prefill: engine not initialized");
     }
@@ -53616,6 +53923,11 @@ void NemoChonkEngine::eval_prefill_impl(
                 std::all_of(pro7_slot_synced_rows_.begin() + 1, pro7_slot_synced_rows_.end(),
                     [](const auto& slot) { return std::all_of(slot.begin(), slot.end(),
                         [](uint32_t rows) { return rows == 0; }); });
+            // Wave-120 B: a deferred HTTP reset that still lands here with preserve==false is
+            // exactly the old eager reset (reset_sequence_impl(false) below) - only counted.
+            if (pro7_http_deferred && !preserve) {
+                pro7_http_defer_.fallbacks.fetch_add(1, std::memory_order_relaxed);
+            }
             struct RestoreGuard {
                 NemoChonkEngine& engine;
                 ~RestoreGuard() {

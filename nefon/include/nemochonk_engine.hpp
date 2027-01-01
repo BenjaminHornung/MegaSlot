@@ -40,7 +40,10 @@
 #include "nemochonk_w115_b4_spill_idx.hpp" // Wave-115 P0: W49A spilled B=4 host-idx stride + decode clock (pure C++20)
 #include "nemochonk_w117_b4_spill_gpu_idx.hpp" // Wave-117 A: opt-in GPU idx for W49A spilled B=4 (pure C++20)
 #include "nemochonk_w119_pro7_prefix_skip.hpp"
+#include "nemochonk_w120_pro7_prefix_skip_http.hpp" // Wave-120 B: HTTP reset_before_prefill <-> Pro VII prefix skip (pure C++20)
+#include "nemochonk_w120_sigusr1_backtrace.hpp" // Wave-120 B: lock-free SIGUSR1 live-deadlock stack dump probe (pure C++20)
 #include "nemochonk_w119_rearm_scrub.hpp" // Wave-119 A: solo spill -> Hot-VRAM re-arm state scrub (pure C++20)
+#include "nemochonk_w120_c_batch_rearm_guard.hpp" // Wave-120 C: legacy solo re-arm hook vs W49A batch-slot prefill (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -191,7 +194,7 @@ constexpr int decode_ckpt_effective_old(int old_pos, int pending_from) noexcept 
 } // namespace w114
 // [W114_POLICY_END]
 
-namespace lastkv { struct Adapter; }
+namespace lastkv { struct Adapter; struct DeviceState; struct Route; }
 namespace gdp_strider { template <std::size_t NumDsaLayers> class GdpGateStrider; }
 namespace online_ttt {
 template <std::size_t Rank, std::size_t RingCapacity, std::size_t HiddenDim, std::size_t MaxTopK, typename HiddenT>
@@ -1625,6 +1628,12 @@ public:
     NemoChonkEngine();
     ~NemoChonkEngine();
     const lastkv::Adapter* lastkv_adapter() const noexcept { return lastkv_.get(); }
+    // Wave-120 Track A: live LastKV device state (nullptr until init_lastkv_device(); routing_active
+    // and reclaim_enabled are always false in W120-A, see lastkv::routing_paths()).
+    const lastkv::DeviceState* lastkv_device_state() const noexcept { return lastkv_dev_.get(); }
+    // Routing decision for one DSA layer inside run_mixer. Inactive for every layer in W120-A
+    // (all paths gated); Wave-121 lifts it per path once the donor-index contract exists.
+    lastkv::Route lastkv_route(int qo) const noexcept;
 
     NemoChonkEngine(const NemoChonkEngine&) = delete;
     NemoChonkEngine& operator=(const NemoChonkEngine&) = delete;
@@ -2834,16 +2843,34 @@ public:
     bool pro7_ipc_connected() const noexcept {
         return pro7_dual_gpu_enabled_ && pro7_client_.connected();
     }
+    // Wave-120 B: must the HTTP `reset_before_prefill` (plan_nemochonk_prefill: prefix_hit >
+    // live current_seq_len) be DEFERRED into eval_prefill_impl so W119b-A can evaluate the
+    // resident Pro VII prefix candidate? Returns false (=> caller runs the eager reset, which is
+    // bit-identical to the previous behaviour) unless NEFON_PRO7_PREFIX_SKIP_REUPLOAD=1, a chain
+    // is staged, the live history shares >= 1 block with the prompt and is NOT a strict prefix of
+    // it (that case keeps the eager reset so the longer disk snapshot is restored). On true it
+    // records the deferral (pro7_http_defer_ + a per-request flag consumed by eval_prefill_impl,
+    // which then performs the identical reset itself via `if (cur_pos_ > 0)
+    // reset_sequence_impl(preserve)` and fail-closes through RestoreGuard on any miss/exception).
+    bool pro7_prefix_skip_defers_http_reset(const int64_t* tokens, int n_tokens,
+                                            const omni::EmbedOverrideTable* mm_overrides) noexcept;
     hf::nemochonk::pro7_ipc::Pro7Stats pro7_dual_gpu_stats() const noexcept {
         auto stats = pro7_client_.stats(pro7_dual_gpu_enabled_);
         stats.prefix_skip_enabled = pro7_prefix_.enabled;
         stats.prefix_skip_hits = pro7_prefix_.hits.load(std::memory_order_relaxed);
         stats.prefix_skip_rows_saved = pro7_prefix_.saved.load(std::memory_order_relaxed);
         stats.prefix_skip_fallbacks = pro7_prefix_.fallbacks.load(std::memory_order_relaxed);
+        stats.prefix_skip_http_defers = pro7_http_defer_.defers.load(std::memory_order_relaxed);
+        stats.prefix_skip_http_fallbacks = pro7_http_defer_.fallbacks.load(std::memory_order_relaxed);
+        stats.stage_d2h_opt = pro7_stage_d2h_opt_;
         return stats;
     }
     uint64_t w119_rearm_scrub_count() const noexcept {
         return w119_rearm_scrubs_.load(std::memory_order_relaxed);
+    }
+    // Wave-120 C: times the legacy solo re-arm hook was refused inside a W49A batch-slot prefill.
+    uint64_t w120_rearm_hook_suppressed() const noexcept {
+        return w120_rearm_hook_suppressed_.load(std::memory_order_relaxed);
     }
     // Wave-117C: NEFON_PRO7_XTX_PHASE_TIMING=1 per-phase XTX/host decode-round profile (lock-free read).
     hf::nemochonk::w117c::XtxPhaseSnapshot pro7_xtx_phase_snapshot() const noexcept {
@@ -2978,6 +3005,15 @@ public:
 
 private:
     std::unique_ptr<lastkv::Adapter> lastkv_;
+    // Wave-120 Track A: LastKV device adapter (single outside-arena cudaMalloc after arena_.freeze(),
+    // so the expert pool and .mslot arena layout are untouched by construction).
+    std::unique_ptr<lastkv::DeviceState> lastkv_dev_;
+    uint8_t* d_lastkv_dev_buf_ = nullptr;      // [matrix_bytes | q_proj scratch | o_proj scratch]
+    uint64_t  lastkv_dev_buf_bytes_ = 0;
+    float*    d_lastkv_q_proj_ = nullptr;      // [kMaxM * 16, 256] f32, graph-capture-safe fixed address
+    float*    d_lastkv_o_proj_ = nullptr;      // [kMaxM * 16, 256] f32
+    void init_lastkv_device();
+    void release_lastkv_device() noexcept;
     static constexpr int PREFIX_BLOCK_TOKENS = 256;
 
     struct WideConnectionWeights {
@@ -5133,6 +5169,37 @@ private:
     uint64_t              w117_b4_spill_gpu_idx_steps_ = 0;
     uint64_t              w117_b4_spill_gpu_idx_fallbacks_ = 0;
     std::atomic<uint64_t> w119_rearm_scrubs_{0};
+    // Wave-120 C: >0 while prefill_slot_range()/append_tokens_to_slot() (W49A batch slots) is on the
+    // stack; the legacy deferred Hot-VRAM re-arm hook must not fire there (see nemochonk_w120_c_batch_rearm_guard.hpp).
+    int                   batch_slot_prefill_depth_ = 0;
+    std::atomic<uint64_t> w120_rearm_hook_suppressed_{0};
+    // Wave-120 C opt-in diagnostic (NEFON_W120_SLOT_PARTITION_PROBE=1, default OFF): after each slot
+    // prefill log CPU checksums of that slot's pageable rows on both sides of slot_hot_vram_cap_.
+    bool                  w120_slot_partition_probe_ = false;
+    int                   w120_slot_partition_probe_span_ = 0;
+    void w120_slot_partition_probe(int slot, int start_tok, int end_tok) noexcept;
+    // Scope guard: >0 while a W49A batch slot prefill (prefill_slot_range / append_tokens_to_slot) is on the stack.
+    struct BatchSlotPrefillScope {
+        int& depth;
+        explicit BatchSlotPrefillScope(int& d) noexcept : depth(d) { ++depth; }
+        ~BatchSlotPrefillScope() { --depth; }
+        BatchSlotPrefillScope(const BatchSlotPrefillScope&) = delete;
+        BatchSlotPrefillScope& operator=(const BatchSlotPrefillScope&) = delete;
+    };
+    // Wave-120 C: deferred Hot-VRAM re-arm decision for forward_chunk() / forward_prefill_superbatch().
+    // Solo requests behave exactly as at cf400f4 (w110c::should_rearm_hot_vram_now); inside a W49A batch
+    // slot prefill the hook never fires: the runner's admission already chose the tier and
+    // prefill_slot_range() derived kv_row_offset_ from the stride of the tier active on entry.
+    bool deferred_rearm_hook_now(int target_tokens) noexcept {
+        const hf::nemochonk::w120c::RearmHookInput in{
+            hot_vram_rearm_pending_, hot_vram_tier_active_, target_tokens, hot_vram_tier_tokens_,
+            w49a_batch_decode_, max_batch_slots_, batch_slot_prefill_depth_};
+        if (hf::nemochonk::w120c::batch_slot_prefill_active(in) &&
+            hf::nemochonk::w120c::solo_rearm_wants(in)) {
+            w120_rearm_hook_suppressed_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return hf::nemochonk::w120c::rearm_hook_fires(in);
+    }
     bool                  p1c_auto_hot_alias_with_remirror_ = true;
     bool                  p1c_hot_alias_env_forced_off_ = false;
     bool                  p1c_hot_alias_dirtied_dual_zone_ = false;
@@ -6328,6 +6395,13 @@ private:
     uint32_t                                              pro7_append_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultAppendTimeoutMs;
     hf::nemochonk::pro7_ipc::Pro7IpcClient                pro7_client_{};
     nemochonk::w119b::ResidentPrefix pro7_prefix_;
+    nemochonk::w120b::HttpResetDeferCounters pro7_http_defer_{}; // Wave-120 B: HTTP reset deferrals / late fallbacks
+    bool pro7_http_deferred_ = false; // engine-thread-only: set by pro7_prefix_skip_defers_http_reset(), consumed at eval_prefill_impl entry
+    // Wave-120 B: NEFON_PRO7_STAGE_D2H_OPT=1 splits stage_d2h into stage_sync_wait (XTX Pre-Pro7
+    // graph drain) + stage_copy (explicit pinned D2H) with a second zero-timing event recorded
+    // before the explicit copies. Default 0 keeps the single ev_pro7_q_ready_ sync byte-identical.
+    bool pro7_stage_d2h_opt_ = false;
+    cudaEvent_t                                           ev_pro7_pre_done_ = nullptr;
     bool pro7_restore_pending_ = false;
     uint32_t pro7_restore_rows_ = 0;
     std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>    pro7_synced_rows_{};

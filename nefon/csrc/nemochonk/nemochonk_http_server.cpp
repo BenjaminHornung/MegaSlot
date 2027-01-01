@@ -1,7 +1,9 @@
 #include "nemochonk_http_server.hpp"
-#include "nemochonk_lastkv_adapter.hpp"
+#include "nemochonk_lastkv_device.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w118_think_hardclose.hpp"
+#include "nemochonk_w120_pro7_prefix_skip_http.hpp" // Wave-120 B: HTTP reset_before_prefill <-> Pro VII prefix skip
+#include "nemochonk_repo_kv_slab_5l_wiring.hpp" // Wave-120 C: 5L Repo-KV Slab live HTTP routes (NEFON_PRO7_REPO_KV_SLAB_5L, default OFF)
 #include "env_compat.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
@@ -1189,6 +1191,7 @@ size_t engine_prefix_match_len(const Eng& eng,
         return static_cast<size_t>(eng.prefix_match_len(ids64));
     }
 }
+
 
 template <typename Eng>
 int32_t engine_eval_prefill(Eng& eng,
@@ -5461,6 +5464,17 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     // Request-entry timestamp: the persistent wall-clock deadline must include prefill
     // (and any in-server queueing), not just the decode loop (Astra-style absolute deadline).
     const auto req_start_tp = std::chrono::steady_clock::now();
+    // Wave-120 B: register THIS inference (httplib pool) thread as the compute worker for the
+    // SIGUSR1 live-deadlock stack dump and link the LiveTelemetry atomics to it. Not installed
+    // => slot -1 and every mirror is a single relaxed load.
+    struct W120WorkerScope {
+        hf::nemochonk::w120sig::ComputeWorkerGuard guard;
+        LiveTelemetry& tel;
+        W120WorkerScope(uint64_t req_id, uint32_t n, LiveTelemetry& t) noexcept : guard(req_id, n), tel(t) {
+            tel.set_w120_worker_slot(guard.slot());
+        }
+        ~W120WorkerScope() { tel.set_w120_worker_slot(-1); }
+    } w120_scope(rid, static_cast<uint32_t>(prompt_ids.size()), telemetry_);
     const std::shared_ptr<const RuntimeConfig> rc = rc_in ? rc_in : rt_cfg_.load();
     NemoChonkGenResult res;
     const bool deepconf_env_enabled = deepconf_env_flag_enabled();
@@ -5980,7 +5994,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
 
     const auto tp0 = std::chrono::steady_clock::now();
     if (prefill_plan.reset_before_prefill) {
-        engine_.reset_sequence();
+        // Wave-120 B: eager reset unless the engine defers it into eval_prefill_impl for W119b-A.
+        engine_reset_before_prefill(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                                    params.mm_overrides.get());
     } else if (prefill_plan.eval_start > 0 &&
                static_cast<int>(prefill_plan.eval_start) < engine_.current_seq_len()) {
         engine_.truncate_to(static_cast<int>(prefill_plan.eval_start));
@@ -11376,7 +11392,8 @@ void NemoChonkHttpServer::run_cohort_batch(
             if (!live_exact) {
                 live_exact_clear();
                 if (prefill_plan.reset_before_prefill) {
-                    engine_.reset_sequence();
+                    // Wave-120 B: shared solo prefill of the cohort lead; defer for W119b-A when eligible.
+                    engine_reset_before_prefill(engine_, prompt.data(), static_cast<int>(prompt.size()), nullptr);
                 } else if (prefill_plan.eval_start > 0 &&
                            static_cast<int>(prefill_plan.eval_start) < engine_.current_seq_len()) {
                     engine_.truncate_to(static_cast<int>(prefill_plan.eval_start));
@@ -12372,7 +12389,9 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
 
     const auto tp0 = std::chrono::steady_clock::now();
     if (prefill_plan.reset_before_prefill) {
-        engine_.reset_sequence();
+        // Wave-120 B: eager reset unless the engine defers it into eval_prefill_impl for W119b-A.
+        engine_reset_before_prefill(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                                    mm_overrides.get());
     } else if (prefill_plan.eval_start > 0 &&
                static_cast<int>(prefill_plan.eval_start) < engine_.current_seq_len()) {
         engine_.truncate_to(static_cast<int>(prefill_plan.eval_start));
@@ -12453,6 +12472,19 @@ NemoChonkWarmResult NemoChonkHttpServer::run_prefill_only(
 void NemoChonkHttpServer::run() {
     refresh_vram_snapshot();
     httplib::Server svr;
+    // Wave-120 Track C: 5L Late-Mount Repo-KV Slab control plane (NEFON_PRO7_REPO_KV_SLAB_5L, default OFF).
+    // One bridge for the server's lifetime; OFF leaves it unconfigured so every route answers the
+    // deterministic 200 {"enabled":false} without touching state or a mutex.
+    namespace slab5l_http = hf::nemochonk::repo_kv_slab_5l::http;
+    const slab5l_http::WiringConfig repo_kv_slab_5l_wiring =
+        slab5l_http::resolve_wiring(hf::env::get("NEFON_PRO7_REPO_KV_SLAB_5L"), hf::env::get("NEFON_PRO7_REPO_KV_SLAB_5L_TOKENS"));
+    slab5l_http::RepoKvSlab5lHttpBridge repo_kv_slab_5l_bridge;
+    slab5l_http::configure_bridge(repo_kv_slab_5l_bridge, repo_kv_slab_5l_wiring);
+    auto repo_kv_slab_5l_summary_json = [&]() -> nlohmann::json {
+        const std::string raw = slab5l_http::summary_json(repo_kv_slab_5l_bridge, repo_kv_slab_5l_wiring);
+        nlohmann::json j = nlohmann::json::parse(raw, nullptr, /*allow_exceptions=*/false);
+        return j.is_discarded() ? nlohmann::json{{"enabled", false}} : j;
+    };
     svr_ptr_.store(&svr, std::memory_order_release);
 
     const int http_timeout_sec = resolve_http_timeout_sec(effective_max_ctx());
@@ -12704,6 +12736,8 @@ void NemoChonkHttpServer::run() {
         const auto v4_seg_tel = engine_.v4_seg_graph_telemetry();
         return {
             {"w119_rearm_scrub_count", engine_.w119_rearm_scrub_count()},
+            {"w120_rearm_hook_suppressed", engine_.w120_rearm_hook_suppressed()},
+            {"repo_kv_slab_5l", repo_kv_slab_5l_summary_json()},
             {"status", "ok"},
             {"engine", "nemochonk"},
             {"version", NEFON_VERSION},
@@ -12713,7 +12747,9 @@ void NemoChonkHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"features", feats},
-            {"lastkv", lastkv::health(engine_.lastkv_adapter())},
+            {"lastkv", lastkv::health(engine_.lastkv_adapter(),
+                                      engine_.lastkv_device_state() ? *engine_.lastkv_device_state()
+                                                                     : lastkv::DeviceState{})},
             {"vision", engine_.has_vision()},
             {"vision_status", {
                 {"ready", vs.ready},
@@ -12964,6 +13000,7 @@ void NemoChonkHttpServer::run() {
         return {
             {"engine", "nemochonk"},
             {"version", NEFON_VERSION},
+            {"repo_kv_slab_5l", repo_kv_slab_5l_summary_json()}, // Wave-120 C: {"enabled":false} unless NEFON_PRO7_REPO_KV_SLAB_5L=1
 #if defined(NEFON_USE_HIP)
             {"backend", "hip"},
 #else
@@ -13136,6 +13173,7 @@ void NemoChonkHttpServer::run() {
                     {"multislot_host_spills", engine_.batch_multislot_host_spills()},
                     {"engine_spill_backpressure", engine_.batch_spill_backpressure_count()},
                     {"w119_rearm_scrub_count", engine_.w119_rearm_scrub_count()},
+                    {"w120_rearm_hook_suppressed", engine_.w120_rearm_hook_suppressed()},
                     {"shared_lora_admits", rs.shared_lora_admits},
                     {"divergent_lora_rejects", rs.divergent_lora_rejects},
                     {"grammar_masked_steps", rs.grammar_masked_steps},
@@ -13264,6 +13302,10 @@ void NemoChonkHttpServer::run() {
                     {"prefix_skip_hits", p7.prefix_skip_hits},
                     {"prefix_skip_rows_saved", p7.prefix_skip_rows_saved},
                     {"prefix_skip_fallbacks", p7.prefix_skip_fallbacks},
+                    // Wave-120 B: HTTP reset_before_prefill deferrals into eval_prefill_impl.
+                    {"prefix_skip_http_defers", p7.prefix_skip_http_defers},
+                    {"prefix_skip_http_fallbacks", p7.prefix_skip_http_fallbacks},
+                    {"stage_d2h_opt", p7.stage_d2h_opt},
                     {"lazy_truncates_deferred", p7.lazy_truncates_deferred},
                     {"lazy_truncates_folded", p7.lazy_truncates_folded},
                     {"lazy_truncates_flushed", p7.lazy_truncates_flushed},
@@ -16383,6 +16425,35 @@ void NemoChonkHttpServer::run() {
                 }
             });
     });
+
+    // Wave-120 Track C: 5L Repo-KV Slab live routes, registered last so every generation route
+    // above is untouched. GET /api/repo_kv_slab_5l/status + POST .../{mount,acquire,release,
+    // tombstone,compact}; every forwarded method goes through the bridge so a wrong method is
+    // the bridge's 405. Unknown paths never reach here (httplib 404). Default OFF.
+    {
+        auto slab5l_handler = [&repo_kv_slab_5l_bridge](const httplib::Request& req, httplib::Response& res) {
+            const bool ours = slab5l_http::serve_into(
+                repo_kv_slab_5l_bridge, req.method, req.path, req.body,
+                [&](int status) { res.status = static_cast<int>(status); },
+                [&](std::string body, const char* content_type) { res.set_content(std::move(body), content_type); });
+            if (!ours) res.status = 404;
+        };
+        for (size_t i = 0u; i < slab5l_http::kRouteCount; ++i) {
+            const std::string path = slab5l_http::route_path(i);
+            svr.Get(path, slab5l_handler);
+            svr.Post(path, slab5l_handler);
+            svr.Put(path, slab5l_handler);
+            svr.Delete(path, slab5l_handler);
+            svr.Patch(path, slab5l_handler);
+        }
+        if (repo_kv_slab_5l_wiring.enabled) {
+            std::fprintf(stderr, "[NemoChonkServer] repo_kv_slab_5l HTTP control plane ON (6 routes, default_repo_tokens=%llu)\n",
+                         static_cast<unsigned long long>(repo_kv_slab_5l_wiring.default_repo_tokens));
+        } else {
+            std::fprintf(stderr, "[NemoChonkServer] repo_kv_slab_5l HTTP control plane OFF (routes answer 200 {\"enabled\":false})\n");
+        }
+        std::fflush(stderr);
+    }
 
     std::printf("[NemoChonkServer] Listening on http://%s:%d (model=%s, max_ctx=%d, mtp=%s)\n",
                 cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str(), effective_max_ctx(),

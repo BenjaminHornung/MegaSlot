@@ -234,6 +234,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_prefill_box64.cu
         csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
+        csrc/nemochonk/nemochonk_lastkv_device.cu
         PROPERTIES
             LANGUAGE HIP
     )
@@ -271,7 +272,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
         csrc/nemochonk/nemochonk_prefill_box64.cu
         csrc/nemochonk/nemochonk_prefill_kv_gather.cu
-        csrc/nemochonk/nemochonk_dfly21_drafter.cu)
+        csrc/nemochonk/nemochonk_dfly21_drafter.cu
+        csrc/nemochonk/nemochonk_lastkv_device.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC
@@ -2359,6 +2361,19 @@ if(BUILD_TESTING)
         target_link_options(test_w119b_b_fastloop_m8_exec_cpu PRIVATE -fsanitize=address,undefined)
     endif()
     add_test(NAME test_w119b_b_fastloop_m8_exec_cpu COMMAND test_w119b_b_fastloop_m8_exec_cpu)
+    # Wave-120 Track A: LastKV device plan, kernel mirror, fail-closed gate and /health schema.
+    add_executable(test_w120_a_lastkv_device_cpu tests/test_w120_a_lastkv_device_cpu.cpp)
+    target_include_directories(test_w120_a_lastkv_device_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w120_a_lastkv_device_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w120_a_lastkv_device_cpu PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wpedantic
+            -Wshadow -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w120_a_lastkv_device_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w120_a_lastkv_device_cpu COMMAND test_w120_a_lastkv_device_cpu)
 
 
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
@@ -2810,6 +2825,27 @@ if(BUILD_TESTING)
     target_compile_features(test_w119b_a_pro7_prefix_skip_cpu PRIVATE cxx_std_20)
     add_test(NAME test_w119b_a_pro7_prefix_skip_cpu COMMAND test_w119b_a_pro7_prefix_skip_cpu)
 
+    # CPU-only ASan+UBSan -Werror: Wave-120 Track B (HTTP reset_before_prefill deferral into
+    # eval_prefill_impl for W119b-A + stage_d2h split telemetry + SIGUSR1 live-deadlock stack dump).
+    # Includes nemochonk_http_server.hpp, so it needs the HIP compat shim and the HIP headers (host-only).
+    add_executable(test_w120_b_prefix_skip_http_and_diag_cpu tests/test_w120_b_prefix_skip_http_and_diag_cpu.cpp)
+    target_include_directories(test_w120_b_prefix_skip_http_and_diag_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w120_b_prefix_skip_http_and_diag_cpu PRIVATE cxx_std_20)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w120_b_prefix_skip_http_and_diag_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w120_b_prefix_skip_http_and_diag_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w120_b_prefix_skip_http_and_diag_cpu PRIVATE hip::host)
+    else()
+        target_link_libraries(test_w120_b_prefix_skip_http_and_diag_cpu PRIVATE CUDA::cudart)
+    endif()
+    target_compile_options(test_w120_b_prefix_skip_http_and_diag_cpu PRIVATE -Wall -Wextra -Werror
+        -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -gdwarf-4)
+    target_link_options(test_w120_b_prefix_skip_http_and_diag_cpu PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_w120_b_prefix_skip_http_and_diag_cpu PRIVATE Threads::Threads rt)
+    add_test(NAME test_w120_b_prefix_skip_http_and_diag_cpu COMMAND test_w120_b_prefix_skip_http_and_diag_cpu)
+
     # CPU-only: Wave-114 P0 (Opus audit) B=4 unlock cap clamp + Pro VII batch crossover.
     set(_w114_inc "${CMAKE_CURRENT_BINARY_DIR}/w114_policy.inc")
     add_custom_command(OUTPUT "${_w114_inc}"
@@ -2861,6 +2897,23 @@ if(BUILD_TESTING)
         target_link_options(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE -fsanitize=address,undefined)
         target_link_libraries(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE Threads::Threads)
         add_test(NAME test_w119_a_solo432k_to_b4_slot0_cpu COMMAND test_w119_a_solo432k_to_b4_slot0_cpu)
+    endif()
+
+    # CPU-only: Wave-120 Track C legacy solo re-arm hook vs W49A batch-slot prefill (cohort tier/stride
+    # simulation, real w110c/w111 admission rules) + 5L Repo-KV Slab HTTP wiring (gate, 405, KILL-1/3,
+    # round trip, /health summary). ASan+UBSan, -Werror.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w120_c_slot0_and_5l_http_cpu tests/test_w120_c_slot0_and_5l_http_cpu.cpp)
+        target_include_directories(test_w120_c_slot0_and_5l_http_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w120_c_slot0_and_5l_http_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w120_c_slot0_and_5l_http_cpu PRIVATE -Wall -Wextra -Werror
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w120_c_slot0_and_5l_http_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w120_c_slot0_and_5l_http_cpu PRIVATE Threads::Threads)
+        add_test(NAME test_w120_c_slot0_and_5l_http_cpu COMMAND test_w120_c_slot0_and_5l_http_cpu)
     endif()
 
     # CPU-only: Wave-117 Track C XTX/host 432K Pro VII phase profiler, append routing, zero-copy O/LSE.
