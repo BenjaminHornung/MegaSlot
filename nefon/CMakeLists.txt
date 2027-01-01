@@ -3094,6 +3094,14 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w128_b_pkt_sampler_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w128_b_pkt_sampler_cpu COMMAND test_w128_b_pkt_sampler_cpu)
+
+        add_executable(test_w130_c_pkt_sampler_row_bans_cpu tests/test_w130_c_pkt_sampler_row_bans_cpu.cpp)
+        target_include_directories(test_w130_c_pkt_sampler_row_bans_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w130_c_pkt_sampler_row_bans_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w130_c_pkt_sampler_row_bans_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w130_c_pkt_sampler_row_bans_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w130_c_pkt_sampler_row_bans_cpu COMMAND test_w130_c_pkt_sampler_row_bans_cpu)
     endif()
 
     # CPU-only: Wave-125-A NEFON_B4_VRAM_BOX64_INDEX (default OFF) -- 17 MiB Box64 in XTX VRAM for the
@@ -3145,6 +3153,17 @@ if(BUILD_TESTING)
         target_link_options(test_w129_a_vram_idx_and_mtp_tau_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w129_a_vram_idx_and_mtp_tau_cpu COMMAND test_w129_a_vram_idx_and_mtp_tau_cpu)
 
+        add_executable(test_w130_d_vram_idx_split_tail_cpu tests/test_w130_d_vram_idx_split_tail_cpu.cpp)
+        target_include_directories(test_w130_d_vram_idx_split_tail_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w130_d_vram_idx_split_tail_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w130_d_vram_idx_split_tail_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w130_d_vram_idx_split_tail_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w130_d_vram_idx_split_tail_cpu COMMAND test_w130_d_vram_idx_split_tail_cpu)
+
         add_executable(test_w125_c_sb_decensor_graph_churn_cpu tests/test_w125_c_sb_decensor_graph_churn_cpu.cpp)
         target_include_directories(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -3155,6 +3174,17 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w125_c_sb_decensor_graph_churn_cpu COMMAND test_w125_c_sb_decensor_graph_churn_cpu)
+
+        add_executable(test_w130_a_dense_gdp_lmhead_cpu tests/test_w130_a_dense_gdp_lmhead_cpu.cpp)
+        target_include_directories(test_w130_a_dense_gdp_lmhead_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w130_a_dense_gdp_lmhead_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w130_a_dense_gdp_lmhead_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w130_a_dense_gdp_lmhead_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w130_a_dense_gdp_lmhead_cpu COMMAND test_w130_a_dense_gdp_lmhead_cpu)
 
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)

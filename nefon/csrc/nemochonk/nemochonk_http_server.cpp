@@ -13248,6 +13248,8 @@ void NemoChonkHttpServer::run() {
                     {"b4_pkt_sampler_enabled", engine_.b4_pkt_sampler_enabled()},
                     {"b4_pkt_sampler_calls", engine_.b4_pkt_sampler_calls()},
                     {"b4_pkt_sampler_fallbacks", engine_.b4_pkt_sampler_fallbacks()},
+                    {"b4_pkt_sampler_row_bans_enabled", engine_.b4_pkt_sampler_row_bans_enabled()},
+                    {"b4_pkt_sampler_row_bans_steps", engine_.b4_pkt_sampler_row_bans_steps()},
                     {"b4_topk_reuse_hits", b4t.topk_reuse_hits},
                     {"b4_topk_reuse_veto_pro7", b4t.topk_reuse_veto_pro7},
                     {"b4_topk_reuse_veto_mismatch", b4t.topk_reuse_veto_mismatch},
@@ -13369,6 +13371,10 @@ void NemoChonkHttpServer::run() {
                     {"b4_vram_idx_pool_host_fallbacks", engine_.w129a_b4_vram_idx_host_fallbacks()},
                     {"b4_vram_idx_pool_catchup_syncs", engine_.w129a_b4_vram_idx_catchup_syncs()},
                     {"b4_vram_idx_pool_pcie_bytes_saved", engine_.w129a_b4_vram_idx_pcie_bytes_saved()},
+                    // Wave-130-D: Hybrid split-tail GDDR6+Host index scan telemetry.
+                    {"b4_vram_idx_split_tail_enabled", engine_.w130d_b4_vram_idx_split_tail_enabled()},
+                    {"b4_vram_idx_split_tail_steps", engine_.w130d_b4_vram_idx_split_tail_steps()},
+                    {"b4_vram_idx_split_tail_host_bytes", engine_.w130d_b4_vram_idx_split_tail_host_bytes()},
                     {"mtp_only_topk_tau", engine_.w129a_mtp_only_topk_tau()},
                     {"mtp_only_min_k", engine_.w129a_mtp_only_min_k()}
                 };

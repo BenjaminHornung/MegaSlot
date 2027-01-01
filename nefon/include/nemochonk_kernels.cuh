@@ -1424,12 +1424,18 @@ void launch_dsa_idx_score_topk_stream_bf16(
 // INT4 H4 D128 only. Slot-grouped dim3(P, B) 1x-PCIe-sweep packet-driven indexer.
 // P is the validated per-slot partition count; max_slot_rows in [1..5] bounds
 // every slot's row count across all replays of a captured graph.
+// Wave-130-D split-tail: when vram==true and cold_cache!=nullptr, tokens [0, hot_prefix_cap)
+// read from cache (GDDR6 at d_slot_phys_base) and tokens [hot_prefix_cap, seq_len) read from
+// cold_cache (Host-DDR5 at d_cold_slot_phys_base) with zero per-token branching on full tiles.
 void launch_dsa_idx_score_topk_stream_dpos_pkt(
     const float* iq, const float* iw, const uint8_t* cache, float* scores,
     int32_t* indices, int32_t* counts, const int32_t* d_slot_phys_base,
     const int32_t* d_row_last_pos, const int32_t* d_row_off,
     size_t idx_row_bytes, int B, int M, int max_slot_rows, int topk,
-    int P, bool vram, cudaStream_t stream);
+    int P, bool vram, cudaStream_t stream,
+    const uint8_t* cold_cache = nullptr,
+    const int32_t* d_cold_slot_phys_base = nullptr,
+    int hot_prefix_cap = 0);
 
 void launch_dsa_idx_score_topk_stream_dpos(
     const float* iq,
@@ -2663,6 +2669,26 @@ void launch_restore_banned_logits(
     int V,
     int32_t banned_tok,
     int32_t banned_tok2,
+    const float* d_saved,
+    cudaStream_t stream);
+
+// Wave-130C: Per-row packet-driven hard-ban + reserved masking/restore reading ban_a/ban_b
+// from B4RowSampleParam[m] (bit-exact -INFINITY parity with launch_mask_banned_and_reserved_logits,
+// 0 VGPR pressure on W128-B sampler kernels, 0 opaque graph_any_order args).
+void launch_mask_banned_and_reserved_logits_pkt(
+    float* d_logits,
+    const hf::nemochonk::w128b::B4RowSampleParam* d_row_params,
+    int M,
+    int V,
+    bool mask_reserved_992_995,
+    cudaStream_t stream,
+    float* d_saved = nullptr);
+
+void launch_restore_banned_logits_pkt(
+    float* d_logits,
+    const hf::nemochonk::w128b::B4RowSampleParam* d_row_params,
+    int M,
+    int V,
     const float* d_saved,
     cudaStream_t stream);
 

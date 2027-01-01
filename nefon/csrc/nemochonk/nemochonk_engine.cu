@@ -6440,7 +6440,12 @@ void NemoChonkEngine::release() {
     if (d_mtp_dig_batch_pos_) { (void)cudaFree(d_mtp_dig_batch_pos_); d_mtp_dig_batch_pos_ = nullptr; }
     if (d_b4_pkt_layout_) { (void)cudaFree(d_b4_pkt_layout_); d_b4_pkt_layout_ = nullptr; }
     if (h_b4_row_sample_params_) { (void)cudaFreeHost(h_b4_row_sample_params_); h_b4_row_sample_params_ = nullptr; }
-    if (d_b4_row_sample_params_) { (void)cudaFree(d_b4_row_sample_params_); d_b4_row_sample_params_ = nullptr; }
+    if (d_b4_row_sample_params_) {
+        hf::any_order::RegionTable::arena().drop(
+            d_b4_row_sample_params_, size_t(MAX_BATCH_SPEC_M) * sizeof(w128b::B4RowSampleParam));
+        (void)cudaFree(d_b4_row_sample_params_);
+        d_b4_row_sample_params_ = nullptr;
+    }
     release_batch_mtp_buffers();
     release_dsa_stride_buffers();
     release_cg_ass_buffers();
@@ -10152,6 +10157,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     b4_pkt_sampler_enabled_ = resolve_bool_env("NEFON_B4_PKT_DRIVEN_SAMPLER", false);
     b4_pkt_sampler_calls_.store(0, std::memory_order_relaxed);
     b4_pkt_sampler_fallbacks_.store(0, std::memory_order_relaxed);
+    b4_pkt_sampler_row_bans_enabled_ =
+        b4_pkt_sampler_enabled_ && resolve_bool_env("NEFON_B4_PKT_SAMPLER_ROW_BANS", false);
+    b4_pkt_sampler_row_bans_steps_.store(0, std::memory_order_relaxed);
     b4_pcie_min_ctas_ = resolve_int_env("NEFON_B4_PCIE_SCAN_MIN_CTAS", 0);
     b4_graph_bias_fix_ = resolve_bool_env("NEFON_B4_GRAPH_BIAS_FIX", false);
     b4_topk_reuse_hits_.store(0, std::memory_order_relaxed);
@@ -14322,9 +14330,14 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     if (b4_pkt_sampler_enabled_ && max_batch_slots_ > 1) {
         const size_t sp_bytes = size_t(MAX_BATCH_SPEC_M) * sizeof(w128b::B4RowSampleParam);
         HF_CUDA_CHECK(cudaHostAlloc(&h_b4_row_sample_params_, sp_bytes, cudaHostAllocDefault));
-        std::memset(h_b4_row_sample_params_, 0, sp_bytes);
+        for (int i = 0; i < MAX_BATCH_SPEC_M; ++i) {
+            h_b4_row_sample_params_[i] = w128b::B4RowSampleParam{};
+        }
         HF_CUDA_CHECK(cudaMalloc(&d_b4_row_sample_params_, sp_bytes));
-        HF_CUDA_CHECK(cudaMemsetAsync(d_b4_row_sample_params_, 0, sp_bytes, stream_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_b4_row_sample_params_, h_b4_row_sample_params_, sp_bytes,
+            cudaMemcpyHostToDevice, stream_));
+        hf::any_order::RegionTable::arena().add(d_b4_row_sample_params_, sp_bytes);
     }
     arena_.freeze();
 
@@ -16281,23 +16294,28 @@ void NemoChonkEngine::init_w129a_b4_vram_idx_pool() {
         b4_vram_idx_total_bytes_     = plan.total_pool_bytes;
         b4_vram_idx_probe_gbs_       = measured_gbs;
         b4_vram_idx_tracker_.reset(plan.effective_slot_tokens, plan.num_slots);
-        b4_vram_idx_step_active_     = false;
-        b4_vram_idx_step_m_          = 0;
+        b4_vram_idx_step_active_            = false;
+        b4_vram_idx_split_tail_enabled_     = resolve_bool_env("NEFON_B4_VRAM_IDX_SPLIT_TAIL", false);
+        b4_vram_idx_split_tail_step_active_ = false;
+        b4_vram_idx_step_m_                 = 0;
         b4_vram_idx_steps_.store(0, std::memory_order_relaxed);
         b4_vram_idx_host_fallbacks_.store(0, std::memory_order_relaxed);
         b4_vram_idx_catchup_syncs_.store(0, std::memory_order_relaxed);
         b4_vram_idx_pcie_bytes_saved_.store(0, std::memory_order_relaxed);
+        b4_vram_idx_split_tail_steps_.store(0, std::memory_order_relaxed);
+        b4_vram_idx_split_tail_host_bytes_.store(0, std::memory_order_relaxed);
         b4_vram_idx_pool_active_     = true;
         guard.committed              = true;
 
         std::fprintf(stderr,
             "[nemochonk] Wave-129A NEFON_B4_VRAM_IDX_POOL ARMED: slot_cap=%d (req=%d, slots=%d) total=%.2f MiB "
-            "(hot_reused=%dL/%.2f MiB + outside=%dL/%.2f MiB) free_after=%.1f MiB (floor=%zu MiB) d2d_probe=%.1f GB/s\n",
+            "(hot_reused=%dL/%.2f MiB + outside=%dL/%.2f MiB) free_after=%.1f MiB (floor=%zu MiB) d2d_probe=%.1f GB/s split_tail=%d\n",
             b4_vram_idx_slot_cap_, req_tokens, b4_vram_idx_num_slots_,
             double(b4_vram_idx_total_bytes_) / (1024.0 * 1024.0),
             b4_vram_idx_hot_layers_, double(plan.hot_reused_bytes) / (1024.0 * 1024.0),
             plan.outside_layers, double(b4_vram_idx_outside_bytes_) / (1024.0 * 1024.0),
-            double(free_after) / (1024.0 * 1024.0), cfg.min_free_mib, measured_gbs);
+            double(free_after) / (1024.0 * 1024.0), cfg.min_free_mib, measured_gbs,
+            b4_vram_idx_split_tail_enabled_ ? 1 : 0);
         std::fflush(stderr);
         return;
     }
@@ -16321,18 +16339,20 @@ void NemoChonkEngine::release_w129a_b4_vram_idx_pool() noexcept {
         (void)cudaFreeHost(h_b4_vram_idx_pkt_);
         h_b4_vram_idx_pkt_ = nullptr;
     }
-    b4_vram_idx_pool_active_   = false;
-    b4_vram_idx_slot_cap_      = 0;
-    b4_vram_idx_num_slots_     = 0;
-    b4_vram_idx_layer_rows_    = 0;
-    b4_vram_idx_layer_bytes_   = 0;
-    b4_vram_idx_hot_layers_    = 0;
-    b4_vram_idx_outside_bytes_ = 0;
-    b4_vram_idx_total_bytes_   = 0;
-    b4_vram_idx_probe_gbs_     = 0.0;
+    b4_vram_idx_pool_active_            = false;
+    b4_vram_idx_slot_cap_               = 0;
+    b4_vram_idx_num_slots_              = 0;
+    b4_vram_idx_layer_rows_             = 0;
+    b4_vram_idx_layer_bytes_            = 0;
+    b4_vram_idx_hot_layers_             = 0;
+    b4_vram_idx_outside_bytes_          = 0;
+    b4_vram_idx_total_bytes_            = 0;
+    b4_vram_idx_probe_gbs_              = 0.0;
     b4_vram_idx_tracker_.reset(0, 0);
-    b4_vram_idx_step_active_   = false;
-    b4_vram_idx_step_m_        = 0;
+    b4_vram_idx_step_active_            = false;
+    b4_vram_idx_split_tail_enabled_     = false;
+    b4_vram_idx_split_tail_step_active_ = false;
+    b4_vram_idx_step_m_                 = 0;
 }
 
 uint8_t* NemoChonkEngine::w129a_b4_vram_idx_layer_ptr(int idx_o) const noexcept {
@@ -16423,10 +16443,12 @@ void NemoChonkEngine::w129a_b4_vram_idx_sync_slot_range(
 }
 
 bool NemoChonkEngine::w129a_b4_vram_idx_prepare_step(
-    int M, bool disjoint_slot_mode, bool use_sparse_mqa, bool step_v4_active, int topk_cap)
+    int M, bool disjoint_slot_mode, bool use_sparse_mqa, bool step_v4_active, int topk_cap,
+    bool allow_split_tail)
 {
-    b4_vram_idx_step_active_ = false;
-    b4_vram_idx_step_m_      = 0;
+    b4_vram_idx_step_active_            = false;
+    b4_vram_idx_split_tail_step_active_ = false;
+    b4_vram_idx_step_m_                 = 0;
     if (w49a_batch_spilled_host_active() && d_dsa_idx_k_pageable_ != nullptr) {
         idx_native_writes_pending_ = true;
     }
@@ -16490,6 +16512,7 @@ bool NemoChonkEngine::w129a_b4_vram_idx_prepare_step(
     sin.write_pos           = h_batch_pkt_->write_pos;
     sin.row_lens            = h_batch_pkt_->row_lens;
     sin.row_last_pos        = h_batch_pkt_->row_last_pos;
+    sin.allow_split_tail    = b4_vram_idx_split_tail_enabled_ && allow_split_tail;
 
     const w129a::B4VramIdxStepPlan plan = w129a::evaluate_b4_vram_idx_step(sin);
     if (!plan.eligible) {
@@ -16526,15 +16549,26 @@ bool NemoChonkEngine::w129a_b4_vram_idx_prepare_step(
         d_b4_vram_idx_pkt_, h_b4_vram_idx_pkt_, sizeof(BatchDecodePacket),
         cudaMemcpyHostToDevice, stream_));
 
-    b4_vram_idx_step_active_ = true;
-    b4_vram_idx_step_m_      = M;
+    b4_vram_idx_step_active_            = true;
+    b4_vram_idx_split_tail_step_active_ = plan.split_tail_active;
+    b4_vram_idx_step_m_                 = M;
     b4_vram_idx_steps_.fetch_add(1ULL, std::memory_order_relaxed);
-    if (use_sparse_mqa && plan.sparse_scan_bytes_per_layer > 0ULL) {
+    if (plan.split_tail_active) {
+        b4_vram_idx_split_tail_steps_.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    if (use_sparse_mqa) {
         const uint64_t scans_per_layer =
             (step_v4_active && !v4_m2_reuse_m1_topk_) ? static_cast<uint64_t>(std::max(1, v4_k_micro_)) : 1ULL;
-        b4_vram_idx_pcie_bytes_saved_.fetch_add(
-            scans_per_layer * static_cast<uint64_t>(num_indexer_layers_) * plan.sparse_scan_bytes_per_layer,
-            std::memory_order_relaxed);
+        if (plan.sparse_scan_bytes_per_layer > 0ULL) {
+            b4_vram_idx_pcie_bytes_saved_.fetch_add(
+                scans_per_layer * static_cast<uint64_t>(num_indexer_layers_) * plan.sparse_scan_bytes_per_layer,
+                std::memory_order_relaxed);
+        }
+        if (plan.host_tail_scan_bytes_per_layer > 0ULL) {
+            b4_vram_idx_split_tail_host_bytes_.fetch_add(
+                scans_per_layer * static_cast<uint64_t>(num_indexer_layers_) * plan.host_tail_scan_bytes_per_layer,
+                std::memory_order_relaxed);
+        }
     }
     return true;
 }
@@ -20974,6 +21008,7 @@ void NemoChonkEngine::forward_batch_decode(
         int& batch_b;
         bool& batch_v4_ro_ghost;
         bool& vram_idx_step_act;
+        bool& vram_idx_split_tail_act;
         int& vram_idx_step_m;
         ~RestoreLoraFlagsPtr() {
             ptr = single_stream;
@@ -20985,6 +21020,7 @@ void NemoChonkEngine::forward_batch_decode(
             batch_b = 0;
             batch_v4_ro_ghost = false;
             vram_idx_step_act = false;
+            vram_idx_split_tail_act = false;
             vram_idx_step_m = 0;
         }
     } restore_lora_flags{
@@ -20994,7 +21030,7 @@ void NemoChonkEngine::forward_batch_decode(
         v4_skip_request_, v4_skip_request_,
         v4_request_auto_tau_, v4_request_auto_tau_,
         active_batch_num_slots_, active_batch_v4_ro_ghost_,
-        b4_vram_idx_step_active_, b4_vram_idx_step_m_};
+        b4_vram_idx_step_active_, b4_vram_idx_split_tail_step_active_, b4_vram_idx_step_m_};
     active_batch_num_slots_ = B;
     const bool saved_v4_skip_req = v4_skip_request_;
     bool all_active_slots_v4_skip = (B > 0);
@@ -21092,7 +21128,7 @@ void NemoChonkEngine::forward_batch_decode(
         const int bd_topk_cap = std::max(1, cfg_.dsa_topk);
         (void)w129a_b4_vram_idx_prepare_step(
             B, disjoint_slot_mode, (cfg_.num_dsa_layers > 0) && (max_row_len > bd_topk_cap),
-            step_v4_active, bd_topk_cap);
+            step_v4_active, bd_topk_cap, /*allow_split_tail=*/false);
     }
 
     const int H = cfg_.dim;
@@ -38920,6 +38956,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         int& batch_b;
         bool& batch_v4_ro_ghost;
         bool& vram_idx_step_act;
+        bool& vram_idx_split_tail_act;
         int& vram_idx_step_m;
         ~RestoreBatchVerifyState() {
             pkt_partitions = 0;
@@ -38935,6 +38972,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             batch_b = 0;
             batch_v4_ro_ghost = false;
             vram_idx_step_act = false;
+            vram_idx_split_tail_act = false;
             vram_idx_step_m = 0;
         }
     } restore_guard{
@@ -38947,7 +38985,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         v4_skip_request_, v4_skip_request_,
         v4_request_auto_tau_, v4_request_auto_tau_,
         active_batch_num_slots_, active_batch_v4_ro_ghost_,
-        b4_vram_idx_step_active_, b4_vram_idx_step_m_};
+        b4_vram_idx_step_active_, b4_vram_idx_split_tail_step_active_, b4_vram_idx_step_m_};
     active_batch_num_slots_ = B;
     const bool saved_v4_skip_req = v4_skip_request_;
     bool all_active_slots_v4_skip = (B > 0);
@@ -39173,39 +39211,122 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_batch_pkt_, h_batch_pkt_, sizeof(BatchDecodePacket), cudaMemcpyHostToDevice, stream_));
     bool b4_pkt_sampler_used = false;
+    bool b4_pkt_row_bans_used = false;
     if (b4_pkt_sampler_enabled_ && sampled) {
-        const bool elig = w128b::b4_pkt_sampler_eligible(
-            b4_pkt_sampler_enabled_, sampled, has_user_bias,
-            h_b4_row_sample_params_ != nullptr && d_b4_row_sample_params_ != nullptr,
-            M, cfg_.vocab_size);
-        if (elig) {
-            w128b::B4SlotSampleInput slot_in[MAX_BATCH_SLOTS]{};
-            for (int b = 0; b < B && b < MAX_BATCH_SLOTS; ++b) {
+        if (w128b::b4_pkt_row_bans_active(
+                b4_pkt_sampler_row_bans_enabled_, b4_pkt_sampler_enabled_, sampled,
+                h_b4_row_sample_params_ != nullptr && d_b4_row_sample_params_ != nullptr,
+                B, M, cfg_.vocab_size, want_lp_early, d_batch_ban_saved_ != nullptr)) {
+            w128b::B4SlotBiasInput bias_in[MAX_BATCH_SLOTS]{};
+            for (int b = 0; b < B; ++b) {
                 const auto& sp = slot_sample_params[b];
-                slot_in[b] = {sp.temperature, sp.top_p, sp.min_p, sp.top_k, sp.rng_seed};
+                bias_in[b].bias_ids = sp.logit_bias_ids;
+                bias_in[b].bias_vals = sp.logit_bias_vals;
+                bias_in[b].num_bias = (sp.logit_bias_ids && sp.logit_bias_vals)
+                    ? std::max(0, sp.num_logit_bias) : 0;
             }
-            const int packed = w128b::pack_b4_row_sample_params(
-                slot_in, res.row_off, slot_dk, B, M, cfg_.vocab_size,
-                dice_quota_enabled_ && !want_lp_early, h_b4_row_sample_params_);
-            if (packed == M) {
-                HF_CUDA_CHECK(cudaMemcpyAsync(
-                    d_b4_row_sample_params_, h_b4_row_sample_params_,
-                    size_t(M) * sizeof(w128b::B4RowSampleParam),
-                    cudaMemcpyHostToDevice, stream_));
-                b4_pkt_sampler_used = true;
-                b4_pkt_sampler_calls_.fetch_add(1, std::memory_order_relaxed);
+            const bool allow_nw =
+                b4_studio_turbo_enabled_ && !want_lp_early &&
+                nowait_bias_buffers_ready_ && !nowait_bias_ids_host_.empty();
+            const auto rb_plan = w128b::plan_b4_pkt_row_bans_and_nowait(
+                bias_in, B, allow_nw,
+                allow_nw ? nowait_bias_ids_host_.data() : nullptr,
+                allow_nw ? static_cast<int>(nowait_bias_ids_host_.size()) : 0);
+            if (rb_plan.ingraph_ok) {
+                w128b::B4SlotSampleInput slot_in[MAX_BATCH_SLOTS]{};
+                for (int b = 0; b < B; ++b) {
+                    const auto& sp = slot_sample_params[b];
+                    slot_in[b] = {sp.temperature, sp.top_p, sp.min_p, sp.top_k, sp.rng_seed,
+                                  rb_plan.slot_ban_a[b], rb_plan.slot_ban_b[b]};
+                }
+                const int packed = w128b::pack_b4_row_sample_params(
+                    slot_in, res.row_off, slot_dk, B, M, cfg_.vocab_size,
+                    dice_quota_enabled_ && !want_lp_early, h_b4_row_sample_params_);
+                if (packed == M) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        d_b4_row_sample_params_, h_b4_row_sample_params_,
+                        size_t(M) * sizeof(w128b::B4RowSampleParam),
+                        cudaMemcpyHostToDevice, stream_));
+                    b4_pkt_sampler_used = true;
+                    b4_pkt_row_bans_used = true;
+                    has_user_bias = false;
+                    ban_a = -1;
+                    ban_b = -1;
+                    batch_ingraph_nowait = rb_plan.any_nowait_nonzero;
+                    batch_ingraph_nowait_per_row = rb_plan.any_nowait_nonzero;
+                    batch_ingraph_nowait_strength = 0.0f;
+                    for (int b = 0; b < B; ++b) {
+                        batch_ingraph_nowait_slot_strength[b] = rb_plan.slot_nowait_strength[b];
+                    }
+                    b4_pkt_sampler_calls_.fetch_add(1, std::memory_order_relaxed);
+                    if (rb_plan.any_hard_ban) {
+                        b4_pkt_sampler_row_bans_steps_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    b4_pkt_sampler_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                }
             } else {
                 b4_pkt_sampler_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
-            b4_pkt_sampler_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            const bool elig = w128b::b4_pkt_sampler_eligible(
+                b4_pkt_sampler_enabled_, sampled, has_user_bias,
+                h_b4_row_sample_params_ != nullptr && d_b4_row_sample_params_ != nullptr,
+                M, cfg_.vocab_size);
+            if (elig) {
+                w128b::B4SlotSampleInput slot_in[MAX_BATCH_SLOTS]{};
+                for (int b = 0; b < B && b < MAX_BATCH_SLOTS; ++b) {
+                    const auto& sp = slot_sample_params[b];
+                    slot_in[b] = {sp.temperature, sp.top_p, sp.min_p, sp.top_k, sp.rng_seed};
+                }
+                const int packed = w128b::pack_b4_row_sample_params(
+                    slot_in, res.row_off, slot_dk, B, M, cfg_.vocab_size,
+                    dice_quota_enabled_ && !want_lp_early, h_b4_row_sample_params_);
+                if (packed == M) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                        d_b4_row_sample_params_, h_b4_row_sample_params_,
+                        size_t(M) * sizeof(w128b::B4RowSampleParam),
+                        cudaMemcpyHostToDevice, stream_));
+                    b4_pkt_sampler_used = true;
+                    b4_pkt_sampler_calls_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    b4_pkt_sampler_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                b4_pkt_sampler_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     {
         const int bv_topk_cap = std::max(1, cfg_.dsa_topk);
+        const bool bv_use_sparse = (cfg_.num_dsa_layers > 0) && (max_row_len > bv_topk_cap);
+        bool bv_allow_split_tail = false;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (b4_vram_idx_split_tail_enabled_ && b4_pkt_indexer_enabled_ &&
+            B >= 2 && B <= MAX_BATCH_SLOTS && disjoint_slot_mode && bv_use_sparse &&
+            w49a_batch_spilled_host_active()) {
+            const int max_slot_rows = hf::nemochonk::w128a::pkt_indexer_max_slot_rows(batch_mtp_max_k_, B, M);
+            if (max_slot_rows > 0 && h_batch_pkt_->slab_mode && cfg_.dsa_n_heads == 4 &&
+                cfg_.dsa_head_dim == 128 && dsa_idx_k_row_bytes_ == 72 &&
+                num_indexer_layers_ == cfg_.num_dsa_layers && dsa_stride_kv_ < 2 &&
+                !lastkv_compact_active() && !(lastkv_dev_ && lastkv_dev_->routing_active) &&
+                !seg8m_dsa_pro7_graph_active_ &&
+                hf::nemochonk::w128a::b4_pkt_indexer_eligible(b4_pkt_indexer_enabled_, disjoint_slot_mode,
+                    stream_idx_state_.enabled, idx_int4_, w125_b4_box64_enabled_, M,
+                    h_batch_pkt_->row_lens, stream_idx_state_.scores_buf_bytes, bv_topk_cap, eff_slot_cap) &&
+                hf::nemochonk::w128a::b4_pkt_slot_groups_valid(B, M, max_slot_rows, h_batch_pkt_->row_off,
+                    h_batch_pkt_->slot_phys_base, h_batch_pkt_->row_last_pos, h_batch_pkt_->row_lens)) {
+                const int bkt = hf::nemochonk::w123::b4_active_len_bucket_for_tier(
+                    max_row_len, /*tier_spilled=*/true, b4_spill_graph_churn_fix_);
+                const int bkt_upper = (bkt > 0 && bkt < 30) ? (1 << bkt) : eff_slot_cap;
+                bv_allow_split_tail = (hf::nemochonk::w128a::compute_pkt_indexer_partitions(
+                    stream_idx_state_.scores_buf_bytes, M, B, bv_topk_cap, eff_slot_cap,
+                    b4_active_len_grid_, bkt_upper, /*idx_is_vram=*/true, b4_pcie_min_ctas_) > 0);
+            }
+        }
+#endif
         (void)w129a_b4_vram_idx_prepare_step(
-            M, disjoint_slot_mode, (cfg_.num_dsa_layers > 0) && (max_row_len > bv_topk_cap),
-            step_v4_active, bv_topk_cap);
+            M, disjoint_slot_mode, bv_use_sparse, step_v4_active, bv_topk_cap, bv_allow_split_tail);
     }
     // Wave-125-B1: host mirror of the compacted packet (run_mixer's capture/eager host logic reads h_batch_pkt_
     // per row). Both launch modes consume the same validated counts.
@@ -39541,9 +39662,15 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             }
             if (mask_reserved_992_995_) launch_mask_reserved_logits_992_995(v_logits, M, V, stream_);
         } else {
-            launch_mask_banned_and_reserved_logits(
-                v_logits, M, V, ban_a, ban_b, mask_reserved_992_995_, stream_,
-                do_lp ? d_batch_ban_saved_ : nullptr);
+            if (b4_pkt_row_bans_used) {
+                launch_mask_banned_and_reserved_logits_pkt(
+                    v_logits, d_b4_row_sample_params_, M, V, mask_reserved_992_995_, stream_,
+                    do_lp ? d_batch_ban_saved_ : nullptr);
+            } else {
+                launch_mask_banned_and_reserved_logits(
+                    v_logits, M, V, ban_a, ban_b, mask_reserved_992_995_, stream_,
+                    do_lp ? d_batch_ban_saved_ : nullptr);
+            }
             if (batch_ingraph_nowait) {
                 if (batch_ingraph_nowait_per_row) {
                     launch_nemochonk_apply_static_bias_per_row(
@@ -39588,7 +39715,12 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         }
         if (do_lp) {
             if (!has_user_bias) {
-                launch_restore_banned_logits(v_logits, M, V, ban_a, ban_b, d_batch_ban_saved_, stream_);
+                if (b4_pkt_row_bans_used) {
+                    launch_restore_banned_logits_pkt(
+                        v_logits, d_b4_row_sample_params_, M, V, d_batch_ban_saved_, stream_);
+                } else {
+                    launch_restore_banned_logits(v_logits, M, V, ban_a, ban_b, d_batch_ban_saved_, stream_);
+                }
             }
             nemochonk_gather_sample_tokens_kernel<<<1, 32, 0, stream_>>>(v_samp_out, v_lp_tgt, M);
             HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -39699,7 +39831,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     if (w49a_spilled_batch_ok) {
         w123_elig = w123_b4_spilled_graph_eligibility(M, use_sparse_mqa);
     }
-    const bool w123_spilled_graph_ok = w123_elig.eligible;
+    bool w123_spilled_graph_ok = w123_elig.eligible;
     // Decide once before lookup. All full-M local scans use this P. Compacted
     // passes must reuse the m=1 stash (run_mixer rejects any compact rescan).
 #if defined(__HIP_PLATFORM_AMD__)
@@ -39738,6 +39870,18 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         }
     }
 #endif
+    if (b4_vram_idx_step_active_ && b4_vram_idx_split_tail_step_active_ && b4_pkt_partitions_ <= 0) {
+        // Wave-130-D fail-closed guard: split-tail scan (> vram_slot_cap) requires the dual-pointer
+        // packet indexer; never let the non-pkt fallback read past vram_slot_cap in GDDR6.
+        b4_vram_idx_step_active_            = false;
+        b4_vram_idx_split_tail_step_active_ = false;
+        b4_vram_idx_step_m_                 = 0;
+        b4_vram_idx_host_fallbacks_.fetch_add(1ULL, std::memory_order_relaxed);
+        if (w49a_spilled_batch_ok && !w117_b4_spill_gpu_idx_) {
+            w123_elig = w123_b4_spilled_graph_eligibility(M, use_sparse_mqa);
+            w123_spilled_graph_ok = w123_elig.eligible;
+        }
+    }
     const bool graph_eligible =
         use_batch_mtp_graphs_ && use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active &&
         !lastkv_compact_active() &&
@@ -39801,6 +39945,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         key.exact_suffix_merge = batch_exact_suffix_merge_;
         key.banned_tok = ban_a;
         key.banned_tok2 = ban_b;
+        key.pkt_row_bans = b4_pkt_row_bans_used;
         if (b4_studio_turbo_enabled_) {
             key.has_decensor = has_decensor_loaded();
             key.wide_res_fp24 = wide_res_fp24_;
@@ -46246,7 +46391,9 @@ void NemoChonkEngine::run_mixer(
             const bool use_w129a_vram_idx_here =
                 b4_vram_idx_step_active_ && !b4_pair_compact_.active &&
                 (M == b4_vram_idx_step_m_) && idx_int4_ &&
-                (d_b4_vram_idx_pkt_ != nullptr) && (h_b4_vram_idx_pkt_ != nullptr);
+                (d_b4_vram_idx_pkt_ != nullptr) && (h_b4_vram_idx_pkt_ != nullptr) &&
+                (!b4_vram_idx_split_tail_step_active_ ||
+                 (b4_pkt_partitions_ > 0 && active_batch_num_slots_ >= 2 && b4_pkt_max_slot_rows_ > 0));
             uint8_t* const w129a_vram_idx_layer =
                 use_w129a_vram_idx_here ? w129a_b4_vram_idx_layer_ptr(idx_o) : nullptr;
             if (!dsa_read_only) {
@@ -46375,13 +46522,25 @@ void NemoChonkEngine::run_mixer(
                             qo, idx_o, M, idx_h, idx_d, topk_cap, /*idx_pageable=*/false,
                             /*allow_mflashkv=*/false, nullptr, nullptr, /*upload_to_device=*/true);
                     } else if (b4_pkt_partitions_ > 0 && active_batch_num_slots_ >= 2 && b4_pkt_max_slot_rows_ > 0) {
+                        // Wave-130-D: when NEFON_B4_VRAM_IDX_SPLIT_TAIL=1 and the W129-A GDDR6 pool is active,
+                        // ALWAYS launch the dual-pointer split-tail packet indexer with fixed GDDR6 + Host
+                        // pointers & fixed hot_prefix_cap (regardless of whether any slot currently exceeds
+                        // vram_slot_cap) so crossing vram_slot_cap triggers ZERO HIP graph recaptures or key flips!
+                        const bool use_split_tail_pkt =
+                            w129a_scan_scope.active && b4_vram_idx_split_tail_enabled_ &&
+                            (w129a_scan_scope.saved_idx_cache != nullptr) &&
+                            (w129a_scan_scope.saved_d_pkt != nullptr) &&
+                            (b4_vram_idx_slot_cap_ > 0);
                         launch_dsa_idx_score_topk_stream_dpos_pkt(
                             d_idx_q_, d_idx_w_scaled_, idx_k_cache, d_idx_scores_,
                             d_idx_topk_, d_idx_counts_, d_batch_pkt->slot_phys_base,
                             d_batch_pkt->row_last_pos, d_batch_pkt->row_off,
                             dsa_idx_k_row_bytes_, active_batch_num_slots_, M,
                             b4_pkt_max_slot_rows_, topk_cap, b4_pkt_partitions_,
-                            w123::b4_idx_is_vram(idx_native, dsa_idx_is_host_) != 0, stream_);
+                            w123::b4_idx_is_vram(idx_native, dsa_idx_is_host_) != 0, stream_,
+                            use_split_tail_pkt ? w129a_scan_scope.saved_idx_cache : nullptr,
+                            use_split_tail_pkt ? w129a_scan_scope.saved_d_pkt->slot_phys_base : nullptr,
+                            use_split_tail_pkt ? b4_vram_idx_slot_cap_ : 0);
                     } else {
                         const size_t idx_rb = idx_int4_
                             ? dsa_idx_k_row_bytes_i4(idx_d)

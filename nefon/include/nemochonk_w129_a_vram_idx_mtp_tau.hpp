@@ -346,28 +346,31 @@ struct B4VramIdxWatermarkTracker {
 
     // Computes missing prefix [out_beg, out_end) needed before a decode/verify step
     // whose earliest written position in `slot` is `required_prior_rows`.
+    // Clamps `required_prior_rows` to `slot_cap` so Wave-130-D split-tail slots
+    // (> slot_cap) still sync [0, slot_cap) without ever failing or exceeding slot_cap.
     [[nodiscard]] constexpr bool compute_catchup_range(
         int slot, int required_prior_rows, int& out_beg, int& out_end) const noexcept
     {
         out_beg = 0;
         out_end = 0;
-        if (slot < 0 || slot >= num_slots || slot_cap <= 0) return false;
-        if (required_prior_rows <= 0 || required_prior_rows > slot_cap) return false;
+        if (slot < 0 || slot >= num_slots || slot_cap <= 0 || required_prior_rows <= 0) return false;
+        const int target_rows = std::min(required_prior_rows, slot_cap);
         const int cur_valid = static_cast<int>(valid_rows[static_cast<size_t>(slot)]);
-        if (cur_valid >= required_prior_rows) return false;
+        if (cur_valid >= target_rows) return false;
         out_beg = std::max(0, cur_valid);
-        out_end = required_prior_rows;
+        out_end = target_rows;
         return out_end > out_beg;
     }
 
     // Advances committed watermark after a decode/verify step commits `n_emitted` tokens
-    // starting from `prior_rows` (i.e. rows [0, prior_rows + n_emitted) are valid).
+    // starting from `prior_rows` (i.e. rows [0, min(prior_rows + n_emitted, slot_cap)) are valid).
     constexpr void record_committed(int slot, int prior_rows, int n_emitted) noexcept {
         if (slot < 0 || slot >= num_slots || slot_cap <= 0 || prior_rows < 0 || n_emitted <= 0) return;
+        if (prior_rows >= slot_cap) return;
         const int64_t end64 = static_cast<int64_t>(prior_rows) + static_cast<int64_t>(n_emitted);
-        if (end64 <= static_cast<int64_t>(slot_cap) &&
-            static_cast<int>(valid_rows[static_cast<size_t>(slot)]) >= prior_rows) {
-            valid_rows[static_cast<size_t>(slot)] = static_cast<int32_t>(end64);
+        const int32_t clamped_end = static_cast<int32_t>(std::min<int64_t>(end64, static_cast<int64_t>(slot_cap)));
+        if (static_cast<int>(valid_rows[static_cast<size_t>(slot)]) >= prior_rows) {
+            valid_rows[static_cast<size_t>(slot)] = clamped_end;
         }
     }
 };
@@ -400,22 +403,31 @@ struct B4VramIdxStepInput {
     const int32_t* write_pos           = nullptr;
     const int32_t* row_lens            = nullptr;
     const int32_t* row_last_pos        = nullptr;
+    bool           allow_split_tail    = false; // Wave-130-D: NEFON_B4_VRAM_IDX_SPLIT_TAIL=1 (default false => 7330681)
 };
 
 struct B4VramIdxStepPlan {
     bool                eligible = false;
     B4VramIdxStepReject reject   = B4VramIdxStepReject::PoolInactive;
+    bool                split_tail_active = false;
     uint32_t            slot_mask = 0u;
     std::array<int32_t, kB4VramIdxMaxSlots> slot_min_prior_rows{};
     std::array<int32_t, kB4VramIdxMaxSlots> slot_max_row_len{};
     std::array<int32_t, kB4VramIdxMaxRowsPerStep> remapped_slot_phys_base{};
     std::array<int32_t, kB4VramIdxMaxRowsPerStep> remapped_write_pos{};
-    uint64_t            sparse_scan_bytes_per_layer = 0ULL;
+    uint64_t            sparse_scan_bytes_per_layer    = 0ULL;
+    uint64_t            host_tail_scan_bytes_per_layer = 0ULL;
 };
 
 // Evaluates step-level eligibility and computes remapped slot_phys_base / write_pos
-// at stride `vram_slot_cap`. Fails closed to Host-DDR5 PCIe (`CapExceeded`) whenever
-// ANY row in the batch exceeds `vram_slot_cap`.
+// at stride `vram_slot_cap`.
+//   - When allow_split_tail == false (default): fails closed to Host-DDR5 (`CapExceeded`)
+//     whenever ANY row exceeds `vram_slot_cap` (100% identical to 7330681).
+//   - When allow_split_tail == true (Wave-130-D): keeps [0, vram_slot_cap) in GDDR6 for
+//     every slot (even when one or more slots exceed vram_slot_cap up to pageable_slot_cap),
+//     emits remapped_write_pos[r] = -1 for overflow rows (skip VRAM mirror write while Host
+//     still writes normally), clamps slot_min_prior_rows <= vram_slot_cap, and splits scan
+//     byte accounting into sparse_scan_bytes_per_layer (GDDR6) + host_tail_scan_bytes_per_layer.
 [[nodiscard]] inline B4VramIdxStepPlan evaluate_b4_vram_idx_step(const B4VramIdxStepInput& in) noexcept {
     B4VramIdxStepPlan out{};
     out.slot_min_prior_rows.fill(std::numeric_limits<int32_t>::max());
@@ -433,6 +445,7 @@ struct B4VramIdxStepPlan {
         in.M < 1 || in.M > kB4VramIdxMaxRowsPerStep ||
         in.num_slots < 2 || in.num_slots > kB4VramIdxMaxSlots ||
         in.pageable_slot_cap <= 0 || in.vram_slot_cap <= 0 ||
+        in.vram_slot_cap > in.pageable_slot_cap ||
         !in.gdp_slots || !in.slot_phys_base || !in.write_pos || !in.row_lens || !in.row_last_pos) {
         out.reject = B4VramIdxStepReject::BadFormatOrShape;
         return out;
@@ -442,6 +455,7 @@ struct B4VramIdxStepPlan {
         return out;
     }
 
+    bool any_split_tail = false;
     for (int r = 0; r < in.M; ++r) {
         const int slot = in.gdp_slots[r];
         const int rlen = in.row_lens[r];
@@ -456,16 +470,28 @@ struct B4VramIdxStepPlan {
             out.reject = B4VramIdxStepReject::PacketMismatch;
             return out;
         }
-        if (rlen > in.vram_slot_cap) {
-            out.reject = B4VramIdxStepReject::CapExceeded;
-            return out;
+        if (!in.allow_split_tail) {
+            if (rlen > in.vram_slot_cap) {
+                out.reject = B4VramIdxStepReject::CapExceeded;
+                return out;
+            }
+        } else {
+            if (rlen > in.pageable_slot_cap) {
+                out.reject = B4VramIdxStepReject::CapExceeded;
+                return out;
+            }
+            if (rlen > in.vram_slot_cap) {
+                any_split_tail = true;
+            }
         }
         const int32_t vram_base = static_cast<int32_t>(slot * in.vram_slot_cap);
         out.remapped_slot_phys_base[static_cast<size_t>(r)] = vram_base;
-        out.remapped_write_pos[static_cast<size_t>(r)]      = vram_base + rlast;
+        out.remapped_write_pos[static_cast<size_t>(r)] =
+            (rlast < in.vram_slot_cap) ? (vram_base + rlast) : -1;
         out.slot_mask |= (1u << static_cast<uint32_t>(slot));
-        if (rlast < out.slot_min_prior_rows[static_cast<size_t>(slot)]) {
-            out.slot_min_prior_rows[static_cast<size_t>(slot)] = rlast;
+        const int clamped_prior = std::min(rlast, in.vram_slot_cap);
+        if (clamped_prior < out.slot_min_prior_rows[static_cast<size_t>(slot)]) {
+            out.slot_min_prior_rows[static_cast<size_t>(slot)] = clamped_prior;
         }
         if (rlen > out.slot_max_row_len[static_cast<size_t>(slot)]) {
             out.slot_max_row_len[static_cast<size_t>(slot)] = rlen;
@@ -473,6 +499,7 @@ struct B4VramIdxStepPlan {
     }
 
     uint64_t scan_bytes = 0ULL;
+    uint64_t host_tail_bytes = 0ULL;
     for (int s = 0; s < in.num_slots; ++s) {
         if ((out.slot_mask & (1u << static_cast<uint32_t>(s))) == 0u) {
             out.slot_min_prior_rows[static_cast<size_t>(s)] = 0;
@@ -480,13 +507,54 @@ struct B4VramIdxStepPlan {
         }
         const int max_len = out.slot_max_row_len[static_cast<size_t>(s)];
         if (max_len > in.topk_cap) {
-            scan_bytes += static_cast<uint64_t>(max_len) * kB4VramIdxRowBytes;
+            const int vram_rows = std::min(max_len, in.vram_slot_cap);
+            const int tail_rows = std::max(0, max_len - in.vram_slot_cap);
+            scan_bytes      += static_cast<uint64_t>(vram_rows) * kB4VramIdxRowBytes;
+            host_tail_bytes += static_cast<uint64_t>(tail_rows) * kB4VramIdxRowBytes;
         }
     }
-    out.sparse_scan_bytes_per_layer = scan_bytes;
-    out.eligible = true;
-    out.reject   = B4VramIdxStepReject::None;
+    out.sparse_scan_bytes_per_layer    = scan_bytes;
+    out.host_tail_scan_bytes_per_layer = host_tail_bytes;
+    out.split_tail_active              = any_split_tail;
+    out.eligible                       = true;
+    out.reject                         = B4VramIdxStepReject::None;
     return out;
+}
+
+// Host mirror of the GPU split-tail zone selector (`w78_resolve_i4_tile64` / `w78_resolve_i4_row_ptr`
+// with hot_sink_len=0, hot_ring_cap=0, hot_prefix_end=vram_slot_cap):
+//   - Full 64-token tile [tok_lo, tok_lo + 64) with tok_lo + 64 <= vram_slot_cap => VramFastTile64
+//   - Full 64-token tile [tok_lo, tok_lo + 64) with tok_lo >= vram_slot_cap      => HostFastTile64
+//   - Straddling tile (tok_lo < vram_slot_cap < tok_lo + 64) or partial tail     => RowFallback
+enum class SplitTailTileZone : uint8_t {
+    VramFastTile64 = 0,
+    HostFastTile64 = 1,
+    RowFallback    = 2,
+};
+
+[[nodiscard]] inline constexpr SplitTailTileZone classify_split_tail_tile64(
+    int tok_lo, int max_seq, int vram_slot_cap) noexcept
+{
+    const int tok_hi = tok_lo + 64;
+    if (tok_lo < 0 || tok_hi > max_seq) return SplitTailTileZone::RowFallback;
+    if (vram_slot_cap > 0) {
+        if (tok_hi <= vram_slot_cap) return SplitTailTileZone::VramFastTile64;
+        if (tok_lo < vram_slot_cap && tok_hi > vram_slot_cap) return SplitTailTileZone::RowFallback;
+    }
+    return SplitTailTileZone::HostFastTile64;
+}
+
+[[nodiscard]] inline const uint8_t* resolve_split_tail_row_ptr(
+    int tok,
+    const uint8_t* vram_slot_base,
+    const uint8_t* host_slot_base,
+    int vram_slot_cap,
+    size_t row_bytes = kB4VramIdxRowBytes) noexcept
+{
+    if (vram_slot_base != nullptr && tok >= 0 && tok < vram_slot_cap) {
+        return vram_slot_base + static_cast<size_t>(tok) * row_bytes;
+    }
+    return host_slot_base + static_cast<size_t>(tok) * row_bytes;
 }
 
 // ============================================================================

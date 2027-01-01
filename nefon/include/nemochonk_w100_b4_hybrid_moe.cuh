@@ -136,6 +136,178 @@ inline void build_two_bucket_plan_cpu(
     plan.num_cold_u12 = n_u12;
 }
 
+// ============================================================================
+// Wave-130B: pure host-side helpers (C++20, zero GPU deps; unit-tested on CPU).
+// ============================================================================
+
+// (1) Provably-dead launch elimination for the W100 two-bucket pipeline.
+//   Hot bucket (Bucket B, 7 <= cnt <= 16): an expert needs cnt >= kW100HotMinM rows but
+//   cnt <= M_tot, so for M_tot <= kW100ColdMaxM (6) the hot W1/W2 IU8-WMMA kernels hit
+//   `if (num_hot <= 0) return;` before touching a single byte.
+//   Warm lane (Bucket A cnt 3..6): needs cnt >= kW100ColdFastMaxM + 1 (3), so for M_tot <= 2
+//   num_cold == num_cold_u12 -> `my_n <= 0` early return (slice_mode == 1 never zeroes y).
+struct W130BDeadBucketPlan {
+    bool skip_hot_w1w2;
+    bool skip_warm_w2;
+};
+
+[[nodiscard]] constexpr W130BDeadBucketPlan resolve_w130b_dead_buckets(int M, bool flag_on) noexcept {
+    if (!flag_on || M < 2) return {false, false};
+    return {M <= kW100ColdMaxM, M <= kW100ColdFastMaxM};
+}
+
+// (2) Parallel grouper direct-indexed expert->group table bound (4 KiB LDS at 1024).
+inline constexpr int kW130BMaxDirectE = 1024;
+
+// (2b) Grouper claim encoding: unseen lanes atomicMax(kW130bClaimBase + (31 - lane)) on the expert
+//      word so (i) the LOWEST lane (largest 31 - lane) is the unique creator, and (ii) a claim code can
+//      never collide with a published group index u in [0, 272) nor with the -1 "unseen" sentinel.
+inline constexpr int32_t kW130bClaimBase = int32_t{0x40000000};
+[[nodiscard]] constexpr int32_t w130b_claim_code(int lane) noexcept {
+    return kW130bClaimBase + (31 - lane);
+}
+[[nodiscard]] constexpr bool w130b_parallel_grouper_supported(int E) noexcept {
+    return E > 0 && E <= kW130BMaxDirectE;
+}
+
+// (3) Exact CPU mirror of w100_group_twobucket_and_prerot_pargroup_kernel block 0
+//     (round-wise 32-lane atomicMax claim + creator ballot + lane-match rank). Emits the
+//     byte-identical W100TwoBucketPlanDev as build_two_bucket_plan_cpu / the legacy serial
+//     9-bank ballot grouper (first-seen group order, p-ascending pair lists).
+inline void build_two_bucket_plan_parallel_cpu(
+    const int32_t* topk_ids,
+    int total_pairs,
+    int E,
+    W100TwoBucketPlanDev& plan) noexcept
+{
+    std::memset(&plan, 0, sizeof(plan));
+    if (!topk_ids || total_pairs <= 0 || E <= 0 || E > kW130BMaxDirectE) return;
+    const int safe_pairs = std::min(total_pairs, kW100GrpMaxPairs);
+
+    int32_t s_ids[kW100GrpMaxPairs] = {};
+    int32_t s_p_dst[kW100GrpMaxPairs] = {};
+    int32_t s_u_map[kW100GrpMaxPairs] = {};
+    int32_t s_e[kW100GrpMaxPairs] = {};
+    int32_t s_cnt[kW100GrpMaxPairs] = {};
+    int32_t s_claim[kW130BMaxDirectE];
+    for (int i = 0; i < E; ++i) s_claim[i] = -1;
+    for (int i = 0; i < safe_pairs; ++i) s_p_dst[i] = -1;
+
+    for (int i = 0; i < safe_pairs; ++i) s_ids[i] = topk_ids[i];
+
+    int s_num_u = 0;
+    // Rounds of 32 pairs: p = base + lane (lane order == p order).
+    for (int base = 0; base < safe_pairs; base += 32) {
+        int u_lane[32];
+        int cnt_lane[32];
+        bool ok_lane[32];
+        bool unseen_lane[32];
+        // Phase A: load + claim. All same-e lanes observe the identical table word (one wavefront load),
+        // so every unseen lane participates in atomicMax(31 - lane); the LOWEST lane wins deterministically.
+        for (int lane = 0; lane < 32; ++lane) {
+            const int p = base + lane;
+            const bool valid = p < safe_pairs;
+            const int32_t e = valid ? s_ids[p] : -1;
+            const bool ok = valid && (e >= 0) && (e < E);
+            ok_lane[lane] = ok;
+            // "unseen" is evaluated by all lanes on the pre-claim word (-1): emulate the single wavefront load.
+            const bool unseen = ok && (s_claim[e] < 0);
+            unseen_lane[lane] = unseen;
+        }
+        for (int lane = 0; lane < 32; ++lane) {
+            if (!unseen_lane[lane]) continue;
+            const int p = base + lane;
+            s_claim[s_ids[p]] = std::max(s_claim[s_ids[p]], w130b_claim_code(lane));   // atomicMax (claim code, never a published u)
+        }
+        // Phase B: exactly one creator per new expert (lowest unseen lane); publish group indices.
+        int creator_cnt = 0;
+        for (int lane = 0; lane < 32; ++lane) {
+            const int p = base + lane;
+            const int32_t e = (p < safe_pairs) ? s_ids[p] : -1;
+            const bool creator = unseen_lane[lane] && (s_claim[e] == w130b_claim_code(lane));
+            if (creator) {
+                const int u = s_num_u + creator_cnt;   // popc(ballot(creators) & lower)
+                ++creator_cnt;
+                s_e[u] = e;
+                s_cnt[u] = 0;
+                s_claim[e] = u;                          // publish group index
+            }
+        }
+        s_num_u += creator_cnt;
+        // Phase C: lane-match rank among ok lanes sharing u (32-iteration __shfl_sync lane match on device).
+        for (int lane = 0; lane < 32; ++lane) {
+            const int p = base + lane;
+            const int32_t e = (p < safe_pairs) ? s_ids[p] : -1;
+            u_lane[lane] = ok_lane[lane] ? s_claim[e] : -1;
+            cnt_lane[lane] = (u_lane[lane] >= 0) ? s_cnt[u_lane[lane]] : 0;   // single-instruction snapshot
+        }
+        for (int lane = 0; lane < 32; ++lane) {
+            if (!ok_lane[lane]) continue;
+            const int u = u_lane[lane];
+            uint32_t mm = 0u;
+            for (int l = 0; l < 32; ++l) {
+                if (ok_lane[l] && u_lane[l] == u) mm |= (1u << l);
+            }
+            const uint32_t lower = (1u << lane) - 1u;
+            const int rank = __builtin_popcount(static_cast<unsigned>(mm & lower));
+            const int p = base + lane;
+            s_p_dst[p] = (u << 8) | (cnt_lane[lane] + rank);
+            if (rank == 0) s_cnt[u] = cnt_lane[lane] + __builtin_popcount(static_cast<unsigned>(mm));
+        }
+    }
+    const int num_u = s_num_u;
+
+    // Hot/cold split in u order (== legacy assign_bank over register banks).
+    int n_cold = 0, n_hot = 0;
+    for (int u = 0; u < num_u; ++u) {
+        const int32_t my_e = s_e[u];
+        const int32_t my_c = s_cnt[u];
+        const bool is_hot = my_c >= kW100HotMinM;
+        if (is_hot) {
+            if (n_hot < kW100MaxHotGroups) {
+                plan.hot_e[n_hot] = my_e;
+                plan.hot_cnt[n_hot] = my_c;
+                s_u_map[u] = 0x10000 | n_hot;
+            } else {
+                s_u_map[u] = -1;
+            }
+            ++n_hot;
+        } else {
+            plan.cold_e[n_cold] = my_e;
+            plan.cold_cnt[n_cold] = my_c;
+            s_u_map[u] = n_cold;
+            ++n_cold;
+        }
+    }
+    // Pair scatter (p ascending; s_p_dst < 0 -> invalid expert id, never read).
+    for (int p = 0; p < safe_pairs; ++p) {
+        const int32_t pd = s_p_dst[p];
+        if (pd < 0) continue;
+        const int raw_u = pd >> 8;
+        const int pos = pd & 0xFF;
+        const int32_t um = s_u_map[raw_u];
+        if (um < 0) continue;
+        const int dst = um & 0xFFFF;
+        if (um & 0x10000) { if (dst < kW100MaxHotGroups && pos < kW100HotMaxM) plan.hot_pairs[dst][pos] = p; }
+        else              { if (dst < kW100GrpMaxPairs && pos < kW100ColdMaxM) plan.cold_pairs[dst][pos] = p; }
+    }
+    // cold_idx: cnt in {1,2} first (u order), then {6,5,4,3} descending.
+    int n_idx = 0;
+    int n_u12 = 0;
+    for (int u = 0; u < n_cold; ++u) {
+        if (plan.cold_cnt[u] <= kW100ColdFastMaxM) plan.cold_idx[n_idx++] = u;
+    }
+    n_u12 = n_idx;
+    for (int tc = kW100ColdMaxM; tc > kW100ColdFastMaxM; --tc) {
+        for (int u = 0; u < n_cold; ++u) {
+            if (plan.cold_cnt[u] == tc) plan.cold_idx[n_idx++] = u;
+        }
+    }
+    plan.num_cold = n_cold;
+    plan.num_hot = std::min(n_hot, kW100MaxHotGroups);
+    plan.num_cold_u12 = n_u12;
+}
+
 #ifndef W100_B4_HYBRID_MOE_CPU_ONLY
 struct W100HybridMoeArgs {
     const float* d_x_f32 = nullptr;

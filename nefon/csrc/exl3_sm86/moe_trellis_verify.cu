@@ -569,9 +569,25 @@ bool exl3_trellis_verify_dot2_m16_enabled() {
 #endif
 }
 
+// Wave-130A: NEFON_EXL3_DOT2_MCAP12_M9_12=1 selects exact HIP_M_CAP=12 for M in [9, 12]
+// (bit-exact vs the MCAP=16 instantiation; default OFF keeps the W124-A2 dispatch verbatim).
+static inline bool exl3_dot2_mcap12_fast_enabled() noexcept {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_EXL3_DOT2_MCAP12_M9_12");
+        if (!s || s[0] == '\0') return false;
+        return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y';
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
 template <typename F>
 static inline void exl3_dispatch_hip_mcap_fast_m16(int M, bool use_hip_dot2, bool dot2_m16, F&& fn) {
-    switch (hf::exl3_dot2_m16::select_fast_kernel_mcap(M, use_hip_dot2, exl3_exact_mcap567_enabled(), dot2_m16)) {
+    switch (hf::exl3_dot2_m16::select_fast_kernel_mcap_mcap12(
+                M, use_hip_dot2, exl3_exact_mcap567_enabled(), dot2_m16, exl3_dot2_mcap12_fast_enabled())) {
         case 2:  fn.template operator()<2>(); break;
         case 3:  fn.template operator()<3>(); break;
         case 4:  fn.template operator()<4>(); break;
@@ -579,6 +595,7 @@ static inline void exl3_dispatch_hip_mcap_fast_m16(int M, bool use_hip_dot2, boo
         case 6:  fn.template operator()<6>(); break;
         case 7:  fn.template operator()<7>(); break;
         case 8:  fn.template operator()<8>(); break;
+        case hf::exl3_dot2_m16::kMcap12: fn.template operator()<hf::exl3_dot2_m16::kMcap12>(); break;
         case 16: fn.template operator()<16>(); break;
         default: fn.template operator()<0>(); break;
     }

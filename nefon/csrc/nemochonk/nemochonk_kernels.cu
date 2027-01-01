@@ -14331,7 +14331,8 @@ void dsa_idx_stream_decode_i4_fast_kernel(
     int max_blocks,
     const int32_t* __restrict__ d_slot_phys_base = nullptr,
     size_t idx_row_bytes = 0,
-    const int32_t* __restrict__ d_row_off = nullptr)
+    const int32_t* __restrict__ d_row_off = nullptr,
+    const int32_t* __restrict__ d_cold_slot_phys_base = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -14354,7 +14355,13 @@ void dsa_idx_stream_decode_i4_fast_kernel(
         if (phys_base < 0) return;
         const size_t offset = static_cast<size_t>(phys_base) * idx_row_bytes;
         if (idx_k_hot) idx_k_hot += offset;
-        if (idx_k_cold) idx_k_cold += offset;
+        if (idx_k_cold) {
+            const int64_t cold_phys_base = (d_cold_slot_phys_base != nullptr)
+                ? static_cast<int64_t>(d_cold_slot_phys_base[ro])
+                : phys_base;
+            if (cold_phys_base < 0) return;
+            idx_k_cold += static_cast<size_t>(cold_phys_base) * idx_row_bytes;
+        }
         iq += static_cast<size_t>(ro) * (H * D);
         iw_scaled += static_cast<size_t>(ro) * H;
         d_past_len += ro;
@@ -35154,17 +35161,25 @@ void launch_dsa_idx_score_topk_stream_dpos_pkt(
     int32_t* indices, int32_t* counts, const int32_t* d_slot_phys_base,
     const int32_t* d_row_last_pos, const int32_t* d_row_off,
     size_t idx_row_bytes, int B, int M, int max_slot_rows, int topk,
-    int P, bool vram, cudaStream_t stream)
+    int P, bool vram, cudaStream_t stream,
+    const uint8_t* cold_cache,
+    const int32_t* d_cold_slot_phys_base,
+    int hot_prefix_cap)
 {
     if (B <= 0 || M <= 0 || P <= 0 || topk <= 0 || topk > kStreamIndexMaxTopK ||
         max_slot_rows <= 0 || max_slot_rows > 5) {
         throw std::invalid_argument("launch_dsa_idx_score_topk_stream_dpos_pkt: invalid launch dimensions");
     }
+    const bool split_tail = (cold_cache != nullptr) || (d_cold_slot_phys_base != nullptr) || (hot_prefix_cap > 0);
+    if (split_tail && (!vram || cold_cache == nullptr || d_cold_slot_phys_base == nullptr || hot_prefix_cap <= 0)) {
+        throw std::invalid_argument("launch_dsa_idx_score_topk_stream_dpos_pkt: invalid split-tail arguments");
+    }
     auto* keys = reinterpret_cast<uint32_t*>(scores);
     auto* ids = reinterpret_cast<int32_t*>(keys + size_t(P) * (M + 1) * topk);
-    const uint8_t* cold_ptr = vram ? nullptr : cache;
+    const uint8_t* cold_ptr = split_tail ? cold_cache : (vram ? nullptr : cache);
     const uint8_t* hot_ptr = vram ? cache : nullptr;
-    const int hot_end = vram ? std::numeric_limits<int>::max() : 0;
+    const int hot_end = split_tail ? hot_prefix_cap : (vram ? std::numeric_limits<int>::max() : 0);
+    const int32_t* cold_phys_base = split_tail ? d_cold_slot_phys_base : nullptr;
     const dim3 grid(static_cast<unsigned int>(P), static_cast<unsigned int>(B));
     if (max_slot_rows <= 1) {
         dsa_idx_stream_decode_i4_fast_kernel<1, 2048, true, true>
@@ -35172,28 +35187,28 @@ void launch_dsa_idx_score_topk_stream_dpos_pkt(
                 iq, iw, cold_ptr, keys, ids, 0, M, topk, d_row_last_pos,
                 nullptr, false, hot_ptr, hot_end,
                 0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
-                d_slot_phys_base, idx_row_bytes, d_row_off);
+                d_slot_phys_base, idx_row_bytes, d_row_off, cold_phys_base);
     } else if (max_slot_rows <= 3) {
         dsa_idx_stream_decode_i4_fast_kernel<3, 640, true, true>
             <<<grid, 256, 0, stream>>>(
                 iq, iw, cold_ptr, keys, ids, 0, M, topk, d_row_last_pos,
                 nullptr, false, hot_ptr, hot_end,
                 0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
-                d_slot_phys_base, idx_row_bytes, d_row_off);
+                d_slot_phys_base, idx_row_bytes, d_row_off, cold_phys_base);
     } else if (max_slot_rows == 4) {
         dsa_idx_stream_decode_i4_fast_kernel<4, 512, true, true>
             <<<grid, 256, 0, stream>>>(
                 iq, iw, cold_ptr, keys, ids, 0, M, topk, d_row_last_pos,
                 nullptr, false, hot_ptr, hot_end,
                 0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
-                d_slot_phys_base, idx_row_bytes, d_row_off);
+                d_slot_phys_base, idx_row_bytes, d_row_off, cold_phys_base);
     } else {
         dsa_idx_stream_decode_i4_fast_kernel<5, 384, false, true>
             <<<grid, 256, 0, stream>>>(
                 iq, iw, cold_ptr, keys, ids, 0, M, topk, d_row_last_pos,
                 nullptr, false, hot_ptr, hot_end,
                 0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
-                d_slot_phys_base, idx_row_bytes, d_row_off);
+                d_slot_phys_base, idx_row_bytes, d_row_off, cold_phys_base);
     }
     dsa_idx_stream_decode_merge_fast_kernel<true><<<M, 256, 0, stream>>>(
         keys, ids, indices, counts, 0, M, topk, P, d_row_last_pos, nullptr, false,
@@ -40590,6 +40605,63 @@ __global__ void restore_banned_logits_kernel(
         saved[static_cast<size_t>(m) * 2ULL + static_cast<size_t>(lane)];
 }
 
+// Wave-130C: Per-row packet-driven hard-ban + reserved masking/restore reading ban_a/ban_b
+// from B4RowSampleParam[m] (0 VGPR impact on sampler_*_pkt_kernel, 0 opaque graph_any_order args).
+__global__ __launch_bounds__(32)
+void mask_banned_and_reserved_logits_pkt_kernel(
+    float* __restrict__ logits,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    int M, int V,
+    bool mask_reserved,
+    float* __restrict__ saved)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    int32_t t = -1;
+    float orig = 0.0f;
+    if (lane < 2) {
+        const int32_t ba = params[m].ban_a;
+        const int32_t bb_raw = params[m].ban_b;
+        const int32_t bb = (bb_raw == ba) ? -1 : bb_raw;
+        t = (lane == 0) ? ba : bb;
+        if (t >= 0 && t < V && saved != nullptr) {
+            orig = row[t];
+        }
+    }
+    __syncthreads();
+    if (lane < 2) {
+        if (t >= 0 && t < V) {
+            if (saved != nullptr) {
+                saved[static_cast<size_t>(m) * 2ULL + static_cast<size_t>(lane)] = orig;
+            }
+            row[t] = -INFINITY;
+        }
+    } else if (lane < 2 + kReservedMaskCount && mask_reserved && V > kReservedMaskHi) {
+        row[kReservedMaskLo + lane - 2] = -INFINITY;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void restore_banned_logits_pkt_kernel(
+    float* __restrict__ logits,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    int M, int V,
+    const float* __restrict__ saved)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (m >= M || lane >= 2) return;
+    const int32_t ba = params[m].ban_a;
+    const int32_t bb_raw = params[m].ban_b;
+    const int32_t bb = (bb_raw == ba) ? -1 : bb_raw;
+    const int32_t t = (lane == 0) ? ba : bb;
+    if (t < 0 || t >= V) return;
+    logits[static_cast<size_t>(m) * static_cast<size_t>(V) + static_cast<size_t>(t)] =
+        saved[static_cast<size_t>(m) * 2ULL + static_cast<size_t>(lane)];
+}
+
 __global__ __launch_bounds__(256)
 void argmax_prob_batch_f32_kernel(
     const float* __restrict__ logits,
@@ -40777,6 +40849,31 @@ void launch_restore_banned_logits(
     if (!d_logits || !d_saved || M <= 0 || V <= 0 || (banned_tok < 0 && banned_tok2 < 0)) return;
     if (banned_tok2 == banned_tok) banned_tok2 = -1;
     restore_banned_logits_kernel<<<M, 2, 0, stream>>>(d_logits, M, V, banned_tok, banned_tok2, d_saved);
+}
+
+void launch_mask_banned_and_reserved_logits_pkt(
+    float* d_logits,
+    const w128b::B4RowSampleParam* d_row_params,
+    int M, int V,
+    bool mask_reserved_992_995,
+    cudaStream_t stream,
+    float* d_saved)
+{
+    if (!d_logits || !d_row_params || M <= 0 || V <= 0) return;
+    mask_banned_and_reserved_logits_pkt_kernel<<<M, 2 + kReservedMaskCount, 0, stream>>>(
+        d_logits, d_row_params, M, V, mask_reserved_992_995, d_saved);
+}
+
+void launch_restore_banned_logits_pkt(
+    float* d_logits,
+    const w128b::B4RowSampleParam* d_row_params,
+    int M, int V,
+    const float* d_saved,
+    cudaStream_t stream)
+{
+    if (!d_logits || !d_row_params || !d_saved || M <= 0 || V <= 0) return;
+    restore_banned_logits_pkt_kernel<<<M, 2, 0, stream>>>(
+        d_logits, d_row_params, M, V, d_saved);
 }
 
 void launch_argmax_prob_batch_f32(

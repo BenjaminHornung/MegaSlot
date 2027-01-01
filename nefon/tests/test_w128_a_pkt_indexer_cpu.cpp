@@ -477,22 +477,22 @@ static void signature_opaque_zero() {
             "float const*, float const*, unsigned char const*, unsigned int*, int*, "
             "int, int, int, int const*, int const*, bool, unsigned char const*, int, int, int, "
             "int const*, int const*, int const*, int, float const*, unsigned short*, "
-            "hf::nemochonk::Sid64LayerCtrl*, int, int const*, unsigned long, int const*)",
+            "hf::nemochonk::Sid64LayerCtrl*, int, int const*, unsigned long, int const*, int const*)",
         "void hf::nemochonk::dsa_idx_stream_decode_i4_fast_kernel<3, 640, true, true>("
             "float const*, float const*, unsigned char const*, unsigned int*, int*, "
             "int, int, int, int const*, int const*, bool, unsigned char const*, int, int, int, "
             "int const*, int const*, int const*, int, float const*, unsigned short*, "
-            "hf::nemochonk::Sid64LayerCtrl*, int, int const*, unsigned long, int const*)",
+            "hf::nemochonk::Sid64LayerCtrl*, int, int const*, unsigned long, int const*, int const*)",
         "void hf::nemochonk::dsa_idx_stream_decode_i4_fast_kernel<4, 512, true, true>("
             "float const*, float const*, unsigned char const*, unsigned int*, int*, "
             "int, int, int, int const*, int const*, bool, unsigned char const*, int, int, int, "
             "int const*, int const*, int const*, int, float const*, unsigned short*, "
-            "hf::nemochonk::Sid64LayerCtrl*, int, int const*, unsigned long, int const*)",
+            "hf::nemochonk::Sid64LayerCtrl*, int, int const*, unsigned long, int const*, int const*)",
         "void hf::nemochonk::dsa_idx_stream_decode_i4_fast_kernel<5, 384, false, true>("
             "float const*, float const*, unsigned char const*, unsigned int*, int*, "
             "int, int, int, int const*, int const*, bool, unsigned char const*, int, int, int, "
             "int const*, int const*, int const*, int, float const*, unsigned short*, "
-            "hf::nemochonk::Sid64LayerCtrl*, int, int const*, unsigned long, int const*)",
+            "hf::nemochonk::Sid64LayerCtrl*, int, int const*, unsigned long, int const*, int const*)",
         "void hf::nemochonk::dsa_idx_stream_decode_merge_fast_kernel<true>("
             "unsigned int const*, int const*, int*, int*, int, int, int, int, "
             "int const*, int const*, bool, bool, int const*, int const*, int, "

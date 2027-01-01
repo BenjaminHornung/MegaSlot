@@ -450,6 +450,214 @@ void w100_group_twobucket_and_prerot_kernel(
     *reinterpret_cast<uint2*>(x_rot_pairs + static_cast<size_t>(pair) * static_cast<size_t>(L) + col) = ov;
 }
 
+
+// ============================================================================
+// Wave-130B Kernel 1b (NEFON_W130B_MOE_W100_PAR_GROUPER=1, E <= 1024, M <= 16):
+//   Parallel 32-lane two-bucket grouper + identical slc prerot. Emits the BYTE-IDENTICAL
+//   W100TwoBucketPlanDev as the legacy serial 9-bank ballot grouper above (first-seen group
+//   order, p-ascending pair lists, identical cold_idx LPT order) while cutting block 0's
+//   critical path from total_pairs x (1..9) serialized ballot rounds (~320 try_match for
+//   M=12/K=10) to ceil(total_pairs/32) x (atomicMax claim + creator ballot + 32-step match).
+//   Round r handles pairs p = r*32 + lane; all lanes of the same expert read the table word in
+//   one wavefront load, unseen lanes atomicMax(kW130bClaimBase + 31 - lane) so the LOWEST lane (lowest p) is the
+//   sole creator; creator lane order == first-seen order (legacy `try_match` semantics).
+//   0 B extra VRAM, 0 extra launches, same downstream kernels, TVD = 0.
+// ============================================================================
+__global__ __launch_bounds__(32)
+void w100_group_twobucket_and_prerot_pargroup_kernel(
+    const int32_t* __restrict__ topk_ids,
+    W100TwoBucketPlanDev* __restrict__ plan,
+    const float* __restrict__ x_f32,
+    const Exl3MoeExpertDev* __restrict__ experts,
+    half* __restrict__ x_rot_pairs,
+    int total_pairs,
+    int L,
+    int K,
+    int E)
+{
+    if (blockIdx.x == 0) {
+        __shared__ int32_t s_ids[EXL3_GRP_MAX_PAIRS];
+        __shared__ int32_t s_p_dst[EXL3_GRP_MAX_PAIRS];
+        __shared__ int32_t s_u_map[EXL3_GRP_MAX_PAIRS];
+        __shared__ int32_t s_e[EXL3_GRP_MAX_PAIRS];
+        __shared__ int32_t s_cnt[EXL3_GRP_MAX_PAIRS];
+        __shared__ int32_t s_num_u;
+        __shared__ int32_t s_e2u[kW130BMaxDirectE];
+
+        const int lane = threadIdx.x;
+        const uint32_t lower = (1u << lane) - 1u;
+        const int safe_pairs = min(total_pairs, EXL3_GRP_MAX_PAIRS);
+        for (int i = lane; i < safe_pairs; i += 32) {
+            s_ids[i] = topk_ids[i];
+            s_p_dst[i] = -1;
+        }
+        for (int i = lane; i < E; i += 32) s_e2u[i] = -1;   // only [0, E) is ever indexed (e validated < E)
+        for (int i = lane; i < EXL3_GRP_MAX_PAIRS; i += 32) s_u_map[i] = -1;
+        if (lane == 0) s_num_u = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        __builtin_amdgcn_wave_barrier();
+#endif
+
+        for (int base = 0; base < safe_pairs; base += 32) {
+            const int p = base + lane;
+            const bool valid = (p < safe_pairs);
+            const int32_t e = valid ? s_ids[p] : -1;
+            const bool ok = valid && (e >= 0) && (e < E);
+            // Phase A: claim unseen experts; atomicMax(31 - lane) makes the lowest lane win deterministically.
+            const bool unseen = ok && (s_e2u[e] < 0);
+            if (unseen) atomicMax(&s_e2u[e], w130b_claim_code(lane));
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+            __builtin_amdgcn_wave_barrier();
+#endif
+            // Phase B: exactly one creator per new expert; creator lane order == first-seen group order.
+            const bool creator = unseen && (s_e2u[e] == w130b_claim_code(lane));
+            const uint32_t mc = nc_warp_ballot32(creator);
+            const int u_base = s_num_u;
+            if (creator) {
+                const int u = u_base + __popc(mc & lower);
+                s_e[u] = e;
+                s_cnt[u] = 0;
+                s_e2u[e] = u;
+            }
+            if (lane == 0) s_num_u = u_base + __popc(mc);
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+            __builtin_amdgcn_wave_barrier();
+#endif
+            // Phase C: rank this lane among ok lanes sharing its group (32-step __shfl_sync lane match).
+            const int u = ok ? s_e2u[e] : -1;
+            uint32_t mm = 0u;
+#pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                const int ul = __shfl_sync(0xFFFFFFFFu, u, l);
+                mm |= (ul == u) ? (1u << l) : 0u;
+            }
+            if (ok) {
+                const int rank = __popc(mm & lower);
+                s_p_dst[p] = (u << 8) | (s_cnt[u] + rank);
+                if (rank == 0) s_cnt[u] += __popc(mm);
+            }
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+            __builtin_amdgcn_wave_barrier();
+#endif
+        }
+        const int num_u = s_num_u;
+
+        // Hot/cold split in u order (== legacy assign_bank over register banks).
+        int n_cold = 0, n_hot = 0;
+        for (int base = 0; base < num_u; base += 32) {
+            const int u = base + lane;
+            const bool valid = (u < num_u);
+            const int32_t my_e = valid ? s_e[u] : -1;
+            const int32_t my_c = valid ? s_cnt[u] : 0;
+            const bool is_hot = valid && (my_c >= kW100HotMinM);
+            const bool is_cold = valid && !is_hot;
+            const uint32_t mh = nc_warp_ballot32(is_hot);
+            const uint32_t mc2 = nc_warp_ballot32(is_cold);
+            if (is_hot) {
+                const int hi = n_hot + __popc(mh & lower);
+                if (hi < kW100MaxHotGroups) {
+                    plan->hot_e[hi] = my_e;
+                    plan->hot_cnt[hi] = my_c;
+                    s_u_map[u] = 0x10000 | hi;
+                }
+            } else if (is_cold) {
+                const int ci = n_cold + __popc(mc2 & lower);
+                plan->cold_e[ci] = my_e;
+                plan->cold_cnt[ci] = my_c;
+                s_u_map[u] = ci;
+            }
+            n_hot += __popc(mh);
+            n_cold += __popc(mc2);
+        }
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        __builtin_amdgcn_wave_barrier();
+#endif
+
+        // Pair scatter (verbatim legacy; um < 0 only for the unreachable > 64 hot-group overflow).
+        for (int p = lane; p < safe_pairs; p += 32) {
+            const int32_t pd = s_p_dst[p];
+            if (pd < 0) continue;
+            const int raw_u = pd >> 8;
+            const int pos = pd & 0xFF;
+            const int32_t um = s_u_map[raw_u];
+            if (um < 0) continue;
+            const int dst = um & 0xFFFF;
+            if (um & 0x10000) {
+                plan->hot_pairs[dst][pos] = p;
+            } else {
+                plan->cold_pairs[dst][pos] = p;
+            }
+        }
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        __builtin_amdgcn_wave_barrier();
+#endif
+
+        // Build cold_idx: cnt in {1,2} first (4 KiB LDS fast lane), then {6,5,4,3} descending (verbatim legacy).
+        int n_idx = 0;
+        int n_u12 = 0;
+        for (int base = 0; base < n_cold; base += 32) {
+            const int ci = base + lane;
+            const bool v = (ci < n_cold) && (plan->cold_cnt[ci] <= kW100ColdFastMaxM);
+            const uint32_t mv = nc_warp_ballot32(v);
+            if (v) plan->cold_idx[n_idx + __popc(mv & lower)] = ci;
+            n_idx += __popc(mv);
+        }
+        n_u12 = n_idx;
+        for (int tc = kW100ColdMaxM; tc > kW100ColdFastMaxM; --tc) {
+            for (int base = 0; base < n_cold; base += 32) {
+                const int ci = base + lane;
+                const bool v = (ci < n_cold) && (plan->cold_cnt[ci] == tc);
+                const uint32_t mv = nc_warp_ballot32(v);
+                if (v) plan->cold_idx[n_idx + __popc(mv & lower)] = ci;
+                n_idx += __popc(mv);
+            }
+        }
+        if (lane == 0) {
+            plan->num_cold = n_cold;
+            plan->num_hot = min(n_hot, kW100MaxHotGroups);
+            plan->num_cold_u12 = n_u12;
+        }
+        return;
+    }
+
+    // Blocks 1..: pre-rotate (pair, 128-col chunk) with W96 slc+dlc ex.w1_suh loads (verbatim legacy).
+    const int k_blks = L >> 7;
+    const int idx = static_cast<int>(blockIdx.x) - 1;
+    const int pair = idx / k_blks;
+    if (pair >= total_pairs) return;
+    const int kb = idx - pair * k_blks;
+    const int e = topk_ids[pair];
+    if (e < 0 || e >= E) return;
+    const Exl3MoeExpertDev& ex = experts[e];
+    if (!ex.w1_trellis || !ex.w1_suh) return;
+
+    const int lane = threadIdx.x;
+    const int tok = pair / K;
+    const int col = (kb << 7) + (lane << 2);
+    const float4 xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(L) + col);
+    const uint2 sv = nc_exl3_ld_scale_u2<true>(ex.w1_suh, static_cast<uint32_t>(col));
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+
+    float v0 = xf.x * __low2float(s0);
+    float v1 = xf.y * __high2float(s0);
+    float v2 = xf.z * __low2float(s1);
+    float v3 = xf.w * __high2float(s1);
+    hf::wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 ov;
+    const half2 o0 = __floats2half2_rn(v0, v1);
+    const half2 o1 = __floats2half2_rn(v2, v3);
+    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(x_rot_pairs + static_cast<size_t>(pair) * static_cast<size_t>(L) + col) = ov;
+}
 // ============================================================================
 // Kernel 2 (Bucket A W1): 1 <= cnt <= 6 pipelined 2n W1 with W96 slc+dlc scales
 // and aliased 9,216 B s_x epilogue (vs legacy 16,384 B).
@@ -1083,6 +1291,16 @@ void w100_moe_hot16_iu8_wmma_kernel(
     }
 }
 
+// Wave-130B opt-in switches (both default "0" => bit-identical 7330681 dispatch).
+bool w130b_skip_dead_buckets() noexcept {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_W130B_MOE_W100_SKIP_DEAD_BUCKETS");
+    return v;
+}
+bool w130b_parallel_grouper() noexcept {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_W130B_MOE_W100_PAR_GROUPER");
+    return v;
+}
+
 template <bool NT>
 static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
     const int total_pairs = args.M * args.K;
@@ -1091,10 +1309,26 @@ static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
     const int g_grp = 1 + total_pairs * (args.L >> 7);
 
     // 1. Group into W100TwoBucketPlanDev (0 splits for cnt <= 16) + slc prerot.
-    w100_group_twobucket_and_prerot_kernel<<<g_grp, 32, 0, args.compute_stream>>>(
-        args.d_topk_ids, args.d_plan, args.d_x_f32, args.d_experts,
-        reinterpret_cast<half*>(args.d_partials), total_pairs, args.L, args.K, args.E);
+    //    Wave-130B (NEFON_W130B_MOE_W100_PAR_GROUPER=1): parallel 32-lane grouper emitting the
+    //    byte-identical plan (requires E <= 1024 and M <= 16); default = legacy serial grouper untouched.
+    const bool par_group = w130b_parallel_grouper() && w130b_parallel_grouper_supported(args.E) &&
+                            (args.M <= kW100HotMaxM);
+    if (par_group) {
+        w100_group_twobucket_and_prerot_pargroup_kernel<<<g_grp, 32, 0, args.compute_stream>>>(
+            args.d_topk_ids, args.d_plan, args.d_x_f32, args.d_experts,
+            reinterpret_cast<half*>(args.d_partials), total_pairs, args.L, args.K, args.E);
+    } else {
+        w100_group_twobucket_and_prerot_kernel<<<g_grp, 32, 0, args.compute_stream>>>(
+            args.d_topk_ids, args.d_plan, args.d_x_f32, args.d_experts,
+            reinterpret_cast<half*>(args.d_partials), total_pairs, args.L, args.K, args.E);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
+    //    Wave-130B (NEFON_W130B_MOE_W100_SKIP_DEAD_BUCKETS=1): drop provably-empty launches.
+    //    Hot bucket needs cnt >= 7 but cnt <= M_tot, so M_tot <= 6 -> num_hot == 0 and both hot kernels
+    //    return at `if (num_hot <= 0)` before any byte is touched (their 0 arrivals are already counted
+    //    as 0 in total_arr_fused). Warm lane needs cnt >= 3, so M_tot <= 2 -> my_n == 0 early return
+    //    (slice_mode == 1 never zero-fills y). Default = all 6 launches, bit-identical 7330681.
+    const W130BDeadBucketPlan dead = resolve_w130b_dead_buckets(args.M, w130b_skip_dead_buckets());
 
     const half* d_x_rot = reinterpret_cast<const half*>(args.d_partials);
     const size_t w1_smem = std::max<size_t>(
@@ -1121,6 +1355,7 @@ static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     // 3. Bucket B W1 (7 <= cnt <= 16, IU8 V_WMMA, 2,240 B LDS <= 4 KiB).
+    if (!dead.skip_hot_w1w2) {
     const dim3 g_hot_w1(n_nb_w1, hot_w1_y);
     switch (args.w1_mode) {
         case 2:
@@ -1143,6 +1378,7 @@ static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
             break;
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
 
     // 4. Bucket A W2 (split dynamic LDS: cnt<=2 -> 4,096 B 16w/S, 3..6 -> 12,288 B).
     const int kt_per_w2 = ((args.FF >> 4) + args.k_grid2 - 1) / args.k_grid2;
@@ -1177,6 +1413,7 @@ static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     // 4b. Bucket A W2 warm lane (cnt in {3..6}, 12,288 B LDS).
+    if (!dead.skip_warm_w2) {
     switch (args.w2_mode) {
         case 2:
             w100_cold_w2_splitk_2n_kernel<2, NT, 6, true><<<g_w2_36, 128, w2_36_smem, args.compute_stream>>>(
@@ -1198,8 +1435,10 @@ static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
             break;
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
 
     // 5. Bucket B W2 (7 <= cnt <= 16, IU8 V_WMMA, 4,096 B LDS union <= 4 KiB) + fused last-CTA reduce.
+    if (!dead.skip_hot_w1w2) {
     const int hot_w2_y = std::clamp((total_pairs / kW100HotMinM + 1) * args.k_grid2, 1, kW100MaxHotGroups * 4);
     const dim3 g_hot_w2(n_nb_w2, hot_w2_y);
     switch (args.w2_mode) {
@@ -1226,6 +1465,7 @@ static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
             break;
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
 }
 
 } // namespace

@@ -1878,13 +1878,29 @@ static inline void exl3_dispatch_bits_verify(int bits, F&& fn) {
     }
 }
 
+// Wave-130A (NEFON_EXL3_DOT2_MCAP12_M9_12, default 0): exact HIP_M_CAP=12 for M in [9, 12].
+// Bit-exact vs the legacy MCAP=16 (per-row accumulator chains are independent of M_CAP); with the
+// flag OFF this dispatcher is byte-for-byte the W124-A2 behaviour (M > 8 -> 16).
+static inline bool exl3_dot2_mcap12_enabled() noexcept {
+    static const bool en = []() {
+        const char* s = hf::env::get("NEFON_EXL3_DOT2_MCAP12_M9_12");
+        if (!s || s[0] == '\0') return false;
+        return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y';
+    }();
+    return en;
+}
+
 template <typename F>
 static inline void exl3_dispatch_hip_mcap(int M, bool use_hip_dot2, F&& fn) {
     if (!use_hip_dot2) {
         fn.template operator()<0>();
 #if defined(__HIP_PLATFORM_AMD__)
     } else if (M > 8) {
-        fn.template operator()<16>();
+        if (hf::exl3_dot2_m16::select_splitk_mcap_mcap12(M, true, exl3_dot2_mcap12_enabled()) == hf::exl3_dot2_m16::kMcap12) {
+            fn.template operator()<hf::exl3_dot2_m16::kMcap12>();
+        } else {
+            fn.template operator()<16>();
+        }
 #endif
     } else if (M <= 2) {
         fn.template operator()<2>();

@@ -2954,6 +2954,8 @@ public:
     bool b4_pkt_sampler_enabled() const noexcept { return b4_pkt_sampler_enabled_; }
     uint64_t b4_pkt_sampler_calls() const noexcept { return b4_pkt_sampler_calls_.load(std::memory_order_relaxed); }
     uint64_t b4_pkt_sampler_fallbacks() const noexcept { return b4_pkt_sampler_fallbacks_.load(std::memory_order_relaxed); }
+    bool b4_pkt_sampler_row_bans_enabled() const noexcept { return b4_pkt_sampler_row_bans_enabled_; }
+    uint64_t b4_pkt_sampler_row_bans_steps() const noexcept { return b4_pkt_sampler_row_bans_steps_.load(std::memory_order_relaxed); }
     hf::nemochonk::w123::B4ReuseTelemetry b4_reuse_telemetry() const noexcept {
         hf::nemochonk::w123::B4ReuseTelemetry t{};
         t.local_topk_reuse_enabled = b4_local_topk_reuse_;
@@ -2987,6 +2989,10 @@ public:
     uint64_t w129a_b4_vram_idx_host_fallbacks() const noexcept { return b4_vram_idx_host_fallbacks_.load(std::memory_order_relaxed); }
     uint64_t w129a_b4_vram_idx_catchup_syncs() const noexcept { return b4_vram_idx_catchup_syncs_.load(std::memory_order_relaxed); }
     uint64_t w129a_b4_vram_idx_pcie_bytes_saved() const noexcept { return b4_vram_idx_pcie_bytes_saved_.load(std::memory_order_relaxed); }
+    // Wave-130-D: Hybrid split-tail GDDR6+Host index scan telemetry.
+    bool     w130d_b4_vram_idx_split_tail_enabled() const noexcept { return b4_vram_idx_pool_active_ && b4_vram_idx_split_tail_enabled_; }
+    uint64_t w130d_b4_vram_idx_split_tail_steps() const noexcept { return b4_vram_idx_split_tail_steps_.load(std::memory_order_relaxed); }
+    uint64_t w130d_b4_vram_idx_split_tail_host_bytes() const noexcept { return b4_vram_idx_split_tail_host_bytes_.load(std::memory_order_relaxed); }
     float    w129a_mtp_only_topk_tau() const noexcept { return mtp_only_topk_tau_; }
     int      w129a_mtp_only_min_k() const noexcept { return mtp_only_min_k_; }
     // Wave-123 F (Astra 6.3 High Rank C): NEFON_B4_SPILLED_VERIFY_GRAPH telemetry for /api/stats.
@@ -3626,6 +3632,7 @@ private:
         int eff_lp_k = 0;
         int32_t banned_tok = -1;
         int32_t banned_tok2 = -1;
+        bool pkt_row_bans = false;
         bool has_decensor = false;
         bool wide_res_fp24 = false;
         int v4_k_micro = 0;
@@ -5396,6 +5403,8 @@ private:
     bool b4_pkt_sampler_enabled_ = false;
     std::atomic<uint64_t> b4_pkt_sampler_calls_{0};
     std::atomic<uint64_t> b4_pkt_sampler_fallbacks_{0};
+    bool b4_pkt_sampler_row_bans_enabled_ = false;
+    std::atomic<uint64_t> b4_pkt_sampler_row_bans_steps_{0};
     hf::nemochonk::w128b::B4RowSampleParam* h_b4_row_sample_params_ = nullptr;
     hf::nemochonk::w128b::B4RowSampleParam* d_b4_row_sample_params_ = nullptr;
     int                   b4_pcie_min_ctas_ = 0;
@@ -5763,7 +5772,8 @@ private:
     void w129a_b4_vram_idx_on_multislot_spill();
     void w129a_b4_vram_idx_sync_slot_range(int slot, int start_tok, int end_tok, bool sync_stream = false);
     bool w129a_b4_vram_idx_prepare_step(int M, bool disjoint_slot_mode, bool use_sparse_mqa,
-                                        bool step_v4_active, int topk_cap);
+                                        bool step_v4_active, int topk_cap,
+                                        bool allow_split_tail = false);
     uint8_t* w129a_b4_vram_idx_layer_ptr(int idx_o) const noexcept;
     bool                                         b4_vram_idx_pool_active_ = false;
     int                                          b4_vram_idx_slot_cap_ = 0;
@@ -5779,11 +5789,15 @@ private:
     BatchDecodePacket*                           d_b4_vram_idx_pkt_ = nullptr;
     hf::nemochonk::w129a::B4VramIdxWatermarkTracker b4_vram_idx_tracker_{};
     bool                                         b4_vram_idx_step_active_ = false;
+    bool                                         b4_vram_idx_split_tail_enabled_ = false;
+    bool                                         b4_vram_idx_split_tail_step_active_ = false;
     int                                          b4_vram_idx_step_m_ = 0;
     std::atomic<uint64_t>                        b4_vram_idx_steps_{0};
     std::atomic<uint64_t>                        b4_vram_idx_host_fallbacks_{0};
     std::atomic<uint64_t>                        b4_vram_idx_catchup_syncs_{0};
     std::atomic<uint64_t>                        b4_vram_idx_pcie_bytes_saved_{0};
+    std::atomic<uint64_t>                        b4_vram_idx_split_tail_steps_{0};
+    std::atomic<uint64_t>                        b4_vram_idx_split_tail_host_bytes_{0};
     float                                        mtp_only_topk_tau_ = 0.0f;
     int                                          mtp_only_min_k_ = 0;
     bool w125_b4_box64_try_pruned_scan(const float* iq_sb, const float* iw_sb, const uint8_t* slot_idx_ptr,
