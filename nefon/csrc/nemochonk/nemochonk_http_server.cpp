@@ -11508,6 +11508,8 @@ void NemoChonkHttpServer::run_cohort_batch(
             const bool loop_guard_enabled = resolve_content_loop_guard_from_env();
             const bool loop_ws_norm_enabled =
                 loop_guard_enabled && resolve_content_loop_ws_norm_from_env();
+            const bool loop_mutated_suffix_enabled =
+                loop_guard_enabled && resolve_content_loop_mutated_suffix_from_env();
             const int64_t think_open = tok_.think_open_id();
             const int64_t think_close = tok_.think_close_id();
             const bool mask_reserved = engine_.mask_reserved_992_995();
@@ -11541,6 +11543,7 @@ void NemoChonkHttpServer::run_cohort_batch(
                 if (loop_guard_enabled) {
                     r.loop_guard.allow_tool_call_latch = false;
                     r.loop_guard.ws_norm_enabled = loop_ws_norm_enabled;
+                    r.loop_guard.mutated_suffix_enabled = loop_mutated_suffix_enabled;
                     r.loop_guard.seed_prompt_echo_from_mistral_prompt(prompt, tok_, r.p->last_user_text);
                 }
                 r.greedy = (r.p->temperature <= 1e-6f || r.p->top_k == 1);
@@ -11786,6 +11789,9 @@ void NemoChonkHttpServer::run_cohort_batch(
                     if (r.loop_guard.ws_norm_hard_stop()) {
                         r.loop_guard.last_trigger = ContentLoopTrigger::WsNormalized;
                         loop_hit = true;
+                    } else if (r.loop_guard.mutated_suffix_hard_stop()) {
+                        r.loop_guard.last_trigger = ContentLoopTrigger::MutatedSuffix;
+                        loop_hit = true;
                     } else if (r.loop_guard.prompt_echo_hard_stop() && !r.loop_guard.tool_call_active) {
                         r.loop_guard.last_trigger = ContentLoopTrigger::PromptEcho;
                         loop_hit = true;
@@ -11794,11 +11800,24 @@ void NemoChonkHttpServer::run_cohort_batch(
                         loop_hit = r.loop_guard.check(r.content_tail);
                     }
                     if (loop_hit) {
+                        const bool is_mutated_suffix =
+                            (r.loop_guard.last_trigger == ContentLoopTrigger::MutatedSuffix);
                         const bool is_ws_norm =
-                            (r.loop_guard.last_trigger == ContentLoopTrigger::WsNormalized);
+                            (r.loop_guard.last_trigger == ContentLoopTrigger::WsNormalized) || is_mutated_suffix;
                         const std::string trig = content_loop_trigger_reason(r.loop_guard.last_trigger);
                         r.res.loop_stop_reason = trig.empty() ? std::string("content_loop:exact") : trig;
-                        if (is_ws_norm) {
+                        if (is_mutated_suffix) {
+                            std::fprintf(stderr,
+                                         "[nemochonk][loop-guard] hard-aborted mutated-suffix loop "
+                                         "(rid=%llu, kind=%s, period=%d, repeats=%d, div_permille=%d, in_tool_call=%d)\n",
+                                         static_cast<unsigned long long>(r.job->rid),
+                                         r.loop_guard.mutated_suffix_kind() == 1 ? "motif_streak" : "ngram4_diversity",
+                                         r.loop_guard.mutated_suffix_period(),
+                                         r.loop_guard.mutated_suffix_repeats(),
+                                         r.loop_guard.mutated_suffix_diversity_permille(),
+                                         r.loop_guard.tool_call_active ? 1 : 0);
+                            std::fflush(stderr);
+                        } else if (is_ws_norm) {
                             std::fprintf(stderr,
                                          "[nemochonk][loop-guard] hard-aborted normalized answer loop "
                                          "(rid=%llu, period=%d, norm_bytes=%d, in_tool_call=%d)\n",
@@ -11811,7 +11830,8 @@ void NemoChonkHttpServer::run_cohort_batch(
                         if (r.job->live_turn_seq > 0) {
                             live_monitor_.record_loop_guard(
                                 r.job->live_turn_seq, r.res.loop_stop_reason,
-                                is_ws_norm ? "hard-aborted normalized answer loop" : "",
+                                is_mutated_suffix ? "hard-aborted mutated-suffix loop"
+                                                  : (is_ws_norm ? "hard-aborted normalized answer loop" : ""),
                                 /*alert=*/true);
                         }
                         finalize_row(r, is_ws_norm ? "stop" : "length", false, false, false);

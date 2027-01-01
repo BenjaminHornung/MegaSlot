@@ -115,6 +115,19 @@ inline int wide_rows(Reject& reason, Tier tier, int pos, int end, int prefix_end
     return reason == Reject::ok ? rows : 0;
 }
 
+// Non-MoE superbatch loop writes next_out1 (d_mixed_) at the end of off==0, then
+// immediately overwrites d_mixed_ at the start of off==S (wr_read). Fusing the next
+// block's chunk-0 read is therefore only safe when off==0 is the sole micro-batch
+// (is_first && is_last, i.e. M_wide <= S), or when neither next_out aliases d_mixed_.
+inline constexpr bool non_moe_sb_can_fuse_next_read(
+    bool is_first, bool is_last,
+    const void* next_r1, const void* next_out1,
+    const void* next_out2, const void* mixed_buf) noexcept {
+    if (!is_first || !next_r1 || !next_out1) return false;
+    if (is_last) return true;
+    return next_out1 != mixed_buf && next_out2 != mixed_buf;
+}
+
 struct Counters {
     std::atomic<uint64_t> chunks{}, tokens{}, fallbacks{}, slices{}, yields{};
     std::atomic<uint64_t> steps{}, verified{}, accepted{};

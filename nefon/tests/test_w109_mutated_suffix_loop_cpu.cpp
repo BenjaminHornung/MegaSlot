@@ -307,11 +307,53 @@ void test_env_gate() {
     check(!off.mutated_suffix_hard_stop(), "struct default (disabled) never latches (think guard unaffected)");
 }
 
+void test_w124_c2_tool_regex_pipe_runaway() {
+    // Live W124B rid=13 (39,185 tokens in tool_call): "'V2|K4V2|K4V2|K4V2|...'"
+    // Period 5 tokenization: "|" + "K" + "4" + "V" + "2"
+    {
+        ToyTok tt;
+        auto g = make_guard(/*tool_phase=*/true);
+        const std::string s = "{\"pattern\": \"V2" + rep("|K4V2", 80) + "\"}";
+        const long at = feed_text(g, tt, s);
+        check(at > 0 && at < 220, "W124-C2 live |K4V2 period-5 tool_call runaway hard-stops quickly (<220 tok)");
+        check(g.mutated_suffix_kind() == 1 && g.mutated_suffix_period() == 5,
+              "W124-C2 |K4V2 period-5 motif detected");
+    }
+    // Period 4 tokenization: "|K" + "4" + "V" + "2"
+    {
+        ToyTok tt;
+        auto g = make_guard(/*tool_phase=*/true);
+        std::vector<std::string> pieces = {"{\"pattern\":", "\"V2"};
+        for (int i = 0; i < 50; ++i) {
+            pieces.push_back("|K");
+            pieces.push_back("4");
+            pieces.push_back("V");
+            pieces.push_back("2");
+        }
+        const long at = feed_pieces(g, tt, pieces);
+        check(at == 2 + 4 * 32, "W124-C2 |K4V2 period-4 stops exactly at 32nd repeat");
+    }
+    // Below threshold (31 repeats) must NOT fire, and Markdown table with spaces/newlines inside tool_call must NOT fire.
+    {
+        ToyTok tt;
+        auto g = make_guard(/*tool_phase=*/true);
+        const std::string s = "{\"pattern\": \"V2" + rep("|K4V2", 31) + "\"}";
+        check(feed_text(g, tt, s) < 0, "W124-C2 |K4V2 x31 (below 32 threshold) does not stop");
+        std::string t2 = "| yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |\n";
+        expect_no_stop(rep(t2, 60), "W124-C2 markdown table in tool_call stays clean", /*tool_phase=*/true);
+        std::string n = "[";
+        for (int i = 0; i < 400; ++i) n += (i ? ", " : "") + std::string("null");
+        n += "]";
+        expect_no_stop(n, "W124-C2 JSON null array in tool_call stays clean", /*tool_phase=*/true);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const char* root = (argc > 1) ? argv[1] : ".";
     test_live_hip_runaway();
+    test_w124_c2_tool_regex_pipe_runaway();
     test_diversity_prong();
     test_negatives(root);
     test_env_gate();

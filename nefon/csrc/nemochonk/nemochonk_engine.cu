@@ -19002,9 +19002,12 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
         aligned > request->restored && slot_prefix_compatible(slot, aligned);
     for (int off = start_tok; off < count;) {
         // Capture at the W122 boundary but publish only after the tail and cancellation check.
-        if (stage && off == aligned)
+        if (stage && off == aligned) {
+            if (turbo && off < prefix_end && v4_loop_enabled_)
+                mirror_v4_m2_gdp_from_m1(slot);
             request->aligned_state = capture_slot_state(slot,
                 active_v4_prefix_class_id_u64_for(v4_request_effort_tier_, false, false));
+        }
         const int stop = stage && off < aligned ? aligned : count;
         const bool prefix = turbo && off < prefix_end;
         if (turbo) v4_prefill_k1_bypass_ = prefix && v4_loop_enabled_;
@@ -50066,7 +50069,11 @@ void NemoChonkEngine::run_block_superbatch(
                       is_first, is_last, M_wide);
 
             if (spec.ffn_type == FfnType::None) {
-                const bool fuse_out = is_first && (next_r1 != nullptr) && (next_out1 != nullptr);
+                // W124-C1: off==S overwrites d_mixed_ at loop top, so fusing next_out1 into
+                // d_mixed_ on off==0 when !is_last clobbers the next block's chunk-0 input
+                // (all 8 GDP+None -> DSA+MoE boundaries under slot_range_active_ M_wide > S).
+                const bool fuse_out = w124::non_moe_sb_can_fuse_next_read(
+                    is_first, is_last, next_r1, next_out1, next_out2, d_mixed_);
                 if (dec.valid()) {
                     if (wide_res_fp24_) {
                         wr_write_decensor_dual_read_fp24(
@@ -50213,7 +50220,9 @@ void NemoChonkEngine::run_block_superbatch(
             }
             if (prof_chunk_active_) prof_mark(kProfDense);
 
-            const bool fuse_out = is_first && (next_r1 != nullptr) && (next_out1 != nullptr);
+            // W124-C1: guard against off==S clobbering fused next_out1 (d_mixed_) on Dense blocks too.
+            const bool fuse_out = w124::non_moe_sb_can_fuse_next_read(
+                is_first, is_last, next_r1, next_out1, next_out2, d_mixed_);
             if (dec.valid()) {
                 if (wide_res_fp24_) {
                     wr_write_decensor_dual_read_fp24(

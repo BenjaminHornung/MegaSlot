@@ -5,6 +5,7 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <string>
 
 using namespace hf::nemochonk::w124;
 
@@ -160,7 +161,139 @@ static void superbatch_unlock() {
     std::puts("W124-B1 wide rows, decensor transitions, LoRA gates and W122 tail PASS");
 }
 
+static void non_moe_superbatch_fuse_clobber_regression() {
+    int r1_tok = 1, mixed_tok = 2, sc_tok = 3, alt_tok = 4;
+    // Direct predicate truth table.
+    assert(!non_moe_sb_can_fuse_next_read(false, true, &r1_tok, &mixed_tok, &sc_tok, &mixed_tok));
+    assert(!non_moe_sb_can_fuse_next_read(true, true, nullptr, &mixed_tok, &sc_tok, &mixed_tok));
+    assert(!non_moe_sb_can_fuse_next_read(true, true, &r1_tok, nullptr, &sc_tok, &mixed_tok));
+    // M_wide <= S (is_first && is_last): safe even when next_out1 == d_mixed_.
+    assert(non_moe_sb_can_fuse_next_read(true, true, &r1_tok, &mixed_tok, &sc_tok, &mixed_tok));
+    // M_wide > S (is_first && !is_last): FORBIDDEN when next_out1 or next_out2 aliases d_mixed_.
+    assert(!non_moe_sb_can_fuse_next_read(true, false, &r1_tok, &mixed_tok, &sc_tok, &mixed_tok));
+    assert(!non_moe_sb_can_fuse_next_read(true, false, &r1_tok, &alt_tok, &mixed_tok, &mixed_tok));
+    assert(non_moe_sb_can_fuse_next_read(true, false, &r1_tok, &alt_tok, &sc_tok, &mixed_tok));
+
+    // Exact 40-block Core-v7.5-S hybrid topology:
+    // "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+    enum class Ffn { Dense, None, Moe };
+    struct Block { bool is_gdp; Ffn ffn; };
+    const std::string pat =
+        "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    std::vector<Block> blocks;
+    for (size_t i = 0; i < pat.size();) {
+        const bool is_gdp = (pat[i] == 'M');
+        assert(pat[i] == 'M' || pat[i] == '*');
+        ++i;
+        Ffn ffn = Ffn::None;
+        if (i < pat.size() && pat[i] == '-') { ffn = Ffn::Dense; ++i; }
+        else if (i < pat.size() && pat[i] == 'E') { ffn = Ffn::Moe; ++i; }
+        blocks.push_back(Block{is_gdp, ffn});
+    }
+    assert(blocks.size() == 40);
+    int n_dsa = 0, n_none = 0, n_dense = 0, n_moe = 0;
+    for (const auto& b : blocks) {
+        if (!b.is_gdp) ++n_dsa;
+        if (b.ffn == Ffn::None) ++n_none;
+        if (b.ffn == Ffn::Dense) ++n_dense;
+        if (b.ffn == Ffn::Moe) ++n_moe;
+    }
+    assert(n_dsa == 8 && n_none == 8 && n_dense == 4 && n_moe == 28);
+
+    struct Tag { int block = -1; int row_off = -1; bool operator==(const Tag&) const = default; };
+    struct SimResult { int total_corrupt = 0; int dsa_corrupt = 0; int fused_count = 0; };
+
+    // Simulates forward_prefill_superbatch + run_block_superbatch d_mixed_/d_sc_in_ lifetimes.
+    auto simulate = [&](int M_wide, int S, bool pf_sb_graph_call, bool use_fix) -> SimResult {
+        SimResult res{};
+        Tag mixed_buf{}, sc_in_buf{};
+        bool sb_first_read_done = false;
+        const int n_blocks = int(blocks.size());
+        for (int b = 0; b < n_blocks; ++b) {
+            // Solo GDP segment graph resets sb_first_read_done at segment entry and suppresses
+            // next_r1 at segment end (before every DSA block); batch slot_range_active_ disables it.
+            const bool seg_start = pf_sb_graph_call && blocks[b].is_gdp && (b == 0 || !blocks[b - 1].is_gdp);
+            if (seg_start) sb_first_read_done = false;
+            const bool next_in_same_seg_or_eager =
+                (b + 1 < n_blocks) &&
+                (!pf_sb_graph_call || (blocks[b].is_gdp ? blocks[b + 1].is_gdp : !blocks[b + 1].is_gdp));
+            const void* next_r1 = next_in_same_seg_or_eager ? &r1_tok : nullptr;
+            const void* next_out1 = next_r1 ? &mixed_tok : nullptr;
+            const void* next_out2 = (next_r1 && blocks[b + 1].ffn == Ffn::Moe) ? &sc_tok : nullptr;
+            bool did_fuse_next = false;
+
+            if (blocks[b].ffn != Ffn::Moe) {
+                for (int off = 0; off < M_wide; off += S) {
+                    const int cm = std::min(S, M_wide - off);
+                    const bool is_first = (off == 0);
+                    const bool is_last = (off + cm >= M_wide);
+                    if (!(sb_first_read_done && is_first)) {
+                        mixed_buf = Tag{b, off};
+                    }
+                    // Verify run_mixer sees exact (b, off) in d_mixed_.
+                    if (!(mixed_buf == Tag{b, off})) {
+                        ++res.total_corrupt;
+                        if (!blocks[b].is_gdp) ++res.dsa_corrupt;
+                    }
+                    const bool fuse_out = use_fix
+                        ? non_moe_sb_can_fuse_next_read(is_first, is_last, next_r1, next_out1, next_out2, &mixed_tok)
+                        : (is_first && next_r1 != nullptr && next_out1 != nullptr);
+                    if (fuse_out) {
+                        mixed_buf = Tag{b + 1, 0};
+                        if (next_out2) sc_in_buf = Tag{b + 1, 0};
+                        did_fuse_next = true;
+                        ++res.fused_count;
+                    }
+                }
+            } else {
+                // MoE block: Step 1 reads chunk 0..g-1 (reusing mixed_buf & sc_in_buf on off==0
+                // when sb_first_read_done), Step 4 writes next_out1/next_out2 on hoist_off==0
+                // and subsequent hoist chunks never touch d_mixed_/d_sc_in_.
+                for (int off = 0; off < M_wide; off += S) {
+                    const bool is_first = (off == 0);
+                    Tag m_in = (sb_first_read_done && is_first) ? mixed_buf : Tag{b, off};
+                    Tag s_in = (sb_first_read_done && is_first) ? sc_in_buf : Tag{b, off};
+                    if (!(m_in == Tag{b, off}) || !(s_in == Tag{b, off})) {
+                        ++res.total_corrupt;
+                        if (!blocks[b].is_gdp) ++res.dsa_corrupt;
+                    }
+                }
+                if (next_r1 && next_out1) {
+                    mixed_buf = Tag{b + 1, 0};
+                    if (next_out2) sc_in_buf = Tag{b + 1, 0};
+                    did_fuse_next = true;
+                    ++res.fused_count;
+                }
+            }
+            sb_first_read_done = did_fuse_next;
+        }
+        return res;
+    };
+
+    // Pre-fix reproduction: M_wide==2048 (==S) is clean; M_wide==4096 (>S) in batch mode
+    // corrupts ALL 8 DSA layers + 3 GDP blocks (11 total), while solo graph spares DSA (3 GDP).
+    const auto bug_2048 = simulate(2048, 2048, /*pf_sb_graph_call=*/false, /*use_fix=*/false);
+    assert(bug_2048.total_corrupt == 0 && bug_2048.dsa_corrupt == 0);
+    const auto bug_4096_solo = simulate(4096, 2048, /*pf_sb_graph_call=*/true, /*use_fix=*/false);
+    assert(bug_4096_solo.total_corrupt == 3 && bug_4096_solo.dsa_corrupt == 0);
+    const auto bug_4096_batch = simulate(4096, 2048, /*pf_sb_graph_call=*/false, /*use_fix=*/false);
+    assert(bug_4096_batch.total_corrupt == 11 && bug_4096_batch.dsa_corrupt == 8);
+
+    // Fixed path: 0 corruptions across ALL widths and BOTH solo & batch modes, while preserving
+    // full fusion at M_wide <= S and across all MoE blocks at M_wide > S.
+    for (int m_wide : {1024, 2048, 4096, 8192}) {
+        for (bool solo_graph : {false, true}) {
+            const auto ok = simulate(m_wide, 2048, solo_graph, /*use_fix=*/true);
+            assert(ok.total_corrupt == 0 && ok.dsa_corrupt == 0);
+            if (!solo_graph && m_wide <= 2048) assert(ok.fused_count == 39);
+            if (!solo_graph && m_wide > 2048) assert(ok.fused_count == 28);
+        }
+    }
+    std::puts("W124-C1 non-MoE superbatch fuse_out clobber regression PASS (8/8 DSA + 32/32 GDP clean)");
+}
+
 int main() {
+    non_moe_superbatch_fuse_clobber_regression();
     superbatch_unlock();
     boundaries();
     schedule();

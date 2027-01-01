@@ -3683,14 +3683,16 @@ struct PersistentContentLoopGuard {
     //  5b: over the last <= 1024 content tokens (after >= 512 in this turn), lexical 4-gram
     //      diversity unique/total < 8% (outer clause mutates, so exact-period prongs miss it).
     static constexpr int kMsRingCap = 1024;            // power of two
-    static constexpr int kMsMaxPeriod = 3;
+    static constexpr int kMsMaxPeriod = 8;
     static constexpr int kMsMinRepeats = 16;
+    static constexpr int kMsToolDelimMinRepeats = 32;  // W124-C2: inline regex/delim runaway (e.g. |K4V2 x32 in tool_call)
     static constexpr int kMsDivMinTokens = 512;
     static constexpr int kMsDivCheckEvery = 32;
     static constexpr int kMsDivMinCounted = 256;
     static constexpr int kMsDivMaxUniquePermille = 80; // < 0.08
-    static constexpr uint8_t kMsFlagLetter = 1u << 0;  // piece has an ASCII letter
-    static constexpr uint8_t kMsFlagSep    = 1u << 1;  // piece has ',' ';' '|' or newline
+    static constexpr uint8_t kMsFlagLetter  = 1u << 0; // piece has an ASCII letter
+    static constexpr uint8_t kMsFlagSep     = 1u << 1; // piece has ',' ';' '|' or newline
+    static constexpr uint8_t kMsFlagHardSep = 1u << 2; // piece has ',' whitespace or newline (tables/JSON/CSV/lines)
 
     // Prong 3 (prompt echo) constants
     static constexpr size_t kPromptEchoWarnTokens = 256;
@@ -4791,7 +4793,9 @@ private:
         uint8_t f = 0;
         for (unsigned char c : piece) {
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) f |= kMsFlagLetter;
-            else if (c == ',' || c == ';' || c == '|' || c == '\n' || c == '\r') f |= kMsFlagSep;
+            else if (c == ',' || c == '\n' || c == '\r') f |= (kMsFlagSep | kMsFlagHardSep);
+            else if (c == ';' || c == '|') f |= kMsFlagSep;
+            else if (c == ' ' || c == '\t') f |= kMsFlagHardSep;
         }
         return f;
     }
@@ -4819,6 +4823,20 @@ private:
         }
         return letter && single == 0;
     }
+    // W124-C2: compact inline delimiter motif (allows '|' / ';' with zero spaces/commas/newlines),
+    // catching tool-call regex runaways like "|K4V2|K4V2|..." while preserving tables/JSON/CSV.
+    bool ms_motif_is_compact_lexical(int p) const noexcept {
+        bool letter = false;
+        char single = ms_single_ch_[static_cast<size_t>(ms_idx(0))];
+        for (int k = 0; k < p; ++k) {
+            const size_t i = static_cast<size_t>(ms_idx(k));
+            const uint8_t f = ms_flags_[i];
+            if (f & kMsFlagHardSep) return false;
+            if (f & kMsFlagLetter) letter = true;
+            if (ms_single_ch_[i] != single) single = 0;
+        }
+        return letter && single == 0;
+    }
     void observe_mutated_suffix(int64_t tok, const std::string& piece) noexcept {
         if (ms_hard_stop_) return;
         const size_t h = static_cast<size_t>(ms_head_);
@@ -4837,7 +4855,10 @@ private:
                 ms_run_[static_cast<size_t>(p)] = 0;
             }
             const int reps = (ms_run_[static_cast<size_t>(p)] + p) / p;
-            if (reps >= kMsMinRepeats && ms_motif_is_lexical(p)) {
+            const bool hit =
+                (reps >= kMsMinRepeats && ms_motif_is_lexical(p)) ||
+                (tool_call_active && reps >= kMsToolDelimMinRepeats && ms_motif_is_compact_lexical(p));
+            if (hit) {
                 ms_hard_stop_ = true;
                 ms_kind_ = 1;
                 ms_period_ = p;
