@@ -159,6 +159,7 @@ public:
         size_t prefill_done_toks = 0;
         size_t prefill_total_toks = 0;
         bool has_explicit_prefill_progress = false;
+        bool pending_prefill_input = false;
         size_t reasoning_tokens = 0;
         size_t answer_tokens = 0;
         size_t spec_verified = 0;
@@ -1302,7 +1303,8 @@ public:
         });
     }
 
-    void mark_prefill_base(uint64_t turn_seq, size_t prefix_hit, int64_t start_ms_override = 0) {
+    void mark_prefill_base(uint64_t turn_seq, size_t prefix_hit, int64_t start_ms_override = 0,
+                           bool pending_input = false) {
         const int64_t tnow = (start_ms_override > 0) ? start_ms_override : now_ms();
         std::lock_guard<std::mutex> lk(mtx_);
         TurnSnapshot* t = find_turn_locked(turn_seq);
@@ -1311,24 +1313,27 @@ public:
         t->prefix_hit = std::min(prefix_hit, t->prompt_tokens);
         t->prefill_base_pos = t->prefix_hit;
         t->prefill_done_toks = 0;
-        t->prefill_total_toks = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
+        t->pending_prefill_input = pending_input;
+        t->prefill_total_toks = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit - pending_input) : 0;
         t->has_explicit_prefill_progress = false;
         t->prefill_start_ms = tnow;
         notify_update_locked();
     }
 
-    void mark_prefill_done(uint64_t turn_seq, size_t prefix_hit, double prefill_ms, bool starts_in_think = false) {
+    void mark_prefill_done(uint64_t turn_seq, size_t prefix_hit, double prefill_ms, bool starts_in_think = false,
+                           bool pending_input = false) {
         const int64_t tnow = now_ms();
         std::lock_guard<std::mutex> lk(mtx_);
         TurnSnapshot* t = find_turn_locked(turn_seq);
         if (!t) return;
         t->prefix_hit = std::min(prefix_hit, t->prompt_tokens);
         t->prefill_base_pos = t->prefix_hit;
-        t->prefill_total_toks = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
+        t->prefill_total_toks = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit - pending_input) : 0;
+        t->pending_prefill_input = pending_input;
         t->prefill_done_toks = t->prefill_total_toks;
         t->has_explicit_prefill_progress = true;
         t->prefill_done_ms = tnow;
-        const size_t new_tok = (t->prompt_tokens > t->prefix_hit) ? (t->prompt_tokens - t->prefix_hit) : 0;
+        const size_t new_tok = t->prefill_total_toks;
         t->prefill_tps = (prefill_ms > 0.5 && new_tok > 0)
             ? (double(new_tok) / (prefill_ms / 1000.0))
             : 0.0;
@@ -1780,7 +1785,7 @@ private:
         const double hit_ratio = (t.prompt_tokens > 0)
             ? (double(t.prefix_hit) / double(t.prompt_tokens))
             : 0.0;
-        const size_t pre_total = t.prefill_total_toks > 0
+        const size_t pre_total = t.pending_prefill_input || t.prefill_total_toks > 0
             ? t.prefill_total_toks
             : ((t.prompt_tokens > t.prefix_hit) ? (t.prompt_tokens - t.prefix_hit) : 0);
         size_t pre_done = 0;

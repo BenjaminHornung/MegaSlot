@@ -29,6 +29,7 @@
 #include "nemochonk_page_balsa64.cuh"
 #include "prefix_disk_spill.hpp"
 #include "prefix_hash.hpp"
+#include "nemochonk_slot_prefix.hpp"
 #include "nemochonk_audit_dump.hpp"
 #include "nemochonk_avx512_indexer.hpp"
 #include "nemochonk_router_thermo.hpp"
@@ -1731,6 +1732,13 @@ public:
     bool batch_exact_suffix_merge() const noexcept { return batch_exact_suffix_merge_; }
     void prefill_into_slot(int slot, const int64_t* tokens, int count);
     void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok);
+    struct BatchPrefixStats {
+        bool enabled = false;
+        std::atomic<uint64_t> restore_hits{}, restore_misses{}, tokens_reused{}, checkpoints_saved{}, fallbacks{};
+    };
+    const BatchPrefixStats& batch_prefix_stats() const noexcept { return batch_prefix_; }
+    int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared) noexcept;
+    void checkpoint_slot_prefix(int slot, const int64_t* tokens, int end, int restored) noexcept;
     void copy_slot_prefix_from(int src_slot, int dst_slot, int prefix_len);
     void fork_batch_slots_from_live(const int32_t* slot_ids, int B);
     void set_batch_slot_phase(int slot, uint8_t phase);
@@ -3134,6 +3142,7 @@ private:
 
     struct PrefixKvChunk {
         std::shared_ptr<std::vector<uint8_t>> data;
+        uint64_t slot_checksum = 0;
         Hash128 parent_hash{};
         int block_idx = -1;
         std::vector<int64_t> tokens;
@@ -3146,6 +3155,7 @@ private:
 
     struct PrefixStateEntry {
         std::shared_ptr<std::vector<uint8_t>> state_bytes;
+        uint64_t slot_checksum = 0;
         Hash128 parent_hash{};
         int block_idx = -1;
         int prefix_len = 0;
@@ -5183,13 +5193,10 @@ private:
     int                   w120_slot_partition_probe_span_ = 0;
     void w120_slot_partition_probe(int slot, int start_tok, int end_tok) noexcept;
     // Scope guard: >0 while a W49A batch slot prefill (prefill_slot_range / append_tokens_to_slot) is on the stack.
-    struct BatchSlotPrefillScope {
-        int& depth;
-        explicit BatchSlotPrefillScope(int& d) noexcept : depth(d) { ++depth; }
-        ~BatchSlotPrefillScope() { --depth; }
-        BatchSlotPrefillScope(const BatchSlotPrefillScope&) = delete;
-        BatchSlotPrefillScope& operator=(const BatchSlotPrefillScope&) = delete;
-    };
+    using BatchSlotPrefillScope = slot_prefix::Scope;
+    BatchPrefixStats batch_prefix_;
+    bool slot_prefix_compatible(int slot, int count) const;
+    void transfer_slot_block(int slot, int stride, int b, uint8_t* payload, bool restore);
     // Wave-120 C: deferred Hot-VRAM re-arm decision for forward_chunk() / forward_prefill_superbatch().
     // Solo requests behave exactly as at cf400f4 (w110c::should_rearm_hot_vram_now); inside a W49A batch
     // slot prefill the hook never fires: the runner's admission already chose the tier and

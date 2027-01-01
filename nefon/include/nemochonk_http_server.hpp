@@ -9881,6 +9881,7 @@ struct HeteroFinishInfo {
 
 class SlotMailbox {
 public:
+    std::atomic<size_t> cached_tokens{0};
     enum class WaitStatus : uint8_t {
         Event = 0,
         Finished = 1,
@@ -11181,7 +11182,7 @@ private:
         fi.spec_verified = s.spec_verified;
         fi.spec_accepted = s.spec_accepted;
         fi.batch_shared_prefix_len = 0;
-        fi.prefix_hit = 0;
+        fi.prefix_hit = s.mailbox->cached_tokens.load();
         fi.think_tokens = s.think_used;
         fi.think_forced = s.think_fired;
         fi.final_rng = s.rng;
@@ -11583,6 +11584,43 @@ private:
         return progress;
     }
 
+    bool slot_cache_enabled() const {
+        if constexpr (requires { backend_.slot_prefix_enabled(); }) return backend_.slot_prefix_enabled();
+        return false;
+    }
+
+    int try_slot_prefix(int slot, int shared) {
+        if constexpr (requires { backend_.slot_prefix_enabled(); }) {
+            ActiveSlot& s = *active_[size_t(slot)];
+            const auto& ids = s.req.prompt;
+            const int hit = backend_.restore_longest_prefix_into_slot(slot, ids.data(), int(ids.size()) - 1, shared);
+            if (hit) {
+                s.mailbox->cached_tokens.store(hit);
+                s.cow_prefix_hit = hit;
+            }
+            if (s.req.live_monitor && s.req.live_turn_seq)
+                s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, hit, 0, true);
+            return hit;
+        }
+        return 0;
+    }
+
+    void prefill_range(int slot, int start, int end) {
+        const auto* ids = active_[size_t(slot)]->req.prompt.data();
+        if constexpr (requires { backend_.slot_prefix_enabled(); }) {
+            if (slot_cache_enabled()) {
+                // Capture recurrent state before running any unaligned tail.
+                const int aligned = end - end % 256;
+                if (aligned > start) {
+                    backend_.prefill_slot_range(slot, ids, start, aligned);
+                    backend_.checkpoint_slot_prefix(slot, ids, aligned, start);
+                    start = aligned;
+                }
+            }
+        }
+        if (start < end) backend_.prefill_slot_range(slot, ids, start, end);
+    }
+
     bool process_one_prefill() {
         const int slot = scheduler_.next_prefill_slot();
         if (slot < 0) return false;
@@ -11612,7 +11650,12 @@ private:
         }
         select_prefill_lora(s); // W110-C: prefill this slot under its own cartridge
         try {
-            backend_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
+            if constexpr (requires { backend_.slot_prefix_enabled(); }) {
+                if (slot_cache_enabled()) prefill_range(slot, try_slot_prefix(slot, 0), n - 1);
+                else backend_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
+            } else {
+                backend_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
+            }
         } catch (const std::exception& e) {
             backend_.record_batch_failure();
             finalize_slot(slot, "stop", true, false, e.what());
@@ -11645,7 +11688,8 @@ private:
             !s.persistent_enabled && !s.req.params.persistent_mode &&
                 (s.req.effort_plan.effective_effort == "none"));
         if (s.req.live_monitor && s.req.live_turn_seq > 0) {
-            s.req.live_monitor->mark_prefill_done(s.req.live_turn_seq, 0, s.prefill_ms, s.in_think);
+            s.req.live_monitor->mark_prefill_done(
+                s.req.live_turn_seq, s.cow_prefix_hit, s.prefill_ms, s.in_think, slot_cache_enabled());
         }
         scheduler_.complete_prefill(slot);
         scheduler_.mark_decoding(slot);
@@ -11694,6 +11738,12 @@ private:
                 cand_slots.push_back(i);
             }
             if (cand_slots.size() < batch_cow::kMinBatchSlots) return false;
+            // A token-only CoW tree cannot fork across different adapter identities.
+            if (slot_cache_enabled()) {
+                const auto& adapter = active_[size_t(cand_slots.front())]->lora_adapter;
+                for (int slot : cand_slots)
+                    if (active_[size_t(slot)]->lora_adapter != adapter) return false;
+            }
 
             std::vector<const int64_t*> p_ptrs;
             std::vector<size_t> p_lens;
@@ -11704,7 +11754,7 @@ private:
                 p_ptrs.push_back(pr.data());
                 p_lens.push_back(pr.size() - 1u);
             }
-            const auto plan = cow_tree_.build_and_plan(
+            auto plan = cow_tree_.build_and_plan(
                 cand_slots.data(), p_ptrs.data(), p_lens.data(), cand_slots.size());
             sync_cow_stats();
             if (!plan.active) {
@@ -11713,8 +11763,6 @@ private:
                 return false;
             }
             cow_plans_built_.fetch_add(1, std::memory_order_relaxed);
-            cow_shared_tokens_saved_.fetch_add(plan.shared_tokens_saved, std::memory_order_relaxed);
-            cow_prefill_tokens_executed_.fetch_add(plan.unique_prefill_tokens, std::memory_order_relaxed);
 
             const auto t0 = Clock::now();
             for (int slot : cand_slots) {
@@ -11727,6 +11775,45 @@ private:
             if (!cand_slots.empty()) {
                 select_prefill_lora(*active_[static_cast<size_t>(cand_slots.front())]);
             }
+            if (slot_cache_enabled()) {
+                // Remove deeper hits before any fork can overwrite their GDP.
+                // Replan the remaining slots, including when the old representative hit.
+                std::vector<int> cold;
+                for (const auto& table : plan.slot_tables) {
+                    const int slot = table.slot_id;
+                    select_prefill_lora(*active_[size_t(slot)]);
+                    if (!try_slot_prefix(slot, int(table.total_shared_tokens))) cold.push_back(slot);
+                }
+                if (cold.size() != cand_slots.size()) {
+                    for (int slot : cand_slots) cow_tree_.release_slot(slot);
+                    plan = {};
+                    if (cold.size() >= batch_cow::kMinBatchSlots) {
+                        p_ptrs.clear();
+                        p_lens.clear();
+                        for (int slot : cold) {
+                            const auto& ids = active_[size_t(slot)]->req.prompt;
+                            p_ptrs.push_back(ids.data());
+                            p_lens.push_back(ids.size() - 1);
+                        }
+                        plan = cow_tree_.build_and_plan(cold.data(), p_ptrs.data(), p_lens.data(), cold.size());
+                    }
+                    if (!plan.active) plan = {};
+                    for (int slot : cand_slots) {
+                        const auto& s = *active_[size_t(slot)];
+                        if (plan.active && !s.cow_prefix_hit) continue;
+                        batch_cow::BatchCowPrefixStep suffix{};
+                        suffix.kind = batch_cow::BatchCowPrefixStep::Kind::PrefillUniqueSuffix;
+                        suffix.slot_id = slot;
+                        suffix.start_tok = s.cow_prefix_hit;
+                        suffix.end_tok = s.req.prompt.size() - 1;
+                        plan.unique_prefill_tokens += suffix.end_tok - suffix.start_tok;
+                        plan.steps.push_back(std::move(suffix));
+                    }
+                    sync_cow_stats();
+                }
+            }
+            cow_shared_tokens_saved_.fetch_add(plan.shared_tokens_saved, std::memory_order_relaxed);
+            cow_prefill_tokens_executed_.fetch_add(plan.unique_prefill_tokens, std::memory_order_relaxed);
             std::unordered_map<int, std::string> fail_err;
             auto is_failed = [&](int slot) -> bool {
                 return fail_err.find(slot) != fail_err.end();
@@ -11739,6 +11826,7 @@ private:
                     }
                     break;
                 }
+                if (slot_cache_enabled()) select_prefill_lora(*active_[size_t(step.slot_id)]);
                 if (step.kind == batch_cow::BatchCowPrefixStep::Kind::PrefillSharedRoot ||
                     step.kind == batch_cow::BatchCowPrefixStep::Kind::PrefillSharedBranch) {
                     if (is_failed(step.slot_id)) {
@@ -11748,11 +11836,7 @@ private:
                         continue;
                     }
                     try {
-                        backend_.prefill_slot_range(
-                            step.slot_id,
-                            active_[static_cast<size_t>(step.slot_id)]->req.prompt.data(),
-                            static_cast<int>(step.start_tok),
-                            static_cast<int>(step.end_tok));
+                        prefill_range(step.slot_id, static_cast<int>(step.start_tok), static_cast<int>(step.end_tok));
                     } catch (const std::exception& e) {
                         backend_.record_batch_failure();
                         for (int fs : step.fanout_slots) fail_err[fs] = e.what();
@@ -11788,11 +11872,7 @@ private:
                 } else {
                     if (is_failed(step.slot_id)) continue;
                     try {
-                        backend_.prefill_slot_range(
-                            step.slot_id,
-                            active_[static_cast<size_t>(step.slot_id)]->req.prompt.data(),
-                            static_cast<int>(step.start_tok),
-                            static_cast<int>(step.end_tok));
+                        prefill_range(step.slot_id, static_cast<int>(step.start_tok), static_cast<int>(step.end_tok));
                         ActiveSlot& fs = *active_[static_cast<size_t>(step.slot_id)];
                         if (fs.req.live_monitor && fs.req.live_turn_seq > 0) {
                             fs.req.live_monitor->update_prefill_progress(
@@ -11838,7 +11918,7 @@ private:
                         (s.req.effort_plan.effective_effort == "none"));
                 if (s.req.live_monitor && s.req.live_turn_seq > 0) {
                     s.req.live_monitor->mark_prefill_done(
-                        s.req.live_turn_seq, s.cow_prefix_hit, s.prefill_ms, s.in_think);
+                        s.req.live_turn_seq, s.cow_prefix_hit, s.prefill_ms, s.in_think, slot_cache_enabled());
                 }
                 scheduler_.complete_prefill(slot);
                 scheduler_.mark_decoding(slot);

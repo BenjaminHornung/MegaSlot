@@ -11,6 +11,21 @@ using namespace std::chrono_literals;
 namespace {
 struct Backend {
     int ends[4]{};
+    bool cache = false;
+    int restores = 0;
+    int saved = 0;
+    bool slot_prefix_enabled() const { return cache; }
+    int restore_longest_prefix_into_slot(int s, const int64_t* ids, int count, int shared) {
+        assert(cache && !ends[s]);
+        ++restores;
+        if (ids[count - 1] != 20) return 0;
+        assert(shared == 1792 || shared == 0);
+        return ends[s] = 229888;
+    }
+    void checkpoint_slot_prefix(int s, const int64_t*, int end, int start) {
+        assert(cache && end == ends[s] && end > start && end % 256 == 0);
+        ++saved;
+    }
     int stop[4]{};
     bool fork1792 = false;
     bool fork8192 = false;
@@ -103,16 +118,19 @@ struct Backend {
     }
 };
 
-void run(bool tools, bool mtp, bool extended_cow, bool forced = false) {
+void run(bool tools, bool mtp, bool extended_cow, bool forced = false, bool cache = false) {
     Backend be;
+    be.cache = cache;
     be.tools = tools;
     be.mtp = mtp;
     using Runner = HeteroStreamBatchRunner<Backend>;
     Runner::Options opt{};
     opt.slot_cap = be.slot_cap();
     opt.batch_shared_cow_prefix = opt.batch_hugepage_and_unlock = true;
+    if (cache && !extended_cow) opt.batch_shared_cow_prefix = false;
     opt.studio_mode = opt.b4_studio_turbo = true;
     opt.cow_prefill_limit = extended_cow ? 0 : 262144;
+    hf::LiveSessionMonitor monitor;
     Runner runner(be,opt);
     std::shared_ptr<SlotMailbox> boxes[4];
     const int lengths[] = {230935,130622,371757,166682};
@@ -120,6 +138,12 @@ void run(bool tools, bool mtp, bool extended_cow, bool forced = false) {
         Runner::Request r{};
         r.rid = i + 2;
         r.prompt.assign(lengths[i], 20 + i);
+        if (cache && i == 0) {
+            hf::LiveSessionMonitor::BeginTurnInfo info{};
+            info.prompt_tokens = r.prompt.size();
+            r.live_monitor = &monitor;
+            r.live_turn_seq = monitor.begin_turn(info);
+        }
         std::fill_n(r.prompt.begin(), 1792, 10);
         if (i == 1 || i == 3) std::fill_n(r.prompt.begin()+1792, 8192-1792, 11);
         r.max_new = 8;
@@ -150,7 +174,20 @@ void run(bool tools, bool mtp, bool extended_cow, bool forced = false) {
     runner.stop();
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now()-start).count();
-    assert(us < 50000 && be.fork1792 && be.fork8192 && be.extended_continuation == extended_cow);
+    if (cache) {
+        assert(be.restores == 4 && be.saved >= 4);
+        const auto turn = monitor.to_json().at("current");
+        assert(turn.at("prefix_hit") == 229888 && turn.at("prefill_base_pos") == 229888);
+        assert(turn.at("prefill_total_toks") == lengths[0] - 1 - 229888);
+        const auto usage = hf::make_openai_usage(lengths[0], 1, int(boxes[0]->finish_info().prefix_hit));
+        assert(usage.at("prompt_tokens_details").at("cached_tokens") == 229888);
+        for (int i = 0; i < 4; ++i)
+            assert(boxes[i]->finish_info().prefix_hit == (i == 0 ? 229888u : 0u));
+        assert(be.fork1792 == extended_cow && be.fork8192 == extended_cow);
+    } else {
+        assert(!be.restores && !be.saved);
+        assert(us < 50000 && be.fork1792 && be.fork8192 && be.extended_continuation == extended_cow);
+    }
     std::printf("tools=%d mtp=%d extended_cow=%d runner=%lld us\n", tools,mtp,extended_cow,(long long)us);
 }
 }
@@ -163,6 +200,8 @@ int main() {
     }
     run(false,false,true);
     run(true,true,true);
+    run(false,false,true,false,true);
+    run(false,false,false,false,true);
     PersistentContentLoopGuard g;
     g.ws_norm_enabled = true;
     const std::string prefix = "[TOOL_CALLS]write[ARGS]{\"rows\":[";

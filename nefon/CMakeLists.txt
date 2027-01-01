@@ -2928,6 +2928,17 @@ if(BUILD_TESTING)
     # simulation, real w110c/w111 admission rules) + 5L Repo-KV Slab HTTP wiring (gate, 405, KILL-1/3,
     # round trip, /health summary). ASan+UBSan, -Werror.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
+            tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)
+        target_include_directories(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+        add_test(NAME test_w122_p0_b4_slot_prefix_cache_cpu COMMAND test_w122_p0_b4_slot_prefix_cache_cpu)
+
         add_executable(test_w120_c_slot0_and_5l_http_cpu tests/test_w120_c_slot0_and_5l_http_cpu.cpp)
         target_include_directories(test_w120_c_slot0_and_5l_http_cpu PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include

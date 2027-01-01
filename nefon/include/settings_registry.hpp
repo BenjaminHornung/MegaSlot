@@ -1030,6 +1030,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-23: speculative MTP draft steps per slot inside B=2..4 continuous batching (default 0, clamped [0, 3])"),
         detail::mk_bool("NEFON_BATCH_MTP_ISOLATED", "0",
                         "Wave-82 B3: fail-closed per-slot Batch-MTP/DIG-MTP state isolation, wrap-safe ring cursors, staggered EOS reset, and no silent K reduction (default 0)"),
+        detail::mk_bool("NEFON_B4_SLOT_PREFIX_CACHE", "0",
+                        "Reuse aligned RAM and disk prefix checkpoints in disjoint batch slots"),
         detail::mk_bool("NEFON_B4_MTP_SLOT_RING_PREFILL", "1",
                         "W110-C: route the isolated-DIG slot prefill MTP KV/IdxK populate into the slot's ring slice and seed the post-prefill MTP cursor at the prompt tail so Batch-MTP drafts attend the prompt context (default 1; 0 restores context-free drafting)"),
         detail::mk_bool("NEFON_PAGEABLE_TILED_GATHER", "1",

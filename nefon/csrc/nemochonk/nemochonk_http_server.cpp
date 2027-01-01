@@ -4371,6 +4371,13 @@ struct ServerHeteroBackend {
         owner_engine().set_lora_expect_think(v);
     }
 
+    bool slot_prefix_enabled() const noexcept { return owner_engine().batch_prefix_stats().enabled; }
+    int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared) {
+        return owner_engine().restore_longest_prefix_into_slot(slot, tokens, count, shared);
+    }
+    void checkpoint_slot_prefix(int slot, const int64_t* tokens, int end, int restored) {
+        owner_engine().checkpoint_slot_prefix(slot, tokens, end, restored);
+    }
     void prefill_into_slot(int slot, const int64_t* tokens, int count) {
         owner_engine().prefill_into_slot(slot, tokens, count);
     }
@@ -5001,7 +5008,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     auto mark_prefill_notified = [&]() {
         if (prefill_notified) return true;
         prefill_notified = true;
-        if (on_prefill_done && !on_prefill_done(0)) {
+        if (on_prefill_done && !on_prefill_done(mailbox->cached_tokens.load())) {
             aborted_by_consumer = true;
             mailbox->request_abort();
             return false;
@@ -5326,7 +5333,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         res.persistent_stop_reason = fin.persistent_stop_reason;
     }
     res.non_batch_reason = (res.batch_size <= 1) ? "solo_hetero" : "";
-    res.prefix_hit = 0;
+    res.prefix_hit = fin.prefix_hit;
+    if (res.prefix_hit) total_prefix_hit_tokens_.fetch_add(res.prefix_hit);
     res.reasoning_tokens = tb.used;
     res.think_tokens = tb.used;
     res.think_forced = res.think_forced || fin.think_forced;
@@ -5342,7 +5350,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (!aborted_by_consumer && !fin.error.empty()) throw std::runtime_error(fin.error);
     if (!prefill_notified && on_prefill_done && !aborted_by_consumer) {
         prefill_notified = true;
-        if (!on_prefill_done(0)) res.aborted = true;
+        if (!on_prefill_done(res.prefix_hit)) res.aborted = true;
     }
 
     total_prompt_tokens_.fetch_add(prompt_ids.size());
@@ -5369,7 +5377,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     rec.ts_ms = LiveTelemetry::now_ms();
     rec.api = is_anthropic ? "anthropic" : "openai";
     rec.in_tokens = prompt_ids.size();
-    rec.prefix_hit = 0;
+    rec.prefix_hit = res.prefix_hit;
     rec.out_tokens = res.gen_ids.size();
     rec.prefill_ms = res.prefill_ms;
     rec.decode_ms = res.decode_ms;
@@ -5381,7 +5389,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         {"rid", rid},
         {"api", rec.api},
         {"in_tokens", rec.in_tokens},
-        {"prefix_hit", 0},
+        {"prefix_hit", rec.prefix_hit},
         {"out_tokens", rec.out_tokens},
         {"prefill_ms", rec.prefill_ms},
         {"decode_ms", rec.decode_ms},
@@ -13049,6 +13057,12 @@ void NemoChonkHttpServer::run() {
                     {"rejects", am.rejects},
                     {"last_reason", am.last_reason ? am.last_reason : "disabled"}
                 };
+            }()},
+            {"batch_prefix_cache", [&]() -> nlohmann::json {
+                const auto& p = engine_.batch_prefix_stats();
+                return {{"enabled", p.enabled}, {"restore_hits", p.restore_hits.load()},
+                        {"restore_misses", p.restore_misses.load()}, {"tokens_reused", p.tokens_reused.load()},
+                        {"checkpoints_saved", p.checkpoints_saved.load()}, {"fallbacks", p.fallbacks.load()}};
             }()},
             {"batch_cow_prefix", [&]() -> nlohmann::json {
                 batch_cow::BatchCowPrefixStats bc{};
