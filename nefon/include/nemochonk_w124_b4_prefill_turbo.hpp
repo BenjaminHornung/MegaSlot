@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
@@ -34,6 +35,10 @@ struct Prefill {
         return decoding && budget > 0 ? cursor + std::min(total - cursor, budget) : total;
     }
     int aligned() const noexcept { return total - total % 256; }
+    // As in W122's separate aligned pass, [/INST] must not depend on an unhashed suffix.
+    int64_t peek(const int64_t* ids, int next, bool cache) const noexcept {
+        return next < total && !(cache && next == aligned()) ? ids[next] : -1;
+    }
     // Tail position changes recurrent state. Do not mix with solo or other effort classes.
     uint64_t cache_tag() const noexcept {
         return turbo ? 0x5731323400000000ULL | (uint64_t(skip) << 31) | uint64_t(total) : 0;
@@ -74,18 +79,53 @@ struct Tier {
     }
 };
 
-inline int wide_rows(bool compatible, Tier tier, int pos, int end, int prefix_end,
-                     int wide, int chunk) noexcept {
-    if (!compatible || chunk < 256 || wide / chunk < 2 || pos < 0 ||
-        pos % 256 || end <= pos || prefix_end <= pos) return 0;
+enum class Reject { ok, mtp, resume, trunk, lora, stride, audit, scratch, alignment,
+                    tail, short_range, tier, straddle, decensor_mode, count };
+inline constexpr const char* reasons[] = {"ok", "mtp", "resume", "trunk", "lora", "stride",
+    "audit", "scratch", "alignment", "tail", "short_range", "tier", "straddle", "decensor_mode"};
+static_assert(std::size(reasons) == size_t(Reject::count));
+
+inline constexpr bool prefill_lora(bool fixed, bool selected, bool suppressed) noexcept {
+    return fixed || (selected && !suppressed);
+}
+
+// A wide call applies one decensor mode to every row. Leave transitions to eager chunks.
+inline int stable_rows(const int64_t* ids, int rows, bool think, int64_t open, int64_t close) {
+    const auto change = think ? close : open;
+    if (change < 0) return rows;
+    const int n = int(std::find(ids, ids + rows, change) - ids);
+    return n - n % 256;
+}
+
+inline int wide_rows(Reject& reason, Tier tier, int pos, int end, int prefix_end,
+                     int wide, int chunk, const int64_t* ids = nullptr, bool think = false,
+                     int64_t open = -1, int64_t close = -1) noexcept {
+    if (reason != Reject::ok) return 0;
+    if (chunk < 256 || wide / chunk < 2) reason = Reject::scratch;
+    else if (pos < 0 || pos % 256) reason = Reject::alignment;
+    else if (prefix_end <= pos) reason = Reject::tail;
+    if (reason != Reject::ok) return 0;
     const int n = std::min({4096, wide, end - pos, prefix_end - pos});
-    const int rows = n - n % 256;
-    return rows >= 512 && tier.permits(pos, rows) ? rows : 0;
+    int rows = n - n % 256;
+    if (rows < 512) reason = Reject::short_range;
+    else if (pos < tier.hot_cap && rows > tier.hot_cap - pos) reason = Reject::straddle;
+    else if (!tier.permits(pos, rows)) reason = Reject::tier;
+    else if (ids && (rows = stable_rows(ids, rows, think, open, close)) < 512)
+        reason = Reject::decensor_mode;
+    return reason == Reject::ok ? rows : 0;
 }
 
 struct Counters {
     std::atomic<uint64_t> chunks{}, tokens{}, fallbacks{}, slices{}, yields{};
     std::atomic<uint64_t> steps{}, verified{}, accepted{};
+    std::array<std::atomic<uint64_t>, size_t(Reject::count)> rejects{};
+    std::atomic<Reject> last{Reject::ok};
+
+    void reject(Reject reason) noexcept {
+        ++fallbacks;
+        ++rejects[size_t(reason)];
+        last.store(reason);
+    }
 
     void verify(int drafted, int kept) noexcept {
         if (drafted <= 0) return;

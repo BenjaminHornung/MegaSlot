@@ -1468,6 +1468,10 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-59: opt-in blueprint features (header-only planners landed; all default 0) ----
         detail::mk_bool("NEFON_TRIE_AUTOMATON", "0",
                         "Wave-59: opt-in stateless workspace/tool/symbol trie automaton for constrained decoding (default 0)"),
+        detail::mk_bool("NEFON_PRO7_IDLE_SLEEP", "0",
+                        "Park the Pro VII poller after 50 ms idle (set in sidecar environment)"),
+        detail::mk_bool("NEFON_SERVE_IDLE_PARK", "0",
+                        "Park the streaming batch worker on no progress until notified or timed out"),
         detail::mk_bool("NEFON_PRO7_DUAL_GPU", "0",
                         "Wave-59: opt-in RX 7900 XTX + Radeon Pro VII dual-GPU layer-split plan (default 0)"),
         detail::mk_int("NEFON_PRO7_MIN_POS", "0", 0, 8388608,

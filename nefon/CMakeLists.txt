@@ -2868,6 +2868,12 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w107_t2_think_quoted_close_cpu COMMAND test_w107_t2_think_quoted_close_cpu)
 
+    add_executable(test_w124_b2_idle_sleep_cpu tests/test_w124_b2_idle_sleep_cpu.cpp)
+    target_include_directories(test_w124_b2_idle_sleep_cpu PRIVATE include pro7_sidecar)
+    target_link_libraries(test_w124_b2_idle_sleep_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w124_b2_idle_sleep_cpu COMMAND test_w124_b2_idle_sleep_cpu)
+    set_tests_properties(test_w124_b2_idle_sleep_cpu PROPERTIES TIMEOUT 30)
+
     # CPU-only: Wave-108-A Pro VII B=4 4x1.55M HBM2 multi-slot, 4096-row chunking, reconnect, ROLM R2, prefill offload.
     add_executable(test_w108_a_pro7_b4_longctx_cpu tests/test_w108_a_pro7_b4_longctx_cpu.cpp)
     target_include_directories(test_w108_a_pro7_b4_longctx_cpu PRIVATE

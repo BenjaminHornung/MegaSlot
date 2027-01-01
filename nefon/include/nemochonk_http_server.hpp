@@ -1,5 +1,6 @@
 #pragma once
 #include "nemochonk_w124_b4_prefill_turbo.hpp"
+#include "nemochonk_w124_idle_sleep.hpp"
 
 #include "overthink_penalty.hpp"
 #include "env_compat.hpp"
@@ -9901,9 +9902,11 @@ public:
     // immediately on the (> resume_watermark -> <= resume_watermark) edge instead of waiting
     // out a blind 2 ms sleep, with zero UAF even if a consumer outlives the runner.
     struct ResumeWakeHook {
+        std::unique_ptr<w124_idle::ProgressWake> progress;
         std::mutex mu;
         std::condition_variable* cv = nullptr;
         void notify() noexcept {
+            if (progress) progress->notify();
             std::lock_guard<std::mutex> lk(mu);
             if (cv) cv->notify_all();
         }
@@ -10677,6 +10680,9 @@ public:
           scheduler_(make_scheduler_options(opt_)),
           resume_wake_(std::make_shared<SlotMailbox::ResumeWakeHook>()) {
         resume_wake_->cv = &cv_;
+        const char* park = hf::env::get("NEFON_SERVE_IDLE_PARK");
+        if (park && std::string_view(park) == "1")
+            resume_wake_->progress = std::make_unique<w124_idle::ProgressWake>();
     }
 
     ~HeteroStreamBatchRunner() {
@@ -10699,6 +10705,7 @@ public:
         if (stop_called_) return;
         stop_called_ = true;
         stop_.store(true, std::memory_order_release);
+        if (resume_wake_->progress) resume_wake_->progress->notify();
         {
             std::lock_guard<std::mutex> qlk(mu_);
             for (const auto& mb : live_mailboxes_) {
@@ -10798,6 +10805,7 @@ public:
             pending_.push_back(std::move(p));
             live_mailboxes_.insert(mb);
         }
+        if (resume_wake_->progress) resume_wake_->progress->notify();
         cv_.notify_all();
         out_mailbox = std::move(mb);
         return true;
@@ -11659,7 +11667,7 @@ private:
             if constexpr (requires { backend_.slot_prefill_resumable(); }) {
                 if (opt_.prefill_superbatch || opt_.interleave_tokens) {
                     const auto* ids = s.req.prompt.data();
-                    const bool cache = slot_cache_enabled() && backend_.slot_prefill_cacheable();
+                    const bool cache = slot_cache_enabled();
                     if (!p.total) {
                         p.total = n - 1;
                         p.turbo = opt_.prefill_superbatch;
@@ -13378,6 +13386,8 @@ private:
 
             take_pending_snapshot(/*stamp_wait_from_enqueue=*/false);
             while (!stop_.load(std::memory_order_acquire) && (!jobs_.empty() || any_active())) {
+                auto* wake = resume_wake_->progress.get();
+                const auto seen = wake ? wake->snapshot() : 0;
                 if (bg_preempted.load(std::memory_order_acquire)) {
                     preempt_background_for_gate();
                     break;
@@ -13415,6 +13425,10 @@ private:
                     if (admit_slots()) progress = true;
                 }
                 if (!progress) {
+                    if (wake) {
+                        wake->wait(seen, stop_);
+                        continue;
+                    }
                     std::unique_lock<std::mutex> lk(mu_);
                     cv_.wait_for(lk, std::chrono::milliseconds(2), [this]() {
                         return stop_.load(std::memory_order_acquire) || !pending_.empty();

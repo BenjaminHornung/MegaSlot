@@ -16,6 +16,7 @@
 // ============================================================================
 
 #include "../pro7_sidecar/pro7_ipc_protocol.hpp"
+#include "nemochonk_w124_idle_sleep.hpp"
 #include "nemochonk_w120_sigusr1_backtrace.hpp" // Wave-120 B: in-flight RPC opcode probe for the SIGUSR1 dump (pure C++20, 1 relaxed load when not installed)
 
 #include <algorithm>
@@ -2782,6 +2783,13 @@ private:
         remote_tokens_.store(total, std::memory_order_relaxed);
     }
 
+    bool publish_cmd(const hf::pro7_sidecar::Pro7CmdDesc& cmd) noexcept {
+        if (!cmd_ring_->try_push(cmd)) return false;
+        if (hdr_->flags & hf::pro7_sidecar::kPro7CapIdleSleep)
+            hf::nemochonk::w124_idle::notify(hdr_->pad_ready[0]);
+        return true;
+    }
+
     bool send_and_wait_locked(
         const hf::pro7_sidecar::Pro7CmdDesc& cmd,
         hf::pro7_sidecar::Pro7RspDesc&       rsp_out,
@@ -2793,7 +2801,7 @@ private:
         // Wave-120 B: publish the in-flight opcode for the SIGUSR1 deadlock dump.
         const hf::nemochonk::w120sig::Pro7InflightGuard w120_inflight{cmd.opcode};
 
-        while (!cmd_ring_->try_push(cmd)) {
+        while (!publish_cmd(cmd)) {
             if (hdr_->shutdown_flag.load(std::memory_order_acquire) != 0u ||
                 hdr_->ready_flag.load(std::memory_order_acquire) == 0u) {
                 record_rpc_error_locked(cmd.opcode, static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::InternalErr), false);
@@ -2957,7 +2965,7 @@ private:
 
         auto push_cmd = [&](const hf::pro7_sidecar::Pro7CmdDesc& c,
                             std::chrono::steady_clock::time_point dl) noexcept -> bool {
-            while (!cmd_ring_->try_push(c)) {
+            while (!publish_cmd(c)) {
                 if (hdr_->shutdown_flag.load(std::memory_order_acquire) != 0u ||
                     hdr_->ready_flag.load(std::memory_order_acquire) == 0u) {
                     record_rpc_error_locked(c.opcode, static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::InternalErr), false);
@@ -3054,7 +3062,7 @@ private:
             stop.opcode = static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::Shutdown);
             stop.ts_host_ns = now_mono_ns();
             hf::pro7_sidecar::sign_cmd(stop);
-            (void)cmd_ring_->try_push(stop);
+            (void)publish_cmd(stop);
         }
         if (shm_ptr_) {
             ::munmap(shm_ptr_, shm_bytes_);

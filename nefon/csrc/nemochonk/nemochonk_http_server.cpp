@@ -4374,7 +4374,6 @@ struct ServerHeteroBackend {
 
     bool slot_prefix_enabled() const noexcept { return owner_engine().batch_prefix_stats().enabled; }
     bool slot_prefill_resumable() const noexcept { return owner_engine().slot_prefill_resumable(); }
-    bool slot_prefill_cacheable() const noexcept { return owner_engine().slot_prefill_cacheable(); }
     int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared, uint64_t tag = 0) {
         return owner_engine().restore_longest_prefix_into_slot(slot, tokens, count, shared, tag);
     }
@@ -13569,6 +13568,13 @@ void NemoChonkHttpServer::run() {
                 {"b4_pf_superbatch_chunks", w124::stats.chunks.load()},
                 {"b4_pf_superbatch_tokens", w124::stats.tokens.load()},
                 {"b4_pf_superbatch_fallbacks", w124::stats.fallbacks.load()},
+                {"b4_pf_sb_last_reject", w124::reasons[size_t(w124::stats.last.load())]},
+                {"b4_pf_sb_reject_reason", [] {
+                    auto counts = nlohmann::json::object();
+                    for (size_t i = 1; i < std::size(w124::reasons); ++i)
+                        counts[w124::reasons[i]] = w124::stats.rejects[i].load();
+                    return counts;
+                }()},
                 {"b4_pf_interleave_slices", w124::stats.slices.load()},
                 {"b4_pf_interleave_yields", w124::stats.yields.load()},
                 {"spec_verified", total_spec_verified_.load()},

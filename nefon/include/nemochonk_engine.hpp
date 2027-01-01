@@ -1740,9 +1740,7 @@ public:
     void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok,
                             w124::Prefill* request = nullptr);
     bool slot_prefill_resumable() const noexcept;
-    bool slot_prefill_cacheable() const noexcept {
-        return !has_effective_runtime_lora() && !has_decensor_loaded();
-    }
+    bool slot_prefill_mtp_safe() const noexcept;
     struct BatchPrefixStats {
         bool enabled = false;
         std::atomic<uint64_t> restore_hits{}, restore_misses{}, tokens_reused{}, checkpoints_saved{}, fallbacks{};

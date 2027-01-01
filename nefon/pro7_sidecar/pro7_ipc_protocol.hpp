@@ -220,6 +220,7 @@ inline constexpr uint32_t kPro7CapMultimodal      = 1u << 23; // Op 15 P7-Audio-
 // W121-B: set only with --repo-slab-tokens N > 0. Without it a sidecar does not know the Op 17 control /
 // Op 18 scan sub-modes, so a client MUST test this bit before using them (older clients ignore it).
 inline constexpr uint32_t kPro7CapRepoSlab5L      = 1u << 24;
+inline constexpr uint32_t kPro7CapIdleSleep       = 1u << 25; // pad_ready[0] is the relay futex
 
 // Multi-slot HBM2 partition constants & layer/slot packing helpers (slot 0 == legacy solo).
 inline constexpr uint32_t kMaxPro7Slots           = 4u;

@@ -18726,12 +18726,15 @@ void NemoChonkEngine::prefill_into_slot(int slot, const int64_t* tokens, int cou
     prefill_slot_range(slot, tokens, /*start_tok=*/0, count);
 }
 
-bool NemoChonkEngine::slot_prefill_resumable() const noexcept {
+bool NemoChonkEngine::slot_prefill_mtp_safe() const noexcept {
     static const bool ring = resolve_bool_env("NEFON_B4_MTP_SLOT_RING_PREFILL", w110c::kDefaultMtpSlotRingPrefill);
+    return !has_mtp() || (ring && batch_mtp_slot_ring_active() && d_batch_last_trunk_hidden_ &&
+                          d_last_trunk_hidden_ && d_mtp_kv_cache_ && d_mtp_idx_k_cache_);
+}
+
+bool NemoChonkEngine::slot_prefill_resumable() const noexcept {
     return w49a_batch_disjoint_active() && !lastkv_compact_active() && !snap_saving_ &&
-        snap_split_pos_ < 0 && !in_guest_mode_ && d_gdp_ring_slot_ &&
-        (!has_mtp() || (ring && batch_mtp_slot_ring_active() && d_batch_last_trunk_hidden_ &&
-                        d_last_trunk_hidden_ && d_mtp_kv_cache_ && d_mtp_idx_k_cache_));
+        snap_split_pos_ < 0 && !in_guest_mode_ && d_gdp_ring_slot_ && slot_prefill_mtp_safe();
 }
 
 void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok,
@@ -18818,7 +18821,20 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
         // Solo graph captures may retain the wrong physical slot or V4 segment.
         slot_range_active_ = true;
         v4_macro_rtr_ro_active_ = false;
-        lora_phase_state_ = fresh && (inst_open_id_ < 0 || inst_close_id_ < 0) ? 2u : request->phase;
+        // W122 stores recurrent tensors, not phase. Replay only the host marker scan once.
+        if (start_tok == request->restored) {
+            const bool chat = inst_open_id_ >= 0 && inst_close_id_ >= 0;
+            request->phase = chat ? 0u : 2u;
+            for (int i = 0; i < start_tok; ++i) {
+                const int64_t next = i + 1 < start_tok ? tokens[i + 1] : -1;
+                request->phase = lora_phase_split::step_phase(request->phase, tokens[i], next,
+                    chat, lora_expect_think_, inst_open_id_, inst_close_id_, think_open_id_,
+                    think_close_id_, phase_eos_id_, tool_calls_id_, lora_answer_skip_tool_calls_);
+                if (think_open_id_ >= 0 && tokens[i] == think_open_id_) request->think = true;
+                else if (think_close_id_ >= 0 && tokens[i] == think_close_id_) request->think = false;
+            }
+        }
+        lora_phase_state_ = request->phase;
     }
     decensor_in_think_ = request && request->think;
     if (has_decensor_loaded()) {
@@ -18963,16 +18979,27 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
     set_cur_pos(start_tok);
     // Under V4 a chunk must fit v4_scratch_rows_, or forward_chunk's own guard would reject it.
     const int step = std::max(1, v4_loop_enabled_ ? std::min(max_chunk_, v4_scratch_rows_) : max_chunk_);
-    const bool compatible = turbo && slot_prefill_resumable() && moe_pool_.is_trunk_gpu_direct() &&
-        !has_effective_runtime_lora() && !has_decensor_loaded() &&
-        eff_slot_cap == batch_active_slot_phys_stride() && !audit_dumper_.enabled();
+    using w124::Reject;
+    Reject gate = Reject::ok;
+    if (turbo) {
+        const bool suppressed = zero_qkv::should_suppress_answer_lora_in_prefill(
+            lora_answer_decode_only_enabled_, true, active_runtime_lora_phase_gate_ == LoRAPhaseGate::AnswerOnly);
+        if (!slot_prefill_mtp_safe()) gate = Reject::mtp;
+        else if (!slot_prefill_resumable()) gate = Reject::resume;
+        else if (!moe_pool_.is_trunk_gpu_direct()) gate = Reject::trunk;
+        else if (w124::prefill_lora((has_slot0_ && slot0_alpha_ > 0.0f) || has_slot1_,
+                                    has_active_runtime_lora(), suppressed)) gate = Reject::lora;
+        else if (eff_slot_cap != batch_active_slot_phys_stride()) gate = Reject::stride;
+        else if (audit_dumper_.enabled()) gate = Reject::audit;
+    }
+    const bool compatible = turbo && gate == Reject::ok;
     const int prefix_end = w124::prefix_limit(prompt_end, v4_loop_enabled_, skip, compatible,
                                                v4_prefill_tail_tokens_);
     const w124::Tier tier{w49a_batch_hot_active(), w49a_batch_spilled_host_active(),
                           eff_slot_cap, slot_hot_vram_cap_, slot, gdp_ring_slot_, kv_row_offset_};
     const int aligned = request ? request->aligned() : count;
     const bool stage = request && batch_prefix_.enabled && count == prompt_end && aligned < count &&
-        aligned > request->restored && slot_prefill_cacheable() && slot_prefix_compatible(slot, aligned);
+        aligned > request->restored && slot_prefix_compatible(slot, aligned);
     for (int off = start_tok; off < count;) {
         // Capture at the W122 boundary but publish only after the tail and cancellation check.
         if (stage && off == aligned)
@@ -18981,20 +19008,24 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
         const int stop = stage && off < aligned ? aligned : count;
         const bool prefix = turbo && off < prefix_end;
         if (turbo) v4_prefill_k1_bypass_ = prefix && v4_loop_enabled_;
-        const int wide = w124::wide_rows(compatible, tier, off, stop, prefix_end, moe_super_batch_, max_chunk_);
+        auto reason = gate;
+        const int wide = turbo ? w124::wide_rows(reason, tier, off, stop, prefix_end, moe_super_batch_,
+            max_chunk_, has_decensor_loaded() ? tokens + off : nullptr, decensor_in_think_,
+            think_open_id_, think_close_id_) : 0;
         const int cm = wide ? wide : std::min(step, (prefix ? std::min(stop, prefix_end) : stop) - off);
+        const int64_t peek = request ? request->peek(tokens, off + cm, batch_prefix_.enabled) : -1;
         if (wide) {
             pro7_join_upload();
-            forward_prefill_superbatch(tokens + off, wide, false, false, {}, true, -1, prompt_end);
+            forward_prefill_superbatch(tokens + off, wide, false, false, {}, true, peek, prompt_end);
             ++w124::stats.chunks;
             w124::stats.tokens += wide;
         } else {
-            if (turbo) ++w124::stats.fallbacks;
+            if (turbo) w124::stats.reject(reason);
             forward_chunk(tokens + off, cm, /*compute_logits=*/false, /*return_logits=*/false,
                           /*all_token_logits=*/false, /*save_spec_hist=*/false,
                           /*h_argmax_out=*/nullptr, /*cancel_check=*/{},
                           /*skip_host_sync_if_no_copy=*/true,
-                          request && off + cm < prompt_end ? tokens[off + cm] : -1,
+                          peek,
                           /*in_graph_sp=*/nullptr, /*caller_needs_logits=*/false,
                           /*prefill_abs_end=*/prompt_end);
         }

@@ -12,6 +12,7 @@
 
 #include "pro7_dsa_kernels_gfx906.hpp"
 #include "pro7_ipc_protocol.hpp"
+#include "../include/nemochonk_w124_idle_sleep.hpp"
 #include "../include/nemochonk_repo_kv_slab_5l.hpp" // W116-B: header-only pure C++20 control-plane (no nefon_core linkage)
 
 #include <hip/hip_runtime.h>
@@ -750,7 +751,9 @@ int main(int argc, char** argv) {
     hdr->magic0 = kShmMagic0;
     hdr->magic1 = kShmMagic1;
     hdr->abi_ver = kShmAbiVer;
-    hdr->flags = (args.dual_k8v8 ? kPro7FlagDualK8v8 : 0u) |
+    const bool idle_sleep = !args.rtt_bench && env_flag_on("NEFON_PRO7_IDLE_SLEEP");
+    hdr->flags = (idle_sleep ? kPro7CapIdleSleep : 0u) |
+                 (args.dual_k8v8 ? kPro7FlagDualK8v8 : 0u) |
                  kPro7CapMultiSlot | kPro7CapRolmR2 | kPro7CapPrefillOffload |
                  brain_caps;
     hdr->arena_bytes = layout.aligned_total_bytes;
@@ -892,13 +895,14 @@ int main(int argc, char** argv) {
         std::printf("AppendSlab: %s\n", hybrid ? "hybrid UC + coherent" : "coherent fallback");
         PRO7_HIP_CHECK(hipMemcpy(d_state_dev, &d_state, sizeof(Pro7DeviceState), hipMemcpyHostToDevice));
 
-        if (!args.no_persistent) {
+        auto launch = [&]() {
             const uint64_t idle_ticks_5ms = static_cast<uint64_t>(wall_khz > 0 ? wall_khz : 25000) * 5ull;
-            PRO7_HIP_CHECK(launch_pro7_persistent_poll(
+            return launch_pro7_persistent_poll(
                 mailbox, qo_cmd_host, qo_rsp_host, d_append_slab_dev, d_state_dev,
                 Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes,
-                args.dual_k8v8 ? 1u : 0u, stream, idle_ticks_5ms));
-        }
+                args.dual_k8v8 ? 1u : 0u, stream, idle_ticks_5ms);
+        };
+        if (!args.no_persistent) PRO7_HIP_CHECK(launch());
         hdr->ready_flag.store(1u, std::memory_order_release);
         std::printf("Sidecar READY: shm=%s max_tokens=%llu k_pro=%u (%s)\n",
                     args.shm_name.c_str(),
@@ -910,9 +914,21 @@ int main(int argc, char** argv) {
             if (hf::nemochonk::repo_kv_slab_5l::format_sidecar_log_line(slab5l_ctl, slab5l_line, sizeof(slab5l_line)) > 0)
                 std::fputs(slab5l_line, stdout);
         }
-        uint64_t gpu_tail = 0;
-        uint64_t gpu_rsp_head = 0;
-        uint64_t cached_gpu_cmd_head = 0;
+        hf::nemochonk::w124_idle::Relay relay;
+        auto& gpu_tail = relay.submitted;
+        auto& gpu_rsp_head = relay.drained;
+        auto& cached_gpu_cmd_head = relay.cached_head;
+        auto stop_and_join = [&]() {
+            std::atomic_ref<uint32_t>(mailbox->stop_flag).store(1u, std::memory_order_release);
+            // Sequence-zero stop emits no reply. Wait for ALL CTAs before
+            // resetting their launch-local epoch and alternating barriers.
+            if (hipStreamSynchronize(stream) != hipSuccess) return false;
+            std::memset(mailbox, 0, sizeof(*mailbox));
+            return hipMemsetAsync(d_state.d_epoch, 0, sizeof(uint64_t), stream) == hipSuccess &&
+                   hipMemsetAsync(d_state.d_bar_cnt, 0, 2 * sizeof(uint32_t), stream) == hipSuccess &&
+                   hipMemsetAsync(d_state.d_bar_gen, 0, sizeof(uint32_t), stream) == hipSuccess &&
+                   hipStreamSynchronize(stream) == hipSuccess;
+        };
         uint64_t decode_samples = 0;
         uint32_t relay_tier = 0;
         uint32_t prior_tier[64]{};
@@ -963,6 +979,13 @@ int main(int argc, char** argv) {
             bool active = false;
             Pro7CmdDesc cmd{};
             if (cmd_ring->try_pop(cmd)) {
+                // A successful enqueue suffices. The coherent doorbell retains
+                // work until WG0 starts. Joining a running poller would hang.
+                if (idle_sleep && !relay.wake([&] { return launch() == hipSuccess; })) {
+                    hdr->ready_flag.store(0u, std::memory_order_release);
+                    std::fprintf(stderr, "Pro VII idle relaunch failed\n");
+                    return 2;
+                }
                 active = true;
                 const auto op = static_cast<Pro7Opcode>(cmd.opcode);
                 const bool dual_mismatch =
@@ -981,6 +1004,7 @@ int main(int argc, char** argv) {
                         if (g_stop_requested.load(std::memory_order_acquire)) break;
                         cpu_pause();
                     }
+                    if (idle_sleep) last_active_ns = now_mono_raw_ns();
                     continue;
                 }
                 if (op == Pro7Opcode::ConfigureSlots) {
@@ -1043,7 +1067,26 @@ int main(int argc, char** argv) {
                 relay_tier = 0;
             } else {
                 const uint64_t idle_ns = now_mono_raw_ns() - last_active_ns;
-                if (idle_ns >= 50000000ull) {
+                if (idle_sleep) {
+                    const unsigned us = relay.delay_us(idle_ns);
+                    if (!us) {
+                        cpu_pause();
+                        continue;
+                    }
+                    auto ready = [&] {
+                        return cmd_ring->size_approx() != 0 ||
+                               g_stop_requested.load(std::memory_order_acquire) ||
+                               hdr->shutdown_flag.load(std::memory_order_acquire) != 0;
+                    };
+                    if (ready()) continue;
+                    if (us == 8000 && !relay.park(stop_and_join)) {
+                        hdr->ready_flag.store(0u, std::memory_order_release);
+                        std::fprintf(stderr, "Pro VII idle stop/reset failed\n");
+                        return 2;
+                    }
+                    relay_tier = relay.parked ? 50 : 5;
+                    hf::nemochonk::w124_idle::wait_rpc(hdr->pad_ready[0], us, ready);
+                } else if (idle_ns >= 50000000ull) {
                     const timespec ts{0, 50000L}; // 50 us deep idle sleep
                     relay_tier = 50;
                     ::nanosleep(&ts, nullptr);
