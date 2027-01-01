@@ -1,4 +1,5 @@
 #pragma once
+#include "nemochonk_w124_b4_prefill_turbo.hpp"
 
 #include "nemochonk_exemplar_draft.hpp"
 #include "nemochonk_kv_scratch_mirror.hpp"
@@ -46,6 +47,7 @@
 #include "nemochonk_w120_sigusr1_backtrace.hpp" // Wave-120 B: lock-free SIGUSR1 live-deadlock stack dump probe (pure C++20)
 #include "nemochonk_w119_rearm_scrub.hpp" // Wave-119 A: solo spill -> Hot-VRAM re-arm state scrub (pure C++20)
 #include "nemochonk_w120_c_batch_rearm_guard.hpp" // Wave-120 C: legacy solo re-arm hook vs W49A batch-slot prefill (pure C++20)
+#include "nemochonk_w124_decode.hpp"
 #include "nemochonk_w123_b4_reuse_and_grid.hpp" // Wave-123-E: opt-in B=4 top-K reuse (idle Pro VII veto) + active-len scan grid (pure C++20)
 #include "nemochonk_w123_b4_spill_graphs.hpp" // Wave-123 F: opt-in HIP graph capture/replay for W49A spilled B=4 verify & decode on fixed mapped pointers (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
@@ -1735,14 +1737,21 @@ public:
     uint64_t batch_spill_backpressure_count() const noexcept { return batch_spill_backpressure_count_; }
     bool batch_exact_suffix_merge() const noexcept { return batch_exact_suffix_merge_; }
     void prefill_into_slot(int slot, const int64_t* tokens, int count);
-    void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok);
+    void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok,
+                            w124::Prefill* request = nullptr);
+    bool slot_prefill_resumable() const noexcept;
+    bool slot_prefill_cacheable() const noexcept {
+        return !has_effective_runtime_lora() && !has_decensor_loaded();
+    }
     struct BatchPrefixStats {
         bool enabled = false;
         std::atomic<uint64_t> restore_hits{}, restore_misses{}, tokens_reused{}, checkpoints_saved{}, fallbacks{};
     };
     const BatchPrefixStats& batch_prefix_stats() const noexcept { return batch_prefix_; }
-    int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared) noexcept;
-    void checkpoint_slot_prefix(int slot, const int64_t* tokens, int end, int restored) noexcept;
+    int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared,
+                                         uint64_t tag = 0) noexcept;
+    void checkpoint_slot_prefix(int slot, const int64_t* tokens, int end, int restored,
+                                uint64_t tag = 0, std::shared_ptr<std::vector<uint8_t>> staged = {}) noexcept;
     void copy_slot_prefix_from(int src_slot, int dst_slot, int prefix_len);
     void fork_batch_slots_from_live(const int32_t* slot_ids, int B);
     void set_batch_slot_phase(int slot, uint8_t phase);
@@ -3464,8 +3473,8 @@ private:
         uint64_t last_use = 0;
         aql_wire::Slot<AqlSession> aql;
     };
-    static constexpr int BATCH_GRAPH_CACHE_SLOTS = 8;
-    static constexpr int BATCH_MTP_GRAPH_CACHE_SLOTS = 16;
+    static constexpr int BATCH_GRAPH_CACHE_SLOTS = w124::decode_slots;
+    static constexpr int BATCH_MTP_GRAPH_CACHE_SLOTS = w124::mtp_slots;
 
     // Post-arena sidecar control block for graph-captured DICE inside Batch-MTP draft
     // (kept separate from BatchMtpDraftCtrl in nemochonk_kernels.cuh).
@@ -3516,6 +3525,7 @@ private:
     // Per-slot draft counts are read from the packet, so greedy and uniform-sampled graphs depend on M only.
     // slot_dk_packed is non-zero only when slots sample with different parameters (one launch per slot).
     struct BatchVerifyGraphKey {
+        bool prefix_only = false;
         int M = 0;
         int sample_mode = 0; // 0 greedy, 1 one sampler launch per slot, 2 one packed sampler launch
         uint32_t slot_dk_packed = 0;
@@ -4380,9 +4390,10 @@ private:
         std::shared_ptr<std::vector<uint8_t>> extra_state = nullptr);
     bool queue_async_prefix_state_stage(int ring_slot);
     void join_deferred_ladder() noexcept;
+    std::shared_ptr<std::vector<uint8_t>> capture_slot_state(int ring_slot, uint64_t v4_class);
     void save_prefix_state_at_slot(
         const Hash128& h, int prefix_len, int ring_slot, CkptKind kind = CkptKind::Prompt,
-        Hash128 parent_hash = {});
+        Hash128 parent_hash = {}, std::shared_ptr<std::vector<uint8_t>> staged = {});
     void touch_chain_root_last_locked(const std::vector<Hash128>& hashes, int n_blocks);
     void set_current_leaf(Hash128 n) noexcept;
     void record_session_manifest(
@@ -5280,6 +5291,8 @@ private:
     // the live scan length instead of the physical slot cap to the stream-index partitioner.
     bool                  b4_local_topk_reuse_ = false;
     bool                  b4_active_len_grid_  = false;
+    int                   b4_pcie_min_ctas_ = 0;
+    bool                  b4_graph_bias_fix_ = false;
     hf::nemochonk::w123::B4TopkStashRecord v4_m2_stash_pkt_{};
     std::atomic<uint64_t> b4_topk_reuse_hits_{0};
     std::atomic<uint64_t> b4_topk_reuse_veto_pro7_{0};
@@ -5292,6 +5305,7 @@ private:
     // Wave-120 C: >0 while prefill_slot_range()/append_tokens_to_slot() (W49A batch slots) is on the
     // stack; the legacy deferred Hot-VRAM re-arm hook must not fire there (see nemochonk_w120_c_batch_rearm_guard.hpp).
     int                   batch_slot_prefill_depth_ = 0;
+    bool                  slot_range_active_ = false;
     std::atomic<uint64_t> w120_rearm_hook_suppressed_{0};
     // Wave-120 C opt-in diagnostic (NEFON_W120_SLOT_PARTITION_PROBE=1, default OFF): after each slot
     // prefill log CPU checksums of that slot's pageable rows on both sides of slot_hot_vram_cap_.
@@ -6094,11 +6108,11 @@ private:
     std::atomic<uint64_t> verify_macro_r2_skipped_m_cap_{0};
     std::atomic<uint64_t> verify_macro_r2_skipped_nongraph_{0};
     std::atomic<uint64_t> verify_macro_r2_batch_steps_{0};
-    BatchGraphEntry batch_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_GRAPH_CACHE_SLOTS] = {};
+    std::vector<std::array<BatchGraphEntry, BATCH_GRAPH_CACHE_SLOTS>> batch_graph_cache_{MAX_BATCH_SLOTS + 1};
     uint64_t batch_graph_clock_ = 0;
     bool use_batch_mtp_graphs_ = true;            // NEFON_BATCH_MTP_GRAPHS
-    BatchMtpDraftGraphEntry batch_mtp_draft_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_MTP_GRAPH_CACHE_SLOTS] = {};
-    BatchVerifyGraphEntry batch_verify_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_MTP_GRAPH_CACHE_SLOTS] = {};
+    std::vector<std::array<BatchMtpDraftGraphEntry, BATCH_MTP_GRAPH_CACHE_SLOTS>> batch_mtp_draft_graph_cache_{MAX_BATCH_SLOTS + 1};
+    std::vector<std::array<BatchVerifyGraphEntry, BATCH_MTP_GRAPH_CACHE_SLOTS>> batch_verify_graph_cache_{MAX_BATCH_SLOTS + 1};
     uint64_t batch_mtp_graph_clock_ = 0;
     // Wave-123 F: bumped by destroy_batch_graphs() (reached via destroy_m1_graphs on spill / rearm, and by
     // reset_sequence_impl / set_mtp_graphs_enabled / init_impl / set_mask_reserved_992_995) and baked into

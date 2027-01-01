@@ -4373,18 +4373,22 @@ struct ServerHeteroBackend {
     }
 
     bool slot_prefix_enabled() const noexcept { return owner_engine().batch_prefix_stats().enabled; }
-    int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared) {
-        return owner_engine().restore_longest_prefix_into_slot(slot, tokens, count, shared);
+    bool slot_prefill_resumable() const noexcept { return owner_engine().slot_prefill_resumable(); }
+    bool slot_prefill_cacheable() const noexcept { return owner_engine().slot_prefill_cacheable(); }
+    int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared, uint64_t tag = 0) {
+        return owner_engine().restore_longest_prefix_into_slot(slot, tokens, count, shared, tag);
     }
-    void checkpoint_slot_prefix(int slot, const int64_t* tokens, int end, int restored) {
-        owner_engine().checkpoint_slot_prefix(slot, tokens, end, restored);
+    void checkpoint_slot_prefix(int slot, const int64_t* tokens, int end, int restored, uint64_t tag = 0,
+                                std::shared_ptr<std::vector<uint8_t>> staged = {}) {
+        owner_engine().checkpoint_slot_prefix(slot, tokens, end, restored, tag, std::move(staged));
     }
     void prefill_into_slot(int slot, const int64_t* tokens, int count) {
         owner_engine().prefill_into_slot(slot, tokens, count);
     }
 
-    void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok) {
-        owner_engine().prefill_slot_range(slot, tokens, start_tok, end_tok);
+    void prefill_slot_range(int slot, const int64_t* tokens, int start_tok, int end_tok,
+                            w124::Prefill* request = nullptr) {
+        owner_engine().prefill_slot_range(slot, tokens, start_tok, end_tok, request);
     }
 
     using BatchSlotToolPeekSnap = NemoChonkEngine::BatchSlotToolPeekSnap;
@@ -4572,6 +4576,9 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.mailbox_resume_watermark = 16;
         opt.studio_mode = hetero_studio_batch_enabled_;
         opt.b4_studio_turbo = b4_studio_turbo_enabled_;
+        opt.prefill_superbatch = perf_audit::parse_bool_env(hf::env::get("NEFON_B4_PREFILL_SUPERBATCH"));
+        if (perf_audit::parse_bool_env(hf::env::get("NEFON_B4_PREFILL_INTERLEAVE")))
+            opt.interleave_tokens = w124::slice_budget(hf::env::get("NEFON_B4_PREFILL_INTERLEAVE_TOKENS"));
         opt.batch_shared_cow_prefix = batch_shared_cow_prefix_enabled_;
         opt.batch_hugepage_and_unlock = batch_hugepage_and_unlock_enabled_;
         opt.b4_persistent_batch = b4_persistent_batch_gate_active(
@@ -12081,6 +12088,7 @@ void NemoChonkHttpServer::run_cohort_batch(
                         const bool drafted = all_bmtp_eligible && slot_max_k[static_cast<size_t>(k)] > 0;
                         if (drafted) {
                             const int dk_r = std::max(0, draft_res.draft_k[k]);
+                            w124::stats.verify(dk_r, v_res.n_accepted[k]);
                             r.res.spec_steps += 1;
                             r.res.spec_verified += static_cast<uint64_t>(dk_r);
                             if (r.job->live_turn_seq > 0 && dk_r > 0) {
@@ -13555,6 +13563,14 @@ void NemoChonkHttpServer::run() {
                 {"decode_s", total_decode_us_.load() / 1e6},
                 {"decode_tokens", total_decode_tokens_.load()},
                 {"spec_steps", total_spec_steps_.load()},
+                {"batch_spec_steps", w124::stats.steps.load()},
+                {"batch_spec_verified", w124::stats.verified.load()},
+                {"batch_spec_accepted", w124::stats.accepted.load()},
+                {"b4_pf_superbatch_chunks", w124::stats.chunks.load()},
+                {"b4_pf_superbatch_tokens", w124::stats.tokens.load()},
+                {"b4_pf_superbatch_fallbacks", w124::stats.fallbacks.load()},
+                {"b4_pf_interleave_slices", w124::stats.slices.load()},
+                {"b4_pf_interleave_yields", w124::stats.yields.load()},
                 {"spec_verified", total_spec_verified_.load()},
                 {"spec_accepted", total_spec_accepted_.load()}
             }},

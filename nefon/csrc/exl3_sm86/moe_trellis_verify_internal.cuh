@@ -2,6 +2,7 @@
 
 #include "kernel_contract.cuh"
 #include "env_compat.hpp"
+#include "exl3_dot2_m16_bounds.hpp"
 #include "exl3_splitk_pipe_policy.hpp"
 #include "m56_fast_path.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
@@ -1829,6 +1830,7 @@ static inline size_t exl3_opt1_smem_x(int M, int slice_K, int nw_cta, bool fused
 
 int exl3_splitk_bank_for_stream(cudaStream_t stream) noexcept;
 int exl3_hip_mmode();
+bool exl3_trellis_verify_dot2_m16_enabled();
 int get_hip_splitk_target_ctas(int default_target, int per_cu_mult);
 bool exl3_exact_mcap567_enabled();
 int exl3_fused_sk_mode();
@@ -1880,6 +1882,10 @@ template <typename F>
 static inline void exl3_dispatch_hip_mcap(int M, bool use_hip_dot2, F&& fn) {
     if (!use_hip_dot2) {
         fn.template operator()<0>();
+#if defined(__HIP_PLATFORM_AMD__)
+    } else if (M > 8) {
+        fn.template operator()<16>();
+#endif
     } else if (M <= 2) {
         fn.template operator()<2>();
     } else if (M == 3) {

@@ -3,8 +3,7 @@
 //
 // Zero external dependencies (C++20 / HIP-friendly constexpr helpers).
 // Gates `NEFON_TRELLIS_VERIFY_DOT2_M16` (default OFF / 0) for `exl3_transposed_mma_fast_kernel`
-// in `nefon/csrc/exl3_sm86/moe_trellis_verify.cu` WITHOUT bloating `moe_trellis_verify_sk_*.cu`
-// or `moe_trellis_verify_multi.cu` and WITHOUT truncating rows 8..M-1 inside `submit_exl3_*`.
+// and the W124 split-K and multi-output paths.
 
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +14,8 @@ inline constexpr int kLegacyMaxM = 8;
 inline constexpr int kUnblockedMaxM = 16;
 inline constexpr int kTileOutCols = 128;
 inline constexpr std::size_t kGfx1100CuLdsBytes = 65536u;  // 64 KiB/CU (128 KiB/WGP)
+// Static reduction state reaches 272 B on gfx1100. Round up to two 256 B blocks.
+inline constexpr std::size_t kWideSplitKDynamicBytes = kGfx1100CuLdsBytes / 2 - 512;
 
 [[nodiscard]] constexpr int max_dot2_m(bool dot2_m16_enabled) noexcept {
     return dot2_m16_enabled ? kUnblockedMaxM : kLegacyMaxM;

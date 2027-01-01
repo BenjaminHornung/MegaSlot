@@ -1,0 +1,99 @@
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace hf::nemochonk::w124 {
+
+inline int slice_budget(const char* raw) noexcept {
+    if (!raw) return 2048;
+    int n = 0;
+    const auto end = raw + std::strlen(raw);
+    auto result = std::from_chars(raw, end, n);
+    if (result.ec != std::errc{} || result.ptr != end || n < 256 || n > 262144) return 2048;
+    return n - n % 256;
+}
+
+struct Prefill {
+    int total = 0;
+    int cursor = 0;
+    int restored = 0;
+    bool turbo = false;
+    bool skip = false;
+    uint8_t phase = 0;
+    bool think = false;
+    int mtp_pos = -1, mtp_logical = 0, mtp_begin = 0;
+    std::shared_ptr<std::vector<uint8_t>> aligned_state;
+
+    int next_end(bool decoding, int budget) const noexcept {
+        return decoding && budget > 0 ? cursor + std::min(total - cursor, budget) : total;
+    }
+    int aligned() const noexcept { return total - total % 256; }
+    // Tail position changes recurrent state. Do not mix with solo or other effort classes.
+    uint64_t cache_tag() const noexcept {
+        return turbo ? 0x5731323400000000ULL | (uint64_t(skip) << 31) | uint64_t(total) : 0;
+    }
+};
+
+inline constexpr bool skip_v4(bool none, bool persistent) { return none && !persistent; }
+
+inline constexpr int prefix_limit(int total, bool v4, bool skip, bool compatible, int tail) {
+    if (!v4 || skip) return total;
+    return compatible && tail > 0 ? std::max(0, total - tail) : 0;
+}
+
+enum class Result { Cancelled, Yield, Complete };
+
+inline Result advance(Prefill& p, bool decoding, int budget, auto cancelled, auto run, auto save) {
+    if (cancelled()) return Result::Cancelled;
+    const int end = p.next_end(decoding, budget);
+    if (end > p.cursor) run(p.cursor, end);
+    p.cursor = end;
+    if (cancelled()) return Result::Cancelled;
+    if (end < p.total) return Result::Yield;
+    // W122 stores full blocks only. Never label post-tail GDP as the preceding block.
+    if (p.aligned() > p.restored && (end == p.aligned() || p.aligned_state)) save();
+    return Result::Complete;
+}
+
+struct Tier {
+    bool hot, spilled;
+    int stride, hot_cap, slot, gdp_slot;
+    size_t offset;
+
+    bool permits(int pos, int rows) const noexcept {
+        return hot != spilled && slot >= 0 && gdp_slot == slot && stride > 0 &&
+               offset == size_t(slot) * size_t(stride) && pos >= 0 && rows > 0 &&
+               pos <= stride - rows && (!hot || stride == hot_cap) &&
+               !(pos < hot_cap && rows > hot_cap - pos);
+    }
+};
+
+inline int wide_rows(bool compatible, Tier tier, int pos, int end, int prefix_end,
+                     int wide, int chunk) noexcept {
+    if (!compatible || chunk < 256 || wide / chunk < 2 || pos < 0 ||
+        pos % 256 || end <= pos || prefix_end <= pos) return 0;
+    const int n = std::min({4096, wide, end - pos, prefix_end - pos});
+    const int rows = n - n % 256;
+    return rows >= 512 && tier.permits(pos, rows) ? rows : 0;
+}
+
+struct Counters {
+    std::atomic<uint64_t> chunks{}, tokens{}, fallbacks{}, slices{}, yields{};
+    std::atomic<uint64_t> steps{}, verified{}, accepted{};
+
+    void verify(int drafted, int kept) noexcept {
+        if (drafted <= 0) return;
+        steps.fetch_add(1, std::memory_order_relaxed);
+        verified.fetch_add(drafted, std::memory_order_relaxed);
+        accepted.fetch_add(std::clamp(kept, 0, drafted), std::memory_order_relaxed);
+    }
+};
+inline Counters stats;
+
+} // namespace hf::nemochonk::w124

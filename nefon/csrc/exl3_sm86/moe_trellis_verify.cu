@@ -555,8 +555,8 @@ bool exl3_exact_mcap567_enabled() {
 }
 
 // Wave-102 D6 BN: opt-in unblock for use_hip_dot2 up to M <= 16 in exl3_transposed_mma_fast_kernel
-// (default OFF = exact legacy M <= 8 behavior; single minimal MCAP=16 instantiation, 0 SK bloat).
-static inline bool exl3_trellis_verify_dot2_m16_enabled() {
+// W124 shares this opt-in with split-K and multi-output dispatch.
+bool exl3_trellis_verify_dot2_m16_enabled() {
 #if defined(__HIP_PLATFORM_AMD__)
     static const bool en = []() {
         const char* s = hf::env::get("NEFON_TRELLIS_VERIFY_DOT2_M16");
@@ -656,10 +656,10 @@ void launch_exl3_linear_decode_with_partials(
     if (k_grid > 1 && out_fp32 && M <= b4_sk_max_m && (any_order::lora_tail_enabled() || w84_routed_up_fuse) && (w.in_features & 127) == 0 && (w.out_features & 127) == 0 &&
         ((w.in_features >> 7) % k_grid) == 0 && n_blocks128 <= EXL3_SPLITK_MAX_BLK128) {
         const size_t smem = exl3_opt1_smem_x(M, w.in_features / k_grid, 8, true, k_grid);
-        const size_t smem_cap_sk = exl3_splitk_lds_smem_cap(M, use_hip_dot2 && M <= 8);
+        const size_t smem_cap_sk = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
         if (smem <= smem_cap_sk) {
             const Exl3VerifyFfnW2Args a{w, const_cast<half*>(x_rot), partials_buf, y_f32, w.in_features, w.out_features, dim3(n_blocks128, k_grid), smem,
-                                        k_grid, 8, M, nt, /*fused_reduce=*/true, (use_hip_dot2 && M <= 8), d_early_stop, exl3_splitk_bank_for_stream(stream), stream,
+                                        k_grid, 8, M, nt, /*fused_reduce=*/true, use_hip_dot2, d_early_stop, exl3_splitk_bank_for_stream(stream), stream,
                                         /*sum_in_order=*/true};
             exl3_dispatch_bits_verify(w.bits, [&]<int B>() { submit_exl3_ffn_w2<B>(a); });
             HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -820,11 +820,11 @@ static inline bool exl3_m1_small_nw4_enabled() {
 #endif
 }
 
-static inline int exl3_pick_m4_nw_cta(int base_n_ctas, int M, bool fused_reduce) {
+static inline int exl3_pick_m4_nw_cta(int base_n_ctas, int M, bool fused_reduce, bool dot2) {
     if (!fused_reduce) return 4;
     if (M == 1 && base_n_ctas <= 12 && exl3_m1_small_nw4_enabled()) return 4;
-    if (M >= 2 && M <= 8 && exl3_m4_nw4_enabled()) {
-        if (base_n_ctas <= 12) return 2;
+    if (M >= 2 && (M <= hf::exl3_dot2_m16::kLegacyMaxM || dot2) && exl3_m4_nw4_enabled()) {
+        if (base_n_ctas <= 12 && M <= hf::exl3_dot2_m16::kLegacyMaxM) return 2;
         if (base_n_ctas <= 36) return 4;
     }
     return 8;
@@ -1014,7 +1014,7 @@ size_t exl3_splitk_lds_smem_cap(int M, bool use_hip_dot2) {
             }
             return 32768ULL;
         }();
-        return cap;
+        return M > 8 ? std::min(cap, hf::exl3_dot2_m16::kWideSplitKDynamicBytes) : cap;
     }
 #endif
     (void)use_hip_dot2;
@@ -1067,11 +1067,12 @@ void launch_exl3_linear_f32(
         if (const char* s = hf::env::get("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
         return 0;
     }();
-    const int nw_cta        = exl3_pick_m4_nw_cta(n_blocks128, M, fused_reduce);
+    const bool use_hip_dot2 = hf::exl3_dot2_m16::use_hip_dot2_for_m(
+        exl3_hip_mmode(), M, exl3_trellis_verify_dot2_m16_enabled());
+    const int nw_cta        = exl3_pick_m4_nw_cta(n_blocks128, M, fused_reduce, use_hip_dot2);
     const int base_ctas     = (w.out_features >> 4) / nw_cta;
     const int max_kg_mem    = std::max(1, static_cast<int>(
         (16ULL << 20) / (static_cast<size_t>(M) * static_cast<size_t>(w.out_features) * sizeof(float))));
-    const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
     const size_t smem_cap   = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
     int k_grid              = exl3_pick_fused_sk_kgrid(
         base_ctas, k_blocks, M, fused_reduce, max_kg_mem, env_target_ctas, nw_cta, smem_cap, w.bits);
@@ -1514,7 +1515,8 @@ bool launch_exl3_rmsnorm_linear_f32_ex(
     const int n_blocks128   = N >> 7;
     const int k_blocks      = K >> 7;
     const bool nt           = nefon_nontemporal_weight_loads(M, nt_override);
-    const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+    const bool use_hip_dot2 = hf::exl3_dot2_m16::use_hip_dot2_for_m(
+        exl3_hip_mmode(), M, exl3_trellis_verify_dot2_m16_enabled());
     const size_t smem_cap   = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
     const int done_bank     = exl3_splitk_bank_for_stream(stream);
 
@@ -1782,14 +1784,18 @@ void launch_exl3_ffn_clamped_relu2_f32(
         if (const char* s = hf::env::get("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
         return 0;
     }();
-    const int nw1 = fused_reduce ? ((M >= 2 && M <= 8 && exl3_m4_nw4_enabled() && blk1 <= 36) ? 4 : 8) : 4;
+    const bool use_hip_dot2 = hf::exl3_dot2_m16::use_hip_dot2_for_m(
+        exl3_hip_mmode(), M, exl3_trellis_verify_dot2_m16_enabled());
+    const bool nw4 = M >= 2 && (M <= hf::exl3_dot2_m16::kLegacyMaxM || use_hip_dot2) && exl3_m4_nw4_enabled();
+    const int nw1 = fused_reduce ? ((nw4 && blk1 <= 36) ? 4 : 8) : 4;
     const int base1 = (FF >> 4) / nw1;
     const int max_kg1 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * FF)));
-    const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
     const size_t ffn_smem_cap = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
     int kg1 = exl3_pick_fused_sk_kgrid(base1, kb1, M, fused_reduce, max_kg1, env_ffn_target, nw1, ffn_smem_cap, w1.bits);
     kg1 = exl3_bump_kgrid_for_smem(kg1, kb1, M, std::min(32, max_kg1), ffn_smem_cap);
     const size_t smem1 = exl3_opt1_smem_x(M, (kb1 / kg1) << 7, nw1, fused_reduce, kg1);
+    if (M > 8 && use_hip_dot2 && smem1 > ffn_smem_cap)
+        throw std::invalid_argument("EXL3 FFN W1 has no split within the wide dot2 LDS budget");
     dim3 g1(base1, kg1);
     const int done_bank = exl3_splitk_bank_for_stream(stream);
     const Exl3VerifyFfnW1Args args_ffn_w1{w1, w2, x_f32, a1_rot, partials, clamp_scale, K1, FF, g1, smem1, kg1, nw1, M, nt, fused_reduce, use_hip_dot2, d_early_stop, done_bank, stream};
@@ -1806,12 +1812,14 @@ void launch_exl3_ffn_clamped_relu2_f32(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 
     // 2) W2: Prerotated Split-K reading a1_rot directly -> y_f32 (zero w2 input-WHT!)
-    const int nw2 = fused_reduce ? ((M >= 2 && M <= 8 && exl3_m4_nw4_enabled() && blk2 <= 36) ? 4 : 8) : 4;
+    const int nw2 = fused_reduce ? ((nw4 && blk2 <= 36) ? 4 : 8) : 4;
     const int base2 = (N2 >> 4) / nw2;
     const int max_kg2 = std::max(1, static_cast<int>(part_cap / std::max<size_t>(1, static_cast<size_t>(M) * N2)));
     int kg2 = exl3_pick_fused_sk_kgrid(base2, kb2, M, fused_reduce, max_kg2, env_ffn_target, nw2, ffn_smem_cap, w2.bits);
     kg2 = exl3_bump_kgrid_for_smem(kg2, kb2, M, std::min(32, max_kg2), ffn_smem_cap);
     const size_t smem2 = exl3_opt1_smem_x(M, (kb2 / kg2) << 7, nw2, fused_reduce, kg2);
+    if (M > 8 && use_hip_dot2 && smem2 > ffn_smem_cap)
+        throw std::invalid_argument("EXL3 FFN W2 has no split within the wide dot2 LDS budget");
     dim3 g2(base2, kg2);
     const Exl3VerifyFfnW2Args args_ffn_w2{w2, a1_rot, partials, y_f32, FF, N2, g2, smem2, kg2, nw2, M, nt, fused_reduce, use_hip_dot2, d_early_stop, done_bank, stream};
     exl3_dispatch_bits_verify(w2.bits, [&]<int B>() {

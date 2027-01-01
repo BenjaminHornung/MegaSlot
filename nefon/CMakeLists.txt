@@ -2967,6 +2967,14 @@ if(BUILD_TESTING)
     # (spilled B=4 stream-index grid right-sized from the live row length instead of the 2,097,152 slot cap):
     # route truth table, legacy bit-for-bit veto, stash contract, grid sizing + bit-exact top-K, registry. ASan+UBSan, -Werror.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w124_a2_decode_rocket_cpu tests/test_w124_a2_decode_rocket_cpu.cpp)
+        target_include_directories(test_w124_a2_decode_rocket_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w124_a2_decode_rocket_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w124_a2_decode_rocket_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w124_a2_decode_rocket_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w124_a2_decode_rocket_cpu COMMAND test_w124_a2_decode_rocket_cpu)
+
         add_executable(test_w123_e_b4_reuse_and_grid_cpu tests/test_w123_e_b4_reuse_and_grid_cpu.cpp)
         target_include_directories(test_w123_e_b4_reuse_and_grid_cpu PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
@@ -3012,6 +3020,14 @@ if(BUILD_TESTING)
     # simulation, real w110c/w111 admission rules) + 5L Repo-KV Slab HTTP wiring (gate, 405, KILL-1/3,
     # round trip, /health summary). ASan+UBSan, -Werror.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w124_a1_b4_prefill_turbo_cpu tests/test_w124_a1_b4_prefill_turbo_cpu.cpp)
+        target_include_directories(test_w124_a1_b4_prefill_turbo_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w124_a1_b4_prefill_turbo_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w124_a1_b4_prefill_turbo_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w124_a1_b4_prefill_turbo_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w124_a1_b4_prefill_turbo_cpu COMMAND test_w124_a1_b4_prefill_turbo_cpu)
+
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)
         target_include_directories(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE

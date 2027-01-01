@@ -159,8 +159,9 @@ enum class B4SpillGraphReject : uint8_t {
     CpuIdxFallback = 11,  // packet fails w117::b4_spill_gpu_idx_packet_ok (CPU fallback)
     Pro7WouldDispatch = 12, // actual remote dispatch for this packet (M<=4 row above crossover)
     BadM = 13,            // M out of range
+    VerifyGate = 14,      // spill packet eligible but a downstream verify guard vetoed capture
 };
-inline constexpr int kB4SpillGraphRejectCount = 14;
+inline constexpr int kB4SpillGraphRejectCount = 15;
 // Mirrors NemoChonkEngine::MAX_BATCH_SLOTS (= 8): the in-body W117 packet check uses
 // std::min(max_batch_slots_, MAX_BATCH_SLOTS) (E 43056).
 inline constexpr int kB4SpillGraphMaxSlots = 8;
@@ -168,6 +169,7 @@ inline constexpr const char* kB4SpillGraphRejectStr[kB4SpillGraphRejectCount] = 
     "none", "disabled", "not_spilled", "hot_tier_active", "audit_dumper", "slab_mode",
     "not_disjoint_pkt", "mapped_ptr_null", "cpu_mqa_runtime", "gpu_idx_disabled",
     "stride_mismatch", "cpu_idx_fallback", "pro7_would_dispatch", "bad_m",
+    "verify_gate",
 };
 
 struct B4SpillGraphEligibilityInput {

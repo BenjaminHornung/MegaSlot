@@ -1,4 +1,5 @@
 #pragma once
+#include "nemochonk_w124_b4_prefill_turbo.hpp"
 
 #include "overthink_penalty.hpp"
 #include "env_compat.hpp"
@@ -10588,6 +10589,8 @@ public:
         int mailbox_resume_watermark = 16;
         bool studio_mode = false;
         bool b4_studio_turbo = false; // Wave-86 T3: canonical slot order, all_greedy, Batch-MTP
+        bool prefill_superbatch = false;
+        int interleave_tokens = 0;
         bool batch_shared_cow_prefix = false; // Wave-97 T4: B=2..4 Shared CoW Prefix Tree
         bool batch_hugepage_and_unlock = false; // Wave-99: shared-LoRA, per-slot grammar, spill guard
         bool b4_persistent_batch = false; // Wave-107 T1: per-slot persistent_mode in B=4
@@ -10947,6 +10950,7 @@ private:
         bool greedy = true;
         uint64_t rng = 0;
         bool prefill_done = false;
+        w124::Prefill prefill;
         double prefill_ms = 0.0;
         double coalesce_wait_ms = 0.0;
         double queue_ms = 0.0;
@@ -11156,7 +11160,7 @@ private:
             return;
         }
         ActiveSlot& s = *ptr;
-        const bool was_prefilled = s.prefill_done;
+        const bool was_prefilled = s.prefill_done || s.prefill.total > 0;
         HeteroFinishInfo fi;
         fi.finish_reason = (reason && reason[0]) ? reason : "stop";
         fi.error = error;
@@ -11644,13 +11648,59 @@ private:
             finalize_slot(slot, "stop", true, false, "prompt invalid for slot prefill");
             return true;
         }
-        s.prefill_start_tp = Clock::now();
-        if (s.req.live_monitor && s.req.live_turn_seq > 0) {
-            s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, 0);
+        auto& p = s.prefill;
+        if (!p.total) {
+            s.prefill_start_tp = Clock::now();
+            if (s.req.live_monitor && s.req.live_turn_seq > 0)
+                s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, 0);
         }
         select_prefill_lora(s); // W110-C: prefill this slot under its own cartridge
         try {
-            if constexpr (requires { backend_.slot_prefix_enabled(); }) {
+            if constexpr (requires { backend_.slot_prefill_resumable(); }) {
+                if (opt_.prefill_superbatch || opt_.interleave_tokens) {
+                    const auto* ids = s.req.prompt.data();
+                    const bool cache = slot_cache_enabled() && backend_.slot_prefill_cacheable();
+                    if (!p.total) {
+                        p.total = n - 1;
+                        p.turbo = opt_.prefill_superbatch;
+                        p.skip = w124::skip_v4(s.req.effort_plan.effective_effort == "none",
+                                               s.persistent_enabled || s.req.params.persistent_mode);
+                        if (p.turbo) notify_slot_v4_skip(slot, p.skip);
+                        if (cache) {
+                            p.restored = p.cursor = backend_.restore_longest_prefix_into_slot(
+                                slot, ids, p.total, 0, p.cache_tag());
+                            if (p.restored) {
+                                s.mailbox->cached_tokens.store(p.restored);
+                                s.cow_prefix_hit = p.restored;
+                                if (s.req.live_monitor && s.req.live_turn_seq)
+                                    s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, p.restored, 0, true);
+                            }
+                        }
+                    }
+                    const bool slice = opt_.interleave_tokens && !scheduler_.decoding_slots().empty() &&
+                                       backend_.slot_prefill_resumable();
+                    const int before = p.cursor;
+                    const auto result = w124::advance(p, slice, opt_.interleave_tokens,
+                        [&] { return stop_.load() || s.mailbox->abort_requested() || s.mailbox->stop_requested(); },
+                        [&](int start, int end) { backend_.prefill_slot_range(slot, ids, start, end, &p); },
+                        [&] {
+                            if (cache)
+                                backend_.checkpoint_slot_prefix(slot, ids, p.aligned(), p.restored,
+                                                                p.cache_tag(), std::move(p.aligned_state));
+                        });
+                    if (slice && p.cursor > before) ++w124::stats.slices;
+                    if (result == w124::Result::Cancelled) {
+                        finalize_slot(slot, "stop", stop_.load() || s.mailbox->abort_requested(),
+                                      false, "cancelled during prefill");
+                        return true;
+                    }
+                    if (result == w124::Result::Yield) {
+                        ++w124::stats.yields;
+                        return true;
+                    }
+                } else if (slot_cache_enabled()) prefill_range(slot, try_slot_prefix(slot, 0), n - 1);
+                else backend_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
+            } else if constexpr (requires { backend_.slot_prefix_enabled(); }) {
                 if (slot_cache_enabled()) prefill_range(slot, try_slot_prefix(slot, 0), n - 1);
                 else backend_.prefill_into_slot(slot, s.req.prompt.data(), n - 1);
             } else {
@@ -12806,6 +12856,7 @@ private:
                     const int dk_r = std::max(0, draft_res.draft_k[b]);
                     if (slot_max_k[static_cast<size_t>(b)] > 0) {
                         const int n_acc = std::clamp(v_res.n_accepted[b], 0, dk_r);
+                        w124::stats.verify(dk_r, n_acc);
                         s.spec_steps += 1;
                         s.spec_verified += static_cast<uint64_t>(dk_r);
                         s.spec_accepted += static_cast<uint64_t>(n_acc);
@@ -13342,13 +13393,14 @@ private:
                 if (stop_.load(std::memory_order_acquire)) break;
                 // W110-C / W112-A: mixed resident cohorts disable shared-prefix CoW ONLY when
                 // prefilling slots actually use divergent adapters (homogeneous cohorts keep CoW!).
-                if (opt_.batch_shared_cow_prefix &&
+                // A CoW plan owns whole ranges and cannot resume a partially filled slot.
+                if (!opt_.interleave_tokens && !opt_.prefill_superbatch && opt_.batch_shared_cow_prefix &&
                     (!opt_.mixed_resident_lora || prefilling_slots_homogeneous_lora())) {
                     while (!stop_.load(std::memory_order_acquire) && process_prefill_batch_cow()) {
                         progress = true;
                     }
                 }
-                if (should_drain_all_prefills()) {
+                if (!opt_.interleave_tokens && should_drain_all_prefills()) {
                     while (!stop_.load(std::memory_order_acquire) && process_one_prefill()) {
                         progress = true;
                     }

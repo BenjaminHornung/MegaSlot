@@ -2662,7 +2662,8 @@ void launch_exl3_multi_linear_f32(
         const int wave_kg_cap   = (k_blocks >= 4 && base_ctas * (k_blocks / 2) >= 288)
             ? (k_blocks / 2) : 32;
         const bool no_overshoot = (env_multi_target <= 0 && fused_reduce && base_ctas >= 24 && k_blocks >= 12);
-        const bool use_hip_dot2 = (exl3_hip_mmode() > 0 && M >= 2 && M <= 8);
+        const bool use_hip_dot2 = hf::exl3_dot2_m16::use_hip_dot2_for_m(
+            exl3_hip_mmode(), M, exl3_trellis_verify_dot2_m16_enabled());
         const size_t smem_cap   = exl3_splitk_lds_smem_cap(M, use_hip_dot2);
         // W74 Track B: Opt-in NEFON_EXL3_MULTI_KG2 for GDP 4-out (cum_blk128==144, 4-bit):
         //   0 = legacy (k_grid=4, 576 CTAs = 1.50 waves)
@@ -2687,7 +2688,9 @@ void launch_exl3_multi_linear_f32(
             if ((args.out_n[i] & 127) != 0) { all_n_128 = false; break; }
         }
         const bool gdp_kg_eligible =
-            fused_reduce && env_multi_target <= 0 && env_multi_kg2 > 0 && M <= 8 &&
+            fused_reduce && env_multi_target <= 0 && env_multi_kg2 > 0 &&
+            (M <= hf::exl3_dot2_m16::kLegacyMaxM ||
+             (use_hip_dot2 && size_t(M) * args.K <= smem_cap)) &&
             cum_blk128 == 144 && all_n_128 && (k_blocks % 2) == 0;
         const int w86_mode = exl3_multi_w86_opt_mode();
         const bool gdp_w86_kg8_eligible =

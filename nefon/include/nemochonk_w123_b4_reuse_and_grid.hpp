@@ -250,6 +250,8 @@ struct B4ActiveLenGridInput {
     int      topk             = 2048;
     size_t   scores_buf_bytes = 0;
     int      m_now            = 1;
+    int      pcie_min_ctas    = 0;
+    bool     idx_is_vram      = false;
 };
 
 // max_seq_cap handed to the partitioner / dense fallback.
@@ -258,7 +260,9 @@ struct B4ActiveLenGridInput {
 [[nodiscard]] constexpr int b4_active_len_seq_cap(const B4ActiveLenGridInput& in) noexcept {
     if (!in.enabled || in.slot_cap <= 0 || in.scan_len <= 0) return in.slot_cap;
     const int64_t align     = in.topk > 0 ? in.topk : 1;
-    const int64_t floor_cap = static_cast<int64_t>(kB4ActiveLenMinPartitions) * align;
+    const int floor_p = in.idx_is_vram ? kB4ActiveLenMinPartitions :
+        std::clamp(in.pcie_min_ctas, kB4ActiveLenMinPartitions, kStreamIndexMaxDecodeP);
+    const int64_t floor_cap = static_cast<int64_t>(floor_p) * align;
     int64_t cap = ((static_cast<int64_t>(in.scan_len) + align - 1) / align) * align;
     cap = std::max(cap, floor_cap);
     cap = std::min(cap, static_cast<int64_t>(in.slot_cap));
