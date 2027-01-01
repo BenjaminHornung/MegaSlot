@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "nemochonk_repo_kv_slab_5l.hpp"
+#include "nemochonk_pro7_ipc_client.hpp"
 
 #include <atomic>
 #include <charconv>
@@ -57,6 +58,7 @@ inline constexpr std::string_view http_status_text(int s) noexcept {
         case 405: return "Method Not Allowed";
         case 409: return "Conflict";
         case 413: return "Payload Too Large";
+        case 503: return "Service Unavailable";
         default:  return "";
     }
 }
@@ -135,12 +137,16 @@ inline std::string error_body(std::string_view error, const char* kill, int stat
 // ---- the bridge -------------------------------------------------------------
 class RepoKvSlab5lHttpBridge {
 public:
+    RepoKvSlab5lHttpBridge() = default; // standalone host registry
+    explicit RepoKvSlab5lHttpBridge(pro7_ipc::Pro7IpcClient* client) : client_(client) {}
+
     void configure(bool enabled, uint64_t default_repo_tokens = kTokens2m,
                    uint64_t budget_bytes = SharedSlabRegistry::default_budget_bytes()) {
         std::lock_guard<std::mutex> lk(mu_);
         enabled_.store(enabled, std::memory_order_release);
         default_repo_tokens_ = default_repo_tokens;
         registry_ = SharedSlabRegistry(budget_bytes);
+        budget_ = budget_bytes;
         mounts_ = 0u; rejects_ = 0u; tombstones_ = 0u; compactions_ = 0u; budget_rejects_ = 0u;
     }
 
@@ -202,6 +208,13 @@ public:
         if (req.body.size() > kMaxJsonBodyBytes) return make_response(413, error_body("body_too_large", nullptr, 413));
 
         std::lock_guard<std::mutex> lk(mu_);
+        sync_residency();
+        if (client_ && !client_->supports_repo_slab_5l()) return unavailable();
+        if (client_ && route != "mount") {
+            uint64_t id = 0;
+            if (json_u64(req.body, "slab_id", id) && (!id || id != meta_.slab_id))
+                return make_response(404, error_body("unknown_slab", nullptr, 404));
+        }
         if (route == "mount")    return handle_mount(req.body);
         if (route == "acquire")  return handle_acquire(req.body);
         if (route == "release")  return handle_release(req.body);
@@ -210,8 +223,34 @@ public:
     }
 
 private:
+    // Disconnect discards the client's generation even if the next sidecar has the same caps.
+    void sync_residency() {
+        if (!client_) return;
+        const auto current = client_->repo_slab_5l_meta(&capacity_);
+        if (!meta_.slab_id) return;
+        if (current.slab_id != meta_.slab_id || current.generation != meta_.generation) {
+            registry_ = SharedSlabRegistry(budget_);
+            meta_ = {};
+        } else {
+            meta_ = current;
+        }
+    }
+
+    HttpResponse unavailable() {
+        ++rejects_;
+        return make_response(503, error_body("repo_slab_5l_unavailable", nullptr, 503));
+    }
+
+    bool publish_overlay() {
+        if (!client_) return true;
+        const auto& t = registry_.slab(meta_.slab_id)->tomb;
+        return client_->set_repo_slab_overlay(meta_.slab_id, meta_.generation, t.overlay(),
+            t.n_spans(), t.rebase_epoch() != 0, registry_.slot_holds(meta_.slab_id, 0));
+    }
+
     std::optional<HttpResponse> handle_status() {
         std::lock_guard<std::mutex> lk(mu_);
+        sync_residency();
         const Hbm2Plan p = plan_hbm2_contract_5l_shared(default_repo_tokens_);
         std::string slabs = "[";
         for (size_t i = 0u; i < SharedSlabRegistry::kMaxSlabs; ++i) {
@@ -227,6 +266,13 @@ private:
         slabs += "]";
         std::string b = "{";
         b += js_str("schema", kSchemaTag) + "," + js_bool("enabled", true);
+        if (client_) {
+            b += "," + js_bool("sidecar_capable", client_->supports_repo_slab_5l());
+            b += "," + js_u64("generation", meta_.generation);
+            b += "," + js_u64("capacity_tokens", capacity_);
+            b += "," + js_u64("valid_layers_mask", meta_.valid_layers_mask);
+            b += "," + js_u64("query_layers_mask", client_->repo_slab_5l_query_active());
+        }
         b += "," + js_str("mode", kMode) + "," + js_str("layers", kLayers) + "," + js_u64("layer_mask", kLayerMask5L);
         b += "," + js_u64("default_repo_tokens", default_repo_tokens_);
         b += "," + js_u64("slab_bytes_500k", kBytesAt500k) + "," + js_u64("slab_bytes_2m", kBytesAt2m);
@@ -275,7 +321,10 @@ private:
         Hbm2PlanInput pin{};
         pin.repo_tokens = r.repo_tokens;
         const uint64_t tail_bytes = bytes_5l_cacheline(kPrivateTailTokensPerSlot) * kBatchB4;
-        const MountResult m = registry_.mount(r, tail_bytes);
+        // The sidecar has one physical slab and reserves ID zero for Clear.
+        if (client_ && registry_.live_slabs() && registry_.find(r.fingerprint) < 0)
+            return make_response(409, error_body("repo_slab_5l_busy", nullptr, 409));
+        const MountResult m = registry_.mount(r, tail_bytes, client_ != nullptr);
         if (m.status == MountStatus::RejectBudgetOom) {
             ++budget_rejects_; ++rejects_;
             return make_response(409, error_body("hbm2_budget_oom", "KILL-3", 409));
@@ -284,10 +333,17 @@ private:
             ++rejects_;
             return make_response(400, error_body(std::string(mount_status_name(m.status)), nullptr, 400));
         }
+        if (client_ && !m.reused_shared &&
+            !client_->mount_repo_slab_5l(r.repo_tokens, m.slab_id, meta_)) {
+            registry_ = SharedSlabRegistry(budget_);
+            return unavailable();
+        }
+        if (client_ && m.reused_shared && !publish_overlay()) return unavailable();
         ++mounts_;
         const Hbm2Plan p = plan_hbm2(pin);
         std::string b = "{" + js_str("schema", kSchemaTag) + "," + js_str("status", "mounted");
         b += "," + js_u64("slab_id", static_cast<uint64_t>(m.slab_id)) + "," + js_bool("reused_shared", m.reused_shared);
+        if (client_) b += "," + js_u64("generation", meta_.generation);
         b += "," + js_u64("repo_tokens", r.repo_tokens) + "," + js_u64("slab_bytes", bytes_5l_cacheline(r.repo_tokens));
         b += "," + js_u64("cards", static_cast<uint64_t>(registry_.slab(m.slab_id)->cards.size()));
         b += "," + js_bool("zero_copy", m.reused_shared) + "," + js_bool("fits_pro7_arena", p.fits_alloc) + "}";
@@ -301,6 +357,7 @@ private:
         if (!s || !s->live) return make_response(404, error_body("unknown_slab", nullptr, 404));
         if (slot >= SharedSlab::kMaxSlots) return make_response(400, error_body("invalid_field", nullptr, 400));
         const bool ok = registry_.acquire(static_cast<int32_t>(id), static_cast<uint32_t>(slot));
+        if (!publish_overlay()) return unavailable();
         std::string b = "{" + js_str("schema", kSchemaTag) + "," + js_bool("acquired", ok) +
                         "," + js_u64("slab_id", id) + "," + js_u64("slot", slot) +
                         "," + js_u64("refcount", registry_.refcount(static_cast<int32_t>(id))) + "}";
@@ -315,7 +372,12 @@ private:
         if (!s || !s->live) return make_response(404, error_body("unknown_slab", nullptr, 404));
         (void)json_bool(body, "all_slots", all);
         bool freed = false;
-        if (all) {
+        if (client_ && (all || (registry_.refcount(id) == 1 && json_u64(body, "slot", slot) &&
+                                slot < SharedSlab::kMaxSlots && registry_.slot_holds(id, slot)))) {
+            if (!client_->mount_repo_slab_5l(0, id, meta_, ps::Pro7RepoSlabOp::Clear)) return unavailable();
+            registry_ = SharedSlabRegistry(budget_);
+            freed = true;
+        } else if (all) {
             for (uint32_t sl = 0u; sl < SharedSlab::kMaxSlots; ++sl) {
                 if (registry_.slot_holds(static_cast<int32_t>(id), sl)) freed = registry_.release(static_cast<int32_t>(id), sl) || freed;
             }
@@ -326,6 +388,7 @@ private:
             }
             freed = registry_.release(static_cast<int32_t>(id), static_cast<uint32_t>(slot));
         }
+        if (!freed && !publish_overlay()) return unavailable();
         std::string b = "{" + js_str("schema", kSchemaTag) + "," + js_bool("released", true) + "," + js_bool("freed", freed) +
                         "," + js_u64("slab_id", id) + "," + js_u64("refcount", registry_.refcount(static_cast<int32_t>(id))) + "}";
         return make_response(200, std::move(b));
@@ -337,8 +400,10 @@ private:
         const SharedSlab* sl = registry_.slab(static_cast<int32_t>(id));
         if (!sl || !sl->live) return make_response(404, error_body("unknown_slab", nullptr, 404));
         if (!json_u64(body, "start_tok", s) || !json_u64(body, "end_tok", e)) return make_response(400, error_body("invalid_field", nullptr, 400));
+        if (s > UINT32_MAX || e > UINT32_MAX) return make_response(400, error_body("invalid_field", nullptr, 400));
         const TombstoneInsertResult r = registry_.tombstone(static_cast<int32_t>(id), static_cast<uint32_t>(s), static_cast<uint32_t>(e));
         if (!r.ok) return make_response(400, error_body(r.reject, nullptr, 400));
+        if (!publish_overlay()) return unavailable();
         ++tombstones_;
         if (r.compacted) ++compactions_;
         const SharedSlab* s2 = registry_.slab(static_cast<int32_t>(id));
@@ -356,6 +421,7 @@ private:
         const SharedSlab* s = registry_.slab(static_cast<int32_t>(id));
         if (!s || !s->live) return make_response(404, error_body("unknown_slab", nullptr, 404));
         const CompactionResult c = registry_.slab_mutable(static_cast<int32_t>(id))->tomb.compact("manual");
+        if (!publish_overlay()) return unavailable();
         if (c.triggered) ++compactions_;
         std::string b = "{" + js_str("schema", kSchemaTag) + "," + js_bool("triggered", c.triggered) +
                         "," + js_u64("slab_id", id) + "," + js_u64("dead_tokens_before", c.dead_tokens_before) +
@@ -365,6 +431,10 @@ private:
     }
 
     std::mutex mu_;
+    pro7_ipc::Pro7IpcClient* client_ = nullptr;
+    ps::Pro7RepoSlabMeta meta_{};
+    uint32_t capacity_ = 0;
+    uint64_t budget_ = SharedSlabRegistry::default_budget_bytes();
     std::atomic<bool> enabled_{false};
     uint64_t default_repo_tokens_ = kTokens2m;
     SharedSlabRegistry registry_{SharedSlabRegistry::default_budget_bytes()};

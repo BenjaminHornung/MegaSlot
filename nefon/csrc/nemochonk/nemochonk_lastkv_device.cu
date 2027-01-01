@@ -6,8 +6,7 @@
 //   Y[rows,256] f32 = X[rows,256] f32 x B[256,256] BF16 ([k][n])
 // Unrotated basis in and out; EDEN rotation/unrotation stays inside the K4V2 MQA kernel.
 // Graph-safe: stream param, no sync, zero heap. Opt-in via NEFON_LASTKV_DEVICE_ENABLE=1 (default
-// off); the launcher is only called from NemoChonkEngine init (self-check) and, once Wave-121
-// lifts the routing gate, from run_mixer consumer layers.
+// off). Eager consumer routing also requires NEFON_LASTKV_ROUTING_ENABLE.
 //
 // Offline ISA verification (no GPU execution; see scratch/w120_rocket report for the census):
 //   compiled with the exact production gfx1100 FLAGS from builds/megaslot-w67/build.ninja
@@ -16,6 +15,20 @@
 // ============================================================================
 
 #include "nemochonk_lastkv_device.cuh"
+
+#if NEFON_LASTKV_DEVICE_HAS_GPU
+// Write both row lengths by value so no async copy borrows a host stack address.
+namespace hf::nemochonk::lastkv {
+__global__ void lastkv_lengths_kernel(int32_t* lengths, int local, int far) {
+    lengths[0] = local;
+    lengths[1] = far;
+}
+void launch_lastkv_lengths(int32_t* lengths, int local, int far, LastkvDeviceStream_t stream) {
+    lastkv_lengths_kernel<<<1, 1, 0, stream>>>(lengths, local, far);
+}
+}
+
+#endif
 
 #if defined(__HIP_PLATFORM_AMD__)
 

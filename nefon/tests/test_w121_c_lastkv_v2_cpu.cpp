@@ -173,9 +173,11 @@ static void check_loader() {
 static void check_trained() {
     Fixture f;
     f.step0 = "false"; f.entry = trained_entry; f.alpha = 0.25f; f.bias = -0.5f;
+    CHECK(rejected(f.build()));
+    f.alpha = 0.f;
     const auto a = load_bytes(f.build());
     CHECK(a->contract_version == 2 && !a->step0_identity);
-    CHECK(a->layers[0].alpha_logit == 0.25f && a->layers[6].far_lse_bias[15] == -0.5f);
+    CHECK(a->layers[0].alpha_logit == 0.f && a->layers[6].far_lse_bias[15] == -0.5f);
     CHECK(a->layers[1].m_idx[3 * 128 + 7] == trained_entry(1, 'i', 3, 7));
     CHECK(a->layers[1].m_k[3 * 256 + 7] == trained_entry(1, 'k', 3, 7));
     CHECK(a->layers[1].m_v[3 * 256 + 7] == trained_entry(1, 'v', 3, 7));
@@ -484,7 +486,7 @@ static void check_lse_export() {
 // 5. Device buffer, launcher contract, /health, registry
 // ---------------------------------------------------------------------------
 static void check_buffer() {
-    for (auto [mode, total] : {std::pair{lk::Mode::two, 2301952ull}, {lk::Mode::one, 2596864ull}}) {
+    for (auto [mode, total] : {std::pair{lk::Mode::two, 2326528ull}, {lk::Mode::one, 2621440ull}}) {
         const auto mb = lk::matrix_buffer_v2(mode);
         CHECK(mb.total_bytes == total && total <= 2621440ull);
         uint64_t next = mb.core.matrix_bytes;
@@ -495,7 +497,7 @@ static void check_buffer() {
         }
         CHECK(mb.matrix_bytes == next && mb.q_proj_offset == next);
         CHECK(mb.o_proj_offset == next + 262144 && mb.idx_proj_offset == next + 524288);
-        CHECK(mb.idx_proj_offset + 8192 == total);
+        CHECK(mb.idx_proj_offset + 32768 == total);
         const auto v1 = lk::matrix_buffer_v2(mode, 1);
         CHECK(v1.total_bytes == lk::device_buffer_bytes(mode) && v1.idx_proj_offset == lk::kNoOffset);
         // M_idx leaves the hot-tier plan alone.
@@ -503,8 +505,7 @@ static void check_buffer() {
         CHECK(lk::compact_layout(mode, cap).total_bytes == v2::compact_layout_solo(lk::contract_mode(mode)).total_bytes);
         for (uint32_t q = 0; q < 8; ++q) CHECK(int(v2::donor_of(lk::contract_mode(mode), q)) == lk::donor(mode, int(q)));
     }
-    // 4 indexer heads: the contract's 16-row scratch stops at M = 4.
-    CHECK(lk::idx_rows_fit_scratch(4, lk::kIdxHeads) && !lk::idx_rows_fit_scratch(5, lk::kIdxHeads));
+    CHECK(lk::idx_rows_fit_scratch(16, lk::kIdxHeads) && !lk::idx_rows_fit_scratch(17, lk::kIdxHeads));
     CHECK(lk::idx_rows_fit_scratch(16, 1) && !lk::idx_rows_fit_scratch(0, 4) && !lk::idx_rows_fit_scratch(1, 0));
 }
 
@@ -532,7 +533,7 @@ static void check_health() {
     CHECK(h.at("contract_version") == 2 && h.at("contract_version_supported") == 2 && h.at("mode") == "8to1l");
     for (auto k : {"has_m_idx", "lse_export_ready", "causal_split_ready", "merge_self_check_pass",
                    "device_active", "routing_active", "reclaim_enabled"}) CHECK(h.at(k) == false);
-    CHECK(h.at("step0_identity") == true && h.at("s_recent") == 5120 && h.at("device_bytes_planned") == 2596864);
+    CHECK(h.at("step0_identity") == true && h.at("s_recent") == 5120 && h.at("device_bytes_planned") == 2621440);
     lk::DeviceState s;
     s.device_active = s.self_check_run = s.self_check_pass = true;
     s.has_m_idx = s.merge_self_check_pass = s.lse_export_ready = s.causal_split_ready = true;
@@ -541,7 +542,7 @@ static void check_health() {
     for (auto k : {"has_m_idx", "lse_export_ready", "causal_split_ready", "merge_self_check_pass", "device_active"})
         CHECK(h.at(k) == true);
     // Ready building blocks never claim routing: every path stays gated with a reason.
-    CHECK(h.at("routing_active") == false && h.at("device_bytes") == 2596864);
+    CHECK(h.at("routing_active") == false && h.at("device_bytes") == 2621440);
     CHECK(h.at("supported_paths").empty() && h.at("gated_paths").size() == lk::routing_paths().size());
     for (const auto& e : h.at("gated_paths")) CHECK(e.at("reason").get<std::string>().size() > 20);
     const auto g = lk::can_enable_lastkv_device(true, true, a.get(), {16, 256, 8, true});

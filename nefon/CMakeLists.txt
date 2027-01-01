@@ -2387,6 +2387,18 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w121_c_lastkv_v2_cpu COMMAND test_w121_c_lastkv_v2_cpu)
 
+    add_executable(test_w122b_b_lastkv_v21_routing_cpu tests/test_w122b_b_lastkv_v21_routing_cpu.cpp)
+    target_include_directories(test_w122b_b_lastkv_v21_routing_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w122b_b_lastkv_v21_routing_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w122b_b_lastkv_v21_routing_cpu PRIVATE
+            -UNDEBUG -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w122b_b_lastkv_v21_routing_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w122b_b_lastkv_v21_routing_cpu COMMAND test_w122b_b_lastkv_v21_routing_cpu)
+
     add_executable(test_w121_a_fastloop_m8_graph_cpu tests/test_w121_a_fastloop_m8_graph_cpu.cpp)
     target_include_directories(test_w121_a_fastloop_m8_graph_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -2850,6 +2862,16 @@ if(BUILD_TESTING)
     target_compile_features(test_w119b_a_pro7_prefix_skip_cpu PRIVATE cxx_std_20)
     add_test(NAME test_w119b_a_pro7_prefix_skip_cpu COMMAND test_w119b_a_pro7_prefix_skip_cpu)
 
+    add_executable(test_w122b_a_prefix_skip_lazy_compat_cpu tests/test_w122b_a_prefix_skip_lazy_compat_cpu.cpp)
+    target_include_directories(test_w122b_a_prefix_skip_lazy_compat_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
+    target_compile_features(test_w122b_a_prefix_skip_lazy_compat_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w122b_a_prefix_skip_lazy_compat_cpu PRIVATE -Wall -Wextra -Werror
+        -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -gdwarf-4)
+    target_link_options(test_w122b_a_prefix_skip_lazy_compat_cpu PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_w122b_a_prefix_skip_lazy_compat_cpu PRIVATE Threads::Threads rt)
+    add_test(NAME test_w122b_a_prefix_skip_lazy_compat_cpu COMMAND test_w122b_a_prefix_skip_lazy_compat_cpu)
+
     # CPU-only ASan+UBSan -Werror: Wave-120 Track B (HTTP reset_before_prefill deferral into
     # eval_prefill_impl for W119b-A + stage_d2h split telemetry + SIGUSR1 live-deadlock stack dump).
     # Includes nemochonk_http_server.hpp, so it needs the HIP compat shim and the HIP headers (host-only).
@@ -2950,6 +2972,15 @@ if(BUILD_TESTING)
         target_link_options(test_w120_c_slot0_and_5l_http_cpu PRIVATE -fsanitize=address,undefined)
         target_link_libraries(test_w120_c_slot0_and_5l_http_cpu PRIVATE Threads::Threads)
         add_test(NAME test_w120_c_slot0_and_5l_http_cpu COMMAND test_w120_c_slot0_and_5l_http_cpu)
+
+        add_executable(test_w122b_c_5l_client_e2e_cpu tests/test_w122b_c_5l_client_e2e_cpu.cpp)
+        target_include_directories(test_w122b_c_5l_client_e2e_cpu PRIVATE include pro7_sidecar third_party)
+        target_compile_features(test_w122b_c_5l_client_e2e_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w122b_c_5l_client_e2e_cpu PRIVATE -Wall -Wextra -Werror
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w122b_c_5l_client_e2e_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w122b_c_5l_client_e2e_cpu PRIVATE Threads::Threads rt)
+        add_test(NAME test_w122b_c_5l_client_e2e_cpu COMMAND test_w122b_c_5l_client_e2e_cpu)
     endif()
 
     # CPU-only: Wave-117 Track C XTX/host 432K Pro VII phase profiler, append routing, zero-copy O/LSE.

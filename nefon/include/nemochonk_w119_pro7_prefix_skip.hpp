@@ -33,6 +33,17 @@ struct ResidentPrefix {
 
     void invalidate() noexcept { chain.clear(); }
 
+    void clamp_to(uint32_t new_len) noexcept {
+        if (!new_len || owner != 0) invalidate();
+        else if (chain.size() > new_len / block) chain.resize(new_len / block);
+    }
+
+    // A logical lazy frontier is not an acknowledgement from the sidecar.
+    template<class Client, class Rows>
+    static bool ready_for_restore(Client& client, const Rows& rows) noexcept {
+        return client.flush_lazy_truncates() && client.solo_prefix_ready(rows);
+    }
+
     template<class ChainStep>
     void stage(uint32_t slot, uint64_t epoch, Hash128 seed,
                std::span<const int64_t> tokens, bool from_zero, ChainStep step) {

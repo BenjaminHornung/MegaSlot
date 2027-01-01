@@ -215,6 +215,7 @@ inline std::unique_ptr<Adapter> load(const char* path) {
                 std::array<float, 17> controls{};
                 tensor(prefix + "alpha_logit", "F32", {1}, controls.data(), 4);
                 tensor(prefix + "far_lse_bias", "F32", {16}, controls.data() + 1, 64);
+                require(!v2 || controls[0] == 0.f, "v2 alpha_logit is reserved");
                 for (auto v : controls)
                     require(step0 ? std::bit_cast<uint32_t>(v) == 0 : std::isfinite(v), "invalid control");
                 a->layers[q].alpha_logit = controls[0];

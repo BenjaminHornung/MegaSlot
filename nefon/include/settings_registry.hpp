@@ -182,12 +182,14 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_LASTKV_DEVICE_ENABLE", "0",
                         "Wave-120 Track A: opt-in LastKV device adapter upload + gfx1100 projection kernel "
                         "self-check at init (default 0 = zero device allocation, zero kernel launch, zero "
-                        "hot-VRAM change). Requires NEFON_LASTKV_ADAPTER_PATH; donor-KV routing stays gated "
-                        "(see /health.lastkv.supported_paths)"),
+                        "hot-VRAM change). Requires NEFON_LASTKV_ADAPTER_PATH"),
+        detail::mk_bool("NEFON_LASTKV_ROUTING_ENABLE", "0",
+                        "LastKV v2.1 eager hot K4V2 decode on 8L storage (solo or disjoint slots). "
+                        "Requires DEVICE_ENABLE and passed device probes. Disables decode graphs."),
         detail::mk_bool("NEFON_LASTKV_RECLAIM", "0",
                         "Wave-120 Track A: opt-in XTX hot-VRAM capacity reclaim (32,768 -> 115,112/224,905 "
                         "slot_hot_cap). Refused until the compact per-layer hot layout is wired across every "
-                        "hot-tier reader/writer (Wave-122); default 0"),
+                        "hot-tier reader/writer (Phase 2); default 0"),
         detail::mk_str("NEFON_MTP_LEND_PATH", "", nullptr,
                        "Wave-108: optional path to lend_dsa_mtp_v1 safetensors overlay (default empty = off; "
                        "zero-copy verified against donor qo in Core v7.5-S/v8)"),

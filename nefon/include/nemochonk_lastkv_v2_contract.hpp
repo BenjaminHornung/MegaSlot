@@ -45,6 +45,8 @@ inline constexpr std::uint32_t kLocalWindowRows = 1024u + 2u * 2048u;
 inline constexpr std::uint32_t kMtpBlockMax   = 8u;
 // Engine `lastkv_project_kernel` scratch geometry.
 inline constexpr std::uint32_t kMaxM          = 16u;
+// Indexer query heads of the engine indexer (`[M, 4, 128]`, one block per MTP row).
+inline constexpr std::uint32_t kIdxHeads      = 4u;
 
 // ---------------------------------------------------------------------------
 // 2. Device buffer: BF16 matrices + FP32 activation scratch, ONE allocation
@@ -56,8 +58,11 @@ inline constexpr std::uint64_t kMkMvBytesPerConsumer = 2ull * kHeadDim * kHeadDi
 inline constexpr std::uint64_t kIdxBytesPerConsumer  = 1ull * kIdxDim * kIdxDim * 2ull;
 // FP32 projection scratch: 2 * kMaxM * kQHeads * kHeadDim * 4 B = 524,288 B.
 inline constexpr std::uint64_t kProjScratchBytes = 2ull * kMaxM * kQHeads * kHeadDim * 4ull;
-// FP32 indexer scratch: kMaxM * kIdxDim * 4 B = 8,192 B.
-inline constexpr std::uint64_t kIdxScratchBytes  = 1ull * kMaxM * kIdxDim * 4ull;
+// FP32 indexer scratch (`v2.1`): kMaxM * kIdxHeads * kIdxDim * 4 B = 2 KiB/token * 16
+// = 32,768 B. The `v2` value (kMaxM * kIdxDim * 4 = 8,192 B) only covered M <= 4 rows
+// of the engine's `[M, 4, 128]` indexer query; M = 5..8 MTP blocks did not fit.
+inline constexpr std::uint64_t kIdxScratchPerTokenBytes = 1ull * kIdxHeads * kIdxDim * 4ull;
+inline constexpr std::uint64_t kIdxScratchBytes  = 1ull * kMaxM * kIdxScratchPerTokenBytes;
 inline constexpr std::uint64_t kV2ScratchBytes  = kProjScratchBytes + kIdxScratchBytes;
 // Post-freeze ceiling: 2.50 MiB.
 inline constexpr std::uint64_t kV2CapBytes = 5ull * 1024ull * 1024ull / 2ull;
@@ -66,12 +71,14 @@ inline constexpr std::uint64_t kEngineReserveMiB = 224ull;
 
 static_assert(kQkRopeHeadDim == 0u);
 static_assert(kSRecent == 5120u && kLocalWindowRows == 5120u);
-static_assert(kMtpBlockMax == 8u && kMaxM == 16u);
+static_assert(kMtpBlockMax == 8u && kMaxM == 16u && kIdxHeads == 4u);
 static_assert(kMkMvBytesPerConsumer == 262144ull);
 static_assert(kIdxBytesPerConsumer == 32768ull);
 static_assert(kProjScratchBytes == 524288ull);
-static_assert(kIdxScratchBytes == 8192ull);
-static_assert(kV2ScratchBytes == 532480ull);
+static_assert(kIdxScratchPerTokenBytes == 2048ull);   // 2 KiB per query row
+static_assert(kIdxScratchBytes == 32768ull);          // 4 heads x 128 x 4 B x 16 rows
+static_assert(kIdxScratchBytes == kIdxBytesPerConsumer);  // one `M_idx` per token block
+static_assert(kV2ScratchBytes == 557056ull);          // 524,288 + 32,768
 static_assert(kV2CapBytes == 2621440ull);
 static_assert(6ull * kIdxBytesPerConsumer == 196608ull);   // 192 KiB, 8to2l
 static_assert(7ull * kIdxBytesPerConsumer == 229376ull);   // 224 KiB, 8to1l
@@ -103,10 +110,10 @@ inline constexpr std::uint64_t device_buffer_bytes(Mode m) noexcept {
          + kV2ScratchBytes;
 }
 
-static_assert(device_buffer_bytes(Mode::to2l) == 2301952ull);  // 2.195 MiB
-static_assert(device_buffer_bytes(Mode::to1l) == 2596864ull);  // 2.477 MiB
+static_assert(device_buffer_bytes(Mode::to2l) == 2326528ull);  // 2.21875 MiB
+static_assert(device_buffer_bytes(Mode::to1l) == 2621440ull);  // exactly the cap
 static_assert(device_buffer_bytes(Mode::to2l) <= kV2CapBytes);
-static_assert(device_buffer_bytes(Mode::to1l) <= kV2CapBytes);
+static_assert(device_buffer_bytes(Mode::to1l) == kV2CapBytes); // 0 B of slack
 static_assert(device_buffer_bytes(Mode::to1l) <= kEngineReserveMiB * 1024ull * 1024ull);
 
 // ---------------------------------------------------------------------------
@@ -269,6 +276,38 @@ static_assert(prefill_split(4096u, 4300u).far_count == 0u);
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Dual `[SIM]` tolerance of the two-branch merge (`v2.1`)
+// ---------------------------------------------------------------------------
+
+// The merge above is FP64-exact. The residual comes from the **FP32 export of the two
+// branch LSEs** (contract `pro7_ipc_protocol.hpp:107`): `dO/dlse = w_l w_d (O_l - O_d)`
+// with `w_l w_d <= 1/4`, so an LSE of magnitude `|LSE|` contributes at most
+// `0.5 * |O_l - O_d| * halfulp_f32(|LSE|)`. Hence the tolerance is NOT flat:
+//   |logit| <= 8  -> 1e-6  (measured 2.09e-07, W121-C 2.15e-07), diffuse regime
+//   |logit| <= 60 -> 2e-6  (measured 1.84e-06, W121-C 1.49e-06), |LSE| ~ 60,
+//                            where one half-ulp is already 1.91e-06
+inline constexpr float kMergeLogitModerate = 8.0f;
+inline constexpr float kMergeLogitLarge    = 60.0f;
+inline constexpr float kMergeTolModerate   = 1e-6f;
+inline constexpr float kMergeTolLarge      = 2e-6f;
+
+// Certified `max|dO|` budget for a given `max|logit|`; `-1.0f` means "outside the
+// certified regime" (fail closed instead of throwing, like `validate_causal_split`).
+[[nodiscard]] inline constexpr float merge_tolerance(float max_abs_logit) noexcept {
+    if (!(max_abs_logit >= 0.0f)) return -1.0f;               // NaN / negative
+    if (max_abs_logit <= kMergeLogitModerate) return kMergeTolModerate;
+    if (max_abs_logit <= kMergeLogitLarge) return kMergeTolLarge;
+    return -1.0f;
+}
+
+static_assert(merge_tolerance(0.0f) == kMergeTolModerate);
+static_assert(merge_tolerance(kMergeLogitModerate) == kMergeTolModerate);
+static_assert(merge_tolerance(kMergeLogitLarge) == kMergeTolLarge);
+static_assert(merge_tolerance(60.5f) < 0.0f);
+static_assert(merge_tolerance(-1.0f) < 0.0f);
+static_assert(kMergeTolLarge == 2.0f * kMergeTolModerate);
+
+// ---------------------------------------------------------------------------
 // 5. Bit-exact BF16 helpers + `cpu_project_rows` kernel mirror
 // ---------------------------------------------------------------------------
 
@@ -411,5 +450,38 @@ inline constexpr bool step0_identity_accepts(std::string_view step0_identity,
     if (step0_identity == kStep0IdentityFalse) return true;
     return false;
 }
+
+// ---------------------------------------------------------------------------
+// 8. `alpha_logit` is loaded, checked as 0.0, and RESERVED (W121-C `[C]` finding 3)
+// ---------------------------------------------------------------------------
+
+// `v1`'s `ChunkBlendGate` blends the transition chunk `c-1` with `sigmoid(alpha_logit)`.
+// The v2 two-way local/donor partition has **no transition chunk at all**, so there is
+// nothing to blend. Contract:
+//   * `alpha_logit` is STILL loaded and validated: shape `[H_kv = 1]`, FP32, finite,
+//     and exactly `0.0` in the pure hard-split step-0 artifact (checked below);
+//   * it is NOT applied — `applied == false` — and stays RESERVED for a future
+//     *trained* soft-transition adapter. The hard split never gains a silent special
+//     case, so a non-zero value fails closed instead of being quietly ignored;
+//   * `far_lse_bias` (FP32 `[H_q]`) is the one adapter tensor the donor branch DOES
+//     apply: it is added to the donor LSE before the merge.
+inline constexpr std::uint32_t kAlphaLogitElems      = kKvHeads;      // [H_kv]
+inline constexpr std::uint64_t kAlphaLogitBytes      = 4ull;          // FP32
+inline constexpr float         kAlphaLogitStep0      = 0.0f;
+inline constexpr bool          kAlphaLogitApplied    = false;         // reserved
+inline constexpr bool          kFarLseBiasApplied    = true;
+
+// Fail-closed: `true` only for the reserved `0.0` payload (both signed zeros compare
+// equal; NaN and every non-zero value are rejected).
+[[nodiscard]] inline constexpr bool alpha_logit_is_reserved(float alpha_logit) noexcept {
+    return alpha_logit == kAlphaLogitStep0;
+}
+
+static_assert(kAlphaLogitElems == 1u && kAlphaLogitBytes == 4ull);
+static_assert(alpha_logit_is_reserved(kAlphaLogitStep0));
+static_assert(alpha_logit_is_reserved(-0.0f));
+static_assert(!alpha_logit_is_reserved(1e-7f));
+static_assert(!alpha_logit_is_reserved(-0.5f));
+static_assert(!kAlphaLogitApplied && kFarLseBiasApplied);
 
 }  // namespace hf::core_v8::lastkv_v2

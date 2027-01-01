@@ -14745,7 +14745,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     init_aql_zerosync_bridge();
 
     // 7. Setup M=1, MTP & M=2..7 Verify HIP/CUDA Graphs & Host Buffers
-    use_m1_graphs_ = (hf::env::get("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
+    // Phase 1 uses host row positions. Never bake them into a replayable graph.
+    use_m1_graphs_ = !(lastkv_dev_ && lastkv_dev_->routing_active) &&
+                     (hf::env::get("NEFON_NEMOCHONK_NO_HIP_GRAPH") == nullptr);
     const bool mtp_default_graphs = use_m1_graphs_ &&
         (!mtp_has_moe_experts || moe_pool_.is_strict_full_vram_exl3() ||
          (moe_pool_.is_full_vram_exl3() && mtp_resident_only_psr_));
@@ -16984,7 +16986,7 @@ void NemoChonkEngine::release_draft_head_16k() noexcept {
 // (<= 1.75 MiB) plus two fixed graph-capture-safe scratch buffers. The adapter is declared
 // device_active only after the gfx1100 projection kernel reproduces cpu_project_rows bit-exactly
 // for every consumer matrix at init; any mismatch frees the buffer and fails closed.
-// Donor-KV routing and capacity reclaim stay gated (lastkv::routing_paths()).
+// Only eager hot decode can opt in. Capacity reclaim stays gated.
 // ---------------------------------------------------------------------------
 void NemoChonkEngine::release_lastkv_device() noexcept {
     if (d_lastkv_dev_buf_ != nullptr) {
@@ -17025,7 +17027,7 @@ void NemoChonkEngine::init_lastkv_device() {
         s.hot_tokens_cap = static_cast<uint32_t>(p.hot_tokens_cap);
         s.donor_hot_rows = static_cast<uint32_t>(p.hot_tokens_cap);
     }
-    s.routing_active = gate.routing_ok;   // false up to W121
+    s.routing_active = false;
     s.reclaim_enabled = gate.reclaim_ok;  // false up to W121
     const bool v2 = lastkv_ && lastkv_->contract_version >= 2;
     s.causal_split_ready = v2 && lastkv::causal_split_self_test();
@@ -17049,7 +17051,7 @@ void NemoChonkEngine::init_lastkv_device() {
     }
     const auto layout = lastkv::matrix_buffer_v2(lastkv_->mode, lastkv_->contract_version);
     const auto& mb = layout.core;
-    const uint64_t bytes = layout.total_bytes;  // v2: 2,301,952 B (8to2l) / 2,596,864 B (8to1l)
+    const uint64_t bytes = layout.total_bytes;  // v2.1: 2,326,528 B (8to2l) / 2,621,440 B (8to1l)
     void* raw = nullptr;
     if (cudaMalloc(&raw, bytes) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -17115,7 +17117,8 @@ void NemoChonkEngine::init_lastkv_device() {
             }
         }
         if (v2) {
-            // M_idx^T per consumer: 16 rows staged in o_proj, output in idx_proj, bit-exact.
+            // M_idx^T per consumer: all 64 rows staged in o_proj, output in idx_proj.
+            static_assert(lastkv::kIdxScratchRows == lastkv::kProjectIdxMaxRows);
             const int irows = lastkv::kIdxScratchRows;
             const size_t ielems = size_t(irows) * lastkv::kIdxDim, ibytes = ielems * sizeof(float);
             std::vector<float> iy_dev(ielems), iy_ref(ielems);
@@ -17222,16 +17225,27 @@ void NemoChonkEngine::init_lastkv_device() {
     s.device_active = true;
     s.self_check_pass = true;
     s.device_bytes = bytes;
+    if (lastkv::routing_ready(s, resolve_bool_env("NEFON_LASTKV_ROUTING_ENABLE", false)) &&
+        idx_int4_ && cfg_.dsa_n_heads == 4 && cfg_.dsa_head_dim == 128 &&
+        cfg_.dsa_topk == 2048 && num_indexer_layers_ == 8 && d_dsa_kv_hot_ && d_dsa_idx_k_hot_) {
+        int aligned = 0;
+        for (int b = 0; b < cfg_.num_blocks; ++b) {
+            const auto& spec = blocks_[b].spec;
+            if (!spec.is_gdp && spec.has_indexer && spec.use_sparse &&
+                spec.dsa_ordinal == blk_indexer_ordinal_[b]) ++aligned;
+        }
+        s.routing_active = aligned == 8;
+    }
     std::fprintf(stderr,
         "[nemochonk] LastKV v%d device: ON mode=%s matrices=%llu B + scratch %llu B = %llu B (outside arena, "
         "post-freeze; expert pool untouched); self-check PASS %d matrices bit-exact on gfx1100; "
-        "m_idx=%d merge=%d lse_export=%d causal_split=%d; routing=OFF (all %zu paths gated) reclaim=OFF\n",
+        "m_idx=%d merge=%d lse_export=%d causal_split=%d; routing=%s reclaim=OFF\n",
         lastkv_->contract_version,
         lastkv_->mode == lastkv::Mode::two ? "8to2l" : "8to1l",
         static_cast<unsigned long long>(layout.matrix_bytes),
         static_cast<unsigned long long>(bytes - layout.matrix_bytes),
         static_cast<unsigned long long>(bytes), checked, s.has_m_idx ? 1 : 0, s.merge_self_check_pass ? 1 : 0,
-        s.lse_export_ready ? 1 : 0, s.causal_split_ready ? 1 : 0, lastkv::routing_paths().size());
+        s.lse_export_ready ? 1 : 0, s.causal_split_ready ? 1 : 0, s.routing_active ? "eager" : "OFF");
     std::fflush(stderr);
 }
 
@@ -31952,6 +31966,7 @@ void NemoChonkEngine::pro7_sync_truncate_if_needed(int target_pos) noexcept {
         return;
     }
     const uint32_t clamped = static_cast<uint32_t>(std::max(0, target_pos));
+    if (pro7_prefix_.enabled) pro7_prefix_.clamp_to(clamped);
     bool any_past = false;
     for (uint32_t sr : pro7_synced_rows_) {
         if (sr > clamped) {
@@ -31962,13 +31977,13 @@ void NemoChonkEngine::pro7_sync_truncate_if_needed(int target_pos) noexcept {
     if (!any_past) {
         return;
     }
-    if (!pro7_restore_pending_) pro7_prefix_.invalidate();
     // Wave-118-A: with NEFON_PRO7_LAZY_TRUNCATE=1 a rollback to clamped > 0 issues no blocking
     // RPC; the client folds it into the next contiguous AppendKvChunk (or flushes exactly).
-    const bool trunc_ok = pro7_lazy_truncate_
+    const bool trunc_ok = pro7_lazy_truncate_ && !pro7_restore_pending_
         ? pro7_client_.truncate_sequence_lazy(clamped)
         : pro7_client_.truncate_sequence(clamped);
     if (!trunc_ok) {
+        pro7_prefix_.invalidate();
         const auto st = pro7_client_.stats(true);
         pro7_client_.disconnect(false);
         pro7_needs_reconnect_ = true;
@@ -31988,7 +32003,8 @@ void NemoChonkEngine::pro7_sync_truncate_if_needed(int target_pos) noexcept {
 
 void NemoChonkEngine::pro7_sync_truncate_slot_if_needed(int slot, int target_pos) noexcept {
     pro7_join_upload();
-    pro7_prefix_.invalidate();
+    if (slot != 0) pro7_prefix_.invalidate();
+    else pro7_prefix_.clamp_to(static_cast<uint32_t>(std::max(0, target_pos)));
     if (!pro7_dual_gpu_enabled_ || !pro7_b4_multi_slot_active() ||
         slot < 0 || slot >= static_cast<int>(hf::pro7_sidecar::kMaxPro7Slots) ||
         static_cast<uint32_t>(slot) >= pro7_client_.num_slots()) {
@@ -32006,6 +32022,7 @@ void NemoChonkEngine::pro7_sync_truncate_slot_if_needed(int slot, int target_pos
         ? pro7_client_.truncate_slot_lazy(static_cast<uint32_t>(slot), clamped)
         : pro7_client_.truncate_slot(static_cast<uint32_t>(slot), clamped);
     if (!trunc_ok) {
+        pro7_prefix_.invalidate();
         const auto st = pro7_client_.stats(true);
         pro7_client_.disconnect(false);
         pro7_needs_reconnect_ = true;
@@ -37878,6 +37895,35 @@ bool NemoChonkEngine::rollback_last_verify(int consumed) {
     return true;
 }
 
+// Both prefill and slow truncate_to restore snapshots over the previous host mirror.
+bool NemoChonkEngine::pro7_begin_restore(int common_toks, bool state_matches, bool has_mm) {
+    if (pro7_prefix_.enabled) pro7_join_upload();
+    pro7_restore_pending_ = pro7_prefix_.available() && state_matches &&
+        common_toks >= PREFIX_BLOCK_TOKENS && !has_mm && history_media_spans_.empty() &&
+        !ag_hybrid_sequence_tainted_ && !kv_logm_has_active_merges_ && !zero_qkv_hotswap_pending_ &&
+        !batch_slab_mode_ && !kv_row_offset_ && !in_guest_mode_ &&
+        pageable_8m_runtime_active() && pro7_ipc_connected() && !pro7_needs_reconnect_ &&
+        pro7_synced_rows_ == pro7_slot_synced_rows_[0] &&
+        std::all_of(pro7_slot_synced_rows_.begin() + 1, pro7_slot_synced_rows_.end(),
+            [](const auto& slot) { return std::all_of(slot.begin(), slot.end(),
+                [](uint32_t rows) { return rows == 0; }); });
+    pro7_restore_common_ = common_toks;
+    pro7_restore_rows_ = 0;
+    return pro7_restore_pending_;
+}
+
+struct NemoChonkEngine::Pro7RestoreGuard {
+    NemoChonkEngine& engine;
+    void finish(int restored) noexcept {
+        if (!engine.pro7_restore_pending_) return;
+        const uint32_t rows = restored > 0 ? engine.pro7_restore_rows_ : 0;
+        engine.pro7_sync_truncate_if_needed(rows);
+        engine.pro7_restore_pending_ = false;
+        engine.pro7_prefix_.finish(engine.pro7_ipc_connected() ? rows : 0);
+    }
+    ~Pro7RestoreGuard() { finish(0); }
+};
+
 void NemoChonkEngine::truncate_to(int new_len) {
     if (!initialized_) return;
     join_deferred_ladder();
@@ -37905,11 +37951,15 @@ void NemoChonkEngine::truncate_to(int new_len) {
         if (cs.seq_start + cs.seq_len > target) cs.seq_len = target - cs.seq_start;
         keep_spans.push_back(cs);
     }
-    reset_sequence();
+    Pro7RestoreGuard restore_guard{*this};
+    const bool preserve = pro7_prefix_.enabled && pro7_begin_restore(target,
+        active_prefix_adapter_hash_ == active_prefix_state_hash(), !keep_omni.empty());
+    reset_sequence_impl(preserve);
     // W56B E2: with NEFON_V4_PREFIX_CACHE=0 the V4 m=2 banks are not persisted, so a prefix
     // restore would resume with a stale m=2 lane -- recompute instead.
     const int restored = (!v4_loop_enabled_ || v4_prefix_cache_enabled_)
         ? restore_longest_prefix(keep.data(), target, keep_omni.empty() ? nullptr : &keep_omni) : 0;
+    restore_guard.finish(restored);
     if (restored == 0 && cow_pending_meta_invalidate_) {
         cow_flush_pending_meta_invalidate();
     }
@@ -42239,6 +42289,9 @@ void NemoChonkEngine::run_mixer(
     bool kv_stage_async_started = false;
     bool v4_m2_reuse_topk_here = false;
     bool macro_r2_reuse_topk_here = false;
+    int lastkv_warm = 0;
+    int lastkv_donor = -1;
+    int lastkv_far[lastkv::kMaxM];
     if (spec.has_indexer) {
         const int idx_o = blk_indexer_ordinal_[spec.block_idx];
         const int idx_h = cfg_.dsa_n_heads;
@@ -42742,6 +42795,45 @@ void NemoChonkEngine::run_mixer(
 
         if (try_pro7_replay(idx_o)) return;
 
+        // Validate the entire packet before touching projection scratch. Only contiguous
+        // disjoint slots can rebase both the donor indexer and the local KV window.
+        if (lastkv_dev_ && lastkv_dev_->routing_active && hot_vram_tier_active_ &&
+            !pageable_8m_runtime_active() && !pro7_remote(total_pos) && !kv_mirror_.active() &&
+            kv_mode_ == NemoChonkKvMode::K4V2 && kv_row_offset_ == 0 && !kv_native && !idx_native &&
+            d_dsa_kv_cache_ == d_dsa_kv_hot_ && d_dsa_idx_k_cache_ == d_dsa_idx_k_hot_ &&
+            dsa_kv_layer_bytes_ == dsa_kv_hot_layer_bytes_ && dsa_idx_k_layer_bytes_ == dsa_idx_k_hot_layer_bytes_ &&
+            dsa_kv_row_bytes_ == 256 && dsa_idx_k_row_bytes_ == 72 &&
+            !in_prefill_eval_ && !batch_slot_prefill_depth_ && !active_tree_meta_.active &&
+            !active_v4_early_stop_ && !audit_dumper_.enabled() && !cpu_mqa_runtime_active() &&
+            !dsa_cycle_span_mask_armed() && !dsa_tool_tombstone_armed() && !kv_logm_bias_layer(qo) &&
+            M > 0 && M <= lastkv::kMaxM && !kv_prefetch_active_ && !w51_stream_is_capturing(stream_) &&
+            (d_batch_pkt ? (w49a_batch_hot_active() && d_batch_pkt == d_batch_pkt_ &&
+                            h_batch_pkt_ && h_batch_pkt_->slab_mode && !h_batch_pkt_->scan_len)
+                         : (M == 1 || (save_spec_hist && M <= int(lastkv::v2c::kMtpBlockMax))))) {
+            const auto route = lastkv_route(qo);
+            if (route.active) {
+                const int cap = d_batch_pkt ? batch_slot_cap : hot_vram_tier_tokens_;
+                for (int r = 0; r < M; ++r) {
+                    const int base = d_batch_pkt ? h_batch_pkt_->slot_phys_base[r] : 0;
+                    const int t = d_batch_pkt ? h_batch_pkt_->row_last_pos[r] : past_len + r;
+                    const int k = d_batch_pkt ? h_batch_pkt_->row_k_idx[r] : r;
+                    lastkv::v2c::CausalSplit split;
+                    if (k < 0 || k > r || t < k ||
+                        !lastkv::hot_row_split(t, base, cap, hot_vram_tier_tokens_, t - k, split) ||
+                        (d_batch_pkt && (h_batch_pkt_->prefix_lens[r] != 0 ||
+                         h_batch_pkt_->gdp_slots[r] < 0 || h_batch_pkt_->gdp_slots[r] >= max_batch_slots_ ||
+                         h_batch_pkt_->row_lens[r] != t + 1 || h_batch_pkt_->write_pos[r] != base + t ||
+                         base != int64_t(h_batch_pkt_->gdp_slots[r]) * cap))) {
+                        lastkv_warm = 0;
+                        break;
+                    }
+                    lastkv_far[r] = int(split.far_count);
+                    lastkv_warm += lastkv_far[r] != 0;
+                    if (r + 1 == M) lastkv_donor = route.donor_qo;
+                }
+            }
+        }
+
         const bool pro7_v4_reuse_q_idx_here =
             !v4_m2_reuse_topk_here &&
             v4_m2_reuse_m1_topk_ && dsa_read_only && in_v4_micro_m2_ &&
@@ -42766,18 +42858,31 @@ void NemoChonkEngine::run_mixer(
         // Dense dpos mode (context <= dsa_topk) selects every key: the scorer only writes counts and reads no
         // query. The key side (idx_wk + quant store) must always run so the history is complete later.
         // The graph regime key contains dsa_sparse_mode, so crossing dsa_topk captures a new graph.
-        const bool need_idx_query = hf::nemochonk::w109g::dsa_need_idx_query(
+        const bool need_idx_query = lastkv_warm || hf::nemochonk::w109g::dsa_need_idx_query(
             v4_m2_reuse_topk_here, pro7_v4_reuse_q_idx_here,
             dsa_use_dpos, dsa_sparse_mode, M, d_batch_pkt != nullptr, audit_dumper_.enabled());
         // W36-4 F3: fuse LayerNorm + idx_wq_b + prepare when no target LoRA and no
         // downstream consumer reads d_idx_q_in_; audit dump requires pre-prepare d_idx_q_.
         const int b4_f23_max_m = hf::nemochonk::w111::b4_m16_splitk_enabled() ? hf::nemochonk::w111::kB4TurboMaxM : 8;
-        const bool fuse_idx_q_prologue = decode_f23_fusion_ && need_idx_query && M <= b4_f23_max_m &&
+        // Keep the normal fused scorer for cold rows in a mixed packet. Even on
+        // consumer top-K reuse the donor always needs its own fresh raw query.
+        const bool fuse_idx_q_prologue = lastkv_warm < M && decode_f23_fusion_ && need_idx_query && M <= b4_f23_max_m &&
             !runtime_lora_slot_active(bw.lora_slot_idx_wq_b) && !audit_dumper_.enabled();
-        if (need_idx_query && !fuse_idx_q_prologue) {
+        if (need_idx_query && (!fuse_idx_q_prologue || lastkv_warm)) {
             launch_layernorm_f32(d_mixed_, bw.idx_q_in_norm_w, bw.idx_q_in_norm_b, d_idx_q_in_, M, H, cfg_.dsa_norm_eps, stream_);
             launch_linear(bw.idx_wq_b, d_idx_q_in_, d_idx_q_, M, false, trunk_scratch(hf::any_order::TrunkScratchSlot::AuxGate, M), cublas_, stream_, active_v4_pair_mall_nt_.indexer);
             apply_runtime_lora_if_targeted(bw.lora_slot_idx_wq_b, d_idx_q_in_, d_idx_q_, M, H, idx_h * idx_d);
+            if (lastkv_warm) {
+                // Project BEFORE idx_q_prepare applies WHT128 in place.
+                const auto layout = lastkv::matrix_buffer_v2(lastkv_->mode);
+                const auto* mi = reinterpret_cast<const uint16_t*>(d_lastkv_dev_buf_ + layout.m_idx_t_offset[qo]);
+                for (int r = 0; r < M; ++r) {
+                    const int off = r * idx_h * idx_d;
+                    if (lastkv_far[r] && !lastkv::launch_lastkv_project_128(
+                            d_idx_q_ + off, mi, d_lastkv_idx_proj_ + off, idx_h, stream_))
+                        throw std::runtime_error("LastKV M_idx launch rejected");
+                }
+            }
         }
         if (hf::nemochonk::w109g::dsa_need_idx_wk(
                 idx_wk_fused, v4_m2_reuse_topk_here, dsa_read_only, audit_dumper_.enabled())) {
@@ -43097,10 +43202,62 @@ void NemoChonkEngine::run_mixer(
                 }
                 if (idx_native) idx_native_writes_pending_ = true;
             }
+            // Only a live bridge with slot 0 acquired and acknowledged Appends arms this path.
+            // Reuse the normal decode helper for staging and the complete session O/LSE.
+            const auto repo_slab_5l_query_active = pro7_client_.repo_slab_5l_query_active();
+            const bool repo_decode = repo_slab_5l_query_active && repo_kv_slab_5l::is_5l_qo(qo) &&
+                (repo_slab_5l_query_active & (1u << qo)) &&
+                !pro7_v4_reuse_q_idx_here && pro7_remote(total_pos) && !hsr_vram_only_dsa_mode_ &&
+                !batch_slab_mode_ && !d_batch_pkt && kv_native && idx_native && dsa_sparse_mode &&
+                spec.use_sparse && M >= 1 && M <= static_cast<int>(hf::pro7_sidecar::kMaxDecodeM) &&
+                total_pos > cfg_.dsa_topk && !audit_dumper_.enabled() && h_dsa_kv_pageable_ &&
+                h_dsa_idx_k_pageable_ && !kv_row_offset_ && idx_o == qo && idx_o < num_indexer_layers_ &&
+                !w51_stream_is_capturing(stream_);
+            if (repo_decode) {
+                namespace ps = hf::pro7_sidecar;
+                native_pools_sync_for_cpu(kv_native, idx_native);
+                const size_t heads = size_t(M) * ps::kQHeads;
+                const size_t elems = heads * ps::kHeadDim;
+                auto* o = pro7_stage_o_out_ptr(elems);
+                if (pro7_h_lse_out_.size() < heads) pro7_h_lse_out_.resize(heads);
+                auto* lse = pro7_h_lse_out_.data();
+                if (pro7_try_attend_and_merge_decode_layer(
+                        qo, M, past_len, total_pos, dsa_read_only,
+                        h_dsa_kv_pageable_ + size_t(qo) * dsa_kv_layer_bytes_,
+                        h_dsa_idx_k_pageable_ + size_t(idx_o) * dsa_idx_k_layer_bytes_,
+                        pro7_hot_end, o, lse,
+                        pro7_rolm_lend_rpc_enabled_ && !in_v4_macro_r2_ && !dsa_read_only && v4_loop_enabled_,
+                        false, false, false)) {
+                    const ps::Pro7LiveMemCardSpan window{uint32_t(past_len), uint32_t(M),
+                                                        ps::kLiveMemFlagBosStripped, 0.f};
+                    auto* ro = pro7_h_o_rem_.data();
+                    auto* rl = pro7_h_lse_rem_.data();
+                    auto* q = pro7_stage_q_attn_ptr(elems);
+                    // Hot-prefix Eden rotates the host Q in place. Op 18 needs the original Q.
+                    if (pro7_hot_end && kv_eden_unbiased_) {
+                        HF_CUDA_CHECK(cudaMemcpyAsync(q, d_dsa_q_, elems * sizeof(float),
+                                                      cudaMemcpyDeviceToHost, stream_));
+                        HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    }
+                    if (pro7_client_.query_repo_slab_5l(qo, M, q,
+                            pro7_stage_q_idx_ptr(size_t(M) * ps::kIdxHeads * ps::kIdxDim),
+                            pro7_stage_w_proj_ptr(size_t(M) * ps::kIdxHeads),
+                            std::clamp(cfg_.dsa_topk, 1, int(ps::kMaxTopK)), window, ro, rl,
+                            kv_eden_unbiased_ ? ps::kPro7FlagEden : 0u)) {
+                        pro7_ipc::merge_local_remote_lse_f32(o, lse, ro, rl, o, lse, heads, ps::kHeadDim);
+                    }
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_dsa_attn_out_, o, elems * sizeof(float),
+                                                  cudaMemcpyHostToDevice, stream_));
+                    if (prof_chunk_active_) prof_mark(kProfDsa);
+                    emit_dsa_wo_with_p0b();
+                    if (prof_chunk_active_) prof_mark(kProfDense);
+                    return;
+                }
+            }
             // W99-Carbon-2 P1-1 + Wave-110B Native-8M F7 single-sync fold:
             // Enqueue pinned Q/idxQ/w D2H BEFORE native_pools_sync_for_cpu so ONE single
             // cudaStreamSynchronize waits for BOTH GPU KV/Idx stores AND pinned D2H staging!
-            if (pro7_remote(total_pos) &&
+            if (!repo_decode && pro7_remote(total_pos) &&
                 !hsr_vram_only_dsa_mode_ && !batch_slab_mode_ && d_batch_pkt == nullptr &&
                 kv_native && idx_native && dsa_sparse_mode && spec.use_sparse &&
                 M >= 1 && M <= static_cast<int>(hf::pro7_sidecar::kMaxDecodeM) &&
@@ -44628,7 +44785,9 @@ void NemoChonkEngine::run_mixer(
     const bool is_last_trunk_dsa = (qo == cfg_.num_dsa_layers - 1);
     const size_t staging_bytes_all = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
 
-    if (d_batch_pkt != nullptr) {
+    if (lastkv_warm == M && M > 0) {
+        // All rows handled below. Mixed batches retain the normal MQA for cold rows.
+    } else if (d_batch_pkt != nullptr) {
         const int32_t* const batch_mqa_topk = dsa_sparse_mode
             ? (v4_m2_reuse_topk_here ? d_v4_m2_raw_topk_ : d_idx_topk_)
             : nullptr;
@@ -45355,6 +45514,67 @@ void NemoChonkEngine::run_mixer(
                 schedule_sdma_key_outer_prefetch(next_idx_o_sdma, next_dsa_qo, base_past_sdma, next_m_sdma);
             }
         }
+    }
+    if (lastkv_warm) {
+        const auto layout = lastkv::matrix_buffer_v2(lastkv_->mode);
+        const auto* mk = reinterpret_cast<const uint16_t*>(d_lastkv_dev_buf_ + layout.core.m_k_t_offset[qo]);
+        const auto* mv = reinterpret_cast<const uint16_t*>(d_lastkv_dev_buf_ + layout.core.m_v_offset[qo]);
+        lastkv::FarLseBias bias;
+        std::copy_n(lastkv_->layers[qo].far_lse_bias.begin(), n_heads, bias.head);
+
+        // One row at a time on stream_: Q scratch holds far scores, then Q_past, then
+        // projected O. O scratch holds donor O followed by three LSE vectors and top-K.
+        // The merge supports aliasing local O with the final output.
+        constexpr int width = lastkv::kHeads * lastkv::kHeadDim;
+        static_assert((width + 4 * lastkv::kHeads + 2048) * sizeof(float) <= lastkv::kScratchBytes);
+        float* local_lse = d_lastkv_o_proj_ + width;
+        float* far_lse = local_lse + n_heads;
+        float* merged_lse = far_lse + n_heads;
+        auto* lengths = reinterpret_cast<int32_t*>(merged_lse + n_heads);
+        auto* count = lengths + 2;
+        auto* topk = lengths + lastkv::kHeads; // keep the index row 64-byte aligned
+        for (int r = 0; r < M; ++r) {
+            const int far = lastkv_far[r];
+            if (!far) continue;
+            const size_t base = d_batch_pkt ? size_t(h_batch_pkt_->slot_phys_base[r]) : 0;
+            const auto* donor_kv = d_dsa_kv_hot_ + size_t(lastkv_donor) * dsa_kv_hot_layer_bytes_
+                                   + base * dsa_kv_row_bytes_;
+            const auto* donor_idx = d_dsa_idx_k_hot_ + size_t(lastkv_donor) * dsa_idx_k_hot_layer_bytes_
+                                    + base * dsa_idx_k_row_bytes_;
+            const float* q = d_dsa_q_ + r * width;
+            float* out = d_dsa_attn_out_ + r * width;
+            lastkv::launch_lastkv_lengths(lengths, lastkv::kLocalWindowRows, far, stream_);
+            launch_dsa_sparse_mqa_k4v2_dpos(
+                q, kv_cache + (base + far) * dsa_kv_row_bytes_, nullptr, nullptr,
+                out, nullptr, dsa_mqa_splits, n_heads, D, lastkv::kLocalWindowRows, dsa_scale, stream_,
+                1, nullptr, dsa_head_alpha, kv_eden_unbiased_, qo, lengths, nullptr, nullptr,
+                0, false, 0, nullptr, nullptr, 0, local_lse);
+
+            float* iq = d_lastkv_idx_proj_ + r * lastkv::kIdxHeads * lastkv::kIdxDim;
+            launch_dsa_idx_q_prepare(iq, d_idx_w_ + r * 4, iq, d_idx_w_scaled_ + r * 4,
+                                     1, 4, 128, stream_, true);
+            // M=1 scorer sees exactly past_len + 1 keys, rebased to the slot.
+            launch_dsa_idx_score_topk(iq, d_idx_w_scaled_ + r * 4, donor_idx, d_lastkv_q_proj_,
+                                      topk, count, far - 1, 1, 4, 128,
+                                      cfg_.dsa_topk, stream_, true, true);
+            if (!lastkv::launch_lastkv_project(q, mk, d_lastkv_q_proj_, n_heads, stream_))
+                throw std::runtime_error("LastKV M_k launch rejected");
+            // Only dpos performs donor KEY1 rotation and VAL1 unrotation.
+            launch_dsa_sparse_mqa_k4v2_dpos(
+                d_lastkv_q_proj_, donor_kv, topk, count, d_lastkv_o_proj_, nullptr,
+                dsa_mqa_splits, n_heads, D, cfg_.dsa_topk, dsa_scale, stream_, 1, nullptr,
+                dsa_head_alpha, kv_eden_unbiased_, lastkv_donor, lengths + 1, nullptr, nullptr,
+                0, false, 0, nullptr, nullptr, 0, far_lse);
+            if (!lastkv::launch_lastkv_project(d_lastkv_o_proj_, mv, d_lastkv_q_proj_, n_heads, stream_) ||
+                !lastkv::launch_lastkv_online_lse_merge(
+                    {out, local_lse, d_lastkv_q_proj_, far_lse, out, merged_lse}, bias, n_heads, stream_))
+                throw std::runtime_error("LastKV M_v or merge launch rejected");
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+        }
+    }
+    if (lastkv_donor >= 0) {
+        lastkv_dev_->counts.cold.fetch_add(M - lastkv_warm, std::memory_order_relaxed);
+        lastkv_dev_->counts.warm.fetch_add(lastkv_warm, std::memory_order_relaxed);
     }
     // WS-A-1: this was the single coarse kProfDsa mark for the main (VRAM/pinned) DSA path.
     // The three boundaries above now carve it into kv_stage / proj / idx, leaving the sparse
@@ -54533,7 +54753,9 @@ void NemoChonkEngine::eval_prefill_impl(
         }
         last_prefill_common_ = common_toks;
         last_prefix_first_diff_ = first_diff;
-        bool already_matches = (cur_pos_ > 0 && cur_pos_ < n_tokens && state_matches && common_toks == cur_pos_);
+        // A deferred HTTP reset must still select the longer disk snapshot over live extension.
+        bool already_matches = !pro7_http_deferred && state_matches &&
+            nemochonk::w120b::live_is_strict_prefix(cur_pos_, n_tokens, common_toks);
         const char* miss_reason = "none";
         if (cur_pos_ > 0 && !already_matches) {
             miss_reason = !state_matches ? "state_or_tier_mismatch" : "token_mismatch";
@@ -54602,35 +54824,11 @@ void NemoChonkEngine::eval_prefill_impl(
                     tokens, n_tokens, state_matches, has_mm, eval_offset);
             }
             if (!ag_hit) {
-            // Only the internal solo restore may defer ResetSeq. A miss or
-            // exception must clear the old sidecar before any further decode.
-            if (pro7_prefix_.enabled) pro7_join_upload();
-            const bool preserve = pro7_prefix_.available() && state_matches &&
-                common_toks >= PREFIX_BLOCK_TOKENS && !has_mm && history_media_spans_.empty() &&
-                !ag_hybrid_sequence_tainted_ && !kv_logm_has_active_merges_ && !zero_qkv_hotswap_pending_ &&
-                !batch_slab_mode_ && !kv_row_offset_ && !in_guest_mode_ &&
-                pageable_8m_runtime_active() && pro7_ipc_connected() && !pro7_needs_reconnect_ &&
-                pro7_synced_rows_ == pro7_slot_synced_rows_[0] &&
-                std::all_of(pro7_slot_synced_rows_.begin() + 1, pro7_slot_synced_rows_.end(),
-                    [](const auto& slot) { return std::all_of(slot.begin(), slot.end(),
-                        [](uint32_t rows) { return rows == 0; }); });
-            // Wave-120 B: a deferred HTTP reset that still lands here with preserve==false is
-            // exactly the old eager reset (reset_sequence_impl(false) below) - only counted.
+            Pro7RestoreGuard restore_guard{*this};
+            const bool preserve = pro7_begin_restore(common_toks, state_matches, has_mm);
             if (pro7_http_deferred && !preserve) {
                 pro7_http_defer_.fallbacks.fetch_add(1, std::memory_order_relaxed);
             }
-            struct RestoreGuard {
-                NemoChonkEngine& engine;
-                ~RestoreGuard() {
-                    if (engine.pro7_restore_pending_) {
-                        engine.pro7_restore_pending_ = false;
-                        engine.pro7_sync_truncate_if_needed(0);
-                        engine.pro7_prefix_.finish(0);
-                    }
-                }
-            } restore_guard{*this};
-            pro7_restore_pending_ = preserve;
-            pro7_restore_rows_ = 0;
             if (cur_pos_ > 0) reset_sequence_impl(preserve);
             const bool can_restore = (!v4_loop_enabled_ || v4_prefix_cache_enabled_);
             if (can_restore && agentic_ttft_turbo_ && hot_tail_ring_.enabled()) {
@@ -54642,14 +54840,8 @@ void NemoChonkEngine::eval_prefill_impl(
             if (restored == 0 && can_restore) {
                 restored = restore_longest_prefix(tokens, n_tokens - 1, has_mm ? &req_omni_digests : nullptr);
             }
-            if (preserve) {
-                const uint32_t rows = restored > 0 ? pro7_restore_rows_ : 0;
-                pro7_sync_truncate_if_needed(rows);
-                pro7_restore_pending_ = false;
-                pro7_prefix_.finish(pro7_ipc_connected() ? rows : 0);
-            } else if (pro7_prefix_.enabled && restored > 0) {
-                pro7_prefix_.finish(0);
-            }
+            if (preserve) restore_guard.finish(restored);
+            else if (pro7_prefix_.enabled && restored > 0) pro7_prefix_.finish(0);
             // Wave-95 (Invention AH): Zero-QKV cartridge hot-swap KV preservation with tail refresh W.
             // Strictly inactive when NEFON_LORA_ZERO_QKV_KV_PRESERVE=0 (default).
             if (zero_qkv_hotswap_pending_) {
@@ -62150,7 +62342,7 @@ void NemoChonkEngine::pro7_check_restore(std::span<const Hash128> hashes,
 {
     static_assert(PREFIX_BLOCK_TOKENS == nemochonk::w119b::ResidentPrefix::block);
     pro7_restore_rows_ = 0;
-    if (!pro7_client_.solo_prefix_ready(pro7_synced_rows_)) {
+    if (!pro7_prefix_.ready_for_restore(pro7_client_, pro7_synced_rows_)) {
         if (!pro7_client_.connected()) pro7_needs_reconnect_ = true;
         return;
     }
@@ -62163,7 +62355,7 @@ void NemoChonkEngine::pro7_check_restore(std::span<const Hash128> hashes,
     const size_t layers = pro7_synced_rows_.size();
     auto next = copied.begin();
     pro7_restore_rows_ = pro7_prefix_.match(0, pro7_client_.stats(true).reconnect_count,
-        pro7_synced_rows_, last_prefill_common_, hashes, [&](size_t b) {
+        pro7_synced_rows_, pro7_restore_common_, hashes, [&](size_t b) {
             if (next == copied.end() || *next != int(b)) return true; // unchanged resident block
             ++next;
             return b < buffers.size() && buffers[b] && nemochonk::w119b::same_block(

@@ -47,8 +47,7 @@ constexpr bool lastkv_project_args_valid(const float* x, const std::uint16_t* b,
            (reinterpret_cast<std::uintptr_t>(b) & 7u) == 0u;  // uint2 loads
 }
 
-// The indexer query is [M * idx_heads, 128]; 64 rows = kMaxM(16) * 4 indexer heads. The contract's
-// 8 KiB d_lastkv_idx_proj_ scratch holds only 16 of them (see lastkv::idx_rows_fit_scratch).
+// v2.1 reserves all 64 rows (16 tokens x 4 indexer heads, 32 KiB).
 inline constexpr int kProjectIdxMaxRows = 64;
 
 constexpr bool lastkv_project_128_args_valid(const float* x, const std::uint16_t* b, const float* y,
@@ -78,6 +77,7 @@ constexpr bool lastkv_merge_args_valid(const MergeArgs& a, int rows) noexcept {
 
 #if NEFON_LASTKV_DEVICE_HAS_GPU
 // GPU builds: defined in csrc/nemochonk/nemochonk_lastkv_device.cu.
+void launch_lastkv_lengths(int32_t* lengths, int local, int far, LastkvDeviceStream_t stream);
 // Returns false without launching when lastkv_project_args_valid fails.
 bool launch_lastkv_project(const float* x, const std::uint16_t* b, float* y, int rows,
                             LastkvDeviceStream_t stream);

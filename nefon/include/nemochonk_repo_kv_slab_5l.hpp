@@ -704,7 +704,8 @@ public:
 
     // Mount (or reuse) a slab. Same fingerprint => same slab id, refcount untouched here
     // (acquire() adds slot refs). Budget: slab + overlays <= budget_bytes_ (KILL-3 gate).
-    MountResult mount(const MountRequest& r, uint64_t private_tail_bytes = 0u) noexcept {
+    MountResult mount(const MountRequest& r, uint64_t private_tail_bytes = 0u,
+                      bool reserve_zero = false) noexcept {
         MountResult m{};
         m.status = validate_mount(r);
         if (m.status != MountStatus::Ok) return m;
@@ -725,7 +726,7 @@ public:
             return m;
         }
         int32_t free_idx = -1;
-        for (size_t i = 0u; i < kMaxSlabs; ++i) {
+        for (size_t i = reserve_zero ? 1u : 0u; i < kMaxSlabs; ++i) {
             if (!slabs_[i].live) { free_idx = static_cast<int32_t>(i); break; }
         }
         if (free_idx < 0) { m.status = MountStatus::RejectRegistryFull; return m; }

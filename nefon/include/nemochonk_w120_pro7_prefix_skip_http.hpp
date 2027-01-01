@@ -18,17 +18,9 @@
 // and ResidentPrefix::match() is bounded by common==0: the candidate that
 // W119b-A was supposed to evaluate is already gone.
 //
-// The HTTP pre-reset exists for exactly one reason (nemochonk_http_server.hpp,
-// plan_nemochonk_prefill): when the live history is a STRICT prefix of the new
-// prompt and the disk snapshot is longer, reset first so eval_prefill restores
-// the longer snapshot instead of only extending the shorter live prefix. That
-// case must keep the eager reset. In every other case (the live session
-// diverges from, or is longer than, the new prompt) eval_prefill_impl performs
-// the identical reset internally (`if (cur_pos_ > 0) reset_sequence_impl(preserve)`),
-// fail-closed through RestoreGuard. Deferring the HTTP reset there therefore
-// changes nothing on the XTX side and only lets W119b-A's exact BLAKE3-128
-// block-chain + byte-for-byte KV/idx verification run.
-//
+// Deferral forces eval_prefill_impl through the snapshot path even for a
+// strict live prefix. The XTX still restores the longer checkpoint while
+// Pro VII retains only independently verified complete blocks.
 // NEFON_PRO7_PREFIX_SKIP_REUPLOAD=0 (default) => decide_http_reset() returns
 // kEagerReset on its first branch: bit-identical to the previous behaviour.
 // ============================================================================
@@ -46,8 +38,7 @@ namespace nemochonk {
 namespace w120b {
 
 // Exact mirror of eval_prefill_impl's `already_matches` core (the live-extend
-// test), evaluated at HTTP time. True => the eager reset MUST run so the longer
-// disk snapshot is restored instead of extending the shorter live prefix.
+// test). A deferred HTTP reset bypasses this shortcut.
 constexpr bool live_is_strict_prefix(int cur_pos, int n_tokens, int common_toks) noexcept {
     return cur_pos > 0 && cur_pos < n_tokens && common_toks == cur_pos;
 }
@@ -77,8 +68,7 @@ struct HttpResetDeferQuery {
     int  common_toks        = 0;      // common_prefix_len(history, tokens, cur_pos)
 };
 
-// Pure decision. Every "no" below is bit-identical to the old eager reset; the
-// only "yes" is the case in which eval_prefill_impl would reset anyway.
+// Only defer when eval_prefill_impl can validate a candidate.
 constexpr HttpResetDecision decide_http_reset(const HttpResetDeferQuery& q) noexcept {
     if (!q.flag_enabled) return HttpResetDecision::kEagerReset;
     if (!q.candidate_available) return HttpResetDecision::kEagerReset;
@@ -86,9 +76,6 @@ constexpr HttpResetDecision decide_http_reset(const HttpResetDeferQuery& q) noex
     if (q.cur_pos <= 0 || q.n_tokens <= 0) return HttpResetDecision::kEagerReset;
     if (q.common_toks < static_cast<int>(w119b::ResidentPrefix::block)) {
         return HttpResetDecision::kEagerReset; // eval_prefill_impl's `preserve` can never be true
-    }
-    if (live_is_strict_prefix(q.cur_pos, q.n_tokens, q.common_toks)) {
-        return HttpResetDecision::kEagerReset; // keep the longer disk restore
     }
     return HttpResetDecision::kDeferToEvalPrefill;
 }

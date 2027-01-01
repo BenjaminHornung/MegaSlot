@@ -8,6 +8,7 @@
 #include "nemochonk_lastkv_lse.cuh"
 #include "nemochonk_lastkv_v2_contract.hpp"
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -122,11 +123,10 @@ constexpr v2c::Mode contract_mode(Mode m) noexcept {
 inline constexpr int kIdxDim = 128;
 inline constexpr int kIdxHeads = 4;  // engine indexer: d_idx_q_ is [M, 4, 128]
 inline constexpr int kIdxMatrixElems = kIdxDim * kIdxDim;
-inline constexpr int kIdxScratchRows = kMaxM;
-inline constexpr uint64_t kIdxScratchBytes = uint64_t(kIdxScratchRows) * kIdxDim * 4;  // 8 KiB
+inline constexpr int kIdxScratchRows = kMaxM * kIdxHeads;
+inline constexpr uint64_t kIdxScratchBytes = uint64_t(kIdxScratchRows) * kIdxDim * 4;
+static_assert(kIdxScratchBytes == v2c::kIdxScratchBytes);
 
-// The contract sizes the scratch for [16, 128], i.e. one row per token. The engine indexer has four
-// heads, so the scratch covers M <= 4. Larger blocks need a contract revision.
 constexpr bool idx_rows_fit_scratch(int M, int idx_heads) noexcept {
     return M > 0 && idx_heads > 0 && M <= kIdxScratchRows / idx_heads;
 }
@@ -267,11 +267,8 @@ inline constexpr CompactLayout compact_layout(Mode mode, uint32_t donor_hot_rows
 }
 
 // ---------------------------------------------------------------------------
-// 4. Fail-closed gate. Every run_mixer DSA path is listed with its status. Wave-121 supplies the
-//    pieces (M_idx projection, K4V2 LSE export, online-LSE merge, causal split validator), but no
-//    dispatch site runs the two-branch consumer pass yet, so routing stays blocked for all of them.
+// 4. Eager hot decode can open after device probes. All other paths stay gated.
 //    Capacity reclaim is blocked until the uniform-stride sites take a per-layer offset/row-cap table.
-//    Device upload and the init self-checks are the only supported device activity.
 // ---------------------------------------------------------------------------
 enum class Path : uint8_t { B4K4V2Decode, SoloK4V2Decode, PrefillK4V2, Pro7Remote, Pageable8M, CpuMqaAvx512, Fp8Kv, CapacityReclaim };
 
@@ -282,16 +279,14 @@ struct PathGate {
     const char* reason;
 };
 
-inline constexpr std::array<PathGate, 8> routing_paths() {
+inline constexpr std::array<PathGate, 8> routing_paths(bool active = false) {
     return {{
-    {Path::B4K4V2Decode, "b4_k4v2_decode", false,
-     "two-branch consumer pass not dispatched in run_mixer (M_idx donor scan restricted to far_count, "
-     "S_recent local window, LSE merge); needs the Wave-122 per-layer stride migration and live proof"},
-    {Path::SoloK4V2Decode, "solo_k4v2_decode", false,
-     "same missing dispatch as b4_k4v2_decode; the 8 KiB idx scratch also holds only M <= 4 at 4 "
-     "indexer heads, MTP blocks go up to M = 8"},
+    {Path::B4K4V2Decode, "b4_k4v2_decode", active,
+     "requires v2 routing opt-in, passed probes and eager disjoint hot slots"},
+    {Path::SoloK4V2Decode, "solo_k4v2_decode", active,
+     "requires v2 routing opt-in, passed probes and eager hot decode"},
     {Path::PrefillK4V2, "prefill_k4v2", false,
-     "same missing dispatch; M exceeds the kMaxM projection scratch; prefill staging paths unverified"},
+     "prefill staging paths unverified"},
     {Path::Pro7Remote, "pro7_remote", false,
      "remote scan owns the far branch on spilled contexts; donor bank not resident"},
     {Path::Pageable8M, "pageable_8m", false,
@@ -343,11 +338,19 @@ inline Gate can_enable_lastkv_device(bool flag_enable, bool flag_reclaim, const 
 }
 
 // ---------------------------------------------------------------------------
-// 5. Live device state owned by NemoChonkEngine (POD; pointers stay in the engine).
+// 5. The HTTP handler copies DeviceState while decode advances the counters.
 // ---------------------------------------------------------------------------
+struct RoutingCounts {
+    std::atomic<uint64_t> cold{0}, warm{0};
+    RoutingCounts() = default;
+    RoutingCounts(const RoutingCounts& other) noexcept
+        : cold(other.cold.load(std::memory_order_relaxed)), warm(other.warm.load(std::memory_order_relaxed)) {}
+};
+
 struct DeviceState {
     bool device_active = false;     // matrices on device AND kernel self-check passed
-    bool routing_active = false;    // always false up to W121
+    bool routing_active = false;
+    RoutingCounts counts;
     bool reclaim_enabled = false;   // always false up to W121
     bool self_check_run = false;    // the on-device bit-exact parity gate was executed
     bool self_check_pass = false;
@@ -362,7 +365,22 @@ struct DeviceState {
     bool causal_split_ready = false;  // v2 adapter and the host validator sweep passed
 };
 
-// Routing decision for one DSA layer inside run_mixer. Always inactive up to W121.
+inline bool routing_ready(const DeviceState& s, bool requested = false) noexcept {
+    return requested && s.device_active && s.self_check_pass && s.has_m_idx &&
+           s.merge_self_check_pass && s.lse_export_ready && s.causal_split_ready && !s.reclaim_enabled;
+}
+
+// Each packet row is a separate one-query dispatch, including M=16 disjoint-slot verify.
+inline bool hot_row_split(int t, int base, int cap, int hot_rows, int block_start,
+                          v2c::CausalSplit& split) noexcept {
+    if (t < 0 || t >= cap || base < 0 || cap > hot_rows || base > hot_rows - cap ||
+        block_start < 0 || block_start > t) return false;
+    split = v2c::decode_split(uint32_t(t));
+    return v2c::is_valid_causal_split(split) && split.far_count <= uint32_t(block_start) &&
+           split.far_count <= kScratchBytes / sizeof(float);
+}
+
+// Routing decision for one DSA layer inside run_mixer.
 struct Route {
     bool active = false;
     int donor_qo = -1;
@@ -450,6 +468,11 @@ inline nlohmann::json health(const Adapter* a, const DeviceState& s) {
     j["device_active"] = s.device_active;
     j["plan_only"] = !s.device_active;
     j["routing_active"] = s.routing_active;
+    const auto cold = s.counts.cold.load(std::memory_order_relaxed);
+    const auto warm = s.counts.warm.load(std::memory_order_relaxed);
+    j["routing_steps"] = cold + warm;
+    j["routing_cold_steps"] = cold;
+    j["routing_two_branch_steps"] = warm;
     j["reclaim_enabled"] = s.reclaim_enabled;
     j["self_check_run"] = s.self_check_run;
     j["self_check_pass"] = s.self_check_pass;
@@ -466,8 +489,9 @@ inline nlohmann::json health(const Adapter* a, const DeviceState& s) {
     j["device_bytes_planned"] = a ? matrix_buffer_v2(a->mode, version).total_bytes : uint64_t(0);
     auto supported = nlohmann::json::array();
     auto gated = nlohmann::json::array();
-    for (const auto& p : routing_paths()) {
+    for (const auto& p : routing_paths(s.routing_active)) {
         nlohmann::json entry = {{"path", p.name}, {"supported", p.supported}};
+        if (p.supported) entry["scope"] = p.reason;
         if (!p.supported) entry["reason"] = p.reason;
         (p.supported ? supported : gated).push_back(entry);
     }

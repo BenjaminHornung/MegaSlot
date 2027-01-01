@@ -12486,7 +12486,7 @@ void NemoChonkHttpServer::run() {
     namespace slab5l_http = hf::nemochonk::repo_kv_slab_5l::http;
     const slab5l_http::WiringConfig repo_kv_slab_5l_wiring =
         slab5l_http::resolve_wiring(hf::env::get("NEFON_PRO7_REPO_KV_SLAB_5L"), hf::env::get("NEFON_PRO7_REPO_KV_SLAB_5L_TOKENS"));
-    slab5l_http::RepoKvSlab5lHttpBridge repo_kv_slab_5l_bridge;
+    slab5l_http::RepoKvSlab5lHttpBridge repo_kv_slab_5l_bridge(&engine_.pro7_client());
     slab5l_http::configure_bridge(repo_kv_slab_5l_bridge, repo_kv_slab_5l_wiring);
     auto repo_kv_slab_5l_summary_json = [&]() -> nlohmann::json {
         const std::string raw = slab5l_http::summary_json(repo_kv_slab_5l_bridge, repo_kv_slab_5l_wiring);

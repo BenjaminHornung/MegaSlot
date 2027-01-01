@@ -114,6 +114,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_bp_ctc.hpp"              // Wave-100 T2: opt-in Tri-Stage BP-CTC counterfactual </think> probe
 #include "nemochonk_ak5_gdp3_ring.hpp"       // Wave-97 T1: opt-in AK5 4-slot Host-RAM GDP3 loop-excision snapshot ring
 #include "nemochonk_pro7_ipc_client.hpp"   // Wave-98 T2: opt-in Pro VII 16 GiB HBM2 Phase-B POSIX shm IPC client
+#include "nemochonk_repo_kv_slab_5l.hpp"
 #include "nemochonk_w110b_v4_seg_graphs.hpp" // Wave-110B: V4 Segmented XTX HIP Graphs planner, eligibility, & keys
 #include "nemochonk_w117_c_xtx_phase.hpp"    // Wave-117C: opt-in XTX/host 432K Pro VII per-phase profiler
 
@@ -1629,11 +1630,9 @@ public:
     NemoChonkEngine();
     ~NemoChonkEngine();
     const lastkv::Adapter* lastkv_adapter() const noexcept { return lastkv_.get(); }
-    // Wave-120 Track A: live LastKV device state (nullptr until init_lastkv_device(); routing_active
-    // and reclaim_enabled are always false up to W121, see lastkv::routing_paths()).
+    // LastKV device state is available after init_lastkv_device(). Reclaim stays gated.
     const lastkv::DeviceState* lastkv_device_state() const noexcept { return lastkv_dev_.get(); }
-    // Routing decision for one DSA layer inside run_mixer. Inactive for every layer up to
-    // W121 (all paths gated); Wave-122 lifts it per path together with the per-layer stride migration.
+    // Layer eligibility only. run_mixer also validates residency and packet geometry.
     lastkv::Route lastkv_route(int qo) const noexcept;
     // Wave-121 Track C: the same decision plus the validated causal split of the query block
     // t0 .. t0+rows-1 (decode: rows = MTP block 1..8; prefill: t0 = chunk start, rows = chunk length).
@@ -2851,6 +2850,7 @@ public:
     uint64_t ak5_rollbacks() const noexcept { return ak5_ring_.rollbacks(); }
     bool ak5_rollback_gdp3_to_pre_loop(int32_t t_loop_start) noexcept;
     // Wave-98 T2: Radeon Pro VII (16 GiB HBM2) Phase-B IPC client status (0 B VRAM when OFF).
+    pro7_ipc::Pro7IpcClient& pro7_client() noexcept { return pro7_client_; }
     bool pro7_ipc_connected() const noexcept {
         return pro7_dual_gpu_enabled_ && pro7_client_.connected();
     }
@@ -2858,8 +2858,7 @@ public:
     // live current_seq_len) be DEFERRED into eval_prefill_impl so W119b-A can evaluate the
     // resident Pro VII prefix candidate? Returns false (=> caller runs the eager reset, which is
     // bit-identical to the previous behaviour) unless NEFON_PRO7_PREFIX_SKIP_REUPLOAD=1, a chain
-    // is staged, the live history shares >= 1 block with the prompt and is NOT a strict prefix of
-    // it (that case keeps the eager reset so the longer disk snapshot is restored). On true it
+    // is staged and the live history shares >= 1 block with the prompt. On true it
     // records the deferral (pro7_http_defer_ + a per-request flag consumed by eval_prefill_impl,
     // which then performs the identical reset itself via `if (cur_pos_ > 0)
     // reset_sequence_impl(preserve)` and fail-closes through RestoreGuard on any miss/exception).
@@ -3023,7 +3022,7 @@ private:
     uint64_t  lastkv_dev_buf_bytes_ = 0;
     float*    d_lastkv_q_proj_ = nullptr;      // [kMaxM * 16, 256] f32, graph-capture-safe fixed address
     float*    d_lastkv_o_proj_ = nullptr;      // [kMaxM * 16, 256] f32
-    float*    d_lastkv_idx_proj_ = nullptr;    // v2: [16, 128] f32 (M <= 4 at 4 indexer heads)
+    float*    d_lastkv_idx_proj_ = nullptr;    // v2.1: [16, 4, 128] f32
     void init_lastkv_device();
     void release_lastkv_device() noexcept;
     static constexpr int PREFIX_BLOCK_TOKENS = 256;
@@ -4073,6 +4072,8 @@ private:
     // logits are on the host. Every reader of pro7_synced_rows_ / issuer of a Pro VII RPC joins first.
     void pro7_join_upload() noexcept;
     void reset_sequence_impl(bool preserve_pro7);
+    struct Pro7RestoreGuard;
+    bool pro7_begin_restore(int common_toks, bool state_matches, bool has_mm);
     void pro7_check_restore(std::span<const Hash128> hashes,
         const std::vector<std::shared_ptr<std::vector<uint8_t>>>& buffers,
         const std::vector<int>& copied);
@@ -6414,6 +6415,7 @@ private:
     bool pro7_stage_d2h_opt_ = false;
     cudaEvent_t                                           ev_pro7_pre_done_ = nullptr;
     bool pro7_restore_pending_ = false;
+    uint32_t pro7_restore_common_ = 0;
     uint32_t pro7_restore_rows_ = 0;
     std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>    pro7_synced_rows_{};
     std::array<std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>, hf::pro7_sidecar::kMaxPro7Slots>

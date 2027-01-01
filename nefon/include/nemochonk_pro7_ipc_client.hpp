@@ -30,6 +30,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -1752,6 +1753,186 @@ public:
     bool supports_livemem() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapLiveMem) != 0u;
     }
+    bool supports_repo_slab_5l() const noexcept {
+        return connected() && supports_repo_slab_5l_locked();
+    }
+
+    uint32_t repo_slab_5l_query_active() const noexcept {
+        return repo_active_layers_.load(std::memory_order_acquire);
+    }
+
+    hf::pro7_sidecar::Pro7RepoSlabMeta repo_slab_5l_meta(uint32_t* capacity = nullptr) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (capacity) *capacity = repo_capacity_;
+        return repo_;
+    }
+
+    // Op 17 Mount reserves rows only. Append accepts one packed K4V2 / I4 chunk.
+    bool mount_repo_slab_5l(uint32_t tokens, uint32_t id, hf::pro7_sidecar::Pro7RepoSlabMeta& meta,
+            hf::pro7_sidecar::Pro7RepoSlabOp op = hf::pro7_sidecar::Pro7RepoSlabOp::Mount,
+            uint32_t layer = hf::pro7_sidecar::kLayerAll, uint32_t start = 0,
+            std::span<const uint8_t> kv = {}, std::span<const uint8_t> idx = {}) noexcept {
+        using namespace hf::pro7_sidecar;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!check_alive_locked() || !supports_repo_slab_5l_locked()) return false;
+        Pro7CmdDesc c{};
+        c.opcode = static_cast<uint16_t>(Pro7Opcode::LiveMemKeyScan);
+        c.flags = kLiveMemFlagBosStripped | kLiveMemFlagRepoKvSlab5L | kLiveMemFlagRepoSlabCtl;
+        c.aux = static_cast<uint32_t>(op);
+        c.step = id;
+        c.layer = layer;
+        c.n_tokens = tokens;
+        c.past_len = start;
+        const bool append = op == Pro7RepoSlabOp::Append;
+        if (op != Pro7RepoSlabOp::Mount && (id != repo_.slab_id || meta.generation != repo_.generation))
+            return false;
+        if (append) {
+            if (tokens > kMaxAppendChunkTokens || repo_rebased_ ||
+                kv.size() != size_t{tokens} * kK4V2RowBytes ||
+                idx.size() != size_t{tokens} * kIdxI4RowBytes) return false;
+            c.payload_bytes = append_payload_bytes(tokens, 0, false);
+            if (c.payload_bytes > Pro7ShmLayout::kAppendSlotBytes) return false;
+            c.payload_offset = alloc_append_slot_locked();
+        }
+        // Capacity is reported only after Mount. The relay enforces its actual carve-out.
+        if (!validate_repo_slab_ctl(c, Pro7ShmLayout::kAppendSlabBytes,
+                                    append ? repo_.num_tokens : max_tokens())) return false;
+        if (append) {
+            if (start != repo_.layer_tokens[layer - kRepoSlabFirstQo]) return false;
+            auto* p = append_slab_ + c.payload_offset;
+            std::memset(p, 0, c.payload_bytes);
+            AppendChunkHdr hdr{};
+            hdr.n_tok = tokens;
+            std::memcpy(p, &hdr, sizeof(hdr));
+            p += sizeof(hdr);
+            std::memcpy(p, kv.data(), kv.size());
+            std::memcpy(p + align_up_u64(kv.size(), 64), idx.data(), idx.size());
+        }
+        c.seq = next_seq_++;
+        c.ts_host_ns = now_mono_ns();
+        sign_cmd(c);
+        Pro7RspDesc r{};
+        if (!send_and_wait_locked(c, r, RttBucket::Control, append_timeout_ms_) ||
+            r.status != static_cast<uint32_t>(Pro7Status::Ok) || r.layer != layer ||
+            r.payload_bytes || r.payload_offset != c.payload_offset || !r.reserved || r.reserved > UINT32_MAX)
+            return false;
+        if (append) {
+            if (r.reserved != repo_.generation || r.aux != start + tokens) return false;
+            repo_.layer_tokens[layer - kRepoSlabFirstQo] = r.aux;
+            if (r.aux == repo_.num_tokens) repo_.valid_layers_mask |= 1u << layer;
+            if (repo_acquired_) repo_active_layers_.store(repo_.valid_layers_mask, std::memory_order_release);
+        } else {
+            repo_active_layers_.store(0, std::memory_order_release);
+            repo_ = {};
+            repo_n_spans_ = 0;
+            repo_rebased_ = false;
+            repo_acquired_ = false;
+            if (op == Pro7RepoSlabOp::Mount) {
+                if (r.aux < tokens) return false;
+                repo_capacity_ = r.aux;
+                repo_.slab_id = id;
+                repo_.num_tokens = tokens;
+            }
+            repo_.generation = static_cast<uint32_t>(r.reserved);
+        }
+        meta = repo_;
+        return true;
+    }
+
+    // Producer holds the mount snapshot across chunks. A remount invalidates it.
+    bool append_repo_slab_5l(hf::pro7_sidecar::Pro7RepoSlabMeta& meta, uint32_t layer, uint32_t start,
+            std::span<const uint8_t> kv, std::span<const uint8_t> idx) noexcept {
+        using namespace hf::pro7_sidecar;
+        const auto rows = kv.size() / kK4V2RowBytes;
+        if (!rows || rows > kMaxAppendChunkTokens) return false;
+        return mount_repo_slab_5l(static_cast<uint32_t>(rows), meta.slab_id, meta,
+                                  Pro7RepoSlabOp::Append, layer, start, kv, idx);
+    }
+
+    // A host rebase changes offsets. Never expose the old HBM2 rows after compaction.
+    bool set_repo_slab_overlay(uint32_t id, uint32_t generation,
+            const hf::pro7_sidecar::Pro7BcbdTombstoneOverlay& tomb, uint32_t count,
+            bool rebased, bool acquired) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!check_alive_locked() || !id || repo_.slab_id != id || repo_.generation != generation ||
+            !hf::pro7_sidecar::bcbd_is_canonical(tomb, count)) return false;
+        repo_tomb_ = tomb;
+        repo_n_spans_ = count;
+        repo_rebased_ |= rebased;
+        repo_acquired_ = acquired;
+        repo_active_layers_.store(acquired && !repo_rebased_ ? repo_.valid_layers_mask : 0,
+                                  std::memory_order_release);
+        return true;
+    }
+
+    bool query_repo_slab_5l(uint32_t layer, uint32_t m, const float* q, const float* qi,
+            const float* weights, uint32_t topk, const hf::pro7_sidecar::Pro7LiveMemCardSpan& window,
+            float* out, float* lse, uint32_t kv_flags = 0) noexcept {
+        using namespace hf::pro7_sidecar;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!check_alive_locked() || !supports_repo_slab_5l_locked() || !repo_slab_5l_query_active() ||
+            !is_repo_slab_qo(layer) || !(repo_.valid_layers_mask & (1u << layer)) ||
+            !q || !qi || !weights || !out || !lse || !m || m > kMaxDecodeM || topk > kMaxTopK ||
+            uint64_t{window.tok_offset} + window.tok_len > repo_.num_tokens) return false;
+        const bool tomb = repo_n_spans_ != 0;
+        Pro7CmdDesc c{};
+        c.opcode = static_cast<uint16_t>(Pro7Opcode::LiveMemSidebandLse);
+        c.flags = kLiveMemFlagBosStripped | kLiveMemFlagRepoKvSlab5L | kLiveMemFlagRepoSlabScan;
+        if (tomb) c.flags |= kLiveMemFlagBcbdTombstone;
+        c.layer = layer;
+        c.n_tokens = m;
+        c.topk = static_cast<uint16_t>(topk);
+        c.aux = repo_.generation;
+        c.payload_bytes = repo_slab_scan_req_bytes(m, tomb);
+        Pro7LiveMemAttnReqHdr h{};
+        h.n_tokens = m;
+        h.layer_qo = layer;
+        h.n_cards = 1;
+        h.total_card_tokens = topk;
+        h.flags = c.flags;
+        h.kv_flags = kv_flags;
+        h.n_tombstone_spans = repo_n_spans_;
+        h.checksum = splitmix64_hash_56b(&h);
+        if (!validate_repo_slab_scan(c, Pro7ShmLayout::kQoSlotBytes, repo_.num_tokens) ||
+            !validate_repo_slab_scan_body(c, h, window, repo_tomb_)) return false;
+        c.payload_offset = alloc_qo_slot_locked();
+        auto* const slot = qo_slab_ + c.payload_offset;
+        std::memcpy(slot, &h, sizeof(h));
+        std::array<Pro7LiveMemCardSpan, kLiveMemMaxTopKCards> spans{};
+        spans[0] = window;
+        std::memcpy(slot + sizeof(h), spans.data(), sizeof(spans));
+        auto* p = slot + sizeof(h) + sizeof(spans);
+        if (tomb) {
+            std::memcpy(p, &repo_tomb_, sizeof(repo_tomb_));
+            p += sizeof(repo_tomb_);
+        }
+        f32_to_fp16_bulk(p, q, size_t{m} * kQHeads * kHeadDim);
+        p += decode_q_attn_bytes(m);
+        f32_to_fp16_bulk(p, qi, size_t{m} * kIdxHeads * kIdxDim);
+        std::memcpy(p + decode_q_idx_bytes(m), weights, decode_w_proj_bytes(m));
+        c.seq = next_seq_++;
+        c.step = ++step_counter_;
+        c.ts_host_ns = now_mono_ns();
+        sign_cmd(c);
+        Pro7RspDesc r{};
+        const auto dead = bcbd_dead_in_window(repo_tomb_, repo_n_spans_, window.tok_offset,
+                                              window.tok_offset + window.tok_len);
+        if (!send_and_wait_locked(c, r, RttBucket::Query, timeout_ms_) ||
+            r.status != static_cast<uint32_t>(Pro7Status::Ok) || r.layer != layer ||
+            r.reserved != repo_.generation || r.aux != std::min(topk, window.tok_len - dead) ||
+            r.payload_offset != c.payload_offset || r.payload_bytes != repo_slab_scan_rsp_bytes(m)) return false;
+        if (!r.aux) {
+            std::fill_n(out, size_t{m} * kQHeads * kHeadDim, 0.f);
+            std::fill_n(lse, size_t{m} * kQHeads, -std::numeric_limits<float>::infinity());
+        } else {
+            std::memcpy(out, slot, repo_slab_scan_attn_bytes(m));
+            std::memcpy(lse, slot + repo_slab_scan_attn_bytes(m), decode_lse_bytes(m));
+            const auto finite = [](float x) { return std::isfinite(x); };
+            if (!std::all_of(out, out + size_t{m} * kQHeads * kHeadDim, finite) ||
+                !std::all_of(lse, lse + size_t{m} * kQHeads, finite)) return false;
+        }
+        return true;
+    }
     bool supports_ttt20() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapTtt20) != 0u;
     }
@@ -2234,6 +2415,9 @@ private:
     bool supports_livemem_locked() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapLiveMem) != 0u;
     }
+    bool supports_repo_slab_5l_locked() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapRepoSlab5L) != 0u;
+    }
 
     void record_rpc_error_locked(uint32_t opcode, uint32_t status, bool timed_out) noexcept {
         last_error_opcode_.store(opcode, std::memory_order_relaxed);
@@ -2626,7 +2810,8 @@ private:
                 // AppendKvChunk echoes cmd.payload_offset inside append_slab (64 MiB) with payload_bytes == 0,
                 // whereas all other opcodes reference qo_slab (8.75 MiB). Validate against the matching slab!
                 const bool is_append =
-                    (cmd.opcode == static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::AppendKvChunk));
+                    (cmd.opcode == static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::AppendKvChunk)) ||
+                    hf::pro7_sidecar::is_repo_slab_append(cmd);
                 const uint64_t rsp_slab_bytes = is_append
                     ? hf::pro7_sidecar::Pro7ShmLayout::kAppendSlabBytes
                     : hf::pro7_sidecar::Pro7ShmLayout::kQoSlabBytes;
@@ -2887,6 +3072,9 @@ private:
         arena_bytes_ = 0ull;
         dual_k8v8_ = false;
         sidecar_caps_.store(0u, std::memory_order_relaxed);
+        repo_active_layers_.store(0, std::memory_order_release);
+        repo_capacity_ = 0;
+        repo_ = {};
         num_slots_.store(1u, std::memory_order_relaxed);
         slot_stride_.store(0ull, std::memory_order_relaxed);
         layer_past_len_.fill(0u);
@@ -2894,6 +3082,13 @@ private:
     }
 
     mutable std::mutex mu_;
+    hf::pro7_sidecar::Pro7RepoSlabMeta repo_{};
+    hf::pro7_sidecar::Pro7BcbdTombstoneOverlay repo_tomb_{};
+    uint32_t repo_n_spans_ = 0;
+    uint32_t repo_capacity_ = 0;
+    bool repo_rebased_ = false;
+    bool repo_acquired_ = false;
+    std::atomic<uint32_t> repo_active_layers_{0};
     std::atomic<bool>     connected_{false};
     std::atomic<uint64_t> max_tokens_{0};
     std::atomic<uint32_t> k_pro_{0};

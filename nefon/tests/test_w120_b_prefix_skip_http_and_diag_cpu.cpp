@@ -2,7 +2,7 @@
 //
 // Part 1 - W119b-A Pro VII prefix skip vs the HTTP `reset_before_prefill` pre-reset:
 //   * decide_http_reset(): flag OFF => always eager (bit-identical); no candidate / mm / AG
-//     hybrid / MTP window / < 1 common block / strict live prefix => eager; diverging live
+//     hybrid / MTP window / < 1 common block => eager; strict or diverging live
 //     history with >= 1 shared block => defer. common_prefix_len() is bounded by the history
 //     vector length (no OOB read on a history/cur_pos mismatch).
 //   * engine_reset_before_prefill() (production helper from nemochonk_http_server.hpp) with a
@@ -87,6 +87,10 @@ static std::vector<Hash128> chain_of(const Hash128& seed, const std::vector<int6
 // ============================================================================
 static void test_decide_http_reset() {
     using enum w120b::HttpResetDecision;
+    const auto warm = hf::nemochonk::plan_nemochonk_prefill(432276, 432128, 432400);
+    CHECK(!warm.reset_before_prefill && warm.eval_start == 0);
+    const auto warm_max = hf::nemochonk::plan_nemochonk_prefill(432605, 432384, 432607);
+    CHECK(!warm_max.reset_before_prefill && warm_max.eval_start == 0);
     w120b::HttpResetDeferQuery q;
     q.flag_enabled = true; q.candidate_available = true;
     q.cur_pos = 432306; q.n_tokens = 432444; q.common_toks = 432128;
@@ -105,9 +109,9 @@ static void test_decide_http_reset() {
     CHECK(w120b::decide_http_reset(q) == kEagerReset);            // < 1 block: preserve can never be true
     q.common_toks = 256;
     CHECK(w120b::decide_http_reset(q) == kDeferToEvalPrefill);
-    // Strict live prefix (the reason the HTTP pre-reset exists) => eager, longer disk restore.
+    // Strict live prefix => defer and force longer disk restore.
     q.common_toks = q.cur_pos;
-    CHECK(w120b::decide_http_reset(q) == kEagerReset);
+    CHECK(w120b::decide_http_reset(q) == kDeferToEvalPrefill);
     CHECK(w120b::live_is_strict_prefix(10, 20, 10));
     CHECK(!w120b::live_is_strict_prefix(20, 20, 20));   // live == prompt: not a strict prefix
     CHECK(!w120b::live_is_strict_prefix(30, 20, 20));   // live longer than prompt
@@ -253,7 +257,7 @@ struct MockEngine {
         bool any_past = false;
         for (auto s : synced) any_past = any_past || (s > target);
         if (!any_past) return;
-        if (!pending) prefix.invalidate();
+        if (!pending) prefix.clamp_to(target);
         ++truncate_calls; last_truncate_target = target;
         synced.fill(target);
     }
@@ -302,7 +306,7 @@ struct MockEngine {
             while (common < lim && history[size_t(common)] == tokens[size_t(common)]) ++common;
         }
         last_common = common;
-        const bool already_matches = (cur_pos > 0 && cur_pos < n_tokens && common == cur_pos);
+        const bool already_matches = !deferred && w120b::live_is_strict_prefix(cur_pos, n_tokens, common);
         if (already_matches) return cur_pos; // live extend (never taken after an HTTP deferral)
         const bool preserve = prefix.available() && common >= int(block) && connected && !has_mm;
         if (deferred && !preserve) defer.fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -517,16 +521,18 @@ static void test_http_eager_cases() {
         hf::nemochonk::engine_reset_before_prefill(e, s.turn2.data(), int(s.turn2.size()), nullptr);
         CHECK(e.reset_seq_calls == 1 && e.defer.defers.load() == 0);
     }
-    // Strict live prefix (live is a prefix of the prompt, disk longer): keep the eager reset so the
-    // LONGER disk snapshot is restored instead of extending the shorter live prefix.
+    // Strict prefix still selects a longer disk snapshot after deferral.
     {
         MockEngine e; setup_turn1(e, s, true);
         std::vector<int64_t> longer = e.history;
-        longer.push_back(7); longer.push_back(8);
+        longer.resize(432400, 7);
+        e.publish_disk(longer, 1689);
         const auto plan = hf::nemochonk::plan_nemochonk_prefill(longer.size(), 432384, e.cur_pos);
         CHECK(plan.reset_before_prefill);
         hf::nemochonk::engine_reset_before_prefill(e, longer.data(), int(longer.size()), nullptr);
-        CHECK(e.reset_seq_calls == 1 && e.defer.defers.load() == 0);
+        CHECK(e.reset_seq_calls == 0 && e.defer.defers.load() == 1);
+        CHECK(e.eval_prefill(longer.data(), int(longer.size())) == 432384);
+        CHECK(e.prefix.saved == 432128);
     }
     // Fewer than one shared block: eager.
     {
