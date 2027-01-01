@@ -24098,6 +24098,7 @@ void NemoChonkEngine::rearm_hot_vram_tier_from_spilled() {
     cow_pending_meta_invalidate_ = false;
     resident_.clear();
     activate_hot_vram_tier_pointers();
+    scrub_solo_spill_state_for_rearm(); // Wave-119 A: after the CoW arena + resident_ are gone
     if (mflashkv_gpu_enabled_ && stream_ && !w51_stream_is_capturing(stream_) && !aql_state_poisoned_) {
         invalidate_mflashkv_gpu_all_dispatch();
         mflashkv_gpu_dirty_from_prefill_ = false;
@@ -24110,6 +24111,46 @@ void NemoChonkEngine::rearm_hot_vram_tier_from_spilled() {
         (void)madvise(h_dsa_idx_k_pageable_, dsa_idx_k_pageable_bytes_, MADV_DONTNEED);
     }
 #endif
+}
+
+void NemoChonkEngine::scrub_solo_spill_state_for_rearm() noexcept {
+    const bool capturing = (stream_ == nullptr) || w51_stream_is_capturing(stream_) || aql_state_poisoned_;
+    const auto plan = hf::nemochonk::w119a::plan_rearm_scrub(
+        /*rearm_will_run=*/true,
+        d_dsa_idx_k_hot_ != nullptr && dsa_idx_k_hot_layer_bytes_ > 0 && num_indexer_layers_ > 0,
+        capturing);
+    if (plan.sid_block_summaries) {
+        // cpu_idx_built_blocks_, sid_gpu_built_blocks_, Dual-Zone, RqBalsa18, P1-C tag,
+        // SID64 host+device (incl. warm tau, W80/W85 prefill state), idx bounce watermarks.
+        invalidate_sid_block_summaries();
+    }
+    if (plan.superblock_registry) {
+        // Superblock fingerprints are keyed by the child array address, which the B=4 cohort reuses
+        // (slot0 == the solo base). reset_sequence() skips this purge on its preserve branch.
+        try {
+            std::vector<const avx512_idx::Avx512BlockSummary*> bases;
+            bases.reserve(cpu_idx_summaries_.size() + w115_b4_idx_sums_.size());
+            for (const auto& layer : cpu_idx_summaries_) if (!layer.empty()) bases.push_back(layer.data());
+            for (const auto& v : w115_b4_idx_sums_) if (!v.empty()) bases.push_back(v.data());
+            std::lock_guard<std::mutex> lock(avx512_idx::super_detail::registry_mutex());
+            (void)hf::nemochonk::w119a::purge_registry_bases(avx512_idx::super_detail::registry(), bases);
+        } catch (...) {
+            // bad_alloc / mutex system error: disable superblocks (exact dense screen, fail closed).
+            avx512_idx::super_detail::registry_disabled().store(true, std::memory_order_relaxed);
+        }
+    }
+    if (plan.w115_built) {
+        w115_b4_idx_invalidate_all();
+    }
+    if (plan.zero_hot_idx) {
+        // The P1-C hot alias used d_dsa_idx_k_hot_ as a single-shot slab for the solo rows; those
+        // bytes become slot-partition rows [written, slot_hot_vram_cap_) at the next multi-slot spill.
+        const size_t bytes = static_cast<size_t>(num_indexer_layers_) * dsa_idx_k_hot_layer_bytes_;
+        if (cudaMemsetAsync(d_dsa_idx_k_hot_, 0, bytes, stream_) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+    }
+    ++w119_rearm_scrubs_;
 }
 
 bool NemoChonkEngine::try_rearm_hot_vram_for_batch(size_t needed_tokens) {

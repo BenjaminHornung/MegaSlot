@@ -1465,6 +1465,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-108-A: opt-in long-context Prefill NoPE-DSA offload (past_len >= 32768) to Radeon Pro VII HBM2 via sub_m=8 tiled DsaPrefillChunk (default 0)"),
         detail::mk_bool("NEFON_PRO7_ROLM_LEND_RPC", "0",
                         "Wave-108-A: opt-in zero-indexer-scan ROLM V4 Pass-2 (DsaDecodeRolmR2=9 + kPro7FlagStashTopk) and LEND donor qo=7 far-query fast-path on Pro VII HBM2 (default 0)"),
+        detail::mk_bool("NEFON_PRO7_LAZY_TRUNCATE", "0",
+                        "Wave-118-A: fold Pro VII rollback truncate_sequence/truncate_slot into the next contiguous AppendKvChunk instead of a blocking RPC (default 0 = eager truncate)"),
         detail::mk_bool("NEFON_PRO7_PIPELINE_APPEND_QUERY", "1",
                         "Wave-110B: pipeline Pro VII AppendKvChunk + DsaDecodeStep back-to-back on the FIFO SPSC command ring (2 in-flight, eliminates 8 OCuLink RTTs/round; default 1, 0=sync rollback)"),
         detail::mk_bool("NEFON_PRO7_BOX64", "0",

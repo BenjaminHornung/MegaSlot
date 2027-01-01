@@ -39,6 +39,7 @@
 #include "nemochonk_w114_prefill_pack.hpp" // Wave-114 C: Step-5 exact byte math + NEFON_PREFILL_2048_PACK planner (pure C++20)
 #include "nemochonk_w115_b4_spill_idx.hpp" // Wave-115 P0: W49A spilled B=4 host-idx stride + decode clock (pure C++20)
 #include "nemochonk_w117_b4_spill_gpu_idx.hpp" // Wave-117 A: opt-in GPU idx for W49A spilled B=4 (pure C++20)
+#include "nemochonk_w119_rearm_scrub.hpp" // Wave-119 A: solo spill -> Hot-VRAM re-arm state scrub (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -5114,6 +5115,7 @@ private:
     bool                  w117_b4_spill_gpu_idx_ = false;   // Wave-117 A: NEFON_B4_SPILL_GPU_IDX (default OFF)
     uint64_t              w117_b4_spill_gpu_idx_steps_ = 0;
     uint64_t              w117_b4_spill_gpu_idx_fallbacks_ = 0;
+    uint64_t              w119_rearm_scrubs_ = 0; // Wave-119 A: solo spill -> Hot-VRAM re-arm scrubs
     bool                  p1c_auto_hot_alias_with_remirror_ = true;
     bool                  p1c_hot_alias_env_forced_off_ = false;
     bool                  p1c_hot_alias_dirtied_dual_zone_ = false;
@@ -5248,6 +5250,9 @@ private:
     void activate_hot_vram_tier_pointers() noexcept;
     void activate_pageable_8m_pointers() noexcept;
     void rearm_hot_vram_tier_from_spilled();
+    // Wave-119 A: drop every solo-derived offset-0 cache that reset_sequence() kept for the
+    // (now discarded) CoW arena, so a B=4 cohort after a solo >hot turn starts like a fresh boot.
+    void scrub_solo_spill_state_for_rearm() noexcept;
     void maybe_spill_hot_tier_to_pageable(int needed_end);
     void spill_hot_tier_to_pageable(int valid_rows);
     void spill_hot_tier_multislot_to_pageable();

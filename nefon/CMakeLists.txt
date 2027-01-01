@@ -2832,6 +2832,18 @@ if(BUILD_TESTING)
         target_link_libraries(test_w117_a_b4_gpu_idx_cpu PRIVATE Threads::Threads)
         add_test(NAME test_w117_a_b4_gpu_idx_cpu COMMAND test_w117_a_b4_gpu_idx_cpu)
     endif()
+    # CPU-only: Wave-119 Track A solo 432K spilled turn -> Hot-VRAM re-arm -> B=4 4x68K slot0 state scrub
+    # (real AVX-512 indexer + superblock registry, legacy leak repro vs fixed vs fresh boot). ASan+UBSan.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w119_a_solo432k_to_b4_slot0_cpu tests/test_w119_a_solo432k_to_b4_slot0_cpu.cpp)
+        target_include_directories(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE -march=native -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE Threads::Threads)
+        add_test(NAME test_w119_a_solo432k_to_b4_slot0_cpu COMMAND test_w119_a_solo432k_to_b4_slot0_cpu)
+    endif()
 
     # CPU-only: Wave-117 Track C XTX/host 432K Pro VII phase profiler, append routing, zero-copy O/LSE.
     # Pure C++20 + Pro7 IPC client header, ASan+UBSan.
