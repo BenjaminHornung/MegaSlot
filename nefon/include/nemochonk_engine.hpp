@@ -84,6 +84,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_linear_kv_stage.hpp" // Wave-109 Track D: double-buffered linear pinned-bounce KV staging
 #include "nemochonk_linear_idx_stage.hpp" // Wave-110 Track D: double-buffered linear pinned-bounce INT4 idx staging
 #include "nemochonk_batch_unlock_policy.hpp"
+#include "nemochonk_w126_a_router_m16_mtp.hpp" // Wave-126A: N48 root_row_mask + s_ids[256] + adaptive K=3 (M=16) + batched sparse MTP
 #include "nemochonk_fastloop_m8_wiring.hpp" // Wave-114-B: FastLoop M=8 host-side control plane (opt-in, read-only)
 #include "nemochonk_fastloop_m8_fused.hpp" // Wave-116 Track A: FastLoop M=8 fused data-plane control core (opt-in, host-only)
 #include "nemochonk_agentic_ttft.hpp"
@@ -1961,6 +1962,14 @@ public:
     // True once the d_idx_scores_ tail of d_shared_big_ hosts the W125-B control region (+ KV stash).
     bool     b4_ctrl_region_ready() const noexcept { return b4_ctrl_base_ != nullptr; }
     size_t   b4_ctrl_region_bytes() const noexcept { return b4_ctrl_bytes_; }
+    // Wave-126A telemetry (exported under /api/stats -> batch_unlock).
+    bool     b4_mtp_adaptive_k3_enabled() const noexcept { return b4_mtp_adaptive_k3_enabled_; }
+    uint64_t b4_mtp_k3_slots_promoted() const noexcept { return b4_mtp_k3_slots_promoted_; }
+    uint64_t b4_mtp_k3_slots_held_k2() const noexcept { return b4_mtp_k3_slots_held_k2_; }
+    bool     b4_router_root_mask_active() const noexcept { return max_batch_slots_ > 1; }
+    bool     b4_mtp_sparse_batched_enabled() const noexcept { return b4_mtp_sparse_batched_enabled_; }
+    uint64_t b4_mtp_sparse_batched_calls() const noexcept { return b4_mtp_sparse_batched_calls_; }
+    uint64_t b4_mtp_sparse_batched_fallbacks() const noexcept { return b4_mtp_sparse_batched_fallbacks_; }
     struct MtpProfileStats {
         uint64_t draft_calls = 0;
         uint64_t draft_steps_run = 0;
@@ -2944,6 +2953,8 @@ public:
     uint64_t w123_b4_spill_graph_attempts() const noexcept { return w123_b4_spill_graph_stats_.attempts.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_hits() const noexcept { return w123_b4_spill_graph_stats_.hits.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_captures() const noexcept { return w123_b4_spill_graph_stats_.captures.load(std::memory_order_relaxed); }
+    uint64_t b4_spill_graph_cache_evictions() const noexcept { return b4_verify_evictions_.load(std::memory_order_relaxed); }
+    uint64_t b4_spill_graph_live_entries() const noexcept { return b4_verify_live_.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_rejects() const noexcept { return w123_b4_spill_graph_stats_.rejects.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_destroy_calls() const noexcept { return w123_b4_spill_graph_stats_.destroy_calls.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_destroy_skipped() const noexcept { return w123_b4_spill_graph_stats_.destroy_skipped.load(std::memory_order_relaxed); }
@@ -3501,6 +3512,7 @@ private:
     };
     static constexpr int BATCH_GRAPH_CACHE_SLOTS = w124::decode_slots;
     static constexpr int BATCH_MTP_GRAPH_CACHE_SLOTS = w124::mtp_slots;
+    static constexpr int BATCH_VERIFY_GRAPH_CACHE_MAX_SLOTS = hf::nemochonk::w126a::kAdaptiveK3GraphSlots;
 
     // Post-arena sidecar control block for graph-captured DICE inside Batch-MTP draft
     // (kept separate from BatchMtpDraftCtrl in nemochonk_kernels.cuh).
@@ -3529,6 +3541,7 @@ private:
         uint64_t slot_perm_key = 0; // Wave-86 T3: disjoint per-slot ptr/hist11 isolation
         bool v4_loop_enabled = false;
         bool nowait_dh16 = false;
+        bool sparse_batched = false; // Wave-126A: isolate NEFON_B4_MTP_SPARSE_BATCHED=1 captured graphs
         float spec_min = 0.0f;
         float spec_chain1 = 0.0f;
         float spec_chain2 = 0.0f;
@@ -3578,15 +3591,17 @@ private:
         bool nowait_per_row = false;
         BatchVerifySampleKey sample[MAX_BATCH_SLOTS] = {};
         hf::nemochonk::w123::B4SpillGraphKeyExt w123{}; // Wave-123 F: tier/stride/bucket/slots/adapter/depth/gen (never alias hot & spilled)
-        // Wave-125-B1: hard-slot mask of a MIXED per-slot SpecDepth step (0 = no compaction). The compacted
-        // row map / per-slot row counts are baked kernel ARG constants, so the mask MUST be part of the key.
+        // Mixed verify only. Packet mode keys the compact launch width, legacy keys baked counts.
         uint32_t b4_hard_mask = 0;
+        // Wave-126A: baked router root_row_mask (non-zero ONLY when NEFON_MOE_TOPK_TAU_DRAFT < 0.9999f).
+        uint32_t router_root_row_mask = 0;
         bool operator==(const BatchVerifyGraphKey&) const = default;
     };
     struct BatchVerifyGraphEntry {
         cudaGraphExec_t exec = nullptr;
         BatchVerifyGraphKey key{};
         uint64_t last_use = 0;
+        uint64_t stash_gathers = 0, stash_reuses = 0, stash_bytes = 0;
     };
 
     struct EngineStreamIndexState {
@@ -4390,7 +4405,8 @@ private:
         bool first_chunk_already_read = false,
         const float* next_r1 = nullptr, const float* next_nw1 = nullptr, float* next_out1 = nullptr,
         const float* next_r2 = nullptr, const float* next_nw2 = nullptr, float* next_out2 = nullptr,
-        bool* did_fuse_next_read = nullptr, SbPhase phase = SbPhase::All);
+        bool* did_fuse_next_read = nullptr, SbPhase phase = SbPhase::All,
+        bool* dual_ready = nullptr);
     BatchGdpDeltaOut batch_gdp_delta_for_layer(int gdp_ordinal) const noexcept;
     BatchGdpDeltaOut v4_batch_gdp_delta_for_pair(int pair_slot) const noexcept;
     void release_batch_mtp_buffers() noexcept;
@@ -5336,6 +5352,7 @@ private:
     std::atomic<uint64_t> b4_idx_scans_m1_{0};
     std::atomic<uint64_t> b4_idx_scans_m2m3_{0};
     bool                  w123_b4_spilled_verify_graph_ = false;   // Wave-123 F: NEFON_B4_SPILLED_VERIFY_GRAPH (default OFF)
+    bool b4_sb_short256_ = false, b4_sb_dual_fuse_ = false;
     bool                  b4_sb_per_row_decensor_enabled_ = false; // Wave-125 C: NEFON_B4_SB_PER_ROW_DECENSOR (default OFF)
     bool                  b4_spill_graph_churn_fix_ = false;       // Wave-125 C: NEFON_B4_SPILL_GRAPH_CHURN_FIX (default OFF)
     hf::nemochonk::w123::B4SpillGraphInvalidateReason pending_b4_spill_inv_reason_ =
@@ -5365,6 +5382,10 @@ private:
     std::atomic<uint64_t> w125_b4_box64_fallbacks_{0};
     std::atomic<uint64_t> w125_b4_box64_builds_{0};
     std::atomic<uint64_t> w125_b4_box64_dev_fb_{0};
+    std::atomic<uint64_t> w125_b4_box64_fb_overflow_{0};
+    std::atomic<uint64_t> w125_b4_box64_fb_bypass_{0};
+    std::atomic<uint64_t> w125_b4_box64_fb_toolong_{0};
+    std::atomic<uint64_t> w125_b4_box64_dev_scans_{0};
     std::atomic<uint64_t> w125_b4_box64_dev_total_{0};
     std::atomic<uint64_t> w125_b4_box64_dev_active_{0};
     std::chrono::steady_clock::time_point w125_b4_box64_last_poll_{};
@@ -5903,6 +5924,21 @@ private:
     uint64_t  b4_specdepth_reject_counts_[hf::nemochonk::w111::kB4SpecDepthRejectCount] = {};
     uint64_t  b4_specdepth_h_hist_[hf::nemochonk::w111::kB4SpecDepthHistBuckets] = {};
     uint64_t  b4_specdepth_persistent_steps_ = 0;
+    // Wave-126A: exact router root_row_mask for solo (1u) or B>1 packets (including compacted W125-B1 packets).
+    uint32_t active_router_root_row_mask(const BatchDecodePacket* d_batch_pkt, int M) const noexcept {
+        if (d_batch_pkt == nullptr || h_batch_pkt_ == nullptr || M <= 1) {
+            return hf::nemochonk::w126a::kDefaultSoloRootRowMask;
+        }
+        return hf::nemochonk::w126a::compute_root_row_mask_from_row_k(h_batch_pkt_->row_k_idx, M);
+    }
+    // ---- Wave-126A: adaptive K=3 (M=16) & batched sparse MTP drafting (default OFF) ----
+    bool      b4_mtp_adaptive_k3_enabled_ = false;
+    float     b4_mtp_k3_prob_tau_ = hf::nemochonk::w126a::kDefaultK3ProbTau;
+    uint64_t  b4_mtp_k3_slots_promoted_ = 0;
+    uint64_t  b4_mtp_k3_slots_held_k2_ = 0;
+    bool      b4_mtp_sparse_batched_enabled_ = false;
+    uint64_t  b4_mtp_sparse_batched_calls_ = 0;
+    uint64_t  b4_mtp_sparse_batched_fallbacks_ = 0;
     // ---- Wave-125-B1: per-slot SpecDepth + V4 m=2..k active-row compaction (NEFON_B4_PER_ROW_SPECDEPTH, default OFF) ----
     bool      b4_per_row_specdepth_enabled_ = false;
     // ---- Wave-125-B2: DSA K4V2 gather stash across V4 m=1 -> m=2 -> m=3 (NEFON_B4_KV_GATHER_STASH, default OFF) ----
@@ -5936,6 +5972,9 @@ private:
     int       b4_compact_step_rows_ = 0;                     // M_hard
     int       b4_compact_step_eff_k_ = 1;                    // eff_k_micro the step will run
     hf::nemochonk::w125b::B4HardRows b4_compact_step_hard_rows_{};
+    hf::nemochonk::w125b::B4PktLayout* d_b4_pkt_layout_ = nullptr;
+    int32_t* d_b4_hard_rows_ = nullptr;
+    bool b4_kv_stash_mixed_ = false;
     int       active_v4_pair_eff_k_micro_ = 1;               // eff_k_micro of the pair loop in progress (W125-B2 trigger)
     // Saved originals of every row-position-indexed pointer swapped during a compacted pair (RAII-style).
     struct B4PairCompactionState {
@@ -6282,7 +6321,8 @@ private:
     uint64_t batch_graph_clock_ = 0;
     bool use_batch_mtp_graphs_ = true;            // NEFON_BATCH_MTP_GRAPHS
     std::vector<std::array<BatchMtpDraftGraphEntry, BATCH_MTP_GRAPH_CACHE_SLOTS>> batch_mtp_draft_graph_cache_{MAX_BATCH_SLOTS + 1};
-    std::vector<std::array<BatchVerifyGraphEntry, BATCH_MTP_GRAPH_CACHE_SLOTS>> batch_verify_graph_cache_{MAX_BATCH_SLOTS + 1};
+    std::vector<std::vector<BatchVerifyGraphEntry>> batch_verify_graph_cache_{MAX_BATCH_SLOTS + 1};
+    std::atomic<uint64_t> b4_verify_evictions_{0}, b4_verify_live_{0};
     uint64_t batch_mtp_graph_clock_ = 0;
     // Wave-123 F: bumped by destroy_batch_graphs() (reached via destroy_m1_graphs on spill / rearm, and by
     // reset_sequence_impl / set_mtp_graphs_enabled / init_impl / set_mask_reserved_992_995) and baked into

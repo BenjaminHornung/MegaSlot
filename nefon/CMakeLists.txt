@@ -3035,6 +3035,25 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w125_b_specdepth_kvstash_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w125_b_specdepth_kvstash_cpu COMMAND test_w125_b_specdepth_kvstash_cpu)
+
+        # CPU-only: Wave-126A N48 Stage-1 router fixes (root_row_mask across all 5 sites, s_ids[256] for M=16),
+        # adaptive K=3 (M=16) Batch-MTP (NEFON_B4_MTP_ADAPTIVE_K3), and batched sparse MTP drafting
+        # (NEFON_B4_MTP_SPARSE_BATCHED). ASan+UBSan, -Werror -UNDEBUG.
+        add_executable(test_w126_a_router_m16_mtp_cpu tests/test_w126_a_router_m16_mtp_cpu.cpp)
+        target_include_directories(test_w126_a_router_m16_mtp_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w126_a_router_m16_mtp_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w126_a_router_m16_mtp_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w126_a_router_m16_mtp_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w126_a_router_m16_mtp_cpu COMMAND test_w126_a_router_m16_mtp_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
+        add_executable(test_w126_b_graph_kvstash_box64_cpu tests/test_w126_b_graph_kvstash_box64_cpu.cpp)
+        target_include_directories(test_w126_b_graph_kvstash_box64_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w126_b_graph_kvstash_box64_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w126_b_graph_kvstash_box64_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w126_b_graph_kvstash_box64_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w126_b_graph_kvstash_box64_cpu COMMAND test_w126_b_graph_kvstash_box64_cpu)
     endif()
 
     # CPU-only: Wave-125-A NEFON_B4_VRAM_BOX64_INDEX (default OFF) -- 17 MiB Box64 in XTX VRAM for the
@@ -3065,6 +3084,15 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w124_a1_b4_prefill_turbo_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w124_a1_b4_prefill_turbo_cpu COMMAND test_w124_a1_b4_prefill_turbo_cpu)
+
+        add_executable(test_w126_c_prefill_rocket_cpu tests/test_w126_c_prefill_rocket_cpu.cpp)
+        target_include_directories(test_w126_c_prefill_rocket_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w126_c_prefill_rocket_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w126_c_prefill_rocket_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w126_c_prefill_rocket_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w126_c_prefill_rocket_cpu COMMAND test_w126_c_prefill_rocket_cpu)
 
         add_executable(test_w125_c_sb_decensor_graph_churn_cpu tests/test_w125_c_sb_decensor_graph_churn_cpu.cpp)
         target_include_directories(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE

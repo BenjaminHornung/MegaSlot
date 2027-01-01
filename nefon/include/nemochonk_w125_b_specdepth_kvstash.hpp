@@ -179,12 +179,13 @@ inline void classify_b4_specdepth_slot(
     return static_cast<uint64_t>(M - rows_hard) * static_cast<uint64_t>(std::min(eff_k_micro, kSpecDepthMaxKMicro) - 1);
 }
 
-// Graph-key contract: a mixed step bakes per-slot hard row counts (4 bits per slot: 0 = easy,
+// Packet mode keys only the compact width. Legacy mode bakes hard row counts (4 bits per slot: 0 = easy,
 // 1..15 = hard rows of slot b), uniquely identifying BOTH hard_mask and exact hard_rows[b]
 // (collision-proof even under uniform_sampling with slot_perm_key == 0); non-mixed steps key as 0.
-[[nodiscard]] constexpr uint32_t b4_compaction_graph_key_mask(const B4PerSlotPlan& p) noexcept
+[[nodiscard]] constexpr uint32_t b4_compaction_graph_key_mask(const B4PerSlotPlan& p, bool packet_driven = false) noexcept
 {
     if (!p.valid || !p.mixed) return 0u;
+    if (packet_driven) return static_cast<uint32_t>(p.rows_hard);
     uint32_t packed = 0u;
     for (int b = 0; b < kMaxSlots; ++b) {
         if (p.depth[b] == B4SlotDepth::Hard && p.rows[b] > 0) {
@@ -205,7 +206,7 @@ struct B4PktLayout {
     int32_t pkt_bytes = 0;         // sizeof(BatchDecodePacket) (multiple of 16, <= 1280)
     int32_t max_slots = 8;         // MAX_BATCH_SLOTS
 };
-// Baked per V4 pair into the verify graph: rows[b] = number of rows of slot b (starting at the
+// Uploaded per mixed step or baked into the graph. rows[b] = number of rows of slot b (starting at the
 // packet's row_off[b]) to compact; 0 = easy slot (or beyond B). Never derived from the device
 // packet's slot_dk (which cg_ass may have masked).
 struct B4HardRows { int32_t rows[8] = {}; };
@@ -270,6 +271,13 @@ struct B4CompactCtrlLayout {
 // ============================================================================
 
 // Linear VRAM stash slot of selected position k (0..topk_cap-1) of row r.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr int b4_stash_row(int m, const int32_t* row_map) noexcept {
+    return row_map ? row_map[m] : m;
+}
+
 [[nodiscard]] constexpr size_t b4_kv_stash_offset(int row, int k, int topk_cap) noexcept
 {
     return (static_cast<size_t>(row) * static_cast<size_t>(topk_cap) + static_cast<size_t>(k)) *

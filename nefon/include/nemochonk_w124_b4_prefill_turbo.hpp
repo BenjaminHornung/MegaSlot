@@ -20,6 +20,12 @@ inline int slice_budget(const char* raw) noexcept {
     return n - n % 256;
 }
 
+inline constexpr int interleave_budget(bool adaptive, bool decoding, int tokens) noexcept {
+    if (!tokens) return 0;
+    if (!adaptive) return decoding ? tokens : 0;
+    return decoding ? std::min(tokens, 2048) : 4096;
+}
+
 struct Prefill {
     int total = 0;
     int cursor = 0;
@@ -144,18 +150,21 @@ inline DecensorRowScheduleResult build_decensor_row_mode_schedule(
 inline int wide_rows(Reject& reason, Tier tier, int pos, int end, int prefix_end,
                      int wide, int chunk, const int64_t* ids = nullptr, bool think = false,
                      int64_t open = -1, int64_t close = -1,
-                     bool per_row_decensor = false) noexcept {
+                     bool per_row_decensor = false, bool short256 = false) noexcept {
     if (reason != Reject::ok) return 0;
+    const int minimum = short256 ? 256 : 512;
     if (chunk < 256 || wide / chunk < 2) reason = Reject::scratch;
-    else if (pos < 0 || pos % 256) reason = Reject::alignment;
+    // Slot KV uses absolute token indices. Only the local tile count needs rounding.
+    // The caller still splits at the absolute checkpoint and the V4 tail.
+    else if (pos < 0 || (!short256 && pos % 256)) reason = Reject::alignment;
     else if (prefix_end <= pos) reason = Reject::tail;
     if (reason != Reject::ok) return 0;
     const int n = std::min({4096, wide, end - pos, prefix_end - pos});
     int rows = n - n % 256;
-    if (rows < 512) reason = Reject::short_range;
+    if (rows < minimum) reason = Reject::short_range;
     else if (pos < tier.hot_cap && rows > tier.hot_cap - pos) reason = Reject::straddle;
     else if (!tier.permits(pos, rows)) reason = Reject::tier;
-    else if (!per_row_decensor && ids && (rows = stable_rows(ids, rows, think, open, close)) < 512)
+    else if (!per_row_decensor && ids && (rows = stable_rows(ids, rows, think, open, close)) < minimum)
         reason = Reject::decensor_mode;
     return reason == Reject::ok ? rows : 0;
 }
@@ -193,7 +202,13 @@ inline constexpr bool non_moe_sb_can_fuse_next_read(
     return next_out1 != mixed_buf && next_out2 != mixed_buf;
 }
 
+inline constexpr bool dual_shape(int rows, int chunk, int hidden, size_t shared_floats) noexcept {
+    return chunk > 0 && rows > chunk && rows - chunk <= chunk && hidden > 0 &&
+           size_t(rows) * size_t(hidden) <= shared_floats;
+}
+
 struct Counters {
+    std::atomic<uint64_t> dual_fuse_hits{}, slices4096{}, short256_hits{};
     std::atomic<uint64_t> chunks{}, tokens{}, fallbacks{}, slices{}, yields{};
     std::atomic<uint64_t> steps{}, verified{}, accepted{};
     std::array<std::atomic<uint64_t>, size_t(Reject::count)> rejects{};

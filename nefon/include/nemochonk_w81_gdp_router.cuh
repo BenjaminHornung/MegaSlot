@@ -171,7 +171,7 @@ bool launch_w85_gdp_deltalog_commit_all32(
     cudaStream_t stream);
 
 // Wave-81 Target B: Fused 1-CTA (128t) Router Top-K + Exl3GroupPlanDev (+ optional overlapped WHT-128 PreRot).
-// Eliminates 28 launches & 28 barriers per verify step (M in [2, 8], E <= 512, top_k <= 16, M * top_k <= 128).
+// Eliminates 28 launches & 28 barriers per verify step (M in [2, 16], E <= 512, top_k <= 16, M * top_k <= 256).
 void launch_w81_router_topk_and_moe_plan(
     const float* router_logits,
     const float* router_biases,
@@ -190,7 +190,8 @@ void launch_w81_router_topk_and_moe_plan(
     const Exl3MoeExpertDev* experts,
     half* x_rot_pairs,
     int L,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t root_row_mask = 1u);
 
 // Wave-87 Track 1 (WSS-MoE, Lean 4.37.1 T16-T20):
 // Compiled inside nemochonk_w81_gdp_router.cu (-mllvm -amdgpu-enable-vopd=0 -ffp-contract=off):
@@ -210,7 +211,8 @@ void launch_wss_router_topk(
     int num_experts,
     int top_k,
     cudaStream_t stream,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    uint32_t root_row_mask = 1u);
 
 // 2. Part 2 standalone batch-aware singleton-only L1/tangent-sphere pruner (M in [2, 17], K <= 16).
 //    No-op for M < 2 or eps <= 0. Marks pruned singleton slots topk_ids=-1, topk_weights=0.0f.
@@ -254,7 +256,8 @@ void launch_w81_router_topk_and_moe_plan_wss(
     int wss_k_min,
     int wss_d_lat,
     float wss_z_sigma,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t root_row_mask = 1u);
 #endif
 
 } // namespace w81_gdp_router

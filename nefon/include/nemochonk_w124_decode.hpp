@@ -11,15 +11,18 @@ namespace hf::nemochonk::w124 {
 inline constexpr int decode_slots = 64;
 inline constexpr int mtp_slots = 128;
 
-template<class Entry, size_t N, class Key, class Destroy>
-Entry& graph_entry(std::array<Entry, N>& cache, const Key& key, bool enabled, Destroy destroy) {
-    Entry* pick = &cache.front();
-    for (size_t i = 0; i < (enabled ? N : 1); ++i) {
+template<class Cache, class Key, class Destroy>
+auto& graph_entry(Cache& cache, const Key& key, bool enabled, Destroy destroy, Key* evicted = nullptr) {
+    auto* pick = &cache.front();
+    for (size_t i = 0; i < (enabled ? cache.size() : 1); ++i) {
         auto& e = cache[i];
         if (e.exec && e.key == key) return e;
         if (pick->exec && (!e.exec || e.last_use < pick->last_use)) pick = &e;
     }
-    if (pick->exec) destroy(pick->exec);
+    if (pick->exec) {
+        if (evicted) *evicted = pick->key;
+        destroy(pick->exec);
+    }
     *pick = {};
     pick->key = key;
     return *pick;

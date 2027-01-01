@@ -13906,7 +13906,7 @@ bool NemoChonkMoePool::can_fuse_router_and_plan(
     const int L = cfg_.moe_latent_dim;
     const bool b4_w100 = nc_exl3_env_b4_hybrid_moe_w100();
     const int max_plan_m = b4_w100 ? 16 : 8;
-    const int max_plan_pairs = b4_w100 ? EXL3_GRP_MAX_PAIRS : 128;
+    const int max_plan_pairs = b4_w100 ? 256 : 128;
     if (M < 2 || M > max_plan_m || M > EXL3_GPU_BATCH_MAX_M) return false;
     if (num_experts <= 0 || num_experts > 512 || K <= 0 || K > 16) return false;
     const int total_pairs = M * K;
@@ -13945,7 +13945,8 @@ bool NemoChonkMoePool::begin_route_and_plan_async(
     float* d_y_out_f32,
     cudaEvent_t ev_router_done,
     cudaEvent_t ev_moe_done,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    uint32_t root_row_mask)
 {
     (void)is_spec_verify;
     exl3_batch_plan_prebuilt_ = false;
@@ -14001,12 +14002,12 @@ bool NemoChonkMoePool::begin_route_and_plan_async(
                 d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
                 d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L,
                 wss_phi_row, wss_nu_row, wss_eps, wss_moe_k_min_, wss_moe_latent_dim_, wss_moe_z_sigma_,
-                moe_stream);
+                moe_stream, root_row_mask);
         } else {
             w81_gdp_router::launch_w81_router_topk_and_moe_plan(
                 d_router_logits, d_router_biases, bias_on_logits, routed_scale,
                 d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
-                d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, moe_stream);
+                d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, moe_stream, root_row_mask);
         }
         HF_CUDA_CHECK(cudaPeekAtLastError());
         launch_exl3_gpu_routed(
@@ -14039,12 +14040,12 @@ bool NemoChonkMoePool::begin_route_and_plan_async(
             d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
             d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L,
             wss_phi_row, wss_nu_row, wss_eps, wss_moe_k_min_, wss_moe_latent_dim_, wss_moe_z_sigma_,
-            compute_stream);
+            compute_stream, root_row_mask);
     } else {
         w81_gdp_router::launch_w81_router_topk_and_moe_plan(
             d_router_logits, d_router_biases, bias_on_logits, routed_scale,
             d_topk_ids, d_topk_weights, d_plan, M, num_experts, K, grp_max_m,
-            d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, compute_stream);
+            d_early_stop, do_prerot, d_x_f32, d_experts, d_x_rot, L, compute_stream, root_row_mask);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 

@@ -19072,7 +19072,8 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvstash_kernel(
     const int32_t* __restrict__ d_prefix_lens = nullptr,
     const int32_t* __restrict__ d_slot_phys_base = nullptr,
     int kv_row_cap = 0,
-    hf::nemochonk::dsa_str::Cand* __restrict__ d_str_cands = nullptr)
+    hf::nemochonk::dsa_str::Cand* __restrict__ d_str_cands = nullptr,
+    const int32_t* __restrict__ d_row_map = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
@@ -19159,7 +19160,8 @@ void dsa_sparse_mqa_k4v2_eden_d256_kvstash_kernel(
                 if constexpr (false) s_str_pos[warp] = ok ? p : -1;
             }
             if (ok) {
-                const uint8_t* row = kv_stash + (static_cast<size_t>(m) * static_cast<size_t>(topk_cap) +
+                const int stash_m = hf::nemochonk::w125b::b4_stash_row(m, d_row_map);
+                const uint8_t* row = kv_stash + (static_cast<size_t>(stash_m) * static_cast<size_t>(topk_cap) +
                                               static_cast<size_t>(kb + warp)) * ROW_BYTES;
                 uint32_t k_raw;
                 uint16_t v_raw, ks_bits, vs_bits;
@@ -24044,7 +24046,8 @@ void nemochonk_router_topk_w32_e512_kernel(
     int topk_min_k = 6,
     float topk_tau_draft = 1.0f,
     int topk_min_k_draft = 6,
-    bool topk_renorm_full = false)
+    bool topk_renorm_full = false,
+    uint32_t root_row_mask = 1u)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
@@ -24122,7 +24125,7 @@ void nemochonk_router_topk_w32_e512_kernel(
 
     if (lane == 0) {
         if constexpr (KDOWN) {
-            const bool is_draft_row = (m > 0) && (topk_tau_draft < 0.9999f);
+            const bool is_draft_row = (m < 32 ? (((root_row_mask >> m) & 1u) == 0u) : true) && (topk_tau_draft < 0.9999f);
             const float eff_tau = is_draft_row ? topk_tau_draft : topk_tau;
             const int eff_min_k = is_draft_row ? topk_min_k_draft : topk_min_k;
             if (eff_tau < 0.9999f) {
@@ -24233,7 +24236,8 @@ void nemochonk_router_topk_w32_e512_fast_kernel(
     int topk_min_k = 6,
     float topk_tau_draft = 1.0f,
     int topk_min_k_draft = 6,
-    bool topk_renorm_full = false)
+    bool topk_renorm_full = false,
+    uint32_t root_row_mask = 1u)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int warp = threadIdx.x >> 5;
@@ -24376,7 +24380,7 @@ void nemochonk_router_topk_w32_e512_fast_kernel(
     float* w_dst = topk_weights + static_cast<size_t>(m) * static_cast<size_t>(top_k);
 
     if constexpr (KDOWN) {
-        const bool is_draft_row = (m > 0) && (topk_tau_draft < 0.9999f);
+        const bool is_draft_row = (m < 32 ? (((root_row_mask >> m) & 1u) == 0u) : true) && (topk_tau_draft < 0.9999f);
         const float eff_tau = is_draft_row ? topk_tau_draft : topk_tau;
         const int eff_min_k = is_draft_row ? topk_min_k_draft : topk_min_k;
         if (eff_tau < 0.9999f) {
@@ -37799,7 +37803,7 @@ static bool dsa_mqa_h32_env_on() noexcept {
 }
 
 bool dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(int M, int n_heads, int mqa_splits) {
-    if (M <= 1 || n_heads <= 0) return false;   // M == 1 keeps its m1_fused / solo paths untouched
+    if (M < 1 || n_heads <= 0) return false;   // Single-row compact batch uses the unfused packet launcher.
     // (a) try_launch_dsa_mqa_k4v2_eden_par: n_heads == 16 && M <= 8 && (eff_qg != 1 || fast_par).
     if (n_heads == 16 && M <= 8) {
         const bool fast_par = dsa_mqa_fast_par_env();
@@ -37842,7 +37846,7 @@ void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
     const int32_t* d_row_lens,
     const int32_t* d_prefix_lens,
     const int32_t* d_slot_phys_base,
-    int kv_row_cap)
+    int kv_row_cap, const int32_t* d_row_map)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) return;
     if (D != 256 || kv_stash == nullptr) {
@@ -37862,7 +37866,7 @@ void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
             q_in, kv_stash, d_topk_idx, d_topk_counts, out_f32,
             fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
             0, M, n_heads, topk_cap, scale, want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha,
-            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap, nullptr, d_row_map);
         dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
             fast_sc->split_m, fast_sc->split_l, fast_sc->split_o, out_f32,
             M, n_heads, want_s, d_early_stop);
@@ -37871,7 +37875,7 @@ void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
             q_in, kv_stash, d_topk_idx, d_topk_counts, out_f32,
             nullptr, nullptr, nullptr,
             0, M, n_heads, topk_cap, scale, 1, layer_idx, d_past_len, d_early_stop, d_head_alpha,
-            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap, nullptr, d_row_map);
     }
 }
 
@@ -37882,15 +37886,13 @@ __device__ __forceinline__ void b4_copy_bytes(uint8_t* dst, const uint8_t* src, 
     for (int i = 0; i < n; ++i) dst[i] = src[i];
 }
 
-// Single thread: whole-packet copy, hard-row map from the BAKED per-slot row counts (never from the
-// device packet's slot_dk), row-array compaction src=row_map[i] -> dst=i, row_off remap.
-__global__ __launch_bounds__(32)
-void b4_compaction_build_kernel(
+// Both launch modes compact the same packet. Only the source of the counts differs.
+__device__ __forceinline__ void b4_compact_packet(
     const uint8_t* __restrict__ pkt_in,
     uint8_t* __restrict__ pkt_out,
     int M, int B,
-    hf::nemochonk::w125b::B4PktLayout lay,
-    hf::nemochonk::w125b::B4HardRows hard_rows,
+    const hf::nemochonk::w125b::B4PktLayout& lay,
+    const int32_t* hard_rows,
     int32_t* __restrict__ row_map,
     int32_t* __restrict__ n_hard_out)
 {
@@ -37908,7 +37910,7 @@ void b4_compaction_build_kernel(
         // gdp_decode_fused_h3_batch_parallel_kernel computes row_end = (b+1<B) ? row_off[b+1] : M;
         // writing -1 for an easy slot b+1 caused n_rows = -1 - row0 <= 0 and silently skipped slot b!
         new_row_off[b] = n;
-        int rows = hard_rows.rows[b];
+        int rows = hard_rows[b];
         if (rows <= 0) continue;
         const int ro = row_off_in[b];
         if (ro < 0 || ro >= M) continue;
@@ -37931,18 +37933,52 @@ void b4_compaction_build_kernel(
     *n_hard_out = static_cast<int32_t>(n);
 }
 
+__global__ __launch_bounds__(32)
+void b4_compaction_build_kernel(
+    const uint8_t* __restrict__ pkt_in,
+    uint8_t* __restrict__ pkt_out,
+    int M, int B,
+    const hf::nemochonk::w125b::B4PktLayout* lay,
+    const int32_t* hard_rows,
+    int32_t* __restrict__ row_map,
+    int32_t* __restrict__ n_hard_out)
+{
+    b4_compact_packet(pkt_in, pkt_out, M, B, *lay, hard_rows, row_map, n_hard_out);
+}
+
+__global__ __launch_bounds__(32)
+void b4_compaction_baked_kernel(
+    const uint8_t* __restrict__ pkt_in,
+    uint8_t* __restrict__ pkt_out,
+    int M, int B,
+    hf::nemochonk::w125b::B4PktLayout lay,
+    hf::nemochonk::w125b::B4HardRows hard_rows,
+    int32_t* __restrict__ row_map,
+    int32_t* __restrict__ n_hard_out)
+{
+    b4_compact_packet(pkt_in, pkt_out, M, B, lay, hard_rows.rows, row_map, n_hard_out);
+}
+
 void launch_b4_compaction_build(
     const void* d_pkt_in,
     void* d_pkt_out,
     int M, int B,
     const hf::nemochonk::w125b::B4PktLayout& layout,
     const hf::nemochonk::w125b::B4HardRows& hard_rows,
+    const hf::nemochonk::w125b::B4PktLayout* d_layout,
+    const int32_t* d_hard_rows,
     int32_t* d_row_map,
     int32_t* d_n_hard,
     cudaStream_t stream)
 {
     if (!d_pkt_in || !d_pkt_out || !d_row_map || !d_n_hard || M <= 0 || B <= 0) return;
-    b4_compaction_build_kernel<<<dim3(1, 1, 1), 32, 0, stream>>>(
+    if (d_layout) {
+        b4_compaction_build_kernel<<<1, 32, 0, stream>>>(
+            static_cast<const uint8_t*>(d_pkt_in), static_cast<uint8_t*>(d_pkt_out), M, B,
+            d_layout, d_hard_rows, d_row_map, d_n_hard);
+        return;
+    }
+    b4_compaction_baked_kernel<<<1, 32, 0, stream>>>(
         static_cast<const uint8_t*>(d_pkt_in), static_cast<uint8_t*>(d_pkt_out), M, B,
         layout, hard_rows, d_row_map, d_n_hard);
 }
@@ -40663,7 +40699,8 @@ void launch_nemochonk_router_topk(
     int M, int num_experts, int top_k,
     cudaStream_t stream,
     const int32_t* d_early_stop,
-    const half* wss_phi_row)
+    const half* wss_phi_row,
+    uint32_t root_row_mask)
 {
     if (M <= 0 || num_experts <= 0 || top_k <= 0) {
         return;
@@ -40672,7 +40709,7 @@ void launch_nemochonk_router_topk(
         w81_gdp_router::launch_wss_router_topk(
             router_logits, router_biases, bias_on_logits, routed_scale,
             wss_phi_row, topk_ids, topk_weights, M, num_experts, top_k,
-            stream, d_early_stop);
+            stream, d_early_stop, root_row_mask);
         return;
     }
     static const float moe_topk_tau = []() {
@@ -40725,8 +40762,9 @@ void launch_nemochonk_router_topk(
             topk_ids, topk_weights, M, num_experts, top_k, d_early_stop);
     } else if (use_router_w32 && num_experts <= 512 && top_k <= 16) {
         const int eff_k = std::min(top_k, num_experts);
+        const bool any_draft_row = (M < 32) ? (((root_row_mask & ((1u << M) - 1u)) != ((1u << M) - 1u))) : true;
         const bool apply_kdown = ((moe_topk_tau < 0.9999f) ||
-                                  (moe_topk_tau_draft < 0.9999f && M > 1)) &&
+                                  (moe_topk_tau_draft < 0.9999f && any_draft_row)) &&
                                  (M <= 17) && (eff_k >= 8);
         const int blocks = (M <= 8) ? M : ((M + 7) / 8);
         const int threads = (M <= 8) ? 32 : 256;
@@ -40739,12 +40777,12 @@ void launch_nemochonk_router_topk(
                     nemochonk_router_topk_w32_e512_fast_kernel<true, true><<<blocks, threads, 0, stream>>>(
                         router_logits, router_biases, bias_on_logits, routed_scale,
                         topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
-                        moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full);
+                        moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full, root_row_mask);
                 } else {
                     nemochonk_router_topk_w32_e512_fast_kernel<true, false><<<blocks, threads, 0, stream>>>(
                         router_logits, router_biases, bias_on_logits, routed_scale,
                         topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
-                        moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full);
+                        moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full, root_row_mask);
                 }
             } else if (vec4_ok) {
                 nemochonk_router_topk_w32_e512_fast_kernel<false, true><<<blocks, threads, 0, stream>>>(
@@ -40759,7 +40797,7 @@ void launch_nemochonk_router_topk(
             nemochonk_router_topk_w32_e512_kernel<true><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,
                 topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
-                moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full);
+                moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full, root_row_mask);
         } else {
             nemochonk_router_topk_w32_e512_kernel<false><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,

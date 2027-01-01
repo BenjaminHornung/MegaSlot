@@ -67,7 +67,7 @@ __device__ __forceinline__ void w125_load_tile64_lds(uint4* __restrict__ s_blk,
     if (tid < 32) s_blk[256 + tid] = src[256 + tid];
 }
 
-// Partial tile (< 64 valid rows): row-by-row 72 B copies (4 x uint4 + uint2).
+// Partial tile (< 64 valid rows): odd rows are 8 B aligned, so use 8 B copies.
 __device__ __forceinline__ void w125_load_tile_rows_lds(uint4* __restrict__ s_blk,
                                                         const uint8_t* __restrict__ idx_slot_base,
                                                         int tok_lo, int valid_rows) {
@@ -77,10 +77,9 @@ __device__ __forceinline__ void w125_load_tile_rows_lds(uint4* __restrict__ s_bl
         const uint8_t* src = idx_slot_base + static_cast<size_t>(tok_lo + r) * kRowBytesI4;
         uint8_t* d = dst + r * kRowBytesI4;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            *reinterpret_cast<uint4*>(d + i * 16) = *reinterpret_cast<const uint4*>(src + i * 16);
+        for (int i = 0; i < kRowBytesI4 / 8; ++i) {
+            *reinterpret_cast<uint2*>(d + i * 8) = *reinterpret_cast<const uint2*>(src + i * 8);
         }
-        *reinterpret_cast<uint2*>(d + 64) = *reinterpret_cast<const uint2*>(src + 64);
     }
 }
 
@@ -173,8 +172,11 @@ __device__ __forceinline__ void w125_build_block_from_lds(
     }
     __syncthreads();
 
+    // Snapshot the shared error flag before any lane can publish a packing failure.
+    const bool bad_scale = s_bad != 0u;
+    __syncthreads();
     if (tid < D) {
-        if (s_bad != 0u) {
+        if (bad_scale) {
             dst[tid] = 0xF0u;
         } else {
             float mn = s_min[0][tid];
@@ -224,7 +226,7 @@ void w125_b4_box64_rebuild_kernel(
         tau_hist[i] = 0u;
     }
     // (b) device-side plan (graph replay safe: everything from *d_past_len and the ctrl word).
-    __shared__ int s_first, s_last, s_total, s_new_valid;
+    __shared__ int s_first, s_last, s_total;
     if (tid == 0) {
         const int eff_past = w125_ld_acq(d_past_len);
         const int valid = w125_ld_acq(&d_ctrl->valid_full_blocks);
@@ -232,7 +234,6 @@ void w125_b4_box64_rebuild_kernel(
         s_first = plan.first;
         s_last = plan.last_excl;
         s_total = plan.total_tokens;
-        s_new_valid = plan.new_valid;
     }
     __syncthreads();
     const int first = s_first;
@@ -256,10 +257,6 @@ void w125_b4_box64_rebuild_kernel(
         w125_build_block_from_lds(b, total, d_box_minmax, d_box_meta, s_blk,
                                   s_min, s_max, s_gmax, s_bad, s_mg, s_mg_bits);
         __syncthreads();
-    }
-    // (c) extend the watermark (read only by K4 of this run, i.e. after this kernel completes).
-    if (blockIdx.x == 0 && tid == 0) {
-        atomicMax(&d_ctrl->valid_full_blocks, s_new_valid);
     }
 }
 
@@ -366,7 +363,8 @@ void w125_b4_box64_tau_score_kernel(
 __global__ __launch_bounds__(256)
 void w125_b4_box64_tau_select_kernel(
     const int32_t* __restrict__ d_past_len,
-    int M, int topk, int tau_tokens,
+    W125Box64Ctrl* __restrict__ d_ctrl,
+    int M, int topk, int tau_tokens, int max_blocks,
     const uint32_t* __restrict__ tau_hist,
     float* __restrict__ d_tau,
     int32_t* __restrict__ d_num_active,
@@ -380,6 +378,9 @@ void w125_b4_box64_tau_select_kernel(
     if (tid == 0) {
         const int eff_past = w125_ld_acq(d_past_len);
         s_cnt = plan_tau_window(eff_past + 1, tau_tokens).cnt;
+        // Every K1 CTA must plan from the same watermark. Publish only after K1 completes.
+        const int valid = w125_ld_acq(&d_ctrl->valid_full_blocks);
+        w125_st_rel(&d_ctrl->valid_full_blocks, plan_tail_rebuild(valid, eff_past, M, max_blocks).new_valid);
     }
     __syncthreads();
     const int cnt = s_cnt;
@@ -512,8 +513,6 @@ void w125_b4_box64_screen_kernel(
     const int b_hi = min(b_lo + kScreenBlocksPerCta, num_blocks);
 
     for (int b = b_lo; b < b_hi; ++b) {
-        if (tid == 0) s_keep = 0;
-        __syncthreads();
         if (tid == 0) s_meta_u64 = *reinterpret_cast<const uint64_t*>(d_box_meta + b);
         if (tid < kHeadDim) s_mm[tid] = d_box_minmax[static_cast<size_t>(b) * kHeadDim + tid];
         __syncthreads();
@@ -523,20 +522,21 @@ void w125_b4_box64_screen_kernel(
         if (tid == 0) {
             // Fail-closed "must keep": block 0 (sink pin), any block at/above the watermark
             // (unbuilt, stale or partial tail), or any non-certified meta.
-            bool must = (b == 0) || (b >= valid) || !b64::b64_is_valid_full(meta) ||
-                        ((meta.g_scale_flags[2] & b64::kBoxFlagSinkPin) != 0u);
+            bool must = box_must_keep(b, valid, meta);
             for (int g = 0; g < 4; ++g) {
                 const float sc = b64::b64_fp16_bits_to_f32(static_cast<uint16_t>(meta.g_scale_flags[g] & b64::kBoxScaleMask));
                 if (!isfinite(sc) || sc < 0.0f) must = true;
                 s_mg[g] = sc;
             }
             s_must = must ? 1 : 0;
+            s_keep = s_must;
         }
         __syncthreads();
 
         if (s_must == 0) {
             const float sc = s_mg[d0 >> 5];
-            float klo0, klo1, klo2, klo3, khi0, khi1, khi2, khi3;
+            float klo0 = 0.0f, klo1 = 0.0f, klo2 = 0.0f, klo3 = 0.0f;
+            float khi0 = 0.0f, khi1 = 0.0f, khi2 = 0.0f, khi3 = 0.0f;
             bool ok = true;
             decode_box_dim(s_mm[d0 + 0], sc, klo0, khi0, ok);
             decode_box_dim(s_mm[d0 + 1], sc, klo1, khi1, ok);
@@ -547,8 +547,9 @@ void w125_b4_box64_screen_kernel(
             t = fmaxf(fabsf(klo2), fabsf(khi2)); m2 = fmaf(t, t, m2);
             t = fmaxf(fabsf(klo3), fabsf(khi3)); m2 = fmaf(t, t, m2);
             const float m2_all = w125_warp_sum(m2);
+            const bool all_dims_valid = __ballot_sync(0xFFFFFFFFu, ok) == 0xFFFFFFFFu;
             if (tid == 0) {
-                s_knorm = (ok && isfinite(m2_all)) ? (sqrtf(m2_all) * (1.0f + b64::kRelGuardF32)) : INFINITY;
+                s_knorm = (all_dims_valid && isfinite(m2_all)) ? (sqrtf(m2_all) * (1.0f + b64::kRelGuardF32)) : INFINITY;
             }
             __syncthreads();
             const float knorm = s_knorm;
@@ -686,7 +687,7 @@ bool launch_w125_b4_box64_pruned_scan(
     w125_b4_box64_tau_score_kernel<<<dim3(tiles), 256, 0, s>>>(
         iq, iw_scaled, idx_slot_base, d_past_len, d_ctrl, M, tau_tokens, scratch.tau_hist);
     w125_b4_box64_tau_select_kernel<<<dim3(1), 256, 0, s>>>(
-        d_past_len, M, topk, tau_tokens, scratch.tau_hist, scratch.d_tau,
+        d_past_len, d_ctrl, M, topk, tau_tokens, max_blocks, scratch.tau_hist, scratch.d_tau,
         scratch.d_num_act, scratch.d_ovf);
     w125_b4_box64_screen_kernel<<<dim3(kScreenCtas), 256, 0, s>>>(
         iq, iw_scaled, d_past_len, M, d_box_minmax_slot, d_box_meta_slot, d_ctrl, scratch.d_tau,

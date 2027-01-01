@@ -604,6 +604,13 @@ void test_kv_stash_bit_identity() {
         }
     }
     check(gathered > 0 && gathered == touched, "every entry the MQA touches was gathered exactly once");
+    const int32_t map[] = {1, 3, 5, 6};
+    for (int i = 0; i < 4; ++i) {
+        const auto src = w125b::b4_kv_stash_offset(w125b::b4_stash_row(i, map), 0, topk_cap);
+        const auto ref = w125b::b4_kv_stash_offset(map[i], 0, topk_cap);
+        check(std::memcmp(&stash[src], &direct[ref], size_t(topk_cap) * 256) == 0,
+              "compact MQA reads the original dense, sparse or short-count row including poison gaps");
+    }
     check(identical, "MQA input bytes identical: direct Host DDR5 indirection == linear VRAM stash (bit-identical)");
     check(counts[5] == 100 && topk[size_t(5) * topk_cap + 100] != -1, "short-count row: entries >= counts[m] are untouched by both paths");
     // Dense rows (seq_len <= topk_cap) read k directly: also identical through the stash.

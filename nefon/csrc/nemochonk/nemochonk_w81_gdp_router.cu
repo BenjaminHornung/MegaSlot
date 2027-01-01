@@ -1622,7 +1622,8 @@ void w81_router_topk_and_moe_plan_kernel(
     const float* __restrict__ x_f32,
     const Exl3MoeExpertDev* __restrict__ experts,
     half* __restrict__ x_rot_pairs,
-    int L)
+    int L,
+    uint32_t root_row_mask = 1u)
 {
     if (d_early_stop != nullptr && *d_early_stop != 0) return;
 
@@ -1630,15 +1631,16 @@ void w81_router_topk_and_moe_plan_kernel(
     const int warp = tid >> 5;                     // 0..3
     const int lane = tid & 31;                     // 0..31
 
+    constexpr int kFusedMaxPairs = 256;
     const int eff_k = (top_k < num_experts) ? top_k : num_experts;
     const int total_pairs = M * top_k;
-    const int safe_pairs = (total_pairs < 128) ? total_pairs : 128;
+    const int safe_pairs = (total_pairs < kFusedMaxPairs) ? total_pairs : kFusedMaxPairs;
 
-    // LDS working set (<= 5.4 KB total; 8% of 64 KB LDS/WGP):
-    __shared__ alignas(16) int32_t s_ids[128];
-    __shared__ alignas(16) int32_t s_uniq_e[128];
-    __shared__ alignas(16) int32_t s_uniq_cnt[128];
-    __shared__ alignas(16) int32_t s_uniq_pairs[128][EXL3_GRP_MAX_M];
+    // LDS working set (<= 11.0 KiB total; 17% of 64 KiB LDS/WGP, covers M=16 * top_k=10 = 160 <= 256):
+    __shared__ alignas(16) int32_t s_ids[kFusedMaxPairs];
+    __shared__ alignas(16) int32_t s_uniq_e[kFusedMaxPairs];
+    __shared__ alignas(16) int32_t s_uniq_cnt[kFusedMaxPairs];
+    __shared__ alignas(16) int32_t s_uniq_pairs[kFusedMaxPairs][EXL3_GRP_MAX_M];
     __shared__ int32_t s_num_u;
 
     // -----------------------------------------------------------------------
@@ -1871,7 +1873,7 @@ void w81_router_topk_and_moe_plan_kernel(
         bool kdown_applied = false;
 
         if constexpr (KDOWN) {
-            const bool is_draft_row = (m > 0) && (topk_tau_draft < 0.9999f);
+            const bool is_draft_row = (m < 32 ? (((root_row_mask >> m) & 1u) == 0u) : true) && (topk_tau_draft < 0.9999f);
             const float eff_tau = is_draft_row ? topk_tau_draft : topk_tau;
             const int eff_min_k = is_draft_row ? topk_min_k_draft : topk_min_k;
             if (eff_tau < 0.9999f) {
@@ -1939,7 +1941,7 @@ void w81_router_topk_and_moe_plan_kernel(
 
         if (lane < top_k) {
             const int pidx = m * top_k + lane;
-            if (pidx < 128) s_ids[pidx] = out_e;
+            if (pidx < kFusedMaxPairs) s_ids[pidx] = out_e;
             topk_ids[pidx] = out_e;
             topk_weights[pidx] = out_w;
         }
@@ -1954,171 +1956,238 @@ void w81_router_topk_and_moe_plan_kernel(
     // chunks via WHT-128 directly from s_ids[] in LDS!
     // -----------------------------------------------------------------------
     if (warp == 0) {
-        int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1;
-        int32_t my_c0 = 0, my_c1 = 0, my_c2 = 0, my_c3 = 0;
-        int32_t my_p0 = -1, my_p1 = -1, my_p2 = -1, my_p3 = -1;
+        const uint32_t lower = (1u << lane) - 1u;
+        const int c_hi = (max_group_m < EXL3_GRP_MAX_M) ? max_group_m : EXL3_GRP_MAX_M;
         int num_u = 0;
+        int n1 = 0, nm = 0, ns = 0;
 
-        if (safe_pairs <= 64) {
-            for (int p = 0; p < safe_pairs; ++p) {
-                const int e = s_ids[p];
-                if (e < 0 || e >= num_experts) continue;
+        if (safe_pairs <= 128) {
+            int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1;
+            int32_t my_c0 = 0, my_c1 = 0, my_c2 = 0, my_c3 = 0;
+            int32_t my_p0 = -1, my_p1 = -1, my_p2 = -1, my_p3 = -1;
 
-                int found_u = -1;
-                const uint32_t m0 = warp_ballot32(my_e0 == e && my_c0 < max_group_m);
-                if (m0 != 0u) {
-                    const int l = __ffs(static_cast<int>(m0)) - 1;
-                    found_u = l;
-                    if (lane == l) {
-                        s_uniq_pairs[found_u][my_c0] = p;
-                        ++my_c0;
-                    }
-                } else if (num_u > 32) {
-                    const uint32_t m1 = warp_ballot32(my_e1 == e && my_c1 < max_group_m);
-                    if (m1 != 0u) {
-                        const int l = __ffs(static_cast<int>(m1)) - 1;
-                        found_u = 32 + l;
+            if (safe_pairs <= 64) {
+                for (int p = 0; p < safe_pairs; ++p) {
+                    const int e = s_ids[p];
+                    if (e < 0 || e >= num_experts) continue;
+
+                    int found_u = -1;
+                    const uint32_t m0 = warp_ballot32(my_e0 == e && my_c0 < max_group_m);
+                    if (m0 != 0u) {
+                        const int l = __ffs(static_cast<int>(m0)) - 1;
+                        found_u = l;
                         if (lane == l) {
-                            s_uniq_pairs[found_u][my_c1] = p;
-                            ++my_c1;
+                            s_uniq_pairs[found_u][my_c0] = p;
+                            ++my_c0;
                         }
-                    }
-                }
-
-                if (found_u < 0 && num_u < EXL3_GRP_MAX_PAIRS) {
-                    const int l = num_u & 31;
-                    if (lane == l) {
-                        if (num_u < 32) { my_e0 = e; my_c0 = 1; my_p0 = p; }
-                        else            { my_e1 = e; my_c1 = 1; my_p1 = p; }
-                        s_uniq_pairs[num_u][0] = p;
-                    }
-                    ++num_u;
-                }
-            }
-        } else {
-            for (int p = 0; p < safe_pairs; ++p) {
-                const int e = s_ids[p];
-                if (e < 0 || e >= num_experts) continue;
-
-                int found_u = -1;
-                const uint32_t m0 = warp_ballot32(my_e0 == e && my_c0 < max_group_m);
-                if (m0 != 0u) {
-                    const int l = __ffs(static_cast<int>(m0)) - 1;
-                    found_u = l;
-                    if (lane == l) {
-                        s_uniq_pairs[found_u][my_c0] = p;
-                        ++my_c0;
-                    }
-                } else if (num_u > 32) {
-                    const uint32_t m1 = warp_ballot32(my_e1 == e && my_c1 < max_group_m);
-                    if (m1 != 0u) {
-                        const int l = __ffs(static_cast<int>(m1)) - 1;
-                        found_u = 32 + l;
-                        if (lane == l) {
-                            s_uniq_pairs[found_u][my_c1] = p;
-                            ++my_c1;
-                        }
-                    } else if (num_u > 64) {
-                        const uint32_t m2 = warp_ballot32(my_e2 == e && my_c2 < max_group_m);
-                        if (m2 != 0u) {
-                            const int l = __ffs(static_cast<int>(m2)) - 1;
-                            found_u = 64 + l;
+                    } else if (num_u > 32) {
+                        const uint32_t m1 = warp_ballot32(my_e1 == e && my_c1 < max_group_m);
+                        if (m1 != 0u) {
+                            const int l = __ffs(static_cast<int>(m1)) - 1;
+                            found_u = 32 + l;
                             if (lane == l) {
-                                s_uniq_pairs[found_u][my_c2] = p;
-                                ++my_c2;
+                                s_uniq_pairs[found_u][my_c1] = p;
+                                ++my_c1;
                             }
-                        } else if (num_u > 96) {
-                            const uint32_t m3 = warp_ballot32(my_e3 == e && my_c3 < max_group_m);
-                            if (m3 != 0u) {
-                                const int l = __ffs(static_cast<int>(m3)) - 1;
-                                found_u = 96 + l;
+                        }
+                    }
+
+                    if (found_u < 0 && num_u < kFusedMaxPairs) {
+                        const int l = num_u & 31;
+                        if (lane == l) {
+                            if (num_u < 32) { my_e0 = e; my_c0 = 1; my_p0 = p; }
+                            else            { my_e1 = e; my_c1 = 1; my_p1 = p; }
+                            s_uniq_pairs[num_u][0] = p;
+                        }
+                        ++num_u;
+                    }
+                }
+            } else {
+                for (int p = 0; p < safe_pairs; ++p) {
+                    const int e = s_ids[p];
+                    if (e < 0 || e >= num_experts) continue;
+
+                    int found_u = -1;
+                    const uint32_t m0 = warp_ballot32(my_e0 == e && my_c0 < max_group_m);
+                    if (m0 != 0u) {
+                        const int l = __ffs(static_cast<int>(m0)) - 1;
+                        found_u = l;
+                        if (lane == l) {
+                            s_uniq_pairs[found_u][my_c0] = p;
+                            ++my_c0;
+                        }
+                    } else if (num_u > 32) {
+                        const uint32_t m1 = warp_ballot32(my_e1 == e && my_c1 < max_group_m);
+                        if (m1 != 0u) {
+                            const int l = __ffs(static_cast<int>(m1)) - 1;
+                            found_u = 32 + l;
+                            if (lane == l) {
+                                s_uniq_pairs[found_u][my_c1] = p;
+                                ++my_c1;
+                            }
+                        } else if (num_u > 64) {
+                            const uint32_t m2 = warp_ballot32(my_e2 == e && my_c2 < max_group_m);
+                            if (m2 != 0u) {
+                                const int l = __ffs(static_cast<int>(m2)) - 1;
+                                found_u = 64 + l;
                                 if (lane == l) {
-                                    s_uniq_pairs[found_u][my_c3] = p;
-                                    ++my_c3;
+                                    s_uniq_pairs[found_u][my_c2] = p;
+                                    ++my_c2;
+                                }
+                            } else if (num_u > 96) {
+                                const uint32_t m3 = warp_ballot32(my_e3 == e && my_c3 < max_group_m);
+                                if (m3 != 0u) {
+                                    const int l = __ffs(static_cast<int>(m3)) - 1;
+                                    found_u = 96 + l;
+                                    if (lane == l) {
+                                        s_uniq_pairs[found_u][my_c3] = p;
+                                        ++my_c3;
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                if (found_u < 0 && num_u < EXL3_GRP_MAX_PAIRS) {
-                    const int bank = num_u >> 5;
-                    const int l = num_u & 31;
-                    if (lane == l) {
-                        if (bank == 0)      { my_e0 = e; my_c0 = 1; my_p0 = p; }
-                        else if (bank == 1) { my_e1 = e; my_c1 = 1; my_p1 = p; }
-                        else if (bank == 2) { my_e2 = e; my_c2 = 1; my_p2 = p; }
-                        else                { my_e3 = e; my_c3 = 1; my_p3 = p; }
+                    if (found_u < 0 && num_u < kFusedMaxPairs) {
+                        const int bank = num_u >> 5;
+                        const int l = num_u & 31;
+                        if (lane == l) {
+                            if (bank == 0)      { my_e0 = e; my_c0 = 1; my_p0 = p; }
+                            else if (bank == 1) { my_e1 = e; my_c1 = 1; my_p1 = p; }
+                            else if (bank == 2) { my_e2 = e; my_c2 = 1; my_p2 = p; }
+                            else                { my_e3 = e; my_c3 = 1; my_p3 = p; }
+                            s_uniq_pairs[num_u][0] = p;
+                        }
+                        ++num_u;
+                    }
+                }
+            }
+
+            // Flush uniq_e / uniq_cnt to LDS for 4-warp coalesced copy, and emit buckets directly.
+            if (lane < num_u) {
+                s_uniq_e[lane] = my_e0;
+                s_uniq_cnt[lane] = my_c0;
+            }
+            if (32 + lane < num_u) {
+                s_uniq_e[32 + lane] = my_e1;
+                s_uniq_cnt[32 + lane] = my_c1;
+            }
+            if (safe_pairs > 64) {
+                if (64 + lane < num_u) {
+                    s_uniq_e[64 + lane] = my_e2;
+                    s_uniq_cnt[64 + lane] = my_c2;
+                }
+                if (96 + lane < num_u) {
+                    s_uniq_e[96 + lane] = my_e3;
+                    s_uniq_cnt[96 + lane] = my_c3;
+                }
+            }
+
+            auto emit_u1 = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
+                const int u = base_u + lane;
+                const bool valid = (u < num_u);
+                const uint32_t m1 = warp_ballot32(valid && my_c == 1);
+                if (valid && my_c == 1) {
+                    const int o1 = n1 + __popc(m1 & lower);
+                    plan->uniq1_e[o1] = my_e;
+                    plan->uniq1_pair[o1] = my_p;
+                }
+                n1 += __popc(m1);
+            };
+            emit_u1(0, my_e0, my_c0, my_p0);
+            if (num_u > 32) emit_u1(32, my_e1, my_c1, my_p1);
+            if (safe_pairs > 64) {
+                if (num_u > 64) emit_u1(64, my_e2, my_c2, my_p2);
+                if (num_u > 96) emit_u1(96, my_e3, my_c3, my_p3);
+            }
+
+            for (int c = c_hi; c >= 1; --c) {
+                auto emit_c = [&](int base_u, int32_t my_c) {
+                    const int u = base_u + lane;
+                    const bool valid = (u < num_u);
+                    const uint32_t mc = warp_ballot32(valid && my_c == c);
+                    if (valid && my_c == c) {
+                        const int rank = __popc(mc & lower);
+                        plan->uniq_sorted_idx[ns + rank] = u;
+                        if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
+                            plan->uniq_m_idx[nm + rank] = u;
+                        }
+                    }
+                    const int pop = __popc(mc);
+                    ns += pop;
+                    if (c >= 2) nm += pop;
+                };
+                emit_c(0, my_c0);
+                if (num_u > 32) emit_c(32, my_c1);
+                if (safe_pairs > 64) {
+                    if (num_u > 64) emit_c(64, my_c2);
+                    if (num_u > 96) emit_c(96, my_c3);
+                }
+            }
+        } else {
+            // Wave-126A (N48 Limit B): safe_pairs in (128, 256] (e.g. B=4 K=3 M=16 * top_k=10 = 160).
+            // LDS-backed warp-ballot grouping keeps 0 extra VGPRs (0/0 spills on gfx1100).
+            for (int p = 0; p < safe_pairs; ++p) {
+                const int e = s_ids[p];
+                if (e < 0 || e >= num_experts) continue;
+
+                int found_u = -1;
+                for (int base_u = 0; base_u < num_u; base_u += 32) {
+                    const int u = base_u + lane;
+                    const bool hit = (u < num_u) && (s_uniq_e[u] == e) && (s_uniq_cnt[u] < max_group_m);
+                    const uint32_t mb = warp_ballot32(hit);
+                    if (mb != 0u) {
+                        const int l = __ffs(static_cast<int>(mb)) - 1;
+                        found_u = base_u + l;
+                        if (lane == l) {
+                            const int c = s_uniq_cnt[found_u];
+                            s_uniq_pairs[found_u][c] = p;
+                            s_uniq_cnt[found_u] = c + 1;
+                        }
+                        break;
+                    }
+                }
+                if (found_u < 0 && num_u < kFusedMaxPairs) {
+                    if (lane == 0) {
+                        s_uniq_e[num_u] = e;
+                        s_uniq_cnt[num_u] = 1;
                         s_uniq_pairs[num_u][0] = p;
                     }
                     ++num_u;
                 }
+                __syncwarp();
             }
-        }
 
-        // Flush uniq_e / uniq_cnt to LDS for 4-warp coalesced copy, and emit buckets directly.
-        if (lane < num_u) {
-            s_uniq_e[lane] = my_e0;
-            s_uniq_cnt[lane] = my_c0;
-        }
-        if (32 + lane < num_u) {
-            s_uniq_e[32 + lane] = my_e1;
-            s_uniq_cnt[32 + lane] = my_c1;
-        }
-        if (safe_pairs > 64) {
-            if (64 + lane < num_u) {
-                s_uniq_e[64 + lane] = my_e2;
-                s_uniq_cnt[64 + lane] = my_c2;
-            }
-            if (96 + lane < num_u) {
-                s_uniq_e[96 + lane] = my_e3;
-                s_uniq_cnt[96 + lane] = my_c3;
-            }
-        }
-
-        const uint32_t lower = (1u << lane) - 1u;
-        const int c_hi = (max_group_m < EXL3_GRP_MAX_M) ? max_group_m : EXL3_GRP_MAX_M;
-        int n1 = 0, nm = 0, ns = 0;
-
-        auto emit_u1 = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
-            const int u = base_u + lane;
-            const bool valid = (u < num_u);
-            const uint32_t m1 = warp_ballot32(valid && my_c == 1);
-            if (valid && my_c == 1) {
-                const int o1 = n1 + __popc(m1 & lower);
-                plan->uniq1_e[o1] = my_e;
-                plan->uniq1_pair[o1] = my_p;
-            }
-            n1 += __popc(m1);
-        };
-        emit_u1(0, my_e0, my_c0, my_p0);
-        if (num_u > 32) emit_u1(32, my_e1, my_c1, my_p1);
-        if (safe_pairs > 64) {
-            if (num_u > 64) emit_u1(64, my_e2, my_c2, my_p2);
-            if (num_u > 96) emit_u1(96, my_e3, my_c3, my_p3);
-        }
-
-        for (int c = c_hi; c >= 1; --c) {
-            auto emit_c = [&](int base_u, int32_t my_c) {
+            for (int base_u = 0; base_u < num_u; base_u += 32) {
                 const int u = base_u + lane;
                 const bool valid = (u < num_u);
-                const uint32_t mc = warp_ballot32(valid && my_c == c);
-                if (valid && my_c == c) {
-                    const int rank = __popc(mc & lower);
-                    plan->uniq_sorted_idx[ns + rank] = u;
-                    if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
-                        plan->uniq_m_idx[nm + rank] = u;
-                    }
+                const int32_t uc = valid ? s_uniq_cnt[u] : 0;
+                const uint32_t m1 = warp_ballot32(valid && uc == 1);
+                if (valid && uc == 1) {
+                    const int o1 = n1 + __popc(m1 & lower);
+                    plan->uniq1_e[o1] = s_uniq_e[u];
+                    plan->uniq1_pair[o1] = s_uniq_pairs[u][0];
                 }
-                const int pop = __popc(mc);
-                ns += pop;
-                if (c >= 2) nm += pop;
-            };
-            emit_c(0, my_c0);
-            if (num_u > 32) emit_c(32, my_c1);
-            if (safe_pairs > 64) {
-                if (num_u > 64) emit_c(64, my_c2);
-                if (num_u > 96) emit_c(96, my_c3);
+                n1 += __popc(m1);
+            }
+
+            for (int c = c_hi; c >= 1; --c) {
+                for (int base_u = 0; base_u < num_u; base_u += 32) {
+                    const int u = base_u + lane;
+                    const bool valid = (u < num_u);
+                    const int32_t uc = valid ? s_uniq_cnt[u] : 0;
+                    const uint32_t mc = warp_ballot32(valid && uc == c);
+                    if (valid && uc == c) {
+                        const int rank = __popc(mc & lower);
+                        plan->uniq_sorted_idx[ns + rank] = u;
+                        if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
+                            plan->uniq_m_idx[nm + rank] = u;
+                        }
+                    }
+                    const int pop = __popc(mc);
+                    ns += pop;
+                    if (c >= 2) nm += pop;
+                }
             }
         }
 
@@ -2183,9 +2252,9 @@ void w81_router_topk_and_moe_plan_kernel(
         // reads s_num_u from LDS with zero global readback!).
         __syncthreads();
         const int num_u = s_num_u;
-        if (tid < num_u) {
-            plan->uniq_e[tid] = s_uniq_e[tid];
-            plan->uniq_cnt[tid] = s_uniq_cnt[tid];
+        for (int u = tid; u < num_u; u += 128) {
+            plan->uniq_e[u] = s_uniq_e[u];
+            plan->uniq_cnt[u] = s_uniq_cnt[u];
         }
         const int n_i4 = num_u * 2; // 2 int4s = 8 int32s per unique expert row
         const int4* src_i4 = reinterpret_cast<const int4*>(s_uniq_pairs);
@@ -2351,7 +2420,8 @@ void launch_w81_router_topk_and_moe_plan(
     const Exl3MoeExpertDev* experts,
     half* x_rot_pairs,
     int L,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    uint32_t root_row_mask)
 {
     if (M <= 0 || num_experts <= 0 || top_k <= 0 || plan == nullptr) return;
     static const float moe_topk_tau = []() {
@@ -2392,8 +2462,9 @@ void launch_w81_router_topk_and_moe_plan(
     }();
 
     const int eff_k = std::min(top_k, num_experts);
+    const bool any_draft_row = (M < 32) ? (((root_row_mask & ((1u << M) - 1u)) != ((1u << M) - 1u))) : true;
     const bool apply_kdown = ((moe_topk_tau < 0.9999f) ||
-                              (moe_topk_tau_draft < 0.9999f && M > 1)) &&
+                              (moe_topk_tau_draft < 0.9999f && any_draft_row)) &&
                              (M <= 17) && (eff_k >= 8);
     const bool vec4_ok = (num_experts == 512) &&
         (((reinterpret_cast<uintptr_t>(router_logits) |
@@ -2412,7 +2483,8 @@ void launch_w81_router_topk_and_moe_plan(
             PREROT ? x_f32 : nullptr,
             PREROT ? experts : nullptr,
             PREROT ? x_rot_pairs : nullptr,
-            PREROT ? L : 0);
+            PREROT ? L : 0,
+            root_row_mask);
     };
 
     if (do_prerot) {
@@ -3065,7 +3137,8 @@ void nemochonk_router_topk_w32_e512_wss_kernel(
     int topk_min_k,
     float topk_tau_draft,
     int topk_min_k_draft,
-    bool topk_renorm_full)
+    bool topk_renorm_full,
+    uint32_t root_row_mask = 1u)
 {
     if (d_early_stop != nullptr && *d_early_stop != 0) return;
     const int warp = threadIdx.x >> 5;
@@ -3205,7 +3278,7 @@ void nemochonk_router_topk_w32_e512_wss_kernel(
     float* w_dst = topk_weights + static_cast<size_t>(m) * static_cast<size_t>(top_k);
 
     if constexpr (KDOWN) {
-        const bool is_draft_row = (m > 0) && (topk_tau_draft < 0.9999f);
+        const bool is_draft_row = (m < 32 ? (((root_row_mask >> m) & 1u) == 0u) : true) && (topk_tau_draft < 0.9999f);
         const float eff_tau = is_draft_row ? topk_tau_draft : topk_tau;
         const int eff_min_k = is_draft_row ? topk_min_k_draft : topk_min_k;
         if (eff_tau < 0.9999f) {
@@ -3348,7 +3421,8 @@ void w81_router_topk_and_moe_plan_wss_kernel(
     float wss_singleton_eps,
     int wss_k_min,
     int wss_d_lat,
-    float wss_z_sigma)
+    float wss_z_sigma,
+    uint32_t root_row_mask = 1u)
 {
     if (d_early_stop != nullptr && *d_early_stop != 0) return;
     if (M <= 0 || num_experts <= 0 || top_k <= 0 || plan == nullptr) return;
@@ -3356,17 +3430,18 @@ void w81_router_topk_and_moe_plan_wss_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    constexpr int kFusedMaxPairs = 256;
     const int eff_k = (top_k < num_experts) ? top_k : num_experts;
     const int total_pairs = M * top_k;
-    const int safe_pairs = (total_pairs < 128) ? total_pairs : 128;
+    const int safe_pairs = (total_pairs < kFusedMaxPairs) ? total_pairs : kFusedMaxPairs;
 
-    __shared__ alignas(16) int32_t s_ids[128];
-    __shared__ alignas(16) float   s_w[128];
-    __shared__ alignas(16) float   s_amp[128];
-    __shared__ alignas(16) uint8_t s_flags[128];
-    __shared__ alignas(16) int32_t s_uniq_e[128];
-    __shared__ alignas(16) int32_t s_uniq_cnt[128];
-    __shared__ alignas(16) int32_t s_uniq_pairs[128][EXL3_GRP_MAX_M];
+    __shared__ alignas(16) int32_t s_ids[kFusedMaxPairs];
+    __shared__ alignas(16) float   s_w[kFusedMaxPairs];
+    __shared__ alignas(16) float   s_amp[kFusedMaxPairs];
+    __shared__ alignas(16) uint8_t s_flags[kFusedMaxPairs];
+    __shared__ alignas(16) int32_t s_uniq_e[kFusedMaxPairs];
+    __shared__ alignas(16) int32_t s_uniq_cnt[kFusedMaxPairs];
+    __shared__ alignas(16) int32_t s_uniq_pairs[kFusedMaxPairs][EXL3_GRP_MAX_M];
     __shared__ int32_t s_num_u;
 
     auto e_at = [lane](int j) noexcept -> int {
@@ -3524,7 +3599,7 @@ void w81_router_topk_and_moe_plan_wss_kernel(
         float out_w = 0.0f;
         bool kdown_applied = false;
         if constexpr (KDOWN) {
-            const bool is_draft_row = (m > 0) && (topk_tau_draft < 0.9999f);
+            const bool is_draft_row = (m < 32 ? (((root_row_mask >> m) & 1u) == 0u) : true) && (topk_tau_draft < 0.9999f);
             const float eff_tau = is_draft_row ? topk_tau_draft : topk_tau;
             const int eff_min_k = is_draft_row ? topk_min_k_draft : topk_min_k;
             if (eff_tau < 0.9999f) {
@@ -3592,7 +3667,7 @@ void w81_router_topk_and_moe_plan_wss_kernel(
 
         if (lane < top_k) {
             const int pidx = m * top_k + lane;
-            if (pidx < 128) {
+            if (pidx < kFusedMaxPairs) {
                 s_ids[pidx] = out_e;
                 s_w[pidx] = out_w;
             }
@@ -3601,7 +3676,7 @@ void w81_router_topk_and_moe_plan_wss_kernel(
     __syncthreads();
 
     // Stage 1.5: Optional batch-aware singleton-only pruning before building plan & PreRot.
-    if (wss_singleton_eps > 0.0f && M >= 2 && total_pairs <= 128 && top_k <= 16) {
+    if (wss_singleton_eps > 0.0f && M >= 2 && total_pairs <= kFusedMaxPairs && top_k <= 16) {
         if (warp == 0) {
             wss_moe::wss_moe_singleton_prune_lds_w32(
                 s_ids, s_w, s_amp, s_flags, wss_nu_row,
@@ -3618,37 +3693,137 @@ void w81_router_topk_and_moe_plan_wss_kernel(
 
     // Stage 2: Warp 0 builds compacted Exl3GroupPlanDev skipping every pruned (-1) entry.
     if (warp == 0) {
-        int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1;
-        int32_t my_c0 = 0, my_c1 = 0, my_c2 = 0, my_c3 = 0;
-        int32_t my_p0 = -1, my_p1 = -1, my_p2 = -1, my_p3 = -1;
+        const uint32_t lower = (1u << lane) - 1u;
+        const int c_hi = (max_group_m < EXL3_GRP_MAX_M) ? max_group_m : EXL3_GRP_MAX_M;
         int num_u = 0;
+        int n1 = 0, nm = 0, ns = 0;
 
-        if (safe_pairs <= 64) {
-            for (int p = 0; p < safe_pairs; ++p) {
-                const int e = s_ids[p];
-                if (e < 0 || e >= num_experts) continue;
-                int found_u = -1;
-                const uint32_t m0 = warp_ballot32(my_e0 == e && my_c0 < max_group_m);
-                if (m0 != 0u) {
-                    const int l = __ffs(static_cast<int>(m0)) - 1;
-                    found_u = l;
-                    if (lane == l) { s_uniq_pairs[found_u][my_c0] = p; ++my_c0; }
-                } else if (num_u > 32) {
-                    const uint32_t m1 = warp_ballot32(my_e1 == e && my_c1 < max_group_m);
-                    if (m1 != 0u) {
-                        const int l = __ffs(static_cast<int>(m1)) - 1;
-                        found_u = 32 + l;
-                        if (lane == l) { s_uniq_pairs[found_u][my_c1] = p; ++my_c1; }
+        if (safe_pairs <= 128) {
+            int32_t my_e0 = -1, my_e1 = -1, my_e2 = -1, my_e3 = -1;
+            int32_t my_c0 = 0, my_c1 = 0, my_c2 = 0, my_c3 = 0;
+            int32_t my_p0 = -1, my_p1 = -1, my_p2 = -1, my_p3 = -1;
+
+            if (safe_pairs <= 64) {
+                for (int p = 0; p < safe_pairs; ++p) {
+                    const int e = s_ids[p];
+                    if (e < 0 || e >= num_experts) continue;
+                    int found_u = -1;
+                    const uint32_t m0 = warp_ballot32(my_e0 == e && my_c0 < max_group_m);
+                    if (m0 != 0u) {
+                        const int l = __ffs(static_cast<int>(m0)) - 1;
+                        found_u = l;
+                        if (lane == l) { s_uniq_pairs[found_u][my_c0] = p; ++my_c0; }
+                    } else if (num_u > 32) {
+                        const uint32_t m1 = warp_ballot32(my_e1 == e && my_c1 < max_group_m);
+                        if (m1 != 0u) {
+                            const int l = __ffs(static_cast<int>(m1)) - 1;
+                            found_u = 32 + l;
+                            if (lane == l) { s_uniq_pairs[found_u][my_c1] = p; ++my_c1; }
+                        }
+                    }
+                    if (found_u < 0 && num_u < kFusedMaxPairs) {
+                        const int l = num_u & 31;
+                        if (lane == l) {
+                            if (num_u < 32) { my_e0 = e; my_c0 = 1; my_p0 = p; }
+                            else            { my_e1 = e; my_c1 = 1; my_p1 = p; }
+                            s_uniq_pairs[num_u][0] = p;
+                        }
+                        ++num_u;
                     }
                 }
-                if (found_u < 0 && num_u < EXL3_GRP_MAX_PAIRS) {
-                    const int l = num_u & 31;
-                    if (lane == l) {
-                        if (num_u < 32) { my_e0 = e; my_c0 = 1; my_p0 = p; }
-                        else            { my_e1 = e; my_c1 = 1; my_p1 = p; }
-                        s_uniq_pairs[num_u][0] = p;
+            } else {
+                for (int p = 0; p < safe_pairs; ++p) {
+                    const int e = s_ids[p];
+                    if (e < 0 || e >= num_experts) continue;
+                    int found_u = -1;
+                    const uint32_t m0 = warp_ballot32(my_e0 == e && my_c0 < max_group_m);
+                    if (m0 != 0u) {
+                        const int l = __ffs(static_cast<int>(m0)) - 1;
+                        found_u = l;
+                        if (lane == l) { s_uniq_pairs[found_u][my_c0] = p; ++my_c0; }
+                    } else if (num_u > 32) {
+                        const uint32_t m1 = warp_ballot32(my_e1 == e && my_c1 < max_group_m);
+                        if (m1 != 0u) {
+                            const int l = __ffs(static_cast<int>(m1)) - 1;
+                            found_u = 32 + l;
+                            if (lane == l) { s_uniq_pairs[found_u][my_c1] = p; ++my_c1; }
+                        } else if (num_u > 64) {
+                            const uint32_t m2 = warp_ballot32(my_e2 == e && my_c2 < max_group_m);
+                            if (m2 != 0u) {
+                                const int l = __ffs(static_cast<int>(m2)) - 1;
+                                found_u = 64 + l;
+                                if (lane == l) { s_uniq_pairs[found_u][my_c2] = p; ++my_c2; }
+                            } else if (num_u > 96) {
+                                const uint32_t m3 = warp_ballot32(my_e3 == e && my_c3 < max_group_m);
+                                if (m3 != 0u) {
+                                    const int l = __ffs(static_cast<int>(m3)) - 1;
+                                    found_u = 96 + l;
+                                    if (lane == l) { s_uniq_pairs[found_u][my_c3] = p; ++my_c3; }
+                                }
+                            }
+                        }
                     }
-                    ++num_u;
+                    if (found_u < 0 && num_u < kFusedMaxPairs) {
+                        const int bank = num_u >> 5;
+                        const int l = num_u & 31;
+                        if (lane == l) {
+                            if (bank == 0)      { my_e0 = e; my_c0 = 1; my_p0 = p; }
+                            else if (bank == 1) { my_e1 = e; my_c1 = 1; my_p1 = p; }
+                            else if (bank == 2) { my_e2 = e; my_c2 = 1; my_p2 = p; }
+                            else                { my_e3 = e; my_c3 = 1; my_p3 = p; }
+                            s_uniq_pairs[num_u][0] = p;
+                        }
+                        ++num_u;
+                    }
+                }
+            }
+
+            if (lane < num_u) { s_uniq_e[lane] = my_e0; s_uniq_cnt[lane] = my_c0; }
+            if (32 + lane < num_u) { s_uniq_e[32 + lane] = my_e1; s_uniq_cnt[32 + lane] = my_c1; }
+            if (safe_pairs > 64) {
+                if (64 + lane < num_u) { s_uniq_e[64 + lane] = my_e2; s_uniq_cnt[64 + lane] = my_c2; }
+                if (96 + lane < num_u) { s_uniq_e[96 + lane] = my_e3; s_uniq_cnt[96 + lane] = my_c3; }
+            }
+
+            auto emit_u1 = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
+                const int u = base_u + lane;
+                const bool valid = (u < num_u);
+                const uint32_t m1 = warp_ballot32(valid && my_c == 1);
+                if (valid && my_c == 1) {
+                    const int o1 = n1 + __popc(m1 & lower);
+                    plan->uniq1_e[o1] = my_e;
+                    plan->uniq1_pair[o1] = my_p;
+                }
+                n1 += __popc(m1);
+            };
+            emit_u1(0, my_e0, my_c0, my_p0);
+            if (num_u > 32) emit_u1(32, my_e1, my_c1, my_p1);
+            if (safe_pairs > 64) {
+                if (num_u > 64) emit_u1(64, my_e2, my_c2, my_p2);
+                if (num_u > 96) emit_u1(96, my_e3, my_c3, my_p3);
+            }
+
+            for (int c = c_hi; c >= 1; --c) {
+                auto emit_c = [&](int base_u, int32_t my_c) {
+                    const int u = base_u + lane;
+                    const bool valid = (u < num_u);
+                    const uint32_t mc = warp_ballot32(valid && my_c == c);
+                    if (valid && my_c == c) {
+                        const int rank = __popc(mc & lower);
+                        plan->uniq_sorted_idx[ns + rank] = u;
+                        if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
+                            plan->uniq_m_idx[nm + rank] = u;
+                        }
+                    }
+                    const int pop = __popc(mc);
+                    ns += pop;
+                    if (c >= 2) nm += pop;
+                };
+                emit_c(0, my_c0);
+                if (num_u > 32) emit_c(32, my_c1);
+                if (safe_pairs > 64) {
+                    if (num_u > 64) emit_c(64, my_c2);
+                    if (num_u > 96) emit_c(96, my_c3);
                 }
             }
         } else {
@@ -3656,98 +3831,62 @@ void w81_router_topk_and_moe_plan_wss_kernel(
                 const int e = s_ids[p];
                 if (e < 0 || e >= num_experts) continue;
                 int found_u = -1;
-                const uint32_t m0 = warp_ballot32(my_e0 == e && my_c0 < max_group_m);
-                if (m0 != 0u) {
-                    const int l = __ffs(static_cast<int>(m0)) - 1;
-                    found_u = l;
-                    if (lane == l) { s_uniq_pairs[found_u][my_c0] = p; ++my_c0; }
-                } else if (num_u > 32) {
-                    const uint32_t m1 = warp_ballot32(my_e1 == e && my_c1 < max_group_m);
-                    if (m1 != 0u) {
-                        const int l = __ffs(static_cast<int>(m1)) - 1;
-                        found_u = 32 + l;
-                        if (lane == l) { s_uniq_pairs[found_u][my_c1] = p; ++my_c1; }
-                    } else if (num_u > 64) {
-                        const uint32_t m2 = warp_ballot32(my_e2 == e && my_c2 < max_group_m);
-                        if (m2 != 0u) {
-                            const int l = __ffs(static_cast<int>(m2)) - 1;
-                            found_u = 64 + l;
-                            if (lane == l) { s_uniq_pairs[found_u][my_c2] = p; ++my_c2; }
-                        } else if (num_u > 96) {
-                            const uint32_t m3 = warp_ballot32(my_e3 == e && my_c3 < max_group_m);
-                            if (m3 != 0u) {
-                                const int l = __ffs(static_cast<int>(m3)) - 1;
-                                found_u = 96 + l;
-                                if (lane == l) { s_uniq_pairs[found_u][my_c3] = p; ++my_c3; }
-                            }
+                for (int base_u = 0; base_u < num_u; base_u += 32) {
+                    const int u = base_u + lane;
+                    const bool hit = (u < num_u) && (s_uniq_e[u] == e) && (s_uniq_cnt[u] < max_group_m);
+                    const uint32_t mb = warp_ballot32(hit);
+                    if (mb != 0u) {
+                        const int l = __ffs(static_cast<int>(mb)) - 1;
+                        found_u = base_u + l;
+                        if (lane == l) {
+                            const int c = s_uniq_cnt[found_u];
+                            s_uniq_pairs[found_u][c] = p;
+                            s_uniq_cnt[found_u] = c + 1;
                         }
+                        break;
                     }
                 }
-                if (found_u < 0 && num_u < EXL3_GRP_MAX_PAIRS) {
-                    const int bank = num_u >> 5;
-                    const int l = num_u & 31;
-                    if (lane == l) {
-                        if (bank == 0)      { my_e0 = e; my_c0 = 1; my_p0 = p; }
-                        else if (bank == 1) { my_e1 = e; my_c1 = 1; my_p1 = p; }
-                        else if (bank == 2) { my_e2 = e; my_c2 = 1; my_p2 = p; }
-                        else                { my_e3 = e; my_c3 = 1; my_p3 = p; }
+                if (found_u < 0 && num_u < kFusedMaxPairs) {
+                    if (lane == 0) {
+                        s_uniq_e[num_u] = e;
+                        s_uniq_cnt[num_u] = 1;
                         s_uniq_pairs[num_u][0] = p;
                     }
                     ++num_u;
                 }
+                __syncwarp();
             }
-        }
 
-        if (lane < num_u) { s_uniq_e[lane] = my_e0; s_uniq_cnt[lane] = my_c0; }
-        if (32 + lane < num_u) { s_uniq_e[32 + lane] = my_e1; s_uniq_cnt[32 + lane] = my_c1; }
-        if (safe_pairs > 64) {
-            if (64 + lane < num_u) { s_uniq_e[64 + lane] = my_e2; s_uniq_cnt[64 + lane] = my_c2; }
-            if (96 + lane < num_u) { s_uniq_e[96 + lane] = my_e3; s_uniq_cnt[96 + lane] = my_c3; }
-        }
-
-        const uint32_t lower = (1u << lane) - 1u;
-        const int c_hi = (max_group_m < EXL3_GRP_MAX_M) ? max_group_m : EXL3_GRP_MAX_M;
-        int n1 = 0, nm = 0, ns = 0;
-
-        auto emit_u1 = [&](int base_u, int32_t my_e, int32_t my_c, int32_t my_p) {
-            const int u = base_u + lane;
-            const bool valid = (u < num_u);
-            const uint32_t m1 = warp_ballot32(valid && my_c == 1);
-            if (valid && my_c == 1) {
-                const int o1 = n1 + __popc(m1 & lower);
-                plan->uniq1_e[o1] = my_e;
-                plan->uniq1_pair[o1] = my_p;
-            }
-            n1 += __popc(m1);
-        };
-        emit_u1(0, my_e0, my_c0, my_p0);
-        if (num_u > 32) emit_u1(32, my_e1, my_c1, my_p1);
-        if (safe_pairs > 64) {
-            if (num_u > 64) emit_u1(64, my_e2, my_c2, my_p2);
-            if (num_u > 96) emit_u1(96, my_e3, my_c3, my_p3);
-        }
-
-        for (int c = c_hi; c >= 1; --c) {
-            auto emit_c = [&](int base_u, int32_t my_c) {
+            for (int base_u = 0; base_u < num_u; base_u += 32) {
                 const int u = base_u + lane;
                 const bool valid = (u < num_u);
-                const uint32_t mc = warp_ballot32(valid && my_c == c);
-                if (valid && my_c == c) {
-                    const int rank = __popc(mc & lower);
-                    plan->uniq_sorted_idx[ns + rank] = u;
-                    if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
-                        plan->uniq_m_idx[nm + rank] = u;
-                    }
+                const int32_t uc = valid ? s_uniq_cnt[u] : 0;
+                const uint32_t m1 = warp_ballot32(valid && uc == 1);
+                if (valid && uc == 1) {
+                    const int o1 = n1 + __popc(m1 & lower);
+                    plan->uniq1_e[o1] = s_uniq_e[u];
+                    plan->uniq1_pair[o1] = s_uniq_pairs[u][0];
                 }
-                const int pop = __popc(mc);
-                ns += pop;
-                if (c >= 2) nm += pop;
-            };
-            emit_c(0, my_c0);
-            if (num_u > 32) emit_c(32, my_c1);
-            if (safe_pairs > 64) {
-                if (num_u > 64) emit_c(64, my_c2);
-                if (num_u > 96) emit_c(96, my_c3);
+                n1 += __popc(m1);
+            }
+
+            for (int c = c_hi; c >= 1; --c) {
+                for (int base_u = 0; base_u < num_u; base_u += 32) {
+                    const int u = base_u + lane;
+                    const bool valid = (u < num_u);
+                    const int32_t uc = valid ? s_uniq_cnt[u] : 0;
+                    const uint32_t mc = warp_ballot32(valid && uc == c);
+                    if (valid && uc == c) {
+                        const int rank = __popc(mc & lower);
+                        plan->uniq_sorted_idx[ns + rank] = u;
+                        if (c >= 2 && (nm + rank) < (EXL3_GRP_MAX_PAIRS / 2)) {
+                            plan->uniq_m_idx[nm + rank] = u;
+                        }
+                    }
+                    const int pop = __popc(mc);
+                    ns += pop;
+                    if (c >= 2) nm += pop;
+                }
             }
         }
 
@@ -3809,9 +3948,9 @@ void w81_router_topk_and_moe_plan_wss_kernel(
     } else {
         __syncthreads();
         const int num_u = s_num_u;
-        if (tid < num_u) {
-            plan->uniq_e[tid] = s_uniq_e[tid];
-            plan->uniq_cnt[tid] = s_uniq_cnt[tid];
+        for (int u = tid; u < num_u; u += 128) {
+            plan->uniq_e[u] = s_uniq_e[u];
+            plan->uniq_cnt[u] = s_uniq_cnt[u];
         }
         const int n_i4 = num_u * 2;
         const int4* src_i4 = reinterpret_cast<const int4*>(s_uniq_pairs);
@@ -3834,7 +3973,8 @@ void launch_wss_router_topk(
     int num_experts,
     int top_k,
     cudaStream_t stream,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    uint32_t root_row_mask)
 {
     if (M <= 0 || num_experts <= 0 || top_k <= 0) return;
     if (num_experts > 512 || top_k > 16) {
@@ -3879,8 +4019,9 @@ void launch_wss_router_topk(
     }();
 
     const int eff_k = std::min(top_k, num_experts);
+    const bool any_draft_row = (M < 32) ? (((root_row_mask & ((1u << M) - 1u)) != ((1u << M) - 1u))) : true;
     const bool apply_kdown = ((moe_topk_tau < 0.9999f) ||
-                              (moe_topk_tau_draft < 0.9999f && M > 1)) &&
+                              (moe_topk_tau_draft < 0.9999f && any_draft_row)) &&
                              (M <= 17) && (eff_k >= 8);
     const int blocks = (M <= 8) ? M : ((M + 7) / 8);
     const int threads = (M <= 8) ? 32 : 256;
@@ -3894,26 +4035,26 @@ void launch_wss_router_topk(
                 router_logits, router_biases, bias_on_logits, routed_scale, wss_phi_row,
                 topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
                 moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft,
-                moe_topk_renorm_full);
+                moe_topk_renorm_full, root_row_mask);
         } else {
             nemochonk_router_topk_w32_e512_wss_kernel<true, false><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale, wss_phi_row,
                 topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
                 moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft,
-                moe_topk_renorm_full);
+                moe_topk_renorm_full, root_row_mask);
         }
     } else if (vec4_ok) {
         nemochonk_router_topk_w32_e512_wss_kernel<false, true><<<blocks, threads, 0, stream>>>(
             router_logits, router_biases, bias_on_logits, routed_scale, wss_phi_row,
             topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
             moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft,
-            moe_topk_renorm_full);
+            moe_topk_renorm_full, root_row_mask);
     } else {
         nemochonk_router_topk_w32_e512_wss_kernel<false, false><<<blocks, threads, 0, stream>>>(
             router_logits, router_biases, bias_on_logits, routed_scale, wss_phi_row,
             topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
             moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft,
-            moe_topk_renorm_full);
+            moe_topk_renorm_full, root_row_mask);
     }
 }
 
@@ -3966,7 +4107,8 @@ void launch_w81_router_topk_and_moe_plan_wss(
     int wss_k_min,
     int wss_d_lat,
     float wss_z_sigma,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    uint32_t root_row_mask)
 {
     if (M <= 0 || num_experts <= 0 || top_k <= 0 || plan == nullptr) return;
     static const float moe_topk_tau = []() {
@@ -4007,8 +4149,9 @@ void launch_w81_router_topk_and_moe_plan_wss(
     }();
 
     const int eff_k = std::min(top_k, num_experts);
+    const bool any_draft_row = (M < 32) ? (((root_row_mask & ((1u << M) - 1u)) != ((1u << M) - 1u))) : true;
     const bool apply_kdown = ((moe_topk_tau < 0.9999f) ||
-                              (moe_topk_tau_draft < 0.9999f && M > 1)) &&
+                              (moe_topk_tau_draft < 0.9999f && any_draft_row)) &&
                              (M <= 17) && (eff_k >= 8);
     const bool vec4_ok = (num_experts == 512) &&
         (((reinterpret_cast<uintptr_t>(router_logits) |
@@ -4030,7 +4173,8 @@ void launch_w81_router_topk_and_moe_plan_wss(
             PREROT ? experts : nullptr,
             PREROT ? x_rot_pairs : nullptr,
             PREROT ? L : 0,
-            wss_phi_row, wss_nu_row, clamped_eps, std::max(1, wss_k_min), wss_d_lat, wss_z_sigma);
+            wss_phi_row, wss_nu_row, clamped_eps, std::max(1, wss_k_min), wss_d_lat, wss_z_sigma,
+            root_row_mask);
     };
 
     if (do_prerot) {

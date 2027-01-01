@@ -4578,6 +4578,7 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         opt.studio_mode = hetero_studio_batch_enabled_;
         opt.b4_studio_turbo = b4_studio_turbo_enabled_;
         opt.prefill_superbatch = perf_audit::parse_bool_env(hf::env::get("NEFON_B4_PREFILL_SUPERBATCH"));
+        opt.interleave_adaptive = perf_audit::parse_bool_env(hf::env::get("NEFON_B4_PREFILL_INTERLEAVE_ADAPTIVE"));
         if (perf_audit::parse_bool_env(hf::env::get("NEFON_B4_PREFILL_INTERLEAVE")))
             opt.interleave_tokens = w124::slice_budget(hf::env::get("NEFON_B4_PREFILL_INTERLEAVE_TOKENS"));
         opt.batch_shared_cow_prefix = batch_shared_cow_prefix_enabled_;
@@ -13240,6 +13241,10 @@ void NemoChonkHttpServer::run() {
                     {"b4_vram_box64_box_bytes", w125t.box_bytes},
                     {"b4_vram_box64_scans", w125t.scans},
                     {"b4_vram_box64_fallbacks", w125t.fallbacks},
+                    {"b4_vram_box64_fb_overflow", w125t.fb_overflow},
+                    {"b4_vram_box64_fb_bypass", w125t.fb_bypass},
+                    {"b4_vram_box64_fb_toolong", w125t.fb_toolong},
+                    {"b4_vram_box64_dev_scans", w125t.dev_scans},
                     {"b4_vram_box64_blocks_total", w125t.blocks_total},
                     {"b4_vram_box64_blocks_active", w125t.blocks_active},
                     {"b4_vram_box64_builds_host", w125t.builds_host},
@@ -13251,6 +13256,8 @@ void NemoChonkHttpServer::run() {
                     {"b4_spill_graph_attempts", engine_.w123_b4_spill_graph_attempts()},
                     {"b4_spill_graph_hits", engine_.w123_b4_spill_graph_hits()},
                     {"b4_spill_graph_captures", engine_.w123_b4_spill_graph_captures()},
+                    {"b4_spill_graph_cache_evictions", engine_.b4_spill_graph_cache_evictions()},
+                    {"b4_spill_graph_live_entries", engine_.b4_spill_graph_live_entries()},
                     {"b4_spill_graph_rejects", engine_.w123_b4_spill_graph_rejects()},
                     {"b4_spill_graph_destroy_calls", engine_.w123_b4_spill_graph_destroy_calls()},
                     {"b4_spill_graph_destroy_skipped", engine_.w123_b4_spill_graph_destroy_skipped()},
@@ -13315,7 +13322,15 @@ void NemoChonkHttpServer::run() {
                     {"b4_kv_stash_reuses", engine_.b4_kv_stash_reuses()},
                     {"b4_kv_stash_pcie_bytes_saved", engine_.b4_kv_stash_pcie_bytes_saved()},
                     {"b4_ctrl_region_ready", engine_.b4_ctrl_region_ready()},
-                    {"b4_ctrl_region_bytes", engine_.b4_ctrl_region_bytes()}
+                    {"b4_ctrl_region_bytes", engine_.b4_ctrl_region_bytes()},
+                    // Wave-126A: N48 root_row_mask + adaptive K=3 (M=16) + batched sparse MTP drafting.
+                    {"b4_mtp_adaptive_k3_enabled", engine_.b4_mtp_adaptive_k3_enabled()},
+                    {"b4_mtp_k3_slots_promoted", engine_.b4_mtp_k3_slots_promoted()},
+                    {"b4_mtp_k3_slots_held_k2", engine_.b4_mtp_k3_slots_held_k2()},
+                    {"b4_router_root_mask_active", engine_.b4_router_root_mask_active()},
+                    {"b4_mtp_sparse_batched_enabled", engine_.b4_mtp_sparse_batched_enabled()},
+                    {"b4_mtp_sparse_batched_calls", engine_.b4_mtp_sparse_batched_calls()},
+                    {"b4_mtp_sparse_batched_fallbacks", engine_.b4_mtp_sparse_batched_fallbacks()}
                 };
             }()},
             {"sa_hcb", {
@@ -13635,6 +13650,9 @@ void NemoChonkHttpServer::run() {
                         counts[w124::reasons[i]] = w124::stats.rejects[i].load();
                     return counts;
                 }()},
+                {"b4_pf_dual_fuse_hits", w124::stats.dual_fuse_hits.load()},
+                {"b4_pf_interleave_4096_slices", w124::stats.slices4096.load()},
+                {"b4_pf_short_range_256_hits", w124::stats.short256_hits.load()},
                 {"b4_pf_interleave_slices", w124::stats.slices.load()},
                 {"b4_pf_interleave_yields", w124::stats.yields.load()},
                 {"spec_verified", total_spec_verified_.load()},

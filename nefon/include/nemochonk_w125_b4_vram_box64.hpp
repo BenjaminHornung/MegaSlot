@@ -79,8 +79,9 @@ inline constexpr int      kMaxBlocksPerSlot   = kMaxSlotTokens / kBlockSize;  //
 inline constexpr int      kDefaultTauTokens   = 4096;    // recent-window sample: 2 x topk(2048)
 inline constexpr int      kMinTauTokens       = 1024;
 inline constexpr int      kMaxTauTokens       = 16384;
-inline constexpr int      kHistBins           = 2048;
+inline constexpr int      kHistBins           = b64::kHistBins;
 inline constexpr int      kHistShift          = 21;      // sortable-u32 >> 21 -> 11 bins bits
+static_assert(kHistBins == (1 << (32 - kHistShift)));
 inline constexpr int      kRebuildCtas        = 64;      // fixed grid of K1 (each CTA strides 64 blocks)
 inline constexpr int      kScreenBlocksPerCta = 16;
 inline constexpr int      kScreenCtas         = (kMaxBlocksPerSlot + kScreenBlocksPerCta - 1) / kScreenBlocksPerCta; // 256
@@ -91,7 +92,7 @@ inline constexpr size_t   kBoxBudgetBytes     = 17ull * 1024ull * 1024ull;  // 1
 
 // ---------------------------------------------------------------------------
 // Device-side control words (one per (indexer layer, slot)); written by the host
-// (H2D push of a LOWERED watermark, eager paths only) and by K1 (extension).
+// (H2D push of a LOWERED watermark, eager paths only) and by K3 (publish K1 rebuild).
 // ---------------------------------------------------------------------------
 struct alignas(16) W125Box64Ctrl {
     int32_t valid_full_blocks;   // leading full blocks whose boxes reflect the current rows
@@ -119,6 +120,10 @@ struct B4VramBox64Telemetry {
     uint64_t box_bytes        = 0;   // of which the 136 B / block box storage (17.00 MiB at B=4 x 262K)
     uint64_t scans            = 0;   // pruned scan launches (host count, exact)
     uint64_t fallbacks        = 0;   // host-side fallbacks + device-side overflow/bypass/too-long
+    uint64_t fb_overflow = 0;
+    uint64_t fb_bypass = 0;
+    uint64_t fb_toolong = 0;
+    uint64_t dev_scans = 0;
     uint64_t blocks_total     = 0;   // device counters (lagging <= poll interval)
     uint64_t blocks_active    = 0;
     uint64_t builds_host      = 0;   // host-driven bulk builds (prefill / restore / append)
@@ -271,6 +276,11 @@ W125_B4_HD TauWindow plan_tau_window(int vis_min, int tau_tokens) noexcept {
     w.lo = lo;
     w.cnt = vis_min - lo;
     return w;
+}
+
+W125_B4_HD bool box_must_keep(int block, int valid_full_blocks, const b64::Box64Meta8& meta) noexcept {
+    return block == 0 || block >= valid_full_blocks || !b64::b64_is_valid_full(meta) ||
+           (meta.g_scale_flags[2] & b64::kBoxFlagSinkPin) != 0u;
 }
 
 // Adaptive <15 % bypass (same rule as w85_box64_should_keep_active): keep the active

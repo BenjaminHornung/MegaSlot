@@ -223,7 +223,8 @@ public:
         float* d_y_out_f32 = nullptr,
         cudaEvent_t ev_router_done = nullptr,
         cudaEvent_t ev_moe_done = nullptr,
-        const int32_t* d_early_stop = nullptr);
+        const int32_t* d_early_stop = nullptr,
+        uint32_t root_row_mask = 1u);
 
     // Wave-87 Track 1 (WSS-MoE): non-owning device table pointers (allocated outside StaticGpuArena).
     // Passing nullptr / false restores 100% legacy dispatch with zero overhead.

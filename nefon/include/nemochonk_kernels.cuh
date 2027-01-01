@@ -1797,7 +1797,7 @@ bool dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(int M, int n_heads, int mqa_split
 
 // dsa_sparse_mqa_k4v2_eden_d256_kvstash_kernel: a byte-for-byte copy of the base kvreuse kernel
 // (FAST_EXP2 / TRACK_STR_TOP8 folded to false) whose only difference is the KV byte source: each selected
-// row's 256 bytes are read from kv_stash[(m * topk_cap + k) * 256] (populated by launch_dsa_kv_stash_gather).
+// row's 256 bytes are read from kv_stash[(stash_m * topk_cap + k) * 256], using the original m=1 row.
 // Identical math and validity -> bit-identical output; the legacy kernel is textually untouched.
 void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
     const float* q_in,
@@ -1815,7 +1815,7 @@ void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
     const int32_t* d_row_lens,
     const int32_t* d_prefix_lens,
     const int32_t* d_slot_phys_base,
-    int kv_row_cap);
+    int kv_row_cap, const int32_t* d_row_map = nullptr);
 
 // ---- Wave-125-B1: V4 m=2..k active-row compaction control (single thread, graph-safe) ----
 // B4PktLayout / B4HardRows / B4PktRowArrayDesc: see nemochonk_w125_b_specdepth_kvstash.hpp (pure C++20).
@@ -1833,6 +1833,8 @@ void launch_b4_compaction_build(
     int M, int B,
     const hf::nemochonk::w125b::B4PktLayout& layout,
     const hf::nemochonk::w125b::B4HardRows& hard_rows,
+    const hf::nemochonk::w125b::B4PktLayout* d_layout,
+    const int32_t* d_hard_rows,
     int32_t* d_row_map,        // [16]
     int32_t* d_n_hard,         // [1]
     cudaStream_t stream);
@@ -2826,7 +2828,8 @@ void launch_nemochonk_router_topk(
     int M, int num_experts, int top_k,
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr,
-    const half* wss_phi_row = nullptr);
+    const half* wss_phi_row = nullptr,
+    uint32_t root_row_mask = 1u);
 
 // PSR Training-Free Cache-Prior Reranking (arXiv:2610.34721) over Tier-0 VRAM residency:
 //   - Always keeps top `psr_protect` (default 2) experts unchanged.

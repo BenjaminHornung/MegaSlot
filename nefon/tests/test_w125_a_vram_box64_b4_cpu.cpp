@@ -27,6 +27,8 @@
 
 #define W85_BOX64_STANDALONE_CPU_TEST 1
 #include "nemochonk_prefill_box64.cuh"
+#include "nemochonk_mall_w1w2_fused.cuh"
+#include "nemochonk_vcache_wave2.hpp"
 #include "nemochonk_w125_b4_vram_box64.hpp"
 #include "settings_registry.hpp"
 
@@ -332,17 +334,17 @@ static PrunedResult simulate_pruned(const Slot& s, const BoxStore& bx, int valid
     // K2/K3: recent-window pigeonhole tau per row.
     const w125::TauWindow win = w125::plan_tau_window(eff_past + 1, tau_tokens);
     for (int m = 0; m < M; ++m) {
-        std::vector<uint32_t> hist(2048, 0u);
+        std::vector<uint32_t> hist(w125::kHistBins, 0u);
         uint32_t counted = 0u;
         for (int t = win.lo; t < win.lo + win.cnt; ++t) {
             const float v = w125::score_row_kernel_order(q.data() + static_cast<size_t>(m) * 512, w.data() + static_cast<size_t>(m) * 4, s.row(t));
-            if (std::isfinite(v)) { hist[key_of(v) >> 21] += 1u; ++counted; }
+            if (std::isfinite(v)) { hist[key_of(v) >> w125::kHistShift] += 1u; ++counted; }
         }
         float tau = -FLT_MAX;
         if (counted == static_cast<uint32_t>(win.cnt) && win.cnt >= topk) {
             uint32_t run = 0u;
             int cut = -1;
-            for (int b = 2047; b >= 0; --b) {
+            for (int b = w125::kHistBins - 1; b >= 0; --b) {
                 if (run + hist[static_cast<size_t>(b)] >= static_cast<uint32_t>(topk)) { cut = b; break; }
                 run += hist[static_cast<size_t>(b)];
             }
@@ -352,8 +354,7 @@ static PrunedResult simulate_pruned(const Slot& s, const BoxStore& bx, int valid
     }
     // K4: screen.
     for (int b = 0; b < num_blocks; ++b) {
-        bool keep = (b == 0) || (b >= valid) || !b64::b64_is_valid_full(bx.meta[static_cast<size_t>(b)]) ||
-                    ((bx.meta[static_cast<size_t>(b)].g_scale_flags[2] & b64::kBoxFlagSinkPin) != 0u);
+        bool keep = w125::box_must_keep(b, valid, bx.meta[static_cast<size_t>(b)]);
         if (!keep) {
             for (int m = 0; m < M && !keep; ++m) {
                 bool certified = false;
@@ -698,6 +699,70 @@ static void test_topk_parity() {
                  st_all.blocks_total ? 100.0 * double(st_all.blocks_total - st_all.blocks_active) / double(st_all.blocks_total) : 0.0);
 }
 
+static void test_wht_pruning() {
+    constexpr int n = 12285;
+    constexpr int M = 3;
+    constexpr int topk = 2048;
+    constexpr int full = n / w125::kBlockSize;
+    constexpr int blocks = full + 1;
+    std::mt19937 rng(12603u);
+    std::normal_distribution<float> normal;
+    std::array<float, 128> recent{};
+    for (float& x : recent) x = normal(rng);
+    Slot slot(n);
+    BoxStore boxes(blocks);
+    // Generate coherent but distinct context segments plus per-token noise. Recent
+    // segments match the query direction. All keys use LayerNorm, WHT and group-32 INT4.
+    for (int b = 0; b < blocks; ++b) {
+        std::array<float, 128> center = recent;
+        if (b < blocks - 64) {
+            for (float& x : center) x = normal(rng);
+        }
+        for (int t = b * 64; t < std::min(n, (b + 1) * 64); ++t) {
+            std::array<float, 128> key;
+            float mean = 0.0f;
+            for (size_t i = 0; i < key.size(); ++i) {
+                key[i] = center[i] + 0.20f * normal(rng);
+                mean += key[i] / 128.0f;
+            }
+            float var = 0.0f;
+            for (float& x : key) {
+                x -= mean;
+                var += x * x / 128.0f;
+            }
+            const float rms = std::sqrt(var + 1.0e-5f);
+            for (float& x : key) x /= rms;
+            hf::nemochonk::mall_w1w2::wht128_f32_inplace(key.data());
+            hf::nemochonk::vcache_wave2::pack_idx_k_72b(key.data(), slot.row(t));
+        }
+        build_block_cpu(slot, b, n, boxes);
+    }
+    boxes.meta[1].g_scale_flags[2] |= b64::kBoxFlagSinkPin;
+    boxes.meta[2].g_scale_flags[0] |= b64::kBoxFlagVaultedInf;
+    std::vector<float> q(M * 4 * 128), w(M * 4);
+    for (int h = 0; h < M * 4; ++h) {
+        float* qh = q.data() + h * 128;
+        for (int i = 0; i < 128; ++i) qh[i] = recent[static_cast<size_t>(i)] + 0.12f * normal(rng);
+        hf::nemochonk::mall_w1w2::wht128_f32_inplace(qh);
+        w[static_cast<size_t>(h)] = 0.5f + 0.25f * static_cast<float>(h % 4);
+    }
+    const PrunedResult r = simulate_pruned(slot, boxes, full, n - M, M, topk, 4096, blocks, blocks, q, w);
+    const int skipped = blocks - static_cast<int>(r.active.size());
+    CHECK(!r.overflow && !r.bypass && !r.toolong && skipped * 100 > 30 * blocks, "WHT INT4 screen prunes >30% without fallback");
+    for (int b : {0, 1, 2, full}) {
+        CHECK(std::find(r.active.begin(), r.active.end(), b) != r.active.end(), "WHT INT4 screen retains sink, pin, invalid block and partial tail");
+    }
+    for (int m = 0; m < M; ++m) {
+        const int vis = n - M + m + 1;
+        const float* q4 = q.data() + m * 4 * 128;
+        const float* w4 = w.data() + m * 4;
+        CHECK(scan_over_blocks(slot, r.active, vis, topk, q4, w4) == brute_force(slot, vis, topk, q4, w4),
+              "WHT INT4 active list preserves every exact top-k ID and its ordering");
+    }
+    std::fprintf(stderr, "[info] w126 [SIM] WHT INT4 scan skipped %d/%d blocks (%.1f%%)\n",
+                 skipped, blocks, 100.0 * skipped / blocks);
+}
+
 // ---------------------------------------------------------------------------
 // 6. Watermark lifecycle (ZERO STALE BOXES)
 // ---------------------------------------------------------------------------
@@ -971,6 +1036,7 @@ static void test_static_audit(const std::filesystem::path& repo_root) {
         CHECK(count_substr(w, bad) == 0, bad);
     }
     CHECK(count_substr(w, "__launch_bounds__") == 5, "5 launch-bounded kernels (K1..K5)");
+    CHECK(count_substr(w, "s_keep = s_must;") == 1, "K4 passes mandatory retention to the active list");
     CHECK(count_substr(w, "launch_dsa_idx_stream_decode_i4_fast(") == 2, "pruned scan feeds the untouched fast kernel (+ linear fail-closed)");
     CHECK(count_substr(w, "/*idx_is_vram=*/0)") == 2, "explicit host-residency (no pointer probe) in graph path");
     // (b) The fast kernel itself is untouched: no active-list / ctrl plumbing was added to it.
@@ -1044,6 +1110,7 @@ int main(int argc, char** argv) {
     test_fail_closed();
     std::fprintf(stderr, "[w125-a] Top-K parity (8K / 68K / 262K)\n");
     test_topk_parity();
+    test_wht_pruning();
     std::fprintf(stderr, "[w125-a] static audit (%s)\n", repo_root.string().c_str());
     test_static_audit(repo_root);
 

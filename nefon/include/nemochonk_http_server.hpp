@@ -10615,6 +10615,7 @@ public:
         bool b4_studio_turbo = false; // Wave-86 T3: canonical slot order, all_greedy, Batch-MTP
         bool prefill_superbatch = false;
         int interleave_tokens = 0;
+        bool interleave_adaptive = false;
         bool batch_shared_cow_prefix = false; // Wave-97 T4: B=2..4 Shared CoW Prefix Tree
         bool batch_hugepage_and_unlock = false; // Wave-99: shared-LoRA, per-slot grammar, spill guard
         bool b4_persistent_batch = false; // Wave-107 T1: per-slot persistent_mode in B=4
@@ -11715,10 +11716,11 @@ private:
                             }
                         }
                     }
-                    const bool slice = opt_.interleave_tokens && !scheduler_.decoding_slots().empty() &&
-                                       backend_.slot_prefill_resumable();
+                    const int budget = w124::interleave_budget(opt_.interleave_adaptive,
+                        opt_.interleave_tokens && !scheduler_.decoding_slots().empty(), opt_.interleave_tokens);
+                    const bool slice = budget && backend_.slot_prefill_resumable();
                     const int before = p.cursor;
-                    const auto result = w124::advance(p, slice, opt_.interleave_tokens,
+                    const auto result = w124::advance(p, slice, budget,
                         [&] { return stop_.load() || s.mailbox->abort_requested() || s.mailbox->stop_requested(); },
                         [&](int start, int end) { backend_.prefill_slot_range(slot, ids, start, end, &p); },
                         [&] {
@@ -11727,6 +11729,7 @@ private:
                                                                 p.cache_tag(), std::move(p.aligned_state));
                         });
                     if (slice && p.cursor > before) ++w124::stats.slices;
+                    if (slice && p.cursor - before == 4096) ++w124::stats.slices4096;
                     if (result == w124::Result::Cancelled) {
                         finalize_slot(slot, "stop", stop_.load() || s.mailbox->abort_requested(),
                                       false, "cancelled during prefill");
