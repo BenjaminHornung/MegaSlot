@@ -2929,6 +2929,38 @@ void nemochonk_prepare_ingraph_step0_kernel(
     d_ctrl->pad[1] = hf::nemochonk::ingraph_step0::kStep0Sentinel;
 }
 
+// W121 draft bridge, first half. d_ctrl->pad[0] holds the back window's position for the DSA kernels,
+// which read it through a device pointer, so d_dsa_pos_ keeps describing the front window.
+__global__ __launch_bounds__(1)
+void nemochonk_fastloop_seed_draft_kernel(
+    const int32_t* __restrict__ d_guess, const int32_t* __restrict__ d_pos_front,
+    int vocab_size, TurboV3DraftCtrl* __restrict__ d_ctrl)
+{
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    d_ctrl->tok_in = ff8::bridge_token(d_guess[0], vocab_size);
+    d_ctrl->kv_pos = ff8::bridge_draft_kv_pos(d_pos_front[0]);
+    d_ctrl->stop_flag = 0;
+    d_ctrl->n_emit = ff8::kBack - 1;
+    d_ctrl->cum_prob = 1.0f;
+    d_ctrl->steps_run = ff8::kBack - 1;
+    d_ctrl->pad[0] = ff8::bridge_back_pos(d_pos_front[0]);
+    d_ctrl->pad[1] = d_guess[0];   // unclamped, for the host check
+}
+
+// Second half: the guess and the three drafts become token rows 4..7.
+__global__ __launch_bounds__(1)
+void nemochonk_fastloop_bridge_tokens_kernel(
+    const TurboV3DraftCtrl* __restrict__ d_ctrl, int vocab_size, int32_t* __restrict__ d_back_toks)
+{
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    d_back_toks[0] = d_ctrl->tok_in;
+    for (int i = 0; i < ff8::kBack - 1; ++i) {
+        d_back_toks[1 + i] = ff8::bridge_token(static_cast<int32_t>(d_ctrl->pairs[2 * i]), vocab_size);
+    }
+}
+
 // Zero-sync device-side embedding lookup from mapped pinned host (or registered mmap) table.
 // dtype_code: 0 = BF16, 1 = F32, 2 = F16. Bit-identical to host lookup_embeddings_to_device().
 template <int DTYPE_CODE>
@@ -4899,6 +4931,7 @@ NemoChonkEngine::~NemoChonkEngine() {
 }
 
 void NemoChonkEngine::destroy_mtp_graphs() {
+    destroy_fastloop_m8_graphs();   // these capture the MTP chain too
     for (int i = 0; i < MTP_DRAFT_GRAPH_CACHE_SLOTS; ++i) {
         if (mtp_draft_graph_cache_[i].exec) {
             (void)cudaGraphExecDestroy(mtp_draft_graph_cache_[i].exec);
@@ -5009,7 +5042,16 @@ void NemoChonkEngine::destroy_batch_graphs() {
     batch_mtp_graph_clock_ = 0;
 }
 
+void NemoChonkEngine::destroy_fastloop_m8_graphs() noexcept {
+    for (auto& e : fastloop_graphs_.e) {
+        if (e.exec) (void)cudaGraphExecDestroy(e.exec);
+        e = {};
+    }
+    fastloop_graphs_.clock = 0;
+}
+
 void NemoChonkEngine::destroy_v4_macro_r2_graphs() noexcept {
+    destroy_fastloop_m8_graphs();
     for (int m = 0; m < MAX_SPEC_K + 2; ++m) {
         for (int s = 0; s < VERIFY_GRAPH_CACHE_SLOTS; ++s) {
             if (verify_macro_r2_graph_cache_[m][s].exec) {
@@ -16939,7 +16981,7 @@ void NemoChonkEngine::release_draft_head_16k() noexcept {
 // (<= 1.75 MiB) plus two fixed graph-capture-safe scratch buffers. The adapter is declared
 // device_active only after the gfx1100 projection kernel reproduces cpu_project_rows bit-exactly
 // for every consumer matrix at init; any mismatch frees the buffer and fails closed.
-// Donor-KV routing and capacity reclaim stay gated in W120-A (lastkv::routing_paths()).
+// Donor-KV routing and capacity reclaim stay gated (lastkv::routing_paths()).
 // ---------------------------------------------------------------------------
 void NemoChonkEngine::release_lastkv_device() noexcept {
     if (d_lastkv_dev_buf_ != nullptr) {
@@ -16949,12 +16991,19 @@ void NemoChonkEngine::release_lastkv_device() noexcept {
     lastkv_dev_buf_bytes_ = 0;
     d_lastkv_q_proj_ = nullptr;
     d_lastkv_o_proj_ = nullptr;
+    d_lastkv_idx_proj_ = nullptr;
     lastkv_dev_.reset();
 }
 
 lastkv::Route NemoChonkEngine::lastkv_route(int qo) const noexcept {
     if (!lastkv_dev_ || !lastkv_) return {};
     return lastkv::route_for_layer(*lastkv_dev_, lastkv_->mode, qo);
+}
+
+lastkv::RoutePlan NemoChonkEngine::lastkv_route_plan(int qo, uint32_t t0, uint32_t rows,
+                                                     bool prefill) const noexcept {
+    return lastkv::plan_route(lastkv_dev_ ? *lastkv_dev_ : lastkv::DeviceState{},
+                              lastkv_ ? lastkv_->mode : lastkv::Mode::full_8l, qo, t0, rows, prefill);
 }
 
 void NemoChonkEngine::init_lastkv_device() {
@@ -16973,8 +17022,10 @@ void NemoChonkEngine::init_lastkv_device() {
         s.hot_tokens_cap = static_cast<uint32_t>(p.hot_tokens_cap);
         s.donor_hot_rows = static_cast<uint32_t>(p.hot_tokens_cap);
     }
-    s.routing_active = gate.routing_ok;   // false in W120-A
-    s.reclaim_enabled = gate.reclaim_ok;  // false in W120-A
+    s.routing_active = gate.routing_ok;   // false up to W121
+    s.reclaim_enabled = gate.reclaim_ok;  // false up to W121
+    const bool v2 = lastkv_ && lastkv_->contract_version >= 2;
+    s.causal_split_ready = v2 && lastkv::causal_split_self_test();
     if (!gate.device_upload_ok) {
         std::fprintf(stderr,
             "[nemochonk] LastKV device: OFF (enable=%d adapter=%s geometry_ok=%d kv_k4v2=%d); "
@@ -16987,14 +17038,15 @@ void NemoChonkEngine::init_lastkv_device() {
 
     std::vector<uint16_t> host;
     try {
-        host = lastkv::pack_device_matrices(*lastkv_);
+        host = lastkv::pack_device_matrices_v2(*lastkv_);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[nemochonk] LastKV device: FAIL CLOSED (%s)\n", e.what());
         std::fflush(stderr);
         return;
     }
-    const auto mb = lastkv::matrix_buffer(lastkv_->mode);
-    const uint64_t bytes = lastkv::device_buffer_bytes(lastkv_->mode);
+    const auto layout = lastkv::matrix_buffer_v2(lastkv_->mode, lastkv_->contract_version);
+    const auto& mb = layout.core;
+    const uint64_t bytes = layout.total_bytes;  // v2: 2,301,952 B (8to2l) / 2,596,864 B (8to1l)
     void* raw = nullptr;
     if (cudaMalloc(&raw, bytes) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -17006,8 +17058,9 @@ void NemoChonkEngine::init_lastkv_device() {
     }
     d_lastkv_dev_buf_ = static_cast<uint8_t*>(raw);
     lastkv_dev_buf_bytes_ = bytes;
-    d_lastkv_q_proj_ = reinterpret_cast<float*>(d_lastkv_dev_buf_ + mb.matrix_bytes);
-    d_lastkv_o_proj_ = reinterpret_cast<float*>(d_lastkv_dev_buf_ + mb.matrix_bytes + lastkv::kScratchBytes);
+    d_lastkv_q_proj_ = reinterpret_cast<float*>(d_lastkv_dev_buf_ + layout.q_proj_offset);
+    d_lastkv_o_proj_ = reinterpret_cast<float*>(d_lastkv_dev_buf_ + layout.o_proj_offset);
+    if (v2) d_lastkv_idx_proj_ = reinterpret_cast<float*>(d_lastkv_dev_buf_ + layout.idx_proj_offset);
 
     auto fail_closed = [&](const char* why) {
         std::fprintf(stderr, "[nemochonk] LastKV device: FAIL CLOSED (%s); buffer released, hot-VRAM unchanged\n", why);
@@ -17016,8 +17069,10 @@ void NemoChonkEngine::init_lastkv_device() {
         d_lastkv_dev_buf_ = nullptr;
         d_lastkv_q_proj_ = nullptr;
         d_lastkv_o_proj_ = nullptr;
+        d_lastkv_idx_proj_ = nullptr;
         lastkv_dev_buf_bytes_ = 0;
         (void)cudaGetLastError();
+        s.has_m_idx = s.merge_self_check_pass = s.lse_export_ready = false;
     };
 
     // Init-time on-device parity gate. X is staged in the tail of the o_proj scratch (self-check
@@ -17056,6 +17111,104 @@ void NemoChonkEngine::init_lastkv_device() {
                 ++checked;
             }
         }
+        if (v2) {
+            // M_idx^T per consumer: 16 rows staged in o_proj, output in idx_proj, bit-exact.
+            const int irows = lastkv::kIdxScratchRows;
+            const size_t ielems = size_t(irows) * lastkv::kIdxDim, ibytes = ielems * sizeof(float);
+            std::vector<float> iy_dev(ielems), iy_ref(ielems);
+            HF_CUDA_CHECK(cudaMemcpy(d_lastkv_o_proj_, x.data(), ibytes, cudaMemcpyHostToDevice));
+            for (int q = 0; q < 8; ++q) {
+                const uint64_t off = layout.m_idx_t_offset[q];
+                if (off == lastkv::kNoOffset) continue;
+                if (!lastkv::launch_lastkv_project_128(
+                        d_lastkv_o_proj_, reinterpret_cast<const uint16_t*>(d_lastkv_dev_buf_ + off),
+                        d_lastkv_idx_proj_, irows, stream_)) {
+                    fail_closed("launcher rejected m_idx self-check arguments");
+                    return;
+                }
+                HF_CUDA_CHECK(cudaMemcpyAsync(iy_dev.data(), d_lastkv_idx_proj_, ibytes,
+                                              cudaMemcpyDeviceToHost, stream_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                lastkv::cpu_project_idx_rows(x.data(), irows, host.data() + off / 2, iy_ref.data());
+                if (std::memcmp(iy_dev.data(), iy_ref.data(), ibytes) != 0) {
+                    char msg[96];
+                    std::snprintf(msg, sizeof(msg), "self-check mismatch at qo=%d m_idx^T", q);
+                    fail_closed(msg);
+                    return;
+                }
+                ++checked;
+            }
+
+            // Online-LSE merge, bit-exact: o_proj = [o_local | o_donor | lse_local | lse_donor],
+            // q_proj = [o_out | lse_out]. Covers both verbatim branches and a poisoned row.
+            const size_t elems = size_t(rows) * lastkv::kHeadDim, lse_bytes = size_t(rows) * sizeof(float);
+            std::vector<float> in, xd, merged(elems + rows), merged_ref(elems + rows);
+            lastkv::self_check_rows(rows, 0x57313231u /* "W121" */, xd);
+            in = x;
+            in.insert(in.end(), xd.begin(), xd.end());
+            std::vector<float> lse_l(rows), lse_d(rows);
+            for (int r = 0; r < rows; ++r) {
+                lse_l[r] = 7.f + 16.f * x[size_t(r) * lastkv::kHeadDim];
+                lse_d[r] = 7.f + 16.f * xd[size_t(r) * lastkv::kHeadDim];
+            }
+            lse_d[1] = lastkv::lse_neg_inf();
+            lse_l[2] = lastkv::lse_neg_inf();
+            lse_d[3] = lastkv::lse_poison();
+            in.insert(in.end(), lse_l.begin(), lse_l.end());
+            in.insert(in.end(), lse_d.begin(), lse_d.end());
+            HF_CUDA_CHECK(cudaMemcpy(d_lastkv_o_proj_, in.data(), in.size() * sizeof(float),
+                                     cudaMemcpyHostToDevice));
+            lastkv::FarLseBias bias;
+            std::array<float, 16> bias_ref{};
+            for (int hd = 0; hd < 16; ++hd) bias.head[hd] = bias_ref[hd] = 0.125f * float(hd - 8);
+            lastkv::MergeArgs ma;
+            ma.o_local = d_lastkv_o_proj_;
+            ma.o_donor = d_lastkv_o_proj_ + elems;
+            ma.lse_local = d_lastkv_o_proj_ + 2 * elems;
+            ma.lse_donor = ma.lse_local + rows;
+            ma.o_out = d_lastkv_q_proj_;
+            ma.lse_out = d_lastkv_q_proj_ + elems;
+            if (!lastkv::launch_lastkv_online_lse_merge(ma, bias, rows, stream_)) {
+                fail_closed("launcher rejected merge self-check arguments");
+                return;
+            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(merged.data(), d_lastkv_q_proj_, row_bytes + lse_bytes,
+                                          cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            lastkv::cpu_merge_rows(x.data(), lse_l.data(), xd.data(), lse_d.data(), bias_ref, rows,
+                                   merged_ref.data(), merged_ref.data() + elems);
+            if (std::memcmp(merged.data(), merged_ref.data(), row_bytes + lse_bytes) != 0) {
+                fail_closed("self-check mismatch in online-LSE merge");
+                return;
+            }
+
+            // K4V2 LSE export probe: zero queries over a zeroed cache make every logit 0, so the LSE
+            // is log(row count), and -inf for a row with an empty range. A miss only clears
+            // lse_export_ready. o_proj = [q_in | 5 cache rows | row_lens], q_proj = [out | out_lse].
+            HF_CUDA_CHECK(cudaMemsetAsync(d_lastkv_q_proj_, 0, 2 * lastkv::kScratchBytes, stream_));
+            const int32_t probe_lens[2] = {5, 0};
+            int32_t* const d_lens = reinterpret_cast<int32_t*>(d_lastkv_o_proj_ + elems + 5 * 64);
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            HF_CUDA_CHECK(cudaMemcpy(d_lens, probe_lens, sizeof(probe_lens), cudaMemcpyHostToDevice));
+            float* const d_lse = d_lastkv_q_proj_ + elems;
+            launch_dsa_sparse_mqa_k4v2_dpos(
+                d_lastkv_o_proj_, reinterpret_cast<const uint8_t*>(d_lastkv_o_proj_ + elems),
+                nullptr, nullptr, d_lastkv_q_proj_, nullptr, /*mqa_splits=*/2, lastkv::kHeads,
+                lastkv::kHeadDim, cfg_.dsa_topk, 1.0f / 16.0f, stream_, /*M=*/2, nullptr, nullptr,
+                /*eden_unbiased=*/true, /*layer_idx=*/0, d_lens, nullptr, nullptr, 0, false, 0,
+                nullptr, nullptr, 0, d_lse);
+            std::vector<float> lse(rows, 0.f);
+            HF_CUDA_CHECK(cudaMemcpyAsync(lse.data(), d_lse, lse_bytes, cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            bool lse_ok = true;
+            for (int r = 0; r < rows; ++r)
+                lse_ok = lse_ok && (r < lastkv::kHeads ? std::fabs(lse[r] - 1.6094379f) <= 1e-6f
+                                                       : lastkv::lse_is_neg_inf(lse[r]));
+            s.has_m_idx = true;
+            s.merge_self_check_pass = true;
+            s.lse_export_ready = lse_ok;
+            HF_CUDA_CHECK(cudaMemsetAsync(d_lastkv_idx_proj_, 0, lastkv::kIdxScratchBytes, stream_));
+        }
         // Clear the test rows; the scratch starts life zeroed for any future graph capture.
         HF_CUDA_CHECK(cudaMemsetAsync(d_lastkv_q_proj_, 0, 2 * lastkv::kScratchBytes, stream_));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -17067,13 +17220,15 @@ void NemoChonkEngine::init_lastkv_device() {
     s.self_check_pass = true;
     s.device_bytes = bytes;
     std::fprintf(stderr,
-        "[nemochonk] LastKV device: ON mode=%s matrices=%llu B + scratch 2x%llu B = %llu B (outside arena, "
+        "[nemochonk] LastKV v%d device: ON mode=%s matrices=%llu B + scratch %llu B = %llu B (outside arena, "
         "post-freeze; expert pool untouched); self-check PASS %d matrices bit-exact on gfx1100; "
-        "routing=OFF (all %zu paths gated) reclaim=OFF\n",
+        "m_idx=%d merge=%d lse_export=%d causal_split=%d; routing=OFF (all %zu paths gated) reclaim=OFF\n",
+        lastkv_->contract_version,
         lastkv_->mode == lastkv::Mode::two ? "8to2l" : "8to1l",
-        static_cast<unsigned long long>(mb.matrix_bytes),
-        static_cast<unsigned long long>(lastkv::kScratchBytes),
-        static_cast<unsigned long long>(bytes), checked, lastkv::routing_paths().size());
+        static_cast<unsigned long long>(layout.matrix_bytes),
+        static_cast<unsigned long long>(bytes - layout.matrix_bytes),
+        static_cast<unsigned long long>(bytes), checked, s.has_m_idx ? 1 : 0, s.merge_self_check_pass ? 1 : 0,
+        s.lse_export_ready ? 1 : 0, s.causal_split_ready ? 1 : 0, lastkv::routing_paths().size());
     std::fflush(stderr);
 }
 
@@ -23224,6 +23379,7 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
     fastloop_m8_fused_enabled_ = resolve_bool_env("NEFON_V4_FASTLOOP_M8_FUSED", false);
     fastloop_m8_fused_.set_enabled(fastloop_m8_fused_enabled_);
     fastloop_m8_fused_.set_exec(resolve_bool_env("NEFON_V4_FASTLOOP_M8_EXEC", false));
+    fastloop_m8_fused_.set_graph(resolve_bool_env("NEFON_V4_FASTLOOP_M8_GRAPH", false));
     // Wave-117 Track B: arm the emitter path (build + validate the M=8 emit plan on runnable steps). Inert
     // while the flag is OFF (the hook returns on its first branch); launches no kernel (emitter_mode "plan").
     fastloop_m8_fused_.set_emitter_wired(true);
@@ -46084,6 +46240,15 @@ void NemoChonkEngine::run_block_multi(
     int v4_speed_pair_slot,
     int v4_speed_role)
 {
+    // W121: micro passes 2..k belong to the back window alone and take the normal path below.
+    if (fastloop_fused_trunk_ && !in_v4_micro_m2_ && hf::nemochonk::fastloop_m8_fused::block_is_fused(b)) {
+        if (!read_already_done || !dsa_use_dpos || M != hf::nemochonk::fastloop_m8_fused::kBack) {
+            throw std::runtime_error("NemoChonkEngine: unexpected pass shape in the fused FastLoop trunk");
+        }
+        run_block_fastloop_m8(b, past_len, next_r1, next_nw1, next_out1, next_r2, next_nw2, next_out2,
+                              dsa_sparse_mode, dsa_use_hist11, dsa_mqa_splits, v4_speed_pair_slot, v4_speed_role);
+        return;
+    }
     if (seg8m_dsa_pro7_graph_active_ && d_batch_pkt == nullptr && !blocks_[b].spec.is_gdp) {
         if (try_run_dsa_block_pro7_segmented_graphed(
                 b, M, past_len, save_spec_hist, read_already_done,
@@ -46801,6 +46966,494 @@ void NemoChonkEngine::run_block_multi(
 
     emit_block_final_wr(d_shexp_out_, routed_dst, bw.ffn_conn);
     if (prof_chunk_active_) prof_mark(kProfNorms);
+}
+
+// ---- Wave-121 Track A: FastLoop round as one captured graph ------------------------------------
+
+NemoChonkEngine::FastloopView NemoChonkEngine::fastloop_view() const noexcept {
+    return {d_mixed_, d_sc_in_, d_streams_, d_v4_macro_x_entry_, d_v4_macro_s_cur_,
+            d_gdp_state_, d_gdp_conv_state_, d_gdp_deltalog_, d_streams_hi_, d_streams_lo_, d_dsa_toks_, d_dsa_pos_};
+}
+
+void NemoChonkEngine::set_fastloop_view(const FastloopView& v) noexcept {
+    d_mixed_ = v.mixed;
+    d_sc_in_ = v.sc_in;
+    d_streams_ = v.streams;
+    d_v4_macro_x_entry_ = v.x_entry;
+    d_v4_macro_s_cur_ = v.s_cur;
+    d_gdp_state_ = v.gdp;
+    d_gdp_conv_state_ = v.conv;
+    d_gdp_deltalog_ = v.dl;
+    d_streams_hi_ = v.hi;
+    d_streams_lo_ = v.lo;
+    d_dsa_toks_ = v.toks;
+    d_dsa_pos_ = v.pos;
+}
+
+// Conditions beyond the W119b split gates. Each one is a path run_block_fastloop_m8 does not emit, or a
+// capture-time choice that depends on the position and would differ between the two windows.
+bool NemoChonkEngine::fastloop_graph_gates_ok(int past_len, int M) const noexcept {
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    return M == ff8::kFront && wide_res_fp24_ && v4_bank_p2_.loaded() && d_v4_macro_tmp_ && d_streams_hi_ && d_streams_lo_ &&
+           static_cast<int>(blocks_.size()) == ff8::kTrunkBlocks &&
+           d_turbo_v3_ctrl_ && h_turbo_v3_ctrl_ && d_dsa_pos_ && d_mtp_pos_ && d_last_trunk_hidden_ && d_verify_hiddens_ &&
+           v4_m2_ffn_mode_ != v4_nested::M2FfnMode::ReuseRoutes && !v4_m2_reuse_m1_topk_ &&
+           !wss_moe_singleton_prune_enabled_ && !moe_verify_overlap_ && !prof_chunk_active_ && !kv_prefetch_active_ &&
+           !eg_looper_enabled_ && !seg8m_dsa_pro7_graph_active_ && !audit_dumper_.enabled() &&
+           (!can_use_m654_fused_argmax(M) || can_use_m654_fused_argmax(ff8::kM)) &&
+           local_idx_bucket(past_len, M) == local_idx_bucket(past_len + M, M) &&
+           dsa_alpha_regime_bit(has_per_head_alpha_, past_len, M, dsa_per_head_alpha_n0_) ==
+               dsa_alpha_regime_bit(has_per_head_alpha_, past_len + M, M, dsa_per_head_alpha_n0_);
+}
+
+// Runs draft_mtp in Probe or Emit mode for the back window. Returns the chain's key value, or 0 when the
+// chain cannot be captured for this step.
+int NemoChonkEngine::fastloop_graph_draft(fastloop_m8_fused::DraftMode mode) {
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    struct ModeScope {
+        ff8::DraftMode& m;
+        float*& h;
+        float* old_h;
+        ~ModeScope() { m = ff8::DraftMode::Host; h = old_h; }
+    } scope{fastloop_draft_mode_, d_last_trunk_hidden_, d_last_trunk_hidden_};
+    fastloop_draft_mode_ = mode;
+    d_last_trunk_hidden_ = d_verify_hiddens_ + size_t(ff8::kFront - 1) * size_t(cfg_.dim);
+    const ff8::ExecCursorScope cursors(mtp_kv_pos_, mtp_kv_logical_pos_);
+    std::vector<int64_t> none;
+    return draft_mtp(/*last_token=*/0, cur_pos_, ff8::kBack - 1, none);
+}
+
+// One trunk block for both windows, called from run_block_multi in place of the back window's first pass.
+// Rows 0..3 are the r=2 front (read-only DSA, DeltaLog ghost), rows 4..7 the r=1 back. The mixers stay two
+// M=4 launches: the back overwrites the per-layer ghost inputs the front reads, so the front goes first.
+// Router, routed MoE and the dense layers run once at M=8. On entry the members hold the back view.
+void NemoChonkEngine::run_block_fastloop_m8(
+    int b, int past_len_back,
+    const float* next_r1, const float* next_nw1, float* next_out1,
+    const float* next_r2, const float* next_nw2, float* next_out2,
+    bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
+    int v4_speed_pair_slot, int v4_speed_role)
+{
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    constexpr int F = ff8::kFront;
+    constexpr int M8 = ff8::kM;
+    const auto& bw = blocks_[b];
+    const auto& spec = bw.spec;
+    const int H = cfg_.dim;
+    const int L = cfg_.moe_latent_dim;
+    const size_t back_off = size_t(F) * size_t(H);
+    const int nt_default = -1;
+    if (active_v4_early_stop_ != nullptr) {
+        throw std::runtime_error("NemoChonkEngine::run_block_fastloop_m8: early stop is not supported");
+    }
+
+    const FastloopView back = fastloop_view();
+    const auto as_front = [&](auto&& fn) {
+        struct Restore {
+            NemoChonkEngine& e;
+            const FastloopView& v;
+            ~Restore() { e.set_fastloop_view(v); }
+        } restore{*this, back};
+        set_fastloop_view(fastloop_front_);
+        fn();
+    };
+    const auto read_front = [&](const BlockWeights& nb) {
+        if (nb.spec.ffn_type == FfnType::Moe) {
+            wr_dual_read(nb.attn_conn.read_logit, nb.attn_conn.norm_w, d_mixed_,
+                         nb.shortcut_read_logit, nb.shortcut_norm_w, d_sc_in_, F);
+        } else {
+            wr_read(nb.attn_conn.read_logit, nb.attn_conn.norm_w, d_mixed_, F);
+        }
+    };
+    if (b == ff8::kMacroFirst) {
+        as_front([&] {
+            v4_nested::launch_v4_macro_reentry_fp24(
+                v4_bank_p2_, F, v4_macro_scratch_rows_, d_v4_macro_s_cur_, d_v4_macro_x_entry_,
+                d_streams_hi_, d_streams_lo_, d_v4_macro_tmp_, stream_);
+            read_front(bw);
+        });
+    } else if (b == ff8::kMacroLast + 1) {
+        as_front([&] {
+            v4_nested::launch_v4_macro_combine_fp24(
+                v4_bank_p2_, F, v4_macro_scratch_rows_,
+                d_v4_macro_s_cur_, d_streams_hi_, d_streams_lo_, d_v4_macro_x_entry_,
+                d_streams_hi_, d_streams_lo_, d_v4_macro_tmp_, /*row_mask=*/nullptr, stream_);
+            read_front(bw);
+        });
+    }
+
+    const bool moe = spec.ffn_type == FfnType::Moe;
+    const bool speed_capture =
+        moe && v4_speed_role == 1 && v4_speed_enabled_ && v4_speed_has_lc_ &&
+        d_v4_speed_blob_ && d_v4_h_keep_fp16_ && d_v4_z1_ && d_v4_r1_ && d_v4_speed_mask_ &&
+        v4_speed_pair_slot >= 0 && v4_speed_pair_slot < v4_nested::kNumL3Pairs && F <= v4_speed_row_cap_ &&
+        L == 768 && bw.num_experts == 512;
+    const size_t speed_row = speed_capture ? size_t(v4_speed_pair_slot) * size_t(v4_speed_row_cap_) : 0ULL;
+
+    if (moe) {
+        const float* const sc_in = fastloop_front_.sc_in;
+        const auto narrow_scratch = [&](int rows) {
+            const bool fits = hf::any_order::trunk_scratch_narrow_enabled() &&
+                (hf::nemochonk::w111::b4_m16_splitk_enabled()
+                     ? hf::any_order::routed_multi_fits_moe_ws_b4(M8, bw.gate.cols, rows)
+                     : hf::any_order::routed_multi_fits_moe_ws(M8, bw.gate.cols, rows));
+            return fits ? routed_scratch(M8) : d_scratch_bf16_;
+        };
+        if (bw.routed_down.is_exl3 && bw.gate.is_exl3 &&
+            bw.routed_down.exl3.bits == bw.gate.exl3.bits && bw.routed_down.cols == bw.gate.cols &&
+            (bw.routed_down.rows % 128 == 0) && (bw.gate.rows % 128 == 0)) {
+            const hf::Exl3Linear* ws[2] = {&bw.routed_down.exl3, &bw.gate.exl3};
+            float* ys[2] = {d_moe_in_, d_router_logits_};
+            launch_exl3_matrix_linear_multi(ws, ys, 2, sc_in, M8, narrow_scratch(bw.routed_down.rows + bw.gate.rows),
+                                            stream_, nt_default);
+        } else {
+            launch_linear(bw.routed_down, sc_in, d_moe_in_, M8, false, routed_scratch(M8), cublas_, stream_, nt_default);
+            dispatch_router_gate(bw, sc_in, d_router_logits_, M8, narrow_scratch(bw.gate.rows), nullptr, nt_default);
+        }
+        if (speed_capture) {
+            HF_CUDA_CHECK(launch_nemochonk_copy_f32(d_moe_in_ + size_t(F) * 768, d_v4_z1_ + speed_row * 768, F * 768, stream_));
+            HF_CUDA_CHECK(launch_nemochonk_copy_f32(d_router_logits_ + size_t(F) * 512, d_v4_r1_ + speed_row * 512, F * 512, stream_));
+        }
+        launch_nemochonk_router_topk(
+            d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
+            d_topk_ids_, d_topk_weights_, M8, bw.num_experts, cfg_.moe_top_k, stream_,
+            nullptr, wss_phi_row_for_layer(spec.moe_ordinal));
+        if (psr_cap_ > 0 || psr_strict_zero_) {
+            // Same rows as the separate passes: r=2 reranks only when every expert must be resident.
+            const int first = moe_pool_.is_exl3_resident_only() ? 0 : F;
+            launch_nemochonk_psr_rerank(
+                d_router_logits_ + size_t(first) * size_t(bw.num_experts), bw.router_biases, cfg_.moe_bias_on_logits,
+                moe_pool_.device_expert_to_slot(spec.moe_ordinal), cfg_.moe_routed_scale,
+                d_topk_ids_ + size_t(first) * size_t(cfg_.moe_top_k),
+                d_topk_weights_ + size_t(first) * size_t(cfg_.moe_top_k),
+                M8 - first, bw.num_experts, cfg_.moe_top_k, psr_cap_, psr_protect_,
+                moe_pool_.device_psr_reranks_counter(), stream_, psr_strict_zero_);
+        }
+        moe_pool_.begin_route_async(spec.moe_ordinal, d_topk_ids_, d_topk_weights_, M8, stream_, d_moe_in_,
+                                    /*is_spec_verify=*/true);
+        ++shortcut_overlaps_;
+    }
+
+    as_front([&] {
+        struct R2Scope {
+            NemoChonkEngine& e;
+            hf::v4_pair_mall::V4PairMallNtPolicy nt;
+            bool macro, m2, topk, sparse;
+            ~R2Scope() {
+                e.active_v4_pair_mall_nt_ = nt;
+                e.in_v4_macro_r2_ = macro;
+                e.in_v4_micro_m2_ = m2;
+                e.v4_macro_r2_topk_active_here_ = topk;
+                e.block3_state_.dsa_all_sparse_ctx = sparse;
+            }
+        } r2{*this, active_v4_pair_mall_nt_, in_v4_macro_r2_, in_v4_micro_m2_, v4_macro_r2_topk_active_here_,
+             block3_state_.dsa_all_sparse_ctx};
+        active_v4_pair_mall_nt_ = hf::v4_pair_mall::V4PairMallNtPolicy::legacy();
+        in_v4_macro_r2_ = true;
+        in_v4_micro_m2_ = true;
+        v4_macro_r2_topk_active_here_ = false;
+        block3_state_.dsa_all_sparse_ctx = fastloop_front_all_sparse_;
+        run_mixer(bw, F, past_len_back - F, /*save_spec_hist=*/false, /*dsa_use_dpos=*/true,
+                  dsa_sparse_mode, dsa_use_hist11, dsa_mqa_splits, /*next_dsa_qo=*/-1, true, true, 0,
+                  nullptr, 0, 0, 0, /*small_proj_done=*/false, /*gdp_use_v4_m2_lane=*/false, /*dsa_read_only=*/true);
+    });
+    {
+        struct SublayerScope {
+            float*& p;
+            float* old;
+            ~SublayerScope() { p = old; }
+        } sublayer{d_sublayer_y_, d_sublayer_y_};
+        d_sublayer_y_ += back_off;
+        run_mixer(bw, F, past_len_back, /*save_spec_hist=*/true, /*dsa_use_dpos=*/true,
+                  dsa_sparse_mode, dsa_use_hist11, dsa_mqa_splits, /*next_dsa_qo=*/-1, true, true, 0,
+                  nullptr, 0, 0, 0, /*small_proj_done=*/false, /*gdp_use_v4_m2_lane=*/false, /*dsa_read_only=*/false);
+    }
+
+    const float* upd1 = d_sublayer_y_;
+    const float* upd2 = nullptr;
+    const WideConnectionWeights& conn = (spec.ffn_type == FfnType::None) ? bw.attn_conn : bw.ffn_conn;
+    if (spec.ffn_type != FfnType::None) {
+        as_front([&] {
+            wr_write_dual_read(d_sublayer_y_, nullptr, bw.attn_conn.write_logit, bw.attn_conn.retention_logit,
+                               bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_, nullptr, nullptr, nullptr, M8);
+        });
+        const MatrixWeight& w1 = moe ? bw.shexp_w1 : bw.dense_w1;
+        const MatrixWeight& w2 = moe ? bw.shexp_w2 : bw.dense_w2;
+        float* const inter = moe ? d_shexp_inter_ : d_ffn_inter_;
+        float* const out = moe ? d_shexp_out_ : d_sublayer_y_;
+        const int ff = moe ? cfg_.moe_num_shared_experts * cfg_.moe_expert_hidden_dim : cfg_.hidden_dim;
+        if (w1.is_exl3 && w2.is_exl3) {
+            launch_exl3_ffn_clamped_relu2(w1.exl3, w2.exl3, d_ffn_in_, out, M8, cfg_.squared_relu_tanh_clamp_scale,
+                                          d_scratch_bf16_, stream_, nt_default, inter,
+                                          scratch_bf16_elems_ * sizeof(__nv_bfloat16));
+        } else {
+            launch_linear(w1, d_ffn_in_, inter, M8, false, d_scratch_bf16_, cublas_, stream_, nt_default);
+            launch_clamped_relu2_inplace(inter, size_t(M8) * size_t(ff), cfg_.squared_relu_tanh_clamp_scale, stream_);
+            launch_linear(w2, inter, out, M8, false, d_scratch_bf16_, cublas_, stream_, nt_default);
+        }
+        upd1 = out;
+    }
+    if (moe) {
+        moe_pool_.finish_layer(spec.moe_ordinal, d_moe_in_, d_moe_out_, M8, /*add_to_y=*/false,
+                               d_scratch_bf16_, nullptr, cublas_, stream_, /*is_spec_verify=*/true);
+        if (speed_capture) {
+            const size_t n = size_t(F) * 768ULL;
+            v4_speed_f32_to_f16_kernel<<<static_cast<unsigned>((n + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                d_moe_out_ + n, d_v4_h_keep_fp16_ + speed_row * 768, n);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+        }
+        bool fused_up = false;
+        if (moe_w2_epilogue_ && bw.routed_up.is_exl3) {
+            const size_t avail = scratch_bf16_elems_ * sizeof(__nv_bfloat16);
+            void* const up_scratch = routed_up_sk_scratch_ptr(
+                routed_scratch(M8), d_moe_branch_scratch_ ? std::min<size_t>(avail, 16ULL << 20) : avail, M8,
+                bw.routed_up.exl3.out_features);
+            fused_up = hf::launch_exl3_rmsnorm_linear_f32_ex(
+                d_moe_out_, bw.routed_norm, cfg_.norm_eps, bw.routed_up.exl3,
+                d_routed_out_, M8, stream_, up_scratch, nt_default, nullptr);
+        }
+        if (!fused_up) {
+            launch_rmsnorm_f32(d_moe_out_, bw.routed_norm, d_moe_out_, M8, L, cfg_.norm_eps, stream_);
+            launch_linear(bw.routed_up, d_moe_out_, d_routed_out_, M8, false, routed_scratch(M8), cublas_, stream_, nt_default);
+        }
+        upd2 = d_routed_out_;
+    }
+
+    // Final write and next read. Both windows share one launch when they continue into the same block.
+    const float *fr1 = nullptr, *fnw1 = nullptr, *fr2 = nullptr, *fnw2 = nullptr;
+    const ff8::FrontExit exit = ff8::front_exit(b);
+    if (exit == ff8::FrontExit::FinalNorm) {
+        fr1 = d_final_read_logit_;
+        fnw1 = d_final_norm_w_;
+    } else if (exit == ff8::FrontExit::NextBlock) {
+        const auto& nb = blocks_[b + 1];
+        fr1 = nb.attn_conn.read_logit;
+        fnw1 = nb.attn_conn.norm_w;
+        if (nb.spec.ffn_type == FfnType::Moe) {
+            fr2 = nb.shortcut_read_logit;
+            fnw2 = nb.shortcut_norm_w;
+        }
+    }
+    const float* const wl = conn.write_logit;
+    const float* const retl = conn.retention_logit;
+    const bool joined = fr1 && next_r1 == fr1 && next_nw1 == fnw1 && next_r2 == fr2 && next_nw2 == fnw2 &&
+                        next_out1 == back.mixed && (!fr2 || next_out2 == back.sc_in);
+    as_front([&] {
+        if (fr1) {
+            wr_write_dual_read(upd1, upd2, wl, retl, fr1, fnw1, d_mixed_, fr2, fnw2, fr2 ? d_sc_in_ : nullptr,
+                               joined ? M8 : F);
+        } else {
+            wr_write(upd1, upd2, wl, retl, F);
+        }
+    });
+    if (joined) return;
+    upd1 += back_off;
+    if (upd2) upd2 += back_off;
+    if (next_r1) {
+        wr_write_dual_read(upd1, upd2, wl, retl, next_r1, next_nw1, next_out1, next_r2, next_nw2, next_out2, F);
+    } else if (v4_pending_wr_capture_.armed) {
+        v4_pending_wr_capture_ = {/*armed=*/false, /*has=*/true, upd1, upd2, wl, retl};
+    } else {
+        wr_write(upd1, upd2, wl, retl, F);
+    }
+}
+
+void NemoChonkEngine::emit_fastloop_round(const FastloopRound& r, const std::function<void(int)>& emit_trunk) {
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    constexpr int F = ff8::kFront;
+    const int H = cfg_.dim;
+    const size_t V = size_t(cfg_.vocab_size);
+    const size_t flat = size_t(cfg_.residual_dim());
+    const FastloopView base = fastloop_view();
+    struct ViewScope {
+        NemoChonkEngine& e;
+        const FastloopView& v;
+        ~ViewScope() { e.set_fastloop_view(v); e.fastloop_fused_trunk_ = false; }
+    } view_scope{*this, base};
+
+    const auto copy = [&](const float* src, float* dst, size_t n) {
+        HF_CUDA_CHECK(launch_nemochonk_copy_f32(src, dst, static_cast<int>(n), stream_));
+    };
+    const auto head = [&](const float* x, int rows, int row0) {
+        if (r.fused_argmax) {
+            dispatch_lm_head_m654_argmax(x, rows, d_argmax_ + row0, greedy_banned_tok_, greedy_banned_tok2_);
+            return;
+        }
+        float* const logits = d_logits_ + size_t(row0) * V;
+        if (lm_head_654_active_) dispatch_lm_head_m654(x, logits, rows);
+        else launch_linear(w_output_, x, logits, rows, false, d_scratch_bf16_, cublas_, stream_);
+        if (mask_reserved_992_995_) launch_mask_reserved_logits_992_995(logits, rows, cfg_.vocab_size, stream_);
+        launch_argmax_batch(logits, d_argmax_ + row0, rows, cfg_.vocab_size, stream_, greedy_banned_tok_,
+                            d_argmax_stage_vals_, d_argmax_stage_idx_, mask_reserved_992_995_, greedy_banned_tok2_);
+    };
+    const auto mtp_rows = [&] {
+        emit_v4_macro_mtp_prep_and_kv(
+            F, hf::v4_macro_r2_w91::should_batch_dig_mtp_kv_store(v4_macro_r2_w91_opt_, dig_mtp_active(), F));
+    };
+
+    const ff8::GraphRoundPlan plan = ff8::build_graph_round_plan(r.key.promote);
+    for (int i = 0; i < plan.n; ++i) {
+        switch (plan.ops[size_t(i)]) {
+        case ff8::GraphOp::PromoteBack:
+            // Row 7 of d_argmax_ already is the guess. The per-layer ghost inputs were written by the back
+            // window as rows 0..3, so they need no move.
+            copy(d_verify_hiddens_ + size_t(F) * size_t(H), d_verify_hiddens_, size_t(F) * size_t(H));
+            copy(base.x_entry + size_t(F) * flat, base.x_entry, size_t(F) * flat);
+            copy(base.s_cur + size_t(F) * flat, base.s_cur, size_t(F) * flat);
+            copy(d_fastloop_shadow_, base.gdp, gdp_state_elems_);
+            copy(d_fastloop_shadow_ + gdp_state_elems_, base.conv, gdp_conv_elems_);
+            for (int l = 0; l < cfg_.num_gdp_layers; ++l) {
+                float* const dl = base.dl + size_t(l) * gdp_deltalog_layer_elems_;
+                copy(dl + size_t(F) * gdp_deltalog_row_elems_, dl, size_t(F - 1) * gdp_deltalog_row_elems_);
+            }
+            break;
+        case ff8::GraphOp::FrontTrunkR1:
+            emit_trunk(r.past_len);
+            copy(d_mixed_, d_verify_hiddens_, size_t(F) * size_t(H));
+            break;
+        case ff8::GraphOp::GuessHead:
+            head(d_verify_hiddens_ + size_t(F - 1) * size_t(H), 1, ff8::kM - 1);
+            break;
+        case ff8::GraphOp::DraftPrep:
+            mtp_rows();
+            break;
+        case ff8::GraphOp::DraftSeed:
+            nemochonk_fastloop_seed_draft_kernel<<<1, 1, 0, stream_>>>(
+                d_argmax_ + (ff8::kM - 1), d_dsa_pos_, cfg_.vocab_size, d_turbo_v3_ctrl_);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            break;
+        case ff8::GraphOp::DraftChain:
+            if (fastloop_graph_draft(ff8::DraftMode::Emit) != r.key.mtp_draft_regime) {
+                throw std::runtime_error("FastLoop graph: MTP regime changed during capture");
+            }
+            break;
+        case ff8::GraphOp::BridgeTokens:
+            nemochonk_fastloop_bridge_tokens_kernel<<<1, 1, 0, stream_>>>(d_turbo_v3_ctrl_, cfg_.vocab_size, d_dsa_toks_ + F);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            break;
+        case ff8::GraphOp::ShadowFork:
+            copy(base.gdp, d_fastloop_shadow_, gdp_state_elems_);
+            copy(base.conv, d_fastloop_shadow_ + gdp_state_elems_, gdp_conv_elems_);
+            d_gdp_state_ = d_fastloop_shadow_;
+            d_gdp_conv_state_ = d_fastloop_shadow_ + gdp_state_elems_;
+            commit_gdp_deltalog_verify(F, F - 1);
+            set_fastloop_view(base);
+            break;
+        case ff8::GraphOp::FusedTrunk: {
+            FastloopView back = base;
+            back.mixed += size_t(F) * size_t(H);
+            back.sc_in += size_t(F) * size_t(H);
+            if (back.streams) back.streams += size_t(F) * flat;
+            back.hi += size_t(F) * flat;
+            back.lo += size_t(F) * flat;
+            back.x_entry += size_t(F) * flat;
+            back.s_cur += size_t(F) * flat;
+            back.gdp = d_fastloop_shadow_;
+            back.conv = d_fastloop_shadow_ + gdp_state_elems_;
+            back.dl += size_t(F) * gdp_deltalog_row_elems_;
+            back.toks += F;
+            back.pos = &d_turbo_v3_ctrl_->pad[0];
+            fastloop_front_ = base;
+            fastloop_front_all_sparse_ = block3_state_.dsa_all_sparse_ctx;
+            set_fastloop_view(back);
+            fastloop_fused_trunk_ = true;
+            emit_trunk(r.past_len + F);
+            fastloop_fused_trunk_ = false;
+            set_fastloop_view(base);
+            break;
+        }
+        case ff8::GraphOp::HeadM8:
+            copy(d_mixed_, d_verify_hiddens_, size_t(ff8::kM) * size_t(H));
+            head(d_mixed_, ff8::kM, 0);
+            break;
+        case ff8::GraphOp::CommitFront:
+            mtp_rows();
+            nemochonk_verify_commit_kernel<<<1, 256, 0, stream_>>>(
+                d_argmax_, d_dsa_toks_, d_verify_hiddens_, d_gdp_ring_slot_, d_last_trunk_hidden_,
+                F - 1, H, /*ring_slots=*/1);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            break;
+        case ff8::GraphOp::HostSync:
+            throw std::runtime_error("FastLoop graph: a round must not sync with the host");
+        }
+    }
+}
+
+// Returns false, with no device state changed, when the round could not be captured.
+bool NemoChonkEngine::launch_fastloop_round(const FastloopRound& r, const std::function<void(int)>& emit_trunk) {
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    auto* entry = fastloop_graphs_.find(r.key);
+    const bool captured = entry == nullptr;
+    if (captured) {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        bool capturing = false;
+        try {
+            // No any_order::Scope: windows share scratch, so the graph keeps the stream's serial order.
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+            capturing = true;
+            emit_fastloop_round(r, emit_trunk);
+            capturing = false;
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+        } catch (const std::exception& ex) {
+            if (capturing) (void)cudaStreamEndCapture(stream_, &g);
+            if (g) (void)cudaGraphDestroy(g);
+            fastloop_m8_fused_.record_graph_fallback(/*capture_failed=*/true);
+            std::fprintf(stderr, "[nemochonk][fastloop-graph] capture failed, using the sequential path from now on: %s\n", ex.what());
+            std::fflush(stderr);
+            return false;
+        }
+        HF_CUDA_CHECK(cudaGraphDestroy(g));
+        auto& slot = fastloop_graphs_.victim();
+        if (slot.exec) (void)cudaGraphExecDestroy(slot.exec);
+        fastloop_graphs_.store(slot, exec, r.key);
+        entry = &slot;
+    }
+    aql_stream_tracker_.mark_hip_stream_dirty();
+    dirty_kv_write(r.past_len + ff8::kFront, ff8::kBack, mtp_kv_pos_ + ff8::kFront, ff8::kBack - 1);
+    HF_CUDA_CHECK(cudaGraphLaunch(entry->exec, stream_));
+    fastloop_m8_fused_.record_graph_launch(captured, r.key.promote);
+    // Read back with the round's targets; forward_chunk syncs once after queueing them.
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_turbo_v3_ctrl_, d_turbo_v3_ctrl_, sizeof(TurboV3DraftCtrl),
+                                  cudaMemcpyDeviceToHost, stream_));
+    if (w113c::entropy_copy(specdepth_exact_entropy_ && draft_head_16k_active_, dh16_entropy_mapped_) &&
+        d_dh16_entropy_out_ && h_dh16_entropy_out_) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_dh16_entropy_out_, d_dh16_entropy_out_, size_t(ff8::kBack - 1) * sizeof(float),
+                                      cudaMemcpyDeviceToHost, stream_));
+    }
+    if (mtp_.is_moe && moe_pool_.num_layers() > cfg_.num_moe_layers) {
+        for (int s = 0; s < ff8::kBack - 1; ++s) moe_pool_.record_m1_exl3_full_vram_stats();
+    }
+    mtp_row0_valid_pos_ = -1;
+    mtp_row0_valid_tok_ = -1;
+    fastloop_ran_ = true;
+    return true;
+}
+
+// After the round's sync: stage the back window for ExecWindow::finish and the next draft_mtp call.
+void NemoChonkEngine::finish_fastloop_round(int k_micro, int tier) {
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    const TurboV3DraftCtrl& c = *h_turbo_v3_ctrl_;
+    std::array<int32_t, ff8::kBack - 1> drafts{};
+    FastloopDraft d{};
+    std::fill(std::begin(d.entropy), std::end(d.entropy), -1.0f);
+    const bool entropy = specdepth_exact_entropy_ && draft_head_16k_active_ && d_dh16_entropy_out_ && h_dh16_entropy_out_;
+    for (int i = 0; i < ff8::kBack - 1; ++i) {
+        drafts[size_t(i)] = static_cast<int32_t>(c.pairs[2 * i]);
+        std::memcpy(&d.probs[i], &c.pairs[2 * i + 1], sizeof(float));
+        if (entropy) d.entropy[i] = h_dh16_entropy_out_[i];
+        d.ids.push_back(drafts[size_t(i)]);
+    }
+    d.tok = drafts[0];
+    d.prob = d.probs[0];
+    d.last_prob = d.probs[ff8::kBack - 2];
+    d.np = ff8::kBack - 1;
+    d.ne = entropy ? ff8::kBack - 1 : 0;
+    fastloop_draft_ = std::move(d);
+    fastloop_window_.tokens = ff8::graph_back_tokens(c.pad[1], drafts, cfg_.vocab_size);
+    fastloop_window_.micro = k_micro;
+    fastloop_window_.effort = tier;
 }
 
 void NemoChonkEngine::run_v4_pair_micro_loop(
@@ -51882,7 +52535,27 @@ void NemoChonkEngine::forward_chunk(
             return ff8::build_emit_plan({ff8::evaluate_fused_eligible(in.elig), step_v4_k_micro,
                 past_len, max_seq_len_, verify_buf_rows_, gdp_deltalog_max_m_, v4_macro_scratch_rows_, in.key});
         }();
-        const bool reuse = plan.valid && prior_window.matches(past_len, tokens, step_v4_k_micro, tier);
+        const bool promote = plan.valid && prior_window.matches(past_len, tokens, step_v4_k_micro, tier);
+        bool graph_round = false;
+        if (plan.valid && fastloop_m8_fused_.graph_usable()) {
+            const int draft_regime =
+                fastloop_graph_gates_ok(past_len, M) ? fastloop_graph_draft(ff8::DraftMode::Probe) : 0;
+            if (draft_regime > 0) {
+                FastloopRound round{past_len, v_sparse, v_hist11, v_mqa_splits, v_fused_argmax, {}};
+                round.key = ff8::FastLoopM8FusedGraphKey{
+                    .regime = v_regime, .banned_tok = v_key_banned, .banned_tok2 = v_key_banned2,
+                    .dev_emb = use_dev_emb_in_graph, .lora_variant = cur_lora_var, .skip_argmax = v_skip_argmax,
+                    .dynamic_pos_topk = dsa_dynamic_pos_topk_, .dynamic_k_min = dsa_dynamic_k_min_,
+                    .stride_is_refresh = key_stride_refresh, .stride_r_base = key_stride_r_base,
+                    .v4_active = step_v4_active, .v4_r1_k_micro = step_v4_k_micro, .v4_gate_tau = step_v4_gate_tau,
+                    .dual_zone_hot_rows = v_dual_zone_hot_rows, .sid64_active = v_sid64_active,
+                    .promote = promote, .mtp_draft_regime = draft_regime};
+                graph_round = launch_fastloop_round(round, emit_verify_trunk);
+            } else {
+                fastloop_m8_fused_.record_graph_fallback(/*capture_failed=*/false);
+            }
+        }
+        const bool reuse = promote && !graph_round;
         auto copy_floats = [&](float* dst, const float* src, size_t count) {
             HF_CUDA_CHECK(cudaMemcpyAsync(dst, src, count * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
         };
@@ -51902,7 +52575,7 @@ void NemoChonkEngine::forward_chunk(
                 copy_floats(dl, dl + 4 * gdp_deltalog_row_elems_, 3 * gdp_deltalog_row_elems_);
             }
         }
-        bool v_used_aql = !reuse && launch_graph_aql(
+        bool v_used_aql = !reuse && !graph_round && launch_graph_aql(
             v_entry->aql, v_entry->exec, "verify_whole",
             hf::nemochonk::aql2_w81::GraphKind::Verify,
             v_bridge_ok,
@@ -51915,7 +52588,9 @@ void NemoChonkEngine::forward_chunk(
         }
         // Wave-77 F4C: separate verify_macro_r2 graph (macro_k_micro=1, rtr_ro 0 B extra KV,
         // DeltaLog-Ghost 0 B extra GDP ring). When NEFON_V4_MACRO_RTR_RO=0, never entered.
-        if (step_v4_macro_r2) {
+        if (graph_round) {
+            verify_macro_r2_checked_.fetch_add(1, std::memory_order_relaxed);   // r=2 ran inside the round
+        } else if (step_v4_macro_r2) {
             verify_macro_r2_checked_.fetch_add(1, std::memory_order_relaxed);
             bool run_r2_now = true;
             if (step_v4_macro_tau > 0.0f && h_v4_macro_escalate_flag_ != nullptr) {
@@ -52071,13 +52746,14 @@ void NemoChonkEngine::forward_chunk(
                 verify_macro_r2_skipped_effort_.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        if (plan.valid) {
+        if (plan.valid && !graph_round) {
             // Front r2 is a read-only ghost. Its fourth target is the back pending token.
             // Only a full prefix can publish this speculation. Wait for the target before
             // drafting so there is no fourth-draft mismatch on an otherwise full prefix.
             int32_t pending = -1;
             HF_CUDA_CHECK(cudaMemcpyAsync(&pending, d_argmax_ + 3, sizeof(pending), cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            fastloop_m8_fused_.record_mid_pass_host_sync();
             aql_stream_tracker_.mark_hip_stream_clean();
             std::vector<int64_t> back;
             float* const back_logits = d_logits_ + 4 * size_t(cfg_.vocab_size);
@@ -52232,6 +52908,7 @@ void NemoChonkEngine::forward_chunk(
                 HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
                 aql_stream_tracker_.mark_hip_stream_clean();
             }
+            if (graph_round) finish_fastloop_round(step_v4_k_micro, tier);
         } else if (return_logits || !skip_host_sync_if_no_copy) {
             if (!(v_used_aql && v_bridge_ok && !return_logits && !page_balsa64_active_ && !v_need_step0_ent_d2h)) {
                 HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -56578,8 +57255,10 @@ int NemoChonkEngine::draft_mtp(
     std::vector<int64_t>& out_draft_ids)
 {
     (void)pos;
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    const bool fl_graph = fastloop_draft_mode_ != ff8::DraftMode::Host;
     out_draft_ids.clear();
-    if (fastloop_window_.pos == cur_pos_ && max_k == 3 && !dice_single_valid_ &&
+    if (!fl_graph && fastloop_window_.pos == cur_pos_ && max_k == 3 && !dice_single_valid_ &&
         initialized_ && fastloop_m8_fused_.exec_enabled() && !audit_dumper_.enabled() &&
         !has_decensor() && !has_runtime_lora_ && !has_slot0_ && !has_slot1_ &&
         fastloop_window_.tokens[0] == last_token && mtp_kv_pos_ == cur_pos_ - 1 &&
@@ -56592,13 +57271,15 @@ int NemoChonkEngine::draft_mtp(
         out_draft_ids = last_draft_ids_;
         return 3;
     }
-    if (fastloop_window_.pos >= 0) fastloop_window_.pos = -1;
-    last_draft_d0_tok_ = -1;
-    last_draft_d0_prob_ = 0.0f;
-    last_draft_top2_ = {};
-    v4_prev_draft_prob_count_ = 0;
-    v4_prev_draft_entropy_count_ = 0;
-    for (int i = 0; i < 8; ++i) v4_prev_draft_entropies_[i] = -1.0f;
+    if (!fl_graph) {
+        if (fastloop_window_.pos >= 0) fastloop_window_.pos = -1;
+        last_draft_d0_tok_ = -1;
+        last_draft_d0_prob_ = 0.0f;
+        last_draft_top2_ = {};
+        v4_prev_draft_prob_count_ = 0;
+        v4_prev_draft_entropy_count_ = 0;
+        for (int i = 0; i < 8; ++i) v4_prev_draft_entropies_[i] = -1.0f;
+    }
     if (dfly21_active_ && initialized_ && has_dfly21_h_ && !longctx_pageable_8m_active_ &&
         max_k > 0 && cur_pos_ > 0 && !audit_dumper_.enabled() &&
         d_dsa_kv_cache_ != nullptr && d_tok_emb_mapped_ != nullptr && !tok_emb_wide_ &&
@@ -56798,7 +57479,7 @@ int NemoChonkEngine::draft_mtp(
          (moe_pool_.is_full_vram_exl3() && mtp_resident_only_psr_)) &&
         (d_mtp_pos_ != nullptr) && (h_mtp_pos_ != nullptr);
 
-    if (can_mtp_graph) {
+    if (can_mtp_graph && fastloop_draft_mode_ != ff8::DraftMode::Emit) {
         // Ensure DsaFastScratch is lazily allocated outside CUDA/HIP graph capture.
         warmup_dsa_fast_scratch(stream_);
     }
@@ -57797,6 +58478,40 @@ int NemoChonkEngine::draft_mtp(
         spl = compute_dsa_mqa_splits_bucketed(est_sel, 1, D, n_heads);
         return (sp ? (h11 ? 3 : 2) : ((spl > 1) ? 1 : 0)) | (spl << 4);
     };
+
+    if (fl_graph) {
+        // No probability gate: the back window always has four rows, and a weak draft only costs the
+        // promotion. Verification by argmax does not depend on how the drafts were chosen.
+        bool sp = false, h11 = false;
+        int spl = 1;
+        const int regime = regime_for_pos(mtp_kv_pos_, sp, h11, spl);
+        bool ok = can_mtp_chain_graph && k_steps == ff8::kBack - 1 && !use_sl && !dsa_str_active && !edm_ &&
+                  !dice_single_draft_active && !dh16_tree2_enabled_ && !mtp_wideres_tap_active_;
+        for (int d = 1; ok && d < k_steps; ++d) {
+            bool spn = false, h11n = false;
+            int spln = 1;
+            ok = regime_for_pos(mtp_kv_pos_ + d, spn, h11n, spln) == regime;
+        }
+        if (!ok) return 0;
+        // regime uses bits 0..1 and 4..; splits are at least 1, so the result is never 0.
+        const int key = regime | (dh16_nowait_active ? 1 << 2 : 0) | (specdepth_exact_entropy_ ? 1 << 3 : 0);
+        if (fastloop_draft_mode_ == ff8::DraftMode::Probe) return key;
+        int32_t* const d_pos = &d_turbo_v3_ctrl_->kv_pos;
+        for (int d = 0; d < k_steps; ++d) {
+            if (d > 0) {
+                nemochonk_inc_i32_kernel<<<1, 1, 0, stream_>>>(d_pos);
+                HF_CUDA_CHECK(cudaPeekAtLastError());
+            }
+            const int32_t* const d_tok = d == 0
+                ? &d_turbo_v3_ctrl_->tok_in
+                : reinterpret_cast<const int32_t*>(&d_turbo_v3_ctrl_->pairs[2 * (d - 1)]);
+            launch_embed_lookup_rows(d_tok_emb_mapped_, d_tok, d_mixed_, 1, H, H,
+                                     cfg_.vocab_size, tok_emb_dtype_code_, stream_);
+            emit_mtp_step_body(d == 0 ? 0 : 1, 0, /*graph_mode=*/true, sp, h11, spl,
+                               &d_turbo_v3_ctrl_->pairs[2 * d], d_pos, nullptr, d, -1, d);
+        }
+        return key;
+    }
 
     const hf::nemochonk::ingraph_step0::ConsumeKey step0_latched{
         .enabled = mtp_ingraph_step0_enabled_,

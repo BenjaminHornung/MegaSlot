@@ -217,6 +217,9 @@ inline constexpr uint32_t kPro7CapFouB4           = 1u << 20; // Op 16 FoU-B4 Br
 inline constexpr uint32_t kPro7CapLiveMem         = 1u << 21; // Op 17..18 P7-LiveMem / MemCards 3.0 / 5L Repo-KV Slab
 inline constexpr uint32_t kPro7CapTtt20           = 1u << 22; // Op 14 P7-TTT-20 Grounded FastWeights
 inline constexpr uint32_t kPro7CapMultimodal      = 1u << 23; // Op 15 P7-Audio-Omni / OpticPak Multimodal Dispatch
+// W121-B: set only with --repo-slab-tokens N > 0. Without it a sidecar does not know the Op 17 control /
+// Op 18 scan sub-modes, so a client MUST test this bit before using them (older clients ignore it).
+inline constexpr uint32_t kPro7CapRepoSlab5L      = 1u << 24;
 
 // Multi-slot HBM2 partition constants & layer/slot packing helpers (slot 0 == legacy solo).
 inline constexpr uint32_t kMaxPro7Slots           = 4u;
@@ -905,6 +908,12 @@ inline constexpr uint32_t kLiveMemFlagRepoKvSlab5L       = 1u << 2; // 5L Repo-K
 inline constexpr uint32_t kLiveMemFlagBcbdTombstone      = 1u << 3; // Request includes 512 B BC/BD Age-0 Tombstone overlay
 inline constexpr uint32_t kLiveMemFlagSt15AllLayers      = 1u << 4; // Allow all 8 NoPE-DSA layers (ST15 learned gate)
 
+// W121-B append-only sub-modes for the dedicated HBM2 5L Repo-KV slab (--repo-slab-tokens N).
+// Both also require kLiveMemFlagRepoKvSlab5L | kLiveMemFlagBosStripped. Without these bits Op 17 stays the
+// LiveMemKeyScan card probe and Op 18 the card-span side-band (FP16 output), byte for byte.
+inline constexpr uint32_t kLiveMemFlagRepoSlabCtl        = 1u << 5; // Op 17: mount / append / clear
+inline constexpr uint32_t kLiveMemFlagRepoSlabScan       = 1u << 6; // Op 18: index scan + top-K, FP32 output
+
 // BC/BD Age-0 Tombstone Overlay (exact 512 B POD, 64 spans, per engine_contract_repo_kv_slab_v1.json)
 inline constexpr uint32_t kBcbdMaxSpans                  = 64u;
 inline constexpr uint32_t kBcbdCompactSpanThreshold      = 48u;
@@ -928,6 +937,28 @@ PRO7_HD bool bcbd_is_tombstoned(const Pro7BcbdTombstoneOverlay& ov, uint32_t n_s
         if (tok >= ov.spans[i].start_tok && tok < ov.spans[i].end_tok) return true;
     }
     return false;
+}
+
+// Spans [0, n) sorted, non-empty and disjoint: the form Age0TombstoneManager emits.
+PRO7_HD bool bcbd_is_canonical(const Pro7BcbdTombstoneOverlay& ov, uint32_t n_spans) noexcept {
+    if (n_spans > kBcbdMaxSpans) return false;
+    for (uint32_t i = 0u; i < n_spans; ++i) {
+        if (ov.spans[i].start_tok >= ov.spans[i].end_tok) return false;
+        if (i > 0u && ov.spans[i].start_tok < ov.spans[i - 1u].end_tok) return false;
+    }
+    return true;
+}
+
+// Dead tokens of a canonical overlay inside [lo, hi). Spans past hi are legal (not yet appended rows).
+PRO7_HD uint32_t bcbd_dead_in_window(const Pro7BcbdTombstoneOverlay& ov, uint32_t n_spans,
+                                     uint32_t lo, uint32_t hi) noexcept {
+    uint32_t dead = 0u;
+    for (uint32_t i = 0u; i < n_spans; ++i) {
+        const uint32_t a = (ov.spans[i].start_tok > lo) ? ov.spans[i].start_tok : lo;
+        const uint32_t b = (ov.spans[i].end_tok < hi) ? ov.spans[i].end_tok : hi;
+        if (a < b) dead += b - a;
+    }
+    return dead;
 }
 
 PRO7_HD bool is_allowed_livemem_d_key(uint32_t d_key) noexcept {
@@ -1056,6 +1087,105 @@ PRO7_HD bool validate_livemem_attn_req_hdr(const Pro7LiveMemAttnReqHdr& h) noexc
     return true;
 }
 
+// --- W121-B: dedicated HBM2 5L Repo-KV slab (Op 17 control + Op 18 scan sub-modes) ---
+//
+// Op 17 | kLiveMemFlagRepoSlabCtl, all fields in Pro7CmdDesc (no new wire struct):
+//   aux = Pro7RepoSlabOp, step = slab_id (non-zero), response aux/reserved see pro7_op_repo_slab_ctl.
+//   Mount : layer = kLayerAll, n_tokens = slab tokens, no payload. Drops any resident slab.
+//   Append: layer = qo 3..7, past_len = first token, n_tokens = rows, payload = the Op 1 chunk in
+//           append_slab (append_payload_bytes(n, 0, false); the pin block is ignored). Rows must be
+//           contiguous with what the layer already holds; rewriting resident rows is allowed.
+//   Clear : layer = kLayerAll, no payload.
+// Op 18 | kLiveMemFlagRepoSlabScan reuses Pro7LiveMemAttnReqHdr with n_cards = 1 and
+//   total_card_tokens = top-K; spans[0] is the visible slab window. cmd.aux = expected generation (0 = any).
+//   Request : [hdr 64][16 x span 256][tombstone 512, optional][q_attn_fp16][q_idx_fp16][w_proj_f32]
+//   Response: [attn_f32 M x 16 x 256][lse_f32 M x 16]; an empty selection gives attn = 0, lse = -inf.
+inline constexpr uint32_t kRepoSlabLayers    = 5u;
+inline constexpr uint32_t kRepoSlabFirstQo   = 3u;
+inline constexpr uint32_t kRepoSlabLayerMask = ((1u << kRepoSlabLayers) - 1u) << kRepoSlabFirstQo;
+static_assert(kRepoSlabLayerMask == kLiveMemActiveLayerMask && kRepoSlabFirstQo + kRepoSlabLayers == kDsaLayers);
+
+enum class Pro7RepoSlabOp : uint32_t { Mount = 1u, Append = 2u, Clear = 3u };
+
+PRO7_HD constexpr bool is_repo_slab_qo(uint32_t qo) noexcept {
+    return qo >= kRepoSlabFirstQo && qo < kRepoSlabFirstQo + kRepoSlabLayers;
+}
+
+// Resident slab metadata (HBM2). A layer bit is valid once all num_tokens rows of that layer landed.
+struct Pro7RepoSlabMeta {
+    uint32_t slab_id;                       // 0 = nothing mounted
+    uint32_t num_tokens;
+    uint32_t valid_layers_mask;             // kRepoSlabLayerMask when complete
+    uint32_t generation;                    // bumped by every mount / clear, never 0 afterwards
+    uint32_t layer_tokens[kRepoSlabLayers]; // contiguous rows resident per layer
+};
+static_assert(std::is_trivially_copyable_v<Pro7RepoSlabMeta>);
+
+PRO7_HD bool is_repo_slab_ctl(const Pro7CmdDesc& c) noexcept {
+    return c.opcode == static_cast<uint16_t>(Pro7Opcode::LiveMemKeyScan) &&
+           (c.flags & kLiveMemFlagRepoSlabCtl) != 0u;
+}
+PRO7_HD bool is_repo_slab_append(const Pro7CmdDesc& c) noexcept {
+    return is_repo_slab_ctl(c) && c.aux == static_cast<uint32_t>(Pro7RepoSlabOp::Append);
+}
+PRO7_HD bool is_repo_slab_scan(const Pro7CmdDesc& c) noexcept {
+    return c.opcode == static_cast<uint16_t>(Pro7Opcode::LiveMemSidebandLse) &&
+           (c.flags & kLiveMemFlagRepoSlabScan) != 0u;
+}
+
+PRO7_HD uint64_t repo_slab_scan_req_bytes(uint32_t m, bool has_tombstone) noexcept {
+    return livemem_attn_req_bytes(m, has_tombstone) + decode_q_idx_bytes(m) + decode_w_proj_bytes(m);
+}
+PRO7_HD uint64_t repo_slab_scan_attn_bytes(uint32_t m) noexcept {
+    return uint64_t{m} * kQHeads * kHeadDim * sizeof(float);
+}
+PRO7_HD uint64_t repo_slab_scan_rsp_bytes(uint32_t m) noexcept {
+    return repo_slab_scan_attn_bytes(m) + decode_lse_bytes(m);
+}
+
+// Descriptor-only checks shared by the host relay and the kernel.
+PRO7_HD bool validate_repo_slab_ctl(const Pro7CmdDesc& c, uint64_t append_slab_bytes,
+                                    uint64_t repo_slab_tokens) noexcept {
+    constexpr uint32_t kNeed = kLiveMemFlagBosStripped | kLiveMemFlagRepoKvSlab5L | kLiveMemFlagRepoSlabCtl;
+    // kPro7FlagCoherentAppend is added by the relay itself (route_append).
+    if (repo_slab_tokens == 0ull || (c.flags & ~kPro7FlagCoherentAppend) != kNeed || c.step == 0u) return false;
+    switch (static_cast<Pro7RepoSlabOp>(c.aux)) {
+        case Pro7RepoSlabOp::Mount:
+            return c.layer == kLayerAll && c.payload_bytes == 0u && c.past_len == 0u &&
+                   c.n_tokens > 0u && c.n_tokens <= repo_slab_tokens;
+        case Pro7RepoSlabOp::Append:
+            return is_repo_slab_qo(c.layer) && c.n_tokens > 0u &&
+                   uint64_t{c.past_len} + c.n_tokens <= repo_slab_tokens &&
+                   c.payload_bytes >= append_payload_bytes(c.n_tokens, 0u, false) &&
+                   c.payload_offset <= append_slab_bytes &&
+                   c.payload_bytes <= append_slab_bytes - c.payload_offset;
+        case Pro7RepoSlabOp::Clear:
+            return c.layer == kLayerAll && c.payload_bytes == 0u && c.past_len == 0u && c.n_tokens == 0u;
+    }
+    return false;
+}
+
+PRO7_HD bool validate_repo_slab_scan(const Pro7CmdDesc& c, uint64_t qo_slab_bytes,
+                                     uint64_t repo_slab_tokens) noexcept {
+    constexpr uint32_t kNeed = kLiveMemFlagBosStripped | kLiveMemFlagRepoKvSlab5L | kLiveMemFlagRepoSlabScan;
+    if (repo_slab_tokens == 0ull || (c.flags & ~kLiveMemFlagBcbdTombstone) != kNeed) return false;
+    if (!is_repo_slab_qo(c.layer) || c.n_tokens == 0u || c.n_tokens > kMaxDecodeM) return false;
+    if (c.topk == 0u || c.topk > kMaxTopK || c.payload_offset > qo_slab_bytes) return false;
+    const uint64_t room = qo_slab_bytes - c.payload_offset;
+    return c.payload_bytes <= room && repo_slab_scan_rsp_bytes(c.n_tokens) <= room &&
+           c.payload_bytes >= repo_slab_scan_req_bytes(c.n_tokens, (c.flags & kLiveMemFlagBcbdTombstone) != 0u);
+}
+
+// Request-body checks (run by the kernel on its own copy).
+PRO7_HD bool validate_repo_slab_scan_body(const Pro7CmdDesc& c, const Pro7LiveMemAttnReqHdr& h,
+                                          const Pro7LiveMemCardSpan& window,
+                                          const Pro7BcbdTombstoneOverlay& tomb) noexcept {
+    return validate_livemem_attn_req_hdr(h) && h.flags == c.flags && h.n_tokens == c.n_tokens &&
+           h.layer_qo == c.layer && h.n_cards == 1u && h.total_card_tokens == c.topk &&
+           (window.flags & kLiveMemFlagBosStripped) != 0u && pro7_f32_isfinite(window.beta_bias) &&
+           bcbd_is_canonical(tomb, h.n_tombstone_spans);
+}
+
 // Required capability bit for each Wave-109 Track C opcode (0 for legacy 0..11).
 PRO7_HD constexpr uint32_t required_cap_for_opcode(Pro7Opcode op) noexcept {
     switch (op) {
@@ -1087,7 +1217,8 @@ inline bool validate_cmd(
     uint64_t max_tokens,
     uint32_t num_slots = 1u,
     uint64_t slot_stride = 0ull,
-    uint32_t enabled_caps = 0u) noexcept
+    uint32_t enabled_caps = 0u,
+    uint64_t repo_slab_tokens = 0ull) noexcept
 {
     if (!verify_cmd(c) || c.seq == 0) return false;
     if (c.payload_offset % kCacheLine != 0) return false;
@@ -1216,6 +1347,7 @@ inline bool validate_cmd(
             return kFouB4RspBytes <= qo_slab_bytes - c.payload_offset;
         }
         case Pro7Opcode::LiveMemKeyScan: {
+            if (is_repo_slab_ctl(c)) return validate_repo_slab_ctl(c, append_slab_bytes, repo_slab_tokens);
             if (c.layer != kLayerAll) return false;
             if (!is_allowed_livemem_d_key(c.aux)) return false;
             if (c.topk == 0u || c.topk > kLiveMemMaxTopKCards) return false;
@@ -1226,6 +1358,7 @@ inline bool validate_cmd(
             return sizeof(Pro7LiveMemProbeRsp) <= qo_slab_bytes - c.payload_offset;
         }
         case Pro7Opcode::LiveMemSidebandLse: {
+            if (is_repo_slab_scan(c)) return validate_repo_slab_scan(c, qo_slab_bytes, repo_slab_tokens);
             if (raw_layer >= kDsaLayers) return false;
             if ((c.flags & kLiveMemFlagBosStripped) == 0u) return false;
             const uint32_t allowed_mask = ((c.flags & kLiveMemFlagSt15AllLayers) != 0u)
@@ -1428,7 +1561,22 @@ struct Pro7ArenaConfig {
     bool     enable_skv        = true;
     bool     dual_k8v8         = false; // false => Y1 336 B residual; true => Dual 576 B
     bool     legacy_2592_kv    = false; // true => compare vs legacy 2,592 B/tok ledger
+    uint64_t repo_slab_tokens  = 0u;    // W121-B: 5L Repo-KV slab carve-out (0 = no carve-out)
 };
+
+// Per-layer strides are 256 B aligned so 128-bit row loads stay aligned on every layer.
+PRO7_HD uint64_t repo_slab_kv_stride(uint64_t tokens) noexcept {
+    return align_up_u64(tokens * kK4V2RowBytes, kOffsetAlign);
+}
+PRO7_HD uint64_t repo_slab_idx_stride(uint64_t tokens) noexcept {
+    return align_up_u64(tokens * kIdxI4RowBytes, kOffsetAlign);
+}
+PRO7_HD uint64_t repo_slab_bytes(uint64_t tokens) noexcept {
+    return kRepoSlabLayers * (repo_slab_kv_stride(tokens) + repo_slab_idx_stride(tokens));
+}
+
+// Above this the slab alone exceeds the arena; also keeps the byte products far from overflow.
+inline constexpr uint64_t kMaxRepoSlabTokens = kArenaBytes / (kRepoSlabLayers * (kK4V2RowBytes + kIdxI4RowBytes));
 
 struct Pro7Hbm2ArenaLayout {
     bool     ok                     = false;
@@ -1459,6 +1607,11 @@ struct Pro7Hbm2ArenaLayout {
     uint64_t bytes_hot_experts      = 0;
     uint64_t off_workspace          = 0;
     uint64_t bytes_workspace        = 0;
+    uint64_t off_repo_kv            = 0; // W121-B 5L Repo-KV slab, behind everything else
+    uint64_t bytes_repo_kv          = 0;
+    uint64_t off_repo_idx           = 0;
+    uint64_t bytes_repo_idx         = 0;
+    uint64_t repo_slab_tokens       = 0;
 
     uint64_t aligned_total_bytes    = 0;
     uint64_t arena_bytes            = 0;
@@ -1491,8 +1644,10 @@ struct Pro7Hbm2ArenaLayout {
     //   k_pro=96 -> 4,723,563 (floor 4,723,563, ratio 4,723,563.3728)).
     static double analytic_max_tokens_exact(const Pro7ArenaConfig& cfg) noexcept {
         const uint64_t hot = resolved_hot_experts_bytes(cfg);
-        if (cfg.arena_bytes <= cfg.workspace_bytes + cfg.hybtree_bytes + hot) return 0.0;
-        const uint64_t room = cfg.arena_bytes - cfg.workspace_bytes - cfg.hybtree_bytes - hot;
+        if (cfg.repo_slab_tokens > kMaxRepoSlabTokens) return 0.0;
+        const uint64_t fixed = cfg.workspace_bytes + cfg.hybtree_bytes + hot + repo_slab_bytes(cfg.repo_slab_tokens);
+        if (cfg.arena_bytes <= fixed) return 0.0;
+        const uint64_t room = cfg.arena_bytes - fixed;
         return static_cast<double>(room) / effective_bytes_per_tok(cfg);
     }
 
@@ -1504,6 +1659,8 @@ struct Pro7Hbm2ArenaLayout {
         Pro7Hbm2ArenaLayout out{};
         out.arena_bytes = cfg.arena_bytes;
         if (req_tokens == 0 || cfg.legacy_2592_kv) return out;
+        // d_scores is sized by the session pool, so the slab may not be longer than that pool.
+        if (cfg.repo_slab_tokens > req_tokens || cfg.repo_slab_tokens > kMaxRepoSlabTokens) return out;
 
         const uint64_t nblk = (req_tokens + kBoxBlockSize - 1ull) / kBoxBlockSize;
         const uint64_t skv_slots = cfg.enable_skv ? ((req_tokens + kSkvP02Denom - 1ull) / kSkvP02Denom) : 0ull;
@@ -1544,6 +1701,10 @@ struct Pro7Hbm2ArenaLayout {
         if (!place(b_hyb,  out.off_hybtree, out.bytes_hybtree)) return out;
         if (!place(b_hot,  out.off_hot_experts, out.bytes_hot_experts)) return out;
         if (!place(b_ws,   out.off_workspace, out.bytes_workspace)) return out;
+        if (!place(kRepoSlabLayers * repo_slab_kv_stride(cfg.repo_slab_tokens),
+                   out.off_repo_kv, out.bytes_repo_kv)) return out;
+        if (!place(kRepoSlabLayers * repo_slab_idx_stride(cfg.repo_slab_tokens),
+                   out.off_repo_idx, out.bytes_repo_idx)) return out;
 
         out.aligned_total_bytes = off;
         if (off > cfg.arena_bytes) return out;
@@ -1555,13 +1716,14 @@ struct Pro7Hbm2ArenaLayout {
         out.box64_blocks_per_layer = nblk;
         out.pin_words_per_layer = pin_words;
         out.free_bytes = cfg.arena_bytes - off;
+        out.repo_slab_tokens = cfg.repo_slab_tokens;
         return out;
     }
 
     // Fail-closed binary search for the exact maximum 256 B-aligned token count fitting arena_bytes.
     static Pro7Hbm2ArenaLayout build_max_fit(const Pro7ArenaConfig& cfg = {}) noexcept {
         const uint64_t est = analytic_max_tokens_rounded(cfg);
-        uint64_t lo = 0;
+        uint64_t lo = cfg.repo_slab_tokens; // build() rejects a pool shorter than the slab
         uint64_t hi = est + 1024ull;
         while (lo < hi) {
             const uint64_t mid = lo + (hi - lo + 1ull) / 2ull;
@@ -1593,6 +1755,13 @@ struct Pro7Hbm2ArenaLayout {
     }
     uint64_t layer_sp_index_off(uint32_t layer) const noexcept {
         return off_sp_index + uint64_t{layer} * (bytes_sp_index / kDsaLayers);
+    }
+    // qo in 3..7
+    uint64_t repo_kv_off(uint32_t qo) const noexcept {
+        return off_repo_kv + uint64_t{qo - kRepoSlabFirstQo} * (bytes_repo_kv / kRepoSlabLayers);
+    }
+    uint64_t repo_idx_off(uint32_t qo) const noexcept {
+        return off_repo_idx + uint64_t{qo - kRepoSlabFirstQo} * (bytes_repo_idx / kRepoSlabLayers);
     }
 };
 

@@ -5,6 +5,8 @@
 // csrc/nemochonk/nemochonk_lastkv_device.cu (sole __global__ TU, repo invariant).
 
 #include "nemochonk_lastkv_adapter.hpp"
+#include "nemochonk_lastkv_lse.cuh"
+#include "nemochonk_lastkv_v2_contract.hpp"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -107,6 +109,100 @@ inline std::vector<uint16_t> pack_device_matrices(const Adapter& a) {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Wave-121 v2 buffer: the v1 matrix block, then one M_idx^T (128x128 BF16, [k][n]) per consumer,
+//     then the FP32 scratch [q_proj | o_proj | idx_proj]. Still one outside-arena allocation, at most
+//     2.50 MiB. M_idx is never charged to the hot-tier KV budget (contract design finding).
+// ---------------------------------------------------------------------------
+namespace v2c = ::hf::core_v8::lastkv_v2;  // certified contract header, vendored byte-identically
+
+constexpr v2c::Mode contract_mode(Mode m) noexcept {
+    return m == Mode::two ? v2c::Mode::to2l : m == Mode::one ? v2c::Mode::to1l : v2c::Mode::full_8l;
+}
+
+inline constexpr int kIdxDim = 128;
+inline constexpr int kIdxHeads = 4;  // engine indexer: d_idx_q_ is [M, 4, 128]
+inline constexpr int kIdxMatrixElems = kIdxDim * kIdxDim;
+inline constexpr int kIdxScratchRows = kMaxM;
+inline constexpr uint64_t kIdxScratchBytes = uint64_t(kIdxScratchRows) * kIdxDim * 4;  // 8 KiB
+
+// The contract sizes the scratch for [16, 128], i.e. one row per token. The engine indexer has four
+// heads, so the scratch covers M <= 4. Larger blocks need a contract revision.
+constexpr bool idx_rows_fit_scratch(int M, int idx_heads) noexcept {
+    return M > 0 && idx_heads > 0 && M <= kIdxScratchRows / idx_heads;
+}
+
+struct MatrixBufferV2 {
+    MatrixBuffer core{};
+    std::array<uint64_t, 8> m_idx_t_offset{};  // kNoOffset for donors
+    uint64_t matrix_bytes = 0;                 // core + M_idx
+    uint64_t q_proj_offset = 0, o_proj_offset = 0, idx_proj_offset = 0;
+    uint64_t total_bytes = 0;
+};
+
+// contract_version 1 yields the v1 layout without M_idx and idx_proj.
+inline constexpr MatrixBufferV2 matrix_buffer_v2(Mode mode, int contract_version = 2) {
+    MatrixBufferV2 mb;
+    mb.core = matrix_buffer(mode);
+    uint64_t next = mb.core.matrix_bytes;
+    const bool v2 = contract_version >= 2;
+    for (int q = 0; q < 8; ++q) {
+        const bool has = v2 && mb.core.donor_of[q] != q;
+        mb.m_idx_t_offset[q] = has ? next : kNoOffset;
+        if (has) next += kIdxMatrixElems * 2;
+    }
+    mb.matrix_bytes = next;
+    mb.q_proj_offset = next;
+    mb.o_proj_offset = next + kScratchBytes;
+    mb.idx_proj_offset = v2 ? next + 2 * kScratchBytes : kNoOffset;
+    mb.total_bytes = next + 2 * kScratchBytes + (v2 ? kIdxScratchBytes : 0);
+    return mb;
+}
+
+static_assert(matrix_buffer_v2(Mode::two).total_bytes == v2c::device_buffer_bytes(v2c::Mode::to2l));
+static_assert(matrix_buffer_v2(Mode::one).total_bytes == v2c::device_buffer_bytes(v2c::Mode::to1l));
+static_assert(matrix_buffer_v2(Mode::one).total_bytes <= v2c::kV2CapBytes);
+static_assert(matrix_buffer_v2(Mode::two, 1).total_bytes == device_buffer_bytes(Mode::two));
+static_assert(matrix_buffer_v2(Mode::one, 1).total_bytes == device_buffer_bytes(Mode::one));
+
+// Matrix block for either contract version. Throws on a missing or non-finite matrix.
+inline std::vector<uint16_t> pack_device_matrices_v2(const Adapter& a) {
+    auto out = pack_device_matrices(a);
+    const auto mb = matrix_buffer_v2(a.mode, a.contract_version);
+    out.resize(size_t(mb.matrix_bytes) / 2, 0);
+    for (int q = 0; q < 8; ++q) {
+        if (mb.m_idx_t_offset[q] == kNoOffset) continue;
+        const auto& m = a.layers[q].m_idx;
+        if (m.size() != size_t(kIdxMatrixElems)) throw std::logic_error("LastKV: consumer layer without m_idx");
+        uint16_t* dst = out.data() + mb.m_idx_t_offset[q] / 2;
+        for (int k = 0; k < kIdxDim; ++k)
+            for (int n = 0; n < kIdxDim; ++n) {
+                const uint16_t b = m[size_t(n) * kIdxDim + k];  // m_idx^T[k][n] = m_idx[n][k]
+                if ((b & 0x7f80u) == 0x7f80u) throw std::runtime_error("LastKV: non-finite m_idx");
+                dst[size_t(k) * kIdxDim + n] = b;
+            }
+    }
+    return out;
+}
+
+// Exact CPU mirror of lastkv_project_128_kernel.
+inline void cpu_project_idx_rows(const float* x, int rows, const uint16_t* b, float* y) {
+    if (rows <= 0) throw std::invalid_argument("LastKV: rows must be positive");
+    v2c::cpu_project_rows_f32_bf16(x, rows, b, y, kIdxDim);
+}
+
+// Exact CPU mirror of lastkv_online_lse_merge_kernel; row r belongs to head r % 16.
+inline void cpu_merge_rows(const float* o_local, const float* lse_local, const float* o_donor,
+                           const float* lse_donor, const std::array<float, 16>& far_bias, int rows,
+                           float* o_out, float* lse_out) {
+    for (int r = 0; r < rows; ++r) {
+        const MergeRow w = merge_row(lse_local[r], lse_donor[r], far_bias[size_t(r) & 15u]);
+        for (size_t i = size_t(r) * kHeadDim, e = i + kHeadDim; i < e; ++i)
+            o_out[i] = merge_value(w, o_local[i], o_donor[i]);
+        lse_out[r] = w.lse;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Exact CPU mirror of lastkv_project_kernel (gfx1100): Y[r][n] = sum_k X[r][k] * B[k][n],
 //    X f32, B BF16 ([k][n]), Y f32, one sequential IEEE FMA chain per output in rising k.
 //    The kernel uses the same single-dependency fmaf chain and never reassociates, so this
@@ -141,8 +237,8 @@ inline void cpu_project_rows(const float* x, int rows, const uint16_t* b, float*
 }
 
 // ---------------------------------------------------------------------------
-// 3. Compact hot-tier layout (Wave-121 target): donors keep the full hot cap, consumers only
-//    the local window. Pure planner; NOT wired into the allocator in W120-A because every
+// 3. Compact hot-tier layout (Wave-122 target): donors keep the full hot cap, consumers only
+//    the local window. Pure planner; NOT wired into the allocator because every
 //    hot-tier reader/writer indexes with a uniform qo * layer_bytes stride (54 KV + 70 idx
 //    sites in nemochonk_engine.cu plus dsa_kv_layer_dev(), kv_mirror_, prefix ring, batch
 //    slots, pageable spill and the Pro VII sidecar).
@@ -171,32 +267,31 @@ inline constexpr CompactLayout compact_layout(Mode mode, uint32_t donor_hot_rows
 }
 
 // ---------------------------------------------------------------------------
-// 4. Fail-closed gate. Every run_mixer DSA path is listed with its W120-A status. Routing is
-//    blocked for all of them: donors 3/7 run AFTER their consumers in each forward pass so no
-//    current-step donor top-K exists, the indexer uses a separate idx_wq query (no M_k for it),
-//    launch_dsa_sparse_mqa_k4v2_dpos exports no LSE for a branch merge, and no kernel restricts
-//    attention to the S_recent local window. Capacity reclaim is blocked until the uniform-stride
-//    sites above take a per-layer offset/row-cap table. Device upload + projection self-check
-//    is the only supported device activity.
+// 4. Fail-closed gate. Every run_mixer DSA path is listed with its status. Wave-121 supplies the
+//    pieces (M_idx projection, K4V2 LSE export, online-LSE merge, causal split validator), but no
+//    dispatch site runs the two-branch consumer pass yet, so routing stays blocked for all of them.
+//    Capacity reclaim is blocked until the uniform-stride sites take a per-layer offset/row-cap table.
+//    Device upload and the init self-checks are the only supported device activity.
 // ---------------------------------------------------------------------------
 enum class Path : uint8_t { B4K4V2Decode, SoloK4V2Decode, PrefillK4V2, Pro7Remote, Pageable8M, CpuMqaAvx512, Fp8Kv, CapacityReclaim };
 
 struct PathGate {
     Path path;
     const char* name;
-    bool supported;      // W120-A: false for every path
+    bool supported;      // false for every path up to W121
     const char* reason;
 };
 
 inline constexpr std::array<PathGate, 8> routing_paths() {
     return {{
     {Path::B4K4V2Decode, "b4_k4v2_decode", false,
-     "no current-step donor top-K: donors 3/7 run after consumers 0-2/4-6 in each forward pass; "
-     "no donor-index stash contract; K4V2 dpos kernel exports no LSE for branch merge"},
+     "two-branch consumer pass not dispatched in run_mixer (M_idx donor scan restricted to far_count, "
+     "S_recent local window, LSE merge); needs the Wave-122 per-layer stride migration and live proof"},
     {Path::SoloK4V2Decode, "solo_k4v2_decode", false,
-     "same donor-index gap as b4_k4v2_decode; no S_recent local-window MQA variant"},
+     "same missing dispatch as b4_k4v2_decode; the 8 KiB idx scratch also holds only M <= 4 at 4 "
+     "indexer heads, MTP blocks go up to M = 8"},
     {Path::PrefillK4V2, "prefill_k4v2", false,
-     "same donor-index gap; M exceeds kMaxM scratch; prefill staging paths unverified"},
+     "same missing dispatch; M exceeds the kMaxM projection scratch; prefill staging paths unverified"},
     {Path::Pro7Remote, "pro7_remote", false,
      "remote scan owns the far branch on spilled contexts; donor bank not resident"},
     {Path::Pageable8M, "pageable_8m", false,
@@ -217,8 +312,8 @@ struct Gate {
     bool adapter_loaded = false;
     bool geometry_ok = false;
     bool device_upload_ok = false;  // matrices may be uploaded and the kernel self-checked
-    bool routing_ok = false;        // always false in W120-A
-    bool reclaim_ok = false;        // always false in W120-A
+    bool routing_ok = false;        // always false up to W121
+    bool reclaim_ok = false;        // always false up to W121
     std::vector<std::string> blocked_reasons;
 };
 
@@ -242,8 +337,8 @@ inline Gate can_enable_lastkv_device(bool flag_enable, bool flag_reclaim, const 
         }
         g.blocked_reasons.emplace_back(std::string(p.name) + ": " + p.reason);
     }
-    g.routing_ok = false;  // no path supported in W120-A
-    g.reclaim_ok = false;  // gated behind verified wiring (Wave-121)
+    g.routing_ok = false;  // no path supported up to W121
+    g.reclaim_ok = false;  // gated behind verified wiring (Wave-122)
     return g;
 }
 
@@ -252,17 +347,22 @@ inline Gate can_enable_lastkv_device(bool flag_enable, bool flag_reclaim, const 
 // ---------------------------------------------------------------------------
 struct DeviceState {
     bool device_active = false;     // matrices on device AND kernel self-check passed
-    bool routing_active = false;    // always false in W120-A
-    bool reclaim_enabled = false;   // always false in W120-A
+    bool routing_active = false;    // always false up to W121
+    bool reclaim_enabled = false;   // always false up to W121
     bool self_check_run = false;    // the on-device bit-exact parity gate was executed
     bool self_check_pass = false;
     uint64_t device_bytes = 0;      // actual single allocation size (0 when inactive)
     uint32_t slot_hot_cap = 0;      // live value (plan value when reclaim is not wired)
     uint32_t hot_tokens_cap = 0;
     uint32_t donor_hot_rows = 0;    // rows the compact planner would give each donor
+    // Wave-121 v2. Each flag means "implemented and its own init check passed", not "in use".
+    bool has_m_idx = false;           // M_idx on device, projection bit-exact
+    bool merge_self_check_pass = false;
+    bool lse_export_ready = false;    // K4V2 out_lse probe returned the analytic values on device
+    bool causal_split_ready = false;  // v2 adapter and the host validator sweep passed
 };
 
-// Routing decision for one DSA layer inside run_mixer. Always inactive in W120-A.
+// Routing decision for one DSA layer inside run_mixer. Always inactive up to W121.
 struct Route {
     bool active = false;
     int donor_qo = -1;
@@ -272,6 +372,58 @@ inline Route route_for_layer(const DeviceState& s, Mode mode, int qo) {
     if (!s.routing_active || qo < 0 || qo >= 8) return {};
     const int d = donor(mode, qo);
     return d == qo ? Route{} : Route{true, d};
+}
+
+// Causal split of a block of `rows` query rows t0 .. t0+rows-1. On top of the contract's per-row
+// validator this enforces the block rule: no row may read a donor position the donor has not stored
+// before the block started (t0 in decode, chunk_start in prefill).
+struct RoutePlan {
+    Route route{};                 // active only when the live gate is open AND the split is legal
+    v2c::SplitError error = v2c::SplitError::none;
+    bool split_ok = false;
+    v2c::CausalSplit first{}, last{};
+};
+
+inline v2c::SplitError validate_block_split(const v2c::CausalSplit& s, uint32_t block_start) noexcept {
+    const auto e = v2c::validate_causal_split(s);
+    if (e != v2c::SplitError::none) return e;
+    return s.far_count > block_start ? v2c::SplitError::same_step_donor_read : v2c::SplitError::none;
+}
+
+// Decode: rows = MTP block length 1..8 starting at t0. Prefill: rows = chunk length, t0 = chunk_start.
+inline RoutePlan plan_route(const DeviceState& s, Mode mode, int qo, uint32_t t0, uint32_t rows,
+                            bool prefill, uint32_t s_recent = v2c::kSRecent) noexcept {
+    RoutePlan p;
+    const uint32_t mtp = prefill ? 1u : rows;
+    if (rows == 0 || mtp > v2c::kMtpBlockMax || t0 > 0xFFFFFFFFu - rows) {
+        p.error = v2c::SplitError::mtp_block_out_of_range;
+        return p;
+    }
+    auto split = [&](uint32_t t) {
+        return prefill ? v2c::prefill_split(t0, t, s_recent, mtp) : v2c::decode_split(t, s_recent, mtp);
+    };
+    p.first = split(t0);
+    p.last = split(t0 + rows - 1);
+    // far_count is non-decreasing in t, so the two end rows bound every row of the block.
+    p.error = validate_block_split(p.first, t0);
+    if (p.error == v2c::SplitError::none) p.error = validate_block_split(p.last, t0);
+    p.split_ok = p.error == v2c::SplitError::none;
+    if (p.split_ok && s.causal_split_ready) p.route = route_for_layer(s, mode, qo);
+    return p;
+}
+
+// Host sweep behind causal_split_ready: cold start, window edge, long context, rejected splits.
+inline bool causal_split_self_test() noexcept {
+    const DeviceState off;
+    for (uint32_t t : {0u, 1u, 5111u, 5112u, 5119u, 5120u, 5121u, 131071u, 8388607u})
+        for (uint32_t m = 1; m <= v2c::kMtpBlockMax; ++m)
+            if (!plan_route(off, Mode::two, 0, t, m, false).split_ok) return false;
+    for (uint32_t c : {0u, 2048u, 5120u, 5121u, 131072u})
+        if (!plan_route(off, Mode::two, 0, c, 2048, true).split_ok) return false;
+    return !plan_route(off, Mode::two, 0, 6000, 9, false).split_ok &&
+           v2c::validate_causal_split({6000, 881, 882, 5120, 1, false}) == v2c::SplitError::donor_overlap &&
+           v2c::validate_causal_split({6000, 881, 880, 5120, 1, false}) == v2c::SplitError::causal_gap &&
+           v2c::validate_causal_split({6000, 6001, 6001, 1, 1, false}) == v2c::SplitError::same_step_donor_read;
 }
 
 // Deterministic FP32 self-check rows in [-0.5, 0.5) on a 2^-20 grid (up to 20-bit integer mantissa),
@@ -302,6 +454,16 @@ inline nlohmann::json health(const Adapter* a, const DeviceState& s) {
     j["self_check_run"] = s.self_check_run;
     j["self_check_pass"] = s.self_check_pass;
     j["device_bytes"] = s.device_bytes;
+    const int version = a ? a->contract_version : 0;
+    j["contract_version"] = version;  // of the loaded adapter, 0 = none
+    j["contract_version_supported"] = 2;
+    j["step0_identity"] = a ? nlohmann::json(a->step0_identity) : nlohmann::json(nullptr);
+    j["has_m_idx"] = s.has_m_idx;
+    j["merge_self_check_pass"] = s.merge_self_check_pass;
+    j["lse_export_ready"] = s.lse_export_ready;
+    j["causal_split_ready"] = s.causal_split_ready;
+    j["s_recent"] = v2c::kSRecent;
+    j["device_bytes_planned"] = a ? matrix_buffer_v2(a->mode, version).total_bytes : uint64_t(0);
     auto supported = nlohmann::json::array();
     auto gated = nlohmann::json::array();
     for (const auto& p : routing_paths()) {

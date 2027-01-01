@@ -105,6 +105,11 @@ struct Pro7DeviceState {
     uint32_t        brain_caps_mask       = 0u;      // Enabled capability bits (kPro7CapShadowHead/FouB4/LiveMem/...)
     const uint8_t*  d_livemem_k4v2[kDsaLayers]{};    // Per-layer K4V2 bank for MemCards 3.0 / 5L Repo-KV Slab
     Pro7LayerDevicePtrs layers[kDsaLayers]{};
+    // W121-B: dedicated 5L Repo-KV slab (qo 3..7 -> [qo - 3]); all nullptr / 0 without --repo-slab-tokens.
+    uint8_t*          d_repo_kv[kRepoSlabLayers]{};  // [repo_slab_tokens, 240]
+    uint8_t*          d_repo_idx[kRepoSlabLayers]{}; // [repo_slab_tokens, 72]
+    Pro7RepoSlabMeta* d_repo_meta      = nullptr;
+    uint32_t          repo_slab_tokens = 0u;
 };
 
 #ifndef PRO7_CPU_TEST

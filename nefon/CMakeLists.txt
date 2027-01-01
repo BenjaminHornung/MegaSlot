@@ -2374,6 +2374,31 @@ if(BUILD_TESTING)
         target_link_options(test_w120_a_lastkv_device_cpu PRIVATE -fsanitize=address,undefined)
     endif()
     add_test(NAME test_w120_a_lastkv_device_cpu COMMAND test_w120_a_lastkv_device_cpu)
+    # Wave-121 Track C: LastKV v2 loader, M_idx mirror, causal split, online-LSE merge and /health schema.
+    add_executable(test_w121_c_lastkv_v2_cpu tests/test_w121_c_lastkv_v2_cpu.cpp)
+    target_include_directories(test_w121_c_lastkv_v2_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w121_c_lastkv_v2_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w121_c_lastkv_v2_cpu PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wpedantic
+            -Wshadow -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w121_c_lastkv_v2_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w121_c_lastkv_v2_cpu COMMAND test_w121_c_lastkv_v2_cpu)
+
+    add_executable(test_w121_a_fastloop_m8_graph_cpu tests/test_w121_a_fastloop_m8_graph_cpu.cpp)
+    target_include_directories(test_w121_a_fastloop_m8_graph_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w121_a_fastloop_m8_graph_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w121_a_fastloop_m8_graph_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -Wshadow -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w121_a_fastloop_m8_graph_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w121_a_fastloop_m8_graph_cpu COMMAND test_w121_a_fastloop_m8_graph_cpu)
 
 
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.

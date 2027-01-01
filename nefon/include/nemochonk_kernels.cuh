@@ -1742,6 +1742,10 @@ void launch_tkm_mtp_set_step_pos(
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr);
 
+// out_lse (Wave-121 Track C, optional): [M * n_heads] FP32 log-sum-exp of each query head's scaled
+// logits over its selected rows, -inf when no row was selected. nullptr (default) launches exactly the
+// kernels it always did. Non-null always takes the split-KV path and throws std::invalid_argument for
+// calls lastkv::k4v2_lse_export_supported() rejects.
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
     const uint8_t* kv_cache_bytes,
@@ -1764,7 +1768,8 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     int dig_cap_clamp = 0,
     const float* d_kv_logm_bias = nullptr,
     const int32_t* d_kv_logm_canon = nullptr,
-    int kv_logm_cap = 0);
+    int kv_logm_cap = 0,
+    float* out_lse = nullptr);
 
 // Wave-82 P07b: 1-warp NoPE-DSA Pointer-Copy Top-8 extractor (M=1, n_heads<=16, D=256, EDEN K4V2).
 void launch_dsa_sparse_mqa_k4v2_eden_str_dpos(

@@ -177,7 +177,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-108: opt-in LEND-DSA-MTP sliding near window size (0 = disabled / DIG-MTP; "
                        "valid positive [64, 1024], recommended 128; sink=0, skips prefill middle slices)"),
         detail::mk_str("NEFON_LASTKV_ADAPTER_PATH", "", nullptr,
-                       "LastKV v1 step-0 safetensors for host validation and capacity planning only (empty = off)"),
+                       "LastKV safetensors: v1 step-0, or v2 (adds M_idx; step-0 or trained). Host validation and "
+                       "capacity planning only unless NEFON_LASTKV_DEVICE_ENABLE=1 (empty = off)"),
         detail::mk_bool("NEFON_LASTKV_DEVICE_ENABLE", "0",
                         "Wave-120 Track A: opt-in LastKV device adapter upload + gfx1100 projection kernel "
                         "self-check at init (default 0 = zero device allocation, zero kernel launch, zero "
@@ -186,7 +187,7 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_LASTKV_RECLAIM", "0",
                         "Wave-120 Track A: opt-in XTX hot-VRAM capacity reclaim (32,768 -> 115,112/224,905 "
                         "slot_hot_cap). Refused until the compact per-layer hot layout is wired across every "
-                        "hot-tier reader/writer (Wave-121); default 0"),
+                        "hot-tier reader/writer (Wave-122); default 0"),
         detail::mk_str("NEFON_MTP_LEND_PATH", "", nullptr,
                        "Wave-108: optional path to lend_dsa_mtp_v1 safetensors overlay (default empty = off; "
                        "zero-copy verified against donor qo in Core v7.5-S/v8)"),
@@ -1809,6 +1810,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-114-B: opt-in FastLoop (arXiv:2612.43564) Mixed-Depth M=8 wavefront host-side control plane. Read-only observer behind the V4 3x2 r=1 + r=2 verify: per-step eligibility (B=1, M=4, no Pro VII remote, effort high/max/persistent, no grammar mask, +0 B VRAM proof), exact 2-slot prefix commit/rollback shadow (a=n_acc+1) and /health + /api/stats telemetry (fastloop_m8_steps/lookahead_hits/rollbacks/reject_reason). 0 kernel, graph, token or VRAM change; falls back to the sequential passes whenever ineligible (default 0)"),
         detail::mk_bool("NEFON_V4_FASTLOOP_M8_EXEC", "0",
                         "Enable eager solo V4 greedy M=4+4 execution with FASTLOOP_M8_FUSED. Requires DeltaLog, fixed macro depth and shadow capacity. Default off."),
+        detail::mk_bool("NEFON_V4_FASTLOOP_M8_GRAPH", "0",
+                        "Capture each FastLoop M=8 round (r=2 front, MTP draft, r=1 back) as one graph with no host sync inside the round. Requires NEFON_V4_FASTLOOP_M8_FUSED=1 and NEFON_V4_FASTLOOP_M8_EXEC=1. Default off."),
         detail::mk_bool("NEFON_V4_FASTLOOP_M8_FUSED", "0",
                         "Build and validate the solo FastLoop M=8 plan. Execution also requires NEFON_V4_FASTLOOP_M8_EXEC=1. Default off."),
         detail::mk_float("NEFON_V4_MACRO_TAU", "0.0", 0.0, 1.0,

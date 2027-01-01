@@ -1,4 +1,5 @@
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_lastkv_lse.cuh"
 #include "nemochonk_gdp_fp64_exp.cuh"
 #include "nemochonk_prefill_box64.cuh"
 #include "nemochonk_w81_gdp_router.cuh"
@@ -37157,6 +37158,66 @@ void dsa_sparse_mqa_k4v2_eden_d256_m1_fused_kernel(
     }
 }
 
+// Wave-121 Track C: FP32 LSE per (m, qh) from the split-KV partials. One thread per query head.
+__global__ __launch_bounds__(32)
+void dsa_mqa_split_lse_kernel(
+    const float* __restrict__ split_m,
+    const float* __restrict__ split_l,
+    float* __restrict__ out_lse,
+    int rows, int num_splits,
+    const int32_t* __restrict__ d_early_stop)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int r = blockIdx.x * 32 + threadIdx.x;
+    if (r >= rows) return;
+    const size_t base = static_cast<size_t>(r) * static_cast<size_t>(num_splits);
+    out_lse[r] = lastkv::lse_from_splits(split_m + base, split_l + base, num_splits);
+}
+
+// K4V2 sparse MQA that also exports the LSE. Reuses the unmodified split-KV scan and reduce kernels
+// (num_splits == 1 is legal for both), so no existing kernel gains an argument or a register.
+static void launch_dsa_sparse_mqa_k4v2_dpos_lse(
+    const float* q_in, const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx, const int32_t* d_topk_counts,
+    float* out_f32, const int32_t* d_past_len, int mqa_splits,
+    int n_heads, int topk_cap, float scale, cudaStream_t stream, int M,
+    const int32_t* d_early_stop, const float* d_head_alpha, bool eden_unbiased, uint32_t layer_idx,
+    const int32_t* d_row_lens, const int32_t* d_prefix_lens, const int32_t* d_slot_phys_base,
+    int kv_row_cap, float* out_lse)
+{
+    static_assert(lastkv::k4v2_lse_export_supported(DSA_FAST_MAX_M, DSA_FAST_MAX_HEADS, 256, false, 0));
+    static_assert(!lastkv::k4v2_lse_export_supported(DSA_FAST_MAX_M + 1, 16, 256, false, 0));
+    static_assert(!lastkv::k4v2_lse_export_supported(1, DSA_FAST_MAX_HEADS + 1, 256, false, 0));
+    DsaFastScratch* sc = get_dsa_fast_scratch(stream);
+    if (sc == nullptr) throw std::runtime_error("launch_dsa_sparse_mqa_k4v2_dpos: no split scratch for LSE export");
+    const int q_groups = (n_heads + 15) / 16;
+    const int want_s = std::clamp(mqa_splits, 1, std::max(1, DSA_FAST_MAX_SPLITS / M));
+    if (eden_unbiased) {
+        if (!try_launch_dsa_mqa_k4v2_eden_par<true>(
+                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                sc->split_m, sc->split_l, sc->split_o,
+                0, M, n_heads, topk_cap, scale, want_s, layer_idx,
+                d_past_len, d_early_stop, d_head_alpha, d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap, stream)) {
+            dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
+                q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                sc->split_m, sc->split_l, sc->split_o,
+                0, M, n_heads, topk_cap, scale, want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+        }
+    } else {
+        dsa_sparse_mqa_k4v2_d256_kvreuse_kernel<true><<<dim3(M, q_groups, want_s), 256, 0, stream>>>(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+            sc->split_m, sc->split_l, sc->split_o,
+            0, M, n_heads, topk_cap, scale, want_s, d_past_len, d_early_stop, d_head_alpha,
+            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+    }
+    dsa_mqa_split_reduce_d256_kernel<<<dim3(M, n_heads), 256, 0, stream>>>(
+        sc->split_m, sc->split_l, sc->split_o, out_f32, M, n_heads, want_s, d_early_stop);
+    const int rows = M * n_heads;
+    dsa_mqa_split_lse_kernel<<<(rows + 31) / 32, 32, 0, stream>>>(
+        sc->split_m, sc->split_l, out_lse, rows, want_s, d_early_stop);
+}
+
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
     const uint8_t* kv_cache_bytes,
@@ -37179,9 +37240,19 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     int dig_cap_clamp,
     const float* d_kv_logm_bias,
     const int32_t* d_kv_logm_canon,
-    int kv_logm_cap)
+    int kv_logm_cap,
+    float* out_lse)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) return;
+    if (out_lse != nullptr) {
+        if (!lastkv::k4v2_lse_export_supported(M, n_heads, D, d_kv_logm_bias != nullptr, dig_cap_clamp))
+            throw std::invalid_argument("launch_dsa_sparse_mqa_k4v2_dpos: LSE export unsupported for this call");
+        launch_dsa_sparse_mqa_k4v2_dpos_lse(
+            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32, d_past_len, mqa_splits,
+            n_heads, topk_cap, scale, stream, M, d_early_stop, d_head_alpha, eden_unbiased, layer_idx,
+            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap, out_lse);
+        return;
+    }
     if (D == 256) {
         const int q_groups = (n_heads + 15) / 16;
         const int max_s_for_m = (M <= DSA_FAST_MAX_M) ? std::max(1, DSA_FAST_MAX_SPLITS / M) : 1;

@@ -194,7 +194,7 @@ constexpr int decode_ckpt_effective_old(int old_pos, int pending_from) noexcept 
 } // namespace w114
 // [W114_POLICY_END]
 
-namespace lastkv { struct Adapter; struct DeviceState; struct Route; }
+namespace lastkv { struct Adapter; struct DeviceState; struct Route; struct RoutePlan; }
 namespace gdp_strider { template <std::size_t NumDsaLayers> class GdpGateStrider; }
 namespace online_ttt {
 template <std::size_t Rank, std::size_t RingCapacity, std::size_t HiddenDim, std::size_t MaxTopK, typename HiddenT>
@@ -1629,11 +1629,14 @@ public:
     ~NemoChonkEngine();
     const lastkv::Adapter* lastkv_adapter() const noexcept { return lastkv_.get(); }
     // Wave-120 Track A: live LastKV device state (nullptr until init_lastkv_device(); routing_active
-    // and reclaim_enabled are always false in W120-A, see lastkv::routing_paths()).
+    // and reclaim_enabled are always false up to W121, see lastkv::routing_paths()).
     const lastkv::DeviceState* lastkv_device_state() const noexcept { return lastkv_dev_.get(); }
-    // Routing decision for one DSA layer inside run_mixer. Inactive for every layer in W120-A
-    // (all paths gated); Wave-121 lifts it per path once the donor-index contract exists.
+    // Routing decision for one DSA layer inside run_mixer. Inactive for every layer up to
+    // W121 (all paths gated); Wave-122 lifts it per path together with the per-layer stride migration.
     lastkv::Route lastkv_route(int qo) const noexcept;
+    // Wave-121 Track C: the same decision plus the validated causal split of the query block
+    // t0 .. t0+rows-1 (decode: rows = MTP block 1..8; prefill: t0 = chunk start, rows = chunk length).
+    lastkv::RoutePlan lastkv_route_plan(int qo, uint32_t t0, uint32_t rows, bool prefill) const noexcept;
 
     NemoChonkEngine(const NemoChonkEngine&) = delete;
     NemoChonkEngine& operator=(const NemoChonkEngine&) = delete;
@@ -3008,10 +3011,11 @@ private:
     // Wave-120 Track A: LastKV device adapter (single outside-arena cudaMalloc after arena_.freeze(),
     // so the expert pool and .mslot arena layout are untouched by construction).
     std::unique_ptr<lastkv::DeviceState> lastkv_dev_;
-    uint8_t* d_lastkv_dev_buf_ = nullptr;      // [matrix_bytes | q_proj scratch | o_proj scratch]
+    uint8_t* d_lastkv_dev_buf_ = nullptr;      // [matrices | q_proj | o_proj | idx_proj (v2)]
     uint64_t  lastkv_dev_buf_bytes_ = 0;
     float*    d_lastkv_q_proj_ = nullptr;      // [kMaxM * 16, 256] f32, graph-capture-safe fixed address
     float*    d_lastkv_o_proj_ = nullptr;      // [kMaxM * 16, 256] f32
+    float*    d_lastkv_idx_proj_ = nullptr;    // v2: [16, 128] f32 (M <= 4 at 4 indexer heads)
     void init_lastkv_device();
     void release_lastkv_device() noexcept;
     static constexpr int PREFIX_BLOCK_TOKENS = 256;
@@ -6724,6 +6728,26 @@ private:
     fastloop_m8_fused::FusedController::StepInput fastloop_step_input(
         int M, int64_t base_pos, bool grammar_row_mask, float temperature) noexcept;
     void destroy_v4_macro_r2_graphs() noexcept;
+    // Wave-121 Track A: one captured graph per FastLoop round (NEFON_V4_FASTLOOP_M8_GRAPH=1).
+    struct FastloopRound {
+        int past_len = 0;
+        bool sparse = false, hist11 = false;
+        int mqa_splits = 1;
+        bool fused_argmax = false;
+        fastloop_m8_fused::FastLoopM8FusedGraphKey key{};
+    };
+    void destroy_fastloop_m8_graphs() noexcept;
+    bool fastloop_graph_gates_ok(int past_len, int M) const noexcept;
+    int fastloop_graph_draft(fastloop_m8_fused::DraftMode mode);
+    void emit_fastloop_round(const FastloopRound& r, const std::function<void(int)>& emit_trunk);
+    bool launch_fastloop_round(const FastloopRound& r, const std::function<void(int)>& emit_trunk);
+    void finish_fastloop_round(int k_micro, int tier);
+    void run_block_fastloop_m8(
+        int b, int past_len_back,
+        const float* next_r1, const float* next_nw1, float* next_out1,
+        const float* next_r2, const float* next_nw2, float* next_out2,
+        bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
+        int v4_speed_pair_slot, int v4_speed_role);
     void emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig);
     void emit_v4_macro_r2_body(
         int M, int past_len, bool v_sparse, bool v_hist11, int v_mqa_splits,
@@ -7222,6 +7246,21 @@ private:
     } fastloop_draft_;
     float* d_fastloop_shadow_ = nullptr;
     bool fastloop_candidate_ = false, fastloop_ran_ = false;
+    fastloop_m8_fused::DraftMode fastloop_draft_mode_ = fastloop_m8_fused::DraftMode::Host;
+    // Buffers the two windows address through different rows while the fused trunk is captured.
+    struct FastloopView {
+        float *mixed, *sc_in, *streams, *x_entry, *s_cur, *gdp, *conv, *dl;
+        uint16_t* hi;
+        uint8_t* lo;
+        int32_t *toks, *pos;
+    };
+    FastloopView fastloop_view() const noexcept;
+    void set_fastloop_view(const FastloopView& v) noexcept;
+    FastloopView fastloop_front_{};
+    bool fastloop_fused_trunk_ = false;   // run_block_multi hands first passes to run_block_fastloop_m8
+    bool fastloop_front_all_sparse_ = false;
+    static constexpr int kFastloopGraphSlots = 8;
+    fastloop_m8_fused::GraphCache<cudaGraphExec_t, kFastloopGraphSlots> fastloop_graphs_{};
     std::atomic<const char*> v4_seg_dsa_last_reject_reason_{"none"};
     std::atomic<uint64_t> v4_seg_moe_overlap_launches_{0};
     std::atomic<uint64_t> v4_seg_tail_ingraph_commits_{0};

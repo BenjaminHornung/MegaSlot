@@ -945,6 +945,8 @@ struct FastLoopM8FusedGraphKey {
     int dual_zone_hot_rows = 0;
     bool sid64_active = false;
     uint32_t emitter_version = kEmitterVersion; // captured-argument revision
+    bool promote = false;           // W121: round starts from the previous round's back window
+    int mtp_draft_regime = 0;       // W121: DSA regime and head options of the in-graph MTP draft chain
 
     [[nodiscard]] constexpr bool operator==(const FastLoopM8FusedGraphKey& o) const noexcept {
         return tag == o.tag && regime == o.regime && banned_tok == o.banned_tok && banned_tok2 == o.banned_tok2 &&
@@ -953,7 +955,8 @@ struct FastLoopM8FusedGraphKey {
                stride_is_refresh == o.stride_is_refresh && stride_r_base == o.stride_r_base &&
                v4_active == o.v4_active && v4_r1_k_micro == o.v4_r1_k_micro && v4_gate_tau == o.v4_gate_tau &&
                dual_zone_hot_rows == o.dual_zone_hot_rows && sid64_active == o.sid64_active &&
-               emitter_version == o.emitter_version;
+               emitter_version == o.emitter_version && promote == o.promote &&
+               mtp_draft_regime == o.mtp_draft_regime;
     }
     [[nodiscard]] constexpr bool operator!=(const FastLoopM8FusedGraphKey& o) const noexcept { return !(*this == o); }
 
@@ -970,6 +973,7 @@ struct FastLoopM8FusedGraphKey {
         mix(v4_active ? 1u : 0u); mix(static_cast<uint32_t>(v4_r1_k_micro));
         mix(static_cast<uint32_t>(static_cast<int32_t>(v4_gate_tau * 1024.0f)));
         mix(static_cast<uint32_t>(dual_zone_hot_rows)); mix(sid64_active ? 1u : 0u); mix(emitter_version);
+        mix(promote ? 1u : 0u); mix(static_cast<uint32_t>(mtp_draft_regime));
         return h;
     }
 };
@@ -1150,8 +1154,155 @@ struct ExecCursorScope {
     ~ExecCursorScope() { physical = old_physical; logical = old_logical; }
 };
 
+// ---- Wave-121 Track A: one captured graph per round --------------------------------------------
+// The engine walks GraphRoundPlan::ops while the stream is capturing, so this list IS the graph's
+// top-level order. HostSync is listed only so that validation can reject a plan that needs one.
+enum class GraphOp : uint8_t {
+    PromoteBack,    // rows 4..7 of the previous round become rows 0..3, shadow GDP becomes canonical
+    FrontTrunkR1,   // refill only: r=1 trunk for rows 0..3 (canonical KV, ghost inputs, macro snapshots)
+    GuessHead,      // refill only: r=1 LM head on row 3, the guess for token p+4
+    DraftPrep,      // MTP rows p-1..p+2 from the r=1 hiddens
+    DraftSeed,      // device kernel: guess and positions into the draft control block
+    DraftChain,     // three MTP steps
+    BridgeTokens,   // device kernel: guess and drafts into token rows 4..7
+    ShadowFork,     // canonical GDP state plus three deltas into the shadow slot
+    FusedTrunk,     // front r=2 and back r=1, shared M=8 dense/MoE launches
+    HeadM8,         // hiddens and LM head for all eight rows
+    CommitFront,    // MTP rows from the r=2 hiddens, then the accepted-prefix hidden
+    HostSync,
+};
+
+// How draft_mtp runs: normally, as a dry run that returns the chain's regime, or into an open capture.
+enum class DraftMode : uint8_t { Host, Probe, Emit };
+
+enum GraphRes : uint32_t {
+    kResFrontR1 = 1u << 0,      // KV, ghost slots, snapshots and r=1 hiddens of rows 0..3
+    kResGuess = 1u << 1,
+    kResDraftKv = 1u << 2,
+    kResSeed = 1u << 3,
+    kResDrafts = 1u << 4,
+    kResBackTokens = 1u << 5,
+    kResShadow = 1u << 6,
+    kResFinalHidden = 1u << 7,
+    kResTargets = 1u << 8,
+    kResCommitted = 1u << 9,
+};
+
+struct GraphOpIo { uint32_t reads = 0, writes = 0; };
+
+[[nodiscard]] constexpr GraphOpIo graph_op_io(GraphOp op) noexcept {
+    switch (op) {
+        case GraphOp::PromoteBack:  return {0u, kResFrontR1 | kResGuess};
+        case GraphOp::FrontTrunkR1: return {0u, kResFrontR1};
+        case GraphOp::GuessHead:    return {kResFrontR1, kResGuess};
+        case GraphOp::DraftPrep:    return {kResFrontR1, kResDraftKv};
+        case GraphOp::DraftSeed:    return {kResGuess, kResSeed};
+        case GraphOp::DraftChain:   return {kResFrontR1 | kResDraftKv | kResSeed, kResDrafts};
+        case GraphOp::BridgeTokens: return {kResSeed | kResDrafts, kResBackTokens};
+        case GraphOp::ShadowFork:   return {kResFrontR1, kResShadow};
+        case GraphOp::FusedTrunk:   return {kResFrontR1 | kResBackTokens | kResShadow, kResFinalHidden};
+        case GraphOp::HeadM8:       return {kResFinalHidden, kResTargets};
+        case GraphOp::CommitFront:  return {kResTargets, kResCommitted};
+        case GraphOp::HostSync:     return {};
+    }
+    return {};
+}
+
+struct GraphRoundPlan {
+    std::array<GraphOp, 12> ops{};
+    int n = 0;
+    constexpr void add(GraphOp op) noexcept { ops[size_t(n++)] = op; }
+    [[nodiscard]] constexpr int count(GraphOp op) const noexcept {
+        int c = 0;
+        for (int i = 0; i < n; ++i) c += ops[size_t(i)] == op ? 1 : 0;
+        return c;
+    }
+    [[nodiscard]] constexpr int mid_pass_host_syncs() const noexcept { return count(GraphOp::HostSync); }
+};
+
+[[nodiscard]] constexpr GraphRoundPlan build_graph_round_plan(bool promote) noexcept {
+    GraphRoundPlan p{};
+    if (promote) {
+        p.add(GraphOp::PromoteBack);
+    } else {
+        p.add(GraphOp::FrontTrunkR1);
+        p.add(GraphOp::GuessHead);
+    }
+    for (GraphOp op : {GraphOp::DraftPrep, GraphOp::DraftSeed, GraphOp::DraftChain, GraphOp::BridgeTokens,
+                       GraphOp::ShadowFork, GraphOp::FusedTrunk, GraphOp::HeadM8, GraphOp::CommitFront}) p.add(op);
+    return p;
+}
+
+// Every input must be produced earlier in the same graph, and nothing may need the host.
+[[nodiscard]] constexpr bool graph_round_plan_ok(const GraphRoundPlan& p) noexcept {
+    uint32_t have = 0;
+    for (int i = 0; i < p.n; ++i) {
+        const GraphOpIo io = graph_op_io(p.ops[size_t(i)]);
+        if ((io.reads & ~have) != 0u) return false;
+        have |= io.writes;
+    }
+    return p.mid_pass_host_syncs() == 0 && p.count(GraphOp::FusedTrunk) == 1 && (have & kResCommitted) != 0u;
+}
+static_assert(graph_round_plan_ok(build_graph_round_plan(false)) && graph_round_plan_ok(build_graph_round_plan(true)));
+
+// Where the r=2 front window continues after block b. The macro span is blocks 2..37.
+enum class FrontExit : uint8_t { NextBlock, MacroCombine, FinalNorm };
+inline constexpr int kMacroFirst = 2, kMacroLast = 37, kTrunkBlocks = 40;
+[[nodiscard]] constexpr bool block_is_fused(int b) noexcept { return b >= kMacroFirst && b < kTrunkBlocks; }
+[[nodiscard]] constexpr FrontExit front_exit(int b) noexcept {
+    return b == kMacroLast ? FrontExit::MacroCombine
+                           : (b == kTrunkBlocks - 1 ? FrontExit::FinalNorm : FrontExit::NextBlock);
+}
+
+// Values the draft bridge computes on the device. Shared with the CPU test.
+[[nodiscard]] constexpr int32_t bridge_token(int32_t tok, int32_t vocab) noexcept {
+    return (tok < 0 || tok >= vocab) ? 0 : tok;
+}
+// The MTP row of token p+4 embeds that token with the hidden of row 3, which is MTP position p+3.
+[[nodiscard]] constexpr int32_t bridge_draft_kv_pos(int32_t pos_front) noexcept { return pos_front + 3; }
+[[nodiscard]] constexpr int32_t bridge_back_pos(int32_t pos_front) noexcept { return pos_front + 4; }
+
+// Host side of the bridge. An out-of-vocabulary token was clamped on the device, so the back window
+// no longer matches the ids the host would resubmit. Token -1 makes ExecWindow::finish refuse it.
+[[nodiscard]] constexpr std::array<int64_t, kBack> graph_back_tokens(
+    int32_t guess, const std::array<int32_t, kBack - 1>& drafts, int32_t vocab) noexcept {
+    std::array<int64_t, kBack> t{guess, drafts[0], drafts[1], drafts[2]};
+    for (int64_t v : t) {
+        if (v < 0 || v >= vocab) { t[0] = -1; break; }
+    }
+    return t;
+}
+
+// Least-recently-used cache. Payload is the engine's executable handle; this type never frees it.
+template <typename Exec, int N>
+struct GraphCache {
+    struct Entry { Exec exec{}; FastLoopM8FusedGraphKey key{}; uint64_t last_use = 0; };
+    std::array<Entry, size_t(N)> e{};
+    uint64_t clock = 0;
+    Entry* find(const FastLoopM8FusedGraphKey& k) noexcept {
+        for (auto& x : e) {
+            if (x.exec && x.key == k) { x.last_use = ++clock; return &x; }
+        }
+        return nullptr;
+    }
+    // Empty slot, or the oldest entry, which the caller must destroy before overwriting it.
+    Entry& victim() noexcept {
+        Entry* v = &e[0];
+        for (auto& x : e) {
+            if (!x.exec) return x;
+            if (x.last_use < v->last_use) v = &x;
+        }
+        return *v;
+    }
+    void store(Entry& x, Exec exec, const FastLoopM8FusedGraphKey& k) noexcept { x = {exec, k, ++clock}; }
+};
+
 struct FusedTelemetrySnapshot {
     bool exec_enabled = false;
+    bool graph_enabled = false;
+    uint64_t graph_captures = 0, graph_hits = 0, graph_launches = 0;
+    uint64_t graph_steady = 0, graph_refill = 0, graph_fallbacks = 0, graph_capture_failures = 0;
+    uint64_t mid_pass_host_syncs = 0;   // incremented by the eager EXEC path only
     uint64_t exec_steps = 0, exec_promotions = 0, exec_rollbacks = 0, exec_fallbacks = 0;
     bool enabled = false;
     bool emitter_wired = false;         // the engine armed the emitter path (set_emitter_wired(true) at init)
@@ -1195,13 +1346,24 @@ struct FusedTelemetrySnapshot {
     key("schema"); str(kTelemetrySchemaV2); out += ',';
     key("enabled"); b(s.enabled); out += ',';
     key("emitter_wired"); b(s.emitter_wired); out += ',';
-    key("emitter_mode"); str(s.exec_enabled ? "eager" : kEmitterMode); out += ',';
+    key("emitter_mode"); str(s.graph_enabled ? "graph" : s.exec_enabled ? "eager" : kEmitterMode); out += ',';
     if (s.exec_enabled) {
         key("exec_enabled"); b(true); out += ',';
         key("exec_steps"); u64(s.exec_steps); out += ',';
         key("exec_promotions"); u64(s.exec_promotions); out += ',';
         key("exec_rollbacks"); u64(s.exec_rollbacks); out += ',';
         key("exec_fallbacks"); u64(s.exec_fallbacks); out += ',';
+    }
+    if (s.graph_enabled) {
+        key("graph_enabled"); b(true); out += ',';
+        key("graph_captures"); u64(s.graph_captures); out += ',';
+        key("graph_hits"); u64(s.graph_hits); out += ',';
+        key("graph_launches"); u64(s.graph_launches); out += ',';
+        key("graph_steady_rounds"); u64(s.graph_steady); out += ',';
+        key("graph_refill_rounds"); u64(s.graph_refill); out += ',';
+        key("graph_fallbacks"); u64(s.graph_fallbacks); out += ',';
+        key("graph_capture_failures"); u64(s.graph_capture_failures); out += ',';
+        key("mid_pass_host_syncs"); u64(s.mid_pass_host_syncs); out += ',';
     }
     key("steps"); u64(s.steps); out += ',';
     key("eligible_steps"); u64(s.eligible_steps); out += ',';
@@ -1245,6 +1407,23 @@ class FusedController {
 public:
     void set_exec(bool on) noexcept { exec_ = enabled() && on; }
     bool exec_enabled() const noexcept { return exec_.load(std::memory_order_relaxed); }
+    // W121: needs FUSED and EXEC. Call after set_exec().
+    void set_graph(bool on) noexcept { graph_ = exec_enabled() && on; }
+    bool graph_enabled() const noexcept { return exec_enabled() && graph_.load(std::memory_order_relaxed); }
+    void record_graph_launch(bool captured, bool promote) noexcept {
+        if (!graph_enabled()) return;
+        ++(captured ? graph_captures_ : graph_hits_);
+        ++(promote ? graph_steady_ : graph_refill_);
+        ++graph_launches_;
+    }
+    void record_graph_fallback(bool capture_failed) noexcept {
+        if (!graph_enabled()) return;
+        ++graph_fallbacks_;
+        if (capture_failed) { ++graph_capture_failures_; graph_blocked_ = true; }
+    }
+    // A failed capture is not retried: the same inputs would fail again on every round.
+    bool graph_usable() const noexcept { return graph_enabled() && !graph_blocked_.load(std::memory_order_relaxed); }
+    void record_mid_pass_host_sync() noexcept { if (graph_enabled()) ++mid_pass_host_syncs_; }
     void record_exec(bool ran, bool promoted) noexcept {
         if (!exec_enabled()) return;
         if (!ran) ++exec_fallbacks_;
@@ -1328,6 +1507,15 @@ public:
         s.exec_rollbacks = exec_rollbacks_.load();
         s.exec_steps = s.exec_promotions + s.exec_rollbacks;
         s.exec_fallbacks = exec_fallbacks_.load();
+        s.graph_enabled = graph_enabled();
+        s.graph_captures = graph_captures_.load();
+        s.graph_hits = graph_hits_.load();
+        s.graph_launches = graph_launches_.load();
+        s.graph_steady = graph_steady_.load();
+        s.graph_refill = graph_refill_.load();
+        s.graph_fallbacks = graph_fallbacks_.load();
+        s.graph_capture_failures = graph_capture_failures_.load();
+        s.mid_pass_host_syncs = mid_pass_host_syncs_.load();
         s.enabled = enabled();
         s.emitter_wired = emitter_wired();
         s.steps = steps_.load(std::memory_order_relaxed);
@@ -1349,6 +1537,9 @@ private:
     std::array<std::atomic<uint64_t>, kM + 1> cutoff_hist_{};
     std::atomic<bool> exec_{false};
     std::atomic<uint64_t> exec_promotions_{0}, exec_rollbacks_{0}, exec_fallbacks_{0};
+    std::atomic<bool> graph_{false}, graph_blocked_{false};
+    std::atomic<uint64_t> graph_captures_{0}, graph_hits_{0}, graph_launches_{0}, graph_steady_{0}, graph_refill_{0};
+    std::atomic<uint64_t> graph_fallbacks_{0}, graph_capture_failures_{0}, mid_pass_host_syncs_{0};
     std::atomic<bool> enabled_{false};
     std::atomic<bool> emitter_wired_{false};
     std::atomic<uint64_t> steps_{0};

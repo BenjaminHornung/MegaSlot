@@ -1186,6 +1186,9 @@ __device__ __forceinline__ void pro7_sparse_mqa_split_work(
     }
 }
 
+// W121-B: Fp32Out stores the unrounded FP32 row to attn_out (really float[16, 256]), adds lse_shift and
+// reports an empty selection as lse = -inf. The default instantiation is the unchanged FP16 path.
+template <bool Fp32Out = false>
 __device__ __forceinline__ void pro7_sparse_mqa_combine_row(
     uint32_t        global_split_base,
     uint32_t        n_splits,
@@ -1197,7 +1200,8 @@ __device__ __forceinline__ void pro7_sparse_mqa_combine_row(
     uint16_t*       __restrict__ attn_out_fp16, // [16, 256]
     float*          __restrict__ lse_out, // [16]
     uint32_t        first_head_group = 0u,
-    uint32_t        head_groups = 4u) noexcept
+    uint32_t        head_groups = 4u,
+    float           lse_shift = 0.0f) noexcept
 {
     const int wave = static_cast<int>(threadIdx.x >> 6);
     const int lane = static_cast<int>(threadIdx.x & 63);
@@ -1288,6 +1292,12 @@ __device__ __forceinline__ void pro7_sparse_mqa_combine_row(
             }
         }
 
+        if constexpr (Fp32Out) {
+            reinterpret_cast<float4*>(attn_out_fp16)[h * (kHeadDim / 4u) + ulane] =
+                make_float4(go[0], go[1], go[2], go[3]);
+            if (lane == 0) lse_out[h] = (gl > 0.0f) ? (gm + logf(gl) + lse_shift) : -__builtin_huge_valf();
+            continue;
+        }
         // Vectorized 64-bit coalesced store (flat_store_dwordx2 -> contiguous 512 B burst over PCIe)
         // instead of 4x non-contiguous 2-byte flat_store_short to hipHostMallocCoherent!
         const uint32_t h0 = static_cast<uint32_t>(pro7_f32_to_fp16(go[0]));
@@ -1361,6 +1371,16 @@ union Pro7PhaseScratch {
         uint16_t                 q_key_fp16[256];
         float                    q_norm_inv;
     } lmem;
+    // W121-B: the overlay must survive the whole slab scan, so it lives beside the scan tile.
+    struct {
+        Pro7LiveMemAttnReqHdr    hdr;
+        Pro7LiveMemCardSpan      window;
+        Pro7BcbdTombstoneOverlay tomb;
+        alignas(16) int8_t       q8[kMaxDecodeM * kIdxHeads * kIdxDim];
+        float                    q_sc[kMaxDecodeM * kIdxHeads * 4u];
+        float                    w[kMaxDecodeM * kIdxHeads];
+        alignas(16) uint2        rows[4][64 * 9];
+    } repo;
     struct {
         Pro7Ttt20StepReq  ttt_req;
         Pro7MultimodalReq mm_req;
@@ -1984,6 +2004,8 @@ __device__ __forceinline__ void pro7_wait_lgkm() noexcept {
 // W110-A: Score a 64-token block from LDS tile across up to 4 query rows (m_base..m_base+m_cnt-1)
 // with g-outer loop so row_u32 LDS reads & even/odd nibble expansions happen ONCE instead of M times!
 // Uses explicit scalar accumulators (hdot0..3) -> 100% VGPR-resident, ZERO stack scratch alloca!
+// kMinKey (W121-B) is a floor for emitted keys; 0 leaves every key as is.
+template <uint32_t kMinKey = 0u>
 __device__ __forceinline__ void pro7_scan_score_block_q8_m4(
     const uint8_t*  row72,
     const int8_t*   q8_lds,
@@ -2062,7 +2084,9 @@ __device__ __forceinline__ void pro7_scan_score_block_q8_m4(
         for (uint32_t h = 0u; h < kIdxHeads; ++h) {
             total = fmaf(wm[h], fmaxf(0.0f, hd[h]), total);
         }
-        d_scores[uint64_t{m} * score_stride + col] = pro7_score_key(total);
+        uint32_t key = pro7_score_key(total);
+        if constexpr (kMinKey != 0u) key = max(key, kMinKey);
+        d_scores[uint64_t{m} * score_stride + col] = key;
     };
     emit_m(m_base + 0u, h0);
     if (m_cnt > 1u) emit_m(m_base + 1u, h1);
@@ -3762,7 +3786,12 @@ __device__ __attribute__((noinline)) void pro7_op_livemem_attn(Pro7SharedScratch
     const bool is_repo_slab = (hdr.flags & kLiveMemFlagRepoKvSlab5L) != 0u;
     const uint8_t* k4v2_bank = st->d_livemem_k4v2[L];
     uint32_t bank_cap = st->livemem_total_tokens;
-    if (!k4v2_bank && is_repo_slab && st->layers[L].k4v2) {
+    if (is_repo_slab && st->repo_slab_tokens != 0u) {
+        // W121-B: with a carved slab, card spans address the slab and never the session KV.
+        const bool resident = is_repo_slab_qo(L) && ((st->d_repo_meta->valid_layers_mask >> L) & 1u) != 0u;
+        k4v2_bank = resident ? st->d_repo_kv[L - kRepoSlabFirstQo] : nullptr;
+        bank_cap = st->d_repo_meta->num_tokens;
+    } else if (!k4v2_bank && is_repo_slab && st->layers[L].k4v2) {
         k4v2_bank = st->layers[L].k4v2;
         bank_cap = st->layers[L].max_tokens;
     }
@@ -3869,6 +3898,327 @@ __device__ __attribute__((noinline)) void pro7_op_livemem_attn(Pro7SharedScratch
     __syncthreads();
 }
 
+// ============================================================================
+// W121-B: dedicated HBM2 5L Repo-KV slab (Op 17 control + Op 18 scan sub-modes)
+//
+// Barrier rule for everything below: every branch that skips or adds a grid barrier depends only on
+// command-uniform data (descriptor, request body, slab metadata from earlier commands). Nothing a CTA
+// learns from its own rows, in particular tombstone density, may change its barrier count.
+// ============================================================================
+
+__device__ __forceinline__ void pro7_repo_slab_finish(
+    Pro7SharedScratch& sh, const Pro7DeviceState* st, uint32_t local_gen, Pro7Status status) noexcept
+{
+    pro7_grid_barrier(st->d_bar_cnt, local_gen);
+    if (threadIdx.x == 0u) {
+        sh.ctx.local_gen = local_gen;
+        sh.ctx.status = static_cast<uint32_t>(status);
+    }
+    __syncthreads();
+}
+
+// Op 17 control. Response aux = slab capacity (mount), resident rows of the layer (append), 0 (clear);
+// reserved = generation.
+__device__ __attribute__((noinline)) void pro7_op_repo_slab_ctl(Pro7SharedScratch& sh) noexcept {
+    const volatile Pro7PollCtx& vctx = sh.ctx;
+    const Pro7DeviceState* st = vctx.st;
+    const Pro7CmdDesc* cptr = st->d_cur_cmd;
+    uint32_t local_gen = vctx.local_gen;
+    Pro7RepoSlabMeta* meta = st->d_repo_meta;
+
+    if ((st->brain_caps_mask & kPro7CapRepoSlab5L) == 0u || !meta ||
+        !validate_repo_slab_ctl(*cptr, vctx.append_slab_bytes, st->repo_slab_tokens)) {
+        pro7_repo_slab_finish(sh, st, local_gen, Pro7Status::BadDesc);
+        return;
+    }
+    const bool leader = blockIdx.x == 0u && threadIdx.x == 0u;
+
+    if (!is_repo_slab_append(*cptr)) {
+        if (leader) {
+            const bool mount = cptr->aux == static_cast<uint32_t>(Pro7RepoSlabOp::Mount);
+            uint32_t gen = meta->generation + 1u;
+            if (gen == 0u) gen = 1u;
+            meta->slab_id = mount ? cptr->step : 0u;
+            meta->num_tokens = mount ? cptr->n_tokens : 0u;
+            meta->valid_layers_mask = 0u;
+            meta->generation = gen;
+            for (uint32_t i = 0u; i < kRepoSlabLayers; ++i) meta->layer_tokens[i] = 0u;
+            sh.ctx.rsp_aux = mount ? st->repo_slab_tokens : 0u;
+            sh.ctx.rsp_reserved = gen;
+        }
+        pro7_repo_slab_finish(sh, st, local_gen, Pro7Status::Ok);
+        return;
+    }
+
+    const uint32_t li = cptr->layer - kRepoSlabFirstQo;
+    const uint32_t dst = cptr->past_len;
+    const uint32_t n_tok = cptr->n_tokens;
+    const uint8_t* pay = (cptr->flags & kPro7FlagCoherentAppend) != 0u
+        ? st->d_append_slab_host + append_host_offset(vctx.cmd_head, cptr->payload_offset,
+                                                      vctx.d_append_slab != nullptr)
+        : vctx.d_append_slab + cptr->payload_offset;
+    if (threadIdx.x == 0u) {
+        const auto* hdr = reinterpret_cast<const AppendChunkHdr*>(pay);
+        sh.ctx.app_n_tok = pro7_sys_load_u32_acq(&hdr->n_tok);
+        sh.ctx.app_n_skv = pro7_sys_load_u32_acq(&hdr->n_skv);
+    }
+    __syncthreads();
+    if (sh.ctx.app_n_tok != n_tok || sh.ctx.app_n_skv != 0u || meta->slab_id != cptr->step) {
+        pro7_repo_slab_finish(sh, st, local_gen, Pro7Status::BadDesc);
+        return;
+    }
+    // A gap would expose rows of the previous slab once the layer is marked valid.
+    if (dst > meta->layer_tokens[li] || uint64_t{dst} + n_tok > meta->num_tokens) {
+        pro7_repo_slab_finish(sh, st, local_gen, Pro7Status::OobSeq);
+        return;
+    }
+
+    const uint32_t tid_g = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride_g = gridDim.x * blockDim.x;
+    const uint8_t* src_kv = pay + sizeof(AppendChunkHdr);
+    const uint8_t* src_idx = src_kv + align_up_u64(uint64_t{n_tok} * kK4V2RowBytes, 64ull);
+    const uint4* skv = reinterpret_cast<const uint4*>(src_kv);
+    uint4* dkv = reinterpret_cast<uint4*>(st->d_repo_kv[li] + uint64_t{dst} * kK4V2RowBytes);
+    const uint64_t n_u4 = (uint64_t{n_tok} * kK4V2RowBytes) >> 4;
+    for (uint64_t i = tid_g; i < n_u4; i += stride_g) dkv[i] = skv[i];
+    const uint2* six = reinterpret_cast<const uint2*>(src_idx);
+    uint2* dix = reinterpret_cast<uint2*>(st->d_repo_idx[li] + uint64_t{dst} * kIdxI4RowBytes);
+    const uint64_t n_u2 = (uint64_t{n_tok} * kIdxI4RowBytes) >> 3;
+    for (uint64_t i = tid_g; i < n_u2; i += stride_g) dix[i] = six[i];
+
+    // Every CTA has read the metadata and stored its rows before the leader publishes the new length.
+    pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
+    if (leader) {
+        const uint32_t end = max(meta->layer_tokens[li], dst + n_tok);
+        meta->layer_tokens[li] = end;
+        if (end == meta->num_tokens) meta->valid_layers_mask |= 1u << cptr->layer;
+        sh.ctx.rsp_aux = end;
+        sh.ctx.rsp_reserved = meta->generation;
+    }
+    pro7_repo_slab_finish(sh, st, local_gen, Pro7Status::Ok);
+}
+
+// Validates the request, resolves the live top-K and stages the query in HBM2. On success the DSA
+// iteration context describes the window the way pro7_op_dsa_select expects it: tok_base = window
+// start, past = window length, no hot prefix, not causal. it_eff_topk == 0 means nothing is live.
+__device__ __attribute__((noinline)) void pro7_op_repo_slab_prepare(Pro7SharedScratch& sh) noexcept {
+    const volatile Pro7PollCtx& vctx = sh.ctx;
+    const Pro7DeviceState* st = vctx.st;
+    const Pro7CmdDesc* cptr = st->d_cur_cmd;
+    uint32_t local_gen = vctx.local_gen;
+    const Pro7RepoSlabMeta* meta = st->d_repo_meta;
+    auto& tile = sh.tile.repo;
+
+    if ((st->brain_caps_mask & kPro7CapRepoSlab5L) == 0u || !meta ||
+        !validate_repo_slab_scan(*cptr, vctx.qo_slab_bytes, st->repo_slab_tokens)) {
+        pro7_repo_slab_finish(sh, st, local_gen, Pro7Status::BadDesc);
+        return;
+    }
+    const uint32_t M = cptr->n_tokens;
+    const bool has_tomb = (cptr->flags & kLiveMemFlagBcbdTombstone) != 0u;
+    const uint8_t* req = vctx.d_qo_cmd_slab + cptr->payload_offset;
+    const uint8_t* spans = req + sizeof(Pro7LiveMemAttnReqHdr);
+    const uint8_t* tomb = spans + kLiveMemMaxTopKCards * sizeof(Pro7LiveMemCardSpan);
+    const uint32_t t = threadIdx.x;
+    if (t < sizeof(tile.hdr) / 4u) {
+        reinterpret_cast<uint32_t*>(&tile.hdr)[t] = reinterpret_cast<const uint32_t*>(req)[t];
+    }
+    if (t < sizeof(tile.window) / 4u) {
+        reinterpret_cast<uint32_t*>(&tile.window)[t] = reinterpret_cast<const uint32_t*>(spans)[t];
+    }
+    if (t < sizeof(tile.tomb) / 4u) {
+        reinterpret_cast<uint32_t*>(&tile.tomb)[t] = has_tomb ? reinterpret_cast<const uint32_t*>(tomb)[t] : 0u;
+    }
+    __syncthreads();
+
+    // One thread per CTA validates; all CTAs see the same bytes, so all reach the same verdict.
+    if (t == 0u) {
+        const uint32_t lo = tile.window.tok_offset, len = tile.window.tok_len;
+        Pro7Status status = Pro7Status::Ok;
+        uint32_t k = 0u;
+        if (!validate_repo_slab_scan_body(*cptr, tile.hdr, tile.window, tile.tomb)) {
+            status = Pro7Status::BadDesc;
+        } else if (((meta->valid_layers_mask >> cptr->layer) & 1u) == 0u ||
+                   (cptr->aux != 0u && cptr->aux != meta->generation)) {
+            status = Pro7Status::OverflowFallback;
+        } else if (uint64_t{lo} + len > meta->num_tokens) {
+            status = Pro7Status::OobSeq;
+        } else {
+            k = min(static_cast<uint32_t>(cptr->topk),
+                    len - bcbd_dead_in_window(tile.tomb, tile.hdr.n_tombstone_spans, lo, lo + len));
+        }
+        uint8_t* rsp = sh.ctx.d_qo_rsp_slab + cptr->payload_offset;
+        sh.ctx.status       = static_cast<uint32_t>(status);
+        sh.ctx.rsp_reserved = meta->generation;
+        sh.ctx.dsa_layer    = cptr->layer;
+        sh.ctx.it_slot      = 0u;
+        sh.ctx.it_tok_base  = lo;
+        sh.ctx.it_m         = M;
+        sh.ctx.it_past      = len;
+        sh.ctx.it_topk      = k;
+        sh.ctx.it_eff_topk  = k;
+        sh.ctx.it_flags     = tile.hdr.kv_flags & kPro7FlagEden;
+        sh.ctx.it_aux       = pro7_f32_to_u32(tile.hdr.beta_bias - tile.hdr.eta + tile.window.beta_bias);
+        sh.ctx.it_use_stash = 0u;
+        sh.ctx.it_a_out     = reinterpret_cast<uint16_t*>(rsp);
+        sh.ctx.it_l_out     = reinterpret_cast<float*>(rsp + repo_slab_scan_attn_bytes(M));
+    }
+    __syncthreads();
+
+    if (sh.ctx.status == static_cast<uint32_t>(Pro7Status::Ok) && sh.ctx.it_eff_topk != 0u) {
+        const uint4* src = reinterpret_cast<const uint4*>(has_tomb ? tomb + sizeof(Pro7BcbdTombstoneOverlay) : tomb);
+        uint4* dst = reinterpret_cast<uint4*>(st->d_query);
+        const uint32_t n_u4 = static_cast<uint32_t>(decode_req_bytes(M) / sizeof(uint4));
+        for (uint32_t i = blockIdx.x * blockDim.x + t; i < n_u4; i += gridDim.x * blockDim.x) dst[i] = src[i];
+    }
+    pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
+    if (t == 0u) sh.ctx.local_gen = local_gen;
+    __syncthreads();
+}
+
+// Scores the live rows of the window. Dead rows get key 0, which ranks below -inf; live keys are
+// floored at 1 (a NaN score would otherwise tie with dead rows). Top-K is already capped at the live
+// count, so select can never return a dead row.
+__device__ __attribute__((noinline)) void pro7_op_repo_slab_scan(Pro7SharedScratch& sh) noexcept {
+    const volatile Pro7PollCtx& vctx = sh.ctx;
+    const Pro7DeviceState* st = vctx.st;
+    const uint32_t L = vctx.dsa_layer;
+    const uint32_t M = vctx.it_m;
+    const uint32_t lo = vctx.it_tok_base;
+    const uint32_t len = vctx.it_past;
+    const uint32_t topk = vctx.it_eff_topk;
+    uint32_t local_gen = vctx.local_gen;
+    const uint32_t hi = lo + len;
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t step = gridDim.x * blockDim.x;
+    auto& tile = sh.tile.repo;
+
+    if (len <= topk) {
+        // All rows are live and selected (select is skipped for this shape).
+        for (uint32_t i = tid; i < M * len; i += step) {
+            st->d_topk_ids[(i / len) * kMaxTopK + i % len] = static_cast<int32_t>(lo + i % len);
+        }
+    } else {
+        // Same Q8 quantization and even/odd byte order as pro7_op_dsa_scan.
+        const uint16_t* q_idx = st->d_query + M * kQHeads * kHeadDim;
+        const float* w_proj = reinterpret_cast<const float*>(q_idx + M * kIdxHeads * kIdxDim);
+        if (threadIdx.x < M * kIdxHeads) tile.w[threadIdx.x] = w_proj[threadIdx.x];
+        if (threadIdx.x < M * kIdxHeads * 4u) {
+            const uint32_t base = threadIdx.x * 32u;
+            float amax = 0.0f;
+            for (uint32_t i = 0u; i < 32u; ++i) amax = fmaxf(amax, fabsf(pro7_fp16_to_f32(q_idx[base + i])));
+            const float q_sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+            const float inv_sc = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
+            tile.q_sc[threadIdx.x] = q_sc * 0.5f;
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                int32_t qi = static_cast<int32_t>(rintf(pro7_fp16_to_f32(q_idx[base + i]) * inv_sc));
+                qi = (qi > 127) ? 127 : ((qi < -127) ? -127 : qi);
+                tile.q8[base + (i & ~7u) + ((i & 1u) << 2) + ((i & 7u) >> 1)] = static_cast<int8_t>(qi);
+            }
+        }
+        __syncthreads();
+
+        const uint32_t lane = threadIdx.x & 63u;
+        const uint32_t n_tomb = tile.hdr.n_tombstone_spans;
+        const uint32_t stride = st->layers[L].max_tokens; // score stride pro7_op_dsa_select reads with
+        uint32_t* __restrict__ scores = st->d_scores;
+        const uint8_t* idx = st->d_repo_idx[L - kRepoSlabFirstQo];
+        uint2* rows = tile.rows[threadIdx.x >> 6];
+        uint32_t cur = 0u; // first span that ends behind the current block (blocks ascend)
+        for (uint32_t b = (lo >> 6) + (tid >> 6); b < ((hi + 63u) >> 6); b += step >> 6) {
+            const uint32_t blk = b * 64u;
+            const uint32_t tok = blk + lane;
+            const bool visible = tok >= lo && tok < hi;
+            while (cur < n_tomb && tile.tomb.spans[cur].end_tok <= blk) ++cur;
+            bool live = visible;
+            for (uint32_t s = cur; s < n_tomb && tile.tomb.spans[s].start_tok < blk + 64u; ++s) {
+                if (tok >= tile.tomb.spans[s].start_tok && tok < tile.tomb.spans[s].end_tok) live = false;
+            }
+            if (visible && !live) {
+                for (uint32_t m = 0u; m < M; ++m) scores[uint64_t{m} * stride + (tok - lo)] = 0u;
+            }
+            if (!__any(live)) continue; // fully dead block: no index read at all
+
+            const uint2* src = reinterpret_cast<const uint2*>(idx + uint64_t{blk} * kIdxI4RowBytes);
+            const uint32_t limit = min(64u, hi - blk) * 9u;
+            for (uint32_t i = lane; i < limit; i += 64u) rows[i] = src[i];
+            pro7_wait_lgkm();
+            if (live) {
+                for (uint32_t mb = 0u; mb < M; mb += 4u) {
+                    pro7_scan_score_block_q8_m4<1u>(
+                        reinterpret_cast<const uint8_t*>(rows + lane * 9u), tile.q8, tile.q_sc, tile.w,
+                        mb, min(4u, M - mb), tok, lo, hi, false, scores, stride);
+                }
+            }
+#if defined(PRO7_CPU_TEST)
+            ::pro7_emu_wave_sync();
+#endif
+        }
+        // pro7_select expects its three histograms zeroed before the scan barrier.
+        uint4* h4 = reinterpret_cast<uint4*>(st->d_hist);
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (uint32_t i = tid; i < ((3u * kMaxDecodeM * kPro7RadixMaxBins) >> 2); i += step) h4[i] = z4;
+    }
+    pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
+    if (threadIdx.x == 0u) sh.ctx.local_gen = local_gen;
+    __syncthreads();
+}
+
+__device__ __attribute__((noinline)) void pro7_op_repo_slab_mqa(Pro7SharedScratch& sh) noexcept {
+    const volatile Pro7PollCtx& vctx = sh.ctx;
+    const Pro7DeviceState* st = vctx.st;
+    const uint32_t L = vctx.dsa_layer;
+    const uint32_t M = vctx.it_m;
+    const uint32_t topk = vctx.it_eff_topk;
+    const uint32_t flags = vctx.it_flags;
+    uint32_t local_gen = vctx.local_gen;
+    const uint32_t n_splits = gridDim.x / M;
+
+    if (topk == 0u) {
+        if (blockIdx.x < M) {
+            uint4* a = reinterpret_cast<uint4*>(sh.ctx.it_a_out) + blockIdx.x * (kQHeads * kHeadDim / 4u);
+            const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+            for (uint32_t i = threadIdx.x; i < kQHeads * kHeadDim / 4u; i += blockDim.x) a[i] = z4;
+            if (threadIdx.x < kQHeads) sh.ctx.it_l_out[blockIdx.x * kQHeads + threadIdx.x] = -__builtin_huge_valf();
+        }
+    } else {
+        if (blockIdx.x < n_splits * M) {
+            const uint32_t m = blockIdx.x / n_splits;
+            pro7_sparse_mqa_split_work(
+                m, blockIdx.x % n_splits, n_splits, L, topk,
+                st->d_query + uint64_t{m} * kQHeads * kHeadDim,
+                st->d_topk_ids + uint64_t{m} * kMaxTopK,
+                st->d_repo_kv[L - kRepoSlabFirstQo], nullptr, nullptr, nullptr, 0u, 0u, flags,
+                st->d_split_m, st->d_split_l, st->d_split_o, nullptr, blockIdx.x, sh.tile.mqa);
+        }
+        pro7_grid_barrier_l2(st->d_bar_cnt, local_gen);
+        if (blockIdx.x < 4u * M) {
+            const uint32_t m = blockIdx.x / 4u;
+            pro7_sparse_mqa_combine_row<true>(
+                m * n_splits, n_splits, L, flags, st->d_split_m, st->d_split_l, st->d_split_o,
+                sh.ctx.it_a_out + uint64_t{m} * kQHeads * kHeadDim * 2u, // FP32 rows through a u16 pointer
+                sh.ctx.it_l_out + uint64_t{m} * kQHeads, blockIdx.x % 4u, 1u,
+                pro7_u32_to_f32(sh.ctx.it_aux));
+        }
+    }
+    if (threadIdx.x == 0u) {
+        sh.ctx.rsp_bytes = static_cast<uint32_t>(repo_slab_scan_rsp_bytes(M));
+        sh.ctx.rsp_aux = topk;
+    }
+    pro7_repo_slab_finish(sh, st, local_gen, Pro7Status::Ok);
+}
+
+// Op 18 scan sub-mode. Response aux = live rows selected per query row, reserved = generation.
+__device__ __attribute__((noinline)) void pro7_op_repo_slab_query(Pro7SharedScratch& sh) noexcept {
+    pro7_op_repo_slab_prepare(sh);
+    if (sh.ctx.status != static_cast<uint32_t>(Pro7Status::Ok)) return;
+    if (sh.ctx.it_eff_topk != 0u) {
+        pro7_op_repo_slab_scan(sh);
+        pro7_op_dsa_select(sh);
+    }
+    pro7_op_repo_slab_mqa(sh);
+}
+
 __device__ __attribute__((noinline)) void pro7_exec_cmd(Pro7SharedScratch& sh) noexcept {
     const volatile Pro7PollCtx& vctx = sh.ctx;
     const Pro7DeviceState* vst = vctx.st;
@@ -3915,6 +4265,10 @@ __device__ __attribute__((noinline)) void pro7_exec_cmd(Pro7SharedScratch& sh) n
         pro7_op_brain_reserved(sh);
     } else if (op == Pro7Opcode::FouB4BranchScoreAndDecide) {
         pro7_op_fou_b4_decide(sh);
+    } else if (is_repo_slab_ctl(*cptr)) {
+        pro7_op_repo_slab_ctl(sh);
+    } else if (is_repo_slab_scan(*cptr)) {
+        pro7_op_repo_slab_query(sh);
     } else if (op == Pro7Opcode::LiveMemKeyScan) {
         pro7_op_livemem_probe(sh);
     } else if (op == Pro7Opcode::LiveMemSidebandLse) {

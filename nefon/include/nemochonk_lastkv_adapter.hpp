@@ -1,8 +1,10 @@
 #pragma once
 
 #include "json.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -68,6 +70,9 @@ inline void eden_unrotate(Head& x, uint32_t layer, uint32_t role) {
 
 struct DualSubspaceAdapter {
     std::vector<uint16_t> m_k, m_v;
+    std::vector<uint16_t> m_idx;             // v2 only: 128x128 indexer projection
+    float alpha_logit = 0.f;                 // ChunkBlendGate; no role in the v2 two-way causal split
+    std::array<float, 16> far_lse_bias{};    // per query head, added to the donor LSE before the merge
 
     // Row-vector CPU reference. Inputs and outputs are in the unrotated basis.
     Head project_query(const Head& q) const { return project(q, m_k, true); }
@@ -89,7 +94,45 @@ private:
 struct Adapter {
     Mode mode;
     std::array<DualSubspaceAdapter, 8> layers;
+    int contract_version = 1;     // 1 = lastkv_nope_dsa_v1, 2 = lastkv_nope_dsa_v2 (adds m_idx)
+    bool step0_identity = true;   // false = trained v2 adapter inside the certified envelope
 };
+
+// Trained-adapter envelope of the v2 contract: every entry finite, ||M - I||_F <= sqrt(dim) and
+// ||M - I||_2 <= 1 (tolerance 1e-9 as in the reference validator). The spectral bound is decided
+// without an SVD: ||R||_2 <= c iff c^2 I - R^T R is positive semidefinite (Cholesky).
+inline bool trained_matrix_ok(const std::vector<uint16_t>& m, int dim) {
+    const size_t n = size_t(dim);
+    if (m.size() != n * n) return false;
+    std::vector<double> r(n * n), g(n * n, 0.0);
+    double fro2 = 0;
+    for (size_t i = 0; i < m.size(); ++i) {
+        const float v = std::bit_cast<float>(uint32_t(m[i]) << 16);
+        if (!std::isfinite(v)) return false;
+        r[i] = double(v) - (i % (n + 1) == 0 ? 1.0 : 0.0);
+        fro2 += r[i] * r[i];
+    }
+    if (!(std::sqrt(fro2) <= std::sqrt(double(dim)) + 1e-9)) return false;
+    for (size_t k = 0; k < n; ++k)
+        for (size_t i = 0; i < n; ++i) {
+            const double a = r[k * n + i];
+            if (a == 0.0) continue;
+            for (size_t j = 0; j <= i; ++j) g[i * n + j] -= a * r[k * n + j];
+        }
+    for (size_t i = 0; i < n; ++i) g[i * n + i] += (1.0 + 1e-9) * (1.0 + 1e-9);
+    for (size_t i = 0; i < n; ++i)
+        for (size_t j = 0; j <= i; ++j) {
+            double v = g[i * n + j];
+            for (size_t k = 0; k < j; ++k) v -= g[i * n + k] * g[j * n + k];
+            if (i == j) {
+                if (!(v > 0.0)) return false;
+                g[i * n + i] = std::sqrt(v);
+            } else {
+                g[i * n + j] = v / g[j * n + j];
+            }
+        }
+    return true;
+}
 
 inline nlohmann::json health(const Adapter* a) {
     const auto mode = a ? a->mode : Mode::full_8l;
@@ -104,8 +147,9 @@ inline nlohmann::json health(const Adapter* a) {
             {"reclaim_mib", p.reclaim_mib}};
 }
 
-// Only the certified step-0 layout is accepted. Validate every payload bit,
-// including the zero FP32 controls. Trained adapters need their own contract.
+// Accepts the certified v1 step-0 layout and the v2 layout (v1 + m_idx). step0_identity="true"
+// validates every payload bit, including the zero FP32 controls. step0_identity="false" exists only
+// in v2 and requires finite controls and matrices inside the trained envelope.
 inline std::unique_ptr<Adapter> load(const char* path) {
     if (!path || !*path) return {};
     static_assert(std::endian::native == std::endian::little);
@@ -134,13 +178,22 @@ inline std::unique_ptr<Adapter> load(const char* path) {
     const bool two = meta.at("mode") == "8to2l";
     auto a = std::make_unique<Adapter>();
     a->mode = two ? Mode::two : Mode::one;
-    const Json expected = {{"mode", two ? "8to2l" : "8to1l"}, {"step0_identity", "true"},
-        {"schema_version", "lastkv_nope_dsa_v1"}, {"exl3_mul1_locked", "true"},
+    const bool v2 = meta.at("schema_version") == "lastkv_nope_dsa_v2";
+    a->contract_version = v2 ? 2 : 1;
+    a->step0_identity = !(v2 && meta.at("step0_identity") == "false");
+    const bool step0 = a->step0_identity;
+    Json expected = {{"mode", two ? "8to2l" : "8to1l"}, {"step0_identity", step0 ? "true" : "false"},
+        {"schema_version", v2 ? "lastkv_nope_dsa_v2" : "lastkv_nope_dsa_v1"}, {"exl3_mul1_locked", "true"},
         {"head_dim", "256"}, {"h_q", "16"}, {"h_kv", "1"}, {"qk_rope_head_dim", "0"},
         {"sink_tokens", "1024"}, {"chunk_size", "2048"}, {"donor_qos", two ? "3,7" : "7"},
         {"consumer_qos", two ? "0,1,2,4,5,6" : "0,1,2,3,4,5,6"}};
+    if (v2) {
+        expected["idx_dim"] = "128";
+        expected["s_recent"] = "5120";
+        expected["contract"] = "nemochonk_lastkv_v2_contract.hpp";
+    }
     require(meta == expected, "metadata mismatch");
-    const size_t tensors = (two ? 6 : 7) * 4;
+    const size_t tensors = (two ? 6 : 7) * (v2 ? 5 : 4);
     require(root.size() == tensors + 1 && keys == 1 + expected.size() + 4 * tensors,
             "missing, duplicate or extra keys");
 
@@ -159,20 +212,28 @@ inline std::unique_ptr<Adapter> load(const char* path) {
             if (q == d) continue;
             const auto prefix = "lastkv.consumer_qo" + std::to_string(q) + ".donor_qo" + std::to_string(d) + ".";
             if (!matrices) {
-                std::array<uint32_t, 17> controls{};
+                std::array<float, 17> controls{};
                 tensor(prefix + "alpha_logit", "F32", {1}, controls.data(), 4);
                 tensor(prefix + "far_lse_bias", "F32", {16}, controls.data() + 1, 64);
-                for (auto v : controls) require(v == 0, "invalid step-0 control");
+                for (auto v : controls)
+                    require(step0 ? std::bit_cast<uint32_t>(v) == 0 : std::isfinite(v), "invalid control");
+                a->layers[q].alpha_logit = controls[0];
+                std::copy(controls.begin() + 1, controls.end(), a->layers[q].far_lse_bias.begin());
                 continue;
             }
-            auto matrix = [&](const char* name, std::vector<uint16_t>& m) {
-                m.resize(256 * 256);
-                tensor(prefix + name, "BF16", {256, 256}, m.data(), m.size() * sizeof(uint16_t));
+            auto matrix = [&](const char* name, std::vector<uint16_t>& m, int dim) {
+                m.resize(size_t(dim) * size_t(dim));
+                tensor(prefix + name, "BF16", {dim, dim}, m.data(), m.size() * sizeof(uint16_t));
+                if (!step0) {
+                    require(trained_matrix_ok(m, dim), "trained matrix non-finite or outside the envelope");
+                    return;
+                }
                 for (size_t i = 0; i < m.size(); ++i)
-                    require(m[i] == (i % 257 == 0 ? 0x3f80 : 0), "invalid step-0 matrix");
+                    require(m[i] == (i % size_t(dim + 1) == 0 ? 0x3f80 : 0), "invalid step-0 matrix");
             };
-            matrix("m_k", a->layers[q].m_k);
-            matrix("m_v", a->layers[q].m_v);
+            if (v2) matrix("m_idx", a->layers[q].m_idx, 128);
+            matrix("m_k", a->layers[q].m_k, 256);
+            matrix("m_v", a->layers[q].m_v, 256);
         }
     }
     require(in.peek() == std::char_traits<char>::eof() && !in.bad(), "trailing data or read failure");

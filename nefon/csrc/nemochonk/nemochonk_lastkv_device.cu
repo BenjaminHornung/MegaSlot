@@ -1,7 +1,7 @@
 // ============================================================================
-// Wave-120 Track A: LastKV consumer projection — sole kernel definition TU
+// Wave-120 Track A / Wave-121 Track C: LastKV consumer kernels — sole kernel definition TU
 // ============================================================================
-// Sole TU that defines and launches lastkv_project_kernel (repo invariant: no raw __global__
+// Sole TU that defines and launches the lastkv_* kernels (repo invariant: no raw __global__
 // launches across translation units). See nemochonk_lastkv_device.cuh for the contract:
 //   Y[rows,256] f32 = X[rows,256] f32 x B[256,256] BF16 ([k][n])
 // Unrotated basis in and out; EDEN rotation/unrotation stays inside the K4V2 MQA kernel.
@@ -12,7 +12,7 @@
 // Offline ISA verification (no GPU execution; see scratch/w120_rocket report for the census):
 //   compiled with the exact production gfx1100 FLAGS from builds/megaslot-w67/build.ninja
 //   (nemochonk_kernels.cu.o block), unbundled with clang-offload-bundler, notes read with
-//   llvm-readelf -n: VGPR_SPILL_COUNT = 0 and SGPR_SPILL_COUNT = 0 on this kernel.
+//   llvm-readelf -n: VGPR_SPILL_COUNT = 0 and SGPR_SPILL_COUNT = 0 on every kernel.
 // ============================================================================
 
 #include "nemochonk_lastkv_device.cuh"
@@ -63,6 +63,56 @@ lastkv_project_kernel(const float* __restrict__ x,
     yr[3] = a3;
 }
 
+// Wave-121 Track C: indexer query projection Q_idx_donor = X_idx @ M_idx^T (M_idx pre-transposed by
+// the host pack). Same scheme as above at D=128: one wave32 per row, 8 rows per 256-thread block,
+// one sequential IEEE-FMA chain per output (host mirror: lastkv_v2::cpu_project_rows_f32_bf16).
+__global__ void __launch_bounds__(256)
+lastkv_project_128_kernel(const float* __restrict__ x,
+                          const uint16_t* __restrict__ b,
+                          float* __restrict__ y,
+                          int rows) noexcept {
+    const int t = blockIdx.x * 256 + threadIdx.x;
+    const int r = t >> 5;
+    const int c = (t & 31) << 2;
+    if (r >= rows) return;
+    const float* __restrict__ xr = x + static_cast<size_t>(r) * 128;
+    const uint16_t* __restrict__ br = b + c;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll 4
+    for (int k = 0; k < 128; ++k, ++xr, br += 128) {
+        const float a = *xr;
+        const uint2 raw = *reinterpret_cast<const uint2*>(br);
+        a0 = fmaf(a, bf16_bits_f32(raw.x & 0xffffu), a0);
+        a1 = fmaf(a, bf16_bits_f32(raw.x >> 16), a1);
+        a2 = fmaf(a, bf16_bits_f32(raw.y & 0xffffu), a2);
+        a3 = fmaf(a, bf16_bits_f32(raw.y >> 16), a3);
+    }
+    float* __restrict__ yr = y + static_cast<size_t>(r) * 128 + c;
+    yr[0] = a0;
+    yr[1] = a1;
+    yr[2] = a2;
+    yr[3] = a3;
+}
+
+// Wave-121 Track C: FP32 online-LSE merge, FP64 inside (nemochonk_lastkv_lse.cuh, shared with the
+// host mirror lastkv::cpu_merge_rows). Grid as in lastkv_project_kernel: 4 columns per thread. No
+// __restrict__: o_out may alias an input because each thread reads its elements before writing them.
+__global__ void __launch_bounds__(256)
+lastkv_online_lse_merge_kernel(MergeArgs a, FarLseBias bias, int rows) noexcept {
+    const int t = blockIdx.x * 256 + threadIdx.x;
+    const int r = t >> 6;
+    const int c = (t & 63) << 2;
+    if (r >= rows) return;
+    const MergeRow w = merge_row(a.lse_local[r], a.lse_donor[r], bias.head[r & 15]);
+    const size_t off = static_cast<size_t>(r) * 256 + c;
+    const float4 ol = *reinterpret_cast<const float4*>(a.o_local + off);
+    const float4 od = *reinterpret_cast<const float4*>(a.o_donor + off);
+    *reinterpret_cast<float4*>(a.o_out + off) =
+        make_float4(merge_value(w, ol.x, od.x), merge_value(w, ol.y, od.y),
+                    merge_value(w, ol.z, od.z), merge_value(w, ol.w, od.w));
+    if (c == 0) a.lse_out[r] = w.lse;
+}
+
 } // namespace hf::nemochonk::lastkv
 
 bool hf::nemochonk::lastkv::launch_lastkv_project(
@@ -74,11 +124,37 @@ bool hf::nemochonk::lastkv::launch_lastkv_project(
     return true;
 }
 
+bool hf::nemochonk::lastkv::launch_lastkv_project_128(
+    const float* x, const std::uint16_t* b, float* y, int rows, LastkvDeviceStream_t stream) {
+    if (!lastkv_project_128_args_valid(x, b, y, rows)) return false;
+    const unsigned blocks = (static_cast<unsigned>(rows) + 7u) / 8u;
+    lastkv_project_128_kernel<<<blocks, 256, 0, stream>>>(x, b, y, rows);
+    return true;
+}
+
+bool hf::nemochonk::lastkv::launch_lastkv_online_lse_merge(
+    const MergeArgs& args, const FarLseBias& bias, int rows, LastkvDeviceStream_t stream) {
+    if (!lastkv_merge_args_valid(args, rows)) return false;
+    const unsigned blocks = (static_cast<unsigned>(rows) + 3u) / 4u;
+    lastkv_online_lse_merge_kernel<<<blocks, 256, 0, stream>>>(args, bias, rows);
+    return true;
+}
+
 #else
-// CUDA / CPU fallback: this kernel is HIP-only (gfx1100 production target).
+// CUDA / CPU fallback: these kernels are HIP-only (gfx1100 production target).
 bool hf::nemochonk::lastkv::launch_lastkv_project(
     const float* x, const std::uint16_t* b, float* y, int rows, LastkvDeviceStream_t stream) {
     (void)x; (void)b; (void)y; (void)rows; (void)stream;
+    return false;
+}
+bool hf::nemochonk::lastkv::launch_lastkv_project_128(
+    const float* x, const std::uint16_t* b, float* y, int rows, LastkvDeviceStream_t stream) {
+    (void)x; (void)b; (void)y; (void)rows; (void)stream;
+    return false;
+}
+bool hf::nemochonk::lastkv::launch_lastkv_online_lse_merge(
+    const MergeArgs& args, const FarLseBias& bias, int rows, LastkvDeviceStream_t stream) {
+    (void)args; (void)bias; (void)rows; (void)stream;
     return false;
 }
 #endif

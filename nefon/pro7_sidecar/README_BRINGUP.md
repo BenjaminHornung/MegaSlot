@@ -96,6 +96,19 @@ env -u HSA_OVERRIDE_GFX_VERSION \
   - `k_pro = 0`: `6,201,031` tokens (`1,280 B` slack inside `16,642,998,272 B`)
   - `k_pro = 96`: `4,723,562` tokens (`512 B` slack inside `16,642,998,272 B`)
 
+### Optional 5L Repo-KV slab (`--repo-slab-tokens N`, default `0` = off)
+
+`N` tokens x 5 layers (qo `3..7`) x `312 B` (K4V2 + INT4 index) move from the session pool to a dedicated slab:
+
+| `N` | slab | session tokens | 4-slot stride |
+|---|---|---|---|
+| `0` | `0 B` | `6,201,031` | `1,550,208` |
+| `500000` | `780,000,000 B` | `5,897,415` | `1,474,304` |
+| `1000000` | `1,560,000,000 B` | `5,593,800` | `1,398,400` |
+
+The sidecar then sets `kPro7CapRepoSlab5L`; clients must test it before sending the Op 17 control / Op 18 scan
+sub-modes described in `pro7_ipc_protocol.hpp`. `N` may not exceed the remaining session tokens.
+
 ## 7. Open Day-1 Silicon Checks
 
 1. Measure real `S1–S6` RTT (`p50/p95/p99/p99.9`) with live XTX MoE traffic across AM5 chipset x4 + `iommu=pt`.

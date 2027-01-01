@@ -173,6 +173,7 @@ struct CliArgs {
     bool        enable_fou_b4     = false;
     bool        enable_livemem    = false;
     bool        enable_repo_kv_slab_5l = false;
+    uint64_t    repo_slab_tokens  = 0; // W121-B: dedicated HBM2 slab, 0 = no carve-out
 };
 
 void print_usage(const char* prog) {
@@ -192,6 +193,8 @@ void print_usage(const char* prog) {
         "  --enable-fou-b4         Opt-in Op 16 FoU-B4 Branch Score & Decide (+0 B HBM2, default OFF)\n"
         "  --enable-livemem        Opt-in Op 17..18 P7-LiveMem / MemCards 3.0 / 5L Repo-KV Slab (default OFF)\n"
         "  --enable-repo-kv-slab-5l Opt-in 5L Late-Mount Repo-KV Slab on Op 17..18 (NEFON_PRO7_REPO_KV_SLAB_5L, default OFF)\n"
+        "  --repo-slab-tokens <N>  Carve a dedicated 5L Repo-KV slab of N tokens out of the DSA-KV pool and\n"
+        "                          serve Op 17 mount/append/clear + Op 18 scan on it (default 0 = no carve-out)\n"
         "  --help                  Show this help\n",
         prog);
 }
@@ -243,6 +246,8 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
             a.enable_livemem = true;
         } else if (arg == "--enable-repo-kv-slab-5l") {
             a.enable_repo_kv_slab_5l = true;
+        } else if (arg == "--repo-slab-tokens" && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], a.repo_slab_tokens)) return false;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             std::exit(0);
@@ -296,6 +301,7 @@ int run_preflight_only(const CliArgs& args) {
     Pro7ArenaConfig acfg;
     acfg.k_pro = args.k_pro;
     acfg.dual_k8v8 = args.dual_k8v8;
+    acfg.repo_slab_tokens = args.repo_slab_tokens;
     const auto layout = args.max_tokens
         ? Pro7Hbm2ArenaLayout::build(args.max_tokens, acfg)
         : Pro7Hbm2ArenaLayout::build_max_fit(acfg);
@@ -440,6 +446,7 @@ void free_device_state(Pro7DeviceState& st) noexcept {
     f(st.d_skv_alloc); f(st.d_skv_hits);
     f(st.d_num_slots); f(st.d_slot_stride); f(st.d_slot_past_len);
     f(st.d_topk_stash_count); f(st.d_topk_stash_gen); f(st.d_topk_stash_m);
+    f(st.d_repo_meta);
 }
 
 int run_rtt_bench(
@@ -667,12 +674,14 @@ int main(int argc, char** argv) {
     Pro7ArenaConfig acfg;
     acfg.k_pro = args.k_pro;
     acfg.dual_k8v8 = args.dual_k8v8;
+    acfg.repo_slab_tokens = args.repo_slab_tokens;
     const auto layout = args.max_tokens
         ? Pro7Hbm2ArenaLayout::build(args.max_tokens, acfg)
         : Pro7Hbm2ArenaLayout::build_max_fit(acfg);
     if (!layout.ok) {
-        std::fprintf(stderr, "Arena plan failed validation (max_tokens=%llu k_pro=%u).\n",
-                     static_cast<unsigned long long>(args.max_tokens), args.k_pro);
+        std::fprintf(stderr, "Arena plan failed validation (max_tokens=%llu k_pro=%u repo_slab_tokens=%llu).\n",
+                     static_cast<unsigned long long>(args.max_tokens), args.k_pro,
+                     static_cast<unsigned long long>(args.repo_slab_tokens));
         return 2;
     }
 
@@ -735,7 +744,8 @@ int main(int argc, char** argv) {
         ((args.enable_shadowhead || env_flag_on("NEFON_PRO7_SHADOW_HEAD")) ? kPro7CapShadowHead : 0u) |
         ((args.enable_fou_b4     || env_flag_on("NEFON_PRO7_FOU_B4"))      ? kPro7CapFouB4      : 0u) |
         ((args.enable_livemem    || env_flag_on("NEFON_PRO7_LIVEMEM"))     ? kPro7CapLiveMem    : 0u) |
-        (slab5l_ctl.advertise ? kPro7CapLiveMem : 0u);
+        (slab5l_ctl.advertise ? kPro7CapLiveMem : 0u) |
+        (args.repo_slab_tokens != 0u ? (kPro7CapLiveMem | kPro7CapRepoSlab5L) : 0u);
 
     hdr->magic0 = kShmMagic0;
     hdr->magic1 = kShmMagic1;
@@ -834,6 +844,18 @@ int main(int argc, char** argv) {
             if (lp.sp_index && lp.sp_table_cap > 0u) {
                 PRO7_HIP_CHECK(hipMemset(lp.sp_index, 0xFF, uint64_t{lp.sp_table_cap} * sizeof(uint32_t)));
             }
+        }
+        if (layout.repo_slab_tokens != 0u) {
+            d_state.repo_slab_tokens = static_cast<uint32_t>(layout.repo_slab_tokens);
+            for (uint32_t i = 0; i < kRepoSlabLayers; ++i) {
+                d_state.d_repo_kv[i] = d_arena + layout.repo_kv_off(kRepoSlabFirstQo + i);
+                d_state.d_repo_idx[i] = d_arena + layout.repo_idx_off(kRepoSlabFirstQo + i);
+            }
+            PRO7_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_state.d_repo_meta), sizeof(Pro7RepoSlabMeta)));
+            PRO7_HIP_CHECK(hipMemset(d_state.d_repo_meta, 0, sizeof(Pro7RepoSlabMeta)));
+            std::printf("[pro7] repo slab: %llu tokens x 5 layers (qo 3..7) = %llu B carved from HBM2\n",
+                        static_cast<unsigned long long>(layout.repo_slab_tokens),
+                        static_cast<unsigned long long>(layout.bytes_repo_kv + layout.bytes_repo_idx));
         }
         // Reserve the arena first. A failed bulk allocation must leave full host capacity.
         const size_t bulk_bytes = Pro7ShmLayout::kAppendSlabBytes;
@@ -948,7 +970,8 @@ int main(int argc, char** argv) {
                     (((cmd.flags & kPro7FlagDualK8v8) != 0u) != args.dual_k8v8);
                 if (dual_mismatch ||
                     !validate_cmd(cmd, Pro7ShmLayout::kQoSlabBytes, Pro7ShmLayout::kAppendSlabBytes,
-                                  layout.max_tokens, cur_num_slots, cur_slot_stride, brain_caps)) {
+                                  layout.max_tokens, cur_num_slots, cur_slot_stride, brain_caps,
+                                  layout.repo_slab_tokens)) {
                     Pro7RspDesc bad{};
                     bad.seq = cmd.seq;
                     bad.layer = cmd.layer;
@@ -975,7 +998,7 @@ int main(int argc, char** argv) {
                 }
                 if (g_stop_requested.load(std::memory_order_acquire)) break;
 
-                if (op == Pro7Opcode::AppendKvChunk && cmd.payload_bytes > 0u) {
+                if ((op == Pro7Opcode::AppendKvChunk || is_repo_slab_append(cmd)) && cmd.payload_bytes > 0u) {
                     route_append(cmd, hybrid);
                     const auto* src = shm_app_ptr + cmd.payload_offset;
                     if (cmd.flags & kPro7FlagCoherentAppend) {

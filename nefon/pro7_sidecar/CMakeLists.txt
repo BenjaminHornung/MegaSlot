@@ -40,4 +40,16 @@ if(PRO7_BUILD_CPU_TESTS)
     )
     target_compile_options(test_pro7_sidecar_cpu PRIVATE -O2 -Wall -Wextra -Werror)
     target_link_libraries(test_pro7_sidecar_cpu PRIVATE Threads::Threads)
+
+    # W121-B: 5L Repo-KV slab (carve-out math, Op 17/18 sub-modes) on the 60-CTA fiber emulator, ASan+UBSan.
+    add_executable(test_w121_b_pro7_5l_slab_cpu test_w121_b_pro7_5l_slab_cpu.cpp)
+    target_include_directories(test_w121_b_pro7_5l_slab_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    )
+    target_compile_options(test_w121_b_pro7_5l_slab_cpu PRIVATE -O2 -g -Wall -Wextra -Werror
+        -fsanitize=address,undefined -fno-omit-frame-pointer
+        $<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>) # device "#pragma unroll" under the sanitizers
+    target_link_options(test_w121_b_pro7_5l_slab_cpu PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_w121_b_pro7_5l_slab_cpu PRIVATE Threads::Threads)
 endif()
