@@ -13971,6 +13971,7 @@ __device__ __forceinline__ int w78_compute_per_p(
 }
 
 // Fast 1-CTA merge fallback (0 extra scratch: warp-ballot zero skip + parallel prefix scan + zero division).
+template<bool PKT_PER_ROW = false>
 __global__ __launch_bounds__(256)
 void dsa_idx_stream_decode_merge_fast_kernel(
     const uint32_t* __restrict__ all_k,
@@ -13993,8 +13994,8 @@ void dsa_idx_stream_decode_merge_fast_kernel(
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
-    const int seq_len = uniform_prefix_len ? (eff_past + 1) : (eff_past + m + 1);
+    const int eff_past = d_past_len ? d_past_len[PKT_PER_ROW ? m : 0] : past_len;
+    const int seq_len = (PKT_PER_ROW || uniform_prefix_len) ? (eff_past + 1) : (eff_past + m + 1);
 
     if (topk <= 0 || seq_len <= topk) {
         if (tid == 0) topk_counts[m] = (topk <= 0) ? 0 : seq_len;
@@ -14034,7 +14035,7 @@ void dsa_idx_stream_decode_merge_fast_kernel(
 
         __shared__ int s_per_p;
         if (tid == 0) {
-            const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
+            const int max_seq = PKT_PER_ROW ? seq_len : (uniform_prefix_len ? eff_past + 1 : eff_past + M);
             s_per_p = w78_compute_per_p(
                 max_seq, topk, P, tile_aligned_64, d_num_active, d_overflow_flag, active_block_size);
         }
@@ -14289,7 +14290,7 @@ void dsa_idx_stream_decode_merge_par_stage2_kernel(
 //   - Register prefetch tmp[2] overlaps next 64-row PCIe read with current FP32 scoring!
 // ============================================================================
 
-template <int FIXED_M, int BATCH_CAP, bool USE_VGPR_Q>
+template <int FIXED_M, int BATCH_CAP, bool USE_VGPR_Q, bool PKT_PER_ROW = false>
 __global__ __launch_bounds__(256)
 void dsa_idx_stream_decode_i4_fast_kernel(
     const float* __restrict__ iq,
@@ -14312,7 +14313,8 @@ void dsa_idx_stream_decode_i4_fast_kernel(
     const float* __restrict__ d_warm_tau,
     uint16_t* __restrict__ d_anc_bmax_all,
     Sid64LayerCtrl* __restrict__ d_sid64_ctrl,
-    int max_blocks)
+    int max_blocks,
+    const int32_t* d_slot_phys_base = nullptr, size_t idx_row_bytes = 0)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -14321,6 +14323,21 @@ void dsa_idx_stream_decode_i4_fast_kernel(
     static_assert(FIXED_M <= 32, "need_flush_mask supports FIXED_M <= 32");
     if (topk <= 0) return;
 
+    const int partition_stride = M + 1;
+    if constexpr (PKT_PER_ROW) {
+        static_assert(FIXED_M == 1);
+        const int row = blockIdx.y;
+        const int64_t phys_base = static_cast<int64_t>(d_slot_phys_base[row]);
+        const size_t offset = static_cast<size_t>(phys_base) * idx_row_bytes;
+        if (idx_k_hot) idx_k_hot += offset;
+        if (idx_k_cold) idx_k_cold += offset;
+        iq += row * H * D;
+        iw_scaled += row * H;
+        d_past_len += row;
+        all_k += size_t(row) * topk;
+        all_j += size_t(row) * topk;
+        M = 1;
+    }
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
     const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
     if (max_seq <= topk) return;
@@ -14455,16 +14472,19 @@ void dsa_idx_stream_decode_i4_fast_kernel(
     __syncthreads();
 
     // Compute kept/tmp offsets inside flush_row & epilogue (avoids holding 6 extra SGPRs across wt loop!).
+    // Concurrent packet rows cannot share the legacy extra flush row per partition.
+    __shared__ uint32_t pkt_k[PKT_PER_ROW ? kStreamIndexMaxTopK : 1];
+    __shared__ int32_t pkt_j[PKT_PER_ROW ? kStreamIndexMaxTopK : 1];
     auto flush_row = [&](int m) {
         const int n_b = s_batch_cnt[m];
         if (n_b <= 0) return;
         const int n_a = s_kept_cnt[m];
         const size_t stride_k   = static_cast<size_t>(topk);
-        const size_t cta_offset = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(M + 1) * stride_k;
+        const size_t cta_offset = static_cast<size_t>(blockIdx.x) * partition_stride * stride_k;
         uint32_t* kept_k = all_k + cta_offset + static_cast<size_t>(m) * stride_k;
         int32_t*  kept_j = all_j + cta_offset + static_cast<size_t>(m) * stride_k;
-        uint32_t* tmp_k  = all_k + cta_offset + static_cast<size_t>(M) * stride_k;
-        int32_t*  tmp_j  = all_j + cta_offset + static_cast<size_t>(M) * stride_k;
+        uint32_t* tmp_k  = PKT_PER_ROW ? pkt_k : all_k + cta_offset + static_cast<size_t>(M) * stride_k;
+        int32_t*  tmp_j  = PKT_PER_ROW ? pkt_j : all_j + cta_offset + static_cast<size_t>(M) * stride_k;
 
         if (n_a + n_b <= topk) {
             for (int i = tid; i < n_b; i += 256) {
@@ -14722,7 +14742,7 @@ void dsa_idx_stream_decode_i4_fast_kernel(
     }
 
     const size_t stride_k   = static_cast<size_t>(topk);
-    const size_t cta_offset = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(M + 1) * stride_k;
+    const size_t cta_offset = static_cast<size_t>(blockIdx.x) * partition_stride * stride_k;
 #pragma unroll 1
     for (int m = 0; m < FIXED_M; ++m) {
         if (m >= M) break;
@@ -35105,6 +35125,25 @@ bool launch_dsa_idx_m1_dig16k_fused(
     return true;
 }
 
+void launch_dsa_idx_score_topk_stream_dpos_pkt(
+    const float* iq, const float* iw, const uint8_t* cache, float* scores,
+    int32_t* indices, int32_t* counts, const int32_t* d_slot_phys_base,
+    const int32_t* d_row_last_pos, size_t idx_row_bytes, int M, int topk,
+    int P, bool vram, cudaStream_t stream)
+{
+    auto* keys = reinterpret_cast<uint32_t*>(scores);
+    auto* ids = reinterpret_cast<int32_t*>(keys + size_t(P) * (M + 1) * topk);
+    dsa_idx_stream_decode_i4_fast_kernel<1, 2048, true, true>
+        <<<dim3(P, M), 256, 0, stream>>>(
+            iq, iw, vram ? nullptr : cache, keys, ids, 0, M, topk, d_row_last_pos,
+            nullptr, false, vram ? cache : nullptr, vram ? std::numeric_limits<int>::max() : 0,
+            0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
+            d_slot_phys_base, idx_row_bytes);
+    dsa_idx_stream_decode_merge_fast_kernel<true><<<M, 256, 0, stream>>>(
+        keys, ids, indices, counts, 0, M, topk, P, d_row_last_pos, nullptr, false,
+        true, nullptr, nullptr, 64, nullptr, nullptr, 0);
+}
+
 void launch_dsa_idx_score_topk_stream_dpos(
     const float* iq,
     const float* iw_scaled,
@@ -37802,7 +37841,8 @@ static bool dsa_mqa_h32_env_on() noexcept {
     return !(s && s[0] && (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F'));
 }
 
-bool dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(int M, int n_heads, int mqa_splits) {
+bool dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(int M, int n_heads, int mqa_splits, bool allow_all_m) {
+    if (allow_all_m) return w125b::b4_stash_all_m_shape(M, n_heads);
     if (M < 1 || n_heads <= 0) return false;   // Single-row compact batch uses the unfused packet launcher.
     // (a) try_launch_dsa_mqa_k4v2_eden_par: n_heads == 16 && M <= 8 && (eff_qg != 1 || fast_par).
     if (n_heads == 16 && M <= 8) {
@@ -37846,13 +37886,13 @@ void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
     const int32_t* d_row_lens,
     const int32_t* d_prefix_lens,
     const int32_t* d_slot_phys_base,
-    int kv_row_cap, const int32_t* d_row_map)
+    int kv_row_cap, const int32_t* d_row_map, bool allow_all_m)
 {
     if (M <= 0 || n_heads <= 0 || D <= 0) return;
     if (D != 256 || kv_stash == nullptr) {
         throw std::invalid_argument("launch_dsa_sparse_mqa_k4v2_dpos_kvstash: requires D == 256 and a stash");
     }
-    if (!dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(M, n_heads, mqa_splits)) {
+    if (!dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(M, n_heads, mqa_splits, allow_all_m)) {
         throw std::invalid_argument("launch_dsa_sparse_mqa_k4v2_dpos_kvstash: regime is not the base kvreuse kernel");
     }
     // Exactly the base-kernel branch of launch_dsa_sparse_mqa_k4v2_dpos (eden_unbiased = true).

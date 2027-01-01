@@ -540,6 +540,9 @@ KvEntry entry_of(const std::vector<int32_t>& topk, const std::vector<int32_t>& c
 }
 
 void test_kv_stash_bit_identity() {
+    const int32_t last_only[] = {15};
+    check(w125b::b4_kv_stash_offset(w125b::b4_stash_row(0, last_only), 2047, 2048) + 256 ==
+              w125b::b4_kv_stash_bytes(16, 2048), "one compact row can reuse the final full-batch KV entry");
     std::printf("[6] KV gather stash addressing / bit-identity\n");
     // Layout: (r * topk_cap + k) * 256 -- topk_cap is NOT forgotten (the draft blueprint bug).
     check(w125b::b4_kv_stash_offset(0, 0, 2048) == 0 && w125b::b4_kv_stash_offset(0, 2047, 2048) == 2047u * 256u &&

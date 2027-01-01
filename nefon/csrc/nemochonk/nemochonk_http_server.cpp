@@ -2239,6 +2239,11 @@ struct ExtractedMoeStats {
     int total_experts = 0;
     int vram_slots = 0;
     int ram_experts = 0;
+    bool   mtp_outside_arena_active = false;
+    size_t mtp_outside_arena_bytes  = 0;
+    double mtp_outside_probe_gbs    = 0.0;
+    int    mtp_experts_resident     = 0;
+    int    mtp_experts_total        = 0;
 };
 
 template <typename MoeStatsObj>
@@ -2263,6 +2268,11 @@ ExtractedMoeStats extract_moe_stats_fields(const MoeStatsObj& ms) {
     if constexpr (requires { ms.total_experts; }) s.total_experts = ms.total_experts;
     if constexpr (requires { ms.vram_slots; }) s.vram_slots = ms.vram_slots;
     if constexpr (requires { ms.ram_experts; }) s.ram_experts = ms.ram_experts;
+    if constexpr (requires { ms.mtp_outside_arena_active; }) s.mtp_outside_arena_active = ms.mtp_outside_arena_active;
+    if constexpr (requires { ms.mtp_outside_arena_bytes; }) s.mtp_outside_arena_bytes = ms.mtp_outside_arena_bytes;
+    if constexpr (requires { ms.mtp_outside_probe_gbs; }) s.mtp_outside_probe_gbs = ms.mtp_outside_probe_gbs;
+    if constexpr (requires { ms.mtp_experts_resident; }) s.mtp_experts_resident = ms.mtp_experts_resident;
+    if constexpr (requires { ms.mtp_experts_total; }) s.mtp_experts_total = ms.mtp_experts_total;
     return s;
 }
 
@@ -3086,6 +3096,11 @@ std::string format_nemochonk_prometheus_metrics(const NemoChonkMetricsSnapshot& 
     metric("gauge", "moe_vram_bytes", "Tier-0 VRAM MoE expert cache capacity in bytes.", double(snap.moe.vram_bytes));
     metric("gauge", "moe_ram_bytes", "Tier-1 host RAM MoE expert cache size in bytes.", double(snap.moe.ram_bytes));
     metric("gauge", "moe_nvme_bytes", "Total MoE expert weight footprint in NVMe mmap in bytes.", double(snap.moe.nvme_bytes));
+    metric("gauge", "moe_mtp_outside_arena_active", "1 when Wave-127B outside-arena 512/512 MTP residency slab is active.", snap.moe.mtp_outside_arena_active ? 1.0 : 0.0);
+    metric("gauge", "moe_mtp_outside_arena_mib", "Outside-arena cold-MTP expert slab size in MiB.", double(snap.moe.mtp_outside_arena_bytes) / 1048576.0);
+    metric("gauge", "moe_mtp_outside_probe_gbs", "One-way GDDR6 D2D residency probe bandwidth in GB/s for outside-arena MTP slab.", snap.moe.mtp_outside_probe_gbs);
+    metric("gauge", "moe_mtp_experts_resident", "Number of MTP routed experts resident in VRAM.", double(snap.moe.mtp_experts_resident));
+    metric("gauge", "moe_mtp_experts_total", "Total MTP routed experts.", double(snap.moe.mtp_experts_total));
 
     // KV & recurrent state quantization + host prefix cache telemetry
     metric("gauge", "kv_mode_k4v2", "1 when NemoChonk DSA KV cache uses K4V2 quantization (0 for FP8).", snap.kv_mode == NemoChonkKvMode::K4V2 ? 1.0 : 0.0);
@@ -13226,6 +13241,10 @@ void NemoChonkHttpServer::run() {
                     // Wave-123-E (Astra Rank A+B): exact top-K reuse / scan-grid diagnostics for the live A/B.
                     {"b4_local_topk_reuse_enabled", b4t.local_topk_reuse_enabled},
                     {"b4_active_len_grid_enabled", b4t.active_len_grid_enabled},
+                    {"b4_pkt_indexer_enabled", engine_.b4_pkt_indexer_enabled()},
+                    {"b4_pkt_indexer_calls", engine_.b4_pkt_indexer_calls()},
+                    {"b4_pkt_indexer_fallbacks", engine_.b4_pkt_indexer_fallbacks()},
+                    {"b4_pkt_indexer_perm_collapsed", engine_.b4_pkt_indexer_perm_collapsed()},
                     {"b4_topk_reuse_hits", b4t.topk_reuse_hits},
                     {"b4_topk_reuse_veto_pro7", b4t.topk_reuse_veto_pro7},
                     {"b4_topk_reuse_veto_mismatch", b4t.topk_reuse_veto_mismatch},
@@ -13318,12 +13337,17 @@ void NemoChonkHttpServer::run() {
                         return j;
                     }()},
                     {"b4_kv_stash_enabled", engine_.b4_kv_stash_enabled()},
+                    {"b4_kv_stash_all_m_enabled", engine_.b4_kv_stash_all_m_enabled()},
                     {"b4_kv_stash_gathers", engine_.b4_kv_stash_gathers()},
                     {"b4_kv_stash_reuses", engine_.b4_kv_stash_reuses()},
                     {"b4_kv_stash_pcie_bytes_saved", engine_.b4_kv_stash_pcie_bytes_saved()},
                     {"b4_ctrl_region_ready", engine_.b4_ctrl_region_ready()},
                     {"b4_ctrl_region_bytes", engine_.b4_ctrl_region_bytes()},
                     // Wave-126A: N48 root_row_mask + adaptive K=3 (M=16) + batched sparse MTP drafting.
+                    {"b4_mtp_ragged_k4_enabled", engine_.b4_mtp_ragged_k4_enabled()},
+                    {"b4_mtp_ragged_k4_slots", engine_.b4_mtp_ragged_k4_slots()},
+                    {"b4_mtp_ragged_k1_slots", engine_.b4_mtp_ragged_k1_slots()},
+                    {"b4_mtp_ragged_budget_trims", engine_.b4_mtp_ragged_budget_trims()},
                     {"b4_mtp_adaptive_k3_enabled", engine_.b4_mtp_adaptive_k3_enabled()},
                     {"b4_mtp_k3_slots_promoted", engine_.b4_mtp_k3_slots_promoted()},
                     {"b4_mtp_k3_slots_held_k2", engine_.b4_mtp_k3_slots_held_k2()},
@@ -13609,7 +13633,12 @@ void NemoChonkHttpServer::run() {
                 {"m1_graphs", ms.m1_graphs},
                 {"shortcut_overlaps", ms.shortcut_overlaps},
                 {"vram_hit_rate", std::round(hit_rate * 1000.0) / 1000.0},
-                {"dma_gib", std::round((double(ms.dma_bytes) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0}
+                {"dma_gib", std::round((double(ms.dma_bytes) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0},
+                {"mtp_outside_arena_active", ms.mtp_outside_arena_active},
+                {"mtp_outside_arena_mib", std::round((double(ms.mtp_outside_arena_bytes) / 1048576.0) * 100.0) / 100.0},
+                {"mtp_outside_probe_gbs", std::round(ms.mtp_outside_probe_gbs * 10.0) / 10.0},
+                {"mtp_experts_resident", ms.mtp_experts_resident},
+                {"mtp_experts_total", ms.mtp_experts_total}
             }},
             {"context", {
                 {"seq_len", engine_.current_seq_len()},

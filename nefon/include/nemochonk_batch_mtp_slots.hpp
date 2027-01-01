@@ -30,7 +30,7 @@ namespace batch_mtp_iso {
 
 inline constexpr int kMaxSlots = 8;
 inline constexpr int kMaxSpecM = 16;
-inline constexpr int kMaxDraftK = 3;
+inline constexpr int kMaxDraftK = 4;
 inline constexpr int kDigGuardSlots = 8;
 inline constexpr int kDigDefaultSinkLarge = 256;
 inline constexpr int kMinHotVramTokens = 65536;
@@ -498,10 +498,11 @@ public:
             return fail("max_batch_slots out of [1, 8]");
         }
         if (cfg_.max_draft_k < 0 || cfg_.max_draft_k > kMaxDraftK) {
-            return fail("max_draft_k out of [0, 3]");
+            return fail("max_draft_k out of [0, 4]");
         }
         if (cfg_.isolated_mode && cfg_.max_draft_k > 0) {
-            if (cfg_.max_batch_slots > 1 &&
+            // Four K4-capable slots share 12 drafts. plan_verify_step checks actual packed M.
+            if (!(cfg_.max_batch_slots == 4 && cfg_.max_draft_k == 4) &&
                 cfg_.max_batch_slots * (cfg_.max_draft_k + 1) > kMaxSpecM) {
                 return fail("B*(K+1) exceeds MAX_BATCH_SPEC_M=16");
             }

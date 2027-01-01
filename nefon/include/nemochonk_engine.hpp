@@ -84,7 +84,9 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_linear_kv_stage.hpp" // Wave-109 Track D: double-buffered linear pinned-bounce KV staging
 #include "nemochonk_linear_idx_stage.hpp" // Wave-110 Track D: double-buffered linear pinned-bounce INT4 idx staging
 #include "nemochonk_batch_unlock_policy.hpp"
+#include "nemochonk_w127_a_ragged_k4.hpp"
 #include "nemochonk_w126_a_router_m16_mtp.hpp" // Wave-126A: N48 root_row_mask + s_ids[256] + adaptive K=3 (M=16) + batched sparse MTP
+#include "nemochonk_w127_b_mtp512_n48_trace.hpp" // Wave-127B: Zero-TTM-Cliff 512/512 MTP residency + N48 Stage-0 router trace hook
 #include "nemochonk_fastloop_m8_wiring.hpp" // Wave-114-B: FastLoop M=8 host-side control plane (opt-in, read-only)
 #include "nemochonk_fastloop_m8_fused.hpp" // Wave-116 Track A: FastLoop M=8 fused data-plane control core (opt-in, host-only)
 #include "nemochonk_agentic_ttft.hpp"
@@ -307,6 +309,12 @@ struct NemoChonkMoeStats {
     int total_experts = 0;
     int vram_slots = 0;
     int ram_experts = 0;
+    // Wave-127B: outside-arena 512/512 MTP residency telemetry
+    bool   mtp_outside_arena_active = false;
+    size_t mtp_outside_arena_bytes  = 0;
+    double mtp_outside_probe_gbs    = 0.0;
+    int    mtp_experts_resident     = 0;
+    int    mtp_experts_total        = 0;
 };
 
 struct NemoChonkVerifyResult {
@@ -843,7 +851,7 @@ inline constexpr bool w49a_batch_graph_allowed(
     return (B == 2) && (batch_mtp_max_k <= 1) && !wy_shadow_active;
 }
 
-// Wave-86 T3: opt-in W49A B=2..4, K=1..3 verify/draft graph gate (WY-shadow buffers are
+// Wave-86 T3: opt-in W49A B=2..4, K=1..4 verify/draft graph gate (WY-shadow buffers are
 // device-allocated and static, so graphs remain safe). Legacy =0 delegates untouched.
 inline constexpr bool w49a_batch_graph_allowed_turbo(
     bool w49a_hot_ok, int B, int batch_mtp_max_k, bool wy_shadow_active,
@@ -852,7 +860,8 @@ inline constexpr bool w49a_batch_graph_allowed_turbo(
     if (!b4_studio_turbo) {
         return w49a_batch_graph_allowed(w49a_hot_ok, B, batch_mtp_max_k, wy_shadow_active, is_verify);
     }
-    return w49a_hot_ok && B >= 2 && B <= kW49aBatchMaxSlots && batch_mtp_max_k >= 0 && batch_mtp_max_k <= 3;
+    return w49a_hot_ok && B >= 2 && B <= kW49aBatchMaxSlots && batch_mtp_max_k >= 0 &&
+           (batch_mtp_max_k <= 3 || (batch_mtp_max_k == 4 && B <= 4));
 }
 
 // Wave-86 T3: canonical ascending slot_id order collapses B! permutations into 1 graph key.
@@ -1626,7 +1635,7 @@ public:
     };
 
     struct BatchMtpVerifyResult {
-        int64_t emitted[MAX_BATCH_SLOTS][4] = {};
+        int64_t emitted[MAX_BATCH_SLOTS][5] = {}; // four accepted drafts plus bonus
         int n_emitted[MAX_BATCH_SLOTS] = {};
         int n_accepted[MAX_BATCH_SLOTS] = {};
         TopKLogprobRowOut lp_rows[MAX_BATCH_SPEC_M] = {};
@@ -1949,6 +1958,7 @@ public:
     // Wave-125-B telemetry (exported under /api/stats -> batch_unlock).
     bool     b4_per_row_specdepth_enabled() const noexcept { return b4_per_row_specdepth_enabled_; }
     bool     b4_kv_stash_enabled() const noexcept { return b4_kv_stash_enabled_; }
+    bool     b4_kv_stash_all_m_enabled() const noexcept { return b4_kv_stash_all_m_; }
     uint64_t b4_specdepth_mixed_steps() const noexcept { return b4_specdepth_mixed_steps_; }
     uint64_t b4_specdepth_rows_saved() const noexcept { return b4_specdepth_rows_saved_; }
     uint64_t b4_specdepth_nodraft_rescued() const noexcept { return b4_specdepth_nodraft_rescued_; }
@@ -1963,6 +1973,10 @@ public:
     bool     b4_ctrl_region_ready() const noexcept { return b4_ctrl_base_ != nullptr; }
     size_t   b4_ctrl_region_bytes() const noexcept { return b4_ctrl_bytes_; }
     // Wave-126A telemetry (exported under /api/stats -> batch_unlock).
+    bool b4_mtp_ragged_k4_enabled() const noexcept { return ragged_k4_; }
+    uint64_t b4_mtp_ragged_k4_slots() const noexcept { return ragged_k4_slots_.load(std::memory_order_relaxed); }
+    uint64_t b4_mtp_ragged_k1_slots() const noexcept { return ragged_k1_slots_.load(std::memory_order_relaxed); }
+    uint64_t b4_mtp_ragged_budget_trims() const noexcept { return ragged_trims_.load(std::memory_order_relaxed); }
     bool     b4_mtp_adaptive_k3_enabled() const noexcept { return b4_mtp_adaptive_k3_enabled_; }
     uint64_t b4_mtp_k3_slots_promoted() const noexcept { return b4_mtp_k3_slots_promoted_; }
     uint64_t b4_mtp_k3_slots_held_k2() const noexcept { return b4_mtp_k3_slots_held_k2_; }
@@ -2931,6 +2945,10 @@ public:
         return w119_rearm_scrubs_.load(std::memory_order_relaxed);
     }
     // Wave-123-E: lock-free /api/stats snapshot (NEFON_B4_LOCAL_TOPK_REUSE / NEFON_B4_ACTIVE_LEN_SCAN_GRID).
+    bool b4_pkt_indexer_enabled() const noexcept { return b4_pkt_indexer_enabled_; }
+    uint64_t b4_pkt_indexer_calls() const noexcept { return b4_pkt_indexer_calls_.load(std::memory_order_relaxed); }
+    uint64_t b4_pkt_indexer_fallbacks() const noexcept { return b4_pkt_indexer_fallbacks_.load(std::memory_order_relaxed); }
+    uint64_t b4_pkt_indexer_perm_collapsed() const noexcept { return b4_pkt_indexer_perm_collapsed_.load(std::memory_order_relaxed); }
     hf::nemochonk::w123::B4ReuseTelemetry b4_reuse_telemetry() const noexcept {
         hf::nemochonk::w123::B4ReuseTelemetry t{};
         t.local_topk_reuse_enabled = b4_local_topk_reuse_;
@@ -2946,6 +2964,13 @@ public:
     hf::nemochonk::w125::B4VramBox64Telemetry w125_b4_vram_box64_telemetry() const noexcept;
     bool w125_b4_vram_box64_enabled() const noexcept { return w125_b4_box64_enabled_ && w125_b4_box64_alloc_ok_; }
     uint64_t w125_b4_vram_box64_bytes() const noexcept { return w125_b4_box64_bytes_; }
+    // Wave-127B: Zero-TTM-Cliff 512/512 outside-arena MTP residency & N48 Stage-0 router trace getters.
+    bool   w127b_mtp_outside_arena_active() const noexcept { return moe_pool_.mtp_outside_arena_active(); }
+    size_t w127b_mtp_outside_arena_bytes() const noexcept { return moe_pool_.mtp_outside_arena_bytes(); }
+    double w127b_mtp_outside_probe_gbs() const noexcept { return moe_pool_.mtp_outside_probe_gbs(); }
+    int    w127b_mtp_experts_resident() const noexcept { return moe_pool_.mtp_experts_resident(); }
+    int    w127b_mtp_experts_total() const noexcept { return moe_pool_.mtp_experts_total(); }
+    bool   n48_router_trace_active() const noexcept { return n48_router_trace_.active(); }
     // Wave-123 F (Astra 6.3 High Rank C): NEFON_B4_SPILLED_VERIFY_GRAPH telemetry for /api/stats.
     bool w123_b4_spilled_verify_graph_enabled() const noexcept { return w123_b4_spilled_verify_graph_; }
     bool w125_b4_sb_per_row_decensor_enabled() const noexcept { return b4_sb_per_row_decensor_enabled_; }
@@ -2965,7 +2990,8 @@ public:
     }
     // Wave-123 F: full eligibility (fail closed) for capturing/replaying THIS step's batch graph on the
     // W49A spilled tier. Pure host-side query over engine state + h_batch_pkt_; no GPU work, no sync.
-    hf::nemochonk::w123::B4SpillGraphEligibility w123_b4_spilled_graph_eligibility(int M, bool dsa_sparse_mode) const noexcept;
+    hf::nemochonk::w123::B4SpillGraphEligibility w123_b4_spilled_graph_eligibility(
+        int M, bool dsa_sparse_mode, bool check_local_scan_only = false) const noexcept;
     // Wave-120 C: times the legacy solo re-arm hook was refused inside a W49A batch-slot prefill.
     uint64_t w120_rearm_hook_suppressed() const noexcept {
         return w120_rearm_hook_suppressed_.load(std::memory_order_relaxed);
@@ -4845,7 +4871,7 @@ private:
     BatchMtpDraftCtrl* h_batch_mtp_ctrl_ = nullptr; // pinned
     float* d_batch_ban_saved_ = nullptr;          // [MAX_BATCH_SPEC_M][2] banned logits kept for logprobs
     float* d_batch_lp_raw_logits_ = nullptr;      // lazily allocated unbiased logits for logprobs with user bias
-    // Allocated outside arena_ ONLY when max_batch_slots_ * (batch_mtp_max_k_ + 1) > verify_buf_rows_.
+    // Allocated outside arena_ ONLY when batch_mtp_max_spec_m_ > verify_buf_rows_.
     float* d_batch_verify_logits_ = nullptr;
     float* d_batch_verify_hiddens_ = nullptr;
     float* d_batch_argmax_stage_vals_ = nullptr;
@@ -5343,6 +5369,11 @@ private:
     // the live scan length instead of the physical slot cap to the stream-index partitioner.
     bool                  b4_local_topk_reuse_ = false;
     bool                  b4_active_len_grid_  = false;
+    bool b4_pkt_indexer_enabled_ = false;
+    int b4_pkt_partitions_ = 0; // scoped to forward_batch_verify, zero selects legacy
+    std::atomic<uint64_t> b4_pkt_indexer_calls_{0};
+    std::atomic<uint64_t> b4_pkt_indexer_fallbacks_{0};
+    std::atomic<uint64_t> b4_pkt_indexer_perm_collapsed_{0};
     int                   b4_pcie_min_ctas_ = 0;
     bool                  b4_graph_bias_fix_ = false;
     hf::nemochonk::w123::B4TopkStashRecord v4_m2_stash_pkt_{};
@@ -5686,6 +5717,20 @@ private:
     void w125_b4_box64_push_ctrl(bool force) noexcept;
     void w125_b4_box64_host_build(int slot, size_t slot_row_base, int start_tok, int end_tok) noexcept;
     void w125_b4_box64_poll_dev_stats() noexcept;
+    // Wave-127B: Zero-TTM-Cliff 512/512 MTP residency + N48 Stage-0 router trace helpers.
+    void init_w127b_n48_router_trace();
+    void init_w127b_mtp_outside_arena();
+    void maybe_record_n48_router_logits(
+        const float* d_logits,
+        int M,
+        int E,
+        int layer_idx,
+        uint32_t root_row_mask,
+        bool force_draft) noexcept;
+    hf::nemochonk::w127b::MtpOutsideArenaResult w127b_mtp_outside_res_{};
+    hf::nemochonk::w127b::N48RouterTraceWriter  n48_router_trace_;
+    uint64_t                                    n48_router_trace_step_id_ = 0;
+    std::vector<float>                          n48_router_trace_host_buf_;
     bool w125_b4_box64_try_pruned_scan(const float* iq_sb, const float* iw_sb, const uint8_t* slot_idx_ptr,
                                        float* d_scores_scratch, size_t scores_buf_bytes,
                                        int32_t* topk_sb, int32_t* cnt_sb, const int32_t* d_past_len_sb,
@@ -5932,6 +5977,10 @@ private:
         return hf::nemochonk::w126a::compute_root_row_mask_from_row_k(h_batch_pkt_->row_k_idx, M);
     }
     // ---- Wave-126A: adaptive K=3 (M=16) & batched sparse MTP drafting (default OFF) ----
+    bool ragged_k4_ = false;
+    float ragged_hi_ = 0.88f, ragged_mid_ = 0.78f, ragged_lo_ = 0.35f;
+    w127a::History ragged_history_[MAX_BATCH_SLOTS]{};
+    std::atomic<uint64_t> ragged_k4_slots_{0}, ragged_k1_slots_{0}, ragged_trims_{0};
     bool      b4_mtp_adaptive_k3_enabled_ = false;
     float     b4_mtp_k3_prob_tau_ = hf::nemochonk::w126a::kDefaultK3ProbTau;
     uint64_t  b4_mtp_k3_slots_promoted_ = 0;
@@ -5974,6 +6023,9 @@ private:
     hf::nemochonk::w125b::B4HardRows b4_compact_step_hard_rows_{};
     hf::nemochonk::w125b::B4PktLayout* d_b4_pkt_layout_ = nullptr;
     int32_t* d_b4_hard_rows_ = nullptr;
+    int32_t* d_mtp_dig_batch_pos_ = nullptr;
+    bool b4_kv_stash_all_m_ = false;
+    bool b4_verify_key_slim_ = false;
     bool b4_kv_stash_mixed_ = false;
     int       active_v4_pair_eff_k_micro_ = 1;               // eff_k_micro of the pair loop in progress (W125-B2 trigger)
     // Saved originals of every row-position-indexed pointer swapped during a compacted pair (RAII-style).

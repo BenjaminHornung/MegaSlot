@@ -529,6 +529,7 @@ static void test_settings_and_source_audits(const std::string& nefon_root) {
 
         // Telemetry keys in /api/stats -> batch_unlock.
         for (const char* k : {
+                 "\"b4_kv_stash_all_m_enabled\"",
                  "\"b4_mtp_adaptive_k3_enabled\"",
                  "\"b4_mtp_k3_slots_promoted\"",
                  "\"b4_mtp_k3_slots_held_k2\"",

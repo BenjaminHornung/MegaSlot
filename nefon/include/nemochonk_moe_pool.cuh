@@ -4,6 +4,7 @@
 #include "mslot_arena_cache.hpp"
 #include "nemochonk_opdiag_shadow.hpp"
 #include "nemochonk_quant.cuh"
+#include "nemochonk_w127_b_mtp512_n48_trace.hpp"
 #include "pure_lru.cuh"
 #include "safetensors_loader.hpp"
 
@@ -44,6 +45,12 @@ struct MoeCacheStats {
     int total_experts      = 0;
     int vram_slots         = 0;
     int ram_experts        = 0;
+    // Wave-127B: outside-arena 512/512 MTP residency telemetry
+    bool   mtp_outside_arena_active = false;
+    size_t mtp_outside_arena_bytes  = 0;
+    double mtp_outside_probe_gbs    = 0.0;
+    int    mtp_experts_resident     = 0;
+    int    mtp_experts_total        = 0;
 };
 
 // Three-Tier Native MXFP4 MoE Expert Pool for NemoChonk (Mistral-5):
@@ -499,6 +506,20 @@ public:
     bool is_mslot_eligible_exl3() const noexcept {
         return exl3_mode_ && (full_vram_exl3_ || trunk_full_vram_exl3_);
     }
+    // Wave-127B: Zero-TTM-Cliff 512/512 outside-arena MTP cold-expert promotion.
+    // Call ONLY after arena_.freeze(), .mslot export, and all other outside-arena allocations.
+    // Populates full 64-bit device pointers in Exl3MoeExpertDev (never 32-bit arena offsets)
+    // and rolls back immediately if the post-alloc free floor or D2D bandwidth probe fails.
+    w127b::MtpOutsideArenaResult promote_cold_mtp_outside_arena(
+        const SafetensorsLoader* st,
+        const w127b::MtpOutsideArenaConfig& cfg,
+        const void* arena_base = nullptr,
+        size_t arena_bytes = 0) noexcept;
+    bool   mtp_outside_arena_active() const noexcept { return d_mtp_outside_slab_ != nullptr; }
+    size_t mtp_outside_arena_bytes() const noexcept { return mtp_outside_slab_bytes_; }
+    double mtp_outside_probe_gbs() const noexcept { return mtp_outside_probe_gbs_; }
+    int    mtp_experts_resident() const noexcept;
+    int    mtp_experts_total() const noexcept;
     bool export_exl3_mslot_meta(
         const void* arena_base,
         uint64_t arena_capacity,
@@ -918,6 +939,10 @@ private:
     int32_t* d_exl3_tok_idx_ = nullptr;
     float* d_exl3_tok_w_ = nullptr;
     uint8_t* d_exl3_stage_ = nullptr;
+    // Wave-127B: outside-arena cold-MTP expert slab (nullptr / 0 B when disabled).
+    uint8_t* d_mtp_outside_slab_ = nullptr;
+    size_t   mtp_outside_slab_bytes_ = 0;
+    double   mtp_outside_probe_gbs_ = 0.0;
 
     uint8_t* h_exl3_stage_ = nullptr;
     int32_t* h_exl3_tok_idx_ = nullptr;

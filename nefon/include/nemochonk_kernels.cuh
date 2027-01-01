@@ -1420,6 +1420,13 @@ void launch_dsa_idx_score_topk_stream_bf16(
     int sid_prune_tile0 = 0,
     const DsaIdxSlabSource* slab_src = nullptr);
 
+// INT4 H4 D128 only. P is the validated full-packet partition count.
+void launch_dsa_idx_score_topk_stream_dpos_pkt(
+    const float* iq, const float* iw, const uint8_t* cache, float* scores,
+    int32_t* indices, int32_t* counts, const int32_t* d_slot_phys_base,
+    const int32_t* d_row_last_pos, size_t idx_row_bytes, int M, int topk,
+    int P, bool vram, cudaStream_t stream);
+
 void launch_dsa_idx_score_topk_stream_dpos(
     const float* iq,
     const float* iw_scaled,
@@ -1789,11 +1796,11 @@ void launch_dsa_kv_stash_gather(
     int M, int topk_cap,
     cudaStream_t stream);
 
-// True iff launch_dsa_sparse_mqa_k4v2_dpos(eden_unbiased=true, no logm, no LSE) would launch the base
+// Unless allow_all_m forces the base stash path for 1..16 rows, match the base
 // dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel for (M, n_heads, mqa_splits) -- i.e. NOT the M<=8 par
 // kernel, NOT the h32 WMMA split kernel, NOT the M>=16 WMMA FA2 kernel. The stash launcher only
 // exists for the base kernel, so the engine must consult this before using the stash.
-bool dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(int M, int n_heads, int mqa_splits);
+bool dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(int M, int n_heads, int mqa_splits, bool allow_all_m = false);
 
 // dsa_sparse_mqa_k4v2_eden_d256_kvstash_kernel: a byte-for-byte copy of the base kvreuse kernel
 // (FAST_EXP2 / TRACK_STR_TOP8 folded to false) whose only difference is the KV byte source: each selected
@@ -1815,7 +1822,7 @@ void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
     const int32_t* d_row_lens,
     const int32_t* d_prefix_lens,
     const int32_t* d_slot_phys_base,
-    int kv_row_cap, const int32_t* d_row_map = nullptr);
+    int kv_row_cap, const int32_t* d_row_map = nullptr, bool allow_all_m = false);
 
 // ---- Wave-125-B1: V4 m=2..k active-row compaction control (single thread, graph-safe) ----
 // B4PktLayout / B4HardRows / B4PktRowArrayDesc: see nemochonk_w125_b_specdepth_kvstash.hpp (pure C++20).

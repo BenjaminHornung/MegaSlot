@@ -16,11 +16,14 @@ int main() {
         assert(names.insert(s.name).second);
         const std::string_view name = s.name;
         if (name == "NEFON_B4_COMPACT_PKT_DRIVEN" || name == "NEFON_B4_KV_STASH_MIXED" ||
+            name == "NEFON_B4_KV_STASH_ALL_M" || name == "NEFON_B4_VERIFY_KEY_SLIM" ||
             name == "NEFON_B4_GRAPH_CACHE_512") assert(std::string_view(s.default_value) == "0");
     }
     assert(names.count("NEFON_B4_COMPACT_PKT_DRIVEN") && names.count("NEFON_B4_KV_STASH_MIXED") &&
            names.count("NEFON_B4_GRAPH_CACHE_512"));
     const auto sig = hf::any_order::parse_signature("b4_compaction_build_kernel(unsigned char const*, unsigned char*, int, int, hf::nemochonk::w125b::B4PktLayout const*, int const*, int*, int*)");
+    assert(names.count("NEFON_B4_KV_STASH_ALL_M") && names.count("NEFON_B4_VERIFY_KEY_SLIM"));
+    std::printf("Registry: %zu unique names, no duplicates\n", names.size());
     assert(!sig.opaque && sig.args.size() == 8);
 
     // Reuse a graph across alternating equal-width hard sets. The next launch must read fresh rows.

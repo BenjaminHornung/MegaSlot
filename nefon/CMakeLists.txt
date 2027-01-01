@@ -3047,6 +3047,14 @@ if(BUILD_TESTING)
         target_link_options(test_w126_a_router_m16_mtp_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w126_a_router_m16_mtp_cpu COMMAND test_w126_a_router_m16_mtp_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
+        add_executable(test_w127_a_ragged_k4_cpu tests/test_w127_a_ragged_k4_cpu.cpp)
+        target_include_directories(test_w127_a_ragged_k4_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w127_a_ragged_k4_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w127_a_ragged_k4_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w127_a_ragged_k4_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w127_a_ragged_k4_cpu COMMAND test_w127_a_ragged_k4_cpu)
+
         add_executable(test_w126_b_graph_kvstash_box64_cpu tests/test_w126_b_graph_kvstash_box64_cpu.cpp)
         target_include_directories(test_w126_b_graph_kvstash_box64_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
         target_compile_features(test_w126_b_graph_kvstash_box64_cpu PRIVATE cxx_std_20)
@@ -3054,6 +3062,30 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w126_b_graph_kvstash_box64_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w126_b_graph_kvstash_box64_cpu COMMAND test_w126_b_graph_kvstash_box64_cpu)
+
+        add_executable(test_w126b_allm_kvstash_slimkey_cpu tests/test_w126b_allm_kvstash_slimkey_cpu.cpp)
+        target_include_directories(test_w126b_allm_kvstash_slimkey_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w126b_allm_kvstash_slimkey_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w126b_allm_kvstash_slimkey_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w126b_allm_kvstash_slimkey_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w126b_allm_kvstash_slimkey_cpu COMMAND test_w126b_allm_kvstash_slimkey_cpu)
+
+        add_executable(test_w127_b_mtp512_n48_trace_cpu tests/test_w127_b_mtp512_n48_trace_cpu.cpp)
+        target_include_directories(test_w127_b_mtp512_n48_trace_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w127_b_mtp512_n48_trace_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w127_b_mtp512_n48_trace_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w127_b_mtp512_n48_trace_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w127_b_mtp512_n48_trace_cpu COMMAND test_w127_b_mtp512_n48_trace_cpu)
+
+        add_executable(test_w128_a_pkt_indexer_cpu tests/test_w128_a_pkt_indexer_cpu.cpp)
+        target_include_directories(test_w128_a_pkt_indexer_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w128_a_pkt_indexer_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w128_a_pkt_indexer_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w128_a_pkt_indexer_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w128_a_pkt_indexer_cpu COMMAND test_w128_a_pkt_indexer_cpu)
     endif()
 
     # CPU-only: Wave-125-A NEFON_B4_VRAM_BOX64_INDEX (default OFF) -- 17 MiB Box64 in XTX VRAM for the

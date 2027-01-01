@@ -5897,8 +5897,35 @@ bool NemoChonkMoePool::layer_populated_for_topk(int layer_idx, int top_k) const 
     return false;
 }
 
+int NemoChonkMoePool::mtp_experts_resident() const noexcept {
+    if (cfg_.num_moe_layers <= 0 || layers_.size() <= static_cast<size_t>(cfg_.num_moe_layers)) {
+        return 0;
+    }
+    int n = 0;
+    for (size_t l = static_cast<size_t>(cfg_.num_moe_layers); l < layers_.size(); ++l) {
+        n += layers_[l].num_vram_slots;
+    }
+    return n;
+}
+
+int NemoChonkMoePool::mtp_experts_total() const noexcept {
+    if (cfg_.num_moe_layers <= 0 || layers_.size() <= static_cast<size_t>(cfg_.num_moe_layers)) {
+        return 0;
+    }
+    int n = 0;
+    for (size_t l = static_cast<size_t>(cfg_.num_moe_layers); l < layers_.size(); ++l) {
+        n += layers_[l].num_experts;
+    }
+    return n;
+}
+
 MoeCacheStats NemoChonkMoePool::stats() const {
     MoeCacheStats s = stats_;
+    s.mtp_outside_arena_active = (d_mtp_outside_slab_ != nullptr);
+    s.mtp_outside_arena_bytes  = mtp_outside_slab_bytes_;
+    s.mtp_outside_probe_gbs    = mtp_outside_probe_gbs_;
+    s.mtp_experts_resident     = mtp_experts_resident();
+    s.mtp_experts_total        = mtp_experts_total();
     if (d_psr_reranks_ != nullptr) {
         uint64_t dev_reranks = 0;
         if (cudaMemcpy(&dev_reranks, d_psr_reranks_, sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
@@ -6693,6 +6720,12 @@ void NemoChonkMoePool::release() {
     d_exl3_tok_idx_ = nullptr;
     d_exl3_tok_w_ = nullptr;
     d_exl3_stage_ = nullptr;
+    if (d_mtp_outside_slab_) {
+        (void)cudaFree(d_mtp_outside_slab_);
+        d_mtp_outside_slab_ = nullptr;
+    }
+    mtp_outside_slab_bytes_ = 0;
+    mtp_outside_probe_gbs_ = 0.0;
     exl3_stage_busy_ = false;
     exl3_tok_h2d_recorded_ = false;
     exl3_m1_topk_ids_ptr_ = nullptr;
@@ -6853,6 +6886,510 @@ bool NemoChonkMoePool::enable_exl3_resident_only() noexcept {
     }
     exl3_resident_only_ = true;
     return true;
+}
+
+w127b::MtpOutsideArenaResult NemoChonkMoePool::promote_cold_mtp_outside_arena(
+    const SafetensorsLoader* st,
+    const w127b::MtpOutsideArenaConfig& cfg,
+    const void* arena_base,
+    size_t arena_bytes) noexcept
+{
+    w127b::MtpOutsideArenaResult res{};
+    res.mtp_experts_resident = mtp_experts_resident();
+    res.mtp_experts_total = mtp_experts_total();
+
+    if (!cfg.enabled) {
+        res.decision = w127b::MtpOutsideDecision::Disabled;
+        return res;
+    }
+    if (!exl3_mode_ || layers_.empty() || cfg_.num_moe_layers <= 0 ||
+        layers_.size() <= static_cast<size_t>(cfg_.num_moe_layers) ||
+        d_exl3_expert_table_ == nullptr || d_expert_to_slot_ == nullptr) {
+        res.decision = w127b::MtpOutsideDecision::TrunkNotFull;
+        return res;
+    }
+    if (d_mtp_outside_slab_ != nullptr) {
+        res.active = true;
+        res.decision = w127b::MtpOutsideDecision::Eligible;
+        res.allocated_bytes = mtp_outside_slab_bytes_;
+        res.allocated_mib = double(mtp_outside_slab_bytes_) / (1024.0 * 1024.0);
+        res.probe_gbs = mtp_outside_probe_gbs_;
+        return res;
+    }
+
+    // Verify trunk is physically 100% VRAM-resident.
+    bool trunk_ok = trunk_full_vram_exl3_;
+    for (int l = 0; l < cfg_.num_moe_layers && trunk_ok; ++l) {
+        const auto& ld = layers_[static_cast<size_t>(l)];
+        if (ld.num_vram_slots < ld.num_experts) trunk_ok = false;
+    }
+
+    struct ColdEntry {
+        int l = 0;
+        int e = 0;
+        const void* w1_trellis_raw = nullptr;
+        const void* w1_suh_raw = nullptr;
+        const void* w1_svh_raw = nullptr;
+        std::string w1_suh_dtype;
+        std::string w1_svh_dtype;
+        const void* w2_trellis_raw = nullptr;
+        const void* w2_suh_raw = nullptr;
+        const void* w2_svh_raw = nullptr;
+        std::string w2_suh_dtype;
+        std::string w2_svh_dtype;
+        size_t slab_off = 0;
+    };
+
+    std::vector<ColdEntry> cold_entries;
+    size_t need_bytes = 0;
+    size_t max_exp_bytes = 0;
+    const int L = cfg_.moe_latent_dim;
+    for (size_t l = static_cast<size_t>(cfg_.num_moe_layers); l < layers_.size(); ++l) {
+        const auto& ld = layers_[l];
+        for (int e = 0; e < ld.num_experts; ++e) {
+            const auto& ex = ld.exl3_experts[static_cast<size_t>(e)];
+            if (ex.in_vram) continue;
+            ColdEntry ce{};
+            ce.l = static_cast<int>(l);
+            ce.e = e;
+            ce.w1_trellis_raw = ex.w1_trellis_raw;
+            ce.w1_suh_raw = ex.w1_suh_raw;
+            ce.w1_svh_raw = ex.w1_svh_raw;
+            ce.w1_suh_dtype = ex.w1_suh_dtype;
+            ce.w1_svh_dtype = ex.w1_svh_dtype;
+            ce.w2_trellis_raw = ex.w2_trellis_raw;
+            ce.w2_suh_raw = ex.w2_suh_raw;
+            ce.w2_svh_raw = ex.w2_svh_raw;
+            ce.w2_suh_dtype = ex.w2_suh_dtype;
+            ce.w2_svh_dtype = ex.w2_svh_dtype;
+            ce.slab_off = need_bytes;
+            const size_t aligned_b = align256(ex.vram_bytes);
+            if (aligned_b == 0) {
+                res.decision = w127b::MtpOutsideDecision::ZeroBytes;
+                return res;
+            }
+            need_bytes += aligned_b;
+            max_exp_bytes = std::max(max_exp_bytes, ex.vram_bytes);
+            cold_entries.push_back(std::move(ce));
+        }
+    }
+
+    size_t free_before = 0;
+    size_t total_before = 0;
+    if (cudaMemGetInfo(&free_before, &total_before) != cudaSuccess) {
+        (void)cudaGetLastError();
+        res.decision = w127b::MtpOutsideDecision::InsufficientFreeFloor;
+        return res;
+    }
+    res.free_before_mib = double(free_before) / (1024.0 * 1024.0);
+    res.free_after_mib = res.free_before_mib;
+
+    const w127b::MtpOutsideDecision pre_dec = w127b::evaluate_mtp_outside_precheck(
+        cfg, trunk_ok, static_cast<int>(cold_entries.size()), need_bytes, free_before);
+    res.decision = pre_dec;
+    if (pre_dec != w127b::MtpOutsideDecision::Eligible) {
+        if (pre_dec == w127b::MtpOutsideDecision::InsufficientFreeFloor) {
+            std::fprintf(stderr,
+                "[nemochonk][WARN] W127-B MTP outside-arena skipped (%s): free=%.1f MiB need=%.2f MiB min_free_floor=%zu MiB (keeping %d/%d MTP resident)\n",
+                w127b::mtp_outside_decision_name(pre_dec),
+                res.free_before_mib,
+                double(need_bytes) / (1024.0 * 1024.0),
+                cfg.min_free_mib,
+                res.mtp_experts_resident,
+                res.mtp_experts_total);
+            std::fflush(stderr);
+        }
+        return res;
+    }
+
+    // Resolve host pointers from SafetensorsLoader if cold MTP entries came from a warm .mslot boot.
+    try {
+        std::string mtp_pfx;
+        bool mtp_pt_split = false;
+        bool mtp_pfx_resolved = false;
+        for (auto& ce : cold_entries) {
+            const bool have_raw =
+                (ce.w1_trellis_raw != nullptr && ce.w1_suh_raw != nullptr && ce.w1_svh_raw != nullptr &&
+                 ce.w2_trellis_raw != nullptr && ce.w2_suh_raw != nullptr && ce.w2_svh_raw != nullptr);
+            if (have_raw) continue;
+            if (st == nullptr || ce.l != cfg_.num_moe_layers) {
+                res.decision = w127b::MtpOutsideDecision::SafetensorsMissing;
+                return res;
+            }
+            if (!mtp_pfx_resolved) {
+                if (st->has_tensor("model.mtp_layers.0.ffn.experts.w1_experts.0.trellis")) {
+                    mtp_pfx = "model.mtp_layers.0.ffn.experts.";
+                    mtp_pt_split = true;
+                    mtp_pfx_resolved = true;
+                } else if (st->has_tensor("mtp_layers.0.feed_forward.experts.0.w1.trellis")) {
+                    mtp_pfx = "mtp_layers.0.feed_forward.experts.";
+                    mtp_pt_split = false;
+                    mtp_pfx_resolved = true;
+                } else if (st->has_tensor("mtp_layers.0.experts.0.w1.trellis")) {
+                    mtp_pfx = "mtp_layers.0.experts.";
+                    mtp_pt_split = false;
+                    mtp_pfx_resolved = true;
+                } else {
+                    res.decision = w127b::MtpOutsideDecision::SafetensorsMissing;
+                    return res;
+                }
+            }
+            const auto& ld = layers_[static_cast<size_t>(ce.l)];
+            const auto& ex = ld.exl3_experts[static_cast<size_t>(ce.e)];
+            const std::string w1_pfx = mtp_pt_split
+                ? (mtp_pfx + "w1_experts." + std::to_string(ce.e))
+                : (mtp_pfx + std::to_string(ce.e) + ".w1");
+            const std::string w2_pfx = mtp_pt_split
+                ? (mtp_pfx + "w2_experts." + std::to_string(ce.e))
+                : (mtp_pfx + std::to_string(ce.e) + ".w2");
+            const std::string w1_tk = w1_pfx + ".trellis";
+            const std::string w2_tk = w2_pfx + ".trellis";
+            if (!st->has_tensor(w1_tk) || !st->has_tensor(w1_pfx + ".suh") || !st->has_tensor(w1_pfx + ".svh") ||
+                !st->has_tensor(w2_tk) || !st->has_tensor(w2_pfx + ".suh") || !st->has_tensor(w2_pfx + ".svh")) {
+                res.decision = w127b::MtpOutsideDecision::SafetensorsMissing;
+                return res;
+            }
+            const auto& t1 = st->get_info(w1_tk);
+            const auto& t2 = st->get_info(w2_tk);
+            if (t1.shape.size() != 3 || t1.shape[0] != L / 16 || t1.shape[1] != ld.ff_dim / 16 ||
+                hf::exl3_code_from_tile_u16(static_cast<int>(t1.shape[2])) != ex.w1_bits ||
+                t1.nbytes < ex.w1_trellis_bytes ||
+                t2.shape.size() != 3 || t2.shape[0] != ld.ff_dim / 16 || t2.shape[1] != L / 16 ||
+                hf::exl3_code_from_tile_u16(static_cast<int>(t2.shape[2])) != ex.w2_bits ||
+                t2.nbytes < ex.w2_trellis_bytes) {
+                res.decision = w127b::MtpOutsideDecision::SafetensorsMissing;
+                return res;
+            }
+            ce.w1_trellis_raw = st->raw_ptr(w1_tk);
+            ce.w1_suh_raw = st->raw_ptr(w1_pfx + ".suh");
+            ce.w1_svh_raw = st->raw_ptr(w1_pfx + ".svh");
+            ce.w1_suh_dtype = st->get_info(w1_pfx + ".suh").dtype;
+            ce.w1_svh_dtype = st->get_info(w1_pfx + ".svh").dtype;
+            ce.w2_trellis_raw = st->raw_ptr(w2_tk);
+            ce.w2_suh_raw = st->raw_ptr(w2_pfx + ".suh");
+            ce.w2_svh_raw = st->raw_ptr(w2_pfx + ".svh");
+            ce.w2_suh_dtype = st->get_info(w2_pfx + ".suh").dtype;
+            ce.w2_svh_dtype = st->get_info(w2_pfx + ".svh").dtype;
+        }
+    } catch (...) {
+        res.decision = w127b::MtpOutsideDecision::SafetensorsMissing;
+        return res;
+    }
+
+    res.attempted = true;
+    uint8_t* d_slab = nullptr;
+    if (cudaMalloc(&d_slab, need_bytes) != cudaSuccess || d_slab == nullptr) {
+        (void)cudaGetLastError();
+        res.decision = w127b::MtpOutsideDecision::AllocFailed;
+        std::fprintf(stderr,
+            "[nemochonk][WARN] W127-B MTP outside-arena cudaMalloc(%.2f MiB) failed; keeping %d/%d MTP resident\n",
+            double(need_bytes) / (1024.0 * 1024.0),
+            res.mtp_experts_resident, res.mtp_experts_total);
+        std::fflush(stderr);
+        return res;
+    }
+
+    struct ProbeGuard {
+        uint8_t* slab = nullptr;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t ev0 = nullptr;
+        cudaEvent_t ev1 = nullptr;
+        bool committed = false;
+        ~ProbeGuard() {
+            if (stream) (void)cudaStreamSynchronize(stream);
+            if (ev0) (void)cudaEventDestroy(ev0);
+            if (ev1) (void)cudaEventDestroy(ev1);
+            if (stream) (void)cudaStreamDestroy(stream);
+            if (!committed && slab) (void)cudaFree(slab);
+        }
+    } guard{d_slab, nullptr, nullptr, nullptr, false};
+
+    if (cudaStreamCreateWithFlags(&guard.stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreate(&guard.ev0) != cudaSuccess ||
+        cudaEventCreate(&guard.ev1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        res.rolled_back = true;
+        res.decision = w127b::MtpOutsideDecision::AllocFailed;
+        return res;
+    }
+
+    // Touch all pages so ROCm/TTM commits physical backing before free-VRAM & bandwidth checks.
+    if (cudaMemsetAsync(d_slab, 0, need_bytes, guard.stream) != cudaSuccess ||
+        cudaStreamSynchronize(guard.stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        res.rolled_back = true;
+        res.decision = w127b::MtpOutsideDecision::AllocFailed;
+        return res;
+    }
+
+    size_t free_after = 0;
+    size_t total_after = 0;
+    if (cudaMemGetInfo(&free_after, &total_after) != cudaSuccess) {
+        (void)cudaGetLastError();
+        res.rolled_back = true;
+        res.decision = w127b::MtpOutsideDecision::PostAllocBelowFreeFloor;
+        return res;
+    }
+    res.free_after_mib = double(free_after) / (1024.0 * 1024.0);
+
+    // One-way GDDR6 D2D bandwidth probe across start -> end of the newly allocated slab.
+    double measured_gbs = 0.0;
+    const size_t probe_chunk = w127b::compute_probe_chunk_bytes(need_bytes, cfg.max_probe_bytes);
+    if (probe_chunk > 0) {
+        uint8_t* const probe_src = d_slab;
+        uint8_t* const probe_dst = d_slab + (need_bytes - probe_chunk);
+        bool probe_ok =
+            (cudaMemcpyAsync(probe_dst, probe_src, probe_chunk, cudaMemcpyDeviceToDevice, guard.stream) == cudaSuccess) &&
+            (cudaStreamSynchronize(guard.stream) == cudaSuccess);
+        if (probe_ok) {
+            const auto t0 = std::chrono::steady_clock::now();
+            probe_ok = (cudaEventRecord(guard.ev0, guard.stream) == cudaSuccess);
+            for (int it = 0; it < w127b::kMtpOutsideProbeIters && probe_ok; ++it) {
+                probe_ok = (cudaMemcpyAsync(
+                    probe_dst, probe_src, probe_chunk, cudaMemcpyDeviceToDevice, guard.stream) == cudaSuccess);
+            }
+            if (probe_ok) {
+                probe_ok =
+                    (cudaEventRecord(guard.ev1, guard.stream) == cudaSuccess) &&
+                    (cudaEventSynchronize(guard.ev1) == cudaSuccess);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            if (probe_ok) {
+                float elapsed_ms = 0.0f;
+                if (cudaEventElapsedTime(&elapsed_ms, guard.ev0, guard.ev1) != cudaSuccess ||
+                    !(elapsed_ms > 0.0f)) {
+                    (void)cudaGetLastError();
+                    elapsed_ms = static_cast<float>(
+                        std::chrono::duration<double, std::milli>(t1 - t0).count());
+                }
+                measured_gbs = w127b::compute_one_way_gbs(
+                    probe_chunk, w127b::kMtpOutsideProbeIters, static_cast<double>(elapsed_ms));
+            } else {
+                (void)cudaGetLastError();
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    res.probe_gbs = measured_gbs;
+
+    const w127b::MtpOutsideDecision post_dec =
+        w127b::evaluate_mtp_outside_post_alloc(cfg, free_after, measured_gbs);
+    res.decision = post_dec;
+    if (post_dec != w127b::MtpOutsideDecision::Eligible) {
+        res.rolled_back = true;
+        std::fprintf(stderr,
+            "[nemochonk][WARN] W127-B MTP outside-arena rollback (TTM guard): reason=%s "
+            "free_before=%.1f MiB free_after=%.1f MiB floor=%zu MiB slab=%.2f MiB probe=%.1f GB/s (min=%.1f GB/s) — keeping %d/%d MTP resident\n",
+            w127b::mtp_outside_decision_name(post_dec),
+            res.free_before_mib,
+            res.free_after_mib,
+            cfg.min_free_mib,
+            double(need_bytes) / (1024.0 * 1024.0),
+            measured_gbs,
+            cfg.probe_min_gbs,
+            res.mtp_experts_resident,
+            res.mtp_experts_total);
+        std::fflush(stderr);
+        return res;
+    }
+
+    // Verify 64-bit address safety and upload all cold MTP experts into d_slab.
+    const uintptr_t arena_u = reinterpret_cast<uintptr_t>(arena_base);
+    const uintptr_t slab_u = reinterpret_cast<uintptr_t>(d_slab);
+    std::vector<uint8_t> host_stage;
+    try {
+        host_stage.resize(max_exp_bytes);
+    } catch (...) {
+        res.rolled_back = true;
+        res.decision = w127b::MtpOutsideDecision::AllocFailed;
+        return res;
+    }
+
+    struct PendingExpert {
+        int l = 0;
+        int e = 0;
+        hf::Exl3Linear w1_gpu{};
+        hf::Exl3Linear w2_gpu{};
+    };
+    std::vector<PendingExpert> pending;
+    pending.reserve(cold_entries.size());
+
+    for (const auto& ce : cold_entries) {
+        const auto& ld = layers_[static_cast<size_t>(ce.l)];
+        const auto& ex = ld.exl3_experts[static_cast<size_t>(ce.e)];
+        const int FF_l = ld.ff_dim;
+        const Exl3ExpertOffsets offs = compute_exl3_expert_offsets(
+            ex.w1_trellis_bytes, ex.w2_trellis_bytes, L, FF_l);
+        if (ce.slab_off > need_bytes || ex.vram_bytes > need_bytes - ce.slab_off) {
+            res.rolled_back = true;
+            res.decision = w127b::MtpOutsideDecision::AllocFailed;
+            return res;
+        }
+        uint8_t* const dst_gpu = d_slab + ce.slab_off;
+        const uintptr_t dst_u = reinterpret_cast<uintptr_t>(dst_gpu);
+        const w127b::ExpertSubSpan spans[6] = {
+            {dst_u + offs.off_w1_t,   ex.w1_trellis_bytes,              256ULL},
+            {dst_u + offs.off_w1_suh, size_t(L) * sizeof(half),         2ULL},
+            {dst_u + offs.off_w1_svh, size_t(FF_l) * sizeof(half),      2ULL},
+            {dst_u + offs.off_w2_t,   ex.w2_trellis_bytes,              256ULL},
+            {dst_u + offs.off_w2_suh, size_t(FF_l) * sizeof(half),      2ULL},
+            {dst_u + offs.off_w2_svh, size_t(L) * sizeof(half),         2ULL},
+        };
+        if (!w127b::verify_outside_arena_expert_spans(arena_u, arena_bytes, slab_u, need_bytes, spans, 6)) {
+            res.rolled_back = true;
+            res.decision = w127b::MtpOutsideDecision::AllocFailed;
+            return res;
+        }
+
+        try {
+            nc_exl3_nblock_copy_trellis_host(host_stage.data() + offs.off_w1_t, ce.w1_trellis_raw,
+                                             ex.w1_trellis_bytes, L, FF_l, ex.w1_bits, "w1");
+            copy_scale_to_f16_host(ce.w1_suh_raw, ce.w1_suh_dtype, size_t(L),
+                                   reinterpret_cast<half*>(host_stage.data() + offs.off_w1_suh));
+            copy_scale_to_f16_host(ce.w1_svh_raw, ce.w1_svh_dtype, size_t(FF_l),
+                                   reinterpret_cast<half*>(host_stage.data() + offs.off_w1_svh));
+            nc_exl3_nblock_copy_trellis_host(host_stage.data() + offs.off_w2_t, ce.w2_trellis_raw,
+                                             ex.w2_trellis_bytes, FF_l, L, ex.w2_bits, "w2");
+            copy_scale_to_f16_host(ce.w2_suh_raw, ce.w2_suh_dtype, size_t(FF_l),
+                                   reinterpret_cast<half*>(host_stage.data() + offs.off_w2_suh));
+            copy_scale_to_f16_host(ce.w2_svh_raw, ce.w2_svh_dtype, size_t(L),
+                                   reinterpret_cast<half*>(host_stage.data() + offs.off_w2_svh));
+        } catch (...) {
+            res.rolled_back = true;
+            res.decision = w127b::MtpOutsideDecision::SafetensorsMissing;
+            return res;
+        }
+
+        if (cudaMemcpy(dst_gpu, host_stage.data(), ex.vram_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            res.rolled_back = true;
+            res.decision = w127b::MtpOutsideDecision::AllocFailed;
+            return res;
+        }
+
+        PendingExpert pe{};
+        pe.l = ce.l;
+        pe.e = ce.e;
+        pe.w1_gpu = hf::Exl3Linear{
+            reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w1_t),
+            reinterpret_cast<const half*>(dst_gpu + offs.off_w1_suh),
+            reinterpret_cast<const half*>(dst_gpu + offs.off_w1_svh),
+            L, FF_l, ex.w1_bits
+        };
+        pe.w2_gpu = hf::Exl3Linear{
+            reinterpret_cast<const uint16_t*>(dst_gpu + offs.off_w2_t),
+            reinterpret_cast<const half*>(dst_gpu + offs.off_w2_suh),
+            reinterpret_cast<const half*>(dst_gpu + offs.off_w2_svh),
+            FF_l, L, ex.w2_bits
+        };
+        pending.push_back(pe);
+    }
+
+    // Build updated GPU pointer table & residency mask rows for MTP layer(s) before committing.
+    const size_t mtp_l_begin = static_cast<size_t>(cfg_.num_moe_layers);
+    const size_t mtp_num_layers = layers_.size() - mtp_l_begin;
+    std::vector<Exl3MoeExpertDev> h_mtp_table(mtp_num_layers * static_cast<size_t>(max_num_experts_));
+    std::vector<int32_t> h_mtp_e2s(mtp_num_layers * static_cast<size_t>(max_num_experts_), -1);
+    for (size_t ml = 0; ml < mtp_num_layers; ++ml) {
+        const auto& ld = layers_[mtp_l_begin + ml];
+        for (int e = 0; e < ld.num_experts; ++e) {
+            const auto& ex = ld.exl3_experts[static_cast<size_t>(e)];
+            auto& dev = h_mtp_table[ml * static_cast<size_t>(max_num_experts_) + static_cast<size_t>(e)];
+            if (ex.in_vram) {
+                dev.w1_trellis = ex.w1_gpu.trellis;
+                dev.w1_suh     = ex.w1_gpu.suh;
+                dev.w1_svh     = ex.w1_gpu.svh;
+                dev.w2_trellis = ex.w2_gpu.trellis;
+                dev.w2_suh     = ex.w2_gpu.suh;
+                dev.w2_svh     = ex.w2_gpu.svh;
+                dev.w1_bits    = ex.w1_bits;
+                dev.w2_bits    = ex.w2_bits;
+                h_mtp_e2s[ml * static_cast<size_t>(max_num_experts_) + static_cast<size_t>(e)] =
+                    ld.expert_to_slot[static_cast<size_t>(e)];
+            }
+        }
+    }
+    for (const auto& pe : pending) {
+        const size_t ml = static_cast<size_t>(pe.l) - mtp_l_begin;
+        const size_t idx = ml * static_cast<size_t>(max_num_experts_) + static_cast<size_t>(pe.e);
+        auto& dev = h_mtp_table[idx];
+        dev.w1_trellis = pe.w1_gpu.trellis;
+        dev.w1_suh     = pe.w1_gpu.suh;
+        dev.w1_svh     = pe.w1_gpu.svh;
+        dev.w2_trellis = pe.w2_gpu.trellis;
+        dev.w2_suh     = pe.w2_gpu.suh;
+        dev.w2_svh     = pe.w2_gpu.svh;
+        dev.w1_bits    = pe.w1_gpu.bits;
+        dev.w2_bits    = pe.w2_gpu.bits;
+        h_mtp_e2s[idx] = pe.e;
+    }
+
+    const size_t table_off = mtp_l_begin * static_cast<size_t>(max_num_experts_);
+    if (cudaMemcpy(d_exl3_expert_table_ + table_off, h_mtp_table.data(),
+                   h_mtp_table.size() * sizeof(Exl3MoeExpertDev), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_expert_to_slot_ + table_off, h_mtp_e2s.data(),
+                   h_mtp_e2s.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
+        res.rolled_back = true;
+        res.decision = w127b::MtpOutsideDecision::AllocFailed;
+        return res;
+    }
+
+    // Commit CPU descriptors, ownership, and full-VRAM state.
+    for (const auto& pe : pending) {
+        auto& ld = layers_[static_cast<size_t>(pe.l)];
+        auto& ex = ld.exl3_experts[static_cast<size_t>(pe.e)];
+        ex.in_vram = true;
+        ex.w1_gpu = pe.w1_gpu;
+        ex.w2_gpu = pe.w2_gpu;
+        ld.expert_to_slot[static_cast<size_t>(pe.e)] = pe.e;
+        ++ld.num_vram_slots;
+        ld.exl3_w1_bits_mask |= hf::exl3_bits_mask_bit(ex.w1_bits);
+        ld.exl3_w2_bits_mask |= hf::exl3_bits_mask_bit(ex.w2_bits);
+    }
+
+    guard.committed = true;
+    d_mtp_outside_slab_ = d_slab;
+    mtp_outside_slab_bytes_ = need_bytes;
+    mtp_outside_probe_gbs_ = measured_gbs;
+    full_vram_exl3_ = true;
+    exl3_resident_only_ = false;
+    stats_.vram_bytes += need_bytes;
+    stats_.ram_bytes = 0;
+    stats_.vram_slots = stats_.total_experts;
+    stats_.ram_experts = 0;
+    if (opdiag_shadow_enabled_) {
+        try {
+            capture_opdiag_shadow_from_device();
+        } catch (...) {
+            // Non-fatal: MTP experts are already resident; shadow refresh is best-effort.
+        }
+    }
+    refresh_cached_stats();
+
+    res.active = true;
+    res.decision = w127b::MtpOutsideDecision::Eligible;
+    res.allocated_bytes = need_bytes;
+    res.allocated_mib = double(need_bytes) / (1024.0 * 1024.0);
+    res.promoted_experts = static_cast<int>(pending.size());
+    res.mtp_experts_resident = mtp_experts_resident();
+    res.mtp_experts_total = mtp_experts_total();
+
+    std::fprintf(stderr,
+        "[nemochonk] W127-B MTP %d/%d outside-arena ACTIVE: promoted=%d cold MTP experts "
+        "(%.2f MiB, probe=%.1f GB/s >= %.1f GB/s, free %.1f -> %.1f MiB >= %zu MiB floor) — 100%% VRAM residency, psr_reranks=0\n",
+        res.mtp_experts_resident,
+        res.mtp_experts_total,
+        res.promoted_experts,
+        res.allocated_mib,
+        res.probe_gbs,
+        cfg.probe_min_gbs,
+        res.free_before_mib,
+        res.free_after_mib,
+        cfg.min_free_mib);
+    std::fflush(stderr);
+    return res;
 }
 
 void NemoChonkMoePool::init(
@@ -9207,6 +9744,10 @@ bool NemoChonkMoePool::export_exl3_mslot_meta(
     mslot::MslotMoeMeta& out) const
 {
     out = {};
+    if (d_mtp_outside_slab_ != nullptr) {
+        // Outside-arena MTP pointers cannot be serialized as arena-relative .mslot offsets.
+        return false;
+    }
     if (!is_mslot_eligible_exl3() || arena_base == nullptr || moe_vram_base == nullptr ||
         stats_.total_experts <= 0 || stats_.vram_slots <= 0 || stats_.ram_experts < 0 ||
         stats_.vram_slots + stats_.ram_experts != stats_.total_experts ||

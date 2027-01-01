@@ -16,6 +16,20 @@
 
 namespace hf::nemochonk::w126a {
 
+// Each slot contributes one nonempty contiguous run. B distinct runs in the
+// packed low two slot bits prove every boundary, even with truncated IDs.
+constexpr bool prefix_key_covers_dk(bool prefix_only, uint32_t roots, uint64_t perm, int M, int B) noexcept {
+    if (!prefix_only || roots || B != 4 || M < B || M > 16) return false;
+    int runs = 0, prev = -1;
+    for (int r = 0; r < M; ++r, perm >>= 4) {
+        if (!(perm & 8u)) return false;
+        const int slot = int(perm & 3u);
+        runs += slot != prev;
+        prev = slot;
+    }
+    return runs == B;
+}
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -307,7 +321,10 @@ struct M16InvariantReport {
     if (in.verify_buf_rows < req_m && (!in.has_batch_verify_logits || !in.has_batch_verify_hiddens)) {
         return {false, "verify_logits_or_hiddens_short"};
     }
-    if (in.num_gdp_layers > 0 && in.batch_mtp_max_k >= 3 && in.gdp_delta_max_drafts < 12) {
+    // Ragged B=2 needs 2 roots + 8 drafts. B=3 and B=4 both need 12 drafts.
+    const int required_drafts = (in.batch_mtp_max_k == 4 && req_m == 10) ? 8 : 12;
+    if (in.num_gdp_layers > 0 && in.batch_mtp_max_k >= 3 && in.gdp_delta_max_drafts < required_drafts) {
+        if (required_drafts == 8) return {false, "gdp_delta_max_drafts_lt_8"};
         return {false, "gdp_delta_max_drafts_lt_12"};
     }
     if (in.v4_speed_enabled && in.v4_speed_row_cap < req_m) {

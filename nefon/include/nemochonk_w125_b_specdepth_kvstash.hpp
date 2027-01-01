@@ -30,6 +30,10 @@ namespace hf::nemochonk::w125b {
 
 // Mirrors NemoChonkEngine::MAX_BATCH_SPEC_M / MAX_BATCH_SLOTS (static_assert'd in the engine).
 inline constexpr int kMaxRows = 16;
+
+constexpr bool b4_stash_all_m_shape(int rows, int heads) noexcept {
+    return rows >= 1 && rows <= kMaxRows && heads > 0;
+}
 inline constexpr int kMaxSlots = 8;
 inline constexpr int kV4Pairs = 8;         // v4_nested::kNumL3Pairs
 inline constexpr int kKvRowBytes = 256;    // K4V2 (EDEN) row: 128 B K + 64 B V + scales
