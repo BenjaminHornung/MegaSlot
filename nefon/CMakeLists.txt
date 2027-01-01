@@ -2783,6 +2783,35 @@ if(BUILD_TESTING)
         target_link_libraries(test_w115_opus1_b4_spill_cpu PRIVATE Threads::Threads)
         add_test(NAME test_w115_opus1_b4_spill_cpu COMMAND test_w115_opus1_b4_spill_cpu)
     endif()
+    # CPU-only: Wave-117 Track A opt-in NEFON_B4_SPILL_GPU_IDX gate (W49A spilled B=4 GPU idx scan on the
+    # native pinned pool): 4 slots x pos 68,285 isolation vs real AVX-512 host indexer, stride-0 guard,
+    # default-OFF branch invariance, +0 B VRAM. ASan+UBSan.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w117_a_b4_gpu_idx_cpu tests/test_w117_a_b4_gpu_idx_cpu.cpp)
+        target_include_directories(test_w117_a_b4_gpu_idx_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w117_a_b4_gpu_idx_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w117_a_b4_gpu_idx_cpu PRIVATE -march=native -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w117_a_b4_gpu_idx_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w117_a_b4_gpu_idx_cpu PRIVATE Threads::Threads)
+        add_test(NAME test_w117_a_b4_gpu_idx_cpu COMMAND test_w117_a_b4_gpu_idx_cpu)
+    endif()
+
+    # CPU-only: Wave-117 Track C XTX/host 432K Pro VII phase profiler, append routing, zero-copy O/LSE.
+    # Pure C++20 + Pro7 IPC client header, ASan+UBSan.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w117_c_432k_xtx_turbo_cpu tests/test_w117_c_432k_xtx_turbo_cpu.cpp)
+        target_include_directories(test_w117_c_432k_xtx_turbo_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w117_c_432k_xtx_turbo_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w117_c_432k_xtx_turbo_cpu PRIVATE -march=native -Wall -Wextra
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w117_c_432k_xtx_turbo_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w117_c_432k_xtx_turbo_cpu PRIVATE Threads::Threads rt)
+        add_test(NAME test_w117_c_432k_xtx_turbo_cpu COMMAND test_w117_c_432k_xtx_turbo_cpu)
+    endif()
 
     # CPU-only: Wave-108-B Prefill rocket (async short snap, DIG window clamp, LEND MTP).
     add_executable(test_w108_rocket_cpu tests/test_w108_rocket_cpu.cpp)

@@ -38,6 +38,7 @@
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w114_prefill_pack.hpp" // Wave-114 C: Step-5 exact byte math + NEFON_PREFILL_2048_PACK planner (pure C++20)
 #include "nemochonk_w115_b4_spill_idx.hpp" // Wave-115 P0: W49A spilled B=4 host-idx stride + decode clock (pure C++20)
+#include "nemochonk_w117_b4_spill_gpu_idx.hpp" // Wave-117 A: opt-in GPU idx for W49A spilled B=4 (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -108,6 +109,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_ak5_gdp3_ring.hpp"       // Wave-97 T1: opt-in AK5 4-slot Host-RAM GDP3 loop-excision snapshot ring
 #include "nemochonk_pro7_ipc_client.hpp"   // Wave-98 T2: opt-in Pro VII 16 GiB HBM2 Phase-B POSIX shm IPC client
 #include "nemochonk_w110b_v4_seg_graphs.hpp" // Wave-110B: V4 Segmented XTX HIP Graphs planner, eligibility, & keys
+#include "nemochonk_w117_c_xtx_phase.hpp"    // Wave-117C: opt-in XTX/host 432K Pro VII per-phase profiler
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -2831,6 +2833,10 @@ public:
     hf::nemochonk::pro7_ipc::Pro7Stats pro7_dual_gpu_stats() const noexcept {
         return pro7_client_.stats(pro7_dual_gpu_enabled_);
     }
+    // Wave-117C: NEFON_PRO7_XTX_PHASE_TIMING=1 per-phase XTX/host decode-round profile (lock-free read).
+    hf::nemochonk::w117c::XtxPhaseSnapshot pro7_xtx_phase_snapshot() const noexcept {
+        return pro7_xtx_phase_.snapshot();
+    }
     bool statetier_int8() const { return statetier_int8_; }
     bool q4_trunk() const { return use_q4_trunk_; }
     bool is_moe_exl3() const { return moe_pool_.is_exl3_mode(); }
@@ -5105,6 +5111,9 @@ private:
     bool                  prefill_linear_idx_stage_logged_ = false;
     // Wave-108H: Long-Context Zero-Collapse state (0 B extra VRAM).
     bool                  w49a_native_pin_coexist_ = true;
+    bool                  w117_b4_spill_gpu_idx_ = false;   // Wave-117 A: NEFON_B4_SPILL_GPU_IDX (default OFF)
+    uint64_t              w117_b4_spill_gpu_idx_steps_ = 0;
+    uint64_t              w117_b4_spill_gpu_idx_fallbacks_ = 0;
     bool                  p1c_auto_hot_alias_with_remirror_ = true;
     bool                  p1c_hot_alias_env_forced_off_ = false;
     bool                  p1c_hot_alias_dirtied_dual_zone_ = false;
@@ -6250,6 +6259,10 @@ private:
     bool                                                  pro7_rolm_lend_rpc_enabled_ = false;
     bool                                                  pro7_box64_enabled_ = false;
     bool                                                  pro7_pipeline_append_query_ = true;
+    // Wave-117C: zero-copy O/LSE unpack when hot_prefix_end == 0 (NEFON_PRO7_DIRECT_OUT, default 1)
+    // + opt-in per-phase profiler (NEFON_PRO7_XTX_PHASE_TIMING, default 0).
+    bool                                                  pro7_direct_out_ = true;
+    hf::nemochonk::w117c::XtxPhaseTimer                   pro7_xtx_phase_{};
     bool                                                  pro7_needs_reconnect_ = false;
     // Wave-109-F: Reusable ~272 KiB pinned host staging slab (0 B GPU VRAM) eliminating
     // synchronous unpinned host-bounce staging on every Pro VII decode D2H/H2D transfer.

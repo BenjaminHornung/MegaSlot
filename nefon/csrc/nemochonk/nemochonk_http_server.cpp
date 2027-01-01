@@ -13118,7 +13118,28 @@ void NemoChonkHttpServer::run() {
                     {"append_rtt_us", p7.append_rtt_us},
                     {"append_calls", p7.append_calls},
                     {"rolm_rtt_us", p7.rolm_rtt_us},
-                    {"rolm_calls", p7.rolm_calls}
+                    {"rolm_calls", p7.rolm_calls},
+                    // Wave-117C: NEFON_PRO7_XTX_PHASE_TIMING=1 per-phase XTX/host decode-round profile.
+                    {"xtx_phase", [&]() -> nlohmann::json {
+                        namespace w117c = hf::nemochonk::w117c;
+                        const auto ph = engine_.pro7_xtx_phase_snapshot();
+                        nlohmann::json j{{"enabled", ph.enabled}};
+                        for (int i = 0; i < w117c::kNumXtxPhases; ++i) {
+                            const auto p = static_cast<w117c::XtxPhase>(i);
+                            const auto& st = ph.at(p);
+                            const std::string nm = w117c::xtx_phase_name(p);
+                            j[nm + "_us"] = std::round(st.total_us() * 10.0) / 10.0;
+                            j[nm + "_calls"] = st.calls;
+                            j[nm + "_avg_us"] = std::round(st.avg_us() * 100.0) / 100.0;
+                            j[nm + "_max_us"] = std::round(st.max_us() * 10.0) / 10.0;
+                        }
+                        j["seg_hits"] = ph.count(w117c::XtxCounter::SegHits);
+                        j["eager_layers"] = ph.count(w117c::XtxCounter::EagerLayers);
+                        j["pipelined"] = ph.count(w117c::XtxCounter::Pipelined);
+                        j["sync_appends"] = ph.count(w117c::XtxCounter::SyncAppends);
+                        j["direct_out"] = ph.count(w117c::XtxCounter::DirectOut);
+                        return j;
+                    }()}
                 };
             }()},
             {"sprt_backtrack", {
