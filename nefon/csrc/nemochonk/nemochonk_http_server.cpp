@@ -13139,6 +13139,11 @@ void NemoChonkHttpServer::run() {
                     {"append_calls", p7.append_calls},
                     {"rolm_rtt_us", p7.rolm_rtt_us},
                     {"rolm_calls", p7.rolm_calls},
+                    // Wave-118-A: NEFON_PRO7_LAZY_TRUNCATE=1 rollback-truncate folding telemetry.
+                    {"lazy_truncate_enabled", p7.lazy_truncate_enabled},
+                    {"lazy_truncates_deferred", p7.lazy_truncates_deferred},
+                    {"lazy_truncates_folded", p7.lazy_truncates_folded},
+                    {"lazy_truncates_flushed", p7.lazy_truncates_flushed},
                     // Wave-117C: NEFON_PRO7_XTX_PHASE_TIMING=1 per-phase XTX/host decode-round profile.
                     {"xtx_phase", [&]() -> nlohmann::json {
                         namespace w117c = hf::nemochonk::w117c;

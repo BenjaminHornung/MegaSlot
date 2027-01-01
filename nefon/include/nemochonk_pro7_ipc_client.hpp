@@ -234,6 +234,11 @@ struct Pro7Stats {
     uint64_t fou_b4_calls          = 0;
     uint64_t livemem_probe_calls   = 0;
     uint64_t livemem_attn_calls    = 0;
+    // Wave-118-A append-only telemetry: NEFON_PRO7_LAZY_TRUNCATE (default OFF => all 0 / false)
+    bool     lazy_truncate_enabled   = false;
+    uint64_t lazy_truncates_deferred = 0; // truncate_sequence/slot calls absorbed without a blocking RPC
+    uint64_t lazy_truncates_folded   = 0; // (slot, layer) pendings cleared by an overwriting Append
+    uint64_t lazy_truncates_flushed  = 0; // eager-equivalent per-layer ResetSeq flush RPCs issued
 };
 
 enum class RttBucket : uint8_t { Handshake, Control, Query, Append, Decode, Rolm };
@@ -664,6 +669,12 @@ public:
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        // W118-A: fold a deferred truncate into this overwriting append (no-op when lazy is OFF).
+        uint32_t lazy_fold_end = 0u;
+        if (!lazy_prepare_append_locked(slot_id, layer, start_pos, count, start_pos, lazy_fold_end)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
 
         uint32_t off = 0u;
         while (off < count) {
@@ -751,6 +762,7 @@ public:
                 layer_past_len_[layer] = end_pos;
             }
             update_remote_tokens_locked();
+            lazy_commit_fold_locked(slot_id, layer, end_pos, lazy_fold_end);
             off += n_tok;
         }
         return true;
@@ -851,6 +863,11 @@ public:
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        // W118-A: a non-overwriting read flushes a still-pending lazy truncate first.
+        if (!lazy_prepare_read_locked(slot_id, layer, max_pos, false)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
 
         const uint64_t qo_off = alloc_qo_slot_locked();
         uint8_t* req_ptr = qo_slab_ + qo_off;
@@ -903,6 +920,7 @@ public:
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        lazy_note_stash_refresh_locked(slot_id, layer, eff_flags);
         if (out_stash_gen && (eff_flags & hf::pro7_sidecar::kPro7FlagStashTopk) != 0u) {
             *out_stash_gen = static_cast<uint32_t>(rsp.reserved & 0xFFFFFFFFull);
         }
@@ -1015,6 +1033,15 @@ public:
             return false;
         }
 
+        // W118-A: fold a deferred truncate into the pipelined append; flush first only if the
+        // append is non-contiguous or the paired read could observe diverged sidecar state.
+        uint32_t lazy_fold_end = 0u;
+        if (!lazy_prepare_append_locked(slot_id, layer, append_start_pos, append_count,
+                                        max_pos, lazy_fold_end)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
         auto record_append_committed = [&](uint32_t chunk_start, uint32_t chunk_tok) noexcept {
             append_tokens_.fetch_add(chunk_tok, std::memory_order_relaxed);
             const uint32_t end_pos = chunk_start + chunk_tok;
@@ -1024,6 +1051,7 @@ public:
                 layer_past_len_[layer] = end_pos;
             }
             update_remote_tokens_locked();
+            lazy_commit_fold_locked(slot_id, layer, end_pos, lazy_fold_end);
         };
 
         // If empty remote partition (max_pos <= hot_prefix_end), only append synchronously.
@@ -1173,6 +1201,7 @@ public:
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        lazy_note_stash_refresh_locked(slot_id, layer, eff_flags);
         if (out_stash_gen && (eff_flags & hf::pro7_sidecar::kPro7FlagStashTopk) != 0u) {
             *out_stash_gen = static_cast<uint32_t>(rsp_dec.reserved & 0xFFFFFFFFull);
         }
@@ -1214,6 +1243,12 @@ public:
             rsp_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes) {
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
+        }
+        for (uint32_t i = 0u; i < n_queries; ++i) {  // W118-A: per-slot read flush (no-op when OFF)
+            if (!lazy_prepare_read_locked(queries[i].slot_id, layer, queries[i].max_pos, false)) {
+                fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
         }
 
         const uint64_t qo_off = alloc_qo_slot_locked();
@@ -1296,6 +1331,7 @@ public:
             return false;
         }
         for (uint32_t qi = 0u; qi < n_queries; ++qi) {
+            lazy_note_stash_refresh_locked(queries[qi].slot_id, layer, cmd.flags);
             std::memcpy(queries[qi].out_o_f32, tmp_o.data() + qi * kQRow, kQRow * sizeof(float));
             std::memcpy(queries[qi].out_lse_f32,
                         tmp_lse.data() + qi * hf::pro7_sidecar::kQHeads,
@@ -1354,6 +1390,10 @@ public:
                              (use_multi ? hf::pro7_sidecar::kPro7FlagMultiSlot : 0u);
         if (hot_prefix_end > 0u) eff_flags |= hf::pro7_sidecar::kPro7FlagHotPrefix;
         else eff_flags &= ~hf::pro7_sidecar::kPro7FlagHotPrefix;
+        if (!lazy_prepare_read_locked(slot_id, layer, past_len + M, false)) {  // W118-A
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
 
         for (uint32_t off = 0u; off < M; off += kTileM) {
             const uint32_t tm = std::min<uint32_t>(kTileM, M - off);
@@ -1406,6 +1446,7 @@ public:
                 return false;
             }
         }
+        lazy_note_stash_refresh_locked(slot_id, layer, eff_flags);
         prefill_offload_calls_.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
@@ -1455,6 +1496,107 @@ public:
         return truncate_slot(slot_id, 0u);
     }
 
+    // ---- Wave-118-A: Lazy / Piggybacked Truncate Folding (NEFON_PRO7_LAZY_TRUNCATE, default OFF) ----
+    // OFF: every lazy hook below is a no-op and the wire traffic is bit-identical to 09312ee.
+    // ON : truncate_*_lazy() only mirrors the clamp host-side and marks (slot, layer) dirty; the
+    //      next contiguous AppendKvChunk overwrites from start_pos (fold, 0 RPC). Any read that
+    //      could observe diverged sidecar state (pending partial Box64 block, stale top-K stash,
+    //      stale tail beyond the frontier) first issues an eager-equivalent per-layer ResetSeq.
+    //      Opcodes 0..18 and kShmAbiVer == 1 are untouched.
+    void set_lazy_truncate(bool on) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        // Hooks key off lazy_dirty_count_, not the enable bit, so a failed/skipped flush here is
+        // still flushed (or subsumed) by the next RPC that touches a dirty (slot, layer).
+        if (!on && lazy_dirty_count_ != 0u && check_alive_locked()) {
+            (void)lazy_flush_all_locked();
+        }
+        lazy_truncate_enabled_ = on;
+        lazy_enabled_pub_.store(on, std::memory_order_relaxed);
+    }
+    bool lazy_truncate_enabled() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return lazy_truncate_enabled_;
+    }
+    uint32_t lazy_dirty_layers() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return lazy_dirty_count_;
+    }
+    // Test/diagnostic accessor: bit0 = pending, bit1 = stale stash, bit2 = stale tail.
+    uint8_t lazy_state_bits(uint32_t slot_id, uint32_t layer) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id >= hf::pro7_sidecar::kMaxPro7Slots || layer >= hf::pro7_sidecar::kDsaLayers) return 0u;
+        return lazy_bits_[slot_id][layer];
+    }
+    // Flush every dirty (slot, layer) now (eager-equivalent). Used on disable and by tests.
+    bool flush_lazy_truncates() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (lazy_dirty_count_ == 0u) return true;
+        if (!check_alive_locked()) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        return lazy_flush_all_locked();
+    }
+
+    bool truncate_sequence_lazy(uint32_t new_pos) noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (lazy_truncate_enabled_ && new_pos > 0u) {
+                if (!check_alive_locked()) {
+                    fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint32_t n_slots = num_slots_.load(std::memory_order_relaxed);
+                const uint64_t cap = (n_slots > 1u)
+                    ? slot_stride_.load(std::memory_order_relaxed)
+                    : max_tokens_.load(std::memory_order_relaxed);
+                const uint32_t clamped = (new_pos <= cap) ? new_pos : static_cast<uint32_t>(cap);
+                if (clamped > 0u) {
+                    for (uint32_t s = 0u; s < n_slots && s < hf::pro7_sidecar::kMaxPro7Slots; ++s) {
+                        lazy_defer_slot_locked(s, clamped);
+                    }
+                    for (uint32_t& lp : layer_past_len_) lp = std::min(lp, clamped);
+                    update_remote_tokens_locked();
+                    lazy_deferred_.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                }
+            }
+        }
+        return truncate_sequence(new_pos);
+    }
+
+    bool truncate_slot_lazy(uint32_t slot_id, uint32_t new_pos) noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (lazy_truncate_enabled_ && new_pos > 0u) {
+                if (!check_alive_locked()) {
+                    fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint32_t n_slots = num_slots_.load(std::memory_order_relaxed);
+                const uint64_t stride = slot_stride_.load(std::memory_order_relaxed);
+                const bool use_multi = (n_slots > 1u || slot_id > 0u);
+                if (slot_id >= n_slots || (use_multi && !supports_multi_slot_locked())) {
+                    fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint32_t clamped = (new_pos <= stride) ? new_pos : static_cast<uint32_t>(stride);
+                if (clamped > 0u) {
+                    lazy_defer_slot_locked(slot_id, clamped);
+                    if (slot_id == 0u) {
+                        for (uint32_t l = 0u; l < hf::pro7_sidecar::kDsaLayers; ++l) {
+                            layer_past_len_[l] = slot_layer_past_len_[0][l];
+                        }
+                    }
+                    update_remote_tokens_locked();
+                    lazy_deferred_.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                }
+            }
+        }
+        return truncate_slot(slot_id, new_pos);
+    }
+
     bool truncate_sequence(uint32_t new_pos) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         if (!check_alive_locked()) {
@@ -1465,6 +1607,12 @@ public:
             ? slot_stride_.load(std::memory_order_relaxed)
             : max_tokens_.load(std::memory_order_relaxed);
         const uint32_t clamped = (new_pos <= cap) ? new_pos : static_cast<uint32_t>(cap);
+        // W118-A: an eager kLayerAll truncate subsumes pendings at/below the frontier; any
+        // pending whose frontier is below clamped is flushed first (exact eager ordering).
+        if (!lazy_prepare_eager_reset_locked(hf::pro7_sidecar::kSlotAll, clamped)) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
 
         hf::pro7_sidecar::Pro7CmdDesc cmd{};
         cmd.seq = next_seq_++;
@@ -1498,6 +1646,7 @@ public:
                 lp = (clamped == 0u) ? 0u : std::min(lp, clamped);
             }
         }
+        lazy_commit_eager_reset_locked(hf::pro7_sidecar::kSlotAll);
         update_remote_tokens_locked();
         return true;
     }
@@ -1520,6 +1669,10 @@ public:
             return false;
         }
         const uint32_t clamped = (new_pos <= stride) ? new_pos : static_cast<uint32_t>(stride);
+        if (!lazy_prepare_eager_reset_locked(slot_id, clamped)) {  // W118-A (no-op when OFF)
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
 
         hf::pro7_sidecar::Pro7CmdDesc cmd{};
         cmd.seq = next_seq_++;
@@ -1552,6 +1705,7 @@ public:
             slp = (clamped == 0u) ? 0u : std::min(slp, clamped);
             if (slot_id == 0u) layer_past_len_[l] = slp;
         }
+        lazy_commit_eager_reset_locked(slot_id);
         update_remote_tokens_locked();
         return true;
     }
@@ -2033,6 +2187,10 @@ public:
         s.fou_b4_calls = fou_b4_calls_.load(std::memory_order_relaxed);
         s.livemem_probe_calls = livemem_probe_calls_.load(std::memory_order_relaxed);
         s.livemem_attn_calls = livemem_attn_calls_.load(std::memory_order_relaxed);
+        s.lazy_truncate_enabled = lazy_enabled_pub_.load(std::memory_order_relaxed);
+        s.lazy_truncates_deferred = lazy_deferred_.load(std::memory_order_relaxed);
+        s.lazy_truncates_folded = lazy_folded_.load(std::memory_order_relaxed);
+        s.lazy_truncates_flushed = lazy_flushed_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -2255,6 +2413,7 @@ private:
         slot_stride_.store(plan.slot_stride, std::memory_order_relaxed);
         layer_past_len_.fill(0u);
         for (auto& sl : slot_layer_past_len_) sl.fill(0u);
+        lazy_clear_all_locked();  // W118-A: ConfigureSlots is a full sidecar reset
         update_remote_tokens_locked();
         return true;
     }
@@ -2320,6 +2479,12 @@ private:
         const uint64_t rsp_bytes = hf::pro7_sidecar::decode_rsp_bytes(M);
         if (req_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes ||
             rsp_bytes > hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes) {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        // W118-A: ROLM/LEND reuse the Pro VII top-K stash, which an eager truncate would have
+        // invalidated (gen = 0). Flush first while that stash is still stale (no-op when OFF).
+        if (!lazy_prepare_read_locked(slot_id, layer, 0u, true)) {
             fallback_count_.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -2754,6 +2919,201 @@ private:
     std::array<uint32_t, hf::pro7_sidecar::kDsaLayers> layer_past_len_{};
     std::array<std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>, hf::pro7_sidecar::kMaxPro7Slots>
         slot_layer_past_len_{};
+
+    // ---- Wave-118-A lazy truncate state (all guarded by mu_) ----
+    static constexpr uint8_t kLazyPend  = 1u; // deferred; no overwriting append reached the frontier yet
+    static constexpr uint8_t kLazyStash = 2u; // sidecar top-K stash not invalidated / not re-stashed yet
+    static constexpr uint8_t kLazyTail  = 4u; // Box64 meta beyond the frontier not zeroed
+    bool     lazy_truncate_enabled_ = false;
+    uint32_t lazy_dirty_count_ = 0u;          // # of (slot, layer) with non-zero bits; 0 => fast path
+    std::array<std::array<uint8_t, hf::pro7_sidecar::kDsaLayers>, hf::pro7_sidecar::kMaxPro7Slots>
+        lazy_bits_{};
+    std::array<std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>, hf::pro7_sidecar::kMaxPro7Slots>
+        lazy_target_{};                       // min deferred truncate target (> 0) since last clean
+    std::array<std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>, hf::pro7_sidecar::kMaxPro7Slots>
+        lazy_hi_{};                           // max pre-truncate frontier: stale Box64 lives in [F, hi)
+    std::atomic<bool>     lazy_enabled_pub_{false};
+    std::atomic<uint64_t> lazy_deferred_{0};
+    std::atomic<uint64_t> lazy_folded_{0};
+    std::atomic<uint64_t> lazy_flushed_{0};
+
+    void lazy_set_bits_locked(uint32_t s, uint32_t l, uint8_t bits) noexcept {
+        uint8_t& b = lazy_bits_[s][l];
+        if (b == 0u && bits != 0u) ++lazy_dirty_count_;
+        b = static_cast<uint8_t>(b | bits);
+    }
+    void lazy_clear_bits_locked(uint32_t s, uint32_t l, uint8_t bits) noexcept {
+        uint8_t& b = lazy_bits_[s][l];
+        if (b == 0u) return;
+        b = static_cast<uint8_t>(b & ~bits);
+        if (b == 0u) {
+            --lazy_dirty_count_;
+            lazy_target_[s][l] = 0u;
+            lazy_hi_[s][l] = 0u;
+        }
+    }
+    void lazy_clear_all_locked() noexcept {
+        for (auto& sl : lazy_bits_) sl.fill(0u);
+        for (auto& sl : lazy_target_) sl.fill(0u);
+        for (auto& sl : lazy_hi_) sl.fill(0u);
+        lazy_dirty_count_ = 0u;
+    }
+    // Host-side mirror of an eager ResetSeq(slot s, kLayerAll, clamped > 0) + dirty marking.
+    void lazy_defer_slot_locked(uint32_t s, uint32_t clamped) noexcept {
+        for (uint32_t l = 0u; l < hf::pro7_sidecar::kDsaLayers; ++l) {
+            auto& slp = slot_layer_past_len_[s][l];
+            lazy_hi_[s][l] = std::max(lazy_hi_[s][l], slp);
+            slp = std::min(slp, clamped);
+            const uint32_t prev_t = lazy_target_[s][l];
+            lazy_set_bits_locked(s, l, static_cast<uint8_t>(kLazyPend | kLazyStash | kLazyTail));
+            lazy_target_[s][l] = (prev_t == 0u) ? clamped : std::min(prev_t, clamped);
+        }
+    }
+    // Eager-equivalent flush: per-layer ResetSeq at the client-mirrored frontier. Observable
+    // state afterwards (stash gen = 0, Box64 validity of every readable block, slot_layer_past_len)
+    // equals the eager ResetSeq(new_len) + subsequent appends sequence.
+    bool lazy_flush_locked(uint32_t s, uint32_t l) noexcept {
+        if (lazy_bits_[s][l] == 0u) return true;
+        const uint32_t n_slots = num_slots_.load(std::memory_order_relaxed);
+        const uint64_t stride = slot_stride_.load(std::memory_order_relaxed);
+        if (s >= n_slots) {  // slot no longer configured: ConfigureSlots reset it already
+            lazy_clear_bits_locked(s, l, 0xFFu);
+            return true;
+        }
+        const bool use_multi = (n_slots > 1u || s > 0u);
+        if (use_multi && !supports_multi_slot_locked()) return false;
+        auto flush_pos = [&](uint32_t li) noexcept -> uint64_t {
+            uint64_t p = slot_layer_past_len_[s][li];
+            if (p == 0u) p = lazy_target_[s][li];  // never a pos=0 full reset (would drop SKV pins)
+            return (p > stride) ? stride : p;
+        };
+        const uint64_t pos = flush_pos(l);
+        if (pos == 0u) {
+            lazy_clear_bits_locked(s, l, 0xFFu);
+            return true;
+        }
+        // Coalesce: when every layer of slot s still has a stale stash (so resetting it is exact)
+        // and the same flush position, one kLayerAll ResetSeq == 8 per-layer ResetSeq(pos)
+        // (same RPC count as the eager path).
+        bool all_layers = true;
+        for (uint32_t li = 0u; li < hf::pro7_sidecar::kDsaLayers && all_layers; ++li) {
+            all_layers = (lazy_bits_[s][li] & kLazyStash) != 0u && (flush_pos(li) == pos);
+        }
+        const uint32_t tgt_layer = all_layers ? hf::pro7_sidecar::kLayerAll : l;
+        hf::pro7_sidecar::Pro7CmdDesc cmd{};
+        cmd.seq = next_seq_++;
+        cmd.payload_offset = 0ull;
+        cmd.payload_bytes = 0u;
+        cmd.layer = use_multi ? hf::pro7_sidecar::pack_layer_slot(tgt_layer, s) : tgt_layer;
+        cmd.step = ++step_counter_;
+        cmd.n_tokens = 0u;
+        cmd.past_len = static_cast<uint32_t>(pos);
+        cmd.flags = use_multi ? hf::pro7_sidecar::kPro7FlagMultiSlot : 0u;
+        cmd.opcode = static_cast<uint16_t>(hf::pro7_sidecar::Pro7Opcode::ResetSeq);
+        cmd.aux = 0u;
+        cmd.ts_host_ns = now_mono_ns();
+        hf::pro7_sidecar::sign_cmd(cmd);
+        hf::pro7_sidecar::Pro7RspDesc rsp{};
+        if (!send_and_wait_locked(cmd, rsp, RttBucket::Control, append_timeout_ms_)) {
+            return false;
+        }
+        if (rsp.status != static_cast<uint32_t>(hf::pro7_sidecar::Pro7Status::Ok)) {
+            record_rpc_error_locked(cmd.opcode, rsp.status, false);
+            return false;
+        }
+        if (all_layers) {
+            for (uint32_t li = 0u; li < hf::pro7_sidecar::kDsaLayers; ++li) lazy_clear_bits_locked(s, li, 0xFFu);
+        } else {
+            lazy_clear_bits_locked(s, l, 0xFFu);
+        }
+        lazy_flushed_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+    bool lazy_flush_all_locked() noexcept {
+        for (uint32_t s = 0u; s < hf::pro7_sidecar::kMaxPro7Slots; ++s) {
+            for (uint32_t l = 0u; l < hf::pro7_sidecar::kDsaLayers; ++l) {
+                if (lazy_bits_[s][l] != 0u && !lazy_flush_locked(s, l)) return false;
+            }
+        }
+        return true;
+    }
+    // Read of (s, l) with visibility [0, vis_end). needs_stash: op reuses the top-K stash.
+    bool lazy_prepare_read_locked(uint32_t s, uint32_t l, uint32_t vis_end, bool needs_stash) noexcept {
+        if (lazy_dirty_count_ == 0u) return true;
+        if (s >= hf::pro7_sidecar::kMaxPro7Slots || l >= hf::pro7_sidecar::kDsaLayers) return true;
+        const uint8_t b = lazy_bits_[s][l];
+        if (b == 0u) return true;
+        const uint32_t F = slot_layer_past_len_[s][l];
+        const bool need = (b & kLazyPend) != 0u ||
+                          (needs_stash && (b & kLazyStash) != 0u) ||
+                          ((b & kLazyTail) != 0u && vis_end > F && F < lazy_hi_[s][l]);
+        return need ? lazy_flush_locked(s, l) : true;
+    }
+    // Append of [a, a + n) to (s, l), optionally paired with a read up to vis_end.
+    // Sets fold_end > 0 when the append will fold the pending truncate once rows up to
+    // fold_end are committed; flushes first when folding is not provably exact.
+    bool lazy_prepare_append_locked(uint32_t s, uint32_t l, uint32_t a, uint32_t n,
+                                    uint32_t vis_end, uint32_t& fold_end) noexcept {
+        fold_end = 0u;
+        if (lazy_dirty_count_ == 0u) return true;
+        const uint8_t b = lazy_bits_[s][l];
+        if ((b & (kLazyPend | kLazyTail)) == 0u) return true;  // stash-only: appends never read it
+        const uint32_t F = slot_layer_past_len_[s][l];
+        const uint64_t end = uint64_t{a} + uint64_t{n};
+        const bool contiguous = (a <= F) && n > 0u;
+        const bool fold = contiguous && (b & kLazyPend) != 0u && end >= F;
+        const uint64_t F2 = contiguous ? std::max<uint64_t>(F, end) : F;
+        const bool need = !contiguous ||
+                          ((b & kLazyPend) != 0u && !fold && vis_end > 0u) ||
+                          ((b & kLazyTail) != 0u && uint64_t{vis_end} > F2 && F2 < lazy_hi_[s][l]);
+        if (need) return lazy_flush_locked(s, l);
+        if (fold) fold_end = std::max<uint32_t>(F, 1u);
+        return true;
+    }
+    void lazy_commit_fold_locked(uint32_t s, uint32_t l, uint32_t committed_end, uint32_t& fold_end) noexcept {
+        if (lazy_dirty_count_ == 0u) return;
+        if (fold_end != 0u && committed_end >= fold_end) {
+            fold_end = 0u;
+            if ((lazy_bits_[s][l] & kLazyPend) != 0u) {
+                lazy_clear_bits_locked(s, l, kLazyPend);
+                lazy_folded_.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        // Tail self-heal: contiguous appends (from <= new_len) have now touched every Box64 block
+        // in [new_len, hi), so each is either rebuilt bit-identically or Mutable (invalid) exactly
+        // as after the eager ResetSeq. Nothing stale remains readable.
+        const uint8_t b = lazy_bits_[s][l];
+        if ((b & kLazyTail) != 0u && (b & kLazyPend) == 0u &&
+            slot_layer_past_len_[s][l] >= lazy_hi_[s][l]) {
+            lazy_clear_bits_locked(s, l, kLazyTail);
+        }
+    }
+    void lazy_note_stash_refresh_locked(uint32_t s, uint32_t l, uint32_t eff_flags) noexcept {
+        if (lazy_dirty_count_ == 0u || (eff_flags & hf::pro7_sidecar::kPro7FlagStashTopk) == 0u) return;
+        if (s >= hf::pro7_sidecar::kMaxPro7Slots || l >= hf::pro7_sidecar::kDsaLayers) return;
+        lazy_clear_bits_locked(s, l, kLazyStash);
+    }
+    // Eager ResetSeq(kLayerAll, slot_sel, pos): subsumes pendings with pos == 0 or pos <= frontier.
+    bool lazy_prepare_eager_reset_locked(uint32_t slot_sel, uint32_t pos) noexcept {
+        if (lazy_dirty_count_ == 0u) return true;
+        for (uint32_t s = 0u; s < hf::pro7_sidecar::kMaxPro7Slots; ++s) {
+            if (slot_sel != hf::pro7_sidecar::kSlotAll && s != slot_sel) continue;
+            for (uint32_t l = 0u; l < hf::pro7_sidecar::kDsaLayers; ++l) {
+                if ((lazy_bits_[s][l] & (kLazyPend | kLazyTail)) == 0u) continue;  // stash: subsumed
+                if (pos != 0u && pos > slot_layer_past_len_[s][l] && !lazy_flush_locked(s, l)) return false;
+            }
+        }
+        return true;
+    }
+    void lazy_commit_eager_reset_locked(uint32_t slot_sel) noexcept {
+        if (lazy_dirty_count_ == 0u) return;
+        const uint32_t n_slots = num_slots_.load(std::memory_order_relaxed);
+        for (uint32_t s = 0u; s < hf::pro7_sidecar::kMaxPro7Slots; ++s) {
+            if (slot_sel != hf::pro7_sidecar::kSlotAll && s != slot_sel) continue;
+            if (slot_sel == hf::pro7_sidecar::kSlotAll && s >= n_slots) continue;
+            for (uint32_t l = 0u; l < hf::pro7_sidecar::kDsaLayers; ++l) lazy_clear_bits_locked(s, l, 0xFFu);
+        }
+    }
 };
 
 } // namespace pro7_ipc

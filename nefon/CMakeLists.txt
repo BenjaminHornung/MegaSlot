@@ -2774,6 +2774,15 @@ if(BUILD_TESTING)
     target_link_libraries(test_w108_a_pro7_b4_longctx_cpu PRIVATE Threads::Threads rt)
     add_test(NAME test_w108_a_pro7_b4_longctx_cpu COMMAND test_w108_a_pro7_b4_longctx_cpu)
 
+    # CPU-only: Wave-118-A NEFON_PRO7_LAZY_TRUNCATE eager-vs-lazy KV parity over real SHM rings.
+    add_executable(test_w118_a_pro7_lazy_truncate_cpu tests/test_w118_a_pro7_lazy_truncate_cpu.cpp)
+    target_include_directories(test_w118_a_pro7_lazy_truncate_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_link_libraries(test_w118_a_pro7_lazy_truncate_cpu PRIVATE Threads::Threads rt)
+    add_test(NAME test_w118_a_pro7_lazy_truncate_cpu COMMAND test_w118_a_pro7_lazy_truncate_cpu)
+
     # CPU-only: Wave-114 P0 (Opus audit) B=4 unlock cap clamp + Pro VII batch crossover.
     set(_w114_inc "${CMAKE_CURRENT_BINARY_DIR}/w114_policy.inc")
     add_custom_command(OUTPUT "${_w114_inc}"

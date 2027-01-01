@@ -31233,6 +31233,9 @@ void NemoChonkEngine::init_pro7_dual_gpu_if_enabled() noexcept {
     pro7_rolm_lend_rpc_enabled_ = resolve_bool_env("NEFON_PRO7_ROLM_LEND_RPC", false);
     pro7_box64_enabled_ = resolve_bool_env("NEFON_PRO7_BOX64", false);
     pro7_pipeline_append_query_ = resolve_bool_env("NEFON_PRO7_PIPELINE_APPEND_QUERY", true);
+    // Wave-118-A: lazy / piggybacked truncate folding (default OFF => wire-identical to 09312ee).
+    pro7_lazy_truncate_ = resolve_bool_env("NEFON_PRO7_LAZY_TRUNCATE", false);
+    pro7_client_.set_lazy_truncate(pro7_lazy_truncate_);
     // Wave-117C: zero-copy remote O/LSE unpack (hot_prefix_end == 0) + opt-in per-phase profiler.
     pro7_direct_out_ = resolve_bool_env("NEFON_PRO7_DIRECT_OUT", true);
     pro7_xtx_phase_.configure(resolve_bool_env("NEFON_PRO7_XTX_PHASE_TIMING", false));
@@ -31398,6 +31401,10 @@ void NemoChonkEngine::pro7_join_upload() noexcept {
 void NemoChonkEngine::release_pro7_dual_gpu() noexcept {
     pro7_join_upload();
     pro7_client_.disconnect(false);
+    if (pro7_lazy_truncate_) {
+        pro7_client_.set_lazy_truncate(false);
+        pro7_lazy_truncate_ = false;
+    }
     pro7_dual_gpu_enabled_ = false;
     pro7_b4_multi_slot_enabled_ = false;
     pro7_prefill_dsa_offload_enabled_ = false;
@@ -31460,7 +31467,12 @@ void NemoChonkEngine::pro7_sync_truncate_if_needed(int target_pos) noexcept {
     if (!any_past) {
         return;
     }
-    if (!pro7_client_.truncate_sequence(clamped)) {
+    // Wave-118-A: with NEFON_PRO7_LAZY_TRUNCATE=1 a rollback to clamped > 0 issues no blocking
+    // RPC; the client folds it into the next contiguous AppendKvChunk (or flushes exactly).
+    const bool trunc_ok = pro7_lazy_truncate_
+        ? pro7_client_.truncate_sequence_lazy(clamped)
+        : pro7_client_.truncate_sequence(clamped);
+    if (!trunc_ok) {
         const auto st = pro7_client_.stats(true);
         pro7_client_.disconnect(false);
         pro7_needs_reconnect_ = true;
@@ -31493,7 +31505,10 @@ void NemoChonkEngine::pro7_sync_truncate_slot_if_needed(int slot, int target_pos
     }
     for (uint32_t& sg : pro7_slot_stash_gen_[static_cast<size_t>(slot)]) sg = 0u;
     if (!any_past) return;
-    if (!pro7_client_.truncate_slot(static_cast<uint32_t>(slot), clamped)) {
+    const bool trunc_ok = pro7_lazy_truncate_  // Wave-118-A (default OFF => eager truncate_slot)
+        ? pro7_client_.truncate_slot_lazy(static_cast<uint32_t>(slot), clamped)
+        : pro7_client_.truncate_slot(static_cast<uint32_t>(slot), clamped);
+    if (!trunc_ok) {
         const auto st = pro7_client_.stats(true);
         pro7_client_.disconnect(false);
         pro7_needs_reconnect_ = true;

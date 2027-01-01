@@ -6259,6 +6259,8 @@ private:
     bool                                                  pro7_rolm_lend_rpc_enabled_ = false;
     bool                                                  pro7_box64_enabled_ = false;
     bool                                                  pro7_pipeline_append_query_ = true;
+    // Wave-118-A: NEFON_PRO7_LAZY_TRUNCATE=1 folds rollback truncate_sequence into the next append.
+    bool                                                  pro7_lazy_truncate_ = false;
     // Wave-117C: zero-copy O/LSE unpack when hot_prefix_end == 0 (NEFON_PRO7_DIRECT_OUT, default 1)
     // + opt-in per-phase profiler (NEFON_PRO7_XTX_PHASE_TIMING, default 0).
     bool                                                  pro7_direct_out_ = true;
