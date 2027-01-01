@@ -1922,6 +1922,19 @@ void test_w110a_expand_i4_even_odd_and_q8_parity() {
     CHECK(max_diff < 1.0e-4f);
 }
 
+void fwht256(std::array<float, 256>& v) {
+    for (size_t len = 1; len < 256; len <<= 1) {
+        for (size_t i = 0; i < 256; i += (len << 1)) {
+            for (size_t j = 0; j < len; ++j) {
+                const float a = v[i + j], b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    for (float& x : v) x *= (1.0f / 16.0f);
+}
+
 void test_w110a_wht_domain_mqa_and_exp2_parity() {
     // Full CPU parity proof: WHT-domain EDEN K4V2 MQA (forward-WHT Q once * log2(e)/16,
     // 15-split online-softmax with exp2 in WHT domain, combine + inverse-WHT O once)
@@ -1935,19 +1948,6 @@ void test_w110a_wht_domain_mqa_and_exp2_parity() {
     constexpr float kInvSqrtD = 1.0f / 16.0f;
     constexpr uint32_t kN = 2048u;
     constexpr uint32_t kSplits = 15u;
-
-    auto fwht256 = [](std::array<float, 256>& v) {
-        for (size_t len = 1; len < 256; len <<= 1) {
-            for (size_t i = 0; i < 256; i += (len << 1)) {
-                for (size_t j = 0; j < len; ++j) {
-                    const float a = v[i + j], b = v[i + j + len];
-                    v[i + j] = a + b;
-                    v[i + j + len] = a - b;
-                }
-            }
-        }
-        for (float& x : v) x *= (1.0f / 16.0f);
-    };
 
     double worst_o_err = 0.0;
     double worst_lse_err = 0.0;
@@ -3418,6 +3418,57 @@ void fill_random(EmuRig& r, uint32_t n_tok, std::mt19937& rng) {
     for (uint32_t m = 0; m < M; ++m) for (uint32_t h = 0; h < kIdxHeads; ++h) r.wproj[m * kIdxHeads + h] = w(rng);
 }
 
+// Four tokens per CTA force the EDEN sum16 path. Match c647693's per-key
+// rounding and Wave64 addition order independently for every split output.
+[[maybe_unused]] void test_w115b_split_parity() {
+    constexpr uint32_t n = 4 * kPro7GridCtas;
+    EmuRig r(n + 1);
+    r.run_scan = r.run_select = false;
+    r.past = r.topk = n;
+    std::mt19937 rng(11502);
+    fill_random(r, n, rng);
+    for (uint32_t t = 0; t < n; ++t) r.ids[t] = t;
+    r.fill_ctx();
+    CHECK(r.run("split"));
+    uint32_t bad = 0;
+    auto compare = [&](float got, float ref) { bad += pro7_f32_to_u32(got) != pro7_f32_to_u32(ref); };
+    auto scale = [](const uint8_t* p) { return pro7_fp16_to_f32(p[0] | (p[1] << 8)); };
+    for (uint32_t h = 0; h < kQHeads; ++h) {
+        std::array<float, 256> q;
+        for (uint32_t d = 0; d < kHeadDim; ++d)
+            q[d] = pro7_fp16_to_f32(r.query[h * kHeadDim + d]) * (1.4426950408889634f / 16.f)
+                 * pro7_rademacher_sign(r.layer, kEdenRoleKey, d);
+        fwht256(q);
+        for (uint32_t s = 0; s < kPro7GridCtas; ++s) {
+            const uint32_t slot = s * kQHeads + h;
+            float dot[4], v[4][256];
+            for (int u = 0; u < 4; ++u) {
+                const auto* row = r.k4v2.data() + (4 * s + u) * kK4V2RowBytes;
+                float lanes[64] = {};
+                for (uint32_t d = 0; d < kHeadDim; ++d) {
+                    const float k = pro7_lloyd4((row[d/2] >> (4*(d%2))) & 15) * scale(row + 192);
+                    lanes[d/4] = std::fma(q[d], k, lanes[d/4]);
+                    v[u][d] = pro7_lloyd2((row[128 + d/4] >> (2*(d%4))) & 3) * scale(row + 208);
+                }
+                for (int stride = 32; stride; stride /= 2)
+                    for (int i = 0; i < stride; ++i) lanes[i] += lanes[i + stride];
+                dot[u] = lanes[0];
+            }
+            const float m = *std::max_element(dot, dot + 4);
+            compare(r.split_m[slot], m * 0.6931471805599453f);
+            float o[256] = {}, p[4];
+            for (int u = 0; u < 4; ++u) {
+                p[u] = exp2f(dot[u] - m);
+                for (uint32_t d = 0; d < kHeadDim; ++d) o[d] = std::fma(p[u], v[u][d], o[d]);
+            }
+            compare(r.split_l[slot], (p[0] + p[1]) + (p[2] + p[3]));
+            for (uint32_t d = 0; d < kHeadDim; ++d) compare(r.split_o[slot * kHeadDim + d], o[d]);
+        }
+    }
+    std::printf("  w115b EDEN split m/l/o bit_mismatch=%u\n", bad);
+    CHECK(bad == 0);
+}
+
 uint32_t env_u32(const char* name, uint32_t dflt) { const char* v = std::getenv(name); return (v && *v) ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : dflt; }
 
 // ------------------------------------------------- (A) crafted-key select: order + symmetry
@@ -3605,6 +3656,9 @@ int main() {
     test_w110a_radix_select_203k_exact();
     test_w111b_411k_p1_3_parity();
     test_w112b_416k_m4_parity();
+#if PRO7_EMU_EXPECT == 0
+    test_w115b_split_parity();
+#endif
     test_w114a_fiber_select_symmetry();
     test_w114a_fiber_pipeline_parity();
     test_abi_and_validation();

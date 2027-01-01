@@ -227,6 +227,31 @@ __device__ __forceinline__ void pro7_wave64_sum4(float& a, float& b, float& c, f
     d += __shfl_xor(d, 1, 64);
 }
 
+__device__ __forceinline__ void pro7_wave64_sum16(
+    float d0[4], float d1[4], float d2[4], float d3[4]) noexcept {
+#pragma unroll
+    for (int stage = 0; stage < 6; ++stage) {
+        const int off = 32 >> stage;
+        float p0[4], p1[4], p2[4], p3[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) p0[u] = __shfl_xor(d0[u], off, 64);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) p1[u] = __shfl_xor(d1[u], off, 64);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) p2[u] = __shfl_xor(d2[u], off, 64);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) p3[u] = __shfl_xor(d3[u], off, 64);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            d0[u] += p0[u];
+            d1[u] += p1[u];
+            d2[u] += p2[u];
+            d3[u] += p3[u];
+        }
+    }
+}
+
+
 // In-register normalized Wave64 FWHT_256 (64 lanes x 4 dims/lane, zero LDS!).
 // Dim index for lane `l`, slot `i in [0..3]` is `d = l * 4 + i`.
 __device__ __forceinline__ void pro7_wave64_fwht256_inplace(float v[4], int lane) noexcept {
@@ -988,30 +1013,32 @@ __device__ __forceinline__ void pro7_sparse_mqa_split_work_impl(
                             vs16[u] = *reinterpret_cast<const uint16_t*>(lds_row + 208);
                         }
                         float vv[4][4];
+                        // Scale before the dot. Factoring ks out of the butterfly changes FP32 rounding.
+                        float ks_arr[4];
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            const float ks = pro7_fp16_to_f32(ks16[u]);
+                            ks_arr[u] = isfinite(ks) ? ks : 0.0f;
+                        }
                         float d0[4], d1[4], d2[4], d3[4];
 #pragma unroll
                         for (int u = 0; u < 4; ++u) {
-                            float ks = pro7_fp16_to_f32(ks16[u]);
                             float vs = pro7_fp16_to_f32(vs16[u]);
-                            if (!isfinite(ks)) ks = 0.0f;
                             if (!isfinite(vs)) vs = 0.0f;
-                            const float k0 = __shfl(lloyd4_lane, static_cast<int>(kw[u] & 0xFu), 64) * ks;
-                            const float k1 = __shfl(lloyd4_lane, static_cast<int>((kw[u] >> 4) & 0xFu), 64) * ks;
-                            const float k2 = __shfl(lloyd4_lane, static_cast<int>((kw[u] >> 8) & 0xFu), 64) * ks;
-                            const float k3 = __shfl(lloyd4_lane, static_cast<int>((kw[u] >> 12) & 0xFu), 64) * ks;
-                            vv[u][0] = __shfl(lloyd2_lane, static_cast<int>(vb[u] & 0x3u), 64) * vs;
-                            vv[u][1] = __shfl(lloyd2_lane, static_cast<int>((vb[u] >> 2) & 0x3u), 64) * vs;
-                            vv[u][2] = __shfl(lloyd2_lane, static_cast<int>((vb[u] >> 4) & 0x3u), 64) * vs;
-                            vv[u][3] = __shfl(lloyd2_lane, static_cast<int>((vb[u] >> 6) & 0x3u), 64) * vs;
+                            const float k0 = __shfl(lloyd4_lane, static_cast<int>(kw[u] & 0xFu), 64) * ks_arr[u];
+                            const float k1 = __shfl(lloyd4_lane, static_cast<int>((kw[u] >> 4) & 0xFu), 64) * ks_arr[u];
+                            const float k2 = __shfl(lloyd4_lane, static_cast<int>((kw[u] >> 8) & 0xFu), 64) * ks_arr[u];
+                            const float k3 = __shfl(lloyd4_lane, static_cast<int>((kw[u] >> 12) & 0xFu), 64) * ks_arr[u];
+                            vv[u][0] = pro7_lloyd2_fast(vb[u] & 0x3u) * vs;
+                            vv[u][1] = pro7_lloyd2_fast((vb[u] >> 2) & 0x3u) * vs;
+                            vv[u][2] = pro7_lloyd2_fast((vb[u] >> 4) & 0x3u) * vs;
+                            vv[u][3] = pro7_lloyd2_fast((vb[u] >> 6) & 0x3u) * vs;
                             d0[u] = fmaf(queries[0][3], k3, fmaf(queries[0][2], k2, fmaf(queries[0][1], k1, queries[0][0] * k0)));
                             d1[u] = fmaf(queries[1][3], k3, fmaf(queries[1][2], k2, fmaf(queries[1][1], k1, queries[1][0] * k0)));
                             d2[u] = fmaf(queries[2][3], k3, fmaf(queries[2][2], k2, fmaf(queries[2][1], k1, queries[2][0] * k0)));
                             d3[u] = fmaf(queries[3][3], k3, fmaf(queries[3][2], k2, fmaf(queries[3][1], k1, queries[3][0] * k0)));
                         }
-                        pro7_wave64_sum4(d0[0], d0[1], d0[2], d0[3]);
-                        pro7_wave64_sum4(d1[0], d1[1], d1[2], d1[3]);
-                        pro7_wave64_sum4(d2[0], d2[1], d2[2], d2[3]);
-                        pro7_wave64_sum4(d3[0], d3[1], d3[2], d3[3]);
+                        pro7_wave64_sum16(d0, d1, d2, d3);
                         const float* d_rows[4] = {d0, d1, d2, d3};
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
@@ -2043,6 +2070,173 @@ __device__ __forceinline__ void pro7_scan_score_block_q8_m4(
     if (m_cnt > 3u) emit_m(m_base + 3u, h3);
 }
 
+// Force scalar constant-cache (sL1D K$) 128-bit load on gfx906 (s_load_dwordx4 into SGPRs!).
+__device__ __forceinline__ int4 pro7_sload_i4(const int4* p) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const auto sp = reinterpret_cast<const __attribute__((address_space(4))) int4*>(
+        reinterpret_cast<uintptr_t>(p));
+    return *sp;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ float4 pro7_sload_f4(const float* p) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const auto sp = reinterpret_cast<const __attribute__((address_space(4))) float4*>(
+        reinterpret_cast<uintptr_t>(p));
+    return *sp;
+#else
+    return *reinterpret_cast<const float4*>(p);
+#endif
+}
+__device__ __forceinline__ const void* pro7_scalarize_ptr(const void* p) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint64_t a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(a >> 32));
+    return reinterpret_cast<const void*>(static_cast<uintptr_t>((static_cast<uint64_t>(hi) << 32) | lo));
+#else
+    return p;
+#endif
+}
+
+// sum(q * (2*n - 15)) = 2*sum(q*n) - 15*sum(q).
+__device__ __forceinline__ int32_t pro7_mask_i4_even(uint32_t x) noexcept {
+    return static_cast<int32_t>(x & 0x0f0f0f0fu);
+}
+__device__ __forceinline__ int32_t pro7_mask_i4_odd(uint32_t x) noexcept {
+    return static_cast<int32_t>((x >> 4) & 0x0f0f0f0fu);
+}
+
+__device__ __forceinline__ void pro7_scan_accum_g_m(
+    uint32_t g, uint32_t m, float gsg,
+    int32_t ke0, int32_t ko0, int32_t ke1, int32_t ko1,
+    int32_t ke2, int32_t ko2, int32_t ke3, int32_t ko3,
+    const int4* __restrict__ q8_cta,
+    const float* __restrict__ q_sc_cta,
+    const int4* __restrict__ qsum15_cta,
+    float hd[4]) noexcept
+{
+    const uint32_t mg = m * 4u + g;
+    const int4* qg = q8_cta + mg * 8u;
+    const int4 q0a = pro7_sload_i4(qg + 0);
+    const int4 q1a = pro7_sload_i4(qg + 2);
+    const int4 q2a = pro7_sload_i4(qg + 4);
+    const int4 q3a = pro7_sload_i4(qg + 6);
+    // 4 independent accumulators interleaved across heads -> 0 RAW stalls on v_dot4_i32_i8!
+    int32_t a0 = pro7_sdot4(q0a.x, ke0, 0);
+    int32_t a1 = pro7_sdot4(q1a.x, ke0, 0);
+    int32_t a2 = pro7_sdot4(q2a.x, ke0, 0);
+    int32_t a3 = pro7_sdot4(q3a.x, ke0, 0);
+    const int4 q0b = pro7_sload_i4(qg + 1);
+    const int4 q1b = pro7_sload_i4(qg + 3);
+    const int4 q2b = pro7_sload_i4(qg + 5);
+    const int4 q3b = pro7_sload_i4(qg + 7);
+    a0 = pro7_sdot4(q0a.y, ko0, a0);
+    a1 = pro7_sdot4(q1a.y, ko0, a1);
+    a2 = pro7_sdot4(q2a.y, ko0, a2);
+    a3 = pro7_sdot4(q3a.y, ko0, a3);
+    a0 = pro7_sdot4(q0a.z, ke1, a0);
+    a1 = pro7_sdot4(q1a.z, ke1, a1);
+    a2 = pro7_sdot4(q2a.z, ke1, a2);
+    a3 = pro7_sdot4(q3a.z, ke1, a3);
+    a0 = pro7_sdot4(q0a.w, ko1, a0);
+    a1 = pro7_sdot4(q1a.w, ko1, a1);
+    a2 = pro7_sdot4(q2a.w, ko1, a2);
+    a3 = pro7_sdot4(q3a.w, ko1, a3);
+    a0 = pro7_sdot4(q0b.x, ke2, a0);
+    a1 = pro7_sdot4(q1b.x, ke2, a1);
+    a2 = pro7_sdot4(q2b.x, ke2, a2);
+    a3 = pro7_sdot4(q3b.x, ke2, a3);
+    a0 = pro7_sdot4(q0b.y, ko2, a0);
+    a1 = pro7_sdot4(q1b.y, ko2, a1);
+    a2 = pro7_sdot4(q2b.y, ko2, a2);
+    a3 = pro7_sdot4(q3b.y, ko2, a3);
+    a0 = pro7_sdot4(q0b.z, ke3, a0);
+    a1 = pro7_sdot4(q1b.z, ke3, a1);
+    a2 = pro7_sdot4(q2b.z, ke3, a2);
+    a3 = pro7_sdot4(q3b.z, ke3, a3);
+    a0 = pro7_sdot4(q0b.w, ko3, a0);
+    a1 = pro7_sdot4(q1b.w, ko3, a1);
+    a2 = pro7_sdot4(q2b.w, ko3, a2);
+    a3 = pro7_sdot4(q3b.w, ko3, a3);
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Keep SGPR lifetimes tight to one (g, m) slice so LLVM never spills s_load_dwordx16 via v_writelane!
+    asm volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3) :: "memory");
+#endif
+    const float4 qsc = pro7_sload_f4(q_sc_cta + mg * 4u);
+    const int4 qb15 = pro7_sload_i4(qsum15_cta + mg);
+    hd[0] = fmaf(static_cast<float>((a0 * 2) + qb15.x), gsg * qsc.x, hd[0]);
+    hd[1] = fmaf(static_cast<float>((a1 * 2) + qb15.y), gsg * qsc.y, hd[1]);
+    hd[2] = fmaf(static_cast<float>((a2 * 2) + qb15.z), gsg * qsc.z, hd[2]);
+    hd[3] = fmaf(static_cast<float>((a3 * 2) + qb15.w), gsg * qsc.w, hd[3]);
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(hd[0]), "+v"(hd[1]), "+v"(hd[2]), "+v"(hd[3]) :: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pro7_scan_score_block_q8_sgpr_interior4(
+    const uint2*    tile2_row,
+    const int4*     __restrict__ q8_cta,
+    const float*    __restrict__ q_sc_cta,
+    const int4*     __restrict__ qsum15_cta,
+    const float*    __restrict__ w_cta,
+    uint32_t        col,
+    uint32_t*       __restrict__ d_scores,
+    uint32_t        score_stride, uint32_t M) noexcept
+{
+    const uint2 sc_u2 = tile2_row[8];
+    uint2 cur_01 = tile2_row[0];
+    uint2 cur_23 = tile2_row[1];
+    const float gs[4] = {
+        pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.x & 0xFFFFu)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.x >> 16)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.y & 0xFFFFu)),
+        pro7_fp16_to_f32(static_cast<uint16_t>(sc_u2.y >> 16)),
+    };
+    float h0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float h1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float h2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float h3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        uint2 nxt_01 = make_uint2(0u, 0u);
+        uint2 nxt_23 = make_uint2(0u, 0u);
+        if (g < 3u) {
+            nxt_01 = tile2_row[(g + 1u) * 2u + 0u];
+            nxt_23 = tile2_row[(g + 1u) * 2u + 1u];
+        }
+        const int32_t ke0 = pro7_mask_i4_even(cur_01.x);
+        const int32_t ko0 = pro7_mask_i4_odd(cur_01.x);
+        const int32_t ke1 = pro7_mask_i4_even(cur_01.y);
+        const int32_t ko1 = pro7_mask_i4_odd(cur_01.y);
+        const int32_t ke2 = pro7_mask_i4_even(cur_23.x);
+        const int32_t ko2 = pro7_mask_i4_odd(cur_23.x);
+        const int32_t ke3 = pro7_mask_i4_even(cur_23.y);
+        const int32_t ko3 = pro7_mask_i4_odd(cur_23.y);
+        const float gsg = gs[g];
+        pro7_scan_accum_g_m(g, 0u, gsg, ke0, ko0, ke1, ko1, ke2, ko2, ke3, ko3, q8_cta, q_sc_cta, qsum15_cta, h0);
+        if (M > 1u) pro7_scan_accum_g_m(g, 1u, gsg, ke0, ko0, ke1, ko1, ke2, ko2, ke3, ko3, q8_cta, q_sc_cta, qsum15_cta, h1);
+        if (M > 2u) pro7_scan_accum_g_m(g, 2u, gsg, ke0, ko0, ke1, ko1, ke2, ko2, ke3, ko3, q8_cta, q_sc_cta, qsum15_cta, h2);
+        if (M > 3u) pro7_scan_accum_g_m(g, 3u, gsg, ke0, ko0, ke1, ko1, ke2, ko2, ke3, ko3, q8_cta, q_sc_cta, qsum15_cta, h3);
+        cur_01 = nxt_01;
+        cur_23 = nxt_23;
+    }
+    auto emit_one = [&](uint32_t m, const float hd[4]) noexcept {
+        const float4 wm = pro7_sload_f4(w_cta + m * 4u);
+        float total = fmaf(wm.x, fmaxf(0.0f, hd[0]), 0.0f);
+        total = fmaf(wm.y, fmaxf(0.0f, hd[1]), total);
+        total = fmaf(wm.z, fmaxf(0.0f, hd[2]), total);
+        total = fmaf(wm.w, fmaxf(0.0f, hd[3]), total);
+        const uint32_t key = pro7_score_key(total);
+        d_scores[uint64_t{m} * score_stride + col] = key;
+    };
+    emit_one(0u, h0);
+    if (M > 1u) emit_one(1u, h1);
+    if (M > 2u) emit_one(2u, h2);
+    if (M > 3u) emit_one(3u, h3);
+}
+
 // __noinline__ 1-arg phase helpers keep peak live SGPRs & VGPRs well under Vega20 limits -> 0 spills!
 __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh) noexcept {
     const volatile Pro7PollCtx& vctx = sh.ctx;
@@ -2118,6 +2312,10 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
     const bool box = (eff_flags & kPro7FlagBox64) && lp->box64_meta && lp->box64_minmax &&
                      (past_len > hot_end) && (past_len - hot_end >= 16384u);
 
+    const bool fast_q8 = !use_q12 && !box && M <= 4u && avail > topk;
+    // The final scan barrier retires these CTA-private reads before MQA reuses split_o.
+    static_assert(672u <= kQHeads * kHeadDim);
+    float* cta_buf = st->d_split_o + uint64_t{blockIdx.x} * 672u;
     if (!use_q12) {
         const uint32_t total_groups = M * kIdxHeads * 4u;
         for (uint32_t grp = threadIdx.x; grp < total_groups; grp += blockDim.x) {
@@ -2128,7 +2326,7 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
             }
             const float q_sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_sc = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
-            // Pre-multiply by 0.5f once here instead of per-token per-group!
+            int32_t qsum = 0;
             sh.tile.scan.q_sc[grp] = q_sc * 0.5f;
             // Store Q8 in even/odd de-interleaved order ([q0,q2,q4,q6], [q1,q3,q5,q7]) to pair
             // with pro7_expand_i4_even/odd (bit-exact int32 sdot4 sum, 2.25x fewer unpack VALUs!).
@@ -2141,6 +2339,7 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
                     int32_t qi1 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(sh.tile.scan.q_idx_fp16[d0 + j * 2u + 1u]) * inv_sc));
                     qi0 = (qi0 > 127) ? 127 : ((qi0 < -127) ? -127 : qi0);
                     qi1 = (qi1 > 127) ? 127 : ((qi1 < -127) ? -127 : qi1);
+                    qsum += qi0 + qi1;
                     qe[j] = static_cast<int8_t>(qi0);
                     qo[j] = static_cast<int8_t>(qi1);
                 }
@@ -2150,7 +2349,24 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
                     sh.tile.scan.q8[d0 + 4u + j] = qo[j];
                 }
             }
+            if (fast_q8) {
+                // Transpose (m,h,g) to (m,g,h) for contiguous scalar head loads.
+                const uint32_t dst = (grp & ~15u) + (grp % 4u) * 4u + (grp / 4u) % 4u;
+                const int4* src = reinterpret_cast<const int4*>(sh.tile.scan.q8 + base);
+                reinterpret_cast<int4*>(cta_buf)[2u * dst] = src[0];
+                reinterpret_cast<int4*>(cta_buf)[2u * dst + 1u] = src[1];
+                cta_buf[512u + dst] = q_sc * 0.5f;
+                reinterpret_cast<int32_t*>(cta_buf + 592u)[dst] = -15 * qsum;
+            }
         }
+    }
+    if (fast_q8) {
+        if (threadIdx.x < M * kIdxHeads) cta_buf[576u + threadIdx.x] = sh.tile.scan.w[threadIdx.x];
+        __threadfence();
+        __syncthreads();
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n\tbuffer_wbinvl1\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
     }
     if (box) {
         // Precompute ||q_{m,h}||_2 * (1 + kRelGuard) ONCE for cooperative Wave64 Box64!
@@ -2196,6 +2412,14 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
         uint4* tile4 = sh.tile.scan.rows4[wave_local];
         uint2* tile2 = sh.tile.scan.rows[wave_local];
         const uint8_t* row72 = reinterpret_cast<const uint8_t*>(tile2 + lane * 9u);
+
+        const float* scalar_buf = static_cast<const float*>(pro7_scalarize_ptr(cta_buf));
+        auto pro7_scan_q8_fast_loop = [&](uint32_t blk) {
+            pro7_scan_score_block_q8_sgpr_interior4(
+                tile2 + lane * 9u, reinterpret_cast<const int4*>(scalar_buf), scalar_buf + 512u,
+                reinterpret_cast<const int4*>(scalar_buf + 592u), scalar_buf + 576u,
+                blk * 64u + lane - phys_hot_end, d_scores_ptr, score_stride, M);
+        };
 
         auto score_loaded_block = [&](uint32_t blk) {
             const uint32_t tok = blk * 64u + lane;
@@ -2287,7 +2511,10 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
                             r3 = sn[lane + 192u];
                             if (lane < 32u) r4 = sn[lane + 256u];
                         }
-                        score_loaded_block(b);
+                        if (fast_q8 && b * 64u >= phys_hot_end && b < (phys_past_len >> 6))
+                            pro7_scan_q8_fast_loop(b);
+                        else
+                            score_loaded_block(b);
 #if defined(PRO7_CPU_TEST)
                         ::pro7_emu_wave_sync();
 #endif

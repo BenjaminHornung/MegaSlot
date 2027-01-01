@@ -3307,6 +3307,11 @@ bool resolve_bool_env(const char* env_name, bool default_val) {
     return std::atoi(s) != 0;
 }
 
+bool xtx_spill_trace() {
+    static const bool enabled = resolve_bool_env("NEFON_XTX_SPILL_TRACE", false);
+    return enabled;
+}
+
 // W42-4A: opt-out for routed_up split-K scratch in the fused RMSNorm epilogue (default ON when moe_w2_epilogue_ is active).
 bool routed_up_sk_enabled() {
     static const bool enabled = resolve_bool_env("NEFON_ROUTED_UP_SK", true);
@@ -27740,11 +27745,13 @@ void NemoChonkEngine::spill_hot_tier_to_pageable(int valid_rows) {
     if (!hot_vram_tier_active_) return;
     const auto t0 = std::chrono::steady_clock::now();
     join_deferred_ladder();
+    const auto t_ladder = std::chrono::steady_clock::now();
     invalidate_p1c_vram_slab_tag(/*wait_inflight=*/true);
     kv_mirror_release(/*scratch_lost=*/true);
     mflashkv_drain_all_lookahead();
     flush_all_pageable_append_rings();
     wait_clear_kv_prefetch();
+    const auto t_drain = std::chrono::steady_clock::now();
     if (stream_) {
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
         if (hot_kv_noncoherent_) std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -27937,6 +27944,10 @@ void NemoChonkEngine::spill_hot_tier_to_pageable(int valid_rows) {
     const auto t1 = std::chrono::steady_clock::now();
     const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const double t_sync_ms = ms(t0, t_sync1);
+    if (xtx_spill_trace()) {
+        std::fprintf(stderr, "[xtx-spill-sync] ladder_ms=%.3f drain_ms=%.3f stream_ms=%.3f\n",
+                     ms(t0, t_ladder), ms(t_ladder, t_drain), ms(t_drain, t_sync1));
+    }
     const double t_work_ms = ms(t_sync1, t1);
     hot_tier_last_spill_ms_ = t_work_ms;
     ++hot_tier_spill_count_;
@@ -32544,9 +32555,8 @@ bool NemoChonkEngine::probe_think_close_counterfactual(
         }
     } guard{*this, saved_scores_bytes, saved_use_m1_graphs, backed_up_local_hid, backed_up_dfly_h1};
 
-    // Disable cached M=1 graph replay during probe so clamped scores_buf_bytes is strictly honored,
-    // and force Base 1x1 via ScopedSpecDepthOverride (5.2 ms probe cost).
-    use_m1_graphs_ = false;
+    // A VRAM snapshot clamps score scratch and must never replay an unclamped graph.
+    use_m1_graphs_ = snapshot_m1_allowed(1);
     try {
         ScopedSpecDepthOverride base_1x1(*this, 1, 1);
         int32_t probe_argmax = 0;
@@ -32577,6 +32587,23 @@ bool NemoChonkEngine::probe_think_close_counterfactual(
         return false;
     }
     return out_probe.h39_valid && out_probe.p_ans.valid();
+}
+
+bool NemoChonkEngine::snapshot_m1_allowed(int steps) const noexcept {
+    static const bool enabled = resolve_bool_env("NEFON_XTX_SPILL_SNAPSHOT", false);
+    return longctx_w108h::snapshot_m1_allowed(enabled, local_spill_step(cur_pos_, steps),
+        hsr_snapshot_valid_ && hsr_snap_plan_.host_backed,
+        kv_native_rows(1) && idx_native_rows(1) && !cpu_mqa_runtime_active(),
+        use_m1_graphs_ && v4_loop_enabled_ && gdp_ring_slot_ == 0);
+}
+
+int NemoChonkEngine::local_idx_bucket(int past, int m) const noexcept {
+    static const bool enabled = resolve_bool_env("NEFON_XTX_SPILL_GRID", false);
+    return longctx_w108h::local_idx_bucket(enabled && !in_prefill_eval_ && !active_tree_meta_.active &&
+        m <= verify_buf_rows_ && local_spill_step(past, m) &&
+        kv_native_rows(m) && idx_native_rows(m) && !cpu_mqa_runtime_active() &&
+        dsa_dual_zone_idx_ && !sid64_active_ && !rqbalsa18_morphed_ &&
+        hot_vram_dual_zone_valid_rows_ > 0 && cfg_.dsa_topk == 2048, past + m);
 }
 
 bool NemoChonkEngine::begin_tool_peek(ToolPeekSnapshot& snap, int max_peek_tokens) noexcept {
@@ -32647,8 +32674,7 @@ bool NemoChonkEngine::begin_tool_peek(ToolPeekSnapshot& snap, int max_peek_token
     snap.backed_up_local_hid = backed_up_local_hid;
     snap.backed_up_dfly_h1 = backed_up_dfly_h1;
 
-    // Disable cached M=1 graph replay during peek so clamped scores_buf_bytes is strictly honored.
-    use_m1_graphs_ = false;
+    use_m1_graphs_ = snapshot_m1_allowed(max_peek_tokens);
     return true;
 }
 
@@ -39647,7 +39673,8 @@ void NemoChonkEngine::run_mixer(
             // VRAM/pinned) so the exact GPU scan (Opus K2 / WMMA) reads VRAM-resident keys instead.
             hf::nemochonk::linear_idx_stage::LinearIdxStageInput lis_in{};
             lis_in.enabled            = prefill_linear_idx_stage_;
-            lis_in.idx_pageable        = idx_pageable && idx_int4_ && !pageable_stride_reuse &&
+            lis_in.idx_pageable        = idx_pageable && idx_int4_ && total_pos > idx_layer_bounce_rows &&
+                                          !pageable_stride_reuse &&
                                           !pageable_stride_retrieve && (d_batch_pkt == nullptr) &&
                                           !kv_use_append_ring && !audit_dumper_.enabled();
             lis_in.stream_capturing    = w51_stream_is_capturing(stream_);
@@ -39663,6 +39690,12 @@ void NemoChonkEngine::run_mixer(
             lis_in.row_bytes           = dsa_idx_k_row_bytes_;
             lis_in.bounce_bytes        = pageable_idx_bounce_bytes_;
             lis_in.scratch_bytes       = pfg_scratch_bytes;
+            static const bool stage_verify = resolve_bool_env("NEFON_XTX_SPILL_STAGE", false);
+            lis_in.local_verify = stage_verify && save_spec_hist && M <= verify_buf_rows_ &&
+                local_spill_step(past_len, M) && !in_prefill_eval_ && !hsr_snapshot_valid_ &&
+                !active_tree_meta_.active && !dsa_read_only && !idx_use_layer_bounce &&
+                idx_m_q == M && stream_idx_state_.enabled &&
+                !dsa_idx_bf16_fused_ && idx_h == 4 && idx_d == 128 && cfg_.dsa_topk == 2048;
             const auto lis_plan = hf::nemochonk::linear_idx_stage::plan_linear_idx_stage(lis_in);
             // Wave-110 Track D: a VRAM-staged full layer (Opus K2 on VRAM keys) strictly beats the
             // GSK PCIe slab Key-Outer scan whenever the layer fits in d_scratch_bf16_; GSK stays
@@ -40499,6 +40532,11 @@ void NemoChonkEngine::run_mixer(
                             HF_CUDA_CHECK(cudaEventRecord(cpu_mqa_state_->ev_idx_copy_half[ch.half_idx], stream_));
                         }
                         scorer_idx_ptr = d_idx_stage;
+                        if (lis_in.local_verify && xtx_spill_trace()) {
+                            std::fprintf(stderr, "[xtx-spill-stage] end=%d M=%d layer=%d bytes=%zu chunks=%zu\n",
+                                         total_pos, M, idx_o, lis_plan.full_bytes, lis_plan.num_chunks);
+                        }
+                    } else {
                         if (total_pos > pageable_idx_bounce_rows_) {
                             throw std::runtime_error(
                                 "NemoChonkEngine: 4M/8M unpinned DDR5 indexer requires NEFON_DSA_IDX_CPU_AVX512=1 "
@@ -42655,11 +42693,12 @@ void NemoChonkEngine::run_mixer(
                     }
                 } else if (dz_dpos.active && dsa_sparse_mode && i4_fast_fits) {
                     // Wave-78 Track 3B D1: Dual-Zone [0..H) VRAM + [H..seq) PCIe decode indexer!
+                    const int bucket = d_batch_pkt ? 0 : local_idx_bucket(past_len, M);
                     launch_dsa_idx_stream_decode_i4_fast(
                         d_idx_q_, d_idx_w_scaled_, idx_k_cache,
                         d_idx_scores_, si_state.scores_buf_bytes,
                         d_idx_topk_, d_idx_counts_,
-                        past_len, d_dsa_pos_, dsa_active_row_cap(), M, cfg_.dsa_topk, stream_,
+                        past_len, d_dsa_pos_, bucket ? bucket * 65536 : dsa_active_row_cap(), M, cfg_.dsa_topk, stream_,
                         active_v4_early_stop_, /*uniform_prefix_len=*/false,
                         dz_hot_ptr, dz_dpos.hot_prefix_end, 0, 0);
                 } else if (active_tree_meta_.active != 0) {
@@ -43203,10 +43242,11 @@ void NemoChonkEngine::run_mixer(
                         diag_dump_sid64_step("sid64_eager", idx_o, past_len, M, cfg_.dsa_topk, dz_eager.hot_prefix_end, s_tau, s_ctrl);
                     }
                 } else if (dz_eager.active && eager_i4_fast_fits) {
+                    const int bucket = d_batch_pkt ? 0 : local_idx_bucket(past_len, M);
                     launch_dsa_idx_stream_decode_i4_fast(
                         d_idx_q_, d_idx_w_scaled_, idx_k_cache,
                         score_buf, score_buf_bytes, d_idx_topk_, d_idx_counts_,
-                        past_len, nullptr, dsa_active_row_cap(), M, cfg_.dsa_topk, stream_,
+                        past_len, nullptr, bucket ? bucket * 65536 : dsa_active_row_cap(), M, cfg_.dsa_topk, stream_,
                         nullptr, /*uniform_prefix_len=*/false,
                         dz_eager_hot_ptr, dz_eager.hot_prefix_end, 0, 0);
                     if (__builtin_expect(dsa_sid64_diag_, 0)) {
@@ -49718,6 +49758,23 @@ void NemoChonkEngine::forward_chunk(
               })
             : w110b_v4_seg::V4SegGraphEligibilityResult{false, "whole_graph_active"};
     const bool seg8m_graphs_eligible = seg8m_elig_res.eligible;
+    const int idx_bucket = local_idx_bucket(past_len, M);
+    const bool trace_spill = xtx_spill_trace() && local_spill_step(past_len, M);
+    if (trace_spill) {
+        std::fprintf(stderr,
+            "[xtx-spill-route] past=%d M=%d path=%s seg_reason=%s prefill=%d save=%d logits=%d all=%d "
+            "kv_native=%d idx_native=%d idx_pageable=%d cpu_mqa=%d stride=%d cpu_idx_m1=%d sid_m1=%d "
+            "m1=%d whole_env=%d verify=%d anchor=%d hsr=%d snapshot=%d host_snap=%d cancel=%d pos_buf=%d "
+            "dual_valid=%d grid_bucket=%d\n",
+            past_len, M, can_m1_whole_graph ? "m1" : can_verify_graph ? "verify" :
+            seg8m_graphs_eligible ? "segment" : "fallback", seg8m_elig_res.reason,
+            in_prefill_eval_, save_spec_hist, compute_logits, all_token_logits, kv_native_rows(M),
+            idx_native_rows(M), h_dsa_idx_k_pageable_ && dsa_idx_is_host_ && !idx_native_rows(M),
+            cpu_mqa_runtime_active(), dsa_stride_kv_, want_cpu_avx512_m1, want_sid_gpu_m1,
+            use_m1_graphs_, env_m1_whole_graph, use_verify_graphs_, gdp_spectral_anchor_armed(),
+            hsr_vram_only_dsa_mode_, hsr_snapshot_valid_, hsr_snapshot_valid_ && hsr_snap_plan_.host_backed,
+            cancel_check != nullptr, d_dsa_pos_ && h_dsa_pos_, hot_vram_dual_zone_valid_rows_, idx_bucket);
+    }
     const bool seg8m_ctrl_upload_ok =
         seg8m_graphs_eligible &&
         (d_dsa_ctrl_ != nullptr) && (h_dsa_ctrl_ != nullptr) && (d_dsa_toks_ != nullptr) &&
@@ -49813,6 +49870,7 @@ void NemoChonkEngine::forward_chunk(
             (d_idx_scores_ != nullptr) &&
             (static_cast<size_t>(std::max(1, max_seq_len_)) <= (m1_si.scores_buf_bytes / sizeof(float)));
         const int m1_regime =
+            (idx_bucket << 27) | // bits 27..29 key the captured dual-zone grid
             (m1_sparse ? (m1_hist11 ? 3 : 2) : ((m1_splits > 1) ? 1 : 0)) |
             (m1_splits << 4) |
             ((page_balsa64_active_ && pb64_prune_consumer_ready_ && m1_sparse && m1_pb64_fit && past_len >= 65536) ? (1 << 20) : 0) |
@@ -49909,6 +49967,10 @@ void NemoChonkEngine::forward_chunk(
                 m1_entry = &e;
                 break;
             }
+        }
+        if (trace_spill) {
+            std::fprintf(stderr, "[xtx-spill-whole] past=%d M=1 cached=%d dual_rows=%d\n",
+                         past_len, m1_entry != nullptr, m1_dual_zone_hot_rows);
         }
         if (!m1_entry) {
             int pick = 0;
@@ -50385,6 +50447,7 @@ void NemoChonkEngine::forward_chunk(
             (d_idx_scores_ != nullptr) && (M > 0) && (M <= page_balsa64::kMaxVerifyM) &&
             (static_cast<size_t>(std::max(1, max_seq_len_)) <= (v_si.scores_buf_bytes / sizeof(float)) / static_cast<size_t>(M));
         const int v_regime_base =
+            (idx_bucket << 27) |
             (v_sparse ? (v_hist11 ? 3 : 2) : ((v_mqa_splits > 1) ? 1 : 0)) |
             (v_mqa_splits << 4) |
             (v_mtp_mode << 12) |
@@ -50673,6 +50736,10 @@ void NemoChonkEngine::forward_chunk(
             std::fprintf(stderr, "[verify-route] pos=%d M=%d whole=1 cached=%d hot=%d mirror=%d r2=%d step0=%d dh=%d\n",
                          past_len, M, int(v_entry != nullptr), int(hot_vram_tier_active_), int(kv_mirror_.active()),
                          int(step_v4_macro_r2), int(v_ingraph_step0), int(v_step0_v4_dh_active));
+        }
+        if (trace_spill) {
+            std::fprintf(stderr, "[xtx-spill-whole] past=%d M=%d cached=%d dual_rows=%d\n",
+                         past_len, M, v_entry != nullptr, v_dual_zone_hot_rows);
         }
         if (!v_entry) {
             int pick = 0;

@@ -1072,12 +1072,17 @@ void nemochonk_exl3_moe_w1_fused_grouped_kernel(
     const int warp = tid >> 5;    // 0..7
     const int lane = tid & 31;    // 0..31
     const int n_tiles  = FF >> 4;
-    const int total_kt = L >> 4;
 
     const int total_tiles = persistent ? (n_u * n_nb) : 1;
     const int start_tile  = persistent ? static_cast<int>(blockIdx.x) : 0;
     const int step_tile   = persistent ? static_cast<int>(gridDim.x) : 1;
     for (int tile = start_tile; tile < total_tiles; tile += step_tile) {
+        int total_kt = L >> 4;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1100__)
+        // Keep per-bit loop bounds local to this tile instead of live across the 10-way dispatch.
+        if constexpr (BITS_MODE == 0 && !USE_PREROT && MAX_M >= 4)
+            asm volatile("" : "+s"(total_kt));
+#endif
         const int u_raw = persistent ? (tile / n_nb) : static_cast<int>(blockIdx.y);
         const int nb    = persistent ? (tile - u_raw * n_nb) : static_cast<int>(blockIdx.x);
         if (!persistent && u_raw >= n_u) return;

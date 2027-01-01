@@ -68,7 +68,7 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
     const int lane = threadIdx.x & 31;
     const int nb   = blockIdx.x;
     const int nt0  = (nb << 3) + (warp << 1);
-    const int n_tiles = L >> 4;
+    int n_tiles = L >> 4;
     const int total_kt = FF >> 4;
     const int kt_per   = NB_OUTER ? ((((total_kt >> 3) + k_grid - 1) / k_grid) << 3)
                                   : ((total_kt + k_grid - 1) / k_grid);
@@ -78,6 +78,11 @@ void nemochonk_exl3_moe_w2_splitk_2n_grouped_kernel(
     const int step_uk  = persistent ? static_cast<int>(gridDim.y) : 1;
     int my_arr = 0;
     for (int uk = start_uk; uk < total_uk; uk += step_uk) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1100__)
+        // Keep per-bit trellis strides local to this tile instead of live across the 10-way dispatch.
+        if constexpr (BITS_MODE == 0 && FUSED_REDUCE)
+            asm volatile("" : "+s"(n_tiles));
+#endif
         int uk_eff = uk;
         if constexpr (ALL_LDS || (TUNED && (BITS_MODE == 2 || BITS_MODE == 15 || BITS_MODE == 215))) {
             if (persistent && plan.uniq_idx != nullptr) {

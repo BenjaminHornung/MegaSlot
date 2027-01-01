@@ -36,6 +36,22 @@ namespace hf::nemochonk::longctx_w108h {
 inline constexpr int kW49aNativePinMaxBatchSlots       = 4;
 inline constexpr int kSpilledPrefillPfgMinTokens       = 65536;
 inline constexpr int kDefaultPro7NativeWholeGraphFloor = 393216;
+
+inline constexpr bool local_spill_step(int past, int m, int hot, bool spilled,
+                                      bool batch, bool remote) noexcept {
+    return spilled && !batch && !remote && hot == 131072 && past > hot &&
+           m >= 1 && m <= 8 && past < kDefaultPro7NativeWholeGraphFloor - m;
+}
+
+// Only sizes the dual-zone I4 partition grid. Device position still bounds every scan.
+inline constexpr int local_idx_bucket(bool enabled, int end) noexcept {
+    return enabled && end > 131072 && end <= 327680 ? (end + 65535) / 65536 : 0;
+}
+
+inline constexpr bool snapshot_m1_allowed(bool enabled, bool local, bool host_backed,
+                                          bool native, bool graphs_enabled) noexcept {
+    return enabled && local && host_backed && native && graphs_enabled;
+}
 inline constexpr size_t kAuto1GiBHugeTlbMinPoolBytes   = 512ULL << 20; // 512 MiB
 
 // H1: Determines whether multi-slot configuration permits native-Linux host pool pinning

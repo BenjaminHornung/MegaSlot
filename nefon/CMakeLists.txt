@@ -2287,6 +2287,15 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w115_opus2_fastloop_b4sd_cpu COMMAND test_w115_opus2_fastloop_b4sd_cpu)
 
+    add_executable(test_w115b_c_xtx_ddr5_131k_cpu tests/test_w115b_c_xtx_ddr5_131k_cpu.cpp)
+    target_include_directories(test_w115b_c_xtx_ddr5_131k_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(test_w115b_c_xtx_ddr5_131k_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w115b_c_xtx_ddr5_131k_cpu PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_w115b_c_xtx_ddr5_131k_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w115b_c_xtx_ddr5_131k_cpu COMMAND test_w115b_c_xtx_ddr5_131k_cpu)
+
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
     target_include_directories(test_w87_b4_hang_sid64_none_cpu PRIVATE

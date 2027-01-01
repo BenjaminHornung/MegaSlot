@@ -48,6 +48,7 @@ struct LinearIdxStageInput {
     size_t row_bytes                = 0;    // dsa_idx_k_row_bytes_ (72 for INT4/128)
     size_t bounce_bytes             = 0;    // pageable_idx_bounce_bytes_ (16 MiB)
     size_t scratch_bytes            = 0;    // scratch_bf16_elems_ * sizeof(__nv_bfloat16)
+    bool local_verify = false; // Opt-in solo verify can stage even below the bounce limit.
 };
 
 // Eligible only when the full layer exceeds the single-shot bounce (the CPU / GSK region,
@@ -59,7 +60,8 @@ inline LinearIdxStagePlan plan_linear_idx_stage(const LinearIdxStageInput& in) n
         !in.has_host_idx_layer || !in.use_sparse) {
         return plan;
     }
-    if (in.M <= kMaxCpuDecodeM || in.total_pos <= 0 || in.total_pos <= in.dsa_topk ||
+    const bool verify = in.local_verify && in.M >= 2 && in.M <= 8 && in.row_bytes == 72;
+    if ((!verify && in.M <= kMaxCpuDecodeM) || in.total_pos <= 0 || in.total_pos <= in.dsa_topk ||
         in.row_bytes == 0u || in.bounce_bytes < 2u * in.row_bytes || in.scratch_bytes == 0u) {
         return plan;
     }
@@ -67,7 +69,7 @@ inline LinearIdxStagePlan plan_linear_idx_stage(const LinearIdxStageInput& in) n
     if (linear_kv_stage::safe_mul_overflow(static_cast<size_t>(in.total_pos), in.row_bytes, full_bytes)) {
         return plan;
     }
-    if (full_bytes <= in.bounce_bytes || full_bytes > in.scratch_bytes) {
+    if ((!verify && full_bytes <= in.bounce_bytes) || full_bytes > in.scratch_bytes) {
         return plan;
     }
     const size_t raw_half_bytes = in.bounce_bytes / 2u;

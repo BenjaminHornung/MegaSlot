@@ -4791,6 +4791,14 @@ private:
     std::vector<int32_t> h_v4_m2_cpu_topk_;
     std::vector<int32_t> h_v4_m2_cpu_counts_;
 
+    bool local_spill_step(int past, int m) const noexcept {
+        return longctx_w108h::local_spill_step(past, m, hot_vram_tier_tokens_,
+            hot_vram_tier_spilled_ && pageable_8m_runtime_active(),
+            batch_slab_mode_ || active_batch_num_slots_ > 1 || in_guest_mode_ || kv_row_offset_ != 0,
+            pro7_remote(past + m));
+    }
+    int local_idx_bucket(int past, int m) const noexcept;
+    bool snapshot_m1_allowed(int steps) const noexcept;
     inline bool pageable_8m_runtime_active() const noexcept {
         return longctx_pageable_8m_active_ && !hot_vram_tier_active_;
     }
