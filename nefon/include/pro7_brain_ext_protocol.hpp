@@ -88,6 +88,12 @@ inline constexpr uint32_t kLiveMemDKey128          = 128u;
 inline constexpr uint32_t kLiveMemDKeyDefault      = 256u;
 inline constexpr uint32_t kLiveMemRejectedDKey3072 = 3072u;
 inline constexpr uint64_t kLiveMemHbm2Bytes        = 759316480ull;
+// W116-B RECONCILIATION (engine_contract_repo_kv_slab_v1.json, SHA-256 dcf390ed...): the constant above is the
+// FIXED P7-LiveMem-Full MODULE footprint (Mini 190,914,560 + VaultExt 568,401,920 B) of brain_v1 — it is NOT the
+// 5L Repo-KV Slab. The slab scales at 1,605.65 B/tok: 500K -> 802,825,000 B = 0.74766 GiB ("0.748 GiB"), 2M ->
+// 3,211,300,000 B = 2.99076 GiB ("2.991 GiB"); delta @500K = +43,508,520 B. Deliberately UNCHANGED (load-bearing for
+// the kElasticE0/E1 static_asserts). See nemochonk_repo_kv_slab_5l.hpp (hf::nemochonk::repo_kv_slab_5l).
+static_assert(kLiveMemHbm2Bytes == 759316480ull && kLiveMemHbm2Bytes == 190914560ull + 568401920ull);
 inline constexpr uint32_t kLiveMemHotVaultCards    = 32768u;
 inline constexpr uint32_t kLiveMemMaxCards         = 500000u;
 inline constexpr bool     kLiveMemBosStripEnforced = true;

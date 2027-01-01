@@ -71,6 +71,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_linear_idx_stage.hpp" // Wave-110 Track D: double-buffered linear pinned-bounce INT4 idx staging
 #include "nemochonk_batch_unlock_policy.hpp"
 #include "nemochonk_fastloop_m8_wiring.hpp" // Wave-114-B: FastLoop M=8 host-side control plane (opt-in, read-only)
+#include "nemochonk_fastloop_m8_fused.hpp" // Wave-116 Track A: FastLoop M=8 fused data-plane control core (opt-in, host-only)
 #include "nemochonk_agentic_ttft.hpp"
 #include "nemochonk_schnellspur.hpp"
 #include "nemochonk_generation_policy.hpp"
@@ -2935,6 +2936,12 @@ public:
     // observer: with the flag OFF every counter stays 0 and the token stream is unchanged.
     bool fastloop_m8_enabled() const noexcept { return fastloop_m8_enabled_; }
     fastloop_m8_wiring::TelemetrySnapshot fastloop_m8_telemetry() const noexcept { return fastloop_m8_.telemetry(); }
+    // Wave-116 Track A: FastLoop M=8 FUSED data-plane control core (NEFON_V4_FASTLOOP_M8_FUSED, default 0).
+    // Host-only classifier: evaluates the data-plane gates per solo verify step and counts the steps
+    // whose fused row-split graph would be admissible. The emitter is not wired (emitter_wired = 0), so
+    // every step stays on the bit-identical sequential r=1 + r=2 path with the flag OFF or ON.
+    bool fastloop_m8_fused_enabled() const noexcept { return fastloop_m8_fused_enabled_; }
+    fastloop_m8_fused::FusedTelemetrySnapshot fastloop_m8_fused_telemetry() const noexcept { return fastloop_m8_fused_.telemetry(); }
     int kv_mirror_rows() const noexcept { return kv_mirror_.rows(); }
     // Wave-110 Track D: live proof whether solo decode actually runs on the VRAM KV mirror.
     bool kv_mirror_active() const noexcept { return kv_mirror_.active(); }
@@ -6595,6 +6602,11 @@ private:
     void fastloop_m8_observe_verify_step(
         int M, int K, int n_acc, int64_t base_pos, const int64_t* toks,
         bool grammar_row_mask, float temperature) noexcept;
+    // Wave-116 Track A: FastLoop M=8 fused data-plane gate classifier (no-op unless NEFON_V4_FASTLOOP_M8_FUSED=1).
+    // Called right after the W114-B observer; never touches GPU state, tokens, commits or launches.
+    void fastloop_m8_fused_observe_verify_step(
+        int M, int K, int n_acc, int64_t base_pos, const int64_t* toks,
+        bool grammar_row_mask, float temperature) noexcept;
     void destroy_v4_macro_r2_graphs() noexcept;
     void emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig);
     void emit_v4_macro_r2_body(
@@ -7069,6 +7081,9 @@ private:
     // Wave-114-B: FastLoop M=8 control plane (opt-in; host-only; zero kernel / VRAM change).
     bool fastloop_m8_enabled_ = false;
     fastloop_m8_wiring::Controller fastloop_m8_{};
+    // Wave-116 Track A: FastLoop M=8 fused data-plane control core (opt-in; host-only; zero kernel / VRAM change).
+    bool fastloop_m8_fused_enabled_ = false;
+    fastloop_m8_fused::FusedController fastloop_m8_fused_{};
     std::atomic<const char*> v4_seg_dsa_last_reject_reason_{"none"};
     std::atomic<uint64_t> v4_seg_moe_overlap_launches_{0};
     std::atomic<uint64_t> v4_seg_tail_ingraph_commits_{0};

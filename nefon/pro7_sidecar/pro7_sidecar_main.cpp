@@ -12,6 +12,7 @@
 
 #include "pro7_dsa_kernels_gfx906.hpp"
 #include "pro7_ipc_protocol.hpp"
+#include "../include/nemochonk_repo_kv_slab_5l.hpp" // W116-B: header-only pure C++20 control-plane (no nefon_core linkage)
 
 #include <hip/hip_runtime.h>
 
@@ -171,6 +172,7 @@ struct CliArgs {
     bool        enable_shadowhead = false;
     bool        enable_fou_b4     = false;
     bool        enable_livemem    = false;
+    bool        enable_repo_kv_slab_5l = false;
 };
 
 void print_usage(const char* prog) {
@@ -189,6 +191,7 @@ void print_usage(const char* prog) {
         "  --enable-shadowhead     Opt-in Op 12..13 P7-FP16-ShadowHead (default OFF, 0 B VRAM)\n"
         "  --enable-fou-b4         Opt-in Op 16 FoU-B4 Branch Score & Decide (+0 B HBM2, default OFF)\n"
         "  --enable-livemem        Opt-in Op 17..18 P7-LiveMem / MemCards 3.0 / 5L Repo-KV Slab (default OFF)\n"
+        "  --enable-repo-kv-slab-5l Opt-in 5L Late-Mount Repo-KV Slab on Op 17..18 (NEFON_PRO7_REPO_KV_SLAB_5L, default OFF)\n"
         "  --help                  Show this help\n",
         prog);
 }
@@ -238,6 +241,8 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
             a.enable_fou_b4 = true;
         } else if (arg == "--enable-livemem") {
             a.enable_livemem = true;
+        } else if (arg == "--enable-repo-kv-slab-5l") {
+            a.enable_repo_kv_slab_5l = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             std::exit(0);
@@ -713,10 +718,24 @@ int main(int argc, char** argv) {
         const char* v = std::getenv(name);
         return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
     };
+    auto env_u64_or = [](const char* name, uint64_t dflt) noexcept -> uint64_t {
+        uint64_t v = 0u;
+        const char* s = std::getenv(name);
+        return (s && parse_u64_arg(s, v)) ? v : dflt;
+    };
+    // W116-B: 5L Late-Mount Repo-KV Slab control-plane. Opt-in via NEFON_PRO7_REPO_KV_SLAB_5L=1 or
+    // --enable-repo-kv-slab-5l (default OFF = bit-identical to c647693). It rides on Op 17..18, so
+    // enabling it implies kPro7CapLiveMem; an HBM2 budget miss (E1 + Brain + slab + overlay + B=4
+    // private tails > 15.500 GiB) fails closed and advertises nothing.
+    const hf::nemochonk::repo_kv_slab_5l::SidecarCtl slab5l_ctl =
+        hf::nemochonk::repo_kv_slab_5l::resolve_sidecar_ctl(
+            args.enable_repo_kv_slab_5l || env_flag_on("NEFON_PRO7_REPO_KV_SLAB_5L"),
+            env_u64_or("NEFON_PRO7_REPO_KV_SLAB_5L_TOKENS", 0u));
     const uint32_t brain_caps =
         ((args.enable_shadowhead || env_flag_on("NEFON_PRO7_SHADOW_HEAD")) ? kPro7CapShadowHead : 0u) |
         ((args.enable_fou_b4     || env_flag_on("NEFON_PRO7_FOU_B4"))      ? kPro7CapFouB4      : 0u) |
-        ((args.enable_livemem    || env_flag_on("NEFON_PRO7_LIVEMEM"))     ? kPro7CapLiveMem    : 0u);
+        ((args.enable_livemem    || env_flag_on("NEFON_PRO7_LIVEMEM"))     ? kPro7CapLiveMem    : 0u) |
+        (slab5l_ctl.advertise ? kPro7CapLiveMem : 0u);
 
     hdr->magic0 = kShmMagic0;
     hdr->magic1 = kShmMagic1;
@@ -864,6 +883,11 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(layout.max_tokens),
                     args.k_pro, args.dual_k8v8 ? "dual-576B" : "y1-336B");
 
+        {
+            char slab5l_line[320];
+            if (hf::nemochonk::repo_kv_slab_5l::format_sidecar_log_line(slab5l_ctl, slab5l_line, sizeof(slab5l_line)) > 0)
+                std::fputs(slab5l_line, stdout);
+        }
         uint64_t gpu_tail = 0;
         uint64_t gpu_rsp_head = 0;
         uint64_t cached_gpu_cmd_head = 0;

@@ -21301,6 +21301,65 @@ void NemoChonkEngine::fastloop_m8_observe_verify_step(
     (void)fastloop_m8_.observe_verify_step(in);
 }
 
+// Wave-116 Track A: FastLoop (arXiv:2612.43564) Mixed-Depth M=8 FUSED data-plane control core
+// (NEFON_V4_FASTLOOP_M8_FUSED, default 0). Host-only classifier: with the flag ON it evaluates the
+// data-plane gates on the LIVE engine state (W114-B observer eligibility, r=1 k_micro, M1 top-k reuse,
+// GDP spectral anchor, macro P0-B hooks, LeapStep, MTP wide-res mid-hidden tap, 8-row buffers) and
+// counts the steps whose fused row-split graph would be admissible plus the cutoff histogram a = 0..8.
+// The emitter is not wired in this wave (emitter_wired = 0): every step stays on the bit-identical
+// sequential r=1 + r=2 path. 0 kernel / graph / token / VRAM change; with the flag OFF one branch.
+void NemoChonkEngine::fastloop_m8_fused_observe_verify_step(
+    int M, int K, int n_acc, int64_t base_pos, const int64_t* toks,
+    bool grammar_row_mask, float temperature) noexcept {
+    if (!fastloop_m8_fused_enabled_) return; // default OFF: one branch, zero effect
+    namespace fl = hf::nemochonk::fastloop;
+    namespace fm8 = hf::nemochonk::fastloop_m8_wiring;
+    namespace ff8 = hf::nemochonk::fastloop_m8_fused;
+    fm8::EligibilityInput base{};
+    base.flag_enabled = true;
+    base.batch_slots = fm8::resolve_active_batch_slots(active_batch_num_slots_);
+    base.M = M;
+    base.pro7_remote = pro7_remote(static_cast<int>(base_pos + M));
+    base.effort_tier = static_cast<int>(v4_request_effort_tier_);
+    base.grammar_row_mask = grammar_row_mask;
+    base.temperature = temperature;
+    // +0 B permanent VRAM proof on the LIVE buffers (same inputs as the W114-B observer).
+    fl::WavefrontVramProofInput vp{};
+    vp.v4_macro_scratch_rows = v4_macro_scratch_rows_;
+    vp.v4_macro_x_entry_bytes = v4_macro_x_bytes_;
+    vp.v4_macro_s_cur_bytes = v4_macro_x_bytes_;
+    vp.w111_splitk_max_m = hf::nemochonk::w111::b4_m16_splitk_enabled()
+                               ? hf::nemochonk::w111::kB4TurboMaxM : 8;
+    vp.wy_shadow_enabled = gdp_wy_shadow_active_;
+    vp.wy_shadow_slots = fl::kWyShadowSlots;
+    vp.wy_shadow_max_m = gdp_wy_max_m_;
+    vp.deltalog_enabled = gdp_deltalog_active_;
+    vp.deltalog_max_drafts = gdp_deltalog_max_drafts_;
+    vp.gdp_ring_slots = gdp_deltalog_active_ ? 1 : gdp_ring_slots_;
+    vp.kv_ro_for_r2 = v4_macro_rtr_ro_active_;
+    const fl::WavefrontVramProof proof = fl::verify_zero_extra_vram_budget(vp);
+    base.zero_vram_budget_ok = proof.eligible && proof.extra_permanent_bytes == 0ULL;
+
+    ff8::FusedController::StepInput in{};
+    in.elig.base = base;
+    in.elig.r1_k_micro = active_v4_eff_k_micro();
+    in.elig.topk_reuse_m1 = v4_m2_reuse_m1_topk_;
+    in.elig.spectral_anchor_armed = gdp_spectral_anchor_armed();
+    in.elig.macro_p0b_hooks = v4_macro_p0b_enabled_;
+    in.elig.leapstep_active = v4_leapstep_active_;
+    in.elig.wideres_tap_mid = mtp_wideres_tap_needs_mid_hiddens();
+    in.elig.verify_buf_rows = verify_buf_rows_;
+    in.elig.deltalog_max_m = gdp_deltalog_max_m_;
+    in.elig.macro_scratch_rows = v4_macro_scratch_rows_;
+    in.elig.emitter_wired = false; // this wave: fail-closed to the sequential path
+    in.n_acc = n_acc;
+    in.K = K;
+    in.base_pos = base_pos;
+    in.toks = toks;
+    in.have_back = false; // the back window is drafted only by the (unwired) emitter
+    (void)fastloop_m8_fused_.observe_step(in);
+}
+
 void NemoChonkEngine::emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig) {
     const int H = cfg_.dim;
     nemochonk_set_dec_i32_kernel<<<1, 1, 0, stream_>>>(d_dsa_pos_, d_mtp_pos_);
@@ -22970,6 +23029,9 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
     fastloop_m8_enabled_ = resolve_bool_env("NEFON_V4_FASTLOOP_M8", false);
     fastloop_m8_.reanchor(hf::nemochonk::fastloop::RollbackBackend::kDeltaLog, /*pos=*/0);
     fastloop_m8_.set_enabled(fastloop_m8_enabled_);
+    fastloop_m8_fused_enabled_ = resolve_bool_env("NEFON_V4_FASTLOOP_M8_FUSED", false);
+    fastloop_m8_fused_.set_enabled(fastloop_m8_fused_enabled_);
+    fastloop_m8_fused_.reset(hf::nemochonk::fastloop::RollbackBackend::kDeltaLog, /*pos=*/0);
     v4_halt_tap_parity_ = resolve_bool_env("NEFON_V4_HALT_TAP_PARITY", false);
     v4_macro_r2_w91_opt_ = resolve_bool_env("NEFON_V4_MACRO_R2_W91_OPT", false);
     v4_macro_r2_topk_reuse_ = resolve_bool_env("NEFON_V4_MACRO_R2_TOPK_REUSE", false);
@@ -54805,6 +54867,7 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens(
     res.next_token = argmax[n_acc];
     // Wave-114-B: FastLoop M=8 control-plane observer (greedy T=0 path; no-op unless NEFON_V4_FASTLOOP_M8=1).
     fastloop_m8_observe_verify_step(M, K, n_acc, base_pos, toks, /*grammar_row_mask=*/false, /*temperature=*/0.0f);
+    fastloop_m8_fused_observe_verify_step(M, K, n_acc, base_pos, toks, /*grammar_row_mask=*/false, /*temperature=*/0.0f);
     if (last_logits_rows_ > n_acc) {
         last_logits_selected_row_ = n_acc;
     }
@@ -55279,6 +55342,8 @@ NemoChonkVerifyResult NemoChonkEngine::verify_draft_tokens_sampled(
     // row_mask_fill != nullptr => grammar / response_format constraint => controller falls back.
     fastloop_m8_observe_verify_step(M, K, n_acc, base_pos, toks, /*grammar_row_mask=*/row_mask_fill != nullptr,
                                     /*temperature=*/sp.temperature);
+    fastloop_m8_fused_observe_verify_step(M, K, n_acc, base_pos, toks, /*grammar_row_mask=*/row_mask_fill != nullptr,
+                                          /*temperature=*/sp.temperature);
     if (last_logits_rows_ > n_acc) {
         last_logits_selected_row_ = n_acc;
     }

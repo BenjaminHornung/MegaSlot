@@ -2295,6 +2295,40 @@ if(BUILD_TESTING)
         target_link_options(test_w115b_c_xtx_ddr5_131k_cpu PRIVATE -fsanitize=address,undefined)
     endif()
     add_test(NAME test_w115b_c_xtx_ddr5_131k_cpu COMMAND test_w115b_c_xtx_ddr5_131k_cpu)
+    # CPU-only: Wave-116 Track A FastLoop (arXiv:2612.43564) Mixed-Depth M=8 wavefront FUSED data-plane
+    # control core (NEFON_V4_FASTLOOP_M8_FUSED). Pure C++20 (no HIP): per-row kernel-mode contract,
+    # hazard-free row-split graph choreography (constexpr liveness simulation), 0-ULP commit/rollback over
+    # all 9/9 cutoffs a=0..8 vs the contract fixture AND the 2-slot WY-Shadow host reference, planner parity,
+    # TVD=0 Gumbel-Max coupling, default-OFF / fail-closed invariants, exact <= 31.162 MiB VRAM budget. ASan+UBSan.
+    add_executable(test_w116_a_fastloop_m8_fused_cpu tests/test_w116_a_fastloop_m8_fused_cpu.cpp)
+    target_include_directories(test_w116_a_fastloop_m8_fused_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
+    target_compile_features(test_w116_a_fastloop_m8_fused_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w116_a_fastloop_m8_fused_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w116_a_fastloop_m8_fused_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w116_a_fastloop_m8_fused_cpu COMMAND test_w116_a_fastloop_m8_fused_cpu)
+
+    # CPU-only (0% GPU): Wave-116 Track B 5L Late-Mount Repo-KV Slab (L30..L64, qo=3..7) host/IPC/HTTP
+    # control-plane: kShmAbiVer=1 opcode 0..18 ABI asserts + zero-ABI-break Op 18 wire proof, 5L mask,
+    # unstripped-BOS hard reject (KILL-1), BC/BD Age-0 tombstone manager (120-edit-day simulation,
+    # 0 overflows), Online-LSE side-band parity (<= 1e-6), HBM2 budget reconciliation @500K & @2M,
+    # B=4 zero-copy shared-slab refcounting (KILL-3) and the HTTP bridge. ASan+UBSan.
+    add_executable(test_w116_b_repo_kv_slab_5l_cpu tests/test_w116_b_repo_kv_slab_5l_cpu.cpp)
+    target_include_directories(test_w116_b_repo_kv_slab_5l_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
+    target_compile_features(test_w116_b_repo_kv_slab_5l_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w116_b_repo_kv_slab_5l_cpu PRIVATE -Wall -Wextra -Werror
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w116_b_repo_kv_slab_5l_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w116_b_repo_kv_slab_5l_cpu COMMAND test_w116_b_repo_kv_slab_5l_cpu)
+
 
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
