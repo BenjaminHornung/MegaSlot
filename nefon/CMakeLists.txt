@@ -2347,6 +2347,19 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w117_b_fastloop_m8_emitter_cpu COMMAND test_w117_b_fastloop_m8_emitter_cpu)
 
+    add_executable(test_w119b_b_fastloop_m8_exec_cpu tests/test_w119b_b_fastloop_m8_exec_cpu.cpp)
+    target_include_directories(test_w119b_b_fastloop_m8_exec_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w119b_b_fastloop_m8_exec_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w119b_b_fastloop_m8_exec_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -Wshadow -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w119b_b_fastloop_m8_exec_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w119b_b_fastloop_m8_exec_cpu COMMAND test_w119b_b_fastloop_m8_exec_cpu)
+
 
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)
@@ -2791,6 +2804,11 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     target_link_libraries(test_w118_a_pro7_lazy_truncate_cpu PRIVATE Threads::Threads rt)
     add_test(NAME test_w118_a_pro7_lazy_truncate_cpu COMMAND test_w118_a_pro7_lazy_truncate_cpu)
+
+    add_executable(test_w119b_a_pro7_prefix_skip_cpu tests/test_w119b_a_pro7_prefix_skip_cpu.cpp)
+    target_include_directories(test_w119b_a_pro7_prefix_skip_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(test_w119b_a_pro7_prefix_skip_cpu PRIVATE cxx_std_20)
+    add_test(NAME test_w119b_a_pro7_prefix_skip_cpu COMMAND test_w119b_a_pro7_prefix_skip_cpu)
 
     # CPU-only: Wave-114 P0 (Opus audit) B=4 unlock cap clamp + Pro VII batch crossover.
     set(_w114_inc "${CMAKE_CURRENT_BINARY_DIR}/w114_policy.inc")

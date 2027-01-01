@@ -39,6 +39,7 @@
 #include "nemochonk_w114_prefill_pack.hpp" // Wave-114 C: Step-5 exact byte math + NEFON_PREFILL_2048_PACK planner (pure C++20)
 #include "nemochonk_w115_b4_spill_idx.hpp" // Wave-115 P0: W49A spilled B=4 host-idx stride + decode clock (pure C++20)
 #include "nemochonk_w117_b4_spill_gpu_idx.hpp" // Wave-117 A: opt-in GPU idx for W49A spilled B=4 (pure C++20)
+#include "nemochonk_w119_pro7_prefix_skip.hpp"
 #include "nemochonk_w119_rearm_scrub.hpp" // Wave-119 A: solo spill -> Hot-VRAM re-arm state scrub (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
@@ -190,6 +191,7 @@ constexpr int decode_ckpt_effective_old(int old_pos, int pending_from) noexcept 
 } // namespace w114
 // [W114_POLICY_END]
 
+namespace lastkv { struct Adapter; }
 namespace gdp_strider { template <std::size_t NumDsaLayers> class GdpGateStrider; }
 namespace online_ttt {
 template <std::size_t Rank, std::size_t RingCapacity, std::size_t HiddenDim, std::size_t MaxTopK, typename HiddenT>
@@ -1622,6 +1624,7 @@ public:
 
     NemoChonkEngine();
     ~NemoChonkEngine();
+    const lastkv::Adapter* lastkv_adapter() const noexcept { return lastkv_.get(); }
 
     NemoChonkEngine(const NemoChonkEngine&) = delete;
     NemoChonkEngine& operator=(const NemoChonkEngine&) = delete;
@@ -2832,7 +2835,15 @@ public:
         return pro7_dual_gpu_enabled_ && pro7_client_.connected();
     }
     hf::nemochonk::pro7_ipc::Pro7Stats pro7_dual_gpu_stats() const noexcept {
-        return pro7_client_.stats(pro7_dual_gpu_enabled_);
+        auto stats = pro7_client_.stats(pro7_dual_gpu_enabled_);
+        stats.prefix_skip_enabled = pro7_prefix_.enabled;
+        stats.prefix_skip_hits = pro7_prefix_.hits.load(std::memory_order_relaxed);
+        stats.prefix_skip_rows_saved = pro7_prefix_.saved.load(std::memory_order_relaxed);
+        stats.prefix_skip_fallbacks = pro7_prefix_.fallbacks.load(std::memory_order_relaxed);
+        return stats;
+    }
+    uint64_t w119_rearm_scrub_count() const noexcept {
+        return w119_rearm_scrubs_.load(std::memory_order_relaxed);
     }
     // Wave-117C: NEFON_PRO7_XTX_PHASE_TIMING=1 per-phase XTX/host decode-round profile (lock-free read).
     hf::nemochonk::w117c::XtxPhaseSnapshot pro7_xtx_phase_snapshot() const noexcept {
@@ -2966,6 +2977,7 @@ public:
     bool load_session(const std::string& path);
 
 private:
+    std::unique_ptr<lastkv::Adapter> lastkv_;
     static constexpr int PREFIX_BLOCK_TOKENS = 256;
 
     struct WideConnectionWeights {
@@ -4010,6 +4022,10 @@ private:
     // Wave-106: at most one immutable-prefix upload in flight; the final chunk uploads after Token-0
     // logits are on the host. Every reader of pro7_synced_rows_ / issuer of a Pro VII RPC joins first.
     void pro7_join_upload() noexcept;
+    void reset_sequence_impl(bool preserve_pro7);
+    void pro7_check_restore(std::span<const Hash128> hashes,
+        const std::vector<std::shared_ptr<std::vector<uint8_t>>>& buffers,
+        const std::vector<int>& copied);
     void init_pro7_dual_gpu_if_enabled() noexcept;
     void release_pro7_dual_gpu() noexcept;
     bool pro7_maybe_reconnect_on_reset() noexcept;
@@ -4642,6 +4658,7 @@ private:
     int cur_pos_ = 0;
     std::atomic<int> cur_pos_atomic_{0};
     void set_cur_pos(int p) noexcept {
+        if (fastloop_window_.pos >= 0) fastloop_window_.pos = -1;
         if (p < session_cursor_.pos) session_cursor_.pos = -1;
         cur_pos_ = p;
         cur_pos_atomic_.store(p, std::memory_order_relaxed);
@@ -5115,7 +5132,7 @@ private:
     bool                  w117_b4_spill_gpu_idx_ = false;   // Wave-117 A: NEFON_B4_SPILL_GPU_IDX (default OFF)
     uint64_t              w117_b4_spill_gpu_idx_steps_ = 0;
     uint64_t              w117_b4_spill_gpu_idx_fallbacks_ = 0;
-    uint64_t              w119_rearm_scrubs_ = 0; // Wave-119 A: solo spill -> Hot-VRAM re-arm scrubs
+    std::atomic<uint64_t> w119_rearm_scrubs_{0};
     bool                  p1c_auto_hot_alias_with_remirror_ = true;
     bool                  p1c_hot_alias_env_forced_off_ = false;
     bool                  p1c_hot_alias_dirtied_dual_zone_ = false;
@@ -6310,6 +6327,9 @@ private:
     uint32_t                                              pro7_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultTimeoutMs;
     uint32_t                                              pro7_append_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultAppendTimeoutMs;
     hf::nemochonk::pro7_ipc::Pro7IpcClient                pro7_client_{};
+    nemochonk::w119b::ResidentPrefix pro7_prefix_;
+    bool pro7_restore_pending_ = false;
+    uint32_t pro7_restore_rows_ = 0;
     std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>    pro7_synced_rows_{};
     std::array<std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>, hf::pro7_sidecar::kMaxPro7Slots>
                                                           pro7_slot_synced_rows_{};
@@ -6627,6 +6647,8 @@ private:
     void fastloop_m8_fused_observe_verify_step(
         int M, int K, int n_acc, int64_t base_pos, const int64_t* toks,
         bool grammar_row_mask, float temperature) noexcept;
+    fastloop_m8_fused::FusedController::StepInput fastloop_step_input(
+        int M, int64_t base_pos, bool grammar_row_mask, float temperature) noexcept;
     void destroy_v4_macro_r2_graphs() noexcept;
     void emit_v4_macro_mtp_prep_and_kv(int M, bool batch_dig);
     void emit_v4_macro_r2_body(
@@ -7101,9 +7123,31 @@ private:
     // Wave-114-B: FastLoop M=8 control plane (opt-in; host-only; zero kernel / VRAM change).
     bool fastloop_m8_enabled_ = false;
     fastloop_m8_wiring::Controller fastloop_m8_{};
-    // Wave-116 Track A: FastLoop M=8 fused data-plane control core (opt-in; host-only; zero kernel / VRAM change).
+    // FUSED arms the observer. EXEC also reserves one bounded solo DeltaLog state slot.
     bool fastloop_m8_fused_enabled_ = false;
     fastloop_m8_fused::FusedController fastloop_m8_fused_{};
+    fastloop_m8_fused::ExecWindow fastloop_window_{};
+    struct FastloopDraft {
+        std::vector<int64_t> ids;
+        dh16_tree2::Dh16Top2 top2{};
+        int32_t tok = -1;
+        float prob = 0, last_prob = 0;
+        int np = 0, ne = 0;
+        float probs[8]{}, entropy[8]{};
+        void swap_with(NemoChonkEngine& e) noexcept {
+            std::swap(ids, e.last_draft_ids_);
+            std::swap(top2, e.last_draft_top2_);
+            std::swap(tok, e.last_draft_d0_tok_);
+            std::swap(prob, e.last_draft_d0_prob_);
+            std::swap(last_prob, e.last_draft_prob_);
+            std::swap(np, e.v4_prev_draft_prob_count_);
+            std::swap(ne, e.v4_prev_draft_entropy_count_);
+            std::swap(probs, e.v4_prev_draft_probs_);
+            std::swap(entropy, e.v4_prev_draft_entropies_);
+        }
+    } fastloop_draft_;
+    float* d_fastloop_shadow_ = nullptr;
+    bool fastloop_candidate_ = false, fastloop_ran_ = false;
     std::atomic<const char*> v4_seg_dsa_last_reject_reason_{"none"};
     std::atomic<uint64_t> v4_seg_moe_overlap_launches_{0};
     std::atomic<uint64_t> v4_seg_tail_ingraph_commits_{0};

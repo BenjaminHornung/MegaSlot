@@ -37,11 +37,8 @@
 // /health + /api/stats telemetry (fastloop_m8_fused_v2). The M=8 graph has its own key type
 // (FastLoopM8FusedGraphKey) so it can never alias an ordinary M=4 verify / macro_r2 graph cache entry.
 //
-// Honest scope boundary (unchanged in substance): with the flag ON the engine still emits every token on
-// the bit-identical sequential r=1 + r=2 path. The emitter launches NO kernel in this revision: the live
-// kernel-launching body (back-window speculative r=1 span on the GDP shadow slot, MTP cursors at +4, the
-// 8-row in-graph commit) rewires live KV / GDP / MTP cursors and its bit-exactness can only be proven on
-// live silicon (NOT RUN at 0 % GPU). 0 kernel, 0 graph, 0 token and 0 VRAM change when OFF or ON.
+// W119b: FUSED alone remains plan-only. EXEC enables the greedy eager split in forward_chunk.
+// exec_* counters track actual outcomes separately from the W117 observer's predictions.
 // ============================================================================
 
 #include "nemochonk_fastloop_m8_wiring.hpp"
@@ -1125,7 +1122,37 @@ static_assert(build_emit_plan({.elig = internal::runnable_elig(), .r1_k_micro = 
 
 inline constexpr const char* kTelemetrySchemaV2 = "fastloop_m8_fused_v2";
 
+// A promotion is a one-use lease on the P1 snapshots and shadow post-row-zero state.
+struct ExecWindow {
+    int pos = -1;
+    int micro = 0;
+    int effort = 0;
+    std::array<int64_t, kBack> tokens{};
+    bool matches(int base, const int64_t* ids, int k, int tier) const noexcept {
+        return pos >= 0 && pos == base && micro == k && effort == tier && ids &&
+               std::equal(tokens.begin(), tokens.end(), ids);
+    }
+    bool finish(int base, int accepted_rows, int64_t next) noexcept {
+        pos = accepted_rows == kFront && next == tokens[0] ? base + kFront : -1;
+        return pos >= 0;
+    }
+};
+
+struct ExecCursorScope {
+    int& physical;
+    int& logical;
+    int old_physical, old_logical;
+    ExecCursorScope(int& p, int& l) noexcept
+        : physical(p), logical(l), old_physical(p), old_logical(l) {
+        p += kFront;
+        l += kFront;
+    }
+    ~ExecCursorScope() { physical = old_physical; logical = old_logical; }
+};
+
 struct FusedTelemetrySnapshot {
+    bool exec_enabled = false;
+    uint64_t exec_steps = 0, exec_promotions = 0, exec_rollbacks = 0, exec_fallbacks = 0;
     bool enabled = false;
     bool emitter_wired = false;         // the engine armed the emitter path (set_emitter_wired(true) at init)
     uint64_t steps = 0;                 // verify steps seen with the flag ON
@@ -1168,7 +1195,14 @@ struct FusedTelemetrySnapshot {
     key("schema"); str(kTelemetrySchemaV2); out += ',';
     key("enabled"); b(s.enabled); out += ',';
     key("emitter_wired"); b(s.emitter_wired); out += ',';
-    key("emitter_mode"); str(kEmitterMode); out += ',';
+    key("emitter_mode"); str(s.exec_enabled ? "eager" : kEmitterMode); out += ',';
+    if (s.exec_enabled) {
+        key("exec_enabled"); b(true); out += ',';
+        key("exec_steps"); u64(s.exec_steps); out += ',';
+        key("exec_promotions"); u64(s.exec_promotions); out += ',';
+        key("exec_rollbacks"); u64(s.exec_rollbacks); out += ',';
+        key("exec_fallbacks"); u64(s.exec_fallbacks); out += ',';
+    }
     key("steps"); u64(s.steps); out += ',';
     key("eligible_steps"); u64(s.eligible_steps); out += ',';
     key("emit_steps"); u64(s.emit_steps); out += ',';
@@ -1209,6 +1243,14 @@ struct FusedTelemetrySnapshot {
 
 class FusedController {
 public:
+    void set_exec(bool on) noexcept { exec_ = enabled() && on; }
+    bool exec_enabled() const noexcept { return exec_.load(std::memory_order_relaxed); }
+    void record_exec(bool ran, bool promoted) noexcept {
+        if (!exec_enabled()) return;
+        if (!ran) ++exec_fallbacks_;
+        else if (promoted) ++exec_promotions_;
+        else ++exec_rollbacks_;
+    }
     void set_enabled(bool on) noexcept { enabled_.store(on, std::memory_order_relaxed); }
     [[nodiscard]] bool enabled() const noexcept { return enabled_.load(std::memory_order_relaxed); }
     // Wave-117 Track B: the engine arms the emitter path at init. A default-constructed controller is
@@ -1281,6 +1323,11 @@ public:
 
     [[nodiscard]] FusedTelemetrySnapshot telemetry() const noexcept {
         FusedTelemetrySnapshot s{};
+        s.exec_enabled = exec_enabled();
+        s.exec_promotions = exec_promotions_.load();
+        s.exec_rollbacks = exec_rollbacks_.load();
+        s.exec_steps = s.exec_promotions + s.exec_rollbacks;
+        s.exec_fallbacks = exec_fallbacks_.load();
         s.enabled = enabled();
         s.emitter_wired = emitter_wired();
         s.steps = steps_.load(std::memory_order_relaxed);
@@ -1300,6 +1347,8 @@ public:
 
 private:
     std::array<std::atomic<uint64_t>, kM + 1> cutoff_hist_{};
+    std::atomic<bool> exec_{false};
+    std::atomic<uint64_t> exec_promotions_{0}, exec_rollbacks_{0}, exec_fallbacks_{0};
     std::atomic<bool> enabled_{false};
     std::atomic<bool> emitter_wired_{false};
     std::atomic<uint64_t> steps_{0};

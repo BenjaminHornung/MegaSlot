@@ -1,4 +1,5 @@
 #include "nemochonk_http_server.hpp"
+#include "nemochonk_lastkv_adapter.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w118_think_hardclose.hpp"
 #include "env_compat.hpp"
@@ -12702,6 +12703,7 @@ void NemoChonkHttpServer::run() {
         const auto pro7_stats = engine_.pro7_dual_gpu_stats();
         const auto v4_seg_tel = engine_.v4_seg_graph_telemetry();
         return {
+            {"w119_rearm_scrub_count", engine_.w119_rearm_scrub_count()},
             {"status", "ok"},
             {"engine", "nemochonk"},
             {"version", NEFON_VERSION},
@@ -12711,6 +12713,7 @@ void NemoChonkHttpServer::run() {
             {"backend", "cuda"},
 #endif
             {"features", feats},
+            {"lastkv", lastkv::health(engine_.lastkv_adapter())},
             {"vision", engine_.has_vision()},
             {"vision_status", {
                 {"ready", vs.ready},
@@ -13132,6 +13135,7 @@ void NemoChonkHttpServer::run() {
                     {"host_2mib_spill_ready", engine_.batch_host_2mib_spill_ready()},
                     {"multislot_host_spills", engine_.batch_multislot_host_spills()},
                     {"engine_spill_backpressure", engine_.batch_spill_backpressure_count()},
+                    {"w119_rearm_scrub_count", engine_.w119_rearm_scrub_count()},
                     {"shared_lora_admits", rs.shared_lora_admits},
                     {"divergent_lora_rejects", rs.divergent_lora_rejects},
                     {"grammar_masked_steps", rs.grammar_masked_steps},
@@ -13256,6 +13260,10 @@ void NemoChonkHttpServer::run() {
                     {"rolm_calls", p7.rolm_calls},
                     // Wave-118-A: NEFON_PRO7_LAZY_TRUNCATE=1 rollback-truncate folding telemetry.
                     {"lazy_truncate_enabled", p7.lazy_truncate_enabled},
+                    {"prefix_skip_enabled", p7.prefix_skip_enabled},
+                    {"prefix_skip_hits", p7.prefix_skip_hits},
+                    {"prefix_skip_rows_saved", p7.prefix_skip_rows_saved},
+                    {"prefix_skip_fallbacks", p7.prefix_skip_fallbacks},
                     {"lazy_truncates_deferred", p7.lazy_truncates_deferred},
                     {"lazy_truncates_folded", p7.lazy_truncates_folded},
                     {"lazy_truncates_flushed", p7.lazy_truncates_flushed},

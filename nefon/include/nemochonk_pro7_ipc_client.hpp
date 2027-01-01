@@ -239,6 +239,10 @@ struct Pro7Stats {
     uint64_t lazy_truncates_deferred = 0; // truncate_sequence/slot calls absorbed without a blocking RPC
     uint64_t lazy_truncates_folded   = 0; // (slot, layer) pendings cleared by an overwriting Append
     uint64_t lazy_truncates_flushed  = 0; // eager-equivalent per-layer ResetSeq flush RPCs issued
+    bool prefix_skip_enabled = false;
+    uint64_t prefix_skip_hits = 0;
+    uint64_t prefix_skip_rows_saved = 0;
+    uint64_t prefix_skip_fallbacks = 0;
 };
 
 enum class RttBucket : uint8_t { Handshake, Control, Query, Append, Decode, Rolm };
@@ -1708,6 +1712,13 @@ public:
         lazy_commit_eager_reset_locked(slot_id);
         update_remote_tokens_locked();
         return true;
+    }
+
+    // Validate the joined engine frontier against acknowledged IPC chunks.
+    bool solo_prefix_ready(const std::array<uint32_t, hf::pro7_sidecar::kDsaLayers>& rows) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return check_alive_locked() && rows == slot_layer_past_len_[0] &&
+               rows == layer_past_len_ && lazy_dirty_count_ == 0;
     }
 
     bool connected() const noexcept { return connected_.load(std::memory_order_acquire); }
