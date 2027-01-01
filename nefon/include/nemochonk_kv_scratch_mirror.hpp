@@ -98,7 +98,8 @@ public:
     // eligible_for_step, so the live /health telemetry and the unit tests pin one truth table).
     enum class StepBlocker : uint8_t {
         None = 0, Disabled, DoesNotFit, MOverKeep, NoHostKv, NoDevKv, RowOffset, GuestMode,
-        Pageable8m, CpuMqa, BatchSlab, OtherSlotActive, RingSlot, BatchPacket
+        Pageable8m, CpuMqa, BatchSlab, OtherSlotActive, RingSlot, BatchPacket,
+        LastkvRouting
     };
 
     static constexpr const char* step_blocker_name(StepBlocker b) noexcept {
@@ -117,6 +118,7 @@ public:
             case StepBlocker::OtherSlotActive: return "other_batch_slot_active";
             case StepBlocker::RingSlot: return "gdp_ring_slot";
             case StepBlocker::BatchPacket: return "batch_packet";
+            case StepBlocker::LastkvRouting: return "lastkv_routing";
         }
         return "unknown";
     }

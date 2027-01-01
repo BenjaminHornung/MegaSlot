@@ -1820,7 +1820,7 @@ public:
             if (r.reserved != repo_.generation || r.aux != start + tokens) return false;
             repo_.layer_tokens[layer - kRepoSlabFirstQo] = r.aux;
             if (r.aux == repo_.num_tokens) repo_.valid_layers_mask |= 1u << layer;
-            if (repo_acquired_) repo_active_layers_.store(repo_.valid_layers_mask, std::memory_order_release);
+            publish_repo_active_locked();
         } else {
             repo_active_layers_.store(0, std::memory_order_release);
             repo_ = {};
@@ -1860,8 +1860,7 @@ public:
         repo_n_spans_ = count;
         repo_rebased_ |= rebased;
         repo_acquired_ = acquired;
-        repo_active_layers_.store(acquired && !repo_rebased_ ? repo_.valid_layers_mask : 0,
-                                  std::memory_order_release);
+        publish_repo_active_locked();
         return true;
     }
 
@@ -2414,6 +2413,12 @@ private:
     }
     bool supports_livemem_locked() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapLiveMem) != 0u;
+    }
+    // All five layers or none: an aborted ingest may leave some layers complete (Wave-123 B).
+    void publish_repo_active_locked() noexcept {
+        constexpr uint32_t all = hf::pro7_sidecar::kRepoSlabLayerMask;
+        const bool on = repo_acquired_ && !repo_rebased_ && repo_.valid_layers_mask == all;
+        repo_active_layers_.store(on ? all : 0u, std::memory_order_release);
     }
     bool supports_repo_slab_5l_locked() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapRepoSlab5L) != 0u;

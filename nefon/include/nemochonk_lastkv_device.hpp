@@ -237,11 +237,8 @@ inline void cpu_project_rows(const float* x, int rows, const uint16_t* b, float*
 }
 
 // ---------------------------------------------------------------------------
-// 3. Compact hot-tier layout (Wave-122 target): donors keep the full hot cap, consumers only
-//    the local window. Pure planner; NOT wired into the allocator because every
-//    hot-tier reader/writer indexes with a uniform qo * layer_bytes stride (54 KV + 70 idx
-//    sites in nemochonk_engine.cu plus dsa_kv_layer_dev(), kv_mirror_, prefix ring, batch
-//    slots, pageable spill and the Pro VII sidecar).
+// 3. Compact hot-tier layout: donors keep the full hot cap, consumers only the local window.
+//    Budget planner; the live per-layer tables are in nemochonk_lastkv_reclaim.hpp.
 // ---------------------------------------------------------------------------
 struct CompactLayout {
     std::array<uint64_t, 8> layer_byte_offset{};  // byte offset of layer qo inside the hot budget
@@ -268,7 +265,7 @@ inline constexpr CompactLayout compact_layout(Mode mode, uint32_t donor_hot_rows
 
 // ---------------------------------------------------------------------------
 // 4. Eager hot decode can open after device probes. All other paths stay gated.
-//    Capacity reclaim is blocked until the uniform-stride sites take a per-layer offset/row-cap table.
+//    Capacity reclaim additionally needs the compact per-layer tables (plan_reclaim).
 // ---------------------------------------------------------------------------
 enum class Path : uint8_t { B4K4V2Decode, SoloK4V2Decode, PrefillK4V2, Pro7Remote, Pageable8M, CpuMqaAvx512, Fp8Kv, CapacityReclaim };
 
@@ -279,14 +276,15 @@ struct PathGate {
     const char* reason;
 };
 
-inline constexpr std::array<PathGate, 8> routing_paths(bool active = false) {
+inline constexpr std::array<PathGate, 8> routing_paths(bool active = false, bool compact = false) {
     return {{
     {Path::B4K4V2Decode, "b4_k4v2_decode", active,
      "requires v2 routing opt-in, passed probes and eager disjoint hot slots"},
     {Path::SoloK4V2Decode, "solo_k4v2_decode", active,
      "requires v2 routing opt-in, passed probes and eager hot decode"},
-    {Path::PrefillK4V2, "prefill_k4v2", false,
-     "prefill staging paths unverified"},
+    {Path::PrefillK4V2, "prefill_k4v2", compact,
+     compact ? "compact tier only: consumers hold just the local window, so prefill rows past it use the donor branch"
+             : "prefill staging paths unverified"},
     {Path::Pro7Remote, "pro7_remote", false,
      "remote scan owns the far branch on spilled contexts; donor bank not resident"},
     {Path::Pageable8M, "pageable_8m", false,
@@ -295,9 +293,10 @@ inline constexpr std::array<PathGate, 8> routing_paths(bool active = false) {
      "host AVX-512 MQA path; device projection would cross a D2H boundary per layer"},
     {Path::Fp8Kv, "fp8_kv", false,
      "kv_mode != K4V2; adapter contract is K4V2 EDEN only"},
-    {Path::CapacityReclaim, "capacity_reclaim", false,
-     "compact per-layer hot layout not wired: 54 KV + 70 idx uniform-stride sites in "
-     "nemochonk_engine.cu plus kv_mirror/prefix-ring/batch-slot/pageable/pro7 readers"},
+    {Path::CapacityReclaim, "capacity_reclaim", compact,
+     compact ? "donors linear to slot_hot_cap, consumers 5,120-row rings; no spill, prefix restore or session export"
+             : "compact hot layout inactive: needs NEFON_LASTKV_RECLAIM=1, active routing and a certified "
+               "131,072-token hot tier (see reclaim_reason)"},
     }};
 }
 
@@ -333,7 +332,7 @@ inline Gate can_enable_lastkv_device(bool flag_enable, bool flag_reclaim, const 
         g.blocked_reasons.emplace_back(std::string(p.name) + ": " + p.reason);
     }
     g.routing_ok = false;  // no path supported up to W121
-    g.reclaim_ok = false;  // gated behind verified wiring (Wave-122)
+    g.reclaim_ok = false;  // decided after the routing probes by plan_reclaim (Wave-123)
     return g;
 }
 
@@ -342,16 +341,21 @@ inline Gate can_enable_lastkv_device(bool flag_enable, bool flag_reclaim, const 
 // ---------------------------------------------------------------------------
 struct RoutingCounts {
     std::atomic<uint64_t> cold{0}, warm{0};
+    std::atomic<uint64_t> refused{0};  // compact tier: requests stopped by a ledger or capacity guard
     RoutingCounts() = default;
     RoutingCounts(const RoutingCounts& other) noexcept
-        : cold(other.cold.load(std::memory_order_relaxed)), warm(other.warm.load(std::memory_order_relaxed)) {}
+        : cold(other.cold.load(std::memory_order_relaxed)), warm(other.warm.load(std::memory_order_relaxed)),
+          refused(other.refused.load(std::memory_order_relaxed)) {}
 };
 
 struct DeviceState {
     bool device_active = false;     // matrices on device AND kernel self-check passed
     bool routing_active = false;
     RoutingCounts counts;
-    bool reclaim_enabled = false;   // always false up to W121
+    bool reclaim_enabled = false;   // the compact hot layout is live (Wave-123)
+    const char* reclaim_reason = "NEFON_LASTKV_RECLAIM=0";  // static string: why it is (not) live
+    uint64_t reclaim_stage_bytes = 0;  // staging VRAM outside the arena
+    uint64_t reclaim_undo_bytes = 0;   // pinned host undo rings
     bool self_check_run = false;    // the on-device bit-exact parity gate was executed
     bool self_check_pass = false;
     uint64_t device_bytes = 0;      // actual single allocation size (0 when inactive)
@@ -489,7 +493,17 @@ inline nlohmann::json health(const Adapter* a, const DeviceState& s) {
     j["device_bytes_planned"] = a ? matrix_buffer_v2(a->mode, version).total_bytes : uint64_t(0);
     auto supported = nlohmann::json::array();
     auto gated = nlohmann::json::array();
-    for (const auto& p : routing_paths(s.routing_active)) {
+    const bool compact = s.reclaim_enabled && s.routing_active;
+    j["reclaim_reason"] = s.reclaim_reason;
+    if (compact) {
+        // Live caps of the compact tier (the base schema shows the plan values).
+        j["slot_hot_cap"] = s.slot_hot_cap;
+        j["hot_tokens_cap"] = s.hot_tokens_cap;
+        j["reclaim_stage_bytes"] = s.reclaim_stage_bytes;
+        j["reclaim_undo_host_bytes"] = s.reclaim_undo_bytes;
+        j["reclaim_refusals"] = s.counts.refused.load(std::memory_order_relaxed);
+    }
+    for (const auto& p : routing_paths(s.routing_active, compact)) {
         nlohmann::json entry = {{"path", p.name}, {"supported", p.supported}};
         if (p.supported) entry["scope"] = p.reason;
         if (!p.supported) entry["reason"] = p.reason;

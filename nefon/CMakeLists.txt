@@ -2399,6 +2399,18 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w122b_b_lastkv_v21_routing_cpu COMMAND test_w122b_b_lastkv_v21_routing_cpu)
 
+    add_executable(test_w123_a_lastkv_reclaim_cpu tests/test_w123_a_lastkv_reclaim_cpu.cpp)
+    target_include_directories(test_w123_a_lastkv_reclaim_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w123_a_lastkv_reclaim_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w123_a_lastkv_reclaim_cpu PRIVATE
+            -UNDEBUG -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w123_a_lastkv_reclaim_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w123_a_lastkv_reclaim_cpu COMMAND test_w123_a_lastkv_reclaim_cpu)
+
     add_executable(test_w121_a_fastloop_m8_graph_cpu tests/test_w121_a_fastloop_m8_graph_cpu.cpp)
     target_include_directories(test_w121_a_fastloop_m8_graph_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -2411,6 +2423,23 @@ if(BUILD_TESTING)
         target_link_options(test_w121_a_fastloop_m8_graph_cpu PRIVATE -fsanitize=address,undefined)
     endif()
     add_test(NAME test_w121_a_fastloop_m8_graph_cpu COMMAND test_w121_a_fastloop_m8_graph_cpu)
+
+    # CPU-only (0% GPU): Wave-123 C 5L Repo-KV slab full scan [0, repo_tokens) + short-chat online-LSE
+    # merge. Pure decode helpers (window, regime, graph block) + the real Pro7IpcClient over POSIX SHM
+    # against the sidecar's own pro7_exec_cmd (Op 17 / Op 18) on the 60-CTA fiber emulator of
+    # test_pro7_sidecar_cpu.cpp; a needle at row 7,500 of a 9,000-row slab, FP64 reference < 2e-6. ASan+UBSan.
+    add_executable(test_w123_c_5l_full_repo_decode_cpu tests/test_w123_c_5l_full_repo_decode_cpu.cpp)
+    target_include_directories(test_w123_c_5l_full_repo_decode_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w123_c_5l_full_repo_decode_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w123_c_5l_full_repo_decode_cpu PRIVATE -UNDEBUG -Wall -Wextra -Werror
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O2 -g
+            $<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>) # device "#pragma unroll" under the sanitizers
+        target_link_options(test_w123_c_5l_full_repo_decode_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    target_link_libraries(test_w123_c_5l_full_repo_decode_cpu PRIVATE Threads::Threads rt)
+    add_test(NAME test_w123_c_5l_full_repo_decode_cpu COMMAND test_w123_c_5l_full_repo_decode_cpu)
 
 
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
@@ -2933,6 +2962,21 @@ if(BUILD_TESTING)
         target_link_libraries(test_w117_a_b4_gpu_idx_cpu PRIVATE Threads::Threads)
         add_test(NAME test_w117_a_b4_gpu_idx_cpu COMMAND test_w117_a_b4_gpu_idx_cpu)
     endif()
+    # CPU-only: Wave-123-E (Astra Rank A+B) opt-in NEFON_B4_LOCAL_TOPK_REUSE (idle Pro VII multi-slot
+    # no longer vetoes the local V4 m=1 top-K stash; 24 -> 8 PCIe index scans) + NEFON_B4_ACTIVE_LEN_SCAN_GRID
+    # (spilled B=4 stream-index grid right-sized from the live row length instead of the 2,097,152 slot cap):
+    # route truth table, legacy bit-for-bit veto, stash contract, grid sizing + bit-exact top-K, registry. ASan+UBSan, -Werror.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w123_e_b4_reuse_and_grid_cpu tests/test_w123_e_b4_reuse_and_grid_cpu.cpp)
+        target_include_directories(test_w123_e_b4_reuse_and_grid_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
+        target_compile_features(test_w123_e_b4_reuse_and_grid_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w123_e_b4_reuse_and_grid_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w123_e_b4_reuse_and_grid_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w123_e_b4_reuse_and_grid_cpu PRIVATE Threads::Threads rt)
+        add_test(NAME test_w123_e_b4_reuse_and_grid_cpu COMMAND test_w123_e_b4_reuse_and_grid_cpu)
+    endif()
     # CPU-only: Wave-119 Track A solo 432K spilled turn -> Hot-VRAM re-arm -> B=4 4x68K slot0 state scrub
     # (real AVX-512 indexer + superblock registry, legacy leak repro vs fixed vs fresh boot). ASan+UBSan.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
@@ -2944,6 +2988,24 @@ if(BUILD_TESTING)
         target_link_options(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE -fsanitize=address,undefined)
         target_link_libraries(test_w119_a_solo432k_to_b4_slot0_cpu PRIVATE Threads::Threads)
         add_test(NAME test_w119_a_solo432k_to_b4_slot0_cpu COMMAND test_w119_a_solo432k_to_b4_slot0_cpu)
+    endif()
+    # CPU-only: Wave-123 Track F (Astra 6.3 High Rank C) NEFON_B4_SPILLED_VERIFY_GRAPH: default-OFF
+    # equivalence with d6f3021, fail-closed eligibility matrix (W117 GPU idx, mapped pointers, no CPU MQA,
+    # actual Pro VII dispatch: M=12 passes / M=4 above crossover fails closed), graph-key uniqueness +
+    # LRU/rearm/stride invalidation, telemetry, and a static no-sync/capture-safety audit of the engine
+    # source. ASan+UBSan, -UNDEBUG (asserts on).
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w123_f_b4_spilled_graphs_cpu tests/test_w123_f_b4_spilled_graphs_cpu.cpp)
+        target_include_directories(test_w123_f_b4_spilled_graphs_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w123_f_b4_spilled_graphs_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w123_f_b4_spilled_graphs_cpu PRIVATE -march=native -UNDEBUG -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w123_f_b4_spilled_graphs_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w123_f_b4_spilled_graphs_cpu PRIVATE Threads::Threads)
+        add_test(NAME test_w123_f_b4_spilled_graphs_cpu COMMAND test_w123_f_b4_spilled_graphs_cpu)
     endif()
 
     # CPU-only: Wave-120 Track C legacy solo re-arm hook vs W49A batch-slot prefill (cohort tier/stride
@@ -2981,6 +3043,16 @@ if(BUILD_TESTING)
         target_link_options(test_w122b_c_5l_client_e2e_cpu PRIVATE -fsanitize=address,undefined)
         target_link_libraries(test_w122b_c_5l_client_e2e_cpu PRIVATE Threads::Threads rt)
         add_test(NAME test_w122b_c_5l_client_e2e_cpu COMMAND test_w122b_c_5l_client_e2e_cpu)
+
+        # Wave-123 B: slab producer + POST /ingest against the sidecar's own Op 17/18 kernels (fiber emulator).
+        add_executable(test_w123_b_5l_producer_e2e_cpu tests/test_w123_b_5l_producer_e2e_cpu.cpp)
+        target_include_directories(test_w123_b_5l_producer_e2e_cpu PRIVATE include pro7_sidecar third_party)
+        target_compile_features(test_w123_b_5l_producer_e2e_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w123_b_5l_producer_e2e_cpu PRIVATE -UNDEBUG -Wall -Wextra -Werror
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O2 -g)
+        target_link_options(test_w123_b_5l_producer_e2e_cpu PRIVATE -fsanitize=address,undefined)
+        target_link_libraries(test_w123_b_5l_producer_e2e_cpu PRIVATE Threads::Threads rt)
+        add_test(NAME test_w123_b_5l_producer_e2e_cpu COMMAND test_w123_b_5l_producer_e2e_cpu)
     endif()
 
     # CPU-only: Wave-117 Track C XTX/host 432K Pro VII phase profiler, append routing, zero-copy O/LSE.

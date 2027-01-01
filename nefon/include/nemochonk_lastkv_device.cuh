@@ -20,6 +20,7 @@
 // csrc/nemochonk/nemochonk_lastkv_device.cu (sole TU allowed to launch it).
 
 #include "nemochonk_lastkv_lse.cuh"
+#include <cstddef>
 #include <cstdint>
 
 #if defined(__HIPCC__) || defined(__HIP__) || defined(__CUDACC__)
@@ -75,8 +76,36 @@ constexpr bool lastkv_merge_args_valid(const MergeArgs& a, int rows) noexcept {
            a.lse_out != a.lse_local && a.lse_out != a.lse_donor && rows > 0 && rows <= kProjectMaxRows;
 }
 
+// Wave-123 Track A: one consumer ring plus its undo ring (nemochonk_lastkv_reclaim.hpp). Rows are opaque
+// 8-byte words, so KV (256 B) and idx (72 B) rows share the kernels.
+struct RingView {
+    std::uint8_t* ring = nullptr;  // kRingRows rows
+    std::uint8_t* undo = nullptr;  // undo_rows rows
+    std::uint32_t undo_rows = 0;
+    std::uint32_t row_bytes = 0;
+};
+
+constexpr bool lastkv_ring_args_valid(const RingView& v, const void* rows, std::uint32_t n) noexcept {
+    return v.ring != nullptr && v.undo != nullptr && v.undo_rows > 0 && v.row_bytes > 0 &&
+           (v.row_bytes & 7u) == 0u && rows != nullptr && n > 0;
+}
+
 #if NEFON_LASTKV_DEVICE_HAS_GPU
 // GPU builds: defined in csrc/nemochonk/nemochonk_lastkv_device.cu.
+// dst[i] = logical row first + i, for a ring that holds the rows below `end`.
+bool launch_lastkv_ring_gather(const RingView& v, std::uint8_t* dst, std::uint32_t first, std::uint32_t n,
+                               std::uint32_t end, LastkvDeviceStream_t stream);
+// Stores src[i] as logical row past + i; each replaced row moves to the undo ring. n <= min(undo, ring).
+bool launch_lastkv_ring_commit(const RingView& v, const std::uint8_t* src, std::uint32_t past, std::uint32_t n,
+                               LastkvDeviceStream_t stream);
+// Copies logical rows [lo, hi) from the undo ring back into the ring.
+bool launch_lastkv_ring_restore(const RingView& v, std::uint32_t lo, std::uint32_t hi, LastkvDeviceStream_t stream);
+// Plain row copy between two non-overlapping buffers (slot fork).
+bool launch_lastkv_copy_bytes(std::uint8_t* dst, const std::uint8_t* src, std::size_t bytes,
+                              LastkvDeviceStream_t stream);
+// ctl = [n local lengths | n zero prefixes | n local base rows | n far lengths], each kMaxM entries apart.
+void launch_lastkv_group_rows(std::int32_t* ctl, int n, int local_len, int local_base0, int far0,
+                              LastkvDeviceStream_t stream);
 void launch_lastkv_lengths(int32_t* lengths, int local, int far, LastkvDeviceStream_t stream);
 // Returns false without launching when lastkv_project_args_valid fails.
 bool launch_lastkv_project(const float* x, const std::uint16_t* b, float* y, int rows,

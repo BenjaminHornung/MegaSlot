@@ -2,6 +2,7 @@
 
 #include "nemochonk_exemplar_draft.hpp"
 #include "nemochonk_kv_scratch_mirror.hpp"
+#include "nemochonk_lastkv_reclaim.hpp"
 #include "arena_allocator.cuh"
 #include "cache_scout.hpp"
 #include "evict_planner.hpp"
@@ -45,6 +46,8 @@
 #include "nemochonk_w120_sigusr1_backtrace.hpp" // Wave-120 B: lock-free SIGUSR1 live-deadlock stack dump probe (pure C++20)
 #include "nemochonk_w119_rearm_scrub.hpp" // Wave-119 A: solo spill -> Hot-VRAM re-arm state scrub (pure C++20)
 #include "nemochonk_w120_c_batch_rearm_guard.hpp" // Wave-120 C: legacy solo re-arm hook vs W49A batch-slot prefill (pure C++20)
+#include "nemochonk_w123_b4_reuse_and_grid.hpp" // Wave-123-E: opt-in B=4 top-K reuse (idle Pro VII veto) + active-len scan grid (pure C++20)
+#include "nemochonk_w123_b4_spill_graphs.hpp" // Wave-123 F: opt-in HIP graph capture/replay for W49A spilled B=4 verify & decode on fixed mapped pointers (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -115,6 +118,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_ak5_gdp3_ring.hpp"       // Wave-97 T1: opt-in AK5 4-slot Host-RAM GDP3 loop-excision snapshot ring
 #include "nemochonk_pro7_ipc_client.hpp"   // Wave-98 T2: opt-in Pro VII 16 GiB HBM2 Phase-B POSIX shm IPC client
 #include "nemochonk_repo_kv_slab_5l.hpp"
+#include "nemochonk_repo_kv_slab_5l_producer.hpp" // Wave-123 B: in-process slab producer
 #include "nemochonk_w110b_v4_seg_graphs.hpp" // Wave-110B: V4 Segmented XTX HIP Graphs planner, eligibility, & keys
 #include "nemochonk_w117_c_xtx_phase.hpp"    // Wave-117C: opt-in XTX/host 432K Pro VII per-phase profiler
 
@@ -196,7 +200,7 @@ constexpr int decode_ckpt_effective_old(int old_pos, int pending_from) noexcept 
 } // namespace w114
 // [W114_POLICY_END]
 
-namespace lastkv { struct Adapter; struct DeviceState; struct Route; struct RoutePlan; }
+namespace lastkv { struct RingView; }
 namespace gdp_strider { template <std::size_t NumDsaLayers> class GdpGateStrider; }
 namespace online_ttt {
 template <std::size_t Rank, std::size_t RingCapacity, std::size_t HiddenDim, std::size_t MaxTopK, typename HiddenT>
@@ -1630,7 +1634,7 @@ public:
     NemoChonkEngine();
     ~NemoChonkEngine();
     const lastkv::Adapter* lastkv_adapter() const noexcept { return lastkv_.get(); }
-    // LastKV device state is available after init_lastkv_device(). Reclaim stays gated.
+    // LastKV device state is available after init_lastkv_device().
     const lastkv::DeviceState* lastkv_device_state() const noexcept { return lastkv_dev_.get(); }
     // Layer eligibility only. run_mixer also validates residency and packet geometry.
     lastkv::Route lastkv_route(int qo) const noexcept;
@@ -1694,7 +1698,8 @@ public:
     }
     bool batch_hugepage_partition_ok() const noexcept { return batch_hugepage_partition_ok_; }
     bool batch_host_2mib_spill_ready() const noexcept {
-        return (batch_hugepage_and_unlock_ || pro7_b4_multi_slot_enabled_) &&
+        return !lastkv_compact_active() &&  // consumer rings cannot fill a linear host partition
+               (batch_hugepage_and_unlock_ || pro7_b4_multi_slot_enabled_) &&
                batch_hugepage_partition_ok_ &&
                d_dsa_kv_pageable_ != nullptr && d_dsa_idx_k_pageable_ != nullptr &&
                pageable_slot_cap_ > 0;
@@ -2620,7 +2625,7 @@ public:
     const dh16_tree2::Dh16Tree2Config& dh16_tree2_config() const noexcept { return dh16_tree2_cfg_; }
     const dh16_tree2::Dh16Top2& last_draft_top2() const noexcept { return last_draft_top2_; }
     bool can_verify_tree(int M) const noexcept {
-        return initialized_ && dh16_tree2_enabled_ && opt_.enable_spec_verify &&
+        return initialized_ && dh16_tree2_enabled_ && opt_.enable_spec_verify && !lastkv_compact_active() &&
                !v4_loop_enabled_ && !gdp_wy_shadow_active_ &&
                !pageable_8m_runtime_active() && !cpu_mqa_runtime_active() &&
                d_dsa_kv_cache_ != nullptr && kv_row_offset_ == 0ULL && !batch_slab_mode_ &&
@@ -2852,8 +2857,19 @@ public:
     // Wave-98 T2: Radeon Pro VII (16 GiB HBM2) Phase-B IPC client status (0 B VRAM when OFF).
     pro7_ipc::Pro7IpcClient& pro7_client() noexcept { return pro7_client_; }
     bool pro7_ipc_connected() const noexcept {
-        return pro7_dual_gpu_enabled_ && pro7_client_.connected();
+        // A repo ingest owns the sidecar: no session append, attend or prefill offload may run.
+        return pro7_dual_gpu_enabled_ && !repo_slab_5l_ingesting_.load(std::memory_order_relaxed) &&
+               pro7_client_.connected();
     }
+    // Wave-123 B (NEFON_PRO7_REPO_KV_SLAB_5L, default 0): prefills a BOS-stripped repo in an isolated
+    // guest sequence and streams its K4V2 + I4 rows of qo 3..7 into the mounted slab. The caller holds
+    // the engine (turn gate). The live session is parked, or dropped when parking is unavailable.
+    // Never throws for a refused or aborted ingest; an incomplete slab is never queryable.
+    repo_kv_slab_5l::IngestResult ingest_repo_kv_slab_5l(
+        const repo_kv_slab_5l::RepoSlab5LMeta& meta,
+        std::span<const int32_t> tokens,
+        int64_t bos_token_id,
+        const std::function<bool()>& cancel_check = nullptr);
     // Wave-120 B: must the HTTP `reset_before_prefill` (plan_nemochonk_prefill: prefix_hit >
     // live current_seq_len) be DEFERRED into eval_prefill_impl so W119b-A can evaluate the
     // resident Pro VII prefix candidate? Returns false (=> caller runs the eager reset, which is
@@ -2878,6 +2894,32 @@ public:
     uint64_t w119_rearm_scrub_count() const noexcept {
         return w119_rearm_scrubs_.load(std::memory_order_relaxed);
     }
+    // Wave-123-E: lock-free /api/stats snapshot (NEFON_B4_LOCAL_TOPK_REUSE / NEFON_B4_ACTIVE_LEN_SCAN_GRID).
+    hf::nemochonk::w123::B4ReuseTelemetry b4_reuse_telemetry() const noexcept {
+        hf::nemochonk::w123::B4ReuseTelemetry t{};
+        t.local_topk_reuse_enabled = b4_local_topk_reuse_;
+        t.active_len_grid_enabled  = b4_active_len_grid_;
+        t.topk_reuse_hits          = b4_topk_reuse_hits_.load(std::memory_order_relaxed);
+        t.topk_reuse_veto_pro7     = b4_topk_reuse_veto_pro7_.load(std::memory_order_relaxed);
+        t.topk_reuse_veto_mismatch = b4_topk_reuse_veto_mismatch_.load(std::memory_order_relaxed);
+        t.idx_scans_m1             = b4_idx_scans_m1_.load(std::memory_order_relaxed);
+        t.idx_scans_m2m3           = b4_idx_scans_m2m3_.load(std::memory_order_relaxed);
+        return t;
+    }
+    // Wave-123 F (Astra 6.3 High Rank C): NEFON_B4_SPILLED_VERIFY_GRAPH telemetry for /api/stats.
+    bool w123_b4_spilled_verify_graph_enabled() const noexcept { return w123_b4_spilled_verify_graph_; }
+    uint64_t w123_b4_spill_graph_attempts() const noexcept { return w123_b4_spill_graph_stats_.attempts.load(std::memory_order_relaxed); }
+    uint64_t w123_b4_spill_graph_hits() const noexcept { return w123_b4_spill_graph_stats_.hits.load(std::memory_order_relaxed); }
+    uint64_t w123_b4_spill_graph_captures() const noexcept { return w123_b4_spill_graph_stats_.captures.load(std::memory_order_relaxed); }
+    uint64_t w123_b4_spill_graph_rejects() const noexcept { return w123_b4_spill_graph_stats_.rejects.load(std::memory_order_relaxed); }
+    uint64_t w123_b4_spill_graph_reject_count(int r) const noexcept { return w123_b4_spill_graph_stats_.reject_count(r); }
+    int w123_b4_spill_graph_last_reject() const noexcept { return w123_b4_spill_graph_stats_.last_reject.load(std::memory_order_relaxed); }
+    static const char* w123_b4_spill_graph_reject_str(int r) noexcept {
+        return (r >= 0 && r < hf::nemochonk::w123::kB4SpillGraphRejectCount) ? hf::nemochonk::w123::kB4SpillGraphRejectStr[r] : "out_of_range";
+    }
+    // Wave-123 F: full eligibility (fail closed) for capturing/replaying THIS step's batch graph on the
+    // W49A spilled tier. Pure host-side query over engine state + h_batch_pkt_; no GPU work, no sync.
+    hf::nemochonk::w123::B4SpillGraphEligibility w123_b4_spilled_graph_eligibility(int M, bool dsa_sparse_mode) const noexcept;
     // Wave-120 C: times the legacy solo re-arm hook was refused inside a W49A batch-slot prefill.
     uint64_t w120_rearm_hook_suppressed() const noexcept {
         return w120_rearm_hook_suppressed_.load(std::memory_order_relaxed);
@@ -3025,6 +3067,42 @@ private:
     float*    d_lastkv_idx_proj_ = nullptr;    // v2.1: [16, 4, 128] f32
     void init_lastkv_device();
     void release_lastkv_device() noexcept;
+    // Wave-123 Track A: compact per-layer hot tier (NEFON_LASTKV_RECLAIM=1, nemochonk_lastkv_reclaim.hpp).
+    struct BlockWeights;
+    struct BatchDecodePacket;
+    struct LastkvRun { int slot = 0, row = 0, past = 0, rows = 0; };  // consecutive rows of one slot
+    lastkv::HotLayout hot_layout_;
+    uint8_t* d_lastkv_stage_ = nullptr;        // VRAM staging window, outside the arena
+    lastkv::StageLayout lastkv_stage_{};
+    uint8_t* h_lastkv_undo_ = nullptr;         // pinned host undo rings (kernels only)
+    uint8_t* d_lastkv_undo_ = nullptr;
+    lastkv::UndoLayout lastkv_undo_{};
+    std::vector<lastkv::LayerLedger> lastkv_ledger_;  // [slot * 8 + qo]; donors use .end only
+    bool lastkv_compact_active() const noexcept { return hot_layout_.active; }
+    // Counts the refusal and throws. Callers check every run before they touch a ring row.
+    [[noreturn]] void lastkv_compact_refuse(const char* path, const std::string& why) const;
+    void init_lastkv_reclaim(bool requested);
+    void release_lastkv_reclaim() noexcept;
+    int lastkv_collect_runs(int M, int past_len, const BatchDecodePacket* d_batch_pkt, LastkvRun* out, int cap) const;
+    void lastkv_compact_note_donor_write(int qo, int M, int past_len, const BatchDecodePacket* d_batch_pkt);
+    void run_lastkv_compact_consumer(
+        const BlockWeights& bw, int qo, int M, int past_len, bool read_only, bool idx_k_ready,
+        int mqa_splits, const float* dsa_head_alpha, const BatchDecodePacket* d_batch_pkt);
+    void lastkv_compact_copy_slot(int src_slot, int dst_slot, int prefix_len);
+    // Longest sequence the hot tier can hold. The compact tier bounds solo runs by one slot as well.
+    int hot_sequence_cap() const noexcept {
+        return hot_layout_.active ? int(hot_layout_.slot_hot_cap) : hot_vram_tier_tokens_;
+    }
+    lastkv::RingView lastkv_ring_view(int qo, int slot, bool idx) const noexcept;
+    // Byte offset of layer qo in the active tier. Uniform stride unless the compact tier is live.
+    size_t dsa_kv_layer_off(size_t qo) const noexcept { return hot_layout_.kv_off(int(qo), dsa_kv_layer_bytes_); }
+    size_t dsa_idx_k_layer_off(size_t qo) const noexcept { return hot_layout_.idx_off(int(qo), dsa_idx_k_layer_bytes_); }
+    uint8_t* hot_kv_layer_ptr(size_t qo) const noexcept {
+        return d_dsa_kv_hot_ + hot_layout_.kv_off(int(qo), dsa_kv_hot_layer_bytes_);
+    }
+    uint8_t* hot_idx_layer_ptr(size_t qo) const noexcept {
+        return d_dsa_idx_k_hot_ + hot_layout_.idx_off(int(qo), dsa_idx_k_hot_layer_bytes_);
+    }
     static constexpr int PREFIX_BLOCK_TOKENS = 256;
 
     struct WideConnectionWeights {
@@ -3367,6 +3445,7 @@ private:
 
     struct BatchGraphEntry {
         cudaGraphExec_t exec = nullptr;
+        hf::nemochonk::w123::B4SpillGraphKeyExt w123{}; // Wave-123 F: tier/stride/bucket/slots/adapter/depth/gen (never alias hot & spilled)
         int regime = -1;
         int prefix_k = 0;
         int max_suf_append = 0;
@@ -3462,6 +3541,7 @@ private:
         bool nowait_in_graph = false;
         bool nowait_per_row = false;
         BatchVerifySampleKey sample[MAX_BATCH_SLOTS] = {};
+        hf::nemochonk::w123::B4SpillGraphKeyExt w123{}; // Wave-123 F: tier/stride/bucket/slots/adapter/depth/gen (never alias hot & spilled)
         bool operator==(const BatchVerifyGraphKey&) const = default;
     };
     struct BatchVerifyGraphEntry {
@@ -4058,19 +4138,23 @@ private:
             native_whole_ready, pro7_native_auto_min_pos_);
     }
     bool pro7_remote(int end) const noexcept {
-        return pro7_ipc_connected() && end > pro7_effective_min_pos() &&
+        return !lastkv_compact_active() && pro7_ipc_connected() && end > pro7_effective_min_pos() &&
                static_cast<uint64_t>(end) <= pro7_client_.max_tokens();
     }
     // Wave-106: prefill-time stream upload gate. The last local token count may differ from the decode
     // gate (NEFON_PRO7_STREAM_MIN_TOKENS), so an upload never fires for prompts that fit the XTX mirror.
     bool pro7_stream_remote(int end) const noexcept {
-        return pro7_ipc_connected() && end > pro7_ipc::effective_stream_min_tokens(
+        return !lastkv_compact_active() && pro7_ipc_connected() && end > pro7_ipc::effective_stream_min_tokens(
                                                pro7_stream_min_tokens_, pro7_effective_min_pos()) &&
                static_cast<uint64_t>(end) <= pro7_client_.max_tokens();
     }
     // Wave-106: at most one immutable-prefix upload in flight; the final chunk uploads after Token-0
     // logits are on the host. Every reader of pro7_synced_rows_ / issuer of a Pro VII RPC joins first.
     void pro7_join_upload() noexcept;
+    struct RepoSlab5LIngestAborted {};  // unwinds eval_prefill after a failed slab Append
+    void repo_slab_5l_stream_rows();    // sends the rows of the prefill passes finished so far
+    repo_kv_slab_5l::RepoSlabRowStream* repo_slab_5l_stream_ = nullptr; // set only during an ingest
+    std::atomic<bool> repo_slab_5l_ingesting_{false};
     void reset_sequence_impl(bool preserve_pro7);
     struct Pro7RestoreGuard;
     bool pro7_begin_restore(int common_toks, bool state_matches, bool has_mm);
@@ -4100,6 +4184,12 @@ private:
         const uint8_t* h_kv_base, const uint8_t* h_idx_base,
         size_t slot_phys_stride,
         bool use_native_2mib) noexcept;
+    // Wave-123-E Fix A1: pure predictor of the side-effect-free gate of
+    // pro7_try_attend_batch_slots_layer() for the CURRENT (layer, packet). Evaluated at the
+    // V4_M2_REUSE_M1_TOPK decision so an idle / structurally-unusable sidecar stops vetoing local
+    // top-K reuse. Only consulted when NEFON_B4_LOCAL_TOPK_REUSE=1 (legacy veto otherwise).
+    bool b4_packet_will_use_pro7_route(int qo, int idx_o, int M, bool dsa_sparse_mode,
+                                       bool batch_native_2mib, int batch_slot_cap) const noexcept;
     bool pro7_try_attend_prefill_chunk_layer(
         int qo, int M, int past_len, int total_pos, bool dsa_read_only,
         const uint8_t* h_kv_layer, const uint8_t* h_idx_layer,
@@ -4931,7 +5021,7 @@ private:
     KvScratchMirror::StepBlocker kv_mirror_last_step_blocker_ = KvScratchMirror::StepBlocker::Disabled;
     uint8_t* d_kv_mirror_extra_ = nullptr;
     uint8_t* dsa_kv_layer_dev(int qo) const noexcept {
-        return kv_mirror_.active() ? kv_mirror_.layer(qo) : d_dsa_kv_cache_ + size_t(qo) * dsa_kv_layer_bytes_;
+        return kv_mirror_.active() ? kv_mirror_.layer(qo) : d_dsa_kv_cache_ + dsa_kv_layer_off(size_t(qo));
     }
     bool kv_mirror_has_other_active_slot() const noexcept {
         if (!w49a_batch_decode_ || max_batch_slots_ <= 1) return false;
@@ -5183,6 +5273,21 @@ private:
     bool                  w117_b4_spill_gpu_idx_ = false;   // Wave-117 A: NEFON_B4_SPILL_GPU_IDX (default OFF)
     uint64_t              w117_b4_spill_gpu_idx_steps_ = 0;
     uint64_t              w117_b4_spill_gpu_idx_fallbacks_ = 0;
+    // Wave-123-E (Astra Rank A+B, both default OFF): NEFON_B4_LOCAL_TOPK_REUSE lets the read-only V4
+    // micro-passes reuse the m=1 top-K on a batch packet unless the Pro VII multi-slot RPC would really
+    // fire (idle sidecar no longer forces 24 -> 8 PCIe index scans per deep round); the m=1 stash is
+    // validated against the identical packet (b4_stash_record_*). NEFON_B4_ACTIVE_LEN_SCAN_GRID hands
+    // the live scan length instead of the physical slot cap to the stream-index partitioner.
+    bool                  b4_local_topk_reuse_ = false;
+    bool                  b4_active_len_grid_  = false;
+    hf::nemochonk::w123::B4TopkStashRecord v4_m2_stash_pkt_{};
+    std::atomic<uint64_t> b4_topk_reuse_hits_{0};
+    std::atomic<uint64_t> b4_topk_reuse_veto_pro7_{0};
+    std::atomic<uint64_t> b4_topk_reuse_veto_mismatch_{0};
+    std::atomic<uint64_t> b4_idx_scans_m1_{0};
+    std::atomic<uint64_t> b4_idx_scans_m2m3_{0};
+    bool                  w123_b4_spilled_verify_graph_ = false;   // Wave-123 F: NEFON_B4_SPILLED_VERIFY_GRAPH (default OFF)
+    hf::nemochonk::w123::B4SpillGraphStats w123_b4_spill_graph_stats_{};
     std::atomic<uint64_t> w119_rearm_scrubs_{0};
     // Wave-120 C: >0 while prefill_slot_range()/append_tokens_to_slot() (W49A batch slots) is on the
     // stack; the legacy deferred Hot-VRAM re-arm hook must not fire there (see nemochonk_w120_c_batch_rearm_guard.hpp).
@@ -5995,6 +6100,10 @@ private:
     BatchMtpDraftGraphEntry batch_mtp_draft_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_MTP_GRAPH_CACHE_SLOTS] = {};
     BatchVerifyGraphEntry batch_verify_graph_cache_[MAX_BATCH_SLOTS + 1][BATCH_MTP_GRAPH_CACHE_SLOTS] = {};
     uint64_t batch_mtp_graph_clock_ = 0;
+    // Wave-123 F: bumped by destroy_batch_graphs() (reached via destroy_m1_graphs on spill / rearm, and by
+    // reset_sequence_impl / set_mtp_graphs_enabled / init_impl / set_mask_reserved_992_995) and baked into
+    // every batch verify/decode graph key so a graph captured under an earlier generation is never replayed.
+    uint32_t batch_graph_gen_ = 0;
     EngineStreamIndexState stream_idx_state_{};
     EngineBlock3State block3_state_{};
     PrefillChunkGraphEntry prefill_chunk_graph_cache_[PREFILL_CHUNK_GRAPH_CACHE_SLOTS] = {};
@@ -6402,6 +6511,14 @@ private:
         if (pro7_h_o_out_.size() < elems) pro7_h_o_out_.resize(elems);
         return pro7_h_o_out_.data();
     }
+    // Wave-123 C: short/hot XTX session + slot-0-acquired 5L Repo-KV slab. d_dsa_attn_out_ holds the
+    // session attention and d_pro7_repo_lse_ its exported LSE; stages Q / Q_idx / W_proj, scans the whole
+    // mounted slab [0, repo_tokens) with Op 18 and merges online (FP32 LSE) back into d_dsa_attn_out_.
+    // Fails closed: a rejected scan leaves the session output untouched.
+    bool pro7_repo_slab_5l_merge_short_decode(int qo, int M) noexcept;
+    // [kMaxDecodeM * kQHeads] f32: the session MQA's LSE export (Wave-121 Track C out_lse), device side.
+    // Allocated with the pinned staging slab on connect, freed with it; nullptr when Pro VII is off.
+    float*                                                d_pro7_repo_lse_ = nullptr;
     std::string                                           pro7_shm_name_;
     uint32_t                                              pro7_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultTimeoutMs;
     uint32_t                                              pro7_append_timeout_ms_ = hf::nemochonk::pro7_ipc::kDefaultAppendTimeoutMs;

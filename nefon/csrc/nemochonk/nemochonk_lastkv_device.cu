@@ -15,6 +15,7 @@
 // ============================================================================
 
 #include "nemochonk_lastkv_device.cuh"
+#include "nemochonk_lastkv_reclaim.hpp"
 
 #if NEFON_LASTKV_DEVICE_HAS_GPU
 // Write both row lengths by value so no async copy borrows a host stack address.
@@ -25,6 +26,103 @@ __global__ void lastkv_lengths_kernel(int32_t* lengths, int local, int far) {
 }
 void launch_lastkv_lengths(int32_t* lengths, int local, int far, LastkvDeviceStream_t stream) {
     lastkv_lengths_kernel<<<1, 1, 0, stream>>>(lengths, local, far);
+}
+
+// Wave-123 Track A: compact consumer rings. One thread moves one 8-byte word. Within one launch every
+// ring and undo row is touched by exactly one logical row (n <= kRingRows and n <= undo_rows).
+__global__ void __launch_bounds__(256)
+lastkv_ring_gather_kernel(const uint64_t* __restrict__ ring, const uint64_t* __restrict__ undo,
+                          uint64_t* __restrict__ dst, uint32_t first, uint32_t n, uint32_t end,
+                          uint32_t undo_rows, uint32_t words) {
+    const uint32_t id = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t i = id / words, w = id % words;
+    if (i >= n) return;
+    const uint32_t r = first + i;
+    const uint32_t ring_lo = end > kRingRows ? end - kRingRows : 0u;
+    const uint64_t v = r >= ring_lo ? ring[size_t(r % kRingRows) * words + w]
+                                    : undo[size_t(r % undo_rows) * words + w];
+    dst[size_t(i) * words + w] = v;
+}
+
+__global__ void __launch_bounds__(256)
+lastkv_ring_commit_kernel(uint64_t* __restrict__ ring, uint64_t* __restrict__ undo,
+                          const uint64_t* __restrict__ src, uint32_t past, uint32_t n,
+                          uint32_t undo_rows, uint32_t words) {
+    const uint32_t id = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t i = id / words, w = id % words;
+    if (i >= n) return;
+    const uint32_t r = past + i;
+    uint64_t* const slot = ring + size_t(r % kRingRows) * words + w;
+    if (r >= kRingRows) undo[size_t((r - kRingRows) % undo_rows) * words + w] = *slot;
+    *slot = src[size_t(i) * words + w];
+}
+
+__global__ void __launch_bounds__(256)
+lastkv_ring_restore_kernel(uint64_t* __restrict__ ring, const uint64_t* __restrict__ undo,
+                           uint32_t lo, uint32_t n, uint32_t undo_rows, uint32_t words) {
+    const uint32_t id = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t i = id / words, w = id % words;
+    if (i >= n) return;
+    const uint32_t r = lo + i;
+    ring[size_t(r % kRingRows) * words + w] = undo[size_t(r % undo_rows) * words + w];
+}
+
+__global__ void __launch_bounds__(256)
+lastkv_copy_words_kernel(uint64_t* __restrict__ dst, const uint64_t* __restrict__ src, size_t n) {
+    const size_t i = size_t(blockIdx.x) * 256u + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
+__global__ void lastkv_group_rows_kernel(int32_t* ctl, int n, int local_len, int local_base0, int far0) {
+    const int r = threadIdx.x;
+    if (r >= n) return;
+    ctl[r] = local_len;
+    ctl[kMaxM + r] = 0;
+    ctl[2 * kMaxM + r] = local_base0 + r;
+    ctl[3 * kMaxM + r] = far0 + r;
+}
+
+static unsigned lastkv_word_blocks(size_t words) { return static_cast<unsigned>((words + 255u) / 256u); }
+
+bool launch_lastkv_ring_gather(const RingView& v, uint8_t* dst, uint32_t first, uint32_t n, uint32_t end,
+                               LastkvDeviceStream_t stream) {
+    if (!lastkv_ring_args_valid(v, dst, n)) return false;
+    const uint32_t words = v.row_bytes / 8u;
+    lastkv_ring_gather_kernel<<<lastkv_word_blocks(size_t(n) * words), 256, 0, stream>>>(
+        reinterpret_cast<const uint64_t*>(v.ring), reinterpret_cast<const uint64_t*>(v.undo),
+        reinterpret_cast<uint64_t*>(dst), first, n, end, v.undo_rows, words);
+    return true;
+}
+
+bool launch_lastkv_ring_commit(const RingView& v, const uint8_t* src, uint32_t past, uint32_t n,
+                               LastkvDeviceStream_t stream) {
+    if (!lastkv_ring_args_valid(v, src, n) || n > kRingRows || n > v.undo_rows) return false;
+    const uint32_t words = v.row_bytes / 8u;
+    lastkv_ring_commit_kernel<<<lastkv_word_blocks(size_t(n) * words), 256, 0, stream>>>(
+        reinterpret_cast<uint64_t*>(v.ring), reinterpret_cast<uint64_t*>(v.undo),
+        reinterpret_cast<const uint64_t*>(src), past, n, v.undo_rows, words);
+    return true;
+}
+
+bool launch_lastkv_ring_restore(const RingView& v, uint32_t lo, uint32_t hi, LastkvDeviceStream_t stream) {
+    const uint32_t n = hi > lo ? hi - lo : 0u;
+    if (!lastkv_ring_args_valid(v, v.ring, n) || n > kRingRows || n > v.undo_rows) return false;
+    const uint32_t words = v.row_bytes / 8u;
+    lastkv_ring_restore_kernel<<<lastkv_word_blocks(size_t(n) * words), 256, 0, stream>>>(
+        reinterpret_cast<uint64_t*>(v.ring), reinterpret_cast<const uint64_t*>(v.undo), lo, n, v.undo_rows, words);
+    return true;
+}
+
+bool launch_lastkv_copy_bytes(uint8_t* dst, const uint8_t* src, size_t bytes, LastkvDeviceStream_t stream) {
+    if (!dst || !src || bytes == 0 || (bytes & 7u)) return false;
+    lastkv_copy_words_kernel<<<lastkv_word_blocks(bytes / 8u), 256, 0, stream>>>(
+        reinterpret_cast<uint64_t*>(dst), reinterpret_cast<const uint64_t*>(src), bytes / 8u);
+    return true;
+}
+
+void launch_lastkv_group_rows(int32_t* ctl, int n, int local_len, int local_base0, int far0,
+                              LastkvDeviceStream_t stream) {
+    lastkv_group_rows_kernel<<<1, kMaxM, 0, stream>>>(ctl, n, local_len, local_base0, far0);
 }
 }
 

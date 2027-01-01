@@ -222,6 +222,30 @@ public:
         return handle_compact(req.body);
     }
 
+    // Wave-123 B: POST /ingest (nemochonk_repo_kv_slab_5l_ingest_http.hpp). The prefill runs between
+    // these two calls without mu_. Every successful begin_ingest() needs one end_ingest().
+    bool sidecar_capable() const noexcept { return client_ && client_->supports_repo_slab_5l(); }
+
+    std::optional<HttpResponse> begin_ingest(uint64_t id, uint64_t fingerprint, ps::Pro7RepoSlabMeta& meta) {
+        std::lock_guard<std::mutex> lk(mu_);
+        sync_residency();
+        if (!sidecar_capable()) return unavailable();
+        if (!meta_.slab_id) return make_response(404, error_body("unknown_slab", nullptr, 404));
+        const SharedSlab* s = registry_.slab(static_cast<int32_t>(meta_.slab_id));
+        if (!s || !s->live) return make_response(404, error_body("unknown_slab", nullptr, 404));
+        if (id != meta_.slab_id || fingerprint != s->fingerprint)
+            return make_response(409, error_body("repo_mismatch", nullptr, 409));
+        if (ingesting_) return make_response(409, error_body("ingest_in_progress", nullptr, 409));
+        ingesting_ = true;
+        meta = meta_;
+        return std::nullopt;
+    }
+    void end_ingest() {
+        std::lock_guard<std::mutex> lk(mu_);
+        ingesting_ = false;
+        sync_residency();
+    }
+
 private:
     // Disconnect discards the client's generation even if the next sidecar has the same caps.
     void sync_residency() {
@@ -434,6 +458,7 @@ private:
     pro7_ipc::Pro7IpcClient* client_ = nullptr;
     ps::Pro7RepoSlabMeta meta_{};
     uint32_t capacity_ = 0;
+    bool ingesting_ = false;
     uint64_t budget_ = SharedSlabRegistry::default_budget_bytes();
     std::atomic<bool> enabled_{false};
     uint64_t default_repo_tokens_ = kTokens2m;

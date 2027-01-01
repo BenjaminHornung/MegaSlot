@@ -4,6 +4,7 @@
 #include "nemochonk_w118_think_hardclose.hpp"
 #include "nemochonk_w120_pro7_prefix_skip_http.hpp" // Wave-120 B: HTTP reset_before_prefill <-> Pro VII prefix skip
 #include "nemochonk_repo_kv_slab_5l_wiring.hpp" // Wave-120 C: 5L Repo-KV Slab live HTTP routes (NEFON_PRO7_REPO_KV_SLAB_5L, default OFF)
+#include "nemochonk_repo_kv_slab_5l_ingest_http.hpp" // Wave-123 B: POST /api/repo_kv_slab_5l/ingest
 #include "env_compat.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
@@ -13177,6 +13178,8 @@ void NemoChonkHttpServer::run() {
                     r = hetero_runner_;
                 }
                 if (r) rs = r->batch_unlock_stats();
+                // Wave-123-E: one lock-free snapshot for the b4_* keys below.
+                const hf::nemochonk::w123::B4ReuseTelemetry b4t = engine_.b4_reuse_telemetry();
                 return {
                     {"enabled", engine_.batch_hugepage_and_unlock() || batch_hugepage_and_unlock_enabled_},
                     {"max_slot_tokens_cfg", engine_.batch_max_slot_tokens()},
@@ -13188,6 +13191,33 @@ void NemoChonkHttpServer::run() {
                     {"engine_spill_backpressure", engine_.batch_spill_backpressure_count()},
                     {"w119_rearm_scrub_count", engine_.w119_rearm_scrub_count()},
                     {"w120_rearm_hook_suppressed", engine_.w120_rearm_hook_suppressed()},
+                    // Wave-123-E (Astra Rank A+B): exact top-K reuse / scan-grid diagnostics for the live A/B.
+                    {"b4_local_topk_reuse_enabled", b4t.local_topk_reuse_enabled},
+                    {"b4_active_len_grid_enabled", b4t.active_len_grid_enabled},
+                    {"b4_topk_reuse_hits", b4t.topk_reuse_hits},
+                    {"b4_topk_reuse_veto_pro7", b4t.topk_reuse_veto_pro7},
+                    {"b4_topk_reuse_veto_mismatch", b4t.topk_reuse_veto_mismatch},
+                    {"b4_idx_scans_m1", b4t.idx_scans_m1},
+                    {"b4_idx_scans_m2m3", b4t.idx_scans_m2m3},
+                    {"b4_idx_scans_total", b4t.idx_scans_total()},
+                    // Wave-123 F (Astra 6.3 High Rank C): NEFON_B4_SPILLED_VERIFY_GRAPH hit-rate telemetry
+                    // for the live A/B on 4x 50K-183K spilled cohorts (attempts = spilled-tier steps the gate saw).
+                    {"b4_spill_graph_enabled", engine_.w123_b4_spilled_verify_graph_enabled()},
+                    {"b4_spill_graph_attempts", engine_.w123_b4_spill_graph_attempts()},
+                    {"b4_spill_graph_hits", engine_.w123_b4_spill_graph_hits()},
+                    {"b4_spill_graph_captures", engine_.w123_b4_spill_graph_captures()},
+                    {"b4_spill_graph_rejects", engine_.w123_b4_spill_graph_rejects()},
+                    {"b4_spill_graph_last_reject", [&]() -> nlohmann::json {
+                        const int r = engine_.w123_b4_spill_graph_last_reject();
+                        return {{"code", r}, {"reason", engine_.w123_b4_spill_graph_reject_str(r)}};
+                    }()},
+                    {"b4_spill_graph_reject_hist", [&]() -> nlohmann::json {
+                        nlohmann::json j = nlohmann::json::object();
+                        for (int i = 0; i < hf::nemochonk::w123::kB4SpillGraphRejectCount; ++i) {
+                            j[hf::nemochonk::w123::kB4SpillGraphRejectStr[i]] = engine_.w123_b4_spill_graph_reject_count(i);
+                        }
+                        return j;
+                    }()},
                     {"shared_lora_admits", rs.shared_lora_admits},
                     {"divergent_lora_rejects", rs.divergent_lora_rejects},
                     {"grammar_masked_steps", rs.grammar_masked_steps},
@@ -13306,6 +13336,9 @@ void NemoChonkHttpServer::run() {
                     {"avg_rtt_us", p7.avg_rtt_us},
                     {"decode_rtt_us", p7.decode_rtt_us},
                     {"decode_calls", p7.decode_calls},
+                    // Wave-123-E: DsaDecodeBatchSlots is counted separately from decode_calls
+                    // (I 270-280/1305-1312/1350/2377); export it so the batch A/B is not judged blind.
+                    {"batch_slot_calls", p7.batch_slot_calls},
                     {"append_rtt_us", p7.append_rtt_us},
                     {"append_calls", p7.append_calls},
                     {"rolm_rtt_us", p7.rolm_rtt_us},
@@ -16460,8 +16493,55 @@ void NemoChonkHttpServer::run() {
             svr.Delete(path, slab5l_handler);
             svr.Patch(path, slab5l_handler);
         }
+        // Wave-123 B: seventh route. Holds the turn gate like every other engine user, so it queues
+        // behind a running generation and later requests queue behind it.
+        auto slab5l_ingest = [this, &repo_kv_slab_5l_bridge](const httplib::Request& req, httplib::Response& res) {
+            namespace r5 = hf::nemochonk::repo_kv_slab_5l;
+            const auto cancelled = [&]() {
+                return stop_requested_.load(std::memory_order_relaxed) ||
+                       (req.is_connection_closed && req.is_connection_closed());
+            };
+            const auto run = [&](const r5::RepoSlab5LMeta& meta, std::span<const int32_t> tokens) {
+                r5::IngestResult r;
+                r.generation = meta.generation;
+                idle_gap::IdleGapScheduler::RequestGuard idle_gap_guard(idle_gap_scheduler_);
+                PriorityTurnGate::Lease lease = turn_gate_.acquire(
+                    RequestPriority::Normal, cancelled, 25, /*allow_after_stop=*/false, /*preempt_flag=*/nullptr,
+                    static_cast<uint32_t>(tokens.size()));
+                if (!lease) {
+                    r.error = r5::IngestError::Cancelled;
+                    return r;
+                }
+                BusyGuard busy(busy_);
+                (void)cudaSetDevice(cfg_.device_id);
+                AtomicToolPinLeaseGuard tool_pin_guard(engine_);
+                ToolTombstoneLeaseGuard tool_tombstone_guard(engine_);
+                live_exact_clear();
+                // Park under the session's own adapter before switching to the server default.
+                if (engine_.current_seq_len() > 0 && !engine_.in_guest_mode()) {
+                    const int parked = engine_.park_current_session();
+                    if (parked >= 0) engine_.set_pending_hot_resume_slot(parked);
+                    engine_.reset_sequence();
+                }
+                if (!engine_.set_active_runtime_lora(pinned_lora()))
+                    throw std::runtime_error("repo ingest: pinned runtime LoRA is not loaded");
+                engine_.set_lora_expect_think(false);
+                return engine_.ingest_repo_kv_slab_5l(meta, tokens, tok_.bos_token_id(), cancelled);
+            };
+            const auto out = slab5l_http::serve_ingest(
+                repo_kv_slab_5l_bridge, req.method, req.body, tok_.bos_token_id(), engine_.config().vocab_size,
+                [&](std::string_view text) { return tok_.encode(text, /*add_bos=*/false, /*add_eos=*/false); }, run);
+            res.status = out.status;
+            res.set_content(out.body, out.content_type);
+        };
+        const std::string slab5l_ingest_path(slab5l_http::kIngestPath);
+        svr.Get(slab5l_ingest_path, slab5l_ingest);
+        svr.Post(slab5l_ingest_path, slab5l_ingest);
+        svr.Put(slab5l_ingest_path, slab5l_ingest);
+        svr.Delete(slab5l_ingest_path, slab5l_ingest);
+        svr.Patch(slab5l_ingest_path, slab5l_ingest);
         if (repo_kv_slab_5l_wiring.enabled) {
-            std::fprintf(stderr, "[NemoChonkServer] repo_kv_slab_5l HTTP control plane ON (6 routes, default_repo_tokens=%llu)\n",
+            std::fprintf(stderr, "[NemoChonkServer] repo_kv_slab_5l HTTP control plane ON (7 routes, default_repo_tokens=%llu)\n",
                          static_cast<unsigned long long>(repo_kv_slab_5l_wiring.default_repo_tokens));
         } else {
             std::fprintf(stderr, "[NemoChonkServer] repo_kv_slab_5l HTTP control plane OFF (routes answer 200 {\"enabled\":false})\n");

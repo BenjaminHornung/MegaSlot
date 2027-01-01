@@ -187,9 +187,10 @@ inline const std::vector<Spec>& registry() {
                         "LastKV v2.1 eager hot K4V2 decode on 8L storage (solo or disjoint slots). "
                         "Requires DEVICE_ENABLE and passed device probes. Disables decode graphs."),
         detail::mk_bool("NEFON_LASTKV_RECLAIM", "0",
-                        "Wave-120 Track A: opt-in XTX hot-VRAM capacity reclaim (32,768 -> 115,112/224,905 "
-                        "slot_hot_cap). Refused until the compact per-layer hot layout is wired across every "
-                        "hot-tier reader/writer (Phase 2); default 0"),
+                        "Wave-123 Track A: opt-in compact hot tier. Donor layers keep linear rows, consumer layers a "
+                        "5,120-row ring, in the unchanged 131,072-token budget: slot_hot_cap 115,112 (8to2l) or "
+                        "224,905 (8to1l) at B=4, 506,530 or 1,007,141 solo. Requires ROUTING_ENABLE; B=1 or B=4. "
+                        "Turns off spill to pageable, prefix and session restore and the KV mirror; default 0"),
         detail::mk_str("NEFON_MTP_LEND_PATH", "", nullptr,
                        "Wave-108: optional path to lend_dsa_mtp_v1 safetensors overlay (default empty = off; "
                        "zero-copy verified against donor qo in Core v7.5-S/v8)"),
@@ -1485,6 +1486,12 @@ inline const std::vector<Spec>& registry() {
                         "Reuse verified Pro VII resident blocks during solo prefix restore"),
         detail::mk_bool("NEFON_B4_SPILL_GPU_IDX", "0",
                         "Run B=4 index top-k on GPU after host spill"),
+        detail::mk_bool("NEFON_B4_LOCAL_TOPK_REUSE", "0",
+                        "Wave-123-E: opt-in V4 m=2/m=3 reuse of the m=1 top-K on B=4 batch packets unless the Pro VII multi-slot RPC would really fire (idle sidecar no longer forces 24 -> 8 PCIe index scans per deep round; stash validated against the identical packet; default 0)"),
+        detail::mk_bool("NEFON_B4_ACTIVE_LEN_SCAN_GRID", "0",
+                        "Wave-123-E: opt-in right-sized B=4 stream-index scan grid (pass the live row length instead of the physical slot cap to the partitioner; 192 -> length/topk CTAs, min 8; default 0)"),
+        detail::mk_bool("NEFON_B4_SPILLED_VERIFY_GRAPH", "0",
+                        "Wave-123 F (Astra Rank C): opt-in HIP graph capture & replay for W49A spilled B=4 (32K-262K) local GPU verify & decode on the fixed boot-registered mapped host pointers; requires NEFON_B4_SPILL_GPU_IDX=1, fails closed to the eager path on CPU-idx fallback, CPU MQA, tier transition or any step Pro VII would really serve (default 0)"),
         detail::mk_bool("NEFON_PRO7_DIRECT_OUT", "1",
                         "Unpack Pro VII output directly when there is no hot prefix"),
         detail::mk_bool("NEFON_PRO7_XTX_PHASE_TIMING", "0",
