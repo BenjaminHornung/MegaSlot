@@ -12,6 +12,7 @@
 #include "nemochonk_tool_tombstone.hpp"
 #include "wide_res_fp24.cuh"
 #include "nemochonk_w125_b_specdepth_kvstash.hpp" // Wave-125-B: B4PktLayout / B4HardRows (pure C++20)
+#include "nemochonk_w128_b_pkt_sampler.hpp"       // Wave-128B: B4RowSampleParam (pure C++20)
 
 // Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
 #ifndef MEGA_EARLY_EXIT_IF_STOPPED
@@ -1420,11 +1421,14 @@ void launch_dsa_idx_score_topk_stream_bf16(
     int sid_prune_tile0 = 0,
     const DsaIdxSlabSource* slab_src = nullptr);
 
-// INT4 H4 D128 only. P is the validated full-packet partition count.
+// INT4 H4 D128 only. Slot-grouped dim3(P, B) 1x-PCIe-sweep packet-driven indexer.
+// P is the validated per-slot partition count; max_slot_rows in [1..5] bounds
+// every slot's row count across all replays of a captured graph.
 void launch_dsa_idx_score_topk_stream_dpos_pkt(
     const float* iq, const float* iw, const uint8_t* cache, float* scores,
     int32_t* indices, int32_t* counts, const int32_t* d_slot_phys_base,
-    const int32_t* d_row_last_pos, size_t idx_row_bytes, int M, int topk,
+    const int32_t* d_row_last_pos, const int32_t* d_row_off,
+    size_t idx_row_bytes, int B, int M, int max_slot_rows, int topk,
     int P, bool vram, cudaStream_t stream);
 
 void launch_dsa_idx_score_topk_stream_dpos(
@@ -2737,6 +2741,19 @@ void launch_nemochonk_gpu_sample_verify_dice(
     bool mask_reserved_992_995 = false,
     const uint64_t* d_row_seeds = nullptr);
 
+// Wave-128B: Device-packet-driven per-row verify sampler (handles arbitrary per-row
+// temperature / top_k / top_p / min_p / rng_seed / row_k / greedy / DICE in one fixed
+// HIP-Graph-capturable launch sequence with zero opaque args).
+void launch_nemochonk_gpu_sample_verify_pkt(
+    const float* d_logits,
+    int M, int V,
+    const hf::nemochonk::w128b::B4RowSampleParam* d_row_params,
+    const int32_t* d_draft_ids,
+    int n_drafts,
+    GpuSampleRowOut* d_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995 = false);
+
 // Wave-83 Track 2: HIP-Graph-capturable static uniform logit-bias kernel for nowait_bias.
 // Exits immediately when d_bias_strength[0] == 0.0f (outside [THINK]).
 void launch_nemochonk_apply_static_bias(
@@ -2836,7 +2853,9 @@ void launch_nemochonk_router_topk(
     cudaStream_t stream,
     const int32_t* d_early_stop = nullptr,
     const half* wss_phi_row = nullptr,
-    uint32_t root_row_mask = 1u);
+    uint32_t root_row_mask = 1u,
+    float mtp_only_tau_override = 0.0f,
+    int mtp_only_min_k_override = 0);
 
 // PSR Training-Free Cache-Prior Reranking (arXiv:2610.34721) over Tier-0 VRAM residency:
 //   - Always keeps top `psr_protect` (default 2) experts unchanged.

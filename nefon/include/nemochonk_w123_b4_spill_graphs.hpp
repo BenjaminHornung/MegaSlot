@@ -306,12 +306,15 @@ enum class B4SpillGraphInvalidateReason : uint8_t {
 // Snapshot of every fixed device address & layout invariant baked into captured spilled B=4
 // verify/decode graphs. Preservation across TierToggle is permitted ONLY if valid() and exact ==.
 struct B4SpillGraphInvariant {
-    uintptr_t kv_ptr = 0;          // d_dsa_kv_pageable_
-    uintptr_t idx_ptr = 0;         // d_dsa_idx_k_pageable_
-    uintptr_t pkt_ptr = 0;         // d_batch_pkt_
-    int       phys_stride = 0;     // pageable_slot_cap_
-    size_t    kv_layer_bytes = 0;  // dsa_kv_pageable_layer_bytes_
-    size_t    idx_layer_bytes = 0; // dsa_idx_k_pageable_layer_bytes_
+    uintptr_t kv_ptr = 0;               // d_dsa_kv_pageable_
+    uintptr_t idx_ptr = 0;              // d_dsa_idx_k_pageable_
+    uintptr_t pkt_ptr = 0;              // d_batch_pkt_
+    int       phys_stride = 0;          // pageable_slot_cap_
+    size_t    kv_layer_bytes = 0;       // dsa_kv_pageable_layer_bytes_
+    size_t    idx_layer_bytes = 0;      // dsa_idx_k_pageable_layer_bytes_
+    uintptr_t vram_idx_outside_ptr = 0; // Wave-129A: d_b4_vram_idx_outside_slab_ (0 when OFF)
+    uintptr_t vram_idx_pkt_ptr = 0;     // Wave-129A: d_b4_vram_idx_pkt_ (0 when OFF)
+    int       vram_idx_slot_cap = 0;    // Wave-129A: b4_vram_idx_slot_cap_ (0 when OFF)
 
     [[nodiscard]] constexpr bool valid() const noexcept {
         return kv_ptr != 0 && idx_ptr != 0 && pkt_ptr != 0 &&
@@ -369,6 +372,7 @@ struct B4SpillGraphKeyExt {
     bool v4_base = false;            // !step_v4_active (Base 1x1 vs V4 micro-loop body)
     bool gdp_commit = false;         // commit_gdp (GDP delta-log commit captured or not)
     uint32_t graph_gen = 0;          // bumped by destroy_batch_graphs() on spill / rearm / stride change
+    bool vram_idx_pool = false;      // Wave-129A: never alias GDDR6 VRAM-idx steps (<= S_eff) with Host-DDR5 fallback (> S_eff)
     bool operator==(const B4SpillGraphKeyExt&) const = default;
 };
 

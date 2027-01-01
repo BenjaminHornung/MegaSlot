@@ -51,7 +51,9 @@
 #include "nemochonk_w123_b4_reuse_and_grid.hpp" // Wave-123-E: opt-in B=4 top-K reuse (idle Pro VII veto) + active-len scan grid (pure C++20)
 #include "nemochonk_w123_b4_spill_graphs.hpp" // Wave-123 F: opt-in HIP graph capture/replay for W49A spilled B=4 verify & decode on fixed mapped pointers (pure C++20)
 #include "nemochonk_w125_b4_vram_box64.hpp" // Wave-125-A: opt-in 17 MiB Box64 in XTX VRAM for the spilled B=4 DSA indexer (NEFON_B4_VRAM_BOX64_INDEX; pure C++20 + HIP launcher decl)
+#include "nemochonk_w128_b_pkt_sampler.hpp"
 #include "nemochonk_w125_b_specdepth_kvstash.hpp" // Wave-125-B: per-slot SpecDepth + V4 m=2..k active-row compaction + DSA K4V2 gather stash (pure C++20)
+#include "nemochonk_w129_a_vram_idx_mtp_tau.hpp" // Wave-129A: Elastic XTX GDDR6 VRAM Index Pool for spilled B=4 + MTP-1L-only TVD=0 Top-K Tau/MinK (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -2949,6 +2951,9 @@ public:
     uint64_t b4_pkt_indexer_calls() const noexcept { return b4_pkt_indexer_calls_.load(std::memory_order_relaxed); }
     uint64_t b4_pkt_indexer_fallbacks() const noexcept { return b4_pkt_indexer_fallbacks_.load(std::memory_order_relaxed); }
     uint64_t b4_pkt_indexer_perm_collapsed() const noexcept { return b4_pkt_indexer_perm_collapsed_.load(std::memory_order_relaxed); }
+    bool b4_pkt_sampler_enabled() const noexcept { return b4_pkt_sampler_enabled_; }
+    uint64_t b4_pkt_sampler_calls() const noexcept { return b4_pkt_sampler_calls_.load(std::memory_order_relaxed); }
+    uint64_t b4_pkt_sampler_fallbacks() const noexcept { return b4_pkt_sampler_fallbacks_.load(std::memory_order_relaxed); }
     hf::nemochonk::w123::B4ReuseTelemetry b4_reuse_telemetry() const noexcept {
         hf::nemochonk::w123::B4ReuseTelemetry t{};
         t.local_topk_reuse_enabled = b4_local_topk_reuse_;
@@ -2971,6 +2976,19 @@ public:
     int    w127b_mtp_experts_resident() const noexcept { return moe_pool_.mtp_experts_resident(); }
     int    w127b_mtp_experts_total() const noexcept { return moe_pool_.mtp_experts_total(); }
     bool   n48_router_trace_active() const noexcept { return n48_router_trace_.active(); }
+    // Wave-129A: Elastic Zero-TTM-Cliff XTX GDDR6 VRAM Index Pool + MTP-1L-only Top-K Tau/MinK getters.
+    bool     w129a_b4_vram_idx_pool_active() const noexcept { return b4_vram_idx_pool_active_; }
+    int      w129a_b4_vram_idx_slot_cap() const noexcept { return b4_vram_idx_slot_cap_; }
+    int      w129a_b4_vram_idx_hot_layers() const noexcept { return b4_vram_idx_hot_layers_; }
+    double   w129a_b4_vram_idx_outside_mib() const noexcept { return double(b4_vram_idx_outside_bytes_) / (1024.0 * 1024.0); }
+    double   w129a_b4_vram_idx_total_mib() const noexcept { return double(b4_vram_idx_total_bytes_) / (1024.0 * 1024.0); }
+    double   w129a_b4_vram_idx_probe_gbs() const noexcept { return b4_vram_idx_probe_gbs_; }
+    uint64_t w129a_b4_vram_idx_steps() const noexcept { return b4_vram_idx_steps_.load(std::memory_order_relaxed); }
+    uint64_t w129a_b4_vram_idx_host_fallbacks() const noexcept { return b4_vram_idx_host_fallbacks_.load(std::memory_order_relaxed); }
+    uint64_t w129a_b4_vram_idx_catchup_syncs() const noexcept { return b4_vram_idx_catchup_syncs_.load(std::memory_order_relaxed); }
+    uint64_t w129a_b4_vram_idx_pcie_bytes_saved() const noexcept { return b4_vram_idx_pcie_bytes_saved_.load(std::memory_order_relaxed); }
+    float    w129a_mtp_only_topk_tau() const noexcept { return mtp_only_topk_tau_; }
+    int      w129a_mtp_only_min_k() const noexcept { return mtp_only_min_k_; }
     // Wave-123 F (Astra 6.3 High Rank C): NEFON_B4_SPILLED_VERIFY_GRAPH telemetry for /api/stats.
     bool w123_b4_spilled_verify_graph_enabled() const noexcept { return w123_b4_spilled_verify_graph_; }
     bool w125_b4_sb_per_row_decensor_enabled() const noexcept { return b4_sb_per_row_decensor_enabled_; }
@@ -3592,7 +3610,7 @@ private:
     struct BatchVerifyGraphKey {
         bool prefix_only = false;
         int M = 0;
-        int sample_mode = 0; // 0 greedy, 1 one sampler launch per slot, 2 one packed sampler launch
+        int sample_mode = 0; // 0 greedy, 1 one sampler launch per slot, 2 one packed sampler launch, 3 packet-driven per-row sampler
         uint32_t slot_dk_packed = 0;
         int dsa_regime = -1;
         int prefix_k = 0;
@@ -5371,9 +5389,15 @@ private:
     bool                  b4_active_len_grid_  = false;
     bool b4_pkt_indexer_enabled_ = false;
     int b4_pkt_partitions_ = 0; // scoped to forward_batch_verify, zero selects legacy
+    int b4_pkt_max_slot_rows_ = 0; // scoped to forward_batch_verify, [1..5]
     std::atomic<uint64_t> b4_pkt_indexer_calls_{0};
     std::atomic<uint64_t> b4_pkt_indexer_fallbacks_{0};
     std::atomic<uint64_t> b4_pkt_indexer_perm_collapsed_{0};
+    bool b4_pkt_sampler_enabled_ = false;
+    std::atomic<uint64_t> b4_pkt_sampler_calls_{0};
+    std::atomic<uint64_t> b4_pkt_sampler_fallbacks_{0};
+    hf::nemochonk::w128b::B4RowSampleParam* h_b4_row_sample_params_ = nullptr;
+    hf::nemochonk::w128b::B4RowSampleParam* d_b4_row_sample_params_ = nullptr;
     int                   b4_pcie_min_ctas_ = 0;
     bool                  b4_graph_bias_fix_ = false;
     hf::nemochonk::w123::B4TopkStashRecord v4_m2_stash_pkt_{};
@@ -5731,6 +5755,37 @@ private:
     hf::nemochonk::w127b::N48RouterTraceWriter  n48_router_trace_;
     uint64_t                                    n48_router_trace_step_id_ = 0;
     std::vector<float>                          n48_router_trace_host_buf_;
+    // Wave-129A: Elastic XTX GDDR6 VRAM Index Pool for spilled B=4 + MTP-1L-only Top-K Tau/MinK.
+    void init_w129a_b4_vram_idx_pool();
+    void release_w129a_b4_vram_idx_pool() noexcept;
+    void w129a_b4_vram_idx_invalidate_all() noexcept;
+    void w129a_b4_vram_idx_invalidate_slot(int slot, int32_t keep_rows) noexcept;
+    void w129a_b4_vram_idx_on_multislot_spill();
+    void w129a_b4_vram_idx_sync_slot_range(int slot, int start_tok, int end_tok, bool sync_stream = false);
+    bool w129a_b4_vram_idx_prepare_step(int M, bool disjoint_slot_mode, bool use_sparse_mqa,
+                                        bool step_v4_active, int topk_cap);
+    uint8_t* w129a_b4_vram_idx_layer_ptr(int idx_o) const noexcept;
+    bool                                         b4_vram_idx_pool_active_ = false;
+    int                                          b4_vram_idx_slot_cap_ = 0;
+    int                                          b4_vram_idx_num_slots_ = 0;
+    int                                          b4_vram_idx_layer_rows_ = 0;
+    size_t                                       b4_vram_idx_layer_bytes_ = 0;
+    int                                          b4_vram_idx_hot_layers_ = 0;
+    size_t                                       b4_vram_idx_outside_bytes_ = 0;
+    size_t                                       b4_vram_idx_total_bytes_ = 0;
+    double                                       b4_vram_idx_probe_gbs_ = 0.0;
+    uint8_t*                                     d_b4_vram_idx_outside_slab_ = nullptr;
+    BatchDecodePacket*                           h_b4_vram_idx_pkt_ = nullptr;
+    BatchDecodePacket*                           d_b4_vram_idx_pkt_ = nullptr;
+    hf::nemochonk::w129a::B4VramIdxWatermarkTracker b4_vram_idx_tracker_{};
+    bool                                         b4_vram_idx_step_active_ = false;
+    int                                          b4_vram_idx_step_m_ = 0;
+    std::atomic<uint64_t>                        b4_vram_idx_steps_{0};
+    std::atomic<uint64_t>                        b4_vram_idx_host_fallbacks_{0};
+    std::atomic<uint64_t>                        b4_vram_idx_catchup_syncs_{0};
+    std::atomic<uint64_t>                        b4_vram_idx_pcie_bytes_saved_{0};
+    float                                        mtp_only_topk_tau_ = 0.0f;
+    int                                          mtp_only_min_k_ = 0;
     bool w125_b4_box64_try_pruned_scan(const float* iq_sb, const float* iw_sb, const uint8_t* slot_idx_ptr,
                                        float* d_scores_scratch, size_t scores_buf_bytes,
                                        int32_t* topk_sb, int32_t* cnt_sb, const int32_t* d_past_len_sb,

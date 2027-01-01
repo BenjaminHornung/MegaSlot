@@ -13245,6 +13245,9 @@ void NemoChonkHttpServer::run() {
                     {"b4_pkt_indexer_calls", engine_.b4_pkt_indexer_calls()},
                     {"b4_pkt_indexer_fallbacks", engine_.b4_pkt_indexer_fallbacks()},
                     {"b4_pkt_indexer_perm_collapsed", engine_.b4_pkt_indexer_perm_collapsed()},
+                    {"b4_pkt_sampler_enabled", engine_.b4_pkt_sampler_enabled()},
+                    {"b4_pkt_sampler_calls", engine_.b4_pkt_sampler_calls()},
+                    {"b4_pkt_sampler_fallbacks", engine_.b4_pkt_sampler_fallbacks()},
                     {"b4_topk_reuse_hits", b4t.topk_reuse_hits},
                     {"b4_topk_reuse_veto_pro7", b4t.topk_reuse_veto_pro7},
                     {"b4_topk_reuse_veto_mismatch", b4t.topk_reuse_veto_mismatch},
@@ -13354,7 +13357,20 @@ void NemoChonkHttpServer::run() {
                     {"b4_router_root_mask_active", engine_.b4_router_root_mask_active()},
                     {"b4_mtp_sparse_batched_enabled", engine_.b4_mtp_sparse_batched_enabled()},
                     {"b4_mtp_sparse_batched_calls", engine_.b4_mtp_sparse_batched_calls()},
-                    {"b4_mtp_sparse_batched_fallbacks", engine_.b4_mtp_sparse_batched_fallbacks()}
+                    {"b4_mtp_sparse_batched_fallbacks", engine_.b4_mtp_sparse_batched_fallbacks()},
+                    // Wave-129A: Elastic XTX GDDR6 VRAM Index Pool + MTP-1L-only Top-K Tau/MinK telemetry.
+                    {"b4_vram_idx_pool_enabled", engine_.w129a_b4_vram_idx_pool_active()},
+                    {"b4_vram_idx_pool_slot_cap", engine_.w129a_b4_vram_idx_slot_cap()},
+                    {"b4_vram_idx_pool_hot_layers", engine_.w129a_b4_vram_idx_hot_layers()},
+                    {"b4_vram_idx_pool_outside_mib", engine_.w129a_b4_vram_idx_outside_mib()},
+                    {"b4_vram_idx_pool_total_mib", engine_.w129a_b4_vram_idx_total_mib()},
+                    {"b4_vram_idx_pool_probe_gbs", engine_.w129a_b4_vram_idx_probe_gbs()},
+                    {"b4_vram_idx_pool_steps", engine_.w129a_b4_vram_idx_steps()},
+                    {"b4_vram_idx_pool_host_fallbacks", engine_.w129a_b4_vram_idx_host_fallbacks()},
+                    {"b4_vram_idx_pool_catchup_syncs", engine_.w129a_b4_vram_idx_catchup_syncs()},
+                    {"b4_vram_idx_pool_pcie_bytes_saved", engine_.w129a_b4_vram_idx_pcie_bytes_saved()},
+                    {"mtp_only_topk_tau", engine_.w129a_mtp_only_topk_tau()},
+                    {"mtp_only_min_k", engine_.w129a_mtp_only_min_k()}
                 };
             }()},
             {"sa_hcb", {

@@ -13971,7 +13971,7 @@ __device__ __forceinline__ int w78_compute_per_p(
 }
 
 // Fast 1-CTA merge fallback (0 extra scratch: warp-ballot zero skip + parallel prefix scan + zero division).
-template<bool PKT_PER_ROW = false>
+template<bool PKT_SLOT_GROUP = false>
 __global__ __launch_bounds__(256)
 void dsa_idx_stream_decode_merge_fast_kernel(
     const uint32_t* __restrict__ all_k,
@@ -13988,14 +13988,16 @@ void dsa_idx_stream_decode_merge_fast_kernel(
     int active_block_size,
     int32_t* __restrict__ d_prev_topk_out,
     Sid64LayerCtrl* __restrict__ d_sid64_ctrl,
-    int max_blocks)
+    int max_blocks,
+    const int32_t* __restrict__ d_row_off = nullptr,
+    int B = 0)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
-    const int eff_past = d_past_len ? d_past_len[PKT_PER_ROW ? m : 0] : past_len;
-    const int seq_len = (PKT_PER_ROW || uniform_prefix_len) ? (eff_past + 1) : (eff_past + m + 1);
+    const int eff_past = d_past_len ? d_past_len[PKT_SLOT_GROUP ? m : 0] : past_len;
+    const int seq_len = (PKT_SLOT_GROUP || uniform_prefix_len) ? (eff_past + 1) : (eff_past + m + 1);
 
     if (topk <= 0 || seq_len <= topk) {
         if (tid == 0) topk_counts[m] = (topk <= 0) ? 0 : seq_len;
@@ -14035,7 +14037,20 @@ void dsa_idx_stream_decode_merge_fast_kernel(
 
         __shared__ int s_per_p;
         if (tid == 0) {
-            const int max_seq = PKT_PER_ROW ? seq_len : (uniform_prefix_len ? eff_past + 1 : eff_past + M);
+            int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
+            if constexpr (PKT_SLOT_GROUP) {
+                max_seq = seq_len;
+                if (d_row_off != nullptr && d_past_len != nullptr && B > 0) {
+                    for (int b = 0; b < B; ++b) {
+                        const int ro = d_row_off[b];
+                        const int ro_next = (b + 1 < B) ? d_row_off[b + 1] : M;
+                        if (m >= ro && m < ro_next) {
+                            max_seq = d_past_len[ro] + (ro_next - ro);
+                            break;
+                        }
+                    }
+                }
+            }
             s_per_p = w78_compute_per_p(
                 max_seq, topk, P, tile_aligned_64, d_num_active, d_overflow_flag, active_block_size);
         }
@@ -14290,7 +14305,7 @@ void dsa_idx_stream_decode_merge_par_stage2_kernel(
 //   - Register prefetch tmp[2] overlaps next 64-row PCIe read with current FP32 scoring!
 // ============================================================================
 
-template <int FIXED_M, int BATCH_CAP, bool USE_VGPR_Q, bool PKT_PER_ROW = false>
+template <int FIXED_M, int BATCH_CAP, bool USE_VGPR_Q, bool PKT_SLOT_GROUP = false>
 __global__ __launch_bounds__(256)
 void dsa_idx_stream_decode_i4_fast_kernel(
     const float* __restrict__ iq,
@@ -14314,7 +14329,9 @@ void dsa_idx_stream_decode_i4_fast_kernel(
     uint16_t* __restrict__ d_anc_bmax_all,
     Sid64LayerCtrl* __restrict__ d_sid64_ctrl,
     int max_blocks,
-    const int32_t* d_slot_phys_base = nullptr, size_t idx_row_bytes = 0)
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    size_t idx_row_bytes = 0,
+    const int32_t* __restrict__ d_row_off = nullptr)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 128;
@@ -14324,19 +14341,26 @@ void dsa_idx_stream_decode_i4_fast_kernel(
     if (topk <= 0) return;
 
     const int partition_stride = M + 1;
-    if constexpr (PKT_PER_ROW) {
-        static_assert(FIXED_M == 1);
-        const int row = blockIdx.y;
-        const int64_t phys_base = static_cast<int64_t>(d_slot_phys_base[row]);
+    if constexpr (PKT_SLOT_GROUP) {
+        if (topk > kStreamIndexMaxTopK) return;
+        const int b = static_cast<int>(blockIdx.y);
+        const int B = static_cast<int>(gridDim.y);
+        if (b >= B || d_row_off == nullptr || d_slot_phys_base == nullptr || d_past_len == nullptr) return;
+        const int ro = d_row_off[b];
+        const int ro_next = (b + 1 < B) ? d_row_off[b + 1] : M;
+        const int m_slot = ro_next - ro;
+        if (ro < 0 || m_slot <= 0 || ro_next > M || m_slot > FIXED_M) return;
+        const int64_t phys_base = static_cast<int64_t>(d_slot_phys_base[ro]);
+        if (phys_base < 0) return;
         const size_t offset = static_cast<size_t>(phys_base) * idx_row_bytes;
         if (idx_k_hot) idx_k_hot += offset;
         if (idx_k_cold) idx_k_cold += offset;
-        iq += row * H * D;
-        iw_scaled += row * H;
-        d_past_len += row;
-        all_k += size_t(row) * topk;
-        all_j += size_t(row) * topk;
-        M = 1;
+        iq += static_cast<size_t>(ro) * (H * D);
+        iw_scaled += static_cast<size_t>(ro) * H;
+        d_past_len += ro;
+        all_k += static_cast<size_t>(ro) * static_cast<size_t>(topk);
+        all_j += static_cast<size_t>(ro) * static_cast<size_t>(topk);
+        M = m_slot;
     }
     const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
     const int max_seq = uniform_prefix_len ? (eff_past + 1) : (eff_past + M);
@@ -14472,9 +14496,9 @@ void dsa_idx_stream_decode_i4_fast_kernel(
     __syncthreads();
 
     // Compute kept/tmp offsets inside flush_row & epilogue (avoids holding 6 extra SGPRs across wt loop!).
-    // Concurrent packet rows cannot share the legacy extra flush row per partition.
-    __shared__ uint32_t pkt_k[PKT_PER_ROW ? kStreamIndexMaxTopK : 1];
-    __shared__ int32_t pkt_j[PKT_PER_ROW ? kStreamIndexMaxTopK : 1];
+    // Concurrent slot CTAs cannot share the legacy extra flush row per partition; each CTA flushes one row at a time.
+    __shared__ uint32_t pkt_k[PKT_SLOT_GROUP ? kStreamIndexMaxTopK : 1];
+    __shared__ int32_t pkt_j[PKT_SLOT_GROUP ? kStreamIndexMaxTopK : 1];
     auto flush_row = [&](int m) {
         const int n_b = s_batch_cnt[m];
         if (n_b <= 0) return;
@@ -14483,8 +14507,8 @@ void dsa_idx_stream_decode_i4_fast_kernel(
         const size_t cta_offset = static_cast<size_t>(blockIdx.x) * partition_stride * stride_k;
         uint32_t* kept_k = all_k + cta_offset + static_cast<size_t>(m) * stride_k;
         int32_t*  kept_j = all_j + cta_offset + static_cast<size_t>(m) * stride_k;
-        uint32_t* tmp_k  = PKT_PER_ROW ? pkt_k : all_k + cta_offset + static_cast<size_t>(M) * stride_k;
-        int32_t*  tmp_j  = PKT_PER_ROW ? pkt_j : all_j + cta_offset + static_cast<size_t>(M) * stride_k;
+        uint32_t* tmp_k  = PKT_SLOT_GROUP ? pkt_k : all_k + cta_offset + static_cast<size_t>(M) * stride_k;
+        int32_t*  tmp_j  = PKT_SLOT_GROUP ? pkt_j : all_j + cta_offset + static_cast<size_t>(M) * stride_k;
 
         if (n_a + n_b <= topk) {
             for (int i = tid; i < n_b; i += 256) {
@@ -35128,20 +35152,53 @@ bool launch_dsa_idx_m1_dig16k_fused(
 void launch_dsa_idx_score_topk_stream_dpos_pkt(
     const float* iq, const float* iw, const uint8_t* cache, float* scores,
     int32_t* indices, int32_t* counts, const int32_t* d_slot_phys_base,
-    const int32_t* d_row_last_pos, size_t idx_row_bytes, int M, int topk,
+    const int32_t* d_row_last_pos, const int32_t* d_row_off,
+    size_t idx_row_bytes, int B, int M, int max_slot_rows, int topk,
     int P, bool vram, cudaStream_t stream)
 {
+    if (B <= 0 || M <= 0 || P <= 0 || topk <= 0 || topk > kStreamIndexMaxTopK ||
+        max_slot_rows <= 0 || max_slot_rows > 5) {
+        throw std::invalid_argument("launch_dsa_idx_score_topk_stream_dpos_pkt: invalid launch dimensions");
+    }
     auto* keys = reinterpret_cast<uint32_t*>(scores);
     auto* ids = reinterpret_cast<int32_t*>(keys + size_t(P) * (M + 1) * topk);
-    dsa_idx_stream_decode_i4_fast_kernel<1, 2048, true, true>
-        <<<dim3(P, M), 256, 0, stream>>>(
-            iq, iw, vram ? nullptr : cache, keys, ids, 0, M, topk, d_row_last_pos,
-            nullptr, false, vram ? cache : nullptr, vram ? std::numeric_limits<int>::max() : 0,
-            0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
-            d_slot_phys_base, idx_row_bytes);
+    const uint8_t* cold_ptr = vram ? nullptr : cache;
+    const uint8_t* hot_ptr = vram ? cache : nullptr;
+    const int hot_end = vram ? std::numeric_limits<int>::max() : 0;
+    const dim3 grid(static_cast<unsigned int>(P), static_cast<unsigned int>(B));
+    if (max_slot_rows <= 1) {
+        dsa_idx_stream_decode_i4_fast_kernel<1, 2048, true, true>
+            <<<grid, 256, 0, stream>>>(
+                iq, iw, cold_ptr, keys, ids, 0, M, topk, d_row_last_pos,
+                nullptr, false, hot_ptr, hot_end,
+                0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
+                d_slot_phys_base, idx_row_bytes, d_row_off);
+    } else if (max_slot_rows <= 3) {
+        dsa_idx_stream_decode_i4_fast_kernel<3, 640, true, true>
+            <<<grid, 256, 0, stream>>>(
+                iq, iw, cold_ptr, keys, ids, 0, M, topk, d_row_last_pos,
+                nullptr, false, hot_ptr, hot_end,
+                0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
+                d_slot_phys_base, idx_row_bytes, d_row_off);
+    } else if (max_slot_rows == 4) {
+        dsa_idx_stream_decode_i4_fast_kernel<4, 512, true, true>
+            <<<grid, 256, 0, stream>>>(
+                iq, iw, cold_ptr, keys, ids, 0, M, topk, d_row_last_pos,
+                nullptr, false, hot_ptr, hot_end,
+                0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
+                d_slot_phys_base, idx_row_bytes, d_row_off);
+    } else {
+        dsa_idx_stream_decode_i4_fast_kernel<5, 384, false, true>
+            <<<grid, 256, 0, stream>>>(
+                iq, iw, cold_ptr, keys, ids, 0, M, topk, d_row_last_pos,
+                nullptr, false, hot_ptr, hot_end,
+                0, 0, nullptr, nullptr, nullptr, 64, nullptr, nullptr, nullptr, 0,
+                d_slot_phys_base, idx_row_bytes, d_row_off);
+    }
     dsa_idx_stream_decode_merge_fast_kernel<true><<<M, 256, 0, stream>>>(
         keys, ids, indices, counts, 0, M, topk, P, d_row_last_pos, nullptr, false,
-        true, nullptr, nullptr, 64, nullptr, nullptr, 0);
+        true, nullptr, nullptr, 64, nullptr, nullptr, 0, d_row_off, B);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 void launch_dsa_idx_score_topk_stream_dpos(
@@ -39725,6 +39782,696 @@ void sampler_gumbel_finalize_dice_kernel(
     }
 }
 
+// ============================================================================
+// Wave-128B: Device-packet-driven per-row verify sampler (NEFON_B4_PKT_DRIVEN_SAMPLER)
+// Single fixed HIP-Graph-capturable launch sequence supporting arbitrary per-row
+// temperature / top_k / top_p / min_p / rng_seed / row_k / greedy / DICE with
+// 100% bit-identical RNG & math parity vs per-slot launches (0 opaque args).
+// ============================================================================
+__global__ __launch_bounds__(256)
+void sampler_stats_stage1_pkt_kernel(
+    const float* __restrict__ logits,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    int M, int V,
+    float* __restrict__ blk_max,
+    float* __restrict__ blk_sum,
+    int32_t* __restrict__ blk_idx,
+    bool mask_reserved_992_995)
+{
+    const int m = blockIdx.y;
+    const int b = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t fl = params[m].flags;
+    const bool greedy = (fl & w128b::kB4SampleFlagGreedy) != 0u;
+    const float inv_t = params[m].inv_temp;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    const int stride = gridDim.x * 256;
+
+    float lm = -FLT_MAX;
+    int32_t li = 0;
+    float lz = 0.0f;
+
+    for (int v = b * 256 + tid; v < V; v += stride) {
+        if (is_reserved_token_992_995(v, V, mask_reserved_992_995)) continue;
+        const float lv = row[v];
+        if (!greedy) {
+            if (lv > lm) {
+                lz = (lz > 0.0f) ? (lz * __expf((lm - lv) * inv_t) + 1.0f) : 1.0f;
+                lm = lv;
+                li = v;
+            } else {
+                lz += __expf((lv - lm) * inv_t);
+            }
+        } else {
+            if (lv > lm || (lv == lm && v < li)) {
+                lm = lv;
+                li = v;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om   = __shfl_down_sync(0xFFFFFFFFu, lm, off);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, li, off);
+        const float oz   = __shfl_down_sync(0xFFFFFFFFu, lz, off);
+        if (!greedy) {
+            const float nm = fmaxf(lm, om);
+            if (nm > -FLT_MAX) {
+                const float z1 = (lz > 0.0f) ? (lz * __expf((lm - nm) * inv_t)) : 0.0f;
+                const float z2 = (oz > 0.0f) ? (oz * __expf((om - nm) * inv_t)) : 0.0f;
+                lz = z1 + z2;
+            }
+            if (om > lm || (om == lm && oi < li)) {
+                lm = om;
+                li = oi;
+            }
+        } else {
+            if (om > lm || (om == lm && oi < li)) {
+                lm = om;
+                li = oi;
+            }
+        }
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_z[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0) {
+        s_m[warp] = lm;
+        s_z[warp] = lz;
+        s_i[warp] = li;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float fm = s_m[0];
+        float fz = s_z[0];
+        int32_t fi = s_i[0];
+        for (int w = 1; w < 8; ++w) {
+            const float om = s_m[w];
+            const float oz = s_z[w];
+            const int32_t oi = s_i[w];
+            if (!greedy) {
+                const float nm = fmaxf(fm, om);
+                if (nm > -FLT_MAX) {
+                    const float z1 = (fz > 0.0f) ? (fz * __expf((fm - nm) * inv_t)) : 0.0f;
+                    const float z2 = (oz > 0.0f) ? (oz * __expf((om - nm) * inv_t)) : 0.0f;
+                    fz = z1 + z2;
+                }
+            }
+            if (om > fm || (om == fm && oi < fi)) {
+                fm = om;
+                fi = oi;
+            }
+        }
+        const int slot = m * gridDim.x + b;
+        blk_max[slot] = fm;
+        blk_sum[slot] = fz;
+        blk_idx[slot] = fi;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void sampler_stats_reduce_pkt_kernel(
+    const float* __restrict__ blk_max,
+    const float* __restrict__ blk_sum,
+    const int32_t* __restrict__ blk_idx,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    SamplerRowMeta* __restrict__ meta,
+    GpuSampleRowOut* __restrict__ greedy_out,
+    const int32_t* __restrict__ draft_ids,
+    int n_drafts,
+    int M, int V, int num_blks)
+{
+    const int m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+
+    const uint32_t fl = params[m].flags;
+    const bool greedy = (fl & w128b::kB4SampleFlagGreedy) != 0u;
+    const float inv_t = params[m].inv_temp;
+
+    const int base = m * num_blks;
+    float fm = blk_max[base];
+    float fz = blk_sum[base];
+    int32_t fi = blk_idx[base];
+    for (int b = 1; b < num_blks; ++b) {
+        const float om = blk_max[base + b];
+        const float oz = blk_sum[base + b];
+        const int32_t oi = blk_idx[base + b];
+        if (!greedy) {
+            const float nm = fmaxf(fm, om);
+            if (nm > -FLT_MAX) {
+                const float z1 = (fz > 0.0f) ? (fz * __expf((fm - nm) * inv_t)) : 0.0f;
+                const float z2 = (oz > 0.0f) ? (oz * __expf((om - nm) * inv_t)) : 0.0f;
+                fz = z1 + z2;
+            }
+        }
+        if (om > fm || (om == fm && oi < fi)) {
+            fm = om;
+            fi = oi;
+        }
+    }
+
+    if (greedy) {
+        const int32_t dtok = (draft_ids != nullptr && m < n_drafts) ? draft_ids[m] : -1;
+        greedy_out[m].token = fi;
+        greedy_out[m].accepted = (dtok >= 0 && fi == dtok) ? 1 : 0;
+        return;
+    }
+
+    const float temperature = params[m].temperature;
+    const int32_t top_k = params[m].top_k;
+    const float top_p = params[m].top_p;
+    const float min_p = params[m].min_p;
+
+    SamplerRowMeta rm{};
+    rm.row_max = fm;
+    rm.row_z_full = fz;
+    rm.row_argmax = fi;
+    rm.draft_exp = 0.0f;
+    rm.minp_key = (min_p > 0.0f && min_p < 1.0f)
+        ? f32_to_sortable_u32(fm + temperature * logf(min_p))
+        : 0u;
+    rm.cut_prefix = 0u;
+    rm.cut_mask = 0u;
+    rm.rem_k = top_k;
+    rm.z_topk = 0.0f;
+    rm.cut_key_k = 0u;
+    rm.tie_allow_k = V;
+    rm.eq_cnt_k = 0u;
+    rm.rem_sum = top_p * fz;
+    rm.gt_cnt_p = 0u;
+    rm.cut_key_p = 0u;
+    rm.tie_allow_p = V;
+    rm.eq_cnt_p = 0u;
+    rm.final_cut_key = rm.minp_key;
+    rm.final_tie_max_v = V;
+    meta[m] = rm;
+}
+
+template <int MODE> // 0 = top_k, 1 = top_p
+__global__ __launch_bounds__(256)
+void sampler_radix_hist_pkt_kernel(
+    const float* __restrict__ logits,
+    const SamplerRowMeta* __restrict__ meta,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    uint32_t* __restrict__ g_cnt,
+    float* __restrict__ g_sum,
+    int M, int V,
+    int shift,
+    int bins,
+    bool mask_reserved_992_995)
+{
+    const int m = blockIdx.y;
+    const int b = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t fl = params[m].flags;
+    if ((fl & w128b::kB4SampleFlagGreedy) != 0u) return;
+    if constexpr (MODE == 0) {
+        if ((fl & w128b::kB4SampleFlagHasTopK) == 0u) return;
+    } else {
+        if ((fl & w128b::kB4SampleFlagHasTopP) == 0u) return;
+    }
+    const float inv_t = params[m].inv_temp;
+    const bool has_topk = (fl & w128b::kB4SampleFlagHasTopK) != 0u;
+    const bool has_minp = (fl & w128b::kB4SampleFlagHasMinP) != 0u;
+    const int tid = threadIdx.x;
+
+    __shared__ uint32_t s_cnt[SAMPLER_MAX_BINS];
+    __shared__ float    s_sum[SAMPLER_MAX_BINS];
+    for (int i = tid; i < bins; i += 256) {
+        s_cnt[i] = 0u;
+        s_sum[i] = 0.0f;
+    }
+    __syncthreads();
+
+    const SamplerRowMeta rm = meta[m];
+    const uint32_t c_pref = rm.cut_prefix;
+    const uint32_t c_mask = rm.cut_mask;
+    const uint32_t floor_key = (MODE == 1)
+        ? max(has_topk ? rm.cut_key_k : 0u, has_minp ? rm.minp_key : 0u)
+        : 0u;
+    const float row_max = rm.row_max;
+    const uint32_t bin_mask = static_cast<uint32_t>(bins - 1);
+
+    const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    const int stride = gridDim.x * 256;
+    for (int v = b * 256 + tid; v < V; v += stride) {
+        if (is_reserved_token_992_995(v, V, mask_reserved_992_995)) continue;
+        const float lv = row[v];
+        const uint32_t key = f32_to_sortable_u32(lv);
+        if (MODE == 1 && key < floor_key) continue;
+        if ((key & c_mask) == c_pref) {
+            const uint32_t bin = (key >> shift) & bin_mask;
+            atomicAdd(&s_cnt[bin], 1u);
+            atomicAdd(&s_sum[bin], __expf((lv - row_max) * inv_t));
+        }
+    }
+    __syncthreads();
+
+    uint32_t* dst_c = g_cnt + static_cast<size_t>(m) * SAMPLER_MAX_BINS;
+    float*    dst_s = g_sum + static_cast<size_t>(m) * SAMPLER_MAX_BINS;
+    for (int i = tid; i < bins; i += 256) {
+        const uint32_t c = s_cnt[i];
+        if (c != 0u) {
+            atomicAdd(&dst_c[i], c);
+            atomicAdd(&dst_s[i], s_sum[i]);
+        }
+    }
+}
+
+template <int MODE> // 0 = top_k, 1 = top_p
+__global__ __launch_bounds__(256)
+void sampler_radix_step_pkt_kernel(
+    uint32_t* __restrict__ g_cnt,
+    float* __restrict__ g_sum,
+    SamplerRowMeta* __restrict__ meta,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    int M, int shift, int bins, int pass)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t fl = params[m].flags;
+    if ((fl & w128b::kB4SampleFlagGreedy) != 0u) return;
+    if constexpr (MODE == 0) {
+        if ((fl & w128b::kB4SampleFlagHasTopK) == 0u) return;
+    } else {
+        if ((fl & w128b::kB4SampleFlagHasTopP) == 0u) return;
+    }
+    const float inv_t = params[m].inv_temp;
+    const float top_p = params[m].top_p;
+    const int tid = threadIdx.x;
+
+    __shared__ uint32_t s_cnt[SAMPLER_MAX_BINS];
+    __shared__ float    s_sum[SAMPLER_MAX_BINS];
+    uint32_t* mc = g_cnt + static_cast<size_t>(m) * SAMPLER_MAX_BINS;
+    float*    ms = g_sum + static_cast<size_t>(m) * SAMPLER_MAX_BINS;
+    for (int i = tid; i < bins; i += 256) {
+        s_cnt[i] = mc[i];
+        s_sum[i] = ms[i];
+        mc[i] = 0u;
+        ms[i] = 0.0f;
+    }
+    __syncthreads();
+
+    if (tid != 0) return;
+
+    SamplerRowMeta rm = meta[m];
+    const uint32_t bin_mask = static_cast<uint32_t>(bins - 1);
+
+    if constexpr (MODE == 0) {
+        uint32_t acc_cnt = 0u;
+        float acc_sum = 0.0f;
+        int cut = 0;
+        int last_nz = 0;
+        bool found = false;
+        const uint32_t target = static_cast<uint32_t>(max(1, rm.rem_k));
+        for (int bi = bins - 1; bi >= 0; --bi) {
+            const uint32_t c = s_cnt[bi];
+            if (c > 0u) last_nz = bi;
+            if (acc_cnt + c >= target) {
+                cut = bi;
+                found = true;
+                break;
+            }
+            acc_cnt += c;
+            acc_sum += s_sum[bi];
+        }
+        if (!found) {
+            cut = last_nz;
+            acc_cnt -= s_cnt[cut];
+            acc_sum -= s_sum[cut];
+        }
+        rm.z_topk += acc_sum;
+        rm.rem_k = max(1, rm.rem_k - static_cast<int32_t>(acc_cnt));
+        rm.cut_prefix |= (static_cast<uint32_t>(cut) << shift);
+        rm.cut_mask   |= (bin_mask << shift);
+        if (pass == 2) {
+            rm.cut_key_k   = rm.cut_prefix;
+            rm.tie_allow_k = min(rm.rem_k, static_cast<int32_t>(s_cnt[cut]));
+            rm.eq_cnt_k    = s_cnt[cut];
+            const float cut_l = sortable_u32_to_f32(rm.cut_key_k);
+            rm.z_topk += static_cast<float>(rm.tie_allow_k) * __expf((cut_l - rm.row_max) * inv_t);
+            rm.cut_prefix = 0u;
+            rm.cut_mask   = 0u;
+            rm.rem_sum    = top_p * rm.z_topk;
+            rm.gt_cnt_p   = 0u;
+        }
+    } else {
+        uint32_t acc_cnt = 0u;
+        float acc_sum = 0.0f;
+        int cut = 0;
+        int last_nz = 0;
+        bool found = false;
+        const float target = rm.rem_sum;
+        for (int bi = bins - 1; bi >= 0; --bi) {
+            const uint32_t c = s_cnt[bi];
+            const float s = s_sum[bi];
+            if (c > 0u) last_nz = bi;
+            if (c > 0u && (acc_sum + s >= target) && (rm.gt_cnt_p + acc_cnt + c >= 1u)) {
+                cut = bi;
+                found = true;
+                break;
+            }
+            acc_cnt += c;
+            acc_sum += s;
+        }
+        if (!found) {
+            cut = last_nz;
+            if (s_cnt[cut] > 0u) {
+                acc_cnt -= s_cnt[cut];
+                acc_sum -= s_sum[cut];
+            }
+        }
+        rm.gt_cnt_p  += acc_cnt;
+        rm.rem_sum    = fmaxf(0.0f, rm.rem_sum - acc_sum);
+        rm.cut_prefix |= (static_cast<uint32_t>(cut) << shift);
+        rm.cut_mask   |= (bin_mask << shift);
+        if (pass == 2) {
+            rm.cut_key_p = rm.cut_prefix;
+            rm.eq_cnt_p  = s_cnt[cut];
+            const float cut_l = sortable_u32_to_f32(rm.cut_key_p);
+            const float e_cut = __expf((cut_l - rm.row_max) * inv_t);
+            int need = (e_cut > 0.0f) ? static_cast<int>(ceilf(rm.rem_sum / e_cut)) : 1;
+            if (rm.gt_cnt_p == 0u && need < 1) need = 1;
+            if (need < 0) need = 0;
+            if (need > static_cast<int>(s_cnt[cut])) need = static_cast<int>(s_cnt[cut]);
+            rm.tie_allow_p = need;
+        }
+    }
+    meta[m] = rm;
+}
+
+__global__ __launch_bounds__(256)
+void sampler_resolve_cut_pkt_kernel(
+    const float* __restrict__ logits,
+    SamplerRowMeta* __restrict__ meta,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    int M, int V,
+    bool mask_reserved_992_995)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t fl = params[m].flags;
+    if ((fl & w128b::kB4SampleFlagGreedy) != 0u) return;
+    const bool has_topk = (fl & w128b::kB4SampleFlagHasTopK) != 0u;
+    const bool has_topp = (fl & w128b::kB4SampleFlagHasTopP) != 0u;
+    const bool has_minp = (fl & w128b::kB4SampleFlagHasMinP) != 0u;
+    if (!has_topk && !has_topp && !has_minp) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ uint32_t s_cut_key;
+    __shared__ int32_t  s_tie_allow;
+    __shared__ int32_t  s_need_scan;
+    __shared__ int32_t  s_warp_cnt[8];
+    __shared__ int32_t  s_found_v;
+    __shared__ int32_t  s_seen;
+
+    if (tid == 0) {
+        SamplerRowMeta rm = meta[m];
+        uint32_t cut = 0u;
+        int32_t  tie = V;
+        uint32_t eqc = 0u;
+
+        if (has_topk) {
+            cut = rm.cut_key_k;
+            tie = rm.tie_allow_k;
+            eqc = rm.eq_cnt_k;
+        }
+        if (has_minp && rm.minp_key > cut) {
+            cut = rm.minp_key;
+            tie = V;
+            eqc = 0u;
+        }
+        if (has_topp) {
+            if (rm.cut_key_p > cut) {
+                cut = rm.cut_key_p;
+                tie = rm.tie_allow_p;
+                eqc = rm.eq_cnt_p;
+            } else if (rm.cut_key_p == cut) {
+                if (rm.tie_allow_p < tie) {
+                    tie = rm.tie_allow_p;
+                    eqc = max(eqc, rm.eq_cnt_p);
+                }
+            }
+        }
+
+        const uint32_t max_key = f32_to_sortable_u32(rm.row_max);
+        if (cut > max_key) {
+            cut = max_key;
+            tie = V;
+            eqc = 0u;
+        }
+
+        s_cut_key = cut;
+        s_tie_allow = tie;
+        if (tie <= 0) {
+            rm.final_cut_key = cut;
+            rm.final_tie_max_v = -1;
+            s_need_scan = 0;
+        } else if (eqc == 0u || static_cast<uint32_t>(tie) >= eqc) {
+            rm.final_cut_key = cut;
+            rm.final_tie_max_v = V;
+            s_need_scan = 0;
+        } else {
+            s_need_scan = 1;
+            s_found_v = -1;
+            s_seen = 0;
+        }
+        meta[m] = rm;
+    }
+    __syncthreads();
+
+    if (!s_need_scan) return;
+
+    const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    const uint32_t target_key = s_cut_key;
+    const int32_t  target_cnt = s_tie_allow;
+
+    for (int base = 0; base < V && s_found_v < 0; base += 256) {
+        const int v = base + tid;
+        const bool match = (v < V) &&
+                           !is_reserved_token_992_995(v, V, mask_reserved_992_995) &&
+                           (f32_to_sortable_u32(row[v]) == target_key);
+        const uint32_t bm = __ballot_sync(0xFFFFFFFFu, match);
+        const int w_tot  = __popc(bm);
+        const int w_rank = __popc(bm & ((1u << lane) - 1u));
+        if (lane == 0) s_warp_cnt[warp] = w_tot;
+        __syncthreads();
+
+        int w_off = 0;
+        for (int w = 0; w < warp; ++w) w_off += s_warp_cnt[w];
+        const int cur_seen = s_seen;
+        if (match && (cur_seen + w_off + w_rank + 1 == target_cnt)) {
+            s_found_v = v;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int tot = 0;
+            for (int w = 0; w < 8; ++w) tot += s_warp_cnt[w];
+            s_seen = cur_seen + tot;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        meta[m].final_cut_key = target_key;
+        meta[m].final_tie_max_v = (s_found_v >= 0) ? s_found_v : V;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void sampler_gumbel_stage1_pkt_kernel(
+    const float* __restrict__ logits,
+    SamplerRowMeta* __restrict__ meta,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    const int32_t* __restrict__ draft_ids,
+    int n_drafts,
+    int M, int V,
+    float* __restrict__ blk_z_surv,
+    float* __restrict__ blk_g_all,
+    int32_t* __restrict__ blk_t_all,
+    float* __restrict__ blk_g_ex,
+    int32_t* __restrict__ blk_t_ex,
+    bool mask_reserved_992_995)
+{
+    const int m = blockIdx.y;
+    const int b = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t fl = params[m].flags;
+    if ((fl & w128b::kB4SampleFlagGreedy) != 0u) return;
+    const uint64_t row_seed = params[m].rng_seed;
+    const int row_k = params[m].row_k;
+    const float inv_t = params[m].inv_temp;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const SamplerRowMeta rm = meta[m];
+    const float row_max = rm.row_max;
+    const uint32_t cut_key = rm.final_cut_key;
+    const int32_t  tie_max = rm.final_tie_max_v;
+    const int32_t  draft_m = (draft_ids != nullptr && m < n_drafts) ? draft_ids[m] : -1;
+
+    const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    const int stride = gridDim.x * 256;
+
+    float lz = 0.0f;
+    float ga = -FLT_MAX;
+    int32_t ta = -1;
+    float ge = -FLT_MAX;
+    int32_t te = -1;
+
+    for (int v = b * 256 + tid; v < V; v += stride) {
+        if (is_reserved_token_992_995(v, V, mask_reserved_992_995)) continue;
+        const float lv = row[v];
+        const uint32_t key = f32_to_sortable_u32(lv);
+        if (key > cut_key || (key == cut_key && v <= tie_max)) {
+            const float scaled = (lv - row_max) * inv_t;
+            const float e = __expf(scaled);
+            lz += e;
+            if (v == draft_m) {
+                meta[m].draft_exp = e;
+            }
+            const float g = scaled + sampler_hash_gumbel(row_seed, row_k, static_cast<uint32_t>(v));
+            if (g > ga || (g == ga && (ta < 0 || v < ta))) {
+                ga = g;
+                ta = v;
+            }
+            if (v != draft_m) {
+                if (g > ge || (g == ge && (te < 0 || v < te))) {
+                    ge = g;
+                    te = v;
+                }
+            }
+        }
+    }
+
+    lz = warp_reduce_sum(lz);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float oga = __shfl_down_sync(0xFFFFFFFFu, ga, off);
+        const int32_t ota = __shfl_down_sync(0xFFFFFFFFu, ta, off);
+        if (ota >= 0 && (ta < 0 || oga > ga || (oga == ga && ota < ta))) {
+            ga = oga; ta = ota;
+        }
+        const float oge = __shfl_down_sync(0xFFFFFFFFu, ge, off);
+        const int32_t ote = __shfl_down_sync(0xFFFFFFFFu, te, off);
+        if (ote >= 0 && (te < 0 || oge > ge || (oge == ge && ote < te))) {
+            ge = oge; te = ote;
+        }
+    }
+
+    __shared__ float s_z[8], s_ga[8], s_ge[8];
+    __shared__ int32_t s_ta[8], s_te[8];
+    if (lane == 0) {
+        s_z[warp]  = lz;
+        s_ga[warp] = ga; s_ta[warp] = ta;
+        s_ge[warp] = ge; s_te[warp] = te;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float fz = s_z[0];
+        float fga = s_ga[0], fge = s_ge[0];
+        int32_t fta = s_ta[0], fte = s_te[0];
+        for (int w = 1; w < 8; ++w) {
+            fz += s_z[w];
+            if (s_ta[w] >= 0 && (fta < 0 || s_ga[w] > fga || (s_ga[w] == fga && s_ta[w] < fta))) {
+                fga = s_ga[w]; fta = s_ta[w];
+            }
+            if (s_te[w] >= 0 && (fte < 0 || s_ge[w] > fge || (s_ge[w] == fge && s_te[w] < fte))) {
+                fge = s_ge[w]; fte = s_te[w];
+            }
+        }
+        const int slot = m * gridDim.x + b;
+        blk_z_surv[slot] = fz;
+        blk_g_all[slot]  = fga;
+        blk_t_all[slot]  = fta;
+        blk_g_ex[slot]   = fge;
+        blk_t_ex[slot]   = fte;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void sampler_gumbel_finalize_pkt_kernel(
+    const SamplerRowMeta* __restrict__ meta,
+    const w128b::B4RowSampleParam* __restrict__ params,
+    const float* __restrict__ blk_z_surv,
+    const float* __restrict__ blk_g_all,
+    const int32_t* __restrict__ blk_t_all,
+    const float* __restrict__ blk_g_ex,
+    const int32_t* __restrict__ blk_t_ex,
+    const int32_t* __restrict__ draft_ids,
+    int n_drafts,
+    int M, int num_blks,
+    GpuSampleRowOut* __restrict__ out)
+{
+    const int m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+    const uint32_t fl = params[m].flags;
+    if ((fl & w128b::kB4SampleFlagGreedy) != 0u) return;
+    const bool is_dice = (fl & w128b::kB4SampleFlagDice) != 0u;
+    const uint64_t row_seed = params[m].rng_seed;
+    const int row_k = params[m].row_k;
+
+    const int base = m * num_blks;
+    float z_surv = 0.0f;
+    float fga = -FLT_MAX, fge = -FLT_MAX;
+    int32_t fta = -1, fte = -1;
+    for (int b = 0; b < num_blks; ++b) {
+        if (!is_dice) z_surv += blk_z_surv[base + b];
+        const int32_t ta = blk_t_all[base + b];
+        const float ga = blk_g_all[base + b];
+        if (ta >= 0 && (fta < 0 || ga > fga || (ga == fga && ta < fta))) {
+            fga = ga; fta = ta;
+        }
+        if (!is_dice) {
+            const int32_t te = blk_t_ex[base + b];
+            const float ge = blk_g_ex[base + b];
+            if (te >= 0 && (fte < 0 || ge > fge || (ge == fge && te < fte))) {
+                fge = ge; fte = te;
+            }
+        }
+    }
+
+    const int32_t draft_m = (draft_ids != nullptr && m < n_drafts) ? draft_ids[m] : -1;
+    if (is_dice) {
+        if (draft_m >= 0 && fta == draft_m) {
+            out[m].token = fta;
+            out[m].accepted = 1;
+        } else {
+            out[m].token = fta;
+            out[m].accepted = 0;
+        }
+        return;
+    }
+
+    const SamplerRowMeta rm = meta[m];
+    if (draft_m >= 0) {
+        const float p_draft = (z_surv > 0.0f) ? (rm.draft_exp / z_surv) : 0.0f;
+        const float u_acc = sampler_hash_u01(row_seed, row_k, 0xFFFFFFFEu);
+        if (u_acc < p_draft || fte < 0) {
+            out[m].token = draft_m;
+            out[m].accepted = 1;
+        } else {
+            out[m].token = fte;
+            out[m].accepted = 0;
+        }
+    } else {
+        out[m].token = (fta >= 0) ? fta : rm.row_argmax;
+        out[m].accepted = 0;
+    }
+}
+
 // DICE draft argmax over the SAME sampler_hash_gumbel field used by the verify stage:
 //   score(v) = logits[m, v] / T + sampler_hash_gumbel(row_seed, m + pos_offset, global_v)
 // row_seed = row_seeds[m * row_seed_stride]; global_v = draft_to_full_id ? draft_to_full_id[v] : v.
@@ -40369,6 +41116,64 @@ void launch_nemochonk_gpu_sample_verify_dice(
         sc->blk_g_all, sc->blk_t_all, d_draft_ids, n_drafts, M, num_b, d_out);
 }
 
+void launch_nemochonk_gpu_sample_verify_pkt(
+    const float* d_logits,
+    int M, int V,
+    const w128b::B4RowSampleParam* d_row_params,
+    const int32_t* d_draft_ids,
+    int n_drafts,
+    GpuSampleRowOut* d_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995)
+{
+    if (M <= 0 || V <= 0 || d_logits == nullptr || d_row_params == nullptr || d_out == nullptr) return;
+    if (M > SAMPLER_MAX_M) {
+        throw std::invalid_argument("launch_nemochonk_gpu_sample_verify_pkt: M exceeds SAMPLER_MAX_M=17");
+    }
+    SamplerGpuScratch* sc = get_sampler_gpu_scratch();
+    if (sc == nullptr) {
+        throw std::runtime_error("launch_nemochonk_gpu_sample_verify_pkt: failed to allocate sampler scratch");
+    }
+
+    const int num_b = std::max(1, std::min(SAMPLER_NUM_BLKS, (V + 255) / 256));
+
+    sampler_stats_stage1_pkt_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
+        d_logits, d_row_params, M, V,
+        sc->blk_max, sc->blk_sum, sc->blk_idx, mask_reserved_992_995);
+    sampler_stats_reduce_pkt_kernel<<<M, 1, 0, stream>>>(
+        sc->blk_max, sc->blk_sum, sc->blk_idx, d_row_params, sc->meta, d_out,
+        d_draft_ids, n_drafts, M, V, num_b);
+
+    constexpr int kShifts[3] = {21, 10, 0};
+    constexpr int kBins[3]   = {2048, 2048, 1024};
+    for (int p = 0; p < 3; ++p) {
+        sampler_radix_hist_pkt_kernel<0><<<dim3(num_b, M), 256, 0, stream>>>(
+            d_logits, sc->meta, d_row_params, sc->hist_cnt, sc->hist_sum,
+            M, V, kShifts[p], kBins[p], mask_reserved_992_995);
+        sampler_radix_step_pkt_kernel<0><<<M, 256, 0, stream>>>(
+            sc->hist_cnt, sc->hist_sum, sc->meta, d_row_params,
+            M, kShifts[p], kBins[p], p);
+    }
+    for (int p = 0; p < 3; ++p) {
+        sampler_radix_hist_pkt_kernel<1><<<dim3(num_b, M), 256, 0, stream>>>(
+            d_logits, sc->meta, d_row_params, sc->hist_cnt, sc->hist_sum,
+            M, V, kShifts[p], kBins[p], mask_reserved_992_995);
+        sampler_radix_step_pkt_kernel<1><<<M, 256, 0, stream>>>(
+            sc->hist_cnt, sc->hist_sum, sc->meta, d_row_params,
+            M, kShifts[p], kBins[p], p);
+    }
+    sampler_resolve_cut_pkt_kernel<<<M, 256, 0, stream>>>(
+        d_logits, sc->meta, d_row_params, M, V, mask_reserved_992_995);
+
+    sampler_gumbel_stage1_pkt_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
+        d_logits, sc->meta, d_row_params, d_draft_ids, n_drafts, M, V,
+        sc->blk_sum, sc->blk_g_all, sc->blk_t_all, sc->blk_g_ex, sc->blk_t_ex,
+        mask_reserved_992_995);
+    sampler_gumbel_finalize_pkt_kernel<<<M, 1, 0, stream>>>(
+        sc->meta, d_row_params, sc->blk_sum, sc->blk_g_all, sc->blk_t_all,
+        sc->blk_g_ex, sc->blk_t_ex, d_draft_ids, n_drafts, M, num_b, d_out);
+}
+
 // DICE draft argmax under the exact same sampler_hash_gumbel field as the verify stage.
 // No scratch, no host sync, no allocations -> safe for HIP Graph capture.
 void launch_dice_draft_argmax_gumbel(
@@ -40740,7 +41545,9 @@ void launch_nemochonk_router_topk(
     cudaStream_t stream,
     const int32_t* d_early_stop,
     const half* wss_phi_row,
-    uint32_t root_row_mask)
+    uint32_t root_row_mask,
+    float mtp_only_tau_override,
+    int mtp_only_min_k_override)
 {
     if (M <= 0 || num_experts <= 0 || top_k <= 0) {
         return;
@@ -40796,6 +41603,12 @@ void launch_nemochonk_router_topk(
         const char* s = hf::env::get("NEFON_ROUTER_TOPK_FAST"); // W73-2: default 0, opt in with 1
         return s && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
     }();
+    const float eff_tau_draft = (mtp_only_tau_override > 0.0f)
+        ? std::clamp(mtp_only_tau_override, 0.5f, 1.0f)
+        : moe_topk_tau_draft;
+    const int eff_min_k_draft = (mtp_only_min_k_override > 0)
+        ? std::clamp(mtp_only_min_k_override, 3, 10)
+        : moe_topk_min_k_draft;
     if (num_experts <= 128 && top_k <= 16) {
         nemochonk_router_topk_w32_kernel<<<M, 32, 0, stream>>>(
             router_logits, router_biases, bias_on_logits, routed_scale,
@@ -40804,7 +41617,7 @@ void launch_nemochonk_router_topk(
         const int eff_k = std::min(top_k, num_experts);
         const bool any_draft_row = (M < 32) ? (((root_row_mask & ((1u << M) - 1u)) != ((1u << M) - 1u))) : true;
         const bool apply_kdown = ((moe_topk_tau < 0.9999f) ||
-                                  (moe_topk_tau_draft < 0.9999f && any_draft_row)) &&
+                                  (eff_tau_draft < 0.9999f && any_draft_row)) &&
                                  (M <= 17) && (eff_k >= 8);
         const int blocks = (M <= 8) ? M : ((M + 7) / 8);
         const int threads = (M <= 8) ? 32 : 256;
@@ -40817,12 +41630,12 @@ void launch_nemochonk_router_topk(
                     nemochonk_router_topk_w32_e512_fast_kernel<true, true><<<blocks, threads, 0, stream>>>(
                         router_logits, router_biases, bias_on_logits, routed_scale,
                         topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
-                        moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full, root_row_mask);
+                        moe_topk_tau, moe_topk_min_k, eff_tau_draft, eff_min_k_draft, moe_topk_renorm_full, root_row_mask);
                 } else {
                     nemochonk_router_topk_w32_e512_fast_kernel<true, false><<<blocks, threads, 0, stream>>>(
                         router_logits, router_biases, bias_on_logits, routed_scale,
                         topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
-                        moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full, root_row_mask);
+                        moe_topk_tau, moe_topk_min_k, eff_tau_draft, eff_min_k_draft, moe_topk_renorm_full, root_row_mask);
                 }
             } else if (vec4_ok) {
                 nemochonk_router_topk_w32_e512_fast_kernel<false, true><<<blocks, threads, 0, stream>>>(
@@ -40837,7 +41650,7 @@ void launch_nemochonk_router_topk(
             nemochonk_router_topk_w32_e512_kernel<true><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,
                 topk_ids, topk_weights, M, num_experts, top_k, d_early_stop,
-                moe_topk_tau, moe_topk_min_k, moe_topk_tau_draft, moe_topk_min_k_draft, moe_topk_renorm_full, root_row_mask);
+                moe_topk_tau, moe_topk_min_k, eff_tau_draft, eff_min_k_draft, moe_topk_renorm_full, root_row_mask);
         } else {
             nemochonk_router_topk_w32_e512_kernel<false><<<blocks, threads, 0, stream>>>(
                 router_logits, router_biases, bias_on_logits, routed_scale,

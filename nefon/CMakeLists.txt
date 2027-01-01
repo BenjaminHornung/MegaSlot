@@ -3086,6 +3086,14 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w128_a_pkt_indexer_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w128_a_pkt_indexer_cpu COMMAND test_w128_a_pkt_indexer_cpu)
+
+        add_executable(test_w128_b_pkt_sampler_cpu tests/test_w128_b_pkt_sampler_cpu.cpp)
+        target_include_directories(test_w128_b_pkt_sampler_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w128_b_pkt_sampler_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w128_b_pkt_sampler_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w128_b_pkt_sampler_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w128_b_pkt_sampler_cpu COMMAND test_w128_b_pkt_sampler_cpu)
     endif()
 
     # CPU-only: Wave-125-A NEFON_B4_VRAM_BOX64_INDEX (default OFF) -- 17 MiB Box64 in XTX VRAM for the
@@ -3125,6 +3133,17 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w126_c_prefill_rocket_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w126_c_prefill_rocket_cpu COMMAND test_w126_c_prefill_rocket_cpu)
+
+        add_executable(test_w129_a_vram_idx_and_mtp_tau_cpu tests/test_w129_a_vram_idx_and_mtp_tau_cpu.cpp)
+        target_include_directories(test_w129_a_vram_idx_and_mtp_tau_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w129_a_vram_idx_and_mtp_tau_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w129_a_vram_idx_and_mtp_tau_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w129_a_vram_idx_and_mtp_tau_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w129_a_vram_idx_and_mtp_tau_cpu COMMAND test_w129_a_vram_idx_and_mtp_tau_cpu)
 
         add_executable(test_w125_c_sb_decensor_graph_churn_cpu tests/test_w125_c_sb_decensor_graph_churn_cpu.cpp)
         target_include_directories(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE
