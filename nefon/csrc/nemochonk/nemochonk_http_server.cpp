@@ -1,5 +1,6 @@
 #include "nemochonk_http_server.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
+#include "nemochonk_w118_think_hardclose.hpp"
 #include "env_compat.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
@@ -4982,6 +4983,14 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     bool consumer_forced_reason = false;
     const int64_t think_open = tok_.think_open_id();
     const int64_t think_close = tok_.think_close_id();
+    hf::nemochonk::w118::ThinkHardClose w118_hc;  // Wave-118 Track C (B1/B2/B3 + ordinal runaway)
+    w118_hc.configure(
+        content_loop_guard_enabled &&
+            hf::nemochonk::w118::parse_hardclose_switch(hf::env::get("NEFON_THINK_LOOP_HARDCLOSE")),
+        hf::nemochonk::w118::resolve_think_safety_cap(
+            params.persistent_mode, tb.limit,
+            hf::env::get("NEFON_THINK_SAFETY_MAX_TOKENS"),
+            hf::env::get("NEFON_THINK_SAFETY_MAX_TOKENS_PERSISTENT")));
     ThinkQuotedCloseGuard think_quoted_close_guard(think_quoted_close_guard_enabled());
     LiveSessionMonitor::StreamBatch live_batch(live_turn_seq > 0 ? &live_monitor_ : nullptr, live_turn_seq);
 
@@ -5086,6 +5095,9 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         } else if (tb.in_think && !suppressed_quoted_close) {
             think_quoted_close_guard.observe_text(is_think_open_tok ? std::string_view("[THINK]") : std::string_view(piece));
         }
+        if (!was_in_think_before_obs && tb.in_think) {
+            w118_hc.begin_think_segment();
+        }
         if (content_loop_guard_enabled && !was_in_think_before_obs && tb.in_think) {
             think_loop_guard.reset();
             think_loop_guard.allow_tool_call_latch = false;
@@ -5117,6 +5129,17 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
                         res.recovered_loop = true;
                         force_stop = true;
                     }
+                }
+            }
+            if (!think_loop_force_close && !think_loop_recovered &&
+                tok_id != think_open && tok_id != think_close) {
+                const auto w118_trig = w118_hc.observe_think(tok_id, piece);
+                if (w118_trig != hf::nemochonk::w118::HardCloseTrigger::None) {
+                    think_loop_reason = hf::nemochonk::w118::hard_close_reason(w118_trig);
+                    think_loop_force_close = true;
+                    think_loop_recovered = true;
+                    res.recovered_loop = true;
+                    force_stop = true;
                 }
             }
         } else if (is_content_token) {
@@ -6535,6 +6558,20 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     bool think_loop_recovered = false;
     bool think_loop_anchor_tried = false;
     std::string think_loop_reason;
+    // Wave-118 Track C: [THINK] hard-close escalation (Bug A post-anchor latch + ordinal
+    // persistence, B1 long-period block loop, B2 1..3-token motif streak, B3 think safety cap)
+    // and content-phase long-period hard abort. NEFON_THINK_LOOP_HARDCLOSE=0 restores the
+    // pre-W118 anchor/close semantics; the safety cap has its own 0 switch.
+    hf::nemochonk::w118::ThinkHardClose w118_hc;
+    w118_hc.configure(
+        content_loop_guard_enabled &&
+            hf::nemochonk::w118::parse_hardclose_switch(hf::env::get("NEFON_THINK_LOOP_HARDCLOSE")),
+        hf::nemochonk::w118::resolve_think_safety_cap(
+            persistent_enabled || params.persistent_mode, think_budget.limit,
+            hf::env::get("NEFON_THINK_SAFETY_MAX_TOKENS"),
+            hf::env::get("NEFON_THINK_SAFETY_MAX_TOKENS_PERSISTENT")));
+    hf::nemochonk::w118::ContentLongPeriodAbort w118_content_lp;
+    w118_content_lp.enabled = w118_hc.enabled;
     const bool sa_hcb_enabled = !rag.has_grammar() && resolve_sa_hcb_antiloop_from_env();
     hf::nemochonk::sa_hcb::SaHcbDetector sa_hcb_detector;
     const bool sprt_bt_enabled = !rag.has_grammar() && resolve_sprt_latent_backtrack_from_env();
@@ -6764,6 +6801,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         } else if (think_budget.in_think && !suppressed_quoted_close) {
             think_quoted_close_guard.observe_text(is_think_open_tok ? std::string_view("[THINK]") : std::string_view(piece));
         }
+        if (!was_in_think_before_obs && think_budget.in_think) {
+            w118_hc.begin_think_segment();  // keeps the per-turn anchor latch + safety-cap count
+        }
         if (content_loop_guard_enabled && !was_in_think_before_obs && think_budget.in_think) {
             think_loop_guard.reset();
             think_loop_guard.allow_tool_call_latch = false;
@@ -6955,9 +6995,14 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                 }
                             }
                         }
-                        if (!pure_1tok_streak && engine_.gdp_spectral_anchor_enabled() && !think_loop_anchor_tried &&
+                        // Wave-118 Bug A: spectral_anchor is armed at most ONCE per turn (latch survives
+                        // [THINK] re-entry); any re-trigger afterwards force-closes [/THINK].
+                        const auto w118_verdict = w118_hc.on_guard_trigger(
+                            pure_1tok_streak, engine_.gdp_spectral_anchor_enabled(), think_loop_anchor_tried);
+                        if (w118_verdict == hf::nemochonk::w118::ThinkHardClose::Verdict::ArmAnchor &&
                             engine_.arm_gdp_spectral_anchor(engine_.gdp_spectral_anchor_pulse_steps())) {
                             think_loop_anchor_tried = true;
+                            w118_hc.note_anchor_armed();
                             think_loop_guard.reset();
                             think_loop_guard.allow_tool_call_latch = false;
                             think_loop_guard.inline_ordinal_enabled = true;
@@ -6968,13 +7013,43 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                     live_turn_seq, think_loop_reason + ":spectral_anchor", {}, /*alert=*/false);
                             }
                         } else {
+                            if (w118_hc.last_verdict_post_anchor) think_loop_reason += ":post_anchor";
                             think_loop_force_close = true;
                             think_loop_recovered = true;
                             res.recovered_loop = true;
+                            // Wave-118 Bug A(c): every close path (incl. mid-burst ones) must not
+                            // re-inject persistent verify cues into this turn.
+                            if (persistent_enabled && w118_hc.enabled) {
+                                persistent_ctrl.disable_for_turn("think_loop_recovered");
+                            }
                             if (live_turn_seq > 0) {
                                 live_monitor_.record_loop_guard(live_turn_seq, think_loop_reason, {}, /*alert=*/true);
                             }
                         }
+                    }
+                }
+            }
+            // Wave-118 Track C: hard-close detectors + think safety cap (model tokens only).
+            if (!persistent_ctrl.in_cue_injection && !think_loop_force_close && !think_loop_recovered &&
+                tok_id != tok_.think_open_id() && tok_id != tok_.think_close_id()) {
+                const auto w118_trig = w118_hc.observe_think(tok_id, piece);
+                if (w118_trig != hf::nemochonk::w118::HardCloseTrigger::None) {
+                    think_loop_reason = hf::nemochonk::w118::hard_close_reason(w118_trig);
+                    think_loop_force_close = true;
+                    think_loop_recovered = true;
+                    res.recovered_loop = true;
+                    if (persistent_enabled) {
+                        persistent_ctrl.disable_for_turn("think_loop_recovered");
+                    }
+                    std::fprintf(stderr,
+                                 "[nemochonk][loop-guard] W118 force-close [/THINK] "
+                                 "(rid=%llu, reason=%s, think_tokens=%lld, period=%d, motif_period=%d)\n",
+                                 static_cast<unsigned long long>(rid), think_loop_reason.c_str(),
+                                 static_cast<long long>(w118_hc.think_tokens_total),
+                                 w118_hc.long_period.period(), w118_hc.motif.period());
+                    std::fflush(stderr);
+                    if (live_turn_seq > 0) {
+                        live_monitor_.record_loop_guard(live_turn_seq, think_loop_reason, {}, /*alert=*/true);
                     }
                 }
             }
@@ -6991,6 +7066,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             }
             if (content_loop_guard_enabled) {
                 content_loop_guard.observe(tok_id, piece);
+                w118_content_lp.observe(tok_id, piece, content_loop_guard.tool_call_active);
                 if (!prompt_echo_warn_notified && content_loop_guard.prompt_echo_warn()) {
                     prompt_echo_warn_notified = true;
                     res.prompt_echo_warn = true;
@@ -7051,6 +7127,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         // Gated on last_checked_tokens so non-content tokens cannot re-fire at the same tokens_seen.
         if (content_loop_guard_enabled && is_content_token) {
             bool loop_hit = false;
+            bool w118_lp_hit = false;
             if (content_loop_guard.ws_norm_hard_stop()) {
                 content_loop_guard.last_trigger = ContentLoopTrigger::WsNormalized;
                 loop_hit = true;
@@ -7060,16 +7137,22 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
             } else if (content_loop_guard.prompt_echo_hard_stop() && !content_loop_guard.tool_call_active) {
                 content_loop_guard.last_trigger = ContentLoopTrigger::PromptEcho;
                 loop_hit = true;
+            } else if (w118_content_lp.hit() && !content_loop_guard.tool_call_active) {
+                // Wave-118 Bug B1: verbatim long-period (64..1024-token) paragraph loop.
+                w118_lp_hit = true;
+                loop_hit = true;
             } else if (content_loop_guard.due_for_check()) {
                 content_loop_guard.mark_checked();
                 loop_hit = content_loop_guard.check(content_tail);
             }
             if (loop_hit) {
-                const bool is_mutated_suffix =
+                const bool is_mutated_suffix = !w118_lp_hit &&
                     (content_loop_guard.last_trigger == ContentLoopTrigger::MutatedSuffix);
-                const bool is_ws_norm =
+                const bool is_ws_norm = w118_lp_hit ||
                     (content_loop_guard.last_trigger == ContentLoopTrigger::WsNormalized) || is_mutated_suffix;
-                const std::string trig = content_loop_trigger_reason(content_loop_guard.last_trigger);
+                const std::string trig = w118_lp_hit
+                    ? std::string("content_loop:long_period_block")
+                    : std::string(content_loop_trigger_reason(content_loop_guard.last_trigger));
                 res.loop_stop_reason = trig.empty() ? std::string("content_loop:exact") : trig;
                 if (persistent_enabled && persistent_ctrl.stop_reason.empty()) {
                     persistent_ctrl.stop_reason = res.loop_stop_reason;
@@ -7086,6 +7169,13 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                                  content_loop_guard.mutated_suffix_diversity_permille(),
                                  content_loop_guard.tool_call_active ? 1 : 0);
                     std::fflush(stderr);
+                } else if (w118_lp_hit) {
+                    std::fprintf(stderr,
+                                 "[nemochonk][loop-guard] W118 hard-aborted long-period answer loop "
+                                 "(rid=%llu, period=%d, copies=%d)\n",
+                                 static_cast<unsigned long long>(rid),
+                                 w118_content_lp.lp.period(), w118_content_lp.lp.copies());
+                    std::fflush(stderr);
                 } else if (is_ws_norm) {
                     std::fprintf(stderr,
                                  "[nemochonk][loop-guard] hard-aborted normalized answer loop "
@@ -7100,7 +7190,8 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                     live_monitor_.record_loop_guard(
                         live_turn_seq, res.loop_stop_reason,
                         is_mutated_suffix ? "hard-aborted mutated-suffix loop"
-                                          : (is_ws_norm ? "hard-aborted normalized answer loop" : ""),
+                                          : (w118_lp_hit ? "hard-aborted long-period answer loop"
+                                                         : (is_ws_norm ? "hard-aborted normalized answer loop" : "")),
                         /*alert=*/true);
                 }
                 return false;
@@ -10996,6 +11087,7 @@ void NemoChonkHttpServer::run_cohort_batch(
         bool think_loop_force_close = false;
         bool think_loop_recovered = false;
         bool prompt_echo_warned = false;
+        hf::nemochonk::w118::ThinkHardClose w118_hc;  // Wave-118 Track C (B1/B2/B3 + ordinal runaway)
         bool pending_from_spec = false; // pending is the bonus/correction token of a drafted round
         bool has_pending_lp = false;
         TokenLogprobEntry pending_lp;   // logprobs of `pending` when the request asked for them
@@ -11406,6 +11498,13 @@ void NemoChonkHttpServer::run_cohort_batch(
                 r.think_loop_guard.inline_ordinal_enabled = true;
                 r.think_loop_guard.fast_short_loop_enabled = true;
                 r.think_loop_guard.ws_norm_enabled = false;
+                r.w118_hc.configure(
+                    loop_guard_enabled &&
+                        hf::nemochonk::w118::parse_hardclose_switch(hf::env::get("NEFON_THINK_LOOP_HARDCLOSE")),
+                    hf::nemochonk::w118::resolve_think_safety_cap(
+                        r.p->persistent_mode, r.tb.limit,
+                        hf::env::get("NEFON_THINK_SAFETY_MAX_TOKENS"),
+                        hf::env::get("NEFON_THINK_SAFETY_MAX_TOKENS_PERSISTENT")));
                 if (loop_guard_enabled) {
                     r.loop_guard.allow_tool_call_latch = false;
                     r.loop_guard.ws_norm_enabled = loop_ws_norm_enabled;
@@ -11560,6 +11659,9 @@ void NemoChonkHttpServer::run_cohort_batch(
                 } else if (r.tb.in_think && !suppressed_quoted_close) {
                     r.quoted_close_guard.observe_text(is_think_open_tok ? std::string_view("[THINK]") : std::string_view(piece));
                 }
+                if (!was_in_think_before_obs && r.tb.in_think) {
+                    r.w118_hc.begin_think_segment();
+                }
                 if (loop_guard_enabled && !was_in_think_before_obs && r.tb.in_think) {
                     r.think_loop_guard.reset();
                     r.think_loop_guard.allow_tool_call_latch = false;
@@ -11593,6 +11695,19 @@ void NemoChonkHttpServer::run_cohort_batch(
                                     live_monitor_.record_loop_guard(
                                         r.job->live_turn_seq, r.think_loop_reason, {}, /*alert=*/true);
                                 }
+                            }
+                        }
+                    }
+                    if (!r.think_loop_force_close && !r.think_loop_recovered &&
+                        tok != think_open && tok != think_close) {
+                        const auto w118_trig = r.w118_hc.observe_think(tok, piece);
+                        if (w118_trig != hf::nemochonk::w118::HardCloseTrigger::None) {
+                            r.think_loop_reason = hf::nemochonk::w118::hard_close_reason(w118_trig);
+                            r.think_loop_force_close = true;
+                            r.think_loop_recovered = true;
+                            if (r.job->live_turn_seq > 0) {
+                                live_monitor_.record_loop_guard(
+                                    r.job->live_turn_seq, r.think_loop_reason, {}, /*alert=*/true);
                             }
                         }
                     }

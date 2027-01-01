@@ -802,6 +802,13 @@ inline const std::vector<Spec>& registry() {
                         "W106 T12: whitespace-normalized repeating-cycle hard loop-breaker for answer and tool-call phases (catches growing-indent loops; default 1)"),
         detail::mk_bool("NEFON_CONTENT_LOOP_MUTATED_SUFFIX", "1",
                         "W109: mutated-suffix hard loop-breaker for answer and tool-call phases (1..3-token lexical motif x16 streak, or <8% lexical 4-gram diversity over the last 1024 tokens after 512; default 1)"),
+        // ---- Wave-118 Track C: [THINK] loop hard-close escalation + think safety cap ----
+        detail::mk_bool("NEFON_THINK_LOOP_HARDCLOSE", "1",
+                        "W118-C: [THINK] hard-close escalation (spectral_anchor at most once per turn, any re-trigger or >=256-token post-anchor ordinal continuation forces [/THINK]; 1..3-token motif x16 and 64..1024-token verbatim long-period loops force [/THINK] / hard-abort content; 0 restores pre-W118 semantics; default 1)"),
+        detail::mk_int("NEFON_THINK_SAFETY_MAX_TOKENS", "16384", 0, 16777216,
+                       "W118-C: per-request [THINK] token safety cap for low/medium/high/max/xhigh; cleanly force-closes [/THINK] when reached (0 disables; any finite think budget > 0 from the request or /api/config takes precedence; default 16384)"),
+        detail::mk_int("NEFON_THINK_SAFETY_MAX_TOKENS_PERSISTENT", "32768", 0, 16777216,
+                       "W118-C: [THINK] token safety cap for persistent requests (0 disables; default 32768)"),
         // ---- W5-PersistV3: cue-free persistent mode + think-exit telemetry ----
         detail::mk_bool("NEFON_PERSIST_V3", "0",
                         "W5-PersistV3: cue-free persistent mode (zero verification cue tokens injected; deadline, loop guard, flood guard and telemetry stay active; default 0)"),

@@ -2740,6 +2740,15 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w109_mutated_suffix_loop_cpu COMMAND test_w109_mutated_suffix_loop_cpu ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
+    # CPU-only: Wave-118 Track C [THINK] loop hard-close escalation (post-anchor latch, long-period
+    # block loop, 1..3-token motif streak, NEFON_THINK_SAFETY_MAX_TOKENS).
+    add_executable(test_w118_c_think_loop_hardclose_cpu tests/test_w118_c_think_loop_hardclose_cpu.cpp)
+    target_link_libraries(test_w118_c_think_loop_hardclose_cpu PRIVATE nefon_core Threads::Threads)
+    target_include_directories(test_w118_c_think_loop_hardclose_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w118_c_think_loop_hardclose_cpu COMMAND test_w118_c_think_loop_hardclose_cpu ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
     # CPU-only: Wave-110 Track D linear INT4 idx stage planner (233K..1.3M rows), GDP snapshot host
     # fallback planner, solo-B4 KV mirror step eligibility truth table, settings registry.
     add_executable(test_w110_d_linear_idx_stage_cpu tests/test_w110_d_linear_idx_stage_cpu.cpp)
