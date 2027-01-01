@@ -28,11 +28,20 @@
 //     4. TVD=0 Gumbel-Max coupled 8-row verification (T=0 greedy, T>0 sampled).
 //     5. Data-plane eligibility gates + telemetry.
 //
-// Honest scope boundary: the engine emitter that turns the row-split segment
-// plan into kernel launches is NOT wired in this patch (emitter_wired = 0): with
-// the flag ON the engine evaluates the data-plane gates, counts eligible steps
-// and falls back to the bit-identical sequential r=1 + r=2 path. No kernel, no
-// graph, no token and no VRAM changes when OFF or ON.
+// Wave-117 Track B (this revision): the three per-row mechanisms are materialized (§6: dsa_write_mask
+// via the store kernels' existing d_write_pos[m] < 0 sentinel — kernel-native since c647693; gdp_ghost_rows
+// via the row-split dispatch of §2 — bit-exact by construction, 0 new kernel instantiations; k_micro_per_row
+// via speed_row_mask), the emitter is wired (§8, kEmitterWired = true, emitter_mode "plan": on every
+// eligible + runnable step the engine builds and validates the complete M=8 emit plan — per-row masks, GDP
+// row-split dispatch, k_micro per row, row ranges, graph key — from live state), and §9 defines the
+// /health + /api/stats telemetry (fastloop_m8_fused_v2). The M=8 graph has its own key type
+// (FastLoopM8FusedGraphKey) so it can never alias an ordinary M=4 verify / macro_r2 graph cache entry.
+//
+// Honest scope boundary (unchanged in substance): with the flag ON the engine still emits every token on
+// the bit-identical sequential r=1 + r=2 path. The emitter launches NO kernel in this revision: the live
+// kernel-launching body (back-window speculative r=1 span on the GDP shadow slot, MTP cursors at +4, the
+// 8-row in-graph commit) rewires live KV / GDP / MTP cursors and its bit-exactness can only be proven on
+// live silicon (NOT RUN at 0 % GPU). 0 kernel, 0 graph, 0 token and 0 VRAM change when OFF or ON.
 // ============================================================================
 
 #include "nemochonk_fastloop_m8_wiring.hpp"
@@ -41,11 +50,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace hf::nemochonk::fastloop_m8_fused {
@@ -687,24 +699,523 @@ static_assert(evaluate_fused_eligible({.base = {.flag_enabled = true, .M = 4, .e
                                        .deltalog_max_m = 8, .macro_scratch_rows = 8, .emitter_wired = true})
                .reason == FusedRejectReason::TopkReuseM1);
 
+// ============================================================================
+// 6. Wave-117 Track B: the three per-row mechanisms, materialized
+// ============================================================================
+//
+// W116-A audited c647693 and recorded three mechanisms as missing. That audit stays frozen in
+// per_row_support_exists() / per_row_support_missing_mask() == 0x1C (legacy API, so the W116-A regression
+// test remains byte-for-byte valid). Wave-117 Track B closes all three; per_row_implemented_mask() == 0x1F:
+//
+//  kDsaWriteMask   KERNEL-NATIVE since c647693 (the W116-A audit entry was inaccurate): every DSA KV /
+//                  indexer store kernel takes d_write_pos[m] and RETURNS before touching the cache when
+//                  pos < 0 — nemochonk_kernels.cu dsa_kv_quant_store_fp8_kernel,
+//                  dsa_idx_k_quant_store_fp8_kernel, dsa_idx_k_quant_store_i4_d128_kernel,
+//                  dsa_kv_quant_store_k4v2_d256_kernel, dsa_kv_quant_store_k4v2_general_kernel and
+//                  dsa_kv_quant_store_k4v2_eden_d256_kernel (`pos = d_write_pos[m]; if (pos < 0 ||
+//                  pos >= max_seq) return;`; the two dig_cap kernels skip the ring remap whenever
+//                  d_write_pos != nullptr). The fused M=8 pass therefore needs NO kernel change: rows 0..3
+//                  (r=2: their canonical KV rows were written by r=1 and must never be re-written with
+//                  r=2 numerics) get -1, rows 4..7 get the identical past_len + m they would get with
+//                  d_write_pos == nullptr, so every stored byte is bit-identical.
+//  kGdpGhostRows   ROW-SPLIT DISPATCH (bit-exact by construction, 0 new kernel instantiations): the fused
+//                  pass runs the front rows [0..4) through the existing READ_ONLY_GHOST launcher and the
+//                  back rows [4..8) through the existing append launcher (plan_gdp_row_dispatch), in the
+//                  order of the §2 choreography. An in-kernel per-row ghost mask (a third mode inside
+//                  gdp_decode_fused_h3_dk128_dv64_kernel, ~40 `if constexpr (READ_ONLY_GHOST)` sites across
+//                  the MALL / W85-router / spectral-anchor variants) is NOT implemented: it cannot be
+//                  verified bit-exact at 0 % GPU and would perturb the 0/0-spill instantiations.
+//  kKMicroPerRow   KERNEL-NATIVE via speed_row_mask: the uniform host loop
+//                  `for (micro_pass = 2; micro_pass <= eff_k_micro; ++micro_pass)` runs eff_k times and
+//                  d_v4_speed_mask_[r] == 0 makes row r skip every pass >= 2 and restore its exact m=1
+//                  snapshot. For the M=8 pass the mask 0xF0 yields k_micro [1,1,1,1,r1,r1,r1,r1]
+//                  (simulate_uniform_micro_loop == per_row_micro_pass_count, static_asserted for r1 = 1..3).
+
+enum class PerRowSupportStatus : uint8_t {
+    kMissing = 0,
+    kKernelNative = 1,   // the production kernels already take the per-row input
+    kHostDispatch = 2,   // realized by a host-side row-split over existing kernel instantiations
+};
+
+[[nodiscard]] constexpr PerRowSupportStatus per_row_support_status(PerRowSupport s) noexcept {
+    switch (s) {
+        case PerRowSupport::kSpeedRowMask:  return PerRowSupportStatus::kKernelNative;
+        case PerRowSupport::kMacroRowMask:  return PerRowSupportStatus::kKernelNative;
+        case PerRowSupport::kDsaWriteMask:  return PerRowSupportStatus::kKernelNative;
+        case PerRowSupport::kGdpGhostRows:  return PerRowSupportStatus::kHostDispatch;
+        case PerRowSupport::kKMicroPerRow:  return PerRowSupportStatus::kKernelNative;
+        default:                            return PerRowSupportStatus::kMissing;
+    }
+}
+
+[[nodiscard]] constexpr const char* per_row_support_status_str(PerRowSupport s) noexcept {
+    switch (per_row_support_status(s)) {
+        case PerRowSupportStatus::kKernelNative: return "kernel_native";
+        case PerRowSupportStatus::kHostDispatch: return "host_dispatch";
+        default:                                 return "missing";
+    }
+}
+
+[[nodiscard]] constexpr bool per_row_support_implemented(PerRowSupport s) noexcept {
+    return per_row_support_status(s) != PerRowSupportStatus::kMissing;
+}
+
+// Bitmask of the per-row mechanisms this build provides (all five).
+[[nodiscard]] constexpr uint32_t per_row_implemented_mask() noexcept {
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(PerRowSupport::kCount); ++i) {
+        if (per_row_support_implemented(static_cast<PerRowSupport>(i))) m |= (1u << i);
+    }
+    return m;
+}
+static_assert(per_row_implemented_mask() == 0x1Fu, "Wave-117 Track B: all five per-row mechanisms exist");
+static_assert((per_row_implemented_mask() & per_row_support_missing_mask()) == per_row_support_missing_mask(),
+              "the frozen c647693 audit is a subset of what this build implements");
+
+inline constexpr bool kEmitterWired = true;          // the emitter path exists and runs when armed
+inline constexpr const char* kEmitterMode = "plan";  // builds + validates the M=8 emit plan; launches no kernel
+inline constexpr uint32_t kEmitterVersion = 1;       // bump whenever a captured kernel parameter changes
+
+using RowMask8 = std::array<uint8_t, kM>;
+
+// ---------------------------------------------------------------------------
+// 6a. dsa_write_mask: per-row KV / indexer write mask through d_write_pos[m]
+// ---------------------------------------------------------------------------
+
+struct DsaWriteMask {
+    std::array<int32_t, kM> write_pos{}; // cache row per wavefront row; -1 = the store kernel returns
+    uint8_t kv_write_mask = 0;           // bit r <=> write_pos[r] >= 0
+    [[nodiscard]] constexpr bool row_writes(int r) const noexcept { return write_pos[size_t(r)] >= 0; }
+};
+
+// Mirrors the row guard of all six store kernels: the cache row a store of wavefront row m lands in,
+// or -1 when the kernel returns without storing (d_write_pos == nullptr models past_len + m).
+[[nodiscard]] constexpr int dsa_store_row(int m, const int32_t* d_write_pos, int past_len, int max_seq) noexcept {
+    const int pos = (d_write_pos != nullptr) ? d_write_pos[m] : past_len + m;
+    return (pos < 0 || pos >= max_seq) ? -1 : pos;
+}
+
+// The fused M=8 pass at past_len: rows with dsa_kv_write == 0 (r=2, rows 0..3) never store, rows 4..7
+// store at the canonical past_len + r. Clipping against max_seq is the kernels' own bound.
+[[nodiscard]] constexpr DsaWriteMask build_dsa_write_mask_m8(int64_t past_len, int64_t max_seq) noexcept {
+    DsaWriteMask m{};
+    m.write_pos.fill(int32_t{-1});
+    const auto c = build_per_row_kernel_contract(1);
+    for (int r = 0; r < kM; ++r) {
+        if (!c[size_t(r)].dsa_kv_write) continue;
+        const int64_t pos = past_len + r;
+        if (pos < 0 || pos >= max_seq) continue;
+        m.write_pos[size_t(r)] = static_cast<int32_t>(pos);
+        m.kv_write_mask |= static_cast<uint8_t>(1u << r);
+    }
+    return m;
+}
+
+static_assert(build_dsa_write_mask_m8(1000, 4096).kv_write_mask == 0xF0u, "only the r=1 lookahead rows write");
+static_assert(build_dsa_write_mask_m8(1000, 4096).write_pos[0] == -1 && build_dsa_write_mask_m8(1000, 4096).write_pos[3] == -1);
+static_assert(build_dsa_write_mask_m8(1000, 4096).write_pos[4] == 1004 && build_dsa_write_mask_m8(1000, 4096).write_pos[7] == 1007);
+static_assert(build_dsa_write_mask_m8(4089, 4096).kv_write_mask == 0x70u, "rows past max_seq are clipped (fail-closed)");
+static_assert(build_dsa_write_mask_m8(4096, 4096).kv_write_mask == 0u, "window entirely past max_seq: nothing written");
+// Rows 4..7 land exactly where they land with d_write_pos == nullptr: bit-identical stores.
+static_assert(dsa_store_row(4, nullptr, 1000, 4096) == 1004 && dsa_store_row(7, nullptr, 1000, 4096) == 1007);
+static_assert([] {
+    constexpr DsaWriteMask wm = build_dsa_write_mask_m8(1000, 4096);
+    return dsa_store_row(0, wm.write_pos.data(), 1000, 4096) == -1 && dsa_store_row(3, wm.write_pos.data(), 1000, 4096) == -1 &&
+           dsa_store_row(5, wm.write_pos.data(), 1000, 4096) == 1005;
+}(), "masked rows never store; unmasked rows store at their canonical position");
+
+// ---------------------------------------------------------------------------
+// 6b. gdp_ghost_rows: row-split dispatch over the existing GDP-H3 launchers
+// ---------------------------------------------------------------------------
+
+enum class GdpDispatchKind : uint8_t {
+    kGhostReadOnly = 0,    // front rows: advance the register state from the recorded DeltaLog row
+    kAppendDeltaLog = 1,   // back rows: advance from own q/k/v and record a DeltaLog row
+};
+
+struct GdpRowDispatch {
+    GdpDispatchKind kind = GdpDispatchKind::kGhostReadOnly;
+    int M = 0;                      // rows in this launch
+    int row0 = 0;                   // first wavefront row: qkv / decay / beta / zgate / out rows [row0 .. row0 + M)
+    int dl_row0 = 0;                // first DeltaLog row inside the layer slice
+    bool writes_state = false;      // ghost: never (S_committed and the DeltaLog stay immutable)
+    bool reads_own_qkv = false;     // ghost: advances from the recorded row, not from its own q/k/v
+    [[nodiscard]] constexpr int dl_row(int row) const noexcept { return dl_row0 + (row - row0); }
+};
+
+using GdpRowDispatchPlan = std::array<GdpRowDispatch, 2>;
+
+// Order = the §2 choreography: the front ghost pass (span_front_r2, DeltaLog rows 0..3, pre-state =
+// S_committed) precedes the back append pass (span_back_r1, DeltaLog rows 4..7, pre-state = the 4-row
+// front prefix S_committed + DL[0..4) on the shadow slot). Independent of r1_k_micro.
+[[nodiscard]] constexpr GdpRowDispatchPlan plan_gdp_row_dispatch(int r1_k_micro) noexcept {
+    (void)r1_k_micro;
+    return GdpRowDispatchPlan{{
+        GdpRowDispatch{GdpDispatchKind::kGhostReadOnly, kFront, 0, 0, false, false},
+        GdpRowDispatch{GdpDispatchKind::kAppendDeltaLog, kBack, kFront, kFront, true, true},
+    }};
+}
+static_assert(plan_gdp_row_dispatch(3)[0].kind == GdpDispatchKind::kGhostReadOnly && !plan_gdp_row_dispatch(3)[0].writes_state);
+static_assert(plan_gdp_row_dispatch(3)[1].kind == GdpDispatchKind::kAppendDeltaLog && plan_gdp_row_dispatch(3)[1].writes_state);
+static_assert(plan_gdp_row_dispatch(1)[1].dl_row(4) == 4 && plan_gdp_row_dispatch(1)[1].dl_row(7) == 7);
+static_assert(plan_gdp_row_dispatch(3)[0].dl_row(3) == 3);
+
+// Runs the plan on an abstract backend. `backend.ghost_readonly(dispatch)` /
+// `backend.append_deltalog(dispatch)` return false to abort. The engine's live body binds these to
+// launch_gdp_decode_fused_h3_ghost_readonly (nemochonk_kernels.cuh; qkv + row0 * C, pre_conv_in /
+// pre_ssm_in = S_committed, dl_rows_in = layer slice + dl_row0 * gdp_deltalog_row_elems_) and
+// launch_gdp_decode_fused_h3 (dl_rows_out = layer slice + dl_row0 * gdp_deltalog_row_elems_). The CPU test
+// binds them to the bit-exact GDP model and proves 9/9-cutoff parity against the serial flow.
+template <class Backend>
+[[nodiscard]] bool execute_gdp_row_dispatch(const GdpRowDispatchPlan& p, Backend&& backend) {
+    for (const auto& d : p) {
+        const bool ok = (d.kind == GdpDispatchKind::kGhostReadOnly) ? backend.ghost_readonly(d)
+                                                                     : backend.append_deltalog(d);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 6c. k_micro_per_row: speed_row_mask under the uniform micro-pass host loop
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] constexpr RowMask8 build_speed_mask_m8(int r1_k_micro) noexcept {
+    RowMask8 m{};
+    const auto c = build_per_row_kernel_contract(r1_k_micro);
+    for (int r = 0; r < kM; ++r) m[size_t(r)] = c[size_t(r)].speed_mask;
+    return m;
+}
+
+[[nodiscard]] constexpr RowMask8 build_macro_row_mask_m8(int r1_k_micro) noexcept {
+    RowMask8 m{};
+    const auto c = build_per_row_kernel_contract(r1_k_micro);
+    for (int r = 0; r < kM; ++r) m[size_t(r)] = c[size_t(r)].macro_row_mask;
+    return m;
+}
+
+[[nodiscard]] constexpr RowMask8 per_row_micro_pass_count(int r1_k_micro) noexcept {
+    RowMask8 m{};
+    const auto c = build_per_row_kernel_contract(r1_k_micro);
+    for (int r = 0; r < kM; ++r) m[size_t(r)] = c[size_t(r)].k_micro;
+    return m;
+}
+
+// The production host loop: pass 1 always runs; pass p in [2 .. eff_k] runs for row r iff speed_mask[r].
+[[nodiscard]] constexpr RowMask8 simulate_uniform_micro_loop(const RowMask8& speed_mask, int eff_k) noexcept {
+    RowMask8 n{};
+    n.fill(1);
+    for (int p = 2; p <= eff_k; ++p) {
+        for (int r = 0; r < kM; ++r) if (speed_mask[size_t(r)] != 0) ++n[size_t(r)];
+    }
+    return n;
+}
+
+static_assert(simulate_uniform_micro_loop(build_speed_mask_m8(1), 1) == per_row_micro_pass_count(1));
+static_assert(simulate_uniform_micro_loop(build_speed_mask_m8(2), 2) == per_row_micro_pass_count(2));
+static_assert(simulate_uniform_micro_loop(build_speed_mask_m8(3), 3) == per_row_micro_pass_count(3));
+static_assert(build_speed_mask_m8(3) == RowMask8{0, 0, 0, 0, 1, 1, 1, 1});
+static_assert(build_macro_row_mask_m8(3) == RowMask8{1, 1, 1, 1, 0, 0, 0, 0});
+static_assert(per_row_micro_pass_count(3) == RowMask8{1, 1, 1, 1, 3, 3, 3, 3});
+
+// ============================================================================
+// 7. Wave-117 Track B: isolated graph key for the fused M=8 wavefront graph
+// ============================================================================
+//
+// The fused wavefront graph (13 device segments + M=8 LM head) must never share a cache entry with the
+// M=4 "verify_whole" or "verify_macro_r2" graphs: its captured kernel arguments differ (per-row masks,
+// GDP row-split pointers, past_len + 4, DeltaLog rows 4..7). Hence a dedicated key TYPE and, in the
+// engine, a dedicated cache (verify_fastloop_m8_fused_graph_cache_[r1_k_micro][slot]); kWavefrontM is a
+// fixed discriminator so no M=8 key can compare equal to anything describing an M=4 graph.
+inline constexpr uint32_t kFastLoopM8GraphKeyTag = 0x4D384631u; // "M8F1"
+
+struct FastLoopM8FusedGraphKey {
+    static constexpr int kWavefrontM = kM;  // 8
+    uint32_t tag = kFastLoopM8GraphKeyTag;  // fixed: identifies the fused M=8 key universe
+    int regime = 0;
+    int32_t banned_tok = -2;
+    int32_t banned_tok2 = -2;
+    bool dev_emb = false;
+    int lora_variant = 0;
+    bool skip_argmax = false;
+    bool dynamic_pos_topk = false;
+    int dynamic_k_min = 0;
+    bool stride_is_refresh = false;
+    int stride_r_base = 0;
+    bool v4_active = false;
+    int v4_r1_k_micro = 1;          // back-window r=1 depth (the front window is always k_micro = 1)
+    float v4_gate_tau = -1.0f;
+    int dual_zone_hot_rows = 0;
+    bool sid64_active = false;
+    uint32_t emitter_version = kEmitterVersion; // captured-argument revision
+
+    [[nodiscard]] constexpr bool operator==(const FastLoopM8FusedGraphKey& o) const noexcept {
+        return tag == o.tag && regime == o.regime && banned_tok == o.banned_tok && banned_tok2 == o.banned_tok2 &&
+               dev_emb == o.dev_emb && lora_variant == o.lora_variant && skip_argmax == o.skip_argmax &&
+               dynamic_pos_topk == o.dynamic_pos_topk && dynamic_k_min == o.dynamic_k_min &&
+               stride_is_refresh == o.stride_is_refresh && stride_r_base == o.stride_r_base &&
+               v4_active == o.v4_active && v4_r1_k_micro == o.v4_r1_k_micro && v4_gate_tau == o.v4_gate_tau &&
+               dual_zone_hot_rows == o.dual_zone_hot_rows && sid64_active == o.sid64_active &&
+               emitter_version == o.emitter_version;
+    }
+    [[nodiscard]] constexpr bool operator!=(const FastLoopM8FusedGraphKey& o) const noexcept { return !(*this == o); }
+
+    [[nodiscard]] constexpr bool is_m8() const noexcept { return tag == kFastLoopM8GraphKeyTag && kWavefrontM == kM; }
+
+    // Order-independent 64-bit digest for logging / dedup tests.
+    [[nodiscard]] constexpr uint64_t hash() const noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(tag);
+        auto mix = [&](uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2); };
+        mix(static_cast<uint32_t>(regime)); mix(static_cast<uint32_t>(banned_tok)); mix(static_cast<uint32_t>(banned_tok2));
+        mix(dev_emb ? 1u : 0u); mix(static_cast<uint32_t>(lora_variant)); mix(skip_argmax ? 1u : 0u);
+        mix(dynamic_pos_topk ? 1u : 0u); mix(static_cast<uint32_t>(dynamic_k_min));
+        mix(stride_is_refresh ? 1u : 0u); mix(static_cast<uint32_t>(stride_r_base));
+        mix(v4_active ? 1u : 0u); mix(static_cast<uint32_t>(v4_r1_k_micro));
+        mix(static_cast<uint32_t>(static_cast<int32_t>(v4_gate_tau * 1024.0f)));
+        mix(static_cast<uint32_t>(dual_zone_hot_rows)); mix(sid64_active ? 1u : 0u); mix(emitter_version);
+        return h;
+    }
+};
+static_assert(FastLoopM8FusedGraphKey{}.is_m8() && FastLoopM8FusedGraphKey::kWavefrontM == 8);
+static_assert(FastLoopM8FusedGraphKey{} == FastLoopM8FusedGraphKey{});
+static_assert(!(FastLoopM8FusedGraphKey{} == FastLoopM8FusedGraphKey{.v4_r1_k_micro = 3}));
+static_assert(!(FastLoopM8FusedGraphKey{} == FastLoopM8FusedGraphKey{.emitter_version = 2}));
+
+// ============================================================================
+// 8. Wave-117 Track B: the M=8 emitter plan (built + validated on every runnable step)
+// ============================================================================
+
+enum class EmitRejectReason : uint32_t {
+    None = 0,
+    NotRunnable = 1,        // eligibility said not runnable (gate reject or emitter disarmed)
+    R1KMicroInvalid = 2,    // r1_k_micro not in {1,2,3}
+    PastLenOverflow = 3,    // pos_front + 8 > max_seq (or non-positive max_seq)
+    DeltalogRowsLt8 = 4,    // DeltaLog has no rows 4..7 for the back window
+    ScratchRowsLt8 = 5,     // d_mixed_ / logits / x_entry / s_cur stash need 8 rows
+    LivenessHazard = 6,     // the row-split choreography hazards at this r1_k_micro
+    GraphKeyMismatch = 7,   // the graph key does not describe this step's M=8 graph
+    DsaMaskMismatch = 8,    // the write mask is not exactly rows 4..7 at pos_front + r
+    SpeedMaskMismatch = 9,  // the speed mask does not reproduce k_micro per row
+};
+
+inline constexpr const char* kEmitRejectStr[] = {
+    "none", "not_runnable", "r1_k_micro_invalid", "past_len_overflow", "deltalog_rows_lt_8",
+    "scratch_rows_lt_8", "liveness_hazard", "graph_key_mismatch", "dsa_mask_mismatch", "speed_mask_mismatch",
+};
+
+[[nodiscard]] constexpr const char* emit_reject_str(EmitRejectReason r) noexcept {
+    const auto i = static_cast<size_t>(r);
+    return i < std::size(kEmitRejectStr) ? kEmitRejectStr[i] : "unknown";
+}
+
+struct EmitPlanInput {
+    FusedEligibility elig{};      // evaluate_fused_eligible() on the live step
+    int r1_k_micro = 1;
+    int64_t pos_front = 0;        // engine cur_pos_ at step entry == past_len of the M=8 pass
+    int64_t max_seq = 0;
+    int verify_buf_rows = 0;
+    int deltalog_max_m = 0;
+    int macro_scratch_rows = 0;
+    FastLoopM8FusedGraphKey key{};
+};
+
+struct EmitPlan {
+    bool valid = false;
+    EmitRejectReason reason = EmitRejectReason::None;
+    int r1_k_micro = 1;
+    int64_t pos_front = 0;        // row 0 canonical position
+    int64_t pos_back = 0;         // row 4 canonical position (== pos_front + 4)
+    std::array<Segment, 13> segments{}; // build_row_split_segments(r1_k_micro)
+    std::array<Segment, 3> tail{};      // build_tail_segments()
+    DsaWriteMask dsa{};                 // d_write_pos table of the fused pass (rows 0..3 = -1)
+    GdpRowDispatchPlan gdp{};           // ghost M=4 (front) then append M=4 (back)
+    RowMask8 speed_mask{};              // d_v4_speed_mask_ = 0xF0
+    RowMask8 macro_row_mask{};          // d_v4_macro_row_mask_ = 0x0F
+    RowMask8 micro_passes{};            // per-row micro-pass count under the uniform host loop
+    FastLoopM8FusedGraphKey key{};
+    LivenessResult liveness{};
+    [[nodiscard]] constexpr const char* reason_str() const noexcept { return emit_reject_str(reason); }
+};
+
+// Builds everything the fused M=8 round needs, then validates it fail-closed (precedence = the enum
+// order). `valid` means the plan is internally consistent and admissible for this step; it does NOT mean
+// a kernel was launched (kEmitterMode == "plan").
+[[nodiscard]] constexpr EmitPlan build_emit_plan(const EmitPlanInput& in) noexcept {
+    EmitPlan p{};
+    p.r1_k_micro = in.r1_k_micro;
+    p.pos_front = in.pos_front;
+    p.pos_back = in.pos_front + kFront;
+    p.segments = build_row_split_segments(in.r1_k_micro);
+    p.tail = build_tail_segments();
+    p.dsa = build_dsa_write_mask_m8(in.pos_front, in.max_seq);
+    p.gdp = plan_gdp_row_dispatch(in.r1_k_micro);
+    p.speed_mask = build_speed_mask_m8(in.r1_k_micro);
+    p.macro_row_mask = build_macro_row_mask_m8(in.r1_k_micro);
+    p.micro_passes = per_row_micro_pass_count(in.r1_k_micro);
+    p.key = in.key;
+    p.liveness = simulate_row_split_liveness(in.r1_k_micro);
+
+    if (!in.elig.runnable)                                 { p.reason = EmitRejectReason::NotRunnable; return p; }
+    if (in.r1_k_micro < 1 || in.r1_k_micro > 3)            { p.reason = EmitRejectReason::R1KMicroInvalid; return p; }
+    if (in.max_seq <= 0 || in.pos_front < 0 || in.pos_front + kM > in.max_seq) {
+        p.reason = EmitRejectReason::PastLenOverflow; return p;
+    }
+    if (in.deltalog_max_m < kM)                            { p.reason = EmitRejectReason::DeltalogRowsLt8; return p; }
+    if (in.verify_buf_rows < kM || in.macro_scratch_rows < kM) {
+        p.reason = EmitRejectReason::ScratchRowsLt8; return p;
+    }
+    if (!p.liveness.ok)                                    { p.reason = EmitRejectReason::LivenessHazard; return p; }
+    if (!in.key.is_m8() || in.key.v4_r1_k_micro != in.r1_k_micro) {
+        p.reason = EmitRejectReason::GraphKeyMismatch; return p;
+    }
+    if (p.dsa.kv_write_mask != 0xF0u)                      { p.reason = EmitRejectReason::DsaMaskMismatch; return p; }
+    for (int r = kFront; r < kM; ++r) {
+        // The row-split back span (segments[10]) must write the same rows the fused pass's table names.
+        if (p.dsa.write_pos[size_t(r)] != static_cast<int32_t>(in.pos_front + r) ||
+            p.segments[10].past_len_off != kFront) {
+            p.reason = EmitRejectReason::DsaMaskMismatch; return p;
+        }
+    }
+    if (simulate_uniform_micro_loop(p.speed_mask, in.r1_k_micro) != p.micro_passes) {
+        p.reason = EmitRejectReason::SpeedMaskMismatch; return p;
+    }
+    p.valid = true;
+    return p;
+}
+
+namespace internal {
+[[nodiscard]] constexpr FusedEligibility runnable_elig() noexcept {
+    FusedEligibility e{};
+    e.eligible = true;
+    e.runnable = true;
+    return e;
+}
+} // namespace internal
+
+static_assert(build_emit_plan({.elig = internal::runnable_elig(), .r1_k_micro = 3, .pos_front = 1000, .max_seq = 4096,
+                               .verify_buf_rows = 8, .deltalog_max_m = 8, .macro_scratch_rows = 8,
+                               .key = FastLoopM8FusedGraphKey{.v4_r1_k_micro = 3}}).valid,
+              "all inputs consistent => valid emit plan");
+static_assert(build_emit_plan({.elig = internal::runnable_elig(), .r1_k_micro = 1, .pos_front = 1000, .max_seq = 4096,
+                               .verify_buf_rows = 8, .deltalog_max_m = 8, .macro_scratch_rows = 8,
+                               .key = FastLoopM8FusedGraphKey{.v4_r1_k_micro = 1}}).valid);
+static_assert(build_emit_plan({.r1_k_micro = 3, .pos_front = 1000, .max_seq = 4096, .verify_buf_rows = 8,
+                               .deltalog_max_m = 8, .macro_scratch_rows = 8, .key = FastLoopM8FusedGraphKey{.v4_r1_k_micro = 3}})
+              .reason == EmitRejectReason::NotRunnable);
+static_assert(build_emit_plan({.elig = internal::runnable_elig(), .r1_k_micro = 3, .pos_front = 4090, .max_seq = 4096,
+                               .verify_buf_rows = 8, .deltalog_max_m = 8, .macro_scratch_rows = 8,
+                               .key = FastLoopM8FusedGraphKey{.v4_r1_k_micro = 3}})
+              .reason == EmitRejectReason::PastLenOverflow);
+static_assert(build_emit_plan({.elig = internal::runnable_elig(), .r1_k_micro = 3, .pos_front = 1000, .max_seq = 4096,
+                               .verify_buf_rows = 8, .deltalog_max_m = 7, .macro_scratch_rows = 8,
+                               .key = FastLoopM8FusedGraphKey{.v4_r1_k_micro = 3}})
+              .reason == EmitRejectReason::DeltalogRowsLt8);
+static_assert(build_emit_plan({.elig = internal::runnable_elig(), .r1_k_micro = 3, .pos_front = 1000, .max_seq = 4096,
+                               .verify_buf_rows = 8, .deltalog_max_m = 8, .macro_scratch_rows = 4,
+                               .key = FastLoopM8FusedGraphKey{.v4_r1_k_micro = 3}})
+              .reason == EmitRejectReason::ScratchRowsLt8);
+static_assert(build_emit_plan({.elig = internal::runnable_elig(), .r1_k_micro = 3, .pos_front = 1000, .max_seq = 4096,
+                               .verify_buf_rows = 8, .deltalog_max_m = 8, .macro_scratch_rows = 8,
+                               .key = FastLoopM8FusedGraphKey{.v4_r1_k_micro = 2}})
+              .reason == EmitRejectReason::GraphKeyMismatch);
+
+// ============================================================================
+// 9. Telemetry (fastloop_m8_fused_v2) + controller
+// ============================================================================
+
+inline constexpr const char* kTelemetrySchemaV2 = "fastloop_m8_fused_v2";
+
 struct FusedTelemetrySnapshot {
     bool enabled = false;
-    bool emitter_wired = false;
-    uint64_t steps = 0;            // verify steps seen with the flag ON
-    uint64_t eligible_steps = 0;   // passed every data-plane gate (would run the fused graph)
-    uint64_t fallbacks = 0;        // steps that stay on the sequential path
-    uint64_t cutoff_hist[9] = {};  // a = 0..8 (observer cutoff a = n_acc + 1 over the front window)
+    bool emitter_wired = false;         // the engine armed the emitter path (set_emitter_wired(true) at init)
+    uint64_t steps = 0;                 // verify steps seen with the flag ON
+    uint64_t eligible_steps = 0;        // passed every data-plane gate (would run the fused graph)
+    uint64_t fallbacks = 0;             // steps that stay on the sequential path (every step in this revision)
+    uint64_t emit_steps = 0;            // runnable steps whose M=8 emit plan was built AND validated
+    uint64_t emit_plan_invalid = 0;     // runnable steps whose plan failed validation (fail-closed)
+    uint64_t promoted = 0;              // eligible steps with every draft accepted (a == 4: wavefront would promote)
+    uint64_t rollbacks = 0;             // eligible steps with a cutoff a < 4
+    uint64_t cutoff_hist[9] = {};       // a = 0..8 (observer cutoff a = n_acc + 1 over the front window)
+    int last_cutoff_a = -1;             // last rollback cutoff, -1 when none
     FusedRejectReason last_reason = FusedRejectReason::None;
     fm8::RejectReason last_base_reason = fm8::RejectReason::None;
+    EmitRejectReason last_emit_reason = EmitRejectReason::None;
     uint64_t wy_shadow_m8_bytes = wy_shadow_bytes_m8();
     uint64_t xtx_reserve_bytes = fm8::kXtxReserveBytesFloor;
-    uint64_t per_row_missing_mask = per_row_support_missing_mask();
+    uint64_t per_row_missing_mask = per_row_support_missing_mask();   // frozen c647693 audit (legacy, 0x1C)
+    uint64_t implemented_mask = per_row_implemented_mask();           // this build (0x1F)
 };
+
+// Single source of truth for the /health + /api/stats "fastloop_m8_fused" object: the HTTP server
+// embeds this string verbatim (json::parse), so the CPU test proves exactly what the server exports.
+[[nodiscard]] inline std::string fused_telemetry_json(const FusedTelemetrySnapshot& s) {
+    std::string out;
+    out.reserve(1536);
+    const auto b = [&out](bool v) { out += v ? "true" : "false"; };
+    const auto i64 = [&out](int64_t v) {
+        char buf[24];
+        const auto r = std::to_chars(buf, buf + sizeof(buf), v);
+        out.append(buf, static_cast<size_t>(r.ptr - buf));
+    };
+    const auto u64 = [&out](uint64_t v) {
+        char buf[24];
+        const auto r = std::to_chars(buf, buf + sizeof(buf), v);
+        out.append(buf, static_cast<size_t>(r.ptr - buf));
+    };
+    const auto str = [&out](const char* v) { out += '"'; out += v; out += '"'; };
+    const auto key = [&out](const char* k) { out += '"'; out += k; out += "\":"; };
+    out += '{';
+    key("schema"); str(kTelemetrySchemaV2); out += ',';
+    key("enabled"); b(s.enabled); out += ',';
+    key("emitter_wired"); b(s.emitter_wired); out += ',';
+    key("emitter_mode"); str(kEmitterMode); out += ',';
+    key("steps"); u64(s.steps); out += ',';
+    key("eligible_steps"); u64(s.eligible_steps); out += ',';
+    key("emit_steps"); u64(s.emit_steps); out += ',';
+    key("emit_plan_invalid"); u64(s.emit_plan_invalid); out += ',';
+    key("promoted"); u64(s.promoted); out += ',';
+    key("rollbacks"); u64(s.rollbacks); out += ',';
+    key("fallbacks"); u64(s.fallbacks); out += ',';
+    key("promote_rate");
+    {
+        char buf[40];
+        const double rate = s.eligible_steps > 0 ? static_cast<double>(s.promoted) / static_cast<double>(s.eligible_steps) : 0.0;
+        std::snprintf(buf, sizeof(buf), "%.9g", rate);
+        out += buf;
+    }
+    out += ',';
+    key("cutoff_hist"); out += '[';
+    for (int a = 0; a <= kM; ++a) { if (a) out += ','; u64(s.cutoff_hist[size_t(a)]); }
+    out += "],";
+    key("last_cutoff_a"); i64(s.last_cutoff_a); out += ',';
+    key("reject_reason"); str(fused_reject_str(s.last_reason)); out += ',';
+    key("base_reject_reason"); str(fm8::reject_reason_str(s.last_base_reason)); out += ',';
+    key("emit_reject_reason"); str(emit_reject_str(s.last_emit_reason)); out += ',';
+    key("per_row_support"); out += '{';
+    for (uint32_t i = 0; i < static_cast<uint32_t>(PerRowSupport::kCount); ++i) {
+        const auto ps = static_cast<PerRowSupport>(i);
+        if (i) out += ',';
+        key(per_row_support_name(ps)); str(per_row_support_status_str(ps));
+    }
+    out += ',';
+    key("implemented_mask"); u64(s.implemented_mask); out += ',';
+    key("legacy_missing_mask_c647693"); u64(s.per_row_missing_mask);
+    out += "},";
+    key("wy_shadow_m8_bytes"); u64(s.wy_shadow_m8_bytes); out += ',';
+    key("xtx_reserve_bytes"); u64(s.xtx_reserve_bytes);
+    out += '}';
+    return out;
+}
 
 class FusedController {
 public:
     void set_enabled(bool on) noexcept { enabled_.store(on, std::memory_order_relaxed); }
     [[nodiscard]] bool enabled() const noexcept { return enabled_.load(std::memory_order_relaxed); }
+    // Wave-117 Track B: the engine arms the emitter path at init. A default-constructed controller is
+    // disarmed (emitter_wired == false), which is the fail-closed W116-A contract and what a cold /health
+    // sees before the engine constructor runs.
+    void set_emitter_wired(bool on) noexcept { emitter_wired_.store(on, std::memory_order_relaxed); }
+    [[nodiscard]] bool emitter_wired() const noexcept { return emitter_wired_.load(std::memory_order_relaxed); }
     void reset(fl::RollbackBackend backend, int64_t pos) noexcept {
         backend_ = backend;
         state_.reset(backend, pos);
@@ -719,21 +1230,51 @@ public:
         const int64_t* toks = nullptr; // [M]
         std::array<int32_t, kM> staged_toks{}; // [front 0..3 | back 0..3] speculative back = -1 when unknown
         bool have_back = false;
+        int64_t max_seq = 0;                 // engine max_seq_len_ (emit-plan bound)
+        FastLoopM8FusedGraphKey key{};       // graph key the M=8 wavefront graph would be captured under
     };
 
-    // One call per solo verify step. With emitter_wired == false this only
-    // classifies and counts; it never changes tokens, commits or launches.
+    // One call per solo verify step. emitter_mode == "plan": this classifies, shadow-tracks the round
+    // outcome and, on eligible + runnable steps, builds and validates the M=8 emit plan. It never changes
+    // tokens, commits or launches, so the emitted stream is bit-identical to OFF.
     [[nodiscard]] FusedEligibility observe_step(const StepInput& in) noexcept {
         steps_.fetch_add(1, std::memory_order_relaxed);
-        FusedEligibility e = evaluate_fused_eligible(in.elig);
+        // The controller's arm state is authoritative: a disarmed controller never emits, whatever the
+        // per-step input claims (fail-closed even if a caller sets emitter_wired on the input).
+        FusedEligibilityInput elig = in.elig;
+        elig.emitter_wired = in.elig.emitter_wired && emitter_wired();
+        FusedEligibility e = evaluate_fused_eligible(elig);
         last_reason_.store(static_cast<uint32_t>(e.reason), std::memory_order_relaxed);
         last_base_.store(static_cast<uint32_t>(e.base_reason), std::memory_order_relaxed);
         const int a_obs = std::clamp(in.n_acc + 1, 0, kM);
         if (a_obs >= 0 && a_obs <= kM) cutoff_hist_[size_t(a_obs)].fetch_add(1, std::memory_order_relaxed);
         if (!e.eligible) { fallbacks_.fetch_add(1, std::memory_order_relaxed); return e; }
         eligible_steps_.fetch_add(1, std::memory_order_relaxed);
+        // Shadow-track the round (same rule as the W114-B observer): all drafts of the 4-row front
+        // window accepted => the wavefront would promote; anything else is a rollback with cutoff a.
+        const bool full = (in.K == kFront - 1) && (in.n_acc >= in.K);
+        if (full) {
+            promoted_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            rollbacks_.fetch_add(1, std::memory_order_relaxed);
+            last_cutoff_a_.store(a_obs, std::memory_order_relaxed);
+        }
         if (!e.runnable) { fallbacks_.fetch_add(1, std::memory_order_relaxed); return e; }
-        // Emitter path (not reachable in this patch): shadow-track the round.
+        // Emitter path: build + validate the M=8 emit plan on the live step state (fail-closed).
+        EmitPlanInput ei{};
+        ei.elig = e;
+        ei.r1_k_micro = in.elig.r1_k_micro;
+        ei.pos_front = in.base_pos;
+        ei.max_seq = in.max_seq;
+        ei.verify_buf_rows = in.elig.verify_buf_rows;
+        ei.deltalog_max_m = in.elig.deltalog_max_m;
+        ei.macro_scratch_rows = in.elig.macro_scratch_rows;
+        ei.key = in.key;
+        const EmitPlan plan = build_emit_plan(ei);
+        last_emit_reason_.store(static_cast<uint32_t>(plan.reason), std::memory_order_relaxed);
+        if (plan.valid) emit_steps_.fetch_add(1, std::memory_order_relaxed);
+        else            emit_plan_invalid_.fetch_add(1, std::memory_order_relaxed);
+        // kEmitterMode == "plan": no kernel is launched; the sequential r=1 + r=2 path stays authoritative.
         fallbacks_.fetch_add(1, std::memory_order_relaxed);
         return e;
     }
@@ -741,24 +1282,37 @@ public:
     [[nodiscard]] FusedTelemetrySnapshot telemetry() const noexcept {
         FusedTelemetrySnapshot s{};
         s.enabled = enabled();
-        s.emitter_wired = false;
+        s.emitter_wired = emitter_wired();
         s.steps = steps_.load(std::memory_order_relaxed);
         s.eligible_steps = eligible_steps_.load(std::memory_order_relaxed);
         s.fallbacks = fallbacks_.load(std::memory_order_relaxed);
+        s.emit_steps = emit_steps_.load(std::memory_order_relaxed);
+        s.emit_plan_invalid = emit_plan_invalid_.load(std::memory_order_relaxed);
+        s.promoted = promoted_.load(std::memory_order_relaxed);
+        s.rollbacks = rollbacks_.load(std::memory_order_relaxed);
         for (int a = 0; a <= kM; ++a) s.cutoff_hist[size_t(a)] = cutoff_hist_[size_t(a)].load(std::memory_order_relaxed);
+        s.last_cutoff_a = last_cutoff_a_.load(std::memory_order_relaxed);
         s.last_reason = static_cast<FusedRejectReason>(last_reason_.load(std::memory_order_relaxed));
         s.last_base_reason = static_cast<fm8::RejectReason>(last_base_.load(std::memory_order_relaxed));
+        s.last_emit_reason = static_cast<EmitRejectReason>(last_emit_reason_.load(std::memory_order_relaxed));
         return s;
     }
 
 private:
     std::array<std::atomic<uint64_t>, kM + 1> cutoff_hist_{};
     std::atomic<bool> enabled_{false};
+    std::atomic<bool> emitter_wired_{false};
     std::atomic<uint64_t> steps_{0};
     std::atomic<uint64_t> eligible_steps_{0};
     std::atomic<uint64_t> fallbacks_{0};
+    std::atomic<uint64_t> emit_steps_{0};
+    std::atomic<uint64_t> emit_plan_invalid_{0};
+    std::atomic<uint64_t> promoted_{0};
+    std::atomic<uint64_t> rollbacks_{0};
+    std::atomic<int32_t> last_cutoff_a_{-1};
     std::atomic<uint32_t> last_reason_{0};
     std::atomic<uint32_t> last_base_{0};
+    std::atomic<uint32_t> last_emit_reason_{0};
     std::atomic<bool> state_valid_{false};
     fl::RollbackBackend backend_ = fl::RollbackBackend::kDeltaLog;
     FusedWavefrontState state_{};

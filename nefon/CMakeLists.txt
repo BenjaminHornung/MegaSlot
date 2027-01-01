@@ -2329,6 +2329,24 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w116_b_repo_kv_slab_5l_cpu COMMAND test_w116_b_repo_kv_slab_5l_cpu)
 
+    # CPU-only (0% GPU): Wave-117 Track B FastLoop M=8 fused data plane — the three per-row mechanisms
+    # materialized (dsa_write_mask via the store kernels' d_write_pos[m] < 0 sentinel, gdp_ghost_rows via the
+    # row-split dispatch, k_micro_per_row via speed_row_mask), emitter_wired = 1 (emit plan built + validated),
+    # isolated M=8 graph key, CPU bit-exact parity of dsa_write_mask / gdp_ghost_rows across all 9 cutoffs
+    # a = 0..8 (with negative controls), fastloop_m8_fused_v2 JSON telemetry, default-OFF zero-change. ASan+UBSan.
+    add_executable(test_w117_b_fastloop_m8_emitter_cpu tests/test_w117_b_fastloop_m8_emitter_cpu.cpp)
+    target_include_directories(test_w117_b_fastloop_m8_emitter_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w117_b_fastloop_m8_emitter_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w117_b_fastloop_m8_emitter_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -Wshadow -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w117_b_fastloop_m8_emitter_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w117_b_fastloop_m8_emitter_cpu COMMAND test_w117_b_fastloop_m8_emitter_cpu)
+
 
     # CPU-only: Wave-87 Track 4 B=4 V4 stride OOB & effort="none" batch v4_skip + SID64 geometry regression.
     add_executable(test_w87_b4_hang_sid64_none_cpu tests/test_w87_b4_hang_sid64_none_cpu.cpp)

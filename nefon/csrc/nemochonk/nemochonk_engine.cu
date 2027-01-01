@@ -21305,13 +21305,15 @@ void NemoChonkEngine::fastloop_m8_observe_verify_step(
     (void)fastloop_m8_.observe_verify_step(in);
 }
 
-// Wave-116 Track A: FastLoop (arXiv:2612.43564) Mixed-Depth M=8 FUSED data-plane control core
-// (NEFON_V4_FASTLOOP_M8_FUSED, default 0). Host-only classifier: with the flag ON it evaluates the
+// Wave-116 Track A + Wave-117 Track B: FastLoop (arXiv:2612.43564) Mixed-Depth M=8 FUSED data-plane
+// control core (NEFON_V4_FASTLOOP_M8_FUSED, default 0). Host-only: with the flag ON it evaluates the
 // data-plane gates on the LIVE engine state (W114-B observer eligibility, r=1 k_micro, M1 top-k reuse,
-// GDP spectral anchor, macro P0-B hooks, LeapStep, MTP wide-res mid-hidden tap, 8-row buffers) and
-// counts the steps whose fused row-split graph would be admissible plus the cutoff histogram a = 0..8.
-// The emitter is not wired in this wave (emitter_wired = 0): every step stays on the bit-identical
-// sequential r=1 + r=2 path. 0 kernel / graph / token / VRAM change; with the flag OFF one branch.
+// GDP spectral anchor, macro P0-B hooks, LeapStep, MTP wide-res mid-hidden tap, 8-row buffers), counts
+// eligible steps / promotes / rollbacks plus the cutoff histogram a = 0..8, and on eligible + runnable steps
+// BUILDS AND VALIDATES the M=8 emit plan (per-row d_write_pos table, GDP row-split dispatch, k_micro per
+// row, row ranges, isolated M=8 graph key). emitter_mode == "plan": NO kernel is launched; every step stays
+// on the bit-identical sequential r=1 + r=2 path. 0 kernel / graph / token / VRAM change; with the flag OFF
+// one branch.
 void NemoChonkEngine::fastloop_m8_fused_observe_verify_step(
     int M, int K, int n_acc, int64_t base_pos, const int64_t* toks,
     bool grammar_row_mask, float temperature) noexcept {
@@ -21355,12 +21357,17 @@ void NemoChonkEngine::fastloop_m8_fused_observe_verify_step(
     in.elig.verify_buf_rows = verify_buf_rows_;
     in.elig.deltalog_max_m = gdp_deltalog_max_m_;
     in.elig.macro_scratch_rows = v4_macro_scratch_rows_;
-    in.elig.emitter_wired = false; // this wave: fail-closed to the sequential path
+    in.elig.emitter_wired = fastloop_m8_fused_.emitter_wired(); // armed at init (W117-B); plan-only emitter
+    in.max_seq = max_seq_len_;                                   // emit-plan bound: pos_front + 8 <= max_seq
+    in.key.v4_r1_k_micro = in.elig.r1_k_micro;                   // the M=8 graph key must describe this step
+    in.key.v4_active = v4_loop_enabled_;
+    in.key.banned_tok = greedy_banned_tok_;
+    in.key.banned_tok2 = greedy_banned_tok2_;
     in.n_acc = n_acc;
     in.K = K;
     in.base_pos = base_pos;
     in.toks = toks;
-    in.have_back = false; // the back window is drafted only by the (unwired) emitter
+    in.have_back = false; // the back window is drafted only by the (plan-mode) emitter
     (void)fastloop_m8_fused_.observe_step(in);
 }
 
@@ -23035,6 +23042,9 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
     fastloop_m8_.set_enabled(fastloop_m8_enabled_);
     fastloop_m8_fused_enabled_ = resolve_bool_env("NEFON_V4_FASTLOOP_M8_FUSED", false);
     fastloop_m8_fused_.set_enabled(fastloop_m8_fused_enabled_);
+    // Wave-117 Track B: arm the emitter path (build + validate the M=8 emit plan on runnable steps). Inert
+    // while the flag is OFF (the hook returns on its first branch); launches no kernel (emitter_mode "plan").
+    fastloop_m8_fused_.set_emitter_wired(true);
     fastloop_m8_fused_.reset(hf::nemochonk::fastloop::RollbackBackend::kDeltaLog, /*pos=*/0);
     v4_halt_tap_parity_ = resolve_bool_env("NEFON_V4_HALT_TAP_PARITY", false);
     v4_macro_r2_w91_opt_ = resolve_bool_env("NEFON_V4_MACRO_R2_W91_OPT", false);

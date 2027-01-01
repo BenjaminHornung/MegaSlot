@@ -12664,6 +12664,16 @@ void NemoChonkHttpServer::run() {
                     {"shadow_valid", t.shadow_valid}
                 };
             }()},
+            // Wave-116 Track A / Wave-117 Track B: FastLoop M=8 fused data-plane telemetry
+            // (NEFON_V4_FASTLOOP_M8_FUSED, default 0). The header owns the schema (fastloop_m8_fused_v2) and
+            // serializes it; this embeds it verbatim, so the CPU test proves exactly what /health exports.
+            // With the flag OFF: enabled = false, every counter zero, emitter_mode "plan" (no kernel launched).
+            {"fastloop_m8_fused", [&]() -> nlohmann::json {
+                nlohmann::json j = nlohmann::json::parse(
+                    fastloop_m8_fused::fused_telemetry_json(engine_.fastloop_m8_fused_telemetry()), nullptr, false);
+                if (j.is_discarded()) return nlohmann::json{{"error", "serialize"}};
+                return j;
+            }()},
             {"mtp_draft_k", mtp_draft_k_},
             {"verify_k_max", engine_.verify_k_max()},
             {"verify_capacity", engine_.verify_capacity()},
@@ -12978,6 +12988,16 @@ void NemoChonkHttpServer::run() {
                     {"shadow_committed_pos", t.shadow_committed_pos},
                     {"shadow_valid", t.shadow_valid}
                 };
+            }()},
+            // Wave-116 Track A / Wave-117 Track B: live A/B instrument for the fused FastLoop M=8 data plane
+            // (NEFON_V4_FASTLOOP_M8_FUSED). Same fastloop_m8_fused_v2 object as /health: eligible_steps / steps =
+            // data-plane gate pass rate, promote_rate = share of eligible steps that would promote the wavefront,
+            // emit_steps = runnable steps whose M=8 emit plan validated (emitter_mode "plan": nothing is launched).
+            {"fastloop_m8_fused", [&]() -> nlohmann::json {
+                nlohmann::json j = nlohmann::json::parse(
+                    fastloop_m8_fused::fused_telemetry_json(engine_.fastloop_m8_fused_telemetry()), nullptr, false);
+                if (j.is_discarded()) return nlohmann::json{{"error", "serialize"}};
+                return j;
             }()},
             {"batch_unlock", [&]() -> nlohmann::json {
                 HeteroBatchRunner::Base::BatchUnlockRuntimeStats rs{};
