@@ -4374,8 +4374,10 @@ struct ServerHeteroBackend {
 
     bool slot_prefix_enabled() const noexcept { return owner_engine().batch_prefix_stats().enabled; }
     bool slot_prefill_resumable() const noexcept { return owner_engine().slot_prefill_resumable(); }
-    int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared, uint64_t tag = 0) {
-        return owner_engine().restore_longest_prefix_into_slot(slot, tokens, count, shared, tag);
+    int slot_prefill_v4_tail_tokens() const noexcept { return owner_engine().slot_prefill_v4_tail_tokens(); }
+    int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared,
+                                         uint64_t tag = 0, int max_restore = 0) {
+        return owner_engine().restore_longest_prefix_into_slot(slot, tokens, count, shared, tag, max_restore);
     }
     void checkpoint_slot_prefix(int slot, const int64_t* tokens, int end, int restored, uint64_t tag = 0,
                                 std::shared_ptr<std::vector<uint8_t>> staged = {}) {

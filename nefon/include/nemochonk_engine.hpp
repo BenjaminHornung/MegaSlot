@@ -1741,13 +1741,14 @@ public:
                             w124::Prefill* request = nullptr);
     bool slot_prefill_resumable() const noexcept;
     bool slot_prefill_mtp_safe() const noexcept;
+    int slot_prefill_v4_tail_tokens() const noexcept { return v4_loop_enabled_ ? v4_prefill_tail_tokens_ : 0; }
     struct BatchPrefixStats {
         bool enabled = false;
         std::atomic<uint64_t> restore_hits{}, restore_misses{}, tokens_reused{}, checkpoints_saved{}, fallbacks{};
     };
     const BatchPrefixStats& batch_prefix_stats() const noexcept { return batch_prefix_; }
     int restore_longest_prefix_into_slot(int slot, const int64_t* tokens, int count, int shared,
-                                         uint64_t tag = 0) noexcept;
+                                         uint64_t tag = 0, int max_restore = 0) noexcept;
     void checkpoint_slot_prefix(int slot, const int64_t* tokens, int end, int restored,
                                 uint64_t tag = 0, std::shared_ptr<std::vector<uint8_t>> staged = {}) noexcept;
     void copy_slot_prefix_from(int src_slot, int dst_slot, int prefix_len);

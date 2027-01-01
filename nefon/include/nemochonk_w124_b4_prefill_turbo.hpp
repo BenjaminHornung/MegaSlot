@@ -24,6 +24,7 @@ struct Prefill {
     int total = 0;
     int cursor = 0;
     int restored = 0;
+    int v4_tail = 0;   // W124-D: V4 full-tail tokens when turbo && !skip (e.g. 256), else 0
     bool turbo = false;
     bool skip = false;
     uint8_t phase = 0;
@@ -34,14 +35,20 @@ struct Prefill {
     int next_end(bool decoding, int budget) const noexcept {
         return decoding && budget > 0 ? cursor + std::min(total - cursor, budget) : total;
     }
-    int aligned() const noexcept { return total - total % 256; }
+    // W124-D: under turbo + V4 tail, checkpoint at the last 256-aligned boundary <= total - v4_tail
+    // so zero full-V4 tail tokens contaminate cached blocks -> state is 100% invariant to total.
+    int aligned() const noexcept {
+        const int safe = (turbo && !skip && v4_tail > 0) ? std::max(0, total - v4_tail) : total;
+        return safe - safe % 256;
+    }
     // As in W122's separate aligned pass, [/INST] must not depend on an unhashed suffix.
     int64_t peek(const int64_t* ids, int next, bool cache) const noexcept {
         return next < total && !(cache && next == aligned()) ? ids[next] : -1;
     }
-    // Tail position changes recurrent state. Do not mix with solo or other effort classes.
+    // W124-D: omit `total` from cache_tag(); aligned() <= total - v4_tail guarantees pure k=1
+    // prefix-bypass blocks independent of prompt length, enabling multi-turn B=4 cache hits.
     uint64_t cache_tag() const noexcept {
-        return turbo ? 0x5731323400000000ULL | (uint64_t(skip) << 31) | uint64_t(total) : 0;
+        return turbo ? (0x5731323400000000ULL | (uint64_t(skip) << 31)) : 0;
     }
 };
 

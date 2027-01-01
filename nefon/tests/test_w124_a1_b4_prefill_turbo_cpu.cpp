@@ -292,7 +292,72 @@ static void non_moe_superbatch_fuse_clobber_regression() {
     std::puts("W124-C1 non-MoE superbatch fuse_out clobber regression PASS (8/8 DSA + 32/32 GDP clean)");
 }
 
+static void multiturn_growing_prefix_cache_regression() {
+    // Reproduces live Modell P0: growing multi-turn lengths 192262 -> 194954 -> 197239 -> 198647
+    // must share the EXACT SAME cache_tag() while keeping aligned() <= total - v4_tail, AND
+    // interleaved 2048-tok slicing must capture aligned_state even in penultimate slices or
+    // when a slice ends right on aligned == count (< total).
+    Prefill t1{}, t2{}, t3{}, t_skip{}, t_off{};
+    t1.total = 192262; t1.turbo = true; t1.v4_tail = 256;
+    t2.total = 194954; t2.turbo = true; t2.v4_tail = 256;
+    t3.total = 197239; t3.turbo = true; t3.v4_tail = 256;
+    t_skip.total = 192262; t_skip.turbo = true; t_skip.skip = true; t_skip.v4_tail = 256;
+    t_off.total = 192262; t_off.turbo = false; t_off.v4_tail = 256;
+
+    assert(t1.cache_tag() != 0);
+    assert(t1.cache_tag() == t2.cache_tag() && t2.cache_tag() == t3.cache_tag());
+    assert(t1.cache_tag() != t_skip.cache_tag());
+    assert(t_off.cache_tag() == 0);
+
+    // aligned() stays strictly <= total - v4_tail when turbo && !skip, and full boundary when skip.
+    assert(t1.aligned() == 192000 && t1.aligned() <= t1.total - 256);
+    assert(t2.aligned() == 194560 && t2.aligned() <= t2.total - 256);
+    assert(t3.aligned() == 196864 && t3.aligned() <= t3.total - 256);
+    assert(t_skip.aligned() == 192256); // 192262 - (192262 % 256) = 192256 (no V4 tail under skip=true)
+    Prefill t_edge{};
+    t_edge.total = 192050; t_edge.turbo = true; t_edge.v4_tail = 256;
+    assert(t_edge.aligned() == 191744 && t_edge.aligned() <= t_edge.total - 256);
+
+    // Simulate 3 growing turns with interleaved 2048-tok slicing and a persistent block store.
+    std::vector<int> saved_blocks;
+    uint64_t saved_tag = 0;
+    const std::array<int, 4> lens = {192262, 194954, 197239, 194820}; // includes penultimate-slice & exact-boundary aligned!
+    std::array<int, 4> restored_each{};
+    for (size_t i = 0; i < lens.size(); ++i) {
+        Prefill p{};
+        p.total = lens[i];
+        p.turbo = true;
+        p.v4_tail = 256;
+        if (saved_tag == p.cache_tag()) {
+            p.restored = p.cursor = hf::nemochonk::slot_prefix::deepest(true, p.aligned(), 0,
+                [&](int b) {
+                    const int pos = (b + 1) * 256;
+                    return std::find(saved_blocks.begin(), saved_blocks.end(), pos) != saved_blocks.end();
+                });
+        }
+        restored_each[i] = p.restored;
+        int saves = 0;
+        while (advance(p, true, 2048, [] { return false; }, [&](int start, int end) {
+            const int al = p.aligned();
+            const bool stage = al > p.restored && al < p.total && al >= start && al <= end && !p.aligned_state;
+            if (stage) p.aligned_state = std::make_shared<std::vector<uint8_t>>(1, 7);
+        }, [&] {
+            assert(p.aligned_state || p.cursor == p.aligned());
+            saved_tag = p.cache_tag();
+            saved_blocks.push_back(p.aligned());
+            ++saves;
+        }) == Result::Yield) {}
+        if (i < 3) assert(saves == 1);
+    }
+    assert(restored_each[0] == 0);
+    assert(restored_each[1] == 192000); // Turn 2 hits Turn 1 (98.48%!)
+    assert(restored_each[2] == 194560); // Turn 3 hits Turn 2 (98.64%!)
+    assert(restored_each[3] == 194560); // Exact 2048-aligned checkpoint restored cleanly!
+    std::puts("W124-D multi-turn growing-length B=4 prefix cache & interleaved slice capture PASS");
+}
+
 int main() {
+    multiturn_growing_prefix_cache_regression();
     non_moe_superbatch_fuse_clobber_regression();
     superbatch_unlock();
     boundaries();

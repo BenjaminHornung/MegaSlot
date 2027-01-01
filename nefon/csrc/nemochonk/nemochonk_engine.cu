@@ -18998,12 +18998,15 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
     const w124::Tier tier{w49a_batch_hot_active(), w49a_batch_spilled_host_active(),
                           eff_slot_cap, slot_hot_vram_cap_, slot, gdp_ring_slot_, kv_row_offset_};
     const int aligned = request ? request->aligned() : count;
-    const bool stage = request && batch_prefix_.enabled && count == prompt_end && aligned < count &&
-        aligned > request->restored && slot_prefix_compatible(slot, aligned);
+    const bool ckpt_policy_ok = !turbo || skip || !v4_loop_enabled_ || compatible;
+    const bool stage = request && batch_prefix_.enabled && ckpt_policy_ok &&
+        aligned > request->restored && aligned < prompt_end &&
+        aligned >= start_tok && aligned <= count &&
+        !request->aligned_state && slot_prefix_compatible(slot, aligned);
     for (int off = start_tok; off < count;) {
-        // Capture at the W122 boundary but publish only after the tail and cancellation check.
+        // Capture at the W122 boundary (including across interleaved slices) and publish at completion.
         if (stage && off == aligned) {
-            if (turbo && off < prefix_end && v4_loop_enabled_)
+            if (turbo && off <= prefix_end && v4_loop_enabled_)
                 mirror_v4_m2_gdp_from_m1(slot);
             request->aligned_state = capture_slot_state(slot,
                 active_v4_prefix_class_id_u64_for(v4_request_effort_tier_, false, false));
@@ -19036,6 +19039,13 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
         // Mixed-effort decode can enable V4 for the entire cohort, even for a skip slot.
         if (prefix && off == prefix_end && v4_loop_enabled_)
             mirror_v4_m2_gdp_from_m1(slot);
+    }
+    // W124-D: when an interleaved slice ends exactly at aligned (< prompt_end), capture here.
+    if (stage && !request->aligned_state && count == aligned) {
+        if (turbo && aligned <= prefix_end && v4_loop_enabled_)
+            mirror_v4_m2_gdp_from_m1(slot);
+        request->aligned_state = capture_slot_state(slot,
+            active_v4_prefix_class_id_u64_for(v4_request_effort_tier_, false, false));
     }
     if (request) {
         request->phase = lora_phase_state_;
@@ -65520,7 +65530,7 @@ void NemoChonkEngine::transfer_slot_block(int slot, int stride, int b, uint8_t* 
 }
 
 int NemoChonkEngine::restore_longest_prefix_into_slot(
-    int slot, const int64_t* tokens, int count, int shared, uint64_t tag) noexcept {
+    int slot, const int64_t* tokens, int count, int shared, uint64_t tag, int max_restore) noexcept {
     if (!batch_prefix_.enabled) return 0;
     BatchSlotPrefillScope scope(batch_slot_prefill_depth_);
     auto miss = [&](bool fallback) {
@@ -65535,10 +65545,11 @@ int NemoChonkEngine::restore_longest_prefix_into_slot(
     try {
         if (!tokens || shared < 0 || !slot_prefix_compatible(slot, count)) return miss(true);
         join_deferred_ladder();
+        const int search_end = (max_restore > 0 && max_restore < count) ? max_restore : count;
         auto seed = active_prefix_seed_hash_for(v4_request_effort_tier_, false, false);
         seed.hi ^= tag;
-        const auto hashes = slot_prefix::hashes(seed, tokens, count, hf::blake3_128_chain);
-        const int n = slot_prefix::deepest(true, count, shared, [&](int b) {
+        const auto hashes = slot_prefix::hashes(seed, tokens, search_end, hf::blake3_128_chain);
+        const int n = slot_prefix::deepest(true, search_end, shared, [&](int b) {
             std::lock_guard<std::mutex> lk(prefix_mtx_);
             return prefix_state_ring_.count(hashes[b]) ||
                    (disk_spill_.enabled() && disk_spill_.has_state(hashes[b]));

@@ -11694,10 +11694,19 @@ private:
                         p.turbo = opt_.prefill_superbatch;
                         p.skip = w124::skip_v4(s.req.effort_plan.effective_effort == "none",
                                                s.persistent_enabled || s.req.params.persistent_mode);
+                        if constexpr (requires { backend_.slot_prefill_v4_tail_tokens(); })
+                            p.v4_tail = backend_.slot_prefill_v4_tail_tokens();
                         if (p.turbo) notify_slot_v4_skip(slot, p.skip);
-                        if (cache) {
-                            p.restored = p.cursor = backend_.restore_longest_prefix_into_slot(
-                                slot, ids, p.total, 0, p.cache_tag());
+                        if (cache && p.aligned() > 0) {
+                            if constexpr (requires {
+                                backend_.restore_longest_prefix_into_slot(slot, ids, p.total, 0, p.cache_tag(), p.aligned());
+                            }) {
+                                p.restored = p.cursor = backend_.restore_longest_prefix_into_slot(
+                                    slot, ids, p.total, 0, p.cache_tag(), p.aligned());
+                            } else {
+                                p.restored = p.cursor = backend_.restore_longest_prefix_into_slot(
+                                    slot, ids, p.total, 0, p.cache_tag());
+                            }
                             if (p.restored) {
                                 s.mailbox->cached_tokens.store(p.restored);
                                 s.cow_prefix_hit = p.restored;
