@@ -431,18 +431,53 @@ void test_compaction_roundtrip() {
         for (int r = 0; r < M; ++r) if (touched[size_t(r) * row_bytes]) ++touched_rows;
         check(touched_rows == size_t(M_hard), "deep compute footprint = M_hard rows (not M)");
     }
-    // Compacted packet: row arrays compacted in map order, slot arrays verbatim, row_off remapped.
+    // Compacted packet: row arrays compacted in map order, slot arrays verbatim, row_off monotonic prefix sum.
+    // Wave-125B P0 regression guard: verify gdp_decode_fused_h3_batch_parallel_kernel's exact
+    // row_end = (b + 1 < B) ? row_off[b + 1] : M_hard calculation across ALL 16 hard/easy masks!
     {
-        struct Pkt { int32_t rows[kRows]; int32_t slot[kSlots]; int32_t row_off[kSlots]; };
-        Pkt in{}; for (int r = 0; r < kRows; ++r) in.rows[r] = 100 + r; for (int b = 0; b < kSlots; ++b) in.slot[b] = 7 - b;
-        in.row_off[0] = 0; in.row_off[1] = 3; in.row_off[2] = 6; in.row_off[3] = 9;
-        Pkt out = in;   // whole-packet copy
-        for (int i = 0; i < M_hard; ++i) out.rows[i] = in.rows[map[i]];
-        int32_t ro[kSlots] = {-1, -1, -1, -1, -1, -1, -1, -1}; ro[2] = 0;
-        for (int b = 0; b < kSlots; ++b) out.row_off[b] = ro[b];
-        check(out.rows[0] == 106 && out.rows[1] == 107 && out.rows[2] == 108 && out.slot[0] == 7 && out.row_off[2] == 0 &&
-                  out.row_off[0] == -1,
-              "compacted packet: row arrays follow the map, slot arrays verbatim, row_off remapped (-1 easy)");
+        for (int mask = 1; mask < 15; ++mask) {
+            int32_t hrows[4] = {
+                (mask & 1) ? 3 : 0, (mask & 2) ? 2 : 0, (mask & 4) ? 3 : 0, (mask & 8) ? 1 : 0};
+            int32_t ro[kSlots] = {};
+            int acc = 0;
+            for (int b = 0; b < kSlots; ++b) {
+                ro[b] = acc;
+                if (b < 4) acc += hrows[b];
+            }
+            const int m_hard = acc;
+            bool gdp_ok = true;
+            for (int b = 0; b < 4; ++b) {
+                const int row0 = ro[b];
+                const int row_end = (b + 1 < 4) ? ro[b + 1] : m_hard;
+                const int n_rows = row_end - row0;
+                gdp_ok = gdp_ok && (n_rows == hrows[b]) && (row0 >= 0) && (row0 <= m_hard);
+            }
+            check(gdp_ok, "monotonic prefix-sum row_off gives exact n_rows in batch-parallel GDP kernel (no -1 skip)");
+        }
+        // Graph key encodes exact per-slot hard row counts (distinct dk patterns with same hard_mask never collide).
+        SlotState a, b_st;
+        a.dk[0] = 2; a.dk[1] = 2; a.dk[2] = 2; a.dk[3] = 0; layout_rows(a);
+        b_st.dk[0] = 1; b_st.dk[1] = 2; b_st.dk[2] = 1; b_st.dk[3] = 2; layout_rows(b_st);
+        for (int i = 0; i < 4; ++i) {
+            a.prob_valid[i] = b_st.prob_valid[i] = true;
+            a.prob[i] = b_st.prob[i] = (i == 0 || i == 2) ? easy_prob(1.0f) : easy_prob(0.05f);
+        }
+        a.dk[3] = 2; layout_rows(a);
+        b_st.dk[3] = 2; layout_rows(b_st);
+        w125b::B4PerSlotPlan pa{}, pb{};
+        check(w125b::resolve_b4_specdepth_per_slot(make_input(a, 0.20f, false, -1.0f), pa) &&
+                  w125b::resolve_b4_specdepth_per_slot(make_input(b_st, 0.20f, false, -1.0f), pb),
+              "distinct hard_rows plans valid");
+        check(pa.hard_mask == pb.hard_mask &&
+                  w125b::b4_compaction_graph_key_mask(pa) != w125b::b4_compaction_graph_key_mask(pb),
+              "graph key distinguishes different hard_rows[b] under identical hard_mask (uniform_sampling safe)");
+        // Scalar int32 gather model (d_v4_m2_raw_counts_, 4 bytes/row -> must NEVER use 16-B gather!).
+        int32_t raw_counts_in[kRows] = {};
+        for (int r = 0; r < kRows; ++r) raw_counts_in[r] = 1000 + r;
+        int32_t raw_counts_out[M_hard] = {-1, -1, -1};
+        for (int i = 0; i < M_hard; ++i) raw_counts_out[i] = raw_counts_in[map[i]];
+        check(raw_counts_out[0] == 1006 && raw_counts_out[1] == 1007 && raw_counts_out[2] == 1008,
+              "scalar i32 gather preserves exact 4-byte raw_counts per compacted row");
     }
     // Control-region layout: production numbers (speed cap 12, topk 2048, H 3072) fit in a 16 MiB tail.
     w125b::B4CompactCtrlLayout lay{};

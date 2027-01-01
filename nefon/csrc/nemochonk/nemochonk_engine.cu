@@ -30312,6 +30312,16 @@ void NemoChonkEngine::init_w125_b4_vram_box64_buffers() {
     w125_box64_scratch_.d_num_act = reinterpret_cast<int32_t*>(carve(sizeof(int32_t)));
     w125_box64_scratch_.d_ovf     = reinterpret_cast<int32_t*>(carve(sizeof(int32_t)));
     w125_box64_scratch_.d_stats   = reinterpret_cast<w125ns::W125Box64DevStats*>(carve(sizeof(w125ns::W125Box64DevStats)));
+    if (static_cast<size_t>(s - static_cast<uint8_t*>(raw_scratch)) > scratch_bytes) {
+        (void)cudaFree(raw_minmax); (void)cudaFree(raw_meta);
+        (void)cudaFree(raw_ctrl);   (void)cudaFree(raw_scratch);
+        w125_b4_box64_enabled_ = false;
+        std::fprintf(stderr,
+            "[nemochonk] Wave-125-A NEFON_B4_VRAM_BOX64_INDEX=1 OFF: scratch carve %zu > alloc %zu; fail-closed\n",
+            static_cast<size_t>(s - static_cast<uint8_t*>(raw_scratch)), scratch_bytes);
+        std::fflush(stderr);
+        return;
+    }
 
     d_w125_box64_minmax_      = static_cast<uint8_t*>(raw_minmax);
     d_w125_box64_meta_raw_    = raw_meta;
@@ -37246,7 +37256,7 @@ void NemoChonkEngine::b4_setup_ctrl_region(size_t idx_score_bytes, bool idx_scor
     std::fflush(stderr);
 }
 
-bool NemoChonkEngine::b4_step_compaction_eligible(int M, int B) const noexcept
+bool NemoChonkEngine::b4_step_compaction_eligible(int M, int B, int max_row_len) const noexcept
 {
     namespace w125b = hf::nemochonk::w125b;
     if (!b4_per_row_specdepth_enabled_ || b4_ctrl_base_ == nullptr || !b4_ctrl_layout_.valid) return false;
@@ -37262,7 +37272,9 @@ bool NemoChonkEngine::b4_step_compaction_eligible(int M, int B) const noexcept
     if (fastloop_fused_trunk_) return false;                   // W121 fused M=8 trunk
     if (seg8m_dsa_pro7_graph_active_) return false;
     if (v4_m2_ffn_mode_ == v4_nested::M2FfnMode::ReuseRoutes) return false;   // per-row m1 routes (not compacted)
-    // The m=2..k passes must reuse the m=1 top-K: an indexer re-scan would write d_idx_scores_ (our region).
+    // The m=2..k passes must reuse the m=1 top-K: an indexer re-scan would write d_idx_scores_ (our region),
+    // and dense short-context batches (max_row_len <= dsa_topk) do not populate v4_m2_raw_topk_valid_.
+    if (max_row_len >= 0 && cfg_.num_dsa_layers > 0 && max_row_len <= std::max(1, cfg_.dsa_topk)) return false;
     if (!v4_m2_reuse_m1_topk_ || d_v4_m2_raw_topk_ == nullptr || d_v4_m2_raw_counts_ == nullptr) return false;
     if (M > v4_m2_raw_topk_cap_m_) return false;
     if (pro7_b4_multi_slot_active() && !b4_local_topk_reuse_) return false;   // legacy veto re-scans at m=2
@@ -37274,6 +37286,7 @@ bool NemoChonkEngine::b4_pair_compaction_eligible(int M, bool pair_graph_on, int
     if (!b4_compact_step_active_ || b4_pair_compact_.active) return false;
     if (!b4_step_compaction_eligible(M, active_batch_num_slots_)) return false;   // same gates as at key time
     if (M != b4_compact_step_m_ || b4_compact_step_rows_ <= 0 || b4_compact_step_rows_ >= M) return false;
+    if (cfg_.num_dsa_layers > 0 && !v4_m2_raw_topk_valid_) return false;       // m=1 must have stashed top-K
     if (pair_graph_on) return false;                                           // Seg8M per-pair graphs (M <= 8)
     if (eff_m2_mode == static_cast<int>(v4_nested::M2FfnMode::ReuseRoutes)) return false;
     return true;
@@ -37381,8 +37394,7 @@ void NemoChonkEngine::b4_pair_compaction_gather(int ps, const float* pending_upd
         const int tk = std::max(1, cfg_.dsa_topk);
         launch_b4_rows_gather_bytes(reinterpret_cast<const uint8_t*>(st.raw_topk), map, n, tk * 4,
                                     reinterpret_cast<uint8_t*>(d_v4_m2_raw_topk_), stream_);
-        launch_b4_rows_gather_bytes(reinterpret_cast<const uint8_t*>(st.raw_counts), map, n, 4,
-                                    reinterpret_cast<uint8_t*>(d_v4_m2_raw_counts_), stream_);
+        launch_b4_rows_gather_i32(st.raw_counts, map, n, d_v4_m2_raw_counts_, stream_);
     }
     // Deferred m=1 FFN output planes (applied by the m=2 reentry) -> compacted copies.
     if (pending_has && pending_upd1 != nullptr) {
@@ -37471,6 +37483,7 @@ bool NemoChonkEngine::b4_kv_stash_mqa_here(int qo, int idx_o, int M, bool dsa_sp
                                            int batch_slot_cap) noexcept
 {
     if (active_v4_pair_eff_k_micro_ < 2) return false;          // no m=2 pass -> the stash saves nothing
+    if (b4_compact_step_active_) return false;                  // mixed compacted step changes M -> M_hard; avoid unused m=1 gather
     if (!dsa_sparse_mode || !b4_kv_stash_step_eligible(M, mqa_splits)) return false;
     if (m1_pass) {
         // m=1: the m=2..k passes must really reuse this top-K (otherwise they re-scan into d_idx_scores_).
@@ -37876,7 +37889,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             if (w125b::resolve_b4_specdepth_per_slot(in, plan)) {
                 for (int b = 0; b < B; ++b) ++b4_specdepth_slot_reasons_[static_cast<int>(plan.reason[b])];
                 route_base_1x1 = plan.all_easy;   // all-easy -> legacy Base 1x1 route (bit-identical)
-                if (plan.mixed && b4_step_compaction_eligible(M, B)) {
+                if (plan.mixed && b4_step_compaction_eligible(M, B, max_row_len)) {
                     // MIXED: hard rows (M_hard of M) run the deep m=2..k passes; easy rows keep their exact m=1 state.
                     b4_compact_step_active_ = true;
                     b4_compact_step_mask_ = w125b::b4_compaction_graph_key_mask(plan);
@@ -38076,7 +38089,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         int acc = 0;
         for (int b = 0; b < MAX_BATCH_SLOTS; ++b) {
             const int rows = (b < B) ? hard_rows_of(b) : 0;
-            h_batch_pkt_compact_.row_off[b] = (rows > 0) ? acc : -1;
+            h_batch_pkt_compact_.row_off[b] = acc;
             acc += rows;
         }
         if (n_hard != b4_compact_step_rows_) {
@@ -38650,8 +38663,8 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         HF_CUDA_CHECK(cudaGraphLaunch(entry.exec, stream_));
         // Wave-125-B2 telemetry: run_mixer's host side only executes at capture time, so on REPLAY account
         // the stashed DSA layers here (exact for the sparse regime: every row selects topk_cap entries).
-        if (b4_graph_capture_now == false && step_v4_active && b4_kv_stash_enabled_ &&
-            b4_kv_stash_step_eligible(M, mqa_splits)) {
+        if (b4_graph_capture_now == false && step_v4_active && !b4_compact_step_active_ &&
+            b4_kv_stash_enabled_ && b4_kv_stash_step_eligible(M, mqa_splits)) {
             int b4_stash_layers = 0;
             for (int b = 0; b + 1 < n_blocks; ++b) {
                 if (v4_nested::pair_slot_for_gdp_block(b) >= 0 && !blocks_[size_t(b + 1)].spec.is_gdp) ++b4_stash_layers;

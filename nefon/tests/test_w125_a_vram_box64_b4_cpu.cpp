@@ -429,6 +429,17 @@ static void test_budget() {
     CHECK(w125::kMaxSlots * w125::kMaxBlocksPerSlot == 16384, "16,384 blocks per layer (4 slots x 4,096); 131,072 blocks over 8 layers");
     CHECK(w125::box64_vram_bytes(8, 4, 4096) + w125::scratch_vram_bytes() < (17ull << 20) + (128ull << 10), "scratch < 128 KiB");
     CHECK(sizeof(w125::W125Box64Ctrl) == 16 && sizeof(w125::W125Box64DevStats) == 64, "ctrl/dev stats layouts");
+    {
+        size_t carved = 0;
+        auto sim_carve = [&](size_t bytes) { carved += (bytes + 15u) & ~size_t(15u); };
+        sim_carve(w125::tau_hist_words() * sizeof(uint32_t));
+        sim_carve(static_cast<size_t>(w125::kMaxRunM) * sizeof(float));
+        sim_carve(w125::active_list_capacity() * sizeof(int32_t));
+        sim_carve(sizeof(int32_t));
+        sim_carve(sizeof(int32_t));
+        sim_carve(sizeof(w125::W125Box64DevStats));
+        CHECK(carved <= w125::scratch_vram_bytes(), "16-B aligned scratch carve fits inside scratch_vram_bytes() (zero OOB)");
+    }
 }
 
 // ---------------------------------------------------------------------------

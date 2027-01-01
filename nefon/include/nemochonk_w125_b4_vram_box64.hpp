@@ -167,9 +167,17 @@ inline constexpr size_t active_list_capacity() noexcept {
            static_cast<size_t>(blocks_per_slot) * static_cast<size_t>(kBoxBytes);
 }
 
+[[nodiscard]] constexpr size_t align16(size_t n) noexcept {
+    return (n + 15u) & ~size_t(15u);
+}
+
 [[nodiscard]] constexpr size_t scratch_vram_bytes() noexcept {
-    return tau_hist_words() * sizeof(uint32_t) + static_cast<size_t>(kMaxRunM) * sizeof(float) +
-           active_list_capacity() * sizeof(int32_t) + 2u * sizeof(int32_t) + sizeof(W125Box64DevStats);
+    return align16(tau_hist_words() * sizeof(uint32_t)) +
+           align16(static_cast<size_t>(kMaxRunM) * sizeof(float)) +
+           align16(active_list_capacity() * sizeof(int32_t)) +
+           align16(sizeof(int32_t)) +
+           align16(sizeof(int32_t)) +
+           align16(sizeof(W125Box64DevStats));
 }
 
 // Exact Box64 budget check: the box storage must fit the 17.00 MiB ceiling for the

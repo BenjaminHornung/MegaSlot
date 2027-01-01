@@ -5969,7 +5969,7 @@ private:
     // Methods (defined in nemochonk_engine.cu).
     void b4_setup_ctrl_region(size_t idx_score_bytes, bool idx_scores_is_shared_big_tail,
                               size_t shared_big_bytes, size_t dsa_alias_need_bytes) noexcept;
-    [[nodiscard]] bool b4_step_compaction_eligible(int M, int B) const noexcept;
+    [[nodiscard]] bool b4_step_compaction_eligible(int M, int B, int max_row_len = -1) const noexcept;
     [[nodiscard]] bool b4_pair_compaction_eligible(int M, bool pair_graph_on, int eff_m2_mode) const noexcept;
     void b4_pair_compaction_enter(int ps, int M_full, int eff_k_micro);
     void b4_pair_compaction_gather(int ps, const float* pending_upd1, const float* pending_upd2,

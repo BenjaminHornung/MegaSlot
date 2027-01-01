@@ -1822,8 +1822,10 @@ void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
 // Materializes, inside the lifetime-dead d_idx_scores_ tail (rebuilt per V4 pair, 0 host syncs):
 //   d_row_map[i] (i < n_hard)  : original flat row index of compacted row i (hard slots in slot order)
 //   d_pkt_out                  : copy of *d_pkt_in with every [16] row array compacted to the first
-//                                n_hard rows (slot arrays copied verbatim; row_off[b] remapped to the
-//                                compacted start for hard slots, -1 otherwise).
+//                                n_hard rows (slot arrays copied verbatim; row_off[b] remapped as a
+//                                monotonic prefix sum so gdp_decode_fused_h3_batch_parallel_kernel
+//                                computes n_rows = row_off[b+1] - row_off[b] == 0 for easy slots
+//                                and == hard_rows[b] for hard slots).
 // Writes n_hard to *d_n_hard (device; the host already knows it as the baked sum).
 void launch_b4_compaction_build(
     const void* d_pkt_in,      // BatchDecodePacket (device)
@@ -1835,12 +1837,15 @@ void launch_b4_compaction_build(
     int32_t* d_n_hard,         // [1]
     cudaStream_t stream);
 
-// Row gather/scatter of byte planes (row_bytes multiple of 16): dst[i] = src[row_map[i]] for i < n
-// (gather) / dst[row_map[i]] = src[i] (scatter). 128-bit vectorized.
+// Row gather/scatter of byte planes (row_bytes multiple of 16; throws otherwise):
+// dst[i] = src[row_map[i]] for i < n (gather) / dst[row_map[i]] = src[i] (scatter). 128-bit vectorized.
 void launch_b4_rows_gather_bytes(const uint8_t* src, const int32_t* d_row_map, int n, int row_bytes,
                                  uint8_t* dst, cudaStream_t stream);
 void launch_b4_rows_scatter_bytes(const uint8_t* src, const int32_t* d_row_map, int n, int row_bytes,
                                   uint8_t* dst, cudaStream_t stream);
+// Scalar int32 row gather (e.g. d_v4_m2_raw_counts_): dst[i] = src[row_map[i]] for i < n (n <= 32).
+void launch_b4_rows_gather_i32(const int32_t* src, const int32_t* d_row_map, int n,
+                               int32_t* dst, cudaStream_t stream);
 // Wave-82 P07b: 1-warp NoPE-DSA Pointer-Copy Top-8 extractor (M=1, n_heads<=16, D=256, EDEN K4V2).
 void launch_dsa_sparse_mqa_k4v2_eden_str_dpos(
     const float* q_in,

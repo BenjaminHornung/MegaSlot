@@ -179,11 +179,19 @@ inline void classify_b4_specdepth_slot(
     return static_cast<uint64_t>(M - rows_hard) * static_cast<uint64_t>(std::min(eff_k_micro, kSpecDepthMaxKMicro) - 1);
 }
 
-// Graph-key contract: a mixed step bakes hard_mask (the compacted row map is a kernel ARG constant);
-// non-mixed steps add nothing to the key (0 = legacy graph).
+// Graph-key contract: a mixed step bakes per-slot hard row counts (4 bits per slot: 0 = easy,
+// 1..15 = hard rows of slot b), uniquely identifying BOTH hard_mask and exact hard_rows[b]
+// (collision-proof even under uniform_sampling with slot_perm_key == 0); non-mixed steps key as 0.
 [[nodiscard]] constexpr uint32_t b4_compaction_graph_key_mask(const B4PerSlotPlan& p) noexcept
 {
-    return p.valid ? p.hard_mask : 0u;
+    if (!p.valid || !p.mixed) return 0u;
+    uint32_t packed = 0u;
+    for (int b = 0; b < kMaxSlots; ++b) {
+        if (p.depth[b] == B4SlotDepth::Hard && p.rows[b] > 0) {
+            packed |= (static_cast<uint32_t>(p.rows[b] & 0xFu) << (4u * static_cast<uint32_t>(b)));
+        }
+    }
+    return packed;
 }
 
 // ---- Compaction control ABI shared with the kernels TU (plain structs; offsetof-free here) ----

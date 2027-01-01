@@ -37900,18 +37900,21 @@ void b4_compaction_build_kernel(
         *reinterpret_cast<uint4*>(pkt_out + i) = *reinterpret_cast<const uint4*>(pkt_in + i);
     }
     const int32_t* row_off_in = reinterpret_cast<const int32_t*>(pkt_in + lay.slot_row_off_off);
-    int32_t new_row_off[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int32_t new_row_off[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int n = 0;
     const int nb = (B < lay.max_slots) ? B : lay.max_slots;
     for (int b = 0; b < nb; ++b) {
+        // Wave-125B P0 fix: monotonic prefix-sum row_off for ALL slots (hard AND easy).
+        // gdp_decode_fused_h3_batch_parallel_kernel computes row_end = (b+1<B) ? row_off[b+1] : M;
+        // writing -1 for an easy slot b+1 caused n_rows = -1 - row0 <= 0 and silently skipped slot b!
+        new_row_off[b] = n;
         int rows = hard_rows.rows[b];
         if (rows <= 0) continue;
         const int ro = row_off_in[b];
-        if (ro < 0 || ro >= M) { new_row_off[b] = -1; continue; }
+        if (ro < 0 || ro >= M) continue;
         const int next = (b + 1 < nb) ? row_off_in[b + 1] : M;
         if (rows > next - ro) rows = next - ro;          // clamp to the slot's row span
         if (rows > M - ro) rows = M - ro;
-        new_row_off[b] = n;
         for (int k = 0; k < rows && n < kMaxRows; ++k) row_map[n++] = static_cast<int32_t>(ro + k);
     }
     for (int a = 0; a < lay.n_row_arrays; ++a) {
@@ -37924,7 +37927,7 @@ void b4_compaction_build_kernel(
         }
     }
     int32_t* row_off_out = reinterpret_cast<int32_t*>(pkt_out + lay.slot_row_off_off);
-    for (int b = 0; b < lay.max_slots; ++b) row_off_out[b] = (b < nb) ? new_row_off[b] : -1;
+    for (int b = 0; b < lay.max_slots; ++b) row_off_out[b] = (b < nb) ? new_row_off[b] : n;
     *n_hard_out = static_cast<int32_t>(n);
 }
 
@@ -37973,10 +37976,25 @@ void b4_rows_scatter_bytes_kernel(const uint8_t* __restrict__ src, const int32_t
     for (int c = static_cast<int>(threadIdx.x); c < chunks; c += 256) d[c] = s[c];
 }
 
+// Wave-125B P0 fix: scalar int32 row gather for 4-byte-per-row arrays (e.g. d_v4_m2_raw_counts_).
+__global__ __launch_bounds__(32)
+void b4_rows_gather_i32_kernel(const int32_t* __restrict__ src, const int32_t* __restrict__ row_map,
+                               int n, int32_t* __restrict__ dst)
+{
+    const int r = static_cast<int>(blockIdx.x) * 32 + static_cast<int>(threadIdx.x);
+    if (r >= n) return;
+    const int src_row = row_map[r];
+    if (src_row < 0) return;
+    dst[r] = src[src_row];
+}
+
 void launch_b4_rows_gather_bytes(const uint8_t* src, const int32_t* d_row_map, int n, int row_bytes,
                                  uint8_t* dst, cudaStream_t stream)
 {
-    if (n <= 0 || row_bytes <= 0 || (row_bytes & 15) != 0 || !src || !dst || !d_row_map) return;
+    if (n <= 0 || row_bytes <= 0 || !src || !dst || !d_row_map) return;
+    if ((row_bytes & 15) != 0) {
+        throw std::invalid_argument("launch_b4_rows_gather_bytes: row_bytes must be a multiple of 16 (use launch_b4_rows_gather_i32 for int32)");
+    }
     b4_rows_gather_bytes_kernel<<<dim3(static_cast<unsigned>(n), 1, 1), 256, 0, stream>>>(
         src, d_row_map, n, row_bytes, dst);
 }
@@ -37984,9 +38002,21 @@ void launch_b4_rows_gather_bytes(const uint8_t* src, const int32_t* d_row_map, i
 void launch_b4_rows_scatter_bytes(const uint8_t* src, const int32_t* d_row_map, int n, int row_bytes,
                                   uint8_t* dst, cudaStream_t stream)
 {
-    if (n <= 0 || row_bytes <= 0 || (row_bytes & 15) != 0 || !src || !dst || !d_row_map) return;
+    if (n <= 0 || row_bytes <= 0 || !src || !dst || !d_row_map) return;
+    if ((row_bytes & 15) != 0) {
+        throw std::invalid_argument("launch_b4_rows_scatter_bytes: row_bytes must be a multiple of 16");
+    }
     b4_rows_scatter_bytes_kernel<<<dim3(static_cast<unsigned>(n), 1, 1), 256, 0, stream>>>(
         src, d_row_map, n, row_bytes, dst);
+}
+
+void launch_b4_rows_gather_i32(const int32_t* src, const int32_t* d_row_map, int n,
+                               int32_t* dst, cudaStream_t stream)
+{
+    if (n <= 0 || !src || !dst || !d_row_map) return;
+    const unsigned blocks = static_cast<unsigned>((n + 31) / 32);
+    b4_rows_gather_i32_kernel<<<dim3(blocks, 1, 1), 32, 0, stream>>>(
+        src, d_row_map, n, dst);
 }
 
 
