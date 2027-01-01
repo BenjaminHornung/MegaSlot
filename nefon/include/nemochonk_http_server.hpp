@@ -1010,6 +1010,7 @@ struct PriorityTurnGateQueueMeta {
     std::string client;
     std::string effort;
     size_t prompt_tokens = 0;
+    bool solo = false; // Wave-131-B: mark the solo generation waiter for starvation accounting
 };
 
 class PriorityTurnGate {
@@ -1132,6 +1133,19 @@ public:
             else ++c.background;
         }
         return c;
+    }
+
+    // Oldest currently waiting solo generation (0 when none); used by Wave-131-B admission backpressure.
+    int64_t oldest_solo_wait_ms() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const auto now = std::chrono::steady_clock::now();
+        int64_t oldest = 0;
+        for (const Waiter* w : waiters_) {
+            if (!w->meta.solo || w->granted) continue;
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - w->enqueued_at).count();
+            oldest = std::max(oldest, static_cast<int64_t>(ms));
+        }
+        return oldest;
     }
 
     std::vector<LiveSessionMonitor::QueuedRequestInfo> queued_snapshot() const {
@@ -10625,6 +10639,7 @@ public:
         bool rearm_hot_vram_on_drain = false; // W110-C: re-arm a spilled hot tier when the runner drains
         int cow_prefill_limit = 0;
         bool empty_eos_guard = true;
+        std::function<bool()> solo_starvation_paused; // Wave-131-B: server-owned queue gate
     };
 
     struct BatchUnlockRuntimeStats {
@@ -10833,8 +10848,18 @@ public:
         return true;
     }
 
+
+    void notify_solo_starvation_changed() {
+        cv_.notify_all();
+        if (resume_wake_->progress) resume_wake_->progress->notify();
+    }
+
+    bool starvation_paused() const {
+        return opt_.solo_starvation_paused && opt_.solo_starvation_paused();
+    }
     bool stopping() const noexcept { return stop_.load(std::memory_order_acquire); }
     int active_slot_count() const noexcept { return active_slot_count_.load(std::memory_order_relaxed); }
+
     bool is_idle_for_rearm() const {
         std::lock_guard<std::mutex> lk(mu_);
         return active_slot_count_.load(std::memory_order_relaxed) == 0 &&
@@ -11345,6 +11370,7 @@ private:
     }
 
     bool admit_slots() {
+        if (starvation_paused()) return false;
         // Wave-112 Track A (P0 #4): before admitting a fresh cohort under engine lease,
         // auto-rearm Hot-VRAM if a prior solo >131K turn left it spilled (never HTTP 500!).
         if (!any_active() && !jobs_.empty()) {
@@ -11354,6 +11380,7 @@ private:
         }
         bool progress = false;
         for (;;) {
+            if (starvation_paused()) break;
             (void)maybe_preempt_for_pending();
             const int slot = scheduler_.admit_next(Clock::now());
             if (slot < 0) break;
@@ -13365,13 +13392,19 @@ private:
     void run_loop() {
         backend_.on_worker_thread_init();
         for (;;) {
+            if (stop_.load(std::memory_order_acquire)) break;
+            if (starvation_paused()) {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait_for(lk, std::chrono::milliseconds(2));
+                continue;
+            }
             RequestPriority batch_prio = RequestPriority::Background;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 if (stop_.load(std::memory_order_acquire)) break;
                 if (pending_.empty()) {
                     cv_.wait(lk, [this]() {
-                        return stop_.load(std::memory_order_acquire) || !pending_.empty();
+                        return stop_.load(std::memory_order_acquire) || !pending_.empty() || !jobs_.empty();
                     });
                 }
                 const int ms = resolve_coalesce_ms();
@@ -13419,6 +13452,7 @@ private:
 
             take_pending_snapshot(/*stamp_wait_from_enqueue=*/false);
             while (!stop_.load(std::memory_order_acquire) && (!jobs_.empty() || any_active())) {
+                if (starvation_paused() && !any_active()) break;
                 auto* wake = resume_wake_->progress.get();
                 const auto seen = wake ? wake->snapshot() : 0;
                 if (bg_preempted.load(std::memory_order_acquire)) {
@@ -13949,10 +13983,21 @@ private:
     bool pro7_async_opticpak_enabled_ = false;
     bool hetero_studio_batch_enabled_ = false;
     bool hetero_runner_enabled_ = false;
+    int b4_solo_starvation_threshold_ms_ = 0;
+    std::atomic<uint64_t> b4_solo_starvation_yields_{0};
+    std::atomic<bool> b4_solo_starvation_active_{false};
     bool hetero_solo_bypass_enabled_ = false;
     SoloBypassCoalescer hetero_solo_bypass_coalescer_;
     std::atomic<size_t> in_flight_generation_requests_{0};
     bool can_bypass_hetero_for_solo();
+
+    int64_t b4_solo_starvation_ms() const noexcept {
+        return b4_solo_starvation_threshold_ms_ > 0 ? turn_gate_.oldest_solo_wait_ms() : 0;
+    }
+    uint64_t b4_solo_starvation_yields() const noexcept {
+        return b4_solo_starvation_yields_.load(std::memory_order_relaxed);
+    }
+    void notify_solo_starvation_changed();
     std::shared_ptr<HeteroBatchRunner> hetero_runner_;
     mutable std::mutex hetero_runner_mtx_;
     std::atomic<void*> svr_ptr_{nullptr};

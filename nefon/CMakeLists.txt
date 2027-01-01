@@ -3164,6 +3164,24 @@ if(BUILD_TESTING)
         target_link_options(test_w130_d_vram_idx_split_tail_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w130_d_vram_idx_split_tail_cpu COMMAND test_w130_d_vram_idx_split_tail_cpu)
 
+        add_executable(test_w131_b_graphcap_solo_starvation_cpu
+            tests/test_w131_b_graphcap_solo_starvation_cpu.cpp)
+        target_include_directories(test_w131_b_graphcap_solo_starvation_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        if(NEFON_USE_HIP)
+            target_include_directories(test_w131_b_graphcap_solo_starvation_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+            target_compile_definitions(test_w131_b_graphcap_solo_starvation_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+            target_link_libraries(test_w131_b_graphcap_solo_starvation_cpu PRIVATE hip::host Threads::Threads)
+        else()
+            target_link_libraries(test_w131_b_graphcap_solo_starvation_cpu PRIVATE CUDA::cudart Threads::Threads)
+        endif()
+        target_compile_features(test_w131_b_graphcap_solo_starvation_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w131_b_graphcap_solo_starvation_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w131_b_graphcap_solo_starvation_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w131_b_graphcap_solo_starvation_cpu
+            COMMAND test_w131_b_graphcap_solo_starvation_cpu)
+
         add_executable(test_w125_c_sb_decensor_graph_churn_cpu tests/test_w125_c_sb_decensor_graph_churn_cpu.cpp)
         target_include_directories(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include

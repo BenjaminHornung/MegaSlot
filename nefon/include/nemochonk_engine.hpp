@@ -3004,6 +3004,9 @@ public:
     uint64_t w123_b4_spill_graph_captures() const noexcept { return w123_b4_spill_graph_stats_.captures.load(std::memory_order_relaxed); }
     uint64_t b4_spill_graph_cache_evictions() const noexcept { return b4_verify_evictions_.load(std::memory_order_relaxed); }
     uint64_t b4_spill_graph_live_entries() const noexcept { return b4_verify_live_.load(std::memory_order_relaxed); }
+    int b4_spill_graph_cache_cap() const noexcept {
+        return static_cast<int>(batch_verify_graph_cache_[0].size());
+    }
     uint64_t w123_b4_spill_graph_rejects() const noexcept { return w123_b4_spill_graph_stats_.rejects.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_destroy_calls() const noexcept { return w123_b4_spill_graph_stats_.destroy_calls.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_destroy_skipped() const noexcept { return w123_b4_spill_graph_stats_.destroy_skipped.load(std::memory_order_relaxed); }

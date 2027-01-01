@@ -32,6 +32,7 @@
 #include "nemochonk_bitmap_union.hpp"
 #include "nemochonk_longctx_4m_controller.hpp"
 #include "settings_registry.hpp"
+#include "nemochonk_w131_b_scheduling.hpp"
 #include "nefon_platform.hpp"
 #include "nemochonk_session_delta.hpp"
 #include "nemochonk_gdp_gate_strider.hpp"
@@ -10194,11 +10195,14 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     w123_b4_spill_graph_stats_.reset();
     b4_verify_evictions_ = 0;
     b4_verify_live_ = 0;
-    const int verify_slots = resolve_bool_env("NEFON_B4_GRAPH_CACHE_512", false)
-        ? 512
-        : (resolve_bool_env("NEFON_B4_MTP_ADAPTIVE_K3", false)
-               ? BATCH_VERIFY_GRAPH_CACHE_MAX_SLOTS
-               : BATCH_MTP_GRAPH_CACHE_SLOTS);
+    const int graph_cache_cap = resolve_int_env("NEFON_B4_GRAPH_CACHE_CAP", 0);
+    const int verify_slots = graph_cache_cap > 0
+        ? hf::nemochonk::w131b::graph_cache_slots(graph_cache_cap)
+        : (resolve_bool_env("NEFON_B4_GRAPH_CACHE_512", false)
+           ? 512
+           : (resolve_bool_env("NEFON_B4_MTP_ADAPTIVE_K3", false)
+              ? BATCH_VERIFY_GRAPH_CACHE_MAX_SLOTS
+              : BATCH_MTP_GRAPH_CACHE_SLOTS));
     for (auto& cache : batch_verify_graph_cache_) cache.resize(verify_slots);
     // Wave-120 C: opt-in slot partition probe (default OFF, zero cost when off).
     w120_slot_partition_probe_ = resolve_bool_env("NEFON_W120_SLOT_PARTITION_PROBE", false);

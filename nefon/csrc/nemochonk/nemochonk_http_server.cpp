@@ -3136,6 +3136,7 @@ NemoChonkHttpServer::NemoChonkHttpServer(
       pro7_async_opticpak_enabled_(parse_pro7_async_opticpak_env()),
       hetero_studio_batch_enabled_(parse_hetero_studio_batch_env() || b4_studio_turbo_enabled_),
       hetero_runner_enabled_(parse_hetero_batch_runner_env() || hetero_studio_batch_enabled_),
+      b4_solo_starvation_threshold_ms_(perf_audit::parse_int_env(hf::env::get("NEFON_B4_SOLO_STARVATION_MS"), 0)),
       hetero_solo_bypass_enabled_(perf_audit::parse_bool_env(hf::env::get("NEFON_HETERO_SOLO_BYPASS"))),
       hetero_solo_bypass_coalescer_(hetero_runner_enabled_ && hetero_solo_bypass_enabled_
           ? auto_route::parse_int_clamped(hf::env::get("NEFON_HETERO_SOLO_BYPASS_COALESCE_US"),
@@ -4547,6 +4548,7 @@ public:
     }
     bool stopping() const noexcept { return runner_.stopping(); }
     int active_slot_count() const noexcept { return runner_.active_slot_count(); }
+    void notify_solo_starvation_changed() { runner_.notify_solo_starvation_changed(); }
     // W108-Opus guardrail: forward W108-E P0-2 idle probe (the wrapper previously lacked it -> build break).
     bool is_idle_for_rearm() const { return runner_.is_idle_for_rearm(); }
     bool can_bypass_for_solo(const std::atomic<size_t>& in_flight) const {
@@ -4611,6 +4613,20 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         } else {
             opt.rearm_hot_vram_on_drain = hf::nemochonk::w110c::kDefaultRearmOnDrain;
         }
+
+        opt.solo_starvation_paused = [this]() {
+            if (b4_solo_starvation_threshold_ms_ <= 0) return false;
+            const bool active =
+                turn_gate_.oldest_solo_wait_ms() >= b4_solo_starvation_threshold_ms_;
+            if (active) {
+                if (!b4_solo_starvation_active_.exchange(true, std::memory_order_acq_rel)) {
+                    b4_solo_starvation_yields_.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                b4_solo_starvation_active_.store(false, std::memory_order_release);
+            }
+            return active;
+        };
         if (opt.slot_cap < 2) return nullptr;
         hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
         hetero_runner_->start();
@@ -4661,6 +4677,15 @@ bool NemoChonkHttpServer::can_bypass_hetero_for_solo() {
     if (!is_idle()) return false;
     auto& coalescer = hetero_solo_bypass_coalescer_;
     return !coalescer.enabled() || (coalescer.remains_solo(in_flight_generation_requests_) && is_idle());
+}
+
+void NemoChonkHttpServer::notify_solo_starvation_changed() {
+    std::shared_ptr<HeteroBatchRunner> runner;
+    {
+        std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+        runner = hetero_runner_;
+    }
+    if (runner) runner->notify_solo_starvation_changed();
 }
 
 bool NemoChonkHttpServer::try_run_hetero_generation(
@@ -5664,10 +5689,12 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
         ? params.reasoning_effort
         : params.effective_reasoning_effort;
     solo_qmeta.prompt_tokens = prompt_ids.size();
+    solo_qmeta.solo = true;
     PriorityTurnGate::Lease lease = turn_gate_.acquire(
         params.priority, cancel_check, 25, /*allow_after_stop=*/false, &bg_preempted,
         static_cast<uint32_t>(std::min<size_t>(prompt_ids.size(), 0xFFFFFFFFu)),
         std::move(solo_qmeta));
+    notify_solo_starvation_changed();
     res.queue_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - queue_tp0).count();
     real_wait_guard.done();
@@ -13229,6 +13256,8 @@ void NemoChonkHttpServer::run() {
                 const hf::nemochonk::w125::B4VramBox64Telemetry w125t = engine_.w125_b4_vram_box64_telemetry();
                 return {
                     {"enabled", engine_.batch_hugepage_and_unlock() || batch_hugepage_and_unlock_enabled_},
+                    {"b4_solo_starvation_ms", b4_solo_starvation_ms()},
+                    {"b4_solo_starvation_yields", b4_solo_starvation_yields()},
                     {"max_slot_tokens_cfg", engine_.batch_max_slot_tokens()},
                     {"effective_slot_cap", engine_hetero_slot_cap(engine_, effective_max_ctx())},
                     {"slot_hot_vram_cap", engine_.slot_hot_vram_cap()},
@@ -13282,6 +13311,7 @@ void NemoChonkHttpServer::run() {
                     {"b4_spill_graph_captures", engine_.w123_b4_spill_graph_captures()},
                     {"b4_spill_graph_cache_evictions", engine_.b4_spill_graph_cache_evictions()},
                     {"b4_spill_graph_live_entries", engine_.b4_spill_graph_live_entries()},
+                    {"b4_spill_graph_cache_cap", engine_.b4_spill_graph_cache_cap()},
                     {"b4_spill_graph_rejects", engine_.w123_b4_spill_graph_rejects()},
                     {"b4_spill_graph_destroy_calls", engine_.w123_b4_spill_graph_destroy_calls()},
                     {"b4_spill_graph_destroy_skipped", engine_.w123_b4_spill_graph_destroy_skipped()},
