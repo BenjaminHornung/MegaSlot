@@ -96,7 +96,8 @@ inline constexpr bool prefill_lora(bool fixed, bool selected, bool suppressed) n
     return fixed || (selected && !suppressed);
 }
 
-// A wide call applies one decensor mode to every row. Leave transitions to eager chunks.
+// A wide call applies one decensor mode to every row unless per_row_decensor is active.
+// Leave transitions to eager chunks when per_row_decensor is false.
 inline int stable_rows(const int64_t* ids, int rows, bool think, int64_t open, int64_t close) {
     const auto change = think ? close : open;
     if (change < 0) return rows;
@@ -104,9 +105,46 @@ inline int stable_rows(const int64_t* ids, int rows, bool think, int64_t open, i
     return n - n % 256;
 }
 
+// Wave-125 C: compute exact per-row decensor mode strength schedule across M tokens
+// (matching forward_chunk / forward_batch_decode / forward_batch_verify token-by-token).
+// Returns the final think state after tokens[M-1] and whether any row differs from any other.
+struct DecensorRowScheduleResult {
+    bool final_think = false;
+    bool mode_varies = false;
+};
+
+inline DecensorRowScheduleResult build_decensor_row_mode_schedule(
+    const int64_t* tokens, int M, bool initial_think,
+    int64_t think_open_id, int64_t think_close_id,
+    float base_strength, float think_strength,
+    float* out_mode_s = nullptr) noexcept {
+    DecensorRowScheduleResult res{initial_think, false};
+    if (!tokens || M <= 0) return res;
+    bool in_think = initial_think;
+    float first_s = 0.0f;
+    for (int m = 0; m < M; ++m) {
+        const int64_t tid = tokens[m];
+        if (think_open_id >= 0 && tid == think_open_id) {
+            in_think = true;
+        } else if (think_close_id >= 0 && tid == think_close_id) {
+            in_think = false;
+        }
+        const float s = in_think ? think_strength : base_strength;
+        if (out_mode_s) out_mode_s[m] = s;
+        if (m == 0) {
+            first_s = s;
+        } else if (s != first_s) {
+            res.mode_varies = true;
+        }
+    }
+    res.final_think = in_think;
+    return res;
+}
+
 inline int wide_rows(Reject& reason, Tier tier, int pos, int end, int prefix_end,
                      int wide, int chunk, const int64_t* ids = nullptr, bool think = false,
-                     int64_t open = -1, int64_t close = -1) noexcept {
+                     int64_t open = -1, int64_t close = -1,
+                     bool per_row_decensor = false) noexcept {
     if (reason != Reject::ok) return 0;
     if (chunk < 256 || wide / chunk < 2) reason = Reject::scratch;
     else if (pos < 0 || pos % 256) reason = Reject::alignment;
@@ -117,9 +155,29 @@ inline int wide_rows(Reject& reason, Tier tier, int pos, int end, int prefix_end
     if (rows < 512) reason = Reject::short_range;
     else if (pos < tier.hot_cap && rows > tier.hot_cap - pos) reason = Reject::straddle;
     else if (!tier.permits(pos, rows)) reason = Reject::tier;
-    else if (ids && (rows = stable_rows(ids, rows, think, open, close)) < 512)
+    else if (!per_row_decensor && ids && (rows = stable_rows(ids, rows, think, open, close)) < 512)
         reason = Reject::decensor_mode;
     return reason == Reject::ok ? rows : 0;
+}
+
+// Wave-125 C: when prefill_slot_range starts at an unaligned offset (pos % 256 != 0),
+// a fixed step=256 (v4_scratch_rows_) would keep every subsequent iteration unaligned forever.
+// If at least (256 - pos%256) + 512 tokens remain before min(stop, prefix_end) and the next
+// 256-aligned position is permitted by `tier`, run ONLY the short alignment prologue (<=255 tok)
+// via forward_chunk so the very next iteration enters wide forward_prefill_superbatch cleanly.
+// Never crosses `stop` (preserving W122 `aligned` capture) or `prefix_end` (preserving V4 k=1 bypass).
+inline int unaligned_prologue_rows(bool enabled, Reject gate, Tier tier,
+                                   int pos, int stop, int prefix_end,
+                                   int wide, int chunk, int step) noexcept {
+    if (!enabled || gate != Reject::ok || step <= 0 || chunk < 256 || wide / chunk < 2) return 0;
+    if (pos < 0 || (pos % 256) == 0 || prefix_end <= pos || stop <= pos) return 0;
+    const int limit = std::min(stop, prefix_end);
+    const int rem = limit - pos;
+    const int prologue = 256 - (pos % 256);
+    if (rem < prologue + 512) return 0;
+    if (pos < tier.hot_cap && prologue > tier.hot_cap - pos) return 0;
+    if (!tier.permits(pos + prologue, 512)) return 0;
+    return std::min(step, prologue);
 }
 
 // Non-MoE superbatch loop writes next_out1 (d_mixed_) at the end of off==0, then

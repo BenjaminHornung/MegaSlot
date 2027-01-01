@@ -13209,6 +13209,8 @@ void NemoChonkHttpServer::run() {
                 if (r) rs = r->batch_unlock_stats();
                 // Wave-123-E: one lock-free snapshot for the b4_* keys below.
                 const hf::nemochonk::w123::B4ReuseTelemetry b4t = engine_.b4_reuse_telemetry();
+                // Wave-125-A: lock-free snapshot for the b4_vram_box64_* keys below (NEFON_B4_VRAM_BOX64_INDEX).
+                const hf::nemochonk::w125::B4VramBox64Telemetry w125t = engine_.w125_b4_vram_box64_telemetry();
                 return {
                     {"enabled", engine_.batch_hugepage_and_unlock() || batch_hugepage_and_unlock_enabled_},
                     {"max_slot_tokens_cfg", engine_.batch_max_slot_tokens()},
@@ -13229,13 +13231,30 @@ void NemoChonkHttpServer::run() {
                     {"b4_idx_scans_m1", b4t.idx_scans_m1},
                     {"b4_idx_scans_m2m3", b4t.idx_scans_m2m3},
                     {"b4_idx_scans_total", b4t.idx_scans_total()},
+                    // Wave-125-A: NEFON_B4_VRAM_BOX64_INDEX (default OFF) -- 17 MiB Box64 in XTX VRAM pruning the
+                    // spilled B=4 PCIe I4 index scan. scans = pruned scan launches (exact), fallbacks = host
+                    // refusals + device overflow / <15 % skip bypass / > 262,144-token fail-closed,
+                    // blocks_* = device counters folded at <= 2 Hz (prune ratio = 1 - active / total).
+                    {"b4_vram_box64_enabled", w125t.enabled},
+                    {"b4_vram_box64_bytes", w125t.bytes},
+                    {"b4_vram_box64_box_bytes", w125t.box_bytes},
+                    {"b4_vram_box64_scans", w125t.scans},
+                    {"b4_vram_box64_fallbacks", w125t.fallbacks},
+                    {"b4_vram_box64_blocks_total", w125t.blocks_total},
+                    {"b4_vram_box64_blocks_active", w125t.blocks_active},
+                    {"b4_vram_box64_builds_host", w125t.builds_host},
+                    {"b4_vram_box64_tau_tokens", w125t.rebuild_tokens},
                     // Wave-123 F (Astra 6.3 High Rank C): NEFON_B4_SPILLED_VERIFY_GRAPH hit-rate telemetry
                     // for the live A/B on 4x 50K-183K spilled cohorts (attempts = spilled-tier steps the gate saw).
                     {"b4_spill_graph_enabled", engine_.w123_b4_spilled_verify_graph_enabled()},
+                    {"b4_spill_graph_churn_fix_enabled", engine_.w125_b4_spill_graph_churn_fix_enabled()},
                     {"b4_spill_graph_attempts", engine_.w123_b4_spill_graph_attempts()},
                     {"b4_spill_graph_hits", engine_.w123_b4_spill_graph_hits()},
                     {"b4_spill_graph_captures", engine_.w123_b4_spill_graph_captures()},
                     {"b4_spill_graph_rejects", engine_.w123_b4_spill_graph_rejects()},
+                    {"b4_spill_graph_destroy_calls", engine_.w123_b4_spill_graph_destroy_calls()},
+                    {"b4_spill_graph_destroy_skipped", engine_.w123_b4_spill_graph_destroy_skipped()},
+                    {"b4_sb_per_row_decensor_enabled", engine_.w125_b4_sb_per_row_decensor_enabled()},
                     {"b4_spill_graph_last_reject", [&]() -> nlohmann::json {
                         const int r = engine_.w123_b4_spill_graph_last_reject();
                         return {{"code", r}, {"reason", engine_.w123_b4_spill_graph_reject_str(r)}};
@@ -13277,7 +13296,26 @@ void NemoChonkHttpServer::run() {
                             j[kLbl[i]] = engine_.b4_specdepth_h_hist(i);
                         }
                         return j;
-                    }()}
+                    }()},
+                    // Wave-125-B: per-slot SpecDepth + V4 m=2..k active-row compaction + DSA K4V2 gather stash.
+                    {"b4_per_row_specdepth_enabled", engine_.b4_per_row_specdepth_enabled()},
+                    {"b4_specdepth_mixed_steps", engine_.b4_specdepth_mixed_steps()},
+                    {"b4_specdepth_rows_saved", engine_.b4_specdepth_rows_saved()},
+                    {"b4_specdepth_nodraft_rescued", engine_.b4_specdepth_nodraft_rescued()},
+                    {"b4_specdepth_compact_fallbacks", engine_.b4_specdepth_compact_fallbacks()},
+                    {"b4_specdepth_slot_reason", [&]() -> nlohmann::json {
+                        nlohmann::json j = nlohmann::json::object();
+                        for (int i = 0; i < hf::nemochonk::w125b::kB4SlotReasonCount; ++i) {
+                            j[hf::nemochonk::w125b::kB4SlotReasonStr[i]] = engine_.b4_specdepth_slot_reason(i);
+                        }
+                        return j;
+                    }()},
+                    {"b4_kv_stash_enabled", engine_.b4_kv_stash_enabled()},
+                    {"b4_kv_stash_gathers", engine_.b4_kv_stash_gathers()},
+                    {"b4_kv_stash_reuses", engine_.b4_kv_stash_reuses()},
+                    {"b4_kv_stash_pcie_bytes_saved", engine_.b4_kv_stash_pcie_bytes_saved()},
+                    {"b4_ctrl_region_ready", engine_.b4_ctrl_region_ready()},
+                    {"b4_ctrl_region_bytes", engine_.b4_ctrl_region_bytes()}
                 };
             }()},
             {"sa_hcb", {

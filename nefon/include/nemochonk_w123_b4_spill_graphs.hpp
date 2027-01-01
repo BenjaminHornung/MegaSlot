@@ -48,6 +48,7 @@
 namespace hf::nemochonk::w123 {
 
 inline constexpr const char* kB4SpilledVerifyGraphEnv = "NEFON_B4_SPILLED_VERIFY_GRAPH";
+inline constexpr const char* kB4SpillGraphChurnFixEnv = "NEFON_B4_SPILL_GRAPH_CHURN_FIX";
 
 // Mirrors NemoChonkEngine::resolve_bool_env() (E 3335): unset/empty => default.
 [[nodiscard]] inline bool parse_env_bool_default(const char* name, bool default_val) noexcept {
@@ -270,6 +271,70 @@ static_assert(b4_active_len_bucket(183000) == 18);
 static_assert(b4_active_len_bucket(262143) == 18);
 static_assert(b4_active_len_bucket(262144) == 19);  // 262,144 = 2^18
 
+// Wave-125 C (NEFON_B4_SPILL_GRAPH_CHURN_FIX=1): unify spilled bucket 17 [65536, 131071]
+// into bucket 18 [65536, 262143] with matched capture upper bound 262,144 (1<<18).
+// Both key lookup and capture-time scan-grid upper bound MUST call this helper so a
+// replayed graph never under-scans as any slot grows across 131,072 -> 238K+.
+// Flag OFF or hot tier => identical to b4_active_len_bucket(max_row_len).
+[[nodiscard]] constexpr int b4_active_len_bucket_for_tier(
+    int max_row_len, bool tier_spilled, bool churn_fix_enabled) noexcept {
+    const int bkt = b4_active_len_bucket(max_row_len);
+    if (churn_fix_enabled && tier_spilled && bkt == 17) return 18;
+    return bkt;
+}
+static_assert(b4_active_len_bucket_for_tier(76000, true, false) == 17);
+static_assert(b4_active_len_bucket_for_tier(76000, true, true) == 18);
+static_assert(b4_active_len_bucket_for_tier(131071, true, true) == 18);
+static_assert(b4_active_len_bucket_for_tier(131072, true, true) == 18);
+static_assert(b4_active_len_bucket_for_tier(238000, true, true) == 18);
+static_assert(b4_active_len_bucket_for_tier(262144, true, true) == 19);
+static_assert(b4_active_len_bucket_for_tier(76000, false, true) == 17);
+
+// ---------------------------------------------------------------------------
+// 3b. Wave-125 C: Fail-closed spilled graph preservation across tier toggles
+// ---------------------------------------------------------------------------
+enum class B4SpillGraphInvalidateReason : uint8_t {
+    Mandatory = 0,          // unknown / conservative full wipe
+    TierToggle = 1,         // rearm_hot_vram_tier_from_spilled / spill_hot_tier*_to_pageable
+    EngineInit = 2,         // init_impl
+    EngineRelease = 3,      // release / destructor
+    VerifyGraphsToggle = 4, // set_verify_graphs_enabled
+    MaskReservedChange = 5, // set_mask_reserved_992_995
+    GdpDecayShiftChange = 6,// set_gdp_decay_shift (scalar baked into GDP graph kernels)
+};
+
+// Snapshot of every fixed device address & layout invariant baked into captured spilled B=4
+// verify/decode graphs. Preservation across TierToggle is permitted ONLY if valid() and exact ==.
+struct B4SpillGraphInvariant {
+    uintptr_t kv_ptr = 0;          // d_dsa_kv_pageable_
+    uintptr_t idx_ptr = 0;         // d_dsa_idx_k_pageable_
+    uintptr_t pkt_ptr = 0;         // d_batch_pkt_
+    int       phys_stride = 0;     // pageable_slot_cap_
+    size_t    kv_layer_bytes = 0;  // dsa_kv_pageable_layer_bytes_
+    size_t    idx_layer_bytes = 0; // dsa_idx_k_pageable_layer_bytes_
+
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return kv_ptr != 0 && idx_ptr != 0 && pkt_ptr != 0 &&
+               phys_stride > 0 && kv_layer_bytes > 0 && idx_layer_bytes > 0;
+    }
+    bool operator==(const B4SpillGraphInvariant&) const = default;
+};
+
+// Fail-closed predicate: returns true ONLY when NEFON_B4_SPILL_GRAPH_CHURN_FIX=1, the
+// invalidation is a pure hot<->spilled TierToggle, and every spilled backing pointer,
+// physical stride, and layer-byte invariant matches the snapshot taken at capture.
+[[nodiscard]] constexpr bool b4_spill_graph_can_preserve_on_destroy(
+    bool churn_fix_enabled,
+    B4SpillGraphInvalidateReason reason,
+    const B4SpillGraphInvariant& captured,
+    const B4SpillGraphInvariant& current) noexcept {
+    return churn_fix_enabled &&
+           reason == B4SpillGraphInvalidateReason::TierToggle &&
+           captured.valid() &&
+           current.valid() &&
+           captured == current;
+}
+
 [[nodiscard]] constexpr uint32_t b4_active_slot_mask(const int32_t* gdp_slots, int M) noexcept {
     uint32_t mask = 0u;
     if (!gdp_slots || M <= 0) return 0u;
@@ -315,6 +380,8 @@ struct B4SpillGraphStats {
     std::atomic<uint64_t> hits{0};      // replayed an existing exec
     std::atomic<uint64_t> captures{0};  // captured a new exec
     std::atomic<uint64_t> rejects{0};
+    std::atomic<uint64_t> destroy_calls{0};    // Wave-125 C: destroy_batch_graphs() invocations
+    std::atomic<uint64_t> destroy_skipped{0};  // Wave-125 C: spilled graphs preserved across TierToggle
     std::atomic<uint64_t> reject_hist[kB4SpillGraphRejectCount] = {};
     std::atomic<int> last_reject{0};
 
@@ -328,11 +395,17 @@ struct B4SpillGraphStats {
     }
     void record_hit() noexcept { hits.fetch_add(1, std::memory_order_relaxed); }
     void record_capture() noexcept { captures.fetch_add(1, std::memory_order_relaxed); }
+    void record_destroy(bool skipped_spilled) noexcept {
+        destroy_calls.fetch_add(1, std::memory_order_relaxed);
+        if (skipped_spilled) destroy_skipped.fetch_add(1, std::memory_order_relaxed);
+    }
     void reset() noexcept {
         attempts.store(0, std::memory_order_relaxed);
         hits.store(0, std::memory_order_relaxed);
         captures.store(0, std::memory_order_relaxed);
         rejects.store(0, std::memory_order_relaxed);
+        destroy_calls.store(0, std::memory_order_relaxed);
+        destroy_skipped.store(0, std::memory_order_relaxed);
         for (auto& h : reject_hist) h.store(0, std::memory_order_relaxed);
         last_reject.store(0, std::memory_order_relaxed);
     }

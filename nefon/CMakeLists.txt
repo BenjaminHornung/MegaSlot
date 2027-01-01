@@ -198,6 +198,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_gdp_vgpr_fold.cu
         csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
         csrc/nemochonk/nemochonk_prefill_box64.cu
+        csrc/nemochonk/nemochonk_w125_b4_vram_box64.cu
         csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_mflashkv_gpu.cu
         PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-enable-vopd=0;-ffp-contract=off>"
@@ -232,6 +233,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
         csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
         csrc/nemochonk/nemochonk_prefill_box64.cu
+        csrc/nemochonk/nemochonk_w125_b4_vram_box64.cu
         csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         csrc/nemochonk/nemochonk_lastkv_device.cu
@@ -271,6 +273,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_opus_k3_fused_norm_wht.cu
         csrc/nemochonk/nemochonk_prefill_sid64_sparse.cu
         csrc/nemochonk/nemochonk_prefill_box64.cu
+        csrc/nemochonk/nemochonk_w125_b4_vram_box64.cu
         csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         csrc/nemochonk/nemochonk_lastkv_device.cu)
@@ -3020,6 +3023,35 @@ if(BUILD_TESTING)
         target_link_options(test_w123_f_b4_spilled_graphs_cpu PRIVATE -fsanitize=address,undefined)
         target_link_libraries(test_w123_f_b4_spilled_graphs_cpu PRIVATE Threads::Threads)
         add_test(NAME test_w123_f_b4_spilled_graphs_cpu COMMAND test_w123_f_b4_spilled_graphs_cpu)
+
+        # CPU-only: Wave-125-B per-slot SpecDepth + V4 m=2..k active-row compaction (NEFON_B4_PER_ROW_SPECDEPTH)
+        # + DSA K4V2 gather stash (NEFON_B4_KV_GATHER_STASH): decision table, cg_ass NoDraft rescue,
+        # compaction/scatter round trip, stash addressing bit-identity, d_shared_big_ lifetime proof, registry.
+        # ASan+UBSan, -Werror.
+        add_executable(test_w125_b_specdepth_kvstash_cpu tests/test_w125_b_specdepth_kvstash_cpu.cpp)
+        target_include_directories(test_w125_b_specdepth_kvstash_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w125_b_specdepth_kvstash_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w125_b_specdepth_kvstash_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w125_b_specdepth_kvstash_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w125_b_specdepth_kvstash_cpu COMMAND test_w125_b_specdepth_kvstash_cpu)
+    endif()
+
+    # CPU-only: Wave-125-A NEFON_B4_VRAM_BOX64_INDEX (default OFF) -- 17 MiB Box64 in XTX VRAM for the
+    # spilled B=4 DSA indexer: budget math (8 x 4 x 4,096 x 136 B = 17,825,792 B <= 17.00 MiB), 0-FN
+    # mathematical invariant of the outward ExactF32 Box64 bound + pigeonhole tau across random /
+    # clustered / adversarial INT4 key distributions (bit-identical Top-K vs brute force at 8K, 68K,
+    # 262K), partial tail always kept, watermark invalidation / rebuild (W122 restore, truncation,
+    # rollback), overflow / <15 % / too-long fail-closed fallback, registry uniqueness + OFF default,
+    # and a static graph-safety audit (no sync / memcpy / malloc in the pruned path). ASan+UBSan, -UNDEBUG.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w125_a_vram_box64_b4_cpu tests/test_w125_a_vram_box64_b4_cpu.cpp)
+        target_include_directories(test_w125_a_vram_box64_b4_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w125_a_vram_box64_b4_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w125_a_vram_box64_b4_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w125_a_vram_box64_b4_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w125_a_vram_box64_b4_cpu COMMAND test_w125_a_vram_box64_b4_cpu ${CMAKE_CURRENT_SOURCE_DIR})
     endif()
 
     # CPU-only: Wave-120 Track C legacy solo re-arm hook vs W49A batch-slot prefill (cohort tier/stride
@@ -3033,6 +3065,17 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w124_a1_b4_prefill_turbo_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w124_a1_b4_prefill_turbo_cpu COMMAND test_w124_a1_b4_prefill_turbo_cpu)
+
+        add_executable(test_w125_c_sb_decensor_graph_churn_cpu tests/test_w125_c_sb_decensor_graph_churn_cpu.cpp)
+        target_include_directories(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w125_c_sb_decensor_graph_churn_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w125_c_sb_decensor_graph_churn_cpu COMMAND test_w125_c_sb_decensor_graph_churn_cpu)
 
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)

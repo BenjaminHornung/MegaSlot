@@ -60,6 +60,32 @@ inline bool b4_specdepth_enabled() noexcept {
     return enabled;
 }
 
+// Wave-125-B1 (default OFF): per-SLOT SpecDepth decisions + real active-row compaction of the V4
+// m=2..k micro-passes (0 B extra VRAM). Acts only when NEFON_B4_SPECDEPTH=1 as well; OFF keeps the
+// W111 batch-worst-H vote bit-for-bit.
+inline bool b4_per_row_specdepth_enabled() noexcept {
+    static const bool enabled = parse_env_bool_default("NEFON_B4_PER_ROW_SPECDEPTH", false);
+    return enabled;
+}
+
+// Wave-125-B2 (default OFF): stash the active DSA layer's gathered K4V2 rows (<= 8.00 MiB inside the
+// lifetime-dead d_idx_scores_ tail of d_shared_big_) across V4 m=1 -> m=2 -> m=3 so only m=1 gathers
+// over PCIe (-67% K4V2 gather traffic on spilled B=4). OFF = legacy direct Host DDR5 MQA, bit-identical.
+inline bool b4_kv_gather_stash_enabled() noexcept {
+    static const bool enabled = parse_env_bool_default("NEFON_B4_KV_GATHER_STASH", false);
+    return enabled;
+}
+
+// Wave-125-B1: the implicit H_easy default when neither NEFON_B4_SPECDEPTH_H_EASY nor the policy
+// file provides one. Per-row mode aligns it with the production launcher (0.20 nats); the legacy
+// batch vote keeps its W111 default (0.15 nats) so flag OFF is bit-identical.
+[[nodiscard]] constexpr float b4_specdepth_default_h_easy_nats_for(bool per_row_enabled) noexcept {
+    return per_row_enabled ? 0.20f : kB4SpecDepthDefaultHEasyNats;
+}
+[[nodiscard]] inline float b4_specdepth_default_h_easy_nats() noexcept {
+    return b4_specdepth_default_h_easy_nats_for(b4_per_row_specdepth_enabled());
+}
+
 inline float b4_specdepth_h_easy_nats(float policy_h_easy_nats = -1.0f) noexcept {
     static const float env_val = []() noexcept -> float {
         const char* s = hf::env::get("NEFON_B4_SPECDEPTH_H_EASY");
@@ -73,7 +99,7 @@ inline float b4_specdepth_h_easy_nats(float policy_h_easy_nats = -1.0f) noexcept
     if (std::isfinite(policy_h_easy_nats) && policy_h_easy_nats >= 0.0f) {
         return std::clamp(policy_h_easy_nats, 0.0f, 2.0f);
     }
-    return kB4SpecDepthDefaultHEasyNats;
+    return b4_specdepth_default_h_easy_nats();
 }
 
 // Wave-115 P1: opt-in persistent-slot participation in the unanimous B=4 SpecDepth vote.

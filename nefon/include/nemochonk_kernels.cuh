@@ -11,6 +11,7 @@
 #include "nemochonk_dh16_tree2.hpp"
 #include "nemochonk_tool_tombstone.hpp"
 #include "wide_res_fp24.cuh"
+#include "nemochonk_w125_b_specdepth_kvstash.hpp" // Wave-125-B: B4PktLayout / B4HardRows (pure C++20)
 
 // Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
 #ifndef MEGA_EARLY_EXIT_IF_STOPPED
@@ -1771,6 +1772,75 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     int kv_logm_cap = 0,
     float* out_lse = nullptr);
 
+// ---- Wave-125-B2: linear VRAM K4V2 gather stash for the active DSA layer (B=2..4 batch packets) ----
+// Gathers, for every row r < M and every VALID selected position k < min(counts[r], topk_cap), the
+// 256-byte K4V2 row kv_cache_bytes[phys_p * 256] (phys_p via batch_logical_to_phys, exactly the MQA
+// kernel's addressing/validity) into the linear stash slot kv_stash[(r * topk_cap + k) * 256].
+// 128-bit vectorized copies; invalid entries are left untouched (never read by the MQA).
+void launch_dsa_kv_stash_gather(
+    const uint8_t* kv_cache_bytes,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    const int32_t* d_row_lens,
+    const int32_t* d_prefix_lens,
+    const int32_t* d_slot_phys_base,
+    int kv_row_cap,
+    uint8_t* kv_stash,
+    int M, int topk_cap,
+    cudaStream_t stream);
+
+// True iff launch_dsa_sparse_mqa_k4v2_dpos(eden_unbiased=true, no logm, no LSE) would launch the base
+// dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel for (M, n_heads, mqa_splits) -- i.e. NOT the M<=8 par
+// kernel, NOT the h32 WMMA split kernel, NOT the M>=16 WMMA FA2 kernel. The stash launcher only
+// exists for the base kernel, so the engine must consult this before using the stash.
+bool dsa_sparse_mqa_k4v2_dpos_kvstash_eligible(int M, int n_heads, int mqa_splits);
+
+// dsa_sparse_mqa_k4v2_eden_d256_kvstash_kernel: a byte-for-byte copy of the base kvreuse kernel
+// (FAST_EXP2 / TRACK_STR_TOP8 folded to false) whose only difference is the KV byte source: each selected
+// row's 256 bytes are read from kv_stash[(m * topk_cap + k) * 256] (populated by launch_dsa_kv_stash_gather).
+// Identical math and validity -> bit-identical output; the legacy kernel is textually untouched.
+void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(
+    const float* q_in,
+    const uint8_t* kv_stash,
+    const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts,
+    float* out_f32,
+    const int32_t* d_past_len, int mqa_splits,
+    int n_heads, int D, int topk_cap, float scale,
+    cudaStream_t stream,
+    int M,
+    const int32_t* d_early_stop,
+    const float* d_head_alpha,
+    uint32_t layer_idx,
+    const int32_t* d_row_lens,
+    const int32_t* d_prefix_lens,
+    const int32_t* d_slot_phys_base,
+    int kv_row_cap);
+
+// ---- Wave-125-B1: V4 m=2..k active-row compaction control (single thread, graph-safe) ----
+// B4PktLayout / B4HardRows / B4PktRowArrayDesc: see nemochonk_w125_b_specdepth_kvstash.hpp (pure C++20).
+// Materializes, inside the lifetime-dead d_idx_scores_ tail (rebuilt per V4 pair, 0 host syncs):
+//   d_row_map[i] (i < n_hard)  : original flat row index of compacted row i (hard slots in slot order)
+//   d_pkt_out                  : copy of *d_pkt_in with every [16] row array compacted to the first
+//                                n_hard rows (slot arrays copied verbatim; row_off[b] remapped to the
+//                                compacted start for hard slots, -1 otherwise).
+// Writes n_hard to *d_n_hard (device; the host already knows it as the baked sum).
+void launch_b4_compaction_build(
+    const void* d_pkt_in,      // BatchDecodePacket (device)
+    void* d_pkt_out,           // BatchDecodePacket (device)
+    int M, int B,
+    const hf::nemochonk::w125b::B4PktLayout& layout,
+    const hf::nemochonk::w125b::B4HardRows& hard_rows,
+    int32_t* d_row_map,        // [16]
+    int32_t* d_n_hard,         // [1]
+    cudaStream_t stream);
+
+// Row gather/scatter of byte planes (row_bytes multiple of 16): dst[i] = src[row_map[i]] for i < n
+// (gather) / dst[row_map[i]] = src[i] (scatter). 128-bit vectorized.
+void launch_b4_rows_gather_bytes(const uint8_t* src, const int32_t* d_row_map, int n, int row_bytes,
+                                 uint8_t* dst, cudaStream_t stream);
+void launch_b4_rows_scatter_bytes(const uint8_t* src, const int32_t* d_row_map, int n, int row_bytes,
+                                  uint8_t* dst, cudaStream_t stream);
 // Wave-82 P07b: 1-warp NoPE-DSA Pointer-Copy Top-8 extractor (M=1, n_heads<=16, D=256, EDEN K4V2).
 void launch_dsa_sparse_mqa_k4v2_eden_str_dpos(
     const float* q_in,
@@ -2304,7 +2374,10 @@ void launch_dsa_idx_stream_decode_i4_fast(
     int32_t* d_prev_topk_out = nullptr,
     uint16_t* d_anc_bmax_all = nullptr,
     Sid64LayerCtrl* d_sid64_ctrl = nullptr,
-    int max_blocks = 0);
+    int max_blocks = 0,
+    // Wave-125-A: explicit residency of idx_k_cold when idx_k_hot == nullptr (1 = VRAM, 0 = host
+    // pinned, -1 = probe as before). Skips the hipPointerGetAttributes probe for graph callers.
+    int idx_is_vram = -1);
 
 // GpuSid64 pure-kernel builder (100% AQL-safe: 0 cudaMemsetAsync / 0 cudaMemcpyAsync).
 //   - If d_past_len != nullptr: incremental 1-CTA decode mode (handles rollback clamping of
