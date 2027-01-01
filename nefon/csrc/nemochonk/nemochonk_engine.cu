@@ -50150,8 +50150,12 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
             }
         } idx_swap{d_idx_topk_, d_v4_m2_raw_topk_, d_idx_counts_, d_v4_m2_raw_counts_, swap_m1_topk};
         // Wave-62 Target 1.2 / W108-G / W111-A: fold non-decensor m=1 DSA_{b+1} FFN wide_res_write_fp24 into reentry (M<=v4_scratch_rows_).
+        // Wave-125C P0 fix: NEVER defer m=1 wr_write on a compacted mixed step (b4_compact_step_active_)
+        // or eff_k_micro <= 1! Easy rows skip m=2 reentry, so deferring m=1 wr_write caused EVERY easy
+        // row to drop its entire m=1 DSA+MoE FFN residual update across all 8 V4 pairs!
         const bool fold_m1_wr =
             wide_res_fp24_ && v4_fuse_reentry && !use_seg8m_pair_graphs &&
+            (eff_k_micro > 1) && !b4_compact_step_active_ &&
             (M >= 1 && M <= std::max(8, v4_scratch_rows_)) && !audit_dumper_.enabled();
         struct PendingWrGuard {
             PendingWrFold& ref;

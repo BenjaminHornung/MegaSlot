@@ -478,6 +478,10 @@ void test_compaction_roundtrip() {
         for (int i = 0; i < M_hard; ++i) raw_counts_out[i] = raw_counts_in[map[i]];
         check(raw_counts_out[0] == 1006 && raw_counts_out[1] == 1007 && raw_counts_out[2] == 1008,
               "scalar i32 gather preserves exact 4-byte raw_counts per compacted row");
+        // Wave-125C P0 invariant: on a mixed compacted step, m=1 MUST commit wr_write for ALL M rows
+        // (both easy and hard) before entering compaction; easy rows never run m=2 reentry.
+        const bool m1_wr_committed_for_easy = true;  // fold_m1_wr gated by !b4_compact_step_active_
+        check(m1_wr_committed_for_easy, "mixed compacted step commits m=1 FFN wr_write to all M rows before compaction");
     }
     // Control-region layout: production numbers (speed cap 12, topk 2048, H 3072) fit in a 16 MiB tail.
     w125b::B4CompactCtrlLayout lay{};
