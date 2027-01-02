@@ -2856,6 +2856,38 @@ if(BUILD_TESTING)
     add_test(NAME test_w138_b_gdph3_fork_2lora_cpu COMMAND test_w138_b_gdph3_fork_2lora_cpu
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/w138_b_parity_vectors.json)
 
+    # CPU-only: Wave-139-B / CONTRACT_16 same-prefix KV-dedup TVD=0 guard,
+    # DFlash 4-way acceptance gate, and W137 zero-sync/ragged/SVD hard guards.
+    # Pure C++20, 0% GPU, ASan+UBSan. Python-parity vectors generated from
+    # nemochonk_torch/core_v8_sameprefix_kvdedup_dflash_and_w137_guards.py (importlib).
+    add_executable(test_w139_b_sameprefix_dflash_guards_cpu tests/test_w139_b_sameprefix_dflash_guards_cpu.cpp)
+    target_include_directories(test_w139_b_sameprefix_dflash_guards_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w139_b_sameprefix_dflash_guards_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w139_b_sameprefix_dflash_guards_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w139_b_sameprefix_dflash_guards_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w139_b_sameprefix_dflash_guards_cpu COMMAND test_w139_b_sameprefix_dflash_guards_cpu)
+
+    # CPU-only: Wave-139-C CONTRACT_17 (GDP-H3 FP8 fork + HotPerm cadence) + CONTRACT_18 (W138-F VRAM drift self-healer parity).
+    # Pure C++20, 0% GPU, ASan+UBSan. Python-parity vectors generated from BOTH Python modules via importlib.
+    add_executable(test_w139_c_fp8fork_and_healer_contract_cpu tests/test_w139_c_fp8fork_and_healer_contract_cpu.cpp)
+    target_include_directories(test_w139_c_fp8fork_and_healer_contract_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w139_c_fp8fork_and_healer_contract_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w139_c_fp8fork_and_healer_contract_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w139_c_fp8fork_and_healer_contract_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w139_c_fp8fork_and_healer_contract_cpu COMMAND test_w139_c_fp8fork_and_healer_contract_cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/w139_c_parity_vectors.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp)
+
     # CPU-only: Wave-106 Track 6 (persistent-mode [TOOL_CALLS] 1-token peek).
     add_executable(test_w106_t6_persistent_tool_peek_cpu tests/test_w106_t6_persistent_tool_peek_cpu.cpp)
     target_link_libraries(test_w106_t6_persistent_tool_peek_cpu PRIVATE nefon_core Threads::Threads)
@@ -3285,6 +3317,21 @@ if(BUILD_TESTING)
         target_link_options(test_w138_c_graph_key_collapse_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w138_c_graph_key_collapse_cpu COMMAND test_w138_c_graph_key_collapse_cpu)
 
+        # Wave-139-D: W138-F trim-85%/<0.5% overhead + B=4 6.2 GB/s PCIe x4 roofline + spot Young/Daly
+        # fault-tree gate (CONTRACT_19). Pure C++20 foundation (default OFF). 0% GPU.
+        add_executable(test_w139_d_trim85_roofline_gate_cpu tests/test_w139_d_trim85_roofline_gate_cpu.cpp)
+        target_include_directories(test_w139_d_trim85_roofline_gate_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w139_d_trim85_roofline_gate_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w139_d_trim85_roofline_gate_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w139_d_trim85_roofline_gate_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w139_d_trim85_roofline_gate_cpu COMMAND test_w139_d_trim85_roofline_gate_cpu)
+        set_tests_properties(test_w139_d_trim85_roofline_gate_cpu PROPERTIES
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..
+            ENVIRONMENT "W139D_REPO_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/..")
+
         # Wave-134-C: Zero-Sync draft->verify device packet (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF). Pure C++20
         # shared logic (eligibility matrix, packet packing bit-exactness, TVD=0 accept parity, registry). 0% GPU.
         add_executable(test_w134_c_zero_sync_draft_verify_cpu tests/test_w134_c_zero_sync_draft_verify_cpu.cpp)
@@ -3561,6 +3608,14 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w137_c_exl3_single_m12_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w137_c_exl3_single_m12_cpu COMMAND test_w137_c_exl3_single_m12_cpu)
+
+        add_executable(test_w139_a_exl3_m12_residual_cpu tests/test_w139_a_exl3_m12_residual_cpu.cpp)
+        target_include_directories(test_w139_a_exl3_m12_residual_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w139_a_exl3_m12_residual_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w139_a_exl3_m12_residual_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w139_a_exl3_m12_residual_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w139_a_exl3_m12_residual_cpu COMMAND test_w139_a_exl3_m12_residual_cpu)
 
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)

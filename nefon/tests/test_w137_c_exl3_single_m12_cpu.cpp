@@ -73,7 +73,7 @@ int run() {
     assert(names.count(flag) == 1);
     constexpr int shapes[][4] = {{3072,1536,8,256}, {3072,4096,8,512}, {4096,3072,8,384},
                                  {3072,4096,8,512}, {12288,3072,2,1536}, {3072,12288,8,1536}};
-    for (auto [n,k,g,slice] : shapes) for (int m = 1; m <= 16; ++m) {
+    for (const int (&sh)[4] : shapes) { const int n=sh[0], k=sh[1], g=sh[2], slice=sh[3]; for (int m = 1; m <= 16; ++m) {
         const size_t budget = sizeof(float) * m * n * g;
         for (int b = 0; b <= 8; ++b) {
             const Plan p = solve(m,n,k,b,328,32768,budget,true,true);
@@ -87,7 +87,7 @@ int run() {
             assert(!solve(m,n,k,b,328,1,budget,true,true).grid);
             if (b == 5) parity(m,k,g,p);
         }
-    }
+    }}
     for (int k : {-128,0,1535,1537,1600,2048})
         assert(!solve(12,3072,k,4,328,32256,1<<24,true,true).grid);
     assert(!solve(12,3071,1536,4,328,32256,1<<24,true,true).grid);

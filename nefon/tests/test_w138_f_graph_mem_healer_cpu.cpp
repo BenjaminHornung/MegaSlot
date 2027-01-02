@@ -3,9 +3,12 @@
 #include "settings_registry.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -210,6 +213,138 @@ void test_capture_sync_guard_on_observe() {
     check(healer.stats().trim_calls == 0, "no trims on guarded observe");
 }
 
+void test_sysfs_vram_reader_mock() {
+    namespace w = hf::nemochonk::w138f;
+    // Build a mock /sys/class/drm tree under /tmp.
+    char tmpl[] = "/tmp/w139e_sysfs_XXXXXX";
+    char* root = ::mkdtemp(tmpl);
+    check(root != nullptr, "mkdtemp for sysfs mock");
+    if (!root) return;
+
+    auto mkpath = [&](const char* suffix, char* out, size_t out_sz) {
+        std::snprintf(out, out_sz, "%s%s", root, suffix);
+    };
+    auto mkdir_p = [&](const char* p) {
+        ::mkdir(p, 0755);
+    };
+    auto write_file = [&](const char* p, const char* content) {
+        FILE* f = std::fopen(p, "w");
+        check(f != nullptr, "mock sysfs file writable");
+        if (!f) return;
+        std::fputs(content, f);
+        std::fclose(f);
+    };
+
+    char drm[512]; mkpath("/drm", drm, sizeof(drm));
+    char card0[512]; mkpath("/drm/card0", card0, sizeof(card0));
+    char card0_dev[512]; mkpath("/drm/card0/device", card0_dev, sizeof(card0_dev));
+    char card1[512]; mkpath("/drm/card1", card1, sizeof(card1));
+    char card1_dev[512]; mkpath("/drm/card1/device", card1_dev, sizeof(card1_dev));
+    char card1_conn[512]; mkpath("/drm/card1-DP-1", card1_conn, sizeof(card1_conn));
+    mkdir_p(drm); mkdir_p(card0); mkdir_p(card0_dev); mkdir_p(card1); mkdir_p(card1_dev); mkdir_p(card1_conn);
+
+    // card0 = different device (iGPU / other)
+    char p[600];
+    mkpath("/drm/card0/device/vendor", p, sizeof(p)); write_file(p, "0x1002\n");
+    mkpath("/drm/card0/device/device", p, sizeof(p)); write_file(p, "0x15bf\n");
+    mkpath("/drm/card0/device/mem_info_vram_total", p, sizeof(p)); write_file(p, "1073741824\n");
+    mkpath("/drm/card0/device/mem_info_vram_used", p, sizeof(p));  write_file(p, "0\n");
+
+    // card1 = RX 7900 XTX (0x744c)
+    mkpath("/drm/card1/device/vendor", p, sizeof(p)); write_file(p, "0x1002\n");
+    mkpath("/drm/card1/device/device", p, sizeof(p)); write_file(p, "0x744c\n");
+    // total = 24 GiB (24560 MiB approx) but use precise bytes: 25769803776 (24*1024^3)
+    // used  = total - 24.2 MiB => free ~24 MiB
+    const uint64_t total_b = 24ull * 1024ull * 1024ull * 1024ull;
+    const uint64_t free_b  = 24ull * 1024ull * 1024ull + 200ull * 1024ull; // 24.2 MiB
+    const uint64_t used_b  = total_b - free_b;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)total_b);
+    mkpath("/drm/card1/device/mem_info_vram_total", p, sizeof(p)); write_file(p, buf);
+    std::snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)used_b);
+    mkpath("/drm/card1/device/mem_info_vram_used", p, sizeof(p));  write_file(p, buf);
+
+    uint64_t free_mib = 999;
+    const bool ok = w::read_sysfs_vram_free_mib_from_root(drm, 0x1002u, 0x744cu, free_mib);
+    check(ok, "sysfs reader finds 0x744c card");
+    check(free_mib == 24, "sysfs reader computes free MiB from (total-used)");
+
+    // Wrong device id => not found.
+    uint64_t free2 = 77;
+    check(!w::read_sysfs_vram_free_mib_from_root(drm, 0x1002u, 0xdead, free2), "wrong device id not found");
+    check(free2 == 0, "wrong device id leaves out=0");
+
+    // Unreadable/missing root => false.
+    uint64_t free3 = 77;
+    check(!w::read_sysfs_vram_free_mib_from_root("/tmp/w139e_no_such_drm_root", 0x1002u, 0x744cu, free3),
+          "missing drm root returns false");
+    check(free3 == 0, "missing drm root leaves out=0");
+
+    // used > total => false (fail-safe).
+    std::snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)(total_b + 1024ull));
+    mkpath("/drm/card1/device/mem_info_vram_used", p, sizeof(p)); write_file(p, buf);
+    uint64_t free4 = 77;
+    check(!w::read_sysfs_vram_free_mib_from_root(drm, 0x1002u, 0x744cu, free4),
+          "used>total returns false");
+    check(free4 == 0, "used>total leaves out=0");
+
+    // Missing mem_info_vram_used file => false (fail-safe fallback to hipMemGetInfo).
+    mkpath("/drm/card1/device/mem_info_vram_used", p, sizeof(p)); ::unlink(p);
+    uint64_t free5 = 77;
+    check(!w::read_sysfs_vram_free_mib_from_root(drm, 0x1002u, 0x744cu, free5),
+          "missing used file returns false");
+    check(free5 == 0, "missing used file leaves out=0");
+
+    // Clean up mock files.
+    auto rm = [&](const char* suffix) {
+        char q[600]; mkpath(suffix, q, sizeof(q)); ::unlink(q);
+    };
+    rm("/drm/card0/device/vendor");
+    rm("/drm/card0/device/device");
+    rm("/drm/card0/device/mem_info_vram_total");
+    rm("/drm/card0/device/mem_info_vram_used");
+    rm("/drm/card1/device/vendor");
+    rm("/drm/card1/device/device");
+    rm("/drm/card1/device/mem_info_vram_total");
+    rm("/drm/card1/device/mem_info_vram_used");
+    ::rmdir(card0_dev); ::rmdir(card0); ::rmdir(card1_dev); ::rmdir(card1); ::rmdir(card1_conn); ::rmdir(drm); ::rmdir(root);
+}
+
+void test_effective_min_hip_sysfs_policy() {
+    // W138F-fix: effective free MiB must be min(hip,sysfs) when sysfs is available.
+    // This models the live +133.8 MiB ROCm pool offset (hip=158, sysfs=24.2 -> effective=24).
+    namespace w = hf::nemochonk::w138f;
+    w::GraphMemHealer healer(w::GraphMemHealerConfig{0, 32, 1});
+
+    // Step requests sample.
+    auto d = healer.evaluate_post_sync_step(0, true, false);
+    check(d.need_free_mib_sample, "min-policy: sample requested");
+
+    // hip reports 158 MiB but sysfs reports 24 MiB -> effective is 24 MiB, below 32 MiB threshold.
+    const uint64_t hip_mib = 158;
+    const uint64_t sysfs_mib = 24;
+    const uint64_t effective = std::min(hip_mib, sysfs_mib);
+    check(effective == 24, "min(hip,sysfs) selects sysfs when lower");
+
+    auto r = healer.observe_free_vram(effective, /*now_ms=*/1000, true, false, /*eviction_total=*/0,
+                                      /*hip_free_mib_sample=*/hip_mib,
+                                      /*sysfs_free_mib_sample=*/sysfs_mib);
+    check(r.action == w::GraphMemHealerAction::ResetAndTrim, "min-policy: low sysfs triggers reset");
+    check(healer.stats().last_free_mib == 24, "min-policy: last_free_mib is effective");
+    check(healer.stats().last_hip_free_mib == 158, "min-policy: hip breakdown recorded");
+    check(healer.stats().last_sysfs_free_mib == 24, "min-policy: sysfs breakdown recorded");
+
+    // When sysfs is unavailable, caller falls back to hip-only (effective==hip).
+    w::GraphMemHealer healer2(w::GraphMemHealerConfig{0, 32, 1});
+    (void)healer2.evaluate_post_sync_step(0, true, false);
+    const auto r2 = healer2.observe_free_vram(/*effective==hip*/158, 2000, true, false, 0,
+                                              /*hip*/158, /*sysfs unavailable*/0);
+    check(r2.action == w::GraphMemHealerAction::None, "hip-only fallback: 158 MiB is healthy");
+    check(healer2.stats().last_hip_free_mib == 158, "hip-only fallback: hip recorded");
+    check(healer2.stats().last_sysfs_free_mib == 0, "hip-only fallback: sysfs recorded as 0 (unavailable)");
+    check(healer2.stats().last_free_mib == 158, "hip-only fallback: effective==hip");
+}
+
 void test_settings_registry_unique() {
     const auto& reg = hf::settings::registry();
     std::set<std::string> names;
@@ -246,6 +381,8 @@ int main() {
     test_combined_trim_and_reset_no_double_count();
     test_combined_trim_and_healthy_sample();
     test_capture_sync_guard_on_observe();
+    test_sysfs_vram_reader_mock();
+    test_effective_min_hip_sysfs_policy();
     test_settings_registry_unique();
 
     if (g_fails != 0) {

@@ -1432,6 +1432,15 @@ inline const std::vector<Spec>& registry() {
                         "Wave-107 T1: opt-in per-slot persistent_mode inside B=4 HeteroStreamBatchRunner (requires NEFON_HETERO_STUDIO_BATCH=1 and NEFON_B4_STUDIO_TURBO=1; isolates per-slot PersistentVerifyController, mid-gen cue/clock injection via append_tokens_to_slot, transactional tool_calls peek bypass, and batch_slot_v4_skip=false; default 0 = solo fallback)"),
         detail::mk_bool("NEFON_B4_MTP_V4_OCCUPANCY_FUSE", "0",
                         "Wave-138-A: fuse B4 K2 draft inputs and residual norms, reuse full-grid GDP on V4 micro passes (HIP)"),
+        // ---- Wave-139-B: CONTRACT_16 (same-prefix KV-dedup + DFlash + W137 guards) ----
+        detail::mk_bool("NEFON_W139_SAMEPREFIX_DFLASH_GUARDS", "0",
+                        "Wave-139-B / CONTRACT_16: default-OFF same-prefix KV-dedup TVD=0 guard, DFlash acceptance gate, and W137 zero-sync/ragged/SVD hard guards (0 B VRAM, CPU foundation)"),
+        // ---- Wave-139-C: CONTRACT_17 (GDP-H3 FP8 fork + HotPerm cadence) + CONTRACT_18 (W138-F VRAM drift self-healer parity) ----
+        detail::mk_bool("NEFON_W139_FP8_FORK_AND_HEALER_CONTRACTS", "0",
+                        "Wave-139-C (CONTRACT_17/18): default-OFF foundation contract for GDP-H3 FP8 fork + HotPerm cadence and W138-F 24h VRAM-drift self-healer parity (0 B VRAM, CPU-only contract/header+test)"),
+        // ---- Wave-139-D: CONTRACT_19 (W138-F trim-85%/<0.5% overhead + B=4 6.2 GB/s roofline + Spot Young/Daly fault-tree) ----
+        detail::mk_bool("NEFON_W139_TRIM85_ROOFLINE_GATE", "0",
+                        "Wave-139-D: W138-F trim-85%/<0.5% overhead + B=4 6.2 GB/s PCIe x4 roofline + spot Young/Daly fault-tree gate (default 0 = OFF)"),
         detail::mk_bool("NEFON_B4_PERSISTENT_BMTP", "0",
                         "Wave-108C: opt-in Batch-MTP K>=1 for persistent_mode slots in B=4 HeteroStreamBatchRunner (requires NEFON_HETERO_STUDIO_BATCH=1, NEFON_B4_STUDIO_TURBO=1, and NEFON_B4_PERSISTENT_BATCH=1; truncates per-slot accept_k before [/THINK] on GPU+host so DeltaLog-GDP3 never commits past [/THINK]; default 0 = mixed-cohort where non-persistent slots keep Batch-MTP and persistent slots run dk=0)"),
         detail::mk_bool("NEFON_B4_HYBRID_MOE_W100", "0",
@@ -1573,7 +1582,7 @@ inline const std::vector<Spec>& registry() {
         detail::mk_int("NEFON_B4_GRAPH_MEM_CHECK_STEPS", "128", 1, 1000000,
                         "Wave-138F: post-sync step throttle for NEFON_B4_GRAPH_RESET_MIN_FREE_MIB free-VRAM checks (default 128; <0.5% amortized overhead)"),
         detail::mk_bool("NEFON_B4_VERIFY_KEY_PKT_COLLAPSE", "0",
-                        "Wave-138-C: opt-in fail-closed packet-driven verify graph-key collapse for b4_spill_graph captures. Collapses only provably non-baked key fields (sample[] when pkt_sampler_active; b4_hard_mask) while keeping active_len_bucket/router_root_row_mask/slot_dk_packed(mode1) fail-closed. Default 0 = bit-identical legacy key"),
+                        "Wave-138-C/W138F-fix: opt-in fail-closed packet-driven verify graph-key collapse for b4_spill_graph captures. Collapses only provably non-baked key field sample[] when pkt_sampler_active; b4_hard_mask is FAIL-CLOSED (never collapsed: M_hard/packed row identity is baked as host scalar/grid count in compacted V4 capture; collapse-to-0 caused live sq_intr hang). active_len_bucket/router_root_row_mask/slot_dk_packed(mode1) also fail-closed. Default 0 = bit-identical legacy key"),
         // ---- Wave-134-E: CONTRACT_10 + CONTRACT_11 3-Way Zero-VRAM Draft Fusion + DSA DeadSpan / Calibrated-K
         detail::mk_bool("NEFON_B4_THREEWAY_DRAFT_FUSION", "0",
                         "Wave-134E: opt-in Stage-2 CPU SymbolTrie between SpecSplice and FastMTP in the B=4 hetero batch verify (CpuSymbolSchemaTrieDrafter, flat-array trie, 0 B XTX VRAM, < 5 us/lookup); fires only on slots where SpecSplice did not, front-splices up to draft_k trie tokens (FastMTP pads the tail), preserves the exact per-slot draft_k shape (M <= 12 hard cliff, 0 extra HIP graph keys), phase-barrier + exact-verify gated (TVD=0); default 0 = bit-identical legacy"),
@@ -2258,6 +2267,8 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-111 Track A: B=4 54.2ms -> <20ms (350-450+ agg tok/s) Turbo Suite ----
         detail::mk_bool("NEFON_B4_EXL3_SINGLE_M12_FUSED", "0",
                         "Wave-137 C: fuse single-output EXL3 M=9..12 WHT and ordered split-K on gfx11 with M16 dot2 and MCAP12"),
+        detail::mk_bool("NEFON_B4_EXL3_SINGLE_M12_RESIDUAL_FUSED", "0",
+                        "Wave-139 A (default 0): when 1, allow the W137-C M=9..12 single-out 1-launch fused split-K path to serve d_early_stop and/or add_to_y (residual-add via tmp + post-add, same M<=8 wrapper pattern; no kernel ABI change). Limited/prefill scratch stays on legacy path. 0 B extra VRAM, 0 spills target."),
         detail::mk_bool("NEFON_B4_M16_SPLITK", "1",
                         "Wave-111 Track A: when 1 (default), unblock EXL3 Split-K decode/multi-linear/FFN/RMSNorm-linear and NEFON_GRAPH_TRUNK_SCRATCH_NARROW up to M<=16 (eliminating the M=9..16 BM=64/256 prefill fallback cliff on B=4 K=2 M=12 verify)"),
         detail::mk_bool("NEFON_B4_GDP_PARALLEL", "1",

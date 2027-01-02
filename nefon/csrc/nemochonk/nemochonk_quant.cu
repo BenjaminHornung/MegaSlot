@@ -1,5 +1,6 @@
 #include "nemochonk_quant.cuh"
 #include "nemochonk_w137_c_exl3_single_m12.hpp"
+#include "nemochonk_w139_a_exl3_m12_residual.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w136_c_gdp_launch_collapse.hpp"
 #include "env_compat.hpp"
@@ -2778,10 +2779,32 @@ void launch_exl3_matrix_linear(
         // Keep it, residual adds and early-stop contracts on their original path.
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (exl3_dot2_m16::mcap12_band(M) && w137c::enabled()) {
-            if (!limited && !add_to_y && !d_early_stop &&
-                w137c::try_single_m12(x_f32, base, std::min<size_t>(avail_after_y, 32ULL << 20),
-                                      w, y_f32, M, stream, nt_override)) return;
-            w137c::b4_exl3_single_m12_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            const bool residual_fused = hf::nemochonk::w139a::enabled();
+            if (limited) {
+                w137c::record_fallback(w137c::b4_exl3_single_m12_fallback_reasons.limited);
+            } else if (add_to_y && !residual_fused) {
+                w137c::record_fallback(w137c::b4_exl3_single_m12_fallback_reasons.add_to_y);
+            } else if ((d_early_stop != nullptr) && !residual_fused) {
+                w137c::record_fallback(w137c::b4_exl3_single_m12_fallback_reasons.d_early_stop);
+            } else {
+                // Wave-139-A (gate OFF = bit-identical): allow d_early_stop / add_to_y
+                // through the 1-launch fused split-K path when residual_fused is on.
+                // add_to_y uses the existing tmp+y_tmp post-add pattern (no kernel ABI change).
+                float* out = add_to_y ? y_tmp : y_f32;
+                void* sc = add_to_y ? static_cast<void*>(base + y_off) : base;
+                // avail_after_y is already "bytes after y_off" (y_tmp reservation).
+                const size_t sc_bytes = avail_after_y;
+                if (w137c::try_single_m12(x_f32, sc, std::min<size_t>(sc_bytes, 32ULL << 20),
+                                          w, out, M, stream, nt_override, d_early_stop)) {
+                    if (add_to_y) {
+                        const int blocks = static_cast<int>((y_elems + 255ULL) / 256ULL);
+                        add_f32_inplace_kernel<<<blocks, 256, 0, stream>>>(y_f32, y_tmp, y_elems);
+                        HF_CUDA_CHECK(cudaPeekAtLastError());
+                    }
+                    return;
+                }
+                // try_single_m12 recorded its own reason+total on failure.
+            }
         }
 #endif
 

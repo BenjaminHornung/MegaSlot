@@ -3140,7 +3140,9 @@ public:
     int b4_graph_reset_min_free_mib() const noexcept { return b4_graph_reset_min_free_mib_; }
     uint64_t b4_graph_mem_trim_calls() const noexcept { return b4_graph_mem_healer_.stats().trim_calls; }
     uint64_t b4_graph_low_vram_resets() const noexcept { return b4_graph_mem_healer_.stats().low_vram_resets; }
-    uint64_t b4_graph_mem_last_free_mib() const noexcept { return b4_graph_mem_healer_.stats().last_free_mib; }
+    uint64_t b4_graph_mem_last_free_mib() const noexcept { return b4_graph_mem_healer_.stats().last_free_mib; }         // effective min(hip,sysfs)
+    uint64_t b4_graph_mem_last_hip_free_mib() const noexcept { return b4_graph_mem_healer_.stats().last_hip_free_mib; }
+    uint64_t b4_graph_mem_last_sysfs_free_mib() const noexcept { return b4_graph_mem_healer_.stats().last_sysfs_free_mib; }
     // Wave-138-C: per-field b4_spill_graph key churn histogram (miss-capture only)
     // + safe packet-driven key-collapse (default OFF).
     bool w138c_b4_graph_key_pkt_collapse_enabled() const noexcept { return b4_graph_key_pkt_collapse_; }
@@ -6360,6 +6362,8 @@ private:
     bool      b4_m1_kv_dedup_enabled_ = false;
     uint64_t  b4_m1_kv_dedup_steps_ = 0;
     uint64_t  b4_m1_kv_dedup_fallbacks_ = 0;
+    unsigned long long* d_b4_m1_kv_dedup_hash_ = nullptr; // W138-G v2: 4*4096*8 B = 128 KiB, 0 B arena
+    size_t    b4_m1_kv_dedup_hash_bytes_ = 0;
     // Control region carved from the lifetime-dead d_idx_scores_ tail of d_shared_big_ (0 B extra VRAM):
     // row map | compacted BatchDecodePacket | LC-DMoE speed-blob mirror | compacted m=1 top-K stash |
     // compacted pending-m1 FFN planes | K4V2 KV stash (8.00 MiB).

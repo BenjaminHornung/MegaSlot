@@ -271,15 +271,32 @@ struct W138CPktCollapseResult {
     // host scalars baked. sample_mode (key) already distinguishes greedy vs sampling.
     r.collapse_sample = in.pkt_sampler_active;
 
-    // b4_hard_mask: safe to canonicalize to 0 under flag.
-    // [C] engine.cu:40829 is the only use in key construction; no kernel takes it.
-    // [C] engine.cu:40895-40910 capture lambda does not reference b4_hard_mask or
-    // b4_compact_step_mask_. emit_* lambdas do not reference b4_hard_mask.
-    // The compact layout is consumed via fixed device buffers (d_b4_hard_rows_ /
-    // d_b4_pkt_layout_, uploaded before launch at engine.cu:40203-40205) and
-    // router_root_row_mask (which IS baked and remains in key) still distinguishes
-    // compact routing layouts.
-    r.collapse_b4_hard_mask = true;
+    // b4_hard_mask: NOT safe to collapse (fail-closed). Live W138-C hang (ac22eaa, 4x38K
+    // Spilled B=4, NEFON_B4_VERIFY_KEY_PKT_COLLAPSE=1): b4_spill_graph_key_pkt_collapsed=2
+    // collapsed b4_hard_mask to 0, first graph hit (b4_spill_graph_hits=1) replayed a graph
+    // captured for a different M_hard and trapped with `amdgpu: sq_intr: error, type 2`.
+    //
+    // Exact host-scalar anchors [C] (nemochonk_engine.cu, ac22eaa):
+    //   - L41005: key.b4_hard_mask = (step_v4_active && b4_compact_step_active_)
+    //             ? b4_compact_step_mask_ : 0u;
+    //   - L39974: b4_compact_step_mask_ = w125b::b4_compaction_graph_key_mask(plan, d_b4_hard_rows_!=nullptr);
+    //     In packet-driven mode (d_b4_hard_rows_ != nullptr) this IS M_hard (rows_hard), not a slot bitmask.
+    //   - L53149: M = st.M_hard; (host scalar baked into V4 m=2..k kernel launches / grid dims)
+    //   - L39154: st.M_hard = M_hard; (b4_compact_step_rows_)
+    //   - L39203: const int n = st.M_hard; (b4_pair_compaction_gather: gather kernel n arg, host-baked)
+    //   - L39289: const int n = st.M_hard; (b4_pair_compaction_exit: scatter kernel n arg, host-baked)
+    //   - L39140: v4_m2_stash_m_ = M_hard; (host stash scalar)
+    //   - L40374-40383: compaction build uploads d_b4_hard_rows_ and validates n_hard == b4_compact_step_rows_;
+    //     launch_b4_compaction_build (L39149 / kernels.cu:38317) writes row_map[0..n_actual-1] only.
+    //   - kernels.cu b4_rows_gather_bytes_kernel / b4_rows_scatter_bytes_kernel / gather_rows_f32_kernel:
+    //     check row_map[r] < 0 but NOT upper bound; stale row_map entries beyond n_actual are OOB.
+    //
+    // Therefore different M_hard => different baked host scalars (M/n grid/count args) => graph replay with
+    // mismatched M_hard reads stale row_map entries => OOB global memory => sq_intr.
+    // In legacy baked mode (d_b4_hard_rows_==nullptr) the mask encodes per-slot distribution and
+    // b4_compaction_baked_kernel bakes hard_rows by value (kernel arg) => also unsafe to collapse.
+    // Verdict: NEVER collapse b4_hard_mask.
+    r.collapse_b4_hard_mask = false;
 
     // NOT collapsed (fail-closed):
     // - active_len_bucket: baked as capture-time scan/grid upper bound when
@@ -291,6 +308,7 @@ struct W138CPktCollapseResult {
     //   (..., router_root_mask) at engine.cu:51431-51459.
     // - slot_dk_packed: baked as rows=1+slot_dk[b] host scalar in per-slot sampler
     //   launches when sample_mode==1 at engine.cu:40542-40561; already 0 for modes 0/2/3.
+    // - b4_hard_mask / M_hard: baked host scalar / grid count for compacted V4 passes (see above).
     return r;
 }
 

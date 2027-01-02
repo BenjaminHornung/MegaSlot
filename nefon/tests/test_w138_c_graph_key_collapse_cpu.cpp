@@ -256,27 +256,30 @@ void test_safe_collapse_invariants() {
         check(!r.any(), "flag OFF + no pkt sampler: no collapse");
     }
 
-    // Flag ON + pkt_sampler_active => sample and b4_hard_mask collapsed.
+    // Flag ON + pkt_sampler_active => sample collapsed, b4_hard_mask FAIL-CLOSED (never collapsed).
+    // W138F-fix: b4_hard_mask is M_hard in packet-driven mode (baked host scalar/grid count in
+    // compacted V4 graph capture) and a packed per-slot identity in baked mode; collapsing caused
+    // live sq_intr GPU hang on 4x38K Spilled B=4 (graph hit replayed with mismatched M_hard).
     {
         W138CPktCollapseInput in{};
         in.flag_enabled = true;
         in.pkt_sampler_active = true;
         const auto r = resolve_pkt_collapse(in);
         check(r.collapse_sample, "flag ON + pkt_sampler_active: sample collapsed (device-packet driven)");
-        check(r.collapse_b4_hard_mask, "flag ON + pkt_sampler_active: b4_hard_mask collapsed (not baked)");
-        check(r.any(), "flag ON + pkt_sampler_active: some collapse");
+        check(!r.collapse_b4_hard_mask, "flag ON + pkt_sampler_active: b4_hard_mask NEVER collapsed (fail-closed)");
+        check(r.any(), "flag ON + pkt_sampler_active: sample collapse only");
     }
 
-    // Flag ON + !pkt_sampler_active => sample NOT collapsed (fail-closed: mode 1 bakes
-    // rows=1+slot_dk[b] and temperature/top_p/min_p/top_k host scalars), b4_hard_mask collapsed.
+    // Flag ON + !pkt_sampler_active => neither collapsed (sample fail-closed for mode 1 baked scalars;
+    // b4_hard_mask fail-closed because M_hard is baked host scalar).
     {
         W138CPktCollapseInput in{};
         in.flag_enabled = true;
         in.pkt_sampler_active = false;
         const auto r = resolve_pkt_collapse(in);
         check(!r.collapse_sample, "flag ON + no pkt sampler: sample NOT collapsed (fail-closed)");
-        check(r.collapse_b4_hard_mask, "flag ON + no pkt sampler: b4_hard_mask collapsed (not baked)");
-        check(r.any(), "flag ON + no pkt sampler: b4_hard_mask collapse only");
+        check(!r.collapse_b4_hard_mask, "flag ON + no pkt sampler: b4_hard_mask NEVER collapsed (fail-closed)");
+        check(!r.any(), "flag ON + no pkt sampler: no collapse (all fail-closed)");
     }
 
     // Determinism.
@@ -292,12 +295,12 @@ void test_safe_collapse_invariants() {
 
     // Fail-closed structural guard: the result type only exposes sample and b4_hard_mask.
     // active_len_bucket, router_root_row_mask, slot_dk_packed are NOT collapsible by API.
+    // b4_hard_mask exists in the struct but must NEVER be collapsed (fail-closed).
     {
         W138CPktCollapseInput in{true, true};
         const auto r = resolve_pkt_collapse(in);
-        // Only these two fields exist as collapsible outputs.
-        const bool only_safe = (r.collapse_sample && r.collapse_b4_hard_mask);
-        check(only_safe, "only sample + b4_hard_mask are collapsed (safe set)");
+        const bool only_safe = (r.collapse_sample && !r.collapse_b4_hard_mask);
+        check(only_safe, "only sample is collapsed (b4_hard_mask fail-closed)");
         // Compile-time / structural: no other fields in W138CPktCollapseResult.
         static_assert(sizeof(W138CPktCollapseResult) == sizeof(bool) * 2,
                       "collapse result has exactly 2 bools (sample, b4_hard_mask)");
@@ -343,13 +346,22 @@ void test_collapse_application_semantics() {
         check(temps[0] == 0.7f && temps[1] == 0.8f, "non-pkt preserves sample values (fail-closed)");
     }
 
-    // b4_hard_mask collapse: when flag on, mask canonicalized to 0.
+    // b4_hard_mask NEVER collapsed (fail-closed). This is the W138-C sq_intr regression:
+    // collapsing b4_hard_mask to 0 let a graph captured for M_hard=2 replay on M_hard=3 (or vice versa),
+    // causing stale row_map OOB reads in b4_rows_gather/scatter kernels => amdgpu sq_intr type 2 hang.
     {
         W138CPktCollapseInput in{true, false};
         const auto r = resolve_pkt_collapse(in);
         uint32_t mask = 0xA5u;
         if (r.collapse_b4_hard_mask) mask = 0u;
-        check(mask == 0u, "b4_hard_mask collapsed to 0 when flag on");
+        check(mask == 0xA5u, "b4_hard_mask preserved when flag on (fail-closed)");
+    }
+    {
+        W138CPktCollapseInput in{true, true};
+        const auto r = resolve_pkt_collapse(in);
+        uint32_t mask = 0x0003u; // packet-driven mode: mask == M_hard
+        if (r.collapse_b4_hard_mask) mask = 0u;
+        check(mask == 0x0003u, "b4_hard_mask preserved when flag on + pkt sampler (fail-closed)");
     }
     // b4_hard_mask not collapsed when flag off.
     {
@@ -359,6 +371,62 @@ void test_collapse_application_semantics() {
         if (r.collapse_b4_hard_mask) mask = 0u;
         check(mask == 0xA5u, "b4_hard_mask preserved when flag off");
     }
+}
+
+void test_b4_hard_mask_mhard_no_collision_regression() {
+    // W138-C sq_intr regression (ac22eaa, 4x38K Spilled B=4, NEFON_B4_VERIFY_KEY_PKT_COLLAPSE=1):
+    // collapsing b4_hard_mask to 0 made different M_hard values share one graph key.
+    // The captured graph bakes M_hard as host scalar/grid count:
+    //   - b4_pair_compaction_enter: st.M_hard=M_hard; v4_m2_stash_m_=M_hard (host state)
+    //   - v4 micro loop: M = st.M_hard (baked kernel arg / grid dim)
+    //   - b4_pair_compaction_gather/exit: n = st.M_hard (baked gather/scatter count)
+    // launch_b4_compaction_build writes row_map[0..n_actual-1] from d_b4_hard_rows_ (device),
+    // but gather/scatter kernels use baked n and do NOT bounds-check row_map[r] upper bound.
+    // => replay with mismatched M_hard reads stale row_map => OOB => amdgpu sq_intr type 2.
+    using namespace hf::nemochonk::w138c;
+
+    // Simulate the engine key construction for two mixed-compaction steps with different M_hard.
+    // Packet-driven mode: key.b4_hard_mask == rows_hard (M_hard).
+    const uint32_t mask_mhard_2 = 2u; // 2 hard rows
+    const uint32_t mask_mhard_3 = 3u; // 3 hard rows
+    check(mask_mhard_2 != mask_mhard_3, "regression: different M_hard masks are distinct");
+
+    // With flag ON (the old crashing config), collapse must NOT make them equal.
+    W138CPktCollapseInput in{true, true};
+    const auto r = resolve_pkt_collapse(in);
+    check(!r.collapse_b4_hard_mask, "regression: b4_hard_mask collapse disabled (fail-closed)");
+
+    uint32_t key_a = mask_mhard_2;
+    uint32_t key_b = mask_mhard_3;
+    if (r.collapse_b4_hard_mask) { key_a = 0u; key_b = 0u; } // must NOT happen
+    check(key_a != key_b, "regression: M_hard=2 and M_hard=3 MUST NOT collide in graph key");
+    check(key_a == 2u, "regression: M_hard=2 preserved");
+    check(key_b == 3u, "regression: M_hard=3 preserved");
+
+    // Legacy baked mode: packed per-slot nibbles (full identity) must also not collapse.
+    // Example: slot0 hard with 2 rows => nibble 0x2; slot1 hard with 2 rows => nibble 0x20.
+    const uint32_t packed_slot0_2rows = 0x00000002u;
+    const uint32_t packed_slot1_2rows = 0x00000020u;
+    check(packed_slot0_2rows != packed_slot1_2rows, "regression: different packed distributions are distinct");
+    uint32_t ka = packed_slot0_2rows;
+    uint32_t kb = packed_slot1_2rows;
+    if (r.collapse_b4_hard_mask) { ka = 0u; kb = 0u; }
+    check(ka != kb, "regression: different packed distributions MUST NOT collide");
+
+    // Same M_hard, same mode is identity (no-op) -- canonical M_hard would be safe in packet-driven mode
+    // but is unnecessary because mask already IS M_hard; fail-closed keeps it unchanged.
+    uint32_t same_a = 2u;
+    uint32_t same_b = 2u;
+    if (r.collapse_b4_hard_mask) { same_a = 0u; same_b = 0u; }
+    check(same_a == same_b, "regression: identical M_hard stays identical (no-op)");
+
+    // Flag OFF also preserves.
+    W138CPktCollapseInput off{false, true};
+    const auto roff = resolve_pkt_collapse(off);
+    uint32_t off_a = mask_mhard_2;
+    uint32_t off_b = mask_mhard_3;
+    if (roff.collapse_b4_hard_mask) { off_a = 0u; off_b = 0u; }
+    check(off_a != off_b, "regression: flag OFF preserves distinct M_hard");
 }
 
 void test_settings_registry_uniqueness() {
@@ -404,6 +472,7 @@ int main() {
     test_churn_reset();
     test_safe_collapse_invariants();
     test_collapse_application_semantics();
+    test_b4_hard_mask_mhard_no_collision_regression();
     test_bans_hash_distinguishes();
     test_settings_registry_uniqueness();
 

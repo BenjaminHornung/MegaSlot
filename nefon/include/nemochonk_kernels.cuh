@@ -1857,12 +1857,15 @@ void launch_dsa_kv_stash_gather(
 // draft rows reuse root-stash rows through a device hash table and fetch only
 // misses from the host PCIe KV source.  Returns false for invalid/fail-closed
 // arguments so the engine can retain the legacy gather.
+// Wave-138-G (v2): full-occupancy 2-pass L2-resident hash (d_dedup_hash,
+// 4*4096*8 B = 128 KiB, 0 B LDS / 0 B arena impact).
 bool launch_dsa_kv_stash_gather_m1_dedup(
     const uint8_t* kv_cache_bytes, const int32_t* d_topk_idx,
     const int32_t* d_topk_counts, const int32_t* d_row_lens,
     const int32_t* d_prefix_lens, const int32_t* d_slot_phys_base,
     const int32_t* d_row_off, const int32_t* d_row_k_idx,
     const int32_t* d_slot_dk, int kv_row_cap, uint8_t* kv_stash,
+    unsigned long long* d_dedup_hash,
     int M, int B, int topk_cap, cudaStream_t stream);
 
 // Unless allow_all_m forces the base stash path for 1..16 rows, match the base

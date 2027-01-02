@@ -1043,20 +1043,27 @@ size_t exl3_splitk_lds_smem_cap(int M, bool use_hip_dot2) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
 bool nemochonk::w137c::try_single_m12(const float* x, void* scratch, size_t bytes,
                                       const Exl3Linear& w, float* y, int m,
-                                      cudaStream_t stream, int nt_override) {
+                                      cudaStream_t stream, int nt_override,
+                                      const int32_t* d_early_stop) {
     const auto aligned = [](const void* p, uintptr_t mask) {
         return p && !(reinterpret_cast<uintptr_t>(p) & mask);
     };
     const bool ready = m <= exl3_b4_splitk_max_m() && exl3_fused_sk_mode() == 2 &&
         exl3_dot2_mcap12_enabled() && exl3_dot2_m16::use_hip_dot2_for_m(
             exl3_hip_mmode(), m, exl3_trellis_verify_dot2_m16_enabled());
-    if (!ready) return false;
+    if (!ready) {
+        record_fallback(b4_exl3_single_m12_fallback_reasons.not_ready);
+        return false;
+    }
     const int n = w.out_features, k = w.in_features;
     const Plan p = solve(m, n, k, w.bits, get_hip_splitk_target_ctas(328, 4),
                          exl3_splitk_lds_smem_cap(m, true), bytes,
                          aligned(x, 15) && aligned(y, 15) && aligned(w.trellis, 15) &&
                          aligned(w.suh, 7) && aligned(w.svh, 7) && aligned(scratch, 15), ready);
-    if (!p.grid) return false;
+    if (!p.grid) {
+        record_fallback(b4_exl3_single_m12_fallback_reasons.no_plan);
+        return false;
+    }
     const dim3 grid(n / 128, p.grid, p.row_groups);
     const int bank = exl3_splitk_bank_for_stream(stream);
     const bool nt = nefon_nontemporal_weight_loads(m, nt_override);
@@ -1066,7 +1073,7 @@ bool nemochonk::w137c::try_single_m12(const float* x, void* scratch, size_t byte
                 exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true, false, false,
                     -exl3_dot2_m16::kMcap12, false, false><<<grid, 256, p.lds, stream>>>(
                         x, nullptr, w.trellis, w.suh, w.svh, static_cast<float*>(scratch),
-                        y, nullptr, nullptr, 0.f, m, k, n, p.grid, nullptr, bank);
+                        y, nullptr, nullptr, 0.f, m, k, n, p.grid, d_early_stop, bank);
             };
             if (nt) launch.template operator()<true>();
             else launch.template operator()<false>();

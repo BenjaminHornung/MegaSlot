@@ -38009,6 +38009,8 @@ void launch_dsa_kv_stash_gather(
 // the root's valid physical rows, then gathers draft rows.  A draft hit copies
 // the root's 256-B row from VRAM; a miss uses the same host PCIe source as the
 // legacy gather.  The hash word is (physical_row + 1) << 32 | root_position.
+// Wave-138-G (v2): replaces the 4-CTA serial v1 with a 2-pass full-occupancy
+// L2-resident hash gather (128 KiB = 4*4096*8 B, 0 B LDS, 0 B arena impact).
 __device__ __forceinline__ bool m1_dedup_entry(
     int row, int k, int topk_cap, const int32_t* topk_idx,
     const int32_t* topk_counts, const int32_t* row_lens,
@@ -38029,8 +38031,35 @@ __device__ __forceinline__ bool m1_dedup_entry(
            (kv_row_cap <= 0 || phys_p < kv_row_cap);
 }
 
+__device__ __forceinline__ bool m1_dedup_slot_valid(
+    int b, int M, const int32_t* row_off, const int32_t* row_k_idx,
+    const int32_t* slot_dk, int& root, int& dk) noexcept {
+    root = row_off[b];
+    dk = slot_dk[b];
+    bool valid = root >= 0 && root < M && dk >= 0 && root + dk < M &&
+                 row_k_idx[root] == 0;
+    for (int r = root + 1; r <= root + dk && valid; ++r) {
+        valid = r < M && row_k_idx[r] == r - root;
+    }
+    return valid;
+}
+
 __global__ __launch_bounds__(256)
-void dsa_kv_stash_gather_m1_dedup_kernel(
+void dsa_kv_stash_gather_m1_dedup_zero_hash_kernel(
+    unsigned long long* __restrict__ hash, int B) {
+    constexpr int HASH_SLOTS = hf::nemochonk::w135b::kM1KvDedupHashSlots;
+    const int slot = static_cast<int>(blockIdx.x);
+    const int idx = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    if (slot < B && idx < HASH_SLOTS) {
+        hash[static_cast<size_t>(slot) * HASH_SLOTS + idx] = 0ULL;
+    }
+}
+
+// Pass 1 (v2): full-occupancy root gather + c==0-only hash insert.
+// Grid: dim3(B, ceil(topk_cap/16)), 256 threads/CTA, 0 B LDS.
+__global__ __launch_bounds__(256)
+void dsa_kv_stash_gather_m1_dedup_root_kernel(
     const uint8_t* __restrict__ kv_cache_bytes,
     const int32_t* __restrict__ topk_idx,
     const int32_t* __restrict__ topk_counts,
@@ -38041,87 +38070,115 @@ void dsa_kv_stash_gather_m1_dedup_kernel(
     const int32_t* __restrict__ row_k_idx,
     const int32_t* __restrict__ slot_dk,
     int kv_row_cap, uint8_t* __restrict__ kv_stash,
+    unsigned long long* __restrict__ hash,
     int M, int B, int topk_cap) {
     constexpr int ROW_BYTES = 256;
     constexpr int HASH_SLOTS = hf::nemochonk::w135b::kM1KvDedupHashSlots;
     const int b = static_cast<int>(blockIdx.x);
-    if (b >= B) return;
-    const int root = row_off[b];
-    const int dk = slot_dk[b];
-    bool valid = root >= 0 && root < M && dk >= 0 && root + dk < M &&
-                 row_k_idx[root] == 0;
-    for (int r = root + 1; r <= root + dk && valid; ++r) {
-        valid = r < M && row_k_idx[r] == r - root;
-    }
-    if (!valid) return; // fail closed: no partial root/draft gather
-
-    __shared__ unsigned long long s_hash[HASH_SLOTS];
-    for (int i = threadIdx.x; i < HASH_SLOTS; i += blockDim.x) s_hash[i] = 0;
-    __syncthreads();
-
     const int t = static_cast<int>(threadIdx.x);
-    const int c = t & 15;
     const int lane = t >> 4;
-    const bool need_hash = dk > 0;
+    const int c = t & 15;
+    const int k = static_cast<int>(blockIdx.y) * 16 + lane;
+    if (b >= B || k >= topk_cap) return;
 
-    // Phase 1: root row, exact legacy uint4/16-B coalesced gather, plus hash insert.
-    for (int base = 0; base < topk_cap; base += 16) {
-        const int k = base + lane;
-        if (k >= topk_cap) continue;
-        int32_t p = 0, phys = 0;
-        if (!m1_dedup_entry(root, k, topk_cap, topk_idx, topk_counts, row_lens,
-                            prefix_lens, slot_phys_base, kv_row_cap, p, phys)) continue;
-        const uint4* src = reinterpret_cast<const uint4*>(
-            kv_cache_bytes + static_cast<size_t>(phys) * ROW_BYTES);
-        uint4* dst = reinterpret_cast<uint4*>(
-            kv_stash + (static_cast<size_t>(root) * static_cast<size_t>(topk_cap) + k) * ROW_BYTES);
-        dst[c] = src[c];
-        if (need_hash) {
-            const uint32_t key = static_cast<uint32_t>(phys);
-            const unsigned long long desired =
-                hf::nemochonk::w135b::M1KvDedupHashWord::make(
-                    key, static_cast<uint16_t>(k));
-            for (int probe = 0; probe < HASH_SLOTS; ++probe) {
-                const int idx = (key + static_cast<uint32_t>(probe)) &
-                                static_cast<uint32_t>(HASH_SLOTS - 1);
-                const unsigned long long old = atomicCAS(&s_hash[idx], 0ULL, desired);
-                if (old == 0 || (old >> 32) == (desired >> 32)) break;
+    int root = 0, dk = 0;
+    if (!m1_dedup_slot_valid(b, M, row_off, row_k_idx, slot_dk, root, dk)) return;
+
+    int32_t p = 0, phys = 0;
+    if (!m1_dedup_entry(root, k, topk_cap, topk_idx, topk_counts, row_lens,
+                        prefix_lens, slot_phys_base, kv_row_cap, p, phys)) return;
+    const uint4* src = reinterpret_cast<const uint4*>(
+        kv_cache_bytes + static_cast<size_t>(phys) * ROW_BYTES);
+    uint4* dst = reinterpret_cast<uint4*>(
+        kv_stash + (static_cast<size_t>(root) * static_cast<size_t>(topk_cap) + k) * ROW_BYTES);
+    dst[c] = src[c];
+
+    // Only c==0 inserts (16x fewer atomics than v1); duplicate key keeps any valid
+    // root position (same phys row bytes -> 100% TVD=0).
+    if (c == 0 && dk > 0) {
+        const uint32_t key = static_cast<uint32_t>(phys);
+        const unsigned long long desired =
+            hf::nemochonk::w135b::M1KvDedupHashWord::make(key, static_cast<uint16_t>(k));
+        unsigned long long* slot_hash = hash + static_cast<size_t>(b) * HASH_SLOTS;
+        for (int probe = 0; probe < HASH_SLOTS; ++probe) {
+            const int idx = (static_cast<int>(key) + probe) & (HASH_SLOTS - 1);
+            const unsigned long long old = atomicCAS(&slot_hash[idx], 0ULL, desired);
+            if (old == 0 || (old >> 32) == (desired >> 32)) break;
+        }
+    }
+}
+
+// Pass 2 (v2): full-occupancy draft gather + c==0 hash probe + __shfl broadcast.
+// Grid: dim3(M, ceil(topk_cap/16)), 256 threads/CTA, 0 B LDS.
+// Runs after Pass 1 on the same stream (grid barrier => root writes + hash visible).
+__global__ __launch_bounds__(256)
+void dsa_kv_stash_gather_m1_dedup_draft_kernel(
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    const int32_t* __restrict__ row_lens,
+    const int32_t* __restrict__ prefix_lens,
+    const int32_t* __restrict__ slot_phys_base,
+    const int32_t* __restrict__ row_off,
+    const int32_t* __restrict__ row_k_idx,
+    const int32_t* __restrict__ slot_dk,
+    int kv_row_cap, uint8_t* __restrict__ kv_stash,
+    const unsigned long long* __restrict__ hash,
+    int M, int B, int topk_cap) {
+    constexpr int ROW_BYTES = 256;
+    constexpr int HASH_SLOTS = hf::nemochonk::w135b::kM1KvDedupHashSlots;
+    const int row = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t >> 4;
+    const int c = t & 15;
+    const int k = static_cast<int>(blockIdx.y) * 16 + lane;
+    if (row >= M || k >= topk_cap) return;
+
+    const int k_idx = row_k_idx[row];
+    if (k_idx <= 0) return; // root rows gathered in Pass 1
+
+    // Find owning slot (B <= 4; L2-cached small reads).
+    int b = -1;
+    for (int bi = 0; bi < B; ++bi) {
+        const int root_i = row_off[bi];
+        const int dk_i = slot_dk[bi];
+        if (row > root_i && row <= root_i + dk_i) { b = bi; break; }
+    }
+    if (b < 0) return;
+
+    int root = 0, dk = 0;
+    if (!m1_dedup_slot_valid(b, M, row_off, row_k_idx, slot_dk, root, dk)) return;
+
+    int32_t p = 0, phys = 0;
+    if (!m1_dedup_entry(row, k, topk_cap, topk_idx, topk_counts, row_lens,
+                        prefix_lens, slot_phys_base, kv_row_cap, p, phys)) return;
+
+    // Only c==0 probes the L2-resident hash, then broadcasts to 16 lanes.
+    const uint32_t key = static_cast<uint32_t>(phys);
+    int hit = 0;
+    int pos = 0;
+    if (c == 0) {
+        const unsigned long long* slot_hash = hash + static_cast<size_t>(b) * HASH_SLOTS;
+        for (int probe = 0; probe < HASH_SLOTS; ++probe) {
+            const int idx = (static_cast<int>(key) + probe) & (HASH_SLOTS - 1);
+            const unsigned long long word = slot_hash[idx];
+            if (word == 0) break;
+            if ((word >> 32) == (static_cast<unsigned long long>(key) + 1u)) {
+                hit = 1;
+                pos = static_cast<int>(static_cast<uint16_t>(word & 0xffffULL));
+                break;
             }
         }
     }
-    __syncthreads(); // root stash writes and hash inserts are visible to draft phase
+    hit = __shfl_sync(0xffffffffu, hit, 0, 16);
+    pos = __shfl_sync(0xffffffffu, pos, 0, 16);
 
-    // Phase 2: draft rows.  A hit reads the root's just-gathered VRAM row;
-    // a miss reads the host PCIe row exactly as the legacy kernel does.
-    for (int r = root + 1; r <= root + dk; ++r) {
-        for (int base = 0; base < topk_cap; base += 16) {
-            const int k = base + lane;
-            if (k >= topk_cap) continue;
-            int32_t p = 0, phys = 0;
-            if (!m1_dedup_entry(r, k, topk_cap, topk_idx, topk_counts, row_lens,
-                                prefix_lens, slot_phys_base, kv_row_cap, p, phys)) continue;
-            const uint32_t key = static_cast<uint32_t>(phys);
-            bool hit = false;
-            uint16_t pos = 0;
-            for (int probe = 0; probe < HASH_SLOTS; ++probe) {
-                const int idx = (key + static_cast<uint32_t>(probe)) &
-                                static_cast<uint32_t>(HASH_SLOTS - 1);
-                const unsigned long long word = s_hash[idx];
-                if (word == 0) break;
-                if ((word >> 32) == (static_cast<unsigned long long>(key) + 1u)) {
-                    hit = true;
-                    pos = static_cast<uint16_t>(word & 0xffffULL);
-                    break;
-                }
-            }
-            const uint8_t* src = hit
-                ? kv_stash + (static_cast<size_t>(root) * static_cast<size_t>(topk_cap) + pos) * ROW_BYTES
-                : kv_cache_bytes + static_cast<size_t>(phys) * ROW_BYTES;
-            uint4* dst = reinterpret_cast<uint4*>(
-                kv_stash + (static_cast<size_t>(r) * static_cast<size_t>(topk_cap) + k) * ROW_BYTES);
-            dst[c] = reinterpret_cast<const uint4*>(src)[c];
-        }
-    }
+    const uint8_t* src = hit
+        ? kv_stash + (static_cast<size_t>(root) * static_cast<size_t>(topk_cap) + static_cast<size_t>(pos)) * ROW_BYTES
+        : kv_cache_bytes + static_cast<size_t>(phys) * ROW_BYTES;
+    uint4* dst = reinterpret_cast<uint4*>(
+        kv_stash + (static_cast<size_t>(row) * static_cast<size_t>(topk_cap) + k) * ROW_BYTES);
+    dst[c] = reinterpret_cast<const uint4*>(src)[c];
 }
 
 bool launch_dsa_kv_stash_gather_m1_dedup(
@@ -38130,20 +38187,33 @@ bool launch_dsa_kv_stash_gather_m1_dedup(
     const int32_t* d_prefix_lens, const int32_t* d_slot_phys_base,
     const int32_t* d_row_off, const int32_t* d_row_k_idx,
     const int32_t* d_slot_dk, int kv_row_cap, uint8_t* kv_stash,
+    unsigned long long* d_dedup_hash,
     int M, int B, int topk_cap, cudaStream_t stream) {
     if (M <= 0 || M > hf::nemochonk::w125b::kMaxRows || B <= 0 ||
         B > hf::nemochonk::w125b::kMaxSlots || topk_cap <= 0 ||
         topk_cap > hf::nemochonk::w135b::kM1KvDedupTopKCap ||
         !kv_cache_bytes || !kv_stash || !d_row_lens || !d_row_off ||
-        !d_row_k_idx || !d_slot_dk) return false;
+        !d_row_k_idx || !d_slot_dk || !d_dedup_hash) return false;
     if ((reinterpret_cast<uintptr_t>(kv_cache_bytes) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(kv_stash) & 15u) != 0u) {
         throw std::invalid_argument("launch_dsa_kv_stash_gather_m1_dedup: 16-byte alignment required");
     }
-    dsa_kv_stash_gather_m1_dedup_kernel<<<dim3(B), 256, 0, stream>>>(
+    // Pass 0: zero L2-resident hash table (64 CTAs for B=4, HIP-graph capture-safe).
+    constexpr int HASH_SLOTS = hf::nemochonk::w135b::kM1KvDedupHashSlots;
+    const unsigned hash_blocks_y = static_cast<unsigned>((HASH_SLOTS + 255) / 256);
+    dsa_kv_stash_gather_m1_dedup_zero_hash_kernel<<<dim3(static_cast<unsigned>(B), hash_blocks_y), 256, 0, stream>>>(
+        d_dedup_hash, B);
+    // Pass 1: full-occupancy root gather + c==0 hash insert.
+    const unsigned k_blocks = static_cast<unsigned>((topk_cap + 15) / 16);
+    dsa_kv_stash_gather_m1_dedup_root_kernel<<<dim3(static_cast<unsigned>(B), k_blocks), 256, 0, stream>>>(
         kv_cache_bytes, d_topk_idx, d_topk_counts, d_row_lens, d_prefix_lens,
         d_slot_phys_base, d_row_off, d_row_k_idx, d_slot_dk, kv_row_cap,
-        kv_stash, M, B, topk_cap);
+        kv_stash, d_dedup_hash, M, B, topk_cap);
+    // Pass 2: full-occupancy draft gather + c==0 hash probe + broadcast.
+    dsa_kv_stash_gather_m1_dedup_draft_kernel<<<dim3(static_cast<unsigned>(M), k_blocks), 256, 0, stream>>>(
+        kv_cache_bytes, d_topk_idx, d_topk_counts, d_row_lens, d_prefix_lens,
+        d_slot_phys_base, d_row_off, d_row_k_idx, d_slot_dk, kv_row_cap,
+        kv_stash, d_dedup_hash, M, B, topk_cap);
     return true;
 }
 // Mirror of the regime selection inside launch_dsa_sparse_mqa_k4v2_dpos (eden_unbiased, no logm/LSE).

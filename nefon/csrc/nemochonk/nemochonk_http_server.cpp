@@ -1,6 +1,7 @@
 #include "nemochonk_http_server.hpp"
 #include "nemochonk_w137_c_exl3_single_m12.hpp"
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
+#include "nemochonk_w139_a_exl3_m12_residual.hpp"
 #include "nemochonk_lastkv_device.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w118_think_hardclose.hpp"
@@ -13400,17 +13401,28 @@ void NemoChonkHttpServer::run() {
                     {"b4_spill_graph_cache_cap", engine_.b4_spill_graph_cache_cap()},
                     {"b4_spill_graph_slot_mask_collapsed", engine_.b4_spill_graph_slot_mask_collapsed()},
                     {"b4_exl3_single_m12_fused_enabled", hf::nemochonk::w137c::enabled()},
+                    {"b4_exl3_single_m12_residual_fused_enabled", hf::nemochonk::w139a::enabled()},
                     {"b4_exl3_single_m12_fused_calls", hf::nemochonk::w137c::b4_exl3_single_m12_fused_calls.load(std::memory_order_relaxed)},
                     {"b4_exl3_single_m12_launches_saved", hf::nemochonk::w137c::b4_exl3_single_m12_launches_saved.load(std::memory_order_relaxed)},
                     {"b4_exl3_single_m12_fallbacks", hf::nemochonk::w137c::b4_exl3_single_m12_fallbacks.load(std::memory_order_relaxed)},
+                    {"b4_exl3_single_m12_fallback_reasons", {
+                        {"limited", hf::nemochonk::w137c::b4_exl3_single_m12_fallback_reasons.limited.load(std::memory_order_relaxed)},
+                        {"add_to_y", hf::nemochonk::w137c::b4_exl3_single_m12_fallback_reasons.add_to_y.load(std::memory_order_relaxed)},
+                        {"d_early_stop", hf::nemochonk::w137c::b4_exl3_single_m12_fallback_reasons.d_early_stop.load(std::memory_order_relaxed)},
+                        {"not_ready", hf::nemochonk::w137c::b4_exl3_single_m12_fallback_reasons.not_ready.load(std::memory_order_relaxed)},
+                        {"no_plan", hf::nemochonk::w137c::b4_exl3_single_m12_fallback_reasons.no_plan.load(std::memory_order_relaxed)}
+                    }},
                     {"b4_spill_graph_global_cap", engine_.w133e_b4_graph_global_cap()},
                     {"b4_spill_graph_global_evictions", engine_.b4_spill_graph_global_evictions()},
                     // Wave-138F: 24h+ graph-pool fragmentation self-healer (default OFF).
+                    // last_free_mib = effective min(hip,sysfs) used for reset decisions (W138F-fix).
                     {"b4_graph_mem_trim_interval", engine_.b4_graph_mem_trim_interval()},
                     {"b4_graph_reset_min_free_mib", engine_.b4_graph_reset_min_free_mib()},
                     {"b4_graph_mem_trim_calls", engine_.b4_graph_mem_trim_calls()},
                     {"b4_graph_low_vram_resets", engine_.b4_graph_low_vram_resets()},
                     {"b4_graph_mem_last_free_mib", engine_.b4_graph_mem_last_free_mib()},
+                    {"b4_graph_mem_last_hip_free_mib", engine_.b4_graph_mem_last_hip_free_mib()},
+                    {"b4_graph_mem_last_sysfs_free_mib", engine_.b4_graph_mem_last_sysfs_free_mib()},
                     {"b4_graph_collapse_slot_mask_enabled", engine_.w133e_b4_graph_collapse_slot_mask_enabled()},
                     {"b4_pkt_bans_unified_enabled", engine_.w133e_b4_pkt_bans_unified_enabled()},
                     {"b4_graph_key_pkt_collapse_enabled", engine_.w138c_b4_graph_key_pkt_collapse_enabled()},

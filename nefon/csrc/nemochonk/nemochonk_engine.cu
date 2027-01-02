@@ -6619,6 +6619,8 @@ void NemoChonkEngine::release() {
     std::fill(std::begin(b4_specdepth_reject_counts_), std::end(b4_specdepth_reject_counts_), uint64_t{0});
     std::fill(std::begin(b4_specdepth_h_hist_), std::end(b4_specdepth_h_hist_), uint64_t{0});
     b4_specdepth_persistent_steps_ = 0;
+    if (d_b4_m1_kv_dedup_hash_) { (void)cudaFree(d_b4_m1_kv_dedup_hash_); d_b4_m1_kv_dedup_hash_ = nullptr; }
+    b4_m1_kv_dedup_hash_bytes_ = 0;
     active_batch_num_slots_ = 0;
     active_batch_v4_ro_ghost_ = false;
     batch_nowait_strength_uniform_ = 0.0f;
@@ -12643,6 +12645,13 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     b4_kv_stash_mixed_ = resolve_bool_env("NEFON_B4_KV_STASH_MIXED", false);
     b4_kv_stash_all_m_ = resolve_bool_env("NEFON_B4_KV_STASH_ALL_M", false);
     b4_m1_kv_dedup_enabled_ = resolve_bool_env("NEFON_B4_M1_KV_DEDUP", false);
+    b4_m1_kv_dedup_hash_bytes_ = static_cast<size_t>(4) * 4096 * sizeof(unsigned long long); // 131072 B = 128 KiB
+    if (b4_m1_kv_dedup_enabled_) {
+        HF_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_b4_m1_kv_dedup_hash_), b4_m1_kv_dedup_hash_bytes_));
+        std::fprintf(stderr, "[nemochonk] W138-G v2: m1_kv_dedup hash=%zu B (0.125 MiB, 0 B arena) enabled\n",
+                     b4_m1_kv_dedup_hash_bytes_);
+        std::fflush(stderr);
+    }
     b4_verify_key_slim_ = resolve_bool_env("NEFON_B4_VERIFY_KEY_SLIM", false);
     b4_specdepth_mixed_steps_ = 0;
     b4_specdepth_rows_saved_ = 0;
@@ -41068,6 +41077,9 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             key.w123.graph_gen = batch_graph_gen_spilled_;
         }
         // Wave-138-C: safe packet-driven key collapse (default OFF, bit-identical when OFF).
+        // W138F-fix: b4_hard_mask collapse is FAIL-CLOSED (never collapsed) because M_hard is
+        // a baked host scalar/grid count in the compacted V4 capture; collapsing it caused a
+        // live sq_intr GPU hang (graph replay with mismatched M_hard => stale row_map OOB).
         {
             const auto pkt_collapse = hf::nemochonk::w138c::resolve_pkt_collapse(
                 {b4_graph_key_pkt_collapse_, b4_pkt_sampler_used});
@@ -41081,6 +41093,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
                         }
                     }
                 }
+                // b4_hard_mask: intentionally never collapsed (fail-closed). Keep key field as-is.
                 if (pkt_collapse.collapse_b4_hard_mask && key.b4_hard_mask != 0u) {
                     key.b4_hard_mask = 0u;
                     changed = true;
@@ -41261,11 +41274,22 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
                 const uint64_t w138f_now_ms = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count());
-                const uint64_t w138f_free_mib =
+                const uint64_t w138f_hip_free_mib =
                     static_cast<uint64_t>(w138f_free_b / (1024ull * 1024ull));
+                // W138F-fix: use min(hipMemGetInfo_free, sysfs_0x744c_free) because
+                // ROCm's allocator pool can keep hipMemGetInfo "free" high (+133.8 MiB
+                // observed live) while kernel SYSFS VRAM is nearly exhausted. Fail-safe:
+                // unreadable/missing sysfs falls back to hip-only.
+                uint64_t w138f_sysfs_free_mib = 0;
+                const bool w138f_sysfs_ok =
+                    hf::nemochonk::w138f::read_sysfs_vram_free_mib(w138f_sysfs_free_mib);
+                const uint64_t w138f_effective_free_mib = w138f_sysfs_ok
+                    ? std::min(w138f_hip_free_mib, w138f_sysfs_free_mib)
+                    : w138f_hip_free_mib;
                 const auto w138f_dec2 = b4_graph_mem_healer_.observe_free_vram(
-                    w138f_free_mib, w138f_now_ms, /*stream_synced=*/true,
-                    /*stream_capturing=*/false, w138f_evictions);
+                    w138f_effective_free_mib, w138f_now_ms, /*stream_synced=*/true,
+                    /*stream_capturing=*/false, w138f_evictions,
+                    w138f_hip_free_mib, w138f_sysfs_ok ? w138f_sysfs_free_mib : 0ull);
                 if (w138f_dec2.action == hf::nemochonk::w138f::GraphMemHealerAction::ResetAndTrim) {
                     // Recovery action: destroy cached batch graph execs (including spilled B=4 entries)
                     // so hipDeviceGraphMemTrim can reclaim the fragmented graph pool. Post-sync, not capturing.
@@ -49709,13 +49733,15 @@ void NemoChonkEngine::run_mixer(
                 if (b4_stash_m1) {
                     const bool dedup = b4_m1_kv_dedup_enabled_ && b4_kv_stash_enabled_ &&
                         b4_kv_stash_all_m_ && d_kv_stash_ != nullptr &&
+                        d_b4_m1_kv_dedup_hash_ != nullptr &&
                         cfg_.dsa_topk > 0 && cfg_.dsa_topk <= 2048 &&
                         active_batch_num_slots_ > 0;
                     const bool launched = dedup && launch_dsa_kv_stash_gather_m1_dedup(
                         kv_cache, batch_mqa_topk, batch_mqa_counts,
                         d_batch_pkt->row_lens, d_batch_pkt->prefix_lens, d_batch_pkt->slot_phys_base,
                         d_batch_pkt->row_off, d_batch_pkt->row_k_idx, d_batch_pkt->slot_dk,
-                        batch_kv_row_cap, d_kv_stash_, M, active_batch_num_slots_, cfg_.dsa_topk, stream_);
+                        batch_kv_row_cap, d_kv_stash_, d_b4_m1_kv_dedup_hash_,
+                        M, active_batch_num_slots_, cfg_.dsa_topk, stream_);
                     if (launched) {
                         ++b4_m1_kv_dedup_steps_;
                     } else {

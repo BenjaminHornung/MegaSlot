@@ -1,0 +1,1781 @@
+{
+  "meta": {
+    "generator": "w139_c parity generator",
+    "c17_module": "core_v8_gdph3_fp8_mixedrank_dp_and_hotperm_cadence.py",
+    "c18_module": "core_v8_5wave_265b_free2_and_vram_selfhealer.py"
+  },
+  "c17_constants": {
+    "module_version": "core_v8_gdph3_fp8_mixedrank_dp_and_hotperm_cadence/1.0.0",
+    "mib": 1048576,
+    "gdph3_snapshot_bytes": 31653888,
+    "gdph3_snapshot_mib": 30.1875,
+    "gdph3_four_fork_bytes": 126615552,
+    "gdph3_four_fork_mib": 120.75,
+    "kl_max_limit": 0.001,
+    "kl_strict_limit": 0.0001,
+    "format_snapshot_bytes": {
+      "FP32": 31653888,
+      "BF16": 15826944,
+      "INT8_PER_HEAD": 7915008,
+      "FP8_E4M3": 7913472,
+      "INT4": 3958272
+    },
+    "format_four_fork_bytes": {
+      "FP32": 126615552,
+      "BF16": 63307776,
+      "INT8_PER_HEAD": 31660032,
+      "FP8_E4M3": 31653888,
+      "INT4": 15833088
+    },
+    "format_snapshot_mib": {
+      "FP32": 30.1875,
+      "BF16": 15.09375,
+      "INT8_PER_HEAD": 7.54833984375,
+      "FP8_E4M3": 7.546875,
+      "INT4": 3.77490234375
+    },
+    "format_mib": {
+      "FP32": 120.75,
+      "BF16": 60.375,
+      "INT8_PER_HEAD": 30.193359375,
+      "FP8_E4M3": 30.1875,
+      "INT4": 15.099609375
+    },
+    "kl_max_observed": {
+      "FP32": 0.0,
+      "BF16": 9e-09,
+      "INT8_PER_HEAD": 4.9713e-05,
+      "FP8_E4M3": 4.9e-07,
+      "INT4": 0.00283916
+    },
+    "recommended_formats": [
+      "FP8_E4M3",
+      "INT8_PER_HEAD"
+    ],
+    "default_recommended_format": "FP8_E4M3",
+    "budget_bytes": 3670016,
+    "budget_256": 14336,
+    "ranks": [
+      0,
+      2,
+      4,
+      8,
+      16
+    ],
+    "gdp_cost_256": 240,
+    "dsa_cost_256": 208,
+    "uniform_r4_top8plus8_bytes": 3670016,
+    "all40_r4_bytes": 9567232,
+    "all40_r8_bytes": 19134512,
+    "h_ratio_crit": 4,
+    "day_seconds": 86400.0,
+    "hit0": 0.473,
+    "rebuild_seconds": 25.0,
+    "phases": [
+      [
+        0.0,
+        7.0,
+        1.0
+      ],
+      [
+        7.0,
+        14.0,
+        1.5
+      ],
+      [
+        14.0,
+        21.0,
+        2.0
+      ],
+      [
+        21.0,
+        30.0,
+        0.5
+      ]
+    ],
+    "hotperm_horizon_days": 30,
+    "t_rebuild_min": 1,
+    "t_rebuild_max": 6
+  },
+  "c17_quantization": [
+    {
+      "format": "FP32",
+      "ok": true,
+      "decision": "COND GO",
+      "snapshot_bytes": 31653888,
+      "four_fork_bytes": 126615552,
+      "snapshot_mib": 30.1875,
+      "four_fork_mib": 120.75,
+      "kl_max": 0.0,
+      "kl_limit": 0.001,
+      "strict_pass": true,
+      "recommended": false
+    },
+    {
+      "format": "BF16",
+      "ok": true,
+      "decision": "COND GO",
+      "snapshot_bytes": 15826944,
+      "four_fork_bytes": 63307776,
+      "snapshot_mib": 15.09375,
+      "four_fork_mib": 60.375,
+      "kl_max": 9e-09,
+      "kl_limit": 0.001,
+      "strict_pass": true,
+      "recommended": false
+    },
+    {
+      "format": "INT8_PER_HEAD",
+      "ok": true,
+      "decision": "COND GO",
+      "snapshot_bytes": 7915008,
+      "four_fork_bytes": 31660032,
+      "snapshot_mib": 7.54833984375,
+      "four_fork_mib": 30.193359375,
+      "kl_max": 4.9713e-05,
+      "kl_limit": 0.001,
+      "strict_pass": true,
+      "recommended": true
+    },
+    {
+      "format": "FP8_E4M3",
+      "ok": true,
+      "decision": "COND GO",
+      "snapshot_bytes": 7913472,
+      "four_fork_bytes": 31653888,
+      "snapshot_mib": 7.546875,
+      "four_fork_mib": 30.1875,
+      "kl_max": 4.9e-07,
+      "kl_limit": 0.001,
+      "strict_pass": true,
+      "recommended": true
+    },
+    {
+      "format": "INT4",
+      "ok": false,
+      "error_type": "Int4StateQuantForbiddenError",
+      "error_contains": "INT4"
+    },
+    {
+      "format": "INT8",
+      "ok": true,
+      "canonical": "INT8_PER_HEAD",
+      "decision": "COND GO",
+      "four_fork_bytes": 31660032,
+      "kl_max": 4.9713e-05,
+      "strict_pass": true,
+      "recommended": true
+    },
+    {
+      "format": "FP8",
+      "ok": true,
+      "canonical": "FP8_E4M3",
+      "decision": "COND GO",
+      "four_fork_bytes": 31653888,
+      "kl_max": 4.9e-07,
+      "strict_pass": true,
+      "recommended": true
+    },
+    {
+      "format": "Per-Head-INT8",
+      "ok": true,
+      "canonical": "INT8_PER_HEAD",
+      "decision": "COND GO",
+      "four_fork_bytes": 31660032,
+      "kl_max": 4.9713e-05,
+      "strict_pass": true,
+      "recommended": true
+    },
+    {
+      "format": "FP8-E4M3",
+      "ok": true,
+      "canonical": "FP8_E4M3",
+      "decision": "COND GO",
+      "four_fork_bytes": 31653888,
+      "kl_max": 4.9e-07,
+      "strict_pass": true,
+      "recommended": true
+    },
+    {
+      "format": "BAD",
+      "ok": false,
+      "error_type": "InvalidInputError"
+    },
+    {
+      "format": "FP8_E4M3_KL_OVER",
+      "ok": false,
+      "error_type": "QuantizationGateError"
+    }
+  ],
+  "c17_mixed_rank": [
+    {
+      "h_ratio": 1,
+      "mixed_recovery": 0.3265148272400956,
+      "uniform_r4_recovery": 0.2834886158392092,
+      "gain_pp": 4.302621140088641,
+      "used_bytes": 3661824,
+      "allocation": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "budget_bytes": 3670016,
+      "mixed_numerator": "452286092975082003478828523452549036588559664907761000000000000000000000000",
+      "mixed_denominator": "1385193122156450109474284253977818472397734435498905257157460221676756710440",
+      "baseline_numerator": "392686480870124692781956631846996800431534459132936000000000000000000000000",
+      "baseline_denominator": "1385193122156450109474284253977818472397734435498905257157460221676756710440",
+      "best_utility": "452286092975082003478828523452549036588559664907761000000000000000000000000",
+      "best_budget_256": 14304
+    },
+    {
+      "h_ratio": 2,
+      "mixed_recovery": 0.25169286373899513,
+      "uniform_r4_recovery": 0.20387624093245468,
+      "gain_pp": 4.781662280654045,
+      "used_bytes": 3661824,
+      "allocation": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "budget_bytes": 3670016,
+      "mixed_numerator": "627557802744810003478828523452547283871461967627761000000000000000000000000",
+      "mixed_denominator": "2493347619881610197053711657160073250315921983898029462883428399018162078792",
+      "baseline_numerator": "508334340079345607981956631846995643952942366923784000000000000000000000000",
+      "baseline_denominator": "2493347619881610197053711657160073250315921983898029462883428399018162078792",
+      "best_utility": "627557802744810003478828523452547283871461967627761000000000000000000000000",
+      "best_budget_256": 14304
+    },
+    {
+      "h_ratio": 4,
+      "mixed_recovery": 0.20767994403246545,
+      "uniform_r4_recovery": 0.15704543216377556,
+      "gain_pp": 5.063451186868989,
+      "used_bytes": 3661824,
+      "allocation": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "budget_bytes": 3670016,
+      "mixed_numerator": "978101222284266003478828523452543778437266573067761000000000000000000000000",
+      "mixed_denominator": "4709656615331930372212566463524582806152297080696277874335364753700972815496",
+      "baseline_numerator": "739630058497787438381956631846993330995758182505480000000000000000000000000",
+      "baseline_denominator": "4709656615331930372212566463524582806152297080696277874335364753700972815496",
+      "best_utility": "978101222284266003478828523452543778437266573067761000000000000000000000000",
+      "best_budget_256": 14304
+    },
+    {
+      "h_ratio": 8,
+      "mixed_recovery": 0.2059603648602079,
+      "uniform_r4_recovery": 0.13150135465358692,
+      "gain_pp": 7.445901020662099,
+      "used_bytes": 3670016,
+      "allocation": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "budget_bytes": 3670016,
+      "mixed_numerator": "1882946213551873861611583420638792380328928269930000000000000000000000000000",
+      "mixed_denominator": "9142274606232570722530276076253601917825047274292774697239237463066594288904",
+      "baseline_numerator": "1202221495334671099181956631846988705081389813668872000000000000000000000000",
+      "baseline_denominator": "9142274606232570722530276076253601917825047274292774697239237463066594288904",
+      "best_utility": "1882946213551873861611583420638792380328928269930000000000000000000000000000",
+      "best_budget_256": 14336
+    }
+  ],
+  "c17_cadence": [
+    {
+      "delta_pp_per_day": 0.1,
+      "miss_rate_slope": 0.01,
+      "optimal_interval_days": 6,
+      "optimal_total_s": 2580017.9939484685,
+      "static_total_s": 2580323.812479106,
+      "nightly_total_s": 2580562.963618601,
+      "net_saved_vs_static_s": 305.81853063730523,
+      "nightly_net_saved_s": -239.15113949542865,
+      "nightly_rejected": true,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2580562.963618601
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2580203.7979275896
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2580092.920723779
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2580058.7555481433
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2580025.0186213017
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2580017.9939484685
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 0.1,
+      "miss_rate_slope": 0.03,
+      "optimal_interval_days": 5,
+      "optimal_total_s": 2556112.2215207233,
+      "static_total_s": 2557235.758109015,
+      "nightly_total_s": 2556529.4935368462,
+      "net_saved_vs_static_s": 1123.5365882916376,
+      "nightly_net_saved_s": 706.2645721687004,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2556529.4935368462
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2556201.1170378164
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2556117.70282436
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2556114.3308363226
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2556112.2215207233
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2556140.156406654
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 0.1,
+      "miss_rate_slope": 0.06,
+      "optimal_interval_days": 3,
+      "optimal_total_s": 2520978.927952518,
+      "static_total_s": 2523368.6355202436,
+      "nightly_total_s": 2521307.325194513,
+      "net_saved_vs_static_s": 2389.7075677253306,
+      "nightly_net_saved_s": 2061.310325730592,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2521307.325194513
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2521023.0241059395
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2520978.927952518
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2521019.6441754703
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2521062.821614415
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2521140.819013578
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 0.5,
+      "miss_rate_slope": 0.01,
+      "optimal_interval_days": 3,
+      "optimal_total_s": 2580274.3995937486,
+      "static_total_s": 2582331.5309137367,
+      "nightly_total_s": 2580624.5908922027,
+      "net_saved_vs_static_s": 2057.1313199880533,
+      "nightly_net_saved_s": 1706.9400215339847,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2580624.5908922027
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2580328.77146815
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2580274.3995937486
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2580303.593059663
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2580334.933907849
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2580399.8457430634
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 0.5,
+      "miss_rate_slope": 0.03,
+      "optimal_interval_days": 2,
+      "optimal_total_s": 2556569.159955866,
+      "static_total_s": 2563165.9590144525,
+      "nightly_total_s": 2556710.9633971485,
+      "net_saved_vs_static_s": 6596.799058586359,
+      "nightly_net_saved_s": 6454.995617303997,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2556710.9633971485
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2556569.159955866
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2556652.2127316403
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2556835.5221819608
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2557025.198791646
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2557265.1815417907
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 0.5,
+      "miss_rate_slope": 0.06,
+      "optimal_interval_days": 1,
+      "optimal_total_s": 2521660.377857538,
+      "static_total_s": 2534958.229953761,
+      "nightly_total_s": 2521660.377857538,
+      "net_saved_vs_static_s": 13297.852096223272,
+      "nightly_net_saved_s": 13297.852096223272,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2521660.377857538
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2521739.175865468
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2522019.1706368327
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2522423.4023268693
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2522840.1469781017
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2523331.318640846
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 1.5,
+      "miss_rate_slope": 0.01,
+      "optimal_interval_days": 2,
+      "optimal_total_s": 2580641.2896389244,
+      "static_total_s": 2587111.121233588,
+      "nightly_total_s": 2580778.680150785,
+      "net_saved_vs_static_s": 6469.831594663672,
+      "nightly_net_saved_s": 6332.441082803067,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2580778.680150785
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2580641.2896389244
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2580728.280171947
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2580916.005772031
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2581110.21964164
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2581355.2194554424
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 1.5,
+      "miss_rate_slope": 0.03,
+      "optimal_interval_days": 1,
+      "optimal_total_s": 2557164.8225565194,
+      "static_total_s": 2577382.8565067872,
+      "nightly_total_s": 2557164.8225565194,
+      "net_saved_vs_static_s": 20218.033950267825,
+      "nightly_net_saved_s": 20218.033950267825,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2557164.8225565194
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2557490.0058227377
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2557990.094804776
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2558641.2967598415
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2559312.0059158644
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2560084.2747229123
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 1.5,
+      "miss_rate_slope": 0.06,
+      "optimal_interval_days": 1,
+      "optimal_total_s": 2522543.71794893,
+      "static_total_s": 2563033.754102461,
+      "nightly_total_s": 2522543.71794893,
+      "net_saved_vs_static_s": 40490.03615353117,
+      "nightly_net_saved_s": 40490.03615353117,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2522543.71794893
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2523532.3930807183
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2524625.957823892
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2525943.556342276
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2527300.2624339554
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2528832.7244342747
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 3.0,
+      "miss_rate_slope": 0.01,
+      "optimal_interval_days": 1,
+      "optimal_total_s": 2581009.8705089157,
+      "static_total_s": 2589144.85580244,
+      "nightly_total_s": 2581009.8705089157,
+      "net_saved_vs_static_s": 8134.98529352434,
+      "nightly_net_saved_s": 8134.98529352434,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2581009.8705089157
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2581110.292908155
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2581409.5928197075
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2581835.480280746
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2582274.4831103473
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2582790.2773400685
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 3.0,
+      "miss_rate_slope": 0.03,
+      "optimal_interval_days": 1,
+      "optimal_total_s": 2557846.106041526,
+      "static_total_s": 2583441.2021037927,
+      "nightly_total_s": 2557846.106041526,
+      "net_saved_vs_static_s": 25595.096062266733,
+      "nightly_net_saved_s": 25595.096062266733,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2557846.106041526
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2558873.257048569
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2560001.2368217907
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2561357.478657
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2562753.9641867154
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2564330.5074620377
+        }
+      ]
+    },
+    {
+      "delta_pp_per_day": 3.0,
+      "miss_rate_slope": 0.06,
+      "optimal_interval_days": 1,
+      "optimal_total_s": 2523870.6296736673,
+      "static_total_s": 2575024.285252036,
+      "nightly_total_s": 2523870.6296736673,
+      "net_saved_vs_static_s": 51153.65557836881,
+      "nightly_net_saved_s": 51153.65557836881,
+      "nightly_rejected": false,
+      "candidates": [
+        {
+          "interval_days": 1,
+          "total_s": 2523870.6296736673
+        },
+        {
+          "interval_days": 2,
+          "total_s": 2526229.8514133287
+        },
+        {
+          "interval_days": 3,
+          "total_s": 2528552.7972093048
+        },
+        {
+          "interval_days": 4,
+          "total_s": 2531252.8352826415
+        },
+        {
+          "interval_days": 5,
+          "total_s": 2534035.887755695
+        },
+        {
+          "interval_days": 6,
+          "total_s": 2537152.9897757224
+        }
+      ]
+    }
+  ],
+  "c17_self_test_digest": "a6c80cbab2f1b85efa21069b9db947f78642e80683ec78de9bc0b789a0d3fa14",
+  "c17_self_test_payload_sha256": "a6c80cbab2f1b85efa21069b9db947f78642e80683ec78de9bc0b789a0d3fa14",
+  "c18_constants": {
+    "overhead_cap": 0.005,
+    "min_free_trigger_mib": 24.0,
+    "emergency_free_mib": 12.0,
+    "cooldown_s": 180.0,
+    "min_idle_ms_default": 500.0,
+    "overhead_coef_pinned": 0.26,
+    "global_cap_reference": 64,
+    "global_cap_kill_reason": "GLOBAL_CAP_REDUCTION_KILLED_N75_INV15",
+    "drift_mib_per_evict_default": 0.04628974609375,
+    "seconds_per_evict_default": 2.3353605560382276,
+    "vram_states": [
+      "IDLE_HEALTHY",
+      "PREVENTIVE_TRIM",
+      "DRAIN_THEN_TRIM",
+      "COOLDOWN"
+    ],
+    "vram_actions": [
+      "NO_OP",
+      "TRIM_NOW",
+      "HOLD",
+      "DRAIN_THEN_TRIM"
+    ]
+  },
+  "c18_policy_cases": [
+    {
+      "name": "healthy_go",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "IDLE_HEALTHY",
+        "action": "NO_OP",
+        "verdict": "GO",
+        "reasons": [
+          "HEALTHY_NO_ACTION"
+        ],
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "9f2dfd6e8689b3d17d4dd5ac9c64c51cb604b63234fd83e832224db9fa25f416"
+      }
+    },
+    {
+      "name": "preventive_hold_active",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 20.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 2,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "PREVENTIVE_TRIM",
+        "action": "HOLD",
+        "verdict": "COND_GO",
+        "reasons": [
+          "AWAITING_IDLE_GAP"
+        ],
+        "free_mib": 20.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 2,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": false,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "ad503cac333c2eaf385e3a5872d74651aebe96114a697d917fe96a88b9f22080"
+      }
+    },
+    {
+      "name": "preventive_trim_idle",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 20.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "PREVENTIVE_TRIM",
+        "action": "TRIM_NOW",
+        "verdict": "COND_GO",
+        "reasons": [
+          "TRIM_DUE_NOW"
+        ],
+        "free_mib": 20.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "294880d79c5f6a39060d1d46287f0c93b9a9c5155fa6eb57e41fdd280b6c3409"
+      }
+    },
+    {
+      "name": "preventive_trim_idle_gap",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 20.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 2,
+        "idle_gap_ms": 600.0
+      },
+      "report": {
+        "state": "PREVENTIVE_TRIM",
+        "action": "TRIM_NOW",
+        "verdict": "COND_GO",
+        "reasons": [
+          "TRIM_DUE_NOW"
+        ],
+        "free_mib": 20.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 2,
+        "idle_gap_ms": 600.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "6f4451ab7f2e2e3d404227ad8838577d3c2485bfa1eb7d0cddd07e439ab63e60"
+      }
+    },
+    {
+      "name": "emergency_drain_active",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 10.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 3,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "DRAIN_THEN_TRIM",
+        "action": "DRAIN_THEN_TRIM",
+        "verdict": "COND_GO",
+        "reasons": [
+          "EMERGENCY_DRAIN_REQUIRED"
+        ],
+        "free_mib": 10.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 3,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": false,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "422680b3746954842d8d95944e5199417093b9dbffd66633db8b4d0cbf67ed08"
+      }
+    },
+    {
+      "name": "emergency_trim_idle",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 10.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "DRAIN_THEN_TRIM",
+        "action": "TRIM_NOW",
+        "verdict": "COND_GO",
+        "reasons": [
+          "TRIM_DUE_NOW"
+        ],
+        "free_mib": 10.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "beda5d3b488e64570a2334ecff8922f77fbad35e1c4bc64cf390b611c809568a"
+      }
+    },
+    {
+      "name": "cooldown_hold",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 30.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "cooldown_remaining_s": 60.0
+      },
+      "report": {
+        "state": "COOLDOWN",
+        "action": "HOLD",
+        "verdict": "COND_GO",
+        "reasons": [
+          "COOLDOWN_ACTIVE"
+        ],
+        "free_mib": 30.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 60.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "6f666152270593f78a2b66dce36a42ff1e8d9ffb9f9ced474bf9e136923e46f3"
+      }
+    },
+    {
+      "name": "reset_due_idle",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 1200,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "PREVENTIVE_TRIM",
+        "action": "TRIM_NOW",
+        "verdict": "COND_GO",
+        "reasons": [
+          "TRIM_DUE_NOW"
+        ],
+        "free_mib": 40.0,
+        "evictions_since_reset": 1200,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": true,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "4e24525cc580d28eddd634715ab9dab886561fe26b0a1dd0648842a98007cebf"
+      }
+    },
+    {
+      "name": "reset_due_active_hold",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 1200,
+        "active_decode_slots": 1,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "PREVENTIVE_TRIM",
+        "action": "HOLD",
+        "verdict": "COND_GO",
+        "reasons": [
+          "AWAITING_IDLE_GAP"
+        ],
+        "free_mib": 40.0,
+        "evictions_since_reset": 1200,
+        "active_decode_slots": 1,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": false,
+        "reset_due": true,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "e4f0fa3ad7089e154a2c29c513190ca91765ba0ee3b40ed64ccc9697ec435729"
+      }
+    },
+    {
+      "name": "cap_reduction_trim_disabled_kill",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "b4_spill_graph_global_cap": 48,
+        "graph_mem_trim_enabled": false
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "IDLE_HEALTHY",
+        "action": "NO_OP",
+        "verdict": "KILL",
+        "reasons": [
+          "GLOBAL_CAP_REDUCTION_KILLED_N75_INV15"
+        ],
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": false,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": 48,
+        "global_cap_reduction": true,
+        "cap_delay_factor": 1.3333333333333333,
+        "cap_capacity_tax_pct": 25.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "412ada6e67b1ebeacf5a80f664a70df71bd51170bf7c067be61ea93f839d7e36"
+      }
+    },
+    {
+      "name": "cap_reduction_trim_enabled_cond_go",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "b4_spill_graph_global_cap": 48
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "IDLE_HEALTHY",
+        "action": "NO_OP",
+        "verdict": "COND_GO",
+        "reasons": [
+          "GLOBAL_CAP_REDUCTION_TAX_NOTED"
+        ],
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": 48,
+        "global_cap_reduction": true,
+        "cap_delay_factor": 1.3333333333333333,
+        "cap_capacity_tax_pct": 25.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "43351d330c75202c72146f4e030c7e6a04bb6ef49887f04978eec3d6c8a0bba3"
+      }
+    },
+    {
+      "name": "overhead_kill",
+      "config": {
+        "c_reset_s": 100.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "IDLE_HEALTHY",
+        "action": "NO_OP",
+        "verdict": "KILL",
+        "reasons": [
+          "OVERHEAD_INEQUALITY_VIOLATED"
+        ],
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 100.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.03850714071599863,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": false,
+        "overhead_exact_ok": false,
+        "overhead_feasible": false,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "e73701e1c8e4dfe66ed57ed5ef31dd43fcbb7a8bae9beb477dac75ce94883667"
+      }
+    },
+    {
+      "name": "trim_disabled_kill",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "graph_mem_trim_enabled": false
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      },
+      "report": {
+        "state": "IDLE_HEALTHY",
+        "action": "NO_OP",
+        "verdict": "KILL",
+        "reasons": [
+          "SELF_HEALER_DISABLED_NO_MITIGATION"
+        ],
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 0.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": false,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "2c1c6dda19bdbc0fe8a6c7ded931b18cb3e2aef9811f40c5542f7097ebbec7c1"
+      }
+    },
+    {
+      "name": "emergency_overrides_cooldown",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 10.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "cooldown_remaining_s": 60.0
+      },
+      "report": {
+        "state": "DRAIN_THEN_TRIM",
+        "action": "TRIM_NOW",
+        "verdict": "COND_GO",
+        "reasons": [
+          "TRIM_DUE_NOW"
+        ],
+        "free_mib": 10.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0,
+        "min_idle_ms": 500.0,
+        "cooldown_remaining_s": 60.0,
+        "cooldown_s": 180.0,
+        "trim_enabled": true,
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "overhead_cap": 0.005,
+        "min_free_trigger_mib": 24.0,
+        "emergency_free_mib": 12.0,
+        "drift_mib_per_evict": 0.04628974609375,
+        "seconds_per_evict": 2.3353605560382276,
+        "idle_safe": true,
+        "reset_due": false,
+        "n_star_evictions": 1112,
+        "t_period_s": 2596.920938314509,
+        "overhead_frac": 0.0019253570357999315,
+        "overhead_compact_rhs": 13.39,
+        "overhead_compact_ok": true,
+        "overhead_exact_ok": true,
+        "overhead_feasible": true,
+        "global_cap_reference": 64,
+        "global_cap_requested": null,
+        "global_cap_reduction": false,
+        "cap_delay_factor": 1.0,
+        "cap_capacity_tax_pct": 0.0,
+        "zero_mid_decode_stall_ok": true,
+        "audit_sha256": "6c4b2c282978d5d2b171a68f237bf6c6cfe8a0f824bbf8f378f02744f3006f9b"
+      }
+    }
+  ],
+  "c18_error_cases": [
+    {
+      "name": "missing_c_reset_s",
+      "ok": false,
+      "error_type": "InvalidInputError",
+      "config": {
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      }
+    },
+    {
+      "name": "bad_band",
+      "ok": false,
+      "error_type": "InvalidInputError",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 0.0,
+        "f_floor_mib": 10.0
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      }
+    },
+    {
+      "name": "emerg_ge_trig",
+      "ok": false,
+      "error_type": "InvalidInputError",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0,
+        "emergency_free_mib": 30.0,
+        "min_free_trigger_mib": 24.0
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      }
+    },
+    {
+      "name": "missing_telemetry",
+      "ok": false,
+      "error_type": "InvalidInputError",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 51.5,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 40.0,
+        "evictions_since_reset": 10,
+        "active_decode_slots": 0
+      }
+    },
+    {
+      "name": "bad_n_star",
+      "ok": false,
+      "error_type": "InvalidInputError",
+      "config": {
+        "c_reset_s": 5.0,
+        "f_clean_mib": 0.01,
+        "f_floor_mib": 0.0
+      },
+      "telemetry": {
+        "free_mib": 0.0,
+        "evictions_since_reset": 0,
+        "active_decode_slots": 0,
+        "idle_gap_ms": 0.0
+      }
+    }
+  ],
+  "c18_analytical_bounds": {
+    "eta_trim_gate": 0.853,
+    "eta_trim_min_pct": 85.3,
+    "r_evict_default": 4.0,
+    "r_evict_conservative": 1.0,
+    "f_clean_mib": 51.5,
+    "drift_mib_per_min": 0.9725,
+    "horizon_min": 1440.0,
+    "trim_overhead_gate": 0.005,
+    "evict_per_min": 25.69,
+    "kib_per_evict": 38.76,
+    "cliff_no_trim_min": 52.956298200514134,
+    "cliff_4x_min": 211.82519280205653,
+    "cliff_4x_rounded_min": 212
+  },
+  "c18_cliff_gate_ref": {
+    "verdict": "COND_GO",
+    "reason": "W138_COND_GO_PENDING_24H_HARDWARE_SOAK_N76_INV16",
+    "cliff_min_no_trim": 211.82519280205653,
+    "residual_24h_mib": 51.46470000000001,
+    "margin_mib": 0.03529999999999234,
+    "eta_trim_required": 0.8528991716652385,
+    "effective_drift_mib_per_min": 0.243125,
+    "drift_24h_no_trim_mib": 350.1,
+    "overhead_fraction": 3.3333333333333335e-05,
+    "gates_passed": true
+  }
+}

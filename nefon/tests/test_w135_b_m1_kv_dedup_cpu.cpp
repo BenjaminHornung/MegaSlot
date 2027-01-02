@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <random>
 #include <cstdio>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -144,21 +144,94 @@ static int test_registry_and_eligibility() {
     return 0;
 }
 
+static int test_duplicate_keys_and_invalid_rows() {
+    // Duplicate physical key in root row: both positions have identical bytes for
+    // the same phys row, so either stored pos yields TVD=0. Draft must hit.
+    w135b::M1KvDedupSimPacket p;
+    p.B = 1;
+    p.row_off = {0};
+    p.slot_dk = {1};
+    p.row_k_idx = {0, 1};
+    w135b::M1KvDedupSimRow root;
+    root.indices = {10, 10, 20, 30};  // duplicate phys key 10
+    root.physical = {10, 10, 20, 30};
+    root.valid = {1, 1, 1, 1};
+    w135b::M1KvDedupSimRow draft;
+    draft.indices = {10, 20, 30, 40};
+    draft.physical = {10, 20, 30, 40};
+    draft.valid = {1, 1, 1, 1};
+    p.rows = {root, draft};
+    const auto r = w135b::simulate_m1_kv_dedup_v2(p, 42);
+    CHECK(r.packet_valid, "duplicate-key packet valid");
+    CHECK(r.output_equal, "duplicate-key output byte-identical to legacy");
+    CHECK(r.hits == 3, "duplicate-key draft hits 10,20,30");
+    CHECK(r.misses == 1, "duplicate-key draft misses 40");
+
+    // Invalid rows: invalid entries must not be fetched/written and must not
+    // affect valid-entry output equality.
+    w135b::M1KvDedupSimPacket p2;
+    p2.B = 1;
+    p2.row_off = {0};
+    p2.slot_dk = {1};
+    p2.row_k_idx = {0, 1};
+    w135b::M1KvDedupSimRow root2;
+    root2.indices = {1, 2, 3, 4};
+    root2.physical = {1, 2, 3, 4};
+    root2.valid = {1, 0, 1, 0};
+    w135b::M1KvDedupSimRow draft2;
+    draft2.indices = {1, 2, 3, 5};
+    draft2.physical = {1, 2, 3, 5};
+    draft2.valid = {1, 1, 0, 1}; // phys 2 invalid in root but valid in draft -> miss+PCIe
+    p2.rows = {root2, draft2};
+    const auto r2 = w135b::simulate_m1_kv_dedup_v2(p2, 7);
+    CHECK(r2.packet_valid, "invalid-row packet valid");
+    CHECK(r2.output_equal, "invalid-row output byte-identical to legacy");
+    CHECK(r2.hits == 1, "only phys 1 hits (phys 3 invalid in draft, phys 2 not in root hash)");
+    CHECK(r2.misses == 2, "phys 2 and 5 miss");
+
+    // Invalid packet structure fails closed.
+    w135b::M1KvDedupSimPacket bad;
+    bad.B = 1;
+    bad.row_off = {0};
+    bad.slot_dk = {1};
+    bad.row_k_idx = {0, 2}; // wrong k_idx
+    bad.rows = {root, draft};
+    const auto rb = w135b::simulate_m1_kv_dedup_v2(bad, 0);
+    CHECK(!rb.packet_valid, "bad row_k_idx fails closed");
+
+    w135b::M1KvDedupSimPacket bad2;
+    bad2.B = 1;
+    bad2.row_off = {0};
+    bad2.slot_dk = {2}; // dk extends past rows
+    bad2.row_k_idx = {0, 1};
+    bad2.rows = {root, draft};
+    const auto rb2 = w135b::simulate_m1_kv_dedup_v2(bad2, 0);
+    CHECK(!rb2.packet_valid, "bad dk fails closed");
+    return 0;
+}
+
 static int test_simulation() {
     uint64_t total_naive = 0, total_dedup = 0, total_hits = 0, total_misses = 0;
     uint64_t overlap_naive = 0, overlap_dedup = 0, overlap_hits = 0, overlap_misses = 0;
     uint64_t b4k3_naive = 0, b4k3_dedup = 0, b4k3_hits = 0, b4k3_misses = 0;
     uint64_t b4k3_overlap_naive = 0, b4k3_overlap_dedup = 0, b4k3_overlap_hits = 0, b4k3_overlap_misses = 0;
     int overlap_cases = 0, zero_overlap_cases = 0, sorted_cases = 0, unsorted_cases = 0;
+    std::set<int> seen_B;
+    std::set<int> seen_K;
     for (uint32_t seed = 0; seed < 64; ++seed) {
         const int B = 1 + static_cast<int>(seed % 4);
         const int K = static_cast<int>((seed / 4) % 4);
+        seen_B.insert(B);
+        seen_K.insert(K);
         const int overlap = (seed % 3 == 0) ? 80 + static_cast<int>((seed / 3) % 16) : 0;
         const bool sorted = (seed % 2) == 0;
         auto p = make_packet(B, K, 2048, overlap, sorted, seed);
-        const auto r = w135b::simulate_m1_kv_dedup(p, seed);
+        const auto r = w135b::simulate_m1_kv_dedup_v2(p, seed);
+        const auto legacy = w135b::simulate_m1_legacy_gather(p, seed);
         CHECK(r.packet_valid, "simulation packet valid");
-        CHECK(r.output_equal, "dedup output is byte-identical");
+        CHECK(r.output_equal, "v2 output is byte-identical to legacy gather");
+        CHECK(legacy.packet_valid, "legacy packet valid");
+        CHECK(r.naive_pcie_bytes == legacy.naive_pcie_bytes, "naive bytes match legacy");
         CHECK(r.naive_pcie_bytes == r.valid_entries * 256, "naive byte count");
         CHECK(r.dedup_pcie_bytes <= r.naive_pcie_bytes, "dedup never increases PCIe bytes");
         CHECK(r.bytes_saved() == r.hits * 256, "saved bytes equal exact hits");
@@ -197,6 +270,8 @@ static int test_simulation() {
         total_hits += r.hits;
         total_misses += r.misses;
     }
+    CHECK(seen_B.size() == 4 && *seen_B.begin() == 1 && *seen_B.rbegin() == 4, "B=1..4 covered");
+    CHECK(seen_K.size() == 4 && *seen_K.begin() == 0 && *seen_K.rbegin() == 3, "K=0..3 covered");
     CHECK(total_naive > 0, "simulation has traffic");
     CHECK(total_hits > 0, "simulation has dedup hits");
     CHECK(overlap_cases > 0 && zero_overlap_cases > 0, "both overlap regimes tested");
@@ -234,17 +309,20 @@ static int test_simulation() {
                 static_cast<unsigned long long>(total_naive - total_dedup), reduction);
 
     auto bad = make_packet(1, 1, 2049, 90, true, 999);
-    const auto br = w135b::simulate_m1_kv_dedup(bad, 999);
+    const auto br = w135b::simulate_m1_kv_dedup_v2(bad, 999);
     CHECK(!br.packet_valid, "topk>2048 fails closed in simulation");
-    CHECK(w135b::kM1KvDedupExtraVramBytes == 0, "dedup adds 0 B VRAM");
-    CHECK(w135b::kM1KvDedupHashBytes == 32768, "hash LDS is exactly 32 KiB");
-    CHECK(w135b::kM1KvDedupHashBytes <= 32768, "hash LDS fits gfx1100 cap");
     return 0;
 }
 
 int main() {
+    CHECK(w135b::kM1KvDedupV2MaxSlots == 4, "v2 max slots is 4");
+    CHECK(w135b::kM1KvDedupV2HashBytes == 131072, "v2 hash table is 128 KiB (4*4096*8)");
+    CHECK(w135b::kM1KvDedupV2LdsBytes == 0, "v2 uses 0 B LDS");
+    CHECK(w135b::kM1KvDedupV2ArenaExtraBytes == 0, "v2 adds 0 B arena VRAM");
+    CHECK(w135b::kM1KvDedupHashBytes == 32768, "per-slot hash is 32 KiB");
     if (test_hash_table() != 0) return 1;
     if (test_registry_and_eligibility() != 0) return 1;
+    if (test_duplicate_keys_and_invalid_rows() != 0) return 1;
     if (test_simulation() != 0) return 1;
     std::printf("test_w135_b_m1_kv_dedup_cpu: PASS\n");
     return 0;
