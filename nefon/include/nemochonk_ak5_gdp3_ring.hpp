@@ -17,14 +17,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cassert>
 
 namespace hf::nemochonk::ak5 {
 
 inline constexpr bool    kDefaultEnabled             = false;
 inline constexpr int     kRingSlots                  = 4;
-inline constexpr int     kMinInterval                = 256;
+inline constexpr int     kMinInterval                = 256;   // legacy floor (preserved)
 inline constexpr int     kMaxInterval                = 4096;
 inline constexpr int     kDefaultInterval            = 1024;
+inline constexpr int     kShortSpanIntervalOff      = 0;     // NEFON_AK5_SHORT_SPAN_INTERVAL default (OFF)
+inline constexpr int     kShortSpanIntervalMin      = 8;     // opt-in floor
+inline constexpr int     kShortSpanIntervalMax      = 64;    // opt-in ceiling (recommended 12)
+inline constexpr int     kShortSpanIntervalRecommended = 12;
 inline constexpr size_t  kCoreV75sSsmBytes           = 25165824ULL; // 32 * 24 * 64 * 128 * 4
 inline constexpr size_t  kCoreV75sConvBytes          = 6488064ULL;  // 32 * 16896 * 3 * 4
 inline constexpr size_t  kCoreV75sTotalStateBytes    = kCoreV75sSsmBytes + kCoreV75sConvBytes;
@@ -62,12 +67,73 @@ inline uint64_t hash_prefix_full(const int64_t* tokens, int32_t len) noexcept {
 
 struct Ak5Config {
     bool enabled  = kDefaultEnabled;
-    int  interval = kDefaultInterval;
+    int  interval = kDefaultInterval;          // legacy interval (clamped [256,4096])
+    int  short_span_interval = kShortSpanIntervalOff; // 0 = OFF (legacy), [8,64] opt-in
+
+    // Effective snapshot interval: short-span opt-in wins when enabled, else legacy.
+    // Preserves exact legacy default (interval=1024, short_span_interval=0 -> 1024).
+    int effective_interval() const noexcept {
+        if (short_span_interval > 0) {
+            return std::clamp(short_span_interval, kShortSpanIntervalMin, kShortSpanIntervalMax);
+        }
+        return std::clamp(interval, kMinInterval, kMaxInterval);
+    }
 
     Ak5Config sanitized() const noexcept {
         Ak5Config c = *this;
         c.interval = std::clamp(c.interval, kMinInterval, kMaxInterval);
+        if (c.short_span_interval > 0) {
+            c.short_span_interval =
+                std::clamp(c.short_span_interval, kShortSpanIntervalMin, kShortSpanIntervalMax);
+        } else {
+            c.short_span_interval = kShortSpanIntervalOff;
+        }
         return c;
+    }
+};
+
+// [SIM] Integer proof: for any rewind window [a, a+s), a>=1, a snapshot grid point k*I
+// is guaranteed to land inside iff I <= s. I=256,s=12 => false (miss). I=12,s=12 => true.
+inline constexpr bool snapshot_coverage_guaranteed(int interval, int span) noexcept {
+    return interval > 0 && span > 0 && interval <= span;
+}
+
+// Wave-133-C Alarm/AK5 short-span rewind certificate (0 B XTX VRAM, host-only).
+// token_bound = t_max + max_rewinds * max_span (240+3*64 = 432).
+// Φ(pos,r) = (t_max-pos) + r*(max_span+1) with runtime ΔΦ <= -1 termination guard.
+struct AlarmRewindConfig {
+    int min_forward_progress = 12; // M=12 verify blocks (shipped 16 > 12 blocked every 2nd block)
+    int t_max       = 240;
+    int max_rewinds = 3;
+    int max_span    = 64;
+
+    constexpr int token_bound() const noexcept {
+        return t_max + max_rewinds * max_span;
+    }
+
+    // Φ(pos, r) = (t_max - pos) + r * (max_span + 1)
+    constexpr int64_t phi(int pos, int rem_rewinds) const noexcept {
+        return static_cast<int64_t>(t_max - pos)
+             + static_cast<int64_t>(rem_rewinds) * static_cast<int64_t>(max_span + 1);
+    }
+
+    // Runtime termination guard: returns true iff ΔΦ <= -1 (strict descent).
+    // Caller MUST refuse the step when this returns false.
+    bool phi_descent_guard(int pos_before, int rewinds_before,
+                           int pos_after, int rewinds_after) const noexcept {
+        const int64_t before = phi(pos_before, rewinds_before);
+        const int64_t after  = phi(pos_after, rewinds_after);
+        const int64_t delta  = after - before;
+        // Runtime guard: ΔΦ <= -1 on every accepted step.
+        if (!(delta <= -1)) {
+            assert(false && "AK5 AlarmRewind Φ must strictly descend (delta_phi <= -1)");
+            return false;
+        }
+        return true;
+    }
+
+    constexpr bool within_token_bound(int emitted_tokens) const noexcept {
+        return emitted_tokens <= token_bound();
     }
 };
 
@@ -127,7 +193,10 @@ public:
     }
 
     void set_interval(int interval) noexcept {
-        interval_ = std::clamp(interval, kMinInterval, kMaxInterval);
+        // Accept [8,4096] so short-span opt-in (NEFON_AK5_SHORT_SPAN_INTERVAL, [8,64])
+        // can program the ring; legacy callers pass sanitized Ak5Config::interval (>=256).
+        // Legacy default (1024) is unchanged.
+        interval_ = std::clamp(interval, kShortSpanIntervalMin, kMaxInterval);
     }
 
     int interval() const noexcept { return interval_; }

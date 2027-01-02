@@ -3039,6 +3039,11 @@ public:
     int b4_spill_graph_cache_cap() const noexcept {
         return static_cast<int>(batch_verify_graph_cache_[0].size());
     }
+    bool w133e_b4_graph_collapse_slot_mask_enabled() const noexcept { return b4_graph_collapse_slot_mask_; }
+    bool w133e_b4_pkt_bans_unified_enabled() const noexcept { return b4_pkt_bans_unified_; }
+    int  w133e_b4_graph_global_cap() const noexcept { return b4_graph_global_cap_; }
+    uint64_t b4_spill_graph_slot_mask_collapsed() const noexcept { return b4_spill_graph_slot_mask_collapsed_.load(std::memory_order_relaxed); }
+    uint64_t b4_spill_graph_global_evictions() const noexcept { return b4_spill_graph_global_evictions_.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_rejects() const noexcept { return w123_b4_spill_graph_stats_.rejects.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_destroy_calls() const noexcept { return w123_b4_spill_graph_stats_.destroy_calls.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_destroy_skipped() const noexcept { return w123_b4_spill_graph_stats_.destroy_skipped.load(std::memory_order_relaxed); }
@@ -5497,6 +5502,9 @@ private:
     bool b4_sb_short256_ = false, b4_sb_dual_fuse_ = false;
     bool                  b4_sb_per_row_decensor_enabled_ = false; // Wave-125 C: NEFON_B4_SB_PER_ROW_DECENSOR (default OFF)
     bool                  b4_spill_graph_churn_fix_ = false;       // Wave-125 C: NEFON_B4_SPILL_GRAPH_CHURN_FIX (default OFF)
+    bool                  b4_graph_collapse_slot_mask_ = false;    // Wave-133E: NEFON_B4_GRAPH_COLLAPSE_SLOT_MASK (default OFF)
+    int                   b4_graph_global_cap_ = 0;                // Wave-133E: NEFON_B4_GRAPH_GLOBAL_CAP (0=disabled)
+    bool                  b4_pkt_bans_unified_ = false;            // Wave-133E: NEFON_B4_PKT_BANS_UNIFIED (default OFF)
     hf::nemochonk::w123::B4SpillGraphInvalidateReason pending_b4_spill_inv_reason_ =
         hf::nemochonk::w123::B4SpillGraphInvalidateReason::Mandatory;
     hf::nemochonk::w123::B4SpillGraphInvariant w123_b4_spill_graph_captured_inv_{};
@@ -6522,6 +6530,8 @@ private:
     std::vector<std::array<BatchMtpDraftGraphEntry, BATCH_MTP_GRAPH_CACHE_SLOTS>> batch_mtp_draft_graph_cache_{MAX_BATCH_SLOTS + 1};
     std::vector<std::vector<BatchVerifyGraphEntry>> batch_verify_graph_cache_{MAX_BATCH_SLOTS + 1};
     std::atomic<uint64_t> b4_verify_evictions_{0}, b4_verify_live_{0};
+    std::atomic<uint64_t> b4_spill_graph_slot_mask_collapsed_{0};  // Wave-133E
+    std::atomic<uint64_t> b4_spill_graph_global_evictions_{0};     // Wave-133E
     uint64_t batch_mtp_graph_clock_ = 0;
     // Wave-123 F: bumped by destroy_batch_graphs() (reached via destroy_m1_graphs on spill / rearm, and by
     // reset_sequence_impl / set_mtp_graphs_enabled / init_impl / set_mask_reserved_992_995) and baked into

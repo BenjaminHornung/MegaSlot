@@ -33,6 +33,7 @@
 #include "nemochonk_longctx_4m_controller.hpp"
 #include "settings_registry.hpp"
 #include "nemochonk_w131_b_scheduling.hpp"
+#include "nemochonk_w133_e_graph_vram_collapse.hpp"
 #include "nefon_platform.hpp"
 #include "nemochonk_session_delta.hpp"
 #include "nemochonk_gdp_gate_strider.hpp"
@@ -10225,10 +10226,16 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     b4_sb_dual_fuse_ = resolve_bool_env("NEFON_B4_SB_DUAL_FUSE_OUT", false);
     b4_sb_per_row_decensor_enabled_ = resolve_bool_env("NEFON_B4_SB_PER_ROW_DECENSOR", false);
     b4_spill_graph_churn_fix_ = resolve_bool_env(hf::nemochonk::w123::kB4SpillGraphChurnFixEnv, false);
+    b4_graph_collapse_slot_mask_ = resolve_bool_env("NEFON_B4_GRAPH_COLLAPSE_SLOT_MASK", false);
+    b4_graph_global_cap_ = hf::nemochonk::w133e::clamp_b4_graph_global_cap(
+        resolve_int_env("NEFON_B4_GRAPH_GLOBAL_CAP", 0));
+    b4_pkt_bans_unified_ = resolve_bool_env("NEFON_B4_PKT_BANS_UNIFIED", false);
     w123_b4_spill_graph_captured_inv_ = {};
     w123_b4_spill_graph_stats_.reset();
     b4_verify_evictions_ = 0;
     b4_verify_live_ = 0;
+    b4_spill_graph_slot_mask_collapsed_ = 0;
+    b4_spill_graph_global_evictions_ = 0;
     const int graph_cache_cap = resolve_int_env("NEFON_B4_GRAPH_CACHE_CAP", 0);
     const int verify_slots = graph_cache_cap > 0
         ? hf::nemochonk::w131b::graph_cache_slots(graph_cache_cap)
@@ -40020,6 +40027,29 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     if (all_mtp_fit) {
         dirty_kv_write(0, 0, mtp_prefix_len, std::min(mtp_kv_cap_ - mtp_prefix_len, max_batch_slots_ * mtp_slot_cap_eff));
     }
+    // Wave-133E flag #3 (NEFON_B4_PKT_BANS_UNIFIED, default OFF): route shared scalar bans
+    // through pkt row bans so verify graph keys do not bake ban_a/ban_b when no captured
+    // kernel takes them as host scalar args. Fail-closed on fused argmax, unsampled argmax,
+    // has_user_bias, or batch_ingraph_nowait (static bias kernels bake ban host scalars).
+    if (M > 0 && M <= 16 &&
+        hf::nemochonk::w133e::can_unify_shared_bans_for_graph_key(
+            b4_pkt_bans_unified_, sampled, bv_fused_argmax, has_user_bias,
+            batch_ingraph_nowait, b4_pkt_row_bans_used,
+            (h_b4_row_sample_params_ != nullptr && d_b4_row_sample_params_ != nullptr),
+            do_lp, d_batch_ban_saved_ != nullptr)) {
+        for (int m = 0; m < M; ++m) {
+            h_b4_row_sample_params_[m] = {};
+            h_b4_row_sample_params_[m].ban_a = ban_a;
+            h_b4_row_sample_params_[m].ban_b = ban_b;
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_b4_row_sample_params_, h_b4_row_sample_params_,
+            size_t(M) * sizeof(w128b::B4RowSampleParam),
+            cudaMemcpyHostToDevice, stream_));
+        b4_pkt_row_bans_used = true;
+        ban_a = -1;
+        ban_b = -1;
+    }
     if (can_graph || prefix_only) {
         if (can_graph && sampled && !sampler_scratch_warm_) {
             // The first sampler call allocates and clears its scratch, which must not happen during capture.
@@ -40129,6 +40159,12 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         if (collapsed) {
             key.slot_perm_key = collapsed;
             b4_pkt_indexer_perm_collapsed_.fetch_add(1, std::memory_order_relaxed);
+            if (hf::nemochonk::w133e::should_count_slot_mask_collapse(
+                    b4_graph_collapse_slot_mask_, collapsed, key.w123.active_slot_mask)) {
+                b4_spill_graph_slot_mask_collapsed_.fetch_add(1, std::memory_order_relaxed);
+            }
+            key.w123.active_slot_mask = hf::nemochonk::w133e::collapse_spilled_verify_slot_mask(
+                b4_graph_collapse_slot_mask_, collapsed, key.w123.active_slot_mask);
         } else if (disjoint_slot_mode) {
             key.slot_perm_key = w78_t3a::pack_disjoint_slot_perm_key(
                 h_batch_pkt_->gdp_slots, h_batch_pkt_->row_lens, M);
@@ -40158,6 +40194,20 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             }
         }
         if (!entry.exec) {
+            // Wave-133E: global spilled verify graph cap (default OFF). Evict globally-LRU spilled
+            // entries across batch_verify_graph_cache_[1..MAX_BATCH_SLOTS] before capturing a new one.
+            if (key.w123.tier_spilled && b4_graph_global_cap_ > 0) {
+                const int gev = hf::nemochonk::w133e::evict_global_lru_spilled_verify_graphs_to_fit(
+                    batch_verify_graph_cache_, MAX_BATCH_SLOTS,
+                    static_cast<int>(b4_verify_live_.load(std::memory_order_relaxed)),
+                    b4_graph_global_cap_,
+                    [](auto exec) { (void)cudaGraphExecDestroy(exec); });
+                if (gev > 0) {
+                    b4_verify_evictions_.fetch_add(static_cast<uint64_t>(gev), std::memory_order_relaxed);
+                    b4_verify_live_.fetch_sub(static_cast<uint64_t>(gev), std::memory_order_relaxed);
+                    b4_spill_graph_global_evictions_.fetch_add(static_cast<uint64_t>(gev), std::memory_order_relaxed);
+                }
+            }
             const auto gathers = b4_kv_stash_gathers_;
             const auto reuses = b4_kv_stash_reuses_;
             const auto bytes = b4_kv_stash_pcie_bytes_saved_;

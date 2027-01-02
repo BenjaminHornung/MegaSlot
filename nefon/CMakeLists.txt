@@ -2630,6 +2630,22 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w97_hsr_ak5_gdp3_cpu COMMAND test_w97_hsr_ak5_gdp3_cpu)
 
+    # CPU-only: Wave-133-C Monotone Prefix Oracles (JSON-DFA + Lexed-Lean4-DFA) + AK5 short-span rewind (0 B VRAM).
+    add_executable(test_w133_c_ak5_monotone_oracle_cpu tests/test_w133_c_ak5_monotone_oracle_cpu.cpp)
+    target_include_directories(test_w133_c_ak5_monotone_oracle_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w133_c_ak5_monotone_oracle_cpu PRIVATE cxx_std_20)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w133_c_ak5_monotone_oracle_cpu PRIVATE ${HIP_INCLUDE_DIRS})
+    endif()
+    if(NOT MSVC)
+        target_compile_options(test_w133_c_ak5_monotone_oracle_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_w133_c_ak5_monotone_oracle_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w133_c_ak5_monotone_oracle_cpu COMMAND test_w133_c_ak5_monotone_oracle_cpu)
+
     # CPU-only: Wave-98 T1 Outer HSR Macro-Draft/Verify Loop + Dual-CCD 96 MiB 3D V-Cache Co-Indexer.
     add_executable(test_w98_hsr_outer_loop_dualccd_coindex_cpu tests/test_w98_hsr_outer_loop_dualccd_coindex_cpu.cpp)
     target_link_libraries(test_w98_hsr_outer_loop_dualccd_coindex_cpu PRIVATE Threads::Threads)
@@ -3174,6 +3190,16 @@ if(BUILD_TESTING)
         target_link_options(test_w132_a_per_row_lora_and_hits_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w132_a_per_row_lora_and_hits_cpu COMMAND test_w132_a_per_row_lora_and_hits_cpu)
 
+        add_executable(test_w133_e_graph_vram_collapse_cpu tests/test_w133_e_graph_vram_collapse_cpu.cpp)
+        target_include_directories(test_w133_e_graph_vram_collapse_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w133_e_graph_vram_collapse_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w133_e_graph_vram_collapse_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w133_e_graph_vram_collapse_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w133_e_graph_vram_collapse_cpu COMMAND test_w133_e_graph_vram_collapse_cpu)
+
         add_executable(test_w132_b_b4_specsplice_k4_cpu tests/test_w132_b_b4_specsplice_k4_cpu.cpp)
         target_include_directories(test_w132_b_b4_specsplice_k4_cpu PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
@@ -3193,6 +3219,20 @@ if(BUILD_TESTING)
         set_tests_properties(test_w132_b_runner_off PROPERTIES ENVIRONMENT "NEFON_B4_SPECSPLICE_K4=0")
         add_test(NAME test_w132_b_runner_on COMMAND test_w86_b4_batch_turbo_cpu on)
         set_tests_properties(test_w132_b_runner_on PROPERTIES ENVIRONMENT "NEFON_B4_SPECSPLICE_K4=1")
+
+        add_executable(test_w133_d_pca16_lmhead_selfcost_cpu tests/test_w133_d_pca16_lmhead_selfcost_cpu.cpp)
+        target_include_directories(test_w133_d_pca16_lmhead_selfcost_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        if(NEFON_USE_HIP)
+            target_include_directories(test_w133_d_pca16_lmhead_selfcost_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+            target_compile_definitions(test_w133_d_pca16_lmhead_selfcost_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        endif()
+        target_compile_features(test_w133_d_pca16_lmhead_selfcost_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w133_d_pca16_lmhead_selfcost_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w133_d_pca16_lmhead_selfcost_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w133_d_pca16_lmhead_selfcost_cpu COMMAND test_w133_d_pca16_lmhead_selfcost_cpu)
 
         add_executable(test_w131_b_graphcap_solo_starvation_cpu
             tests/test_w131_b_graphcap_solo_starvation_cpu.cpp)
@@ -3234,6 +3274,13 @@ if(BUILD_TESTING)
         target_link_options(test_w130_a_dense_gdp_lmhead_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w130_a_dense_gdp_lmhead_cpu COMMAND test_w130_a_dense_gdp_lmhead_cpu)
 
+        add_executable(test_w133_a_w86_multi_m12_cpu tests/test_w133_a_w86_multi_m12_cpu.cpp)
+        target_include_directories(test_w133_a_w86_multi_m12_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w133_a_w86_multi_m12_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w133_a_w86_multi_m12_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w133_a_w86_multi_m12_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w133_a_w86_multi_m12_cpu COMMAND test_w133_a_w86_multi_m12_cpu)
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)
         target_include_directories(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE

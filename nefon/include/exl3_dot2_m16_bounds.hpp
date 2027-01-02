@@ -65,6 +65,16 @@ inline constexpr int kMcap12 = 12;
 inline constexpr int kMcap12MinM = 9;
 inline constexpr int kMcap12MaxM = 12;
 
+[[nodiscard]] constexpr int wide_w86_mcap(int M, int mode, bool enabled) noexcept {
+    if (!enabled || mode <= 0 || M < 7 || M > 16) return 0;
+    return M <= 8 ? 8 : M <= 12 ? 12 : 16;
+}
+
+// Wide layout in dwords: [kt][row pair][tid_in_g][row parity][half2 index].
+[[nodiscard]] constexpr int wide_w86_offset(int tid, int row) noexcept {
+    return (row / 2) * 16 + tid * 4 + (row & 1) * 2;
+}
+
 [[nodiscard]] constexpr bool mcap12_band(int M) noexcept {
     return M >= kMcap12MinM && M <= kMcap12MaxM;
 }

@@ -1273,8 +1273,9 @@ void exl3_multi_splitk_f32_lds_kernel(
                                 FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
                   "W85_PIPE requires !OPT1, !BIASFREE_4B, NW_CTA=8, BITS in {4,5,8}, FUSED_REDUCE, HIP_M_CAP in 2..6");
     static_assert(!W86_OPT || (!W85_PIPE && !BIASFREE_4B && !OPT1 && NW_CTA == 8 && !M_EQ_1 && !PREROT_IN && BITS == 4 &&
-                               FUSED_REDUCE && HIP_M_CAP >= 2 && HIP_M_CAP <= 6),
-                  "W86_OPT requires !W85_PIPE, !BIASFREE_4B, !OPT1, NW_CTA=8, !PREROT_IN, BITS=4, FUSED_REDUCE, HIP_M_CAP in 2..6");
+                               FUSED_REDUCE && HIP_M_CAP >= 2 &&
+                               (HIP_M_CAP <= 6 || HIP_M_CAP == 8 || HIP_M_CAP == 12 || HIP_M_CAP == 16)),
+                  "Invalid W86_OPT specialization");
     constexpr int BF_M = BIASFREE_4B ? HIP_M_CAP : 1;
     constexpr int SWIZ_M = (HIP_M_CAP == 3) ? 4 : ((HIP_M_CAP == 5) ? 6 : HIP_M_CAP);
     constexpr int W86_STRIDE_U32 = 4 * SWIZ_M * 2 + 4;
@@ -1347,6 +1348,15 @@ void exl3_multi_splitk_f32_lds_kernel(
         w86_step_b = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(kt_stride_u32 * sizeof(uint32_t)));
         w86_npre = (w86_n_kt >= W86_BT) ? W86_BT : ((w86_n_kt > 0) ? 1 : 0);
 #endif
+        if constexpr (HIP_M_CAP >= 8) {
+            // Vector reads span entire row pairs, including the inactive tail.
+            for (int row = M; row < HIP_M_CAP; ++row) {
+                for (int i = threadIdx.x; i < n_kt_slice * 4; i += 256) {
+                    const int off = (i / 4) * W86_STRIDE_U32 + hf::exl3_dot2_m16::wide_w86_offset(i & 3, row);
+                    *reinterpret_cast<uint2*>(s_swiz + off) = make_uint2(0, 0);
+                }
+            }
+        }
         if (m < M) {
             int g_col = ((kb_start + lkb) << 7) + col_off;
             float4 cur_xf = *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m) * K + g_col);
@@ -1398,9 +1408,9 @@ void exl3_multi_splitk_f32_lds_kernel(
                 const half2 o1 = __floats2half2_rn(v2, v3);
                 const int kt_loc = (lkb << 3) + kt_in_kb;
                 const size_t base0 = static_cast<size_t>(kt_loc) * W86_STRIDE_U32 +
-                                     static_cast<size_t>(t0 * SWIZ_M + m) * 2u + static_cast<size_t>(h);
+                    static_cast<size_t>(HIP_M_CAP >= 8 ? hf::exl3_dot2_m16::wide_w86_offset(t0, m) : (t0 * SWIZ_M + m) * 2) + h;
                 s_swiz[base0] = *reinterpret_cast<const uint32_t*>(&o0);
-                s_swiz[base0 + static_cast<size_t>(SWIZ_M) * 2u] = *reinterpret_cast<const uint32_t*>(&o1);
+                s_swiz[base0 + (HIP_M_CAP >= 8 ? 4 : SWIZ_M * 2)] = *reinterpret_cast<const uint32_t*>(&o1);
                 if (!has_next) break;
                 m = nm; lkb = nlkb; cur_xf = nxt_xf; cur_sv = nxt_sv;
             }
@@ -1564,6 +1574,35 @@ void exl3_multi_splitk_f32_lds_kernel(
             for (int r = 0; r < HIP_M_CAP; ++r) { rd0[r] = 0.0f; rd2[r] = 0.0f; }
             if constexpr (W86_OPT) {
                 if (n_kt_slice > 0) {
+                    if constexpr (HIP_M_CAP >= 8) {
+                        const uint32_t* cur = reinterpret_cast<const uint32_t*>(s_x) + tid_in_g * 4;
+                        auto load = [&](int dt) { return cur + dt * W86_STRIDE_U32; };
+                        auto advance = [&](int dt) { cur += dt * W86_STRIDE_U32; };
+                        auto accumulate = [&](const uint32_t* x, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+                            #pragma unroll
+                            for (int r = 0; r < HIP_M_CAP; r += 4) {
+                                // Baseline W64-CliffB chunk-4 order: load two row-pair
+                                // uint4s, then accumulate rows r..r+3 in ascending order.
+                                const uint4 v01 = *reinterpret_cast<const uint4*>(x + (r / 2) * 16);
+                                const uint4 v23 = *reinterpret_cast<const uint4*>(x + (r / 2 + 1) * 16);
+                                const uint32_t b0[4] = {v01.x, v01.z, v23.x, v23.z};
+                                const uint32_t b1[4] = {v01.y, v01.w, v23.y, v23.w};
+                                #pragma unroll
+                                for (int i = 0; i < 4; ++i) {
+                                    rd0[r + i] = dot2_f16_acc(a0, b0[i], dot2_f16_acc(a2, b1[i], rd0[r + i]));
+                                    rd2[r + i] = dot2_f16_acc(a1, b0[i], dot2_f16_acc(a3, b1[i], rd2[r + i]));
+                                }
+                            }
+                        };
+                        exl3_multi_k4_w86_pp<NT, 2>(
+#if EXL3_DEC_HAS_RAW_BUF
+                            exl3_dec_make_rsrc(tile_ptr), w86_voff_b, w86_step_b,
+#else
+                            tile_ptr, kt_stride_u32,
+#endif
+                            n_kt_slice, lane_id, w86_p0, w86_p1, w86_p2, w86_p3, w86_npre,
+                            load, accumulate, advance);
+                    } else {
                     const uint32_t* x_swiz_cur =
                         reinterpret_cast<const uint32_t*>(s_x) + static_cast<size_t>(tid_in_g) * (SWIZ_M * 2);
                     struct W86XTile { uint4 a; uint4 b; uint4 c; };
@@ -1623,6 +1662,7 @@ void exl3_multi_splitk_f32_lds_kernel(
 #endif
                         n_kt_slice, lane_id, w86_p0, w86_p1, w86_p2, w86_p3, w86_npre,
                         load_x_w86, acc_x_w86, adv_x_w86);
+                    }
                     #pragma unroll
                     for (int r = 0; r < HIP_M_CAP; ++r) {
                         if (r < M) {
@@ -1867,6 +1907,7 @@ void exl3_multi_splitk_f32_lds_kernel(
         const uint2 sv = __ldg(reinterpret_cast<const uint2*>(exl3_as_global(args.svh[p]) + local_col));
 
 #if defined(__HIP_PLATFORM_AMD__)
+        // W86 uses the baseline grouped quartets and scalar tail below.
         if constexpr (W86_OPT) {
 #if defined(__HIP_DEVICE_COMPILE__)
             const int w86_epi_wid = __builtin_amdgcn_readfirstlane(warp_id);
@@ -2769,11 +2810,17 @@ void launch_exl3_multi_linear_f32(
                 (k_blocks % k_grid) == 0 &&
                 smem_x_bf <= eff_smem_cap;
 #if defined(__HIP_PLATFORM_AMD__)
-            const size_t smem_x_w86 = exl3_w86_smem_bytes(M, slice_K);
+            static const bool wide_w86 = [] {
+                const char* s = hf::env::get("NEFON_EXL3_MULTI_W86_OPT_M12");
+                return s && std::atoi(s) == 1;
+            }();
+            const int wide_cap = hf::exl3_dot2_m16::wide_w86_mcap(M, w86_mode, wide_w86);
+            const size_t smem_x_w86 = exl3_w86_smem_bytes(wide_cap ? wide_cap : M, slice_K);
             const bool use_w86_opt =
                 (w86_mode > 0) && !use_biasfree_4b && !exl3_splitk_opt1_enabled() &&
                 fused_reduce && !launch_prerot && base_bits == 4 &&
-                use_hip_dot2 && M >= 2 && M <= 6 &&
+                use_hip_dot2 && M >= 2 && (M <= 6 || wide_cap) &&
+                (!wide_cap || smem_x_w86 <= hf::exl3_dot2_m16::kWideSplitKDynamicBytes) &&
                 (k_blocks % k_grid) == 0 &&
                 smem_x_w86 <= eff_smem_cap;
 #else
@@ -2834,8 +2881,14 @@ void launch_exl3_multi_linear_f32(
                         exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 4, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 4, k_grid, d_early_stop, done_bank);
                     } else if (M == 5) {
                         exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 5, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 5, k_grid, d_early_stop, done_bank);
-                    } else {
+                    } else if (M == 6) {
                         exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 6, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, 6, k_grid, d_early_stop, done_bank);
+                    } else if (wide_cap == 8) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 8, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
+                    } else if (wide_cap == 12) {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 12, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
+                    } else {
+                        exl3_multi_splitk_f32_lds_kernel<8, false, 4, NT, true, 16, false, false, false, false, true><<<grid_m, 256, smem_x_launch, stream>>>(x_f32, args, partials, M, k_grid, d_early_stop, done_bank);
                     }
                 };
                 if (nt) launch_w86.template operator()<true>();

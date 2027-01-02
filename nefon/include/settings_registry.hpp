@@ -1548,6 +1548,12 @@ inline const std::vector<Spec>& registry() {
                         "Wave-125 C: opt-in per-row decensor mode strengths in forward_prefill_superbatch plus 256-aligned unaligned prologue split in prefill_slot_range, eliminating decensor_mode and repeated alignment superbatch fallbacks while keeping bit-exact per-row think/base strengths (default 0)"),
         detail::mk_bool("NEFON_B4_SPILL_GRAPH_CHURN_FIX", "0",
                         "Wave-125 C: opt-in fail-closed preservation of W49A spilled B=4 verify/decode HIP graphs across hot<->spilled tier toggles when mapped backing pointers and stride are unchanged, plus merged 64K..256K spilled active_len_bucket with matched 262K scan-grid capture bound (default 0)"),
+        detail::mk_bool("NEFON_B4_GRAPH_COLLAPSE_SLOT_MASK", "0",
+                        "Wave-133E: opt-in collapse of BatchVerifyGraphKey.w123.active_slot_mask to 0 when perm_collapsed!=0 (slot IDs not baked as host scalars in captured emit_* body); reduces spilled verify graph-key fanout (default 0)"),
+        detail::mk_int("NEFON_B4_GRAPH_GLOBAL_CAP", "0", 0, 256,
+                        "Wave-133E: global live spilled-verify graph cap across batch_verify_graph_cache_[1..MAX_BATCH_SLOTS] (0=disabled/legacy per-bucket only; >0 clamped to [16,256] and LRU-evicts spilled entries globally before capture)"),
+        detail::mk_bool("NEFON_B4_PKT_BANS_UNIFIED", "0",
+                        "Wave-133E: opt-in shared-ban collapse for spilled verify graph keys by routing safe sampled non-fused-argmax no-nowait shared bans through pkt row bans (key.banned_tok/banned_tok2=-1); fail-closed when nowait_in_graph/fused-argmax/unsampled (default 0)"),
         detail::mk_bool("NEFON_PRO7_DIRECT_OUT", "1",
                         "Unpack Pro VII output directly when there is no hot prefix"),
         detail::mk_bool("NEFON_PRO7_XTX_PHASE_TIMING", "0",
@@ -1949,6 +1955,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-97 T1: opt-in AK5 4-slot pinned Host-RAM GDP3 loop-excision snapshot ring (4 x ~31.65 MiB host when ON, 0 B VRAM, 0 B RAM when OFF, default 0)"),
         detail::mk_int("NEFON_AK5_RING_INTERVAL", "1024", 256, 4096,
                        "Wave-97 T1: token interval between async D2H GDP3 snapshots into the 4-slot AK5 Host-RAM ring (256..4096, default 1024)"),
+        detail::mk_int("NEFON_AK5_SHORT_SPAN_INTERVAL", "0", 0, 64,
+                       "Wave-133-C: opt-in short-span AK5 snapshot interval for monotone-oracle rewind (0=OFF legacy 256..4096 path; when enabled clamped [8,64], recommended 12; 0 B XTX VRAM, default 0)"),
         // ---- Wave-98 T1: Dual-CCD 96 MiB 3D V-Cache Temporal-Lookahead 2M-8M CPU Co-Indexer (default 0) ----
         detail::mk_bool("NEFON_DSA_DUALCCD_VCACHE_COINDEX", "0",
                         "Wave-98 T1: opt-in 14-physical-core Dual-CCD (CCD0 {1..6} 96 MiB V-Cache prefetch <=64 MiB + CCD1 {8..15} high-clock) lock-free 0-FN AVX-512 INT4 2M-8M CPU co-indexer (0 threads when OFF, default 0)"),
@@ -2040,6 +2048,8 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_EXL3_SPLITK_OPT1", "0",
                         "Wave-81 OPT-1: opt-in M=2..4 exl3_splitk/multi_splitk 4-tile b4 s_clause 0x3 + 4-deep b5/b8 u2_double_pp + 8-warp (m, k_half) parallel split-K epilogue (default 0; keeps BIASFREE_4B=false)"),
         // ---- Wave-86 Track 1 registered runtime flag (opt-in, default 0) ----
+        detail::mk_bool("NEFON_EXL3_MULTI_W86_OPT_M12", "0",
+                        "Wave-133-A: extend MULTI_W86_OPT to fused 4-bit dot2 M=7..16 at the existing split-K grid when padded LDS fits"),
         detail::mk_int("NEFON_EXL3_MULTI_W86_OPT", "0", 0, 2,
                        "Wave-86 T1: opt-in bit-exact gfx1100 exl3_multi_splitk_f32_lds<8,*,4> optimizer (0=off, 1=4-tile PP no-sched_barrier + 16B-aligned padded swizzled s_x ds_load_b128 + div-free pipelined WHT-in + 4-tile pre0 + release-only arrive + raw_buf epilogue + SGPR constants at legacy k_grid, 2=+GDP 4-out k_grid=8 1152 CTAs 3.00 exact waves)"),
         // ---- Wave-82 P1 #3 registered runtime flag (opt-in, default 0) ----
@@ -2274,6 +2284,11 @@ inline const std::vector<Spec>& registry() {
                        "Wave-127B / N48 Contract 05 §3 Stage-0 Measurement Gate: opt-in output file path for compact binary FP16 router-logit trace capture (28x512 FP16 logits/tok; disables HIP graphs while active; empty = OFF with zero VRAM / zero file I/O / zero hot-path overhead)"),
         detail::mk_int("NEFON_N48_ROUTER_TRACE_MAX_TOKENS", "2048", 1, 1048576,
                        "Wave-127B / N48 Contract 05 §3: maximum decoded tokens to capture in NEFON_N48_ROUTER_TRACE_PATH before flushing, closing, and auto-disabling trace capture (default 2048)"),
+        // ---- Wave-133-D: CONTRACT_06 PCA-16 lm_head cert + Self-Cost E_k loop + LiveMem ZOH (default OFF, 0 B VRAM) ----
+        detail::mk_bool("NEFON_PCA16_LMHEAD_CERT", "0",
+                        "Wave-133-D / CONTRACT_06: opt-in PCA-16 TVD=0 lm_head tail certifier (subset-only hot path: hot_rows + certified pruned tail rows only, no full W@x; 34 B/row tail sketch, 131072 rows = 4,456,448 B = 4.25 MiB; row-list cap 16384 fail-closed; nucleus without sidecar_exact_z_tail fail-closed; default 0 = bit-identical)"),
+        detail::mk_bool("NEFON_SELFCOST_LOOP_EXIT", "0",
+                        "Wave-133-D / CONTRACT_06: opt-in Self-Cost E_k=||F(x_k)||_2 loop controller (0 lm_head calls, 0 B extra VRAM; trained loop only; hard k<=4; tau_ratio=0.5; early exit or divergence guard; default 0 = bit-identical)"),
     };
     return reg;
 }
