@@ -2547,6 +2547,32 @@ inline const std::vector<Spec>& registry() {
                         "Wave-148-D (V23-B1): opt-in exact Edmonds/Frank weighted matroid-intersection dual-GPU co-scheduler (Partition M1 intersect Transversal/Graphic M2; default 0 = OFF)"),
         detail::mk_bool("NEFON_B4_LOVASZ_SUBMOD_CACHE", "0",
                         "Wave-148-D (V23-B2): opt-in exact continuous Lovasz-extension submodular B=4 cache selector and projected-subgradient SFM (default 0 = OFF)"),
+        // ---- Wave-149-A (H180A / V24-B): Parseval WHT-64 NoPE-DSA Q·K^T + VALU Minimax Remez exp/SiLU (default OFF) ----
+        detail::mk_bool("NEFON_DSA_PARSEVAL_WHT64_NOPE", "0",
+                        "Wave-149-A (H180A): opt-in Parseval WHT-64 fused NoPE-DSA Q·K^T kernel using 27 B/key (2-bit Lloyd-Max + FP16 scale + 3 FP16 outliers; 4.74x compression, 7.11x VGPR reduction, strictly fail-closed on RoPE layers; default 0 = OFF)"),
+        detail::mk_bool("NEFON_VALU_REMEZ_EXP_SILU", "0",
+                        "Wave-149-A (V24-B): opt-in gfx1100 VALU minimax Remez deg 5/7 range-reduced exp(-x) (0 SFU), even Remez deg 6 SiLU(x) (5 VALU, 0 SFU), and wide-tail Pade [3/4] exp(-x) on [0,16] (default 0 = OFF)"),
+        // ---- Wave-149-B (V25-A / V25-C1 / V25-C2): Precond PDHG Allocator, Exact Rational Sturm, Per-Chip Dilworth Queues (default OFF) ----
+        detail::mk_bool("NEFON_DUALGPU_PDHG_ALLOC", "0",
+                        "Wave-149-B (V25-A): opt-in exact preconditioned Pock-Chambolle PDHG multi-scale dual-GPU allocator (O(nnz), 0 matrix inversions, Banert-2023/CP-2011 stability guard; default 0 = OFF)"),
+        detail::mk_bool("NEFON_STURM_EXACT_POLE_CERT", "0",
+                        "Wave-149-B (V25-C1): opt-in exact zero-float arbitrary-precision rational Sturm real-root and pole isolator (default 0 = OFF)"),
+        detail::mk_bool("NEFON_KFD_PERCHIP_DILWORTH_QUEUES", "0",
+                        "Wave-149-B (V25-C2): opt-in exact per-chip Dilworth DAG minimum KFD-queue decomposition via Hopcroft-Karp + Konig antichain (default 0 = OFF)"),
+        // ---- Wave-149-C (ZOOM31-1 / ZOOM31-2 / ZOOM31-3): Hodge-DEC Thrash Auditor, O(n) PAVA Calibrator, D* Lite Replanner (default OFF) ----
+        detail::mk_bool("NEFON_TIER_HODGE_THRASH_AUDIT", "0",
+                        "Wave-149-C (ZOOM31-1): opt-in exact Helmholtz-Hodge DEC simplicial flow decomposition auditor for cyclic tier-thrash recovery where div(f) is blind (default 0 = OFF)"),
+        detail::mk_bool("NEFON_SPEC_PAVA_ISOTONIC_CALIB", "0",
+                        "Wave-149-C (ZOOM31-2): opt-in zero-alloc exact O(n) weighted PAVA isotonic calibrator with KKT verifier, min_cal>=500 overfit guard, and conformal margin +delta_n (default 0 = OFF)"),
+        detail::mk_bool("NEFON_FABRIC_DSTAR_LITE_ROUTE", "0",
+                        "Wave-149-C (ZOOM31-3): opt-in exact incremental D* Lite link-spike replanner with k_m key shift and >=5% storm crossover guard falling back to scratch Dijkstra (default 0 = OFF)"),
+        // ---- Wave-149-D (V24-A / V24-C1 / V24-C2): LLL+Babai EXL3, Shapley-Folkman Allocator, Kemeny Tier Cut (default OFF) ----
+        detail::mk_bool("NEFON_EXL3_LLL_BABAI_QUANT", "0",
+                        "Wave-149-D (V24-A): opt-in exact LLL (delta=3/4) + Babai nearest-plane Hessian-skewed EXL3 lattice quantizer with Bareiss |det(U)|==1 and off-diagonal kappa gate (default 0 = OFF)"),
+        detail::mk_bool("NEFON_MOE_SHAPLEY_FOLKMAN_ALLOC", "0",
+                        "Wave-149-D (V24-C1): opt-in exact Shapley-Folkman Dantzig-Wolfe 14,336-expert allocator (d=3 budgets, Caratheodory reduction n_frac<=3; default 0 = OFF)"),
+        detail::mk_bool("NEFON_MOE_KEMENY_TIER_CUT", "0",
+                        "Wave-149-D (V24-C2): opt-in exact Perron-Frobenius / Drazin A^# directed Kemeny-minimizing cross-chip MoE tier cut (default 0 = OFF)"),
     };
     return reg;
 }

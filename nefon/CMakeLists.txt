@@ -240,6 +240,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_lastkv_device.cu
         csrc/nemochonk/nemochonk_w146_d_kernels.cu
         csrc/nemochonk/nemochonk_w147_b_kernels.cu
+        csrc/nemochonk/nemochonk_w149_a_kernels.cu
         PROPERTIES
             LANGUAGE HIP
     )
@@ -281,7 +282,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         csrc/nemochonk/nemochonk_lastkv_device.cu
         csrc/nemochonk/nemochonk_w146_d_kernels.cu
-        csrc/nemochonk/nemochonk_w147_b_kernels.cu)
+        csrc/nemochonk/nemochonk_w147_b_kernels.cu
+        csrc/nemochonk/nemochonk_w149_a_kernels.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC
@@ -4303,6 +4305,54 @@ if(BUILD_TESTING)
         -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
     target_link_options(test_w148_d_snf_matroid_lovasz_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w148_d_snf_matroid_lovasz_cpu COMMAND test_w148_d_snf_matroid_lovasz_cpu)
+
+    # CPU-only: Wave-149-A H180A Parseval WHT-64 NoPE-DSA Q·K^T + V24-B Remez deg 5/7 exp, even deg 6 SiLU & Pade [3/4].
+    add_executable(test_w149_a_parseval_wht_and_remez_cpu tests/test_w149_a_parseval_wht_and_remez_cpu.cpp)
+    target_include_directories(test_w149_a_parseval_wht_and_remez_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w149_a_parseval_wht_and_remez_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w149_a_parseval_wht_and_remez_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w149_a_parseval_wht_and_remez_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w149_a_parseval_wht_and_remez_cpu COMMAND test_w149_a_parseval_wht_and_remez_cpu)
+
+    # CPU-only: Wave-149-B V25-A preconditioned Pock-Chambolle PDHG + V25-C1 zero-float rational Sturm + V25-C2 per-chip Dilworth DAG queues.
+    add_executable(test_w149_b_pdhg_sturm_dilworth_cpu tests/test_w149_b_pdhg_sturm_dilworth_cpu.cpp)
+    target_include_directories(test_w149_b_pdhg_sturm_dilworth_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w149_b_pdhg_sturm_dilworth_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w149_b_pdhg_sturm_dilworth_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w149_b_pdhg_sturm_dilworth_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w149_b_pdhg_sturm_dilworth_cpu COMMAND test_w149_b_pdhg_sturm_dilworth_cpu)
+
+    # CPU-only: Wave-149-C ZOOM31-1 Hodge-DEC thrash auditor + ZOOM31-2 O(n) PAVA calibrator + ZOOM31-3 D* Lite replanner & storm guard.
+    add_executable(test_w149_c_hodge_pava_dstar_cpu tests/test_w149_c_hodge_pava_dstar_cpu.cpp)
+    target_include_directories(test_w149_c_hodge_pava_dstar_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w149_c_hodge_pava_dstar_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w149_c_hodge_pava_dstar_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w149_c_hodge_pava_dstar_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w149_c_hodge_pava_dstar_cpu COMMAND test_w149_c_hodge_pava_dstar_cpu)
+
+    # CPU-only: Wave-149-D V24-A LLL+Babai EXL3 quantizer + V24-C1 Shapley-Folkman 14,336-expert allocator + V24-C2 Drazin/Kemeny tier cut.
+    add_executable(test_w149_d_lll_shapley_kemeny_cpu tests/test_w149_d_lll_shapley_kemeny_cpu.cpp)
+    target_include_directories(test_w149_d_lll_shapley_kemeny_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w149_d_lll_shapley_kemeny_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w149_d_lll_shapley_kemeny_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w149_d_lll_shapley_kemeny_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w149_d_lll_shapley_kemeny_cpu COMMAND test_w149_d_lll_shapley_kemeny_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)
