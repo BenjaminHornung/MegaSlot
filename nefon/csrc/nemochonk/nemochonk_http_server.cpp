@@ -14351,26 +14351,28 @@ void NemoChonkHttpServer::run() {
         const auto& cfg = engine_.config();
         const int width = cfg.max_moe_num_experts();
         std::vector<uint32_t> hits;
+        bool is_snapshot = false;
         if (engine_.expert_hits_enabled()) {
-            auto lease = turn_gate_.acquire_for(RequestPriority::High, nullptr, 250);
-            if (!lease) {
-                res.status = 409;
-                res.set_content(R"({"error":"Engine busy"})", "application/json");
-                return;
+            auto lease = turn_gate_.acquire_for(RequestPriority::High, nullptr, 15);
+            if (lease) {
+                if (cudaSetDevice(cfg_.device_id) != cudaSuccess) {
+                    res.status = 500;
+                    res.set_content(R"({"error":"Device unavailable"})", "application/json");
+                    return;
+                }
+                hits = engine_.expert_hits();
+            } else {
+                hits = engine_.expert_hits_snapshot();
+                is_snapshot = true;
             }
-            if (cudaSetDevice(cfg_.device_id) != cudaSuccess) {
-                res.status = 500;
-                res.set_content(R"({"error":"Device unavailable"})", "application/json");
-                return;
-            }
-            hits = engine_.expert_hits();
         }
         nlohmann::json counts = nlohmann::json::array();
         for (size_t off = 0; off < hits.size(); off += width)
             counts.push_back(std::vector<uint32_t>(hits.begin() + off, hits.begin() + off + width));
         const auto summary = hf::nemochonk::w132a::summarize(hits);
         res.set_content(safe_json_dump(nlohmann::json{
-            {"enabled", engine_.expert_hits_enabled()}, {"total_layers", cfg.num_moe_layers},
+            {"enabled", engine_.expert_hits_enabled()}, {"snapshot", is_snapshot},
+            {"total_layers", cfg.num_moe_layers},
             {"experts_per_layer", width}, {"total_hits", summary.total_hits},
             {"zero_hit_experts", summary.zero_hit_experts}, {"le25_hit_experts", summary.le25_hit_experts},
             {"counts", std::move(counts)}}), "application/json");
@@ -15302,7 +15304,9 @@ void NemoChonkHttpServer::run() {
         lt.endpoint = "/v1/chat/completions";
         lt.model = model_out;
         lt.effort = eff_norm;
-        lt.active_lora = req_lora_adapter.empty() ? engine_.active_runtime_lora_name() : req_lora_adapter;
+        lt.active_lora = (engine_.per_row_lora_enabled() || b4_mixed_resident_lora_enabled_)
+            ? req_lora_adapter
+            : (req_lora_adapter.empty() ? engine_.active_runtime_lora_name() : req_lora_adapter);
         lt.prompt_preview = LiveSessionMonitor::extract_prompt_preview(messages);
         lt.incoming_tools = LiveSessionMonitor::extract_incoming_tools(render_messages);
         lt.prompt_tokens = prompt_ids.size();
@@ -16272,7 +16276,9 @@ void NemoChonkHttpServer::run() {
         lt.endpoint = "/v1/messages";
         lt.model = model_out;
         lt.effort = eff_norm;
-        lt.active_lora = req_lora_adapter.empty() ? engine_.active_runtime_lora_name() : req_lora_adapter;
+        lt.active_lora = (engine_.per_row_lora_enabled() || b4_mixed_resident_lora_enabled_)
+            ? req_lora_adapter
+            : (req_lora_adapter.empty() ? engine_.active_runtime_lora_name() : req_lora_adapter);
         lt.prompt_preview = LiveSessionMonitor::extract_prompt_preview(o_msgs);
         lt.incoming_tools = LiveSessionMonitor::extract_incoming_tools(render_o_msgs);
         lt.prompt_tokens = prompt_ids.size();

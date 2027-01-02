@@ -6440,6 +6440,15 @@ void NemoChonkEngine::release() {
         (void)cudaFree(d_expert_hit_counts_);
         d_expert_hit_counts_ = nullptr;
     }
+    if (h_expert_hit_counts_) {
+        (void)cudaFreeHost(h_expert_hit_counts_);
+        h_expert_hit_counts_ = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(expert_hits_shadow_mtx_);
+        expert_hits_shadow_.clear();
+    }
+    expert_hits_refresh_counter_ = 0;
     per_row_enabled_ = per_row_active_ = false;
     row_ranks_.clear();
     row_targets_.clear();
@@ -9974,9 +9983,17 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         : 1;
     if (resolve_bool_env("NEFON_EXPERT_HIT_COUNTERS", false) &&
         cfg_.num_moe_layers > 0 && cfg_.max_moe_num_experts() > 0) {
-        const size_t bytes = size_t(cfg_.num_moe_layers) * cfg_.max_moe_num_experts() * sizeof(uint32_t);
+        const size_t elems = size_t(cfg_.num_moe_layers) * cfg_.max_moe_num_experts();
+        const size_t bytes = elems * sizeof(uint32_t);
         HF_CUDA_CHECK(cudaMalloc(&d_expert_hit_counts_, bytes));
         HF_CUDA_CHECK(cudaMemsetAsync(d_expert_hit_counts_, 0, bytes, stream_));
+        HF_CUDA_CHECK(cudaHostAlloc(&h_expert_hit_counts_, bytes, cudaHostAllocDefault));
+        std::memset(h_expert_hit_counts_, 0, bytes);
+        {
+            std::lock_guard<std::mutex> lk(expert_hits_shadow_mtx_);
+            expert_hits_shadow_.assign(elems, 0u);
+        }
+        expert_hits_refresh_counter_ = 0;
     }
     if (max_batch_slots_ > 1) {
         gdp_ring_slots_ = std::max(gdp_ring_slots_, max_batch_slots_);
@@ -19018,13 +19035,26 @@ void NemoChonkEngine::count_experts(int layer, const int32_t* ids, int n) const 
         ids, n, width, d_expert_hit_counts_ + size_t(layer) * width);
 }
 
+void NemoChonkEngine::publish_expert_hits_shadow(const uint32_t* src, size_t n) const {
+    if (!src || n == 0) return;
+    std::lock_guard<std::mutex> lk(expert_hits_shadow_mtx_);
+    expert_hits_shadow_.assign(src, src + n);
+}
+
 std::vector<uint32_t> NemoChonkEngine::expert_hits() const {
     if (!d_expert_hit_counts_) return {};
     std::vector<uint32_t> out(size_t(cfg_.num_moe_layers) * cfg_.max_moe_num_experts());
     HF_CUDA_CHECK(cudaMemcpyAsync(out.data(), d_expert_hit_counts_, out.size() * sizeof(uint32_t),
                                   cudaMemcpyDeviceToHost, stream_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    publish_expert_hits_shadow(out.data(), out.size());
     return out;
+}
+
+std::vector<uint32_t> NemoChonkEngine::expert_hits_snapshot() const {
+    if (!d_expert_hit_counts_) return {};
+    std::lock_guard<std::mutex> lk(expert_hits_shadow_mtx_);
+    return expert_hits_shadow_;
 }
 
 bool NemoChonkEngine::runtime_lora_hot_resident(const std::string& name) const {
@@ -40191,7 +40221,20 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         HF_CUDA_CHECK(cudaMemcpyAsync(
             h_v_lp, v_lp, size_t(M) * sizeof(TopKLogprobRowOut), cudaMemcpyDeviceToHost, stream_));
     }
+    const bool refresh_expert_hits =
+        (d_expert_hit_counts_ && h_expert_hit_counts_ &&
+         ((++expert_hits_refresh_counter_ & 63u) == 0u));
+    if (refresh_expert_hits) {
+        const size_t eh_bytes =
+            size_t(cfg_.num_moe_layers) * cfg_.max_moe_num_experts() * sizeof(uint32_t);
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            h_expert_hit_counts_, d_expert_hit_counts_, eh_bytes, cudaMemcpyDeviceToHost, stream_));
+    }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (refresh_expert_hits) {
+        publish_expert_hits_shadow(
+            h_expert_hit_counts_, size_t(cfg_.num_moe_layers) * cfg_.max_moe_num_experts());
+    }
     // Wave-125-A: stream is drained here (never capturing) -> fold the device Box64 counters and
     // flush any deferred watermark push. Throttled, 64-byte D2H, no-op when the flag is OFF.
     w125_b4_box64_poll_dev_stats();
@@ -68225,7 +68268,7 @@ bool NemoChonkEngine::load_session(const std::string& path) {
 bool NemoChonkEngine::slot_prefix_compatible(int slot, int count) const {
     return initialized_ && !aql_state_poisoned_ && !batch_slab_mode_ && w49a_batch_disjoint_active() &&
         !lastkv_compact_active() && slot >= 0 && slot < max_batch_slots_ && slot < gdp_ring_slots_ && slot < MAX_BATCH_SLOTS &&
-        count >= PREFIX_BLOCK_TOKENS && count <= std::min(262144, batch_effective_max_slot_cap()) &&
+        count >= PREFIX_BLOCK_TOKENS && count <= batch_effective_max_slot_cap() &&
         prefix_ring_enabled_ && kv_block_payload_bytes_ && state_payload_bytes_ &&
         prefix_state_bytes_budget_ >= state_payload_bytes_ &&
         !in_guest_mode_ && !snap_saving_ && !hsr_vram_only_dsa_mode_ && !hsr_snapshot_valid_ &&

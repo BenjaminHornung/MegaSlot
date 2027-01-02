@@ -2107,6 +2107,7 @@ public:
     uint64_t unparked_lora_slots() const noexcept { return unparked_slots_.load(std::memory_order_relaxed); }
     bool expert_hits_enabled() const noexcept { return d_expert_hit_counts_ != nullptr; }
     std::vector<uint32_t> expert_hits() const;
+    std::vector<uint32_t> expert_hits_snapshot() const;
     bool runtime_lora_hot_resident(const std::string& name) const;
     // True when rows of a slot using `name` would carry LoRA at `phase` (0/1/2).
     bool runtime_lora_phase_applies(const std::string& name, int phase) const noexcept;
@@ -4695,6 +4696,11 @@ private:
         h_batch_pkt_->row_tables[row] = w132a::resolve_row(desc, phase, gate, d_slot2_tables_.data());
     }
     uint32_t* d_expert_hit_counts_ = nullptr;
+    uint32_t* h_expert_hit_counts_ = nullptr;
+    mutable std::mutex expert_hits_shadow_mtx_;
+    mutable std::vector<uint32_t> expert_hits_shadow_;
+    mutable uint32_t expert_hits_refresh_counter_ = 0;
+    void publish_expert_hits_shadow(const uint32_t* src, size_t n) const;
     void count_experts(int layer, const int32_t* ids, int n) const;
     bool has_runtime_lora_ = false;
     std::vector<std::string> runtime_lora_names_;
