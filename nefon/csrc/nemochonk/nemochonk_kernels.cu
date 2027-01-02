@@ -1,5 +1,6 @@
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_w150_a_f2_delta_f3_wideres_and_hmm_live.hpp"
+#include "nemochonk_w151_b_f1_exl3_f2_ghost_f3_full.hpp"
 #include "nemochonk_w135_b_m1_kv_dedup.hpp"
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
 #include "nemochonk_w140_a_dsa_mqa_fused_reduce.hpp"
@@ -45875,8 +45876,9 @@ __device__ __forceinline__ float w150a_silu_safe(float x) {
 // Grid:  dim3(n_heads, B)
 // Block: 256 threads (8 Wave32 warps), 0 B LDS.
 // ----------------------------------------------------------------------------
+template <bool RO_GHOST>
 __global__ __launch_bounds__(256)
-void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
+void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_impl_kernel(
     const float* __restrict__ qkv_in,
     const float* __restrict__ conv_w,
     float* __restrict__ conv_state,
@@ -45894,6 +45896,12 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
     float* __restrict__ delta_qkv_raw,
     float* __restrict__ delta_kn,
     float* __restrict__ delta_g_exp,
+    float* __restrict__ pre_conv_dst,
+    size_t pre_conv_slot_stride,
+    float* __restrict__ v4_m0_qkv_raw,
+    float* __restrict__ v4_m0_kn,
+    float* __restrict__ v4_m0_g_exp,
+    int v4_m0_max_drafts,
     int B,
     int C,
     int n_heads)
@@ -45920,6 +45928,11 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
     const size_t beta_dim = static_cast<size_t>(n_heads) * static_cast<size_t>(R);
 
     float* const c_slot = conv_state + static_cast<size_t>(slot) * conv_slot_stride;
+    float* const pre_slot = (!RO_GHOST && pre_conv_dst != nullptr)
+        ? (pre_conv_dst + static_cast<size_t>(slot) * pre_conv_slot_stride)
+        : nullptr;
+    const bool want_m0 = (!RO_GHOST) && (C > 1) && (v4_m0_kn != nullptr) &&
+                         (v4_m0_g_exp != nullptr) && (b < v4_m0_max_drafts);
 
     if (warp <= R) {
         const bool is_q = (warp == 0);
@@ -45938,6 +45951,13 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
         const float4 p0 = *reinterpret_cast<const float4*>(c_slot + conv_off);
         const float4 p1 = *reinterpret_cast<const float4*>(c_slot + conv_off + 4u);
         const float4 p2 = *reinterpret_cast<const float4*>(c_slot + conv_off + 8u);
+        if constexpr (!RO_GHOST) {
+            if (pre_slot != nullptr) {
+                *reinterpret_cast<float4*>(pre_slot + conv_off)      = p0;
+                *reinterpret_cast<float4*>(pre_slot + conv_off + 4u) = p1;
+                *reinterpret_cast<float4*>(pre_slot + conv_off + 8u) = p2;
+            }
+        }
         float4 h0 = make_float4(p0.x, p0.w, p1.z, p2.y);
         float4 h1 = make_float4(p0.y, p1.x, p1.w, p2.z);
         float4 h2 = make_float4(p0.z, p1.y, p2.x, p2.w);
@@ -45949,29 +45969,38 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
 
         for (int t = 0; t < C; ++t) {
             const size_t m = static_cast<size_t>(b * C + t);
-            const int draft_idx = (d_row_draft_idx != nullptr) ? d_row_draft_idx[m] : -1;
-            const bool emit_draft = (d_row_draft_idx != nullptr) &&
+            const int draft_idx = (!RO_GHOST && d_row_draft_idx != nullptr) ? d_row_draft_idx[m] : -1;
+            const bool emit_draft = (!RO_GHOST) && (d_row_draft_idx != nullptr) &&
                                     (draft_idx >= 0) && (draft_idx < max_draft_rows);
+            const bool emit_m0 = want_m0 && (t == 0);
             float* const dst = (is_q ? (q_f2 + m * q_dim) : (k_f2 + m * k_dim))
                                + local_base + static_cast<size_t>(lane << 2);
             const float* const src = (qkv_in != nullptr)
                 ? (qkv_in + m * qkv_stride + ch_base)
                 : dst;
             const float4 x = *reinterpret_cast<const float4*>(src);
-            if (emit_draft && delta_qkv_raw != nullptr) {
-                *reinterpret_cast<float4*>(
-                    delta_qkv_raw + static_cast<size_t>(draft_idx) * qkv_stride + ch_base) = x;
+            if constexpr (!RO_GHOST) {
+                if (emit_draft && delta_qkv_raw != nullptr) {
+                    *reinterpret_cast<float4*>(
+                        delta_qkv_raw + static_cast<size_t>(draft_idx) * qkv_stride + ch_base) = x;
+                }
+                if (emit_m0 && v4_m0_qkv_raw != nullptr) {
+                    *reinterpret_cast<float4*>(
+                        v4_m0_qkv_raw + static_cast<size_t>(b) * qkv_stride + ch_base) = x;
+                }
             }
             const float4 y = make_float4(
                 w150a_silu_safe(fmaf(cw0.x, h0.x, fmaf(cw1.x, h1.x, fmaf(cw2.x, h2.x, cw3.x * x.x)))),
                 w150a_silu_safe(fmaf(cw0.y, h0.y, fmaf(cw1.y, h1.y, fmaf(cw2.y, h2.y, cw3.y * x.y)))),
                 w150a_silu_safe(fmaf(cw0.z, h0.z, fmaf(cw1.z, h1.z, fmaf(cw2.z, h2.z, cw3.z * x.z)))),
                 w150a_silu_safe(fmaf(cw0.w, h0.w, fmaf(cw1.w, h1.w, fmaf(cw2.w, h2.w, cw3.w * x.w)))));
-            h0 = h1; h1 = h2; h2 = x;
-            if (draft_idx < 0) {
-                *reinterpret_cast<float4*>(c_slot + conv_off)      = make_float4(h0.x, h1.x, h2.x, h0.y);
-                *reinterpret_cast<float4*>(c_slot + conv_off + 4u) = make_float4(h1.y, h2.y, h0.z, h1.z);
-                *reinterpret_cast<float4*>(c_slot + conv_off + 8u) = make_float4(h2.z, h0.w, h1.w, h2.w);
+            if constexpr (!RO_GHOST) {
+                h0 = h1; h1 = h2; h2 = x;
+                if (draft_idx < 0) {
+                    *reinterpret_cast<float4*>(c_slot + conv_off)      = make_float4(h0.x, h1.x, h2.x, h0.y);
+                    *reinterpret_cast<float4*>(c_slot + conv_off + 4u) = make_float4(h1.y, h2.y, h0.z, h1.z);
+                    *reinterpret_cast<float4*>(c_slot + conv_off + 8u) = make_float4(h2.z, h0.w, h1.w, h2.w);
+                }
             }
 
             float sq = w150a_warp_sum(fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
@@ -45979,12 +46008,21 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
             if (is_q) inv *= kInvSqrtDk128;
             const float4 yn = make_float4(y.x * inv, y.y * inv, y.z * inv, y.w * inv);
             *reinterpret_cast<float4*>(dst) = yn;
-            if (emit_draft && !is_q && delta_kn != nullptr) {
-                const size_t kn_off =
-                    ((static_cast<size_t>(draft_idx) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
-                     static_cast<size_t>(R) + static_cast<size_t>(u)) * static_cast<size_t>(DK) +
-                    static_cast<size_t>(lane << 2);
-                *reinterpret_cast<float4*>(delta_kn + kn_off) = yn;
+            if constexpr (!RO_GHOST) {
+                if (emit_draft && !is_q && delta_kn != nullptr) {
+                    const size_t kn_off =
+                        ((static_cast<size_t>(draft_idx) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
+                         static_cast<size_t>(R) + static_cast<size_t>(u)) * static_cast<size_t>(DK) +
+                        static_cast<size_t>(lane << 2);
+                    *reinterpret_cast<float4*>(delta_kn + kn_off) = yn;
+                }
+                if (emit_m0 && !is_q && v4_m0_kn != nullptr) {
+                    const size_t kn_off =
+                        ((static_cast<size_t>(b) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
+                         static_cast<size_t>(R) + static_cast<size_t>(u)) * static_cast<size_t>(DK) +
+                        static_cast<size_t>(lane << 2);
+                    *reinterpret_cast<float4*>(v4_m0_kn + kn_off) = yn;
+                }
             }
         }
     } else if (warp <= 2 * R) {
@@ -45997,27 +46035,42 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
         const float4 w1 = *reinterpret_cast<const float4*>(conv_w + ch1 * 4u);
         float h0a = c_slot[ch0 * 3u],     h1a = c_slot[ch0 * 3u + 1u], h2a = c_slot[ch0 * 3u + 2u];
         float h0b = c_slot[ch1 * 3u],     h1b = c_slot[ch1 * 3u + 1u], h2b = c_slot[ch1 * 3u + 2u];
+        if constexpr (!RO_GHOST) {
+            if (pre_slot != nullptr) {
+                pre_slot[ch0 * 3u] = h0a; pre_slot[ch0 * 3u + 1u] = h1a; pre_slot[ch0 * 3u + 2u] = h2a;
+                pre_slot[ch1 * 3u] = h0b; pre_slot[ch1 * 3u + 1u] = h1b; pre_slot[ch1 * 3u + 2u] = h2b;
+            }
+        }
 
         for (int t = 0; t < C; ++t) {
             const size_t m = static_cast<size_t>(b * C + t);
-            const int draft_idx = (d_row_draft_idx != nullptr) ? d_row_draft_idx[m] : -1;
-            const bool emit_draft = (d_row_draft_idx != nullptr) &&
+            const int draft_idx = (!RO_GHOST && d_row_draft_idx != nullptr) ? d_row_draft_idx[m] : -1;
+            const bool emit_draft = (!RO_GHOST) && (d_row_draft_idx != nullptr) &&
                                     (draft_idx >= 0) && (draft_idx < max_draft_rows);
+            const bool emit_m0 = want_m0 && (t == 0);
             float* const dst0 = v_f2 + m * v_dim + local_base + static_cast<size_t>(lane);
             float* const dst1 = dst0 + 32u;
             const float xa = (qkv_in != nullptr) ? qkv_in[m * qkv_stride + ch0] : *dst0;
             const float xb = (qkv_in != nullptr) ? qkv_in[m * qkv_stride + ch1] : *dst1;
-            if (emit_draft && delta_qkv_raw != nullptr) {
-                delta_qkv_raw[static_cast<size_t>(draft_idx) * qkv_stride + ch0] = xa;
-                delta_qkv_raw[static_cast<size_t>(draft_idx) * qkv_stride + ch1] = xb;
+            if constexpr (!RO_GHOST) {
+                if (emit_draft && delta_qkv_raw != nullptr) {
+                    delta_qkv_raw[static_cast<size_t>(draft_idx) * qkv_stride + ch0] = xa;
+                    delta_qkv_raw[static_cast<size_t>(draft_idx) * qkv_stride + ch1] = xb;
+                }
+                if (emit_m0 && v4_m0_qkv_raw != nullptr) {
+                    v4_m0_qkv_raw[static_cast<size_t>(b) * qkv_stride + ch0] = xa;
+                    v4_m0_qkv_raw[static_cast<size_t>(b) * qkv_stride + ch1] = xb;
+                }
             }
             const float ya = w150a_silu_safe(fmaf(w0.x, h0a, fmaf(w0.y, h1a, fmaf(w0.z, h2a, w0.w * xa))));
             const float yb = w150a_silu_safe(fmaf(w1.x, h0b, fmaf(w1.y, h1b, fmaf(w1.z, h2b, w1.w * xb))));
-            h0a = h1a; h1a = h2a; h2a = xa;
-            h0b = h1b; h1b = h2b; h2b = xb;
-            if (draft_idx < 0) {
-                c_slot[ch0 * 3u] = h0a; c_slot[ch0 * 3u + 1u] = h1a; c_slot[ch0 * 3u + 2u] = h2a;
-                c_slot[ch1 * 3u] = h0b; c_slot[ch1 * 3u + 1u] = h1b; c_slot[ch1 * 3u + 2u] = h2b;
+            if constexpr (!RO_GHOST) {
+                h0a = h1a; h1a = h2a; h2a = xa;
+                h0b = h1b; h1b = h2b; h2b = xb;
+                if (draft_idx < 0) {
+                    c_slot[ch0 * 3u] = h0a; c_slot[ch0 * 3u + 1u] = h1a; c_slot[ch0 * 3u + 2u] = h2a;
+                    c_slot[ch1 * 3u] = h0b; c_slot[ch1 * 3u + 1u] = h1b; c_slot[ch1 * 3u + 2u] = h2b;
+                }
             }
             *dst0 = ya;
             *dst1 = yb;
@@ -46027,11 +46080,17 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
             const size_t m = static_cast<size_t>(b * C + t);
             const float gv = g_log_in[m * g_dim + static_cast<size_t>(h)];
             g_f2[m * g_dim + static_cast<size_t>(h)] = gv;
-            if (d_row_draft_idx != nullptr && delta_g_exp != nullptr) {
-                const int draft_idx = d_row_draft_idx[m];
-                if (draft_idx >= 0 && draft_idx < max_draft_rows) {
-                    const float gc = isfinite(gv) ? fminf(gv, 0.0f) : 0.0f;
-                    delta_g_exp[static_cast<size_t>(draft_idx) * g_dim + static_cast<size_t>(h)] = expf(gc);
+            if constexpr (!RO_GHOST) {
+                const float gc = isfinite(gv) ? fminf(gv, 0.0f) : 0.0f;
+                const float ge = expf(gc);
+                if (d_row_draft_idx != nullptr && delta_g_exp != nullptr) {
+                    const int draft_idx = d_row_draft_idx[m];
+                    if (draft_idx >= 0 && draft_idx < max_draft_rows) {
+                        delta_g_exp[static_cast<size_t>(draft_idx) * g_dim + static_cast<size_t>(h)] = ge;
+                    }
+                }
+                if (want_m0 && t == 0) {
+                    v4_m0_g_exp[static_cast<size_t>(b) * g_dim + static_cast<size_t>(h)] = ge;
                 }
             }
             for (int u = 0; u < R; ++u) {
@@ -46044,14 +46103,15 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel(
 
 // ----------------------------------------------------------------------------
 // Kernel 2: Chunkwise-WY GDP-H3 BS-INT16_POW2 LDS Kernel with Speculative
-//           BatchGdpDeltaOut (dv) emit + exact commit-row-only FP32 state flush.
-// Eliminates separate sync_in/sync_out global round-trips by quantizing FP32
-// ssm_state[slot] -> BS_INT16_POW2 directly inside LDS Phase 0.
+//           BatchGdpDeltaOut (dv) emit + V4 pre-state snapshot + m0_delta
+//           + full read-only ghost support (`RO_GHOST=true`: 0 state/delta
+//           mutations, exact frozen-state Householder-R backward-adjoint readout).
 // Grid:  dim3(n_heads, B)
 // Block: 256 threads (8 Wave32 warps), Static LDS: 25,536 B.
 // ----------------------------------------------------------------------------
+template <bool RO_GHOST>
 __global__ __launch_bounds__(256)
-void w150a_gdp_wy_bs_int16_delta_slot_kernel(
+void w150a_gdp_wy_bs_int16_delta_slot_impl_kernel(
     const float* __restrict__ q_f32,
     const float* __restrict__ k_f32,
     const float* __restrict__ v_f32,
@@ -46064,6 +46124,10 @@ void w150a_gdp_wy_bs_int16_delta_slot_kernel(
     int max_draft_rows,
     float* __restrict__ delta_dv,
     float* __restrict__ out_f32,
+    float* __restrict__ pre_ssm_dst,
+    size_t pre_ssm_slot_stride,
+    float* __restrict__ v4_m0_dv,
+    int v4_m0_max_drafts,
     int B,
     int C,
     int n_heads)
@@ -46097,14 +46161,25 @@ void w150a_gdp_wy_bs_int16_delta_slot_kernel(
     float* const s_h_f32 = ssm_state_slots +
         static_cast<size_t>(slot) * ssm_slot_stride +
         static_cast<size_t>(h) * static_cast<size_t>(kGdpDv * kGdpDk);
+    float* const pre_h_f32 = (!RO_GHOST && pre_ssm_dst != nullptr)
+        ? (pre_ssm_dst +
+           static_cast<size_t>(slot) * pre_ssm_slot_stride +
+           static_cast<size_t>(h) * static_cast<size_t>(kGdpDv * kGdpDk))
+        : nullptr;
 
     // Phase 0: Load FP32 ssm_state[slot, h] directly -> BS_INT16_POW2 in LDS.
+    // When !RO_GHOST && pre_h_f32 != nullptr, snapshot pre-mutation FP32 state first.
     for (int r = warp; r < kGdpDv; r += 8) {
         const float* const src = s_h_f32 + static_cast<size_t>(r) * static_cast<size_t>(kGdpDk);
         int16_t* const dst = s_state + r * kGdpDk;
         float local_max = 0.0f;
         for (int c = lane; c < kGdpDk; c += 32) {
             const float v = src[c];
+            if constexpr (!RO_GHOST) {
+                if (pre_h_f32 != nullptr) {
+                    pre_h_f32[static_cast<size_t>(r) * static_cast<size_t>(kGdpDk) + static_cast<size_t>(c)] = v;
+                }
+            }
             if (isfinite(v)) local_max = fmaxf(local_max, fabsf(v));
         }
         const float row_max = w150a_warp_max(local_max);
@@ -46129,6 +46204,87 @@ void w150a_gdp_wy_bs_int16_delta_slot_kernel(
                                    static_cast<float>(kBsInt16MaxMag));
             dst[c] = static_cast<int16_t>(static_cast<int>(qc));
         }
+    }
+
+    if constexpr (RO_GHOST) {
+        __syncthreads();
+        // Exact frozen-state Householder-R backward-adjoint readout per token t.
+        // Zero writes to ssm_state_slots, pre_ssm_dst, delta_dv, or v4_m0_dv.
+        float* const s_k_ghost = s_L_tri; // reuse 4,512 B for [R=3][DK=128] = 384 floats
+        for (int t = 0; t < C; ++t) {
+            const size_t q_off = (static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads) +
+                                  static_cast<size_t>(h)) * static_cast<size_t>(kGdpDk);
+            if (tid < kGdpDk) {
+                s_q_buf[tid] = q_f32[q_off + static_cast<size_t>(tid)];
+            }
+            for (int u = 0; u < kGdpRank; ++u) {
+                if (tid < kGdpDk) {
+                    const size_t k_off = ((((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
+                                            static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
+                                          static_cast<size_t>(u)) * static_cast<size_t>(kGdpDk);
+                    s_k_ghost[u * kGdpDk + tid] = k_f32[k_off + static_cast<size_t>(tid)];
+                }
+            }
+            if (tid < kGdpRank) {
+                const float bt = beta_f32[((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
+                                           static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank) +
+                                          static_cast<size_t>(tid)];
+                s_beta[tid] = isfinite(bt) ? bt : 0.0f;
+            }
+            if (tid == 0) {
+                float gv = g_log_f32[static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads) +
+                                     static_cast<size_t>(h)];
+                if (!isfinite(gv)) gv = 0.0f;
+                s_g_cum[0] = expf(fminf(gv, 0.0f));
+            }
+            __syncthreads();
+
+            if (warp == 0) {
+                const int c4 = lane << 2;
+                float4 qc = *reinterpret_cast<const float4*>(s_q_buf + c4);
+                for (int u = kGdpRank - 1; u >= 0; --u) {
+                    const float4 ku = *reinterpret_cast<const float4*>(s_k_ghost + u * kGdpDk + c4);
+                    const float dot = w150a_warp_sum(
+                        fmaf(ku.x, qc.x, fmaf(ku.y, qc.y, fmaf(ku.z, qc.z, ku.w * qc.w))));
+                    const float cu = s_beta[u] * dot;
+                    qc.x = fmaf(-cu, ku.x, qc.x);
+                    qc.y = fmaf(-cu, ku.y, qc.y);
+                    qc.z = fmaf(-cu, ku.z, qc.z);
+                    qc.w = fmaf(-cu, ku.w, qc.w);
+                    if (lane == 0) s_beta[u] = cu;
+                }
+                *reinterpret_cast<float4*>(s_q_buf + c4) = qc;
+            }
+            __syncthreads();
+
+            const float ge = s_g_cum[0];
+            for (int r_base = 0; r_base < kGdpDv; r_base += 16) {
+                const int dr = warp * 2 + hw;
+                const int r = r_base + dr;
+                const float scale_r = ldexpf(1.0f, static_cast<int>(s_exp[r]) - kBsInt16Bias);
+                float p_q = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    p_q = fmaf(static_cast<float>(s_state[r * kGdpDk + c0 + d]), s_q_buf[c0 + d], p_q);
+                }
+                p_q = w150a_hw_sum(p_q) * scale_r;
+                if (ln == 0) {
+                    float o = ge * p_q;
+                    for (int u = 0; u < kGdpRank; ++u) {
+                        const size_t v_off = ((((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
+                                                static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
+                                              static_cast<size_t>(u)) * static_cast<size_t>(kGdpDv) +
+                                             static_cast<size_t>(r);
+                        o = fmaf(s_beta[u], v_f32[v_off], o);
+                    }
+                    out_f32[((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
+                             static_cast<size_t>(h)) * static_cast<size_t>(kGdpDv) +
+                            static_cast<size_t>(r)] = o;
+                }
+            }
+            __syncthreads();
+        }
+        return;
     }
 
     // Phase 1: Prefix-sum log-decays g_t <= 0 and flatten gamma_init / beta.
@@ -46162,6 +46318,7 @@ void w150a_gdp_wy_bs_int16_delta_slot_kernel(
         const int d_idx = (d_row_draft_idx != nullptr) ? d_row_draft_idx[b * C + t] : -1;
         if (d_idx < 0) t_commit = t;
     }
+    const bool want_m0 = (C > 1) && (v4_m0_dv != nullptr) && (b < v4_m0_max_drafts);
 
     // Phase 2: Build strictly lower-triangular WY matrix L[i,j].
     for (int i = 1; i < N; ++i) {
@@ -46244,9 +46401,8 @@ void w150a_gdp_wy_bs_int16_delta_slot_kernel(
                 }
                 drow[i] = sum;
             }
-            // Emit exact sequential dv_i to BatchGdpDeltaOut for every draft row.
+            const int r_out = r_base + tid;
             if (d_row_draft_idx != nullptr && delta_dv != nullptr) {
-                const int r_out = r_base + tid;
                 for (int t = 0; t < C; ++t) {
                     const int d_idx = d_row_draft_idx[b * C + t];
                     if (d_idx >= 0 && d_idx < max_draft_rows) {
@@ -46258,6 +46414,15 @@ void w150a_gdp_wy_bs_int16_delta_slot_kernel(
                             delta_dv[dv_off] = drow[t * kGdpRank + u];
                         }
                     }
+                }
+            }
+            if (want_m0) {
+                for (int u = 0; u < kGdpRank; ++u) {
+                    const size_t dv_off =
+                        ((static_cast<size_t>(b) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
+                         static_cast<size_t>(kGdpRank) + static_cast<size_t>(u)) * static_cast<size_t>(kGdpDv) +
+                        static_cast<size_t>(r_out);
+                    v4_m0_dv[dv_off] = drow[u];
                 }
             }
         }
@@ -46359,8 +46524,8 @@ void w150a_gdp_wy_bs_int16_delta_slot_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 3: Fused post-gdp_wo WideRes-FP24 Write + Dual-Read + RMSNorm SumSq
-//           + InvRms + Normalized out1(/out2).
+// Kernel 3: Fused post-gdp_wo WideRes-FP24 Write + Single/Dual-Read + read_lim
+//           + RMSNorm SumSq + InvRms + Normalized out1(/out2).
 // Grid:  dim3(M)
 // Block: 256 threads (8 Wave32 warps), Static LDS: 576 B.
 // ----------------------------------------------------------------------------
@@ -46385,6 +46550,7 @@ void w150a_gdp_f3_wideres_fp24_kernel(
     int H,
     int num_res,
     float eps,
+    int read_lim,
     const int32_t* __restrict__ d_early_stop)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
@@ -46393,7 +46559,10 @@ void w150a_gdp_f3_wideres_fp24_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const bool has_out2 = (out2 != nullptr && read_logit2 != nullptr);
+    const int eff_read_lim = (read_lim < 0) ? M : read_lim;
+    const bool do_read = (m < eff_read_lim);
+    const bool has_out1 = do_read && (out1 != nullptr && read_logit1 != nullptr);
+    const bool has_out2 = do_read && (out2 != nullptr && read_logit2 != nullptr);
 
     __shared__ float s_w[kF3MaxNumRes];
     __shared__ float s_ret[kF3MaxNumRes];
@@ -46405,7 +46574,7 @@ void w150a_gdp_f3_wideres_fp24_kernel(
     if (tid < num_res && tid < kF3MaxNumRes) {
         s_w[tid]   = 2.0f * sigmoid_safe(ld_weight<false>(write_logit + tid));
         s_ret[tid] = 1.0f - max_forget * sigmoid_neg_safe(ld_weight<false>(retention_logit + tid));
-        s_r1[tid]  = sigmoid_safe(ld_weight<false>(read_logit1 + tid));
+        if (has_out1) s_r1[tid] = sigmoid_safe(ld_weight<false>(read_logit1 + tid));
         if (has_out2) s_r2[tid] = sigmoid_safe(ld_weight<false>(read_logit2 + tid));
     }
     __syncthreads();
@@ -46414,6 +46583,19 @@ void w150a_gdp_f3_wideres_fp24_kernel(
     const size_t base_off = tok_off * static_cast<size_t>(num_res);
     uint16_t* hi_base = streams_hi + base_off;
     uint8_t*  lo_base = streams_lo + base_off;
+
+    if (!has_out1 && !has_out2) {
+        for (int d = tid; d < H; d += 256) {
+            const float u = (update ? update[tok_off + static_cast<size_t>(d)] : 0.0f) +
+                            (extra_update ? extra_update[tok_off + static_cast<size_t>(d)] : 0.0f);
+            for (int s = 0; s < num_res; ++s) {
+                const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d);
+                const float updated = fmaf(WideResFP24IO::load1(hi_base + off, lo_base + off), s_ret[s], u * s_w[s]);
+                WideResFP24IO::store1(hi_base + off, lo_base + off, updated);
+            }
+        }
+        return;
+    }
 
     float reg1[kF3MaxRegPerThr];
     float reg2[kF3MaxRegPerThr];
@@ -46429,28 +46611,25 @@ void w150a_gdp_f3_wideres_fp24_kernel(
         for (int s = 0; s < num_res; ++s) {
             const float w_s   = s_w[s];
             const float ret_s = s_ret[s];
-            const float r1_s  = s_r1[s];
             const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d);
             const float updated = fmaf(WideResFP24IO::load1(hi_base + off, lo_base + off), ret_s, u * w_s);
             WideResFP24IO::store1(hi_base + off, lo_base + off, updated);
-            mix1 = fmaf(r1_s, updated, mix1);
-            if (has_out2) {
-                mix2 = fmaf(s_r2[s], updated, mix2);
-            }
+            if (has_out1) mix1 = fmaf(s_r1[s], updated, mix1);
+            if (has_out2) mix2 = fmaf(s_r2[s], updated, mix2);
         }
         if (reg_idx < kF3MaxRegPerThr) {
-            reg1[reg_idx] = mix1;
+            if (has_out1) reg1[reg_idx] = mix1;
             if (has_out2) reg2[reg_idx] = mix2;
         }
         ++reg_idx;
-        sq1 = fmaf(mix1, mix1, sq1);
+        if (has_out1) sq1 = fmaf(mix1, mix1, sq1);
         if (has_out2) sq2 = fmaf(mix2, mix2, sq2);
     }
 
-    sq1 = warp_reduce_sum(sq1);
+    if (has_out1) sq1 = warp_reduce_sum(sq1);
     if (has_out2) sq2 = warp_reduce_sum(sq2);
     if (lane == 0) {
-        s_red1[warp] = sq1;
+        if (has_out1) s_red1[warp] = sq1;
         if (has_out2) s_red2[warp] = sq2;
     }
     __syncthreads();
@@ -46459,42 +46638,42 @@ void w150a_gdp_f3_wideres_fp24_kernel(
         float t1 = 0.0f, t2 = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            t1 += s_red1[i];
+            if (has_out1) t1 += s_red1[i];
             if (has_out2) t2 += s_red2[i];
         }
-        const float inv1 = rsqrtf(t1 / static_cast<float>(H) + eps);
-        s_red1[0] = inv1;
-        if (sum_sq_out != nullptr) sum_sq_out[m] = t1;
-        if (inv_rms_out != nullptr) inv_rms_out[m] = inv1;
+        if (has_out1) {
+            const float inv1 = rsqrtf(t1 / static_cast<float>(H) + eps);
+            s_red1[0] = inv1;
+            if (sum_sq_out != nullptr) sum_sq_out[m] = t1;
+            if (inv_rms_out != nullptr) inv_rms_out[m] = inv1;
+        }
         if (has_out2) {
             s_red2[0] = rsqrtf(t2 / static_cast<float>(H) + eps);
         }
     }
     __syncthreads();
 
-    const float inv1 = s_red1[0];
+    const float inv1 = has_out1 ? s_red1[0] : 0.0f;
     const float inv2 = has_out2 ? s_red2[0] : 0.0f;
-    float* dst1 = out1 + tok_off;
+    float* dst1 = has_out1 ? (out1 + tok_off) : nullptr;
     float* dst2 = has_out2 ? (out2 + tok_off) : nullptr;
     reg_idx = 0;
     for (int d = tid; d < H; d += 256) {
         float mix1 = 0.0f, mix2 = 0.0f;
         if (reg_idx < kF3MaxRegPerThr) {
-            mix1 = reg1[reg_idx];
+            if (has_out1) mix1 = reg1[reg_idx];
             if (has_out2) mix2 = reg2[reg_idx];
         } else {
             for (int s = 0; s < num_res; ++s) {
                 const size_t off = static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(d);
                 const float sv = WideResFP24IO::load1(hi_base + off, lo_base + off);
-                mix1 = fmaf(s_r1[s], sv, mix1);
+                if (has_out1) mix1 = fmaf(s_r1[s], sv, mix1);
                 if (has_out2) mix2 = fmaf(s_r2[s], sv, mix2);
             }
         }
         ++reg_idx;
-        dst1[d] = mix1 * inv1 * (norm_w1 ? ld_weight<true>(norm_w1 + d) : 1.0f);
-        if (has_out2) {
-            dst2[d] = mix2 * inv2 * (norm_w2 ? ld_weight<true>(norm_w2 + d) : 1.0f);
-        }
+        if (has_out1) dst1[d] = mix1 * inv1 * (norm_w1 ? ld_weight<true>(norm_w1 + d) : 1.0f);
+        if (has_out2) dst2[d] = mix2 * inv2 * (norm_w2 ? ld_weight<true>(norm_w2 + d) : 1.0f);
     }
 }
 
@@ -46536,10 +46715,11 @@ Status launch_gdp_f2_conv_silu_l2_pack_delta_slots(
         return Status::InvalidShape;
     }
     const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(B));
-    w150a_gdp_f2_conv_silu_l2_pack_delta_slots_kernel<<<grid, 256u, 0u, stream>>>(
+    w150a_gdp_f2_conv_silu_l2_pack_delta_slots_impl_kernel<false><<<grid, 256u, 0u, stream>>>(
         d_qkv_in, d_conv_w, d_conv_state, d_g_log_in, d_beta_in, d_slot_ids, conv_slot_stride,
         d_q_f2, d_k_f2, d_v_f2, d_g_f2, d_beta_f2,
         d_row_draft_idx, max_draft_rows, d_delta_qkv_raw, d_delta_kn, d_delta_g_exp,
+        nullptr, 0u, nullptr, nullptr, nullptr, 0,
         B, C, n_heads);
     if (cudaPeekAtLastError() != cudaSuccess) {
         return Status::InvalidParam;
@@ -46580,10 +46760,11 @@ Status launch_gdp_wy_bs_int16_delta_slot(
         return Status::InvalidShape;
     }
     const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(B));
-    w150a_gdp_wy_bs_int16_delta_slot_kernel<<<grid, 256u, 0u, stream>>>(
+    w150a_gdp_wy_bs_int16_delta_slot_impl_kernel<false><<<grid, 256u, 0u, stream>>>(
         d_q_f2, d_k_f2, d_v_f2, d_g_log_f2, d_beta_f2,
         d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
         d_row_draft_idx, max_draft_rows, d_delta_dv, d_out_f32,
+        nullptr, 0u, nullptr, 0,
         B, C, n_heads);
     if (cudaPeekAtLastError() != cudaSuccess) {
         return Status::InvalidParam;
@@ -46631,7 +46812,7 @@ Status launch_gdp_f3_wideres_fp24(
         d_read_logit1, d_norm_w1, d_out1,
         d_read_logit2, d_norm_w2, d_out2,
         d_sum_sq_out, d_inv_rms_out,
-        M, H, num_res, eps, d_early_stop);
+        M, H, num_res, eps, /*read_lim=*/-1, d_early_stop);
     if (cudaPeekAtLastError() != cudaSuccess) {
         return Status::InvalidParam;
     }
@@ -46639,6 +46820,175 @@ Status launch_gdp_f3_wideres_fp24(
 }
 
 } // namespace w150a
+
+namespace w151b {
+
+Status launch_gdp_f2_conv_silu_l2_pack_delta_ghost_slots(
+    const float* d_qkv_in,
+    const float* d_conv_w,
+    float* d_conv_state,
+    const float* d_g_log_in,
+    const float* d_beta_in,
+    const int32_t* d_slot_ids,
+    size_t conv_slot_stride,
+    float* d_q_f2,
+    float* d_k_f2,
+    float* d_v_f2,
+    float* d_g_f2,
+    float* d_beta_f2,
+    const int32_t* d_row_draft_idx,
+    int max_draft_rows,
+    float* d_delta_qkv_raw,
+    float* d_delta_kn,
+    float* d_delta_g_exp,
+    int B,
+    int C,
+    int n_heads,
+    int DK,
+    int DV,
+    int R,
+    bool ro_ghost,
+    float* d_pre_conv_dst,
+    size_t pre_conv_slot_stride,
+    float* d_v4_m0_qkv_raw,
+    float* d_v4_m0_kn,
+    float* d_v4_m0_g_exp,
+    int v4_m0_max_drafts,
+    cudaStream_t stream) noexcept
+{
+    if (!d_conv_w || !d_conv_state || !d_g_log_in || !d_beta_in || !d_slot_ids ||
+        !d_q_f2 || !d_k_f2 || !d_v_f2 || !d_g_f2 || !d_beta_f2) {
+        return Status::NullPointer;
+    }
+    if (!ro_ghost && d_row_draft_idx != nullptr &&
+        (!d_delta_kn || !d_delta_g_exp || max_draft_rows < 0)) {
+        return Status::NullPointer;
+    }
+    if (B <= 0 || B > kMaxBatchB || C <= 0 || C > kMaxChunkC ||
+        n_heads <= 0 || DK != kGdpDk || DV != kGdpDv || R != kGdpRank) {
+        return Status::InvalidShape;
+    }
+    const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(B));
+    if (ro_ghost) {
+        w150a::w150a_gdp_f2_conv_silu_l2_pack_delta_slots_impl_kernel<true><<<grid, 256u, 0u, stream>>>(
+            d_qkv_in, d_conv_w, d_conv_state, d_g_log_in, d_beta_in, d_slot_ids, conv_slot_stride,
+            d_q_f2, d_k_f2, d_v_f2, d_g_f2, d_beta_f2,
+            nullptr, 0, nullptr, nullptr, nullptr,
+            nullptr, 0u, nullptr, nullptr, nullptr, 0,
+            B, C, n_heads);
+    } else {
+        w150a::w150a_gdp_f2_conv_silu_l2_pack_delta_slots_impl_kernel<false><<<grid, 256u, 0u, stream>>>(
+            d_qkv_in, d_conv_w, d_conv_state, d_g_log_in, d_beta_in, d_slot_ids, conv_slot_stride,
+            d_q_f2, d_k_f2, d_v_f2, d_g_f2, d_beta_f2,
+            d_row_draft_idx, max_draft_rows, d_delta_qkv_raw, d_delta_kn, d_delta_g_exp,
+            d_pre_conv_dst, pre_conv_slot_stride, d_v4_m0_qkv_raw, d_v4_m0_kn, d_v4_m0_g_exp,
+            v4_m0_max_drafts,
+            B, C, n_heads);
+    }
+    return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
+}
+
+Status launch_gdp_wy_bs_int16_delta_ghost_slot(
+    const float* d_q_f2,
+    const float* d_k_f2,
+    const float* d_v_f2,
+    const float* d_g_log_f2,
+    const float* d_beta_f2,
+    float* d_ssm_state_slots,
+    const int32_t* d_slot_ids,
+    size_t ssm_slot_stride,
+    const int32_t* d_row_draft_idx,
+    int max_draft_rows,
+    float* d_delta_dv,
+    float* d_out_f32,
+    int B,
+    int C,
+    int n_heads,
+    int DK,
+    int DV,
+    int R,
+    bool ro_ghost,
+    float* d_pre_ssm_dst,
+    size_t pre_ssm_slot_stride,
+    float* d_v4_m0_dv,
+    int v4_m0_max_drafts,
+    cudaStream_t stream) noexcept
+{
+    if (!d_q_f2 || !d_k_f2 || !d_v_f2 || !d_g_log_f2 || !d_beta_f2 ||
+        !d_ssm_state_slots || !d_slot_ids || !d_out_f32) {
+        return Status::NullPointer;
+    }
+    if (!ro_ghost && d_row_draft_idx != nullptr && (!d_delta_dv || max_draft_rows < 0)) {
+        return Status::NullPointer;
+    }
+    if (B <= 0 || B > kMaxBatchB || C <= 0 || C > kMaxChunkC ||
+        n_heads <= 0 || DK != kGdpDk || DV != kGdpDv || R != kGdpRank) {
+        return Status::InvalidShape;
+    }
+    const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(B));
+    if (ro_ghost) {
+        w150a::w150a_gdp_wy_bs_int16_delta_slot_impl_kernel<true><<<grid, 256u, 0u, stream>>>(
+            d_q_f2, d_k_f2, d_v_f2, d_g_log_f2, d_beta_f2,
+            d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
+            nullptr, 0, nullptr, d_out_f32,
+            nullptr, 0u, nullptr, 0,
+            B, C, n_heads);
+    } else {
+        w150a::w150a_gdp_wy_bs_int16_delta_slot_impl_kernel<false><<<grid, 256u, 0u, stream>>>(
+            d_q_f2, d_k_f2, d_v_f2, d_g_log_f2, d_beta_f2,
+            d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
+            d_row_draft_idx, max_draft_rows, d_delta_dv, d_out_f32,
+            d_pre_ssm_dst, pre_ssm_slot_stride, d_v4_m0_dv, v4_m0_max_drafts,
+            B, C, n_heads);
+    }
+    return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
+}
+
+Status launch_gdp_f3_wideres_fp24_full(
+    uint16_t* d_streams_hi,
+    uint8_t* d_streams_lo,
+    const float* d_update,
+    const float* d_extra_update,
+    const float* d_write_logit,
+    const float* d_retention_logit,
+    float max_forget,
+    const float* d_read_logit1,
+    const float* d_norm_w1,
+    float* d_out1,
+    const float* d_read_logit2,
+    const float* d_norm_w2,
+    float* d_out2,
+    float* d_sum_sq_out,
+    float* d_inv_rms_out,
+    int M,
+    int H,
+    int num_res,
+    float eps,
+    int read_lim,
+    const int32_t* d_early_stop,
+    cudaStream_t stream) noexcept
+{
+    if (!d_streams_hi || !d_streams_lo || !d_write_logit || !d_retention_logit) {
+        return Status::NullPointer;
+    }
+    if (M <= 0 || M > kMaxBatchM || H <= 0 || num_res <= 0 || num_res > kF3MaxNumRes) {
+        return Status::InvalidShape;
+    }
+    if (read_lim > M || !std::isfinite(eps) || eps < 0.0f || !std::isfinite(max_forget)) {
+        return Status::InvalidParam;
+    }
+    w150a::w150a_gdp_f3_wideres_fp24_kernel<<<static_cast<unsigned>(M), 256u, 0u, stream>>>(
+        d_streams_hi, d_streams_lo,
+        d_update, d_extra_update,
+        d_write_logit, d_retention_logit, max_forget,
+        d_read_logit1, d_norm_w1, d_out1,
+        d_read_logit2, d_norm_w2, d_out2,
+        d_sum_sq_out, d_inv_rms_out,
+        M, H, num_res, eps, read_lim, d_early_stop);
+    return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
+}
+
+} // namespace w151b
 
 } // namespace nemochonk
 } // namespace hf

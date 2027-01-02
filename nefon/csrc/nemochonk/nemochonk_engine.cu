@@ -1,5 +1,6 @@
 #include "nemochonk_engine.hpp"
 #include "nemochonk_w150_a_f2_delta_f3_wideres_and_hmm_live.hpp"
+#include "nemochonk_w151_b_f1_exl3_f2_ghost_f3_full.hpp"
 #include "nemochonk_w142_a_elastic12_draft.hpp"
 #include "nemochonk_w143_c_elastic12_v4compact_gdp.hpp" // Wave-143-C: Elastic-12 caps + Pro-VII compaction unlock + W136-C early stop (pure C++20)
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
@@ -44437,16 +44438,58 @@ void NemoChonkEngine::run_mixer(
                 f2_in.DV = DV;
                 f2_in.R = R_HH;
                 f2_in.CK = CK;
-                if (f2_batch_delta) {
-                    // Wave-150-A: real-silicon live unblock for F2 on speculative B=4 batch_delta_active!
-                    BatchGdpDeltaOut f2_dl = batch_gdp_delta_for_layer(spec.gdp_ordinal);
-                    w150a::F2DeltaStrictInput f2_din{};
+                const int f2_pslot = v4_nested::pair_slot_for_gdp_block(spec.block_idx);
+                const auto f2_par_plan = hf::nemochonk::w111::resolve_b4_gdp_parallel_plan(
+                    hf::nemochonk::w111::b4_gdp_parallel_enabled(),
+                    active_batch_v4_ro_ghost_,
+                    active_batch_num_slots_, M,
+                    gdp_use_v4_m2_lane,
+                    /*is_v4_pair_m1=*/(!gdp_use_v4_m2_lane && f2_pslot >= 0),
+                    /*has_v4_pre_buffers=*/(f2_pslot >= 0 && d_v4_gdp_state_ != nullptr && d_v4_gdp_conv_state_ != nullptr),
+                    /*has_v4_m0_delta_buf=*/(f2_pslot >= 0 && d_v4_batch_gdp_delta_slab_ != nullptr),
+                    v4_batch_gdp_delta_max_drafts_,
+                    f2_batch_delta,
+                    hf::nemochonk::w111::b4_gdp_parallel_compact_enabled());
+                float* const f2_v4_pre_conv = (f2_pslot >= 0 && d_v4_gdp_conv_state_ != nullptr)
+                    ? (d_v4_gdp_conv_state_ + size_t(f2_pslot) * v4_conv_layer_elems_) : nullptr;
+                float* const f2_v4_pre_ssm = (f2_pslot >= 0 && d_v4_gdp_state_ != nullptr)
+                    ? (d_v4_gdp_state_ + size_t(f2_pslot) * v4_ssm_layer_elems_) : nullptr;
+                const bool f2_use_ro_ghost = f2_par_plan.use_v4_ro_ghost;
+                if (f2_batch_delta || active_batch_v4_ro_ghost_) {
+                    // Wave-150-A / Wave-151-B: live F2 unlock for BOTH speculative batch_delta_active
+                    // AND V4 m=1 (save_v4_pre_state + m0_delta) AND true read-only ghost (use_v4_ro_ghost).
+                    BatchGdpDeltaOut f2_dl = (f2_batch_delta && !f2_use_ro_ghost)
+                        ? batch_gdp_delta_for_layer(spec.gdp_ordinal)
+                        : BatchGdpDeltaOut{};
+                    BatchGdpDeltaOut f2_m0_dl{};
+                    if (f2_par_plan.save_v4_m0_delta && f2_pslot >= 0 && d_v4_batch_gdp_delta_slab_ != nullptr) {
+                        f2_m0_dl = v4_batch_gdp_delta_for_pair(f2_pslot);
+                    }
+                    w151b::F2W151bStrictInput f2_din{};
                     f2_din.base = f2_in;
+                    // Pass true per-call ghost state (NOT raw step-level active_batch_v4_ro_ghost_!).
+                    f2_din.base.v4_ro_ghost = f2_use_ro_ghost;
+                    f2_din.base.ptrs_ready =
+                        (d_gdp_state_q_i16_ != nullptr && d_gdp_state_exp2_i8_ != nullptr &&
+                         d_gdp_f2_pack_buf_ != nullptr && d_gdp_f2_out_buf_ != nullptr &&
+                         d_buf_gdp_out_ != nullptr && bw.gdp_conv_w != nullptr &&
+                         (f2_use_ro_ghost ? (f2_v4_pre_conv != nullptr && f2_v4_pre_ssm != nullptr)
+                                          : (conv_st != nullptr && ssm_st != nullptr)) &&
+                         d_buf_qkv_ != nullptr && d_buf_zgate_ != nullptr && bw.gdp_o_norm != nullptr);
                     f2_din.delta_ptrs_ready =
                         (f2_dl.kn != nullptr && f2_dl.dv != nullptr &&
                          f2_dl.g_exp != nullptr && f2_dl.d_row_draft_idx != nullptr);
                     f2_din.delta_max_drafts = f2_dl.max_draft_rows;
-                    const auto f2_plan = w150a::plan_f2_batch_delta_strict(f2_din);
+                    f2_din.save_v4_pre_state = f2_par_plan.save_v4_pre_state;
+                    f2_din.pre_state_ptrs_ready = (f2_v4_pre_conv != nullptr && f2_v4_pre_ssm != nullptr);
+                    f2_din.save_v4_m0_delta = f2_par_plan.save_v4_m0_delta;
+                    f2_din.v4_m0_delta_ready =
+                        (f2_m0_dl.kn != nullptr && f2_m0_dl.dv != nullptr && f2_m0_dl.g_exp != nullptr);
+                    f2_din.v4_m0_delta_max_drafts = f2_m0_dl.max_draft_rows;
+                    f2_din.allow_ro_ghost = f2_use_ro_ghost;
+                    f2_din.ro_ghost_ptrs_ready = (f2_v4_pre_conv != nullptr && f2_v4_pre_ssm != nullptr);
+                    f2_din.is_v4_m2_ro_ghost = (f2_use_ro_ghost && gdp_use_v4_m2_lane);
+                    const auto f2_plan = w151b::plan_f2_w151b_strict(f2_din);
                     if (f2_plan.eligible) {
                         launch_gdp_compute_gates(
                             d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
@@ -44458,25 +44501,48 @@ void NemoChonkEngine::run_mixer(
                         float* const f2_v = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_v;
                         float* const f2_g = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_g_log;
                         float* const f2_b = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_beta;
-                        const auto prep_st = w150a::launch_gdp_f2_conv_silu_l2_pack_delta_slots(
+                        float* const src_conv = f2_use_ro_ghost ? f2_v4_pre_conv : conv_st;
+                        size_t src_conv_stride = f2_use_ro_ghost ? v4_gdp_conv_stride_ : eff_conv_stride;
+                        float* const src_ssm = f2_use_ro_ghost ? f2_v4_pre_ssm : ssm_st;
+                        size_t src_ssm_stride = f2_use_ro_ghost ? v4_gdp_state_stride_ : eff_ssm_stride;
+                        const auto prep_st = w151b::launch_gdp_f2_conv_silu_l2_pack_delta_ghost_slots(
                             w146a_f1_packed_f2 ? nullptr : d_buf_qkv_,
-                            bw.gdp_conv_w, conv_st,
+                            bw.gdp_conv_w, src_conv,
                             d_buf_g_, d_buf_beta_sig_,
-                            d_batch_pkt->slot_ids, eff_conv_stride,
+                            d_batch_pkt->slot_ids, src_conv_stride,
                             f2_q, f2_k, f2_v, f2_g, f2_b,
-                            f2_dl.d_row_draft_idx, f2_dl.max_draft_rows,
-                            f2_dl.qkv_raw, f2_dl.kn, f2_dl.g_exp,
-                            f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
+                            f2_use_ro_ghost ? nullptr : f2_dl.d_row_draft_idx,
+                            f2_use_ro_ghost ? 0 : f2_dl.max_draft_rows,
+                            f2_use_ro_ghost ? nullptr : f2_dl.qkv_raw,
+                            f2_use_ro_ghost ? nullptr : f2_dl.kn,
+                            f2_use_ro_ghost ? nullptr : f2_dl.g_exp,
+                            f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH,
+                            f2_use_ro_ghost,
+                            f2_par_plan.save_v4_pre_state ? f2_v4_pre_conv : nullptr,
+                            v4_gdp_conv_stride_,
+                            f2_par_plan.save_v4_m0_delta ? f2_m0_dl.qkv_raw : nullptr,
+                            f2_par_plan.save_v4_m0_delta ? f2_m0_dl.kn : nullptr,
+                            f2_par_plan.save_v4_m0_delta ? f2_m0_dl.g_exp : nullptr,
+                            f2_par_plan.save_v4_m0_delta ? f2_m0_dl.max_draft_rows : 0,
+                            stream_);
                         if (prep_st != w146a::Status::Ok) {
                             ++w146_f2_fallbacks_;
                             w146_f2_last_reject_ = w146a::F2RejectReason::PackError;
                         } else {
-                            const auto wy_st = w150a::launch_gdp_wy_bs_int16_delta_slot(
+                            const auto wy_st = w151b::launch_gdp_wy_bs_int16_delta_ghost_slot(
                                 f2_q, f2_k, f2_v, f2_g, f2_b,
-                                ssm_st, d_batch_pkt->slot_ids, eff_ssm_stride,
-                                f2_dl.d_row_draft_idx, f2_dl.max_draft_rows,
-                                f2_dl.dv, d_gdp_f2_out_buf_,
-                                f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
+                                src_ssm, d_batch_pkt->slot_ids, src_ssm_stride,
+                                f2_use_ro_ghost ? nullptr : f2_dl.d_row_draft_idx,
+                                f2_use_ro_ghost ? 0 : f2_dl.max_draft_rows,
+                                f2_use_ro_ghost ? nullptr : f2_dl.dv,
+                                d_gdp_f2_out_buf_,
+                                f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH,
+                                f2_use_ro_ghost,
+                                f2_par_plan.save_v4_pre_state ? f2_v4_pre_ssm : nullptr,
+                                v4_gdp_state_stride_,
+                                f2_par_plan.save_v4_m0_delta ? f2_m0_dl.dv : nullptr,
+                                f2_par_plan.save_v4_m0_delta ? f2_m0_dl.max_draft_rows : 0,
+                                stream_);
                             if (wy_st != w146a::Status::Ok) {
                                 ++w146_f2_fallbacks_;
                                 w146_f2_last_reject_ = w146a::F2RejectReason::KernelError;
@@ -53306,18 +53372,18 @@ void NemoChonkEngine::run_block_multi(
                  d_sublayer_y_ != nullptr && bw.attn_conn.write_logit != nullptr &&
                  bw.attn_conn.retention_logit != nullptr && bw.ffn_conn.read_logit != nullptr &&
                  d_ffn_in_ != nullptr && d_gdp_f3_sum_sq_ != nullptr && d_gdp_f3_inv_rms_ != nullptr);
-            const auto dec_wr = w150a::evaluate_f3_wideres_fp24_eligibility(
+            const auto dec_wr = w151b::evaluate_f3_wideres_fp24_full_eligibility(
                 b4_gdp_f3_fused_out_res_sumsq_, wide_res_fp24_,
                 dec.valid(), M, H, R_RES, /*read_lim=*/-1, (wr_tile > 0 && M > wr_tile), ptrs_ok);
             if (dec_wr.eligible) {
-                const auto f3_st = w150a::launch_gdp_f3_wideres_fp24(
+                const auto f3_st = w151b::launch_gdp_f3_wideres_fp24_full(
                     d_streams_hi_, d_streams_lo_,
                     d_sublayer_y_, nullptr,
                     bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
                     bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
                     nullptr, nullptr, nullptr,
                     d_gdp_f3_sum_sq_, d_gdp_f3_inv_rms_,
-                    M, H, R_RES, cfg_.norm_eps, active_v4_early_stop_, stream_);
+                    M, H, R_RES, cfg_.norm_eps, /*read_lim=*/-1, active_v4_early_stop_, stream_);
                 if (f3_st == w146a::Status::Ok) {
                     gdp_f3_valid_ = true;
                     gdp_f3_valid_m_ = M;

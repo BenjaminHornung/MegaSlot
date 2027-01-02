@@ -1,6 +1,7 @@
 #pragma once
 #include "nemochonk_w124_b4_prefill_turbo.hpp"
 #include "nemochonk_w124_idle_sleep.hpp"
+#include "nemochonk_w151_a_aql2_async_and_shutdown.hpp"
 
 #include "overthink_penalty.hpp"
 #include "env_compat.hpp"
@@ -10943,7 +10944,12 @@ public:
     void start() {
         std::lock_guard<std::mutex> lk(stop_mtx_);
         if (!thread_.joinable()) {
-            thread_ = std::thread([this]() { run_loop(); });
+            worker_done_signal_ = std::make_shared<w151a::BoundedJoinGuard::DoneSignal>();
+            auto done_sig = worker_done_signal_;
+            thread_ = std::thread([this, done_sig]() {
+                w151a::BoundedJoinGuard::ScopedDoneNotifier notifier{done_sig};
+                run_loop();
+            });
         }
     }
 
@@ -10960,7 +10966,8 @@ public:
             }
         }
         cv_.notify_all();
-        if (thread_.joinable()) thread_.join();
+        (void)w151a::BoundedJoinGuard::join_with_timeout(
+            thread_, worker_done_signal_, w151a::shutdown_join_timeout_ms(), "HeteroStreamBatchRunner");
         {
             std::lock_guard<std::mutex> qlk(mu_);
             for (const auto& mb : live_mailboxes_) {
@@ -11533,6 +11540,7 @@ private:
 
     std::mutex stop_mtx_;
     std::thread thread_;
+    std::shared_ptr<w151a::BoundedJoinGuard::DoneSignal> worker_done_signal_;
     bool stop_called_ = false;
 
     void refresh_active_count() noexcept {

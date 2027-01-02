@@ -14,6 +14,7 @@
 #include "settings_registry.hpp"
 #include "nemochonk_engine.hpp"
 #include "nemochonk_http_server.hpp"
+#include "nemochonk_w151_a_aql2_async_and_shutdown.hpp"
 #include "tekken_tokenizer.hpp"
 #include "env_compat.hpp"
 
@@ -63,19 +64,42 @@ struct SignalWatcher {
     SignalWatcher() {
         th = std::thread([this]() {
             bool stopped = false;
+            uint64_t watchdog_ms = nemochonk::w151a::kDefaultShutdownJoinTimeoutMs +
+                                   nemochonk::w151a::kWatchdogSlackMs;
             std::chrono::steady_clock::time_point stop_at{};
             while (!done.load(std::memory_order_relaxed)) {
                 if (!stopped && g_stop_requested) {
                     stopped = true;
                     stop_at = std::chrono::steady_clock::now();
-                    std::fprintf(stderr, "\n[megaslot-serve] Shutting down (signal %d)...\n",
-                                 static_cast<int>(g_last_sig));
+                    const int sig = static_cast<int>(g_last_sig);
+                    const uint64_t join_ms = nemochonk::w151a::shutdown_join_timeout_ms();
+                    watchdog_ms = nemochonk::w151a::compute_watchdog_deadline_ms(join_ms);
+                    auto watchdog_disarmed = std::make_shared<std::atomic<bool>>(false);
+                    // Wave-151-A: arm the hard SIGTERM deadline watchdog BEFORE calling blocking s->stop()
+                    // so a stalled worker/GPU join can never hang SIGTERM indefinitely.
+                    std::thread([watchdog_disarmed, watchdog_ms, sig]() {
+                        const auto deadline = std::chrono::steady_clock::now() +
+                                              std::chrono::milliseconds(watchdog_ms);
+                        while (!watchdog_disarmed->load(std::memory_order_acquire)) {
+                            if (std::chrono::steady_clock::now() >= deadline) {
+                                std::fprintf(stderr,
+                                             "[megaslot-serve] Hard SIGTERM watchdog expired (%llu ms); forcing exit.\n",
+                                             static_cast<unsigned long long>(watchdog_ms));
+                                std::fflush(stderr);
+                                _exit(128 + sig);
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                        }
+                    }).detach();
+                    std::fprintf(stderr, "\n[megaslot-serve] Shutting down (signal %d, watchdog=%llu ms)...\n",
+                                 sig, static_cast<unsigned long long>(watchdog_ms));
                     if (auto* s = g_server.load(std::memory_order_acquire)) s->stop();
                     if (auto* s = g_inkling2_server.load(std::memory_order_acquire)) s->stop();
                     if (auto* s = g_qwen4exp_server.load(std::memory_order_acquire)) s->stop();
                     if (auto* s = g_nemochonk_server.load(std::memory_order_acquire)) s->stop();
+                    watchdog_disarmed->store(true, std::memory_order_release);
                 } else if (stopped &&
-                           std::chrono::steady_clock::now() - stop_at >= std::chrono::seconds(2)) {
+                           std::chrono::steady_clock::now() - stop_at >= std::chrono::milliseconds(watchdog_ms)) {
                     std::fprintf(stderr, "[megaslot-serve] Shutdown timeout reached; forcing exit.\n");
                     _exit(128 + static_cast<int>(g_last_sig));
                 }

@@ -242,6 +242,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_w147_b_kernels.cu
         csrc/nemochonk/nemochonk_w149_a_kernels.cu
         csrc/nemochonk/nemochonk_w150_c_kernels.cu
+        csrc/nemochonk/nemochonk_w151_b_kernels.cu
         PROPERTIES
             LANGUAGE HIP
     )
@@ -285,7 +286,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_w146_d_kernels.cu
         csrc/nemochonk/nemochonk_w147_b_kernels.cu
         csrc/nemochonk/nemochonk_w149_a_kernels.cu
-        csrc/nemochonk/nemochonk_w150_c_kernels.cu)
+        csrc/nemochonk/nemochonk_w150_c_kernels.cu
+        csrc/nemochonk/nemochonk_w151_b_kernels.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC
@@ -4222,6 +4224,18 @@ if(BUILD_TESTING)
     target_link_libraries(test_w150_a_f2_delta_f3_wideres_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w150_a_f2_delta_f3_wideres_cpu COMMAND test_w150_a_f2_delta_f3_wideres_cpu)
 
+    # CPU-only: Wave-151-B live unlock parity suite for F2 (ro_ghost + pre_state + m0_delta), F3 (WideRes FP24 full non-decensor), and F1-EXL3 C4_K64_SWZ.
+    add_executable(test_w151_b_f1_exl3_f2_ghost_f3_full_cpu tests/test_w151_b_f1_exl3_f2_ghost_f3_full_cpu.cpp)
+    target_include_directories(test_w151_b_f1_exl3_f2_ghost_f3_full_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w151_b_f1_exl3_f2_ghost_f3_full_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w151_b_f1_exl3_f2_ghost_f3_full_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w151_b_f1_exl3_f2_ghost_f3_full_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w151_b_f1_exl3_f2_ghost_f3_full_cpu COMMAND test_w151_b_f1_exl3_f2_ghost_f3_full_cpu)
+
     # CPU-only: Wave-146-D N102-Z8 Wave32 rANS + N101-H96A Slow-79 Kahan/Fast-689 BLK-INT8 + V20-C1 Whittle B=4 scheduler.
     add_executable(test_w146_d_rans_kahan_whittle_cpu tests/test_w146_d_rans_kahan_whittle_cpu.cpp)
     target_include_directories(test_w146_d_rans_kahan_whittle_cpu PRIVATE
@@ -4406,6 +4420,43 @@ if(BUILD_TESTING)
         -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
     target_link_options(test_w150_d_aa_octagon_saddlepoint_ba_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w150_d_aa_octagon_saddlepoint_ba_cpu COMMAND test_w150_d_aa_octagon_saddlepoint_ba_cpu)
+
+    # CPU-only: Wave-151-A AQL-2 async submit/wait split (no 7 ms BLOCKED sleep) + bounded SIGTERM join guard.
+    add_executable(test_w151_a_aql2_async_and_shutdown_cpu tests/test_w151_a_aql2_async_and_shutdown_cpu.cpp)
+    target_include_directories(test_w151_a_aql2_async_and_shutdown_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(test_w151_a_aql2_async_and_shutdown_cpu PRIVATE cxx_std_20)
+    target_link_libraries(test_w151_a_aql2_async_and_shutdown_cpu PRIVATE Threads::Threads)
+    target_compile_options(test_w151_a_aql2_async_and_shutdown_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w151_a_aql2_async_and_shutdown_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w151_a_aql2_async_and_shutdown_cpu COMMAND test_w151_a_aql2_async_and_shutdown_cpu)
+
+    # CPU-only: Wave-151-C (N112-Z36 / N113-H213) GP_MATERN52_EI 3D Auto-Tuner + SYS_RESAMPLE_PF(256) + RCU_CAPPED_128C_256H HotPerm Swapper.
+    add_executable(test_w151_c_gp_autotuner_pf_rcuhotperm_cpu tests/test_w151_c_gp_autotuner_pf_rcuhotperm_cpu.cpp)
+    target_include_directories(test_w151_c_gp_autotuner_pf_rcuhotperm_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w151_c_gp_autotuner_pf_rcuhotperm_cpu PRIVATE cxx_std_20)
+    target_link_libraries(test_w151_c_gp_autotuner_pf_rcuhotperm_cpu PRIVATE Threads::Threads)
+    target_compile_options(test_w151_c_gp_autotuner_pf_rcuhotperm_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w151_c_gp_autotuner_pf_rcuhotperm_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w151_c_gp_autotuner_pf_rcuhotperm_cpu COMMAND test_w151_c_gp_autotuner_pf_rcuhotperm_cpu)
+
+    # CPU-only: Wave-151-D N113-Z37 Exact Dykstra Polytope Projection + BH/BY-FDR Expert-Drift + STOMP Matrix Profile.
+    add_executable(test_w151_d_dykstra_fdr_stomp_cpu tests/test_w151_d_dykstra_fdr_stomp_cpu.cpp)
+    target_include_directories(test_w151_d_dykstra_fdr_stomp_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w151_d_dykstra_fdr_stomp_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w151_d_dykstra_fdr_stomp_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w151_d_dykstra_fdr_stomp_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w151_d_dykstra_fdr_stomp_cpu COMMAND test_w151_d_dykstra_fdr_stomp_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

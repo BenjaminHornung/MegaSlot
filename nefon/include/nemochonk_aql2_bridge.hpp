@@ -29,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include "nemochonk_w151_a_aql2_async_and_shutdown.hpp"
+
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -358,6 +360,9 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
     // ---- Host-side H2D writers (CPU only, before publish_h2d_fence) ----
     bool write_dsa_ctrl(int32_t past_len, const int64_t* tokens, int m, int32_t vocab_size) noexcept {
         if (m < 0 || m > kMaxBridgeVerifyM || (m > 0 && tokens == nullptr)) return false;
+        if (w151a::has_pending_drain()) {
+            (void)w151a::drain_pending_all(w151a::DrainReason::H2dBarrier);
+        }
         h2d.dsa_ctrl[0] = past_len;
         for (int i = 0; i < m; ++i) {
             int64_t tid = tokens[i];
@@ -368,6 +373,9 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
     }
 
     bool write_mtp_ctrl(int64_t tok_id, int32_t kv_pos, int32_t vocab_size) noexcept {
+        if (w151a::has_pending_drain()) {
+            (void)w151a::drain_pending_all(w151a::DrainReason::H2dBarrier);
+        }
         int64_t tid = tok_id;
         if (vocab_size > 0 && (tid < 0 || tid >= vocab_size)) tid = 0;
         h2d.mtp_ctrl[0] = static_cast<int32_t>(tid);
@@ -382,6 +390,9 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
                              int32_t n_emit,
                              float cum_prob,
                              int32_t vocab_size) noexcept {
+        if (w151a::has_pending_drain()) {
+            (void)w151a::drain_pending_all(w151a::DrainReason::H2dBarrier);
+        }
         int64_t tid = tok_in;
         if (vocab_size > 0 && (tid < 0 || tid >= vocab_size)) tid = 0;
         h2d.turbo_v3_ctrl[0] = static_cast<int32_t>(tid);
@@ -399,6 +410,9 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
 
     bool clear_v4_speed_mask(int m) noexcept {
         if (m < 0 || m > kMaxBridgeV4MaskBytes) return false;
+        if (w151a::has_pending_drain()) {
+            (void)w151a::drain_pending_all(w151a::DrainReason::H2dBarrier);
+        }
         if (m > 0) {
             std::memset(h2d.v4_speed_mask_bytes(), 0, static_cast<size_t>(m));
         }
@@ -407,6 +421,9 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
 
     bool write_v4_gate_scalars(const float* scalars, int count) noexcept {
         if (count < 0 || count > 32 || (count > 0 && scalars == nullptr)) return false;
+        if (w151a::has_pending_drain()) {
+            (void)w151a::drain_pending_all(w151a::DrainReason::H2dBarrier);
+        }
         if (count > 0) {
             std::memcpy(h2d.v4_gate_scalars, scalars, static_cast<size_t>(count) * sizeof(float));
         }
@@ -423,6 +440,9 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
         if (m < 0 || m > kMaxBridgeVerifyM || (m > 0 && row_seeds == nullptr)) {
             return false;
         }
+        if (w151a::has_pending_drain()) {
+            (void)w151a::drain_pending_all(w151a::DrainReason::H2dBarrier);
+        }
         if (n_drafts > 0) {
             std::memcpy(h2d.sample_draft_ids, draft_ids, static_cast<size_t>(n_drafts) * sizeof(int32_t));
         }
@@ -434,6 +454,9 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
 
     bool write_batch_pkt(const void* pkt, size_t bytes) noexcept {
         if (pkt == nullptr || bytes > sizeof(batch_pkt_h2d)) return false;
+        if (w151a::has_pending_drain()) {
+            (void)w151a::drain_pending_all(w151a::DrainReason::H2dBarrier);
+        }
         if (bytes > 0u) {
             std::memcpy(batch_pkt_h2d, pkt, bytes);
         }
@@ -456,6 +479,16 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
     // ---- Host-side D2H readers (CPU only, after acquire_d2h_fence) ----
     bool read_argmax(int32_t* out, int m) const noexcept {
         if (out == nullptr || m < 0 || m > kMaxBridgeVerifyM) return false;
+        if (w151a::has_pending_drain()) {
+            char err_buf[256] = {};
+            if (!w151a::drain_pending_all(w151a::DrainReason::D2hBarrier, err_buf, sizeof(err_buf))) {
+                std::fprintf(stderr,
+                             "[aql2_bridge] ERROR: pending async AQL drain failed before read_argmax: %s\n",
+                             err_buf);
+                return false;
+            }
+            acquire_d2h_fence();
+        }
         if (m > 0) {
             std::memcpy(out, d2h.argmax, static_cast<size_t>(m) * sizeof(int32_t));
         }
@@ -464,6 +497,16 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
 
     bool read_draft_pairs(uint32_t* out_u32, int n_pairs) const noexcept {
         if (out_u32 == nullptr || n_pairs < 0 || n_pairs > kMaxBridgeDraftPairs) return false;
+        if (w151a::has_pending_drain()) {
+            char err_buf[256] = {};
+            if (!w151a::drain_pending_all(w151a::DrainReason::D2hBarrier, err_buf, sizeof(err_buf))) {
+                std::fprintf(stderr,
+                             "[aql2_bridge] ERROR: pending async AQL drain failed before read_draft_pairs: %s\n",
+                             err_buf);
+                return false;
+            }
+            acquire_d2h_fence();
+        }
         if (n_pairs > 0) {
             std::memcpy(out_u32, d2h.draft_pair, static_cast<size_t>(n_pairs) * 2u * sizeof(uint32_t));
         }
@@ -472,6 +515,16 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
 
     bool read_batch_argmax(int32_t* out, int b) const noexcept {
         if (out == nullptr || b < 0 || b > kMaxBridgeVerifyM) return false;
+        if (w151a::has_pending_drain()) {
+            char err_buf[256] = {};
+            if (!w151a::drain_pending_all(w151a::DrainReason::D2hBarrier, err_buf, sizeof(err_buf))) {
+                std::fprintf(stderr,
+                             "[aql2_bridge] ERROR: pending async AQL drain failed before read_batch_argmax: %s\n",
+                             err_buf);
+                return false;
+            }
+            acquire_d2h_fence();
+        }
         if (b > 0) {
             std::memcpy(out, d2h.batch_argmax, static_cast<size_t>(b) * sizeof(int32_t));
         }
@@ -480,6 +533,16 @@ struct alignas(kBridgePageBytes) NefonAqlBridgePage {
 
     bool read_sample_out(void* out_rows, int m) const noexcept {
         if (out_rows == nullptr || m < 0 || m > kMaxBridgeVerifyM) return false;
+        if (w151a::has_pending_drain()) {
+            char err_buf[256] = {};
+            if (!w151a::drain_pending_all(w151a::DrainReason::D2hBarrier, err_buf, sizeof(err_buf))) {
+                std::fprintf(stderr,
+                             "[aql2_bridge] ERROR: pending async AQL drain failed before read_sample_out: %s\n",
+                             err_buf);
+                return false;
+            }
+            acquire_d2h_fence();
+        }
         if (m > 0) {
             std::memcpy(out_rows, d2h.sample_row_out, static_cast<size_t>(m) * 2u * sizeof(int32_t));
         }
@@ -546,6 +609,13 @@ public:
             ++stats_.skipped_v4_memsets;
             return true;
         }
+        // Wave-151-A: deterministically drain any in-flight async AQL submit before HIP stream sync / H2D copy.
+        if (w151a::has_pending_drain()) {
+            if (!w151a::drain_pending_all(w151a::DrainReason::H2dBarrier)) {
+                hip_stream_dirty_ = true;
+                return false;
+            }
+        }
         if (bridge_active && !caller_needs_h2d_copy) ++stats_.skipped_h2d_copies;
         if (bridge_active && !caller_needs_v4_memset) ++stats_.skipped_v4_memsets;
         if (stream_sync_fn) {
@@ -564,6 +634,10 @@ public:
         if (bridge_active && !caller_needs_d2h_copy) {
             ++stats_.skipped_d2h_copies;
         } else if (caller_needs_d2h_copy) {
+            // Wave-151-A: deterministically drain any in-flight async AQL submit before HIP D2H blit.
+            if (w151a::has_pending_drain()) {
+                (void)w151a::drain_pending_all(w151a::DrainReason::D2hBarrier);
+            }
             // Caller is about to enqueue a HIP D2H blit on stream_.
             hip_stream_dirty_ = true;
         }
@@ -1617,11 +1691,14 @@ public:
         p.est_gpu_ns = est;
 
         if (kind == GraphKind::Draft || kind == GraphKind::DraftV3Chain ||
+            (kind == GraphKind::BatchDecode && w151a::aql2_async_submit_enabled()) ||
             est <= cfg_.long_graph_threshold_ns) {
             p.use_active_first = true;
-            const uint64_t desired_ns = (kind == GraphKind::DraftV3Chain)
-                                            ? cfg_.v3_draft_active_window_ns
-                                            : cfg_.draft_active_window_ns;
+            const uint64_t desired_ns = (kind == GraphKind::BatchDecode && w151a::aql2_async_submit_enabled())
+                                            ? w151a::kDefaultBatchDecodeActiveSpinNs
+                                            : ((kind == GraphKind::DraftV3Chain)
+                                                   ? cfg_.v3_draft_active_window_ns
+                                                   : cfg_.draft_active_window_ns);
             const uint64_t active_ns = std::min(desired_ns, eff_timeout_ns);
             p.active_window_ticks = std::min(ns_to_hsa_ticks(active_ns, freq), total_ticks);
             p.phase1_blocked_ticks = 0u;
@@ -1658,6 +1735,30 @@ public:
             return false;
         }
         const uint64_t freq = (timestamp_freq_hz == 0u) ? 1'000'000'000ULL : timestamp_freq_hz;
+        // Wave-151-A: when NEFON_B4_AQL2_ASYNC_SUBMIT=1, BatchDecode uses bounded active spin +
+        // 50 us micro-yield with ZERO 7 ms /dev/kfd WaitState::Blocked sleep.
+        if (kind == GraphKind::BatchDecode && w151a::aql2_async_submit_enabled()) {
+            const uint64_t start_ticks = now_ticks_fn();
+            const bool ok = w151a::wait_batch_decode_no_blocked_sleep(
+                timeout_ns,
+                freq,
+                now_ticks_fn,
+                [&](uint64_t spin_ticks) noexcept { return wait_fn(spin_ticks, WaitState::Active); },
+                [](uint64_t sleep_ns) noexcept { w151a::default_micro_yield_ns(sleep_ns); },
+                [&]() noexcept {
+                    ++stats_.timeouts;
+                    if (on_timeout_inactivate) on_timeout_inactivate();
+                });
+            if (ok) {
+                ++stats_.active_hits;
+                const uint64_t now = now_ticks_fn();
+                const uint64_t elapsed = (now >= start_ticks) ? (now - start_ticks) : 0u;
+                update_ema(kind, hsa_ticks_to_ns(elapsed, freq));
+                return true;
+            }
+            detail::set_err(err, "HSA BatchDecode async completion timeout (queue poisoned)");
+            return false;
+        }
         const AdaptiveWaitPlan plan = compute_plan(kind, timeout_ns, freq);
         const uint64_t start_ticks = now_ticks_fn();
 

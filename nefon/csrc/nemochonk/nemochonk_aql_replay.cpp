@@ -4712,6 +4712,12 @@ hf::any_order::KernargSnapshotFn HsaCodeObjectCatalog::make_snapshot_fn(const Co
 // ============================================================================
 // Wave-81 Track 2: Process-Wide SharedReplayQueuePool Singleton (opt-in)
 // ============================================================================
+struct HsaReplayQueue::PooledLeaseHolder {
+    aql2_w81::SharedReplayQueuePool::QueueLease lease;
+    explicit PooledLeaseHolder(aql2_w81::SharedReplayQueuePool::QueueLease&& l) noexcept
+        : lease(std::move(l)) {}
+};
+
 namespace {
 
 aql2_w81::SharedReplayQueuePool& shared_replay_queue_pool() {
@@ -4982,6 +4988,19 @@ bool HsaReplayQueue::init(uint32_t min_ring_capacity,
 }
 
 void HsaReplayQueue::destroy() noexcept {
+    // Wave-151-A: drain any deferred async submission BEFORE tearing down queue/signal/slab.
+    if (async_pending_ && !lifecycle_.is_poisoned()) {
+        (void)wait_pending_completion_ex(pending_kind_, pending_timeout_ns_, nullptr);
+    }
+    if (pending_lease_) {
+        if (pending_lease_->lease && (lifecycle_.is_poisoned() || pool_quarantined_ || async_pending_)) {
+            pending_lease_->lease.mark_poisoned();
+            pool_quarantined_ = true;
+        }
+        pending_lease_.reset();
+    }
+    async_pending_ = false;
+
     // Astra P0-(b) / W81-03a: drain/quiesce/destroy queue FIRST; refuse to free signal/kernarg slab
     // (or shut down HSA) if poisoned/unquiesced — including in shared-pool mode where queue_ == nullptr!
     bool q_quiesced = false;
@@ -5166,6 +5185,29 @@ bool HsaReplayQueue::wait_completion_adaptive(aql2_w81::GraphKind kind,
     if (expected != 0) {
         return wait_completion(timeout_ns, expected, err);
     }
+    // Wave-151-A: avoid 7 ms /dev/kfd BLOCKED sleep on BatchDecode when NEFON_B4_AQL2_ASYNC_SUBMIT=1.
+    if (kind == aql2_w81::GraphKind::BatchDecode && w151a::aql2_async_submit_enabled()) {
+        const bool ok = w151a::wait_batch_decode_no_blocked_sleep(
+            timeout_ns,
+            timestamp_freq_hz_,
+            []() noexcept { return query_hsa_timestamp_ticks(); },
+            [this](uint64_t spin_ticks) noexcept {
+                return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                    completion_signal_, HSA_SIGNAL_CONDITION_LT, 1, spin_ticks, HSA_WAIT_STATE_ACTIVE));
+            },
+            [](uint64_t sleep_ns) noexcept { w151a::default_micro_yield_ns(sleep_ns); },
+            [this]() noexcept {
+                lifecycle_.mark_poisoned();
+                if (queue_ != nullptr) (void)hsa_queue_inactivate(queue_);
+            });
+        if (ok) {
+            lifecycle_.mark_completed();
+        } else {
+            lifecycle_.mark_poisoned();
+            set_err(err, "HSA BatchDecode async completion signal timeout (queue poisoned)");
+        }
+        return ok;
+    }
     const bool ok = adaptive_wait_.wait_lt_one(
         kind,
         timeout_ns,
@@ -5317,6 +5359,237 @@ bool HsaReplayQueue::replay_sync_pooled(AqlReplayPlan& plan,
                                         uint64_t timeout_ns,
                                         std::string* err) noexcept {
     return replay_sync_pooled_ex(plan, kind, timeout_ns, err) == ReplayOutcome::Completed;
+}
+
+ReplayOutcome HsaReplayQueue::submit_async_ex(AqlReplayPlan& plan,
+                                              aql2_w81::GraphKind kind,
+                                              uint64_t timeout_ns,
+                                              std::string* err) noexcept {
+    // 1-step pipelining: drain any prior in-flight step before overwriting ring/signal.
+    if (async_pending_) {
+        const ReplayOutcome prev = wait_pending_completion_ex(pending_kind_, pending_timeout_ns_, err);
+        if (prev != ReplayOutcome::Completed) {
+            return ReplayOutcome::SubmittedUnknown;
+        }
+    }
+    if (use_shared_queue_pool_) {
+        if (kernarg_slab_ == nullptr || !matched_pci_.valid) {
+            set_err(err, "submit_async_ex: pooled mode not initialized");
+            return ReplayOutcome::NotSubmitted;
+        }
+        if (lifecycle_.is_poisoned() || pool_quarantined_) {
+            set_err(err, "submit_async_ex: session/pool poisoned from prior unquiesced submit");
+            return ReplayOutcome::SubmittedUnknown;
+        }
+        const aql2_w81::SharedQueueKey key{
+            matched_pci_.domain, matched_pci_.bus, matched_pci_.device, matched_pci_.function};
+        auto lease = shared_replay_queue_pool().acquire(
+            key, std::max(min_ring_capacity_, plan.required_ring_capacity), err);
+        if (!lease) {
+            return ReplayOutcome::NotSubmitted;
+        }
+        auto* q = static_cast<hsa_queue_t*>(lease->handle);
+        hsa_signal_t sig{lease->signal_handle};
+        if (q == nullptr || sig.handle == 0u) {
+            lease.mark_poisoned();
+            set_err(err, "submit_async_ex: invalid leased queue or signal");
+            return ReplayOutcome::NotSubmitted;
+        }
+        if (lease->queue_uid != last_pooled_queue_uid_) {
+            plan.bind_completion_signal(sig.handle);
+            last_pooled_queue_uid_ = lease->queue_uid;
+        }
+        hsa_signal_silent_store_relaxed(sig, 1);
+        std::atomic_thread_fence(std::memory_order_release);
+
+        if (kernargs_in_vram_) {
+            if (skip_clean_kernarg_flush_) {
+                kernarg_flush_.flush_if_dirty([this]() {
+                    flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+                });
+            } else {
+                flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+            }
+        }
+
+        RingView view{};
+        view.base_address = static_cast<uint8_t*>(q->base_address);
+        view.capacity = q->size;
+        view.load_read_index = [q]() { return hsa_queue_load_read_index_scacquire(q); };
+        view.load_write_index = [q]() { return hsa_queue_load_write_index_relaxed(q); };
+        view.store_write_index_release = [q](uint64_t v) { hsa_queue_store_write_index_screlease(q, v); };
+        view.ring_doorbell_release = [q](uint64_t v) {
+            hsa_signal_store_screlease(q->doorbell_signal, static_cast<hsa_signal_value_t>(v));
+        };
+        view.cached_read_index = &lease->cached_read_index;
+        const EmitResult er = AqlRingEmitter::emit_batch(view, plan);
+        if (!er.ok) {
+            const ReplayOutcome fail_kind = classify_emit_failure(er.packets_emitted, er.doorbell_rings);
+            set_err(err, er.error);
+            if (fail_kind == ReplayOutcome::SubmittedUnknown) {
+                active_pooled_queue_uid_ = lease->queue_uid;
+                pool_quarantined_ = true;
+                lease.mark_poisoned();
+                lifecycle_.mark_submitted();
+                lifecycle_.mark_poisoned();
+            }
+            return fail_kind;
+        }
+        active_pooled_queue_uid_ = lease->queue_uid;
+        lease.mark_submitted();
+        lifecycle_.mark_submitted();
+        pending_lease_ = std::make_unique<PooledLeaseHolder>(std::move(lease));
+        pending_kind_ = kind;
+        pending_timeout_ns_ = timeout_ns;
+        async_pending_ = true;
+        return ReplayOutcome::Completed;
+    }
+
+    if (lifecycle_.is_poisoned()) {
+        set_err(err, "submit_async_ex: replay queue poisoned after prior unquiesced submit");
+        return ReplayOutcome::SubmittedUnknown;
+    }
+    if (!reset_completion_signal(1, err)) {
+        return lifecycle_.is_poisoned() ? ReplayOutcome::SubmittedUnknown : ReplayOutcome::NotSubmitted;
+    }
+    const auto res = emit_batch(plan);
+    if (!res.ok) {
+        set_err(err, res.error);
+        const ReplayOutcome fail_kind = classify_emit_failure(res.packets_emitted, res.doorbell_rings);
+        if (fail_kind == ReplayOutcome::SubmittedUnknown) {
+            lifecycle_.mark_poisoned();
+        }
+        return fail_kind;
+    }
+    pending_kind_ = kind;
+    pending_timeout_ns_ = timeout_ns;
+    async_pending_ = true;
+    return ReplayOutcome::Completed;
+}
+
+ReplayOutcome HsaReplayQueue::wait_pending_completion_ex(aql2_w81::GraphKind kind,
+                                                         uint64_t timeout_ns,
+                                                         std::string* err) noexcept {
+    if (!async_pending_) {
+        return lifecycle_.is_poisoned() ? ReplayOutcome::SubmittedUnknown : ReplayOutcome::Completed;
+    }
+    const uint64_t eff_timeout_ns = (timeout_ns == 0u) ? pending_timeout_ns_ : timeout_ns;
+    const bool use_no_blocked_sleep =
+        (kind == aql2_w81::GraphKind::BatchDecode) && w151a::aql2_async_submit_enabled();
+
+    if (pending_lease_ && pending_lease_->lease) {
+        auto& lease = pending_lease_->lease;
+        auto* q = static_cast<hsa_queue_t*>(lease->handle);
+        hsa_signal_t sig{lease->signal_handle};
+        const uint64_t freq_hz = (lease->timestamp_freq_hz != 0u) ? lease->timestamp_freq_hz : timestamp_freq_hz_;
+        bool wait_ok = false;
+        if (use_no_blocked_sleep) {
+            wait_ok = w151a::wait_batch_decode_no_blocked_sleep(
+                eff_timeout_ns,
+                freq_hz,
+                []() noexcept { return query_hsa_timestamp_ticks(); },
+                [sig](uint64_t spin_ticks) noexcept {
+                    return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                        sig, HSA_SIGNAL_CONDITION_LT, 1, spin_ticks, HSA_WAIT_STATE_ACTIVE));
+                },
+                [](uint64_t sleep_ns) noexcept { w151a::default_micro_yield_ns(sleep_ns); },
+                [q, &lease, this]() noexcept {
+                    pool_quarantined_ = true;
+                    lease.mark_poisoned();
+                    lifecycle_.mark_poisoned();
+                    if (q != nullptr) (void)hsa_queue_inactivate(q);
+                });
+            if (!wait_ok) {
+                set_err(err, "HSA BatchDecode pooled async completion timeout (queue poisoned)");
+            }
+        } else if (use_adaptive_wait_) {
+            wait_ok = adaptive_wait_.wait_lt_one(
+                kind,
+                eff_timeout_ns,
+                freq_hz,
+                []() { return query_hsa_timestamp_ticks(); },
+                [sig](uint64_t wait_ticks, aql2_w81::WaitState st) {
+                    const hsa_wait_state_t hsa_st =
+                        (st == aql2_w81::WaitState::Active) ? HSA_WAIT_STATE_ACTIVE : HSA_WAIT_STATE_BLOCKED;
+                    return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                        sig, HSA_SIGNAL_CONDITION_LT, 1, wait_ticks, hsa_st));
+                },
+                [q, &lease, this]() {
+                    pool_quarantined_ = true;
+                    lease.mark_poisoned();
+                    lifecycle_.mark_poisoned();
+                    if (q != nullptr) (void)hsa_queue_inactivate(q);
+                },
+                err);
+        } else {
+            QueueLifecycleGuard step_guard{};
+            step_guard.mark_submitted();
+            wait_ok = step_guard.wait_until_deadline(
+                eff_timeout_ns,
+                freq_hz,
+                0,
+                []() { return query_hsa_timestamp_ticks(); },
+                [sig](uint64_t wait_ticks) {
+                    return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                        sig, HSA_SIGNAL_CONDITION_EQ, 0, wait_ticks, HSA_WAIT_STATE_BLOCKED));
+                },
+                [q, &lease, this]() {
+                    pool_quarantined_ = true;
+                    lease.mark_poisoned();
+                    lifecycle_.mark_poisoned();
+                    if (q != nullptr) (void)hsa_queue_inactivate(q);
+                },
+                err);
+        }
+        async_pending_ = false;
+        if (wait_ok) {
+            active_pooled_queue_uid_ = 0u;
+            lease.mark_completed();
+            lifecycle_.mark_completed();
+            pending_lease_.reset();
+            return ReplayOutcome::Completed;
+        }
+        pool_quarantined_ = true;
+        lease.mark_poisoned();
+        lifecycle_.mark_poisoned();
+        pending_lease_.reset();
+        return ReplayOutcome::SubmittedUnknown;
+    }
+
+    bool wait_ok = false;
+    if (use_no_blocked_sleep) {
+        if (completion_signal_.handle == 0) {
+            async_pending_ = false;
+            lifecycle_.mark_poisoned();
+            set_err(err, "completion signal not initialized during async wait");
+            return ReplayOutcome::SubmittedUnknown;
+        }
+        wait_ok = w151a::wait_batch_decode_no_blocked_sleep(
+            eff_timeout_ns,
+            timestamp_freq_hz_,
+            []() noexcept { return query_hsa_timestamp_ticks(); },
+            [this](uint64_t spin_ticks) noexcept {
+                return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                    completion_signal_, HSA_SIGNAL_CONDITION_LT, 1, spin_ticks, HSA_WAIT_STATE_ACTIVE));
+            },
+            [](uint64_t sleep_ns) noexcept { w151a::default_micro_yield_ns(sleep_ns); },
+            [this]() noexcept {
+                lifecycle_.mark_poisoned();
+                if (queue_ != nullptr) (void)hsa_queue_inactivate(queue_);
+            });
+        if (wait_ok) {
+            lifecycle_.mark_completed();
+        } else {
+            lifecycle_.mark_poisoned();
+            set_err(err, "HSA BatchDecode async completion timeout (queue poisoned)");
+        }
+    } else {
+        wait_ok = use_adaptive_wait_
+                      ? wait_completion_adaptive(kind, eff_timeout_ns, 0, err)
+                      : wait_completion(eff_timeout_ns, 0, err);
+    }
+    async_pending_ = false;
+    return wait_ok ? ReplayOutcome::Completed : ReplayOutcome::SubmittedUnknown;
 }
 
 // ============================================================================
@@ -5480,6 +5753,12 @@ bool HsaDualReplayQueue::init(uint32_t min_ring_capacity_q0,
 }
 
 void HsaDualReplayQueue::destroy() noexcept {
+    // Wave-151-A: drain any deferred async submission BEFORE tearing down queues/signals/slab.
+    if (async_pending_ && !lifecycle_.is_poisoned()) {
+        (void)wait_pending_completion_ex(pending_kind_, pending_timeout_ns_, nullptr);
+    }
+    async_pending_ = false;
+
     bool q_quiesced = false;
     const bool safe_to_free = lifecycle_.prepare_safe_teardown(
         kDefaultWaitTimeoutNs,
@@ -5670,6 +5949,30 @@ bool HsaDualReplayQueue::wait_completion_adaptive(aql2_w81::GraphKind kind,
     if (expected != 0) {
         return wait_completion(timeout_ns, expected, err);
     }
+    // Wave-151-A: avoid 7 ms /dev/kfd BLOCKED sleep on BatchDecode when NEFON_B4_AQL2_ASYNC_SUBMIT=1.
+    if (kind == aql2_w81::GraphKind::BatchDecode && w151a::aql2_async_submit_enabled()) {
+        const bool ok = w151a::wait_batch_decode_no_blocked_sleep(
+            timeout_ns,
+            timestamp_freq_hz_,
+            []() noexcept { return query_hsa_timestamp_ticks(); },
+            [this](uint64_t spin_ticks) noexcept {
+                return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                    master_signal_, HSA_SIGNAL_CONDITION_LT, 1, spin_ticks, HSA_WAIT_STATE_ACTIVE));
+            },
+            [](uint64_t sleep_ns) noexcept { w151a::default_micro_yield_ns(sleep_ns); },
+            [this]() noexcept {
+                lifecycle_.mark_poisoned();
+                if (q_aux_ != nullptr) (void)hsa_queue_inactivate(q_aux_);
+                if (q_main_ != nullptr) (void)hsa_queue_inactivate(q_main_);
+            });
+        if (ok) {
+            lifecycle_.mark_completed();
+        } else {
+            lifecycle_.mark_poisoned();
+            set_err(err, "HSA dual-queue BatchDecode async completion signal timeout (poisoned)");
+        }
+        return ok;
+    }
     const bool ok = adaptive_wait_.wait_lt_one(
         kind,
         timeout_ns,
@@ -5693,6 +5996,84 @@ bool HsaDualReplayQueue::wait_completion_adaptive(aql2_w81::GraphKind kind,
         lifecycle_.mark_poisoned();
     }
     return ok;
+}
+
+ReplayOutcome HsaDualReplayQueue::submit_async_ex(const AqlDualQueuePlan& plan,
+                                                  aql2_w81::GraphKind kind,
+                                                  uint64_t timeout_ns,
+                                                  std::string* err) noexcept {
+    if (async_pending_) {
+        const ReplayOutcome prev = wait_pending_completion_ex(pending_kind_, pending_timeout_ns_, err);
+        if (prev != ReplayOutcome::Completed) {
+            return ReplayOutcome::SubmittedUnknown;
+        }
+    }
+    if (lifecycle_.is_poisoned()) {
+        set_err(err, "dual replay queue poisoned after prior unquiesced submit");
+        return ReplayOutcome::SubmittedUnknown;
+    }
+    if (!reset_signals(err)) {
+        return lifecycle_.is_poisoned() ? ReplayOutcome::SubmittedUnknown : ReplayOutcome::NotSubmitted;
+    }
+    const auto res = emit_dual_batch(plan);
+    if (!res.ok) {
+        set_err(err, res.error);
+        const ReplayOutcome fail_kind = classify_emit_failure(
+            res.q0.packets_emitted + res.q1.packets_emitted,
+            res.q0.doorbell_rings + res.q1.doorbell_rings);
+        if (fail_kind == ReplayOutcome::SubmittedUnknown) {
+            lifecycle_.mark_poisoned();
+        }
+        return fail_kind;
+    }
+    pending_kind_ = kind;
+    pending_timeout_ns_ = timeout_ns;
+    async_pending_ = true;
+    return ReplayOutcome::Completed;
+}
+
+ReplayOutcome HsaDualReplayQueue::wait_pending_completion_ex(aql2_w81::GraphKind kind,
+                                                             uint64_t timeout_ns,
+                                                             std::string* err) noexcept {
+    if (!async_pending_) {
+        return lifecycle_.is_poisoned() ? ReplayOutcome::SubmittedUnknown : ReplayOutcome::Completed;
+    }
+    const uint64_t eff_timeout_ns = (timeout_ns == 0u) ? pending_timeout_ns_ : timeout_ns;
+    bool ok = false;
+    if (kind == aql2_w81::GraphKind::BatchDecode && w151a::aql2_async_submit_enabled()) {
+        if (master_signal_.handle == 0) {
+            async_pending_ = false;
+            lifecycle_.mark_poisoned();
+            set_err(err, "2-queue master signal not initialized during async wait");
+            return ReplayOutcome::SubmittedUnknown;
+        }
+        ok = w151a::wait_batch_decode_no_blocked_sleep(
+            eff_timeout_ns,
+            timestamp_freq_hz_,
+            []() noexcept { return query_hsa_timestamp_ticks(); },
+            [this](uint64_t spin_ticks) noexcept {
+                return static_cast<int64_t>(hsa_signal_wait_scacquire(
+                    master_signal_, HSA_SIGNAL_CONDITION_LT, 1, spin_ticks, HSA_WAIT_STATE_ACTIVE));
+            },
+            [](uint64_t sleep_ns) noexcept { w151a::default_micro_yield_ns(sleep_ns); },
+            [this]() noexcept {
+                lifecycle_.mark_poisoned();
+                if (q_aux_ != nullptr) (void)hsa_queue_inactivate(q_aux_);
+                if (q_main_ != nullptr) (void)hsa_queue_inactivate(q_main_);
+            });
+        if (ok) {
+            lifecycle_.mark_completed();
+        } else {
+            lifecycle_.mark_poisoned();
+            set_err(err, "HSA dual-queue BatchDecode async completion timeout (poisoned)");
+        }
+    } else {
+        ok = use_adaptive_wait_
+                 ? wait_completion_adaptive(kind, eff_timeout_ns, 0, err)
+                 : wait_completion(eff_timeout_ns, 0, err);
+    }
+    async_pending_ = false;
+    return ok ? ReplayOutcome::Completed : ReplayOutcome::SubmittedUnknown;
 }
 
 // ============================================================================
@@ -5822,9 +6203,106 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
     return true;
 }
 
+bool AqlReplaySession::tls_drain_hook(void* ctx,
+                                      w151a::DrainReason reason,
+                                      char* err_buf,
+                                      size_t err_cap) noexcept {
+    auto* self = static_cast<AqlReplaySession*>(ctx);
+    if (self == nullptr) return true;
+    std::string err;
+    const ReplayOutcome oc = self->wait_pending_internal(self->last_async_timeout_ns_, &err, reason);
+    if (oc != ReplayOutcome::Completed && err_buf != nullptr && err_cap > 0u) {
+        const size_t n = std::min(err.size(), err_cap - 1u);
+        std::memcpy(err_buf, err.data(), n);
+        err_buf[n] = '\0';
+    }
+    return oc == ReplayOutcome::Completed;
+}
+
+ReplayOutcome AqlReplaySession::wait_pending_internal(uint64_t timeout_ns,
+                                                      std::string* err,
+                                                      w151a::DrainReason reason) noexcept {
+    const uint64_t eff_timeout_ns = (timeout_ns == 0u) ? last_async_timeout_ns_ : timeout_ns;
+    const auto oc = async_fsm_.drain_if_pending(
+        reason,
+        [this, eff_timeout_ns, err]() noexcept -> bool {
+            if (mode_ == AqlReplayMode::Tier3DualQueue) {
+                return dual_queue_.wait_pending_completion_ex(last_async_kind_, eff_timeout_ns, err) ==
+                       ReplayOutcome::Completed;
+            }
+            if (mode_ == AqlReplayMode::Tier1System || mode_ == AqlReplayMode::Tier2Coalesced) {
+                return single_queue_.wait_pending_completion_ex(last_async_kind_, eff_timeout_ns, err) ==
+                       ReplayOutcome::Completed;
+            }
+            return true;
+        });
+    if (drain_hook_registered_) {
+        w151a::unregister_pending_drain(this);
+        drain_hook_registered_ = false;
+    }
+    return static_cast<ReplayOutcome>(oc);
+}
+
+ReplayOutcome AqlReplaySession::replay_wait_pending_ex(uint64_t timeout_ns,
+                                                       std::string* err,
+                                                       w151a::DrainReason reason) noexcept {
+    return wait_pending_internal(timeout_ns, err, reason);
+}
+
+ReplayOutcome AqlReplaySession::replay_submit_ex(aql2_w81::GraphKind kind,
+                                                 uint64_t timeout_ns,
+                                                 std::string* err) noexcept {
+    if (mode_ == AqlReplayMode::Off) {
+        set_err(err, "AqlReplaySession not built");
+        return ReplayOutcome::NotSubmitted;
+    }
+    const uint64_t eff_timeout_ns = (timeout_ns == 0u) ? kDefaultWaitTimeoutNs : timeout_ns;
+    const auto oc = async_fsm_.submit_pipelined(
+        [this, err]() noexcept -> bool {
+            if (mode_ == AqlReplayMode::Tier3DualQueue) {
+                return dual_queue_.wait_pending_completion_ex(last_async_kind_, last_async_timeout_ns_, err) ==
+                       ReplayOutcome::Completed;
+            }
+            return single_queue_.wait_pending_completion_ex(last_async_kind_, last_async_timeout_ns_, err) ==
+                   ReplayOutcome::Completed;
+        },
+        [this, kind, eff_timeout_ns, err]() noexcept -> w151a::AsyncStepOutcome {
+            const ReplayOutcome emit_oc =
+                (mode_ == AqlReplayMode::Tier3DualQueue)
+                    ? dual_queue_.submit_async_ex(dual_plan_, kind, eff_timeout_ns, err)
+                    : single_queue_.submit_async_ex(single_plan_, kind, eff_timeout_ns, err);
+            return static_cast<w151a::AsyncStepOutcome>(emit_oc);
+        });
+    if (oc == w151a::AsyncStepOutcome::Completed) {
+        last_async_kind_ = kind;
+        last_async_timeout_ns_ = eff_timeout_ns;
+        if (w151a::register_pending_drain(this, &AqlReplaySession::tls_drain_hook)) {
+            drain_hook_registered_ = true;
+        }
+        return ReplayOutcome::Completed;
+    }
+    if (drain_hook_registered_) {
+        w151a::unregister_pending_drain(this);
+        drain_hook_registered_ = false;
+    }
+    return static_cast<ReplayOutcome>(oc);
+}
+
 ReplayOutcome AqlReplaySession::replay_sync_ex(aql2_w81::GraphKind kind,
                                                uint64_t timeout_ns,
                                                std::string* err) noexcept {
+    // Wave-151-A: when NEFON_B4_AQL2_ASYNC_SUBMIT=1, BatchDecode uses 1-step pipelined
+    // non-blocking submit; current work drains deterministically at D2H/H2D/teardown barriers
+    // using bounded active spin + 50 us micro-yield (ZERO 7 ms /dev/kfd BLOCKED sleep).
+    if (w151a::aql2_async_submit_enabled() && kind == aql2_w81::GraphKind::BatchDecode) {
+        return replay_submit_ex(kind, timeout_ns, err);
+    }
+    if (has_pending_async()) {
+        const ReplayOutcome prev = replay_wait_pending_ex(timeout_ns, err, w151a::DrainReason::PipelinePrev);
+        if (prev != ReplayOutcome::Completed) {
+            return ReplayOutcome::SubmittedUnknown;
+        }
+    }
     if (mode_ == AqlReplayMode::Tier3DualQueue) {
         if (dual_queue_.is_poisoned()) {
             set_err(err, "dual replay queue poisoned after prior unquiesced submit");
@@ -5904,10 +6382,17 @@ AqlReplaySession::~AqlReplaySession() {
 }
 
 void AqlReplaySession::destroy() noexcept {
+    if (has_pending_async()) {
+        (void)wait_pending_internal(last_async_timeout_ns_, nullptr, w151a::DrainReason::Teardown);
+    } else if (drain_hook_registered_) {
+        w151a::unregister_pending_drain(this);
+        drain_hook_registered_ = false;
+    }
     single_queue_.destroy();
     dual_queue_.destroy();
     single_plan_ = AqlReplayPlan{};
     dual_plan_ = AqlDualQueuePlan{};
+    async_fsm_.reset_for_init();
     mode_ = AqlReplayMode::Off;
 }
 #endif

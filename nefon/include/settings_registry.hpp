@@ -2488,6 +2488,8 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-146-A: F1 Col-Tiled QKV+Gate + N101-H91C NT Tier-2 MALL Guard (default OFF) ----
         detail::mk_bool("NEFON_B4_GDP_F1_COLTILED_QKV_GATE", "0",
                         "Wave-146-A (N96-H45A F1): opt-in column-tiled QKV+Z-Gate+Decay+Beta BF16 fused projection kernel (<= 104 VGPR, <= 8 KiB LDS, 0/0 spills on gfx1100; direct F2-packed output eliminates F2 pack adapter when both F1+F2 are ON). Default 0 = legacy path"),
+        detail::mk_bool("NEFON_B4_GDP_F1_EXL3_SWZ", "0",
+                        "Wave-151-B (N113-H213 F1-EXL3): opt-in C4_K64_SWZ fused EXL3 mul1 unpack + col-tiled QKV+Z-Gate+Decay+Beta Wave32 kernel (stride=36 swizzled LDS <= 2 KiB, 0 BC, 0/0 spills on gfx1100). Default 0 = legacy path"),
         detail::mk_bool("NEFON_B4_MALL_NT_TIER2_BYPASS", "0",
                         "Wave-146-A (N101-H91C): opt-in Non-Temporal Tier-2 MALL bypass guard enforcing 48.0 + 18.0 + 5.06 = 71.06 MiB <= 96 MiB resident MALL budget (forces nt_override=1 on Tier-2 27.56 MiB streaming weights and rejects double-resident scratch aliases). Default 0 = legacy path"),
         // ---- Wave-138-B / CONTRACT_14: GDP-H3 fork planner + per-row 2-LoRA routing (default OFF) ----
@@ -2590,6 +2592,25 @@ inline const std::vector<Spec>& registry() {
                         "Wave-150-D (V26-C): opt-in exact Lugannani-Rice saddlepoint extreme-tail risk estimator (10^-3..10^-12 with removable-singularity series near t*->0; default 0 = OFF)"),
         detail::mk_bool("NEFON_RATE_DIST_BLAHUT_ARIMOTO", "0",
                         "Wave-150-D (Z32): opt-in exact discrete Blahut-Arimoto rate-distortion/capacity allocator and restarted GMRES(20)+ILU(0) non-symmetric Krylov solver (default 0 = OFF)"),
+        // ---- Wave-151-A: AQL-2 Non-Blocking Submit/Wait Split + Bounded SIGTERM Shutdown ----
+        detail::mk_bool("NEFON_B4_AQL2_ASYNC_SUBMIT", "0",
+                        "Wave-151-A Pillar 1: opt-in 1-step pipelined non-blocking AQL-2 submit/wait split for BatchDecode with low-latency bounded HSA_WAIT_STATE_ACTIVE spin + 50 us micro-yield (eliminates 7 ms /dev/kfd BLOCKED sleep while draining deterministically on D2H/H2D/teardown barriers). Default 0 = legacy synchronous replay"),
+        detail::mk_int("NEFON_SHUTDOWN_JOIN_TIMEOUT_MS", "2000", 50, 30000,
+                       "Wave-151-A Pillar 2: bounded shutdown join timeout in milliseconds for HeteroStreamBatchRunner::stop() and SIGTERM SignalWatcher hard watchdog (default 2000, range 50..30000)"),
+        // ---- Wave-151-C (N112-Z36 / N113-H213): GP Matern-5/2 Auto-Tuner, 256-Particle OCuLink Filter, RCU-Capped HotPerm Swapper (default OFF) ----
+        detail::mk_bool("NEFON_B4_GP_MATERN52_AUTOTUNER", "0",
+                        "Wave-151-C (N112-Z36): opt-in exact isotropic/ARD Matern-5/2 3D Gaussian Process Expected-Improvement Bayesian online auto-tuner for (M, global_cap, T_reset) with Zero-TTM-Cliff feasibility mask (default 0 = OFF)"),
+        detail::mk_bool("NEFON_OCULINK_PARTICLE_FILTER_256", "0",
+                        "Wave-151-C (N112-Z36): opt-in zero-alloc 256-particle Kitagawa systematic-resampling state-space filter for bimodal OCuLink latency/glitch regime tracking (default 0 = OFF)"),
+        detail::mk_bool("NEFON_MOE_RCU_CAPPED_HOTPERM_SWAP", "0",
+                        "Wave-151-C (N113-H213): opt-in bounded-DMA (<=128 cold / <=256 hot per epoch) 2-tier SPLIT(1.00, 0.90) / SPLIT_AW(0.90, 0.50) double-buffered RCU HotPerm swapper (default 0 = OFF)"),
+        // ---- Wave-151-D (N113-Z37): Exact Dykstra Polytope Projection, BH/BY-FDR Expert-Drift, STOMP Matrix Profile (default OFF) ----
+        detail::mk_bool("NEFON_ALLOC_DYKSTRA_PROJECTION", "0",
+                        "Wave-151-D (N113-Z37): opt-in exact Boyle-Dykstra alternating projection onto intersecting box and hardware half-space constraints (XTX/Pro-VII/OCuLink/CCD0) with KKT certification (default 0 = OFF)"),
+        detail::mk_bool("NEFON_MOE_BH_BY_FDR_DRIFT", "0",
+                        "Wave-151-D (N113-Z37): opt-in exact Benjamini-Hochberg (BH) and Benjamini-Yekutieli (BY) FDR live MoE expert-drift detector with Laplace Mills-ratio log-p tail (default 0 = OFF)"),
+        detail::mk_bool("NEFON_TELEMETRY_STOMP_DISCORD", "0",
+                        "Wave-151-D (N113-Z37): opt-in exact O(n^2) STOMP Matrix Profile motif and amplitude-matched shape-discord telemetry engine with flatline sigma-floor guard (default 0 = OFF)"),
     };
     return reg;
 }

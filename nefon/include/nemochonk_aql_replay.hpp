@@ -1051,14 +1051,28 @@ public:
                             aql2_w81::GraphKind kind,
                             uint64_t timeout_ns = kDefaultWaitTimeoutNs,
                             std::string* err = nullptr) noexcept;
+    // Wave-151-A: split non-blocking submit + deferred completion wait (supports both dedicated & pooled queues).
+    ReplayOutcome submit_async_ex(AqlReplayPlan& plan,
+                                  aql2_w81::GraphKind kind,
+                                  uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                  std::string* err = nullptr) noexcept;
+    ReplayOutcome wait_pending_completion_ex(aql2_w81::GraphKind kind,
+                                             uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                             std::string* err = nullptr) noexcept;
+    bool has_pending_async() const noexcept { return async_pending_; }
 
 private:
+    struct PooledLeaseHolder;
     bool hsa_initialized_by_us_ = false;
     bool use_shared_queue_pool_ = false;
     bool skip_clean_kernarg_flush_ = false;
     bool use_adaptive_wait_ = false;
     bool pool_quarantined_ = false;
     bool unquiesced_leaked_ = false;
+    bool async_pending_ = false;
+    aql2_w81::GraphKind pending_kind_ = aql2_w81::GraphKind::BatchDecode;
+    uint64_t pending_timeout_ns_ = kDefaultWaitTimeoutNs;
+    std::unique_ptr<PooledLeaseHolder> pending_lease_;
     uint32_t min_ring_capacity_ = kMinRecommendedRingCapacity;
     uint64_t last_pooled_queue_uid_ = 0;
     uint64_t active_pooled_queue_uid_ = 0;
@@ -1123,12 +1137,24 @@ public:
                                   uint64_t timeout_ns = kDefaultWaitTimeoutNs,
                                   hsa_signal_value_t expected = 0,
                                   std::string* err = nullptr) noexcept;
+    // Wave-151-A: split non-blocking submit + deferred completion wait.
+    ReplayOutcome submit_async_ex(const AqlDualQueuePlan& plan,
+                                  aql2_w81::GraphKind kind,
+                                  uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                  std::string* err = nullptr) noexcept;
+    ReplayOutcome wait_pending_completion_ex(aql2_w81::GraphKind kind,
+                                             uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                             std::string* err = nullptr) noexcept;
+    bool has_pending_async() const noexcept { return async_pending_; }
 
 private:
     bool hsa_initialized_by_us_ = false;
     bool skip_clean_kernarg_flush_ = false;
     bool use_adaptive_wait_ = false;
     bool unquiesced_leaked_ = false;
+    bool async_pending_ = false;
+    aql2_w81::GraphKind pending_kind_ = aql2_w81::GraphKind::BatchDecode;
+    uint64_t pending_timeout_ns_ = kDefaultWaitTimeoutNs;
     uint64_t cached_read_index_main_ = 0;
     uint64_t cached_read_index_aux_ = 0;
     QueueLifecycleGuard lifecycle_{};
@@ -1172,9 +1198,21 @@ public:
                                   std::string* err = nullptr,
                                   const ReplayQueueOptions& queue_opts = ReplayQueueOptions::recommended_rdna3());
 
+    // Wave-151-A: non-blocking submit + deferred completion wait split.
+    ReplayOutcome replay_submit_ex(aql2_w81::GraphKind kind,
+                                   uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                   std::string* err = nullptr) noexcept;
+    ReplayOutcome replay_wait_pending_ex(uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                                         std::string* err = nullptr,
+                                         w151a::DrainReason reason = w151a::DrainReason::Explicit) noexcept;
+    bool has_pending_async() const noexcept { return async_fsm_.is_in_flight(); }
+
     // 3. Execute one full decode/verify graph step and wait for SYSTEM-scoped completion.
     //    `replay_sync_ex()` distinguishes NotSubmitted (safe hipGraphLaunch fallback) from
     //    SubmittedUnknown (timeout/post-submit error: MUST quarantine & abort, NO fallback).
+    //    When NEFON_B4_AQL2_ASYNC_SUBMIT=1 and kind==BatchDecode, uses 1-step pipelined
+    //    non-blocking submit (draining prior pending work first; current work drained on
+    //    D2H/H2D/teardown barriers).
     ReplayOutcome replay_sync_ex(aql2_w81::GraphKind kind,
                                  uint64_t timeout_ns = kDefaultWaitTimeoutNs,
                                  std::string* err = nullptr) noexcept;
@@ -1191,11 +1229,23 @@ public:
     void destroy() noexcept;
 
 private:
+    static bool tls_drain_hook(void* ctx,
+                               w151a::DrainReason reason,
+                               char* err_buf,
+                               size_t err_cap) noexcept;
+    ReplayOutcome wait_pending_internal(uint64_t timeout_ns,
+                                        std::string* err,
+                                        w151a::DrainReason reason) noexcept;
+
     AqlReplayMode mode_ = AqlReplayMode::Off;
     AqlReplayPlan single_plan_;
     AqlDualQueuePlan dual_plan_;
     HsaReplayQueue single_queue_;
     HsaDualReplayQueue dual_queue_;
+    w151a::AsyncReplayStateMachine async_fsm_{};
+    aql2_w81::GraphKind last_async_kind_ = aql2_w81::GraphKind::BatchDecode;
+    uint64_t last_async_timeout_ns_ = kDefaultWaitTimeoutNs;
+    bool drain_hook_registered_ = false;
 };
 #endif
 
