@@ -4,6 +4,7 @@
 #include "mtp_norm_tail.hpp"
 #include "nemochonk_w137_c_exl3_single_m12.hpp"
 #include "nemochonk_w140_d_exl3_fused_expand.hpp"
+#include "nemochonk_w141_e_m12_tail_and_routed_up.hpp"
 
 namespace hf {
 
@@ -1095,11 +1096,30 @@ bool nemochonk::w140d::launch_single_m12_ordered(const hf::nemochonk::w137c::Pla
     const dim3 grid(n / 128, p.grid, p.row_groups);
     const int bank = exl3_splitk_bank_for_stream(stream);
     const bool nt = nefon_nontemporal_weight_loads(m, nt_override);
+    // Wave-141-E: the ordered kernel can carry the Patch-J residual tail exactly like the
+    // M <= 8 decode path (`wide_res_rows::arrive_and_run`, compiled behind `HAS_TAIL`).  The
+    // tail is inert while `WideResTail::arrivals == nullptr`, so passing `WideResTail{}` below
+    // is bit-identical to `HAS_TAIL = false`; the graph pass patches `arrivals` on capture.
+    const bool tail_ok = hf::nemochonk::w141e::ordered_tail_dispatch(
+        hf::nemochonk::w141e::OrderedTailQuery{m, n, k, p.row_groups, w.bits,
+                                               hf::nemochonk::w141e::add_to_y_possible(),
+                                               exl3_splitk_tail_fusion_enabled(),
+                                               hf::nemochonk::w141e::enabled()});
     exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
         // W137-C: B in [2, 6].  Wave-140-D: + B == 8 (gate-only plans: solve() accepts 8 bpw
         // solely for extra shapes, so the gate-OFF dispatch set is unchanged).
         if constexpr ((B >= 2 && B <= 6) || B == 8) {
             auto launch = [&]<bool NT>() {
+                if constexpr (hf::nemochonk::w141e::ordered_tail_bits(B)) {
+                    if (tail_ok) {
+                        exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true, false, false,
+                            -exl3_dot2_m16::kMcap12, true, false><<<grid, 256, p.lds, stream>>>(
+                                x, nullptr, w.trellis, w.suh, w.svh, static_cast<float*>(scratch),
+                                y, nullptr, nullptr, 0.f, m, k, n, p.grid, d_early_stop, bank,
+                                WideResTail{}, LoraTail{});
+                        return;
+                    }
+                }
                 exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true, false, false,
                     -exl3_dot2_m16::kMcap12, false, false><<<grid, 256, p.lds, stream>>>(
                         x, nullptr, w.trellis, w.suh, w.svh, static_cast<float*>(scratch),

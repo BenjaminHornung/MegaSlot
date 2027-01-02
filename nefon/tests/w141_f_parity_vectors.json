@@ -1,0 +1,3829 @@
+{
+ "contract": "CONTRACT_25",
+ "float_constants": {
+  "crossover_170_us": 52.55,
+  "crossover_200_us": 46.77,
+  "crossover_220_us": 74.91,
+  "fp8_base_free_mib": 22.5,
+  "fp8_floor_mib": 24.0,
+  "fp8_free_k32_mib": 92.5625,
+  "fp8_raw_k128_mib": 82.0,
+  "fp8_raw_k32_mib": 20.5,
+  "fp8_raw_k64_mib": 41.0,
+  "fp8_save_mib": 90.5625,
+  "graph_mib_per_sg": 40.0,
+  "grid_max_us": 18.0,
+  "l1_required_agg": 170.0,
+  "l_rem": 0.9280623608017817,
+  "l_rem_833_4": 833.4,
+  "l_rem_833_7": 833.7,
+  "lean_denominator": 3.348528,
+  "lean_gpu_reference": 0.39,
+  "lean_rss_step_mib": 373.0,
+  "lean_rss_w16_mib": 5968.018156,
+  "lean_rss_w1_mib": 373.018156,
+  "lean_t_gen_s": 3.125,
+  "lean_t_lean_s": 0.223528,
+  "nightmix_eta_lean_to_code": 1.607142857,
+  "nightmix_eta_limit": 0.8,
+  "nightmix_w_lean_new": 0.35,
+  "nightmix_w_lean_old": 0.2,
+  "peak_agg_104k": 155.27,
+  "peak_agg_50k": 183.0,
+  "st06_a_tokens_3h_m": 144.59,
+  "st06_b_cache_d_star_3h": 0.8536,
+  "st06_b_cache_d_star_win": 0.9,
+  "st06_b_compute_d_star": 0.75,
+  "st06_capacity_gb": 112.0,
+  "st06_k128_gb": 111.91,
+  "st06_mtbf_crossover_s": 329.03,
+  "st06_spot_usd": 18.2,
+  "think_bias_beta": 0.05,
+  "think_bias_byte_lift_pp": 0.0,
+  "think_bias_e2e_limit_pct": 0.5,
+  "think_bias_e2e_pct": 0.082344706,
+  "top63_agg_tok_s": 0.0681,
+  "top63_flip_threshold_pct": 0.1551,
+  "top63_hit_delta_pp": 0.415309,
+  "top63_step_pct": 0.0395
+ },
+ "gates": [
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 200.0
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "L1_DELTA_KV_REQUIRED",
+   "decision": "KILL",
+   "detail": "agg=200.00 >= 170.00; L1 Delta-KV required",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 200.0
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "ROOFLINE_CLAIM_ALLOWED",
+   "decision": "GO",
+   "detail": "agg=200.00",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 220.0
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "TVD_NOT_ZERO",
+   "decision": "KILL",
+   "detail": "L1 Delta-KV claim requires TVD=0",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 169.99
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "ROOFLINE_CLAIM_ALLOWED",
+   "decision": "GO",
+   "detail": "agg=169.99",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 170.0
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "ROOFLINE_CLAIM_ALLOWED",
+   "decision": "GO",
+   "detail": "agg=170.00",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 170.0
+    },
+    {
+     "type": "bool",
+     "v": false
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "L1_DELTA_KV_REQUIRED",
+   "decision": "KILL",
+   "detail": "agg=170.00 >= 170.00; L1 Delta-KV required",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 155.27
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "ROOFLINE_CLAIM_ALLOWED",
+   "decision": "GO",
+   "detail": "agg=155.27",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 183.0
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "ROOFLINE_CLAIM_ALLOWED",
+   "decision": "GO",
+   "detail": "agg=183.00",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "ROOFLINE_CLAIM_ALLOWED",
+   "decision": "GO",
+   "detail": "agg=0.00",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "nan"
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: agg must be finite",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "inf"
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: agg must be finite",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": -1.0
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: agg must be non-negative",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "str",
+     "v": "not-a-number"
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: agg must be exact int or float, got str",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: agg must be exact int or float, got bool",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 200.0
+    },
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: has_l1_delta_kv must be exact bool, got int",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 200.0
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "roofline_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: tvd_zero must be exact bool, got int",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 18.0
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "CROSSOVER_ON_GRID",
+   "decision": "GO",
+   "detail": "t*=18.00 us",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 18.01
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "CROSSOVER_ABOVE_GRID",
+   "decision": "KILL",
+   "detail": "t*=18.01 us > grid max 18.00 us",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 46.77
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "CROSSOVER_ABOVE_GRID",
+   "decision": "KILL",
+   "detail": "t*=46.77 us > grid max 18.00 us",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 52.55
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "CROSSOVER_ABOVE_GRID",
+   "decision": "KILL",
+   "detail": "t*=52.55 us > grid max 18.00 us",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 74.91
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "CROSSOVER_ABOVE_GRID",
+   "decision": "KILL",
+   "detail": "t*=74.91 us > grid max 18.00 us",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 1e-09
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "CROSSOVER_ON_GRID",
+   "decision": "GO",
+   "detail": "t*=0.00 us",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: t_us must be positive",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": -1.0
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: t_us must be positive",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 5
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "CROSSOVER_ON_GRID",
+   "decision": "GO",
+   "detail": "t*=5.00 us",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: t_us must be exact int or float, got bool",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "nan"
+    }
+   ],
+   "call": "launch_crossover_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: t_us must be finite",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "l1_delta_kv_gate",
+   "code": "L1_DELTA_KV_READY",
+   "decision": "GO",
+   "detail": "L1 Delta-KV, TVD=0",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "l1_delta_kv_gate",
+   "code": "TVD_NOT_ZERO",
+   "decision": "KILL",
+   "detail": "Delta-KV claim requires TVD=0",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": false
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "l1_delta_kv_gate",
+   "code": "L1_DELTA_KV_REQUIRED",
+   "decision": "KILL",
+   "detail": "L1 Delta-KV is mandatory",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": false
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "l1_delta_kv_gate",
+   "code": "L1_DELTA_KV_REQUIRED",
+   "decision": "KILL",
+   "detail": "L1 Delta-KV is mandatory",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 1
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "l1_delta_kv_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: has_l1_delta_kv must be exact bool, got int",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "str",
+     "v": "not-a-number"
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "l1_delta_kv_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: has_l1_delta_kv must be exact bool, got str",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR_PASS",
+   "decision": "GO",
+   "detail": "k_idx=32, free=92.5625 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR_PASS",
+   "decision": "GO",
+   "detail": "k_idx=64, free=92.5625 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 128
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR_PASS",
+   "decision": "GO",
+   "detail": "k_idx=128, free=92.5625 MiB",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_RELEASE_REQUIRED",
+   "decision": "KILL",
+   "detail": "without FP8 release the floor fails",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 48
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "UNSUPPORTED_K_IDX",
+   "decision": "KILL",
+   "detail": "k_idx=48 not in 32/64/128",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "huge_int"
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: raw_mib is not representable as finite float",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "float",
+     "v": 20.5
+    },
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR_PASS",
+   "decision": "GO",
+   "detail": "k_idx=32, free=92.5625 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "float",
+     "v": 20.5
+    },
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR_PASS",
+   "decision": "GO",
+   "detail": "k_idx=32, free=132.5625 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "float",
+     "v": 41.0
+    },
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR_PASS",
+   "decision": "GO",
+   "detail": "k_idx=64, free=152.0625 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 128
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "float",
+     "v": 82.0
+    },
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR_PASS",
+   "decision": "GO",
+   "detail": "k_idx=128, free=31.0625 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "float",
+     "v": 0.0
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR_PASS",
+   "decision": "GO",
+   "detail": "k_idx=32, free=113.0625 MiB",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "float",
+     "v": 100.0
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "FP8_FLOOR",
+   "decision": "KILL",
+   "detail": "free=13.0625 MiB < 24.0 MiB",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": -1.0
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: k_idx must be exact int, got float",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "label": "EvilInt",
+     "type": "evil_int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: k_idx must be exact int, got EvilInt",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: fp8 must be exact bool, got int",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 32
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "float",
+     "v": 20.5
+    },
+    {
+     "label": "EvilInt",
+     "type": "evil_int",
+     "v": 0
+    }
+   ],
+   "call": "fp8_floor_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: graph_sg must be exact int, got EvilInt",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.05
+    },
+    {
+     "type": "float",
+     "v": 0.082344706
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "THINK_BIAS_E2E_TOO_SMALL",
+   "decision": "KILL",
+   "detail": "e2e=0.082345 % < 0.5 %; byte lift=0.000000 pp",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0
+    },
+    {
+     "type": "float",
+     "v": 1.0
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "NO_THINK_BIAS",
+   "decision": "GO",
+   "detail": "beta=0, e2e=1.000000 %",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.07
+    },
+    {
+     "type": "float",
+     "v": 1.0
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "UNPINNED_THINK_BIAS",
+   "decision": "KILL",
+   "detail": "beta=0.07 is not pinned 0.05",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0500000001
+    },
+    {
+     "type": "float",
+     "v": 1.0
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "UNPINNED_THINK_BIAS",
+   "decision": "KILL",
+   "detail": "beta=0.0500000001 is not pinned 0.05",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.05
+    },
+    {
+     "type": "float",
+     "v": 0.6
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "THINK_BIAS_E2E_PASS",
+   "decision": "GO",
+   "detail": "e2e=0.600000 %",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.05
+    },
+    {
+     "type": "float",
+     "v": 0.5
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "THINK_BIAS_E2E_PASS",
+   "decision": "GO",
+   "detail": "e2e=0.500000 %",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.05
+    },
+    {
+     "type": "float",
+     "v": 0.4999
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "THINK_BIAS_E2E_TOO_SMALL",
+   "decision": "KILL",
+   "detail": "e2e=0.499900 % < 0.5 %; byte lift=0.000000 pp",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.05
+    },
+    {
+     "type": "float",
+     "v": 0.082344706
+    },
+    {
+     "type": "float",
+     "v": 0.0
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "THINK_BIAS_E2E_TOO_SMALL",
+   "decision": "KILL",
+   "detail": "e2e=0.082345 % < 0.5 %; byte lift=0.000000 pp",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.05
+    },
+    {
+     "type": "float",
+     "v": 0.6
+    },
+    {
+     "type": "float",
+     "v": 0.25
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "THINK_BIAS_E2E_PASS",
+   "decision": "GO",
+   "detail": "e2e=0.600000 %",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": -1.0
+    },
+    {
+     "type": "float",
+     "v": 1.0
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: beta must be non-negative",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0
+    },
+    {
+     "type": "float",
+     "v": 1.0
+    },
+    {
+     "type": "float",
+     "v": -1.0
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: byte_lift_pp must be non-negative",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": false
+    },
+    {
+     "type": "float",
+     "v": 1.0
+    }
+   ],
+   "call": "think_bias_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: beta must be exact int or float, got bool",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 62
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "TOP62_LOCKED",
+   "decision": "GO",
+   "detail": "Top-62=98724336 B, slack=1938960 B",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 63
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "TOP63_SLACK_LOSS",
+   "decision": "KILL",
+   "detail": "Top-63=100316664 B, slack=346632 B (-82.12 %)",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 64
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "MALL_CAP_EXCEEDED",
+   "decision": "KILL",
+   "detail": "pin_k=64 exceeds 96 MiB cap 100663296 B",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 65
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "MALL_CAP_EXCEEDED",
+   "decision": "KILL",
+   "detail": "pin_k=65 exceeds 96 MiB cap 100663296 B",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 61
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "TOP62_REQUIRED",
+   "decision": "KILL",
+   "detail": "pin_k=61 < 62",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "TOP62_REQUIRED",
+   "decision": "KILL",
+   "detail": "pin_k=0 < 62",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 1000
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "MALL_CAP_EXCEEDED",
+   "decision": "KILL",
+   "detail": "pin_k=1000 exceeds 96 MiB cap 100663296 B",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: pin_k must be exact int, got bool",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: pin_k must be exact int, got bool",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "label": "EvilInt",
+     "type": "evil_int",
+     "v": 62
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: pin_k must be exact int, got EvilInt",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "label": "EvilInt",
+     "type": "evil_int",
+     "v": 63
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: pin_k must be exact int, got EvilInt",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 62.0
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: pin_k must be exact int, got float",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "str",
+     "v": "not-a-number"
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: pin_k must be exact int, got str",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "huge_int"
+    }
+   ],
+   "call": "top62_lock_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: pin_k outside [0, 9223372036854775807]",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.1
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 346632
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "TOP63_FLIP_ALLOWED",
+   "decision": "GO",
+   "detail": "conflict=0.1000 % < 0.1551 %",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.1
+    },
+    {
+     "type": "bool",
+     "v": false
+    },
+    {
+     "type": "int",
+     "v": 346632
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "WIRE_COUNTERS_MISSING",
+   "decision": "KILL",
+   "detail": "no measured non-MoE conflict increase",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.2
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 346632
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "CONFLICT_TOO_HIGH",
+   "decision": "KILL",
+   "detail": "conflict=0.2000 % >= 0.1551 %",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.1
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 1000
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "SLACK_FLOOR_TOO_SMALL",
+   "decision": "KILL",
+   "detail": "slack floor 1000 < 346632",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.1551
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 346632
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "CONFLICT_TOO_HIGH",
+   "decision": "KILL",
+   "detail": "conflict=0.1551 % >= 0.1551 %",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.155
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 346632
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "TOP63_FLIP_ALLOWED",
+   "decision": "GO",
+   "detail": "conflict=0.1550 % < 0.1551 %",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.1
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 346633
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "TOP63_FLIP_ALLOWED",
+   "decision": "GO",
+   "detail": "conflict=0.1000 % < 0.1551 %",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": -1.0
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 346632
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: conflict_pct must be non-negative",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.1
+    },
+    {
+     "type": "int",
+     "v": 1
+    },
+    {
+     "type": "int",
+     "v": 346632
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: wire_measured must be exact bool, got int",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.1
+    },
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "top63_flip_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: slack_floor_b must be exact int, got bool",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 10800.0
+    }
+   ],
+   "call": "st06_policy_a_gate",
+   "code": "ST06_A_GO",
+   "decision": "GO",
+   "detail": "MTBF=10800.00 s > 329.03 s; 144.59M tok @3h",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 329.03
+    }
+   ],
+   "call": "st06_policy_a_gate",
+   "code": "ST06_A_BELOW_CROSSOVER",
+   "decision": "KILL",
+   "detail": "MTBF=329.03 s <= 329.03 s",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 329.04
+    }
+   ],
+   "call": "st06_policy_a_gate",
+   "code": "ST06_A_GO",
+   "decision": "GO",
+   "detail": "MTBF=329.04 s > 329.03 s; 144.59M tok @3h",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0
+    }
+   ],
+   "call": "st06_policy_a_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: mtbf_s must be positive",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": -1.0
+    }
+   ],
+   "call": "st06_policy_a_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: mtbf_s must be positive",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 1000000.0
+    }
+   ],
+   "call": "st06_policy_a_gate",
+   "code": "ST06_A_GO",
+   "decision": "GO",
+   "detail": "MTBF=1000000.00 s > 329.03 s; 144.59M tok @3h",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 400
+    }
+   ],
+   "call": "st06_policy_a_gate",
+   "code": "ST06_A_GO",
+   "decision": "GO",
+   "detail": "MTBF=400.00 s > 329.03 s; 144.59M tok @3h",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "st06_policy_a_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: mtbf_s must be exact int or float, got bool",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "ST06_B_COND_GO",
+   "decision": "COND GO",
+   "detail": "decay=0.9500 >= 0.90; E=2, K=64, tail bucket",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 1
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "E1_TWO_PASS_KILL",
+   "decision": "KILL",
+   "detail": "E=1 speedup is exactly 1.000000",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 0
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "K_ZERO",
+   "decision": "KILL",
+   "detail": "K must be positive",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 65
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "K_TOO_LARGE",
+   "decision": "KILL",
+   "detail": "K=65 > 64",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 128
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "K_CAPACITY",
+   "decision": "KILL",
+   "detail": "K=128 needs 111.91/112 GB; cap is 112 GB",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 100
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "K_TOO_LARGE",
+   "decision": "KILL",
+   "detail": "K=100 > 64",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    },
+    {
+     "type": "bool",
+     "v": false
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "TAIL_BUCKET_REQUIRED",
+   "decision": "KILL",
+   "detail": "sparse-K requires the tail bucket",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 1.5
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "DECAY_RANGE",
+   "decision": "KILL",
+   "detail": "decay_epoch2 must be <= 1",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.85
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "CACHE_LOSS_CHOOSE_A",
+   "decision": "KILL",
+   "detail": "decay=0.8500 < 0.8536; choose Policy A",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.8536
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "CACHE_LOSS_UNPROVEN",
+   "decision": "KILL",
+   "detail": "decay=0.8536 in unproven middle band [0.8536, 0.90)",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.8999
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "CACHE_LOSS_UNPROVEN",
+   "decision": "KILL",
+   "detail": "decay=0.8999 in unproven middle band [0.8536, 0.90)",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.9
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "ST06_B_COND_GO",
+   "decision": "COND GO",
+   "detail": "decay=0.9000 >= 0.90; E=2, K=64, tail bucket",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 1.0
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "ST06_B_COND_GO",
+   "decision": "COND GO",
+   "detail": "decay=1.0000 >= 0.90; E=2, K=64, tail bucket",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "POLICY_B_REQUIRES_E2",
+   "decision": "KILL",
+   "detail": "Policy B is E=2 only; use Policy C for E>=3",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 0
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "POLICY_B_REQUIRES_E2",
+   "decision": "KILL",
+   "detail": "Policy B is E=2 only; use Policy C for E>=3",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 1
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "ST06_B_COND_GO",
+   "decision": "COND GO",
+   "detail": "decay=0.9500 >= 0.90; E=2, K=1, tail bucket",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 31
+    },
+    {
+     "type": "float",
+     "v": 0.92
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "ST06_B_COND_GO",
+   "decision": "COND GO",
+   "detail": "decay=0.9200 >= 0.90; E=2, K=31, tail bucket",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": -1.0
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: decay_epoch2 must be non-negative",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "label": "EvilInt",
+     "type": "evil_int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.95
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: k must be exact int, got EvilInt",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.8536
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "CACHE_LOSS_UNPROVEN",
+   "decision": "KILL",
+   "detail": "decay=0.8536 in unproven middle band [0.8536, 0.90)",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 64
+    },
+    {
+     "type": "float",
+     "v": 0.85359
+    }
+   ],
+   "call": "st06_policy_b_gate",
+   "code": "CACHE_LOSS_CHOOSE_A",
+   "decision": "KILL",
+   "detail": "decay=0.8536 < 0.8536; choose Policy A",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    },
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "st06_policy_c_gate",
+   "code": "ST06_C_GO",
+   "decision": "GO",
+   "detail": "E=3, H=2, H*=1.222222, speedup=1.200000",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    },
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "st06_policy_c_gate",
+   "code": "NOT_A_SWEEP",
+   "decision": "KILL",
+   "detail": "Policy C sweep requires H>=2",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    },
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "st06_policy_c_gate",
+   "code": "POLICY_C_REQUIRES_E3",
+   "decision": "KILL",
+   "detail": "Policy C requires E>=3",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 4
+    },
+    {
+     "type": "int",
+     "v": 3
+    }
+   ],
+   "call": "st06_policy_c_gate",
+   "code": "ST06_C_GO",
+   "decision": "GO",
+   "detail": "E=4, H=3, H*=1.250000, speedup=1.230769",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    }
+   ],
+   "call": "st06_policy_c_gate",
+   "code": "ST06_C_GO",
+   "decision": "GO",
+   "detail": "E=3, H=2, H*=1.222222, speedup=1.200000",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 0
+    },
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "st06_policy_c_gate",
+   "code": "POLICY_C_REQUIRES_E3",
+   "decision": "KILL",
+   "detail": "Policy C requires E>=3",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 8
+    },
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "st06_policy_c_gate",
+   "code": "ST06_C_GO",
+   "decision": "GO",
+   "detail": "E=8, H=2, H*=1.291667, speedup=1.280000",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    },
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "st06_policy_c_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: e must be exact int, got bool",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "LEAN_W1_SLOW",
+   "decision": "KILL",
+   "detail": "W=1 rate=0.298639 <= 0.39 pairs/s",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "LEAN_WORKER_GO",
+   "decision": "GO",
+   "detail": "W=2, rate=0.597277 pairs/s, RSS=746.018156 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "LEAN_WORKER_GO",
+   "decision": "GO",
+   "detail": "W=3, rate=0.895916 pairs/s, RSS=1119.018156 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 8
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "LEAN_WORKER_GO",
+   "decision": "GO",
+   "detail": "W=8, rate=2.389109 pairs/s, RSS=2984.018156 MiB",
+   "ok": true
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "int",
+     "v": 16
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "LEAN_WORKER_GO",
+   "decision": "GO",
+   "detail": "W=16, rate=4.778219 pairs/s, RSS=5968.018156 MiB",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 17
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "LEAN_W_RANGE",
+   "decision": "KILL",
+   "detail": "W=17 outside 1..16",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "LEAN_W_RANGE",
+   "decision": "KILL",
+   "detail": "W=0 outside 1..16",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "int",
+     "v": 20
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "LEAN_W_RANGE",
+   "decision": "KILL",
+   "detail": "W=20 outside 1..16",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: w must be exact int, got bool",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "label": "EvilInt",
+     "type": "evil_int",
+     "v": 2
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: w must be exact int, got EvilInt",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 2.0
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: w must be exact int, got float",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "huge_int"
+    }
+   ],
+   "call": "lean_worker_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: w outside [0, 9223372036854775807]",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.2
+    },
+    {
+     "type": "float",
+     "v": 0.35
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "NIGHTMIX_ETA_KILL",
+   "decision": "KILL",
+   "detail": "eta=1.607143 >= 0.80; no proven improvement",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.2
+    },
+    {
+     "type": "float",
+     "v": 0.35
+    },
+    {
+     "type": "float",
+     "v": 0.5
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "NIGHTMIX_TRANSITION_OK",
+   "decision": "GO",
+   "detail": "0.20 -> 0.35",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.5
+    },
+    {
+     "type": "float",
+     "v": 0.4
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "NIGHTMIX_TRANSITION",
+   "decision": "KILL",
+   "detail": "require 0 <= old < new <= 1",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.2
+    },
+    {
+     "type": "float",
+     "v": 1.5
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "NIGHTMIX_TRANSITION",
+   "decision": "KILL",
+   "detail": "require 0 <= old < new <= 1",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 1.5
+    },
+    {
+     "type": "float",
+     "v": 2.0
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "NIGHTMIX_TRANSITION",
+   "decision": "KILL",
+   "detail": "require 0 <= old < new <= 1",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.2
+    },
+    {
+     "type": "float",
+     "v": 0.35
+    },
+    {
+     "type": "float",
+     "v": 0.8
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "NIGHTMIX_ETA_KILL",
+   "decision": "KILL",
+   "detail": "eta=0.800000 >= 0.80; no proven improvement",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.2
+    },
+    {
+     "type": "float",
+     "v": 0.35
+    },
+    {
+     "type": "float",
+     "v": 0.0
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "NIGHTMIX_TRANSITION_OK",
+   "decision": "GO",
+   "detail": "0.20 -> 0.35",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0
+    },
+    {
+     "type": "float",
+     "v": 0.0
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "NIGHTMIX_TRANSITION",
+   "decision": "KILL",
+   "detail": "require 0 <= old < new <= 1",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": -1.0
+    },
+    {
+     "type": "float",
+     "v": 0.5
+    }
+   ],
+   "call": "nightmix_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: w_lean_old must be non-negative",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.5
+    }
+   ],
+   "call": "nightmix_eta_gate",
+   "code": "NIGHTMIX_ETA_OK",
+   "decision": "GO",
+   "detail": "eta=0.500000 < 0.80",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.8
+    }
+   ],
+   "call": "nightmix_eta_gate",
+   "code": "NIGHTMIX_ETA_KILL",
+   "decision": "KILL",
+   "detail": "eta=0.800000 >= 0.80; no proven improvement",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.79
+    }
+   ],
+   "call": "nightmix_eta_gate",
+   "code": "NIGHTMIX_ETA_OK",
+   "decision": "GO",
+   "detail": "eta=0.790000 < 0.80",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": 1.607142857
+    }
+   ],
+   "call": "nightmix_eta_gate",
+   "code": "NIGHTMIX_ETA_KILL",
+   "decision": "KILL",
+   "detail": "eta=1.607143 >= 0.80; no proven improvement",
+   "ok": false
+  },
+  {
+   "allowed": true,
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0
+    }
+   ],
+   "call": "nightmix_eta_gate",
+   "code": "NIGHTMIX_ETA_OK",
+   "decision": "GO",
+   "detail": "eta=0.000000 < 0.80",
+   "ok": true
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "float",
+     "v": -1.0
+    }
+   ],
+   "call": "nightmix_eta_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "ValueError: eta_lean_to_code must be non-negative",
+   "ok": false
+  },
+  {
+   "allowed": false,
+   "args": [
+    {
+     "type": "bool",
+     "v": true
+    }
+   ],
+   "call": "nightmix_eta_gate",
+   "code": "INVALID_INPUT",
+   "decision": "KILL",
+   "detail": "TypeError: eta_lean_to_code must be exact int or float, got bool",
+   "ok": false
+  }
+ ],
+ "int_constants": {
+  "launches_per_step": "898",
+  "lean_max_w": "16",
+  "lean_rss_cap_mib": "8192",
+  "lean_w_star": "2",
+  "mall_cap_b": "100663296",
+  "max_int": "9223372036854775807",
+  "st06_k_max": "64",
+  "top62_bytes": "98724336",
+  "top62_slack_b": "1938960",
+  "top63_bytes": "100316664",
+  "top63_slack_b": "346632",
+  "top64_bytes": "101908992",
+  "top64_over_b": "1245696"
+ },
+ "numbers": [
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "st06_speedup",
+   "value": 1.0
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "st06_h_star",
+   "value": 1.0
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "st06_speedup",
+   "value": 1.1428571428571428
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "st06_h_star",
+   "value": 1.1666666666666667
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    }
+   ],
+   "call": "st06_speedup",
+   "value": 1.2
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    }
+   ],
+   "call": "st06_h_star",
+   "value": 1.2222222222222223
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 4
+    }
+   ],
+   "call": "st06_speedup",
+   "value": 1.2307692307692308
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 4
+    }
+   ],
+   "call": "st06_h_star",
+   "value": 1.25
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 6
+    }
+   ],
+   "call": "st06_speedup",
+   "value": 1.263157894736842
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 6
+    }
+   ],
+   "call": "st06_h_star",
+   "value": 1.2777777777777777
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 8
+    }
+   ],
+   "call": "st06_speedup",
+   "value": 1.28
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 8
+    }
+   ],
+   "call": "st06_h_star",
+   "value": 1.2916666666666667
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "lean_rate",
+   "value": 0.2986386854163979
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 373.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "lean_rate",
+   "value": 0.5972773708327958
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 746.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    }
+   ],
+   "call": "lean_rate",
+   "value": 0.8959160562491937
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 3
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 1119.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 4
+    }
+   ],
+   "call": "lean_rate",
+   "value": 1.1945547416655915
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 4
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 1492.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 5
+    }
+   ],
+   "call": "lean_rate",
+   "value": 1.4931934270819895
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 5
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 1865.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 6
+    }
+   ],
+   "call": "lean_rate",
+   "value": 1.7918321124983874
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 6
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 2238.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 7
+    }
+   ],
+   "call": "lean_rate",
+   "value": 2.090470797914785
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 7
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 2611.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 8
+    }
+   ],
+   "call": "lean_rate",
+   "value": 2.389109483331183
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 8
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 2984.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 9
+    }
+   ],
+   "call": "lean_rate",
+   "value": 2.6877481687475813
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 9
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 3357.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 10
+    }
+   ],
+   "call": "lean_rate",
+   "value": 2.986386854163979
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 10
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 3730.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 11
+    }
+   ],
+   "call": "lean_rate",
+   "value": 3.285025539580377
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 11
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 4103.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 12
+    }
+   ],
+   "call": "lean_rate",
+   "value": 3.5836642249967747
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 12
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 4476.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 13
+    }
+   ],
+   "call": "lean_rate",
+   "value": 3.8823029104131725
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 13
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 4849.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 14
+    }
+   ],
+   "call": "lean_rate",
+   "value": 4.18094159582957
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 14
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 5222.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 15
+    }
+   ],
+   "call": "lean_rate",
+   "value": 4.479580281245968
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 15
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 5595.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 16
+    }
+   ],
+   "call": "lean_rate",
+   "value": 4.778218966662366
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 16
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 5968.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 17
+    }
+   ],
+   "call": "lean_rate",
+   "value": 5.076857652078764
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 17
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 6341.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 18
+    }
+   ],
+   "call": "lean_rate",
+   "value": 5.3754963374951625
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 18
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 6714.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 19
+    }
+   ],
+   "call": "lean_rate",
+   "value": 5.67413502291156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 19
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 7087.018156
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 20
+    }
+   ],
+   "call": "lean_rate",
+   "value": 5.972773708327958
+  },
+  {
+   "args": [
+    {
+     "type": "int",
+     "v": 20
+    }
+   ],
+   "call": "lean_rss_mib",
+   "value": 7460.018156
+  },
+  {
+   "args": [
+    {
+     "type": "float",
+     "v": 20.5
+    },
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "fp8_free_mib",
+   "value": 92.5625
+  },
+  {
+   "args": [
+    {
+     "type": "float",
+     "v": 41.0
+    },
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "fp8_free_mib",
+   "value": 72.0625
+  },
+  {
+   "args": [
+    {
+     "type": "float",
+     "v": 82.0
+    },
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "fp8_free_mib",
+   "value": 31.0625
+  },
+  {
+   "args": [
+    {
+     "type": "float",
+     "v": 20.5
+    },
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "fp8_free_mib",
+   "value": 132.5625
+  },
+  {
+   "args": [
+    {
+     "type": "float",
+     "v": 20.5
+    },
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "fp8_free_mib",
+   "value": 172.5625
+  },
+  {
+   "args": [
+    {
+     "type": "float",
+     "v": 41.0
+    },
+    {
+     "type": "int",
+     "v": 2
+    }
+   ],
+   "call": "fp8_free_mib",
+   "value": 152.0625
+  },
+  {
+   "args": [
+    {
+     "type": "float",
+     "v": 0.0
+    },
+    {
+     "type": "int",
+     "v": 0
+    }
+   ],
+   "call": "fp8_free_mib",
+   "value": 113.0625
+  },
+  {
+   "args": [
+    {
+     "type": "float",
+     "v": 90.5625
+    },
+    {
+     "type": "int",
+     "v": 1
+    }
+   ],
+   "call": "fp8_free_mib",
+   "value": 62.5
+  }
+ ],
+ "redaction": [
+  {
+   "in": "N83-PI129-SECRET-CANARY",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "token=sk-abcdefghijklmnop",
+   "out": "token: <REDACTED>"
+  },
+  {
+   "in": "Authorization: Bearer abc",
+   "out": "Authorization: <REDACTED> abc"
+  },
+  {
+   "in": "apikey = zzzz",
+   "out": "apikey: <REDACTED>"
+  },
+  {
+   "in": "api-key: value",
+   "out": "api-key: <REDACTED>"
+  },
+  {
+   "in": "API_KEY=\"value\"",
+   "out": "API_KEY: <REDACTED>\""
+  },
+  {
+   "in": "password: hunter2",
+   "out": "password: <REDACTED>"
+  },
+  {
+   "in": "secret:\"quoted value\"",
+   "out": "secret: <REDACTED> value\""
+  },
+  {
+   "in": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "out": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "in": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "ghp_abcdefgh12",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "gho_12345678",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "ghx_12345678",
+   "out": "ghx_12345678"
+  },
+  {
+   "in": "ghp_1234567",
+   "out": "ghp_1234567"
+  },
+  {
+   "in": "github_pat_abc12345",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "xoxb-12345678",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "xoxs-12345678-abc",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "xoxz-12345678",
+   "out": "xoxz-12345678"
+  },
+  {
+   "in": "sk-abcdefgh",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "sk-short",
+   "out": "sk-short"
+  },
+  {
+   "in": "sk-abcdefgh_",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "sk-abcdefgh-",
+   "out": "<REDACTED>-"
+  },
+  {
+   "in": "prefix_token=abc",
+   "out": "prefix_token=abc"
+  },
+  {
+   "in": "mytoken=abc",
+   "out": "mytoken=abc"
+  },
+  {
+   "in": "token=",
+   "out": "token="
+  },
+  {
+   "in": "token: ",
+   "out": "token: "
+  },
+  {
+   "in": "token a=b",
+   "out": "token a=b"
+  },
+  {
+   "in": "token=x,y",
+   "out": "token: <REDACTED>,y"
+  },
+  {
+   "in": "token=x}y",
+   "out": "token: <REDACTED>}y"
+  },
+  {
+   "in": "token: \"a b\"",
+   "out": "token: <REDACTED> b\""
+  },
+  {
+   "in": "log: N83-PI129-SECRET-CANARY end",
+   "out": "log: <REDACTED> end"
+  },
+  {
+   "in": "N83-PI129-SECRET-CANARY token=sk-abcdefghijklmnop",
+   "out": "<REDACTED> token: <REDACTED>"
+  },
+  {
+   "in": "Bearer sk-abcdefghijklmnop",
+   "out": "Bearer <REDACTED>"
+  },
+  {
+   "in": "zzaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "out": "<REDACTED>"
+  },
+  {
+   "in": "id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc",
+   "out": "id=<REDACTED>"
+  },
+  {
+   "in": "{\"api_key\": \"v\"}",
+   "out": "{\"api_key\": \"v\"}"
+  },
+  {
+   "in": "{\"api_key\":\"v\"}",
+   "out": "{\"api_key\":\"v\"}"
+  },
+  {
+   "in": "API_KEY=x\nAuthorization: y",
+   "out": "API_KEY: <REDACTED>\nAuthorization: <REDACTED>"
+  },
+  {
+   "in": "token\t=\tzzz",
+   "out": "token: <REDACTED>"
+  },
+  {
+   "in": "SECRET: s3cr3t!",
+   "out": "SECRET: <REDACTED>"
+  },
+  {
+   "in": "Password=p@ssw0rd,",
+   "out": "Password: <REDACTED>,"
+  },
+  {
+   "in": "no secrets here",
+   "out": "no secrets here"
+  },
+  {
+   "in": "",
+   "out": ""
+  },
+  {
+   "in": "authorization=x",
+   "out": "authorization: <REDACTED>"
+  },
+  {
+   "in": "Authorization=x",
+   "out": "Authorization: <REDACTED>"
+  },
+  {
+   "in": "api_key=sk-abcdefghijklmnop",
+   "out": "api_key: <REDACTED>"
+  },
+  {
+   "in": "pool-token=x",
+   "out": "pool-token: <REDACTED>"
+  },
+  {
+   "in": "-0123456789012345678901234567890123456789",
+   "out": "-<REDACTED>"
+  },
+  {
+   "in": "sk-abcdefghijklmnop-",
+   "out": "<REDACTED>-"
+  }
+ ],
+ "reference_module": "core_v8_w140_joint_roofline_and_top62_lock.py",
+ "reference_sha256": "64c78400bd34997bedbfa8c451c68069889a8c6eaac6c89747611e2b061012c7",
+ "self_test": {
+  "audit_sha256": "1e95a8f0743c27216220806109c39c87b5c1c09dce08b1d5ef726adbb5304020",
+  "checks": [
+   [
+    "bool_not_int",
+    true
+   ],
+   [
+    "crossover_170",
+    true
+   ],
+   [
+    "crossover_170_kill",
+    true
+   ],
+   [
+    "crossover_200",
+    true
+   ],
+   [
+    "crossover_200_kill",
+    true
+   ],
+   [
+    "crossover_220",
+    true
+   ],
+   [
+    "crossover_220_kill",
+    true
+   ],
+   [
+    "evil_int_subclass_kill",
+    true
+   ],
+   [
+    "fp8_k32_floor_go",
+    true
+   ],
+   [
+    "fp8_k32_free",
+    true
+   ],
+   [
+    "fp8_without_release_kill",
+    true
+   ],
+   [
+    "inf_kill",
+    true
+   ],
+   [
+    "lean_rate_w2",
+    true
+   ],
+   [
+    "lean_rss_w16",
+    true
+   ],
+   [
+    "lean_w16_go",
+    true
+   ],
+   [
+    "lean_w17_kill",
+    true
+   ],
+   [
+    "lean_w1_kill",
+    true
+   ],
+   [
+    "lean_w2_go",
+    true
+   ],
+   [
+    "nan_kill",
+    true
+   ],
+   [
+    "negative_kill",
+    true
+   ],
+   [
+    "nightmix_eta_kill",
+    true
+   ],
+   [
+    "nightmix_kill",
+    true
+   ],
+   [
+    "overflow_kill",
+    true
+   ],
+   [
+    "recursion_kill",
+    true
+   ],
+   [
+    "roofline_200_with_l1_go",
+    true
+   ],
+   [
+    "roofline_200_without_l1_kill",
+    true
+   ],
+   [
+    "roofline_220_tvd_kill",
+    true
+   ],
+   [
+    "roofline_220_without_l1_kill",
+    true
+   ],
+   [
+    "roofline_peak_104k",
+    true
+   ],
+   [
+    "roofline_peak_50k",
+    true
+   ],
+   [
+    "secret_canary_redacted",
+    true
+   ],
+   [
+    "secret_token_redacted",
+    true
+   ],
+   [
+    "st06_a_crossover_kill",
+    true
+   ],
+   [
+    "st06_a_go",
+    true
+   ],
+   [
+    "st06_b_high_decay_cond_go",
+    true
+   ],
+   [
+    "st06_b_k128_kill",
+    true
+   ],
+   [
+    "st06_b_low_decay_kill",
+    true
+   ],
+   [
+    "st06_b_tail_kill",
+    true
+   ],
+   [
+    "st06_c_e2_kill",
+    true
+   ],
+   [
+    "st06_c_go",
+    true
+   ],
+   [
+    "st06_e1_kill",
+    true
+   ],
+   [
+    "st06_h_star_e3",
+    true
+   ],
+   [
+    "st06_speedup_e1",
+    true
+   ],
+   [
+    "st06_speedup_e2",
+    true
+   ],
+   [
+    "think_bias_byte_lift_zero",
+    true
+   ],
+   [
+    "think_bias_kill",
+    true
+   ],
+   [
+    "top61_kill",
+    true
+   ],
+   [
+    "top62_go",
+    true
+   ],
+   [
+    "top63_kill",
+    true
+   ],
+   [
+    "top64_kill",
+    true
+   ],
+   [
+    "top65_kill",
+    true
+   ]
+  ],
+  "count": 51,
+  "passed": true
+ },
+ "version": "N83-PI129"
+}

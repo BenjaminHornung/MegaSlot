@@ -2905,6 +2905,80 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/w139_c_parity_vectors.json
         ${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp)
 
+    # CPU-only: Wave-140-E CONTRACT_21 (draft surprise alarm + Cap top-k drop + 4x256K KV slab)
+    # + CONTRACT_23 (3.443B 7-wave K*_strict=63 MALL gate + ST06 two-pass + W140 lever rank).
+    # Pure C++20, 0% GPU, ASan+UBSan. Python-parity vectors generated from BOTH Python modules via importlib
+    # (core_v8_draft_surprise_alarm_and_cap_topk.py + core_v8_7wave_344b_top63_and_w140_lever_gate.py).
+    add_executable(test_w140_e_contracts_21_23_cpu tests/test_w140_e_contracts_21_23_cpu.cpp)
+    target_include_directories(test_w140_e_contracts_21_23_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w140_e_contracts_21_23_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w140_e_contracts_21_23_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w140_e_contracts_21_23_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w140_e_contracts_21_23_cpu COMMAND test_w140_e_contracts_21_23_cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/w140_e_parity_vectors.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp)
+
+    # CPU-only: Wave-141-C CONTRACT_20 (B=4 MTP K2/K3 exact threshold law + W138-G occupancy /
+    # measured 1:1 A-B silicon gate + mixed-k57 L3 mall comparison) + CONTRACT_24 (Delta-KV
+    # hidden-step policy + GDP-H3 FP8 -60.4 MiB net saving + 28 KiB think-only router bias +
+    # $0 bare-Lean 4.37.1 RLVR). Pure C++20, 0% GPU, ASan+UBSan. Python-parity vectors generated
+    # from BOTH Python contract modules via importlib (PYTHONDONTWRITEBYTECODE=1).
+    add_executable(test_w141_c_contracts_20_24_cpu tests/test_w141_c_contracts_20_24_cpu.cpp)
+    target_include_directories(test_w141_c_contracts_20_24_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w141_c_contracts_20_24_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w141_c_contracts_20_24_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w141_c_contracts_20_24_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w141_c_contracts_20_24_cpu COMMAND test_w141_c_contracts_20_24_cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/w141_c_parity_vectors.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp)
+
+    # CPU-only: Wave-141-D / CONTRACT_22 W139-E SYSFS KFD-drift pool-reset guard + ST06 exact
+    # tail-bucket sparse Top-K QAD (K gate, 4/3 ceiling) + token focusing/replay/Spot Young-Daly
+    # + W139 B=4 roofline and PCIe x4 6.2 GB/s wire cap. Pure C++20, 0% GPU, ASan+UBSan.
+    # Python-parity vectors generated from
+    # nemochonk_torch/core_v8_st06_sparse_qad_and_sysfs_drift_guard.py (importlib).
+    add_executable(test_w141_d_contract_22_cpu tests/test_w141_d_contract_22_cpu.cpp)
+    target_include_directories(test_w141_d_contract_22_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w141_d_contract_22_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w141_d_contract_22_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w141_d_contract_22_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w141_d_contract_22_cpu COMMAND test_w141_d_contract_22_cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/w141_d_parity_vectors.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp)
+
+    # CPU-only: Wave-141-F / CONTRACT_25 (N83-Pi129 Wave-140 roofline + Top-62 MALL lock +
+    # ST06 Policy A/B/C + Lean W*). Pure C++20, 0% GPU, 0 B VRAM, ASan+UBSan.
+    # Python-parity vectors generated from nemochonk_torch/core_v8_w140_joint_roofline_and_top62_lock.py
+    # via importlib (canonical self_test audit_sha256 = 1e95a8f0...304020).
+    add_executable(test_w141_f_contract_25_cpu tests/test_w141_f_contract_25_cpu.cpp)
+    target_include_directories(test_w141_f_contract_25_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w141_f_contract_25_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w141_f_contract_25_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w141_f_contract_25_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w141_f_contract_25_cpu COMMAND test_w141_f_contract_25_cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/w141_f_parity_vectors.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp)
+
     # CPU-only: Wave-106 Track 6 (persistent-mode [TOOL_CALLS] 1-token peek).
     add_executable(test_w106_t6_persistent_tool_peek_cpu tests/test_w106_t6_persistent_tool_peek_cpu.cpp)
     target_link_libraries(test_w106_t6_persistent_tool_peek_cpu PRIVATE nefon_core Threads::Threads)
@@ -3659,6 +3733,14 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w140_d_exl3_fused_expand_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w140_d_exl3_fused_expand_cpu COMMAND test_w140_d_exl3_fused_expand_cpu)
+
+        add_executable(test_w141_e_m12_tail_and_routed_up_cpu tests/test_w141_e_m12_tail_and_routed_up_cpu.cpp)
+        target_include_directories(test_w141_e_m12_tail_and_routed_up_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w141_e_m12_tail_and_routed_up_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w141_e_m12_tail_and_routed_up_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w141_e_m12_tail_and_routed_up_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w141_e_m12_tail_and_routed_up_cpu COMMAND test_w141_e_m12_tail_and_routed_up_cpu)
 
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)

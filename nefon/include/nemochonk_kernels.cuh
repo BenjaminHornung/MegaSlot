@@ -1842,6 +1842,10 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
 uint64_t w140a_dsa_mqa_fused_calls() noexcept;           // fused kernel launches (one launch replaces main + reduce)
 uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept;  // == calls: the eliminated dsa_mqa_split_reduce_d256_kernel launches
 uint64_t w140a_dsa_mqa_fused_fallbacks() noexcept;       // flag ON but solve_plan() returned use_fused = false (legacy path)
+// Wave-141-A: which planner reason produced the fallback (index == hf::nemochonk::w140a::PlanReason).
+// 0 <= reason < w140a::kPlanReasonCount; out-of-range indices read as 0 / "?".
+uint64_t w140a_dsa_mqa_fallback_reason_count(int reason) noexcept;
+const char* w140a_dsa_mqa_fallback_reason_name(int reason) noexcept;
 
 // ---- Wave-125-B2: linear VRAM K4V2 gather stash for the active DSA layer (B=2..4 batch packets) ----
 // Gathers, for every row r < M and every VALID selected position k < min(counts[r], topk_cap), the

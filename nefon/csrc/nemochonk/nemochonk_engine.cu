@@ -25,6 +25,7 @@
 #include "nemochonk_turn_anchor_rewind.hpp"
 #include "exl3_format.hpp"
 #include "exl3_dot2_m16_bounds.hpp"
+#include "nemochonk_w141_e_m12_tail_and_routed_up.hpp"
 #include "mslot_arena_cache.hpp"
 #include "nemochonk_kernels.cuh"
 #include "sampler_248k.cuh"
@@ -3474,10 +3475,17 @@ bool routed_up_sk_enabled() {
 }
 
 void* routed_up_sk_scratch_ptr(void* base, size_t avail_bytes, int M, int n_out) noexcept {
-    if (!routed_up_sk_enabled() || base == nullptr || M <= 0 || M > 8 || n_out <= 0) return nullptr;
-    const size_t per = static_cast<size_t>(M) * static_cast<size_t>(n_out) * sizeof(float);
-    const size_t max_need = std::min<size_t>(16ULL << 20, size_t(32) * per);
-    return avail_bytes >= max_need ? base : nullptr;
+    // Wave-141-E: unblock the M = 9..12 band (28 trunk-MoE routed_up projections, N = 3072 / K = 768,
+    // 8 bpw) so they stay on the fused RMSNorm + split-K path of launch_exl3_rmsnorm_linear_f32_ex
+    // instead of falling back to 4 launches (rmsnorm_f32 + wht128_in_f32_to_f16 +
+    // exl3_transposed_mma_fast + wht128_reduce_out_svh).  The byte budget below is the exact
+    // ScratchBumpAllocator cap of that launcher, so the released pointer provably holds every
+    // allocation it makes.  No new allocation: 0 B extra VRAM.  M <= 8 is bit-identical to Wave-140.
+    const int max_m = hf::nemochonk::w141e::routed_up_sk_max_m(
+        routed_up_sk_enabled(), hf::nemochonk::w141e::enabled());
+    if (base == nullptr || M <= 0 || M > max_m || n_out <= 0) return nullptr;
+    const size_t need = hf::nemochonk::w141e::routed_up_sk_scratch_bytes(M, n_out);
+    return need != 0 && avail_bytes >= need ? base : nullptr;
 }
 
 // W43-3: opt-in full 1x8192 shexp scratch-reuse layout (default 0 = balanced 2x4096).

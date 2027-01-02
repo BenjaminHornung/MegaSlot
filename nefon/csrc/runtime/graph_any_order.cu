@@ -375,8 +375,9 @@ hipGraph_t sorted_copy(const Capture& c, hipGraph_t g, int width, LevelPlan& pla
                 info[i] = tail_info(list[i].r->role, list[i].p.kernelParams,
                                     list[i].r->update_kind, list[i].r->has_out1, list[i].r->has_out2);
                 if (info[i].role == TailRole::Producer) {
-                    info[i].has_tail = list[i].r->caps.has_tail;
-                    info[i].has_lora = list[i].r->caps.has_lora;
+                    const bool single_z = tail_producer_grid_safe(list[i].r->grid.z);
+                    info[i].has_tail = list[i].r->caps.has_tail && single_z;
+                    info[i].has_lora = list[i].r->caps.has_lora && single_z;
                 }
             }
     std::vector<PlanItem> work = c.items;

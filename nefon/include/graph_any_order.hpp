@@ -50,7 +50,7 @@ struct Access {
 };
 
 // ---------------------------------------------------------------- kernel signatures
-enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Fp8Multi, Tail, Fp24Planes, W363Fp8, MtpTail, Opaque };
+enum class Arg : uint8_t { Value, Read, Write, Exl3Multi, GdpDelta, GroupPlan, Fp8Multi, Tail, Fp24Planes, W363Fp8, MtpTail, LastKvMerge, Opaque };
 
 struct Signature {
     std::vector<Arg> args;
@@ -100,6 +100,11 @@ inline constexpr int assign_wave_bank(uint32_t& mask, int preferred) noexcept {
     return chosen;
 }
 
+// Wave-141-B: Patch-J (WideResTail) and Patch-L (LoraTail) count 1 arrival per 128-col block (gridDim.x).
+// Multi-row-group launches (gridDim.z > 1, e.g. W137-C/W140-D ordered mtp_linear 3072x6144) emit gridDim.z
+// completions per column block and would fire the tail early -> fail closed when gridDim.z > 1.
+inline constexpr bool tail_producer_grid_safe(uint32_t grid_z) noexcept { return grid_z <= 1u; }
+
 inline bool is_scalar_type(std::string_view t) noexcept {
     static constexpr std::string_view k[] = {
         "int", "unsigned int", "float", "bool", "unsigned long", "long", "unsigned short", "short",
@@ -138,6 +143,18 @@ inline Arg classify_param(std::string_view t) noexcept {
     };
     if (has_exact_struct("hf::nemochonk::dh16_tree2::TreeVerifyMeta", "TreeVerifyMeta")) return Arg::Value;
     if (has_exact_struct("hf::nemochonk::dh16_tree2::GdpTreePath", "GdpTreePath")) return Arg::Value;
+    // Wave-141-B: audited zero-pointer trivially copyable by-value POD structs (exact qualified match only):
+    //   - B4PktLayout / B4HardRows (nemochonk_w125_b_specdepth_kvstash.hpp, b4_compaction_baked_kernel)
+    //   - ToolTombstoneTable (nemochonk_tool_tombstone.hpp, 512 B, dsa_apply_tool_tombstone_mask_kernel)
+    //   - FarLseBias (nemochonk_lastkv_device.cuh, 64 B, lastkv_online_lse_merge_kernel)
+    //   - Pro7Codebook (nemochonk_engine.cu, 80 B, pro7_prefix_partials)
+    if (t == "hf::nemochonk::w125b::B4PktLayout" ||
+        t == "hf::nemochonk::w125b::B4HardRows" ||
+        t == "hf::nemochonk::tool_tombstone::ToolTombstoneTable" ||
+        t == "hf::nemochonk::lastkv::FarLseBias" ||
+        t == "hf::nemochonk::Pro7Codebook") return Arg::Value;
+    // Wave-141-B: exact qualified match for LastKV merge struct (4 const float* reads + 2 float* writes).
+    if (t == "hf::nemochonk::lastkv::MergeArgs") return Arg::LastKvMerge;
     return Arg::Opaque;
 }
 
@@ -296,6 +313,8 @@ inline constexpr std::string_view kMtpKnownKernels[] = {
     "dsa_idx_stream_decode_merge_fast_kernel", "dsa_idx_dense_counts_kernel",
     "dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel", "dsa_mqa_split_reduce_d256_kernel",
     "dsa_sparse_mqa_k4v2_eden_d256_m1_fused_kernel",
+    "dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel",
+    "w136c_bf16_pair_fullocc_kernel",
     "dsa_str_reduce_top8_w32_kernel", "nemochonk_exl3_moe_w1_fused_m1_2n_kernel",
     "nemochonk_exl3_moe_w2_splitk_2n_kernel", "nemochonk_exl3_moe_w1w2_fused_m1_kernel",
     "draft_head_16k_stage1_kernel",
@@ -304,6 +323,12 @@ inline constexpr std::string_view kMtpKnownKernels[] = {
 };
 inline std::string_view kernel_basename(std::string_view demangled_name) noexcept;
 inline bool is_known_mtp_kernel(std::string_view dem) noexcept {
+    // Wave-141-B: match Wave-138-A MTP occupancy kernels only with their namespace qualifier so
+    // generic basenames (input_kernel / add_norm_kernel) never falsely match unrelated kernels.
+    if (dem.find("w138a::input_kernel(") != std::string_view::npos ||
+        dem.find("w138a::add_norm_kernel(") != std::string_view::npos) {
+        return true;
+    }
     const std::string_view base = kernel_basename(dem);
     for (std::string_view k : kMtpKnownKernels) {
         if (base == k) return true;
@@ -412,6 +437,8 @@ inline constexpr size_t kW363Fp8ProjBytes = 48;
 inline constexpr size_t kW363Fp8ProjYOff = 24;
 inline constexpr size_t kW363Fp8CountOff = kW363Fp8MultiMax * kW363Fp8ProjBytes; // 384
 inline constexpr size_t kW363Fp8ArgsBytes = kW363Fp8CountOff + 8;                  // 392
+// Byte offsets inside hf::nemochonk::lastkv::MergeArgs (4 const float* reads + 2 float* writes = 48 B).
+inline constexpr size_t kLastKvMergeReads = 4, kLastKvMergeWritesOff = 32, kLastKvMergeWrites = 2;
 
 // Resolve = bool(const void* ptr, Region& out). Returns false if some buffer cannot be placed.
 template <typename Resolve>
@@ -515,6 +542,11 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
                 }
                 break;
             }
+            case Arg::LastKvMerge:
+                ok = args[i] != nullptr &&
+                     add_n(args[i], 0, kLastKvMergeReads, false) &&
+                     add_n(args[i], kLastKvMergeWritesOff, kLastKvMergeWrites, true);
+                break;
             case Arg::Opaque: ok = false; break;
         }
         if (!ok) return false;
@@ -642,6 +674,27 @@ bool collect_accesses(const Signature& s, void* const* args, Resolve&& resolve, 
             const int M = read_i(5), K = read_i(6);
             if (M >= 1 && M <= eff_max_m && K > 0 && K <= 65536) {
                 narrow_arg(4, size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (allow_trunk_narrow &&
+                   demangled.find("nemochonk_wht128_in_f32_to_f16_kernel(") != std::string_view::npos &&
+                   s.args.size() == 5 && s.args[2] == Arg::Write && s.args[3] == Arg::Value && s.args[4] == Arg::Value) {
+            const int M = read_i(3), K = read_i(4);
+            if (M >= 1 && M <= eff_max_m && K > 0 && K <= 65536 && (K & 127) == 0) {
+                narrow_arg(2, size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (allow_trunk_narrow &&
+                   demangled.find("nemochonk_clamped_relu2_wht128_in_f32_to_f16_kernel(") != std::string_view::npos &&
+                   s.args.size() == 6 && s.args[2] == Arg::Write && s.args[3] == Arg::Value && s.args[4] == Arg::Value) {
+            const int M = read_i(3), K = read_i(4);
+            if (M >= 1 && M <= eff_max_m && K > 0 && K <= 65536 && (K & 127) == 0) {
+                narrow_arg(2, size_t(M) * size_t(K) * sizeof(uint16_t));
+            }
+        } else if (allow_trunk_narrow &&
+                   demangled.find("nemochonk_clamped_relu2_wht128_in_f16_inplace_kernel(") != std::string_view::npos &&
+                   s.args.size() == 5 && s.args[0] == Arg::Write && s.args[2] == Arg::Value && s.args[3] == Arg::Value) {
+            const int M = read_i(2), K = read_i(3);
+            if (M >= 1 && M <= eff_max_m && K > 0 && K <= 65536 && (K & 127) == 0) {
+                narrow_arg(0, size_t(M) * size_t(K) * sizeof(uint16_t));
             }
         } else if (allow_mtp_known &&
                    demangled.find("exl3_splitk_m1_mtp_tail_kernel<") != std::string_view::npos &&
@@ -876,7 +929,8 @@ inline QueueAffinity classify_queue_affinity(std::string_view demangled_name,
     // Fallback name match for unambiguous Routed-MoE / LC-DMoE kernels.
     static constexpr std::string_view kMoeTokens[] = {
         "router_topk", "moe_router", "group_experts", "moe_w1_", "moe_w2_",
-        "exl3_moe_", "wss_moe_", "w100_", "lc_dmoe", "lc_kernel", "w80_v4_lc_", "v4_speed_f32_to_f16",
+        "exl3_moe_", "wss_moe_", "w100_", "w140b_", "lc_dmoe", "lc_kernel", "w80_v4_lc_",
+        "v4_speed_f32_to_f16", "keep_and_mask",
         "routed_down", "routed_up",
     };
     for (std::string_view tok : kMoeTokens) {

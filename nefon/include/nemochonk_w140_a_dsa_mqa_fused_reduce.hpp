@@ -1,4 +1,15 @@
 // =============================================================================
+// Wave-141-A: live unlock of the Wave-140-A fused split-reduce.
+//
+// Wave-140 shipped the fused kernel with `fused_want_s = min(target, scratch_max_s)` and a hard
+// `kRegression` fail-closed rule, so every launch whose legacy split count exceeded the target 8 fell
+// back to the 2-launch legacy path. The live B=4 verify derives its split count from
+// compute_dsa_mqa_splits_bucketed(), which returns `64 / M` for long contexts, i.e. 64/32/21/16/12/10/9
+// for M = 1/2/3/4/5/6/7 - all > 8. Result: 66/66 fallbacks on the 4x50.8K spilled base and 470/662 in
+// the 37.2 min soak. Wave-141-A fixes the planner (`fused_want_s >= legacy_want_s` always) and the
+// early-stop protocol (block-uniform latch + always-arrive counter), and adds a per-reason fallback
+// census so any remaining skip is named instead of merely counted.
+//
 // Wave-140-A: DSA MQA M=12 full-occupancy planner + 0-ULP CPU oracle for the
 //             fused last-CTA split-reduce (dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true>
 //             + dsa_mqa_split_reduce_d256_kernel -> ONE launch).
@@ -103,10 +114,11 @@ enum class PlanReason : uint8_t {
     kTopkTooSmall,       // top_k < kTargetSplits * 8  (each split must get >= 1 full KV tile)
     kLseRequested,       // out_lse != nullptr  (LSE path is not fused)
     kLogmBias,           // d_kv_logm_bias != nullptr  (logm kernels are different code)
-    kEarlyStop,          // d_early_stop != nullptr  (a mid-launch exit would desync the arrival counters)
+    kQGroupsNotFusable,  // n_heads > 16 (q_groups != 1): the h32 WMMA regime stays on the legacy path
     kScratchTooSmall,    // scratch cannot hold even the legacy split count
     kNoSplitsToFuse,     // fused want_s <= 1  (nothing to reduce)
     kRegression,         // fused want_s < legacy want_s  (never fewer CTAs than legacy)
+    kCount               // sentinel: size of the per-reason counter array
 };
 
 struct FusedReducePlan {
@@ -120,7 +132,10 @@ struct FusedReducePlan {
     int        legacy_reduce_ctas = 0;  // M * n_heads  (the eliminated second launch)
     int        occupancy_pct      = 0;  // min(100, main_ctas * 100 / 96)
     size_t     split_slots_needed = 0;  // M * n_heads * fused_want_s
+    bool       early_stop         = false;  // the launch passes a d_early_stop latch (supported, see below)
 };
+
+inline constexpr int kPlanReasonCount = static_cast<int>(PlanReason::kCount);
 
 constexpr const char* plan_reason_name(PlanReason r) noexcept {
     switch (r) {
@@ -132,16 +147,20 @@ constexpr const char* plan_reason_name(PlanReason r) noexcept {
         case PlanReason::kTopkTooSmall:   return "topk_too_small";
         case PlanReason::kLseRequested:   return "out_lse_requested";
         case PlanReason::kLogmBias:       return "kv_logm_bias";
-        case PlanReason::kEarlyStop:      return "d_early_stop";
+        case PlanReason::kQGroupsNotFusable: return "q_groups_ne_1";
         case PlanReason::kScratchTooSmall:return "scratch_too_small";
         case PlanReason::kNoSplitsToFuse: return "want_s_le_1";
         case PlanReason::kRegression:     return "regression_vs_legacy";
+        default:                          break;
     }
     return "?";
 }
 
-// fail-closed planner. `target_splits` is the occupancy target (8 for M=12 -> 96 CTAs);
-// pass legacy_want_s to request strict bit-parity with the legacy 2-launch path.
+// fail-closed planner. `target_splits` is the occupancy target (8 for M=12 -> 96 CTAs); the fused
+// split count is never allowed to fall below the legacy split count, so the fused path can only ever
+// add CTAs, never take them away (Wave-141-A: the Wave-140 rule `fused_want_s = min(target, scratch)`
+// dropped to 8 whenever legacy asked for more, which is exactly the kRegression fallback that ate
+// 100 % of the live B=4 long-context verify calls).
 constexpr FusedReducePlan solve_plan(int M, int n_heads, int D, int top_k, ScratchCapacity sc,
                                      bool out_lse_nonnull, bool enabled, int mqa_splits, int target_splits,
                                      bool has_kv_logm_bias, bool has_early_stop) noexcept {
@@ -151,15 +170,25 @@ constexpr FusedReducePlan solve_plan(int M, int n_heads, int D, int top_k, Scrat
     if (n_heads <= 0 || n_heads > kMaxHeads) { p.reason = PlanReason::kBadHeads; return p; }
     if (D != kSplitD) { p.reason = PlanReason::kBadD; return p; }
     p.q_groups      = q_groups_of(n_heads);
+    p.early_stop    = has_early_stop;
     p.legacy_want_s = legacy_want_s(M, n_heads, mqa_splits);
+    // The fused epilogue owns exactly one (m, q_grp) arrival bucket. n_heads > 16 is the h32 WMMA
+    // regime, which is a different numeric path and keeps its legacy kernels.
+    if (p.q_groups != 1) { p.reason = PlanReason::kQGroupsNotFusable; return p; }
     if (top_k < kTargetSplits * kKvTileRows) { p.reason = PlanReason::kTopkTooSmall; return p; }
     if (out_lse_nonnull) { p.reason = PlanReason::kLseRequested; return p; }
+    // The fused kernel is a textual mirror of dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel (no logm
+    // bias anywhere in it), so a logm-biased launch must keep using the logm kernels.
     if (has_kv_logm_bias) { p.reason = PlanReason::kLogmBias; return p; }
-    if (has_early_stop) { p.reason = PlanReason::kEarlyStop; return p; }
+    // Wave-141-A: d_early_stop is NOT a blocker any more. The fused kernel latches the flag through
+    // shared memory, keeps the arrival counter exact (every CTA always arrives) and re-reads the flag
+    // after the acquire fence before the epilogue, so a mid-launch stop can neither leak the counter
+    // nor reduce stale splits. See the kernel comment for the full invariant.
     p.scratch_max_s = scratch_max_splits(M, n_heads, sc);
     if (p.scratch_max_s < p.legacy_want_s || p.scratch_max_s < 2) { p.reason = PlanReason::kScratchTooSmall; return p; }
     int tgt = target_splits > kMaxSplits ? kMaxSplits : (target_splits < 1 ? 1 : target_splits);
-    p.fused_want_s = tgt < p.scratch_max_s ? tgt : p.scratch_max_s;   // min(target, scratch_max_s): hard bounds check
+    if (tgt < p.legacy_want_s) tgt = p.legacy_want_s;                  // never regress against legacy
+    p.fused_want_s = tgt < p.scratch_max_s ? tgt : p.scratch_max_s;    // min(max(target, legacy), scratch)
     if (p.fused_want_s <= 1) { p.reason = PlanReason::kNoSplitsToFuse; return p; }
     if (p.fused_want_s < p.legacy_want_s) { p.reason = PlanReason::kRegression; return p; }
     p.use_fused           = true;
@@ -313,6 +342,86 @@ inline bool simulate_fused_launch(const std::vector<float>& split_m, const std::
         }
     }
     for (int v : last_seen) if (v != 1) return false;
+    for (int i = 0; i < kArrivalSlots; ++i) if (st.done[i] != 0u) return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Wave-141-A early-stop protocol oracle.
+//
+// Device protocol (dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel):
+//   1. every CTA latches *d_early_stop ONCE through shared memory (block-uniform),
+//   2. a latched CTA skips the KV scan + split store but STILL arrives,
+//   3. the last arrival re-reads the latch after the acquire fence; if it is set it skips the
+//      epilogue and only self-resets the counter.
+// The latch is monotone inside a launch, so `latch_at_reduce == OR over the CTAs of the block`.
+// stop_pattern[(m * q_groups + qg) * want_s + i] = 1 for the i-th arriving CTA of that block if that
+// CTA observed the latch set at entry.
+//
+// Invariants proven by the CPU test, for EVERY stop pattern and EVERY arrival order:
+//   * exactly one last CTA per block and st.done[] == 0 afterwards -> HIP-graph replay safe,
+//   * the epilogue runs for a block iff no CTA of that block was stopped -> out is never written
+//     from a stale split slice, which is exactly the legacy pair's behaviour (the main kernel and
+//     the reduce kernel both early-exit on the same latch).
+struct StopLaunchResult {
+    bool   counter_clean = false;  // every done[] == 0 after the launch
+    size_t reduced       = 0;      // blocks whose epilogue ran
+    size_t expected      = 0;      // blocks with no stopped CTA (must all reduce)
+    size_t last_total    = 0;      // total last-CTA arrivals (must be one per block)
+    size_t blocks        = 0;
+};
+
+inline StopLaunchResult simulate_fused_launch_stopped(
+    const std::vector<float>& split_m, const std::vector<float>& split_l,
+    const std::vector<float>& split_o, int M, int n_heads, int num_splits,
+    const std::vector<int>& arrival_perm, const std::vector<int>& stop_pattern,
+    ArrivalState& st, std::vector<float>& out) noexcept {
+    const int qg_n = q_groups_of(n_heads);
+    StopLaunchResult res;
+    res.blocks = static_cast<size_t>(M) * static_cast<size_t>(qg_n);
+    for (int m = 0; m < M; ++m) {
+        for (int qg = 0; qg < qg_n; ++qg) {
+            const size_t pb = (static_cast<size_t>(m) * static_cast<size_t>(qg_n) + static_cast<size_t>(qg)) * static_cast<size_t>(num_splits);
+            bool any_stopped = false;   // build-up of the monotone latch; complete when the last CTA arrives
+            for (int i = 0; i < num_splits; ++i) {
+                const bool stopped = stop_pattern[pb + static_cast<size_t>(i)] != 0;
+                any_stopped = any_stopped || stopped;
+                const ArrivalResult r = arrive(st, qg_n, m, qg, arrival_perm[pb + static_cast<size_t>(i)], num_splits);
+                if (!r.is_last) continue;
+                ++res.last_total;
+                if (!any_stopped) {
+                    fused_epilogue_block(split_m.data(), split_l.data(), split_o.data(), n_heads, num_splits, m, qg, out.data());
+                    ++res.reduced;
+                }
+                reset_counter(st, qg_n, m, qg);   // self-reset on BOTH paths
+            }
+            bool block_or = false;
+            for (int i = 0; i < num_splits; ++i) block_or = block_or || stop_pattern[pb + static_cast<size_t>(i)] != 0;
+            if (!block_or) ++res.expected;
+        }
+    }
+    bool clean = true;
+    for (int i = 0; i < kArrivalSlots; ++i) if (st.done[i] != 0u) clean = false;
+    res.counter_clean = clean;
+    return res;
+}
+
+// The Wave-140 protocol, kept as a negative control: a stopped CTA returns BEFORE the atomicAdd, so
+// any launch in which only some CTAs observe the latch leaks the arrival counter. The CPU test
+// asserts that this simulation breaks and that simulate_fused_launch_stopped() does not.
+inline bool simulate_fused_launch_stopped_w140(ArrivalState& st, int M, int n_heads, int num_splits,
+                                              const std::vector<int>& stop_pattern) noexcept {
+    const int qg_n = q_groups_of(n_heads);
+    for (int m = 0; m < M; ++m) {
+        for (int qg = 0; qg < qg_n; ++qg) {
+            const size_t pb = (static_cast<size_t>(m) * static_cast<size_t>(qg_n) + static_cast<size_t>(qg)) * static_cast<size_t>(num_splits);
+            for (int i = 0; i < num_splits; ++i) {
+                if (stop_pattern[pb + static_cast<size_t>(i)] != 0) continue;   // Wave-140: return before arriving
+                const ArrivalResult r = arrive(st, qg_n, m, qg, i, num_splits);
+                if (r.is_last) reset_counter(st, qg_n, m, qg);
+            }
+        }
+    }
     for (int i = 0; i < kArrivalSlots; ++i) if (st.done[i] != 0u) return false;
     return true;
 }

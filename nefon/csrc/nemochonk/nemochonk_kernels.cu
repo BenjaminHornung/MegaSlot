@@ -37628,6 +37628,19 @@ void dsa_sparse_mqa_k4v2_eden_d256_m1_fused_kernel(
 }
 
 // ============================================================================
+// Wave-141-A: one block-uniform read of the MEGA early-stop latch (0 == run, != 0 == stop).
+// Same load as MEGA_EARLY_EXIT_IF_STOPPED (agent-scope acquire + readfirstlane), but the value is
+// consumed instead of returning, so the fused kernel can keep its arrival counter exact.
+__device__ __forceinline__ int w141a_read_stop_latch(const int32_t* d_early_stop) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (d_early_stop == nullptr) return 0;
+    return __builtin_amdgcn_readfirstlane(
+        __scoped_atomic_load_n(const_cast<int32_t*>(d_early_stop), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+#else
+    return (d_early_stop != nullptr) ? static_cast<int>(*((const volatile int32_t*)d_early_stop)) : 0;
+#endif
+}
+
 // Wave-140-A (NEFON_B4_DSA_MQA_M12_FUSED_REDUCE=1): fused last-CTA split-reduce for the
 // base-kernel regime dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true,false,false>.
 // Byte-for-byte copy of that KV scan with SPLIT_KV=true / FAST_EXP2=false / TRACK_STR_TOP8=false
@@ -37663,7 +37676,6 @@ void dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel(
     const int32_t* __restrict__ d_slot_phys_base = nullptr,
     int kv_row_cap = 0)
 {
-    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int D = 256;
     constexpr size_t ROW_BYTES = 256;
 
@@ -37683,6 +37695,40 @@ void dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel(
     __shared__ int s_is_last;
     __shared__ float s_m[DSA_FAST_MAX_SPLITS];
     __shared__ float s_l[DSA_FAST_MAX_SPLITS];
+
+    // ---- Wave-141-A: block-uniform early-stop latch --------------------------------------------
+    // The latch is read once per CTA and published through shared memory, so every thread (and every
+    // __syncthreads() below) sees the same value: no divergent barrier, no per-wave divergence.
+    // s_is_last is reused here and only rewritten by the arrival protocol below, so the LDS budget of
+    // this kernel stays byte-identical to Wave-140.
+    if (tid == 0) s_is_last = (w141a_read_stop_latch(d_early_stop) != 0) ? 1 : 0;
+    __syncthreads();
+    if (s_is_last != 0) {
+        // Stopped: skip the KV scan and the split store, but every CTA of the launch still ARRIVES.
+        // That is what makes the counter HIP-graph-replay safe: the arrival count of every (m, q_grp)
+        // bucket is always driven to num_splits and self-resets, even when CTAs of the same launch
+        // observe different latch values (a mid-launch stop). Wave-140 returned here before the
+        // atomicAdd, which leaked the counter for exactly those CTAs that had already arrived.
+        const int arr_idx_stop = m * static_cast<int>(gridDim.y) + q_grp;
+        if (tid == 0) {
+            __threadfence();
+#if defined(__HIP_PLATFORM_AMD__)
+            const uint32_t prev_stop = __scoped_atomic_fetch_add(&g_w140a_mqa_arr[arr_idx_stop], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+#else
+            const uint32_t prev_stop = atomicAdd(&g_w140a_mqa_arr[arr_idx_stop], 1u);
+#endif
+            s_is_last = (prev_stop + 1u == static_cast<uint32_t>(num_splits)) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_is_last != 0 && tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+            __scoped_atomic_store_n(&g_w140a_mqa_arr[arr_idx_stop], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#else
+            g_w140a_mqa_arr[arr_idx_stop] = 0u;
+#endif
+        }
+        return;
+    }
 
     const int qh0 = q_grp * 16 + warp * 2;
     const int qh1 = qh0 + 1;
@@ -37855,6 +37901,22 @@ void dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel(
     __threadfence();
 #endif
 
+    // Wave-141-A: re-read the latch AFTER the acquire fence. The latch is monotone inside a launch
+    // (it is written before the launch and never cleared by it), so "clear here" proves that every
+    // CTA of this block read it clear at entry and therefore stored a valid split slice. If it is
+    // set, one or more slices may be stale: skip the epilogue exactly like the legacy pair (main
+    // kernel AND reduce kernel both early-exit) and only self-reset the counter.
+    if (w141a_read_stop_latch(d_early_stop) != 0) {
+        if (tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+            __scoped_atomic_store_n(&g_w140a_mqa_arr[arr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#else
+            g_w140a_mqa_arr[arr_idx] = 0u;
+#endif
+        }
+        return;
+    }
+
     // Last-arriving CTA reduces the <= 16 heads of this group with identical loop order to
     // dsa_mqa_split_reduce_d256_kernel (s = 0 .. num_splits-1 ascending, same __expf / fmaf).
     const int qh_hi = min(q_grp * 16 + 16, n_heads);
@@ -37958,6 +38020,17 @@ static void launch_dsa_sparse_mqa_k4v2_dpos_lse(
 static std::atomic<uint64_t> g_w140a_fused_calls{0};
 static std::atomic<uint64_t> g_w140a_fused_launches_saved{0};
 static std::atomic<uint64_t> g_w140a_fused_fallbacks{0};
+// Wave-141-A: per-reason fallback census, indexed by hf::nemochonk::w140a::PlanReason.
+// A fused launch is only ever skipped for one of these reasons, so the next live run can name the
+// blocker instead of only counting it. Relaxed atomics: the counters carry no ordering.
+static std::atomic<uint64_t> g_w140a_fallback_reason[hf::nemochonk::w140a::kPlanReasonCount]{};
+
+static void w140a_note_fallback(hf::nemochonk::w140a::PlanReason reason) noexcept {
+    const auto idx = static_cast<size_t>(reason);
+    if (idx < static_cast<size_t>(hf::nemochonk::w140a::kPlanReasonCount))
+        g_w140a_fallback_reason[idx].fetch_add(1, std::memory_order_relaxed);
+    g_w140a_fused_fallbacks.fetch_add(1, std::memory_order_relaxed);
+}
 
 static bool w140a_fused_reduce_env() noexcept {
     static const bool v = []() {
@@ -37970,6 +38043,14 @@ static bool w140a_fused_reduce_env() noexcept {
 uint64_t w140a_dsa_mqa_fused_calls() noexcept { return g_w140a_fused_calls.load(std::memory_order_relaxed); }
 uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept { return g_w140a_fused_launches_saved.load(std::memory_order_relaxed); }
 uint64_t w140a_dsa_mqa_fused_fallbacks() noexcept { return g_w140a_fused_fallbacks.load(std::memory_order_relaxed); }
+uint64_t w140a_dsa_mqa_fallback_reason_count(int reason) noexcept {
+    if (reason < 0 || reason >= hf::nemochonk::w140a::kPlanReasonCount) return 0;
+    return g_w140a_fallback_reason[static_cast<size_t>(reason)].load(std::memory_order_relaxed);
+}
+const char* w140a_dsa_mqa_fallback_reason_name(int reason) noexcept {
+    if (reason < 0 || reason >= hf::nemochonk::w140a::kPlanReasonCount) return "?";
+    return hf::nemochonk::w140a::plan_reason_name(static_cast<hf::nemochonk::w140a::PlanReason>(reason));
+}
 
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
@@ -38071,7 +38152,9 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                 // dsa_mqa_split_reduce_d256_kernel for the q_groups == 1 regime (the h32 WMMA regime below
                 // is a different numeric path and stays untouched). The planner is fail-closed; with the
                 // flag OFF this block is not entered and the legacy code path is bit-identical.
-                if (w140a_fused_reduce_env() && q_groups == 1) {
+                // Wave-141-A: the q_groups == 1 restriction moved INTO the planner (kQGroupsNotFusable) so
+                // every skipped fusion is counted per reason by w140a_note_fallback().
+                if (w140a_fused_reduce_env()) {
                     const hf::nemochonk::w140a::FusedReducePlan fp = hf::nemochonk::w140a::solve_plan(
                         M, n_heads, D, topk_cap, hf::nemochonk::w140a::kAuditedDsaFastScratch,
                         /*out_lse_nonnull=*/false, /*enabled=*/true, mqa_splits,
@@ -38088,7 +38171,7 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                         g_w140a_fused_launches_saved.fetch_add(1, std::memory_order_relaxed);
                         return;
                     }
-                    g_w140a_fused_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                    w140a_note_fallback(fp.reason);
                 }
 #if NEFON_HAS_DSA_MQA_FA2 && defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
                 static const bool use_mqa_wmma = []() {

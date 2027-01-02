@@ -76,8 +76,10 @@ static void test_planner_constexpr() {
     static_assert(w::solve_plan(12, 16, 256, 63, kAuditedDsaFastScratch, false, true, 5, 8, false, false).reason == kTopkTooSmall);
     static_assert(w::solve_plan(12, 16, 256, 2048, kAuditedDsaFastScratch, true, true, 5, 8, false, false).reason == kLseRequested);
     static_assert(w::solve_plan(12, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 5, 8, true, false).reason == kLogmBias);
-    static_assert(w::solve_plan(12, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 5, 8, false, true).reason == kEarlyStop);
-    static_assert(!w::solve_plan(12, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 5, 8, false, true).use_fused);
+    // Wave-141-A: d_early_stop is NOT a blocker any more (block-uniform latch + always-arrive counter).
+    static_assert(w::solve_plan(12, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 5, 8, false, true).reason == kFused);
+    static_assert(w::solve_plan(12, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 5, 8, false, true).early_stop);
+    static_assert(!w::solve_plan(12, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 5, 8, false, false).early_stop);
     // A scratch that cannot even hold the legacy split count -> refuse.
     constexpr w::ScratchCapacity tiny{static_cast<size_t>(12) * 16 * 4 * 3, static_cast<size_t>(12) * 16 * 256 * 4 * 3};  // 3 splits only
     static_assert(w::scratch_max_splits(12, 16, tiny) == 3);
@@ -87,11 +89,32 @@ static void test_planner_constexpr() {
     static_assert(w::scratch_max_splits(12, 16, six) == 6);
     constexpr w::FusedReducePlan six_p = w::solve_plan(12, 16, 256, 2048, six, false, true, 5, 8, false, false);
     static_assert(six_p.use_fused && six_p.fused_want_s == 6 && six_p.main_ctas == 72);
-    // Regression guard: M=1 wants up to 64 legacy splits; target 8 would be fewer -> legacy path.
-    static_assert(w::solve_plan(1, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 64, 8, false, false).reason == kRegression);
-    // n_heads=32: true bound == legacy proxy (5 @ M=12); target 8 is capped to 5, still fuses the launch.
+    // Wave-141-A: the Wave-140 kRegression fallback is gone. M=1 wanted 64 legacy splits, target 8 is
+    // fewer -> the planner now RAISES the fused split count to the legacy one instead of falling back.
+    constexpr w::FusedReducePlan m1 = w::solve_plan(1, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 64, 8, false, false);
+    static_assert(m1.use_fused && m1.reason == kFused && m1.fused_want_s == 64 && m1.legacy_want_s == 64);
+    static_assert(m1.main_ctas == 64 && m1.split_slots_needed == 1024);
+    // The live B=4 verify regimes: M = 1..7 with the long-context legacy count 64 / M (all > 8 in W140).
+    constexpr w::FusedReducePlan m2 = w::solve_plan(2, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 32, 8, false, false);
+    static_assert(m2.use_fused && m2.fused_want_s == 32 && m2.main_ctas == 64);
+    constexpr w::FusedReducePlan m4 = w::solve_plan(4, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 16, 8, false, true);
+    static_assert(m4.use_fused && m4.fused_want_s == 16 && m4.legacy_want_s == 16 && m4.main_ctas == 64);
+    static_assert(m4.split_slots_needed == 1024 && m4.split_slots_needed * 256 * 4 <= kAuditedDsaFastScratch.split_o_bytes);
+    constexpr w::FusedReducePlan m5 = w::solve_plan(5, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 12, 8, false, false);
+    static_assert(m5.use_fused && m5.fused_want_s == 12 && m5.main_ctas == 60);
+    constexpr w::FusedReducePlan m6 = w::solve_plan(6, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 10, 8, false, false);
+    static_assert(m6.use_fused && m6.fused_want_s == 10 && m6.main_ctas == 60);
+    constexpr w::FusedReducePlan m7 = w::solve_plan(7, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 9, 8, false, false);
+    static_assert(m7.use_fused && m7.fused_want_s == 9 && m7.main_ctas == 63);
+    constexpr w::FusedReducePlan m8 = w::solve_plan(8, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 8, 8, false, false);
+    static_assert(m8.use_fused && m8.fused_want_s == 8 && m8.main_ctas == 64);
+    constexpr w::FusedReducePlan m16 = w::solve_plan(16, 16, 256, 2048, kAuditedDsaFastScratch, false, true, 4, 8, false, false);
+    static_assert(m16.use_fused && m16.fused_want_s == 8 && m16.main_ctas == 128);
+    static_assert(m16.split_slots_needed == 2048);   // exactly the audited scratch
+    // n_heads > 16 (q_groups != 1) stays on the legacy h32 WMMA path - now named by the planner.
     constexpr w::FusedReducePlan h32 = w::solve_plan(12, 32, 256, 2048, kAuditedDsaFastScratch, false, true, 5, 8, false, false);
-    static_assert(h32.use_fused && h32.q_groups == 2 && h32.fused_want_s == 5 && h32.main_ctas == 120);
+    static_assert(!h32.use_fused && h32.reason == kQGroupsNotFusable && h32.q_groups == 2);
+    static_assert(w::kPlanReasonCount == 12);
     std::puts("PASS planner constexpr (static_asserts) + live regime M=12/H=16: legacy want_s=5 -> fused want_s=8, 96 CTAs, 1536/2048 slots");
 }
 
@@ -105,7 +128,10 @@ static void test_planner_runtime_sweep() {
                 if (!p.use_fused) { CHECK(p.fused_want_s == 0 || p.fused_want_s < p.legacy_want_s || p.fused_want_s <= 1, "M=%d nh=%d: not fused but fused_want_s=%d", M, nh, p.fused_want_s); continue; }
                 CHECK(p.fused_want_s >= p.legacy_want_s, "M=%d nh=%d req=%d: fused %d < legacy %d", M, nh, req, p.fused_want_s, p.legacy_want_s);
                 CHECK(p.fused_want_s <= p.scratch_max_s, "M=%d nh=%d: %d > scratch %d", M, nh, p.fused_want_s, p.scratch_max_s);
-                CHECK(p.fused_want_s <= 8, "M=%d nh=%d: %d > target", M, nh, p.fused_want_s);
+                // Wave-141-A: the fused count may exceed the occupancy target, it may never exceed the
+                // legacy count or the split-kernel LDS/scratch bounds.
+                CHECK(p.fused_want_s <= std::max(8, p.legacy_want_s), "M=%d nh=%d: %d > max(target, legacy)", M, nh, p.fused_want_s);
+                CHECK(p.fused_want_s <= w::kMaxSplits, "M=%d nh=%d: %d > DSA_FAST_MAX_SPLITS", M, nh, p.fused_want_s);
                 CHECK(p.split_slots_needed <= static_cast<size_t>(w::kScratchSlots), "M=%d nh=%d: slots %zu", M, nh, p.split_slots_needed);
                 CHECK(static_cast<size_t>(M) * static_cast<size_t>(nh) * static_cast<size_t>(p.fused_want_s) == p.split_slots_needed, "slot arithmetic");
                 CHECK(p.q_groups * w::kHeadsPerGroup >= nh && (p.q_groups - 1) * w::kHeadsPerGroup < nh, "q_groups %d for nh %d", p.q_groups, nh);
@@ -117,6 +143,51 @@ static void test_planner_runtime_sweep() {
         }
     }
     std::puts("PASS planner runtime sweep M=1..64 x n_heads x mqa_splits=1..64: fused >= legacy, <= scratch bound, <= 2048 slots");
+}
+
+// Wave-141-A: the live domain must have ZERO fallbacks. The launcher derives mqa_splits from
+// compute_dsa_mqa_splits_bucketed(est_sel, M, 256, n_heads) (kernels.cuh:300):
+//   est_sel < 1024 -> clamp(max(16 / M, 4), 1, 64 / M)
+//   else           -> 64 / M
+// which is exactly the legacy want_s the launcher would use. Every such call must fuse now.
+static int live_mqa_splits(int est_sel, int M) {
+    if (M <= 0 || M > 16 || est_sel < 256) return 1;
+    const int max_s_for_m = (64 / M > 1) ? (64 / M) : 1;
+    if (est_sel < 1024) {
+        const int mid = (16 / M > 4) ? (16 / M) : 4;
+        return (mid < max_s_for_m) ? mid : max_s_for_m;
+    }
+    return max_s_for_m;
+}
+
+static void test_planner_live_domain_no_fallback() {
+    using enum w::PlanReason;
+    size_t calls = 0, fused = 0;
+    for (int M = 1; M <= 16; ++M) {
+        for (int est : {256, 512, 1023, 1024, 2048, 16384, 131072}) {
+            for (bool early_stop : {false, true}) {
+                const int req = live_mqa_splits(est, M);
+                if (req <= 1) continue;   // the launcher never enters the fused block (want_s > 1 gate)
+                const int top_k = std::max(est, 256);
+                const w::FusedReducePlan p = w::solve_plan(M, 16, 256, top_k, w::kAuditedDsaFastScratch,
+                                                           /*out_lse=*/false, /*enabled=*/true, req, 8,
+                                                           /*logm=*/false, early_stop);
+                ++calls;
+                if (p.use_fused) ++fused;
+                CHECK(p.use_fused, "LIVE FALLBACK M=%d est_sel=%d req=%d -> %s", M, est, req, w::plan_reason_name(p.reason));
+                CHECK(p.fused_want_s >= p.legacy_want_s, "M=%d est=%d: fused %d < legacy %d", M, est, p.fused_want_s, p.legacy_want_s);
+                CHECK(p.split_slots_needed <= static_cast<size_t>(w::kScratchSlots), "M=%d est=%d: slots", M, est);
+                CHECK(p.early_stop == early_stop, "early_stop flag must be mirrored");
+            }
+        }
+    }
+    // And the negative domain still fails closed, per reason.
+    CHECK(w::solve_plan(4, 32, 256, 2048, w::kAuditedDsaFastScratch, false, true, 16, 8, false, false).reason == kQGroupsNotFusable, "h32");
+    CHECK(w::solve_plan(4, 16, 128, 2048, w::kAuditedDsaFastScratch, false, true, 16, 8, false, false).reason == kBadD, "D");
+    CHECK(w::solve_plan(4, 16, 256, 2048, w::kAuditedDsaFastScratch, true, true, 16, 8, false, false).reason == kLseRequested, "lse");
+    CHECK(w::solve_plan(4, 16, 256, 2048, w::kAuditedDsaFastScratch, false, true, 16, 8, true, false).reason == kLogmBias, "logm");
+    CHECK(w::solve_plan(4, 16, 256, 63, w::kAuditedDsaFastScratch, false, true, 16, 8, false, false).reason == kTopkTooSmall, "topk");
+    std::printf("PASS live domain no-fallback sweep: %zu/%zu fused (M=1..16 x est_sel buckets x early_stop on/off), negative domain still fail-closed\n", fused, calls);
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +353,95 @@ static void test_oracle_all_empty_and_zero_valid() {
 }
 
 // ---------------------------------------------------------------------------
+// 4) Wave-141-A early-stop protocol: d_early_stop 0 -> 1 -> 0 across graph replays
+// ---------------------------------------------------------------------------
+static void test_early_stop_replay_protocol() {
+    std::mt19937 rng(1410u);
+    const float kNever = -7777.0f;
+    size_t replays = 0, stopped_launches = 0, blocks_skipped = 0;
+    for (int M : {1, 2, 4, 5, 12, 16}) {
+        for (int S : {2, 5, 8, 16, 32, 64}) {
+            if (M * 16 * S > w::kScratchSlots) continue;   // scratch bound of the audited layout
+            SplitData d = make_splits(M, 16, S, DataKind::kSomeEmpty, rng);
+            const size_t out_n = static_cast<size_t>(M) * 16u * w::kSplitD;
+            std::vector<float> out_legacy(out_n, 0.f);
+            o::legacy_reduce_all(d.m, d.l, d.o, M, 16, S, out_legacy);
+            o::ArrivalState st;
+            std::vector<float> out(out_n, kNever);
+            const size_t nb = static_cast<size_t>(M);
+
+            // ---- replay 1: latch clear everywhere (0) -> 0-ULP vs legacy, counter clean ----
+            std::vector<int> stop0(nb * static_cast<size_t>(S), 0);
+            const std::vector<int> perm1 = make_perms(M, 1, S, rng);
+            o::StopLaunchResult r1 = o::simulate_fused_launch_stopped(d.m, d.l, d.o, M, 16, S, perm1, stop0, st, out);
+            CHECK(r1.counter_clean, "M=%d S=%d replay1: counter not clean", M, S);
+            CHECK(r1.reduced == r1.expected && r1.expected == nb, "M=%d S=%d replay1: reduced %zu/%zu", M, S, r1.reduced, r1.expected);
+            CHECK(r1.last_total == nb, "M=%d S=%d replay1: last_total %zu", M, S, r1.last_total);
+            CHECK(std::memcmp(out.data(), out_legacy.data(), out_n * sizeof(float)) == 0, "M=%d S=%d replay1: not 0-ULP", M, S);
+            ++replays;
+
+            // ---- replay 2: latch flips 0 -> 1 mid-launch (a random subset of CTAs sees it set) ----
+            std::vector<int> stop1(nb * static_cast<size_t>(S), 0);
+            size_t stopped_ctas = 0;
+            for (size_t b = 0; b < nb; ++b) {
+                const bool any = (b % 3) != 2;   // 2/3 of the blocks are hit by the stop
+                for (int i = 0; i < S; ++i) {
+                    const bool s = any && ((i + static_cast<int>(b)) % 2 == 0);
+                    stop1[b * static_cast<size_t>(S) + static_cast<size_t>(i)] = s ? 1 : 0;
+                    stopped_ctas += s ? 1 : 0;
+                }
+            }
+            if (stopped_ctas > 0) {
+                ++stopped_launches;
+                std::fill(out.begin(), out.end(), kNever);
+                const std::vector<int> perm2 = make_perms(M, 1, S, rng);
+                o::StopLaunchResult r2 = o::simulate_fused_launch_stopped(d.m, d.l, d.o, M, 16, S, perm2, stop1, st, out);
+                CHECK(r2.counter_clean, "M=%d S=%d replay2(stop): counter leaked -> graph replay would desync", M, S);
+                CHECK(r2.last_total == nb, "M=%d S=%d replay2: last_total %zu", M, S, r2.last_total);
+                CHECK(r2.reduced == r2.expected, "M=%d S=%d replay2: reduced %zu != expected %zu (stale reduce!)", M, S, r2.reduced, r2.expected);
+                blocks_skipped += (nb - r2.reduced);
+                // Every block with a stopped CTA must have left out_f32 completely untouched, and every
+                // block without one must be bit-identical to the legacy reduce.
+                for (int m = 0; m < M; ++m) {
+                    bool any_stopped = false;
+                    for (int i = 0; i < S; ++i) any_stopped = any_stopped || stop1[static_cast<size_t>(m) * static_cast<size_t>(S) + static_cast<size_t>(i)] != 0;
+                    for (int k = 0; k < w::kSplitD * 16; ++k) {
+                        const size_t idx = static_cast<size_t>(m) * 16u * w::kSplitD + static_cast<size_t>(k);
+                        if (any_stopped) {
+                            CHECK(std::bit_cast<uint32_t>(out[idx]) == std::bit_cast<uint32_t>(kNever),
+                                  "M=%d S=%d m=%d: stopped block wrote out[%zu] (stale split reduced)", M, S, m, idx);
+                        } else {
+                            CHECK(std::memcmp(&out[idx], &out_legacy[idx], sizeof(float)) == 0,
+                                  "M=%d S=%d m=%d: running block is not 0-ULP", M, S, m);
+                        }
+                    }
+                }
+                // Negative control: the Wave-140 protocol loses the arrival counter for this pattern.
+                o::ArrivalState st_old;
+                CHECK(!o::simulate_fused_launch_stopped_w140(st_old, M, 16, S, stop1),
+                      "M=%d S=%d: Wave-140 protocol was expected to leak the counter", M, S);
+                // ... and the Wave-140 leak is invisible only when every CTA of every block is stopped
+                // (fresh state: st_old is intentionally dirty after the leak above).
+                o::ArrivalState st_all;
+                std::vector<int> stop_all(nb * static_cast<size_t>(S), 1);
+                CHECK(o::simulate_fused_launch_stopped_w140(st_all, M, 16, S, stop_all),
+                      "M=%d S=%d: fully stopped launch must be counter-clean", M, S);
+            }
+
+            // ---- replay 3: latch back to 0 -> the launch after a stop is bit-identical to legacy ----
+            std::fill(out.begin(), out.end(), kNever);
+            const std::vector<int> perm3 = make_perms(M, 1, S, rng);
+            o::StopLaunchResult r3 = o::simulate_fused_launch_stopped(d.m, d.l, d.o, M, 16, S, perm3, stop0, st, out);
+            CHECK(r3.counter_clean, "M=%d S=%d replay3: counter not clean after a stopped replay", M, S);
+            CHECK(std::memcmp(out.data(), out_legacy.data(), out_n * sizeof(float)) == 0, "M=%d S=%d replay3: 0-ULP broken after a stop", M, S);
+            ++replays;
+        }
+    }
+    std::printf("PASS early-stop replay: %zu launches (0->1->0), %zu with a mid-launch stop, %zu blocks correctly skipped, counter always self-resets, Wave-140 leak reproduced as a negative control\n",
+                replays, stopped_launches, blocks_skipped);
+}
+
+// ---------------------------------------------------------------------------
 // 3) Source consistency guards ([C] drift protection; NOT RUN when paths are undefined)
 // ---------------------------------------------------------------------------
 static std::string read_file_or_empty(const std::string& path, bool& ok) {
@@ -356,8 +516,14 @@ static void test_source_consistency() {
     const size_t fn = cu.find("void launch_dsa_sparse_mqa_k4v2_dpos(");
     const size_t fn_end = cu.find("void launch_dsa_sparse_mqa_k4v2_dpos_kvstash(", fn);
     CHECK(fn != std::string::npos && site > fn && site < fn_end, "fused launch site must be inside launch_dsa_sparse_mqa_k4v2_dpos");
-    const size_t guard = cu.rfind("if (w140a_fused_reduce_env() && q_groups == 1) {", site);
-    CHECK(guard != std::string::npos && guard < site && site - guard < 2000, "fused launch must be gated by the env flag && q_groups == 1");
+    const size_t guard = cu.rfind("if (w140a_fused_reduce_env()) {", site);
+    CHECK(guard != std::string::npos && guard < site && site - guard < 2000, "fused launch must be gated by the env flag");
+    CHECK(count_occurrences(cu, "if (w140a_fused_reduce_env()) {") == 1, "env gate count");
+    CHECK(count_occurrences(cu, "w140a_note_fallback(fp.reason);") == 1, "per-reason fallback census must be wired at the launch site");
+    // Wave-141-A: the q_groups == 1 restriction lives in the planner now, not in the gate.
+    CHECK(count_occurrences(cu, "if (w140a_fused_reduce_env() && q_groups == 1) {") == 0, "q_groups gate must have moved into solve_plan");
+    CHECK(count_occurrences(cu, "g_w140a_fallback_reason[hf::nemochonk::w140a::kPlanReasonCount]{}") == 1, "fallback reason counter array");
+    CHECK(count_occurrences(cu, "uint64_t w140a_dsa_mqa_fallback_reason_count(int reason) noexcept {") == 1, "fallback reason accessor");
     const size_t m1 = cu.find("if (m1_fused_w89 && M == 1 && n_heads <= 16 && q_groups == 1 &&", fn);
     CHECK(m1 != std::string::npos && m1 < guard, "M=1 fused W89 keeps priority over W140-A");
     const size_t h32 = cu.find("dsa_sparse_mqa_k4v2_eden_d256_wmma_fa2_h32_splitk_kernel<<<dim3(M, 1, want_s)", fn);
@@ -367,14 +533,33 @@ static void test_source_consistency() {
     const size_t k1 = cu.find("// Wave-121 Track C: FP32 LSE per (m, qh)", k0);
     CHECK(k0 != std::string::npos && k1 > k0, "kernel bounds");
     const std::string body = cu.substr(k0, k1 - k0);
-    const size_t a_fence = body.find("__threadfence();");
+    // Wave-141-A prologue: latch -> (scan+store skipped when latched) -> arrive -> self-reset -> return.
+    const size_t p_latch  = body.find("if (tid == 0) s_is_last = (w141a_read_stop_latch(d_early_stop) != 0) ? 1 : 0;");
+    const size_t p_stop   = body.find("if (s_is_last != 0) {");
+    const size_t p_atom0  = body.find("__scoped_atomic_fetch_add(&g_w140a_mqa_arr[arr_idx_stop], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE)");
+    const size_t p_rst0   = body.find("__scoped_atomic_store_n(&g_w140a_mqa_arr[arr_idx_stop], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE)");
+    const size_t p_scan   = body.find("for (int kb = k_begin; kb < k_end; kb += 8) {");
+    const size_t p_store  = body.find("const size_t slot = (static_cast<size_t>(m) * n_heads + qh0) * static_cast<size_t>(num_splits) + split_id;");
+    CHECK(p_latch != std::string::npos, "no block-uniform early-stop latch in the fused kernel prologue");
+    CHECK(p_latch < p_stop && p_stop < p_atom0 && p_atom0 < p_rst0, "stopped path order latch<branch<arrive<reset");
+    CHECK(p_rst0 < p_scan && p_rst0 < p_store, "the stopped path must return before the KV scan and the split store");
+    CHECK(count_occurrences(body, "if (tid == 0) s_is_last = (w141a_read_stop_latch(d_early_stop) != 0) ? 1 : 0;") == 1, "latch read count");
+    CHECK(count_occurrences(body, "arr_idx_stop") == 5, "stopped-path arrival must use its own index const");
+    CHECK(count_occurrences(body, "MEGA_EARLY_EXIT_IF_STOPPED") == 0, "the fused kernel must not early-return on the latch");
+    // Arrival epilogue: fence -> atomic -> last -> acquire -> latch re-read -> reduce -> self-reset.
+    const size_t a_arrive = body.find("// ---- Wave-140-A: arrival counter + last-CTA split-reduce");
+    const size_t a_fence = body.find("__threadfence();", a_arrive);
     const size_t a_atom  = body.find("__scoped_atomic_fetch_add(&g_w140a_mqa_arr[arr_idx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE)");
     const size_t a_last  = body.find("if (!s_is_last) return;");
     const size_t a_acq   = body.find("__scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE)");
+    const size_t a_stop  = body.find("if (w141a_read_stop_latch(d_early_stop) != 0) {", a_acq);
     const size_t a_red   = body.find("for (int qh = q_grp * 16; qh < qh_hi; ++qh) {");
-    const size_t a_rst   = body.find("__scoped_atomic_store_n(&g_w140a_mqa_arr[arr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE)");
-    CHECK(a_fence < a_atom && a_atom < a_last && a_last < a_acq && a_acq < a_red && a_red < a_rst, "epilogue order fence<atomic<last<acquire<reduce<reset");
-    CHECK(a_fence != std::string::npos, "no __threadfence before the arrival atomic");
+    const size_t a_rst   = body.rfind("__scoped_atomic_store_n(&g_w140a_mqa_arr[arr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE)");
+    CHECK(a_arrive != std::string::npos && a_fence != std::string::npos && a_fence != std::string::npos, "no __threadfence before the arrival atomic");
+    CHECK(a_fence < a_atom && a_atom < a_last && a_last < a_acq && a_acq < a_stop && a_stop < a_red && a_red < a_rst,
+          "epilogue order fence<atomic<last<acquire<latch-reread<reduce<reset");
+    CHECK(count_occurrences(body, "__scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE)") == 1, "acquire fence count");
+    CHECK(count_occurrences(body, "if (w141a_read_stop_latch(d_early_stop) != 0) {") == 1, "post-fence latch re-read count");
     // The reduce formula is textually the legacy one (same loop order, same __expf/fmaf form).
     const std::string legacy_formula =
         "const float sc = __expf(s_m[s] - m_tot);\n            l_tot += ls * sc;\n            o_d = fmaf(sc, split_o[(base_slot + s) * D + d], o_d)";
@@ -410,12 +595,14 @@ static void test_source_consistency() {
 }
 
 int main() {
-    std::printf("Wave-140-A DSA MQA fused last-CTA split-reduce CPU test\n");
+    std::printf("Wave-140-A/141-A DSA MQA fused last-CTA split-reduce CPU test\n");
     test_planner_constexpr();
     test_planner_runtime_sweep();
+    test_planner_live_domain_no_fallback();
     test_oracle_zero_ulp();
     test_oracle_live_regime_perm_exhaustive();
     test_oracle_all_empty_and_zero_valid();
+    test_early_stop_replay_protocol();
     test_settings_registry_uniqueness();
     test_source_consistency();
     if (g_mismatches != 0) { std::fprintf(stderr, "RESULT: FAIL (%d mismatches)\n", g_mismatches); return 1; }
