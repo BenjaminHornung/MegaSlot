@@ -2514,6 +2514,24 @@ inline const std::vector<Spec>& registry() {
                         "Wave-146-D (N101-H96A): opt-in hetero GDP-H3 state compression with slow-79 1-scalar Kahan residual (FP16_ERRFB) and fast-689 BLK-INT8(s=2^e) (-44.15% HBM main state, 96.00 -> 53.61 MiB B=4; default 0 = OFF)"),
         detail::mk_bool("NEFON_B4_WHITTLE_PREFIX_SCHEDULER", "0",
                         "Wave-146-D (V20-C1): opt-in zero-allocation RMAB Whittle-index B=4 prefix-aware cache eviction (O(log N) log-domain min-heap) and starvation-free batch admission scheduler (default 0 = OFF)"),
+        // ---- Wave-147-A (ZOOM24-2): Exact Linear-Time SAM/DAWG Substring-Splice KV Reuse (default OFF) ----
+        detail::mk_bool("NEFON_B4_SAM_DAWG_SUBSTRING_SPLICE", "0",
+                        "Wave-147-A (ZOOM24-2): opt-in exact linear-time Myhill-Nerode SAM/DAWG substring-splice KV reuse engine with mandatory GDP-H3 boundary-heal gate L_min* = k_b + 32 tokens (0.22-7.0 MiB CCD0 L3; default 0 = OFF)"),
+        // ---- Wave-147-B (V22-A / H161A): Hybrid Symplectic Stormer-Verlet Slow-79 + Entropy-Gated Dyn-K Router (default OFF) ----
+        detail::mk_bool("NEFON_GDP_SYMPLECTIC_VERLET_SLOW79", "0",
+                        "Wave-147-B (V22-A): opt-in hybrid GDP-H3 state stepper applying volume-preserving symplectic Stormer-Verlet (Kick-Drift-Kick, det(J)=1) to the 79 spectral anchor heads and dissipative decay to the 689 fast heads (0 B extra VRAM; default 0 = legacy path)"),
+        detail::mk_bool("NEFON_MOE_ENTROPY_DYNK_ROUTER", "0",
+                        "Wave-147-B (H161A): opt-in Wave32 entropy-gated dynamic-K (K in {6,8,10}) MoE router TopK kernel (E=512, M in [1..16], single launch, fail-closed K=10 on NaN/Inf/high entropy, hard-rejects uniform K=6; default 0 = fixed K=10 path)"),
+        // ---- Wave-147-C (ZOOM24-3 / V22-C): Exact Hawkes Avalanche Governor + Blackwell 4D Multi-SLA Controller (default OFF) ----
+        detail::mk_bool("NEFON_B4_HAWKES_BLACKWELL_GOV", "0",
+                        "Wave-147-C (ZOOM24-3 / V22-C): opt-in zero-alloc exact Hawkes self-exciting avalanche pacing governor and vector-valued Blackwell Approachability 4D multi-SLA :4481 advisory telemetry in /api/stats (default 0 = OFF)"),
+        // ---- Wave-147-D (V22-B1 / V22-B2 / H161C): BvN TDM Switch, GF(256) Fountain, HYBRID_MIN Cold Floor (default OFF) ----
+        detail::mk_bool("NEFON_OCULINK_BVN_TDM_SWITCH", "0",
+                        "Wave-147-D (V22-B1): opt-in exact Birkhoff-von Neumann doubly-stochastic OCuLink/DMA TDM switch (Hopcroft-Karp peeling + Caratheodory K<=(N-1)^2+1, 0 collisions, 100% asymptotic capacity; default 0 = OFF)"),
+        detail::mk_bool("NEFON_OCULINK_GF256_FOUNTAIN", "0",
+                        "Wave-147-D (V22-B2): opt-in rateless GF(256) (poly=0x11D) fountain 0-RTT KV-page streamer with full-pivot Gauss-Jordan decode (default 0 = OFF)"),
+        detail::mk_int("NEFON_MOE_GLOBAL_COLD_MIN_PER_LAYER", "0", 0, 512,
+                       "Wave-147-D (H161C): opt-in per-layer minimum cold-expert floor (HYBRID_MIN*) for global cold-expert selector (0 = OFF / pure global; fail-closed if L*min > cold_slots)"),
     };
     return reg;
 }

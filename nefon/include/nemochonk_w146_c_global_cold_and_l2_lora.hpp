@@ -369,6 +369,203 @@ inline GlobalColdSelectionResult select_global_cold_from_new_counts(
     return select_global_cold_experts(hits_orig, num_layers, experts_per_layer, cold_slots, inv_perm);
 }
 
+// Wave-147-D (H161C): HYBRID_MIN* Starvation-Proof Global Cold-Expert Floor.
+// Reserves `min_per_layer` coldest experts in every layer first (sorted by hits asc, orig_e asc),
+// then assigns the remaining `cold_slots - L * min_per_layer` slots globally by lowest hit count
+// with exact deterministic tie-break (hits asc, l * E + orig_e asc).
+// Fail-closed if L <= 0, E <= 0, cold_slots < 0, min_per_layer < 0, min_per_layer > E,
+// or L * min_per_layer > cold_slots.
+// Modifies ONLY residency metadata; 0 B extra VRAM, TVD = 0.
+inline GlobalColdSelectionResult select_global_cold_experts_hybrid_min(
+    const std::vector<uint64_t>& hits_orig,
+    int num_layers,
+    int experts_per_layer,
+    int cold_slots,
+    int min_per_layer,
+    const std::vector<std::vector<int32_t>>& inv_perm = {})
+{
+    GlobalColdSelectionResult res;
+    if (num_layers <= 0 || experts_per_layer <= 0 || cold_slots < 0 || min_per_layer < 0) {
+        res.error = "w146c: invalid arguments for select_global_cold_experts_hybrid_min";
+        return res;
+    }
+    if (min_per_layer > experts_per_layer) {
+        res.error = "w146c: min_per_layer exceeds experts_per_layer";
+        return res;
+    }
+    const int64_t reserved_floor =
+        static_cast<int64_t>(num_layers) * static_cast<int64_t>(min_per_layer);
+    if (reserved_floor > static_cast<int64_t>(cold_slots)) {
+        res.error = "w146c: L * min_per_layer exceeds cold_slots (fail-closed)";
+        return res;
+    }
+    const size_t total = static_cast<size_t>(num_layers) * static_cast<size_t>(experts_per_layer);
+    if (hits_orig.size() != total) {
+        res.error = "w146c: hits_orig size mismatch with L*E";
+        return res;
+    }
+    const bool use_inv = !inv_perm.empty();
+    if (use_inv && !validate_inv_perm(inv_perm, num_layers, experts_per_layer, &res.error)) {
+        return res;
+    }
+
+    if (min_per_layer == 0) {
+        return select_global_cold_experts(hits_orig, num_layers, experts_per_layer, cold_slots, inv_perm);
+    }
+
+    res.num_layers = num_layers;
+    res.experts_per_layer = experts_per_layer;
+    res.cold_slots_requested = cold_slots;
+    res.is_cold_orig.assign(total, uint8_t{0});
+    res.is_cold_new.assign(total, uint8_t{0});
+    res.per_layer_cold_count.assign(static_cast<size_t>(num_layers), 0);
+
+    const size_t k_cold = std::min<size_t>(static_cast<size_t>(cold_slots), total);
+    res.cold_slots_selected = static_cast<int>(k_cold);
+    res.resident_experts = static_cast<int>(total - k_cold);
+
+    uint64_t total_hits = 0ULL;
+    for (uint64_t h : hits_orig) total_hits += h;
+    res.total_hits = total_hits;
+
+    std::vector<std::pair<uint64_t, int>> selected;
+    selected.reserve(k_cold);
+    std::vector<uint8_t> taken(total, uint8_t{0});
+
+    // Pass 1: reserve `min_per_layer` coldest experts per layer.
+    std::vector<std::pair<uint64_t, int>> layer_rank(static_cast<size_t>(experts_per_layer));
+    for (int l = 0; l < num_layers; ++l) {
+        const size_t base = static_cast<size_t>(l) * static_cast<size_t>(experts_per_layer);
+        for (int e = 0; e < experts_per_layer; ++e) {
+            layer_rank[static_cast<size_t>(e)] = {
+                hits_orig[base + static_cast<size_t>(e)],
+                l * experts_per_layer + e
+            };
+        }
+        std::stable_sort(layer_rank.begin(), layer_rank.end(),
+                         [](const std::pair<uint64_t, int>& a, const std::pair<uint64_t, int>& b) {
+                             if (a.first != b.first) return a.first < b.first;
+                             return a.second < b.second;
+                         });
+        for (int i = 0; i < min_per_layer; ++i) {
+            const auto& entry = layer_rank[static_cast<size_t>(i)];
+            taken[static_cast<size_t>(entry.second)] = 1u;
+            selected.push_back(entry);
+        }
+    }
+
+    // Pass 2: assign remaining slots globally by ascending hit count (tie-break: l*E + orig_e).
+    const size_t remaining = (k_cold > selected.size()) ? (k_cold - selected.size()) : 0u;
+    if (remaining > 0u) {
+        std::vector<std::pair<uint64_t, int>> pool;
+        pool.reserve(total - selected.size());
+        for (size_t id = 0; id < total; ++id) {
+            if (!taken[id]) {
+                pool.emplace_back(hits_orig[id], static_cast<int>(id));
+            }
+        }
+        std::stable_sort(pool.begin(), pool.end(),
+                         [](const std::pair<uint64_t, int>& a, const std::pair<uint64_t, int>& b) {
+                             if (a.first != b.first) return a.first < b.first;
+                             return a.second < b.second;
+                         });
+        for (size_t i = 0; i < remaining; ++i) {
+            taken[static_cast<size_t>(pool[i].second)] = 1u;
+            selected.push_back(pool[i]);
+        }
+    }
+
+    // Sort selected cold list deterministically by (hits asc, l*E + orig_e asc).
+    std::stable_sort(selected.begin(), selected.end(),
+                     [](const std::pair<uint64_t, int>& a, const std::pair<uint64_t, int>& b) {
+                         if (a.first != b.first) return a.first < b.first;
+                         return a.second < b.second;
+                     });
+
+    res.cold_orig_list.reserve(k_cold);
+    res.cold_new_list.reserve(k_cold);
+    uint64_t global_cold_hits = 0ULL;
+    for (const auto& entry : selected) {
+        const uint64_t h = entry.first;
+        const int id = entry.second;
+        const int l = id / experts_per_layer;
+        const int orig_e = id % experts_per_layer;
+        const int new_e = use_inv ? inv_perm[static_cast<size_t>(l)][static_cast<size_t>(orig_e)] : orig_e;
+        const size_t base = static_cast<size_t>(l) * static_cast<size_t>(experts_per_layer);
+        res.is_cold_orig[base + static_cast<size_t>(orig_e)] = 1u;
+        res.is_cold_new[base + static_cast<size_t>(new_e)] = 1u;
+        res.cold_orig_list.emplace_back(l, orig_e);
+        res.cold_new_list.emplace_back(l, new_e);
+        res.per_layer_cold_count[static_cast<size_t>(l)] += 1;
+        global_cold_hits += h;
+    }
+    res.global_cold_hits = global_cold_hits;
+
+    // Upload order: resident experts hottest-first, then selected cold experts hottest->coldest.
+    std::vector<std::pair<uint64_t, int>> resident_rank;
+    resident_rank.reserve(total - k_cold);
+    for (size_t id = 0; id < total; ++id) {
+        if (!taken[id]) resident_rank.emplace_back(hits_orig[id], static_cast<int>(id));
+    }
+    std::stable_sort(resident_rank.begin(), resident_rank.end(),
+                     [](const std::pair<uint64_t, int>& a, const std::pair<uint64_t, int>& b) {
+                         if (a.first != b.first) return a.first < b.first;
+                         return a.second < b.second;
+                     });
+    res.upload_order_new.reserve(total);
+    for (size_t i = resident_rank.size(); i > 0; --i) {
+        const int id = resident_rank[i - 1u].second;
+        const int l = id / experts_per_layer;
+        const int orig_e = id % experts_per_layer;
+        const int new_e = use_inv ? inv_perm[static_cast<size_t>(l)][static_cast<size_t>(orig_e)] : orig_e;
+        res.upload_order_new.emplace_back(l, new_e);
+    }
+    for (size_t i = selected.size(); i > 0; --i) {
+        const int id = selected[i - 1u].second;
+        const int l = id / experts_per_layer;
+        const int orig_e = id % experts_per_layer;
+        const int new_e = use_inv ? inv_perm[static_cast<size_t>(l)][static_cast<size_t>(orig_e)] : orig_e;
+        res.upload_order_new.emplace_back(l, new_e);
+    }
+
+    // Uniform per-layer cold baseline.
+    uint64_t uniform_cold_hits = 0ULL;
+    if (k_cold > 0) {
+        const size_t per_l = k_cold / static_cast<size_t>(num_layers);
+        const size_t rem = k_cold % static_cast<size_t>(num_layers);
+        std::vector<uint64_t> row(static_cast<size_t>(experts_per_layer), 0ULL);
+        for (int l = 0; l < num_layers; ++l) {
+            const size_t base = static_cast<size_t>(l) * static_cast<size_t>(experts_per_layer);
+            for (int e = 0; e < experts_per_layer; ++e) {
+                row[static_cast<size_t>(e)] = hits_orig[base + static_cast<size_t>(e)];
+            }
+            const size_t take = std::min<size_t>(
+                per_l + (static_cast<size_t>(l) < rem ? 1u : 0u), row.size());
+            std::nth_element(row.begin(), row.begin() + static_cast<ptrdiff_t>(take), row.end());
+            for (size_t e = 0; e < take; ++e) uniform_cold_hits += row[e];
+        }
+    }
+    res.uniform_cold_hits = uniform_cold_hits;
+
+    if (total_hits > 0ULL) {
+        res.global_cold_hit_pct =
+            100.0 * static_cast<double>(global_cold_hits) / static_cast<double>(total_hits);
+        res.uniform_cold_hit_pct =
+            100.0 * static_cast<double>(uniform_cold_hits) / static_cast<double>(total_hits);
+    }
+    if (uniform_cold_hits > 0ULL) {
+        res.reduction_vs_uniform_pct =
+            100.0 * (1.0 - static_cast<double>(global_cold_hits) /
+                               static_cast<double>(uniform_cold_hits));
+    }
+    if (global_cold_hits > 0ULL) {
+        res.speedup_factor =
+            static_cast<double>(uniform_cold_hits) / static_cast<double>(global_cold_hits);
+    }
+    res.ok = true;
+    return res;
+}
+
 // Minimal, zero-dependency, no-regex loader for the "counts": [[...], ...] 2D array in a
 // live_expert_hits_*.json file. Fails closed on missing/malformed arrays or non-uniform rows.
 inline bool load_expert_hits_counts_json_minimal(

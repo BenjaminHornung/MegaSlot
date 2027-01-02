@@ -9,6 +9,7 @@
 #include "nemochonk_w143_b_persistent_mega_moe.hpp"
 #include "nemochonk_w143_f_exl3_m16_fused.hpp"
 #include "nemochonk_w142_a_elastic12_draft.hpp" // Wave-144-B: canonical sorted Elastic-12 key count (/api/stats)
+#include "nemochonk_w147_c_hawkes_blackwell_gov.hpp" // Wave-147-C: opt-in Hawkes + Blackwell 4D /api/stats telemetry (default OFF)
 namespace hf::nemochonk {
 uint64_t w140a_dsa_mqa_fused_calls() noexcept;
 uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept;
@@ -13351,6 +13352,28 @@ void NemoChonkHttpServer::run() {
                     {"b4_vcache_zs_hybrid_fused_rows", zs.hybrid_fused_rows},
                     {"b4_vcache_zs_steps_injected", zs.steps_injected},
                     {"b4_vcache_zs_steps_eligible", zs.steps_eligible}
+                };
+            }()},
+            // WAVE-147-C (ZOOM24-3 / V22-C): opt-in Hawkes avalanche + Blackwell 4D multi-SLA advisory telemetry.
+            {"hawkes_blackwell_gov", [&]() -> nlohmann::json {
+                static const bool gov_on = perf_audit::parse_bool_env(
+                    hf::env::get("NEFON_B4_HAWKES_BLACKWELL_GOV"));
+                if (!gov_on) {
+                    return nlohmann::json{{"enabled", false}};
+                }
+                w147c::live_gov_state().set_enabled(true);
+                const w147c::LiveGovSnapshot gs = w147c::live_gov_state().snapshot();
+                return nlohmann::json{
+                    {"enabled", true},
+                    {"lambda_t", gs.lambda_t},
+                    {"branching_ratio_hat", gs.branching_ratio_hat},
+                    {"avalanche_throttles", gs.avalanche_throttles},
+                    {"events_seen", gs.events_seen},
+                    {"supercritical_fail_closed", gs.supercritical_fail_closed},
+                    {"dist_to_sla", gs.dist_to_sla},
+                    {"recommended_profile", gs.recommended_profile},
+                    {"recommended_profile_name", w147c::action_name(gs.recommended_profile)},
+                    {"worst_sla_margin", gs.worst_sla_margin}
                 };
             }()},
             {"pro7_async_vision", [&]() -> nlohmann::json {

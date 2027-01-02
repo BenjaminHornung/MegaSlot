@@ -893,6 +893,9 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
     async_sibling_scan_ = parse_env_bool("NEFON_SPILL_ASYNC_SIBLING_SCAN", false);
     zstd_enabled_ = parse_env_bool("NEFON_SPILL_ZSTD", false);
     zstd_level_ = static_cast<int>(parse_env_i64_clamped("NEFON_SPILL_ZSTD_LEVEL", DEFAULT_ZSTD_LEVEL, 1, 22));
+    whittle_enabled_ = parse_env_bool("NEFON_B4_WHITTLE_PREFIX_SCHEDULER", false);
+    whittle_evictions_.store(0, std::memory_order_relaxed);
+    lru_evictions_.store(0, std::memory_order_relaxed);
     const bool prune_stale_fp = parse_env_bool("NEFON_SPILL_PRUNE_STALE_FP", false);
     bg_stop_.store(false, std::memory_order_release);
     max_bytes_ = max_bytes;
@@ -925,6 +928,12 @@ bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
         errors_at_last_flush_ = 0;
         epoch_ = 0;
         protect_epoch_ = 0;
+        if (whittle_enabled_) {
+            whittle_sched_ = std::make_unique<
+                nemochonk::w146d::WhittlePrefixScheduler<WHITTLE_CACHE_CAP, WHITTLE_QUEUE_CAP>>();
+        } else {
+            whittle_sched_.reset();
+        }
     }
 
     if (prune_stale_fp) {
@@ -1004,8 +1013,10 @@ void PrefixDiskSpill::release() {
             total_bytes_.store(0);
             last_write_failed_.store(false, std::memory_order_relaxed);
             last_error_.clear();
+            whittle_sched_.reset();
         }
     }
+    whittle_enabled_ = false;
     model_fp_ = 0;
     release_lock();
 }
@@ -1076,6 +1087,9 @@ void PrefixDiskSpill::clear() {
             it = gdn_files_.erase(it);
         }
         total_bytes_.store(foreign_bytes_, std::memory_order_relaxed);
+        if (whittle_enabled_ && whittle_sched_) {
+            whittle_sched_->reset();
+        }
     }
     execute_unlinks(manifests, files);
 }
@@ -1168,6 +1182,9 @@ bool PrefixDiskSpill::record_session(
             sessions_.emplace(leaf, rec);
         }
         add_session_refs_locked(rec);
+        if (whittle_enabled_ && whittle_sched_) {
+            whittle_sync_session_locked(rec, static_cast<double>(rec.last_used_unix), /*is_touch=*/false);
+        }
         ok = write_session_manifest(rec);
         if (!ok) {
             write_errors_.fetch_add(1, std::memory_order_relaxed);
@@ -1208,6 +1225,9 @@ bool PrefixDiskSpill::touch_session(Hash128 leaf, int64_t last_used_unix) {
         it->second.last_used_unix = ts;
     }
     it->second.seq = ++next_session_seq_;
+    if (whittle_enabled_ && whittle_sched_) {
+        whittle_sync_session_locked(it->second, static_cast<double>(ts), /*is_touch=*/true);
+    }
     if (it->second.is_foreign) return true;
     return write_session_manifest(it->second);
 }
@@ -1218,6 +1238,11 @@ void PrefixDiskSpill::set_session_in_use(Hash128 leaf, bool in_use) {
     auto it = sessions_.find(leaf);
     if (it != sessions_.end()) {
         it->second.in_use = in_use;
+        if (whittle_enabled_ && whittle_sched_) {
+            const uint64_t wkey = whittle_session_key(leaf);
+            if (in_use) (void)whittle_sched_->pin(wkey);
+            else        (void)whittle_sched_->unpin(wkey);
+        }
     }
 }
 
@@ -1603,6 +1628,12 @@ void PrefixDiskSpill::scan_existing() {
         scan_sibling_fp_dirs();
     }
     scan_sessions_locked();
+
+    if (whittle_enabled_ && whittle_sched_) {
+        for (const auto& kv : sessions_) {
+            whittle_sync_session_locked(kv.second, static_cast<double>(kv.second.last_used_unix), /*is_touch=*/false);
+        }
+    }
 
     uint64_t active_sum = 0;
     for (const auto& kv : kv_index_) active_sum += kv.second.file_bytes;
@@ -2511,6 +2542,121 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
     }
 }
 
+uint64_t PrefixDiskSpill::whittle_session_key(Hash128 leaf) noexcept {
+    uint64_t x = leaf.hi ^ (leaf.lo * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x ? x : 1ULL;
+}
+
+void PrefixDiskSpill::whittle_stats_for_session_locked(
+    const SessionRecord& s,
+    uint32_t& out_tok_len,
+    uint64_t& out_byte_size,
+    double& out_shared_bonus) const noexcept
+{
+    uint64_t tok_sum = 0u;
+    uint64_t bytes = 0u;
+    size_t shared = 0u;
+    const size_t total_refs = s.blocks.size() + s.states.size();
+
+    for (const Hash128& h : s.blocks) {
+        auto kit = kv_index_.find(h);
+        if (kit != kv_index_.end()) {
+            tok_sum += (kit->second.prefix_tokens > 0)
+                ? static_cast<uint64_t>(kit->second.prefix_tokens)
+                : 32ULL;
+            bytes += kit->second.file_bytes;
+        } else {
+            tok_sum += 32ULL;
+            bytes += kv_payload_bytes_;
+        }
+        auto rit = kv_refs_.find(h);
+        if (rit != kv_refs_.end() && rit->second > 1u) {
+            ++shared;
+        }
+    }
+    for (const Hash128& h : s.states) {
+        auto sit = st_index_.find(h);
+        if (sit != st_index_.end()) {
+            bytes += sit->second.file_bytes;
+        } else {
+            bytes += state_payload_bytes_;
+        }
+        auto rit = st_refs_.find(h);
+        if (rit != st_refs_.end() && rit->second > 1u) {
+            ++shared;
+        }
+    }
+
+    if (tok_sum == 0u) tok_sum = 32ULL;
+    if (tok_sum > std::numeric_limits<uint32_t>::max()) {
+        tok_sum = std::numeric_limits<uint32_t>::max();
+    }
+    out_tok_len = static_cast<uint32_t>(tok_sum);
+    out_byte_size = std::max<uint64_t>(bytes, 1ULL);
+    out_shared_bonus = (total_refs > 0u)
+        ? (1.0 + static_cast<double>(shared) / static_cast<double>(total_refs))
+        : 1.0;
+}
+
+double PrefixDiskSpill::whittle_score_for_session_locked(
+    const SessionRecord& s, double now_s) const noexcept
+{
+    uint32_t tok_len = 0u;
+    uint64_t byte_size = 1u;
+    double shared_bonus = 1.0;
+    whittle_stats_for_session_locked(s, tok_len, byte_size, shared_bonus);
+
+    const uint64_t wkey = whittle_session_key(s.leaf);
+    const nemochonk::w146d::WhittleConfig cfg{};
+    double base_idx = 0.0;
+    if (whittle_sched_ && whittle_sched_->contains(wkey)) {
+        base_idx = whittle_sched_->current_whittle_index(wkey, now_s);
+    } else {
+        const double age_s = std::max(now_s - static_cast<double>(s.last_used_unix), 0.0);
+        base_idx = nemochonk::w146d::whittle_cache_index(
+            tok_len, byte_size, cfg.default_hazard_per_s, age_s, cfg);
+    }
+    return base_idx * shared_bonus;
+}
+
+void PrefixDiskSpill::whittle_sync_session_locked(
+    const SessionRecord& s, double now_s, bool is_touch)
+{
+    if (!whittle_sched_) return;
+    uint32_t tok_len = 0u;
+    uint64_t byte_size = 1u;
+    double shared_bonus = 1.0;
+    whittle_stats_for_session_locked(s, tok_len, byte_size, shared_bonus);
+
+    const uint64_t wkey = whittle_session_key(s.leaf);
+    if (whittle_sched_->contains(wkey)) {
+        if (is_touch) {
+            (void)whittle_sched_->touch(wkey, now_s);
+        }
+    } else {
+        const nemochonk::w146d::WhittleConfig cfg{};
+        const double prior_h = cfg.default_hazard_per_s * shared_bonus;
+        (void)whittle_sched_->admit(wkey, tok_len, byte_size, now_s, prior_h);
+    }
+    if (s.in_use) {
+        (void)whittle_sched_->pin(wkey);
+    }
+}
+
+double PrefixDiskSpill::session_whittle_index(Hash128 leaf, double now_s) const {
+    if (leaf.is_zero()) return 0.0;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = sessions_.find(leaf);
+    if (it == sessions_.end()) return 0.0;
+    const double ref_now = (now_s > 0.0) ? now_s : static_cast<double>(now_unix_sec());
+    return whittle_score_for_session_locked(it->second, ref_now);
+}
+
 void PrefixDiskSpill::collect_trim_locked(
     uint64_t limit_bytes,
     bool use_headroom,
@@ -2605,28 +2751,104 @@ void PrefixDiskSpill::collect_trim_locked(
         }
     }
 
-    // 3. Whole non-in_use sessions (unified across all models/KV formats), sorted ONCE oldest-first.
+    // 3. Whole non-in_use sessions (unified across all models/KV formats).
+    //    Default (NEFON_B4_WHITTLE_PREFIX_SCHEDULER=0): exact legacy LRU oldest-first.
+    //    Opt-in  (NEFON_B4_WHITTLE_PREFIX_SCHEDULER=1): W146-D V20-C1 Whittle-Index eviction.
     if (total > target && !sessions_.empty()) {
         struct SessCand {
             Hash128 leaf;
             int64_t last_used;
             uint64_t seq;
+            double whittle_idx;
         };
         std::vector<SessCand> cands;
         cands.reserve(sessions_.size());
+        int64_t max_ts = 0;
         for (const auto& kv : sessions_) {
             if (!kv.second.in_use) {
-                cands.push_back({kv.first, kv.second.last_used_unix, kv.second.seq});
+                if (kv.second.last_used_unix > max_ts) max_ts = kv.second.last_used_unix;
+                cands.push_back({kv.first, kv.second.last_used_unix, kv.second.seq, 0.0});
             }
         }
-        std::sort(cands.begin(), cands.end(), [](const SessCand& a, const SessCand& b) {
-            if (a.last_used != b.last_used) return a.last_used < b.last_used;
-            return a.seq < b.seq;
-        });
-        for (const auto& sc : cands) {
+        std::vector<SessCand> victim_order;
+        if (whittle_enabled_ && whittle_sched_) {
+            const double ref_now_s = static_cast<double>(max_ts > 0 ? max_ts : now_unix_sec());
+            for (auto& sc : cands) {
+                auto sit = sessions_.find(sc.leaf);
+                if (sit != sessions_.end()) {
+                    sc.whittle_idx = whittle_score_for_session_locked(sit->second, ref_now_s);
+                }
+            }
+            if (cands.size() <= WHITTLE_CACHE_CAP) {
+                // Drive victim selection directly via W146-D WhittlePrefixScheduler O(log N) min-heap.
+                using Sched = nemochonk::w146d::WhittlePrefixScheduler<WHITTLE_CACHE_CAP, WHITTLE_QUEUE_CAP>;
+                auto selector = std::make_unique<Sched>();
+                const nemochonk::w146d::WhittleConfig cfg{};
+                std::unordered_map<uint64_t, std::vector<size_t>> key_to_idxs;
+                key_to_idxs.reserve(cands.size());
+                bool all_admitted = true;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    const uint64_t wkey = whittle_session_key(cands[i].leaf);
+                    auto sit = sessions_.find(cands[i].leaf);
+                    uint32_t tok_len = 32u;
+                    uint64_t bsz = 1u;
+                    double shared_bonus = 1.0;
+                    if (sit != sessions_.end()) {
+                        whittle_stats_for_session_locked(sit->second, tok_len, bsz, shared_bonus);
+                    }
+                    const double cost = std::max(nemochonk::w146d::whittle_prefill_cost(tok_len, cfg), 1e-12);
+                    const double eff_h = std::max(cands[i].whittle_idx * static_cast<double>(bsz) / cost, 1e-12);
+                    if (key_to_idxs.find(wkey) == key_to_idxs.end()) {
+                        if (selector->admit(wkey, tok_len, bsz, ref_now_s, eff_h) !=
+                            nemochonk::w146d::Status::Ok) {
+                            all_admitted = false;
+                            break;
+                        }
+                    }
+                    key_to_idxs[wkey].push_back(i);
+                }
+                if (all_admitted) {
+                    victim_order.reserve(cands.size());
+                    uint64_t popped_key = 0u;
+                    while (selector->evict_one_lowest(&popped_key)) {
+                        auto mit = key_to_idxs.find(popped_key);
+                        if (mit == key_to_idxs.end()) continue;
+                        auto& idxs = mit->second;
+                        std::sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
+                            if (cands[a].whittle_idx != cands[b].whittle_idx)
+                                return cands[a].whittle_idx < cands[b].whittle_idx;
+                            if (cands[a].last_used != cands[b].last_used)
+                                return cands[a].last_used < cands[b].last_used;
+                            return cands[a].seq < cands[b].seq;
+                        });
+                        for (size_t idx : idxs) victim_order.push_back(cands[idx]);
+                    }
+                }
+            }
+            if (victim_order.empty() && !cands.empty()) {
+                std::sort(cands.begin(), cands.end(), [](const SessCand& a, const SessCand& b) {
+                    if (a.whittle_idx != b.whittle_idx) return a.whittle_idx < b.whittle_idx;
+                    if (a.last_used != b.last_used) return a.last_used < b.last_used;
+                    return a.seq < b.seq;
+                });
+                victim_order = std::move(cands);
+            }
+        } else {
+            std::sort(cands.begin(), cands.end(), [](const SessCand& a, const SessCand& b) {
+                if (a.last_used != b.last_used) return a.last_used < b.last_used;
+                return a.seq < b.seq;
+            });
+            victim_order = std::move(cands);
+        }
+        for (const auto& sc : victim_order) {
             if (total <= target) break;
             auto sit = sessions_.find(sc.leaf);
             if (sit == sessions_.end() || sit->second.in_use) continue;
+            if (whittle_enabled_ && whittle_sched_) {
+                whittle_evictions_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                lru_evictions_.fetch_add(1, std::memory_order_relaxed);
+            }
             // Manifest MUST be unlinked first so a crash leaves only harmless orphans.
             out_manifests.push_back(UnlinkItem{
                 sit->second.manifest_path, sit->second.sib_lock_path, 0, true, sit->second.is_foreign, false, sc.leaf, {}, {}, 0
@@ -2940,13 +3162,28 @@ PrefixDiskSpill::TrimPreview PrefixDiskSpill::preview_trim(uint64_t new_limit_by
         std::unordered_map<Hash128, uint32_t, Hash128Hasher> tmp_st_refs = st_refs_;
         std::vector<const SessionRecord*> cands;
         cands.reserve(sessions_.size());
+        int64_t max_ts = 0;
         for (const auto& kv : sessions_) {
-            if (!kv.second.in_use) cands.push_back(&kv.second);
+            if (!kv.second.in_use) {
+                if (kv.second.last_used_unix > max_ts) max_ts = kv.second.last_used_unix;
+                cands.push_back(&kv.second);
+            }
         }
-        std::sort(cands.begin(), cands.end(), [](const SessionRecord* a, const SessionRecord* b) {
-            if (a->last_used_unix != b->last_used_unix) return a->last_used_unix < b->last_used_unix;
-            return a->seq < b->seq;
-        });
+        if (whittle_enabled_ && whittle_sched_) {
+            const double ref_now_s = static_cast<double>(max_ts > 0 ? max_ts : now_unix_sec());
+            std::sort(cands.begin(), cands.end(), [&](const SessionRecord* a, const SessionRecord* b) {
+                const double wa = whittle_score_for_session_locked(*a, ref_now_s);
+                const double wb = whittle_score_for_session_locked(*b, ref_now_s);
+                if (wa != wb) return wa < wb;
+                if (a->last_used_unix != b->last_used_unix) return a->last_used_unix < b->last_used_unix;
+                return a->seq < b->seq;
+            });
+        } else {
+            std::sort(cands.begin(), cands.end(), [](const SessionRecord* a, const SessionRecord* b) {
+                if (a->last_used_unix != b->last_used_unix) return a->last_used_unix < b->last_used_unix;
+                return a->seq < b->seq;
+            });
+        }
         for (const SessionRecord* s : cands) {
             if (sim_total <= target) break;
             ++pv.would_delete_sessions;

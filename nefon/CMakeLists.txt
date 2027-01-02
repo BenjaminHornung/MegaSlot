@@ -239,6 +239,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         csrc/nemochonk/nemochonk_lastkv_device.cu
         csrc/nemochonk/nemochonk_w146_d_kernels.cu
+        csrc/nemochonk/nemochonk_w147_b_kernels.cu
         PROPERTIES
             LANGUAGE HIP
     )
@@ -279,7 +280,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         csrc/nemochonk/nemochonk_lastkv_device.cu
-        csrc/nemochonk/nemochonk_w146_d_kernels.cu)
+        csrc/nemochonk/nemochonk_w146_d_kernels.cu
+        csrc/nemochonk/nemochonk_w147_b_kernels.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC
@@ -4202,6 +4204,56 @@ if(BUILD_TESTING)
         -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
     target_link_options(test_w146_d_rans_kahan_whittle_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w146_d_rans_kahan_whittle_cpu COMMAND test_w146_d_rans_kahan_whittle_cpu)
+
+    # CPU-only: Wave-147-A ZOOM24-2 SAM/DAWG substring-splice KV reuse + live W146-D Whittle eviction in PrefixDiskSpill.
+    add_executable(test_w147_a_sam_dawg_and_whittle_live_cpu
+        tests/test_w147_a_sam_dawg_and_whittle_live_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)
+    target_include_directories(test_w147_a_sam_dawg_and_whittle_live_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w147_a_sam_dawg_and_whittle_live_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w147_a_sam_dawg_and_whittle_live_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w147_a_sam_dawg_and_whittle_live_cpu PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_w147_a_sam_dawg_and_whittle_live_cpu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_test(NAME test_w147_a_sam_dawg_and_whittle_live_cpu COMMAND test_w147_a_sam_dawg_and_whittle_live_cpu)
+
+    # CPU-only: Wave-147-B V22-A Hybrid Symplectic Stormer-Verlet Slow-79 + H161A Entropy-Gated Dyn-K MoE Router.
+    add_executable(test_w147_b_verlet_and_dynk_cpu tests/test_w147_b_verlet_and_dynk_cpu.cpp)
+    target_include_directories(test_w147_b_verlet_and_dynk_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w147_b_verlet_and_dynk_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w147_b_verlet_and_dynk_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w147_b_verlet_and_dynk_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w147_b_verlet_and_dynk_cpu COMMAND test_w147_b_verlet_and_dynk_cpu)
+
+    # CPU-only: Wave-147-C ZOOM24-3 Exact Hawkes Avalanche Governor + V22-C Blackwell 4D Multi-SLA Controller.
+    add_executable(test_w147_c_hawkes_blackwell_cpu tests/test_w147_c_hawkes_blackwell_cpu.cpp)
+    target_include_directories(test_w147_c_hawkes_blackwell_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w147_c_hawkes_blackwell_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w147_c_hawkes_blackwell_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w147_c_hawkes_blackwell_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w147_c_hawkes_blackwell_cpu COMMAND test_w147_c_hawkes_blackwell_cpu)
+
+    # CPU-only: Wave-147-D V22-B1 BvN TDM switch + V22-B2 GF(256) fountain + H161C HYBRID_MIN8 cold floor.
+    add_executable(test_w147_d_bvn_fountain_hybcold_cpu tests/test_w147_d_bvn_fountain_hybcold_cpu.cpp)
+    target_include_directories(test_w147_d_bvn_fountain_hybcold_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w147_d_bvn_fountain_hybcold_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w147_d_bvn_fountain_hybcold_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w147_d_bvn_fountain_hybcold_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w147_d_bvn_fountain_hybcold_cpu COMMAND test_w147_d_bvn_fountain_hybcold_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

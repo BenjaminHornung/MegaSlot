@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "prefix_hash.hpp"
+#include "nefon/nemochonk_w146_d_rans_kahan_whittle.hpp"
 
 namespace hf {
 
@@ -109,10 +110,12 @@ public:
 
     bool enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
     bool zstd_enabled() const noexcept { return zstd_enabled_; }
+    bool whittle_scheduler_enabled() const noexcept { return whittle_enabled_; }
     bool fast_init_enabled() const noexcept { return fast_init_; }
     bool skip_sibling_scan() const noexcept { return skip_sibling_scan_; }
     uint64_t model_fp() const noexcept { return model_fp_; }
     const std::string& dir() const { return dir_; }
+    double session_whittle_index(Hash128 leaf, double now_s = 0.0) const;
 
     // Wait for any background sibling scan started by NEFON_SPILL_ASYNC_SIBLING_SCAN=1.
     void wait_background_tasks();
@@ -192,6 +195,8 @@ public:
     uint64_t l3_kv_hits() const { return l3_kv_hits_.load(std::memory_order_relaxed); }
     uint64_t l3_state_hits() const { return l3_state_hits_.load(std::memory_order_relaxed); }
     uint64_t l3_spills() const { return l3_spills_.load(std::memory_order_relaxed); }
+    uint64_t whittle_evictions() const noexcept { return whittle_evictions_.load(std::memory_order_relaxed); }
+    uint64_t lru_evictions() const noexcept { return lru_evictions_.load(std::memory_order_relaxed); }
     uint64_t write_errors() const noexcept { return write_errors_.load(std::memory_order_relaxed); }
     bool last_write_ok() const noexcept { return !last_write_failed_.load(std::memory_order_relaxed); }
     std::string last_error() const;
@@ -339,6 +344,17 @@ private:
     void remove_foreign_file_locked(const std::string& path);
     void release_lock() noexcept;
 
+    // Opt-in Wave-147-A wiring of W146-D V20-C1 Whittle-Index eviction (default OFF -> legacy LRU).
+    static constexpr size_t WHITTLE_CACHE_CAP = 1024u;
+    static constexpr size_t WHITTLE_QUEUE_CAP = 64u;
+    static uint64_t whittle_session_key(Hash128 leaf) noexcept;
+    void whittle_stats_for_session_locked(const SessionRecord& s,
+                                          uint32_t& out_tok_len,
+                                          uint64_t& out_byte_size,
+                                          double& out_shared_bonus) const noexcept;
+    double whittle_score_for_session_locked(const SessionRecord& s, double now_s) const noexcept;
+    void whittle_sync_session_locked(const SessionRecord& s, double now_s, bool is_touch);
+
     std::atomic<bool> enabled_{false};
     std::atomic<bool> writes_deferred_{false};
     std::atomic<bool> bg_stop_{false};
@@ -347,6 +363,7 @@ private:
     bool skip_sibling_scan_ = false;
     bool async_sibling_scan_ = false;
     bool zstd_enabled_ = false;
+    bool whittle_enabled_ = false;
     int  zstd_level_ = DEFAULT_ZSTD_LEVEL;
     size_t scan_threads_ = 1;
     std::thread sibling_thread_;
@@ -402,9 +419,12 @@ private:
     std::atomic<uint64_t> l3_kv_hits_{0};
     std::atomic<uint64_t> l3_state_hits_{0};
     std::atomic<uint64_t> l3_spills_{0};
+    std::atomic<uint64_t> whittle_evictions_{0};
+    std::atomic<uint64_t> lru_evictions_{0};
     std::atomic<uint64_t> write_errors_{0};
     std::atomic<bool> last_write_failed_{false};
     std::string last_error_; // guarded by mtx_
+    std::unique_ptr<nemochonk::w146d::WhittlePrefixScheduler<WHITTLE_CACHE_CAP, WHITTLE_QUEUE_CAP>> whittle_sched_; // guarded by mtx_; null when OFF
 };
 
 } // namespace hf
