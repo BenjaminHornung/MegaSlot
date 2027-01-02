@@ -42,6 +42,7 @@
 #include <vector>
 #if defined(__linux__)
 #include <sched.h>
+#include <sys/mman.h>
 #endif
 
 namespace hf {
@@ -253,12 +254,175 @@ inline uint64_t hash_suffix_key(const int32_t* tokens, size_t len) noexcept {
     return h;
 }
 
+// Backing page mode for RcuTrieSlab (N101-H96C: opt-in 2 MiB Hugepage support).
+enum class RcuBackingMode : uint8_t {
+    VectorHeap = 0,
+    HugeTLB = 1,
+    ThpMadvise2M = 2,
+    Normal4K = 3,
+};
+
+inline const char* rcu_backing_mode_name(RcuBackingMode m) noexcept {
+    switch (m) {
+        case RcuBackingMode::VectorHeap: return "vector_heap";
+        case RcuBackingMode::HugeTLB: return "hugetlb_2m";
+        case RcuBackingMode::ThpMadvise2M: return "thp_madvise_2m";
+        case RcuBackingMode::Normal4K: return "normal_4k";
+    }
+    return "unknown";
+}
+
+inline constexpr size_t kHugePage2MiB = 2u * 1024u * 1024u;
+
+// RAII 2-MiB aligned hugepage mapping (N101-H96C).
+// Strategy:
+//   1. Try mmap(..., MAP_HUGETLB | MAP_ANONYMOUS | MAP_PRIVATE, ...) rounded to 2 MiB.
+//   2. Fallback: over-allocate anonymous mmap by +2 MiB, align pointer to exact 2 MiB,
+//      then madvise(aligned, map_len, MADV_HUGEPAGE).
+//   3. Always munmap(raw_ptr_, raw_len_) in destructor, move-assign, and reset().
+class RcuHugepageMapping {
+public:
+    RcuHugepageMapping() noexcept = default;
+    ~RcuHugepageMapping() noexcept { reset(); }
+
+    RcuHugepageMapping(const RcuHugepageMapping&) = delete;
+    RcuHugepageMapping& operator=(const RcuHugepageMapping&) = delete;
+
+    RcuHugepageMapping(RcuHugepageMapping&& other) noexcept
+        : raw_ptr_(other.raw_ptr_),
+          raw_len_(other.raw_len_),
+          aligned_ptr_(other.aligned_ptr_),
+          usable_len_(other.usable_len_),
+          map_len_(other.map_len_),
+          mode_(other.mode_) {
+        other.raw_ptr_ = nullptr;
+        other.raw_len_ = 0;
+        other.aligned_ptr_ = nullptr;
+        other.usable_len_ = 0;
+        other.map_len_ = 0;
+        other.mode_ = RcuBackingMode::VectorHeap;
+    }
+
+    RcuHugepageMapping& operator=(RcuHugepageMapping&& other) noexcept {
+        if (this != &other) {
+            reset();
+            raw_ptr_ = other.raw_ptr_;
+            raw_len_ = other.raw_len_;
+            aligned_ptr_ = other.aligned_ptr_;
+            usable_len_ = other.usable_len_;
+            map_len_ = other.map_len_;
+            mode_ = other.mode_;
+            other.raw_ptr_ = nullptr;
+            other.raw_len_ = 0;
+            other.aligned_ptr_ = nullptr;
+            other.usable_len_ = 0;
+            other.map_len_ = 0;
+            other.mode_ = RcuBackingMode::VectorHeap;
+        }
+        return *this;
+    }
+
+    static constexpr size_t round_up_2mib(size_t bytes) noexcept {
+        return (bytes == 0u) ? 0u : ((bytes + kHugePage2MiB - 1u) & ~(kHugePage2MiB - 1u));
+    }
+
+    bool allocate(size_t min_bytes) noexcept {
+        reset();
+        if (min_bytes == 0u) return false;
+#if defined(__linux__)
+        const size_t rounded = round_up_2mib(min_bytes);
+        if (rounded == 0u) return false;
+
+        // 1. Try explicit 2 MiB HugeTLB pages first.
+#if defined(MAP_HUGETLB)
+        void* p_ht = ::mmap(nullptr, rounded, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+        if (p_ht != MAP_FAILED) {
+            raw_ptr_ = p_ht;
+            raw_len_ = rounded;
+            aligned_ptr_ = p_ht;
+            usable_len_ = min_bytes;
+            map_len_ = rounded;
+            mode_ = RcuBackingMode::HugeTLB;
+            return true;
+        }
+#endif
+
+        // 2. Fallback: over-allocate + align to exact 2 MiB + madvise(MADV_HUGEPAGE).
+        const size_t over_len = rounded + kHugePage2MiB;
+        if (over_len < rounded) return false;  // overflow guard
+        void* p_raw = ::mmap(nullptr, over_len, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p_raw == MAP_FAILED) {
+            return false;
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(p_raw);
+        const uintptr_t aligned = (base + kHugePage2MiB - 1u) & ~(kHugePage2MiB - 1u);
+        void* p_aligned = reinterpret_cast<void*>(aligned);
+
+        RcuBackingMode active_mode = RcuBackingMode::Normal4K;
+#if defined(MADV_HUGEPAGE)
+        if (::madvise(p_aligned, rounded, MADV_HUGEPAGE) == 0) {
+            active_mode = RcuBackingMode::ThpMadvise2M;
+        }
+#endif
+        raw_ptr_ = p_raw;
+        raw_len_ = over_len;
+        aligned_ptr_ = p_aligned;
+        usable_len_ = min_bytes;
+        map_len_ = rounded;
+        mode_ = active_mode;
+        return true;
+#else
+        (void)min_bytes;
+        return false;
+#endif
+    }
+
+    void reset() noexcept {
+#if defined(__linux__)
+        if (raw_ptr_ != nullptr && raw_len_ > 0u) {
+            (void)::munmap(raw_ptr_, raw_len_);
+        }
+#endif
+        raw_ptr_ = nullptr;
+        raw_len_ = 0;
+        aligned_ptr_ = nullptr;
+        usable_len_ = 0;
+        map_len_ = 0;
+        mode_ = RcuBackingMode::VectorHeap;
+    }
+
+    void* data() noexcept { return aligned_ptr_; }
+    const void* data() const noexcept { return aligned_ptr_; }
+    void* raw_ptr() const noexcept { return raw_ptr_; }
+    size_t raw_len() const noexcept { return raw_len_; }
+    size_t usable_len() const noexcept { return usable_len_; }
+    size_t map_len() const noexcept { return map_len_; }
+    RcuBackingMode mode() const noexcept { return mode_; }
+    bool active() const noexcept { return aligned_ptr_ != nullptr; }
+    bool is_2mib_aligned() const noexcept {
+        return (aligned_ptr_ != nullptr) &&
+               ((reinterpret_cast<uintptr_t>(aligned_ptr_) & (kHugePage2MiB - 1u)) == 0u);
+    }
+
+private:
+    void* raw_ptr_ = nullptr;
+    size_t raw_len_ = 0;
+    void* aligned_ptr_ = nullptr;
+    size_t usable_len_ = 0;
+    size_t map_len_ = 0;
+    RcuBackingMode mode_ = RcuBackingMode::VectorHeap;
+};
+
 // 2-way set-associative slab of exact 16-byte slots.
+// Default (use_hugepage=false): std::vector<RcuTrieSlot> (100% legacy behavior).
+// Opt-in (use_hugepage=true, NEFON_B4_VCACHE_RCU_HUGEPAGE=1): 2 MiB Hugepage RAII mapping.
 class RcuTrieSlab {
 public:
     RcuTrieSlab() = default;
 
-    bool init(size_t capacity_bytes) {
+    bool init(size_t capacity_bytes, bool use_hugepage = false) {
         constexpr size_t kBucketBytes = 2u * sizeof(RcuTrieSlot);  // 32 B
         if (capacity_bytes < kBucketBytes) return false;
         const size_t num_buckets = capacity_bytes / kBucketBytes;
@@ -267,31 +431,89 @@ public:
         while ((pow2 << 1u) != 0u && (pow2 << 1u) <= num_buckets) {
             pow2 <<= 1u;
         }
-        slots_.assign(pow2 * 2u, RcuTrieSlot{});
+        const size_t total_slots = pow2 * 2u;
+        const size_t total_bytes = total_slots * sizeof(RcuTrieSlot);
+
+        huge_map_.reset();
+        slots_.clear();
+        slots_ptr_ = nullptr;
+        slot_count_ = 0u;
+        backing_mode_ = RcuBackingMode::VectorHeap;
+
+        if (use_hugepage && huge_map_.allocate(total_bytes)) {
+            slots_ptr_ = static_cast<RcuTrieSlot*>(huge_map_.data());
+            std::memset(static_cast<void*>(slots_ptr_), 0, total_bytes);
+            slot_count_ = total_slots;
+            backing_mode_ = huge_map_.mode();
+        } else {
+            slots_.assign(total_slots, RcuTrieSlot{});
+            slots_ptr_ = slots_.data();
+            slot_count_ = slots_.size();
+            backing_mode_ = RcuBackingMode::VectorHeap;
+        }
+
         bucket_mask_ = pow2 - 1u;
         live_count_ = 0u;
         max_live_ = static_cast<size_t>(
-            std::floor(static_cast<double>(slots_.size()) * kRcuMaxLoadFactor));
+            std::floor(static_cast<double>(slot_count_) * kRcuMaxLoadFactor));
         if (max_live_ == 0u) max_live_ = 1u;
         return true;
     }
 
     void clear() noexcept {
-        std::fill(slots_.begin(), slots_.end(), RcuTrieSlot{});
+        if (slots_ptr_ != nullptr && slot_count_ > 0u) {
+            std::memset(static_cast<void*>(slots_ptr_), 0, slot_count_ * sizeof(RcuTrieSlot));
+        }
         live_count_ = 0u;
     }
 
     void copy_from(const RcuTrieSlab& other) {
-        slots_ = other.slots_;
+        if (huge_map_.active() && slot_count_ == other.slot_count_ &&
+            slots_ptr_ != nullptr && other.slots_ptr_ != nullptr) {
+            // Fast path: in-place memcpy into existing 2 MiB hugepage slab (0 allocations).
+            std::memcpy(static_cast<void*>(slots_ptr_),
+                        static_cast<const void*>(other.slots_ptr_),
+                        slot_count_ * sizeof(RcuTrieSlot));
+        } else if (huge_map_.active() && other.slot_count_ > 0u) {
+            const size_t copy_bytes = other.slot_count_ * sizeof(RcuTrieSlot);
+            if (!huge_map_.allocate(copy_bytes)) {
+                huge_map_.reset();
+                slots_.assign(other.slots_ptr_, other.slots_ptr_ + other.slot_count_);
+                slots_ptr_ = slots_.data();
+                slot_count_ = slots_.size();
+                backing_mode_ = RcuBackingMode::VectorHeap;
+            } else {
+                slots_ptr_ = static_cast<RcuTrieSlot*>(huge_map_.data());
+                std::memcpy(static_cast<void*>(slots_ptr_),
+                            static_cast<const void*>(other.slots_ptr_),
+                            copy_bytes);
+                slot_count_ = other.slot_count_;
+                backing_mode_ = huge_map_.mode();
+            }
+        } else {
+            huge_map_.reset();
+            if (other.slots_ptr_ != nullptr && other.slot_count_ > 0u) {
+                slots_.assign(other.slots_ptr_, other.slots_ptr_ + other.slot_count_);
+            } else {
+                slots_.clear();
+            }
+            slots_ptr_ = slots_.data();
+            slot_count_ = slots_.size();
+            backing_mode_ = RcuBackingMode::VectorHeap;
+        }
         bucket_mask_ = other.bucket_mask_;
         live_count_ = other.live_count_;
         max_live_ = other.max_live_;
     }
 
-    size_t slot_count() const noexcept { return slots_.size(); }
-    size_t byte_size() const noexcept { return slots_.size() * sizeof(RcuTrieSlot); }
+    size_t slot_count() const noexcept { return slot_count_; }
+    size_t byte_size() const noexcept { return slot_count_ * sizeof(RcuTrieSlot); }
     size_t live_count() const noexcept { return live_count_; }
     size_t max_live() const noexcept { return max_live_; }
+    RcuBackingMode backing_mode() const noexcept { return backing_mode_; }
+    bool is_2mib_aligned() const noexcept {
+        return huge_map_.active() && huge_map_.is_2mib_aligned();
+    }
 
     // Insert or overwrite by key_hash inside the 2-way bucket.
     // Returns false if bucket is full (with two distinct live entries) or load cap reached.
@@ -299,7 +521,7 @@ public:
     bool insert_or_update(const RcuTrieSlot& entry,
                           const std::array<std::atomic<uint16_t>, kMaxTrackedFiles>* cur_epochs,
                           bool allow_evict_existing_hash = true) noexcept {
-        if (slots_.empty() || entry.gen_epoch == kEmptyEpoch ||
+        if (slot_count_ == 0u || slots_ptr_ == nullptr || entry.gen_epoch == kEmptyEpoch ||
             entry.file_id >= kMaxTrackedFiles) {
             return false;
         }
@@ -308,7 +530,7 @@ public:
         // 1. Update matching key_hash in place if allowed.
         if (allow_evict_existing_hash) {
             for (size_t w = 0; w < 2u; ++w) {
-                RcuTrieSlot& s = slots_[base_idx + w];
+                RcuTrieSlot& s = slots_ptr_[base_idx + w];
                 if (s.gen_epoch != kEmptyEpoch && s.key_hash == entry.key_hash) {
                     s = entry;
                     return true;
@@ -318,7 +540,7 @@ public:
 
         // 2. Reclaim empty or stale slot in the 2-way bucket.
         for (size_t w = 0; w < 2u; ++w) {
-            RcuTrieSlot& s = slots_[base_idx + w];
+            RcuTrieSlot& s = slots_ptr_[base_idx + w];
             if (s.gen_epoch == kEmptyEpoch) {
                 if (live_count_ >= max_live_) return false;
                 s = entry;
@@ -341,22 +563,26 @@ public:
 
     // Raw slot access for adversarial poison testing only (callers must ensure quiescence).
     RcuTrieSlot* mutable_slot_for_test(size_t idx) noexcept {
-        return (idx < slots_.size()) ? &slots_[idx] : nullptr;
+        return (idx < slot_count_ && slots_ptr_ != nullptr) ? &slots_ptr_[idx] : nullptr;
     }
 
     const RcuTrieSlot* find_bucket(uint64_t key_hash) const noexcept {
-        if (slots_.empty()) return nullptr;
-        return &slots_[(key_hash & bucket_mask_) * 2u];
+        if (slot_count_ == 0u || slots_ptr_ == nullptr) return nullptr;
+        return &slots_ptr_[(key_hash & bucket_mask_) * 2u];
     }
 
     double load_factor() const noexcept {
-        return slots_.empty() ? 0.0
-                              : static_cast<double>(live_count_) /
-                                    static_cast<double>(slots_.size());
+        return (slot_count_ == 0u) ? 0.0
+                                   : static_cast<double>(live_count_) /
+                                         static_cast<double>(slot_count_);
     }
 
 private:
     std::vector<RcuTrieSlot> slots_;
+    RcuHugepageMapping huge_map_;
+    RcuTrieSlot* slots_ptr_ = nullptr;
+    size_t slot_count_ = 0;
+    RcuBackingMode backing_mode_ = RcuBackingMode::VectorHeap;
     size_t bucket_mask_ = 0;
     size_t live_count_ = 0;
     size_t max_live_ = 0;
@@ -388,7 +614,8 @@ public:
     // (for compact CPU unit tests) as long as they do not exceed the approved cap.
     VcacheRcuBudgetDecision init(const VcacheRcuBudgetRequest& budget_req,
                                  size_t base_bytes_override = 0,
-                                 size_t delta_bytes_override = 0) {
+                                 size_t delta_bytes_override = 0,
+                                 bool use_hugepage = false) {
         VcacheRcuBudgetDecision dec = plan_vcache_rcu_budget(budget_req);
         if (!dec.ok) {
             initialized_ = false;
@@ -409,9 +636,9 @@ public:
                                    static_cast<size_t>(std::floor(
                                        static_cast<double>(base_bytes) * kRcuDeltaFraction)));
 
-        if (!base_slab_.init(base_bytes) ||
-            !delta_slabs_[0].init(delta_bytes) ||
-            !delta_slabs_[1].init(delta_bytes)) {
+        if (!base_slab_.init(base_bytes, use_hugepage) ||
+            !delta_slabs_[0].init(delta_bytes, use_hugepage) ||
+            !delta_slabs_[1].init(delta_bytes, use_hugepage)) {
             dec.ok = false;
             dec.status = RcuCapStatus::InvalidArgument;
             initialized_ = false;
@@ -429,8 +656,8 @@ public:
             const size_t strict_delta =
                 static_cast<size_t>(std::floor(
                     static_cast<double>(base_slab_.byte_size()) * kRcuDeltaFraction));
-            if (!delta_slabs_[0].init(strict_delta) ||
-                !delta_slabs_[1].init(strict_delta)) {
+            if (!delta_slabs_[0].init(strict_delta, use_hugepage) ||
+                !delta_slabs_[1].init(strict_delta, use_hugepage)) {
                 dec.ok = false;
                 dec.status = RcuCapStatus::InvalidArgument;
                 initialized_ = false;
@@ -456,6 +683,13 @@ public:
     const VcacheRcuBudgetDecision& budget() const noexcept { return budget_; }
     size_t base_bytes() const noexcept { return base_slab_.byte_size(); }
     size_t delta_bytes() const noexcept { return delta_slabs_[0].byte_size(); }
+    RcuBackingMode base_backing_mode() const noexcept { return base_slab_.backing_mode(); }
+    RcuBackingMode delta_backing_mode() const noexcept { return delta_slabs_[0].backing_mode(); }
+    bool all_slabs_2mib_aligned() const noexcept {
+        return base_slab_.is_2mib_aligned() &&
+               delta_slabs_[0].is_2mib_aligned() &&
+               delta_slabs_[1].is_2mib_aligned();
+    }
 
     uint16_t file_epoch(uint16_t file_id) const noexcept {
         if (file_id >= kMaxTrackedFiles) return kEmptyEpoch;
@@ -807,8 +1041,10 @@ public:
     // exist for compact CPU unit tests only and are clamped to the approved cap.
     VcacheRcuBudgetDecision arm(const VcacheRcuBudgetRequest& req,
                                 size_t base_bytes_override = 0,
-                                size_t delta_bytes_override = 0) {
-        const VcacheRcuBudgetDecision dec = trie_.init(req, base_bytes_override, delta_bytes_override);
+                                size_t delta_bytes_override = 0,
+                                bool use_hugepage = false) {
+        const VcacheRcuBudgetDecision dec =
+            trie_.init(req, base_bytes_override, delta_bytes_override, use_hugepage);
         if (!dec.ok) {
             budget_bytes_ = 0;
             return dec;

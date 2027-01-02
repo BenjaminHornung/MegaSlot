@@ -8,6 +8,7 @@
 #include "nemochonk_w100_prefill_bm32_iu8.cuh"
 #include "nemochonk_prefill_w100_plan.hpp"
 #include "nemochonk_w112_prefill_turbo.hpp"
+#include "nemochonk_w146_c_global_cold_and_l2_lora.hpp"
 
 
 namespace hf {
@@ -9483,13 +9484,87 @@ void NemoChonkMoePool::init_exl3(
             });
         }
 
+        // Wave-146-C (N98-H70A): opt-in Global Cold-Expert Selector (default OFF = bit-identical legacy).
+        // Ranks ALL (layer, expert) trunk pairs globally by live hit counts (deterministic tie-break
+        // (hits, l*E+e)) instead of uniform per-layer truncation. 0 B extra VRAM, TVD=0.
+        bool global_cold_applied = false;
+        if (parse_bool_env("NEFON_MOE_GLOBAL_COLD_SELECTOR", false) && trunk_layers > 0) {
+            const int E0 = layers_[0].num_experts;
+            bool uniform_e = (E0 > 0);
+            for (int l = 1; l < trunk_layers; ++l) {
+                if (layers_[size_t(l)].num_experts != E0) {
+                    uniform_e = false;
+                    break;
+                }
+            }
+            const char* hits_json_env = hf::env::get("NEFON_MOE_HOTPERM_HITS_JSON");
+            if (uniform_e && hits_json_env != nullptr && hits_json_env[0] != '\0') {
+                std::vector<uint64_t> hits_orig;
+                std::string gerr;
+                if (nemochonk::w146c::load_expert_hits_counts_json_minimal(
+                        hits_json_env, trunk_layers, E0, hits_orig, &gerr)) {
+                    std::vector<std::vector<int32_t>> inv_perm;
+                    bool inv_ok = true;
+                    if (hotperm_perm != nullptr && !hotperm_perm->empty()) {
+                        inv_ok = nemochonk::w146c::build_inv_perm_from_perm(
+                            *hotperm_perm, trunk_layers, E0, inv_perm, &gerr);
+                    }
+                    int explicit_cold_slots = 0;
+                    if (const char* cs = hf::env::get("NEFON_MOE_GLOBAL_COLD_SLOTS");
+                        cs != nullptr && cs[0] != '\0') {
+                        const int parsed = std::atoi(cs);
+                        if (parsed > 0) explicit_cold_slots = parsed;
+                    }
+                    if (inv_ok) {
+                        const auto gsel = nemochonk::w146c::select_global_cold_experts(
+                            hits_orig, trunk_layers, E0, explicit_cold_slots, inv_perm);
+                        if (gsel.ok) {
+                            int skipped_cold = 0;
+                            for (const auto& le : gsel.upload_order_new) {
+                                const int l = le.first;
+                                const int e = le.second;
+                                const size_t flat = size_t(l) * size_t(E0) + size_t(e);
+                                if (explicit_cold_slots > 0 && gsel.is_cold_new[flat] != 0u) {
+                                    auto& ex = layers_[size_t(l)].exl3_experts[size_t(e)];
+                                    ex.in_vram = false;
+                                    layers_[size_t(l)].expert_to_slot[size_t(e)] = -1;
+                                    cold_bytes += ex.vram_bytes;
+                                    ++skipped_cold;
+                                    continue;
+                                }
+                                if (!upload_one_expert(l, e)) {
+                                    auto& ex = layers_[size_t(l)].exl3_experts[size_t(e)];
+                                    ex.in_vram = false;
+                                    layers_[size_t(l)].expert_to_slot[size_t(e)] = -1;
+                                    cold_bytes += ex.vram_bytes;
+                                    ++skipped_cold;
+                                }
+                            }
+                            std::printf(
+                                "[NemoChonkMoE][W146-C N98-H70A] Global Cold Selector ACTIVE: "
+                                "L=%d E=%d explicit_cold=%d total_cold=%d (0 B extra VRAM, TVD=0)\n",
+                                trunk_layers, E0, explicit_cold_slots, skipped_cold);
+                            global_cold_applied = true;
+                        }
+                    }
+                }
+            }
+            if (!global_cold_applied) {
+                std::fprintf(stderr,
+                    "[NemoChonkMoE][W146-C N98-H70A] Fail-closed fallback to legacy partial upload "
+                    "(requires uniform E and valid NEFON_MOE_HOTPERM_HITS_JSON)\n");
+            }
+        }
+
         // Phase A: Trunk layers first (round-robin by hotness rank)
-        for (int rank = 0; rank < max_num_experts_; ++rank) {
-            for (int l = 0; l < trunk_layers; ++l) {
-                if (rank >= layers_[size_t(l)].num_experts) continue;
-                const int e = layer_order[size_t(l)][size_t(rank)];
-                if (!upload_one_expert(l, e)) {
-                    cold_bytes += layers_[size_t(l)].exl3_experts[size_t(e)].vram_bytes;
+        if (!global_cold_applied) {
+            for (int rank = 0; rank < max_num_experts_; ++rank) {
+                for (int l = 0; l < trunk_layers; ++l) {
+                    if (rank >= layers_[size_t(l)].num_experts) continue;
+                    const int e = layer_order[size_t(l)][size_t(rank)];
+                    if (!upload_one_expert(l, e)) {
+                        cold_bytes += layers_[size_t(l)].exl3_experts[size_t(e)].vram_bytes;
+                    }
                 }
             }
         }

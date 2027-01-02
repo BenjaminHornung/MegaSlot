@@ -12,6 +12,7 @@
 
 #include "pro7_dsa_kernels_gfx906.hpp"
 #include "pro7_ipc_protocol.hpp"
+#include "pro7_w145_d_preempt_box2048_r4.hpp"
 #include "../include/nemochonk_w124_idle_sleep.hpp"
 #include "../include/nemochonk_repo_kv_slab_5l.hpp" // W116-B: header-only pure C++20 control-plane (no nefon_core linkage)
 
@@ -891,8 +892,17 @@ int main(int argc, char** argv) {
                                      hipHostMallocMapped | hipHostMallocCoherent));
         const char* profile = std::getenv("NEFON_PRO7_STAGE_TIMING");
         d_state.profile_decode = profile && std::strcmp(profile, "1") == 0;
+        // Wave-146-B: opt-in 64 KiB OCuLink ZC_RING_PREEMPT DMA slicer (default OFF).
+        const char* preempt64k_env = std::getenv("NEFON_PRO7_OCULINK_64K_PREEMPT");
+        const bool oculink_64k_preempt = (preempt64k_env && std::strcmp(preempt64k_env, "1") == 0);
+        hf::nemochonk::w145d::OculinkDmaConfig oculink_cfg{};
+        oculink_cfg.enabled = oculink_64k_preempt;
+        oculink_cfg.slice_bytes = hf::nemochonk::w145d::kOculinkSliceStarBytes; // 65,536 B
+        hf::nemochonk::w145d::OculinkDmaSliceScheduler oculink_sched(oculink_cfg);
         d_state.d_append_slab_host = d_append_slab_host;
-        std::printf("AppendSlab: %s\n", hybrid ? "hybrid UC + coherent" : "coherent fallback");
+        std::printf("AppendSlab: %s%s\n",
+                    hybrid ? "hybrid UC + coherent" : "coherent fallback",
+                    oculink_64k_preempt ? " (oculink-64k-preempt ON)" : "");
         PRO7_HIP_CHECK(hipMemcpy(d_state_dev, &d_state, sizeof(Pro7DeviceState), hipMemcpyHostToDevice));
 
         auto launch = [&]() {
@@ -1028,6 +1038,42 @@ int main(int argc, char** argv) {
                     if (cmd.flags & kPro7FlagCoherentAppend) {
                         const auto off = append_host_offset(gpu_tail, cmd.payload_offset, hybrid);
                         std::memcpy(d_append_slab_host + off, src, cmd.payload_bytes);
+                    } else if (oculink_64k_preempt) {
+                        // Wave-146-B: live W145-D 64 KiB sliced DMA with atomic p0_pending preemption.
+                        hipError_t slice_err = hipSuccess;
+                        oculink_sched.set_p0_pending(cmd_ring->size_approx() != 0u);
+                        const auto rep = oculink_sched.execute_preemptive(
+                            cmd.payload_bytes,
+                            hf::nemochonk::w145d::OculinkTransferKind::AppendKvChunk,
+                            [&](const hf::nemochonk::w145d::OculinkDmaSlice& sl) -> bool {
+                                slice_err = hipMemcpyAsync(
+                                    d_append_slab_dev + cmd.payload_offset + sl.offset_bytes,
+                                    src + sl.offset_bytes,
+                                    sl.length_bytes,
+                                    hipMemcpyHostToDevice,
+                                    copy_stream);
+                                if (slice_err != hipSuccess) return false;
+                                slice_err = hipStreamSynchronize(copy_stream);
+                                if (slice_err != hipSuccess) return false;
+                                oculink_sched.set_p0_pending(cmd_ring->size_approx() != 0u);
+                                return !g_stop_requested.load(std::memory_order_acquire);
+                            },
+                            [&]() {
+                                (void)drain_gpu_responses();
+                                cpu_pause();
+                                if (cmd_ring->size_approx() == 0u) {
+                                    oculink_sched.set_p0_pending(false);
+                                }
+                            });
+                        if (slice_err != hipSuccess) {
+                            PRO7_HIP_CHECK(slice_err);
+                        } else if (!rep.completed && !g_stop_requested.load(std::memory_order_acquire)) {
+                            std::fprintf(stderr, "Pro VII 64K preempt DMA incomplete (%llu/%llu B, status=%u)\n",
+                                         static_cast<unsigned long long>(rep.bytes_sent),
+                                         static_cast<unsigned long long>(cmd.payload_bytes),
+                                         static_cast<unsigned>(rep.status));
+                            return 2;
+                        }
                     } else {
                         PRO7_HIP_CHECK(hipMemcpyAsync(d_append_slab_dev + cmd.payload_offset, src,
                                                      cmd.payload_bytes, hipMemcpyHostToDevice, copy_stream));
@@ -1035,6 +1081,7 @@ int main(int argc, char** argv) {
                     }
                 } else if ((op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk ||
                             op == Pro7Opcode::DsaDecodeRolmR2 || op == Pro7Opcode::DsaDecodeBatchSlots ||
+                            op == Pro7Opcode::DsaDecodeSlotwise ||
                             op == Pro7Opcode::PingRttBench ||
                             op == Pro7Opcode::ShadowHeadSparse512 || op == Pro7Opcode::ShadowHeadAsyncAlarm ||
                             op == Pro7Opcode::Ttt20GroundedStep || op == Pro7Opcode::MultimodalDispatch ||

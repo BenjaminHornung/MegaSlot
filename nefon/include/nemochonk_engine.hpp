@@ -121,6 +121,7 @@ void launch_w80_cd_dab_fused(
 #include "nemochonk_w81_gdp_router.cuh"   // Wave-81: opt-in 48-CTA GDP-H3 HalfDV & fused Router+MoE-Plan kernels
 #include "nemochonk_wss_moe.hpp"         // Wave-87 T1: WSS-MoE Wiener-Sphere 28 KiB loader & singleton-prune config
 #include "nemochonk_gdp_spectral_anchor.hpp" // Wave-88 T2: opt-in breaker-gated GDP-Spectral-Anchor loop-killer
+#include "nemochonk_w146_a_f1_qkv_gate_and_mall_nt.hpp" // Wave-146-A: F1/F2/F3 live wiring + N101-H91C MALL NT guard
 #include "nemochonk_tkm_mtp.hpp"           // Wave-96 T3: opt-in TKM-MTP (-0.625 MiB net VRAM, 512K-8M mirror)
 #include "nemochonk_lend_mtp.hpp"          // Wave-108: opt-in LEND-DSA-MTP real-file loader & prefill skip
 #include "nemochonk_sa_hcb_antiloop.hpp"   // Wave-96 T3: opt-in SA-HCB 3-layer anti-loop & DSA cycle-span mask
@@ -4466,6 +4467,14 @@ private:
     void init_gdp_spectral_anchor_if_enabled();
     void release_gdp_spectral_anchor() noexcept;
     void consume_gdp_spectral_anchor_steps(int committed_tokens) noexcept;
+    // Wave-146-A: live F2/F3/F1 & N101-H91C MALL NT helpers (0 B extra VRAM when default OFF).
+    void init_w146a_gdp_if_enabled();
+    void release_w146a_gdp() noexcept;
+    bool gdp_f3_inv_rms_ready(int M) const noexcept {
+        return gdp_f3_valid_ && gdp_f3_valid_m_ == M && d_gdp_f3_inv_rms_ != nullptr;
+    }
+    const float* gdp_f3_inv_rms_ptr() const noexcept { return d_gdp_f3_inv_rms_; }
+    const float* gdp_f3_sum_sq_ptr() const noexcept { return d_gdp_f3_sum_sq_; }
     // Wave-96 T3 helpers (zero allocation when default OFF).
     void init_tkm_mtp_if_enabled(int max_seq_len);
     void init_lend_mtp_if_enabled();
@@ -7127,6 +7136,34 @@ private:
     uint32_t* d_gdp_spectral_anchor_mask_ = nullptr; // 96 B device bitmask (32x24)
     size_t gdp_spectral_anchor_mask_bytes_ = 0;
     uint32_t h_gdp_spectral_anchor_flag_val_ = 0u;
+
+    // ---- Wave-146-A: opt-in F2 (BS_INT16 WY-LDS), F3 (fused gate+res+sum_sq), F1, N101-H91C ----
+    bool b4_gdp_wy_bs_int16_lds_ = false;
+    bool b4_gdp_f3_fused_out_res_sumsq_ = false;
+    bool b4_gdp_f1_coltiled_qkv_gate_ = false;
+    bool b4_mall_nt_tier2_bypass_ = false;
+    int16_t* d_gdp_state_q_i16_ = nullptr;
+    int8_t*  d_gdp_state_exp2_i8_ = nullptr;
+    float*   d_gdp_f2_pack_buf_ = nullptr;
+    float*   d_gdp_f2_out_buf_ = nullptr;
+    uint8_t* d_gdp_spectral_anchor_byte_mask_ = nullptr;
+    size_t   gdp_state_q_i16_bytes_ = 0;
+    size_t   gdp_state_exp2_i8_bytes_ = 0;
+    size_t   gdp_f2_pack_buf_bytes_ = 0;
+    size_t   gdp_f2_out_buf_bytes_ = 0;
+    size_t   gdp_spectral_anchor_byte_mask_bytes_ = 0;
+    w146a::F2PackLayout gdp_f2_pack_layout_{};
+    int      gdp_f2_max_b_ = 0;
+    int      gdp_f2_max_c_ = 0;
+    std::vector<uint8_t> h_gdp_spectral_anchor_byte_mask_;
+    float*   d_gdp_f3_x_out_ = nullptr;
+    float*   d_gdp_f3_sum_sq_ = nullptr;
+    float*   d_gdp_f3_inv_rms_ = nullptr;
+    size_t   gdp_f3_x_out_bytes_ = 0;
+    size_t   gdp_f3_sum_sq_bytes_ = 0;
+    size_t   gdp_f3_inv_rms_bytes_ = 0;
+    bool     gdp_f3_valid_ = false;
+    int      gdp_f3_valid_m_ = 0;
 
     // ---- Wave-96 T3: opt-in TKM-MTP (-0.625 MiB net VRAM), SA-HCB cycle mask, Gumbel alpha_h(T) ----
     bool tkm_mtp_enabled_ = false;

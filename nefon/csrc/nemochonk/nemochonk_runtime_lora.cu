@@ -4117,6 +4117,240 @@ bool launch_nemochonk_runtime_lora_i8_relu2_wht128(
     return cudaGetLastError() == cudaSuccess;
 }
 
+// ============================================================================
+// Wave-146-C (N96-H37B): 64-B Per-Row Mixed-Adapter INT8_PER_RANK +
+// Disassembly-verified gfx1100 slc=1, glc=0, dlc=0 (CPOL=0b100) L2-only loads.
+// ============================================================================
+// Note on gfx1100 ISA (verified via ROCm clang 24.0.0git -S + llvm-objdump -d):
+//   - __builtin_nontemporal_load emits `global_load_b32 ... slc dlc` (CPOL=0b101).
+//   - Plain load emits                   `global_load_b32 ...`         (CPOL=0b000).
+//   - glc load emits                     `global_load_b32 ... glc`     (CPOL=0b010).
+//   - Explicit `off slc` emits           `global_load_b32 ... off slc` (CPOL=0b100: slc=1, glc=0, dlc=0).
+// Word0 encoding for `global_load_b32 ... off slc`: 0xDC528000 (bit15=1, bit14=0, bit13=0).
+// Word0 encoding for `global_load_i8  ... off slc`: 0xDC468000 (bit15=1, bit14=0, bit13=0).
+template <typename T>
+__device__ __forceinline__ T ld_weight_l2_only(const T* ptr) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if constexpr (sizeof(T) == 1) {
+        int32_t raw = 0;
+        __asm__ __volatile__(
+            "global_load_i8 %0, %1, off slc"
+            : "=v"(raw)
+            : "v"(addr));
+        const int8_t b = static_cast<int8_t>(raw);
+        T out;
+        __builtin_memcpy(&out, &b, sizeof(T));
+        return out;
+    } else if constexpr (sizeof(T) == 2) {
+        uint32_t raw = 0;
+        __asm__ __volatile__(
+            "global_load_u16 %0, %1, off slc"
+            : "=v"(raw)
+            : "v"(addr));
+        const uint16_t h = static_cast<uint16_t>(raw);
+        T out;
+        __builtin_memcpy(&out, &h, sizeof(T));
+        return out;
+    } else if constexpr (sizeof(T) == 4) {
+        uint32_t raw = 0;
+        __asm__ __volatile__(
+            "global_load_b32 %0, %1, off slc"
+            : "=v"(raw)
+            : "v"(addr));
+        T out;
+        __builtin_memcpy(&out, &raw, sizeof(T));
+        return out;
+    } else if constexpr (sizeof(T) == 8) {
+        uint64_t raw = 0;
+        __asm__ __volatile__(
+            "global_load_b64 %0, %1, off slc"
+            : "=v"(raw)
+            : "v"(addr));
+        T out;
+        __builtin_memcpy(&out, &raw, sizeof(T));
+        return out;
+    } else {
+        return *ptr;
+    }
+#else
+    return *ptr;
+#endif
+}
+
+__global__ __launch_bounds__(256)
+void runtime_lora_i8_per_row_l2_stage1_kernel(
+    const B4PerRowLoRAInt8Table* __restrict__ d_row_table,
+    int slot_idx,
+    const float* __restrict__ x,
+    float* __restrict__ d_tmp,
+    int M,
+    int in_dim,
+    int tmp_stride,
+    const uint8_t* __restrict__ d_row_phase_flags)
+{
+    const int m = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    if (m >= M || m >= 8 || d_row_table == nullptr || slot_idx < 0) return;
+    const RuntimeLoRAInt8SlotDesc* row_tbl = d_row_table->row_table[m];
+    if (row_tbl == nullptr) return;  // parked / base-only row
+    const RuntimeLoRAInt8SlotDesc d = row_tbl[slot_idx];
+    if (r >= d.rank || d.rank <= 0 || d.a_i8 == nullptr || d.a_sc == nullptr ||
+        (d.in_dim > 0 && d.in_dim != in_dim)) {
+        return;
+    }
+    if (!lora_phase_row_active(d.phase_gate, d_row_phase_flags, m)) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(in_dim);
+    const int8_t* ar = d.a_i8 + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+    const bool v4 = ((in_dim & 3) == 0) &&
+                    ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(ar) & 3u) == 0u);
+    const bool a_grp = (d.a_gsc != nullptr) && (d.a_group > 0);
+    const float* a_gsc = a_grp
+        ? (d.a_gsc + static_cast<size_t>(r) * static_cast<size_t>(i8_group_count(in_dim, d.a_group)))
+        : nullptr;
+    const int a_shift = i8_group_shift(d.a_group);
+    float acc = 0.0f;
+    if (v4) {
+        const int n4 = in_dim >> 2;
+        const uint32_t* a4 = reinterpret_cast<const uint32_t*>(ar);
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (int i = tid; i < n4; i += 256) {
+            const uint32_t pk = ld_weight_l2_only(a4 + i);
+            const float4 xv = x4[i];
+            const float a0 = static_cast<float>(static_cast<int8_t>(pk & 0xFFu));
+            const float a1 = static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu));
+            const float a2 = static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu));
+            const float a3 = static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu));
+            if (a_grp) {
+                const float gs = a_gsc[i8_group_index(i << 2, d.a_group, a_shift)];
+                acc = fmaf(a0, xv.x * gs, acc);
+                acc = fmaf(a1, xv.y * gs, acc);
+                acc = fmaf(a2, xv.z * gs, acc);
+                acc = fmaf(a3, xv.w * gs, acc);
+            } else {
+                acc = fmaf(a0, xv.x, acc);
+                acc = fmaf(a1, xv.y, acc);
+                acc = fmaf(a2, xv.z, acc);
+                acc = fmaf(a3, xv.w, acc);
+            }
+        }
+    } else {
+        for (int i = tid; i < in_dim; i += 256) {
+            const int8_t av = ld_weight_l2_only(ar + i);
+            const float xv = a_grp ? xr[i] * a_gsc[i8_group_index(i, d.a_group, a_shift)] : xr[i];
+            acc = fmaf(static_cast<float>(av), xv, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    __shared__ float s_red[8];
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_red[w];
+        d_tmp[static_cast<size_t>(m) * static_cast<size_t>(tmp_stride) + static_cast<size_t>(r)] =
+            a_grp ? tot : tot * d.a_sc[r];
+    }
+}
+
+template <int MaxShRank>
+__global__ __launch_bounds__(256)
+void runtime_lora_i8_per_row_l2_stage2_kernel(
+    const B4PerRowLoRAInt8Table* __restrict__ d_row_table,
+    int slot_idx,
+    const float* __restrict__ d_tmp,
+    float* __restrict__ y,
+    int M,
+    int out_dim,
+    int tmp_stride,
+    int y_stride,
+    const uint8_t* __restrict__ d_row_phase_flags)
+{
+    const int m = static_cast<int>(blockIdx.y);
+    const int o = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (m >= M || m >= 8 || d_row_table == nullptr || slot_idx < 0) return;
+    const RuntimeLoRAInt8SlotDesc* row_tbl = d_row_table->row_table[m];
+    if (row_tbl == nullptr) return;  // parked / base-only row
+    const RuntimeLoRAInt8SlotDesc d = row_tbl[slot_idx];
+    if (d.rank <= 0 || d.b_i8 == nullptr || d.b_sc_eff == nullptr ||
+        (d.out_dim > 0 && d.out_dim != out_dim)) {
+        return;
+    }
+    if (!lora_phase_row_active(d.phase_gate, d_row_phase_flags, m)) return;
+
+    __shared__ float sh_h[MaxShRank];
+    const float* h_row = d_tmp + static_cast<size_t>(m) * static_cast<size_t>(tmp_stride);
+    const int r_lim = min(d.rank, MaxShRank);
+    for (int r = static_cast<int>(threadIdx.x); r < r_lim; r += 256) {
+        sh_h[r] = h_row[r] * d.b_sc_eff[r];
+    }
+    __syncthreads();
+    if (o >= out_dim) return;
+
+    const size_t out_dim_sz = static_cast<size_t>(out_dim);
+    const int8_t* b_col = d.b_i8 + static_cast<size_t>(o);
+    const bool b_grp = (d.b_gsc != nullptr) && (d.b_group > 0);
+    const int b_ng = b_grp ? i8_group_count(out_dim, d.b_group) : 0;
+    const float* b_g = b_grp
+        ? (d.b_gsc + static_cast<size_t>(i8_group_index(o, d.b_group, i8_group_shift(d.b_group))))
+        : nullptr;
+    float acc = 0.0f;
+    for (int r = 0; r < r_lim; ++r) {
+        const float g = b_grp ? b_g[static_cast<size_t>(r) * static_cast<size_t>(b_ng)] : 1.0f;
+        const int8_t bv = ld_weight_l2_only(b_col + static_cast<size_t>(r) * out_dim_sz);
+        acc = fmaf(static_cast<float>(bv) * g, sh_h[r], acc);
+    }
+    for (int r = r_lim; r < d.rank; ++r) {
+        const float g = b_grp ? b_g[static_cast<size_t>(r) * static_cast<size_t>(b_ng)] : 1.0f;
+        const int8_t bv = ld_weight_l2_only(b_col + static_cast<size_t>(r) * out_dim_sz);
+        acc = fmaf(static_cast<float>(bv) * g, h_row[r] * d.b_sc_eff[r], acc);
+    }
+    const int eff_stride = (y_stride > 0) ? y_stride : out_dim;
+    y[static_cast<size_t>(m) * static_cast<size_t>(eff_stride) + static_cast<size_t>(o)] += acc;
+}
+
+bool launch_nemochonk_runtime_lora_i8_per_row_l2_add(
+    const B4PerRowLoRAInt8Table* d_row_table,
+    int slot_idx,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    float* d_tmp,
+    int tmp_stride,
+    cudaStream_t stream,
+    int y_stride,
+    const uint8_t* d_row_phase_flags)
+{
+    if (!b4_lora_int8_l2_mall_bypass_enabled()) {
+        return false;
+    }
+    if (!d_row_table || slot_idx < 0 || !x || !y || !d_tmp ||
+        M <= 0 || M > 8 || in_dim <= 0 || out_dim <= 0 || tmp_stride <= 0) {
+        return false;
+    }
+    const dim3 g1(static_cast<unsigned int>(M), static_cast<unsigned int>(tmp_stride));
+    runtime_lora_i8_per_row_l2_stage1_kernel<<<g1, 256, 0, stream>>>(
+        d_row_table, slot_idx, x, d_tmp, M, in_dim, tmp_stride, d_row_phase_flags);
+    const dim3 g2(static_cast<unsigned int>((out_dim + 255) / 256), static_cast<unsigned int>(M));
+    if (tmp_stride <= kStage2BtFastSharedRank) {
+        runtime_lora_i8_per_row_l2_stage2_kernel<kStage2BtFastSharedRank><<<g2, 256, 0, stream>>>(
+            d_row_table, slot_idx, d_tmp, y, M, out_dim, tmp_stride, y_stride, d_row_phase_flags);
+    } else {
+        runtime_lora_i8_per_row_l2_stage2_kernel<kMaxSharedRank><<<g2, 256, 0, stream>>>(
+            d_row_table, slot_idx, d_tmp, y, M, out_dim, tmp_stride, y_stride, d_row_phase_flags);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 // W16-3: Horizontal multi-target (up to 4 targets sharing x: {Q, K, V, wo_gate/idx_wk})
 // + vertical 3-slot WMMA prefill LoRA. Collapses 8 launches -> 2 launches across 40 layers
 // (-240 launches/chunk on NemoChonk!) using caller-provided transient d_tmp scratch

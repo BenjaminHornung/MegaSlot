@@ -54,10 +54,10 @@ bool near_rel(double a, double b, double rel) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. ABI: kShmAbiVer == 2 (W143-D kMaxDecodeM=12 zero-layout-shift bump), opcodes 0..18 contiguous
+// 1. ABI: kShmAbiVer == 2 (W143-D kMaxDecodeM=12 zero-layout-shift bump), opcodes 0..19 contiguous
 // ---------------------------------------------------------------------------
 static_assert(ps::kShmAbiVer == 2u);
-static_assert(ps::kPro7MaxOpcode == 18u);
+static_assert(ps::kPro7MaxOpcode == 19u);
 static_assert(static_cast<uint16_t>(ps::Pro7Opcode::Noop) == 0u);
 static_assert(static_cast<uint16_t>(ps::Pro7Opcode::AppendKvChunk) == 1u);
 static_assert(static_cast<uint16_t>(ps::Pro7Opcode::DsaDecodeStep) == 2u);

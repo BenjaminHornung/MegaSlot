@@ -1443,7 +1443,10 @@ struct Pro7PollCtx {
 // Unified LDS arena shared across persistent-poller phases (< 32 KiB).
 struct Pro7SharedScratch {
     Pro7PhaseScratch     tile;
-    Pro7BatchSlotsHdr    bhdr;
+    union {
+        Pro7BatchSlotsHdr bhdr;
+        Pro7SlotwiseHdr   swhdr;
+    };
     Pro7PollCtx          ctx;
 };
 static_assert(sizeof(Pro7SharedScratch) <= 32768u, "gfx906 LDS must remain <= 32,768 B");
@@ -3140,17 +3143,21 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_dispatch(Pro7SharedScratch
     const uint32_t cur_slot_stride = vctx.cur_slot_stride;
     const auto op = static_cast<Pro7Opcode>(cptr->opcode);
     const bool is_batch_slots = (op == Pro7Opcode::DsaDecodeBatchSlots);
+    const bool is_slotwise    = (op == Pro7Opcode::DsaDecodeSlotwise);
+    const bool is_multi_hdr   = is_batch_slots || is_slotwise;
     const bool is_prefill     = (op == Pro7Opcode::DsaPrefillChunk);
     const bool is_rolm        = (op == Pro7Opcode::DsaDecodeRolmR2);
     const bool cmd_multi      = (cptr->flags & kPro7FlagMultiSlot) != 0u;
-    const uint32_t dsa_layer  = is_batch_slots ? cptr->layer : (cmd_multi ? unpack_layer(cptr->layer) : cptr->layer);
+    const uint32_t dsa_layer  = is_multi_hdr ? cptr->layer : (cmd_multi ? unpack_layer(cptr->layer) : cptr->layer);
     const uint32_t cmd_slot_id = unpack_slot(cptr->layer, cptr->flags);
     const uint32_t total_m    = cptr->n_tokens;
-    const bool causal         = (!is_batch_slots && !is_rolm) && ((cptr->flags & kPro7FlagCausal) != 0u);
+    const bool causal         = (!is_multi_hdr && !is_rolm) && ((cptr->flags & kPro7FlagCausal) != 0u);
     const uint64_t req_need   = is_batch_slots ? batch_slots_req_bytes(total_m)
-                              : (is_rolm ? decode_q_attn_bytes(total_m) : decode_req_bytes(total_m));
+                              : (is_slotwise ? slotwise_req_bytes(total_m)
+                              : (is_rolm ? decode_q_attn_bytes(total_m) : decode_req_bytes(total_m)));
     const uint64_t rsp_need   = is_batch_slots ? batch_slots_rsp_bytes(total_m)
-                                               : decode_rsp_bytes(total_m);
+                              : (is_slotwise ? slotwise_rsp_bytes(total_m)
+                                             : decode_rsp_bytes(total_m));
 
     bool desc_ok = (dsa_layer < kDsaLayers) && (total_m >= 1u) &&
                    (cptr->payload_offset <= qo_slab_bytes) &&
@@ -3172,6 +3179,27 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_dispatch(Pro7SharedScratch
                 }
             }
         }
+    } else if (is_slotwise) {
+        desc_ok = desc_ok && (total_m <= kMaxDecodeM);
+        if (desc_ok) {
+            const uint32_t* hsrc = reinterpret_cast<const uint32_t*>(sh.ctx.d_qo_cmd_slab + cptr->payload_offset);
+            uint32_t* hdst = reinterpret_cast<uint32_t*>(&sh.swhdr);
+            for (uint32_t i = threadIdx.x; i < (sizeof(Pro7SlotwiseHdr) / sizeof(uint32_t)); i += blockDim.x) {
+                hdst[i] = hsrc[i];
+            }
+            __syncthreads();
+            if (sh.swhdr.n_rows != total_m ||
+                sh.swhdr.reserved[0] != 0u || sh.swhdr.reserved[1] != 0u || sh.swhdr.reserved[2] != 0u) {
+                desc_ok = false;
+            }
+            for (uint32_t r = 0u; desc_ok && r < total_m; ++r) {
+                const auto& e = sh.swhdr.entries[r];
+                if (e.slot_id >= cur_num_slots || e.past_len > cur_slot_stride ||
+                    e.hot_prefix_end > e.past_len || e.topk == 0u || e.topk > kMaxTopK) {
+                    desc_ok = false;
+                }
+            }
+        }
     } else {
         desc_ok = desc_ok && (cmd_slot_id < cur_num_slots) &&
                   (cptr->topk >= 1u && cptr->topk <= kMaxTopK) &&
@@ -3185,7 +3213,7 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_dispatch(Pro7SharedScratch
         __syncthreads();
         return;
     }
-    if (!is_batch_slots && !is_rolm &&
+    if (!is_multi_hdr && !is_rolm &&
         ((is_prefill || causal) ? (uint64_t{cptr->past_len} + uint64_t{total_m}) : uint64_t{cptr->past_len}) > cur_slot_stride) {
         uint32_t gen = sh.ctx.local_gen;
         pro7_grid_barrier(st->d_bar_cnt, gen);
@@ -3195,7 +3223,8 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_dispatch(Pro7SharedScratch
     }
 
     const uint8_t* req_base = sh.ctx.d_qo_cmd_slab + cptr->payload_offset +
-                              (is_batch_slots ? sizeof(Pro7BatchSlotsHdr) : 0ull);
+                              (is_batch_slots ? sizeof(Pro7BatchSlotsHdr)
+                               : (is_slotwise ? sizeof(Pro7SlotwiseHdr) : 0ull));
     uint8_t* rsp_base = sh.ctx.d_qo_rsp_slab + cptr->payload_offset;
     const uint16_t* base_qa = reinterpret_cast<const uint16_t*>(req_base);
     const uint16_t* base_qi = is_rolm ? nullptr
@@ -3205,30 +3234,31 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_dispatch(Pro7SharedScratch
     uint16_t* base_ao = reinterpret_cast<uint16_t*>(rsp_base);
     float*    base_lo = reinterpret_cast<float*>(rsp_base + decode_attn_out_bytes(total_m));
 
-    const uint32_t n_iters = is_batch_slots ? total_m : ((total_m + kMaxDecodeM - 1u) / kMaxDecodeM);
+    const uint32_t n_iters = is_multi_hdr ? total_m : ((total_m + kMaxDecodeM - 1u) / kMaxDecodeM);
     for (uint32_t it = 0u; it < n_iters; ++it) {
         if (threadIdx.x == 0u) {
-            const uint32_t q_off = is_batch_slots ? it : (it * kMaxDecodeM);
+            const uint32_t q_off = is_multi_hdr ? it : (it * kMaxDecodeM);
             const uint32_t rem = total_m - q_off;
-            const uint32_t sub_m = is_batch_slots ? 1u : ((rem > kMaxDecodeM) ? kMaxDecodeM : rem);
-            const uint32_t it_slot = is_batch_slots ? sh.bhdr.entries[it].slot_id : cmd_slot_id;
-            const uint32_t it_topk = is_batch_slots ? sh.bhdr.entries[it].topk : cptr->topk;
+            const uint32_t sub_m = is_multi_hdr ? 1u : ((rem > kMaxDecodeM) ? kMaxDecodeM : rem);
+            const Pro7BatchSlotEntry e = is_slotwise ? sh.swhdr.entries[it] : sh.bhdr.entries[it];
+            const uint32_t it_slot = is_multi_hdr ? e.slot_id : cmd_slot_id;
+            const uint32_t it_topk = is_multi_hdr ? e.topk : cptr->topk;
             sh.ctx.dsa_layer    = dsa_layer;
             sh.ctx.it_slot      = it_slot;
             sh.ctx.it_tok_base  = it_slot * cur_slot_stride;
             sh.ctx.it_m         = sub_m;
-            sh.ctx.it_past      = is_batch_slots ? sh.bhdr.entries[it].past_len : (cptr->past_len + (causal ? q_off : 0u));
+            sh.ctx.it_past      = is_multi_hdr ? e.past_len : (cptr->past_len + (causal ? q_off : 0u));
             sh.ctx.it_topk      = it_topk;
             sh.ctx.it_eff_topk  = it_topk;
             sh.ctx.it_act_blks  = 0u;
             sh.ctx.it_use_stash = is_rolm ? 1u : 0u;
-            sh.ctx.it_flags     = is_batch_slots
+            sh.ctx.it_flags     = is_multi_hdr
                 ? ((cptr->flags & ~(kPro7FlagCausal | kPro7FlagHotPrefix)) |
-                   (sh.bhdr.entries[it].hot_prefix_end > 0u ? kPro7FlagHotPrefix : 0u))
+                   (e.hot_prefix_end > 0u ? kPro7FlagHotPrefix : 0u))
                 : ((is_prefill && ((cptr->flags & kPro7FlagPrefillOffload) == 0u))
                        ? (cptr->flags & ~kPro7FlagHotPrefix) : cptr->flags);
-            sh.ctx.it_aux       = is_batch_slots
-                ? sh.bhdr.entries[it].hot_prefix_end
+            sh.ctx.it_aux       = is_multi_hdr
+                ? e.hot_prefix_end
                 : ((is_prefill && ((cptr->flags & kPro7FlagPrefillOffload) == 0u)) ? 0u : cptr->aux);
             sh.ctx.it_q_attn    = base_qa + uint64_t{q_off} * kQHeads * kHeadDim;
             sh.ctx.it_q_idx     = is_rolm ? nullptr : (base_qi + uint64_t{q_off} * kIdxHeads * kIdxDim);
@@ -4267,7 +4297,8 @@ __device__ __attribute__((noinline)) void pro7_exec_cmd(Pro7SharedScratch& sh) n
                cptr->payload_bytes <= vctx.append_slab_bytes - cptr->payload_offset) {
         pro7_op_append_kv(sh);
     } else if (op == Pro7Opcode::DsaDecodeStep || op == Pro7Opcode::DsaPrefillChunk ||
-               op == Pro7Opcode::DsaDecodeRolmR2 || op == Pro7Opcode::DsaDecodeBatchSlots) {
+               op == Pro7Opcode::DsaDecodeRolmR2 || op == Pro7Opcode::DsaDecodeBatchSlots ||
+               op == Pro7Opcode::DsaDecodeSlotwise) {
         pro7_op_dsa_dispatch(sh);
     } else if (op == Pro7Opcode::ShadowHeadSparse512 || op == Pro7Opcode::ShadowHeadAsyncAlarm) {
         pro7_op_shadowhead(sh);

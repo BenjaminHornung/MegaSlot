@@ -143,6 +143,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_opticpak_au_int8.cu
     csrc/nemochonk/nemochonk_w81_gdp_router.cu
     csrc/nemochonk/nemochonk_w100_prefill_bm32_iu8.cu
+    csrc/nemochonk/nemochonk_w146_a_f1_kernels.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -237,6 +238,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
         csrc/nemochonk/nemochonk_lastkv_device.cu
+        csrc/nemochonk/nemochonk_w146_d_kernels.cu
         PROPERTIES
             LANGUAGE HIP
     )
@@ -276,7 +278,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_w125_b4_vram_box64.cu
         csrc/nemochonk/nemochonk_prefill_kv_gather.cu
         csrc/nemochonk/nemochonk_dfly21_drafter.cu
-        csrc/nemochonk/nemochonk_lastkv_device.cu)
+        csrc/nemochonk/nemochonk_lastkv_device.cu
+        csrc/nemochonk/nemochonk_w146_d_kernels.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC
@@ -2704,6 +2707,22 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w143_d_pro7_m12_abi_cpu COMMAND test_w143_d_pro7_m12_abi_cpu)
 
+    # CPU-only: Wave-146-B (N96-H39B) Slotwise-Pro7 DsaDecodeSlotwise=19 + Elastic-16 coordinator + 64 KiB OCuLink P0-preempt (0% GPU).
+    add_executable(test_w146_b_slotwise_pro7_and_64k_cpu tests/test_w146_b_slotwise_pro7_and_64k_cpu.cpp)
+    target_include_directories(test_w146_b_slotwise_pro7_and_64k_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w146_b_slotwise_pro7_and_64k_cpu PRIVATE cxx_std_20)
+    target_compile_definitions(test_w146_b_slotwise_pro7_and_64k_cpu PRIVATE UNDEBUG_GUARD=1)
+    target_link_libraries(test_w146_b_slotwise_pro7_and_64k_cpu PRIVATE Threads::Threads rt)
+    if(NOT MSVC)
+        target_compile_options(test_w146_b_slotwise_pro7_and_64k_cpu PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_w146_b_slotwise_pro7_and_64k_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w146_b_slotwise_pro7_and_64k_cpu COMMAND test_w146_b_slotwise_pro7_and_64k_cpu)
+
     # CPU-only: Wave-140-A DSA MQA M=12 fused last-CTA split-reduce planner + 0-ULP oracle + graph-replay arrival protocol (0 % GPU).
     add_executable(test_w140_a_dsa_mqa_fused_reduce_cpu tests/test_w140_a_dsa_mqa_fused_reduce_cpu.cpp)
     target_include_directories(test_w140_a_dsa_mqa_fused_reduce_cpu PRIVATE
@@ -3960,6 +3979,23 @@ if(BUILD_TESTING)
         add_test(NAME test_w145_b_cow_fsm_and_rcu_trie_live_cpu
             COMMAND test_w145_b_cow_fsm_and_rcu_trie_live_cpu)
 
+        # WAVE-146-C (N98-H70A / N101-H96C / N96-H37B): Global Cold-Expert Selector (13-Wave
+        # 7.516B-hit verification) + 2 MiB Hugepage RcuTrieSlab RAII + 64 B Mixed-LoRA INT8_PER_RANK
+        # table & gfx1100 slc=1/glc=0/dlc=0 CPOL contract (0% GPU, ASan+UBSan, -Wall -Wextra -Werror).
+        add_executable(test_w146_c_global_cold_huge_rcu_l2_lora_cpu
+            tests/test_w146_c_global_cold_huge_rcu_l2_lora_cpu.cpp)
+        target_include_directories(test_w146_c_global_cold_huge_rcu_l2_lora_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w146_c_global_cold_huge_rcu_l2_lora_cpu PRIVATE cxx_std_20)
+        target_link_libraries(test_w146_c_global_cold_huge_rcu_l2_lora_cpu PRIVATE Threads::Threads)
+        target_compile_options(test_w146_c_global_cold_huge_rcu_l2_lora_cpu PRIVATE
+            -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w146_c_global_cold_huge_rcu_l2_lora_cpu PRIVATE
+            -fsanitize=address,undefined)
+        add_test(NAME test_w146_c_global_cold_huge_rcu_l2_lora_cpu
+            COMMAND test_w146_c_global_cold_huge_rcu_l2_lora_cpu)
+
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)
         target_include_directories(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE
@@ -4142,6 +4178,30 @@ if(BUILD_TESTING)
         -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
     target_link_options(test_w145_c_wy_gdp_lds_and_f3_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w145_c_wy_gdp_lds_and_f3_cpu COMMAND test_w145_c_wy_gdp_lds_and_f3_cpu)
+
+    # CPU-only: Wave-146-A live wiring of F1 col-tiled QKV+Gate, F2 BS_INT16 WY-LDS adapters, F3 inv_rms handoff, RegionTable, N101-H91C MALL NT guard.
+    add_executable(test_w146_a_f1_f2_f3_wiring_cpu tests/test_w146_a_f1_f2_f3_wiring_cpu.cpp)
+    target_include_directories(test_w146_a_f1_f2_f3_wiring_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w146_a_f1_f2_f3_wiring_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w146_a_f1_f2_f3_wiring_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w146_a_f1_f2_f3_wiring_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w146_a_f1_f2_f3_wiring_cpu COMMAND test_w146_a_f1_f2_f3_wiring_cpu)
+
+    # CPU-only: Wave-146-D N102-Z8 Wave32 rANS + N101-H96A Slow-79 Kahan/Fast-689 BLK-INT8 + V20-C1 Whittle B=4 scheduler.
+    add_executable(test_w146_d_rans_kahan_whittle_cpu tests/test_w146_d_rans_kahan_whittle_cpu.cpp)
+    target_include_directories(test_w146_d_rans_kahan_whittle_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w146_d_rans_kahan_whittle_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w146_d_rans_kahan_whittle_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w146_d_rans_kahan_whittle_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w146_d_rans_kahan_whittle_cpu COMMAND test_w146_d_rans_kahan_whittle_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

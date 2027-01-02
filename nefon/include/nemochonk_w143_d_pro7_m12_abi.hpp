@@ -48,12 +48,31 @@ static_assert(kExpectedM12ReqSpare == 32576ull,
               "W143-D: M=12 decode req spare bytes must be 32,576 B");
 static_assert(kExpectedM12RspSpare == 44288ull,
               "W143-D: M=12 decode rsp spare bytes must be 44,288 B");
+// W146-B (N96-H39B): additive DsaDecodeSlotwise=19 (256 B header + up to 12 query rows)
+static_assert(ps::kPro7MaxOpcode == 19u,
+              "W146-B: kPro7MaxOpcode must include DsaDecodeSlotwise = 19");
+static_assert(sizeof(ps::Pro7SlotwiseHdr) == 256u && alignof(ps::Pro7SlotwiseHdr) == 64u,
+              "W146-B: Pro7SlotwiseHdr must be 256 B, 64 B aligned");
+static_assert(ps::slotwise_req_bytes(ps::kMaxDecodeM) == 111040ull,
+              "W146-B: R=12 slotwise req must be 111,040 B");
+static_assert(ps::slotwise_rsp_bytes(ps::kMaxDecodeM) == 99072ull,
+              "W146-B: R=12 slotwise rsp must be 99,072 B");
+static_assert(ps::slotwise_req_bytes(ps::kMaxDecodeM) <= ps::Pro7ShmLayout::kQoSlotBytes,
+              "W146-B: R=12 slotwise req must fit in 140 KiB cmd slot");
+static_assert(ps::slotwise_rsp_bytes(ps::kMaxDecodeM) <= ps::Pro7ShmLayout::kQoSlotBytes,
+              "W146-B: R=12 slotwise rsp must fit in 140 KiB rsp slot");
 
 // Separate cmd/rsp slabs: a single M=12 RPC never needs req+rsp simultaneously.
 [[nodiscard]] constexpr bool decode_fits_separate_qo_slot(uint32_t m) noexcept {
     return m > 0u && m <= ps::kMaxDecodeM &&
            ps::decode_req_bytes(m) <= ps::Pro7ShmLayout::kQoSlotBytes &&
            ps::decode_rsp_bytes(m) <= ps::Pro7ShmLayout::kQoSlotBytes;
+}
+
+[[nodiscard]] constexpr bool slotwise_fits_separate_qo_slot(uint32_t r) noexcept {
+    return r > 0u && r <= ps::kMaxDecodeM &&
+           ps::slotwise_req_bytes(r) <= ps::Pro7ShmLayout::kQoSlotBytes &&
+           ps::slotwise_rsp_bytes(r) <= ps::Pro7ShmLayout::kQoSlotBytes;
 }
 
 // Single-pass kernel dispatch count matches pro7_dsa_kernels_gfx906.cu:3198.

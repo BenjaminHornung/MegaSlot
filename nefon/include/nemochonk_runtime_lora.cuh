@@ -815,6 +815,48 @@ bool launch_nemochonk_runtime_lora_i8_relu2_wht128(
     int tmp_stride,
     cudaStream_t stream,
     const uint8_t* d_row_phase_flags = nullptr);
+
+// Wave-146-C (N96-H37B): opt-in B=4 per-row mixed-adapter INT8_PER_RANK LoRA with
+// gfx1100 disassembly-verified slc=1, glc=0, dlc=0 (L2-only MALL-bypass) weight loads.
+// Default OFF ("0"): zero change to existing single-slot or BF16 paths.
+inline bool parse_b4_lora_int8_l2_mall_bypass_env() noexcept {
+    return parse_lora_env_flag("NEFON_B4_LORA_INT8_L2_MALL_BYPASS", false);
+}
+
+inline bool b4_lora_int8_l2_mall_bypass_enabled() noexcept {
+    static const bool cached = parse_b4_lora_int8_l2_mall_bypass_env();
+    return cached;
+}
+
+// Exact 64-byte single-cache-line device pointer table for B=4 mixed tasks
+// (4 live adapter descriptor table pointers + 4 null/parked entries; MAX_BATCH_SLOTS=8).
+// Stable device table address + pre-capture H2D copy => 0 extra HIP graph keys.
+struct alignas(64) B4PerRowLoRAInt8Table {
+    const RuntimeLoRAInt8SlotDesc* row_table[8] = {
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+    };
+};
+static_assert(sizeof(B4PerRowLoRAInt8Table) == 64,
+              "B4PerRowLoRAInt8Table must be exact 64 bytes (8 x 8 B)");
+static_assert(alignof(B4PerRowLoRAInt8Table) == 64,
+              "B4PerRowLoRAInt8Table must be 64-byte aligned");
+
+// Per-row mixed-adapter INT8 LoRA launcher gated by NEFON_B4_LORA_INT8_L2_MALL_BYPASS.
+// Each row r reads d_row_table->row_table[r]; nullptr entries are parked (base-only, untouched).
+// Uses ld_weight_l2_only (gfx1100 global_load_* ... off slc, i.e. slc=1, glc=0, dlc=0).
+bool launch_nemochonk_runtime_lora_i8_per_row_l2_add(
+    const B4PerRowLoRAInt8Table* d_row_table,
+    int slot_idx,
+    const float* x,
+    float* y,
+    int M,
+    int in_dim,
+    int out_dim,
+    float* d_tmp,
+    int tmp_stride,
+    cudaStream_t stream,
+    int y_stride = 0,
+    const uint8_t* d_row_phase_flags = nullptr);
 #endif // NEFON_RUNTIME_LORA_HAS_GPU_HEADERS
 
 // ============================================================================

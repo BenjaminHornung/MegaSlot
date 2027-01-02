@@ -170,10 +170,12 @@ enum class Pro7Opcode : uint16_t {
     FouB4BranchScoreAndDecide = 16, // FOU_B4_BRANCH_SCORE_AND_DECIDE: 74,048 B req / 256 B rsp, HARD_SELECT only, +0 B HBM2
     LiveMemKeyScan            = 17, // LIVEMEM_KEY_SCAN: Top-K card/chunk probe (d_key in {128,256}, BOS-strip enforced)
     LiveMemSidebandLse        = 18, // LIVEMEM_SIDEBAND_LSE: NoPE-DSA Online-LSE side-band attn (MemCards 3.0 + 5L Repo-KV Slab)
+    // --- Wave-146-B (N96-H39B): Slotwise-Pro7 / Elastic-16 Coordinator (additive, zero ABI break) ---
+    DsaDecodeSlotwise         = 19, // DSA_DECODE_SLOTWISE: 1..12 spilled query rows across slots in 1 RPC (Pro7SlotwiseHdr + decode_req)
 };
 
-inline constexpr uint16_t kPro7MaxOpcode = static_cast<uint16_t>(Pro7Opcode::LiveMemSidebandLse);
-static_assert(kPro7MaxOpcode == 18u, "Unified Pro7Opcode must cover contiguous 0..18");
+inline constexpr uint16_t kPro7MaxOpcode = static_cast<uint16_t>(Pro7Opcode::DsaDecodeSlotwise);
+static_assert(kPro7MaxOpcode == 19u, "Unified Pro7Opcode must cover contiguous 0..19");
 
 enum class Pro7Status : uint32_t {
     Ok               = 0,
@@ -319,6 +321,54 @@ PRO7_HD constexpr uint64_t batch_slots_req_bytes(uint32_t n_slots) noexcept {
 }
 PRO7_HD constexpr uint64_t batch_slots_rsp_bytes(uint32_t n_slots) noexcept {
     return decode_rsp_bytes(n_slots); // 8,256 * n_slots
+}
+
+// Wave-146-B (N96-H39B): Packed per-row multi-slot remote-DSA request header (256 B = 4 cache lines)
+// placed at qo_slab + payload_offset for Pro7Opcode::DsaDecodeSlotwise (followed immediately by
+// q_attn[n_rows], q_idx[n_rows], w_proj[n_rows]). Allows up to R=12 spilled query rows across
+// slots in a single OCuLink RPC while XTX stays on Elastic-16 (M <= 16).
+struct alignas(64) Pro7SlotwiseHdr {
+    uint32_t           n_rows;                  // [  0..  3] 1..kMaxDecodeM (12)
+    uint32_t           reserved[3];             // [  4.. 15] 0
+    Pro7BatchSlotEntry entries[kMaxDecodeM];    // [ 16..207] 12 x 16 B = 192 B
+    uint32_t           pad[12];                 // [208..255] 0 (pad to 256 B)
+};
+static_assert(sizeof(Pro7SlotwiseHdr) == 256u && alignof(Pro7SlotwiseHdr) == 64u,
+              "Pro7SlotwiseHdr must be exactly 256 B, 64 B aligned");
+static_assert(offsetof(Pro7SlotwiseHdr, entries) == 16u,
+              "Pro7SlotwiseHdr::entries must align with Pro7BatchSlotsHdr::entries");
+static_assert(std::is_trivially_copyable_v<Pro7SlotwiseHdr>);
+
+PRO7_HD constexpr uint64_t slotwise_req_bytes(uint32_t n_rows) noexcept {
+    return sizeof(Pro7SlotwiseHdr) + decode_req_bytes(n_rows); // 256 + 9,232 * n_rows
+}
+PRO7_HD constexpr uint64_t slotwise_rsp_bytes(uint32_t n_rows) noexcept {
+    return decode_rsp_bytes(n_rows); // 8,256 * n_rows
+}
+static_assert(slotwise_req_bytes(kMaxDecodeM) == 111040ull,
+              "DsaDecodeSlotwise R=12 req bytes must be 111,040 B");
+static_assert(slotwise_rsp_bytes(kMaxDecodeM) == 99072ull,
+              "DsaDecodeSlotwise R=12 rsp bytes must be 99,072 B");
+
+PRO7_HD bool validate_slotwise_hdr(
+    const Pro7SlotwiseHdr& hdr,
+    uint32_t expected_rows,
+    uint32_t num_slots,
+    uint64_t slot_stride) noexcept
+{
+    if (expected_rows == 0u || expected_rows > kMaxDecodeM || hdr.n_rows != expected_rows) return false;
+    if (hdr.reserved[0] != 0u || hdr.reserved[1] != 0u || hdr.reserved[2] != 0u) return false;
+    for (uint32_t i = 0u; i < 12u; ++i) {
+        if (hdr.pad[i] != 0u) return false;
+    }
+    for (uint32_t r = 0u; r < expected_rows; ++r) {
+        const auto& e = hdr.entries[r];
+        if (e.slot_id >= num_slots || uint64_t{e.past_len} > slot_stride ||
+            e.hot_prefix_end > e.past_len || e.topk == 0u || e.topk > kMaxTopK) {
+            return false;
+        }
+    }
+    return true;
 }
 
 inline constexpr uint32_t kShmMagic0 = 0x5250534Du; // "MSPR"
@@ -1303,6 +1353,15 @@ inline bool validate_cmd(
             if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
             return rsp_need <= qo_slab_bytes - c.payload_offset;
         }
+        case Pro7Opcode::DsaDecodeSlotwise: {
+            if (c.layer >= kDsaLayers) return false;
+            if (c.n_tokens == 0u || c.n_tokens > kMaxDecodeM) return false;
+            const uint64_t need = slotwise_req_bytes(c.n_tokens);
+            const uint64_t rsp_need = slotwise_rsp_bytes(c.n_tokens);
+            if (c.payload_bytes < need) return false;
+            if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
+            return rsp_need <= qo_slab_bytes - c.payload_offset;
+        }
         case Pro7Opcode::ConfigureSlots: {
             if (c.layer != kLayerAll || c.payload_bytes != 0u) return false;
             if (c.n_tokens == 0u || c.n_tokens > kMaxPro7Slots) return false;
@@ -1499,6 +1558,10 @@ struct Pro7ShmLayout {
 };
 static_assert(Pro7ShmLayout::kQoSlabOffset + Pro7ShmLayout::kQoSlabBytes == Pro7ShmLayout::kAppendSlabOffset,
               "append_slab must start at 0x008C5000");
+static_assert(slotwise_req_bytes(kMaxDecodeM) <= Pro7ShmLayout::kQoSlotBytes,
+              "DsaDecodeSlotwise R=12 req must fit inside a 140 KiB cmd slot");
+static_assert(slotwise_rsp_bytes(kMaxDecodeM) <= Pro7ShmLayout::kQoSlotBytes,
+              "DsaDecodeSlotwise R=12 rsp must fit inside a 140 KiB rsp slot");
 
 struct MlockResult {
     bool ok  = false;

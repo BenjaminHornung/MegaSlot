@@ -1139,7 +1139,8 @@ void test_w109c_op12_18_validation() {
     CHECK(static_cast<uint16_t>(Pro7Opcode::FouB4BranchScoreAndDecide) == 16u);
     CHECK(static_cast<uint16_t>(Pro7Opcode::LiveMemKeyScan) == 17u);
     CHECK(static_cast<uint16_t>(Pro7Opcode::LiveMemSidebandLse) == 18u);
-    CHECK(kPro7MaxOpcode == 18u);
+    CHECK(static_cast<uint16_t>(Pro7Opcode::DsaDecodeSlotwise) == 19u);
+    CHECK(kPro7MaxOpcode == 19u);
     CHECK(kShmAbiVer == 2u);
 
     constexpr uint64_t qsb = Pro7ShmLayout::kQoSlabBytes;

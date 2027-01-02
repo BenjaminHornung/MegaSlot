@@ -1681,6 +1681,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-145-D (N97-Neon7 V12-B): opt-in OCuLink ZC_RING_PREEMPT DMA slicer at S*=64 KiB (clamped [64, 128] KiB, hard-rejects unchunked > 256 KiB under active P0; default 0 = off)"),
         detail::mk_bool("NEFON_PRO7_R4_DEFICIT_ARBITER", "0",
                         "Wave-145-D (N96-H43B): opt-in DEFICIT_WEIGHTED_PREEMPT R4 4-tier Pro-VII arbiter (P0/P1/P2/P3, weights 5/3/2 + 3.5 ms aging + paced P0; default 0 = off)"),
+        detail::mk_bool("NEFON_B4_PRO7_SLOTWISE_E16", "0",
+                        "Wave-146-B (N96-H39B): opt-in Slotwise-Pro7 (DsaDecodeSlotwise=19) + Elastic-16 hot-XTX coordinator (n_sp<=2 && R<=12 packs spilled rows into 1 RPC while XTX stays M<=16; n_sp>=3 || R>12 downshifts fail-closed to Elastic-12; default 0 = off)"),
         detail::mk_bool("NEFON_PRO7_ASYNC_OPTICPAK", "0",
                         "Wave-99 (Invention AX): opt-in async Radeon Pro VII W8A16 (v_dot2_f32_f16) Playwright/B=4 vision overlap queue (~0.35-0.51 ms XTX stall vs 62-95 ms, 0 B permanent XTX VRAM; hard-kills sync single-frame Pro VII offload and fails closed to local XTX OpticPak; default 0)"),
         detail::mk_bool("NEFON_PRO7_SHADOW_HEAD", "0",
@@ -2483,6 +2485,11 @@ inline const std::vector<Spec>& registry() {
                         "Wave-145-C (N96-H45A F2 + N97-H49A GO_TOP1): opt-in BLOCK_SCALED_INT16_POW2 Chunkwise-WY GDP-H3 LDS kernel (2 B/elem + 64 B per-row pow2 int8 exponents, 25,536 B static LDS <= 25,920 B -> 2 CTAs/CU on gfx1100, optional HET_FP32_SLOW79 exact-FP32 slow-head bypass, 0 overflow at |S|=80K, 0% swamping vs BF16, >=7x tighter than FP16). Default 0 = legacy path"),
         detail::mk_bool("NEFON_B4_GDP_F3_FUSED_OUT_RES_SUMSQ", "0",
                         "Wave-145-C (N96-H45A F3): opt-in fused O_proj_post + SiLU gate + residual add + deterministic FP32 RMSNorm sum_sq/inv_rms kernel (M in [1..16], H=3072, 36 B LDS, 0/0 spills). Default 0 = legacy path"),
+        // ---- Wave-146-A: F1 Col-Tiled QKV+Gate + N101-H91C NT Tier-2 MALL Guard (default OFF) ----
+        detail::mk_bool("NEFON_B4_GDP_F1_COLTILED_QKV_GATE", "0",
+                        "Wave-146-A (N96-H45A F1): opt-in column-tiled QKV+Z-Gate+Decay+Beta BF16 fused projection kernel (<= 104 VGPR, <= 8 KiB LDS, 0/0 spills on gfx1100; direct F2-packed output eliminates F2 pack adapter when both F1+F2 are ON). Default 0 = legacy path"),
+        detail::mk_bool("NEFON_B4_MALL_NT_TIER2_BYPASS", "0",
+                        "Wave-146-A (N101-H91C): opt-in Non-Temporal Tier-2 MALL bypass guard enforcing 48.0 + 18.0 + 5.06 = 71.06 MiB <= 96 MiB resident MALL budget (forces nt_override=1 on Tier-2 27.56 MiB streaming weights and rejects double-resident scratch aliases). Default 0 = legacy path"),
         // ---- Wave-138-B / CONTRACT_14: GDP-H3 fork planner + per-row 2-LoRA routing (default OFF) ----
         detail::mk_bool("NEFON_GDPH3_FORK_PLANNER", "0",
                         "Wave-138-B / CONTRACT_14: opt-in GDP-H3 CoW NoPE-DSA fork placement planner (XTX->Pro7->DDR5 pinned fail-closed; hard-kills independent_kv_bank; 0 B VRAM, 0 B runtime overhead when OFF; default 0 = OFF)"),
@@ -2493,6 +2500,20 @@ inline const std::vector<Spec>& registry() {
                         "Wave-144-E (INV-H30B): opt-in 7950X3D CCD0 96 MiB V-Cache lock-free EPOCH_TAGGED_RCU shared repo suffix-trie (exact 16 B slot, DELTA_10% RCU double-buffer, 48 MiB shared / 16 MiB per-slot cap, hard-kill >= 64 MiB or FULL_COPY_2x >= 32 MiB, 0.00% stale, TVD=0; default 0 = OFF)"),
         detail::mk_bool("NEFON_B4_SMOOTH_NOPE_DSA_NRET", "0",
                         "Wave-144-E (INV-H30C): opt-in context-adaptive smooth NoPE-DSA n_ret(L)/W_loc(L) scheduler with Delta_hyst=2048 hysteresis and PIN_RESCUE_FOLD (H_q AND delta_page >= 0.20) in an exact 64 B CRC-sealed device control struct (0 extra HIP graph keys; default 0 = OFF)"),
+        // ---- Wave-146-C (N98-H70A / N101-H96C / N96-H37B): Global Cold + 2 MiB RCU + L2-Only Mixed INT8 LoRA (default OFF) ----
+        detail::mk_bool("NEFON_MOE_GLOBAL_COLD_SELECTOR", "0",
+                        "Wave-146-C (N98-H70A): opt-in global (layer, expert) cold-expert selector ranked by live hit counts with deterministic (hits, l*E+e) tie-break and HotPerm inv_perm remapping (0 B extra VRAM, TVD=0, fail-closed on non-uniform E; default 0 = OFF)"),
+        detail::mk_bool("NEFON_B4_VCACHE_RCU_HUGEPAGE", "0",
+                        "Wave-146-C (N101-H96C): opt-in RAII 2 MiB Hugepage backing (MAP_HUGETLB -> mmap+MADV_HUGEPAGE 2 MiB aligned fallback -> munmap) for RcuTrieSlab (default 0 = OFF, keeps std::vector backing)"),
+        detail::mk_bool("NEFON_B4_LORA_INT8_L2_MALL_BYPASS", "0",
+                        "Wave-146-C (N96-H37B): opt-in 64 B per-row mixed-adapter INT8_PER_RANK LoRA path with gfx1100 disassembly-verified slc=1, glc=0, dlc=0 (CPOL=0b100) L2-only weight loads (0 extra HIP graph keys; default 0 = OFF)"),
+        // ---- Wave-146-D (N102-Z8 / N101-H96A / V20-C1): Wave32 rANS, Slow-79 Kahan + Fast-689 BLK-INT8, Whittle B=4 Scheduler (default OFF) ----
+        detail::mk_bool("NEFON_OCULINK_WAVE32_RANS", "0",
+                        "Wave-146-D (N102-Z8): opt-in bit-exact Wave32 interleaved 12-bit rANS codec with 16 KiB packed LDS LUT and fail-closed raw bypass for OCuLink K4V2/K2V2 transfer (default 0 = OFF)"),
+        detail::mk_bool("NEFON_GDP_SLOW79_KAHAN_FAST689_INT8", "0",
+                        "Wave-146-D (N101-H96A): opt-in hetero GDP-H3 state compression with slow-79 1-scalar Kahan residual (FP16_ERRFB) and fast-689 BLK-INT8(s=2^e) (-44.15% HBM main state, 96.00 -> 53.61 MiB B=4; default 0 = OFF)"),
+        detail::mk_bool("NEFON_B4_WHITTLE_PREFIX_SCHEDULER", "0",
+                        "Wave-146-D (V20-C1): opt-in zero-allocation RMAB Whittle-index B=4 prefix-aware cache eviction (O(log N) log-domain min-heap) and starvation-free batch admission scheduler (default 0 = OFF)"),
     };
     return reg;
 }
