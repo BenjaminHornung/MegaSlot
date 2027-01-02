@@ -55,6 +55,22 @@ inline bool b4_v4_ro_ghost_enabled() noexcept {
     return enabled;
 }
 
+// Wave-136-A (default OFF): pass spectral anchor mask/flag into the B=4 batch-parallel GDP-H3
+// kernel so the anchor recovery pulse is not silently skipped on batch/ghost paths when
+// NEFON_GDP_SPECTRAL_ANCHOR is armed (CMP_GDP_MASK live). 0-ULP when anchor flag is 0.
+inline bool b4_gdp_parallel_spectral_enabled() noexcept {
+    static const bool enabled = parse_env_bool_default("NEFON_B4_GDP_PARALLEL_SPECTRAL", false);
+    return enabled;
+}
+
+// Wave-136-A (default OFF): allow batch-parallel GDP-H3 dispatch when B=4 mixed compaction
+// produces M_hard < B rows (some slots empty). The kernel already handles per-slot row counts;
+// the old M<B guard forced a 24-CTA serial fallback (25% CU utilization on gfx1100).
+inline bool b4_gdp_parallel_compact_enabled() noexcept {
+    static const bool enabled = parse_env_bool_default("NEFON_B4_GDP_PARALLEL_COMPACT", false);
+    return enabled;
+}
+
 inline bool b4_specdepth_enabled() noexcept {
     static const bool enabled = parse_env_bool_default("NEFON_B4_SPECDEPTH", false);
     return enabled;
@@ -520,10 +536,15 @@ struct B4GdpParallelPlan {
     bool has_v4_pre_buffers,
     bool has_v4_m0_delta_buf,
     int v4_m0_delta_max_drafts,
-    bool has_batch_delta) noexcept
+    bool has_batch_delta,
+    bool compact_enabled = false) noexcept
 {
     B4GdpParallelPlan p{};
-    if (!parallel_enabled || B < 1 || B > kB4TurboMaxSlots || M < B || M > kB4TurboMaxM) {
+    // Wave-136-A: mixed compaction can produce M_hard < B (some slots empty, row_off
+    // selects the active rows). The batch-parallel kernel handles n_rows==0 slots and
+    // arbitrary row_off layouts, so relax the M<B guard when compact mode is opted in.
+    const int min_m = compact_enabled ? 1 : B;
+    if (!parallel_enabled || B < 1 || B > kB4TurboMaxSlots || M < min_m || M > kB4TurboMaxM) {
         return p;
     }
     p.use_parallel = true;

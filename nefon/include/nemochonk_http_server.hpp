@@ -44,6 +44,7 @@
 #include "nemochonk_session_scheduler.hpp"
 #include "tekken_tokenizer.hpp"
 #include "think_budget.hpp"
+#include "nemochonk_w136_d_conformal_think_stopper.hpp"
 #include "web_ui.hpp"
 #endif
 
@@ -9191,6 +9192,10 @@ inline bool enabled() noexcept {
     static const bool on = batch_unlock::parse_bool_flag(hf::env::get("NEFON_B4_SPECSPLICE_K4"), false);
     return on;
 }
+inline bool skip_mtp_with_ema_enabled() noexcept {
+    static const bool on = batch_unlock::parse_bool_flag(hf::env::get("NEFON_B4_SPECSPLICE_SKIP_MTP_WITH_EMA"), false);
+    return on;
+}
 inline std::atomic<uint64_t> steps{}, slots{}, skipped{}, drafted{}, accepted{};
 
 // Wave-134-A: all three knobs default to the W132-B behavior.  The integer
@@ -11194,6 +11199,17 @@ private:
         bool pending_persistent_cue_inject = false;
         bool pending_persistent_clock_inject = false;
         std::string last_think_piece;
+        // W136-D: CONTRACT_13 conformal joint think-stopper (default OFF, 0 B VRAM).
+        bool conformal_think_stop_enabled = false;
+        bool conformal_think_hard_tier = false;
+        nemochonk::w136d::ConformalJointThinkStopper conformal_think_stopper{};
+        double conformal_think_close_boost = 0.0;
+        bool conformal_think_force_close_pending = false;
+        uint32_t conformal_think_repeat_window_hits = 0;
+        uint32_t conformal_think_repeat_window_total = 0;
+        std::array<int64_t, 32> conformal_think_recent_tokens{};
+        uint8_t conformal_think_recent_len = 0;
+        uint8_t conformal_think_recent_pos = 0;
     };
 
     Backend& backend_;
@@ -11624,6 +11640,51 @@ private:
             s->early_exit.think_close_id = s->think_close_id;
             s->quoted_close_guard.reset(
                 job.req.think_quoted_close_guard_enabled && static_cast<bool>(job.req.decode_tok_fn));
+            // W136-D: CONTRACT_13 conformal joint think-stopper (default OFF, 0 B VRAM).
+            // Reset cleanly on request start / slot reuse (fresh ActiveSlot) and configure
+            // only when explicitly enabled. Persistent-locked slots keep legacy think handling.
+            {
+                const bool w136d_env = ::hf::nemochonk::specsplice_k12::parse_bool_env(
+                    hf::env::get("NEFON_CONFORMAL_THINK_STOP"));
+                const bool persistent_locked = b4_persistent_batch_gate_active(
+                    opt_.studio_mode, opt_.b4_studio_turbo, opt_.b4_persistent_batch)
+                    && job.req.persistent_enabled
+                    && s->think_enabled && s->think_close_id >= 0;
+                s->conformal_think_stop_enabled = w136d_env && s->think_enabled && !persistent_locked;
+                s->conformal_think_hard_tier = job.req.persistent_enabled; // conservative: persistent/hard-tier budgeted requests
+                s->conformal_think_close_boost = 0.0;
+                s->conformal_think_force_close_pending = false;
+                s->conformal_think_repeat_window_hits = 0;
+                s->conformal_think_repeat_window_total = 0;
+                if (s->conformal_think_stop_enabled) {
+                    auto parse_i32_env = [](const char* raw, int def, int lo, int hi) noexcept -> int {
+                        if (!raw || !*raw) return def;
+                        char* end = nullptr;
+                        const long v = std::strtol(raw, &end, 10);
+                        if (end == raw || (end && *end != '\0')) return def;
+                        if (v < static_cast<long>(lo)) return lo;
+                        if (v > static_cast<long>(hi)) return hi;
+                        return static_cast<int>(v);
+                    };
+                    nemochonk::w136d::ConformalJointThinkStopConfig cfg{};
+                    cfg.mode = "joint_conformal";
+                    cfg.min_think_tokens_before_stop = parse_i32_env(
+                        hf::env::get("NEFON_CONFORMAL_THINK_FLOOR_NORMAL"), 64, 0, 65536);
+                    cfg.hard_tier_floor_tokens = parse_i32_env(
+                        hf::env::get("NEFON_CONFORMAL_THINK_FLOOR_HARD"), 256, 0, 65536);
+                    // Hard cap: follow the request think limit when finite, else default 2048.
+                    if (s->think_limit > 0) cfg.hard_cap_tokens = s->think_limit;
+                    nemochonk::w136d::StopperError cfg_err = nemochonk::w136d::StopperError::Ok;
+                    s->conformal_think_stopper = nemochonk::w136d::ConformalJointThinkStopper(cfg, &cfg_err);
+                    if (cfg_err != nemochonk::w136d::StopperError::Ok || !s->conformal_think_stopper.ok()) {
+                        // Fail closed: disable the stopper rather than running with bad config.
+                        s->conformal_think_stop_enabled = false;
+                        s->conformal_think_stopper.reset();
+                    }
+                } else {
+                    s->conformal_think_stopper.reset();
+                }
+            }
             const bool allow_persistent_slot =
                 b4_persistent_batch_gate_active(
                     opt_.studio_mode, opt_.b4_studio_turbo, opt_.b4_persistent_batch);
@@ -12361,6 +12422,62 @@ private:
         }
     }
 
+    // W136-D: CONTRACT_13 conformal joint think-stopper helpers (default OFF).
+    static double w136d_conformal_repeat_rate(ActiveSlot& s, int64_t tok) noexcept {
+        // Deterministic self-repeat proxy: 1.0 if tok appeared in the recent 32-token
+        // think window, else 0.0. The stopper's own ring window averages this into a rate.
+        constexpr uint8_t kW = 32;
+        double seen = 0.0;
+        const uint8_t n = s.conformal_think_recent_len;
+        for (uint8_t i = 0; i < n; ++i) {
+            if (s.conformal_think_recent_tokens[static_cast<size_t>(i)] == tok) {
+                seen = 1.0;
+                break;
+            }
+        }
+        if (n < kW) {
+            s.conformal_think_recent_tokens[static_cast<size_t>(n)] = tok;
+            s.conformal_think_recent_len = static_cast<uint8_t>(n + 1u);
+        } else {
+            const uint8_t pos = static_cast<uint8_t>(s.conformal_think_recent_pos % kW);
+            s.conformal_think_recent_tokens[static_cast<size_t>(pos)] = tok;
+            s.conformal_think_recent_pos = static_cast<uint8_t>((static_cast<uint16_t>(pos) + 1u) % kW);
+        }
+        return seen;
+    }
+
+    static double w136d_entropy_bits_from_top1(float top1_p) noexcept {
+        if (!(top1_p > 0.0f) || std::isnan(top1_p) || std::isinf(top1_p)) return 10.0;
+        const double p = static_cast<double>(std::min(1.0f, top1_p));
+        if (p <= 0.0) return 10.0;
+        const double h = -std::log2(p); // H_min in bits
+        return std::isfinite(h) ? h : 10.0;
+    }
+
+    void w136d_conformal_feed_step(ActiveSlot& s, int64_t tok, double entropy_bits,
+                                   double draft_accept_alpha) noexcept {
+        if (!s.conformal_think_stop_enabled || !s.in_think) return;
+        const double repeat_rate = w136d_conformal_repeat_rate(s, tok);
+        const auto sr = s.conformal_think_stopper.step(entropy_bits, draft_accept_alpha, repeat_rate,
+                                                       s.conformal_think_hard_tier);
+        if (!sr.ok) return;
+        // Soft bias ramp: map [0,1] bias to a strong additive logit on </think>.
+        s.conformal_think_close_boost = sr.decision.close_think_logit_bias * 10.0;
+        const bool ramp_started_now = sr.decision.trigger_ramp &&
+                                      (s.conformal_think_stopper.ramp_step() == 1);
+        if (ramp_started_now) {
+            nemochonk::w136d::telemetry().ramps.fetch_add(1u, std::memory_order_relaxed);
+            if (sr.decision.stop_reason == nemochonk::w136d::StopReason::LoopDetected) {
+                nemochonk::w136d::telemetry().loop_catches.fetch_add(1u, std::memory_order_relaxed);
+            } else if (sr.decision.stop_reason == nemochonk::w136d::StopReason::JointConverged) {
+                nemochonk::w136d::telemetry().convergences.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (sr.decision.force_close) {
+            s.conformal_think_force_close_pending = true;
+        }
+    }
+
     bool observe_slot_think_token(ActiveSlot& s, int64_t tok, bool is_forced) noexcept {
         s.just_closed_think = false;
         if (!s.in_think && tok != s.think_open_id && tok != s.think_close_id)
@@ -12909,13 +13026,17 @@ private:
                 sp.num_penalty_tokens = static_cast<int>(pen_ids[static_cast<size_t>(b)].size());
             }
             const bool nw_now = s.nowait.active_now(s.in_think, s.think_used, s.think_limit);
+            // W136-D: soft </think> ramp bias (default OFF, 0 B VRAM).
+            const bool w136d_ramp_now = s.conformal_think_stop_enabled && s.in_think &&
+                s.conformal_think_close_boost > 0.0 && s.think_close_id >= 0 &&
+                s.think_close_id < V && s.think_close_id != s.banned_tok;
             // Temporary biases must not leak into later steps or sibling slots.
             const bool guard_first = s.steps == 0 && s.greedy && !s.req.has_tools &&
                 p.stop_sequences.empty() && step0_empty_eos_suppresses_think(s.req.effort_plan.effective_effort);
             const bool guard_close = s.req.has_tools && s.just_closed_think && !s.answer_started;
             const bool guard_eos = opt_.empty_eos_guard && (guard_first || guard_close) &&
                 !s.grammar_hooks.active() && s.eos_id >= 0 && s.eos_id < V;
-            if (nw_now || guard_eos) {
+            if (nw_now || guard_eos || w136d_ramp_now) {
                 step_bias_ids[static_cast<size_t>(b)] = s.bias_ids;
                 step_bias_vals[static_cast<size_t>(b)] = s.bias_vals;
                 if (guard_eos) append_step0_empty_eos_biases(
@@ -12925,6 +13046,11 @@ private:
                     s.in_think, s.think_used, s.think_limit, V, s.banned_tok,
                     step_bias_ids[static_cast<size_t>(b)],
                     step_bias_vals[static_cast<size_t>(b)]);
+                if (w136d_ramp_now) {
+                    step_bias_ids[static_cast<size_t>(b)].push_back(static_cast<int32_t>(s.think_close_id));
+                    step_bias_vals[static_cast<size_t>(b)].push_back(
+                        static_cast<float>(s.conformal_think_close_boost));
+                }
                 sp.logit_bias_ids = step_bias_ids[static_cast<size_t>(b)].data();
                 sp.logit_bias_vals = step_bias_vals[static_cast<size_t>(b)].data();
                 sp.num_logit_bias = static_cast<int>(step_bias_ids[static_cast<size_t>(b)].size());
@@ -13060,23 +13186,49 @@ private:
                                         splice.suffix.draft_ids[b]);
                                 }
                             }
-                            // Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE): hand THIS step's raw suffix to
-                            // the engine BEFORE the draft -- every NEFON_B4_SPECSPLICE_K4 step, also when every
-                            // lookup returned 0 or B > 4, so a stale suffix can never be consumed. The engine
-                            // merges it on device / after the Verify sync on a zero-sync step (select() returns
-                            // the raw suffix untouched then). Requires-probed: mock backends lack the publisher.
-                            if constexpr (requires {
-                                              eng.publish_b4_zero_sync_splice_override(
-                                                  slot_ids.data(), B, budget, specdepth_keep, splice.suffix);
-                                          }) {
-                                eng.publish_b4_zero_sync_splice_override(
-                                    slot_ids.data(), B, budget, specdepth_keep, splice.suffix);
+                            // Wave-136-B Lever 1 (default OFF): skip MTP entirely when all drafting slots
+                            // have SpecSplice hits (>=2, matching select() skip threshold) and SpecDepth
+                            // can use NoDraft EMA (or is off). 100% TVD=0: draft source changes only.
+                            bool w136b_ema_on = false;
+                            if constexpr (requires { eng.b4_specdepth_nodraft_ema_enabled(); }) {
+                                w136b_ema_on = eng.b4_specdepth_nodraft_ema_enabled();
                             }
-                            draft_res = (B <= 4) ? splice.select(B, budget, specdepth_keep, mtp) : mtp();
-                            // Legacy clear runs on the POST-select (merged) count. A zero-sync step defers it to
-                            // the engine (same merged count after the Verify sync).
-                            for (int b = 0; !specdepth_keep && b < B && !draft_res.zero_sync; ++b)
-                                if (splice.suffix.draft_k[b]) eng.clear_spliced_draft_prob(dec[b]);
+                            const bool w136b_lever1 = (B <= 4) && b4_splice::skip_mtp_with_ema_enabled() &&
+                                specdepth_keep && w136b_ema_on;
+                            bool w136b_full_skip = false;
+                            if (w136b_lever1 && budget >= 2 * B) {
+                                w136b_full_skip = true;
+                                for (int b = 0; b < B; ++b) {
+                                    if (slot_max_k[static_cast<size_t>(b)] < 1 || splice.suffix.draft_k[b] < 2) {
+                                        w136b_full_skip = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (w136b_full_skip) {
+                                // No MTP run: clear draft prob so W134-D NoDraft EMA rescue engages.
+                                for (int b = 0; b < B; ++b) eng.clear_spliced_draft_prob(dec[b]);
+                                draft_res = splice.select(B, budget, /*keep_shape=*/false,
+                                    []() { return NemoChonkEngine::BatchMtpDraftResult{}; });
+                            } else {
+                                // Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE): hand THIS step's raw suffix to
+                                // the engine BEFORE the draft -- every NEFON_B4_SPECSPLICE_K4 step, also when every
+                                // lookup returned 0 or B > 4, so a stale suffix can never be consumed. The engine
+                                // merges it on device / after the Verify sync on a zero-sync step (select() returns
+                                // the raw suffix untouched then). Requires-probed: mock backends lack the publisher.
+                                if constexpr (requires {
+                                                  eng.publish_b4_zero_sync_splice_override(
+                                                      slot_ids.data(), B, budget, specdepth_keep, splice.suffix);
+                                              }) {
+                                    eng.publish_b4_zero_sync_splice_override(
+                                        slot_ids.data(), B, budget, specdepth_keep, splice.suffix);
+                                }
+                                draft_res = (B <= 4) ? splice.select(B, budget, specdepth_keep, mtp) : mtp();
+                                // Legacy clear runs on the POST-select (merged) count. A zero-sync step defers it to
+                                // the engine (same merged count after the Verify sync).
+                                for (int b = 0; !specdepth_keep && b < B && !draft_res.zero_sync; ++b)
+                                    if (splice.suffix.draft_k[b]) eng.clear_spliced_draft_prob(dec[b]);
+                            }
                         } else draft_res = mtp();
                     } else draft_res = mtp();
                     // W134-E (default OFF): Stage-2 CPU SymbolTrie -> FastMTP fusion on the slots where
@@ -13318,6 +13470,28 @@ private:
                             backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
                             notify_slot_decensor_think(slot, s.in_think);
                         }
+                        // W136-D: CONTRACT_13 conformal joint think-stopper (default OFF).
+                        if (s.conformal_think_stop_enabled && s.in_think &&
+                            tok != s.think_open_id && tok != s.think_close_id && !suppressed_close) {
+                            const int w136d_acc = std::clamp(v_res.n_accepted[b], 0, dk_r);
+                            const double draft_accept_alpha = (dk_r > 0)
+                                ? (static_cast<double>(w136d_acc) / static_cast<double>(dk_r))
+                                : 1.0;
+                            // Spec path: derive H_min proxy from draft acceptance (no per-token top1 row).
+                            // No-draft case uses conservative 10.0 bits (do not stop on missing signal).
+                            const double entropy_bits = (dk_r > 0)
+                                ? w136d_entropy_bits_from_top1(static_cast<float>(std::max(0.0, std::min(1.0, draft_accept_alpha))))
+                                : 10.0;
+                            w136d_conformal_feed_step(s, tok, entropy_bits, draft_accept_alpha);
+                            if (s.conformal_think_force_close_pending && s.force_toks.empty()) {
+                                const auto& seq = !s.early_close_toks.empty() ? s.early_close_toks : s.think_close_toks;
+                                if (!seq.empty()) {
+                                    s.force_toks = seq;
+                                    s.force_pos = 0;
+                                    s.conformal_think_force_close_pending = false;
+                                }
+                            }
+                        }
                         if (s.persistent_enabled) {
                             const std::string piece = s.req.decode_one_fn
                                 ? s.req.decode_one_fn(tok)
@@ -13545,6 +13719,24 @@ private:
             if (!is_forced_tok && s.in_think != prev_in_think) {
                 backend_.set_batch_slot_phase(slot, s.in_think ? 1u : 2u);
                 notify_slot_decensor_think(slot, s.in_think);
+            }
+            // W136-D: CONTRACT_13 conformal joint think-stopper (default OFF).
+            // Feed each committed think-content token (not open/close/forced).
+            if (!is_forced_tok && s.conformal_think_stop_enabled && s.in_think &&
+                tok != s.think_open_id && tok != s.think_close_id && !suppressed_close) {
+                const float* logits_row = backend_.host_verify_logits_row(b);
+                const float top1_p = compute_top1_prob_from_logits(logits_row, V);
+                const double entropy_bits = w136d_entropy_bits_from_top1(top1_p);
+                // Scalar path: no draft speculation => acceptance alpha is 1.0.
+                w136d_conformal_feed_step(s, tok, entropy_bits, /*draft_accept_alpha=*/1.0);
+                if (s.conformal_think_force_close_pending && s.force_toks.empty()) {
+                    const auto& seq = !s.early_close_toks.empty() ? s.early_close_toks : s.think_close_toks;
+                    if (!seq.empty()) {
+                        s.force_toks = seq;
+                        s.force_pos = 0;
+                        s.conformal_think_force_close_pending = false;
+                    }
+                }
             }
             if (!is_forced_tok && s.persistent_enabled) {
                 const std::string piece = s.req.decode_one_fn
@@ -14225,6 +14417,11 @@ private:
     std::atomic<uint64_t> specsplice_mtp_splices_{0};
     std::atomic<uint64_t> specsplice_anchor_hits_{0};
     std::atomic<uint64_t> specsplice_clamped_{0};
+
+    // W136-D: CONTRACT_13 conformal joint think-stopper counters (default OFF).
+    std::atomic<uint64_t> conformal_think_stop_ramps_{0};
+    std::atomic<uint64_t> conformal_think_stop_loop_catches_{0};
+    std::atomic<uint64_t> conformal_think_stop_convergences_{0};
     // Wave-100 T2: Tri-Stage BP-CTC config & /api/stats counters (default OFF).
     bool                  bp_ctc_enabled_ = false;
     int                   bp_ctc_probe_stride_ = hf::nemochonk::bp_ctc::kDefaultProbeStride;

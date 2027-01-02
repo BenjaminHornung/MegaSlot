@@ -6585,7 +6585,13 @@ void gdp_decode_fused_h3_batch_parallel_kernel(
     size_t pre_conv_slot_stride,
     size_t pre_ssm_slot_stride,
     BatchGdpDeltaOut v4_m0_delta,
-    const int32_t* __restrict__ d_early_stop = nullptr)
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    // Wave-136-A: optional spectral-anchor recovery pulse (nullptr/flag=0 => bit-identical).
+    const uint32_t* __restrict__ d_anchor_flag = nullptr,
+    const uint32_t* __restrict__ d_anchor_mask = nullptr,
+    int anchor_mask_words = 0,
+    int anchor_layer_idx = -1,
+    float anchor_alpha_damp = 0.95f)
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
     constexpr int DK = 128;
@@ -6596,6 +6602,23 @@ void gdp_decode_fused_h3_batch_parallel_kernel(
     const int h = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     if (h >= H_V || b >= B) return;
+
+    // Wave-136-A: per-head spectral anchor (same mask bit formula as the single-slot
+    // spectral-anchor kernel; independent of batch slot b). When not hit, the computation
+    // below is 0-ULP identical to the legacy batch-parallel path.
+    bool anchor_hit = false;
+    float anchor_damp_eff = 0.95f;
+    if (d_anchor_flag != nullptr && *d_anchor_flag != 0u &&
+        d_anchor_mask != nullptr && anchor_layer_idx >= 0 && anchor_mask_words > 0) {
+        const size_t bit = static_cast<size_t>(anchor_layer_idx) * static_cast<size_t>(H_V) +
+                           static_cast<size_t>(h);
+        const size_t w = bit >> 5;
+        if (w < static_cast<size_t>(anchor_mask_words)) {
+            anchor_hit = ((d_anchor_mask[w] >> (bit & 31u)) & 1u) != 0u;
+        }
+        anchor_damp_eff = (anchor_alpha_damp >= 0.5f && anchor_alpha_damp <= 1.0f)
+            ? anchor_alpha_damp : 0.95f;
+    }
 
     const int slot = d_slot_ids[b];
     if (slot < 0) return;
@@ -6841,7 +6864,8 @@ void gdp_decode_fused_h3_batch_parallel_kernel(
             if (has_lower_bound) g = fmaxf(g, lower_bound);
             if (decay_shift != 0.0f) g = fminf(g + decay_shift, 0.0f);
             g = apply_gdp_cder_f32(g, gdp_cder_ratio);
-            const float ge_out = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g);
+            float ge_out = gdp_decay_exp_f32<EXACT_EXP_DECAY>(g);
+            if (anchor_hit) ge_out *= anchor_damp_eff;
             s_g = ge_out;
             if (emit_draft) {
                 batch_delta.g_exp[static_cast<size_t>(draft_idx) * H_V + h] = ge_out;
@@ -6851,7 +6875,9 @@ void gdp_decode_fused_h3_batch_parallel_kernel(
             }
         }
         if (tid < num_householder) {
-            s_b[tid] = sigmoid_safe(beta_raw[(static_cast<size_t>(m) * H_V + h) * num_householder + tid]);
+            s_b[tid] = anchor_hit
+                ? 0.0f
+                : sigmoid_safe(beta_raw[(static_cast<size_t>(m) * H_V + h) * num_householder + tid]);
         }
         __syncthreads();
 
@@ -26954,7 +26980,8 @@ bool launch_gdp_decode_fused_h3_batch_parallel(
     size_t pre_conv_slot_stride,
     size_t pre_ssm_slot_stride,
     const BatchGdpDeltaOut* v4_m0_delta,
-    const int32_t* d_early_stop)
+    const int32_t* d_early_stop,
+    const GdpSpectralAnchorArgs* spectral_anchor)
 {
     if (B <= 0 || B > 4 || M <= 0 || M > 16 || conv_k != 4 ||
         H_QK <= 0 || H_V <= 0 || H_QK != H_V || DK != 128 || DV != 64 ||
@@ -27007,6 +27034,25 @@ bool launch_gdp_decode_fused_h3_batch_parallel(
     const bool fp64_exp = gdp_fp64_exp_decay_enabled();
     const dim3 grid(static_cast<unsigned int>(H_V), static_cast<unsigned int>(B));
 
+    // Wave-136-A: optional spectral anchor (armed only when caller passes a valid descriptor).
+    const uint32_t* sa_flag = nullptr;
+    const uint32_t* sa_mask = nullptr;
+    int sa_mask_words = 0;
+    int sa_layer_idx = -1;
+    float sa_alpha_damp = 0.95f;
+    if (spectral_anchor != nullptr &&
+        spectral_anchor->d_flag != nullptr &&
+        spectral_anchor->d_mask != nullptr &&
+        spectral_anchor->mask_words > 0 &&
+        spectral_anchor->layer_idx >= 0) {
+        sa_flag = spectral_anchor->d_flag;
+        sa_mask = spectral_anchor->d_mask;
+        sa_mask_words = spectral_anchor->mask_words;
+        sa_layer_idx = spectral_anchor->layer_idx;
+        sa_alpha_damp = (spectral_anchor->alpha_damp >= 0.5f && spectral_anchor->alpha_damp <= 1.0f)
+            ? spectral_anchor->alpha_damp : 0.95f;
+    }
+
     auto run = [&]<bool Delta, bool Ghost>() {
         auto run_cfg = [&]<bool Mall, bool ExactExp>() {
             gdp_decode_fused_h3_batch_parallel_kernel<Delta, Ghost, Mall, ExactExp><<<grid, 512, 0, stream>>>(
@@ -27024,7 +27070,8 @@ bool launch_gdp_decode_fused_h3_batch_parallel(
                 Ghost ? pre_conv_src : nullptr,
                 Ghost ? pre_ssm_src : nullptr,
                 pre_conv_slot_stride, pre_ssm_slot_stride,
-                eff_m0, d_early_stop);
+                eff_m0, d_early_stop,
+                sa_flag, sa_mask, sa_mask_words, sa_layer_idx, sa_alpha_damp);
         };
         if (w96_mall) {
             if (fp64_exp) run_cfg.template operator()<true, true>();
@@ -40745,10 +40792,14 @@ void batch_mtp_draft_step_advance_and_gate_kernel(
     int B, int step,
     float spec_min, float spec_chain1, float spec_chain2,
     bool spec_always_d0,
-    bool advance_row_last_pos)
+    bool advance_row_last_pos,
+    float conf_stop_tau = 0.0f)
 {
     const int b = static_cast<int>(threadIdx.x);
     __shared__ int32_t s_stop[kBatchMtpMaxSlots];
+    __shared__ int32_t s_conf[kBatchMtpMaxSlots];
+    if (b < kBatchMtpMaxSlots) s_conf[b] = 0;
+    __syncthreads();
     if (b < B) {
         int32_t stop = ctrl->stop_flag[b];
         if (stop == 0) {
@@ -40771,6 +40822,14 @@ void batch_mtp_draft_step_advance_and_gate_kernel(
                 ctrl->out_draft_probs[b][prev] = prob;
             }
             stop = (rc <= 0 || step + 1 >= want) ? 1 : 0;
+            // Wave-136-B Lever 2 (default OFF): conf-stop at pass-0.  NaN/Inf/out-of-range => fail-closed stop.
+            if (stop == 0 && conf_stop_tau > 0.0f && step == 0) {
+                const bool p0_bad = !(prob == prob) || (prob < 0.0f) || (prob > 1.0f) || (prob < conf_stop_tau);
+                if (p0_bad) {
+                    stop = 1;
+                    s_conf[b] = 1;
+                }
+            }
             if (stop != 0) {
                 ctrl->stop_flag[b] = 1;
                 if (ctrl->dig_cap) ctrl->write_pos[b] = -1;
@@ -40791,8 +40850,16 @@ void batch_mtp_draft_step_advance_and_gate_kernel(
     __syncthreads();
     if (b == 0) {
         int32_t all = 1;
-        for (int i = 0; i < B; ++i) all &= s_stop[i];
+        int32_t conf_n = 0;
+        for (int i = 0; i < B; ++i) {
+            all &= s_stop[i];
+            conf_n += s_conf[i];
+        }
         ctrl->all_stopped = all;
+        if (step == 0 && conf_stop_tau > 0.0f) {
+            ctrl->conf_stop_slots = conf_n;
+            ctrl->conf_stop_full = (conf_n > 0 && all != 0) ? 1 : 0;
+        }
     }
 }
 
@@ -40892,12 +40959,13 @@ void launch_batch_mtp_draft_step_advance_and_gate(
     int B, int step,
     float spec_min, float spec_chain1, float spec_chain2, bool spec_always_d0,
     cudaStream_t stream,
-    bool advance_row_last_pos)
+    bool advance_row_last_pos,
+    float conf_stop_tau)
 {
     if (!d_ctrl || !d_toks || !d_probs || B <= 0 || B > kBatchMtpMaxSlots) return;
     batch_mtp_draft_step_advance_and_gate_kernel<<<1, 32, 0, stream>>>(
         d_ctrl, d_toks, d_probs, B, step, spec_min, spec_chain1, spec_chain2, spec_always_d0,
-        advance_row_last_pos);
+        advance_row_last_pos, conf_stop_tau);
 }
 
 void launch_batch_compute_accept_counts(

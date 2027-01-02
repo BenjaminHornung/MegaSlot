@@ -19,6 +19,8 @@
 #include "nemochonk_w132_a_per_row_lora.hpp"
 #include "nemochonk_w134_c_zero_sync_draft_verify.hpp" // Wave-134-C: zero-sync draft->verify packet (pure C++20)
 #include "nemochonk_w135_c_zero_sync_live_phase.hpp"    // Wave-135-C: on-device decensor/LoRA-phase/SpecSplice (pure C++20)
+#include "nemochonk_w136_b_mtp_turbo.hpp"              // Wave-136-B: MTP conf-stop + SpecSplice/EMA skip (pure C++20, default OFF)
+#include "nemochonk_w136_c_gdp_launch_collapse.hpp"    // Wave-136-C: B=4 GDP launch-collapse audit + decay/beta fullocc (pure C++20)
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_lora_zero_qkv_hotswap.hpp"
@@ -1993,6 +1995,10 @@ public:
     bool     b4_specdepth_enabled() const noexcept { return b4_specdepth_enabled_; }
     uint64_t b4_specdepth_steps_base() const noexcept { return b4_specdepth_steps_base_; }
     uint64_t b4_specdepth_steps_v4() const noexcept { return b4_specdepth_steps_v4_; }
+    // Wave-136-A GDP batch-parallel telemetry.
+    uint64_t b4_gdp_par_spectral_calls() const noexcept { return b4_gdp_par_spectral_calls_; }
+    uint64_t b4_gdp_par_ghost_calls() const noexcept { return b4_gdp_par_ghost_calls_; }
+    uint64_t b4_gdp_par_fallbacks() const noexcept { return b4_gdp_par_fallbacks_; }
     // Wave-115 P1 telemetry accessors.
     float    b4_specdepth_h_easy_nats() const noexcept { return b4_specdepth_h_easy_nats_; }
     float    b4_specdepth_h_easy_persistent_nats() const noexcept { return b4_specdepth_h_easy_persistent_nats_; }
@@ -2042,6 +2048,11 @@ public:
     bool     b4_mtp_sparse_batched_enabled() const noexcept { return b4_mtp_sparse_batched_enabled_; }
     uint64_t b4_mtp_sparse_batched_calls() const noexcept { return b4_mtp_sparse_batched_calls_; }
     uint64_t b4_mtp_sparse_batched_fallbacks() const noexcept { return b4_mtp_sparse_batched_fallbacks_; }
+    // Wave-136-B Lever 2 (default OFF): device-side low-conf pass-2 skip.
+    bool     b4_mtp_conf_stop_enabled() const noexcept { return b4_mtp_conf_stop_tau_ > 0.0f; }
+    float    b4_mtp_conf_stop_tau() const noexcept { return b4_mtp_conf_stop_tau_; }
+    uint64_t b4_mtp_conf_stop_slots() const noexcept { return b4_mtp_conf_stop_slots_; }
+    uint64_t b4_mtp_conf_stop_full_pass_skips() const noexcept { return b4_mtp_conf_stop_full_pass_skips_; }
     struct MtpProfileStats {
         uint64_t draft_calls = 0;
         uint64_t draft_steps_run = 0;
@@ -3030,6 +3041,9 @@ public:
         t.steps = b4_zero_sync_dv_steps_.load(std::memory_order_relaxed);
         t.fallbacks = b4_zero_sync_dv_fallbacks_.load(std::memory_order_relaxed);
         t.syncs_saved = b4_zero_sync_dv_syncs_saved_.load(std::memory_order_relaxed);
+        for (int i = 0; i < hf::nemochonk::w134c::kIneligibleCount; ++i) {
+            t.reject_counts[i] = b4_zero_sync_dv_reject_counts_[i].load(std::memory_order_relaxed);
+        }
         return t;
     }
     // Wave-135-C: lock-free /api/stats snapshot (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE, default OFF).
@@ -3695,6 +3709,7 @@ private:
         float spec_min = 0.0f;
         float spec_chain1 = 0.0f;
         float spec_chain2 = 0.0f;
+        float conf_stop_tau = 0.0f; // W136-B Lever 2 (default OFF): graph bakes conf-stop tau
         int kv_base = 0; // W46-B4WIN: rows re-based out of the MTP cache base (baked into every captured pointer)
         bool operator==(const BatchMtpDraftGraphKey&) const = default;
     };
@@ -6184,6 +6199,10 @@ private:
     float     b4_specdepth_h_easy_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
     uint64_t  b4_specdepth_steps_base_ = 0;
     uint64_t  b4_specdepth_steps_v4_ = 0;
+    // Wave-136-A: host-side GDP batch-parallel dispatch counters (no per-layer GPU atomics).
+    uint64_t  b4_gdp_par_spectral_calls_ = 0;  // batch_parallel calls with spectral anchor armed
+    uint64_t  b4_gdp_par_ghost_calls_ = 0;     // batch_parallel calls in V4 RO-ghost mode
+    uint64_t  b4_gdp_par_fallbacks_ = 0;       // batch path fell back to serial GDP kernel
     // Wave-115 P1: persistent participation gate + exact reject-reason / worst-H_min telemetry.
     bool      b4_specdepth_allow_persistent_ = false;
     float     b4_specdepth_h_easy_persistent_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
@@ -6212,6 +6231,7 @@ private:
         int B = 0;
         int K = 0;  // uniform want_k (== chain_k) of the draft step
         int32_t slot_ids[MAX_BATCH_SLOTS] = {};
+        bool conf_stop_pending = false; // W136-B: drain conf_stop_slots/full from h_batch_mtp_ctrl_ after sync
     };
     bool b4_zero_sync_dv_enabled_ = false;
     bool b4_zero_sync_dv_splice_on_ = false;
@@ -6219,6 +6239,8 @@ private:
     std::atomic<uint64_t> b4_zero_sync_dv_steps_{0};
     std::atomic<uint64_t> b4_zero_sync_dv_fallbacks_{0};
     std::atomic<uint64_t> b4_zero_sync_dv_syncs_saved_{0};
+    // Wave-136-E: per-reason fallback histogram (indexed by w134c::Ineligible). 0 B VRAM.
+    std::atomic<uint64_t> b4_zero_sync_dv_reject_counts_[hf::nemochonk::w134c::kIneligibleCount]{};
     // ---- Wave-135-C: Full-Live Zero-Sync (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE, default OFF) ----
     // Effective only with W134-C on: lifts its decensor / per-row-LoRA / SpecSplice fail-closed gates by
     // computing those per-row inputs on device (w134c_pack_verify_draft_pkt_kernel) and replaying the host
@@ -6230,7 +6252,8 @@ private:
     std::atomic<uint64_t> b4_zero_sync_splice_merged_slots_{0};
     // Engine-owner-thread helpers (pure reads of the owner state).
     bool w135c_lora_phase_tracking() const noexcept;          // condition of forward_batch_verify's LoRA host loop
-    bool w135c_lora_batch_active_ambiguous() const noexcept;  // the one non-draft-id-independent lora_batch_active_ corner
+    bool w135c_lora_batch_active_root_guaranteed(const int32_t* slot_ids, const int64_t* pending_tokens, int B) const noexcept;
+    bool w135c_lora_batch_active_ambiguous(const int32_t* slot_ids, const int64_t* pending_tokens, int B) const noexcept;  // the one non-draft-id-independent lora_batch_active_ corner
     bool w135c_splice_override_ok(const int32_t* slot_ids, int B, int K) const noexcept;
     float     b4_mtp_k3_prob_tau_ = hf::nemochonk::w126a::kDefaultK3ProbTau;
     uint64_t  b4_mtp_k3_slots_promoted_ = 0;
@@ -6238,6 +6261,10 @@ private:
     bool      b4_mtp_sparse_batched_enabled_ = false;
     uint64_t  b4_mtp_sparse_batched_calls_ = 0;
     uint64_t  b4_mtp_sparse_batched_fallbacks_ = 0;
+    // ---- Wave-136-B Lever 2: device-side conf-stop (NEFON_B4_MTP_CONF_STOP_TAU, default OFF) ----
+    float     b4_mtp_conf_stop_tau_ = 0.0f;
+    uint64_t  b4_mtp_conf_stop_slots_ = 0;        // slots stopped at K=1 due to p0 < tau
+    uint64_t  b4_mtp_conf_stop_full_pass_skips_ = 0; // steps where ALL slots stopped after pass-0
     // ---- Wave-125-B1: per-slot SpecDepth + V4 m=2..k active-row compaction (NEFON_B4_PER_ROW_SPECDEPTH, default OFF) ----
     bool      b4_per_row_specdepth_enabled_ = false;
     // ---- Wave-125-B2: DSA K4V2 gather stash across V4 m=1 -> m=2 -> m=3 (NEFON_B4_KV_GATHER_STASH, default OFF) ----

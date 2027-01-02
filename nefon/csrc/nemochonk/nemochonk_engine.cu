@@ -6584,6 +6584,9 @@ void NemoChonkEngine::release() {
     b4_specdepth_h_easy_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
     b4_specdepth_steps_base_ = 0;
     b4_specdepth_steps_v4_ = 0;
+    b4_gdp_par_spectral_calls_ = 0;
+    b4_gdp_par_ghost_calls_ = 0;
+    b4_gdp_par_fallbacks_ = 0;
     b4_specdepth_allow_persistent_ = false;
     b4_specdepth_h_easy_persistent_nats_ = hf::nemochonk::w111::kB4SpecDepthDefaultHEasyNats;
     std::fill(std::begin(b4_specdepth_reject_counts_), std::end(b4_specdepth_reject_counts_), uint64_t{0});
@@ -6945,6 +6948,9 @@ void NemoChonkEngine::release() {
     b4_zero_sync_live_phase_enabled_ = false;
     w135c_splice_ = hf::nemochonk::w135c::SpliceOverride{};
     b4_mtp_sparse_batched_fallbacks_ = 0;
+    b4_mtp_conf_stop_tau_ = 0.0f;
+    b4_mtp_conf_stop_slots_ = 0;
+    b4_mtp_conf_stop_full_pass_skips_ = 0;
     kv_row_offset_ = 0;
     kv_row_cap_ = 0;
     mflashkv_num_slots_ = 1;
@@ -7878,6 +7884,10 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         b4_mtp_sparse_batched_enabled_ = (max_batch_slots_ > 1) && resolve_bool_env("NEFON_B4_MTP_SPARSE_BATCHED", false);
         b4_mtp_sparse_batched_calls_ = 0;
         b4_mtp_sparse_batched_fallbacks_ = 0;
+        // Wave-136-B Lever 2 (default OFF): device-side low-conf pass-2 skip.
+        b4_mtp_conf_stop_tau_ = std::clamp(resolve_float_env("NEFON_B4_MTP_CONF_STOP_TAU", 0.0f), 0.0f, 0.99f);
+        b4_mtp_conf_stop_slots_ = 0;
+        b4_mtp_conf_stop_full_pass_skips_ = 0;
         // Wave-134-C: Zero-Sync draft->verify (default OFF = bit-identical legacy 2-sync path).
         b4_zero_sync_dv_enabled_ = (max_batch_slots_ > 1) && resolve_bool_env(w134c::kEnvName, false);
         b4_zero_sync_dv_splice_on_ = resolve_bool_env("NEFON_B4_SPECSPLICE_K4", false);
@@ -12569,6 +12579,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     b4_specdepth_h_easy_nats_ = hf::nemochonk::w111::b4_specdepth_h_easy_nats();
     b4_specdepth_steps_base_ = 0;
     b4_specdepth_steps_v4_ = 0;
+    b4_gdp_par_spectral_calls_ = 0;
+    b4_gdp_par_ghost_calls_ = 0;
+    b4_gdp_par_fallbacks_ = 0;
     // Wave-125-B (both default OFF): per-slot SpecDepth + V4 m=2..k active-row compaction; DSA K4V2 gather stash.
     b4_per_row_specdepth_enabled_ = b4_specdepth_enabled_ && hf::nemochonk::w111::b4_per_row_specdepth_enabled();
     b4_kv_stash_enabled_ = hf::nemochonk::w111::b4_kv_gather_stash_enabled();
@@ -37456,6 +37469,11 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
     BatchMtpDraftResult res{};
     // Wave-134-C: a zero-sync handoff is one-shot (consumed by the next forward_batch_verify with
     // draft_k == nullptr). Clear any stale one so it can never leak across steps or early returns.
+    // W136-B Lever 2: drain conf-stop counters from previous zero-sync draft step (D2H is now synced).
+    if (w134c_pending_.conf_stop_pending && b4_mtp_conf_stop_tau_ > 0.0f && h_batch_mtp_ctrl_) {
+        b4_mtp_conf_stop_slots_ += static_cast<uint64_t>(std::max(0, h_batch_mtp_ctrl_->conf_stop_slots));
+        if (h_batch_mtp_ctrl_->conf_stop_full) b4_mtp_conf_stop_full_pass_skips_ += 1;
+    }
     w134c_pending_ = W134cPendingZeroSync{};
     if (!initialized_ || batch_mtp_max_k_ <= 0 || !has_mtp() || max_k <= 0 ||
         !slot_ids || !last_tokens || !mtp_suffix_lens ||
@@ -38459,6 +38477,11 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             std::fflush(stderr);
         }
     }
+    if (b4_zero_sync_dv_enabled_ && !can_graph) {
+        b4_zero_sync_dv_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+        b4_zero_sync_dv_reject_counts_[static_cast<int>(hf::nemochonk::w134c::Ineligible::NotGraphPath)]
+            .fetch_add(1, std::memory_order_relaxed);
+    }
     if (can_graph) {
         BatchMtpDraftCtrl& hc = *h_batch_mtp_ctrl_;
         BatchMtpDraftCtrl* const dc = d_batch_mtp_ctrl_;
@@ -38551,6 +38574,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         key.spec_min = spec_min_;
         key.spec_chain1 = spec_chain1_;
         key.spec_chain2 = spec_chain2_;
+        key.conf_stop_tau = b4_mtp_conf_stop_tau_; // W136-B Lever 2
         BatchMtpDraftGraphEntry& entry =
             find_or_evict_graph_entry(batch_mtp_draft_graph_cache_[B], key, use_graph_cache_);
         const bool mtp_graph_replay_now = (entry.exec != nullptr);
@@ -38564,7 +38588,8 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                     launch_batch_mtp_draft_step_advance_and_gate(
                         dc, d_batch_draft_toks_, d_batch_draft_probs_, B, step,
                         spec_min_, spec_chain1_, spec_chain2_, spec_always_d0_, stream_,
-                        /*advance_row_last_pos=*/(env_b4_hybrid_moe_w100 && disjoint_slot_mode && !iso_dig_active));
+                        /*advance_row_last_pos=*/(env_b4_hybrid_moe_w100 && disjoint_slot_mode && !iso_dig_active),
+                        /*conf_stop_tau=*/b4_mtp_conf_stop_tau_);
                 }
                 HF_CUDA_CHECK(cudaPeekAtLastError());
             }, /*use_any_order=*/b4_studio_turbo_enabled_);
@@ -38603,11 +38628,19 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             if (b4_zero_sync_live_phase_enabled_) {
                 w134c_in.decensor_loaded = false;
                 w134c_in.per_row_phase_lora = false;
-                w134c_in.lora_batch_active_ambiguous = w135c_lora_batch_active_ambiguous();
+                w134c_in.lora_batch_active_ambiguous = w135c_lora_batch_active_ambiguous(slot_ids, last_tokens, B);
                 w134c_in.host_splice_enabled = !w135c_splice_override_ok(slot_ids, B, chain_k);
             }
-            w134c_zero_sync = w134c::evaluate_eligibility(w134c_in).eligible;
-            if (!w134c_zero_sync) b4_zero_sync_dv_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            const auto w134c_dec = w134c::evaluate_eligibility(w134c_in);
+            w134c_zero_sync = w134c_dec.eligible;
+            if (!w134c_zero_sync) {
+                b4_zero_sync_dv_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                // Wave-136-E: per-reason reject histogram (0 B VRAM, relaxed atomic on fallback).
+                const int rr = static_cast<int>(w134c_dec.reason);
+                if (rr >= 0 && rr < hf::nemochonk::w134c::kIneligibleCount) {
+                    b4_zero_sync_dv_reject_counts_[rr].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(dc, &hc, sizeof(hc), cudaMemcpyHostToDevice, stream_));
         if (dice_16k_graph_ok) {
@@ -38625,6 +38658,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             w134c_pending_.B = B;
             w134c_pending_.K = chain_k;
             for (int b = 0; b < B; ++b) w134c_pending_.slot_ids[b] = slot_ids[b];
+            w134c_pending_.conf_stop_pending = (b4_mtp_conf_stop_tau_ > 0.0f);
             res.zero_sync = true;
             for (int b = 0; b < B; ++b) {
                 const int slot = slot_ids[b];
@@ -38650,6 +38684,11 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                 last_batch_draft_prob_valid_[slot] = true;
                 b4_specdepth_update_slot_ema_(slot, p0); // W134-D
             }
+        }
+        // Wave-136-B Lever 2 (default OFF): accumulate conf-stop counters from device ctrl.
+        if (b4_mtp_conf_stop_tau_ > 0.0f) {
+            b4_mtp_conf_stop_slots_ += static_cast<uint64_t>(std::max(0, hc.conf_stop_slots));
+            if (hc.conf_stop_full) b4_mtp_conf_stop_full_pass_skips_ += 1;
         }
         return res;
     }
@@ -38781,6 +38820,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             cudaMemcpyDeviceToHost, stream_));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
+        int conf_stopped_this_step = 0;
         for (int a = 0; a < n_act; ++a) {
             const int b = act_idx[a];
             const int32_t tok = h_batch_draft_toks_[a];
@@ -38794,6 +38834,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                 step, want_k[b], prob, cum_prob[b], n_emit[b],
                 /*bellman_mode=*/false, spec_min_, spec_chain1_, spec_chain2_,
                 0.0f, 0.0f, spec_always_d0_);
+            bool conf_stopped = false;
             if (n_emit[b] > prev_emit && prev_emit < 4) {
                 res.draft_ids[b][prev_emit] = static_cast<int64_t>(tok);
                 res.draft_k[b] = n_emit[b];
@@ -38805,11 +38846,25 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                         last_batch_draft_prob_valid_[slot] = true;
                         b4_specdepth_update_slot_ema_(slot, prob); // W134-D
                     }
+                    // Wave-136-B Lever 2 (default OFF): conf-stop at pass-0. NaN/Inf/out-of-range => fail-closed stop.
+                    if (b4_mtp_conf_stop_tau_ > 0.0f && rc > 0 && (step + 1 < want_k[b])) {
+                        const bool p0_bad = !std::isfinite(prob) || (prob < 0.0f) || (prob > 1.0f) || (prob < b4_mtp_conf_stop_tau_);
+                        if (p0_bad) {
+                            conf_stopped = true;
+                            ++conf_stopped_this_step;
+                        }
+                    }
                 }
             }
-            if (rc <= 0) {
+            if (rc <= 0 || conf_stopped) {
                 slot_done[b] = true;
             }
+        }
+        if (step == 0 && b4_mtp_conf_stop_tau_ > 0.0f && conf_stopped_this_step > 0) {
+            b4_mtp_conf_stop_slots_ += static_cast<uint64_t>(conf_stopped_this_step);
+            bool all_done = true;
+            for (int b = 0; b < B; ++b) { if (!slot_done[b]) { all_done = false; break; } }
+            if (all_done) b4_mtp_conf_stop_full_pass_skips_ += 1;
         }
     }
     return res;
@@ -39178,14 +39233,53 @@ bool NemoChonkEngine::w135c_lora_phase_tracking() const noexcept {
     return (per_row_active_ || has_effective_runtime_lora()) && d_lora_row_think_flags_ && h_lora_row_think_flags_;
 }
 
-bool NemoChonkEngine::w135c_lora_batch_active_ambiguous() const noexcept {
+bool NemoChonkEngine::w135c_lora_batch_active_root_guaranteed(
+    const int32_t* slot_ids, const int64_t* pending_tokens, int B) const noexcept {
+    // Wave-136-E Case A: single gated slot-2 adapter (Ambiguous base case). If ANY slot's root row
+    // (pending token, known on host before draft sync) already satisfies the gate, lora_batch_active_
+    // is guaranteed true regardless of draft tokens because the host loop ORs all rows including row 0.
+    // This is bit-identical to legacy (legacy would also see the root row satisfy the gate).
+    if (!w135c_lora_phase_tracking() || per_row_active_ || active_runtime_lora_idx_ == 0) return false;
+    const int gate = static_cast<int>(active_runtime_lora_phase_gate_);
+    if (gate == 0) return false;  // GateAllTrue is already deterministic
+    if (slot_ids == nullptr || pending_tokens == nullptr || B < 1 || B > MAX_BATCH_SLOTS) return false;
+    hf::nemochonk::w135c::Markers m{};
+    m.think_open = think_open_id_;
+    m.think_close = think_close_id_;
+    m.inst_open = inst_open_id_;
+    m.inst_close = inst_close_id_;
+    m.tool_calls = tool_calls_id_;
+    m.phase_eos = phase_eos_id_;
+    m.answer_skip_tool_calls = lora_answer_skip_tool_calls_;
+    m.expect_think = lora_expect_think_;
+    const int64_t vocab = static_cast<int64_t>(cfg_.vocab_size);
+    for (int b = 0; b < B; ++b) {
+        const int slot = slot_ids[b];
+        if (slot < 0 || slot >= MAX_BATCH_SLOTS) continue;
+        const uint8_t phase0 = batch_slot_phase_[slot];
+        const int64_t ptok = pending_tokens[b];
+        const int64_t pending = (ptok >= 0 && ptok < vocab) ? ptok : int64_t{0};
+        if (hf::nemochonk::w135c::root_row_satisfies_phase_gate(phase0, pending, m, gate)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NemoChonkEngine::w135c_lora_batch_active_ambiguous(
+    const int32_t* slot_ids, const int64_t* pending_tokens, int B) const noexcept {
     if (!w135c_lora_phase_tracking()) return false;  // else-branch: lora_batch_active_ = false, deterministic
     // lora_batch_active_ is a BatchVerifyGraphKey field; a single slot-2 adapter gated to Think / Answer
     // makes it depend on the unsynced draft rows (slot2_slot_active() -> which LoRA kernels get captured).
-    if (hf::nemochonk::w135c::classify_lora_batch_active(
-            true, per_row_active_, active_runtime_lora_idx_ != 0,
-            static_cast<int>(active_runtime_lora_phase_gate_)) == hf::nemochonk::w135c::LoraBatchActive::Ambiguous) {
-        return true;
+    const auto base = hf::nemochonk::w135c::classify_lora_batch_active(
+        true, per_row_active_, active_runtime_lora_idx_ != 0,
+        static_cast<int>(active_runtime_lora_phase_gate_));
+    if (base == hf::nemochonk::w135c::LoraBatchActive::Ambiguous) {
+        // Wave-136-E Case A: lift when the root row already proves lora_batch_active_ == true.
+        if (!w135c_lora_batch_active_root_guaranteed(slot_ids, pending_tokens, B)) {
+            return true;
+        }
+        // Root row guarantees active -> deterministic, not ambiguous.
     }
     // set_row_table() indexes runtime_lora_phase_gates_[lora_idx - 1] / d_slot2_tables_[lora_idx] unchecked;
     // the on-device pack resolves the per-slot table pointer on the host, so refuse any out-of-range idx.
@@ -39271,7 +39365,10 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             }
         }
         w134c_zs_K = w134c_pending_.K;
+        const bool w136b_conf_stop_pending = w134c_pending_.conf_stop_pending;
         w134c_pending_ = W134cPendingZeroSync{};  // consumed
+        // W136-B: keep conf-stop drain flag (hc D2H not yet synced here; drained at next draft_mtp_batch).
+        w134c_pending_.conf_stop_pending = w136b_conf_stop_pending;
         // Wave-135-C: a zero-sync step with NEFON_B4_SPECSPLICE_K4=1 merges the splice on device, so the
         // caller MUST have published this step's suffix (draft_mtp_batch already accepted it). Consume it
         // one-shot; anything else is a contract violation -> fail closed before touching the stream.
@@ -39806,12 +39903,15 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         // Graph-key guard: lora_batch_active_ is baked into BatchVerifyGraphKey. draft_mtp_batch only admits
         // a live-phase step when it is draft-id independent, and the host loop above (placeholder rows)
         // must then have produced exactly that value -- anything else is a contract violation.
+        // Wave-136-E Case A: root-row-guaranteed-active is deterministic true (root token already satisfies
+        // the gate) and is bit-identical to legacy.
         using hf::nemochonk::w135c::LoraBatchActive;
-        const LoraBatchActive det = hf::nemochonk::w135c::classify_lora_batch_active(
+        const bool root_guaranteed_active = w135c_lora_batch_active_root_guaranteed(slot_ids, pending_tokens, B);
+        const LoraBatchActive det = hf::nemochonk::w135c::classify_lora_batch_active_with_root(
             lora_phase_tracking, per_row_active_, active_runtime_lora_idx_ != 0,
-            static_cast<int>(active_runtime_lora_phase_gate_));
-        const bool want_active = (det == LoraBatchActive::AlwaysTrue || det == LoraBatchActive::GateAllTrue);
-        if (det == LoraBatchActive::Ambiguous || lora_batch_active_ != want_active) {
+            static_cast<int>(active_runtime_lora_phase_gate_), root_guaranteed_active);
+        const bool want_active = hf::nemochonk::w135c::lora_batch_active_deterministic_value(det);
+        if (hf::nemochonk::w135c::lora_batch_active_is_ambiguous(det) || lora_batch_active_ != want_active) {
             throw std::runtime_error(
                 "NemoChonkEngine::forward_batch_verify: zero-sync lora_batch_active_ is not draft-id independent");
         }
@@ -42726,10 +42826,45 @@ void NemoChonkEngine::run_mixer(
             bw.gdp_w_decay.cols == bw.gdp_w_beta.cols) {
             // Fused 96-CTA (24+72) BF16 GEMV pair sharing d_mixed_ (eliminates 32 launches/tok!)
             // Also handles prefill M>8 via launch_bf16_linear_pair_direct_small_n (Patch 0005).
-            launch_bf16_linear_pair(
-                static_cast<const uint16_t*>(bw.gdp_w_decay.ptr), bw.gdp_w_decay.rows, d_buf_decay_,
-                static_cast<const uint16_t*>(bw.gdp_w_beta.ptr),  bw.gdp_w_beta.rows,  d_buf_beta_,
-                d_mixed_, M, bw.gdp_w_decay.cols, d_scratch_bf16_, cublas_, stream_, active_v4_pair_mall_nt_.dense, active_v4_early_stop_);
+            // Wave-136-C (NEFON_B4_GDP_LAUNCH_COLLAPSE, default 0 = legacy bit-identical): on the B=4
+            // d_batch_pkt path with 9 <= M <= 16 the legacy M>8 branch runs
+            // bf16_linear_direct_small_n_pair_kernel<NT,4,NTILE> on ceil(M/4)=3 CTAs (3.1% of 96 CUs at
+            // M=12). Route it to the bit-identical 64-thread w136c_bf16_pair_fullocc_kernel on
+            // dim3(ceil(N_tot/8), M) = 144 CTAs instead (0 B VRAM, 0-ULP per element). Every ineligible
+            // shape falls through to the untouched legacy dispatcher. Shared logic:
+            // nemochonk_w136_c_gdp_launch_collapse.hpp. Audit [C]: the H3 kernel already fuses
+            // g/beta_sig/z-gate/RMSNorm inline, so launches_saved stays 0 (truthful counter).
+            bool w136c_fullocc_done = false;
+            static const bool w136c_on = hf::nemochonk::w136c::enabled();
+            if (w136c_on) {
+                hf::nemochonk::w136c::FulloccEligibilityInput w136c_in{};
+                w136c_in.flag_on = 1;
+                w136c_in.has_batch_pkt = (d_batch_pkt != nullptr) ? 1 : 0;
+                w136c_in.M = M;
+                w136c_in.N0 = bw.gdp_w_decay.rows;
+                w136c_in.N1 = bw.gdp_w_beta.rows;
+                w136c_in.K = bw.gdp_w_decay.cols;
+                w136c_in.early_stop_nonnull = (active_v4_early_stop_ != nullptr) ? 1 : 0;
+                w136c_in.w0 = reinterpret_cast<uintptr_t>(bw.gdp_w_decay.ptr);
+                w136c_in.w1 = reinterpret_cast<uintptr_t>(bw.gdp_w_beta.ptr);
+                w136c_in.x = reinterpret_cast<uintptr_t>(d_mixed_);
+                w136c_in.add_to_y = 0;
+                const hf::nemochonk::w136c::FulloccDecision w136c_dec =
+                    hf::nemochonk::w136c::evaluate_fullocc(w136c_in);
+                hf::nemochonk::w136c::record_dispatch(w136c_dec);
+                if (w136c_dec.eligible) {
+                    w136c_fullocc_done = launch_w136c_bf16_linear_pair_fullocc(
+                        static_cast<const uint16_t*>(bw.gdp_w_decay.ptr), bw.gdp_w_decay.rows, d_buf_decay_,
+                        static_cast<const uint16_t*>(bw.gdp_w_beta.ptr),  bw.gdp_w_beta.rows,  d_buf_beta_,
+                        d_mixed_, M, bw.gdp_w_decay.cols, stream_, active_v4_pair_mall_nt_.dense);
+                }
+            }
+            if (!w136c_fullocc_done) {
+                launch_bf16_linear_pair(
+                    static_cast<const uint16_t*>(bw.gdp_w_decay.ptr), bw.gdp_w_decay.rows, d_buf_decay_,
+                    static_cast<const uint16_t*>(bw.gdp_w_beta.ptr),  bw.gdp_w_beta.rows,  d_buf_beta_,
+                    d_mixed_, M, bw.gdp_w_decay.cols, d_scratch_bf16_, cublas_, stream_, active_v4_pair_mall_nt_.dense, active_v4_early_stop_);
+            }
         } else {
             launch_linear(bw.gdp_w_decay, d_mixed_, d_buf_decay_, M, false, trunk_scratch(hf::any_order::TrunkScratchSlot::GdpDecay, M), cublas_, stream_, active_v4_pair_mall_nt_.dense, active_v4_early_stop_);
             launch_linear(bw.gdp_w_beta,  d_mixed_, d_buf_beta_,  M, false, trunk_scratch(hf::any_order::TrunkScratchSlot::GdpBeta, M), cublas_, stream_, active_v4_pair_mall_nt_.dense, active_v4_early_stop_);
@@ -42809,7 +42944,8 @@ void NemoChonkEngine::run_mixer(
                 /*has_v4_pre_buffers=*/(pslot >= 0 && d_v4_gdp_state_ != nullptr && d_v4_gdp_conv_state_ != nullptr),
                 /*has_v4_m0_delta_buf=*/(pslot >= 0 && d_v4_batch_gdp_delta_slab_ != nullptr),
                 v4_batch_gdp_delta_max_drafts_,
-                has_bd);
+                has_bd,
+                hf::nemochonk::w111::b4_gdp_parallel_compact_enabled());
             bool par_dispatched = false;
             if (par_plan.use_parallel) {
                 BatchGdpDeltaOut canon_delta{};
@@ -42836,6 +42972,20 @@ void NemoChonkEngine::run_mixer(
                     ? (d_v4_gdp_conv_state_ + size_t(pslot) * v4_conv_layer_elems_) : nullptr;
                 float* const v4_pre_ssm = (pslot >= 0 && d_v4_gdp_state_ != nullptr)
                     ? (d_v4_gdp_state_ + size_t(pslot) * v4_ssm_layer_elems_) : nullptr;
+                // Wave-136-A: thread spectral anchor into batch-parallel kernel (default OFF).
+                // Without this, a live CMP_GDP_MASK config silently skips anchor recovery on the
+                // batch/ghost path while the non-batch path applies it.
+                GdpSpectralAnchorArgs sa_par_args{};
+                const GdpSpectralAnchorArgs* sa_par_ptr = nullptr;
+                if (hf::nemochonk::w111::b4_gdp_parallel_spectral_enabled() &&
+                    gdp_spectral_anchor_armed() && spec.gdp_ordinal >= 0) {
+                    sa_par_args.d_flag = d_gdp_spectral_anchor_flag_;
+                    sa_par_args.d_mask = d_gdp_spectral_anchor_mask_;
+                    sa_par_args.mask_words = static_cast<int>(gdp_spectral_anchor_mask_.words.size());
+                    sa_par_args.layer_idx = spec.gdp_ordinal;
+                    sa_par_args.alpha_damp = gdp_spectral_anchor_cfg_.alpha_damp;
+                    sa_par_ptr = &sa_par_args;
+                }
                 par_dispatched = launch_gdp_decode_fused_h3_batch_parallel(
                     d_buf_qkv_, bw.gdp_conv_w,
                     par_plan.use_v4_ro_ghost ? nullptr : conv_st,
@@ -42855,9 +43005,15 @@ void NemoChonkEngine::run_mixer(
                     par_plan.use_v4_ro_ghost ? v4_pre_conv : nullptr,
                     par_plan.use_v4_ro_ghost ? v4_pre_ssm : nullptr,
                     v4_gdp_conv_stride_, v4_gdp_state_stride_,
-                    v4_m0_dl_ptr, active_v4_early_stop_);
+                    v4_m0_dl_ptr, active_v4_early_stop_,
+                    sa_par_ptr);
+                if (par_dispatched) {
+                    if (par_plan.use_v4_ro_ghost) ++b4_gdp_par_ghost_calls_;
+                    if (sa_par_ptr != nullptr) ++b4_gdp_par_spectral_calls_;
+                }
             }
             if (!par_dispatched) {
+                ++b4_gdp_par_fallbacks_;
                 BatchGdpDeltaOut layer_delta{};
                 const BatchGdpDeltaOut* delta_ptr = nullptr;
                 if (has_bd) {

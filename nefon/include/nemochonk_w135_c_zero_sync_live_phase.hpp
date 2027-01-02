@@ -58,6 +58,10 @@ enum class LoraBatchActive : int {
     AlwaysFalse = 1,  // no active slot-2 adapter (active_runtime_lora_idx_ == 0)
     GateAllTrue = 2,  // single adapter, LoRAPhaseGate::All -> mask & 0x7 != 0 for any row
     Ambiguous = 3,    // single adapter gated ThinkOnly / AnswerOnly -> depends on draft rows
+    // Wave-136-E: root row (pending token, known on host before draft sync) already satisfies the
+    // gated phase, so lora_batch_active_ is guaranteed true regardless of draft tokens (the host
+    // loop ORs all rows including row 0). Deterministic-true; bit-identical to legacy.
+    RootRowGuaranteedActive = 4,
 };
 
 [[nodiscard]] inline const char* lora_batch_active_name(LoraBatchActive d) noexcept {
@@ -66,6 +70,7 @@ enum class LoraBatchActive : int {
         case LoraBatchActive::AlwaysFalse: return "always_false";
         case LoraBatchActive::GateAllTrue: return "gate_all_true";
         case LoraBatchActive::Ambiguous: return "ambiguous";
+        case LoraBatchActive::RootRowGuaranteedActive: return "root_row_guaranteed_active";
     }
     return "unknown";
 }
@@ -77,6 +82,28 @@ enum class LoraBatchActive : int {
     if (per_row_active) return LoraBatchActive::AlwaysTrue;
     if (!slot2_active) return LoraBatchActive::AlwaysFalse;
     return phase_gate == 0 ? LoraBatchActive::GateAllTrue : LoraBatchActive::Ambiguous;
+}
+
+[[nodiscard]] constexpr bool lora_batch_active_is_ambiguous(LoraBatchActive d) noexcept {
+    return d == LoraBatchActive::Ambiguous;
+}
+
+[[nodiscard]] constexpr bool lora_batch_active_deterministic_value(LoraBatchActive d) noexcept {
+    // Only meaningful when !lora_batch_active_is_ambiguous(d).
+    return d == LoraBatchActive::AlwaysTrue || d == LoraBatchActive::GateAllTrue ||
+           d == LoraBatchActive::RootRowGuaranteedActive;
+}
+
+// Refine an Ambiguous classification with root-row evidence. Only the Ambiguous case
+// (single adapter, gated ThinkOnly/AnswerOnly) can be lifted; deterministic cases pass through.
+[[nodiscard]] constexpr LoraBatchActive classify_lora_batch_active_with_root(
+    bool phase_tracking, bool per_row_active, bool slot2_active, int phase_gate,
+    bool root_row_guaranteed_active) noexcept {
+    const LoraBatchActive base = classify_lora_batch_active(phase_tracking, per_row_active, slot2_active, phase_gate);
+    if (base == LoraBatchActive::Ambiguous && root_row_guaranteed_active) {
+        return LoraBatchActive::RootRowGuaranteedActive;
+    }
+    return base;
 }
 
 // ---- marker-driven per-row state transitions -----------------------------------------------------
@@ -112,6 +139,18 @@ W135C_HD inline uint8_t phase_step(uint8_t ph, int64_t tid, const Markers& m) no
         if (tid == m.inst_close) return m.expect_think ? 0u : 2u;
     }
     return ph;
+}
+
+// True when stepping the root (pending) token from phase0 yields a phase that satisfies
+// `phase_gate` (1=ThinkOnly -> phase 1, 2=AnswerOnly -> phase 2). Wave-136-E Case A:
+// if ANY slot's root row already satisfies the gate, lora_batch_active_ is guaranteed
+// true regardless of draft tokens (the host loop ORs all rows including row 0).
+W135C_HD inline bool root_row_satisfies_phase_gate(
+    uint8_t phase0, int64_t pending, const Markers& m, int phase_gate) noexcept {
+    const uint8_t ph = phase_step(phase0, pending, m);
+    if (phase_gate == 1) return ph == 1u;
+    if (phase_gate == 2) return ph == 2u;
+    return false;  // gate 0 (All) is never Ambiguous; unknown gates fail closed
 }
 
 // row_tables[r] predicate: (w132a::resolve_row(desc, phase, gate, tables) != nullptr) with

@@ -394,6 +394,19 @@ void launch_bf16_linear_pair(
     int nt_override = -1,
     const int32_t* d_early_stop = nullptr);
 
+// Wave-136-C (NEFON_B4_GDP_LAUNCH_COLLAPSE): bit-identical full-occupancy dispatch of the
+// launch_bf16_linear_pair M>8 small-N branch (K % 64 == 0, d_early_stop == nullptr, add_to_y == false):
+// dim3(ceil((N0+N1)/8), M) x 64 threads instead of ceil(M/4) x 256. Returns false (nothing launched)
+// when the shape is ineligible; the caller then takes the legacy dispatcher. 0 B extra VRAM.
+bool launch_w136c_bf16_linear_pair_fullocc(
+    const uint16_t* W0_bf16, int N0, float* y0_f32,
+    const uint16_t* W1_bf16, int N1, float* y1_f32,
+    const float* x_f32,
+    int M,
+    int K,
+    cudaStream_t stream,
+    int nt_override = -1);
+
 // Unified dispatcher over MatrixWeight (Q4Sym32, MXFP8, or BF16).
 void launch_linear(
     const MatrixWeight& w,

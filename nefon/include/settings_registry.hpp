@@ -838,6 +838,13 @@ inline const std::vector<Spec>& registry() {
                        "W118-C: per-request [THINK] token safety cap for low/medium/high/max/xhigh; cleanly force-closes [/THINK] when reached (0 disables; any finite think budget > 0 from the request or /api/config takes precedence; default 16384)"),
         detail::mk_int("NEFON_THINK_SAFETY_MAX_TOKENS_PERSISTENT", "32768", 0, 16777216,
                        "W118-C: [THINK] token safety cap for persistent requests (0 disables; default 32768)"),
+        // ---- Wave-136-D: CONTRACT_13 Conformal Joint Think-Stopper (default OFF, 0 B VRAM) ----
+        detail::mk_bool("NEFON_CONFORMAL_THINK_STOP", "0",
+                        "W136-D: opt-in CONTRACT_13 conformal joint think-stopper (joint entropy+draft_accept+SpecSplice repeat ring window; entropy_only is hard-killed). Default 0 = bit-identical legacy think handling"),
+        detail::mk_int("NEFON_CONFORMAL_THINK_FLOOR_NORMAL", "64", 0, 65536,
+                       "W136-D: minimum think tokens before normal-tier conformal stop/ramp may fire (default 64, clamped [0, 65536])"),
+        detail::mk_int("NEFON_CONFORMAL_THINK_FLOOR_HARD", "256", 0, 65536,
+                       "W136-D: minimum think tokens before hard-tier conformal stop/ramp may fire (default 256, clamped [0, 65536]); extreme repeat >=0.70 may bypass floor"),
         // ---- W5-PersistV3: cue-free persistent mode + think-exit telemetry ----
         detail::mk_bool("NEFON_PERSIST_V3", "0",
                         "W5-PersistV3: cue-free persistent mode (zero verification cue tokens injected; deadline, loop guard, flood guard and telemetry stay active; default 0)"),
@@ -2240,6 +2247,10 @@ inline const std::vector<Spec>& registry() {
                         "Wave-111 Track A: when 1 (default), dispatch B=2..4 multi-slot GDP-H3 across dim3(H_V, B) single-launch Full CTAs (96 CTAs @ B=4, 1 CTA/CU) instead of 3 serial kernels reloading 4 slot states inside 24-48 CTAs"),
         detail::mk_bool("NEFON_B4_V4_RO_GHOST", "1",
                         "Wave-111 Track A: when 1 (default), run B=4 V4 m=2,3 GDP passes in exact READ_ONLY_GHOST mode reusing canonical m=1 pre-state and deltas (0 B extra VRAM, kills double-advancing d_v4_gdp_state_ corruption at k_micro=3)"),
+        detail::mk_bool("NEFON_B4_GDP_PARALLEL_SPECTRAL", "0",
+                        "Wave-136-A: when 1 (opt-in, default 0), pass GDP-Spectral-Anchor mask/flag into the B=4 batch-parallel GDP-H3 kernel so anchor recovery is applied on batch/ghost paths when NEFON_GDP_SPECTRAL_ANCHOR is armed (CMP_GDP_MASK live); flag=0 runtime path stays 0-ULP identical. 0 B extra VRAM."),
+        detail::mk_bool("NEFON_B4_GDP_PARALLEL_COMPACT", "0",
+                        "Wave-136-A: when 1 (opt-in, default 0), allow B=4 batch-parallel GDP-H3 dispatch when mixed compaction yields M_hard < B rows (some slots empty). Relaxes the M<B plan guard; the kernel already handles per-slot row_off/n_rows=0. Restores 96-CTA occupancy on compacted ghost m=2/m=3 instead of 24-CTA serial fallback."),
         detail::mk_bool("NEFON_B4_SPECDEPTH", "0",
                         "Wave-111 Track A: when 1 (opt-in), route B=4 V4 verify steps to the Base 1x1 graph (0 B extra VRAM, 0 new graphs) whenever all active non-persistent slots have unanimous easy draft entropy H_min(p0) <= NEFON_B4_SPECDEPTH_H_EASY"),
         detail::mk_float("NEFON_B4_SPECDEPTH_H_EASY", "0.15", 0.0, 2.0,
@@ -2285,6 +2296,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-134-A: opt-in trailing prompt-token window indexed by B4 SpecSplice; default 16384 = W132-B legacy"),
         detail::mk_bool("NEFON_B4_SPECSPLICE_ALLOW_K1", "0",
                         "Wave-134-A: opt-in exact K=1 splice hits when keep_shape preserves M=1; default 0 = W132-B legacy"),
+        detail::mk_bool("NEFON_B4_SPECSPLICE_SKIP_MTP_WITH_EMA", "0",
+                        "Wave-136-B Lever 1 (default OFF): when B4 SpecSplice has a usable hit for every drafting slot and SpecDepth is on with W134-D NoDraft EMA (or SpecDepth is off), skip draft_mtp_batch entirely; 100% TVD=0 (verify unchanged)"),
         detail::mk_bool("NEFON_B4_MTP_RAGGED_K4", "0",
                         "Schedule K=1..4 within 12 drafts and 16 packed rows. Overrides adaptive K3."),
         detail::mk_float("NEFON_B4_MTP_RAGGED_K4_PROB_HI", "0.88", 0.0, 1.0,
@@ -2299,6 +2312,8 @@ inline const std::vector<Spec>& registry() {
                          "Wave-126A: minimum prior-step per-slot draft probability for NEFON_B4_MTP_ADAPTIVE_K3=1 to promote slot b from K=2 to K=3 (default 0.60, clamped [0.0, 1.0])"),
         detail::mk_bool("NEFON_B4_MTP_SPARSE_BATCHED", "0",
                         "Wave-126A: opt-in batched multi-row sparse MTP indexer remap + MQA launch inside draft_mtp_batch (replaces serial per-slot for(sb=0..n_act-1) loops when eligible; fail-closed to legacy loop); default 0 = legacy serial loop"),
+        detail::mk_float("NEFON_B4_MTP_CONF_STOP_TAU", "0.0", 0.0, 0.99,
+                         "Wave-136-B Lever 2 (default OFF): stop B4 MTP drafting after pass-0 when p0 < tau (NaN/Inf fail-closed stop); 0.0 = legacy K=2 path unchanged, 100% TVD=0"),
         // ---- Wave-112 Track A: B=4 450+ agg tok/s + 100K HOT decode fix + Hot-VRAM spill auto-rearm ----
         detail::mk_bool("NEFON_CG_ASS_FORCE_FULL_VRAM", "0",
                         "Wave-112 Track A: when 0 (default), bypass NEFON_CG_ASS_ENABLE on full-VRAM EXL3 B=4 batches where est_round_save==0.00ms (prevents discarding ~21% of drafts and restores fused_router_plan_dispatched across all 28 MoE layers); set 1 to force legacy full-VRAM cg_ass masking"),
@@ -2333,6 +2348,9 @@ inline const std::vector<Spec>& registry() {
                         "Wave-134-B / CONTRACT_09: opt-in B4-ZeroWeight-Think hybrid Exec/AST + MoE-CD branch selector and headroom controller (0 B extra weights; default 0 = OFF)"),
         detail::mk_bool("NEFON_JCGA_EXL3_GUARD", "0",
                         "Wave-134-B / CONTRACT_09: opt-in JCGA-EXL3 dual-guarded suh/svh scale + cold-tier verifier (0 B VRAM, 0 kernel changes; default 0 = OFF)"),
+        // ---- Wave-136-C: B=4 GDP-32L Launch Collapse (default OFF, bit-identical legacy) ----
+        detail::mk_bool("NEFON_B4_GDP_LAUNCH_COLLAPSE", "0",
+                        "Wave-136-C: opt-in B=4 GDP decode/verify (d_batch_pkt path, 9<=M<=16) decay+beta BF16 pair GEMV full-occupancy dispatch: the legacy M>8 path runs bf16_linear_direct_small_n_pair_kernel on ceil(M/4)=3 CTAs at M=12 (3.1% of 96 CUs, all 576 KiB of w_decay+w_beta streamed per CTA); with the flag the bit-identical 64-thread w136c_bf16_pair_fullocc_kernel runs dim3(ceil(N_tot/8), M)=144 CTAs (0 B VRAM, 0-ULP per element: same 8-lane FMA chain + same 8-lane shuffle butterfly). Audit [C]: gdp_decode_fused_h3_batch_parallel_kernel already fuses g/beta_sig/z-gate/RMSNorm inline and NEFON_GDP_WO_FUSED_I8 is prefill-only (M>=256), so 0 launches are collapsible around fused_h3 (b4_gdp_launches_saved stays 0, truthfully); default 0 = legacy bit-identical"),
     };
     return reg;
 }

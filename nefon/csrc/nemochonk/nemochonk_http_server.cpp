@@ -13273,6 +13273,13 @@ void NemoChonkHttpServer::run() {
                 const hf::nemochonk::w134c::Telemetry w134ct = engine_.w134c_b4_zero_sync_dv_telemetry();
                 // Wave-135-C: lock-free snapshot for the b4_zero_sync_live_phase_* keys (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE).
                 const hf::nemochonk::w135c::Telemetry w135ct = engine_.w135c_b4_zero_sync_live_phase_telemetry();
+                // Wave-136-C: B=4 GDP launch-collapse audit + decay/beta full-occupancy dispatch.
+                const int w136c_enabled = hf::nemochonk::w136c::stats().enabled.load(std::memory_order_relaxed);
+                const uint64_t w136c_saved = hf::nemochonk::w136c::stats().launches_saved.load(std::memory_order_relaxed);
+                const uint64_t w136c_fullocc = hf::nemochonk::w136c::stats().decay_beta_fullocc_dispatches.load(std::memory_order_relaxed);
+                const uint64_t w136c_ctas_before = hf::nemochonk::w136c::stats().decay_beta_fullocc_ctas_before.load(std::memory_order_relaxed);
+                const uint64_t w136c_ctas_after = hf::nemochonk::w136c::stats().decay_beta_fullocc_ctas_after.load(std::memory_order_relaxed);
+                const uint64_t w136c_fallbacks = hf::nemochonk::w136c::stats().ineligible_fallbacks.load(std::memory_order_relaxed);
                 return {
                     {"enabled", engine_.batch_hugepage_and_unlock() || batch_hugepage_and_unlock_enabled_},
                     {"b4_per_row_lora_enabled", engine_.per_row_lora_enabled()},
@@ -13299,10 +13306,25 @@ void NemoChonkHttpServer::run() {
                     {"b4_zero_sync_dv_steps", w134ct.steps},
                     {"b4_zero_sync_dv_fallbacks", w134ct.fallbacks},
                     {"b4_zero_sync_dv_syncs_saved", w134ct.syncs_saved},
+                    {"b4_zero_sync_dv_reject_hist", [&]() {
+                        nlohmann::json h = nlohmann::json::object();
+                        for (int i = 0; i < hf::nemochonk::w134c::kIneligibleCount; ++i) {
+                            h[hf::nemochonk::w134c::ineligible_name(
+                                static_cast<hf::nemochonk::w134c::Ineligible>(i))] = w134ct.reject_counts[i];
+                        }
+                        return h;
+                    }()},
                     // Wave-135-C: Full-Live Zero-Sync (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE, default OFF).
                     {"b4_zero_sync_live_phase_enabled", w135ct.enabled},
                     {"b4_zero_sync_live_phase_steps", w135ct.steps},
                     {"b4_zero_sync_splice_merged_slots", w135ct.splice_merged_slots},
+                    // Wave-136-C: B=4 GDP launch-collapse audit + M=9..16 decay/beta 144-CTA fullocc (0-ULP).
+                    {"b4_gdp_launch_collapse_enabled", w136c_enabled},
+                    {"b4_gdp_launches_saved", w136c_saved},
+                    {"b4_gdp_decay_beta_fullocc_dispatches", w136c_fullocc},
+                    {"b4_gdp_decay_beta_fullocc_ctas_before", w136c_ctas_before},
+                    {"b4_gdp_decay_beta_fullocc_ctas_after", w136c_ctas_after},
+                    {"b4_gdp_launch_collapse_fallbacks", w136c_fallbacks},
                     {"b4_solo_starvation_yields", b4_solo_starvation_yields()},
                     {"max_slot_tokens_cfg", engine_.batch_max_slot_tokens()},
                     {"effective_slot_cap", engine_hetero_slot_cap(engine_, effective_max_ctx())},
@@ -13386,6 +13408,12 @@ void NemoChonkHttpServer::run() {
                     {"b4_specdepth_enabled", engine_.b4_specdepth_enabled()},
                     {"b4_specdepth_steps_base", engine_.b4_specdepth_steps_base()},
                     {"b4_specdepth_steps_v4", engine_.b4_specdepth_steps_v4()},
+                    // Wave-136-A: GDP batch-parallel dispatch counters (host-side, no GPU atomics).
+                    {"b4_gdp_par_spectral_calls", engine_.b4_gdp_par_spectral_calls()},
+                    {"b4_gdp_par_ghost_calls", engine_.b4_gdp_par_ghost_calls()},
+                    {"b4_gdp_par_fallbacks", engine_.b4_gdp_par_fallbacks()},
+                    {"b4_gdp_par_spectral_enabled", hf::nemochonk::w111::b4_gdp_parallel_spectral_enabled()},
+                    {"b4_gdp_par_compact_enabled", hf::nemochonk::w111::b4_gdp_parallel_compact_enabled()},
                     {"specdepth_longctx_bypass_pos", hf::nemochonk::w111::specdepth_longctx_bypass_pos()},
                     {"specdepth_longctx_bypass_rounds", hf::nemochonk::w111::specdepth_longctx_bypass_rounds().load(std::memory_order_relaxed)},
                     // Wave-115 P1: calibration telemetry (reject precedence + worst-slot H_min histogram).
@@ -13450,6 +13478,12 @@ void NemoChonkHttpServer::run() {
                     {"b4_mtp_sparse_batched_enabled", engine_.b4_mtp_sparse_batched_enabled()},
                     {"b4_mtp_sparse_batched_calls", engine_.b4_mtp_sparse_batched_calls()},
                     {"b4_mtp_sparse_batched_fallbacks", engine_.b4_mtp_sparse_batched_fallbacks()},
+                    // Wave-136-B: MTP conf-stop (default OFF) + SpecSplice/EMA full-skip lever.
+                    {"b4_mtp_conf_stop_enabled", engine_.b4_mtp_conf_stop_enabled()},
+                    {"b4_mtp_conf_stop_tau", engine_.b4_mtp_conf_stop_tau()},
+                    {"b4_mtp_conf_stop_slots", engine_.b4_mtp_conf_stop_slots()},
+                    {"b4_mtp_conf_stop_full_pass_skips", engine_.b4_mtp_conf_stop_full_pass_skips()},
+                    {"b4_specsplice_skip_mtp_with_ema", b4_splice::skip_mtp_with_ema_enabled()},
                     // Wave-129A: Elastic XTX GDDR6 VRAM Index Pool + MTP-1L-only Top-K Tau/MinK telemetry.
                     {"b4_vram_idx_pool_enabled", engine_.w129a_b4_vram_idx_pool_active()},
                     {"b4_vram_idx_pool_slot_cap", engine_.w129a_b4_vram_idx_slot_cap()},
@@ -13632,6 +13666,13 @@ void NemoChonkHttpServer::run() {
                 {"mtp_splices", specsplice_mtp_splices_.load(std::memory_order_relaxed)},
                 {"anchor_hits", specsplice_anchor_hits_.load(std::memory_order_relaxed)},
                 {"clamped", specsplice_clamped_.load(std::memory_order_relaxed)}
+            }},
+            {"conformal_think_stop", {
+                {"enabled", specsplice_k12::parse_bool_env(hf::env::get("NEFON_CONFORMAL_THINK_STOP"))},
+                {"conformal_think_stop_enabled", specsplice_k12::parse_bool_env(hf::env::get("NEFON_CONFORMAL_THINK_STOP"))},
+                {"conformal_think_stop_ramps", hf::nemochonk::w136d::telemetry().ramps.load(std::memory_order_relaxed)},
+                {"conformal_think_stop_loop_catches", hf::nemochonk::w136d::telemetry().loop_catches.load(std::memory_order_relaxed)},
+                {"conformal_think_stop_convergences", hf::nemochonk::w136d::telemetry().convergences.load(std::memory_order_relaxed)}
             }},
             {"mswf_xuc", [&]() -> nlohmann::json {
                 const uint64_t steps = mswf_steps_.load(std::memory_order_relaxed);

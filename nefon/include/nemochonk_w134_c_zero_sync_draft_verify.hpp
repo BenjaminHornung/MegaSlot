@@ -117,6 +117,7 @@ enum class Ineligible : int {
     // (= W134-C never sets it, bit-identical).
     LoraBatchActiveAmbiguous,
 };
+inline constexpr int kIneligibleCount = static_cast<int>(Ineligible::LoraBatchActiveAmbiguous) + 1;
 
 [[nodiscard]] inline const char* ineligible_name(Ineligible r) noexcept {
     switch (r) {
@@ -224,6 +225,8 @@ struct Telemetry {
     uint64_t steps = 0;        // steps that took the zero-sync path (one Draft sync skipped each)
     uint64_t fallbacks = 0;    // flag ON but ineligible -> legacy 2-sync path
     uint64_t syncs_saved = 0;  // == steps (kept as a separate counter for the /api/stats contract)
+    // Wave-136-E: per-reason fallback histogram (indexed by Ineligible). 0 B VRAM.
+    uint64_t reject_counts[kIneligibleCount] = {};
 };
 
 } // namespace hf::nemochonk::w134c

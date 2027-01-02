@@ -1995,6 +1995,20 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w111_a_b4_400_turbo_cpu COMMAND test_w111_a_b4_400_turbo_cpu)
 
+    # CPU-only: Wave-136-A GDP-32L batch-parallel occupancy / spectral-anchor / compact-ghost audit+patch.
+    add_executable(test_w136_a_gdp_parallel_turbo_cpu tests/test_w136_a_gdp_parallel_turbo_cpu.cpp)
+    target_include_directories(test_w136_a_gdp_parallel_turbo_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w136_a_gdp_parallel_turbo_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w136_a_gdp_parallel_turbo_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w136_a_gdp_parallel_turbo_cpu PRIVATE hip::host pthread)
+    else()
+        target_link_libraries(test_w136_a_gdp_parallel_turbo_cpu PRIVATE CUDA::cudart pthread)
+    endif()
+    add_test(NAME test_w136_a_gdp_parallel_turbo_cpu COMMAND test_w136_a_gdp_parallel_turbo_cpu)
+
     # CPU-only: Wave-112 Track A B=4 450+ agg tok/s, idle LoRA transitions, 100K HOT decode fix,
     # and >131K spill Hot-VRAM auto-rearm (0 HTTP 500s).
     add_executable(test_w112_a_b4_450_and_100k_cpu tests/test_w112_a_b4_450_and_100k_cpu.cpp)
@@ -2803,6 +2817,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w106_t4_lora_pageable_cpu COMMAND test_w106_t4_lora_pageable_cpu)
 
+    # CPU-only: Wave-136-D CONTRACT_13 conformal joint think-stopper (0 B VRAM).
+    add_executable(test_w136_d_conformal_think_stopper_cpu tests/test_w136_d_conformal_think_stopper_cpu.cpp)
+    target_include_directories(test_w136_d_conformal_think_stopper_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w136_d_conformal_think_stopper_cpu COMMAND test_w136_d_conformal_think_stopper_cpu)
+
     # CPU-only: Wave-106 Track 6 (persistent-mode [TOOL_CALLS] 1-token peek).
     add_executable(test_w106_t6_persistent_tool_peek_cpu tests/test_w106_t6_persistent_tool_peek_cpu.cpp)
     target_link_libraries(test_w106_t6_persistent_tool_peek_cpu PRIVATE nefon_core Threads::Threads)
@@ -3333,6 +3354,42 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w135_c_zero_sync_live_phase_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w135_c_zero_sync_live_phase_cpu COMMAND test_w135_c_zero_sync_live_phase_cpu)
+
+        # Wave-136-E: Live Zero-Sync LoraBatchActive Case-A unlock + reject-reason histogram.
+        # Proves root-row-guaranteed-active is bit-identical to legacy lora_batch_active_ (20k random
+        # homogeneous AnswerOnly/ThinkOnly states, 0 mismatches) and that reject histogram counts every
+        # ineligible reason accurately. 0% GPU.
+        add_executable(test_w136_e_zero_sync_unlock_cpu tests/test_w136_e_zero_sync_unlock_cpu.cpp)
+        target_include_directories(test_w136_e_zero_sync_unlock_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w136_e_zero_sync_unlock_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w136_e_zero_sync_unlock_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w136_e_zero_sync_unlock_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w136_e_zero_sync_unlock_cpu COMMAND test_w136_e_zero_sync_unlock_cpu)
+
+        # Wave-136-B: B4 MTP Draft Turbo (conf-stop pass-2 skip + SpecSplice/EMA full-skip, 100% TVD=0).
+        add_executable(test_w136_b_mtp_turbo_cpu tests/test_w136_b_mtp_turbo_cpu.cpp)
+        target_include_directories(test_w136_b_mtp_turbo_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w136_b_mtp_turbo_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w136_b_mtp_turbo_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w136_b_mtp_turbo_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w136_b_mtp_turbo_cpu COMMAND test_w136_b_mtp_turbo_cpu)
+
+        # Wave-136-C: B=4 GDP-32L Launch Collapse audit + M=9..16 decay/beta 144-CTA fullocc (0-ULP).
+        add_executable(test_w136_c_gdp_launch_collapse_cpu tests/test_w136_c_gdp_launch_collapse_cpu.cpp)
+        target_include_directories(test_w136_c_gdp_launch_collapse_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w136_c_gdp_launch_collapse_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w136_c_gdp_launch_collapse_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w136_c_gdp_launch_collapse_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w136_c_gdp_launch_collapse_cpu COMMAND test_w136_c_gdp_launch_collapse_cpu)
 
         add_executable(test_w131_b_graphcap_solo_starvation_cpu
             tests/test_w131_b_graphcap_solo_starvation_cpu.cpp)

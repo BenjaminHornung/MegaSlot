@@ -77,6 +77,9 @@ struct alignas(256) BatchMtpDraftCtrl {
     float   out_draft_probs[kBatchMtpMaxSlots][4];
     int32_t dig_cap, dig_sink;
     int32_t dig_pos[kBatchMtpMaxSlots]; // absolute position, even after row_lens saturates
+    // Wave-136-B Lever 2 (default OFF): per-round conf-stop counters (device-filled, host-read after D2H).
+    int32_t conf_stop_slots;  // slots stopped at K=1 because p0 < tau (step-0 only)
+    int32_t conf_stop_full;   // 1 when ALL active slots conf-stopped at step 0
 
     __host__ __device__ void set_dig_row(int b, int pos, bool stopped) noexcept {
         dig_pos[b] = pos;
@@ -192,7 +195,8 @@ void launch_batch_mtp_draft_step_advance_and_gate(
     float spec_chain2,
     bool spec_always_d0,
     cudaStream_t stream,
-    bool advance_row_last_pos = false);
+    bool advance_row_last_pos = false,
+    float conf_stop_tau = 0.0f);          // W136-B Lever 2 (default OFF): stop at step 0 when p0 < tau
 
 // Leading accepted drafts per slot. Exactly one of d_argmax / d_sample_out is non-null.
 // Slot b owns rows [row_off[b], row_off[b] + slot_dk[b]]; row r verifies d_token_ids[r + 1].
@@ -889,7 +893,8 @@ bool launch_gdp_decode_fused_h3_batch_parallel(
     size_t pre_conv_slot_stride = 0,
     size_t pre_ssm_slot_stride = 0,
     const BatchGdpDeltaOut* v4_m0_delta = nullptr,
-    const int32_t* d_early_stop = nullptr);
+    const int32_t* d_early_stop = nullptr,
+    const GdpSpectralAnchorArgs* spectral_anchor = nullptr);
 
 // Wave-58 / Opus #16/#17/#18 / W59D / W65B: strictly read-only R=3..8 Householder ghost readout (M = 1..8).
 // W65B P0 fix (true base_state_ghost):

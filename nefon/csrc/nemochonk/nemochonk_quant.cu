@@ -1,5 +1,6 @@
 #include "nemochonk_quant.cuh"
 #include "nemochonk_w111_b4_turbo.hpp"
+#include "nemochonk_w136_c_gdp_launch_collapse.hpp"
 #include "env_compat.hpp"
 #include "graph_any_order.hpp"
 #include "nemochonk_q4_trunk.cuh"
@@ -3800,6 +3801,114 @@ void launch_bf16_linear_direct_small_n(
     if (use_nt) dispatch.template operator()<true>();
     else        dispatch.template operator()<false>();
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// ---- Wave-136-C (NEFON_B4_GDP_LAUNCH_COLLAPSE): full-occupancy M=9..16 small-N BF16 pair GEMV ---------
+// BIT-IDENTICAL twin of bf16_linear_direct_small_n_pair_kernel<NT, BM=4, NTILE> for the launch_bf16_linear_pair
+// M>8 small-N branch (K % 64 == 0, no k_rem tail). The legacy kernel decomposes the grid over M only
+// (ceil(M/4) CTAs at 256 threads: 3 CTAs at M=12 = 3.1% of 96 CUs, every CTA streaming all N0+N1 weight
+// rows). Per output element y[m][g_row] its arithmetic is a pure function of (w_row[g_row], x_row[m]):
+//   8 k_lanes (k_off = k_lane*8) each:  per 64-k tile  s = fmaf(w0,x0, w1*x1); s = fmaf(w2,x2,s); ...;
+//   s = fmaf(w7,x7,s);  acc += s  (plain FP32 add)  ->  8-lane __shfl_down_sync butterfly
+//   v0 = ((a0+a4) + (a2+a6)) + ((a1+a5) + (a3+a7))  written by k_lane 0.
+// None of that depends on BM, NTILE or the CTA id. This kernel keeps the SAME 8-lane group (row_loc = tid>>3,
+// k_lane = tid&7, 64 threads = 8 groups/CTA), BM = 1 (m = blockIdx.y) and g_row = blockIdx.x*8 + row_loc,
+// reading x[m][k0+k_off .. +7] directly (the legacy smem staging is a pure copy of the same floats).
+// Every output float is therefore bit-for-bit identical to the legacy kernel (0-ULP), on a
+// dim3(ceil(N_tot/8), M) grid = 144 CTAs at M=12, N_tot=96 (GDP w_decay N0=24 + w_beta N1=72, K=3072).
+// Reference oracle: nemochonk_w136_c_gdp_launch_collapse.hpp (ref_lane_dot / ref_lane_butterfly).
+template <bool NT>
+__global__ __launch_bounds__(64)
+void w136c_bf16_pair_fullocc_kernel(
+    const uint16_t* __restrict__ W0_bf16, int N0, float* __restrict__ y0_f32,
+    const uint16_t* __restrict__ W1_bf16, int N1, float* __restrict__ y1_f32,
+    const float* __restrict__ x_f32,
+    int M,
+    int K)
+{
+    const int m = blockIdx.y;
+    const int n_tot = N0 + N1;
+    const int tid = threadIdx.x;
+    const int row_loc = tid >> 3;   // 0..7
+    const int k_lane  = tid & 7;    // 0..7
+    const int g_row = static_cast<int>(blockIdx.x) * 8 + row_loc;
+    if (m >= M || g_row >= n_tot || N1 <= 0 || N0 <= 0) return;
+    const bool is_w1 = (g_row >= N0);
+    const int row = is_w1 ? (g_row - N0) : g_row;
+    const int N_cur = is_w1 ? N1 : N0;
+    const uint16_t* W_cur = is_w1 ? W1_bf16 : W0_bf16;
+    float* y_cur = is_w1 ? y1_f32 : y0_f32;
+    const int k_off = k_lane << 3;
+    const uint4* w_row8 = reinterpret_cast<const uint4*>(W_cur + size_t(row) * size_t(K));
+    const float* x_row = x_f32 + size_t(m) * size_t(K);
+
+    float acc = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        const uint4 w_vec = ld_weight<NT>(w_row8 + (k0 >> 3) + k_lane);
+        const float w0 = __uint_as_float(w_vec.x << 16);
+        const float w1 = __uint_as_float(w_vec.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float(w_vec.y << 16);
+        const float w3 = __uint_as_float(w_vec.y & 0xFFFF0000u);
+        const float w4 = __uint_as_float(w_vec.z << 16);
+        const float w5 = __uint_as_float(w_vec.z & 0xFFFF0000u);
+        const float w6 = __uint_as_float(w_vec.w << 16);
+        const float w7 = __uint_as_float(w_vec.w & 0xFFFF0000u);
+        const float4 xa = *reinterpret_cast<const float4*>(x_row + k0 + k_off);
+        const float4 xb = *reinterpret_cast<const float4*>(x_row + k0 + k_off + 4);
+        float s = fmaf(w0, xa.x, w1 * xa.y);
+        s = fmaf(w2, xa.z, s);
+        s = fmaf(w3, xa.w, s);
+        s = fmaf(w4, xb.x, s);
+        s = fmaf(w5, xb.y, s);
+        s = fmaf(w6, xb.z, s);
+        s = fmaf(w7, xb.w, s);
+        acc += s;
+    }
+    float v = acc;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    if (k_lane == 0) {
+        y_cur[size_t(m) * size_t(N_cur) + size_t(row)] = v;
+    }
+}
+
+// Returns false (nothing launched) when ineligible; the caller then takes the legacy dispatcher.
+bool launch_w136c_bf16_linear_pair_fullocc(
+    const uint16_t* W0_bf16, int N0, float* y0_f32,
+    const uint16_t* W1_bf16, int N1, float* y1_f32,
+    const float* x_f32,
+    int M,
+    int K,
+    cudaStream_t stream,
+    int nt_override)
+{
+    hf::nemochonk::w136c::FulloccEligibilityInput in{};
+    in.flag_on = 1;
+    in.has_batch_pkt = 1;
+    in.M = M;
+    in.N0 = N0;
+    in.N1 = N1;
+    in.K = K;
+    in.early_stop_nonnull = 0;
+    in.w0 = reinterpret_cast<uintptr_t>(W0_bf16);
+    in.w1 = reinterpret_cast<uintptr_t>(W1_bf16);
+    in.x = reinterpret_cast<uintptr_t>(x_f32);
+    in.add_to_y = 0;
+    const auto d = hf::nemochonk::w136c::evaluate_fullocc(in);
+    if (!d.eligible || y0_f32 == nullptr || y1_f32 == nullptr) return false;
+    const dim3 grid(static_cast<unsigned>(d.grid_x), static_cast<unsigned>(d.grid_y));
+    constexpr int kThreads = hf::nemochonk::w136c::kFulloccThreads;
+    if (nefon_nontemporal_weight_loads(M, nt_override)) {
+        w136c_bf16_pair_fullocc_kernel<true><<<grid, kThreads, 0, stream>>>(
+            W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K);
+    } else {
+        w136c_bf16_pair_fullocc_kernel<false><<<grid, kThreads, 0, stream>>>(
+            W0_bf16, N0, y0_f32, W1_bf16, N1, y1_f32, x_f32, M, K);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
 }
 
 void launch_bf16_linear_pair_direct_small_n(
