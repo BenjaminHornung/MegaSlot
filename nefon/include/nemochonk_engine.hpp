@@ -24,6 +24,7 @@
 #include "nemochonk_w138_f_graph_mem_healer.hpp"       // Wave-138-F: graph-pool trim/reset self-healer (pure C++20)
 #include "nemochonk_w142_a_elastic12_draft.hpp"        // Wave-145-A: canonical-sort gate + key tracker (pure C++20)
 #include "nemochonk_w143_e_b4_aql2_zero_exec.hpp"      // Wave-145-A: zero-exec plan validator (pure C++20)
+#include "nemochonk_w153_a_aql2_verify_zeroexec_and_hybmin8.hpp" // Wave-153-A: BatchVerify zero-exec FSM + hybrid_min planner
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_lora_zero_qkv_hotswap.hpp"
@@ -347,7 +348,7 @@ namespace aql_wire {
 using aql_replay::AqlReplayMode;
 using aql_replay::PciBdf;
 
-enum class Kind : uint8_t { Verify = 0, M1 = 1, MacroR2 = 2, Draft = 3, BatchDecode = 4, Count = 5 };
+enum class Kind : uint8_t { Verify = 0, M1 = 1, MacroR2 = 2, Draft = 3, BatchDecode = 4, BatchVerify = 5, Count = 6 };
 
 inline constexpr const char* kind_name(Kind k) noexcept {
     switch (k) {
@@ -356,6 +357,7 @@ inline constexpr const char* kind_name(Kind k) noexcept {
         case Kind::MacroR2: return "verify_macro_r2";
         case Kind::Draft: return "draft_mtp";
         case Kind::BatchDecode: return "batch_decode";
+        case Kind::BatchVerify: return "batch_verify";
         default: return "?";
     }
 }
@@ -365,9 +367,9 @@ inline constexpr AqlReplayMode clamp_mode(int env) noexcept {
     return (env >= 1 && env <= 3) ? static_cast<AqlReplayMode>(env) : AqlReplayMode::Off;
 }
 
-// Draft and BatchDecode graphs take 1-Queue Tier-2 when Tier-3 is requested (0 cross-queue sync tax).
+// Draft, BatchDecode, and BatchVerify graphs take 1-Queue Tier-2 when Tier-3 is requested (0 cross-queue sync tax).
 inline constexpr AqlReplayMode mode_for(Kind k, AqlReplayMode m) noexcept {
-    return (k == Kind::Draft || k == Kind::BatchDecode)
+    return (k == Kind::Draft || k == Kind::BatchDecode || k == Kind::BatchVerify)
                ? (m == AqlReplayMode::Tier3DualQueue ? AqlReplayMode::Tier2Coalesced : m)
                : m;
 }
@@ -390,6 +392,7 @@ struct Policy {
     AqlReplayMode mode = AqlReplayMode::Off;
     bool mtp_draft = false;
     bool batch_decode = false;      // Wave-81 opt-in NEFON_AQL_BATCH_DECODE (default false)
+    bool batch_verify_zero_exec = false; // Wave-153-A opt-in NEFON_B4_AQL2_VERIFY_ZERO_EXEC (default false)
     bool zerosync_bridge = false;   // Wave-81 opt-in NEFON_AQL_ZEROSYNC_BRIDGE (default false)
     bool shared_queue_pool = false; // Wave-81 opt-in NEFON_AQL_SHARED_QUEUE_POOL (default false)
     bool adaptive_wait = false;     // Wave-81 opt-in NEFON_AQL_ADAPTIVE_WAIT (default false)
@@ -402,12 +405,13 @@ struct Policy {
     constexpr bool want_build(Kind k) const noexcept {
         if (mode == AqlReplayMode::Off || disabled ||
             (k != Kind::Draft && k != Kind::Verify && k != Kind::M1 &&
-             k != Kind::MacroR2 && k != Kind::BatchDecode)) {
+             k != Kind::MacroR2 && k != Kind::BatchDecode && k != Kind::BatchVerify)) {
             return false;
         }
         if ((kind_disabled >> static_cast<uint8_t>(k)) & 1u) return false;
         if (k == Kind::Draft) return mtp_draft;
         if (k == Kind::BatchDecode) return batch_decode;
+        if (k == Kind::BatchVerify) return batch_verify_zero_exec;
         return true;
     }
     constexpr AqlReplayMode build_mode(Kind k) const noexcept { return mode_for(k, mode); }
@@ -3168,6 +3172,14 @@ public:
         // Packed w143e::PlanReject (low byte) | policy-reject flag (bit 8). "none" when 0.
         uint32_t b4_aql2_zero_exec_reject_code() const noexcept { return b4_aql2_zero_exec_reject_reason_.load(std::memory_order_relaxed); }
         const char* b4_aql2_zero_exec_reject_reason() const noexcept;
+        // ---- Wave-153-A Pillar 1 telemetry (batch_verify_graph_cache_ AQL-2 Zero-Exec) ----
+        bool b4_aql2_verify_zero_exec_enabled() const noexcept { return b4_aql2_verify_zero_exec_enabled_; }
+        uint64_t b4_aql2_verify_zero_exec_captures() const noexcept { return b4_aql2_verify_zero_exec_stats_.captures.load(std::memory_order_relaxed); }
+        uint64_t b4_aql2_verify_zero_exec_replays() const noexcept { return b4_aql2_verify_zero_exec_stats_.replays.load(std::memory_order_relaxed); }
+        uint64_t b4_aql2_verify_zero_exec_execs_freed() const noexcept { return b4_aql2_verify_zero_exec_stats_.execs_freed.load(std::memory_order_relaxed); }
+        uint64_t b4_aql2_verify_zero_exec_fallbacks() const noexcept { return b4_aql2_verify_zero_exec_stats_.fallbacks.load(std::memory_order_relaxed); }
+        uint64_t b4_aql2_verify_zero_exec_evictions() const noexcept { return b4_aql2_verify_zero_exec_stats_.evictions.load(std::memory_order_relaxed); }
+        uint32_t b4_aql2_verify_zero_exec_reject_code() const noexcept { return b4_aql2_verify_zero_exec_reject_reason_.load(std::memory_order_relaxed); }
         bool b4_elastic12_canonical_sort_active() const noexcept { return b4_elastic12_canonical_sort_enabled_; }
         uint64_t b4_elastic12_kmin1_enforced() const noexcept { return b4_elastic12_kmin1_enforced_.load(std::memory_order_relaxed); }
         uint64_t b4_elastic12_canonical_collapses() const noexcept { return b4_elastic12_canonical_collapses_.load(std::memory_order_relaxed); }
@@ -3858,6 +3870,10 @@ private:
         BatchVerifyGraphKey key{};
         uint64_t last_use = 0;
         uint64_t stash_gathers = 0, stash_reuses = 0, stash_bytes = 0;
+        // Wave-153-A Pillar 1: AQL-2 Zero-Exec slot mirroring BatchGraphEntry.
+        aql_wire::Slot<AqlSession> aql;
+        [[nodiscard]] bool is_live() const noexcept { return aql.want_replay() || exec != nullptr; }
+        [[nodiscard]] bool is_zero_exec() const noexcept { return aql.want_replay() && exec == nullptr; }
     };
 
     struct EngineStreamIndexState {
@@ -6704,6 +6720,9 @@ private:
                           bool caller_needs_v4_memset = true,
                           bool caller_needs_d2h = true,
                           bool* eager_fallback = nullptr);
+    // Wave-153-A Pillar 1: dedicated synchronous BatchVerify AQL-2 replay helper (0 RAW/WAW hazard).
+    bool launch_batch_verify_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGraphExec_t exec,
+                                       bool* out_eager_rerun = nullptr);
 
     // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs (with fixed-size LRU caches)
     bool use_m1_graphs_ = false;
@@ -6876,6 +6895,10 @@ private:
         std::atomic<uint64_t> b4_aql2_zero_exec_instantiates_skipped_{0}; // == captures (explicit for /api/stats)
         std::atomic<uint32_t> b4_aql2_zero_exec_reject_reason_{0}; // w143e::PlanReject | policy reject (<<8) ; 0 = none
         std::atomic<uint64_t> b4_aql2_zero_exec_evictions_{0};  // zero-exec slots released by destroy/heal paths
+        // ---- Wave-153-A Pillar 1: batch_verify_graph_cache_ AQL-2 Zero-Exec state ----
+        bool b4_aql2_verify_zero_exec_enabled_ = false;
+        hf::nemochonk::w153a::VerifyZeroExecStats b4_aql2_verify_zero_exec_stats_{};
+        std::atomic<uint32_t> b4_aql2_verify_zero_exec_reject_reason_{0};
         // ---- Wave-145-A Pillar 2: W144-B canonical sorted Elastic-12 keys (NEFON_B4_ELASTIC12_CANONICAL_SORT) ----
         bool b4_elastic12_canonical_sort_enabled_ = false;
         std::atomic<uint64_t> b4_elastic12_kmin1_enforced_{0};  // plans changed by the k_min=1 fairness floor

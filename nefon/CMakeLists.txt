@@ -4300,6 +4300,53 @@ if(BUILD_TESTING)
     target_link_options(test_w153_e_block_verify_tool_copy_follow_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w153_e_block_verify_tool_copy_follow_cpu COMMAND test_w153_e_block_verify_tool_copy_follow_cpu)
 
+    # CPU-only: Wave-153-A AQL-2 Zero-Exec on batch_verify_graph_cache_ + live NEFON_MOE_GLOBAL_COLD_MIN_PER_LAYER wiring.
+    add_executable(test_w153_a_aql2_verify_zeroexec_and_hybmin8_cpu tests/test_w153_a_aql2_verify_zeroexec_and_hybmin8_cpu.cpp)
+    target_include_directories(test_w153_a_aql2_verify_zeroexec_and_hybmin8_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w153_a_aql2_verify_zeroexec_and_hybmin8_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w153_a_aql2_verify_zeroexec_and_hybmin8_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w153_a_aql2_verify_zeroexec_and_hybmin8_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w153_a_aql2_verify_zeroexec_and_hybmin8_cpu COMMAND test_w153_a_aql2_verify_zeroexec_and_hybmin8_cpu)
+
+    # CPU-only: Wave-153-B (N113-H252B/H260B/H258A) Dual-Sink Ruiz FP16 Anchors + OCuLink ALP_RD 0-ULP Scales & M-Step Coalescer.
+    add_executable(test_w153_b_dualsink_and_oculink_alprd_cpu tests/test_w153_b_dualsink_and_oculink_alprd_cpu.cpp)
+    target_include_directories(test_w153_b_dualsink_and_oculink_alprd_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(test_w153_b_dualsink_and_oculink_alprd_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w153_b_dualsink_and_oculink_alprd_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w153_b_dualsink_and_oculink_alprd_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w153_b_dualsink_and_oculink_alprd_cpu COMMAND test_w153_b_dualsink_and_oculink_alprd_cpu)
+
+    # CPU-only: Wave-153-C (N113-H250B / N113-H246B / N114-H274) Truncated-c2 Hybrid Roaring + SIEVE_GHOST + AnchorHash (4 KiB) + Seqlock Fenwick BIT (112 KiB).
+    add_executable(test_w153_c_roaring_sieve_anchorhash_fenwick_cpu tests/test_w153_c_roaring_sieve_anchorhash_fenwick_cpu.cpp)
+    target_include_directories(test_w153_c_roaring_sieve_anchorhash_fenwick_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w153_c_roaring_sieve_anchorhash_fenwick_cpu PRIVATE cxx_std_20)
+    target_link_libraries(test_w153_c_roaring_sieve_anchorhash_fenwick_cpu PRIVATE Threads::Threads)
+    target_compile_options(test_w153_c_roaring_sieve_anchorhash_fenwick_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w153_c_roaring_sieve_anchorhash_fenwick_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w153_c_roaring_sieve_anchorhash_fenwick_cpu COMMAND test_w153_c_roaring_sieve_anchorhash_fenwick_cpu)
+
+    # CPU-only: Wave-153-D N113-Z47/Z48/V33/Z52 BBRv1+CoDel + TLSF O(1) + Homa SRPT + 16 MiB Bip Buffer + Moser-Tardos LLL + Wynn epsilon.
+    add_executable(test_w153_d_bbr_codel_tlsf_homa_bip_lll_cpu tests/test_w153_d_bbr_codel_tlsf_homa_bip_lll_cpu.cpp)
+    target_include_directories(test_w153_d_bbr_codel_tlsf_homa_bip_lll_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(test_w153_d_bbr_codel_tlsf_homa_bip_lll_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w153_d_bbr_codel_tlsf_homa_bip_lll_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w153_d_bbr_codel_tlsf_homa_bip_lll_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w153_d_bbr_codel_tlsf_homa_bip_lll_cpu COMMAND test_w153_d_bbr_codel_tlsf_homa_bip_lll_cpu)
+
     # CPU-only: Wave-146-D N102-Z8 Wave32 rANS + N101-H96A Slow-79 Kahan/Fast-689 BLK-INT8 + V20-C1 Whittle B=4 scheduler.
     add_executable(test_w146_d_rans_kahan_whittle_cpu tests/test_w146_d_rans_kahan_whittle_cpu.cpp)
     target_include_directories(test_w146_d_rans_kahan_whittle_cpu PRIVATE

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
 
 namespace hf::nemochonk::w133e {
@@ -30,9 +31,21 @@ namespace hf::nemochonk::w133e {
     return std::clamp(raw, 16, 256);
 }
 
+// Wave-153-A: liveness helper matching w124::entry_is_live so zero-exec entries
+// (exec == nullptr && aql.want_replay()) are accounted for during global-cap eviction
+// without passing nullptr to destroy().
+template <class E>
+[[nodiscard]] constexpr bool verify_entry_is_live(const E& e) noexcept {
+    if constexpr (requires { { e.is_live() } -> std::convertible_to<bool>; }) {
+        return static_cast<bool>(e.is_live());
+    } else {
+        return e.exec != nullptr;
+    }
+}
+
 // Evict one globally least-recently-used spilled verify graph across buckets [1..max_bucket].
-// Only entries with a live exec and key.w123.tier_spilled are candidates. On eviction, calls
-// destroy(exec), clears the entry to a default-constructed value, and returns true.
+// Only entries with a live exec/session and key.w123.tier_spilled are candidates. On eviction, calls
+// destroy(exec) when exec is non-null, clears the entry to a default-constructed value, and returns true.
 // Counters (live/evictions/global_evictions) are owned by the caller.
 template <class CacheByBucket, class Destroy>
 [[nodiscard]] inline bool evict_one_global_lru_spilled_verify_graph(
@@ -43,7 +56,7 @@ template <class CacheByBucket, class Destroy>
     const int hi = std::min<int>(max_bucket, static_cast<int>(cache_by_bucket.size()) - 1);
     for (int b = 1; b <= hi; ++b) {
         for (auto& e : cache_by_bucket[b]) {
-            if (!e.exec || !e.key.w123.tier_spilled) continue;
+            if (!verify_entry_is_live(e) || !e.key.w123.tier_spilled) continue;
             if (!victim || e.last_use < victim_use) {
                 victim = &e;
                 victim_use = e.last_use;
@@ -51,7 +64,7 @@ template <class CacheByBucket, class Destroy>
         }
     }
     if (!victim) return false;
-    destroy(victim->exec);
+    if (victim->exec) destroy(victim->exec);
     *victim = Entry{};
     return true;
 }

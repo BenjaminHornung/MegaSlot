@@ -9,6 +9,7 @@
 #include "nemochonk_prefill_w100_plan.hpp"
 #include "nemochonk_w112_prefill_turbo.hpp"
 #include "nemochonk_w146_c_global_cold_and_l2_lora.hpp"
+#include "nemochonk_w153_a_aql2_verify_zeroexec_and_hybmin8.hpp"
 
 
 namespace hf {
@@ -9516,35 +9517,57 @@ void NemoChonkMoePool::init_exl3(
                         if (parsed > 0) explicit_cold_slots = parsed;
                     }
                     if (inv_ok) {
-                        const auto gsel = nemochonk::w146c::select_global_cold_experts(
-                            hits_orig, trunk_layers, E0, explicit_cold_slots, inv_perm);
-                        if (gsel.ok) {
-                            int skipped_cold = 0;
-                            for (const auto& le : gsel.upload_order_new) {
-                                const int l = le.first;
-                                const int e = le.second;
-                                const size_t flat = size_t(l) * size_t(E0) + size_t(e);
-                                if (explicit_cold_slots > 0 && gsel.is_cold_new[flat] != 0u) {
-                                    auto& ex = layers_[size_t(l)].exl3_experts[size_t(e)];
-                                    ex.in_vram = false;
-                                    layers_[size_t(l)].expert_to_slot[size_t(e)] = -1;
-                                    cold_bytes += ex.vram_bytes;
-                                    ++skipped_cold;
-                                    continue;
+                        // Wave-153-A Pillar 2: live wiring of NEFON_MOE_GLOBAL_COLD_MIN_PER_LAYER (default 0).
+                        // When min_per_layer == 0, stays 100% bit-identical to pure global selector.
+                        const auto gdispatch = nemochonk::w153a::plan_global_cold_dispatch(
+                            hf::env::get(nemochonk::w153a::kEnvGlobalColdMinPerLayer),
+                            trunk_layers, E0, explicit_cold_slots);
+                        if (gdispatch.invalid_requested) {
+                            std::fprintf(stderr,
+                                "[NemoChonkMoE][W153-A] NEFON_MOE_GLOBAL_COLD_MIN_PER_LAYER rejected (%.*s); "
+                                "fail-closed fallback to legacy partial upload\n",
+                                static_cast<int>(gdispatch.reason.size()), gdispatch.reason.data());
+                        } else {
+                            const auto gsel = gdispatch.use_hybrid_min
+                                ? nemochonk::w146c::select_global_cold_experts_hybrid_min(
+                                      hits_orig, trunk_layers, E0, explicit_cold_slots,
+                                      gdispatch.min_per_layer, inv_perm)
+                                : nemochonk::w146c::select_global_cold_experts(
+                                      hits_orig, trunk_layers, E0, explicit_cold_slots, inv_perm);
+                            if (gsel.ok) {
+                                int skipped_cold = 0;
+                                for (const auto& le : gsel.upload_order_new) {
+                                    const int l = le.first;
+                                    const int e = le.second;
+                                    const size_t flat = size_t(l) * size_t(E0) + size_t(e);
+                                    if (explicit_cold_slots > 0 && gsel.is_cold_new[flat] != 0u) {
+                                        auto& ex = layers_[size_t(l)].exl3_experts[size_t(e)];
+                                        ex.in_vram = false;
+                                        layers_[size_t(l)].expert_to_slot[size_t(e)] = -1;
+                                        cold_bytes += ex.vram_bytes;
+                                        ++skipped_cold;
+                                        continue;
+                                    }
+                                    if (!upload_one_expert(l, e)) {
+                                        auto& ex = layers_[size_t(l)].exl3_experts[size_t(e)];
+                                        ex.in_vram = false;
+                                        layers_[size_t(l)].expert_to_slot[size_t(e)] = -1;
+                                        cold_bytes += ex.vram_bytes;
+                                        ++skipped_cold;
+                                    }
                                 }
-                                if (!upload_one_expert(l, e)) {
-                                    auto& ex = layers_[size_t(l)].exl3_experts[size_t(e)];
-                                    ex.in_vram = false;
-                                    layers_[size_t(l)].expert_to_slot[size_t(e)] = -1;
-                                    cold_bytes += ex.vram_bytes;
-                                    ++skipped_cold;
-                                }
+                                std::printf(
+                                    "[NemoChonkMoE][W146-C N98-H70A][W153-A] Global Cold Selector ACTIVE: "
+                                    "L=%d E=%d explicit_cold=%d min_per_layer=%d mode=%s total_cold=%d (0 B extra VRAM, TVD=0)\n",
+                                    trunk_layers, E0, explicit_cold_slots, gdispatch.min_per_layer,
+                                    gdispatch.use_hybrid_min ? "hybrid_min" : "pure_global", skipped_cold);
+                                global_cold_applied = true;
+                            } else {
+                                std::fprintf(stderr,
+                                    "[NemoChonkMoE][W153-A] Global cold selector failed (%s); "
+                                    "fail-closed fallback to legacy partial upload\n",
+                                    gsel.error.c_str());
                             }
-                            std::printf(
-                                "[NemoChonkMoE][W146-C N98-H70A] Global Cold Selector ACTIVE: "
-                                "L=%d E=%d explicit_cold=%d total_cold=%d (0 B extra VRAM, TVD=0)\n",
-                                trunk_layers, E0, explicit_cold_slots, skipped_cold);
-                            global_cold_applied = true;
                         }
                     }
                 }

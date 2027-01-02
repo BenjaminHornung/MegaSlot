@@ -5241,10 +5241,14 @@ void NemoChonkEngine::destroy_batch_graphs() {
     }
     for (auto& per_b : batch_verify_graph_cache_) {
         for (auto& e : per_b) {
-            if (preserve_spilled && e.exec && e.key.w123.tier_spilled) {
+            // Wave-153-A Pillar 1: zero-exec entries are live via e.aql (exec == nullptr).
+            if (preserve_spilled && e.is_live() && e.key.w123.tier_spilled) {
                 continue;
             }
-            if (e.exec && e.key.w123.tier_spilled) --b4_verify_live_;
+            if (e.is_zero_exec()) {
+                b4_aql2_verify_zero_exec_stats_.record_eviction();
+            }
+            if (e.is_live() && e.key.w123.tier_spilled) --b4_verify_live_;
             drop(e);
         }
     }
@@ -10928,6 +10932,19 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     b4_aql2_zero_exec_instantiates_skipped_ = 0;
     b4_aql2_zero_exec_reject_reason_ = 0;
     b4_aql2_zero_exec_evictions_ = 0;
+    // Wave-153-A Pillar 1 (NEFON_B4_AQL2_VERIFY_ZERO_EXEC, default OFF): live AQL-2 Zero-Exec on
+    // batch_verify_graph_cache_. Requires NEFON_AQL_REPLAY>0 + Wave-85 fast preset.
+    b4_aql2_verify_zero_exec_enabled_ = hf::nemochonk::w153a::should_enable_verify_zero_exec(
+        resolve_bool_env(hf::nemochonk::w153a::kEnvVerifyZeroExec, false),
+        aql_.mode != aql_wire::AqlReplayMode::Off,
+        aql_.disabled);
+    if (resolve_bool_env(hf::nemochonk::w153a::kEnvVerifyZeroExec, false) && !b4_aql2_verify_zero_exec_enabled_) {
+        std::fprintf(stderr, "[nemochonk][w153a-verify-zx] NEFON_B4_AQL2_VERIFY_ZERO_EXEC=1 needs NEFON_AQL_REPLAY>0; "
+                             "staying on legacy hipGraphExec_t\n");
+        std::fflush(stderr);
+    }
+    b4_aql2_verify_zero_exec_stats_.reset();
+    b4_aql2_verify_zero_exec_reject_reason_ = 0;
     // Wave-145-A Pillar 2 (NEFON_B4_ELASTIC12_CANONICAL_SORT, default OFF): k_min=1 fairness floor on the live
     // allocate_elastic12 plan + fail-closed canonical graph-key gate (see w142a::canonical_sort_gate [C] audit).
     b4_elastic12_canonical_sort_enabled_ = resolve_bool_env(hf::nemochonk::w144b::kEnvElastic12CanonicalSort, false);
@@ -30256,6 +30273,7 @@ void NemoChonkEngine::init_aql_replay() {
     aql_.vram_kernargs = resolve_bool_env("NEFON_AQL_VRAM_KERNARGS", true);
     aql_.mtp_draft = resolve_bool_env("NEFON_AQL_MTP_DRAFT", aql_wire::mtp_draft_default(aql_.mode));
     aql_.batch_decode = resolve_bool_env("NEFON_AQL_BATCH_DECODE", false);
+    aql_.batch_verify_zero_exec = resolve_bool_env(hf::nemochonk::w153a::kEnvVerifyZeroExec, false);
     aql_.zerosync_bridge = resolve_bool_env("NEFON_AQL_ZEROSYNC_BRIDGE", aql_.fast_preset);
     aql_.shared_queue_pool = resolve_bool_env("NEFON_AQL_SHARED_QUEUE_POOL", aql_.fast_preset);
     aql_.adaptive_wait = resolve_bool_env("NEFON_AQL_ADAPTIVE_WAIT", aql_.fast_preset);
@@ -30689,6 +30707,99 @@ const char* NemoChonkEngine::b4_aql2_zero_exec_reject_reason() const noexcept {
     if ((code & 0x100u) != 0u) return "wave85_fast_preset_required";
     return hf::nemochonk::w143e::plan_reject_name(
         static_cast<hf::nemochonk::w143e::PlanReject>(code & 0xFFu));
+}
+
+bool NemoChonkEngine::launch_batch_verify_graph_aql(aql_wire::Slot<AqlSession>& slot,
+                                                    cudaGraphExec_t exec,
+                                                    bool* out_eager_rerun) {
+    if (out_eager_rerun) *out_eager_rerun = false;
+    aql_last_replay_ms_ = 0.0;
+    if (aql_state_poisoned_) {
+        throw std::runtime_error(
+            "NemoChonkEngine: refusing batch_verify AQL replay on poisoned state after prior SubmittedUnknown");
+    }
+#if NEFON_ENGINE_AQL_REPLAY
+    if (slot.want_replay()) {
+        // Strict sync-drain contract: drain prior HIP stream work (H2D packet/row-param writes) before launch.
+        const bool sync_ok = aql_stream_tracker_.prepare_aql_launch(
+            /*bridge_active=*/false, /*caller_needs_h2d=*/true, /*caller_needs_v4_memset=*/false,
+            [&]() { return cudaStreamSynchronize(stream_) == cudaSuccess; });
+        if (!sync_ok) {
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            aql_stream_tracker_.mark_hip_stream_clean();
+        }
+        std::string err;
+        // Replay with GraphKind::Verify so replay_sync_ex waits synchronously until all verify kernels
+        // complete before emit_select() / D2H slot_accept_counts / D2H logits (0 RAW/WAW hazard!).
+        const auto outcome = slot.session->replay_sync_ex(
+            hf::nemochonk::aql2_w81::GraphKind::Verify,
+            hf::nemochonk::aql_replay::kDefaultWaitTimeoutNs, &err);
+        if (outcome == hf::nemochonk::aql_replay::ReplayOutcome::Completed) {
+            aql_stream_tracker_.complete_aql_launch(/*bridge_active=*/false, /*caller_needs_d2h=*/true);
+            if (exec == nullptr) {
+                b4_aql2_verify_zero_exec_stats_.record_replay();
+            }
+            return true;
+        }
+        if (outcome == hf::nemochonk::aql_replay::ReplayOutcome::NotSubmitted) {
+            std::fprintf(stderr,
+                         "[nemochonk][w153a-verify-zx] pre-submit failure, session dropped: %s\n",
+                         err.c_str());
+            std::fflush(stderr);
+            slot.on_replay(false);
+            b4_aql2_verify_zero_exec_stats_.record_fallback();
+            if (exec == nullptr) {
+                aql_stream_tracker_.mark_hip_stream_dirty();
+                if (out_eager_rerun) {
+                    *out_eager_rerun = true;
+                    return false;
+                }
+                throw std::runtime_error(
+                    "NemoChonkEngine: zero-exec batch_verify AQL slot failed pre-submit with no eager fallback");
+            }
+        } else {
+            // SubmittedUnknown: quarantine session, poison AQL state, invalidate host-side state, abort.
+            aql_state_poisoned_ = true;
+            aql_.on_env_failed();
+            if (aql_bridge_bound_) aql_bridge_quarantined_ = true;
+            if (slot.session) aql_quarantined_sessions_.push_back(std::move(slot.session));
+            aql_stream_tracker_.mark_hip_stream_dirty();
+            kv_native_writes_pending_ = false;
+            idx_native_writes_pending_ = false;
+            std::fill(sid64_host_built_blocks_.begin(), sid64_host_built_blocks_.end(), 0);
+            set_all_sid64_rollback_pending(static_cast<int>(sid64_host_built_blocks_.size()));
+            std::fill(w80_sid64_built_blocks_.begin(), w80_sid64_built_blocks_.end(), 0);
+            std::fill(w80_super_built_slabs_.begin(), w80_super_built_slabs_.end(), 0);
+            mflashkv_gpu_dirty_from_prefill_ = true;
+            kv_mirror_.invalidate();
+            set_cur_pos(0);
+            mtp_kv_pos_ = 0;
+            mtp_kv_logical_pos_ = 0;
+            mtp_kv_valid_begin_ = 0;
+            mtp_row0_valid_pos_ = -1;
+            mtp_row0_valid_tok_ = -1;
+            dsa_index_cache_valid_ = false;
+            last_verify_valid_ = false;
+            prefix_hashed_blocks_ = 0;
+            has_rolling_decode_ckpt_ = false;
+            std::fprintf(stderr,
+                         "[nemochonk][w153a-verify-zx] FATAL SubmittedUnknown (no fallback; quarantined): %s\n",
+                         err.c_str());
+            std::fflush(stderr);
+            throw std::runtime_error(
+                std::string("NemoChonkEngine: batch_verify AQL replay SubmittedUnknown (quarantined): ") + err);
+        }
+    }
+#else
+    (void)slot; (void)out_eager_rerun;
+#endif
+    if (exec == nullptr) {
+        throw std::runtime_error(
+            "NemoChonkEngine: batch_verify zero-exec fall-through with null cudaGraphExec_t");
+    }
+    aql_stream_tracker_.mark_hip_stream_dirty();
+    HF_CUDA_CHECK(cudaGraphLaunch(exec, stream_));
+    return false;
 }
 
 const char* NemoChonkEngine::b4_elastic12_canonical_verdict_name() const noexcept {
@@ -42075,21 +42186,37 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             }
         }
         BatchVerifyGraphKey evicted{};
+        bool evicted_verify_zero_exec = false;
         auto& entry = w124::graph_entry(batch_verify_graph_cache_[B], key, use_graph_cache_,
-            [](auto exec) { (void)cudaGraphExecDestroy(exec); }, &evicted);
+            [](auto exec) { (void)cudaGraphExecDestroy(exec); }, &evicted, &evicted_verify_zero_exec);
+        if (evicted_verify_zero_exec) {
+            b4_aql2_verify_zero_exec_stats_.record_eviction();
+        }
         if (evicted.w123.tier_spilled) {
             ++b4_verify_evictions_;
             --b4_verify_live_;
         }
         if (w123_spilled_graph_ok) {
-            if (entry.exec) {
+            if (entry.is_live()) {
                 w123_b4_spill_graph_stats_.record_hit();
             } else {
                 w123_b4_spill_graph_captured_inv_ = current_b4_spill_graph_invariant();
                 w123_b4_spill_graph_stats_.record_capture();
             }
         }
-        if (!entry.exec) {
+        const auto emit_verify_graph_body = [&]() {
+            emit_trunk_and_head();
+            if (all_mtp_fit) emit_mtp_kv();
+            if (prefix_only) return;
+            emit_select();
+            launch_batch_compute_accept_counts(
+                sampled ? nullptr : v_argmax, sampled ? v_samp_out : nullptr,
+                d_batch_pkt_->token_ids, d_batch_pkt_->row_off, d_batch_pkt_->slot_dk,
+                d_batch_pkt_->slot_accept_counts, B, stream_, d_batch_slot_stop_toks_);
+            if (commit_gdp) emit_gdp_commit();
+            emit_last_hidden();
+        };
+        if (!entry.is_live()) {
             // Wave-138-C: per-field churn histogram on spilled-graph miss captures only (0 ns on hit).
             if (key.w123.tier_spilled) {
                 hf::nemochonk::w138c::B4GraphKeyChurnSnapshot snap{};
@@ -42163,18 +42290,75 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             const auto gathers = b4_kv_stash_gathers_;
             const auto reuses = b4_kv_stash_reuses_;
             const auto bytes = b4_kv_stash_pcie_bytes_saved_;
-            capture_stream_graph(stream_, &entry.exec, [&]() {
-                emit_trunk_and_head();
-                if (all_mtp_fit) emit_mtp_kv();
-                if (prefix_only) return;
-                emit_select();
-                launch_batch_compute_accept_counts(
-                    sampled ? nullptr : v_argmax, sampled ? v_samp_out : nullptr,
-                    d_batch_pkt_->token_ids, d_batch_pkt_->row_off, d_batch_pkt_->slot_dk,
-                    d_batch_pkt_->slot_accept_counts, B, stream_, d_batch_slot_stop_toks_);
-                if (commit_gdp) emit_gdp_commit();
-                emit_last_hidden();
-            }, /*use_any_order=*/b4_studio_turbo_enabled_);
+            if (b4_aql2_verify_zero_exec_enabled_ && aql_.want_build(aql_wire::Kind::BatchVerify)) {
+                cudaGraph_t bv_g = nullptr;
+                hf::any_order::ExportedGraphPlan bv_aql_plan;
+                hf::any_order::KernargSnapshotFn bv_aql_snap;
+                AqlSessionPtr bv_aql_sess = aql_begin_capture(
+                    aql_wire::Kind::BatchVerify, &bv_aql_plan, &bv_aql_snap);
+                HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+                std::optional<hf::any_order::Scope> bv_any_order_scope;
+                if (bv_aql_sess || b4_studio_turbo_enabled_) {
+                    bv_any_order_scope.emplace(stream_, bv_aql_sess ? &bv_aql_plan : nullptr, bv_aql_snap);
+                }
+                try {
+                    emit_verify_graph_body();
+                } catch (...) {
+                    (void)cudaStreamEndCapture(stream_, &bv_g);
+                    bv_any_order_scope.reset();
+                    if (bv_g) (void)cudaGraphDestroy(bv_g);
+                    throw;
+                }
+                HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &bv_g));
+                bv_any_order_scope.reset();
+                bool bv_zx_skip_instantiate = false;
+                if (bv_aql_sess) {
+                    hf::nemochonk::w143e::PlanFacts bv_facts{};
+                    bv_facts.valid = bv_aql_plan.valid;
+                    bv_facts.all_kernargs_packed = bv_aql_plan.all_kernargs_packed;
+                    bv_facts.has_unknown_kernels = bv_aql_plan.has_unknown_kernels;
+                    for (const auto& n : bv_aql_plan.nodes) {
+                        if (n.kind == hf::any_order::ExportedGraphNode::Kind::Kernel) ++bv_facts.kernel_nodes;
+                        else ++bv_facts.non_kernel_nodes;
+                    }
+                    const hf::nemochonk::w143e::PlanVerdict bv_verdict =
+                        hf::nemochonk::w143e::validate_plan_for_zero_exec(bv_facts);
+                    hf::nemochonk::w143e::B4Aql2ReplayPolicy bv_policy{};
+                    bv_policy.zero_exec_enabled = true;
+                    bv_policy.ring_size = b4_aql2_ring_size_;
+                    bv_policy.retention_mode = hf::nemochonk::w143e::B4ReplayRetentionMode::ZeroExec;
+                    bv_policy.vram_kernargs = aql_.vram_kernargs;
+                    bv_policy.fence_opt = aql_.fence_opt;
+                    bv_policy.shared_queue_pool = aql_.shared_queue_pool;
+                    const hf::nemochonk::w143e::PolicyValidation bv_pv =
+                        hf::nemochonk::w143e::validate_b4_aql2_policy(bv_policy);
+                    if (bv_verdict.ok && bv_pv.ok) {
+                        const bool bv_built_ok = aql_end_capture(
+                            aql_wire::Kind::BatchVerify, B, std::move(bv_aql_sess), bv_aql_plan, entry.aql);
+                        bv_zx_skip_instantiate = hf::nemochonk::w143e::should_skip_instantiate(
+                            bv_policy, bv_verdict, bv_built_ok);
+                        if (!bv_zx_skip_instantiate) entry.aql = {};
+                    } else {
+                        b4_aql2_verify_zero_exec_reject_reason_.store(
+                            static_cast<uint32_t>(hf::nemochonk::w143e::plan_reject_index(bv_verdict.reject)) |
+                            (bv_verdict.ok ? 0x100u : 0u), std::memory_order_relaxed);
+                    }
+                }
+                if (bv_zx_skip_instantiate) {
+                    b4_aql2_verify_zero_exec_stats_.record_capture();
+                    b4_aql2_verify_zero_exec_stats_.record_exec_freed();
+                    b4_aql2_verify_zero_exec_reject_reason_.store(0u, std::memory_order_relaxed);
+                } else {
+                    const cudaError_t bv_inst = cudaGraphInstantiate(&entry.exec, bv_g, nullptr, nullptr, 0);
+                    (void)cudaGraphDestroy(bv_g);
+                    bv_g = nullptr;
+                    b4_aql2_verify_zero_exec_stats_.record_fallback();
+                    HF_CUDA_CHECK(bv_inst);
+                }
+                if (bv_g) HF_CUDA_CHECK(cudaGraphDestroy(bv_g));
+            } else {
+                capture_stream_graph(stream_, &entry.exec, emit_verify_graph_body, /*use_any_order=*/b4_studio_turbo_enabled_);
+            }
             if (key.w123.tier_spilled) ++b4_verify_live_;
             // Save actual layer/pass decisions, including compact M and alternate-kernel fallbacks.
             entry.stash_gathers = b4_kv_stash_gathers_ - gathers;
@@ -42186,7 +42370,16 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             b4_kv_stash_pcie_bytes_saved_ += entry.stash_bytes;
         }
         entry.last_use = ++batch_mtp_graph_clock_;
-        HF_CUDA_CHECK(cudaGraphLaunch(entry.exec, stream_));
+        if (entry.aql.want_replay() || entry.exec == nullptr) {
+            bool bv_eager_fallback = false;
+            (void)launch_batch_verify_graph_aql(entry.aql, entry.exec, &bv_eager_fallback);
+            if (bv_eager_fallback) {
+                // Pre-submit failed with 0 packets rung and no exec exists: re-run body uncaptured on stream_.
+                emit_verify_graph_body();
+            }
+        } else {
+            HF_CUDA_CHECK(cudaGraphLaunch(entry.exec, stream_));
+        }
 
         if (prefix_only) {
             emit_select();

@@ -2046,6 +2046,8 @@ inline const std::vector<Spec>& registry() {
                        "Wave-143-E (INV-24B): configurable power-of-two HSA AQL-2 ring capacity for B=4 M=12 replay (default 8192, range 4096..32768)"),
         detail::mk_bool("NEFON_B4_AQL2_ZERO_EXEC_LIVE", "0",
                         "Wave-145-A Pillar 1 (W143-E live wiring): opt-in zero-hipGraphExec B=4 AQL-2 replay on the live batch_decode graph cache. With NEFON_AQL_REPLAY>0 + NEFON_AQL_BATCH_DECODE=1, a capture whose exported plan is pure-kernel (no Memset/Memcpy, all COV5 kernargs packed) and whose W143-E policy validates (Wave-85 fast preset) builds its AQL session BEFORE the instantiate, skips cudaGraphInstantiate entirely and destroys cudaGraph_t at once (0 B hipGraphExec_t VRAM). Any doubt fails closed to the legacy instantiate. A zero-exec slot that hits an AQL NotSubmitted (0 packets rung) re-runs the body uncaptured; cudaGraphLaunch(nullptr) is never reached; SubmittedUnknown quarantines as before. Telemetry: b4_aql2_zero_exec_{enabled,captures,replays,fallbacks,instantiates_skipped,reject_reason,evictions}. Default 0 = bit-identical"),
+        detail::mk_bool("NEFON_B4_AQL2_VERIFY_ZERO_EXEC", "0",
+                        "Wave-153-A Pillar 1: opt-in zero-hipGraphExec static AQL-2 replay on batch_verify_graph_cache_ (requires NEFON_AQL_REPLAY>0 + Wave-85 fast preset: VRAM kernargs, fence_opt>=2, shared queue pool). Pure-kernel plans build an AQL session before instantiate, skip cudaGraphInstantiate (freeing ~40..150 MiB hipGraphExec_t VRAM), and replay synchronously via GraphKind::Verify before D2H readback (0 RAW/WAW hazard). Any doubt fails closed to legacy cudaGraphInstantiate/cudaGraphLaunch. Default 0 = bit-identical"),
         detail::mk_bool("NEFON_MULT_KV_SHADOW", "0",
                         "Wave-77B Track 2 (Opus #19 5B): opt-in zero-mutation Multiplicity KV shadow-log telemetry for repeated >=16-tok spans (default 0)"),
         // ---- Wave-78 & Wave-79B registered runtime flags ----
@@ -2643,6 +2645,33 @@ inline const std::vector<Spec>& registry() {
                         "Wave-153-E: opt-in MtpCopyFollowChainer follow() extension after FastMTP drafts using ((16,10),(8,5),(4,3)) thresholds with phase-barrier guard (default 0 = OFF)"),
         detail::mk_bool("NEFON_SCHNELLSPUR_V2_WIDE_256", "0",
                         "Wave-153-E: opt-in B=1 solo sampled Schnellspur v2 Wide-Copy K=15->31->63->127->255 prefill-verify FSM with 32L GDP-H3 VRAM snapshot guard (default 0 = OFF)"),
+        // ---- Wave-153-B (N113-H252B / H260B / H258A): Dual-Sink FP16 Anchors + OCuLink ALP_RD Scales & M-Step Coalescer (default OFF) ----
+        detail::mk_bool("NEFON_DSA_DUAL_SINK_FP16_ANCHORS", "0",
+                        "Wave-153-B (N113-H252B/H260B): opt-in 4 BOS + K8/K12 dynamic secondary attention-sink Ruiz-equalized FP16 anchors across 8 NoPE-DSA layers (<=144 KiB; default 0 = OFF)"),
+        detail::mk_int("NEFON_DSA_DUAL_SINK_K_DYNAMIC", "8", 0, 12,
+                       "Wave-153-B (N113-H260B): number of dynamic secondary attention-sink FP16 anchor slots per NoPE-DSA layer (default 8, range 0..12; K_s=4->80 KiB, K_s=8->112 KiB, K_s=12->144 KiB)"),
+        detail::mk_bool("NEFON_PRO7_OCULINK_ALPRD_SCALES", "0",
+                        "Wave-153-B (N113-H258A): opt-in 0-ULP lossless ALP_RD bit-split dictionary codec for FP16/BF16 KV scale transport over OCuLink (RAW fallback, 0% bloat; default 0 = OFF)"),
+        detail::mk_bool("NEFON_PRO7_OCULINK_COALESCE_MSTEP", "0",
+                        "Wave-153-B (N113-H258A): opt-in commit-only M-step multi-layer OCuLink append coalescer preserving 64-B AppendChunkHdr ABI (default 0 = OFF)"),
+        // ---- Wave-153-C (N113-H250B / N113-H246B / N114-H274): Roaring Hybrid, SIEVE_GHOST, AnchorHash 4K, Fenwick Seqlock (default OFF) ----
+        detail::mk_bool("NEFON_DSA_ROARING_HYBRID_C2", "0",
+                        "Wave-153-C (N113-H250B): opt-in zero-bloat Truncated-c2 Hybrid Roaring with 2-bit-per-block FSM-LUT summary for sparse DSA/FSM masks (default 0 = OFF)"),
+        detail::mk_bool("NEFON_KV_SIEVE_GHOST_EVICT", "0",
+                        "Wave-153-C (N113-H246B): opt-in O(1) SIEVE_GHOST KV/prefix eviction cache with 0.1C Small probation and 1.0C key-only Ghost admission filter (default 0 = OFF)"),
+        detail::mk_bool("NEFON_PRO7_ANCHORHASH_4K", "0",
+                        "Wave-153-C (N114-H274A): opt-in <= 4 KiB L1D-resident AnchorHash minimal-disruption consistent shard router (default 0 = OFF)"),
+        detail::mk_bool("NEFON_PREFIX_FENWICK_SEQLOCK", "0",
+                        "Wave-153-C (N114-H274C): opt-in 112 KiB uint64 Fenwick Binary Indexed Tree with acquire/release Seqlock lock-free prefix accounting (default 0 = OFF)"),
+        // ---- Wave-153-D (N113-Z47/Z48/V33/Z52): BBRv1+CoDel, TLSF O(1), Homa SRPT, 16 MiB Bip Buffer (default OFF) ----
+        detail::mk_bool("NEFON_OCULINK_BBR_CODEL_CTRL", "0",
+                        "Wave-153-D (N113-Z47): opt-in OCuLink PCIe Gen4x4 BBR v1 + CoDel AQM (target=400 us, interval=10 ms) congestion & queue-delay controller (default 0 = OFF)"),
+        detail::mk_bool("NEFON_ARENA_TLSF_SUBALLOC", "0",
+                        "Wave-153-D (N113-Z48): opt-in O(1) Two-Level Segregated Fit (TLSF) arena sub-allocator with out-of-band metadata and boundary-tag coalescing (default 0 = OFF)"),
+        detail::mk_bool("NEFON_B4_HOMA_SRPT_SCHED", "0",
+                        "Wave-153-D (N113-Z48): opt-in Homa-style receiver-driven SRPT RPC scheduler with unscheduled bytes and starvation-preventing aging floor (default 0 = OFF)"),
+        detail::mk_bool("NEFON_IPC_BIP_BUFFER_16M", "0",
+                        "Wave-153-D (N114-Z52): opt-in 16 MiB Simon Cooke Bipartite Buffer zero-wrap-memcpy contiguous IPC/DMA ring buffer (default 0 = OFF)"),
     };
     return reg;
 }
