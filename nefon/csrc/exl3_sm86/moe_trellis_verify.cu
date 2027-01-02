@@ -2,6 +2,7 @@
 #include "moe_trellis_verify_internal.cuh"
 #include "exl3_dot2_m16_bounds.hpp"
 #include "mtp_norm_tail.hpp"
+#include "nemochonk_w137_c_exl3_single_m12.hpp"
 
 namespace hf {
 
@@ -1038,6 +1039,48 @@ size_t exl3_splitk_lds_smem_cap(int M, bool use_hip_dot2) {
     return 16384ULL;
 }
 
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+bool nemochonk::w137c::try_single_m12(const float* x, void* scratch, size_t bytes,
+                                      const Exl3Linear& w, float* y, int m,
+                                      cudaStream_t stream, int nt_override) {
+    const auto aligned = [](const void* p, uintptr_t mask) {
+        return p && !(reinterpret_cast<uintptr_t>(p) & mask);
+    };
+    const bool ready = m <= exl3_b4_splitk_max_m() && exl3_fused_sk_mode() == 2 &&
+        exl3_dot2_mcap12_enabled() && exl3_dot2_m16::use_hip_dot2_for_m(
+            exl3_hip_mmode(), m, exl3_trellis_verify_dot2_m16_enabled());
+    if (!ready) return false;
+    const int n = w.out_features, k = w.in_features;
+    const Plan p = solve(m, n, k, w.bits, get_hip_splitk_target_ctas(328, 4),
+                         exl3_splitk_lds_smem_cap(m, true), bytes,
+                         aligned(x, 15) && aligned(y, 15) && aligned(w.trellis, 15) &&
+                         aligned(w.suh, 7) && aligned(w.svh, 7) && aligned(scratch, 15), ready);
+    if (!p.grid) return false;
+    const dim3 grid(n / 128, p.grid, p.row_groups);
+    const int bank = exl3_splitk_bank_for_stream(stream);
+    const bool nt = nefon_nontemporal_weight_loads(m, nt_override);
+    exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
+        if constexpr (B >= 2 && B <= 6) {
+            auto launch = [&]<bool NT>() {
+                exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true, false, false,
+                    -exl3_dot2_m16::kMcap12, false, false><<<grid, 256, p.lds, stream>>>(
+                        x, nullptr, w.trellis, w.suh, w.svh, static_cast<float*>(scratch),
+                        y, nullptr, nullptr, 0.f, m, k, n, p.grid, nullptr, bank);
+            };
+            if (nt) launch.template operator()<true>();
+            else launch.template operator()<false>();
+        }
+    });
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    // The existing LoRA-tail path already folds the separate reduce for whole WHT slices.
+    const bool folded = any_order::lora_tail_enabled() && (k / 128) % p.grid == 0 &&
+        exl3_opt1_smem_x(m, k / p.grid, 8, true, p.grid) <= exl3_splitk_lds_smem_cap(m, true);
+    b4_exl3_single_m12_fused_calls.fetch_add(1, std::memory_order_relaxed);
+    b4_exl3_single_m12_launches_saved.fetch_add(folded ? 1 : 2, std::memory_order_relaxed);
+    return true;
+}
+#endif
 
 void launch_exl3_linear_f32(
     const float* x_f32,

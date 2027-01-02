@@ -2824,6 +2824,22 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w136_d_conformal_think_stopper_cpu COMMAND test_w136_d_conformal_think_stopper_cpu)
 
+    # CPU-only: Wave-138-B CONTRACT_14 GDP-H3 fork planner + B=4 IsoTopK guard + per-row 2-LoRA router.
+    # Pure C++20, 0% GPU, ASan+UBSan. Python-parity vectors generated from
+    # nemochonk_torch/core_v8_gdph3_fork_and_perrow_2lora_router.py.
+    add_executable(test_w138_b_gdph3_fork_2lora_cpu tests/test_w138_b_gdph3_fork_2lora_cpu.cpp)
+    target_include_directories(test_w138_b_gdph3_fork_2lora_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w138_b_gdph3_fork_2lora_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w138_b_gdph3_fork_2lora_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w138_b_gdph3_fork_2lora_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w138_b_gdph3_fork_2lora_cpu COMMAND test_w138_b_gdph3_fork_2lora_cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/w138_b_parity_vectors.json)
+
     # CPU-only: Wave-106 Track 6 (persistent-mode [TOOL_CALLS] 1-token peek).
     add_executable(test_w106_t6_persistent_tool_peek_cpu tests/test_w106_t6_persistent_tool_peek_cpu.cpp)
     target_link_libraries(test_w106_t6_persistent_tool_peek_cpu PRIVATE nefon_core Threads::Threads)
@@ -3073,6 +3089,16 @@ if(BUILD_TESTING)
         target_link_options(test_w125_b_specdepth_kvstash_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w125_b_specdepth_kvstash_cpu COMMAND test_w125_b_specdepth_kvstash_cpu)
 
+        # CPU-only: Wave-135-B same-slot m=1 PCIe KV-gather deduplication.
+        # ASan+UBSan: hash collisions/duplicates, fail-closed eligibility, registry,
+        # and 64-seed byte-exact PCIe simulation across B=1..4, K=0..3.
+        add_executable(test_w135_b_m1_kv_dedup_cpu tests/test_w135_b_m1_kv_dedup_cpu.cpp)
+        target_include_directories(test_w135_b_m1_kv_dedup_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w135_b_m1_kv_dedup_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w135_b_m1_kv_dedup_cpu PRIVATE -Wall -Wextra -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w135_b_m1_kv_dedup_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w135_b_m1_kv_dedup_cpu COMMAND test_w135_b_m1_kv_dedup_cpu)
         # CPU-only: Wave-126A N48 Stage-1 router fixes (root_row_mask across all 5 sites, s_ids[256] for M=16),
         # adaptive K=3 (M=16) Batch-MTP (NEFON_B4_MTP_ADAPTIVE_K3), and batched sparse MTP drafting
         # (NEFON_B4_MTP_SPARSE_BATCHED). ASan+UBSan, -Werror -UNDEBUG.
@@ -3369,6 +3395,17 @@ if(BUILD_TESTING)
         target_link_options(test_w136_e_zero_sync_unlock_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w136_e_zero_sync_unlock_cpu COMMAND test_w136_e_zero_sync_unlock_cpu)
 
+        # Wave-137-D: 99.9% Live Zero-Sync (phase-barrier + ragged want_k, 100% TVD=0).
+        add_executable(test_w137_d_zero_sync_99pct_cpu tests/test_w137_d_zero_sync_99pct_cpu.cpp)
+        target_include_directories(test_w137_d_zero_sync_99pct_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w137_d_zero_sync_99pct_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w137_d_zero_sync_99pct_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w137_d_zero_sync_99pct_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w137_d_zero_sync_99pct_cpu COMMAND test_w137_d_zero_sync_99pct_cpu)
+
         # Wave-136-B: B4 MTP Draft Turbo (conf-stop pass-2 skip + SpecSplice/EMA full-skip, 100% TVD=0).
         add_executable(test_w136_b_mtp_turbo_cpu tests/test_w136_b_mtp_turbo_cpu.cpp)
         target_include_directories(test_w136_b_mtp_turbo_cpu PRIVATE
@@ -3390,6 +3427,38 @@ if(BUILD_TESTING)
             -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w136_c_gdp_launch_collapse_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w136_c_gdp_launch_collapse_cpu COMMAND test_w136_c_gdp_launch_collapse_cpu)
+
+        add_executable(test_w138_a_mtp_v4_occupancy_cpu tests/test_w138_a_mtp_v4_occupancy_cpu.cpp)
+        target_include_directories(test_w138_a_mtp_v4_occupancy_cpu PRIVATE include third_party)
+        target_compile_features(test_w138_a_mtp_v4_occupancy_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w138_a_mtp_v4_occupancy_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w138_a_mtp_v4_occupancy_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w138_a_mtp_v4_occupancy_cpu COMMAND test_w138_a_mtp_v4_occupancy_cpu)
+
+        # Wave-137-B: Device-Side 3-Way Draft Fusion (SpecSplice + SymbolTrie + FastMTP)
+        # inside Zero-Sync (NEFON_B4_ZERO_SYNC_TRIE_FUSION). CPU-only parity: 20k trials
+        # vs legacy W134-E/W135-D cascade (SpecSplice>Trie[mtp_prob_max gate]>FastMTP),
+        # NaN/Inf p0 fail-closed, phase-barrier on trie tokens, registry uniqueness. 0% GPU.
+        add_executable(test_w137_b_zero_sync_trie_fusion_cpu tests/test_w137_b_zero_sync_trie_fusion_cpu.cpp)
+        target_include_directories(test_w137_b_zero_sync_trie_fusion_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w137_b_zero_sync_trie_fusion_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w137_b_zero_sync_trie_fusion_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w137_b_zero_sync_trie_fusion_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w137_b_zero_sync_trie_fusion_cpu COMMAND test_w137_b_zero_sync_trie_fusion_cpu)
+
+        add_executable(test_w137_e_confstop_and_coalesce_cpu tests/test_w137_e_confstop_and_coalesce_cpu.cpp)
+        target_include_directories(test_w137_e_confstop_and_coalesce_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w137_e_confstop_and_coalesce_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w137_e_confstop_and_coalesce_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w137_e_confstop_and_coalesce_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w137_e_confstop_and_coalesce_cpu COMMAND test_w137_e_confstop_and_coalesce_cpu)
 
         add_executable(test_w131_b_graphcap_solo_starvation_cpu
             tests/test_w131_b_graphcap_solo_starvation_cpu.cpp)
@@ -3438,6 +3507,15 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w133_a_w86_multi_m12_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w133_a_w86_multi_m12_cpu COMMAND test_w133_a_w86_multi_m12_cpu)
+
+        add_executable(test_w137_c_exl3_single_m12_cpu tests/test_w137_c_exl3_single_m12_cpu.cpp)
+        target_include_directories(test_w137_c_exl3_single_m12_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w137_c_exl3_single_m12_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w137_c_exl3_single_m12_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w137_c_exl3_single_m12_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w137_c_exl3_single_m12_cpu COMMAND test_w137_c_exl3_single_m12_cpu)
+
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)
         target_include_directories(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE

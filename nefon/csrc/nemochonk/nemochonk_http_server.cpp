@@ -1,4 +1,5 @@
 #include "nemochonk_http_server.hpp"
+#include "nemochonk_w137_c_exl3_single_m12.hpp"
 #include "nemochonk_lastkv_device.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w118_think_hardclose.hpp"
@@ -6,6 +7,7 @@
 #include "nemochonk_repo_kv_slab_5l_wiring.hpp" // Wave-120 C: 5L Repo-KV Slab live HTTP routes (NEFON_PRO7_REPO_KV_SLAB_5L, default OFF)
 #include "nemochonk_repo_kv_slab_5l_ingest_http.hpp" // Wave-123 B: POST /api/repo_kv_slab_5l/ingest
 #include "env_compat.hpp"
+#include "nemochonk_w138_a_mtp_v4_occupancy.hpp"
 #include "evict_planner.hpp"
 #include "gaad_lite_drafter.hpp"
 #include "nemochonk_2pass_prefill.hpp"
@@ -5366,6 +5368,7 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     res.preempted = res.preempted || fin.preempted;
     res.queue_ms = fin.queue_ms;
     res.coalesce_wait_ms = fin.coalesce_wait_ms;
+    res.coalesce_window_wait_ms = fin.coalesce_window_wait_ms;
     res.prefill_ms = fin.prefill_ms;
     res.decode_ms = fin.decode_ms;
     res.batch_size = fin.batch_size > 0 ? fin.batch_size : 1;
@@ -5401,9 +5404,9 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     res.think_tokens = tb.used;
     res.think_forced = res.think_forced || fin.think_forced;
     if (res.batch_size > 1) {
-        batch_telemetry_.record_batched(res.batch_size_avg, res.coalesce_wait_ms);
+        batch_telemetry_.record_batched(res.batch_size_avg, res.coalesce_wait_ms, res.coalesce_window_wait_ms);
     } else {
-        batch_telemetry_.record_solo("solo_hetero", res.coalesce_wait_ms);
+        batch_telemetry_.record_solo("solo_hetero", res.coalesce_wait_ms, res.coalesce_window_wait_ms);
     }
     if (fin.has_final_rng) rng_state = fin.final_rng;
     // Engine/prefill failures propagate exactly like the solo path. A
@@ -5653,6 +5656,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 res.park_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - cohort_tp0).count();
                 res.coalesce_wait_ms = res.park_ms;
+                res.coalesce_window_wait_ms = 0.0;
             } else {
                 struct CohortFinish {
                     BatchCohortRegistry& reg;
@@ -5671,6 +5675,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
                 res.park_ms = std::max(0.0, std::chrono::duration<double, std::milli>(
                     cohort->close_tp - cohort_tp0).count());
                 res.coalesce_wait_ms = res.park_ms;
+                res.coalesce_window_wait_ms = 0.0;
                 if (members.size() >= 2) {
                     run_cohort_batch(members, cohort->close_tp);
                     cohort_finish.done(nullptr);
@@ -5687,7 +5692,7 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     }
     res.batch_mode = "solo";
     res.batch_size_avg = 1.0;
-    batch_telemetry_.record_solo(res.non_batch_reason, res.coalesce_wait_ms);
+    batch_telemetry_.record_solo(res.non_batch_reason, res.coalesce_wait_ms, res.coalesce_window_wait_ms);
 
     // `bg_preempted` MUST be declared before `lease` so `lease` releases (and clears
     // PriorityTurnGate::holder_preempt_flag_) before `bg_preempted` goes out of scope.
@@ -11206,6 +11211,7 @@ void NemoChonkHttpServer::run_cohort_batch(
         r.res.park_ms = std::max(0.0, std::chrono::duration<double, std::milli>(
             cohort_close_tp - r.job->join_tp).count());
         r.res.coalesce_wait_ms = r.res.park_ms;
+        r.res.coalesce_window_wait_ms = 0.0;
     }
 
     // W29-4: configure one DeepConf coordinator for the coalesced cohort only when
@@ -11654,7 +11660,7 @@ void NemoChonkHttpServer::run_cohort_batch(
                         (r.res.decode_ms / 1000.0);
                 }
                 if (r.steps > 0) {
-                    batch_telemetry_.record_batched(r.res.batch_size_avg, r.res.coalesce_wait_ms);
+                    batch_telemetry_.record_batched(r.res.batch_size_avg, r.res.coalesce_wait_ms, r.res.coalesce_window_wait_ms);
                 }
                 r.res.batch_shared_prefix_len = shared_prefix_len;
                 r.res.reasoning_tokens = r.tb.used;
@@ -13301,6 +13307,8 @@ void NemoChonkHttpServer::run() {
                     // W135-D: precision-gate skip counters (default OFF path never increments).
                     {"b4_threeway_mtp_highconf_skips", w134e::threeway_telemetry().mtp_highconf_skips.load()},
                     {"b4_threeway_trie_backoff_skips", w134e::threeway_telemetry().trie_backoff_skips.load()},
+                    // Wave-137-E: full-cover MTP skip (opt-in, default OFF).
+                    {"b4_threeway_full_cover_mtp_skipped_steps", w134e::threeway_telemetry().full_cover_mtp_skipped_steps.load()},
                     // Wave-134-C: Zero-Sync draft->verify (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF).
                     {"b4_zero_sync_dv_enabled", w134ct.enabled},
                     {"b4_zero_sync_dv_steps", w134ct.steps},
@@ -13319,6 +13327,11 @@ void NemoChonkHttpServer::run() {
                     {"b4_zero_sync_live_phase_steps", w135ct.steps},
                     {"b4_zero_sync_splice_merged_slots", w135ct.splice_merged_slots},
                     // Wave-136-C: B=4 GDP launch-collapse audit + M=9..16 decay/beta 144-CTA fullocc (0-ULP).
+                    {"b4_mtp_v4_occ_fuse_enabled", hf::nemochonk::w138a::enabled()},
+                    {"b4_mtp_v4_occ_fuse_dispatches", hf::nemochonk::w138a::dispatches.load(std::memory_order_relaxed)},
+                    {"b4_mtp_v4_occ_fuse_launches_saved", hf::nemochonk::w138a::launches_saved.load(std::memory_order_relaxed)},
+                    {"b4_mtp_v4_occ_fuse_ctas_before", hf::nemochonk::w138a::ctas_before.load(std::memory_order_relaxed)},
+                    {"b4_mtp_v4_occ_fuse_ctas_after", hf::nemochonk::w138a::ctas_after.load(std::memory_order_relaxed)},
                     {"b4_gdp_launch_collapse_enabled", w136c_enabled},
                     {"b4_gdp_launches_saved", w136c_saved},
                     {"b4_gdp_decay_beta_fullocc_dispatches", w136c_fullocc},
@@ -13381,6 +13394,10 @@ void NemoChonkHttpServer::run() {
                     {"b4_spill_graph_live_entries", engine_.b4_spill_graph_live_entries()},
                     {"b4_spill_graph_cache_cap", engine_.b4_spill_graph_cache_cap()},
                     {"b4_spill_graph_slot_mask_collapsed", engine_.b4_spill_graph_slot_mask_collapsed()},
+                    {"b4_exl3_single_m12_fused_enabled", hf::nemochonk::w137c::enabled()},
+                    {"b4_exl3_single_m12_fused_calls", hf::nemochonk::w137c::b4_exl3_single_m12_fused_calls.load(std::memory_order_relaxed)},
+                    {"b4_exl3_single_m12_launches_saved", hf::nemochonk::w137c::b4_exl3_single_m12_launches_saved.load(std::memory_order_relaxed)},
+                    {"b4_exl3_single_m12_fallbacks", hf::nemochonk::w137c::b4_exl3_single_m12_fallbacks.load(std::memory_order_relaxed)},
                     {"b4_spill_graph_global_cap", engine_.w133e_b4_graph_global_cap()},
                     {"b4_spill_graph_global_evictions", engine_.b4_spill_graph_global_evictions()},
                     {"b4_graph_collapse_slot_mask_enabled", engine_.w133e_b4_graph_collapse_slot_mask_enabled()},
@@ -13464,6 +13481,9 @@ void NemoChonkHttpServer::run() {
                     {"b4_kv_stash_gathers", engine_.b4_kv_stash_gathers()},
                     {"b4_kv_stash_reuses", engine_.b4_kv_stash_reuses()},
                     {"b4_kv_stash_pcie_bytes_saved", engine_.b4_kv_stash_pcie_bytes_saved()},
+                    {"b4_m1_kv_dedup_enabled", engine_.b4_m1_kv_dedup_enabled()},
+                    {"b4_m1_kv_dedup_steps", engine_.b4_m1_kv_dedup_steps()},
+                    {"b4_m1_kv_dedup_fallbacks", engine_.b4_m1_kv_dedup_fallbacks()},
                     {"b4_ctrl_region_ready", engine_.b4_ctrl_region_ready()},
                     {"b4_ctrl_region_bytes", engine_.b4_ctrl_region_bytes()},
                     // Wave-126A: N48 root_row_mask + adaptive K=3 (M=16) + batched sparse MTP drafting.
@@ -13482,6 +13502,7 @@ void NemoChonkHttpServer::run() {
                     {"b4_mtp_conf_stop_enabled", engine_.b4_mtp_conf_stop_enabled()},
                     {"b4_mtp_conf_stop_tau", engine_.b4_mtp_conf_stop_tau()},
                     {"b4_mtp_conf_stop_slots", engine_.b4_mtp_conf_stop_slots()},
+                    {"b4_mtp_conf_stop_steps", engine_.b4_mtp_conf_stop_steps()},
                     {"b4_mtp_conf_stop_full_pass_skips", engine_.b4_mtp_conf_stop_full_pass_skips()},
                     {"b4_specsplice_skip_mtp_with_ema", b4_splice::skip_mtp_with_ema_enabled()},
                     // Wave-129A: Elastic XTX GDDR6 VRAM Index Pool + MTP-1L-only Top-K Tau/MinK telemetry.

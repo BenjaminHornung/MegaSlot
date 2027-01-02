@@ -1430,6 +1430,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-86 T3: opt-in B=2..4 Studio batch turbo (lifts advisory cache_breakpoints & inactive-LoRA rejects, adds continuous streaming Batch-MTP + exact all_greedy fast path, unlocks W49A B=2..4 K=1..3 verify & draft graphs with any_order scope, static in-graph nowait_bias=1.0, DH16 nowait draft, mixed T=0.6/T=0.0 DICE draft fix, and canonical slot ordering; default 0)"),
         detail::mk_bool("NEFON_B4_PERSISTENT_BATCH", "0",
                         "Wave-107 T1: opt-in per-slot persistent_mode inside B=4 HeteroStreamBatchRunner (requires NEFON_HETERO_STUDIO_BATCH=1 and NEFON_B4_STUDIO_TURBO=1; isolates per-slot PersistentVerifyController, mid-gen cue/clock injection via append_tokens_to_slot, transactional tool_calls peek bypass, and batch_slot_v4_skip=false; default 0 = solo fallback)"),
+        detail::mk_bool("NEFON_B4_MTP_V4_OCCUPANCY_FUSE", "0",
+                        "Wave-138-A: fuse B4 K2 draft inputs and residual norms, reuse full-grid GDP on V4 micro passes (HIP)"),
         detail::mk_bool("NEFON_B4_PERSISTENT_BMTP", "0",
                         "Wave-108C: opt-in Batch-MTP K>=1 for persistent_mode slots in B=4 HeteroStreamBatchRunner (requires NEFON_HETERO_STUDIO_BATCH=1, NEFON_B4_STUDIO_TURBO=1, and NEFON_B4_PERSISTENT_BATCH=1; truncates per-slot accept_k before [/THINK] on GPU+host so DeltaLog-GDP3 never commits past [/THINK]; default 0 = mixed-cohort where non-persistent slots keep Batch-MTP and persistent slots run dk=0)"),
         detail::mk_bool("NEFON_B4_HYBRID_MOE_W100", "0",
@@ -1576,6 +1578,8 @@ inline const std::vector<Spec>& registry() {
                         "W135-D: skip SymbolTrie override when FastMTP has a valid draft prob >= this threshold (preserves high-confidence FastMTP; default 0.75)"),
         detail::mk_float("NEFON_B4_THREEWAY_EMA_FLOOR", "0.60", 0.0, 0.99,
                         "W135-D: per-slot online SymbolTrie acceptance EMA floor (alpha=0.15, init=0.75); after >=12 drafted tokens if EMA < floor enter 32-step cooldown (self-protection; default 0.60)"),
+        detail::mk_bool("NEFON_B4_THREEWAY_FULL_COVER_SKIP_MTP", "0",
+                        "Wave-137-E: opt-in skip of draft_mtp_batch when B4 threeway fusion is enabled and every active slot is already fully covered for its want_k by SpecSplice or a high-confidence W135-D SymbolTrie candidate (EMA/backoff/gates/phase-barrier pass); saves ~3.5-4.0 ms GPU draft time, 100% TVD=0 (exact verify unchanged), 0 extra graph keys, 0 shape mutation (M<=12); default 0 = bit-identical legacy"),
         detail::mk_bool("NEFON_DSA_DEADSPAN_MASK", "0",
                         "Wave-134E: opt-in DSADeadSpanMaskManager (CONTRACT_10 s2): dead token spans [start,end) project only onto fully-dead 256-token blocks (256 B/slot @ 512K, 1 KiB for B=4); system-pin + recent window + needle-guard blocks strictly protected, 0 prefix-cache invalidation; default 0 = legacy (library only until the live indexer hook is wired)"),
         detail::mk_bool("NEFON_DSA_ADAPTIVE_K_CALIBRATED", "0",
@@ -2241,6 +2245,8 @@ inline const std::vector<Spec>& registry() {
         detail::mk_bool("NEFON_PREFILL_LINEAR_IDX_STAGE", "1",
                         "Wave-110 Track D: when 1 (default), above pageable_idx_bounce_rows_ (16 MiB / 72 B = 233,016 rows) stream the whole INT4 idx-K layer of each DSA indexer pass linearly via the existing 2 x 8 MiB pinned bounce ping-pong into d_scratch_bf16_ when full_bytes <= scratch (233K..1.3M rows, 0 B extra VRAM/pinned RAM), so the exact GPU scan (Opus K2 / WMMA) reads VRAM-resident keys instead of CPU AVX-512 brute-force top-K (950 q x 328K keys x 8 layers = 5.9 s) or the GSK PCIe slab Key-Outer scan; takes priority over NEFON_8M_GPU_SLAB_KO while the layer fits, GSK stays for larger layers"),
         // ---- Wave-111 Track A: B=4 54.2ms -> <20ms (350-450+ agg tok/s) Turbo Suite ----
+        detail::mk_bool("NEFON_B4_EXL3_SINGLE_M12_FUSED", "0",
+                        "Wave-137 C: fuse single-output EXL3 M=9..12 WHT and ordered split-K on gfx11 with M16 dot2 and MCAP12"),
         detail::mk_bool("NEFON_B4_M16_SPLITK", "1",
                         "Wave-111 Track A: when 1 (default), unblock EXL3 Split-K decode/multi-linear/FFN/RMSNorm-linear and NEFON_GRAPH_TRUNK_SCRATCH_NARROW up to M<=16 (eliminating the M=9..16 BM=64/256 prefill fallback cliff on B=4 K=2 M=12 verify)"),
         detail::mk_bool("NEFON_B4_GDP_PARALLEL", "1",
@@ -2287,6 +2293,8 @@ inline const std::vector<Spec>& registry() {
                         "Reuse B4_KV_GATHER_STASH through the mixed SpecDepth row map"),
         detail::mk_bool("NEFON_B4_KV_GATHER_STASH", "0",
                         "Wave-125-B2: when 1 (opt-in), on spilled B=4 verify (host DDR5 K4V2 KV) with NEFON_B4_LOCAL_TOPK_REUSE=1 gather each active DSA layer's selected K4V2 rows ONCE at V4 m=1 into a linear VRAM stash (<= 8.00 MiB aliased inside the lifetime-dead d_idx_scores_ tail of d_shared_big_, 0 B extra VRAM) and let the m=1/m=2/m=3 MQA kernels read it linearly (bit-identical, -67% PCIe K4V2 gather traffic). Default 0 = legacy direct Host DDR5 MQA"),
+        detail::mk_bool("NEFON_B4_M1_KV_DEDUP", "0",
+                        "Wave-135-B: same-slot m=1 PCIe KV-gather deduplication against the existing d_kv_stash_ root rows (4096-slot open-addressed LDS hash, 32 KiB LDS, 0 B extra VRAM, bit-identical output). Requires NEFON_B4_KV_STASH_ALL_M=1 and topk<=2048; otherwise fail closed to the legacy gather. Default 0 = legacy behavior"),
         // ---- Wave-126A: N48 Stage-1 router fixes, adaptive K=3 (M=16) & batched sparse MTP drafting ----
         detail::mk_bool("NEFON_B4_SPECSPLICE_K4", "0",
                         "Use slot-local exact suffix proposals in hetero batch verify. K=4 requires ragged K4."),
@@ -2343,6 +2351,14 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-135-C: Full-Live Zero-Sync (sub-flag of W134-C, default OFF, bit-identical legacy / W134-C) ----
         detail::mk_bool("NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE", "0",
                         "Wave-135-C: opt-in sub-flag of NEFON_B4_ZERO_SYNC_DRAFT_VERIFY (both must be 1): lifts W134-C's decensor / per-row-LoRA / NEFON_B4_SPECSPLICE_K4 fail-closed gates by computing decensor_mode_s, lora_phase, row_tables and the SpecSplice merge inside the 1x32 pack kernel on device and replaying batch_slot_phase_ / batch_slot_decensor_think_ on the host after the Verify sync (bit-identical state transition, 100% TVD=0). Still fail-closed: a single slot-2 LoRA gated think/answer (lora_batch_active_ graph key would depend on the unsynced draft rows) and a splice suffix longer than K. Default 0 = bit-identical"),
+        // ---- Wave-137-D: 99.9% Live Zero-Sync (sub-flags of W134-C/W135-C, default OFF) ----
+        detail::mk_bool("NEFON_B4_ZERO_SYNC_PHASE_BARRIER", "0",
+                        "Wave-137-D Fix 1: opt-in sub-flag of NEFON_B4_ZERO_SYNC_DRAFT_VERIFY (requires W135-C live phase path): stop the batched MTP draft gate before emitting a phase-changing token (think_open/think_close and gate-specific inst_close when !expect_think) so no draft row can cross into a gated LoRA phase; enables AllSlotsGuaranteedInactive classification (lora_batch_active_ deterministically false) for Think-phase homogeneous gated adapters, lifting the lora_batch_active_ambiguous fallback (93.2%%). 0 B VRAM, 0 B struct growth (BatchMtpDraftCtrl tail padding). Default 0 = bit-identical"),
+        detail::mk_bool("NEFON_B4_ZERO_SYNC_RAGGED_WANT_K", "0",
+                        "Wave-137-D Fix 2: opt-in sub-flag of NEFON_B4_ZERO_SYNC_DRAFT_VERIFY (requires W135-C live phase path): allow non-uniform per-slot want_k in the zero-sync verify packet (ragged row_off/M layout, per-slot clamp in pack kernel) so mixed want_k steps (e.g. {2,2,0,2}) take the zero-sync path instead of falling back. 0 B VRAM. Default 0 = bit-identical (uniform want_k only)"),
+        // ---- Wave-137-B: Zero-Sync 3-Way Draft Fusion (sub-flag of W135-C, default OFF, bit-identical legacy / W135-C) ----
+        detail::mk_bool("NEFON_B4_ZERO_SYNC_TRIE_FUSION", "0",
+                        "Wave-137-B: opt-in sub-flag of NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE (both must be 1): on zero-sync B=4 steps, publish pre-draft host SymbolTrie candidates (already-committed tokens only) into the W135-C SpliceOverride and merge them on device inside w134c_pack_verify_draft_pkt_kernel with the same priority cascade as W134-E/W135-D (SpecSplice > SymbolTrie [mtp_prob_max gate on out_draft_probs[b][0]] > FastMTP), preserving exact shape M=B*(K+1) (0 extra HIP graph keys, 0 extra H2D copies, 0 extra syncs, 0 B extra VRAM, 100% TVD=0). Post-Verify sync replays the same pure decision helper for telemetry/EMA parity. Default 0 = bit-identical"),
         // ---- Wave-134-B (CONTRACT_09): JCGA-EXL3 guard + B4-ZeroWeight-Think (0 B, default OFF) ----
         detail::mk_bool("NEFON_B4_ZEROWEIGHT_THINK", "0",
                         "Wave-134-B / CONTRACT_09: opt-in B4-ZeroWeight-Think hybrid Exec/AST + MoE-CD branch selector and headroom controller (0 B extra weights; default 0 = OFF)"),
@@ -2351,6 +2367,11 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-136-C: B=4 GDP-32L Launch Collapse (default OFF, bit-identical legacy) ----
         detail::mk_bool("NEFON_B4_GDP_LAUNCH_COLLAPSE", "0",
                         "Wave-136-C: opt-in B=4 GDP decode/verify (d_batch_pkt path, 9<=M<=16) decay+beta BF16 pair GEMV full-occupancy dispatch: the legacy M>8 path runs bf16_linear_direct_small_n_pair_kernel on ceil(M/4)=3 CTAs at M=12 (3.1% of 96 CUs, all 576 KiB of w_decay+w_beta streamed per CTA); with the flag the bit-identical 64-thread w136c_bf16_pair_fullocc_kernel runs dim3(ceil(N_tot/8), M)=144 CTAs (0 B VRAM, 0-ULP per element: same 8-lane FMA chain + same 8-lane shuffle butterfly). Audit [C]: gdp_decode_fused_h3_batch_parallel_kernel already fuses g/beta_sig/z-gate/RMSNorm inline and NEFON_GDP_WO_FUSED_I8 is prefill-only (M>=256), so 0 launches are collapsible around fused_h3 (b4_gdp_launches_saved stays 0, truthfully); default 0 = legacy bit-identical"),
+        // ---- Wave-138-B / CONTRACT_14: GDP-H3 fork planner + per-row 2-LoRA routing (default OFF) ----
+        detail::mk_bool("NEFON_GDPH3_FORK_PLANNER", "0",
+                        "Wave-138-B / CONTRACT_14: opt-in GDP-H3 CoW NoPE-DSA fork placement planner (XTX->Pro7->DDR5 pinned fail-closed; hard-kills independent_kv_bank; 0 B VRAM, 0 B runtime overhead when OFF; default 0 = OFF)"),
+        detail::mk_bool("NEFON_B4_PER_ROW_2LORA_DOMAIN_ROUTE", "0",
+                        "Wave-138-B / CONTRACT_14: opt-in B=4 IsoTopK guard + per-row 2-LoRA domain router (cpp20/hip/python->slot3a, lean4/math->slot3b, general/de_en->base; unified-LoRA cosine crossover + DE/EN drift hard gates; 0 B runtime delta, 0 cohort parking; default 0 = OFF)"),
     };
     return reg;
 }

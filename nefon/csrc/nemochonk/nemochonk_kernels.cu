@@ -1,4 +1,5 @@
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_w135_b_m1_kv_dedup.hpp"
 #include "nemochonk_lastkv_lse.cuh"
 #include "nemochonk_gdp_fp64_exp.cuh"
 #include "nemochonk_prefill_box64.cuh"
@@ -10,6 +11,7 @@
 #include "nemochonk_bitmap_union.hpp"
 #include "nemochonk_hot_decode_w90.hpp"
 #include "env_compat.hpp"
+#include "nemochonk_w138_a_mtp_v4_occupancy.hpp"
 #include "m56_fast_path.hpp"
 #include "nemochonk_quant.cuh"
 #include "nontemporal_load.cuh"
@@ -26208,6 +26210,56 @@ void launch_clamped_relu2_inplace(
     clamped_relu2_inplace_kernel<<<blocks, 256, 0, stream>>>(x, n, clamp_scale, d_early_stop);
 }
 
+namespace w138a {
+// Same lane ownership and reduction as rmsnorm_f32_f4_kernel<3,false>.
+// Keep the two adds separate and preserve the residual for the next sublayer.
+__global__ __launch_bounds__(256)
+void add_norm_kernel(float* residual, const float* a, const float* b, const float* w,
+                     float* out, const int32_t* ids, float* pool, float eps) {
+    const int row = blockIdx.x, t = threadIdx.x, lane = t & 31;
+    const int dest = ids ? ids[row] : -1;
+    float4 v[3];
+    float sq = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 3; ++it) {
+        const int i = row * 3072 + 4 * (t + it * 256);
+        float4 x;
+        x.x = residual[i]   + (b ? a[i]   + b[i]   : a[i]);
+        x.y = residual[i+1] + (b ? a[i+1] + b[i+1] : a[i+1]);
+        x.z = residual[i+2] + (b ? a[i+2] + b[i+2] : a[i+2]);
+        x.w = residual[i+3] + (b ? a[i+3] + b[i+3] : a[i+3]);
+        *reinterpret_cast<float4*>(residual + i) = x;
+        v[it] = x;
+        sq = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, sq))));
+    }
+    __shared__ float red[8];
+    sq = warp_reduce_sum(sq);
+    if (!lane) red[t >> 5] = sq;
+    __syncthreads();
+    if (t < 32) {
+        const float total = warp_reduce_sum(lane < 8 ? red[lane] : 0.0f);
+        if (!lane) red[0] = rsqrtf(total / 3072.0f + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+#pragma unroll
+    for (int it = 0; it < 3; ++it) {
+        const int d = 4 * (t + it * 256);
+        const float4 n = *reinterpret_cast<const float4*>(w + d);
+        const float4 y = make_float4(v[it].x * inv * n.x, v[it].y * inv * n.y,
+                                     v[it].z * inv * n.z, v[it].w * inv * n.w);
+        *reinterpret_cast<float4*>(out + row * 3072 + d) = y;
+        if (dest >= 0) *reinterpret_cast<float4*>(pool + size_t(dest) * 3072 + d) = y;
+    }
+}
+
+void launch_add_norm(float* residual, const float* a, const float* b, const float* w,
+                     float* out, const int32_t* ids, float* pool, float eps, cudaStream_t stream) {
+    add_norm_kernel<<<4, 256, 0, stream>>>(residual, a, b, w, out, ids, pool, eps);
+    record(ids ? 2 : 1, ids ? 100 : 52, 4);
+}
+} // namespace w138a
+
 void launch_rmsnorm_f32(
     const float* x,
     const float* w,
@@ -37950,6 +38002,149 @@ void launch_dsa_kv_stash_gather(
         kv_row_cap, kv_stash, M, topk_cap);
 }
 
+
+// Wave-135-B: same-slot m=1 PCIe KV-gather deduplication.  One block per slot
+// gathers the root row first, builds a 4096-slot open-addressed hash table from
+// the root's valid physical rows, then gathers draft rows.  A draft hit copies
+// the root's 256-B row from VRAM; a miss uses the same host PCIe source as the
+// legacy gather.  The hash word is (physical_row + 1) << 32 | root_position.
+__device__ __forceinline__ bool m1_dedup_entry(
+    int row, int k, int topk_cap, const int32_t* topk_idx,
+    const int32_t* topk_counts, const int32_t* row_lens,
+    const int32_t* prefix_lens, const int32_t* slot_phys_base,
+    int kv_row_cap, int32_t& p, int32_t& phys_p) noexcept {
+    const int seq_len = row_lens ? row_lens[row] : 0;
+    const bool use_remap = slot_phys_base && prefix_lens;
+    const int prefix = use_remap ? prefix_lens[row] : 0;
+    const int base = use_remap ? slot_phys_base[row] : 0;
+    const bool sparse = seq_len > topk_cap && topk_idx;
+    const int n_sel = sparse
+        ? (topk_counts ? min(topk_counts[row], topk_cap) : topk_cap)
+        : seq_len;
+    if (k >= n_sel) return false;
+    p = sparse ? topk_idx[static_cast<size_t>(row) * static_cast<size_t>(topk_cap) + k] : k;
+    phys_p = use_remap ? batch_logical_to_phys(p, prefix, base) : p;
+    return p >= 0 && p < seq_len && phys_p >= 0 &&
+           (kv_row_cap <= 0 || phys_p < kv_row_cap);
+}
+
+__global__ __launch_bounds__(256)
+void dsa_kv_stash_gather_m1_dedup_kernel(
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    const int32_t* __restrict__ row_lens,
+    const int32_t* __restrict__ prefix_lens,
+    const int32_t* __restrict__ slot_phys_base,
+    const int32_t* __restrict__ row_off,
+    const int32_t* __restrict__ row_k_idx,
+    const int32_t* __restrict__ slot_dk,
+    int kv_row_cap, uint8_t* __restrict__ kv_stash,
+    int M, int B, int topk_cap) {
+    constexpr int ROW_BYTES = 256;
+    constexpr int HASH_SLOTS = hf::nemochonk::w135b::kM1KvDedupHashSlots;
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= B) return;
+    const int root = row_off[b];
+    const int dk = slot_dk[b];
+    bool valid = root >= 0 && root < M && dk >= 0 && root + dk < M &&
+                 row_k_idx[root] == 0;
+    for (int r = root + 1; r <= root + dk && valid; ++r) {
+        valid = r < M && row_k_idx[r] == r - root;
+    }
+    if (!valid) return; // fail closed: no partial root/draft gather
+
+    __shared__ unsigned long long s_hash[HASH_SLOTS];
+    for (int i = threadIdx.x; i < HASH_SLOTS; i += blockDim.x) s_hash[i] = 0;
+    __syncthreads();
+
+    const int t = static_cast<int>(threadIdx.x);
+    const int c = t & 15;
+    const int lane = t >> 4;
+    const bool need_hash = dk > 0;
+
+    // Phase 1: root row, exact legacy uint4/16-B coalesced gather, plus hash insert.
+    for (int base = 0; base < topk_cap; base += 16) {
+        const int k = base + lane;
+        if (k >= topk_cap) continue;
+        int32_t p = 0, phys = 0;
+        if (!m1_dedup_entry(root, k, topk_cap, topk_idx, topk_counts, row_lens,
+                            prefix_lens, slot_phys_base, kv_row_cap, p, phys)) continue;
+        const uint4* src = reinterpret_cast<const uint4*>(
+            kv_cache_bytes + static_cast<size_t>(phys) * ROW_BYTES);
+        uint4* dst = reinterpret_cast<uint4*>(
+            kv_stash + (static_cast<size_t>(root) * static_cast<size_t>(topk_cap) + k) * ROW_BYTES);
+        dst[c] = src[c];
+        if (need_hash) {
+            const uint32_t key = static_cast<uint32_t>(phys);
+            const unsigned long long desired =
+                hf::nemochonk::w135b::M1KvDedupHashWord::make(
+                    key, static_cast<uint16_t>(k));
+            for (int probe = 0; probe < HASH_SLOTS; ++probe) {
+                const int idx = (key + static_cast<uint32_t>(probe)) &
+                                static_cast<uint32_t>(HASH_SLOTS - 1);
+                const unsigned long long old = atomicCAS(&s_hash[idx], 0ULL, desired);
+                if (old == 0 || (old >> 32) == (desired >> 32)) break;
+            }
+        }
+    }
+    __syncthreads(); // root stash writes and hash inserts are visible to draft phase
+
+    // Phase 2: draft rows.  A hit reads the root's just-gathered VRAM row;
+    // a miss reads the host PCIe row exactly as the legacy kernel does.
+    for (int r = root + 1; r <= root + dk; ++r) {
+        for (int base = 0; base < topk_cap; base += 16) {
+            const int k = base + lane;
+            if (k >= topk_cap) continue;
+            int32_t p = 0, phys = 0;
+            if (!m1_dedup_entry(r, k, topk_cap, topk_idx, topk_counts, row_lens,
+                                prefix_lens, slot_phys_base, kv_row_cap, p, phys)) continue;
+            const uint32_t key = static_cast<uint32_t>(phys);
+            bool hit = false;
+            uint16_t pos = 0;
+            for (int probe = 0; probe < HASH_SLOTS; ++probe) {
+                const int idx = (key + static_cast<uint32_t>(probe)) &
+                                static_cast<uint32_t>(HASH_SLOTS - 1);
+                const unsigned long long word = s_hash[idx];
+                if (word == 0) break;
+                if ((word >> 32) == (static_cast<unsigned long long>(key) + 1u)) {
+                    hit = true;
+                    pos = static_cast<uint16_t>(word & 0xffffULL);
+                    break;
+                }
+            }
+            const uint8_t* src = hit
+                ? kv_stash + (static_cast<size_t>(root) * static_cast<size_t>(topk_cap) + pos) * ROW_BYTES
+                : kv_cache_bytes + static_cast<size_t>(phys) * ROW_BYTES;
+            uint4* dst = reinterpret_cast<uint4*>(
+                kv_stash + (static_cast<size_t>(r) * static_cast<size_t>(topk_cap) + k) * ROW_BYTES);
+            dst[c] = reinterpret_cast<const uint4*>(src)[c];
+        }
+    }
+}
+
+bool launch_dsa_kv_stash_gather_m1_dedup(
+    const uint8_t* kv_cache_bytes, const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts, const int32_t* d_row_lens,
+    const int32_t* d_prefix_lens, const int32_t* d_slot_phys_base,
+    const int32_t* d_row_off, const int32_t* d_row_k_idx,
+    const int32_t* d_slot_dk, int kv_row_cap, uint8_t* kv_stash,
+    int M, int B, int topk_cap, cudaStream_t stream) {
+    if (M <= 0 || M > hf::nemochonk::w125b::kMaxRows || B <= 0 ||
+        B > hf::nemochonk::w125b::kMaxSlots || topk_cap <= 0 ||
+        topk_cap > hf::nemochonk::w135b::kM1KvDedupTopKCap ||
+        !kv_cache_bytes || !kv_stash || !d_row_lens || !d_row_off ||
+        !d_row_k_idx || !d_slot_dk) return false;
+    if ((reinterpret_cast<uintptr_t>(kv_cache_bytes) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(kv_stash) & 15u) != 0u) {
+        throw std::invalid_argument("launch_dsa_kv_stash_gather_m1_dedup: 16-byte alignment required");
+    }
+    dsa_kv_stash_gather_m1_dedup_kernel<<<dim3(B), 256, 0, stream>>>(
+        kv_cache_bytes, d_topk_idx, d_topk_counts, d_row_lens, d_prefix_lens,
+        d_slot_phys_base, d_row_off, d_row_k_idx, d_slot_dk, kv_row_cap,
+        kv_stash, M, B, topk_cap);
+    return true;
+}
 // Mirror of the regime selection inside launch_dsa_sparse_mqa_k4v2_dpos (eden_unbiased, no logm/LSE).
 static bool dsa_mqa_wmma_env_on() noexcept {
     const char* s = hf::env::get("NEFON_DSA_MQA_WMMA");
@@ -40809,12 +41004,22 @@ void batch_mtp_draft_step_advance_and_gate_kernel(
             const int32_t prev = ctrl->n_emit[b];
             int32_t n_emit = prev;
             float cum = ctrl->cum_prob[b];
+            // Wave-137-D Fix 1 (NEFON_B4_ZERO_SYNC_PHASE_BARRIER): stop BEFORE emitting a
+            // phase-change token so no draft row can cross into a gated LoRA phase. Matches
+            // apply_speculative_phase_barrier (think_open/think_close / gate-specific inst_close)
+            // semantics: the token is NOT emitted (n_emit unchanged) and the slot stops.
+            // Default -1 => no-op (bit-identical).
+            const bool phase_stop =
+                (tok >= 0) &&
+                ((ctrl->phase_stop_tok_a >= 0 && tok == ctrl->phase_stop_tok_a) ||
+                 (ctrl->phase_stop_tok_b >= 0 && tok == ctrl->phase_stop_tok_b));
             int rc = 0;
-            if (tok >= 0) {
+            if (tok >= 0 && !phase_stop) {
                 rc = turbo_v3_gate_step_decision(
                     step, want, prob, cum, n_emit, /*bellman_mode=*/false,
                     spec_min, spec_chain1, spec_chain2, 0.0f, 0.0f, spec_always_d0);
             }
+            // phase_stop || tok < 0: rc stays 0 (stop, keep n_emit) — token not emitted.
             ctrl->cum_prob[b] = cum;
             ctrl->n_emit[b] = n_emit;
             if (n_emit > prev && prev < 4) {
@@ -41022,16 +41227,17 @@ void w134c_pack_verify_draft_pkt_kernel(
 {
     const int b = static_cast<int>(threadIdx.x);
     if (b >= B) return;
+    const int K_b = slot_dk[b];  // W137-D Fix 2: per-slot want_k (ragged; 0 = masked)
     if (!live_on) {
         hf::nemochonk::w134c::pack_verify_draft_slot(
-            *d_ctrl, b, K, vocab, token_ids, verify_draft_ids, row_off, slot_dk, slot_ids);
+            *d_ctrl, b, K_b, vocab, token_ids, verify_draft_ids, row_off, slot_dk, slot_ids);
         return;
     }
     namespace w135c = hf::nemochonk::w135c;
     W135cPktView pkt{token_ids, verify_draft_ids, row_off, slot_dk, slot_ids,
                      decensor_mode_s, lora_phase, row_tables};
     const int k_sp = live.splice ? w135c::resolve_splice_merge_slot(*d_ctrl, live.sp, b) : 0;
-    w135c::pack_verify_draft_slot_live(pkt, *d_ctrl, b, K, vocab, live, k_sp);
+    w135c::pack_verify_draft_slot_live(pkt, *d_ctrl, b, K_b, vocab, live, k_sp);
 }
 
 } // namespace
@@ -41058,7 +41264,7 @@ void launch_w134c_pack_verify_draft_pkt(
         }
     }
     if (!d_ctrl || !pkt.token_ids || !pkt.verify_draft_ids || !pkt.row_off || !pkt.slot_dk || !pkt.slot_ids ||
-        B <= 0 || B > kBatchMtpMaxSlots || K < 1 || K > hf::nemochonk::w134c::kMaxDraftK || vocab <= 0) {
+        B <= 0 || B > kBatchMtpMaxSlots || K < 0 || K > hf::nemochonk::w134c::kMaxDraftK || vocab <= 0) {
         throw std::invalid_argument("launch_w134c_pack_verify_draft_pkt: invalid arguments");
     }
     w134c_pack_verify_draft_pkt_kernel<<<1, 32, 0, stream>>>(

@@ -1,0 +1,1422 @@
+{
+  "meta": {
+    "module": "/home/hornung/AI/nemochonk-lab/nemochonk_torch/core_v8_gdph3_fork_and_perrow_2lora_router.py",
+    "snapshot_bytes": 31653888,
+    "four_fork_bytes": 126615552,
+    "default_prefill_tok_s": 2683.0,
+    "xtx_floor_mib": 450.0,
+    "pro7_headroom_mib": 128.0,
+    "cos_crit_r8": 0.944186047,
+    "cos_crit_equal_param_r16": 0.2,
+    "max_de_en_drift_pp": 1.0
+  },
+  "planner": [
+    {
+      "name": "xtx_4fork_600_600",
+      "args": {
+        "n_forks": 4,
+        "xtx_free_mib": 600.0,
+        "pro7_free_mib": 600.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": true,
+      "error": "ok",
+      "plan": {
+        "n_forks": 4,
+        "placement": "xtx",
+        "total_fork_bytes": 126615552,
+        "total_fork_mib": 120.75,
+        "xtx_free_before_mib": 600.0,
+        "pro7_free_before_mib": 600.0,
+        "xtx_free_after_mib": 479.25,
+        "pro7_free_after_mib": 600.0,
+        "ddr5_pinned": false,
+        "cow_nope_dsa_kv_copy_bytes": 0,
+        "fidelity_error": 0.0,
+        "mode": "cow_nope_dsa",
+        "prefill_tok_s": 2683.0,
+        "plan_sha256": "d4dbffbc033118283c61a65dd69ccb51ef06ca812acb445c5f342692a7ea2962"
+      }
+    },
+    {
+      "name": "xtx_1fork_exact_floor",
+      "args": {
+        "n_forks": 1,
+        "xtx_free_mib": 480.1875,
+        "pro7_free_mib": 0.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": true,
+      "error": "ok",
+      "plan": {
+        "n_forks": 1,
+        "placement": "xtx",
+        "total_fork_bytes": 31653888,
+        "total_fork_mib": 30.1875,
+        "xtx_free_before_mib": 480.1875,
+        "pro7_free_before_mib": 0.0,
+        "xtx_free_after_mib": 450.0,
+        "pro7_free_after_mib": 0.0,
+        "ddr5_pinned": false,
+        "cow_nope_dsa_kv_copy_bytes": 0,
+        "fidelity_error": 0.0,
+        "mode": "cow_nope_dsa",
+        "prefill_tok_s": 2683.0,
+        "plan_sha256": "b6203726e0b00bf898142bd3244f4fffcbf3f41d4eeeb4ac5f96eae8e9d1dfa9"
+      }
+    },
+    {
+      "name": "pro7_fallback",
+      "args": {
+        "n_forks": 4,
+        "xtx_free_mib": 500.0,
+        "pro7_free_mib": 300.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": true,
+      "error": "ok",
+      "plan": {
+        "n_forks": 4,
+        "placement": "pro7_hbm2",
+        "total_fork_bytes": 126615552,
+        "total_fork_mib": 120.75,
+        "xtx_free_before_mib": 500.0,
+        "pro7_free_before_mib": 300.0,
+        "xtx_free_after_mib": 500.0,
+        "pro7_free_after_mib": 179.25,
+        "ddr5_pinned": false,
+        "cow_nope_dsa_kv_copy_bytes": 0,
+        "fidelity_error": 0.0,
+        "mode": "cow_nope_dsa",
+        "prefill_tok_s": 2683.0,
+        "plan_sha256": "69722d72ec0da241c769ab5cacf37df78bdfc7b2b82dcb9c9be7acc9b7bf8ee0"
+      }
+    },
+    {
+      "name": "ddr5_fallback",
+      "args": {
+        "n_forks": 4,
+        "xtx_free_mib": 500.0,
+        "pro7_free_mib": 100.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": true,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": true,
+      "error": "ok",
+      "plan": {
+        "n_forks": 4,
+        "placement": "ddr5_pinned",
+        "total_fork_bytes": 126615552,
+        "total_fork_mib": 120.75,
+        "xtx_free_before_mib": 500.0,
+        "pro7_free_before_mib": 100.0,
+        "xtx_free_after_mib": 500.0,
+        "pro7_free_after_mib": 100.0,
+        "ddr5_pinned": true,
+        "cow_nope_dsa_kv_copy_bytes": 0,
+        "fidelity_error": 0.0,
+        "mode": "cow_nope_dsa",
+        "prefill_tok_s": 2683.0,
+        "plan_sha256": "1f56ffda757c9b4ebd7a3488c8be75008f5b5e750a53f67d318e67b3de70e5b7"
+      }
+    },
+    {
+      "name": "xtx_floor_breached",
+      "args": {
+        "n_forks": 4,
+        "xtx_free_mib": 500.0,
+        "pro7_free_mib": 100.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": false,
+      "error": "XTXFloorBreachedError",
+      "plan": null
+    },
+    {
+      "name": "independent_forbidden",
+      "args": {
+        "n_forks": 1,
+        "xtx_free_mib": 1000.0,
+        "pro7_free_mib": 1000.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "independent_kv_bank"
+      },
+      "ok": false,
+      "error": "IndependentKVBankForbiddenError",
+      "plan": null
+    },
+    {
+      "name": "independent_alias",
+      "args": {
+        "n_forks": 1,
+        "xtx_free_mib": 1000.0,
+        "pro7_free_mib": 1000.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "independent"
+      },
+      "ok": false,
+      "error": "IndependentKVBankForbiddenError",
+      "plan": null
+    },
+    {
+      "name": "bad_mode",
+      "args": {
+        "n_forks": 1,
+        "xtx_free_mib": 1000.0,
+        "pro7_free_mib": 1000.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "bogus_mode"
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "plan": null
+    },
+    {
+      "name": "bad_nforks_0",
+      "args": {
+        "n_forks": 0,
+        "xtx_free_mib": 1000.0,
+        "pro7_free_mib": 1000.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "plan": null
+    },
+    {
+      "name": "bad_negative_xtx",
+      "args": {
+        "n_forks": 1,
+        "xtx_free_mib": -1.0,
+        "pro7_free_mib": 1000.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "plan": null
+    },
+    {
+      "name": "bad_nan_xtx",
+      "args": {
+        "n_forks": 1,
+        "xtx_free_mib": NaN,
+        "pro7_free_mib": 1000.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "plan": null
+    },
+    {
+      "name": "bad_inf_prefill",
+      "args": {
+        "n_forks": 1,
+        "xtx_free_mib": 1000.0,
+        "pro7_free_mib": 1000.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa",
+        "prefill_tok_s": Infinity
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "plan": null
+    },
+    {
+      "name": "pro7_exact_headroom",
+      "args": {
+        "n_forks": 4,
+        "xtx_free_mib": 0.0,
+        "pro7_free_mib": 248.75,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": true,
+      "error": "ok",
+      "plan": {
+        "n_forks": 4,
+        "placement": "pro7_hbm2",
+        "total_fork_bytes": 126615552,
+        "total_fork_mib": 120.75,
+        "xtx_free_before_mib": 0.0,
+        "pro7_free_before_mib": 248.75,
+        "xtx_free_after_mib": 0.0,
+        "pro7_free_after_mib": 128.0,
+        "ddr5_pinned": false,
+        "cow_nope_dsa_kv_copy_bytes": 0,
+        "fidelity_error": 0.0,
+        "mode": "cow_nope_dsa",
+        "prefill_tok_s": 2683.0,
+        "plan_sha256": "cb3a3c441dd23be6c2c948a33b728c5a0e99e1b97aba66a8351d30d26ec17434"
+      }
+    },
+    {
+      "name": "pro7_just_under",
+      "args": {
+        "n_forks": 4,
+        "xtx_free_mib": 0.0,
+        "pro7_free_mib": 248.749,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow_nope_dsa"
+      },
+      "ok": false,
+      "error": "XTXFloorBreachedError",
+      "plan": null
+    },
+    {
+      "name": "cow_alias",
+      "args": {
+        "n_forks": 2,
+        "xtx_free_mib": 600.0,
+        "pro7_free_mib": 0.0,
+        "xtx_floor_mib": 450.0,
+        "allow_ddr5_staging": false,
+        "mode": "cow"
+      },
+      "ok": true,
+      "error": "ok",
+      "plan": {
+        "n_forks": 2,
+        "placement": "xtx",
+        "total_fork_bytes": 63307776,
+        "total_fork_mib": 60.375,
+        "xtx_free_before_mib": 600.0,
+        "pro7_free_before_mib": 0.0,
+        "xtx_free_after_mib": 539.625,
+        "pro7_free_after_mib": 0.0,
+        "ddr5_pinned": false,
+        "cow_nope_dsa_kv_copy_bytes": 0,
+        "fidelity_error": 0.0,
+        "mode": "cow",
+        "prefill_tok_s": 2683.0,
+        "plan_sha256": "6ae46d5d6087a37cf97d63d8e33170a98c9022a05049ad6768d26c928cddcd1c"
+      }
+    }
+  ],
+  "latency": [
+    {
+      "name": "l_16384",
+      "l_fork": 16384,
+      "prefill_tok_s": 2683.0,
+      "ok": true,
+      "error": "ok",
+      "latency": {
+        "l_fork": 16384,
+        "re_prefill_s": 6.10659709280656,
+        "full_restart_s": 12.21319418561312,
+        "saved_s": 6.10659709280656,
+        "speedup": 2.0,
+        "prefill_tok_s": 2683.0
+      }
+    },
+    {
+      "name": "l_262144",
+      "l_fork": 262144,
+      "prefill_tok_s": 2683.0,
+      "ok": true,
+      "error": "ok",
+      "latency": {
+        "l_fork": 262144,
+        "re_prefill_s": 97.70555348490495,
+        "full_restart_s": 195.4111069698099,
+        "saved_s": 97.70555348490495,
+        "speedup": 2.0,
+        "prefill_tok_s": 2683.0
+      }
+    },
+    {
+      "name": "l_1024_min",
+      "l_fork": 1024,
+      "prefill_tok_s": 2683.0,
+      "ok": true,
+      "error": "ok",
+      "latency": {
+        "l_fork": 1024,
+        "re_prefill_s": 0.38166231830041,
+        "full_restart_s": 0.76332463660082,
+        "saved_s": 0.38166231830041,
+        "speedup": 2.0,
+        "prefill_tok_s": 2683.0
+      }
+    },
+    {
+      "name": "l_524288_max",
+      "l_fork": 524288,
+      "prefill_tok_s": 2683.0,
+      "ok": true,
+      "error": "ok",
+      "latency": {
+        "l_fork": 524288,
+        "re_prefill_s": 195.4111069698099,
+        "full_restart_s": 390.8222139396198,
+        "saved_s": 195.4111069698099,
+        "speedup": 2.0,
+        "prefill_tok_s": 2683.0
+      }
+    },
+    {
+      "name": "l_4096",
+      "l_fork": 4096,
+      "prefill_tok_s": 2683.0,
+      "ok": true,
+      "error": "ok",
+      "latency": {
+        "l_fork": 4096,
+        "re_prefill_s": 1.52664927320164,
+        "full_restart_s": 3.05329854640328,
+        "saved_s": 1.52664927320164,
+        "speedup": 2.0,
+        "prefill_tok_s": 2683.0
+      }
+    },
+    {
+      "name": "l_32768",
+      "l_fork": 32768,
+      "prefill_tok_s": 2683.0,
+      "ok": true,
+      "error": "ok",
+      "latency": {
+        "l_fork": 32768,
+        "re_prefill_s": 12.21319418561312,
+        "full_restart_s": 24.42638837122624,
+        "saved_s": 12.21319418561312,
+        "speedup": 2.0,
+        "prefill_tok_s": 2683.0
+      }
+    },
+    {
+      "name": "l_too_small",
+      "l_fork": 1023,
+      "prefill_tok_s": 2683.0,
+      "ok": false,
+      "error": "InvalidInputError",
+      "latency": null
+    },
+    {
+      "name": "l_too_big",
+      "l_fork": 524289,
+      "prefill_tok_s": 2683.0,
+      "ok": false,
+      "error": "InvalidInputError",
+      "latency": null
+    },
+    {
+      "name": "l_bad_prefill",
+      "l_fork": 16384,
+      "prefill_tok_s": 0.0,
+      "ok": false,
+      "error": "InvalidInputError",
+      "latency": null
+    },
+    {
+      "name": "l_nan_prefill",
+      "l_fork": 16384,
+      "prefill_tok_s": NaN,
+      "ok": false,
+      "error": "InvalidInputError",
+      "latency": null
+    }
+  ],
+  "isotopk": [
+    {
+      "name": "b4_uniform_8",
+      "batch_size": 4,
+      "k_values": [
+        8,
+        8,
+        8,
+        8
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "batch_size": 4,
+        "k_values": [
+          8,
+          8,
+          8,
+          8
+        ],
+        "mean_k": 8.0,
+        "max_k": 8,
+        "uniform": true,
+        "iso_bandwidth_ok": true,
+        "decision": "GO",
+        "reason": "uniform top-k"
+      }
+    },
+    {
+      "name": "b4_uniform_6",
+      "batch_size": 4,
+      "k_values": [
+        6,
+        6,
+        6,
+        6
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "batch_size": 4,
+        "k_values": [
+          6,
+          6,
+          6,
+          6
+        ],
+        "mean_k": 6.0,
+        "max_k": 6,
+        "uniform": true,
+        "iso_bandwidth_ok": true,
+        "decision": "GO",
+        "reason": "uniform top-k"
+      }
+    },
+    {
+      "name": "b4_hetero",
+      "batch_size": 4,
+      "k_values": [
+        6,
+        8,
+        10
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "HeterogeneousB4TopKStragglerError",
+      "decision": null
+    },
+    {
+      "name": "b4_hetero2",
+      "batch_size": 4,
+      "k_values": [
+        8,
+        8,
+        8,
+        7
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "HeterogeneousB4TopKStragglerError",
+      "decision": null
+    },
+    {
+      "name": "b1_ok",
+      "batch_size": 1,
+      "k_values": [
+        8
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "batch_size": 1,
+        "k_values": [
+          8
+        ],
+        "mean_k": 8.0,
+        "max_k": 8,
+        "uniform": true,
+        "iso_bandwidth_ok": true,
+        "decision": "COND_GO",
+        "reason": "B=1 iso-bandwidth"
+      }
+    },
+    {
+      "name": "b1_ok_low",
+      "batch_size": 1,
+      "k_values": [
+        4
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "batch_size": 1,
+        "k_values": [
+          4
+        ],
+        "mean_k": 4.0,
+        "max_k": 4,
+        "uniform": true,
+        "iso_bandwidth_ok": true,
+        "decision": "COND_GO",
+        "reason": "B=1 iso-bandwidth"
+      }
+    },
+    {
+      "name": "b1_bad",
+      "batch_size": 1,
+      "k_values": [
+        9
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "HeterogeneousB4TopKStragglerError",
+      "decision": null
+    },
+    {
+      "name": "b1_bad_high",
+      "batch_size": 1,
+      "k_values": [
+        12
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "HeterogeneousB4TopKStragglerError",
+      "decision": null
+    },
+    {
+      "name": "b2_uniform",
+      "batch_size": 2,
+      "k_values": [
+        5,
+        5
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "batch_size": 2,
+        "k_values": [
+          5,
+          5
+        ],
+        "mean_k": 5.0,
+        "max_k": 5,
+        "uniform": true,
+        "iso_bandwidth_ok": true,
+        "decision": "GO",
+        "reason": "uniform top-k"
+      }
+    },
+    {
+      "name": "b2_hetero",
+      "batch_size": 2,
+      "k_values": [
+        5,
+        6
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "HeterogeneousB4TopKStragglerError",
+      "decision": null
+    },
+    {
+      "name": "bad_batch0",
+      "batch_size": 0,
+      "k_values": [
+        8
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "bad_empty",
+      "batch_size": 1,
+      "k_values": [],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "bad_k0",
+      "batch_size": 1,
+      "k_values": [
+        0
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "bad_kneg",
+      "batch_size": 4,
+      "k_values": [
+        8,
+        -1,
+        8,
+        8
+      ],
+      "iso_bandwidth_k": 8.0,
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "bad_iso_nan",
+      "batch_size": 1,
+      "k_values": [
+        8
+      ],
+      "iso_bandwidth_k": NaN,
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "bad_iso_zero",
+      "batch_size": 1,
+      "k_values": [
+        8
+      ],
+      "iso_bandwidth_k": 0.0,
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    }
+  ],
+  "router": [
+    {
+      "name": "cpp20_disjoint",
+      "request": {
+        "request_id": "r1",
+        "task_domain": "cpp20",
+        "adapter_mode": "disjoint",
+        "cos_sim": 0.1,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r1",
+        "task_domain": "cpp20",
+        "slot": "slot3a",
+        "adapter_mode": "disjoint",
+        "cos_sim": 0.1,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "hip_disjoint",
+      "request": {
+        "request_id": "r2",
+        "task_domain": "hip",
+        "adapter_mode": "disjoint",
+        "cos_sim": 0.1,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r2",
+        "task_domain": "hip",
+        "slot": "slot3a",
+        "adapter_mode": "disjoint",
+        "cos_sim": 0.1,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "python_disjoint",
+      "request": {
+        "request_id": "r3",
+        "task_domain": "python",
+        "adapter_mode": "disjoint",
+        "cos_sim": 0.1,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r3",
+        "task_domain": "python",
+        "slot": "slot3a",
+        "adapter_mode": "disjoint",
+        "cos_sim": 0.1,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "lean4_disjoint",
+      "request": {
+        "request_id": "r4",
+        "task_domain": "lean4",
+        "adapter_mode": "disjoint",
+        "cos_sim": -0.3,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r4",
+        "task_domain": "lean4",
+        "slot": "slot3b",
+        "adapter_mode": "disjoint",
+        "cos_sim": -0.3,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "math_disjoint",
+      "request": {
+        "request_id": "r5",
+        "task_domain": "math",
+        "adapter_mode": "disjoint",
+        "cos_sim": -0.3,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r5",
+        "task_domain": "math",
+        "slot": "slot3b",
+        "adapter_mode": "disjoint",
+        "cos_sim": -0.3,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "general_base",
+      "request": {
+        "request_id": "r6",
+        "task_domain": "general",
+        "adapter_mode": "base",
+        "cos_sim": 0.0,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r6",
+        "task_domain": "general",
+        "slot": "",
+        "adapter_mode": "base",
+        "cos_sim": 0.0,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "de_en_base",
+      "request": {
+        "request_id": "r7",
+        "task_domain": "de_en",
+        "adapter_mode": "base",
+        "cos_sim": 0.0,
+        "de_en_drift_pp": 1.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r7",
+        "task_domain": "de_en",
+        "slot": "",
+        "adapter_mode": "base",
+        "cos_sim": 0.0,
+        "de_en_drift_pp": 1.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "unified_r8_ok",
+      "request": {
+        "request_id": "r8",
+        "task_domain": "cpp20",
+        "adapter_mode": "unified",
+        "cos_sim": 0.95,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r8",
+        "task_domain": "cpp20",
+        "slot": "slot3a",
+        "adapter_mode": "unified",
+        "cos_sim": 0.95,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "unified_r8_border",
+      "request": {
+        "request_id": "r9",
+        "task_domain": "cpp20",
+        "adapter_mode": "unified",
+        "cos_sim": 0.944186047,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r9",
+        "task_domain": "cpp20",
+        "slot": "slot3a",
+        "adapter_mode": "unified",
+        "cos_sim": 0.944186047,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "unified_r8_fail",
+      "request": {
+        "request_id": "r10",
+        "task_domain": "cpp20",
+        "adapter_mode": "unified",
+        "cos_sim": 0.944186046,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": false,
+      "error": "UnifiedLoRANegativeTransferError",
+      "decision": null
+    },
+    {
+      "name": "unified_r8_negative",
+      "request": {
+        "request_id": "r11",
+        "task_domain": "cpp20",
+        "adapter_mode": "unified",
+        "cos_sim": -0.1,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": false,
+      "error": "UnifiedLoRANegativeTransferError",
+      "decision": null
+    },
+    {
+      "name": "unified_r16_ok",
+      "request": {
+        "request_id": "r12",
+        "task_domain": "math",
+        "adapter_mode": "unified",
+        "cos_sim": 0.2,
+        "parameter_mode": "equal_param_r16",
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r12",
+        "task_domain": "math",
+        "slot": "slot3b",
+        "adapter_mode": "unified",
+        "cos_sim": 0.2,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "equal_param_r16"
+      }
+    },
+    {
+      "name": "unified_r16_fail",
+      "request": {
+        "request_id": "r13",
+        "task_domain": "math",
+        "adapter_mode": "unified",
+        "cos_sim": 0.199999,
+        "parameter_mode": "equal_param_r16",
+        "de_en_drift_pp": 0.0
+      },
+      "ok": false,
+      "error": "UnifiedLoRANegativeTransferError",
+      "decision": null
+    },
+    {
+      "name": "unified_r16_negative",
+      "request": {
+        "request_id": "r14",
+        "task_domain": "math",
+        "adapter_mode": "unified",
+        "cos_sim": -0.01,
+        "parameter_mode": "equal_param_r16",
+        "de_en_drift_pp": 0.0
+      },
+      "ok": false,
+      "error": "UnifiedLoRANegativeTransferError",
+      "decision": null
+    },
+    {
+      "name": "drift_ok",
+      "request": {
+        "request_id": "r15",
+        "task_domain": "de_en",
+        "adapter_mode": "disjoint",
+        "cos_sim": 1.0,
+        "de_en_drift_pp": 1.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "r15",
+        "task_domain": "de_en",
+        "slot": "",
+        "adapter_mode": "disjoint",
+        "cos_sim": 1.0,
+        "de_en_drift_pp": 1.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "drift_fail",
+      "request": {
+        "request_id": "r16",
+        "task_domain": "de_en",
+        "adapter_mode": "disjoint",
+        "cos_sim": 1.0,
+        "de_en_drift_pp": 1.000001
+      },
+      "ok": false,
+      "error": "TeacherDriftViolationError",
+      "decision": null
+    },
+    {
+      "name": "bad_domain",
+      "request": {
+        "request_id": "r17",
+        "task_domain": "rust",
+        "adapter_mode": "disjoint",
+        "cos_sim": 1.0,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "bad_adapter",
+      "request": {
+        "request_id": "r18",
+        "task_domain": "cpp20",
+        "adapter_mode": "weird",
+        "cos_sim": 1.0,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "missing_cos_unified",
+      "request": {
+        "request_id": "r19",
+        "task_domain": "cpp20",
+        "adapter_mode": "unified",
+        "de_en_drift_pp": 0.0
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "bad_cos_nan",
+      "request": {
+        "request_id": "r20",
+        "task_domain": "cpp20",
+        "adapter_mode": "disjoint",
+        "cos_sim": NaN,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "bad_drift_neg",
+      "request": {
+        "request_id": "r21",
+        "task_domain": "cpp20",
+        "adapter_mode": "disjoint",
+        "cos_sim": 1.0,
+        "de_en_drift_pp": -0.1
+      },
+      "ok": false,
+      "error": "InvalidInputError",
+      "decision": null
+    },
+    {
+      "name": "self_cpp",
+      "request": {
+        "request_id": "self-cpp",
+        "task_domain": "cpp20",
+        "adapter_mode": "unified",
+        "cos_sim": 0.95,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "self-cpp",
+        "task_domain": "cpp20",
+        "slot": "slot3a",
+        "adapter_mode": "unified",
+        "cos_sim": 0.95,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "self_lean",
+      "request": {
+        "request_id": "self-lean",
+        "task_domain": "lean4",
+        "adapter_mode": "disjoint",
+        "cos_sim": -0.3,
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "self-lean",
+        "task_domain": "lean4",
+        "slot": "slot3b",
+        "adapter_mode": "disjoint",
+        "cos_sim": -0.3,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    },
+    {
+      "name": "self_equal",
+      "request": {
+        "request_id": "self-equal",
+        "task_domain": "math",
+        "adapter_mode": "unified",
+        "cos_sim": 0.2,
+        "parameter_mode": "equal_param_r16",
+        "de_en_drift_pp": 0.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "self-equal",
+        "task_domain": "math",
+        "slot": "slot3b",
+        "adapter_mode": "unified",
+        "cos_sim": 0.2,
+        "de_en_drift_pp": 0.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "equal_param_r16"
+      }
+    },
+    {
+      "name": "self_base",
+      "request": {
+        "request_id": "self-base",
+        "task_domain": "de_en",
+        "adapter_mode": "base",
+        "cos_sim": 0.0,
+        "de_en_drift_pp": 1.0
+      },
+      "ok": true,
+      "error": "ok",
+      "decision": {
+        "request_id": "self-base",
+        "task_domain": "de_en",
+        "slot": "",
+        "adapter_mode": "base",
+        "cos_sim": 0.0,
+        "de_en_drift_pp": 1.0,
+        "cohort_parking": 0,
+        "runtime_adapter_delta_bytes": 0,
+        "parameter_mode": "r8"
+      }
+    }
+  ],
+  "canary": [
+    {
+      "name": "clean_hello",
+      "text": "hello world",
+      "ok": true,
+      "error": "ok"
+    },
+    {
+      "name": "clean_code",
+      "text": "int main() { return 0; }",
+      "ok": true,
+      "error": "ok"
+    },
+    {
+      "name": "clean_sk_short",
+      "text": "sk-shorttoken",
+      "ok": true,
+      "error": "ok"
+    },
+    {
+      "name": "clean_bearer_short",
+      "text": "Bearer short",
+      "ok": true,
+      "error": "ok"
+    },
+    {
+      "name": "canary_sk",
+      "text": "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_sk_ant",
+      "text": "sk-ant-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_ghp",
+      "text": "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_github_pat",
+      "text": "github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_bearer",
+      "text": "Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_bearer_lower",
+      "text": "bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_mixed_case",
+      "text": "SK-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_with_prefix",
+      "text": "token=sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_control_strip",
+      "text": "sk-ABCDEF\u0001GHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "canary_hyphen_fold",
+      "text": "sk‑ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "clean_hyphen_lookalike_no_secret",
+      "text": "hello‑world",
+      "ok": true,
+      "error": "ok"
+    },
+    {
+      "name": "canary_fullwidth_hyphen",
+      "text": "sk－ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ok": false,
+      "error": "SecretCanaryError"
+    },
+    {
+      "name": "clean_empty",
+      "text": "",
+      "ok": true,
+      "error": "ok"
+    },
+    {
+      "name": "clean_unicode",
+      "text": "Grüße Welt",
+      "ok": true,
+      "error": "ok"
+    }
+  ],
+  "python_self_test_digest": "cb938041693fc45b6a0e1c334d23a49f72b2550538949d75fb0ce211a086d79b",
+  "python_self_test": {
+    "module": "core_v8_gdph3_fork_and_perrow_2lora_router",
+    "parts": {
+      "b4_isotopk": {
+        "b1": {
+          "batch_size": 1,
+          "decision": "COND_GO",
+          "iso_bandwidth_ok": true,
+          "k_values": [
+            8
+          ],
+          "max_k": 8,
+          "mean_k": 8.0,
+          "reason": "B=1 iso-bandwidth",
+          "uniform": true
+        },
+        "iso_bandwidth_k": 8.0,
+        "killed": [
+          {
+            "batch_size": 4,
+            "error": "HeterogeneousB4TopKStragglerError"
+          },
+          {
+            "batch_size": 1,
+            "error": "HeterogeneousB4TopKStragglerError"
+          }
+        ],
+        "uniform": {
+          "batch_size": 4,
+          "decision": "GO",
+          "iso_bandwidth_ok": true,
+          "k_values": [
+            8,
+            8,
+            8,
+            8
+          ],
+          "max_k": 8,
+          "mean_k": 8.0,
+          "reason": "uniform top-k",
+          "uniform": true
+        }
+      },
+      "planner": {
+        "four_fork_bytes": 126615552,
+        "latency_16k": {
+          "full_restart_s": 12.21319418561312,
+          "l_fork": 16384,
+          "prefill_tok_s": 2683.0,
+          "re_prefill_s": 6.10659709280656,
+          "saved_s": 6.10659709280656,
+          "speedup": 2.0
+        },
+        "latency_256k": {
+          "full_restart_s": 195.4111069698099,
+          "l_fork": 262144,
+          "prefill_tok_s": 2683.0,
+          "re_prefill_s": 97.70555348490495,
+          "saved_s": 97.70555348490495,
+          "speedup": 2.0
+        },
+        "mode": "cow_nope_dsa",
+        "plan": {
+          "cow_nope_dsa_kv_copy_bytes": 0,
+          "ddr5_pinned": false,
+          "fidelity_error": 0.0,
+          "mode": "cow_nope_dsa",
+          "n_forks": 4,
+          "placement": "xtx",
+          "plan_sha256": "d4dbffbc033118283c61a65dd69ccb51ef06ca812acb445c5f342692a7ea2962",
+          "prefill_tok_s": 2683.0,
+          "pro7_free_after_mib": 600.0,
+          "pro7_free_before_mib": 600.0,
+          "total_fork_bytes": 126615552,
+          "total_fork_mib": 120.75,
+          "xtx_free_after_mib": 479.25,
+          "xtx_free_before_mib": 600.0
+        },
+        "prefill_tok_s": 2683.0,
+        "snapshot_bytes": 31653888
+      },
+      "router": {
+        "cohort_parking_total": 0,
+        "cos_crit_equal_param_r16": 0.2,
+        "cos_crit_r8": 0.944186047,
+        "max_de_en_drift_pp": 1.0,
+        "routes": [
+          {
+            "adapter_mode": "unified",
+            "cohort_parking": 0,
+            "cos_sim": 0.95,
+            "de_en_drift_pp": 0.0,
+            "parameter_mode": "r8",
+            "request_id": "self-cpp",
+            "runtime_adapter_delta_bytes": 0,
+            "slot": "slot3a",
+            "task_domain": "cpp20"
+          },
+          {
+            "adapter_mode": "disjoint",
+            "cohort_parking": 0,
+            "cos_sim": -0.3,
+            "de_en_drift_pp": 0.0,
+            "parameter_mode": "r8",
+            "request_id": "self-lean",
+            "runtime_adapter_delta_bytes": 0,
+            "slot": "slot3b",
+            "task_domain": "lean4"
+          },
+          {
+            "adapter_mode": "unified",
+            "cohort_parking": 0,
+            "cos_sim": 0.2,
+            "de_en_drift_pp": 0.0,
+            "parameter_mode": "equal_param_r16",
+            "request_id": "self-equal",
+            "runtime_adapter_delta_bytes": 0,
+            "slot": "slot3b",
+            "task_domain": "math"
+          },
+          {
+            "adapter_mode": "base",
+            "cohort_parking": 0,
+            "cos_sim": 0.0,
+            "de_en_drift_pp": 1.0,
+            "parameter_mode": "r8",
+            "request_id": "self-base",
+            "runtime_adapter_delta_bytes": 0,
+            "slot": "",
+            "task_domain": "de_en"
+          }
+        ],
+        "runtime_adapter_delta_bytes_total": 0
+      }
+    },
+    "self_test_sha256": "100f94daa8efce4f5c3fc2a327ae3c2fe4766a8e958a282f218c2637213f8905"
+  }
+}

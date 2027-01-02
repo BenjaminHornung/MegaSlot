@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -51,6 +52,7 @@ namespace hf::nemochonk::w135c {
 
 inline constexpr const char* kEnvName = "NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE";
 inline constexpr int kMaxSlots = 8;  // == kBatchMtpMaxSlots == NemoChonkEngine::MAX_BATCH_SLOTS
+inline constexpr const char* kTrieFusionEnvName = "NEFON_B4_ZERO_SYNC_TRIE_FUSION";
 
 // Determinism of lora_batch_active_ with respect to the (unsynced) draft ids.
 enum class LoraBatchActive : int {
@@ -62,6 +64,11 @@ enum class LoraBatchActive : int {
     // gated phase, so lora_batch_active_ is guaranteed true regardless of draft tokens (the host
     // loop ORs all rows including row 0). Deterministic-true; bit-identical to legacy.
     RootRowGuaranteedActive = 4,
+    // Wave-137-D Fix 1 (NEFON_B4_ZERO_SYNC_PHASE_BARRIER): the phase-barrier is armed (MTP gate
+    // stops before emitting tokens that could enter the gated phase; SpecSplice is already
+    // phase-barriered) AND the root row does NOT satisfy the gated phase for ANY slot, so no row
+    // 0..M-1 can enter the gated phase -> lora_batch_active_ is guaranteed FALSE. Deterministic-false.
+    AllSlotsGuaranteedInactive = 5,
 };
 
 [[nodiscard]] inline const char* lora_batch_active_name(LoraBatchActive d) noexcept {
@@ -71,6 +78,7 @@ enum class LoraBatchActive : int {
         case LoraBatchActive::GateAllTrue: return "gate_all_true";
         case LoraBatchActive::Ambiguous: return "ambiguous";
         case LoraBatchActive::RootRowGuaranteedActive: return "root_row_guaranteed_active";
+        case LoraBatchActive::AllSlotsGuaranteedInactive: return "all_slots_guaranteed_inactive";
     }
     return "unknown";
 }
@@ -92,6 +100,14 @@ enum class LoraBatchActive : int {
     // Only meaningful when !lora_batch_active_is_ambiguous(d).
     return d == LoraBatchActive::AlwaysTrue || d == LoraBatchActive::GateAllTrue ||
            d == LoraBatchActive::RootRowGuaranteedActive;
+    // AllSlotsGuaranteedInactive is deterministic FALSE (not ambiguous, not true).
+}
+
+// Wave-137-D Fix 1: two barrier slots suffice for gated phase 1 or 2.
+// phase_step enters phase 1 only via think_open; enters phase 2 via think_close or
+// inst_close (!expect_think && has_chat_markers). The engine sets the matching tokens.
+[[nodiscard]] constexpr bool phase_barrier_covers_gate(int phase_gate) noexcept {
+    return phase_gate == 1 || phase_gate == 2;
 }
 
 // Refine an Ambiguous classification with root-row evidence. Only the Ambiguous case
@@ -104,6 +120,30 @@ enum class LoraBatchActive : int {
         return LoraBatchActive::RootRowGuaranteedActive;
     }
     return base;
+}
+
+// Wave-137-D Fix 1: refine Ambiguous with phase-barrier evidence. When the barrier is armed and
+// covers the gate, and NO root row satisfies the gated phase, every row 0..M-1 is guaranteed to
+// remain outside the gated phase (MTP gate stops before emitting phase-change tokens; SpecSplice
+// suffixes already passed apply_speculative_phase_barrier) -> lora_batch_active_ is deterministically
+// FALSE. RootRowGuaranteedActive (any root in gate) takes precedence.
+[[nodiscard]] constexpr LoraBatchActive classify_lora_batch_active_with_phase_barrier(
+    bool phase_tracking, bool per_row_active, bool slot2_active, int phase_gate,
+    bool root_row_guaranteed_active, bool phase_barrier_armed,
+    bool expect_think = true, bool has_chat_markers = false, int64_t inst_close_id = -1) noexcept {
+    const LoraBatchActive base = classify_lora_batch_active(phase_tracking, per_row_active, slot2_active, phase_gate);
+    if (base != LoraBatchActive::Ambiguous) return base;
+    if (root_row_guaranteed_active) return LoraBatchActive::RootRowGuaranteedActive;
+    if (phase_barrier_armed && phase_barrier_covers_gate(phase_gate)) {
+        // Gate 2 (AnswerOnly): inst_close can enter phase 2 when !expect_think && has_chat_markers.
+        // MTP gate blocks it (gate-aware tok_b) but SpecSplice suffixes pass only the
+        // think_open/think_close/eos/stop barrier — inst_close is not blocked there. Conservative.
+        if (phase_gate == 2 && !expect_think && has_chat_markers && inst_close_id >= 0) {
+            return LoraBatchActive::Ambiguous;
+        }
+        return LoraBatchActive::AllSlotsGuaranteedInactive;
+    }
+    return LoraBatchActive::Ambiguous;
 }
 
 // ---- marker-driven per-row state transitions -----------------------------------------------------
@@ -174,6 +214,13 @@ struct SpliceOverride {
     int32_t slot_ids[kMaxSlots] = {};
     int32_t suffix_k[kMaxSlots] = {};        // raw CPU lookup counts (pre-merge)
     int32_t suffix_ids[kMaxSlots][4] = {};   // raw CPU lookup ids
+    // W137-B (NEFON_B4_ZERO_SYNC_TRIE_FUSION): pre-draft host SymbolTrie candidates
+    // (already-committed tokens only). Consumed by the 1x32 pack kernel and replayed host-side
+    // after the Verify sync. Same single H2D copy as the rest of this struct (0 extra syncs/copies).
+    bool trie_fusion = false;                 // NEFON_B4_ZERO_SYNC_TRIE_FUSION armed for this step
+    float trie_mtp_prob_max = 0.75f;          // W135-D gate: p0 >= this => keep FastMTP
+    int32_t trie_k[kMaxSlots] = {};           // barrier-truncated trie candidate count per slot
+    int32_t trie_ids[kMaxSlots][4] = {};      // barrier-truncated trie candidate ids per slot
 };
 
 // Per-slot decision of select() given the running `budget` (advanced exactly as legacy does on a win).
@@ -192,6 +239,43 @@ W135C_HD inline int clamp_slot_n_emit(const Ctrl& dc, int b) noexcept {
     return w134c::clamp_n_emit(dc.n_emit[b], dc.want_k[b]);
 }
 
+// W137-B: one-slot 3-way draft decision (SpecSplice > SymbolTrie [mtp_prob_max gate] > FastMTP).
+// Pure and side-effect free: shared by the 1x32 pack kernel (device) and the host post-Verify-sync
+// replay / test oracle. EXACT same priority cascade as legacy W134-E + W135-D:
+//   - SpecSplice wins (k_sp >= 2) -> caller uses splice ids (this helper is not consulted for ids).
+//   - else if trie_fusion && trie_k>=1 && k_mtp>=1: read raw p0 = out_draft_probs[b][0];
+//       isfinite(p0) && p0 >= mtp_prob_max => keep FastMTP (mtp_highconf_skip).
+//       else => use trie front [0..min(trie_k,k_mtp)-1], keep FastMTP padding [trie_use..k_mtp-1].
+//   - else keep FastMTP.
+struct TrieFusionPick {
+    bool use_trie = false;          // overwrite front [0..trie_use-1] with trie ids
+    bool mtp_highconf_skip = false; // trie candidate existed but raw p0 gate kept FastMTP
+    int32_t trie_use = 0;           // number of trie tokens used at front (<= k_mtp)
+};
+
+W135C_HD inline bool w135c_isfinite_f32(float v) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    return !!isfinite(v);
+#else
+    return std::isfinite(v);
+#endif
+}
+
+W135C_HD inline TrieFusionPick decide_trie_fusion(
+    bool trie_fusion_enabled, int32_t trie_k_slot, float p0_raw, int k_mtp, float mtp_prob_max) noexcept {
+    TrieFusionPick out{};
+    if (!trie_fusion_enabled || trie_k_slot < 1 || k_mtp < 1) return out;
+    // W135-D: do not overwrite a high-confidence FastMTP draft (NaN/Inf => !isfinite => no skip).
+    if (w135c_isfinite_f32(p0_raw) && p0_raw >= mtp_prob_max) {
+        out.mtp_highconf_skip = true;
+        return out;
+    }
+    const int k = (static_cast<int>(trie_k_slot) < k_mtp) ? static_cast<int>(trie_k_slot) : k_mtp;
+    if (k < 1) return out;
+    out.use_trie = true;
+    out.trie_use = static_cast<int32_t>(k);
+    return out;
+}
 // Host / oracle form: all slots at once.
 template <class Ctrl>
 W135C_HD inline void resolve_splice_merge(const Ctrl& dc, const SpliceOverride& sp, int32_t* k_final) noexcept {
@@ -242,22 +326,37 @@ W135C_HD inline void pack_verify_draft_slot_live(
     int k_sp /* resolve_splice_merge_slot() when a.splice, else 0 */) noexcept
 {
     if (pkt.slot_dk[b] <= 0) return;  // host mask is authoritative (cg_ass / stop-guard): accept nothing
-    if (K < 1 || K > w134c::kMaxDraftK || dc.want_k[b] != K || dc.slot_ids[b] != pkt.slot_ids[b]) {
+    const int want = K;  // per-slot expected want_k (W137-D ragged: caller passes slot_dk[b])
+    if (want < 1 || want > w134c::kMaxDraftK || dc.want_k[b] != want || dc.slot_ids[b] != pkt.slot_ids[b]) {
         pkt.slot_dk[b] = 0;  // fail-closed: stale / mismatched ctrl never proposes drafts
         return;
     }
     const int ro = pkt.row_off[b];
 
-    // Effective draft ids: splice ids when select() merged them (k_sp in [2, K]), else MTP ids. The
-    // eligibility guarantees suffix_k <= K, hence k_sp <= K; the range check below is a defensive fail-closed.
+    // Effective draft ids: splice ids when select() merged them (k_sp in [2, want]), else MTP ids.
+    // Eligibility guarantees suffix_k <= want_k[b], hence k_sp <= want; range check is defensive.
+    // W137-B: when splice did not win, optionally fuse SymbolTrie front tokens (same cascade as
+    // legacy W134-E/W135-D: SpecSplice > SymbolTrie [mtp_prob_max gate on raw p0] > FastMTP).
     int32_t ids[w134c::kMaxDraftK];
     int dk_eff = 0;
-    if (k_sp >= 2 && k_sp <= K) {
+    if (k_sp >= 2 && k_sp <= want) {
         for (int j = 0; j < k_sp; ++j) ids[j] = a.sp.suffix_ids[b][j];
-        dk_eff = w134c::resolve_effective_dk(ids, k_sp, K, vocab);
+        dk_eff = w134c::resolve_effective_dk(ids, k_sp, want, vocab);
     } else {
-        for (int j = 0; j < K; ++j) ids[j] = dc.out_draft_ids[b][j];
-        dk_eff = w134c::resolve_effective_dk(ids, dc.n_emit[b], K, vocab);
+        for (int j = 0; j < want; ++j) ids[j] = dc.out_draft_ids[b][j];
+        if (a.sp.trie_fusion) {
+            const int k_mtp = w134c::clamp_n_emit(dc.n_emit[b], want);  // dc.want_k[b] == want checked above
+            float p0 = 0.0f;
+            if constexpr (requires { dc.out_draft_probs[b][0]; }) p0 = dc.out_draft_probs[b][0]; // raw device prob
+            const TrieFusionPick pick = decide_trie_fusion(
+                true, a.sp.trie_k[b], p0, k_mtp, a.sp.trie_mtp_prob_max);
+            if (pick.use_trie) {
+                const int tu = static_cast<int>(pick.trie_use);
+                for (int j = 0; j < tu && j < want && j < 4; ++j) ids[j] = a.sp.trie_ids[b][j];
+            }
+            // mtp_highconf_skip / no-trie: keep FastMTP ids (already loaded).
+        }
+        dk_eff = w134c::resolve_effective_dk(ids, dc.n_emit[b], want, vocab);
     }
 
     const SlotCtx& s = a.slot[b];

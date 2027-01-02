@@ -1665,6 +1665,11 @@ public:
         // step with NEFON_B4_SPECSPLICE_K4=1 (0 = MTP ids used / no splice / legacy step). Filled after the
         // Verify sync from the synced ctrl; the caller writes it back into splice.suffix.draft_k for stats.
         int32_t splice_k[MAX_BATCH_SLOTS] = {};
+        // Wave-137-B: per-slot SymbolTrie decision on a zero-sync step (NEFON_B4_ZERO_SYNC_TRIE_FUSION).
+        // trie_k[b] = number of trie tokens placed at the front (0 = none). trie_mtp_highconf_skip[b] is
+        // 1 when a trie candidate existed but raw out_draft_probs[b][0] >= mtp_prob_max kept FastMTP.
+        int32_t trie_k[MAX_BATCH_SLOTS] = {};
+        uint8_t trie_mtp_highconf_skip[MAX_BATCH_SLOTS] = {};
     };
 
     NemoChonkEngine();
@@ -2033,6 +2038,9 @@ public:
     uint64_t b4_kv_stash_gathers() const noexcept { return b4_kv_stash_gathers_; }
     uint64_t b4_kv_stash_reuses() const noexcept { return b4_kv_stash_reuses_; }
     uint64_t b4_kv_stash_pcie_bytes_saved() const noexcept { return b4_kv_stash_pcie_bytes_saved_; }
+    bool     b4_m1_kv_dedup_enabled() const noexcept { return b4_m1_kv_dedup_enabled_; }
+    uint64_t b4_m1_kv_dedup_steps() const noexcept { return b4_m1_kv_dedup_steps_; }
+    uint64_t b4_m1_kv_dedup_fallbacks() const noexcept { return b4_m1_kv_dedup_fallbacks_; }
     // True once the d_idx_scores_ tail of d_shared_big_ hosts the W125-B control region (+ KV stash).
     bool     b4_ctrl_region_ready() const noexcept { return b4_ctrl_base_ != nullptr; }
     size_t   b4_ctrl_region_bytes() const noexcept { return b4_ctrl_bytes_; }
@@ -2053,6 +2061,7 @@ public:
     float    b4_mtp_conf_stop_tau() const noexcept { return b4_mtp_conf_stop_tau_; }
     uint64_t b4_mtp_conf_stop_slots() const noexcept { return b4_mtp_conf_stop_slots_; }
     uint64_t b4_mtp_conf_stop_full_pass_skips() const noexcept { return b4_mtp_conf_stop_full_pass_skips_; }
+    uint64_t b4_mtp_conf_stop_steps() const noexcept { return b4_mtp_conf_stop_steps_; }
     struct MtpProfileStats {
         uint64_t draft_calls = 0;
         uint64_t draft_steps_run = 0;
@@ -3059,7 +3068,13 @@ public:
     // suffix can never be consumed). draft_mtp_batch validates it for eligibility (slot_ids / B /
     // suffix_k <= K); forward_batch_verify consumes it one-shot on a zero-sync step.
     void publish_b4_zero_sync_splice_override(
-        const int32_t* slot_ids, int B, int budget, bool keep_shape, const BatchMtpDraftResult& suffix) noexcept;
+        const int32_t* slot_ids, int B, int budget, bool keep_shape, const BatchMtpDraftResult& suffix,
+        bool trie_fusion = false, float trie_mtp_prob_max = 0.75f,
+        const int32_t* trie_k = nullptr, const int32_t (*trie_ids)[4] = nullptr) noexcept;
+    // Wave-137-B: publish SymbolTrie candidates when SpecSplice is disabled (no splice block ran).
+    void publish_b4_zero_sync_trie_override(
+        const int32_t* slot_ids, int B, float mtp_prob_max,
+        const int32_t* trie_k, const int32_t (*trie_ids)[4]) noexcept;
     hf::nemochonk::w123::B4ReuseTelemetry b4_reuse_telemetry() const noexcept {
         hf::nemochonk::w123::B4ReuseTelemetry t{};
         t.local_topk_reuse_enabled = b4_local_topk_reuse_;
@@ -6229,12 +6244,15 @@ private:
     struct W134cPendingZeroSync {
         bool active = false;
         int B = 0;
-        int K = 0;  // uniform want_k (== chain_k) of the draft step
+        int K = 0;  // uniform want_k (== chain_k) of the draft step; also max(want_k[b]) for ragged
         int32_t slot_ids[MAX_BATCH_SLOTS] = {};
+        int32_t want_k[MAX_BATCH_SLOTS] = {};  // Wave-137-D Fix 2: per-slot want_k (ragged zero-sync)
         bool conf_stop_pending = false; // W136-B: drain conf_stop_slots/full from h_batch_mtp_ctrl_ after sync
     };
     bool b4_zero_sync_dv_enabled_ = false;
     bool b4_zero_sync_dv_splice_on_ = false;
+    bool b4_zero_sync_phase_barrier_enabled_ = false; // Wave-137-D Fix 1
+    bool b4_zero_sync_ragged_want_k_enabled_ = false; // Wave-137-D Fix 2
     W134cPendingZeroSync w134c_pending_{};
     std::atomic<uint64_t> b4_zero_sync_dv_steps_{0};
     std::atomic<uint64_t> b4_zero_sync_dv_fallbacks_{0};
@@ -6250,11 +6268,14 @@ private:
     hf::nemochonk::w135c::SpliceOverride w135c_splice_{};
     std::atomic<uint64_t> b4_zero_sync_live_phase_steps_{0};
     std::atomic<uint64_t> b4_zero_sync_splice_merged_slots_{0};
+    bool b4_zero_sync_dv_trie_fusion_enabled_ = false;  // W137-B (NEFON_B4_ZERO_SYNC_TRIE_FUSION)
+    std::atomic<uint64_t> b4_zero_sync_trie_fused_slots_{0};       // W137-B: slots where trie front was used
+    std::atomic<uint64_t> b4_zero_sync_trie_mtp_highconf_skips_{0}; // W137-B: trie candidate blocked by p0 gate
     // Engine-owner-thread helpers (pure reads of the owner state).
     bool w135c_lora_phase_tracking() const noexcept;          // condition of forward_batch_verify's LoRA host loop
     bool w135c_lora_batch_active_root_guaranteed(const int32_t* slot_ids, const int64_t* pending_tokens, int B) const noexcept;
     bool w135c_lora_batch_active_ambiguous(const int32_t* slot_ids, const int64_t* pending_tokens, int B) const noexcept;  // the one non-draft-id-independent lora_batch_active_ corner
-    bool w135c_splice_override_ok(const int32_t* slot_ids, int B, int K) const noexcept;
+    bool w135c_splice_override_ok(const int32_t* slot_ids, int B, const int32_t* want_k) const noexcept;
     float     b4_mtp_k3_prob_tau_ = hf::nemochonk::w126a::kDefaultK3ProbTau;
     uint64_t  b4_mtp_k3_slots_promoted_ = 0;
     uint64_t  b4_mtp_k3_slots_held_k2_ = 0;
@@ -6265,6 +6286,7 @@ private:
     float     b4_mtp_conf_stop_tau_ = 0.0f;
     uint64_t  b4_mtp_conf_stop_slots_ = 0;        // slots stopped at K=1 due to p0 < tau
     uint64_t  b4_mtp_conf_stop_full_pass_skips_ = 0; // steps where ALL slots stopped after pass-0
+    uint64_t  b4_mtp_conf_stop_steps_ = 0;        // draft steps where >=1 slot conf-stopped at pass-0
     // ---- Wave-125-B1: per-slot SpecDepth + V4 m=2..k active-row compaction (NEFON_B4_PER_ROW_SPECDEPTH, default OFF) ----
     bool      b4_per_row_specdepth_enabled_ = false;
     // ---- Wave-125-B2: DSA K4V2 gather stash across V4 m=1 -> m=2 -> m=3 (NEFON_B4_KV_GATHER_STASH, default OFF) ----
@@ -6315,6 +6337,9 @@ private:
     uint64_t  b4_kv_stash_gathers_ = 0;
     uint64_t  b4_kv_stash_reuses_ = 0;
     uint64_t  b4_kv_stash_pcie_bytes_saved_ = 0;
+    bool      b4_m1_kv_dedup_enabled_ = false;
+    uint64_t  b4_m1_kv_dedup_steps_ = 0;
+    uint64_t  b4_m1_kv_dedup_fallbacks_ = 0;
     // Control region carved from the lifetime-dead d_idx_scores_ tail of d_shared_big_ (0 B extra VRAM):
     // row map | compacted BatchDecodePacket | LC-DMoE speed-blob mirror | compacted m=1 top-K stash |
     // compacted pending-m1 FFN planes | K4V2 KV stash (8.00 MiB).

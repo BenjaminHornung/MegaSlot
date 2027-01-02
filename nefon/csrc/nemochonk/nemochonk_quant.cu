@@ -1,4 +1,5 @@
 #include "nemochonk_quant.cuh"
+#include "nemochonk_w137_c_exl3_single_m12.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w136_c_gdp_launch_collapse.hpp"
 #include "env_compat.hpp"
@@ -2772,6 +2773,17 @@ void launch_exl3_matrix_linear(
         const size_t avail_after_y = limited
             ? ((t_exl3_scratch_end - sc_base > y_off) ? (t_exl3_scratch_end - sc_base - y_off) : 0ULL)
             : ((64ULL << 20) > y_off ? ((64ULL << 20) - y_off) : 0ULL);
+
+        // Explicit scratch limits select the separate prefill GEMM arithmetic.
+        // Keep it, residual adds and early-stop contracts on their original path.
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+        if (exl3_dot2_m16::mcap12_band(M) && w137c::enabled()) {
+            if (!limited && !add_to_y && !d_early_stop &&
+                w137c::try_single_m12(x_f32, base, std::min<size_t>(avail_after_y, 32ULL << 20),
+                                      w, y_f32, M, stream, nt_override)) return;
+            w137c::b4_exl3_single_m12_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
 
         // W37-1 (Fusion B): Direct WHT-128 + suh + FP16-round + INT8 quant -> BM=256 IU8 WMMA.
         // Skips BOTH nemochonk_wht128_in_f32_to_f16_kernel AND exl3_mr_wht_quant_i8_only_kernel!

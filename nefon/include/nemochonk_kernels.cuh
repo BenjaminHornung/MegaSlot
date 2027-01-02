@@ -80,6 +80,11 @@ struct alignas(256) BatchMtpDraftCtrl {
     // Wave-136-B Lever 2 (default OFF): per-round conf-stop counters (device-filled, host-read after D2H).
     int32_t conf_stop_slots;  // slots stopped at K=1 because p0 < tau (step-0 only)
     int32_t conf_stop_full;   // 1 when ALL active slots conf-stopped at step 0
+    // Wave-137-D Fix 1 (NEFON_B4_ZERO_SYNC_PHASE_BARRIER, default OFF): stop drafting before
+    // emitting a phase-change token (think_open/think_close or gate-specific inst_close) so the
+    // draft chain cannot cross into a gated LoRA phase. -1 = disabled (bit-identical).
+    int32_t phase_stop_tok_a = -1;
+    int32_t phase_stop_tok_b = -1;
 
     __host__ __device__ void set_dig_row(int b, int pos, bool stopped) noexcept {
         dig_pos[b] = pos;
@@ -1848,6 +1853,17 @@ void launch_dsa_kv_stash_gather(
     uint8_t* kv_stash,
     int M, int topk_cap,
     cudaStream_t stream);
+// Wave-135-B: two-phase same-slot m=1 gather.  The root row is gathered first;
+// draft rows reuse root-stash rows through a device hash table and fetch only
+// misses from the host PCIe KV source.  Returns false for invalid/fail-closed
+// arguments so the engine can retain the legacy gather.
+bool launch_dsa_kv_stash_gather_m1_dedup(
+    const uint8_t* kv_cache_bytes, const int32_t* d_topk_idx,
+    const int32_t* d_topk_counts, const int32_t* d_row_lens,
+    const int32_t* d_prefix_lens, const int32_t* d_slot_phys_base,
+    const int32_t* d_row_off, const int32_t* d_row_k_idx,
+    const int32_t* d_slot_dk, int kv_row_cap, uint8_t* kv_stash,
+    int M, int B, int topk_cap, cudaStream_t stream);
 
 // Unless allow_all_m forces the base stash path for 1..16 rows, match the base
 // dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel for (M, n_heads, mqa_splits) -- i.e. NOT the M<=8 par

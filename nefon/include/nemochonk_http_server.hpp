@@ -7323,7 +7323,8 @@ struct NemoChonkGenResult {
     std::string batch_mode = "solo";          // "solo" | "hetero_b2" | "hetero_b4" | "cohort_b2" | "cohort_b4"
     double batch_size_avg = 1.0;              // mean active batch size across decode steps joined
     double batch_agg_tok_s = 0.0;             // aggregate batch decode tok/s across joined steps
-    double coalesce_wait_ms = 0.0;            // time spent in coalesce window (0 on instant bypass)
+    double coalesce_wait_ms = 0.0;            // total enqueue->admission wait (backward compat; includes queue wait)
+    double coalesce_window_wait_ms = 0.0;     // actual coalesce window sleep (W137-E)
 };
 
 // Wave-81 Astra §5.1: one immutable effort plan shared by prompt layout, start_in_think,
@@ -9837,11 +9838,32 @@ public:
         batched_requests_.fetch_add(1, std::memory_order_relaxed);
         add_batch_size_sample(avg_b);
         add_coalesce_wait(coalesce_wait_ms);
+        add_queue_wait(coalesce_wait_ms); // backward compat: total enqueue->admit wait
+    }
+    void record_batched(double avg_b, double queue_wait_ms, double coalesce_window_wait_ms) noexcept {
+        batched_requests_.fetch_add(1, std::memory_order_relaxed);
+        add_batch_size_sample(avg_b);
+        add_coalesce_wait(queue_wait_ms); // backward compat alias
+        add_queue_wait(queue_wait_ms);
+        add_coalesce_window_wait(coalesce_window_wait_ms);
     }
     void record_solo(const std::string& reason, double coalesce_wait_ms = 0.0) {
         solo_requests_.fetch_add(1, std::memory_order_relaxed);
         add_batch_size_sample(1.0);
         add_coalesce_wait(coalesce_wait_ms);
+        add_queue_wait(coalesce_wait_ms);
+        if (!reason.empty() && reason != "none") {
+            std::lock_guard<std::mutex> lk(reasons_mtx_);
+            non_batch_reasons_[reason] += 1;
+            last_non_batch_reason_ = reason;
+        }
+    }
+    void record_solo(const std::string& reason, double queue_wait_ms, double coalesce_window_wait_ms) {
+        solo_requests_.fetch_add(1, std::memory_order_relaxed);
+        add_batch_size_sample(1.0);
+        add_coalesce_wait(queue_wait_ms); // backward compat alias
+        add_queue_wait(queue_wait_ms);
+        add_coalesce_window_wait(coalesce_window_wait_ms);
         if (!reason.empty() && reason != "none") {
             std::lock_guard<std::mutex> lk(reasons_mtx_);
             non_batch_reasons_[reason] += 1;
@@ -9886,6 +9908,22 @@ public:
                static_cast<double>(n);
     }
 
+    // Wave-137-E: explicit queue wait (enqueue->admission/snapshot). Backward-compat alias of coalesce_wait_ms_avg.
+    double queue_wait_ms_avg() const noexcept {
+        const uint64_t n = queue_wait_samples_.load(std::memory_order_relaxed);
+        if (n == 0) return 0.0;
+        return (static_cast<double>(total_queue_wait_us_.load(std::memory_order_relaxed)) / 1000.0) /
+               static_cast<double>(n);
+    }
+
+    // Wave-137-E: actual coalesce window sleep (0 when deadline already passed / no coalesce).
+    double coalesce_window_wait_ms_avg() const noexcept {
+        const uint64_t n = coalesce_window_wait_samples_.load(std::memory_order_relaxed);
+        if (n == 0) return 0.0;
+        return (static_cast<double>(total_coalesce_window_wait_us_.load(std::memory_order_relaxed)) / 1000.0) /
+               static_cast<double>(n);
+    }
+
     nlohmann::json to_json(bool enabled,
                            bool studio_enabled,
                            int max_slots,
@@ -9914,6 +9952,8 @@ public:
             {"batch_size_avg", batch_size_avg()},
             {"batch_agg_tok_s", batch_agg_tok_s()},
             {"coalesce_wait_ms_avg", coalesce_wait_ms_avg()},
+            {"queue_wait_ms_avg", queue_wait_ms_avg()},
+            {"coalesce_window_wait_ms_avg", coalesce_window_wait_ms_avg()},
             {"fallback_count", fallback_count_.load(std::memory_order_relaxed)},
             {"preemptions", preemptions_.load(std::memory_order_relaxed)},
             {"cooldown_active", cb.cooldown_active(now_ms)},
@@ -9936,6 +9976,16 @@ private:
         total_coalesce_wait_us_.fetch_add(static_cast<uint64_t>(ms * 1000.0), std::memory_order_relaxed);
         coalesce_wait_samples_.fetch_add(1, std::memory_order_relaxed);
     }
+    void add_queue_wait(double ms) noexcept {
+        if (ms < 0.0) ms = 0.0;
+        total_queue_wait_us_.fetch_add(static_cast<uint64_t>(ms * 1000.0), std::memory_order_relaxed);
+        queue_wait_samples_.fetch_add(1, std::memory_order_relaxed);
+    }
+    void add_coalesce_window_wait(double ms) noexcept {
+        if (ms < 0.0) ms = 0.0;
+        total_coalesce_window_wait_us_.fetch_add(static_cast<uint64_t>(ms * 1000.0), std::memory_order_relaxed);
+        coalesce_window_wait_samples_.fetch_add(1, std::memory_order_relaxed);
+    }
 
     std::atomic<uint64_t> eligible_requests_{0};
     std::atomic<uint64_t> batched_requests_{0};
@@ -9948,6 +9998,11 @@ private:
     std::atomic<uint64_t> total_batch_decode_us_{0};
     std::atomic<uint64_t> total_coalesce_wait_us_{0};
     std::atomic<uint64_t> coalesce_wait_samples_{0};
+    // Wave-137-E: separated queue wait vs true coalesce window wait.
+    std::atomic<uint64_t> total_queue_wait_us_{0};
+    std::atomic<uint64_t> queue_wait_samples_{0};
+    std::atomic<uint64_t> total_coalesce_window_wait_us_{0};
+    std::atomic<uint64_t> coalesce_window_wait_samples_{0};
     std::atomic<int> active_slots_{0};
     std::atomic<bool> last_mode_hetero_{false};
     std::atomic<int> last_peak_batch_{1};
@@ -10017,7 +10072,8 @@ struct HeteroFinishInfo {
     bool preempted = false;
     bool console_aborted = false;
     double queue_ms = 0.0;
-    double coalesce_wait_ms = 0.0;
+    double coalesce_wait_ms = 0.0;        // total enqueue->admission wait (backward compat)
+    double coalesce_window_wait_ms = 0.0;  // actual coalesce window sleep (W137-E)
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     int batch_size = 1;
@@ -10728,6 +10784,8 @@ inline void append_batch_timing_json(nlohmann::json& timings, const NemoChonkGen
     timings["queue_ms"] = res.queue_ms;
     timings["park_ms"] = res.park_ms;
     timings["coalesce_wait_ms"] = res.coalesce_wait_ms;
+    timings["queue_wait_ms"] = res.coalesce_wait_ms; // W137-E: explicit total queue wait (backward compat alias)
+    timings["coalesce_window_wait_ms"] = res.coalesce_window_wait_ms;
     timings["batch_size"] = res.batch_size;
     timings["batch_size_avg"] = res.batch_size_avg;
     timings["batch_steps"] = res.batch_steps;
@@ -11108,7 +11166,8 @@ private:
         Request req;
         std::shared_ptr<SlotMailbox> mailbox;
         Clock::time_point enq_tp{};
-        double coalesce_wait_ms = 0.0;
+        double coalesce_wait_ms = 0.0;        // total enqueue->admission wait (backward compat)
+        double coalesce_window_wait_ms = 0.0;  // actual coalesce window sleep (W137-E)
         bool lora_cohort_counted = false;
     };
 
@@ -11141,7 +11200,8 @@ private:
         bool prefill_done = false;
         w124::Prefill prefill;
         double prefill_ms = 0.0;
-        double coalesce_wait_ms = 0.0;
+        double coalesce_wait_ms = 0.0;        // total enqueue->admission wait (backward compat)
+        double coalesce_window_wait_ms = 0.0;  // actual coalesce window sleep (W137-E)
         double queue_ms = 0.0;
         Clock::time_point enq_tp{};
         Clock::time_point admit_tp{};
@@ -11285,7 +11345,8 @@ private:
                                    double coalesce_wait_ms = 0.0,
                                    bool release_lora_cohort = false,
                                    bool retry_solo = false,
-                                   const char* retry_solo_reason = nullptr) {
+                                   const char* retry_solo_reason = nullptr,
+                                   double coalesce_window_wait_ms = 0.0) {
         if (!mb) return;
         HeteroFinishInfo fi;
         fi.retry_solo = retry_solo;
@@ -11296,6 +11357,7 @@ private:
         fi.aborted = aborted;
         fi.preempted = preempted;
         fi.coalesce_wait_ms = coalesce_wait_ms;
+        fi.coalesce_window_wait_ms = coalesce_window_wait_ms;
         if (err && err[0]) fi.error = err;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -11367,6 +11429,7 @@ private:
         fi.aborted = aborted;
         fi.preempted = preempted;
         fi.coalesce_wait_ms = s.coalesce_wait_ms;
+        fi.coalesce_window_wait_ms = s.coalesce_window_wait_ms;
         fi.queue_ms = s.queue_ms + ms_between(s.enq_tp, s.admit_tp);
         if (s.prefill_done) {
             fi.prefill_ms = s.prefill_ms;
@@ -11477,7 +11540,10 @@ private:
                         (stop_.load(std::memory_order_acquire) || p.mailbox->abort_requested())
                             ? "cancelled before admission" : nullptr,
                         p.coalesce_wait_ms,
-                        p.lora_cohort_counted);
+                        p.lora_cohort_counted,
+                        false,
+                        nullptr,
+                        p.coalesce_window_wait_ms);
                 } else if (p.lora_cohort_counted) {
                     std::lock_guard<std::mutex> lk(mu_);
                     lora_cohort_guard_.release_one();
@@ -11486,6 +11552,7 @@ private:
             }
             if (stamp_wait_from_enqueue) {
                 p.coalesce_wait_ms = ms_between(p.enq_tp, snap_tp);
+                p.coalesce_window_wait_ms = 0.0; // no coalesce window on mid-loop admission
             }
             const uint64_t rid = p.req.rid;
             const int prompt_tokens = static_cast<int>(p.req.prompt.size());
@@ -11494,7 +11561,8 @@ private:
             std::string sk = p.req.session_key;
             if (jobs_.find(rid) != jobs_.end()) {
                 finish_unadmitted_mailbox(p.mailbox, true, false, "duplicate request id",
-                                          p.coalesce_wait_ms, p.lora_cohort_counted);
+                                          p.coalesce_wait_ms, p.lora_cohort_counted,
+                                          false, nullptr, p.coalesce_window_wait_ms);
                 continue;
             }
             jobs_.emplace(rid, std::move(p));
@@ -11546,7 +11614,10 @@ private:
                         false,
                         "cancelled before admission",
                         job.coalesce_wait_ms,
-                        job.lora_cohort_counted);
+                        job.lora_cohort_counted,
+                        false,
+                        nullptr,
+                        job.coalesce_window_wait_ms);
                 } else if (job.lora_cohort_counted) {
                     std::lock_guard<std::mutex> lk(mu_);
                     lora_cohort_guard_.release_one();
@@ -11587,7 +11658,8 @@ private:
                     if (!backend_.matches_lora_stack(job.req.lora_stack_id)) {
                         finish_unadmitted_mailbox(job.mailbox, false, false, nullptr,
                                                   job.coalesce_wait_ms, job.lora_cohort_counted, true,
-                                                  "divergent_lora_stack");
+                                                  "divergent_lora_stack",
+                                                  job.coalesce_window_wait_ms);
                         scheduler_.finish_slot(slot);
                         progress = true;
                         continue;
@@ -11599,6 +11671,7 @@ private:
             s->enq_tp = job.enq_tp;
             s->admit_tp = Clock::now();
             s->coalesce_wait_ms = job.coalesce_wait_ms;
+            s->coalesce_window_wait_ms = job.coalesce_window_wait_ms;
             s->queue_ms = batch_lease_queue_ms_;
             s->mailbox = job.mailbox;
             s->greedy = job.req.greedy;
@@ -12392,7 +12465,8 @@ private:
                 if (job.mailbox) {
                     finish_unadmitted_mailbox(job.mailbox, false, false, nullptr,
                                               job.coalesce_wait_ms, job.lora_cohort_counted, true,
-                                              "hot_vram_not_ready");
+                                              "hot_vram_not_ready",
+                                              job.coalesce_window_wait_ms);
                 } else if (job.lora_cohort_counted) {
                     std::lock_guard<std::mutex> lk(mu_);
                     lora_cohort_guard_.release_one();
@@ -13154,6 +13228,9 @@ private:
                 NemoChonkEngine::BatchMtpVerifyResult v_res{};
                 b4_splice::Round splice(b4_splice::Config::from_env());
                 w134e::FusionStep fusion; // W134-E (default OFF): Stage-2 SymbolTrie -> FastMTP fusion ledger
+                bool w137e_full_cover_skip = false; // Wave-137-E: hoisted so fusion block can skip re-fuse
+                bool w137b_trie_armed = false;      // Wave-137-B: hoisted for post-verify zero-sync trie telemetry
+                bool w137b_backoff_pending[NemoChonkEngine::MAX_BATCH_SLOTS] = {};
                 try {
                     auto guard_close = [&](const ActiveSlot& s) {
                         const bool persistent = s.persistent_enabled && s.bmtp_live && slot_bmtp_allowed(s) &&
@@ -13168,6 +13245,41 @@ private:
                             /*shared_prefix_len=*/0, B, bmtp_k, slot_max_k.data());
                     };
                     bool specdepth_keep = false;
+                    // W137-B (NEFON_B4_ZERO_SYNC_TRIE_FUSION): pre-draft host SymbolTrie candidates
+                    // for zero-sync 3-way fusion (uses ONLY already-committed tokens, before mtp()).
+                    int32_t w137b_trie_k_arr[NemoChonkEngine::MAX_BATCH_SLOTS] = {};
+                    int32_t w137b_trie_ids_arr[NemoChonkEngine::MAX_BATCH_SLOTS][4] = {};
+                    const float w137b_mtp_prob_max = static_cast<float>(w134e::threeway_mtp_prob_max());
+                    const bool w137b_trie_flag = w134e::threeway_fusion_enabled() &&
+                        w134e::parse_bool_env(std::getenv("NEFON_B4_ZERO_SYNC_TRIE_FUSION")) && B <= 4;
+                    auto w137b_compute_trie = [&]() {
+                        if (!w137b_trie_flag) return;
+                        const int w135d_min_depth = w134e::threeway_min_depth();
+                        const int32_t w135d_min_count = w134e::threeway_min_count();
+                        const double w135d_min_conf = w134e::threeway_min_conf();
+                        w137b_trie_armed = true;
+                        for (int b = 0; b < B; ++b) {
+                            ActiveSlot& s = *active_[dec[b]];
+                            if (splice.suffix.draft_k[b] != 0) continue; // SpecSplice raw candidate exists
+                            if (!s.symbol_trie || !s.force_toks.empty()) continue;
+                            if (s.w135d_trie_backoff_remaining > 0) {
+                                // Defer decrement to post-verify: only decrement on zero-sync steps
+                                // (legacy non-zero-sync path handles its own decrement).
+                                w137b_backoff_pending[b] = true;
+                                continue;
+                            }
+                            const int limit = std::clamp(slot_max_k[b], 0, 4);
+                            if (limit < 1) continue;
+                            int32_t raw[w134e::kTrieMaxDraft] = {};
+                            const int k_raw = s.symbol_trie->draft_continuation_raw(
+                                raw, limit, w135d_min_conf, w135d_min_depth, w135d_min_count);
+                            const int k_ok = apply_speculative_phase_barrier(
+                                raw, k_raw, s.think_open_id, s.think_close_id, s.eos_id,
+                                [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); });
+                            for (int j = 0; j < k_ok; ++j) w137b_trie_ids_arr[b][j] = raw[j];
+                            w137b_trie_k_arr[b] = static_cast<int32_t>(k_ok);
+                        }
+                    };
                     if constexpr (requires { backend_.splice_engine(); }) {
                         if (b4_splice::enabled()) {
                             auto& eng = backend_.splice_engine();
@@ -13185,6 +13297,8 @@ private:
                                         [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); },
                                         splice.suffix.draft_ids[b]);
                                 }
+                                // W137-B: pre-draft SymbolTrie lookup (right next to splice lookup, before mtp()).
+                                w137b_compute_trie();
                             }
                             // Wave-136-B Lever 1 (default OFF): skip MTP entirely when all drafting slots
                             // have SpecSplice hits (>=2, matching select() skip threshold) and SpecDepth
@@ -13205,18 +13319,97 @@ private:
                                     }
                                 }
                             }
+                            // Wave-137-E (default OFF): skip MTP when ALL active slots are already fully covered
+                            // by SpecSplice OR a high-confidence W135-D SymbolTrie candidate (TVD=0: exact verify).
+                            w137e_full_cover_skip = false;
+                            NemoChonkEngine::BatchMtpDraftResult w137e_prefill_res{};
+                            if (!w136b_full_skip &&
+                                w134e::threeway_full_cover_skip_mtp_enabled() &&
+                                w134e::threeway_fusion_enabled() &&
+                                b4_splice::skip_mtp_with_ema_enabled() &&
+                                B <= 4 && specdepth_keep && w136b_ema_on && budget >= 2 * B) {
+                                w137e_full_cover_skip = true;
+                                const int w135d_min_depth = w134e::threeway_min_depth();
+                                const int32_t w135d_min_count = w134e::threeway_min_count();
+                                const double w135d_min_conf = w134e::threeway_min_conf();
+                                const double w135d_mtp_prob_max = w134e::threeway_mtp_prob_max();
+                                const double w135d_ema_floor = w134e::threeway_ema_floor();
+                                int budget_left = budget;
+                                for (int b = 0; b < B; ++b) budget_left -= 2; // reserve fallback slots like select(skip=true)
+                                for (int b = 0; b < B && w137e_full_cover_skip; ++b) {
+                                    const int want_k = slot_max_k[static_cast<size_t>(b)];
+                                    if (want_k < 1) { w137e_full_cover_skip = false; break; }
+                                    const int splice_k = splice.suffix.draft_k[b];
+                                    if (splice_k >= 2 && splice_k >= want_k) {
+                                        // SpecSplice already fully covers this slot.
+                                        const int old = 2;
+                                        int k = std::min(splice_k, old + std::max(0, budget_left));
+                                        if (k < 2 || budget_left < 0) { w137e_full_cover_skip = false; break; }
+                                        budget_left += old - k;
+                                        w137e_prefill_res.draft_k[b] = k;
+                                        std::copy_n(splice.suffix.draft_ids[b], k, w137e_prefill_res.draft_ids[b]);
+                                        continue;
+                                    }
+                                    // Try SymbolTrie full-cover candidate (W135-D gates).
+                                    ActiveSlot& ss = *active_[dec[b]];
+                                    if (!ss.symbol_trie || !ss.force_toks.empty()) { w137e_full_cover_skip = false; break; }
+                                    if (ss.w135d_trie_backoff_remaining > 0) { w137e_full_cover_skip = false; break; }
+                                    if (ss.w135d_trie_drafted_tokens >= 12 && ss.w135d_trie_acc_ema < w135d_ema_floor) {
+                                        w137e_full_cover_skip = false; break;
+                                    }
+                                    bool mtp_highconf = false;
+                                    if constexpr (requires(Backend& x) {
+                                                      x.splice_engine().last_batch_draft_prob_valid(int{});
+                                                      x.splice_engine().last_batch_draft_prob(int{});
+                                                  }) {
+                                        const int slot_id = dec[b];
+                                        auto& eng2 = backend_.splice_engine();
+                                        if (eng2.last_batch_draft_prob_valid(slot_id)) {
+                                            const double mtp_p = static_cast<double>(eng2.last_batch_draft_prob(slot_id));
+                                            if (std::isfinite(mtp_p) && mtp_p >= w135d_mtp_prob_max) mtp_highconf = true;
+                                        }
+                                    }
+                                    if (mtp_highconf) { w137e_full_cover_skip = false; break; }
+                                    int32_t raw[w134e::kTrieMaxDraft] = {};
+                                    const int k_raw = ss.symbol_trie->draft_continuation_raw(
+                                        raw, want_k, w135d_min_conf, w135d_min_depth, w135d_min_count);
+                                    const int k_ok = apply_speculative_phase_barrier(raw, k_raw, ss.think_open_id, ss.think_close_id,
+                                        ss.eos_id, [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); });
+                                    if (k_ok < 2 || k_ok < want_k) { w137e_full_cover_skip = false; break; }
+                                    const int old = 2;
+                                    int k = std::min(k_ok, old + std::max(0, budget_left));
+                                    if (k < 2 || k < want_k || budget_left < 0) { w137e_full_cover_skip = false; break; }
+                                    budget_left += old - k;
+                                    w137e_prefill_res.draft_k[b] = k;
+                                    for (int j = 0; j < k; ++j) w137e_prefill_res.draft_ids[b][j] = raw[j];
+                                }
+                            }
                             if (w136b_full_skip) {
                                 // No MTP run: clear draft prob so W134-D NoDraft EMA rescue engages.
                                 for (int b = 0; b < B; ++b) eng.clear_spliced_draft_prob(dec[b]);
                                 draft_res = splice.select(B, budget, /*keep_shape=*/false,
                                     []() { return NemoChonkEngine::BatchMtpDraftResult{}; });
+                            } else if (w137e_full_cover_skip) {
+                                // W137-E: full-cover skip (SpecSplice or SymbolTrie). No MTP run.
+                                // Clear draft prob so W134-D NoDraft EMA rescue engages (same as W136-B Lever 1).
+                                for (int b = 0; b < B; ++b) eng.clear_spliced_draft_prob(dec[b]);
+                                draft_res = w137e_prefill_res;
+                                splice.skip = false; // keep b4_specsplice_mtp_skipped_steps unchanged (W137-E has its own counter)
+                                w134e::threeway_telemetry().full_cover_mtp_skipped_steps.fetch_add(1, std::memory_order_relaxed);
                             } else {
-                                // Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE): hand THIS step's raw suffix to
-                                // the engine BEFORE the draft -- every NEFON_B4_SPECSPLICE_K4 step, also when every
-                                // lookup returned 0 or B > 4, so a stale suffix can never be consumed. The engine
-                                // merges it on device / after the Verify sync on a zero-sync step (select() returns
-                                // the raw suffix untouched then). Requires-probed: mock backends lack the publisher.
+                                // Wave-135-C + Wave-137-B: hand THIS step's raw suffix + pre-draft SymbolTrie
+                                // candidates to the engine BEFORE draft_mtp_batch so zero-sync merges both on device.
                                 if constexpr (requires {
+                                                  eng.publish_b4_zero_sync_splice_override(
+                                                      slot_ids.data(), B, budget, specdepth_keep, splice.suffix,
+                                                      w137b_trie_armed, w137b_mtp_prob_max,
+                                                      w137b_trie_k_arr, w137b_trie_ids_arr);
+                                              }) {
+                                    eng.publish_b4_zero_sync_splice_override(
+                                        slot_ids.data(), B, budget, specdepth_keep, splice.suffix,
+                                        w137b_trie_armed, w137b_mtp_prob_max,
+                                        w137b_trie_k_arr, w137b_trie_ids_arr);
+                                } else if constexpr (requires {
                                                   eng.publish_b4_zero_sync_splice_override(
                                                       slot_ids.data(), B, budget, specdepth_keep, splice.suffix);
                                               }) {
@@ -13229,15 +13422,35 @@ private:
                                 for (int b = 0; !specdepth_keep && b < B && !draft_res.zero_sync; ++b)
                                     if (splice.suffix.draft_k[b]) eng.clear_spliced_draft_prob(dec[b]);
                             }
-                        } else draft_res = mtp();
-                    } else draft_res = mtp();
+                        } else {
+                            // W137-B: no SpecSplice path, but zero-sync trie fusion may still be armed.
+                            w137b_compute_trie();
+                            if (w137b_trie_armed) {
+                                auto& eng = backend_.splice_engine();
+                                if constexpr (requires {
+                                                  eng.publish_b4_zero_sync_trie_override(
+                                                      slot_ids.data(), B, w137b_mtp_prob_max,
+                                                      w137b_trie_k_arr, w137b_trie_ids_arr);
+                                              }) {
+                                    eng.publish_b4_zero_sync_trie_override(
+                                        slot_ids.data(), B, w137b_mtp_prob_max,
+                                        w137b_trie_k_arr, w137b_trie_ids_arr);
+                                }
+                            }
+                            draft_res = mtp();
+                        }
+                    } else {
+                        // No splice_engine backend; zero-sync trie fusion unavailable.
+                        w137b_compute_trie();
+                        draft_res = mtp();
+                    }
                     // W134-E (default OFF): Stage-2 CPU SymbolTrie -> FastMTP fusion on the slots where
                     // SpecSplice did NOT fire. The trie only fills the EXACT FastMTP shape (draft_k is never
                     // changed: M <= 12 hard cliff, 0 extra HIP graph keys, b4_specdepth/W133-E compatible),
                     // every trie token passes apply_speculative_phase_barrier and is exact-verified below.
                     // W135-D: precision gates (min_depth/min_count/min_conf), MTP-high-conf skip, and
                     // per-slot EMA backoff self-protection (all default to strict live-safe values).
-                    if (w134e::threeway_fusion_enabled() && B <= 4 && !draft_res.zero_sync) {
+                    if (w134e::threeway_fusion_enabled() && B <= 4 && !draft_res.zero_sync && !w137e_full_cover_skip) {
                         const int w135d_min_depth = w134e::threeway_min_depth();
                         const int32_t w135d_min_count = w134e::threeway_min_count();
                         const double w135d_min_conf = w134e::threeway_min_conf();
@@ -13361,6 +13574,42 @@ private:
                             constexpr double kAlpha = 0.15;
                             s.w135d_trie_acc_ema = kAlpha * sample + (1.0 - kAlpha) * s.w135d_trie_acc_ema;
                             s.w135d_trie_drafted_tokens += static_cast<uint32_t>(drafted);
+                            if (s.w135d_trie_backoff_remaining == 0 &&
+                                s.w135d_trie_drafted_tokens >= 12 &&
+                                s.w135d_trie_acc_ema < w134e::threeway_ema_floor()) {
+                                s.w135d_trie_backoff_remaining = 32;
+                                s.w135d_trie_drafted_tokens = 0;
+                                s.w135d_trie_acc_ema = 0.75; // clean recovery window after cooldown
+                            }
+                        }
+                    }
+                    // W137-B: zero-sync trie fusion telemetry (engine replayed the same decision helper).
+                    if (draft_res.zero_sync && w137b_trie_armed) {
+                        if (w137b_backoff_pending[b] && v_res.splice_k[b] < 2 && v_res.draft_k[b] > 0 &&
+                            s.w135d_trie_backoff_remaining > 0) {
+                            --s.w135d_trie_backoff_remaining;
+                            w134e::threeway_telemetry().trie_backoff_skips.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (v_res.trie_mtp_highconf_skip[b]) {
+                            w134e::threeway_telemetry().mtp_highconf_skips.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (v_res.trie_k[b] > 0) {
+                            const int drafted_t = static_cast<int>(v_res.trie_k[b]);
+                            const int accepted_t = std::clamp(v_res.n_accepted[b], 0, drafted_t);
+                            auto& tel = w134e::threeway_telemetry();
+                            tel.trie_slots.fetch_add(1, std::memory_order_relaxed);
+                            tel.trie_drafted.fetch_add(static_cast<uint64_t>(drafted_t), std::memory_order_relaxed);
+                            tel.trie_accepted.fetch_add(static_cast<uint64_t>(accepted_t), std::memory_order_relaxed);
+                            if (drafted_t < v_res.draft_k[b]) {
+                                tel.trie_plus_mtp_slots.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            // W135-D: per-slot EMA self-protection (online acceptance backoff) — identical to legacy.
+                            const double sample_t = (drafted_t > 0)
+                                ? (static_cast<double>(accepted_t) / static_cast<double>(drafted_t))
+                                : 0.0;
+                            constexpr double kAlphaT = 0.15;
+                            s.w135d_trie_acc_ema = kAlphaT * sample_t + (1.0 - kAlphaT) * s.w135d_trie_acc_ema;
+                            s.w135d_trie_drafted_tokens += static_cast<uint32_t>(drafted_t);
                             if (s.w135d_trie_backoff_remaining == 0 &&
                                 s.w135d_trie_drafted_tokens >= 12 &&
                                 s.w135d_trie_acc_ema < w134e::threeway_ema_floor()) {
@@ -13903,6 +14152,7 @@ private:
                     });
                 }
                 const int ms = resolve_coalesce_ms();
+                double batch_coalesce_window_wait_ms = 0.0;
                 if (ms > 0 && !pending_.empty() &&
                     pending_.size() < static_cast<size_t>(opt_.max_slots)) {
                     auto all_dead = [&]() noexcept {
@@ -13914,17 +14164,20 @@ private:
                         return true;
                     };
                     if (!all_dead()) {
+                        const auto window_start_tp = Clock::now();
                         cv_.wait_until(lk, pending_.front().enq_tp + std::chrono::milliseconds(ms), [this, &all_dead]() {
                             return stop_.load(std::memory_order_acquire) ||
                                    pending_.size() >= static_cast<size_t>(opt_.max_slots) ||
                                    all_dead();
                         });
+                        batch_coalesce_window_wait_ms = ms_between(window_start_tp, Clock::now());
                     }
                 }
                 if (stop_.load(std::memory_order_acquire)) break;
                 const auto wait_done_tp = Clock::now();
                 for (auto& p : pending_) {
-                    p.coalesce_wait_ms = ms_between(p.enq_tp, wait_done_tp);
+                    p.coalesce_wait_ms = ms_between(p.enq_tp, wait_done_tp); // total queue wait (backward compat)
+                    p.coalesce_window_wait_ms = batch_coalesce_window_wait_ms; // actual coalesce window sleep
                     if (static_cast<int>(p.req.params.priority) < static_cast<int>(batch_prio)) {
                         batch_prio = p.req.params.priority;
                     }

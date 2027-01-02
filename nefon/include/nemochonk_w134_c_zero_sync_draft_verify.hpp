@@ -165,6 +165,8 @@ struct EligibilityInput {
     bool host_splice_enabled = false; // NEFON_B4_SPECSPLICE_K4=1
     // Wave-135-C: true only for the non-deterministic lora_batch_active_ corner (see w135c::classify_lora_batch_active).
     bool lora_batch_active_ambiguous = false;
+    // Wave-137-D Fix 2 (NEFON_B4_ZERO_SYNC_RAGGED_WANT_K): allow non-uniform per-slot want_k.
+    bool ragged_want_k = false;
 };
 
 struct EligibilityDecision {
@@ -179,7 +181,6 @@ struct EligibilityDecision {
     EligibilityDecision d;
     d.B = in.B;
     d.K = in.chain_k;
-    d.M = (in.B > 0 && in.chain_k > 0 && in.chain_k < 64 && in.B < 64) ? in.B * (in.chain_k + 1) : -1;
     d.reason = Ineligible::FlagOff;
     d.eligible = false;
     if (!in.flag_enabled) return d;
@@ -188,18 +189,37 @@ struct EligibilityDecision {
     d.reason = Ineligible::NoDraftCtrl;
     if (!in.has_draft_ctrl || !in.dev_emb) return d;
     d.reason = Ineligible::KOutOfRange;
-    if (in.B < 1 || in.want_k == nullptr || in.chain_k < 1 || in.chain_k > kMaxDraftK ||
+    if (in.B < 1 || in.want_k == nullptr || in.chain_k < 0 || in.chain_k > kMaxDraftK ||
         in.chain_k > in.batch_mtp_max_k) {
         return d;
     }
-    d.reason = Ineligible::NonUniformWantK;
+    // Validate per-slot want_k and compute M / total drafts (W137-D Fix 2: ragged want_k).
+    int M = 0;
+    int total_drafts = 0;
+    bool non_uniform = false;
     for (int b = 0; b < in.B; ++b) {
-        if (in.want_k[b] != in.chain_k) return d;
+        const int wk = in.want_k[b];
+        if (wk < 0 || wk > kMaxDraftK || wk > in.batch_mtp_max_k) return d; // KOutOfRange
+        if (wk > in.chain_k) return d; // inconsistent max
+        if (wk != in.chain_k) non_uniform = true;
+        M += (1 + wk);
+        total_drafts += wk;
+    }
+    d.M = M;
+    if (!in.ragged_want_k) {
+        if (in.chain_k < 1) return d;  // uniform mode requires K >= 1 (legacy)
+        d.reason = Ineligible::NonUniformWantK;
+        if (non_uniform) return d;
+        d.M = in.B * (in.chain_k + 1); // uniform layout
+    } else {
+        // W137-D Fix 2: non-uniform want_k allowed (ragged layout).
+        d.reason = Ineligible::KOutOfRange;
+        if (in.chain_k < 0) return d;
     }
     d.reason = Ineligible::MCapacity;
     if (d.M < 0 || d.M > in.max_spec_m || d.M > kHardMaxSpecM || d.M > in.max_chunk) return d;
     d.reason = Ineligible::DraftsCapacity;
-    if (in.drafts_cap_applies && in.B * in.chain_k > in.drafts_cap) return d;
+    if (in.drafts_cap_applies && (in.chain_k > in.drafts_cap || total_drafts > in.drafts_cap)) return d;
     d.reason = Ineligible::SlotDone;
     if (!in.all_slots_live) return d;
     d.reason = Ineligible::DecensorLoaded;

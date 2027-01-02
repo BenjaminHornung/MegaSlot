@@ -67,6 +67,13 @@ namespace hf::nemochonk::w134e {
     return on;
 }
 
+// Wave-137-E (default OFF): skip draft_mtp_batch when all active B=4 slots are already fully covered
+// by SpecSplice or a high-confidence W135-D SymbolTrie candidate (100% TVD=0; verify unchanged).
+[[nodiscard]] inline bool threeway_full_cover_skip_mtp_enabled() noexcept {
+    static const bool on = parse_bool_env(std::getenv("NEFON_B4_THREEWAY_FULL_COVER_SKIP_MTP"));
+    return on;
+}
+
 [[nodiscard]] inline bool dsa_deadspan_mask_enabled() noexcept {
     static const bool on = parse_bool_env(std::getenv("NEFON_DSA_DEADSPAN_MASK"));
     return on;
@@ -605,6 +612,8 @@ struct FusionTelemetry {
     // W135-D: live A/B fix counters (default-OFF path never increments).
     std::atomic<uint64_t> mtp_highconf_skips{0};   // FastMTP prob >= NEFON_B4_THREEWAY_MTP_PROB_MAX
     std::atomic<uint64_t> trie_backoff_skips{0};   // per-slot EMA < NEFON_B4_THREEWAY_EMA_FLOOR
+    // Wave-137-E: full-cover MTP skip (opt-in, default OFF).
+    std::atomic<uint64_t> full_cover_mtp_skipped_steps{0};
 
     void reset() noexcept {
         trie_slots.store(0);
@@ -613,6 +622,7 @@ struct FusionTelemetry {
         trie_plus_mtp_slots.store(0);
         mtp_highconf_skips.store(0);
         trie_backoff_skips.store(0);
+        full_cover_mtp_skipped_steps.store(0);
     }
 };
 

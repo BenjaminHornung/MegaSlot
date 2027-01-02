@@ -371,6 +371,11 @@ void launch_exl3_multi_linear_6bit(
     const int32_t* d_early_stop = nullptr
 );
 
+namespace nemochonk::w137c {
+bool try_single_m12(const float* x, void* scratch, size_t bytes, const Exl3Linear& w,
+                    float* y, int m, cudaStream_t stream, int nt_override);
+}
+
 // Portable CUDA+HIP single-output EXL3 linear taking FP32 input directly (1-kernel fused LDS-WHT-in + GEMV + WHT-out when eligible!).
 void launch_exl3_linear_f32(
     const float* x_f32,

@@ -2105,8 +2105,10 @@ struct Exl3SplitkKernelArgs {
     LoraTail lora;
 };
 static_assert(offsetof(Exl3SplitkKernelArgs, tail) == 112 && offsetof(Exl3SplitkKernelArgs, lora) == 240 && sizeof(Exl3SplitkKernelArgs) == 360);
+// A negative cap selects the ordered decode partition without adding a template
+// argument to every existing kernel symbol (graph and ELF identity).
 template <int K_BITS, int NW_CTA, bool OUT_FP32, bool M_EQ_1, bool NT, bool FUSED_REDUCE,
-          bool FFN_RELU2_ROT = false, bool PREROT_IN = false, int HIP_M_CAP = 0,
+          bool FFN_RELU2_ROT = false, bool PREROT_IN = false, int CAP_MODE = 0,
           bool HAS_TAIL = (NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !FFN_RELU2_ROT),
           bool HAS_LORA = (NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE && !FFN_RELU2_ROT),
           bool OPT1 = false,
@@ -2132,6 +2134,18 @@ void exl3_splitk_f32_lds_kernel(
     LoraTail lora = {}                    // Native-Linux pack / L, the same. kind & InOrder is set by the launch code
 ) {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr bool ordered = CAP_MODE < 0;
+    constexpr int HIP_M_CAP = ordered ? -CAP_MODE : CAP_MODE;
+    if constexpr (ordered) {
+        static_assert(HIP_M_CAP == 12 && NW_CTA == 8 && OUT_FP32 && FUSED_REDUCE &&
+                      !M_EQ_1 && !PREROT_IN && !FFN_RELU2_ROT && !OPT1 && !W85_PIPE);
+        const int rows = (M + gridDim.z - 1) / gridDim.z;
+        const int first = blockIdx.z * rows;
+        x_f32 += first * K;
+        y_f32 += first * N;
+        partials += first * N * k_grid;
+        M = min(rows, M - first);
+    }
     extern __shared__ half s_x[]; // [M * slice_K] when !PREROT_IN
     constexpr int TILE_U32 = exl3_tile_u32(K_BITS);
     const int cta_x   = blockIdx.x;
@@ -2143,11 +2157,12 @@ void exl3_splitk_f32_lds_kernel(
     if (n_tile >= n_tiles_total) return;
 
     const int k_blocks_total = K >> 7; // K / 128
-    const int kb_per   = k_blocks_total / k_grid; // exact divisor when !PREROT_IN
-    const int kb_start = ks * kb_per;
+    const int width = ordered ? K / k_grid : 0;
+    const int kb_per   = ordered ? (width + 127) >> 7 : k_blocks_total / k_grid;
+    const int kb_start = ordered ? (ks * width) >> 7 : ks * kb_per;
     const int slice_K  = kb_per << 7;
-    const int k_start  = kb_start << 3;
-    const int k_end    = k_start + (kb_per << 3);
+    const int k_start  = ordered ? (ks * width) >> 4 : kb_start << 3;
+    const int k_end    = k_start + (ordered ? width >> 4 : kb_per << 3);
 
     const int total_in_blks = (M_EQ_1 ? 1 : M) * kb_per;
     if constexpr (RMSNORM_IN) {
@@ -2296,7 +2311,8 @@ void exl3_splitk_f32_lds_kernel(
     } else {
 #if defined(__HIP_PLATFORM_AMD__)
         if constexpr (HIP_M_CAP > 0) {
-            const uint32_t* x_base_u32 = reinterpret_cast<const uint32_t*>(s_x + k_off0);
+            const int bias = ordered ? (ks * width) & 127 : 0;
+            const uint32_t* x_base_u32 = reinterpret_cast<const uint32_t*>(s_x + bias + k_off0);
             float rd0[HIP_M_CAP], rd2[HIP_M_CAP];
             #pragma unroll
             for (int r = 0; r < HIP_M_CAP; ++r) { rd0[r] = 0.0f; rd2[r] = 0.0f; }
@@ -2391,7 +2407,8 @@ void exl3_splitk_f32_lds_kernel(
         if (total_arrivals == 1) {
             if (threadIdx.x == 0) s_is_last = 1;
         } else if (threadIdx.x == 0) {
-            s_is_last = exl3_splitk_arrive_last(blk128, total_arrivals, done_bank);
+            const int counter = ordered ? blk128 + blockIdx.z * (N >> 7) : blk128;
+            s_is_last = exl3_splitk_arrive_last(counter, total_arrivals, done_bank);
         }
         exl3_lds_sync();
         if (!s_is_last) return;
@@ -2502,8 +2519,8 @@ void exl3_splitk_f32_lds_kernel(
                 const float4 p1v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 1) * ks_stride);
                 const float4 p2v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 2) * ks_stride);
                 const float4 p3v = exl3_ld_coh_f32x4(pp + static_cast<size_t>(k + 3) * ks_stride);
-                if constexpr (PREROT_IN) {
-                    if (lora.kind & LoraTail::InOrder) { // same bits as wht128_reduce_out_svh_kernel
+                if constexpr (PREROT_IN || ordered) {
+                    if (ordered || (lora.kind & LoraTail::InOrder)) { // same bits as wht128_reduce_out_svh_kernel
                         v0 += p0v.x; v0 += p1v.x; v0 += p2v.x; v0 += p3v.x;
                         v1 += p0v.y; v1 += p1v.y; v1 += p2v.y; v1 += p3v.y;
                         v2 += p0v.z; v2 += p1v.z; v2 += p2v.z; v2 += p3v.z;
