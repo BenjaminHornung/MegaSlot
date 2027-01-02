@@ -40,6 +40,14 @@ inline constexpr int      kDefaultHealWindowTokens  = 512;
 inline constexpr double   kMinMaxEditRatio          = 0.01;
 inline constexpr double   kMaxMaxEditRatio          = 0.35;
 inline constexpr double   kDefaultMaxEditRatio      = 0.10;
+inline constexpr double   kDefaultMaxDeltaKld       = 0.005;
+inline constexpr double   kAlphaLocalMax            = 0.95;
+inline constexpr double   kAlphaUnsafeMin           = 0.995;
+inline constexpr int      kMinWindowAlpha95         = 256;
+inline constexpr double   kMaxRatioAlpha95          = 0.10;
+inline constexpr int      kMinWindowAlpha985        = 512;
+inline constexpr double   kMaxRatioAlpha985         = 0.02;
+inline constexpr int      kRejectWindowAlpha995     = 1024;
 inline constexpr size_t   kMinSuffixSavingsTokens   = 1024u;
 inline constexpr size_t   kDefaultMaxDirectChunks   = 64u;
 inline constexpr size_t   kStagingTileRows          = 4096u;
@@ -54,12 +62,97 @@ enum class CopyOrder : uint8_t {
 };
 
 struct AgHybridConfig {
-    bool   enabled                 = false;
-    int    heal_window_tokens      = kDefaultHealWindowTokens;
-    double max_edit_ratio          = kDefaultMaxEditRatio;
-    bool   monoid_teleport_enabled = false;
-    int    monoid_anchor_heads     = 79;
+    bool   enabled                  = false;
+    int    heal_window_tokens       = kDefaultHealWindowTokens;
+    double max_edit_ratio           = kDefaultMaxEditRatio;
+    bool   monoid_teleport_enabled  = false;
+    int    monoid_anchor_heads      = 79;
+    // Wave-144-C / N91-Inv25A: opt-in fail-closed (alpha, max_r, delta_kld) guard.
+    // Default false preserves 100% legacy behavior for all existing callers.
+    bool   alpha_dkld_guard_enabled = false;
+    bool   has_measured_alpha       = false;
+    double measured_alpha           = std::numeric_limits<double>::quiet_NaN();
+    bool   has_measured_delta_kld   = false;
+    double measured_delta_kld       = std::numeric_limits<double>::quiet_NaN();
+    double max_allowed_delta_kld    = kDefaultMaxDeltaKld;
 };
+
+struct AlphaDkldGuardConfig {
+    bool   enabled          = false;
+    double max_delta_kld    = kDefaultMaxDeltaKld;
+    double alpha_local_max  = kAlphaLocalMax;
+    double alpha_unsafe_min = kAlphaUnsafeMin;
+    int    min_w_alpha_95   = kMinWindowAlpha95;
+    double max_r_alpha_95   = kMaxRatioAlpha95;
+    int    min_w_alpha_985  = kMinWindowAlpha985;
+    double max_r_alpha_985  = kMaxRatioAlpha985;
+    int    reject_w_alpha_995 = kRejectWindowAlpha995;
+};
+
+struct AlphaDkldGuardInput {
+    bool   has_alpha      = false;
+    double alpha          = std::numeric_limits<double>::quiet_NaN();
+    bool   has_max_r      = false;
+    double max_r          = std::numeric_limits<double>::quiet_NaN();
+    bool   has_delta_kld  = false;
+    double delta_kld      = std::numeric_limits<double>::quiet_NaN();
+    bool   has_edit_ratio = false;
+    double edit_ratio     = std::numeric_limits<double>::quiet_NaN();
+    int    w_actual       = 0;
+};
+
+struct AlphaDkldGuardDecision {
+    bool        allowed = false;
+    const char* reason  = "guard_disabled";
+};
+
+inline AlphaDkldGuardDecision evaluate_alpha_dkld_guard(
+    const AlphaDkldGuardConfig& cfg,
+    const AlphaDkldGuardInput& in) noexcept
+{
+    if (!cfg.enabled) {
+        return AlphaDkldGuardDecision{true, "guard_disabled"};
+    }
+    if (!std::isfinite(cfg.max_delta_kld) || cfg.max_delta_kld < 0.0 ||
+        !std::isfinite(cfg.alpha_local_max) || !std::isfinite(cfg.alpha_unsafe_min) ||
+        cfg.alpha_local_max <= 0.0 || cfg.alpha_unsafe_min > 1.0 ||
+        cfg.alpha_local_max >= cfg.alpha_unsafe_min) {
+        return AlphaDkldGuardDecision{false, "guard_config_invalid"};
+    }
+    if (!in.has_alpha || !std::isfinite(in.alpha) || in.alpha <= 0.0 || in.alpha > 1.0) {
+        return AlphaDkldGuardDecision{false, "alpha_invalid"};
+    }
+    if (!in.has_max_r || !std::isfinite(in.max_r) ||
+        in.max_r < kMinMaxEditRatio || in.max_r > kMaxMaxEditRatio) {
+        return AlphaDkldGuardDecision{false, "max_r_invalid"};
+    }
+    if (!in.has_delta_kld || !std::isfinite(in.delta_kld) || in.delta_kld < 0.0) {
+        return AlphaDkldGuardDecision{false, "delta_kld_invalid"};
+    }
+    if (in.delta_kld > cfg.max_delta_kld) {
+        return AlphaDkldGuardDecision{false, "delta_kld_exceeded"};
+    }
+    if (in.w_actual <= 0) {
+        return AlphaDkldGuardDecision{false, "window_invalid"};
+    }
+    const double eff_r = in.has_edit_ratio ? in.edit_ratio : in.max_r;
+    if (!std::isfinite(eff_r) || eff_r < 0.0) {
+        return AlphaDkldGuardDecision{false, "edit_ratio_invalid"};
+    }
+    if (in.alpha >= cfg.alpha_unsafe_min && in.w_actual <= cfg.reject_w_alpha_995) {
+        return AlphaDkldGuardDecision{false, "alpha_995_unsafe_window"};
+    }
+    if (in.alpha > cfg.alpha_local_max) {
+        if (eff_r > cfg.max_r_alpha_985 || in.w_actual < cfg.min_w_alpha_985) {
+            return AlphaDkldGuardDecision{false, "alpha_985_exceeds_safe_r_or_w"};
+        }
+    } else {
+        if (eff_r > cfg.max_r_alpha_95 || in.w_actual < cfg.min_w_alpha_95) {
+            return AlphaDkldGuardDecision{false, "alpha_95_window_or_ratio"};
+        }
+    }
+    return AlphaDkldGuardDecision{true, "ok"};
+}
 
 struct AgHybridGates {
     bool kv_logm_has_active_merges = false; // W95-T3 fail-closed
@@ -355,6 +448,29 @@ inline AgHybridPlan plan_ag_hybrid_transport(
     if (s <= w_heal + kMinSuffixSavingsTokens) {
         plan.reason = "suffix_too_short";
         return plan;
+    }
+
+    // 4b. Wave-144-C / N91-Inv25A: optional fail-closed (alpha, max_r, delta_kld) guard.
+    if (cfg.alpha_dkld_guard_enabled) {
+        AlphaDkldGuardConfig gcfg{};
+        gcfg.enabled       = true;
+        gcfg.max_delta_kld = cfg.max_allowed_delta_kld;
+        AlphaDkldGuardInput gin{};
+        gin.has_alpha      = cfg.has_measured_alpha;
+        gin.alpha          = cfg.measured_alpha;
+        gin.has_max_r      = true;
+        gin.max_r          = cfg.max_edit_ratio;
+        gin.has_delta_kld  = cfg.has_measured_delta_kld;
+        gin.delta_kld      = cfg.measured_delta_kld;
+        gin.has_edit_ratio = true;
+        gin.edit_ratio     = plan.edit_ratio;
+        gin.w_actual       = static_cast<int>(std::min<size_t>(
+            w_heal, static_cast<size_t>(std::numeric_limits<int>::max())));
+        const AlphaDkldGuardDecision gd = evaluate_alpha_dkld_guard(gcfg, gin);
+        if (!gd.allowed) {
+            plan.reason = gd.reason;
+            return plan;
+        }
     }
 
     // 5. Compute savings and exact overlap-safe NoPE-DSA KV + IdxK transport range.

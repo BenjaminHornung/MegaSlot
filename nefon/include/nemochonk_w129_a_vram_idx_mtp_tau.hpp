@@ -393,6 +393,11 @@ struct B4VramIdxStepInput {
     bool           idx_int4            = false;
     size_t         idx_row_bytes       = 0;
     bool           pro7_would_dispatch = false;
+    // W144-A (NEFON_B4_SEG_PRO7_SPLITK=1): tolerate a would-be remote step (the Pro VII batch RPC
+    // then serves those layers between captured GDP segments; the VRAM mirror write-through still
+    // runs for the m=1 pass so the pool stays coherent). The plan carries pro7_remote_intent=true.
+    // Default false => exact legacy Pro7WouldDispatch reject (Host-DDR5 fallback).
+    bool           seg_pro7_splitk     = false;
     int            M                   = 0;
     int            num_slots           = 0;
     int            pageable_slot_cap   = 0;
@@ -410,6 +415,8 @@ struct B4VramIdxStepPlan {
     bool                eligible = false;
     B4VramIdxStepReject reject   = B4VramIdxStepReject::PoolInactive;
     bool                split_tail_active = false;
+    // W144-A: the step was planned despite a would-be Pro VII dispatch (seg_pro7_splitk=true).
+    bool                pro7_remote_intent = false;
     uint32_t            slot_mask = 0u;
     std::array<int32_t, kB4VramIdxMaxSlots> slot_min_prior_rows{};
     std::array<int32_t, kB4VramIdxMaxSlots> slot_max_row_len{};
@@ -450,10 +457,15 @@ struct B4VramIdxStepPlan {
         out.reject = B4VramIdxStepReject::BadFormatOrShape;
         return out;
     }
-    if (in.pro7_would_dispatch) {
+    if (in.pro7_would_dispatch && !in.seg_pro7_splitk) {
         out.reject = B4VramIdxStepReject::Pro7WouldDispatch;
         return out;
     }
+    // W144-A: tolerated remote intent -- plan the step normally (remapped packet for the local
+    // scan path, VRAM mirror write-through for the m=1 pass). The engine's in-body batch RPC call
+    // site passes the HOST physical stride (not the W129A VRAM stride) so an append RPC inside the
+    // scan scope can never compute a wrong host KV pointer.
+    out.pro7_remote_intent = in.pro7_would_dispatch;
 
     bool any_split_tail = false;
     for (int r = 0; r < in.M; ++r) {

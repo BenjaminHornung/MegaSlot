@@ -8,6 +8,7 @@
 #include "nemochonk_w142_e_exl3_mixed_and_noplan.hpp"
 #include "nemochonk_w143_b_persistent_mega_moe.hpp"
 #include "nemochonk_w143_f_exl3_m16_fused.hpp"
+#include "nemochonk_w142_a_elastic12_draft.hpp" // Wave-144-B: canonical sorted Elastic-12 key count (/api/stats)
 namespace hf::nemochonk {
 uint64_t w140a_dsa_mqa_fused_calls() noexcept;
 uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept;
@@ -13372,6 +13373,12 @@ void NemoChonkHttpServer::run() {
                     {"b4_vcache_drafter_tokens_published", w143a::telemetry().published.load()},
                     {"b4_vcache_drafter_tokens_dropped", w143a::telemetry().dropped.load()},
                     {"b4_vcache_drafter_arena_bytes", w143a::static_footprint_bytes()},
+                    // Wave-144-B (N91-Inv30B / N92-H9B): strict K=0 domain gate + hybrid fill telemetry.
+                    {"b4_vcache_k0_domain_rejected", w143a::telemetry().k0_domain_rejected.load()},
+                    {"b4_vcache_hybrid_enabled", w143a::telemetry().hybrid_enabled.load()},
+                    {"b4_vcache_hybrid_vc_wins", w143a::telemetry().hybrid_vc_wins.load()},
+                    {"b4_vcache_hybrid_mtp_wins", w143a::telemetry().hybrid_mtp_wins.load()},
+                    {"b4_vcache_hybrid_probes", w143a::telemetry().hybrid_probes.load()},
                     // Wave-134-C: Zero-Sync draft->verify (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF).
                     {"b4_zero_sync_dv_enabled", w134ct.enabled},
                     {"b4_zero_sync_dv_steps", w134ct.steps},
@@ -13658,6 +13665,11 @@ void NemoChonkHttpServer::run() {
                     {"b4_elastic12_k3_slots", engine_.b4_elastic12_k3_slots()},
                     {"b4_elastic12_k4_slots", engine_.b4_elastic12_k4_slots()},
                     {"b4_elastic12_rows_redistributed", engine_.b4_elastic12_rows_redistributed()},
+                    // Wave-144-B (N94-H23B): exact canonical sorted-key cardinality for the live floor mode
+                    // (39 without the fairness floor, 11 with k_min = 1). Library + telemetry only.
+                    {"b4_elastic12_canonical_sort", w143a::parse_bool_env(std::getenv(w144b::kEnvElastic12CanonicalSort))},
+                    {"b4_elastic12_canonical_key_count", static_cast<uint64_t>(w142a::canonical_key_count(
+                        w143a::parse_bool_env(std::getenv(w144b::kEnvElastic12CanonicalSort))))},
                     {"b4_mtp_ragged_k4_enabled", engine_.b4_mtp_ragged_k4_enabled()},
                     {"b4_mtp_ragged_k4_slots", engine_.b4_mtp_ragged_k4_slots()},
                     {"b4_mtp_ragged_k1_slots", engine_.b4_mtp_ragged_k1_slots()},

@@ -1606,6 +1606,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-140C: opt-in full-scope post-sync graph-cache heal (0=legacy W138-F batch-only; 1=destroy_all_graph_caches_for_vram_heal() also destroys verify/macro_r2/mtp_solo/prefill_chunk/sb_ffn/seg8m/dfly21/fastloop caches then hipDeviceGraphMemTrim(0) and records recovered SYSFS MiB; post-sync non-capturing only; 0 B extra VRAM)"),
         detail::mk_int("NEFON_SEG8M_GRAPH_CACHE_CAP", "0", 0, 4096,
                         "Wave-140C: bounded LRU/FIFO cap for each of the 7 seg8m graph caches (0=legacy uncapped push_back; >0 evicts oldest cudaGraphExec_t before push_back and increments seg8m_graph_evictions; e.g. 32 on Rocket; 0 B extra VRAM)"),
+        detail::mk_bool("NEFON_B4_SEG_PRO7_SPLITK", "0",
+                        "Wave-144-A (INV-24A Part 2): opt-in segB4 9-segment B=4 spill-graph executor for W49A spilled B=4 (M<=kMaxDecodeM=12) steps that Pro VII would really serve: the non-DSA block runs between the 8 DSA layers are captured as bounded HIP graphs (cap <= 32, honours NEFON_SEG8M_GRAPH_CACHE_CAP, swept by the W140-C heal) while DSA blocks and V4 pairs stay eager so the Pro-VII batch RPC runs BETWEEN graph launches (never inside cudaStreamBeginCapture; the fail-closed capture guards are untouched). Tolerates B4SpillGraphReject::Pro7WouldDispatch / B4VramIdxStepReject::Pro7WouldDispatch ONLY when this flag is 1; a tolerated remote step is never whole-body captured. Also rewires the solo decode hot-prefix PCIe K4V2 gather into a second NON-causal Pro-VII RPC merged online with the existing FP64 LSE primitive (O_rem, m_rem, l_rem). Fail-closed to the legacy path on Pro VII disconnected, M > 12, b4_pair_compact_.active, non-9-segmentable topology or any unmet invariant. Requires NEFON_B4_SPILLED_VERIFY_GRAPH=1. 0 B VRAM when OFF. Default 0 = bit-identical legacy"),
         detail::mk_bool("NEFON_B4_VERIFY_KEY_PKT_COLLAPSE", "0",
                         "Wave-138-C/W138F-fix: opt-in fail-closed packet-driven verify graph-key collapse for b4_spill_graph captures. Collapses only provably non-baked key field sample[] when pkt_sampler_active; b4_hard_mask is FAIL-CLOSED (never collapsed: M_hard/packed row identity is baked as host scalar/grid count in compacted V4 capture; collapse-to-0 caused live sq_intr hang). active_len_bucket/router_root_row_mask/slot_dk_packed(mode1) also fail-closed. Default 0 = bit-identical legacy key"),
         // ---- Wave-134-E: CONTRACT_10 + CONTRACT_11 3-Way Zero-VRAM Draft Fusion + DSA DeadSpan / Calibrated-K
@@ -1632,6 +1634,9 @@ inline const std::vector<Spec>& registry() {
                         "Wave-143A: per-slot online acceptance EMA floor for the certified K=0 MTP bypass (alpha=0.15, init=0.75); below it the bypass is refused and K>=2 MTP runs; default 0.78"),
         detail::mk_int("NEFON_B4_VCACHE_MAX_CONSEC_K0", "4", 1, 64,
                         "Wave-143A: anti-starvation hard cap on consecutive K=0 MTP bypass steps per slot (never bypass more than N in a row; default 4)"),
+        // ---- Wave-144-B: N91-Inv30B domain/runlen K=0 gate (always-on in the strict K=0 path) + N92-H9B hybrid ----
+        detail::mk_bool("NEFON_B4_VCACHE_ACCEPT_GATED_HYBRID", "0",
+                        "Wave-144B (N92-H9B): opt-in acceptance-gated hybrid fill for the CCD0 V-Cache drafter (requires the W143-A drafter flag): keep TWO per-slot online acceptance EMAs (p_vc for V-Cache-filled steps, p_mtp for MTP-filled steps, alpha=0.15) and hand a slot to the V-Cache draft only while p_vc >= p_mtp, filling the EXACT MTP shape (draft_k never changes: M<=12, 0 extra graph keys, 0 B VRAM, 100% TVD=0). Fail-closed: MTP is the default while evidence is missing; N94-H24B cost-aware Kmax (stkCA) lets V-Cache take the whole shape only when round(p_vc*shape)==shape and forces one MTP probe step after 4 consecutive V-Cache fills; prose/unknown domains never take V-Cache. Projected [SIM] Coding +30.8%%, JSON +15.0%%, Lean/Prose 0.0%% regression (mixed 406.0 -> 495.9 tok/s), live NOT RUN; default 0 = bit-identical legacy"),
         detail::mk_bool("NEFON_DSA_DEADSPAN_MASK", "0",
                         "Wave-134E: opt-in DSADeadSpanMaskManager (CONTRACT_10 s2): dead token spans [start,end) project only onto fully-dead 256-token blocks (256 B/slot @ 512K, 1 KiB for B=4); system-pin + recent window + needle-guard blocks strictly protected, 0 prefix-cache invalidation; default 0 = legacy (library only until the live indexer hook is wired)"),
         detail::mk_bool("NEFON_DSA_ADAPTIVE_K_CALIBRATED", "0",
@@ -1664,6 +1669,12 @@ inline const std::vector<Spec>& registry() {
                         "Wave-110B: pipeline Pro VII AppendKvChunk + DsaDecodeStep back-to-back on the FIFO SPSC command ring (2 in-flight, eliminates 8 OCuLink RTTs/round; default 1, 0=sync rollback)"),
         detail::mk_bool("NEFON_PRO7_BOX64", "0",
                         "Wave-109-F: enable Box64 cold-block pruning on Pro VII HBM2 decode/batch/prefill (default 0: WHT-128 isotropic keys have ~0% 0-FN skip rate, so disabling saves +2 grid barriers & 640-byte/block uncoalesced UB scans per RPC)"),
+        detail::mk_bool("NEFON_PRO7_PAGE_SUMMARY_OUTLIER", "0",
+                        "Wave-144-D (N92-H6A): opt-in Mean+Top1-Outlier (k_out) 64-token page-summary indexer for Pro-VII 4x1M Split-K (272 B/page INT8 = 34 B/tok across 8L; default 0 = off)"),
+        detail::mk_bool("NEFON_PRO7_JOINT_RETRIEVAL_GATE", "0",
+                        "Wave-144-D (N93-H15A): opt-in joint retrieval gate firing c_hi=0.25 iff (H_q fires AND delta_page >= tau_page=0.20), failing closed to c=0.0 on noise/non-finite (default 0 = off)"),
+        detail::mk_bool("NEFON_PRO7_K2V2_COLD_LAYOUT", "0",
+                        "Wave-144-D (N91-Inv24C): opt-in K2V2 group=64 cold-tier KV layout helper (152 B payload / 160 B aligned row stride, -37.5% vs K4V2 256 B; default 0 = off)"),
         detail::mk_bool("NEFON_PRO7_ASYNC_OPTICPAK", "0",
                         "Wave-99 (Invention AX): opt-in async Radeon Pro VII W8A16 (v_dot2_f32_f16) Playwright/B=4 vision overlap queue (~0.35-0.51 ms XTX stall vs 62-95 ms, 0 B permanent XTX VRAM; hard-kills sync single-frame Pro VII offload and fails closed to local XTX OpticPak; default 0)"),
         detail::mk_bool("NEFON_PRO7_SHADOW_HEAD", "0",
@@ -1735,6 +1746,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-96 T4: opt-in 2-level Super4096-VRAM (<=16 MiB @ 8M, 0-FN) coarse indexer unlocking NEFON_DSA_PREFILL_SID64_MAX_TOKENS ceiling up to 8,388,608 (default 0)"),
         detail::mk_bool("NEFON_AG_HYBRID_TRANSPORT", "0",
                         "Wave-97 T4 / Invention AG: opt-in position-free NoPE-DSA KV+IdxK suffix transport across middle file edits with bounded GDP-H3 causal healing window (default 0)"),
+        detail::mk_bool("NEFON_AG_HYBRID_ALPHA_DKLD_GUARD", "0",
+                        "Wave-144-C / N91-Inv25A: opt-in fail-closed (alpha, max_r, delta_kld) safety guard for AG-Hybrid-Transport (default 0 = legacy planner unchanged)"),
         detail::mk_int("NEFON_AG_HEAL_WINDOW_TOKENS", "512", 64, 4096,
                        "Wave-97 T4 / Invention AG: bounded GDP-H3 causal healing suffix window W_heal in tokens (64..4096; default 512)"),
         detail::mk_float("NEFON_AG_MAX_EDIT_RATIO", "0.10", 0.01, 0.35,
@@ -1872,6 +1885,10 @@ inline const std::vector<Spec>& registry() {
                         "Wave-81: opt-in single-launch 48-CTA FusedHalfDV48 replacement for PrepareQK+HalfDV+gate_and_norm (alias for NEFON_GDP_H3_FULL_VERIFY=3; default 0)"),
         detail::mk_bool("NEFON_GDP_H3_VERIFY_OPT", "0",
                         "Wave-85: opt-in VOPD-free GDP-H3 decode/verify optimization (fixed FusedHalfDV48 <=120 VGPR + LDS gate reuse + 96-CTA QuarterDV READ_ONLY_GHOST + fast DeltaLog commit; default 0)"),
+        detail::mk_bool("NEFON_GDP_H3_FLUSH4_RESET", "0",
+                        "Wave-144-C / N91-Inv21C: opt-in zero-VRAM GDP-H3 flush4 (gamma=4) task-reset decay pulse on fast heads only (default 0; preserves slow heads and conv state; 0 graph-key growth)"),
+        detail::mk_bool("NEFON_W144_GDP3_HETSTATE_INT8", "0",
+                        "Wave-144-C / N93-H17A: opt-in zero-SVD het-precision ak5_gdp3_ring (FP32 slow-79 + INT8_SYM fast-689 + het-conv, ~10.05 MiB, 3.005x, R_max=12 in 128 MiB; default 0)"),
         detail::mk_bool("NEFON_ROUTER_TOPK_FAST", "0",
                         "Wave-73 Track 2: coalesced float4 + in-register rank-sort 512E router top-K kernel (default 0)"),
         detail::mk_int("NEFON_ROUTER_MOE_PLAN_FUSE", "0", 0, 2,
@@ -2431,6 +2448,8 @@ inline const std::vector<Spec>& registry() {
                         "Wave-137-D Fix 1: opt-in sub-flag of NEFON_B4_ZERO_SYNC_DRAFT_VERIFY (requires W135-C live phase path): stop the batched MTP draft gate before emitting a phase-changing token (think_open/think_close and gate-specific inst_close when !expect_think) so no draft row can cross into a gated LoRA phase; enables AllSlotsGuaranteedInactive classification (lora_batch_active_ deterministically false) for Think-phase homogeneous gated adapters, lifting the lora_batch_active_ambiguous fallback (93.2%%). 0 B VRAM, 0 B struct growth (BatchMtpDraftCtrl tail padding). Default 0 = bit-identical"),
         detail::mk_bool("NEFON_B4_ELASTIC12_DRAFT", "0",
                         "Redistribute up to 12 packed verify rows on isolated DIG with ragged zero-sync and four batch slots"),
+        detail::mk_bool("NEFON_B4_ELASTIC12_CANONICAL_SORT", "0",
+                        "Wave-144B (N94-H23B): opt-in canonical sorted B=4 Elastic-12 graph keys + fairness floor k_min=1: a plan's per-slot depths are sorted descending and packed into one uint32 key so every slot permutation of the same depth multiset maps to ONE graph key. EXACT enumerated cardinality (CPU-test + static_assert proven): rows=B+sum(k)<=12, k in [0,4] -> 355 unsorted tuples collapse to 39 canonical keys; with the fairness floor k_min=1 -> 66 collapse to 11 keys (never starves a drafting slot at k=0). The mission's 125 -> 11 / 5 is NOT reproduced (11 matches only the k_min=1 model). Library + /api/stats telemetry (b4_elastic12_canonical_key_count) only; the engine-side allocator hookup is NOT wired in this wave; default 0 = bit-identical legacy"),
         detail::mk_bool("NEFON_B4_ZERO_SYNC_RAGGED_WANT_K", "0",
                         "Wave-137-D Fix 2: opt-in sub-flag of NEFON_B4_ZERO_SYNC_DRAFT_VERIFY (requires W135-C live phase path): allow non-uniform per-slot want_k in the zero-sync verify packet (ragged row_off/M layout, per-slot clamp in pack kernel) so mixed want_k steps (e.g. {2,2,0,2}) take the zero-sync path instead of falling back. 0 B VRAM. Default 0 = bit-identical (uniform want_k only)"),
         // ---- Wave-137-B: Zero-Sync 3-Way Draft Fusion (sub-flag of W135-C, default OFF, bit-identical legacy / W135-C) ----
@@ -2454,6 +2473,11 @@ inline const std::vector<Spec>& registry() {
                         "Wave-138-B / CONTRACT_14: opt-in GDP-H3 CoW NoPE-DSA fork placement planner (XTX->Pro7->DDR5 pinned fail-closed; hard-kills independent_kv_bank; 0 B VRAM, 0 B runtime overhead when OFF; default 0 = OFF)"),
         detail::mk_bool("NEFON_B4_PER_ROW_2LORA_DOMAIN_ROUTE", "0",
                         "Wave-138-B / CONTRACT_14: opt-in B=4 IsoTopK guard + per-row 2-LoRA domain router (cpp20/hip/python->slot3a, lean4/math->slot3b, general/de_en->base; unified-LoRA cosine crossover + DE/EN drift hard gates; 0 B runtime delta, 0 cohort parking; default 0 = OFF)"),
+        // ---- Wave-144-E (N95-H30B / N95-H30C): Zero-VRAM RCU V-Cache Trie + Smooth NoPE-DSA n_ret(L) (default OFF) ----
+        detail::mk_bool("NEFON_B4_VCACHE_SHARED_RCU_TRIE", "0",
+                        "Wave-144-E (INV-H30B): opt-in 7950X3D CCD0 96 MiB V-Cache lock-free EPOCH_TAGGED_RCU shared repo suffix-trie (exact 16 B slot, DELTA_10% RCU double-buffer, 48 MiB shared / 16 MiB per-slot cap, hard-kill >= 64 MiB or FULL_COPY_2x >= 32 MiB, 0.00% stale, TVD=0; default 0 = OFF)"),
+        detail::mk_bool("NEFON_B4_SMOOTH_NOPE_DSA_NRET", "0",
+                        "Wave-144-E (INV-H30C): opt-in context-adaptive smooth NoPE-DSA n_ret(L)/W_loc(L) scheduler with Delta_hyst=2048 hysteresis and PIN_RESCUE_FOLD (H_q AND delta_page >= 0.20) in an exact 64 B CRC-sealed device control struct (0 extra HIP graph keys; default 0 = OFF)"),
     };
     return reg;
 }

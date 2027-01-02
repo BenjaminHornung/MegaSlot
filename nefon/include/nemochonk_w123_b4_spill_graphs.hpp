@@ -201,12 +201,23 @@ struct B4SpillGraphEligibilityInput {
     int M = 0;
     // Pro VII actual dispatch mirror
     Pro7B4LayerDispatchInput pro7{};
+    // W144-A (NEFON_B4_SEG_PRO7_SPLITK=1): when true, a would-be remote step is NOT rejected here;
+    // the caller commits to the 9-segment segB4 executor (DSA blocks eager, RPC between captured
+    // GDP segments, never inside cudaStreamBeginCapture). The eligibility result then carries
+    // pro7_remote_intent=true so the engine routes the step to segB4 / eager, never to the
+    // whole-body capture. Default false => exact legacy hard reject.
+    bool seg_pro7_splitk = false;
 };
 
 struct B4SpillGraphEligibility {
     bool eligible = false;
     B4SpillGraphReject reject = B4SpillGraphReject::Disabled;
     int phys_stride = 0;  // the W117 stride that will be baked into the key (0 when ineligible)
+    // W144-A: eligible ONLY because seg_pro7_splitk tolerated a real Pro VII dispatch. The engine
+    // MUST run such a step through segB4 (DSA blocks eager) or plain eager -- a whole-body capture
+    // would hit the fail-closed capture guards and silently shadow the remote step (W123-F's
+    // original hazard). False on every legacy path.
+    bool pro7_remote_intent = false;
 };
 
 // Telemetry precedence is top-to-bottom; the first failing condition wins.
@@ -247,8 +258,15 @@ struct B4SpillGraphEligibility {
             in.gdp_slots, in.slot_phys_base, in.row_lens, in.row_last_pos, in.M, stride, slots_for_pkt)) {
         return {false, R::CpuIdxFallback, 0};
     }
-    if (pro7_b4_layer_would_dispatch(in.pro7)) return {false, R::Pro7WouldDispatch, 0};
-    return {true, R::None, stride};
+    if (pro7_b4_layer_would_dispatch(in.pro7)) {
+        // W144-A (NEFON_B4_SEG_PRO7_SPLITK=1): tolerate the remote intent ONLY when the caller
+        // committed to the 9-segment segB4 executor (DSA blocks stay eager so the RPC runs between
+        // captured GDP segments, never inside cudaStreamBeginCapture). Legacy default: hard reject
+        // so a replayed whole-body graph never shadows a would-be remote step (d6f3021 preserved).
+        if (!in.seg_pro7_splitk) return {false, R::Pro7WouldDispatch, 0};
+        return {true, R::None, stride, /*pro7_remote_intent=*/true};
+    }
+    return {true, R::None, stride, /*pro7_remote_intent=*/false};
 }
 
 // ---------------------------------------------------------------------------

@@ -68,12 +68,19 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <vector>
 
+#include "nemochonk_w144_b_k0_domain_and_sorted_e12.hpp"
 #if defined(__linux__)
 #include <sched.h>
 #endif
 
 namespace hf::nemochonk::w143a {
+
+// Wave-144-B (N91-Inv30B / N92-H9B): the domain enum, the fail-closed domain/runlen predicate, the
+// acceptance-gated hybrid policy and the Elastic-12 canonical key live in the pure w144b header so
+// they can be unit-tested without the drafter. Re-exported here for K0SlotInput / evaluate_k0.
+using DraftDomain = ::hf::nemochonk::w144b::DraftDomain;
 
 // ==========================================================================================
 // Constants / arena budget
@@ -226,6 +233,12 @@ struct Telemetry {
     std::atomic<uint32_t> grammar_available{0};
     std::atomic<uint32_t> enabled{0};
     std::atomic<uint32_t> k0_enabled{0};
+    // ---- Wave-144-B ----
+    std::atomic<uint64_t> k0_domain_rejected{0};  // K=0 refusals attributed to the N91 domain/runlen gate
+    std::atomic<uint64_t> hybrid_vc_wins{0};       // slots handed to the V-Cache draft on EMA evidence
+    std::atomic<uint64_t> hybrid_mtp_wins{0};      // slots kept on MTP although V-Cache was a candidate
+    std::atomic<uint64_t> hybrid_probes{0};        // bounded V-Cache exploration fills (bootstrap)
+    std::atomic<uint32_t> hybrid_enabled{0};
 };
 
 [[nodiscard]] inline Telemetry& telemetry() noexcept {
@@ -373,10 +386,22 @@ struct K0Config {
     bool enabled = false;
     double ema_floor = 0.78;
     int max_consec_k0 = 4;    // anti-starvation hard cap
-    int min_draft_k = 2;      // a 1-token host draft is not worth a K=0 step
+    int min_draft_k = 2;      // legacy struct default (a 1-token host draft is not worth a K=0 step)
     double min_confidence = 0.60;
+    // Wave-144-B (N91-Inv30B): when set, decide_k0() applies the fail-closed domain/runlen
+    // predicate and floors min_draft_k at w144b::kK0StrictMinDraftK (3). The PRODUCTION path
+    // (config_from_env -> strict_gated_k0_config) always sets it; a bare `K0Config{}` keeps the
+    // W143-A legacy behaviour so the existing W143-A unit tests are unaffected.
+    bool domain_gate = false;
 };
 
+// The strict, production K=0 configuration: domain gate ON and min_draft_k >= 3 (N91: coding/JSON
+// need host_k >= 3, Lean >= 4; prose/unknown/short-run never certify).
+[[nodiscard]] inline K0Config strict_gated_k0_config(K0Config k) noexcept {
+    k.domain_gate = true;
+    k.min_draft_k = std::max(k.min_draft_k, w144b::kK0StrictMinDraftK);
+    return k;
+}
 struct K0SlotInput {
     int want_k = 0;              // Elastic-12 slot target (0 = slot not drafting)
     int host_k = 0;              // host draft length actually available
@@ -384,8 +409,13 @@ struct K0SlotInput {
     int consec_k0 = 0;           // consecutive K=0 steps already taken by this slot
     bool last_rejected = false;  // previous step had any rejection (immediate backoff)
     float confidence = 0.0f;
+    // Wave-144-B (N91-Inv30B). `domain` comes from request metadata ONLY (active LoRA cassette /
+    // JSON-tool schema); `runlen` is the current-turn committed token count. Defaults are the
+    // fail-closed pair (Unknown, 0): a caller that supplies no metadata never certifies K=0
+    // under the domain gate.
+    DraftDomain domain = DraftDomain::Unknown;
+    int runlen = 0;
 };
-
 struct K0Decision {
     bool skip = false;
     int k[kSlots] = {};
@@ -416,7 +446,11 @@ struct K0Decision {
         return out;
     }
     const int max_consec = clamp_max_consec_k0(cfg.max_consec_k0);
-    const int min_k = std::clamp(cfg.min_draft_k, 1, kMaxDraft);
+    // Wave-144-B: the strict gated path floors min_draft_k at 3 (N91); the legacy struct default
+    // (min_draft_k = 2, domain_gate = false) is bit-identical to W143-A.
+    const int min_k = std::clamp(
+        cfg.domain_gate ? std::max(cfg.min_draft_k, w144b::kK0StrictMinDraftK) : cfg.min_draft_k, 1,
+        kMaxDraft);
     int budget_left = budget - 2 * B;
     if (budget_left < 0) {
         out.reason = "budget_reserve";
@@ -444,6 +478,15 @@ struct K0Decision {
         if (!(static_cast<double>(s.confidence) >= cfg.min_confidence)) {
             out.reason = "confidence_floor";
             return out;
+        }
+        // Wave-144-B (N91-Inv30B): fail-closed domain / run-length gate, then domain-specific depth.
+        // Prose and Unknown metadata never certify K=0, whatever EMA / confidence / coverage say.
+        if (cfg.domain_gate) {
+            const w144b::DomainGateResult g = w144b::k0_domain_gate(s.domain, s.runlen, s.host_k);
+            if (!g.allowed) {
+                out.reason = g.reason;
+                return out;
+            }
         }
         const int need = std::min(s.want_k, min_k);
         if (s.host_k < need || s.host_k < s.want_k) {
@@ -582,6 +625,9 @@ struct alignas(64) SlotChannel {
     double ema = 0.75;
     int consec_k0 = 0;
     bool last_rejected = false;
+    // ---- Wave-144-B (decode-thread-only) ----
+    uint32_t run_tokens = 0;                  // committed tokens since the last reset (N91 runlen)
+    w144b::HybridAccountant hybrid{};         // N92-H9B: the ONE VC/MTP acceptance accountant
 };
 
 // ==========================================================================================
@@ -610,6 +656,10 @@ public:
         // spawning the CCD0 worker, so a measurement is bit-reproducible.
         bool spawn_worker = true;
         K0Config k0{};
+        // Wave-144-B (N92-H9B, NEFON_B4_VCACHE_ACCEPT_GATED_HYBRID): per-slot V-Cache-vs-MTP
+        // choice by online acceptance EMA. Independent of k0_enabled: it fills the EXACT MTP shape.
+        bool hybrid_enabled = false;
+        w144b::HybridConfig hybrid{};
     };
 
     VCacheGrammarDrafter() = default;
@@ -627,7 +677,10 @@ public:
         k.enabled = c.k0_enabled;
         k.ema_floor = clamp_ema_floor(parse_double_env(std::getenv(kEnvEmaFloor), 0.78));
         k.max_consec_k0 = clamp_max_consec_k0(parse_int_env(std::getenv(kEnvMaxConsecK0), 4));
-        c.k0 = k;
+        // Wave-144-B: the production K=0 path is STRICT (N91 domain/runlen gate + min_draft_k >= 3).
+        c.k0 = strict_gated_k0_config(k);
+        c.hybrid_enabled = parse_bool_env(std::getenv(w144b::kEnvAcceptGatedHybrid));
+        c.hybrid.enabled = c.enabled && c.hybrid_enabled;
         return c;
     }
 
@@ -643,6 +696,7 @@ public:
         auto& t = telemetry();
         t.enabled.store(cfg_.enabled ? 1u : 0u, std::memory_order_relaxed);
         t.k0_enabled.store(k0_enabled() ? 1u : 0u, std::memory_order_relaxed);
+        t.hybrid_enabled.store(cfg_.enabled && cfg_.hybrid_enabled ? 1u : 0u, std::memory_order_relaxed);
         if (!cfg_.enabled || !cfg_.spawn_worker) return;
         stop_.store(false, std::memory_order_relaxed);
         work_seq_.store(0, std::memory_order_relaxed);
@@ -659,6 +713,9 @@ public:
 
     [[nodiscard]] bool enabled() const noexcept { return cfg_.enabled; }
     [[nodiscard]] bool k0_enabled() const noexcept { return cfg_.enabled && cfg_.k0_enabled; }
+    // Wave-144-B (N92-H9B): acceptance-gated hybrid fill is armed.
+    [[nodiscard]] bool hybrid_enabled() const noexcept { return cfg_.enabled && cfg_.hybrid_enabled; }
+    [[nodiscard]] const w144b::HybridConfig& hybrid_config() const noexcept { return cfg_.hybrid; }
     [[nodiscard]] bool running() const noexcept { return worker_.joinable(); }
     [[nodiscard]] bool ccd0_pinned() const noexcept {
         return telemetry().ccd0_pinned.load(std::memory_order_relaxed) != 0u;
@@ -667,6 +724,51 @@ public:
     [[nodiscard]] int vocab_size() const noexcept { return vocab_size_; }
     [[nodiscard]] const Config& config() const noexcept { return cfg_; }
     [[nodiscard]] uint64_t footprint_bytes() const noexcept { return static_footprint_bytes(); }
+
+    // ------------------------------------------------------------------------------------
+    // Wave-144-B (#53): reverse-index load / probe-depth audit. The RevEntry index is open-addressed
+    // with an 8-probe linear loop, so the 2-way suffix table's layout says nothing about it. This
+    // walks the LIVE table and reports the probe depth (home slot -> actual slot) of every occupied
+    // entry, so high load factors are measured instead of inferred. Read-only; do not race
+    // bind_vocab(). `dropped` counts vocabulary pieces that found no free slot within 8 probes.
+    // ------------------------------------------------------------------------------------
+    struct RevIndexStats {
+        int capacity = 0;
+        int used = 0;
+        int dropped = 0;
+        int max_probe = 0;   // 0 = home slot; <= 7 by construction of the 8-probe insert
+        int p99_probe = 0;
+        int p999_probe = 0;
+        double load_factor = 0.0;
+    };
+
+    [[nodiscard]] RevIndexStats rev_index_stats() const noexcept {
+        RevIndexStats s{};
+        s.capacity = kRevEntries;
+        if (rev_.size() != static_cast<size_t>(kRevEntries)) return s;
+        int hist[16] = {};
+        for (int i = 0; i < kRevEntries; ++i) {
+            const RevEntry& e = rev_[static_cast<size_t>(i)];
+            if (e.id < 0 || e.len == 0) continue;
+            ++s.used;
+            const uint32_t h = mix32(hash_bytes(e.bytes, e.len)) & (kRevEntries - 1);
+            int depth = static_cast<int>((static_cast<uint32_t>(i) - h) & (kRevEntries - 1));
+            if (depth > 15) depth = 15;
+            ++hist[depth];
+            s.max_probe = std::max(s.max_probe, depth);
+        }
+        s.dropped = rev_dropped_;
+        s.load_factor = static_cast<double>(s.used) / static_cast<double>(kRevEntries);
+        int seen = 0;
+        bool has99 = false;
+        bool has999 = false;
+        for (int d = 0; d < 16; ++d) {
+            seen += hist[d];
+            if (!has99 && seen * 100 >= s.used * 99) { s.p99_probe = d; has99 = true; }
+            if (!has999 && seen * 1000 >= s.used * 999) { s.p999_probe = d; has999 = true; }
+        }
+        return s;
+    }
 
     // Synchronous ingest + draft for one slot. Only call this when no worker is running
     // (spawn_worker=false) or from inside the worker; otherwise it races with the worker.
@@ -687,6 +789,7 @@ public:
         if (!token_bytes || token_bytes->empty()) return;
         vocab_ = token_bytes;
         rev_.assign(static_cast<size_t>(kRevEntries), RevEntry{});
+        rev_dropped_ = 0;
         int used = 0;
         int V = 0;
         for (size_t id = 0; id < token_bytes->size(); ++id) {
@@ -708,15 +811,21 @@ public:
             std::memcpy(e.bytes, s.data(), s.size());
             e.id = static_cast<int32_t>(id);
             const uint32_t h = mix32(hash_bytes(e.bytes, e.len)) & (kRevEntries - 1);
+            bool placed = false;  // W144-B (#53): exact count of 8-probe insert failures
             for (int probe = 0; probe < 8; ++probe) {
                 RevEntry& cur = rev_[(h + static_cast<uint32_t>(probe)) & (kRevEntries - 1)];
                 if (cur.id < 0) {
                     cur = e;
                     ++used;
+                    placed = true;
                     break;
                 }
-                if (cur.len == e.len && std::memcmp(cur.bytes, e.bytes, e.len) == 0) break;
+                if (cur.len == e.len && std::memcmp(cur.bytes, e.bytes, e.len) == 0) {
+                    placed = true;  // duplicate piece: already indexed under an earlier id
+                    break;
+                }
             }
+            if (!placed) ++rev_dropped_;
         }
         vocab_size_ = V;
         vocab_bound_ = used > 0;
@@ -731,6 +840,7 @@ public:
         if (slot < 0 || slot >= kSlots) return;
         if (tok < 0 || tok > 0x7fffffff) return;
         SlotChannel& ch = ch_[static_cast<size_t>(slot)];
+        if (ch.run_tokens != 0xffffffffu) ++ch.run_tokens;  // W144-B: N91 runlen (decode thread only)
         const uint32_t h = ch.pub_head.load(std::memory_order_relaxed);
         ch.ring[h & kRingMask] = static_cast<int32_t>(tok);
         ch.pub_head.store(h + 1u, std::memory_order_release);
@@ -761,6 +871,10 @@ public:
         SlotChannel& ch = ch_[static_cast<size_t>(slot)];
         ch.consec_k0 = 0;
         ch.last_rejected = false;
+        // Wave-144-B: new request -> runlen and the hybrid cadence counters restart; the VC/MTP
+        // acceptance EMAs persist (per-slot drafter statistics, exactly like `ema`).
+        ch.run_tokens = 0;
+        ch.hybrid.reset_cadence();
         ch.epoch.fetch_add(1, std::memory_order_release);
         telemetry().resets.fetch_add(1, std::memory_order_relaxed);
         wake();
@@ -841,29 +955,120 @@ public:
     [[nodiscard]] const K0Config& k0_config() const noexcept { return k0_; }
 
     // Build the K=0 decision from the live per-slot drafts. Decode-thread only.
-    [[nodiscard]] K0Decision evaluate_k0(int B, const int* want_k, const Draft* drafts,
-                                         int budget) noexcept {
+    //
+    // Wave-144-B (N91-Inv30B): `slot_of_row` maps batch row b -> drafter slot (the server's dec[]);
+    // nullptr keeps the legacy identity mapping so the W143-A unit tests are unaffected.
+    // `domains[b]` is the request-derived domain of row b; nullptr yields Unknown, which the
+    // strict domain gate refuses (fail closed): forgetting metadata can never certify K=0.
+    [[nodiscard]] K0Decision evaluate_k0(int B, const int* want_k, const Draft* drafts, int budget,
+                                         const int* slot_of_row = nullptr,
+                                         const DraftDomain* domains = nullptr) noexcept {
         K0Decision out{};
         if (!k0_enabled() || !drafts || !want_k || B < 1 || B > kSlots) return out;
         K0SlotInput in[kSlots];
+        int slot[kSlots] = {};
         for (int b = 0; b < B; ++b) {
-            const SlotChannel& ch = ch_[static_cast<size_t>(b)];
+            slot[b] = slot_of_row ? std::clamp(slot_of_row[b], 0, kSlots - 1) : b;
+            const SlotChannel& ch = ch_[static_cast<size_t>(slot[b])];
             in[b].want_k = want_k[b];
             in[b].host_k = drafts[b].ready ? drafts[b].k : 0;
             in[b].acc_ema = ch.ema;
             in[b].consec_k0 = ch.consec_k0;
             in[b].last_rejected = ch.last_rejected;
             in[b].confidence = drafts[b].ready ? drafts[b].confidence : 0.0f;
+            in[b].domain = domains ? domains[b] : DraftDomain::Unknown;
+            in[b].runlen = static_cast<int>(std::min<uint32_t>(ch.run_tokens, 0x7fffffffu));
         }
         out = decide_k0(k0_, in, B, budget);
         if (out.skip) {
             telemetry().k0_skips.fetch_add(1, std::memory_order_relaxed);
             for (int b = 0; b < B; ++b) {
-                SlotChannel& ch = ch_[static_cast<size_t>(b)];
+                SlotChannel& ch = ch_[static_cast<size_t>(slot[b])];
                 if (ch.consec_k0 < 1 << 20) ch.consec_k0 += 1;
+            }
+        } else if (w144b::is_domain_reject_reason(out.reason)) {
+            telemetry().k0_domain_rejected.fetch_add(1, std::memory_order_relaxed);
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Wave-144-B (N92-H9B + N94-H24B): acceptance-gated hybrid fill. Decode-thread only.
+    // ------------------------------------------------------------------------------------
+    struct HybridPlan {
+        bool use_vc[kSlots] = {};
+        int k[kSlots] = {};
+        int32_t ids[kSlots][kMaxDraft] = {};
+        int vc_wins = 0;   // slots handed to V-Cache on EMA evidence
+        int probes = 0;    // bounded bootstrap exploration fills
+    };
+
+    struct HybridSlotState {
+        double p_vc = 0.0;
+        double p_mtp = 0.0;
+        int n_vc = 0;
+        int n_mtp = 0;
+        int consec_vc = 0;
+        int since_vc = 0;
+        int runlen = 0;
+    };
+
+    [[nodiscard]] HybridSlotState hybrid_state(int slot) const noexcept {
+        HybridSlotState s{};
+        if (slot < 0 || slot >= kSlots) return s;
+        const SlotChannel& ch = ch_[static_cast<size_t>(slot)];
+        s.p_vc = ch.hybrid.p_vc;
+        s.p_mtp = ch.hybrid.p_mtp;
+        s.n_vc = ch.hybrid.n_vc;
+        s.n_mtp = ch.hybrid.n_mtp;
+        s.consec_vc = ch.hybrid.consec_vc;
+        s.since_vc = ch.hybrid.since_vc;
+        s.runlen = static_cast<int>(std::min<uint32_t>(ch.run_tokens, 0x7fffffffu));
+        return s;
+    }
+
+    // Per-slot V-Cache-vs-MTP choice for the EXACT MTP shape `mtp_k[b]`. A V-Cache-winning slot
+    // only has its token ids replaced (never draft_k), so M <= 12 and the graph key stay untouched.
+    [[nodiscard]] HybridPlan evaluate_hybrid_fill(int B, const int* mtp_k,
+                                                  const int* slot_of_row = nullptr,
+                                                  const DraftDomain* domains = nullptr) noexcept {
+        HybridPlan out{};
+        if (!hybrid_enabled() || !mtp_k || B < 1 || B > kSlots) return out;
+        w144b::HybridConfig hc = cfg_.hybrid;
+        hc.enabled = true;
+        for (int b = 0; b < B; ++b) {
+            const int sl = slot_of_row ? std::clamp(slot_of_row[b], 0, kSlots - 1) : b;
+            const SlotChannel& ch = ch_[static_cast<size_t>(sl)];
+            const Draft d = read_draft(sl);
+            const w144b::HybridSlotInput in = ch.hybrid.input(d.ready ? d.k : 0, mtp_k[b]);
+            const DraftDomain dom = domains ? domains[b] : DraftDomain::Unknown;
+            const w144b::HybridDecision dec = w144b::decide_hybrid_fill(hc, in, dom);
+            if (!dec.use_vc) {
+                if (std::strcmp(dec.reason, "mtp_wins") == 0) {
+                    telemetry().hybrid_mtp_wins.fetch_add(1, std::memory_order_relaxed);
+                }
+                continue;
+            }
+            out.use_vc[b] = true;
+            out.k[b] = std::min(dec.k, kMaxDraft);
+            for (int j = 0; j < out.k[b]; ++j) out.ids[b][j] = d.ids[j];
+            if (std::strcmp(dec.reason, "vc_probe") == 0) {
+                ++out.probes;
+                telemetry().hybrid_probes.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ++out.vc_wins;
+                telemetry().hybrid_vc_wins.fetch_add(1, std::memory_order_relaxed);
             }
         }
         return out;
+    }
+
+    // Post-verify accountant for the two hybrid EMAs. Call once per step and slot with the source
+    // that ACTUALLY filled the slot: V-Cache (hybrid fill or a certified K=0 step) or MTP.
+    void note_hybrid_verify(int slot, int drafted, int accepted, bool used_vc) noexcept {
+        if (slot < 0 || slot >= kSlots) return;
+        SlotChannel& ch = ch_[static_cast<size_t>(slot)];
+        ch.hybrid.note(used_vc, drafted, accepted);
     }
 
 private:
@@ -949,6 +1154,7 @@ private:
     int vocab_size_ = 0;
     std::array<Fragment, static_cast<size_t>(detail::FragCount)> frag_{};
     int n_fragments_ = 0;
+    int rev_dropped_ = 0;  // W144-B (#53): eligible pieces that found no slot within 8 probes
 
     void allocate() {
         for (int s = 0; s < kSlots; ++s) {

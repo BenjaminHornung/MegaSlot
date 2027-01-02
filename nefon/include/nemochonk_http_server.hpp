@@ -13251,7 +13251,11 @@ private:
                 b4_splice::Round splice(b4_splice::Config::from_env());
                 w134e::FusionStep fusion; // W134-E (default OFF): Stage-2 SymbolTrie -> FastMTP fusion ledger
                 bool w137e_full_cover_skip = false; // Wave-137-E: hoisted so fusion block can skip re-fuse
+                bool w136b_full_skip = false;      // Wave-136-B: hoisted for the W144-B hybrid-fill guard
                 bool w143a_k0_skip = false;         // Wave-143-A: hoisted so post-verify can attribute it
+                // Wave-144-B: hybrid-fill attribution (hoisted for the post-verify EMA accountant).
+                bool w144b_hybrid_attr = false;     // this step's slots are attributable to VC or MTP
+                bool w144b_vc_filled[NemoChonkEngine::MAX_BATCH_SLOTS] = {};  // slot filled by V-Cache
                 bool w137b_trie_armed = false;      // Wave-137-B: hoisted for post-verify zero-sync trie telemetry
                 bool w137b_backoff_pending[NemoChonkEngine::MAX_BATCH_SLOTS] = {};
                 try {
@@ -13332,7 +13336,7 @@ private:
                             }
                             const bool w136b_lever1 = (B <= 4) && b4_splice::skip_mtp_with_ema_enabled() &&
                                 specdepth_keep && w136b_ema_on;
-                            bool w136b_full_skip = false;
+                            w136b_full_skip = false;
                             if (w136b_lever1 && budget >= 2 * B) {
                                 w136b_full_skip = true;
                                 for (int b = 0; b < B; ++b) {
@@ -13415,14 +13419,28 @@ private:
                             NemoChonkEngine::BatchMtpDraftResult w143a_prefill{};
                             if (!w136b_full_skip && !w137e_full_cover_skip && vcache_drafter_ &&
                                 vcache_drafter_->k0_enabled() && B <= w143a::kSlots) {
+                                // Wave-144-B (N91-Inv30B): the K=0 gate is now strict. Row b is
+                                // the ACTIVE slot dec[b] (tokens are published to dec[b]; the
+                                // previous read_draft(b) diverged whenever dec[b] != b), and the
+                                // domain is derived from request METADATA only: the effective LoRA
+                                // cassette (slot3a -> Coding, slot3b -> Lean), an active grammar
+                                // schema (grammar_hooks) or a bound tool schema (has_tools) (-> Json),
+                                // otherwise Prose, which never certifies K=0.
+                                int w143a_slot[w143a::kSlots] = {};
+                                w143a::DraftDomain w144b_domain[w143a::kSlots] = {};
                                 int w143a_want[w143a::kSlots] = {};
                                 w143a::Draft w143a_drafts[w143a::kSlots];
                                 for (int b = 0; b < B; ++b) {
+                                    const int slot = dec[b];
+                                    const ActiveSlot& s = *active_[slot];
+                                    const bool w144b_json = s.grammar_hooks.active() || s.req.has_tools;
+                                    w143a_slot[b] = slot;
+                                    w144b_domain[b] = w144b::derive_domain(s.lora_adapter, w144b_json);
                                     w143a_want[b] = slot_max_k[static_cast<size_t>(b)];
-                                    w143a_drafts[b] = vcache_drafter_->read_draft(b);
+                                    w143a_drafts[b] = vcache_drafter_->read_draft(slot);
                                 }
-                                const auto w143a_k0 =
-                                    vcache_drafter_->evaluate_k0(B, w143a_want, w143a_drafts, budget);
+                                const auto w143a_k0 = vcache_drafter_->evaluate_k0(
+                                    B, w143a_want, w143a_drafts, budget, w143a_slot, w144b_domain);
                                 if (w143a_k0.skip) {
                                     w143a_k0_skip = true;
                                     for (int b = 0; b < B; ++b) {
@@ -13557,6 +13575,39 @@ private:
                             }
                         }
                     }
+                    // Wave-144-B (N92-H9B, default OFF): acceptance-gated hybrid fill. MTP ran (no
+                    // K=0 certification), so for every slot whose V-Cache acceptance EMA beats its MTP
+                    // EMA, replace the token ids of the EXACT MTP draft shape with the host draft.
+                    // draft_k is never touched (M <= 12 and the graph key are unchanged) and every
+                    // token still goes through the unchanged exact verify: TVD=0. Skipped on
+                    // zero-sync steps (the packet is already on device), on the W136-B / W137-E /
+                    // K=0 skip paths (no MTP shape to fill).
+                    if (vcache_drafter_ && vcache_drafter_->hybrid_enabled() && B <= w143a::kSlots &&
+                        !w136b_full_skip && !w137e_full_cover_skip && !w143a_k0_skip &&
+                        !draft_res.zero_sync) {
+                        int w144b_mtp_k[w143a::kSlots] = {};
+                        int w144b_slot[w143a::kSlots] = {};
+                        w143a::DraftDomain w144b_dom[w143a::kSlots] = {};
+                        for (int b = 0; b < B; ++b) {
+                            const ActiveSlot& s = *active_[dec[b]];
+                            w144b_mtp_k[b] = draft_res.draft_k[b];
+                            w144b_slot[b] = dec[b];
+                            w144b_dom[b] = w144b::derive_domain(
+                                s.lora_adapter,
+                                s.grammar_hooks.active() || s.req.has_tools);
+                        }
+                        const w143a::VCacheGrammarDrafter::HybridPlan w144b_plan =
+                            vcache_drafter_->evaluate_hybrid_fill(B, w144b_mtp_k, w144b_slot, w144b_dom);
+                        for (int b = 0; b < B; ++b) {
+                            if (!w144b_plan.use_vc[b] || w144b_plan.k[b] > draft_res.draft_k[b]) continue;
+                            for (int j = 0; j < w144b_plan.k[b] && j < 4; ++j) {
+                                draft_res.draft_ids[b][j] = w144b_plan.ids[b][j];
+                            }
+                            w144b_vc_filled[static_cast<size_t>(b)] = true;
+                        }
+                        w144b_hybrid_attr = true;  // every slot of this step is VC-filled or MTP
+                    }
+                    if (w143a_k0_skip) w144b_hybrid_attr = true;  // certified K=0 steps are V-Cache evidence
                     const bool pass_null_sp = step_plan.all_greedy && step_plan.shared_bans_ok;
                     ScopedGreedyBans ban_scope(backend_, pass_null_sp, step_plan.ban_a, step_plan.ban_b);
                     for (int b = 0; b < B; ++b) {
@@ -13683,6 +13734,14 @@ private:
                     // very next step and clears the consecutive-skip streak.
                     if (vcache_drafter_ && slot < w143a::kSlots) {
                         vcache_drafter_->note_verify(slot, dk_r, v_res.n_accepted[b], w143a_k0_skip);
+                        // Wave-144-B: feed the two hybrid acceptance EMAs (p_vc / p_mtp) from the
+                        // source that actually filled this slot. Only steps whose slots are all
+                        // VC-or-MTP are attributable (skipped on splice/trie full-cover steps).
+                        if (vcache_drafter_->hybrid_enabled() && w144b_hybrid_attr) {
+                            vcache_drafter_->note_hybrid_verify(
+                                slot, dk_r, v_res.n_accepted[b],
+                                w144b_vc_filled[static_cast<size_t>(b)] || w143a_k0_skip);
+                        }
                     }
                     if (slot_max_k[static_cast<size_t>(b)] > 0) {
                         const int n_acc = std::clamp(v_res.n_accepted[b], 0, dk_r);

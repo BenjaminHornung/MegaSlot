@@ -61,6 +61,7 @@
 #include "nemochonk_w138_c_graph_key_collapse.hpp" // Wave-138-C: per-field b4_spill_graph key churn histogram + safe pkt-collapse helpers (pure C++20)
 #include "nemochonk_w125_b_specdepth_kvstash.hpp" // Wave-125-B: per-slot SpecDepth + V4 m=2..k active-row compaction + DSA K4V2 gather stash (pure C++20)
 #include "nemochonk_w129_a_vram_idx_mtp_tau.hpp" // Wave-129A: Elastic XTX GDDR6 VRAM Index Pool for spilled B=4 + MTP-1L-only TVD=0 Top-K Tau/MinK (pure C++20)
+#include "nemochonk_w144_a_pro7_segb4_splitk.hpp" // Wave-144-A: segB4 9-segment B=4 spill-graph policy + Pro-VII remote split-K M=12 online-LSE merge + bounded LRU cache (pure C++20, zero external deps)
 #include "v4_macro_r2_w91_policy.hpp"
 #include "nemochonk_v4_macro_zero_lmhead_halt.hpp"
 #include "nemochonk_v4_speed_bridges.cuh"
@@ -3157,6 +3158,16 @@ public:
     uint64_t seg8m_graph_evictions() const noexcept { return seg8m_graph_evictions_.load(std::memory_order_relaxed); }
     uint64_t b4_graph_mem_last_reset_recovered_mib() const noexcept { return b4_graph_mem_last_reset_recovered_mib_.load(std::memory_order_relaxed); }
     uint64_t b4_graph_mem_total_recovered_mib() const noexcept { return b4_graph_mem_total_recovered_mib_.load(std::memory_order_relaxed); }
+    // Wave-144-A: segB4 (NEFON_B4_SEG_PRO7_SPLITK=1) live telemetry for /api/stats (lock-free reads).
+    bool w144a_segb4_enabled() const noexcept { return w144a_segb4_enabled_; }
+    int w144a_segb4_cache_cap() const noexcept { return segb4_graph_cache_.cap(); }
+    size_t w144a_segb4_live_graphs() const noexcept { return segb4_graph_cache_.size(); }
+    uint64_t w144a_segb4_steps() const noexcept { return w144a::w144a_segb4_steps.load(std::memory_order_relaxed); }
+    uint64_t w144a_segb4_segments_replayed() const noexcept { return w144a::w144a_segb4_segments_replayed.load(std::memory_order_relaxed); }
+    uint64_t w144a_segb4_pro7_rpcs() const noexcept { return w144a::w144a_segb4_pro7_rpcs.load(std::memory_order_relaxed); }
+    uint64_t w144a_segb4_fallbacks() const noexcept { return w144a::w144a_segb4_fallbacks.load(std::memory_order_relaxed); }
+    uint64_t w144a_segb4_captures() const noexcept { return w144a::w144a_segb4_captures.load(std::memory_order_relaxed); }
+    uint64_t w144a_segb4_evictions() const noexcept { return w144a::w144a_segb4_evictions.load(std::memory_order_relaxed); }
     // Wave-138-C: per-field b4_spill_graph key churn histogram (miss-capture only)
     // + safe packet-driven key-collapse (default OFF).
     bool w138c_b4_graph_key_pkt_collapse_enabled() const noexcept { return b4_graph_key_pkt_collapse_; }
@@ -4390,6 +4401,33 @@ private:
     bool prefill_chunk_graph_segment_ok(int start_b, int end_b, int batch_m, int past_len, bool dsa_ffn = false) const noexcept;
     void init_seg8m_graphs_if_enabled();
     void destroy_seg8m_graphs() noexcept;
+    // ---- W144-A: segB4 9-segment B=4 spill graphs (NEFON_B4_SEG_PRO7_SPLITK=1, default OFF) ----
+    // Captures the non-DSA block runs of the spilled B=4 body as bounded HIP graphs; DSA blocks and
+    // V4 pairs stay eager so the Pro VII batch RPC runs BETWEEN graph launches (never inside
+    // cudaStreamBeginCapture). Mirrors run_seg8m_graphed; the fail-closed capture guards
+    // (w51_stream_is_capturing) in the RPC paths are untouched.
+    void destroy_segb4_graphs() noexcept;             // W140-C full-scope heal sweep + W123 invalidation
+    void w144a_init_segb4();                          // env + plan + cache cap (init_impl, after blocks_)
+    w144a::SegB4StepPlan w144a_segb4_step_plan(int M, bool w123_eligible, bool pro7_remote_intent) const noexcept;
+    void w144a_segb4_begin_step(int M, int shared_prefix_len, bool use_sparse_mqa, bool use_hist11, int mqa_splits,
+                                int batch_prefix_k, int batch_max_suf_append, int max_row_len,
+                                uint64_t slot_perm_key, bool gdp_commit, bool step_v4_active) noexcept;
+    void w144a_segb4_end_step() noexcept;
+    // End (exclusive) of the capturable plain-block run starting at b (stops at DSA blocks and V4
+    // pair starts, like the pair-aware walk); == b when nothing can be captured.
+    int w144a_segb4_run_end(int b) const noexcept;
+    void run_segb4_segment_graphed(int lo, int hi);  // capture (on miss) + launch [lo, hi); may throw via HF_CUDA_CHECK
+    // Boundary hooks for the eager block walk (driving the pure state machine + telemetry).
+    void w144a_segb4_on_dsa_block_begin(int dsa_ordinal) noexcept;
+    void w144a_segb4_on_dsa_block_end() noexcept;
+    void w144a_segb4_poison_() noexcept;            // boundary machine Invalid -> plain eager for the rest of the step
+    void w144a_segb4_note_rpc_fired() noexcept { w144a_segb4_dsa_rpc_fired_ = true; }
+    bool w144a_segb4_step_active() const noexcept { return w144a_segb4_step_active_; }
+    // INV-24A: remote split-K prefix RPC (non-causal) + online-LSE merge with the tail result.
+    bool w144a_pro7_splitk_prefix_merge(int qo, int M, uint32_t prefix_end,
+                                        const float* q_attn_host, const float* q_idx_host, const float* w_proj_host,
+                                        uint32_t eff_topk, int32_t mask_lo, int32_t mask_hi,
+                                        float* out_o_f32, float* out_lse_f32, size_t total_q, size_t heads) noexcept;
     void init_gdp_4out_bf16_flag() noexcept;
     void init_w81_gdp_router_if_enabled();
     void release_w81_gdp_router() noexcept;
@@ -8003,6 +8041,52 @@ private:
     std::vector<Seg8mDsaMidMoeGraphEntry> seg8m_dsa_mid_moe_graph_cache_;
     std::vector<Seg8mDsaPostGraphEntry> seg8m_dsa_post_graph_cache_;
     std::vector<Seg8mTailGraphEntry> seg8m_tail_graph_cache_;
+    // ---- W144-A: segB4 state (NEFON_B4_SEG_PRO7_SPLITK=1, default OFF; 0 B VRAM when OFF) ----
+    struct SegB4GraphKey {
+        int lo = -1;                          // inclusive block index of the captured run
+        int hi = -1;                          // exclusive block index
+        int M = 0;
+        int prefix_k = 0;                     // batch_prefix_k (host scalar into run_block_multi)
+        int max_suf_append = 0;               // batch_max_suf_append
+        int lora_variant = 0;
+        bool lora_active = false;
+        bool has_decensor = false;
+        bool decensor_in_think = false;
+        bool wide_res_fp24 = false;
+        int v4_k_micro = 0;
+        bool mask_reserved = false;
+        bool gdp_spectral_anchor_armed = false;
+        const void* streams_ptr = nullptr;
+        const void* streams_hi_ptr = nullptr;
+        const void* streams_lo_ptr = nullptr;
+        const void* batch_pkt_ptr = nullptr;  // d_batch_pkt_ (fixed boot-registered device packet)
+        uint64_t slot_perm_key = 0;           // bd_slot_perm_key / verify perm key
+        hf::nemochonk::w123::B4SpillGraphKeyExt w123{};  // tier/stride/bucket/slots/adapter/depth/gen/vram_idx_pool
+        bool operator==(const SegB4GraphKey&) const = default;
+    };
+    bool w144a_segb4_enabled_ = false;        // NEFON_B4_SEG_PRO7_SPLITK
+    int  w144a_segb4_cache_cap_ = hf::nemochonk::w144a::kSegB4CacheCapMax;  // always bounded (<= 32)
+    hf::nemochonk::w144a::SegB4Plan w144a_segb4_plan_{};   // 9-segment plan over blocks_ (init-time)
+    std::vector<hf::nemochonk::w144a::SegB4BlockSpec> w144a_segb4_specs_;  // init-time block topology mirror
+    hf::nemochonk::w144a::SegB4GraphCache<SegB4GraphKey, cudaGraphExec_t> segb4_graph_cache_{hf::nemochonk::w144a::kSegB4CacheCapMax};
+    // Per-step executor state (engine thread only).
+    bool w144a_segb4_step_active_ = false;    // this step runs the 9-segment executor
+    bool w144a_segb4_dsa_rpc_fired_ = false;  // in-body batch RPC succeeded for the current DSA block
+    bool w144a_segb4_poisoned_ = false;       // state machine went Invalid: eager for the rest of the step
+    hf::nemochonk::w144a::SegB4Boundary w144a_segb4_boundary_{};  // pure state machine instance
+    hf::nemochonk::w144a::SegB4StepReject w144a_segb4_last_reject_ = hf::nemochonk::w144a::SegB4StepReject::Disabled;
+    // Host scalars the captured run_block_multi body is keyed on (saved at begin_step).
+    int w144a_segb4_M_ = 0;
+    int w144a_segb4_past_len_ = 0;
+    int w144a_segb4_mqa_splits_ = 1;
+    bool w144a_segb4_sparse_ = false;
+    bool w144a_segb4_hist11_ = false;
+    int w144a_segb4_prefix_k_ = 0;
+    int w144a_segb4_max_suf_append_ = 0;
+    int w144a_segb4_max_row_len_ = 0;
+    uint64_t w144a_segb4_perm_key_ = 0;
+    bool w144a_segb4_gdp_commit_ = false;
+    bool w144a_segb4_v4_active_ = false;    // step_v4_active (local of the caller) for pair-aware runs / key
     w110b_v4_seg::V4SegInvalidationSnapshot seg8m_inval_snap_{};
     int seg8m_lora_variant_ = -1;
     bool seg8m_has_think_ptr_ = false;

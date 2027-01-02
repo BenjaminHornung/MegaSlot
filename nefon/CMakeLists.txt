@@ -3404,6 +3404,22 @@ if(BUILD_TESTING)
         target_link_options(test_w143_b_persistent_mega_moe_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w143_b_persistent_mega_moe_cpu COMMAND test_w143_b_persistent_mega_moe_cpu)
     endif()
+    # CPU-only: Wave-144-A (INV-24A Part 2) segB4 9-segment B=4 spill-graph policy + Pro-VII remote
+    # split-K M=12 online-LSE merge. Pure-C++ header (zero external deps). Checks: settings_registry
+    # uniqueness + Bool/"0", 9-segment boundary state machine (RPC never under capture), Pro7WouldDispatch
+    # tolerance in W123/W129A ONLY when seg_pro7_splitk=true, fail-closed on M>12 / pro7_disconnected /
+    # b4_pair_compact_.active, bounded LRU cap <= 32 + W140-C full-scope sweep, and online-LSE
+    # (O_rem, m_rem, l_rem) FP32 merge parity <= 1e-5 over [-80,+80], empty partitions, M=1..12, cross-
+    # checked bit-for-bit against pro7_ipc::merge_local_remote_lse_f32. ASan+UBSan, -UNDEBUG, strict.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w144_a_pro7_segb4_splitk_cpu tests/test_w144_a_pro7_segb4_splitk_cpu.cpp)
+        target_include_directories(test_w144_a_pro7_segb4_splitk_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w144_a_pro7_segb4_splitk_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w144_a_pro7_segb4_splitk_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w144_a_pro7_segb4_splitk_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w144_a_pro7_segb4_splitk_cpu COMMAND test_w144_a_pro7_segb4_splitk_cpu)
+    endif()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
         add_executable(test_w142_d_w100_moe_fusion_cpu tests/test_w142_d_w100_moe_fusion_cpu.cpp)
         target_include_directories(test_w142_d_w100_moe_fusion_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -3706,6 +3722,16 @@ if(BUILD_TESTING)
         target_link_options(test_w143_a_vcache_grammar_drafter_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w143_a_vcache_grammar_drafter_cpu COMMAND test_w143_a_vcache_grammar_drafter_cpu)
 
+        # Wave-144-B: N91-Inv30B domain/runlen K=0 gate + N92-H9B acceptance-gated hybrid fill +
+        # N94-H23B canonical sorted Elastic-12 keys (exact 355->39 / 66->11 cardinality).
+        add_executable(test_w144_b_k0_domain_and_sorted_e12_cpu tests/test_w144_b_k0_domain_and_sorted_e12_cpu.cpp)
+        target_include_directories(test_w144_b_k0_domain_and_sorted_e12_cpu PRIVATE include third_party)
+        target_compile_features(test_w144_b_k0_domain_and_sorted_e12_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w144_b_k0_domain_and_sorted_e12_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w144_b_k0_domain_and_sorted_e12_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w144_b_k0_domain_and_sorted_e12_cpu COMMAND test_w144_b_k0_domain_and_sorted_e12_cpu)
+
         add_executable(test_w142_a_elastic12_draft_cpu tests/test_w142_a_elastic12_draft_cpu.cpp)
         target_include_directories(test_w142_a_elastic12_draft_cpu PRIVATE include third_party)
         target_compile_features(test_w142_a_elastic12_draft_cpu PRIVATE cxx_std_20)
@@ -3876,6 +3902,22 @@ if(BUILD_TESTING)
         target_link_options(test_w143_f_exl3_m16_fused_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w143_f_exl3_m16_fused_cpu COMMAND test_w143_f_exl3_m16_fused_cpu)
 
+        # Wave-144-E (N95-H30B / N95-H30C): CCD0 V-Cache EPOCH_TAGGED_RCU shared repo suffix-trie
+        # + Context-Adaptive Smooth NoPE-DSA n_ret(L)/W_loc(L) + PIN_RESCUE_FOLD (0% GPU, header-only).
+        add_executable(test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu
+            tests/test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu.cpp)
+        target_include_directories(test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu PRIVATE cxx_std_20)
+        target_link_libraries(test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu PRIVATE Threads::Threads)
+        target_compile_options(test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu PRIVATE
+            -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu PRIVATE
+            -fsanitize=address,undefined)
+        add_test(NAME test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu
+            COMMAND test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu)
+
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)
         target_include_directories(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE
@@ -4039,6 +4081,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w108_k_wsp2_pro7_brain_cpu COMMAND test_w108_k_wsp2_pro7_brain_cpu)
+
+    # CPU-only: Wave-144-C GDP-H3 flush4 pulse, zero-SVD het-state INT8_SYM, AG (alpha, max_r, delta_kld) guard.
+    add_executable(test_w144_c_gdp_flush4_hetstate_ag_cpu tests/test_w144_c_gdp_flush4_hetstate_ag_cpu.cpp)
+    target_include_directories(test_w144_c_gdp_flush4_hetstate_ag_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    add_test(NAME test_w144_c_gdp_flush4_hetstate_ag_cpu COMMAND test_w144_c_gdp_flush4_hetstate_ag_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

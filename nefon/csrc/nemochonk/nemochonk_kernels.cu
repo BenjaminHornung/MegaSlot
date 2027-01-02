@@ -45044,5 +45044,260 @@ bool launch_bf16_pair_fullocc_early_stop(
     return true;
 }
 
+// ============================================================================
+// Wave-144-C: Additive gfx1100 kernels (0 VGPR / 0 SGPR spills target)
+//   - N91-Inv21C: GDP-H3 flush4 (gamma>=1) zero-VRAM fast-head reset pulse
+//   - N93-H17A:   Zero-SVD Het-Precision (FP32_slow + INT8_SYM_fast) pack/unpack
+// Legacy kernels above are 100% untouched.
+// ============================================================================
+namespace w144c {
+
+__global__ __launch_bounds__(256)
+void w144c_gdp_h3_flush4_pulse_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ head_log_decay_g,
+    const uint8_t* __restrict__ fast_head_mask,
+    int n_heads,
+    int elems_per_head,
+    float gamma,
+    float g_slow_thresh)
+{
+    if (!isfinite(gamma) || gamma < 1.0f) return;
+    const int h = static_cast<int>(blockIdx.x);
+    if (h >= n_heads) return;
+
+    const float g = head_log_decay_g[h];
+    if (!isfinite(g) || g > 0.0f) return;
+
+    const bool is_fast = (fast_head_mask != nullptr)
+        ? (fast_head_mask[h] != 0u)
+        : (g < g_slow_thresh);
+    if (!is_fast) return; // exact 0.0 ULP preservation on slow heads
+
+    const float factor = expf(gamma * g);
+    float* row = state + static_cast<size_t>(h) * static_cast<size_t>(elems_per_head);
+    for (int i = static_cast<int>(threadIdx.x); i < elems_per_head; i += static_cast<int>(blockDim.x)) {
+        row[i] *= factor;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void w144c_gdp_hetstate_pack_kernel(
+    const float* __restrict__ state_f32,
+    int n_heads,
+    int dv,
+    int dk,
+    const uint8_t* __restrict__ fast_head_mask,
+    const int32_t* __restrict__ head_slot,
+    int slow_heads,
+    int fast_heads,
+    float* __restrict__ slow_ssm_f32,
+    int8_t* __restrict__ fast_ssm_q,
+    float* __restrict__ fast_ssm_scales)
+{
+    const int r = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    if (h >= n_heads || r >= dv) return;
+
+    const bool is_fast = (fast_head_mask[h] != 0u);
+    const int slot = head_slot[h];
+    const size_t row_off_src = (static_cast<size_t>(h) * static_cast<size_t>(dv) + static_cast<size_t>(r)) *
+                               static_cast<size_t>(dk);
+    const float* src = state_f32 + row_off_src;
+
+    if (!is_fast) {
+        if (slot < 0 || slot >= slow_heads) return;
+        float* dst = slow_ssm_f32 +
+                     (static_cast<size_t>(slot) * static_cast<size_t>(dv) + static_cast<size_t>(r)) *
+                     static_cast<size_t>(dk);
+        for (int i = static_cast<int>(threadIdx.x); i < dk; i += static_cast<int>(blockDim.x)) {
+            dst[i] = src[i];
+        }
+        return;
+    }
+
+    if (slot < 0 || slot >= fast_heads) return;
+
+    __shared__ float s_max[128];
+    __shared__ int   s_bad;
+
+    if (threadIdx.x == 0u) s_bad = 0;
+    float local_max = 0.0f;
+    int local_bad = 0;
+    for (int i = static_cast<int>(threadIdx.x); i < dk; i += static_cast<int>(blockDim.x)) {
+        const float v = src[i];
+        if (!isfinite(v)) {
+            local_bad = 1;
+        } else {
+            local_max = fmaxf(local_max, fabsf(v));
+        }
+    }
+    s_max[threadIdx.x] = local_max;
+    if (local_bad != 0) atomicExch(&s_bad, 1);
+    __syncthreads();
+
+    for (int stride = 64; stride > 0; stride >>= 1) {
+        if (static_cast<int>(threadIdx.x) < stride) {
+            s_max[threadIdx.x] = fmaxf(s_max[threadIdx.x], s_max[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+
+    int8_t* q_dst = fast_ssm_q +
+                    (static_cast<size_t>(slot) * static_cast<size_t>(dv) + static_cast<size_t>(r)) *
+                    static_cast<size_t>(dk);
+    float* scale_dst = fast_ssm_scales +
+                       static_cast<size_t>(slot) * static_cast<size_t>(dv) + static_cast<size_t>(r);
+
+    const bool bad = (s_bad != 0);
+    const float max_abs = s_max[0];
+    if (bad || max_abs == 0.0f) {
+        if (threadIdx.x == 0u) *scale_dst = 0.0f;
+        for (int i = static_cast<int>(threadIdx.x); i < dk; i += static_cast<int>(blockDim.x)) {
+            q_dst[i] = static_cast<int8_t>(0);
+        }
+        return;
+    }
+
+    const float scale = max_abs / 127.0f;
+    const float inv_scale = 127.0f / max_abs;
+    if (threadIdx.x == 0u) *scale_dst = scale;
+    for (int i = static_cast<int>(threadIdx.x); i < dk; i += static_cast<int>(blockDim.x)) {
+        const float qf = rintf(src[i] * inv_scale);
+        const float qc = fminf(fmaxf(qf, -127.0f), 127.0f);
+        q_dst[i] = static_cast<int8_t>(static_cast<int>(qc));
+    }
+}
+
+__global__ __launch_bounds__(128)
+void w144c_gdp_hetstate_unpack_kernel(
+    const float* __restrict__ slow_ssm_f32,
+    const int8_t* __restrict__ fast_ssm_q,
+    const float* __restrict__ fast_ssm_scales,
+    int n_heads,
+    int dv,
+    int dk,
+    const uint8_t* __restrict__ fast_head_mask,
+    const int32_t* __restrict__ head_slot,
+    int slow_heads,
+    int fast_heads,
+    float* __restrict__ state_f32_out)
+{
+    const int r = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    if (h >= n_heads || r >= dv) return;
+
+    const bool is_fast = (fast_head_mask[h] != 0u);
+    const int slot = head_slot[h];
+    float* dst = state_f32_out +
+                 (static_cast<size_t>(h) * static_cast<size_t>(dv) + static_cast<size_t>(r)) *
+                 static_cast<size_t>(dk);
+
+    if (!is_fast) {
+        if (slot < 0 || slot >= slow_heads) return;
+        const float* src = slow_ssm_f32 +
+                           (static_cast<size_t>(slot) * static_cast<size_t>(dv) + static_cast<size_t>(r)) *
+                           static_cast<size_t>(dk);
+        for (int i = static_cast<int>(threadIdx.x); i < dk; i += static_cast<int>(blockDim.x)) {
+            dst[i] = src[i];
+        }
+        return;
+    }
+
+    if (slot < 0 || slot >= fast_heads) return;
+    const float scale = fast_ssm_scales[static_cast<size_t>(slot) * static_cast<size_t>(dv) + static_cast<size_t>(r)];
+    if (!isfinite(scale) || scale <= 0.0f) {
+        for (int i = static_cast<int>(threadIdx.x); i < dk; i += static_cast<int>(blockDim.x)) {
+            dst[i] = 0.0f;
+        }
+        return;
+    }
+
+    const int8_t* q_src = fast_ssm_q +
+                          (static_cast<size_t>(slot) * static_cast<size_t>(dv) + static_cast<size_t>(r)) *
+                          static_cast<size_t>(dk);
+    for (int i = static_cast<int>(threadIdx.x); i < dk; i += static_cast<int>(blockDim.x)) {
+        dst[i] = static_cast<float>(q_src[i]) * scale;
+    }
+}
+
+Flush4Status launch_gdp_h3_flush4_pulse(
+    float* state,
+    int n_heads,
+    int elems_per_head,
+    const float* d_head_log_decay_g,
+    const uint8_t* d_fast_head_mask,
+    const Flush4Policy& policy,
+    cudaStream_t stream) noexcept
+{
+    const Flush4Status ps = validate_flush4_policy(policy);
+    if (ps != Flush4Status::Ok) return ps;
+    if (!state || !d_head_log_decay_g) return Flush4Status::NullPointer;
+    if (n_heads <= 0 || elems_per_head <= 0) return Flush4Status::InvalidShape;
+    w144c_gdp_h3_flush4_pulse_kernel<<<static_cast<unsigned>(n_heads), 256u, 0u, stream>>>(
+        state, d_head_log_decay_g, d_fast_head_mask, n_heads, elems_per_head,
+        policy.gamma, policy.g_slow_thresh);
+    return Flush4Status::Ok;
+}
+
+HetStateStatus launch_gdp_hetstate_pack(
+    const float* d_state_f32,
+    int n_heads,
+    int dv,
+    int dk,
+    const uint8_t* d_fast_head_mask,
+    const int32_t* d_head_slot,
+    int slow_heads,
+    int fast_heads,
+    float* d_slow_ssm_f32,
+    int8_t* d_fast_ssm_q,
+    float* d_fast_ssm_scales,
+    cudaStream_t stream) noexcept
+{
+    if (!d_state_f32 || !d_fast_head_mask || !d_head_slot) return HetStateStatus::NullPointer;
+    if (n_heads <= 0 || dv <= 0 || dk <= 0 || slow_heads < 0 || fast_heads < 0 ||
+        slow_heads + fast_heads != n_heads) {
+        return HetStateStatus::InvalidShape;
+    }
+    if (slow_heads > 0 && !d_slow_ssm_f32) return HetStateStatus::NullPointer;
+    if (fast_heads > 0 && (!d_fast_ssm_q || !d_fast_ssm_scales)) return HetStateStatus::NullPointer;
+    const dim3 grid(static_cast<unsigned>(dv), static_cast<unsigned>(n_heads));
+    w144c_gdp_hetstate_pack_kernel<<<grid, 128u, 0u, stream>>>(
+        d_state_f32, n_heads, dv, dk, d_fast_head_mask, d_head_slot,
+        slow_heads, fast_heads, d_slow_ssm_f32, d_fast_ssm_q, d_fast_ssm_scales);
+    return HetStateStatus::Ok;
+}
+
+HetStateStatus launch_gdp_hetstate_unpack(
+    const float* d_slow_ssm_f32,
+    const int8_t* d_fast_ssm_q,
+    const float* d_fast_ssm_scales,
+    int n_heads,
+    int dv,
+    int dk,
+    const uint8_t* d_fast_head_mask,
+    const int32_t* d_head_slot,
+    int slow_heads,
+    int fast_heads,
+    float* d_state_f32_out,
+    cudaStream_t stream) noexcept
+{
+    if (!d_state_f32_out || !d_fast_head_mask || !d_head_slot) return HetStateStatus::NullPointer;
+    if (n_heads <= 0 || dv <= 0 || dk <= 0 || slow_heads < 0 || fast_heads < 0 ||
+        slow_heads + fast_heads != n_heads) {
+        return HetStateStatus::InvalidShape;
+    }
+    if (slow_heads > 0 && !d_slow_ssm_f32) return HetStateStatus::NullPointer;
+    if (fast_heads > 0 && (!d_fast_ssm_q || !d_fast_ssm_scales)) return HetStateStatus::NullPointer;
+    const dim3 grid(static_cast<unsigned>(dv), static_cast<unsigned>(n_heads));
+    w144c_gdp_hetstate_unpack_kernel<<<grid, 128u, 0u, stream>>>(
+        d_slow_ssm_f32, d_fast_ssm_q, d_fast_ssm_scales,
+        n_heads, dv, dk, d_fast_head_mask, d_head_slot,
+        slow_heads, fast_heads, d_state_f32_out);
+    return HetStateStatus::Ok;
+}
+
+} // namespace w144c
+
 } // namespace nemochonk
 } // namespace hf

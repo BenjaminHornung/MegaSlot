@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include "nemochonk_dsa_str.hpp"
 #include "nemochonk_w142_b_deltakv_2q_cache.hpp"
+#include "nemochonk_w144_c_gdp_flush4_and_hetstate.hpp" // Wave-144-C: flush4 pulse & het-state INT8_SYM (pure C++20)
 #include "nemochonk_dh16_tree2.hpp"
 #include "nemochonk_tool_tombstone.hpp"
 #include "wide_res_fp24.cuh"
@@ -3234,6 +3235,49 @@ bool launch_bf16_pair_fullocc_early_stop(
     const int32_t* d_early_stop,
     cudaStream_t stream,
     int nt_override);
+
+// Wave-144-C: Zero-VRAM GDP-H3 flush4 (gamma>=1) task-reset pulse and zero-SVD
+// Het-Precision (FP32_slow + INT8_SYM_fast) pack/unpack launchers.
+namespace w144c {
+
+Flush4Status launch_gdp_h3_flush4_pulse(
+    float* state,
+    int n_heads,
+    int elems_per_head,
+    const float* d_head_log_decay_g,
+    const uint8_t* d_fast_head_mask,
+    const Flush4Policy& policy,
+    cudaStream_t stream) noexcept;
+
+HetStateStatus launch_gdp_hetstate_pack(
+    const float* d_state_f32,
+    int n_heads,
+    int dv,
+    int dk,
+    const uint8_t* d_fast_head_mask,
+    const int32_t* d_head_slot,
+    int slow_heads,
+    int fast_heads,
+    float* d_slow_ssm_f32,
+    int8_t* d_fast_ssm_q,
+    float* d_fast_ssm_scales,
+    cudaStream_t stream) noexcept;
+
+HetStateStatus launch_gdp_hetstate_unpack(
+    const float* d_slow_ssm_f32,
+    const int8_t* d_fast_ssm_q,
+    const float* d_fast_ssm_scales,
+    int n_heads,
+    int dv,
+    int dk,
+    const uint8_t* d_fast_head_mask,
+    const int32_t* d_head_slot,
+    int slow_heads,
+    int fast_heads,
+    float* d_state_f32_out,
+    cudaStream_t stream) noexcept;
+
+} // namespace w144c
 
 } // namespace nemochonk
 } // namespace hf

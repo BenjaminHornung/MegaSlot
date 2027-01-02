@@ -4884,3 +4884,304 @@ hipError_t launch_pro7_box64_build(
 #endif // PRO7_CPU_TEST
 } // namespace pro7_sidecar
 } // namespace hf
+
+// ============================================================================
+// WAVE-144-D: Strictly Additive gfx906 Mean+Top1-Outlier Page-Summary Kernels
+// Zero edits to any existing kernel or signature above.
+// ============================================================================
+
+namespace hf {
+namespace nemochonk {
+namespace w144d {
+
+static __device__ __forceinline__ float w144d_wave64_sum(float v) noexcept {
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        v += __shfl_xor(v, off, 64);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float w144d_wave64_max(float v) noexcept {
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        v = fmaxf(v, __shfl_xor(v, off, 64));
+    }
+    return v;
+}
+
+static __device__ __forceinline__ void w144d_wave64_sum4(
+    float& a, float& b, float& c, float& d) noexcept
+{
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        const float pa = __shfl_xor(a, off, 64);
+        const float pb = __shfl_xor(b, off, 64);
+        const float pc = __shfl_xor(c, off, 64);
+        const float pd = __shfl_xor(d, off, 64);
+        a += pa;
+        b += pb;
+        c += pc;
+        d += pd;
+    }
+}
+
+static __device__ __forceinline__ void w144d_wave64_sum2(float& a, float& b) noexcept {
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        const float pa = __shfl_xor(a, off, 64);
+        const float pb = __shfl_xor(b, off, 64);
+        a += pa;
+        b += pb;
+    }
+}
+
+// 1 CTA = 64 threads = 1 Wave64 on Vega20 (gfx906).
+// Each thread owns one token in the 64-token page during Pass 1/2, then 2 dims
+// during Pass 3 (coalesced INT8 packing & writeback). LDS = 512 B total.
+extern "C" __global__ void w144d_pro7_build_page_summary_kernel(
+    const float* __restrict__ keys,
+    PageSummaryMeanOutlier* __restrict__ out_summaries,
+    uint32_t total_tokens)
+{
+    __shared__ float lds_mean[kIdxDim]; // 512 B
+
+    const uint32_t page_idx  = blockIdx.x;
+    const uint32_t lane      = threadIdx.x;
+    const uint32_t page_base = page_idx * kPageTokens;
+    if (page_base >= total_tokens) return;
+
+    const uint32_t rem = total_tokens - page_base;
+    const uint32_t n   = (rem < kPageTokens) ? rem : kPageTokens;
+    const bool active  = (lane < n);
+    const float inv_n  = 1.0f / static_cast<float>(n);
+
+    const float* my_row = active
+        ? (keys + static_cast<size_t>(page_base + lane) * kIdxDim)
+        : nullptr;
+
+    // Pass 1: exact page mean across active tokens + finiteness check.
+    uint32_t bad_lane = 0u;
+#pragma unroll 1
+    for (uint32_t d = 0; d < kIdxDim; d += 4u) {
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        if (active) {
+            v0 = my_row[d + 0u];
+            v1 = my_row[d + 1u];
+            v2 = my_row[d + 2u];
+            v3 = my_row[d + 3u];
+            if (!hf::pro7_sidecar::pro7_f32_isfinite(v0) ||
+                !hf::pro7_sidecar::pro7_f32_isfinite(v1) ||
+                !hf::pro7_sidecar::pro7_f32_isfinite(v2) ||
+                !hf::pro7_sidecar::pro7_f32_isfinite(v3)) {
+                bad_lane = 1u;
+                v0 = v1 = v2 = v3 = 0.0f;
+            }
+        }
+        w144d_wave64_sum4(v0, v1, v2, v3);
+        if (lane == 0u) {
+            const float m0 = v0 * inv_n;
+            const float m1 = v1 * inv_n;
+            const float m2 = v2 * inv_n;
+            const float m3 = v3 * inv_n;
+            if (!hf::pro7_sidecar::pro7_f32_isfinite(m0) ||
+                !hf::pro7_sidecar::pro7_f32_isfinite(m1) ||
+                !hf::pro7_sidecar::pro7_f32_isfinite(m2) ||
+                !hf::pro7_sidecar::pro7_f32_isfinite(m3)) {
+                bad_lane = 1u;
+            }
+            lds_mean[d + 0u] = m0;
+            lds_mean[d + 1u] = m1;
+            lds_mean[d + 2u] = m2;
+            lds_mean[d + 3u] = m3;
+        }
+    }
+
+    __syncthreads();
+    const uint64_t bad_mask = __ballot(bad_lane != 0u);
+    PageSummaryMeanOutlier& dst = out_summaries[page_idx];
+    if (bad_mask != 0ull) {
+        const uint32_t d0 = lane;
+        const uint32_t d1 = lane + 64u;
+        dst.mean_q[d0] = 0;
+        dst.mean_q[d1] = 0;
+        dst.k_out_q[d0] = 0;
+        dst.k_out_q[d1] = 0;
+        if (lane == 0u) {
+            dst.mean_scale = 0.0f;
+            dst.k_out_scale = 0.0f;
+            dst.mean_norm = 0.0f;
+            dst.outlier_offset_in_page = 0u;
+            dst.valid_tokens = 0u;
+            dst.flags = kPageSummaryFlagBad;
+        }
+        return;
+    }
+
+    // Pass 2: ||k_i - mean||^2 per lane, deterministic lowest-index argmax.
+    float dist2 = active ? 0.0f : -1.0f;
+    if (active) {
+#pragma unroll 4
+        for (uint32_t d = 0; d < kIdxDim; ++d) {
+            const float diff = my_row[d] - lds_mean[d];
+            dist2 += diff * diff;
+        }
+        if (!hf::pro7_sidecar::pro7_f32_isfinite(dist2)) {
+            bad_lane = 1u;
+        }
+    }
+    if (__ballot(bad_lane != 0u) != 0ull) {
+        const uint32_t d0 = lane;
+        const uint32_t d1 = lane + 64u;
+        dst.mean_q[d0] = 0;
+        dst.mean_q[d1] = 0;
+        dst.k_out_q[d0] = 0;
+        dst.k_out_q[d1] = 0;
+        if (lane == 0u) {
+            dst.mean_scale = 0.0f;
+            dst.k_out_scale = 0.0f;
+            dst.mean_norm = 0.0f;
+            dst.outlier_offset_in_page = 0u;
+            dst.valid_tokens = 0u;
+            dst.flags = kPageSummaryFlagBad;
+        }
+        return;
+    }
+
+    float best_d = dist2;
+    uint32_t best_lane = lane;
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        const float od    = __shfl_xor(best_d, off, 64);
+        const uint32_t ol = __shfl_xor(best_lane, off, 64);
+        if (od > best_d || (od == best_d && ol < best_lane)) {
+            best_d = od;
+            best_lane = ol;
+        }
+    }
+
+    // Pass 3: coalesced INT8 quantization & writeback (2 dims per lane).
+    const uint32_t d0 = lane;
+    const uint32_t d1 = lane + 64u;
+    const float m0 = lds_mean[d0];
+    const float m1 = lds_mean[d1];
+    const float* out_row = keys + static_cast<size_t>(page_base + best_lane) * kIdxDim;
+    const float o0 = out_row[d0];
+    const float o1 = out_row[d1];
+
+    const float mean_absmax = w144d_wave64_max(fmaxf(fabsf(m0), fabsf(m1)));
+    const float out_absmax  = w144d_wave64_max(fmaxf(fabsf(o0), fabsf(o1)));
+    const float mean_norm2  = w144d_wave64_sum(m0 * m0 + m1 * m1);
+
+    const float m_scale = (mean_absmax > 0.0f) ? (mean_absmax / 127.0f) : 0.0f;
+    const float m_inv   = (mean_absmax > 0.0f) ? (127.0f / mean_absmax) : 0.0f;
+    const float o_scale = (out_absmax  > 0.0f) ? (out_absmax  / 127.0f) : 0.0f;
+    const float o_inv   = (out_absmax  > 0.0f) ? (127.0f / out_absmax)  : 0.0f;
+
+    dst.mean_q[d0]  = (m_inv > 0.0f) ? w144d_quantize_sym_i8(m0, m_inv) : static_cast<int8_t>(0);
+    dst.mean_q[d1]  = (m_inv > 0.0f) ? w144d_quantize_sym_i8(m1, m_inv) : static_cast<int8_t>(0);
+    dst.k_out_q[d0] = (o_inv > 0.0f) ? w144d_quantize_sym_i8(o0, o_inv) : static_cast<int8_t>(0);
+    dst.k_out_q[d1] = (o_inv > 0.0f) ? w144d_quantize_sym_i8(o1, o_inv) : static_cast<int8_t>(0);
+
+    if (lane == 0u) {
+        dst.mean_scale = m_scale;
+        dst.k_out_scale = o_scale;
+        dst.mean_norm = sqrtf(mean_norm2);
+        dst.outlier_offset_in_page = static_cast<uint16_t>(best_lane);
+        dst.valid_tokens = static_cast<uint8_t>(n);
+        dst.flags = kPageSummaryFlagValid;
+    }
+}
+
+// Scores N_pages Mean+k_out summaries against M <= 12 query rows.
+// 4 Wave64s per CTA (256 threads); each wave scores 1 page across 2 dims/lane.
+extern "C" __global__ void w144d_pro7_score_page_summaries_kernel(
+    const float* __restrict__ queries,
+    const PageSummaryMeanOutlier* __restrict__ summaries,
+    float* __restrict__ scores_out,
+    uint32_t m_rows,
+    uint32_t n_pages)
+{
+    const uint32_t wave_id  = threadIdx.x >> 6;
+    const uint32_t lane     = threadIdx.x & 63u;
+    const uint32_t page_idx = blockIdx.x * 4u + wave_id;
+    const uint32_t m_idx    = blockIdx.y;
+    if (m_idx >= m_rows || page_idx >= n_pages) return;
+
+    const PageSummaryMeanOutlier& s = summaries[page_idx];
+    const uint32_t d0 = lane;
+    const uint32_t d1 = lane + 64u;
+    const float* qrow = queries + static_cast<size_t>(m_idx) * kIdxDim;
+    const float q0 = qrow[d0];
+    const float q1 = qrow[d1];
+
+    const uint32_t bad_q = (!hf::pro7_sidecar::pro7_f32_isfinite(q0) ||
+                            !hf::pro7_sidecar::pro7_f32_isfinite(q1)) ? 1u : 0u;
+    const uint64_t bad_mask = __ballot(bad_q != 0u);
+    if (bad_mask != 0ull || !is_valid_page_summary(s)) {
+        if (lane == 0u) {
+            scores_out[static_cast<size_t>(m_idx) * n_pages + page_idx] = w144d_qnan();
+        }
+        return;
+    }
+
+    float dot_mean = q0 * static_cast<float>(s.mean_q[d0]) +
+                     q1 * static_cast<float>(s.mean_q[d1]);
+    float dot_out  = q0 * static_cast<float>(s.k_out_q[d0]) +
+                     q1 * static_cast<float>(s.k_out_q[d1]);
+    w144d_wave64_sum2(dot_mean, dot_out);
+
+    if (lane == 0u) {
+        const float sm = dot_mean * s.mean_scale;
+        const float so = dot_out  * s.k_out_scale;
+        float out_score = w144d_qnan();
+        if (hf::pro7_sidecar::pro7_f32_isfinite(sm) &&
+            hf::pro7_sidecar::pro7_f32_isfinite(so)) {
+            out_score = (sm >= so) ? sm : so;
+        }
+        scores_out[static_cast<size_t>(m_idx) * n_pages + page_idx] = out_score;
+    }
+}
+
+#ifndef PRO7_CPU_TEST
+
+hipError_t launch_w144d_pro7_build_page_summary(
+    const float* keys,
+    PageSummaryMeanOutlier* out_summaries,
+    uint32_t total_tokens,
+    hipStream_t stream)
+{
+    if (total_tokens == 0u) return hipSuccess;
+    if (keys == nullptr || out_summaries == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t n_pages = (total_tokens + kPageTokens - 1u) / kPageTokens;
+    w144d_pro7_build_page_summary_kernel<<<dim3(n_pages), dim3(kPageTokens), 0, stream>>>(
+        keys, out_summaries, total_tokens);
+    return hipGetLastError();
+}
+
+hipError_t launch_w144d_pro7_score_page_summaries(
+    const float* queries,
+    const PageSummaryMeanOutlier* summaries,
+    float* scores_out,
+    uint32_t m_rows,
+    uint32_t n_pages,
+    hipStream_t stream)
+{
+    if (m_rows == 0u || n_pages == 0u) return hipSuccess;
+    if (m_rows > hf::pro7_sidecar::kMaxDecodeM ||
+        queries == nullptr || summaries == nullptr || scores_out == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t grid_x = (n_pages + 3u) / 4u;
+    w144d_pro7_score_page_summaries_kernel<<<dim3(grid_x, m_rows), dim3(256), 0, stream>>>(
+        queries, summaries, scores_out, m_rows, n_pages);
+    return hipGetLastError();
+}
+
+#endif // PRO7_CPU_TEST
+
+} // namespace w144d
+} // namespace nemochonk
+} // namespace hf

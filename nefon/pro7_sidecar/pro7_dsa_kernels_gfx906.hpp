@@ -183,3 +183,28 @@ hipError_t launch_pro7_box64_build(
 #endif
 } // namespace pro7_sidecar
 } // namespace hf
+
+// WAVE-144-D: strictly additive Mean+Top1-Outlier page-summary kernels (default OFF).
+#include "pro7_page_summary_outlier.hpp"
+
+namespace hf {
+namespace nemochonk {
+namespace w144d {
+#ifndef PRO7_CPU_TEST
+hipError_t launch_w144d_pro7_build_page_summary(
+    const float* keys,
+    PageSummaryMeanOutlier* out_summaries,
+    uint32_t total_tokens,
+    hipStream_t stream);
+
+hipError_t launch_w144d_pro7_score_page_summaries(
+    const float* queries,
+    const PageSummaryMeanOutlier* summaries,
+    float* scores_out,
+    uint32_t m_rows,
+    uint32_t n_pages,
+    hipStream_t stream);
+#endif
+} // namespace w144d
+} // namespace nemochonk
+} // namespace hf

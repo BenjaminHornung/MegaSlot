@@ -52,4 +52,15 @@ if(PRO7_BUILD_CPU_TESTS)
         $<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>) # device "#pragma unroll" under the sanitizers
     target_link_options(test_w121_b_pro7_5l_slab_cpu PRIVATE -fsanitize=address,undefined)
     target_link_libraries(test_w121_b_pro7_5l_slab_cpu PRIVATE Threads::Threads)
+
+    # WAVE-144-D: Mean+k_out page-summary indexer, Joint H_q && delta_page gate, K2V2 160 B layout.
+    add_executable(test_w144_d_page_summary_k2v2_cpu test_w144_d_page_summary_k2v2_cpu.cpp)
+    target_include_directories(test_w144_d_page_summary_k2v2_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    )
+    target_compile_options(test_w144_d_page_summary_k2v2_cpu PRIVATE
+        -O1 -g -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(test_w144_d_page_summary_k2v2_cpu PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_w144_d_page_summary_k2v2_cpu PRIVATE Threads::Threads)
 endif()

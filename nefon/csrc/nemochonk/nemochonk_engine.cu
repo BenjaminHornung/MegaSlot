@@ -5199,6 +5199,10 @@ void NemoChonkEngine::destroy_batch_graphs() {
     const bool preserve_spilled = hf::nemochonk::w123::b4_spill_graph_can_preserve_on_destroy(
         b4_spill_graph_churn_fix_, reason, w123_b4_spill_graph_captured_inv_, cur_inv);
     w123_b4_spill_graph_stats_.record_destroy(preserve_spilled);
+    // W144-A: segB4 segment graphs bake the same spilled-tier mapped pointers / packet as the W123
+    // whole-body graphs, so they are swept on EVERY batch-graph invalidation (never preserved
+    // across a TierToggle: a few re-captures beat a stale spilled replay). Idempotent + 0 B when OFF.
+    destroy_segb4_graphs();
     for (int b = 0; b <= MAX_BATCH_SLOTS; ++b) {
         for (int s = 0; s < BATCH_GRAPH_CACHE_SLOTS; ++s) {
             if (preserve_spilled && batch_graph_cache_[b][s].exec && batch_graph_cache_[b][s].w123.tier_spilled) {
@@ -5652,6 +5656,297 @@ void NemoChonkEngine::run_seg8m_single_gdp_graphed(int b, int M, int past_len, b
     HF_CUDA_CHECK(cudaGraphLaunch(exec, stream_));
     ++seg8m_single_gdp_launches_;
     seg8m_single_gdp_launches_atomic_.store(seg8m_single_gdp_launches_, std::memory_order_relaxed);
+}
+
+// ============================================================================
+// Wave-144-A: segB4 9-segment executor for the spilled B=4 body (NEFON_B4_SEG_PRO7_SPLITK=1).
+//
+// Mirrors run_seg8m_graphed for the batch (d_batch_pkt) body: every maximal run of plain blocks
+// between two DSA layers is captured as ONE bounded HIP graph keyed on the fixed-address state the
+// captured run_block_multi kernels read. DSA blocks and V4 pairs stay EAGER, so the Pro VII batch
+// RPC (pro7_try_attend_batch_slots_layer) executes BETWEEN graph launches -- never inside
+// cudaStreamBeginCapture. The fail-closed capture guards in the RPC paths are untouched.
+// The pure boundary state machine (hf::nemochonk::w144a::segb4_boundary_step) is driven around
+// every capture / DSA boundary; any violation poisons the rest of the step back to plain eager.
+// Default OFF: w144a_segb4_enabled_ == false => no plan, no capture, 0 B VRAM, bit-identical legacy.
+// ============================================================================
+void NemoChonkEngine::destroy_segb4_graphs() noexcept {
+    segb4_graph_cache_.sweep([](cudaGraphExec_t exec) { (void)cudaGraphExecDestroy(exec); });
+}
+
+void NemoChonkEngine::w144a_init_segb4() {
+    namespace w = hf::nemochonk::w144a;
+    w144a_segb4_enabled_ = resolve_bool_env(w::kB4SegPro7SplitkEnv, false);
+    // Honours NEFON_SEG8M_GRAPH_CACHE_CAP but is ALWAYS bounded (<= 32): 0/unset => 32.
+    w144a_segb4_cache_cap_ = w::clamp_segb4_cache_cap(seg8m_graph_cache_cap_);
+    segb4_graph_cache_.set_cap(w144a_segb4_cache_cap_);
+    w144a_segb4_specs_.assign(blocks_.size(), w::SegB4BlockSpec{});
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        const auto& s = blocks_[b].spec;
+        w144a_segb4_specs_[b].is_dsa = !s.is_gdp && s.dsa_ordinal >= 0;
+        w144a_segb4_specs_[b].dsa_ordinal = s.dsa_ordinal;
+    }
+    w144a_segb4_plan_ = w::segb4_build_plan(w144a_segb4_specs_.data(), static_cast<int>(w144a_segb4_specs_.size()));
+    if (w144a_segb4_enabled_ && !w144a_segb4_plan_.valid) {
+        std::fprintf(stderr,
+                     "[nemochonk] NEFON_B4_SEG_PRO7_SPLITK=1 but this block topology is not 9-segmentable "
+                     "(dsa_layers=%d, blocks=%zu) -> flag forced OFF\n",
+                     cfg_.num_dsa_layers, blocks_.size());
+        w144a_segb4_enabled_ = false;  // fail-closed: cannot segment this topology
+    }
+    if (w144a_segb4_enabled_) {
+        std::fprintf(stderr,
+                     "[nemochonk] NEFON_B4_SEG_PRO7_SPLITK=1 enabled (segments=%d, blocks=%d, cache_cap=%d, "
+                     "max_M=%d; requires NEFON_B4_SPILLED_VERIFY_GRAPH=1, RPC runs between captured segments)\n",
+                     w144a_segb4_plan_.n_segments, w144a_segb4_plan_.n_blocks, w144a_segb4_cache_cap_,
+                     static_cast<int>(hf::pro7_sidecar::kMaxDecodeM));
+        std::fflush(stderr);
+    }
+}
+
+hf::nemochonk::w144a::SegB4StepPlan NemoChonkEngine::w144a_segb4_step_plan(
+    int M, bool w123_eligible, bool pro7_remote_intent) const noexcept {
+    namespace w = hf::nemochonk::w144a;
+    w::SegB4StepInput in{};
+    in.opt_in = w144a_segb4_enabled_;
+    in.pro7_connected = pro7_ipc_connected();
+    in.w123_eligible = w123_eligible;
+    in.pro7_remote_intent = pro7_remote_intent;
+    in.M = M;
+    in.max_decode_m = static_cast<int>(hf::pro7_sidecar::kMaxDecodeM);
+    in.pair_compact_active = b4_pair_compact_.active;
+    in.w49a_spilled_active = w49a_batch_spilled_host_active();
+    in.batch_slab_mode = batch_slab_mode_;
+    in.pkt_slab_mode = (h_batch_pkt_ != nullptr) && (h_batch_pkt_->slab_mode != 0u);
+    in.stream_capturing = (stream_ != nullptr) && w51_stream_is_capturing(stream_);
+    in.audit_enabled = audit_dumper_.enabled();
+    in.cpu_mqa_runtime = cpu_mqa_runtime_active();
+    in.hsr_vram_only_dsa_mode = hsr_vram_only_dsa_mode_;
+    in.num_dsa_layers = cfg_.num_dsa_layers;
+    in.blocks = w144a_segb4_specs_.data();
+    in.n_blocks = static_cast<int>(w144a_segb4_specs_.size());
+    in.raw_cache_cap = seg8m_graph_cache_cap_;
+    return w::evaluate_segb4_step(in);
+}
+
+void NemoChonkEngine::w144a_segb4_begin_step(int M, int shared_prefix_len, bool use_sparse_mqa, bool use_hist11,
+                                             int mqa_splits, int batch_prefix_k, int batch_max_suf_append,
+                                             int max_row_len, uint64_t slot_perm_key, bool gdp_commit,
+                                             bool step_v4_active) noexcept {
+    namespace w = hf::nemochonk::w144a;
+    w144a_segb4_M_ = M;
+    w144a_segb4_past_len_ = shared_prefix_len;
+    w144a_segb4_sparse_ = use_sparse_mqa;
+    w144a_segb4_hist11_ = use_hist11;
+    w144a_segb4_mqa_splits_ = mqa_splits;
+    w144a_segb4_prefix_k_ = batch_prefix_k;
+    w144a_segb4_max_suf_append_ = batch_max_suf_append;
+    w144a_segb4_max_row_len_ = max_row_len;
+    w144a_segb4_perm_key_ = slot_perm_key;
+    w144a_segb4_gdp_commit_ = gdp_commit;
+    w144a_segb4_v4_active_ = step_v4_active;
+    w144a_segb4_boundary_ = w::segb4_boundary_step(w::SegB4Boundary{}, w::SegB4BoundaryEvent::BeginStep);
+    w144a_segb4_dsa_rpc_fired_ = false;
+    w144a_segb4_poisoned_ = false;
+    w144a_segb4_step_active_ = true;
+    w::w144a_segb4_steps.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NemoChonkEngine::w144a_segb4_end_step() noexcept {
+    if (!w144a_segb4_step_active_) return;  // never active, or poisoned mid-step (already counted)
+    namespace w = hf::nemochonk::w144a;
+    // Close segment 8 (no RPC after it) and validate the whole boundary sequence.
+    w144a_segb4_boundary_ = w::segb4_boundary_step(w144a_segb4_boundary_, w::SegB4BoundaryEvent::CloseSegment);
+    w144a_segb4_boundary_ = w::segb4_boundary_step(w144a_segb4_boundary_, w::SegB4BoundaryEvent::EndStep);
+    if (!w::segb4_boundary_step_valid(w144a_segb4_boundary_)) {
+        w::w144a_segb4_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    }
+    w144a_segb4_step_active_ = false;
+}
+
+// DSA boundary begin: closes the currently open segment (state SegmentOpen -> RpcGap). The eager
+// DSA block / V4 pair that follows carries the in-body RPC. dsa_ordinal < 0 => not a boundary.
+void NemoChonkEngine::w144a_segb4_on_dsa_block_begin(int dsa_ordinal) noexcept {
+    if (!w144a_segb4_step_active_ || dsa_ordinal < 0) return;
+    namespace w = hf::nemochonk::w144a;
+    w144a_segb4_boundary_ = w::segb4_boundary_step(w144a_segb4_boundary_, w::SegB4BoundaryEvent::CloseSegment);
+    w144a_segb4_dsa_rpc_fired_ = false;
+    if (w144a_segb4_boundary_.state == w::SegB4BoundaryState::Invalid) w144a_segb4_poison_();
+}
+
+// DSA boundary end: the RPC (or a local fallback) closes the gap and opens the next segment.
+void NemoChonkEngine::w144a_segb4_on_dsa_block_end() noexcept {
+    if (!w144a_segb4_step_active_) return;
+    namespace w = hf::nemochonk::w144a;
+    const bool fired = w144a_segb4_dsa_rpc_fired_;
+    w144a_segb4_dsa_rpc_fired_ = false;
+    w144a_segb4_boundary_ = w::segb4_boundary_step(
+        w144a_segb4_boundary_,
+        fired ? w::SegB4BoundaryEvent::Pro7Rpc : w::SegB4BoundaryEvent::DsaFallback);
+    if (fired) w::w144a_segb4_pro7_rpcs.fetch_add(1, std::memory_order_relaxed);
+    if (w144a_segb4_boundary_.state == w::SegB4BoundaryState::Invalid) w144a_segb4_poison_();
+}
+
+// State machine violated: plain eager for the rest of this step (never a stale replay).
+void NemoChonkEngine::w144a_segb4_poison_() noexcept {
+    w144a_segb4_step_active_ = false;
+    w144a_segb4_poisoned_ = true;
+    hf::nemochonk::w144a::w144a_segb4_fallbacks.fetch_add(1, std::memory_order_relaxed);
+}
+
+int NemoChonkEngine::w144a_segb4_run_end(int b) const noexcept {
+    int e = hf::nemochonk::w144a::segb4_run_end(w144a_segb4_plan_, b);  // stops at the next DSA block
+    const int n_blocks = static_cast<int>(blocks_.size());
+    // Pair-aware walk: a V4 pair start (GDP block + its DSA block) is consumed as ONE eager unit.
+    if (w144a_segb4_v4_active_) {
+        for (int k = b; k < e; ++k) {
+            if (k + 1 < n_blocks && v4_nested::pair_slot_for_gdp_block(k) >= 0) { e = k; break; }
+        }
+    }
+    return e;
+}
+
+void NemoChonkEngine::run_segb4_segment_graphed(int lo, int hi) {
+    namespace w = hf::nemochonk::w144a;
+    if (!w144a_segb4_step_active_ || hi <= lo) return;
+    const int n_blocks = static_cast<int>(blocks_.size());
+    (void)n_blocks;
+    SegB4GraphKey key{};
+    key.lo = lo;
+    key.hi = hi;
+    key.M = w144a_segb4_M_;
+    key.prefix_k = w144a_segb4_prefix_k_;
+    key.max_suf_append = w144a_segb4_max_suf_append_;
+    key.lora_variant = current_lora_graph_variant();
+    key.lora_active = lora_batch_active_;
+    key.has_decensor = has_decensor_loaded();
+    key.decensor_in_think = decensor_in_think_;
+    key.wide_res_fp24 = wide_res_fp24_;
+    key.v4_k_micro = w144a_segb4_v4_active_ ? v4_k_micro_ : 0;
+    key.mask_reserved = mask_reserved_992_995_;
+    key.gdp_spectral_anchor_armed = gdp_spectral_anchor_armed();
+    key.streams_ptr = d_streams_;
+    key.streams_hi_ptr = d_streams_hi_;
+    key.streams_lo_ptr = d_streams_lo_;
+    key.batch_pkt_ptr = d_batch_pkt_;
+    key.slot_perm_key = w144a_segb4_perm_key_;
+    key.w123.tier_spilled = true;  // segB4 only runs on the W49A spilled tier
+    key.w123.phys_stride = batch_active_slot_phys_stride();
+    key.w123.active_len_bucket = hf::nemochonk::w123::b4_active_len_bucket_for_tier(
+        w144a_segb4_max_row_len_, true, b4_spill_graph_churn_fix_);
+    key.w123.active_slot_mask = hf::nemochonk::w123::b4_active_slot_mask(
+        h_batch_pkt_ ? h_batch_pkt_->gdp_slots : nullptr, w144a_segb4_M_);
+    key.w123.adapter_hash = per_row_active_ ? 0 : hf::nemochonk::w123::b4_adapter_hash(
+        active_runtime_lora_name(), static_cast<int>(active_runtime_lora_phase_gate()));
+    key.w123.v4_base = !w144a_segb4_v4_active_;
+    key.w123.gdp_commit = w144a_segb4_gdp_commit_;
+    key.w123.graph_gen = b4_spill_graph_churn_fix_ ? batch_graph_gen_spilled_ : batch_graph_gen_;
+    key.w123.vram_idx_pool = b4_vram_idx_step_active_;
+
+    cudaGraphExec_t exec = nullptr;
+    if (!segb4_graph_cache_.get(key, &exec)) {
+        // Capture exactly as run_seg8m_graphed does; the plain-block body is the same capture-safe
+        // body W123-F already captures whole (GPU idx, mapped pointers, no CPU MQA => no host sync).
+        w144a_segb4_boundary_ = w::segb4_boundary_step(w144a_segb4_boundary_, w::SegB4BoundaryEvent::OpenCapture);
+        if (w144a_segb4_boundary_.state == w::SegB4BoundaryState::Invalid) { w144a_segb4_poison_(); return; }
+        cudaGraph_t g = nullptr;
+        HF_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+        const hf::any_order::Scope any_order_scope(stream_); // native-linux pack / A
+        try {
+            for (int k = lo; k < hi; ++k) {
+                const float* next_r1 = d_final_read_logit_;
+                const float* next_nw1 = d_final_norm_w_;
+                float* next_out1 = d_mixed_;
+                const float* next_r2 = nullptr;
+                const float* next_nw2 = nullptr;
+                float* next_out2 = nullptr;
+                if (k + 1 < n_blocks) {
+                    const auto& nb = blocks_[k + 1];
+                    next_r1 = nb.attn_conn.read_logit;
+                    next_nw1 = nb.attn_conn.norm_w;
+                    next_out1 = d_mixed_;
+                    if (nb.spec.ffn_type == FfnType::Moe) {
+                        next_r2 = nb.shortcut_read_logit;
+                        next_nw2 = nb.shortcut_norm_w;
+                        next_out2 = d_sc_in_;
+                    }
+                }
+                run_block_multi(
+                    k, w144a_segb4_M_, w144a_segb4_past_len_, /*save_spec_hist=*/false, /*read_already_done=*/true,
+                    next_r1, next_nw1, next_out1, next_r2, next_nw2, next_out2,
+                    /*dsa_use_dpos=*/true, w144a_segb4_sparse_, w144a_segb4_hist11_, w144a_segb4_mqa_splits_,
+                    /*next_dsa_qo=*/-1, d_batch_pkt_, w144a_segb4_prefix_k_, w144a_segb4_max_suf_append_,
+                    w144a_segb4_max_row_len_);
+            }
+        } catch (...) {
+            cudaGraph_t g_abort = nullptr;
+            (void)cudaStreamEndCapture(stream_, &g_abort);
+            if (g_abort) (void)cudaGraphDestroy(g_abort);
+            w144a_segb4_boundary_ = w::segb4_boundary_step(w144a_segb4_boundary_, w::SegB4BoundaryEvent::CloseCapture);
+            throw;
+        }
+        HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+        HF_CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+        HF_CUDA_CHECK(cudaGraphDestroy(g));
+        w144a_segb4_boundary_ = w::segb4_boundary_step(w144a_segb4_boundary_, w::SegB4BoundaryEvent::CloseCapture);
+        cudaGraphExec_t evicted = nullptr;
+        segb4_graph_cache_.put(key, exec, &evicted);
+        if (evicted) {
+            (void)cudaGraphExecDestroy(evicted);
+            w::w144a_segb4_evictions.fetch_add(1, std::memory_order_relaxed);
+        }
+        w::w144a_segb4_captures.fetch_add(1, std::memory_order_relaxed);
+    }
+    HF_CUDA_CHECK(cudaGraphLaunch(exec, stream_));
+    w::w144a_segb4_segments_replayed.fetch_add(1, std::memory_order_relaxed);
+}
+
+// W144-A INV-24A: ONE non-causal Pro VII decode RPC over the hot prefix [0, prefix_end) (every
+// query row sees all of it) merged on the host with the already-valid remote tail result in
+// pro7_h_o_rem_/pro7_h_lse_rem_ through the existing FP64-internal online-LSE primitive. Replaces
+// the legacy PCIe K4V2 hot-prefix gather + pro7_prefix_partials/pro7_prefix_reduce per layer.
+// Returns false (caller falls through to the legacy gather path) on any RPC reject or non-finite.
+bool NemoChonkEngine::w144a_pro7_splitk_prefix_merge(int qo, int M, uint32_t prefix_end,
+                                                     const float* q_attn_host, const float* q_idx_host,
+                                                     const float* w_proj_host, uint32_t eff_topk,
+                                                     int32_t mask_lo, int32_t mask_hi,
+                                                     float* out_o_f32, float* out_lse_f32,
+                                                     size_t total_q, size_t heads) noexcept {
+    namespace w = hf::nemochonk::w144a;
+    if (!pro7_client_.connected() || qo < 0 || M < 1 ||
+        M > static_cast<int>(hf::pro7_sidecar::kMaxDecodeM) || prefix_end == 0u ||
+        !q_attn_host || !w_proj_host || !out_o_f32 || !out_lse_f32 || total_q == 0u || heads == 0u) {
+        w::w144a_segb4_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    float* const o_pre = pro7_stage_o_out_ptr(total_q);
+    if (pro7_h_lse_out_.size() < heads) pro7_h_lse_out_.resize(heads);
+    float* const lse_pre = pro7_h_lse_out_.data();
+    // Same transport flags as the tail RPC minus kPro7FlagCausal (the prefix keys precede every
+    // query position; a causal RPC would under-see by M-1-m rows) and minus StashTopk.
+    const uint32_t pre_flags =
+        (kv_eden_unbiased_ ? hf::pro7_sidecar::kPro7FlagEden : 0u) |
+        (pro7_box64_enabled_ ? hf::pro7_sidecar::kPro7FlagBox64 : 0u);
+    bool ok = false;
+    {
+        const hf::nemochonk::w117c::ScopedXtxPhase ph_pre(pro7_xtx_phase_, hf::nemochonk::w117c::XtxPhase::DecodeRpc);
+        ok = pro7_client_.attend_remote_dsa(
+            static_cast<uint32_t>(qo), static_cast<uint32_t>(M), q_attn_host, w_proj_host, prefix_end,
+            o_pre, lse_pre, q_idx_host, eff_topk, /*hot_prefix_end=*/0u, pre_flags, mask_lo, mask_hi, nullptr);
+    }
+    if (!ok) {
+        w::w144a_segb4_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    w::w144a_segb4_pro7_rpcs.fetch_add(1, std::memory_order_relaxed);
+    pro7_ipc::merge_local_remote_lse_f32(
+        o_pre, lse_pre, pro7_h_o_rem_.data(), pro7_h_lse_rem_.data(), out_o_f32, out_lse_f32, heads,
+        hf::pro7_sidecar::kHeadDim);
+    for (size_t h = 0; h < heads; ++h) {
+        if (!std::isfinite(out_lse_f32[h])) return false;
+    }
+    if (!std::all_of(out_o_f32, out_o_f32 + total_q, [](float x) { return std::isfinite(x); })) return false;
+    return true;
 }
 
 bool NemoChonkEngine::prefill_chunk_graph_segment_ok(
@@ -15764,6 +16059,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     ws_d_decode_block_graph_fuse_ = resolve_bool_env("NEFON_DECODE_BLOCK_GRAPH_FUSE", false);
     ws_d_m1_graph_abc_.assign(size_t(cfg_.num_blocks), nullptr);
     init_seg8m_graphs_if_enabled();
+    w144a_init_segb4();  // W144-A: NEFON_B4_SEG_PRO7_SPLITK env + 9-segment plan over blocks_ + bounded cache cap
     destroy_verify_graphs(hf::nemochonk::w123::B4SpillGraphInvalidateReason::EngineInit);
     destroy_mtp_graphs();
     for (int i = 0; i < 2; ++i) {
@@ -16983,6 +17279,10 @@ bool NemoChonkEngine::w129a_b4_vram_idx_prepare_step(
     sin.idx_int4            = idx_int4_;
     sin.idx_row_bytes       = dsa_idx_k_row_bytes_;
     sin.pro7_would_dispatch = w123::pro7_b4_layer_would_dispatch(pro7_in);
+    // W144-A: tolerate the would-be remote step (plan carries pro7_remote_intent). Safe because the
+    // in-body batch RPC call site below passes the HOST physical stride (outer_batch_slot_cap), never
+    // the W129A VRAM stride this scope swaps in. Default OFF => exact legacy Pro7WouldDispatch reject.
+    sin.seg_pro7_splitk     = w144a_segb4_enabled_;
     sin.M                   = M;
     sin.num_slots           = b4_vram_idx_num_slots_;
     sin.pageable_slot_cap   = pageable_slot_cap_;
@@ -21401,6 +21701,10 @@ hf::nemochonk::w123::B4SpillGraphEligibility NemoChonkEngine::w123_b4_spilled_gr
     p.pro7_num_slots = pro7_client_.num_slots();
     p.pro7_slot_stride = pro7_client_.slot_stride();
     p.hot_vram_tier_active = hot_vram_tier_active_;
+    // W144-A (NEFON_B4_SEG_PRO7_SPLITK=1): tolerate a would-be remote step ONLY on the real
+    // opt-in path. The `check_local_scan_only` probe keeps the exact legacy hard reject (a
+    // "local scan only" query by definition has no local scan when Pro VII serves).
+    in.seg_pro7_splitk = w144a_segb4_enabled_ && !check_local_scan_only;
     return w123::resolve_b4_spilled_graph_eligibility(in);
 }
 void NemoChonkEngine::forward_batch_decode(
@@ -21723,8 +22027,25 @@ void NemoChonkEngine::forward_batch_decode(
         w123_b4_spill_graph_stats_.record_eligibility(w123_elig);
     }
     const bool w123_spilled_graph_ok = w123_elig.eligible;
+    // W144-A (NEFON_B4_SEG_PRO7_SPLITK=1): a Pro VII remote step that W123 tolerated is NEVER
+    // whole-body captured (the fail-closed capture guards would silently shadow the RPC); it runs
+    // the 9-segment segB4 executor (captured GDP runs, eager DSA blocks with the RPC in the gap)
+    // when every invariant holds, else the plain eager walk. Default OFF: w123_elig.pro7_remote_intent
+    // is never set and this block is inert.
+    const bool w144a_remote_intent = w123_elig.eligible && w123_elig.pro7_remote_intent;
+    const hf::nemochonk::w144a::SegB4StepPlan w144a_step =
+        w144a_segb4_step_plan(B, w123_spilled_graph_ok, w144a_remote_intent);
+    w144a_segb4_step_active_ = false;  // never inherit a previous step's executor state
+    if (w144a_step.eligible) {
+        w144a_segb4_begin_step(B, shared_prefix_len, use_sparse_mqa, use_hist11, mqa_splits,
+                               batch_prefix_k, batch_max_suf_append, max_row_len, bd_slot_perm_key,
+                               /*gdp_commit=*/false, step_v4_active);
+    } else if (w144a_remote_intent) {
+        w144a_segb4_last_reject_ = w144a_step.reject;
+        hf::nemochonk::w144a::w144a_segb4_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    }
     const bool can_batch_graph =
-        use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active && !lastkv_compact_active() &&
+        !w144a_remote_intent &&
         ((!w49a_spilled_batch_ok && !pro7_b4_step_wants_remote) || w123_spilled_graph_ok) &&
         (!longctx_pageable_8m_active_ || w123_spilled_graph_ok ||
          w78_t3a::w49a_batch_graph_allowed_turbo(
@@ -21771,6 +22092,16 @@ void NemoChonkEngine::forward_batch_decode(
             const bool do_v4_pair =
                 step_v4_active && (b + 1 < n_blocks) &&
                 (v4_nested::pair_slot_for_gdp_block(b) >= 0);
+            // W144-A segB4: capture the maximal plain-block run [b, segb4_hi) as ONE HIP graph
+            // (W123-F already proves this body capture-safe). DSA blocks and V4 pairs below stay
+            // eager so the Pro VII batch RPC runs BETWEEN graph launches, never inside a capture.
+            const int segb4_hi = (w144a_segb4_step_active_ && !do_v4_pair && !w51_stream_is_capturing(stream_))
+                ? w144a_segb4_run_end(b) : b;
+            if (segb4_hi > b) {
+                run_segb4_segment_graphed(b, segb4_hi);
+                b = segb4_hi;
+                continue;
+            }
             const int next_b = do_v4_pair ? (b + 2) : (b + 1);
             const float* next_r1 = d_final_read_logit_;
             const float* next_nw1 = d_final_norm_w_;
@@ -21796,18 +22127,24 @@ void NemoChonkEngine::forward_batch_decode(
                 if (b == 2 && v4_leapstep_step_active(B, step_v4_active, v4_macro_rtr_ro_active_)) {
                     capture_v4_leapstep_h_prev(B);
                 }
+                // W144-A: the pair (GDP + its DSA block) is ONE eager boundary unit; the Pro VII
+                // RPC inside it runs in the gap after the preceding captured segment.
+                w144a_segb4_on_dsa_block_begin(blocks_[b + 1].spec.dsa_ordinal);
                 run_v4_pair_micro_loop(
                     b, B, shared_prefix_len, /*save_spec_hist=*/false,
                     /*dsa_use_dpos=*/true, use_sparse_mqa, use_hist11, mqa_splits,
                     next_r1, next_nw1, next_out1, next_r2, next_nw2, next_out2,
                     d_batch_pkt_, batch_prefix_k, batch_max_suf_append, max_row_len);
+                w144a_segb4_on_dsa_block_end();
             } else {
+                w144a_segb4_on_dsa_block_begin(blocks_[b].spec.dsa_ordinal);  // no-op unless segB4 active
                 run_block_multi(
                     b, B, shared_prefix_len, /*save_spec_hist=*/false, /*read_already_done=*/true,
                     next_r1, next_nw1, next_out1,
                     next_r2, next_nw2, next_out2,
                     /*dsa_use_dpos=*/true, use_sparse_mqa, use_hist11, mqa_splits, /*next_dsa_qo=*/-1,
                     d_batch_pkt_, batch_prefix_k, batch_max_suf_append, max_row_len);
+                w144a_segb4_on_dsa_block_end();
             }
             b = next_b;
         }
@@ -21965,6 +22302,7 @@ void NemoChonkEngine::forward_batch_decode(
             lookup_embeddings_to_device(tokens, B, d_mixed_);
         }
         run_batch_trunk_and_head(use_dev_emb);
+        w144a_segb4_end_step();  // W144-A: closes segment 8 + validates the boundary sequence (no-op unless active)
     }
 
     if (cfg_.num_moe_layers > 0) {
@@ -35229,6 +35567,30 @@ bool NemoChonkEngine::pro7_try_attend_and_merge_decode_layer(
         return true;
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // W144-A (INV-24A, NEFON_B4_SEG_PRO7_SPLITK=1): remote split-K. Serve the hot prefix
+    // [0, hot_prefix_end) from Pro VII HBM2 as well (ONE extra NON-causal decode RPC: every query
+    // row sees the whole prefix because those keys precede every query position -- the regular
+    // causal RPC would under-see by M-1-m rows, see w144a::prefix_rows_visible) and merge the two
+    // (O, LSE) partitions with the existing FP64-internal online-LSE primitive, instead of PCIe-
+    // gathering hot_prefix_end * 240 B of K4V2 rows into d_scratch_bf16_ per layer (120-240 MiB at
+    // 64K-128K) + pro7_prefix_partials/pro7_prefix_reduce + the trailing cudaStreamSynchronize.
+    // The remote tail result already sits in pro7_h_o_rem_/pro7_h_lse_rem_ (direct_out is false
+    // whenever hot_prefix_end > 0) and Q is still un-rotated (the eden fwht runs only in the
+    // legacy block below). Fail-closed: any RPC reject / non-finite merge falls through to the
+    // legacy PCIe-gather path, which consumes that same valid tail result.
+    // ---------------------------------------------------------------------------------------------
+    if (w144a_segb4_enabled_ && hot_prefix_end > 0 && !use_rolm_r2) {
+        const hf::nemochonk::w144a::SegB4SplitK sk = hf::nemochonk::w144a::resolve_splitk(
+            static_cast<uint32_t>(hot_prefix_end), static_cast<uint32_t>(remote_end), static_cast<uint32_t>(M),
+            /*flag=*/w144a_segb4_enabled_);
+        if (sk.valid && w144a_pro7_splitk_prefix_merge(
+                qo, M, sk.prefix_end, q_attn_host_ptr, q_idx_host_ptr, w_proj_host_ptr,
+                eff_topk, mask_lo, mask_hi, out_o_f32, out_lse_f32, total_q, heads)) {
+            if (stash_gen) pro7_slot_stash_gen_[0][static_cast<size_t>(qo)] = stash_gen;
+            return true;
+        }
+    }
     constexpr int tile = 16384;
     const size_t kv_bytes = tile * dsa_kv_row_bytes_;
     const size_t bytes = kv_bytes + sizeof(float)*(2*total_q + heads + heads*(tile/256)*257);
@@ -36534,6 +36896,7 @@ void NemoChonkEngine::destroy_all_graph_caches_for_vram_heal() {
     destroy_mtp_graphs();           // mtp solo draft/chain/turbo_v3 + fastloop (idempotent)
     destroy_prefill_chunk_graphs(); // sb_ffn + prefill chunk
     destroy_seg8m_graphs();
+    destroy_segb4_graphs();           // W144-A: bounded segB4 cache -> full sweep (also swept via destroy_batch_graphs above)
     destroy_dfly21_graphs();
 
 #ifdef NEFON_USE_HIP
@@ -40660,6 +41023,16 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             const bool do_v4_pair =
                 step_v4_active && (b + 1 < n_blocks) &&
                 (v4_nested::pair_slot_for_gdp_block(b) >= 0);
+            // W144-A segB4: capture the maximal plain-block run [b, segb4_hi) as ONE HIP graph.
+            // DSA blocks and V4 pairs below stay eager so the Pro VII batch RPC runs BETWEEN graph
+            // launches, never inside a capture.
+            const int segb4_hi = (w144a_segb4_step_active_ && !do_v4_pair && !w51_stream_is_capturing(stream_))
+                ? w144a_segb4_run_end(b) : b;
+            if (segb4_hi > b) {
+                run_segb4_segment_graphed(b, segb4_hi);
+                b = segb4_hi;
+                continue;
+            }
             const int next_b = do_v4_pair ? (b + 2) : (b + 1);
             const float* next_r1 = d_final_read_logit_;
             const float* next_nw1 = d_final_norm_w_;
@@ -40682,18 +41055,23 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
                 if (b == 2 && v4_leapstep_step_active(M, step_v4_active, v4_macro_rtr_ro_active_)) {
                     capture_v4_leapstep_h_prev(M);
                 }
+                // W144-A: the pair (GDP + its DSA block) is ONE eager boundary unit.
+                w144a_segb4_on_dsa_block_begin(blocks_[b + 1].spec.dsa_ordinal);
                 run_v4_pair_micro_loop(
                     b, M, shared_prefix_len, /*save_spec_hist=*/false,
                     /*dsa_use_dpos=*/true, use_sparse_mqa, use_hist11, mqa_splits,
                     next_r1, next_nw1, next_out1, next_r2, next_nw2, next_out2,
                     d_batch_pkt_, batch_prefix_k, batch_max_suf_append, max_row_len);
+                w144a_segb4_on_dsa_block_end();
             } else {
+                w144a_segb4_on_dsa_block_begin(blocks_[b].spec.dsa_ordinal);  // no-op unless segB4 active
                 run_block_multi(
                     b, M, shared_prefix_len, /*save_spec_hist=*/false, /*read_already_done=*/true,
                     next_r1, next_nw1, next_out1,
                     next_r2, next_nw2, next_out2,
                     /*dsa_use_dpos=*/true, use_sparse_mqa, use_hist11, mqa_splits, /*next_dsa_qo=*/-1,
                     d_batch_pkt_, batch_prefix_k, batch_max_suf_append, max_row_len);
+                w144a_segb4_on_dsa_block_end();
             }
             b = next_b;
         }
@@ -41058,8 +41436,26 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             w123_spilled_graph_ok = w123_elig.eligible;
         }
     }
+    // W144-A (NEFON_B4_SEG_PRO7_SPLITK=1): a Pro VII remote step that W123 tolerated is NEVER
+    // whole-body captured (fail-closed capture guards would silently shadow the RPC): it runs the
+    // 9-segment segB4 executor when every invariant holds, else the plain eager walk. Default OFF
+    // => w123_elig.pro7_remote_intent is never set and this block is inert.
+    const bool w144a_remote_intent = w123_elig.eligible && w123_elig.pro7_remote_intent;
+    const hf::nemochonk::w144a::SegB4StepPlan w144a_step =
+        w144a_segb4_step_plan(M, w123_spilled_graph_ok, w144a_remote_intent);
+    w144a_segb4_step_active_ = false;  // never inherit a previous step's executor state
+    if (w144a_step.eligible) {
+        const uint64_t w144a_perm_key = disjoint_slot_mode
+            ? w78_t3a::pack_disjoint_slot_perm_key(h_batch_pkt_->gdp_slots, h_batch_pkt_->row_lens, M) : 0ULL;
+        w144a_segb4_begin_step(M, shared_prefix_len, use_sparse_mqa, use_hist11, mqa_splits,
+                               batch_prefix_k, batch_max_suf_append, max_row_len, w144a_perm_key,
+                               commit_gdp, step_v4_active);
+    } else if (w144a_remote_intent) {
+        w144a_segb4_last_reject_ = w144a_step.reject;
+        hf::nemochonk::w144a::w144a_segb4_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    }
     const bool graph_eligible =
-        use_batch_mtp_graphs_ && use_verify_graphs_ && !audit_dumper_.enabled() && !cder_dynamic_active &&
+        !w144a_remote_intent &&
         !lastkv_compact_active() &&
         (hf::nemochonk::w111::resolve_b4_verify_graph_tier_safe(
              w49a_spilled_batch_ok, pro7_b4_step_wants_remote) || w123_spilled_graph_ok) &&
@@ -41388,6 +41784,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     } else {
         if (!dev_emb) lookup_embeddings_to_device(row_tok_hist, M, d_mixed_);
         emit_trunk_and_head();
+        w144a_segb4_end_step();  // W144-A: closes segment 8 + validates the boundary sequence (no-op unless active)
         if (all_mtp_fit) {
             if (!dev_emb) lookup_embeddings_to_device(row_tok_hist, M, d_mixed_);
             emit_mtp_kv();
@@ -48049,11 +48446,16 @@ void NemoChonkEngine::run_mixer(
                             h_dsa_kv_pageable_ + static_cast<size_t>(qo) * dsa_kv_layer_bytes_;
                         const uint8_t* h_pro7_idx_base =
                             h_dsa_idx_k_pageable_ + static_cast<size_t>(idx_o) * dsa_idx_k_layer_bytes_;
+                        // W144-A: pass the HOST physical stride (outer_batch_slot_cap), never the W129A VRAM
+                        // stride the enclosing scan scope may have swapped into batch_slot_cap: identical when
+                        // the VRAM-idx step is off (legacy), and the append path below computes host KV
+                        // pointers with it. Needed now that W129A tolerates a remote step under segB4.
                         if (pro7_try_attend_batch_slots_layer(
                                 qo, idx_o, M, dsa_read_only,
                                 h_pro7_kv_base, h_pro7_idx_base,
-                                static_cast<size_t>(batch_slot_cap),
+                                static_cast<size_t>(outer_batch_slot_cap),
                                 batch_native_2mib)) {
+                            w144a_segb4_note_rpc_fired();  // no-op unless the segB4 step is active
                             if (prof_chunk_active_) prof_mark(kProfDsa);
                             emit_dsa_wo_with_p0b();
                             if (prof_chunk_active_) prof_mark(kProfDense);
