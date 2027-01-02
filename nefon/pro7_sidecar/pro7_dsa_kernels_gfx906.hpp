@@ -208,3 +208,23 @@ hipError_t launch_w144d_pro7_score_page_summaries(
 } // namespace w144d
 } // namespace nemochonk
 } // namespace hf
+
+// WAVE-145-D: strictly additive 2LEVEL_BOX2048+INT4_NRET3 coarse prune kernel (default OFF).
+#include "pro7_w145_d_preempt_box2048_r4.hpp"
+
+namespace hf {
+namespace nemochonk {
+namespace w145d {
+#ifndef PRO7_CPU_TEST
+hipError_t launch_w145d_pro7_box2048_prune(
+    const float* queries,
+    const Box2048Int8* boxes,
+    const float* thresholds,
+    uint32_t* keep_mask_out,
+    uint32_t m_rows,
+    uint32_t n_boxes,
+    hipStream_t stream);
+#endif
+} // namespace w145d
+} // namespace nemochonk
+} // namespace hf

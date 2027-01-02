@@ -22,6 +22,8 @@
 #include "nemochonk_w136_b_mtp_turbo.hpp"              // Wave-136-B: MTP conf-stop + SpecSplice/EMA skip (pure C++20, default OFF)
 #include "nemochonk_w136_c_gdp_launch_collapse.hpp"    // Wave-136-C: B=4 GDP launch-collapse audit + decay/beta fullocc (pure C++20)
 #include "nemochonk_w138_f_graph_mem_healer.hpp"       // Wave-138-F: graph-pool trim/reset self-healer (pure C++20)
+#include "nemochonk_w142_a_elastic12_draft.hpp"        // Wave-145-A: canonical-sort gate + key tracker (pure C++20)
+#include "nemochonk_w143_e_b4_aql2_zero_exec.hpp"      // Wave-145-A: zero-exec plan validator (pure C++20)
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_lora_zero_qkv_hotswap.hpp"
@@ -3145,6 +3147,22 @@ public:
     int  w133e_b4_graph_global_cap() const noexcept { return b4_graph_global_cap_; }
     uint64_t b4_spill_graph_slot_mask_collapsed() const noexcept { return b4_spill_graph_slot_mask_collapsed_.load(std::memory_order_relaxed); }
     uint64_t b4_spill_graph_global_evictions() const noexcept { return b4_spill_graph_global_evictions_.load(std::memory_order_relaxed); }
+        // ---- Wave-145-A telemetry (read by /api/stats; the http_server JSON lines are added by Engine) ----
+        bool b4_aql2_zero_exec_enabled() const noexcept { return b4_aql2_zero_exec_live_enabled_; }
+        uint64_t b4_aql2_zero_exec_captures() const noexcept { return b4_aql2_zero_exec_captures_.load(std::memory_order_relaxed); }
+        uint64_t b4_aql2_zero_exec_replays() const noexcept { return b4_aql2_zero_exec_replays_.load(std::memory_order_relaxed); }
+        uint64_t b4_aql2_zero_exec_fallbacks() const noexcept { return b4_aql2_zero_exec_fallbacks_.load(std::memory_order_relaxed); }
+        uint64_t b4_aql2_zero_exec_instantiates_skipped() const noexcept { return b4_aql2_zero_exec_instantiates_skipped_.load(std::memory_order_relaxed); }
+        uint64_t b4_aql2_zero_exec_evictions() const noexcept { return b4_aql2_zero_exec_evictions_.load(std::memory_order_relaxed); }
+        // Packed w143e::PlanReject (low byte) | policy-reject flag (bit 8). "none" when 0.
+        uint32_t b4_aql2_zero_exec_reject_code() const noexcept { return b4_aql2_zero_exec_reject_reason_.load(std::memory_order_relaxed); }
+        const char* b4_aql2_zero_exec_reject_reason() const noexcept;
+        bool b4_elastic12_canonical_sort_active() const noexcept { return b4_elastic12_canonical_sort_enabled_; }
+        uint64_t b4_elastic12_kmin1_enforced() const noexcept { return b4_elastic12_kmin1_enforced_.load(std::memory_order_relaxed); }
+        uint64_t b4_elastic12_canonical_collapses() const noexcept { return b4_elastic12_canonical_collapses_.load(std::memory_order_relaxed); }
+        uint32_t b4_elastic12_canonical_keys_observed() const noexcept { return b4_elastic12_canonical_keys_observed_.load(std::memory_order_relaxed); }
+        uint32_t b4_elastic12_canonical_verdict() const noexcept { return b4_elastic12_canonical_last_verdict_.load(std::memory_order_relaxed); }
+        const char* b4_elastic12_canonical_verdict_name() const noexcept;
     int b4_graph_mem_trim_interval() const noexcept { return b4_graph_mem_trim_interval_; }
     int b4_graph_reset_min_free_mib() const noexcept { return b4_graph_reset_min_free_mib_; }
     uint64_t b4_graph_mem_trim_calls() const noexcept { return b4_graph_mem_healer_.stats().trim_calls; }
@@ -3730,6 +3748,10 @@ private:
         int32_t banned_tok2 = -2;
         uint64_t last_use = 0;
         aql_wire::Slot<AqlSession> aql;
+        // Wave-145-A (W143-E zero-exec): `exec == nullptr` is no longer the miss sentinel. A slot is live when it
+        // owns a hipGraphExec_t OR a built AQL session (zero-exec skips the instantiate, so exec stays null).
+        bool is_live() const noexcept { return exec != nullptr || aql.want_replay(); }
+        bool is_zero_exec() const noexcept { return exec == nullptr && aql.want_replay(); }
     };
     static constexpr int BATCH_GRAPH_CACHE_SLOTS = w124::decode_slots;
     static constexpr int BATCH_MTP_GRAPH_CACHE_SLOTS = w124::mtp_slots;
@@ -6644,17 +6666,25 @@ private:
     // this graph kind stays on cudaGraphLaunch (plan and snapshot are left untouched then).
     AqlSessionPtr aql_begin_capture(aql_wire::Kind kind, hf::any_order::ExportedGraphPlan* plan,
                                      hf::any_order::KernargSnapshotFn* snapshot_fn);
-    // After cudaGraphInstantiate: compiles the exported plan, or logs once and keeps cudaGraphLaunch for this kind.
-    void aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr sess, const hf::any_order::ExportedGraphPlan& plan,
+    // After cudaStreamEndCapture: compiles the exported plan, or logs once and keeps cudaGraphLaunch for this kind.
+    // Wave-145-A: returns true iff an AQL session was built AND attached (slot.want_replay() afterwards).
+    // With NEFON_B4_AQL2_ZERO_EXEC_LIVE=1 the B=4 BatchDecode caller may run this BEFORE cudaGraphInstantiate and,
+    // on true + a validated plan, skip the instantiate entirely (zero hipGraphExec_t VRAM).
+    bool aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr sess, const hf::any_order::ExportedGraphPlan& plan,
                          aql_wire::Slot<AqlSession>& slot, bool coarse_tail_overlap = false);
     // replay_sync() when the entry has a session (stream_ drained only when dirty/non-bridge), else cudaGraphLaunch.
     // Returns true iff AQL replay executed; a failed replay drops the session and falls back to cudaGraphLaunch.
+    // Wave-145-A zero-exec: `exec` may be null when slot.want_replay(). On NotSubmitted with a null exec nothing can
+    // be launched: if `eager_fallback` is given it is set true (caller re-runs the body uncaptured) and false is
+    // returned; without it the call throws. cudaGraphLaunch(nullptr) is never reached. SubmittedUnknown is
+    // unchanged (quarantine + abort, no fallback).
     bool launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGraphExec_t exec, const char* kind,
                           hf::nemochonk::aql2_w81::GraphKind graph_kind = hf::nemochonk::aql2_w81::GraphKind::Verify,
                           bool bridge_active = false,
                           bool caller_needs_h2d = true,
                           bool caller_needs_v4_memset = true,
-                          bool caller_needs_d2h = true);
+                          bool caller_needs_d2h = true,
+                          bool* eager_fallback = nullptr);
 
     // M=1, MTP & M=2..7 Verify HIP/CUDA Graphs (with fixed-size LRU caches)
     bool use_m1_graphs_ = false;
@@ -6818,6 +6848,22 @@ private:
     std::atomic<uint64_t> b4_spill_graph_global_evictions_{0};     // Wave-133E
     std::atomic<uint64_t> b4_spill_graph_key_pkt_collapsed_{0};   // Wave-138-C
     hf::nemochonk::w138c::B4GraphKeyChurnStats b4_graph_key_churn_{}; // Wave-138-C (miss-capture only)
+        // ---- Wave-145-A Pillar 1: W143-E zero-hipGraphExec B=4 AQL-2 live wiring (NEFON_B4_AQL2_ZERO_EXEC_LIVE) ----
+        bool b4_aql2_zero_exec_live_enabled_ = false;           // flag mirror (requires AQL BatchDecode + Wave-85 fast preset)
+        uint32_t b4_aql2_ring_size_ = 0u;                        // NEFON_B4_AQL2_RING_SIZE (0 = unset/invalid)
+        std::atomic<uint64_t> b4_aql2_zero_exec_captures_{0};   // captures that skipped cudaGraphInstantiate
+        std::atomic<uint64_t> b4_aql2_zero_exec_replays_{0};    // AQL replays that ran on a zero-exec slot
+        std::atomic<uint64_t> b4_aql2_zero_exec_fallbacks_{0};  // NotSubmitted on a zero-exec slot -> eager re-run
+        std::atomic<uint64_t> b4_aql2_zero_exec_instantiates_skipped_{0}; // == captures (explicit for /api/stats)
+        std::atomic<uint32_t> b4_aql2_zero_exec_reject_reason_{0}; // w143e::PlanReject | policy reject (<<8) ; 0 = none
+        std::atomic<uint64_t> b4_aql2_zero_exec_evictions_{0};  // zero-exec slots released by destroy/heal paths
+        // ---- Wave-145-A Pillar 2: W144-B canonical sorted Elastic-12 keys (NEFON_B4_ELASTIC12_CANONICAL_SORT) ----
+        bool b4_elastic12_canonical_sort_enabled_ = false;
+        std::atomic<uint64_t> b4_elastic12_kmin1_enforced_{0};  // plans changed by the k_min=1 fairness floor
+        std::atomic<uint64_t> b4_elastic12_canonical_collapses_{0}; // key relabels actually applied (gate == CollapseOk)
+        std::atomic<uint32_t> b4_elastic12_canonical_keys_observed_{0}; // distinct canonical keys seen (<= 39)
+        std::atomic<uint32_t> b4_elastic12_canonical_last_verdict_{0}; // w142a::CanonicalSortVerdict of the last gate
+        hf::nemochonk::w142a::CanonicalKeyTracker b4_elastic12_canonical_keys_{}; // decode-thread only
     uint64_t batch_mtp_graph_clock_ = 0;
     // Wave-123 F: bumped by destroy_batch_graphs() (reached via destroy_m1_graphs on spill / rearm, and by
     // reset_sequence_impl / set_mtp_graphs_enabled / init_impl / set_mask_reserved_992_995) and baked into

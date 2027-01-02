@@ -462,6 +462,86 @@ constexpr uint64_t plan_vram_bytes(uint32_t n_kernels,
     return rep.ok ? rep.total_vram_bytes : 0u;
 }
 
+// ============================================================================
+// 6. Wave-145-A live-wiring helpers (pure C++20; no graph_any_order/HIP include)
+// ============================================================================
+
+// Facts an ExportedGraphPlan contributes to the zero-exec admission decision. The engine maps its
+// plan into this POD; the header stays dependency-free so the gate is unit-testable on the CPU.
+struct PlanFacts {
+    bool valid = false;
+    size_t kernel_nodes = 0u;
+    size_t non_kernel_nodes = 0u;   // Memcpy + Memset nodes
+    bool has_unknown_kernels = false;
+    bool all_kernargs_packed = false;
+};
+
+enum class PlanReject : uint8_t {
+    None = 0,            // admitted
+    NotValid = 1,        // export never reached a usable plan
+    NoNodes = 2,         // nodes == 0: nothing to replay, nothing to instantiate
+    NonKernelNodes = 3,  // Memset/Memcpy nodes are NOT representable as kernel AQL packets
+    UnknownKernels = 4,  // a kernel without COV5 metadata cannot become an AQL packet
+    KernargsNotPacked = 5, // at least one kernel has no packed kernarg slab entry
+};
+
+struct PlanVerdict {
+    bool ok = false;
+    PlanReject reject = PlanReject::NotValid;
+};
+
+// Strict fail-closed admission: EVERY node must be a known kernel with packed kernargs. Any deviation
+// rejects (the engine then takes the legacy cudaGraphInstantiate path, preserving 100 % safety).
+constexpr PlanVerdict validate_plan_for_zero_exec(const PlanFacts& f) noexcept {
+    if (!f.valid) return {false, PlanReject::NotValid};
+    if (f.kernel_nodes == 0u) return {false, PlanReject::NoNodes};
+    if (f.non_kernel_nodes != 0u) return {false, PlanReject::NonKernelNodes};
+    if (f.has_unknown_kernels) return {false, PlanReject::UnknownKernels};
+    if (!f.all_kernargs_packed) return {false, PlanReject::KernargsNotPacked};
+    return {true, PlanReject::None};
+}
+
+constexpr const char* plan_reject_name(PlanReject r) noexcept {
+    switch (r) {
+        case PlanReject::None: return "ok";
+        case PlanReject::NotValid: return "plan_not_valid";
+        case PlanReject::NoNodes: return "zero_nodes";
+        case PlanReject::NonKernelNodes: return "memset_or_memcpy_nodes";
+        case PlanReject::UnknownKernels: return "unknown_kernel_nodes";
+        case PlanReject::KernargsNotPacked: return "kernargs_not_packed";
+    }
+    return "?";
+}
+
+constexpr uint8_t plan_reject_index(PlanReject r) noexcept {
+    return static_cast<uint8_t>(r);
+}
+
+constexpr const char* dispatch_action_name(B4SlotDispatchAction a) noexcept {
+    switch (a) {
+        case B4SlotDispatchAction::MissRecapture: return "miss_recapture";
+        case B4SlotDispatchAction::LaunchAql2: return "launch_aql2";
+        case B4SlotDispatchAction::FallbackHipGraphExec: return "fallback_hip_graph_exec";
+        case B4SlotDispatchAction::FallbackEager: return "fallback_eager";
+        case B4SlotDispatchAction::QuarantineAbort: return "quarantine_abort";
+    }
+    return "?";
+}
+
+// Outcome of one launch_graph_aql() call. `HipGraphLaunched` is the legacy fall-through; `ReplayCompleted`
+// means AQL ran and nothing else was launched; `EagerFallbackNeeded` means the slot had NO hipGraphExec
+// and the AQL pre-submit failed with 0 packets rung, so the caller must re-run the body uncaptured.
+enum class LaunchOutcome : uint8_t { ReplayCompleted = 0, HipGraphLaunched = 1, EagerFallbackNeeded = 2 };
+
+// The one decision the capture site makes: with a validated plan and a successfully built session,
+// zero-exec skips cudaGraphInstantiate; everything else instantiates the legacy hipGraphExec_t.
+constexpr bool should_skip_instantiate(const B4Aql2ReplayPolicy& policy, const PlanVerdict& plan,
+                                       bool aql_built_ok) noexcept {
+    if (!policy.zero_exec_enabled || !plan.ok || !aql_built_ok) return false;
+    const B4BuildDecision dec = evaluate_b4_build_decision(policy, /*aql_build_ok=*/true);
+    return dec.allow_aql_build && !dec.instantiate_hip_graph && dec.destroy_captured_graph_immediately;
+}
+
 } // namespace w143e
 } // namespace nemochonk
 } // namespace hf

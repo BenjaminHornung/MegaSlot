@@ -25,7 +25,8 @@
 #include "nemochonk_specsplice_k12.hpp"       // Wave-97: SpecSplice-K12 (K in [4..15], default OFF)
 #include "nemochonk_w134_e_threeway_draft_fusion.hpp" // Wave-134-E: 3-Way Zero-VRAM Draft Fusion (default OFF)
 #include "nemochonk_w143_a_vcache_grammar_drafter.hpp" // Wave-143-A: CCD0 V-Cache async grammar/suffix drafter + certified K=0 MTP (default OFF)
-#include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree
+#include "nemochonk_w144_e_rcu_vcache_trie_and_dyn_nret.hpp" // WAVE-145-B: CCD0 EPOCH_TAGGED_RCU shared repo trie live bridge (default OFF)
+#include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree (+ WAVE-145-B guarded CoW-under-interleave FSM)
 #include "nemochonk_idle_gap_scheduler.hpp"   // Wave-98 T3: opt-in preemptible tool-call idle-gap scheduler
 #include "nemochonk_perf_audit.hpp"           // Wave-98 T3: silent-fallback conflict checker & audit header
 #include "nemochonk_sprt_backtrack.hpp"       // Wave-99 Patch 01 (Invention AW): SPRT-Latent-Backtrack (default OFF)
@@ -9175,6 +9176,19 @@ inline bool parse_batch_shared_cow_prefix_env(const char* raw = nullptr) noexcep
     return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes");
 }
 
+// WAVE-145-B (N96-H41A): opt-in guarded CoW-under-interleave 4-state FSM (Bool, default "0").
+// Requires NEFON_BATCH_SHARED_COW_PREFIX=1 (it is the interleave-safe extension of that tree).
+inline bool parse_batch_cow_interleave_fsm_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_BATCH_COW_INTERLEAVE_FSM");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+
+// WAVE-145-B (INV-H30B): opt-in CCD0 EPOCH_TAGGED_RCU shared repo suffix-trie live wiring (Bool, default "0").
+inline bool parse_b4_vcache_shared_rcu_trie_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_B4_VCACHE_SHARED_RCU_TRIE");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+
 inline bool parse_pro7_async_opticpak_env(const char* raw = nullptr) noexcept {
     const char* v = raw ? raw : hf::env::get("NEFON_PRO7_ASYNC_OPTICPAK");
     return batch_unlock::parse_bool_flag(v, false);
@@ -10809,6 +10823,9 @@ public:
     // decoded vocabulary); the runner only observes a non-owning pointer. Null = flag off, and
     // every hook is a single pointer test, so the default path is free.
     void set_vcache_drafter(w143a::VCacheGrammarDrafter* d) noexcept { vcache_drafter_ = d; }
+    // WAVE-145-B (default OFF): the server OWNS the CCD0 RCU repo-trie bridge; the runner only
+    // observes a non-owning pointer. Null = flag off (single pointer test on every hook).
+    void set_rcu_repo_trie(w144e::RcuRepoTrieBridge* b) noexcept { rcu_repo_trie_ = b; }
 
     struct Options {
         bool b4_allow_shared_lora = false; // W108-E (P0-3): shared-LoRA B=4 without HugePage unlock
@@ -10823,6 +10840,7 @@ public:
         int interleave_tokens = 0;
         bool interleave_adaptive = false;
         bool batch_shared_cow_prefix = false; // Wave-97 T4: B=2..4 Shared CoW Prefix Tree
+        bool batch_cow_interleave_fsm = false; // WAVE-145-B: guarded CoW-under-interleave FSM (needs batch_shared_cow_prefix)
         bool batch_hugepage_and_unlock = false; // Wave-99: shared-LoRA, per-slot grammar, spill guard
         bool b4_persistent_batch = false; // Wave-107 T1: per-slot persistent_mode in B=4
         bool b4_persistent_bmtp = false;  // Wave-108C: Batch-MTP K>=1 on persistent slots with GPU [/THINK] guard
@@ -11125,6 +11143,42 @@ public:
         return st;
     }
 
+    // WAVE-145-B: lock-free snapshot for the /api/stats "batch_cow_fsm" block.
+    batch_cow::GuardedFsmStats batch_cow_fsm_stats() const noexcept {
+        batch_cow::GuardedFsmStats st{};
+        st.enabled                = cow_fsm_active();
+        st.blocks_sealed          = cow_fsm_blocks_sealed_.load(std::memory_order_relaxed);
+        st.blocks_shared          = cow_fsm_blocks_shared_.load(std::memory_order_relaxed);
+        st.cow_splits             = cow_fsm_cow_splits_.load(std::memory_order_relaxed);
+        st.raw_blocked            = cow_fsm_raw_blocked_.load(std::memory_order_relaxed);
+        st.tokens_saved           = cow_fsm_tokens_saved_.load(std::memory_order_relaxed);
+        st.attaches               = cow_fsm_attaches_.load(std::memory_order_relaxed);
+        st.uaf_blocked            = cow_fsm_uaf_blocked_.load(std::memory_order_relaxed);
+        st.cancelled_unsealed     = cow_fsm_cancelled_unsealed_.load(std::memory_order_relaxed);
+        st.blocks_allocated       = cow_fsm_blocks_allocated_.load(std::memory_order_relaxed);
+        st.blocks_freed           = cow_fsm_blocks_freed_.load(std::memory_order_relaxed);
+        st.live_blocks            = cow_fsm_live_blocks_.load(std::memory_order_relaxed);
+        st.live_slots             = cow_fsm_live_slots_.load(std::memory_order_relaxed);
+        st.total_refcount         = cow_fsm_total_refcount_.load(std::memory_order_relaxed);
+        return st;
+    }
+
+    // WAVE-145-B: exact zero-sync host-draft fusion counters (hybrid V-Cache rows).
+    struct W145bZeroSyncStats {
+        uint64_t hybrid_armed_rows = 0;   // rows whose V-Cache (W144-B) candidate was published pre-MTP
+        uint64_t hybrid_fused_rows = 0;   // rows where the engine actually used it (v_res.trie_k > 0)
+        uint64_t steps_injected    = 0;   // zero-sync-armed steps with >= 1 published host row
+        uint64_t steps_eligible    = 0;   // MTP steps where the engine would honor a trie_fusion override
+    };
+    W145bZeroSyncStats w145b_zero_sync_stats() const noexcept {
+        W145bZeroSyncStats st{};
+        st.hybrid_armed_rows = zs_hybrid_armed_rows_.load(std::memory_order_relaxed);
+        st.hybrid_fused_rows = zs_hybrid_fused_rows_.load(std::memory_order_relaxed);
+        st.steps_injected    = zs_steps_injected_.load(std::memory_order_relaxed);
+        st.steps_eligible    = zs_steps_eligible_.load(std::memory_order_relaxed);
+        return st;
+    }
+
 private:
     static constexpr size_t kMaxPending = 32;
     using Clock = std::chrono::steady_clock;
@@ -11333,6 +11387,150 @@ private:
         cow_blocks_freed_.store(cow_tree_.blocks_freed(), std::memory_order_relaxed);
     }
 
+    // ---- WAVE-145-B (N96-H41A): guarded CoW-under-interleave FSM (runner-thread only) ----------
+    batch_cow::GuardedCowInterleaveFsm cow_fsm_{batch_cow::kDefaultBlockSize};
+    std::atomic<uint64_t> cow_fsm_blocks_sealed_{0};
+    std::atomic<uint64_t> cow_fsm_blocks_shared_{0};
+    std::atomic<uint64_t> cow_fsm_cow_splits_{0};
+    std::atomic<uint64_t> cow_fsm_raw_blocked_{0};
+    std::atomic<uint64_t> cow_fsm_tokens_saved_{0};
+    std::atomic<uint64_t> cow_fsm_attaches_{0};
+    std::atomic<uint64_t> cow_fsm_uaf_blocked_{0};
+    std::atomic<uint64_t> cow_fsm_cancelled_unsealed_{0};
+    std::atomic<uint64_t> cow_fsm_blocks_allocated_{0};
+    std::atomic<uint64_t> cow_fsm_blocks_freed_{0};
+    std::atomic<size_t>   cow_fsm_live_blocks_{0};
+    std::atomic<size_t>   cow_fsm_live_slots_{0};
+    std::atomic<size_t>   cow_fsm_total_refcount_{0};
+    // ---- WAVE-145-B: zero-sync host-draft (W144-B hybrid / W144-E RCU) fusion counters ----------
+    std::atomic<uint64_t> zs_hybrid_armed_rows_{0};
+    std::atomic<uint64_t> zs_hybrid_fused_rows_{0};
+    std::atomic<uint64_t> zs_steps_injected_{0};
+    std::atomic<uint64_t> zs_steps_eligible_{0};
+    // ---- WAVE-145-B: non-owning CCD0 RCU repo-trie bridge (server-owned) ------------------------
+    w144e::RcuRepoTrieBridge* rcu_repo_trie_ = nullptr;
+
+    // The FSM is the interleave-safe extension of the static CoW tree: both flags are required.
+    bool cow_fsm_active() const noexcept {
+        return opt_.batch_cow_interleave_fsm && opt_.batch_shared_cow_prefix;
+    }
+
+    void sync_cow_fsm_stats() noexcept {
+        const batch_cow::GuardedFsmStats st = cow_fsm_.stats();
+        cow_fsm_blocks_sealed_.store(st.blocks_sealed, std::memory_order_relaxed);
+        cow_fsm_blocks_shared_.store(st.blocks_shared, std::memory_order_relaxed);
+        cow_fsm_cow_splits_.store(st.cow_splits, std::memory_order_relaxed);
+        cow_fsm_raw_blocked_.store(st.raw_blocked, std::memory_order_relaxed);
+        cow_fsm_tokens_saved_.store(st.tokens_saved, std::memory_order_relaxed);
+        cow_fsm_attaches_.store(st.attaches, std::memory_order_relaxed);
+        cow_fsm_uaf_blocked_.store(st.uaf_blocked, std::memory_order_relaxed);
+        cow_fsm_cancelled_unsealed_.store(st.cancelled_unsealed, std::memory_order_relaxed);
+        cow_fsm_blocks_allocated_.store(st.blocks_allocated, std::memory_order_relaxed);
+        cow_fsm_blocks_freed_.store(st.blocks_freed, std::memory_order_relaxed);
+        cow_fsm_live_blocks_.store(st.live_blocks, std::memory_order_relaxed);
+        cow_fsm_live_slots_.store(st.live_slots, std::memory_order_relaxed);
+        cow_fsm_total_refcount_.store(st.total_refcount, std::memory_order_relaxed);
+    }
+
+    // Compatibility class two slots must share for a 256-tok prefix block fork to be bit-exact:
+    // LoRA cassette, effective effort, V4 skip / turbo tags, persistent mode and the decensor
+    // (think) state + ids that shape every prefill row. Any difference => independent prefill.
+    static uint64_t cow_fsm_compat_key(const ActiveSlot& s, const w124::Prefill& p) noexcept {
+        uint64_t h = 0xcbf29ce484222325ull; // FNV-1a
+        auto mix = [&](char c) noexcept {
+            h ^= static_cast<uint64_t>(static_cast<unsigned char>(c));
+            h *= 0x100000001b3ull;
+        };
+        for (char c : s.lora_adapter) mix(c);
+        mix('|');
+        for (char c : s.req.effort_plan.effective_effort) mix(c);
+        mix('|');
+        mix(p.skip ? 's' : 'S');
+        mix(p.turbo ? 't' : 'T');
+        mix((s.persistent_enabled || s.req.params.persistent_mode) ? 'p' : 'P');
+        mix(s.in_think ? 'h' : 'H');
+        h ^= static_cast<uint64_t>(s.think_open_id) * 0x9e3779b97f4a7c15ull;
+        h ^= static_cast<uint64_t>(s.think_close_id) * 0xbf58476d1ce4e5b9ull;
+        return batch_cow::splitmix64_mix(h);
+    }
+
+    // WAVE-145-B: register a fresh slot with the FSM and attach it to the longest SEALED_RO / SHARED
+    // chain of another STILL-PREFILLING slot whose cursor sits exactly on the boundary. The copy is
+    // bracketed by begin_read()/end_read() so a mid-copy cancel of the source can never free the
+    // blocks under the reader (0 UAF). Anything else falls back to independent prefill.
+    void cow_fsm_register_and_attach(int slot, ActiveSlot& s, w124::Prefill& p) {
+        const int64_t* ids = s.req.prompt.data();
+        const size_t n = static_cast<size_t>(p.total);
+        if (!cow_fsm_.register_slot(slot, ids, n, cow_fsm_compat_key(s, p),
+                                    static_cast<size_t>(std::max(0, p.aligned())))) {
+            return;
+        }
+        if constexpr (!requires(Backend& be, int a, int b, int c) { be.copy_slot_prefix_from(a, b, c); }) {
+            return;
+        } else {
+            const size_t restored = static_cast<size_t>(std::max(0, p.restored));
+            const size_t max_tokens = static_cast<size_t>(std::max(0, p.aligned()));
+            const batch_cow::AttachCandidate cand = cow_fsm_.find_attachable_prefix(slot, restored, max_tokens);
+            if (!cand.ok) {
+                sync_cow_fsm_stats();
+                return;
+            }
+            if (!cow_fsm_.begin_read(slot, cand)) {
+                sync_cow_fsm_stats();
+                return;
+            }
+            try {
+                backend_.copy_slot_prefix_from(cand.src_slot, slot, static_cast<int>(cand.tokens));
+            } catch (...) {
+                cow_fsm_.end_read(slot);
+                sync_cow_fsm_stats();
+                throw;
+            }
+            cow_fsm_.end_read(slot);
+            cow_fsm_.attach(slot, cand, restored);
+            p.cursor = static_cast<int>(cand.tokens);
+            s.cow_prefix_hit = cand.tokens;
+            s.mailbox->cached_tokens.store(cand.tokens);
+            if (s.req.live_monitor && s.req.live_turn_seq) {
+                s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, cand.tokens, 0, true);
+            }
+            sync_cow_fsm_stats();
+        }
+    }
+
+    // ---- WAVE-145-B: W143-A token publish + W144-E RCU commit (decode thread, O(1), 0 allocs) ------
+    // Identical to the legacy W143-A hook when the RCU bridge is null (single pointer test).
+    void publish_committed_token(int slot, int64_t tok) noexcept {
+        if (slot < 0 || slot >= w143a::kSlots) return;
+        if (vcache_drafter_) vcache_drafter_->publish_token(slot, tok); // W143-A
+        if (rcu_repo_trie_ && tok >= 0 && tok <= 0x7fffffff) {
+            rcu_repo_trie_->on_commit(slot, static_cast<int32_t>(tok));
+        }
+    }
+
+    // WAVE-145-B: cross-agent repo fallback / augmentation from the CCD0 RCU suffix-trie (wait-free,
+    // 0 heap allocs). Only ever EXTENDS a short draft (never truncates one) and every proposed token
+    // still goes through the unchanged exact GPU verify, so the sampled distribution is untouched.
+    void rcu_augment_draft(int slot, w143a::Draft& d, int want_k) noexcept {
+        if (!rcu_repo_trie_ || slot < 0 || slot >= w144e::kRcuBridgeSlots) return;
+        const int k_max = std::clamp(want_k, 0, w143a::kMaxDraft);
+        const int k0 = d.ready ? std::min(d.k, k_max) : 0;
+        if (k0 >= k_max) return;
+        int32_t ids[w143a::kMaxDraft] = {};
+        for (int i = 0; i < k0; ++i) ids[i] = d.ids[i];
+        const int k1 = rcu_repo_trie_->propose(slot, ids, k0, k_max);
+        if (k1 <= k0) return;
+        for (int i = k0; i < k1; ++i) d.ids[i] = ids[i];
+        d.k = k1;
+        // The W143-A K=0 gate floors confidence at min_confidence (0.60): an RCU-augmented chain
+        // may certify only at that floor; the per-slot acceptance EMA remains the real protection.
+        // Note: a drafter miss can publish ready=true, k=0, confidence=0.0f; only preserve the
+        // drafter's confidence when it actually contributed prefix tokens (k0 > 0).
+        d.confidence = std::min((d.ready && k0 > 0) ? d.confidence : 1.0f, w144e::kRcuAugmentConfidence);
+        if (!d.ready || k0 == 0) d.source = w143a::Source::Suffix;
+        d.ready = true;
+    }
+
     std::mutex stop_mtx_;
     std::thread thread_;
     bool stop_called_ = false;
@@ -11486,6 +11684,12 @@ private:
         if (opt_.batch_shared_cow_prefix) {
             cow_tree_.release_slot(slot);
             sync_cow_stats();
+        }
+        // WAVE-145-B: refcount-safe, out-of-order-safe slot release (cancels only this slot's
+        // OWNER_PREFILLING blocks; sealed shared ancestors and other sharers are untouched).
+        if (cow_fsm_active()) {
+            cow_fsm_.release_slot(slot);
+            sync_cow_fsm_stats();
         }
         ptr.reset();
         refresh_active_count();
@@ -11827,6 +12031,25 @@ private:
                     }
                 }
             }
+            // WAVE-145-B (default OFF): publish this request's repo/session prefix into the CCD0 RCU
+            // suffix-trie. A changed leading prefix bumps the file's gen_epoch (stale-filter) and the
+            // prompt tail's n-grams are handed to the background writer through the lock-free ring.
+            // Anonymous requests are namespaced by their own leading tokens (no cross-repo bumping).
+            if (rcu_repo_trie_ && slot < w144e::kRcuBridgeSlots && !s->req.prompt.empty()) {
+                const size_t n_lead = std::min<size_t>(size_t{256}, s->req.prompt.size());
+                const uint64_t prefix_key =
+                    w144e::RcuRepoTrieBridge::hash_tokens(s->req.prompt.data(), n_lead);
+                uint64_t session_key = 0;
+                if (!s->req.session_id.empty()) {
+                    session_key = static_cast<uint64_t>(std::hash<std::string>{}(s->req.session_id));
+                } else if (!s->req.client_name.empty()) {
+                    session_key = static_cast<uint64_t>(std::hash<std::string>{}(s->req.client_name)) ^
+                                  0x5bd1e9955bd1e995ull;
+                }
+                if (session_key == 0) session_key = prefix_key ^ 0x9e3779b97f4a7c15ull;
+                (void)rcu_repo_trie_->on_prompt(slot, session_key, prefix_key, s->req.prompt.data(),
+                                                s->req.prompt.size());
+            }
             if (s->req.live_monitor && s->req.live_turn_seq > 0) {
                 s->req.live_monitor->assign_slot(s->req.live_turn_seq, slot, /*mark_prefill=*/false);
             }
@@ -11977,7 +12200,23 @@ private:
     }
 
     bool process_one_prefill() {
-        const int slot = scheduler_.next_prefill_slot();
+        int slot = -1;
+        if (cow_fsm_active()) {
+            // WAVE-145-B: let unregistered prefilling siblings register and try an exact-cursor
+            // attach at the first sealed boundary before SRPT drives the shortest slot to Decoding.
+            int best_rem = std::numeric_limits<int>::max();
+            for (int i = 0; i < opt_.max_slots; ++i) {
+                if (scheduler_.slot_phase(i) != HeteroBatchScheduler::Phase::Prefilling) continue;
+                const auto& cand = active_[static_cast<size_t>(i)];
+                if (!cand || cand->prefill.total != 0) continue;
+                const int rem = scheduler_.remaining_prefill(i);
+                if (rem > 0 && rem < best_rem) {
+                    best_rem = rem;
+                    slot = i;
+                }
+            }
+        }
+        if (slot < 0) slot = scheduler_.next_prefill_slot();
         if (slot < 0) return false;
         auto& ptr = active_[static_cast<size_t>(slot)];
         if (!ptr) {
@@ -12036,6 +12275,10 @@ private:
                                     s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, p.restored, 0, true);
                             }
                         }
+                        // WAVE-145-B (N96-H41A, default OFF): register with the guarded CoW FSM and
+                        // attach to the longest SEALED_RO / SHARED chain of a still-prefilling sibling
+                        // whose cursor sits exactly on the boundary (bit-exact fork, 0 RAW / 0 UAF).
+                        if (cow_fsm_active()) cow_fsm_register_and_attach(slot, s, p);
                     }
                     const int budget = w124::interleave_budget(opt_.interleave_adaptive,
                         opt_.interleave_tokens && !scheduler_.decoding_slots().empty(), opt_.interleave_tokens);
@@ -12043,7 +12286,20 @@ private:
                     const int before = p.cursor;
                     const auto result = w124::advance(p, slice, budget,
                         [&] { return stop_.load() || s.mailbox->abort_requested() || s.mailbox->stop_requested(); },
-                        [&](int start, int end) { backend_.prefill_slot_range(slot, ids, start, end, &p); },
+                        [&](int start, int end) {
+                            // WAVE-145-B: every slice is bracketed so blocks become SEALED_RO only after
+                            // the backend covered the FULL 256-tok block (I2); an exception mid-slice
+                            // drops this slot's unsealed blocks only (I4) before the slot is finalized.
+                            const bool fsm = cow_fsm_active();
+                            if (fsm) cow_fsm_.on_slice_begin(slot, static_cast<size_t>(start), static_cast<size_t>(end));
+                            try {
+                                backend_.prefill_slot_range(slot, ids, start, end, &p);
+                            } catch (...) {
+                                if (fsm) { cow_fsm_.on_slice_abort(slot); sync_cow_fsm_stats(); }
+                                throw;
+                            }
+                            if (fsm) { cow_fsm_.on_slice_end(slot, static_cast<size_t>(end)); sync_cow_fsm_stats(); }
+                        },
                         [&] {
                             if (cache)
                                 backend_.checkpoint_slot_prefix(slot, ids, p.aligned(), p.restored,
@@ -12105,6 +12361,12 @@ private:
         }
         scheduler_.complete_prefill(slot);
         scheduler_.mark_decoding(slot);
+        // WAVE-145-B: the slot's live GDP-H3 state now advances with decode -> no longer an attach
+        // source (its sealed blocks stay alive as shared ancestors until finalize_slot()).
+        if (cow_fsm_active()) {
+            cow_fsm_.on_prefill_complete(slot);
+            sync_cow_fsm_stats();
+        }
         return true;
     }
 
@@ -12624,7 +12886,7 @@ private:
                                   std::shared_ptr<const TokenLogprobEntry> lp = {}) {
         if (s.splice) s.splice->append(tok);
         if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
-        if (vcache_drafter_ && slot < w143a::kSlots) vcache_drafter_->publish_token(slot, tok); // W143-A
+        publish_committed_token(slot, tok); // W143-A + WAVE-145-B RCU commit (O(1), 0 allocs)
         const int queued_now = static_cast<int>(s.pending_out_q.size()) + (s.has_deferred ? 1 : 0);
         const bool fin_after = (s.emitted + queued_now + 1 >= s.max_new);
         if (s.pending_out_q.empty() && !s.has_deferred && s.mailbox->try_push(tok, lp)) {
@@ -13258,6 +13520,14 @@ private:
                 bool w144b_vc_filled[NemoChonkEngine::MAX_BATCH_SLOTS] = {};  // slot filled by V-Cache
                 bool w137b_trie_armed = false;      // Wave-137-B: hoisted for post-verify zero-sync trie telemetry
                 bool w137b_backoff_pending[NemoChonkEngine::MAX_BATCH_SLOTS] = {};
+                // WAVE-145-B: hoisted for post-verify attribution of zero-sync host-draft fusions.
+                bool w145b_zs_splice8 = false; // backend carries trie_fusion in the 8-arg splice override
+                bool w145b_zs_trie = false;    // backend carries trie_fusion in publish_b4_zero_sync_trie_override
+                bool w145b_hybrid_on = false;  // W144-B hybrid drafter active for this batch
+                bool w145b_rcu_on = false;     // W144-E RCU repo-trie bridge active for this batch
+                bool w145b_row_host[NemoChonkEngine::MAX_BATCH_SLOTS] = {};   // row carries a V-Cache/RCU candidate
+                int  w145b_row_base_k[NemoChonkEngine::MAX_BATCH_SLOTS] = {};  // drafter tokens (front) in the candidate
+                int  w145b_row_rcu_k[NemoChonkEngine::MAX_BATCH_SLOTS] = {};   // RCU-contributed tokens (tail) in the candidate
                 try {
                     auto guard_close = [&](const ActiveSlot& s) {
                         const bool persistent = s.persistent_enabled && s.bmtp_live && slot_bmtp_allowed(s) &&
@@ -13307,6 +13577,124 @@ private:
                             w137b_trie_k_arr[b] = static_cast<int32_t>(k_ok);
                         }
                     };
+
+                    // WAVE-145-B: hoist the W144-B hybrid-fill + W144-E RCU repo-trie candidates into the
+                    // pre-MTP W137-B zero-sync override channel. The engine merges them on device with the
+                    // SAME decide_trie_fusion cascade (SpecSplice > trie front [mtp_prob_max gate] >
+                    // FastMTP), so both fire on 100% of Zero-Sync steps with 0 engine changes and
+                    // 0 extra HIP graph keys. Published ONLY when the engine is guaranteed to honor a
+                    // trie_fusion override (live phase on AND (SpecSplice K4 on OR trie-fusion flag on));
+                    // otherwise nothing is published and the legacy host path below is the only consumer.
+                    if constexpr (requires { backend_.splice_engine().w135c_b4_zero_sync_live_phase_telemetry(); }) {
+                        const auto w145c_t = backend_.splice_engine().w135c_b4_zero_sync_live_phase_telemetry();
+                        if constexpr (requires(Backend& be, const int32_t* s, int n, float p, const int32_t* k,
+                                               const int32_t (*ids)[4]) {
+                                              be.splice_engine().publish_b4_zero_sync_trie_override(s, n, p, k, ids);
+                                          }) {
+                            w145b_zs_trie = w145c_t.enabled && w145c_t.dv_trie_fusion_enabled;
+                        }
+                        if constexpr (requires(Backend& be, const int32_t* s, int n, int bud, bool keep,
+                                               NemoChonkEngine::BatchMtpDraftResult sf, bool tf, float p,
+                                               const int32_t* k, const int32_t (*ids)[4]) {
+                                              be.splice_engine().publish_b4_zero_sync_splice_override(
+                                                  s, n, bud, keep, sf, tf, p, k, ids);
+                                          }) {
+                            w145b_zs_splice8 = w145c_t.enabled && b4_splice::enabled();
+                        }
+                    }
+                    w145b_hybrid_on = vcache_drafter_ && vcache_drafter_->hybrid_enabled() && B <= w143a::kSlots;
+                    w145b_rcu_on = (rcu_repo_trie_ != nullptr) && B <= w143a::kSlots;
+                    auto w145b_inject_host_drafts = [&](bool allowed) {
+                        if (!allowed) return;
+                        zs_steps_eligible_.fetch_add(1u, std::memory_order_relaxed);
+                        if (!(w145b_hybrid_on || w145b_rcu_on)) return;
+                        w143a::VCacheGrammarDrafter::HybridPlan w145b_plan{};
+                        w143a::DraftDomain w145b_dom[w143a::kSlots] = {};
+                        if (w145b_hybrid_on) {
+                            for (int b = 0; b < B; ++b) {
+                                const ActiveSlot& s = *active_[dec[b]];
+                                w145b_dom[b] = w144b::derive_domain(
+                                    s.lora_adapter, s.grammar_hooks.active() || s.req.has_tools);
+                            }
+                            // The MTP shape is unknown before draft_mtp_batch: the per-slot want_k ceiling is
+                            // the shape proxy; the device fusion then takes min(trie_k, k_mtp) tokens, so
+                            // draft_k (and the graph key) never change.
+                            w145b_plan = vcache_drafter_->evaluate_hybrid_fill(B, slot_max_k.data(), dec.data(), w145b_dom);
+                        }
+                        int armed_rows = 0, hybrid_rows = 0, rcu_rows = 0;
+                        for (int b = 0; b < B; ++b) {
+                            if (splice.suffix.draft_k[b] != 0) continue; // SpecSplice owns the row
+                            ActiveSlot& s = *active_[dec[b]];
+                            if (!s.force_toks.empty()) continue;
+                            const int limit = std::clamp(slot_max_k[b], 0, w143a::kMaxDraft);
+                            if (limit < 1) continue;
+                            int32_t ids[w143a::kMaxDraft] = {};
+                            int k = 0;
+                            if (vcache_drafter_) {
+                                const w143a::Draft d = vcache_drafter_->read_draft(dec[b]);
+                                k = d.ready ? std::min(d.k, limit) : 0;
+                                for (int j = 0; j < k; ++j) ids[j] = d.ids[j];
+                            }
+                            const int base_k = k;
+                            int rcu_k = 0;
+                            if (rcu_repo_trie_) {
+                                const int k2 = rcu_repo_trie_->propose(dec[b], ids, k, limit);
+                                rcu_k = std::max(0, k2 - k);
+                                k = k2;
+                            }
+                            if (k < 1) continue;
+                            if (w145b_hybrid_on && !w145b_plan.use_vc[b]) {
+                                // Respect the hybrid verdict on a pure-drafter draft. When only the RCU trie
+                                // supplies the host draft (drafter empty -> plan reason "coverage"), re-run the
+                                // SAME pure policy on the augmented candidate (kmax_ok latch approximated
+                                // conservatively) so the V-Cache acceptance EMAs still arbitrate.
+                                if (!(rcu_k > 0 && base_k == 0)) continue;
+                                const w143a::VCacheGrammarDrafter::HybridSlotState st = vcache_drafter_->hybrid_state(dec[b]);
+                                w144b::HybridConfig hc = vcache_drafter_->hybrid_config();
+                                hc.enabled = true;
+                                w144b::HybridSlotInput in{};
+                                in.p_vc = st.p_vc;
+                                in.p_mtp = st.p_mtp;
+                                in.n_vc = st.n_vc;
+                                in.n_mtp = st.n_mtp;
+                                in.vc_k = k;
+                                in.mtp_k = limit;
+                                in.consec_vc = st.consec_vc;
+                                in.since_vc = st.since_vc;
+                                in.kmax_ok = st.p_vc >= w144b::kStkcaEnter;
+                                const w144b::HybridDecision hd = w144b::decide_hybrid_fill(hc, in, w145b_dom[b]);
+                                if (!hd.use_vc) {
+                                    if (std::strcmp(hd.reason, "mtp_wins") == 0) {
+                                        w143a::telemetry().hybrid_mtp_wins.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                    continue;
+                                }
+                                if (std::strcmp(hd.reason, "vc_probe") == 0) {
+                                    w143a::telemetry().hybrid_probes.fetch_add(1, std::memory_order_relaxed);
+                                } else {
+                                    w143a::telemetry().hybrid_vc_wins.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                            const int k_ok = apply_speculative_phase_barrier(
+                                ids, k, s.think_open_id, s.think_close_id, s.eos_id,
+                                [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); });
+                            if (k_ok < 1) continue;
+                            for (int j = 0; j < k_ok; ++j) w137b_trie_ids_arr[b][j] = ids[j];
+                            w137b_trie_k_arr[b] = static_cast<int32_t>(k_ok);
+                            w145b_row_host[b] = true;
+                            w145b_row_base_k[b] = std::min(base_k, k_ok);
+                            w145b_row_rcu_k[b] = std::max(0, std::min(rcu_k, k_ok - base_k));
+                            w137b_trie_armed = true;
+                            ++armed_rows;
+                            if (w145b_hybrid_on) ++hybrid_rows;
+                            if (w145b_row_rcu_k[b] > 0) ++rcu_rows;
+                        }
+                        if (armed_rows > 0) {
+                            zs_steps_injected_.fetch_add(1u, std::memory_order_relaxed);
+                            zs_hybrid_armed_rows_.fetch_add(static_cast<uint64_t>(hybrid_rows), std::memory_order_relaxed);
+                            if (rcu_repo_trie_) rcu_repo_trie_->note_zs_armed(rcu_rows);
+                        }
+                    };
                     if constexpr (requires { backend_.splice_engine(); }) {
                         if (b4_splice::enabled()) {
                             auto& eng = backend_.splice_engine();
@@ -13326,6 +13714,9 @@ private:
                                 }
                                 // W137-B: pre-draft SymbolTrie lookup (right next to splice lookup, before mtp()).
                                 w137b_compute_trie();
+                                // WAVE-145-B: V-Cache (W144-B) + RCU repo-trie (W144-E) candidates ride the
+                                // same published override (priority over the SymbolTrie candidate per row).
+                                w145b_inject_host_drafts(w145b_zs_splice8);
                             }
                             // Wave-136-B Lever 1 (default OFF): skip MTP entirely when all drafting slots
                             // have SpecSplice hits (>=2, matching select() skip threshold) and SpecDepth
@@ -13438,6 +13829,9 @@ private:
                                     w144b_domain[b] = w144b::derive_domain(s.lora_adapter, w144b_json);
                                     w143a_want[b] = slot_max_k[static_cast<size_t>(b)];
                                     w143a_drafts[b] = vcache_drafter_->read_draft(slot);
+                                    // WAVE-145-B (default OFF): cross-agent repo fallback / augmentation from the
+                                    // CCD0 RCU suffix-trie; only extends a SHORT draft, exact GPU-verified (TVD=0).
+                                    if (rcu_repo_trie_) rcu_augment_draft(slot, w143a_drafts[b], w143a_want[b]);
                                 }
                                 const auto w143a_k0 = vcache_drafter_->evaluate_k0(
                                     B, w143a_want, w143a_drafts, budget, w143a_slot, w144b_domain);
@@ -13501,19 +13895,65 @@ private:
                         } else {
                             // W137-B: no SpecSplice path, but zero-sync trie fusion may still be armed.
                             w137b_compute_trie();
-                            if (w137b_trie_armed) {
-                                auto& eng = backend_.splice_engine();
-                                if constexpr (requires {
-                                                  eng.publish_b4_zero_sync_trie_override(
-                                                      slot_ids.data(), B, w137b_mtp_prob_max,
-                                                      w137b_trie_k_arr, w137b_trie_ids_arr);
-                                              }) {
-                                    eng.publish_b4_zero_sync_trie_override(
-                                        slot_ids.data(), B, w137b_mtp_prob_max,
-                                        w137b_trie_k_arr, w137b_trie_ids_arr);
+                            // WAVE-145-B: certified K=0 host path (W143-A + RCU augmentation) also runs when
+                            // SpecSplice K4 is off (same fail-closed gate, TVD=0 exact verify).
+                            NemoChonkEngine::BatchMtpDraftResult w143a_prefill{};
+                            if (vcache_drafter_ && vcache_drafter_->k0_enabled() && B <= w143a::kSlots) {
+                                int w143a_slot[w143a::kSlots] = {};
+                                w143a::DraftDomain w144b_domain[w143a::kSlots] = {};
+                                int w143a_want[w143a::kSlots] = {};
+                                w143a::Draft w143a_drafts[w143a::kSlots];
+                                int w143a_budget = 0;
+                                // Clamp per-slot K=0 target to the Elastic-12 ceiling (B + sum(k) <= 12) so
+                                // B=3 (k<=3) and B=4 (k<=2) can certify instead of tripping elastic12_ceiling.
+                                const int w143a_cap_k = std::min(w143a::kMaxDraft, std::max(0, (w143a::kSpecMCeiling - B) / B));
+                                for (int b = 0; b < B; ++b) {
+                                    const int slot = dec[b];
+                                    const ActiveSlot& s = *active_[slot];
+                                    const bool w144b_json = s.grammar_hooks.active() || s.req.has_tools;
+                                    w143a_slot[b] = slot;
+                                    w144b_domain[b] = w144b::derive_domain(s.lora_adapter, w144b_json);
+                                    w143a_want[b] = std::min(static_cast<int>(slot_max_k[static_cast<size_t>(b)]), w143a_cap_k);
+                                    w143a_budget += w143a_want[b];
+                                    w143a_drafts[b] = vcache_drafter_->read_draft(slot);
+                                    if (rcu_repo_trie_) rcu_augment_draft(slot, w143a_drafts[b], w143a_want[b]);
+                                }
+                                const auto w143a_k0 = vcache_drafter_->evaluate_k0(
+                                    B, w143a_want, w143a_drafts, w143a_budget, w143a_slot, w144b_domain);
+                                if (w143a_k0.skip) {
+                                    w143a_k0_skip = true;
+                                    for (int b = 0; b < B; ++b) {
+                                        w143a_prefill.draft_k[b] = w143a_k0.k[b];
+                                        for (int j = 0; j < w143a_k0.k[b] && j < 4; ++j) {
+                                            w143a_prefill.draft_ids[b][j] = w143a_drafts[b].ids[j];
+                                        }
+                                    }
                                 }
                             }
-                            draft_res = mtp();
+                            if (w143a_k0_skip) {
+                                auto& eng = backend_.splice_engine();
+                                if constexpr (requires(decltype(eng)& e, int sl) { e.clear_spliced_draft_prob(sl); }) {
+                                    for (int b = 0; b < B; ++b) eng.clear_spliced_draft_prob(dec[b]);
+                                }
+                                draft_res = w143a_prefill;
+                            } else {
+                                // WAVE-145-B: V-Cache (W144-B) + RCU repo-trie (W144-E) candidates ride the
+                                // same published trie override (priority over the SymbolTrie candidate per row).
+                                w145b_inject_host_drafts(w145b_zs_trie);
+                                if (w137b_trie_armed) {
+                                    auto& eng = backend_.splice_engine();
+                                    if constexpr (requires {
+                                                      eng.publish_b4_zero_sync_trie_override(
+                                                          slot_ids.data(), B, w137b_mtp_prob_max,
+                                                          w137b_trie_k_arr, w137b_trie_ids_arr);
+                                                  }) {
+                                        eng.publish_b4_zero_sync_trie_override(
+                                            slot_ids.data(), B, w137b_mtp_prob_max,
+                                            w137b_trie_k_arr, w137b_trie_ids_arr);
+                                    }
+                                }
+                                draft_res = mtp();
+                            }
                         }
                     } else {
                         // No splice_engine backend; zero-sync trie fusion unavailable.
@@ -13702,7 +14142,9 @@ private:
                         if (v_res.trie_mtp_highconf_skip[b]) {
                             w134e::threeway_telemetry().mtp_highconf_skips.fetch_add(1, std::memory_order_relaxed);
                         }
-                        if (v_res.trie_k[b] > 0) {
+                        // WAVE-145-B: a row that carries a V-Cache / RCU host candidate was NOT filled by the
+                        // SymbolTrie: keep its W134-E telemetry + W135-D backoff EMA out of that row.
+                        if (v_res.trie_k[b] > 0 && !w145b_row_host[b]) {
                             const int drafted_t = static_cast<int>(v_res.trie_k[b]);
                             const int accepted_t = std::clamp(v_res.n_accepted[b], 0, drafted_t);
                             auto& tel = w134e::threeway_telemetry();
@@ -13728,6 +14170,30 @@ private:
                             }
                         }
                     }
+                    // WAVE-145-B: exact attribution of the zero-sync host (V-Cache / RCU) fusions. The
+                    // engine reports trie_k[b] = host tokens it actually placed at the draft front; the
+                    // candidate was [drafter base_k tokens][RCU tokens], so only the tail beyond base_k is
+                    // credited to the RCU trie (its own W135-D-style acceptance EMA / backoff).
+                    bool w145b_host_fused = false;
+                    if (draft_res.zero_sync && w145b_row_host[b]) {
+                        const int used = std::max(0, static_cast<int>(v_res.trie_k[b]));
+                        if (used > 0) {
+                            w145b_host_fused = true;
+                            w144b_vc_filled[static_cast<size_t>(b)] = true;
+                            const bool row_is_hybrid = w145b_hybrid_on && (!rcu_repo_trie_ || w145b_row_base_k[b] > 0);
+                            if (row_is_hybrid) zs_hybrid_fused_rows_.fetch_add(1u, std::memory_order_relaxed);
+                            if (rcu_repo_trie_ && w145b_row_rcu_k[b] > 0) {
+                                if (!row_is_hybrid) rcu_repo_trie_->note_zs_fused(1);
+                                const int rcu_used =
+                                    std::clamp(used - w145b_row_base_k[b], 0, w145b_row_rcu_k[b]);
+                                if (rcu_used > 0) {
+                                    const int rcu_acc = std::clamp(
+                                        v_res.n_accepted[b] - w145b_row_base_k[b], 0, rcu_used);
+                                    rcu_repo_trie_->note_verify(slot, rcu_used, rcu_acc);
+                                }
+                            }
+                        }
+                    }
                     const int dk_r = std::max(0, draft_res.zero_sync ? v_res.draft_k[b] : draft_res.draft_k[b]); // W134-C: real n_emit from the Verify sync
                     // Wave-143-A: per-slot online acceptance EMA + certified-K=0 self-protection.
                     // This is the ONLY accountant: a rejection drops the slot back to K>=2 on the
@@ -13737,10 +14203,17 @@ private:
                         // Wave-144-B: feed the two hybrid acceptance EMAs (p_vc / p_mtp) from the
                         // source that actually filled this slot. Only steps whose slots are all
                         // VC-or-MTP are attributable (skipped on splice/trie full-cover steps).
-                        if (vcache_drafter_->hybrid_enabled() && w144b_hybrid_attr) {
+                        // WAVE-145-B: on zero-sync steps the host fill never ran (w144b_hybrid_attr stays
+                        // false), so attribute HERE from the real verify counts whenever the zero-sync host
+                        // channel is active: pure-MTP and host-filled rows are attributable, splice-merged
+                        // and SymbolTrie-fused rows are not (same rule as the legacy host path).
+                        const bool w145b_attr = draft_res.zero_sync && (w145b_zs_splice8 || w145b_zs_trie) &&
+                                                v_res.splice_k[b] < 2 &&
+                                                (w145b_row_host[b] || v_res.trie_k[b] == 0);
+                        if (vcache_drafter_->hybrid_enabled() && (w144b_hybrid_attr || w145b_attr)) {
                             vcache_drafter_->note_hybrid_verify(
                                 slot, dk_r, v_res.n_accepted[b],
-                                w144b_vc_filled[static_cast<size_t>(b)] || w143a_k0_skip);
+                                w144b_vc_filled[static_cast<size_t>(b)] || w143a_k0_skip || w145b_host_fused);
                         }
                     }
                     if (slot_max_k[static_cast<size_t>(b)] > 0) {
@@ -13785,7 +14258,7 @@ private:
                         s.pending_input = tok;
                         if (s.splice) s.splice->append(tok);
                         if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
-                        if (vcache_drafter_ && slot < w143a::kSlots) vcache_drafter_->publish_token(slot, tok); // W143-A
+                        publish_committed_token(slot, tok); // W143-A + WAVE-145-B RCU commit
                         s.just_closed_think = is_forced && tok == s.think_close_id;
                         if (!is_forced && tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         if (s.mailbox->try_push(tok, {})) {
@@ -13836,7 +14309,7 @@ private:
                         s.pending_input = tok;
                         if (s.splice) s.splice->append(tok);
                         if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
-                        if (vcache_drafter_ && slot < w143a::kSlots) vcache_drafter_->publish_token(slot, tok); // W143-A
+                        publish_committed_token(slot, tok); // W143-A + WAVE-145-B RCU commit
                         if (tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         const bool prev_in_think = s.in_think;
                         const bool suppressed_close = observe_slot_think_token(s, tok, /*is_forced=*/false);
@@ -14085,7 +14558,7 @@ private:
             s.pending_input = tok;
             if (s.splice) s.splice->append(tok);
             if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
-            if (vcache_drafter_ && slot < w143a::kSlots) vcache_drafter_->publish_token(slot, tok); // W143-A
+            publish_committed_token(slot, tok); // W143-A + WAVE-145-B RCU commit
             if (!is_forced_tok && tok >= 0 && tok < V) {
                 s.pen_counts[static_cast<int32_t>(tok)] += 1;
             }
@@ -14179,6 +14652,10 @@ private:
             cow_tree_.clear();
             sync_cow_stats();
         }
+        if (cow_fsm_active()) { // WAVE-145-B
+            cow_fsm_.clear();
+            sync_cow_fsm_stats();
+        }
         refresh_active_count();
         if (!requeue.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
@@ -14203,6 +14680,10 @@ private:
         if (opt_.batch_shared_cow_prefix) {
             cow_tree_.clear();
             sync_cow_stats();
+        }
+        if (cow_fsm_active()) { // WAVE-145-B
+            cow_fsm_.clear();
+            sync_cow_fsm_stats();
         }
         refresh_active_count();
         std::lock_guard<std::mutex> lk(mu_);
@@ -14344,7 +14825,11 @@ private:
                 if (stop_.load(std::memory_order_acquire)) break;
                 // W110-C / W112-A: mixed resident cohorts disable shared-prefix CoW ONLY when
                 // prefilling slots actually use divergent adapters (homogeneous cohorts keep CoW!).
-                // A CoW plan owns whole ranges and cannot resume a partially filled slot.
+                // A CoW plan owns whole ranges and cannot resume a partially filled slot, so the
+                // static planner stays vetoed under interleave / superbatch. WAVE-145-B (N96-H41A):
+                // with NEFON_BATCH_COW_INTERLEAVE_FSM=1 the guarded 4-state FSM inside
+                // process_one_prefill() provides the interleave-safe sharing instead (attach only to
+                // SEALED_RO / SHARED blocks of a still-prefilling slot at its exact cursor).
                 if (!opt_.interleave_tokens && !opt_.prefill_superbatch && opt_.batch_shared_cow_prefix &&
                     (!opt_.mixed_resident_lora || prefilling_slots_homogeneous_lora())) {
                     while (!stop_.load(std::memory_order_acquire) && process_prefill_batch_cow()) {
@@ -14746,6 +15231,13 @@ private:
     std::once_flag vcache_arm_once_;
     std::unique_ptr<w143a::VCacheGrammarDrafter> vcache_drafter_;
     void vcache_drafter_arm();
+    // WAVE-145-B (default OFF): CCD0 EPOCH_TAGGED_RCU shared repo suffix-trie bridge, armed once
+    // under the same call_once as the drafter. Fail-closed: never armed unless the exact 96 MiB L3
+    // budget planner accepts the 48 MiB DELTA_10% request. The runner holds a non-owning pointer.
+    std::unique_ptr<w144e::RcuRepoTrieBridge> rcu_repo_trie_;
+    void rcu_repo_trie_arm();
+    const bool b4_vcache_shared_rcu_trie_enabled_{parse_b4_vcache_shared_rcu_trie_env()};
+    const bool batch_cow_interleave_fsm_enabled_{parse_batch_cow_interleave_fsm_env()};
     std::once_flag bp3_lut_once_;
     std::shared_ptr<const std::array<std::uint16_t, ::nefon::bp3::kVocabSize>> bp3_lut_;
     std::once_flag nowait_tokens_once_;

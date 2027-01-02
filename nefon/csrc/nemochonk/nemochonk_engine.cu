@@ -5205,13 +5205,20 @@ void NemoChonkEngine::destroy_batch_graphs() {
     destroy_segb4_graphs();
     for (int b = 0; b <= MAX_BATCH_SLOTS; ++b) {
         for (int s = 0; s < BATCH_GRAPH_CACHE_SLOTS; ++s) {
-            if (preserve_spilled && batch_graph_cache_[b][s].exec && batch_graph_cache_[b][s].w123.tier_spilled) {
+            auto& slot = batch_graph_cache_[b][s];
+            // Wave-145-A: a zero-exec slot (session, no exec) is live too; preserve it exactly like a spilled exec.
+            if (preserve_spilled && slot.is_live() && slot.w123.tier_spilled) {
                 continue;
             }
-            if (batch_graph_cache_[b][s].exec) {
-                (void)cudaGraphExecDestroy(batch_graph_cache_[b][s].exec);
+            if (slot.is_zero_exec()) {
+                b4_aql2_zero_exec_evictions_.fetch_add(1, std::memory_order_relaxed); // W140-C heal / invalidation
+                if (b4_graph_global_cap_ > 0) b4_spill_graph_global_evictions_.fetch_add(1, std::memory_order_relaxed);
             }
-            batch_graph_cache_[b][s] = {};
+            if (slot.exec) {
+                (void)cudaGraphExecDestroy(slot.exec);
+            }
+            // Resets the AQL session with the entry (its queue/signal/kernarg slab are released by ~AqlReplaySession).
+            slot = {};
         }
     }
     if (!preserve_spilled) {
@@ -10875,6 +10882,32 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     b4_spill_graph_global_evictions_ = 0;
     b4_spill_graph_key_pkt_collapsed_ = 0;
     b4_graph_key_churn_.reset();
+    // Wave-145-A Pillar 1 (NEFON_B4_AQL2_ZERO_EXEC_LIVE, default OFF): live zero-hipGraphExec B=4 AQL-2 wiring.
+    // Engages only on the B=4 BatchDecode AQL path, so it requires NEFON_AQL_REPLAY>0 + NEFON_AQL_BATCH_DECODE=1,
+    // and the W143-E policy (Wave-85 fast preset: VRAM kernargs, fence_opt>=2, shared queue pool) validates at
+    // capture time; any miss fails closed to the legacy cudaGraphInstantiate path. OFF => bit-identical.
+    b4_aql2_zero_exec_live_enabled_ = resolve_bool_env("NEFON_B4_AQL2_ZERO_EXEC_LIVE", false);
+    b4_aql2_ring_size_ = static_cast<uint32_t>(std::max(0, resolve_int_env("NEFON_B4_AQL2_RING_SIZE",
+                                                                           static_cast<int>(hf::nemochonk::w143e::kDefaultB4RingSize))));
+    if (b4_aql2_zero_exec_live_enabled_ && (aql_.mode == aql_wire::AqlReplayMode::Off || !aql_.batch_decode)) {
+        std::fprintf(stderr, "[nemochonk][aql2-zero-exec] NEFON_B4_AQL2_ZERO_EXEC_LIVE=1 needs NEFON_AQL_REPLAY>0 and "
+                             "NEFON_AQL_BATCH_DECODE=1; staying on legacy hipGraphExec_t\n");
+        std::fflush(stderr);
+    }
+    b4_aql2_zero_exec_captures_ = 0;
+    b4_aql2_zero_exec_replays_ = 0;
+    b4_aql2_zero_exec_fallbacks_ = 0;
+    b4_aql2_zero_exec_instantiates_skipped_ = 0;
+    b4_aql2_zero_exec_reject_reason_ = 0;
+    b4_aql2_zero_exec_evictions_ = 0;
+    // Wave-145-A Pillar 2 (NEFON_B4_ELASTIC12_CANONICAL_SORT, default OFF): k_min=1 fairness floor on the live
+    // allocate_elastic12 plan + fail-closed canonical graph-key gate (see w142a::canonical_sort_gate [C] audit).
+    b4_elastic12_canonical_sort_enabled_ = resolve_bool_env(hf::nemochonk::w144b::kEnvElastic12CanonicalSort, false);
+    b4_elastic12_kmin1_enforced_ = 0;
+    b4_elastic12_canonical_collapses_ = 0;
+    b4_elastic12_canonical_keys_observed_ = 0;
+    b4_elastic12_canonical_last_verdict_ = 0;
+    b4_elastic12_canonical_keys_.reset();
     const int graph_cache_cap = resolve_int_env("NEFON_B4_GRAPH_CACHE_CAP", 0);
     const int verify_slots = graph_cache_cap > 0
         ? hf::nemochonk::w131b::graph_cache_slots(graph_cache_cap)
@@ -22214,7 +22247,7 @@ void NemoChonkEngine::forward_batch_decode(
         const int b_cap = use_graph_cache_ ? BATCH_GRAPH_CACHE_SLOTS : 1;
         for (int s = 0; s < b_cap; ++s) {
             auto& e = batch_graph_cache_[B][s];
-            if (e.exec && e.regime == b_regime &&
+            if (e.is_live() && e.regime == b_regime && // Wave-145-A: zero-exec slots are live with exec == nullptr
                 e.prefix_k == batch_prefix_k &&
                 e.max_suf_append == batch_max_suf_append &&
                 e.lora_variant == cur_lora_var &&
@@ -22239,12 +22272,13 @@ void NemoChonkEngine::forward_batch_decode(
             uint64_t oldest = UINT64_MAX;
             for (int s = 0; s < b_cap; ++s) {
                 auto& e = batch_graph_cache_[B][s];
-                if (!e.exec) { pick = s; break; }
+                if (!e.is_live()) { pick = s; break; } // Wave-145-A: a zero-exec slot is occupied (session, no exec)
                 if (e.last_use < oldest) { oldest = e.last_use; pick = s; }
             }
             b_entry = &batch_graph_cache_[B][pick];
-            if (b_entry->exec) {
-                (void)cudaGraphExecDestroy(b_entry->exec);
+            if (b_entry->is_live()) {
+                if (b_entry->is_zero_exec()) b4_aql2_zero_exec_evictions_.fetch_add(1, std::memory_order_relaxed); // Wave-145-A
+                if (b_entry->exec) (void)cudaGraphExecDestroy(b_entry->exec);
                 *b_entry = {};
             }
             cudaGraph_t g = nullptr;
@@ -22255,8 +22289,53 @@ void NemoChonkEngine::forward_batch_decode(
             const hf::any_order::Scope any_order_scope(stream_, aql_sess ? &aql_plan : nullptr, aql_snap); // native-linux pack / A
             run_batch_trunk_and_head(/*dev_emb=*/true);
             HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
-            HF_CUDA_CHECK(cudaGraphInstantiate(&b_entry->exec, g, nullptr, nullptr, 0));
-            aql_end_capture(aql_wire::Kind::BatchDecode, B, std::move(aql_sess), aql_plan, b_entry->aql);
+            // Wave-145-A (W143-E zero-hipGraphExec): with NEFON_B4_AQL2_ZERO_EXEC_LIVE=1 a pure-kernel plan whose
+            // AQL session builds cleanly skips cudaGraphInstantiate entirely (0 B hipGraphExec_t VRAM) and destroys
+            // g at once. Fail closed on ANY doubt -> the legacy instantiate + dual-retained session path, which is
+            // bit-identical to before: flag off, no session, plan not pure-kernel (Memset/Memcpy/unknown kernel/
+            // unpacked kernarg), W143-E policy invalid (Wave-85 fast preset mandatory), or build failure.
+            bool zx_skip_instantiate = false;
+            if (b4_aql2_zero_exec_live_enabled_ && aql_sess) {
+                hf::nemochonk::w143e::PlanFacts facts{};
+                facts.valid = aql_plan.valid;
+                facts.all_kernargs_packed = aql_plan.all_kernargs_packed;
+                facts.has_unknown_kernels = aql_plan.has_unknown_kernels;
+                for (const auto& n : aql_plan.nodes) {
+                    if (n.kind == hf::any_order::ExportedGraphNode::Kind::Kernel) ++facts.kernel_nodes;
+                    else ++facts.non_kernel_nodes;
+                }
+                const hf::nemochonk::w143e::PlanVerdict verdict =
+                    hf::nemochonk::w143e::validate_plan_for_zero_exec(facts);
+                hf::nemochonk::w143e::B4Aql2ReplayPolicy policy{};
+                policy.zero_exec_enabled = true;
+                policy.ring_size = b4_aql2_ring_size_;
+                policy.retention_mode = hf::nemochonk::w143e::B4ReplayRetentionMode::ZeroExec;
+                policy.vram_kernargs = aql_.vram_kernargs;
+                policy.fence_opt = aql_.fence_opt;
+                policy.shared_queue_pool = aql_.shared_queue_pool;
+                const hf::nemochonk::w143e::PolicyValidation pv =
+                    hf::nemochonk::w143e::validate_b4_aql2_policy(policy);
+                if (verdict.ok && pv.ok) {
+                    // Build the session BEFORE deciding on the instantiate; the plan, not g, is the input.
+                    const bool built_ok = aql_end_capture(
+                        aql_wire::Kind::BatchDecode, B, std::move(aql_sess), aql_plan, b_entry->aql);
+                    zx_skip_instantiate = hf::nemochonk::w143e::should_skip_instantiate(policy, verdict, built_ok);
+                    if (!zx_skip_instantiate) b_entry->aql = {}; // build failed: kind is now on cudaGraphLaunch
+                } else {
+                    b4_aql2_zero_exec_reject_reason_.store(
+                        static_cast<uint32_t>(hf::nemochonk::w143e::plan_reject_index(verdict.reject)) |
+                        (verdict.ok ? 0x100u : 0u), std::memory_order_relaxed);
+                }
+            }
+            if (zx_skip_instantiate) {
+                b4_aql2_zero_exec_captures_.fetch_add(1, std::memory_order_relaxed);
+                b4_aql2_zero_exec_instantiates_skipped_.fetch_add(1, std::memory_order_relaxed);
+                b4_aql2_zero_exec_reject_reason_.store(0, std::memory_order_relaxed);
+                // exec stays nullptr: the slot is live through b_entry->aql alone (BatchGraphEntry::is_live()).
+            } else {
+                HF_CUDA_CHECK(cudaGraphInstantiate(&b_entry->exec, g, nullptr, nullptr, 0));
+                if (aql_sess) aql_end_capture(aql_wire::Kind::BatchDecode, B, std::move(aql_sess), aql_plan, b_entry->aql);
+            }
             HF_CUDA_CHECK(cudaGraphDestroy(g));
             b_entry->regime = b_regime;
             b_entry->prefix_k = batch_prefix_k;
@@ -22288,13 +22367,22 @@ void NemoChonkEngine::forward_batch_decode(
         const bool bd_bridge_ok = bd_pkt_bridged && ptr_in_aql_bridge(d_argmax_) &&
                                   (B <= hf::nemochonk::aql2_w81::kMaxBridgeVerifyM);
         const bool bd_need_d2h = return_logits || !all_greedy || !bd_fused_argmax;
+        bool bd_eager_fallback = false;
         batch_used_aql = launch_graph_aql(
             b_entry->aql, b_entry->exec, "batch_decode",
             hf::nemochonk::aql2_w81::GraphKind::BatchDecode,
             bd_bridge_ok,
             /*caller_needs_h2d=*/!bd_pkt_bridged,
             /*caller_needs_v4_memset=*/false,
-            /*caller_needs_d2h=*/bd_need_d2h);
+            /*caller_needs_d2h=*/bd_need_d2h,
+            /*eager_fallback=*/&bd_eager_fallback);
+        if (bd_eager_fallback) {
+            // Wave-145-A zero-exec: the AQL pre-submit failed with 0 packets rung and this slot owns no
+            // hipGraphExec_t (its session was dropped, so the next step re-captures). Re-run the exact captured
+            // body uncaptured on the stream launch_graph_aql just marked dirty; the HIP stream was drained by
+            // prepare_aql_launch, so nothing can interleave with a half-issued graph.
+            run_batch_trunk_and_head(/*dev_emb=*/true);
+        }
     } else {
         aql_stream_tracker_.mark_hip_stream_dirty();
         const bool use_dev_emb = (d_tok_emb_mapped_ != nullptr) && !tok_emb_wide_;
@@ -30346,12 +30434,12 @@ NemoChonkEngine::AqlSessionPtr NemoChonkEngine::aql_begin_capture(
 #endif
 }
 
-void NemoChonkEngine::aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr sess,
+bool NemoChonkEngine::aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr sess,
                                       const hf::any_order::ExportedGraphPlan& plan,
                                       aql_wire::Slot<AqlSession>& slot,
                                       bool coarse_tail_overlap) {
 #if NEFON_ENGINE_AQL_REPLAY
-    if (!sess) return;
+    if (!sess) return false; // Wave-145-A: no session requested for this kind (legacy cudaGraphLaunch)
     std::string err;
     auto mode = aql_.build_mode(kind);
     auto qopts = hf::nemochonk::aql_replay::ReplayQueueOptions::recommended_rdna3();
@@ -30386,7 +30474,7 @@ void NemoChonkEngine::aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr 
         std::fprintf(stderr, "[nemochonk][aql-replay] kind=%s M=%d build failed, this kind stays on cudaGraphLaunch: %s\n",
                      aql_wire::kind_name(kind), m, err.c_str());
         std::fflush(stderr);
-        return;
+        return false;
     }
     size_t q0 = plan.nodes.size(), q1 = 0, forks = 0, joins = 0;
     size_t remapped_banks = 0, bank_splits = 0, barriers = 0;
@@ -30420,8 +30508,10 @@ void NemoChonkEngine::aql_end_capture(aql_wire::Kind kind, int m, AqlSessionPtr 
                  sess->kernargs_in_vram() ? 1 : 0, barriers, acq_sys, acq_agt, rel_agt);
     std::fflush(stderr);
     slot.attach(std::move(sess));
+    return true; // Wave-145-A: a live session is attached (slot.want_replay() == true)
 #else
     (void)kind; (void)m; (void)plan; (void)slot; (void)coarse_tail_overlap;
+    return false;
 #endif
 }
 
@@ -30430,7 +30520,9 @@ bool NemoChonkEngine::launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGra
                                        bool bridge_active,
                                        bool caller_needs_h2d,
                                        bool caller_needs_v4_memset,
-                                       bool caller_needs_d2h) {
+                                       bool caller_needs_d2h,
+                                      bool* eager_fallback) {
+    if (eager_fallback) *eager_fallback = false;
     aql_last_replay_ms_ = 0.0;
     if (aql_state_poisoned_) {
         throw std::runtime_error(
@@ -30464,6 +30556,7 @@ bool NemoChonkEngine::launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGra
                 hf::nemochonk::aql2_w81::NefonAqlBridgePage::acquire_d2h_fence();
             }
             aql_stream_tracker_.complete_aql_launch(eff_bridge, caller_needs_d2h);
+            if (exec == nullptr) b4_aql2_zero_exec_replays_.fetch_add(1, std::memory_order_relaxed); // Wave-145-A
             return true;
         }
         if (outcome == hf::nemochonk::aql_replay::ReplayOutcome::NotSubmitted) {
@@ -30472,6 +30565,20 @@ bool NemoChonkEngine::launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGra
                          kind, err.c_str());
             std::fflush(stderr);
             slot.on_replay(false); // safe: nothing reached the GPU queue
+            if (exec == nullptr) {
+                // Wave-145-A zero-exec: this slot owns NO hipGraphExec_t, so there is nothing to fall back to.
+                // 0 packets were rung, so re-running the body uncaptured is exact. Never cudaGraphLaunch(nullptr).
+                b4_aql2_zero_exec_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                aql_stream_tracker_.mark_hip_stream_dirty();
+                if (aql_bridge_bound_) hf::nemochonk::aql2_w81::NefonAqlBridgePage::publish_h2d_fence();
+                if (eager_fallback) {
+                    *eager_fallback = true;
+                    return false;
+                }
+                throw std::runtime_error(
+                    std::string("NemoChonkEngine: zero-exec AQL slot for kind=") + kind +
+                    " had a pre-submit failure and no eager fallback was supplied (refusing cudaGraphLaunch(nullptr))");
+            }
         } else {
             // Astra W81-03a: SubmittedUnknown (timeout or post-submit error).
             // NEVER launch cudaGraphLaunch on top of possibly live GPU state!
@@ -30516,14 +30623,37 @@ bool NemoChonkEngine::launch_graph_aql(aql_wire::Slot<AqlSession>& slot, cudaGra
     }
 #else
     (void)slot; (void)kind; (void)graph_kind; (void)bridge_active;
-    (void)caller_needs_h2d; (void)caller_needs_v4_memset; (void)caller_needs_d2h;
+    (void)caller_needs_h2d; (void)caller_needs_v4_memset; (void)caller_needs_d2h; (void)eager_fallback;
 #endif
+    // Wave-145-A: a zero-exec slot that reached here (no session, no exec) has nothing launchable. The
+    // capture site only ever leaves exec null when a session was attached, so this is a hard invariant.
+    if (exec == nullptr) {
+        throw std::runtime_error(
+            std::string("NemoChonkEngine: launch_graph_aql(") + kind +
+            ") reached the hip graph fall-through with a null cudaGraphExec_t (refusing cudaGraphLaunch(nullptr))");
+    }
     if (aql_bridge_bound_) {
         hf::nemochonk::aql2_w81::NefonAqlBridgePage::publish_h2d_fence();
     }
     aql_stream_tracker_.mark_hip_stream_dirty();
     HF_CUDA_CHECK(cudaGraphLaunch(exec, stream_));
     return false;
+}
+
+const char* NemoChonkEngine::b4_aql2_zero_exec_reject_reason() const noexcept {
+    // Wave-145-A: packed code = w143e::PlanReject (low byte) | 0x100 when the plan was fine but the W143-E
+    // policy (Wave-85 fast preset) rejected. 0 = no rejection since the last successful zero-exec capture.
+    const uint32_t code = b4_aql2_zero_exec_reject_reason_.load(std::memory_order_relaxed);
+    if (code == 0u) return "none";
+    if ((code & 0x100u) != 0u) return "wave85_fast_preset_required";
+    return hf::nemochonk::w143e::plan_reject_name(
+        static_cast<hf::nemochonk::w143e::PlanReject>(code & 0xFFu));
+}
+
+const char* NemoChonkEngine::b4_elastic12_canonical_verdict_name() const noexcept {
+    return hf::nemochonk::w142a::canonical_sort_verdict_name(
+        static_cast<hf::nemochonk::w142a::CanonicalSortVerdict>(
+            b4_elastic12_canonical_last_verdict_.load(std::memory_order_relaxed)));
 }
 
 // Native-Linux pack / B: see include/nemochonk_kv_scratch_mirror.hpp.
@@ -38165,8 +38295,23 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                           w134c_prev_valid[b] ? w134c_prev_prob[b] : -1.f,
                           h.observations >= 3 ? h.ema : 0.f};
         }
-        const auto plan = w142a::allocate_elastic12(B, signals, B + budget, eff_max_k);
-        if (!plan.ok) return res;
+        const w142a::Elastic12Plan plan_raw = w142a::allocate_elastic12(B, signals, B + budget, eff_max_k);
+        if (!plan_raw.ok) return res;
+        // Wave-145-A (NEFON_B4_ELASTIC12_CANONICAL_SORT=1): N94-H23B fairness floor k_min = 1 on the LIVE plan.
+        // Lifts every drafting slot (cap >= 1) to at least one row from the Elastic-12 headroom first, then from
+        // the deepest donor above the floor; fail closed (plan unchanged) when it cannot be met. TVD = 0: only the
+        // draft shape changes, the verify stays exact for any k. OFF => plan is plan_raw, bit-identical.
+        const w142a::Elastic12Plan plan = b4_elastic12_canonical_sort_enabled_
+            ? w142a::with_fairness_floor(plan_raw, signals, B, B + budget, /*enabled=*/true)
+            : plan_raw;
+        if (b4_elastic12_canonical_sort_enabled_) {
+            bool lifted = false;
+            for (int b = 0; b < B; ++b) lifted = lifted || (plan.k[b] != plan_raw.k[b]);
+            if (lifted) b4_elastic12_kmin1_enforced_.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t ckey = w142a::canonical_key(plan, B);
+            b4_elastic12_canonical_keys_.observe(ckey);
+            b4_elastic12_canonical_keys_observed_.store(b4_elastic12_canonical_keys_.distinct(), std::memory_order_relaxed);
+        }
         if (published) sp.budget = budget;
         chain_k = layout_k = 0;
         for (int b = 0; b < B; ++b) {
@@ -41521,6 +41666,32 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             for (int b = 0; b < (uniform_sampling ? 1 : B); ++b) {
                 key.sample[b] = sample_key(b);
                 if (!uniform_sampling) key.slot_dk_packed |= w127a::pack_slot_k(b, slot_dk[b], ragged_k4_ || elastic12_);
+            }
+        }
+        // Wave-145-A (NEFON_B4_ELASTIC12_CANONICAL_SORT=1): N94-H23B canonical sorted graph key, fail-closed.
+        // [C] gate (w142a::canonical_sort_gate): the depth tuple k[b] is only ever a baked host scalar in
+        // sample_mode 1 (per-slot sampler loop: rows = 1 + slot_dk[b], row_off[b]) and in the disjoint per-row
+        // slot map, so the key is relabeled to the canonical sorted tuple ONLY where nothing bakes k[b]. Where
+        // the tuple is absent from the key the relabel is a no-op; where it is present the gate refuses and the
+        // legacy unsorted key stands (bit-identical). Telemetry reports the verdict + distinct canonical keys.
+        if (b4_elastic12_canonical_sort_enabled_ && elastic12_) {
+            hf::nemochonk::w142a::CanonicalSortGateInput gi{};
+            gi.elastic12 = true;
+            gi.sampled = sampled;
+            gi.uniform_sampling = uniform_sampling;
+            gi.pkt_sampler_used = b4_pkt_sampler_used;
+            gi.has_user_bias = has_user_bias;
+            gi.disjoint_slot_mode = disjoint_slot_mode;
+            const auto verdict = hf::nemochonk::w142a::canonical_sort_gate(gi);
+            b4_elastic12_canonical_last_verdict_.store(static_cast<uint32_t>(verdict), std::memory_order_relaxed);
+            int kk[MAX_BATCH_SLOTS] = {};
+            for (int b = 0; b < B; ++b) kk[b] = std::clamp(slot_dk[b], 0, 15);
+            b4_elastic12_canonical_keys_.observe(hf::nemochonk::w144b::sorted_key(kk, B));
+            b4_elastic12_canonical_keys_observed_.store(b4_elastic12_canonical_keys_.distinct(), std::memory_order_relaxed);
+            if (verdict == hf::nemochonk::w142a::CanonicalSortVerdict::CollapseOk && key.slot_dk_packed != 0u) {
+                // Every slot permutation of the same depth multiset now shares ONE graph key.
+                key.slot_dk_packed = hf::nemochonk::w144b::sorted_key(kk, B);
+                b4_elastic12_canonical_collapses_.fetch_add(1, std::memory_order_relaxed);
             }
         }
         key.dsa_regime =

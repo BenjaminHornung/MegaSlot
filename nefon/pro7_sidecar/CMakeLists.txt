@@ -63,4 +63,15 @@ if(PRO7_BUILD_CPU_TESTS)
         -O1 -g -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(test_w144_d_page_summary_k2v2_cpu PRIVATE -fsanitize=address,undefined)
     target_link_libraries(test_w144_d_page_summary_k2v2_cpu PRIVATE Threads::Threads)
+
+    # WAVE-145-D: 2LEVEL_BOX2048+INT4_NRET3, OCuLink ZC_RING_PREEMPT 64 KiB, R4 deficit-weighted arbiter.
+    add_executable(test_w145_d_pro7_preempt_box2048_r4_cpu test_w145_d_pro7_preempt_box2048_r4_cpu.cpp)
+    target_include_directories(test_w145_d_pro7_preempt_box2048_r4_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    )
+    target_compile_options(test_w145_d_pro7_preempt_box2048_r4_cpu PRIVATE
+        -O1 -g -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(test_w145_d_pro7_preempt_box2048_r4_cpu PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_w145_d_pro7_preempt_box2048_r4_cpu PRIVATE Threads::Threads)
 endif()

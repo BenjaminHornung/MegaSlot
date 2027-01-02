@@ -1,7 +1,8 @@
 #pragma once
 
 #include <algorithm>
-#include <algorithm>
+#include <array>
+#include <cstdint>
 
 #include "nemochonk_w144_b_k0_domain_and_sorted_e12.hpp"  // W144-B: canonical key + fairness floor
 namespace hf::nemochonk::w142a {
@@ -104,5 +105,91 @@ constexpr Elastic12Plan allocate_elastic12(int B, const SlotSignals slots[4],
     q.redistributed = extra;
     return q;
 }
+
+// ==========================================================================================
+// Wave-145-A (N94-H23B live hookup): fail-closed gate for collapsing a B=4 verify graph key to the
+// canonical sorted key, plus a bounded distinct-key observer. Additive; nothing above changes.
+// ==========================================================================================
+//
+// [C] AUDIT RESULT (nemochonk_engine.cu @ 35785d4). The Elastic-12 depth tuple k[0..B-1] enters the
+// verify graph key ONLY in sample_mode == 1 (sampled, non-uniform, non-packet sampler):
+//   - key.slot_dk_packed is set only under `sampled && !b4_pkt_sampler_used && !uniform_sampling`.
+//   - key.slot_perm_key (disjoint mode) is the per-ROW slot map gdp_slots[row]; w128a::collapsed_perm_key
+//     never collapses it for `sampled && !uniform_sampling`.
+// In exactly that mode the capture BAKES k[b] as host scalars: the per-slot sampler loop launches with
+// `rows = 1 + slot_dk[b]` and pointer offsets `res.row_off[b]` (and the user-bias branch likewise).
+// The row layout is a slot-order running cursor, and slot_dk[b] is re-masked AFTER the layout is built,
+// so the canonical order is not even known when rows are laid out. A replay of a graph captured for one
+// slot permutation with another permutation would sample the wrong row count at the wrong offsets.
+// => Sorting the key is replay-valid ONLY where no kernel bakes k[b]: the gate below refuses otherwise.
+// The k_min = 1 fairness floor (with_fairness_floor) is independent of keys and always safe to apply.
+
+struct CanonicalSortGateInput {
+    bool elastic12 = false;          // plan came from allocate_elastic12
+    bool sampled = false;            // sampled verify (else greedy argmax; key carries no tuple)
+    bool uniform_sampling = false;   // one packed launch for all rows
+    bool pkt_sampler_used = false;   // device-packet-driven per-row sampler
+    bool has_user_bias = false;      // launch_sampler_apply_penalties_bias bakes 1 + slot_dk[b]
+    bool disjoint_slot_mode = false; // slot_perm_key = per-row slot map (never collapsed in mode 1)
+};
+
+enum class CanonicalSortVerdict : uint8_t {
+    CollapseOk = 0,          // key may carry the canonical sorted tuple (nothing baked)
+    NotElastic12 = 1,        // not an Elastic-12 step: nothing to canonicalize
+    Mode1BakesSlotK = 2,     // per-slot sampler loop bakes rows/row_off per slot
+    UserBiasBakesSlotK = 3,  // bias kernel bakes 1 + slot_dk[b]
+    DisjointPermKey = 4,     // disjoint slot_perm_key encodes the row->slot map
+};
+
+// Order of refusal is deliberate: identity first (not Elastic-12), then the two k[b]-baking paths, then
+// the row->slot map. Every refusal is a reason to keep the legacy unsorted key (bit-identical).
+[[nodiscard]] constexpr CanonicalSortVerdict canonical_sort_gate(const CanonicalSortGateInput& in) noexcept {
+    if (!in.elastic12) return CanonicalSortVerdict::NotElastic12;
+    if (in.sampled && !in.uniform_sampling && !in.pkt_sampler_used) return CanonicalSortVerdict::Mode1BakesSlotK;
+    if (in.sampled && in.has_user_bias) return CanonicalSortVerdict::UserBiasBakesSlotK;
+    if (in.disjoint_slot_mode) return CanonicalSortVerdict::DisjointPermKey;
+    return CanonicalSortVerdict::CollapseOk;
+}
+
+[[nodiscard]] constexpr const char* canonical_sort_verdict_name(CanonicalSortVerdict v) noexcept {
+    switch (v) {
+        case CanonicalSortVerdict::CollapseOk: return "collapse_ok";
+        case CanonicalSortVerdict::NotElastic12: return "not_elastic12";
+        case CanonicalSortVerdict::Mode1BakesSlotK: return "mode1_bakes_slot_k";
+        case CanonicalSortVerdict::UserBiasBakesSlotK: return "user_bias_bakes_slot_k";
+        case CanonicalSortVerdict::DisjointPermKey: return "disjoint_perm_key";
+    }
+    return "?";
+}
+
+// True when the graph key may be relabeled with canonical_key(plan, B) without changing any replay.
+[[nodiscard]] constexpr bool may_collapse_to_canonical_key(const CanonicalSortGateInput& in) noexcept {
+    return canonical_sort_gate(in) == CanonicalSortVerdict::CollapseOk;
+}
+
+// Bounded observer for `b4_elastic12_canonical_keys_observed`: a bitmap over the canonical key space.
+// sorted_key packs k descending, 4 bits per slot: max (4,4,4,4) -> 0x4444 = 17476. O(1) insert, exact
+// distinct count, 2184 B. Decode-thread only (no atomics); reset() on engine re-init.
+class CanonicalKeyTracker {
+public:
+    void observe(uint32_t canonical_key) noexcept {
+        if (canonical_key >= kKeySpace) return;
+        const uint64_t m = 1ULL << (canonical_key & 63u);
+        uint64_t& w = bits_[canonical_key >> 6];
+        if ((w & m) == 0u) { w |= m; ++distinct_; }
+        ++observations_;
+    }
+    [[nodiscard]] uint32_t distinct() const noexcept { return distinct_; }
+    [[nodiscard]] uint64_t observations() const noexcept { return observations_; }
+    [[nodiscard]] bool seen(uint32_t canonical_key) const noexcept {
+        return canonical_key < kKeySpace && ((bits_[canonical_key >> 6] >> (canonical_key & 63u)) & 1ULL) != 0ULL;
+    }
+    void reset() noexcept { bits_.fill(0ULL); distinct_ = 0u; observations_ = 0u; }
+private:
+    static constexpr uint32_t kKeySpace = 0x4445u; // 17477 keys -> 273 x 64-bit words
+    std::array<uint64_t, 273> bits_{};
+    uint32_t distinct_ = 0u;
+    uint64_t observations_ = 0u;
+};
 
 } // namespace hf::nemochonk::w142a

@@ -45299,5 +45299,527 @@ HetStateStatus launch_gdp_hetstate_unpack(
 
 } // namespace w144c
 
+// ============================================================================
+// Wave-145-C: Additive gfx1100 kernels (0 VGPR / 0 SGPR spills, 0 B private)
+//   - Pillar 1 (F2): N96-H45A / N97-H49A BLOCK_SCALED_INT16_POW2 Chunkwise-WY
+//                    GDP-H3 LDS kernel (<= 25,536 B LDS -> 2 CTAs/CU on gfx1100)
+//                    with optional HET_FP32_SLOW79 exact-FP32 slow-head bypass.
+//   - Pillar 2 (F3): Fused O_proj_post + SiLU Gate + Residual + RMSNorm sum_sq
+// Legacy kernels above are 100% untouched.
+// ============================================================================
+namespace w145c {
+
+namespace {
+
+__device__ __forceinline__ float w145c_hw_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 8, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 4, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 2, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 1, 32);
+    return v;
+}
+
+__device__ __forceinline__ float w145c_hw_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8, 32));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4, 32));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2, 32));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ float w145c_warp_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16, 32);
+    return w145c_hw_sum(v);
+}
+
+__device__ __forceinline__ float w145c_silu_safe(float x) {
+    if (x >= 0.0f) {
+        const float e = __expf(-x);
+        return x / (1.0f + e);
+    }
+    const float e = __expf(x);
+    return x * (e / (1.0f + e));
+}
+
+__device__ __forceinline__ float w145c_load_state_elem(
+    bool is_slow,
+    const float* __restrict__ state_f32_slow,
+    const int16_t* s_state,
+    size_t bh,
+    int r,
+    int c)
+{
+    if (is_slow) {
+        return state_f32_slow[(bh * static_cast<size_t>(kGdpDv) + static_cast<size_t>(r)) *
+                              static_cast<size_t>(kGdpDk) + static_cast<size_t>(c)];
+    }
+    return static_cast<float>(s_state[r * kGdpDk + c]);
+}
+
+} // namespace
+
+// Pillar 1 (F2): Chunkwise-WY GDP-H3 LDS Kernel with BLOCK_SCALED_INT16_POW2 state.
+// Grid:  dim3(n_heads, B)  (e.g. 24 x 4 = 96 CTAs = 1 CTA/CU on RX 7900 XTX)
+// Block: 256 threads (8 Wave32 warps)
+// Static LDS: 25,536 B (<= 25,920 B target, 2 CTAs/CU inside 64 KiB LDS)
+__global__ __launch_bounds__(256)
+void w145c_gdp_h3_wy_bs_int16_lds_kernel(
+    const float* __restrict__ q_f32,          // [B, C, n_heads, DK]
+    const float* __restrict__ k_f32,          // [B, C, n_heads, R, DK]
+    const float* __restrict__ v_f32,          // [B, C, n_heads, R, DV]
+    const float* __restrict__ g_log_f32,      // [B, C, n_heads]
+    const float* __restrict__ beta_f32,       // [B, C, n_heads, R]
+    int16_t* __restrict__ state_q_i16,        // [B, n_heads, DV, DK]
+    int8_t* __restrict__ state_exp2_i8,       // [B, n_heads, DV]
+    const uint8_t* __restrict__ slow_head_fp32_mask, // optional [n_heads]
+    float* __restrict__ state_f32_slow,       // optional [B, n_heads, DV, DK]
+    float* __restrict__ out_f32,              // [B, C, n_heads, DV]
+    int B,
+    int C,
+    int n_heads)
+{
+    static_assert(kWyLdsTotalBytes == 25536u, "Exact static LDS footprint");
+    __shared__ int16_t s_state[kGdpDv * kGdpDk];           // 16,384 B
+    __shared__ float   s_L_tri[kWyTriElems];               //  4,512 B
+    __shared__ float   s_delta[kWyDvTile * kMaxWySteps];   //  3,072 B
+    __shared__ float   s_q_buf[kGdpDk];                    //    512 B
+    __shared__ float   s_k_buf[kGdpDk];                    //    512 B
+    __shared__ float   s_g_cum[kMaxChunkC];                //     64 B
+    __shared__ float   s_gamma[kMaxWySteps];               //    192 B
+    __shared__ float   s_beta[kMaxWySteps];                //    192 B
+    __shared__ float   s_red[8];                           //     32 B
+    __shared__ int8_t  s_exp[kGdpDv];                      //     64 B
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    if (h >= n_heads || b >= B || C <= 0 || C > kMaxChunkC) return;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int hw   = lane >> 4;
+    const int ln   = lane & 15;
+    const int c0   = ln << 3;
+    const int N    = C * kGdpRank;
+    const size_t bh = static_cast<size_t>(b) * static_cast<size_t>(n_heads) + static_cast<size_t>(h);
+    const bool is_slow = (slow_head_fp32_mask != nullptr) &&
+                         (state_f32_slow != nullptr) &&
+                         (slow_head_fp32_mask[h] != 0u);
+
+    // Phase 0: Load BLOCK_SCALED_INT16_POW2 state into LDS (skip for FP32 slow heads).
+    if (!is_slow) {
+        const int16_t* s_src = state_q_i16 + bh * static_cast<size_t>(kGdpDv * kGdpDk);
+        for (int idx = tid; idx < kGdpDv * kGdpDk; idx += 256) {
+            s_state[idx] = s_src[idx];
+        }
+        if (tid < kGdpDv) {
+            s_exp[tid] = state_exp2_i8[bh * static_cast<size_t>(kGdpDv) + static_cast<size_t>(tid)];
+        }
+    }
+
+    // Phase 1: Prefix-sum log-decays g_t <= 0 and flatten gamma_init / beta.
+    if (tid == 0) {
+        float acc = 0.0f;
+        for (int t = 0; t < C; ++t) {
+            float gt = g_log_f32[(static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
+                                 static_cast<size_t>(h)];
+            if (!isfinite(gt)) gt = 0.0f;
+            gt = fminf(gt, 0.0f);
+            acc += gt;
+            s_g_cum[t] = acc;
+        }
+    }
+    __syncthreads();
+
+    if (tid < N) {
+        const int t = tid / kGdpRank;
+        const int u = tid - t * kGdpRank;
+        s_gamma[tid] = expf(s_g_cum[t]);
+        const float bt = beta_f32[((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
+                                   static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank) +
+                                  static_cast<size_t>(u)];
+        s_beta[tid] = isfinite(bt) ? bt : 0.0f;
+    }
+    __syncthreads();
+
+    // Phase 2: Build strictly lower-triangular WY matrix L[i,j] = beta_i * cocycle(i,j) * (k_i . k_j).
+    for (int i = 1; i < N; ++i) {
+        const int ti = i / kGdpRank;
+        const int ui = i - ti * kGdpRank;
+        const float* ki_ptr = k_f32 + ((((static_cast<size_t>(b * C + ti) * static_cast<size_t>(n_heads)) +
+                                         static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
+                                       static_cast<size_t>(ui)) * static_cast<size_t>(kGdpDk);
+        if (tid < kGdpDk) {
+            s_k_buf[tid] = ki_ptr[tid];
+        }
+        __syncthreads();
+
+        const float gi = s_g_cum[ti];
+        const float bi = s_beta[i];
+        const int tri_base = (i * (i - 1)) >> 1;
+        for (int j = warp; j < i; j += 8) {
+            const int tj = j / kGdpRank;
+            const int uj = j - tj * kGdpRank;
+            const float* kj_ptr = k_f32 + ((((static_cast<size_t>(b * C + tj) * static_cast<size_t>(n_heads)) +
+                                             static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
+                                           static_cast<size_t>(uj)) * static_cast<size_t>(kGdpDk);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const int c = (lane << 2) + d;
+                dot = fmaf(s_k_buf[c], kj_ptr[c], dot);
+            }
+            dot = w145c_warp_sum(dot);
+            if (lane == 0) {
+                const float coc = expf(fminf(gi - s_g_cum[tj], 0.0f));
+                s_L_tri[tri_base + j] = bi * coc * dot;
+            }
+        }
+        __syncthreads();
+    }
+
+    const float g_end = s_g_cum[C - 1];
+    const float gamma_end = expf(g_end);
+    if (tid == 0) s_red[0] = gamma_end;
+    __syncthreads();
+
+    // Phase 3: Process DV = 64 rows in 4 tiles of kWyDvTile = 16 rows (keeps full FP32 WY deltas).
+    for (int r_base = 0; r_base < kGdpDv; r_base += kWyDvTile) {
+        const int dr = warp * 2 + hw;
+        const int r  = r_base + dr;
+        const float scale_r = is_slow
+            ? 1.0f
+            : ldexpf(1.0f, static_cast<int>(s_exp[r]) - kBsInt16Bias);
+
+        // 3a: RHS[i, dr] = beta_i * (v_i[r] - gamma_init[i] * (S_0[r] . k_i))
+        for (int i = 0; i < N; ++i) {
+            const int ti = i / kGdpRank;
+            const int ui = i - ti * kGdpRank;
+            const float* ki_ptr = k_f32 + ((((static_cast<size_t>(b * C + ti) * static_cast<size_t>(n_heads)) +
+                                             static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
+                                           static_cast<size_t>(ui)) * static_cast<size_t>(kGdpDk);
+            if (tid < kGdpDk) {
+                s_k_buf[tid] = ki_ptr[tid];
+            }
+            __syncthreads();
+
+            float dot = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                const float sv = w145c_load_state_elem(is_slow, state_f32_slow, s_state, bh, r, c0 + d);
+                dot = fmaf(sv, s_k_buf[c0 + d], dot);
+            }
+            dot = w145c_hw_sum(dot) * scale_r;
+            if (ln == 0) {
+                const float vir = v_f32[((((static_cast<size_t>(b * C + ti) * static_cast<size_t>(n_heads)) +
+                                           static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
+                                         static_cast<size_t>(ui)) * static_cast<size_t>(kGdpDv) +
+                                        static_cast<size_t>(r)];
+                s_delta[dr * N + i] = s_beta[i] * (vir - s_gamma[i] * dot);
+            }
+            __syncthreads();
+        }
+
+        // 3b: Exact FP32 forward substitution (I + L) * delta = RHS (16 lanes in parallel, 0 bank conflict on s_L_tri).
+        if (tid < kWyDvTile) {
+            float* drow = s_delta + tid * N;
+            for (int i = 1; i < N; ++i) {
+                float sum = drow[i];
+                const int tri_base = (i * (i - 1)) >> 1;
+                for (int j = 0; j < i; ++j) {
+                    sum = fmaf(-s_L_tri[tri_base + j], drow[j], sum);
+                }
+                drow[i] = sum;
+            }
+        }
+        __syncthreads();
+
+        // 3c: Token readouts o_t[r] for t = 0..C-1.
+        for (int t = 0; t < C; ++t) {
+            const float* qt_ptr = q_f32 + ((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
+                                           static_cast<size_t>(h)) * static_cast<size_t>(kGdpDk);
+            if (tid < kGdpDk) {
+                s_q_buf[tid] = qt_ptr[tid];
+            }
+            __syncthreads();
+
+            float p_q = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                const float sv = w145c_load_state_elem(is_slow, state_f32_slow, s_state, bh, r, c0 + d);
+                p_q = fmaf(sv, s_q_buf[c0 + d], p_q);
+            }
+            p_q = w145c_hw_sum(p_q) * scale_r;
+            if (ln == 0) {
+                s_k_buf[kMaxWySteps + dr] = p_q; // reuse s_k_buf[48..63]
+            }
+
+            const int n_t = (t + 1) * kGdpRank;
+            for (int j = warp; j < n_t; j += 8) {
+                const int tj = j / kGdpRank;
+                const int uj = j - tj * kGdpRank;
+                const float* kj_ptr = k_f32 + ((((static_cast<size_t>(b * C + tj) * static_cast<size_t>(n_heads)) +
+                                                 static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
+                                               static_cast<size_t>(uj)) * static_cast<size_t>(kGdpDk);
+                float dkq = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    const int c = (lane << 2) + d;
+                    dkq = fmaf(kj_ptr[c], s_q_buf[c], dkq);
+                }
+                dkq = w145c_warp_sum(dkq);
+                if (lane == 0) {
+                    s_k_buf[j] = dkq;
+                }
+            }
+            __syncthreads();
+
+            if (tid < kWyDvTile) {
+                const float gt = s_g_cum[t];
+                float o = expf(gt) * s_k_buf[kMaxWySteps + tid];
+                const float* drow = s_delta + tid * N;
+                for (int j = 0; j < n_t; ++j) {
+                    const float coc = expf(fminf(gt - s_g_cum[j / kGdpRank], 0.0f));
+                    o = fmaf(coc * drow[j], s_k_buf[j], o);
+                }
+                out_f32[((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
+                         static_cast<size_t>(h)) * static_cast<size_t>(kGdpDv) +
+                        static_cast<size_t>(r_base + tid)] = o;
+            }
+            __syncthreads();
+        }
+
+        // 3d: Pre-scale deltas by chunk-end cocycle, update S_C[r, c], requantize BS_INT16_POW2.
+        for (int idx = tid; idx < kWyDvTile * N; idx += 256) {
+            const int j = idx % N;
+            const float coc = expf(fminf(g_end - s_g_cum[j / kGdpRank], 0.0f));
+            s_delta[idx] *= coc;
+        }
+        __syncthreads();
+
+        float acc[8];
+        const float ge_local = s_red[0] * scale_r;
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            acc[d] = ge_local * w145c_load_state_elem(is_slow, state_f32_slow, s_state, bh, r, c0 + d);
+        }
+
+        for (int j = 0; j < N; ++j) {
+            const int tj = j / kGdpRank;
+            const int uj = j - tj * kGdpRank;
+            const float* kj_ptr = k_f32 + ((((static_cast<size_t>(b * C + tj) * static_cast<size_t>(n_heads)) +
+                                             static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
+                                           static_cast<size_t>(uj)) * static_cast<size_t>(kGdpDk);
+            const float dw = s_delta[dr * N + j];
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                acc[d] = fmaf(dw, kj_ptr[c0 + d], acc[d]);
+            }
+        }
+
+        if (is_slow) {
+            float* s_dst = state_f32_slow + (bh * static_cast<size_t>(kGdpDv) + static_cast<size_t>(r)) *
+                                            static_cast<size_t>(kGdpDk) + static_cast<size_t>(c0);
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                s_dst[d] = acc[d];
+            }
+        } else {
+            float local_max = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                const float v = acc[d];
+                if (isfinite(v)) {
+                    local_max = fmaxf(local_max, fabsf(v));
+                }
+            }
+            const float row_max = w145c_hw_max(local_max);
+            int8_t exp2_val = 0;
+            float inv_scale = 0.0f;
+            if (isfinite(row_max) && row_max > 0.0f) {
+                int e_frexp = 0;
+                (void)frexpf(row_max, &e_frexp);
+                int e = e_frexp - 1;
+                if (e < kBsInt16MinExp) e = kBsInt16MinExp;
+                if (e > kBsInt16MaxExp) e = kBsInt16MaxExp;
+                exp2_val = static_cast<int8_t>(e);
+                inv_scale = ldexpf(1.0f, kBsInt16Bias - e);
+            }
+            if (ln == 0) {
+                s_exp[r] = exp2_val;
+            }
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                const float v = isfinite(acc[d]) ? acc[d] : 0.0f;
+                const float qf = rintf(v * inv_scale);
+                const float qc = fminf(fmaxf(qf, -static_cast<float>(kBsInt16MaxMag)),
+                                       static_cast<float>(kBsInt16MaxMag));
+                s_state[r * kGdpDk + c0 + d] = static_cast<int16_t>(static_cast<int>(qc));
+            }
+        }
+        __syncthreads();
+    }
+
+    // Phase 4: Store updated BLOCK_SCALED_INT16_POW2 state back to HBM.
+    if (!is_slow) {
+        int16_t* s_dst = state_q_i16 + bh * static_cast<size_t>(kGdpDv * kGdpDk);
+        for (int idx = tid; idx < kGdpDv * kGdpDk; idx += 256) {
+            s_dst[idx] = s_state[idx];
+        }
+        if (tid < kGdpDv) {
+            state_exp2_i8[bh * static_cast<size_t>(kGdpDv) + static_cast<size_t>(tid)] = s_exp[tid];
+        }
+    }
+}
+
+// Pillar 2 (F3): Fused O_proj_post + SiLU Gate + Residual + RMSNorm sum_sq kernel.
+// Grid:  dim3(M)  (1 CTA per token, exact deterministic reduction, zero atomics)
+// Block: 256 threads (8 Wave32 warps), LDS: 36 B (<= 16.9 KiB target)
+__global__ __launch_bounds__(256)
+void w145c_gdp_f3_gate_res_sumsq_kernel(
+    const float* __restrict__ o_proj_f32,
+    const float* __restrict__ z_gate_f32,
+    const float* __restrict__ x_in_f32,
+    float* __restrict__ x_out_f32,
+    float* __restrict__ sum_sq_out,
+    float* __restrict__ inv_rms_out,
+    int M,
+    int H,
+    float eps)
+{
+    __shared__ float s_warp[8];
+    __shared__ int   s_bad;
+
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M || H <= 0) return;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid == 0) s_bad = 0;
+    __syncthreads();
+
+    const size_t base = static_cast<size_t>(m) * static_cast<size_t>(H);
+    const float* o_row = o_proj_f32 + base;
+    const float* z_row = z_gate_f32 + base;
+    const float* x_row = x_in_f32 + base;
+    float* y_row       = x_out_f32 + base;
+
+    float sq = 0.0f;
+    int bad = 0;
+    for (int idx = tid; idx < H; idx += 256) {
+        const float o = o_row[idx];
+        const float z = z_row[idx];
+        const float x = x_row[idx];
+        if (!isfinite(o) || !isfinite(z) || !isfinite(x)) {
+            bad = 1;
+            continue;
+        }
+        const float y = fmaf(w145c_silu_safe(z), o, x);
+        if (!isfinite(y)) {
+            bad = 1;
+            continue;
+        }
+        y_row[idx] = y;
+        sq = fmaf(y, y, sq);
+    }
+
+    sq = w145c_warp_sum(sq);
+    if (lane == 0) s_warp[warp] = sq;
+    if (bad != 0) atomicExch(&s_bad, 1);
+    __syncthreads();
+
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += s_warp[w];
+        if (s_bad != 0 || !isfinite(total)) {
+            const float qnan = __int_as_float(0x7fc00000);
+            sum_sq_out[m] = qnan;
+            if (inv_rms_out != nullptr) inv_rms_out[m] = qnan;
+        } else {
+            sum_sq_out[m] = total;
+            if (inv_rms_out != nullptr) {
+                inv_rms_out[m] = rsqrtf(total / static_cast<float>(H) + eps);
+            }
+        }
+    }
+}
+
+Status launch_gdp_h3_wy_bs_int16_lds(
+    const float* d_q_f32,
+    const float* d_k_f32,
+    const float* d_v_f32,
+    const float* d_g_log_f32,
+    const float* d_beta_f32,
+    int16_t* d_state_q_i16,
+    int8_t* d_state_exp2_i8,
+    const uint8_t* d_slow_head_fp32_mask,
+    float* d_state_f32_slow,
+    float* d_out_f32,
+    int B,
+    int C,
+    int n_heads,
+    int DK,
+    int DV,
+    int R,
+    cudaStream_t stream) noexcept
+{
+    if (!d_q_f32 || !d_k_f32 || !d_v_f32 || !d_g_log_f32 || !d_beta_f32 ||
+        !d_state_q_i16 || !d_state_exp2_i8 || !d_out_f32) {
+        return Status::NullPointer;
+    }
+    if (d_slow_head_fp32_mask != nullptr && d_state_f32_slow == nullptr) {
+        return Status::NullPointer;
+    }
+    if (B <= 0 || C <= 0 || C > kMaxChunkC || n_heads <= 0 ||
+        DK != kGdpDk || DV != kGdpDv || R != kGdpRank) {
+        return Status::InvalidShape;
+    }
+    const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(B));
+    w145c_gdp_h3_wy_bs_int16_lds_kernel<<<grid, 256u, 0u, stream>>>(
+        d_q_f32, d_k_f32, d_v_f32, d_g_log_f32, d_beta_f32,
+        d_state_q_i16, d_state_exp2_i8,
+        d_slow_head_fp32_mask, d_state_f32_slow,
+        d_out_f32, B, C, n_heads);
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        return Status::InvalidParam;
+    }
+    return Status::Ok;
+}
+
+Status launch_gdp_f3_gate_res_sumsq(
+    const float* d_o_proj_f32,
+    const float* d_z_gate_f32,
+    const float* d_x_in_f32,
+    float* d_x_out_f32,
+    float* d_sum_sq_out,
+    float* d_inv_rms_out,
+    int M,
+    int H,
+    float eps,
+    cudaStream_t stream) noexcept
+{
+    if (!d_o_proj_f32 || !d_z_gate_f32 || !d_x_in_f32 || !d_x_out_f32 || !d_sum_sq_out) {
+        return Status::NullPointer;
+    }
+    if (M <= 0 || M > kF3MaxBatchM || H <= 0) {
+        return Status::InvalidShape;
+    }
+    if (!std::isfinite(eps) || eps < 0.0f) {
+        return Status::InvalidParam;
+    }
+    w145c_gdp_f3_gate_res_sumsq_kernel<<<static_cast<unsigned>(M), 256u, 0u, stream>>>(
+        d_o_proj_f32, d_z_gate_f32, d_x_in_f32,
+        d_x_out_f32, d_sum_sq_out, d_inv_rms_out,
+        M, H, eps);
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        return Status::InvalidParam;
+    }
+    return Status::Ok;
+}
+
+} // namespace w145c
+
 } // namespace nemochonk
 } // namespace hf

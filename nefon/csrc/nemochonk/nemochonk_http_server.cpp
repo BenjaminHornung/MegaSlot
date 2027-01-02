@@ -3882,6 +3882,41 @@ void NemoChonkHttpServer::vcache_drafter_arm() {
     vcache_drafter_ = std::move(drafter);
 }
 
+// WAVE-145-B (default OFF): arm the CCD0 EPOCH_TAGGED_RCU shared repo suffix-trie behind
+// NEFON_B4_VCACHE_SHARED_RCU_TRIE=1. The exact 96 MiB L3 budget planner is the ONLY gate:
+// 48 MiB DELTA_10% with the W143-A 9.03 MiB shared base -> ws 79.03 / peak 83.83 / margin +12.17 MiB;
+// >= 64 MiB or FULL_COPY_2x >= 32 MiB or peak > 96 MiB are hard-rejected (fail-closed, never armed).
+// The single background writer thread is pinned to the CCD0 cores (0-7) that own the 3D V-Cache.
+void NemoChonkHttpServer::rcu_repo_trie_arm() {
+    if (rcu_repo_trie_ || !b4_vcache_shared_rcu_trie_enabled_) return;
+    w144e::VcacheRcuBudgetRequest req{};
+    req.requested_cap_mib = w144e::kRcuOptimalSharedCapMiB;   // 48 MiB
+    req.w143a_base_mib    = w144e::kW143ABaseSharedMiB;       // 9.03 MiB (shared W143-A base)
+    req.w143a_per_slot    = false;
+    req.mode              = w144e::RcuUpdateMode::Delta10Pct;
+    auto bridge = std::make_unique<w144e::RcuRepoTrieBridge>();
+    const w144e::VcacheRcuBudgetDecision dec = bridge->arm(req);
+    if (!dec.ok || !bridge->armed()) {
+        std::fprintf(stderr,
+                     "[W145-B] RCU repo-trie NOT armed: budget %s (cap=%.2f MiB peak=%.2f MiB)\n",
+                     w144e::rcu_cap_status_name(dec.status), req.requested_cap_mib, dec.peak_ws_mib);
+        return;
+    }
+    uint64_t ccd0_mask = 0;
+#if defined(__linux__)
+    ccd0_mask = 0xFFull; // CCD0 = physical cores 0..7 on the 7950X3D (96 MB stacked L3)
+#endif
+    bridge->start_writer(ccd0_mask);
+    std::fprintf(stderr,
+                 "[W145-B] CCD0 RCU repo-trie armed: cap=%.2f MiB budget=%zu B (%.2f MiB) ws=%.2f "
+                 "peak=%.2f margin=%.2f MiB delta=%.2f MiB writer=%s\n",
+                 dec.effective_cap_mib, bridge->budget_bytes(),
+                 static_cast<double>(bridge->budget_bytes()) / (1024.0 * 1024.0),
+                 dec.working_set_mib, dec.peak_ws_mib, dec.margin_mib, dec.delta_overhead_mib,
+                 bridge->writer_running() ? "on" : "off");
+    rcu_repo_trie_ = std::move(bridge);
+}
+
 std::shared_ptr<const std::array<std::uint16_t, ::nefon::bp3::kVocabSize>>
 NemoChonkHttpServer::ensure_bp3_lut() {
     std::call_once(bp3_lut_once_, [this]() {
@@ -4594,6 +4629,8 @@ public:
     void stop() { runner_.stop(); }
     // Wave-143-A: forward the server-owned drafter to the templated runner.
     void set_vcache_drafter(w143a::VCacheGrammarDrafter* d) noexcept { runner_.set_vcache_drafter(d); }
+    // WAVE-145-B: server-owned CCD0 RCU repo-trie bridge (non-owning pointer in the runner).
+    void set_rcu_repo_trie(w144e::RcuRepoTrieBridge* b) noexcept { runner_.set_rcu_repo_trie(b); }
     bool submit(Request&& req, std::shared_ptr<SlotMailbox>& out_mailbox) {
         return runner_.submit(std::move(req), out_mailbox);
     }
@@ -4610,6 +4647,13 @@ public:
     }
     batch_cow::BatchCowPrefixStats batch_cow_prefix_stats() const noexcept {
         return runner_.batch_cow_prefix_stats();
+    }
+    // WAVE-145-B: lock-free /api/stats forwards.
+    batch_cow::GuardedFsmStats batch_cow_fsm_stats() const noexcept {
+        return runner_.batch_cow_fsm_stats();
+    }
+    Base::W145bZeroSyncStats w145b_zero_sync_stats() const noexcept {
+        return runner_.w145b_zero_sync_stats();
     }
     void active_lora_cohort_snapshot(bool& out_locked, std::string& out_stack_id) const {
         runner_.active_lora_cohort_snapshot(out_locked, out_stack_id);
@@ -4650,6 +4694,10 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         if (perf_audit::parse_bool_env(hf::env::get("NEFON_B4_PREFILL_INTERLEAVE")))
             opt.interleave_tokens = w124::slice_budget(hf::env::get("NEFON_B4_PREFILL_INTERLEAVE_TOKENS"));
         opt.batch_shared_cow_prefix = batch_shared_cow_prefix_enabled_;
+        // WAVE-145-B (N96-H41A, default OFF): guarded CoW-under-interleave 4-state FSM. Effective only
+        // together with NEFON_BATCH_SHARED_COW_PREFIX=1 inside the resumable (superbatch/interleave)
+        // prefill path; the static planner veto above is intentionally kept.
+        opt.batch_cow_interleave_fsm = batch_cow_interleave_fsm_enabled_;
         opt.batch_hugepage_and_unlock = batch_hugepage_and_unlock_enabled_;
         opt.b4_persistent_batch = b4_persistent_batch_gate_active(
             hetero_studio_batch_enabled_, b4_studio_turbo_enabled_, b4_persistent_batch_enabled_);
@@ -4684,8 +4732,12 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         // Wave-143-A (default OFF): arm the CCD0 drafter exactly once, before the first request
         // can be admitted, and hand the runner its non-owning pointer. The server owns it
         // because only the server has the decoded vocabulary the grammar source needs.
-        std::call_once(vcache_arm_once_, [this]() { vcache_drafter_arm(); });
+        std::call_once(vcache_arm_once_, [this]() {
+            vcache_drafter_arm();
+            rcu_repo_trie_arm(); // WAVE-145-B (default OFF): independent of the W143-A flag
+        });
         hetero_runner_->set_vcache_drafter(vcache_drafter_.get());
+        hetero_runner_->set_rcu_repo_trie(rcu_repo_trie_.get());
     }
     return hetero_runner_;
 }
@@ -13228,6 +13280,79 @@ void NemoChonkHttpServer::run() {
                     {"blocks_freed", bc.blocks_freed}
                 };
             }()},
+            // WAVE-145-B (N96-H41A): guarded CoW-under-interleave 4-state FSM telemetry.
+            {"batch_cow_fsm", [&]() -> nlohmann::json {
+                batch_cow::GuardedFsmStats fs{};
+                fs.enabled = batch_shared_cow_prefix_enabled_ && batch_cow_interleave_fsm_enabled_;
+                std::shared_ptr<HeteroBatchRunner> r;
+                {
+                    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                    r = hetero_runner_;
+                }
+                if (r) fs = r->batch_cow_fsm_stats();
+                return {
+                    {"cow_fsm_enabled", fs.enabled},
+                    {"cow_fsm_blocks_sealed", fs.blocks_sealed},
+                    {"cow_fsm_blocks_shared", fs.blocks_shared},
+                    {"cow_fsm_cow_splits", fs.cow_splits},
+                    {"cow_fsm_raw_blocked", fs.raw_blocked},
+                    {"cow_fsm_tokens_saved", fs.tokens_saved},
+                    {"cow_fsm_attaches", fs.attaches},
+                    {"cow_fsm_uaf_blocked", fs.uaf_blocked},
+                    {"cow_fsm_cancelled_unsealed", fs.cancelled_unsealed},
+                    {"cow_fsm_blocks_allocated", fs.blocks_allocated},
+                    {"cow_fsm_blocks_freed", fs.blocks_freed},
+                    {"cow_fsm_live_blocks", fs.live_blocks},
+                    {"cow_fsm_live_slots", fs.live_slots},
+                    {"cow_fsm_total_refcount", fs.total_refcount}
+                };
+            }()},
+            // WAVE-145-B (INV-H30B): CCD0 EPOCH_TAGGED_RCU shared repo suffix-trie live telemetry.
+            {"b4_vcache_rcu_trie", [&]() -> nlohmann::json {
+                w144e::RcuRepoTrieBridge::Stats rs{};
+                rs.armed = false;
+                std::shared_ptr<HeteroBatchRunner> rr;
+                w144e::RcuRepoTrieBridge* bridge = nullptr;
+                {   // armed inside ensure_hetero_batch_runner() under the same mutex
+                    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                    rr = hetero_runner_;
+                    bridge = rcu_repo_trie_.get();
+                }
+                if (bridge) rs = bridge->stats();
+                hf::nemochonk::HeteroStreamBatchRunner<ServerHeteroBackend>::W145bZeroSyncStats zs{};
+                if (rr) zs = rr->w145b_zero_sync_stats();
+                return {
+                    {"b4_vcache_rcu_trie_enabled", rs.armed},
+                    {"b4_vcache_rcu_trie_budget_bytes", rs.budget_bytes},
+                    {"b4_vcache_rcu_trie_effective_cap_mib", rs.effective_cap_mib},
+                    {"b4_vcache_rcu_trie_peak_ws_mib", rs.peak_ws_mib},
+                    {"b4_vcache_rcu_trie_margin_mib", rs.margin_mib},
+                    {"b4_vcache_rcu_trie_hits", rs.hits},
+                    {"b4_vcache_rcu_trie_misses", rs.misses},
+                    {"b4_vcache_rcu_trie_lookups", rs.lookups},
+                    {"b4_vcache_rcu_trie_stale_filtered", rs.stale_filtered},
+                    {"b4_vcache_rcu_trie_publishes", rs.publishes},
+                    {"b4_vcache_rcu_trie_delta_inserts", rs.delta_inserts},
+                    {"b4_vcache_rcu_trie_overflow_rejected", rs.overflow_rejected},
+                    {"b4_vcache_rcu_trie_file_edits", rs.file_edits},
+                    {"b4_vcache_rcu_trie_epoch_wraps", rs.epoch_wraps},
+                    {"b4_vcache_rcu_trie_prompts", rs.prompts},
+                    {"b4_vcache_rcu_trie_commits", rs.commits},
+                    {"b4_vcache_rcu_trie_pushed", rs.pushed},
+                    {"b4_vcache_rcu_trie_dropped", rs.dropped},
+                    {"b4_vcache_rcu_trie_bumps", rs.bumps},
+                    {"b4_vcache_rcu_trie_files_used", rs.files_used},
+                    {"b4_vcache_rcu_trie_zs_armed_rows", rs.zs_armed_rows},
+                    {"b4_vcache_rcu_trie_zs_fused_rows", rs.zs_fused_rows},
+                    {"b4_vcache_rcu_trie_zs_rcu_drafted", rs.zs_rcu_drafted},
+                    {"b4_vcache_rcu_trie_zs_rcu_accepted", rs.zs_rcu_accepted},
+                    {"b4_vcache_rcu_trie_backoffs", rs.backoffs},
+                    {"b4_vcache_zs_hybrid_armed_rows", zs.hybrid_armed_rows},
+                    {"b4_vcache_zs_hybrid_fused_rows", zs.hybrid_fused_rows},
+                    {"b4_vcache_zs_steps_injected", zs.steps_injected},
+                    {"b4_vcache_zs_steps_eligible", zs.steps_eligible}
+                };
+            }()},
             {"pro7_async_vision", [&]() -> nlohmann::json {
                 const pro7_async_vision::Pro7AsyncVisionStats st = pro7_async_vision_
                     ? pro7_async_vision_->stats()
@@ -13670,6 +13795,16 @@ void NemoChonkHttpServer::run() {
                     {"b4_elastic12_canonical_sort", w143a::parse_bool_env(std::getenv(w144b::kEnvElastic12CanonicalSort))},
                     {"b4_elastic12_canonical_key_count", static_cast<uint64_t>(w142a::canonical_key_count(
                         w143a::parse_bool_env(std::getenv(w144b::kEnvElastic12CanonicalSort))))},
+                    // Wave-145-A: Zero-hipGraphExec B=4 AQL-2 live replay + canonical Elastic-12 engine telemetry.
+                    {"b4_aql2_zero_exec_enabled", engine_.b4_aql2_zero_exec_enabled()},
+                    {"b4_aql2_zero_exec_captures", engine_.b4_aql2_zero_exec_captures()},
+                    {"b4_aql2_zero_exec_replays", engine_.b4_aql2_zero_exec_replays()},
+                    {"b4_aql2_zero_exec_fallbacks", engine_.b4_aql2_zero_exec_fallbacks()},
+                    {"b4_aql2_zero_exec_instantiates_skipped", engine_.b4_aql2_zero_exec_instantiates_skipped()},
+                    {"b4_aql2_zero_exec_reject_reason", engine_.b4_aql2_zero_exec_reject_reason()},
+                    {"b4_elastic12_canonical_sort_active", engine_.b4_elastic12_canonical_sort_active()},
+                    {"b4_elastic12_canonical_keys_observed", engine_.b4_elastic12_canonical_keys_observed()},
+                    {"b4_elastic12_kmin1_enforced", engine_.b4_elastic12_kmin1_enforced()},
                     {"b4_mtp_ragged_k4_enabled", engine_.b4_mtp_ragged_k4_enabled()},
                     {"b4_mtp_ragged_k4_slots", engine_.b4_mtp_ragged_k4_slots()},
                     {"b4_mtp_ragged_k1_slots", engine_.b4_mtp_ragged_k1_slots()},

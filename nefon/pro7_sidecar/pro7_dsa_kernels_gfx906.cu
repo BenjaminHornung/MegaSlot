@@ -5185,3 +5185,143 @@ hipError_t launch_w144d_pro7_score_page_summaries(
 } // namespace w144d
 } // namespace nemochonk
 } // namespace hf
+
+// ============================================================================
+// WAVE-145-D: Strictly additive N97-H52B Box2048 outward INT8 coarse prune
+//             kernel (1 Wave64 = 64 threads per super-block, M <= 12 queries).
+//             Outputs a 1-bit keep mask; fails closed (conservatively keeps)
+//             on any invalid box metadata, non-finite query, or non-finite
+//             threshold so false-prune rate is strictly 0.
+// ============================================================================
+namespace hf {
+namespace nemochonk {
+namespace w145d {
+
+static __device__ __forceinline__ void w145d_wave64_sum2(float& a, float& b) noexcept {
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        const float pa = __shfl_xor(a, off, 64);
+        const float pb = __shfl_xor(b, off, 64);
+        a += pa;
+        b += pb;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64, 4)
+void w145d_pro7_box2048_prune_kernel(
+    const float* __restrict__ queries,
+    const Box2048Int8* __restrict__ boxes,
+    const float* __restrict__ thresholds,
+    uint32_t* __restrict__ keep_mask_out,
+    uint32_t m_rows,
+    uint32_t n_boxes)
+{
+    const uint32_t box_idx = blockIdx.x;
+    const uint32_t lane    = threadIdx.x;
+    if (box_idx >= n_boxes || lane >= 64u) return;
+
+    const uint32_t mask_words = (n_boxes + 31u) >> 5;
+    const uint32_t word_idx   = box_idx >> 5;
+    const uint32_t bit_mask   = 1u << (box_idx & 31u);
+
+    const Box2048Int8& b = boxes[box_idx];
+    const uint32_t d0 = lane;
+    const uint32_t d1 = lane + 64u;
+
+    const int8_t min0_i = b.min_q[d0];
+    const int8_t max0_i = b.max_q[d0];
+    const int8_t min1_i = b.min_q[d1];
+    const int8_t max1_i = b.max_q[d1];
+    const float scale   = b.scale;
+
+    const bool bad_hdr =
+        ((b.flags & static_cast<uint8_t>(kBox2048FlagValid)) == 0u) ||
+        ((b.flags & static_cast<uint8_t>(kBox2048FlagBad)) != 0u) ||
+        (b.valid_tokens == 0u) ||
+        (b.valid_tokens > kBox2048Tokens) ||
+        !hf::pro7_sidecar::pro7_f32_isfinite(scale) ||
+        (scale < 0.0f);
+    const bool bad_bounds = (min0_i > max0_i) || (min1_i > max1_i);
+    const bool any_bad = bad_hdr || (__ballot(bad_bounds) != 0ull);
+
+    if (any_bad) {
+        // Fail-closed conservative keep: guaranteed 0 false prunes on corrupted metadata.
+        if (lane == 0u) {
+            for (uint32_t m = 0u; m < m_rows; ++m) {
+                atomicOr(&keep_mask_out[static_cast<size_t>(m) * mask_words + word_idx], bit_mask);
+            }
+        }
+        return;
+    }
+
+    const float min0 = static_cast<float>(min0_i);
+    const float max0 = static_cast<float>(max0_i);
+    const float min1 = static_cast<float>(min1_i);
+    const float max1 = static_cast<float>(max1_i);
+
+    for (uint32_t m = 0u; m < m_rows; ++m) {
+        const float* qrow = queries + static_cast<size_t>(m) * kIdxDim;
+        const float q0 = qrow[d0];
+        const float q1 = qrow[d1];
+        const float thr = thresholds[m];
+
+        const bool bad_q =
+            !hf::pro7_sidecar::pro7_f32_isfinite(q0) ||
+            !hf::pro7_sidecar::pro7_f32_isfinite(q1);
+        const bool any_bad_q = (__ballot(bad_q) != 0ull);
+
+        if (any_bad_q || !hf::pro7_sidecar::pro7_f32_isfinite(thr)) {
+            if (lane == 0u) {
+                atomicOr(&keep_mask_out[static_cast<size_t>(m) * mask_words + word_idx], bit_mask);
+            }
+            continue;
+        }
+
+        const float t0 = q0 * ((q0 >= 0.0f) ? max0 : min0);
+        const float t1 = q1 * ((q1 >= 0.0f) ? max1 : min1);
+        float ub    = t0 + t1;
+        float abs_s = fabsf(t0) + fabsf(t1);
+        w145d_wave64_sum2(ub, abs_s);
+
+        if (lane == 0u) {
+            const float ub_safe = (ub + abs_s * kUpperBoundRelEps) * scale;
+            const bool keep = !hf::pro7_sidecar::pro7_f32_isfinite(ub_safe) || (ub_safe >= thr);
+            if (keep) {
+                atomicOr(&keep_mask_out[static_cast<size_t>(m) * mask_words + word_idx], bit_mask);
+            }
+        }
+    }
+}
+
+#ifndef PRO7_CPU_TEST
+
+hipError_t launch_w145d_pro7_box2048_prune(
+    const float* queries,
+    const Box2048Int8* boxes,
+    const float* thresholds,
+    uint32_t* keep_mask_out,
+    uint32_t m_rows,
+    uint32_t n_boxes,
+    hipStream_t stream)
+{
+    if (m_rows == 0u || n_boxes == 0u) return hipSuccess;
+    if (m_rows > hf::pro7_sidecar::kMaxDecodeM ||
+        queries == nullptr || boxes == nullptr ||
+        thresholds == nullptr || keep_mask_out == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t mask_words = (n_boxes + 31u) >> 5;
+    const size_t mask_bytes = static_cast<size_t>(m_rows) * mask_words * sizeof(uint32_t);
+    const hipError_t zero_err = hipMemsetAsync(keep_mask_out, 0, mask_bytes, stream);
+    if (zero_err != hipSuccess) return zero_err;
+
+    w145d_pro7_box2048_prune_kernel<<<dim3(n_boxes), dim3(64u), 0, stream>>>(
+        queries, boxes, thresholds, keep_mask_out, m_rows, n_boxes);
+    return hipGetLastError();
+}
+
+#endif // PRO7_CPU_TEST
+
+} // namespace w145d
+} // namespace nemochonk
+} // namespace hf

@@ -3420,6 +3420,27 @@ if(BUILD_TESTING)
         target_link_options(test_w144_a_pro7_segb4_splitk_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w144_a_pro7_segb4_splitk_cpu COMMAND test_w144_a_pro7_segb4_splitk_cpu)
     endif()
+    # CPU-only: Wave-145-A live wiring of W143-E zero-hipGraphExec B=4 AQL-2 + W144-B canonical sorted
+    # Elastic-12 keys. Pure-C++ headers (zero external deps). Checks: settings_registry uniqueness + Bool/"0"
+    # for NEFON_B4_AQL2_ZERO_EXEC_LIVE / NEFON_B4_ELASTIC12_CANONICAL_SORT; w143e plan admission is strict
+    # fail-closed (0 nodes / Memset / Memcpy / unknown kernel / unpacked kernarg / invalid plan all reject) and
+    # should_skip_instantiate matches evaluate_b4_build_decision for every retention mode; the zero-exec slot
+    # state machine (live with exec==null, NotSubmitted -> FallbackEager, SubmittedUnknown -> poison, never
+    # FallbackHipGraphExec without an exec); w142a canonical_sort_gate refuses every k[b]-baking path and admits
+    # only the packet-driven ones; CanonicalKeyTracker exact distinct count over all 66 / 355 tuples; fairness
+    # floor keeps rows<=M, lifts only drafting slots, recomputes redistributed; and a static source audit of
+    # nemochonk_engine.cu (no cudaGraphLaunch(nullptr) reachable: null-exec guard + eager signal present,
+    # BatchGraphEntry::is_live used for lookup/pick/heal, instantiate is skipped only after a built session).
+    # ASan+UBSan, -UNDEBUG, strict.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w145_a_aql2_zeroexec_and_sorted_e12_cpu tests/test_w145_a_aql2_zeroexec_and_sorted_e12_cpu.cpp)
+        target_include_directories(test_w145_a_aql2_zeroexec_and_sorted_e12_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w145_a_aql2_zeroexec_and_sorted_e12_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w145_a_aql2_zeroexec_and_sorted_e12_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w145_a_aql2_zeroexec_and_sorted_e12_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w145_a_aql2_zeroexec_and_sorted_e12_cpu COMMAND test_w145_a_aql2_zeroexec_and_sorted_e12_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
         add_executable(test_w142_d_w100_moe_fusion_cpu tests/test_w142_d_w100_moe_fusion_cpu.cpp)
         target_include_directories(test_w142_d_w100_moe_fusion_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -3918,6 +3939,27 @@ if(BUILD_TESTING)
         add_test(NAME test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu
             COMMAND test_w144_e_rcu_vcache_trie_and_dyn_nret_cpu)
 
+        # WAVE-145-B (N96-H41A / INV-H30B): Guarded CoW-under-interleave 4-state FSM (256-tok
+        # blocks) + CCD0 48 MiB EPOCH_TAGGED_RCU shared repo suffix-trie live server wiring +
+        # pre-MTP zero-sync hybrid/RCU override (0% GPU, ASan+UBSan, -Wall -Wextra -Werror).
+        add_executable(test_w145_b_cow_fsm_and_rcu_trie_live_cpu
+            tests/test_w145_b_cow_fsm_and_rcu_trie_live_cpu.cpp)
+        target_include_directories(test_w145_b_cow_fsm_and_rcu_trie_live_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        if(NEFON_USE_HIP)
+            target_include_directories(test_w145_b_cow_fsm_and_rcu_trie_live_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+            target_compile_definitions(test_w145_b_cow_fsm_and_rcu_trie_live_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+            target_link_libraries(test_w145_b_cow_fsm_and_rcu_trie_live_cpu PRIVATE hip::host Threads::Threads)
+        else()
+            target_link_libraries(test_w145_b_cow_fsm_and_rcu_trie_live_cpu PRIVATE CUDA::cudart Threads::Threads)
+        endif()
+        target_compile_features(test_w145_b_cow_fsm_and_rcu_trie_live_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w145_b_cow_fsm_and_rcu_trie_live_cpu PRIVATE -Wall -Wextra -Werror -Wno-pedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w145_b_cow_fsm_and_rcu_trie_live_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w145_b_cow_fsm_and_rcu_trie_live_cpu
+            COMMAND test_w145_b_cow_fsm_and_rcu_trie_live_cpu)
+
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)
         target_include_directories(test_w122_p0_b4_slot_prefix_cache_cpu PRIVATE
@@ -4088,6 +4130,18 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     add_test(NAME test_w144_c_gdp_flush4_hetstate_ag_cpu COMMAND test_w144_c_gdp_flush4_hetstate_ag_cpu)
+
+    # CPU-only: Wave-145-C F2 BLOCK_SCALED_INT16_POW2 Chunkwise-WY GDP-H3 LDS ref + F3 fused gate+res+sum_sq.
+    add_executable(test_w145_c_wy_gdp_lds_and_f3_cpu tests/test_w145_c_wy_gdp_lds_and_f3_cpu.cpp)
+    target_include_directories(test_w145_c_wy_gdp_lds_and_f3_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w145_c_wy_gdp_lds_and_f3_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w145_c_wy_gdp_lds_and_f3_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w145_c_wy_gdp_lds_and_f3_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w145_c_wy_gdp_lds_and_f3_cpu COMMAND test_w145_c_wy_gdp_lds_and_f3_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

@@ -36,8 +36,13 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <chrono>
+#include <thread>
 #include <type_traits>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace hf {
 namespace nemochonk {
@@ -727,6 +732,434 @@ private:
     mutable std::atomic<uint64_t> delta_publishes_{0};
     mutable std::atomic<uint64_t> file_edits_{0};
     mutable std::atomic<uint64_t> epoch_wraps_{0};
+};
+
+// =============================================================================
+// WAVE-145-B live-server bridge for RcuSharedRepoTrie (INV-H30B wiring; default OFF via
+// NEFON_B4_VCACHE_SHARED_RCU_TRIE=1). Additive only: the trie class above is untouched.
+//
+// Threading contract (100% data-race-free):
+//   runner thread  : on_prompt() once per request, on_commit() per committed decode token
+//                    (O(1), 0 heap allocs, lock-free SPSC push), propose() per draft step
+//                    (wait-free lookup_with_reader, 0 heap allocs), note_verify() post-verify.
+//   writer thread  : the SINGLE trie writer. Drains the SPSC ring strictly in FIFO order, so a
+//                    BUMP(file) record enqueued at a prefix change publishes every older edit
+//                    under the OLD gen_epoch (stale-filtered from then on) and every newer edit
+//                    under the NEW one: 0.00% stale emissions after an edit.
+//   stats reader   : atomics only.
+// =============================================================================
+
+inline constexpr int      kRcuBridgeSlots       = 4;         // == W143-A kSlots (B=4)
+inline constexpr int      kRcuReaderHot         = 1;         // decode-thread reader slot (0 = lookup())
+inline constexpr int      kRcuCtxMax            = 8;         // == W143-A kSuffixNMax
+inline constexpr int      kRcuNMin              = 2;
+inline constexpr int      kRcuNMax              = 4;         // n-gram lengths fed from commits
+inline constexpr size_t   kRcuRingEntries       = 1u << 15;  // 32K records x 16 B = 512 KiB
+inline constexpr size_t   kRcuPromptTailTokens  = 2048;      // prompt tail fed on publish
+inline constexpr uint16_t kRcuInvalidFile       = 0;         // file ids start at 1
+inline constexpr size_t   kRcuTrackedFiles      = 512;       // < kMaxTrackedFiles
+inline constexpr size_t   kRcuPublishBatch      = 512;       // edits per publish_delta_batch
+inline constexpr double   kRcuAlpha             = 0.15;      // W135-D-style self-protection
+inline constexpr double   kRcuEmaFloor          = 0.35;
+inline constexpr uint32_t kRcuEmaTokens         = 12;
+inline constexpr int      kRcuBackoffSteps      = 32;
+inline constexpr float    kRcuAugmentConfidence = 0.60f;     // == W143-A K0Config::min_confidence floor
+
+struct RcuRingRecord {  // exactly 16 bytes (natural padding: 8 + 4 + 2 + 1 = 15 -> 16)
+    uint64_t key_hash = 0;  // Edit: hash_suffix_key(ctx[-n:], n);  Bump: unused
+    int32_t  next     = 0;  // Edit: committed token
+    uint16_t file_id  = 0;  // [1, kRcuTrackedFiles]
+    uint8_t  kind     = 0;  // 0 = Edit, 1 = Bump(file)
+};
+static_assert(sizeof(RcuRingRecord) == 16, "RcuRingRecord must be exact 16 bytes");
+static_assert(std::is_trivially_copyable_v<RcuRingRecord>, "RcuRingRecord must be trivially copyable");
+
+class RcuRepoTrieBridge {
+public:
+    struct FileEntry {
+        bool     used        = false;
+        uint64_t hash        = 0;   // session / repo namespace hash
+        uint64_t prefix_key  = 0;   // hash of the prompt's leading tokens (edit detector)
+        bool     prefix_set  = false;
+    };
+
+    struct Stats {
+        bool     armed          = false;
+        size_t   budget_bytes   = 0;
+        double   effective_cap_mib = 0.0;
+        double   peak_ws_mib    = 0.0;
+        double   margin_mib     = 0.0;
+        uint64_t lookups = 0, hits = 0, misses = 0, stale_filtered = 0, poison_filtered = 0;
+        uint64_t publishes = 0, delta_inserts = 0, overflow_rejected = 0, file_edits = 0, epoch_wraps = 0;
+        uint64_t prompts = 0, commits = 0, pushed = 0, dropped = 0, bumps = 0, applied = 0, backoffs = 0;
+        uint64_t zs_armed_rows = 0, zs_fused_rows = 0, zs_rcu_drafted = 0, zs_rcu_accepted = 0;
+        size_t   ring_used = 0;
+        size_t   files_used = 0;
+    };
+
+    RcuRepoTrieBridge() = default;
+    ~RcuRepoTrieBridge() { stop_writer(); }
+    RcuRepoTrieBridge(const RcuRepoTrieBridge&) = delete;
+    RcuRepoTrieBridge& operator=(const RcuRepoTrieBridge&) = delete;
+
+    // Exact CCD0 96 MiB L3 budget guard (plan_vcache_rcu_budget): fail-closed when the planner
+    // rejects (>= 64 MiB hard-kill, FULL_COPY_2x >= 32 MiB, peak > 96 MiB). The byte overrides
+    // exist for compact CPU unit tests only and are clamped to the approved cap.
+    VcacheRcuBudgetDecision arm(const VcacheRcuBudgetRequest& req,
+                                size_t base_bytes_override = 0,
+                                size_t delta_bytes_override = 0) {
+        const VcacheRcuBudgetDecision dec = trie_.init(req, base_bytes_override, delta_bytes_override);
+        if (!dec.ok) {
+            budget_bytes_ = 0;
+            return dec;
+        }
+        budget_bytes_ = trie_.base_bytes() + 2u * trie_.delta_bytes();
+        ring_.assign(kRcuRingEntries, RcuRingRecord{});
+        head_.store(0u, std::memory_order_relaxed);
+        tail_.store(0u, std::memory_order_relaxed);
+        batch_buf_.reserve(kRcuPublishBatch);
+        for (auto& f : files_) f = FileEntry{};
+        files_used_.store(0u, std::memory_order_relaxed);
+        for (int s = 0; s < kRcuBridgeSlots; ++s) reset_slot_state(s);
+        return dec;
+    }
+
+    bool   armed() const noexcept { return trie_.initialized(); }
+    size_t budget_bytes() const noexcept { return budget_bytes_; }
+    const VcacheRcuBudgetDecision& budget() const noexcept { return trie_.budget(); }
+    const RcuSharedRepoTrie& trie() const noexcept { return trie_; }
+
+    // Background writer (the single trie writer). `core_mask` = sched_setaffinity CPU set
+    // (0 = no pinning); the server passes the CCD0 mask on the 7950X3D.
+    void start_writer(uint64_t core_mask = 0) {
+        if (!armed() || writer_.joinable()) return;
+        writer_mask_ = core_mask;
+        stop_.store(false, std::memory_order_release);
+        writer_ = std::thread([this]() { writer_loop(); });
+    }
+    void stop_writer() noexcept {
+        if (!writer_.joinable()) return;
+        stop_.store(true, std::memory_order_release);
+        writer_.join();
+    }
+    bool writer_running() const noexcept { return writer_.joinable(); }
+
+    // ---- runner thread: once per request (admission) -------------------------------------------
+    // `session_hash` names the file/repo namespace; `prefix_key` hashes the prompt's leading
+    // tokens. A changed prefix bumps the file's gen_epoch (stale-filter) BEFORE the new edits.
+    // Returns the file id (kRcuInvalidFile = table full -> this request bypasses the trie).
+    uint16_t on_prompt(int slot, uint64_t session_hash, uint64_t prefix_key,
+                       const int64_t* toks, size_t n) noexcept {
+        if (!armed() || slot < 0 || slot >= kRcuBridgeSlots || !toks) return kRcuInvalidFile;
+        const uint16_t fid = intern_file(session_hash);
+        if (fid == kRcuInvalidFile) return kRcuInvalidFile;
+        FileEntry& fe = files_[static_cast<size_t>(fid - 1u)];
+        if (fe.prefix_set && fe.prefix_key != prefix_key) {
+            // Prefix changed: bump BEFORE the new edits so every older entry for this file is
+            // stale-filtered from now on (0.00 % stale emissions). A brand-new file needs no bump.
+            push(make_bump(fid));
+            bumps_.fetch_add(1u, std::memory_order_relaxed);
+        }
+        fe.prefix_set = true;
+        fe.prefix_key = prefix_key;
+        slot_file_[static_cast<size_t>(slot)] = fid;
+        reset_slot_state(slot);
+        const size_t tail = std::min(n, kRcuPromptTailTokens);
+        int32_t ctx[kRcuCtxMax] = {};
+        int cl = 0;
+        for (size_t i = n - tail; i < n; ++i) {
+            const int64_t t = toks[i];
+            if (t < 0 || t > 0x7fffffff) { cl = 0; continue; }
+            push_ngrams(fid, ctx, cl, static_cast<int32_t>(t));
+            push_ctx(ctx, cl, static_cast<int32_t>(t));
+        }
+        prompts_.fetch_add(1u, std::memory_order_relaxed);
+        return fid;
+    }
+
+    // ---- runner thread: per committed decode token. O(1), 0 heap allocs, lock-free -------------
+    void on_commit(int slot, int32_t tok) noexcept {
+        if (!armed() || slot < 0 || slot >= kRcuBridgeSlots) return;
+        const uint16_t fid = slot_file_[static_cast<size_t>(slot)];
+        if (fid == kRcuInvalidFile) return;
+        int& cl = slot_len_[static_cast<size_t>(slot)];
+        int32_t* ctx = slot_ctx_.data() + static_cast<size_t>(slot) * kRcuCtxMax;
+        if (tok < 0) { cl = 0; return; }  // chain break
+        push_ngrams(fid, ctx, cl, tok);
+        push_ctx(ctx, cl, tok);
+        commits_.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    // ---- runner thread: per draft step. Wait-free, 0 heap allocs --------------------------------
+    // Longest-match-first over n = 8..2 on the slot's committed context extended by the tokens
+    // already drafted. Every proposed token still goes through the exact GPU verify (TVD=0).
+    // `reader` must be unique per calling thread (kRcuReaderHot for the decode thread).
+    int propose_with_reader(int reader, int slot, int32_t* ids, int k_cur, int k_max) const noexcept {
+        if (!trie_.initialized() || slot < 0 || slot >= kRcuBridgeSlots || !ids ||
+            k_cur >= k_max || k_cur < 0) {
+            return k_cur;
+        }
+        if (slot_backoff_[static_cast<size_t>(slot)] > 0) return k_cur;  // self-protection
+        int32_t ctx[2 * kRcuCtxMax] = {};
+        int cl = 0;
+        const int have = slot_len_[static_cast<size_t>(slot)];
+        for (int i = 0; i < have && i < kRcuCtxMax; ++i)
+            ctx[cl++] = slot_ctx_[static_cast<size_t>(slot) * kRcuCtxMax + static_cast<size_t>(i)];
+        for (int i = 0; i < k_cur && i < kRcuCtxMax; ++i) push_ctx(ctx, cl, ids[i]);
+        int k = k_cur;
+        while (k < k_max) {
+            bool hit = false;
+            for (int nn = std::min(cl, kRcuCtxMax); nn >= kRcuNMin; --nn) {
+                const RcuLookupResult r = trie_.lookup_with_reader(
+                    static_cast<size_t>(reader), hash_suffix_key(ctx + (cl - nn), static_cast<size_t>(nn)));
+                if (r.hit) {
+                    ids[k++] = r.next_token;
+                    push_ctx(ctx, cl, r.next_token);
+                    hit = true;
+                    hits_.fetch_add(1u, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            if (!hit) {
+                misses_.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            }
+        }
+        return k;
+    }
+    int propose(int slot, int32_t* ids, int k_cur, int k_max) const noexcept {
+        return propose_with_reader(kRcuReaderHot, slot, ids, k_cur, k_max);
+    }
+
+    // ---- post-verify: acceptance sample for the RCU-contributed tokens of a fused step ----------
+    void note_verify(int slot, int drafted, int accepted) noexcept {
+        if (slot < 0 || slot >= kRcuBridgeSlots) return;
+        int& backoff = slot_backoff_[static_cast<size_t>(slot)];
+        if (backoff > 0) { --backoff; return; }
+        zs_rcu_drafted_.fetch_add(static_cast<uint64_t>(std::max(0, drafted)), std::memory_order_relaxed);
+        zs_rcu_accepted_.fetch_add(static_cast<uint64_t>(std::max(0, accepted)), std::memory_order_relaxed);
+        if (drafted <= 0) return;
+        const double sample = static_cast<double>(std::clamp(accepted, 0, drafted)) /
+                              static_cast<double>(drafted);
+        double& ema = slot_ema_[static_cast<size_t>(slot)];
+        ema = kRcuAlpha * sample + (1.0 - kRcuAlpha) * ema;
+        uint32_t& seen = slot_drafted_[static_cast<size_t>(slot)];
+        seen += static_cast<uint32_t>(drafted);
+        if (seen >= kRcuEmaTokens && ema < kRcuEmaFloor) {
+            backoff = kRcuBackoffSteps;
+            seen = 0;
+            ema = 0.75;
+            backoffs_.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    int slot_backoff(int slot) const noexcept {
+        return (slot >= 0 && slot < kRcuBridgeSlots) ? slot_backoff_[static_cast<size_t>(slot)] : 0;
+    }
+
+    // ---- zero-sync fusion telemetry (runner thread) --------------------------------------------
+    void note_zs_armed(int rows) noexcept { if (rows > 0) zs_armed_rows_.fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed); }
+    void note_zs_fused(int rows) noexcept  { if (rows > 0) zs_fused_rows_.fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed); }
+
+    // ---- writer thread ------------------------------------------------------------------------
+    // Drains the ring in FIFO order. Returns the number of records processed.
+    size_t drain_writer() noexcept {
+        if (!trie_.initialized()) return 0u;
+        size_t done = 0u;
+        uint64_t t = tail_.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint64_t h = head_.load(std::memory_order_acquire);
+            if (t >= h) break;
+            for (; t < h; ++t) {
+                const RcuRingRecord r = ring_[t & (kRcuRingEntries - 1u)];
+                if (r.kind == 1u) {
+                    flush_batch(t);
+                    (void)trie_.bump_file_epoch(r.file_id);
+                } else if (r.file_id != kRcuInvalidFile && r.file_id <= kRcuTrackedFiles) {
+                    RcuSharedRepoTrie::DeltaEdit e{};
+                    e.key_hash  = r.key_hash;
+                    e.next_token = r.next;
+                    e.file_id   = r.file_id;
+                    batch_buf_.push_back(e);
+                    if (batch_buf_.size() >= kRcuPublishBatch) flush_batch(t + 1u);
+                }
+                ++done;
+            }
+        }
+        flush_batch(t);
+        return done;
+    }
+
+    Stats stats() const noexcept {
+        Stats s{};
+        s.armed  = trie_.initialized();
+        s.budget_bytes = budget_bytes_;
+        if (s.armed) {
+            s.effective_cap_mib = trie_.budget().effective_cap_mib;
+            s.peak_ws_mib       = trie_.budget().peak_ws_mib;
+            s.margin_mib        = trie_.budget().margin_mib;
+        }
+        const RcuTrieTelemetry t = trie_.telemetry();
+        s.lookups            = t.lookups;
+        s.hits               = t.hits_base + t.hits_delta;
+        s.misses             = t.misses;
+        s.stale_filtered     = t.stale_filtered;
+        s.poison_filtered    = t.poison_filtered;
+        s.publishes          = t.delta_publishes;
+        s.delta_inserts      = t.delta_inserts;
+        s.overflow_rejected  = t.delta_overflow_rejected;
+        s.file_edits         = t.file_edits;
+        s.epoch_wraps        = t.epoch_wraps;
+        s.prompts            = prompts_.load(std::memory_order_relaxed);
+        s.commits            = commits_.load(std::memory_order_relaxed);
+        s.pushed             = pushed_.load(std::memory_order_relaxed);
+        s.dropped            = dropped_.load(std::memory_order_relaxed);
+        s.bumps              = bumps_.load(std::memory_order_relaxed);
+        s.applied            = applied_.load(std::memory_order_relaxed);
+        s.backoffs           = backoffs_.load(std::memory_order_relaxed);
+        s.zs_armed_rows      = zs_armed_rows_.load(std::memory_order_relaxed);
+        s.zs_fused_rows      = zs_fused_rows_.load(std::memory_order_relaxed);
+        s.zs_rcu_drafted     = zs_rcu_drafted_.load(std::memory_order_relaxed);
+        s.zs_rcu_accepted    = zs_rcu_accepted_.load(std::memory_order_relaxed);
+        const uint64_t h = head_.load(std::memory_order_acquire);
+        const uint64_t tl = tail_.load(std::memory_order_acquire);
+        s.ring_used = static_cast<size_t>(h - tl);
+        s.files_used = files_used_.load(std::memory_order_relaxed);
+        return s;
+    }
+
+    uint16_t file_epoch(uint16_t file_id) const noexcept { return trie_.file_epoch(file_id); }
+    uint16_t slot_file(int slot) const noexcept {
+        return (slot >= 0 && slot < kRcuBridgeSlots) ? slot_file_[static_cast<size_t>(slot)] : kRcuInvalidFile;
+    }
+    int slot_ctx_len(int slot) const noexcept {
+        return (slot >= 0 && slot < kRcuBridgeSlots) ? slot_len_[static_cast<size_t>(slot)] : 0;
+    }
+
+    static RcuRingRecord make_edit(uint64_t key_hash, int32_t next, uint16_t file_id) noexcept {
+        RcuRingRecord r{};
+        r.key_hash = key_hash;
+        r.next     = next;
+        r.file_id  = file_id;
+        r.kind     = 0u;
+        return r;
+    }
+    static RcuRingRecord make_bump(uint16_t file_id) noexcept {
+        RcuRingRecord r{};
+        r.file_id = file_id;
+        r.kind    = 1u;
+        return r;
+    }
+    static uint64_t hash_tokens(const int64_t* toks, size_t n) noexcept {  // prefix_key helper
+        uint64_t h = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(n);
+        if (!toks) return h;
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t t = toks[i];
+            h = splitmix64_mix(h ^ static_cast<uint64_t>(t < 0 ? int64_t{-1} : t));
+        }
+        return h;
+    }
+
+private:
+    static void push_ctx(int32_t* ctx, int& cl, int32_t tok) noexcept {
+        if (cl < kRcuCtxMax) {
+            ctx[cl++] = tok;
+        } else {
+            for (int i = 1; i < kRcuCtxMax; ++i) ctx[i - 1] = ctx[i];
+            ctx[kRcuCtxMax - 1] = tok;
+        }
+    }
+    void push_ngrams(uint16_t fid, const int32_t* ctx, int cl, int32_t next) noexcept {
+        for (int nn = kRcuNMin; nn <= kRcuNMax && nn <= cl; ++nn) {
+            push(make_edit(hash_suffix_key(ctx + (cl - nn), static_cast<size_t>(nn)), next, fid));
+        }
+    }
+    void push(const RcuRingRecord& r) noexcept {
+        const uint64_t h = head_.load(std::memory_order_relaxed);
+        if (h - tail_.load(std::memory_order_acquire) >= kRcuRingEntries) {
+            dropped_.fetch_add(1u, std::memory_order_relaxed);  // bounded memory: drop, never block
+            return;
+        }
+        ring_[h & (kRcuRingEntries - 1u)] = r;
+        head_.store(h + 1u, std::memory_order_release);
+        pushed_.fetch_add(1u, std::memory_order_relaxed);
+    }
+    void flush_batch(uint64_t upto) noexcept {
+        if (!batch_buf_.empty()) {
+            applied_.fetch_add(trie_.publish_delta_batch(batch_buf_.data(), batch_buf_.size(), true),
+                               std::memory_order_relaxed);
+            batch_buf_.clear();
+        }
+        tail_.store(upto, std::memory_order_release);
+    }
+    uint16_t intern_file(uint64_t session_hash) noexcept {
+        if (session_hash == 0) session_hash = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < kRcuTrackedFiles; ++i) {
+            if (files_[i].used && files_[i].hash == session_hash) return static_cast<uint16_t>(i + 1u);
+        }
+        for (size_t i = 0; i < kRcuTrackedFiles; ++i) {
+            if (!files_[i].used) {
+                files_[i] = FileEntry{true, session_hash, 0u, false};
+                files_used_.fetch_add(1u, std::memory_order_relaxed);
+                return static_cast<uint16_t>(i + 1u);
+            }
+        }
+        return kRcuInvalidFile;  // table full: fail-closed bypass
+    }
+    void reset_slot_state(int slot) noexcept {
+        slot_len_[static_cast<size_t>(slot)]     = 0;
+        slot_ema_[static_cast<size_t>(slot)]     = 0.75;
+        slot_drafted_[static_cast<size_t>(slot)] = 0;
+        slot_backoff_[static_cast<size_t>(slot)] = 0;
+    }
+    void writer_loop() noexcept {
+#if defined(__linux__)
+        if (writer_mask_ != 0) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (int c = 0; c < 64 && c < static_cast<int>(sizeof(cpu_set_t) * 8u); ++c) {
+                if ((writer_mask_ >> c) & 1u) CPU_SET(c, &set);
+            }
+            (void)sched_setaffinity(0, sizeof(set), &set);
+        }
+#endif
+        while (!stop_.load(std::memory_order_acquire)) {
+            if (drain_writer() > 0u) continue;
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+        drain_writer();
+    }
+
+    RcuSharedRepoTrie trie_{};
+    size_t budget_bytes_ = 0;
+    std::vector<RcuRingRecord> ring_;
+    alignas(64) std::atomic<uint64_t> head_{0};
+    alignas(64) std::atomic<uint64_t> tail_{0};
+    std::vector<RcuSharedRepoTrie::DeltaEdit> batch_buf_;
+    std::array<FileEntry, kRcuTrackedFiles> files_{};
+    std::array<int32_t, kRcuBridgeSlots * kRcuCtxMax> slot_ctx_{};
+    std::array<int, kRcuBridgeSlots> slot_len_{};
+    std::array<uint16_t, kRcuBridgeSlots> slot_file_{};
+    std::array<double, kRcuBridgeSlots> slot_ema_{};
+    std::array<uint32_t, kRcuBridgeSlots> slot_drafted_{};
+    std::array<int, kRcuBridgeSlots> slot_backoff_{};
+    std::thread writer_;
+    std::atomic<bool> stop_{false};
+    uint64_t writer_mask_ = 0;
+
+    mutable std::atomic<uint64_t> prompts_{0};
+    mutable std::atomic<uint64_t> commits_{0};
+    mutable std::atomic<uint64_t> pushed_{0};
+    std::atomic<uint64_t> dropped_{0};
+    std::atomic<uint64_t> bumps_{0};
+    std::atomic<size_t>   files_used_{0};
+    std::atomic<uint64_t> applied_{0};
+    std::atomic<uint64_t> backoffs_{0};
+    std::atomic<uint64_t> zs_armed_rows_{0};
+    std::atomic<uint64_t> zs_fused_rows_{0};
+    std::atomic<uint64_t> zs_rcu_drafted_{0};
+    std::atomic<uint64_t> zs_rcu_accepted_{0};
+    mutable std::atomic<uint64_t> hits_{0};
+    mutable std::atomic<uint64_t> misses_{0};
 };
 
 // Exact greedy TVD=0 speculative contract check:

@@ -29,6 +29,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -834,6 +835,623 @@ private:
             }
         }
         return out;
+    }
+};
+
+// ============================================================================
+// WAVE-145-B / N96-H41A: Guarded CoW-under-Interleave 4-State FSM (256-tok blocks)
+//
+// WHY: the static B=2..4 planner above (process_prefill_batch_cow) is vetoed whenever
+// NEFON_B4_PREFILL_INTERLEAVE / SUPERBATCH is on -- a plan owns whole ranges and cannot
+// resume a partially filled slot -- so interleaved cohorts never shared one block
+// (Watchdog #56: live_blocks = 0 despite 59.13M reused prefix tokens). Deleting that veto
+// naively is NOT an option: the fork would copy from a representative whose live GDP-H3
+// recurrent state sits at a different position than the fork point (RAW / UAF / TVD != 0).
+//
+// The FSM keeps the EXACT 256-token physical block granularity (a global 64-tok decode
+// page table is KILL: -0.496 MiB but +2..40% gather indirection) and only lets a follower
+// attach to a block that is SEALED_RO / SHARED, from a source slot that is STILL
+// PREFILLING and whose prefill cursor sits EXACTLY on the attach boundary: the live
+// GDP-H3 state of a slot is at its cursor and NemoChonkEngine::copy_slot_prefix_from
+// copies that live state, so an exact-cursor fork is bit-identical to an independent
+// prefill (0 TVD). Everything else falls back cleanly to independent prefill.
+//
+// States (per physical 256-tok prefix block):
+//   OWNER_PREFILLING -> SEALED_RO -> SHARED -> COW_SPLIT -> FREED
+//   OWNER_PREFILLING -> FREED                          (owner cancelled mid-block)
+//   SEALED_RO / SHARED / COW_SPLIT -> FREED            (last ref AND no in-flight reader)
+//
+// Invariants (every transition; checked by check_invariants() and the W145-B CPU test):
+//   I1 a follower attaches ONLY to SEALED_RO / SHARED blocks, NEVER to OWNER_PREFILLING
+//      (0 RAW). A hash-matching block that is still being prefilled is counted as raw_blocked
+//      and the follower either waits for the sealed boundary (next tick) or prefills the
+//      unsealed tail independently.
+//   I2 OWNER_PREFILLING -> SEALED_RO only once the owner's cursor covers the FULL block and
+//      the block lies below seal_limit (the W124 aligned() boundary that excludes the V4 tail),
+//      after the contiguous chain hash + exact token compare + LoRA/effort compat key match.
+//   I3 any mutation by a sharer (refcount > 1) forks: SHARED -> COW_SPLIT, old refcount--,
+//      and the old block is freed only at refcount == 0 AND readers == 0 (0 UAF / 0 leak).
+//   I4 owner cancellation releases its OWNER_PREFILLING blocks only; sealed shared ancestors
+//      and every other sharer are untouched.
+//   I5 strictly CONTIGUOUS prefix: the chain hash starts at position 0, so a block whose tokens
+//      recur at a non-prefix position can never match (no 0-RoPE non-prefix dedup: the 4
+//      preceding GDP-H3 layers drift).
+//
+// Runner-thread only (owned by HeteroStreamBatchRunner exactly like BatchCowPrefixTree).
+// ============================================================================
+
+inline constexpr int kMaxFsmSlots = 16; // slot ids must lie in [0, kMaxFsmSlots)
+
+enum class GuardedState : uint8_t {
+    FREED            = 0,
+    OWNER_PREFILLING = 1,
+    SEALED_RO        = 2,
+    SHARED           = 3,
+    COW_SPLIT        = 4,
+};
+
+inline constexpr const char* guarded_state_name(GuardedState s) noexcept {
+    switch (s) {
+        case GuardedState::FREED:            return "FREED";
+        case GuardedState::OWNER_PREFILLING: return "OWNER_PREFILLING";
+        case GuardedState::SEALED_RO:        return "SEALED_RO";
+        case GuardedState::SHARED:           return "SHARED";
+        case GuardedState::COW_SPLIT:        return "COW_SPLIT";
+    }
+    return "?";
+}
+
+struct GuardedBlock {
+    uint32_t    id          = kInvalidBlockId;
+    uint32_t    generation  = 0;                // bumped on every (re)allocation: ABA guard
+    GuardedState state      = GuardedState::FREED;
+    uint32_t    refcount    = 0;                // registered slots holding this block
+    uint32_t    readers     = 0;                // in-flight copy_slot_prefix_from readers
+    int32_t     owner_slot  = -1;
+    uint32_t    parent      = kInvalidBlockId;  // hint only (never dereferenced for liveness)
+    uint32_t    depth       = 0;                // logical 256-tok block index from position 0
+    BlockHash128 hash{};                        // CONTIGUOUS chain hash from position 0
+    uint64_t    compat_key  = 0;                // LoRA / effort / V4-skip compatibility class
+    std::vector<uint8_t> payload;               // optional test backing (0 B in the live server)
+};
+
+struct AttachCandidate {
+    bool     ok                = false;
+    int      src_slot          = -1;
+    size_t   blocks            = 0;
+    size_t   tokens            = 0;    // == blocks * block_size (always 256-aligned)
+    uint64_t src_chain_version = 0;    // ABA guard for attach() / begin_read()
+};
+
+struct GuardedFsmStats {
+    bool     enabled                = false;
+    uint64_t blocks_sealed          = 0;
+    uint64_t blocks_shared           = 0;
+    uint64_t cow_splits              = 0;
+    uint64_t raw_blocked             = 0;
+    uint64_t tokens_saved            = 0;
+    uint64_t attaches                = 0;
+    uint64_t uaf_blocked             = 0;
+    uint64_t cancelled_unsealed      = 0;
+    uint64_t blocks_allocated        = 0;
+    uint64_t blocks_freed            = 0;
+    size_t   live_blocks             = 0;
+    size_t   live_slots              = 0;
+    size_t   total_refcount          = 0;
+};
+
+class GuardedCowInterleaveFsm {
+public:
+    explicit GuardedCowInterleaveFsm(size_t block_size = kDefaultBlockSize) noexcept
+        : block_size_(std::max<size_t>(1u, block_size)) {}
+
+    // Drop every slot/block (server stop / gate preempt). Cumulative counters persist.
+    void clear() noexcept {
+        for (auto& s : slots_) s = SlotState{};
+        blocks_.clear();
+        free_ids_.clear();
+        live_blocks_ = 0;
+    }
+
+    size_t block_size() const noexcept { return block_size_; }
+    bool   registered(int slot) const noexcept {
+        return slot >= 0 && slot < kMaxFsmSlots && slots_[static_cast<size_t>(slot)].registered;
+    }
+    size_t slot_cursor(int slot) const noexcept {
+        return registered(slot) ? slots_[static_cast<size_t>(slot)].cursor : 0u;
+    }
+    const std::vector<uint32_t>* slot_chain(int slot) const noexcept {
+        return registered(slot) ? &slots_[static_cast<size_t>(slot)].chain : nullptr;
+    }
+    // Generation-checked access: nullptr whenever (id, gen) is stale (0 UAF by construction).
+    const GuardedBlock* block(uint32_t id, uint32_t gen) const noexcept {
+        return alive(id, gen) ? &blocks_[id] : nullptr;
+    }
+    const GuardedBlock* chain_block(int slot, size_t idx) const noexcept {
+        if (!registered(slot)) return nullptr;
+        const SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (idx >= s.chain.size()) return nullptr;
+        return block(s.chain[idx], s.chain_gen[idx]);
+    }
+
+    // ---- (1) registration: once per slot lifetime, BEFORE its first prefill slice ----------
+    // `n` prompt tokens; `seal_limit` = max position that may ever be sealed (W124 aligned()).
+    // Re-registering a live slot releases the previous chain first (slot reuse is leak-free).
+    bool register_slot(int slot, const int64_t* toks, size_t n, uint64_t compat_key, size_t seal_limit) {
+        if (slot < 0 || slot >= kMaxFsmSlots || (!toks && n > 0u)) return false;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (s.registered) release_slot(slot);
+        const size_t n_full = std::min(n, seal_limit) / block_size_;
+        s.tokens.assign(toks, toks + n);
+        s.hashes.assign(n_full, BlockHash128{});
+        BlockHash128 h{};
+        for (size_t k = 0; k < n_full; ++k) {
+            h = hash_token_block(h, toks + k * block_size_, block_size_);
+            s.hashes[k] = h;
+        }
+        s.registered    = true;
+        s.decoding      = false;
+        s.compat_key    = compat_key;
+        s.total         = n;
+        s.seal_limit    = seal_limit;
+        s.cursor        = 0u;
+        s.sealed        = 0u;
+        s.chain_version = ++version_counter_;
+        return true;
+    }
+
+    // ---- (2) owner progress hooks, wrapped around EVERY backend prefill slice ---------------
+    // [start, end) is the slice the backend is about to run for this slot.
+    void on_slice_begin(int slot, size_t start, size_t end) noexcept {
+        if (!registered(slot)) return;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        const size_t lim  = std::min(end, s.seal_limit);
+        const size_t last = (lim + block_size_ - 1u) / block_size_; // exclusive block index
+        for (size_t k = s.chain.size(); k < last && k < s.hashes.size(); ++k) {
+            const uint32_t parent = (k > 0u) ? s.chain[k - 1u] : kInvalidBlockId;
+            const uint32_t id = alloc_block(parent, static_cast<uint32_t>(k), s.hashes[k],
+                                            s.compat_key, slot);
+            blocks_[id].state    = GuardedState::OWNER_PREFILLING;
+            blocks_[id].refcount = 1u;
+            s.chain.push_back(id);
+            s.chain_gen.push_back(blocks_[id].generation);
+        }
+        (void)start;
+    }
+
+    // The backend finished [.., cursor) for this slot: seal every FULLY covered block.
+    // Returns the number of blocks that transitioned OWNER_PREFILLING -> SEALED_RO.
+    size_t on_slice_end(int slot, size_t cursor) noexcept {
+        if (!registered(slot)) return 0u;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        s.cursor = std::min(cursor, s.total);
+        const size_t upto = std::min(std::min(s.cursor, s.seal_limit) / block_size_, s.chain.size());
+        size_t newly = 0u;
+        for (size_t k = s.sealed; k < upto; ++k) {
+            GuardedBlock& b = blocks_[s.chain[k]];
+            if (b.state == GuardedState::OWNER_PREFILLING) {
+                if (b.hash != s.hashes[k]) break; // impossible: chain integrity
+                b.state = GuardedState::SEALED_RO; // I2
+                ++blocks_sealed_;
+                ++newly;
+            }
+            s.sealed = k + 1u;
+        }
+        return newly;
+    }
+
+    // The slice was cancelled / threw mid-way: drop every unsealed block of this slot (I4).
+    // Sealed ancestors (and every other sharer) are untouched.
+    void on_slice_abort(int slot) noexcept {
+        if (!registered(slot)) return;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        for (size_t k = s.chain.size(); k-- > s.sealed;) {
+            const uint32_t id = s.chain[k];
+            if (alive(id, s.chain_gen[k]) && blocks_[id].state == GuardedState::OWNER_PREFILLING &&
+                blocks_[id].owner_slot == slot) {
+                blocks_[id].refcount = 0u;
+                ++cancelled_unsealed_;
+                free_block(id); // OWNER_PREFILLING blocks can never have readers (I1)
+            }
+        }
+        s.chain.resize(s.sealed);
+        s.chain_gen.resize(s.sealed);
+        s.chain_version = ++version_counter_;
+    }
+
+    // Prefill finished: the slot's live GDP-H3 state starts advancing with decode, so it is
+    // no longer an attach SOURCE (its blocks stay alive as shared ancestors until release).
+    void on_prefill_complete(int slot) noexcept {
+        if (registered(slot)) slots_[static_cast<size_t>(slot)].decoding = true;
+    }
+
+    // ---- (3) follower query: longest sealed chain from another STILL-PREFILLING slot ---------
+    // that (a) matches this slot's contiguous prefix (hash + exact tokens + compat key),
+    // (b) ends EXACTLY at the source's prefill cursor (live GDP-H3 state consistency), and
+    // (c) lies within [min_tokens, max_tokens] (max = this slot's aligned() boundary).
+    AttachCandidate find_attachable_prefix(int slot, size_t min_tokens, size_t max_tokens) noexcept {
+        AttachCandidate best{};
+        if (!registered(slot)) return best;
+        const SlotState& s = slots_[static_cast<size_t>(slot)];
+        bool blocked_seen = false;
+        for (int t = 0; t < kMaxFsmSlots; ++t) {
+            if (t == slot) continue;
+            const SlotState& o = slots_[static_cast<size_t>(t)];
+            if (!o.registered || o.decoding || o.compat_key != s.compat_key) continue;
+            size_t L = 0u;
+            while (L < o.sealed && L < s.hashes.size() &&
+                   block_matches(o.chain[L], o.chain_gen[L], s.hashes[L], s.compat_key) &&
+                   tokens_equal(o.tokens, s.tokens, L)) {
+                ++L;
+            }
+            // I1: a hash/token-matching block that is still OWNER_PREFILLING is the RAW hazard.
+            if (L < o.chain.size() && L < s.hashes.size() && L >= o.sealed) {
+                const GuardedBlock* b = block(o.chain[L], o.chain_gen[L]);
+                if (b && b->state == GuardedState::OWNER_PREFILLING &&
+                    block_matches(o.chain[L], o.chain_gen[L], s.hashes[L], s.compat_key) &&
+                    tokens_equal(o.tokens, s.tokens, L)) {
+                    blocked_seen = true;
+                }
+            }
+            if (L >= 1u && L * block_size_ == o.cursor && L * block_size_ >= min_tokens &&
+                L * block_size_ <= max_tokens && L > best.blocks) {
+                best = AttachCandidate{true, t, L, L * block_size_, o.chain_version};
+            }
+        }
+        if (blocked_seen) ++raw_blocked_;
+        return best;
+    }
+
+    // ---- (4) attach: re-validates the candidate (TOCTOU / ABA safe), refcount++ on every
+    // chain block, SEALED_RO -> SHARED, and installs the chain as the follower's sealed prefix.
+    // `already_restored` = tokens the follower already has from the slot cache (not counted as saved).
+    bool attach(int slot, const AttachCandidate& c, size_t already_restored = 0u) noexcept {
+        if (!registered(slot) || !c.ok || c.src_slot < 0 || c.src_slot >= kMaxFsmSlots ||
+            c.src_slot == slot || c.blocks == 0u) {
+            return false;
+        }
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        const SlotState& o = slots_[static_cast<size_t>(c.src_slot)];
+        if (!s.chain.empty() || !o.registered || o.decoding ||
+            o.chain_version != c.src_chain_version || c.blocks > o.sealed ||
+            c.blocks * block_size_ != o.cursor || o.compat_key != s.compat_key) {
+            ++uaf_blocked_;
+            return false;
+        }
+        for (size_t k = 0u; k < c.blocks; ++k) {
+            if (!block_matches(o.chain[k], o.chain_gen[k], s.hashes[k], s.compat_key) ||
+                !tokens_equal(o.tokens, s.tokens, k)) {
+                ++uaf_blocked_;
+                return false;
+            }
+        }
+        for (size_t k = 0u; k < c.blocks; ++k) {
+            GuardedBlock& b = blocks_[o.chain[k]];
+            if (b.state == GuardedState::SEALED_RO) {
+                b.state = GuardedState::SHARED;
+                ++blocks_shared_;
+            }
+            ++b.refcount;
+        }
+        s.chain.assign(o.chain.begin(), o.chain.begin() + static_cast<std::ptrdiff_t>(c.blocks));
+        s.chain_gen.assign(o.chain_gen.begin(), o.chain_gen.begin() + static_cast<std::ptrdiff_t>(c.blocks));
+        s.sealed = c.blocks;
+        s.cursor = c.tokens;
+        s.chain_version = ++version_counter_;
+        ++attaches_;
+        tokens_saved_ += c.tokens - std::min(already_restored, c.tokens);
+        return true;
+    }
+
+    // ---- in-flight interleave reader guard (UAF protection across a mid-copy cancel) ---------
+    // begin_read() re-validates exactly like attach() and pins every chain block with readers++.
+    // end_read() un-pins; a block whose last reference was released meanwhile is freed HERE,
+    // never while a reader is in flight (I3).
+    bool begin_read(int slot, const AttachCandidate& c) noexcept {
+        if (!registered(slot) || !c.ok || c.src_slot < 0 || c.src_slot >= kMaxFsmSlots ||
+            c.src_slot == slot || c.blocks == 0u) {
+            return false;
+        }
+        const SlotState& s = slots_[static_cast<size_t>(slot)];
+        const SlotState& o = slots_[static_cast<size_t>(c.src_slot)];
+        if (!s.chain.empty() || s.read_src >= 0 || !o.registered || o.decoding ||
+            o.chain_version != c.src_chain_version || c.blocks > o.sealed ||
+            c.blocks * block_size_ != o.cursor || o.compat_key != s.compat_key) {
+            ++uaf_blocked_;
+            return false;
+        }
+        for (size_t k = 0u; k < c.blocks; ++k) {
+            if (!block_matches(o.chain[k], o.chain_gen[k], s.hashes[k], s.compat_key) ||
+                !tokens_equal(o.tokens, s.tokens, k)) {
+                ++uaf_blocked_;
+                return false;
+            }
+        }
+        SlotState& w = slots_[static_cast<size_t>(slot)];
+        w.read_blocks.assign(o.chain.begin(), o.chain.begin() + static_cast<std::ptrdiff_t>(c.blocks));
+        w.read_gens.assign(o.chain_gen.begin(), o.chain_gen.begin() + static_cast<std::ptrdiff_t>(c.blocks));
+        w.read_src = c.src_slot;
+        w.read_len = c.blocks;
+        for (uint32_t id : w.read_blocks) ++blocks_[id].readers;
+        return true;
+    }
+
+    void end_read(int slot) noexcept {
+        if (!registered(slot)) return;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (s.read_src < 0) return;
+        for (size_t k = 0u; k < s.read_blocks.size(); ++k) {
+            const uint32_t id = s.read_blocks[k];
+            if (!alive(id, s.read_gens[k])) continue; // impossible while pinned
+            GuardedBlock& b = blocks_[id];
+            if (b.readers > 0u) --b.readers;
+            if (b.refcount == 0u && b.readers == 0u) free_block(id); // deferred free (I3)
+        }
+        s.read_blocks.clear();
+        s.read_blocks.shrink_to_fit();
+        s.read_gens.clear();
+        s.read_gens.shrink_to_fit();
+        s.read_src = -1;
+        s.read_len = 0u;
+    }
+
+    // ---- (5) CoW: a sharer mutates its logical block k ---------------------------------------
+    // SHARED -> COW_SPLIT on the old block (refcount--, freed iff refcount == 0 && readers == 0);
+    // the sharer receives an exclusive SEALED_RO copy. Exclusive / unsealed blocks are returned
+    // as-is (nothing to split). Returns false when the request is invalid.
+    bool cow_split(int slot, size_t logical_blk_idx, uint32_t* out_new_id = nullptr) {
+        if (!registered(slot)) return false;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (logical_blk_idx >= s.chain.size()) return false;
+        const uint32_t cur = s.chain[logical_blk_idx];
+        if (!alive(cur, s.chain_gen[logical_blk_idx])) return false;
+        GuardedBlock& b = blocks_[cur];
+        if (b.state == GuardedState::OWNER_PREFILLING) return false;
+        if (b.refcount <= 1u) {
+            if (out_new_id) *out_new_id = cur;
+            return true; // already exclusive
+        }
+        // Snapshot BEFORE alloc_block() may reallocate blocks_.
+        const uint32_t parent = b.parent;
+        const uint32_t depth  = b.depth;
+        const BlockHash128 h  = b.hash;
+        const uint64_t compat = b.compat_key;
+        std::vector<uint8_t> payload = b.payload;
+        const uint32_t nid = alloc_block(parent, depth, h, compat, slot);
+        GuardedBlock& nb = blocks_[nid];
+        nb.state    = GuardedState::SEALED_RO;
+        nb.refcount = 1u;
+        nb.payload  = std::move(payload);
+        blocks_[cur].state = GuardedState::COW_SPLIT;
+        dec_ref_and_maybe_free(cur);
+        s.chain[logical_blk_idx]     = nid;
+        s.chain_gen[logical_blk_idx] = blocks_[nid].generation;
+        s.chain_version = ++version_counter_;
+        ++cow_splits_;
+        if (out_new_id) *out_new_id = nid;
+        return true;
+    }
+
+    // CoW-safe payload write (test / audit backing bytes; the live server keeps payloads empty).
+    bool write_block_payload(int slot, size_t logical_blk_idx, const void* data, size_t len) {
+        uint32_t id = kInvalidBlockId;
+        if (!cow_split(slot, logical_blk_idx, &id)) return false;
+        if (!alive_id(id)) return false;
+        auto& buf = blocks_[id].payload;
+        if (len > 0u && !data) return false;
+        buf.resize(len);
+        if (len > 0u) std::memcpy(buf.data(), data, len);
+        return true;
+    }
+    const std::vector<uint8_t>* block_payload(int slot, size_t logical_blk_idx) const noexcept {
+        const GuardedBlock* b = chain_block(slot, logical_blk_idx);
+        return b ? &b->payload : nullptr;
+    }
+
+    // ---- (6) release / cancel (idempotent, supports out-of-order completion) -----------------
+    void release_slot(int slot) noexcept {
+        if (slot < 0 || slot >= kMaxFsmSlots) return;
+        SlotState& s = slots_[static_cast<size_t>(slot)];
+        if (s.read_src >= 0) end_read(slot); // a finalized slot can never be mid-copy
+        if (!s.registered) return;
+        for (size_t k = 0u; k < s.chain.size(); ++k) {
+            const uint32_t id = s.chain[k];
+            if (!alive(id, s.chain_gen[k])) continue;
+            GuardedBlock& b = blocks_[id];
+            if (b.state == GuardedState::OWNER_PREFILLING && b.owner_slot == slot) {
+                b.refcount = 0u;
+                ++cancelled_unsealed_;
+                free_block(id); // I4: unsealed only
+                continue;
+            }
+            dec_ref_and_maybe_free(id);
+        }
+        s = SlotState{};
+        ++version_counter_;
+    }
+
+    // ---- structural invariant checker (tests / debug audits) -----------------------------------
+    bool check_invariants() const noexcept {
+        std::vector<uint32_t> expect(blocks_.size(), 0u);
+        for (int slot = 0; slot < kMaxFsmSlots; ++slot) {
+            const SlotState& s = slots_[static_cast<size_t>(slot)];
+            if (!s.registered) {
+                if (!s.chain.empty() || s.sealed != 0u || s.read_src >= 0) return false;
+                continue;
+            }
+            if (s.sealed > s.chain.size() || s.cursor > s.total) return false;
+            if (s.chain.size() != s.chain_gen.size()) return false;
+            for (size_t k = 0u; k < s.chain.size(); ++k) {
+                const uint32_t id = s.chain[k];
+                if (!alive(id, s.chain_gen[k])) return false;
+                ++expect[id];
+                const GuardedState st = blocks_[id].state;
+                if (k < s.sealed) {
+                    if (st != GuardedState::SEALED_RO && st != GuardedState::SHARED &&
+                        st != GuardedState::COW_SPLIT) return false;
+                    if (k < s.hashes.size() && blocks_[id].hash != s.hashes[k]) return false;
+                } else {
+                    if (st != GuardedState::OWNER_PREFILLING || blocks_[id].owner_slot != slot) return false;
+                }
+            }
+            for (uint32_t id : s.read_blocks) {
+                if (id < expect.size()) ++expect[id]; // a pinned block must stay alive
+            }
+        }
+        size_t live = 0u;
+        for (uint32_t id = 0u; id < blocks_.size(); ++id) {
+            const GuardedBlock& b = blocks_[id];
+            if (b.state == GuardedState::FREED) {
+                if (b.refcount != 0u || b.readers != 0u) return false;
+                continue;
+            }
+            ++live;
+            if (b.refcount == 0u && b.readers == 0u) return false; // leaked dead block
+            if (b.refcount + b.readers < expect[id]) return false;  // under-counted references
+            // A dying-pinned block (last ref released while a reader is in flight) keeps its sealed
+            // state with refcount 0 until end_read() frees it (I3 deferred free).
+            if (b.refcount == 0u && b.state != GuardedState::SEALED_RO && b.state != GuardedState::COW_SPLIT) return false;
+            if (b.state == GuardedState::SHARED && b.refcount < 2u) return false;
+            if (b.state == GuardedState::SEALED_RO && b.refcount > 1u) return false;
+            if (b.state == GuardedState::OWNER_PREFILLING &&
+                (b.refcount != 1u || b.readers != 0u || b.owner_slot < 0 ||
+                 !slots_[static_cast<size_t>(b.owner_slot)].registered)) return false;
+        }
+        return live == live_blocks_;
+    }
+
+    GuardedFsmStats stats(bool enabled = true) const noexcept {
+        GuardedFsmStats st{};
+        st.enabled                = enabled;
+        st.blocks_sealed          = blocks_sealed_;
+        st.blocks_shared          = blocks_shared_;
+        st.cow_splits             = cow_splits_;
+        st.raw_blocked            = raw_blocked_;
+        st.tokens_saved           = tokens_saved_;
+        st.attaches               = attaches_;
+        st.uaf_blocked            = uaf_blocked_;
+        st.cancelled_unsealed     = cancelled_unsealed_;
+        st.blocks_allocated       = blocks_allocated_;
+        st.blocks_freed           = blocks_freed_;
+        st.live_blocks            = live_blocks_;
+        st.live_slots             = live_slots();
+        st.total_refcount         = total_refcount();
+        return st;
+    }
+
+    size_t live_blocks() const noexcept { return live_blocks_; }
+    size_t live_slots() const noexcept {
+        size_t n = 0u;
+        for (const auto& s : slots_) n += s.registered ? 1u : 0u;
+        return n;
+    }
+    size_t total_refcount() const noexcept {
+        size_t total = 0u;
+        for (const auto& b : blocks_) total += (b.state != GuardedState::FREED) ? b.refcount : 0u;
+        return total;
+    }
+
+private:
+    struct SlotState {
+        bool     registered    = false;
+        bool     decoding      = false;   // prefill complete: excluded as an attach SOURCE
+        uint64_t compat_key    = 0;
+        uint64_t chain_version = 0;       // global monotonic version of this slot's chain
+        size_t   total         = 0;
+        size_t   seal_limit    = 0;
+        size_t   cursor        = 0;
+        size_t   sealed        = 0;       // chain[:sealed] are SEALED_RO / SHARED / COW_SPLIT
+        std::vector<int64_t>      tokens;     // exact prompt copy (collision-free verification)
+        std::vector<BlockHash128> hashes;     // contiguous chain hash per full block
+        std::vector<uint32_t>     chain;      // block ids by logical block index
+        std::vector<uint32_t>     chain_gen;  // generation at attach / creation (ABA guard)
+        // in-flight read region owned by this (follower) slot
+        int                  read_src = -1;
+        size_t               read_len = 0;
+        std::vector<uint32_t> read_blocks;
+        std::vector<uint32_t> read_gens;
+    };
+
+    size_t block_size_ = kDefaultBlockSize;
+    std::vector<GuardedBlock> blocks_;
+    std::vector<uint32_t>     free_ids_;
+    std::array<SlotState, kMaxFsmSlots> slots_{};
+    size_t   live_blocks_ = 0;
+    uint64_t version_counter_ = 0;
+
+    uint64_t blocks_sealed_      = 0;
+    uint64_t blocks_shared_      = 0;
+    uint64_t cow_splits_         = 0;
+    uint64_t raw_blocked_        = 0;
+    uint64_t tokens_saved_       = 0;
+    uint64_t attaches_           = 0;
+    uint64_t uaf_blocked_        = 0;
+    uint64_t cancelled_unsealed_ = 0;
+    uint64_t blocks_allocated_   = 0;
+    uint64_t blocks_freed_       = 0;
+
+    bool alive_id(uint32_t id) const noexcept {
+        return id < blocks_.size() && blocks_[id].state != GuardedState::FREED;
+    }
+    bool alive(uint32_t id, uint32_t gen) const noexcept {
+        return id < blocks_.size() && blocks_[id].state != GuardedState::FREED &&
+               blocks_[id].generation == gen;
+    }
+    bool block_matches(uint32_t id, uint32_t gen, const BlockHash128& h, uint64_t compat) const noexcept {
+        return alive(id, gen) && blocks_[id].hash == h && blocks_[id].compat_key == compat;
+    }
+    bool tokens_equal(const std::vector<int64_t>& a, const std::vector<int64_t>& b, size_t k) const noexcept {
+        const size_t off = k * block_size_;
+        if (off + block_size_ > a.size() || off + block_size_ > b.size()) return false;
+        return std::memcmp(a.data() + off, b.data() + off, block_size_ * sizeof(int64_t)) == 0;
+    }
+
+    uint32_t alloc_block(uint32_t parent, uint32_t depth, const BlockHash128& h, uint64_t compat,
+                         int32_t owner) {
+        uint32_t bid = kInvalidBlockId;
+        if (!free_ids_.empty()) {
+            bid = free_ids_.back();
+            free_ids_.pop_back();
+        } else {
+            bid = static_cast<uint32_t>(blocks_.size());
+            blocks_.emplace_back();
+        }
+        GuardedBlock& b = blocks_[bid];
+        b.id           = bid;
+        b.generation  += 1u;
+        b.state        = GuardedState::FREED;
+        b.refcount     = 0u;
+        b.readers      = 0u;
+        b.owner_slot   = owner;
+        b.parent       = parent;
+        b.depth        = depth;
+        b.hash         = h;
+        b.compat_key   = compat;
+        b.payload.clear();
+        b.payload.shrink_to_fit();
+        ++live_blocks_;
+        ++blocks_allocated_;
+        return bid;
+    }
+
+    void free_block(uint32_t id) noexcept {
+        GuardedBlock& b = blocks_[id];
+        b.state      = GuardedState::FREED;
+        b.refcount   = 0u;
+        b.readers    = 0u;
+        b.owner_slot = -1;
+        b.payload.clear();
+        b.payload.shrink_to_fit();
+        --live_blocks_;
+        ++blocks_freed_;
+        free_ids_.push_back(id);
+    }
+
+    void dec_ref_and_maybe_free(uint32_t id) noexcept {
+        GuardedBlock& b = blocks_[id];
+        if (b.refcount > 0u) --b.refcount;
+        if (b.state == GuardedState::SHARED && b.refcount == 1u) b.state = GuardedState::SEALED_RO;
+        if (b.refcount == 0u && b.readers == 0u) free_block(id);
     }
 };
 

@@ -10,6 +10,7 @@
 #include "nemochonk_dsa_str.hpp"
 #include "nemochonk_w142_b_deltakv_2q_cache.hpp"
 #include "nemochonk_w144_c_gdp_flush4_and_hetstate.hpp" // Wave-144-C: flush4 pulse & het-state INT8_SYM (pure C++20)
+#include "nemochonk_w145_c_wy_gdp_lds_and_f3.hpp"      // Wave-145-C: F2 BS_INT16_POW2 WY LDS & F3 fused gate+res+sum_sq (pure C++20)
 #include "nemochonk_dh16_tree2.hpp"
 #include "nemochonk_tool_tombstone.hpp"
 #include "wide_res_fp24.cuh"
@@ -3278,6 +3279,44 @@ HetStateStatus launch_gdp_hetstate_unpack(
     cudaStream_t stream) noexcept;
 
 } // namespace w144c
+
+// Wave-145-C: N96-H45A / N97-H49A F2 BLOCK_SCALED_INT16_POW2 Chunkwise-WY
+// GDP-H3 LDS kernel (w/ HET_FP32_SLOW79 safe bypass) and F3 fused
+// O_proj_post + SiLU Gate + Residual + RMSNorm sum_sq launcher.
+namespace w145c {
+
+Status launch_gdp_h3_wy_bs_int16_lds(
+    const float* d_q_f32,
+    const float* d_k_f32,
+    const float* d_v_f32,
+    const float* d_g_log_f32,
+    const float* d_beta_f32,
+    int16_t* d_state_q_i16,
+    int8_t* d_state_exp2_i8,
+    const uint8_t* d_slow_head_fp32_mask,
+    float* d_state_f32_slow,
+    float* d_out_f32,
+    int B,
+    int C,
+    int n_heads,
+    int DK,
+    int DV,
+    int R,
+    cudaStream_t stream) noexcept;
+
+Status launch_gdp_f3_gate_res_sumsq(
+    const float* d_o_proj_f32,
+    const float* d_z_gate_f32,
+    const float* d_x_in_f32,
+    float* d_x_out_f32,
+    float* d_sum_sq_out,
+    float* d_inv_rms_out,
+    int M,
+    int H,
+    float eps,
+    cudaStream_t stream) noexcept;
+
+} // namespace w145c
 
 } // namespace nemochonk
 } // namespace hf
