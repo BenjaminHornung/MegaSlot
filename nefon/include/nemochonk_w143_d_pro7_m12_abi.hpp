@@ -49,8 +49,8 @@ static_assert(kExpectedM12ReqSpare == 32576ull,
 static_assert(kExpectedM12RspSpare == 44288ull,
               "W143-D: M=12 decode rsp spare bytes must be 44,288 B");
 // W146-B (N96-H39B): additive DsaDecodeSlotwise=19 (256 B header + up to 12 query rows)
-static_assert(ps::kPro7MaxOpcode == 19u,
-              "W146-B: kPro7MaxOpcode must include DsaDecodeSlotwise = 19");
+static_assert(ps::kPro7MaxOpcode >= 19u,
+              "W146-B/W150-B: kPro7MaxOpcode must include DsaDecodeSlotwise = 19 (and DiffCacheKvRefresh = 20)");
 static_assert(sizeof(ps::Pro7SlotwiseHdr) == 256u && alignof(ps::Pro7SlotwiseHdr) == 64u,
               "W146-B: Pro7SlotwiseHdr must be 256 B, 64 B aligned");
 static_assert(ps::slotwise_req_bytes(ps::kMaxDecodeM) == 111040ull,

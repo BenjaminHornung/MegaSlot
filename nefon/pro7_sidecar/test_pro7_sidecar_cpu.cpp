@@ -1140,7 +1140,8 @@ void test_w109c_op12_18_validation() {
     CHECK(static_cast<uint16_t>(Pro7Opcode::LiveMemKeyScan) == 17u);
     CHECK(static_cast<uint16_t>(Pro7Opcode::LiveMemSidebandLse) == 18u);
     CHECK(static_cast<uint16_t>(Pro7Opcode::DsaDecodeSlotwise) == 19u);
-    CHECK(kPro7MaxOpcode == 19u);
+    CHECK(static_cast<uint16_t>(Pro7Opcode::DiffCacheKvRefresh) == 20u);
+    CHECK(kPro7MaxOpcode == 20u);
     CHECK(kShmAbiVer == 2u);
 
     constexpr uint64_t qsb = Pro7ShmLayout::kQoSlabBytes;
@@ -3713,6 +3714,67 @@ void test_w143d_m12_single_pass_parity() {
                 runs, deadlocks, score_bits_bad, set_bad, order_bad, nan_out, sizeof(Pro7SharedScratch));
     CHECK(deadlocks == 0u); CHECK(score_bits_bad == 0u); CHECK(set_bad == 0u); CHECK(order_bad == 0u); CHECK(nan_out == 0u);
 }
+void test_w150b_diffcache_op20() {
+    CHECK(static_cast<uint16_t>(Pro7Opcode::DiffCacheKvRefresh) == 20u);
+    CHECK(kPro7MaxOpcode == 20u);
+    CHECK(kPro7FlagDiffDirty == 0x4000u);
+    CHECK(kPro7FlagDiffBorder == 0x8000u);
+    CHECK(kPro7FlagDiffDirtyPlusBorder == 0xC000u);
+    CHECK(kPro7CapDiffCacheKv == (1u << 26));
+    CHECK(sizeof(Pro7DiffSpan) == 8u);
+    CHECK(sizeof(Pro7DiffCacheKvHdr) == 256u);
+
+    constexpr uint64_t qsb = Pro7ShmLayout::kQoSlabBytes;
+    constexpr uint64_t asb = Pro7ShmLayout::kAppendSlabBytes;
+    constexpr uint64_t max_tok = 6201031ull;
+
+    // Dirty/Border bits must be rejected on non-Opcode-20.
+    Pro7CmdDesc c0{};
+    c0.seq = 1u;
+    c0.opcode = static_cast<uint16_t>(Pro7Opcode::Noop);
+    c0.flags = kPro7FlagDiffDirtyPlusBorder;
+    sign_cmd(c0);
+    CHECK(!validate_cmd(c0, qsb, asb, max_tok, 1u, max_tok, kPro7CapDiffCacheKv));
+
+    // Valid Opcode 20 roundtrip (metadata-only).
+    Pro7DiffSpan spans[2]{};
+    spans[0] = Pro7DiffSpan{3u, 1u, kDiffSpanFlagBorder};
+    spans[1] = Pro7DiffSpan{4u, 2u, kDiffSpanFlagDirty};
+    Pro7DiffCacheKvHdr hdr{};
+    hdr.magic = kDiffCacheMagic;
+    hdr.version = kDiffCacheVersion;
+    hdr.slot_id = 0u;
+    hdr.num_layers = kDsaLayers;
+    hdr.block_size = 16u;
+    hdr.num_dirty_spans = 1u;
+    hdr.num_border_spans = 1u;
+    hdr.max_border_per_block = 9u;
+    hdr.total_refresh_tokens = 3u;
+    hdr.base_kv_pos = 0u;
+    hdr.window_len = 16u;
+    hdr.flags = kPro7FlagDiffDirtyPlusBorder;
+    sign_diffcache_hdr(hdr, spans, 2u);
+
+    Pro7CmdDesc c20{};
+    c20.seq = 200u;
+    c20.payload_offset = 0ull;
+    c20.payload_bytes = static_cast<uint32_t>(diffcache_meta_bytes(2u));
+    c20.layer = kLayerAll;
+    c20.n_tokens = 3u;
+    c20.past_len = 16u;
+    c20.flags = kPro7FlagDiffDirtyPlusBorder;
+    c20.opcode = static_cast<uint16_t>(Pro7Opcode::DiffCacheKvRefresh);
+    sign_cmd(c20);
+    CHECK(!validate_cmd(c20, qsb, asb, max_tok, 1u, max_tok, 0u));
+    CHECK(validate_cmd(c20, qsb, asb, max_tok, 1u, max_tok, kPro7CapDiffCacheKv));
+    CHECK(pro7_validate_diffcache_hdr_and_spans(hdr, spans, 2u, c20, 1u, max_tok));
+
+    // Reject missing kPro7FlagDiffDirty.
+    c20.flags = kPro7FlagDiffBorder;
+    sign_cmd(c20);
+    CHECK(!validate_cmd(c20, qsb, asb, max_tok, 1u, max_tok, kPro7CapDiffCacheKv));
+}
+
 } // namespace
 
 int main() {
@@ -3744,6 +3806,7 @@ int main() {
     test_w109c_fou_b4_determinism();
     test_w109c_livemem_and_repo_slab();
     test_w109c_client_ipc_roundtrip();
+    test_w150b_diffcache_op20();
     std::printf("test_pro7_sidecar_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

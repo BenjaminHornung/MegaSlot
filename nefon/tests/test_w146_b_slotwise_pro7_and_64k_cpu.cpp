@@ -50,7 +50,7 @@ static void test_abi_invariants() {
     CHECK(offsetof(ps::Pro7SlotwiseHdr, entries) == offsetof(ps::Pro7BatchSlotsHdr, entries));
     CHECK(ps::kShmAbiVer == 2u);
     CHECK(ps::kMaxDecodeM == 12u);
-    CHECK(ps::kPro7MaxOpcode == 19u);
+    CHECK(ps::kPro7MaxOpcode == 20u);
     CHECK(static_cast<uint16_t>(ps::Pro7Opcode::DsaDecodeSlotwise) == 19u);
     CHECK(ps::Pro7ShmLayout::kQoSlotBytes == 143360ull);
     CHECK(ps::Pro7ShmLayout::kAppendSlabOffset == 0x008C5000ull);

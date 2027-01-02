@@ -2573,6 +2573,23 @@ inline const std::vector<Spec>& registry() {
                         "Wave-149-D (V24-C1): opt-in exact Shapley-Folkman Dantzig-Wolfe 14,336-expert allocator (d=3 budgets, Caratheodory reduction n_frac<=3; default 0 = OFF)"),
         detail::mk_bool("NEFON_MOE_KEMENY_TIER_CUT", "0",
                         "Wave-149-D (V24-C2): opt-in exact Perron-Frobenius / Drazin A^# directed Kemeny-minimizing cross-chip MoE tier cut (default 0 = OFF)"),
+        // ---- Wave-150-B (H154): Pro-VII Opcode 20 DiffCacheKvRefresh + Dirty/Border 0xC000 (default OFF) ----
+        detail::mk_bool("NEFON_PRO7_DIFFCACHE_KV_REFRESH", "0",
+                        "Wave-150-B (H154): opt-in Pro-VII Opcode 20 DiffCacheKvRefresh (0xC000 Dirty/Border flags, selective dirty+1-hop border HBM2 refresh, 0 B extra XTX VRAM; default 0 = off)"),
+        // ---- Wave-150-C (H199A / H198A): Fused Gate+Up+SwiGLU Wave32 + 1.58b Ternary QAT B=8 M=6 (default OFF) ----
+        detail::mk_bool("NEFON_FFN_FUSED_GATE_UP_SWIGLU", "0",
+                        "Wave-150-C (H199A): opt-in gfx1100 Wave32 fused Gate+Up+SwiGLU kernel (<=40 VGPR, 32-bank padded LDS <=8 KiB, optional WHT-64 NoPE input, fail-closed on Fused-All-3 and RoPE+WHT64; default 0 = OFF)"),
+        detail::mk_bool("NEFON_DRAFT_TERNARY_1P58B_B8M6", "0",
+                        "Wave-150-C (H198A): opt-in 1.58-bit ternary QAT draft (3^5=243<=256 base-3 packing, 1.725 bpw w/ FP16 g=128 scale, B=8 M=6 T=48<64 WMMA cliff guard, TOP64 TVD=0 verifier; default 0 = OFF)"),
+        // ---- Wave-150-D (CONTRACT_50 V26 + Z32): Safeguarded AA(m), Octagon DBM, Lugannani-Rice, Blahut-Arimoto + GMRES(20)+ILU(0) (default OFF) ----
+        detail::mk_bool("NEFON_SOLVER_SAFEGUARDED_AA", "0",
+                        "Wave-150-D (V26-A): opt-in safeguarded Anderson Acceleration AA(m) (m in {2..8}, MGS2 QR, Pollack-Rebholz / Zhang-O'Donoghue-Boyd residual safeguard with damped Picard fallback; default 0 = OFF)"),
+        detail::mk_bool("NEFON_VRAM_OCTAGON_DBM_CERT", "0",
+                        "Wave-150-D (V26-B): opt-in zero-float exact int64 Octagon DBM (Mine 2006) relational hardware envelope certifier (XTX/Pro-VII/CCD0/OCuLink; default 0 = OFF)"),
+        detail::mk_bool("NEFON_SLA_LUGANNANI_RICE_TAIL", "0",
+                        "Wave-150-D (V26-C): opt-in exact Lugannani-Rice saddlepoint extreme-tail risk estimator (10^-3..10^-12 with removable-singularity series near t*->0; default 0 = OFF)"),
+        detail::mk_bool("NEFON_RATE_DIST_BLAHUT_ARIMOTO", "0",
+                        "Wave-150-D (Z32): opt-in exact discrete Blahut-Arimoto rate-distortion/capacity allocator and restarted GMRES(20)+ILU(0) non-symmetric Krylov solver (default 0 = OFF)"),
     };
     return reg;
 }

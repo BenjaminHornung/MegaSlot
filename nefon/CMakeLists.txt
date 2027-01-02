@@ -241,6 +241,7 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_w146_d_kernels.cu
         csrc/nemochonk/nemochonk_w147_b_kernels.cu
         csrc/nemochonk/nemochonk_w149_a_kernels.cu
+        csrc/nemochonk/nemochonk_w150_c_kernels.cu
         PROPERTIES
             LANGUAGE HIP
     )
@@ -283,7 +284,8 @@ if(NEFON_USE_HIP)
         csrc/nemochonk/nemochonk_lastkv_device.cu
         csrc/nemochonk/nemochonk_w146_d_kernels.cu
         csrc/nemochonk/nemochonk_w147_b_kernels.cu
-        csrc/nemochonk/nemochonk_w149_a_kernels.cu)
+        csrc/nemochonk/nemochonk_w149_a_kernels.cu
+        csrc/nemochonk/nemochonk_w150_c_kernels.cu)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC
@@ -4207,6 +4209,19 @@ if(BUILD_TESTING)
     target_link_options(test_w148_a_f1_f2_f3_b4_parity_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w148_a_f1_f2_f3_b4_parity_cpu COMMAND test_w148_a_f1_f2_f3_b4_parity_cpu)
 
+    # CPU-only: Wave-150-A live unblock parity suite for F2 (batch_delta_active), F3 (WideRes FP24), and HMM observer.
+    add_executable(test_w150_a_f2_delta_f3_wideres_cpu tests/test_w150_a_f2_delta_f3_wideres_cpu.cpp)
+    target_include_directories(test_w150_a_f2_delta_f3_wideres_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w150_a_f2_delta_f3_wideres_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w150_a_f2_delta_f3_wideres_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w150_a_f2_delta_f3_wideres_cpu PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_w150_a_f2_delta_f3_wideres_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w150_a_f2_delta_f3_wideres_cpu COMMAND test_w150_a_f2_delta_f3_wideres_cpu)
+
     # CPU-only: Wave-146-D N102-Z8 Wave32 rANS + N101-H96A Slow-79 Kahan/Fast-689 BLK-INT8 + V20-C1 Whittle B=4 scheduler.
     add_executable(test_w146_d_rans_kahan_whittle_cpu tests/test_w146_d_rans_kahan_whittle_cpu.cpp)
     target_include_directories(test_w146_d_rans_kahan_whittle_cpu PRIVATE
@@ -4353,6 +4368,44 @@ if(BUILD_TESTING)
         -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
     target_link_options(test_w149_d_lll_shapley_kemeny_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w149_d_lll_shapley_kemeny_cpu COMMAND test_w149_d_lll_shapley_kemeny_cpu)
+
+    # CPU-only: Wave-150-B (H154) Pro7Opcode::DiffCacheKvRefresh=20 + Dirty/Border 0xC000 + TVD=0 planner/verifier (0% GPU).
+    add_executable(test_w150_b_diffcache_kv_cpu tests/test_w150_b_diffcache_kv_cpu.cpp)
+    target_include_directories(test_w150_b_diffcache_kv_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w150_b_diffcache_kv_cpu PRIVATE cxx_std_20)
+    target_link_libraries(test_w150_b_diffcache_kv_cpu PRIVATE Threads::Threads rt)
+    target_compile_options(test_w150_b_diffcache_kv_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w150_b_diffcache_kv_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w150_b_diffcache_kv_cpu COMMAND test_w150_b_diffcache_kv_cpu)
+
+    # CPU-only: Wave-150-C H199A fused Gate+Up+SwiGLU + H198A 1.58-bit ternary (3^5=243<=256) B=8 M=6 & TOP64 TVD=0.
+    add_executable(test_w150_c_fused_gate_up_swiglu_and_ternary158_cpu tests/test_w150_c_fused_gate_up_swiglu_and_ternary158_cpu.cpp)
+    target_include_directories(test_w150_c_fused_gate_up_swiglu_and_ternary158_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w150_c_fused_gate_up_swiglu_and_ternary158_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w150_c_fused_gate_up_swiglu_and_ternary158_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w150_c_fused_gate_up_swiglu_and_ternary158_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w150_c_fused_gate_up_swiglu_and_ternary158_cpu COMMAND test_w150_c_fused_gate_up_swiglu_and_ternary158_cpu)
+
+    # CPU-only: Wave-150-D CONTRACT_50 (V26 + Z32) Safeguarded AA(m) + Zero-Float Octagon DBM + Lugannani-Rice + Blahut-Arimoto & GMRES(20)+ILU(0).
+    add_executable(test_w150_d_aa_octagon_saddlepoint_ba_cpu tests/test_w150_d_aa_octagon_saddlepoint_ba_cpu.cpp)
+    target_include_directories(test_w150_d_aa_octagon_saddlepoint_ba_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w150_d_aa_octagon_saddlepoint_ba_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w150_d_aa_octagon_saddlepoint_ba_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w150_d_aa_octagon_saddlepoint_ba_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w150_d_aa_octagon_saddlepoint_ba_cpu COMMAND test_w150_d_aa_octagon_saddlepoint_ba_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

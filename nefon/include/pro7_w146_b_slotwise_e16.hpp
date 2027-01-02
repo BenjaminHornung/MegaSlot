@@ -56,7 +56,7 @@ static_assert(sizeof(ps::Pro7SlotwiseHdr) == 256u && alignof(ps::Pro7SlotwiseHdr
               "W146-B: Pro7SlotwiseHdr must be 256 B, 64 B aligned");
 static_assert(ps::kShmAbiVer == 2u, "W146-B: kShmAbiVer must remain 2");
 static_assert(ps::kMaxDecodeM == 12u, "W146-B: kMaxDecodeM must remain 12");
-static_assert(ps::kPro7MaxOpcode == 19u, "W146-B: kPro7MaxOpcode must be 19");
+static_assert(ps::kPro7MaxOpcode >= 19u, "W146-B/W150-B: kPro7MaxOpcode must be >= 19 (20 with DiffCacheKvRefresh)");
 static_assert(static_cast<uint16_t>(ps::Pro7Opcode::DsaDecodeSlotwise) == 19u,
               "W146-B: DsaDecodeSlotwise must be opcode 19");
 static_assert(ps::Pro7ShmLayout::kQoSlotBytes == 140ull * 1024ull,

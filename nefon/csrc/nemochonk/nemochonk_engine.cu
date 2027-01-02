@@ -1,4 +1,5 @@
 #include "nemochonk_engine.hpp"
+#include "nemochonk_w150_a_f2_delta_f3_wideres_and_hmm_live.hpp"
 #include "nemochonk_w142_a_elastic12_draft.hpp"
 #include "nemochonk_w143_c_elastic12_v4compact_gdp.hpp" // Wave-143-C: Elastic-12 caps + Pro-VII compaction unlock + W136-C early stop (pure C++20)
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
@@ -379,6 +380,11 @@ bool launch_exl3_ffn_clamped_relu2_mtp_tail_f32(
 
 namespace hf {
 namespace nemochonk {
+
+bool& w150a_f3_wideres_pending_flag() noexcept {
+    static thread_local bool f = false;
+    return f;
+}
 
 // W74 Track 4A/4B launchers defined in nemochonk_kernels.cu (not editing nemochonk_kernels.cuh).
 bool launch_wide_res_write_decensor_and_dual_read_h3072_r3_fp24(
@@ -10828,6 +10834,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     w146_f3_calls_ = 0;
     w146_f3_fallbacks_ = 0;
     w146_f3_last_reject_ = w146a::F3RejectReason::None;
+    // Wave-150-A: opt-in H177B HMM live decode-step observer (default OFF, 0 GPU sync).
+    {
+        const bool hmm_on = resolve_bool_env("NEFON_B4_HMM_JOINT_CONTROLLER", false);
+        hf::nemochonk::w150a::live_hmm_decode_observer().set_enabled(hmm_on);
+    }
     b4_pkt_indexer_enabled_ = resolve_bool_env("NEFON_B4_PKT_DRIVEN_INDEXER", false);
     b4_pkt_indexer_calls_.store(0, std::memory_order_relaxed);
     b4_pkt_indexer_fallbacks_.store(0, std::memory_order_relaxed);
@@ -22443,6 +22454,12 @@ void NemoChonkEngine::forward_batch_decode(
             aql_bridge_bound_ && ptr_in_aql_bridge(d_argmax_) &&
             B <= hf::nemochonk::aql2_w81::kMaxBridgeVerifyM) {
             (void)h_aql_bridge_->read_argmax(out_tokens, B);
+            if (hf::nemochonk::w150a::live_hmm_decode_observer().enabled()) {
+                for (int b = 0; b < B; ++b) {
+                    hf::nemochonk::w150a::live_hmm_decode_observer().observe_token(
+                        slot_ids[b], static_cast<int64_t>(out_tokens[b]), 0, 0);
+                }
+            }
             return;
         }
         if (h_verify_argmax_) {
@@ -22458,6 +22475,12 @@ void NemoChonkEngine::forward_batch_decode(
                 cudaMemcpyDeviceToHost, stream_));
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
             aql_stream_tracker_.mark_hip_stream_clean();
+        }
+        if (hf::nemochonk::w150a::live_hmm_decode_observer().enabled()) {
+            for (int b = 0; b < B; ++b) {
+                hf::nemochonk::w150a::live_hmm_decode_observer().observe_token(
+                    slot_ids[b], static_cast<int64_t>(out_tokens[b]), 0, 0);
+            }
         }
         return;
     }
@@ -42432,6 +42455,10 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         res.n_accepted[b] = acc;
         if (ragged_k4_ || elastic12_) ragged_history_[slot_ids[b]].observe(acc, dk);
         res.n_emitted[b] = 1 + acc;
+        if (hf::nemochonk::w150a::live_hmm_decode_observer().enabled()) {
+            hf::nemochonk::w150a::live_hmm_decode_observer().observe_batch_commit(
+                slot_ids[b], res.emitted[b], res.n_emitted[b], acc, dk);
+        }
         if (b4_vram_idx_step_active_) {
             b4_vram_idx_tracker_.record_committed(slot_ids[b], suffix_lens[b], res.n_emitted[b]);
         }
@@ -44384,6 +44411,7 @@ void NemoChonkEngine::run_mixer(
                      d_buf_gdp_out_ != nullptr && bw.gdp_conv_w != nullptr &&
                      conv_st != nullptr && ssm_st != nullptr &&
                      d_buf_qkv_ != nullptr && d_buf_zgate_ != nullptr && bw.gdp_o_norm != nullptr);
+                const bool f2_batch_delta = (active_batch_gdp_delta_active_ && batch_gdp_delta_max_drafts_ > 0);
                 w146a::F2StrictInput f2_in{};
                 f2_in.flag_on = b4_gdp_wy_bs_int16_lds_;
                 f2_in.ptrs_ready = f2_ptrs_ready;
@@ -44398,7 +44426,7 @@ void NemoChonkEngine::run_mixer(
                 f2_in.slot_ids = h_batch_pkt_ ? h_batch_pkt_->slot_ids : nullptr;
                 f2_in.save_spec_hist = save_spec_hist;
                 f2_in.use_v4_m2_lane = gdp_use_v4_m2_lane;
-                f2_in.batch_delta_active = (active_batch_gdp_delta_active_ && batch_gdp_delta_max_drafts_ > 0);
+                f2_in.batch_delta_active = f2_batch_delta;
                 f2_in.v4_ro_ghost = active_batch_v4_ro_ghost_;
                 f2_in.early_stop_active = (active_v4_early_stop_ != nullptr);
                 f2_in.spectral_anchor_armed = gdp_spectral_anchor_armed();
@@ -44409,6 +44437,70 @@ void NemoChonkEngine::run_mixer(
                 f2_in.DV = DV;
                 f2_in.R = R_HH;
                 f2_in.CK = CK;
+                if (f2_batch_delta) {
+                    // Wave-150-A: real-silicon live unblock for F2 on speculative B=4 batch_delta_active!
+                    BatchGdpDeltaOut f2_dl = batch_gdp_delta_for_layer(spec.gdp_ordinal);
+                    w150a::F2DeltaStrictInput f2_din{};
+                    f2_din.base = f2_in;
+                    f2_din.delta_ptrs_ready =
+                        (f2_dl.kn != nullptr && f2_dl.dv != nullptr &&
+                         f2_dl.g_exp != nullptr && f2_dl.d_row_draft_idx != nullptr);
+                    f2_din.delta_max_drafts = f2_dl.max_draft_rows;
+                    const auto f2_plan = w150a::plan_f2_batch_delta_strict(f2_din);
+                    if (f2_plan.eligible) {
+                        launch_gdp_compute_gates(
+                            d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
+                            cfg_.gdp_has_decay_lower_bound, cfg_.gdp_decay_lower_bound,
+                            d_buf_g_, d_buf_beta_sig_, M, V_H, R_HH, stream_,
+                            gdp_decay_shift_, cder_ratio);
+                        float* const f2_q = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_q;
+                        float* const f2_k = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_k;
+                        float* const f2_v = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_v;
+                        float* const f2_g = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_g_log;
+                        float* const f2_b = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_beta;
+                        const auto prep_st = w150a::launch_gdp_f2_conv_silu_l2_pack_delta_slots(
+                            w146a_f1_packed_f2 ? nullptr : d_buf_qkv_,
+                            bw.gdp_conv_w, conv_st,
+                            d_buf_g_, d_buf_beta_sig_,
+                            d_batch_pkt->slot_ids, eff_conv_stride,
+                            f2_q, f2_k, f2_v, f2_g, f2_b,
+                            f2_dl.d_row_draft_idx, f2_dl.max_draft_rows,
+                            f2_dl.qkv_raw, f2_dl.kn, f2_dl.g_exp,
+                            f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
+                        if (prep_st != w146a::Status::Ok) {
+                            ++w146_f2_fallbacks_;
+                            w146_f2_last_reject_ = w146a::F2RejectReason::PackError;
+                        } else {
+                            const auto wy_st = w150a::launch_gdp_wy_bs_int16_delta_slot(
+                                f2_q, f2_k, f2_v, f2_g, f2_b,
+                                ssm_st, d_batch_pkt->slot_ids, eff_ssm_stride,
+                                f2_dl.d_row_draft_idx, f2_dl.max_draft_rows,
+                                f2_dl.dv, d_gdp_f2_out_buf_,
+                                f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
+                            if (wy_st != w146a::Status::Ok) {
+                                ++w146_f2_fallbacks_;
+                                w146_f2_last_reject_ = w146a::F2RejectReason::KernelError;
+                            } else {
+                                const auto unpack_st = w146a::launch_gdp_f2_unpack_outputs(
+                                    d_gdp_f2_out_buf_, d_buf_gdp_out_,
+                                    f2_plan.B, f2_plan.C, V_H, DV, stream_);
+                                if (unpack_st != w146a::Status::Ok) {
+                                    ++w146_f2_fallbacks_;
+                                    w146_f2_last_reject_ = w146a::F2RejectReason::UnpackError;
+                                } else {
+                                    launch_gdp_mamba2_gate_and_norm(
+                                        d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm,
+                                        M, V_H, DV, cfg_.norm_eps, stream_);
+                                    w146a_f2_dispatched = true;
+                                    ++w146_f2_calls_;
+                                }
+                            }
+                        }
+                    } else {
+                        ++w146_f2_fallbacks_;
+                        w146_f2_last_reject_ = f2_plan.reject_reason;
+                    }
+                } else {
                 const auto f2_plan = w146a::plan_f2_batch_strict(f2_in);
                 if (f2_plan.eligible) {
                     launch_gdp_compute_gates(
@@ -44485,6 +44577,7 @@ void NemoChonkEngine::run_mixer(
                 } else {
                     ++w146_f2_fallbacks_;
                     w146_f2_last_reject_ = f2_plan.reject_reason;
+                }
                 }
             }
             if (w146a_f2_dispatched) {
@@ -45281,38 +45374,54 @@ void NemoChonkEngine::run_mixer(
             launch_linear(bw.gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_, active_v4_pair_mall_nt_.dense, active_v4_early_stop_);
         }
         apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, V_H * DV, H);
-        // Wave-146-A / Wave-148-A: strict post-gdp_wo safety guard for W145-C F3 kernel.
-        // In GDP-H3, silu(z_gate) is applied pre-gdp_wo on [M, V_H*DV] (1536 != H=3072)
-        // and residuals are combined via wr_write_dual_read. Calling F3 post-gdp_wo with
-        // d_buf_zgate_ would double-gate and over-read d_buf_zgate_ by 2x (OOB GPU read!).
-        // Fails closed cleanly with exact telemetry reject reason.
+        // Wave-146-A / Wave-148-A / Wave-150-A: post-gdp_wo F3 fusion.
+        // When wide_res_fp24_ is active, defer to the fused WideRes-FP24 kernel
+        // (w150a_gdp_f3_wideres_fp24_kernel) executed at the immediately following
+        // wr_write_dual_read site so F3 fires live with exact WideRes-FP24 parity.
         if (b4_gdp_f3_fused_out_res_sumsq_) {
-            const bool f3_ptrs_ok =
-                (d_sublayer_y_ != nullptr && d_buf_zgate_ != nullptr && d_mixed_ != nullptr &&
-                 d_gdp_f3_x_out_ != nullptr && d_gdp_f3_sum_sq_ != nullptr && d_gdp_f3_inv_rms_ != nullptr);
-            const auto f3_dec = w146a::evaluate_f3_post_wo_safety(
-                b4_gdp_f3_fused_out_res_sumsq_, M, H, V_H * DV,
-                (cfg_.num_residuals > 1 || d_streams_ != nullptr),
-                wide_res_fp24_,
-                runtime_lora_slot_active(bw.lora_slot_gdp_wo),
-                wo_prequant_gem,
-                f3_ptrs_ok);
-            if (f3_dec.eligible) {
-                const auto f3_st = w145c::launch_gdp_f3_gate_res_sumsq(
-                    d_sublayer_y_, d_buf_zgate_, d_mixed_,
-                    d_gdp_f3_x_out_, d_gdp_f3_sum_sq_, d_gdp_f3_inv_rms_,
-                    M, H, cfg_.norm_eps, stream_);
-                if (f3_st == w145c::Status::Ok) {
-                    gdp_f3_valid_ = true;
-                    gdp_f3_valid_m_ = M;
-                    ++w146_f3_calls_;
+            if (wide_res_fp24_) {
+                const bool wr_ptrs_ok =
+                    (d_streams_hi_ != nullptr && d_streams_lo_ != nullptr &&
+                     d_sublayer_y_ != nullptr && d_gdp_f3_sum_sq_ != nullptr &&
+                     d_gdp_f3_inv_rms_ != nullptr);
+                const auto f3_wr_dec = w150a::evaluate_f3_wideres_fp24_eligibility(
+                    b4_gdp_f3_fused_out_res_sumsq_, wide_res_fp24_,
+                    /*has_decensor=*/false, M, H, cfg_.num_residuals,
+                    /*read_lim=*/-1, /*wr_tiled=*/false, wr_ptrs_ok);
+                if (f3_wr_dec.eligible) {
+                    w150a_f3_wideres_pending_flag() = true;
                 } else {
                     ++w146_f3_fallbacks_;
-                    w146_f3_last_reject_ = w146a::F3RejectReason::LaunchError;
+                    w146_f3_last_reject_ = f3_wr_dec.reject_reason;
                 }
             } else {
-                ++w146_f3_fallbacks_;
-                w146_f3_last_reject_ = f3_dec.reject_reason;
+                const bool f3_ptrs_ok =
+                    (d_sublayer_y_ != nullptr && d_buf_zgate_ != nullptr && d_mixed_ != nullptr &&
+                     d_gdp_f3_x_out_ != nullptr && d_gdp_f3_sum_sq_ != nullptr && d_gdp_f3_inv_rms_ != nullptr);
+                const auto f3_dec = w146a::evaluate_f3_post_wo_safety(
+                    b4_gdp_f3_fused_out_res_sumsq_, M, H, V_H * DV,
+                    (cfg_.num_residuals > 1 || d_streams_ != nullptr),
+                    wide_res_fp24_,
+                    runtime_lora_slot_active(bw.lora_slot_gdp_wo),
+                    wo_prequant_gem,
+                    f3_ptrs_ok);
+                if (f3_dec.eligible) {
+                    const auto f3_st = w145c::launch_gdp_f3_gate_res_sumsq(
+                        d_sublayer_y_, d_buf_zgate_, d_mixed_,
+                        d_gdp_f3_x_out_, d_gdp_f3_sum_sq_, d_gdp_f3_inv_rms_,
+                        M, H, cfg_.norm_eps, stream_);
+                    if (f3_st == w145c::Status::Ok) {
+                        gdp_f3_valid_ = true;
+                        gdp_f3_valid_m_ = M;
+                        ++w146_f3_calls_;
+                    } else {
+                        ++w146_f3_fallbacks_;
+                        w146_f3_last_reject_ = w146a::F3RejectReason::LaunchError;
+                    }
+                } else {
+                    ++w146_f3_fallbacks_;
+                    w146_f3_last_reject_ = f3_dec.reject_reason;
+                }
             }
         }
         if (prof_chunk_active_) prof_mark(kProfDense);
@@ -53170,12 +53279,14 @@ void NemoChonkEngine::run_block_multi(
         }
     }
 
+    w150a_f3_wideres_pending_flag() = false;
     run_mixer(bw, M, past_len, save_spec_hist, dsa_use_dpos, dsa_sparse_mode, dsa_use_hist11, dsa_mqa_splits,
               next_dsa_qo, /*sb_first_mb=*/true, /*sb_last_mb=*/true, /*sb_total_m=*/0,
               d_batch_pkt, batch_prefix_k, batch_max_suf_append, batch_max_row_len, small_proj_done,
               gdp_use_v4_m2_lane, dsa_read_only);
 
     if (spec.ffn_type == FfnType::None || v4_skip_ffn) {
+        w150a_f3_wideres_pending_flag() = false;
         emit_block_final_wr(d_sublayer_y_, nullptr, bw.attn_conn);
         if (prof_chunk_active_) prof_mark(kProfNorms);
         return;
@@ -53185,13 +53296,53 @@ void NemoChonkEngine::run_block_multi(
         (spec.ffn_type == FfnType::Dense) && bw.dense_w1.is_exl3 &&
         opus_k3_weight_ok(bw.dense_w1.exl3, M, H, R_RES);
     if (!dense_try_k3) {
-        // Fused Mixer wide write + FFN wide read + RMSNorm
-        wr_write_dual_read(
-            d_sublayer_y_, nullptr,
-            bw.attn_conn.write_logit, bw.attn_conn.retention_logit,
-            bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
-            nullptr, nullptr, nullptr, M);
+        const bool f3_wr_pending = std::exchange(w150a_f3_wideres_pending_flag(), false);
+        bool f3_wr_done = false;
+        if (f3_wr_pending && spec.is_gdp && b4_gdp_f3_fused_out_res_sumsq_ && wide_res_fp24_) {
+            const int wr_tile = wideres_mall_tile::resolve_wideres_mall_tile_rows(
+                cfg_.dim, cfg_.num_residuals, wide_res_fp24_, prefill_wideres_mall_tile_);
+            const bool ptrs_ok =
+                (d_streams_hi_ != nullptr && d_streams_lo_ != nullptr &&
+                 d_sublayer_y_ != nullptr && bw.attn_conn.write_logit != nullptr &&
+                 bw.attn_conn.retention_logit != nullptr && bw.ffn_conn.read_logit != nullptr &&
+                 d_ffn_in_ != nullptr && d_gdp_f3_sum_sq_ != nullptr && d_gdp_f3_inv_rms_ != nullptr);
+            const auto dec_wr = w150a::evaluate_f3_wideres_fp24_eligibility(
+                b4_gdp_f3_fused_out_res_sumsq_, wide_res_fp24_,
+                dec.valid(), M, H, R_RES, /*read_lim=*/-1, (wr_tile > 0 && M > wr_tile), ptrs_ok);
+            if (dec_wr.eligible) {
+                const auto f3_st = w150a::launch_gdp_f3_wideres_fp24(
+                    d_streams_hi_, d_streams_lo_,
+                    d_sublayer_y_, nullptr,
+                    bw.attn_conn.write_logit, bw.attn_conn.retention_logit, cfg_.wide_max_forget,
+                    bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
+                    nullptr, nullptr, nullptr,
+                    d_gdp_f3_sum_sq_, d_gdp_f3_inv_rms_,
+                    M, H, R_RES, cfg_.norm_eps, active_v4_early_stop_, stream_);
+                if (f3_st == w146a::Status::Ok) {
+                    gdp_f3_valid_ = true;
+                    gdp_f3_valid_m_ = M;
+                    ++w146_f3_calls_;
+                    f3_wr_done = true;
+                } else {
+                    ++w146_f3_fallbacks_;
+                    w146_f3_last_reject_ = w146a::F3RejectReason::LaunchError;
+                }
+            } else {
+                ++w146_f3_fallbacks_;
+                w146_f3_last_reject_ = dec_wr.reject_reason;
+            }
+        }
+        if (!f3_wr_done) {
+            // Fused Mixer wide write + FFN wide read + RMSNorm
+            wr_write_dual_read(
+                d_sublayer_y_, nullptr,
+                bw.attn_conn.write_logit, bw.attn_conn.retention_logit,
+                bw.ffn_conn.read_logit, bw.ffn_conn.norm_w, d_ffn_in_,
+                nullptr, nullptr, nullptr, M);
+        }
         if (prof_chunk_active_) prof_mark(kProfNorms);
+    } else {
+        w150a_f3_wideres_pending_flag() = false;
     }
 
     if (spec.ffn_type == FfnType::Dense) {
@@ -57557,6 +57708,11 @@ void NemoChonkEngine::forward_chunk(
     int prefill_abs_end)
 {
     if (M <= 0) return;
+    if (M == 1 && compute_logits && tokens != nullptr &&
+        hf::nemochonk::w150a::live_hmm_decode_observer().enabled()) {
+        hf::nemochonk::w150a::live_hmm_decode_observer().observe_token(
+            /*slot=*/0, tokens[0], /*accept_count=*/0, /*draft_k=*/0);
+    }
     ++forward_chunk_seq_id_;
     const bool fastloop_requested = std::exchange(fastloop_candidate_, false);
     const auto prior_window = fastloop_window_;

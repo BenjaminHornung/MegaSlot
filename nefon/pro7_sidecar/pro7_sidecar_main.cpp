@@ -175,6 +175,7 @@ struct CliArgs {
     bool        enable_fou_b4     = false;
     bool        enable_livemem    = false;
     bool        enable_repo_kv_slab_5l = false;
+    bool        enable_diffcache_kv = false; // W150-B (H154): opt-in Op 20 Diff-Cache-KV refresh (default OFF)
     uint64_t    repo_slab_tokens  = 0; // W121-B: dedicated HBM2 slab, 0 = no carve-out
 };
 
@@ -195,6 +196,7 @@ void print_usage(const char* prog) {
         "  --enable-fou-b4         Opt-in Op 16 FoU-B4 Branch Score & Decide (+0 B HBM2, default OFF)\n"
         "  --enable-livemem        Opt-in Op 17..18 P7-LiveMem / MemCards 3.0 / 5L Repo-KV Slab (default OFF)\n"
         "  --enable-repo-kv-slab-5l Opt-in 5L Late-Mount Repo-KV Slab on Op 17..18 (NEFON_PRO7_REPO_KV_SLAB_5L, default OFF)\n"
+        "  --enable-diffcache-kv   Opt-in Op 20 H154 Diff-Cache-KV selective refresh (default OFF, 0 B VRAM)\n"
         "  --repo-slab-tokens <N>  Carve a dedicated 5L Repo-KV slab of N tokens out of the DSA-KV pool and\n"
         "                          serve Op 17 mount/append/clear + Op 18 scan on it (default 0 = no carve-out)\n"
         "  --help                  Show this help\n",
@@ -248,6 +250,8 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
             a.enable_livemem = true;
         } else if (arg == "--enable-repo-kv-slab-5l") {
             a.enable_repo_kv_slab_5l = true;
+        } else if (arg == "--enable-diffcache-kv") {
+            a.enable_diffcache_kv = true;
         } else if (arg == "--repo-slab-tokens" && i + 1 < argc) {
             if (!parse_u64_arg(argv[++i], a.repo_slab_tokens)) return false;
         } else if (arg == "--help" || arg == "-h") {
@@ -746,6 +750,7 @@ int main(int argc, char** argv) {
         ((args.enable_shadowhead || env_flag_on("NEFON_PRO7_SHADOW_HEAD")) ? kPro7CapShadowHead : 0u) |
         ((args.enable_fou_b4     || env_flag_on("NEFON_PRO7_FOU_B4"))      ? kPro7CapFouB4      : 0u) |
         ((args.enable_livemem    || env_flag_on("NEFON_PRO7_LIVEMEM"))     ? kPro7CapLiveMem    : 0u) |
+        ((args.enable_diffcache_kv || env_flag_on("NEFON_PRO7_DIFFCACHE_KV_REFRESH")) ? kPro7CapDiffCacheKv : 0u) |
         (slab5l_ctl.advertise ? kPro7CapLiveMem : 0u) |
         (args.repo_slab_tokens != 0u ? (kPro7CapLiveMem | kPro7CapRepoSlab5L) : 0u);
 
@@ -1021,6 +1026,88 @@ int main(int argc, char** argv) {
                     const auto plan = Pro7SlotPartitionPlan::build(layout.max_tokens, cmd.n_tokens);
                     cur_num_slots = plan.num_slots;
                     cur_slot_stride = plan.slot_stride;
+                }
+                if (op == Pro7Opcode::DiffCacheKvRefresh) {
+                    // Preserve strict response ordering with any in-flight GPU mailbox commands.
+                    while (gpu_rsp_head < gpu_tail && !g_stop_requested.load(std::memory_order_acquire)) {
+                        drain_gpu_responses();
+                        cpu_pause();
+                    }
+                    const uint64_t t_start_ns = now_mono_raw_ns();
+                    Pro7RspDesc rsp{};
+                    rsp.seq = cmd.seq;
+                    rsp.payload_offset = cmd.payload_offset;
+                    rsp.payload_bytes = 0u;
+                    rsp.layer = cmd.layer;
+                    rsp.t_gpu_start = t_start_ns;
+                    rsp.status = static_cast<uint32_t>(Pro7Status::BadDesc);
+
+                    const uint8_t* req_ptr = shm_qo_ptr + cmd.payload_offset;
+                    Pro7DiffCacheKvHdr d_hdr{};
+                    std::memcpy(&d_hdr, req_ptr, sizeof(Pro7DiffCacheKvHdr));
+                    const uint64_t avail_span_bytes = cmd.payload_bytes - sizeof(Pro7DiffCacheKvHdr);
+                    const uint32_t max_spans_avail = static_cast<uint32_t>(
+                        std::min<uint64_t>(avail_span_bytes / sizeof(Pro7DiffSpan), kDiffCacheMaxSpans));
+                    const auto* spans_ptr = reinterpret_cast<const Pro7DiffSpan*>(req_ptr + sizeof(Pro7DiffCacheKvHdr));
+
+                    if (pro7_validate_diffcache_hdr_and_spans(
+                            d_hdr, spans_ptr, max_spans_avail, cmd,
+                            cur_num_slots, cur_slot_stride, kK4V2RowBytes)) {
+                        const uint32_t total_spans = d_hdr.num_dirty_spans + d_hdr.num_border_spans;
+                        const uint64_t meta_b = diffcache_meta_bytes(total_spans);
+                        uint64_t bytes_patched = 0ull;
+                        bool copy_ok = true;
+                        if (cmd.payload_bytes > meta_b) {
+                            const bool multi_slot = (cmd.flags & kPro7FlagMultiSlot) != 0u;
+                            const uint32_t raw_layer = multi_slot ? unpack_layer(cmd.layer) : cmd.layer;
+                            const uint32_t layer_begin = (raw_layer < kDsaLayers) ? raw_layer : 0u;
+                            const uint32_t layer_count = d_hdr.num_layers;
+                            const uint64_t slot_base = uint64_t{d_hdr.slot_id} * cur_slot_stride;
+                            const uint8_t* row_src = req_ptr + meta_b;
+                            for (uint32_t li = 0u; li < layer_count && copy_ok; ++li) {
+                                const uint32_t l = layer_begin + li;
+                                if (l >= kDsaLayers || d_state.layers[l].k4v2 == nullptr) {
+                                    copy_ok = false;
+                                    break;
+                                }
+                                uint8_t* dst_base = d_state.layers[l].k4v2;
+                                for (uint32_t si = 0u; si < total_spans; ++si) {
+                                    const Pro7DiffSpan& sp = spans_ptr[si];
+                                    const uint64_t span_bytes = uint64_t{sp.count} * kK4V2RowBytes;
+                                    const uint64_t dst_off = (slot_base + uint64_t{sp.token_pos}) * kK4V2RowBytes;
+                                    const hipError_t ce = hipMemcpyAsync(
+                                        dst_base + dst_off, row_src, span_bytes,
+                                        hipMemcpyHostToDevice, copy_stream);
+                                    if (ce != hipSuccess) {
+                                        copy_ok = false;
+                                        break;
+                                    }
+                                    row_src += span_bytes;
+                                    bytes_patched += span_bytes;
+                                }
+                            }
+                            if (copy_ok && bytes_patched > 0ull) {
+                                if (hipStreamSynchronize(copy_stream) != hipSuccess) {
+                                    copy_ok = false;
+                                }
+                            }
+                        }
+                        if (copy_ok) {
+                            rsp.status = static_cast<uint32_t>(Pro7Status::Ok);
+                            rsp.aux = (total_spans << 16) | (d_hdr.total_refresh_tokens & 0xFFFFu);
+                            rsp.reserved = bytes_patched;
+                        } else {
+                            rsp.status = static_cast<uint32_t>(Pro7Status::InternalErr);
+                        }
+                    }
+                    rsp.t_gpu_end = now_mono_raw_ns();
+                    sign_rsp(rsp);
+                    while (!rsp_ring->try_push(rsp)) {
+                        if (g_stop_requested.load(std::memory_order_acquire)) break;
+                        cpu_pause();
+                    }
+                    if (idle_sleep) last_active_ns = now_mono_raw_ns();
+                    continue;
                 }
                 // W94-T1 P1-3: enforce gpu_cmd_head backpressure with cached head (avoids 1 PCIe read/RPC).
                 while ((gpu_tail - cached_gpu_cmd_head) >= 64ull) {

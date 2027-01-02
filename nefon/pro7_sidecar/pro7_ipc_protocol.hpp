@@ -172,10 +172,12 @@ enum class Pro7Opcode : uint16_t {
     LiveMemSidebandLse        = 18, // LIVEMEM_SIDEBAND_LSE: NoPE-DSA Online-LSE side-band attn (MemCards 3.0 + 5L Repo-KV Slab)
     // --- Wave-146-B (N96-H39B): Slotwise-Pro7 / Elastic-16 Coordinator (additive, zero ABI break) ---
     DsaDecodeSlotwise         = 19, // DSA_DECODE_SLOTWISE: 1..12 spilled query rows across slots in 1 RPC (Pro7SlotwiseHdr + decode_req)
+    // --- Wave-150-B (H154): Diff-Cache-KV Selective Refresh (additive, zero ABI break) ---
+    DiffCacheKvRefresh        = 20, // DIFF_CACHE_KV_REFRESH: dirty + capped 1-hop border span refresh (0xC000 flags)
 };
 
-inline constexpr uint16_t kPro7MaxOpcode = static_cast<uint16_t>(Pro7Opcode::DsaDecodeSlotwise);
-static_assert(kPro7MaxOpcode == 19u, "Unified Pro7Opcode must cover contiguous 0..19");
+inline constexpr uint16_t kPro7MaxOpcode = static_cast<uint16_t>(Pro7Opcode::DiffCacheKvRefresh);
+static_assert(kPro7MaxOpcode == 20u, "Unified Pro7Opcode must cover contiguous 0..20");
 
 enum class Pro7Status : uint32_t {
     Ok               = 0,
@@ -201,6 +203,16 @@ inline constexpr uint32_t kPro7FlagMultiSlot      = 1u << 10; // Slot id encoded
 inline constexpr uint32_t kPro7FlagLendDonor      = 1u << 11; // DsaDecodeRolmR2 LEND far-query (filter tok < base + aux)
 inline constexpr uint32_t kPro7FlagPrefillOffload = 1u << 12; // DsaPrefillChunk spilled-history offload with hot_prefix_end
 inline constexpr uint32_t kPro7FlagCoherentAppend = 1u << 13; // internal mailbox only
+// --- Wave-150-B (H154): Additive Diff-Cache-KV Flags (bits 14..15, verified free) ---
+inline constexpr uint32_t kPro7FlagDiffDirty           = 1u << 14; // 0x4000u: dirty-token KV refresh
+inline constexpr uint32_t kPro7FlagDiffBorder          = 1u << 15; // 0x8000u: capped 1-hop border expansion
+inline constexpr uint32_t kPro7FlagDiffDirtyPlusBorder = kPro7FlagDiffDirty | kPro7FlagDiffBorder; // 0xC000u
+inline constexpr uint32_t kPro7FlagDiffMask            = kPro7FlagDiffDirtyPlusBorder;
+static_assert(kPro7FlagDiffDirty == 0x4000u && kPro7FlagDiffBorder == 0x8000u &&
+              kPro7FlagDiffDirtyPlusBorder == 0xC000u,
+              "W150-B: Dirty/Border flags must occupy free bits 14..15 (0xC000)");
+static_assert((kPro7FlagDiffMask & kPro7FlagCoherentAppend) == 0u,
+              "W150-B: Dirty/Border flags must not overlap existing flags");
 inline constexpr uint32_t kAppendDmaThreshold = 8192u;
 inline constexpr uint64_t kSmallAppendBytes = 64ull * kAppendDmaThreshold;
 
@@ -223,6 +235,12 @@ inline constexpr uint32_t kPro7CapMultimodal      = 1u << 23; // Op 15 P7-Audio-
 // Op 18 scan sub-modes, so a client MUST test this bit before using them (older clients ignore it).
 inline constexpr uint32_t kPro7CapRepoSlab5L      = 1u << 24;
 inline constexpr uint32_t kPro7CapIdleSleep       = 1u << 25; // pad_ready[0] is the relay futex
+// W150-B (H154): advertised only when --enable-diffcache-kv or NEFON_PRO7_DIFFCACHE_KV_REFRESH=1
+inline constexpr uint32_t kPro7CapDiffCacheKv     = 1u << 26; // Op 20 Diff-Cache-KV selective refresh
+static_assert((kPro7FlagDiffMask & (kPro7CapMultiSlot - 1u)) == kPro7FlagDiffMask,
+              "W150-B: Dirty/Border flags must stay below capability bits 16..26");
+static_assert((kPro7CapDiffCacheKv & kPro7CapIdleSleep) == 0u,
+              "W150-B: kPro7CapDiffCacheKv must not overlap existing capability bits");
 
 // Multi-slot HBM2 partition constants & layer/slot packing helpers (slot 0 == legacy solo).
 inline constexpr uint32_t kMaxPro7Slots           = 4u;
@@ -1252,9 +1270,233 @@ PRO7_HD constexpr uint32_t required_cap_for_opcode(Pro7Opcode op) noexcept {
         case Pro7Opcode::LiveMemKeyScan:
         case Pro7Opcode::LiveMemSidebandLse:
             return kPro7CapLiveMem;
+        case Pro7Opcode::DiffCacheKvRefresh:
+            return kPro7CapDiffCacheKv;
         default:
             return 0u;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 3c. Wave-150-B (H154): Diff-Cache-KV Selective Refresh Wire ABI (Op 20)
+//     Compact 256 B header + bounded Pro7DiffSpan array fitting cleanly inside
+//     the existing 140 KiB SHM staging slot (zero ABI break to 0..19).
+// ---------------------------------------------------------------------------
+
+inline constexpr uint32_t kDiffCacheMagic              = 0x30324443u; // "CD20"
+inline constexpr uint16_t kDiffCacheVersion            = 1u;
+inline constexpr uint32_t kDiffCacheMaxSpans           = 256u;
+inline constexpr uint32_t kDiffCacheMaxBlockSize       = 64u;
+inline constexpr uint32_t kDiffCacheDefaultBlockSize   = 16u;
+inline constexpr uint32_t kDiffCacheDefaultMaxBorder   = 9u;          // H154 brd=8.96/blk -> ceil 9
+inline constexpr uint32_t kDiffCacheDefaultDraftSteps  = 5u;          // H154 T*=5
+inline constexpr uint64_t kDiffCachePro7BudgetBytes    = 2833036083ull; // floor(2,701.8 * 1024 * 1024)
+inline constexpr uint64_t kDiffCacheH154FootprintBytes = 1153706229ull; // ~1,100.26 MiB
+inline constexpr uint16_t kDiffSpanFlagDirty           = 1u << 0;
+inline constexpr uint16_t kDiffSpanFlagBorder          = 1u << 1;
+
+struct alignas(8) Pro7DiffSpan {
+    uint32_t token_pos;  // [0..3] slot-relative token position
+    uint16_t count;      // [4..5] contiguous token count (> 0)
+    uint16_t span_flags; // [6..7] kDiffSpanFlagDirty or kDiffSpanFlagBorder
+};
+static_assert(sizeof(Pro7DiffSpan) == 8u && alignof(Pro7DiffSpan) == 8u,
+              "Pro7DiffSpan must be 8 B, 8 B aligned");
+static_assert(std::is_trivially_copyable_v<Pro7DiffSpan>);
+
+struct alignas(64) Pro7DiffCacheKvHdr {
+    uint32_t magic;                // [  0..  3] kDiffCacheMagic ("CD20")
+    uint16_t version;              // [  4..  5] kDiffCacheVersion (1)
+    uint16_t slot_id;              // [  6..  7] 0..kMaxPro7Slots-1
+    uint32_t num_layers;           // [  8.. 11] 1..kDsaLayers
+    uint32_t block_size;           // [ 12.. 15] power-of-two in [1..kDiffCacheMaxBlockSize]
+    uint32_t num_dirty_spans;      // [ 16.. 19] dirty span count
+    uint32_t num_border_spans;     // [ 20.. 23] border span count
+    uint32_t max_border_per_block; // [ 24.. 27] capped 1-hop border tokens per block (0 = uncapped)
+    uint32_t total_refresh_tokens; // [ 28.. 31] exact sum of span counts
+    uint32_t base_kv_pos;          // [ 32.. 35] slot-relative base KV position
+    uint32_t window_len;           // [ 36.. 39] active context/block window length (> 0)
+    uint32_t flags;                // [ 40.. 43] kPro7FlagDiffDirty [| kPro7FlagDiffBorder]
+    uint32_t crc32;                // [ 44.. 47] IEEE 802.3 CRC-32 over raw Pro7DiffSpan array
+    uint64_t reserved_u64[25];     // [ 48..247] 0
+    uint64_t checksum;             // [248..255] splitmix64_hash_bytes(this, 248)
+};
+static_assert(sizeof(Pro7DiffCacheKvHdr) == 256u && alignof(Pro7DiffCacheKvHdr) == 64u,
+              "Pro7DiffCacheKvHdr must be exactly 256 B, 64 B aligned");
+static_assert(offsetof(Pro7DiffCacheKvHdr, crc32) == 44u);
+static_assert(offsetof(Pro7DiffCacheKvHdr, reserved_u64) == 48u);
+static_assert(offsetof(Pro7DiffCacheKvHdr, checksum) == 248u);
+static_assert(std::is_trivially_copyable_v<Pro7DiffCacheKvHdr>);
+
+PRO7_HD uint32_t pro7_crc32_bytes(const void* data, size_t nbytes) noexcept {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < nbytes; ++i) {
+        crc ^= static_cast<uint32_t>(p[i]);
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+PRO7_HD constexpr uint64_t diffcache_meta_bytes(uint32_t n_spans) noexcept {
+    const uint64_t raw = uint64_t{n_spans} * sizeof(Pro7DiffSpan);
+    return sizeof(Pro7DiffCacheKvHdr) + ((raw + 63ull) / 64ull) * 64ull;
+}
+
+PRO7_HD constexpr uint64_t diffcache_kv_payload_bytes(
+    uint32_t n_spans,
+    uint32_t num_layers,
+    uint32_t n_refresh_tokens,
+    uint64_t row_bytes = kK4V2RowBytes) noexcept
+{
+    return diffcache_meta_bytes(n_spans) + uint64_t{num_layers} * uint64_t{n_refresh_tokens} * row_bytes;
+}
+
+PRO7_HD void sign_diffcache_hdr(
+    Pro7DiffCacheKvHdr& hdr,
+    const Pro7DiffSpan* spans,
+    uint32_t total_spans) noexcept
+{
+    for (uint32_t i = 0u; i < 25u; ++i) hdr.reserved_u64[i] = 0ull;
+    hdr.crc32 = (spans != nullptr && total_spans > 0u)
+        ? pro7_crc32_bytes(spans, static_cast<size_t>(total_spans) * sizeof(Pro7DiffSpan))
+        : pro7_crc32_bytes(nullptr, 0u);
+    hdr.checksum = splitmix64_hash_bytes(&hdr, 248u);
+}
+
+PRO7_HD bool pro7_validate_diffcache_cmd(
+    const Pro7CmdDesc& c,
+    uint64_t qo_slab_bytes,
+    uint64_t /*max_tokens*/,
+    uint32_t num_slots,
+    uint64_t eff_cap,
+    uint32_t enabled_caps) noexcept
+{
+    if (!verify_cmd(c) || c.seq == 0u) return false;
+    if (c.payload_offset % kCacheLine != 0u) return false;
+    const auto op = static_cast<Pro7Opcode>(c.opcode);
+    if (op != Pro7Opcode::DiffCacheKvRefresh) {
+        return (c.flags & kPro7FlagDiffMask) == 0u;
+    }
+    if ((enabled_caps & kPro7CapDiffCacheKv) == 0u) return false;
+    if ((c.flags & kPro7FlagDiffDirty) == 0u) return false;
+    if (num_slots == 0u || num_slots > kMaxPro7Slots) return false;
+    const bool multi_slot = (c.flags & kPro7FlagMultiSlot) != 0u;
+    if (multi_slot && (c.layer >> 16) != 0u) return false;
+    const uint32_t raw_layer = multi_slot ? unpack_layer(c.layer) : c.layer;
+    const uint32_t slot_id   = unpack_slot(c.layer, c.flags);
+    if (raw_layer >= kDsaLayers && raw_layer != kLayerAll) return false;
+    if (multi_slot && slot_id >= num_slots) return false;
+    if (c.n_tokens == 0u) return false;
+    if (uint64_t{c.past_len} > eff_cap) return false;
+    if (c.payload_bytes < diffcache_meta_bytes(1u)) return false;
+    if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
+    return true;
+}
+
+PRO7_HD bool pro7_validate_diffcache_hdr_and_spans(
+    const Pro7DiffCacheKvHdr& hdr,
+    const Pro7DiffSpan*       spans,
+    uint32_t                  num_spans_avail,
+    const Pro7CmdDesc&        cmd,
+    uint32_t                  num_slots,
+    uint64_t                  eff_cap,
+    uint64_t                  row_bytes = kK4V2RowBytes) noexcept
+{
+    if (hdr.magic != kDiffCacheMagic || hdr.version != kDiffCacheVersion) return false;
+    if (hdr.checksum != splitmix64_hash_bytes(&hdr, 248u)) return false;
+    for (uint32_t i = 0u; i < 25u; ++i) {
+        if (hdr.reserved_u64[i] != 0ull) return false;
+    }
+    if (num_slots == 0u || num_slots > kMaxPro7Slots || hdr.slot_id >= num_slots) return false;
+    const bool multi_slot = (cmd.flags & kPro7FlagMultiSlot) != 0u;
+    if (multi_slot && hdr.slot_id != unpack_slot(cmd.layer, cmd.flags)) return false;
+    if (!multi_slot && hdr.slot_id != 0u && num_slots == 1u) return false;
+
+    const uint32_t raw_layer = multi_slot ? unpack_layer(cmd.layer) : cmd.layer;
+    if (hdr.num_layers == 0u || hdr.num_layers > kDsaLayers) return false;
+    if (raw_layer < kDsaLayers && hdr.num_layers != 1u) return false;
+    if (hdr.block_size == 0u || hdr.block_size > kDiffCacheMaxBlockSize) return false;
+    if ((hdr.block_size & (hdr.block_size - 1u)) != 0u) return false;
+
+    if ((hdr.flags & kPro7FlagDiffDirty) == 0u) return false;
+    if ((hdr.flags & ~kPro7FlagDiffMask) != 0u) return false;
+    if (hdr.flags != (cmd.flags & kPro7FlagDiffMask)) return false;
+
+    const uint64_t total_spans_u64 = uint64_t{hdr.num_dirty_spans} + uint64_t{hdr.num_border_spans};
+    if (total_spans_u64 == 0ull || total_spans_u64 > kDiffCacheMaxSpans || total_spans_u64 > num_spans_avail) {
+        return false;
+    }
+    const uint32_t total_spans = static_cast<uint32_t>(total_spans_u64);
+    if (spans == nullptr) return false;
+    if (hdr.num_border_spans > 0u && (hdr.flags & kPro7FlagDiffBorder) == 0u) return false;
+
+    const uint32_t expected_crc = pro7_crc32_bytes(
+        spans, static_cast<size_t>(total_spans) * sizeof(Pro7DiffSpan));
+    if (hdr.crc32 != expected_crc) return false;
+
+    if (hdr.window_len == 0u || uint64_t{hdr.base_kv_pos} > eff_cap ||
+        uint64_t{hdr.window_len} > eff_cap - hdr.base_kv_pos) {
+        return false;
+    }
+    const uint64_t win_lo = hdr.base_kv_pos;
+    const uint64_t win_hi = win_lo + hdr.window_len;
+
+    uint32_t dirty_seen = 0u;
+    uint32_t border_seen = 0u;
+    uint64_t tok_sum = 0ull;
+    uint64_t prev_end = 0ull;
+    uint32_t cur_blk = 0xFFFFFFFFu;
+    uint32_t blk_border_cnt = 0u;
+
+    for (uint32_t i = 0u; i < total_spans; ++i) {
+        const Pro7DiffSpan& sp = spans[i];
+        if (sp.count == 0u) return false;
+        if (sp.span_flags != kDiffSpanFlagDirty && sp.span_flags != kDiffSpanFlagBorder) return false;
+        const uint64_t lo = sp.token_pos;
+        const uint64_t hi = lo + sp.count;
+        if (hi > uint64_t{UINT32_MAX} + 1ull) return false;
+        if (lo < win_lo || hi > win_hi) return false;
+        if (i > 0u && lo < prev_end) return false; // unsorted or overlapping
+        prev_end = hi;
+        tok_sum += sp.count;
+
+        if (sp.span_flags == kDiffSpanFlagDirty) {
+            ++dirty_seen;
+        } else {
+            if ((hdr.flags & kPro7FlagDiffBorder) == 0u) return false;
+            ++border_seen;
+            if (hdr.max_border_per_block > 0u) {
+                uint64_t p = lo;
+                while (p < hi) {
+                    const uint32_t blk = static_cast<uint32_t>(p / hdr.block_size);
+                    const uint64_t blk_end = uint64_t{blk + 1u} * hdr.block_size;
+                    const uint64_t seg_end = (hi < blk_end) ? hi : blk_end;
+                    const uint32_t seg_len = static_cast<uint32_t>(seg_end - p);
+                    if (blk != cur_blk) {
+                        cur_blk = blk;
+                        blk_border_cnt = 0u;
+                    }
+                    if (blk_border_cnt > hdr.max_border_per_block ||
+                        seg_len > hdr.max_border_per_block - blk_border_cnt) {
+                        return false;
+                    }
+                    blk_border_cnt += seg_len;
+                    p = seg_end;
+                }
+            }
+        }
+    }
+
+    if (dirty_seen != hdr.num_dirty_spans || border_seen != hdr.num_border_spans) return false;
+    if (tok_sum != hdr.total_refresh_tokens || hdr.total_refresh_tokens != cmd.n_tokens) return false;
+
+    const uint64_t meta_b = diffcache_meta_bytes(total_spans);
+    const uint64_t full_b = diffcache_kv_payload_bytes(total_spans, hdr.num_layers, hdr.total_refresh_tokens, row_bytes);
+    return (cmd.payload_bytes == meta_b || cmd.payload_bytes == full_b);
 }
 
 // ---------------------------------------------------------------------------
@@ -1284,6 +1526,8 @@ inline bool validate_cmd(
         : max_tokens;
 
     const auto op = static_cast<Pro7Opcode>(c.opcode);
+    // Wave-150-B (H154): Dirty/Border flags (0xC000) are strictly reserved for Opcode 20.
+    if (op != Pro7Opcode::DiffCacheKvRefresh && (c.flags & kPro7FlagDiffMask) != 0u) return false;
     const uint32_t req_cap = required_cap_for_opcode(op);
     if (req_cap != 0u && (enabled_caps & req_cap) == 0u) return false;
 
@@ -1362,6 +1606,8 @@ inline bool validate_cmd(
             if (c.payload_offset > qo_slab_bytes || c.payload_bytes > qo_slab_bytes - c.payload_offset) return false;
             return rsp_need <= qo_slab_bytes - c.payload_offset;
         }
+        case Pro7Opcode::DiffCacheKvRefresh:
+            return pro7_validate_diffcache_cmd(c, qo_slab_bytes, max_tokens, num_slots, eff_cap, enabled_caps);
         case Pro7Opcode::ConfigureSlots: {
             if (c.layer != kLayerAll || c.payload_bytes != 0u) return false;
             if (c.n_tokens == 0u || c.n_tokens > kMaxPro7Slots) return false;
@@ -1562,6 +1808,10 @@ static_assert(slotwise_req_bytes(kMaxDecodeM) <= Pro7ShmLayout::kQoSlotBytes,
               "DsaDecodeSlotwise R=12 req must fit inside a 140 KiB cmd slot");
 static_assert(slotwise_rsp_bytes(kMaxDecodeM) <= Pro7ShmLayout::kQoSlotBytes,
               "DsaDecodeSlotwise R=12 rsp must fit inside a 140 KiB rsp slot");
+static_assert(diffcache_meta_bytes(kDiffCacheMaxSpans) <= Pro7ShmLayout::kQoSlotBytes,
+              "DiffCacheKvRefresh max span metadata (256 spans) must fit inside a 140 KiB cmd slot");
+static_assert(diffcache_kv_payload_bytes(32u, kDsaLayers, 32u, kK4V2RowBytes) <= Pro7ShmLayout::kQoSlotBytes,
+              "DiffCacheKvRefresh 32-tok x 8L K4V2 patch must fit inside a 140 KiB cmd slot");
 
 struct MlockResult {
     bool ok  = false;
