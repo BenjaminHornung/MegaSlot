@@ -1840,8 +1840,11 @@ public:
         bool return_logits = false);
     int batch_mtp_max_k() const noexcept { return batch_mtp_max_k_; }
     int b4_splice_budget(int B) const noexcept {
-        int rows = std::min({MAX_BATCH_SPEC_M, batch_mtp_max_spec_m_, verify_buf_rows_, max_chunk_});
+        const int verify_rows = elastic12_ && d_batch_verify_logits_ && d_batch_verify_hiddens_
+            ? batch_mtp_max_spec_m_ : verify_buf_rows_;
+        int rows = std::min({MAX_BATCH_SPEC_M, batch_mtp_max_spec_m_, verify_rows, max_chunk_});
         if (v4_loop_enabled_) rows = std::min(rows, v4_scratch_rows_);
+        if (elastic12_) rows = std::min(rows, 12);
         return std::min({12, rows - B, batch_gdp_delta_max_drafts_});
     }
     // Hetero verify has shared_prefix_len=0. Reserve the pending row too.
@@ -1850,7 +1853,7 @@ public:
             (guarded && (!d_batch_slot_stop_toks_ || !h_batch_slot_stop_toks_)) ||
             !d_mtp_kv_cache_ || !d_mtp_idx_k_cache_ ||
             (batch_mtp_isolated_ && batch_mtp_slots_.slot(slot).eos_finished)) return 0;
-        const int cap = std::min(batch_mtp_max_k_, ragged_k4_ ? 4 : 3);
+        const int cap = std::min(batch_mtp_max_k_, (ragged_k4_ || elastic12_) ? 4 : 3);
         if (batch_mtp_slot_ring_active()) return cap;
         const int rows = batch_mtp_isolated_ ? batch_mtp_slots_.mtp_slice_cap()
                                             : std::min(mtp_kv_cap_, mtp_idx_cap_) / max_batch_slots_;
@@ -2047,6 +2050,11 @@ public:
     bool     b4_ctrl_region_ready() const noexcept { return b4_ctrl_base_ != nullptr; }
     size_t   b4_ctrl_region_bytes() const noexcept { return b4_ctrl_bytes_; }
     // Wave-126A telemetry (exported under /api/stats -> batch_unlock).
+    bool b4_elastic12_enabled() const noexcept { return elastic12_; }
+    uint64_t b4_elastic12_steps() const noexcept { return elastic12_steps_.load(std::memory_order_relaxed); }
+    uint64_t b4_elastic12_k3_slots() const noexcept { return elastic12_k3_.load(std::memory_order_relaxed); }
+    uint64_t b4_elastic12_k4_slots() const noexcept { return elastic12_k4_.load(std::memory_order_relaxed); }
+    uint64_t b4_elastic12_rows_redistributed() const noexcept { return elastic12_rows_.load(std::memory_order_relaxed); }
     bool b4_mtp_ragged_k4_enabled() const noexcept { return ragged_k4_; }
     uint64_t b4_mtp_ragged_k4_slots() const noexcept { return ragged_k4_slots_.load(std::memory_order_relaxed); }
     uint64_t b4_mtp_ragged_k1_slots() const noexcept { return ragged_k1_slots_.load(std::memory_order_relaxed); }
@@ -6267,6 +6275,8 @@ private:
         return hf::nemochonk::w126a::compute_root_row_mask_from_row_k(h_batch_pkt_->row_k_idx, M);
     }
     // ---- Wave-126A: adaptive K=3 (M=16) & batched sparse MTP drafting (default OFF) ----
+    bool elastic12_ = false;
+    std::atomic<uint64_t> elastic12_steps_{0}, elastic12_k3_{0}, elastic12_k4_{0}, elastic12_rows_{0};
     bool ragged_k4_ = false;
     float ragged_hi_ = 0.88f, ragged_mid_ = 0.78f, ragged_lo_ = 0.35f;
     w127a::History ragged_history_[MAX_BATCH_SLOTS]{};

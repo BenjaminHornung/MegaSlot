@@ -1,5 +1,6 @@
 #include "moe_trellis_verify_internal.cuh"
 #include "graph_any_order.hpp"
+#include "nemochonk_w142_e_exl3_mixed_and_noplan.hpp"
 
 #include <cstddef>
 
@@ -2604,6 +2605,29 @@ void launch_exl3_multi_linear_f32(
         }
     }
     if (!uniform) {
+        // Wave-142-E (measurement only, fail-closed): an M in [9,12] mixed-bitrate bundle
+        // such as Core v7.5-S dsa_3out {wq 5b N=4096 + wk 8b N=256 + wv 8b N=256} cannot
+        // collapse to ONE 0-ULP launch: `k_grid` is a single kernel argument while each
+        // uniform group's legacy split count differs (wq 8 vs wk/wv 24), so any pooled
+        // grid re-tiles K and changes every output's partial-sum tree.  Per-output split
+        // counts would be 0-ULP but then each CTA still streams its own window, so
+        // "read x once / LDS-WHT-in once" is unreachable whenever the counts differ.
+        // The partition below is therefore left untouched; only telemetry is published.
+        if (hf::nemochonk::w142e::enabled()) {
+            int w142e_bits[4] = {0, 0, 0, 0}, w142e_kin[4] = {0, 0, 0, 0};
+            for (int i = 0; i < spec.count; ++i) {
+                w142e_bits[i] = spec.w[i]->bits;
+                w142e_kin[i]  = spec.w[i]->in_features;
+            }
+            static const bool w142e_multi_lds_wht = [] {
+                const char* s = hf::env::get("NEFON_EXL3_MULTI_LDS_WHT");
+                return s && s[0] != '\0' && s[0] != '0';
+            }();
+            const int w142e_legacy = hf::nemochonk::w142e::partition_launches(
+                w142e_bits, w142e_kin, spec.count, w142e_multi_lds_wht);
+            hf::nemochonk::w142e::note_mixed_bundle(w142e_legacy, /*fused_launches=*/1,
+                                                   /*split_mismatch=*/true);
+        }
         // W32-2: partition mixed-bit bundles into maximal uniform-(bits, K) fused runs
         // (e.g. DSA {wq:5b, wk:8b, wv:8b} -> singleton {wq:5b} + fused {wk:8b, wv:8b},
         //  or {5b, 8b, 8b, 8b} -> singleton {5b} + 3-way fused {8b, 8b, 8b}).

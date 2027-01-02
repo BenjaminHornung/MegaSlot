@@ -44820,3 +44820,112 @@ void launch_keep(const float* src, uint16_t* keep, uint8_t* mask, int m, cudaStr
 }
 } // namespace hf::nemochonk::w138d
 #endif
+
+namespace hf::nemochonk {
+namespace w142b {
+__global__ void deltakv_2q_init_kernel(Set* tags, int count, Stats* stats) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        tags[i].slot_gen = i < 4 ? 1u : 0u;
+        tags[i].epoch = tags[i].valid = 0;
+    }
+    if (!i && stats) *stats = {};
+}
+
+__global__ void deltakv_2q_bump_slot_gen_kernel(Set* tags, int slot) {
+    bump(tags, slot);
+}
+
+// One 32-thread CTA owns a (layer, slot, set) across ALL flat rows. Each
+// selected entry belongs to exactly one CTA, including repeated physical keys.
+// Keep device pointers explicit for graph_any_order's region analysis.
+__global__ __launch_bounds__(32)
+void dsa_kv_stash_gather_deltakv_2q_kernel(
+    const uint2* kv, const int32_t* idx, const int32_t* counts, const int32_t* lens,
+    const int32_t* prefix, const int32_t* base, int row_cap, int M, int cap,
+    uint2* stash, const Row* rows, int layer, Set* tags, uint2* data, Stats* stats)
+{
+    const Gather g{idx, counts, lens, prefix, base, row_cap, M, cap};
+    const int lane = threadIdx.x, slot = blockIdx.y, set = blockIdx.x, sets = gridDim.x;
+    const int s = (layer * 4 + slot) * sets + set;
+    const unsigned gen = tags[slot].slot_gen;
+    Set& meta = tags[s];
+    uint2* group = data + s * 16 * 32;
+    unsigned hits = 0, misses = 0;
+    for (int phase = 0; phase < 2; ++phase) {
+        if (phase) __syncthreads(); // every reader of this set has finished
+        for (int m = 0; m < M; ++m) {
+            const Row row = rows[m];
+            const bool mapped = unsigned(row.slot) < 4;
+            if ((mapped ? row.slot : 0) != slot || (phase && (!mapped || !row.root))) continue;
+            for (int start = 0; start < cap; start += 32) {
+                int p = 0;
+                const int a = g.physical(m, start + lane, p);
+                const bool owned = a >= 0 && (a & (sets - 1)) == set;
+                const bool stable = p < row.committed;
+                unsigned mask = __ballot_sync(0xffffffffu, owned && (!phase || stable));
+                while (mask) {
+                    const int j = __ffs(mask) - 1;
+                    mask &= mask - 1;
+                    const int phys = __shfl_sync(0xffffffffu, a, j);
+                    const int logical = __shfl_sync(0xffffffffu, p, j);
+                    uint2* out = stash + (m * cap + start + j) * 32;
+                    const unsigned q = phys / sets;
+                    int w = -1;
+                    if (!lane && mapped && logical < row.committed) {
+                        w = phase ? meta.admit(gen, q, anchor_way(logical, row.committed, sets))
+                                  : meta.find(gen, q);
+                    }
+                    w = __shfl_sync(0xffffffffu, w, 0);
+                    if (!phase) {
+                        const uint2* src = w >= 0 ? group + w * 32 : kv + size_t(phys) * 32;
+                        out[lane] = src[lane];
+                        if (w >= 0) ++hits;
+                        else ++misses;
+                    } else if (w >= 0) {
+                        // Each lane always owns the same 8 bytes, even on repeated evictions.
+                        group[w * 32 + lane] = out[lane];
+                    }
+                }
+            }
+        }
+    }
+    if (!lane && stats) {
+        if (hits) atomicAdd(&stats->hits, static_cast<unsigned long long>(hits));
+        if (misses) atomicAdd(&stats->misses, static_cast<unsigned long long>(misses));
+    }
+}
+} // namespace w142b
+
+void launch_deltakv_2q_init(void* arena, w142b::DeltaKv2QLayout layout,
+                           w142b::Stats* stats, cudaStream_t stream) {
+    if (!layout.sets) return;
+    if (!arena || (reinterpret_cast<uintptr_t>(arena) & 15u))
+        throw std::invalid_argument("DeltaKV needs a 16-byte aligned arena");
+    w142b::deltakv_2q_init_kernel<<<layout.count() / 256, 256, 0, stream>>>(
+        static_cast<w142b::Set*>(arena), layout.count(), stats);
+}
+
+void launch_deltakv_2q_bump_slot_gen(void* arena, int slot, cudaStream_t stream) {
+    if (!arena || slot < 0 || slot >= 4 || (reinterpret_cast<uintptr_t>(arena) & 15u))
+        throw std::invalid_argument("invalid DeltaKV arena or slot");
+    w142b::deltakv_2q_bump_slot_gen_kernel<<<1, 1, 0, stream>>>(
+        static_cast<w142b::Set*>(arena), slot);
+}
+
+bool launch_dsa_kv_stash_gather_deltakv_2q(
+    const uint8_t* kv, w142b::Gather g, uint8_t* stash, const w142b::Row* rows,
+    int layer, void* arena, w142b::DeltaKv2QLayout layout, w142b::Stats* stats,
+    cudaStream_t stream) {
+    if (!layout.sets || !kv || !g.lens || !stash || !rows || !arena ||
+        layer < 0 || layer >= 8 || g.M < 1 || g.M > 20 || g.cap < 1 || g.cap > 2048 ||
+        ((reinterpret_cast<uintptr_t>(kv) | reinterpret_cast<uintptr_t>(stash) |
+          reinterpret_cast<uintptr_t>(arena)) & 15u)) return false;
+    auto* data = reinterpret_cast<uint2*>(static_cast<uint8_t*>(arena) + layout.tag_bytes());
+    w142b::dsa_kv_stash_gather_deltakv_2q_kernel<<<dim3(layout.sets, 4), 32, 0, stream>>>(
+        reinterpret_cast<const uint2*>(kv), g.idx, g.counts, g.lens, g.prefix, g.base,
+        g.row_cap, g.M, g.cap, reinterpret_cast<uint2*>(stash), rows, layer,
+        static_cast<w142b::Set*>(arena), data, stats);
+    return true;
+}
+} // namespace hf::nemochonk

@@ -5,6 +5,7 @@
 #include "nemochonk_w137_c_exl3_single_m12.hpp"
 #include "nemochonk_w140_d_exl3_fused_expand.hpp"
 #include "nemochonk_w141_e_m12_tail_and_routed_up.hpp"
+#include "nemochonk_w142_e_exl3_mixed_and_noplan.hpp"
 
 namespace hf {
 
@@ -1061,6 +1062,46 @@ inline bool single_m12_aligned(const void* x, const void* y, const Exl3Linear& w
         aligned(w.suh, 7) && aligned(w.svh, 7) && aligned(scratch, 15);
 }
 
+// Wave-142-E: the legacy decode split count `launch_exl3_linear_f32` would use for this
+// (M, w) at M in [9,12] -- the split schedule the ordered kernel has to reproduce.  W137-C
+// derives its grid from the power-of-two `decode_grid()` rule, which disagrees with this
+// divisor rule for K = 768 (8 -> width 96 unplannable vs 6 -> width 128, 3 -> width 256),
+// so the closure takes the legacy count as an input instead of re-deriving it.
+inline int single_m12_legacy_kgrid(int m, const Exl3Linear& w) noexcept {
+    const int n_blocks128 = w.out_features >> 7;
+    const int k_blocks    = w.in_features >> 7;
+    const bool fused_reduce = (exl3_fused_sk_mode() == 2) && (n_blocks128 <= EXL3_SPLITK_MAX_BLK128);
+    static const int env_target_ctas = []() {
+        if (const char* s = hf::env::get("NEFON_EXL3_TARGET_CTAS"); s && s[0] != '\0') return std::atoi(s);
+        return 0;
+    }();
+    const bool use_hip_dot2 = hf::exl3_dot2_m16::use_hip_dot2_for_m(
+        exl3_hip_mmode(), m, exl3_trellis_verify_dot2_m16_enabled());
+    const int nw_cta    = exl3_pick_m4_nw_cta(n_blocks128, m, fused_reduce, use_hip_dot2);
+    const int base_ctas = (w.out_features >> 4) / nw_cta;
+    const int max_kg_mem = std::max(1, static_cast<int>(
+        (16ULL << 20) / (static_cast<size_t>(m) * static_cast<size_t>(w.out_features) * sizeof(float))));
+    const size_t cap = exl3_splitk_lds_smem_cap(m, use_hip_dot2);
+    int k_grid = exl3_pick_fused_sk_kgrid(
+        base_ctas, k_blocks, m, fused_reduce, max_kg_mem, env_target_ctas, nw_cta, cap, w.bits);
+    k_grid = exl3_bump_kgrid_for_smem(k_grid, k_blocks, m, std::min(32, max_kg_mem), cap);
+    return k_grid;
+}
+
+// Wave-142-E: the `routed_up` no_plan closure.  Gate OFF returns an empty plan, so the
+// caller is byte-for-byte the 5c32991 path.
+inline hf::nemochonk::w137c::Plan single_m12_closure_plan(int m, const Exl3Linear& w, size_t bytes,
+                                                          bool aligned, bool ready) {
+    if (!hf::nemochonk::w142e::enabled() ||
+        !hf::nemochonk::w142e::closure_shape_ok(w.out_features, w.in_features)) {
+        return {};
+    }
+    const size_t cap = exl3_splitk_lds_smem_cap(m, true);
+    const auto p = hf::nemochonk::w142e::plan_closure(
+        m, w.out_features, w.in_features, w.bits, single_m12_legacy_kgrid(m, w), cap, bytes, aligned, ready);
+    return p;
+}
+
 // Shared planner. Gate OFF is byte-for-byte the W137-C solve() call; gate ON widens the
 // (N, K) whitelist through w140d::extra_shape_ok while every other gate stays shared.
 inline hf::nemochonk::w137c::Plan single_m12_plan(int m, const Exl3Linear& w, size_t bytes,
@@ -1068,10 +1109,14 @@ inline hf::nemochonk::w137c::Plan single_m12_plan(int m, const Exl3Linear& w, si
     const int n = w.out_features, k = w.in_features;
     const int target = get_hip_splitk_target_ctas(328, 4);
     const size_t cap = exl3_splitk_lds_smem_cap(m, true);
+    hf::nemochonk::w137c::Plan p;
     if (hf::nemochonk::w140d::enabled()) {
-        return hf::nemochonk::w140d::solve_single_expand(m, n, k, w.bits, target, cap, bytes, aligned, ready);
+        p = hf::nemochonk::w140d::solve_single_expand(m, n, k, w.bits, target, cap, bytes, aligned, ready);
+    } else {
+        p = hf::nemochonk::w137c::solve(m, n, k, w.bits, target, cap, bytes, aligned, ready);
     }
-    return hf::nemochonk::w137c::solve(m, n, k, w.bits, target, cap, bytes, aligned, ready);
+    if (p.grid == 0) p = single_m12_closure_plan(m, w, bytes, aligned, ready);
+    return p;
 }
 
 // The existing LoRA-tail path already folds the separate reduce for whole WHT slices.
@@ -1154,7 +1199,17 @@ bool nemochonk::w137c::try_single_m12(const float* x, void* scratch, size_t byte
         record_fallback(b4_exl3_single_m12_fallback_reasons.no_plan);
         // Wave-140-D forensics (gate ON only): which (N, K) keeps missing the ordered path.
         if (hf::nemochonk::w140d::enabled()) hf::nemochonk::w140d::note_no_plan(n, k);
+        // Wave-142-E (gate ON only): the closure candidate still could not be planned.
+        if (hf::nemochonk::w142e::enabled() && hf::nemochonk::w142e::closure_shape_ok(n, k)) {
+            hf::nemochonk::w142e::note_closure_reject();
+        }
         return false;
+    }
+    // Wave-142-E: the routed_up closure served this call on the ordered kernel with the
+    // legacy divisor split count (1 launch instead of WHT-in + prefill split-K + reduce).
+    if (hf::nemochonk::w142e::enabled() && hf::nemochonk::w142e::closure_shape_ok(n, k)) {
+        hf::nemochonk::w142e::note_closure(
+            static_cast<std::uint64_t>(hf::nemochonk::w142e::closure_legacy_launches(n, k) - 1));
     }
     return nemochonk::w140d::launch_single_m12_ordered(p, x, scratch, w, y, m, stream, nt_override, d_early_stop);
 }

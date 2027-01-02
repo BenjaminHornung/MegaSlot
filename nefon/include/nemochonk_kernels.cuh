@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "nemochonk_dsa_str.hpp"
+#include "nemochonk_w142_b_deltakv_2q_cache.hpp"
 #include "nemochonk_dh16_tree2.hpp"
 #include "nemochonk_tool_tombstone.hpp"
 #include "wide_res_fp24.cuh"
@@ -1863,6 +1864,19 @@ void launch_dsa_kv_stash_gather(
     uint8_t* kv_stash,
     int M, int topk_cap,
     cudaStream_t stream);
+// Wave-142-B. Reserve layout.bytes() aligned to 16 before arena freeze.
+// Serialize init, bumps and gathers on the owning stream. Bump before reuse,
+// remapping or modifying any committed KV (including shared prefix aliases).
+// d_rows[M] and optional d_stats are device-resident, stable through replay.
+// False means no launch, use the legacy gather.
+void launch_deltakv_2q_init(void* arena, w142b::DeltaKv2QLayout layout,
+                           w142b::Stats* d_stats, cudaStream_t stream);
+void launch_deltakv_2q_bump_slot_gen(void* arena, int slot, cudaStream_t stream);
+bool launch_dsa_kv_stash_gather_deltakv_2q(
+    const uint8_t* kv, w142b::Gather g, uint8_t* stash, const w142b::Row* d_rows,
+    int layer, void* arena, w142b::DeltaKv2QLayout layout, w142b::Stats* d_stats,
+    cudaStream_t stream);
+
 // Wave-135-B: two-phase same-slot m=1 gather.  The root row is gathered first;
 // draft rows reuse root-stash rows through a device hash table and fetch only
 // misses from the host PCIe KV source.  Returns false for invalid/fail-closed

@@ -1583,6 +1583,10 @@ if(BUILD_TESTING)
     add_test(NAME test_w67_aql_replay_cpu COMMAND test_w67_aql_replay_cpu)
 
     # CPU-only: native-linux pack / A barrier elision (signature parsing, group rule, device-global guard).
+    add_executable(test_w142_b_deltakv_2q_cache_cpu tests/test_w142_b_deltakv_2q_cache_cpu.cpp)
+    target_include_directories(test_w142_b_deltakv_2q_cache_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME test_w142_b_deltakv_2q_cache_cpu COMMAND test_w142_b_deltakv_2q_cache_cpu)
+
     add_executable(test_graph_any_order_cpu tests/test_graph_any_order_cpu.cpp)
     target_include_directories(test_graph_any_order_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_graph_any_order_cpu COMMAND test_graph_any_order_cpu ${CMAKE_CURRENT_SOURCE_DIR})
@@ -2979,6 +2983,28 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/w141_f_parity_vectors.json
         ${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp)
 
+    # CPU-only: Wave-142-C / CONTRACT_26 (W140-C 24 h zero-drift heal + GDPH3-FP8 portfolio
+    # A/B/C + $0 bare Lean 4.37.1 curriculum and J(k,p) information-gain scheduler) and
+    # CONTRACT_27 (Pro-VII async coprocessor roles A/B/C + KV 6.20M->4.50M slab ledger +
+    # W140-D shape Pareto B1..B5 + DE/EN QAD minimax + CWE-532 redaction).
+    # Pure C++20, 0 % GPU, 0 B VRAM, ASan+UBSan. Python-parity vectors generated from BOTH
+    # CONTRACT modules via importlib with PYTHONDONTWRITEBYTECODE=1
+    # (core_v8_w140c_24h_heal_fp8_portfolio_and_lean180.py audit_sha256 e7a477e4...,
+    #  core_v8_pro7_async_coproc_w140d_and_deen_minimax.py audit_sha256 94f4c3cb...).
+    add_executable(test_w142_c_contracts_26_27_cpu tests/test_w142_c_contracts_26_27_cpu.cpp)
+    target_include_directories(test_w142_c_contracts_26_27_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w142_c_contracts_26_27_cpu PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_w142_c_contracts_26_27_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+        target_link_options(test_w142_c_contracts_26_27_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w142_c_contracts_26_27_cpu COMMAND test_w142_c_contracts_26_27_cpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/w142_c_parity_vectors.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp)
+
     # CPU-only: Wave-106 Track 6 (persistent-mode [TOOL_CALLS] 1-token peek).
     add_executable(test_w106_t6_persistent_tool_peek_cpu tests/test_w106_t6_persistent_tool_peek_cpu.cpp)
     target_link_libraries(test_w106_t6_persistent_tool_peek_cpu PRIVATE nefon_core Threads::Threads)
@@ -3324,6 +3350,28 @@ if(BUILD_TESTING)
         target_link_options(test_w140_b_w100_fused_w2_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w140_b_w100_fused_w2_cpu COMMAND test_w140_b_w100_fused_w2_cpu)
     endif()
+    # CPU-only: Wave-142-D NEFON_B4_W100_FUSED_HOT_COLD (default OFF) -- W100 hybrid MoE HOT16+COLD
+    # launch/barrier collapse: PILLAR A folds cold W1 (cnt<=6) + hot16 IU8-V_WMMA W1 (7<=cnt<=16) into one
+    # 1-D partitioned grid, PILLAR B folds the cold W2 lanes (fast|warm) + the hot16 W2 role into one 2-D
+    # partitioned grid (blockIdx.x == nb in every role). Coverage: fail-closed planner matrix (flag off,
+    # bad dims, empty/skipped hot lane, dropped cold lanes, > 64 KiB LDS, VGPR budget, spills, dominant-lane
+    # occupancy regression), [M] measured gfx1100 ELF resource table (0/0 spills, <=128 VGPR, fused waves/CU
+    # == the dominant legacy lane), per-CTA work-multiset dispatch parity over M=1..16 x K in {2,4,8,10} x
+    # Zipf/uniform/flat routers (identical work items, nothing duplicated or dropped, disjoint pair sets),
+    # d_partials write-disjointness + d_done_counters arrival conservation over sequential/reverse/shuffled
+    # completion orders, 0-ULP bit-identity of d_partials and y_out_f32 (arrival-order-independent reduce),
+    # {2,15,215} bitwidth invariance, pargroup=0/1 plan byte-identity, 6 -> 3 launches/layer accounting
+    # (168 -> 84 per step, -56 vs the W140-B baseline) and registry uniqueness + "0" default.
+    # ASan+UBSan, -UNDEBUG (asserts on), -Wall -Wextra -Werror -Wpedantic (g++ 15 + clang++ 21).
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w142_d_w100_moe_fusion_cpu tests/test_w142_d_w100_moe_fusion_cpu.cpp)
+        target_include_directories(test_w142_d_w100_moe_fusion_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w142_d_w100_moe_fusion_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w142_d_w100_moe_fusion_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w142_d_w100_moe_fusion_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w142_d_w100_moe_fusion_cpu COMMAND test_w142_d_w100_moe_fusion_cpu)
+    endif()
     # CPU-only: Wave-125-A NEFON_B4_VRAM_BOX64_INDEX (default OFF) -- 17 MiB Box64 in XTX VRAM for the
     # spilled B=4 DSA indexer: budget math (8 x 4 x 4,096 x 136 B = 17,825,792 B <= 17.00 MiB), 0-FN
     # mathematical invariant of the outward ExactF32 Box64 bound + pigeonhole tau across random /
@@ -3608,6 +3656,14 @@ if(BUILD_TESTING)
         target_link_options(test_w137_d_zero_sync_99pct_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w137_d_zero_sync_99pct_cpu COMMAND test_w137_d_zero_sync_99pct_cpu)
 
+        add_executable(test_w142_a_elastic12_draft_cpu tests/test_w142_a_elastic12_draft_cpu.cpp)
+        target_include_directories(test_w142_a_elastic12_draft_cpu PRIVATE include third_party)
+        target_compile_features(test_w142_a_elastic12_draft_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w142_a_elastic12_draft_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w142_a_elastic12_draft_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w142_a_elastic12_draft_cpu COMMAND test_w142_a_elastic12_draft_cpu)
+
         # Wave-136-B: B4 MTP Draft Turbo (conf-stop pass-2 skip + SpecSplice/EMA full-skip, 100% TVD=0).
         add_executable(test_w136_b_mtp_turbo_cpu tests/test_w136_b_mtp_turbo_cpu.cpp)
         target_include_directories(test_w136_b_mtp_turbo_cpu PRIVATE
@@ -3741,6 +3797,14 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w141_e_m12_tail_and_routed_up_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w141_e_m12_tail_and_routed_up_cpu COMMAND test_w141_e_m12_tail_and_routed_up_cpu)
+
+        add_executable(test_w142_e_exl3_mixed_and_noplan_cpu tests/test_w142_e_exl3_mixed_and_noplan_cpu.cpp)
+        target_include_directories(test_w142_e_exl3_mixed_and_noplan_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w142_e_exl3_mixed_and_noplan_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w142_e_exl3_mixed_and_noplan_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w142_e_exl3_mixed_and_noplan_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w142_e_exl3_mixed_and_noplan_cpu COMMAND test_w142_e_exl3_mixed_and_noplan_cpu)
 
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)

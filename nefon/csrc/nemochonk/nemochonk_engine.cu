@@ -1,4 +1,5 @@
 #include "nemochonk_engine.hpp"
+#include "nemochonk_w142_a_elastic12_draft.hpp"
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
 #include "nemochonk_hot_decode_w90.hpp"
 #include "nemochonk_w128_a_pkt_indexer.hpp"
@@ -6991,6 +6992,8 @@ void NemoChonkEngine::release() {
     w49a_last_arena_slack_bytes_ = 0;
     batch_exact_suffix_merge_ = false;
     b4_mtp_adaptive_k3_enabled_ = false;
+    elastic12_ = false;
+    elastic12_steps_ = elastic12_k3_ = elastic12_k4_ = elastic12_rows_ = 0;
     ragged_k4_ = false;
     ragged_k4_slots_ = ragged_k1_slots_ = ragged_trims_ = 0;
     for (auto& h : ragged_history_) h = {};
@@ -12920,6 +12923,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             std::fflush(stderr);
         }
         if (req_bmtp_k > 0) {
+            elastic12_ = max_batch_slots_ == 4 && req_bmtp_k >= 2 && batch_mtp_isolated_ &&
+                dig_mtp_active() && b4_zero_sync_ragged_want_k_enabled_ &&
+                resolve_bool_env("NEFON_B4_ELASTIC12_DRAFT", false);
             batch_mtp_max_k_ = ragged_k4_ ? 4 : req_bmtp_k;
             batch_mtp_max_spec_m_ = max_batch_slots_ * (req_bmtp_k + 1);
             batch_gdp_delta_max_drafts_ = chosen_max_drafts;
@@ -12982,7 +12988,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             if (batch_mtp_isolated_) {
                 batch_mtp_iso::BatchMtpSlotStateManager::Config iso_cfg{};
                 iso_cfg.max_batch_slots = max_batch_slots_;
-                iso_cfg.max_draft_k = batch_mtp_max_k_;
+                iso_cfg.max_draft_k = elastic12_ ? 4 : batch_mtp_max_k_;
                 iso_cfg.mtp_kv_cap = mtp_kv_cap_;
                 iso_cfg.mtp_idx_cap = mtp_idx_cap_;
                 iso_cfg.dsa_slot_cap = batch_effective_max_slot_cap();
@@ -15596,6 +15602,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             std::fflush(stderr);
         }
     }
+    // Expose the logical lookup cap only after rectangular storage planning and M16 checks.
+    // The hetero server consumes five emitted tokens only with SpecSplice enabled.
+    if (elastic12_) batch_mtp_max_k_ = b4_zero_sync_dv_splice_on_ ? 4 : 3;
     init_v4_leapstep_if_enabled();
     // P2-1 (Carbon Audit): allocate outside-arena VRAM idx slab (+ optional GpuSid64 carving)
     // AFTER V4 nested outside-arena buffers so 3x2 macro reserve is never squeezed.
@@ -37758,7 +37767,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                 candidates[b] = {prev_prob_valid, prev_draft_prob, h.observations >= 3 ? h.ema : 0.f,
                                  wk, h.previous_request};
             }
-        } else if (slot_eligible && b4_mtp_adaptive_k3_enabled_ && base_wk >= 3) {
+        } else if (!elastic12_ && slot_eligible && b4_mtp_adaptive_k3_enabled_ && base_wk >= 3) {
             const auto k3_dec = hf::nemochonk::w126a::resolve_adaptive_k3_slot_k(
                 base_wk, true, prev_prob_valid, prev_draft_prob, b4_mtp_k3_prob_tau_);
             wk = k3_dec.want_k;
@@ -37778,7 +37787,41 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             rows_in_bounds = false;
         }
     }
-    if (ragged_k4_) {
+    int layout_k = chain_k;
+    if (elastic12_) {
+        w142a::SlotSignals signals[4]{};
+        auto& sp = w135c_splice_;
+        bool published = sp.valid && sp.B == B;
+        for (int b = 0; published && b < B; ++b) published = sp.slot_ids[b] == slot_ids[b];
+        const int budget = b4_splice_budget(B);
+        for (int b = 0; b < B; ++b) {
+            if (slot_done[b]) continue;
+            const int slot = slot_ids[b];
+            const auto& h = ragged_history_[slot];
+            signals[b] = {std::min(want_k[b], b4_splice_limit(slot, mtp_suffix_lens[b], batch_slot_stop_tok_[slot] >= 0)),
+                          published && b4_zero_sync_dv_splice_on_ ? sp.suffix_k[b] : 0,
+                          published && sp.trie_fusion ? sp.trie_k[b] : 0,
+                          w134c_prev_valid[b] ? w134c_prev_prob[b] : -1.f,
+                          h.observations >= 3 ? h.ema : 0.f};
+        }
+        const auto plan = w142a::allocate_elastic12(B, signals, B + budget, eff_max_k);
+        if (!plan.ok) return res;
+        if (published) sp.budget = budget;
+        chain_k = layout_k = 0;
+        for (int b = 0; b < B; ++b) {
+            const int k = plan.k[b];
+            want_k[b] = k;
+            slot_done[b] = k == 0;
+            layout_k = std::max(layout_k, k);
+            if (published) sp.suffix_k[b] = std::min(sp.suffix_k[b], k);
+            chain_k = std::max(chain_k, w142a::mtp_steps(k, signals[b].splice, sp.keep_shape));
+            if (k == 3) elastic12_k3_.fetch_add(1, std::memory_order_relaxed);
+            if (k == 4) elastic12_k4_.fetch_add(1, std::memory_order_relaxed);
+        }
+        elastic12_steps_.fetch_add(1, std::memory_order_relaxed);
+        elastic12_rows_.fetch_add(plan.redistributed, std::memory_order_relaxed);
+        any_active = chain_k > 0;
+    } else if (ragged_k4_) {
         const auto plan = w127a::allocate_ragged_slot_k(B, candidates, batch_mtp_max_spec_m_,
             batch_gdp_delta_max_drafts_, ragged_hi_, ragged_mid_, ragged_lo_);
         if (!plan.ok) return res;
@@ -38791,7 +38834,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             w134c_in.has_draft_ctrl = (dc != nullptr) && (h_batch_mtp_ctrl_ != nullptr);
             w134c_in.dev_emb = (d_tok_emb_mapped_ != nullptr) && !tok_emb_wide_;
             w134c_in.B = B;
-            w134c_in.chain_k = chain_k;
+            w134c_in.chain_k = elastic12_ ? layout_k : chain_k;
             w134c_in.want_k = want_k;
             w134c_in.batch_mtp_max_k = batch_mtp_max_k_;
             w134c_in.max_spec_m = batch_mtp_max_spec_m_;
@@ -38849,7 +38892,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             // wrote it after the Draft sync.
             w134c_pending_.active = true;
             w134c_pending_.B = B;
-            w134c_pending_.K = chain_k;
+            w134c_pending_.K = elastic12_ ? layout_k : chain_k;
             for (int b = 0; b < B; ++b) {
                 w134c_pending_.slot_ids[b] = slot_ids[b];
                 w134c_pending_.want_k[b] = want_k[b];
@@ -38892,7 +38935,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
     }
 
     // ---- Eager path: only the live slots, one host sync per step ----
-    for (int step = 0; step < eff_max_k; ++step) {
+    for (int step = 0; step < (elastic12_ ? chain_k : eff_max_k); ++step) {
         int act_idx[MAX_BATCH_SLOTS] = {};
         int act_slots[MAX_BATCH_SLOTS] = {};
         int64_t act_tok_i64[MAX_BATCH_SLOTS] = {};
@@ -39908,6 +39951,8 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         }
     }
 
+    if (elastic12_ && total_drafts > b4_splice_budget(B))
+        throw std::invalid_argument("Elastic12: verify exceeds packed row budget");
     if (total_drafts > batch_gdp_delta_max_drafts_ && (ragged_k4_ || cfg_.num_gdp_layers > 0)) {
         throw std::runtime_error("NemoChonkEngine::forward_batch_verify: total_drafts exceeds GDP delta capacity");
     }
@@ -41043,7 +41088,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         if (sampled && !b4_pkt_sampler_used) {
             for (int b = 0; b < (uniform_sampling ? 1 : B); ++b) {
                 key.sample[b] = sample_key(b);
-                if (!uniform_sampling) key.slot_dk_packed |= w127a::pack_slot_k(b, slot_dk[b], ragged_k4_);
+                if (!uniform_sampling) key.slot_dk_packed |= w127a::pack_slot_k(b, slot_dk[b], ragged_k4_ || elastic12_);
             }
         }
         key.dsa_regime =
@@ -41563,7 +41608,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         }
         h_batch_pkt_->slot_accept_counts[b] = acc;
         res.n_accepted[b] = acc;
-        if (ragged_k4_) ragged_history_[slot_ids[b]].observe(acc, dk);
+        if (ragged_k4_ || elastic12_) ragged_history_[slot_ids[b]].observe(acc, dk);
         res.n_emitted[b] = 1 + acc;
         if (b4_vram_idx_step_active_) {
             b4_vram_idx_tracker_.record_committed(slot_ids[b], suffix_lens[b], res.n_emitted[b]);

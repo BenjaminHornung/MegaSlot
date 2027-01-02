@@ -4,6 +4,8 @@
 #include "nemochonk_w139_a_exl3_m12_residual.hpp"
 #include "nemochonk_w140_b_w100_fused_w2.hpp"
 #include "nemochonk_w140_d_exl3_fused_expand.hpp"
+#include "nemochonk_w142_d_w100_moe_fusion.hpp"
+#include "nemochonk_w142_e_exl3_mixed_and_noplan.hpp"
 namespace hf::nemochonk {
 uint64_t w140a_dsa_mqa_fused_calls() noexcept;
 uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept;
@@ -13427,12 +13429,25 @@ void NemoChonkHttpServer::run() {
                     {"b4_w100_fused_w2_calls", hf::nemochonk::w140b::w140b_w100_fused_w2_calls_snapshot()},
                     {"b4_w100_fused_w2_launches_saved", hf::nemochonk::w140b::w140b_w100_fused_w2_launches_saved_snapshot()},
                     {"b4_w100_fused_w2_fallbacks", hf::nemochonk::w140b::w140b_w100_fused_w2_fallbacks_snapshot()},
+                    // Wave-142-D: W100 Hybrid MoE fused Hot16+Cold W1 & W2 launches (6->3 per layer)
+                    {"b4_w100_fused_hot_cold_w1_calls", hf::nemochonk::w142d::w142d_fused_w1_calls_snapshot()},
+                    {"b4_w100_fused_hot_cold_w2_calls", hf::nemochonk::w142d::w142d_fused_w2_calls_snapshot()},
+                    {"b4_w100_fused_hot_cold_launches_saved", hf::nemochonk::w142d::w142d_launches_saved_snapshot()},
+                    {"b4_w100_fused_hot_cold_fallbacks", hf::nemochonk::w142d::w142d_fallbacks_snapshot()},
                     // Wave-140-D: EXL3 ordered 8-bit routed_down + expanded shapes + multi mixed collapse
                     {"b4_exl3_fused_expand_enabled", hf::nemochonk::w140d::enabled()},
                     {"b4_exl3_fused_expand_single_calls", hf::nemochonk::w140d::w140d_single_expand_calls.load(std::memory_order_relaxed)},
                     {"b4_exl3_fused_expand_multi_calls", hf::nemochonk::w140d::w140d_multi_fused_calls.load(std::memory_order_relaxed)},
                     {"b4_exl3_fused_expand_launches_saved", hf::nemochonk::w140d::w140d_launches_saved.load(std::memory_order_relaxed)},
                     {"b4_exl3_fused_expand_fallbacks", hf::nemochonk::w140d::w140d_fallbacks.load(std::memory_order_relaxed)},
+                    // Wave-142-E: EXL3 M=9..12 routed_up closure + mixed-bitrate multi telemetry
+                    {"b4_exl3_w142e_enabled", hf::nemochonk::w142e::enabled()},
+                    {"b4_exl3_w142e_closure_calls", hf::nemochonk::w142e::w142e_closure_calls.load(std::memory_order_relaxed)},
+                    {"b4_exl3_w142e_closure_launches_saved", hf::nemochonk::w142e::w142e_closure_launches_saved.load(std::memory_order_relaxed)},
+                    {"b4_exl3_w142e_closure_rejected", hf::nemochonk::w142e::w142e_closure_rejected.load(std::memory_order_relaxed)},
+                    {"b4_exl3_w142e_mixed_bundles_seen", hf::nemochonk::w142e::w142e_mixed_bundles_seen.load(std::memory_order_relaxed)},
+                    {"b4_exl3_w142e_mixed_savable_launches", hf::nemochonk::w142e::w142e_mixed_savable_launches.load(std::memory_order_relaxed)},
+                    {"b4_exl3_w142e_mixed_split_mismatch", hf::nemochonk::w142e::w142e_mixed_split_mismatch.load(std::memory_order_relaxed)},
                     {"b4_exl3_fused_expand_single_no_plan", hf::nemochonk::w140d::w140d_single_no_plan.load(std::memory_order_relaxed)},
                     {"b4_exl3_fused_expand_grid1_k1_legacy", hf::nemochonk::w140d::w140d_grid1_k1_legacy.load(std::memory_order_relaxed)},
                     {"b4_spill_graph_global_cap", engine_.w133e_b4_graph_global_cap()},
@@ -13573,6 +13588,11 @@ void NemoChonkHttpServer::run() {
                     {"b4_ctrl_region_ready", engine_.b4_ctrl_region_ready()},
                     {"b4_ctrl_region_bytes", engine_.b4_ctrl_region_bytes()},
                     // Wave-126A: N48 root_row_mask + adaptive K=3 (M=16) + batched sparse MTP drafting.
+                    {"b4_elastic12_enabled", engine_.b4_elastic12_enabled()},
+                    {"b4_elastic12_steps", engine_.b4_elastic12_steps()},
+                    {"b4_elastic12_k3_slots", engine_.b4_elastic12_k3_slots()},
+                    {"b4_elastic12_k4_slots", engine_.b4_elastic12_k4_slots()},
+                    {"b4_elastic12_rows_redistributed", engine_.b4_elastic12_rows_redistributed()},
                     {"b4_mtp_ragged_k4_enabled", engine_.b4_mtp_ragged_k4_enabled()},
                     {"b4_mtp_ragged_k4_slots", engine_.b4_mtp_ragged_k4_slots()},
                     {"b4_mtp_ragged_k1_slots", engine_.b4_mtp_ragged_k1_slots()},
