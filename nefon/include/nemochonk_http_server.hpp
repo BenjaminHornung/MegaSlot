@@ -28,6 +28,7 @@
 #include "nemochonk_w143_a_vcache_grammar_drafter.hpp" // Wave-143-A: CCD0 V-Cache async grammar/suffix drafter + certified K=0 MTP (default OFF)
 #include "nemochonk_w144_e_rcu_vcache_trie_and_dyn_nret.hpp" // WAVE-145-B: CCD0 EPOCH_TAGGED_RCU shared repo trie live bridge (default OFF)
 #include "nemochonk_w153_e_block_verify_tool_copy_follow.hpp" // Wave-153-E: BlockVerify/ToolText/CopyFollow/Wide256 (default OFF)
+#include "nemochonk_w154_b_tooltext_follow_and_sieve_live.hpp" // Wave-154-B: ToolText non-persistent fix, CrossCorpus follow(), SieveGhost live (default OFF)
 #include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree (+ WAVE-145-B guarded CoW-under-interleave FSM)
 #include "nemochonk_idle_gap_scheduler.hpp"   // Wave-98 T3: opt-in preemptible tool-call idle-gap scheduler
 #include "nemochonk_perf_audit.hpp"           // Wave-98 T3: silent-fallback conflict checker & audit header
@@ -9208,6 +9209,11 @@ inline bool parse_schnellspur_v2_wide_256_env(const char* raw = nullptr) noexcep
     const char* v = raw ? raw : hf::env::get("NEFON_SCHNELLSPUR_V2_WIDE_256");
     return batch_unlock::parse_bool_flag(v, false);
 }
+// Wave-153-C / Wave-154-B: opt-in SIEVE_GHOST KV/prefix eviction tracker (default "0").
+inline bool parse_kv_sieve_ghost_evict_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_KV_SIEVE_GHOST_EVICT");
+    return batch_unlock::parse_bool_flag(v, false);
+}
 
 inline bool parse_pro7_async_opticpak_env(const char* raw = nullptr) noexcept {
     const char* v = raw ? raw : hf::env::get("NEFON_PRO7_ASYNC_OPTICPAK");
@@ -10869,6 +10875,7 @@ public:
         bool rearm_hot_vram_on_drain = false; // W110-C: re-arm a spilled hot tier when the runner drains
         int cow_prefill_limit = 0;
         bool empty_eos_guard = true;
+        bool kv_sieve_ghost = false; // Wave-154-B: opt-in w153c::SieveGhostCache prefix tracker (default OFF)
         std::function<bool()> solo_starvation_paused; // Wave-131-B: server-owned queue gate
     };
 
@@ -10945,7 +10952,8 @@ public:
     HeteroStreamBatchRunner(Backend& backend, Options opt)
         : backend_(backend), opt_(normalize_options(opt)),
           scheduler_(make_scheduler_options(opt_)),
-          resume_wake_(std::make_shared<SlotMailbox::ResumeWakeHook>()) {
+          resume_wake_(std::make_shared<SlotMailbox::ResumeWakeHook>()),
+          sieve_ghost_(opt_.kv_sieve_ghost, w154b::kDefaultSieveGhostCap) {
         resume_wake_->cv = &cv_;
         const char* park = hf::env::get("NEFON_SERVE_IDLE_PARK");
         if (park && std::string_view(park) == "1")
@@ -11261,6 +11269,26 @@ public:
         };
     }
 
+    // Wave-154-B: lock-free SIEVE_GHOST prefix cache telemetry snapshot for /api/stats.
+    w154b::SieveGhostSnapshot kv_sieve_ghost_stats() const noexcept {
+        return sieve_ghost_.snapshot();
+    }
+    nlohmann::json kv_sieve_ghost_stats_json() const {
+        const w154b::SieveGhostSnapshot st = sieve_ghost_.snapshot();
+        return nlohmann::json{
+            {"enabled", st.enabled},
+            {"hits", st.hits},
+            {"misses", st.misses},
+            {"ghost_hits", st.ghost_hits},
+            {"promotions", st.promotions},
+            {"evictions", st.evictions},
+            {"size", st.size},
+            {"capacity", st.capacity},
+            {"ghost_size", st.ghost_size},
+            {"hit_pointer_mutations", st.hit_pointer_mutations},
+        };
+    }
+
 private:
     static constexpr size_t kMaxPending = 32;
     using Clock = std::chrono::steady_clock;
@@ -11334,6 +11362,7 @@ private:
         std::unique_ptr<b4_splice::History> splice;
         std::unique_ptr<w134e::CpuSymbolSchemaTrieDrafter> symbol_trie; // W134-E: Stage-2 CPU SymbolTrie (0 B VRAM)
         std::unique_ptr<w153e::ToolTextSuffixIndex> tool_text_index;    // Wave-153-E: opt-in lazy 8192-tok normalizer
+        std::unique_ptr<w154b::ToolTextFollowCache> tool_follow_cache;  // Wave-154-B: normalized tail + recent ring (0 B alloc when OFF)
         // W135-D: per-slot SymbolTrie acceptance EMA + cooldown (reset on new request / fresh slot).
         double w135d_trie_acc_ema = 0.75;
         uint32_t w135d_trie_drafted_tokens = 0;
@@ -11499,6 +11528,8 @@ private:
     std::atomic<uint64_t> w153e_follow_calls_{0};
     std::atomic<uint64_t> w153e_follow_tokens_added_{0};
     std::atomic<uint64_t> w153e_follow_rcu_used_{0};
+    // ---- Wave-154-B: opt-in SIEVE_GHOST KV/prefix admission & eviction tracker (default OFF) ----
+    w154b::LiveSieveGhostTracker sieve_ghost_;
 
     // The FSM is the interleave-safe extension of the static CoW tree: both flags are required.
     bool cow_fsm_active() const noexcept {
@@ -11591,7 +11622,14 @@ private:
     // ---- WAVE-145-B: W143-A token publish + W144-E RCU commit (decode thread, O(1), 0 allocs) ------
     // Identical to the legacy W143-A hook when the RCU bridge is null (single pointer test).
     void publish_committed_token(int slot, int64_t tok) noexcept {
-        if (slot < 0 || slot >= w143a::kSlots) return;
+        if (slot < 0) return;
+        if (slot < HeteroBatchScheduler::kMaxSlots) {
+            const auto& ptr = active_[static_cast<size_t>(slot)];
+            if (ptr && ptr->tool_follow_cache) {
+                ptr->tool_follow_cache->recent_tail.push(tok);
+            }
+        }
+        if (slot >= w143a::kSlots) return;
         if (vcache_drafter_) vcache_drafter_->publish_token(slot, tok); // W143-A
         if (rcu_repo_trie_ && tok >= 0 && tok <= 0x7fffffff) {
             rcu_repo_trie_->on_commit(slot, static_cast<int32_t>(tok));
@@ -12141,10 +12179,23 @@ private:
                 (void)rcu_repo_trie_->on_prompt(slot, session_key, prefix_key, s->req.prompt.data(),
                                                 s->req.prompt.size());
             }
-            // Wave-153-E (default OFF): lazy JSON unescape + line-number strip over 8192-tok tail
-            // blocks feeding the RCU repo-trie (preserves raw s->splice->ids intact, 0 B GPU VRAM).
-            if (parse_b4_tool_text_unescape_copy_env() && rcu_repo_trie_ &&
-                slot < w144e::kRcuBridgeSlots && !s->req.prompt.empty() &&
+            // Wave-154-B: opt-in SIEVE_GHOST prefix admission/eviction tracking (0% cost when OFF).
+            if (sieve_ghost_.enabled() && !s->req.prompt.empty()) {
+                const size_t n_lead = std::min<size_t>(size_t{256}, s->req.prompt.size());
+                const uint64_t pkey = w154b::hash_prefix_key(s->req.prompt.data(), n_lead);
+                (void)sieve_ghost_.on_prefix_access(pkey, static_cast<uint64_t>(s->req.prompt.size()));
+            }
+            // Wave-153-E + Wave-154-B (default OFF): lazy JSON unescape + line-number strip over
+            // <= 2 tail blocks (<= 16K tokens, including 1 partial block for prompts < 8192 toks).
+            // Runs unconditionally on prefix-cache hits and even when rcu_repo_trie_ is null so
+            // normalized tokens always feed follow() and (when armed) the RCU repo-trie.
+            const bool w154b_tool_on = parse_b4_tool_text_unescape_copy_env();
+            const bool w154b_follow_on = parse_b4_mtp_copy_follow_env();
+            if ((w154b_tool_on || w154b_follow_on) && !s->req.prompt.empty()) {
+                s->tool_follow_cache = std::make_unique<w154b::ToolTextFollowCache>();
+                s->tool_follow_cache->recent_tail.seed(s->req.prompt.data(), s->req.prompt.size());
+            }
+            if (w154b_tool_on && !s->req.prompt.empty() &&
                 s->req.decode_one_fn && s->req.encode_fn) {
                 s->tool_text_index = std::make_unique<w153e::ToolTextSuffixIndex>();
                 const size_t n_lead = std::min<size_t>(size_t{256}, s->req.prompt.size());
@@ -12159,16 +12210,26 @@ private:
                 }
                 if (base_sess == 0) base_sess = prefix_key ^ 0x9e3779b97f4a7c15ull;
                 const uint64_t norm_sess = base_sess ^ 0x7347a5e17347a5e1ull;
+                std::vector<std::vector<int64_t>> tail_first_norm_blocks;
+                tail_first_norm_blocks.reserve(w154b::kMaxToolTextTailBlocks);
                 (void)s->tool_text_index->ingest_tail_blocks(
-                    slot, s->req.prompt, /*max_blocks_to_scan=*/2u,
+                    slot, s->req.prompt, /*max_blocks_to_scan=*/w154b::kMaxToolTextTailBlocks,
                     s->req.decode_one_fn, s->req.encode_fn,
                     [&](int sl, const std::vector<int64_t>& norm_toks) {
-                        const uint64_t nkey =
-                            w144e::RcuRepoTrieBridge::hash_tokens(norm_toks.data(),
-                                                                  std::min<size_t>(size_t{256}, norm_toks.size()));
-                        (void)rcu_repo_trie_->on_prompt(sl, norm_sess, nkey,
-                                                        norm_toks.data(), norm_toks.size());
+                        if (rcu_repo_trie_ && sl >= 0 && sl < w144e::kRcuBridgeSlots) {
+                            const uint64_t nkey =
+                                w144e::RcuRepoTrieBridge::hash_tokens(norm_toks.data(),
+                                                                      std::min<size_t>(size_t{256}, norm_toks.size()));
+                            (void)rcu_repo_trie_->on_prompt(sl, norm_sess, nkey,
+                                                            norm_toks.data(), norm_toks.size());
+                        }
+                        if (tail_first_norm_blocks.size() < w154b::kMaxToolTextTailBlocks) {
+                            tail_first_norm_blocks.push_back(norm_toks);
+                        }
                     });
+                if (s->tool_follow_cache && !tail_first_norm_blocks.empty()) {
+                    s->tool_follow_cache->set_norm_blocks_chronological(tail_first_norm_blocks);
+                }
                 const auto& tst = s->tool_text_index->scheduler().stats();
                 w153e_tool_blocks_scanned_.fetch_add(tst.blocks_attempted, std::memory_order_relaxed);
                 w153e_tool_blocks_changed_.fetch_add(tst.blocks_changed, std::memory_order_relaxed);
@@ -12302,6 +12363,10 @@ private:
             if (hit) {
                 s.mailbox->cached_tokens.store(hit);
                 s.cow_prefix_hit = hit;
+                if (sieve_ghost_.enabled() && hit > 256) {
+                    const uint64_t rkey = w154b::hash_prefix_key(ids.data(), static_cast<size_t>(hit));
+                    (void)sieve_ghost_.on_prefix_access(rkey, static_cast<uint64_t>(hit));
+                }
             }
             if (s.req.live_monitor && s.req.live_turn_seq)
                 s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, hit, 0, true);
@@ -12398,6 +12463,10 @@ private:
                             if (p.restored) {
                                 s.mailbox->cached_tokens.store(p.restored);
                                 s.cow_prefix_hit = p.restored;
+                                if (sieve_ghost_.enabled() && p.restored > 256) {
+                                    const uint64_t rkey = w154b::hash_prefix_key(ids, static_cast<size_t>(p.restored));
+                                    (void)sieve_ghost_.on_prefix_access(rkey, static_cast<uint64_t>(p.restored));
+                                }
                                 if (s.req.live_monitor && s.req.live_turn_seq)
                                     s.req.live_monitor->mark_prefill_base(s.req.live_turn_seq, p.restored, 0, true);
                             }
@@ -13734,7 +13803,8 @@ private:
                     auto w145b_inject_host_drafts = [&](bool allowed) {
                         if (!allowed) return;
                         zs_steps_eligible_.fetch_add(1u, std::memory_order_relaxed);
-                        if (!(w145b_hybrid_on || w145b_rcu_on)) return;
+                        const bool w154b_zs_follow_on = parse_b4_mtp_copy_follow_env();
+                        if (!(w145b_hybrid_on || w145b_rcu_on || w154b_zs_follow_on)) return;
                         w143a::VCacheGrammarDrafter::HybridPlan w145b_plan{};
                         w143a::DraftDomain w145b_dom[w143a::kSlots] = {};
                         if (w145b_hybrid_on) {
@@ -13749,6 +13819,11 @@ private:
                             w145b_plan = vcache_drafter_->evaluate_hybrid_fill(B, slot_max_k.data(), dec.data(), w145b_dom);
                         }
                         int armed_rows = 0, hybrid_rows = 0, rcu_rows = 0;
+                        int zs_follow_used_m = B;
+                        for (int b0 = 0; b0 < B; ++b0) {
+                            if (splice.suffix.draft_k[b0] > 0) zs_follow_used_m += splice.suffix.draft_k[b0];
+                        }
+                        int zs_follow_rem_m = std::max(0, 12 - zs_follow_used_m);
                         for (int b = 0; b < B; ++b) {
                             if (splice.suffix.draft_k[b] != 0) continue; // SpecSplice owns the row
                             ActiveSlot& s = *active_[dec[b]];
@@ -13769,26 +13844,61 @@ private:
                                 rcu_k = std::max(0, k2 - k);
                                 k = k2;
                             }
-                            // Wave-153-E (default OFF): MtpCopyFollowChainer follow() extension within exact limit.
-                            if (parse_b4_mtp_copy_follow_env() && k < limit && s.splice && !s.splice->ids.empty()) {
-                                const auto fres = w153e::MtpCopyFollowChainer::chain_follow(
-                                    s.splice->ids.data(), s.splice->ids.size(), ids, k, limit,
-                                    [&](int64_t t) {
-                                        return (s.think_open_id >= 0 && t == s.think_open_id) ||
-                                               (s.think_close_id >= 0 && t == s.think_close_id) ||
-                                               (s.eos_id >= 0 && t == s.eos_id) ||
-                                               t < 0 || t >= V || backend_.is_stop_token(t);
-                                    },
-                                    ids);
-                                if (fres.follow_k > 0) {
-                                    k = fres.total_k;
+                            // Wave-153-E + Wave-154-B (default OFF): MtpCopyFollowChainer follow() extension
+                            // over s.splice AND normalized tool-text tail cache within exact limit and M <= 12.
+                            const bool has_splice_ids = s.splice && !s.splice->ids.empty();
+                            const bool has_norm_tail = s.tool_follow_cache && s.tool_follow_cache->has_normalized();
+                            const int follow_limit = std::min({limit, 4, k + zs_follow_rem_m});
+                            if (w154b_zs_follow_on && k < follow_limit &&
+                                (has_splice_ids || has_norm_tail)) {
+                                auto is_bar = [&](int64_t t) {
+                                    return (s.think_open_id >= 0 && t == s.think_open_id) ||
+                                           (s.think_close_id >= 0 && t == s.think_close_id) ||
+                                           (s.eos_id >= 0 && t == s.eos_id) ||
+                                           t < 0 || t >= V || backend_.is_stop_token(t);
+                                };
+                                int follow_added = 0;
+                                if (has_splice_ids) {
+                                    const auto fres = w153e::MtpCopyFollowChainer::chain_follow(
+                                        s.splice->ids.data(), s.splice->ids.size(), ids, k, follow_limit,
+                                        is_bar, ids);
+                                    if (fres.follow_k > 0) {
+                                        follow_added += fres.follow_k;
+                                        k = fres.total_k;
+                                    }
+                                }
+                                if (k < follow_limit && has_norm_tail) {
+                                    std::array<int64_t, w154b::kRecentTailCap> qbuf{};
+                                    const int64_t* qptr = nullptr;
+                                    size_t qlen = 0u;
+                                    if (s.tool_follow_cache && !s.tool_follow_cache->recent_tail.empty()) {
+                                        qlen = s.tool_follow_cache->recent_tail.linearize(qbuf.data(), qbuf.size());
+                                        qptr = qbuf.data();
+                                    } else if (has_splice_ids) {
+                                        qptr = s.splice->ids.data();
+                                        qlen = s.splice->ids.size();
+                                    }
+                                    const auto nres = w154b::chain_follow_cross_corpus(
+                                        s.tool_follow_cache->norm_tokens.data(),
+                                        s.tool_follow_cache->norm_tokens.size(),
+                                        qptr, qlen, ids, k, follow_limit, is_bar, ids);
+                                    if (nres.follow_k > 0) {
+                                        follow_added += nres.follow_k;
+                                        k = nres.total_k;
+                                    }
+                                }
+                                if (follow_added > 0) {
+                                    zs_follow_rem_m = std::max(0, zs_follow_rem_m - follow_added);
                                     w153e_follow_calls_.fetch_add(1u, std::memory_order_relaxed);
-                                    w153e_follow_tokens_added_.fetch_add(static_cast<uint64_t>(fres.follow_k), std::memory_order_relaxed);
+                                    w153e_follow_tokens_added_.fetch_add(static_cast<uint64_t>(follow_added), std::memory_order_relaxed);
                                     w153e::telemetry().mtp_copy_follow_calls.fetch_add(1u, std::memory_order_relaxed);
-                                    w153e::telemetry().mtp_copy_follow_tokens_added.fetch_add(static_cast<uint64_t>(fres.follow_k), std::memory_order_relaxed);
+                                    w153e::telemetry().mtp_copy_follow_tokens_added.fetch_add(static_cast<uint64_t>(follow_added), std::memory_order_relaxed);
                                 }
                             }
                             if (k < 1) continue;
+                            if (w154b_zs_follow_on && k > 0) {
+                                zs_follow_rem_m = std::max(0, zs_follow_rem_m - std::min(k, zs_follow_rem_m));
+                            }
                             if (w145b_hybrid_on && !w145b_plan.use_vc[b]) {
                                 // Respect the hybrid verdict on a pure-drafter draft. When only the RCU trie
                                 // supplies the host draft (drafter empty -> plan reason "coverage"), re-run the
@@ -14106,7 +14216,8 @@ private:
                         w137b_compute_trie();
                         draft_res = mtp();
                     }
-                    // Wave-153-E (default OFF): MTP+Copy follow() chaining on non-zero-sync drafts.
+                    // Wave-153-E + Wave-154-B (default OFF): MTP+Copy follow() chaining on non-zero-sync drafts.
+                    // Fires over s.splice, normalized tool-text tail cache, and/or RCU repo-trie.
                     // Strictly respects per-slot slot_max_k[b], BatchMtpDraftResult cap (4), and M <= 12.
                     if (parse_b4_mtp_copy_follow_env() && B <= 4 && !draft_res.zero_sync &&
                         !w136b_full_skip && !w137e_full_cover_skip && !w143a_k0_skip) {
@@ -14115,39 +14226,82 @@ private:
                         int rem_m = std::max(0, 12 - used_m);
                         for (int b = 0; b < B && rem_m > 0; ++b) {
                             ActiveSlot& s = *active_[dec[b]];
-                            if (!s.force_toks.empty() || !s.splice || s.splice->ids.empty()) continue;
+                            if (!s.force_toks.empty()) continue;
+                            const bool has_splice_ids = s.splice && !s.splice->ids.empty();
+                            const bool has_norm_tail = s.tool_follow_cache && s.tool_follow_cache->has_normalized();
+                            const bool has_rcu = rcu_repo_trie_ && dec[b] < w144e::kRcuBridgeSlots;
+                            if (!has_splice_ids && !has_norm_tail && !has_rcu) continue;
                             const int k0 = std::clamp(draft_res.draft_k[b], 0, 4);
                             const int k_cap = std::min({static_cast<int>(slot_max_k[static_cast<size_t>(b)]), 4, k0 + rem_m});
                             if (k0 >= k_cap) continue;
                             int32_t fbuf[4] = {};
                             for (int j = 0; j < k0; ++j) fbuf[j] = static_cast<int32_t>(draft_res.draft_ids[b][j]);
+                            int cur_k = k0;
+                            int total_added = 0;
+                            bool used_rcu = false;
+                            auto is_bar = [&](int64_t t) {
+                                return (s.think_open_id >= 0 && t == s.think_open_id) ||
+                                       (s.think_close_id >= 0 && t == s.think_close_id) ||
+                                       (s.eos_id >= 0 && t == s.eos_id) ||
+                                       t < 0 || t >= V || backend_.is_stop_token(t);
+                            };
                             std::function<int(int32_t*, int, int)> rcu_cb;
-                            if (rcu_repo_trie_ && dec[b] < w144e::kRcuBridgeSlots) {
+                            if (has_rcu) {
                                 const int sl = dec[b];
                                 rcu_cb = [this, sl](int32_t* buf, int kc, int km) -> int {
                                     return rcu_repo_trie_->propose(sl, buf, kc, km);
                                 };
                             }
-                            const auto fres = w153e::MtpCopyFollowChainer::chain_follow(
-                                s.splice->ids.data(), s.splice->ids.size(), fbuf, k0, k_cap,
-                                [&](int64_t t) {
-                                    return (s.think_open_id >= 0 && t == s.think_open_id) ||
-                                           (s.think_close_id >= 0 && t == s.think_close_id) ||
-                                           (s.eos_id >= 0 && t == s.eos_id) ||
-                                           t < 0 || t >= V || backend_.is_stop_token(t);
-                                },
-                                fbuf, rcu_cb);
-                            if (fres.follow_k > 0) {
-                                for (int j = k0; j < fres.total_k && j < 4; ++j) {
+                            if (has_splice_ids) {
+                                const auto fres = w153e::MtpCopyFollowChainer::chain_follow(
+                                    s.splice->ids.data(), s.splice->ids.size(), fbuf, cur_k, k_cap,
+                                    is_bar, fbuf, (!has_norm_tail ? rcu_cb : std::function<int(int32_t*, int, int)>{}));
+                                if (fres.follow_k > 0) {
+                                    total_added += fres.follow_k;
+                                    cur_k = fres.total_k;
+                                    if (fres.used_rcu) used_rcu = true;
+                                }
+                            }
+                            if (cur_k < k_cap && has_norm_tail) {
+                                std::array<int64_t, w154b::kRecentTailCap> qbuf{};
+                                const int64_t* qptr = nullptr;
+                                size_t qlen = 0u;
+                                if (s.tool_follow_cache && !s.tool_follow_cache->recent_tail.empty()) {
+                                    qlen = s.tool_follow_cache->recent_tail.linearize(qbuf.data(), qbuf.size());
+                                    qptr = qbuf.data();
+                                } else if (has_splice_ids) {
+                                    qptr = s.splice->ids.data();
+                                    qlen = s.splice->ids.size();
+                                }
+                                const auto nres = w154b::chain_follow_cross_corpus(
+                                    s.tool_follow_cache->norm_tokens.data(),
+                                    s.tool_follow_cache->norm_tokens.size(),
+                                    qptr, qlen, fbuf, cur_k, k_cap, is_bar, fbuf, rcu_cb);
+                                if (nres.follow_k > 0) {
+                                    total_added += nres.follow_k;
+                                    cur_k = nres.total_k;
+                                    if (nres.used_rcu) used_rcu = true;
+                                }
+                            } else if (total_added == 0 && !has_splice_ids && !has_norm_tail && has_rcu) {
+                                const auto rres = w154b::chain_follow_cross_corpus(
+                                    nullptr, 0u, nullptr, 0u, fbuf, cur_k, k_cap, is_bar, fbuf, rcu_cb);
+                                if (rres.follow_k > 0) {
+                                    total_added += rres.follow_k;
+                                    cur_k = rres.total_k;
+                                    if (rres.used_rcu) used_rcu = true;
+                                }
+                            }
+                            if (total_added > 0) {
+                                for (int j = k0; j < cur_k && j < 4; ++j) {
                                     draft_res.draft_ids[b][j] = fbuf[j];
                                 }
-                                draft_res.draft_k[b] = fres.total_k;
-                                rem_m -= fres.follow_k;
+                                draft_res.draft_k[b] = cur_k;
+                                rem_m -= total_added;
                                 w153e_follow_calls_.fetch_add(1u, std::memory_order_relaxed);
-                                w153e_follow_tokens_added_.fetch_add(static_cast<uint64_t>(fres.follow_k), std::memory_order_relaxed);
+                                w153e_follow_tokens_added_.fetch_add(static_cast<uint64_t>(total_added), std::memory_order_relaxed);
                                 w153e::telemetry().mtp_copy_follow_calls.fetch_add(1u, std::memory_order_relaxed);
-                                w153e::telemetry().mtp_copy_follow_tokens_added.fetch_add(static_cast<uint64_t>(fres.follow_k), std::memory_order_relaxed);
-                                if (fres.used_rcu) {
+                                w153e::telemetry().mtp_copy_follow_tokens_added.fetch_add(static_cast<uint64_t>(total_added), std::memory_order_relaxed);
+                                if (used_rcu) {
                                     w153e_follow_rcu_used_.fetch_add(1u, std::memory_order_relaxed);
                                     w153e::telemetry().mtp_copy_follow_rcu_used.fetch_add(1u, std::memory_order_relaxed);
                                 }

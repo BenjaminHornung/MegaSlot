@@ -2,6 +2,7 @@
 #include "nemochonk_w150_a_f2_delta_f3_wideres_and_hmm_live.hpp"
 #include "nemochonk_w151_b_f1_exl3_f2_ghost_f3_full.hpp"
 #include "nemochonk_w152_a_f2_slowmask_f3_decensor.hpp" // Wave-152-A: F2 slow-anchor-head FP32 body + F3 decensor fusion
+#include "nemochonk_w154_a_f2_ragged_f3_shape_and_b4_blockverify.hpp" // Wave-154-A: F2 ragged + F3 any-M + B=4 SunBlockVerifier
 #include "nemochonk_w135_b_m1_kv_dedup.hpp"
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
 #include "nemochonk_w140_a_dsa_mqa_fused_reduce.hpp"
@@ -39348,6 +39349,7 @@ struct SamplerGpuScratch {
     uint32_t* hist_cnt  = nullptr; // [MAX_M * MAX_BINS]
     float*    hist_sum  = nullptr; // [MAX_M * MAX_BINS]
     SamplerRowMeta* meta = nullptr; // [MAX_M]
+    w154a::BlockVerifyRowExport* bv_export = nullptr; // [MAX_M] Wave-154-A (272 B)
 };
 
 SamplerGpuScratch* get_sampler_gpu_scratch() {
@@ -39374,7 +39376,8 @@ SamplerGpuScratch* get_sampler_gpu_scratch() {
     const size_t sz_hc   = align256(bin_n * sizeof(uint32_t));
     const size_t sz_hs   = align256(bin_n * sizeof(float));
     const size_t sz_meta = align256(size_t(SAMPLER_MAX_M) * sizeof(SamplerRowMeta));
-    const size_t total   = sz_f * 4 + sz_i * 3 + sz_hc + sz_hs + sz_meta;
+    const size_t sz_bv   = align256(size_t(SAMPLER_MAX_M) * sizeof(w154a::BlockVerifyRowExport));
+    const size_t total   = sz_f * 4 + sz_i * 3 + sz_hc + sz_hs + sz_meta + sz_bv;
 
     void* ptr = nullptr;
     if (cudaMalloc(&ptr, total) != cudaSuccess || ptr == nullptr) {
@@ -39391,9 +39394,11 @@ SamplerGpuScratch* get_sampler_gpu_scratch() {
     sc.blk_t_ex  = reinterpret_cast<int32_t*>(p);        p += sz_i;
     sc.hist_cnt  = reinterpret_cast<uint32_t*>(p);       p += sz_hc;
     sc.hist_sum  = reinterpret_cast<float*>(p);          p += sz_hs;
-    sc.meta      = reinterpret_cast<SamplerRowMeta*>(p);
+    sc.meta      = reinterpret_cast<SamplerRowMeta*>(p); p += sz_meta;
+    sc.bv_export = reinterpret_cast<w154a::BlockVerifyRowExport*>(p);
     (void)cudaMemset(sc.hist_cnt, 0, sz_hc);
     (void)cudaMemset(sc.hist_sum, 0, sz_hs);
+    (void)cudaMemset(sc.bv_export, 0, sz_bv);
     sc.base = ptr;
     return &sc;
 }
@@ -40435,7 +40440,8 @@ void sampler_gumbel_finalize_kernel(
     int M, int num_blks,
     uint64_t rng_seed,
     GpuSampleRowOut* __restrict__ out,
-    const uint64_t* __restrict__ d_row_seeds = nullptr)
+    const uint64_t* __restrict__ d_row_seeds = nullptr,
+    w154a::BlockVerifyRowExport* __restrict__ bv_export = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M || threadIdx.x != 0) return;
@@ -40461,8 +40467,16 @@ void sampler_gumbel_finalize_kernel(
 
     const SamplerRowMeta rm = meta[m];
     const int32_t draft_m = (draft_ids != nullptr && m < n_drafts) ? draft_ids[m] : -1;
+    const int32_t tok_all = (fta >= 0) ? fta : rm.row_argmax;
     if (draft_m >= 0) {
         const float p_draft = (z_surv > 0.0f) ? (rm.draft_exp / z_surv) : 0.0f;
+        if (bv_export != nullptr) {
+            const float pd = isfinite(p_draft) ? fminf(fmaxf(p_draft, 0.0f), 1.0f) : 0.0f;
+            bv_export[m].p_draft  = pd;
+            bv_export[m].tok_all  = tok_all;
+            bv_export[m].tok_ex   = fte;
+            bv_export[m].draft_id = draft_m;
+        }
         const float u_acc = sampler_hash_u01(row_seed, m, 0xFFFFFFFEu);
         if (u_acc < p_draft || fte < 0) {
             out[m].token = draft_m;
@@ -40472,7 +40486,13 @@ void sampler_gumbel_finalize_kernel(
             out[m].accepted = 0;
         }
     } else {
-        out[m].token = (fta >= 0) ? fta : rm.row_argmax;
+        if (bv_export != nullptr) {
+            bv_export[m].p_draft  = 0.0f;
+            bv_export[m].tok_all  = tok_all;
+            bv_export[m].tok_ex   = -1;
+            bv_export[m].draft_id = -1;
+        }
+        out[m].token = tok_all;
         out[m].accepted = 0;
     }
 }
@@ -41142,7 +41162,8 @@ void sampler_gumbel_finalize_pkt_kernel(
     const int32_t* __restrict__ draft_ids,
     int n_drafts,
     int M, int num_blks,
-    GpuSampleRowOut* __restrict__ out)
+    GpuSampleRowOut* __restrict__ out,
+    w154a::BlockVerifyRowExport* __restrict__ bv_export = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M || threadIdx.x != 0) return;
@@ -41185,8 +41206,16 @@ void sampler_gumbel_finalize_pkt_kernel(
     }
 
     const SamplerRowMeta rm = meta[m];
+    const int32_t tok_all = (fta >= 0) ? fta : rm.row_argmax;
     if (draft_m >= 0) {
         const float p_draft = (z_surv > 0.0f) ? (rm.draft_exp / z_surv) : 0.0f;
+        if (bv_export != nullptr) {
+            const float pd = isfinite(p_draft) ? fminf(fmaxf(p_draft, 0.0f), 1.0f) : 0.0f;
+            bv_export[m].p_draft  = pd;
+            bv_export[m].tok_all  = tok_all;
+            bv_export[m].tok_ex   = fte;
+            bv_export[m].draft_id = draft_m;
+        }
         const float u_acc = sampler_hash_u01(row_seed, row_k, 0xFFFFFFFEu);
         if (u_acc < p_draft || fte < 0) {
             out[m].token = draft_m;
@@ -41196,7 +41225,13 @@ void sampler_gumbel_finalize_pkt_kernel(
             out[m].accepted = 0;
         }
     } else {
-        out[m].token = (fta >= 0) ? fta : rm.row_argmax;
+        if (bv_export != nullptr) {
+            bv_export[m].p_draft  = 0.0f;
+            bv_export[m].tok_all  = tok_all;
+            bv_export[m].tok_ex   = -1;
+            bv_export[m].draft_id = -1;
+        }
+        out[m].token = tok_all;
         out[m].accepted = 0;
     }
 }
@@ -42100,6 +42135,156 @@ void launch_nemochonk_gpu_sample_verify_pkt(
         sc->meta, d_row_params, sc->blk_sum, sc->blk_g_all, sc->blk_t_all,
         sc->blk_g_ex, sc->blk_t_ex, d_draft_ids, n_drafts, M, num_b, d_out);
 }
+
+namespace w154a {
+
+const BlockVerifyRowExport* get_b4_bv2403_export_dev_ptr() noexcept {
+    SamplerGpuScratch* sc = get_sampler_gpu_scratch();
+    return (sc != nullptr) ? sc->bv_export : nullptr;
+}
+
+void launch_nemochonk_gpu_sample_verify_bv2403(
+    const float* d_logits,
+    int M, int V,
+    float temperature,
+    int top_k,
+    float top_p,
+    float min_p,
+    uint64_t rng_seed,
+    const int32_t* d_draft_ids,
+    int n_drafts,
+    GpuSampleRowOut* d_out,
+    int bv_export_row_off,
+    cudaStream_t stream,
+    bool mask_reserved_992_995,
+    const uint64_t* d_row_seeds)
+{
+    if (M <= 0 || V <= 0 || d_logits == nullptr || d_out == nullptr) return;
+    if (M > SAMPLER_MAX_M) {
+        throw std::invalid_argument("launch_nemochonk_gpu_sample_verify_bv2403: M exceeds SAMPLER_MAX_M=17");
+    }
+    SamplerGpuScratch* sc = get_sampler_gpu_scratch();
+    if (sc == nullptr) {
+        throw std::runtime_error("launch_nemochonk_gpu_sample_verify_bv2403: failed to allocate sampler scratch");
+    }
+    BlockVerifyRowExport* bv_ptr =
+        (sc->bv_export != nullptr && bv_export_row_off >= 0 && bv_export_row_off + M <= SAMPLER_MAX_M)
+            ? (sc->bv_export + bv_export_row_off)
+            : nullptr;
+
+    const int num_b = std::max(1, std::min(SAMPLER_NUM_BLKS, (V + 255) / 256));
+    const bool greedy = (temperature <= 1e-6f);
+    const float inv_t = greedy ? 1.0f : (1.0f / temperature);
+
+    sampler_stats_stage1_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
+        d_logits, M, V, inv_t, greedy, sc->blk_max, sc->blk_sum, sc->blk_idx, mask_reserved_992_995);
+    sampler_stats_reduce_kernel<<<M, 1, 0, stream>>>(
+        sc->blk_max, sc->blk_sum, sc->blk_idx, sc->meta, d_out,
+        d_draft_ids, n_drafts, M, V, num_b, temperature, inv_t,
+        top_k, top_p, min_p, greedy);
+    if (greedy) return;
+
+    const bool has_topk = (top_k > 0 && top_k < V);
+    const bool has_topp = (top_p > 0.0f && top_p < 1.0f);
+    const bool has_minp = (min_p > 0.0f && min_p < 1.0f);
+
+    if (has_topk) {
+        constexpr int kShifts[3] = {21, 10, 0};
+        constexpr int kBins[3]   = {2048, 2048, 1024};
+        for (int p = 0; p < 3; ++p) {
+            sampler_radix_hist_kernel<0><<<dim3(num_b, M), 256, 0, stream>>>(
+                d_logits, sc->meta, sc->hist_cnt, sc->hist_sum,
+                M, V, inv_t, kShifts[p], kBins[p], false, false, mask_reserved_992_995);
+            sampler_radix_step_kernel<0><<<M, 256, 0, stream>>>(
+                sc->hist_cnt, sc->hist_sum, sc->meta,
+                M, inv_t, top_p, kShifts[p], kBins[p], p, true);
+        }
+    }
+    if (has_topp) {
+        constexpr int kShifts[3] = {21, 10, 0};
+        constexpr int kBins[3]   = {2048, 2048, 1024};
+        for (int p = 0; p < 3; ++p) {
+            sampler_radix_hist_kernel<1><<<dim3(num_b, M), 256, 0, stream>>>(
+                d_logits, sc->meta, sc->hist_cnt, sc->hist_sum,
+                M, V, inv_t, kShifts[p], kBins[p], has_topk, has_minp, mask_reserved_992_995);
+            sampler_radix_step_kernel<1><<<M, 256, 0, stream>>>(
+                sc->hist_cnt, sc->hist_sum, sc->meta,
+                M, inv_t, top_p, kShifts[p], kBins[p], p, has_topk);
+        }
+    }
+    if (has_topk || has_topp || has_minp) {
+        sampler_resolve_cut_kernel<<<M, 256, 0, stream>>>(
+            d_logits, sc->meta, M, V, has_topk, has_topp, has_minp, mask_reserved_992_995);
+    }
+
+    sampler_gumbel_stage1_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
+        d_logits, sc->meta, d_draft_ids, n_drafts, M, V, inv_t, rng_seed,
+        sc->blk_sum, sc->blk_g_all, sc->blk_t_all, sc->blk_g_ex, sc->blk_t_ex,
+        mask_reserved_992_995, d_row_seeds);
+    sampler_gumbel_finalize_kernel<<<M, 1, 0, stream>>>(
+        sc->meta, sc->blk_sum, sc->blk_g_all, sc->blk_t_all, sc->blk_g_ex, sc->blk_t_ex,
+        d_draft_ids, n_drafts, M, num_b, rng_seed, d_out, d_row_seeds, bv_ptr);
+}
+
+void launch_nemochonk_gpu_sample_verify_pkt_bv2403(
+    const float* d_logits,
+    int M, int V,
+    const w128b::B4RowSampleParam* d_row_params,
+    const int32_t* d_draft_ids,
+    int n_drafts,
+    GpuSampleRowOut* d_out,
+    cudaStream_t stream,
+    bool mask_reserved_992_995)
+{
+    if (M <= 0 || V <= 0 || d_logits == nullptr || d_row_params == nullptr || d_out == nullptr) return;
+    if (M > SAMPLER_MAX_M) {
+        throw std::invalid_argument("launch_nemochonk_gpu_sample_verify_pkt_bv2403: M exceeds SAMPLER_MAX_M=17");
+    }
+    SamplerGpuScratch* sc = get_sampler_gpu_scratch();
+    if (sc == nullptr) {
+        throw std::runtime_error("launch_nemochonk_gpu_sample_verify_pkt_bv2403: failed to allocate sampler scratch");
+    }
+
+    const int num_b = std::max(1, std::min(SAMPLER_NUM_BLKS, (V + 255) / 256));
+
+    sampler_stats_stage1_pkt_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
+        d_logits, d_row_params, M, V,
+        sc->blk_max, sc->blk_sum, sc->blk_idx, mask_reserved_992_995);
+    sampler_stats_reduce_pkt_kernel<<<M, 1, 0, stream>>>(
+        sc->blk_max, sc->blk_sum, sc->blk_idx, d_row_params, sc->meta, d_out,
+        d_draft_ids, n_drafts, M, V, num_b);
+
+    constexpr int kShifts[3] = {21, 10, 0};
+    constexpr int kBins[3]   = {2048, 2048, 1024};
+    for (int p = 0; p < 3; ++p) {
+        sampler_radix_hist_pkt_kernel<0><<<dim3(num_b, M), 256, 0, stream>>>(
+            d_logits, sc->meta, d_row_params, sc->hist_cnt, sc->hist_sum,
+            M, V, kShifts[p], kBins[p], mask_reserved_992_995);
+        sampler_radix_step_pkt_kernel<0><<<M, 256, 0, stream>>>(
+            sc->hist_cnt, sc->hist_sum, sc->meta, d_row_params,
+            M, kShifts[p], kBins[p], p);
+    }
+    for (int p = 0; p < 3; ++p) {
+        sampler_radix_hist_pkt_kernel<1><<<dim3(num_b, M), 256, 0, stream>>>(
+            d_logits, sc->meta, d_row_params, sc->hist_cnt, sc->hist_sum,
+            M, V, kShifts[p], kBins[p], mask_reserved_992_995);
+        sampler_radix_step_pkt_kernel<1><<<M, 256, 0, stream>>>(
+            sc->hist_cnt, sc->hist_sum, sc->meta, d_row_params,
+            M, kShifts[p], kBins[p], p);
+    }
+    sampler_resolve_cut_pkt_kernel<<<M, 256, 0, stream>>>(
+        d_logits, sc->meta, d_row_params, M, V, mask_reserved_992_995);
+
+    sampler_gumbel_stage1_pkt_kernel<<<dim3(num_b, M), 256, 0, stream>>>(
+        d_logits, sc->meta, d_row_params, d_draft_ids, n_drafts, M, V,
+        sc->blk_sum, sc->blk_g_all, sc->blk_t_all, sc->blk_g_ex, sc->blk_t_ex,
+        mask_reserved_992_995);
+    sampler_gumbel_finalize_pkt_kernel<<<M, 1, 0, stream>>>(
+        sc->meta, d_row_params, sc->blk_sum, sc->blk_g_all, sc->blk_t_all,
+        sc->blk_g_ex, sc->blk_t_ex, d_draft_ids, n_drafts, M, num_b, d_out, sc->bv_export);
+}
+
+} // namespace w154a
 
 // DICE draft argmax under the exact same sampler_hash_gumbel field as the verify stage.
 // No scratch, no host sync, no allocations -> safe for HIP Graph capture.
@@ -46807,6 +46992,256 @@ Status launch_gdp_wy_bs_int16_delta_ghost_slot_slowmask(
 }
 
 } // namespace w152a
+
+// ============================================================================
+// WAVE-154-A: Ragged F2 (per-slot row_off[b]/row_len[b]) + F3 Any-M Unlock.
+// All kernel basenames contain "gdp_" and use flat 1-level ptr/scalar args only
+// -> graph_any_order.hpp routes to QueueAffinity::Main with known_accesses=true.
+// ============================================================================
+namespace w154a {
+
+template <bool RO_GHOST>
+__global__ __launch_bounds__(256)
+void w154a_gdp_f2_conv_silu_l2_pack_ragged_slots_impl_kernel(
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    const float* __restrict__ g_log_in,
+    const float* __restrict__ beta_in,
+    const int32_t* __restrict__ slot_ids,
+    size_t conv_slot_stride,
+    float* __restrict__ q_f2,
+    float* __restrict__ k_f2,
+    float* __restrict__ v_f2,
+    float* __restrict__ g_f2,
+    float* __restrict__ beta_f2,
+    const int32_t* __restrict__ d_row_draft_idx,
+    int max_draft_rows,
+    float* __restrict__ delta_qkv_raw,
+    float* __restrict__ delta_kn,
+    float* __restrict__ delta_g_exp,
+    float* __restrict__ pre_conv_dst,
+    size_t pre_conv_slot_stride,
+    float* __restrict__ v4_m0_qkv_raw,
+    float* __restrict__ v4_m0_kn,
+    float* __restrict__ v4_m0_g_exp,
+    int v4_m0_max_drafts,
+    const int32_t* __restrict__ d_row_off,
+    int B,
+    int M,
+    int n_heads)
+{
+    hf::nemochonk::w154a::f2_conv_silu_l2_pack_ragged_slot_body<RO_GHOST>(
+        qkv_in, conv_w, conv_state, g_log_in, beta_in, slot_ids, conv_slot_stride,
+        q_f2, k_f2, v_f2, g_f2, beta_f2,
+        d_row_draft_idx, max_draft_rows, delta_qkv_raw, delta_kn, delta_g_exp,
+        pre_conv_dst, pre_conv_slot_stride,
+        v4_m0_qkv_raw, v4_m0_kn, v4_m0_g_exp, v4_m0_max_drafts,
+        d_row_off, B, M, n_heads);
+}
+
+template <bool RO_GHOST>
+__global__ __launch_bounds__(256)
+void w154a_gdp_wy_bs_int16_ragged_slot_impl_kernel(
+    const float* __restrict__ q_f32,
+    const float* __restrict__ k_f32,
+    const float* __restrict__ v_f32,
+    const float* __restrict__ g_log_f32,
+    const float* __restrict__ beta_f32,
+    float* __restrict__ ssm_state_slots,
+    const int32_t* __restrict__ slot_ids,
+    size_t ssm_slot_stride,
+    const int32_t* __restrict__ d_row_draft_idx,
+    int max_draft_rows,
+    float* __restrict__ delta_dv,
+    float* __restrict__ out_f32,
+    float* __restrict__ pre_ssm_dst,
+    size_t pre_ssm_slot_stride,
+    float* __restrict__ v4_m0_dv,
+    int v4_m0_max_drafts,
+    const uint8_t* __restrict__ slow_head_mask,
+    const int32_t* __restrict__ d_row_off,
+    int B,
+    int M,
+    int n_heads)
+{
+    hf::nemochonk::w154a::f2_wy_bs_int16_ragged_slot_body<RO_GHOST>(
+        q_f32, k_f32, v_f32, g_log_f32, beta_f32,
+        ssm_state_slots, slot_ids, ssm_slot_stride,
+        d_row_draft_idx, max_draft_rows, delta_dv, out_f32,
+        pre_ssm_dst, pre_ssm_slot_stride, v4_m0_dv, v4_m0_max_drafts,
+        slow_head_mask, d_row_off, B, M, n_heads);
+}
+
+Status launch_gdp_f2_conv_silu_l2_pack_ragged_slots(
+    const float* d_qkv_in,
+    const float* d_conv_w,
+    float* d_conv_state,
+    const float* d_g_log_in,
+    const float* d_beta_in,
+    const int32_t* d_slot_ids,
+    size_t conv_slot_stride,
+    float* d_q_f2,
+    float* d_k_f2,
+    float* d_v_f2,
+    float* d_g_f2,
+    float* d_beta_f2,
+    const int32_t* d_row_draft_idx,
+    int max_draft_rows,
+    float* d_delta_qkv_raw,
+    float* d_delta_kn,
+    float* d_delta_g_exp,
+    const int32_t* d_row_off,
+    int B,
+    int M,
+    int n_heads,
+    int DK,
+    int DV,
+    int R,
+    bool ro_ghost,
+    float* d_pre_conv_dst,
+    size_t pre_conv_slot_stride,
+    float* d_v4_m0_qkv_raw,
+    float* d_v4_m0_kn,
+    float* d_v4_m0_g_exp,
+    int v4_m0_max_drafts,
+    cudaStream_t stream) noexcept
+{
+    if (!d_conv_w || !d_conv_state || !d_g_log_in || !d_beta_in || !d_slot_ids ||
+        !d_q_f2 || !d_k_f2 || !d_v_f2 || !d_g_f2 || !d_beta_f2 || !d_row_off) {
+        return Status::NullPointer;
+    }
+    if (!ro_ghost && d_row_draft_idx != nullptr &&
+        (!d_delta_kn || !d_delta_g_exp || max_draft_rows < 0)) {
+        return Status::NullPointer;
+    }
+    if (B <= 0 || B > kMaxBatchB || M <= 0 || M > kMaxBatchM ||
+        n_heads <= 0 || DK != kGdpDk || DV != kGdpDv || R != kGdpRank) {
+        return Status::InvalidShape;
+    }
+    const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(B));
+    if (ro_ghost) {
+        w154a_gdp_f2_conv_silu_l2_pack_ragged_slots_impl_kernel<true><<<grid, 256u, 0u, stream>>>(
+            d_qkv_in, d_conv_w, d_conv_state, d_g_log_in, d_beta_in, d_slot_ids, conv_slot_stride,
+            d_q_f2, d_k_f2, d_v_f2, d_g_f2, d_beta_f2,
+            nullptr, 0, nullptr, nullptr, nullptr,
+            nullptr, 0u, nullptr, nullptr, nullptr, 0,
+            d_row_off, B, M, n_heads);
+    } else {
+        w154a_gdp_f2_conv_silu_l2_pack_ragged_slots_impl_kernel<false><<<grid, 256u, 0u, stream>>>(
+            d_qkv_in, d_conv_w, d_conv_state, d_g_log_in, d_beta_in, d_slot_ids, conv_slot_stride,
+            d_q_f2, d_k_f2, d_v_f2, d_g_f2, d_beta_f2,
+            d_row_draft_idx, max_draft_rows, d_delta_qkv_raw, d_delta_kn, d_delta_g_exp,
+            d_pre_conv_dst, pre_conv_slot_stride, d_v4_m0_qkv_raw, d_v4_m0_kn, d_v4_m0_g_exp,
+            v4_m0_max_drafts,
+            d_row_off, B, M, n_heads);
+    }
+    return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
+}
+
+Status launch_gdp_wy_bs_int16_ragged_slot(
+    const float* d_q_f2,
+    const float* d_k_f2,
+    const float* d_v_f2,
+    const float* d_g_log_f2,
+    const float* d_beta_f2,
+    float* d_ssm_state_slots,
+    const int32_t* d_slot_ids,
+    size_t ssm_slot_stride,
+    const int32_t* d_row_draft_idx,
+    int max_draft_rows,
+    float* d_delta_dv,
+    float* d_out_f32,
+    const int32_t* d_row_off,
+    int B,
+    int M,
+    int n_heads,
+    int DK,
+    int DV,
+    int R,
+    bool ro_ghost,
+    float* d_pre_ssm_dst,
+    size_t pre_ssm_slot_stride,
+    float* d_v4_m0_dv,
+    int v4_m0_max_drafts,
+    const uint8_t* d_slow_head_mask,
+    cudaStream_t stream) noexcept
+{
+    if (!d_q_f2 || !d_k_f2 || !d_v_f2 || !d_g_log_f2 || !d_beta_f2 ||
+        !d_ssm_state_slots || !d_slot_ids || !d_out_f32 || !d_row_off) {
+        return Status::NullPointer;
+    }
+    if (!ro_ghost && d_row_draft_idx != nullptr && (!d_delta_dv || max_draft_rows < 0)) {
+        return Status::NullPointer;
+    }
+    if (B <= 0 || B > kMaxBatchB || M <= 0 || M > kMaxBatchM ||
+        n_heads <= 0 || DK != kGdpDk || DV != kGdpDv || R != kGdpRank) {
+        return Status::InvalidShape;
+    }
+    const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(B));
+    if (ro_ghost) {
+        w154a_gdp_wy_bs_int16_ragged_slot_impl_kernel<true><<<grid, 256u, 0u, stream>>>(
+            d_q_f2, d_k_f2, d_v_f2, d_g_log_f2, d_beta_f2,
+            d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
+            nullptr, 0, nullptr, d_out_f32,
+            nullptr, 0u, nullptr, 0,
+            d_slow_head_mask, d_row_off, B, M, n_heads);
+    } else {
+        w154a_gdp_wy_bs_int16_ragged_slot_impl_kernel<false><<<grid, 256u, 0u, stream>>>(
+            d_q_f2, d_k_f2, d_v_f2, d_g_log_f2, d_beta_f2,
+            d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
+            d_row_draft_idx, max_draft_rows, d_delta_dv, d_out_f32,
+            d_pre_ssm_dst, pre_ssm_slot_stride, d_v4_m0_dv, v4_m0_max_drafts,
+            d_slow_head_mask, d_row_off, B, M, n_heads);
+    }
+    return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
+}
+
+Status launch_gdp_f3_wideres_fp24_any_m(
+    uint16_t* d_streams_hi,
+    uint8_t* d_streams_lo,
+    const float* d_update,
+    const float* d_extra_update,
+    const float* d_write_logit,
+    const float* d_retention_logit,
+    float max_forget,
+    const float* d_read_logit1,
+    const float* d_norm_w1,
+    float* d_out1,
+    const float* d_read_logit2,
+    const float* d_norm_w2,
+    float* d_out2,
+    float* d_sum_sq_out,
+    float* d_inv_rms_out,
+    int M,
+    int H,
+    int num_res,
+    float eps,
+    int read_lim,
+    const int32_t* d_early_stop,
+    cudaStream_t stream) noexcept
+{
+    if (!d_streams_hi || !d_streams_lo || !d_write_logit || !d_retention_logit) {
+        return Status::NullPointer;
+    }
+    if (M <= 0 || M > kF3MaxGridM || H <= 0 || num_res <= 0 || num_res > kF3MaxNumRes) {
+        return Status::InvalidShape;
+    }
+    if (read_lim > M || !std::isfinite(eps) || eps < 0.0f || !std::isfinite(max_forget)) {
+        return Status::InvalidParam;
+    }
+    w150a::w150a_gdp_f3_wideres_fp24_kernel<<<static_cast<unsigned>(M), 256u, 0u, stream>>>(
+        d_streams_hi, d_streams_lo,
+        d_update, d_extra_update,
+        d_write_logit, d_retention_logit, max_forget,
+        d_read_logit1, d_norm_w1, d_out1,
+        d_read_logit2, d_norm_w2, d_out2,
+        d_sum_sq_out, d_inv_rms_out,
+        M, H, num_res, eps, read_lim, d_early_stop);
+    return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
+}
+
+} // namespace w154a
 
 } // namespace nemochonk
 } // namespace hf

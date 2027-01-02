@@ -10,6 +10,41 @@
 #include "nemochonk_w112_prefill_turbo.hpp"
 #include "nemochonk_w146_c_global_cold_and_l2_lora.hpp"
 #include "nemochonk_w153_a_aql2_verify_zeroexec_and_hybmin8.hpp"
+#ifndef NEFON_W154C_FENWICK_ONLY
+#define NEFON_W154C_FENWICK_ONLY 1
+#define NEFON_W154C_FENWICK_ONLY_LOCAL 1
+#endif
+#include "nemochonk_w154_c_pro7_bbr_homa_and_fenwick_live.hpp"
+#ifdef NEFON_W154C_FENWICK_ONLY_LOCAL
+#undef NEFON_W154C_FENWICK_ONLY_LOCAL
+#undef NEFON_W154C_FENWICK_ONLY
+#endif
+
+namespace {
+// Wave-154-C: Opt-in 112.00 KiB SeqlockFenwickTree<14336> shadow accumulator
+// (NEFON_PREFIX_FENWICK_SEQLOCK=1, default "0" = 0 B allocated, 1 relaxed load).
+std::atomic<bool> g_w154c_fenwick_enabled{false};
+std::atomic<hf::nemochonk::w154c::FenwickExpertHitTracker<>*> g_w154c_fenwick_pub{nullptr};
+std::mutex g_w154c_fenwick_init_mtx;
+std::unique_ptr<hf::nemochonk::w154c::FenwickExpertHitTracker<>> g_w154c_fenwick_storage;
+
+inline hf::nemochonk::w154c::FenwickExpertHitTracker<>* w154c_fenwick_get() noexcept {
+    if (!g_w154c_fenwick_enabled.load(std::memory_order_relaxed)) return nullptr;
+    return g_w154c_fenwick_pub.load(std::memory_order_acquire);
+}
+
+inline hf::nemochonk::w154c::FenwickExpertHitTracker<>* w154c_fenwick_get_or_init() {
+    if (!g_w154c_fenwick_enabled.load(std::memory_order_relaxed)) return nullptr;
+    if (auto* p = g_w154c_fenwick_pub.load(std::memory_order_acquire)) return p;
+    std::lock_guard<std::mutex> lk(g_w154c_fenwick_init_mtx);
+    if (!g_w154c_fenwick_storage) {
+        g_w154c_fenwick_storage =
+            std::make_unique<hf::nemochonk::w154c::FenwickExpertHitTracker<>>();
+        g_w154c_fenwick_pub.store(g_w154c_fenwick_storage.get(), std::memory_order_release);
+    }
+    return g_w154c_fenwick_storage.get();
+}
+} // anonymous namespace
 
 
 namespace hf {
@@ -5967,6 +6002,9 @@ void NemoChonkMoePool::reset_counters() {
     if (d_psr_reranks_ != nullptr) {
         (void)cudaMemset(d_psr_reranks_, 0, sizeof(uint64_t));
     }
+    if (auto* fw = w154c_fenwick_get()) {
+        fw->reset();
+    }
     {
         std::lock_guard<std::mutex> lk(cached_stats_mtx_);
         cached_stats_ = stats_;
@@ -6012,6 +6050,11 @@ void NemoChonkMoePool::print_stats_summary(const char* tag) const {
     const MoeCacheStats s = stats();
     const std::string line = format_stats_summary(s, tag);
     std::fprintf(stderr, "%s\n", line.c_str());
+    if (const auto* fw = w154c_fenwick_get()) {
+        std::fprintf(stderr, "[NemoChonkMoE][w154c:fenwick] total_hits=%llu tree_bytes=%zu\n",
+                     static_cast<unsigned long long>(fw->total_hits()),
+                     fw->tree_bytes());
+    }
     std::fflush(stderr);
 }
 
@@ -6753,6 +6796,10 @@ void NemoChonkMoePool::release() {
     belady_evict_enabled_ = true;
     moe_stats_enabled_ = false;
     next_stats_print_tokens_ = 256;
+    g_w154c_fenwick_enabled.store(false, std::memory_order_relaxed);
+    if (auto* fw = g_w154c_fenwick_pub.load(std::memory_order_acquire)) {
+        fw->reset();
+    }
     lru_scratch_cap_ = 0;
     {
         std::lock_guard<std::mutex> lk(cached_stats_mtx_);
@@ -7469,6 +7516,15 @@ void NemoChonkMoePool::init(
     belady_evict_enabled_ = parse_bool_env("NEFON_NEMOCHONK_BELADY_EVICT", true);
     moe_stats_enabled_    = parse_bool_env("NEFON_NEMOCHONK_MOE_STATS", false);
     next_stats_print_tokens_ = 256;
+    {
+        const bool fw_on = parse_bool_env("NEFON_PREFIX_FENWICK_SEQLOCK", false);
+        g_w154c_fenwick_enabled.store(fw_on, std::memory_order_relaxed);
+        if (fw_on) {
+            if (auto* fw = w154c_fenwick_get_or_init()) {
+                fw->reset();
+            }
+        }
+    }
 
     const int E_cfg_max = cfg.max_moe_num_experts();
     const int L = cfg.moe_latent_dim;
@@ -14281,6 +14337,15 @@ void NemoChonkMoePool::finish_m1_layer(
         record_expert_touch(ld, h_route_res_->hit_ids[i], 1.0f);
         ++stats_.hits_vram;
     }
+    if (hit_k > 0) {
+        if (auto* fw = w154c_fenwick_get()) {
+            (void)fw->record_batch_hits(
+                static_cast<size_t>(ld.layer_idx),
+                h_route_res_->hit_ids,
+                static_cast<size_t>(hit_k),
+                1u);
+        }
+    }
 
     if (miss_k <= 0) {
         if (ld.pure_lru && hit_k > 0) {
@@ -15062,6 +15127,12 @@ void NemoChonkMoePool::finish_layer(
             hit_w[i] *= renorm;
             record_expert_touch(ld, hit_ids[i], 1.0f);
         }
+        if (hit_k > 0) {
+            if (auto* fw = w154c_fenwick_get()) {
+                (void)fw->record_batch_hits(
+                    static_cast<size_t>(ld.layer_idx), hit_ids, static_cast<size_t>(hit_k), 1u);
+            }
+        }
         for (int i = 0; i < miss_k; ++i) {
             miss_w[i] *= renorm;
             active_mask[miss_ids[i]] = 1;
@@ -15256,6 +15327,12 @@ void NemoChonkMoePool::finish_layer(
         for (int e : hits) {
             vram_hit_slots += uint64_t(counts[e]);
             record_expert_touch(ld, e, touch_w * float(counts[e]));
+        }
+        if (!hits.empty()) {
+            if (auto* fw = w154c_fenwick_get()) {
+                (void)fw->record_layer_counts(
+                    static_cast<size_t>(ld.layer_idx), counts.data(), hits.data(), hits.size());
+            }
         }
         uint64_t ram_miss_slots = 0;
         for (int e : misses) {

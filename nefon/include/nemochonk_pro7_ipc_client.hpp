@@ -19,6 +19,7 @@
 #include "nemochonk_w124_idle_sleep.hpp"
 #include "nemochonk_w120_sigusr1_backtrace.hpp" // Wave-120 B: in-flight RPC opcode probe for the SIGUSR1 dump (pure C++20, 1 relaxed load when not installed)
 #include "nemochonk_w152_b_aql2_turbo_and_op20_client.hpp" // Wave-152-B: Op 20 Diff-Cache-KV request/result PODs + pure pack/validate/decode helpers
+#include "nemochonk_w154_c_pro7_bbr_homa_and_fenwick_live.hpp" // Wave-154-C: Opt-in BBRv1+CoDel + Homa SRPT + MstepCoalescer observer (default OFF)
 
 #include <algorithm>
 #include <array>
@@ -168,6 +169,8 @@ static_assert(sizeof(hf::pro7_sidecar::Pro7RspDesc) == 64u &&
               "Pro7RspDesc ABI mismatch");
 static_assert(sizeof(hf::pro7_sidecar::AppendChunkHdr) == 64u,
               "AppendChunkHdr ABI mismatch");
+static_assert(sizeof(hf::pro7_sidecar::AppendChunkHdr) == sizeof(hf::nemochonk::w153b::AppendChunkHdr),
+              "W153-B AppendChunkHdr 64-B ABI parity mismatch");
 static_assert(hf::pro7_sidecar::Pro7ShmLayout::kQoSlabOffset == 0x00005000ull &&
               hf::pro7_sidecar::Pro7ShmLayout::kQoSlotCount == 64ull &&
               hf::pro7_sidecar::Pro7ShmLayout::kQoSlotBytes == 140ull * 1024ull &&
@@ -698,7 +701,14 @@ public:
 
         uint32_t off = 0u;
         while (off < count) {
-            const uint32_t n_tok = std::min<uint32_t>(count - off, kMaxAppendChunkTokens);
+            const uint32_t adaptive_cap = w154c_pacing_.any_enabled()
+                ? std::min<uint32_t>(kMaxAppendChunkTokens,
+                                     std::max<uint32_t>(1u, w154c_pacing_.adaptive_chunk_tokens()))
+                : kMaxAppendChunkTokens;
+            if (adaptive_cap < kMaxAppendChunkTokens) {
+                w154c_pacing_.note_capped_chunk();
+            }
+            const uint32_t n_tok = std::min<uint32_t>(count - off, adaptive_cap);
             const uint64_t payload_bytes =
                 hf::pro7_sidecar::append_payload_bytes(n_tok, 0u, dual_k8v8_);
             if (payload_bytes > hf::pro7_sidecar::Pro7ShmLayout::kAppendSlotBytes) {
@@ -1784,6 +1794,45 @@ public:
         return s;
     }
 
+    // Wave-154-C: lock-free snapshot of BBRv1+CoDel + Homa SRPT + MstepCoalescer telemetry (0% overhead when OFF).
+    w154c::Pro7BbrHomaStatsSnapshot pro7_bbr_homa_stats() const noexcept {
+        return w154c_pacing_.snapshot();
+    }
+    uint32_t pro7_adaptive_append_chunk_tokens() const noexcept {
+        return w154c_pacing_.any_enabled()
+            ? std::min<uint32_t>(kMaxAppendChunkTokens,
+                                 std::max<uint32_t>(1u, w154c_pacing_.adaptive_chunk_tokens()))
+            : kMaxAppendChunkTokens;
+    }
+    void set_pro7_bbr_codel_enabled(bool on) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        w154c_pacing_.set_bbr_codel_enabled(on);
+    }
+    void set_pro7_homa_srpt_enabled(bool on) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        w154c_pacing_.set_homa_srpt_enabled(on);
+    }
+    void set_pro7_mstep_coalesce_enabled(bool on) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        w154c_pacing_.set_mstep_coalesce_enabled(on);
+    }
+    void clear_pro7_pacing_overrides() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        w154c_pacing_.clear_mode_overrides();
+    }
+    void record_pro7_mstep_commit(uint32_t batch_size,
+                                  uint32_t m_drafted,
+                                  uint32_t n_accepted,
+                                  uint32_t base_pos,
+                                  bool flush_now = false) {
+        std::lock_guard<std::mutex> lk(mu_);
+        w154c_pacing_.record_mstep_commit(batch_size, m_drafted, n_accepted, base_pos, flush_now);
+    }
+    void flush_pro7_mstep() {
+        std::lock_guard<std::mutex> lk(mu_);
+        w154c_pacing_.flush_mstep();
+    }
+
     uint32_t repo_slab_5l_query_active() const noexcept {
         return repo_active_layers_.load(std::memory_order_acquire);
     }
@@ -2624,6 +2673,7 @@ private:
         uint32_t append_timeout_ms) noexcept
     {
         disconnect_locked(false);
+        w154c_pacing_.configure_from_env();
         timeout_ms_ = clamp_timeout_ms(timeout_ms);
         append_timeout_ms_ = clamp_append_timeout_ms(append_timeout_ms);
         const std::string saved_name(shm_name);
@@ -3033,6 +3083,14 @@ private:
                 const uint64_t ns = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
                 rtt_.record(bucket, ns);
+                if (w154c_pacing_.any_enabled()) {
+                    const double rtt_us = static_cast<double>(ns) * 1e-3;
+                    const double now_us = static_cast<double>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count()) * 1e-3;
+                    const uint64_t wire_bytes =
+                        static_cast<uint64_t>(cmd.payload_bytes) + sizeof(cmd) + sizeof(r);
+                    w154c_pacing_.observe_rpc(classify_opcode_w154c(cmd.opcode), wire_bytes, rtt_us, now_us);
+                }
                 if (bucket != RttBucket::Handshake)
                     remote_calls_.fetch_add(1u, std::memory_order_relaxed);
                 rsp_out = r;
@@ -3202,6 +3260,14 @@ private:
                     const uint64_t ns = static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(t_done_out - t_start).count());
                     rtt_.record(bkt, ns);
+                    if (w154c_pacing_.any_enabled()) {
+                        const double rtt_us = static_cast<double>(ns) * 1e-3;
+                        const double now_us = static_cast<double>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(t_done_out.time_since_epoch()).count()) * 1e-3;
+                        const uint64_t wire_bytes =
+                            static_cast<uint64_t>(c.payload_bytes) + sizeof(c) + sizeof(r);
+                        w154c_pacing_.observe_rpc(classify_opcode_w154c(c.opcode), wire_bytes, rtt_us, now_us);
+                    }
                     if (bkt != RttBucket::Handshake) {
                         remote_calls_.fetch_add(1u, std::memory_order_relaxed);
                     }
@@ -3281,7 +3347,37 @@ private:
         for (auto& sl : slot_layer_past_len_) sl.fill(0u);
     }
 
+    static w154c::Pro7RpcKind classify_opcode_w154c(uint16_t opcode) noexcept {
+        using Op = hf::pro7_sidecar::Pro7Opcode;
+        switch (static_cast<Op>(opcode)) {
+            case Op::AppendKvChunk:
+                return w154c::Pro7RpcKind::Append;
+            case Op::DsaDecodeStep:
+            case Op::DsaDecodeRolmR2:
+            case Op::DsaDecodeBatchSlots:
+            case Op::DsaDecodeSlotwise:
+            case Op::ShadowHeadSparse512:
+            case Op::ShadowHeadAsyncAlarm:
+            case Op::FouB4BranchScoreAndDecide:
+            case Op::LiveMemKeyScan:
+            case Op::LiveMemSidebandLse:
+                return w154c::Pro7RpcKind::Decode;
+            case Op::DiffCacheKvRefresh:
+                return w154c::Pro7RpcKind::DiffCache;
+            case Op::DsaPrefillChunk:
+                return w154c::Pro7RpcKind::Prefill;
+            case Op::ResetSeq:
+            case Op::PingRttBench:
+            case Op::Shutdown:
+            case Op::ConfigureSlots:
+                return w154c::Pro7RpcKind::Control;
+            default:
+                return w154c::Pro7RpcKind::Other;
+        }
+    }
+
     mutable std::mutex mu_;
+    w154c::Pro7PacingObserver w154c_pacing_{};
     hf::pro7_sidecar::Pro7RepoSlabMeta repo_{};
     hf::pro7_sidecar::Pro7BcbdTombstoneOverlay repo_tomb_{};
     uint32_t repo_n_spans_ = 0;

@@ -4709,6 +4709,10 @@ public:
     nlohmann::json w153e_stats_json() const {
         return runner_.w153e_stats_json();
     }
+    // WAVE-154-B: lock-free SIEVE_GHOST prefix eviction telemetry forward.
+    nlohmann::json kv_sieve_ghost_stats_json() const {
+        return runner_.kv_sieve_ghost_stats_json();
+    }
     void active_lora_cohort_snapshot(bool& out_locked, std::string& out_stack_id) const {
         runner_.active_lora_cohort_snapshot(out_locked, out_stack_id);
     }
@@ -4753,6 +4757,7 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         // prefill path; the static planner veto above is intentionally kept.
         opt.batch_cow_interleave_fsm = batch_cow_interleave_fsm_enabled_;
         opt.batch_hugepage_and_unlock = batch_hugepage_and_unlock_enabled_;
+        opt.kv_sieve_ghost = parse_kv_sieve_ghost_evict_env();
         opt.b4_persistent_batch = b4_persistent_batch_gate_active(
             hetero_studio_batch_enabled_, b4_studio_turbo_enabled_, b4_persistent_batch_enabled_);
         opt.b4_persistent_bmtp = b4_persistent_bmtp_gate_active(
@@ -5138,18 +5143,23 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         req.persistent_cue_ids = tok_.encode(cue_str, /*add_bos=*/false, /*add_eos=*/false);
         req.persistent_start_time = std::chrono::steady_clock::now();
         req.persistent_has_start_time = true;
-        req.decode_one_fn = [this](int64_t tid) {
-            return tok_.decode_one(tid, /*skip_special_tokens=*/false);
-        };
-        req.encode_fn = [this](const std::string& txt) {
-            return tok_.encode(txt, /*add_bos=*/false, /*add_eos=*/false);
-        };
         // Enforce persistent safety invariants matching configure_persistent_params().
         req.think_limit = -1;
         req.nowait_bias = 0.0f;
         req.think_close_ramp = 0.0f;
         req.mtp_think_exit_prob = 0.0f;
         req.entropy_think_exit = 0.0f;
+    }
+    // Wave-154-B: populate tokenizer callbacks for BOTH persistent requests AND non-persistent
+    // requests whenever NEFON_B4_TOOL_TEXT_UNESCAPE_COPY=1 (zero cost when both are OFF).
+    if (w154b::should_populate_tokenizer_callbacks(
+            req.persistent_enabled, parse_b4_tool_text_unescape_copy_env())) {
+        req.decode_one_fn = [this](int64_t tid) {
+            return tok_.decode_one(tid, /*skip_special_tokens=*/false);
+        };
+        req.encode_fn = [this](const std::string& txt) {
+            return tok_.encode(txt, /*add_bos=*/false, /*add_eos=*/false);
+        };
     }
 
     std::shared_ptr<SlotMailbox> mailbox;
@@ -13429,6 +13439,27 @@ void NemoChonkHttpServer::run() {
                     {"b4_tool_text_unescape_copy_enabled", false},
                     {"b4_mtp_copy_follow_enabled", false},
                     {"schnellspur_v2_wide_256_enabled", false}
+                };
+            }()},
+            // WAVE-154-B (W153-C N113-H246B): opt-in lock-free SIEVE_GHOST KV/prefix eviction telemetry.
+            {"kv_sieve_ghost", [&]() -> nlohmann::json {
+                std::shared_ptr<HeteroBatchRunner> rr;
+                {
+                    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                    rr = hetero_runner_;
+                }
+                if (rr) return rr->kv_sieve_ghost_stats_json();
+                return nlohmann::json{
+                    {"enabled", parse_kv_sieve_ghost_evict_env()},
+                    {"hits", 0},
+                    {"misses", 0},
+                    {"ghost_hits", 0},
+                    {"promotions", 0},
+                    {"evictions", 0},
+                    {"size", 0},
+                    {"capacity", 0},
+                    {"ghost_size", 0},
+                    {"hit_pointer_mutations", 0}
                 };
             }()},
             // WAVE-147-C (ZOOM24-3 / V22-C): opt-in Hawkes avalanche + Blackwell 4D multi-SLA advisory telemetry.

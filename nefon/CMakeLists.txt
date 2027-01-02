@@ -4248,6 +4248,61 @@ if(BUILD_TESTING)
     target_link_options(test_w152_a_f2_slowmask_f3_decensor_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w152_a_f2_slowmask_f3_decensor_cpu COMMAND test_w152_a_f2_slowmask_f3_decensor_cpu)
 
+    # CPU-only: Wave-154-A Ragged F2 + F3 Any-M shape unlock + Live B=4 SunBlockVerifier (arXiv:2403.10444).
+    add_executable(test_w154_a_f2_ragged_f3_shape_and_b4_blockverify_cpu tests/test_w154_a_f2_ragged_f3_shape_and_b4_blockverify_cpu.cpp)
+    target_include_directories(test_w154_a_f2_ragged_f3_shape_and_b4_blockverify_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w154_a_f2_ragged_f3_shape_and_b4_blockverify_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w154_a_f2_ragged_f3_shape_and_b4_blockverify_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w154_a_f2_ragged_f3_shape_and_b4_blockverify_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w154_a_f2_ragged_f3_shape_and_b4_blockverify_cpu COMMAND test_w154_a_f2_ragged_f3_shape_and_b4_blockverify_cpu)
+
+    # CPU-only: Wave-154-B live non-persistent ToolTextUnescape fix, cross-corpus MTP+Copy follow(), and SIEVE_GHOST prefix eviction wiring.
+    add_executable(test_w154_b_tooltext_follow_and_sieve_live_cpu tests/test_w154_b_tooltext_follow_and_sieve_live_cpu.cpp)
+    target_include_directories(test_w154_b_tooltext_follow_and_sieve_live_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    if(NEFON_USE_HIP)
+        target_include_directories(test_w154_b_tooltext_follow_and_sieve_live_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+        target_compile_definitions(test_w154_b_tooltext_follow_and_sieve_live_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_link_libraries(test_w154_b_tooltext_follow_and_sieve_live_cpu PRIVATE hip::host Threads::Threads)
+    else()
+        target_link_libraries(test_w154_b_tooltext_follow_and_sieve_live_cpu PRIVATE CUDA::cudart Threads::Threads)
+    endif()
+    target_compile_features(test_w154_b_tooltext_follow_and_sieve_live_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w154_b_tooltext_follow_and_sieve_live_cpu PRIVATE
+        -Wall -Wextra -Werror -Wno-pedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w154_b_tooltext_follow_and_sieve_live_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w154_b_tooltext_follow_and_sieve_live_cpu COMMAND test_w154_b_tooltext_follow_and_sieve_live_cpu)
+
+    # CPU-only: Wave-154-C live opt-in wiring of W153-D BBRv1+CoDel + Homa SRPT + W153-B MstepCoalescer in Pro7IpcClient + W153-C 112 KiB SeqlockFenwickTree.
+    add_executable(test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu tests/test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu.cpp)
+    target_include_directories(test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar)
+    target_compile_features(test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu PRIVATE cxx_std_20)
+    target_link_libraries(test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu PRIVATE Threads::Threads)
+    target_compile_options(test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu COMMAND test_w154_c_pro7_bbr_homa_and_fenwick_live_cpu)
+
+    # CPU-only: Wave-154-D (CONTRACT_53) Eytzinger+PEF+WaveletMatrix512 + SuRF + FASTER HybridLog/CPR + FSST + BitWeaving/H+V.
+    add_executable(test_w154_d_eytzpef_surf_faster_fsst_bitweaving_cpu tests/test_w154_d_eytzpef_surf_faster_fsst_bitweaving_cpu.cpp)
+    target_include_directories(test_w154_d_eytzpef_surf_faster_fsst_bitweaving_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(test_w154_d_eytzpef_surf_faster_fsst_bitweaving_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w154_d_eytzpef_surf_faster_fsst_bitweaving_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w154_d_eytzpef_surf_faster_fsst_bitweaving_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w154_d_eytzpef_surf_faster_fsst_bitweaving_cpu COMMAND test_w154_d_eytzpef_surf_faster_fsst_bitweaving_cpu)
+
     # CPU-only: Wave-152-B AQL-2 Turbo Spin (NEFON_B4_AQL2_TURBO_SPIN_US, 0-yield fast-step proof) + w124 Zero-Exec
     # graph_entry + Op 20 Diff-Cache-KV host-side IPC client round-trip against an in-memory SHM mock sidecar.
     add_executable(test_w152_b_aql2_turbo_and_op20_client_cpu tests/test_w152_b_aql2_turbo_and_op20_client_cpu.cpp)

@@ -2672,6 +2672,17 @@ inline const std::vector<Spec>& registry() {
                         "Wave-153-D (N113-Z48): opt-in Homa-style receiver-driven SRPT RPC scheduler with unscheduled bytes and starvation-preventing aging floor (default 0 = OFF)"),
         detail::mk_bool("NEFON_IPC_BIP_BUFFER_16M", "0",
                         "Wave-153-D (N114-Z52): opt-in 16 MiB Simon Cooke Bipartite Buffer zero-wrap-memcpy contiguous IPC/DMA ring buffer (default 0 = OFF)"),
+        // ---- Wave-154-D (CONTRACT_53 / N114-B144): Eytzinger+PEF+WM, SuRF, FASTER HybridLog+CPR, FSST, BitWeaving (default OFF) ----
+        detail::mk_bool("NEFON_INDEX_EYTZINGER_PEF_WM", "0",
+                        "Wave-154-D (H293-1): opt-in 1-indexed branchless EytzingerBfsIndex + PartitionedEliasFanoCodec + WaveletMatrix512 (sigma=512) MoE/DSA indexing pack (default 0 = OFF)"),
+        detail::mk_bool("NEFON_PREFIX_SURF_RANGE_FILTER", "0",
+                        "Wave-154-D (Z57-1): opt-in LOUDS-Sparse SuRF range filter (Base/Hash8/Real8) with FN=0 guarantee for prefix/KV lookup & range pruning (default 0 = OFF)"),
+        detail::mk_bool("NEFON_KV_FASTER_HYBRIDLOG_CPR", "0",
+                        "Wave-154-D (Z57-2): opt-in FASTER-style 3-region HybridLog with in-place mutable updates and fuzzy CPR checkpoint FSM (default 0 = OFF)"),
+        detail::mk_bool("NEFON_KV_FSST_RANDOM_CODEC", "0",
+                        "Wave-154-D (Z58-1): opt-in FSST Fast Static Symbol Table (<=255 1..8-B symbols, escape 0xFF) O(1) random-access metadata key codec (default 0 = OFF)"),
+        detail::mk_bool("NEFON_DSA_BITWEAVING_SWAR", "0",
+                        "Wave-154-D (Z58-2): opt-in BitWeaving/H delimiter-bit SWAR (zero inter-slot carry) + BitWeaving/V MSB early-prune column scanner for k in {4,8,12} (default 0 = OFF)"),
     };
     return reg;
 }
