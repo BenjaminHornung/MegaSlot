@@ -7,7 +7,8 @@
 // Runtime opt-in: NEFON_SPECSPLICE_K12=1 (default "0"), NEFON_SPECSPLICE_MAX_K in [5..15] (default "12").
 //
 // Guarantees:
-//   - Bounded O(1) lookup per decode step over trailing n-gram anchors n in {4, 5, 6}.
+//   - Bounded O(1) lookup per decode step over trailing n-gram anchors; K12 defaults to {4, 5, 6},
+//     while the B4 turbo can opt into 2/3-token anchors through its explicit config.
 //   - Exact token-for-token equality verification on anchors before proposing any continuation.
 //   - Strict fail-closed guards: OFF, grammar/Spec-Pack, return_logprobs, batch_slab_mode,
 //     deepconf_active, in_guest_mode, persistent_enabled, force_tool_active, or max_verify_m < K+1.
@@ -202,9 +203,9 @@ inline SpecSpliceGateResult evaluate_specsplice_gate(const SpecSpliceGateInput& 
     return out;
 }
 
-// Bounded O(1) 4-gram hash-indexed suffix anchor table over prompt + generated history.
-// Stores the 2 most recent end positions per 4-gram bucket (512 KiB flat vector, 0 per-step allocs).
-// Supports exact anchor verification for n in {4, 5, 6}, longest match winning.
+// Bounded O(1) n-gram hash-indexed suffix anchor table over prompt + generated history.
+// Stores the 2 most recent end positions per 2/3/4-gram bucket (3 * 512 KiB host RAM,
+// 0 per-step allocs). Supports exact anchor verification for n in [2..6].
 class BoundedSuffixAnchorTable {
 public:
     struct Slot2 {
@@ -212,16 +213,21 @@ public:
         int32_t p1 = kEmptyPos;  // second most recent end index
     };
 
-    BoundedSuffixAnchorTable() : table_(kTableBuckets) {}
+    BoundedSuffixAnchorTable()
+        : table_(kTableBuckets), table2_(kTableBuckets), table3_(kTableBuckets) {}
 
     void reset() noexcept {
         std::fill(table_.begin(), table_.end(), Slot2{});
+        std::fill(table2_.begin(), table2_.end(), Slot2{});
+        std::fill(table3_.begin(), table3_.end(), Slot2{});
         indexed_len_ = 0;
         last_prefix_len_ = 0;
+        last_end_tok_ = 0;
     }
 
     size_t memory_bytes() const noexcept {
-        return sizeof(*this) + table_.capacity() * sizeof(Slot2);
+        return sizeof(*this) +
+               (table_.capacity() + table2_.capacity() + table3_.capacity()) * sizeof(Slot2);
     }
 
     size_t indexed_len() const noexcept { return indexed_len_; }
@@ -235,32 +241,52 @@ public:
         h *= 0xBF58476D1CE4E5B9ULL;
         return static_cast<uint32_t>(h ^ (h >> 27)) & kTableMask;
     }
+    static inline uint32_t hash3(int64_t a, int64_t b, int64_t c) noexcept {
+        return hash4(a, b, c, 0);
+    }
+    static inline uint32_t hash2(int64_t a, int64_t b) noexcept {
+        return hash4(a, b, 0, 0);
+    }
 
     void sync(const int64_t* history, size_t n) noexcept {
-        if (!history || n < static_cast<size_t>(kAnchorMinN)) {
+        if (!history || n < 2) {
             if (n < indexed_len_) reset();
             return;
         }
         // Handle rollback/truncation or prefix replacement cleanly.
-        if (n < indexed_len_) {
-            reset();
-        }
-        // Guard against completely replaced buffer of >= length using a tiny 4-token anchor check.
-        if (indexed_len_ >= static_cast<size_t>(kAnchorMinN) && last_prefix_len_ > 0) {
+        if (n < indexed_len_) reset();
+        if (indexed_len_ >= 2 && last_prefix_len_ > 0) {
             const size_t chk = last_prefix_len_ - 1u;
-            if (chk >= n || history[chk] != last_end_tok_) {
-                reset();
-            }
+            if (chk >= n || history[chk] != last_end_tok_) reset();
         }
-        const size_t start = (indexed_len_ >= static_cast<size_t>(kAnchorMinN))
-            ? indexed_len_
-            : static_cast<size_t>(kAnchorMinN - 1);
+        // Index every new end position for all three supported n-gram widths.
+        // The first position is 1 for a 2-gram, 2 for a 3-gram, and 3 for a
+        // 4-gram; positions before those are not valid end positions.
+        const size_t start = (indexed_len_ >= 2) ? indexed_len_ : 1u;
         for (size_t i = start; i < n; ++i) {
-            const uint32_t h = hash4(history[i - 3], history[i - 2], history[i - 1], history[i]);
-            Slot2& s = table_[h];
-            if (s.p0 != static_cast<int32_t>(i)) {
-                s.p1 = s.p0;
-                s.p0 = static_cast<int32_t>(i);
+            if (i >= 1) {
+                const uint32_t h = hash2(history[i - 1], history[i]);
+                Slot2& s = table2_[h];
+                if (s.p0 != static_cast<int32_t>(i)) {
+                    s.p1 = s.p0;
+                    s.p0 = static_cast<int32_t>(i);
+                }
+            }
+            if (i >= 2) {
+                const uint32_t h = hash3(history[i - 2], history[i - 1], history[i]);
+                Slot2& s = table3_[h];
+                if (s.p0 != static_cast<int32_t>(i)) {
+                    s.p1 = s.p0;
+                    s.p0 = static_cast<int32_t>(i);
+                }
+            }
+            if (i >= 3) {
+                const uint32_t h = hash4(history[i - 3], history[i - 2], history[i - 1], history[i]);
+                Slot2& s = table_[h];
+                if (s.p0 != static_cast<int32_t>(i)) {
+                    s.p1 = s.p0;
+                    s.p0 = static_cast<int32_t>(i);
+                }
             }
         }
         indexed_len_ = n;
@@ -272,8 +298,9 @@ public:
         sync(history.data(), history.size());
     }
 
-    // Bounded O(1) lookup for the longest exact n-gram anchor match (n in [min_anchor_n..max_anchor_n],
-    // subset of [4..6]) strictly prior to history_len - 1, returning up to max_k continuation tokens.
+    // Bounded O(1) lookup for the longest exact n-gram anchor match (n in
+    // [min_anchor_n..max_anchor_n], subset of [2..6]) strictly prior to
+    // history_len - 1, returning up to max_k continuation tokens.
     int query_longest_continuation(
         const int64_t* history,
         size_t hist_len,
@@ -287,19 +314,22 @@ public:
         if (out_anchor_len) *out_anchor_len = 0;
         if (out_match_end_pos) *out_match_end_pos = kEmptyPos;
         if (!history || !out_draft || max_k <= 0) return 0;
-        const int lo_n = std::clamp(min_anchor_n, kAnchorMinN, kAnchorMaxN);
+        const int lo_n = std::clamp(min_anchor_n, 2, kAnchorMaxN);
         const int hi_n = std::clamp(max_anchor_n, lo_n, kAnchorMaxN);
         if (hist_len < static_cast<size_t>(lo_n)) return 0;
 
         const size_t tail = hist_len - 1u;
-        const uint32_t h = hash4(history[tail - 3], history[tail - 2], history[tail - 1], history[tail]);
-        const Slot2 slot = table_[h];
+        const uint32_t h = lo_n == 2
+            ? hash2(history[tail - 1], history[tail])
+            : lo_n == 3
+            ? hash3(history[tail - 2], history[tail - 1], history[tail])
+            : hash4(history[tail - 3], history[tail - 2], history[tail - 1], history[tail]);
+        const Slot2 slot = lo_n == 2 ? table2_[h] : lo_n == 3 ? table3_[h] : table_[h];
         const int32_t cands[2] = {slot.p0, slot.p1};
 
         int best_anchor = 0;
         int best_len = 0;
         int32_t best_pos = kEmptyPos;
-
         for (int ci = 0; ci < 2; ++ci) {
             const int32_t p = cands[ci];
             if (p < lo_n - 1) continue;
@@ -337,7 +367,9 @@ public:
     }
 
 private:
-    std::vector<Slot2> table_;
+    std::vector<Slot2> table_;   // 4-gram table (legacy default)
+    std::vector<Slot2> table2_;  // 2-gram table for min_anchor=2
+    std::vector<Slot2> table3_;  // 3-gram table for min_anchor=3
     size_t indexed_len_ = 0;
     size_t last_prefix_len_ = 0;
     int64_t last_end_tok_ = 0;

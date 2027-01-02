@@ -13,6 +13,7 @@
 #include "wide_res_fp24.cuh"
 #include "nemochonk_w125_b_specdepth_kvstash.hpp" // Wave-125-B: B4PktLayout / B4HardRows (pure C++20)
 #include "nemochonk_w128_b_pkt_sampler.hpp"       // Wave-128B: B4RowSampleParam (pure C++20)
+#include "nemochonk_w134_c_zero_sync_draft_verify.hpp" // Wave-134-C: zero-sync draft->verify packet pack (pure C++20)
 
 // Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
 #ifndef MEGA_EARLY_EXIT_IF_STOPPED
@@ -205,6 +206,29 @@ void launch_batch_compute_accept_counts(
     int B,
     cudaStream_t stream,
     const int32_t* d_slot_stop_toks = nullptr);
+
+// Wave-134-C (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY): raw view into BatchDecodePacket's draft rows.
+// Pointers are supplied by the engine as direct member addresses of the device BatchDecodePacket;
+// the kernel only touches these five arrays.
+struct W134cVerifyPktView {
+    int32_t* token_ids = nullptr;            // [MAX_BATCH_SPEC_M]
+    int32_t* verify_draft_ids = nullptr;     // [MAX_BATCH_SPEC_M]
+    const int32_t* row_off = nullptr;        // [MAX_BATCH_SLOTS]
+    int32_t* slot_dk = nullptr;              // [MAX_BATCH_SLOTS] in: host K (or 0 = masked); out: dk_eff
+    const int32_t* slot_ids = nullptr;       // [MAX_BATCH_SLOTS]
+};
+
+// Patches the fixed-layout verify packet's draft rows straight from the device draft ctrl
+// (no host round trip). One block of 32 threads, one thread per slot. Launch AFTER the packet
+// H2D and BEFORE the first verify kernel that reads token_ids (stream-ordered on `stream`).
+// Throws std::invalid_argument on null pointers / B or K out of range. Never captured in a graph.
+void launch_w134c_pack_verify_draft_pkt(
+    BatchMtpDraftCtrl* d_ctrl,
+    const W134cVerifyPktView& pkt,
+    int B,
+    int K,
+    int vocab,
+    cudaStream_t stream);
 
 // ============================================================================
 // NemoChonk (Mistral-5) Kernel & CPU Reference Declarations

@@ -75,6 +75,15 @@ struct B4PerSlotInput {
     float h_easy_nats = 0.20f;
     bool allow_with_persistent = false;
     float h_easy_persistent_nats = -1.0f;          // < 0 => h_easy_nats (never looser: clamped <= h_easy)
+    // Wave-134-D (default OFF / bit-identical legacy when zeroed):
+    // NoDraft EMA rescue: when a slot has no fresh draft prob but its recent EMA entropy is easy,
+    // classify as Easy instead of fail-closed Hard. EMA is tracked/reset by the engine.
+    bool nodraft_ema_rescue = false;
+    const float* slot_ema_h = nullptr;             // [max_slots] EMA of H_min(p0), nats
+    const bool* slot_ema_valid = nullptr;           // [max_slots]
+    // Schmitt-trigger hysteresis band (nats) on h_easy. 0.0 => legacy exact threshold.
+    float hysteresis_nats = 0.0f;
+    const uint8_t* prev_easy = nullptr;             // [max_slots] 1 = previous step classified Easy
 };
 
 struct B4PerSlotPlan {
@@ -99,9 +108,14 @@ struct B4PerSlotPlan {
     float h_min[kMaxSlots] = {};
     int rows[kMaxSlots] = {};
     int32_t hard_row_map[kMaxRows] = {};  // [rows_hard] original flat row index of compacted row i
+    // Wave-134-D telemetry (default 0; bit-identical legacy when features OFF):
+    int nodraft_ema_rescued_slots = 0;    // NoDraft slots classified Easy by EMA rescue
+    int hysteresis_holds = 0;              // slots kept Easy by hysteresis band (would be Hard at base h_easy)
+    uint8_t easy_out[kMaxSlots] = {};      // 1 if slot ended Easy (next-step hysteresis state; indexed by slot b)
 };
 
 // Pure per-slot classifier (no M / row bookkeeping). `slot_stop_tok` may be null.
+// Wave-134-D: optional NoDraft EMA rescue + hysteresis band (both default OFF / bit-identical legacy).
 inline void classify_b4_specdepth_slot(
     int slot, int dk, bool persistent, const B4PerSlotInput& in, float h_pers,
     B4SlotDepth& depth, B4SlotReason& reason, float& h_min) noexcept
@@ -116,12 +130,31 @@ inline void classify_b4_specdepth_slot(
     if (persistent) {
         if (!in.allow_with_persistent) { reason = B4SlotReason::PersistentSlot; return; }
     }
-    if (dk <= 0 || !in.last_draft_prob_valid[slot]) { reason = B4SlotReason::NoDraft; return; }
+    // Wave-134-D hysteresis: when previously Easy, keep Easy up to h_easy + hysteresis (Schmitt trigger).
+    const float hyst = (std::isfinite(in.hysteresis_nats) && in.hysteresis_nats > 0.0f)
+        ? std::min(in.hysteresis_nats, 0.25f) : 0.0f;
+    const bool was_easy = (hyst > 0.0f && in.prev_easy && slot >= 0 && slot < in.max_slots &&
+                           in.prev_easy[slot] != 0u);
+    const float base_thr = (persistent ? h_pers : in.h_easy_nats);
+    const float thr = base_thr + (was_easy ? hyst : 0.0f);
+
+    if (dk <= 0 || !in.last_draft_prob_valid[slot]) {
+        // Wave-134-D: NoDraft EMA rescue (fail-closed). Only rescues NoDraft (not InvalidProb).
+        if (in.nodraft_ema_rescue && in.slot_ema_valid && in.slot_ema_h &&
+            in.slot_ema_valid[slot]) {
+            const float ema_h = in.slot_ema_h[slot];
+            if (std::isfinite(ema_h) && ema_h >= 0.0f && ema_h <= thr) {
+                h_min = ema_h;
+                depth = B4SlotDepth::Easy; reason = B4SlotReason::Easy; return; // EMA-rescued NoDraft
+            }
+        }
+        reason = B4SlotReason::NoDraft; return;
+    }
     const float p0 = in.last_draft_prob[slot];
     if (!std::isfinite(p0) || p0 <= 0.0f) { reason = B4SlotReason::InvalidProb; return; }
     const float clamped = std::clamp(p0, 1e-7f, 1.0f);
     h_min = -std::log(clamped);
-    if (h_min > (persistent ? h_pers : in.h_easy_nats)) { reason = B4SlotReason::HardSlot; return; }
+    if (h_min > thr) { reason = B4SlotReason::HardSlot; return; }
     depth = B4SlotDepth::Easy; reason = B4SlotReason::Easy;
 }
 
@@ -138,11 +171,28 @@ inline void classify_b4_specdepth_slot(
         ? std::min(in.h_easy_persistent_nats, in.h_easy_nats) : in.h_easy_nats;
     out.rows_total = in.M;
     int map_n = 0;
+    const float hyst = (std::isfinite(in.hysteresis_nats) && in.hysteresis_nats > 0.0f)
+        ? std::min(in.hysteresis_nats, 0.25f) : 0.0f;
     for (int b = 0; b < in.B; ++b) {
         const int slot = in.slot_ids[b];
         const bool persistent = in.slot_stop_tok && in.slot_stop_tok[b] >= 0;
         B4SlotDepth depth; B4SlotReason reason; float h_min;
         classify_b4_specdepth_slot(slot, in.slot_dk[b], persistent, in, h_pers, depth, reason, h_min);
+        // Wave-134-D telemetry: detect EMA-rescued NoDraft and hysteresis holds.
+        const bool raw_nodraft = (slot >= 0 && slot < in.max_slots &&
+                                  (in.slot_dk[b] <= 0 || !in.last_draft_prob_valid[slot]) &&
+                                  !(in.slot_v4_skip && in.slot_v4_skip[slot]) &&
+                                  !(persistent && !in.allow_with_persistent));
+        const bool ema_rescued = raw_nodraft && in.nodraft_ema_rescue &&
+                                 depth == B4SlotDepth::Easy && reason == B4SlotReason::Easy;
+        if (ema_rescued) ++out.nodraft_ema_rescued_slots;
+        if (hyst > 0.0f && depth == B4SlotDepth::Easy && reason == B4SlotReason::Easy && !ema_rescued) {
+            const bool was_easy = (in.prev_easy && slot >= 0 && slot < in.max_slots && in.prev_easy[slot] != 0u);
+            const float base_thr = (persistent ? h_pers : in.h_easy_nats);
+            if (was_easy && std::isfinite(h_min) && h_min > base_thr && h_min <= base_thr + hyst) {
+                ++out.hysteresis_holds;
+            }
+        }
         // Rows of slot b: 1 (base) + ORIGINAL dk, bounded by the next slot's start / M.
         int rows = 1 + std::max(0, in.slot_dk[b]);
         if (in.slot_dk[b] <= 0) rows = 1;
@@ -151,6 +201,7 @@ inline void classify_b4_specdepth_slot(
         if (ro < 0 || ro >= in.M) { out = B4PerSlotPlan{}; return false; }
         rows = std::min(rows, std::max(0, next - ro));
         out.depth[b] = depth; out.reason[b] = reason; out.h_min[b] = h_min; out.rows[b] = rows;
+        out.easy_out[b] = (depth == B4SlotDepth::Easy) ? 1u : 0u;
         if (reason == B4SlotReason::NoDraft || reason == B4SlotReason::InvalidProb) ++out.nodraft_slots;
         if (reason != B4SlotReason::Skipped && reason != B4SlotReason::InvalidInput) ++out.evaluated_slots;
         if (depth == B4SlotDepth::Hard) {
@@ -170,7 +221,7 @@ inline void classify_b4_specdepth_slot(
     out.all_easy = (out.rows_hard == 0) && !out.all_skipped;
     out.all_hard = (out.rows_hard == in.M);
     out.mixed = (out.rows_hard > 0 && out.rows_hard < in.M);
-    out.nodraft_rescued = out.any_nodraft && out.mixed;
+    out.nodraft_rescued = (out.any_nodraft && out.mixed) || (out.nodraft_ema_rescued_slots > 0);
     out.valid = true;
     if (!out.mixed) out.hard_mask = 0u;   // only MIXED steps key/execute a compaction
     return true;

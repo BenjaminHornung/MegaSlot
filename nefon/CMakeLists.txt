@@ -3200,6 +3200,41 @@ if(BUILD_TESTING)
         target_link_options(test_w133_e_graph_vram_collapse_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w133_e_graph_vram_collapse_cpu COMMAND test_w133_e_graph_vram_collapse_cpu)
 
+        # Wave-134-C: Zero-Sync draft->verify device packet (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF). Pure C++20
+        # shared logic (eligibility matrix, packet packing bit-exactness, TVD=0 accept parity, registry). 0% GPU.
+        add_executable(test_w134_c_zero_sync_draft_verify_cpu tests/test_w134_c_zero_sync_draft_verify_cpu.cpp)
+        target_include_directories(test_w134_c_zero_sync_draft_verify_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w134_c_zero_sync_draft_verify_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w134_c_zero_sync_draft_verify_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w134_c_zero_sync_draft_verify_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w134_c_zero_sync_draft_verify_cpu COMMAND test_w134_c_zero_sync_draft_verify_cpu)
+
+        # Wave-134-E: 3-Way Zero-VRAM Draft Fusion (SpecSplice -> CPU SymbolTrie -> FastMTP, M <= 12) +
+        # DSA DeadSpan mask + Calibrated DSA adaptive-K CPU regression (header-only, 0 external deps, 0% GPU).
+        add_executable(test_w134_e_threeway_draft_fusion_cpu tests/test_w134_e_threeway_draft_fusion_cpu.cpp)
+        target_include_directories(test_w134_e_threeway_draft_fusion_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w134_e_threeway_draft_fusion_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w134_e_threeway_draft_fusion_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w134_e_threeway_draft_fusion_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w134_e_threeway_draft_fusion_cpu COMMAND test_w134_e_threeway_draft_fusion_cpu)
+
+        # Wave-134-B (CONTRACT_09): JCGA-EXL3 dual-guarded verifier + B4-ZeroWeight-Think branch controller.
+        add_executable(test_w134_b_jcga_and_b4_think_cpu tests/test_w134_b_jcga_and_b4_think_cpu.cpp)
+        target_include_directories(test_w134_b_jcga_and_b4_think_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w134_b_jcga_and_b4_think_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w134_b_jcga_and_b4_think_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w134_b_jcga_and_b4_think_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w134_b_jcga_and_b4_think_cpu COMMAND test_w134_b_jcga_and_b4_think_cpu)
+
         add_executable(test_w132_b_b4_specsplice_k4_cpu tests/test_w132_b_b4_specsplice_k4_cpu.cpp)
         target_include_directories(test_w132_b_b4_specsplice_k4_cpu PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
@@ -3215,6 +3250,22 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w132_b_b4_specsplice_k4_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w132_b_b4_specsplice_k4_cpu COMMAND test_w132_b_b4_specsplice_k4_cpu)
+
+        add_executable(test_w134_a_b4_specsplice_turbo_cpu tests/test_w134_a_b4_specsplice_turbo_cpu.cpp)
+        target_include_directories(test_w134_a_b4_specsplice_turbo_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        if(NEFON_USE_HIP)
+            target_include_directories(test_w134_a_b4_specsplice_turbo_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+            target_compile_definitions(test_w134_a_b4_specsplice_turbo_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+            target_link_libraries(test_w134_a_b4_specsplice_turbo_cpu PRIVATE hip::host Threads::Threads)
+        else()
+            target_link_libraries(test_w134_a_b4_specsplice_turbo_cpu PRIVATE CUDA::cudart Threads::Threads)
+        endif()
+        target_compile_features(test_w134_a_b4_specsplice_turbo_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w134_a_b4_specsplice_turbo_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w134_a_b4_specsplice_turbo_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w134_a_b4_specsplice_turbo_cpu COMMAND test_w134_a_b4_specsplice_turbo_cpu)
         add_test(NAME test_w132_b_runner_off COMMAND test_w86_b4_batch_turbo_cpu off)
         set_tests_properties(test_w132_b_runner_off PROPERTIES ENVIRONMENT "NEFON_B4_SPECSPLICE_K4=0")
         add_test(NAME test_w132_b_runner_on COMMAND test_w86_b4_batch_turbo_cpu on)
@@ -3233,6 +3284,20 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w133_d_pca16_lmhead_selfcost_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w133_d_pca16_lmhead_selfcost_cpu COMMAND test_w133_d_pca16_lmhead_selfcost_cpu)
+
+        add_executable(test_w134_d_v4_lockin_selfcost_cpu tests/test_w134_d_v4_lockin_selfcost_cpu.cpp)
+        target_include_directories(test_w134_d_v4_lockin_selfcost_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        if(NEFON_USE_HIP)
+            target_include_directories(test_w134_d_v4_lockin_selfcost_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+            target_compile_definitions(test_w134_d_v4_lockin_selfcost_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+        endif()
+        target_compile_features(test_w134_d_v4_lockin_selfcost_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w134_d_v4_lockin_selfcost_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w134_d_v4_lockin_selfcost_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w134_d_v4_lockin_selfcost_cpu COMMAND test_w134_d_v4_lockin_selfcost_cpu)
 
         add_executable(test_w131_b_graphcap_solo_starvation_cpu
             tests/test_w131_b_graphcap_solo_starvation_cpu.cpp)

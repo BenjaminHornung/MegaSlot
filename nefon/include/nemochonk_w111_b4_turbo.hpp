@@ -127,6 +127,25 @@ inline float b4_specdepth_h_easy_persistent_nats(float h_easy) noexcept {
         hf::env::get("NEFON_B4_SPECDEPTH_H_EASY_PERSISTENT"), h_easy);
 }
 
+// Wave-134-D (default OFF): NoDraft EMA rescue — when a slot has NoDraft but its recent draft
+// entropy EMA is easy, classify as Easy instead of fail-closed Hard.
+inline bool b4_specdepth_nodraft_ema_enabled() noexcept {
+    static const bool enabled = parse_env_bool_default("NEFON_B4_SPECDEPTH_NODRAFT_EMA", false);
+    return enabled;
+}
+inline constexpr float kB4SpecDepthNoDraftEmaAlpha = 0.35f; // fixed, auditable
+
+// Wave-134-D (default 0.0 OFF): Schmitt-trigger hysteresis band on h_easy (nats).
+// When previously Easy, stay Easy up to h_easy + hysteresis. Range [0.0, 0.25].
+[[nodiscard]] inline float b4_specdepth_hysteresis_nats() noexcept {
+    const char* s = hf::env::get("NEFON_B4_SPECDEPTH_HYSTERESIS");
+    if (!s || !*s) return 0.0f;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    if (end == s || !std::isfinite(v) || v <= 0.0f) return 0.0f;
+    return std::clamp(v, 0.0f, 0.25f);
+}
+
 [[nodiscard]] constexpr int b4_exl3_splitk_max_m(int exl3_max_decode_m, bool m16_enabled) noexcept {
     if (!m16_enabled) return (exl3_max_decode_m < 8) ? exl3_max_decode_m : 8;
     return (exl3_max_decode_m < kB4TurboMaxM) ? exl3_max_decode_m : kB4TurboMaxM;
@@ -320,6 +339,12 @@ struct B4SpecDepthStepInput {
     bool allow_with_persistent = false;
     // Wave-115 P1: threshold for persistent slots when allow_with_persistent (< 0 => h_easy_nats).
     float h_easy_persistent_nats = -1.0f;
+    // Wave-134-D (default OFF): NoDraft EMA rescue + hysteresis (bit-identical when zeroed).
+    bool nodraft_ema_rescue = false;
+    const float* slot_ema_h = nullptr;        // [max_slots]
+    const bool* slot_ema_valid = nullptr;      // [max_slots]
+    float hysteresis_nats = 0.0f;
+    const uint8_t* prev_easy = nullptr;        // [max_slots]
 };
 
 // Wave-115 P1: exact fail-closed reason of a B=4 SpecDepth step (telemetry precedence order).
@@ -371,6 +396,9 @@ inline B4SpecDepthDecision resolve_b4_specdepth_step(const B4SpecDepthStepInput&
     const float h_pers = (std::isfinite(in.h_easy_persistent_nats) && in.h_easy_persistent_nats >= 0.0f)
         ? std::min(in.h_easy_persistent_nats, in.h_easy_nats)
         : in.h_easy_nats;
+    // Wave-134-D: hysteresis (default OFF).
+    const float hyst = (std::isfinite(in.hysteresis_nats) && in.hysteresis_nats > 0.0f)
+        ? std::min(in.hysteresis_nats, 0.25f) : 0.0f;
 
     float worst_h = 0.0f;
     int eval_cnt = 0;
@@ -390,7 +418,19 @@ inline B4SpecDepthDecision resolve_b4_specdepth_step(const B4SpecDepthStepInput&
                 return out;  // keep persistent verification slots at full V4 precision
             }
         }
+        const bool was_easy = (hyst > 0.0f && in.prev_easy && in.prev_easy[slot] != 0u);
+        const float base_thr = (persistent ? h_pers : in.h_easy_nats);
+        const float thr = base_thr + (was_easy ? hyst : 0.0f);
         if (in.slot_dk[b] <= 0 || !in.last_draft_prob_valid[slot]) {
+            // Wave-134-D: NoDraft EMA rescue (fail-closed).
+            if (in.nodraft_ema_rescue && in.slot_ema_valid && in.slot_ema_h && in.slot_ema_valid[slot]) {
+                const float ema_h = in.slot_ema_h[slot];
+                if (std::isfinite(ema_h) && ema_h >= 0.0f && ema_h <= thr) {
+                    if (ema_h > worst_h) worst_h = ema_h;
+                    ++eval_cnt;
+                    continue; // rescued NoDraft -> treat as Easy
+                }
+            }
             out.reject = B4SpecDepthReject::NoDraft;
             out.max_slot_h_min = worst_h;
             out.evaluated_slots = eval_cnt;
@@ -407,7 +447,7 @@ inline B4SpecDepthDecision resolve_b4_specdepth_step(const B4SpecDepthStepInput&
         const float h_min = -std::log(clamped);
         if (h_min > worst_h) worst_h = h_min;
         ++eval_cnt;
-        if (h_min > (persistent ? h_pers : in.h_easy_nats)) {
+        if (h_min > thr) {
             out.reject = B4SpecDepthReject::HardSlot;
             out.max_slot_h_min = worst_h;
             out.evaluated_slots = eval_cnt;

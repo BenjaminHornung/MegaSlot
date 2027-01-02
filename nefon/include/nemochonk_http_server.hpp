@@ -23,6 +23,7 @@
 #include "nemochonk_specdepth_policy.hpp"  // Wave-92 Part A: Entropy-Coupled-SpecDepth (#7)
 #include "nemochonk_dual_knob_allocator.hpp"  // Wave-95 Part B: Dual-Knob Compute Allocator (AB)
 #include "nemochonk_specsplice_k12.hpp"       // Wave-97: SpecSplice-K12 (K in [4..15], default OFF)
+#include "nemochonk_w134_e_threeway_draft_fusion.hpp" // Wave-134-E: 3-Way Zero-VRAM Draft Fusion (default OFF)
 #include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree
 #include "nemochonk_idle_gap_scheduler.hpp"   // Wave-98 T3: opt-in preemptible tool-call idle-gap scheduler
 #include "nemochonk_perf_audit.hpp"           // Wave-98 T3: silent-fallback conflict checker & audit header
@@ -50,12 +51,14 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <utility>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -9190,28 +9193,67 @@ inline bool enabled() noexcept {
 }
 inline std::atomic<uint64_t> steps{}, slots{}, skipped{}, drafted{}, accepted{};
 
+// Wave-134-A: all three knobs default to the W132-B behavior.  The integer
+// parser is strict about trailing garbage and clamps to the registry ranges.
+inline int parse_b4_splice_int_env(const char* raw, int def, int lo, int hi) noexcept {
+    if (!raw || !raw[0]) return def;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || (end && *end != '\0')) return def;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return static_cast<int>(v);
+}
+
+struct Config {
+    int min_anchor = 4;
+    int prompt_window = 16384;
+    bool allow_k1 = false;
+
+    static Config from_env() noexcept {
+        Config c;
+        c.min_anchor = parse_b4_splice_int_env(
+            hf::env::get("NEFON_B4_SPECSPLICE_MIN_ANCHOR"), 4, 2, 6);
+        c.prompt_window = parse_b4_splice_int_env(
+            hf::env::get("NEFON_B4_SPECSPLICE_PROMPT_WINDOW"), 16384, 4096, 131072);
+        c.allow_k1 = batch_unlock::parse_bool_flag(
+            hf::env::get("NEFON_B4_SPECSPLICE_ALLOW_K1"), false);
+        return c;
+    }
+};
+
 struct History {
     specsplice_k12::BoundedSuffixAnchorTable index;
     std::vector<int64_t> ids;
-    History(const std::vector<int64_t>& prompt, int max_new) {
-        const size_t n = std::min<size_t>(16384, prompt.size());
-        ids.reserve(std::min<size_t>(192 * 1024, n + max_new));
+    Config config;
+
+    History(const std::vector<int64_t>& prompt, int max_new,
+            Config cfg = Config::from_env())
+        : config(cfg) {
+        const size_t window = static_cast<size_t>(
+            std::clamp(config.prompt_window, 4096, 131072));
+        const size_t n = std::min(window, prompt.size());
+        ids.reserve(std::min<size_t>(262144, n + static_cast<size_t>(max_new)));
         ids.assign(prompt.end() - n, prompt.end());
         index.sync(ids);
     }
+
     void append(int64_t tok) {
         if (ids.size() == ids.capacity()) return;
         ids.push_back(tok);
         index.sync(ids);
     }
+
     template<class Stop>
     int lookup(int limit, int64_t open, int64_t close, int64_t eos, Stop stop, int64_t* out) const {
         // Fail closed on exceptionally long generations rather than querying a stale tail.
         if (limit < 1 || ids.size() == ids.capacity()) return 0;
         int32_t buf[4]{};
-        const int n = index.query_longest_continuation(ids.data(), ids.size(), 4, 6, std::min(limit, 4), buf);
+        const int n = index.query_longest_continuation(
+            ids.data(), ids.size(), config.min_anchor, specsplice_k12::kAnchorMaxN,
+            std::min(limit, 4), buf);
         const int k = apply_speculative_phase_barrier(buf, n, open, close, eos, stop);
-        if (k < 2) return 0;
+        if (k < (config.allow_k1 ? 1 : 2)) return 0;
         std::copy_n(buf, k, out);
         return k;
     }
@@ -9220,9 +9262,20 @@ struct History {
 struct Round {
     NemoChonkEngine::BatchMtpDraftResult suffix{};
     bool skip = false;
+    Config config;
+
+    Round() : config(Config::from_env()) {}
+    explicit Round(Config cfg) : config(cfg) {}
 
     template<class Draft>
-    NemoChonkEngine::BatchMtpDraftResult select(int B, int budget, bool keep_shape, Draft mtp) {
+    NemoChonkEngine::BatchMtpDraftResult select(
+        int B, int budget, bool keep_shape, Draft mtp) {
+        return select(B, budget, keep_shape, std::move(mtp), config);
+    }
+
+    template<class Draft>
+    NemoChonkEngine::BatchMtpDraftResult select(
+        int B, int budget, bool keep_shape, Draft mtp, Config cfg) {
         skip = !keep_shape && budget >= 2 * B;
         for (int b = 0; b < B; ++b) skip = skip && suffix.draft_k[b] >= 2;
         auto result = skip ? NemoChonkEngine::BatchMtpDraftResult{} : mtp();
@@ -9232,7 +9285,11 @@ struct Round {
             const int old = skip ? 2 : result.draft_k[b];
             int& k = suffix.draft_k[b];
             k = std::min(k, old + (keep_shape ? 0 : std::max(0, budget)));
-            if (k < 2 || (keep_shape && k != old) || budget < 0) {
+            // A one-token suffix is safe only when it preserves the exact M=1
+            // shape.  In particular, old==1 and k==1 must not be discarded.
+            const bool k1_ok = cfg.allow_k1 && keep_shape && k >= 1 &&
+                               (old == 1 || k == old);
+            if ((k < (k1_ok ? 1 : 2)) || (keep_shape && k != old) || budget < 0) {
                 k = 0;
                 continue;
             }
@@ -11063,6 +11120,7 @@ private:
         bool bmtp_live = false;
         int64_t pending_input = 0;
         std::unique_ptr<b4_splice::History> splice;
+        std::unique_ptr<w134e::CpuSymbolSchemaTrieDrafter> symbol_trie; // W134-E: Stage-2 CPU SymbolTrie (0 B VRAM)
         int emitted = 0;
         int max_new = 0;
         bool greedy = true;
@@ -11597,7 +11655,15 @@ private:
             }
             s->req = std::move(job.req);
             if (b4_splice::enabled() && opt_.b4_studio_turbo && backend_bmtp_max_k() >= 2)
-                s->splice = std::make_unique<b4_splice::History>(s->req.prompt, s->max_new);
+                s->splice = std::make_unique<b4_splice::History>(
+                s->req.prompt, s->max_new, b4_splice::Config::from_env());
+            // W134-E (default OFF): build the CPU SymbolTrie drafter alongside the SpecSplice history
+            // (one-time < 3 ms CPU index of the prompt tail; updated on every committed token).
+            if (w134e::threeway_fusion_enabled() && opt_.b4_studio_turbo && backend_bmtp_max_k() >= 1) {
+                s->symbol_trie = std::make_unique<w134e::CpuSymbolSchemaTrieDrafter>();
+                const size_t n_toks = std::min<size_t>(16384, s->req.prompt.size());
+                s->symbol_trie->insert_sequence(s->req.prompt.data() + (s->req.prompt.size() - n_toks), n_toks);
+            }
             if (s->req.live_monitor && s->req.live_turn_seq > 0) {
                 s->req.live_monitor->assign_slot(s->req.live_turn_seq, slot, /*mark_prefill=*/false);
             }
@@ -12337,6 +12403,7 @@ private:
     bool push_or_queue_slot_token(int slot, ActiveSlot& s, int64_t tok,
                                   std::shared_ptr<const TokenLogprobEntry> lp = {}) {
         if (s.splice) s.splice->append(tok);
+        if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
         const int queued_now = static_cast<int>(s.pending_out_q.size()) + (s.has_deferred ? 1 : 0);
         const bool fin_after = (s.emitted + queued_now + 1 >= s.max_new);
         if (s.pending_out_q.empty() && !s.has_deferred && s.mailbox->try_push(tok, lp)) {
@@ -12951,7 +13018,8 @@ private:
                 const auto step_t0 = Clock::now();
                 NemoChonkEngine::BatchMtpDraftResult draft_res{};
                 NemoChonkEngine::BatchMtpVerifyResult v_res{};
-                b4_splice::Round splice;
+                b4_splice::Round splice(b4_splice::Config::from_env());
+                w134e::FusionStep fusion; // W134-E (default OFF): Stage-2 SymbolTrie -> FastMTP fusion ledger
                 try {
                     auto guard_close = [&](const ActiveSlot& s) {
                         const bool persistent = s.persistent_enabled && s.bmtp_live && slot_bmtp_allowed(s) &&
@@ -12965,6 +13033,7 @@ private:
                             slot_ids.data(), step_toks.data(), mtp_suffix_lens.data(),
                             /*shared_prefix_len=*/0, B, bmtp_k, slot_max_k.data());
                     };
+                    bool specdepth_keep = false;
                     if constexpr (requires { backend_.splice_engine(); }) {
                         if (b4_splice::enabled() && B <= 4) {
                             auto& eng = backend_.splice_engine();
@@ -12979,12 +13048,39 @@ private:
                                     splice.suffix.draft_ids[b]);
                             }
                             // SpecDepth consumes MTP confidence to select the target. Preserve its inputs.
-                            const bool keep = eng.b4_specdepth_enabled();
-                            draft_res = splice.select(B, eng.b4_splice_budget(B), keep, mtp);
-                            for (int b = 0; !keep && b < B; ++b)
+                            specdepth_keep = eng.b4_specdepth_enabled();
+                            draft_res = splice.select(B, eng.b4_splice_budget(B), specdepth_keep, mtp);
+                            for (int b = 0; !specdepth_keep && b < B; ++b)
                                 if (splice.suffix.draft_k[b]) eng.clear_spliced_draft_prob(dec[b]);
                         } else draft_res = mtp();
                     } else draft_res = mtp();
+                    // W134-E (default OFF): Stage-2 CPU SymbolTrie -> FastMTP fusion on the slots where
+                    // SpecSplice did NOT fire. The trie only fills the EXACT FastMTP shape (draft_k is never
+                    // changed: M <= 12 hard cliff, 0 extra HIP graph keys, b4_specdepth/W133-E compatible),
+                    // every trie token passes apply_speculative_phase_barrier and is exact-verified below.
+                    if (w134e::threeway_fusion_enabled() && B <= 4 && !draft_res.zero_sync) {
+                        fusion = w134e::fuse_step(draft_res, B, splice.suffix.draft_k,
+                            [&](int b, int old_k, int32_t* out) {
+                                const ActiveSlot& s = *active_[dec[b]];
+                                if (!s.symbol_trie || !s.force_toks.empty()) return 0;
+                                int32_t raw[w134e::kTrieMaxDraft] = {};
+                                const int k_raw = s.symbol_trie->draft_continuation_raw(raw, old_k);
+                                const int k_ok = apply_speculative_phase_barrier(raw, k_raw, s.think_open_id, s.think_close_id,
+                                    s.eos_id, [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); });
+                                for (int j = 0; j < k_ok; ++j) out[j] = raw[j];
+                                return k_ok;
+                            });
+                        // Mirror b4_splice: without SpecDepth the MTP confidence no longer describes the draft.
+                        if constexpr (requires(Backend& x) { x.splice_engine().clear_spliced_draft_prob(int{}); }) {
+                            if (!specdepth_keep && fusion.rows_ok) {
+                                auto& eng = backend_.splice_engine();
+                                for (int b = 0; b < B; ++b)
+                                    if (fusion.slot[b].source == w134e::DraftSource::Trie ||
+                                        fusion.slot[b].source == w134e::DraftSource::TriePlusMtp)
+                                        eng.clear_spliced_draft_prob(dec[b]);
+                            }
+                        }
+                    }
                     const bool pass_null_sp = step_plan.all_greedy && step_plan.shared_bans_ok;
                     ScopedGreedyBans ban_scope(backend_, pass_null_sp, step_plan.ban_a, step_plan.ban_b);
                     for (int b = 0; b < B; ++b) {
@@ -12994,7 +13090,11 @@ private:
                             ? static_cast<int32_t>(s.think_close_id) : -1);
                     }
                     v_res = backend_.forward_batch_verify(
-                        slot_ids.data(), step_toks.data(), draft_res.draft_ids, draft_res.draft_k,
+                        // Wave-134-C: a zero-sync draft step carries no host draft ids -> hand off via nullptr
+                        // (engine consumes the pending zero-sync slot published by draft_mtp_batch).
+                        slot_ids.data(), step_toks.data(),
+                        draft_res.zero_sync ? nullptr : draft_res.draft_ids,
+                        draft_res.zero_sync ? nullptr : draft_res.draft_k,
                         suffix_lens.data(), mtp_suffix_lens.data(),
                         /*shared_prefix_len=*/0, B,
                         pass_null_sp ? nullptr : row_sp.data(),
@@ -13037,7 +13137,8 @@ private:
                         b4_splice::drafted += k;
                         b4_splice::accepted += std::clamp(v_res.n_accepted[b], 0, k);
                     }
-                    const int dk_r = std::max(0, draft_res.draft_k[b]);
+                    if (fusion.rows_ok) w134e::record_acceptance(fusion, b, v_res.n_accepted[b]); // W134-E telemetry
+                    const int dk_r = std::max(0, draft_res.zero_sync ? v_res.draft_k[b] : draft_res.draft_k[b]); // W134-C: real n_emit from the Verify sync
                     if (slot_max_k[static_cast<size_t>(b)] > 0) {
                         const int n_acc = std::clamp(v_res.n_accepted[b], 0, dk_r);
                         w124::stats.verify(dk_r, n_acc);
@@ -13079,6 +13180,7 @@ private:
                         }
                         s.pending_input = tok;
                         if (s.splice) s.splice->append(tok);
+                        if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
                         s.just_closed_think = is_forced && tok == s.think_close_id;
                         if (!is_forced && tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         if (s.mailbox->try_push(tok, {})) {
@@ -13128,6 +13230,7 @@ private:
                         }
                         s.pending_input = tok;
                         if (s.splice) s.splice->append(tok);
+                        if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
                         if (tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         const bool prev_in_think = s.in_think;
                         const bool suppressed_close = observe_slot_think_token(s, tok, /*is_forced=*/false);
@@ -13353,6 +13456,7 @@ private:
             }
             s.pending_input = tok;
             if (s.splice) s.splice->append(tok);
+            if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
             if (!is_forced_tok && tok >= 0 && tok < V) {
                 s.pen_counts[static_cast<int32_t>(tok)] += 1;
             }

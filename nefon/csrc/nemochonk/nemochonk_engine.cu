@@ -106,6 +106,7 @@
 #include <unistd.h>
 #endif
 
+#include "nemochonk_w133_d_pca16_lmhead_selfcost.hpp"
 namespace hf {
 Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count);
 extern cublasHandle_t g_exl3_prefill_cublas;
@@ -6937,6 +6938,9 @@ void NemoChonkEngine::release() {
     b4_mtp_k3_slots_held_k2_ = 0;
     b4_mtp_sparse_batched_enabled_ = false;
     b4_mtp_sparse_batched_calls_ = 0;
+    b4_zero_sync_dv_enabled_ = false;
+    b4_zero_sync_dv_splice_on_ = false;
+    w134c_pending_ = W134cPendingZeroSync{};
     b4_mtp_sparse_batched_fallbacks_ = 0;
     kv_row_offset_ = 0;
     kv_row_cap_ = 0;
@@ -7871,6 +7875,13 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         b4_mtp_sparse_batched_enabled_ = (max_batch_slots_ > 1) && resolve_bool_env("NEFON_B4_MTP_SPARSE_BATCHED", false);
         b4_mtp_sparse_batched_calls_ = 0;
         b4_mtp_sparse_batched_fallbacks_ = 0;
+        // Wave-134-C: Zero-Sync draft->verify (default OFF = bit-identical legacy 2-sync path).
+        b4_zero_sync_dv_enabled_ = (max_batch_slots_ > 1) && resolve_bool_env(w134c::kEnvName, false);
+        b4_zero_sync_dv_splice_on_ = resolve_bool_env("NEFON_B4_SPECSPLICE_K4", false);
+        w134c_pending_ = W134cPendingZeroSync{};
+        b4_zero_sync_dv_steps_ = 0;
+        b4_zero_sync_dv_fallbacks_ = 0;
+        b4_zero_sync_dv_syncs_saved_ = 0;
         {
             const int req_bmtp_k_early = ragged_k4_ ? w127a::storage_k(max_batch_slots_) :
                 hf::nemochonk::w126a::resolve_effective_batch_mtp_req_k(
@@ -12359,6 +12370,51 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     std::fill(std::begin(b4_specdepth_reject_counts_), std::end(b4_specdepth_reject_counts_), uint64_t{0});
     std::fill(std::begin(b4_specdepth_h_hist_), std::end(b4_specdepth_h_hist_), uint64_t{0});
     b4_specdepth_persistent_steps_ = 0;
+    // Wave-134-D: NoDraft EMA rescue + per-slot hysteresis (default OFF).
+    b4_specdepth_nodraft_ema_enabled_ = hf::nemochonk::w111::b4_specdepth_nodraft_ema_enabled();
+    b4_specdepth_hysteresis_nats_ = hf::nemochonk::w111::b4_specdepth_hysteresis_nats();
+    b4_specdepth_reset_all_slot_ema_();
+    b4_specdepth_nodraft_ema_rescued_ = 0;
+    b4_specdepth_hysteresis_holds_ = 0;
+    // Wave-134-D: CONTRACT_06 Self-Cost m=3 skip (default OFF).
+    b4_v4_selfcost_m3_enabled_ = resolve_bool_env("NEFON_B4_V4_SELFCOST_M3_SKIP", false);
+    {
+        const char* tr = hf::env::get("NEFON_B4_V4_SELFCOST_TAU_RATIO");
+        float tv = 0.50f;
+        if (tr && *tr) { char* end = nullptr; const float v = std::strtof(tr, &end); if (end != tr && std::isfinite(v)) tv = v; }
+        b4_v4_selfcost_tau_ratio_ = std::clamp(tv, 0.05f, 0.95f);
+    }
+    b4_v4_selfcost_m3_checked_ = 0;
+    b4_v4_selfcost_m3_skipped_ = 0;
+    if (b4_v4_selfcost_m3_enabled_) {
+        HF_CUDA_CHECK(cudaMalloc(&d_b4_v4_selfcost_norm_, 2 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_b4_v4_selfcost_norm_, 0, 2 * sizeof(float), stream_));
+        // P3 skip buffers (96B) — shared with cert-skip; allocate if cert-skip hasn't.
+        if (d_v4_cert_mask_ == nullptr) {
+            HF_CUDA_CHECK(cudaMalloc(&d_v4_cert_mask_, 64u));
+            HF_CUDA_CHECK(cudaMemsetAsync(d_v4_cert_mask_, 1, 64u, stream_));
+            hf::any_order::RegionTable::arena().add(d_v4_cert_mask_, 64u);
+        }
+        if (d_v4_p3_skip_all_ == nullptr) {
+            HF_CUDA_CHECK(cudaMalloc(&d_v4_p3_skip_all_, 8u * sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMemsetAsync(d_v4_p3_skip_all_, 0, 8u * sizeof(int32_t), stream_));
+            hf::any_order::RegionTable::arena().add(d_v4_p3_skip_all_, 8u * sizeof(int32_t));
+        }
+    }
+    if (b4_specdepth_enabled_ && (b4_specdepth_nodraft_ema_enabled_ || b4_specdepth_hysteresis_nats_ > 0.0f)) {
+        std::fprintf(stderr,
+            "[nemochonk] Wave-134-D: B=4 SpecDepth nodraft_ema=%d(alpha=%.2f) hysteresis=%.3f (opt-in)\n",
+            b4_specdepth_nodraft_ema_enabled_ ? 1 : 0,
+            static_cast<double>(hf::nemochonk::w111::kB4SpecDepthNoDraftEmaAlpha),
+            static_cast<double>(b4_specdepth_hysteresis_nats_));
+        std::fflush(stderr);
+    }
+    if (b4_v4_selfcost_m3_enabled_) {
+        std::fprintf(stderr,
+            "[nemochonk] Wave-134-D: B=4 V4 SelfCost m=3 skip enabled (tau_ratio=%.3f, 0 lm_head, 0 extra VRAM)\n",
+            static_cast<double>(b4_v4_selfcost_tau_ratio_));
+        std::fflush(stderr);
+    }
     if (b4_specdepth_enabled_) {
         std::fprintf(stderr,
             "[nemochonk] Wave-115 P1: B=4 SpecDepth h_easy=%.3f allow_persistent=%d h_easy_persistent=%.3f\n",
@@ -19811,6 +19867,7 @@ void NemoChonkEngine::fork_batch_slots_from_live(const int32_t* slot_ids, int B)
         batch_slot_v4_skip_[dst_slot] = v4_skip_request_;
         last_batch_draft_prob_[dst_slot] = 1.0f;
         last_batch_draft_prob_valid_[dst_slot] = false;
+        b4_specdepth_reset_slot_ema_(dst_slot); // W134-D
         ragged_history_[dst_slot] = {};
         if (batch_mtp_isolated_) {
             dice_slot_valid_[dst_slot] = false;
@@ -19999,6 +20056,7 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
         if (fresh && ragged_k4_) {
             ragged_history_[slot] = {};
             last_batch_draft_prob_valid_[slot] = false;
+            b4_specdepth_reset_slot_ema_(slot); // W134-D
         }
         batch_slot_v4_skip_[slot] = false;
         batch_slot_stop_tok_[slot] = -1;
@@ -20011,6 +20069,7 @@ void NemoChonkEngine::prefill_slot_range(int slot, const int64_t* tokens, int st
             batch_slot_stop_tok_[slot] = -1;
             last_batch_draft_prob_[slot] = 1.0f;
             last_batch_draft_prob_valid_[slot] = false;
+            b4_specdepth_reset_slot_ema_(slot); // W134-D
             dice_slot_valid_[slot] = false;
             dice_slot_seed_[slot] = 0ULL;
             dice_slot_temp_[slot] = 0.0f;
@@ -20415,6 +20474,7 @@ void NemoChonkEngine::copy_slot_prefix_from(int src_slot, int dst_slot, int pref
     if (ragged_k4_) {
         ragged_history_[dst_slot] = {};
         last_batch_draft_prob_valid_[dst_slot] = false;
+        b4_specdepth_reset_slot_ema_(dst_slot); // W134-D
     }
     if (batch_mtp_isolated_) {
         batch_slot_phase_[dst_slot] = batch_slot_phase_[src_slot];
@@ -20423,6 +20483,7 @@ void NemoChonkEngine::copy_slot_prefix_from(int src_slot, int dst_slot, int pref
         batch_slot_stop_tok_[dst_slot] = -1;
         last_batch_draft_prob_[dst_slot] = 1.0f;
         last_batch_draft_prob_valid_[dst_slot] = false;
+        b4_specdepth_reset_slot_ema_(dst_slot); // W134-D
         dice_slot_valid_[dst_slot] = false;
         dice_slot_seed_[dst_slot] = 0ULL;
         dice_slot_temp_[dst_slot] = 0.0f;
@@ -21951,6 +22012,7 @@ void NemoChonkEngine::release_cg_ass_buffers() noexcept {
     cg_ass_max_union_ = -1;
     std::memset(last_batch_draft_prob_, 0, sizeof(last_batch_draft_prob_));
     std::memset(last_batch_draft_prob_valid_, 0, sizeof(last_batch_draft_prob_valid_));
+    b4_specdepth_reset_all_slot_ema_(); // W134-D
     cg_ass_masked_slots_ = 0;
     cg_ass_active_slots_ = 0;
     cg_ass_verify_rounds_ = 0;
@@ -24737,6 +24799,7 @@ void NemoChonkEngine::release_v4_nested() noexcept {
     if (d_v4_halt_base_)           { (void)cudaFree(d_v4_halt_base_); d_v4_halt_base_ = nullptr; }
     if (d_v4_any_active_)          { (void)cudaFree(d_v4_any_active_); d_v4_any_active_ = nullptr; }
     if (d_v4_early_stop_)          { (void)cudaFree(d_v4_early_stop_); d_v4_early_stop_ = nullptr; }
+    if (d_b4_v4_selfcost_norm_)    { (void)cudaFree(d_b4_v4_selfcost_norm_); d_b4_v4_selfcost_norm_ = nullptr; }
     if (d_v4_es_counters_)         { (void)cudaFree(d_v4_es_counters_); d_v4_es_counters_ = nullptr; }
     v4_step_early_stop_ = nullptr;
     active_v4_early_stop_ = nullptr;
@@ -25329,12 +25392,16 @@ void NemoChonkEngine::init_v4_nested_if_enabled() {
                 wide_res_fp24_ ? 1 : 0, k_micro, blocks_.size());
             std::fflush(stderr);
         } else {
-            HF_CUDA_CHECK(cudaMalloc(&d_v4_cert_mask_, 64u));
-            HF_CUDA_CHECK(cudaMemsetAsync(d_v4_cert_mask_, 1, 64u, stream_));
-            HF_CUDA_CHECK(cudaMalloc(&d_v4_p3_skip_all_, 8u * sizeof(int32_t)));
-            HF_CUDA_CHECK(cudaMemsetAsync(d_v4_p3_skip_all_, 0, 8u * sizeof(int32_t), stream_));
-            hf::any_order::RegionTable::arena().add(d_v4_cert_mask_, 64u);
-            hf::any_order::RegionTable::arena().add(d_v4_p3_skip_all_, 8u * sizeof(int32_t));
+            if (d_v4_cert_mask_ == nullptr) {
+                HF_CUDA_CHECK(cudaMalloc(&d_v4_cert_mask_, 64u));
+                HF_CUDA_CHECK(cudaMemsetAsync(d_v4_cert_mask_, 1, 64u, stream_));
+                hf::any_order::RegionTable::arena().add(d_v4_cert_mask_, 64u);
+            }
+            if (d_v4_p3_skip_all_ == nullptr) {
+                HF_CUDA_CHECK(cudaMalloc(&d_v4_p3_skip_all_, 8u * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMemsetAsync(d_v4_p3_skip_all_, 0, 8u * sizeof(int32_t), stream_));
+                hf::any_order::RegionTable::arena().add(d_v4_p3_skip_all_, 8u * sizeof(int32_t));
+            }
             v4_zero_lmhead_cert_skip_active_ = true;
             std::fprintf(stderr,
                 "[nemochonk] V4 Zero-LMHead Cert Pass-3 Skip ON: r_max=%.4f eps_tv=%.4f banach_L=%.3f (mult=%.3fx) ctrl=96B (0 extra lm_head, 0 host sync)\n",
@@ -37108,6 +37175,9 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
     const int32_t* slot_max_k_override)
 {
     BatchMtpDraftResult res{};
+    // Wave-134-C: a zero-sync handoff is one-shot (consumed by the next forward_batch_verify with
+    // draft_k == nullptr). Clear any stale one so it can never leak across steps or early returns.
+    w134c_pending_ = W134cPendingZeroSync{};
     if (!initialized_ || batch_mtp_max_k_ <= 0 || !has_mtp() || max_k <= 0 ||
         !slot_ids || !last_tokens || !mtp_suffix_lens ||
         B <= 0 || B > max_batch_slots_ ||
@@ -37195,6 +37265,10 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
     int64_t cur_tok[MAX_BATCH_SLOTS] = {};
     float cum_prob[MAX_BATCH_SLOTS] = {};
     int32_t n_emit[MAX_BATCH_SLOTS] = {};
+    // Wave-134-C: 1-step-lagged per-slot draft confidence (captured before the clear below), presented
+    // to b4_specdepth/cg_ass inside forward_batch_verify when the Draft sync is skipped.
+    float w134c_prev_prob[MAX_BATCH_SLOTS] = {};
+    bool w134c_prev_valid[MAX_BATCH_SLOTS] = {};
     bool any_active = false;
     bool rows_in_bounds = true; // a graph also computes the rows of idle slots, which needs a valid write row
     int chain_k = 0;
@@ -37205,9 +37279,12 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             (slot >= 0 && slot < MAX_BATCH_SLOTS) && last_batch_draft_prob_valid_[slot];
         const float prev_draft_prob =
             (slot >= 0 && slot < MAX_BATCH_SLOTS) ? last_batch_draft_prob_[slot] : 0.0f;
+        w134c_prev_prob[b] = prev_draft_prob;
+        w134c_prev_valid[b] = prev_prob_valid;
         if (slot >= 0 && slot < MAX_BATCH_SLOTS) {
             last_batch_draft_prob_[slot] = 1.0f;
             last_batch_draft_prob_valid_[slot] = false;
+            b4_specdepth_reset_slot_ema_(slot); // W134-D
         }
         const int base_wk = iso_dig_active
             ? (slot_max_k_override ? std::clamp(slot_max_k_override[b], 0, eff_max_k) : eff_max_k)
@@ -38216,6 +38293,31 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         if (mtp_graph_replay_now && key.sparse_batched) {
             b4_mtp_sparse_batched_calls_ += static_cast<uint64_t>(chain_k);
         }
+        // Wave-134-C: Zero-Sync eligibility (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF -> legacy
+        // sync below, bit-identical). Shared decision logic: nemochonk_w134_c_zero_sync_draft_verify.hpp.
+        bool w134c_zero_sync = false;
+        if (b4_zero_sync_dv_enabled_) {
+            w134c::EligibilityInput w134c_in{};
+            w134c_in.flag_enabled = true;
+            w134c_in.graph_draft_path = true;
+            w134c_in.has_draft_ctrl = (dc != nullptr) && (h_batch_mtp_ctrl_ != nullptr);
+            w134c_in.dev_emb = (d_tok_emb_mapped_ != nullptr) && !tok_emb_wide_;
+            w134c_in.B = B;
+            w134c_in.chain_k = chain_k;
+            w134c_in.want_k = want_k;
+            w134c_in.batch_mtp_max_k = batch_mtp_max_k_;
+            w134c_in.max_spec_m = batch_mtp_max_spec_m_;
+            w134c_in.max_chunk = max_chunk_;
+            w134c_in.drafts_cap = batch_gdp_delta_max_drafts_;
+            w134c_in.drafts_cap_applies = ragged_k4_ || (cfg_.num_gdp_layers > 0);
+            w134c_in.all_slots_live = std::none_of(slot_done, slot_done + B, [](bool v) { return v; });
+            w134c_in.decensor_loaded = has_decensor_loaded();
+            w134c_in.per_row_phase_lora = per_row_active_ || has_effective_runtime_lora();
+            w134c_in.w49a_hot_active = w49a_batch_hot_active();
+            w134c_in.host_splice_enabled = b4_zero_sync_dv_splice_on_;
+            w134c_zero_sync = w134c::evaluate_eligibility(w134c_in).eligible;
+            if (!w134c_zero_sync) b4_zero_sync_dv_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+        }
         HF_CUDA_CHECK(cudaMemcpyAsync(dc, &hc, sizeof(hc), cudaMemcpyHostToDevice, stream_));
         if (dice_16k_graph_ok) {
             HF_CUDA_CHECK(cudaMemcpyAsync(dc_dice, h_batch_mtp_dice_ctrl_, sizeof(BatchMtpDiceCtrl),
@@ -38223,6 +38325,27 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         }
         HF_CUDA_CHECK(cudaGraphLaunch(entry.exec, stream_));
         HF_CUDA_CHECK(cudaMemcpyAsync(&hc, dc, sizeof(hc), cudaMemcpyDeviceToHost, stream_));
+        if (w134c_zero_sync) {
+            // Draft sync SKIPPED: the D2H above stays queued and lands before forward_batch_verify's
+            // Verify sync (stream order). The host publishes the handoff and presents the 1-step-lagged
+            // confidence; this step's p0 is written back after the Verify sync exactly where legacy
+            // wrote it after the Draft sync.
+            w134c_pending_.active = true;
+            w134c_pending_.B = B;
+            w134c_pending_.K = chain_k;
+            for (int b = 0; b < B; ++b) w134c_pending_.slot_ids[b] = slot_ids[b];
+            res.zero_sync = true;
+            for (int b = 0; b < B; ++b) {
+                const int slot = slot_ids[b];
+                if (slot >= 0 && slot < MAX_BATCH_SLOTS) {
+                    last_batch_draft_prob_[slot] = w134c_prev_prob[b];
+                    last_batch_draft_prob_valid_[slot] = w134c_prev_valid[b];
+                }
+            }
+            b4_zero_sync_dv_steps_.fetch_add(1, std::memory_order_relaxed);
+            b4_zero_sync_dv_syncs_saved_.fetch_add(1, std::memory_order_relaxed);
+            return res;
+        }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
         for (int b = 0; b < B; ++b) {
             const int k = std::clamp(hc.n_emit[b], 0, std::min(4, want_k[b]));
@@ -38233,6 +38356,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                 const float p0 = hc.out_draft_probs[b][0];
                 last_batch_draft_prob_[slot] = std::isfinite(p0) ? p0 : 0.0f;
                 last_batch_draft_prob_valid_[slot] = true;
+                b4_specdepth_update_slot_ema_(slot, p0); // W134-D
             }
         }
         return res;
@@ -38387,6 +38511,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
                     if (slot >= 0 && slot < MAX_BATCH_SLOTS) {
                         last_batch_draft_prob_[slot] = std::isfinite(prob) ? prob : 0.0f;
                         last_batch_draft_prob_valid_[slot] = true;
+                        b4_specdepth_update_slot_ema_(slot, prob); // W134-D
                     }
                 }
             }
@@ -38773,7 +38898,27 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         !h_batch_pkt_ || !d_batch_pkt_ || !d_batch_last_trunk_hidden_ || !d_batch_mtp_cat_) {
         throw std::runtime_error("NemoChonkEngine::forward_batch_verify: batch-MTP disabled");
     }
-    if (!slot_ids || !pending_tokens || !draft_k || !suffix_lens || !mtp_suffix_lens ||
+    // Wave-134-C: draft_k == nullptr is the zero-sync handoff (draft_mtp_batch skipped the Draft sync and
+    // published a pending slot). Consume it one-shot and validate B / slot_ids / K against this call.
+    const bool w134c_zs = (draft_k == nullptr);
+    int w134c_zs_K = 0;
+    if (w134c_zs) {
+        if (draft_ids != nullptr || !w134c_pending_.active || w134c_pending_.B != B ||
+            w134c_pending_.K < 1 || w134c_pending_.K > batch_mtp_max_k_ ||
+            d_batch_mtp_ctrl_ == nullptr || h_batch_mtp_ctrl_ == nullptr) {
+            throw std::invalid_argument(
+                "NemoChonkEngine::forward_batch_verify: draft_k == nullptr without a matching zero-sync draft step");
+        }
+        for (int b = 0; b < B; ++b) {
+            if (w134c_pending_.slot_ids[b] != slot_ids[b]) {
+                w134c_pending_ = W134cPendingZeroSync{};
+                throw std::invalid_argument("NemoChonkEngine::forward_batch_verify: zero-sync handoff slot_ids mismatch");
+            }
+        }
+        w134c_zs_K = w134c_pending_.K;
+        w134c_pending_ = W134cPendingZeroSync{};  // consumed
+    }
+    if (!slot_ids || !pending_tokens || (!draft_k && !w134c_zs) || !suffix_lens || !mtp_suffix_lens ||
         B <= 0 || B > max_batch_slots_) {
         throw std::invalid_argument("NemoChonkEngine::forward_batch_verify: invalid arguments or B out of range");
     }
@@ -38828,7 +38973,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     int max_needed_end_v = 0;
     for (int b = 0; b < B; ++b) {
         const int suf_b = suffix_lens[b];
-        const int dk_b = std::clamp(draft_k[b], 0, batch_mtp_max_k_);
+        const int dk_b = w134c_zs ? w134c_zs_K : std::clamp(draft_k[b], 0, batch_mtp_max_k_);
         if (suf_b < 0 || suf_b + 1 + dk_b > max_slot_cap_v) {
             throw std::invalid_argument("NemoChonkEngine::forward_batch_verify: suffix_len + draft_k exceeds slot capacity");
         }
@@ -38961,7 +39106,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         }
         int32_t st_b = (slot < MAX_BATCH_SLOTS && batch_slot_stop_tok_[slot] >= 0)
             ? batch_slot_stop_tok_[slot] : -1;
-        int dk = std::clamp(draft_k[b], 0, batch_mtp_max_k_);
+        int dk = w134c_zs ? w134c_zs_K : std::clamp(draft_k[b], 0, batch_mtp_max_k_);  // W134-C: fixed layout dk = K
         if (st_b >= 0) {
             if (d_batch_slot_stop_toks_ == nullptr || h_batch_slot_stop_toks_ == nullptr) {
                 // Fail closed: without GPU stop-guard buffer, refuse speculative drafts on guarded slot.
@@ -38972,10 +39117,10 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             }
         }
         slot_stop_tok_b[b] = st_b;
-        if (dk > 0 && draft_ids == nullptr) {
+        if (dk > 0 && draft_ids == nullptr && !w134c_zs) {
             throw std::invalid_argument("NemoChonkEngine::forward_batch_verify: null draft_ids with draft_k > 0");
         }
-        for (int k = 0; k < dk; ++k) {
+        for (int k = 0; !w134c_zs && k < dk; ++k) { // W134-C: zero-sync ids live on device (pack kernel applies the same rule)
             if (draft_ids[b][k] < 0 || draft_ids[b][k] >= cfg_.vocab_size) dk = k; // drop an invalid draft tail
         }
         const int suf_b = suffix_lens[b];
@@ -39003,7 +39148,9 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             if (M >= batch_mtp_max_spec_m_ || M >= MAX_BATCH_SPEC_M || M >= max_chunk_) {
                 throw std::runtime_error("NemoChonkEngine::forward_batch_verify: packed M exceeds batch-MTP capacity");
             }
-            int64_t tid = (k == 0) ? pending_tokens[b] : draft_ids[b][k - 1];
+            // W134-C zero-sync: draft rows carry a valid placeholder (0); the device pack kernel
+            // overwrites token_ids[ro+j+1] from the ctrl right after the packet upload, before any reader.
+            int64_t tid = (k == 0) ? pending_tokens[b] : (w134c_zs ? int64_t{0} : draft_ids[b][k - 1]);
             if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
             row_tok_hist[M] = tid;
             h_batch_pkt_->token_ids[M] = static_cast<int32_t>(tid);
@@ -39024,7 +39171,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
                 const uint64_t seed = slot_sample_params[b].rng_seed;
                 h_batch_pkt_->row_seeds[M] = uniform_sampling ? sampler_packed_row_seed(seed, M, k) : seed;
             }
-            if (k < dk) h_batch_pkt_->verify_draft_ids[M] = static_cast<int32_t>(draft_ids[b][k]);
+            if (k < dk && !w134c_zs) h_batch_pkt_->verify_draft_ids[M] = static_cast<int32_t>(draft_ids[b][k]); // W134-C: zero-sync keeps -1 until the pack kernel
             max_suf_in_batch = std::max(max_suf_in_batch, suf_b + k + 1);
             max_row_len = std::max(max_row_len, row_len);
             ++M;
@@ -39133,6 +39280,12 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         sd_in.h_easy_nats = b4_specdepth_h_easy_nats_;
         sd_in.allow_with_persistent = b4_specdepth_allow_persistent_;       // W115 P1 (default 0)
         sd_in.h_easy_persistent_nats = b4_specdepth_h_easy_persistent_nats_;
+        // Wave-134-D
+        sd_in.nodraft_ema_rescue = b4_specdepth_nodraft_ema_enabled_;
+        sd_in.slot_ema_h = b4_specdepth_slot_ema_h_;
+        sd_in.slot_ema_valid = b4_specdepth_slot_ema_valid_;
+        sd_in.hysteresis_nats = b4_specdepth_hysteresis_nats_;
+        sd_in.prev_easy = b4_specdepth_prev_easy_;
         const auto sd = hf::nemochonk::w111::resolve_b4_specdepth_step(sd_in);
         ++b4_specdepth_reject_counts_[static_cast<int>(sd.reject)];
         if (sd.persistent_slots > 0) ++b4_specdepth_persistent_steps_;
@@ -39157,9 +39310,22 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             in.h_easy_nats = b4_specdepth_h_easy_nats_;
             in.allow_with_persistent = b4_specdepth_allow_persistent_;
             in.h_easy_persistent_nats = b4_specdepth_h_easy_persistent_nats_;
+            // Wave-134-D
+            in.nodraft_ema_rescue = b4_specdepth_nodraft_ema_enabled_;
+            in.slot_ema_h = b4_specdepth_slot_ema_h_;
+            in.slot_ema_valid = b4_specdepth_slot_ema_valid_;
+            in.hysteresis_nats = b4_specdepth_hysteresis_nats_;
+            in.prev_easy = b4_specdepth_prev_easy_;
             w125b::B4PerSlotPlan plan{};
             if (w125b::resolve_b4_specdepth_per_slot(in, plan)) {
                 for (int b = 0; b < B; ++b) ++b4_specdepth_slot_reasons_[static_cast<int>(plan.reason[b])];
+                b4_specdepth_nodraft_ema_rescued_ += static_cast<uint64_t>(plan.nodraft_ema_rescued_slots);
+                b4_specdepth_hysteresis_holds_ += static_cast<uint64_t>(plan.hysteresis_holds);
+                // Update per-slot prev_easy for next-step hysteresis (keyed by global slot id).
+                for (int b = 0; b < B && b < MAX_BATCH_SLOTS; ++b) {
+                    const int slot = slot_ids[b];
+                    if (slot >= 0 && slot < MAX_BATCH_SLOTS) b4_specdepth_prev_easy_[slot] = plan.easy_out[b];
+                }
                 route_base_1x1 = plan.all_easy;   // all-easy -> legacy Base 1x1 route (bit-identical)
                 if (plan.mixed && b4_step_compaction_eligible(M, B, max_row_len)) {
                     // MIXED: hard rows (M_hard of M) run the deep m=2..k passes; easy rows keep their exact m=1 state.
@@ -39327,6 +39493,18 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     }
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_batch_pkt_, h_batch_pkt_, sizeof(BatchDecodePacket), cudaMemcpyHostToDevice, stream_));
+    // Wave-134-C zero-sync: patch the draft rows straight from the device ctrl. Stream order:
+    // [draft graph] -> [ctrl D2H] -> ... -> [packet H2D above] -> [THIS] -> [verify kernels/graph],
+    // so the kernel reads the finished ctrl and writes after the upload, before any verify reader.
+    if (w134c_zs) {
+        W134cVerifyPktView w134c_pkt{};
+        w134c_pkt.token_ids = d_batch_pkt_->token_ids;
+        w134c_pkt.verify_draft_ids = d_batch_pkt_->verify_draft_ids;
+        w134c_pkt.row_off = d_batch_pkt_->row_off;
+        w134c_pkt.slot_dk = d_batch_pkt_->slot_dk;
+        w134c_pkt.slot_ids = d_batch_pkt_->slot_ids;
+        launch_w134c_pack_verify_draft_pkt(d_batch_mtp_ctrl_, w134c_pkt, B, w134c_zs_K, cfg_.vocab_size, stream_);
+    }
     bool b4_pkt_sampler_used = false;
     bool b4_pkt_row_bans_used = false;
     if (b4_pkt_sampler_enabled_ && sampled) {
@@ -40289,6 +40467,39 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     // flush any deferred watermark push. Throttled, 64-byte D2H, no-op when the flag is OFF.
     w125_b4_box64_poll_dev_stats();
 
+    // Wave-134-C zero-sync: the Draft-sync ctrl D2H landed with the Verify sync above (pinned, stream
+    // ordered). Re-derive on the host EXACTLY what the pack kernel wrote (same shared rule) and what
+    // legacy draft_mtp_batch published after its own sync, so the host accept recount below and the
+    // device accept count (graph cross-check) agree bit-for-bit.
+    int64_t w134c_ids[MAX_BATCH_SLOTS][4] = {};
+    if (w134c_zs) {
+        const BatchMtpDraftCtrl& w134c_hc = *h_batch_mtp_ctrl_;
+        for (int b = 0; b < B; ++b) {
+            if (w134c_hc.want_k[b] != w134c_zs_K || w134c_hc.slot_ids[b] != slot_ids[b]) {
+                throw std::runtime_error(
+                    "NemoChonkEngine::forward_batch_verify: zero-sync ctrl/packet mismatch (want_k/slot_ids)");
+            }
+            for (int j = 0; j < 4; ++j) w134c_ids[b][j] = static_cast<int64_t>(w134c_hc.out_draft_ids[b][j]);
+            // Legacy draft_mtp_batch result (res.draft_k / res.draft_ids) for the caller's stats.
+            const int k_pub = w134c::clamp_n_emit(w134c_hc.n_emit[b], w134c_zs_K);
+            res.draft_k[b] = k_pub;
+            for (int j = 0; j < k_pub; ++j) res.draft_ids[b][j] = w134c_ids[b][j];
+            // Verify-side per-slot dk: fixed-layout K -> real n_emit (invalid tail dropped), unless the
+            // host had already masked the slot to 0 (stop-guard without GPU buffer). Mirrors the kernel.
+            if (slot_dk[b] > 0) {
+                slot_dk[b] = w134c::resolve_effective_dk(
+                    w134c_hc.out_draft_ids[b], w134c_hc.n_emit[b], w134c_zs_K, cfg_.vocab_size);
+            }
+            // Legacy last_batch_draft_prob_ update (draft_mtp_batch after the Draft sync), deferred to here.
+            const int slot = slot_ids[b];
+            if (slot >= 0 && slot < MAX_BATCH_SLOTS && k_pub > 0) {
+                const float p0 = w134c_hc.out_draft_probs[b][0];
+                last_batch_draft_prob_[slot] = std::isfinite(p0) ? p0 : 0.0f;
+                last_batch_draft_prob_valid_[slot] = true;
+            }
+        }
+    }
+    const int64_t (*const w134c_cmp_ids)[4] = w134c_zs ? w134c_ids : draft_ids;
     bool any_accepted_draft = false;
     for (int b = 0; b < B; ++b) {
         const int ro = res.row_off[b];
@@ -40304,7 +40515,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
                 res.emitted[b][k] = t;
                 if (k == dk) break;
                 if (stop_tok >= 0 && t == stop_tok) break;
-                const bool ok = sampled ? (dst_sp[ro + k].accepted != 0) : (t == draft_ids[b][k]);
+                const bool ok = sampled ? (dst_sp[ro + k].accepted != 0) : (t == w134c_cmp_ids[b][k]); // W134-C: synced hc ids on zero-sync
                 if (!ok) break;
                 ++acc;
             }
@@ -41117,6 +41328,7 @@ void NemoChonkEngine::reset_sequence(int slot) {
         batch_slot_v4_skip_[slot] = false;
         last_batch_draft_prob_[slot] = 1.0f;
         last_batch_draft_prob_valid_[slot] = false;
+        b4_specdepth_reset_slot_ema_(slot); // W134-D
         ragged_history_[slot] = {};
         dice_slot_valid_[slot] = false;
         dice_slot_seed_[slot] = 0ULL;
@@ -51471,6 +51683,37 @@ void NemoChonkEngine::finish_fastloop_round(int k_micro, int tier) {
     fastloop_window_.effort = tier;
 }
 
+// Wave-134-D: CONTRACT_06 Self-Cost norm helper (0 lm_head, 0 extra permanent VRAM beyond 8B scratch).
+// Graph-safe when used as a kernel (no host sync in capture); caller fail-closes on captured graphs.
+__global__ void w134d_l2norm_f32_kernel(const float* __restrict__ x, int n, float* __restrict__ out) {
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = x[i];
+        sum = fmaf(v, v, sum);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_down(sum, off, 32);
+    }
+    __shared__ float warp_sum[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sum[warp] = sum;
+    __syncthreads();
+    const int nwarps = (blockDim.x + 31) >> 5;
+    float block_sum = (threadIdx.x < nwarps) ? warp_sum[lane] : 0.0f;
+    if (warp == 0) {
+        for (int off = 16; off > 0; off >>= 1) {
+            block_sum += __shfl_down(block_sum, off, 32);
+        }
+        if (lane == 0) out[0] = sqrtf(block_sum);
+    }
+}
+
+static inline void w134d_launch_l2norm_f32(const float* x, int n, float* out, cudaStream_t stream) {
+    if (!x || !out || n <= 0) return;
+    w134d_l2norm_f32_kernel<<<1, 256, 0, stream>>>(x, n, out);
+}
+
 void NemoChonkEngine::run_v4_pair_micro_loop(
     int b, int M, int past_len, bool save_spec_hist,
     bool dsa_use_dpos, bool dsa_sparse_mode, bool dsa_use_hist11, int dsa_mqa_splits,
@@ -51909,12 +52152,26 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
         (ps >= 0 && ps < v4_nested::kNumL3Pairs) && (d_batch_pkt == nullptr) &&
         !use_seg8m_pair_graphs && (M >= 1 && M <= std::min(verify_buf_rows_, 8)) &&
         (d_v4_cert_mask_ != nullptr) && (d_v4_p3_skip_all_ != nullptr) && p_disjoint_planes;
-    uint8_t* const p3_cert_mask_ptr = cert_skip_pair_ok ? (d_v4_cert_mask_ + size_t(ps) * 8u) : nullptr;
-    int32_t* const p3_es_ptr = cert_skip_pair_ok ? (d_v4_p3_skip_all_ + size_t(ps)) : nullptr;
+    // Wave-134-D: p3-skip buffers also needed by SelfCost m=3 skip (eager-only).
+    const bool b4_v4_selfcost_pair_ok =
+        b4_v4_selfcost_m3_enabled_ && (d_b4_v4_selfcost_norm_ != nullptr) &&
+        wide_res_fp24_ && (eff_k_micro >= 3) &&
+        (eff_m2_mode == v4_nested::M2FfnMode::SharedOnly) &&
+        (ps >= 0 && ps < v4_nested::kNumL3Pairs) && (d_batch_pkt == nullptr) &&
+        !use_seg8m_pair_graphs && !w51_stream_is_capturing(stream_) &&
+        (M >= 1 && M <= std::min(verify_buf_rows_, 8)) &&
+        (d_v4_cert_mask_ != nullptr) && (d_v4_p3_skip_all_ != nullptr) && p_disjoint_planes &&
+        (d_mixed_ != nullptr);
+    const bool p3_skip_bufs_ok = cert_skip_pair_ok || b4_v4_selfcost_pair_ok;
+    uint8_t* const p3_cert_mask_ptr = p3_skip_bufs_ok ? (d_v4_cert_mask_ + size_t(ps) * 8u) : nullptr;
+    int32_t* const p3_es_ptr = p3_skip_bufs_ok ? (d_v4_p3_skip_all_ + size_t(ps)) : nullptr;
     bool p3_cert_skip_active = false;
     bool skip_reentry_for_pass = false;
     bool deferred_c2_r3_into_stage13 = false;
     bool deferred_c2_r3_restore_rows = false;
+    // Wave-134-D: Self-Cost m=3 skip (default OFF). Fail-closed on captured graphs / unsafe contexts.
+    float b4_v4_selfcost_e1_host = 0.0f;
+    bool b4_v4_selfcost_e1_ok = false;
     for (int micro_pass = 2; micro_pass <= eff_k_micro; ++micro_pass) {
         v4_pair_mall_guard.set(hf::v4_pair_mall::resolve_v4_pair_mall_policy(
             v4_pair_mall_cache_, micro_pass, eff_k_micro, M,
@@ -51924,6 +52181,13 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
         const bool is_first_micro = (micro_pass == 2);
         const bool is_last_pass = (micro_pass == eff_k_micro);
         const bool use_pending_m1 = is_first_micro && pending_m1.has;
+        // Wave-134-D: E_1 capture before m=2 (eager-only; fail-closed on graph capture).
+        if (is_first_micro && b4_v4_selfcost_pair_ok) {
+            w134d_launch_l2norm_f32(d_mixed_, M * cfg_.dim, d_b4_v4_selfcost_norm_, stream_);
+            HF_CUDA_CHECK(cudaMemcpyAsync(&b4_v4_selfcost_e1_host, d_b4_v4_selfcost_norm_, sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            b4_v4_selfcost_e1_ok = std::isfinite(b4_v4_selfcost_e1_host) && (b4_v4_selfcost_e1_host >= 0.0f);
+        }
         const bool reentry_already_fused = skip_reentry_for_pass;
         skip_reentry_for_pass = false;
         const bool use_p3_cert = (!is_first_micro && p3_cert_skip_active);
@@ -52386,6 +52650,35 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
                 v4_zero_lmhead_rmax_, v4_zero_lmhead_eps_, v4_zero_lmhead_banach_l_,
                 M, stream_);
             p3_cert_skip_active = true;
+        }
+        // Wave-134-D: CONTRACT_06 Self-Cost m=3 skip (eager-only; fail-closed on graph capture).
+        // 0 lm_head calls, 0 extra permanent VRAM beyond 8B e1/e2 scratch. Uses SelfCostLoopController.
+        if (b4_v4_selfcost_pair_ok && is_first_micro && !is_last_pass && !cert_skip_pair_ok && b4_v4_selfcost_e1_ok) {
+            w134d_launch_l2norm_f32(d_mixed_, M * cfg_.dim, d_b4_v4_selfcost_norm_ + 1, stream_);
+            float e2 = 0.0f;
+            HF_CUDA_CHECK(cudaMemcpyAsync(&e2, d_b4_v4_selfcost_norm_ + 1, sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            ++b4_v4_selfcost_m3_checked_;
+            if (std::isfinite(e2) && e2 >= 0.0f) {
+                hf::nemochonk::w133d::SelfCostLoopController ctrl;
+                ctrl.tau_ratio = b4_v4_selfcost_tau_ratio_;
+                ctrl.diverge_ratio = 1.0f;
+                ctrl.max_k = 3u;
+                const auto s1 = ctrl.step(1u, b4_v4_selfcost_e1_host, false);
+                const auto s2 = ctrl.step(2u, e2, false);
+                const bool skip_m3 = s1.ok() && s2.ok() && s2.stop && s2.early_exit;
+                if (skip_m3) {
+                    const int32_t one = 1;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_v4_p3_skip_all_ + size_t(ps), &one, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                    if (M > 0 && M <= 8) {
+                        uint8_t zeros[8] = {0u,0u,0u,0u,0u,0u,0u,0u};
+                        HF_CUDA_CHECK(cudaMemcpyAsync(d_v4_cert_mask_ + size_t(ps) * 8u, zeros, size_t(M), cudaMemcpyHostToDevice, stream_));
+                    }
+                    p3_cert_skip_active = true;
+                    ++b4_v4_selfcost_m3_skipped_;
+                }
+            }
+            // non-finite e2 => fail-closed (no skip)
         }
 
         // Wave-65: optional depth-contrastive extrapolation at end of escalated deep pass (default gamma=0.0 skips).
@@ -68496,6 +68789,7 @@ int NemoChonkEngine::restore_longest_prefix_into_slot(
         batch_mtp_suffix_valid_[slot] = 0;
         dice_slot_valid_[slot] = false;
         last_batch_draft_prob_valid_[slot] = false;
+        b4_specdepth_reset_slot_ema_(slot); // W134-D
         ragged_history_[slot] = {};
         if (batch_mtp_isolated_) {
             batch_mtp_slots_.reset_slot_for_fresh_prompt(slot, n, 0u);

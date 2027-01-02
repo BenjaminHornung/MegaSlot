@@ -17,6 +17,7 @@
 #include "nemochonk_q4_trunk.cuh"
 #include "nemochonk_runtime_lora.cuh"
 #include "nemochonk_w132_a_per_row_lora.hpp"
+#include "nemochonk_w134_c_zero_sync_draft_verify.hpp" // Wave-134-C: zero-sync draft->verify packet (pure C++20)
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_lora_zero_qkv_hotswap.hpp"
@@ -1635,6 +1636,11 @@ public:
     struct BatchMtpDraftResult {
         int64_t draft_ids[MAX_BATCH_SLOTS][4] = {};
         int draft_k[MAX_BATCH_SLOTS] = {};
+        // Wave-134-C (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY): true when this step skipped the Draft host
+        // sync. draft_ids/draft_k are then EMPTY: the caller must pass draft_ids == draft_k == nullptr
+        // to forward_batch_verify (fixed-layout packet + device pack), and read the real per-slot
+        // draft counts/ids from BatchMtpVerifyResult::draft_k/draft_ids after the Verify sync.
+        bool zero_sync = false;
     };
 
     struct BatchMtpVerifyResult {
@@ -1647,6 +1653,10 @@ public:
         // False when some slot ran out of MTP KV suffix rows and this round's MTP rows were not written.
         // Later drafts would read stale rows, so the caller must stop drafting for this cohort.
         bool mtp_ok = false;
+        // Wave-134-C: real per-slot draft count/ids of a zero-sync step, filled after the Verify sync
+        // from the synced BatchMtpDraftCtrl (legacy steps leave them zeroed).
+        int32_t draft_k[MAX_BATCH_SLOTS] = {};
+        int64_t draft_ids[MAX_BATCH_SLOTS][4] = {};
     };
 
     NemoChonkEngine();
@@ -1989,6 +1999,15 @@ public:
     uint64_t b4_specdepth_slot_reason(int i) const noexcept {
         return (i >= 0 && i < hf::nemochonk::w125b::kB4SlotReasonCount) ? b4_specdepth_slot_reasons_[i] : 0u;
     }
+    // Wave-134-D
+    bool     b4_specdepth_nodraft_ema_enabled() const noexcept { return b4_specdepth_nodraft_ema_enabled_; }
+    float    b4_specdepth_hysteresis_nats() const noexcept { return b4_specdepth_hysteresis_nats_; }
+    uint64_t b4_specdepth_nodraft_ema_rescued() const noexcept { return b4_specdepth_nodraft_ema_rescued_; }
+    uint64_t b4_specdepth_hysteresis_holds() const noexcept { return b4_specdepth_hysteresis_holds_; }
+    bool     b4_v4_selfcost_m3_enabled() const noexcept { return b4_v4_selfcost_m3_enabled_; }
+    float    b4_v4_selfcost_tau_ratio() const noexcept { return b4_v4_selfcost_tau_ratio_; }
+    uint64_t b4_v4_selfcost_m3_checked() const noexcept { return b4_v4_selfcost_m3_checked_; }
+    uint64_t b4_v4_selfcost_m3_skipped() const noexcept { return b4_v4_selfcost_m3_skipped_; }
     uint64_t b4_kv_stash_gathers() const noexcept { return b4_kv_stash_gathers_; }
     uint64_t b4_kv_stash_reuses() const noexcept { return b4_kv_stash_reuses_; }
     uint64_t b4_kv_stash_pcie_bytes_saved() const noexcept { return b4_kv_stash_pcie_bytes_saved_; }
@@ -2988,6 +3007,15 @@ public:
     uint64_t b4_pkt_sampler_fallbacks() const noexcept { return b4_pkt_sampler_fallbacks_.load(std::memory_order_relaxed); }
     bool b4_pkt_sampler_row_bans_enabled() const noexcept { return b4_pkt_sampler_row_bans_enabled_; }
     uint64_t b4_pkt_sampler_row_bans_steps() const noexcept { return b4_pkt_sampler_row_bans_steps_.load(std::memory_order_relaxed); }
+    // Wave-134-C: lock-free /api/stats snapshot (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF).
+    hf::nemochonk::w134c::Telemetry w134c_b4_zero_sync_dv_telemetry() const noexcept {
+        hf::nemochonk::w134c::Telemetry t{};
+        t.enabled = b4_zero_sync_dv_enabled_;
+        t.steps = b4_zero_sync_dv_steps_.load(std::memory_order_relaxed);
+        t.fallbacks = b4_zero_sync_dv_fallbacks_.load(std::memory_order_relaxed);
+        t.syncs_saved = b4_zero_sync_dv_syncs_saved_.load(std::memory_order_relaxed);
+        return t;
+    }
     hf::nemochonk::w123::B4ReuseTelemetry b4_reuse_telemetry() const noexcept {
         hf::nemochonk::w123::B4ReuseTelemetry t{};
         t.local_topk_reuse_enabled = b4_local_topk_reuse_;
@@ -6137,6 +6165,22 @@ private:
     w127a::History ragged_history_[MAX_BATCH_SLOTS]{};
     std::atomic<uint64_t> ragged_k4_slots_{0}, ragged_k1_slots_{0}, ragged_trims_{0};
     bool      b4_mtp_adaptive_k3_enabled_ = false;
+    // ---- Wave-134-C: Zero-Sync draft->verify (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF) ----
+    // draft_mtp_batch sets `pending` on an eligible step (Draft sync skipped); forward_batch_verify
+    // consumes it ONLY when called with draft_k == nullptr and validates B/slot_ids/K against it.
+    // Any later draft_mtp_batch call clears a stale pending slot (no cross-step leakage).
+    struct W134cPendingZeroSync {
+        bool active = false;
+        int B = 0;
+        int K = 0;  // uniform want_k (== chain_k) of the draft step
+        int32_t slot_ids[MAX_BATCH_SLOTS] = {};
+    };
+    bool b4_zero_sync_dv_enabled_ = false;
+    bool b4_zero_sync_dv_splice_on_ = false;
+    W134cPendingZeroSync w134c_pending_{};
+    std::atomic<uint64_t> b4_zero_sync_dv_steps_{0};
+    std::atomic<uint64_t> b4_zero_sync_dv_fallbacks_{0};
+    std::atomic<uint64_t> b4_zero_sync_dv_syncs_saved_{0};
     float     b4_mtp_k3_prob_tau_ = hf::nemochonk::w126a::kDefaultK3ProbTau;
     uint64_t  b4_mtp_k3_slots_promoted_ = 0;
     uint64_t  b4_mtp_k3_slots_held_k2_ = 0;
@@ -6152,6 +6196,44 @@ private:
     uint64_t  b4_specdepth_nodraft_rescued_ = 0;
     uint64_t  b4_specdepth_compact_fallbacks_ = 0;
     uint64_t  b4_specdepth_slot_reasons_[hf::nemochonk::w125b::kB4SlotReasonCount] = {};
+    // ---- Wave-134-D: NoDraft EMA rescue + per-slot hysteresis (default OFF, 0 B extra VRAM) ----
+    bool      b4_specdepth_nodraft_ema_enabled_ = false;
+    float     b4_specdepth_hysteresis_nats_ = 0.0f;
+    float     b4_specdepth_slot_ema_h_[MAX_BATCH_SLOTS] = {};
+    bool      b4_specdepth_slot_ema_valid_[MAX_BATCH_SLOTS] = {};
+    uint8_t   b4_specdepth_prev_easy_[MAX_BATCH_SLOTS] = {};
+    uint64_t  b4_specdepth_nodraft_ema_rescued_ = 0;   // NoDraft slots rescued as Easy by EMA
+    uint64_t  b4_specdepth_hysteresis_holds_ = 0;       // slots held Easy by hysteresis band
+    void b4_specdepth_reset_slot_ema_(int slot) noexcept {
+        if (slot >= 0 && slot < MAX_BATCH_SLOTS) {
+            b4_specdepth_slot_ema_h_[slot] = 0.0f;
+            b4_specdepth_slot_ema_valid_[slot] = false;
+            b4_specdepth_prev_easy_[slot] = 0u;
+        }
+    }
+    void b4_specdepth_reset_all_slot_ema_() noexcept {
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) b4_specdepth_reset_slot_ema_(s);
+    }
+    void b4_specdepth_update_slot_ema_(int slot, float p0) noexcept {
+        if (slot < 0 || slot >= MAX_BATCH_SLOTS) return;
+        if (!std::isfinite(p0) || p0 <= 0.0f) return;
+        const float clamped = std::clamp(p0, 1e-7f, 1.0f);
+        const float h = -std::log(clamped);
+        if (!std::isfinite(h) || h < 0.0f) return;
+        constexpr float kAlpha = hf::nemochonk::w111::kB4SpecDepthNoDraftEmaAlpha;
+        if (!b4_specdepth_slot_ema_valid_[slot]) {
+            b4_specdepth_slot_ema_h_[slot] = h;
+            b4_specdepth_slot_ema_valid_[slot] = true;
+        } else {
+            b4_specdepth_slot_ema_h_[slot] = kAlpha * h + (1.0f - kAlpha) * b4_specdepth_slot_ema_h_[slot];
+        }
+    }
+    // ---- Wave-134-D: CONTRACT_06 Self-Cost m=3 skip gate (default OFF, 0 extra lm_head calls) ----
+    bool      b4_v4_selfcost_m3_enabled_ = false;
+    float     b4_v4_selfcost_tau_ratio_ = 0.50f;
+    uint64_t  b4_v4_selfcost_m3_checked_ = 0;
+    uint64_t  b4_v4_selfcost_m3_skipped_ = 0;
+    float*    d_b4_v4_selfcost_norm_ = nullptr; // [2] e1,e2 scratch (8B) when enabled
     uint64_t  b4_kv_stash_gathers_ = 0;
     uint64_t  b4_kv_stash_reuses_ = 0;
     uint64_t  b4_kv_stash_pcie_bytes_saved_ = 0;

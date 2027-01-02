@@ -13266,6 +13266,8 @@ void NemoChonkHttpServer::run() {
                 const hf::nemochonk::w123::B4ReuseTelemetry b4t = engine_.b4_reuse_telemetry();
                 // Wave-125-A: lock-free snapshot for the b4_vram_box64_* keys below (NEFON_B4_VRAM_BOX64_INDEX).
                 const hf::nemochonk::w125::B4VramBox64Telemetry w125t = engine_.w125_b4_vram_box64_telemetry();
+                // Wave-134-C: lock-free snapshot for the b4_zero_sync_dv_* keys (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY).
+                const hf::nemochonk::w134c::Telemetry w134ct = engine_.w134c_b4_zero_sync_dv_telemetry();
                 return {
                     {"enabled", engine_.batch_hugepage_and_unlock() || batch_hugepage_and_unlock_enabled_},
                     {"b4_per_row_lora_enabled", engine_.per_row_lora_enabled()},
@@ -13278,6 +13280,17 @@ void NemoChonkHttpServer::run() {
                     {"b4_specsplice_mtp_skipped_steps", b4_splice::skipped.load()},
                     {"b4_specsplice_drafted", b4_splice::drafted.load()},
                     {"b4_specsplice_accepted", b4_splice::accepted.load()},
+                    // Wave-134-E: 3-Way Zero-VRAM Draft Fusion telemetry (NEFON_B4_THREEWAY_DRAFT_FUSION, default OFF).
+                    {"b4_threeway_fusion_enabled", w134e::threeway_stats().fusion_enabled.load()},
+                    {"b4_threeway_trie_slots", w134e::threeway_telemetry().trie_slots.load()},
+                    {"b4_threeway_trie_drafted", w134e::threeway_telemetry().trie_drafted.load()},
+                    {"b4_threeway_trie_accepted", w134e::threeway_telemetry().trie_accepted.load()},
+                    {"b4_threeway_trie_plus_mtp_slots", w134e::threeway_telemetry().trie_plus_mtp_slots.load()},
+                    // Wave-134-C: Zero-Sync draft->verify (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF).
+                    {"b4_zero_sync_dv_enabled", w134ct.enabled},
+                    {"b4_zero_sync_dv_steps", w134ct.steps},
+                    {"b4_zero_sync_dv_fallbacks", w134ct.fallbacks},
+                    {"b4_zero_sync_dv_syncs_saved", w134ct.syncs_saved},
                     {"b4_solo_starvation_yields", b4_solo_starvation_yields()},
                     {"max_slot_tokens_cfg", engine_.batch_max_slot_tokens()},
                     {"effective_slot_cap", engine_hetero_slot_cap(engine_, effective_max_ctx())},
@@ -13390,6 +13403,15 @@ void NemoChonkHttpServer::run() {
                     {"b4_specdepth_rows_saved", engine_.b4_specdepth_rows_saved()},
                     {"b4_specdepth_nodraft_rescued", engine_.b4_specdepth_nodraft_rescued()},
                     {"b4_specdepth_compact_fallbacks", engine_.b4_specdepth_compact_fallbacks()},
+                    // Wave-134-D
+                    {"b4_specdepth_nodraft_ema_enabled", engine_.b4_specdepth_nodraft_ema_enabled()},
+                    {"b4_specdepth_hysteresis_nats", engine_.b4_specdepth_hysteresis_nats()},
+                    {"b4_specdepth_nodraft_ema_rescued", engine_.b4_specdepth_nodraft_ema_rescued()},
+                    {"b4_specdepth_hysteresis_holds", engine_.b4_specdepth_hysteresis_holds()},
+                    {"b4_v4_selfcost_m3_enabled", engine_.b4_v4_selfcost_m3_enabled()},
+                    {"b4_v4_selfcost_tau_ratio", engine_.b4_v4_selfcost_tau_ratio()},
+                    {"b4_v4_selfcost_m3_checked", engine_.b4_v4_selfcost_m3_checked()},
+                    {"b4_v4_selfcost_m3_skipped", engine_.b4_v4_selfcost_m3_skipped()},
                     {"b4_specdepth_slot_reason", [&]() -> nlohmann::json {
                         nlohmann::json j = nlohmann::json::object();
                         for (int i = 0; i < hf::nemochonk::w125b::kB4SlotReasonCount; ++i) {

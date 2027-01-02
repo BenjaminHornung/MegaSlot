@@ -1554,6 +1554,13 @@ inline const std::vector<Spec>& registry() {
                         "Wave-133E: global live spilled-verify graph cap across batch_verify_graph_cache_[1..MAX_BATCH_SLOTS] (0=disabled/legacy per-bucket only; >0 clamped to [16,256] and LRU-evicts spilled entries globally before capture)"),
         detail::mk_bool("NEFON_B4_PKT_BANS_UNIFIED", "0",
                         "Wave-133E: opt-in shared-ban collapse for spilled verify graph keys by routing safe sampled non-fused-argmax no-nowait shared bans through pkt row bans (key.banned_tok/banned_tok2=-1); fail-closed when nowait_in_graph/fused-argmax/unsampled (default 0)"),
+        // ---- Wave-134-E: CONTRACT_10 + CONTRACT_11 3-Way Zero-VRAM Draft Fusion + DSA DeadSpan / Calibrated-K
+        detail::mk_bool("NEFON_B4_THREEWAY_DRAFT_FUSION", "0",
+                        "Wave-134E: opt-in Stage-2 CPU SymbolTrie between SpecSplice and FastMTP in the B=4 hetero batch verify (CpuSymbolSchemaTrieDrafter, flat-array trie, 0 B XTX VRAM, < 5 us/lookup); fires only on slots where SpecSplice did not, front-splices up to draft_k trie tokens (FastMTP pads the tail), preserves the exact per-slot draft_k shape (M <= 12 hard cliff, 0 extra HIP graph keys), phase-barrier + exact-verify gated (TVD=0); default 0 = bit-identical legacy"),
+        detail::mk_bool("NEFON_DSA_DEADSPAN_MASK", "0",
+                        "Wave-134E: opt-in DSADeadSpanMaskManager (CONTRACT_10 s2): dead token spans [start,end) project only onto fully-dead 256-token blocks (256 B/slot @ 512K, 1 KiB for B=4); system-pin + recent window + needle-guard blocks strictly protected, 0 prefix-cache invalidation; default 0 = legacy (library only until the live indexer hook is wired)"),
+        detail::mk_bool("NEFON_DSA_ADAPTIVE_K_CALIBRATED", "0",
+                        "Wave-134E: opt-in CalibratedDSAAdaptiveKController (CONTRACT_11 b): adaptive DSA top-K only for calibrated indexers (ce/hybrid_ce_margin/margin_platt_recalibrated) with ece <= 0.05, else fail-closed K=64; ctx >= 512K && tau > 0.10 kill; mandatory Sink(2)+Recency(4)+Top-2 needle guards; 72 B/tok IdxK floor <= 4.5556x; default 0 = legacy (library only until the live indexer hook is wired)"),
         detail::mk_bool("NEFON_PRO7_DIRECT_OUT", "1",
                         "Unpack Pro VII output directly when there is no hot prefix"),
         detail::mk_bool("NEFON_PRO7_XTX_PHASE_TIMING", "0",
@@ -2233,6 +2240,14 @@ inline const std::vector<Spec>& registry() {
                        "Wave-115 P1: per-slot H_min threshold (nats) for persistent slots when NEFON_B4_SPECDEPTH_ALLOW_PERSISTENT=1; empty = NEFON_B4_SPECDEPTH_H_EASY; clamped to <= H_EASY (never looser)"),
         detail::mk_bool("NEFON_B4_PER_ROW_SPECDEPTH", "0",
                         "Wave-125-B1: when 1 (opt-in, needs NEFON_B4_SPECDEPTH=1), decide B=4 SpecDepth PER SLOT (no batch-worst-H poisoning; a NoDraft slot fails closed alone) and on MIXED steps compact only the hard slots' rows (M_hard of M) through the V4 m=2..k micro-passes (easy slots keep their exact m=1 1x base state; 0 B extra VRAM; hard_mask keyed in the verify graph); aligns the implicit H_EASY default with the launcher (0.20 nats). Default 0 = legacy batch vote bit-identical"),
+        detail::mk_bool("NEFON_B4_SPECDEPTH_NODRAFT_EMA", "0",
+                        "Wave-134-D: when 1 (opt-in, default 0), a slot with NoDraft (slot_dk<=0 / invalid draft prob) uses its per-slot EMA of draft entropy (alpha=0.35, reset on slot prefix restore/reset). If EMA is valid and ema_h <= h_easy (with hysteresis when enabled) classify as Easy instead of fail-closed Hard; fail-closed to Hard when EMA invalid or ema_h > threshold. 0 B extra VRAM"),
+        detail::mk_float("NEFON_B4_SPECDEPTH_HYSTERESIS", "0.0", 0.0, 0.25,
+                         "Wave-134-D: optional Schmitt-trigger hysteresis band (nats) on B=4 SpecDepth h_easy per slot; when a slot was previously Easy it stays Easy up to h_easy + hysteresis (prevents Easy<->Hard flapping/graph churn). 0.0 = OFF/bit-identical legacy"),
+        detail::mk_bool("NEFON_B4_V4_SELFCOST_M3_SKIP", "0",
+                        "Wave-134-D: when 1 (opt-in, default 0), use CONTRACT_06 Self-Cost E_k=||F(x_k)||_2 (0 lm_head calls) to skip V4 m=3 when E_2 <= tau_ratio*E_1; eager-only and fail-closed on graph capture/unsafe contexts. 0 extra lm_head, 8B scratch"),
+        detail::mk_float("NEFON_B4_V4_SELFCOST_TAU_RATIO", "0.50", 0.05, 0.95,
+                         "Wave-134-D: Self-Cost m=3 skip convergence ratio (E_2 <= tau_ratio * E_1 => skip m=3). Default 0.50 per CONTRACT_06"),
         detail::mk_bool("NEFON_B4_COMPACT_PKT_DRIVEN", "0",
                         "Upload mixed verify hard rows each step and key spilled compaction by row count"),
         detail::mk_bool("NEFON_B4_GRAPH_CACHE_512", "0",
@@ -2252,6 +2267,12 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-126A: N48 Stage-1 router fixes, adaptive K=3 (M=16) & batched sparse MTP drafting ----
         detail::mk_bool("NEFON_B4_SPECSPLICE_K4", "0",
                         "Use slot-local exact suffix proposals in hetero batch verify. K=4 requires ragged K4."),
+        detail::mk_int("NEFON_B4_SPECSPLICE_MIN_ANCHOR", "4", 2, 6,
+                        "Wave-134-A: opt-in minimum exact suffix anchor length (2..6); default 4 = W132-B legacy"),
+        detail::mk_int("NEFON_B4_SPECSPLICE_PROMPT_WINDOW", "16384", 4096, 131072,
+                        "Wave-134-A: opt-in trailing prompt-token window indexed by B4 SpecSplice; default 16384 = W132-B legacy"),
+        detail::mk_bool("NEFON_B4_SPECSPLICE_ALLOW_K1", "0",
+                        "Wave-134-A: opt-in exact K=1 splice hits when keep_shape preserves M=1; default 0 = W132-B legacy"),
         detail::mk_bool("NEFON_B4_MTP_RAGGED_K4", "0",
                         "Schedule K=1..4 within 12 drafts and 16 packed rows. Overrides adaptive K3."),
         detail::mk_float("NEFON_B4_MTP_RAGGED_K4_PROB_HI", "0.88", 0.0, 1.0,
@@ -2289,6 +2310,14 @@ inline const std::vector<Spec>& registry() {
                         "Wave-133-D / CONTRACT_06: opt-in PCA-16 TVD=0 lm_head tail certifier (subset-only hot path: hot_rows + certified pruned tail rows only, no full W@x; 34 B/row tail sketch, 131072 rows = 4,456,448 B = 4.25 MiB; row-list cap 16384 fail-closed; nucleus without sidecar_exact_z_tail fail-closed; default 0 = bit-identical)"),
         detail::mk_bool("NEFON_SELFCOST_LOOP_EXIT", "0",
                         "Wave-133-D / CONTRACT_06: opt-in Self-Cost E_k=||F(x_k)||_2 loop controller (0 lm_head calls, 0 B extra VRAM; trained loop only; hard k<=4; tau_ratio=0.5; early exit or divergence guard; default 0 = bit-identical)"),
+        // ---- Wave-134-C: Zero-Sync B=4 draft->verify device packet (default OFF, bit-identical legacy) ----
+        detail::mk_bool("NEFON_B4_ZERO_SYNC_DRAFT_VERIFY", "0",
+                        "Wave-134-C: opt-in 2->1 host sync/step for B=4 graph-draft MTP: on eligible steps (captured graph draft with uniform want_k == K for all slots, no decensor, no per-row LoRA phase, no W49A hot tier, NEFON_B4_SPECSPLICE_K4=0) draft_mtp_batch skips its cudaStreamSynchronize and a 1-block kernel packs the verify draft rows straight from the device BatchMtpDraftCtrl (fixed layout M=B*(K+1), 100% TVD=0, fail-closed to the legacy 2-sync path otherwise); default 0 = bit-identical legacy"),
+        // ---- Wave-134-B (CONTRACT_09): JCGA-EXL3 guard + B4-ZeroWeight-Think (0 B, default OFF) ----
+        detail::mk_bool("NEFON_B4_ZEROWEIGHT_THINK", "0",
+                        "Wave-134-B / CONTRACT_09: opt-in B4-ZeroWeight-Think hybrid Exec/AST + MoE-CD branch selector and headroom controller (0 B extra weights; default 0 = OFF)"),
+        detail::mk_bool("NEFON_JCGA_EXL3_GUARD", "0",
+                        "Wave-134-B / CONTRACT_09: opt-in JCGA-EXL3 dual-guarded suh/svh scale + cold-tier verifier (0 B VRAM, 0 kernel changes; default 0 = OFF)"),
     };
     return reg;
 }
@@ -2524,6 +2553,9 @@ inline const std::vector<Conflict>& conflicts() {
         {"NEFON_V4_SKIP_ON_EFFORT_NONE", "NEFON_V4_NONE_ADAPTIVE", "warning",
          "Direct effort=none (NEFON_V4_SKIP_ON_EFFORT_NONE=1) rejects unsupported "
          "NEFON_V4_NONE_ADAPTIVE=1 override"},
+        {"NEFON_B4_ZERO_SYNC_DRAFT_VERIFY", "NEFON_B4_SPECSPLICE_K4", "warning",
+         "SpecSplice selects/overrides MTP draft ids on the host and needs the synced draft ids; "
+         "NEFON_B4_SPECSPLICE_K4=1 forces the legacy 2-sync path (zero-sync never engages)"},
     };
     return c;
 }

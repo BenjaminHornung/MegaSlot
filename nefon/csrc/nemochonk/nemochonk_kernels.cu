@@ -40914,6 +40914,47 @@ void launch_batch_compute_accept_counts(
         d_argmax, d_sample_out, d_token_ids, d_row_off, d_slot_dk, d_accept_counts, B, d_slot_stop_toks);
 }
 
+namespace {
+
+// Wave-134-C (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY): one thread per slot patches the fixed-layout verify
+// packet straight from the device draft ctrl. 1 block x 32 threads, 0 B dynamic smem, no spills.
+// Shared logic lives in nemochonk_w134_c_zero_sync_draft_verify.hpp (host+device, one implementation).
+__global__ __launch_bounds__(32)
+void w134c_pack_verify_draft_pkt_kernel(
+    const BatchMtpDraftCtrl* __restrict__ d_ctrl,
+    int32_t* __restrict__ token_ids,
+    int32_t* __restrict__ verify_draft_ids,
+    const int32_t* __restrict__ row_off,
+    int32_t* __restrict__ slot_dk,
+    const int32_t* __restrict__ slot_ids,
+    int B,
+    int K,
+    int vocab)
+{
+    const int b = static_cast<int>(threadIdx.x);
+    if (b >= B) return;
+    hf::nemochonk::w134c::pack_verify_draft_slot(
+        *d_ctrl, b, K, vocab, token_ids, verify_draft_ids, row_off, slot_dk, slot_ids);
+}
+
+} // namespace
+
+void launch_w134c_pack_verify_draft_pkt(
+    BatchMtpDraftCtrl* d_ctrl,
+    const W134cVerifyPktView& pkt,
+    int B,
+    int K,
+    int vocab,
+    cudaStream_t stream)
+{
+    if (!d_ctrl || !pkt.token_ids || !pkt.verify_draft_ids || !pkt.row_off || !pkt.slot_dk || !pkt.slot_ids ||
+        B <= 0 || B > kBatchMtpMaxSlots || K < 1 || K > hf::nemochonk::w134c::kMaxDraftK || vocab <= 0) {
+        throw std::invalid_argument("launch_w134c_pack_verify_draft_pkt: invalid arguments");
+    }
+    w134c_pack_verify_draft_pkt_kernel<<<1, 32, 0, stream>>>(
+        d_ctrl, pkt.token_ids, pkt.verify_draft_ids, pkt.row_off, pkt.slot_dk, pkt.slot_ids, B, K, vocab);
+}
+
 void launch_mask_reserved_logits_992_995(
     float* d_logits,
     int M,
