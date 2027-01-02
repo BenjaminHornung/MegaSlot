@@ -10819,6 +10819,15 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     b4_gdp_f3_fused_out_res_sumsq_= resolve_bool_env("NEFON_B4_GDP_F3_FUSED_OUT_RES_SUMSQ", false);
     b4_gdp_f1_coltiled_qkv_gate_  = resolve_bool_env("NEFON_B4_GDP_F1_COLTILED_QKV_GATE", false);
     b4_mall_nt_tier2_bypass_      = resolve_bool_env("NEFON_B4_MALL_NT_TIER2_BYPASS", false);
+    w146_f1_calls_ = 0;
+    w146_f1_fallbacks_ = 0;
+    w146_f1_last_reject_ = w146a::F1RejectReason::None;
+    w146_f2_calls_ = 0;
+    w146_f2_fallbacks_ = 0;
+    w146_f2_last_reject_ = w146a::F2RejectReason::None;
+    w146_f3_calls_ = 0;
+    w146_f3_fallbacks_ = 0;
+    w146_f3_last_reject_ = w146a::F3RejectReason::None;
     b4_pkt_indexer_enabled_ = resolve_bool_env("NEFON_B4_PKT_DRIVEN_INDEXER", false);
     b4_pkt_indexer_calls_.store(0, std::memory_order_relaxed);
     b4_pkt_indexer_fallbacks_.store(0, std::memory_order_relaxed);
@@ -34234,6 +34243,13 @@ void NemoChonkEngine::init_w146a_gdp_if_enabled() {
                 h_gdp_spectral_anchor_byte_mask_.assign(total_heads, 0u);
             }
         }
+        gdp_spectral_anchor_has_nonzero_mask_ = false;
+        for (uint8_t b : h_gdp_spectral_anchor_byte_mask_) {
+            if (b != 0u) {
+                gdp_spectral_anchor_has_nonzero_mask_ = true;
+                break;
+            }
+        }
         gdp_spectral_anchor_byte_mask_bytes_ = total_heads * sizeof(uint8_t);
         HF_CUDA_CHECK(cudaMalloc(&d_gdp_spectral_anchor_byte_mask_, gdp_spectral_anchor_byte_mask_bytes_));
         HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -34341,6 +34357,7 @@ void NemoChonkEngine::release_w146a_gdp() noexcept {
     gdp_f3_inv_rms_bytes_ = 0;
     gdp_f3_valid_ = false;
     gdp_f3_valid_m_ = 0;
+    gdp_spectral_anchor_has_nonzero_mask_ = false;
 }
 
 bool NemoChonkEngine::arm_gdp_spectral_anchor(int steps) noexcept {
@@ -43836,10 +43853,9 @@ void NemoChonkEngine::run_mixer(
         bool w146a_f1_packed_f2 = false;
         gdp_f3_valid_ = false;
         gdp_f3_valid_m_ = 0;
-        // Wave-146-A: NEW F1 Col-Tiled QKV+Gate+Decay+Beta BF16 projection (default OFF).
-        // When both F1+F2 are ON on a uniform batch, F1 writes Q/K/V directly into F2's
-        // contiguous pack slices (eliminating F2's pack adapter). EXL3/LoRA/M>16 stay on
-        // the 100% untouched legacy can_fuse_4 & fallback path.
+        // Wave-146-A / Wave-148-A: F1 Col-Tiled QKV+Gate+Decay+Beta BF16 projection (default OFF).
+        // Strictly validates BF16 dense format, exact weight shapes, LoRA, and early-stop mask.
+        // Only direct-packs into F2's buffers when F2's FULL strict eligibility check passes.
         if (b4_gdp_f1_coltiled_qkv_gate_ && bw.gdp_wq.ptr != nullptr) {
             const bool f1_all_bf16 =
                 !bw.gdp_wq.is_exl3 && !bw.gdp_wq.is_q4 && !bw.gdp_wq.is_fp8 &&
@@ -43853,6 +43869,13 @@ void NemoChonkEngine::run_mixer(
                 runtime_lora_slot_active(bw.lora_slot_gdp_wk) ||
                 runtime_lora_slot_active(bw.lora_slot_gdp_wv) ||
                 runtime_lora_slot_active(bw.lora_slot_gdp_wo_gate);
+            const bool f1_shapes_match =
+                bw.gdp_wq.rows == q_dim && bw.gdp_wq.cols == H &&
+                bw.gdp_wk.rows == k_dim && bw.gdp_wk.cols == H &&
+                bw.gdp_wv.rows == v_dim && bw.gdp_wv.cols == H &&
+                bw.gdp_wo_gate.rows == V_H * DV && bw.gdp_wo_gate.cols == H &&
+                bw.gdp_w_decay.rows == V_H && bw.gdp_w_decay.cols == H &&
+                bw.gdp_w_beta.rows == V_H * R_HH && bw.gdp_w_beta.cols == H;
             w146a::F1WiringInput f1_in{};
             f1_in.flag_on = b4_gdp_f1_coltiled_qkv_gate_;
             f1_in.all_bf16_dense = f1_all_bf16;
@@ -43871,14 +43894,40 @@ void NemoChonkEngine::run_mixer(
                                 d_buf_beta_ != nullptr && bw.gdp_wk.ptr != nullptr &&
                                 bw.gdp_wv.ptr != nullptr && bw.gdp_wo_gate.ptr != nullptr &&
                                 bw.gdp_w_decay.ptr != nullptr && bw.gdp_w_beta.ptr != nullptr);
-            if (w146a::f1_coltiled_eligible(f1_in)) {
-                const bool f2_direct_pack =
-                    b4_gdp_wy_bs_int16_lds_ && d_batch_pkt != nullptr && d_gdp_f2_pack_buf_ != nullptr &&
-                    w146a::plan_f2_uniform_batch(
-                        b4_gdp_wy_bs_int16_lds_, active_batch_num_slots_, M,
-                        h_batch_pkt_ ? h_batch_pkt_->row_off : nullptr,
-                        h_batch_pkt_ ? h_batch_pkt_->slot_dk : nullptr,
-                        save_spec_hist, gdp_use_v4_m2_lane, QK_H, V_H, DK, DV, R_HH).eligible;
+            const auto f1_rej = w146a::f1_coltiled_check_strict(
+                f1_in, f1_shapes_match, active_v4_early_stop_ != nullptr);
+            if (f1_rej == w146a::F1RejectReason::None) {
+                w146a::F2StrictInput f2_chk{};
+                f2_chk.flag_on = b4_gdp_wy_bs_int16_lds_;
+                f2_chk.ptrs_ready = (d_batch_pkt != nullptr &&
+                                     d_gdp_state_q_i16_ != nullptr && d_gdp_state_exp2_i8_ != nullptr &&
+                                     d_gdp_f2_pack_buf_ != nullptr && d_gdp_f2_out_buf_ != nullptr &&
+                                     d_buf_gdp_out_ != nullptr && bw.gdp_conv_w != nullptr &&
+                                     conv_st != nullptr && ssm_st != nullptr &&
+                                     d_buf_zgate_ != nullptr && bw.gdp_o_norm != nullptr);
+                f2_chk.gdp_ordinal = spec.gdp_ordinal;
+                f2_chk.num_gdp_layers = cfg_.num_gdp_layers;
+                f2_chk.B = active_batch_num_slots_;
+                f2_chk.M = M;
+                f2_chk.max_b = gdp_f2_max_b_;
+                f2_chk.max_c = gdp_f2_max_c_;
+                f2_chk.row_off = h_batch_pkt_ ? h_batch_pkt_->row_off : nullptr;
+                f2_chk.slot_dk = h_batch_pkt_ ? h_batch_pkt_->slot_dk : nullptr;
+                f2_chk.slot_ids = h_batch_pkt_ ? h_batch_pkt_->slot_ids : nullptr;
+                f2_chk.save_spec_hist = save_spec_hist;
+                f2_chk.use_v4_m2_lane = gdp_use_v4_m2_lane;
+                f2_chk.batch_delta_active = (active_batch_gdp_delta_active_ && batch_gdp_delta_max_drafts_ > 0);
+                f2_chk.v4_ro_ghost = active_batch_v4_ro_ghost_;
+                f2_chk.early_stop_active = (active_v4_early_stop_ != nullptr);
+                f2_chk.spectral_anchor_armed = gdp_spectral_anchor_armed();
+                f2_chk.slow_head_mask_active = gdp_spectral_anchor_has_nonzero_mask_;
+                f2_chk.QK_H = QK_H;
+                f2_chk.V_H = V_H;
+                f2_chk.DK = DK;
+                f2_chk.DV = DV;
+                f2_chk.R = R_HH;
+                f2_chk.CK = CK;
+                const bool f2_direct_pack = w146a::plan_f2_batch_strict(f2_chk).eligible;
                 float* f1_out_q = f2_direct_pack ? (d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_q) : d_buf_qkv_;
                 float* f1_out_k = f2_direct_pack ? (d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_k) : nullptr;
                 float* f1_out_v = f2_direct_pack ? (d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_v) : nullptr;
@@ -43898,7 +43947,14 @@ void NemoChonkEngine::run_mixer(
                     w146a_f1_done = true;
                     w146a_f1_packed_f2 = f2_direct_pack;
                     gdp_zgate_done = true;
+                    ++w146_f1_calls_;
+                } else {
+                    ++w146_f1_fallbacks_;
+                    w146_f1_last_reject_ = w146a::F1RejectReason::LaunchError;
                 }
+            } else {
+                ++w146_f1_fallbacks_;
+                w146_f1_last_reject_ = f1_rej;
             }
         }
         if (!w146a_f1_done && bw.gdp_wq.ptr != nullptr) {
@@ -44312,18 +44368,49 @@ void NemoChonkEngine::run_mixer(
         }
         if (d_batch_pkt != nullptr) {
             bool w146a_f2_dispatched = false;
-            // Wave-146-A: live W145-C F2 (BS_INT16_POW2 Chunkwise-WY GDP-H3 LDS) dispatch.
-            // Uniform B=1..4 / M=4..16 only; ragged batches fail closed to legacy path.
-            if (b4_gdp_wy_bs_int16_lds_ && d_gdp_state_q_i16_ != nullptr &&
-                d_gdp_state_exp2_i8_ != nullptr && d_gdp_f2_pack_buf_ != nullptr &&
-                d_gdp_f2_out_buf_ != nullptr && d_buf_gdp_out_ != nullptr &&
-                spec.gdp_ordinal >= 0 && spec.gdp_ordinal < cfg_.num_gdp_layers) {
-                const auto f2_plan = w146a::plan_f2_uniform_batch(
-                    b4_gdp_wy_bs_int16_lds_, active_batch_num_slots_, M,
-                    h_batch_pkt_ ? h_batch_pkt_->row_off : nullptr,
-                    h_batch_pkt_ ? h_batch_pkt_->slot_dk : nullptr,
-                    save_spec_hist, gdp_use_v4_m2_lane, QK_H, V_H, DK, DV, R_HH);
-                if (f2_plan.eligible && f2_plan.B <= gdp_f2_max_b_ && f2_plan.C <= gdp_f2_max_c_) {
+            // Wave-146-A / Wave-148-A: live W145-C F2 (BS_INT16_POW2 Chunkwise-WY GDP-H3 LDS) dispatch.
+            // Fixed root causes:
+            //   1. Runs per-slot causal conv1d(CK=4)+SiLU+conv_state update + L2-norm(Q*inv_sqrt_dk, K)
+            //      before entering the WY-LDS kernel (previously passed raw d_buf_qkv_!).
+            //   2. Syncs FP32 ssm_st[slot_ids[b]] -> BS_INT16_POW2 before WY-LDS and scatters updated
+            //      BS_INT16_POW2 -> FP32 ssm_st[slot_ids[b]] after WY-LDS (previously read zeroed state!).
+            //   3. Passes slow_mask=nullptr / state_f32_slow=nullptr (prevents slot-0 aliasing!) and
+            //      fails closed on batch_delta, ro_ghost, early_stop, spectral_anchor, slow_head_mask,
+            //      ragged batches, or invalid/duplicate slot_ids with exact telemetry reject reasons.
+            if (b4_gdp_wy_bs_int16_lds_) {
+                const bool f2_ptrs_ready =
+                    (d_gdp_state_q_i16_ != nullptr && d_gdp_state_exp2_i8_ != nullptr &&
+                     d_gdp_f2_pack_buf_ != nullptr && d_gdp_f2_out_buf_ != nullptr &&
+                     d_buf_gdp_out_ != nullptr && bw.gdp_conv_w != nullptr &&
+                     conv_st != nullptr && ssm_st != nullptr &&
+                     d_buf_qkv_ != nullptr && d_buf_zgate_ != nullptr && bw.gdp_o_norm != nullptr);
+                w146a::F2StrictInput f2_in{};
+                f2_in.flag_on = b4_gdp_wy_bs_int16_lds_;
+                f2_in.ptrs_ready = f2_ptrs_ready;
+                f2_in.gdp_ordinal = spec.gdp_ordinal;
+                f2_in.num_gdp_layers = cfg_.num_gdp_layers;
+                f2_in.B = active_batch_num_slots_;
+                f2_in.M = M;
+                f2_in.max_b = gdp_f2_max_b_;
+                f2_in.max_c = gdp_f2_max_c_;
+                f2_in.row_off = h_batch_pkt_ ? h_batch_pkt_->row_off : nullptr;
+                f2_in.slot_dk = h_batch_pkt_ ? h_batch_pkt_->slot_dk : nullptr;
+                f2_in.slot_ids = h_batch_pkt_ ? h_batch_pkt_->slot_ids : nullptr;
+                f2_in.save_spec_hist = save_spec_hist;
+                f2_in.use_v4_m2_lane = gdp_use_v4_m2_lane;
+                f2_in.batch_delta_active = (active_batch_gdp_delta_active_ && batch_gdp_delta_max_drafts_ > 0);
+                f2_in.v4_ro_ghost = active_batch_v4_ro_ghost_;
+                f2_in.early_stop_active = (active_v4_early_stop_ != nullptr);
+                f2_in.spectral_anchor_armed = gdp_spectral_anchor_armed();
+                f2_in.slow_head_mask_active = gdp_spectral_anchor_has_nonzero_mask_;
+                f2_in.QK_H = QK_H;
+                f2_in.V_H = V_H;
+                f2_in.DK = DK;
+                f2_in.DV = DV;
+                f2_in.R = R_HH;
+                f2_in.CK = CK;
+                const auto f2_plan = w146a::plan_f2_batch_strict(f2_in);
+                if (f2_plan.eligible) {
                     launch_gdp_compute_gates(
                         d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
                         cfg_.gdp_has_decay_lower_bound, cfg_.gdp_decay_lower_bound,
@@ -44334,21 +44421,17 @@ void NemoChonkEngine::run_mixer(
                     float* const f2_v = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_v;
                     float* const f2_g = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_g_log;
                     float* const f2_b = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_beta;
-                    w146a::Status pack_st = w146a::Status::Ok;
-                    if (w146a_f1_packed_f2) {
-                        HF_CUDA_CHECK(cudaMemcpyAsync(
-                            f2_g, d_buf_g_, size_t(M) * size_t(V_H) * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_));
-                        HF_CUDA_CHECK(cudaMemcpyAsync(
-                            f2_b, d_buf_beta_sig_, size_t(M) * size_t(V_H * R_HH) * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_));
+                    const auto prep_st = w146a::launch_gdp_f2_conv_silu_l2_pack_slots(
+                        w146a_f1_packed_f2 ? nullptr : d_buf_qkv_,
+                        bw.gdp_conv_w, conv_st,
+                        d_buf_g_, d_buf_beta_sig_,
+                        d_batch_pkt->slot_ids, eff_conv_stride,
+                        f2_q, f2_k, f2_v, f2_g, f2_b,
+                        f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
+                    if (prep_st != w146a::Status::Ok) {
+                        ++w146_f2_fallbacks_;
+                        w146_f2_last_reject_ = w146a::F2RejectReason::PackError;
                     } else {
-                        pack_st = w146a::launch_gdp_f2_pack_inputs(
-                            d_buf_qkv_, d_buf_g_, d_buf_beta_sig_,
-                            f2_q, f2_k, f2_v, f2_g, f2_b,
-                            f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
-                    }
-                    if (pack_st == w146a::Status::Ok) {
                         const size_t layer_state_off =
                             static_cast<size_t>(spec.gdp_ordinal) *
                             static_cast<size_t>(gdp_f2_max_b_) *
@@ -44357,28 +44440,51 @@ void NemoChonkEngine::run_mixer(
                             static_cast<size_t>(spec.gdp_ordinal) *
                             static_cast<size_t>(gdp_f2_max_b_) *
                             static_cast<size_t>(V_H) * static_cast<size_t>(DV);
-                        const uint8_t* const slow_mask = d_gdp_spectral_anchor_byte_mask_
-                            ? (d_gdp_spectral_anchor_byte_mask_ +
-                               static_cast<size_t>(spec.gdp_ordinal) * static_cast<size_t>(V_H))
-                            : nullptr;
-                        const auto f2_st = w145c::launch_gdp_h3_wy_bs_int16_lds(
-                            f2_q, f2_k, f2_v, f2_g, f2_b,
-                            d_gdp_state_q_i16_ + layer_state_off,
-                            d_gdp_state_exp2_i8_ + layer_exp_off,
-                            slow_mask,
-                            (slow_mask != nullptr) ? ssm_st : nullptr,
-                            d_gdp_f2_out_buf_,
-                            f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
-                        if (f2_st == w145c::Status::Ok &&
-                            w146a::launch_gdp_f2_unpack_outputs(
-                                d_gdp_f2_out_buf_, d_buf_gdp_out_,
-                                f2_plan.B, f2_plan.C, V_H, DV, stream_) == w146a::Status::Ok) {
-                            launch_gdp_mamba2_gate_and_norm(
-                                d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm,
-                                M, V_H, DV, cfg_.norm_eps, stream_);
-                            w146a_f2_dispatched = true;
+                        int16_t* const st_q = d_gdp_state_q_i16_ + layer_state_off;
+                        int8_t* const st_e = d_gdp_state_exp2_i8_ + layer_exp_off;
+                        const auto sync_in_st = w146a::launch_gdp_f2_state_slots_fp32_to_bs_i16(
+                            ssm_st, d_batch_pkt->slot_ids, eff_ssm_stride,
+                            st_q, st_e, f2_plan.B, V_H, DV, DK, stream_);
+                        if (sync_in_st != w146a::Status::Ok) {
+                            ++w146_f2_fallbacks_;
+                            w146_f2_last_reject_ = w146a::F2RejectReason::SyncInError;
+                        } else {
+                            const auto f2_st = w145c::launch_gdp_h3_wy_bs_int16_lds(
+                                f2_q, f2_k, f2_v, f2_g, f2_b,
+                                st_q, st_e,
+                                /*slow_head_fp32_mask=*/nullptr,
+                                /*state_f32_slow=*/nullptr,
+                                d_gdp_f2_out_buf_,
+                                f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
+                            if (f2_st != w145c::Status::Ok) {
+                                ++w146_f2_fallbacks_;
+                                w146_f2_last_reject_ = w146a::F2RejectReason::KernelError;
+                            } else {
+                                const auto sync_out_st = w146a::launch_gdp_f2_state_slots_bs_i16_to_fp32(
+                                    st_q, st_e, d_batch_pkt->slot_ids, eff_ssm_stride,
+                                    ssm_st, f2_plan.B, V_H, DV, DK, stream_);
+                                const auto unpack_st = w146a::launch_gdp_f2_unpack_outputs(
+                                    d_gdp_f2_out_buf_, d_buf_gdp_out_,
+                                    f2_plan.B, f2_plan.C, V_H, DV, stream_);
+                                if (sync_out_st != w146a::Status::Ok) {
+                                    ++w146_f2_fallbacks_;
+                                    w146_f2_last_reject_ = w146a::F2RejectReason::SyncOutError;
+                                } else if (unpack_st != w146a::Status::Ok) {
+                                    ++w146_f2_fallbacks_;
+                                    w146_f2_last_reject_ = w146a::F2RejectReason::UnpackError;
+                                } else {
+                                    launch_gdp_mamba2_gate_and_norm(
+                                        d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm,
+                                        M, V_H, DV, cfg_.norm_eps, stream_);
+                                    w146a_f2_dispatched = true;
+                                    ++w146_f2_calls_;
+                                }
+                            }
                         }
                     }
+                } else {
+                    ++w146_f2_fallbacks_;
+                    w146_f2_last_reject_ = f2_plan.reject_reason;
                 }
             }
             if (w146a_f2_dispatched) {
@@ -45175,14 +45281,18 @@ void NemoChonkEngine::run_mixer(
             launch_linear(bw.gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, false, d_scratch_bf16_, cublas_, stream_, active_v4_pair_mall_nt_.dense, active_v4_early_stop_);
         }
         apply_runtime_lora_if_targeted(bw.lora_slot_gdp_wo, d_buf_gdp_out_, d_sublayer_y_, M, V_H * DV, H);
-        // Wave-146-A: live W145-C F3 fused gate+residual+sum_sq/inv_rms handoff (default OFF).
-        // Respects wide_res_fp24_, runtime_lora on gdp_wo, and wo_prequant_gem fail-closed bounds.
+        // Wave-146-A / Wave-148-A: strict post-gdp_wo safety guard for W145-C F3 kernel.
+        // In GDP-H3, silu(z_gate) is applied pre-gdp_wo on [M, V_H*DV] (1536 != H=3072)
+        // and residuals are combined via wr_write_dual_read. Calling F3 post-gdp_wo with
+        // d_buf_zgate_ would double-gate and over-read d_buf_zgate_ by 2x (OOB GPU read!).
+        // Fails closed cleanly with exact telemetry reject reason.
         if (b4_gdp_f3_fused_out_res_sumsq_) {
             const bool f3_ptrs_ok =
                 (d_sublayer_y_ != nullptr && d_buf_zgate_ != nullptr && d_mixed_ != nullptr &&
                  d_gdp_f3_x_out_ != nullptr && d_gdp_f3_sum_sq_ != nullptr && d_gdp_f3_inv_rms_ != nullptr);
-            const auto f3_dec = w146a::evaluate_f3_wiring_eligibility(
-                b4_gdp_f3_fused_out_res_sumsq_, M, H,
+            const auto f3_dec = w146a::evaluate_f3_post_wo_safety(
+                b4_gdp_f3_fused_out_res_sumsq_, M, H, V_H * DV,
+                (cfg_.num_residuals > 1 || d_streams_ != nullptr),
                 wide_res_fp24_,
                 runtime_lora_slot_active(bw.lora_slot_gdp_wo),
                 wo_prequant_gem,
@@ -45195,7 +45305,14 @@ void NemoChonkEngine::run_mixer(
                 if (f3_st == w145c::Status::Ok) {
                     gdp_f3_valid_ = true;
                     gdp_f3_valid_m_ = M;
+                    ++w146_f3_calls_;
+                } else {
+                    ++w146_f3_fallbacks_;
+                    w146_f3_last_reject_ = w146a::F3RejectReason::LaunchError;
                 }
+            } else {
+                ++w146_f3_fallbacks_;
+                w146_f3_last_reject_ = f3_dec.reject_reason;
             }
         }
         if (prof_chunk_active_) prof_mark(kProfDense);

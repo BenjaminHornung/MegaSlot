@@ -4193,6 +4193,18 @@ if(BUILD_TESTING)
     target_link_options(test_w146_a_f1_f2_f3_wiring_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w146_a_f1_f2_f3_wiring_cpu COMMAND test_w146_a_f1_f2_f3_wiring_cpu)
 
+    # CPU-only: Wave-148-A forensic regression & B=4 M=12 parity suite for W146-A F1/F2/F3 fixes.
+    add_executable(test_w148_a_f1_f2_f3_b4_parity_cpu tests/test_w148_a_f1_f2_f3_b4_parity_cpu.cpp)
+    target_include_directories(test_w148_a_f1_f2_f3_b4_parity_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w148_a_f1_f2_f3_b4_parity_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w148_a_f1_f2_f3_b4_parity_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w148_a_f1_f2_f3_b4_parity_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w148_a_f1_f2_f3_b4_parity_cpu COMMAND test_w148_a_f1_f2_f3_b4_parity_cpu)
+
     # CPU-only: Wave-146-D N102-Z8 Wave32 rANS + N101-H96A Slow-79 Kahan/Fast-689 BLK-INT8 + V20-C1 Whittle B=4 scheduler.
     add_executable(test_w146_d_rans_kahan_whittle_cpu tests/test_w146_d_rans_kahan_whittle_cpu.cpp)
     target_include_directories(test_w146_d_rans_kahan_whittle_cpu PRIVATE
@@ -4243,6 +4255,19 @@ if(BUILD_TESTING)
     target_link_options(test_w147_c_hawkes_blackwell_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w147_c_hawkes_blackwell_cpu COMMAND test_w147_c_hawkes_blackwell_cpu)
 
+    # CPU-only: Wave-148-B H177B Log-Space 5-State HMM Joint (M,K,R,alpha_wsp) Controller + live W147-C hook helper.
+    add_executable(test_w148_b_hmm_and_live_gov_cpu tests/test_w148_b_hmm_and_live_gov_cpu.cpp)
+    target_include_directories(test_w148_b_hmm_and_live_gov_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w148_b_hmm_and_live_gov_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w148_b_hmm_and_live_gov_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w148_b_hmm_and_live_gov_cpu PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_w148_b_hmm_and_live_gov_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w148_b_hmm_and_live_gov_cpu COMMAND test_w148_b_hmm_and_live_gov_cpu)
+
     # CPU-only: Wave-147-D V22-B1 BvN TDM switch + V22-B2 GF(256) fountain + H161C HYBRID_MIN8 cold floor.
     add_executable(test_w147_d_bvn_fountain_hybcold_cpu tests/test_w147_d_bvn_fountain_hybcold_cpu.cpp)
     target_include_directories(test_w147_d_bvn_fountain_hybcold_cpu PRIVATE
@@ -4254,6 +4279,30 @@ if(BUILD_TESTING)
         -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
     target_link_options(test_w147_d_bvn_fountain_hybcold_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w147_d_bvn_fountain_hybcold_cpu COMMAND test_w147_d_bvn_fountain_hybcold_cpu)
+
+    # CPU-only: Wave-148-C ZOOM30-1 FastCDC (Gear dual-mask avg=1024) + ZOOM30-3 Savitzky-Golay + RANSAC_300 telemetry.
+    add_executable(test_w148_c_fastcdc_and_sgransac_cpu tests/test_w148_c_fastcdc_and_sgransac_cpu.cpp)
+    target_include_directories(test_w148_c_fastcdc_and_sgransac_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w148_c_fastcdc_and_sgransac_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w148_c_fastcdc_and_sgransac_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w148_c_fastcdc_and_sgransac_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w148_c_fastcdc_and_sgransac_cpu COMMAND test_w148_c_fastcdc_and_sgransac_cpu)
+
+    # CPU-only: Wave-148-D V23-C HNF/SNF LDS+GDDR6 verifier + V23-B1 Edmonds matroid co-scheduler + V23-B2 Lovasz submodular cache & SFM.
+    add_executable(test_w148_d_snf_matroid_lovasz_cpu tests/test_w148_d_snf_matroid_lovasz_cpu.cpp)
+    target_include_directories(test_w148_d_snf_matroid_lovasz_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w148_d_snf_matroid_lovasz_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w148_d_snf_matroid_lovasz_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w148_d_snf_matroid_lovasz_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w148_d_snf_matroid_lovasz_cpu COMMAND test_w148_d_snf_matroid_lovasz_cpu)
 
     # CPU-only: native-linux pack / K, 32 clients connect at the same moment.
     add_executable(test_http_listen_burst_cpu tests/test_http_listen_burst_cpu.cpp)

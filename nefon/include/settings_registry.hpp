@@ -2525,6 +2525,9 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-147-C (ZOOM24-3 / V22-C): Exact Hawkes Avalanche Governor + Blackwell 4D Multi-SLA Controller (default OFF) ----
         detail::mk_bool("NEFON_B4_HAWKES_BLACKWELL_GOV", "0",
                         "Wave-147-C (ZOOM24-3 / V22-C): opt-in zero-alloc exact Hawkes self-exciting avalanche pacing governor and vector-valued Blackwell Approachability 4D multi-SLA :4481 advisory telemetry in /api/stats (default 0 = OFF)"),
+        // ---- Wave-148-B (H177B): Log-Space 5-State HMM Joint (M, K, R, alpha_wsp) Controller (default OFF) ----
+        detail::mk_bool("NEFON_B4_HMM_JOINT_CONTROLLER", "0",
+                        "Wave-148-B (H177B): opt-in zero-alloc log-space 5-state HMM joint (M, K, R, alpha_wsp) controller advisory telemetry in /api/stats with asymmetric DEEP_PROOF guard (default 0 = OFF)"),
         // ---- Wave-147-D (V22-B1 / V22-B2 / H161C): BvN TDM Switch, GF(256) Fountain, HYBRID_MIN Cold Floor (default OFF) ----
         detail::mk_bool("NEFON_OCULINK_BVN_TDM_SWITCH", "0",
                         "Wave-147-D (V22-B1): opt-in exact Birkhoff-von Neumann doubly-stochastic OCuLink/DMA TDM switch (Hopcroft-Karp peeling + Caratheodory K<=(N-1)^2+1, 0 collisions, 100% asymptotic capacity; default 0 = OFF)"),
@@ -2532,6 +2535,18 @@ inline const std::vector<Spec>& registry() {
                         "Wave-147-D (V22-B2): opt-in rateless GF(256) (poly=0x11D) fountain 0-RTT KV-page streamer with full-pivot Gauss-Jordan decode (default 0 = OFF)"),
         detail::mk_int("NEFON_MOE_GLOBAL_COLD_MIN_PER_LAYER", "0", 0, 512,
                        "Wave-147-D (H161C): opt-in per-layer minimum cold-expert floor (HYBRID_MIN*) for global cold-expert selector (0 = OFF / pure global; fail-closed if L*min > cold_slots)"),
+        // ---- Wave-148-C (ZOOM30-1 / ZOOM30-3): FastCDC Dual-Mask 1K Chunking + SG/RANSAC_300 Telemetry (default OFF) ----
+        detail::mk_bool("NEFON_PREFIX_FASTCDC_CHUNK1K", "0",
+                        "Wave-148-C (ZOOM30-1): opt-in exact Gear dual-mask normalized FastCDC prefix KV chunker (avg=1024, nc=2, GDP-H3 guard avg>=512 / band [1024,2048]; default 0 = OFF)"),
+        detail::mk_bool("NEFON_TELEMETRY_SG_RANSAC_FILTER", "0",
+                        "Wave-148-C (ZOOM30-3): opt-in exact Savitzky-Golay (MGS QR) and deterministic RANSAC_300 spike-proof thermal/latency telemetry filter (default 0 = OFF)"),
+        // ---- Wave-148-D (V23-C / V23-B1 / V23-B2): SNF Lattice Verifier, Edmonds Matroid Co-Scheduler, Lovasz Submodular Cache (default OFF) ----
+        detail::mk_bool("NEFON_SNF_LATTICE_CONFLICT_CERT", "0",
+                        "Wave-148-D (V23-C): opt-in exact __int128 HNF/SNF gfx1100 32-bank LDS & 24-ch GDDR6 zero-conflict compiler verifier (gcd(det(A), 96)==1, zero floats; default 0 = OFF)"),
+        detail::mk_bool("NEFON_DUALGPU_EDMONDS_MATROID_SCHED", "0",
+                        "Wave-148-D (V23-B1): opt-in exact Edmonds/Frank weighted matroid-intersection dual-GPU co-scheduler (Partition M1 intersect Transversal/Graphic M2; default 0 = OFF)"),
+        detail::mk_bool("NEFON_B4_LOVASZ_SUBMOD_CACHE", "0",
+                        "Wave-148-D (V23-B2): opt-in exact continuous Lovasz-extension submodular B=4 cache selector and projected-subgradient SFM (default 0 = OFF)"),
     };
     return reg;
 }

@@ -10,6 +10,7 @@
 #include "nemochonk_w143_f_exl3_m16_fused.hpp"
 #include "nemochonk_w142_a_elastic12_draft.hpp" // Wave-144-B: canonical sorted Elastic-12 key count (/api/stats)
 #include "nemochonk_w147_c_hawkes_blackwell_gov.hpp" // Wave-147-C: opt-in Hawkes + Blackwell 4D /api/stats telemetry (default OFF)
+#include "nemochonk_w148_b_hmm_controller.hpp" // Wave-148-B: live W147-C hooks + opt-in H177B HMM telemetry (default OFF)
 namespace hf::nemochonk {
 uint64_t w140a_dsa_mqa_fused_calls() noexcept;
 uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept;
@@ -77,6 +78,54 @@ namespace nemochonk {
 namespace {
 
 constexpr int kMaxSpecDraft = 16;
+
+// Wave-148-B: opt-in live W147-C Hawkes + Blackwell hooks & H177B HMM telemetry (both default OFF).
+inline bool w148b_hawkes_gov_enabled() noexcept {
+    static const bool on = []() noexcept {
+        const bool e = perf_audit::parse_bool_env(
+            hf::env::get("NEFON_B4_HAWKES_BLACKWELL_GOV"));
+        w148b::live_gov_observer().set_enabled(e);
+        return e;
+    }();
+    return on;
+}
+
+inline bool w148b_hmm_ctl_enabled() noexcept {
+    static const bool on = perf_audit::parse_bool_env(
+        hf::env::get("NEFON_B4_HMM_JOINT_CONTROLLER"));
+    return on;
+}
+
+inline uint8_t w148b_classify_msg_channel(const nlohmann::json& msgs) noexcept {
+    if (!msgs.is_array() || msgs.empty()) return 0u;
+    const auto& last = msgs.back();
+    if (!last.is_object()) return 0u;
+    const auto it = last.find("role");
+    if (it != last.end() && it->is_string()) {
+        const std::string& r = it->get_ref<const std::string&>();
+        if (r == "tool" || r == "function") return 1u;
+    }
+    return 0u;
+}
+
+inline void w148b_observe_completion(double prefill_ms,
+                                     double decode_ms,
+                                     double batch_agg_tps,
+                                     std::size_t gen_tokens,
+                                     std::size_t prompt_tokens,
+                                     std::size_t reused_tokens) noexcept {
+    if (!w148b_hawkes_gov_enabled()) return;
+    const double agg_tps = (batch_agg_tps > 0.0)
+        ? batch_agg_tps
+        : ((decode_ms > 0.0 && gen_tokens > 1)
+               ? (static_cast<double>(gen_tokens - 1) / (decode_ms * 1e-3))
+               : 0.0);
+    const double hit_frac = (prompt_tokens > 0)
+        ? (static_cast<double>(reused_tokens) / static_cast<double>(prompt_tokens))
+        : 0.0;
+    (void)w148b::live_gov_observer().observe_physical(
+        prefill_ms, agg_tps, w148b::kNominalTJuncC, hit_frac);
+}
 
 // Wave-56 Phase-A / Wave-80 GAP-01/07: Anthropic media pre-scan. Runs BEFORE
 // convert_anthropic_to_openai() so audio/video/V-JEPA/inputs_embeds can never be flattened away.
@@ -5530,6 +5579,9 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
     if (res.gen_ids.empty()) zero_output_.fetch_add(1);
 
     if (!res.aborted) {
+        w148b_observe_completion(
+            res.prefill_ms, res.decode_ms, res.batch_agg_tok_s,
+            res.gen_ids.size(), prompt_ids.size(), res.prefix_hit);
         const std::string l_client =
             client_name.empty() ? (is_anthropic ? "anthropic-api" : "openai-api") : client_name;
         live_monitor_.record_ledger_turn(
@@ -10935,6 +10987,9 @@ NemoChonkGenResult NemoChonkHttpServer::run_generation_impl(
     else             completed_.fetch_add(1);
 
     if (!res.aborted) {
+        w148b_observe_completion(
+            res.prefill_ms, res.decode_ms, res.batch_agg_tok_s,
+            res.gen_ids.size(), prompt_ids.size(), actual_reused);
         if (grammar_spec_pack_req && req_gsp_steps > 0) {
             std::fprintf(
                 stderr,
@@ -11165,6 +11220,9 @@ void NemoChonkHttpServer::record_batch_row_stats(const BatchCoalesceJob& job,
         ? (job.is_anthropic ? "anthropic-api" : "openai-api")
         : job.client_name;
     if (!res.aborted) {
+        w148b_observe_completion(
+            res.prefill_ms, res.decode_ms, res.batch_agg_tok_s,
+            res.gen_ids.size(), prompt_tokens, actual_reused);
         live_monitor_.record_ledger_turn(
             client,
             static_cast<uint64_t>(actual_reused),
@@ -13356,12 +13414,9 @@ void NemoChonkHttpServer::run() {
             }()},
             // WAVE-147-C (ZOOM24-3 / V22-C): opt-in Hawkes avalanche + Blackwell 4D multi-SLA advisory telemetry.
             {"hawkes_blackwell_gov", [&]() -> nlohmann::json {
-                static const bool gov_on = perf_audit::parse_bool_env(
-                    hf::env::get("NEFON_B4_HAWKES_BLACKWELL_GOV"));
-                if (!gov_on) {
+                if (!w148b_hawkes_gov_enabled()) {
                     return nlohmann::json{{"enabled", false}};
                 }
-                w147c::live_gov_state().set_enabled(true);
                 const w147c::LiveGovSnapshot gs = w147c::live_gov_state().snapshot();
                 return nlohmann::json{
                     {"enabled", true},
@@ -13376,6 +13431,40 @@ void NemoChonkHttpServer::run() {
                     {"worst_sla_margin", gs.worst_sla_margin}
                 };
             }()},
+            // WAVE-148-B (H177B): opt-in log-space 5-state HMM joint (M, K, R, alpha_wsp) advisory telemetry (default OFF).
+            {"hmm_joint_controller", [&]() -> nlohmann::json {
+                if (!w148b_hmm_ctl_enabled()) {
+                    return nlohmann::json{{"enabled", false}};
+                }
+                w148b::live_hmm_state().set_enabled(true);
+                const w148b::LiveHmmSnapshot hs = w148b::live_hmm_state().snapshot();
+                return nlohmann::json{
+                    {"enabled", true},
+                    {"steps", hs.steps},
+                    {"active_state", hs.active_state},
+                    {"active_state_name", w148b::state_name(hs.active_state)},
+                    {"m", hs.m},
+                    {"k", hs.k},
+                    {"r", hs.r},
+                    {"alpha_wsp", hs.alpha_wsp},
+                    {"dp_posterior", hs.dp_posterior},
+                    {"dp_dwell", hs.dp_dwell},
+                    {"mode_switches", hs.mode_switches},
+                    {"posterior", hs.posterior}
+                };
+            }()},
+            // WAVE-148-A: per-flag live telemetry for fixed F1/F2/F3 GDP-H3 wiring.
+            {"w146_f1_f2_f3", nlohmann::json{
+                {"f1_calls", engine_.w146_f1_calls()},
+                {"f1_fallbacks", engine_.w146_f1_fallbacks()},
+                {"f1_last_reject", engine_.w146_f1_last_reject_reason()},
+                {"f2_calls", engine_.w146_f2_calls()},
+                {"f2_fallbacks", engine_.w146_f2_fallbacks()},
+                {"f2_last_reject", engine_.w146_f2_last_reject_reason()},
+                {"f3_calls", engine_.w146_f3_calls()},
+                {"f3_fallbacks", engine_.w146_f3_fallbacks()},
+                {"f3_last_reject", engine_.w146_f3_last_reject_reason()}
+            }},
             {"pro7_async_vision", [&]() -> nlohmann::json {
                 const pro7_async_vision::Pro7AsyncVisionStats st = pro7_async_vision_
                     ? pro7_async_vision_->stats()
@@ -15030,6 +15119,10 @@ void NemoChonkHttpServer::run() {
     // =========================================================================
     svr.Post("/api/warm", [&](const httplib::Request& req, httplib::Response& res) {
         const uint64_t rid = ++req_count_;
+        if (w148b_hawkes_gov_enabled()) {
+            (void)w148b::live_gov_observer().observe_arrival(
+                w148b::monotonic_time_sec(), 0u);
+        }
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body);
@@ -15340,6 +15433,11 @@ void NemoChonkHttpServer::run() {
         const bool include_usage = body.contains("stream_options") && body["stream_options"].is_object() &&
                                    body["stream_options"].value("include_usage", false);
         const nlohmann::json messages = body.value("messages", nlohmann::json::array());
+        if (w148b_hawkes_gov_enabled()) {
+            (void)w148b::live_gov_observer().observe_arrival(
+                w148b::monotonic_time_sec(),
+                w148b_classify_msg_channel(messages));
+        }
         const nlohmann::json tools = body.value("tools", nlohmann::json::array());
 
         const std::string mc_hdr_raw = req.get_header_value("X-MegaSlot-MemCards");
@@ -16394,6 +16492,11 @@ void NemoChonkHttpServer::run() {
         nlohmann::json o_msgs, o_tools;
         std::vector<int> msg_breaks;
         convert_anthropic_to_openai(body, o_msgs, o_tools, &msg_breaks);
+        if (w148b_hawkes_gov_enabled()) {
+            (void)w148b::live_gov_observer().observe_arrival(
+                w148b::monotonic_time_sec(),
+                w148b_classify_msg_channel(o_msgs));
+        }
         preserve_anthropic_tool_input_order(req.body, o_msgs);
         const AnthropicCacheControlInfo cc_info = extract_anthropic_cache_control(body, msg_breaks);
 

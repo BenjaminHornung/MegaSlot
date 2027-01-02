@@ -148,12 +148,131 @@ struct F2PackLayout {
     }
 };
 
+inline constexpr float  kInvSqrtDk128       = 0.08838834764831845f; // 1.0f / sqrtf(128.0f), matches nemochonk_kernels.cu
+
+// ---- Pillar 1 (F2): Per-flag live telemetry reject reasons ----
+enum class F1RejectReason : uint8_t {
+    None            = 0,
+    FlagOff         = 1,
+    NotBf16Dense    = 2,
+    HasLora         = 3,
+    SmallProjDone   = 4,
+    ShapeMismatch   = 5,
+    PtrsNotReady    = 6,
+    EarlyStopActive = 7,
+    LaunchError     = 8,
+};
+
+inline const char* f1_reject_name(F1RejectReason r) noexcept {
+    switch (r) {
+        case F1RejectReason::None:            return "none";
+        case F1RejectReason::FlagOff:         return "flag_off";
+        case F1RejectReason::NotBf16Dense:    return "not_bf16_dense";
+        case F1RejectReason::HasLora:         return "has_lora";
+        case F1RejectReason::SmallProjDone:   return "small_proj_done";
+        case F1RejectReason::ShapeMismatch:   return "shape_mismatch";
+        case F1RejectReason::PtrsNotReady:    return "ptrs_not_ready";
+        case F1RejectReason::EarlyStopActive: return "early_stop_active";
+        case F1RejectReason::LaunchError:     return "launch_error";
+    }
+    return "unknown";
+}
+
+enum class F2RejectReason : uint8_t {
+    None                = 0,
+    FlagOff             = 1,
+    MissingPtrs         = 2,
+    BadLayerOrdinal     = 3,
+    BadGeometry         = 4,
+    SaveSpecHist        = 5,
+    V4M2Lane            = 6,
+    BatchDeltaActive    = 7,
+    V4RoGhost           = 8,
+    EarlyStopActive     = 9,
+    SpectralAnchorArmed = 10,
+    SlowHeadMaskActive  = 11,
+    RaggedBatch         = 12,
+    SlotIdInvalidOrDup  = 13,
+    F1DirectPackMismatch= 14,
+    PackError           = 15,
+    SyncInError         = 16,
+    KernelError         = 17,
+    UnpackError         = 18,
+    SyncOutError        = 19,
+};
+
+inline const char* f2_reject_name(F2RejectReason r) noexcept {
+    switch (r) {
+        case F2RejectReason::None:                 return "none";
+        case F2RejectReason::FlagOff:              return "flag_off";
+        case F2RejectReason::MissingPtrs:          return "missing_ptrs";
+        case F2RejectReason::BadLayerOrdinal:      return "bad_layer_ordinal";
+        case F2RejectReason::BadGeometry:          return "bad_geometry";
+        case F2RejectReason::SaveSpecHist:         return "save_spec_hist";
+        case F2RejectReason::V4M2Lane:             return "v4_m2_lane";
+        case F2RejectReason::BatchDeltaActive:     return "batch_delta_active";
+        case F2RejectReason::V4RoGhost:            return "v4_ro_ghost";
+        case F2RejectReason::EarlyStopActive:      return "early_stop_active";
+        case F2RejectReason::SpectralAnchorArmed:  return "spectral_anchor_armed";
+        case F2RejectReason::SlowHeadMaskActive:   return "slow_head_mask_active";
+        case F2RejectReason::RaggedBatch:          return "ragged_batch";
+        case F2RejectReason::SlotIdInvalidOrDup:   return "slot_id_invalid_or_dup";
+        case F2RejectReason::F1DirectPackMismatch: return "f1_direct_pack_mismatch";
+        case F2RejectReason::PackError:            return "pack_error";
+        case F2RejectReason::SyncInError:          return "sync_in_error";
+        case F2RejectReason::KernelError:          return "kernel_error";
+        case F2RejectReason::UnpackError:          return "unpack_error";
+        case F2RejectReason::SyncOutError:         return "sync_out_error";
+    }
+    return "unknown";
+}
+
+enum class F3RejectReason : uint8_t {
+    None                     = 0,
+    FlagOff                  = 1,
+    WideResFp24              = 2,
+    LoraOnWo                 = 3,
+    WoPrequantGem            = 4,
+    BadShape                 = 5,
+    MissingPtrs              = 6,
+    PostWoZGateShapeMismatch = 7,
+    WideResIncompatible      = 8,
+    LaunchError              = 9,
+};
+
+inline const char* f3_reject_name(F3RejectReason r) noexcept {
+    switch (r) {
+        case F3RejectReason::None:                     return "none";
+        case F3RejectReason::FlagOff:                  return "flag_off";
+        case F3RejectReason::WideResFp24:              return "wide_res_fp24";
+        case F3RejectReason::LoraOnWo:                 return "lora_on_wo";
+        case F3RejectReason::WoPrequantGem:            return "wo_prequant_gem";
+        case F3RejectReason::BadShape:                 return "bad_shape";
+        case F3RejectReason::MissingPtrs:              return "missing_ptrs";
+        case F3RejectReason::PostWoZGateShapeMismatch: return "post_wo_zgate_shape_mismatch";
+        case F3RejectReason::WideResIncompatible:      return "wide_res_incompatible";
+        case F3RejectReason::LaunchError:              return "launch_error";
+    }
+    return "unknown";
+}
+
+// Exact SiLU matching nemochonk_kernels.cu::silu_safe.
+inline float silu_safe_ref(float x) noexcept {
+    if (x >= 0.0f) {
+        const float e = std::exp(-x);
+        return x / (1.0f + e);
+    }
+    const float e = std::exp(x);
+    return x * (e / (1.0f + e));
+}
+
 // ---- Pillar 1 (F2): Uniform vs ragged batch packet guard ----
 struct F2BatchPlan {
-    bool   eligible = false;
-    int    B        = 0;
-    int    C        = 0;
-    Status status   = Status::InvalidShape;
+    bool           eligible      = false;
+    int            B             = 0;
+    int            C             = 0;
+    Status         status        = Status::InvalidShape;
+    F2RejectReason reject_reason = F2RejectReason::BadGeometry;
 };
 
 // Validates B=1..4, M in [B..16], M % B == 0, C = M/B in [1..kMaxChunkC].
@@ -177,30 +296,41 @@ inline F2BatchPlan plan_f2_uniform_batch(
     F2BatchPlan p{};
     if (!flag_on) {
         p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::FlagOff;
         return p;
     }
-    if (save_spec_hist || use_v4_m2_lane) {
+    if (save_spec_hist) {
         p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::SaveSpecHist;
+        return p;
+    }
+    if (use_v4_m2_lane) {
+        p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::V4M2Lane;
         return p;
     }
     if (B <= 0 || B > kMaxBatchB || M <= 0 || M > kMaxBatchM ||
         QK_H != V_H || V_H <= 0 || DK != kGdpDk || DV != kGdpDv || R != kGdpRank) {
         p.status = Status::InvalidShape;
+        p.reject_reason = F2RejectReason::BadGeometry;
         return p;
     }
     if ((M % B) != 0) {
         p.status = Status::RaggedBatch;
+        p.reject_reason = F2RejectReason::RaggedBatch;
         return p;
     }
     const int C = M / B;
     if (C <= 0 || C > kMaxChunkC) {
         p.status = Status::InvalidShape;
+        p.reject_reason = F2RejectReason::BadGeometry;
         return p;
     }
     if (row_off != nullptr) {
         for (int b = 0; b < B; ++b) {
             if (row_off[b] != b * C) {
                 p.status = Status::RaggedBatch;
+                p.reject_reason = F2RejectReason::RaggedBatch;
                 return p;
             }
         }
@@ -209,6 +339,7 @@ inline F2BatchPlan plan_f2_uniform_batch(
         for (int b = 0; b < B; ++b) {
             if (slot_dk[b] < 0 || (slot_dk[b] + 1) != C) {
                 p.status = Status::RaggedBatch;
+                p.reject_reason = F2RejectReason::RaggedBatch;
                 return p;
             }
         }
@@ -217,6 +348,121 @@ inline F2BatchPlan plan_f2_uniform_batch(
     p.B = B;
     p.C = C;
     p.status = Status::Ok;
+    p.reject_reason = F2RejectReason::None;
+    return p;
+}
+
+// Strict Wave-148-A F2 eligibility guard covering ALL real-silicon invariants:
+//   - rejects speculative batch_delta (no BatchGdpDeltaOut emitted by W145-C kernel)
+//   - rejects V4 read-only ghost (must not mutate conv_st / ssm_st)
+//   - rejects active early-stop mask (W145-C kernel does not honor d_early_stop)
+//   - rejects armed spectral anchor (W145-C kernel does not apply alpha_damp)
+//   - rejects non-zero slow-head mask (prevents aliasing slot 0 in state_f32_slow)
+//   - rejects negative or duplicate slot_ids (prevents concurrent write races)
+//   - enforces exact Core v7.5-S geometry (CK=4, QK_H=V_H=24, DK=128, DV=64, R=3)
+struct F2StrictInput {
+    bool           flag_on               = false;
+    bool           ptrs_ready            = false;
+    int            gdp_ordinal           = -1;
+    int            num_gdp_layers        = 0;
+    int            B                     = 0;
+    int            M                     = 0;
+    int            max_b                 = kMaxBatchB;
+    int            max_c                 = kMaxChunkC;
+    const int32_t* row_off               = nullptr;
+    const int32_t* slot_dk               = nullptr;
+    const int32_t* slot_ids              = nullptr;
+    bool           save_spec_hist        = false;
+    bool           use_v4_m2_lane        = false;
+    bool           batch_delta_active    = false;
+    bool           v4_ro_ghost           = false;
+    bool           early_stop_active     = false;
+    bool           spectral_anchor_armed = false;
+    bool           slow_head_mask_active = false;
+    int            QK_H                  = kGdpHeads;
+    int            V_H                   = kGdpHeads;
+    int            DK                    = kGdpDk;
+    int            DV                    = kGdpDv;
+    int            R                     = kGdpRank;
+    int            CK                    = 4;
+};
+
+inline F2BatchPlan plan_f2_batch_strict(const F2StrictInput& in) noexcept {
+    F2BatchPlan p{};
+    if (!in.flag_on) {
+        p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::FlagOff;
+        return p;
+    }
+    if (!in.ptrs_ready) {
+        p.status = Status::NullPointer;
+        p.reject_reason = F2RejectReason::MissingPtrs;
+        return p;
+    }
+    if (in.gdp_ordinal < 0 || in.gdp_ordinal >= in.num_gdp_layers) {
+        p.status = Status::InvalidShape;
+        p.reject_reason = F2RejectReason::BadLayerOrdinal;
+        return p;
+    }
+    if (in.batch_delta_active) {
+        p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::BatchDeltaActive;
+        return p;
+    }
+    if (in.v4_ro_ghost) {
+        p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::V4RoGhost;
+        return p;
+    }
+    if (in.early_stop_active) {
+        p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::EarlyStopActive;
+        return p;
+    }
+    if (in.spectral_anchor_armed) {
+        p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::SpectralAnchorArmed;
+        return p;
+    }
+    if (in.slow_head_mask_active) {
+        p.status = Status::InvalidParam;
+        p.reject_reason = F2RejectReason::SlowHeadMaskActive;
+        return p;
+    }
+    if (in.CK != 4 || in.V_H != kGdpHeads) {
+        p.status = Status::InvalidShape;
+        p.reject_reason = F2RejectReason::BadGeometry;
+        return p;
+    }
+    p = plan_f2_uniform_batch(
+        in.flag_on, in.B, in.M, in.row_off, in.slot_dk,
+        in.save_spec_hist, in.use_v4_m2_lane,
+        in.QK_H, in.V_H, in.DK, in.DV, in.R);
+    if (!p.eligible) return p;
+    if (p.B > in.max_b || p.C > in.max_c) {
+        p.eligible = false;
+        p.status = Status::InvalidShape;
+        p.reject_reason = F2RejectReason::BadGeometry;
+        return p;
+    }
+    if (in.slot_ids != nullptr) {
+        for (int b = 0; b < p.B; ++b) {
+            if (in.slot_ids[b] < 0) {
+                p.eligible = false;
+                p.status = Status::InvalidParam;
+                p.reject_reason = F2RejectReason::SlotIdInvalidOrDup;
+                return p;
+            }
+            for (int b2 = b + 1; b2 < p.B; ++b2) {
+                if (in.slot_ids[b] == in.slot_ids[b2]) {
+                    p.eligible = false;
+                    p.status = Status::AliasConflict;
+                    p.reject_reason = F2RejectReason::SlotIdInvalidOrDup;
+                    return p;
+                }
+            }
+        }
+    }
     return p;
 }
 
@@ -316,10 +562,232 @@ inline Status f2_unpack_outputs_ref(
     return Status::Ok;
 }
 
+// ---- Wave-148-A (F2): Per-slot conv1d(CK=4)+SiLU+L2-norm+pack & state sync CPU refs ----
+// Exact match to gdp_decode_fused_h3_batch_parallel_kernel:
+//   - conv_state[slot * conv_slot_stride + c * 3 + 0..2] = (h0, h1, h2)
+//   - conv_w[c * 4 + 0..3] = (w0, w1, w2, w3)
+//   - y = silu_safe(fma(w0, h0, fma(w1, h1, fma(w2, h2, w3 * x))))
+//   - Q L2-normed with rsqrt(sq + 1e-6) * kInvSqrtDk128
+//   - K L2-normed with rsqrt(sq + 1e-6)
+//   - V unnormalized after conv1d + SiLU
+//   - If qkv_in == nullptr, reads raw Q/K/V in-place from q_f2/k_f2/v_f2 (F1 direct-pack mode).
+inline Status f2_conv1d_silu_l2_pack_slots_ref(
+    const float* qkv_in,
+    const float* conv_w,
+    float* conv_state,
+    const float* g_log_in,
+    const float* beta_in,
+    const int32_t* slot_ids,
+    size_t conv_slot_stride,
+    float* q_f2,
+    float* k_f2,
+    float* v_f2,
+    float* g_f2,
+    float* beta_f2,
+    int B,
+    int C,
+    int n_heads = kGdpHeads,
+    int DK = kGdpDk,
+    int DV = kGdpDv,
+    int R = kGdpRank) noexcept
+{
+    if (!conv_w || !conv_state || !g_log_in || !beta_in || !slot_ids ||
+        !q_f2 || !k_f2 || !v_f2 || !g_f2 || !beta_f2) {
+        return Status::NullPointer;
+    }
+    if (B <= 0 || C <= 0 || n_heads <= 0 || DK != kGdpDk || DV != kGdpDv || R != kGdpRank) {
+        return Status::InvalidShape;
+    }
+    const size_t q_dim = static_cast<size_t>(n_heads) * static_cast<size_t>(DK);
+    const size_t k_dim = q_dim * static_cast<size_t>(R);
+    const size_t v_dim = static_cast<size_t>(n_heads) * static_cast<size_t>(R) * static_cast<size_t>(DV);
+    const size_t qkv_stride = q_dim + k_dim + v_dim;
+    const size_t g_dim = static_cast<size_t>(n_heads);
+    const size_t beta_dim = static_cast<size_t>(n_heads) * static_cast<size_t>(R);
+
+    for (int b = 0; b < B; ++b) {
+        const int slot = slot_ids[b];
+        if (slot < 0) continue;
+        float* c_slot = conv_state + static_cast<size_t>(slot) * conv_slot_stride;
+        for (int h = 0; h < n_heads; ++h) {
+            // Q: warp 0
+            {
+                const size_t q_ch_base = static_cast<size_t>(h) * static_cast<size_t>(DK);
+                for (int t = 0; t < C; ++t) {
+                    const int m = b * C + t;
+                    float* q_dst = q_f2 + static_cast<size_t>(m) * q_dim + q_ch_base;
+                    const float* q_src = qkv_in
+                        ? (qkv_in + static_cast<size_t>(m) * qkv_stride + q_ch_base)
+                        : q_dst;
+                    float y[kGdpDk];
+                    float sq = 0.0f;
+                    for (int d = 0; d < DK; ++d) {
+                        const size_t ch = q_ch_base + static_cast<size_t>(d);
+                        const float* w = conv_w + ch * 4u;
+                        float* st = c_slot + ch * 3u;
+                        const float x = q_src[d];
+                        const float val = silu_safe_ref(
+                            std::fma(w[0], st[0], std::fma(w[1], st[1], std::fma(w[2], st[2], w[3] * x))));
+                        st[0] = st[1]; st[1] = st[2]; st[2] = x;
+                        y[d] = val;
+                        sq = std::fma(val, val, sq);
+                    }
+                    const float inv = (1.0f / std::sqrt(sq + 1e-6f)) * kInvSqrtDk128;
+                    for (int d = 0; d < DK; ++d) q_dst[d] = y[d] * inv;
+                }
+            }
+            // K[0..R-1]
+            for (int u = 0; u < R; ++u) {
+                const size_t k_local_base = (static_cast<size_t>(h) * static_cast<size_t>(R) + static_cast<size_t>(u)) * static_cast<size_t>(DK);
+                const size_t k_ch_base = q_dim + k_local_base;
+                for (int t = 0; t < C; ++t) {
+                    const int m = b * C + t;
+                    float* k_dst = k_f2 + static_cast<size_t>(m) * k_dim + k_local_base;
+                    const float* k_src = qkv_in
+                        ? (qkv_in + static_cast<size_t>(m) * qkv_stride + k_ch_base)
+                        : k_dst;
+                    float y[kGdpDk];
+                    float sq = 0.0f;
+                    for (int d = 0; d < DK; ++d) {
+                        const size_t ch = k_ch_base + static_cast<size_t>(d);
+                        const float* w = conv_w + ch * 4u;
+                        float* st = c_slot + ch * 3u;
+                        const float x = k_src[d];
+                        const float val = silu_safe_ref(
+                            std::fma(w[0], st[0], std::fma(w[1], st[1], std::fma(w[2], st[2], w[3] * x))));
+                        st[0] = st[1]; st[1] = st[2]; st[2] = x;
+                        y[d] = val;
+                        sq = std::fma(val, val, sq);
+                    }
+                    const float inv = 1.0f / std::sqrt(sq + 1e-6f);
+                    for (int d = 0; d < DK; ++d) k_dst[d] = y[d] * inv;
+                }
+            }
+            // V[0..R-1]
+            for (int u = 0; u < R; ++u) {
+                const size_t v_local_base = (static_cast<size_t>(h) * static_cast<size_t>(R) + static_cast<size_t>(u)) * static_cast<size_t>(DV);
+                const size_t v_ch_base = q_dim + k_dim + v_local_base;
+                for (int t = 0; t < C; ++t) {
+                    const int m = b * C + t;
+                    float* v_dst = v_f2 + static_cast<size_t>(m) * v_dim + v_local_base;
+                    const float* v_src = qkv_in
+                        ? (qkv_in + static_cast<size_t>(m) * qkv_stride + v_ch_base)
+                        : v_dst;
+                    for (int d = 0; d < DV; ++d) {
+                        const size_t ch = v_ch_base + static_cast<size_t>(d);
+                        const float* w = conv_w + ch * 4u;
+                        float* st = c_slot + ch * 3u;
+                        const float x = v_src[d];
+                        const float val = silu_safe_ref(
+                            std::fma(w[0], st[0], std::fma(w[1], st[1], std::fma(w[2], st[2], w[3] * x))));
+                        st[0] = st[1]; st[1] = st[2]; st[2] = x;
+                        v_dst[d] = val;
+                    }
+                }
+            }
+            // g_log and beta
+            for (int t = 0; t < C; ++t) {
+                const size_t m = static_cast<size_t>(b * C + t);
+                g_f2[m * g_dim + static_cast<size_t>(h)] = g_log_in[m * g_dim + static_cast<size_t>(h)];
+                for (int u = 0; u < R; ++u) {
+                    const size_t bi = m * beta_dim + static_cast<size_t>(h) * static_cast<size_t>(R) + static_cast<size_t>(u);
+                    beta_f2[bi] = beta_in[bi];
+                }
+            }
+        }
+    }
+    return Status::Ok;
+}
+
+inline Status f2_state_slots_fp32_to_bs_i16_ref(
+    const float* state_f32_slots,
+    const int32_t* slot_ids,
+    size_t ssm_slot_stride,
+    int16_t* state_q_i16,
+    int8_t* state_exp2_i8,
+    int B,
+    int n_heads = kGdpHeads,
+    int DV = kGdpDv,
+    int DK = kGdpDk) noexcept
+{
+    if (!state_f32_slots || !slot_ids || !state_q_i16 || !state_exp2_i8) return Status::NullPointer;
+    if (B <= 0 || n_heads <= 0 || DV <= 0 || DK <= 0) return Status::InvalidShape;
+    for (int b = 0; b < B; ++b) {
+        const int slot = slot_ids[b];
+        if (slot < 0) continue;
+        const float* s_slot = state_f32_slots + static_cast<size_t>(slot) * ssm_slot_stride;
+        for (int h = 0; h < n_heads; ++h) {
+            for (int r = 0; r < DV; ++r) {
+                const size_t local_row = (static_cast<size_t>(h) * static_cast<size_t>(DV) + static_cast<size_t>(r));
+                const size_t dst_row = static_cast<size_t>(b) * static_cast<size_t>(n_heads * DV) + local_row;
+                const float* src = s_slot + local_row * static_cast<size_t>(DK);
+                int16_t* dst = state_q_i16 + dst_row * static_cast<size_t>(DK);
+                float row_max = 0.0f;
+                for (int c = 0; c < DK; ++c) {
+                    const float v = src[c];
+                    if (std::isfinite(v)) row_max = std::max(row_max, std::fabs(v));
+                }
+                int8_t exp2_val = 0;
+                float inv_scale = 0.0f;
+                if (std::isfinite(row_max) && row_max > 0.0f) {
+                    int e_frexp = 0;
+                    (void)std::frexp(row_max, &e_frexp);
+                    const int e = std::clamp(e_frexp - 1, kBsInt16MinExp, kBsInt16MaxExp);
+                    exp2_val = static_cast<int8_t>(e);
+                    inv_scale = std::ldexp(1.0f, kBsInt16Bias - e);
+                }
+                state_exp2_i8[dst_row] = exp2_val;
+                for (int c = 0; c < DK; ++c) {
+                    const float v = std::isfinite(src[c]) ? src[c] : 0.0f;
+                    const float qf = std::nearbyint(v * inv_scale);
+                    const float qc = std::clamp(qf, -static_cast<float>(kBsInt16MaxMag),
+                                                static_cast<float>(kBsInt16MaxMag));
+                    dst[c] = static_cast<int16_t>(static_cast<int>(qc));
+                }
+            }
+        }
+    }
+    return Status::Ok;
+}
+
+inline Status f2_state_slots_bs_i16_to_fp32_ref(
+    const int16_t* state_q_i16,
+    const int8_t* state_exp2_i8,
+    const int32_t* slot_ids,
+    size_t ssm_slot_stride,
+    float* state_f32_slots,
+    int B,
+    int n_heads = kGdpHeads,
+    int DV = kGdpDv,
+    int DK = kGdpDk) noexcept
+{
+    if (!state_q_i16 || !state_exp2_i8 || !slot_ids || !state_f32_slots) return Status::NullPointer;
+    if (B <= 0 || n_heads <= 0 || DV <= 0 || DK <= 0) return Status::InvalidShape;
+    for (int b = 0; b < B; ++b) {
+        const int slot = slot_ids[b];
+        if (slot < 0) continue;
+        float* s_slot = state_f32_slots + static_cast<size_t>(slot) * ssm_slot_stride;
+        for (int h = 0; h < n_heads; ++h) {
+            for (int r = 0; r < DV; ++r) {
+                const size_t local_row = (static_cast<size_t>(h) * static_cast<size_t>(DV) + static_cast<size_t>(r));
+                const size_t src_row = static_cast<size_t>(b) * static_cast<size_t>(n_heads * DV) + local_row;
+                const float scale = std::ldexp(1.0f, static_cast<int>(state_exp2_i8[src_row]) - kBsInt16Bias);
+                const int16_t* src = state_q_i16 + src_row * static_cast<size_t>(DK);
+                float* dst = s_slot + local_row * static_cast<size_t>(DK);
+                for (int c = 0; c < DK; ++c) {
+                    dst[c] = static_cast<float>(src[c]) * scale;
+                }
+            }
+        }
+    }
+    return Status::Ok;
+}
+
 // ---- Pillar 2 (F3): Live wiring eligibility guard ----
 struct F3WiringDecision {
-    bool   eligible = false;
-    Status status   = Status::InvalidParam;
+    bool           eligible      = false;
+    Status         status        = Status::InvalidParam;
+    F3RejectReason reject_reason = F3RejectReason::FlagOff;
 };
 
 inline F3WiringDecision evaluate_f3_wiring_eligibility(
@@ -334,22 +802,74 @@ inline F3WiringDecision evaluate_f3_wiring_eligibility(
     F3WiringDecision d{};
     if (!flag_on) {
         d.status = Status::InvalidParam;
+        d.reject_reason = F3RejectReason::FlagOff;
         return d;
     }
-    if (wide_res_fp24 || runtime_lora_on_wo || wo_prequant_gem) {
+    if (wide_res_fp24) {
         d.status = Status::InvalidParam;
+        d.reject_reason = F3RejectReason::WideResFp24;
+        return d;
+    }
+    if (runtime_lora_on_wo) {
+        d.status = Status::InvalidParam;
+        d.reject_reason = F3RejectReason::LoraOnWo;
+        return d;
+    }
+    if (wo_prequant_gem) {
+        d.status = Status::InvalidParam;
+        d.reject_reason = F3RejectReason::WoPrequantGem;
         return d;
     }
     if (M <= 0 || M > kMaxBatchM || H <= 0) {
         d.status = Status::InvalidShape;
+        d.reject_reason = F3RejectReason::BadShape;
         return d;
     }
     if (!ptrs_ready) {
         d.status = Status::NullPointer;
+        d.reject_reason = F3RejectReason::MissingPtrs;
         return d;
     }
     d.eligible = true;
     d.status = Status::Ok;
+    d.reject_reason = F3RejectReason::None;
+    return d;
+}
+
+// Strict Wave-148-A post-gdp_wo safety guard for w145c_gdp_f3_gate_res_sumsq_kernel.
+// In GDP-H3:
+//   1. silu(z_gate) is applied PRE-gdp_wo on [M, V_H * DV] (z_dim=1536 != H=3072).
+//      Calling w145c_gdp_f3_gate_res_sumsq_kernel post-gdp_wo with d_buf_zgate_
+//      both double-gates AND over-reads d_buf_zgate_ by 2x (OOB GPU read!).
+//   2. Wide-residual models combine d_sublayer_y_ via wr_write_dual_read, NOT
+//      simple x_in + silu(z_gate) * o_proj.
+// Fails closed cleanly on either structural mismatch so logits and memory are never corrupted.
+inline F3WiringDecision evaluate_f3_post_wo_safety(
+    bool flag_on,
+    int M,
+    int H,
+    int z_dim,
+    bool wide_res_active,
+    bool wide_res_fp24,
+    bool runtime_lora_on_wo,
+    bool wo_prequant_gem,
+    bool ptrs_ready) noexcept
+{
+    F3WiringDecision d = evaluate_f3_wiring_eligibility(
+        flag_on, M, H, wide_res_fp24, runtime_lora_on_wo, wo_prequant_gem, ptrs_ready);
+    if (!d.eligible) return d;
+    if (z_dim != H) {
+        d.eligible = false;
+        d.status = Status::InvalidShape;
+        d.reject_reason = F3RejectReason::PostWoZGateShapeMismatch;
+        return d;
+    }
+    if (wide_res_active) {
+        d.eligible = false;
+        d.status = Status::InvalidParam;
+        d.reject_reason = F3RejectReason::WideResIncompatible;
+        return d;
+    }
     return d;
 }
 
@@ -380,6 +900,25 @@ inline bool f1_coltiled_eligible(const F1WiringInput& in) noexcept {
         return false;
     }
     return true;
+}
+
+inline F1RejectReason f1_coltiled_check_strict(
+    const F1WiringInput& in,
+    bool shapes_match,
+    bool early_stop_active) noexcept
+{
+    if (!in.flag_on) return F1RejectReason::FlagOff;
+    if (!in.all_bf16_dense) return F1RejectReason::NotBf16Dense;
+    if (in.has_qkv_lora) return F1RejectReason::HasLora;
+    if (in.small_proj_done) return F1RejectReason::SmallProjDone;
+    if (early_stop_active) return F1RejectReason::EarlyStopActive;
+    if (!in.ptrs_ready) return F1RejectReason::PtrsNotReady;
+    if (!shapes_match || in.M <= 0 || in.M > kMaxBatchM || in.H <= 0 ||
+        in.q_dim <= 0 || in.k_dim <= 0 || in.v_dim <= 0 ||
+        in.z_dim <= 0 || in.decay_dim <= 0 || in.beta_dim <= 0) {
+        return F1RejectReason::ShapeMismatch;
+    }
+    return F1RejectReason::None;
 }
 
 // Reference implementation matching w146a_gdp_f1_coltiled_qkv_gate_bf16_kernel exactly
@@ -609,6 +1148,51 @@ Status launch_gdp_f2_state_bs_i16_to_fp32(
     const int8_t* d_state_exp2_i8,
     const uint8_t* d_slow_head_mask,
     float* d_state_f32,
+    int B,
+    int n_heads,
+    int DV,
+    int DK,
+    cudaStream_t stream) noexcept;
+
+Status launch_gdp_f2_conv_silu_l2_pack_slots(
+    const float* d_qkv_in,
+    const float* d_conv_w,
+    float* d_conv_state,
+    const float* d_g_log_in,
+    const float* d_beta_in,
+    const int32_t* d_slot_ids,
+    size_t conv_slot_stride,
+    float* d_q_f2,
+    float* d_k_f2,
+    float* d_v_f2,
+    float* d_g_f2,
+    float* d_beta_f2,
+    int B,
+    int C,
+    int n_heads,
+    int DK,
+    int DV,
+    int R,
+    cudaStream_t stream) noexcept;
+
+Status launch_gdp_f2_state_slots_fp32_to_bs_i16(
+    const float* d_state_f32_slots,
+    const int32_t* d_slot_ids,
+    size_t ssm_slot_stride,
+    int16_t* d_state_q_i16,
+    int8_t* d_state_exp2_i8,
+    int B,
+    int n_heads,
+    int DV,
+    int DK,
+    cudaStream_t stream) noexcept;
+
+Status launch_gdp_f2_state_slots_bs_i16_to_fp32(
+    const int16_t* d_state_q_i16,
+    const int8_t* d_state_exp2_i8,
+    const int32_t* d_slot_ids,
+    size_t ssm_slot_stride,
+    float* d_state_f32_slots,
     int B,
     int n_heads,
     int DV,

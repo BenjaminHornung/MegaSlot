@@ -2013,6 +2013,16 @@ public:
     uint64_t b4_gdp_par_spectral_calls() const noexcept { return b4_gdp_par_spectral_calls_; }
     uint64_t b4_gdp_par_ghost_calls() const noexcept { return b4_gdp_par_ghost_calls_; }
     uint64_t b4_gdp_par_fallbacks() const noexcept { return b4_gdp_par_fallbacks_; }
+    // Wave-148-A: per-flag live telemetry for W146-A F1/F2/F3 (calls, fallbacks, last reject reason).
+    uint64_t    w146_f1_calls() const noexcept { return w146_f1_calls_; }
+    uint64_t    w146_f1_fallbacks() const noexcept { return w146_f1_fallbacks_; }
+    const char* w146_f1_last_reject_reason() const noexcept { return w146a::f1_reject_name(w146_f1_last_reject_); }
+    uint64_t    w146_f2_calls() const noexcept { return w146_f2_calls_; }
+    uint64_t    w146_f2_fallbacks() const noexcept { return w146_f2_fallbacks_; }
+    const char* w146_f2_last_reject_reason() const noexcept { return w146a::f2_reject_name(w146_f2_last_reject_); }
+    uint64_t    w146_f3_calls() const noexcept { return w146_f3_calls_; }
+    uint64_t    w146_f3_fallbacks() const noexcept { return w146_f3_fallbacks_; }
+    const char* w146_f3_last_reject_reason() const noexcept { return w146a::f3_reject_name(w146_f3_last_reject_); }
     // Wave-115 P1 telemetry accessors.
     float    b4_specdepth_h_easy_nats() const noexcept { return b4_specdepth_h_easy_nats_; }
     float    b4_specdepth_h_easy_persistent_nats() const noexcept { return b4_specdepth_h_easy_persistent_nats_; }
@@ -7164,6 +7174,17 @@ private:
     size_t   gdp_f3_inv_rms_bytes_ = 0;
     bool     gdp_f3_valid_ = false;
     int      gdp_f3_valid_m_ = 0;
+    bool     gdp_spectral_anchor_has_nonzero_mask_ = false;
+    // ---- Wave-148-A: per-flag live telemetry counters & last reject reasons ----
+    uint64_t              w146_f1_calls_ = 0;
+    uint64_t              w146_f1_fallbacks_ = 0;
+    w146a::F1RejectReason w146_f1_last_reject_ = w146a::F1RejectReason::None;
+    uint64_t              w146_f2_calls_ = 0;
+    uint64_t              w146_f2_fallbacks_ = 0;
+    w146a::F2RejectReason w146_f2_last_reject_ = w146a::F2RejectReason::None;
+    uint64_t              w146_f3_calls_ = 0;
+    uint64_t              w146_f3_fallbacks_ = 0;
+    w146a::F3RejectReason w146_f3_last_reject_ = w146a::F3RejectReason::None;
 
     // ---- Wave-96 T3: opt-in TKM-MTP (-0.625 MiB net VRAM), SA-HCB cycle mask, Gumbel alpha_h(T) ----
     bool tkm_mtp_enabled_ = false;
