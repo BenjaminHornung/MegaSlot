@@ -1,6 +1,7 @@
 #include "nemochonk_engine.hpp"
 #include "nemochonk_w150_a_f2_delta_f3_wideres_and_hmm_live.hpp"
 #include "nemochonk_w151_b_f1_exl3_f2_ghost_f3_full.hpp"
+#include "nemochonk_w152_a_f2_slowmask_f3_decensor.hpp" // Wave-152-A: F2 slow-anchor-head FP32 unlock + F3 dec.valid() false-reject fix
 #include "nemochonk_w142_a_elastic12_draft.hpp"
 #include "nemochonk_w143_c_elastic12_v4compact_gdp.hpp" // Wave-143-C: Elastic-12 caps + Pro-VII compaction unlock + W136-C early stop (pure C++20)
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
@@ -43955,6 +43956,15 @@ void NemoChonkEngine::run_mixer(
                 f2_chk.DV = DV;
                 f2_chk.R = R_HH;
                 f2_chk.CK = CK;
+                // WAVE-152-A: F2 (plain path) now accepts the slow-anchor mask when the per-layer
+                // byte mask is resident, so F1 may direct-pack into the F2 buffers in that case too.
+                // Still delegated to the conservative `plan_f2_batch_strict` (rejects batch_delta /
+                // ro_ghost), so the F2 dispatch below can never decline a direct-packed buffer.
+                if (f2_chk.slow_head_mask_active &&
+                    w152a::slow_head_mask_layer(
+                        d_gdp_spectral_anchor_byte_mask_, cfg_.num_gdp_layers, V_H, spec.gdp_ordinal) != nullptr) {
+                    f2_chk.slow_head_mask_active = false;
+                }
                 const bool f2_direct_pack = w146a::plan_f2_batch_strict(f2_chk).eligible;
                 float* f1_out_q = f2_direct_pack ? (d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_q) : d_buf_qkv_;
                 float* f1_out_k = f2_direct_pack ? (d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_k) : nullptr;
@@ -44489,7 +44499,15 @@ void NemoChonkEngine::run_mixer(
                     f2_din.allow_ro_ghost = f2_use_ro_ghost;
                     f2_din.ro_ghost_ptrs_ready = (f2_v4_pre_conv != nullptr && f2_v4_pre_ssm != nullptr);
                     f2_din.is_v4_m2_ro_ghost = (f2_use_ro_ghost && gdp_use_v4_m2_lane);
-                    const auto f2_plan = w151b::plan_f2_w151b_strict(f2_din);
+                    // WAVE-152-A: `slow_head_mask_active` is ACCEPTED when the per-layer byte mask
+                    // is resident (d_gdp_spectral_anchor_byte_mask_ + ordinal*V_H): slow spectral-anchor
+                    // heads take the exact FP32 state path inside the WY kernel, fast heads keep the
+                    // BS_INT16_POW2 LDS path. Every other W151-B reject reason is delegated verbatim.
+                    const uint8_t* const f2_slow_mask = w152a::slow_head_mask_layer(
+                        d_gdp_spectral_anchor_byte_mask_, cfg_.num_gdp_layers, V_H, spec.gdp_ordinal);
+                    const bool f2_slow_mask_ready =
+                        (!f2_in.slow_head_mask_active) || (f2_slow_mask != nullptr);
+                    const auto f2_plan = w152a::plan_f2_w152a_strict(f2_din, f2_slow_mask_ready);
                     if (f2_plan.eligible) {
                         launch_gdp_compute_gates(
                             d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
@@ -44529,7 +44547,7 @@ void NemoChonkEngine::run_mixer(
                             ++w146_f2_fallbacks_;
                             w146_f2_last_reject_ = w146a::F2RejectReason::PackError;
                         } else {
-                            const auto wy_st = w151b::launch_gdp_wy_bs_int16_delta_ghost_slot(
+                            const auto wy_st = w152a::launch_gdp_wy_bs_int16_delta_ghost_slot_slowmask(
                                 f2_q, f2_k, f2_v, f2_g, f2_b,
                                 src_ssm, d_batch_pkt->slot_ids, src_ssm_stride,
                                 f2_use_ro_ghost ? nullptr : f2_dl.d_row_draft_idx,
@@ -44542,6 +44560,7 @@ void NemoChonkEngine::run_mixer(
                                 v4_gdp_state_stride_,
                                 f2_par_plan.save_v4_m0_delta ? f2_m0_dl.dv : nullptr,
                                 f2_par_plan.save_v4_m0_delta ? f2_m0_dl.max_draft_rows : 0,
+                                f2_slow_mask, // WAVE-152-A: per-layer slow-anchor-head mask (nullptr => all fast)
                                 stream_);
                             if (wy_st != w146a::Status::Ok) {
                                 ++w146_f2_fallbacks_;
@@ -44567,7 +44586,18 @@ void NemoChonkEngine::run_mixer(
                         w146_f2_last_reject_ = f2_plan.reject_reason;
                     }
                 } else {
-                const auto f2_plan = w146a::plan_f2_batch_strict(f2_in);
+                // WAVE-152-A: the plain (no batch_delta, no ro_ghost) F2 path now shares ONE WY
+                // kernel with the delta/ghost path (slow-anchor-head aware, exact FP32 commit).
+                // Before: `plan_f2_batch_strict` rejected slow_head_mask, and the W145-C route
+                // (fp32->bs_i16 sync-in that SKIPS slow heads + slow_head_fp32_mask=nullptr)
+                // would have read a ZERO state for every slow head.
+                const uint8_t* const f2_slow_mask = w152a::slow_head_mask_layer(
+                    d_gdp_spectral_anchor_byte_mask_, cfg_.num_gdp_layers, V_H, spec.gdp_ordinal);
+                const bool f2_slow_mask_ready =
+                    (!f2_in.slow_head_mask_active) || (f2_slow_mask != nullptr);
+                w151b::F2W151bStrictInput f2_din{};
+                f2_din.base = f2_in;
+                const auto f2_plan = w152a::plan_f2_w152a_strict(f2_din, f2_slow_mask_ready);
                 if (f2_plan.eligible) {
                     launch_gdp_compute_gates(
                         d_buf_decay_, d_buf_beta_, bw.gdp_a_log, bw.gdp_dt_bias,
@@ -44579,64 +44609,47 @@ void NemoChonkEngine::run_mixer(
                     float* const f2_v = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_v;
                     float* const f2_g = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_g_log;
                     float* const f2_b = d_gdp_f2_pack_buf_ + gdp_f2_pack_layout_.off_beta;
-                    const auto prep_st = w146a::launch_gdp_f2_conv_silu_l2_pack_slots(
+                    const auto prep_st = w151b::launch_gdp_f2_conv_silu_l2_pack_delta_ghost_slots(
                         w146a_f1_packed_f2 ? nullptr : d_buf_qkv_,
                         bw.gdp_conv_w, conv_st,
                         d_buf_g_, d_buf_beta_sig_,
                         d_batch_pkt->slot_ids, eff_conv_stride,
                         f2_q, f2_k, f2_v, f2_g, f2_b,
-                        f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
+                        nullptr, 0, nullptr, nullptr, nullptr,
+                        f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH,
+                        /*ro_ghost=*/false,
+                        nullptr, 0u, nullptr, nullptr, nullptr, 0,
+                        stream_);
                     if (prep_st != w146a::Status::Ok) {
                         ++w146_f2_fallbacks_;
                         w146_f2_last_reject_ = w146a::F2RejectReason::PackError;
                     } else {
-                        const size_t layer_state_off =
-                            static_cast<size_t>(spec.gdp_ordinal) *
-                            static_cast<size_t>(gdp_f2_max_b_) *
-                            static_cast<size_t>(V_H) * static_cast<size_t>(DV) * static_cast<size_t>(DK);
-                        const size_t layer_exp_off =
-                            static_cast<size_t>(spec.gdp_ordinal) *
-                            static_cast<size_t>(gdp_f2_max_b_) *
-                            static_cast<size_t>(V_H) * static_cast<size_t>(DV);
-                        int16_t* const st_q = d_gdp_state_q_i16_ + layer_state_off;
-                        int8_t* const st_e = d_gdp_state_exp2_i8_ + layer_exp_off;
-                        const auto sync_in_st = w146a::launch_gdp_f2_state_slots_fp32_to_bs_i16(
+                        const auto wy_st = w152a::launch_gdp_wy_bs_int16_delta_ghost_slot_slowmask(
+                            f2_q, f2_k, f2_v, f2_g, f2_b,
                             ssm_st, d_batch_pkt->slot_ids, eff_ssm_stride,
-                            st_q, st_e, f2_plan.B, V_H, DV, DK, stream_);
-                        if (sync_in_st != w146a::Status::Ok) {
+                            nullptr, 0, nullptr,
+                            d_gdp_f2_out_buf_,
+                            f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH,
+                            /*ro_ghost=*/false,
+                            nullptr, 0u, nullptr, 0,
+                            f2_slow_mask, // WAVE-152-A: per-layer slow-anchor-head mask
+                            stream_);
+                        if (wy_st != w146a::Status::Ok) {
                             ++w146_f2_fallbacks_;
-                            w146_f2_last_reject_ = w146a::F2RejectReason::SyncInError;
+                            w146_f2_last_reject_ = w146a::F2RejectReason::KernelError;
                         } else {
-                            const auto f2_st = w145c::launch_gdp_h3_wy_bs_int16_lds(
-                                f2_q, f2_k, f2_v, f2_g, f2_b,
-                                st_q, st_e,
-                                /*slow_head_fp32_mask=*/nullptr,
-                                /*state_f32_slow=*/nullptr,
-                                d_gdp_f2_out_buf_,
-                                f2_plan.B, f2_plan.C, V_H, DK, DV, R_HH, stream_);
-                            if (f2_st != w145c::Status::Ok) {
+                            const auto unpack_st = w146a::launch_gdp_f2_unpack_outputs(
+                                d_gdp_f2_out_buf_, d_buf_gdp_out_,
+                                f2_plan.B, f2_plan.C, V_H, DV, stream_);
+                            if (unpack_st != w146a::Status::Ok) {
                                 ++w146_f2_fallbacks_;
-                                w146_f2_last_reject_ = w146a::F2RejectReason::KernelError;
+                                w146_f2_last_reject_ = w146a::F2RejectReason::UnpackError;
                             } else {
-                                const auto sync_out_st = w146a::launch_gdp_f2_state_slots_bs_i16_to_fp32(
-                                    st_q, st_e, d_batch_pkt->slot_ids, eff_ssm_stride,
-                                    ssm_st, f2_plan.B, V_H, DV, DK, stream_);
-                                const auto unpack_st = w146a::launch_gdp_f2_unpack_outputs(
-                                    d_gdp_f2_out_buf_, d_buf_gdp_out_,
-                                    f2_plan.B, f2_plan.C, V_H, DV, stream_);
-                                if (sync_out_st != w146a::Status::Ok) {
-                                    ++w146_f2_fallbacks_;
-                                    w146_f2_last_reject_ = w146a::F2RejectReason::SyncOutError;
-                                } else if (unpack_st != w146a::Status::Ok) {
-                                    ++w146_f2_fallbacks_;
-                                    w146_f2_last_reject_ = w146a::F2RejectReason::UnpackError;
-                                } else {
-                                    launch_gdp_mamba2_gate_and_norm(
-                                        d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm,
-                                        M, V_H, DV, cfg_.norm_eps, stream_);
-                                    w146a_f2_dispatched = true;
-                                    ++w146_f2_calls_;
-                                }
+                                launch_gdp_mamba2_gate_and_norm(
+                                    d_buf_gdp_out_, d_buf_zgate_, bw.gdp_o_norm,
+                                    M, V_H, DV, cfg_.norm_eps, stream_);
+                                w146a_f2_dispatched = true;
+                                ++w146_f2_calls_;
                             }
                         }
                     }
@@ -53372,9 +53385,14 @@ void NemoChonkEngine::run_block_multi(
                  d_sublayer_y_ != nullptr && bw.attn_conn.write_logit != nullptr &&
                  bw.attn_conn.retention_logit != nullptr && bw.ffn_conn.read_logit != nullptr &&
                  d_ffn_in_ != nullptr && d_gdp_f3_sum_sq_ != nullptr && d_gdp_f3_inv_rms_ != nullptr);
-            const auto dec_wr = w151b::evaluate_f3_wideres_fp24_full_eligibility(
+            // WAVE-152-A: `dec.valid()` is no longer an F3 reject. This WR is the MIXER-SIDE
+            // update (attn_conn write -> ffn_conn read); its legacy fallback right below is
+            // `wr_write_dual_read`, which never applies Decensor either (Decensor runs once per
+            // block in `emit_block_final_wr`). The fused kernel is the exact semantic twin of
+            // that fallback, so lifting the 777 live `wide_res_incompatible` fallbacks skips 0 decensor.
+            const auto dec_wr = w152a::evaluate_f3_wideres_fp24_mixer_wr_eligibility(
                 b4_gdp_f3_fused_out_res_sumsq_, wide_res_fp24_,
-                dec.valid(), M, H, R_RES, /*read_lim=*/-1, (wr_tile > 0 && M > wr_tile), ptrs_ok);
+                M, H, R_RES, /*read_lim=*/-1, (wr_tile > 0 && M > wr_tile), ptrs_ok);
             if (dec_wr.eligible) {
                 const auto f3_st = w151b::launch_gdp_f3_wideres_fp24_full(
                     d_streams_hi_, d_streams_lo_,

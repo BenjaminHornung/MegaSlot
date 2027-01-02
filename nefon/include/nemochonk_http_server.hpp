@@ -27,6 +27,7 @@
 #include "nemochonk_w134_e_threeway_draft_fusion.hpp" // Wave-134-E: 3-Way Zero-VRAM Draft Fusion (default OFF)
 #include "nemochonk_w143_a_vcache_grammar_drafter.hpp" // Wave-143-A: CCD0 V-Cache async grammar/suffix drafter + certified K=0 MTP (default OFF)
 #include "nemochonk_w144_e_rcu_vcache_trie_and_dyn_nret.hpp" // WAVE-145-B: CCD0 EPOCH_TAGGED_RCU shared repo trie live bridge (default OFF)
+#include "nemochonk_w153_e_block_verify_tool_copy_follow.hpp" // Wave-153-E: BlockVerify/ToolText/CopyFollow/Wide256 (default OFF)
 #include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree (+ WAVE-145-B guarded CoW-under-interleave FSM)
 #include "nemochonk_idle_gap_scheduler.hpp"   // Wave-98 T3: opt-in preemptible tool-call idle-gap scheduler
 #include "nemochonk_perf_audit.hpp"           // Wave-98 T3: silent-fallback conflict checker & audit header
@@ -9190,6 +9191,24 @@ inline bool parse_b4_vcache_shared_rcu_trie_env(const char* raw = nullptr) noexc
     return batch_unlock::parse_bool_flag(v, false);
 }
 
+// Wave-153-E: opt-in oMLX #7347 adaptation flags (all strict fail-closed default "0").
+inline bool parse_b4_block_verify_2403_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_B4_BLOCK_VERIFY_2403");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+inline bool parse_b4_tool_text_unescape_copy_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_B4_TOOL_TEXT_UNESCAPE_COPY");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+inline bool parse_b4_mtp_copy_follow_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_B4_MTP_COPY_FOLLOW");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+inline bool parse_schnellspur_v2_wide_256_env(const char* raw = nullptr) noexcept {
+    const char* v = raw ? raw : hf::env::get("NEFON_SCHNELLSPUR_V2_WIDE_256");
+    return batch_unlock::parse_bool_flag(v, false);
+}
+
 inline bool parse_pro7_async_opticpak_env(const char* raw = nullptr) noexcept {
     const char* v = raw ? raw : hf::env::get("NEFON_PRO7_ASYNC_OPTICPAK");
     return batch_unlock::parse_bool_flag(v, false);
@@ -11186,6 +11205,62 @@ public:
         return st;
     }
 
+    // Wave-153-E: lock-free telemetry snapshot for /api/stats.
+    struct W153eStats {
+        bool block_verify_2403_enabled = false;
+        bool tool_text_unescape_copy_enabled = false;
+        bool mtp_copy_follow_enabled = false;
+        bool schnellspur_v2_wide_256_enabled = false;
+        uint64_t b4_block_verify_2403_calls = 0;
+        uint64_t b4_block_verify_2403_kept_tokens = 0;
+        uint64_t b4_tool_text_blocks_scanned = 0;
+        uint64_t b4_tool_text_blocks_changed = 0;
+        uint64_t b4_tool_text_tokens_published = 0;
+        uint64_t b4_mtp_copy_follow_calls = 0;
+        uint64_t b4_mtp_copy_follow_tokens_added = 0;
+        uint64_t b4_mtp_copy_follow_rcu_used = 0;
+        uint64_t schnellspur_v2_wide_256_selected = 0;
+        uint64_t schnellspur_v2_wide_256_backoffs = 0;
+    };
+    W153eStats w153e_stats() const noexcept {
+        const auto& gt = w153e::telemetry();
+        W153eStats st{};
+        st.block_verify_2403_enabled = parse_b4_block_verify_2403_env();
+        st.tool_text_unescape_copy_enabled = parse_b4_tool_text_unescape_copy_env();
+        st.mtp_copy_follow_enabled = parse_b4_mtp_copy_follow_env();
+        st.schnellspur_v2_wide_256_enabled = parse_schnellspur_v2_wide_256_env();
+        st.b4_block_verify_2403_calls = gt.block_verify_calls.load(std::memory_order_relaxed);
+        st.b4_block_verify_2403_kept_tokens = gt.block_verify_kept_tokens.load(std::memory_order_relaxed);
+        st.b4_tool_text_blocks_scanned = w153e_tool_blocks_scanned_.load(std::memory_order_relaxed);
+        st.b4_tool_text_blocks_changed = w153e_tool_blocks_changed_.load(std::memory_order_relaxed);
+        st.b4_tool_text_tokens_published = w153e_tool_tokens_published_.load(std::memory_order_relaxed);
+        st.b4_mtp_copy_follow_calls = w153e_follow_calls_.load(std::memory_order_relaxed);
+        st.b4_mtp_copy_follow_tokens_added = w153e_follow_tokens_added_.load(std::memory_order_relaxed);
+        st.b4_mtp_copy_follow_rcu_used = w153e_follow_rcu_used_.load(std::memory_order_relaxed);
+        st.schnellspur_v2_wide_256_selected = gt.wide_copy_256_selected.load(std::memory_order_relaxed);
+        st.schnellspur_v2_wide_256_backoffs = gt.wide_copy_256_backoffs.load(std::memory_order_relaxed);
+        return st;
+    }
+    nlohmann::json w153e_stats_json() const {
+        const W153eStats st = w153e_stats();
+        return nlohmann::json{
+            {"b4_block_verify_2403_enabled", st.block_verify_2403_enabled},
+            {"b4_block_verify_2403_calls", st.b4_block_verify_2403_calls},
+            {"b4_block_verify_2403_kept_tokens", st.b4_block_verify_2403_kept_tokens},
+            {"b4_tool_text_unescape_copy_enabled", st.tool_text_unescape_copy_enabled},
+            {"b4_tool_text_blocks_scanned", st.b4_tool_text_blocks_scanned},
+            {"b4_tool_text_blocks_changed", st.b4_tool_text_blocks_changed},
+            {"b4_tool_text_tokens_published", st.b4_tool_text_tokens_published},
+            {"b4_mtp_copy_follow_enabled", st.mtp_copy_follow_enabled},
+            {"b4_mtp_copy_follow_calls", st.b4_mtp_copy_follow_calls},
+            {"b4_mtp_copy_follow_tokens_added", st.b4_mtp_copy_follow_tokens_added},
+            {"b4_mtp_copy_follow_rcu_used", st.b4_mtp_copy_follow_rcu_used},
+            {"schnellspur_v2_wide_256_enabled", st.schnellspur_v2_wide_256_enabled},
+            {"schnellspur_v2_wide_256_selected", st.schnellspur_v2_wide_256_selected},
+            {"schnellspur_v2_wide_256_backoffs", st.schnellspur_v2_wide_256_backoffs},
+        };
+    }
+
 private:
     static constexpr size_t kMaxPending = 32;
     using Clock = std::chrono::steady_clock;
@@ -11258,6 +11333,7 @@ private:
         int64_t pending_input = 0;
         std::unique_ptr<b4_splice::History> splice;
         std::unique_ptr<w134e::CpuSymbolSchemaTrieDrafter> symbol_trie; // W134-E: Stage-2 CPU SymbolTrie (0 B VRAM)
+        std::unique_ptr<w153e::ToolTextSuffixIndex> tool_text_index;    // Wave-153-E: opt-in lazy 8192-tok normalizer
         // W135-D: per-slot SymbolTrie acceptance EMA + cooldown (reset on new request / fresh slot).
         double w135d_trie_acc_ema = 0.75;
         uint32_t w135d_trie_drafted_tokens = 0;
@@ -11416,6 +11492,13 @@ private:
     std::atomic<uint64_t> zs_steps_eligible_{0};
     // ---- WAVE-145-B: non-owning CCD0 RCU repo-trie bridge (server-owned) ------------------------
     w144e::RcuRepoTrieBridge* rcu_repo_trie_ = nullptr;
+    // ---- Wave-153-E: lock-free ToolText / MtpCopyFollow counters --------------------------------
+    std::atomic<uint64_t> w153e_tool_blocks_scanned_{0};
+    std::atomic<uint64_t> w153e_tool_blocks_changed_{0};
+    std::atomic<uint64_t> w153e_tool_tokens_published_{0};
+    std::atomic<uint64_t> w153e_follow_calls_{0};
+    std::atomic<uint64_t> w153e_follow_tokens_added_{0};
+    std::atomic<uint64_t> w153e_follow_rcu_used_{0};
 
     // The FSM is the interleave-safe extension of the static CoW tree: both flags are required.
     bool cow_fsm_active() const noexcept {
@@ -12057,6 +12140,42 @@ private:
                 if (session_key == 0) session_key = prefix_key ^ 0x9e3779b97f4a7c15ull;
                 (void)rcu_repo_trie_->on_prompt(slot, session_key, prefix_key, s->req.prompt.data(),
                                                 s->req.prompt.size());
+            }
+            // Wave-153-E (default OFF): lazy JSON unescape + line-number strip over 8192-tok tail
+            // blocks feeding the RCU repo-trie (preserves raw s->splice->ids intact, 0 B GPU VRAM).
+            if (parse_b4_tool_text_unescape_copy_env() && rcu_repo_trie_ &&
+                slot < w144e::kRcuBridgeSlots && !s->req.prompt.empty() &&
+                s->req.decode_one_fn && s->req.encode_fn) {
+                s->tool_text_index = std::make_unique<w153e::ToolTextSuffixIndex>();
+                const size_t n_lead = std::min<size_t>(size_t{256}, s->req.prompt.size());
+                const uint64_t prefix_key =
+                    w144e::RcuRepoTrieBridge::hash_tokens(s->req.prompt.data(), n_lead);
+                uint64_t base_sess = 0;
+                if (!s->req.session_id.empty()) {
+                    base_sess = static_cast<uint64_t>(std::hash<std::string>{}(s->req.session_id));
+                } else if (!s->req.client_name.empty()) {
+                    base_sess = static_cast<uint64_t>(std::hash<std::string>{}(s->req.client_name)) ^
+                                0x5bd1e9955bd1e995ull;
+                }
+                if (base_sess == 0) base_sess = prefix_key ^ 0x9e3779b97f4a7c15ull;
+                const uint64_t norm_sess = base_sess ^ 0x7347a5e17347a5e1ull;
+                (void)s->tool_text_index->ingest_tail_blocks(
+                    slot, s->req.prompt, /*max_blocks_to_scan=*/2u,
+                    s->req.decode_one_fn, s->req.encode_fn,
+                    [&](int sl, const std::vector<int64_t>& norm_toks) {
+                        const uint64_t nkey =
+                            w144e::RcuRepoTrieBridge::hash_tokens(norm_toks.data(),
+                                                                  std::min<size_t>(size_t{256}, norm_toks.size()));
+                        (void)rcu_repo_trie_->on_prompt(sl, norm_sess, nkey,
+                                                        norm_toks.data(), norm_toks.size());
+                    });
+                const auto& tst = s->tool_text_index->scheduler().stats();
+                w153e_tool_blocks_scanned_.fetch_add(tst.blocks_attempted, std::memory_order_relaxed);
+                w153e_tool_blocks_changed_.fetch_add(tst.blocks_changed, std::memory_order_relaxed);
+                w153e_tool_tokens_published_.fetch_add(tst.tokens_published, std::memory_order_relaxed);
+                w153e::telemetry().tool_text_blocks_scanned.fetch_add(tst.blocks_attempted, std::memory_order_relaxed);
+                w153e::telemetry().tool_text_blocks_changed.fetch_add(tst.blocks_changed, std::memory_order_relaxed);
+                w153e::telemetry().tool_text_tokens_published.fetch_add(tst.tokens_published, std::memory_order_relaxed);
             }
             if (s->req.live_monitor && s->req.live_turn_seq > 0) {
                 s->req.live_monitor->assign_slot(s->req.live_turn_seq, slot, /*mark_prefill=*/false);
@@ -13650,6 +13769,25 @@ private:
                                 rcu_k = std::max(0, k2 - k);
                                 k = k2;
                             }
+                            // Wave-153-E (default OFF): MtpCopyFollowChainer follow() extension within exact limit.
+                            if (parse_b4_mtp_copy_follow_env() && k < limit && s.splice && !s.splice->ids.empty()) {
+                                const auto fres = w153e::MtpCopyFollowChainer::chain_follow(
+                                    s.splice->ids.data(), s.splice->ids.size(), ids, k, limit,
+                                    [&](int64_t t) {
+                                        return (s.think_open_id >= 0 && t == s.think_open_id) ||
+                                               (s.think_close_id >= 0 && t == s.think_close_id) ||
+                                               (s.eos_id >= 0 && t == s.eos_id) ||
+                                               t < 0 || t >= V || backend_.is_stop_token(t);
+                                    },
+                                    ids);
+                                if (fres.follow_k > 0) {
+                                    k = fres.total_k;
+                                    w153e_follow_calls_.fetch_add(1u, std::memory_order_relaxed);
+                                    w153e_follow_tokens_added_.fetch_add(static_cast<uint64_t>(fres.follow_k), std::memory_order_relaxed);
+                                    w153e::telemetry().mtp_copy_follow_calls.fetch_add(1u, std::memory_order_relaxed);
+                                    w153e::telemetry().mtp_copy_follow_tokens_added.fetch_add(static_cast<uint64_t>(fres.follow_k), std::memory_order_relaxed);
+                                }
+                            }
                             if (k < 1) continue;
                             if (w145b_hybrid_on && !w145b_plan.use_vc[b]) {
                                 // Respect the hybrid verdict on a pure-drafter draft. When only the RCU trie
@@ -13967,6 +14105,54 @@ private:
                         // No splice_engine backend; zero-sync trie fusion unavailable.
                         w137b_compute_trie();
                         draft_res = mtp();
+                    }
+                    // Wave-153-E (default OFF): MTP+Copy follow() chaining on non-zero-sync drafts.
+                    // Strictly respects per-slot slot_max_k[b], BatchMtpDraftResult cap (4), and M <= 12.
+                    if (parse_b4_mtp_copy_follow_env() && B <= 4 && !draft_res.zero_sync &&
+                        !w136b_full_skip && !w137e_full_cover_skip && !w143a_k0_skip) {
+                        int used_m = B;
+                        for (int b = 0; b < B; ++b) used_m += std::max(0, draft_res.draft_k[b]);
+                        int rem_m = std::max(0, 12 - used_m);
+                        for (int b = 0; b < B && rem_m > 0; ++b) {
+                            ActiveSlot& s = *active_[dec[b]];
+                            if (!s.force_toks.empty() || !s.splice || s.splice->ids.empty()) continue;
+                            const int k0 = std::clamp(draft_res.draft_k[b], 0, 4);
+                            const int k_cap = std::min({static_cast<int>(slot_max_k[static_cast<size_t>(b)]), 4, k0 + rem_m});
+                            if (k0 >= k_cap) continue;
+                            int32_t fbuf[4] = {};
+                            for (int j = 0; j < k0; ++j) fbuf[j] = static_cast<int32_t>(draft_res.draft_ids[b][j]);
+                            std::function<int(int32_t*, int, int)> rcu_cb;
+                            if (rcu_repo_trie_ && dec[b] < w144e::kRcuBridgeSlots) {
+                                const int sl = dec[b];
+                                rcu_cb = [this, sl](int32_t* buf, int kc, int km) -> int {
+                                    return rcu_repo_trie_->propose(sl, buf, kc, km);
+                                };
+                            }
+                            const auto fres = w153e::MtpCopyFollowChainer::chain_follow(
+                                s.splice->ids.data(), s.splice->ids.size(), fbuf, k0, k_cap,
+                                [&](int64_t t) {
+                                    return (s.think_open_id >= 0 && t == s.think_open_id) ||
+                                           (s.think_close_id >= 0 && t == s.think_close_id) ||
+                                           (s.eos_id >= 0 && t == s.eos_id) ||
+                                           t < 0 || t >= V || backend_.is_stop_token(t);
+                                },
+                                fbuf, rcu_cb);
+                            if (fres.follow_k > 0) {
+                                for (int j = k0; j < fres.total_k && j < 4; ++j) {
+                                    draft_res.draft_ids[b][j] = fbuf[j];
+                                }
+                                draft_res.draft_k[b] = fres.total_k;
+                                rem_m -= fres.follow_k;
+                                w153e_follow_calls_.fetch_add(1u, std::memory_order_relaxed);
+                                w153e_follow_tokens_added_.fetch_add(static_cast<uint64_t>(fres.follow_k), std::memory_order_relaxed);
+                                w153e::telemetry().mtp_copy_follow_calls.fetch_add(1u, std::memory_order_relaxed);
+                                w153e::telemetry().mtp_copy_follow_tokens_added.fetch_add(static_cast<uint64_t>(fres.follow_k), std::memory_order_relaxed);
+                                if (fres.used_rcu) {
+                                    w153e_follow_rcu_used_.fetch_add(1u, std::memory_order_relaxed);
+                                    w153e::telemetry().mtp_copy_follow_rcu_used.fetch_add(1u, std::memory_order_relaxed);
+                                }
+                            }
+                        }
                     }
                     // W134-E (default OFF): Stage-2 CPU SymbolTrie -> FastMTP fusion on the slots where
                     // SpecSplice did NOT fire. The trie only fills the EXACT FastMTP shape (draft_k is never

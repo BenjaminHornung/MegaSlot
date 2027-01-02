@@ -579,6 +579,9 @@ static_assert(offsetof(NefonAqlBridgePage::DevToHost, sample_row_out) == 0x180u)
 struct BridgeStreamStats {
     uint64_t executed_stream_syncs = 0u;
     uint64_t skipped_stream_syncs = 0u;
+    // Wave-152-B: subset of skipped_stream_syncs where need_prepare was triggered by !bridge_active
+    // alone (stream_ provably clean after the pending-async drain => cudaStreamSynchronize was a no-op).
+    uint64_t skipped_redundant_stream_syncs = 0u;
     uint64_t skipped_h2d_copies = 0u;
     uint64_t skipped_v4_memsets = 0u;
     uint64_t skipped_d2h_copies = 0u;
@@ -598,12 +601,18 @@ public:
 
     // Ensures stream_ is drained ONLY if dirty or if caller fell back to HIP H2D/memset.
     // Returns false if the sync callback failed (keeps hip_stream_dirty_ = true).
+    //
+    // Wave-152-B (Last-1.5% Gap Killer): when !bridge_active is the ONLY reason we entered the slow
+    // path (stream_ not dirty, no H2D copy, no V4 memset), the Wave-151-A pending drain above has
+    // already completed every in-flight AQL step, and stream_ itself carries zero HIP work since the
+    // last successful sync -> cudaStreamSynchronize(stream_) is a proven no-op (pure host call cost).
+    // We skip it and count it in skipped_redundant_stream_syncs instead of executed_stream_syncs.
     bool prepare_aql_launch(bool bridge_active,
                             bool caller_needs_h2d_copy,
                             bool caller_needs_v4_memset,
                             const std::function<bool()>& stream_sync_fn) noexcept {
-        const bool need_sync = hip_stream_dirty_ || !bridge_active || caller_needs_h2d_copy || caller_needs_v4_memset;
-        if (!need_sync) {
+        const bool stream_needs_drain = hip_stream_dirty_ || caller_needs_h2d_copy || caller_needs_v4_memset;
+        if (!stream_needs_drain && bridge_active) {
             ++stats_.skipped_stream_syncs;
             ++stats_.skipped_h2d_copies;
             ++stats_.skipped_v4_memsets;
@@ -618,6 +627,13 @@ public:
         }
         if (bridge_active && !caller_needs_h2d_copy) ++stats_.skipped_h2d_copies;
         if (bridge_active && !caller_needs_v4_memset) ++stats_.skipped_v4_memsets;
+        if (!stream_needs_drain) {
+            // Wave-152-B: reached only via !bridge_active; pending async is drained and stream_ is clean.
+            ++stats_.skipped_redundant_stream_syncs;
+            ++stats_.skipped_stream_syncs;
+            hip_stream_dirty_ = false;
+            return true;
+        }
         if (stream_sync_fn) {
             if (!stream_sync_fn()) {
                 hip_stream_dirty_ = true;
@@ -628,7 +644,6 @@ public:
         hip_stream_dirty_ = false;
         return true;
     }
-
     // Call after AQL replay_sync() returns successfully.
     void complete_aql_launch(bool bridge_active, bool caller_needs_d2h_copy) noexcept {
         if (bridge_active && !caller_needs_d2h_copy) {

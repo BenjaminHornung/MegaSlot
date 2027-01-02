@@ -20,6 +20,7 @@
 // on silicon parity (default NEFON_SCHNELLSPUR=0 opt-in).
 
 #include "env_compat.hpp"
+#include "nemochonk_w153_e_block_verify_tool_copy_follow.hpp"
 
 #include <algorithm>
 #include <array>
@@ -544,6 +545,7 @@ struct SampledBurstParams {
     int32_t banned_tok = -1;
     int32_t banned_tok2 = -1;
     bool allow_v4_burst = false;
+    bool use_block_verify_2403 = false;  // Wave-153-E: opt-in Sun et al. (2024) BlockVerify (default OFF)
 };
 
 inline void init_point_mass_penalty_counts(
@@ -608,6 +610,226 @@ struct SampledVerifyOutcome {
     bool needs_replay = true;
 };
 
+// Wave-153-E: Exact TVD=0 SunBlockVerifier (arXiv:2403.10444) point-mass path over row logits.
+template <typename DraftInt>
+inline SampledVerifyOutcome verify_burst_block_2403_sampled(
+    const float* row_logits,
+    int vocab_size,
+    const DraftInt* draft,
+    int draft_k,
+    const SampledBurstParams& sp,
+    uint64_t& rng_state,
+    PointMassScratch* ext_scratch = nullptr)
+{
+    PointMassScratch local_scratch;
+    PointMassScratch& scratch = ext_scratch ? *ext_scratch : local_scratch;
+    const PointMassSampleConfig pcfg = to_point_mass_config(sp);
+    init_point_mass_penalty_counts(sp, vocab_size, scratch.pen_counts);
+    const bool track_pen =
+        (std::fabs(sp.repetition_penalty - 1.0f) > 1e-5f ||
+         std::fabs(sp.presence_penalty) > 1e-5f ||
+         std::fabs(sp.frequency_penalty) > 1e-5f);
+
+    const int k = std::max(0, draft_k);
+    const bool mask_res = pcfg.mask_reserved_992_995 && (vocab_size > kReservedMaskHi);
+
+    struct RowSupport {
+        std::vector<std::pair<int32_t, double>> items;
+        double total_w = 0.0;
+        double p_draft = 0.0;
+    };
+    std::vector<RowSupport> rows(static_cast<size_t>(k + 1));
+    std::vector<double> p_at(static_cast<size_t>(k), 0.0);
+    std::vector<int32_t> draft_i32(static_cast<size_t>(k), 0);
+
+    for (int row = 0; row <= k; ++row) {
+        const bool has_draft = (row < k && draft != nullptr);
+        const int32_t d_tok = has_draft ? static_cast<int32_t>(draft[row]) : -1;
+        if (has_draft) draft_i32[static_cast<size_t>(row)] = d_tok;
+
+        prepare_row_biases(sp, row, scratch.bias_ids, scratch.bias_vals);
+        const uint32_t* gmask =
+            (sp.grammar_row_masks && sp.grammar_stride_words > 0)
+                ? (sp.grammar_row_masks + static_cast<size_t>(row) * static_cast<size_t>(sp.grammar_stride_words))
+                : nullptr;
+        auto mask_allows = [gmask, mask_res](int i) noexcept -> bool {
+            if (mask_res && i >= kReservedMaskLo && i <= kReservedMaskHi) return false;
+            return !gmask || (((gmask[i >> 5] >> (i & 31)) & 1u) != 0u);
+        };
+
+        const float* raw_logits = row_logits + static_cast<size_t>(row) * static_cast<size_t>(vocab_size);
+        const bool has_pen =
+            track_pen && !scratch.pen_counts.empty();
+        const bool has_bias = (!scratch.bias_ids.empty() && !scratch.bias_vals.empty());
+        const float* lptr = raw_logits;
+        if (has_pen || has_bias) {
+            apply_penalties_and_bias_row(
+                raw_logits, vocab_size, pcfg,
+                track_pen ? &scratch.pen_counts : nullptr,
+                scratch.bias_ids.empty() ? nullptr : scratch.bias_ids.data(),
+                scratch.bias_vals.empty() ? nullptr : scratch.bias_vals.data(),
+                static_cast<int>(scratch.bias_ids.size()),
+                scratch.logits_buf);
+            lptr = scratch.logits_buf.data();
+        }
+
+        RowSupport& rs = rows[static_cast<size_t>(row)];
+        if (pcfg.temperature <= 1e-6f || pcfg.top_k == 1) {
+            int32_t best = -1;
+            float best_v = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < vocab_size; ++i) {
+                if (i == pcfg.banned_tok || i == pcfg.banned_tok2) continue;
+                if (!mask_allows(i)) continue;
+                const float v = lptr[i];
+                if (best < 0 || v > best_v) { best_v = v; best = i; }
+            }
+            const int32_t tok = (best >= 0) ? best : pcfg.eos_id;
+            rs.items.emplace_back(tok, 1.0);
+            rs.total_w = 1.0;
+            rs.p_draft = (has_draft && best >= 0 && tok == d_tok) ? 1.0 : 0.0;
+        } else {
+            const double inv_t = 1.0 / static_cast<double>(pcfg.temperature);
+            auto& top = scratch.top;
+            top.clear();
+            float max_scan = -std::numeric_limits<float>::infinity();
+            bool any_allowed = false;
+            bool all_finite = true;
+            for (int i = 0; i < vocab_size; ++i) {
+                if (i == pcfg.banned_tok || i == pcfg.banned_tok2) continue;
+                if (!mask_allows(i)) continue;
+                const float v = lptr[i];
+                if (!std::isfinite(v)) all_finite = false;
+                if (!any_allowed || v > max_scan) { max_scan = v; any_allowed = true; }
+            }
+            if (!any_allowed) {
+                rs.items.emplace_back(pcfg.eos_id, 1.0);
+                rs.total_w = 1.0;
+                rs.p_draft = 0.0;
+            } else {
+                const double neg_cut = (all_finite && std::isfinite(max_scan)) ? 37.0 : std::numeric_limits<double>::infinity();
+                for (int i = 0; i < vocab_size; ++i) {
+                    if (i == pcfg.banned_tok || i == pcfg.banned_tok2) continue;
+                    if (!mask_allows(i)) continue;
+                    const float v = lptr[i];
+                    if (!std::isfinite(neg_cut) ||
+                        (static_cast<double>(v) - static_cast<double>(max_scan)) * inv_t >= -neg_cut) {
+                        top.emplace_back(v, i);
+                    }
+                }
+                const int avail = static_cast<int>(top.size());
+                const bool use_topk = (pcfg.top_k > 0 && pcfg.top_k < avail);
+                const int k_sel = use_topk ? pcfg.top_k : avail;
+                if (use_topk) {
+                    std::nth_element(top.begin(), top.begin() + k_sel, top.end(),
+                                     [](const auto& a, const auto& b) { return a.first > b.first; });
+                    top.resize(static_cast<size_t>(k_sel));
+                }
+                std::sort(top.begin(), top.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                const double max_l = static_cast<double>(top[0].first);
+                auto& probs = scratch.probs;
+                probs.resize(top.size());
+                double sum = 0.0;
+                for (size_t i = 0; i < top.size(); ++i) {
+                    const double p = std::exp((static_cast<double>(top[i].first) - max_l) * inv_t);
+                    probs[i] = p;
+                    sum += p;
+                }
+                int keep = static_cast<int>(top.size());
+                if (pcfg.min_p > 0.0f && pcfg.min_p < 1.0f) {
+                    const double thresh = probs[0] * static_cast<double>(pcfg.min_p);
+                    for (int i = 1; i < keep; ++i) {
+                        if (probs[static_cast<size_t>(i)] < thresh) { keep = i; break; }
+                    }
+                }
+                if (pcfg.top_p > 0.0f && pcfg.top_p < 1.0f && sum > 0.0) {
+                    const double inv_sum = 1.0 / sum;
+                    double cum = 0.0;
+                    for (int i = 0; i < keep; ++i) {
+                        cum += probs[static_cast<size_t>(i)] * inv_sum;
+                        if (cum >= static_cast<double>(pcfg.top_p)) { keep = i + 1; break; }
+                    }
+                }
+                keep = std::max(1, keep);
+                double tw = 0.0;
+                double dw = 0.0;
+                rs.items.reserve(static_cast<size_t>(keep));
+                for (int i = 0; i < keep; ++i) {
+                    const int32_t tid = top[static_cast<size_t>(i)].second;
+                    const double w = probs[static_cast<size_t>(i)];
+                    rs.items.emplace_back(tid, w);
+                    tw += w;
+                    if (has_draft && tid == d_tok) dw = w;
+                }
+                rs.total_w = tw;
+                rs.p_draft = (tw > 0.0) ? (dw / tw) : 0.0;
+            }
+        }
+
+        if (has_draft) {
+            p_at[static_cast<size_t>(row)] = rs.p_draft;
+            if (track_pen && d_tok >= 0 && d_tok < vocab_size) {
+                ++scratch.pen_counts[d_tok];
+            }
+        }
+    }
+
+    auto sample_cb = [&rows, &pcfg](int row_idx, int excl, double u) -> int32_t {
+        if (row_idx < 0 || row_idx >= static_cast<int>(rows.size())) return pcfg.eos_id;
+        const RowSupport& rs = rows[static_cast<size_t>(row_idx)];
+        if (rs.items.empty()) return pcfg.eos_id;
+        double sum = 0.0;
+        int32_t last_tok = rs.items[0].first;
+        bool any_ok = false;
+        for (const auto& [tid, w] : rs.items) {
+            if (excl >= 0 && tid == excl) continue;
+            if (w > 0.0) { sum += w; last_tok = tid; any_ok = true; }
+        }
+        if (!any_ok || !(sum > 0.0)) {
+            if (excl >= 0) {
+                sum = 0.0;
+                for (const auto& [tid, w] : rs.items) {
+                    if (w > 0.0) { sum += w; last_tok = tid; }
+                }
+                if (!(sum > 0.0)) return rs.items[0].first;
+                const double r = std::clamp(u, 0.0, 1.0 - std::numeric_limits<double>::epsilon()) * sum;
+                double acc = 0.0;
+                for (const auto& [tid, w] : rs.items) {
+                    acc += w;
+                    if (r < acc) return tid;
+                }
+                return last_tok;
+            }
+            return rs.items[0].first;
+        }
+        const double r = std::clamp(u, 0.0, 1.0 - std::numeric_limits<double>::epsilon()) * sum;
+        double acc = 0.0;
+        for (const auto& [tid, w] : rs.items) {
+            if (excl >= 0 && tid == excl) continue;
+            acc += w;
+            if (r < acc) return tid;
+        }
+        return last_tok;
+    };
+
+    const w153e::BlockVerifyResult bvr = w153e::SunBlockVerifier::verify_block_point_mass(
+        k > 0 ? p_at.data() : nullptr,
+        k > 0 ? draft_i32.data() : nullptr,
+        k, rng_state, sample_cb);
+    w153e::telemetry().block_verify_calls.fetch_add(1u, std::memory_order_relaxed);
+    w153e::telemetry().block_verify_point_mass_calls.fetch_add(1u, std::memory_order_relaxed);
+    w153e::telemetry().block_verify_kept_tokens.fetch_add(
+        static_cast<uint64_t>(std::max(0, bvr.kept)), std::memory_order_relaxed);
+
+    SampledVerifyOutcome out{};
+    out.accepted_len = bvr.kept;
+    out.bonus_token = bvr.next_token;
+    out.emitted_len = bvr.emitted_len;
+    out.full_match = bvr.full_match;
+    out.needs_replay = (bvr.kept < k);
+    return out;
+}
+
 // Pure C++20 full-burst TVD=0 verifier over contiguous row logits [draft_k + 1, vocab_size].
 // Matches NemoChonkEngine::verify_schnellspur_burst_sampled() row-for-row.
 template <typename DraftInt>
@@ -620,6 +842,10 @@ inline SampledVerifyOutcome verify_burst_point_mass_sampled(
     uint64_t& rng_state,
     PointMassScratch* ext_scratch = nullptr)
 {
+    if (sp.use_block_verify_2403) {
+        return verify_burst_block_2403_sampled(
+            row_logits, vocab_size, draft, draft_k, sp, rng_state, ext_scratch);
+    }
     PointMassScratch local_scratch;
     PointMassScratch& scratch = ext_scratch ? *ext_scratch : local_scratch;
     const PointMassSampleConfig pcfg = to_point_mass_config(sp);
@@ -1058,6 +1284,8 @@ struct Config {
     bool allow_v4_two_stage = false;        // NEFON_SCHNELLSPUR_V4_ROUTE_A (default 0 for clean A/B)
     bool allow_v4_burst = false;            // NEFON_SCHNELLSPUR_V4 (default 0)
     bool allow_sampled_verify = false;      // NEFON_SCHNELLSPUR_SAMPLED (default 0)
+    bool use_block_verify_2403 = false;     // Wave-153-E: NEFON_B4_BLOCK_VERIFY_2403 (default 0)
+    bool allow_wide_copy_256 = false;       // Wave-153-E: NEFON_SCHNELLSPUR_V2_WIDE_256 (default 0)
 };
 
 inline bool parse_env_bool_default_false(const char* s) noexcept {
@@ -1076,6 +1304,8 @@ inline Config config_from_env() noexcept {
     cfg.allow_v4_two_stage = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR_V4_ROUTE_A"));
     cfg.allow_v4_burst = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR_V4"));
     cfg.allow_sampled_verify = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR_SAMPLED"));
+    cfg.use_block_verify_2403 = parse_env_bool_default_false(hf::env::get("NEFON_B4_BLOCK_VERIFY_2403"));
+    cfg.allow_wide_copy_256 = parse_env_bool_default_false(hf::env::get("NEFON_SCHNELLSPUR_V2_WIDE_256"));
     if (const char* mm = hf::env::get("NEFON_SCHNELLSPUR_MIN_MATCH"); mm && mm[0]) {
         cfg.min_match_len = std::clamp(std::atoi(mm), 4, 256);
     }
@@ -1168,9 +1398,13 @@ struct Stats {
 
 class SchnellspurController {
 public:
-    explicit SchnellspurController(Config cfg = config_from_env()) noexcept : cfg_(cfg) {
+    explicit SchnellspurController(Config cfg = config_from_env()) noexcept
+        : cfg_(cfg), wide_copy_ctrl_(cfg.allow_wide_copy_256) {
         init_costs();
     }
+
+    w153e::SchnellspurV2WideCopyController& wide_copy_ctrl() noexcept { return wide_copy_ctrl_; }
+    const w153e::SchnellspurV2WideCopyController& wide_copy_ctrl() const noexcept { return wide_copy_ctrl_; }
 
     void reset_session() noexcept {
         cooldown_remaining_ = 0;
@@ -1190,6 +1424,7 @@ public:
     const Config& config() const noexcept { return cfg_; }
     void set_config(const Config& cfg) noexcept {
         cfg_ = cfg;
+        wide_copy_ctrl_.set_enabled(cfg.allow_wide_copy_256);
         init_costs();
     }
     bool enabled() const noexcept { return cfg_.enabled; }
@@ -1485,6 +1720,7 @@ private:
     int cooldown_remaining_ = 0;
     int consecutive_full_matches_ = 0;
     int consecutive_misses_ = 0;
+    w153e::SchnellspurV2WideCopyController wide_copy_ctrl_{false};
 };
 
 }  // namespace schnellspur

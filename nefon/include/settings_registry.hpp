@@ -2611,6 +2611,38 @@ inline const std::vector<Spec>& registry() {
                         "Wave-151-D (N113-Z37): opt-in exact Benjamini-Hochberg (BH) and Benjamini-Yekutieli (BY) FDR live MoE expert-drift detector with Laplace Mills-ratio log-p tail (default 0 = OFF)"),
         detail::mk_bool("NEFON_TELEMETRY_STOMP_DISCORD", "0",
                         "Wave-151-D (N113-Z37): opt-in exact O(n^2) STOMP Matrix Profile motif and amplitude-matched shape-discord telemetry engine with flatline sigma-floor guard (default 0 = OFF)"),
+        // ---- Wave-152-B: AQL-2 Turbo Spin Last-1.5% Gap Killer + Op 20 Diff-Cache-KV Host-Side IPC Client ----
+        detail::mk_int("NEFON_B4_AQL2_TURBO_SPIN_US", "400", 0, 5000,
+                       "Wave-152-B Pillar 1: pure user-space HSA_WAIT_STATE_ACTIVE spin window in microseconds before the first 50 us micro-yield on every BatchDecode async drain when NEFON_B4_AQL2_ASYNC_SUBMIT=1 (default 400 replaces the fixed 150 us of Wave-151-A; 0 = yield every poll). Fast decode steps (remaining <= spin) complete with ZERO OS scheduler wakeup jitter; slow steps still yield bounded (default 400, range 0..5000)"),
+        detail::mk_bool("NEFON_PRO7_DIFFCACHE_CLIENT_ENABLE", "0",
+                        "Wave-152-B Pillar 2: opt-in host-side Pro7IpcClient::diffcache_kv_refresh_slot (Pro7Opcode::DiffCacheKvRefresh=20, 0xC000 Dirty/Border). Fail-closed on missing kPro7CapDiffCacheKv sidecar capability bit; sorts + validates spans locally with the sidecar's own pro7_validate_diffcache_hdr_and_spans before staging into the 140 KiB SHM slot (default 0 = OFF)"),
+        // ---- Wave-152-C (V29 + V30): Zolo-PD polar, Ruiz-Knight equilibration, Eisenberg-Gale Fisher allocator, Bunch-Kaufman + Hager-Higham (default OFF) ----
+        detail::mk_bool("NEFON_QUANT_ZOLOPD_POLAR_ROT", "0",
+                        "Wave-152-C (V29-A): opt-in exact Zolo-PD polar decomposition A = U H (Nakatsukasa-Freund 2016: AGM elliptic K(k), Landen sn/cn/dn, Zolotarev poles r = 8 at kappa = 1e10, <= 2 iterations to ||U^T U - I||_F <= 1e-13) for EXL3 weight-tile orthogonal rotation (default 0 = OFF)"),
+        detail::mk_bool("NEFON_QUANT_RUIZ_KNIGHT_EQUIL", "0",
+                        "Wave-152-C (V30-B): opt-in Ruiz-Knight L_2 matrix equilibration D_r A D_c (symmetric Newton-CG core + alternating Sinkhorn sweeps, rows/cols to unit L_2 norm at 1e-12, fail-closed zero-row/reducible clamp) as EXL3 quantization conditioning with D^-1 absorbed into FP16 suh/svh (default 0 = OFF)"),
+        detail::mk_bool("NEFON_ALLOC_EISENBERG_GALE_FISHER", "0",
+                        "Wave-152-C (V30-C): opt-in exact Eisenberg-Gale Fisher market equilibrium allocator (proportional-response mirror ascent + active-set price polish; KKT-certified market clearing, 0.00% budget burn, envy-free, Pareto-optimal) for XTX VRAM / Pro-VII KV / OCuLink slots across Pi-swarm agents (default 0 = OFF)"),
+        detail::mk_bool("NEFON_DIAG_BUNCH_KAUFMAN_HAGER", "0",
+                        "Wave-152-C (V29-B): opt-in exact Bunch-Kaufman P A P^T = L B L^T symmetric-indefinite factorization with Sylvester inertia and Hager-Higham block t = 4 matrix-free ||H^-1||_1 / kappa_1 estimator (<= 5 block solve steps) for live Hessian diagnostics (default 0 = OFF)"),
+        // ---- Wave-152-D (Z38/Z41/Z42 + H231): Streaming Telemetry, Zero-Overhead Filters & Causal Per-Layer Adaptive HotPerm (default OFF) ----
+        detail::mk_bool("NEFON_TELEMETRY_GK_DDSKETCH", "0",
+                        "Wave-152-D (Z38/Z41): opt-in exact Greenwald-Khanna (2001) epsilon-quantile summary (epsilon=0.005) + exact DDSketch (alpha=0.01, gamma=(1+alpha)/(1-alpha), collapsing-lowest) with bit-identical 8-worker merge for latency telemetry (default 0 = OFF)"),
+        detail::mk_bool("NEFON_PREFIX_BINARY_FUSE8", "0",
+                        "Wave-152-D (Z42): opt-in exact 3-wise XOR BinaryFuse8 prefix/chunk membership filter (~9 bits/key, FPR ~1/256, 0 false negatives, 3 contiguous-segment reads) replacing 8-probe Bloom lookups (default 0 = OFF)"),
+        detail::mk_bool("NEFON_DRIFT_ADWIN_BANDTPOMPE", "0",
+                        "Wave-152-D (Z42): opt-in exact ADWIN2 exponential-histogram drift detector (Hoeffding/Bernstein cut) + Bandt-Pompe d=4 permutation-entropy loop discriminator for decode trajectories (default 0 = OFF)"),
+        detail::mk_bool("NEFON_MOE_PER_LAYER_JSD_HOTPERM", "0",
+                        "Wave-152-D (H231): opt-in causal per-layer JSD-adaptive HotPerm planner (alpha_l in [0.15, 0.85] from cross-layer min-max of JSD(history, latest), no lookahead) over the 28-layer expert-hit telemetry (default 0 = OFF)"),
+        // ---- Wave-153-E: MegaSlot Adaptation of oMLX #7347 (default OFF) ----
+        detail::mk_bool("NEFON_B4_BLOCK_VERIFY_2403", "0",
+                        "Wave-153-E: opt-in exact Sun et al. (2024) Block Verification (arXiv:2403.10444, TVD=0) with dense and O(k) point-mass copy paths (default 0 = OFF)"),
+        detail::mk_bool("NEFON_B4_TOOL_TEXT_UNESCAPE_COPY", "0",
+                        "Wave-153-E: opt-in zero-<regex> lazy JSON unescape and tool line-number prefix stripping over 8192-token blocks feeding RCU-Trie/SpecSplice (default 0 = OFF)"),
+        detail::mk_bool("NEFON_B4_MTP_COPY_FOLLOW", "0",
+                        "Wave-153-E: opt-in MtpCopyFollowChainer follow() extension after FastMTP drafts using ((16,10),(8,5),(4,3)) thresholds with phase-barrier guard (default 0 = OFF)"),
+        detail::mk_bool("NEFON_SCHNELLSPUR_V2_WIDE_256", "0",
+                        "Wave-153-E: opt-in B=1 solo sampled Schnellspur v2 Wide-Copy K=15->31->63->127->255 prefill-verify FSM with 32L GDP-H3 VRAM snapshot guard (default 0 = OFF)"),
     };
     return reg;
 }

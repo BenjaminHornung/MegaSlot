@@ -4236,6 +4236,70 @@ if(BUILD_TESTING)
     target_link_options(test_w151_b_f1_exl3_f2_ghost_f3_full_cpu PRIVATE -fsanitize=address,undefined)
     add_test(NAME test_w151_b_f1_exl3_f2_ghost_f3_full_cpu COMMAND test_w151_b_f1_exl3_f2_ghost_f3_full_cpu)
 
+    # CPU-only: Wave-152-A live unlock parity suite for F2 (slow_head_mask_active FP32/BS-INT16 hybrid) and F3 (mixer-side dec.valid() false-reject lift + decensor-fused building block).
+    add_executable(test_w152_a_f2_slowmask_f3_decensor_cpu tests/test_w152_a_f2_slowmask_f3_decensor_cpu.cpp)
+    target_include_directories(test_w152_a_f2_slowmask_f3_decensor_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w152_a_f2_slowmask_f3_decensor_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w152_a_f2_slowmask_f3_decensor_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -Wno-unknown-pragmas -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w152_a_f2_slowmask_f3_decensor_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w152_a_f2_slowmask_f3_decensor_cpu COMMAND test_w152_a_f2_slowmask_f3_decensor_cpu)
+
+    # CPU-only: Wave-152-B AQL-2 Turbo Spin (NEFON_B4_AQL2_TURBO_SPIN_US, 0-yield fast-step proof) + w124 Zero-Exec
+    # graph_entry + Op 20 Diff-Cache-KV host-side IPC client round-trip against an in-memory SHM mock sidecar.
+    add_executable(test_w152_b_aql2_turbo_and_op20_client_cpu tests/test_w152_b_aql2_turbo_and_op20_client_cpu.cpp)
+    target_include_directories(test_w152_b_aql2_turbo_and_op20_client_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w152_b_aql2_turbo_and_op20_client_cpu PRIVATE cxx_std_20)
+    target_link_libraries(test_w152_b_aql2_turbo_and_op20_client_cpu PRIVATE Threads::Threads rt)
+    target_compile_options(test_w152_b_aql2_turbo_and_op20_client_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w152_b_aql2_turbo_and_op20_client_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w152_b_aql2_turbo_and_op20_client_cpu COMMAND test_w152_b_aql2_turbo_and_op20_client_cpu)
+
+    # CPU-only: Wave-152-C (V29 + V30) Exact Zolo-PD Polar (AGM/Landen elliptic, r = 8) + Bunch-Kaufman Inertia
+    # + Hager-Higham Block t=4 1-Norm + Ruiz-Knight L2 Equilibration/EXL3 Lattice + Eisenberg-Gale Fisher Allocator (0% GPU).
+    add_executable(test_w152_c_zolopd_ruiz_fisher_cpu tests/test_w152_c_zolopd_ruiz_fisher_cpu.cpp)
+    target_include_directories(test_w152_c_zolopd_ruiz_fisher_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w152_c_zolopd_ruiz_fisher_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w152_c_zolopd_ruiz_fisher_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w152_c_zolopd_ruiz_fisher_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w152_c_zolopd_ruiz_fisher_cpu COMMAND test_w152_c_zolopd_ruiz_fisher_cpu)
+
+    # CPU-only: Wave-152-D Z38/Z41/Z42 + H231 Streaming Telemetry, Zero-Overhead Filters & Causal Per-Layer Adaptive HotPerm Pack.
+    add_executable(test_w152_d_gk_ddsketch_fuse8_layeralpha_cpu tests/test_w152_d_gk_ddsketch_fuse8_layeralpha_cpu.cpp)
+    target_include_directories(test_w152_d_gk_ddsketch_fuse8_layeralpha_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w152_d_gk_ddsketch_fuse8_layeralpha_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w152_d_gk_ddsketch_fuse8_layeralpha_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w152_d_gk_ddsketch_fuse8_layeralpha_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w152_d_gk_ddsketch_fuse8_layeralpha_cpu COMMAND test_w152_d_gk_ddsketch_fuse8_layeralpha_cpu)
+
+    # CPU-only: Wave-153-E MegaSlot adaptation of oMLX #7347 (Sun BlockVerify, LazyToolText, MtpCopyFollow, SchnellspurV2Wide256).
+    add_executable(test_w153_e_block_verify_tool_copy_follow_cpu tests/test_w153_e_block_verify_tool_copy_follow_cpu.cpp)
+    target_include_directories(test_w153_e_block_verify_tool_copy_follow_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w153_e_block_verify_tool_copy_follow_cpu PRIVATE cxx_std_20)
+    target_compile_options(test_w153_e_block_verify_tool_copy_follow_cpu PRIVATE
+        -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+        -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+    target_link_options(test_w153_e_block_verify_tool_copy_follow_cpu PRIVATE -fsanitize=address,undefined)
+    add_test(NAME test_w153_e_block_verify_tool_copy_follow_cpu COMMAND test_w153_e_block_verify_tool_copy_follow_cpu)
+
     # CPU-only: Wave-146-D N102-Z8 Wave32 rANS + N101-H96A Slow-79 Kahan/Fast-689 BLK-INT8 + V20-C1 Whittle B=4 scheduler.
     add_executable(test_w146_d_rans_kahan_whittle_cpu tests/test_w146_d_rans_kahan_whittle_cpu.cpp)
     target_include_directories(test_w146_d_rans_kahan_whittle_cpu PRIVATE

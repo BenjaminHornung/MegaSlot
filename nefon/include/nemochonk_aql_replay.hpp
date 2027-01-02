@@ -1060,9 +1060,15 @@ public:
                                              uint64_t timeout_ns = kDefaultWaitTimeoutNs,
                                              std::string* err = nullptr) noexcept;
     bool has_pending_async() const noexcept { return async_pending_; }
+    // Wave-152-B: true when the next submit must perform the PCIe BAR kernarg read-back flush
+    // (slab in VRAM AND dirty-tracker set) — pure diagnostic read, no side effects.
+    bool kernarg_flush_needed() const noexcept { return kernargs_in_vram_ && kernarg_flush_.is_dirty(); }
 
 private:
     struct PooledLeaseHolder;
+    // Wave-152-B: single-sourced submit-side flush decision (was 3 duplicated if/else blocks).
+    // Decision table: w152b::should_flush_kernarg_slab(kernargs_in_vram_, kernarg_flush_.is_dirty(), skip_clean_kernarg_flush_).
+    void flush_kernarg_slab_for_submit() noexcept;
     bool hsa_initialized_by_us_ = false;
     bool use_shared_queue_pool_ = false;
     bool skip_clean_kernarg_flush_ = false;
@@ -1146,8 +1152,12 @@ public:
                                              uint64_t timeout_ns = kDefaultWaitTimeoutNs,
                                              std::string* err = nullptr) noexcept;
     bool has_pending_async() const noexcept { return async_pending_; }
+    // Wave-152-B: true when the next submit must perform the PCIe BAR kernarg read-back flush.
+    bool kernarg_flush_needed() const noexcept { return kernargs_in_vram_ && kernarg_flush_.is_dirty(); }
 
 private:
+    // Wave-152-B: single-sourced submit-side flush decision (was 2 duplicated if/else blocks).
+    void flush_kernarg_slab_for_submit() noexcept;
     bool hsa_initialized_by_us_ = false;
     bool skip_clean_kernarg_flush_ = false;
     bool use_adaptive_wait_ = false;

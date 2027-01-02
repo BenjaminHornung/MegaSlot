@@ -1,4 +1,5 @@
 #include "nemochonk_aql_replay.hpp"
+#include "nemochonk_w152_b_aql2_turbo_and_op20_client.hpp" // Wave-152-B: turbo spin cfg + kernarg flush decision table
 
 #include <algorithm>
 #include <atomic>
@@ -5113,6 +5114,20 @@ bool HsaReplayQueue::reset_completion_signal(hsa_signal_value_t value, std::stri
     return true;
 }
 
+// Wave-152-B: single-sourced submit-side PCIe BAR kernarg flush. Zero dirty args => zero flushes
+// (W85 flush_if_dirty fast path); the legacy opt-out keeps its unconditional read-back as a debug
+// escape hatch. See w152b::should_flush_kernarg_slab for the decision table proven by the CPU test.
+void HsaReplayQueue::flush_kernarg_slab_for_submit() noexcept {
+    if (!kernargs_in_vram_) return;
+    if (skip_clean_kernarg_flush_) {
+        kernarg_flush_.flush_if_dirty([this]() {
+            flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+        });
+    } else {
+        flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+    }
+}
+
 EmitResult HsaReplayQueue::emit_batch(const AqlReplayPlan& plan) noexcept {
     EmitResult res{};
     if (queue_ == nullptr) {
@@ -5126,15 +5141,7 @@ EmitResult HsaReplayQueue::emit_batch(const AqlReplayPlan& plan) noexcept {
                         : "prior batch has not completed; refusing to overwrite kernarg/signal";
         return res;
     }
-    if (kernargs_in_vram_) {
-        if (skip_clean_kernarg_flush_) {
-            kernarg_flush_.flush_if_dirty([this]() {
-                flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
-            });
-        } else {
-            flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
-        }
-    }
+    flush_kernarg_slab_for_submit(); // Wave-152-B: single-sourced (zero dirty args => zero PCIe BAR flushes)
     RingView view{};
     view.base_address = static_cast<uint8_t*>(queue_->base_address);
     view.capacity = queue_->size;
@@ -5199,7 +5206,9 @@ bool HsaReplayQueue::wait_completion_adaptive(aql2_w81::GraphKind kind,
             [this]() noexcept {
                 lifecycle_.mark_poisoned();
                 if (queue_ != nullptr) (void)hsa_queue_inactivate(queue_);
-            });
+            },
+            nullptr,
+            w152b::resolve_batch_decode_wait_config()); // Wave-152-B: NEFON_B4_AQL2_TURBO_SPIN_US (400 us pure spin)
         if (ok) {
             lifecycle_.mark_completed();
         } else {
@@ -5264,15 +5273,7 @@ ReplayOutcome HsaReplayQueue::replay_sync_pooled_ex(AqlReplayPlan& plan,
     hsa_signal_silent_store_relaxed(sig, 1);
     std::atomic_thread_fence(std::memory_order_release);
 
-    if (kernargs_in_vram_) {
-        if (skip_clean_kernarg_flush_) {
-            kernarg_flush_.flush_if_dirty([this]() {
-                flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
-            });
-        } else {
-            flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
-        }
-    }
+    flush_kernarg_slab_for_submit(); // Wave-152-B: single-sourced (zero dirty args => zero PCIe BAR flushes)
 
     RingView view{};
     view.base_address = static_cast<uint8_t*>(q->base_address);
@@ -5402,15 +5403,7 @@ ReplayOutcome HsaReplayQueue::submit_async_ex(AqlReplayPlan& plan,
         hsa_signal_silent_store_relaxed(sig, 1);
         std::atomic_thread_fence(std::memory_order_release);
 
-        if (kernargs_in_vram_) {
-            if (skip_clean_kernarg_flush_) {
-                kernarg_flush_.flush_if_dirty([this]() {
-                    flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
-                });
-            } else {
-                flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
-            }
-        }
+        flush_kernarg_slab_for_submit(); // Wave-152-B: single-sourced (zero dirty args => zero PCIe BAR flushes)
 
         RingView view{};
         view.base_address = static_cast<uint8_t*>(q->base_address);
@@ -5498,7 +5491,9 @@ ReplayOutcome HsaReplayQueue::wait_pending_completion_ex(aql2_w81::GraphKind kin
                     lease.mark_poisoned();
                     lifecycle_.mark_poisoned();
                     if (q != nullptr) (void)hsa_queue_inactivate(q);
-                });
+                },
+                nullptr,
+                w152b::resolve_batch_decode_wait_config()); // Wave-152-B: NEFON_B4_AQL2_TURBO_SPIN_US (400 us pure spin)
             if (!wait_ok) {
                 set_err(err, "HSA BatchDecode pooled async completion timeout (queue poisoned)");
             }
@@ -5576,7 +5571,9 @@ ReplayOutcome HsaReplayQueue::wait_pending_completion_ex(aql2_w81::GraphKind kin
             [this]() noexcept {
                 lifecycle_.mark_poisoned();
                 if (queue_ != nullptr) (void)hsa_queue_inactivate(queue_);
-            });
+            },
+            nullptr,
+            w152b::resolve_batch_decode_wait_config()); // Wave-152-B: NEFON_B4_AQL2_TURBO_SPIN_US (400 us pure spin)
         if (wait_ok) {
             lifecycle_.mark_completed();
         } else {
@@ -5870,6 +5867,18 @@ bool HsaDualReplayQueue::reset_signals(std::string* err) noexcept {
     return true;
 }
 
+// Wave-152-B: see HsaReplayQueue::flush_kernarg_slab_for_submit (identical decision table, shared slab).
+void HsaDualReplayQueue::flush_kernarg_slab_for_submit() noexcept {
+    if (!kernargs_in_vram_) return;
+    if (skip_clean_kernarg_flush_) {
+        kernarg_flush_.flush_if_dirty([this]() {
+            flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+        });
+    } else {
+        flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
+    }
+}
+
 DualEmitResult HsaDualReplayQueue::emit_dual_batch(const AqlDualQueuePlan& plan) noexcept {
     DualEmitResult res{};
     if (q_main_ == nullptr || q_aux_ == nullptr) {
@@ -5883,15 +5892,7 @@ DualEmitResult HsaDualReplayQueue::emit_dual_batch(const AqlDualQueuePlan& plan)
                         : "prior dual batch has not completed";
         return res;
     }
-    if (kernargs_in_vram_) {
-        if (skip_clean_kernarg_flush_) {
-            kernarg_flush_.flush_if_dirty([this]() {
-                flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
-            });
-        } else {
-            flush_vram_kernarg_slab(kernarg_slab_, kernarg_slab_bytes_);
-        }
-    }
+    flush_kernarg_slab_for_submit(); // Wave-152-B: single-sourced (zero dirty args => zero PCIe BAR flushes)
     const auto make_view = [](hsa_queue_t* q, uint64_t* cached_r) {
         RingView v{};
         v.base_address = static_cast<uint8_t*>(q->base_address);
@@ -5964,7 +5965,9 @@ bool HsaDualReplayQueue::wait_completion_adaptive(aql2_w81::GraphKind kind,
                 lifecycle_.mark_poisoned();
                 if (q_aux_ != nullptr) (void)hsa_queue_inactivate(q_aux_);
                 if (q_main_ != nullptr) (void)hsa_queue_inactivate(q_main_);
-            });
+            },
+            nullptr,
+            w152b::resolve_batch_decode_wait_config()); // Wave-152-B: NEFON_B4_AQL2_TURBO_SPIN_US (400 us pure spin)
         if (ok) {
             lifecycle_.mark_completed();
         } else {
@@ -6060,7 +6063,9 @@ ReplayOutcome HsaDualReplayQueue::wait_pending_completion_ex(aql2_w81::GraphKind
                 lifecycle_.mark_poisoned();
                 if (q_aux_ != nullptr) (void)hsa_queue_inactivate(q_aux_);
                 if (q_main_ != nullptr) (void)hsa_queue_inactivate(q_main_);
-            });
+            },
+            nullptr,
+            w152b::resolve_batch_decode_wait_config()); // Wave-152-B: NEFON_B4_AQL2_TURBO_SPIN_US (400 us pure spin)
         if (ok) {
             lifecycle_.mark_completed();
         } else {

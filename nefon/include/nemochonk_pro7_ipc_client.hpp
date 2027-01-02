@@ -18,6 +18,7 @@
 #include "../pro7_sidecar/pro7_ipc_protocol.hpp"
 #include "nemochonk_w124_idle_sleep.hpp"
 #include "nemochonk_w120_sigusr1_backtrace.hpp" // Wave-120 B: in-flight RPC opcode probe for the SIGUSR1 dump (pure C++20, 1 relaxed load when not installed)
+#include "nemochonk_w152_b_aql2_turbo_and_op20_client.hpp" // Wave-152-B: Op 20 Diff-Cache-KV request/result PODs + pure pack/validate/decode helpers
 
 #include <algorithm>
 #include <array>
@@ -250,6 +251,14 @@ struct Pro7Stats {
     uint64_t prefix_skip_http_defers    = 0; // HTTP reset_before_prefill deferred into eval_prefill_impl
     uint64_t prefix_skip_http_fallbacks = 0; // deferred, yet eval_prefill_impl still reset eagerly
     bool     stage_d2h_opt              = false; // NEFON_PRO7_STAGE_D2H_OPT: stage_sync_wait/stage_copy split
+    // Wave-152-B append-only telemetry (trailing defaults preserve exact aggregate init): Op 20 Diff-Cache-KV client
+    uint64_t diffcache_calls            = 0; // successful Pro7Opcode::DiffCacheKvRefresh RPCs
+    uint64_t diffcache_tokens_refreshed = 0; // sum of rsp.aux & 0xFFFF
+    uint64_t diffcache_bytes_saved_vs_full = 0; // (window_len - refreshed) * num_layers * 240 B not copied
+    uint64_t diffcache_fallbacks        = 0; // local rejects + transport/sidecar failures
+    uint64_t diffcache_bytes_patched    = 0; // rsp.reserved (K4V2 bytes the sidecar actually wrote)
+    uint64_t diffcache_border_calls     = 0; // calls that carried >= 1 border span (0xC000)
+    uint64_t diffcache_rejected_local   = 0; // any local pre-SHM reject (cap/shape/spans/validators); never reached the ring
 };
 
 enum class RttBucket : uint8_t { Handshake, Control, Query, Append, Decode, Rolm };
@@ -1758,6 +1767,23 @@ public:
         return connected() && supports_repo_slab_5l_locked();
     }
 
+    // Wave-152-B: sidecar advertises kPro7CapDiffCacheKv (Op 20). Pure cap read; the RPC itself is fail-closed.
+    bool supports_diffcache_kv() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapDiffCacheKv) != 0u;
+    }
+    // Wave-152-B: lock-free snapshot of the Op 20 client-side stats.
+    w152b::Pro7DiffCacheClientStatsSnapshot diffcache_stats() const noexcept {
+        w152b::Pro7DiffCacheClientStatsSnapshot s{};
+        s.calls = diffcache_calls_.load(std::memory_order_relaxed);
+        s.tokens_refreshed = diffcache_tokens_refreshed_.load(std::memory_order_relaxed);
+        s.bytes_saved_vs_full = diffcache_bytes_saved_vs_full_.load(std::memory_order_relaxed);
+        s.fallbacks = diffcache_fallbacks_.load(std::memory_order_relaxed);
+        s.bytes_patched = diffcache_bytes_patched_.load(std::memory_order_relaxed);
+        s.border_calls = diffcache_border_calls_.load(std::memory_order_relaxed);
+        s.rejected_local = diffcache_rejected_local_.load(std::memory_order_relaxed);
+        return s;
+    }
+
     uint32_t repo_slab_5l_query_active() const noexcept {
         return repo_active_layers_.load(std::memory_order_acquire);
     }
@@ -2352,6 +2378,155 @@ public:
         livemem_attn_calls_.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
+    // -----------------------------------------------------------------------
+    // Wave-152-B: Op 20 Pro7Opcode::DiffCacheKvRefresh host-side client (0xC000 Dirty/Border).
+    //
+    // Fail-closed ordering (nothing is written to SHM until every gate passes):
+    //   env opt-in (NEFON_PRO7_DIFFCACHE_CLIENT_ENABLE) -> connected -> kPro7CapDiffCacheKv cap bit
+    //   -> request shape (slot/layer/block/window/stride) -> local sort + span validation
+    //   -> exact sidecar validators (validate_cmd + pro7_validate_diffcache_hdr_and_spans)
+    //   -> 140 KiB qo slot budget. The 256 B header is signed by the sidecar's own
+    //   sign_diffcache_hdr (IEEE CRC-32 over the sorted span array + splitmix64), so the wire
+    //   bytes are bit-identical to what megaslot-pro7-sidecar.w150.live already accepts.
+    // On success `out` carries the exact refreshed span/token counts (rsp.aux), bytes_patched
+    // (rsp.reserved) and the sidecar RTT (t_gpu_end - t_gpu_start), and client stats are bumped.
+    // -----------------------------------------------------------------------
+    bool diffcache_kv_refresh_slot(const w152b::Pro7DiffCacheRefreshRequest& req,
+                                   w152b::Pro7DiffCacheRefreshResult* out = nullptr,
+                                   bool check_env_optin = true) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (out) *out = w152b::Pro7DiffCacheRefreshResult{};
+        if (check_env_optin && !pro7_optin_env_enabled("NEFON_PRO7_DIFFCACHE_CLIENT_ENABLE")) {
+            return false;
+        }
+        const auto reject = [this](bool local) noexcept {
+            fallback_count_.fetch_add(1u, std::memory_order_relaxed);
+            diffcache_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+            if (local) diffcache_rejected_local_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        };
+        // Fail-closed capability gate: an absent kPro7CapDiffCacheKv bit never reaches the ring.
+        if (!check_alive_locked() || !supports_diffcache_kv_locked()) {
+            return reject(true);
+        }
+        namespace ps7 = hf::pro7_sidecar;
+        const uint32_t n_slots = num_slots_.load(std::memory_order_relaxed);
+        const uint64_t stride = slot_stride_.load(std::memory_order_relaxed);
+        const bool use_multi = (n_slots > 1u || req.slot_id > 0u);
+        const bool layer_all = (req.layer == ps7::kLayerAll);
+        if (req.slot_id >= n_slots ||
+            (!layer_all && req.layer >= ps7::kDsaLayers) ||
+            req.block_size == 0u || req.block_size > ps7::kDiffCacheMaxBlockSize ||
+            ((req.block_size & (req.block_size - 1u)) != 0u) ||
+            req.window_len == 0u ||
+            static_cast<uint64_t>(req.base_kv_pos) + static_cast<uint64_t>(req.window_len) > stride ||
+            (req.kv_rows != nullptr && req.row_stride < ps7::kK4V2RowBytes)) {
+            return reject(true);
+        }
+        if (use_multi && !supports_multi_slot_locked()) {
+            return reject(true);
+        }
+        // Local sort + fail-closed span validation (never reads past req.n_spans).
+        std::vector<ps7::Pro7DiffSpan> sorted;
+        uint32_t n_dirty = 0u;
+        uint32_t n_border = 0u;
+        uint32_t total_tokens = 0u;
+        if (!w152b::sort_and_validate_diff_spans(req.spans, req.n_spans, req.base_kv_pos, req.window_len,
+                                                 sorted, n_dirty, n_border, total_tokens)) {
+            return reject(true);
+        }
+        // The sidecar echoes total_refresh_tokens in rsp.aux & 0xFFFF: keep the echo exact.
+        if (total_tokens > 0xFFFFu) {
+            return reject(true);
+        }
+        const uint32_t n_spans = req.n_spans;
+        const uint32_t num_layers = layer_all ? ps7::kDsaLayers : 1u;
+        const uint32_t flags = w152b::diffcache_cmd_flags(n_border > 0u, use_multi);
+
+        const ps7::Pro7DiffCacheKvHdr hdr = w152b::build_diffcache_hdr(
+            req, sorted.data(), n_spans, n_dirty, n_border, total_tokens, num_layers, flags);
+        const uint64_t meta_b = ps7::diffcache_meta_bytes(n_spans);
+        const bool with_rows = (req.kv_rows != nullptr);
+        const uint64_t payload_bytes_u64 =
+            with_rows ? ps7::diffcache_kv_payload_bytes(n_spans, num_layers, total_tokens) : meta_b;
+        if (payload_bytes_u64 > ps7::Pro7ShmLayout::kQoSlotBytes) {
+            return reject(true);
+        }
+        const uint32_t payload_bytes = static_cast<uint32_t>(payload_bytes_u64);
+
+        const uint64_t qo_off = alloc_qo_slot_locked();
+        ps7::Pro7CmdDesc cmd{};
+        cmd.seq = next_seq_++;
+        cmd.payload_offset = qo_off;
+        cmd.payload_bytes = payload_bytes;
+        cmd.layer = use_multi ? ps7::pack_layer_slot(req.layer, req.slot_id) : req.layer;
+        cmd.step = ++step_counter_;
+        cmd.n_tokens = total_tokens;
+        cmd.past_len = req.base_kv_pos;
+        cmd.flags = flags; // 0x4000 [| 0x8000] [| MultiSlot] -> 0xC000 when dirty + border
+        cmd.opcode = static_cast<uint16_t>(ps7::Pro7Opcode::DiffCacheKvRefresh);
+        cmd.topk = 0u;
+        cmd.aux = 0u;
+        cmd.ts_host_ns = now_mono_ns();
+        ps7::sign_cmd(cmd);
+
+        // Mirror the sidecar's own two-stage gate BEFORE touching SHM (zero wasted ring round-trips).
+        const uint32_t enabled_caps = sidecar_caps_.load(std::memory_order_relaxed);
+        const uint64_t max_tok = max_tokens_.load(std::memory_order_relaxed);
+        if (!ps7::validate_cmd(cmd, ps7::Pro7ShmLayout::kQoSlabBytes, ps7::Pro7ShmLayout::kAppendSlabBytes,
+                               max_tok, n_slots, stride, enabled_caps) ||
+            !ps7::pro7_validate_diffcache_hdr_and_spans(hdr, sorted.data(), n_spans, cmd, n_slots, stride)) {
+            return reject(true);
+        }
+
+        // Stage into the 140 KiB qo slot: [256 B hdr][n_spans * 8 B sorted spans][64 B pad][optional K4V2 rows].
+        uint8_t* dst = qo_slab_ + qo_off;
+        std::memcpy(dst, &hdr, sizeof(hdr));
+        if (n_spans > 0u) {
+            std::memcpy(dst + sizeof(hdr), sorted.data(), static_cast<size_t>(n_spans) * sizeof(ps7::Pro7DiffSpan));
+        }
+        std::memset(dst + sizeof(hdr) + static_cast<size_t>(n_spans) * sizeof(ps7::Pro7DiffSpan), 0,
+                    static_cast<size_t>(meta_b - sizeof(hdr) - static_cast<size_t>(n_spans) * sizeof(ps7::Pro7DiffSpan)));
+        if (with_rows) {
+            const size_t total_rows = static_cast<size_t>(num_layers) * total_tokens;
+            if (req.row_stride == ps7::kK4V2RowBytes) {
+                std::memcpy(dst + meta_b, req.kv_rows, total_rows * ps7::kK4V2RowBytes);
+            } else {
+                const uint8_t* src = req.kv_rows;
+                uint8_t* d = dst + meta_b;
+                for (size_t i = 0u; i < total_rows; ++i) {
+                    std::memcpy(d, src, ps7::kK4V2RowBytes);
+                    d += ps7::kK4V2RowBytes;
+                    src += req.row_stride;
+                }
+            }
+        }
+
+        ps7::Pro7RspDesc rsp{};
+        if (!send_and_wait_locked(cmd, rsp, RttBucket::Query, timeout_ms_)) {
+            return reject(false);
+        }
+        if (rsp.status != static_cast<uint32_t>(ps7::Pro7Status::Ok) ||
+            rsp.seq != cmd.seq || rsp.payload_offset != qo_off) {
+            record_rpc_error_locked(cmd.opcode, rsp.status, false);
+            return reject(false);
+        }
+        const w152b::Pro7DiffCacheRefreshResult res =
+            w152b::decode_diffcache_rsp(rsp, num_layers, req.window_len, flags, payload_bytes, hdr.crc32);
+        // The sidecar echoes exactly what it validated; a mismatch means it refreshed a different set.
+        if (res.refreshed_spans != n_spans || res.refreshed_tokens != total_tokens) {
+            return reject(false);
+        }
+        if (out) *out = res;
+        diffcache_calls_.fetch_add(1u, std::memory_order_relaxed);
+        diffcache_tokens_refreshed_.fetch_add(res.refreshed_tokens, std::memory_order_relaxed);
+        diffcache_bytes_saved_vs_full_.fetch_add(res.bytes_saved_vs_full, std::memory_order_relaxed);
+        diffcache_bytes_patched_.fetch_add(res.bytes_patched, std::memory_order_relaxed);
+        if (n_border > 0u) diffcache_border_calls_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
     hf::pro7_sidecar::Pro7SlotPartitionPlan slot_plan() const noexcept {
         return hf::pro7_sidecar::Pro7SlotPartitionPlan::build(
             max_tokens_.load(std::memory_order_relaxed),
@@ -2384,6 +2559,14 @@ public:
         s.fou_b4_calls = fou_b4_calls_.load(std::memory_order_relaxed);
         s.livemem_probe_calls = livemem_probe_calls_.load(std::memory_order_relaxed);
         s.livemem_attn_calls = livemem_attn_calls_.load(std::memory_order_relaxed);
+        // Wave-152-B: Op 20 Diff-Cache-KV client telemetry.
+        s.diffcache_calls = diffcache_calls_.load(std::memory_order_relaxed);
+        s.diffcache_tokens_refreshed = diffcache_tokens_refreshed_.load(std::memory_order_relaxed);
+        s.diffcache_bytes_saved_vs_full = diffcache_bytes_saved_vs_full_.load(std::memory_order_relaxed);
+        s.diffcache_fallbacks = diffcache_fallbacks_.load(std::memory_order_relaxed);
+        s.diffcache_bytes_patched = diffcache_bytes_patched_.load(std::memory_order_relaxed);
+        s.diffcache_border_calls = diffcache_border_calls_.load(std::memory_order_relaxed);
+        s.diffcache_rejected_local = diffcache_rejected_local_.load(std::memory_order_relaxed);
         s.lazy_truncate_enabled = lazy_enabled_pub_.load(std::memory_order_relaxed);
         s.lazy_truncates_deferred = lazy_deferred_.load(std::memory_order_relaxed);
         s.lazy_truncates_folded = lazy_folded_.load(std::memory_order_relaxed);
@@ -2414,6 +2597,10 @@ private:
     }
     bool supports_livemem_locked() const noexcept {
         return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapLiveMem) != 0u;
+    }
+    // Wave-152-B: Op 20 Diff-Cache-KV capability bit (fail-closed: absent bit => RPC never leaves the host).
+    bool supports_diffcache_kv_locked() const noexcept {
+        return (sidecar_caps_.load(std::memory_order_relaxed) & hf::pro7_sidecar::kPro7CapDiffCacheKv) != 0u;
     }
     // All five layers or none: an aborted ingest may leave some layers complete (Wave-123 B).
     void publish_repo_active_locked() noexcept {
@@ -3125,6 +3312,14 @@ private:
     std::atomic<uint64_t> fou_b4_calls_{0};
     std::atomic<uint64_t> livemem_probe_calls_{0};
     std::atomic<uint64_t> livemem_attn_calls_{0};
+    // Wave-152-B: Op 20 Diff-Cache-KV client-side stats (all relaxed; published via diffcache_stats()/stats()).
+    std::atomic<uint64_t> diffcache_calls_{0};
+    std::atomic<uint64_t> diffcache_tokens_refreshed_{0};
+    std::atomic<uint64_t> diffcache_bytes_saved_vs_full_{0};
+    std::atomic<uint64_t> diffcache_fallbacks_{0};
+    std::atomic<uint64_t> diffcache_bytes_patched_{0};
+    std::atomic<uint64_t> diffcache_border_calls_{0};
+    std::atomic<uint64_t> diffcache_rejected_local_{0};
 
     int                                         fd_ = -1;
     uint8_t*                                    shm_ptr_ = nullptr;

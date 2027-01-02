@@ -4705,6 +4705,10 @@ public:
     Base::W145bZeroSyncStats w145b_zero_sync_stats() const noexcept {
         return runner_.w145b_zero_sync_stats();
     }
+    // WAVE-153-E: lock-free oMLX #7347 adaptation telemetry forward.
+    nlohmann::json w153e_stats_json() const {
+        return runner_.w153e_stats_json();
+    }
     void active_lora_cohort_snapshot(bool& out_locked, std::string& out_stack_id) const {
         runner_.active_lora_cohort_snapshot(out_locked, out_stack_id);
     }
@@ -13410,6 +13414,21 @@ void NemoChonkHttpServer::run() {
                     {"b4_vcache_zs_hybrid_fused_rows", zs.hybrid_fused_rows},
                     {"b4_vcache_zs_steps_injected", zs.steps_injected},
                     {"b4_vcache_zs_steps_eligible", zs.steps_eligible}
+                };
+            }()},
+            // WAVE-153-E: MegaSlot adaptation of oMLX #7347 (Sun BlockVerify 2403, ToolText Unescape, MTP+Copy Follow, Schnellspur v2 Wide-256).
+            {"w153e_block_copy_follow", [&]() -> nlohmann::json {
+                std::shared_ptr<HeteroBatchRunner> rr;
+                {
+                    std::lock_guard<std::mutex> lk(hetero_runner_mtx_);
+                    rr = hetero_runner_;
+                }
+                if (rr) return rr->w153e_stats_json();
+                return nlohmann::json{
+                    {"b4_block_verify_2403_enabled", false},
+                    {"b4_tool_text_unescape_copy_enabled", false},
+                    {"b4_mtp_copy_follow_enabled", false},
+                    {"schnellspur_v2_wide_256_enabled", false}
                 };
             }()},
             // WAVE-147-C (ZOOM24-3 / V22-C): opt-in Hawkes avalanche + Blackwell 4D multi-SLA advisory telemetry.

@@ -1,6 +1,7 @@
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_w150_a_f2_delta_f3_wideres_and_hmm_live.hpp"
 #include "nemochonk_w151_b_f1_exl3_f2_ghost_f3_full.hpp"
+#include "nemochonk_w152_a_f2_slowmask_f3_decensor.hpp" // Wave-152-A: F2 slow-anchor-head FP32 body + F3 decensor fusion
 #include "nemochonk_w135_b_m1_kv_dedup.hpp"
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
 #include "nemochonk_w140_a_dsa_mqa_fused_reduce.hpp"
@@ -45849,14 +45850,6 @@ __device__ __forceinline__ float w150a_warp_sum(float v) {
     return w150a_hw_sum(v);
 }
 
-__device__ __forceinline__ float w150a_warp_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16, 32));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8, 32));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4, 32));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2, 32));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1, 32));
-    return v;
-}
 
 __device__ __forceinline__ float w150a_silu_safe(float x) {
     if (x >= 0.0f) {
@@ -46109,6 +46102,13 @@ void w150a_gdp_f2_conv_silu_l2_pack_delta_slots_impl_kernel(
 // Grid:  dim3(n_heads, B)
 // Block: 256 threads (8 Wave32 warps), Static LDS: 25,536 B.
 // ----------------------------------------------------------------------------
+// WAVE-152-A: the body of this kernel now lives in
+// nemochonk_w152_a_f2_slowmask_f3_decensor.hpp (hf::nemochonk::w152a::
+// f2_wy_bs_int16_delta_slot_body<RO_GHOST>) so the identical source text is
+// executed lane-by-lane by tests/test_w152_a_f2_slowmask_f3_decensor_cpu.cpp.
+// Fast (unmasked) heads: byte-for-byte the W150-A BS_INT16_POW2 LDS path.
+// Slow spectral-anchor heads (`slow_head_mask[h] != 0`): exact FP32 state read
+// straight from ssm_state[slot, h], 0 quantization, 0 extra LDS bytes.
 template <bool RO_GHOST>
 __global__ __launch_bounds__(256)
 void w150a_gdp_wy_bs_int16_delta_slot_impl_kernel(
@@ -46128,399 +46128,17 @@ void w150a_gdp_wy_bs_int16_delta_slot_impl_kernel(
     size_t pre_ssm_slot_stride,
     float* __restrict__ v4_m0_dv,
     int v4_m0_max_drafts,
+    const uint8_t* __restrict__ slow_head_mask,
     int B,
     int C,
     int n_heads)
 {
-    __shared__ int16_t s_state[kGdpDv * kGdpDk];           // 16,384 B
-    __shared__ float   s_L_tri[kWyTriElems];               //  4,512 B
-    __shared__ float   s_delta[kWyDvTile * kMaxWySteps];   //  3,072 B
-    __shared__ float   s_q_buf[kGdpDk];                    //    512 B
-    __shared__ float   s_k_buf[kGdpDk];                    //    512 B
-    __shared__ float   s_g_cum[kMaxChunkC];                //     64 B
-    __shared__ float   s_gamma[kMaxWySteps];               //    192 B
-    __shared__ float   s_beta[kMaxWySteps];                //    192 B
-    __shared__ float   s_red[8];                           //     32 B
-    __shared__ int8_t  s_exp[kGdpDv];                      //     64 B
-
-    const int h = static_cast<int>(blockIdx.x);
-    const int b = static_cast<int>(blockIdx.y);
-    if (h >= n_heads || b >= B || C <= 0 || C > kMaxChunkC) return;
-
-    const int slot = slot_ids[b];
-    if (slot < 0) return;
-
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int hw   = lane >> 4;
-    const int ln   = lane & 15;
-    const int c0   = ln << 3;
-    const int N    = C * kGdpRank;
-
-    float* const s_h_f32 = ssm_state_slots +
-        static_cast<size_t>(slot) * ssm_slot_stride +
-        static_cast<size_t>(h) * static_cast<size_t>(kGdpDv * kGdpDk);
-    float* const pre_h_f32 = (!RO_GHOST && pre_ssm_dst != nullptr)
-        ? (pre_ssm_dst +
-           static_cast<size_t>(slot) * pre_ssm_slot_stride +
-           static_cast<size_t>(h) * static_cast<size_t>(kGdpDv * kGdpDk))
-        : nullptr;
-
-    // Phase 0: Load FP32 ssm_state[slot, h] directly -> BS_INT16_POW2 in LDS.
-    // When !RO_GHOST && pre_h_f32 != nullptr, snapshot pre-mutation FP32 state first.
-    for (int r = warp; r < kGdpDv; r += 8) {
-        const float* const src = s_h_f32 + static_cast<size_t>(r) * static_cast<size_t>(kGdpDk);
-        int16_t* const dst = s_state + r * kGdpDk;
-        float local_max = 0.0f;
-        for (int c = lane; c < kGdpDk; c += 32) {
-            const float v = src[c];
-            if constexpr (!RO_GHOST) {
-                if (pre_h_f32 != nullptr) {
-                    pre_h_f32[static_cast<size_t>(r) * static_cast<size_t>(kGdpDk) + static_cast<size_t>(c)] = v;
-                }
-            }
-            if (isfinite(v)) local_max = fmaxf(local_max, fabsf(v));
-        }
-        const float row_max = w150a_warp_max(local_max);
-        int8_t exp2_val = 0;
-        float inv_scale = 0.0f;
-        if (isfinite(row_max) && row_max > 0.0f) {
-            int e_frexp = 0;
-            (void)frexpf(row_max, &e_frexp);
-            int e = e_frexp - 1;
-            if (e < kBsInt16MinExp) e = kBsInt16MinExp;
-            if (e > kBsInt16MaxExp) e = kBsInt16MaxExp;
-            exp2_val = static_cast<int8_t>(e);
-            inv_scale = ldexpf(1.0f, kBsInt16Bias - e);
-        }
-        if (lane == 0) {
-            s_exp[r] = exp2_val;
-        }
-        for (int c = lane; c < kGdpDk; c += 32) {
-            const float v = isfinite(src[c]) ? src[c] : 0.0f;
-            const float qf = rintf(v * inv_scale);
-            const float qc = fminf(fmaxf(qf, -static_cast<float>(kBsInt16MaxMag)),
-                                   static_cast<float>(kBsInt16MaxMag));
-            dst[c] = static_cast<int16_t>(static_cast<int>(qc));
-        }
-    }
-
-    if constexpr (RO_GHOST) {
-        __syncthreads();
-        // Exact frozen-state Householder-R backward-adjoint readout per token t.
-        // Zero writes to ssm_state_slots, pre_ssm_dst, delta_dv, or v4_m0_dv.
-        float* const s_k_ghost = s_L_tri; // reuse 4,512 B for [R=3][DK=128] = 384 floats
-        for (int t = 0; t < C; ++t) {
-            const size_t q_off = (static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads) +
-                                  static_cast<size_t>(h)) * static_cast<size_t>(kGdpDk);
-            if (tid < kGdpDk) {
-                s_q_buf[tid] = q_f32[q_off + static_cast<size_t>(tid)];
-            }
-            for (int u = 0; u < kGdpRank; ++u) {
-                if (tid < kGdpDk) {
-                    const size_t k_off = ((((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
-                                            static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
-                                          static_cast<size_t>(u)) * static_cast<size_t>(kGdpDk);
-                    s_k_ghost[u * kGdpDk + tid] = k_f32[k_off + static_cast<size_t>(tid)];
-                }
-            }
-            if (tid < kGdpRank) {
-                const float bt = beta_f32[((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
-                                           static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank) +
-                                          static_cast<size_t>(tid)];
-                s_beta[tid] = isfinite(bt) ? bt : 0.0f;
-            }
-            if (tid == 0) {
-                float gv = g_log_f32[static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads) +
-                                     static_cast<size_t>(h)];
-                if (!isfinite(gv)) gv = 0.0f;
-                s_g_cum[0] = expf(fminf(gv, 0.0f));
-            }
-            __syncthreads();
-
-            if (warp == 0) {
-                const int c4 = lane << 2;
-                float4 qc = *reinterpret_cast<const float4*>(s_q_buf + c4);
-                for (int u = kGdpRank - 1; u >= 0; --u) {
-                    const float4 ku = *reinterpret_cast<const float4*>(s_k_ghost + u * kGdpDk + c4);
-                    const float dot = w150a_warp_sum(
-                        fmaf(ku.x, qc.x, fmaf(ku.y, qc.y, fmaf(ku.z, qc.z, ku.w * qc.w))));
-                    const float cu = s_beta[u] * dot;
-                    qc.x = fmaf(-cu, ku.x, qc.x);
-                    qc.y = fmaf(-cu, ku.y, qc.y);
-                    qc.z = fmaf(-cu, ku.z, qc.z);
-                    qc.w = fmaf(-cu, ku.w, qc.w);
-                    if (lane == 0) s_beta[u] = cu;
-                }
-                *reinterpret_cast<float4*>(s_q_buf + c4) = qc;
-            }
-            __syncthreads();
-
-            const float ge = s_g_cum[0];
-            for (int r_base = 0; r_base < kGdpDv; r_base += 16) {
-                const int dr = warp * 2 + hw;
-                const int r = r_base + dr;
-                const float scale_r = ldexpf(1.0f, static_cast<int>(s_exp[r]) - kBsInt16Bias);
-                float p_q = 0.0f;
-                #pragma unroll
-                for (int d = 0; d < 8; ++d) {
-                    p_q = fmaf(static_cast<float>(s_state[r * kGdpDk + c0 + d]), s_q_buf[c0 + d], p_q);
-                }
-                p_q = w150a_hw_sum(p_q) * scale_r;
-                if (ln == 0) {
-                    float o = ge * p_q;
-                    for (int u = 0; u < kGdpRank; ++u) {
-                        const size_t v_off = ((((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
-                                                static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
-                                              static_cast<size_t>(u)) * static_cast<size_t>(kGdpDv) +
-                                             static_cast<size_t>(r);
-                        o = fmaf(s_beta[u], v_f32[v_off], o);
-                    }
-                    out_f32[((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
-                             static_cast<size_t>(h)) * static_cast<size_t>(kGdpDv) +
-                            static_cast<size_t>(r)] = o;
-                }
-            }
-            __syncthreads();
-        }
-        return;
-    }
-
-    // Phase 1: Prefix-sum log-decays g_t <= 0 and flatten gamma_init / beta.
-    if (tid == 0) {
-        float acc = 0.0f;
-        for (int t = 0; t < C; ++t) {
-            float gt = g_log_f32[(static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
-                                 static_cast<size_t>(h)];
-            if (!isfinite(gt)) gt = 0.0f;
-            gt = fminf(gt, 0.0f);
-            acc += gt;
-            s_g_cum[t] = acc;
-        }
-    }
-    __syncthreads();
-
-    if (tid < N) {
-        const int t = tid / kGdpRank;
-        const int u = tid - t * kGdpRank;
-        s_gamma[tid] = expf(s_g_cum[t]);
-        const float bt = beta_f32[((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
-                                   static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank) +
-                                  static_cast<size_t>(u)];
-        s_beta[tid] = isfinite(bt) ? bt : 0.0f;
-    }
-    __syncthreads();
-
-    // Determine last committed row index t_commit in [0..C-1] (or -1 if none).
-    int t_commit = -1;
-    for (int t = 0; t < C; ++t) {
-        const int d_idx = (d_row_draft_idx != nullptr) ? d_row_draft_idx[b * C + t] : -1;
-        if (d_idx < 0) t_commit = t;
-    }
-    const bool want_m0 = (C > 1) && (v4_m0_dv != nullptr) && (b < v4_m0_max_drafts);
-
-    // Phase 2: Build strictly lower-triangular WY matrix L[i,j].
-    for (int i = 1; i < N; ++i) {
-        const int ti = i / kGdpRank;
-        const int ui = i - ti * kGdpRank;
-        const float* ki_ptr = k_f32 + ((((static_cast<size_t>(b * C + ti) * static_cast<size_t>(n_heads)) +
-                                         static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
-                                       static_cast<size_t>(ui)) * static_cast<size_t>(kGdpDk);
-        if (tid < kGdpDk) {
-            s_k_buf[tid] = ki_ptr[tid];
-        }
-        __syncthreads();
-
-        const float gi = s_g_cum[ti];
-        const float bi = s_beta[i];
-        const int tri_base = (i * (i - 1)) >> 1;
-        for (int j = warp; j < i; j += 8) {
-            const int tj = j / kGdpRank;
-            const int uj = j - tj * kGdpRank;
-            const float* kj_ptr = k_f32 + ((((static_cast<size_t>(b * C + tj) * static_cast<size_t>(n_heads)) +
-                                             static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
-                                           static_cast<size_t>(uj)) * static_cast<size_t>(kGdpDk);
-            float dot = 0.0f;
-            #pragma unroll
-            for (int d = 0; d < 4; ++d) {
-                const int c = (lane << 2) + d;
-                dot = fmaf(s_k_buf[c], kj_ptr[c], dot);
-            }
-            dot = w150a_warp_sum(dot);
-            if (lane == 0) {
-                const float coc = expf(fminf(gi - s_g_cum[tj], 0.0f));
-                s_L_tri[tri_base + j] = bi * coc * dot;
-            }
-        }
-        __syncthreads();
-    }
-
-    // Phase 3: Process DV = 64 rows in 4 tiles of kWyDvTile = 16 rows.
-    for (int r_base = 0; r_base < kGdpDv; r_base += kWyDvTile) {
-        const int dr = warp * 2 + hw;
-        const int r  = r_base + dr;
-        const float scale_r = ldexpf(1.0f, static_cast<int>(s_exp[r]) - kBsInt16Bias);
-
-        // 3a: RHS[i, dr] = beta_i * (v_i[r] - gamma_init[i] * (S_0[r] . k_i))
-        for (int i = 0; i < N; ++i) {
-            const int ti = i / kGdpRank;
-            const int ui = i - ti * kGdpRank;
-            const float* ki_ptr = k_f32 + ((((static_cast<size_t>(b * C + ti) * static_cast<size_t>(n_heads)) +
-                                             static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
-                                           static_cast<size_t>(ui)) * static_cast<size_t>(kGdpDk);
-            if (tid < kGdpDk) {
-                s_k_buf[tid] = ki_ptr[tid];
-            }
-            __syncthreads();
-
-            float dot = 0.0f;
-            #pragma unroll
-            for (int d = 0; d < 8; ++d) {
-                dot = fmaf(static_cast<float>(s_state[r * kGdpDk + c0 + d]), s_k_buf[c0 + d], dot);
-            }
-            dot = w150a_hw_sum(dot) * scale_r;
-            if (ln == 0) {
-                const float vir = v_f32[((((static_cast<size_t>(b * C + ti) * static_cast<size_t>(n_heads)) +
-                                           static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
-                                         static_cast<size_t>(ui)) * static_cast<size_t>(kGdpDv) +
-                                        static_cast<size_t>(r)];
-                s_delta[dr * N + i] = s_beta[i] * (vir - s_gamma[i] * dot);
-            }
-            __syncthreads();
-        }
-
-        // 3b: Exact FP32 forward substitution (I + L) * delta = RHS.
-        if (tid < kWyDvTile) {
-            float* drow = s_delta + tid * N;
-            for (int i = 1; i < N; ++i) {
-                float sum = drow[i];
-                const int tri_base = (i * (i - 1)) >> 1;
-                for (int j = 0; j < i; ++j) {
-                    sum = fmaf(-s_L_tri[tri_base + j], drow[j], sum);
-                }
-                drow[i] = sum;
-            }
-            const int r_out = r_base + tid;
-            if (d_row_draft_idx != nullptr && delta_dv != nullptr) {
-                for (int t = 0; t < C; ++t) {
-                    const int d_idx = d_row_draft_idx[b * C + t];
-                    if (d_idx >= 0 && d_idx < max_draft_rows) {
-                        for (int u = 0; u < kGdpRank; ++u) {
-                            const size_t dv_off =
-                                ((static_cast<size_t>(d_idx) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
-                                 static_cast<size_t>(kGdpRank) + static_cast<size_t>(u)) * static_cast<size_t>(kGdpDv) +
-                                static_cast<size_t>(r_out);
-                            delta_dv[dv_off] = drow[t * kGdpRank + u];
-                        }
-                    }
-                }
-            }
-            if (want_m0) {
-                for (int u = 0; u < kGdpRank; ++u) {
-                    const size_t dv_off =
-                        ((static_cast<size_t>(b) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
-                         static_cast<size_t>(kGdpRank) + static_cast<size_t>(u)) * static_cast<size_t>(kGdpDv) +
-                        static_cast<size_t>(r_out);
-                    v4_m0_dv[dv_off] = drow[u];
-                }
-            }
-        }
-        __syncthreads();
-
-        // 3c: Token readouts o_t[r] for t = 0..C-1.
-        for (int t = 0; t < C; ++t) {
-            const float* qt_ptr = q_f32 + ((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
-                                           static_cast<size_t>(h)) * static_cast<size_t>(kGdpDk);
-            if (tid < kGdpDk) {
-                s_q_buf[tid] = qt_ptr[tid];
-            }
-            __syncthreads();
-
-            float p_q = 0.0f;
-            #pragma unroll
-            for (int d = 0; d < 8; ++d) {
-                p_q = fmaf(static_cast<float>(s_state[r * kGdpDk + c0 + d]), s_q_buf[c0 + d], p_q);
-            }
-            p_q = w150a_hw_sum(p_q) * scale_r;
-            if (ln == 0) {
-                s_k_buf[kMaxWySteps + dr] = p_q;
-            }
-
-            const int n_t = (t + 1) * kGdpRank;
-            for (int j = warp; j < n_t; j += 8) {
-                const int tj = j / kGdpRank;
-                const int uj = j - tj * kGdpRank;
-                const float* kj_ptr = k_f32 + ((((static_cast<size_t>(b * C + tj) * static_cast<size_t>(n_heads)) +
-                                                 static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
-                                               static_cast<size_t>(uj)) * static_cast<size_t>(kGdpDk);
-                float dkq = 0.0f;
-                #pragma unroll
-                for (int d = 0; d < 4; ++d) {
-                    const int c = (lane << 2) + d;
-                    dkq = fmaf(kj_ptr[c], s_q_buf[c], dkq);
-                }
-                dkq = w150a_warp_sum(dkq);
-                if (lane == 0) {
-                    s_k_buf[j] = dkq;
-                }
-            }
-            __syncthreads();
-
-            if (tid < kWyDvTile) {
-                const float gt = s_g_cum[t];
-                float o = expf(gt) * s_k_buf[kMaxWySteps + tid];
-                const float* drow = s_delta + tid * N;
-                for (int j = 0; j < n_t; ++j) {
-                    const float coc = expf(fminf(gt - s_g_cum[j / kGdpRank], 0.0f));
-                    o = fmaf(coc * drow[j], s_k_buf[j], o);
-                }
-                out_f32[((static_cast<size_t>(b * C + t) * static_cast<size_t>(n_heads)) +
-                         static_cast<size_t>(h)) * static_cast<size_t>(kGdpDv) +
-                        static_cast<size_t>(r_base + tid)] = o;
-            }
-            __syncthreads();
-        }
-
-        // 3d: Exact commit-row-only FP32 state update (zero quantization drift on rollback!).
-        if (t_commit >= 0) {
-            const float g_c = s_g_cum[t_commit];
-            const float gec = expf(g_c);
-            const int n_c = (t_commit + 1) * kGdpRank;
-            for (int idx = tid; idx < kWyDvTile * N; idx += 256) {
-                const int j = idx % N;
-                if (j < n_c) {
-                    s_delta[idx] *= expf(fminf(g_c - s_g_cum[j / kGdpRank], 0.0f));
-                }
-            }
-            __syncthreads();
-
-            float* const s_row = s_h_f32 + static_cast<size_t>(r) * static_cast<size_t>(kGdpDk) + static_cast<size_t>(c0);
-            float4 a0 = *reinterpret_cast<const float4*>(s_row);
-            float4 a1 = *reinterpret_cast<const float4*>(s_row + 4);
-            a0.x *= gec; a0.y *= gec; a0.z *= gec; a0.w *= gec;
-            a1.x *= gec; a1.y *= gec; a1.z *= gec; a1.w *= gec;
-
-            for (int j = 0; j < n_c; ++j) {
-                const int tj = j / kGdpRank;
-                const int uj = j - tj * kGdpRank;
-                const float* kj_ptr = k_f32 + ((((static_cast<size_t>(b * C + tj) * static_cast<size_t>(n_heads)) +
-                                                 static_cast<size_t>(h)) * static_cast<size_t>(kGdpRank)) +
-                                               static_cast<size_t>(uj)) * static_cast<size_t>(kGdpDk) +
-                                      static_cast<size_t>(c0);
-                const float dw = s_delta[dr * N + j];
-                const float4 k0 = *reinterpret_cast<const float4*>(kj_ptr);
-                const float4 k1 = *reinterpret_cast<const float4*>(kj_ptr + 4);
-                a0.x = fmaf(dw, k0.x, a0.x); a0.y = fmaf(dw, k0.y, a0.y);
-                a0.z = fmaf(dw, k0.z, a0.z); a0.w = fmaf(dw, k0.w, a0.w);
-                a1.x = fmaf(dw, k1.x, a1.x); a1.y = fmaf(dw, k1.y, a1.y);
-                a1.z = fmaf(dw, k1.z, a1.z); a1.w = fmaf(dw, k1.w, a1.w);
-            }
-            *reinterpret_cast<float4*>(s_row)     = a0;
-            *reinterpret_cast<float4*>(s_row + 4) = a1;
-        }
-        __syncthreads();
-    }
+    hf::nemochonk::w152a::f2_wy_bs_int16_delta_slot_body<RO_GHOST>(
+        q_f32, k_f32, v_f32, g_log_f32, beta_f32,
+        ssm_state_slots, slot_ids, ssm_slot_stride,
+        d_row_draft_idx, max_draft_rows, delta_dv, out_f32,
+        pre_ssm_dst, pre_ssm_slot_stride, v4_m0_dv, v4_m0_max_drafts,
+        slow_head_mask, B, C, n_heads);
 }
 
 // ----------------------------------------------------------------------------
@@ -46765,6 +46383,7 @@ Status launch_gdp_wy_bs_int16_delta_slot(
         d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
         d_row_draft_idx, max_draft_rows, d_delta_dv, d_out_f32,
         nullptr, 0u, nullptr, 0,
+        nullptr, // WAVE-152-A: slow_head_mask (legacy W150-A path: all heads fast)
         B, C, n_heads);
     if (cudaPeekAtLastError() != cudaSuccess) {
         return Status::InvalidParam;
@@ -46932,6 +46551,7 @@ Status launch_gdp_wy_bs_int16_delta_ghost_slot(
             d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
             nullptr, 0, nullptr, d_out_f32,
             nullptr, 0u, nullptr, 0,
+            nullptr, // WAVE-152-A: slow_head_mask (legacy W151-B path; W152-A launcher passes the layer mask)
             B, C, n_heads);
     } else {
         w150a::w150a_gdp_wy_bs_int16_delta_slot_impl_kernel<false><<<grid, 256u, 0u, stream>>>(
@@ -46939,6 +46559,7 @@ Status launch_gdp_wy_bs_int16_delta_ghost_slot(
             d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
             d_row_draft_idx, max_draft_rows, d_delta_dv, d_out_f32,
             d_pre_ssm_dst, pre_ssm_slot_stride, d_v4_m0_dv, v4_m0_max_drafts,
+            nullptr, // WAVE-152-A: slow_head_mask (legacy W151-B path; W152-A launcher passes the layer mask)
             B, C, n_heads);
     }
     return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
@@ -46989,6 +46610,203 @@ Status launch_gdp_f3_wideres_fp24_full(
 }
 
 } // namespace w151b
+
+// ============================================================================
+// WAVE-152-A: Final live-silicon unlock kernels (gfx1100, 0/0 spills contract).
+//   - w150a_gdp_wy_bs_int16_delta_slot_impl_kernel<RO_GHOST> now carries
+//     `slow_head_mask` (body: nemochonk_w152_a_f2_slowmask_f3_decensor.hpp).
+//   - w152a_gdp_f3_wideres_fp24_decensor_kernel<HAS_OUT1>: fused WideRes-FP24
+//     write + exact W74 Track-4A decensor + RMSNorm read + F3 sum_sq/inv_rms
+//     (H=3072, R=3, K<=4, 0 ULP vs the live decensor row). Building block for
+//     WR sites whose legacy path decensors; NOT wired at the mixer-side F3 site
+//     (whose legacy fallback `wr_write_dual_read` never decensors).
+// All kernel basenames contain "gdp_" and take flat 1-level ptr/scalar args only
+// -> graph_any_order.hpp routes to QueueAffinity::Main with known_accesses=true.
+// ============================================================================
+namespace w152a {
+
+template <bool HAS_OUT1>
+__global__ __launch_bounds__(256)
+void w152a_gdp_f3_wideres_fp24_decensor_kernel(
+    uint16_t* __restrict__ streams_hi,
+    uint8_t* __restrict__ streams_lo,
+    const float* __restrict__ update,
+    const float* __restrict__ extra_update,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    const float* __restrict__ decensor_dirs,
+    const float* __restrict__ decensor_taus,
+    const float* __restrict__ decensor_layer_w,
+    const float* __restrict__ decensor_mode_s,
+    int K,
+    float threshold_scale,
+    const float* __restrict__ read_logit1,
+    const float* __restrict__ norm_w1,
+    float* __restrict__ out1,
+    float* __restrict__ sum_sq_out,
+    float* __restrict__ inv_rms_out,
+    int M,
+    float eps,
+    const int32_t* __restrict__ d_early_stop,
+    int decensor_mode_stride)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    hf::nemochonk::w152a::f3_wideres_fp24_decensor_row<HAS_OUT1>(
+        streams_hi, streams_lo, update, extra_update, write_logit, retention_logit, max_forget,
+        decensor_dirs, decensor_taus, decensor_layer_w, decensor_mode_s, K, threshold_scale,
+        read_logit1, norm_w1, out1, sum_sq_out, inv_rms_out, m, eps, decensor_mode_stride);
+}
+
+Status launch_gdp_f3_wideres_fp24_decensor(
+    uint16_t* d_streams_hi,
+    uint8_t* d_streams_lo,
+    const float* d_update,
+    const float* d_extra_update,
+    const float* d_write_logit,
+    const float* d_retention_logit,
+    float max_forget,
+    const float* d_decensor_dirs,
+    const float* d_decensor_taus,
+    const float* d_decensor_layer_w,
+    const float* d_decensor_mode_s,
+    int decensor_rank,
+    float threshold_scale,
+    const float* d_read_logit1,
+    const float* d_norm_w1,
+    float* d_out1,
+    float* d_sum_sq_out,
+    float* d_inv_rms_out,
+    int M,
+    int H,
+    int num_res,
+    float eps,
+    const int32_t* d_early_stop,
+    cudaStream_t stream,
+    int decensor_mode_stride) noexcept
+{
+    if (M <= 0 || M > kMaxBatchM || H != kWideResTailH || num_res != kWideResTailStreams) {
+        return Status::InvalidShape;
+    }
+    if (decensor_rank < 1 || decensor_rank > kDecensorMaxRank) {
+        return Status::InvalidParam;
+    }
+    if (!d_streams_hi || !d_streams_lo || !d_write_logit || !d_retention_logit ||
+        !d_read_logit1 || !d_out1 || !d_decensor_dirs || !d_decensor_taus ||
+        !d_decensor_layer_w || !d_decensor_mode_s) {
+        return Status::NullPointer;
+    }
+    if (!std::isfinite(eps) || eps < 0.0f || !std::isfinite(max_forget) ||
+        !std::isfinite(threshold_scale)) {
+        return Status::InvalidParam;
+    }
+    const int eff_mode_stride = (decensor_mode_stride != 0) ? 1 : 0;
+    // Identical fail-closed ABI guards as the live W74 launcher
+    // (launch_wide_res_write_decensor_and_dual_read_h3072_r3_fp24).
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(d_streams_hi) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_streams_lo) & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_decensor_dirs) & 15u) == 0u) &&
+        (d_update == nullptr || (reinterpret_cast<uintptr_t>(d_update) & 15u) == 0u) &&
+        (d_extra_update == nullptr || (reinterpret_cast<uintptr_t>(d_extra_update) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_out1) & 15u) == 0u) &&
+        (d_norm_w1 == nullptr || (reinterpret_cast<uintptr_t>(d_norm_w1) & 15u) == 0u);
+    if (!aligned) {
+        return Status::InvalidParam;
+    }
+    auto overlaps = [](const void* a, size_t na, const void* b, size_t nb) noexcept -> bool {
+        if (!a || !b || na == 0 || nb == 0) return false;
+        const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+        const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+        return (pa < pb + nb) && (pb < pa + na);
+    };
+    const size_t row_bytes = static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float);
+    const size_t hi_bytes = static_cast<size_t>(M) * static_cast<size_t>(num_res) * static_cast<size_t>(H) * sizeof(uint16_t);
+    const size_t lo_bytes = static_cast<size_t>(M) * static_cast<size_t>(num_res) * static_cast<size_t>(H) * sizeof(uint8_t);
+    const size_t dir_bytes = static_cast<size_t>(decensor_rank) * static_cast<size_t>(H) * sizeof(float);
+    const size_t mode_bytes = (eff_mode_stride ? static_cast<size_t>(M) : 1u) * sizeof(float);
+    if (overlaps(d_out1, row_bytes, d_update, row_bytes) ||
+        overlaps(d_out1, row_bytes, d_extra_update, row_bytes) ||
+        overlaps(d_out1, row_bytes, d_decensor_dirs, dir_bytes) ||
+        overlaps(d_out1, row_bytes, d_decensor_mode_s, mode_bytes) ||
+        overlaps(d_out1, row_bytes, d_streams_hi, hi_bytes) ||
+        overlaps(d_out1, row_bytes, d_streams_lo, lo_bytes)) {
+        return Status::AliasConflict;
+    }
+    w152a_gdp_f3_wideres_fp24_decensor_kernel<true><<<static_cast<unsigned>(M), 256u, 0u, stream>>>(
+        d_streams_hi, d_streams_lo, d_update, d_extra_update,
+        d_write_logit, d_retention_logit, max_forget,
+        d_decensor_dirs, d_decensor_taus, d_decensor_layer_w, d_decensor_mode_s,
+        decensor_rank, threshold_scale,
+        d_read_logit1, d_norm_w1, d_out1, d_sum_sq_out, d_inv_rms_out,
+        M, eps, d_early_stop, eff_mode_stride);
+    return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
+}
+
+Status launch_gdp_wy_bs_int16_delta_ghost_slot_slowmask(
+    const float* d_q_f2,
+    const float* d_k_f2,
+    const float* d_v_f2,
+    const float* d_g_log_f2,
+    const float* d_beta_f2,
+    float* d_ssm_state_slots,
+    const int32_t* d_slot_ids,
+    size_t ssm_slot_stride,
+    const int32_t* d_row_draft_idx,
+    int max_draft_rows,
+    float* d_delta_dv,
+    float* d_out_f32,
+    int B,
+    int C,
+    int n_heads,
+    int DK,
+    int DV,
+    int R,
+    bool ro_ghost,
+    float* d_pre_ssm_dst,
+    size_t pre_ssm_slot_stride,
+    float* d_v4_m0_dv,
+    int v4_m0_max_drafts,
+    const uint8_t* d_slow_head_mask,
+    cudaStream_t stream) noexcept
+{
+    // Same fail-closed checks as w151b::launch_gdp_wy_bs_int16_delta_ghost_slot;
+    // the only delta is the per-layer slow-anchor-head byte mask passed to the kernel.
+    if (!d_q_f2 || !d_k_f2 || !d_v_f2 || !d_g_log_f2 || !d_beta_f2 ||
+        !d_ssm_state_slots || !d_slot_ids || !d_out_f32) {
+        return Status::NullPointer;
+    }
+    if (!ro_ghost && d_row_draft_idx != nullptr && (!d_delta_dv || max_draft_rows < 0)) {
+        return Status::NullPointer;
+    }
+    if (B <= 0 || B > kMaxBatchB || C <= 0 || C > kMaxChunkC ||
+        n_heads <= 0 || DK != kGdpDk || DV != kGdpDv || R != kGdpRank) {
+        return Status::InvalidShape;
+    }
+    const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(B));
+    if (ro_ghost) {
+        w150a::w150a_gdp_wy_bs_int16_delta_slot_impl_kernel<true><<<grid, 256u, 0u, stream>>>(
+            d_q_f2, d_k_f2, d_v_f2, d_g_log_f2, d_beta_f2,
+            d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
+            nullptr, 0, nullptr, d_out_f32,
+            nullptr, 0u, nullptr, 0,
+            d_slow_head_mask,
+            B, C, n_heads);
+    } else {
+        w150a::w150a_gdp_wy_bs_int16_delta_slot_impl_kernel<false><<<grid, 256u, 0u, stream>>>(
+            d_q_f2, d_k_f2, d_v_f2, d_g_log_f2, d_beta_f2,
+            d_ssm_state_slots, d_slot_ids, ssm_slot_stride,
+            d_row_draft_idx, max_draft_rows, d_delta_dv, d_out_f32,
+            d_pre_ssm_dst, pre_ssm_slot_stride, d_v4_m0_dv, v4_m0_max_drafts,
+            d_slow_head_mask,
+            B, C, n_heads);
+    }
+    return (cudaPeekAtLastError() == cudaSuccess) ? Status::Ok : Status::InvalidParam;
+}
+
+} // namespace w152a
 
 } // namespace nemochonk
 } // namespace hf
