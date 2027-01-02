@@ -14,6 +14,7 @@
 #include "nemochonk_w125_b_specdepth_kvstash.hpp" // Wave-125-B: B4PktLayout / B4HardRows (pure C++20)
 #include "nemochonk_w128_b_pkt_sampler.hpp"       // Wave-128B: B4RowSampleParam (pure C++20)
 #include "nemochonk_w134_c_zero_sync_draft_verify.hpp" // Wave-134-C: zero-sync draft->verify packet pack (pure C++20)
+#include "nemochonk_w135_c_zero_sync_live_phase.hpp"    // Wave-135-C: on-device decensor/LoRA-phase/SpecSplice (pure C++20)
 
 // Scalar-L0 Predicated Early-Exit for TurboChip v3 multi-step draft graphs.
 #ifndef MEGA_EARLY_EXIT_IF_STOPPED
@@ -207,28 +208,41 @@ void launch_batch_compute_accept_counts(
     cudaStream_t stream,
     const int32_t* d_slot_stop_toks = nullptr);
 
+// Wave-135-C: BatchDecodePacket::row_tables holds pointers to the runtime-LoRA table descriptor type
+// defined in nemochonk_runtime_lora.cuh (NOT the per-slot w132a::RuntimeLoRASlotDesc); pointer-only use here.
+struct RuntimeLoRASlotDesc;  // (we are inside namespace hf::nemochonk)
 // Wave-134-C (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY): raw view into BatchDecodePacket's draft rows.
 // Pointers are supplied by the engine as direct member addresses of the device BatchDecodePacket;
 // the kernel only touches these five arrays.
+// Wave-135-C: three optional per-row arrays (decensor_mode_s, lora_phase, row_tables) patched on device
+// from the same ctrl when `live` is passed; nullptr there keeps the W134-C five-array contract.
 struct W134cVerifyPktView {
     int32_t* token_ids = nullptr;            // [MAX_BATCH_SPEC_M]
     int32_t* verify_draft_ids = nullptr;     // [MAX_BATCH_SPEC_M]
     const int32_t* row_off = nullptr;        // [MAX_BATCH_SLOTS]
     int32_t* slot_dk = nullptr;              // [MAX_BATCH_SLOTS] in: host K (or 0 = masked); out: dk_eff
     const int32_t* slot_ids = nullptr;       // [MAX_BATCH_SLOTS]
+    // ---- Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE), only read when `live != nullptr` ----
+    float* decensor_mode_s = nullptr;        // [MAX_BATCH_SPEC_M]
+    uint8_t* lora_phase = nullptr;           // [MAX_BATCH_SPEC_M]
+    const hf::nemochonk::RuntimeLoRASlotDesc** row_tables = nullptr;  // [MAX_BATCH_SPEC_M] (BatchDecodePacket::row_tables type)
 };
 
 // Patches the fixed-layout verify packet's draft rows straight from the device draft ctrl
 // (no host round trip). One block of 32 threads, one thread per slot. Launch AFTER the packet
 // H2D and BEFORE the first verify kernel that reads token_ids (stream-ordered on `stream`).
 // Throws std::invalid_argument on null pointers / B or K out of range. Never captured in a graph.
+// Wave-135-C: `live` (nullptr = W134-C behaviour, bit-identical) additionally arms the on-device
+// decensor think-state / per-row LoRA phase + row_tables / SpecSplice merge; see
+// nemochonk_w135_c_zero_sync_live_phase.hpp.
 void launch_w134c_pack_verify_draft_pkt(
     BatchMtpDraftCtrl* d_ctrl,
     const W134cVerifyPktView& pkt,
     int B,
     int K,
     int vocab,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const hf::nemochonk::w135c::LivePhaseArgs* live = nullptr);
 
 // ============================================================================
 // NemoChonk (Mistral-5) Kernel & CPU Reference Declarations

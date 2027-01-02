@@ -32,6 +32,7 @@
 #include "nemochonk_bitmap_union.hpp"
 #include "nemochonk_longctx_4m_controller.hpp"
 #include "settings_registry.hpp"
+#include "nemochonk_w135_a_moe_hotperm.hpp"
 #include "nemochonk_w131_b_scheduling.hpp"
 #include "nemochonk_w133_e_graph_vram_collapse.hpp"
 #include "nefon_platform.hpp"
@@ -6941,6 +6942,8 @@ void NemoChonkEngine::release() {
     b4_zero_sync_dv_enabled_ = false;
     b4_zero_sync_dv_splice_on_ = false;
     w134c_pending_ = W134cPendingZeroSync{};
+    b4_zero_sync_live_phase_enabled_ = false;
+    w135c_splice_ = hf::nemochonk::w135c::SpliceOverride{};
     b4_mtp_sparse_batched_fallbacks_ = 0;
     kv_row_offset_ = 0;
     kv_row_cap_ = 0;
@@ -7882,6 +7885,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         b4_zero_sync_dv_steps_ = 0;
         b4_zero_sync_dv_fallbacks_ = 0;
         b4_zero_sync_dv_syncs_saved_ = 0;
+        // Wave-135-C: sub-flag of W134-C (both must be on); default OFF -> bit-identical legacy / W134-C.
+        b4_zero_sync_live_phase_enabled_ = b4_zero_sync_dv_enabled_ && resolve_bool_env(w135c::kEnvName, false);
+        w135c_splice_ = hf::nemochonk::w135c::SpliceOverride{};
+        b4_zero_sync_live_phase_steps_ = 0;
+        b4_zero_sync_splice_merged_slots_ = 0;
         {
             const int req_bmtp_k_early = ragged_k4_ ? w127a::storage_k(max_batch_slots_) :
                 hf::nemochonk::w126a::resolve_effective_batch_mtp_req_k(
@@ -8619,6 +8627,19 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
 #endif
     }
 
+    // Wave-135-A (CONTRACT_12a): TVD=0 frequency-ordered expert+router-column permutation.
+    // Default OFF: empty path means bit-identical legacy boot + .mslot fast-boot preserved.
+    const char* hotperm_hits_env = hf::env::get("NEFON_MOE_HOTPERM_HITS_JSON");
+    const std::string moe_hotperm_hits_json_path =
+        (hotperm_hits_env && hotperm_hits_env[0] != '\0') ? std::string(hotperm_hits_env) : std::string();
+    if (!moe_hotperm_hits_json_path.empty() && !raw_mslot_cache.empty()) {
+        std::fprintf(stderr,
+            "[mslot] Skipping .mslot cache while NEFON_MOE_HOTPERM_HITS_JSON is active "
+            "(Wave-135-A load-time expert+router permutation; TVD=0)\n");
+        std::fflush(stderr);
+        raw_mslot_cache.clear();
+    }
+
     // Serialized tables lack the host factors required for per-adapter certification.
     if (per_row_enabled_ && !opt_.runtime_lora_spec.empty()) raw_mslot_cache.clear();
     if (!raw_mslot_cache.empty() && !mslot_v3_lora_ &&
@@ -9326,6 +9347,63 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
 
     std::vector<std::vector<float>> moe_router_biases_host(size_t(cfg_.num_moe_layers) + 1);
     int spectral_shift_gdp_layers_applied = 0;
+
+    // Wave-135-A (CONTRACT_12a): load-time TVD=0 frequency-ordered expert+router-column permutation.
+    // Default OFF: NEFON_MOE_HOTPERM_HITS_JSON="" => bit-identical legacy boot + .mslot fast-boot preserved.
+    nemochonk::w135a::HotpermPlan moe_hotperm_plan;
+    const bool moe_hotperm_requested = !moe_hotperm_hits_json_path.empty();
+    if (moe_hotperm_requested) {
+        if (mslot_hit) {
+            throw std::runtime_error(
+                "W135-A hotperm: internal error - mslot_hit must be false when NEFON_MOE_HOTPERM_HITS_JSON is active");
+        }
+        if (cfg_.num_moe_layers <= 0) {
+            throw std::runtime_error("W135-A hotperm: model has no MoE layers but NEFON_MOE_HOTPERM_HITS_JSON was set");
+        }
+        {
+            std::string hot_file_eff = opt_.hot_file;
+            if (hot_file_eff.empty()) {
+                if (const char* hf_env = hf::env::get("NEFON_NEMOCHONK_HOT_FILE"); hf_env && hf_env[0] != '\0') {
+                    hot_file_eff = hf_env;
+                }
+            }
+            if (!hot_file_eff.empty()) {
+                throw std::runtime_error(
+                    "W135-A hotperm: fail-closed - cannot combine NEFON_MOE_HOTPERM_HITS_JSON with --hot-file/NEFON_NEMOCHONK_HOT_FILE "
+                    "(hot-file expert IDs are in original space and would be misapplied after permutation)");
+            }
+        }
+        // W135-A2: Runtime/Static LoRA is allowed with HotPerm after forensic audit [C]:
+        // no LoRA target indexes routed expert IDs 0..511. Bound targets are shared/dense only:
+        //   - attention q/k/v/o (+ indexer wq_b/wk) on mixer sublayers
+        //   - dense FFN w1/w2
+        //   - MoE shared_experts.w1/w2 and routed_expert_down_proj/up_proj (shared latent projections,
+        //     no expert axis) on mixer sublayers
+        // Per-expert routed weights live exclusively in the MoE pool (EXL3 w1/w2/w3 slabs) and are
+        // not LoRA targets. A targeted fail-closed check in register_adapter_targets rejects any
+        // future per-expert routed-expert LoRA target name when hotperm is active.
+        (void)opt_;
+        std::string hp_err;
+        if (!nemochonk::w135a::build_hotperm_plan_from_hits_json(
+                moe_hotperm_hits_json_path,
+                cfg_.num_moe_layers,
+                cfg_.moe_num_experts,
+                &moe_hotperm_plan,
+                &hp_err,
+                /*allow_synthetic_low_hits=*/false)) {
+            throw std::runtime_error(hp_err);
+        }
+        moe_hotperm_active_ = true;
+        moe_hotperm_top32_pct_ = moe_hotperm_plan.top32_pct;
+        moe_hotperm_top64_pct_ = moe_hotperm_plan.top64_pct;
+        moe_hotperm_perm_ = moe_hotperm_plan.perm;
+        moe_hotperm_inv_perm_ = moe_hotperm_plan.inv_perm;
+        std::fprintf(stderr,
+            "[nemochonk] W135-A HotPerm TVD=0 ACTIVE: layers=%d experts=%d top32=%.2f%% top64=%.2f%% (0 B extra VRAM, 0 kernel changes)\n",
+            moe_hotperm_plan.num_layers, moe_hotperm_plan.num_experts,
+            moe_hotperm_plan.top32_pct, moe_hotperm_plan.top64_pct);
+        std::fflush(stderr);
+    }
     if (mslot_hit) {
         if (!mslot_open.meta.moe_router_biases_host.empty()) {
             moe_router_biases_host = mslot_open.meta.moe_router_biases_host;
@@ -9476,6 +9554,21 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 const int ep_layer_idx = (ep == fp && spec.ffn_sublayer_idx >= 0)
                     ? spec.ffn_sublayer_idx
                     : spec.mixer_sublayer_idx;
+                // Wave-135-A2: router_int8 (QuantizedRouterLayer) is permutable exactly (TVD=0).
+                // q_packed is [E, H/4] uint32_t rows (4xINT8 packed), row_sc is [E] FP32; both are
+                // gathered by perm[new_e]=old_e. mean_cone_f16/f32 is [H] (shared across experts) and
+                // invariant to expert row permutation. Biases are permuted in the same new_e space.
+                const bool apply_hotperm_layer = moe_hotperm_requested &&
+                    spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers;
+                const std::vector<int32_t>* hotperm_p = nullptr;
+                if (apply_hotperm_layer) {
+                    hotperm_p = &moe_hotperm_plan.perm[static_cast<size_t>(spec.moe_ordinal)];
+                    if (static_cast<int>(hotperm_p->size()) != bw.num_experts) {
+                        throw std::runtime_error("W135-A hotperm: router_int8 expert count mismatch at moe layer " +
+                            std::to_string(spec.moe_ordinal) + " (plan=" + std::to_string(hotperm_p->size()) +
+                            " actual=" + std::to_string(bw.num_experts) + ")");
+                    }
+                }
                 const router_int8::QuantizedRouterLayer* prefolded =
                     !router_int8_path.empty()
                         ? router_int8_sidecar.find(ep_layer_idx, spec.moe_ordinal)
@@ -9502,6 +9595,32 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                                     " (non-finite or near-zero shortcut_moe_pre_norm gamma)");
                             }
                         }
+                    }
+                    if (apply_hotperm_layer) {
+                        // Prefolded sidecar is in original expert order; copy + permute rows/scalars.
+                        local_ql = *ql;
+                        const size_t row_words = size_t(H) / 4u;
+                        if (local_ql.q_packed.size() != size_t(bw.num_experts) * row_words) {
+                            throw std::runtime_error(
+                                "W135-A hotperm: router_int8 sidecar q_packed size mismatch at moe layer " +
+                                std::to_string(spec.moe_ordinal) + " (got " +
+                                std::to_string(local_ql.q_packed.size()) + " words, expected " +
+                                std::to_string(size_t(bw.num_experts) * row_words) + ")");
+                        }
+                        if (local_ql.row_sc.size() != size_t(bw.num_experts)) {
+                            throw std::runtime_error(
+                                "W135-A hotperm: router_int8 sidecar row_sc size mismatch at moe layer " +
+                                std::to_string(spec.moe_ordinal) + " (got " +
+                                std::to_string(local_ql.row_sc.size()) + " scalars, expected " +
+                                std::to_string(size_t(bw.num_experts)) + ")");
+                        }
+                        std::vector<uint32_t> q_perm(local_ql.q_packed.size(), 0u);
+                        nemochonk::w135a::gather_rows_by_perm(local_ql.q_packed.data(), q_perm.data(),
+                                                              bw.num_experts, row_words, *hotperm_p);
+                        local_ql.q_packed = std::move(q_perm);
+                        local_ql.row_sc = nemochonk::w135a::gather_vector_by_perm(local_ql.row_sc, *hotperm_p);
+                        // mean_cone_f16/f32 is [H], shared across experts: invariant to row permutation.
+                        ql = &local_ql;
                     }
                 } else {
                     if (!router_int8_path.empty()) {
@@ -9533,11 +9652,22 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                             "NemoChonkEngine: router_int8 unsupported gate dtype '" + gti.dtype +
                             "' for " + gate_key);
                     }
+                    if (apply_hotperm_layer) {
+                        // Permute dense gate rows before fold/quant so q_packed, row_sc, and any
+                        // thermo-folded bias are produced directly in new_e (hot-first) order.
+                        std::vector<float> gate_perm(g_ne, 0.0f);
+                        nemochonk::w135a::gather_rows_by_perm(gate_f32.data(), gate_perm.data(),
+                                                              bw.num_experts, size_t(H), *hotperm_p);
+                        gate_f32 = std::move(gate_perm);
+                    }
                     std::vector<float> folded_bias;
                     if (can_fold_thermo) {
                         std::vector<float> orig_bias;
                         if (has_router_bias) {
                             orig_bias = read_f32_host(bias_key, size_t(bw.num_experts));
+                            if (apply_hotperm_layer) {
+                                orig_bias = nemochonk::w135a::gather_vector_by_perm(orig_bias, *hotperm_p);
+                            }
                         }
                         folded_bias.assign(size_t(bw.num_experts), 0.0f);
                         std::string fold_err;
@@ -9581,6 +9711,19 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                     }
                     ql = &local_ql;
                 }
+                // W135-A2: fail-closed size checks (replace blanket router_int8+hotperm guard).
+                if (ql->q_packed.size() != size_t(bw.num_experts) * (size_t(H) / 4u)) {
+                    throw std::runtime_error(
+                        "W135-A hotperm: router_int8 q_packed size mismatch at moe layer " +
+                        std::to_string(spec.moe_ordinal) + " (got " + std::to_string(ql->q_packed.size()) +
+                        " words, expected " + std::to_string(size_t(bw.num_experts) * (size_t(H) / 4u)) + ")");
+                }
+                if (ql->row_sc.size() != size_t(bw.num_experts)) {
+                    throw std::runtime_error(
+                        "W135-A hotperm: router_int8 row_sc size mismatch at moe layer " +
+                        std::to_string(spec.moe_ordinal) + " (got " + std::to_string(ql->row_sc.size()) +
+                        " scalars, expected " + std::to_string(size_t(bw.num_experts)) + ")");
+                }
                 const size_t q_words = ql->q_packed.size();
                 uint32_t* d_q = arena_.alloc_typed<uint32_t>(q_words, (gate_pfx + ".int8").c_str(), 256);
                 HF_CUDA_CHECK(cudaMemcpy(
@@ -9603,10 +9746,16 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                     (ql->uses_x_norm != 0u) ? bw.shortcut_norm_w : nullptr,
                     bw.num_experts, H, ql->uses_x_norm};
                 if (!can_fold_thermo && has_router_bias) {
-                    bw.router_biases = upload_f32(bias_key, size_t(bw.num_experts));
+                    std::vector<float> bias_host = read_f32_host(bias_key, size_t(bw.num_experts));
+                    if (apply_hotperm_layer) {
+                        bias_host = nemochonk::w135a::gather_vector_by_perm(bias_host, *hotperm_p);
+                    }
+                    float* d_bias = arena_.alloc_typed<float>(size_t(bw.num_experts), bias_key.c_str(), 256);
+                    HF_CUDA_CHECK(cudaMemcpy(d_bias, bias_host.data(),
+                                             size_t(bw.num_experts) * sizeof(float), cudaMemcpyHostToDevice));
+                    bw.router_biases = d_bias;
                     if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
-                        moe_router_biases_host[size_t(spec.moe_ordinal)] =
-                            read_f32_host(bias_key, size_t(bw.num_experts));
+                        moe_router_biases_host[size_t(spec.moe_ordinal)] = std::move(bias_host);
                     }
                 }
                 const size_t bf16_eq = size_t(bw.num_experts) * size_t(H) * sizeof(uint16_t);
@@ -9656,9 +9805,29 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                         std::to_string(spec.moe_ordinal) + ": " +
                         (fold_err.empty() ? "unknown error" : fold_err));
                 }
+                // Wave-135-A: permute dense router gate rows + folded bias before upload (TVD=0 joint permutation).
+                const bool apply_hotperm_layer = moe_hotperm_requested &&
+                    spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers;
+                std::vector<float> gate_f32_perm;
+                const float* gate_f32_for_pack = gate_f32.data();
+                std::vector<float> folded_bias_perm;
+                const std::vector<float>* folded_bias_for_pack = &folded_bias;
+                if (apply_hotperm_layer) {
+                    const auto& hp = moe_hotperm_plan.perm[static_cast<size_t>(spec.moe_ordinal)];
+                    if (static_cast<int>(hp.size()) != bw.num_experts) {
+                        throw std::runtime_error("W135-A hotperm: expert count mismatch at moe layer " +
+                            std::to_string(spec.moe_ordinal) + " (plan=" + std::to_string(hp.size()) +
+                            " actual=" + std::to_string(bw.num_experts) + ")");
+                    }
+                    gate_f32_perm.assign(g_ne, 0.0f);
+                    nemochonk::w135a::gather_rows_by_perm(gate_f32.data(), gate_f32_perm.data(), bw.num_experts, size_t(H), hp);
+                    gate_f32_for_pack = gate_f32_perm.data();
+                    folded_bias_perm = nemochonk::w135a::gather_vector_by_perm(folded_bias, hp);
+                    folded_bias_for_pack = &folded_bias_perm;
+                }
                 std::vector<uint16_t> gate_bf16(g_ne);
                 for (size_t i = 0; i < g_ne; ++i) {
-                    gate_bf16[i] = nemochonk_f32_to_bf16_bits(gate_f32[i]);
+                    gate_bf16[i] = nemochonk_f32_to_bf16_bits(gate_f32_for_pack[i]);
                 }
                 uint16_t* d_gate_bf16 = arena_.alloc_typed<uint16_t>(g_ne, gate_key.c_str(), 256);
                 HF_CUDA_CHECK(cudaMemcpy(d_gate_bf16, gate_bf16.data(), g_ne * sizeof(uint16_t), cudaMemcpyHostToDevice));
@@ -9669,11 +9838,11 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                     has_router_bias ? bias_key.c_str() : "router_thermo.folded_bias",
                     256);
                 HF_CUDA_CHECK(cudaMemcpy(
-                    d_folded_bias, folded_bias.data(),
+                    d_folded_bias, folded_bias_for_pack->data(),
                     size_t(bw.num_experts) * sizeof(float), cudaMemcpyHostToDevice));
                 bw.router_biases = d_folded_bias;
                 if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
-                    moe_router_biases_host[size_t(spec.moe_ordinal)] = std::move(folded_bias);
+                    moe_router_biases_host[size_t(spec.moe_ordinal)] = *folded_bias_for_pack;
                 }
                 ++router_thermo_layers_folded_;
                 router_thermo_experts_folded_ += static_cast<size_t>(bw.num_experts);
@@ -9683,12 +9852,67 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                         "[nemochonk] router_thermo WARN: skipping EXL3 trellis gate at moe layer %d (%s)\n",
                         spec.moe_ordinal, gate_pfx.c_str());
                 }
-                bw.gate = upload_matrix_auto(gate_pfx, bw.num_experts, H, false);
-                if (has_router_bias) {
-                    bw.router_biases = upload_f32(bias_key, size_t(bw.num_experts));
-                    if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
-                        moe_router_biases_host[size_t(spec.moe_ordinal)] =
-                            read_f32_host(bias_key, size_t(bw.num_experts));
+                const bool apply_hotperm_layer = moe_hotperm_requested &&
+                    spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers;
+                if (apply_hotperm_layer) {
+                    const auto& hp = moe_hotperm_plan.perm[static_cast<size_t>(spec.moe_ordinal)];
+                    if (static_cast<int>(hp.size()) != bw.num_experts) {
+                        throw std::runtime_error("W135-A hotperm: expert count mismatch at moe layer " +
+                            std::to_string(spec.moe_ordinal) + " (plan=" + std::to_string(hp.size()) +
+                            " actual=" + std::to_string(bw.num_experts) + ")");
+                    }
+                    if (st_.has_tensor(gate_pfx + ".trellis")) {
+                        throw std::runtime_error(
+                            "W135-A hotperm: EXL3 trellis router gate cannot be safely row-permuted at load time "
+                            "(would require dequant+requant; 0 B/0 kernel change contract). layer=" +
+                            std::to_string(spec.moe_ordinal) + " gate=" + gate_pfx);
+                    }
+                    if (st_.has_tensor(gate_pfx + ".qscale")) {
+                        throw std::runtime_error(
+                            "W135-A hotperm: qscale/MXFP8 router gate row permutation not supported (fail-closed). layer=" +
+                            std::to_string(spec.moe_ordinal) + " gate=" + gate_pfx);
+                    }
+                    // Dense gate (BF16/F16/F32): permute rows on host, upload as BF16.
+                    const std::string gate_key = gate_pfx + ".weight";
+                    const auto& gti = st_.get_info(gate_key);
+                    const void* graw = st_.raw_ptr(gate_key);
+                    const size_t g_ne = size_t(bw.num_experts) * size_t(H);
+                    std::vector<float> gate_f32(g_ne);
+                    if (gti.dtype == "F32" && gti.nbytes >= g_ne * sizeof(float)) {
+                        std::memcpy(gate_f32.data(), graw, g_ne * sizeof(float));
+                    } else if (gti.dtype == "BF16" && gti.nbytes >= g_ne * sizeof(uint16_t)) {
+                        const auto* s = static_cast<const uint16_t*>(graw);
+                        for (size_t i = 0; i < g_ne; ++i) gate_f32[i] = nemochonk_bf16_bits_to_f32(s[i]);
+                    } else if (gti.dtype == "F16" && gti.nbytes >= g_ne * sizeof(uint16_t)) {
+                        const auto* s = static_cast<const uint16_t*>(graw);
+                        for (size_t i = 0; i < g_ne; ++i) gate_f32[i] = fp16_bits_to_f32(s[i]);
+                    } else {
+                        throw std::runtime_error(
+                            "W135-A hotperm: unsupported gate dtype '" + gti.dtype + "' for " + gate_key);
+                    }
+                    std::vector<float> gate_perm(g_ne);
+                    nemochonk::w135a::gather_rows_by_perm(gate_f32.data(), gate_perm.data(), bw.num_experts, size_t(H), hp);
+                    std::vector<uint16_t> gate_bf16(g_ne);
+                    for (size_t i = 0; i < g_ne; ++i) gate_bf16[i] = nemochonk_f32_to_bf16_bits(gate_perm[i]);
+                    uint16_t* d_gate_bf16 = arena_.alloc_typed<uint16_t>(g_ne, gate_key.c_str(), 256);
+                    HF_CUDA_CHECK(cudaMemcpy(d_gate_bf16, gate_bf16.data(), g_ne * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                    bw.gate = MatrixWeight{d_gate_bf16, nullptr, bw.num_experts, H, false};
+                    if (has_router_bias) {
+                        std::vector<float> bias_host = read_f32_host(bias_key, size_t(bw.num_experts));
+                        std::vector<float> bias_perm = nemochonk::w135a::gather_vector_by_perm(bias_host, hp);
+                        float* d_bias = arena_.alloc_typed<float>(size_t(bw.num_experts), bias_key.c_str(), 256);
+                        HF_CUDA_CHECK(cudaMemcpy(d_bias, bias_perm.data(), size_t(bw.num_experts) * sizeof(float), cudaMemcpyHostToDevice));
+                        bw.router_biases = d_bias;
+                        moe_router_biases_host[size_t(spec.moe_ordinal)] = std::move(bias_perm);
+                    }
+                } else {
+                    bw.gate = upload_matrix_auto(gate_pfx, bw.num_experts, H, false);
+                    if (has_router_bias) {
+                        bw.router_biases = upload_f32(bias_key, size_t(bw.num_experts));
+                        if (spec.moe_ordinal >= 0 && spec.moe_ordinal < cfg_.num_moe_layers) {
+                            moe_router_biases_host[size_t(spec.moe_ordinal)] =
+                                read_f32_host(bias_key, size_t(bw.num_experts));
+                        }
                     }
                 }
             }
@@ -13060,6 +13284,23 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             auto register_adapter_targets = [&](const std::string& label, const SwiftLoRAAdapter& ad) -> size_t {
                 size_t elems = 0;
                 for (const auto& tp : ad.targets()) {
+                    if (moe_hotperm_active_) {
+                        // W135-A2: per-expert routed-expert LoRA targets would index expert IDs 0..511
+                        // and must be permuted with router/gate/pool. No such target exists today
+                        // (bound targets are shared_experts.*, routed_expert_down/up_proj.*, attention,
+                        // and dense FFN only). Fail closed if a future adapter introduces one.
+                        const std::string& n = tp.mistral_weight_name;
+                        const bool looks_per_expert_routed =
+                            (n.find(".feed_forward.experts.") != std::string::npos) ||
+                            (n.find(".experts.") != std::string::npos &&
+                             n.find("shared_experts") == std::string::npos);
+                        if (looks_per_expert_routed) {
+                            throw std::runtime_error(
+                                "W135-A hotperm: fail-closed - LoRA target '" + n +
+                                "' appears to be a per-expert routed-expert weight; expert-ID permutation "
+                                "would require permuting this target too (no safe mapping implemented).");
+                        }
+                    }
                     auto bit = bindings.find(tp.mistral_weight_name);
                     if (bit == bindings.end()) {
                         throw std::runtime_error(
@@ -14049,7 +14290,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             moe_pool_.init(st_, cfg_, moe_vram_base, moe_vram_rem, moe_ram_bytes,
                            opt.cpu_threads, mtp_has_moe_experts, M_wide, opt.hot_file,
                            moe_ws_ptr, moe_ws_bytes,
-                           &moe_router_biases_host);
+                           &moe_router_biases_host,
+                           moe_hotperm_requested ? &moe_hotperm_plan.perm : nullptr);
         }
         if (mtp_has_moe_experts && moe_pool_.is_trunk_full_vram_exl3()) {
             std::fprintf(stderr,
@@ -33084,6 +33326,43 @@ void NemoChonkEngine::init_wss_moe_if_enabled() {
                 wiener_path, tbl, err, cfg_.num_moe_layers, cfg_.moe_num_experts)) {
             throw std::runtime_error(err);
         }
+        // Wave-135-A: permute WSS-MoE phi/nu columns per layer to match expert+router permutation (TVD=0).
+        if (moe_hotperm_active_) {
+            if (static_cast<size_t>(tbl.num_layers) != moe_hotperm_perm_.size()) {
+                throw std::runtime_error("W135-A hotperm: WSS-MoE phi layer count mismatch (plan=" +
+                    std::to_string(moe_hotperm_perm_.size()) + " tbl=" + std::to_string(tbl.num_layers) + ")");
+            }
+            std::vector<uint16_t> phi_perm(tbl.phi_fp16.size(), uint16_t{0});
+            for (int l = 0; l < tbl.num_layers; ++l) {
+                const auto& p = moe_hotperm_perm_[static_cast<size_t>(l)];
+                if (static_cast<int>(p.size()) != tbl.num_experts) {
+                    throw std::runtime_error("W135-A hotperm: WSS-MoE phi expert count mismatch at layer " + std::to_string(l));
+                }
+                for (int new_e = 0; new_e < tbl.num_experts; ++new_e) {
+                    const int32_t old_e = p[static_cast<size_t>(new_e)];
+                    if (old_e < 0 || old_e >= tbl.num_experts) {
+                        throw std::runtime_error("W135-A hotperm: WSS-MoE perm out of range at layer " + std::to_string(l));
+                    }
+                    phi_perm[static_cast<size_t>(l) * static_cast<size_t>(tbl.num_experts) + static_cast<size_t>(new_e)] =
+                        tbl.phi_fp16[static_cast<size_t>(l) * static_cast<size_t>(tbl.num_experts) + static_cast<size_t>(old_e)];
+                }
+            }
+            tbl.phi_fp16.swap(phi_perm);
+            if (tbl.has_nu && !tbl.nu_fp16.empty()) {
+                std::vector<uint16_t> nu_perm(tbl.nu_fp16.size(), uint16_t{0});
+                for (int l = 0; l < tbl.num_layers; ++l) {
+                    const auto& p = moe_hotperm_perm_[static_cast<size_t>(l)];
+                    for (int new_e = 0; new_e < tbl.num_experts; ++new_e) {
+                        const int32_t old_e = p[static_cast<size_t>(new_e)];
+                        nu_perm[static_cast<size_t>(l) * static_cast<size_t>(tbl.num_experts) + static_cast<size_t>(new_e)] =
+                            tbl.nu_fp16[static_cast<size_t>(l) * static_cast<size_t>(tbl.num_experts) + static_cast<size_t>(old_e)];
+                    }
+                }
+                tbl.nu_fp16.swap(nu_perm);
+            }
+            std::fprintf(stderr, "[nemochonk] W135-A: permuted WSS-MoE phi/nu tables by hotperm (TVD=0 joint permutation)\n");
+            std::fflush(stderr);
+        }
         const size_t phi_bytes = tbl.phi_fp16.size() * sizeof(uint16_t);
         // Allocated via cudaMalloc OUTSIDE arena_ so .mslot fingerprints stay byte-identical.
         HF_CUDA_CHECK(cudaMalloc(&d_wss_moe_phi_fp16_, phi_bytes));
@@ -37284,7 +37563,8 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
         if (slot >= 0 && slot < MAX_BATCH_SLOTS) {
             last_batch_draft_prob_[slot] = 1.0f;
             last_batch_draft_prob_valid_[slot] = false;
-            b4_specdepth_reset_slot_ema_(slot); // W134-D
+            // Wave-135 fix (for W134-D): do NOT wipe b4_specdepth_slot_ema_ / prev_easy_ here!
+            // They persist across decode steps within a request and are reset only on slot/request reset.
         }
         const int base_wk = iso_dig_active
             ? (slot_max_k_override ? std::clamp(slot_max_k_override[b], 0, eff_max_k) : eff_max_k)
@@ -38311,10 +38591,21 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             w134c_in.drafts_cap = batch_gdp_delta_max_drafts_;
             w134c_in.drafts_cap_applies = ragged_k4_ || (cfg_.num_gdp_layers > 0);
             w134c_in.all_slots_live = std::none_of(slot_done, slot_done + B, [](bool v) { return v; });
+            w134c_in.w49a_hot_active = w49a_batch_hot_active();
             w134c_in.decensor_loaded = has_decensor_loaded();
             w134c_in.per_row_phase_lora = per_row_active_ || has_effective_runtime_lora();
-            w134c_in.w49a_hot_active = w49a_batch_hot_active();
             w134c_in.host_splice_enabled = b4_zero_sync_dv_splice_on_;
+            // Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE): with the sub-flag on the pack kernel computes
+            // decensor_mode_s / lora_phase / row_tables on device and merges SpecSplice, so the three W134-C
+            // fail-closed gates above are lifted. What stays closed: the one lora_batch_active_ corner that
+            // would depend on the unsynced draft rows (single slot-2 adapter gated Think/Answer -> graph
+            // key), and a splice step whose published suffix is missing / mismatched / longer than K.
+            if (b4_zero_sync_live_phase_enabled_) {
+                w134c_in.decensor_loaded = false;
+                w134c_in.per_row_phase_lora = false;
+                w134c_in.lora_batch_active_ambiguous = w135c_lora_batch_active_ambiguous();
+                w134c_in.host_splice_enabled = !w135c_splice_override_ok(slot_ids, B, chain_k);
+            }
             w134c_zero_sync = w134c::evaluate_eligibility(w134c_in).eligible;
             if (!w134c_zero_sync) b4_zero_sync_dv_fallbacks_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -38344,6 +38635,7 @@ NemoChonkEngine::BatchMtpDraftResult NemoChonkEngine::draft_mtp_batch(
             }
             b4_zero_sync_dv_steps_.fetch_add(1, std::memory_order_relaxed);
             b4_zero_sync_dv_syncs_saved_.fetch_add(1, std::memory_order_relaxed);
+            if (b4_zero_sync_live_phase_enabled_) b4_zero_sync_live_phase_steps_.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -38878,6 +39170,67 @@ bool NemoChonkEngine::b4_kv_stash_mqa_here(int qo, int idx_o, int M, bool dsa_sp
     if (compact.active && (!b4_kv_stash_mixed_ || M != compact.M_hard)) return false;
     return reuse_here && b4_kv_stash_layer_valid_ && b4_kv_stash_layer_m_ == (compact.active ? compact.M : M);
 }
+
+// ---- Wave-135-C: Full-Live Zero-Sync helpers (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE, default OFF) ----------
+// All engine-owner-thread only (the batch-MTP step loop); pure reads except the publisher.
+
+bool NemoChonkEngine::w135c_lora_phase_tracking() const noexcept {
+    return (per_row_active_ || has_effective_runtime_lora()) && d_lora_row_think_flags_ && h_lora_row_think_flags_;
+}
+
+bool NemoChonkEngine::w135c_lora_batch_active_ambiguous() const noexcept {
+    if (!w135c_lora_phase_tracking()) return false;  // else-branch: lora_batch_active_ = false, deterministic
+    // lora_batch_active_ is a BatchVerifyGraphKey field; a single slot-2 adapter gated to Think / Answer
+    // makes it depend on the unsynced draft rows (slot2_slot_active() -> which LoRA kernels get captured).
+    if (hf::nemochonk::w135c::classify_lora_batch_active(
+            true, per_row_active_, active_runtime_lora_idx_ != 0,
+            static_cast<int>(active_runtime_lora_phase_gate_)) == hf::nemochonk::w135c::LoraBatchActive::Ambiguous) {
+        return true;
+    }
+    // set_row_table() indexes runtime_lora_phase_gates_[lora_idx - 1] / d_slot2_tables_[lora_idx] unchecked;
+    // the on-device pack resolves the per-slot table pointer on the host, so refuse any out-of-range idx.
+    for (int slot = 0; slot < MAX_BATCH_SLOTS; ++slot) {
+        const uint8_t idx = slot_loras_[slot].lora_idx;
+        if (idx == 0) continue;
+        if (size_t(idx) >= d_slot2_tables_.size() || size_t(idx - 1) >= runtime_lora_phase_gates_.size()) return true;
+    }
+    return false;
+}
+
+bool NemoChonkEngine::w135c_splice_override_ok(const int32_t* slot_ids, int B, int K) const noexcept {
+    if (!b4_zero_sync_dv_splice_on_) return true;  // no splice -> nothing to publish
+    if (!w135c_splice_.valid || slot_ids == nullptr || w135c_splice_.B != B || B < 1 || B > kBatchMtpMaxSlots) {
+        return false;
+    }
+    for (int b = 0; b < B; ++b) {
+        if (w135c_splice_.slot_ids[b] != slot_ids[b]) return false;
+        // select() may only keep k <= suffix_k drafts; the fixed layout has K draft rows per slot.
+        if (w135c_splice_.suffix_k[b] < 0 || w135c_splice_.suffix_k[b] > K) return false;
+    }
+    return true;
+}
+
+void NemoChonkEngine::publish_b4_zero_sync_splice_override(
+    const int32_t* slot_ids, int B, int budget, bool keep_shape, const BatchMtpDraftResult& suffix) noexcept {
+    hf::nemochonk::w135c::SpliceOverride sp{};
+    if (slot_ids != nullptr && B >= 1 && B <= kBatchMtpMaxSlots) {
+        sp.valid = true;
+        sp.B = B;
+        sp.budget = budget;
+        sp.keep_shape = keep_shape;
+        for (int b = 0; b < B; ++b) {
+            sp.slot_ids[b] = slot_ids[b];
+            sp.suffix_k[b] = suffix.draft_k[b] < 0 ? 0 : (suffix.draft_k[b] > 4 ? 4 : suffix.draft_k[b]);
+            for (int j = 0; j < 4; ++j) {
+                const int64_t t = suffix.draft_ids[b][j];
+                // Out-of-vocab / out-of-int32 ids become -1: resolve_effective_dk drops them exactly like
+                // the legacy verify loop's "drop an invalid draft tail" rule.
+                sp.suffix_ids[b][j] = (t >= 0 && t <= INT32_MAX) ? static_cast<int32_t>(t) : int32_t{-1};
+            }
+        }
+    }
+    w135c_splice_ = sp;
+}
 NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     const int32_t* slot_ids,
     const int64_t* pending_tokens,
@@ -38902,6 +39255,8 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     // published a pending slot). Consume it one-shot and validate B / slot_ids / K against this call.
     const bool w134c_zs = (draft_k == nullptr);
     int w134c_zs_K = 0;
+    bool w135c_use_splice = false;  // Wave-135-C: this zero-sync step merges the published SpecSplice suffix
+    hf::nemochonk::w135c::SpliceOverride w135c_sp{};
     if (w134c_zs) {
         if (draft_ids != nullptr || !w134c_pending_.active || w134c_pending_.B != B ||
             w134c_pending_.K < 1 || w134c_pending_.K > batch_mtp_max_k_ ||
@@ -38917,6 +39272,21 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         }
         w134c_zs_K = w134c_pending_.K;
         w134c_pending_ = W134cPendingZeroSync{};  // consumed
+        // Wave-135-C: a zero-sync step with NEFON_B4_SPECSPLICE_K4=1 merges the splice on device, so the
+        // caller MUST have published this step's suffix (draft_mtp_batch already accepted it). Consume it
+        // one-shot; anything else is a contract violation -> fail closed before touching the stream.
+        if (b4_zero_sync_dv_splice_on_) {
+            bool ok = b4_zero_sync_live_phase_enabled_ && w135c_splice_.valid && w135c_splice_.B == B;
+            for (int b = 0; ok && b < B; ++b) ok = (w135c_splice_.slot_ids[b] == slot_ids[b]);
+            if (!ok) {
+                w135c_splice_ = hf::nemochonk::w135c::SpliceOverride{};
+                throw std::invalid_argument(
+                    "NemoChonkEngine::forward_batch_verify: zero-sync splice step without a matching published suffix");
+            }
+            w135c_sp = w135c_splice_;
+            w135c_splice_.valid = false;  // consumed
+            w135c_use_splice = true;
+        }
     }
     if (!slot_ids || !pending_tokens || (!draft_k && !w134c_zs) || !suffix_lens || !mtp_suffix_lens ||
         B <= 0 || B > max_batch_slots_) {
@@ -39388,7 +39758,12 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         active_decensor_row_mode_stride_ = 0;
     }
 
-    if ((per_row_active_ || has_effective_runtime_lora()) && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
+    // Wave-135-C: the loop's condition hoisted (also the `do_phase` flag of the on-device pack). On a
+    // zero-sync step the loop below still runs over the HOST row_tok_hist (placeholder 0 on draft rows) to
+    // set up the active_* pointers and lora_batch_active_; the device pack kernel overwrites the per-row
+    // arrays for the live rows and the post-sync replay rebuilds the host mirror + row_phase_post.
+    const bool lora_phase_tracking = w135c_lora_phase_tracking();
+    if (lora_phase_tracking) {
         const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
         uint8_t batch_mask = 0u;
         for (int b = 0; b < B; ++b) {
@@ -39426,6 +39801,20 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         lora_batch_active_ = false;
         active_lora_row_think_flags_ = nullptr;
         active_lora_row_phase_host_ = nullptr;
+    }
+    if (w134c_zs && b4_zero_sync_live_phase_enabled_) {
+        // Graph-key guard: lora_batch_active_ is baked into BatchVerifyGraphKey. draft_mtp_batch only admits
+        // a live-phase step when it is draft-id independent, and the host loop above (placeholder rows)
+        // must then have produced exactly that value -- anything else is a contract violation.
+        using hf::nemochonk::w135c::LoraBatchActive;
+        const LoraBatchActive det = hf::nemochonk::w135c::classify_lora_batch_active(
+            lora_phase_tracking, per_row_active_, active_runtime_lora_idx_ != 0,
+            static_cast<int>(active_runtime_lora_phase_gate_));
+        const bool want_active = (det == LoraBatchActive::AlwaysTrue || det == LoraBatchActive::GateAllTrue);
+        if (det == LoraBatchActive::Ambiguous || lora_batch_active_ != want_active) {
+            throw std::runtime_error(
+                "NemoChonkEngine::forward_batch_verify: zero-sync lora_batch_active_ is not draft-id independent");
+        }
     }
 
     const bool cg_ass_verify_on = hf::nemochonk::w111::resolve_cg_ass_full_vram_active(
@@ -39496,6 +39885,19 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     // Wave-134-C zero-sync: patch the draft rows straight from the device ctrl. Stream order:
     // [draft graph] -> [ctrl D2H] -> ... -> [packet H2D above] -> [THIS] -> [verify kernels/graph],
     // so the kernel reads the finished ctrl and writes after the upload, before any verify reader.
+    // Wave-135-C: the marker set both host loops read, shared by the on-device pack and the post-sync replay.
+    const auto w135c_build_markers = [&]() -> hf::nemochonk::w135c::Markers {
+        hf::nemochonk::w135c::Markers m{};
+        m.think_open = think_open_id_;
+        m.think_close = think_close_id_;
+        m.inst_open = inst_open_id_;
+        m.inst_close = inst_close_id_;
+        m.tool_calls = tool_calls_id_;
+        m.phase_eos = phase_eos_id_;
+        m.answer_skip_tool_calls = lora_answer_skip_tool_calls_;
+        m.expect_think = lora_expect_think_;
+        return m;
+    };
     if (w134c_zs) {
         W134cVerifyPktView w134c_pkt{};
         w134c_pkt.token_ids = d_batch_pkt_->token_ids;
@@ -39503,7 +39905,40 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         w134c_pkt.row_off = d_batch_pkt_->row_off;
         w134c_pkt.slot_dk = d_batch_pkt_->slot_dk;
         w134c_pkt.slot_ids = d_batch_pkt_->slot_ids;
-        launch_w134c_pack_verify_draft_pkt(d_batch_mtp_ctrl_, w134c_pkt, B, w134c_zs_K, cfg_.vocab_size, stream_);
+        w134c_pkt.decensor_mode_s = d_batch_pkt_->decensor_mode_s;
+        w134c_pkt.lora_phase = d_batch_pkt_->lora_phase;
+        w134c_pkt.row_tables = d_batch_pkt_->row_tables;
+        // Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE): arm the on-device decensor think-state /
+        // per-row LoRA phase + row_tables / SpecSplice merge. Every input below is owner-thread state that
+        // legacy read on the host; the two decensor strengths are host-evaluated so the device does no
+        // arithmetic on them (bit-identical floats). nullptr -> exact W134-C behaviour.
+        hf::nemochonk::w135c::LivePhaseArgs w135c_args{};
+        const bool w135c_on = b4_zero_sync_live_phase_enabled_;
+        if (w135c_on) {
+            namespace w135c = hf::nemochonk::w135c;
+            w135c_args.do_decensor = has_decensor_loaded();
+            w135c_args.do_phase = lora_phase_tracking;
+            w135c_args.per_row = per_row_active_;
+            w135c_args.splice = w135c_use_splice;
+            w135c_args.sp = w135c_sp;
+            w135c_args.dec_s_false = decensor_gpu_.effective_mode_strength(false, decensor_cfg_);
+            w135c_args.dec_s_true = decensor_gpu_.effective_mode_strength(true, decensor_cfg_);
+            w135c_args.m = w135c_build_markers();
+            for (int b = 0; b < B; ++b) {
+                const int slot = slot_ids[b];
+                const auto desc = slot_loras_[slot];
+                auto& s = w135c_args.slot[b];
+                s.pending = row_tok_hist[res.row_off[b]];  // host-sanitized pending token (row 0)
+                s.phase0 = batch_slot_phase_[slot];
+                s.think0 = batch_slot_decensor_think_[slot];
+                s.desc = desc;
+                s.gate = desc.lora_idx ? uint32_t(runtime_lora_phase_gates_[desc.lora_idx - 1]) : 0u;
+                s.table = (desc.lora_idx && size_t(desc.lora_idx) < d_slot2_tables_.size())
+                    ? d_slot2_tables_[size_t(desc.lora_idx)] : nullptr;
+            }
+        }
+        launch_w134c_pack_verify_draft_pkt(d_batch_mtp_ctrl_, w134c_pkt, B, w134c_zs_K, cfg_.vocab_size, stream_,
+                                           w135c_on ? &w135c_args : nullptr);
     }
     bool b4_pkt_sampler_used = false;
     bool b4_pkt_row_bans_used = false;
@@ -40474,6 +40909,11 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     int64_t w134c_ids[MAX_BATCH_SLOTS][4] = {};
     if (w134c_zs) {
         const BatchMtpDraftCtrl& w134c_hc = *h_batch_mtp_ctrl_;
+        // Wave-135-C: SpecSplice merge exactly as b4_splice::Round::select would have done it on the host with
+        // the synced n_emit (shared rule with the device pack). k_final[b] == 0 -> MTP drafts.
+        int32_t w135c_kf[MAX_BATCH_SLOTS] = {};
+        if (w135c_use_splice) hf::nemochonk::w135c::resolve_splice_merge(w134c_hc, w135c_sp, w135c_kf);
+        int w135c_merged = 0;
         for (int b = 0; b < B; ++b) {
             if (w134c_hc.want_k[b] != w134c_zs_K || w134c_hc.slot_ids[b] != slot_ids[b]) {
                 throw std::runtime_error(
@@ -40481,21 +40921,78 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
             }
             for (int j = 0; j < 4; ++j) w134c_ids[b][j] = static_cast<int64_t>(w134c_hc.out_draft_ids[b][j]);
             // Legacy draft_mtp_batch result (res.draft_k / res.draft_ids) for the caller's stats.
-            const int k_pub = w134c::clamp_n_emit(w134c_hc.n_emit[b], w134c_zs_K);
+            const int k_mtp = w134c::clamp_n_emit(w134c_hc.n_emit[b], w134c_zs_K);
+            int k_pub = k_mtp;
+            // Wave-135-C: a merged splice REPLACES the slot's whole draft set (legacy select()).
+            const int k_sp = w135c_use_splice ? w135c_kf[b] : 0;
+            if (k_sp >= 2 && k_sp <= w134c_zs_K) {  // eligibility guarantees suffix_k <= K
+                for (int j = 0; j < k_sp; ++j) w134c_ids[b][j] = static_cast<int64_t>(w135c_sp.suffix_ids[b][j]);
+                k_pub = k_sp;
+                ++w135c_merged;
+            }
             res.draft_k[b] = k_pub;
             for (int j = 0; j < k_pub; ++j) res.draft_ids[b][j] = w134c_ids[b][j];
+            res.splice_k[b] = static_cast<int32_t>(k_sp);
             // Verify-side per-slot dk: fixed-layout K -> real n_emit (invalid tail dropped), unless the
             // host had already masked the slot to 0 (stop-guard without GPU buffer). Mirrors the kernel.
             if (slot_dk[b] > 0) {
-                slot_dk[b] = w134c::resolve_effective_dk(
-                    w134c_hc.out_draft_ids[b], w134c_hc.n_emit[b], w134c_zs_K, cfg_.vocab_size);
+                slot_dk[b] = (k_sp >= 2 && k_sp <= w134c_zs_K)
+                    ? w134c::resolve_effective_dk(w135c_sp.suffix_ids[b], k_sp, w134c_zs_K, cfg_.vocab_size)
+                    : w134c::resolve_effective_dk(
+                          w134c_hc.out_draft_ids[b], w134c_hc.n_emit[b], w134c_zs_K, cfg_.vocab_size);
             }
             // Legacy last_batch_draft_prob_ update (draft_mtp_batch after the Draft sync), deferred to here.
+            // Its condition is draft_mtp_batch's OWN k (= clamp(n_emit)), not the merged splice count.
             const int slot = slot_ids[b];
-            if (slot >= 0 && slot < MAX_BATCH_SLOTS && k_pub > 0) {
+            if (slot >= 0 && slot < MAX_BATCH_SLOTS && k_mtp > 0) {
                 const float p0 = w134c_hc.out_draft_probs[b][0];
                 last_batch_draft_prob_[slot] = std::isfinite(p0) ? p0 : 0.0f;
                 last_batch_draft_prob_valid_[slot] = true;
+                b4_specdepth_update_slot_ema_(slot, p0); // W134-D + W135-C
+            }
+            // Legacy http_server then runs clear_spliced_draft_prob(slot) when !keep_shape and the MERGED
+            // suffix count is nonzero (after select() mutated suffix.draft_k) -> valid_ ends false.
+            if (w135c_use_splice && !w135c_sp.keep_shape && k_sp != 0 && slot >= 0 && slot < MAX_BATCH_SLOTS) {
+                last_batch_draft_prob_valid_[slot] = false;
+            }
+        }
+        if (b4_zero_sync_live_phase_enabled_) {
+            // Wave-135-C: CRITICAL post-Verify-sync host state replay. The two host loops above ran over
+            // placeholder draft rows; rebuild row_decensor_think_post / row_phase_post (read by the commit
+            // loop below as [ro + acc]), the packet mirror and lora_batch_phase_mask_ from the now-synced
+            // effective ids with the SAME step functions the device used. Bit-identical to legacy.
+            const bool w135c_do_dec = has_decensor_loaded();
+            const bool w135c_do_ph = lora_phase_tracking;
+            const float w135c_s_false = decensor_gpu_.effective_mode_strength(false, decensor_cfg_);
+            const float w135c_s_true = decensor_gpu_.effective_mode_strength(true, decensor_cfg_);
+            const auto w135c_markers = w135c_build_markers();
+            uint8_t w135c_mask = 0u;
+            for (int b = 0; b < B; ++b) {
+                const int slot = slot_ids[b];
+                const int ro = res.row_off[b];
+                int32_t ids32[4] = {};
+                for (int j = 0; j < 4; ++j) ids32[j] = static_cast<int32_t>(w134c_ids[b][j]);
+                hf::nemochonk::w135c::replay_slot_rows(
+                    batch_slot_phase_[slot], batch_slot_decensor_think_[slot], row_tok_hist[ro], ids32,
+                    slot_dk[b], w135c_markers, w135c_do_dec, w135c_do_ph,
+                    [&](int k, bool th, uint8_t ph) {
+                        const int r = ro + k;
+                        if (w135c_do_dec) {
+                            row_decensor_think_post[r] = th;
+                            h_batch_pkt_->decensor_mode_s[r] = th ? w135c_s_true : w135c_s_false;
+                        }
+                        if (w135c_do_ph) {
+                            row_phase_post[r] = ph;
+                            h_batch_pkt_->lora_phase[r] = ph;
+                            if (per_row_active_) set_row_table(r, slot, ph);
+                            w135c_mask |= static_cast<uint8_t>(1u << (ph <= 2u ? ph : 2u));
+                        }
+                    });
+            }
+            if (w135c_do_ph) lora_batch_phase_mask_ = w135c_mask;
+            if (w135c_use_splice) {
+                b4_zero_sync_splice_merged_slots_.fetch_add(
+                    static_cast<uint64_t>(w135c_merged), std::memory_order_relaxed);
             }
         }
     }

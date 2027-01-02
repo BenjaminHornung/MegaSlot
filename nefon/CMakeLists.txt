@@ -3224,6 +3224,18 @@ if(BUILD_TESTING)
         target_link_options(test_w134_e_threeway_draft_fusion_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w134_e_threeway_draft_fusion_cpu COMMAND test_w134_e_threeway_draft_fusion_cpu)
 
+        # Wave-135-D: W134-E live A/B fix (SymbolTrie min_depth/min_count/min_conf + MTP high-conf skip
+        # + per-slot EMA backoff) CPU regression + synthetic benchmark (header-only, 0% GPU).
+        add_executable(test_w135_d_threeway_precision_cpu tests/test_w135_d_threeway_precision_cpu.cpp)
+        target_include_directories(test_w135_d_threeway_precision_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w135_d_threeway_precision_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w135_d_threeway_precision_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w135_d_threeway_precision_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w135_d_threeway_precision_cpu COMMAND test_w135_d_threeway_precision_cpu)
+
         # Wave-134-B (CONTRACT_09): JCGA-EXL3 dual-guarded verifier + B4-ZeroWeight-Think branch controller.
         add_executable(test_w134_b_jcga_and_b4_think_cpu tests/test_w134_b_jcga_and_b4_think_cpu.cpp)
         target_include_directories(test_w134_b_jcga_and_b4_think_cpu PRIVATE
@@ -3298,6 +3310,29 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w134_d_v4_lockin_selfcost_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w134_d_v4_lockin_selfcost_cpu COMMAND test_w134_d_v4_lockin_selfcost_cpu)
+
+        add_executable(test_w135_a_moe_hotperm_cpu tests/test_w135_a_moe_hotperm_cpu.cpp)
+        target_include_directories(test_w135_a_moe_hotperm_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w135_a_moe_hotperm_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w135_a_moe_hotperm_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w135_a_moe_hotperm_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w135_a_moe_hotperm_cpu COMMAND test_w135_a_moe_hotperm_cpu)
+
+        # Wave-135-C: Full-Live Zero-Sync (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE) -- on-device decensor think-state /
+        # per-row LoRA phase + row_tables / SpecSplice merge parity vs the legacy host loops, post-Verify-sync host
+        # state replay (10k transitions), splice budget merge, graph-key determinism matrix, registry. 0% GPU.
+        add_executable(test_w135_c_zero_sync_live_phase_cpu tests/test_w135_c_zero_sync_live_phase_cpu.cpp)
+        target_include_directories(test_w135_c_zero_sync_live_phase_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w135_c_zero_sync_live_phase_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w135_c_zero_sync_live_phase_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w135_c_zero_sync_live_phase_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w135_c_zero_sync_live_phase_cpu COMMAND test_w135_c_zero_sync_live_phase_cpu)
 
         add_executable(test_w131_b_graphcap_solo_starvation_cpu
             tests/test_w131_b_graphcap_solo_starvation_cpu.cpp)

@@ -26,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -74,6 +75,49 @@ namespace hf::nemochonk::w134e {
 [[nodiscard]] inline bool dsa_adaptive_k_calibrated_enabled() noexcept {
     static const bool on = parse_bool_env(std::getenv("NEFON_DSA_ADAPTIVE_K_CALIBRATED"));
     return on;
+}
+
+// W135-D: precision gates for the live B4 three-way fusion (defaults are stricter than W134-E).
+[[nodiscard]] inline int parse_int_env_w135d(const char* raw, int def, int lo, int hi) noexcept {
+    if (!raw || raw[0] == '\0') return def;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || (end && *end != '\0') || errno == ERANGE) return def;
+    if (v < static_cast<long>(lo)) return lo;
+    if (v > static_cast<long>(hi)) return hi;
+    return static_cast<int>(v);
+}
+[[nodiscard]] inline double parse_double_env_w135d(const char* raw, double def, double lo, double hi) noexcept {
+    if (!raw || raw[0] == '\0') return def;
+    char* end = nullptr;
+    errno = 0;
+    const double v = std::strtod(raw, &end);
+    if (end == raw || (end && *end != '\0') || errno == ERANGE || !std::isfinite(v)) return def;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+[[nodiscard]] inline int threeway_min_depth() noexcept {
+    static const int v = parse_int_env_w135d(std::getenv("NEFON_B4_THREEWAY_MIN_DEPTH"), 2, 1, 8);
+    return v;
+}
+[[nodiscard]] inline int32_t threeway_min_count() noexcept {
+    static const int32_t v = static_cast<int32_t>(parse_int_env_w135d(std::getenv("NEFON_B4_THREEWAY_MIN_COUNT"), 2, 1, 1000));
+    return v;
+}
+[[nodiscard]] inline double threeway_min_conf() noexcept {
+    static const double v = parse_double_env_w135d(std::getenv("NEFON_B4_THREEWAY_MIN_CONF"), 0.85, 0.50, 1.00);
+    return v;
+}
+[[nodiscard]] inline double threeway_mtp_prob_max() noexcept {
+    static const double v = parse_double_env_w135d(std::getenv("NEFON_B4_THREEWAY_MTP_PROB_MAX"), 0.75, 0.0, 1.0);
+    return v;
+}
+[[nodiscard]] inline double threeway_ema_floor() noexcept {
+    static const double v = parse_double_env_w135d(std::getenv("NEFON_B4_THREEWAY_EMA_FLOOR"), 0.60, 0.0, 0.99);
+    return v;
 }
 
 // Speculative phase barrier (identical semantics to apply_speculative_phase_barrier in
@@ -150,6 +194,8 @@ struct TrieConfig {
     int max_depth = kTrieMaxDepth;      // clamped to [1, kTrieMaxDepth]
     int gated_depth = kTrieGatedDepth;  // clamped to [1, max_depth + 1]
     int32_t recurrence_min = kTrieRecurrenceMin;
+    int min_depth = 1;                   // W135-D: reject noisy shallow matches (live default 2)
+    int32_t min_count = 1;               // W135-D: reject one-off accidental counts (live default 2)
 };
 
 // Deterministic CPU token trie over the slot's prompt tail and committed tokens. All storage is
@@ -206,16 +252,20 @@ public:
 
     // Deepest confident suffix match over the context (min_confidence = best/total out mass).
     // Returns the node index or -1. Deterministic: deepest wins, no iteration over hash order.
-    [[nodiscard]] int find_best_suffix(const int64_t* ctx, int n_ctx, double min_confidence) const noexcept {
+    // W135-D: min_depth/min_count reject noisy shallow/one-off matches (defaults keep legacy behavior).
+    [[nodiscard]] int find_best_suffix(const int64_t* ctx, int n_ctx, double min_confidence,
+                                       int min_depth = 1, int32_t min_count = 1) const noexcept {
         if (!ctx || n_ctx <= 0) return -1;
         int32_t node = 0;
         int best = -1;
+        const int min_d = std::max(1, min_depth);
+        const int32_t min_c = std::max<int32_t>(1, min_count);
         const int max_d = std::min({cfg_.max_depth, n_ctx, kTrieMaxDepth});
         for (int d = 1; d <= max_d; ++d) {
             node = find_node(node, ctx[n_ctx - d]);
             if (node < 0) break;
             const TrieNode& nd = nodes_[static_cast<size_t>(node)];
-            if (nd.best_out_count >= 1 && nd.ctx_total > 0) {
+            if (d >= min_d && nd.best_out_count >= min_c && nd.ctx_total > 0) {
                 const double conf = static_cast<double>(nd.best_out_count) / static_cast<double>(nd.ctx_total);
                 if (conf + 1e-15 >= min_confidence) best = node;
             }
@@ -233,6 +283,12 @@ public:
     // context extended with the tokens drafted so far. No barrier applied (raw draft).
     [[nodiscard]] int draft_continuation(const int64_t* ctx, int n_ctx, int64_t* out, int k_max,
                                          double min_confidence = kTrieDefaultMinConfidence) const noexcept {
+        return draft_continuation_gated(ctx, n_ctx, out, k_max, min_confidence, 1, 1);
+    }
+    // W135-D: gated variant (min_depth/min_count) with a distinct name to avoid overload collision
+    // with the barrier overloads (which also take 7 positional args).
+    [[nodiscard]] int draft_continuation_gated(const int64_t* ctx, int n_ctx, int64_t* out, int k_max,
+                                               double min_confidence, int min_depth, int32_t min_count) const noexcept {
         if (!ctx || n_ctx <= 0 || !out || k_max <= 0) return 0;
         const int k_lim = std::min(k_max, kTrieMaxDraft);
         int64_t walk[kTrieMaxDraft + kTrieMaxDepth];  // newest-last walk buffer
@@ -241,7 +297,7 @@ public:
         int k = 0;
         while (k < k_lim) {
             // walk[0..n_rev) = context (newest last), walk[n_rev..n_rev+k) = drafted tokens so far.
-            const int32_t node = find_best_suffix(walk, k + n_rev, min_confidence);
+            const int32_t node = find_best_suffix(walk, k + n_rev, min_confidence, min_depth, min_count);
             if (node < 0) break;
             const int64_t t = nodes_[static_cast<size_t>(node)].best_out_tok;
             out[k] = t;
@@ -252,46 +308,50 @@ public:
     }
 
     // Same, using the drafter's internal tail (live wiring path) and the phase barrier.
-    // Same, using the drafter's internal tail (live wiring path) and the phase barrier.
     template <class IsStopFn>
     [[nodiscard]] int draft_continuation(int64_t* out, int k_max, int64_t think_open_id, int64_t think_close_id,
                                          int64_t eos_id, IsStopFn&& is_stop,
-                                         double min_confidence = kTrieDefaultMinConfidence) const noexcept {
+                                         double min_confidence = kTrieDefaultMinConfidence,
+                                         int min_depth = 1, int32_t min_count = 1) const noexcept {
         int64_t ctx[kTrieMaxDepth];
         const int n = tail(ctx, kTrieMaxDepth);
         return draft_continuation(ctx, n, out, k_max, think_open_id, think_close_id, eos_id,
-                                  std::forward<IsStopFn>(is_stop), min_confidence);
+                                  std::forward<IsStopFn>(is_stop), min_confidence, min_depth, min_count);
     }
     [[nodiscard]] int draft_continuation(int64_t* out, int k_max, int64_t think_open_id, int64_t think_close_id,
                                          int64_t eos_id,
-                                         double min_confidence = kTrieDefaultMinConfidence) const noexcept {
+                                         double min_confidence = kTrieDefaultMinConfidence,
+                                         int min_depth = 1, int32_t min_count = 1) const noexcept {
         return draft_continuation(out, k_max, think_open_id, think_close_id, eos_id,
-                                  [](int64_t) noexcept { return false; }, min_confidence);
+                                  [](int64_t) noexcept { return false; }, min_confidence, min_depth, min_count);
     }
 
     // Explicit context + phase barrier (same semantics; ctx newest-last).
     template <class IsStopFn>
     [[nodiscard]] int draft_continuation(const int64_t* ctx, int n_ctx, int64_t* out, int k_max, int64_t think_open_id,
                                          int64_t think_close_id, int64_t eos_id, IsStopFn&& is_stop,
-                                         double min_confidence = kTrieDefaultMinConfidence) const noexcept {
-        const int k_raw = draft_continuation(ctx, n_ctx, out, k_max, min_confidence);
+                                         double min_confidence = kTrieDefaultMinConfidence,
+                                         int min_depth = 1, int32_t min_count = 1) const noexcept {
+        const int k_raw = draft_continuation_gated(ctx, n_ctx, out, k_max, min_confidence, min_depth, min_count);
         int32_t ids[kTrieMaxDraft];
         for (int i = 0; i < k_raw; ++i) ids[i] = static_cast<int32_t>(out[i]);
         return phase_barrier(ids, k_raw, think_open_id, think_close_id, eos_id, std::forward<IsStopFn>(is_stop));
     }
     [[nodiscard]] int draft_continuation(const int64_t* ctx, int n_ctx, int64_t* out, int k_max, int64_t think_open_id,
                                          int64_t think_close_id, int64_t eos_id,
-                                         double min_confidence = kTrieDefaultMinConfidence) const noexcept {
+                                         double min_confidence = kTrieDefaultMinConfidence,
+                                         int min_depth = 1, int32_t min_count = 1) const noexcept {
         return draft_continuation(ctx, n_ctx, out, k_max, think_open_id, think_close_id, eos_id,
-                                  [](int64_t) noexcept { return false; }, min_confidence);
+                                  [](int64_t) noexcept { return false; }, min_confidence, min_depth, min_count);
     }
 
     // Raw (no barrier) draft from the internal tail into int32_t (what the live wiring feeds into
     // apply_speculative_phase_barrier + fuse_step).
     [[nodiscard]] int draft_continuation_raw(int32_t* out, int k_max,
-                                             double min_confidence = kTrieDefaultMinConfidence) const noexcept {
+                                             double min_confidence = kTrieDefaultMinConfidence,
+                                             int min_depth = 1, int32_t min_count = 1) const noexcept {
         int64_t raw[kTrieMaxDraft];
-        const int k = draft_continuation_tail(raw, k_max, min_confidence);
+        const int k = draft_continuation_tail(raw, k_max, min_confidence, min_depth, min_count);
         for (int i = 0; i < k; ++i) out[i] = static_cast<int32_t>(raw[i]);
         return k;
     }
@@ -333,10 +393,11 @@ public:
     }
 
 private:
-    [[nodiscard]] int draft_continuation_tail(int64_t* out, int k_max, double min_confidence) const noexcept {
+    [[nodiscard]] int draft_continuation_tail(int64_t* out, int k_max, double min_confidence,
+                                                int min_depth = 1, int32_t min_count = 1) const noexcept {
         int64_t ctx[kTrieMaxDepth];
         const int n = tail(ctx, kTrieMaxDepth);
-        return draft_continuation(ctx, n, out, k_max, min_confidence);
+        return draft_continuation_gated(ctx, n, out, k_max, min_confidence, min_depth, min_count);
     }
 
     void init(const Config& in) {
@@ -443,6 +504,48 @@ private:
 };
 
 // ---------------------------------------------------------------------------------------
+// W135-D: live precision/backoff helpers (pure, testable; used by server wiring).
+// ---------------------------------------------------------------------------------------
+
+// Per-slot online acceptance EMA state for the SymbolTrie drafter (W135-D self-protection).
+struct TrieEmaBackoffState {
+    double ema = 0.75;          // alpha=0.15, initialized to 0.75
+    uint32_t drafted_tokens = 0;
+    int backoff_remaining = 0;  // steps remaining in cooldown
+
+    void reset() noexcept { ema = 0.75; drafted_tokens = 0; backoff_remaining = 0; }
+};
+
+[[nodiscard]] inline bool trie_backoff_should_skip(TrieEmaBackoffState& st) noexcept {
+    if (st.backoff_remaining > 0) {
+        --st.backoff_remaining;
+        return true;
+    }
+    return false;
+}
+
+// Record one trie draft outcome. Call only for Trie/TriePlusMtp slots after exact verification.
+// On trigger (>=12 drafted tokens, ema < ema_floor): enters 32-step cooldown and resets the
+// window (drafted_tokens=0, ema=0.75) so cooldown expiry recovers cleanly.
+inline void trie_backoff_record(TrieEmaBackoffState& st, int drafted, int accepted, double ema_floor,
+                                double alpha = 0.15, uint32_t min_drafted = 12, int cooldown_steps = 32) noexcept {
+    const int d = std::max(0, drafted);
+    const int a = std::clamp(accepted, 0, d);
+    const double sample = (d > 0) ? (static_cast<double>(a) / static_cast<double>(d)) : 0.0;
+    st.ema = alpha * sample + (1.0 - alpha) * st.ema;
+    st.drafted_tokens += static_cast<uint32_t>(d);
+    if (st.backoff_remaining == 0 && st.drafted_tokens >= min_drafted && st.ema < ema_floor) {
+        st.backoff_remaining = std::max(0, cooldown_steps);
+        st.drafted_tokens = 0;
+        st.ema = 0.75; // clean recovery window after cooldown expiry
+    }
+}
+
+[[nodiscard]] inline bool mtp_prob_blocks_trie(bool prob_valid, double prob, double mtp_prob_max) noexcept {
+    return prob_valid && std::isfinite(prob) && static_cast<double>(prob) >= mtp_prob_max;
+}
+
+// ---------------------------------------------------------------------------------------
 // (B) ThreeWayDraftFusionController
 // ---------------------------------------------------------------------------------------
 
@@ -492,19 +595,24 @@ struct FusionStep {
     bool rows_ok = false;  // false => HARD cliff tripped: nothing fused (fail-closed)
 };
 
-// The 5 b4_threeway_* /api/stats keys (batch_unlock).
+// The 5 b4_threeway_* /api/stats keys (batch_unlock) + W135-D precision-skip counters.
 struct FusionTelemetry {
     std::atomic<uint32_t> fusion_enabled{0};
     std::atomic<uint64_t> trie_slots{0};
     std::atomic<uint64_t> trie_drafted{0};
     std::atomic<uint64_t> trie_accepted{0};
     std::atomic<uint64_t> trie_plus_mtp_slots{0};
+    // W135-D: live A/B fix counters (default-OFF path never increments).
+    std::atomic<uint64_t> mtp_highconf_skips{0};   // FastMTP prob >= NEFON_B4_THREEWAY_MTP_PROB_MAX
+    std::atomic<uint64_t> trie_backoff_skips{0};   // per-slot EMA < NEFON_B4_THREEWAY_EMA_FLOOR
 
     void reset() noexcept {
         trie_slots.store(0);
         trie_drafted.store(0);
         trie_accepted.store(0);
         trie_plus_mtp_slots.store(0);
+        mtp_highconf_skips.store(0);
+        trie_backoff_skips.store(0);
     }
 };
 

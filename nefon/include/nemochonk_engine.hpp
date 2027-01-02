@@ -18,6 +18,7 @@
 #include "nemochonk_runtime_lora.cuh"
 #include "nemochonk_w132_a_per_row_lora.hpp"
 #include "nemochonk_w134_c_zero_sync_draft_verify.hpp" // Wave-134-C: zero-sync draft->verify packet (pure C++20)
+#include "nemochonk_w135_c_zero_sync_live_phase.hpp"    // Wave-135-C: on-device decensor/LoRA-phase/SpecSplice (pure C++20)
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_lora_zero_qkv_hotswap.hpp"
@@ -1654,9 +1655,14 @@ public:
         // Later drafts would read stale rows, so the caller must stop drafting for this cohort.
         bool mtp_ok = false;
         // Wave-134-C: real per-slot draft count/ids of a zero-sync step, filled after the Verify sync
+        // Wave-134-C: real per-slot draft count/ids of a zero-sync step, filled after the Verify sync
         // from the synced BatchMtpDraftCtrl (legacy steps leave them zeroed).
         int32_t draft_k[MAX_BATCH_SLOTS] = {};
         int64_t draft_ids[MAX_BATCH_SLOTS][4] = {};
+        // Wave-135-C: per-slot SpecSplice count b4_splice::Round::select would have merged on a zero-sync
+        // step with NEFON_B4_SPECSPLICE_K4=1 (0 = MTP ids used / no splice / legacy step). Filled after the
+        // Verify sync from the synced ctrl; the caller writes it back into splice.suffix.draft_k for stats.
+        int32_t splice_k[MAX_BATCH_SLOTS] = {};
     };
 
     NemoChonkEngine();
@@ -1844,6 +1850,12 @@ public:
     void clear_spliced_draft_prob(int slot) noexcept {
         last_batch_draft_prob_valid_[slot] = false;
     }
+    float last_batch_draft_prob(int slot) const noexcept {
+        return (slot >= 0 && slot < MAX_BATCH_SLOTS) ? last_batch_draft_prob_[slot] : 0.0f;
+    }
+    bool last_batch_draft_prob_valid(int slot) const noexcept {
+        return (slot >= 0 && slot < MAX_BATCH_SLOTS) && last_batch_draft_prob_valid_[slot];
+    }
     bool batch_mtp_isolated() const noexcept { return batch_mtp_isolated_; }
     const batch_mtp_iso::BatchMtpSlotStateManager& batch_mtp_slots() const noexcept { return batch_mtp_slots_; }
     BatchMtpDraftResult draft_mtp_batch(
@@ -1882,6 +1894,10 @@ public:
     int dsa_idx_cpu_threads() const noexcept { return dsa_idx_cpu_threads_; }
     bool dsa_sid_gpu_enabled() const noexcept { return sid_gpu_active_; }
     bool router_thermo_enabled() const noexcept { return router_thermo_active_; }
+    bool moe_hotperm_active() const noexcept { return moe_hotperm_active_; }
+    double moe_hotperm_top32_pct() const noexcept { return moe_hotperm_top32_pct_; }
+    double moe_hotperm_top64_pct() const noexcept { return moe_hotperm_top64_pct_; }
+    const std::vector<std::vector<int32_t>>& moe_hotperm_inv_perm() const noexcept { return moe_hotperm_inv_perm_; }
     bool mslot_v3_lora_enabled() const noexcept { return mslot_v3_lora_; }
     bool has_per_head_alpha() const noexcept { return has_per_head_alpha_; }
     int dsa_per_head_alpha_n0() const noexcept { return dsa_per_head_alpha_n0_; }
@@ -3016,6 +3032,20 @@ public:
         t.syncs_saved = b4_zero_sync_dv_syncs_saved_.load(std::memory_order_relaxed);
         return t;
     }
+    // Wave-135-C: lock-free /api/stats snapshot (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE, default OFF).
+    hf::nemochonk::w135c::Telemetry w135c_b4_zero_sync_live_phase_telemetry() const noexcept {
+        hf::nemochonk::w135c::Telemetry t{};
+        t.enabled = b4_zero_sync_live_phase_enabled_;
+        t.steps = b4_zero_sync_live_phase_steps_.load(std::memory_order_relaxed);
+        t.splice_merged_slots = b4_zero_sync_splice_merged_slots_.load(std::memory_order_relaxed);
+        return t;
+    }
+    // Wave-135-C: the batch-MTP owner publishes THIS step's raw CPU SpecSplice suffix BEFORE calling
+    // draft_mtp_batch (every NEFON_B4_SPECSPLICE_K4 step, also when every lookup returned 0, so a stale
+    // suffix can never be consumed). draft_mtp_batch validates it for eligibility (slot_ids / B /
+    // suffix_k <= K); forward_batch_verify consumes it one-shot on a zero-sync step.
+    void publish_b4_zero_sync_splice_override(
+        const int32_t* slot_ids, int B, int budget, bool keep_shape, const BatchMtpDraftResult& suffix) noexcept;
     hf::nemochonk::w123::B4ReuseTelemetry b4_reuse_telemetry() const noexcept {
         hf::nemochonk::w123::B4ReuseTelemetry t{};
         t.local_topk_reuse_enabled = b4_local_topk_reuse_;
@@ -5968,6 +5998,14 @@ private:
     size_t router_int8_bytes_ = 0;
     size_t router_int8_saved_bytes_ = 0;
 
+    // Wave-135-A (CONTRACT_12a): load-time frequency-ordered expert+router-column permutation (TVD=0).
+    // Default OFF (NEFON_MOE_HOTPERM_HITS_JSON=""). 0 B extra VRAM, 0 kernel changes.
+    bool moe_hotperm_active_ = false;
+    double moe_hotperm_top32_pct_ = 0.0;
+    double moe_hotperm_top64_pct_ = 0.0;
+    std::vector<std::vector<int32_t>> moe_hotperm_perm_;     // [moe_layer][new_e] -> old_e
+    std::vector<std::vector<int32_t>> moe_hotperm_inv_perm_; // [moe_layer][old_e] -> new_e
+
     // Wire D: Opt-in .mslot v3 3-LoRA identity-fingerprinted fast boot (NEFON_MSLOT_V3_LORA=1)
     bool mslot_v3_lora_ = false;
 
@@ -6181,6 +6219,19 @@ private:
     std::atomic<uint64_t> b4_zero_sync_dv_steps_{0};
     std::atomic<uint64_t> b4_zero_sync_dv_fallbacks_{0};
     std::atomic<uint64_t> b4_zero_sync_dv_syncs_saved_{0};
+    // ---- Wave-135-C: Full-Live Zero-Sync (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE, default OFF) ----
+    // Effective only with W134-C on: lifts its decensor / per-row-LoRA / SpecSplice fail-closed gates by
+    // computing those per-row inputs on device (w134c_pack_verify_draft_pkt_kernel) and replaying the host
+    // state after the Verify sync. `w135c_splice_` is the caller-published SpecSplice suffix (see
+    // publish_b4_zero_sync_splice_override).
+    bool b4_zero_sync_live_phase_enabled_ = false;
+    hf::nemochonk::w135c::SpliceOverride w135c_splice_{};
+    std::atomic<uint64_t> b4_zero_sync_live_phase_steps_{0};
+    std::atomic<uint64_t> b4_zero_sync_splice_merged_slots_{0};
+    // Engine-owner-thread helpers (pure reads of the owner state).
+    bool w135c_lora_phase_tracking() const noexcept;          // condition of forward_batch_verify's LoRA host loop
+    bool w135c_lora_batch_active_ambiguous() const noexcept;  // the one non-draft-id-independent lora_batch_active_ corner
+    bool w135c_splice_override_ok(const int32_t* slot_ids, int B, int K) const noexcept;
     float     b4_mtp_k3_prob_tau_ = hf::nemochonk::w126a::kDefaultK3ProbTau;
     uint64_t  b4_mtp_k3_slots_promoted_ = 0;
     uint64_t  b4_mtp_k3_slots_held_k2_ = 0;

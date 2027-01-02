@@ -13143,6 +13143,9 @@ void NemoChonkHttpServer::run() {
                     {"last_reason", am.last_reason ? am.last_reason : "disabled"}
                 };
             }()},
+            {"moe_hotperm_active", engine_.moe_hotperm_active()},
+            {"moe_hotperm_top32_pct", engine_.moe_hotperm_top32_pct()},
+            {"moe_hotperm_top64_pct", engine_.moe_hotperm_top64_pct()},
             {"batch_prefix_cache", [&]() -> nlohmann::json {
                 const auto& p = engine_.batch_prefix_stats();
                 return {{"enabled", p.enabled}, {"restore_hits", p.restore_hits.load()},
@@ -13268,6 +13271,8 @@ void NemoChonkHttpServer::run() {
                 const hf::nemochonk::w125::B4VramBox64Telemetry w125t = engine_.w125_b4_vram_box64_telemetry();
                 // Wave-134-C: lock-free snapshot for the b4_zero_sync_dv_* keys (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY).
                 const hf::nemochonk::w134c::Telemetry w134ct = engine_.w134c_b4_zero_sync_dv_telemetry();
+                // Wave-135-C: lock-free snapshot for the b4_zero_sync_live_phase_* keys (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE).
+                const hf::nemochonk::w135c::Telemetry w135ct = engine_.w135c_b4_zero_sync_live_phase_telemetry();
                 return {
                     {"enabled", engine_.batch_hugepage_and_unlock() || batch_hugepage_and_unlock_enabled_},
                     {"b4_per_row_lora_enabled", engine_.per_row_lora_enabled()},
@@ -13286,11 +13291,18 @@ void NemoChonkHttpServer::run() {
                     {"b4_threeway_trie_drafted", w134e::threeway_telemetry().trie_drafted.load()},
                     {"b4_threeway_trie_accepted", w134e::threeway_telemetry().trie_accepted.load()},
                     {"b4_threeway_trie_plus_mtp_slots", w134e::threeway_telemetry().trie_plus_mtp_slots.load()},
+                    // W135-D: precision-gate skip counters (default OFF path never increments).
+                    {"b4_threeway_mtp_highconf_skips", w134e::threeway_telemetry().mtp_highconf_skips.load()},
+                    {"b4_threeway_trie_backoff_skips", w134e::threeway_telemetry().trie_backoff_skips.load()},
                     // Wave-134-C: Zero-Sync draft->verify (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF).
                     {"b4_zero_sync_dv_enabled", w134ct.enabled},
                     {"b4_zero_sync_dv_steps", w134ct.steps},
                     {"b4_zero_sync_dv_fallbacks", w134ct.fallbacks},
                     {"b4_zero_sync_dv_syncs_saved", w134ct.syncs_saved},
+                    // Wave-135-C: Full-Live Zero-Sync (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE, default OFF).
+                    {"b4_zero_sync_live_phase_enabled", w135ct.enabled},
+                    {"b4_zero_sync_live_phase_steps", w135ct.steps},
+                    {"b4_zero_sync_splice_merged_slots", w135ct.splice_merged_slots},
                     {"b4_solo_starvation_yields", b4_solo_starvation_yields()},
                     {"max_slot_tokens_cfg", engine_.batch_max_slot_tokens()},
                     {"effective_slot_cap", engine_hetero_slot_cap(engine_, effective_max_ctx())},
@@ -14393,6 +14405,26 @@ void NemoChonkHttpServer::run() {
                 is_snapshot = true;
             }
         }
+        // Wave-135-A: if hotperm is active, runtime hit counters are in permuted (new_e) space.
+        // Map back to original expert IDs for stable /api/expert-hits reporting.
+        if (engine_.moe_hotperm_active() && !hits.empty()) {
+            const auto& inv = engine_.moe_hotperm_inv_perm();
+            std::vector<uint32_t> remapped(hits.size(), 0u);
+            const int n_layers = cfg.num_moe_layers;
+            bool ok = (static_cast<int>(inv.size()) == n_layers);
+            for (int l = 0; ok && l < n_layers; ++l) {
+                const auto& inv_l = inv[static_cast<size_t>(l)];
+                if (static_cast<int>(inv_l.size()) != width) { ok = false; break; }
+                for (int old_e = 0; old_e < width; ++old_e) {
+                    const int32_t new_e = inv_l[static_cast<size_t>(old_e)];
+                    if (new_e < 0 || new_e >= width) { ok = false; break; }
+                    const size_t dst = static_cast<size_t>(l) * static_cast<size_t>(width) + static_cast<size_t>(old_e);
+                    const size_t src = static_cast<size_t>(l) * static_cast<size_t>(width) + static_cast<size_t>(new_e);
+                    remapped[dst] = hits[src];
+                }
+            }
+            if (ok) hits.swap(remapped);
+        }
         nlohmann::json counts = nlohmann::json::array();
         for (size_t off = 0; off < hits.size(); off += width)
             counts.push_back(std::vector<uint32_t>(hits.begin() + off, hits.begin() + off + width));
@@ -14402,6 +14434,8 @@ void NemoChonkHttpServer::run() {
             {"total_layers", cfg.num_moe_layers},
             {"experts_per_layer", width}, {"total_hits", summary.total_hits},
             {"zero_hit_experts", summary.zero_hit_experts}, {"le25_hit_experts", summary.le25_hit_experts},
+            {"moe_hotperm_active", engine_.moe_hotperm_active()},
+            {"moe_hotperm_mapped_to_original", engine_.moe_hotperm_active()},
             {"counts", std::move(counts)}}), "application/json");
     });
 

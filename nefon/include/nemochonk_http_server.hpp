@@ -9279,6 +9279,10 @@ struct Round {
         skip = !keep_shape && budget >= 2 * B;
         for (int b = 0; b < B; ++b) skip = skip && suffix.draft_k[b] >= 2;
         auto result = skip ? NemoChonkEngine::BatchMtpDraftResult{} : mtp();
+        // Wave-135-C: a zero-sync draft step carries no synced n_emit on the host, so the engine owns this
+        // merge (device pack kernel + post-Verify-sync replay, same budget rule). `suffix` stays RAW here;
+        // the merged count comes back as BatchMtpVerifyResult::splice_k for the stats below.
+        if (result.zero_sync) return result;
         // Reserve every fallback slot before spending any spare packed rows.
         for (int b = 0; b < B; ++b) budget -= skip ? 2 : result.draft_k[b];
         for (int b = 0; b < B; ++b) {
@@ -11121,6 +11125,10 @@ private:
         int64_t pending_input = 0;
         std::unique_ptr<b4_splice::History> splice;
         std::unique_ptr<w134e::CpuSymbolSchemaTrieDrafter> symbol_trie; // W134-E: Stage-2 CPU SymbolTrie (0 B VRAM)
+        // W135-D: per-slot SymbolTrie acceptance EMA + cooldown (reset on new request / fresh slot).
+        double w135d_trie_acc_ema = 0.75;
+        uint32_t w135d_trie_drafted_tokens = 0;
+        int w135d_trie_backoff_remaining = 0;
         int emitted = 0;
         int max_new = 0;
         bool greedy = true;
@@ -13035,22 +13043,39 @@ private:
                     };
                     bool specdepth_keep = false;
                     if constexpr (requires { backend_.splice_engine(); }) {
-                        if (b4_splice::enabled() && B <= 4) {
+                        if (b4_splice::enabled()) {
                             auto& eng = backend_.splice_engine();
-                            for (int b = 0; b < B; ++b) {
-                                const auto& s = *active_[dec[b]];
-                                if (!s.splice || !s.force_toks.empty() || slot_max_k[b] < 1) continue;
-                                const int limit = std::min(slot_max_k[b],
-                                    eng.b4_splice_limit(dec[b], mtp_suffix_lens[b], guard_close(s)));
-                                splice.suffix.draft_k[b] = s.splice->lookup(
-                                    limit, s.think_open_id, s.think_close_id, s.eos_id,
-                                    [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); },
-                                    splice.suffix.draft_ids[b]);
-                            }
                             // SpecDepth consumes MTP confidence to select the target. Preserve its inputs.
                             specdepth_keep = eng.b4_specdepth_enabled();
-                            draft_res = splice.select(B, eng.b4_splice_budget(B), specdepth_keep, mtp);
-                            for (int b = 0; !specdepth_keep && b < B; ++b)
+                            const int budget = eng.b4_splice_budget(B);
+                            if (B <= 4) {
+                                for (int b = 0; b < B; ++b) {
+                                    const auto& s = *active_[dec[b]];
+                                    if (!s.splice || !s.force_toks.empty() || slot_max_k[b] < 1) continue;
+                                    const int limit = std::min(slot_max_k[b],
+                                        eng.b4_splice_limit(dec[b], mtp_suffix_lens[b], guard_close(s)));
+                                    splice.suffix.draft_k[b] = s.splice->lookup(
+                                        limit, s.think_open_id, s.think_close_id, s.eos_id,
+                                        [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); },
+                                        splice.suffix.draft_ids[b]);
+                                }
+                            }
+                            // Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE): hand THIS step's raw suffix to
+                            // the engine BEFORE the draft -- every NEFON_B4_SPECSPLICE_K4 step, also when every
+                            // lookup returned 0 or B > 4, so a stale suffix can never be consumed. The engine
+                            // merges it on device / after the Verify sync on a zero-sync step (select() returns
+                            // the raw suffix untouched then). Requires-probed: mock backends lack the publisher.
+                            if constexpr (requires {
+                                              eng.publish_b4_zero_sync_splice_override(
+                                                  slot_ids.data(), B, budget, specdepth_keep, splice.suffix);
+                                          }) {
+                                eng.publish_b4_zero_sync_splice_override(
+                                    slot_ids.data(), B, budget, specdepth_keep, splice.suffix);
+                            }
+                            draft_res = (B <= 4) ? splice.select(B, budget, specdepth_keep, mtp) : mtp();
+                            // Legacy clear runs on the POST-select (merged) count. A zero-sync step defers it to
+                            // the engine (same merged count after the Verify sync).
+                            for (int b = 0; !specdepth_keep && b < B && !draft_res.zero_sync; ++b)
                                 if (splice.suffix.draft_k[b]) eng.clear_spliced_draft_prob(dec[b]);
                         } else draft_res = mtp();
                     } else draft_res = mtp();
@@ -13058,13 +13083,41 @@ private:
                     // SpecSplice did NOT fire. The trie only fills the EXACT FastMTP shape (draft_k is never
                     // changed: M <= 12 hard cliff, 0 extra HIP graph keys, b4_specdepth/W133-E compatible),
                     // every trie token passes apply_speculative_phase_barrier and is exact-verified below.
+                    // W135-D: precision gates (min_depth/min_count/min_conf), MTP-high-conf skip, and
+                    // per-slot EMA backoff self-protection (all default to strict live-safe values).
                     if (w134e::threeway_fusion_enabled() && B <= 4 && !draft_res.zero_sync) {
+                        const int w135d_min_depth = w134e::threeway_min_depth();
+                        const int32_t w135d_min_count = w134e::threeway_min_count();
+                        const double w135d_min_conf = w134e::threeway_min_conf();
+                        const double w135d_mtp_prob_max = w134e::threeway_mtp_prob_max();
                         fusion = w134e::fuse_step(draft_res, B, splice.suffix.draft_k,
                             [&](int b, int old_k, int32_t* out) {
-                                const ActiveSlot& s = *active_[dec[b]];
+                                ActiveSlot& s = *active_[dec[b]];
                                 if (!s.symbol_trie || !s.force_toks.empty()) return 0;
+                                // W135-D: per-slot EMA backoff (self-protection).
+                                if (s.w135d_trie_backoff_remaining > 0) {
+                                    --s.w135d_trie_backoff_remaining;
+                                    w134e::threeway_telemetry().trie_backoff_skips.fetch_add(1, std::memory_order_relaxed);
+                                    return 0;
+                                }
+                                // W135-D: do not overwrite a high-confidence FastMTP draft.
+                                if constexpr (requires(Backend& x) {
+                                                  x.splice_engine().last_batch_draft_prob_valid(int{});
+                                                  x.splice_engine().last_batch_draft_prob(int{});
+                                              }) {
+                                    const int slot_id = dec[b];
+                                    auto& eng = backend_.splice_engine();
+                                    if (eng.last_batch_draft_prob_valid(slot_id)) {
+                                        const double mtp_p = static_cast<double>(eng.last_batch_draft_prob(slot_id));
+                                        if (std::isfinite(mtp_p) && mtp_p >= w135d_mtp_prob_max) {
+                                            w134e::threeway_telemetry().mtp_highconf_skips.fetch_add(1, std::memory_order_relaxed);
+                                            return 0;
+                                        }
+                                    }
+                                }
                                 int32_t raw[w134e::kTrieMaxDraft] = {};
-                                const int k_raw = s.symbol_trie->draft_continuation_raw(raw, old_k);
+                                const int k_raw = s.symbol_trie->draft_continuation_raw(
+                                    raw, old_k, w135d_min_conf, w135d_min_depth, w135d_min_count);
                                 const int k_ok = apply_speculative_phase_barrier(raw, k_raw, s.think_open_id, s.think_close_id,
                                     s.eos_id, [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); });
                                 for (int j = 0; j < k_ok; ++j) out[j] = raw[j];
@@ -13121,6 +13174,12 @@ private:
                 backend_.record_batch_success();
                 backend_.record_batch_step(total_emitted, step_us);
                 backend_.set_last_batch_mode(true, B);
+                // Wave-135-C: on a zero-sync splice step the engine merged the suffix (device + post-sync,
+                // legacy select() budget rule) and published the per-slot merged count; write it back so the
+                // b4_splice::* stats below read exactly what legacy's mutated suffix.draft_k held.
+                if (draft_res.zero_sync) {
+                    for (int b = 0; b < B; ++b) splice.suffix.draft_k[b] = v_res.splice_k[b];
+                }
                 for (int b = 0; b < B; ++b) {
                     const int slot = dec[static_cast<size_t>(b)];
                     auto& ptr = active_[static_cast<size_t>(slot)];
@@ -13137,7 +13196,28 @@ private:
                         b4_splice::drafted += k;
                         b4_splice::accepted += std::clamp(v_res.n_accepted[b], 0, k);
                     }
-                    if (fusion.rows_ok) w134e::record_acceptance(fusion, b, v_res.n_accepted[b]); // W134-E telemetry
+                    if (fusion.rows_ok) {
+                        w134e::record_acceptance(fusion, b, v_res.n_accepted[b]); // W134-E telemetry
+                        // W135-D: per-slot EMA self-protection (online acceptance backoff).
+                        const auto& fdec = fusion.slot[static_cast<size_t>(b)];
+                        if (fdec.source == w134e::DraftSource::Trie || fdec.source == w134e::DraftSource::TriePlusMtp) {
+                            const int drafted = std::max(0, fdec.trie_k);
+                            const int accepted = std::clamp(v_res.n_accepted[b], 0, drafted);
+                            const double sample = (drafted > 0)
+                                ? (static_cast<double>(accepted) / static_cast<double>(drafted))
+                                : 0.0;
+                            constexpr double kAlpha = 0.15;
+                            s.w135d_trie_acc_ema = kAlpha * sample + (1.0 - kAlpha) * s.w135d_trie_acc_ema;
+                            s.w135d_trie_drafted_tokens += static_cast<uint32_t>(drafted);
+                            if (s.w135d_trie_backoff_remaining == 0 &&
+                                s.w135d_trie_drafted_tokens >= 12 &&
+                                s.w135d_trie_acc_ema < w134e::threeway_ema_floor()) {
+                                s.w135d_trie_backoff_remaining = 32;
+                                s.w135d_trie_drafted_tokens = 0;
+                                s.w135d_trie_acc_ema = 0.75; // clean recovery window after cooldown
+                            }
+                        }
+                    }
                     const int dk_r = std::max(0, draft_res.zero_sync ? v_res.draft_k[b] : draft_res.draft_k[b]); // W134-C: real n_emit from the Verify sync
                     if (slot_max_k[static_cast<size_t>(b)] > 0) {
                         const int n_acc = std::clamp(v_res.n_accepted[b], 0, dk_r);

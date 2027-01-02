@@ -111,6 +111,11 @@ enum class Ineligible : int {
     PerRowLoraPhase,
     W49aHotTier,
     HostSpliceEnabled,
+    // Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE): the only per-row-LoRA corner the on-device phase
+    // pack cannot make draft-id independent -- a single slot-2 adapter gated ThinkOnly / AnswerOnly makes
+    // lora_batch_active_ (a BatchVerifyGraphKey field) depend on the unsynced draft rows. Default false
+    // (= W134-C never sets it, bit-identical).
+    LoraBatchActiveAmbiguous,
 };
 
 [[nodiscard]] inline const char* ineligible_name(Ineligible r) noexcept {
@@ -128,6 +133,7 @@ enum class Ineligible : int {
         case Ineligible::PerRowLoraPhase: return "per_row_lora_phase";
         case Ineligible::W49aHotTier: return "w49a_hot_tier";
         case Ineligible::HostSpliceEnabled: return "host_splice_enabled";
+        case Ineligible::LoraBatchActiveAmbiguous: return "lora_batch_active_ambiguous";
     }
     return "unknown";
 }
@@ -156,6 +162,8 @@ struct EligibilityInput {
     bool w49a_hot_active = false;     // w49a_batch_hot_active()
     // b4_splice::Round::select reads result.draft_k and overwrites result.draft_ids on the host.
     bool host_splice_enabled = false; // NEFON_B4_SPECSPLICE_K4=1
+    // Wave-135-C: true only for the non-deterministic lora_batch_active_ corner (see w135c::classify_lora_batch_active).
+    bool lora_batch_active_ambiguous = false;
 };
 
 struct EligibilityDecision {
@@ -197,6 +205,8 @@ struct EligibilityDecision {
     if (in.decensor_loaded) return d;
     d.reason = Ineligible::PerRowLoraPhase;
     if (in.per_row_phase_lora) return d;
+    d.reason = Ineligible::LoraBatchActiveAmbiguous;
+    if (in.lora_batch_active_ambiguous) return d;
     d.reason = Ineligible::W49aHotTier;
     if (in.w49a_hot_active) return d;
     d.reason = Ineligible::HostSpliceEnabled;

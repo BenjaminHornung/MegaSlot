@@ -7404,7 +7404,8 @@ void NemoChonkMoePool::init(
     const std::string& hot_file,
     void* ext_exl3_ws,
     size_t ext_exl3_ws_bytes,
-    const std::vector<std::vector<float>>* router_biases_host)
+    const std::vector<std::vector<float>>* router_biases_host,
+    const std::vector<std::vector<int32_t>>* hotperm_perm)
 {
     const bool keep_opdiag = opdiag_shadow_enabled_;
     release();
@@ -7529,7 +7530,7 @@ void NemoChonkMoePool::init(
             }
         }
         init_exl3(st, cfg, vram_base, vram_bytes, exl3_layer_specs,
-                  ext_exl3_ws, ext_exl3_ws_bytes, router_biases_host);
+                  ext_exl3_ws, ext_exl3_ws_bytes, router_biases_host, hotperm_perm);
         return;
     }
     (void)ext_exl3_ws;
@@ -7580,6 +7581,11 @@ void NemoChonkMoePool::init(
         while (has_e(e)) ++e;
         return (e > 0) ? e : hint_e;
     };
+
+    if (hotperm_perm != nullptr) {
+        throw std::runtime_error(
+            "NemoChonkMoePool: W135-A hotperm is only supported for the EXL3 init path (MXFP4 path is fail-closed)");
+    }
 
     for (int l = 0; l < num_layers; ++l) {
         auto& ld = layers_[l];
@@ -8909,7 +8915,8 @@ void NemoChonkMoePool::init_exl3(
     const std::vector<std::pair<std::string, bool>>& layer_specs,
     void* ext_exl3_ws,
     size_t ext_exl3_ws_bytes,
-    const std::vector<std::vector<float>>* router_biases_host)
+    const std::vector<std::vector<float>>* router_biases_host,
+    const std::vector<std::vector<int32_t>>* hotperm_perm)
 {
     nc_exl3_nblock_require_readers_ready();
     const int L = cfg.moe_latent_dim;
@@ -9023,14 +9030,33 @@ void NemoChonkMoePool::init_exl3(
         ld.exl3_experts.resize(size_t(E_l));
         ld.expert_to_slot.assign(size_t(E_l), -1);
 
+        // Wave-135-A (CONTRACT_12a): optional load-time expert permutation (TVD=0, default OFF).
+        const bool apply_hotperm_layer =
+            (hotperm_perm != nullptr) &&
+            (l < cfg.num_moe_layers) &&
+            (static_cast<size_t>(l) < hotperm_perm->size());
+        const std::vector<int32_t>* perm_l =
+            apply_hotperm_layer ? &(*hotperm_perm)[static_cast<size_t>(l)] : nullptr;
+        if (perm_l != nullptr && static_cast<int>(perm_l->size()) != E_l) {
+            throw std::runtime_error("NemoChonkMoePool(EXL3): W135-A hotperm perm size mismatch at layer " +
+                                     std::to_string(l) + " (perm=" + std::to_string(perm_l->size()) +
+                                     " E_l=" + std::to_string(E_l) + ")");
+        }
+
         for (int e = 0; e < E_l; ++e) {
+            const int src_e = (perm_l != nullptr) ? (*perm_l)[static_cast<size_t>(e)] : e;
+            if (src_e < 0 || src_e >= E_l) {
+                throw std::runtime_error("NemoChonkMoePool(EXL3): W135-A hotperm src_e out of range at layer " +
+                                         std::to_string(l) + " e=" + std::to_string(e) +
+                                         " src_e=" + std::to_string(src_e));
+            }
             auto& ex = ld.exl3_experts[size_t(e)];
             const std::string w1_pfx = is_pt_split
-                ? (pfx + "w1_experts." + std::to_string(e))
-                : (pfx + std::to_string(e) + ".w1");
+                ? (pfx + "w1_experts." + std::to_string(src_e))
+                : (pfx + std::to_string(src_e) + ".w1");
             const std::string w2_pfx = is_pt_split
-                ? (pfx + "w2_experts." + std::to_string(e))
-                : (pfx + std::to_string(e) + ".w2");
+                ? (pfx + "w2_experts." + std::to_string(src_e))
+                : (pfx + std::to_string(src_e) + ".w2");
 
             const std::string w1_tk = w1_pfx + ".trellis";
             const auto& t1 = st.get_info(w1_tk);
@@ -9398,6 +9424,9 @@ void NemoChonkMoePool::init_exl3(
             : num_layers;
 
     if (full_vram_exl3_) {
+        // W135-A2: upload iterates new_e = 0..E_l-1 per layer. Each descriptor e holds src_e=perm[e]
+        // weights (or identity when hotperm off). carve() is linear, so VRAM addresses for
+        // new_e 0..63 are physically contiguous at the front of each layer's slab [C].
         for (int l = 0; l < num_layers; ++l) {
             for (int e = 0; e < layers_[size_t(l)].num_experts; ++e) {
                 (void)upload_one_expert(l, e);
@@ -9411,6 +9440,11 @@ void NemoChonkMoePool::init_exl3(
         //          strongly NEGATIVE router_biases mark the hottest super-experts, while
         //          POSITIVE biases mark the coldest under-selected tail experts!),
         //      (c) expert id ascending.
+        //      W135-A2: when hotperm is active for a trunk layer, new_e is already hit-count
+        //      descending (perm[new_e]=old_e). Use identity order 0..E-1 so the upload iterates
+        //      new_e in hit-hotness order and reads src_e=perm[new_e] (physically contiguous per
+        //      layer in the full-VRAM path; rank-interleaved across layers in this partial path,
+        //      preserving balanced coverage while keeping hot-prefix priority).
         //   2) Upload ALL trunk layers (0..trunk_layers-1) round-robin FIRST so trunk stays
         //      100.0% VRAM-resident (100% bit-exact outputs!) whenever trunk fits.
         //   3) Upload the MTP drafter layer (trunk_layers, if present) into remaining VRAM in
@@ -9422,6 +9456,15 @@ void NemoChonkMoePool::init_exl3(
             auto& order = layer_order[size_t(l)];
             order.resize(size_t(E_l));
             for (int e = 0; e < E_l; ++e) order[size_t(e)] = e;
+            const bool apply_hotperm_layer_order =
+                (hotperm_perm != nullptr) &&
+                (l < cfg.num_moe_layers) &&
+                (static_cast<size_t>(l) < hotperm_perm->size()) &&
+                (static_cast<int>((*hotperm_perm)[static_cast<size_t>(l)].size()) == E_l);
+            if (apply_hotperm_layer_order) {
+                // Identity order: new_e 0 is hit-hottest by construction.
+                continue;
+            }
             const bool has_bias =
                 (router_biases_host != nullptr &&
                  size_t(l) < router_biases_host->size() &&

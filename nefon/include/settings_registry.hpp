@@ -394,6 +394,8 @@ inline const std::vector<Spec>& registry() {
                        "Pinned host-RAM budget (MiB) for pre-packed top cold MoE experts"),
         detail::mk_int("NEFON_MOE_WARM_PIN_MAX", "4096", 1, 1048576,
                        "Max entries in MoE warm-pin host mirror"),
+        detail::mk_str("NEFON_MOE_HOTPERM_HITS_JSON", "", nullptr,
+                       "Wave-135-A (CONTRACT_12a): path to /api/expert-hits JSON for load-time TVD=0 frequency-ordered expert+router-column permutation (default OFF = bit-identical legacy boot; .mslot bypassed when set)"),
         detail::mk_bool("NEFON_PLE_AHEAD", "0",
                         "Async worker prefetching next-step PLE rows off the critical path"),
         // ---- NemoChonk-Nano-95B engine ----
@@ -1557,6 +1559,16 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-134-E: CONTRACT_10 + CONTRACT_11 3-Way Zero-VRAM Draft Fusion + DSA DeadSpan / Calibrated-K
         detail::mk_bool("NEFON_B4_THREEWAY_DRAFT_FUSION", "0",
                         "Wave-134E: opt-in Stage-2 CPU SymbolTrie between SpecSplice and FastMTP in the B=4 hetero batch verify (CpuSymbolSchemaTrieDrafter, flat-array trie, 0 B XTX VRAM, < 5 us/lookup); fires only on slots where SpecSplice did not, front-splices up to draft_k trie tokens (FastMTP pads the tail), preserves the exact per-slot draft_k shape (M <= 12 hard cliff, 0 extra HIP graph keys), phase-barrier + exact-verify gated (TVD=0); default 0 = bit-identical legacy"),
+        detail::mk_int("NEFON_B4_THREEWAY_MIN_DEPTH", "2", 1, 8,
+                        "W135-D: minimum SymbolTrie suffix depth for W134-E threeway fusion (1=allow bigrams; 2 rejects noisy depth-1 bigrams on live silicon; default 2)"),
+        detail::mk_int("NEFON_B4_THREEWAY_MIN_COUNT", "2", 1, 1000,
+                        "W135-D: minimum best_out_count at the matched SymbolTrie node for W134-E threeway fusion (2 rejects one-off 1/1 accidental counts; default 2)"),
+        detail::mk_float("NEFON_B4_THREEWAY_MIN_CONF", "0.85", 0.50, 1.00,
+                        "W135-D: minimum best_out_count/ctx_total confidence for W134-E threeway fusion (only override FastMTP on deterministic symbol/JSON/path chains; default 0.85)"),
+        detail::mk_float("NEFON_B4_THREEWAY_MTP_PROB_MAX", "0.75", 0.0, 1.0,
+                        "W135-D: skip SymbolTrie override when FastMTP has a valid draft prob >= this threshold (preserves high-confidence FastMTP; default 0.75)"),
+        detail::mk_float("NEFON_B4_THREEWAY_EMA_FLOOR", "0.60", 0.0, 0.99,
+                        "W135-D: per-slot online SymbolTrie acceptance EMA floor (alpha=0.15, init=0.75); after >=12 drafted tokens if EMA < floor enter 32-step cooldown (self-protection; default 0.60)"),
         detail::mk_bool("NEFON_DSA_DEADSPAN_MASK", "0",
                         "Wave-134E: opt-in DSADeadSpanMaskManager (CONTRACT_10 s2): dead token spans [start,end) project only onto fully-dead 256-token blocks (256 B/slot @ 512K, 1 KiB for B=4); system-pin + recent window + needle-guard blocks strictly protected, 0 prefix-cache invalidation; default 0 = legacy (library only until the live indexer hook is wired)"),
         detail::mk_bool("NEFON_DSA_ADAPTIVE_K_CALIBRATED", "0",
@@ -2313,6 +2325,9 @@ inline const std::vector<Spec>& registry() {
         // ---- Wave-134-C: Zero-Sync B=4 draft->verify device packet (default OFF, bit-identical legacy) ----
         detail::mk_bool("NEFON_B4_ZERO_SYNC_DRAFT_VERIFY", "0",
                         "Wave-134-C: opt-in 2->1 host sync/step for B=4 graph-draft MTP: on eligible steps (captured graph draft with uniform want_k == K for all slots, no decensor, no per-row LoRA phase, no W49A hot tier, NEFON_B4_SPECSPLICE_K4=0) draft_mtp_batch skips its cudaStreamSynchronize and a 1-block kernel packs the verify draft rows straight from the device BatchMtpDraftCtrl (fixed layout M=B*(K+1), 100% TVD=0, fail-closed to the legacy 2-sync path otherwise); default 0 = bit-identical legacy"),
+        // ---- Wave-135-C: Full-Live Zero-Sync (sub-flag of W134-C, default OFF, bit-identical legacy / W134-C) ----
+        detail::mk_bool("NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE", "0",
+                        "Wave-135-C: opt-in sub-flag of NEFON_B4_ZERO_SYNC_DRAFT_VERIFY (both must be 1): lifts W134-C's decensor / per-row-LoRA / NEFON_B4_SPECSPLICE_K4 fail-closed gates by computing decensor_mode_s, lora_phase, row_tables and the SpecSplice merge inside the 1x32 pack kernel on device and replaying batch_slot_phase_ / batch_slot_decensor_think_ on the host after the Verify sync (bit-identical state transition, 100% TVD=0). Still fail-closed: a single slot-2 LoRA gated think/answer (lora_batch_active_ graph key would depend on the unsynced draft rows) and a splice suffix longer than K. Default 0 = bit-identical"),
         // ---- Wave-134-B (CONTRACT_09): JCGA-EXL3 guard + B4-ZeroWeight-Think (0 B, default OFF) ----
         detail::mk_bool("NEFON_B4_ZEROWEIGHT_THINK", "0",
                         "Wave-134-B / CONTRACT_09: opt-in B4-ZeroWeight-Think hybrid Exec/AST + MoE-CD branch selector and headroom controller (0 B extra weights; default 0 = OFF)"),
@@ -2555,7 +2570,8 @@ inline const std::vector<Conflict>& conflicts() {
          "NEFON_V4_NONE_ADAPTIVE=1 override"},
         {"NEFON_B4_ZERO_SYNC_DRAFT_VERIFY", "NEFON_B4_SPECSPLICE_K4", "warning",
          "SpecSplice selects/overrides MTP draft ids on the host and needs the synced draft ids; "
-         "NEFON_B4_SPECSPLICE_K4=1 forces the legacy 2-sync path (zero-sync never engages)"},
+         "NEFON_B4_SPECSPLICE_K4=1 forces the legacy 2-sync path (zero-sync never engages) unless "
+         "NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE=1 (Wave-135-C merges the splice on device)"},
     };
     return c;
 }

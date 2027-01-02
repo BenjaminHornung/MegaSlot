@@ -40919,6 +40919,22 @@ namespace {
 // Wave-134-C (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY): one thread per slot patches the fixed-layout verify
 // packet straight from the device draft ctrl. 1 block x 32 threads, 0 B dynamic smem, no spills.
 // Shared logic lives in nemochonk_w134_c_zero_sync_draft_verify.hpp (host+device, one implementation).
+// Wave-135-C (NEFON_B4_ZERO_SYNC_LIVE_PHASE_SPLICE): with `live_on` the same thread also computes the
+// per-row decensor think-state (decensor_mode_s), per-row LoRA phase (lora_phase, row_tables) and the
+// SpecSplice merge (budget prefix replayed per thread: scalar ctrl loads, no local array / smem /
+// __syncthreads). Shared logic: nemochonk_w135_c_zero_sync_live_phase.hpp. live_on == false is the
+// untouched W134-C body (bit-identical).
+struct W135cPktView {
+    int32_t* token_ids;
+    int32_t* verify_draft_ids;
+    const int32_t* row_off;
+    int32_t* slot_dk;
+    const int32_t* slot_ids;
+    float* decensor_mode_s;
+    uint8_t* lora_phase;
+    const hf::nemochonk::RuntimeLoRASlotDesc** row_tables;
+};
+
 __global__ __launch_bounds__(32)
 void w134c_pack_verify_draft_pkt_kernel(
     const BatchMtpDraftCtrl* __restrict__ d_ctrl,
@@ -40929,12 +40945,25 @@ void w134c_pack_verify_draft_pkt_kernel(
     const int32_t* __restrict__ slot_ids,
     int B,
     int K,
-    int vocab)
+    int vocab,
+    bool live_on,
+    hf::nemochonk::w135c::LivePhaseArgs live,
+    float* __restrict__ decensor_mode_s,
+    uint8_t* __restrict__ lora_phase,
+    const hf::nemochonk::RuntimeLoRASlotDesc** __restrict__ row_tables)
 {
     const int b = static_cast<int>(threadIdx.x);
     if (b >= B) return;
-    hf::nemochonk::w134c::pack_verify_draft_slot(
-        *d_ctrl, b, K, vocab, token_ids, verify_draft_ids, row_off, slot_dk, slot_ids);
+    if (!live_on) {
+        hf::nemochonk::w134c::pack_verify_draft_slot(
+            *d_ctrl, b, K, vocab, token_ids, verify_draft_ids, row_off, slot_dk, slot_ids);
+        return;
+    }
+    namespace w135c = hf::nemochonk::w135c;
+    W135cPktView pkt{token_ids, verify_draft_ids, row_off, slot_dk, slot_ids,
+                     decensor_mode_s, lora_phase, row_tables};
+    const int k_sp = live.splice ? w135c::resolve_splice_merge_slot(*d_ctrl, live.sp, b) : 0;
+    w135c::pack_verify_draft_slot_live(pkt, *d_ctrl, b, K, vocab, live, k_sp);
 }
 
 } // namespace
@@ -40945,14 +40974,28 @@ void launch_w134c_pack_verify_draft_pkt(
     int B,
     int K,
     int vocab,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const hf::nemochonk::w135c::LivePhaseArgs* live)
 {
+    bool live_on = false;
+    hf::nemochonk::w135c::LivePhaseArgs args{};
+    if (live != nullptr) {
+        live_on = true;
+        args = *live;
+        // Fail-closed: an armed consumer without its device array would silently keep host placeholders.
+        if ((args.do_decensor && pkt.decensor_mode_s == nullptr) ||
+            (args.do_phase && pkt.lora_phase == nullptr) ||
+            (args.do_phase && args.per_row && pkt.row_tables == nullptr)) {
+            throw std::invalid_argument("launch_w134c_pack_verify_draft_pkt: live-phase array missing");
+        }
+    }
     if (!d_ctrl || !pkt.token_ids || !pkt.verify_draft_ids || !pkt.row_off || !pkt.slot_dk || !pkt.slot_ids ||
         B <= 0 || B > kBatchMtpMaxSlots || K < 1 || K > hf::nemochonk::w134c::kMaxDraftK || vocab <= 0) {
         throw std::invalid_argument("launch_w134c_pack_verify_draft_pkt: invalid arguments");
     }
     w134c_pack_verify_draft_pkt_kernel<<<1, 32, 0, stream>>>(
-        d_ctrl, pkt.token_ids, pkt.verify_draft_ids, pkt.row_off, pkt.slot_dk, pkt.slot_ids, B, K, vocab);
+        d_ctrl, pkt.token_ids, pkt.verify_draft_ids, pkt.row_off, pkt.slot_dk, pkt.slot_ids, B, K, vocab,
+        live_on, args, pkt.decensor_mode_s, pkt.lora_phase, pkt.row_tables);
 }
 
 void launch_mask_reserved_logits_992_995(

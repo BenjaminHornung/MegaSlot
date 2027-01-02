@@ -124,7 +124,8 @@ public:
         const std::string& hot_file = {},
         void* ext_exl3_ws = nullptr,
         size_t ext_exl3_ws_bytes = 0,
-        const std::vector<std::vector<float>>* router_biases_host = nullptr);
+        const std::vector<std::vector<float>>* router_biases_host = nullptr,
+        const std::vector<std::vector<int32_t>>* hotperm_perm = nullptr);
 
     void release();
 
@@ -800,7 +801,8 @@ private:
         const std::vector<std::pair<std::string, bool>>& layer_specs,
         void* ext_exl3_ws = nullptr,
         size_t ext_exl3_ws_bytes = 0,
-        const std::vector<std::vector<float>>* router_biases_host = nullptr);
+        const std::vector<std::vector<float>>* router_biases_host = nullptr,
+        const std::vector<std::vector<int32_t>>* hotperm_perm = nullptr);
     void stage_cold_exl3_expert_async(
         const Exl3ExpertDesc& ex,
         int ff_dim,
