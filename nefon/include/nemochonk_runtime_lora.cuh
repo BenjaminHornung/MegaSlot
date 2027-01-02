@@ -637,6 +637,12 @@ void launch_nemochonk_runtime_lora_add_indirect(
 //          `MEGA_EARLY_EXIT_IF_STOPPED` on both Stage 1 and Stage 2.
 // When `NEFON_LORA_FUSED_MULTISLOT=0` or `NEFON_LORA_COALESCED_MTILED=0`, cleanly falls back
 // to the 3 individual single-slot launches using planes `d_tmp + s * M * tmp_stride_per_slot`.
+void launch_nemochonk_row_lora(
+    const RuntimeLoRASlotDesc* fixed0, const RuntimeLoRASlotDesc* fixed1,
+    const RuntimeLoRASlotDesc* const* rows, int slot, const float* x, float* y,
+    int M, int in_dim, int out_dim, float* tmp, int stride, cudaStream_t stream,
+    int y_stride, const uint8_t* phases);
+
 void launch_nemochonk_runtime_lora_add_3slot(
     const RuntimeLoRASlotDesc* d_slot0_table,      // nullable (direct)
     const RuntimeLoRASlotDesc* d_slot1_table,      // nullable (direct)

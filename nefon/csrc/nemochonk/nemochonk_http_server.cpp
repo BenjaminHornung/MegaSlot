@@ -3243,13 +3243,14 @@ NemoChonkHttpServer::NemoChonkHttpServer(
     engine_.set_think_token_ids(tok_.think_open_id(), tok_.think_close_id());
     engine_.set_chat_phase_token_ids(tok_.inst_open_id(), tok_.inst_close_id(), tok_.eos_token_id());
     engine_.set_lora_tool_calls_id(tok_.tool_calls_id());
-    b4_allow_shared_lora_enabled_ = parse_b4_allow_shared_lora_env();
+    b4_allow_shared_lora_enabled_ = parse_b4_allow_shared_lora_env() || engine_.per_row_lora_enabled();
     if (const char* w110_mixed = hf::env::get("NEFON_B4_MIXED_RESIDENT_LORA");
         w110_mixed && w110_mixed[0] != '\0') {
         b4_mixed_resident_lora_enabled_ = perf_audit::parse_bool_env(w110_mixed);
     } else {
         b4_mixed_resident_lora_enabled_ = hf::nemochonk::w110c::kDefaultB4MixedResidentLora;
     }
+    b4_mixed_resident_lora_enabled_ |= engine_.per_row_lora_enabled();
     lora_auto_route_enabled_ = auto_route::parse_bool_flag(hf::env::get("NEFON_LORA_AUTO_ROUTE"), false);
     if (const char* mc_path = hf::env::get("NEFON_MEMCARD_INDEX_PATH"); mc_path && mc_path[0] != '\0') {
         memcard_index_path_ = mc_path;
@@ -4307,6 +4308,10 @@ struct ServerHeteroBackend {
         const std::string n(name);
         return owner_engine().runtime_lora_hot_resident(n);
     }
+    bool begin_row_lora(const int* slots, const int* ids, int count, int unparked) {
+        return owner_engine().begin_row_lora(slots, ids, count, unparked);
+    }
+    void end_row_lora() noexcept { owner_engine().end_row_lora(); }
     int runtime_lora_index(std::string_view name) const {
         return owner_engine().runtime_lora_index_of(std::string(name));
     }
@@ -4335,6 +4340,7 @@ struct ServerHeteroBackend {
     int batch_mtp_max_k() const noexcept {
         return engine_batch_mtp_max_k(owner_engine());
     }
+    NemoChonkEngine& splice_engine() noexcept { return owner_engine(); }
 
     void prepare_dice_batch_slots(const int32_t* slot_ids,
                                   const NemoChonkSampleParams* row_sp,
@@ -4734,6 +4740,11 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         // pinned_adapter & auto_route. Empty params.lora_adapter explicitly requests Base "",
         // NOT whatever stale solo adapter (e.g., slot3b) remained on GPU from the previous turn!
         const std::string eff_adapter = params.lora_adapter;
+        if (engine_.per_row_lora_enabled() &&
+            (params.lora_phase_override >= 0 ||
+             !engine_.row_lora_compatible(engine_.runtime_lora_index_of(eff_adapter)))) {
+            return reject("runtime_lora");
+        }
         const int eff_phase = (params.lora_phase_override >= 0)
             ? params.lora_phase_override
             : static_cast<int>(eff_adapter.empty()
@@ -4749,7 +4760,8 @@ bool NemoChonkHttpServer::try_run_hetero_generation(
         // then selects the adapter per decode step from the rows that actually apply LoRA.
         const bool mixed_resident_lora =
             b4_mixed_resident_lora_enabled_ && params.lora_phase_override < 0 &&
-            engine_.runtime_lora_index_of(params.lora_adapter) > 0 &&
+            ((engine_.per_row_lora_enabled() && params.lora_adapter.empty()) ||
+             engine_.runtime_lora_index_of(params.lora_adapter) > 0) &&
             engine_.runtime_lora_hot_resident(params.lora_adapter) &&
             engine_.runtime_lora_hot_resident(cur_lora.name);
         if (shared_lora_cohort_on) {
@@ -13256,7 +13268,16 @@ void NemoChonkHttpServer::run() {
                 const hf::nemochonk::w125::B4VramBox64Telemetry w125t = engine_.w125_b4_vram_box64_telemetry();
                 return {
                     {"enabled", engine_.batch_hugepage_and_unlock() || batch_hugepage_and_unlock_enabled_},
+                    {"b4_per_row_lora_enabled", engine_.per_row_lora_enabled()},
+                    {"b4_per_row_lora_mixed_steps", engine_.mixed_lora_steps()},
+                    {"b4_per_row_lora_unparked_slots", engine_.unparked_lora_slots()},
                     {"b4_solo_starvation_ms", b4_solo_starvation_ms()},
+                    {"b4_specsplice_enabled", b4_splice::enabled()},
+                    {"b4_specsplice_steps", b4_splice::steps.load()},
+                    {"b4_specsplice_spliced_slots", b4_splice::slots.load()},
+                    {"b4_specsplice_mtp_skipped_steps", b4_splice::skipped.load()},
+                    {"b4_specsplice_drafted", b4_splice::drafted.load()},
+                    {"b4_specsplice_accepted", b4_splice::accepted.load()},
                     {"b4_solo_starvation_yields", b4_solo_starvation_yields()},
                     {"max_slot_tokens_cfg", engine_.batch_max_slot_tokens()},
                     {"effective_slot_cap", engine_hetero_slot_cap(engine_, effective_max_ctx())},
@@ -14324,6 +14345,35 @@ void NemoChonkHttpServer::run() {
             }
         }
         res.set_content(safe_json_dump(models), "application/json");
+    });
+
+    svr.Get("/api/expert-hits", [&](const httplib::Request&, httplib::Response& res) {
+        const auto& cfg = engine_.config();
+        const int width = cfg.max_moe_num_experts();
+        std::vector<uint32_t> hits;
+        if (engine_.expert_hits_enabled()) {
+            auto lease = turn_gate_.acquire_for(RequestPriority::High, nullptr, 250);
+            if (!lease) {
+                res.status = 409;
+                res.set_content(R"({"error":"Engine busy"})", "application/json");
+                return;
+            }
+            if (cudaSetDevice(cfg_.device_id) != cudaSuccess) {
+                res.status = 500;
+                res.set_content(R"({"error":"Device unavailable"})", "application/json");
+                return;
+            }
+            hits = engine_.expert_hits();
+        }
+        nlohmann::json counts = nlohmann::json::array();
+        for (size_t off = 0; off < hits.size(); off += width)
+            counts.push_back(std::vector<uint32_t>(hits.begin() + off, hits.begin() + off + width));
+        const auto summary = hf::nemochonk::w132a::summarize(hits);
+        res.set_content(safe_json_dump(nlohmann::json{
+            {"enabled", engine_.expert_hits_enabled()}, {"total_layers", cfg.num_moe_layers},
+            {"experts_per_layer", width}, {"total_hits", summary.total_hits},
+            {"zero_hit_experts", summary.zero_hit_experts}, {"le25_hit_experts", summary.le25_hit_experts},
+            {"counts", std::move(counts)}}), "application/json");
     });
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {

@@ -16,6 +16,7 @@
 #include "nemochonk_quant.cuh"
 #include "nemochonk_q4_trunk.cuh"
 #include "nemochonk_runtime_lora.cuh"
+#include "nemochonk_w132_a_per_row_lora.hpp"
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_lora_zero_qkv_hotswap.hpp"
@@ -1813,6 +1814,26 @@ public:
         int32_t* out_tokens,
         bool return_logits = false);
     int batch_mtp_max_k() const noexcept { return batch_mtp_max_k_; }
+    int b4_splice_budget(int B) const noexcept {
+        int rows = std::min({MAX_BATCH_SPEC_M, batch_mtp_max_spec_m_, verify_buf_rows_, max_chunk_});
+        if (v4_loop_enabled_) rows = std::min(rows, v4_scratch_rows_);
+        return std::min({12, rows - B, batch_gdp_delta_max_drafts_});
+    }
+    // Hetero verify has shared_prefix_len=0. Reserve the pending row too.
+    int b4_splice_limit(int slot, int msuf, bool guarded) const noexcept {
+        if (msuf < 0 || slot < 0 || slot >= max_batch_slots_ ||
+            (guarded && (!d_batch_slot_stop_toks_ || !h_batch_slot_stop_toks_)) ||
+            !d_mtp_kv_cache_ || !d_mtp_idx_k_cache_ ||
+            (batch_mtp_isolated_ && batch_mtp_slots_.slot(slot).eos_finished)) return 0;
+        const int cap = std::min(batch_mtp_max_k_, ragged_k4_ ? 4 : 3);
+        if (batch_mtp_slot_ring_active()) return cap;
+        const int rows = batch_mtp_isolated_ ? batch_mtp_slots_.mtp_slice_cap()
+                                            : std::min(mtp_kv_cap_, mtp_idx_cap_) / max_batch_slots_;
+        return std::min(cap, rows - msuf - 1);
+    }
+    void clear_spliced_draft_prob(int slot) noexcept {
+        last_batch_draft_prob_valid_[slot] = false;
+    }
     bool batch_mtp_isolated() const noexcept { return batch_mtp_isolated_; }
     const batch_mtp_iso::BatchMtpSlotStateManager& batch_mtp_slots() const noexcept { return batch_mtp_slots_; }
     BatchMtpDraftResult draft_mtp_batch(
@@ -2076,6 +2097,16 @@ public:
     // Wave-110 C: per-step resident-LoRA selection for mixed :answer B=4 cohorts.
     // runtime_lora_index_of("") == 0 (Base); unknown names -> -1.
     int runtime_lora_index_of(const std::string& name) const;
+    bool per_row_lora_enabled() const noexcept { return per_row_enabled_; }
+    bool row_lora_compatible(int id) const noexcept {
+        return id == 0 || (id > 0 && size_t(id) < row_ranks_.size() && row_ranks_[id] != 0);
+    }
+    bool begin_row_lora(const int* slots, const int* ids, int count, int unparked);
+    void end_row_lora() noexcept { per_row_active_ = false; }
+    uint64_t mixed_lora_steps() const noexcept { return mixed_steps_.load(std::memory_order_relaxed); }
+    uint64_t unparked_lora_slots() const noexcept { return unparked_slots_.load(std::memory_order_relaxed); }
+    bool expert_hits_enabled() const noexcept { return d_expert_hit_counts_ != nullptr; }
+    std::vector<uint32_t> expert_hits() const;
     bool runtime_lora_hot_resident(const std::string& name) const;
     // True when rows of a slot using `name` would carry LoRA at `phase` (0/1/2).
     bool runtime_lora_phase_applies(const std::string& name, int phase) const noexcept;
@@ -3538,6 +3569,8 @@ private:
         uint64_t row_seeds[MAX_BATCH_SPEC_M];
         uint8_t  lora_phase[MAX_BATCH_SPEC_M];     // per-row LoRA phase (0=Prompt, 1=Think, 2=Answer)
         float    decensor_mode_s[MAX_BATCH_SPEC_M]; // per-row effective decensor mode strength (W83-T1)
+        // Host-resolved row descriptors use the existing 128 B of packet tail padding.
+        const RuntimeLoRASlotDesc* row_tables[MAX_BATCH_SPEC_M];
     };
     static_assert(sizeof(BatchDecodePacket) == 1280u,
                   "BatchDecodePacket must stay 1280 B (fits NefonAqlBridgePage::batch_pkt_h2d[1536])");
@@ -3853,6 +3886,7 @@ private:
     }
     inline bool slot2_slot_active(int slot) const noexcept {
         if (in_v4_micro_m2_ || !has_runtime_lora_ || !lora_batch_active_ || slot < 0) return false;
+        if (per_row_active_) return size_t(slot) < row_targets_.size() && row_targets_[slot];
         if (active_runtime_lora_idx_ <= 0 ||
             static_cast<size_t>(active_runtime_lora_idx_) >= host_lora_slot_tables_.size()) {
             return false;
@@ -3863,6 +3897,7 @@ private:
         return desc.rank > 0 && desc.scale != 0.0f;
     }
     inline bool runtime_lora_effective_active() const noexcept {
+        if (per_row_active_ && !in_v4_micro_m2_) return true;
         return RuntimeLoRAState{
             has_runtime_lora_, active_runtime_lora_idx_, has_slot0_ && slot0_alpha_ > 0.0f, has_slot1_}
             .is_effective_for_batch(lora_batch_active_, in_v4_micro_m2_);
@@ -3870,7 +3905,8 @@ private:
     inline int current_lora_graph_variant() const noexcept {
         const int s0 = (has_slot0_ && slot0_alpha_ > 0.0f) ? 1 : 0;
         const int s1 = has_slot1_ ? 2 : 0;
-        const int s2 = (has_runtime_lora_ && lora_batch_active_ && active_runtime_lora_idx_ > 0)
+        // Task variants start at 8. Reserve bit 2 alone for the resident target union.
+        const int s2 = per_row_active_ ? 4 : (has_runtime_lora_ && lora_batch_active_ && active_runtime_lora_idx_ > 0)
             ? ((1 + active_runtime_lora_idx_) << 2)
             : 0;
         const int v4 = v4_loop_enabled_
@@ -3895,6 +3931,12 @@ private:
             return;
         }
         const bool any_i8 = (s0 && slot0_i8_active_) || (s1 && slot1_i8_active_);
+        if (s2 && per_row_active_ && !any_i8) {
+            launch_nemochonk_row_lora(s0 ? d_slot0_slots_ : nullptr, s1 ? d_slot1_slots_ : nullptr,
+                d_batch_pkt_->row_tables, slot, x, y, M, in_dim, out_dim, d_lora_tmp_, runtime_lora_max_rank_,
+                stream_, y_stride, active_lora_row_think_flags_);
+            return;
+        }
         // Block-1B fast path: single-launch fused A+B (304 -> 152 for 1 slot, 912 -> 152 for 3 slots).
         if (!any_i8 &&
             lora_single_pass_enabled() &&
@@ -3955,6 +3997,11 @@ private:
             }
         }
         if (s2) {
+            if (per_row_active_) {
+                launch_nemochonk_row_lora(nullptr, nullptr, d_batch_pkt_->row_tables, slot, x, y,
+                    M, in_dim, out_dim, d_lora_tmp_, runtime_lora_max_rank_, stream_, y_stride, active_lora_row_think_flags_);
+                return;
+            }
             if (d_slot2_active_table_ptr_ != nullptr) {
                 launch_nemochonk_runtime_lora_add_indirect(
                     d_slot2_active_table_ptr_, slot, x, y, M, in_dim, out_dim,
@@ -3985,6 +4032,12 @@ private:
             return;
         }
         const bool any_i8 = (s0 && slot0_i8_active_) || (s1 && slot1_i8_active_);
+        if (s2 && per_row_active_ && !any_i8) {
+            launch_nemochonk_row_lora(s0 ? d_slot0_slots_ : nullptr, s1 ? d_slot1_slots_ : nullptr,
+                d_batch_pkt_->row_tables, slot, x, y, M, in_dim, out_dim, tmp, runtime_lora_max_rank_,
+                s, y_stride, active_lora_row_think_flags_);
+            return;
+        }
         if (!any_i8 &&
             lora_single_pass_enabled() &&
             lora_coalesced_mtiled_enabled() &&
@@ -4044,6 +4097,11 @@ private:
             }
         }
         if (s2) {
+            if (per_row_active_) {
+                launch_nemochonk_row_lora(nullptr, nullptr, d_batch_pkt_->row_tables, slot, x, y,
+                    M, in_dim, out_dim, tmp, runtime_lora_max_rank_, s, y_stride, active_lora_row_think_flags_);
+                return;
+            }
             if (d_slot2_active_table_ptr_ != nullptr) {
                 launch_nemochonk_runtime_lora_add_indirect(
                     d_slot2_active_table_ptr_, slot, x, y, M, in_dim, out_dim,
@@ -4067,7 +4125,7 @@ private:
         const bool s1 = slot1_slot_active(slot);
         const bool s2 = slot2_slot_active(slot);
         const bool any_i8 = (s0 && slot0_i8_active_) || (s1 && slot1_i8_active_);
-        if (!any_i8 && (s0 || s1 || s2) &&
+        if (!(s2 && per_row_active_) && !any_i8 && (s0 || s1 || s2) &&
             lora_fused_clamped_relu2_enabled() &&
             lora_coalesced_mtiled_enabled() &&
             (!s2 || d_slot2_active_table_ptr_ != nullptr))
@@ -4111,7 +4169,7 @@ private:
         const bool any_s2 = q_s2 || k_s2 || v_s2;
         const bool any_i8 = (any_s0 && slot0_i8_active_) || (any_s1 && slot1_i8_active_);
         // Block-1B horizontal shared-x {wq, wk, wv} fusion (152 -> 136 nodes across 8 DSA groups).
-        if (!any_i8 &&
+        if (!(any_s2 && per_row_active_) && !any_i8 &&
             active_targets >= 2 &&
             lora_single_pass_enabled() &&
             lora_coalesced_mtiled_enabled() &&
@@ -4133,7 +4191,7 @@ private:
             return;
         }
         // Block-1C (W3A-1): 2-stage horizontal {wq, wk, wv} + vertical 3-slot fusion (default 1).
-        if (!any_i8 &&
+        if (!(any_s2 && per_row_active_) && !any_i8 &&
             active_targets >= 2 &&
             lora_qkv_2stage_enabled() &&
             lora_coalesced_mtiled_enabled() &&
@@ -4627,6 +4685,17 @@ private:
     std::unique_ptr<SwiftLoRAStack> active_lora_stack_;
     bool has_lora_ = false;
     static constexpr int kLoraThinkRingSlots = 8;
+    bool per_row_enabled_ = false, per_row_active_ = false;
+    std::atomic<uint64_t> mixed_steps_{0}, unparked_slots_{0};
+    std::vector<uint8_t> row_ranks_, row_targets_;
+    w132a::RuntimeLoRASlotDesc slot_loras_[MAX_BATCH_SLOTS]{};
+    void set_row_table(int row, int slot, uint8_t phase) {
+        const auto desc = slot_loras_[slot];
+        const auto gate = desc.lora_idx ? uint32_t(runtime_lora_phase_gates_[desc.lora_idx - 1]) : 0u;
+        h_batch_pkt_->row_tables[row] = w132a::resolve_row(desc, phase, gate, d_slot2_tables_.data());
+    }
+    uint32_t* d_expert_hit_counts_ = nullptr;
+    void count_experts(int layer, const int32_t* ids, int n) const;
     bool has_runtime_lora_ = false;
     std::vector<std::string> runtime_lora_names_;
     std::vector<float> runtime_lora_scales_;                  // [0] = 0.0f, [1..N] = user scale

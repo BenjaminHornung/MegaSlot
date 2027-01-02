@@ -104,6 +104,11 @@ struct TurboMockBackend {
     bool has_active_runtime_lora() const noexcept { return active_lora; }
     void set_lora_expect_think(bool) noexcept {}
     int batch_mtp_max_k() const noexcept { return cfg_bmtp_max_k; }
+    TurboMockBackend& splice_engine() noexcept { return *this; }
+    int b4_splice_limit(int, int, bool) const noexcept { return cfg_bmtp_max_k; }
+    int b4_splice_budget(int) const noexcept { return 12; }
+    bool b4_specdepth_enabled() const noexcept { return false; }
+    void clear_spliced_draft_prob(int) noexcept {}
 
     void get_greedy_bans(int32_t& a, int32_t& b) const noexcept {
         std::lock_guard<std::mutex> lk(mtx);
@@ -550,10 +555,10 @@ void test_hetero_runner_uniform_nowait_transition() {
     check(be.mtp_kv_mismatch_count == 0, "0 MTP/KV mismatches across forced [/THINK] close");
 }
 
-void test_hetero_runner_b4_batch_mtp_and_isolation() {
+void test_hetero_runner_b4_batch_mtp_and_isolation(bool repeat = false) {
     using Runner = hf::nemochonk::HeteroStreamBatchRunner<TurboMockBackend>;
     TurboMockBackend be;
-    be.cfg_bmtp_max_k = 3;
+    be.cfg_bmtp_max_k = repeat ? 4 : 3;
     be.loaded_lora = true;  // loaded but INACTIVE!
     be.active_lora = false;
 
@@ -576,6 +581,10 @@ void test_hetero_runner_b4_batch_mtp_and_isolation() {
             Runner::Request req;
             req.rid = static_cast<uint64_t>(t + 1);
             req.prompt = {static_cast<int64_t>(t + 1), 10, 11, 12};
+            if (repeat) {
+                for (int j = 0; j < 10; ++j) req.prompt.push_back(100 + (t + 1) * 64 + j);
+                req.prompt.insert(req.prompt.end(), {t + 1, 10, 11, 12});
+            }
             req.params.max_tokens = 20;
             req.params.temperature = (t == 0 || t == 3) ? 0.0f : 0.6f; // mixed T=0.6/T=0.0
             req.params.min_p = 0.01f;
@@ -618,6 +627,19 @@ void test_hetero_runner_b4_batch_mtp_and_isolation() {
     runner.stop();
 
     check(be.bmtp_calls > 0 && be.verify_calls > 0, "HeteroStreamBatchRunner executed Batch-MTP");
+    if (repeat) {
+        const bool on = hf::nemochonk::b4_splice::enabled();
+        check((be.bmtp_calls < be.verify_calls) == on, "all-hit skip and subsequent MTP fallback");
+        check((hf::nemochonk::b4_splice::skipped.load() > 0) == on, "skip telemetry");
+        check((hf::nemochonk::b4_splice::accepted.load() > 0) == on, "accept telemetry");
+        for (int t = 0; t < 4; ++t) {
+            check(collected[t].size() == 20, "complete stream including K4 bonus");
+            for (size_t j = 0; j < collected[t].size(); ++j) {
+                const int64_t expected = t == 2 && j == 3 ? kTokToolCalls : 100 + (t + 1) * 64 + int(j);
+                check(collected[t][j] == expected, "exact target stream across step boundaries");
+            }
+        }
+    }
     check(be.max_b_seen >= 2, "concurrent batching achieved B>=2");
     check(!be.allow_non_canonical_seen, "all calls used canonical ascending slot_ids");
     check(be.dice_prep_calls > 0 && be.dice_seed_mismatch_count == 0,
@@ -719,7 +741,12 @@ void test_hetero_runner_all_greedy_and_penalty_fallback() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        check(hf::nemochonk::b4_splice::enabled() == (std::string_view(argv[1]) == "on"), "splice flag");
+        test_hetero_runner_b4_batch_mtp_and_isolation(true);
+        return g_fails == 0 ? 0 : 1;
+    }
     test_registry_and_admission();
     test_planning_and_graph_gates();
     test_hetero_runner_b4_batch_mtp_and_isolation();

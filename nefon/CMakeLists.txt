@@ -3164,6 +3164,36 @@ if(BUILD_TESTING)
         target_link_options(test_w130_d_vram_idx_split_tail_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w130_d_vram_idx_split_tail_cpu COMMAND test_w130_d_vram_idx_split_tail_cpu)
 
+        add_executable(test_w132_a_per_row_lora_and_hits_cpu tests/test_w132_a_per_row_lora_and_hits_cpu.cpp)
+        target_include_directories(test_w132_a_per_row_lora_and_hits_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w132_a_per_row_lora_and_hits_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w132_a_per_row_lora_and_hits_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w132_a_per_row_lora_and_hits_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w132_a_per_row_lora_and_hits_cpu COMMAND test_w132_a_per_row_lora_and_hits_cpu)
+
+        add_executable(test_w132_b_b4_specsplice_k4_cpu tests/test_w132_b_b4_specsplice_k4_cpu.cpp)
+        target_include_directories(test_w132_b_b4_specsplice_k4_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        if(NEFON_USE_HIP)
+            target_include_directories(test_w132_b_b4_specsplice_k4_cpu BEFORE PRIVATE ${NEFON_HIP_COMPAT_DIR})
+            target_compile_definitions(test_w132_b_b4_specsplice_k4_cpu PRIVATE NEFON_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+            target_link_libraries(test_w132_b_b4_specsplice_k4_cpu PRIVATE hip::host Threads::Threads)
+        else()
+            target_link_libraries(test_w132_b_b4_specsplice_k4_cpu PRIVATE CUDA::cudart Threads::Threads)
+        endif()
+        target_compile_features(test_w132_b_b4_specsplice_k4_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w132_b_b4_specsplice_k4_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w132_b_b4_specsplice_k4_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w132_b_b4_specsplice_k4_cpu COMMAND test_w132_b_b4_specsplice_k4_cpu)
+        add_test(NAME test_w132_b_runner_off COMMAND test_w86_b4_batch_turbo_cpu off)
+        set_tests_properties(test_w132_b_runner_off PROPERTIES ENVIRONMENT "NEFON_B4_SPECSPLICE_K4=0")
+        add_test(NAME test_w132_b_runner_on COMMAND test_w86_b4_batch_turbo_cpu on)
+        set_tests_properties(test_w132_b_runner_on PROPERTIES ENVIRONMENT "NEFON_B4_SPECSPLICE_K4=1")
+
         add_executable(test_w131_b_graphcap_solo_starvation_cpu
             tests/test_w131_b_graphcap_solo_starvation_cpu.cpp)
         target_include_directories(test_w131_b_graphcap_solo_starvation_cpu PRIVATE

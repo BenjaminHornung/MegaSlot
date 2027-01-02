@@ -6436,6 +6436,14 @@ void NemoChonkEngine::release() {
     block3_state_ = {};
     erase_pb64_log_state(this);
     if (h_batch_pkt_)     { (void)cudaFreeHost(h_batch_pkt_); h_batch_pkt_ = nullptr; }
+    if (d_expert_hit_counts_) {
+        (void)cudaFree(d_expert_hit_counts_);
+        d_expert_hit_counts_ = nullptr;
+    }
+    per_row_enabled_ = per_row_active_ = false;
+    row_ranks_.clear();
+    row_targets_.clear();
+    mixed_steps_ = unparked_slots_ = 0;
     if (d_batch_pkt_)     { if (!ptr_in_aql_bridge(d_batch_pkt_)) (void)cudaFree(d_batch_pkt_); d_batch_pkt_ = nullptr; }
     if (d_b4_hard_rows_) { (void)cudaFree(d_b4_hard_rows_); d_b4_hard_rows_ = nullptr; }
     if (d_mtp_dig_batch_pos_) { (void)cudaFree(d_mtp_dig_batch_pos_); d_mtp_dig_batch_pos_ = nullptr; }
@@ -7735,6 +7743,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     // Wire D: opt-in .mslot v3 3-LoRA fast boot (NEFON_MSLOT_V3_LORA=1, default 0)
     // Evaluated BEFORE GATE 1 so --lora-slot0/--lora-slot1 can hit .mslot v3 (W19-R3 F0).
     // An active M654 head lives outside arena_ and is part of the fingerprint, so it does not bypass .mslot.
+    per_row_enabled_ = resolve_bool_env("NEFON_B4_PER_ROW_TASK_LORA", false);
     mslot_v3_lora_ = resolve_bool_env("NEFON_MSLOT_V3_LORA", false);
     lora_answer_skip_tool_calls_ = resolve_bool_env("NEFON_LORA_ANSWER_SKIP_TOOL_CALLS", true);
     if (!mslot_v3_lora_ && (!opt_.lora_slot0_spec.empty() || !opt_.lora_slot1_spec.empty())) {
@@ -8589,6 +8598,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
 #endif
     }
 
+    // Serialized tables lack the host factors required for per-adapter certification.
+    if (per_row_enabled_ && !opt_.runtime_lora_spec.empty()) raw_mslot_cache.clear();
     if (!raw_mslot_cache.empty() && !mslot_v3_lora_ &&
         (!opt_.lora_slot0_spec.empty() || !opt_.lora_slot1_spec.empty() || !opt_.runtime_lora_spec.empty())) {
         std::fprintf(stderr,
@@ -9961,6 +9972,12 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     gdp_ring_slots_ = opt_.enable_spec_verify
         ? ((gdp_deltalog_active_) ? 1 : (gdp_wy_single ? kGdpWyShadowSlots : orig_spec_ring_slots))
         : 1;
+    if (resolve_bool_env("NEFON_EXPERT_HIT_COUNTERS", false) &&
+        cfg_.num_moe_layers > 0 && cfg_.max_moe_num_experts() > 0) {
+        const size_t bytes = size_t(cfg_.num_moe_layers) * cfg_.max_moe_num_experts() * sizeof(uint32_t);
+        HF_CUDA_CHECK(cudaMalloc(&d_expert_hit_counts_, bytes));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_expert_hit_counts_, 0, bytes, stream_));
+    }
     if (max_batch_slots_ > 1) {
         gdp_ring_slots_ = std::max(gdp_ring_slots_, max_batch_slots_);
         HF_CUDA_CHECK(cudaHostAlloc(&h_batch_pkt_, sizeof(BatchDecodePacket), cudaHostAllocDefault));
@@ -13047,7 +13064,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
             loaded.reserve(rt_specs.size());
             std::vector<size_t> s2_weight_bytes;
             s2_weight_bytes.reserve(rt_specs.size());
-            if (zero_qkv_policy_.enabled) {
+            if (zero_qkv_policy_.enabled || per_row_enabled_) {
                 runtime_lora_zero_qkv_certs_.push_back(
                     zero_qkv::make_base_zero_qkv_cert(
                         /*v4_depth=*/1, zero_qkv_policy_.born_scale_w_s,
@@ -13057,7 +13074,7 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 LoadedRtAdapter la;
                 la.spec = sp;
                 la.adapter.load(sp.dir, cfg_, sp.scale, /*allow_gdp=*/true);
-                if (zero_qkv_policy_.enabled) {
+                if (zero_qkv_policy_.enabled || per_row_enabled_) {
                     runtime_lora_zero_qkv_certs_.push_back(
                         zero_qkv::certify_swift_lora_adapter(
                             la.adapter, /*v4_depth=*/1,
@@ -13792,6 +13809,26 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                         }
                     }
                     lora_hotpool_used_bytes_ = hp.used_bytes;
+                    if (per_row_enabled_ && lora_coalesced_mtiled_enabled()) {
+                        row_ranks_.assign(loaded.size() + 1, 0);
+                        row_targets_.assign(num_slots, 0);
+                        for (size_t idx = 1; idx <= loaded.size(); ++idx) {
+                            const auto& cert = runtime_lora_zero_qkv_certs_[idx];
+                            const int rank = loaded[idx - 1].adapter.r;
+                            const auto& targets = loaded[idx - 1].adapter.targets();
+                            if (std::any_of(targets.begin(), targets.end(), [](const auto& target) {
+                                    return zero_qkv::is_qkv_leak_module_name(target.mistral_weight_name);
+                                })) continue;
+                            if (!w132a::compatible(slot2_resident_[idx] && d_slot2_tables_[idx],
+                                    cert.certified && cert.qkv_scan_complete && cert.modules_scanned,
+                                    cert.qkv_leak_count, std::max(1.0, cert.born_scale_w_s) * cert.max_norm,
+                                    hp.used_bytes, int(idx), rank)) continue;
+                            row_ranks_[idx] = uint8_t(rank);
+                            // Stable launch set for every permutation, including graph replay.
+                            for (int j = 0; j < num_slots; ++j)
+                                row_targets_[j] |= host_lora_slot_tables_[idx][j].rank > 0;
+                        }
+                    }
                     has_runtime_lora_ = true;
                     std::fprintf(stderr,
                         "[lora-hotpool] %d Slot-2 adapters resident (%.1f/%zu MiB VRAM, 0 us swap)\n",
@@ -18952,6 +18989,44 @@ int NemoChonkEngine::runtime_lora_index_of(const std::string& name) const {
     return (it == runtime_lora_index_.end()) ? -1 : it->second;
 }
 
+bool NemoChonkEngine::begin_row_lora(const int* slots, const int* ids, int count, int unparked) {
+    if (!per_row_enabled_ || count < 2 || count > 4 || !d_lora_row_think_flags_ ||
+        !h_lora_row_think_flags_ || row_ranks_.empty()) return false;
+    w132a::RuntimeLoRASlotDesc rows[4]{};
+    for (int b = 0; b < count; ++b) {
+        const int id = ids[b];
+        if (slots[b] < 0 || slots[b] >= max_batch_slots_ || !row_lora_compatible(id)) return false;
+        rows[b] = {uint8_t(id), row_ranks_[id], uint8_t(id != 0), 0};
+    }
+    if (!w132a::can_unpark(per_row_enabled_, {rows, size_t(count)})) return false;
+    for (int b = 0; b < count; ++b) slot_loras_[slots[b]] = rows[b];
+    per_row_active_ = true;
+    mixed_steps_.fetch_add(1, std::memory_order_relaxed);
+    unparked_slots_.fetch_add(unparked, std::memory_order_relaxed);
+    return true;
+}
+
+__global__ void w132_expert_hits_kernel(const int32_t* ids, int n, int experts, uint32_t* counts) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && uint32_t(ids[i]) < uint32_t(experts)) atomicAdd(counts + ids[i], 1u);
+}
+
+void NemoChonkEngine::count_experts(int layer, const int32_t* ids, int n) const {
+    if (layer < 0 || layer >= cfg_.num_moe_layers || n <= 0) return;
+    const int width = cfg_.max_moe_num_experts();
+    w132_expert_hits_kernel<<<(n + 127) / 128, 128, 0, stream_>>>(
+        ids, n, width, d_expert_hit_counts_ + size_t(layer) * width);
+}
+
+std::vector<uint32_t> NemoChonkEngine::expert_hits() const {
+    if (!d_expert_hit_counts_) return {};
+    std::vector<uint32_t> out(size_t(cfg_.num_moe_layers) * cfg_.max_moe_num_experts());
+    HF_CUDA_CHECK(cudaMemcpyAsync(out.data(), d_expert_hit_counts_, out.size() * sizeof(uint32_t),
+                                  cudaMemcpyDeviceToHost, stream_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return out;
+}
+
 bool NemoChonkEngine::runtime_lora_hot_resident(const std::string& name) const {
     if (name.empty()) return true; // Base never uploads weights
     std::lock_guard<std::mutex> lk(active_lora_mtx_);
@@ -21076,7 +21151,7 @@ void NemoChonkEngine::forward_batch_decode(
         active_decensor_row_mode_s_ = nullptr;
         active_decensor_row_mode_stride_ = 0;
     }
-    if (has_effective_runtime_lora() && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
+    if ((per_row_active_ || has_effective_runtime_lora()) && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
         uint8_t* h_dst = h_batch_pkt_->lora_phase;
         const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
         uint8_t batch_mask = 0u;
@@ -21099,12 +21174,12 @@ void NemoChonkEngine::forward_batch_decode(
             }
             batch_slot_phase_[slot] = ph;
             h_dst[b] = ph;
+            if (per_row_active_) set_row_table(b, slot, ph);
             batch_mask |= static_cast<uint8_t>(1u << (ph <= 2u ? ph : 2u));
         }
         lora_batch_phase_mask_ = batch_mask;
-        lora_batch_active_ =
-            (active_runtime_lora_idx_ != 0) &&
-            ((batch_mask & lora_phase_gate_bitmask(active_runtime_lora_phase_gate_)) != 0u);
+        lora_batch_active_ = per_row_active_ || ((active_runtime_lora_idx_ != 0) &&
+            ((batch_mask & lora_phase_gate_bitmask(active_runtime_lora_phase_gate_)) != 0u));
         active_lora_row_think_flags_ = d_batch_pkt_->lora_phase;
         active_lora_row_phase_host_ = h_dst;
     } else {
@@ -21330,7 +21405,7 @@ void NemoChonkEngine::forward_batch_decode(
         w123_ext.active_len_bucket = hf::nemochonk::w123::b4_active_len_bucket_for_tier(
             max_row_len, w49a_spilled_batch_ok, b4_spill_graph_churn_fix_);
         w123_ext.active_slot_mask = hf::nemochonk::w123::b4_active_slot_mask(h_batch_pkt_->gdp_slots, B);
-        w123_ext.adapter_hash = hf::nemochonk::w123::b4_adapter_hash(
+        w123_ext.adapter_hash = per_row_active_ ? 0 : hf::nemochonk::w123::b4_adapter_hash(
             active_runtime_lora_name(), static_cast<int>(active_runtime_lora_phase_gate()));
         w123_ext.v4_base = !step_v4_active;
         w123_ext.gdp_commit = false;  // ordinary decode captures no GDP delta-log commit
@@ -38326,6 +38401,7 @@ void NemoChonkEngine::b4_setup_ctrl_region(size_t idx_score_bytes, bool idx_scor
     add_row_array(static_cast<int32_t>(offsetof(PK, row_seeds)), static_cast<int32_t>(sizeof(uint64_t)));
     add_row_array(static_cast<int32_t>(offsetof(PK, lora_phase)), static_cast<int32_t>(sizeof(uint8_t)));
     add_row_array(static_cast<int32_t>(offsetof(PK, decensor_mode_s)), static_cast<int32_t>(sizeof(float)));
+    if (per_row_enabled_) add_row_array(offsetof(PK, row_tables), sizeof(void*));
     lay.slot_row_off_off = static_cast<int32_t>(offsetof(PK, row_off));
     lay.pkt_bytes = static_cast<int32_t>(sizeof(PK));
     lay.max_slots = MAX_BATCH_SLOTS;
@@ -39109,7 +39185,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         active_decensor_row_mode_stride_ = 0;
     }
 
-    if (has_effective_runtime_lora() && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
+    if ((per_row_active_ || has_effective_runtime_lora()) && d_lora_row_think_flags_ && h_lora_row_think_flags_) {
         const bool has_chat_markers = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
         uint8_t batch_mask = 0u;
         for (int b = 0; b < B; ++b) {
@@ -39132,14 +39208,14 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
                     }
                 }
                 h_batch_pkt_->lora_phase[r] = ph;
+                if (per_row_active_) set_row_table(r, slot, ph);
                 row_phase_post[r] = ph;
                 batch_mask |= static_cast<uint8_t>(1u << (ph <= 2u ? ph : 2u));
             }
         }
         lora_batch_phase_mask_ = batch_mask;
-        lora_batch_active_ =
-            (active_runtime_lora_idx_ != 0) &&
-            ((batch_mask & lora_phase_gate_bitmask(active_runtime_lora_phase_gate_)) != 0u);
+        lora_batch_active_ = per_row_active_ || ((active_runtime_lora_idx_ != 0) &&
+            ((batch_mask & lora_phase_gate_bitmask(active_runtime_lora_phase_gate_)) != 0u));
         active_lora_row_think_flags_ = d_batch_pkt_->lora_phase;
         active_lora_row_phase_host_ = h_batch_pkt_->lora_phase;
     } else {
@@ -39971,7 +40047,7 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         key.w123.active_len_bucket = hf::nemochonk::w123::b4_active_len_bucket_for_tier(
             max_row_len, w49a_spilled_batch_ok, b4_spill_graph_churn_fix_);
         key.w123.active_slot_mask = hf::nemochonk::w123::b4_active_slot_mask(h_batch_pkt_->gdp_slots, M);
-        key.w123.adapter_hash = hf::nemochonk::w123::b4_adapter_hash(
+        key.w123.adapter_hash = per_row_active_ ? 0 : hf::nemochonk::w123::b4_adapter_hash(
             active_runtime_lora_name(), static_cast<int>(active_runtime_lora_phase_gate()));
         key.w123.v4_base = !step_v4_active;
         key.w123.gdp_commit = commit_gdp;
@@ -40548,6 +40624,7 @@ bool NemoChonkEngine::try_lora_relu2_wht_w2(
     const bool s0 = slot0_slot_active(slot_w1);
     const bool s1 = slot1_slot_active(slot_w1);
     const bool s2 = slot2_slot_active(slot_w1);
+    if (s2 && per_row_active_) return false;
     const bool i8_s1_only = s1 && slot1_i8_active_ && !s0 && !s2 && (d_slot1_i8_slots_ != nullptr);
     const bool i8_s0_only = s0 && slot0_i8_active_ && !s1 && !s2 && (d_slot0_i8_slots_ != nullptr);
     const bool i8_dual = s0 && s1 && !s2 && slot0_i8_active_ && slot1_i8_active_ &&
@@ -41810,7 +41887,7 @@ void NemoChonkEngine::run_mixer(
                 any_s2 = any_s2 || s2;
                 if (s0 || s1 || s2) ++act_cnt;
             }
-            if (!slot0_i8_active_ && !slot1_i8_active_ && act_cnt >= 2 && (!any_s2 || d_slot2_active_table_ptr_ != nullptr)) {
+            if (!slot0_i8_active_ && !slot1_i8_active_ && act_cnt >= 2 && (!any_s2 || (!per_row_active_ && d_slot2_active_table_ptr_ != nullptr))) {
                 const size_t avail_sc = kv_prefetch_active_
                     ? kv_prefetch_safe_bottom_
                     : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
@@ -42844,7 +42921,7 @@ void NemoChonkEngine::run_mixer(
             any_s2 = any_s2 || s2;
             if (s0 || s1 || s2) ++act_cnt;
         }
-        if (act_cnt >= 2 && !slot0_i8_active_ && !slot1_i8_active_ && (!any_s2 || d_slot2_active_table_ptr_ != nullptr)) {
+        if (act_cnt >= 2 && !slot0_i8_active_ && !slot1_i8_active_ && (!any_s2 || (!per_row_active_ && d_slot2_active_table_ptr_ != nullptr))) {
             const size_t avail_sc = kv_prefetch_active_
                 ? kv_prefetch_safe_bottom_
                 : (scratch_bf16_elems_ * sizeof(__nv_bfloat16));
@@ -49490,6 +49567,7 @@ bool NemoChonkEngine::try_run_dsa_block_pro7_segmented_graphed(
                         router_logits_dst, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                         d_topk_ids_, d_topk_weights_, M, bw.num_experts, cfg_.moe_top_k, stream_,
                         nullptr, wss_phi_row_for_layer(spec.moe_ordinal));
+                    if (d_expert_hit_counts_) count_experts(spec.moe_ordinal, d_topk_ids_, M * cfg_.moe_top_k);
                     if ((psr_cap_ > 0 || psr_strict_zero_) &&
                         (moe_pool_.is_exl3_resident_only() || M == 1 || (save_spec_hist && M <= 8))) {
                         launch_nemochonk_psr_rerank(
@@ -50384,6 +50462,7 @@ void NemoChonkEngine::run_block_multi(
             size_t(mo_ov) < ev_moe_done_.size() &&
             (save_spec_hist || M == 1) && M >= 1 && M <= 8;
         const bool has_router_interceptors =
+            d_expert_hit_counts_ != nullptr ||
             (cg_ass_enable_ && active_cg_ass_verify_ && d_batch_pkt != nullptr && d_cg_ass_slot_active_ != nullptr) ||
             (eg_looper_enabled_ && M == 1 && d_batch_pkt == nullptr && b == (eg_looper::kLoopEndBlock - 1)) ||
             ((psr_cap_ > 0 || psr_strict_zero_) &&
@@ -50414,6 +50493,7 @@ void NemoChonkEngine::run_block_multi(
                 router_logits_dst, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                 d_topk_ids_, d_topk_weights_, M, bw.num_experts, cfg_.moe_top_k, stream_,
                 nullptr, wss_phi_row_for_layer(spec.moe_ordinal), router_root_mask);
+            if (d_expert_hit_counts_) count_experts(spec.moe_ordinal, d_topk_ids_, M * cfg_.moe_top_k);
             if (cg_ass_enable_ && active_cg_ass_verify_ && d_batch_pkt != nullptr && d_cg_ass_slot_active_ != nullptr) {
                 NemoChonkMoePool::apply_cg_ass_dead_lane_mask(
                     d_topk_ids_, d_topk_weights_, M, cfg_.moe_top_k, bw.num_experts, stream_,
@@ -50959,6 +51039,7 @@ void NemoChonkEngine::run_block_fastloop_m8(
             d_router_logits_, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, M8, bw.num_experts, cfg_.moe_top_k, stream_,
             nullptr, wss_phi_row_for_layer(spec.moe_ordinal));
+        if (d_expert_hit_counts_) count_experts(spec.moe_ordinal, d_topk_ids_, M8 * cfg_.moe_top_k);
         if (psr_cap_ > 0 || psr_strict_zero_) {
             // Same rows as the separate passes: r=2 reranks only when every expert must be resident.
             const int first = moe_pool_.is_exl3_resident_only() ? 0 : F;
@@ -53057,6 +53138,7 @@ void NemoChonkEngine::run_block_superbatch(
                     logits_all, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                     topk_ids_g, topk_w_g, rm_g, bw.num_experts, K, stream_,
                     nullptr, wss_phi_row_for_layer(spec.moe_ordinal));
+                if (d_expert_hit_counts_) count_experts(spec.moe_ordinal, topk_ids_g, rm_g * K);
                 if (prefill_wss_moe_k_ > 0 && prefill_prompt_len_for_pwss_ > 0) {
                     (void)hf::launch_w100_pwss_prefill_prune(
                         topk_ids_g, topk_w_g, wss_phi_row_for_layer(spec.moe_ordinal),
@@ -53182,6 +53264,7 @@ void NemoChonkEngine::run_block_superbatch(
                 router_logits, bw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
                 topk_ids_sl, topk_w_sl, rm, bw.num_experts, K, stream_,
                 nullptr, wss_phi_row_for_layer(spec.moe_ordinal));
+            if (d_expert_hit_counts_) count_experts(spec.moe_ordinal, topk_ids_sl, rm * K);
             if (prefill_wss_moe_k_ > 0 && prefill_prompt_len_for_pwss_ > 0) {
                 (void)hf::launch_w100_pwss_prefill_prune(
                     topk_ids_sl, topk_w_sl, wss_phi_row_for_layer(spec.moe_ordinal),
@@ -57017,6 +57100,7 @@ void NemoChonkEngine::forward_chunk(
             d_router_logits_, tbw.router_biases, cfg_.moe_bias_on_logits, cfg_.moe_routed_scale,
             d_topk_ids_, d_topk_weights_, 1, tbw.num_experts, cfg_.moe_top_k, stream_,
             nullptr, wss_phi_row_for_layer(tbw.spec.moe_ordinal));
+        if (d_expert_hit_counts_) count_experts(tbw.spec.moe_ordinal, d_topk_ids_, cfg_.moe_top_k);
         if (n48_router_trace_active()) {
             maybe_record_n48_router_logits(
                 d_router_logits_, 1, tbw.num_experts, tbw.spec.moe_ordinal, 1u, /*force_draft=*/false);

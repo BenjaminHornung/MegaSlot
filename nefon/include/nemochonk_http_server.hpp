@@ -9183,6 +9183,68 @@ inline bool parse_b4_allow_shared_lora_env(const char* raw = nullptr) noexcept {
     const char* v = raw ? raw : hf::env::get("NEFON_B4_ALLOW_SHARED_LORA");
     return batch_unlock::parse_bool_flag(v, false);
 }
+namespace b4_splice {
+inline bool enabled() noexcept {
+    static const bool on = batch_unlock::parse_bool_flag(hf::env::get("NEFON_B4_SPECSPLICE_K4"), false);
+    return on;
+}
+inline std::atomic<uint64_t> steps{}, slots{}, skipped{}, drafted{}, accepted{};
+
+struct History {
+    specsplice_k12::BoundedSuffixAnchorTable index;
+    std::vector<int64_t> ids;
+    History(const std::vector<int64_t>& prompt, int max_new) {
+        const size_t n = std::min<size_t>(16384, prompt.size());
+        ids.reserve(std::min<size_t>(192 * 1024, n + max_new));
+        ids.assign(prompt.end() - n, prompt.end());
+        index.sync(ids);
+    }
+    void append(int64_t tok) {
+        if (ids.size() == ids.capacity()) return;
+        ids.push_back(tok);
+        index.sync(ids);
+    }
+    template<class Stop>
+    int lookup(int limit, int64_t open, int64_t close, int64_t eos, Stop stop, int64_t* out) const {
+        // Fail closed on exceptionally long generations rather than querying a stale tail.
+        if (limit < 1 || ids.size() == ids.capacity()) return 0;
+        int32_t buf[4]{};
+        const int n = index.query_longest_continuation(ids.data(), ids.size(), 4, 6, std::min(limit, 4), buf);
+        const int k = apply_speculative_phase_barrier(buf, n, open, close, eos, stop);
+        if (k < 2) return 0;
+        std::copy_n(buf, k, out);
+        return k;
+    }
+};
+
+struct Round {
+    NemoChonkEngine::BatchMtpDraftResult suffix{};
+    bool skip = false;
+
+    template<class Draft>
+    NemoChonkEngine::BatchMtpDraftResult select(int B, int budget, bool keep_shape, Draft mtp) {
+        skip = !keep_shape && budget >= 2 * B;
+        for (int b = 0; b < B; ++b) skip = skip && suffix.draft_k[b] >= 2;
+        auto result = skip ? NemoChonkEngine::BatchMtpDraftResult{} : mtp();
+        // Reserve every fallback slot before spending any spare packed rows.
+        for (int b = 0; b < B; ++b) budget -= skip ? 2 : result.draft_k[b];
+        for (int b = 0; b < B; ++b) {
+            const int old = skip ? 2 : result.draft_k[b];
+            int& k = suffix.draft_k[b];
+            k = std::min(k, old + (keep_shape ? 0 : std::max(0, budget)));
+            if (k < 2 || (keep_shape && k != old) || budget < 0) {
+                k = 0;
+                continue;
+            }
+            budget += old - k;
+            result.draft_k[b] = k;
+            std::copy_n(suffix.draft_ids[b], k, result.draft_ids[b]);
+        }
+        return result;
+    }
+};
+} // namespace b4_splice
+
 namespace b4_studio_turbo {
 
 enum class B4BatchStepMode : uint8_t {
@@ -11000,6 +11062,7 @@ private:
         int lora_idx = 0;         // W110-C: engine runtime_lora_index_of(lora_adapter)
         bool bmtp_live = false;
         int64_t pending_input = 0;
+        std::unique_ptr<b4_splice::History> splice;
         int emitted = 0;
         int max_new = 0;
         bool greedy = true;
@@ -11533,6 +11596,8 @@ private:
                 pc.start_clock(job.req.persistent_has_start_time ? job.req.persistent_start_time : Clock::now());
             }
             s->req = std::move(job.req);
+            if (b4_splice::enabled() && opt_.b4_studio_turbo && backend_bmtp_max_k() >= 2)
+                s->splice = std::make_unique<b4_splice::History>(s->req.prompt, s->max_new);
             if (s->req.live_monitor && s->req.live_turn_seq > 0) {
                 s->req.live_monitor->assign_slot(s->req.live_turn_seq, slot, /*mark_prefill=*/false);
             }
@@ -12139,6 +12204,14 @@ private:
             }
             const auto choice = hf::nemochonk::w110c::choose_step_lora_adapter(
                 step.data(), static_cast<int>(dec.size()), park.data());
+            if constexpr (requires { backend_.begin_row_lora(dec.data(), dec.data(), 0, 0); }) {
+                if (dec.size() <= 4) {
+                    int ids[4]{};
+                    for (size_t b = 0; b < dec.size(); ++b) ids[b] = step[b].lora_idx;
+                    if (backend_.begin_row_lora(dec.data(), ids, int(dec.size()),
+                            int(std::count(park.begin(), park.end(), uint8_t{1})))) return dec;
+                }
+            }
             // Adapter to activate: the kept applying slot's cassette, else Base.
             std::string chosen;
             if (choice.distinct > 0) {
@@ -12263,6 +12336,7 @@ private:
 
     bool push_or_queue_slot_token(int slot, ActiveSlot& s, int64_t tok,
                                   std::shared_ptr<const TokenLogprobEntry> lp = {}) {
+        if (s.splice) s.splice->append(tok);
         const int queued_now = static_cast<int>(s.pending_out_q.size()) + (s.has_deferred ? 1 : 0);
         const bool fin_after = (s.emitted + queued_now + 1 >= s.max_new);
         if (s.pending_out_q.empty() && !s.has_deferred && s.mailbox->try_push(tok, lp)) {
@@ -12689,6 +12763,12 @@ private:
 
         // W110-C: per-step resident-LoRA selection for mixed :answer cohorts (may park slots
         // whose rows would receive a foreign adapter for this tick).
+        struct RowLoraScope {
+            Backend& backend;
+            ~RowLoraScope() {
+                if constexpr (requires { backend.end_row_lora(); }) backend.end_row_lora();
+            }
+        } row_scope{backend_};
         dec = apply_step_lora_policy(dec);
         if (dec.empty()) return false;
 
@@ -12871,22 +12951,46 @@ private:
                 const auto step_t0 = Clock::now();
                 NemoChonkEngine::BatchMtpDraftResult draft_res{};
                 NemoChonkEngine::BatchMtpVerifyResult v_res{};
+                b4_splice::Round splice;
                 try {
-                    draft_res = backend_.draft_mtp_batch(
-                        slot_ids.data(), step_toks.data(), mtp_suffix_lens.data(),
-                        /*shared_prefix_len=*/0, B, bmtp_k, slot_max_k.data());
+                    auto guard_close = [&](const ActiveSlot& s) {
+                        const bool persistent = s.persistent_enabled && s.bmtp_live && slot_bmtp_allowed(s) &&
+                            !s.persistent_ctrl.disabled_for_turn &&
+                            s.persistent_ctrl.active() && s.think_close_id >= 0;
+                        return persistent || (opt_.empty_eos_guard && s.req.has_tools &&
+                            s.in_think && !s.answer_started && !s.grammar_hooks.active());
+                    };
+                    auto mtp = [&] {
+                        return backend_.draft_mtp_batch(
+                            slot_ids.data(), step_toks.data(), mtp_suffix_lens.data(),
+                            /*shared_prefix_len=*/0, B, bmtp_k, slot_max_k.data());
+                    };
+                    if constexpr (requires { backend_.splice_engine(); }) {
+                        if (b4_splice::enabled() && B <= 4) {
+                            auto& eng = backend_.splice_engine();
+                            for (int b = 0; b < B; ++b) {
+                                const auto& s = *active_[dec[b]];
+                                if (!s.splice || !s.force_toks.empty() || slot_max_k[b] < 1) continue;
+                                const int limit = std::min(slot_max_k[b],
+                                    eng.b4_splice_limit(dec[b], mtp_suffix_lens[b], guard_close(s)));
+                                splice.suffix.draft_k[b] = s.splice->lookup(
+                                    limit, s.think_open_id, s.think_close_id, s.eos_id,
+                                    [&](int64_t t) { return t < 0 || t >= V || backend_.is_stop_token(t); },
+                                    splice.suffix.draft_ids[b]);
+                            }
+                            // SpecDepth consumes MTP confidence to select the target. Preserve its inputs.
+                            const bool keep = eng.b4_specdepth_enabled();
+                            draft_res = splice.select(B, eng.b4_splice_budget(B), keep, mtp);
+                            for (int b = 0; !keep && b < B; ++b)
+                                if (splice.suffix.draft_k[b]) eng.clear_spliced_draft_prob(dec[b]);
+                        } else draft_res = mtp();
+                    } else draft_res = mtp();
                     const bool pass_null_sp = step_plan.all_greedy && step_plan.shared_bans_ok;
                     ScopedGreedyBans ban_scope(backend_, pass_null_sp, step_plan.ban_a, step_plan.ban_b);
                     for (int b = 0; b < B; ++b) {
                         const int slot = dec[static_cast<size_t>(b)];
                         const ActiveSlot& s = *active_[static_cast<size_t>(slot)];
-                        const bool arm_stop_tok =
-                            s.persistent_enabled && s.bmtp_live && slot_bmtp_allowed(s) &&
-                            !s.persistent_ctrl.disabled_for_turn &&
-                            s.persistent_ctrl.active() && s.think_close_id >= 0;
-                        const bool stop_at_close = opt_.empty_eos_guard && s.req.has_tools &&
-                            s.in_think && !s.answer_started && !s.grammar_hooks.active();
-                        notify_slot_stop_tok(slot, (arm_stop_tok || stop_at_close)
+                        notify_slot_stop_tok(slot, guard_close(s)
                             ? static_cast<int32_t>(s.think_close_id) : -1);
                     }
                     v_res = backend_.forward_batch_verify(
@@ -12911,7 +13015,9 @@ private:
                 }
                 const double step_us = us_between(step_t0, Clock::now());
                 int total_emitted = 0;
-                for (int b = 0; b < B; ++b) total_emitted += std::max(1, std::min(4, v_res.n_emitted[b]));
+                const int emit_cap = b4_splice::enabled() ? 5 : 4;
+                for (int b = 0; b < B; ++b) total_emitted += std::clamp(v_res.n_emitted[b], 1, emit_cap);
+                bool counted_step = false;
                 backend_.record_batch_success();
                 backend_.record_batch_step(total_emitted, step_us);
                 backend_.set_last_batch_mode(true, B);
@@ -12920,7 +13026,17 @@ private:
                     auto& ptr = active_[static_cast<size_t>(slot)];
                     if (!ptr) continue;
                     ActiveSlot& s = *ptr;
-                    const int n_em = std::max(1, std::min(4, v_res.n_emitted[b]));
+                    const int n_em = std::clamp(v_res.n_emitted[b], 1, emit_cap);
+                    if (const int k = splice.suffix.draft_k[b]) {
+                        if (!counted_step) {
+                            ++b4_splice::steps;
+                            if (splice.skip) ++b4_splice::skipped;
+                            counted_step = true;
+                        }
+                        ++b4_splice::slots;
+                        b4_splice::drafted += k;
+                        b4_splice::accepted += std::clamp(v_res.n_accepted[b], 0, k);
+                    }
                     const int dk_r = std::max(0, draft_res.draft_k[b]);
                     if (slot_max_k[static_cast<size_t>(b)] > 0) {
                         const int n_acc = std::clamp(v_res.n_accepted[b], 0, dk_r);
@@ -12962,6 +13078,7 @@ private:
                             notify_slot_decensor_think(slot, false);
                         }
                         s.pending_input = tok;
+                        if (s.splice) s.splice->append(tok);
                         s.just_closed_think = is_forced && tok == s.think_close_id;
                         if (!is_forced && tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         if (s.mailbox->try_push(tok, {})) {
@@ -13010,6 +13127,7 @@ private:
                             break;
                         }
                         s.pending_input = tok;
+                        if (s.splice) s.splice->append(tok);
                         if (tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         const bool prev_in_think = s.in_think;
                         const bool suppressed_close = observe_slot_think_token(s, tok, /*is_forced=*/false);
@@ -13234,6 +13352,7 @@ private:
                 }
             }
             s.pending_input = tok;
+            if (s.splice) s.splice->append(tok);
             if (!is_forced_tok && tok >= 0 && tok < V) {
                 s.pen_counts[static_cast<int32_t>(tok)] += 1;
             }

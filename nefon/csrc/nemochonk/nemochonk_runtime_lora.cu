@@ -733,7 +733,7 @@ __global__ void runtime_lora_stage2_mtiled_bt_kernel(
 //     allowing BlockThreads=256 (2 waves/SIMD on 64 active CUs) when in_dim >= 2048.
 //   - Strictly width-32 __shfl_down (ROCm #6384 safe); 1 __syncthreads() total.
 //   - Writes slot-major d_tmp planes: [3, M, tmp_stride_per_slot].
-template <int BlockThreads, int MTile, bool EnableVec4, bool BornRule = false, bool BornUserNorm = false>
+template <int BlockThreads, int MTile, bool EnableVec4, bool BornRule = false, bool BornUserNorm = false, bool PerRow = false>
 __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
     const RuntimeLoRASlotDesc* __restrict__ d_slot1_table,
@@ -758,7 +758,7 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
     const RuntimeLoRASlotDesc* tbl[kNumLoraSlots] = {
         d_slot0_table,
         d_slot1_table,
-        (d_slot2_ptr != nullptr) ? *d_slot2_ptr : nullptr
+        d_slot2_ptr ? d_slot2_ptr[PerRow ? m0 : 0] : nullptr
     };
 
     const size_t in_dim_sz = static_cast<size_t>(in_dim);
@@ -953,7 +953,7 @@ __global__ void runtime_lora_3slot_stage1_mtiled_shfl_kernel(
 //   - CRITICAL when FuseClampedRelu2 == true: NEVER early-returns on union_mask == 0;
 //     every row m0 + ml < M and column o < out_dim receives lora_clamped_relu2_scalar().
 //   - Guards o < out_dim strictly between/after uniform barriers; leaves y_stride padding untouched.
-template <int BlockThreads, int MaxShRank, bool FuseClampedRelu2>
+template <int BlockThreads, int MaxShRank, bool FuseClampedRelu2, bool PerRow = false>
 __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
     const RuntimeLoRASlotDesc* __restrict__ d_slot0_table,
     const RuntimeLoRASlotDesc* __restrict__ d_slot1_table,
@@ -971,7 +971,8 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
 {
     MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
 
-    const int m0 = static_cast<int>(blockIdx.y) * kStage2MTile;
+    constexpr int Rows = PerRow ? 1 : kStage2MTile;
+    const int m0 = static_cast<int>(blockIdx.y) * Rows;
     const int o = static_cast<int>(blockIdx.x) * BlockThreads + static_cast<int>(threadIdx.x);
     if (m0 >= M) {
         return;
@@ -980,10 +981,10 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
     const RuntimeLoRASlotDesc* tbl[kNumLoraSlots] = {
         d_slot0_table,
         d_slot1_table,
-        (d_slot2_ptr != nullptr) ? *d_slot2_ptr : nullptr
+        d_slot2_ptr ? d_slot2_ptr[PerRow ? m0 : 0] : nullptr
     };
 
-    const int m_cnt = min(kStage2MTile, M - m0);
+    const int m_cnt = min(Rows, M - m0);
     RuntimeLoRASlotDesc desc[kNumLoraSlots];
     uint32_t active_mask[kNumLoraSlots] = {0u, 0u, 0u};
     uint32_t union_mask = 0u;
@@ -1000,7 +1001,7 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
                 (d.out_dim <= 0 || d.out_dim == out_dim)) {
                 uint32_t mk = 0u;
                 #pragma unroll
-                for (int ml = 0; ml < kStage2MTile; ++ml) {
+                for (int ml = 0; ml < Rows; ++ml) {
                     if (ml < m_cnt && lora_phase_row_active(d.phase_gate, d_row_phase_flags, m0 + ml)) {
                         mk |= (1u << ml);
                     }
@@ -1023,14 +1024,14 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
     const int eff_stride = (y_stride > 0) ? y_stride : out_dim;
 
     if (union_mask != 0u) {
-        __shared__ float sh_h[kStage2MTile][MaxShRank];
+        __shared__ float sh_h[Rows][MaxShRank];
         const int tid = static_cast<int>(threadIdx.x);
         const size_t plane = static_cast<size_t>(M) * static_cast<size_t>(tmp_stride_per_slot);
         const size_t out_dim_sz = static_cast<size_t>(out_dim);
 
-        float acc[kStage2MTile];
+        float acc[Rows];
         #pragma unroll
-        for (int ml = 0; ml < kStage2MTile; ++ml) {
+        for (int ml = 0; ml < Rows; ++ml) {
             acc[ml] = 0.0f;
         }
 
@@ -1043,7 +1044,7 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
             const int rank = min(desc[s].rank, MaxShRank);
             const float* t_s = d_tmp + static_cast<size_t>(s) * plane;
             #pragma unroll
-            for (int ml = 0; ml < kStage2MTile; ++ml) {
+            for (int ml = 0; ml < Rows; ++ml) {
                 if ((active_mask[s] & (1u << ml)) != 0u) {
                     const float* h_row = t_s + static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride_per_slot);
                     for (int r = tid; r < rank; r += BlockThreads) {
@@ -1063,7 +1064,7 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
                     const float b2 = __bfloat162float(b_col[base_off + 2 * out_dim_sz]);
                     const float b3 = __bfloat162float(b_col[base_off + 3 * out_dim_sz]);
                     #pragma unroll
-                    for (int ml = 0; ml < kStage2MTile; ++ml) {
+                    for (int ml = 0; ml < Rows; ++ml) {
                         if ((active_mask[s] & (1u << ml)) != 0u) {
                             acc[ml] += b0 * sh_h[ml][r] + b1 * sh_h[ml][r + 1] +
                                        b2 * sh_h[ml][r + 2] + b3 * sh_h[ml][r + 3];
@@ -1073,7 +1074,7 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
                 for (; r < rank; ++r) {
                     const float bv = __bfloat162float(b_col[static_cast<size_t>(r) * out_dim_sz]);
                     #pragma unroll
-                    for (int ml = 0; ml < kStage2MTile; ++ml) {
+                    for (int ml = 0; ml < Rows; ++ml) {
                         if ((active_mask[s] & (1u << ml)) != 0u) {
                             acc[ml] += bv * sh_h[ml][r];
                         }
@@ -1083,7 +1084,7 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
                 for (int r_fb = rank; r_fb < desc[s].rank; ++r_fb) {
                     const float bv = __bfloat162float(b_col[static_cast<size_t>(r_fb) * out_dim_sz]);
                     #pragma unroll
-                    for (int ml = 0; ml < kStage2MTile; ++ml) {
+                    for (int ml = 0; ml < Rows; ++ml) {
                         if ((active_mask[s] & (1u << ml)) != 0u) {
                             acc[ml] += bv * t_s[static_cast<size_t>(m0 + ml) * static_cast<size_t>(tmp_stride_per_slot) + static_cast<size_t>(r_fb)];
                         }
@@ -1098,7 +1099,7 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
 
         if (o < out_dim) {
             #pragma unroll
-            for (int ml = 0; ml < kStage2MTile; ++ml) {
+            for (int ml = 0; ml < Rows; ++ml) {
                 if constexpr (FuseClampedRelu2) {
                     if (ml < m_cnt) {
                         float& dst = y[static_cast<size_t>(m0 + ml) * static_cast<size_t>(eff_stride) + static_cast<size_t>(o)];
@@ -1116,7 +1117,7 @@ __global__ void runtime_lora_3slot_stage2_mtiled_bt_kernel(
         // union_mask == 0: zero LDS/B-matrix work, still apply ClampedReLU2 to every row in tile.
         if (o < out_dim) {
             #pragma unroll
-            for (int ml = 0; ml < kStage2MTile; ++ml) {
+            for (int ml = 0; ml < Rows; ++ml) {
                 if (ml < m_cnt) {
                     float& dst = y[static_cast<size_t>(m0 + ml) * static_cast<size_t>(eff_stride) + static_cast<size_t>(o)];
                     dst = lora_clamped_relu2_scalar(dst, clamp_scale);
@@ -2806,7 +2807,7 @@ inline void launch_wmma_single_target(
 }
 #endif // NEFON_LORA_HAS_GFX11_WMMA
 
-template <int MTile, bool EnableVec4>
+template <int MTile, bool EnableVec4, bool PerRow = false>
 inline void launch_3slot_stage1_for_tile(
     const RuntimeLoRASlotDesc* d_slot0_table,
     const RuntimeLoRASlotDesc* d_slot1_table,
@@ -2825,22 +2826,23 @@ inline void launch_3slot_stage1_for_tile(
     const dim3 grid1(static_cast<unsigned int>(m_blocks1), static_cast<unsigned int>(tmp_stride_per_slot));
     const bool use_born = lora_born_rule_enabled();
     const bool use_born_u = use_born && lora_born_rule_user_scale_norm_enabled();
-    if constexpr (MTile == 1) {
+    // Match the M>1 reduction width for mixed rows even though each tile holds one row.
+    if constexpr (MTile == 1 && !PerRow) {
         if (in_dim >= 2048) {
             if (use_born) {
                 if (use_born_u) {
-                    runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, true, true>
+                    runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, true, true, PerRow>
                         <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
                             d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
                             M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
                 } else {
-                    runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, true, false>
+                    runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, true, false, PerRow>
                         <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
                             d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
                             M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
                 }
             } else {
-                runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, false, false>
+                runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflLargeThreads, 1, EnableVec4, false, false, PerRow>
                     <<<grid1, kStage1ShflLargeThreads, 0, stream>>>(
                         d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
                         M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
@@ -2850,25 +2852,25 @@ inline void launch_3slot_stage1_for_tile(
     }
     if (use_born) {
         if (use_born_u) {
-            runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, true, true>
+            runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, true, true, PerRow>
                 <<<grid1, kStage1ShflThreads, 0, stream>>>(
                     d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
                     M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
         } else {
-            runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, true, false>
+            runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, true, false, PerRow>
                 <<<grid1, kStage1ShflThreads, 0, stream>>>(
                     d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
                     M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
         }
     } else {
-        runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, false, false>
+        runtime_lora_3slot_stage1_mtiled_shfl_kernel<kStage1ShflThreads, MTile, EnableVec4, false, false, PerRow>
             <<<grid1, kStage1ShflThreads, 0, stream>>>(
                 d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, x, d_tmp,
                 M, in_dim, tmp_stride_per_slot, d_row_phase_flags, d_early_stop);
     }
 }
 
-template <int BlockThreads, bool FuseClampedRelu2>
+template <int BlockThreads, bool FuseClampedRelu2, bool PerRow = false>
 inline void launch_3slot_stage2_for_threads(
     const RuntimeLoRASlotDesc* d_slot0_table,
     const RuntimeLoRASlotDesc* d_slot1_table,
@@ -2885,16 +2887,16 @@ inline void launch_3slot_stage2_for_threads(
     const uint8_t* d_row_phase_flags,
     const int32_t* d_early_stop)
 {
-    const int m_blocks2 = (M + kStage2MTile - 1) / kStage2MTile;
+    const int m_blocks2 = PerRow ? M : (M + kStage2MTile - 1) / kStage2MTile;
     const int o_blocks2 = (out_dim + BlockThreads - 1) / BlockThreads;
     const dim3 grid2(static_cast<unsigned int>(o_blocks2), static_cast<unsigned int>(m_blocks2));
     if (tmp_stride_per_slot <= kStage2BtFastSharedRank) {
-        runtime_lora_3slot_stage2_mtiled_bt_kernel<BlockThreads, kStage2BtFastSharedRank, FuseClampedRelu2>
+        runtime_lora_3slot_stage2_mtiled_bt_kernel<BlockThreads, kStage2BtFastSharedRank, FuseClampedRelu2, PerRow>
             <<<grid2, BlockThreads, 0, stream>>>(
                 d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, d_tmp, y,
                 M, out_dim, tmp_stride_per_slot, y_stride, clamp_scale, d_row_phase_flags, d_early_stop);
     } else {
-        runtime_lora_3slot_stage2_mtiled_bt_kernel<BlockThreads, kMaxSharedRank, FuseClampedRelu2>
+        runtime_lora_3slot_stage2_mtiled_bt_kernel<BlockThreads, kMaxSharedRank, FuseClampedRelu2, PerRow>
             <<<grid2, BlockThreads, 0, stream>>>(
                 d_slot0_table, d_slot1_table, d_slot2_ptr, slot_idx, d_tmp, y,
                 M, out_dim, tmp_stride_per_slot, y_stride, clamp_scale, d_row_phase_flags, d_early_stop);
@@ -3100,6 +3102,24 @@ void launch_nemochonk_runtime_lora_add_indirect(
     }
     dispatch_runtime_lora(
         nullptr, d_table_ptr, slot, x, y, M, in_dim, out_dim, tmp, tmp_stride, stream, y_stride, d_row_think_flags);
+}
+
+void launch_nemochonk_row_lora(
+    const RuntimeLoRASlotDesc* fixed0, const RuntimeLoRASlotDesc* fixed1,
+    const RuntimeLoRASlotDesc* const* rows, int slot, const float* x, float* y,
+    int M, int in_dim, int out_dim, float* tmp, int stride, cudaStream_t stream,
+    int y_stride, const uint8_t* phases)
+{
+    // One row per tile keeps both factors and Born normalization local to the row.
+    if (lora_vec4_enabled()) {
+        launch_3slot_stage1_for_tile<1, true, true>(
+            fixed0, fixed1, rows, slot, x, tmp, M, in_dim, stride, stream, phases, nullptr);
+    } else {
+        launch_3slot_stage1_for_tile<1, false, true>(
+            fixed0, fixed1, rows, slot, x, tmp, M, in_dim, stride, stream, phases, nullptr);
+    }
+    launch_3slot_stage2_for_threads<kStage2BtDecodeThreads, false, true>(
+        fixed0, fixed1, rows, slot, tmp, y, M, out_dim, stride, y_stride, 0.f, stream, phases, nullptr);
 }
 
 void launch_nemochonk_runtime_lora_add_3slot(
