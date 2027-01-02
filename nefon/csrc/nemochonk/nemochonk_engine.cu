@@ -40059,9 +40059,11 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
         // the gate) and is bit-identical to legacy.
         using hf::nemochonk::w135c::LoraBatchActive;
         const bool root_guaranteed_active = w135c_lora_batch_active_root_guaranteed(slot_ids, pending_tokens, B);
-        const LoraBatchActive det = hf::nemochonk::w135c::classify_lora_batch_active_with_root(
+        const bool has_chat_markers_zs = (inst_open_id_ >= 0 && inst_close_id_ >= 0);
+        const LoraBatchActive det = hf::nemochonk::w135c::classify_lora_batch_active_with_phase_barrier(
             lora_phase_tracking, per_row_active_, active_runtime_lora_idx_ != 0,
-            static_cast<int>(active_runtime_lora_phase_gate_), root_guaranteed_active);
+            static_cast<int>(active_runtime_lora_phase_gate_), root_guaranteed_active,
+            b4_zero_sync_phase_barrier_enabled_, lora_expect_think_, has_chat_markers_zs, inst_close_id_);
         const bool want_active = hf::nemochonk::w135c::lora_batch_active_deterministic_value(det);
         if (hf::nemochonk::w135c::lora_batch_active_is_ambiguous(det) || lora_batch_active_ != want_active) {
             throw std::runtime_error(
