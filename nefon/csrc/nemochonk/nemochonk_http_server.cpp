@@ -6,6 +6,8 @@
 #include "nemochonk_w140_d_exl3_fused_expand.hpp"
 #include "nemochonk_w142_d_w100_moe_fusion.hpp"
 #include "nemochonk_w142_e_exl3_mixed_and_noplan.hpp"
+#include "nemochonk_w143_b_persistent_mega_moe.hpp"
+#include "nemochonk_w143_f_exl3_m16_fused.hpp"
 namespace hf::nemochonk {
 uint64_t w140a_dsa_mqa_fused_calls() noexcept;
 uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept;
@@ -3852,6 +3854,33 @@ std::shared_ptr<const GrammarVocabIndex> NemoChonkHttpServer::ensure_grammar_voc
     return grammar_vocab_;
 }
 
+// Wave-143-A (default OFF): construct, bind and start the CCD0-pinned host drafter.
+// Called at most once (vcache_arm_once_). Returns immediately when the flag is off, so the
+// default path adds exactly one call_once test per admitted request and nothing else.
+// The grammar source holds a NON-owning pointer into grammar_vocab_->token_bytes; the
+// shared_ptr member above outlives vcache_drafter_ (declared after it), so the pointer stays
+// valid for the whole server lifetime. The suffix / cross-slot sources need no vocabulary.
+void NemoChonkHttpServer::vcache_drafter_arm() {
+    if (vcache_drafter_) return;
+    w143a::VCacheGrammarDrafter::Config cfg = w143a::VCacheGrammarDrafter::config_from_env();
+    if (!cfg.enabled) {
+        w143a::telemetry().enabled.store(0u, std::memory_order_relaxed);
+        return;
+    }
+    auto drafter = std::make_unique<w143a::VCacheGrammarDrafter>();
+    const auto vocab = ensure_grammar_vocab();
+    drafter->bind_vocab(vocab ? &vocab->token_bytes : nullptr);
+    drafter->start(cfg);
+    std::fprintf(stderr,
+                 "[W143-A] CCD0 V-Cache drafter armed: arena=%llu B (%.2f MiB), vocab=%d, "
+                 "grammar=%s, ccd0_pinned=%d, k0_bypass=%d\n",
+                 static_cast<unsigned long long>(drafter->footprint_bytes()),
+                 static_cast<double>(drafter->footprint_bytes()) / (1024.0 * 1024.0),
+                 drafter->vocab_size(), drafter->grammar_available() ? "on" : "off",
+                 drafter->ccd0_pinned() ? 1 : 0, drafter->k0_enabled() ? 1 : 0);
+    vcache_drafter_ = std::move(drafter);
+}
+
 std::shared_ptr<const std::array<std::uint16_t, ::nefon::bp3::kVocabSize>>
 NemoChonkHttpServer::ensure_bp3_lut() {
     std::call_once(bp3_lut_once_, [this]() {
@@ -4562,6 +4591,8 @@ public:
 
     void start() { runner_.start(); }
     void stop() { runner_.stop(); }
+    // Wave-143-A: forward the server-owned drafter to the templated runner.
+    void set_vcache_drafter(w143a::VCacheGrammarDrafter* d) noexcept { runner_.set_vcache_drafter(d); }
     bool submit(Request&& req, std::shared_ptr<SlotMailbox>& out_mailbox) {
         return runner_.submit(std::move(req), out_mailbox);
     }
@@ -4649,6 +4680,11 @@ NemoChonkHttpServer::ensure_hetero_batch_runner() {
         if (opt.slot_cap < 2) return nullptr;
         hetero_runner_ = std::make_shared<HeteroBatchRunner>(*this, opt);
         hetero_runner_->start();
+        // Wave-143-A (default OFF): arm the CCD0 drafter exactly once, before the first request
+        // can be admitted, and hand the runner its non-owning pointer. The server owns it
+        // because only the server has the decoded vocabulary the grammar source needs.
+        std::call_once(vcache_arm_once_, [this]() { vcache_drafter_arm(); });
+        hetero_runner_->set_vcache_drafter(vcache_drafter_.get());
     }
     return hetero_runner_;
 }
@@ -13320,6 +13356,22 @@ void NemoChonkHttpServer::run() {
                     {"b4_threeway_trie_backoff_skips", w134e::threeway_telemetry().trie_backoff_skips.load()},
                     // Wave-137-E: full-cover MTP skip (opt-in, default OFF).
                     {"b4_threeway_full_cover_mtp_skipped_steps", w134e::threeway_telemetry().full_cover_mtp_skipped_steps.load()},
+                    // Wave-143-A: CCD0 V-Cache grammar/suffix/cross-slot drafter + certified K=0 MTP.
+                    {"b4_vcache_drafter_enabled", w143a::telemetry().enabled.load()},
+                    {"b4_vcache_drafter_k0_enabled", w143a::telemetry().k0_enabled.load()},
+                    {"b4_vcache_drafter_proposals", w143a::telemetry().proposals.load()},
+                    {"b4_vcache_drafter_accepted", w143a::telemetry().accepted.load()},
+                    {"b4_vcache_drafter_k0_skips", w143a::telemetry().k0_skips.load()},
+                    {"b4_vcache_drafter_k0_rejections", w143a::telemetry().k0_rejections.load()},
+                    {"b4_vcache_drafter_grammar_hits", w143a::telemetry().grammar_hits.load()},
+                    {"b4_vcache_drafter_suffix_hits", w143a::telemetry().suffix_hits.load()},
+                    {"b4_vcache_drafter_cross_slot_hits", w143a::telemetry().cross_hits.load()},
+                    {"b4_vcache_drafter_async_ready", w143a::telemetry().async_ready.load()},
+                    {"b4_vcache_drafter_ccd0_pinned", w143a::telemetry().ccd0_pinned.load()},
+                    {"b4_vcache_drafter_grammar_available", w143a::telemetry().grammar_available.load()},
+                    {"b4_vcache_drafter_tokens_published", w143a::telemetry().published.load()},
+                    {"b4_vcache_drafter_tokens_dropped", w143a::telemetry().dropped.load()},
+                    {"b4_vcache_drafter_arena_bytes", w143a::static_footprint_bytes()},
                     // Wave-134-C: Zero-Sync draft->verify (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF).
                     {"b4_zero_sync_dv_enabled", w134ct.enabled},
                     {"b4_zero_sync_dv_steps", w134ct.steps},
@@ -13434,6 +13486,11 @@ void NemoChonkHttpServer::run() {
                     {"b4_w100_fused_hot_cold_w2_calls", hf::nemochonk::w142d::w142d_fused_w2_calls_snapshot()},
                     {"b4_w100_fused_hot_cold_launches_saved", hf::nemochonk::w142d::w142d_launches_saved_snapshot()},
                     {"b4_w100_fused_hot_cold_fallbacks", hf::nemochonk::w142d::w142d_fallbacks_snapshot()},
+                    // Wave-143-B: W100 Persistent Single-Kernel Mega-MoE (84->28 launches/barriers)
+                    {"b4_w100_persistent_mega_moe_calls", hf::nemochonk::w143b::w143b_persistent_calls_snapshot()},
+                    {"b4_w100_persistent_mega_moe_launches_saved", hf::nemochonk::w143b::w143b_launches_saved_snapshot()},
+                    {"b4_w100_persistent_mega_moe_barriers_saved", hf::nemochonk::w143b::w143b_barriers_saved_snapshot()},
+                    {"b4_w100_persistent_mega_moe_fallbacks", hf::nemochonk::w143b::w143b_fallbacks_snapshot()},
                     // Wave-140-D: EXL3 ordered 8-bit routed_down + expanded shapes + multi mixed collapse
                     {"b4_exl3_fused_expand_enabled", hf::nemochonk::w140d::enabled()},
                     {"b4_exl3_fused_expand_single_calls", hf::nemochonk::w140d::w140d_single_expand_calls.load(std::memory_order_relaxed)},
@@ -13448,6 +13505,14 @@ void NemoChonkHttpServer::run() {
                     {"b4_exl3_w142e_mixed_bundles_seen", hf::nemochonk::w142e::w142e_mixed_bundles_seen.load(std::memory_order_relaxed)},
                     {"b4_exl3_w142e_mixed_savable_launches", hf::nemochonk::w142e::w142e_mixed_savable_launches.load(std::memory_order_relaxed)},
                     {"b4_exl3_w142e_mixed_split_mismatch", hf::nemochonk::w142e::w142e_mixed_split_mismatch.load(std::memory_order_relaxed)},
+                    // Wave-143-F: Elastic-16 EXL3 M=13..16 fused single-out + HAS_TAIL telemetry
+                    {"b4_exl3_m16_fused_enabled", hf::nemochonk::w143f::enabled()},
+                    {"b4_exl3_m16_fused_calls", hf::nemochonk::w143f::w143f_m16_fused_calls.load(std::memory_order_relaxed)},
+                    {"b4_exl3_m16_launches_saved", hf::nemochonk::w143f::w143f_m16_launches_saved.load(std::memory_order_relaxed)},
+                    {"b4_exl3_m16_tail_calls", hf::nemochonk::w143f::w143f_m16_tail_calls.load(std::memory_order_relaxed)},
+                    {"b4_exl3_m16_routed_up_calls", hf::nemochonk::w143f::w143f_m16_routed_up_calls.load(std::memory_order_relaxed)},
+                    {"b4_exl3_m16_fallbacks", hf::nemochonk::w143f::w143f_m16_fallbacks.load(std::memory_order_relaxed)},
+                    {"b4_exl3_m16_no_plan", hf::nemochonk::w143f::w143f_m16_no_plan.load(std::memory_order_relaxed)},
                     {"b4_exl3_fused_expand_single_no_plan", hf::nemochonk::w140d::w140d_single_no_plan.load(std::memory_order_relaxed)},
                     {"b4_exl3_fused_expand_grid1_k1_legacy", hf::nemochonk::w140d::w140d_grid1_k1_legacy.load(std::memory_order_relaxed)},
                     {"b4_spill_graph_global_cap", engine_.w133e_b4_graph_global_cap()},

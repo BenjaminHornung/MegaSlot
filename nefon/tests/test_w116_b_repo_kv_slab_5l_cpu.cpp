@@ -54,9 +54,9 @@ bool near_rel(double a, double b, double rel) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. ABI: kShmAbiVer == 1, opcodes 0..18 contiguous, struct geometry unchanged
+// 1. ABI: kShmAbiVer == 2 (W143-D kMaxDecodeM=12 zero-layout-shift bump), opcodes 0..18 contiguous
 // ---------------------------------------------------------------------------
-static_assert(ps::kShmAbiVer == 1u);
+static_assert(ps::kShmAbiVer == 2u);
 static_assert(ps::kPro7MaxOpcode == 18u);
 static_assert(static_cast<uint16_t>(ps::Pro7Opcode::Noop) == 0u);
 static_assert(static_cast<uint16_t>(ps::Pro7Opcode::AppendKvChunk) == 1u);
@@ -306,7 +306,7 @@ void test_unstripped_bos_hard_reject() {
     in.card_bos_stripped = true;
     in.layer_qo = 0u;
     CHECK(r5::build_attn_request(reg, in).first == r5::AttnReqStatus::ErrBadLayerQo);
-    in.layer_qo = 3u; in.m_rows = 9u;
+    in.layer_qo = 3u; in.m_rows = ps::kMaxDecodeM + 1u;
     CHECK(r5::build_attn_request(reg, in).first == r5::AttnReqStatus::ErrBadM);
     in.m_rows = 1u; in.eta = 2.5f;
     CHECK(r5::build_attn_request(reg, in).first == r5::AttnReqStatus::ErrBadEta);

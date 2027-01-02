@@ -3218,7 +3218,22 @@ bool launch_gdp_wy_wmma_bt32(
     float* out_f32,
     int M, int H_QK, int H_V, int DK, int DV, int num_householder,
     cudaStream_t stream) noexcept;
+
 } // namespace gdp_wy_wmma
+
+// Wave-143-C: W136-C full-occupancy M=9..16 decay+beta BF16 pair GEMV with the legacy
+// MEGA_EARLY_EXIT_IF_STOPPED() contract (NEFON_B4_GDP_FULLOCC_EARLY_STOP=1, default "0").
+// Bit-identical twin of w136c_bf16_pair_fullocc_kernel (nemochonk_quant.cu) plus one predicated
+// top-of-kernel exit; returns false (nothing launched) when the shape is ineligible.
+bool launch_bf16_pair_fullocc_early_stop(
+    const uint16_t* W0_bf16, int N0, float* y0_f32,
+    const uint16_t* W1_bf16, int N1, float* y1_f32,
+    const float* x_f32,
+    int M,
+    int K,
+    const int32_t* d_early_stop,
+    cudaStream_t stream,
+    int nt_override);
 
 } // namespace nemochonk
 } // namespace hf

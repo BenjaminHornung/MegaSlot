@@ -54,7 +54,7 @@ void check(bool cond, const char* msg, int line) {
 
 void test_hybrid_and_replay() {
     namespace ipc = hf::nemochonk::pro7_ipc;
-    static_assert(kShmAbiVer == 1 && static_cast<uint16_t>(Pro7Opcode::DsaDecodeRolmR2) == 9);
+    static_assert(kShmAbiVer == 2 && static_cast<uint16_t>(Pro7Opcode::DsaDecodeRolmR2) == 9);
     Pro7CmdDesc cmd{};
     cmd.opcode = static_cast<uint16_t>(Pro7Opcode::AppendKvChunk);
     cmd.flags = kPro7FlagMultiSlot | kPro7FlagHasSkvRes;
@@ -1140,7 +1140,7 @@ void test_w109c_op12_18_validation() {
     CHECK(static_cast<uint16_t>(Pro7Opcode::LiveMemKeyScan) == 17u);
     CHECK(static_cast<uint16_t>(Pro7Opcode::LiveMemSidebandLse) == 18u);
     CHECK(kPro7MaxOpcode == 18u);
-    CHECK(kShmAbiVer == 1u);
+    CHECK(kShmAbiVer == 2u);
 
     constexpr uint64_t qsb = Pro7ShmLayout::kQoSlabBytes;
     constexpr uint64_t asb = Pro7ShmLayout::kAppendSlabBytes;
@@ -2315,11 +2315,12 @@ void test_w111b_411k_p1_3_parity() {
         CHECK(lloyd2_lut[c] == exp_v);
     }
 
-    // 2. cap=704 fits inside existing Pro7PhaseScratch::scan (0 B LDS growth!)
+    // 2. cap=704 fits inside existing Pro7PhaseScratch::scan (q_idx_fp16 aliased with {q8, q_sc})
+    constexpr size_t kQIdxBytes = size_t{kMaxDecodeM} * kIdxHeads * kIdxDim * sizeof(uint16_t);
+    constexpr size_t kQ8ScBytes = size_t{kMaxDecodeM} * kIdxHeads * kIdxDim * sizeof(int8_t) +
+                                  size_t{kMaxDecodeM} * kIdxHeads * 4u * sizeof(float);
     constexpr size_t kScanBytes =
-        size_t{kMaxDecodeM} * kIdxHeads * kIdxDim * sizeof(uint16_t) +
-        size_t{kMaxDecodeM} * kIdxHeads * kIdxDim * sizeof(int8_t) +
-        size_t{kMaxDecodeM} * kIdxHeads * 4u * sizeof(float) +
+        (kQIdxBytes > kQ8ScBytes ? kQIdxBytes : kQ8ScBytes) +
         size_t{kMaxDecodeM} * kIdxHeads * sizeof(float) +
         size_t{kMaxDecodeM} * kIdxHeads * sizeof(float) +
         size_t{kMaxDecodeM} * sizeof(uint32_t) +
@@ -3642,6 +3643,75 @@ void test_w114a_fiber_pipeline_parity() {
     CHECK(deadlocks > 0u);
 #endif
 }
+void test_w143d_m12_single_pass_parity() {
+    static_assert(kMaxDecodeM == 12u);
+    static_assert(kShmAbiVer == 2u);
+    static_assert(sizeof(Pro7SharedScratch) <= 32768u);
+
+    uint32_t runs = 0, deadlocks = 0, score_bits_bad = 0, set_bad = 0, order_bad = 0, nan_out = 0;
+    const uint32_t stride = 16640u;
+    const uint32_t ms[] = {1u, 8u, 9u, 12u};
+    const uint32_t topks[] = {512u, 2048u, 4096u};
+    for (uint32_t M : ms) {
+        CHECK(((M + kMaxDecodeM - 1u) / kMaxDecodeM) == 1u);
+        for (uint32_t topk : topks) {
+            EmuRig r(stride);
+            r.M = M; r.past = 4501u; r.hot = 128u; r.topk = topk; r.causal = true; r.layer = 3u;
+            r.flags = kPro7FlagEden | kPro7FlagCausal | kPro7FlagHotPrefix;
+            r.run_mqa = (topk == 512u || topk == 2048u);
+            std::mt19937 rng(0x143D00u ^ (M * 97u) ^ topk);
+            fill_random(r, r.past + r.M, rng);
+            r.fill_ctx();
+            const bool ok = r.run("pipeline"); ++runs; if (!ok) ++deadlocks;
+            std::vector<std::vector<uint32_t>> keys;
+            ref_scan_keys(r, keys);
+            for (uint32_t m = 0; m < M; ++m) {
+                const uint32_t n = pro7_visible(r.past, r.hot, m, true);
+                for (uint32_t j = 0; j < n; ++j) {
+                    if (r.scores[size_t{m} * stride + j] != keys[m][j]) ++score_bits_bad;
+                }
+                const auto ref = ref_topk(keys[m], topk, r.hot);
+                if (ref.size() == static_cast<size_t>(std::min(n, topk))) {
+                    const IdCompare cmp = compare_ids(r.ids.data() + size_t{m} * kMaxTopK, ref);
+                    set_bad += cmp.set_mismatch; order_bad += cmp.order_violations;
+                }
+                if (r.run_mqa) {
+                    for (uint32_t h = 0; h < kQHeads; ++h) {
+                        if (!std::isfinite(r.l_out[size_t{m} * kQHeads + h])) ++nan_out;
+                        for (uint32_t d = 0; d < kHeadDim; ++d) {
+                            const uint16_t v = r.a_out[(size_t{m} * kQHeads + h) * kHeadDim + d];
+                            if ((v & 0x7C00u) == 0x7C00u) ++nan_out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // M=12 Box64 (past=16512 >= 16384) for both Q8 (!use_q12, reads global q_idx) and Q12 (uses LDS q_idx_fp16).
+    for (uint32_t use_q12 : {0u, 1u}) {
+        EmuRig r(stride);
+        r.M = 12u; r.past = 16512u; r.hot = 64u; r.topk = 512u; r.causal = true; r.layer = 5u;
+        r.flags = kPro7FlagEden | kPro7FlagCausal | kPro7FlagHotPrefix | kPro7FlagBox64 |
+                  (use_q12 ? kPro7FlagQ12Udot8 : 0u);
+        r.run_mqa = true;
+        std::mt19937 rng(0xB6412u ^ use_q12);
+        fill_random(r, r.past + r.M, rng);
+        r.fill_ctx();
+        const bool ok = r.run("pipeline"); ++runs; if (!ok) ++deadlocks;
+        for (uint32_t m = 0; m < 12u; ++m) {
+            for (uint32_t h = 0; h < kQHeads; ++h) {
+                if (!std::isfinite(r.l_out[size_t{m} * kQHeads + h])) ++nan_out;
+                for (uint32_t d = 0; d < kHeadDim; ++d) {
+                    const uint16_t v = r.a_out[(size_t{m} * kQHeads + h) * kHeadDim + d];
+                    if ((v & 0x7C00u) == 0x7C00u) ++nan_out;
+                }
+            }
+        }
+    }
+    std::printf("  w143d M=1/8/9/12 single-pass + M=12 Box64(Q8+Q12): runs=%u deadlocks=%u score_bit_mismatch=%u set_mismatch=%u order_violations=%u nonfinite_out=%u sizeof(Pro7SharedScratch)=%zu\n",
+                runs, deadlocks, score_bits_bad, set_bad, order_bad, nan_out, sizeof(Pro7SharedScratch));
+    CHECK(deadlocks == 0u); CHECK(score_bits_bad == 0u); CHECK(set_bad == 0u); CHECK(order_bad == 0u); CHECK(nan_out == 0u);
+}
 } // namespace
 
 int main() {
@@ -3661,6 +3731,7 @@ int main() {
 #endif
     test_w114a_fiber_select_symmetry();
     test_w114a_fiber_pipeline_parity();
+    test_w143d_m12_single_pass_parity();
     test_abi_and_validation();
     test_spsc_ring_mt();
     test_arena_and_rtt_crit();

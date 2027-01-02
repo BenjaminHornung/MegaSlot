@@ -607,7 +607,7 @@ void test_ipc_loopback_all_breakthroughs() {
     for (size_t i = 0; i < kQRow; ++i) CHECK(o_s0[i] == o_solo[i]);
     for (size_t i = 0; i < kQRow; ++i) CHECK(o_s3[i] == o_solo[3 * kQRow + i]);
 
-    // 2. Breakthrough 2: Long-Context Prefill DSA Offload (M=20 -> 3 tiled RPCs: 8+8+4)
+    // 2. Breakthrough 2: Long-Context Prefill DSA Offload (M=20 -> ceil(20 / kMaxDecodeM) tiled RPCs; 2 tiles: 12+8 at M=12)
     {
         constexpr uint32_t kPm = 20u;
         constexpr uint32_t kPast = 64u;
@@ -615,7 +615,8 @@ void test_ipc_loopback_all_breakthroughs() {
         std::vector<float> po(kPm * kQRow, 0.0f), plse(kPm * kQHeads, 0.0f);
         const uint64_t pf_before = sidecar.prefill_rpcs.load();
         CHECK(client.attend_remote_prefill_chunk(0u, 0u, kPm, kPast, pq.data(), pqi.data(), pw.data(), po.data(), plse.data(), 32u, 0u));
-        CHECK(sidecar.prefill_rpcs.load() == pf_before + 3u); // ceil(20 / 8) == 3 tiles
+        constexpr uint64_t kExpectTiles = (kPm + kMaxDecodeM - 1u) / kMaxDecodeM;
+        CHECK(sidecar.prefill_rpcs.load() == pf_before + kExpectTiles); // ceil(20 / 12) == 2 tiles
         CHECK(client.stats(true).prefill_offload_calls == 1u);
         for (float v : plse) CHECK(std::isfinite(v));
     }

@@ -5598,6 +5598,16 @@ private:
     // the live scan length instead of the physical slot cap to the stream-index partitioner.
     bool                  b4_local_topk_reuse_ = false;
     bool                  b4_active_len_grid_  = false;
+    // Wave-143-C (default OFF): NEFON_B4_V4_COMPACT_PRO7_UNLOCK lifts the W125-B1 Pro-VII multi-slot
+    // veto in b4_step_compaction_eligible() WITHOUT requiring NEFON_B4_LOCAL_TOPK_REUSE, by making the
+    // m=1 top-K reuse opt-in effective inside a compacted pass only. Sound because a compacted pass is
+    // dsa_read_only, b4_packet_will_use_pro7_route() is forced false while b4_pair_compact_.active, and
+    // the only remote multi-slot RPC requires !v4_m2_reuse_topk_here (see
+    // nemochonk_w143_c_elastic12_v4compact_gdp.hpp for the [C] proof).
+    bool                  b4_v4_compact_pro7_unlock_ = false;
+    // Wave-143-C (default OFF): NEFON_B4_GDP_FULLOCC_EARLY_STOP routes the M=9..16 decay+beta pair to
+    // the early-stop-capable full-occupancy kernel instead of falling back to the 3-CTA legacy path.
+    bool                  b4_gdp_fullocc_early_stop_ = false;
     bool b4_pkt_indexer_enabled_ = false;
     int b4_pkt_partitions_ = 0; // scoped to forward_batch_verify, zero selects legacy
     int b4_pkt_max_slot_rows_ = 0; // scoped to forward_batch_verify, [1..5]
@@ -6445,6 +6455,10 @@ private:
     B4PairCompactionState b4_pair_compact_{};
     BatchDecodePacket h_batch_pkt_compact_{};                // host mirror of the compacted packet (capture / eager host logic)
     // Methods (defined in nemochonk_engine.cu).
+    // Wave-143-C: the ONE derivation of the isolated slot manager config (Elastic-12 aware). Both
+    // configure() sites (ctor and init_pro7_dual_gpu_if_enabled) call this so the per-slot cap can no
+    // longer be latched from the pre-promotion batch_mtp_max_k_.
+    [[nodiscard]] batch_mtp_iso::BatchMtpSlotStateManager::Config make_batch_mtp_iso_config() const noexcept;
     void b4_setup_ctrl_region(size_t idx_score_bytes, bool idx_scores_is_shared_big_tail,
                               size_t shared_big_bytes, size_t dsa_alias_need_bytes) noexcept;
     [[nodiscard]] bool b4_step_compaction_eligible(int M, int B, int max_row_len = -1) const noexcept;

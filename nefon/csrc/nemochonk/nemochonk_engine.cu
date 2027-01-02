@@ -1,5 +1,6 @@
 #include "nemochonk_engine.hpp"
 #include "nemochonk_w142_a_elastic12_draft.hpp"
+#include "nemochonk_w143_c_elastic12_v4compact_gdp.hpp" // Wave-143-C: Elastic-12 caps + Pro-VII compaction unlock + W136-C early stop (pure C++20)
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
 #include "nemochonk_hot_decode_w90.hpp"
 #include "nemochonk_w128_a_pkt_indexer.hpp"
@@ -10507,6 +10508,9 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
     // Wave-123-E (Astra 6.3 High Rank A + Rank B): both opt-in, default OFF (clean live A/B).
     b4_local_topk_reuse_ = resolve_bool_env("NEFON_B4_LOCAL_TOPK_REUSE", false);
     b4_active_len_grid_  = resolve_bool_env("NEFON_B4_ACTIVE_LEN_SCAN_GRID", false);
+    // Wave-143-C (both default OFF = bit-identical legacy).
+    b4_v4_compact_pro7_unlock_ = resolve_bool_env("NEFON_B4_V4_COMPACT_PRO7_UNLOCK", false);
+    b4_gdp_fullocc_early_stop_ = resolve_bool_env("NEFON_B4_GDP_FULLOCC_EARLY_STOP", false);
     b4_pkt_indexer_enabled_ = resolve_bool_env("NEFON_B4_PKT_DRIVEN_INDEXER", false);
     b4_pkt_indexer_calls_.store(0, std::memory_order_relaxed);
     b4_pkt_indexer_fallbacks_.store(0, std::memory_order_relaxed);
@@ -12986,18 +12990,8 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
                 }
             }
             if (batch_mtp_isolated_) {
-                batch_mtp_iso::BatchMtpSlotStateManager::Config iso_cfg{};
-                iso_cfg.max_batch_slots = max_batch_slots_;
-                iso_cfg.max_draft_k = elastic12_ ? 4 : batch_mtp_max_k_;
-                iso_cfg.mtp_kv_cap = mtp_kv_cap_;
-                iso_cfg.mtp_idx_cap = mtp_idx_cap_;
-                iso_cfg.dsa_slot_cap = batch_effective_max_slot_cap();
-                iso_cfg.dig_window = mtp_dig_window_;
-                iso_cfg.dig_sink = mtp_dig_sink_;
-                iso_cfg.dig_active = dig_mtp_active();
-                iso_cfg.slab_mode = batch_slab_mode_ || w49a_batch_disjoint_active();
-                iso_cfg.isolated_mode = true;
-                batch_mtp_slots_.configure(iso_cfg);
+                // Wave-143-C: one Elastic-12-aware derivation (see make_batch_mtp_iso_config).
+                batch_mtp_slots_.configure(make_batch_mtp_iso_config());
                 std::string iso_err;
                 if (!batch_mtp_slots_.validate_config(&iso_err)) {
                     throw std::runtime_error(
@@ -34448,18 +34442,22 @@ void NemoChonkEngine::init_pro7_dual_gpu_if_enabled() noexcept {
                         batch_unlocked_slot_cap_ = pro7_slot_cap;
                     }
                     if (batch_mtp_isolated_) {
-                        batch_mtp_iso::BatchMtpSlotStateManager::Config iso_cfg{};
-                        iso_cfg.max_batch_slots = max_batch_slots_;
-                        iso_cfg.max_draft_k = batch_mtp_max_k_;
-                        iso_cfg.mtp_kv_cap = mtp_kv_cap_;
-                        iso_cfg.mtp_idx_cap = mtp_idx_cap_;
-                        iso_cfg.dsa_slot_cap = batch_effective_max_slot_cap();
-                        iso_cfg.dig_window = mtp_dig_window_;
-                        iso_cfg.dig_sink = mtp_dig_sink_;
-                        iso_cfg.dig_active = dig_mtp_active();
-                        iso_cfg.slab_mode = batch_slab_mode_ || w49a_batch_disjoint_active();
-                        iso_cfg.isolated_mode = true;
-                        batch_mtp_slots_.configure(iso_cfg);
+                        // Wave-143-C Pillar 1 (the W142-A live catch): this reconfigure used to latch
+                        // iso_cfg.max_draft_k = batch_mtp_max_k_ -- which is still NEFON_BATCH_MTP_K
+                        // here because the Elastic-12 promotion to 3/4 happens later in the ctor --
+                        // so after a successful Pro-VII multi-slot configure() the very first K=3/4
+                        // Elastic-12 plan died in plan_verify_step() with
+                        // "verify draft_k exceeds configured max_draft_k". Both sites now share the
+                        // single Elastic-12-aware derivation, so the per-slot cap no longer depends
+                        // on when this runs.
+                        batch_mtp_slots_.configure(make_batch_mtp_iso_config());
+                        std::string iso_err;
+                        if (!batch_mtp_slots_.validate_config(&iso_err)) {
+                            std::fprintf(stderr,
+                                "[nemochonk] WARNING: NEFON_PRO7_B4_MULTI_SLOT isolated slot reconfigure "
+                                "rejected (%s) -> keeping the previous isolated config\n", iso_err.c_str());
+                            std::fflush(stderr);
+                        }
                     }
                 }
             } else {
@@ -39231,6 +39229,37 @@ void NemoChonkEngine::b4_setup_ctrl_region(size_t idx_score_bytes, bool idx_scor
     std::fflush(stderr);
 }
 
+batch_mtp_iso::BatchMtpSlotStateManager::Config
+NemoChonkEngine::make_batch_mtp_iso_config() const noexcept
+{
+    batch_mtp_iso::BatchMtpSlotStateManager::Config c{};
+    c.max_batch_slots = max_batch_slots_;
+    // Wave-143-C Pillar 1: W142-A Elastic-12 turns NEFON_BATCH_MTP_K into a per-slot BUDGET with
+    // M = B + sum_b(K_b) <= batch_mtp_max_spec_m_, while any individual slot keeps K_b in {0..4}.
+    // The derivation is a pure function of constants latched in the ctor, so it can never again
+    // depend on WHEN this runs (the pre-W143-C bug: init_pro7_dual_gpu_if_enabled() ran before the
+    // Elastic-12 promotion and latched the pre-promotion batch_mtp_max_k_ as a per-slot cap).
+    const auto w143c_caps = elastic12_
+        ? hf::nemochonk::w143c::derive_elastic12_caps(max_batch_slots_, batch_mtp_max_k_,
+                                                     batch_mtp_max_spec_m_, batch_gdp_delta_max_drafts_)
+        : hf::nemochonk::w143c::legacy_caps(batch_mtp_max_k_);
+    const auto caps = w143c_caps.ok ? w143c_caps
+                                    : hf::nemochonk::w143c::legacy_caps(batch_mtp_max_k_);
+    c.max_draft_k = caps.max_draft_k;
+    c.per_slot_max_draft_k = caps.per_slot_max_draft_k;
+    c.max_total_drafts = caps.max_total_drafts;
+    c.max_packed_m = caps.max_packed_m;
+    c.mtp_kv_cap = mtp_kv_cap_;
+    c.mtp_idx_cap = mtp_idx_cap_;
+    c.dsa_slot_cap = batch_effective_max_slot_cap();
+    c.dig_window = mtp_dig_window_;
+    c.dig_sink = mtp_dig_sink_;
+    c.dig_active = dig_mtp_active();
+    c.slab_mode = batch_slab_mode_ || w49a_batch_disjoint_active();
+    c.isolated_mode = true;
+    return c;
+}
+
 bool NemoChonkEngine::b4_step_compaction_eligible(int M, int B, int max_row_len) const noexcept
 {
     namespace w125b = hf::nemochonk::w125b;
@@ -39252,7 +39281,14 @@ bool NemoChonkEngine::b4_step_compaction_eligible(int M, int B, int max_row_len)
     if (max_row_len >= 0 && cfg_.num_dsa_layers > 0 && max_row_len <= std::max(1, cfg_.dsa_topk)) return false;
     if (!v4_m2_reuse_m1_topk_ || d_v4_m2_raw_topk_ == nullptr || d_v4_m2_raw_counts_ == nullptr) return false;
     if (M > v4_m2_raw_topk_cap_m_) return false;
-    if (pro7_b4_multi_slot_active() && !b4_local_topk_reuse_) return false;   // legacy veto re-scans at m=2
+    // Wave-143-C Pillar 2 (NEFON_B4_V4_COMPACT_PRO7_UNLOCK): the Pro-VII multi-slot veto stays unless
+    // the m=2..k top-K reuse is opted in. The unlock (w143c::pro7_compact_gate) is sound because a
+    // compacted pass can never reach the Pro-VII RPC: b4_packet_will_use_pro7_route() returns false
+    // while b4_pair_compact_.active, and the remote batch RPC requires !v4_m2_reuse_topk_here, which a
+    // compacted pass always violates (the m=2..k reuse is forced on). See
+    // nemochonk_w143_c_elastic12_v4compact_gdp.hpp for the full [C] proof.
+    if (!hf::nemochonk::w143c::pro7_compact_gate(
+            pro7_b4_multi_slot_active(), b4_local_topk_reuse_, b4_v4_compact_pro7_unlock_)) return false;
     return true;
 }
 
@@ -43335,6 +43371,13 @@ void NemoChonkEngine::run_mixer(
                 w136c_in.N1 = bw.gdp_w_beta.rows;
                 w136c_in.K = bw.gdp_w_decay.cols;
                 w136c_in.early_stop_nonnull = (active_v4_early_stop_ != nullptr) ? 1 : 0;
+                // Wave-143-C Pillar 3 (NEFON_B4_GDP_FULLOCC_EARLY_STOP, default 0 = legacy rejection):
+                // the M=12 V4 m=3 pass always carries active_v4_early_stop_, which used to veto the
+                // 144-CTA kernel and fall back to 3 CTAs (3.1% occupancy). The opt-in kernel honours the
+                // same MEGA_EARLY_EXIT_IF_STOPPED() contract as the M<=8 split-K path, so live rows stay
+                // 0-ULP and a stopped CTA stores nothing.
+                w136c_in.early_stop_optin =
+                    (w136c_on && b4_gdp_fullocc_early_stop_ && active_v4_early_stop_ != nullptr) ? 1 : 0;
                 w136c_in.w0 = reinterpret_cast<uintptr_t>(bw.gdp_w_decay.ptr);
                 w136c_in.w1 = reinterpret_cast<uintptr_t>(bw.gdp_w_beta.ptr);
                 w136c_in.x = reinterpret_cast<uintptr_t>(d_mixed_);
@@ -43343,10 +43386,16 @@ void NemoChonkEngine::run_mixer(
                     hf::nemochonk::w136c::evaluate_fullocc(w136c_in);
                 if (w136c_on) hf::nemochonk::w136c::record_dispatch(w136c_dec);
                 if (w136c_dec.eligible) {
-                    w136c_fullocc_done = launch_w136c_bf16_linear_pair_fullocc(
-                        static_cast<const uint16_t*>(bw.gdp_w_decay.ptr), bw.gdp_w_decay.rows, d_buf_decay_,
-                        static_cast<const uint16_t*>(bw.gdp_w_beta.ptr),  bw.gdp_w_beta.rows,  d_buf_beta_,
-                        d_mixed_, M, bw.gdp_w_decay.cols, stream_, active_v4_pair_mall_nt_.dense);
+                    w136c_fullocc_done = w136c_dec.masked_store
+                        ? hf::nemochonk::launch_bf16_pair_fullocc_early_stop(
+                              static_cast<const uint16_t*>(bw.gdp_w_decay.ptr), bw.gdp_w_decay.rows, d_buf_decay_,
+                              static_cast<const uint16_t*>(bw.gdp_w_beta.ptr),  bw.gdp_w_beta.rows,  d_buf_beta_,
+                              d_mixed_, M, bw.gdp_w_decay.cols, active_v4_early_stop_, stream_,
+                              active_v4_pair_mall_nt_.dense)
+                        : launch_w136c_bf16_linear_pair_fullocc(
+                              static_cast<const uint16_t*>(bw.gdp_w_decay.ptr), bw.gdp_w_decay.rows, d_buf_decay_,
+                              static_cast<const uint16_t*>(bw.gdp_w_beta.ptr),  bw.gdp_w_beta.rows,  d_buf_beta_,
+                              d_mixed_, M, bw.gdp_w_decay.cols, stream_, active_v4_pair_mall_nt_.dense);
                     if (micro_occ && w136c_fullocc_done) w138a::record(0, (M + 3) / 4, 12 * M);
                 }
             }
@@ -47631,19 +47680,25 @@ void NemoChonkEngine::run_mixer(
         const bool b4_want_reuse =
             (d_batch_pkt != nullptr) && v4_m2_reuse_m1_topk_ && dsa_read_only && in_v4_micro_m2_ &&
             v4_m2_raw_topk_valid_;
+        // Wave-143-C Pillar 2: inside a compacted pass (b4_pair_compact_.active) the m=1 top-K reuse is
+        // forced on under NEFON_B4_V4_COMPACT_PRO7_UNLOCK, because the Pro-VII route below is hard-
+        // disabled there (b4_packet_will_use_pro7_route() returns false) and the remote batch RPC
+        // requires !v4_m2_reuse_topk_here. Outside a compacted pass the unlock changes nothing.
+        const bool b4_reuse_optin = hf::nemochonk::w143c::reuse_optin(
+            b4_local_topk_reuse_, b4_v4_compact_pro7_unlock_, b4_pair_compact_.active);
         bool b4_pkt_pro7_route = false;
-        if (b4_want_reuse && b4_local_topk_reuse_ && pro7_b4_multi_slot_active()) {
+        if (b4_want_reuse && b4_reuse_optin && pro7_b4_multi_slot_active()) {
             b4_pkt_pro7_route = b4_packet_will_use_pro7_route(
                 qo, idx_o, M, dsa_sparse_mode, batch_native_2mib, batch_slot_cap);
         }
         const bool b4_reuse_veto_pro7 =
             (d_batch_pkt != nullptr) &&
             hf::nemochonk::w123::b4_reuse_veto_pro7(
-                b4_local_topk_reuse_, pro7_b4_multi_slot_active(), b4_pkt_pro7_route);
+                b4_reuse_optin, pro7_b4_multi_slot_active(), b4_pkt_pro7_route);
         // Fix A1 stash contract (flag ON only): the m=1 stash must belong to the identical packet
         // (generation, layer, M, slot ids/bases, row lens, last positions, prefix lens, masks).
         bool b4_stash_ok = true;
-        if (b4_want_reuse && b4_local_topk_reuse_ && !b4_reuse_veto_pro7 && h_batch_pkt_ != nullptr) {
+        if (b4_want_reuse && b4_reuse_optin && !b4_reuse_veto_pro7 && h_batch_pkt_ != nullptr) {
             hf::nemochonk::w123::B4PktRows rows{};
             rows.gdp_slots      = h_batch_pkt_->gdp_slots;
             rows.slot_phys_base = h_batch_pkt_->slot_phys_base;

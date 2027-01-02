@@ -182,7 +182,7 @@ static_assert(hf::pro7_sidecar::kDsaLayers == 8u &&
               hf::pro7_sidecar::kIdxDim == 128u &&
               hf::pro7_sidecar::kK4V2RowBytes == 240ull &&
               hf::pro7_sidecar::kIdxI4RowBytes == 72ull &&
-              hf::pro7_sidecar::kMaxDecodeM == 8u,
+              hf::pro7_sidecar::kMaxDecodeM == 12u,
               "Core v7.5-S geometry mismatch");
 
 inline constexpr const char* kDefaultShmName         = "/dev/shm/megaslot_pro7.shm";
@@ -1389,7 +1389,7 @@ public:
             return false;
         }
 
-        constexpr uint32_t kTileM = hf::pro7_sidecar::kMaxDecodeM; // 8 rows per RPC (73.7 KiB <= 140 KiB slot)
+        constexpr uint32_t kTileM = hf::pro7_sidecar::kMaxDecodeM; // 12 rows per RPC (110,784 B <= 140 KiB slot)
         constexpr size_t kQRow = hf::pro7_sidecar::kQHeads * hf::pro7_sidecar::kHeadDim;
         constexpr size_t kIdxRow = hf::pro7_sidecar::kIdxHeads * hf::pro7_sidecar::kIdxDim;
         constexpr size_t kWRow = hf::pro7_sidecar::kIdxHeads;
@@ -1513,7 +1513,7 @@ public:
     //      next contiguous AppendKvChunk overwrites from start_pos (fold, 0 RPC). Any read that
     //      could observe diverged sidecar state (pending partial Box64 block, stale top-K stash,
     //      stale tail beyond the frontier) first issues an eager-equivalent per-layer ResetSeq.
-    //      Opcodes 0..18 and kShmAbiVer == 1 are untouched.
+    //      Opcodes 0..18 unchanged; kShmAbiVer bumped to 2 in W143-D for kMaxDecodeM=12.
     void set_lazy_truncate(bool on) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         // Hooks key off lazy_dirty_count_, not the enable bit, so a failed/skipped flush here is

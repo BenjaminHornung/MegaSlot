@@ -69,7 +69,7 @@ inline constexpr uint32_t kIdxGroupSize       = 32u;
 inline constexpr uint32_t kIdxNumGroups       = kIdxDim / kIdxGroupSize; // 4
 inline constexpr uint32_t kDefaultTopK        = 2048u;
 inline constexpr uint32_t kMaxTopK            = 4096u;
-inline constexpr uint32_t kMaxDecodeM         = 8u;
+inline constexpr uint32_t kMaxDecodeM         = 12u;
 inline constexpr uint32_t kMaxPrefillChunkM   = 2048u;
 inline constexpr uint32_t kBoxBlockSize       = 64u;
 inline constexpr uint32_t kLayerAll           = 0xFFu;
@@ -151,14 +151,14 @@ inline constexpr double kRttCritM4Bx550Sync8Us = 142.8;
 enum class Pro7Opcode : uint16_t {
     Noop                = 0,
     AppendKvChunk       = 1, // APPEND_KV_CHUNK
-    DsaDecodeStep       = 2, // DSA_DECODE_STEP (M in [1..8])
+    DsaDecodeStep       = 2, // DSA_DECODE_STEP (M in [1..12])
     DsaPrefillChunk     = 3, // DSA_PREFILL_CHUNK (M in [1..2048])
     ResetSeq            = 4, // RESET_SEQ (O(1) reset or truncate to past_len)
     PingRttBench        = 5, // PING_RTT_BENCH (doorbell + payload echo)
     Shutdown            = 6, // SHUTDOWN (clean persistent-kernel exit)
     Ep2LoadExpert       = 7, // separate EP2 channel, never accepted by validate_cmd
     Ep2RunLayer         = 8,
-    // --- Wave-108A Append-Only Extensions (zero ABI break, kShmAbiVer == 1) ---
+    // --- Wave-108A Append-Only Extensions (zero layout shift; kShmAbiVer bumped to 2 in W143-D for kMaxDecodeM=12) ---
     DsaDecodeRolmR2           = 9,  // ROLM Pass-2 / LEND donor qo=7 far-query (q_attn only, 0 indexer scan)
     DsaDecodeBatchSlots       = 10, // Batched B=1..4 disjoint multi-slot remote-DSA in 1 OCuLink RPC
     ConfigureSlots            = 11, // Partition 6.20M HBM2 into B in [1..4] disjoint Box64-aligned slots
@@ -323,7 +323,7 @@ PRO7_HD constexpr uint64_t batch_slots_rsp_bytes(uint32_t n_slots) noexcept {
 
 inline constexpr uint32_t kShmMagic0 = 0x5250534Du; // "MSPR"
 inline constexpr uint32_t kShmMagic1 = 0x31563730u; // "07V1"
-inline constexpr uint32_t kShmAbiVer = 1u;
+inline constexpr uint32_t kShmAbiVer = 2u; // W143-D: bumped 1 -> 2 for kMaxDecodeM 8 -> 12
 
 // SplitMix64 hash over raw bytes (byte-order deterministic on little-endian x86_64/amdgcn).
 PRO7_HD uint64_t splitmix64_mix(uint64_t x) noexcept {
@@ -547,7 +547,7 @@ PRO7_HD uint64_t append_payload_bytes(uint32_t n_tok, uint32_t n_skv, bool dual_
 }
 
 // ---------------------------------------------------------------------------
-// 3b. Wave-109 Track C: Pro7Opcode 12..18 Wire ABIs (Zero Collisions, kShmAbiVer == 1)
+// 3b. Wave-109 Track C: Pro7Opcode 12..18 Wire ABIs (Zero Collisions; kShmAbiVer bumped to 2 in W143-D)
 //     1:1 aligned with:
 //       - engine_contract_pro7_brain_v1.json
 //       - engine_contract_fou_b4_rewind_v1.json
@@ -565,7 +565,7 @@ inline constexpr uint32_t kShadowHeadVocabSize      = 147456u;
 inline constexpr uint32_t kShadowHeadDefaultDim     = 3072u; // Core v7.5-S / v8 hidden dim
 inline constexpr uint32_t kShadowHeadMaxDim         = 4096u; // Supports both d=3072 and d=4096
 inline constexpr uint32_t kShadowHeadMaxK           = 512u;
-inline constexpr uint32_t kShadowHeadMaxRows        = kMaxDecodeM; // 8
+inline constexpr uint32_t kShadowHeadMaxRows        = kMaxDecodeM; // 12
 inline constexpr uint32_t kShadowHeadTail4bStart    = 49152u;
 inline constexpr uint32_t kShadowHeadTail4bRows     = 98304u;
 inline constexpr uint64_t kShadowHeadSparse512Bytes = 3145728ull;   // 512 * 3072 * 2 B = 3.0 MiB
@@ -586,7 +586,7 @@ inline constexpr uint32_t kShAlarmLoopCollapse  = 1u << 1;
 inline constexpr uint32_t kShAlarmTop1Flip      = 1u << 2;
 
 struct alignas(64) Pro7ShadowHeadReqHdr {
-    uint32_t n_rows;            // [ 0.. 3] 1..8
+    uint32_t n_rows;            // [ 0.. 3] 1..12
     uint32_t candidate_k;       // [ 4.. 7] 1..512
     uint32_t hidden_dim;        // [ 8..11] multiple of 64 in [64..4096] (default 3072 or 4096)
     uint32_t vocab_size;        // [12..15] <= 147456
@@ -1489,7 +1489,7 @@ struct Pro7ShmLayout {
     static constexpr uint64_t kRspRingRegion    = 0x00002000ull;
     static constexpr uint64_t kQoSlabOffset     = 0x00005000ull;
     static constexpr uint64_t kQoSlotCount      = 64ull;
-    static constexpr uint64_t kQoSlotBytes      = 140ull * 1024ull; // covers up to M=8 Q (73,856 B) + O (66,048 B)
+    static constexpr uint64_t kQoSlotBytes      = 140ull * 1024ull; // covers up to M=12 req (110,784 B) or rsp (99,072 B) in separate cmd/rsp slabs
     static constexpr uint64_t kQoSlabBytes      = kQoSlotCount * kQoSlotBytes; // 8,960 KiB
     static constexpr uint64_t kAppendSlabOffset = 0x008C5000ull;
     static constexpr uint64_t kAppendSlotCount  = 4ull;
@@ -1636,8 +1636,9 @@ struct Pro7Hbm2ArenaLayout {
         if (cfg.hot_experts_bytes > 0) return cfg.hot_experts_bytes;
         if (cfg.k_pro == 0) return 0ull;
         if (cfg.k_pro == 96u) return kPro7HotExperts96Bytes;
+        __extension__ using u128_t = unsigned __int128;
         return static_cast<uint64_t>(
-            (static_cast<unsigned __int128>(kPro7HotExperts96Bytes) * cfg.k_pro + 48u) / 96u);
+            (static_cast<u128_t>(kPro7HotExperts96Bytes) * cfg.k_pro + 48u) / 96u);
     }
 
     // Analytic W93-R3 linear token estimate (rounded to nearest token, matching spec table §1.2:

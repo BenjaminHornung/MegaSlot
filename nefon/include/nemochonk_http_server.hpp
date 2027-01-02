@@ -24,6 +24,7 @@
 #include "nemochonk_dual_knob_allocator.hpp"  // Wave-95 Part B: Dual-Knob Compute Allocator (AB)
 #include "nemochonk_specsplice_k12.hpp"       // Wave-97: SpecSplice-K12 (K in [4..15], default OFF)
 #include "nemochonk_w134_e_threeway_draft_fusion.hpp" // Wave-134-E: 3-Way Zero-VRAM Draft Fusion (default OFF)
+#include "nemochonk_w143_a_vcache_grammar_drafter.hpp" // Wave-143-A: CCD0 V-Cache async grammar/suffix drafter + certified K=0 MTP (default OFF)
 #include "nemochonk_batch_cow_prefix.hpp"     // Wave-97 T4: opt-in B=2..4 Shared CoW Prefix Tree
 #include "nemochonk_idle_gap_scheduler.hpp"   // Wave-98 T3: opt-in preemptible tool-call idle-gap scheduler
 #include "nemochonk_perf_audit.hpp"           // Wave-98 T3: silent-fallback conflict checker & audit header
@@ -10804,6 +10805,11 @@ inline void append_batch_timing_json(nlohmann::json& timings, const NemoChonkGen
 template <typename Backend>
 class HeteroStreamBatchRunner {
 public:
+    // Wave-143-A (default OFF): the server OWNS the drafter (it is the only place that has the
+    // decoded vocabulary); the runner only observes a non-owning pointer. Null = flag off, and
+    // every hook is a single pointer test, so the default path is free.
+    void set_vcache_drafter(w143a::VCacheGrammarDrafter* d) noexcept { vcache_drafter_ = d; }
+
     struct Options {
         bool b4_allow_shared_lora = false; // W108-E (P0-3): shared-LoRA B=4 without HugePage unlock
         int max_slots = 4;
@@ -11176,6 +11182,8 @@ private:
         std::shared_ptr<const TokenLogprobEntry> logprob;
         bool finish_after = false;
     };
+
+    w143a::VCacheGrammarDrafter* vcache_drafter_ = nullptr; // W143-A: non-owning, server-owned
 
     struct ActiveSlot {
         Request req;
@@ -11805,6 +11813,19 @@ private:
                 s->symbol_trie = std::make_unique<w134e::CpuSymbolSchemaTrieDrafter>();
                 const size_t n_toks = std::min<size_t>(16384, s->req.prompt.size());
                 s->symbol_trie->insert_sequence(s->req.prompt.data() + (s->req.prompt.size() - n_toks), n_toks);
+            }
+            // Wave-143-A (default OFF): arm the CCD0 drafter once, then reset + seed this slot's
+            // 64K-token rolling window with the prompt tail. Both calls are O(1) publishes plus a
+            // single notify; the worker does all indexing off the decode critical path.
+            if (opt_.b4_studio_turbo && backend_bmtp_max_k() >= 1) {
+                if (vcache_drafter_ && slot < w143a::kSlots) {
+                    vcache_drafter_->reset_slot(slot);
+                    const size_t n_toks = std::min<size_t>(w143a::kRingToks, s->req.prompt.size());
+                    if (n_toks > 0) {
+                        vcache_drafter_->seed_prompt(
+                            slot, s->req.prompt.data() + (s->req.prompt.size() - n_toks), n_toks);
+                    }
+                }
             }
             if (s->req.live_monitor && s->req.live_turn_seq > 0) {
                 s->req.live_monitor->assign_slot(s->req.live_turn_seq, slot, /*mark_prefill=*/false);
@@ -12603,6 +12624,7 @@ private:
                                   std::shared_ptr<const TokenLogprobEntry> lp = {}) {
         if (s.splice) s.splice->append(tok);
         if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
+        if (vcache_drafter_ && slot < w143a::kSlots) vcache_drafter_->publish_token(slot, tok); // W143-A
         const int queued_now = static_cast<int>(s.pending_out_q.size()) + (s.has_deferred ? 1 : 0);
         const bool fin_after = (s.emitted + queued_now + 1 >= s.max_new);
         if (s.pending_out_q.empty() && !s.has_deferred && s.mailbox->try_push(tok, lp)) {
@@ -13229,6 +13251,7 @@ private:
                 b4_splice::Round splice(b4_splice::Config::from_env());
                 w134e::FusionStep fusion; // W134-E (default OFF): Stage-2 SymbolTrie -> FastMTP fusion ledger
                 bool w137e_full_cover_skip = false; // Wave-137-E: hoisted so fusion block can skip re-fuse
+                bool w143a_k0_skip = false;         // Wave-143-A: hoisted so post-verify can attribute it
                 bool w137b_trie_armed = false;      // Wave-137-B: hoisted for post-verify zero-sync trie telemetry
                 bool w137b_backoff_pending[NemoChonkEngine::MAX_BATCH_SLOTS] = {};
                 try {
@@ -13384,11 +13407,46 @@ private:
                                     for (int j = 0; j < k; ++j) w137e_prefill_res.draft_ids[b][j] = raw[j];
                                 }
                             }
+                            // Wave-143-A (default OFF): read the CCD0 worker's precomputed drafts
+                            // BEFORE launching MTP. When every active slot is fully covered and
+                            // certified, the whole GPU MTP pass is skipped and the exact host
+                            // drafts go straight into the unchanged verify (TVD=0). Adds no GPU
+                            // sync and no graph key, so W137-D Zero-Sync is unaffected.
+                            NemoChonkEngine::BatchMtpDraftResult w143a_prefill{};
+                            if (!w136b_full_skip && !w137e_full_cover_skip && vcache_drafter_ &&
+                                vcache_drafter_->k0_enabled() && B <= w143a::kSlots) {
+                                int w143a_want[w143a::kSlots] = {};
+                                w143a::Draft w143a_drafts[w143a::kSlots];
+                                for (int b = 0; b < B; ++b) {
+                                    w143a_want[b] = slot_max_k[static_cast<size_t>(b)];
+                                    w143a_drafts[b] = vcache_drafter_->read_draft(b);
+                                }
+                                const auto w143a_k0 =
+                                    vcache_drafter_->evaluate_k0(B, w143a_want, w143a_drafts, budget);
+                                if (w143a_k0.skip) {
+                                    w143a_k0_skip = true;
+                                    for (int b = 0; b < B; ++b) {
+                                        w143a_prefill.draft_k[b] = w143a_k0.k[b];
+                                        for (int j = 0; j < w143a_k0.k[b] && j < 4; ++j) {
+                                            w143a_prefill.draft_ids[b][j] = w143a_drafts[b].ids[j];
+                                        }
+                                    }
+                                }
+                            }
                             if (w136b_full_skip) {
                                 // No MTP run: clear draft prob so W134-D NoDraft EMA rescue engages.
                                 for (int b = 0; b < B; ++b) eng.clear_spliced_draft_prob(dec[b]);
                                 draft_res = splice.select(B, budget, /*keep_shape=*/false,
                                     []() { return NemoChonkEngine::BatchMtpDraftResult{}; });
+                            } else if (w143a_k0_skip) {
+                                // Wave-143-A: certified K=0. No MTP pass runs at all (-3.5 ms/step
+                                // of GPU draft time); the exact host drafts feed the unchanged
+                                // verify, so the sampled distribution is bit-identical (TVD=0).
+                                // Clear draft prob so W134-D NoDraft EMA rescue engages, exactly
+                                // like the W136-B Lever-1 and W137-E skips do.
+                                for (int b = 0; b < B; ++b) eng.clear_spliced_draft_prob(dec[b]);
+                                draft_res = w143a_prefill;
+                                splice.skip = false; // W143-A has its own b4_vcache_drafter_k0_skips
                             } else if (w137e_full_cover_skip) {
                                 // W137-E: full-cover skip (SpecSplice or SymbolTrie). No MTP run.
                                 // Clear draft prob so W134-D NoDraft EMA rescue engages (same as W136-B Lever 1).
@@ -13620,6 +13678,12 @@ private:
                         }
                     }
                     const int dk_r = std::max(0, draft_res.zero_sync ? v_res.draft_k[b] : draft_res.draft_k[b]); // W134-C: real n_emit from the Verify sync
+                    // Wave-143-A: per-slot online acceptance EMA + certified-K=0 self-protection.
+                    // This is the ONLY accountant: a rejection drops the slot back to K>=2 on the
+                    // very next step and clears the consecutive-skip streak.
+                    if (vcache_drafter_ && slot < w143a::kSlots) {
+                        vcache_drafter_->note_verify(slot, dk_r, v_res.n_accepted[b], w143a_k0_skip);
+                    }
                     if (slot_max_k[static_cast<size_t>(b)] > 0) {
                         const int n_acc = std::clamp(v_res.n_accepted[b], 0, dk_r);
                         w124::stats.verify(dk_r, n_acc);
@@ -13662,6 +13726,7 @@ private:
                         s.pending_input = tok;
                         if (s.splice) s.splice->append(tok);
                         if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
+                        if (vcache_drafter_ && slot < w143a::kSlots) vcache_drafter_->publish_token(slot, tok); // W143-A
                         s.just_closed_think = is_forced && tok == s.think_close_id;
                         if (!is_forced && tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         if (s.mailbox->try_push(tok, {})) {
@@ -13712,6 +13777,7 @@ private:
                         s.pending_input = tok;
                         if (s.splice) s.splice->append(tok);
                         if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
+                        if (vcache_drafter_ && slot < w143a::kSlots) vcache_drafter_->publish_token(slot, tok); // W143-A
                         if (tok >= 0 && tok < V) s.pen_counts[static_cast<int32_t>(tok)] += 1;
                         const bool prev_in_think = s.in_think;
                         const bool suppressed_close = observe_slot_think_token(s, tok, /*is_forced=*/false);
@@ -13960,6 +14026,7 @@ private:
             s.pending_input = tok;
             if (s.splice) s.splice->append(tok);
             if (s.symbol_trie) s.symbol_trie->append(tok); // W134-E
+            if (vcache_drafter_ && slot < w143a::kSlots) vcache_drafter_->publish_token(slot, tok); // W143-A
             if (!is_forced_tok && tok >= 0 && tok < V) {
                 s.pen_counts[static_cast<int32_t>(tok)] += 1;
             }
@@ -14614,6 +14681,12 @@ private:
 
     std::once_flag grammar_vocab_once_;
     std::shared_ptr<const GrammarVocabIndex> grammar_vocab_;
+    // Wave-143-A (default OFF): one CCD0-pinned drafter shared by all 4 slots, so repo symbols
+    // indexed by one pi agent accelerate the others. It holds a non-owning pointer into
+    // grammar_vocab_->token_bytes, which the shared_ptr above keeps alive for the server.
+    std::once_flag vcache_arm_once_;
+    std::unique_ptr<w143a::VCacheGrammarDrafter> vcache_drafter_;
+    void vcache_drafter_arm();
     std::once_flag bp3_lut_once_;
     std::shared_ptr<const std::array<std::uint16_t, ::nefon::bp3::kVocabSize>> bp3_lut_;
     std::once_flag nowait_tokens_once_;

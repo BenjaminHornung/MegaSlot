@@ -33,6 +33,17 @@
 // This header is pure C++20 (no CUDA/HIP): eligibility + telemetry + the exact reference arithmetic
 // used by the CPU oracle (test_w136_c_gdp_launch_collapse_cpu.cpp). The HIP kernel in
 // nemochonk_quant.cu (w136c_bf16_pair_fullocc_kernel) mirrors ref_lane_dot() below verbatim.
+//
+// ---- Wave-143-C: opt-in d_early_stop (NEFON_B4_GDP_FULLOCC_EARLY_STOP, default "0") --------------
+// Wave-141 live soak: b4_gdp_launch_collapse_fallbacks = 220,880, all from the two structural gates
+// (M in {4,8} -> MTooSmall, M=12 -> EarlyStop because active_v4_early_stop_ is non-null on every V4
+// micro pass). The M<=8 passes keep the 96-CTA bf16_gemv_pair_splitk_kernel (do NOT widen the window:
+// that path is already full-occupancy). The M=12 pass, however, only needs the M>8 kernel to honour
+// the same scalar early-exit the M<=8 kernel already honours: MEGA_EARLY_EXIT_IF_STOPPED() at the
+// kernel top, i.e. "flag set -> store nothing". With early_stop_optin = 1 the decision stays eligible
+// and records masked_store = 1 so the dispatcher launches
+// w143c_bf16_pair_fullocc_early_stop_kernel (nemochonk_kernels.cu), the bit-identical twin of
+// w136c_bf16_pair_fullocc_kernel plus that one predicated exit. flag == 0 => 0-ULP by construction.
 #pragma once
 
 #include <atomic>
@@ -55,6 +66,11 @@
 namespace hf::nemochonk::w136c {
 
 inline constexpr const char* kEnvName = "NEFON_B4_GDP_LAUNCH_COLLAPSE";
+// Wave-143-C: opt-in d_early_stop for the M=9..16 kernel (default "0" = legacy EarlyStop rejection).
+// Without it the M=12 (V4 m=3) decay+beta pass can never take the 144-CTA path on the v4 micro loop,
+// because NEFON_V4_M2_REUSE_M1_TOPK keeps active_v4_early_stop_ non-null there (wave-141 soak:
+// b4_gdp_launch_collapse_fallbacks = 220,880, launches_saved = 0).
+inline constexpr const char* kEnvEarlyStopName = "NEFON_B4_GDP_FULLOCC_EARLY_STOP";
 
 // W111-A M<=16 split-K window; M<=8 already uses the 96-CTA bf16_gemv_pair_splitk_kernel.
 inline constexpr int kFulloccMinM = 9;
@@ -105,6 +121,12 @@ struct LaunchCollapseTelemetry {
     return on;
 }
 
+// Wave-143-C: NEFON_B4_GDP_FULLOCC_EARLY_STOP (bool, default "0" = legacy EarlyStop rejection).
+[[nodiscard]] inline bool early_stop_enabled() noexcept {
+    static const bool on = parse_flag(hf::env::get(kEnvEarlyStopName));
+    return on;
+}
+
 namespace detail {
 struct FlagMirror {
     FlagMirror() noexcept {
@@ -129,7 +151,7 @@ enum class FulloccIneligible : int {
     MTooLarge,         // M > 16 outside the W111-A window (prefill-style dispatchers)
     NRange,            // N0 <= 0 || N1 <= 0 || N0 + N1 > 128
     KNotTileMultiple,  // K % 64 != 0 (tail handling in the legacy kernel; out of scope)
-    EarlyStop,         // d_early_stop != nullptr (legacy M>8 branch requires nullptr too)
+    EarlyStop,         // d_early_stop != nullptr and the W143-C opt-in kernel is not enabled
     Misaligned,        // W0 / W1 / x not 16 B aligned
     AddToY,            // legacy pair path always uses add_to_y = false
 };
@@ -142,6 +164,10 @@ struct FulloccEligibilityInput {
     int N1 = 0;
     int K = 0;
     int early_stop_nonnull = 0;
+    // Wave-143-C: 1 when NEFON_B4_GDP_FULLOCC_EARLY_STOP=1, i.e. the early-stop-capable kernel
+    // (w143c_bf16_pair_fullocc_early_stop_kernel) may be dispatched and must be launched with
+    // d_early_stop. 0 keeps the legacy "M>8 requires d_early_stop == nullptr" convention.
+    int early_stop_optin = 0;
     uintptr_t w0 = 0;
     uintptr_t w1 = 0;
     uintptr_t x = 0;
@@ -151,6 +177,7 @@ struct FulloccEligibilityInput {
 struct FulloccDecision {
     bool eligible = false;
     FulloccIneligible reason = FulloccIneligible::None;
+    bool masked_store = false; // Wave-143-C: launch with d_early_stop (early-exit + no store when set)
     int grid_x = 0;           // ceil(N_tot / 8)
     int grid_y = 0;           // M
     int threads = kFulloccThreads;
@@ -182,11 +209,12 @@ W136C_HD inline FulloccDecision evaluate_fullocc(const FulloccEligibilityInput& 
     if (in.M > kFulloccMaxM) return fail(FulloccIneligible::MTooLarge);
     if (in.N0 <= 0 || in.N1 <= 0 || n_tot > kMaxPairNTot) return fail(FulloccIneligible::NRange);
     if (in.K <= 0 || (in.K % kFulloccKTile) != 0) return fail(FulloccIneligible::KNotTileMultiple);
-    if (in.early_stop_nonnull) return fail(FulloccIneligible::EarlyStop);
+    if (in.early_stop_nonnull && !in.early_stop_optin) return fail(FulloccIneligible::EarlyStop);
     if ((in.w0 & 15u) != 0u || (in.w1 & 15u) != 0u || (in.x & 15u) != 0u) return fail(FulloccIneligible::Misaligned);
     if (in.add_to_y) return fail(FulloccIneligible::AddToY);
     d.eligible = true;
     d.reason = FulloccIneligible::None;
+    d.masked_store = (in.early_stop_nonnull != 0);
     return d;
 }
 

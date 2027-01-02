@@ -46,6 +46,8 @@ inline constexpr uint32_t kSplitkMaxBlk128 = 4096u;
 inline constexpr uint32_t kSplitkBankAlignBytes = 128u;
 inline constexpr uint32_t kKernargAlignment = 64u;
 inline constexpr uint32_t kMinRingCapacity = 4096u;
+inline constexpr uint32_t kDefaultB4RingCapacity = 8192u;
+inline constexpr uint32_t kMaxConfiguredRingCapacity = 32768u;
 inline constexpr uint32_t kInvalidKernargOffset = std::numeric_limits<uint32_t>::max();
 
 inline constexpr size_t kBridgePageBytes = 4096u;
@@ -224,6 +226,16 @@ inline uint32_t compute_required_ring_capacity(uint32_t packet_count) noexcept {
     const uint32_t cap = next_pow2_u32(packet_count * 2u);
     if (cap == 0u) return 0u;
     return std::max(kMinRingCapacity, cap);
+}
+
+inline uint32_t compute_required_ring_capacity_with_min(uint32_t packet_count,
+                                                        uint32_t min_ring_capacity) noexcept {
+    if (packet_count == 0u || packet_count > (1u << 29)) return 0u;
+    if (min_ring_capacity > (1u << 30)) return 0u;
+    const uint32_t eff_min = next_pow2_u32(std::max(kMinRingCapacity, min_ring_capacity));
+    const uint32_t cap = next_pow2_u32(packet_count * 2u);
+    if (eff_min == 0u || cap == 0u) return 0u;
+    return std::max(eff_min, cap);
 }
 
 inline uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept {

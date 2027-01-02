@@ -57,6 +57,9 @@ struct AqlCompileOptions {
     //   (GL0_INV/GL1_INV) and trailing BARRIER_AND RELEASE=SYSTEM.
     bool dedup_post_barrier_system_acquire = false;
     bool elide_gfx11_intra_agent_release = false;
+    // Wave-143-E: configurable minimum power-of-two ring capacity (default 4096 = legacy-identical;
+    // B=4 M=12 graphs select 8192 / 16384 / 32768 via NEFON_B4_AQL2_RING_SIZE).
+    uint32_t min_ring_capacity = 4096u;
 };
 
 // HSA AQL packet type codes (mirrors hsa_packet_type_t in <hsa/hsa.h>).
@@ -90,6 +93,8 @@ inline constexpr uint16_t kSetupDimensionsMask = 0x0003u;
 
 inline constexpr uint64_t kDefaultWaitTimeoutNs = 2'000'000'000ULL;
 inline constexpr uint32_t kMinRecommendedRingCapacity = 4096u;
+inline constexpr uint32_t kDefaultB4RingCapacity = 8192u;
+inline constexpr uint32_t kMaxConfiguredRingCapacity = 32768u;
 inline constexpr uint32_t kKernargAlignment = 64u;
 
 constexpr uint16_t make_aql_header(AqlPacketType type,
@@ -385,6 +390,11 @@ uint32_t next_pow2_u32(uint32_t x) noexcept;
 
 // Returns max(4096, next_pow2(2 * node_count)), or 0 on invalid/overflowing node_count.
 uint32_t compute_required_ring_capacity(uint32_t node_count) noexcept;
+
+// Returns max(next_pow2(max(4096, min_ring_capacity)), next_pow2(2 * node_count)), or 0 on invalid/overflow.
+// With min_ring_capacity == 4096 this is identical to compute_required_ring_capacity(node_count).
+uint32_t compute_required_ring_capacity_with_min(uint32_t node_count,
+                                                 uint32_t min_ring_capacity) noexcept;
 
 // Checked 64-bit alignment helper rejecting overflow.
 bool checked_align_up_u64(uint64_t value, uint64_t align, uint64_t* out) noexcept;
@@ -734,6 +744,8 @@ struct AqlDualQueueCompileOptions {
     // offloads ONLY queue_hint==2 MtpTail nodes to Q1 with strictly 1 fork + 1 join signal).
     bool coarse_tail_mode = false;
     uint32_t max_cross_queue_signals = 0u; // 0 = unrestricted; coarse tail sets 2u
+    // Wave-143-E: configurable minimum power-of-two ring capacity (default 4096 = legacy-identical).
+    uint32_t min_ring_capacity = kMinRecommendedRingCapacity;
 };
 
 // Wave-92 T3: Pure-C++ eligibility gate shared by nemochonk_engine.cu and CPU/ASan tests.
@@ -914,6 +926,7 @@ struct ReplayQueueOptions {
     bool use_adaptive_wait = false;        // NEFON_AQL_ADAPTIVE_WAIT=1
     uint8_t fence_opt_level = 0u;          // NEFON_AQL_FENCE_OPT (0=conservative, 1=sys-acq dedup, 2=gfx11 GL2 rel elide)
     bool coarse_tail_mode = false;         // Wave-92 T3: NEFON_AQL3_LMHEAD_MTP_OVERLAP coarse 1-fork/1-join tail overlap
+    uint32_t min_ring_capacity = kMinRecommendedRingCapacity; // Wave-143-E: NEFON_B4_AQL2_RING_SIZE (4096..32768, pow2)
 
     static constexpr ReplayQueueOptions recommended_rdna3() noexcept {
         ReplayQueueOptions o{};

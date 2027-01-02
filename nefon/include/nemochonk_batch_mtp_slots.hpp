@@ -419,6 +419,13 @@ public:
         bool dig_active = false;
         bool slab_mode = false;
         bool isolated_mode = false;
+        // Wave-143-C: W142-A Elastic-12 keeps M = B + sum(K_b) <= 12 with any individual K_b in
+        // {0..4}, so `max_draft_k` is a per-slot BUDGET, not a per-slot cap. These three knobs express
+        // the real invariant; all-zero reproduces the pre-W143-C manager exactly. Appended at the end
+        // so existing aggregate initialisers of Config keep their positional meaning.
+        int per_slot_max_draft_k = 0;  // hard per-slot cap; 0 => max_draft_k
+        int max_total_drafts = 0;      // per-step draft budget; 0 => B * per-slot cap
+        int max_packed_m = 0;          // packed row cap; 0 => kMaxSpecM
     };
 
     struct DraftPlan {
@@ -489,6 +496,21 @@ public:
     int dig_guard() const noexcept { return dig_guard_; }
     bool dig_ring_active() const noexcept { return cfg_.dig_active && cfg_.dig_window > 0; }
 
+    // Wave-143-C: the three derived limits. With the new Config fields all zero they are exactly the
+    // pre-W143-C values (per-slot == max_draft_k, budget == B * cap, packed M == kMaxSpecM).
+    int slot_draft_k_cap() const noexcept {
+        const int cap = (cfg_.per_slot_max_draft_k > 0) ? cfg_.per_slot_max_draft_k : cfg_.max_draft_k;
+        return std::clamp(cap, 0, kMaxDraftK);
+    }
+    int draft_budget() const noexcept {
+        if (cfg_.max_total_drafts > 0) return std::min(cfg_.max_total_drafts, kMaxSpecM);
+        return std::min(cfg_.max_batch_slots * slot_draft_k_cap(), kMaxSpecM);
+    }
+    int packed_m_cap() const noexcept {
+        if (cfg_.max_packed_m > 0) return std::clamp(cfg_.max_packed_m, 1, kMaxSpecM);
+        return kMaxSpecM;
+    }
+
     bool validate_config(std::string* err = nullptr) const {
         auto fail = [&](const char* msg) {
             if (err) *err = msg;
@@ -500,7 +522,23 @@ public:
         if (cfg_.max_draft_k < 0 || cfg_.max_draft_k > kMaxDraftK) {
             return fail("max_draft_k out of [0, 4]");
         }
+        if (cfg_.per_slot_max_draft_k < 0 || cfg_.per_slot_max_draft_k > kMaxDraftK) {
+            return fail("per_slot_max_draft_k out of [0, 4]");
+        }
+        if (cfg_.per_slot_max_draft_k > 0 && cfg_.per_slot_max_draft_k < cfg_.max_draft_k) {
+            return fail("per_slot_max_draft_k below the max_draft_k budget");
+        }
+        if (cfg_.max_packed_m < 0 || cfg_.max_packed_m > kMaxSpecM) {
+            return fail("max_packed_m out of [0, 16]");
+        }
         if (cfg_.isolated_mode && cfg_.max_draft_k > 0) {
+            // Wave-143-C: an asymmetric per-slot cap (W142-A Elastic-12) is acknowledged only when the
+            // step can actually place its worst legal plan: B pending rows + the full draft budget.
+            if (cfg_.per_slot_max_draft_k > 0) {
+                if (cfg_.max_batch_slots + draft_budget() > packed_m_cap()) {
+                    return fail("B + draft budget exceeds max_packed_m");
+                }
+            }
             // Four K4-capable slots share 12 drafts. plan_verify_step checks actual packed M.
             if (!(cfg_.max_batch_slots == 4 && cfg_.max_draft_k == 4) &&
                 cfg_.max_batch_slots * (cfg_.max_draft_k + 1) > kMaxSpecM) {
@@ -732,7 +770,7 @@ public:
             out.error = "duplicate slot_ids in draft step";
             return false;
         }
-        const int eff_max_k = std::min(req_max_k, cfg_.max_draft_k);
+        const int eff_max_k = std::min(req_max_k, slot_draft_k_cap());
         const int mtp_pfx = (dig_ring_active() || cfg_.slab_mode) ? 0 : std::max(0, eff_prefix_len - 1);
         for (int b = 0; b < B; ++b) {
             const int s = slot_ids[b];
@@ -825,7 +863,7 @@ public:
                 return false;
             }
             const int dk = draft_k[b];
-            if (dk < 0 || dk > cfg_.max_draft_k) {
+            if (dk < 0 || dk > slot_draft_k_cap()) {
                 out.error = "verify draft_k exceeds configured max_draft_k";
                 return false;
             }
@@ -848,8 +886,10 @@ public:
             const int sb = slot_slice_begin(s, mtp_pfx);
             const int se = slot_slice_end(s, mtp_pfx);
             for (int k = 0; k <= dk; ++k) {
-                if (M >= kMaxSpecM) {
-                    out.error = "packed M exceeds MAX_BATCH_SPEC_M";
+                if (M >= packed_m_cap()) {
+                    out.error = (packed_m_cap() < kMaxSpecM)
+                        ? "packed M exceeds configured max_packed_m"
+                        : "packed M exceeds MAX_BATCH_SPEC_M";
                     return false;
                 }
                 out.row_slot_ids[M] = s;
@@ -882,6 +922,10 @@ public:
         }
         out.total_m = M;
         out.total_drafts = total_drafts;
+        if (total_drafts > draft_budget()) {
+            out.error = "verify draft total exceeds per-step budget";
+            return false;
+        }
         out.all_mtp_fit = all_fit;
         out.ok = true;
         return true;
@@ -912,7 +956,7 @@ public:
                 out.error = "commit slot_id out of range";
                 return false;
             }
-            const int dk = std::clamp(draft_k[b], 0, cfg_.max_draft_k);
+            const int dk = std::clamp(draft_k[b], 0, slot_draft_k_cap());
             const int acc = std::clamp(accepted_k[b], 0, dk);
             const int adv = 1 + acc;
             SlotMtpState& st = slots_[size_t(s)];

@@ -326,6 +326,17 @@ uint32_t compute_required_ring_capacity(uint32_t node_count) noexcept {
     return std::max(kMinRecommendedRingCapacity, cap);
 }
 
+uint32_t compute_required_ring_capacity_with_min(uint32_t node_count,
+                                                 uint32_t min_ring_capacity) noexcept {
+    if (node_count == 0u || node_count > (1u << 29)) return 0u;
+    if (min_ring_capacity > (1u << 30)) return 0u;
+    const uint32_t eff_min = next_pow2_u32(std::max(kMinRecommendedRingCapacity, min_ring_capacity));
+    const uint32_t doubled = node_count * 2u;
+    const uint32_t cap = next_pow2_u32(doubled);
+    if (eff_min == 0u || cap == 0u) return 0u;
+    return std::max(eff_min, cap);
+}
+
 ReplaySupport evaluate_amdkfd_replay_support(const ReplayEnvProbe& probe) noexcept {
     ReplaySupport out{};
     out.probe = probe;
@@ -646,9 +657,9 @@ bool compile_aql_template(const DependencyDag& dag,
     }
     const uint32_t n = static_cast<uint32_t>(dag.nodes.size());
     const uint32_t total_pkts = n + (options.append_completion_barrier ? 1u : 0u);
-    const uint32_t ring_cap = compute_required_ring_capacity(total_pkts);
+    const uint32_t ring_cap = compute_required_ring_capacity_with_min(total_pkts, options.min_ring_capacity);
     if (ring_cap == 0u) {
-        set_err(err, "compile_aql_template: node count too large for ring capacity");
+        set_err(err, "compile_aql_template: node count or min_ring_capacity invalid/overflow");
         return false;
     }
 
@@ -1075,7 +1086,8 @@ bool validate_aql_plan(const DependencyDag& dag,
         set_err(err, "validate_aql_plan: packet/exec_order size mismatch");
         return false;
     }
-    const uint32_t min_cap = compute_required_ring_capacity(static_cast<uint32_t>(expected_pkts));
+    const uint32_t min_cap =
+        compute_required_ring_capacity_with_min(static_cast<uint32_t>(expected_pkts), plan.options.min_ring_capacity);
     if (min_cap == 0u || !is_pow2_u32(plan.required_ring_capacity) || plan.required_ring_capacity < min_cap) {
         set_err(err, "validate_aql_plan: ring capacity insufficient or not power of 2");
         return false;
@@ -3525,11 +3537,17 @@ bool compile_dual_queue_aql_template(const DependencyDag& dag,
         return false;
     }
 
-    const uint32_t cap0 = compute_required_ring_capacity(static_cast<uint32_t>(q_pkts[0].size()));
+    const uint32_t eff_min_ring =
+        (options.min_ring_capacity > (1u << 30))
+            ? 0u
+            : next_pow2_u32(std::max(kMinRecommendedRingCapacity, options.min_ring_capacity));
+    const uint32_t cap0 =
+        compute_required_ring_capacity_with_min(static_cast<uint32_t>(q_pkts[0].size()), options.min_ring_capacity);
     const uint32_t cap1 = q_pkts[1].empty()
-                              ? kMinRecommendedRingCapacity
-                              : compute_required_ring_capacity(static_cast<uint32_t>(q_pkts[1].size()));
-    if (cap0 == 0u || cap1 == 0u) {
+                              ? eff_min_ring
+                              : compute_required_ring_capacity_with_min(static_cast<uint32_t>(q_pkts[1].size()),
+                                                                        options.min_ring_capacity);
+    if (eff_min_ring == 0u || cap0 == 0u || cap1 == 0u) {
         set_err(err, "compile_dual_queue_aql_template: ring capacity overflow");
         return false;
     }
@@ -3601,14 +3619,23 @@ bool validate_dual_queue_plan(const DependencyDag& dag,
         return false;
     }
     if (!plan.slab.validate(err)) return false;
-    if (!is_pow2_u32(plan.required_ring_capacity_q0) ||
-        plan.required_ring_capacity_q0 < compute_required_ring_capacity(static_cast<uint32_t>(plan.q0_packets.size()))) {
+    const uint32_t req_cap0 =
+        compute_required_ring_capacity_with_min(static_cast<uint32_t>(plan.q0_packets.size()),
+                                                plan.options.min_ring_capacity);
+    if (req_cap0 == 0u || !is_pow2_u32(plan.required_ring_capacity_q0) ||
+        plan.required_ring_capacity_q0 < req_cap0) {
         set_err(err, "validate_dual_queue_plan: Q0 ring capacity invalid");
         return false;
     }
-    if (!is_pow2_u32(plan.required_ring_capacity_q1) ||
-        (!plan.q1_packets.empty() &&
-         plan.required_ring_capacity_q1 < compute_required_ring_capacity(static_cast<uint32_t>(plan.q1_packets.size())))) {
+    const uint32_t req_cap1 =
+        plan.q1_packets.empty()
+            ? ((plan.options.min_ring_capacity > (1u << 30))
+                   ? 0u
+                   : next_pow2_u32(std::max(kMinRecommendedRingCapacity, plan.options.min_ring_capacity)))
+            : compute_required_ring_capacity_with_min(static_cast<uint32_t>(plan.q1_packets.size()),
+                                                      plan.options.min_ring_capacity);
+    if (req_cap1 == 0u || !is_pow2_u32(plan.required_ring_capacity_q1) ||
+        plan.required_ring_capacity_q1 < req_cap1) {
         set_err(err, "validate_dual_queue_plan: Q1 ring capacity invalid");
         return false;
     }
@@ -5739,6 +5766,7 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
         opts.dedup_post_barrier_system_acquire = (eff_fence_opt >= 1u);
         opts.elide_gfx11_intra_agent_release = (eff_fence_opt >= 2u);
         opts.coarse_tail_mode = queue_opts.coarse_tail_mode;
+        opts.min_ring_capacity = queue_opts.min_ring_capacity;
         if (queue_opts.coarse_tail_mode) {
             opts.max_cross_queue_signals = 2u;
         }
@@ -5770,6 +5798,7 @@ bool AqlReplaySession::build_from_exported_plan(const hf::any_order::ExportedGra
     opts.max_banks_per_wave = 8u;
     opts.allow_bank_remap = true;
     opts.fail_closed_on_unremappable_bank = true;
+    opts.min_ring_capacity = queue_opts.min_ring_capacity;
     if (eff == AqlReplayMode::Tier2Coalesced) {
         opts.dedup_post_barrier_system_acquire = (eff_fence_opt >= 1u);
         opts.elide_gfx11_intra_agent_release = (eff_fence_opt >= 2u);

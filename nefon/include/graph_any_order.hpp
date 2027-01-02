@@ -77,7 +77,8 @@ inline constexpr std::string_view kGlobalUsers[] = {
 // of its own. The first keeps the bank the engine chose: 0, or 1 on the aux stream.
 inline constexpr std::string_view kBankUsers[] = {
     "exl3_splitk_f32_lds_kernel", "exl3_rmsnorm_splitk_f32_lds_kernel", "exl3_multi_splitk_f32_lds_kernel",
-    "exl3_splitk_m1_mtp_tail_kernel", "exl3_splitk_m1_mtp_pairnorm_tail_kernel"};
+    "exl3_splitk_m1_mtp_tail_kernel", "exl3_splitk_m1_mtp_pairnorm_tail_kernel",
+    "exl3_splitk_f32_lds_m16_tail_kernel"};
 inline constexpr int kCounterBanks = 8;                 // moe_trellis_verify_internal.cuh checks the array against it
 inline constexpr int kMaxGroup = kCounterBanks - 1;
 inline constexpr int bank_for(int position) noexcept { return position + 1; } // position 1, 2, ... inside the group
@@ -303,6 +304,7 @@ inline constexpr std::string_view kMtpKnownKernels[] = {
     "exl3_splitk_f32_lds_kernel", "exl3_multi_splitk_f32_lds_kernel",
     "exl3_rmsnorm_splitk_f32_lds_kernel", "exl3_splitk_m1_mtp_tail_kernel",
     "exl3_splitk_m1_mtp_pairnorm_tail_kernel",
+    "exl3_splitk_f32_lds_m16_tail_kernel",
     "wht128_in_multi_f32_kernel", "wht128_reduce_out_svh_kernel", "exl3_transposed_mma_fast_kernel",
     "nemochonk_router_topk_w32_e512_fast_kernel", "nemochonk_router_topk_w32_e512_kernel",
     "nemochonk_psr_rerank_kernel", "nemochonk_set_mtp_dig_pos_kernel", "nemochonk_remap_mtp_dig_topk_kernel",
@@ -317,6 +319,7 @@ inline constexpr std::string_view kMtpKnownKernels[] = {
     "dsa_sparse_mqa_k4v2_eden_d256_m1_fused_kernel",
     "dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel",
     "w136c_bf16_pair_fullocc_kernel",
+    "w143c_bf16_pair_fullocc_early_stop_kernel",
     "dsa_str_reduce_top8_w32_kernel", "nemochonk_exl3_moe_w1_fused_m1_2n_kernel",
     "nemochonk_exl3_moe_w2_splitk_2n_kernel", "nemochonk_exl3_moe_w1w2_fused_m1_kernel",
     "draft_head_16k_stage1_kernel",
@@ -931,7 +934,7 @@ inline QueueAffinity classify_queue_affinity(std::string_view demangled_name,
     // Fallback name match for unambiguous Routed-MoE / LC-DMoE kernels.
     static constexpr std::string_view kMoeTokens[] = {
         "router_topk", "moe_router", "group_experts", "moe_w1_", "moe_w2_",
-        "exl3_moe_", "wss_moe_", "w100_", "w140b_", "w142d_", "lc_dmoe", "lc_kernel", "w80_v4_lc_",
+        "exl3_moe_", "wss_moe_", "w100_", "w140b_", "w142d_", "w143b_", "lc_dmoe", "lc_kernel", "w80_v4_lc_",
         "v4_speed_f32_to_f16", "keep_and_mask",
         "routed_down", "routed_up",
     };

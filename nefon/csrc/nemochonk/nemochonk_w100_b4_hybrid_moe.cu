@@ -19,6 +19,20 @@
 #include "nemochonk_moe_pool_internal.cuh"
 #include "nemochonk_w140_b_w100_fused_w2.hpp"   // Wave-140-B: fused cold-W2 lanes (default OFF)
 #include "nemochonk_w142_d_w100_moe_fusion.hpp"   // Wave-142-D: hot16+cold launch collapse (default OFF)
+#include "nemochonk_w143_b_persistent_mega_moe.hpp"   // Wave-143-B: persistent single-kernel mega-MoE (default OFF)
+
+// Wave-143-B: the pure persistent-kernel planner must mirror the device contract exactly.
+static_assert(hf::nemochonk::w143b::kColdMaxM == hf::nemochonk::w100_moe::kW100ColdMaxM, "W143-B cold gate");
+static_assert(hf::nemochonk::w143b::kColdFastMaxM == hf::nemochonk::w100_moe::kW100ColdFastMaxM, "W143-B fast gate");
+static_assert(hf::nemochonk::w143b::kHotMinM == hf::nemochonk::w100_moe::kW100HotMinM, "W143-B hot gate");
+static_assert(hf::nemochonk::w143b::kHotMaxM == hf::nemochonk::w100_moe::kW100HotMaxM, "W143-B hot max");
+static_assert(hf::nemochonk::w143b::kMaxHotGroups == hf::nemochonk::w100_moe::kW100MaxHotGroups, "W143-B hot groups");
+static_assert(hf::nemochonk::w143b::kGrpMaxPairs == hf::nemochonk::w100_moe::kW100GrpMaxPairs, "W143-B pairs");
+// The barrier lives in the dead tail of the per-nb d_done_counters slot: only word 0 is ever touched.
+static_assert(hf::nemochonk::w143b::kDoneCounterStride == hf::nemochonk::EXL3_W2_DONE_STRIDE,
+              "W143-B barrier placement must match EXL3_W2_DONE_STRIDE");
+static_assert(!hf::nemochonk::w143b::barrier_collides_with_live(1), "W143-B barrier slot dead @ n_nb=1");
+static_assert(!hf::nemochonk::w143b::barrier_collides_with_live(6), "W143-B barrier slot dead @ n_nb=6");
 
 // Wave-142-D: the pure planner header must mirror the device contract exactly.
 static_assert(hf::nemochonk::w142d::kColdMaxM == hf::nemochonk::w100_moe::kW100ColdMaxM, "W142-D cold gate");
@@ -272,8 +286,11 @@ __device__ __forceinline__ void w100_w2_fused_epilogue_sacc_n(
 // Block 0: single-warp register-resident ballot grouper into W100TwoBucketPlanDev
 // Blocks 1..: pre-rotate (pair, 128-col chunk) with W96 slc+dlc ex.w1_suh loads.
 // ============================================================================
-__global__ __launch_bounds__(32)
-void w100_group_twobucket_and_prerot_kernel(
+// Wave-143-B: the body takes the VIRTUAL work-block index `g` so the persistent mega-MoE kernel can
+// re-stride the 1 + total_pairs * (L >> 7) grouper work items over its resident CTAs (32 active
+// lanes, wave-scope barriers only). The __global__ wrapper below passes blockIdx.x, so the legacy
+// kernel is instruction-identical (proven by the ELF census in the wave report).
+__device__ __forceinline__ void w100_group_twobucket_and_prerot_kernel_body(
     const int32_t* __restrict__ topk_ids,
     W100TwoBucketPlanDev* __restrict__ plan,
     const float* __restrict__ x_f32,
@@ -282,9 +299,10 @@ void w100_group_twobucket_and_prerot_kernel(
     int total_pairs,
     int L,
     int K,
-    int E)
+    int E,
+    int g)
 {
-    if (blockIdx.x == 0) {
+    if (g == 0) {
         __shared__ int32_t s_ids[EXL3_GRP_MAX_PAIRS];
         __shared__ int32_t s_p_dst[EXL3_GRP_MAX_PAIRS];
         __shared__ int32_t s_u_map[EXL3_GRP_MAX_PAIRS];
@@ -429,7 +447,7 @@ void w100_group_twobucket_and_prerot_kernel(
     }
 
     const int k_blks = L >> 7;
-    const int idx = static_cast<int>(blockIdx.x) - 1;
+    const int idx = g - 1;
     const int pair = idx / k_blks;
     if (pair >= total_pairs) return;
     const int kb = idx - pair * k_blks;
@@ -460,6 +478,22 @@ void w100_group_twobucket_and_prerot_kernel(
     *reinterpret_cast<uint2*>(x_rot_pairs + static_cast<size_t>(pair) * static_cast<size_t>(L) + col) = ov;
 }
 
+// Wave-143-B: legacy launch surface, unchanged semantics (blockIdx.x == the virtual index).
+__global__ __launch_bounds__(32)
+void w100_group_twobucket_and_prerot_kernel(
+    const int32_t* __restrict__ topk_ids,
+    W100TwoBucketPlanDev* __restrict__ plan,
+    const float* __restrict__ x_f32,
+    const Exl3MoeExpertDev* __restrict__ experts,
+    half* __restrict__ x_rot_pairs,
+    int total_pairs,
+    int L,
+    int K,
+    int E)
+{
+    w100_group_twobucket_and_prerot_kernel_body(topk_ids, plan, x_f32, experts, x_rot_pairs, total_pairs, L, K, E, static_cast<int>(blockIdx.x));
+}
+
 
 // ============================================================================
 // Wave-130B Kernel 1b (NEFON_W130B_MOE_W100_PAR_GROUPER=1, E <= 1024, M <= 16):
@@ -473,8 +507,11 @@ void w100_group_twobucket_and_prerot_kernel(
 //   sole creator; creator lane order == first-seen order (legacy `try_match` semantics).
 //   0 B extra VRAM, 0 extra launches, same downstream kernels, TVD = 0.
 // ============================================================================
-__global__ __launch_bounds__(32)
-void w100_group_twobucket_and_prerot_pargroup_kernel(
+// Wave-143-B: the body takes the VIRTUAL work-block index `g` so the persistent mega-MoE kernel can
+// re-stride the 1 + total_pairs * (L >> 7) grouper work items over its resident CTAs (32 active
+// lanes, wave-scope barriers only). The __global__ wrapper below passes blockIdx.x, so the legacy
+// kernel is instruction-identical (proven by the ELF census in the wave report).
+__device__ __forceinline__ void w100_group_twobucket_and_prerot_pargroup_kernel_body(
     const int32_t* __restrict__ topk_ids,
     W100TwoBucketPlanDev* __restrict__ plan,
     const float* __restrict__ x_f32,
@@ -483,9 +520,10 @@ void w100_group_twobucket_and_prerot_pargroup_kernel(
     int total_pairs,
     int L,
     int K,
-    int E)
+    int E,
+    int g)
 {
-    if (blockIdx.x == 0) {
+    if (g == 0) {
         __shared__ int32_t s_ids[EXL3_GRP_MAX_PAIRS];
         __shared__ int32_t s_p_dst[EXL3_GRP_MAX_PAIRS];
         __shared__ int32_t s_u_map[EXL3_GRP_MAX_PAIRS];
@@ -638,7 +676,7 @@ void w100_group_twobucket_and_prerot_pargroup_kernel(
 
     // Blocks 1..: pre-rotate (pair, 128-col chunk) with W96 slc+dlc ex.w1_suh loads (verbatim legacy).
     const int k_blks = L >> 7;
-    const int idx = static_cast<int>(blockIdx.x) - 1;
+    const int idx = g - 1;
     const int pair = idx / k_blks;
     if (pair >= total_pairs) return;
     const int kb = idx - pair * k_blks;
@@ -667,6 +705,22 @@ void w100_group_twobucket_and_prerot_pargroup_kernel(
     ov.x = *reinterpret_cast<const uint32_t*>(&o0);
     ov.y = *reinterpret_cast<const uint32_t*>(&o1);
     *reinterpret_cast<uint2*>(x_rot_pairs + static_cast<size_t>(pair) * static_cast<size_t>(L) + col) = ov;
+}
+
+// Wave-143-B: legacy launch surface, unchanged semantics (blockIdx.x == the virtual index).
+__global__ __launch_bounds__(32)
+void w100_group_twobucket_and_prerot_pargroup_kernel(
+    const int32_t* __restrict__ topk_ids,
+    W100TwoBucketPlanDev* __restrict__ plan,
+    const float* __restrict__ x_f32,
+    const Exl3MoeExpertDev* __restrict__ experts,
+    half* __restrict__ x_rot_pairs,
+    int total_pairs,
+    int L,
+    int K,
+    int E)
+{
+    w100_group_twobucket_and_prerot_pargroup_kernel_body(topk_ids, plan, x_f32, experts, x_rot_pairs, total_pairs, L, K, E, static_cast<int>(blockIdx.x));
 }
 // ============================================================================
 // Kernel 2 (Bucket A W1): 1 <= cnt <= 6 pipelined 2n W1 with W96 slc+dlc scales
@@ -1550,6 +1604,11 @@ bool w142d_fused_hot_cold() noexcept {
     static const bool v = nc_exl3_env_bool_default0("NEFON_B4_W100_FUSED_HOT_COLD");
     return v;
 }
+// Wave-143-B opt-in (default "0" => bit-identical dispatch of the flags above: no persistent kernel).
+bool w143b_persistent_mega_moe() noexcept {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_B4_W100_PERSISTENT_MEGA_MOE");
+    return v;
+}
 
 // ============================================================================
 // Wave-142-D (NEFON_B4_W100_FUSED_HOT_COLD=1): hot16 + cold launch/barrier collapse.
@@ -2081,11 +2140,432 @@ void w142d_cold_hot_w2_kernel(
     }
 }
 
+// ============================================================================
+// Wave-143-B (NEFON_B4_W100_PERSISTENT_MEGA_MOE=1): PERSISTENT SINGLE-KERNEL MEGA-MoE.
+//
+// One MoE layer becomes ONE launch (variant GrouperW1W2: grouper -> BARRIER -> W1 -> BARRIER -> W2)
+// or TWO launches (variant W1W2: legacy grouper launch, then W1 -> BARRIER -> W2). Every phase runs
+// the SAME force-inlined device body the legacy launches run, only re-strided over the resident CTAs,
+// and the grid is sized so that ALL of its CTAs are simultaneously resident on the 96 CUs -- that is
+// the whole deadlock-freedom argument for the device-side grid-wide barrier (see
+// nefon/include/nemochonk_w143_b_persistent_mega_moe.hpp, sections 3 and 5).
+//
+// Grid shape: gridDim.x == n_nb_w2 == (L >> 7) so the cold W2 lane body's `blockIdx.x` IS still `nb`
+// (verbatim body, zero refactor). gridDim.y is the largest value that keeps
+// gridDim.x * gridDim.y <= 96 * ctas_per_cu(ELF resources), i.e. <= 192 CTAs at 2 CTAs/CU.
+//
+// Barrier state = 8 B in the ALREADY ALLOCATED d_done_counters slab: words 16/17 of the last nb slot,
+// which the arrival protocol never touches (only word 0 of each EXL3_W2_DONE_STRIDE == 32 slot is
+// live) and which are zeroed once at pool init. No allocation, no memset, no host reset => identical
+// behaviour on every HIP-graph replay.
+// ============================================================================
+
+// Device-scope release/acquire primitives (AMD: L2-scoped; the CUDA branch keeps the TU compilable).
+__device__ __forceinline__ uint32_t w143b_load_acq(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __scoped_atomic_load_n(p, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+#else
+    const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(p);
+    __threadfence();
+    return v;
+#endif
+}
+__device__ __forceinline__ uint32_t w143b_fetch_add_acqrel(uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __scoped_atomic_fetch_add(p, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+#else
+    const uint32_t old = atomicAdd(p, 1u);
+    __threadfence();
+    return old;
+#endif
+}
+__device__ __forceinline__ void w143b_store_relaxed(uint32_t* p, uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#else
+    *p = v;
+#endif
+}
+__device__ __forceinline__ void w143b_store_release(uint32_t* p, uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+#else
+    __threadfence();
+    *p = v;
+#endif
+}
+
+// Generation-stamped sense-reversing grid barrier over 2 words of EXISTING device memory.
+//   bar[0] = arrivals (fetch_add, reset to 0 by the LAST arriver)
+//   bar[1] = generation (bumped by the LAST arriver, spun on by everybody else)
+// Callers must bracket the call with __syncthreads(): only thread 0 of the CTA touches the words.
+// Returns 1 if the bounded spin expired (fail-safe: the CTA proceeds instead of hanging forever).
+__device__ __forceinline__ int w143b_grid_barrier(uint32_t* __restrict__ bar, int n_cta) {
+    int timed_out = 0;
+    if (threadIdx.x == 0) {
+        const uint32_t g = w143b_load_acq(bar + 1);
+        const uint32_t old = w143b_fetch_add_acqrel(bar);
+        if (old == static_cast<uint32_t>(n_cta - 1)) {
+            // Release everything this CTA wrote, then publish: arrivals reset happens-before the
+            // release store of the new generation, so a fast CTA that re-enters cannot see a stale
+            // arrival count (release/acquire pairing).
+            w143b_store_relaxed(bar, 0u);
+            w143b_store_release(bar + 1, g + 1u);
+        } else {
+            uint32_t spins = 0;
+            while (w143b_load_acq(bar + 1) == g) {
+                if (++spins >= hf::nemochonk::w143b::kSpinBoundIterations) {
+                    timed_out = 1;
+                    break;
+                }
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(4);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+    return timed_out;
+}
+
+// Arguments of one persistent mega-MoE launch. Kept deliberately LEAN: every field is an SGPR in the
+// kernel's wave32 budget (106 usable), and the inlined bodies already need ~97 of them, so everything
+// that can be derived on device (total_pairs, n_nb_w1, the barrier pointer, the grid size, the aliased
+// d_partials pointer, K_out == K) is derived instead of passed. Measured effect: 107 -> 95 SGPR and
+// 0 SGPR spills (see the wave report's ELF census).
+struct W143bArgs {
+    const W100TwoBucketPlanDev* plan;
+    const Exl3MoeExpertDev* experts;
+    half* x_rot_pairs;           // grouper OUT / W1 IN / W2 OUT (all three are d_partials, aliased)
+    half* a1_rot;                // W1 OUT / W2 IN
+    float* y_out_f32;
+    const int32_t* topk_ids;
+    const float* topk_weights;
+    uint32_t* done_counters;     // barrier words are derived from this (dead tail of the last slot)
+    int L;
+    int FF;
+    int E;
+    int M;                       // == args.M (total_pairs = M * K)
+    int K;                       // == args.K == K_out
+    int k_grid;
+    int w2_fast_ctas;
+    int w2_warm_ctas;
+    float clamp_scale;
+    bool add_to_y;
+};
+
+// Phase-0-only arguments, passed as a SECOND by-value struct so the W1/W2 phases of the W1W2 variant
+// never pay their SGPRs (measured: -4 SGPR, which is what took the merged kernel out of SGPR spill).
+struct W143bGrouperArgs {
+    const float* x_f32;
+    const int32_t* topk_ids;
+    W100TwoBucketPlanDev* plan;
+    const Exl3MoeExpertDev* experts;
+    half* x_rot_pairs;
+    int total_pairs;
+    int L;
+    int K;
+    int E;
+    int grouper_ctas;
+    bool par_group;
+};
+
+// Device-side mirror of the host arithmetic in dispatch_w143b_persistent (no extra SGPRs).
+__device__ __forceinline__ int w143b_total_pairs(const W143bArgs& a) { return a.M * a.K; }
+// hot16 lane grids: identical arithmetic to the host (clamp(total_pairs / kHotMinM + 1, 1, 64)),
+// derived on device so they cost no kernarg SGPR.
+__device__ __forceinline__ int w143b_hot_w1_y(int total_pairs) {
+    const int y = total_pairs / hf::nemochonk::w143b::kHotMinM + 1;
+    return y < 1 ? 1 : (y > hf::nemochonk::w143b::kMaxHotGroups ? hf::nemochonk::w143b::kMaxHotGroups : y);
+}
+__device__ __forceinline__ int w143b_hot_w2_y(int total_pairs, int k_grid) {
+    const int y = (total_pairs / hf::nemochonk::w143b::kHotMinM + 1) * k_grid;
+    const int hi = hf::nemochonk::w143b::kMaxHotGroups * 4;
+    return y < 1 ? 1 : (y > hi ? hi : y);
+}
+__device__ __forceinline__ int w143b_n_nb_w1(const W143bArgs& a) { return a.FF >> 7; }
+__device__ __forceinline__ int w143b_grid_total() {
+    return static_cast<int>(gridDim.x) * static_cast<int>(gridDim.y);
+}
+// 2 dead words of the ALREADY ALLOCATED d_done_counters slab (words 16/17 of the last nb slot).
+__device__ __forceinline__ uint32_t* w143b_bar_ptr(const W143bArgs& a) {
+    const int n_nb_w2 = a.L >> 7;
+    const int slot = (n_nb_w2 > 0 ? n_nb_w2 - 1 : 0) * hf::nemochonk::w143b::kDoneCounterStride;
+    return a.done_counters + slot + hf::nemochonk::w143b::kBarrierArrivalsWord;
+}
+
+// PHASE 0: the verbatim two-bucket grouper + slc prerot, 32 active lanes, strided work blocks.
+template <bool NT>
+__device__ __forceinline__ void w143b_phase_grouper(const W143bGrouperArgs& g0, int cta_id) {
+    if (threadIdx.x >= 32) return;   // the grouper is a single-wave (32-lane) kernel
+    const int grid_total = w143b_grid_total();
+    if (g0.par_group) {
+        for (int g = cta_id; g < g0.grouper_ctas; g += grid_total) {
+            w100_group_twobucket_and_prerot_pargroup_kernel_body(
+                g0.topk_ids, g0.plan, g0.x_f32, g0.experts, g0.x_rot_pairs,
+                g0.total_pairs, g0.L, g0.K, g0.E, g);
+        }
+        return;
+    }
+    for (int g = cta_id; g < g0.grouper_ctas; g += grid_total) {
+        w100_group_twobucket_and_prerot_kernel_body(
+            g0.topk_ids, g0.plan, g0.x_f32, g0.experts, g0.x_rot_pairs,
+            g0.total_pairs, g0.L, g0.K, g0.E, g);
+    }
+}
+
+// PHASE 1: verbatim cold W1 pipe body (it owns its tile stride) + verbatim hot16 STAGE=1 body over a
+// flattened (nb, y) item list strided by grid_total.
+template <int BITS_MODE, bool NT, bool BIAS_FREE>
+__device__ __forceinline__ void w143b_phase_w1(const W143bArgs& a, int cta_id) {
+    const int n_nb_w1 = w143b_n_nb_w1(a);
+    const int hot_w1_y = w143b_hot_w1_y(w143b_total_pairs(a));
+    if (n_nb_w1 <= 0) return;
+    const int grid_total = w143b_grid_total();
+    w142d_cold_w1_pipe_body<BITS_MODE, NT, BIAS_FREE>(
+        a.plan, a.experts, a.x_rot_pairs, a.a1_rot, a.L, a.FF, a.E, a.clamp_scale,
+        cta_id, grid_total);
+    const int hot_grid = n_nb_w1 * hot_w1_y;
+    for (int i = cta_id; i < hot_grid; i += grid_total) {
+        const int nb = i % n_nb_w1;
+        const int y_idx = i / n_nb_w1;
+        w142d_hot16_iu8_wmma_body<1, BITS_MODE, NT>(
+            a.plan, a.experts, a.x_rot_pairs, a.a1_rot, nullptr, a.L, a.FF, w143b_total_pairs(a), a.E, 1,
+            a.clamp_scale, nullptr, nullptr, nullptr, nullptr, a.M, a.K, false,
+            nb, y_idx, hot_w1_y);
+    }
+}
+
+// PHASE 2: verbatim cold W2 lanes (fast | warm, blockIdx.x == nb) + verbatim hot16 STAGE=2 body.
+// The role branch is HOISTED OUT of the loop (three sibling loops instead of one loop with an inner
+// if/else): the three bodies then never share a live range, which is what keeps this merged kernel
+// inside the wave32 SGPR file (measured: 107 SGPR / 10-12 spills -> see the report's census).
+template <int BITS_MODE, bool NT, bool BIAS_FREE>
+__device__ __forceinline__ void w143b_phase_w2(const W143bArgs& a, int nb, int by) {
+    extern __shared__ uint4 s_w2_smem_u4[];   // same dynamic slab as the cold W1 body
+    const int grid_y = static_cast<int>(gridDim.y);
+    const int fast_end = a.w2_fast_ctas;
+    const int warm_end = a.w2_fast_ctas + a.w2_warm_ctas;
+    float* const partials = reinterpret_cast<float*>(a.x_rot_pairs);   // aliased d_partials
+    const int total_pairs = w143b_total_pairs(a);
+    if (by < fast_end) {
+        for (int j = by; j < fast_end; j += grid_y) {
+            w140b_cold_w2_lane_body<BITS_MODE, NT, 2, BIAS_FREE>(
+                s_w2_smem_u4, a.a1_rot, a.plan, a.experts, partials, a.FF, a.L, total_pairs, a.E,
+                a.k_grid, a.topk_ids, a.topk_weights, a.y_out_f32, a.done_counters, a.M, a.K,
+                a.add_to_y, /*slice_mode=*/0, /*y_idx=*/j, /*step_uk=*/a.w2_fast_ctas);
+        }
+        return;
+    }
+    if (by < warm_end) {
+        for (int j = by; j < warm_end; j += grid_y) {
+            w140b_cold_w2_lane_body<BITS_MODE, NT, 6, BIAS_FREE>(
+                s_w2_smem_u4, a.a1_rot, a.plan, a.experts, partials, a.FF, a.L, total_pairs, a.E,
+                a.k_grid, a.topk_ids, a.topk_weights, a.y_out_f32, a.done_counters, a.M, a.K,
+                a.add_to_y, /*slice_mode=*/1, /*y_idx=*/j - a.w2_fast_ctas,
+                /*step_uk=*/a.w2_warm_ctas);
+        }
+        return;
+    }
+    const int hot_w2_y = w143b_hot_w2_y(total_pairs, a.k_grid);
+    const int role_total = warm_end + hot_w2_y;
+    for (int j = by; j < role_total; j += grid_y) {
+        w142d_hot16_iu8_wmma_body<2, BITS_MODE, NT>(
+            a.plan, a.experts, a.a1_rot, nullptr, partials, a.FF, a.L, total_pairs, a.E,
+            a.k_grid, 0.0f, a.topk_ids, a.topk_weights, a.y_out_f32, a.done_counters,
+            a.M, a.K, a.add_to_y, nb, j - warm_end, hot_w2_y);
+    }
+}
+
+// Stops uniform-load hoisting of the NEXT phase's kernarg fields at -O3 (measurement artifact of the
+// merged kernel: LLVM otherwise hoists every phase's scalars to the top and pays SGPR spills).
+#define W143B_PHASE_CLOBBER() do { asm volatile("" ::: "memory"); } while (0)
+
+// VARIANT W1W2: W1 -> BARRIER -> W2 in ONE launch (the legacy grouper ran as its own launch).
+template <int BITS_MODE, bool NT, bool BIAS_FREE>
+__global__ __launch_bounds__(128, 2)
+void w143b_persistent_w1w2_kernel(const W143bArgs a) {
+    const int cta_id = static_cast<int>(blockIdx.x) +
+                       static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x);
+    w143b_phase_w1<BITS_MODE, NT, BIAS_FREE>(a, cta_id);
+    W143B_PHASE_CLOBBER();
+    __syncthreads();
+    (void)w143b_grid_barrier(w143b_bar_ptr(a), w143b_grid_total());
+    __syncthreads();
+    W143B_PHASE_CLOBBER();
+    w143b_phase_w2<BITS_MODE, NT, BIAS_FREE>(a, static_cast<int>(blockIdx.x),
+                                             static_cast<int>(blockIdx.y));
+}
+
+// VARIANT GrouperW1W2: grouper -> BARRIER -> W1 -> BARRIER -> W2 in ONE launch (84 -> 28 / step).
+template <int BITS_MODE, bool NT, bool BIAS_FREE>
+__global__ __launch_bounds__(128, 2)
+void w143b_persistent_full_kernel(const W143bArgs a, const W143bGrouperArgs g0) {
+    const int cta_id = static_cast<int>(blockIdx.x) +
+                       static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x);
+    w143b_phase_grouper<NT>(g0, cta_id);
+    __syncthreads();
+    (void)w143b_grid_barrier(w143b_bar_ptr(a), w143b_grid_total());
+    __syncthreads();
+    w143b_phase_w1<BITS_MODE, NT, BIAS_FREE>(a, cta_id);
+    W143B_PHASE_CLOBBER();
+    __syncthreads();
+    (void)w143b_grid_barrier(w143b_bar_ptr(a), w143b_grid_total());
+    __syncthreads();
+    W143B_PHASE_CLOBBER();
+    w143b_phase_w2<BITS_MODE, NT, BIAS_FREE>(a, static_cast<int>(blockIdx.x),
+                                             static_cast<int>(blockIdx.y));
+}
+
 #endif // __HIP_PLATFORM_AMD__ && (NEFON_HIP_WMMA_GFX11 || __gfx1100__)
 
 
+// ---------------------------------------------------------------------------
+// Wave-143-B (NEFON_B4_W100_PERSISTENT_MEGA_MOE=1): ONE persistent kernel per MoE layer.
+//
+// The grid arithmetic below is the same expressions dispatch_w100_impl uses for the legacy launches
+// (cross-checked by test_w143_b_persistent_mega_moe_cpu.cpp against w142d::solve_grids), because the
+// persistent kernel must visit EXACTLY the same work items to stay 0-ULP. Returns false when the
+// persistent path is off, inadmissible (fail-closed plan), or the two bit-width modes disagree (one
+// kernel can only instantiate one BITS_MODE) -- the caller then runs the untouched legacy stages.
+// ---------------------------------------------------------------------------
+template <bool NT>
+static bool dispatch_w143b_persistent(const W100HybridMoeArgs& args) {
+    if (!w143b_persistent_mega_moe()) return false;
+
+    const int total_pairs = args.M * args.K;
+    const int n_nb_w1 = args.FF >> 7;
+    const int n_nb_w2 = args.L >> 7;
+    const int g_grp = 1 + total_pairs * (args.L >> 7);
+
+    // Dynamic LDS: one slab must serve the cold-W1 body (6 * L halves), the cold-W2 warm lane and the
+    // hot16 statics that are added on top of it.
+    const size_t w1_smem = std::max<size_t>(
+        static_cast<size_t>(kW100ColdMaxM) * static_cast<size_t>(args.L) * sizeof(half),
+        static_cast<size_t>(kW100ColdMaxM) * 128ULL * sizeof(float));
+    const int kt_per_w2 = ((args.FF >> 4) + args.k_grid2 - 1) / args.k_grid2;
+    const size_t w2_u12_smem = std::max<size_t>(4096ULL, static_cast<size_t>(kW100ColdFastMaxM) *
+                                                          static_cast<size_t>(kt_per_w2) * 16ULL * sizeof(half));
+    const size_t w2_36_smem = std::max<size_t>(4096ULL, static_cast<size_t>(kW100ColdMaxM) *
+                                                         static_cast<size_t>(kt_per_w2) * 16ULL * sizeof(half));
+    const size_t fused_smem = std::max<size_t>(w1_smem, std::max<size_t>(w2_u12_smem, w2_36_smem));
+
+    const int w2_y_u12 = std::clamp(total_pairs * args.k_grid2, 1,
+                                    std::max(16, (args.persist_target_ctas * 2) / std::max(1, n_nb_w2)));
+    const int w2_y_36  = std::clamp((total_pairs / 3 + 1) * args.k_grid2, 1,
+                                    std::max(8, args.persist_target_ctas / std::max(1, n_nb_w2)));
+    const int hot_w1_y = std::clamp(total_pairs / kW100HotMinM + 1, 1, kW100MaxHotGroups);
+    const int hot_w2_y = std::clamp((total_pairs / kW100HotMinM + 1) * args.k_grid2, 1,
+                                    kW100MaxHotGroups * 4);
+    const W130BDeadBucketPlan dead = resolve_w130b_dead_buckets(args.M, w130b_skip_dead_buckets());
+
+    // The persistent kernel instantiates ONE BITS_MODE for both phases, so the two legacy modes must
+    // agree (they always do in production; the planner refuses the path when they do not).
+    // Resources of the instantiation that will actually run: BITS_MODE 215 costs 2 SGPR spill/reload
+    // ops, so it is refused here and the layer stays on the legacy launches.
+    hf::nemochonk::w143b::KernelResources res_w1w2 =
+        hf::nemochonk::w143b::select_mode_resources(hf::nemochonk::w143b::kResPersistentW1W2Modes, args.w1_mode);
+    hf::nemochonk::w143b::KernelResources res_full =
+        hf::nemochonk::w143b::select_mode_resources(hf::nemochonk::w143b::kResPersistentFullModes, args.w2_mode);
+    res_w1w2.dynamic_lds = fused_smem;
+    res_full.dynamic_lds = fused_smem;
+
+    hf::nemochonk::w143b::PlanInput pin{};
+    pin.enabled = true;
+    pin.arch_ok = true;
+    pin.n_nb_w1 = n_nb_w1;
+    pin.n_nb_w2 = n_nb_w2;
+    pin.hot_w1_y = hot_w1_y;
+    pin.w2_fast_ctas = w2_y_u12;
+    pin.w2_warm_ctas = dead.skip_warm_w2 ? 0 : w2_y_36;
+    pin.hot_w2_y = dead.skip_hot_w1w2 ? 0 : hot_w2_y;
+    pin.grouper_ctas = g_grp;
+    pin.hot_lane_skipped = dead.skip_hot_w1w2;
+    pin.grouper_fold_ok = true;
+    pin.mode_mismatch = (args.w1_mode != args.w2_mode);
+    pin.legacy_launches = hf::nemochonk::w143b::total_launches(
+        hf::nemochonk::w143b::legacy_launches(w142d_fused_hot_cold(), w140b_fused_w2_lanes()));
+    pin.res_w1w2 = res_w1w2;
+    pin.res_full = res_full;
+
+    const hf::nemochonk::w143b::PersistentPlan p = hf::nemochonk::w143b::solve_persistent_plan(pin);
+    if (!p.fused) {
+        hf::nemochonk::w143b::w143b_fallbacks().fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    W143bArgs a{};
+    a.plan = args.d_plan;
+    a.experts = args.d_experts;
+    a.x_rot_pairs = reinterpret_cast<half*>(args.d_partials);
+    a.a1_rot = args.d_a1_rot;
+    a.y_out_f32 = args.d_y_out_f32;
+    a.topk_ids = args.d_topk_ids;
+    a.topk_weights = args.d_topk_weights;
+    // Barrier state: 8 B of the ALREADY ALLOCATED d_done_counters slab, provably dead (only word 0 of
+    // each EXL3_W2_DONE_STRIDE == 32 slot is live) and zeroed once at pool init: no allocation, no
+    // memset, no host reset between HIP-graph replays. The kernel derives the address itself.
+    a.done_counters = args.d_done_counters;
+    a.L = args.L;
+    a.FF = args.FF;
+    a.E = args.E;
+    a.M = args.M;
+    a.K = args.K;
+    a.k_grid = args.k_grid2;
+    a.clamp_scale = args.clamp_scale;
+    a.w2_fast_ctas = p.w2_fast_ctas;
+    a.w2_warm_ctas = p.w2_warm_ctas;
+    a.add_to_y = args.add_to_y;
+
+    W143bGrouperArgs g0{};
+    g0.x_f32 = args.d_x_f32;
+    g0.topk_ids = args.d_topk_ids;
+    g0.plan = args.d_plan;
+    g0.experts = args.d_experts;
+    g0.x_rot_pairs = reinterpret_cast<half*>(args.d_partials);
+    g0.total_pairs = total_pairs;
+    g0.L = args.L;
+    g0.K = args.K;
+    g0.E = args.E;
+    g0.grouper_ctas = g_grp;
+    g0.par_group = w130b_parallel_grouper() && w130b_parallel_grouper_supported(args.E) &&
+                     (args.M <= kW100HotMaxM);
+
+    const dim3 grid(p.grid_x, p.grid_y);
+    const bool use_full = (p.variant == hf::nemochonk::w143b::PersistentVariant::GrouperW1W2);
+    switch (args.w1_mode) {
+        case 2:
+            if (use_full) {
+                w143b_persistent_full_kernel<2, NT, true><<<grid, 128, fused_smem, args.compute_stream>>>(a, g0);
+            } else {
+                w143b_persistent_w1w2_kernel<2, NT, true><<<grid, 128, fused_smem, args.compute_stream>>>(a);
+            }
+            break;
+        case 15:
+            if (use_full) {
+                w143b_persistent_full_kernel<15, NT, true><<<grid, 128, fused_smem, args.compute_stream>>>(a, g0);
+            } else {
+                w143b_persistent_w1w2_kernel<15, NT, true><<<grid, 128, fused_smem, args.compute_stream>>>(a);
+            }
+            break;
+        default:
+            // W143-B planner already rejects BITS_MODE=215 (mixed-bit) fail-closed to legacy
+            // so we do not instantiate dead <215> kernels that would introduce SGPR spills.
+            return false;
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    hf::nemochonk::w143b::w143b_persistent_calls().fetch_add(1, std::memory_order_relaxed);
+    hf::nemochonk::w143b::w143b_launches_saved().fetch_add(
+        static_cast<uint64_t>(p.launches_saved), std::memory_order_relaxed);
+    hf::nemochonk::w143b::w143b_barriers_saved().fetch_add(
+        static_cast<uint64_t>(p.barriers_saved), std::memory_order_relaxed);
+    return true;
+}
+
 template <bool NT>
 static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
+    // Wave-143-B: ONE persistent grouper+W1+W2 (or W1+W2) launch instead of the 3/6 legacy launches.
+    if (dispatch_w143b_persistent<NT>(args)) return;
     const int total_pairs = args.M * args.K;
     const int n_nb_w1 = args.FF >> 7;
     const int n_nb_w2 = args.L >> 7;

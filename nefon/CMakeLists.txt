@@ -1894,6 +1894,15 @@ if(BUILD_TESTING)
     target_link_libraries(test_w81_astra_p0_mflash_aql_cpu PRIVATE Threads::Threads)
     add_test(NAME test_w81_astra_p0_mflash_aql_cpu COMMAND test_w81_astra_p0_mflash_aql_cpu ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # CPU-only: Wave-143-E (INV-24B) B=4 M=12 zero-hipGraphExec static HSA AQL-2 replay contract,
+    # ring-8192/16384/32768 packet-budget validator, VRAM ledger, and COV5 catalog checks.
+    add_executable(test_w143_e_b4_aql2_zero_exec_cpu
+        tests/test_w143_e_b4_aql2_zero_exec_cpu.cpp
+        csrc/nemochonk/nemochonk_aql_replay.cpp)
+    target_include_directories(test_w143_e_b4_aql2_zero_exec_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_w143_e_b4_aql2_zero_exec_cpu PRIVATE Threads::Threads)
+    add_test(NAME test_w143_e_b4_aql2_zero_exec_cpu COMMAND test_w143_e_b4_aql2_zero_exec_cpu ${CMAKE_CURRENT_SOURCE_DIR})
+
     # CPU-only: Wave-81 Astra §3.1/§3.2/§5.1/§5.2/§8.3/§9.1 prefix cache, V4 monotone halt gate & telemetry.
     add_executable(test_w81_astra_prefix_v4_cpu tests/test_w81_astra_prefix_v4_cpu.cpp)
     target_include_directories(test_w81_astra_prefix_v4_cpu PRIVATE
@@ -2680,6 +2689,21 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w138_e_pro7_elastic_slab_cpu COMMAND test_w138_e_pro7_elastic_slab_cpu)
 
+    # CPU-only: Wave-143-D (INV-24A Part 1) Pro-VII kMaxDecodeM=12 zero-tiling unlock + kShmAbiVer=2 guard (0% GPU).
+    add_executable(test_w143_d_pro7_m12_abi_cpu tests/test_w143_d_pro7_m12_abi_cpu.cpp)
+    target_include_directories(test_w143_d_pro7_m12_abi_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/pro7_sidecar
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w143_d_pro7_m12_abi_cpu PRIVATE cxx_std_20)
+    target_link_libraries(test_w143_d_pro7_m12_abi_cpu PRIVATE Threads::Threads rt)
+    if(NOT MSVC)
+        target_compile_options(test_w143_d_pro7_m12_abi_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_w143_d_pro7_m12_abi_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w143_d_pro7_m12_abi_cpu COMMAND test_w143_d_pro7_m12_abi_cpu)
+
     # CPU-only: Wave-140-A DSA MQA M=12 fused last-CTA split-reduce planner + 0-ULP oracle + graph-replay arrival protocol (0 % GPU).
     add_executable(test_w140_a_dsa_mqa_fused_reduce_cpu tests/test_w140_a_dsa_mqa_fused_reduce_cpu.cpp)
     target_include_directories(test_w140_a_dsa_mqa_fused_reduce_cpu PRIVATE
@@ -3363,6 +3387,23 @@ if(BUILD_TESTING)
     # {2,15,215} bitwidth invariance, pargroup=0/1 plan byte-identity, 6 -> 3 launches/layer accounting
     # (168 -> 84 per step, -56 vs the W140-B baseline) and registry uniqueness + "0" default.
     # ASan+UBSan, -UNDEBUG (asserts on), -Wall -Wextra -Werror -Wpedantic (g++ 15 + clang++ 21).
+    # CPU-only: Wave-143-B NEFON_B4_W100_PERSISTENT_MEGA_MOE (default OFF) -- ONE persistent
+    # grouper->BARRIER->W1->BARRIER->W2 kernel per MoE layer (84 -> 28 launches + 28 graph barriers per
+    # decode step @ 28 layers; 84 -> 56 when the grouper fold is rejected): gfx1100 co-residency proof
+    # from the measured ELF (112 VGPR / 0-0 spills => 2 CTAs/CU => 192 resident CTAs), fail-closed
+    # planner matrix, dead-tail barrier placement, the N=100 HIP-graph replay invariant (no hang, no
+    # stale generation), work-item parity of the persistent grid vs the legacy grid, 0-ULP oracle and
+    # launch/barrier accounting. ASan+UBSan, -UNDEBUG, -Wall -Wextra -Werror -Wpedantic.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w143_b_persistent_mega_moe_cpu tests/test_w143_b_persistent_mega_moe_cpu.cpp)
+        target_include_directories(test_w143_b_persistent_mega_moe_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/csrc/nemochonk)
+        target_compile_features(test_w143_b_persistent_mega_moe_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w143_b_persistent_mega_moe_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w143_b_persistent_mega_moe_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w143_b_persistent_mega_moe_cpu COMMAND test_w143_b_persistent_mega_moe_cpu)
+    endif()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
         add_executable(test_w142_d_w100_moe_fusion_cpu tests/test_w142_d_w100_moe_fusion_cpu.cpp)
         target_include_directories(test_w142_d_w100_moe_fusion_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -3656,6 +3697,15 @@ if(BUILD_TESTING)
         target_link_options(test_w137_d_zero_sync_99pct_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w137_d_zero_sync_99pct_cpu COMMAND test_w137_d_zero_sync_99pct_cpu)
 
+        # Wave-143-A: CCD0 V-Cache async grammar/suffix/cross-slot drafter + certified K=0 MTP.
+        add_executable(test_w143_a_vcache_grammar_drafter_cpu tests/test_w143_a_vcache_grammar_drafter_cpu.cpp)
+        target_include_directories(test_w143_a_vcache_grammar_drafter_cpu PRIVATE include third_party)
+        target_compile_features(test_w143_a_vcache_grammar_drafter_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w143_a_vcache_grammar_drafter_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w143_a_vcache_grammar_drafter_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w143_a_vcache_grammar_drafter_cpu COMMAND test_w143_a_vcache_grammar_drafter_cpu)
+
         add_executable(test_w142_a_elastic12_draft_cpu tests/test_w142_a_elastic12_draft_cpu.cpp)
         target_include_directories(test_w142_a_elastic12_draft_cpu PRIVATE include third_party)
         target_compile_features(test_w142_a_elastic12_draft_cpu PRIVATE cxx_std_20)
@@ -3663,6 +3713,18 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w142_a_elastic12_draft_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w142_a_elastic12_draft_cpu COMMAND test_w142_a_elastic12_draft_cpu)
+
+        # Wave-143-C: Elastic-12 isolated-slot capacity + Pro-VII V4 B4HardRows compaction unlock +
+        # W136-C full-occupancy d_early_stop contract (0% GPU, ASan+UBSan, -Werror -Wpedantic).
+        add_executable(test_w143_c_elastic12_v4compact_gdp_cpu tests/test_w143_c_elastic12_v4compact_gdp_cpu.cpp)
+        target_include_directories(test_w143_c_elastic12_v4compact_gdp_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w143_c_elastic12_v4compact_gdp_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w143_c_elastic12_v4compact_gdp_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w143_c_elastic12_v4compact_gdp_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w143_c_elastic12_v4compact_gdp_cpu COMMAND test_w143_c_elastic12_v4compact_gdp_cpu)
 
         # Wave-136-B: B4 MTP Draft Turbo (conf-stop pass-2 skip + SpecSplice/EMA full-skip, 100% TVD=0).
         add_executable(test_w136_b_mtp_turbo_cpu tests/test_w136_b_mtp_turbo_cpu.cpp)
@@ -3805,6 +3867,14 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w142_e_exl3_mixed_and_noplan_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w142_e_exl3_mixed_and_noplan_cpu COMMAND test_w142_e_exl3_mixed_and_noplan_cpu)
+
+        add_executable(test_w143_f_exl3_m16_fused_cpu tests/test_w143_f_exl3_m16_fused_cpu.cpp)
+        target_include_directories(test_w143_f_exl3_m16_fused_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w143_f_exl3_m16_fused_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w143_f_exl3_m16_fused_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w143_f_exl3_m16_fused_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w143_f_exl3_m16_fused_cpu COMMAND test_w143_f_exl3_m16_fused_cpu)
 
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)

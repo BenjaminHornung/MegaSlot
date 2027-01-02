@@ -1323,9 +1323,15 @@ __device__ __forceinline__ uint32_t pro7_wave_prefix(uint32_t x, uint32_t lane) 
 // keeping total Pro7SharedScratch strictly <= 32 KiB on Vega20!
 union Pro7PhaseScratch {
     struct {
-        alignas(16) uint16_t q_idx_fp16[kMaxDecodeM * kIdxHeads * kIdxDim];
-        alignas(16) int8_t   q8[kMaxDecodeM * kIdxHeads * kIdxDim];
-        float                q_sc[kMaxDecodeM * kIdxHeads * 4u];
+        // W143-D: alias q_idx_fp16 (Q12 path only) with {q8, q_sc} (Q8 path only)
+        // so Pro7SharedScratch stays <= 32,768 B at kMaxDecodeM = 12 (0 B LDS growth).
+        union {
+            alignas(16) uint16_t q_idx_fp16[kMaxDecodeM * kIdxHeads * kIdxDim];
+            struct {
+                alignas(16) int8_t q8[kMaxDecodeM * kIdxHeads * kIdxDim];
+                float              q_sc[kMaxDecodeM * kIdxHeads * 4u];
+            };
+        };
         float                w[kMaxDecodeM * kIdxHeads];
         float                q_norm[kMaxDecodeM * kIdxHeads];
         uint32_t             thresh[kMaxDecodeM];
@@ -1442,7 +1448,9 @@ struct Pro7SharedScratch {
 };
 static_assert(sizeof(Pro7SharedScratch) <= 32768u, "gfx906 LDS must remain <= 32,768 B");
 
-inline constexpr uint32_t kPro7CountsOff  = 3u * kMaxDecodeM * kPro7RadixMaxBins; // 49,152
+inline constexpr uint32_t kPro7CountsOff  = 3u * kMaxDecodeM * kPro7RadixMaxBins; // 73,728 at M=12
+static_assert(kPro7CountsOff + 2u * kMaxDecodeM <= 2u * kPro7GridCtas * kPro7RadixMaxBins - kMaxDecodeM,
+              "d_hist ghist+counts must not collide with thresh_buf/active_blocks");
 
 // Return-less fire-and-forget global L2 atomicAdd on gfx906 (no glc, no v_mbcnt optimizer bloat!).
 __device__ __forceinline__ void pro7_l2_add_nortn(uint32_t* p, uint32_t v) noexcept {
@@ -1647,7 +1655,7 @@ __device__ __forceinline__ void pro7_select(
             pro7_hist_add_wave64(bins, valid, key >> shift, lane);
         }
         __syncthreads();
-        // One atomicAdd per non-zero bin (not per key!): d_hist[0..3*8*2048) was zeroed by scan.
+        // One atomicAdd per non-zero bin (not per key!): d_hist[0..3*kMaxDecodeM*2048) was zeroed by scan.
         for (uint32_t idx = t; idx < kPro7RadixMaxBins; idx += 256u) {
             const uint32_t v = bins[idx];
             if (v) atomicAdd(&ghist0[idx], v);
@@ -2328,11 +2336,13 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
     const uint16_t* q_idx = sh.ctx.it_q_idx;
     const float* w_proj = sh.ctx.it_w_proj;
     const uint32_t q_idx_elems = M * kIdxHeads * kIdxDim;
-    for (uint32_t i = threadIdx.x; i < q_idx_elems; i += blockDim.x) sh.tile.scan.q_idx_fp16[i] = q_idx[i];
+    const bool use_q12 = (eff_flags & kPro7FlagQ12Udot8) != 0u;
+    if (use_q12) {
+        for (uint32_t i = threadIdx.x; i < q_idx_elems; i += blockDim.x) sh.tile.scan.q_idx_fp16[i] = q_idx[i];
+    }
     if (threadIdx.x < M * kIdxHeads) sh.tile.scan.w[threadIdx.x] = w_proj[threadIdx.x];
     __syncthreads();
 
-    const bool use_q12 = (eff_flags & kPro7FlagQ12Udot8) != 0u;
     const bool box = (eff_flags & kPro7FlagBox64) && lp->box64_meta && lp->box64_minmax &&
                      (past_len > hot_end) && (past_len - hot_end >= 16384u);
 
@@ -2346,7 +2356,7 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
             const uint32_t base = grp * 32u;
             float amax = 0.0f;
             for (uint32_t i = 0u; i < 32u; ++i) {
-                amax = fmaxf(amax, fabsf(pro7_fp16_to_f32(sh.tile.scan.q_idx_fp16[base + i])));
+                amax = fmaxf(amax, fabsf(pro7_fp16_to_f32(q_idx[base + i])));
             }
             const float q_sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_sc = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
@@ -2359,8 +2369,8 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
                 int8_t qe[4], qo[4];
 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
-                    int32_t qi0 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(sh.tile.scan.q_idx_fp16[d0 + j * 2u + 0u]) * inv_sc));
-                    int32_t qi1 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(sh.tile.scan.q_idx_fp16[d0 + j * 2u + 1u]) * inv_sc));
+                    int32_t qi0 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(q_idx[d0 + j * 2u + 0u]) * inv_sc));
+                    int32_t qi1 = static_cast<int32_t>(rintf(pro7_fp16_to_f32(q_idx[d0 + j * 2u + 1u]) * inv_sc));
                     qi0 = (qi0 > 127) ? 127 : ((qi0 < -127) ? -127 : qi0);
                     qi1 = (qi1 > 127) ? 127 : ((qi1 < -127) ? -127 : qi1);
                     qsum += qi0 + qi1;
@@ -2396,7 +2406,7 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
         // Precompute ||q_{m,h}||_2 * (1 + kRelGuard) ONCE for cooperative Wave64 Box64!
         const uint32_t total_heads = M * kIdxHeads;
         if (threadIdx.x < total_heads) {
-            const uint16_t* qh = sh.tile.scan.q_idx_fp16 + threadIdx.x * kIdxDim;
+            const uint16_t* qh = (use_q12 ? sh.tile.scan.q_idx_fp16 : q_idx) + threadIdx.x * kIdxDim;
             float qn2 = 0.0f;
             bool nonfin = false;
             for (uint32_t d = 0u; d < kIdxDim; ++d) {
@@ -2560,7 +2570,7 @@ __device__ __attribute__((noinline)) void pro7_op_dsa_scan(Pro7SharedScratch& sh
                 for (uint32_t b = lo + (tid >> 6); b < hi; b += waves) {
                     const Box64Meta8 meta = lp->box64_meta[b];
                     const bool skip = pro7_box64_can_prune_wave64(
-                        M, sh.tile.scan.q_idx_fp16, sh.tile.scan.w, sh.tile.scan.q_norm,
+                        M, use_q12 ? sh.tile.scan.q_idx_fp16 : q_idx, sh.tile.scan.w, sh.tile.scan.q_norm,
                         sh.tile.scan.thresh, meta, lp->box64_minmax + uint64_t{b} * kBox64MinMaxBytes,
                         extra_rel, lane);
                     if (skip) {
