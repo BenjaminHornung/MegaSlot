@@ -68,6 +68,7 @@ inline constexpr std::string_view kGlobalUsers[] = {
     "moe_router_top8_m1_hip_fused",            // g_moe_router_m1_done
     "dsa_idx_m1_dig16k_fused_",                // g_dig16k_hist / g_dig16k_arr (nemochonk_kernels.cu)
     "dsa_sparse_mqa_k4v2_eden_d256_m1_fused_", // g_mqa_m1_arr (nemochonk_kernels.cu)
+    "dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_", // g_w140a_mqa_arr (nemochonk_kernels.cu, Wave-140-A)
     "gdn_conv1d_silu_register_sweep", "qsa_",  // Qwen4 path
 };
 

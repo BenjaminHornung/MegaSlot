@@ -2,6 +2,13 @@
 #include "nemochonk_w137_c_exl3_single_m12.hpp"
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
 #include "nemochonk_w139_a_exl3_m12_residual.hpp"
+#include "nemochonk_w140_b_w100_fused_w2.hpp"
+#include "nemochonk_w140_d_exl3_fused_expand.hpp"
+namespace hf::nemochonk {
+uint64_t w140a_dsa_mqa_fused_calls() noexcept;
+uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept;
+uint64_t w140a_dsa_mqa_fused_fallbacks() noexcept;
+}
 #include "nemochonk_lastkv_device.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w118_think_hardclose.hpp"
@@ -13412,6 +13419,22 @@ void NemoChonkHttpServer::run() {
                         {"not_ready", hf::nemochonk::w137c::b4_exl3_single_m12_fallback_reasons.not_ready.load(std::memory_order_relaxed)},
                         {"no_plan", hf::nemochonk::w137c::b4_exl3_single_m12_fallback_reasons.no_plan.load(std::memory_order_relaxed)}
                     }},
+                    // Wave-140-A: DSA MQA M=12 96-CU occupancy + fused last-CTA split-reduce
+                    {"b4_dsa_mqa_m12_fused_calls", hf::nemochonk::w140a_dsa_mqa_fused_calls()},
+                    {"b4_dsa_mqa_m12_fused_launches_saved", hf::nemochonk::w140a_dsa_mqa_fused_launches_saved()},
+                    {"b4_dsa_mqa_m12_fused_fallbacks", hf::nemochonk::w140a_dsa_mqa_fused_fallbacks()},
+                    // Wave-140-B: W100 Hybrid MoE fused cold-W2 (fast+warm) lanes
+                    {"b4_w100_fused_w2_calls", hf::nemochonk::w140b::w140b_w100_fused_w2_calls_snapshot()},
+                    {"b4_w100_fused_w2_launches_saved", hf::nemochonk::w140b::w140b_w100_fused_w2_launches_saved_snapshot()},
+                    {"b4_w100_fused_w2_fallbacks", hf::nemochonk::w140b::w140b_w100_fused_w2_fallbacks_snapshot()},
+                    // Wave-140-D: EXL3 ordered 8-bit routed_down + expanded shapes + multi mixed collapse
+                    {"b4_exl3_fused_expand_enabled", hf::nemochonk::w140d::enabled()},
+                    {"b4_exl3_fused_expand_single_calls", hf::nemochonk::w140d::w140d_single_expand_calls.load(std::memory_order_relaxed)},
+                    {"b4_exl3_fused_expand_multi_calls", hf::nemochonk::w140d::w140d_multi_fused_calls.load(std::memory_order_relaxed)},
+                    {"b4_exl3_fused_expand_launches_saved", hf::nemochonk::w140d::w140d_launches_saved.load(std::memory_order_relaxed)},
+                    {"b4_exl3_fused_expand_fallbacks", hf::nemochonk::w140d::w140d_fallbacks.load(std::memory_order_relaxed)},
+                    {"b4_exl3_fused_expand_single_no_plan", hf::nemochonk::w140d::w140d_single_no_plan.load(std::memory_order_relaxed)},
+                    {"b4_exl3_fused_expand_grid1_k1_legacy", hf::nemochonk::w140d::w140d_grid1_k1_legacy.load(std::memory_order_relaxed)},
                     {"b4_spill_graph_global_cap", engine_.w133e_b4_graph_global_cap()},
                     {"b4_spill_graph_global_evictions", engine_.b4_spill_graph_global_evictions()},
                     // Wave-138F: 24h+ graph-pool fragmentation self-healer (default OFF).
@@ -13423,6 +13446,12 @@ void NemoChonkHttpServer::run() {
                     {"b4_graph_mem_last_free_mib", engine_.b4_graph_mem_last_free_mib()},
                     {"b4_graph_mem_last_hip_free_mib", engine_.b4_graph_mem_last_hip_free_mib()},
                     {"b4_graph_mem_last_sysfs_free_mib", engine_.b4_graph_mem_last_sysfs_free_mib()},
+                    // Wave-140C: full-scope heal + bounded seg8m graph-cache telemetry.
+                    {"b4_graph_heal_full_scope", engine_.b4_graph_heal_full_scope()},
+                    {"seg8m_graph_cache_cap", engine_.seg8m_graph_cache_cap()},
+                    {"seg8m_graph_evictions", engine_.seg8m_graph_evictions()},
+                    {"b4_graph_mem_last_reset_recovered_mib", engine_.b4_graph_mem_last_reset_recovered_mib()},
+                    {"b4_graph_mem_total_recovered_mib", engine_.b4_graph_mem_total_recovered_mib()},
                     {"b4_graph_collapse_slot_mask_enabled", engine_.w133e_b4_graph_collapse_slot_mask_enabled()},
                     {"b4_pkt_bans_unified_enabled", engine_.w133e_b4_pkt_bans_unified_enabled()},
                     {"b4_graph_key_pkt_collapse_enabled", engine_.w138c_b4_graph_key_pkt_collapse_enabled()},

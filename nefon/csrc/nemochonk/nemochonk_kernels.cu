@@ -1,6 +1,7 @@
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_w135_b_m1_kv_dedup.hpp"
 #include "nemochonk_w138_d_v4_micro_collapse.hpp"
+#include "nemochonk_w140_a_dsa_mqa_fused_reduce.hpp"
 #include "nemochonk_lastkv_lse.cuh"
 #include "nemochonk_gdp_fp64_exp.cuh"
 #include "nemochonk_prefill_box64.cuh"
@@ -32767,6 +32768,11 @@ void launch_dsa_kv_quant_store_fp8_dpos(
 __device__ uint32_t g_dig16k_hist[256];
 __device__ uint32_t g_dig16k_arr = 0u;
 __device__ uint32_t g_mqa_m1_arr = 0u;
+// Wave-140-A: per-(m, q_group) arrival counters for the fused last-CTA split-reduce
+// (dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel). Zero-initialised, self-resetting
+// (the unique last CTA of each block stores 0 before it exits), no cudaMalloc / memset.
+// 64 * 2 * 4 B = 512 B static device memory; registered in graph_any_order.hpp kGlobalUsers.
+__device__ uint32_t g_w140a_mqa_arr[DSA_FAST_MAX_M * 2] = {};
 
 __device__ __forceinline__ int32_t dig16k_remap_slot(
     int32_t slot, int base, int cap, bool kv_is_ring,
@@ -37621,6 +37627,272 @@ void dsa_sparse_mqa_k4v2_eden_d256_m1_fused_kernel(
     }
 }
 
+// ============================================================================
+// Wave-140-A (NEFON_B4_DSA_MQA_M12_FUSED_REDUCE=1): fused last-CTA split-reduce for the
+// base-kernel regime dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true,false,false>.
+// Byte-for-byte copy of that KV scan with SPLIT_KV=true / FAST_EXP2=false / TRACK_STR_TOP8=false
+// folded in (the d_str_cands top-8 tracking is dropped), followed by the arrival counter +
+// last-CTA epilogue of dsa_sparse_mqa_k4v2_eden_d256_m1_fused_kernel generalised to every
+// (m, q_grp) block: done[m * gridDim.y + q_grp]  (gridDim.y == q_groups).
+//   * Each CTA (m, q_grp, s) stores exactly the legacy split (same slot layout
+//     (m * n_heads + qh) * num_splits + s, same values), __threadfence(), then atomically arrives.
+//   * The unique last CTA (prev == num_splits - 1) reduces the <= 16 heads of its group with the
+//     IDENTICAL loop order / formula of dsa_mqa_split_reduce_d256_kernel (0-ULP for identical
+//     splits) and writes out_f32 directly -> the dsa_mqa_split_reduce_d256_kernel launch is gone.
+//   * Self-reset: done[idx] = 0 before the last CTA exits -> HIP-graph replay safe, no memset.
+//   * The legacy kernels are textually untouched (flag OFF -> identical code object).
+// Planner / hard bounds: hf::nemochonk::w140a::solve_plan (nemochonk_w140_a_dsa_mqa_fused_reduce.hpp).
+// ============================================================================
+__global__ __launch_bounds__(256)
+void dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ kv_cache_bytes,
+    const int32_t* __restrict__ topk_idx,
+    const int32_t* __restrict__ topk_counts,
+    float* __restrict__ out_f32,
+    float* __restrict__ split_m,
+    float* __restrict__ split_l,
+    float* __restrict__ split_o,
+    int past_len, int M, int n_heads, int topk_cap, float scale, int num_splits,
+    uint32_t layer_idx,
+    const int32_t* __restrict__ d_past_len = nullptr,
+    const int32_t* __restrict__ d_early_stop = nullptr,
+    const float* __restrict__ d_head_alpha = nullptr,
+    const int32_t* __restrict__ d_row_lens = nullptr,
+    const int32_t* __restrict__ d_prefix_lens = nullptr,
+    const int32_t* __restrict__ d_slot_phys_base = nullptr,
+    int kv_row_cap = 0)
+{
+    MEGA_EARLY_EXIT_IF_STOPPED(d_early_stop);
+    constexpr int D = 256;
+    constexpr size_t ROW_BYTES = 256;
+
+    const int m = blockIdx.x;
+    const int q_grp = blockIdx.y;
+    const int split_id = blockIdx.z;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane << 3;
+
+    __shared__ float s_k[8][8][32];
+    __shared__ float s_v[8][8][32];
+    __shared__ int s_valid[8];
+    __shared__ int s_is_last;
+    __shared__ float s_m[DSA_FAST_MAX_SPLITS];
+    __shared__ float s_l[DSA_FAST_MAX_SPLITS];
+
+    const int qh0 = q_grp * 16 + warp * 2;
+    const int qh1 = qh0 + 1;
+    const bool has_h0 = (qh0 < n_heads);
+    const bool has_h1 = (qh1 < n_heads);
+
+    const uint8_t k_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleKey, lane);
+    const uint8_t v_sign_byte = eden_rademacher_byte(layer_idx, kEdenRoleValue, lane);
+
+    const float eff_scale = scale;
+
+    float q0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float q1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (has_h0) {
+        const float s0 = (d_head_alpha != nullptr) ? (eff_scale * d_head_alpha[qh0]) : eff_scale;
+        const size_t qb0 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh0)) * D + static_cast<size_t>(d0);
+        const float4 qa = *reinterpret_cast<const float4*>(q_in + qb0);
+        const float4 qb = *reinterpret_cast<const float4*>(q_in + qb0 + 4);
+        q0[0] = qa.x * s0; q0[1] = qa.y * s0; q0[2] = qa.z * s0; q0[3] = qa.w * s0;
+        q0[4] = qb.x * s0; q0[5] = qb.y * s0; q0[6] = qb.z * s0; q0[7] = qb.w * s0;
+        eden_apply_signs_8(q0, k_sign_byte);
+        wht256_warp_inplace(q0, lane);
+    }
+    if (has_h1) {
+        const float s1 = (d_head_alpha != nullptr) ? (eff_scale * d_head_alpha[qh1]) : eff_scale;
+        const size_t qb1 = (static_cast<size_t>(m) * static_cast<size_t>(n_heads) + static_cast<size_t>(qh1)) * D + static_cast<size_t>(d0);
+        const float4 qa = *reinterpret_cast<const float4*>(q_in + qb1);
+        const float4 qb = *reinterpret_cast<const float4*>(q_in + qb1 + 4);
+        q1[0] = qa.x * s1; q1[1] = qa.y * s1; q1[2] = qa.z * s1; q1[3] = qa.w * s1;
+        q1[4] = qb.x * s1; q1[5] = qb.y * s1; q1[6] = qb.z * s1; q1[7] = qb.w * s1;
+        eden_apply_signs_8(q1, k_sign_byte);
+        wht256_warp_inplace(q1, lane);
+    }
+
+    const int seq_len = (d_row_lens != nullptr)
+        ? d_row_lens[m]
+        : (((d_past_len != nullptr) ? *d_past_len : past_len) + m + 1);
+    const bool use_remap = (d_slot_phys_base != nullptr && d_prefix_lens != nullptr);
+    const int prefix_len_m = use_remap ? d_prefix_lens[m] : 0;
+    const int slot_base_m  = use_remap ? d_slot_phys_base[m] : 0;
+    const bool use_sparse = (seq_len > topk_cap) && (topk_idx != nullptr);
+    const int n_sel = use_sparse ? (topk_counts ? min(topk_counts[m], topk_cap) : topk_cap) : seq_len;
+    const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(m) * static_cast<size_t>(topk_cap)) : nullptr;
+
+    const int k_begin = static_cast<int>((static_cast<int64_t>(n_sel) * split_id) / num_splits);
+    const int k_end   = static_cast<int>((static_cast<int64_t>(n_sel) * (split_id + 1)) / num_splits);
+
+    float m0 = -FLT_MAX, l0 = 0.0f;
+    float a0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m1 = -FLT_MAX, l1 = 0.0f;
+    float a1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int kb = k_begin; kb < k_end; kb += 8) {
+        const int n_tile = min(8, k_end - kb);
+        if (warp < n_tile) {
+            const int p = use_sparse ? idx_row[kb + warp] : (kb + warp);
+            const int phys_p = use_remap ? batch_logical_to_phys(p, prefix_len_m, slot_base_m) : p;
+            const bool ok = (p >= 0 && p < seq_len && phys_p >= 0 && (kv_row_cap <= 0 || phys_p < kv_row_cap));
+            if (lane == 0) {
+                s_valid[warp] = ok ? 1 : 0;
+            }
+            if (ok) {
+                const uint8_t* row = kv_cache_bytes + static_cast<size_t>(phys_p) * ROW_BYTES;
+                uint32_t k_raw;
+                uint16_t v_raw, ks_bits, vs_bits;
+                dev_memcpy(&k_raw, row + (lane << 2), sizeof(uint32_t));
+                dev_memcpy(&v_raw, row + 128 + (lane << 1), sizeof(uint16_t));
+                dev_memcpy(&ks_bits, row + 192, sizeof(uint16_t));
+                dev_memcpy(&vs_bits, row + 208, sizeof(uint16_t));
+                float ks = nc_fp16_bits_to_f32(ks_bits);
+                float vs = nc_fp16_bits_to_f32(vs_bits);
+                if (!isfinite(ks)) ks = 0.0f;
+                if (!isfinite(vs)) vs = 0.0f;
+
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s_k[warp][i][lane] = c_eden_lloyd_max_4b[(k_raw >> (i * 4)) & 0xFu] * ks;
+                    s_v[warp][i][lane] = c_eden_lloyd_max_2b[(v_raw >> (i * 2)) & 3u] * vs;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (has_h0 || has_h1) {
+            for (int t = 0; t < n_tile; ++t) {
+                if (!s_valid[t]) continue;
+                const float k0 = s_k[t][0][lane], k1 = s_k[t][1][lane], k2 = s_k[t][2][lane], k3 = s_k[t][3][lane];
+                const float k4 = s_k[t][4][lane], k5 = s_k[t][5][lane], k6 = s_k[t][6][lane], k7 = s_k[t][7][lane];
+                const float v0 = s_v[t][0][lane], v1 = s_v[t][1][lane], v2 = s_v[t][2][lane], v3 = s_v[t][3][lane];
+                const float v4 = s_v[t][4][lane], v5 = s_v[t][5][lane], v6 = s_v[t][6][lane], v7 = s_v[t][7][lane];
+
+                if (has_h0) {
+                    float p0 = fmaf(q0[0], k0, fmaf(q0[1], k1, fmaf(q0[2], k2, fmaf(q0[3], k3,
+                               fmaf(q0[4], k4, fmaf(q0[5], k5, fmaf(q0[6], k6, q0[7] * k7)))))));
+                    p0 = warp_allreduce_sum(p0);
+                    const float mn = fmaxf(m0, p0);
+                    const float al = (l0 > 0.0f) ? __expf(m0 - mn) : 0.0f;
+                    const float pw = __expf(p0 - mn);
+                    l0 = l0 * al + pw;
+                    a0[0] = fmaf(pw, v0, a0[0] * al); a0[1] = fmaf(pw, v1, a0[1] * al);
+                    a0[2] = fmaf(pw, v2, a0[2] * al); a0[3] = fmaf(pw, v3, a0[3] * al);
+                    a0[4] = fmaf(pw, v4, a0[4] * al); a0[5] = fmaf(pw, v5, a0[5] * al);
+                    a0[6] = fmaf(pw, v6, a0[6] * al); a0[7] = fmaf(pw, v7, a0[7] * al);
+                    m0 = mn;
+                }
+                if (has_h1) {
+                    float p1 = fmaf(q1[0], k0, fmaf(q1[1], k1, fmaf(q1[2], k2, fmaf(q1[3], k3,
+                               fmaf(q1[4], k4, fmaf(q1[5], k5, fmaf(q1[6], k6, q1[7] * k7)))))));
+                    p1 = warp_allreduce_sum(p1);
+                    const float mn = fmaxf(m1, p1);
+                    const float al = (l1 > 0.0f) ? __expf(m1 - mn) : 0.0f;
+                    const float pw = __expf(p1 - mn);
+                    l1 = l1 * al + pw;
+                    a1[0] = fmaf(pw, v0, a1[0] * al); a1[1] = fmaf(pw, v1, a1[1] * al);
+                    a1[2] = fmaf(pw, v2, a1[2] * al); a1[3] = fmaf(pw, v3, a1[3] * al);
+                    a1[4] = fmaf(pw, v4, a1[4] * al); a1[5] = fmaf(pw, v5, a1[5] * al);
+                    a1[6] = fmaf(pw, v6, a1[6] * al); a1[7] = fmaf(pw, v7, a1[7] * al);
+                    m1 = mn;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // By linearity, unrotate once per (m, qh) split so split_reduce stays unchanged.
+    if (has_h0) {
+        wht256_warp_inplace(a0, lane);
+        eden_apply_signs_8(a0, v_sign_byte);
+    }
+    if (has_h1) {
+        wht256_warp_inplace(a1, lane);
+        eden_apply_signs_8(a1, v_sign_byte);
+    }
+
+    if (has_h0) {
+        const size_t slot = (static_cast<size_t>(m) * n_heads + qh0) * static_cast<size_t>(num_splits) + split_id;
+        const float m_store = m0;
+        if (lane == 0) { split_m[slot] = m_store; split_l[slot] = l0; }
+        float* dst = split_o + slot * D + d0;
+        *reinterpret_cast<float4*>(dst)     = make_float4(a0[0], a0[1], a0[2], a0[3]);
+        *reinterpret_cast<float4*>(dst + 4) = make_float4(a0[4], a0[5], a0[6], a0[7]);
+    }
+    if (has_h1) {
+        const size_t slot = (static_cast<size_t>(m) * n_heads + qh1) * static_cast<size_t>(num_splits) + split_id;
+        const float m_store = m1;
+        if (lane == 0) { split_m[slot] = m_store; split_l[slot] = l1; }
+        float* dst = split_o + slot * D + d0;
+        *reinterpret_cast<float4*>(dst)     = make_float4(a1[0], a1[1], a1[2], a1[3]);
+        *reinterpret_cast<float4*>(dst + 4) = make_float4(a1[4], a1[5], a1[6], a1[7]);
+    }
+
+    // ---- Wave-140-A: arrival counter + last-CTA split-reduce ----------------------------
+    // All 256 threads have stored this CTA's split slice; publish it, then arrive.
+    const int arr_idx = m * static_cast<int>(gridDim.y) + q_grp;
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint32_t prev = __scoped_atomic_fetch_add(&g_w140a_mqa_arr[arr_idx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+#else
+        const uint32_t prev = atomicAdd(&g_w140a_mqa_arr[arr_idx], 1u);
+#endif
+        s_is_last = (prev + 1u == static_cast<uint32_t>(num_splits)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+#if defined(__HIP_PLATFORM_AMD__)
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+#else
+    __threadfence();
+#endif
+
+    // Last-arriving CTA reduces the <= 16 heads of this group with identical loop order to
+    // dsa_mqa_split_reduce_d256_kernel (s = 0 .. num_splits-1 ascending, same __expf / fmaf).
+    const int qh_hi = min(q_grp * 16 + 16, n_heads);
+    for (int qh = q_grp * 16; qh < qh_hi; ++qh) {
+        const size_t base_slot = (static_cast<size_t>(m) * n_heads + qh) * static_cast<size_t>(num_splits);
+        if (tid < num_splits) {
+            s_m[tid] = split_m[base_slot + tid];
+            s_l[tid] = split_l[base_slot + tid];
+        }
+        __syncthreads();
+        float m_tot = -FLT_MAX;
+        for (int s = 0; s < num_splits; ++s) {
+            if (s_l[s] > 0.0f) m_tot = fmaxf(m_tot, s_m[s]);
+        }
+        float l_tot = 0.0f;
+        float o_d = 0.0f;
+        for (int s = 0; s < num_splits; ++s) {
+            const float ls = s_l[s];
+            if (ls > 0.0f) {
+                const float sc = __expf(s_m[s] - m_tot);
+                l_tot += ls * sc;
+                o_d = fmaf(sc, split_o[(base_slot + s) * D + tid], o_d);
+            }
+        }
+        out_f32[(static_cast<size_t>(m) * n_heads + qh) * D + tid] = (l_tot > 0.0f) ? (o_d / l_tot) : 0.0f;
+        if (qh + 1 < qh_hi) __syncthreads();
+    }
+    // Self-reset for the next (graph-replayed) launch of this grid.
+    __syncthreads();
+    if (tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __scoped_atomic_store_n(&g_w140a_mqa_arr[arr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+#else
+        g_w140a_mqa_arr[arr_idx] = 0u;
+#endif
+    }
+}
+
 // Wave-121 Track C: FP32 LSE per (m, qh) from the split-KV partials. One thread per query head.
 __global__ __launch_bounds__(32)
 void dsa_mqa_split_lse_kernel(
@@ -37680,6 +37952,24 @@ static void launch_dsa_sparse_mqa_k4v2_dpos_lse(
     dsa_mqa_split_lse_kernel<<<(rows + 31) / 32, 32, 0, stream>>>(
         sc->split_m, sc->split_l, out_lse, rows, want_s, d_early_stop);
 }
+
+// Wave-140-A: fused last-CTA split-reduce telemetry (host-side relaxed counters, read through the
+// nemochonk_kernels.cuh getters). Opt-in via NEFON_B4_DSA_MQA_M12_FUSED_REDUCE (settings_registry.hpp, default "0").
+static std::atomic<uint64_t> g_w140a_fused_calls{0};
+static std::atomic<uint64_t> g_w140a_fused_launches_saved{0};
+static std::atomic<uint64_t> g_w140a_fused_fallbacks{0};
+
+static bool w140a_fused_reduce_env() noexcept {
+    static const bool v = []() {
+        const char* s = hf::env::get("NEFON_B4_DSA_MQA_M12_FUSED_REDUCE");
+        return (s && s[0]) && (s[0] == '1' || s[0] == 'y' || s[0] == 'Y' || s[0] == 't' || s[0] == 'T');
+    }();
+    return v;
+}
+
+uint64_t w140a_dsa_mqa_fused_calls() noexcept { return g_w140a_fused_calls.load(std::memory_order_relaxed); }
+uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept { return g_w140a_fused_launches_saved.load(std::memory_order_relaxed); }
+uint64_t w140a_dsa_mqa_fused_fallbacks() noexcept { return g_w140a_fused_fallbacks.load(std::memory_order_relaxed); }
 
 void launch_dsa_sparse_mqa_k4v2_dpos(
     const float* q_in,
@@ -37775,6 +38065,30 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
                         n_heads, topk_cap, scale, fused_s, layer_idx, d_past_len, d_early_stop,
                         dig_cap_clamp);
                     return;
+                }
+                // Wave-140-A: fused last-CTA split-reduce (NEFON_B4_DSA_MQA_M12_FUSED_REDUCE, default OFF).
+                // Replaces exactly dsa_sparse_mqa_k4v2_eden_d256_kvreuse_kernel<true,false,false> +
+                // dsa_mqa_split_reduce_d256_kernel for the q_groups == 1 regime (the h32 WMMA regime below
+                // is a different numeric path and stays untouched). The planner is fail-closed; with the
+                // flag OFF this block is not entered and the legacy code path is bit-identical.
+                if (w140a_fused_reduce_env() && q_groups == 1) {
+                    const hf::nemochonk::w140a::FusedReducePlan fp = hf::nemochonk::w140a::solve_plan(
+                        M, n_heads, D, topk_cap, hf::nemochonk::w140a::kAuditedDsaFastScratch,
+                        /*out_lse_nonnull=*/false, /*enabled=*/true, mqa_splits,
+                        hf::nemochonk::w140a::kTargetSplits,
+                        /*has_kv_logm_bias=*/d_kv_logm_bias != nullptr,
+                        /*has_early_stop=*/d_early_stop != nullptr);
+                    if (fp.use_fused) {
+                        dsa_sparse_mqa_k4v2_eden_d256_lastcta_fused_kernel<<<dim3(M, q_groups, fp.fused_want_s), 256, 0, stream>>>(
+                            q_in, kv_cache_bytes, d_topk_idx, d_topk_counts, out_f32,
+                            fast_sc->split_m, fast_sc->split_l, fast_sc->split_o,
+                            0, M, n_heads, topk_cap, scale, fp.fused_want_s, layer_idx, d_past_len, d_early_stop, d_head_alpha,
+                            d_row_lens, d_prefix_lens, d_slot_phys_base, kv_row_cap);
+                        g_w140a_fused_calls.fetch_add(1, std::memory_order_relaxed);
+                        g_w140a_fused_launches_saved.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    g_w140a_fused_fallbacks.fetch_add(1, std::memory_order_relaxed);
                 }
 #if NEFON_HAS_DSA_MQA_FA2 && defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
                 static const bool use_mqa_wmma = []() {

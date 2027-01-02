@@ -17,6 +17,7 @@
 
 #include "nemochonk_w100_b4_hybrid_moe.cuh"
 #include "nemochonk_moe_pool_internal.cuh"
+#include "nemochonk_w140_b_w100_fused_w2.hpp"   // Wave-140-B: fused cold-W2 lanes (default OFF)
 
 #include <algorithm>
 #include <cstdint>
@@ -1009,6 +1010,236 @@ void w100_cold_w2_splitk_2n_kernel(
 }
 
 // ============================================================================
+// Wave-140-B (NEFON_B4_W100_FUSED_W2_LANES=1): FUSED Bucket-A W2 cold lanes.
+// Launches 4a (fast: cnt<=2, MAX_C=2, slice_mode=0) + 4b (warm: cnt 3..6, MAX_C=6, slice_mode=1)
+// in ONE partitioned-grid kernel: blockIdx.y < fast_ctas -> fast body (y_idx = blockIdx.y,
+// step_uk = fast_ctas), blockIdx.y >= fast_ctas -> warm body (y_idx = blockIdx.y - fast_ctas,
+// step_uk = warm_ctas). Each body is the VERBATIM w100_cold_w2_splitk_2n_kernel loop with
+// blockIdx.y -> y_idx and gridDim.y -> step_uk, so every work item (kp, u_raw) is computed by the
+// identical device functions with identical arguments => byte-identical d_partials, and the
+// d_done_counters arrival protocol (ACQ_REL fetch_add + device acquire fence) is unchanged =>
+// byte-identical fused last-CTA reduce. -1 launch per MoE layer, 0 B extra VRAM.
+// AMDGCN gives every CTA of a launch the SAME group segment, so the fused launch reserves
+// max(fast_lds, warm_lds) = 12,288 B dynamic LDS for all CTAs (see w140_b report for occupancy).
+// ============================================================================
+template <int BITS_MODE, bool NT, int MAX_C, bool BIAS_FREE>
+__device__ __forceinline__ void w140b_cold_w2_lane_body(
+    uint4* __restrict__ s_w2_smem_u4,
+    const half* __restrict__ a1_rot,
+    const W100TwoBucketPlanDev* __restrict__ plan,
+    const Exl3MoeExpertDev* __restrict__ experts,
+    float* __restrict__ partials,
+    int FF, int L, int total_pairs, int E, int k_grid,
+    const int32_t* __restrict__ topk_ids_out,
+    const float* __restrict__ topk_w_out,
+    float* __restrict__ y_out_f32,
+    uint32_t* __restrict__ done_counters,
+    int M_out, int K_out, bool add_to_y,
+    int slice_mode, int y_idx, int step_uk)
+{
+    static_assert(MAX_C == 2 || MAX_C == 6, "w140b fused cold W2 supports MAX_C in {2, 6}");
+
+    const int n_all = plan->num_cold + plan->num_hot;
+    const int total_arr_fused = n_all * k_grid;
+    const int slice_begin = (slice_mode == 0) ? 0 : plan->num_cold_u12;
+    const int my_n = (slice_mode == 0)
+        ? plan->num_cold_u12
+        : max(0, plan->num_cold - plan->num_cold_u12);
+
+    if (my_n <= 0) {
+        if (slice_mode == 0 && !add_to_y && total_arr_fused <= 0 && y_idx == 0) {
+            const int col = (blockIdx.x << 7) + threadIdx.x;
+            if (col < L) {
+                for (int m = 0; m < M_out; ++m) {
+                    y_out_f32[static_cast<size_t>(m) * static_cast<size_t>(L) + col] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb = blockIdx.x;
+    const int nt0 = (nb << 3) + (warp << 1);
+    const int n_tiles = L >> 4;
+    const int total_kt = FF >> 4;
+    const int kt_per = (total_kt + k_grid - 1) / k_grid;
+    const int total_uk = my_n * k_grid;
+
+    int my_arr = 0;
+    for (int uk = y_idx; uk < total_uk; uk += step_uk) {
+        ++my_arr;
+        const int kp = uk % k_grid;
+        const int u_raw = slice_begin + (uk / k_grid);
+        const int u = plan->cold_idx[u_raw];
+        const int e = plan->cold_e[u];
+        const int cnt = plan->cold_cnt[u];
+        const int k_start = kp * kt_per;
+        const int k_end = min(total_kt, k_start + kt_per);
+        const bool valid_exp = (e >= 0 && e < E && cnt > 0 && cnt <= MAX_C && experts[e].w2_trellis != nullptr);
+
+        if (valid_exp && k_start < k_end) {
+            const Exl3MoeExpertDev& ex = experts[e];
+            const int32_t* pids = plan->cold_pairs[u];
+            const uint32_t* a1_u32 = reinterpret_cast<const uint32_t*>(a1_rot);
+            uint32_t* s_a1_u32 = reinterpret_cast<uint32_t*>(s_w2_smem_u4);
+            const int slice_u32 = (k_end - k_start) << 3;
+
+            nc_exl3_stage_a1_lds_tuned(s_a1_u32, a1_u32, pids, cnt, FF >> 1, k_start << 3, slice_u32);
+            const uint32_t* trellis_u32 = (nt0 + 1 < n_tiles)
+                ? nc_exl3_as_global(reinterpret_cast<const uint32_t*>(ex.w2_trellis))
+                : nullptr;
+            uint32_t pre0 = 0u, pre1 = 0u;
+            if (trellis_u32 != nullptr) {
+                const int n_kt_p = k_end - k_start;
+                if (BITS_MODE == 2 || ex.w2_bits == 2) {
+                    constexpr size_t T2 = static_cast<size_t>(hf::exl3_tile_u32(2));
+                    nc_exl3_prefetch2_pair_2n<2, NT>(
+                        trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) * T2,
+                        static_cast<size_t>(n_tiles) * T2, n_kt_p, lane, pre0, pre1);
+                } else {
+                    constexpr size_t T15 = static_cast<size_t>(hf::exl3_tile_u32(15));
+                    nc_exl3_prefetch2_pair_2n<15, NT>(
+                        trellis_u32 + (static_cast<size_t>(k_start) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) * T15,
+                        static_cast<size_t>(n_tiles) * T15, n_kt_p, lane, pre0, pre1);
+                }
+            }
+            nc_exl3_lds_sync();
+
+            if (nt0 + 1 < n_tiles) {
+                float acc0_0[MAX_C], acc1_0[MAX_C], acc0_1[MAX_C], acc1_1[MAX_C];
+#pragma unroll
+                for (int m = 0; m < MAX_C; ++m) {
+                    acc0_0[m] = 0.0f; acc1_0[m] = 0.0f;
+                    acc0_1[m] = 0.0f; acc1_1[m] = 0.0f;
+                }
+
+                auto run_b = [&]<int B>() {
+                    constexpr bool BF = BIAS_FREE && (B == 2 || B == 15);
+                    if (cnt == 1) {
+                        nc_exl3_splitk_tile_loop_2n_tuned<B, 1, NT, true, false, true, 2>(
+                            trellis_u32, s_a1_u32, pids, 1, FF, n_tiles, nt0, k_start, k_end, lane,
+                            acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                    } else if (cnt == 2) {
+                        nc_exl3_splitk_tile_loop_2n_tuned<B, 2, NT, true, BF, true, 2>(
+                            trellis_u32, s_a1_u32, pids, 2, FF, n_tiles, nt0, k_start, k_end, lane,
+                            acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                    } else if constexpr (MAX_C > 2) {
+                        if (cnt == 3) {
+                            nc_exl3_splitk_tile_loop_2n_tuned<B, 3, NT, true, BF, true, 2>(
+                                trellis_u32, s_a1_u32, pids, 3, FF, n_tiles, nt0, k_start, k_end, lane,
+                                acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                        } else if (cnt == 4) {
+                            nc_exl3_splitk_tile_loop_2n_tuned<B, 4, NT, true, BF, true, 2>(
+                                trellis_u32, s_a1_u32, pids, 4, FF, n_tiles, nt0, k_start, k_end, lane,
+                                acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                        } else {
+                            nc_exl3_splitk_tile_loop_2n_tuned<B, MAX_C, NT, true, BF, true, 2>(
+                                trellis_u32, s_a1_u32, pids, cnt, FF, n_tiles, nt0, k_start, k_end, lane,
+                                acc0_0, acc1_0, acc0_1, acc1_1, slice_u32, pre0, pre1);
+                        }
+                    }
+                };
+                if constexpr (BITS_MODE == 2)       run_b.template operator()<2>();
+                else if constexpr (BITS_MODE == 15) run_b.template operator()<15>();
+                else {
+                    if (ex.w2_bits == 2)       run_b.template operator()<2>();
+                    else if (ex.w2_bits == 15) run_b.template operator()<15>();
+                }
+
+#pragma unroll
+                for (int m = 0; m < MAX_C; ++m) {
+                    if (m < cnt) {
+                        acc0_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_0[m], 1);
+                        acc0_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_0[m], 2);
+                        acc1_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_0[m], 1);
+                        acc1_0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_0[m], 2);
+                        acc0_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_1[m], 1);
+                        acc0_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0_1[m], 2);
+                        acc1_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_1[m], 1);
+                        acc1_1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1_1[m], 2);
+                        const int32_t pid_m = pids[m];
+                        if constexpr (BIAS_FREE) {
+                            if (cnt > 1) {
+                                const float xsum_m = nc_exl3_sum_x_u32_f16<true>(s_a1_u32 + m * slice_u32, slice_u32, lane);
+                                acc0_0[m] = fmaf(xsum_m, hf::EXL3_MUL1_KBIAS_F32, acc0_0[m] * hf::EXL3_MUL1_KINV_F32);
+                                acc1_0[m] = fmaf(xsum_m, hf::EXL3_MUL1_KBIAS_F32, acc1_0[m] * hf::EXL3_MUL1_KINV_F32);
+                                acc0_1[m] = fmaf(xsum_m, hf::EXL3_MUL1_KBIAS_F32, acc0_1[m] * hf::EXL3_MUL1_KINV_F32);
+                                acc1_1[m] = fmaf(xsum_m, hf::EXL3_MUL1_KBIAS_F32, acc1_1[m] * hf::EXL3_MUL1_KINV_F32);
+                            }
+                        }
+                        if ((lane & 3) == 0) {
+                            const int r = lane >> 2;
+                            float* dst = partials +
+                                (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pid_m)) *
+                                static_cast<size_t>(L) + (nt0 << 4);
+                            dst[r]      = acc0_0[m];
+                            dst[r + 8]  = acc1_0[m];
+                            dst[r + 16] = acc0_1[m];
+                            dst[r + 24] = acc1_1[m];
+                        }
+                    }
+                }
+            }
+        } else if (valid_exp && nt0 + 1 < n_tiles && (lane & 3) == 0) {
+            // [W101-Audit P0-1] Zero empty tail split-K partials (verbatim legacy).
+            const int r = lane >> 2;
+            for (int m = 0; m < cnt; ++m) {
+                const int32_t pid_m = plan->cold_pairs[u][m];
+                float* dst = partials +
+                    (static_cast<size_t>(kp) * static_cast<size_t>(total_pairs) + static_cast<size_t>(pid_m)) *
+                    static_cast<size_t>(L) + (nt0 << 4);
+                dst[r]      = 0.0f;
+                dst[r + 8]  = 0.0f;
+                dst[r + 16] = 0.0f;
+                dst[r + 24] = 0.0f;
+            }
+        }
+        if (uk + step_uk < total_uk) {
+            __syncthreads();
+        }
+    }
+
+    if (my_arr > 0) {
+        auto* s_acc = reinterpret_cast<float (*)[128]>(s_w2_smem_u4);
+        w100_w2_fused_epilogue_sacc_n(
+            s_acc, partials, topk_ids_out, topk_w_out, experts, y_out_f32,
+            done_counters, nb, total_arr_fused, my_arr, L, M_out, K_out, E, k_grid, add_to_y);
+    }
+}
+
+template <int BITS_MODE, bool NT, bool BIAS_FREE>
+__global__ __launch_bounds__(128, 8)
+void w140b_cold_w2_fused_fast_warm_kernel(
+    const half* __restrict__ a1_rot,
+    const W100TwoBucketPlanDev* __restrict__ plan,
+    const Exl3MoeExpertDev* __restrict__ experts,
+    float* __restrict__ partials,
+    int FF, int L, int total_pairs, int E, int k_grid,
+    const int32_t* __restrict__ topk_ids_out,
+    const float* __restrict__ topk_w_out,
+    float* __restrict__ y_out_f32,
+    uint32_t* __restrict__ done_counters,
+    int M_out, int K_out, bool add_to_y,
+    int fast_ctas, int warm_ctas)
+{
+    extern __shared__ uint4 s_w2_smem_u4[];
+    const int by = static_cast<int>(blockIdx.y);
+    if (by < fast_ctas) {
+        w140b_cold_w2_lane_body<BITS_MODE, NT, 2, BIAS_FREE>(
+            s_w2_smem_u4, a1_rot, plan, experts, partials, FF, L, total_pairs, E, k_grid,
+            topk_ids_out, topk_w_out, y_out_f32, done_counters, M_out, K_out, add_to_y,
+            /*slice_mode=*/0, /*y_idx=*/by, /*step_uk=*/fast_ctas);
+    } else {
+        w140b_cold_w2_lane_body<BITS_MODE, NT, 6, BIAS_FREE>(
+            s_w2_smem_u4, a1_rot, plan, experts, partials, FF, L, total_pairs, E, k_grid,
+            topk_ids_out, topk_w_out, y_out_f32, done_counters, M_out, K_out, add_to_y,
+            /*slice_mode=*/1, /*y_idx=*/by - fast_ctas, /*step_uk=*/warm_ctas);
+    }
+}
+
+// ============================================================================
 // Kernel 4 (Bucket B: 7 <= cnt <= 16): Hot-Expert IU8 V_WMMA (<= 4 KiB LDS!)
 //   STAGE == 1: W1 fused -> WHT-128 -> w1_svh -> ClampedReLU2 -> w2_suh -> WHT-128 -> a1_rot
 //               Static LDS = 2,240 B (2.19 KiB <= 4 KiB!)
@@ -1300,6 +1531,11 @@ bool w130b_parallel_grouper() noexcept {
     static const bool v = nc_exl3_env_bool_default0("NEFON_W130B_MOE_W100_PAR_GROUPER");
     return v;
 }
+// Wave-140-B opt-in (default "0" => bit-identical ac22eaa dispatch: launches 4a + 4b unchanged).
+bool w140b_fused_w2_lanes() noexcept {
+    static const bool v = nc_exl3_env_bool_default0("NEFON_B4_W100_FUSED_W2_LANES");
+    return v;
+}
 
 template <bool NT>
 static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
@@ -1389,6 +1625,46 @@ static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
     const dim3 g_w2_u12(n_nb_w2, w2_y_u12);
     const dim3 g_w2_36(n_nb_w2, w2_y_36);
 
+    // Wave-140-B (NEFON_B4_W100_FUSED_W2_LANES=1): fuse launches 4a (fast, 4 KiB LDS) + 4b (warm,
+    // 12 KiB LDS) into ONE partitioned-grid launch (gridDim.y = w2_y_u12 + w2_y_36, dynamic LDS =
+    // max(w2_u12_smem, w2_36_smem) = 12,288 B for every CTA: AMDGCN has no per-CTA group segment).
+    // Byte-identical d_partials/y_out (identical work items + identical device functions + legacy
+    // d_done_counters arrival protocol), -1 launch per layer (168 -> 140/step), 0 B extra VRAM.
+    // Fail-closed to the untouched legacy launches below when the flag is off, the warm lane is
+    // provably empty (W130B dead buckets, M <= 2: never pay 12 KiB LDS on an all-fast grid), or the
+    // fused LDS would exceed the 64 KiB CU budget.
+    const w140b::W100FusedW2Plan fw2 = w140b::solve_plan(
+        w2_y_u12, w2_y_36, w2_u12_smem, w2_36_smem, w140b_fused_w2_lanes(), n_nb_w2,
+        /*warm_lane_skipped=*/dead.skip_warm_w2, 65536ULL);
+    if (fw2.fused) {
+    const dim3 g_w2_fused(n_nb_w2, fw2.fused_ctas_y);
+    switch (args.w2_mode) {
+        case 2:
+            w140b_cold_w2_fused_fast_warm_kernel<2, NT, true><<<g_w2_fused, 128, fw2.fused_lds_bytes, args.compute_stream>>>(
+                args.d_a1_rot, args.d_plan, args.d_experts, args.d_partials, args.FF, args.L,
+                total_pairs, args.E, args.k_grid2, args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32,
+                args.d_done_counters, args.M, args.K, args.add_to_y, fw2.fast_ctas_y, fw2.warm_ctas_y);
+            break;
+        case 15:
+            w140b_cold_w2_fused_fast_warm_kernel<15, NT, true><<<g_w2_fused, 128, fw2.fused_lds_bytes, args.compute_stream>>>(
+                args.d_a1_rot, args.d_plan, args.d_experts, args.d_partials, args.FF, args.L,
+                total_pairs, args.E, args.k_grid2, args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32,
+                args.d_done_counters, args.M, args.K, args.add_to_y, fw2.fast_ctas_y, fw2.warm_ctas_y);
+            break;
+        default:
+            w140b_cold_w2_fused_fast_warm_kernel<215, NT, true><<<g_w2_fused, 128, fw2.fused_lds_bytes, args.compute_stream>>>(
+                args.d_a1_rot, args.d_plan, args.d_experts, args.d_partials, args.FF, args.L,
+                total_pairs, args.E, args.k_grid2, args.d_topk_ids, args.d_topk_weights, args.d_y_out_f32,
+                args.d_done_counters, args.M, args.K, args.add_to_y, fw2.fast_ctas_y, fw2.warm_ctas_y);
+            break;
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    w140b::w140b_w100_fused_w2_calls().fetch_add(1, std::memory_order_relaxed);
+    w140b::w140b_w100_fused_w2_launches_saved().fetch_add(static_cast<uint64_t>(fw2.launches_saved), std::memory_order_relaxed);
+    } else {
+    if (w140b_fused_w2_lanes()) {
+        w140b::w140b_w100_fused_w2_fallbacks().fetch_add(1, std::memory_order_relaxed);
+    }
     // 4a. Bucket A W2 fast lane (cnt in {1, 2}, 4,096 B LDS -> 16w/S).
     switch (args.w2_mode) {
         case 2:
@@ -1436,6 +1712,7 @@ static void dispatch_w100_impl(const W100HybridMoeArgs& args) {
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
     }
+    } // Wave-140-B else: legacy launches 4a + 4b (bit-identical ac22eaa)
 
     // 5. Bucket B W2 (7 <= cnt <= 16, IU8 V_WMMA, 4,096 B LDS union <= 4 KiB) + fused last-CTA reduce.
     if (!dead.skip_hot_w1w2) {

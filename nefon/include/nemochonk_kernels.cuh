@@ -1837,6 +1837,12 @@ void launch_dsa_sparse_mqa_k4v2_dpos(
     int kv_logm_cap = 0,
     float* out_lse = nullptr);
 
+// ---- Wave-140-A: fused last-CTA DSA MQA split-reduce telemetry (NEFON_B4_DSA_MQA_M12_FUSED_REDUCE) ----
+// Host-side relaxed counters; 0 when the flag is OFF and nothing fell through the planner.
+uint64_t w140a_dsa_mqa_fused_calls() noexcept;           // fused kernel launches (one launch replaces main + reduce)
+uint64_t w140a_dsa_mqa_fused_launches_saved() noexcept;  // == calls: the eliminated dsa_mqa_split_reduce_d256_kernel launches
+uint64_t w140a_dsa_mqa_fused_fallbacks() noexcept;       // flag ON but solve_plan() returned use_fused = false (legacy path)
+
 // ---- Wave-125-B2: linear VRAM K4V2 gather stash for the active DSA layer (B=2..4 batch packets) ----
 // Gathers, for every row r < M and every VALID selected position k < min(counts[r], topk_cap), the
 // 256-byte K4V2 row kv_cache_bytes[phys_p * 256] (phys_p via batch_logical_to_phys, exactly the MQA

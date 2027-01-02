@@ -3,6 +3,7 @@
 #include "exl3_dot2_m16_bounds.hpp"
 #include "mtp_norm_tail.hpp"
 #include "nemochonk_w137_c_exl3_single_m12.hpp"
+#include "nemochonk_w140_d_exl3_fused_expand.hpp"
 
 namespace hf {
 
@@ -1041,34 +1042,63 @@ size_t exl3_splitk_lds_smem_cap(int M, bool use_hip_dot2) {
 
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
-bool nemochonk::w137c::try_single_m12(const float* x, void* scratch, size_t bytes,
-                                      const Exl3Linear& w, float* y, int m,
-                                      cudaStream_t stream, int nt_override,
-                                      const int32_t* d_early_stop) {
+namespace {
+
+// W137-C / W140-D shared runtime gate (mode/cap/dot2 readiness). Identical predicate for both.
+inline bool single_m12_ready(int m) noexcept {
+    return m <= exl3_b4_splitk_max_m() && exl3_fused_sk_mode() == 2 &&
+        exl3_dot2_mcap12_enabled() && exl3_dot2_m16::use_hip_dot2_for_m(
+            exl3_hip_mmode(), m, exl3_trellis_verify_dot2_m16_enabled());
+}
+
+inline bool single_m12_aligned(const void* x, const void* y, const Exl3Linear& w,
+                               const void* scratch) noexcept {
     const auto aligned = [](const void* p, uintptr_t mask) {
         return p && !(reinterpret_cast<uintptr_t>(p) & mask);
     };
-    const bool ready = m <= exl3_b4_splitk_max_m() && exl3_fused_sk_mode() == 2 &&
-        exl3_dot2_mcap12_enabled() && exl3_dot2_m16::use_hip_dot2_for_m(
-            exl3_hip_mmode(), m, exl3_trellis_verify_dot2_m16_enabled());
-    if (!ready) {
-        record_fallback(b4_exl3_single_m12_fallback_reasons.not_ready);
-        return false;
-    }
+    return aligned(x, 15) && aligned(y, 15) && aligned(w.trellis, 15) &&
+        aligned(w.suh, 7) && aligned(w.svh, 7) && aligned(scratch, 15);
+}
+
+// Shared planner. Gate OFF is byte-for-byte the W137-C solve() call; gate ON widens the
+// (N, K) whitelist through w140d::extra_shape_ok while every other gate stays shared.
+inline hf::nemochonk::w137c::Plan single_m12_plan(int m, const Exl3Linear& w, size_t bytes,
+                                                  bool aligned, bool ready) {
     const int n = w.out_features, k = w.in_features;
-    const Plan p = solve(m, n, k, w.bits, get_hip_splitk_target_ctas(328, 4),
-                         exl3_splitk_lds_smem_cap(m, true), bytes,
-                         aligned(x, 15) && aligned(y, 15) && aligned(w.trellis, 15) &&
-                         aligned(w.suh, 7) && aligned(w.svh, 7) && aligned(scratch, 15), ready);
-    if (!p.grid) {
-        record_fallback(b4_exl3_single_m12_fallback_reasons.no_plan);
-        return false;
+    const int target = get_hip_splitk_target_ctas(328, 4);
+    const size_t cap = exl3_splitk_lds_smem_cap(m, true);
+    if (hf::nemochonk::w140d::enabled()) {
+        return hf::nemochonk::w140d::solve_single_expand(m, n, k, w.bits, target, cap, bytes, aligned, ready);
     }
+    return hf::nemochonk::w137c::solve(m, n, k, w.bits, target, cap, bytes, aligned, ready);
+}
+
+// The existing LoRA-tail path already folds the separate reduce for whole WHT slices.
+inline bool single_m12_folded(int m, int k, const hf::nemochonk::w137c::Plan& p) noexcept {
+    return any_order::lora_tail_enabled() && (k / 128) % p.grid == 0 &&
+        exl3_opt1_smem_x(m, k / p.grid, 8, true, p.grid) <= exl3_splitk_lds_smem_cap(m, true);
+}
+
+// Scratch cap the multi-output launcher assumes (ScratchBumpAllocator budget in
+// launch_exl3_multi_linear_f32); the ordered kernel needs far less (k_grid * M * N floats).
+constexpr size_t kMultiScratchCap = 32ULL << 20;
+
+} // namespace
+
+// Ordered 1-launch kernel (W137-C template, HIP_M_CAP=12) for a precomputed plan.  Never
+// re-solves, so a plan that passed the planner cannot fail here.
+bool nemochonk::w140d::launch_single_m12_ordered(const hf::nemochonk::w137c::Plan& p,
+                                                 const float* x, void* scratch, const Exl3Linear& w,
+                                                 float* y, int m, cudaStream_t stream, int nt_override,
+                                                 const int32_t* d_early_stop) {
+    const int n = w.out_features, k = w.in_features;
     const dim3 grid(n / 128, p.grid, p.row_groups);
     const int bank = exl3_splitk_bank_for_stream(stream);
     const bool nt = nefon_nontemporal_weight_loads(m, nt_override);
     exl3_dispatch_bits_verify(w.bits, [&]<int B>() {
-        if constexpr (B >= 2 && B <= 6) {
+        // W137-C: B in [2, 6].  Wave-140-D: + B == 8 (gate-only plans: solve() accepts 8 bpw
+        // solely for extra shapes, so the gate-OFF dispatch set is unchanged).
+        if constexpr ((B >= 2 && B <= 6) || B == 8) {
             auto launch = [&]<bool NT>() {
                 exl3_splitk_f32_lds_kernel<B, 8, true, false, NT, true, false, false,
                     -exl3_dot2_m16::kMcap12, false, false><<<grid, 256, p.lds, stream>>>(
@@ -1080,11 +1110,105 @@ bool nemochonk::w137c::try_single_m12(const float* x, void* scratch, size_t byte
         }
     });
     HF_CUDA_CHECK(cudaPeekAtLastError());
-    // The existing LoRA-tail path already folds the separate reduce for whole WHT slices.
-    const bool folded = any_order::lora_tail_enabled() && (k / 128) % p.grid == 0 &&
-        exl3_opt1_smem_x(m, k / p.grid, 8, true, p.grid) <= exl3_splitk_lds_smem_cap(m, true);
-    b4_exl3_single_m12_fused_calls.fetch_add(1, std::memory_order_relaxed);
-    b4_exl3_single_m12_launches_saved.fetch_add(folded ? 1 : 2, std::memory_order_relaxed);
+    const bool folded = single_m12_folded(m, k, p);
+    hf::nemochonk::w137c::b4_exl3_single_m12_fused_calls.fetch_add(1, std::memory_order_relaxed);
+    hf::nemochonk::w137c::b4_exl3_single_m12_launches_saved.fetch_add(folded ? 1 : 2, std::memory_order_relaxed);
+    if (hf::nemochonk::w140d::enabled()) {
+        hf::nemochonk::w140d::note_single_expand(n, k, folded ? 1 : 2);
+    }
+    return true;
+}
+
+bool nemochonk::w137c::try_single_m12(const float* x, void* scratch, size_t bytes,
+                                      const Exl3Linear& w, float* y, int m,
+                                      cudaStream_t stream, int nt_override,
+                                      const int32_t* d_early_stop) {
+    const bool ready = single_m12_ready(m);
+    if (!ready) {
+        record_fallback(b4_exl3_single_m12_fallback_reasons.not_ready);
+        return false;
+    }
+    const int n = w.out_features, k = w.in_features;
+    const Plan p = single_m12_plan(m, w, bytes, single_m12_aligned(x, y, w, scratch), ready);
+    if (!p.grid) {
+        record_fallback(b4_exl3_single_m12_fallback_reasons.no_plan);
+        // Wave-140-D forensics (gate ON only): which (N, K) keeps missing the ordered path.
+        if (hf::nemochonk::w140d::enabled()) hf::nemochonk::w140d::note_no_plan(n, k);
+        return false;
+    }
+    return nemochonk::w140d::launch_single_m12_ordered(p, x, scratch, w, y, m, stream, nt_override, d_early_stop);
+}
+
+// Wave-140-D Pillar 2: mixed-(bits, K) multi-output bundle at M in [9, 12].  The legacy
+// path partitions it into uniform sub-bundles (unchanged recursion) and singletons
+// (WHT-in + split-K + reduce = 3 launches, or 2 with the LoRA-tail fold).  Each singleton
+// is routed through the ordered 1-launch kernel with the legacy decode split rule, so the
+// partial sums and their in-order reduction are bit-identical (0-ULP, as W137-C).
+bool nemochonk::w140d::try_multi_mixed_collapse(const float* x_f32, void* scratch,
+                                                 const Exl3MultiProj6& spec, int M,
+                                                 cudaStream_t stream, int nt_override,
+                                                 const int32_t* d_early_stop) {
+    namespace w140 = hf::nemochonk::w140d;
+    if (!w140::enabled() || !hf::nemochonk::w137c::enabled()) return false;
+    if (spec.count < 2 || spec.count > 4 || !exl3_dot2_m16::mcap12_band(M)) return false;
+    // NEFON_EXL3_MULTI_LDS_WHT=1: the legacy singleton already takes the (non-ordered)
+    // 1-launch launch_exl3_linear_f32 path; collapsing would alter bits -> keep legacy.
+    static const bool env_multi_lds_wht = [] {
+        const char* s = hf::env::get("NEFON_EXL3_MULTI_LDS_WHT");
+        return s && s[0] != '\0' && s[0] != '0';
+    }();
+    if (env_multi_lds_wht) return false;
+    int bits[4] = {0, 0, 0, 0}, kin[4] = {0, 0, 0, 0};
+    for (int i = 0; i < spec.count; ++i) {
+        // Ordered kernel is FP32-out only; FP16 outputs / non-EXL3 members stay on legacy.
+        if (!spec.w[i] || !spec.y_f32[i] || spec.y_f16[i]) return false;
+        bits[i] = spec.w[i]->bits;
+        kin[i] = spec.w[i]->in_features;
+    }
+    if (w140::uniform_bundle(bits, kin, spec.count)) return false; // already 1 launch (mode-2 fusion)
+    w140::Group groups[4];
+    const int ng = w140::plan_partition(bits, kin, spec.count, groups);
+    const bool ready = single_m12_ready(M);
+    // Phase 1: every singleton must be plannable before anything is launched.
+    hf::nemochonk::w137c::Plan plans[4];
+    bool ok = ready;
+    for (int g = 0; g < ng && ok; ++g) {
+        if (groups[g].count != 1) continue;
+        const int i = groups[g].idx[0];
+        const Exl3Linear& w = *spec.w[i];
+        const int stride = spec.y_row_stride[i];
+        if (stride != 0 && stride != w.out_features) { ok = false; break; }
+        plans[g] = single_m12_plan(M, w, kMultiScratchCap,
+                                   single_m12_aligned(x_f32, spec.y_f32[i], w, scratch), ready);
+        ok = plans[g].grid != 0;
+    }
+    if (!ok) {
+        w140::note_multi_fallback();
+        return false;
+    }
+    // Phase 2: dispatch in the legacy partition order (sub-bundles with identical arguments).
+    int saved_total = 0;
+    for (int g = 0; g < ng; ++g) {
+        if (groups[g].count >= 2) {
+            Exl3MultiProj6 sub{};
+            for (int c = 0; c < groups[g].count; ++c) {
+                const int i = groups[g].idx[c];
+                sub.w[c]            = spec.w[i];
+                sub.y_f32[c]        = spec.y_f32[i];
+                sub.y_f16[c]        = spec.y_f16[i];
+                sub.y_row_stride[c] = spec.y_row_stride[i];
+            }
+            sub.count = groups[g].count;
+            launch_exl3_multi_linear_f32(x_f32, scratch, sub, M, stream, nt_override, d_early_stop);
+        } else {
+            const int i = groups[g].idx[0];
+            const int n = spec.w[i]->out_features, k = spec.w[i]->in_features;
+            launch_single_m12_ordered(plans[g], x_f32, scratch, *spec.w[i], spec.y_f32[i], M,
+                                      stream, nt_override, d_early_stop);
+            saved_total += w140::legacy_singleton_launches(n, k, single_m12_folded(M, k, plans[g])) - 1;
+        }
+    }
+    w140::note_multi_collapse(saved_total);
     return true;
 }
 #endif

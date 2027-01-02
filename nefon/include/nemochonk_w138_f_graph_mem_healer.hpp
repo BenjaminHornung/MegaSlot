@@ -186,6 +186,23 @@ inline bool resolve_sysfs_vram_paths(const char* drm_root,
     return std::clamp(raw, 1, 1'000'000);
 }
 
+[[nodiscard]] inline uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept {
+    const uint64_t s = a + b;
+    return (s < a) ? static_cast<uint64_t>(~uint64_t{0}) : s;
+}
+
+[[nodiscard]] inline int clamp_seg8m_graph_cache_cap(int raw) noexcept {
+    // 0 = legacy uncapped. >0 => clamp to [1, 4096] (defensive; bounds host/driver churn).
+    if (raw <= 0) return 0;
+    return std::clamp(raw, 1, 4096);
+}
+
+[[nodiscard]] inline uint64_t recovered_mib_between(uint64_t free_before_mib,
+                                                    uint64_t free_after_mib) noexcept {
+    // Only positive recovery counts; negative/zero deltas clamp to 0.
+    return (free_after_mib > free_before_mib) ? (free_after_mib - free_before_mib) : 0;
+}
+
 struct GraphMemHealerConfig {
     int trim_interval = kDefaultGraphMemTrimInterval;         // NEFON_B4_GRAPH_MEM_TRIM_INTERVAL
     int reset_min_free_mib = kDefaultGraphResetMinFreeMib; // NEFON_B4_GRAPH_RESET_MIN_FREE_MIB
@@ -234,10 +251,15 @@ public:
     // the caller must query free VRAM and then call observe_free_vram(). This
     // keeps hipMemGetInfo out of the pure controller and throttles the query to
     // every check_steps post-sync steps.
+    //
+    // Wave-140C: `extra_signal_total` (default 0) adds optional bounded-cache
+    // pressure signals (e.g. seg8m_graph_evictions / total_captures) to the
+    // trim-delta basis. Default 0 preserves legacy bit-identical behavior.
     [[nodiscard]] GraphMemHealerDecision evaluate_post_sync_step(
         uint64_t eviction_total,
         bool stream_synced,
-        bool stream_capturing) noexcept {
+        bool stream_capturing,
+        uint64_t extra_signal_total = 0) noexcept {
         GraphMemHealerDecision out{};
         if (!stream_synced || stream_capturing) {
             return out; // fail-closed: never trim/reset during capture or before sync
@@ -246,12 +268,15 @@ public:
             return out; // default OFF: bit-identical legacy, no state churn
         }
 
-        // Periodic trim by global eviction delta.
+        // Periodic trim by global eviction/signal delta (W140C: extra_signal_total is additive).
+        const uint64_t signal_total = saturating_add_u64(eviction_total, extra_signal_total);
         if (cfg_.trim_interval > 0) {
-            const uint64_t delta = eviction_total - last_trim_eviction_total_;
+            const uint64_t delta = (signal_total >= last_trim_eviction_total_)
+                ? (signal_total - last_trim_eviction_total_)
+                : signal_total; // wrapped/renamed counter: fail-safe trigger
             if (delta >= static_cast<uint64_t>(cfg_.trim_interval)) {
                 out.action = GraphMemHealerAction::Trim;
-                last_trim_eviction_total_ = eviction_total;
+                last_trim_eviction_total_ = signal_total;
                 ++stats_.trim_calls;
                 eviction_trim_planned_ = true;
             } else {
@@ -291,7 +316,8 @@ public:
         bool stream_capturing,
         uint64_t eviction_total = 0,
         uint64_t hip_free_mib_sample = 0,
-        uint64_t sysfs_free_mib_sample = 0) noexcept {
+        uint64_t sysfs_free_mib_sample = 0,
+        uint64_t extra_signal_total = 0) noexcept {
         GraphMemHealerDecision out{};
         stats_.last_free_mib = free_mib_sample;
         stats_.last_hip_free_mib = hip_free_mib_sample;
@@ -318,9 +344,9 @@ public:
         if (!eviction_trim_planned_) {
             ++stats_.trim_calls; // reset performs a trim
         }
-        // Refresh eviction baseline so a reset does not trigger an immediate
-        // redundant eviction-interval trim on the next step.
-        last_trim_eviction_total_ = eviction_total;
+        // Refresh eviction/signal baseline so a reset does not trigger an immediate
+        // redundant eviction-interval trim on the next step (W140C: include extra_signal_total).
+        last_trim_eviction_total_ = saturating_add_u64(eviction_total, extra_signal_total);
         eviction_trim_planned_ = false;
         out.action = GraphMemHealerAction::ResetAndTrim;
         return out;

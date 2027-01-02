@@ -377,6 +377,24 @@ bool try_single_m12(const float* x, void* scratch, size_t bytes, const Exl3Linea
                     const int32_t* d_early_stop = nullptr);
 }
 
+// Wave-140-D (NEFON_B4_EXL3_FUSED_EXPAND_MULTI, default 0): mixed-(bits, K) multi-output
+// bundle collapse at M in [9, 12].  Returns true when the bundle was fully dispatched
+// (uniform sub-bundles via the untouched legacy recursion, singletons via the ordered
+// W137-C 1-launch kernel).  Returns false when the caller must run the legacy whole-bundle
+// path (gate off, uniform bundle, M out of band, ineligible singleton, or
+// NEFON_EXL3_MULTI_LDS_WHT=1 whose legacy singleton is already a 1-launch kernel).
+namespace nemochonk::w137c { struct Plan; }  // inside namespace hf: forward decl for the ordered-launch helper
+namespace nemochonk::w140d {
+// Ordered 1-launch kernel (W137-C template, HIP_M_CAP=12) for a precomputed plan; never
+// re-solves.  Shared by w137c::try_single_m12 and the W140-D mixed-bundle collapse.
+bool launch_single_m12_ordered(const hf::nemochonk::w137c::Plan& p, const float* x, void* scratch,
+                               const Exl3Linear& w, float* y, int m, cudaStream_t stream,
+                               int nt_override, const int32_t* d_early_stop);
+bool try_multi_mixed_collapse(const float* x_f32, void* scratch, const Exl3MultiProj6& spec,
+                              int M, cudaStream_t stream, int nt_override,
+                              const int32_t* d_early_stop = nullptr);
+}
+
 // Portable CUDA+HIP single-output EXL3 linear taking FP32 input directly (1-kernel fused LDS-WHT-in + GEMV + WHT-out when eligible!).
 void launch_exl3_linear_f32(
     const float* x_f32,

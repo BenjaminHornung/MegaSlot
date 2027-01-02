@@ -3143,6 +3143,12 @@ public:
     uint64_t b4_graph_mem_last_free_mib() const noexcept { return b4_graph_mem_healer_.stats().last_free_mib; }         // effective min(hip,sysfs)
     uint64_t b4_graph_mem_last_hip_free_mib() const noexcept { return b4_graph_mem_healer_.stats().last_hip_free_mib; }
     uint64_t b4_graph_mem_last_sysfs_free_mib() const noexcept { return b4_graph_mem_healer_.stats().last_sysfs_free_mib; }
+    // Wave-140C: full-scope graph-mem healer + bounded seg8m cache telemetry
+    bool b4_graph_heal_full_scope() const noexcept { return b4_graph_heal_full_scope_; }
+    int seg8m_graph_cache_cap() const noexcept { return seg8m_graph_cache_cap_; }
+    uint64_t seg8m_graph_evictions() const noexcept { return seg8m_graph_evictions_.load(std::memory_order_relaxed); }
+    uint64_t b4_graph_mem_last_reset_recovered_mib() const noexcept { return b4_graph_mem_last_reset_recovered_mib_.load(std::memory_order_relaxed); }
+    uint64_t b4_graph_mem_total_recovered_mib() const noexcept { return b4_graph_mem_total_recovered_mib_.load(std::memory_order_relaxed); }
     // Wave-138-C: per-field b4_spill_graph key churn histogram (miss-capture only)
     // + safe packet-driven key-collapse (default OFF).
     bool w138c_b4_graph_key_pkt_collapse_enabled() const noexcept { return b4_graph_key_pkt_collapse_; }
@@ -4496,6 +4502,8 @@ private:
     void init_w33_flags_and_buffers();
     void release_w33_buffers() noexcept;
     void destroy_dfly21_graphs() noexcept;
+    // Wave-140C: post-sync, non-capturing full-scope graph-cache destroy + trim + recovered-MiB telemetry.
+    void destroy_all_graph_caches_for_vram_heal();
     void wr_init(const float* emb, int M, size_t row_off = 0) const;
     void wr_read(const float* rl, const float* nw, float* out, int M, size_t row_off = 0) const;
     void wr_dual_read(const float* rl1, const float* nw1, float* out1,
@@ -5615,6 +5623,11 @@ private:
     int                   b4_graph_reset_min_free_mib_ = 0;        // Wave-138F: NEFON_B4_GRAPH_RESET_MIN_FREE_MIB (0=OFF)
     int                   b4_graph_mem_check_steps_ = 128;         // Wave-138F: NEFON_B4_GRAPH_MEM_CHECK_STEPS
     hf::nemochonk::w138f::GraphMemHealer b4_graph_mem_healer_{};  // Wave-138F: post-sync trim/reset controller (default OFF)
+    bool                  b4_graph_heal_full_scope_ = false;       // Wave-140C: NEFON_B4_GRAPH_HEAL_FULL_SCOPE (default OFF)
+    int                   seg8m_graph_cache_cap_ = 0;              // Wave-140C: NEFON_SEG8M_GRAPH_CACHE_CAP (0=legacy uncapped)
+    std::atomic<uint64_t> seg8m_graph_evictions_{0};               // Wave-140C: bounded seg8m FIFO evictions
+    std::atomic<uint64_t> b4_graph_mem_last_reset_recovered_mib_{0}; // Wave-140C: last heal SYSFS recovered MiB
+    std::atomic<uint64_t> b4_graph_mem_total_recovered_mib_{0};   // Wave-140C: cumulative SYSFS recovered MiB
     hf::nemochonk::w123::B4SpillGraphInvalidateReason pending_b4_spill_inv_reason_ =
         hf::nemochonk::w123::B4SpillGraphInvalidateReason::Mandatory;
     hf::nemochonk::w123::B4SpillGraphInvariant w123_b4_spill_graph_captured_inv_{};

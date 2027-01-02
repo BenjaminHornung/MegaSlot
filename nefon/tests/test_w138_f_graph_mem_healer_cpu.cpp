@@ -8,7 +8,9 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -360,15 +362,185 @@ void test_settings_registry_unique() {
     int trim_count = 0;
     int reset_count = 0;
     int check_count = 0;
+    int full_scope_count = 0;
+    int seg8m_cap_count = 0;
     for (const auto& s : reg) {
         const std::string n(s.name);
         if (n == "NEFON_B4_GRAPH_MEM_TRIM_INTERVAL") ++trim_count;
         if (n == "NEFON_B4_GRAPH_RESET_MIN_FREE_MIB") ++reset_count;
         if (n == "NEFON_B4_GRAPH_MEM_CHECK_STEPS") ++check_count;
+        if (n == "NEFON_B4_GRAPH_HEAL_FULL_SCOPE") ++full_scope_count;
+        if (n == "NEFON_SEG8M_GRAPH_CACHE_CAP") ++seg8m_cap_count;
     }
     check(trim_count == 1, "NEFON_B4_GRAPH_MEM_TRIM_INTERVAL appears exactly once");
     check(reset_count == 1, "NEFON_B4_GRAPH_RESET_MIN_FREE_MIB appears exactly once");
     check(check_count == 1, "NEFON_B4_GRAPH_MEM_CHECK_STEPS appears exactly once");
+    check(full_scope_count == 1, "NEFON_B4_GRAPH_HEAL_FULL_SCOPE appears exactly once");
+    check(seg8m_cap_count == 1, "NEFON_SEG8M_GRAPH_CACHE_CAP appears exactly once");
+}
+
+void test_w140c_clamps_and_recovered_mib() {
+    namespace w = hf::nemochonk::w138f;
+    // seg8m cap clamp (0 = legacy uncapped)
+    check(w::clamp_seg8m_graph_cache_cap(0) == 0, "seg8m cap 0 => legacy uncapped");
+    check(w::clamp_seg8m_graph_cache_cap(-1) == 0, "seg8m cap negative => 0");
+    check(w::clamp_seg8m_graph_cache_cap(1) == 1, "seg8m cap 1 kept");
+    check(w::clamp_seg8m_graph_cache_cap(32) == 32, "seg8m cap 32 kept");
+    check(w::clamp_seg8m_graph_cache_cap(999999) == 4096, "seg8m cap clamps high");
+
+    // recovered MiB: only positive delta counts; negative/clamped to 0
+    check(w::recovered_mib_between(100, 150) == 50, "recovered_mib positive delta");
+    check(w::recovered_mib_between(100, 100) == 0, "recovered_mib zero delta => 0");
+    check(w::recovered_mib_between(150, 100) == 0, "recovered_mib negative delta clamped to 0");
+    check(w::recovered_mib_between(0, 0) == 0, "recovered_mib zero/zero => 0");
+    check(w::recovered_mib_between(0, 1024) == 1024, "recovered_mib from zero");
+
+    // saturating add
+    check(w::saturating_add_u64(10, 20) == 30, "saturating_add normal");
+    check(w::saturating_add_u64(0, 0) == 0, "saturating_add zero");
+    const uint64_t maxv = ~uint64_t{0};
+    check(w::saturating_add_u64(maxv, 1) == maxv, "saturating_add saturates");
+    check(w::saturating_add_u64(maxv, maxv) == maxv, "saturating_add saturates max+max");
+}
+
+void test_w140c_extra_signal_trim_trigger() {
+    // W140C: optional extra_signal_total (e.g. seg8m_graph_evictions) contributes to trim delta.
+    namespace w = hf::nemochonk::w138f;
+    // interval=4, no reset.
+    w::GraphMemHealer healer(w::GraphMemHealerConfig{4, 0, 128});
+    // No evictions, but extra signal grows to 4 => trim should fire.
+    auto d = healer.evaluate_post_sync_step(/*eviction_total=*/0, true, false, /*extra_signal_total=*/3);
+    check(d.action == w::GraphMemHealerAction::None, "extra signal 3 < 4 no trim");
+    d = healer.evaluate_post_sync_step(/*eviction_total=*/0, true, false, /*extra_signal_total=*/4);
+    check(d.action == w::GraphMemHealerAction::Trim, "extra signal reaches interval => trim");
+    check(healer.stats().trim_calls == 1, "trim_calls==1 on extra signal");
+
+    // Baseline refreshed: no immediate retrigger.
+    d = healer.evaluate_post_sync_step(0, true, false, 4);
+    check(d.action == w::GraphMemHealerAction::None, "no redundant trim after extra-signal baseline refresh");
+
+    // Mixed: eviction_total + extra_signal_total combined.
+    w::GraphMemHealer h2(w::GraphMemHealerConfig{10, 0, 128});
+    d = h2.evaluate_post_sync_step(/*eviction_total=*/6, true, false, /*extra_signal_total=*/3);
+    check(d.action == w::GraphMemHealerAction::None, "combined 9 < 10 no trim");
+    d = h2.evaluate_post_sync_step(/*eviction_total=*/6, true, false, /*extra_signal_total=*/4);
+    check(d.action == w::GraphMemHealerAction::Trim, "combined 10 >= 10 trims");
+    check(h2.stats().trim_calls == 1, "combined trim count 1");
+
+    // Default extra_signal_total==0 preserves legacy behavior.
+    w::GraphMemHealer h3(w::GraphMemHealerConfig{4, 0, 128});
+    d = h3.evaluate_post_sync_step(4, true, false); // legacy 3-arg call
+    check(d.action == w::GraphMemHealerAction::Trim, "legacy 3-arg call still trims");
+
+    // ResetAndTrim refreshes combined baseline (no immediate redundant trim).
+    w::GraphMemHealer h4(w::GraphMemHealerConfig{4, 16, 1});
+    d = h4.evaluate_post_sync_step(/*eviction_total=*/2, true, false, /*extra_signal_total=*/2); // delta 4 => trim planned + sample
+    check(d.action == w::GraphMemHealerAction::Trim, "combined delta plans trim");
+    check(d.need_free_mib_sample, "sample requested");
+    auto r = h4.observe_free_vram(/*free_mib=*/8, /*now_ms=*/1000, true, false,
+                                  /*eviction_total=*/2, /*hip=*/8, /*sysfs=*/8,
+                                  /*extra_signal_total=*/2);
+    check(r.action == w::GraphMemHealerAction::ResetAndTrim, "reset fires on low VRAM");
+    check(h4.stats().trim_calls == 1, "no double-count trim on reset with extra signal");
+    // After reset baseline includes extra signal: no immediate retrigger at same totals.
+    d = h4.evaluate_post_sync_step(2, true, false, 2);
+    check(d.action == w::GraphMemHealerAction::None, "no redundant trim after reset refreshed combined baseline");
+}
+
+void test_w140c_seg8m_fifo_eviction_plan() {
+    // Pure CPU simulation of the W140C seg8m FIFO eviction logic used before push_back.
+    // Models: cap>0 and size>=cap => destroy front exec (if live) + erase front + ++evictions, then push_back.
+    struct FakeExec { int id; bool destroyed; };
+    struct Entry { int key; FakeExec exec; };
+
+    auto run_case = [&](int cap, int pushes) {
+        std::vector<Entry> cache;
+        std::vector<FakeExec> all;
+        uint64_t evictions = 0;
+        for (int i = 0; i < pushes; ++i) {
+            if (cap > 0 && cache.size() >= static_cast<size_t>(cap)) {
+                if (!cache.empty() && cache.front().exec.id >= 0) {
+                    // destroy front
+                    for (auto& a : all) if (a.id == cache.front().exec.id) { a.destroyed = true; break; }
+                }
+                if (!cache.empty()) {
+                    cache.erase(cache.begin());
+                    ++evictions;
+                }
+            }
+            Entry e{ i, FakeExec{i, false} };
+            all.push_back(e.exec);
+            cache.push_back(e);
+        }
+        // 0-leak: every entry that is not in cache must be destroyed exactly once; cached ones not destroyed.
+        int leaked = 0;
+        int destroyed = 0;
+        int live = 0;
+        for (auto& a : all) {
+            bool in_cache = false;
+            for (auto& c : cache) if (c.exec.id == a.id) { in_cache = true; break; }
+            if (in_cache) {
+                ++live;
+                if (a.destroyed) ++leaked; // destroyed but still in cache would be bad (can't happen here)
+            } else {
+                if (a.destroyed) ++destroyed;
+                else ++leaked;
+            }
+        }
+        return std::tuple<int,int,int,uint64_t>(leaked, destroyed, live, evictions);
+    };
+
+    // cap=0 => legacy uncapped, no evictions, no leaks.
+    {
+        auto [leaked, destroyed, live, evictions] = run_case(0, 100);
+        check(leaked == 0, "seg8m cap=0 no leaks");
+        check(destroyed == 0, "seg8m cap=0 no destroys");
+        check(live == 100, "seg8m cap=0 keeps all entries");
+        check(evictions == 0, "seg8m cap=0 no evictions");
+    }
+    // cap=1 => always keep only newest.
+    {
+        auto [leaked, destroyed, live, evictions] = run_case(1, 5);
+        check(leaked == 0, "seg8m cap=1 no leaks");
+        check(destroyed == 4, "seg8m cap=1 destroys 4 oldest");
+        check(live == 1, "seg8m cap=1 keeps 1");
+        check(evictions == 4, "seg8m cap=1 evictions==4");
+    }
+    // cap=3, 7 pushes => evict 0,1,2,3 in FIFO order; keep 4,5,6.
+    {
+        std::vector<Entry> cache;
+        int destroy_order[16] = {};
+        int destroy_n = 0;
+        uint64_t evictions = 0;
+        const int cap = 3;
+        for (int i = 0; i < 7; ++i) {
+            if (cap > 0 && cache.size() >= static_cast<size_t>(cap)) {
+                if (!cache.empty() && cache.front().exec.id >= 0) {
+                    destroy_order[destroy_n++] = cache.front().exec.id;
+                }
+                if (!cache.empty()) { cache.erase(cache.begin()); ++evictions; }
+            }
+            cache.push_back(Entry{i, FakeExec{i, false}});
+        }
+        check(destroy_n == 4, "seg8m cap=3 destroys 4");
+        check(destroy_order[0] == 0, "seg8m FIFO evict order[0]==0");
+        check(destroy_order[1] == 1, "seg8m FIFO evict order[1]==1");
+        check(destroy_order[2] == 2, "seg8m FIFO evict order[2]==2");
+        check(destroy_order[3] == 3, "seg8m FIFO evict order[3]==3");
+        check(cache.size() == 3, "seg8m cap=3 final size==3");
+        check(cache[0].exec.id == 4, "seg8m cap=3 keeps 4");
+        check(cache[1].exec.id == 5, "seg8m cap=3 keeps 5");
+        check(cache[2].exec.id == 6, "seg8m cap=3 keeps 6");
+        check(evictions == 4, "seg8m cap=3 evictions==4");
+    }
+    // cap larger than pushes => no evictions.
+    {
+        auto [leaked, destroyed, live, evictions] = run_case(32, 10);
+        check(leaked == 0, "seg8m cap=32 no leaks when under cap");
+        check(destroyed == 0, "seg8m cap=32 no destroys under cap");
+        check(live == 10, "seg8m cap=32 keeps all under cap");
+        check(evictions == 0, "seg8m cap=32 no evictions under cap");
+    }
 }
 
 } // namespace
@@ -384,6 +556,9 @@ int main() {
     test_sysfs_vram_reader_mock();
     test_effective_min_hip_sysfs_policy();
     test_settings_registry_unique();
+    test_w140c_clamps_and_recovered_mib();
+    test_w140c_extra_signal_trim_trigger();
+    test_w140c_seg8m_fifo_eviction_plan();
 
     if (g_fails != 0) {
         std::printf("FAIL: %d/%d checks failed\n", g_fails, g_checks);

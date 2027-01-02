@@ -1,6 +1,7 @@
 #include "nemochonk_quant.cuh"
 #include "nemochonk_w137_c_exl3_single_m12.hpp"
 #include "nemochonk_w139_a_exl3_m12_residual.hpp"
+#include "nemochonk_w140_d_exl3_fused_expand.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w136_c_gdp_launch_collapse.hpp"
 #include "env_compat.hpp"
@@ -2902,6 +2903,17 @@ void launch_exl3_matrix_linear_multi(
         spec.y_f16[i] = nullptr;
         spec.y_row_stride[i] = y_row_stride ? y_row_stride[i] : 0;
     }
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+    // Wave-140-D Pillar 2 (NEFON_B4_EXL3_FUSED_EXPAND_MULTI, default 0 = bit-identical):
+    // a mixed-(bits, K) bundle at M in [9, 12] spends WHT-in + split-K + reduce on every
+    // singleton of the legacy partition.  Collapse routes those singletons through the
+    // ordered 1-launch kernel (legacy decode split rule, 0-ULP) and relaunches the uniform
+    // sub-bundles with identical arguments.  Any ineligible member => untouched legacy.
+    if (hf::nemochonk::w140d::enabled() && hf::nemochonk::w137c::enabled() &&
+        hf::nemochonk::w140d::try_multi_mixed_collapse(x_f32, d_scratch, spec, M, stream, nt_override, d_early_stop)) {
+        return;
+    }
+#endif
     hf::launch_exl3_multi_linear_f32(x_f32, d_scratch, spec, M, stream, nt_override, d_early_stop);
 }
 

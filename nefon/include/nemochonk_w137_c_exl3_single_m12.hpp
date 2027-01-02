@@ -61,13 +61,20 @@ struct Plan {
     std::size_t lds = 0;
 };
 
+using ShapePred = bool (*)(int n, int k);
+
 // Preserve the decode kernel's K/16 partition, even when a split cuts a WHT block.
 // In that case both neighbors rotate the entire boundary block in private LDS.
+// Wave-140-D: `extra` (nullptr = legacy W137-C behaviour, bit-identical) may widen the
+// (N, K) whitelist; every other gate (band/grid/divisibility/scratch/width/LDS) is shared.
+// 8 bpw is accepted only for an `extra` shape (never for the W137-C set), so the gate-OFF
+// planner keeps rejecting bits > 6 exactly as before.
 constexpr Plan solve(int m, int n, int k, int bits, int target, std::size_t cap,
-                     std::size_t scratch, bool aligned, bool active) {
-    if (!active || !aligned || !exl3_dot2_m16::mcap12_band(m) || bits < 2 || bits > 6 ||
+                     std::size_t scratch, bool aligned, bool active, ShapePred extra = nullptr) {
+    if (!active || !aligned || !exl3_dot2_m16::mcap12_band(m) ||
+        !((bits >= 2 && bits <= 6) || (bits == 8 && extra && extra(n, k))) ||
         !((n == 3072 && (k == 1536 || k == 4096 || k == 12288)) ||
-          (k == 3072 && (n == 4096 || n == 12288)))) return {};
+          (k == 3072 && (n == 4096 || n == 12288)) || (extra && extra(n, k)))) return {};
     int grid = 1;
     while ((n / 64) * grid < target && grid < 16 && k / (32 * grid) >= 4) grid *= 2;
     if (grid == 1 || k % (16 * grid) || scratch < sizeof(float) * grid * m * n) return {};
@@ -84,15 +91,15 @@ constexpr Plan solve(int m, int n, int k, int bits, int target, std::size_t cap,
 }
 
 // Forensic mirror of solve(): returns the exact first rejection reason (or kNone).
-// Must agree with solve() — enforced by the W139-A CPU test.
+// Must agree with solve() — enforced by the W139-A (extra=nullptr) and W140-D CPU tests.
 constexpr PlanReject diagnose(int m, int n, int k, int bits, int target, std::size_t cap,
-                              std::size_t scratch, bool aligned, bool active) {
+                              std::size_t scratch, bool aligned, bool active, ShapePred extra = nullptr) {
     if (!active) return PlanReject::kNotActive;
     if (!aligned) return PlanReject::kNotAligned;
     if (!exl3_dot2_m16::mcap12_band(m)) return PlanReject::kMBand;
-    if (bits < 2 || bits > 6) return PlanReject::kBits;
+    if (!((bits >= 2 && bits <= 6) || (bits == 8 && extra && extra(n, k)))) return PlanReject::kBits;
     if (!((n == 3072 && (k == 1536 || k == 4096 || k == 12288)) ||
-          (k == 3072 && (n == 4096 || n == 12288)))) return PlanReject::kShape;
+          (k == 3072 && (n == 4096 || n == 12288)) || (extra && extra(n, k)))) return PlanReject::kShape;
     int grid = 1;
     while ((n / 64) * grid < target && grid < 16 && k / (32 * grid) >= 4) grid *= 2;
     if (grid == 1) return PlanReject::kGrid;

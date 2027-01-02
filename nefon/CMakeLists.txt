@@ -2676,6 +2676,23 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w138_e_pro7_elastic_slab_cpu COMMAND test_w138_e_pro7_elastic_slab_cpu)
 
+    # CPU-only: Wave-140-A DSA MQA M=12 fused last-CTA split-reduce planner + 0-ULP oracle + graph-replay arrival protocol (0 % GPU).
+    add_executable(test_w140_a_dsa_mqa_fused_reduce_cpu tests/test_w140_a_dsa_mqa_fused_reduce_cpu.cpp)
+    target_include_directories(test_w140_a_dsa_mqa_fused_reduce_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w140_a_dsa_mqa_fused_reduce_cpu PRIVATE cxx_std_20)
+    target_compile_definitions(test_w140_a_dsa_mqa_fused_reduce_cpu PRIVATE
+        W140A_SETTINGS_REGISTRY_PATH="${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp"
+        W140A_KERNELS_CU_PATH="${CMAKE_CURRENT_SOURCE_DIR}/csrc/nemochonk/nemochonk_kernels.cu"
+        W140A_GRAPH_ANY_ORDER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/include/graph_any_order.hpp")
+    if(NOT MSVC)
+        target_compile_options(test_w140_a_dsa_mqa_fused_reduce_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_w140_a_dsa_mqa_fused_reduce_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w140_a_dsa_mqa_fused_reduce_cpu COMMAND test_w140_a_dsa_mqa_fused_reduce_cpu)
+
     # CPU-only: Wave-98 T1 Outer HSR Macro-Draft/Verify Loop + Dual-CCD 96 MiB 3D V-Cache Co-Indexer.
     add_executable(test_w98_hsr_outer_loop_dualccd_coindex_cpu tests/test_w98_hsr_outer_loop_dualccd_coindex_cpu.cpp)
     target_link_libraries(test_w98_hsr_outer_loop_dualccd_coindex_cpu PRIVATE Threads::Threads)
@@ -3215,6 +3232,24 @@ if(BUILD_TESTING)
         add_test(NAME test_w130_c_pkt_sampler_row_bans_cpu COMMAND test_w130_c_pkt_sampler_row_bans_cpu)
     endif()
 
+    # CPU-only: Wave-140-B NEFON_B4_W100_FUSED_W2_LANES (default OFF) -- W100 hybrid MoE fused cold-W2 lanes:
+    # fail-closed launch planner (flag off / empty fast|warm lane / warm lane skipped by W130B dead buckets /
+    # > 64 KiB LDS), partitioned-grid CTA mapping == legacy two-launch mapping over random Zipf/router plans
+    # (M=2..16, K in {2,4,8,10}, empty fast lane, empty warm lane, full fast+warm, hot experts), d_partials
+    # write-disjointness (every float written exactly once, no write race), d_done_counters arrival conservation
+    # (sum(my_arr) == (num_cold+num_hot)*k_grid per nb, exactly one is_last, counter returns to 0) over
+    # sequential / reverse / shuffled CTA completion orders, 0-ULP bit-identity of partials + fused reduce
+    # (ascending-kp FMA order) under both schedules, gfx1100 occupancy model, registry uniqueness + "0" default.
+    # ASan+UBSan, -UNDEBUG (asserts on), -Wall -Wextra -Werror -Wpedantic (g++ 15 + clang++ 21).
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        add_executable(test_w140_b_w100_fused_w2_cpu tests/test_w140_b_w100_fused_w2_cpu.cpp)
+        target_include_directories(test_w140_b_w100_fused_w2_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w140_b_w100_fused_w2_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w140_b_w100_fused_w2_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w140_b_w100_fused_w2_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w140_b_w100_fused_w2_cpu COMMAND test_w140_b_w100_fused_w2_cpu)
+    endif()
     # CPU-only: Wave-125-A NEFON_B4_VRAM_BOX64_INDEX (default OFF) -- 17 MiB Box64 in XTX VRAM for the
     # spilled B=4 DSA indexer: budget math (8 x 4 x 4,096 x 136 B = 17,825,792 B <= 17.00 MiB), 0-FN
     # mathematical invariant of the outward ExactF32 Box64 bound + pigeonhole tau across random /
@@ -3616,6 +3651,14 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w139_a_exl3_m12_residual_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w139_a_exl3_m12_residual_cpu COMMAND test_w139_a_exl3_m12_residual_cpu)
+
+        add_executable(test_w140_d_exl3_fused_expand_cpu tests/test_w140_d_exl3_fused_expand_cpu.cpp)
+        target_include_directories(test_w140_d_exl3_fused_expand_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w140_d_exl3_fused_expand_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w140_d_exl3_fused_expand_cpu PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w140_d_exl3_fused_expand_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w140_d_exl3_fused_expand_cpu COMMAND test_w140_d_exl3_fused_expand_cpu)
 
         add_executable(test_w122_p0_b4_slot_prefix_cache_cpu
             tests/test_w122_p0_b4_slot_prefix_cache_cpu.cpp csrc/runtime/prefix_disk_spill.cpp)

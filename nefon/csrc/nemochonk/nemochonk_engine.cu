@@ -5532,6 +5532,16 @@ void NemoChonkEngine::run_seg8m_graphed(
         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
         HF_CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
         HF_CUDA_CHECK(cudaGraphDestroy(g));
+        if (seg8m_graph_cache_cap_ > 0 &&
+            seg8m_graph_cache_.size() >= static_cast<size_t>(seg8m_graph_cache_cap_)) {
+            if (!seg8m_graph_cache_.empty() && seg8m_graph_cache_.front().exec) {
+                (void)cudaGraphExecDestroy(seg8m_graph_cache_.front().exec);
+            }
+            if (!seg8m_graph_cache_.empty()) {
+                seg8m_graph_cache_.erase(seg8m_graph_cache_.begin());
+                seg8m_graph_evictions_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         seg8m_graph_cache_.push_back(Seg8mGraphEntry{key, exec});
         ++seg8m_captured_;
         seg8m_captured_atomic_.store(seg8m_captured_, std::memory_order_relaxed);
@@ -5614,6 +5624,16 @@ void NemoChonkEngine::run_seg8m_single_gdp_graphed(int b, int M, int past_len, b
         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
         HF_CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
         HF_CUDA_CHECK(cudaGraphDestroy(g));
+        if (seg8m_graph_cache_cap_ > 0 &&
+            seg8m_single_gdp_graph_cache_.size() >= static_cast<size_t>(seg8m_graph_cache_cap_)) {
+            if (!seg8m_single_gdp_graph_cache_.empty() && seg8m_single_gdp_graph_cache_.front().exec) {
+                (void)cudaGraphExecDestroy(seg8m_single_gdp_graph_cache_.front().exec);
+            }
+            if (!seg8m_single_gdp_graph_cache_.empty()) {
+                seg8m_single_gdp_graph_cache_.erase(seg8m_single_gdp_graph_cache_.begin());
+                seg8m_graph_evictions_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         seg8m_single_gdp_graph_cache_.push_back(Seg8mGraphEntry{key, exec});
         ++seg8m_single_gdp_captured_;
         seg8m_single_gdp_captured_atomic_.store(seg8m_single_gdp_captured_, std::memory_order_relaxed);
@@ -10529,6 +10549,13 @@ void NemoChonkEngine::init_impl(const std::string& model_dir, const NemoChonkIni
         resolve_int_env("NEFON_B4_GRAPH_MEM_CHECK_STEPS", 128));
     b4_graph_mem_healer_ = hf::nemochonk::w138f::GraphMemHealer(hf::nemochonk::w138f::GraphMemHealerConfig{
         b4_graph_mem_trim_interval_, b4_graph_reset_min_free_mib_, b4_graph_mem_check_steps_});
+    // Wave-140C: full-scope heal + bounded seg8m graph-cache cap (default OFF / legacy uncapped).
+    b4_graph_heal_full_scope_ = resolve_bool_env("NEFON_B4_GRAPH_HEAL_FULL_SCOPE", false);
+    seg8m_graph_cache_cap_ = hf::nemochonk::w138f::clamp_seg8m_graph_cache_cap(
+        resolve_int_env("NEFON_SEG8M_GRAPH_CACHE_CAP", 0));
+    seg8m_graph_evictions_ = 0;
+    b4_graph_mem_last_reset_recovered_mib_ = 0;
+    b4_graph_mem_total_recovered_mib_ = 0;
     b4_graph_key_pkt_collapse_ = resolve_bool_env("NEFON_B4_VERIFY_KEY_PKT_COLLAPSE", false);
     w123_b4_spill_graph_captured_inv_ = {};
     w123_b4_spill_graph_stats_.reset();
@@ -36469,6 +36496,51 @@ void NemoChonkEngine::destroy_dfly21_graphs() noexcept {
     dfly21_graph_cache_.clear();
 }
 
+void NemoChonkEngine::destroy_all_graph_caches_for_vram_heal() {
+    // Wave-140C: post-sync, non-capturing only. Destroys all graph exec caches so
+    // hipDeviceGraphMemTrim can reclaim fragmented graph pool pages, then records
+    // SYSFS-VRAM recovery delta (fail-safe: unavailable/negative => 0).
+    uint64_t sysfs_before_mib = 0;
+    const bool have_before =
+        hf::nemochonk::w138f::read_sysfs_vram_free_mib(sysfs_before_mib);
+
+    destroy_batch_graphs_with_reason(hf::nemochonk::w123::B4SpillGraphInvalidateReason::Mandatory);
+    // Solo verify graph cache only (do NOT call destroy_verify_graphs() which would cascade).
+    for (int m = 0; m < MAX_SPEC_K + 2; ++m) {
+        for (int s = 0; s < VERIFY_GRAPH_CACHE_SLOTS; ++s) {
+            if (verify_graph_cache_[m][s].exec) {
+                (void)cudaGraphExecDestroy(verify_graph_cache_[m][s].exec);
+            }
+            verify_graph_cache_[m][s] = {};
+        }
+    }
+    verify_graph_clock_ = 0;
+    destroy_v4_macro_r2_graphs();   // macro_r2 + fastloop
+    destroy_mtp_graphs();           // mtp solo draft/chain/turbo_v3 + fastloop (idempotent)
+    destroy_prefill_chunk_graphs(); // sb_ffn + prefill chunk
+    destroy_seg8m_graphs();
+    destroy_dfly21_graphs();
+
+#ifdef NEFON_USE_HIP
+    (void)hipDeviceGraphMemTrim(0);
+#endif
+
+    uint64_t sysfs_after_mib = 0;
+    const bool have_after =
+        hf::nemochonk::w138f::read_sysfs_vram_free_mib(sysfs_after_mib);
+    if (have_before && have_after) {
+        const uint64_t recovered =
+            hf::nemochonk::w138f::recovered_mib_between(sysfs_before_mib, sysfs_after_mib);
+        b4_graph_mem_last_reset_recovered_mib_.store(recovered, std::memory_order_relaxed);
+        const uint64_t prev_total = b4_graph_mem_total_recovered_mib_.load(std::memory_order_relaxed);
+        b4_graph_mem_total_recovered_mib_.store(
+            hf::nemochonk::w138f::saturating_add_u64(prev_total, recovered),
+            std::memory_order_relaxed);
+    } else {
+        b4_graph_mem_last_reset_recovered_mib_.store(0, std::memory_order_relaxed);
+    }
+}
+
 void NemoChonkEngine::release_dfly21() noexcept {
     log_and_reset_dfly21_stats();
     destroy_dfly21_graphs();
@@ -41266,8 +41338,10 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
     // Runs ONLY after the stream is synchronized and never during capture.
     if (b4_graph_mem_trim_interval_ > 0 || b4_graph_reset_min_free_mib_ > 0) {
         const uint64_t w138f_evictions = b4_spill_graph_global_evictions_.load(std::memory_order_relaxed);
+        // W140C: optional extra trim signal (seg8m bounded-cache evictions). 0 when cap==0 (legacy).
+        const uint64_t w140c_extra_signal = seg8m_graph_evictions_.load(std::memory_order_relaxed);
         auto w138f_dec = b4_graph_mem_healer_.evaluate_post_sync_step(
-            w138f_evictions, /*stream_synced=*/true, /*stream_capturing=*/false);
+            w138f_evictions, /*stream_synced=*/true, /*stream_capturing=*/false, w140c_extra_signal);
         if (w138f_dec.need_free_mib_sample) {
             size_t w138f_free_b = 0, w138f_total_b = 0;
             if (cudaMemGetInfo(&w138f_free_b, &w138f_total_b) == cudaSuccess) {
@@ -41289,14 +41363,22 @@ NemoChonkEngine::BatchMtpVerifyResult NemoChonkEngine::forward_batch_verify(
                 const auto w138f_dec2 = b4_graph_mem_healer_.observe_free_vram(
                     w138f_effective_free_mib, w138f_now_ms, /*stream_synced=*/true,
                     /*stream_capturing=*/false, w138f_evictions,
-                    w138f_hip_free_mib, w138f_sysfs_ok ? w138f_sysfs_free_mib : 0ull);
+                    w138f_hip_free_mib, w138f_sysfs_ok ? w138f_sysfs_free_mib : 0ull,
+                    w140c_extra_signal);
                 if (w138f_dec2.action == hf::nemochonk::w138f::GraphMemHealerAction::ResetAndTrim) {
-                    // Recovery action: destroy cached batch graph execs (including spilled B=4 entries)
-                    // so hipDeviceGraphMemTrim can reclaim the fragmented graph pool. Post-sync, not capturing.
-                    destroy_batch_graphs_with_reason(hf::nemochonk::w123::B4SpillGraphInvalidateReason::Mandatory);
+                    // Recovery action: destroy cached graph execs, then hipDeviceGraphMemTrim.
+                    // Post-sync, not capturing. W140C full-scope also destroys verify/macro_r2/
+                    // mtp_solo/prefill_chunk/sb_ffn/seg8m/dfly21/fastloop and records SYSFS recovery.
+                    if (b4_graph_heal_full_scope_) {
+                        destroy_all_graph_caches_for_vram_heal();
+                    } else {
+                        // Legacy W138-F: batch-graph caches only (bit-identical default-OFF path).
+                        destroy_batch_graphs_with_reason(
+                            hf::nemochonk::w123::B4SpillGraphInvalidateReason::Mandatory);
 #ifdef NEFON_USE_HIP
-                    (void)hipDeviceGraphMemTrim(0);
+                        (void)hipDeviceGraphMemTrim(0);
 #endif
+                    }
                     w138f_dec.action = hf::nemochonk::w138f::GraphMemHealerAction::None;
                 }
             }
@@ -51023,6 +51105,16 @@ bool NemoChonkEngine::try_run_dsa_block_pro7_segmented_graphed(
         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
         HF_CUDA_CHECK(cudaGraphInstantiate(&pre_exec, g, nullptr, nullptr, 0));
         HF_CUDA_CHECK(cudaGraphDestroy(g));
+        if (seg8m_graph_cache_cap_ > 0 &&
+            seg8m_dsa_pre_graph_cache_.size() >= static_cast<size_t>(seg8m_graph_cache_cap_)) {
+            if (!seg8m_dsa_pre_graph_cache_.empty() && seg8m_dsa_pre_graph_cache_.front().exec) {
+                (void)cudaGraphExecDestroy(seg8m_dsa_pre_graph_cache_.front().exec);
+            }
+            if (!seg8m_dsa_pre_graph_cache_.empty()) {
+                seg8m_dsa_pre_graph_cache_.erase(seg8m_dsa_pre_graph_cache_.begin());
+                seg8m_graph_evictions_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         seg8m_dsa_pre_graph_cache_.push_back(Seg8mDsaPreGraphEntry{pre_key, pre_exec});
         ++seg8m_dsa_pre_captured_;
         seg8m_dsa_pre_captured_atomic_.store(seg8m_dsa_pre_captured_, std::memory_order_relaxed);
@@ -51203,6 +51295,16 @@ bool NemoChonkEngine::try_run_dsa_block_pro7_segmented_graphed(
             HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
             HF_CUDA_CHECK(cudaGraphInstantiate(&mid_exec, g, nullptr, nullptr, 0));
             HF_CUDA_CHECK(cudaGraphDestroy(g));
+            if (seg8m_graph_cache_cap_ > 0 &&
+                seg8m_dsa_mid_moe_graph_cache_.size() >= static_cast<size_t>(seg8m_graph_cache_cap_)) {
+                if (!seg8m_dsa_mid_moe_graph_cache_.empty() && seg8m_dsa_mid_moe_graph_cache_.front().exec) {
+                    (void)cudaGraphExecDestroy(seg8m_dsa_mid_moe_graph_cache_.front().exec);
+                }
+                if (!seg8m_dsa_mid_moe_graph_cache_.empty()) {
+                    seg8m_dsa_mid_moe_graph_cache_.erase(seg8m_dsa_mid_moe_graph_cache_.begin());
+                    seg8m_graph_evictions_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             seg8m_dsa_mid_moe_graph_cache_.push_back(Seg8mDsaMidMoeGraphEntry{mid_key, mid_exec});
             ++seg8m_dsa_mid_moe_captured_;
             seg8m_dsa_mid_moe_captured_atomic_.store(seg8m_dsa_mid_moe_captured_, std::memory_order_relaxed);
@@ -51447,6 +51549,16 @@ bool NemoChonkEngine::try_run_dsa_block_pro7_segmented_graphed(
         HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
         HF_CUDA_CHECK(cudaGraphInstantiate(&post_exec, g, nullptr, nullptr, 0));
         HF_CUDA_CHECK(cudaGraphDestroy(g));
+        if (seg8m_graph_cache_cap_ > 0 &&
+            seg8m_dsa_post_graph_cache_.size() >= static_cast<size_t>(seg8m_graph_cache_cap_)) {
+            if (!seg8m_dsa_post_graph_cache_.empty() && seg8m_dsa_post_graph_cache_.front().exec) {
+                (void)cudaGraphExecDestroy(seg8m_dsa_post_graph_cache_.front().exec);
+            }
+            if (!seg8m_dsa_post_graph_cache_.empty()) {
+                seg8m_dsa_post_graph_cache_.erase(seg8m_dsa_post_graph_cache_.begin());
+                seg8m_graph_evictions_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         seg8m_dsa_post_graph_cache_.push_back(Seg8mDsaPostGraphEntry{post_key, post_exec});
         ++seg8m_dsa_post_captured_;
         seg8m_dsa_post_captured_atomic_.store(seg8m_dsa_post_captured_, std::memory_order_relaxed);
@@ -52895,6 +53007,16 @@ void NemoChonkEngine::run_v4_pair_micro_loop(
             HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
             HF_CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
             HF_CUDA_CHECK(cudaGraphDestroy(g));
+            if (seg8m_graph_cache_cap_ > 0 &&
+                seg8m_v4_pair_graph_cache_.size() >= static_cast<size_t>(seg8m_graph_cache_cap_)) {
+                if (!seg8m_v4_pair_graph_cache_.empty() && seg8m_v4_pair_graph_cache_.front().exec) {
+                    (void)cudaGraphExecDestroy(seg8m_v4_pair_graph_cache_.front().exec);
+                }
+                if (!seg8m_v4_pair_graph_cache_.empty()) {
+                    seg8m_v4_pair_graph_cache_.erase(seg8m_v4_pair_graph_cache_.begin());
+                    seg8m_graph_evictions_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             seg8m_v4_pair_graph_cache_.push_back(Seg8mV4PairGraphEntry{key, exec});
             ++seg8m_v4_pair_captured_;
             seg8m_v4_pair_captured_atomic_.store(seg8m_v4_pair_captured_, std::memory_order_relaxed);
@@ -59520,6 +59642,16 @@ void NemoChonkEngine::forward_chunk(
             HF_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
             HF_CUDA_CHECK(cudaGraphInstantiate(&texec, g, nullptr, nullptr, 0));
             HF_CUDA_CHECK(cudaGraphDestroy(g));
+            if (seg8m_graph_cache_cap_ > 0 &&
+                seg8m_tail_graph_cache_.size() >= static_cast<size_t>(seg8m_graph_cache_cap_)) {
+                if (!seg8m_tail_graph_cache_.empty() && seg8m_tail_graph_cache_.front().exec) {
+                    (void)cudaGraphExecDestroy(seg8m_tail_graph_cache_.front().exec);
+                }
+                if (!seg8m_tail_graph_cache_.empty()) {
+                    seg8m_tail_graph_cache_.erase(seg8m_tail_graph_cache_.begin());
+                    seg8m_graph_evictions_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             seg8m_tail_graph_cache_.push_back(Seg8mTailGraphEntry{tkey, texec});
             ++seg8m_tail_captured_;
             seg8m_tail_captured_atomic_.store(seg8m_tail_captured_, std::memory_order_relaxed);
