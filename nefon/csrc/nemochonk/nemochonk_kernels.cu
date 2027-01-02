@@ -1,5 +1,6 @@
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_w135_b_m1_kv_dedup.hpp"
+#include "nemochonk_w138_d_v4_micro_collapse.hpp"
 #include "nemochonk_lastkv_lse.cuh"
 #include "nemochonk_gdp_fp64_exp.cuh"
 #include "nemochonk_prefill_box64.cuh"
@@ -44338,3 +44339,17 @@ void router_topk_cpu(
 } // namespace cpu_ref
 } // namespace nemochonk
 } // namespace hf
+
+#if defined(__HIP_PLATFORM_AMD__)
+namespace hf::nemochonk::w138d {
+static __global__ void keep_and_mask(const float* src, uint16_t* keep, uint8_t* mask, int m) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    keep[i] = __half_as_ushort(__float2half_rn(src[i]));
+    if (mask && i < unsigned(m)) mask[i] = 1;
+}
+
+void launch_keep(const float* src, uint16_t* keep, uint8_t* mask, int m, cudaStream_t stream) {
+    keep_and_mask<<<blocks(m), threads(m), 0, stream>>>(src, keep, mask, m);
+}
+} // namespace hf::nemochonk::w138d
+#endif

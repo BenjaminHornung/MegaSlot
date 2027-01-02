@@ -412,6 +412,9 @@ struct Telemetry {
     bool enabled = false;
     uint64_t steps = 0;               // zero-sync steps taken with the live-phase path armed
     uint64_t splice_merged_slots = 0; // slots (cumulative) whose splice override was merged on a zero-sync step
+    bool dv_trie_fusion_enabled = false;     // W137-B (NEFON_B4_ZERO_SYNC_TRIE_FUSION)
+    uint64_t trie_fused_slots = 0;            // W137-B: slots where trie front was used
+    uint64_t trie_mtp_highconf_skips = 0;     // W137-B: trie candidate blocked by p0 gate
 };
 
 } // namespace hf::nemochonk::w135c

@@ -1,5 +1,6 @@
 #include "nemochonk_http_server.hpp"
 #include "nemochonk_w137_c_exl3_single_m12.hpp"
+#include "nemochonk_w138_d_v4_micro_collapse.hpp"
 #include "nemochonk_lastkv_device.hpp"
 #include "nemochonk_w111_b4_turbo.hpp"
 #include "nemochonk_w118_think_hardclose.hpp"
@@ -13326,6 +13327,10 @@ void NemoChonkHttpServer::run() {
                     {"b4_zero_sync_live_phase_enabled", w135ct.enabled},
                     {"b4_zero_sync_live_phase_steps", w135ct.steps},
                     {"b4_zero_sync_splice_merged_slots", w135ct.splice_merged_slots},
+                    // Wave-137-B: device-side 3-way draft fusion telemetry (default OFF).
+                    {"b4_zero_sync_dv_trie_fusion_enabled", w135ct.dv_trie_fusion_enabled},
+                    {"b4_zero_sync_trie_fused_slots", w135ct.trie_fused_slots},
+                    {"b4_zero_sync_trie_mtp_highconf_skips", w135ct.trie_mtp_highconf_skips},
                     // Wave-136-C: B=4 GDP launch-collapse audit + M=9..16 decay/beta 144-CTA fullocc (0-ULP).
                     {"b4_mtp_v4_occ_fuse_enabled", hf::nemochonk::w138a::enabled()},
                     {"b4_mtp_v4_occ_fuse_dispatches", hf::nemochonk::w138a::dispatches.load(std::memory_order_relaxed)},
@@ -13400,8 +13405,43 @@ void NemoChonkHttpServer::run() {
                     {"b4_exl3_single_m12_fallbacks", hf::nemochonk::w137c::b4_exl3_single_m12_fallbacks.load(std::memory_order_relaxed)},
                     {"b4_spill_graph_global_cap", engine_.w133e_b4_graph_global_cap()},
                     {"b4_spill_graph_global_evictions", engine_.b4_spill_graph_global_evictions()},
+                    // Wave-138F: 24h+ graph-pool fragmentation self-healer (default OFF).
+                    {"b4_graph_mem_trim_interval", engine_.b4_graph_mem_trim_interval()},
+                    {"b4_graph_reset_min_free_mib", engine_.b4_graph_reset_min_free_mib()},
+                    {"b4_graph_mem_trim_calls", engine_.b4_graph_mem_trim_calls()},
+                    {"b4_graph_low_vram_resets", engine_.b4_graph_low_vram_resets()},
+                    {"b4_graph_mem_last_free_mib", engine_.b4_graph_mem_last_free_mib()},
                     {"b4_graph_collapse_slot_mask_enabled", engine_.w133e_b4_graph_collapse_slot_mask_enabled()},
                     {"b4_pkt_bans_unified_enabled", engine_.w133e_b4_pkt_bans_unified_enabled()},
+                    {"b4_graph_key_pkt_collapse_enabled", engine_.w138c_b4_graph_key_pkt_collapse_enabled()},
+                    {"b4_spill_graph_key_pkt_collapsed", engine_.b4_spill_graph_key_pkt_collapsed()},
+                    {"b4_spill_graph_key_churn", [&]() -> nlohmann::json {
+                        const auto& c = engine_.w138c_b4_graph_key_churn();
+                        auto field = [](const hf::nemochonk::w138c::FieldChurn& f) -> nlohmann::json {
+                            return {
+                                {"diff", f.diff.load(std::memory_order_relaxed)},
+                                {"unique", f.unique.load(std::memory_order_relaxed)}
+                            };
+                        };
+                        return {
+                            {"total_miss_captures", c.total_miss_captures.load(std::memory_order_relaxed)},
+                            {"M", field(c.M)},
+                            {"slot_dk_packed", field(c.slot_dk_packed)},
+                            {"sample", field(c.sample)},
+                            {"slot_perm_key", field(c.slot_perm_key)},
+                            {"active_len_bucket", field(c.active_len_bucket)},
+                            {"active_slot_mask", field(c.active_slot_mask)},
+                            {"b4_hard_mask", field(c.b4_hard_mask)},
+                            {"router_root_row_mask", field(c.router_root_row_mask)},
+                            {"lora_active", field(c.lora_active)},
+                            {"lora_variant", field(c.lora_variant)},
+                            {"adapter_hash", field(c.adapter_hash)},
+                            {"graph_gen", field(c.graph_gen)},
+                            {"vram_idx_pool", field(c.vram_idx_pool)},
+                            {"bans", field(c.bans)},
+                            {"other", field(c.other)}
+                        };
+                    }()},
                     {"b4_spill_graph_rejects", engine_.w123_b4_spill_graph_rejects()},
                     {"b4_spill_graph_destroy_calls", engine_.w123_b4_spill_graph_destroy_calls()},
                     {"b4_spill_graph_destroy_skipped", engine_.w123_b4_spill_graph_destroy_skipped()},
@@ -13465,6 +13505,11 @@ void NemoChonkHttpServer::run() {
                     {"b4_specdepth_hysteresis_nats", engine_.b4_specdepth_hysteresis_nats()},
                     {"b4_specdepth_nodraft_ema_rescued", engine_.b4_specdepth_nodraft_ema_rescued()},
                     {"b4_specdepth_hysteresis_holds", engine_.b4_specdepth_hysteresis_holds()},
+                    {"b4_v4_micro_collapse_enabled", w138d::enabled.load()},
+                    {"b4_v4_micro_collapse_dispatches", w138d::dispatches.load()},
+                    {"b4_v4_micro_collapse_launches_saved", w138d::launches_saved.load()},
+                    {"b4_v4_micro_collapse_ctas_before", w138d::ctas_before.load()},
+                    {"b4_v4_micro_collapse_ctas_after", w138d::ctas_after.load()},
                     {"b4_v4_selfcost_m3_enabled", engine_.b4_v4_selfcost_m3_enabled()},
                     {"b4_v4_selfcost_tau_ratio", engine_.b4_v4_selfcost_tau_ratio()},
                     {"b4_v4_selfcost_m3_checked", engine_.b4_v4_selfcost_m3_checked()},

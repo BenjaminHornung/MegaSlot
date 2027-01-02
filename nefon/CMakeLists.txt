@@ -2660,6 +2660,22 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_w133_c_ak5_monotone_oracle_cpu COMMAND test_w133_c_ak5_monotone_oracle_cpu)
 
+    # CPU-only: Wave-138-E Pro-VII 16 GiB HBM2 elastic slab + prefetch / effort-router guards (0 B VRAM).
+    add_executable(test_w138_e_pro7_elastic_slab_cpu tests/test_w138_e_pro7_elastic_slab_cpu.cpp)
+    target_include_directories(test_w138_e_pro7_elastic_slab_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_features(test_w138_e_pro7_elastic_slab_cpu PRIVATE cxx_std_20)
+    target_compile_definitions(test_w138_e_pro7_elastic_slab_cpu PRIVATE
+        W138E_SETTINGS_REGISTRY_PATH="${CMAKE_CURRENT_SOURCE_DIR}/include/settings_registry.hpp"
+        W138E_PY_SOURCE_PATH="/home/hornung/AI/nemochonk-lab/nemochonk_torch/core_v8_pro7_16gib_elastic_slab_and_prefetch_guard.py")
+    if(NOT MSVC)
+        target_compile_options(test_w138_e_pro7_elastic_slab_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_w138_e_pro7_elastic_slab_cpu PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME test_w138_e_pro7_elastic_slab_cpu COMMAND test_w138_e_pro7_elastic_slab_cpu)
+
     # CPU-only: Wave-98 T1 Outer HSR Macro-Draft/Verify Loop + Dual-CCD 96 MiB 3D V-Cache Co-Indexer.
     add_executable(test_w98_hsr_outer_loop_dualccd_coindex_cpu tests/test_w98_hsr_outer_loop_dualccd_coindex_cpu.cpp)
     target_link_libraries(test_w98_hsr_outer_loop_dualccd_coindex_cpu PRIVATE Threads::Threads)
@@ -3247,6 +3263,28 @@ if(BUILD_TESTING)
         target_link_options(test_w133_e_graph_vram_collapse_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w133_e_graph_vram_collapse_cpu COMMAND test_w133_e_graph_vram_collapse_cpu)
 
+        # Wave-138-F: 24h+ Zero-VRAM-Drift Self-Healing (NEFON_B4_GRAPH_MEM_TRIM_INTERVAL /
+        # NEFON_B4_GRAPH_RESET_MIN_FREE_MIB, default OFF). Pure C++20 policy controller. 0% GPU.
+        add_executable(test_w138_f_graph_mem_healer_cpu tests/test_w138_f_graph_mem_healer_cpu.cpp)
+        target_include_directories(test_w138_f_graph_mem_healer_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w138_f_graph_mem_healer_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w138_f_graph_mem_healer_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w138_f_graph_mem_healer_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w138_f_graph_mem_healer_cpu COMMAND test_w138_f_graph_mem_healer_cpu)
+        # Wave-138-C: per-field b4_spill_graph key churn histogram + safe pkt-collapse (NEFON_B4_VERIFY_KEY_PKT_COLLAPSE, default OFF). Pure C++20, 0% GPU.
+        add_executable(test_w138_c_graph_key_collapse_cpu tests/test_w138_c_graph_key_collapse_cpu.cpp)
+        target_include_directories(test_w138_c_graph_key_collapse_cpu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_compile_features(test_w138_c_graph_key_collapse_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w138_c_graph_key_collapse_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w138_c_graph_key_collapse_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w138_c_graph_key_collapse_cpu COMMAND test_w138_c_graph_key_collapse_cpu)
+
         # Wave-134-C: Zero-Sync draft->verify device packet (NEFON_B4_ZERO_SYNC_DRAFT_VERIFY, default OFF). Pure C++20
         # shared logic (eligibility matrix, packet packing bit-exactness, TVD=0 accept parity, registry). 0% GPU.
         add_executable(test_w134_c_zero_sync_draft_verify_cpu tests/test_w134_c_zero_sync_draft_verify_cpu.cpp)
@@ -3343,6 +3381,14 @@ if(BUILD_TESTING)
             -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
         target_link_options(test_w133_d_pca16_lmhead_selfcost_cpu PRIVATE -fsanitize=address,undefined)
         add_test(NAME test_w133_d_pca16_lmhead_selfcost_cpu COMMAND test_w133_d_pca16_lmhead_selfcost_cpu)
+
+        add_executable(test_w138_d_v4_micro_collapse_cpu tests/test_w138_d_v4_micro_collapse_cpu.cpp)
+        target_include_directories(test_w138_d_v4_micro_collapse_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_features(test_w138_d_v4_micro_collapse_cpu PRIVATE cxx_std_20)
+        target_compile_options(test_w138_d_v4_micro_collapse_cpu PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
+        target_link_options(test_w138_d_v4_micro_collapse_cpu PRIVATE -fsanitize=address,undefined)
+        add_test(NAME test_w138_d_v4_micro_collapse_cpu COMMAND test_w138_d_v4_micro_collapse_cpu)
 
         add_executable(test_w134_d_v4_lockin_selfcost_cpu tests/test_w134_d_v4_lockin_selfcost_cpu.cpp)
         target_include_directories(test_w134_d_v4_lockin_selfcost_cpu PRIVATE

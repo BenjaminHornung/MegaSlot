@@ -21,6 +21,7 @@
 #include "nemochonk_w135_c_zero_sync_live_phase.hpp"    // Wave-135-C: on-device decensor/LoRA-phase/SpecSplice (pure C++20)
 #include "nemochonk_w136_b_mtp_turbo.hpp"              // Wave-136-B: MTP conf-stop + SpecSplice/EMA skip (pure C++20, default OFF)
 #include "nemochonk_w136_c_gdp_launch_collapse.hpp"    // Wave-136-C: B=4 GDP launch-collapse audit + decay/beta fullocc (pure C++20)
+#include "nemochonk_w138_f_graph_mem_healer.hpp"       // Wave-138-F: graph-pool trim/reset self-healer (pure C++20)
 #include "nemochonk_lora_singlepass.cuh"
 #include "nemochonk_lora_qkv_2stage.cuh"
 #include "nemochonk_lora_zero_qkv_hotswap.hpp"
@@ -57,6 +58,7 @@
 #include "nemochonk_w123_b4_spill_graphs.hpp" // Wave-123 F: opt-in HIP graph capture/replay for W49A spilled B=4 verify & decode on fixed mapped pointers (pure C++20)
 #include "nemochonk_w125_b4_vram_box64.hpp" // Wave-125-A: opt-in 17 MiB Box64 in XTX VRAM for the spilled B=4 DSA indexer (NEFON_B4_VRAM_BOX64_INDEX; pure C++20 + HIP launcher decl)
 #include "nemochonk_w128_b_pkt_sampler.hpp"
+#include "nemochonk_w138_c_graph_key_collapse.hpp" // Wave-138-C: per-field b4_spill_graph key churn histogram + safe pkt-collapse helpers (pure C++20)
 #include "nemochonk_w125_b_specdepth_kvstash.hpp" // Wave-125-B: per-slot SpecDepth + V4 m=2..k active-row compaction + DSA K4V2 gather stash (pure C++20)
 #include "nemochonk_w129_a_vram_idx_mtp_tau.hpp" // Wave-129A: Elastic XTX GDDR6 VRAM Index Pool for spilled B=4 + MTP-1L-only TVD=0 Top-K Tau/MinK (pure C++20)
 #include "v4_macro_r2_w91_policy.hpp"
@@ -3061,6 +3063,9 @@ public:
         t.enabled = b4_zero_sync_live_phase_enabled_;
         t.steps = b4_zero_sync_live_phase_steps_.load(std::memory_order_relaxed);
         t.splice_merged_slots = b4_zero_sync_splice_merged_slots_.load(std::memory_order_relaxed);
+        t.dv_trie_fusion_enabled = b4_zero_sync_dv_trie_fusion_enabled_;
+        t.trie_fused_slots = b4_zero_sync_trie_fused_slots_.load(std::memory_order_relaxed);
+        t.trie_mtp_highconf_skips = b4_zero_sync_trie_mtp_highconf_skips_.load(std::memory_order_relaxed);
         return t;
     }
     // Wave-135-C: the batch-MTP owner publishes THIS step's raw CPU SpecSplice suffix BEFORE calling
@@ -3131,6 +3136,16 @@ public:
     int  w133e_b4_graph_global_cap() const noexcept { return b4_graph_global_cap_; }
     uint64_t b4_spill_graph_slot_mask_collapsed() const noexcept { return b4_spill_graph_slot_mask_collapsed_.load(std::memory_order_relaxed); }
     uint64_t b4_spill_graph_global_evictions() const noexcept { return b4_spill_graph_global_evictions_.load(std::memory_order_relaxed); }
+    int b4_graph_mem_trim_interval() const noexcept { return b4_graph_mem_trim_interval_; }
+    int b4_graph_reset_min_free_mib() const noexcept { return b4_graph_reset_min_free_mib_; }
+    uint64_t b4_graph_mem_trim_calls() const noexcept { return b4_graph_mem_healer_.stats().trim_calls; }
+    uint64_t b4_graph_low_vram_resets() const noexcept { return b4_graph_mem_healer_.stats().low_vram_resets; }
+    uint64_t b4_graph_mem_last_free_mib() const noexcept { return b4_graph_mem_healer_.stats().last_free_mib; }
+    // Wave-138-C: per-field b4_spill_graph key churn histogram (miss-capture only)
+    // + safe packet-driven key-collapse (default OFF).
+    bool w138c_b4_graph_key_pkt_collapse_enabled() const noexcept { return b4_graph_key_pkt_collapse_; }
+    uint64_t b4_spill_graph_key_pkt_collapsed() const noexcept { return b4_spill_graph_key_pkt_collapsed_.load(std::memory_order_relaxed); }
+    const hf::nemochonk::w138c::B4GraphKeyChurnStats& w138c_b4_graph_key_churn() const noexcept { return b4_graph_key_churn_; }
     uint64_t w123_b4_spill_graph_rejects() const noexcept { return w123_b4_spill_graph_stats_.rejects.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_destroy_calls() const noexcept { return w123_b4_spill_graph_stats_.destroy_calls.load(std::memory_order_relaxed); }
     uint64_t w123_b4_spill_graph_destroy_skipped() const noexcept { return w123_b4_spill_graph_stats_.destroy_skipped.load(std::memory_order_relaxed); }
@@ -5591,8 +5606,13 @@ private:
     bool                  b4_sb_per_row_decensor_enabled_ = false; // Wave-125 C: NEFON_B4_SB_PER_ROW_DECENSOR (default OFF)
     bool                  b4_spill_graph_churn_fix_ = false;       // Wave-125 C: NEFON_B4_SPILL_GRAPH_CHURN_FIX (default OFF)
     bool                  b4_graph_collapse_slot_mask_ = false;    // Wave-133E: NEFON_B4_GRAPH_COLLAPSE_SLOT_MASK (default OFF)
+    bool                  b4_graph_key_pkt_collapse_ = false;       // Wave-138-C: NEFON_B4_VERIFY_KEY_PKT_COLLAPSE (default OFF)
     int                   b4_graph_global_cap_ = 0;                // Wave-133E: NEFON_B4_GRAPH_GLOBAL_CAP (0=disabled)
     bool                  b4_pkt_bans_unified_ = false;            // Wave-133E: NEFON_B4_PKT_BANS_UNIFIED (default OFF)
+    int                   b4_graph_mem_trim_interval_ = 0;         // Wave-138F: NEFON_B4_GRAPH_MEM_TRIM_INTERVAL (0=OFF)
+    int                   b4_graph_reset_min_free_mib_ = 0;        // Wave-138F: NEFON_B4_GRAPH_RESET_MIN_FREE_MIB (0=OFF)
+    int                   b4_graph_mem_check_steps_ = 128;         // Wave-138F: NEFON_B4_GRAPH_MEM_CHECK_STEPS
+    hf::nemochonk::w138f::GraphMemHealer b4_graph_mem_healer_{};  // Wave-138F: post-sync trim/reset controller (default OFF)
     hf::nemochonk::w123::B4SpillGraphInvalidateReason pending_b4_spill_inv_reason_ =
         hf::nemochonk::w123::B4SpillGraphInvalidateReason::Mandatory;
     hf::nemochonk::w123::B4SpillGraphInvariant w123_b4_spill_graph_captured_inv_{};
@@ -6717,6 +6737,8 @@ private:
     std::atomic<uint64_t> b4_verify_evictions_{0}, b4_verify_live_{0};
     std::atomic<uint64_t> b4_spill_graph_slot_mask_collapsed_{0};  // Wave-133E
     std::atomic<uint64_t> b4_spill_graph_global_evictions_{0};     // Wave-133E
+    std::atomic<uint64_t> b4_spill_graph_key_pkt_collapsed_{0};   // Wave-138-C
+    hf::nemochonk::w138c::B4GraphKeyChurnStats b4_graph_key_churn_{}; // Wave-138-C (miss-capture only)
     uint64_t batch_mtp_graph_clock_ = 0;
     // Wave-123 F: bumped by destroy_batch_graphs() (reached via destroy_m1_graphs on spill / rearm, and by
     // reset_sequence_impl / set_mtp_graphs_enabled / init_impl / set_mask_reserved_992_995) and baked into
